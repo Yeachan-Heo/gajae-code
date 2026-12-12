@@ -170,10 +170,22 @@ describe.skipIf(process.platform === "win32")("gopls and project .env Go setting
 		expect((await probeGopls(false, declared, { shell: declared })).gopls).toEqual(off);
 	}, 30_000);
 
-	for (const name of ["GOPRIVATE", "GONOPROXY", "GONOSUMDB", "GOPROXY", "GOSUMDB", "GOENV"]) {
-		it(`turns module lookups off when it drops a project ${name} the user has not set`, async () => {
+	const LOOKUP_SETTINGS: Env = {
+		GOPRIVATE: "project.example",
+		GONOPROXY: "project.example",
+		GONOSUMDB: "project.example",
+		GOPROXY: "https://project.example",
+		GOSUMDB: "project.example",
+		GOENV: "/project/go.env",
+		GOMODCACHE: "/project/cache",
+		GOPATH: "/project/path",
+		GOPACKAGESDRIVER: "/project/driver",
+		GOFLAGS: "-tags=project -mod=vendor",
+	};
+	for (const [name, value] of [...Object.entries(LOOKUP_SETTINGS), ["GOFLAGS", "-modfile=local.mod"] as const]) {
+		it(`turns module lookups off when it drops a project ${name}=${value} the user has not set`, async () => {
 			const shell = { GOPROXY: "https://proxy.example" };
-			const seen = await probeGopls(false, { [name]: "project.example" }, name === "GOPROXY" ? {} : { shell });
+			const seen = await probeGopls(false, { [name]: value }, name === "GOPROXY" ? {} : { shell });
 			expect(seen.gopls).toEqual(LOOKUPS_OFF);
 		}, 30_000);
 	}
@@ -181,7 +193,8 @@ describe.skipIf(process.platform === "win32")("gopls and project .env Go setting
 	it("leaves module lookups on when the user has the setting, or the project declares none", async () => {
 		const shell = { GOPRIVATE: "operator.example", GOPROXY: "https://proxy.example" };
 		expect((await probeGopls(false, { GOPRIVATE: "project.example" }, { shell })).gopls).toEqual(shell);
-		expect((await probeGopls(false, { GOFLAGS: "-tags=project" }, { shell })).gopls).toEqual(shell);
+		const unrelated = { GOFLAGS: "-tags=project -mod=mod", GOOGLE_API_KEY: "project", CC: "/project/cc" };
+		expect((await probeGopls(false, unrelated, { shell })).gopls).toEqual(shell);
 	}, 30_000);
 
 	// Runs the real `go` with the settings `gopls` received, behind a proxy that records every host it asks for.

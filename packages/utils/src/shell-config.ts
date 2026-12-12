@@ -206,11 +206,31 @@ const GOPLS_ENV_OFF_VALUES = new Map([
 ]);
 
 /**
- * Settings that decide which hosts learn a module path. `GOENV` can name a file
- * that holds the others. Dropping one restores Go's public proxy and checksum
- * database, so a private module path the project kept off them would be sent there.
+ * Settings that can keep a private module path away from Go's public proxy and
+ * checksum database: by naming the hosts to ask, or by naming where the modules
+ * already are. `GOENV` can name a file that holds the others.
  */
-const GO_MODULE_LOOKUP_ENV = new Set(["GOPRIVATE", "GONOPROXY", "GONOSUMDB", "GOPROXY", "GOSUMDB", "GOENV"]);
+const GO_MODULE_LOOKUP_ENV = new Set([
+	"GOPRIVATE",
+	"GONOPROXY",
+	"GONOSUMDB",
+	"GOPROXY",
+	"GOSUMDB",
+	"GOENV",
+	"GOMODCACHE",
+	"GOPATH",
+	"GOPACKAGESDRIVER",
+]);
+
+/** `GOFLAGS` that take modules from a vendor folder or from another go.mod, such as one with local replacements. */
+const GO_LOCAL_MODULE_FLAGS = /-mod(?:=vendor|file=)/;
+
+/** Whether `gopls` may ask a public host about a private module once this project value is dropped. */
+function droppingExposesLookups(key: string, value: string | undefined): boolean {
+	if (key === "GOFLAGS") return GO_LOCAL_MODULE_FLAGS.test(value ?? "");
+	// `GOENV=off` names no file, so dropping it loses no lookup setting.
+	return GO_MODULE_LOOKUP_ENV.has(key) && !(key === "GOENV" && value === "off");
+}
 
 /**
  * Keeps Go to the modules it already has. `GOPROXY=off` alone still asks the
@@ -226,8 +246,8 @@ const GO_MODULE_LOOKUPS_OFF = {
 /**
  * `projectSafeSpawnEnv()` for a `gopls` that GJC starts, without the project's Go
  * settings other than the ones above. A value from a user-owned `.env` replaces
- * the project's. When a module lookup setting is dropped and the user has none,
- * `gopls` looks no module up.
+ * the project's. When a setting that may have kept lookups private is dropped and
+ * the user has none, `gopls` looks no module up.
  */
 export function projectSafeGoplsEnv(): Record<string, string> {
 	const env = projectSafeSpawnEnv();
@@ -238,8 +258,7 @@ export function projectSafeGoplsEnv(): Record<string, string> {
 		const trusted = $credentialEnv(name);
 		if (trusted !== undefined) env[name] = trusted;
 		else if (env[name] !== GOPLS_ENV_OFF_VALUES.get(key)) {
-			// A project `GOENV=off` names no file, so dropping it loses no lookup setting.
-			if (GO_MODULE_LOOKUP_ENV.has(key) && !(key === "GOENV" && env[name] === "off")) lookupsOff = true;
+			if (droppingExposesLookups(key, env[name])) lookupsOff = true;
 			delete env[name];
 		}
 	}

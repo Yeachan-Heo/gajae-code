@@ -568,10 +568,15 @@ When GJC starts `gopls`, it drops the Go and cgo settings that the project `.env
 
 Bash tool commands still receive all of them. Values from the launching shell or a user-owned `.env` file still reach `gopls`, and so do settings saved with `go env -w`; as above, an exported value that the project `.env` repeats is dropped.
 
-**Module lookups.** A project `GOPRIVATE`, `GONOPROXY`, `GONOSUMDB`, `GOPROXY`, `GOSUMDB` or `GOENV` file may be what keeps private module paths away from Go's public servers. When GJC drops one of these and neither the launching shell nor a user-owned `.env` sets the same name, it gives `gopls` `GOPROXY=off` and a `GOSUMDB` that cannot be reached. `gopls` then works with the modules already on the machine and reports imports from the others with `could not import`. This also replaces a `GOPROXY` of your own. To continue:
+**Module lookups.** These project settings may be what keeps private module paths away from Go's public servers:
 
-- Run `go mod download` in the project. The bash tool does this with the project's settings.
-- Or let `gopls` look modules up itself: set the same names in the launching shell, with a value that differs from the project's, or in `~/.gjc/agent/.env`. If you use `go env -w`, also remove the names from the project `.env`.
+- `GOPRIVATE`, `GONOPROXY`, `GONOSUMDB`, `GOPROXY`, `GOSUMDB`, or a `GOENV` file, which name the hosts to ask.
+- `GOMODCACHE`, `GOPATH`, `GOPACKAGESDRIVER`, or a `GOFLAGS` with `-mod=vendor` or `-modfile`, which take modules from somewhere else.
+
+When GJC drops one of them and neither the launching shell nor a user-owned `.env` sets the same name, it gives `gopls` `GOPROXY=off` and a `GOSUMDB` that cannot be reached, also in place of your own. `gopls` then works with the modules and Go toolchains in your own module cache, and reports imports from other modules with `could not import`. To continue, do one of these:
+
+- Set the same name in the launching shell, with a value that differs from the project's, or in `~/.gjc/agent/.env`. If you use `go env -w`, also remove the name from the project `.env`. Your value replaces the project's, so a `GOPRIVATE` of your own must also cover the project's private modules.
+- For a setting that names hosts, run `go mod download` in the project. The bash tool does this with the project's settings, and fills your module cache unless the project also sets `GOMODCACHE` or `GOPATH`.
 
 If `gopls` needs build tags that the project sets through `GOFLAGS`, set `buildFlags` in `~/.gjc/agent/lsp.json`. A `settings` entry replaces GJC's default `gopls` settings, so repeat the ones you want to keep:
 
