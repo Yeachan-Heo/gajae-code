@@ -817,7 +817,7 @@ The store is `<effective-agent-dir>/cli-error-evidence-v1`. Records expire exact
 24 hours after creation, without sliding reads. Expiry refuses retrieval; lazy
 cleanup is not a promise of immediate secure erasure. Limits are 64 committed
 records, 1 MiB per record and 16 MiB committed aggregate, plus at most one 1 MiB
-pending file and one 4096-byte lock: at most 66 files and 17 MiB + 4096 bytes of
+pending file and one 512-byte lock: at most 66 files and 17 MiB + 512 bytes of
 logical payload (filesystem allocation overhead is separate). Unexpired records
 are not evicted to make space. POSIX owner-only permissions are verified; an
 unsupported secure permission mechanism fails closed. No success/help output

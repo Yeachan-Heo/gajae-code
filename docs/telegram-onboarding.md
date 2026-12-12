@@ -19,8 +19,8 @@ and a managed Telegram provider supervisor:
 - the Telegram supervisor owns `getUpdates`, rate limits, retries, topics,
   messages, callbacks, and delivery receipts;
 - replies and inline button taps route through the Router attachment to the
-  exact session/action. Only coordinator/lifecycle sessions are represented by
-  Telegram topics; ordinary sessions use flat delivery.
+  exact session/action. Every session gets its own Telegram topic when the bot
+  supports topics, however the session was started.
 
 The setup command stores global notification settings in your GJC agent config
 and later sessions auto-connect when notifications are enabled.
@@ -83,7 +83,7 @@ DM. This is intentional for safe local discovery: group chats must not receive
 session names, action ids, or pending status by accident.
 
 
-Telegram private-chat topics: the managed daemon's coordinator/lifecycle delivery uses
+Telegram private-chat topics: the managed daemon delivers each session through
 Telegram forum topics (`createForumTopic` + `message_thread_id`). Telegram now
 supports forum topics in **private chats** when the bot owner enables **Threaded
 Mode** for the bot in @BotFather. GJC cannot enable Threaded Mode through the Bot
@@ -265,8 +265,8 @@ retain-configuration choice.
 
 ## 7. Use the Telegram chat
 
-The managed daemon prefers Telegram forum-topic delivery for coordinator/lifecycle
-session routing in the paired private chat. When Threaded Mode is available for the bot (verified
+The managed daemon prefers one Telegram forum topic per session in the paired
+private chat. When Threaded Mode is available for the bot (verified
 during setup via `getMe.has_topics_enabled`), the daemon calls
 `createForumTopic`/`editForumTopic` and sends messages with `message_thread_id`
 against the paired `notifications.telegram.chatId`. If BotFather does not show
@@ -292,7 +292,7 @@ as `/verbose`, `/lean`, `/verbosity`, and `/redact` require Threaded Mode/topic
 routing.
 
 Flat private-chat fallback preserves outbound notifications and inline-button
-answers, but it cannot provide a separate Telegram topic per orchestration
+answers, but it cannot provide a separate Telegram topic per
 session. Free-
 text replies and in-topic config commands depend on topic routing, so enable
 Threaded Mode in @BotFather > Bot Settings > Threads Settings when you need

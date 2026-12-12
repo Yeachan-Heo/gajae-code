@@ -54,7 +54,7 @@ reconcile instead of replaying the mutation.
 **Error evidence.** Oversized essential sanitized error evidence may be retained for
 exactly 24 hours in `<effective-agent-dir>/cli-error-evidence-v1`: 64 committed records
 of up to 1 MiB each, 16 MiB committed aggregate, one additional pending file of up to
-1 MiB, and a lock of up to 4096 bytes. Follow a verified continuation using `gjc sdk` or
+1 MiB, and a lock of at most 512 bytes. Follow a verified continuation using `gjc sdk` or
 `gjc daemon` with `--error-ref <id> --error-sha256 <digest>`, optional
 `--error-page <N> --error-agent-dir <dir>`, and `--json` for machine output. Retrieval
 works only at the command root, is exclusive with help and operations, and reads only
