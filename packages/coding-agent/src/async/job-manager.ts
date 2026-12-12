@@ -2125,6 +2125,7 @@ export class AsyncJobManager {
 		filter?: AsyncJobFilter,
 		expected?: SubagentControlExpectation,
 	): SubagentControlResult {
+		if (this.#registrationClosed) return { ok: false, reason: "owner_shutdown_in_progress" };
 		if (expected) {
 			const reason = this.#subagentControlFailure(subagentId, expected);
 			if (reason) return { ok: false, reason };
@@ -2171,6 +2172,7 @@ export class AsyncJobManager {
 		resumeToolCallId?: string,
 		expected?: SubagentControlExpectation,
 	): SubagentControlResult {
+		if (this.#registrationClosed) return { ok: false, reason: "owner_shutdown_in_progress" };
 		if (expected) {
 			const reason = this.#subagentControlFailure(subagentId, expected);
 			if (reason) return { ok: false, reason };
@@ -2825,8 +2827,42 @@ export class AsyncJobManager {
 		return this.#filterJobs(this.#jobs.values(), filter).filter(job => job.status === "running");
 	}
 
+	/** A host exits as a unit. Even unowned reservations and logically cancelled runners must be idle. */
+	beginIdleRelease(): { stillIdle: () => boolean; rollback: () => void } | undefined {
+		if (this.#registrationClosed) return undefined;
+		const stillIdle = (): boolean => {
+			const deliveries = this.getDeliveryState();
+			return (
+				!this.#disposed &&
+				!this.#disposePromise &&
+				this.#pendingAdmissions === 0 &&
+				this.#activeExecutions.size === 0 &&
+				this.getRunningJobs().length === 0 &&
+				this.#resumeQueue.length === 0 &&
+				!this.#drainingResumeQueue &&
+				this.#subagentControlsInFlight.size === 0 &&
+				this.#ownerSubagentShutdownLeases.size === 0 &&
+				![...this.#subagentRecords.values()].some(record => !this.#isTerminalSubagentStatus(record.status)) &&
+				deliveries.queued === 0 &&
+				!deliveries.delivering &&
+				deliveries.deadLettered === 0
+			);
+		};
+		if (!stillIdle()) return undefined;
+		this.#registrationClosed = true;
+		let held = true;
+		return {
+			stillIdle,
+			rollback: () => {
+				if (held && !this.#disposePromise && !this.#disposed) this.#registrationClosed = false;
+				held = false;
+			},
+		};
+	}
+
 	/** Whether a new running job can be admitted without starting side effects. */
 	hasCapacity(filter?: AsyncJobFilter): boolean {
+		if (this.#registrationClosed || this.#disposed) return false;
 		return this.getRunningJobs(filter).length + this.#pendingAdmissions < this.#maxRunningJobs;
 	}
 

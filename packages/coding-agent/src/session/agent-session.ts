@@ -644,6 +644,9 @@ import { ToolChoiceQueue } from "./tool-choice-queue";
 import { pruneSupersededMaintenanceReminders, pruneSupersededVolatileProjectContext } from "./volatile-context-pruning";
 import { TerminalIdleAdmissionError, YieldQueue } from "./yield-queue";
 
+/** Internal lifecycle capability; not a public session control. */
+export const prepareIdleRelease = Symbol("prepareIdleRelease");
+
 /**
  * Message shapes this session persists through the manager. `appendMessage` also accepts hook
  * messages, which this session never writes.
@@ -5379,9 +5382,76 @@ export class AgentSession {
 	/** Atomically refuse busy retirement or fence every prompt admission until disposal. */
 	prepareCloseIfIdle(): void {
 		this.#assertSessionAdmissionOpen();
+		this.#assertIdleForRetirement();
+		this.#sessionAdmissionClosing = true;
+	}
+
+	async [prepareIdleRelease](sessionId: string): Promise<{ released: true }> {
+		this.#assertSessionAdmissionOpen();
+		const transcript = this.sessionManager;
+		const file = transcript.getSessionFile();
+		if (!file || !transcript.isPersisted() || transcript.getSessionId() !== sessionId)
+			throw new Error("Idle release requires the current durable session.");
+		const leaf = transcript.getLeafId();
+		const manager = this.#ownedAsyncJobManager ?? AsyncJobManager.instance();
+		this.#assertIdleForRetirement(true);
+		// Neither fence may yield before both are held. Successful release retains
+		// both through host teardown; a refused release must leave a usable host.
+		const jobs = manager?.beginIdleRelease();
+		if (manager && !jobs) throw Object.assign(new AgentBusyError("Session jobs are not idle."), { code: "busy" });
+		this.#sessionAdmissionClosing = true;
+		try {
+			transcript.assertTranscriptUnchanged();
+			await transcript.ensureOnDisk();
+			await transcript.flush();
+			transcript.assertTranscriptUnchanged();
+			this.#assertIdleForRetirement(true);
+			if (
+				this.#isDisposed ||
+				this.#sessionAdmissionClosed ||
+				this.sessionManager !== transcript ||
+				transcript.getSessionId() !== sessionId ||
+				transcript.getSessionFile() !== file ||
+				transcript.getLeafId() !== leaf ||
+				transcript.getTranscriptFileBytes() <= 0 ||
+				transcript.getLatchedPersistenceFailure() ||
+				(this.#ownedAsyncJobManager ?? AsyncJobManager.instance()) !== manager ||
+				(jobs && !jobs.stillIdle())
+			)
+				throw new Error("Session changed during idle release checkpoint.");
+			return { released: true };
+		} catch (error) {
+			jobs?.rollback();
+			if (!this.#isDisposed && !this.#sessionAdmissionClosed) this.#sessionAdmissionClosing = false;
+			throw error;
+		}
+	}
+
+	#assertIdleForRetirement(release = false): void {
 		const manager = this.#ownedAsyncJobManager ?? AsyncJobManager.instance();
 		const ownerFilter = this.#agentId ? { ownerId: this.#agentId } : undefined;
 		if (
+			(release &&
+				(this.isCompacting ||
+					this.#isSessionSettlementPending() ||
+					this.#pendingSdkAgentEnds.size > 0 ||
+					this.#activeSdkRunToken !== undefined ||
+					this.#activeLogicalRunId !== undefined ||
+					this.#autoSessionTitleInFlight !== undefined ||
+					this.isGeneratingHandoff ||
+					this.isRetrying ||
+					this.hasPendingBashMessages ||
+					this.hasPendingPythonMessages ||
+					this.#startupTurnBarrierPending ||
+					this.#abortUnwind !== undefined ||
+					this.#postPromptTasks.size > 0 ||
+					this.#activeFollowUpReservationEpochs.size > 0 ||
+					this.#trackedQueuedInputs.size > 0 ||
+					this.#trackedQueuedInputsAwaitingOwnRun.size > 0 ||
+					this.#steeringMessages.length > 0 ||
+					this.#followUpMessages.length > 0 ||
+					!this.#canonicalMessageAdmissionTail.released ||
+					this.yieldQueue.has())) ||
 			this.isStreaming ||
 			this.#btwTurns.size > 0 ||
 			this.isBashRunning ||
@@ -5404,9 +5474,6 @@ export class AgentSession {
 		) {
 			throw Object.assign(new AgentBusyError("Session is not idle."), { code: "busy" });
 		}
-		// No await may separate the idle read from this fence. Existing ingress and
-		// continuation admissions recheck it before starting any agent work.
-		this.#sessionAdmissionClosing = true;
 	}
 
 	/**
