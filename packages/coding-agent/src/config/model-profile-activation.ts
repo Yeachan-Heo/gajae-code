@@ -1498,7 +1498,11 @@ async function resolveAndClampSelectorValue(
 		if (!resolved.model) {
 			if (bareAlias) {
 				const selectorSuffix = splitSelectorThinkingSuffix(selector);
-				const bareSelector = selectorSuffix.thinkingLevel ? selectorSuffix.selector : selector;
+				// A known alias can include a literal thinking-level suffix, e.g. route:high.
+				const bareSelector =
+					selectorSuffix.thinkingLevel && !options.modelRegistry.lookupAliasExists?.(selector.toLowerCase())
+						? selectorSuffix.selector
+						: selector;
 				const alias = bareSelector.trim().toLowerCase();
 				const providers = getAliasCredentialProviders(
 					alias,

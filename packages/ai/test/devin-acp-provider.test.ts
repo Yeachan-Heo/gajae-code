@@ -520,6 +520,37 @@ describe("devin session lifecycle", () => {
 		expect(fs.existsSync(receipt)).toBe(false);
 	});
 
+	for (const cancellation of ["abort", "timeout"]) {
+		test(`replaces a cached child parked in session/new after ${cancellation}`, async () => {
+			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-devin-parked-"));
+			tempDirs.push(dir);
+			const receipt = path.join(dir, "session.pid");
+			const state = new Map<string, ProviderSessionState>();
+			const options = {
+				...fixtureTurn("park-first-session", {}, receipt),
+				providerSessionState: state,
+				streamFirstEventTimeoutMs: 1500,
+			};
+			try {
+				const controller = new AbortController();
+				const first = streamDevinAcp(devinModel(), userContext("one"), {
+					...options,
+					signal: controller.signal,
+				});
+				const pid = Number(await waitForFile(receipt));
+				if (cancellation === "abort") controller.abort();
+				const message = await first.result();
+				expect(message.stopReason).toBe(cancellation === "abort" ? "aborted" : "error");
+				if (cancellation === "timeout") expect(message.errorMessage).toContain("first-agent-update timed out");
+				const next = await streamDevinAcp(devinModel(), userContext("two"), options).result();
+				expect(next.stopReason).toBe("stop");
+				await expectProcessExit(pid);
+			} finally {
+				closeAll(state);
+			}
+		});
+	}
+
 	test("applies each turn's permission policy on a cached conversation", async () => {
 		const state = new Map<string, ProviderSessionState>();
 		try {
@@ -603,6 +634,41 @@ describe("devin session lifecycle", () => {
 			expect([...state.keys()][0]).toContain(dirB);
 		} finally {
 			closeAll(state);
+		}
+	});
+
+	test("rejects unsupported fs and terminal client requests with JSON-RPC -32601 (#8375)", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-devin-unsupported-"));
+		tempDirs.push(dir);
+		const targetFile = path.join(dir, "never-written.txt");
+		const state = new Map<string, ProviderSessionState>();
+		try {
+			const { message } = await drain(
+				streamDevinAcp(devinModel(), userContext("probe unsupported"), {
+					...fixtureTurn("unsupported-client-requests", { cwd: dir }, targetFile),
+					providerSessionState: state,
+				}),
+			);
+			expect(message.stopReason).toBe("stop");
+			expect(fs.existsSync(targetFile)).toBe(false);
+			const results = JSON.parse(assistantText(message)) as Record<
+				string,
+				{ ok: boolean; code?: number; message?: string }
+			>;
+			for (const method of [
+				"fs/write_text_file",
+				"fs/read_text_file",
+				"terminal/create",
+				"terminal/output",
+				"terminal/wait_for_exit",
+				"terminal/kill",
+				"terminal/release",
+			]) {
+				expect(results[method]).toMatchObject({ ok: false, code: -32601 });
+			}
+		} finally {
+			closeAll(state);
+			if (process.platform === "win32") await Bun.sleep(100);
 		}
 	});
 });

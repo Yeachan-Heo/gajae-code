@@ -348,6 +348,8 @@ Coordinator MCP currently exposes durable polling/await tools, not push subscrip
 
  Consume `gjc_coordinator_read_coordination_status`, `gjc_coordinator_read_turn`, or bounded `gjc_coordinator_await_turn` for state changes.
 
+The coordinator does not take these from the `.env` of the project it starts in: `GJC_COORDINATOR_MCP_WORKDIR_ROOTS`, `GJC_COORDINATOR_MCP_MUTATIONS` and its older name, and `GJC_COORDINATOR_MCP_FORCE_STOP`. Set them in the MCP host's `env` block, the launching shell, or a user or agent `.env`. Do not repeat them in the project `.env`: a host or shell value that the project declares identically or through a variable reference is ignored, and the gate then stays closed. A user or agent `.env` value applies only when it is the value in effect. `GJC_COORDINATOR_MCP_REQUIRE_WORKTREE` is a restriction: a project `.env` can turn it on but cannot turn it off.
+
 | Variable | Behavior |
 | --- | --- |
 | `GJC_COORDINATOR_MCP_WORKDIR_ROOTS` | Required allowlist for workdir and artifact paths. `gjc setup hermes` renders absolute normalized paths joined with the platform path delimiter (`:` on POSIX, `;` on Windows). The bridge parser also accepts commas, semicolons, and newlines for legacy manual configs. |
@@ -623,7 +625,7 @@ These are read as runtime signals; they are usually set by the terminal/OS rathe
 
 | Variable                  | Behavior                                                                              |
 | ------------------------- | ------------------------------------------------------------------------------------- |
-| `GJC_NOTIFICATIONS`       | `0` is a hard notification runtime opt-out; `1` explicitly enables the generic current-session path even without a globally configured adapter. |
+| `GJC_NOTIFICATIONS`       | `0` withholds asks, turn content, and idle markers for the life of the process (see [the SDK guide](./sdk.md) for what is still published); `1` explicitly enables the generic current-session path even without a globally configured adapter. |
 | `GJC_NOTIFICATIONS_TOKEN` | An explicit generic current-session opt-in token. It has the same runtime precedence as `GJC_NOTIFICATIONS=1`; it does not supply or override global Telegram credentials. |
 | `GJC_NOTIFICATIONS_STREAM` | `1` forces live assistant-output streaming for this process; `0` / `off` / `false` disables it. Unset or unknown values defer to the global `notifications.telegram.streaming.enabled` preference, which defaults to `true` and activates durable streaming only for a configured Telegram adapter. |
 | `GJC_NOTIFICATIONS_STREAM_INTERVAL_MS` | Minimum interval between live Telegram stream edits; defaults to `500` and clamps to at least `200`. |
@@ -658,7 +660,7 @@ These are read as runtime signals; they are usually set by the terminal/OS rathe
 
 | Variable | Values | Default | Behavior |
 | --- | --- | --- | --- |
-| `GJC_ACP_PERMISSION_MODE` | `prompt`, `auto`, `always-allow` | `prompt` | Controls whether ACP tool calls use the client's permission prompt or the SDK allow policy. `auto` and `always-allow` both allow gated tool calls without prompting. Invalid values fail safely to `prompt`. |
+| `GJC_ACP_PERMISSION_MODE` | `prompt`, `auto`, `always-allow` | `prompt` | Controls whether ACP tool calls use the client's permission prompt or the SDK allow policy. `auto` and `always-allow` both allow gated tool calls without prompting. Invalid values fail safely to `prompt`. A value that comes from a project `.env` is ignored, including one the project builds from another variable. A launching-shell value is kept when the project declares a different value or references a variable that does not hold the same mode; a declaration in any other expanded form (such as `${NAME:-value}`) is treated as the source and falls back to `prompt`. |
 | `GJC_ACP_ABORT_SCOPE` | `turn`, `owned` | `turn` | Selects the C04 terminal-abort scope for ACP `session/cancel`. `turn` (the default) aborts only the active turn and leaves owned work running so its completion can resume the root worker; `owned` also stops exact owned subagents and background tasks. Invalid values fail safely to `turn`. |
 
 ACP client metadata at `_meta.gjc.permissionHandling` takes precedence when the client supplies that field; the process environment is the fallback. The same precedence applies to the cancel scope: `_meta.gjc.abortScope` on the `session/cancel` notification wins over `GJC_ACP_ABORT_SCOPE` (when `_meta.gjc.abortScope` is present but invalid, the value fails safe to `turn` and the environment fallback is not consulted). JetBrains Air custom agents can set the fallback per agent in `acp.json`:
