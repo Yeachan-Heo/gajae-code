@@ -345,9 +345,11 @@ process.stdin.on("data", chunk => {
 		15_000,
 	);
 
-	it.skipIf(process.platform === "win32")(
-		"force-kills a stalled LSP server before the postmortem cleanup deadline",
-		async () => {
+	const withCleanupDeadline = it.each(["default", "300"]);
+	withCleanupDeadline(
+		"force-kills a stalled LSP server before the postmortem cleanup deadline (%s)",
+		async deadlineMs => {
+			if (process.platform === "win32") return;
 			const workspaceDir = TempDir.createSync("@pi-lsp-stalled-shutdown-");
 			const readyPath = path.join(workspaceDir.path(), "ready");
 			const serverPidPath = path.join(workspaceDir.path(), "server.pid");
@@ -402,7 +404,8 @@ setInterval(() => {}, 10_000);
 			`;
 
 			const childEnv: Record<string, string | undefined> = { ...process.env };
-			delete childEnv.GJC_CLEANUP_DEADLINE_MS;
+			if (deadlineMs === "default") delete childEnv.GJC_CLEANUP_DEADLINE_MS;
+			else childEnv.GJC_CLEANUP_DEADLINE_MS = deadlineMs;
 			const child = Bun.spawn([process.execPath, "-e", script], {
 				cwd: path.resolve(import.meta.dir, "../../.."),
 				env: childEnv,
