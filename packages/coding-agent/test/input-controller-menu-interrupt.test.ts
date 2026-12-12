@@ -167,6 +167,28 @@ function mountMenu(
 
 const maintenanceCases = ["manual compact", "manual handoff", "retry", "loader cleanup", "handler cleanup"] as const;
 describe("autocomplete owns Escape before background work", () => {
+	test("idle Escape remapped to app.clear reaches clear on the first press with autocomplete open", async () => {
+		const h = createHarness("ctrl+x", "escape");
+		try {
+			const clear = vi.fn();
+			h.editor.onClear = clear;
+			h.editor.setAutocompleteProvider(
+				new PromptActionAutocompleteProvider([], process.cwd(), [
+					{ id: "test", label: "Test action", description: "Test", keywords: [], execute: () => {} },
+				]),
+			);
+			h.terminal.sendInput("Inspect this #");
+			for (let attempt = 0; attempt < 100 && !h.editor.isShowingAutocomplete(); attempt++) {
+				await Bun.sleep(10);
+			}
+			expect(h.editor.isShowingAutocomplete()).toBe(true);
+			h.terminal.sendInput("\x1b");
+			expect(clear).toHaveBeenCalledTimes(1);
+		} finally {
+			h.close();
+		}
+	});
+
 	for (const action of ["app.message.queue", "app.clipboard.pasteImage"] as const) {
 		test(`Escape dismisses # before ${action} during streaming`, async () => {
 			const h = createHarness("ctrl+x");

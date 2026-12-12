@@ -1,6 +1,7 @@
 import { Editor } from "@gajae-code/tui";
 import type { InteractiveModeContext } from "../types";
 
+/** Matches popup cancellation; callers must give configured app.clear precedence. */
 export function autocompleteOwnsCancellation(
 	editor: Pick<InteractiveModeContext["editor"], "isShowingAutocomplete">,
 	data: string,

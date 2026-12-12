@@ -330,9 +330,10 @@ export class CustomEditor extends Editor {
 			return;
 		}
 
-		// Let the base editor dismiss the popup before any overlapping app shortcut.
+		// The global listener passes idle clear through. Other shortcuts yield to popup cancellation.
 		if (!this.#pasteHandler.hasPendingFrame && autocompleteOwnsCancellation(this, data)) {
-			super.handleInput(data);
+			if (this.onClear && this.#matchesAction(data, "app.clear")) this.onClear();
+			else super.handleInput(data);
 			return;
 		}
 
