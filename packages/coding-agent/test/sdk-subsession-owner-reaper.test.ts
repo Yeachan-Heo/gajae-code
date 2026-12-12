@@ -193,6 +193,54 @@ describe("parent-owned spawn reaping", () => {
 		}
 	});
 
+	it("does not publish invalid parent authority or permit seed admission, and returns no private payload", async () => {
+		const f = await fixture();
+		try {
+			const owner = await f.store.claimOrJoin("invalid-parent", "c".repeat(64));
+			if (owner.kind !== "owner") throw new Error("Expected a new claim");
+			await f.store.persistTransition("invalid-parent", {
+				claimId: owner.claim.claimId,
+				from: "prepared",
+				to: "substrate_starting",
+				childId: "invalid-child",
+			});
+			const invalid = {
+				...f.authority,
+				authorityId: "invalid-authority",
+				claimId: owner.claim.claimId,
+				childId: "invalid-child",
+				lifecycleIdentity: "invalid-parent",
+				ownerKind: "unknown-secret-payload",
+			} as unknown as SpawnAuthorityV1;
+			await expect(
+				f.store.persistTransition("invalid-parent", {
+					claimId: owner.claim.claimId,
+					from: "substrate_starting",
+					to: "authority_active",
+					childId: "invalid-child",
+					authority: invalid,
+				}),
+			).rejects.toMatchObject({
+				code: "invalid_transition",
+				message: "Spawn authority transition was rejected.",
+			});
+			expect(f.store.authority("invalid-parent")).toBeUndefined();
+			expect(f.store.spawnOwnersByChild().has("invalid-child")).toBe(false);
+			await expect(
+				f.store.persistTransition("invalid-parent", {
+					claimId: owner.claim.claimId,
+					from: "authority_active",
+					to: "seed_prepared",
+					seed: { version: 2, phase: "prepared", clientRef: "must-not-run" },
+				}),
+			).rejects.toMatchObject({ code: "stale_transition" });
+			expect(f.store.claim("invalid-parent")?.state).toBe("substrate_starting");
+			await f.store.releaseOwner("invalid-parent");
+		} finally {
+			await f.dispose();
+		}
+	});
+
 	it("rejects incomplete parent pins, unknown owner kinds, and parent fields on legacy master rows", async () => {
 		const f = await fixture();
 		try {
