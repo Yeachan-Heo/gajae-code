@@ -1,7 +1,8 @@
 import * as stream from "node:stream";
-import { type Agent, AgentSideConnection, ndJsonStream, type Stream } from "@agentclientprotocol/sdk";
+import { type AgentConnection, ndJsonStream, type Stream } from "@agentclientprotocol/sdk";
 import { MAX_IMAGE_INPUT_BYTES, MAX_STAGED_PROMPT_IMAGES } from "../../utils/image-limits";
 import { AcpAgent, acpRequestFailure } from "./acp-agent";
+import { type AcpAgentHandlers, connectAcpAgent } from "./acp-connection";
 import type { AcpStartupOptions } from "./startup-options";
 
 /**
@@ -25,7 +26,7 @@ export interface AcpModeOptions {
  * connection boundary keeps that contract in one place instead of asking each method
  * to remember it.
  */
-function withAcpRequestFailures(agent: AcpAgent): Agent {
+function withAcpRequestFailures(agent: AcpAgent): AcpAgentHandlers {
 	const wrapped = new Map<string | symbol, (...args: unknown[]) => unknown>();
 	return new Proxy(agent, {
 		get(target, property) {
@@ -51,11 +52,11 @@ function withAcpRequestFailures(agent: AcpAgent): Agent {
 			wrapped.set(property, wrapper);
 			return wrapper;
 		},
-	}) as unknown as Agent;
+	});
 }
 
-export function createAcpConnection(transport: Stream, options: AcpModeOptions = {}): AgentSideConnection {
-	return new AgentSideConnection(conn => withAcpRequestFailures(new AcpAgent(conn, options)), transport);
+export function createAcpConnection(transport: Stream, options: AcpModeOptions = {}): AgentConnection {
+	return connectAcpAgent(transport, client => withAcpRequestFailures(new AcpAgent(client, options)));
 }
 
 /** Newline-delimited JSON transport to the ACP client. */

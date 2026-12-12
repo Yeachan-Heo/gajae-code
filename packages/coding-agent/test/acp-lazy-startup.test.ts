@@ -56,7 +56,7 @@ describe("ACP lazy startup", () => {
 				(connection as { connection: { close(error?: Error): void } }).connection.close();
 			};
 			closeConnection(agentConnection);
-			closeConnection(serverConnection);
+			serverConnection.close();
 			await Promise.allSettled([agentConnection.closed, serverConnection.closed]);
 		}
 	});

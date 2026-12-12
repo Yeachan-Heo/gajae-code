@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { AgentSideConnection } from "@agentclientprotocol/sdk";
 import { openLifecycleSessionManager } from "../src/commands/sdk";
 import { AcpAgent } from "../src/modes/acp/acp-agent";
+import type { AcpClientPeer } from "../src/modes/acp/acp-connection";
 import { Broker } from "../src/sdk/broker/broker";
 import {
 	deriveLifecycleDeadlines,
@@ -89,7 +89,7 @@ describe("ephemeral lifecycle host startup", () => {
 		const agentDir = path.join(root, "agent");
 		const broker = new Broker({ agentDir });
 		const abort = new AbortController();
-		const agent = new AcpAgent({ signal: abort.signal } as unknown as AgentSideConnection, { agentDir });
+		const agent = new AcpAgent({ signal: abort.signal } as unknown as AcpClientPeer, { agentDir });
 		let client: SdkClient | undefined;
 		let transportStarts = 0;
 		try {

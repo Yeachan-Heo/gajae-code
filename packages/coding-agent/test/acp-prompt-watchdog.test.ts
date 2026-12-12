@@ -1,12 +1,13 @@
 import { expect, setDefaultTimeout, test, vi } from "bun:test";
 import * as crypto from "node:crypto";
 import * as path from "node:path";
-import type { AgentSideConnection, PromptRequest, SessionNotification } from "@agentclientprotocol/sdk";
+import type { PromptRequest, SessionNotification } from "@agentclientprotocol/sdk";
 import { getProviderFirstEventTimeoutFallbackMs } from "@gajae-code/ai/utils/idle-iterator";
 import { logger } from "@gajae-code/utils";
 import { waitForCondition } from "../../utils/test/helpers/wait-for";
 import packageJson from "../package.json" with { type: "json" };
 import { AcpAgent, acpPromptPayload } from "../src/modes/acp/acp-agent";
+import type { AcpClientPeer } from "../src/modes/acp/acp-connection";
 import { AcpSdkAdapter } from "../src/sdk/acp/adapter";
 import { writeBrokerDiscovery } from "../src/sdk/broker/discovery";
 import {
@@ -490,7 +491,7 @@ async function createFixture(options: FixtureOptions = {}): Promise<Fixture> {
 			sessionUpdate: async (update: SessionNotification) => updates.push(update),
 			signal: abort.signal,
 			closed: Promise.withResolvers<void>().promise,
-		} as unknown as AgentSideConnection,
+		} as unknown as AcpClientPeer,
 		{
 			agentDir,
 			promptWatchdogClock: clock,

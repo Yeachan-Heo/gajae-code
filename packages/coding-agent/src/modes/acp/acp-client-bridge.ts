@@ -1,13 +1,11 @@
 /**
- * ACP-side `ClientBridge` implementation. Wraps `AgentSideConnection` so the
+ * ACP-side `ClientBridge` implementation. Wraps the connected client so the
  * `read`/`write`/`bash`/`monitor`/`edit` tools (and the permission gate in
  * `AgentSession`) can route through the client when it advertises the
  * relevant capabilities at `initialize` time.
  */
 import type {
 	PermissionOption as AcpPermissionOption,
-	TerminalHandle as AcpTerminalHandle,
-	AgentSideConnection,
 	ClientCapabilities,
 	RequestPermissionRequest,
 	ToolCallUpdate,
@@ -21,12 +19,13 @@ import type {
 	ClientBridgePermissionToolCall,
 	ClientBridgeTerminalHandle,
 } from "../../session/client-bridge";
+import type { AcpClientPeer, AcpClientTerminal } from "./acp-connection";
 import { resolveAcpPermissionMode } from "./permission-mode";
 
 export { type AcpPermissionMode, resolveAcpPermissionMode } from "./permission-mode";
 
 export function createAcpClientBridge(
-	connection: AgentSideConnection,
+	connection: AcpClientPeer,
 	sessionId: string,
 	clientCapabilities: ClientCapabilities | undefined,
 ): ClientBridge {
@@ -76,7 +75,7 @@ export function createAcpClientBridge(
 }
 
 async function createTerminalHandle(
-	connection: AgentSideConnection,
+	connection: AcpClientPeer,
 	sessionId: string,
 	params: ClientBridgeCreateTerminalParams,
 ): Promise<ClientBridgeTerminalHandle> {
@@ -91,7 +90,7 @@ async function createTerminalHandle(
 	return wrapTerminalHandle(handle);
 }
 
-function wrapTerminalHandle(handle: AcpTerminalHandle): ClientBridgeTerminalHandle {
+function wrapTerminalHandle(handle: AcpClientTerminal): ClientBridgeTerminalHandle {
 	return {
 		terminalId: handle.id,
 		async currentOutput() {
@@ -116,7 +115,7 @@ function wrapTerminalHandle(handle: AcpTerminalHandle): ClientBridgeTerminalHand
 }
 
 async function requestPermission(
-	connection: AgentSideConnection,
+	connection: AcpClientPeer,
 	sessionId: string,
 	toolCall: ClientBridgePermissionToolCall,
 	options: ClientBridgePermissionOption[],

@@ -7,9 +7,10 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentSideConnection, InitializeRequest } from "@agentclientprotocol/sdk";
+import type { InitializeRequest } from "@agentclientprotocol/sdk";
 import { getConfigRootDir, setAgentDir } from "@gajae-code/utils";
 import { AcpAgent } from "../src/modes/acp/acp-agent";
+import type { AcpClientPeer } from "../src/modes/acp/acp-connection";
 import { ACP_TERMINAL_AUTH_FLAG, prepareAcpTerminalAuthArgs } from "../src/modes/acp/terminal-auth";
 import { acpDefinitionSchema, expectAcpStructure } from "./helpers/acp-schema";
 
@@ -44,7 +45,7 @@ async function createAgent(): Promise<AcpAgent> {
 		sessionUpdate: async () => {},
 		signal: abortController.signal,
 		closed: Promise.withResolvers<void>().promise,
-	} as unknown as AgentSideConnection;
+	} as unknown as AcpClientPeer;
 
 	return new AcpAgent(connection, { agentDir });
 }

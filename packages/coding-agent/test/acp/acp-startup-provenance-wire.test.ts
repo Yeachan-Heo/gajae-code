@@ -10,7 +10,6 @@ import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
-	type AgentSideConnection,
 	type Client,
 	ClientSideConnection,
 	type CreateTerminalRequest,
@@ -21,6 +20,7 @@ import {
 } from "@agentclientprotocol/sdk";
 import packageJson from "../../package.json" with { type: "json" };
 import { AcpAgent } from "../../src/modes/acp/acp-agent";
+import type { AcpClientPeer } from "../../src/modes/acp/acp-connection";
 import { brokerProcessIncarnation, writeBrokerDiscovery } from "../../src/sdk/broker/discovery";
 import { startFixtureBrokerWithLeaseForTest } from "../../src/sdk/broker/ensure";
 import { SessionIndex } from "../../src/sdk/broker/session-index";
@@ -309,7 +309,7 @@ describe("ACP startup-control provenance wire oracle", () => {
 				heartbeatAt: Date.now(),
 			});
 			const abort = new AbortController();
-			const agent = new AcpAgent({ signal: abort.signal } as unknown as AgentSideConnection, { agentDir });
+			const agent = new AcpAgent({ signal: abort.signal } as unknown as AcpClientPeer, { agentDir });
 			try {
 				const rejected = agent.newSession({ cwd: workspace, mcpServers: [] });
 				await expect(rejected).rejects.toMatchObject({ code: "unavailable" });

@@ -1,14 +1,10 @@
 import { expect, setDefaultTimeout, test, vi } from "bun:test";
 import * as path from "node:path";
-import {
-	type AgentSideConnection,
-	type PromptRequest,
-	RequestError,
-	type SessionNotification,
-} from "@agentclientprotocol/sdk";
+import { type PromptRequest, RequestError, type SessionNotification } from "@agentclientprotocol/sdk";
 import { logger } from "@gajae-code/utils";
 import packageJson from "../package.json" with { type: "json" };
 import { AcpAgent, acpRequestFailure } from "../src/modes/acp/acp-agent";
+import type { AcpClientPeer } from "../src/modes/acp/acp-connection";
 import { AcpSdkAdapter } from "../src/sdk/acp/adapter";
 import { writeBrokerDiscovery } from "../src/sdk/broker/discovery";
 import { SdkClientError } from "../src/sdk/client";
@@ -651,7 +647,7 @@ async function createFixture(
 			},
 			signal: abort.signal,
 			closed: Promise.withResolvers<void>().promise,
-		} as unknown as AgentSideConnection,
+		} as unknown as AcpClientPeer,
 		{
 			agentDir,
 			...(options.observeTerminalReservation || options.virtualPromptWatchdog

@@ -1,8 +1,6 @@
 import { randomUUID } from "node:crypto";
 import * as path from "node:path";
 import {
-	type Agent,
-	type AgentSideConnection,
 	type AuthenticateRequest,
 	type AuthenticateResponse,
 	type AuthMethod,
@@ -78,6 +76,7 @@ import { findOperatorMessage } from "../../session/operator-error-message";
 import { sessionOwnerHolderSummary } from "../../session/session-owner-holder";
 import { MAX_STAGED_PROMPT_IMAGES } from "../../utils/image-limits";
 import { resolveAcpAbortScope } from "./abort-scope";
+import { ACP_EXTENSION_METHODS, type AcpAgentHandlers, type AcpClientPeer } from "./acp-connection";
 import {
 	type AgentSessionEvent,
 	buildToolCallStartUpdate,
@@ -1862,7 +1861,7 @@ const ACP_PERMISSION_OPTION_KINDS: ReadonlySet<string> = new Set([
 ]);
 const MAX_ACP_PERMISSION_COMMENT_CHARS = 4096;
 
-export function createAcpReverseConnection(connection: AgentSideConnection, sessionId: string): AcpReverseConnection {
+export function createAcpReverseConnection(connection: AcpClientPeer, sessionId: string): AcpReverseConnection {
 	const methods: Record<string, string> = {
 		request: "session/request_permission",
 		"permission.request": "session/request_permission",
@@ -1957,8 +1956,8 @@ type SessionStateCatalog = {
  * endpoint. This class deliberately imports neither AgentSession nor any local
  * runtime host component.
  */
-export class AcpAgent implements Agent {
-	readonly #connection: AgentSideConnection;
+export class AcpAgent implements AcpAgentHandlers {
+	readonly #connection: AcpClientPeer;
 	readonly #agentDir: string;
 	readonly #router: SessionRouter;
 	readonly #pendingRouterAdapters = new Map<string, AcpSdkAdapter>();
@@ -2021,7 +2020,7 @@ export class AcpAgent implements Agent {
 	#disposePromise: Promise<void> | undefined;
 
 	constructor(
-		connection: AgentSideConnection,
+		connection: AcpClientPeer,
 		options?:
 			| {
 					agentDir?: string;
@@ -3778,13 +3777,7 @@ export class AcpAgent implements Agent {
 		// An unrecognized extension method is a protocol failure, not an application
 		// result: it must reach the client as JSON-RPC -32601 rather than a resolved
 		// payload. Recognized `_gjc/*` methods keep their `{ok:false}` result contract.
-		if (
-			method !== "session/set_model" &&
-			method !== "_gjc/sdk/global" &&
-			method !== "_gjc/sdk/control" &&
-			method !== "_gjc/sdk/query"
-		)
-			throw RequestError.methodNotFound(method);
+		if (!ACP_EXTENSION_METHODS.includes(method)) throw RequestError.methodNotFound(method);
 		try {
 			if (method === "session/set_model") {
 				const sessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
@@ -3895,7 +3888,6 @@ export class AcpAgent implements Agent {
 		return true;
 	}
 
-	async extNotification(_method: string, _params: JsonObject): Promise<void> {}
 	get signal(): AbortSignal {
 		return this.#connection.signal;
 	}

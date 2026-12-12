@@ -2,9 +2,10 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { AgentSideConnection, SessionNotification } from "@agentclientprotocol/sdk";
+import type { SessionNotification } from "@agentclientprotocol/sdk";
 import { AUTOROUTING_INACTIVE_WARNING } from "../src/config/autorouting-contract";
 import { AcpAgent } from "../src/modes/acp/acp-agent";
+import type { AcpClientPeer } from "../src/modes/acp/acp-connection";
 import { startFixtureBrokerWithLeaseForTest } from "../src/sdk/broker/ensure";
 import {
 	cleanupFixtureRoots,
@@ -67,7 +68,7 @@ async function runAutoroutingSession(config: string): Promise<{
 			},
 			signal: controller.signal,
 			closed: closed.promise,
-		} as unknown as AgentSideConnection,
+		} as unknown as AcpClientPeer,
 		{ agentDir },
 	);
 	let sessionId: string | undefined;

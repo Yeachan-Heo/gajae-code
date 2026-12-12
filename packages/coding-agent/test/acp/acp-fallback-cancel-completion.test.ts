@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout, spyOn } from "bun:test";
 import * as path from "node:path";
 import {
-	type AgentSideConnection,
 	type Client,
 	ClientSideConnection,
 	type CreateTerminalRequest,
@@ -14,6 +13,7 @@ import {
 	type SessionNotification,
 } from "@agentclientprotocol/sdk";
 import { AcpAgent, acpRequestFailure } from "@gajae-code/coding-agent/modes/acp/acp-agent";
+import type { AcpClientPeer } from "@gajae-code/coding-agent/modes/acp/acp-connection";
 import { createAcpConnection } from "@gajae-code/coding-agent/modes/acp/acp-mode";
 import { TempDir } from "@gajae-code/utils";
 import packageJson from "../../package.json" with { type: "json" };
@@ -210,7 +210,7 @@ describe("ACP production cancellation completion", () => {
 			},
 			signal: connectionAbort.signal,
 			closed: Promise.withResolvers<void>().promise,
-		} as unknown as AgentSideConnection;
+		} as unknown as AcpClientPeer;
 		const acp = new AcpAgent(connection, { agentDir });
 		const created = await bounded(acp.newSession({ cwd, mcpServers: [] }), "new session");
 		// A launch that declares no MCP servers still pays the host's cold start, so it must
@@ -331,7 +331,7 @@ describe("ACP request failure codes", () => {
 	});
 
 	function agent(): AcpAgent {
-		return new AcpAgent({ signal: connectionAbort.signal } as unknown as AgentSideConnection, {
+		return new AcpAgent({ signal: connectionAbort.signal } as unknown as AcpClientPeer, {
 			agentDir: "/tmp",
 		});
 	}
@@ -400,7 +400,7 @@ describe("ACP request failure codes", () => {
 				(connection as { connection: { close(error?: Error): void } }).connection.close();
 			};
 			closeConnection(clientConnection);
-			closeConnection(serverConnection);
+			serverConnection.close();
 			await Promise.allSettled([clientConnection.closed, serverConnection.closed]);
 		}
 	});
@@ -432,7 +432,7 @@ describe("ACP request failure codes", () => {
 				(connection as { connection: { close(error?: Error): void } }).connection.close();
 			};
 			closeConnection(clientConnection);
-			closeConnection(serverConnection);
+			serverConnection.close();
 			await Promise.allSettled([clientConnection.closed, serverConnection.closed]);
 		}
 	});
