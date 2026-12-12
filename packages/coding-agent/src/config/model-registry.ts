@@ -560,6 +560,36 @@ function advertisedDiscoveryInput(item: Record<string, unknown>): Model<Api>["in
 	return advertised.includes("image") ? ["text", "image"] : ["text"];
 }
 
+function impactRelayInput(item: Record<string, unknown>): Model<Api>["input"] | undefined {
+	const architecture = isRecord(item.architecture) ? advertisedDiscoveryInput(item.architecture) : undefined;
+	return (
+		architecture ??
+		(Array.isArray(item.capabilities) && item.capabilities.includes("vision") ? ["text", "image"] : undefined)
+	);
+}
+
+function impactRelayCost(item: Record<string, unknown>): Model<Api>["cost"] | undefined {
+	function rates(values: unknown[], scale: number): Model<Api>["cost"] | undefined {
+		const prices = values.map(value => {
+			if (typeof value === "string" && /^\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i.test(value)) value = Number(value);
+			return typeof value === "number" ? value * scale : Number.NaN;
+		});
+		if (!prices.every(price => Number.isFinite(price) && price >= 0)) return undefined;
+		const [input, output, cacheRead, cacheWrite] = prices;
+		return { input, output, cacheRead, cacheWrite };
+	}
+	const million = item.pricing;
+	if (isRecord(million) && million.unit === "usd_per_1m_tokens") {
+		const cost = rates([million.input, million.output, million.cached_input, million.cache_write], 1);
+		if (cost) return cost;
+	}
+	const token = item.pricing_per_token;
+	if (isRecord(token) && token.currency === "USD") {
+		return rates([token.prompt, token.completion, token.input_cache_read, token.input_cache_write], 1_000_000);
+	}
+	return undefined;
+}
+
 function resolveModelApiOverrideFromDiscovery(
 	providerApi: Api,
 	discovery: ProviderDiscovery,
@@ -6299,6 +6329,10 @@ export class ModelRegistry {
 				(providerConfig.compat as { supportsReasoningEffort?: boolean } | undefined)?.supportsReasoningEffort,
 			);
 			const hasEndpointReasoning = endpointReasoningConfig?.thinking !== undefined;
+			const impactRelay = providerConfig.provider === "impact-relay";
+			const cost = impactRelay ? impactRelayCost(item) : referenceModel?.cost;
+			// Model costs are mandatory. Don't publish an unknown relay rate as free or use upstream prices.
+			if (impactRelay && !cost) continue;
 			const modelBase: Parameters<typeof enrichModelThinking>[0] = {
 				id,
 				name,
@@ -6314,9 +6348,11 @@ export class ModelRegistry {
 				thinking: hasEndpointReasoning
 					? (endpointReasoningConfig!.thinking as ThinkingConfig)
 					: referenceModel?.thinking,
-				input: advertisedDiscoveryInput(item) ?? referenceModel?.input ?? ["text"],
+				input: advertisedDiscoveryInput(item) ??
+					(impactRelay ? impactRelayInput(item) : undefined) ??
+					referenceModel?.input ?? ["text"],
 				output: referenceModel?.output,
-				cost: referenceModel?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				cost: cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 				contextWindow:
 					firstPositiveDiscoveryNumber(
 						item.max_model_len,

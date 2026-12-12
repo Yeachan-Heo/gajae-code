@@ -679,7 +679,7 @@ describe("provider onboarding setup core", () => {
 		expect(findProviderPreset("impactrelay")?.id).toBe("impact-relay");
 	});
 
-	it("routes discovered Impact Relay Claude ids through Chat Completions", async () => {
+	it("preserves Impact Relay routing, vision and USD pricing for discovered models", async () => {
 		const modelsPath = await tempModelsPath();
 		await addApiCompatibleProvider({ preset: "impact-relay", modelsPath });
 		const authStorage = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
@@ -689,15 +689,41 @@ describe("provider onboarding setup core", () => {
 			if (url !== "https://api.impact-relay.com/v1/models") {
 				throw new Error(`Unexpected URL: ${url}`);
 			}
+			const pricing = {
+				unit: "usd_per_1m_tokens",
+				input: 0.1,
+				output: 0.5,
+				cached_input: 0.005,
+				cache_write: 0.125,
+			};
 			// Row shapes copied from the live catalog: Claude rows carry
 			// `owned_by: anthropic`, which auto-detection maps to Anthropic Messages.
 			return new Response(
 				JSON.stringify({
 					object: "list",
 					data: [
-						{ id: "gpt-6.2-sol", object: "model", owned_by: "openai" },
-						{ id: "claude-sonnet-5-5", object: "model", owned_by: "anthropic" },
-						{ id: "deepseek-v4.1-flash-free", object: "model", owned_by: "free" },
+						{ id: "gpt-6.2-sol", object: "model", owned_by: "openai", pricing },
+						{ id: "claude-sonnet-5-5", object: "model", owned_by: "anthropic", pricing },
+						{
+							id: "deepseek-v4.1-flash-free",
+							object: "model",
+							owned_by: "free",
+							pricing: { unit: pricing.unit, input: 0, output: 0, cached_input: 0, cache_write: 0 },
+						},
+						{ id: "relay-vision-fixture", architecture: { input_modalities: ["text", "image"] }, pricing },
+						{
+							id: "relay-token-fixture",
+							capabilities: ["vision"],
+							pricing_per_token: {
+								currency: "USD",
+								prompt: "0.000001",
+								completion: "0.000004",
+								input_cache_read: "0.00000025",
+								input_cache_write: "0.000002",
+							},
+						},
+						{ id: "relay-unpriced" },
+						{ id: "relay-unknown-unit", pricing: { ...pricing, unit: "credits" } },
 					],
 				}),
 				{ status: 200, headers: { "Content-Type": "application/json" } },
@@ -710,6 +736,17 @@ describe("provider onboarding setup core", () => {
 			expect(registry.find("impact-relay", "claude-sonnet-5-5")?.api).toBe("openai-completions");
 			expect(registry.find("impact-relay", "gpt-6.2-sol")?.api).toBe("openai-completions");
 			expect(registry.find("impact-relay", "deepseek-v4.1-flash-free")?.api).toBe("openai-completions");
+			expect(registry.find("impact-relay", "deepseek-v4.1-flash-free")?.cost.input).toBe(0);
+			expect(registry.find("impact-relay", "relay-vision-fixture")).toMatchObject({
+				input: ["text", "image"],
+				cost: { input: 0.1, output: 0.5, cacheRead: 0.005, cacheWrite: 0.125 },
+			});
+			expect(registry.find("impact-relay", "relay-token-fixture")).toMatchObject({
+				input: ["text", "image"],
+				cost: { input: 1, output: 4, cacheRead: 0.25, cacheWrite: 2 },
+			});
+			expect(registry.find("impact-relay", "relay-unpriced")).toBeUndefined();
+			expect(registry.find("impact-relay", "relay-unknown-unit")).toBeUndefined();
 		} finally {
 			authStorage.close();
 		}

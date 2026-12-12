@@ -275,6 +275,8 @@ The WorldRouter preset uses OpenAI-compatible Chat Completions and discovers mod
 
 The Impact Relay preset (alias: `impactrelay`) writes an OpenAI-compatible custom provider named `impact-relay` for [Impact Relay](https://impact-relay.com), an OpenAI-compatible multi-model gateway; model ids are plain slugs such as `gpt-6.2-sol`, `claude-sonnet-5-5` or `deepseek-v4.1-flash-free` discovered live from the public `/v1/models` route, so no models are hardcoded. Every row in that catalog is a text-output chat model. The preset sets `discovery.apiByModelPrefix` so `claude-*` ids stay on Chat Completions: the catalog reports them with `owned_by: anthropic`, which would otherwise select the Anthropic Messages transport against the `/v1` base URL. Create a key at https://impact-relay.com/api-keys.
 
+Impact Relay discovery reads image support and USD token rates from the catalog, including cache reads and writes. It skips models without complete, recognized pricing rather than reporting them as free. Explicit zero rates are valid.
+
 ## Signed remote preset registry
 
 GJC ships its embedded model metadata and profiles as an immutable bootstrap fallback, then overlays a separately published signed registry before applying local configuration:
