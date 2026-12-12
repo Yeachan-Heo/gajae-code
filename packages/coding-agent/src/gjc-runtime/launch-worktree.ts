@@ -285,6 +285,9 @@ function ensureRepositoryBucketIgnored(repoRoot: string, bucketPath: string): vo
 			stderr: "pipe",
 		});
 		if (result.exitCode === 0) return;
+		if (result.exitCode === 1) continue;
+		const stderr = sanitizeWorktreeDiagnostic(result.stderr.toString().trim());
+		throw new Error(stderr || `git check-ignore failed (exit ${result.exitCode})`);
 	}
 	throw new LaunchWorktreeRefusal(
 		[

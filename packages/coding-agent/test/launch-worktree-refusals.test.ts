@@ -23,7 +23,7 @@ function defaultWorktreePath(cwd: string, args: string[]): string {
 	}
 }
 
-async function launchFixture(root: TempDir, args: string[], ignoreRule?: string) {
+async function launchFixture(root: TempDir, args: string[], bucket?: { ignoreRule: string } | { symlink: string }) {
 	const cwd = root.join("repo");
 	const agentDir = root.join("agent");
 	const env = {
@@ -36,9 +36,12 @@ async function launchFixture(root: TempDir, args: string[], ignoreRule?: string)
 	for (const dir of [cwd, env.HOME, env.TMPDIR]) await fs.mkdir(dir);
 	const git = (...args: string[]) => $`git ${args}`.cwd(cwd).env(env).quiet();
 	await git("init", "-q", "-b", "main");
-	if (ignoreRule) {
-		await Bun.write(path.join(cwd, ".gitignore"), ignoreRule);
+	if (bucket && "ignoreRule" in bucket) {
+		await Bun.write(path.join(cwd, ".gitignore"), bucket.ignoreRule);
 		await git("add", ".gitignore");
+	} else if (bucket) {
+		await fs.symlink(bucket.symlink, path.join(cwd, ".worktrees"), "dir");
+		await git("add", ".worktrees");
 	}
 	await git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "init");
 	const worktrees = await git("worktree", "list", "--porcelain").text();
@@ -88,13 +91,26 @@ describe("worktree launch refusals", () => {
 		expect(await fs.exists(lockDir)).toBe(false);
 	}, 30_000);
 
+	it.skipIf(process.platform === "win32")(
+		"preserves a fatal check-ignore diagnostic after a normal miss",
+		async () => {
+			await using root = await TempDir.create("@gjc-worktree-refusal-");
+			// Git accepts the link itself but rejects the nested probe beyond it.
+			const { lockDir, launch } = await launchFixture(root, ["-w", "demo"], { symlink: "." });
+			const { stderr } = await launch();
+			expect(stderr).toContain("[Uncaught Exception]");
+			expect(stderr).toContain("beyond a symbolic link");
+			expect(stderr).not.toContain("worktree_bucket_not_ignored");
+			expect(await fs.exists(lockDir)).toBe(false);
+		},
+		30_000,
+	);
+
 	it("leaves the holder's reservation intact across repeated refusals", async () => {
 		await using root = await TempDir.create("@gjc-worktree-refusal-");
-		const { agentDir, worktreePath, lockDir, expectRefusal } = await launchFixture(
-			root,
-			["-w", "taken"],
-			"/.worktrees/\n",
-		);
+		const { agentDir, worktreePath, lockDir, expectRefusal } = await launchFixture(root, ["-w", "taken"], {
+			ignoreRule: "/.worktrees/\n",
+		});
 		const holder = await reserveLaunchWorktree(agentDir, worktreePath);
 		if (!holder) throw new Error("Expected to reserve the test worktree");
 		try {
