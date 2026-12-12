@@ -1891,6 +1891,8 @@ export async function prepareModelProfileActivation(
 			const disabledOnly = new Set(
 				[...disabled].filter(provider => {
 					if (authenticationProbeProviders.has(provider)) return authenticatedProviders.includes(provider);
+					// Generic auth can see another account that cannot replace a stale session pin.
+					if (isSessionCredentialPinBlocking(options.modelRegistry, provider, credentialSessionId)) return false;
 					return (
 						options.modelRegistry.isCredentiallessProvider?.(provider) ||
 						options.modelRegistry.hasUsableAuthForProvider?.(provider, credentialSessionId)

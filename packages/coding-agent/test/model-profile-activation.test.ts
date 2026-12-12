@@ -3759,6 +3759,28 @@ describe("model profile activation", () => {
 		});
 	}
 
+	test("a disabled bare alias keeps the credential error when another account cannot replace a stale pin", async () => {
+		const options = disabledAliasFixture("route", "vendor/route", "vendor/unrelated");
+		const modelRegistry = {
+			...options.modelRegistry,
+			authStorage: {
+				hasRuntimeApiKey: () => false,
+				hasLiteralConfigApiKey: () => false,
+				hasSessionCredentialUnavailable: (provider: string, scopeId?: string) =>
+					provider === "provider-a" && scopeId === "pinned-scope",
+			} as unknown as AuthStorage,
+		};
+		const session = { ...options.session, credentialSessionId: "pinned-scope" };
+		await expect(prepareModelProfileActivation({ ...options, session, modelRegistry })).rejects.toMatchObject({
+			code: "authentication_failed",
+			providers: ["provider-a"],
+		});
+		await expect(prepareModelProfileActivation({ ...options, modelRegistry })).rejects.toMatchObject({
+			code: "invalid_input",
+			message: expect.stringMatching(/disabled.*provider-a/i),
+		});
+	});
+
 	test("a disabled literal alias takes precedence over a shorter alias missing credentials", async () => {
 		const options = disabledAliasFixture(["provider-a/default", "route:high"], "vendor/route:high", "vendor/route");
 		await expect(prepareModelProfileActivation(options)).rejects.toMatchObject({
