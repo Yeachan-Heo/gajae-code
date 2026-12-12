@@ -262,7 +262,6 @@ import {
 	getModelAssignmentPatches,
 	getModelProfileAssignmentMaterializationPatches,
 	ModelProfileCredentialError,
-	ModelProfileUnknownProviderError,
 	materializeActiveModelProfileAssignment,
 	type PreparedModelProfileActivation,
 	prepareModelProfileActivation,
@@ -24785,7 +24784,7 @@ export class AgentSession {
 		} catch (error) {
 			// C53 is generic-safe: neither the code nor the message may reveal
 			// whether a disabled provider has credentials, even at preflight.
-			if (error instanceof ModelProfileCredentialError && !(error instanceof ModelProfileUnknownProviderError)) {
+			if (error instanceof ModelProfileCredentialError && error.hasDisabledCandidate) {
 				throw Object.assign(
 					new Error("Model profile unavailable. Check provider settings or choose another profile."),
 					{

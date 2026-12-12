@@ -99,6 +99,10 @@ async function fixture(): Promise<ProfileFixture> {
 				},
 			},
 			profiles: {
+				mixed: {
+					required_providers: [provider, "openai"],
+					model_mapping: { default: selectedSelector },
+				},
 				previous: {
 					required_providers: [provider],
 					model_mapping: { default: initialSelector, executor: selectedSelector },
@@ -219,7 +223,34 @@ async function reopen(f: ProfileFixture): Promise<SessionManager> {
 }
 
 describe("model profile activation in a managed session", () => {
+	it("C53 keeps enabled provider failures recoverable through ACP and retries after login", async () => {
+		const f = await fixture();
+		f.settings.setDisabledProviders(["openai"]);
+		f.registry.authStorage.removeRuntimeApiKey(provider);
+		const row = findOperation("control", "model.profile.set");
+		const surface = { setModelProfile: id => f.session.activateModelProfileForControl(id) } as ControlSurface;
+		const request = { id: "select", operation: "model.profile.set", input: { id: profileName } };
+		const { error } = await dispatchControl(surface, row, request);
+		if (!error) throw new Error("Expected a profile activation error");
+		expect(error.code).toBe("authentication_failed");
+		expect(error.message).toContain("/login");
+		expect(acpRequestFailure(new AcpSdkAdapterError(error.code, error.message))).toMatchObject({ code: -32000 });
+		f.registry.authStorage.setRuntimeApiKey(provider, "shared-profile-test-key");
+		expect(await dispatchControl(surface, row, request)).toMatchObject({ ok: true, result: true });
+	});
+
 	for (const authenticated of [true, false]) {
+		it(`C53 redacts mixed profiles with missing enabled credentials (disabled authenticated: ${authenticated})`, async () => {
+			const f = await fixture();
+			f.settings.setDisabledProviders(["openai"]);
+			f.registry.authStorage.removeRuntimeApiKey(provider);
+			if (authenticated) f.registry.authStorage.setRuntimeApiKey("openai", "mixed-test-key");
+			await expect(f.session.activateModelProfileForControl("mixed")).rejects.toMatchObject({
+				code: "invalid_input",
+				message: "Model profile unavailable. Check provider settings or choose another profile.",
+			});
+		});
+
 		it(`C53 preserves bindings and redacts disabled provider errors for ACP (authenticated: ${authenticated})`, async () => {
 			const code = "invalid_input";
 			const f = await fixture();

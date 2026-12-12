@@ -788,6 +788,7 @@ export async function materializeActiveModelProfileAssignments(
 
 export class ModelProfileCredentialError extends Error {
 	readonly code: string = "authentication_failed";
+	hasDisabledCandidate = false;
 	readonly profileLabel: string;
 	readonly providers: readonly string[];
 	readonly role: string | undefined;
@@ -1725,6 +1726,7 @@ export async function prepareModelProfileActivation(
 	// provider's sticky variant cannot win the new profile's resolution.
 	if (!options.preserveCanonicalVariant) options.modelRegistry.clearCanonicalVariant?.(options.session.sessionId);
 
+	let candidates: ReadonlySet<string> | undefined;
 	try {
 		const requiredProviders = aggregateModelProfileRequiredProviders(profile.requiredProviders, profile);
 		const alternativeGroups = profile.alternativeProviderGroups ?? [];
@@ -1735,6 +1737,7 @@ export async function prepareModelProfileActivation(
 			...alternativeSet,
 			...deriveModelProfileMappedProviders(profile),
 		]);
+		candidates = authenticationProbeProviders;
 		// A required provider this build cannot know is a build/config mismatch,
 		// not a credential gap: diagnose it before any auth probing so the user
 		// is never sent to /login for a provider this binary cannot serve (for
@@ -2148,6 +2151,12 @@ export async function prepareModelProfileActivation(
 			throw incompleteModelProfileRollbackError("preparation", "profile preflight", error, [
 				{ stage: "restore canonical model variant", error: rollbackError },
 			]);
+		}
+		if (error instanceof ModelProfileCredentialError && !(error instanceof ModelProfileUnknownProviderError)) {
+			// A disabled candidate with credentials won't appear in the missing list.
+			error.hasDisabledCandidate = options.settings
+				.get("disabledProviders")
+				.some(provider => candidates?.has(provider) || error.providers.includes(provider));
 		}
 		throw error;
 	}
