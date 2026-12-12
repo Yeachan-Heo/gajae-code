@@ -513,6 +513,37 @@ describe("provider onboarding setup core", () => {
 		expect(findProviderPreset("atlara-ai")?.id).toBe("atlara");
 	});
 
+	it("adds airub with automatic discovery", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({ preset: "airub", modelsPath });
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as {
+			providers?: Record<
+				string,
+				{
+					baseUrl?: string;
+					api?: string;
+					apiKeyEnv?: string;
+					discovery?: unknown;
+					models?: Array<{ id: string }>;
+				}
+			>;
+		};
+		const provider = parsed.providers?.airub;
+
+		expect(result.providerId).toBe("airub");
+		expect(result.presetName).toBe("airub");
+		expect(provider).toMatchObject({
+			baseUrl: "https://api.airub.ru/v1",
+			api: "openai-completions",
+			apiKeyEnv: "AIRUB_API_KEY",
+			discovery: { type: "openai-models-list" },
+		});
+		expect(result.modelIds).toEqual([]);
+		expect(formatProviderSetupResult(result)).toContain("Models: discovered automatically");
+		expect(provider?.models).toBeUndefined();
+		expect(findProviderPreset("airub-ru")?.id).toBe("airub");
+	});
+
 	it("adds Standard Compute with automatic discovery", async () => {
 		const modelsPath = await tempModelsPath();
 		const result = await addApiCompatibleProvider({ preset: "standardcompute", modelsPath });
