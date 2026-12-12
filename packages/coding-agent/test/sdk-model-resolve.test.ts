@@ -309,7 +309,38 @@ test("help and usage retain public envelopes without writing HOME", async () => 
 	});
 });
 
-test("fresh HOME alias choice matches the unchanged session model resolver", async () => {
+for (const [label, prefix] of [
+	["strict JSON", " \n"],
+	["comment", "// ignored by JSONC\n"],
+	["non-JSON whitespace", "\u00a0"],
+] as const) {
+	test(`legacy models.json follows startup parsing without migration: ${label}`, async () => {
+		await fixture(true, async home => {
+			const profiles = { legacy: { required_providers: [], model_mapping: { default: "openai/gpt-4o" } } };
+			await Bun.write(path.join(home, "agent/models.json"), prefix + JSON.stringify({ profiles }));
+			const before = await snapshot(home);
+			const { code, value } = await run(home, ["--profile", "legacy"]);
+			expect(code).toBe(0);
+			if (label === "strict JSON") {
+				expect(value.status).toBe("resolved");
+				expect(value.model).toBe("gpt-4o");
+			} else {
+				expect(value.status).toBe("unverified");
+				expect(value.message).toContain("registry");
+				expect(value.model).toBeUndefined();
+			}
+			expect(await snapshot(home)).toEqual(before);
+		});
+	});
+}
+
+test.each([
+	"gpt-4o",
+	"sonnet",
+	"gpt-4o-m",
+	"openrouter/openai/gpt-4o:extended",
+	"sonnet:high",
+])("fresh HOME alias choice matches the session model resolver: %s", async selector => {
 	await fixture(false, async home => {
 		const auth = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
 		const agentDir = path.join(home, "agent");
@@ -320,28 +351,31 @@ test("fresh HOME alias choice matches the unchanged session model resolver", asy
 			readModelCache: () => null,
 		});
 		try {
-			for (const selector of ["gpt-4o", "sonnet", "gpt-4o-m", "openrouter/openai/gpt-4o:extended", "sonnet:high"]) {
-				const expected = resolveCliModel({ cliModel: selector, modelRegistry: registry });
-				expect(expected.model).toBeDefined();
-				const result = await run(home, [selector]);
-				expect(result.value.status).toBe("resolved");
-				expect(result.value.provider).toBe(expected.model!.provider);
-				expect(result.value.model).toBe(expected.model!.id);
-				expect(result.value.candidates).toContainEqual({
-					provider: expected.model!.provider,
-					model: expected.model!.id,
-				});
-			}
-			const model = registry.getAll().find(entry => entry.provider === "openai" && entry.id === "gpt-4o")!;
-			const isolated = { getAll: () => [model] };
-			const evidence = cliModelMatchEvidence("gpt-4o:high", isolated, "preset-equivalent");
-			expect(evidence.candidates).toEqual([{ provider: "openai", model: "gpt-4o" }]);
-			expect(evidence.multiple).toBe(false);
+			const expected = resolveCliModel({ cliModel: selector, modelRegistry: registry });
+			expect(expected.model).toBeDefined();
+			const before = await snapshot(home);
+			const result = await run(home, [selector]);
+			expect(await snapshot(home)).toEqual(before);
+			expect(result.value.status).toBe("resolved");
+			expect(result.value.provider).toBe(expected.model!.provider);
+			expect(result.value.model).toBe(expected.model!.id);
+			expect(result.value.candidates).toContainEqual({
+				provider: expected.model!.provider,
+				model: expected.model!.id,
+			});
 		} finally {
 			await registry.dispose();
 			auth.close();
 		}
 	});
+});
+
+test("thinking suffix does not duplicate an isolated model candidate", () => {
+	const model = getBundledModel("openai", "gpt-4o")!;
+	const isolated = { getAll: () => [model] };
+	const evidence = cliModelMatchEvidence("gpt-4o:high", isolated, "preset-equivalent");
+	expect(evidence.candidates).toEqual([{ provider: "openai", model: "gpt-4o" }]);
+	expect(evidence.multiple).toBe(false);
 });
 
 test("a disabled provider remains semantically resolvable but is not configured for use", async () => {

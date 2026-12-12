@@ -211,6 +211,7 @@ export class ConfigFile<T> implements IConfigFile<T> {
 	#cache?: LoadResult<T>;
 	#auxValidate?: (value: T) => void;
 	#pendingMigration?: string;
+	readonly #legacyJson: boolean = false;
 
 	constructor(
 		readonly id: string,
@@ -223,7 +224,10 @@ export class ConfigFile<T> implements IConfigFile<T> {
 			const jsonPath = `${configPath.slice(0, configPath.lastIndexOf("."))}.json`;
 			if (migration === "eager") migrateJsonToYml(jsonPath, configPath);
 			else if (migration === "on-load") this.#pendingMigration = jsonPath;
-			else if (!ymlPathPresent(configPath) && fs.existsSync(jsonPath)) this.#basePath = jsonPath;
+			else if (!ymlPathPresent(configPath) && fs.existsSync(jsonPath)) {
+				this.#basePath = jsonPath;
+				this.#legacyJson = true;
+			}
 		} else if (configPath.endsWith(".json") || configPath.endsWith(".jsonc")) {
 			// JSON configs are still supported without migration.
 		} else {
@@ -284,13 +288,16 @@ export class ConfigFile<T> implements IConfigFile<T> {
 		}
 
 		try {
-			const content = fs.readFileSync(this.path(), "utf-8").trim();
+			const content = fs.readFileSync(this.path(), "utf-8");
 
 			let parsed: unknown;
-			if (this.#basePath.endsWith(".json") || this.#basePath.endsWith(".jsonc")) {
-				parsed = JSONC.parse(content);
+			if (this.#legacyJson) {
+				// Match migrateJsonToYml's strict parser and untrimmed input without writing YAML.
+				parsed = JSON.parse(content);
+			} else if (this.#basePath.endsWith(".json") || this.#basePath.endsWith(".jsonc")) {
+				parsed = JSONC.parse(content.trim());
 			} else if (this.#basePath.endsWith(".yml") || this.#basePath.endsWith(".yaml")) {
-				parsed = YAML.parse(content);
+				parsed = YAML.parse(content.trim());
 			} else {
 				throw new Error(`Invalid config file path: ${this.#basePath}`);
 			}
