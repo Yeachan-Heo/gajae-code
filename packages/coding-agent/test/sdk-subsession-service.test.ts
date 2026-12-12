@@ -1,0 +1,297 @@
+import { describe, expect, test } from "bun:test";
+import { type SubsessionChild, SubsessionService, type SubsessionTurn } from "../src/sdk/subsession-service";
+import type { TurnResultPage } from "../src/sdk/turn-result";
+
+function childFixture(sessionId: string) {
+	const initialTurn = Object.freeze({
+		clientRef: `${sessionId}-seed`,
+		commandId: `${sessionId}-command`,
+		turnId: `${sessionId}-turn`,
+	});
+	const listeners = new Set<() => void>();
+	const prompts: { text: string; clientRef: string }[] = [];
+	const cancellations: SubsessionTurn[] = [];
+	let closes = 0;
+	let lookups = 0;
+	let lookup: () => Promise<TurnResultPage> = async () => ({ status: "in_flight" });
+	const child: SubsessionChild = {
+		sessionId,
+		cwd: "/workspace",
+		transcriptRef: `session:${sessionId}`,
+		initialTurn,
+		prompt: async (text, clientRef) => {
+			prompts.push({ text, clientRef });
+			return { clientRef, commandId: `${clientRef}-command`, turnId: `${clientRef}-turn` };
+		},
+		steer: async () => "queued",
+		result: async () => {
+			lookups++;
+			return await lookup();
+		},
+		read: async () => ({ entries: [], truncated: false, retentionGap: false }),
+		subscribe: listener => {
+			listeners.add(listener);
+			return () => {
+				listeners.delete(listener);
+			};
+		},
+		cancelTurn: async turn => {
+			cancellations.push(turn);
+			return "cancelled";
+		},
+		close: async () => {
+			closes++;
+			return "closed";
+		},
+	};
+	return {
+		child,
+		prompts,
+		cancellations,
+		listeners,
+		get closes() {
+			return closes;
+		},
+		get lookups() {
+			return lookups;
+		},
+		setLookup(value: () => Promise<TurnResultPage>) {
+			lookup = value;
+		},
+		emit() {
+			for (const listener of listeners) listener();
+		},
+	};
+}
+
+const seed = { requestKey: "tool-call-1", prompt: "Investigate." };
+
+describe("SubsessionService ownership and observation", () => {
+	test("two children have distinct handles; another parent cannot borrow either handle", async () => {
+		const first = childFixture("first");
+		const second = childFixture("second");
+		let count = 0;
+		const parent = new SubsessionService({ spawn: async () => (count++ === 0 ? first.child : second.child) });
+		const foreign = new SubsessionService({ spawn: async () => first.child });
+		const a = await parent.spawn(seed);
+		const b = await parent.spawn({ ...seed, requestKey: "tool-call-2" });
+		expect(a.handle).not.toBe(b.handle);
+		expect(a.handle).not.toBe(a.sessionId);
+		expect(() => foreign.prompt(a.handle, "intrude", "other-call")).toThrow("does not own");
+		await expect(foreign.cancel(b.handle, { scope: "session" })).rejects.toThrow("does not own");
+		expect(first.prompts).toHaveLength(0);
+		expect(second.closes).toBe(0);
+		await parent.dispose();
+	});
+
+	test("unissued and cross-child turns are rejected before querying, steering or cancelling", async () => {
+		const fixture = childFixture("one");
+		const service = new SubsessionService({ spawn: async () => fixture.child });
+		const receipt = await service.spawn(seed);
+		const forged = { ...receipt.initialTurn, commandId: "human-command" };
+		await expect(service.result(receipt.handle, forged)).rejects.toThrow("did not submit");
+		await expect(service.steer(receipt.handle, forged, "intrude", "s1")).rejects.toThrow("did not submit");
+		await expect(service.cancel(receipt.handle, { scope: "turn", turn: forged })).rejects.toThrow("did not submit");
+		expect(fixture.lookups).toBe(0);
+		expect(fixture.cancellations).toHaveLength(0);
+		await service.dispose();
+	});
+
+	test("concurrent seed and prompt replay do not submit twice; changed input conflicts", async () => {
+		const fixture = childFixture("one");
+		let launches = 0;
+		const service = new SubsessionService({
+			spawn: async () => {
+				launches++;
+				return fixture.child;
+			},
+		});
+		const [a, b] = await Promise.all([service.spawn(seed), service.spawn({ ...seed })]);
+		expect(a).toEqual(b);
+		expect(launches).toBe(1);
+		expect(() => service.spawn({ ...seed, prompt: "different" })).toThrow("different spawn");
+		const [first, replay] = await Promise.all([
+			service.prompt(a.handle, "continue", "next"),
+			service.prompt(a.handle, "continue", "next"),
+		]);
+		expect(first).toEqual(replay);
+		expect(fixture.prompts).toHaveLength(1);
+		expect(() => service.prompt(a.handle, "changed", "next")).toThrow("different prompt");
+		await service.dispose();
+	});
+
+	test("wait subscribes before query and reconciles an event during the query", async () => {
+		const fixture = childFixture("one");
+		const service = new SubsessionService({ spawn: async () => fixture.child });
+		const receipt = await service.spawn(seed);
+		fixture.setLookup(async () => {
+			expect(fixture.listeners.size).toBe(1);
+			if (fixture.lookups === 1) {
+				fixture.emit();
+				return { status: "in_flight" };
+			}
+			return { status: "terminal_ok" };
+		});
+		expect(await service.wait(receipt.handle, receipt.initialTurn)).toMatchObject({
+			status: "terminal",
+			result: { status: "terminal_ok" },
+		});
+		expect(fixture.lookups).toBe(2);
+		expect(fixture.listeners.size).toBe(0);
+		await service.dispose();
+	});
+
+	test("wait timeout bounds even a hung query and never cancels the child", async () => {
+		const fixture = childFixture("one");
+		const pending = Promise.withResolvers<TurnResultPage>();
+		fixture.setLookup(() => pending.promise);
+		const service = new SubsessionService({ spawn: async () => fixture.child });
+		const receipt = await service.spawn(seed);
+		expect(await service.wait(receipt.handle, receipt.initialTurn, 1)).toEqual({ status: "timeout" });
+		expect(fixture.cancellations).toHaveLength(0);
+		expect(fixture.closes).toBe(0);
+		expect(fixture.listeners.size).toBe(0);
+		pending.resolve({ status: "terminal_ok" });
+		await service.dispose();
+	});
+
+	test("wait removes its subscription when the durable query fails", async () => {
+		const fixture = childFixture("one");
+		fixture.setLookup(async () => {
+			throw new Error("disconnected");
+		});
+		const service = new SubsessionService({ spawn: async () => fixture.child });
+		const receipt = await service.spawn(seed);
+		await expect(service.wait(receipt.handle, receipt.initialTurn)).rejects.toThrow("disconnected");
+		expect(fixture.listeners.size).toBe(0);
+		expect(fixture.cancellations).toHaveLength(0);
+		await service.dispose();
+	});
+
+	test("dispose captures an in-flight admission, closes it once and rejects new work", async () => {
+		const fixture = childFixture("one");
+		const admission = Promise.withResolvers<SubsessionChild>();
+		const service = new SubsessionService({ spawn: () => admission.promise });
+		const spawn = service.spawn(seed);
+		const disposal = service.dispose();
+		expect(service.dispose()).toBe(disposal);
+		expect(() => service.spawn({ ...seed, requestKey: "late" })).toThrow("parent session is closing");
+		admission.resolve(fixture.child);
+		const receipt = await spawn;
+		expect(receipt.hostState).toBe("closed");
+		expect(await disposal).toEqual([receipt]);
+		expect(fixture.closes).toBe(1);
+		expect(() => service.prompt(receipt.handle, "late", "late")).toThrow("parent session is closing");
+	});
+
+	test("startup failure does not prevent disposal of another admitted child", async () => {
+		const fixture = childFixture("one");
+		let attempts = 0;
+		const service = new SubsessionService({
+			spawn: async () => {
+				if (attempts++ === 0) throw new Error("startup failed");
+				return fixture.child;
+			},
+		});
+		await expect(service.spawn(seed)).rejects.toThrow("startup failed");
+		await service.spawn({ ...seed, requestKey: "second" });
+		expect(await service.dispose()).toMatchObject([{ sessionId: "one", hostState: "closed" }]);
+		expect(fixture.closes).toBe(1);
+	});
+
+	test("close failure is retained as uncertainty and does not skip siblings", async () => {
+		const first = childFixture("one");
+		const second = childFixture("two");
+		first.child.close = async () => {
+			throw new Error("broker unavailable");
+		};
+		let count = 0;
+		const service = new SubsessionService({ spawn: async () => (count++ === 0 ? first.child : second.child) });
+		await service.spawn(seed);
+		await service.spawn({ ...seed, requestKey: "second" });
+		expect(await service.dispose()).toMatchObject([{ hostState: "uncertain" }, { hostState: "closed" }]);
+		expect(second.closes).toBe(1);
+	});
+
+	test("result correlation is exact and content is UTF-8 bounded without copying backend authority", async () => {
+		const fixture = childFixture("one");
+		const service = new SubsessionService({ spawn: async () => fixture.child });
+		const receipt = await service.spawn(seed);
+		fixture.setLookup(async () => ({ status: "terminal_ok", commandId: "foreign" }));
+		await expect(service.result(receipt.handle, receipt.initialTurn)).rejects.toThrow("mismatched turn");
+		fixture.setLookup(async () => ({
+			status: "terminal_ok",
+			outcome: { token: "secret-do-not-export" },
+			content: { version: 1, type: "text", text: "界".repeat(10_000), byteLength: 30_000, truncated: false },
+		}));
+		const result = await service.result(receipt.handle, receipt.initialTurn);
+		expect(result.content?.truncated).toBe(true);
+		expect(result.content?.byteLength).toBeLessThanOrEqual(16_384);
+		expect(result.content?.text).not.toContain("�");
+		expect(JSON.stringify(result)).not.toContain("secret-do-not-export");
+		expect(result).not.toHaveProperty("outcome");
+		await service.dispose();
+	});
+
+	test("list is bounded, retains closed children and gives an explicit continuation", async () => {
+		let count = 0;
+		const service = new SubsessionService({ spawn: async () => childFixture(`${++count}`).child });
+		const first = await service.spawn(seed);
+		await service.spawn({ ...seed, requestKey: "second" });
+		await service.cancel(first.handle, { scope: "session" });
+		const page = service.list({ limit: 1 });
+		expect(page.children).toMatchObject([{ sessionId: "1", hostState: "closed" }]);
+		expect(page.nextOffset).toBe(1);
+		expect(service.list({ offset: page.nextOffset, limit: 1 }).children).toMatchObject([{ sessionId: "2" }]);
+		expect(() => service.list({ limit: 101 })).toThrow("limit");
+		expect(() => service.list({ offset: -1 })).toThrow("offset");
+		await service.dispose();
+	});
+
+	test("transcript pages project safe fields and preserve cursor and gap evidence", async () => {
+		const fixture = childFixture("one");
+		fixture.child.read = async input => {
+			expect(input).toEqual({ cursor: "prior", limit: 1, maxBytes: 32_768 });
+			return {
+				entries: [{ id: "entry-1", text: "partial tool output", token: "private" }],
+				cursor: "next",
+				truncated: true,
+				retentionGap: true,
+				endpoint: "private",
+			};
+		};
+		const service = new SubsessionService({ spawn: async () => fixture.child });
+		const receipt = await service.spawn(seed);
+		expect(await service.read(receipt.handle, { cursor: "prior", limit: 1 })).toEqual({
+			entries: [{ id: "entry-1", text: "partial tool output" }],
+			cursor: "next",
+			truncated: true,
+			retentionGap: true,
+		});
+		fixture.child.read = async () => ({
+			entries: [{ id: "entry-1", text: "x".repeat(32_769) }],
+			truncated: false,
+			retentionGap: false,
+		});
+		await expect(service.read(receipt.handle)).rejects.toThrow("transcript page bound");
+		await service.dispose();
+	});
+
+	test("retention capacity counts in-flight admissions instead of racing the bound", async () => {
+		const service = new SubsessionService({ spawn: async input => childFixture(input.requestKey).child });
+		const spawns = Array.from({ length: 256 }, (_, index) => service.spawn({ ...seed, requestKey: String(index) }));
+		expect(() => service.spawn({ ...seed, requestKey: "over-capacity" })).toThrow("retained child limit");
+		await Promise.all(spawns);
+		expect(await service.dispose()).toHaveLength(256);
+	});
+
+	test("owned cancellation forwards only the issued exact turn", async () => {
+		const fixture = childFixture("one");
+		const service = new SubsessionService({ spawn: async () => fixture.child });
+		const receipt = await service.spawn(seed);
+		expect(await service.cancel(receipt.handle, { scope: "turn", turn: receipt.initialTurn })).toBe("cancelled");
+		expect(fixture.cancellations).toEqual([receipt.initialTurn]);
+		expect(fixture.closes).toBe(0);
+		await service.dispose();
+	});
+});
