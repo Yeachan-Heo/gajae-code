@@ -289,7 +289,7 @@ export class GoalModeController {
 		if (await this.ctx.session.isGoalRunCancelled()) {
 			this.ctx.session.setGoalModeState(undefined);
 			await this.exit({ reason: "dropped", silent: true });
-			return true;
+			return sessionContext.mode === "goal" || sessionContext.mode === "goal_paused";
 		}
 		const goalEnabled = this.ctx.session.settings.get("goal.enabled");
 		if (!goalEnabled && (sessionContext.mode === "goal" || sessionContext.mode === "goal_paused")) {

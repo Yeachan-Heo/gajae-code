@@ -286,6 +286,18 @@ describe("human-authoritative Ultragoal stop", () => {
 		await expect(h.session.goalRuntime.createGoal({ objective: "recreate" })).rejects.toThrow("cancelled");
 	});
 
+	test("writes without a session return the CLI session hint", async () => {
+		const previous = process.env.GJC_SESSION_ID;
+		delete process.env.GJC_SESSION_ID;
+		try {
+			const result = await runNativeUltragoalCommand(["create-goals", "--brief", "new plan"]);
+			expect(result.status).toBe(1);
+			expect(result.stderr).toContain("set GJC_SESSION_ID");
+		} finally {
+			if (previous !== undefined) process.env.GJC_SESSION_ID = previous;
+		}
+	});
+
 	test("status reconciliation respects durable cancellation without completing unfinished goals", async () => {
 		const h = await harness();
 		await h.drop();
@@ -298,9 +310,9 @@ describe("human-authoritative Ultragoal stop", () => {
 			expect(
 				await Bun.file(modeStatePath(h.root.path(), h.manager.getSessionId(), "ultragoal")).json(),
 			).toMatchObject({ active: false, current_phase: "cancelled" });
-			expect((await runNativeUltragoalCommand(["create-goals", "--brief", "recreate"], h.root.path())).status).toBe(
-				1,
-			);
+			const recreate = await runNativeUltragoalCommand(["create-goals", "--brief", "recreate"], h.root.path());
+			expect(recreate.status).toBe(1);
+			expect(recreate.stderr).toContain("cancelled by the human operator");
 			expect(
 				(
 					await runNativeStateCommand(
@@ -356,12 +368,19 @@ describe("human-authoritative Ultragoal stop", () => {
 				showHookEditor: async () => undefined,
 				updateGoalModeStatus: () => {},
 			});
-			await controller.restoreFromSession(
-				{ ...h.manager.buildSessionContext(), mode: "goal", modeData: { goal: saved.goal } },
-				{ recoveryHydration: true },
-			);
-			expect(reloaded.getGoalModeState()).toBeUndefined();
-			expect(controller.enabled).toBe(false);
+			const context = h.manager.buildSessionContext();
+			for (const mode of ["goal", "goal_paused"] as const) {
+				const handled = await controller.restoreFromSession(
+					{ ...context, mode, modeData: { goal: saved.goal } },
+					{ recoveryHydration: true },
+				);
+				expect(handled).toBe(true);
+				expect(reloaded.getGoalModeState()).toBeUndefined();
+				expect(controller.enabled).toBe(false);
+			}
+			for (const mode of ["plan", "plan_paused"] as const) {
+				expect(await controller.restoreFromSession({ ...context, mode })).toBe(false);
+			}
 		} finally {
 			await reloaded.dispose();
 		}

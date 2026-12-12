@@ -5608,6 +5608,13 @@ async function dispatchUltragoalCommand(
 	}
 	try {
 		const command = commandName(args);
+		if (command !== "status" && (await isUltragoalRunCancelled(cwd, sessionId))) {
+			return {
+				status: 1,
+				stderr:
+					"This Ultragoal run was cancelled by the human operator. Start a new run in a new session; do not recreate or resume this run.\n",
+			};
+		}
 		const json = hasFlag(args, "--json");
 		switch (command) {
 			case "status":
@@ -5978,17 +5985,6 @@ export async function runNativeUltragoalCommand(
 	options: { agentDir?: string } = {},
 ): Promise<UltragoalCommandResult> {
 	const command = commandName(args);
-	if (
-		!isUltragoalHelpInvocation(args) &&
-		command !== "status" &&
-		(await isUltragoalRunCancelled(cwd, currentUltragoalSessionId(cwd)))
-	) {
-		return {
-			status: 1,
-			stderr:
-				"This Ultragoal run was cancelled by the human operator. Start a new run in a new session; do not recreate or resume this run.\n",
-		};
-	}
 	const result = await dispatchUltragoalCommand(args, cwd, options.agentDir);
 	const isHelp = isUltragoalHelpInvocation(args);
 	if (!isHelp && result.status === 0 && RECONCILE_COMMANDS.has(command)) {
