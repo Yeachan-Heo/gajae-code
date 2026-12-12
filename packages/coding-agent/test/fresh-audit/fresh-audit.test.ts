@@ -37,6 +37,7 @@ import { createSecretObfuscator, SecretObfuscator } from "../../src/secrets";
 import { AgentSession, type AgentSessionEvent } from "../../src/session/agent-session";
 import { ArtifactManager } from "../../src/session/artifacts";
 import { AuthStorage } from "../../src/session/auth-storage";
+import { ManagedSessionDescendantStore } from "../../src/session/internal/managed-session-storage";
 import { SessionManager } from "../../src/session/session-manager";
 import {
 	BUILTIN_SLASH_COMMAND_DEFS,
@@ -1490,7 +1491,7 @@ describe("fresh-audit publication and sharing", () => {
 		persist.mockRestore();
 		const [prior] = auditEntries(ctx.session);
 		expect(tui.showError).toHaveBeenCalledWith(
-			expect.stringMatching(/^Shared .* but it was not saved to the transcript: .*disk full/),
+			expect.stringMatching(/^Shared .* for its next turn, but the transcript may not have saved it: .*disk full/),
 		);
 		// The agent still receives what the error said was shared.
 		await ctx.session.prompt("Apply the suggested fix");
@@ -1515,6 +1516,62 @@ describe("fresh-audit publication and sharing", () => {
 						String(entry.content).includes(second.artifact),
 				),
 		).toBe(true);
+	});
+
+	it("reports a share refused before it reached the agent as not shared", async () => {
+		await submit();
+		setThemeInstance(await loadTestTheme());
+		let append: { mockRestore(): void } | undefined;
+		const tui = view(options => {
+			append = vi.spyOn(ctx.session.agent, "appendMessage").mockImplementationOnce(() => {
+				throw new Error("refused");
+			});
+			return options[0];
+		});
+		try {
+			await tui.command.handleFreshAuditCommand("");
+		} finally {
+			append?.mockRestore();
+		}
+		expect(tui.showError).toHaveBeenCalledWith(expect.stringMatching(/^Could not share .*: .*refused/));
+		await ctx.session.prompt("Apply the suggested fix");
+		expect(JSON.stringify(mock.calls.at(-1)?.context.messages)).not.toContain(VERDICT.premise_assessment);
+	});
+
+	it("reports a share the transcript failed to persist as not shared", async () => {
+		await submit();
+		setThemeInstance(await loadTestTheme());
+		const failure = new Error("uncertain write");
+		let append: { mockRestore(): void } | undefined;
+		const tui = view(options => {
+			append = vi
+				.spyOn(ManagedSessionDescendantStore.prototype, "appendExpectedIdentitySync")
+				.mockImplementation(() => {
+					throw failure;
+				});
+			return options[0];
+		});
+		try {
+			await tui.command.handleFreshAuditCommand("");
+		} finally {
+			append?.mockRestore();
+		}
+		const [audit] = auditEntries(ctx.session);
+		expect(ctx.sessionManager.getLatchedPersistenceFailure()).toBe(failure);
+		expect(tui.showError).toHaveBeenCalledWith(expect.stringMatching(/^Could not share .*now refuses new turns/));
+		expect(tui.showError.mock.calls.flat().join("\n")).toContain(audit.artifact);
+		// What the report says matches what the next turn does: it is refused.
+		await expect(ctx.session.prompt("Apply the suggested fix")).rejects.toBe(failure);
+		expect(JSON.stringify(mock.calls.at(-1)?.context.messages ?? [])).not.toContain(VERDICT.premise_assessment);
+		// The reloaded transcript holds no share, and the audit stays loadable.
+		await ctx.sessionManager.recoverPersistenceFailure();
+		expect(ctx.sessionManager.getLatchedPersistenceFailure()).toBeUndefined();
+		expect(
+			ctx.sessionManager
+				.getBranch()
+				.some(entry => entry.type === "custom_message" && entry.customType === FRESH_AUDIT_SHARED_MESSAGE_TYPE),
+		).toBe(false);
+		expect((await loadFreshAuditRecord(ctx.session, audit.artifact)).bundleHash).toBe(audit.bundleHash);
 	});
 
 	it("refuses to share a saved audit after the selector leaves its audited branch", async () => {

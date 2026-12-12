@@ -1801,7 +1801,8 @@ export class CommandController {
 				return;
 			}
 			// The message reaches the agent's context before it is written to the transcript, so a
-			// failed send is reported as not shared only when the context did not gain it.
+			// failed send is reported as not shared only when the context did not gain it. A write
+			// failure the transcript latched refuses every later turn, so that share is not delivered.
 			const isShared = (message: (typeof session.messages)[number]) =>
 				message.role === "custom" &&
 				message.customType === FRESH_AUDIT_SHARED_MESSAGE_TYPE &&
@@ -1820,11 +1821,18 @@ export class CommandController {
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
 				const reason = operatorErrorMessage(error, message);
-				this.ctx.showError(
-					session.messages.filter(isShared).length > sharedBefore
-						? `Shared ${audit.artifact} with the agent, but it was not saved to the transcript: ${reason}`
-						: `Could not share ${audit.artifact}: ${reason}`,
-				);
+				const inContext = session.messages.filter(isShared).length > sharedBefore;
+				if (!inContext) {
+					this.ctx.showError(`Could not share ${audit.artifact}: ${reason}`);
+				} else if (session.sessionManager.getLatchedPersistenceFailure()) {
+					this.ctx.showError(
+						`Could not share ${audit.artifact}: the transcript failed to save it and now refuses new turns (${reason}). The audit stays at ${audit.artifact}.`,
+					);
+				} else {
+					this.ctx.showError(
+						`Shared ${audit.artifact} with the agent for its next turn, but the transcript may not have saved it: ${reason}`,
+					);
+				}
 				return;
 			}
 			if (this.ctx.isStopped?.()) return;
