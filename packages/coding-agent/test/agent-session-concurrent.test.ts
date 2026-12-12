@@ -135,6 +135,32 @@ describe("AgentSession concurrent prompt guard", () => {
 	const waitFor = (predicate: () => boolean, timeoutMs = 500): Promise<void> =>
 		waitForCondition(predicate, timeoutMs, { intervalMs: 10 });
 
+	it("refuses send-now without a live run and leaves the selection waiter editable", async () => {
+		await createSession();
+		const release = Promise.withResolvers<void>();
+		const selection = session.setDefaultModelSelection(session.model!, undefined, {
+			onBeforeMutationAdmissionForTests: () => release.promise,
+		});
+		const sending = session.prompt("waiting row", { streamingBehavior: "followUp" });
+		try {
+			const [row] = session.getQueuedMessageEntries();
+			expect(row?.text).toBe("waiting row");
+			expect(await session.cancelAndSubmit(row!.text, { queuedEntryId: row!.id })).toEqual({
+				kind: "refused",
+				reason: "no_active_run",
+			});
+			expect(session.getQueuedMessageEntries()).toEqual([row]);
+			expect(session.agent.snapshotFollowUp()).toHaveLength(0);
+			expect(session.removeQueuedMessageForEditing(row!.id)).toBe("waiting row");
+			await sending;
+		} finally {
+			release.resolve();
+			await Promise.all([selection, sending]);
+		}
+		expect(session.getQueuedMessageEntries()).toHaveLength(0);
+		expect(session.agent.state.messages).toHaveLength(0);
+	});
+
 	it("should throw when prompt() called while streaming", async () => {
 		await createSession();
 

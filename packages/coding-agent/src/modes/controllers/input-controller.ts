@@ -1367,7 +1367,7 @@ export class InputController {
 		// selected: "steer" interrupts the active turn, "queue" defers the
 		// prompt to run after the active turn completes (in submission order).
 		// This handles extension commands (execute immediately), prompt template expansion, and queueing
-		if (submittedWhileStreaming || this.ctx.session.isStreaming) {
+		if (submittedWhileStreaming || this.ctx.session.isStreaming || this.ctx.session.isModelSelectionPending) {
 			invalidateSessionTitleGeneration(this.ctx.sessionManager);
 			// A turn started by a skill command has no user message yet, so the
 			// first typed message can arrive here instead of the idle path.
@@ -1606,6 +1606,8 @@ export class InputController {
 		}
 		if (outcome.reason === "compaction") {
 			this.ctx.showWarning("Cannot send immediately while compaction is in progress");
+		} else if (outcome.reason === "no_active_run") {
+			this.ctx.showWarning("No active run to steer. The message is still waiting for the model switch.");
 		} else if (outcome.reason === "run_bound") {
 			this.ctx.showWarning("This queued message is bound to the current run and cannot be sent as a new prompt");
 		} else {

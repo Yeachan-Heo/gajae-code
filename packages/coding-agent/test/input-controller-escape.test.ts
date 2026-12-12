@@ -502,6 +502,33 @@ describe("pending model switch submissions (#8340)", () => {
 	}
 
 	for (const mode of ["queue", "steer"] as const) {
+		it(`queues ${mode} Enter after streaming ends while selection is still pending`, async () => {
+			const h = await start(mode, false, true);
+			h.releaseTool.resolve();
+			await h.agent.waitForIdle();
+			await h.validationEntered.promise;
+			expect(h.live.isStreaming).toBe(false);
+			const sending = h.submit();
+			try {
+				await Promise.race([h.submitted.promise, sending]);
+				expect(h.ctx.pendingMessagesContainer.render(160).join("\n")).toContain(
+					`Waiting for model switch: ${sentinel}`,
+				);
+				await h.controller.sendNow();
+				expect(h.ctx.showWarning).toHaveBeenCalledWith(
+					"No active run to steer. The message is still waiting for the model switch.",
+				);
+				h.editor.onEscape?.();
+				await sending;
+				expect(h.editor.getText()).toBe(sentinel);
+				expect(h.live.getQueuedMessageEntries()).toHaveLength(0);
+			} finally {
+				h.releaseValidation.resolve();
+				await Promise.all([sending, h.first, h.selection]);
+			}
+			expect(JSON.stringify(h.agent.state.messages)).not.toContain(sentinel);
+		});
+
 		it(`keeps Enter withdrawable in ${mode} mode when an input hook outlives the stream`, async () => {
 			const h = await start(mode, false, true);
 			const inputEntered = Promise.withResolvers<void>();

@@ -206,7 +206,7 @@ export type AutoSessionTitleResult =
 export type AbortOutcome = { kind: "settled" } | { kind: "timeout" } | { kind: "error"; cause: unknown };
 export type CancelAndSubmitOutcome =
 	| { kind: "submitted" }
-	| { kind: "refused"; reason: "duplicate" | "compaction" | "run_bound" }
+	| { kind: "refused"; reason: "duplicate" | "compaction" | "run_bound" | "no_active_run" }
 	| { kind: "rolled_back"; outcome: Extract<AbortOutcome, { kind: "timeout" | "error" }> };
 
 export interface ForkContextSeed {
@@ -2606,9 +2606,9 @@ interface PendingSelectionSubmission {
 	mode: "steer" | "followUp";
 	controller: AbortController;
 	force: PromiseWithResolvers<void>;
-	settled: PromiseWithResolvers<void>;
+	settled: PromiseWithResolvers<CancelAndSubmitOutcome>;
 	waiting: boolean;
-	forced: boolean;
+	forcedRun: string | undefined;
 	withdrawn: boolean;
 	refresh: (() => void) | undefined;
 }
@@ -8534,9 +8534,9 @@ export class AgentSession {
 			mode,
 			controller: new AbortController(),
 			force: Promise.withResolvers<void>(),
-			settled: Promise.withResolvers<void>(),
+			settled: Promise.withResolvers<CancelAndSubmitOutcome>(),
 			waiting: true,
-			forced: false,
+			forcedRun: undefined,
 			withdrawn: false,
 			refresh,
 		};
@@ -16682,6 +16682,10 @@ export class AgentSession {
 		return this.#sessionWorkLease;
 	}
 
+	get isModelSelectionPending(): boolean {
+		return this.#pendingSelectionFences > this.#pendingHotReloadFences;
+	}
+
 	/** Stable resource ownership identifier for the active prompt run. */
 	get activePromptHandle(): string | undefined {
 		return this.agent.activeResourceRunId;
@@ -18463,7 +18467,7 @@ export class AgentSession {
 		} finally {
 			if (pending) {
 				this.#retirePendingSelectionSubmission(pending);
-				pending.settled.resolve();
+				pending.settled.resolve({ kind: "submitted" });
 			}
 			if (observedLogicalRunId !== undefined) {
 				const observers = this.#promptRunAcceptedObservers.get(observedLogicalRunId);
@@ -18665,22 +18669,33 @@ export class AgentSession {
 			: undefined;
 
 		if (pending) {
-			await awaitPromptInvocationPreflight(
-				Promise.race([this.#selectionFenceTail, pending.force.promise]),
-				admissionSignal,
-			);
-			pending.waiting = false;
-			this.#refreshPendingSelectionSubmission(pending);
-			if (pending.forced) {
-				const queued = await this.#queueSteer(expandedText, options?.images, {
-					claimsGenuineUserIntent,
-					forceOneAtATime: true,
-					reservationSignal: admissionSignal,
-					onQueuedAfterAdmission,
-				});
+			const fence = this.#selectionFenceTail;
+			while (true) {
+				await awaitPromptInvocationPreflight(Promise.race([fence, pending.force.promise]), admissionSignal);
+				if (pending.forcedRun === undefined) break;
+				let queued: QueuedFollowUpOwner;
+				try {
+					queued = await this.#queueSteer(expandedText, options?.images, {
+						claimsGenuineUserIntent,
+						forceOneAtATime: true,
+						expectedPromptHandle: pending.forcedRun,
+						reservationSignal: admissionSignal,
+						onQueuedAfterAdmission,
+					});
+				} catch (error) {
+					// The run can end between the keypress and steer admission. Keep the original waiter.
+					if (!(error instanceof Error && "code" in error && error.code === "turn_not_active")) throw error;
+					pending.settled.resolve({ kind: "refused", reason: "no_active_run" });
+					pending.settled = Promise.withResolvers<CancelAndSubmitOutcome>();
+					pending.force = Promise.withResolvers<void>();
+					pending.forcedRun = undefined;
+					continue;
+				}
 				await this.#finishQueuedPromptAcceptance(queued, workflowIntentDiff, options);
 				return;
 			}
+			pending.waiting = false;
+			this.#refreshPendingSelectionSubmission(pending);
 		}
 
 		// Steers bypass hot reload selection fences since they're meant to interrupt an active turn.
@@ -22735,11 +22750,12 @@ export class AgentSession {
 		if (pending) {
 			// Explicit send-now transfers only this waiter into the current run. Other
 			// submissions retain their selection fence; never abort the predecessor here.
-			if (!pending.waiting || pending.forced) return { kind: "refused", reason: "duplicate" };
-			pending.forced = true;
+			if (!pending.waiting || pending.forcedRun !== undefined) return { kind: "refused", reason: "duplicate" };
+			const run = this.activePromptHandle;
+			if (!this.agent.state.isStreaming || run === undefined) return { kind: "refused", reason: "no_active_run" };
+			pending.forcedRun = run;
 			pending.force.resolve();
-			await pending.settled.promise;
-			return { kind: "submitted" };
+			return pending.settled.promise;
 		}
 
 		this.#cancelAndSubmitInProgress = true;
