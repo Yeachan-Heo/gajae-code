@@ -636,6 +636,41 @@ describe("devin session lifecycle", () => {
 			closeAll(state);
 		}
 	});
+
+	test("rejects unsupported fs and terminal client requests with JSON-RPC -32601 (#8375)", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-devin-unsupported-"));
+		tempDirs.push(dir);
+		const targetFile = path.join(dir, "never-written.txt");
+		const state = new Map<string, ProviderSessionState>();
+		try {
+			const { message } = await drain(
+				streamDevinAcp(devinModel(), userContext("probe unsupported"), {
+					...fixtureTurn("unsupported-client-requests", { cwd: dir }, targetFile),
+					providerSessionState: state,
+				}),
+			);
+			expect(message.stopReason).toBe("stop");
+			expect(fs.existsSync(targetFile)).toBe(false);
+			const results = JSON.parse(assistantText(message)) as Record<
+				string,
+				{ ok: boolean; code?: number; message?: string }
+			>;
+			for (const method of [
+				"fs/write_text_file",
+				"fs/read_text_file",
+				"terminal/create",
+				"terminal/output",
+				"terminal/wait_for_exit",
+				"terminal/kill",
+				"terminal/release",
+			]) {
+				expect(results[method]).toMatchObject({ ok: false, code: -32601 });
+			}
+		} finally {
+			closeAll(state);
+			if (process.platform === "win32") await Bun.sleep(100);
+		}
+	});
 });
 
 describe("devin model discovery", () => {

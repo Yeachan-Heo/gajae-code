@@ -271,6 +271,59 @@ class FixtureAgent implements Agent {
 				process.exit(9);
 				break;
 			}
+			case "unsupported-client-requests": {
+				const rawConn = (
+					this.#connection as unknown as {
+						connection: { sendRequest(method: string, reqParams: unknown): Promise<unknown> };
+					}
+				).connection;
+				const targetFile = receiptPath ?? "should-not-exist.txt";
+				const probes: Array<{ method: string; run: () => Promise<unknown> }> = [
+					{
+						method: "fs/write_text_file",
+						run: () => this.#connection.writeTextFile({ sessionId, path: targetFile, content: "nope" }),
+					},
+					{
+						method: "fs/read_text_file",
+						run: () => this.#connection.readTextFile({ sessionId, path: targetFile }),
+					},
+					{
+						method: "terminal/create",
+						run: () => this.#connection.createTerminal({ sessionId, command: "echo" }),
+					},
+					{
+						method: "terminal/output",
+						run: () => rawConn.sendRequest("terminal/output", { sessionId, terminalId: "term-1" }),
+					},
+					{
+						method: "terminal/wait_for_exit",
+						run: () => rawConn.sendRequest("terminal/wait_for_exit", { sessionId, terminalId: "term-1" }),
+					},
+					{
+						method: "terminal/kill",
+						run: () => rawConn.sendRequest("terminal/kill", { sessionId, terminalId: "term-1" }),
+					},
+					{
+						method: "terminal/release",
+						run: () => rawConn.sendRequest("terminal/release", { sessionId, terminalId: "term-1" }),
+					},
+				];
+				const results: Record<string, { ok: boolean; code?: number; message?: string }> = {};
+				for (const probe of probes) {
+					try {
+						await probe.run();
+						results[probe.method] = { ok: true };
+					} catch (error) {
+						const err = error as { code?: number; message?: string };
+						results[probe.method] = { ok: false, code: err.code, message: err.message };
+					}
+				}
+				await this.#send(sessionId, {
+					sessionUpdate: "agent_message_chunk",
+					content: { type: "text", text: JSON.stringify(results) },
+				});
+				return { stopReason: "end_turn" };
+			}
 			case "refusal":
 				return { stopReason: "refusal" };
 			case "limits":
