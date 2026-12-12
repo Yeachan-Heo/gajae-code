@@ -8,9 +8,10 @@ import { afterEach, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
-import type { AgentSideConnection, SessionNotification } from "@agentclientprotocol/sdk";
+import type { SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import packageJson from "../package.json" with { type: "json" };
 import { AcpAgent } from "../src/modes/acp/acp-agent";
+import type { AcpClientPeer } from "../src/modes/acp/acp-connection";
 import { writeBrokerDiscovery } from "../src/sdk/broker/discovery";
 import { brokerOwnerForTest } from "../src/sdk/broker/ensure";
 import { canonicalSessionCwd, DEFAULT_SESSION_RETENTION_MAX_AGE_MS } from "../src/sdk/broker/session-index";
@@ -56,14 +57,14 @@ async function saveTranscript(
 	return { sessionId: manager.getSessionId(), file };
 }
 
-function connection(updates: SessionNotification[]): AgentSideConnection {
+function connection(updates: SessionNotification[]): AcpClientPeer {
 	return {
 		sessionUpdate: async (notification: SessionNotification) => {
 			updates.push(notification);
 		},
 		signal: new AbortController().signal,
 		closed: Promise.withResolvers<void>().promise,
-	} as unknown as AgentSideConnection;
+	} as unknown as AcpClientPeer;
 }
 
 test("session/list lists a transcript older than index retention and session/load + session/resume open it", async () => {
