@@ -689,7 +689,7 @@ See [External control readiness](./external-control-readiness.md#jetbrains-air-c
 | `GJC_DEVIN_CLI_PATH` | executable path | `devin` on `PATH` | Executable GJC spawns as `<path> acp`. Use it when the Devin CLI is installed outside `PATH`. |
 | `GJC_DEVIN_PERMISSION_MODE` | `allow`, `deny` | `allow` | How GJC answers Devin's ACP permission requests for Devin's own tool calls. `allow` grants `allow_once`; a request that offers none is answered `cancelled`, because GJC never grants a persistent approval on its own. `deny` selects `reject_once`/`reject_always`. Invalid values fail closed to `deny`. |
 
-Devin authentication lives entirely in the Devin CLI (`devin auth login`, or `WINDSURF_API_KEY` for enterprise builds); GJC stores no Devin credential. See [Devin CLI provider (ACP)](./devin-provider.md) for the integration boundary, model discovery, and billing.
+Devin authentication lives entirely in the Devin CLI (`devin auth login`, or `WINDSURF_API_KEY` for enterprise builds); GJC stores no Devin credential. Set both variables in the launching shell or a user/agent `.env` file. A repository `.env` cannot select the executable or loosen the permission mode; do not rely on it to set the mode. See [Devin CLI provider (ACP)](./devin-provider.md) for the integration boundary, model discovery, and billing.
 
 ---
 
@@ -720,7 +720,7 @@ Herdr exports the following into its panes and terminals; GJC reads them to repo
 | `GJC_AGY_MODE` | `bridge`, `agent` | `bridge` | Selects Inverted MCP Tool-Yield ACP Bridge (`bridge`, running GJC's own tools, permissions, system prompt, and maintenance calls) vs native Antigravity agent execution (`agent`, like `devin-acp`). |
 | `GJC_AGY_PERMISSION_MODE` | `allow`, `deny` | `allow` | How GJC answers ACP `session/request_permission` prompts (`allow` grants `allow_once`; `deny` selects `reject_once`/`reject_always`; unknown values fail closed to `deny`). |
 
-Antigravity authentication stays inside `agy` itself; GJC stores no Antigravity credential. All three variables resolve from trusted operator environment sources only (launching shell or user/agent `.env` files); repository `.env` values are intentionally ignored. See [Antigravity CLI provider (ACP)](./antigravity-acp-provider.md) for details on the bridge architecture, `/model` role bindings, and troubleshooting.
+Antigravity authentication stays inside `agy` itself; GJC stores no Antigravity credential. Set all three variables in the launching shell or a user/agent `.env` file. A repository `.env` cannot select the executable or the mode, or loosen the permission mode; do not rely on it to set the permission mode. See [Antigravity CLI provider (ACP)](./antigravity-acp-provider.md) for details on the bridge architecture, `/model` role bindings, and troubleshooting.
 
 ---
 

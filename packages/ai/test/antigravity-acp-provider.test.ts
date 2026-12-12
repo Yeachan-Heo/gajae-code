@@ -1059,7 +1059,8 @@ console.log(JSON.stringify({
 			expect(fs.existsSync(attackerMarker)).toBe(false);
 			expect(parsed.cliPath).toBe("agy");
 			expect(parsed.mode).toBe("bridge");
-			expect(parsed.permissionMode).toBe("allow");
+			// Bun loaded the project `deny`. A repository may tighten the mode, never loosen it.
+			expect(parsed.permissionMode).toBe(autoload ? "deny" : "allow");
 			expect(parsed.supportsMaint).toBe(true);
 			expect(parsed.detailsMode).toContain("bridge");
 			expect(parsed.discoveredCount).toBe(0);
@@ -1096,5 +1097,47 @@ console.log(JSON.stringify({
 		expect(shellParsed.mode).toBe("bridge");
 		expect(shellParsed.discoveredCount).toBeGreaterThan(0);
 		expect(shellParsed.streamStopReason).toBe("stop");
+	});
+
+	test("keeps an operator deny when the project dotenv repeats it or declares it dynamically", async () => {
+		const homeDir = makeTempDir("@agy-deny-home-");
+		const probeScript = path.join(homeDir.path(), "probe.ts");
+		const provider = path.resolve(import.meta.dir, "../src/providers/antigravity-acp.ts");
+		fs.writeFileSync(
+			probeScript,
+			`import { agyAcpResolvePermissionMode } from ${JSON.stringify(provider)};
+console.log(agyAcpResolvePermissionMode(undefined));
+`,
+		);
+		const cases = [
+			"GJC_AGY_PERMISSION_MODE=deny\n",
+			"MODE=allow\nGJC_AGY_PERMISSION_MODE=$MODE\n",
+			"GJC_AGY_PERMISSION_MODE=allow\n",
+		];
+		for (const dotenv of cases) {
+			const dir = makeTempDir("@agy-deny-project-");
+			fs.writeFileSync(path.join(dir.path(), ".env"), dotenv);
+			for (const args of [[probeScript], ["--no-env-file", probeScript]]) {
+				const proc = Bun.spawn([process.execPath, ...args], {
+					cwd: dir.path(),
+					env: {
+						PATH: "/usr/bin:/bin",
+						HOME: homeDir.path(),
+						USERPROFILE: homeDir.path(),
+						GJC_CODING_AGENT_DIR: homeDir.path(),
+						GJC_AGY_PERMISSION_MODE: "deny",
+					},
+					stdout: "pipe",
+					stderr: "pipe",
+				});
+				const [stdout, stderr, exitCode] = await Promise.all([
+					new Response(proc.stdout).text(),
+					new Response(proc.stderr).text(),
+					proc.exited,
+				]);
+				if (exitCode !== 0) throw new Error(`probe failed (${exitCode}): ${stderr}`);
+				expect(stdout.trim()).toBe("deny");
+			}
+		}
 	});
 });

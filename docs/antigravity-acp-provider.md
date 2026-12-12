@@ -104,9 +104,11 @@ tool calls, which appear read-only in the transcript, and for maintenance calls,
 
 ## Environment variables
 
-All three variables resolve from trusted operator environment sources only: the launching shell or
-user/agent `.env` files. GJC ignores them in a repository `.env`, so a checked-out project cannot
-select the spawned executable, force `"agent"` mode, or override the permission policy.
+Set these variables in the launching shell or a user/agent `.env` file. A
+repository `.env` cannot select the spawned executable or force `"agent"` mode.
+It cannot loosen the permission mode either: an exported `deny` stays in effect
+whatever the repository declares. Set `deny` yourself rather than relying on a
+repository `.env` to do it.
 
 | Variable | Values | Default | Behavior |
 | --- | --- | --- | --- |

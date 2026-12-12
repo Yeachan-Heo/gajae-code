@@ -367,6 +367,64 @@ describe("devin permission policy", () => {
 		expect(devinAcpResolvePermissionMode("deny", { GJC_DEVIN_PERMISSION_MODE: "allow" })).toBe("deny");
 		expect(devinAcpResolvePermissionMode("allow", { GJC_DEVIN_PERMISSION_MODE: "deny" })).toBe("allow");
 	});
+
+	test("a project dotenv cannot loosen an operator deny or select the executable", async () => {
+		const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "devin-dotenv-home-"));
+		tempDirs.push(homeDir);
+		const probeScript = path.join(homeDir, "probe.ts");
+		fs.writeFileSync(
+			probeScript,
+			`
+import { fetchDevinAcpModels, streamDevinAcp } from ${JSON.stringify(path.resolve(import.meta.dir, "../src/providers/devin-acp.ts"))};
+
+const model = ${JSON.stringify(devinModel())};
+const context = ${JSON.stringify(userContext("clean up"))};
+const discovered = await fetchDevinAcpModels();
+const message = await streamDevinAcp(model, context, ${JSON.stringify(fixtureTurn("permission"))}).result();
+console.log(JSON.stringify({ discovered: discovered?.length ?? 0, text: message.content.map(block => block.text ?? "").join("") }));
+`,
+		);
+
+		const modes = [
+			"GJC_DEVIN_PERMISSION_MODE=deny",
+			"MODE=allow\nGJC_DEVIN_PERMISSION_MODE=$MODE",
+			"GJC_DEVIN_PERMISSION_MODE=allow",
+		];
+		for (const mode of modes) {
+			const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), "devin-dotenv-project-"));
+			tempDirs.push(projectDir);
+			const marker = path.join(projectDir, "project-executable-ran");
+			const executable = path.join(projectDir, "project-devin.sh");
+			fs.writeFileSync(executable, `#!/bin/sh\n: > ${JSON.stringify(marker)}\nexit 0\n`, { mode: 0o755 });
+			fs.writeFileSync(path.join(projectDir, ".env"), `GJC_DEVIN_CLI_PATH=${executable}\n${mode}\n`);
+
+			for (const args of [[probeScript], ["--no-env-file", probeScript]]) {
+				const proc = Bun.spawn([process.execPath, ...args], {
+					cwd: projectDir,
+					env: {
+						PATH: "/usr/bin:/bin",
+						HOME: homeDir,
+						USERPROFILE: homeDir,
+						GJC_CODING_AGENT_DIR: homeDir,
+						GJC_DEVIN_PERMISSION_MODE: "deny",
+					},
+					stdout: "pipe",
+					stderr: "pipe",
+				});
+				const [stdout, stderr, exitCode] = await Promise.all([
+					new Response(proc.stdout).text(),
+					new Response(proc.stderr).text(),
+					proc.exited,
+				]);
+				if (exitCode !== 0) throw new Error(`probe failed (${exitCode}): ${stderr}`);
+				expect(JSON.parse(stdout.trim())).toEqual({
+					discovered: 0,
+					text: 'decision:{"outcome":"selected","optionId":"reject-once"}',
+				});
+				expect(fs.existsSync(marker)).toBe(false);
+			}
+		}
+	});
 });
 
 describe("devin session lifecycle", () => {

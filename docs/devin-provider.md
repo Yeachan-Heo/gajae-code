@@ -102,6 +102,12 @@ The default lets Devin work autonomously. Set `GJC_DEVIN_PERMISSION_MODE=deny` f
 repositories. Devin's own permission mode (`devin --permission-mode`, `DEVIN_PERMISSION_MODE`)
 decides which operations ask at all.
 
+Set `GJC_DEVIN_CLI_PATH` and `GJC_DEVIN_PERMISSION_MODE` in the launching shell
+or a user/agent `.env` file. A repository `.env` cannot select the spawned
+executable or loosen the permission mode: an exported `deny` stays in effect
+whatever the repository declares. Set `deny` yourself rather than relying on a
+repository `.env` to do it.
+
 ## Billing
 
 Devin usage is billed to **your Devin account** (quota/credits or ACUs, depending on your plan). GJC
