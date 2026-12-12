@@ -654,6 +654,7 @@ export interface AuthCredentialStore {
 		credential: OAuthCredential,
 		signal?: AbortSignal,
 		expectedRevision?: number,
+		rejectedAccessToken?: string,
 	): Promise<OAuthCredentials>;
 	/** Broker-backed MCP refresh using the broker's stored token endpoint and refresh secret. */
 	refreshMCPOAuthCredential?(
@@ -916,6 +917,7 @@ export type AuthStorageOptions = {
 		credential: OAuthCredential,
 		signal?: AbortSignal,
 		expectedRevision?: number,
+		rejectedAccessToken?: string,
 	) => Promise<OAuthCredentials>;
 	/**
 	 * Human-readable description of the credential store backing this
@@ -7026,7 +7028,14 @@ export class AuthStorage {
 		const storeRefresh = this.#store.refreshOAuthCredential?.bind(this.#store);
 		const overrideRefresh = this.#refreshOAuthCredentialOverride ?? storeRefresh;
 		if (overrideRefresh && credentialId !== undefined) {
-			refreshPromise = overrideRefresh(provider, credentialId, credential, signal, expectedRevision);
+			refreshPromise = overrideRefresh(
+				provider,
+				credentialId,
+				credential,
+				signal,
+				expectedRevision,
+				this.#rejectedOAuthAccessTokens.get(credentialId),
+			);
 		} else {
 			// Stale-snapshot guard: before replaying our in-memory refresh token
 			// upstream, re-read the persisted row. With several gjc processes
@@ -8283,18 +8292,23 @@ export class AuthStorage {
 		signal?: AbortSignal,
 		mcpClient: MCPOAuthRefreshClient = {},
 		expectedRevision?: number,
+		rejectedAccessToken?: string,
 	): Promise<AuthCredentialSnapshotEntry> {
 		const existing = this.#oauthRefreshInFlight.get(id);
 		if (existing) return raceCredentialRefreshWithSignal(existing, signal);
 
 		const promise = (async () => {
 			this.#bumpGeneration("credential-refresh-start");
+			if (rejectedAccessToken !== undefined) this.#rejectedOAuthAccessTokens.set(id, rejectedAccessToken);
 			try {
 				return await this.#forceRefreshCredentialByIdUnshared(id, signal, mcpClient, expectedRevision);
 			} catch (error) {
 				this.#bumpGeneration("credential-refresh-failure");
 				throw error;
 			} finally {
+				if (rejectedAccessToken !== undefined && this.#rejectedOAuthAccessTokens.get(id) === rejectedAccessToken) {
+					this.#rejectedOAuthAccessTokens.delete(id);
+				}
 				this.#oauthRefreshInFlight.delete(id);
 			}
 		})();

@@ -233,6 +233,7 @@ export const credentialRefreshRequestSchema = z
 		clientId: z.string().optional(),
 		clientSecret: z.string().optional(),
 		expectedRevision: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
+		rejectedAccessToken: z.string().optional(),
 	})
 	.strict();
 

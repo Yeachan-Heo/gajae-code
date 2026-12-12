@@ -703,6 +703,7 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 							req.signal,
 							refreshRequest,
 							refreshRequest.expectedRevision,
+							refreshRequest.rejectedAccessToken,
 						);
 						const body: CredentialRefreshResponse = { entry };
 						logger.info("auth-broker credential refreshed", {
