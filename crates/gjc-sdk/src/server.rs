@@ -383,11 +383,7 @@ fn validate_directed_frame(json: String) -> Option<(String, RequiredCapabilities
 		},
 		_ => {},
 	}
-	// Private protocol envelopes must never be nested in observer events or replay.
-	if object
-		.iter()
-		.any(|(_, value)| contains_private_frame(value))
-	{
+	if frame_type == Some("event") && is_private_event(&frame) {
 		return None;
 	}
 	if frame_type != Some("event_replay_result") {
@@ -409,6 +405,9 @@ fn validate_directed_frame(json: String) -> Option<(String, RequiredCapabilities
 	}
 	let events = object.get("events")?.as_array()?;
 	if !events.iter().all(|event| {
+		if is_private_event(event) {
+			return false;
+		}
 		event.as_object().is_some_and(|event| {
 			if event.get("type").and_then(serde_json::Value::as_str) != Some("event") {
 				return false;
@@ -2944,22 +2943,23 @@ fn valid_context_install(value: &serde_json::Value) -> bool {
 		&& value.get("signature").is_some_and(hex_locator)
 }
 
-fn contains_private_frame(value: &serde_json::Value) -> bool {
-	match value {
-		serde_json::Value::Object(object) => {
+// Only event discriminators are protocol fields. Nested tool arguments are
+// application data.
+fn is_private_event(event: &serde_json::Value) -> bool {
+	[event.get("kind"), event.get("name"), event.get("payload").and_then(|p| p.get("type"))]
+		.into_iter()
+		.flatten()
+		.any(|kind| {
 			matches!(
-				object.get("type").and_then(serde_json::Value::as_str),
+				kind.as_str(),
 				Some(
 					"inherited_context_install"
 						| "inherited_context_install_result"
 						| "parent_capability_verify"
 						| "parent_capability_verify_result"
 				)
-			) || object.values().any(contains_private_frame)
-		},
-		serde_json::Value::Array(values) => values.iter().any(contains_private_frame),
-		_ => false,
-	}
+			)
+		})
 }
 
 fn is_v3_frame(text: &str) -> bool {
@@ -3995,6 +3995,26 @@ mod tests {
 			let mut frame = valid.clone();
 			*frame.pointer_mut(pointer).unwrap() = invalid;
 			assert!(!is_v3_frame(&frame.to_string()), "invalid {pointer}");
+		}
+	}
+
+	#[test]
+	fn transcript_tool_arguments_are_not_private_frames() {
+		let item = serde_json::json!({"role": "assistant", "content": [{
+			"type": "toolCall", "id": "call", "name": "example",
+			"arguments": {"type": "parent_capability_verify"}
+		}]});
+		let response = serde_json::json!({
+			"type": "query_response", "id": "transcript.list", "ok": true,
+			"result": {"page": {"items": [item]}}
+		});
+		let event = serde_json::json!({"type": "event", "generation": 1, "seq": 1,
+			"payload": {"type": "message_end", "message": item}});
+		let replay = serde_json::json!({"type": "event_replay_result", "id": "replay",
+			"ok": true, "generation": 1, "lastSeq": 1, "events": [event]});
+		for frame in [response, event, replay] {
+			let json = frame.to_string();
+			assert_eq!(validate_directed_frame(json.clone()).unwrap().0, json);
 		}
 	}
 
