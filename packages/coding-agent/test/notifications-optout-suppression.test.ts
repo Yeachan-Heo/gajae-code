@@ -1,0 +1,648 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { waitForCondition } from "../../utils/test/helpers/wait-for";
+import { Settings } from "../src/config/settings";
+import type { ExtensionAPI, ExtensionContext } from "../src/extensibility/extensions";
+import { resolveSessionLocator, SessionIndex } from "../src/sdk/broker/session-index";
+import { ChatDaemonRuntime } from "../src/sdk/bus/chat-daemon-runtime";
+import { tokenFingerprint } from "../src/sdk/bus/config";
+import type { DiscordProvider, DiscordThread } from "../src/sdk/bus/discord-provider";
+import { createNotificationsExtension } from "../src/sdk/bus/index";
+import { NotificationSessionController } from "../src/sdk/bus/session-control";
+import type { SlackProviderClient } from "../src/sdk/bus/slack-provider";
+import { acquireDaemonOwnership, type BotApi, TelegramNotificationDaemon } from "../src/sdk/bus/telegram-daemon";
+import { createSdkSessionRuntimeExtension } from "../src/sdk/host/session-runtime";
+import { createSdkWebSocketTransport } from "../src/sdk/host/websocket-transport";
+import { SessionRouter, type SessionRouterClient } from "../src/sdk/router";
+import {
+	attachLifecycleStartupCapability,
+	SdkStartupCapability,
+	SdkStartupRollbackTracker,
+} from "../src/sdk/startup-capability";
+import { cleanupFixtureRoot } from "./helpers/fixture-broker-cleanup";
+import { createNotificationFixtureRoot, isolatedNotificationSettings } from "./helpers/notification-settings";
+import { readTestSdkEndpoint } from "./helpers/sdk-endpoint";
+
+const BOT_TOKEN = "1234567890:ABCDEFghijkLmnOpQrsTuvWxYz012345678";
+const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+const waitFor = (pred: () => boolean, ms = 4_000, label = "condition"): Promise<void> =>
+	waitForCondition(pred, ms, { intervalMs: 25, label, sleep });
+
+const tempDirs: string[] = [];
+const openSockets: WebSocket[] = [];
+
+afterEach(() => {
+	for (const ws of openSockets.splice(0)) ws.close();
+	for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+async function withNotificationEnv<T>(
+	overrides: { GJC_NOTIFICATIONS?: string; GJC_NOTIFY?: string; GJC_NOTIFICATIONS_TOKEN?: string },
+	fn: () => Promise<T>,
+): Promise<T> {
+	const previous = {
+		GJC_NOTIFICATIONS: process.env.GJC_NOTIFICATIONS,
+		GJC_NOTIFY: process.env.GJC_NOTIFY,
+		GJC_NOTIFICATIONS_TOKEN: process.env.GJC_NOTIFICATIONS_TOKEN,
+	};
+	for (const [key, value] of Object.entries(overrides)) {
+		if (value === undefined) delete process.env[key];
+		else process.env[key] = value;
+	}
+	try {
+		return await fn();
+	} finally {
+		for (const [key, value] of Object.entries(previous)) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+	}
+}
+
+function telegramSettings(agentDir: string): Settings {
+	const isolated = Settings.isolated({
+		"notifications.enabled": true,
+		"notifications.telegram.enabled": true,
+		"notifications.telegram.botToken": BOT_TOKEN,
+		"notifications.telegram.chatId": "42",
+	}) as Settings;
+	return new Proxy(isolated, {
+		get(target, property) {
+			if (property === "getAgentDir") return () => agentDir;
+			const value = Reflect.get(target, property, target);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	}) as Settings;
+}
+
+async function seedEndpoint(
+	cwd: string,
+	sessionId: string,
+	pid = process.pid,
+): Promise<{
+	endpointMtimeMs: number;
+	endpointFileId: string;
+}> {
+	const endpointDir = path.join(cwd, ".gjc", "state", "sdk");
+	fs.mkdirSync(endpointDir, { recursive: true });
+	const endpointFile = path.join(endpointDir, `${sessionId}.json`);
+	fs.writeFileSync(
+		endpointFile,
+		JSON.stringify({ sessionId, url: `ws://127.0.0.1:0/${sessionId}`, token: "secret", pid }),
+	);
+	const stat = fs.statSync(endpointFile, { bigint: true });
+	return {
+		endpointMtimeMs: fs.statSync(endpointFile).mtimeMs,
+		endpointFileId: `${stat.dev}:${stat.ino}`,
+	};
+}
+
+function createFakeRouterClient(sessionId: string, emitIdentityAndActivity = false): SessionRouterClient {
+	let frameHandler: ((frame: Record<string, unknown>) => void) | undefined;
+	return {
+		onFrame(handler) {
+			frameHandler = handler;
+			return () => {
+				frameHandler = undefined;
+			};
+		},
+		onReconnect: () => () => {},
+		async request(frame) {
+			if (frame.type === "event_replay") {
+				const events: Record<string, unknown>[] = [
+					{ type: "event", name: "session_ready", sessionId, generation: 1, seq: 1 },
+				];
+				if (emitIdentityAndActivity) {
+					events.push({
+						type: "event",
+						kind: "identity_header",
+						sessionId,
+						generation: 1,
+						seq: 2,
+						payload: {
+							type: "identity_header",
+							sessionId,
+							repo: "repo",
+							branch: "dev",
+							machine: "host",
+							title: "Opted-out session",
+							telegramTopicsEnabled: true,
+						},
+					});
+					events.push({
+						type: "event",
+						kind: "activity",
+						sessionId,
+						generation: 1,
+						seq: 3,
+						payload: {
+							type: "activity",
+							sessionId,
+							state: "busy",
+						},
+					});
+				}
+				return { ok: true, generation: 1, lastSeq: events.length, events };
+			}
+			return { ok: true };
+		},
+		send: () => {
+			frameHandler?.({ type: "activity", sessionId, state: "busy" });
+		},
+		close: async () => {},
+	};
+}
+
+describe("notification opt-out suppression (#8383)", () => {
+	test("SessionIndex persists and projects notificationsOptOut only when advertised", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-optout-index-"));
+		tempDirs.push(root);
+		const agentDir = path.join(root, ".gjc", "agent");
+		const stateRoot = path.join(root, ".gjc", "state");
+		const locator = await resolveSessionLocator(root, stateRoot);
+
+		const optedOutEndpoint = await seedEndpoint(root, "sess-opted-out");
+		const normalEndpoint = await seedEndpoint(root, "sess-normal");
+
+		const index = await new SessionIndex(agentDir).open();
+		await index.append({
+			type: "host_registered",
+			sessionId: "sess-opted-out",
+			locator,
+			endpointGeneration: 1,
+			pid: process.pid,
+			...optedOutEndpoint,
+			notificationsOptOut: true,
+		});
+		await index.append({
+			type: "host_registered",
+			sessionId: "sess-normal",
+			locator,
+			endpointGeneration: 1,
+			pid: process.pid,
+			...normalEndpoint,
+		});
+
+		const reopened = await new SessionIndex(agentDir).open();
+		const listed = reopened.listSessions().sessions;
+		const optedOutRow = listed.find(row => row.sessionId === "sess-opted-out");
+		const normalRow = listed.find(row => row.sessionId === "sess-normal");
+		expect(optedOutRow?.notificationsOptOut).toBe(true);
+		expect(normalRow?.notificationsOptOut).toBeUndefined();
+
+		const regOptedOut = reopened.findHostRegistration("sess-opted-out", 1, process.pid);
+		const regNormal = reopened.findHostRegistration("sess-normal", 1, process.pid);
+		expect(regOptedOut?.notificationsOptOut).toBe(true);
+		expect(regNormal?.notificationsOptOut).toBeUndefined();
+	});
+
+	test("SessionRouter skips notificationsOptOut sessions only when excludeNotificationsOptOut is enabled", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-optout-router-"));
+		tempDirs.push(root);
+		const agentDir = path.join(root, ".gjc", "agent");
+		const stateRoot = path.join(root, ".gjc", "state");
+		const locator = await resolveSessionLocator(root, stateRoot);
+
+		const optedOutEndpoint = await seedEndpoint(root, "sess-opted-out");
+		const normalEndpoint = await seedEndpoint(root, "sess-normal");
+		const index = await new SessionIndex(agentDir).open();
+		await index.append({
+			type: "host_registered",
+			sessionId: "sess-opted-out",
+			locator,
+			endpointGeneration: 1,
+			pid: process.pid,
+			...optedOutEndpoint,
+			notificationsOptOut: true,
+		});
+		await index.append({
+			type: "host_registered",
+			sessionId: "sess-normal",
+			locator,
+			endpointGeneration: 1,
+			pid: process.pid,
+			...normalEndpoint,
+		});
+
+		const defaultAttached: string[] = [];
+		const defaultRouter = new SessionRouter({
+			agentDir,
+			deps: {
+				createClient: async authority => {
+					defaultAttached.push(authority.sessionId);
+					return createFakeRouterClient(authority.sessionId);
+				},
+			},
+		});
+		const notificationAttached: string[] = [];
+		const notificationRouter = new SessionRouter({
+			agentDir,
+			observer: true,
+			excludeNotificationsOptOut: true,
+			deps: {
+				createClient: async authority => {
+					notificationAttached.push(authority.sessionId);
+					return createFakeRouterClient(authority.sessionId);
+				},
+			},
+		});
+
+		try {
+			await defaultRouter.start();
+			await notificationRouter.start();
+			expect([...defaultAttached].sort()).toEqual(["sess-normal", "sess-opted-out"]);
+			expect(notificationAttached).toEqual(["sess-normal"]);
+		} finally {
+			await notificationRouter.stop();
+			await defaultRouter.stop();
+		}
+	});
+
+	for (const envCase of [
+		{ label: "GJC_NOTIFICATIONS=0", env: { GJC_NOTIFICATIONS: "0", GJC_NOTIFY: undefined } },
+		{ label: "GJC_NOTIFY=off", env: { GJC_NOTIFICATIONS: undefined, GJC_NOTIFY: "off" } },
+	] as const) {
+		test(`lifecycle notifications host under ${envCase.label} withholds identity headers and advertises opt-out in SessionIndex`, async () => {
+			await withNotificationEnv(envCase.env, async () => {
+				const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-optout-lifecycle-"));
+				const agentDir = path.join(cwd, ".gjc", "agent");
+				const cleanup = await createNotificationFixtureRoot(cwd, agentDir);
+				const settings = isolatedNotificationSettings(agentDir, {
+					"notifications.enabled": true,
+					"notifications.telegram.enabled": true,
+					"notifications.telegram.botToken": BOT_TOKEN,
+					"notifications.telegram.chatId": "42",
+				});
+				const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<void> | void>();
+				const rollback = new SdkStartupRollbackTracker();
+				const capability = new SdkStartupCapability(rollback, "immediate", "optout-lifecycle-req");
+				const api = {
+					on: (event: string, handler: (event: unknown, ctx: unknown) => Promise<void> | void) => {
+						handlers.set(event, handler);
+					},
+					registerCommand: () => {},
+					sendUserMessage: () => {},
+				} as unknown as ExtensionAPI;
+				attachLifecycleStartupCapability(api, capability);
+				createNotificationsExtension(api, {
+					settings,
+					notificationsOptOut: true,
+					controller: new NotificationSessionController({
+						eligible: false,
+						getConfig: () => settings.getNotificationSettingsSnapshot() as never,
+					}),
+				});
+
+				const sessionId = `optout-lifecycle-${Date.now()}`;
+				let sessionName = "Initial secret title";
+				const ctx = {
+					cwd,
+					sessionManager: {
+						getSessionId: () => sessionId,
+						getSessionName: () => sessionName,
+						getArtifactsDir: () => cwd,
+						getCwd: () => cwd,
+					},
+				} as unknown as ExtensionContext;
+
+				const endpointPath = path.join(cwd, ".gjc", "state", "sdk", `${sessionId}.json`);
+				try {
+					await handlers.get("session_start")!({ type: "session_start" }, ctx);
+					await waitFor(() => fs.existsSync(endpointPath), 8_000, "lifecycle endpoint file");
+
+					// Verify broker registration recorded notificationsOptOut: true in SessionIndex.
+					const index = await new SessionIndex(agentDir).open();
+					const row = index.listSessions().sessions.find(session => session.sessionId === sessionId);
+					expect(row?.notificationsOptOut).toBe(true);
+
+					const { url, token } = readTestSdkEndpoint(endpointPath);
+					const frames: Array<Record<string, unknown>> = [];
+					const ws = new WebSocket(`${url}/?token=${encodeURIComponent(token)}`);
+					openSockets.push(ws);
+					ws.addEventListener("message", ev => frames.push(JSON.parse(String((ev as MessageEvent).data))));
+					await new Promise<void>((resolve, reject) => {
+						ws.addEventListener("open", () => resolve());
+						ws.addEventListener("error", () => reject(new Error("ws error")));
+					});
+
+					// Replay from seq 0 to observe everything emitted since startup.
+					ws.send(JSON.stringify({ type: "event_replay", id: "replay-optout", fromSeq: 0 }));
+					await waitFor(
+						() => frames.some(frame => frame.type === "event_replay_result" && frame.id === "replay-optout"),
+						4_000,
+						"event_replay_result",
+					);
+
+					// Rename session and wait beyond the 250ms sessionNameObserver interval.
+					sessionName = "Renamed secret title";
+					await sleep(450);
+
+					// Trigger an agent turn start/end to verify SDK activity frames remain intact for ACP/SDK clients.
+					await handlers.get("agent_start")!({ type: "agent_start" }, ctx);
+					await handlers.get("agent_end")!({ type: "agent_end", stopReason: "complete", messages: [] }, ctx);
+					await waitFor(
+						() => frames.some(frame => frame.type === "activity" && frame.state === "idle"),
+						4_000,
+						"idle activity frame",
+					);
+
+					const replay = frames.find(
+						frame => frame.type === "event_replay_result" && frame.id === "replay-optout",
+					);
+					const replayedEvents = (replay?.events ?? []) as Array<{
+						kind?: string;
+						name?: string;
+						payload?: { type?: string; name?: string };
+					}>;
+					expect(
+						replayedEvents.some(
+							ev =>
+								ev.kind === "session_ready" ||
+								ev.name === "session_ready" ||
+								ev.payload?.name === "session_ready",
+						),
+					).toBe(true);
+					expect(
+						replayedEvents.some(ev => ev.kind === "identity_header" || ev.payload?.type === "identity_header"),
+					).toBe(false);
+					expect(frames.some(frame => frame.type === "identity_header")).toBe(false);
+					expect(frames.some(frame => frame.type === "activity" && frame.state === "busy")).toBe(true);
+				} finally {
+					for (const ws of openSockets.splice(0)) ws.close();
+					await handlers.get("session_shutdown")?.({ type: "session_shutdown" }, ctx);
+					await cleanupFixtureRoot(cleanup).catch(() => undefined);
+				}
+			});
+		}, 20_000);
+	}
+
+	test("ChatDaemonRuntime (Discord and Slack, verbose) and TelegramNotificationDaemon ignore opted-out sessions", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-optout-daemons-"));
+		tempDirs.push(root);
+		const agentDir = path.join(root, ".gjc", "agent");
+		const stateRoot = path.join(root, ".gjc", "state");
+		const locator = await resolveSessionLocator(root, stateRoot);
+
+		const optedOutEndpoint = await seedEndpoint(root, "sess-opted-out");
+		const normalEndpoint = await seedEndpoint(root, "sess-normal");
+
+		const index = await new SessionIndex(agentDir).open();
+		await index.append({
+			type: "host_registered",
+			sessionId: "sess-opted-out",
+			locator,
+			endpointGeneration: 1,
+			pid: process.pid,
+			...optedOutEndpoint,
+			notificationsOptOut: true,
+		});
+		await index.append({
+			type: "host_registered",
+			sessionId: "sess-normal",
+			locator,
+			endpointGeneration: 1,
+			pid: process.pid,
+			...normalEndpoint,
+		});
+
+		const discordThreads: DiscordThread[] = [];
+		const discordMessages: Array<{ threadId: string; content: string }> = [];
+		const fakeDiscord: DiscordProvider = {
+			applicationId: "app",
+			botUserId: "bot",
+			async start() {},
+			async stop() {},
+			async createThread(input) {
+				const thread = {
+					id: `thread-${discordThreads.length + 1}`,
+					guildId: input.guildId,
+					parentId: input.parentId,
+					archived: false,
+				};
+				discordThreads.push(thread);
+				return thread;
+			},
+			async findThreadByNonce() {
+				return null;
+			},
+			async findMessageByNonce() {
+				return null;
+			},
+			async postMessage(input) {
+				discordMessages.push({ threadId: input.threadId, content: input.content });
+				return { id: String(discordMessages.length) };
+			},
+			async deferInteraction() {},
+			async archiveThread() {},
+			async unarchiveThread() {},
+		};
+
+		const slackPosts: Array<{ channel: string; text: string; threadTs?: string }> = [];
+		const fakeSlack: SlackProviderClient = {
+			async start() {},
+			async stop() {},
+			async ack() {},
+			async postMessage(input) {
+				slackPosts.push({ channel: input.channel, text: input.text, threadTs: input.threadTs });
+				return { channel: input.channel, ts: `1.${slackPosts.length}`, client_msg_id: input.clientMsgId };
+			},
+			async findMessageByClientMsgId() {
+				return null;
+			},
+		};
+
+		const discordAttached: string[] = [];
+		const discordRuntime = new ChatDaemonRuntime(
+			{
+				kind: "discord",
+				agentDir,
+				config: {
+					identity: "test-discord-daemon",
+					notifications: {
+						discord: { botToken: "d-tok", applicationId: "app", guildId: "guild", parentChannelId: "parent" },
+					},
+					presentation: { redact: false, verbosity: "verbose" },
+				},
+			},
+			{
+				createDiscordProvider: () => fakeDiscord,
+				routerDeps: {
+					createClient: async authority => {
+						discordAttached.push(authority.sessionId);
+						return createFakeRouterClient(authority.sessionId, true);
+					},
+				},
+			},
+		);
+		const slackAttached: string[] = [];
+		const slackRuntime = new ChatDaemonRuntime(
+			{
+				kind: "slack",
+				agentDir,
+				config: {
+					identity: "test-slack-daemon",
+					notifications: {
+						slack: { botToken: "xoxb-tok", appToken: "xapp-tok", workspaceId: "team", channelId: "chan" },
+					},
+					presentation: { redact: false, verbosity: "verbose" },
+				},
+			},
+			{
+				createSlackProvider: () => fakeSlack,
+				routerDeps: {
+					createClient: async authority => {
+						slackAttached.push(authority.sessionId);
+						return createFakeRouterClient(authority.sessionId, true);
+					},
+				},
+			},
+		);
+
+		const optedOutTgRoot = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-optout-tg-only-"));
+		tempDirs.push(optedOutTgRoot);
+		const tgAgentDir = path.join(optedOutTgRoot, ".gjc", "agent");
+		const tgStateRoot = path.join(optedOutTgRoot, ".gjc", "state");
+		const tgLocator = await resolveSessionLocator(optedOutTgRoot, tgStateRoot);
+		const tgOptedOutEp = await seedEndpoint(optedOutTgRoot, "sess-tg-opted-out");
+		const tgNormalEp = await seedEndpoint(optedOutTgRoot, "sess-tg-normal");
+		const tgIndex = await new SessionIndex(tgAgentDir).open();
+		await tgIndex.append({
+			type: "host_registered",
+			sessionId: "sess-tg-opted-out",
+			locator: tgLocator,
+			endpointGeneration: 1,
+			pid: process.pid,
+			...tgOptedOutEp,
+			notificationsOptOut: true,
+		});
+		await tgIndex.append({
+			type: "host_registered",
+			sessionId: "sess-tg-normal",
+			locator: tgLocator,
+			endpointGeneration: 1,
+			pid: process.pid,
+			...tgNormalEp,
+		});
+
+		const tgSettings = telegramSettings(tgAgentDir);
+		const ownership = await acquireDaemonOwnership({
+			settings: tgSettings,
+			tokenFingerprint: tokenFingerprint(BOT_TOKEN),
+			chatId: "42",
+		});
+		expect(ownership.acquired).toBe(true);
+		if (!ownership.acquired || !ownership.ownerId) throw new Error("Expected Telegram daemon ownership acquisition");
+
+		const tgAttached: string[] = [];
+		const tgBotCalls: Array<{ method: string; body: unknown }> = [];
+		let tgReconciled = false;
+		const fakeBotApi: BotApi = {
+			call: async (method, body) => {
+				tgBotCalls.push({ method, body });
+				if (method === "getMe")
+					return { ok: true, result: { id: 1, is_bot: true, first_name: "Bot", username: "bot" } };
+				if (method === "getUpdates") return { ok: true, result: [] };
+				if (method === "getChat") return { ok: true, result: { id: 42, type: "supergroup", is_forum: true } };
+				if (method === "createForumTopic") return { ok: true, result: { message_thread_id: 777 } };
+				if (method === "sendMessage") return { ok: true, result: { message_id: tgBotCalls.length } };
+				return { ok: true, result: true };
+			},
+		};
+		const tgDaemon = new TelegramNotificationDaemon({
+			settings: tgSettings,
+			botToken: BOT_TOKEN,
+			chatId: "42",
+			ownerId: ownership.ownerId,
+			botApi: fakeBotApi,
+			routerDeps: {
+				onReconciled: () => {
+					tgReconciled = true;
+				},
+				createClient: async authority => {
+					tgAttached.push(authority.sessionId);
+					return createFakeRouterClient(authority.sessionId, true);
+				},
+			},
+		});
+
+		try {
+			await discordRuntime.start();
+			await slackRuntime.start();
+			await waitFor(() => discordMessages.length > 0 && slackPosts.length > 0, 4_000, "control session chat posts");
+
+			expect(discordAttached).toEqual(["sess-normal"]);
+			expect(slackAttached).toEqual(["sess-normal"]);
+			expect(discordThreads).toHaveLength(1);
+			expect(discordMessages.every(msg => !msg.content.includes("sess-opted-out"))).toBe(true);
+			expect(slackPosts.every(post => !post.text.includes("sess-opted-out"))).toBe(true);
+
+			const runPromise = tgDaemon.run();
+			await waitFor(() => tgReconciled, 4_000, "telegram daemon initial router reconciliation");
+			tgDaemon.requestStop();
+			await runPromise;
+
+			expect(tgAttached).toEqual(["sess-tg-normal"]);
+			expect(tgBotCalls.some(call => JSON.stringify(call.body ?? "").includes("sess-tg-opted-out"))).toBe(false);
+		} finally {
+			await discordRuntime.stop();
+			await slackRuntime.stop();
+			tgDaemon.requestStop();
+		}
+	});
+
+	test("SDK-only runtime extension advertises notificationsOptOut on broker registration when opted out", async () => {
+		await withNotificationEnv({ GJC_NOTIFICATIONS: "0", GJC_NOTIFY: undefined }, async () => {
+			const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-optout-sdk-only-"));
+			const agentDir = path.join(cwd, ".gjc", "agent");
+			const cleanup = await createNotificationFixtureRoot(cwd, agentDir);
+			const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<void> | void>();
+			const api = {
+				on: (event: string, handler: (event: unknown, ctx: unknown) => Promise<void> | void) => {
+					handlers.set(event, handler);
+				},
+				registerCommand: () => {},
+				sendUserMessage: () => {},
+			} as unknown as ExtensionAPI;
+
+			createSdkSessionRuntimeExtension(api, {
+				agentDir,
+				notificationsOptOut: true,
+				createTransport: input => createSdkWebSocketTransport(input),
+			});
+
+			const sessionId = `optout-sdk-only-${Date.now()}`;
+			const ctx = {
+				cwd,
+				sessionManager: {
+					getSessionId: () => sessionId,
+					getSessionName: () => "Ordinary opted-out",
+					getArtifactsDir: () => cwd,
+					getCwd: () => cwd,
+				},
+			} as unknown as ExtensionContext;
+
+			const endpointPath = path.join(cwd, ".gjc", "state", "sdk", `${sessionId}.json`);
+			try {
+				await handlers.get("session_start")!({ type: "session_start" }, ctx);
+				await waitFor(() => fs.existsSync(endpointPath), 8_000, "sdk-only endpoint file");
+				const index = await new SessionIndex(agentDir).open();
+				await waitFor(
+					() => {
+						void index.refresh();
+						return index.listSessions().sessions.some(session => session.sessionId === sessionId);
+					},
+					8_000,
+					"sdk-only broker registration in SessionIndex",
+				);
+				await index.refresh();
+				const row = index.listSessions().sessions.find(session => session.sessionId === sessionId);
+				expect(row?.notificationsOptOut).toBe(true);
+			} finally {
+				await handlers.get("session_shutdown")?.({ type: "session_shutdown" }, ctx);
+				await cleanupFixtureRoot(cleanup).catch(() => undefined);
+			}
+		});
+	}, 20_000);
+});

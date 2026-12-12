@@ -840,6 +840,8 @@ export interface CreateSdkSessionRuntimeOptions {
 	agentDir: string;
 	/** Temporary session intent retained on every broker registration. */
 	ephemeral?: boolean;
+	/** Session opted out of managed notification delivery; notification daemons skip attachment. */
+	notificationsOptOut?: boolean;
 	/** Lifecycle-owned sessions require broker publication before they become usable. */
 	brokerRegistrationRequired?: boolean;
 	/** Trusted broker-issued lifecycle marker bound to lifecycle host index events. */
@@ -5491,6 +5493,13 @@ function quiescingFrame(frame: Record<string, unknown>): Record<string, unknown>
 	return undefined;
 }
 
+/** Mirrors hard notification env opt-outs locally so the SDK host stays decoupled from notification adapters. */
+function isNotificationsEnvOptedOut(env: NodeJS.ProcessEnv): boolean {
+	if (env.GJC_NOTIFICATIONS === "0") return true;
+	const notify = env.GJC_NOTIFY?.trim().toLowerCase();
+	return notify === "off" || notify === "0" || notify === "false";
+}
+
 /** Install a complete SDK host for a session when notifications are inactive. */
 export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: CreateSdkSessionRuntimeOptions): void {
 	const acceptedImages = new Map<
@@ -8474,6 +8483,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 								processIncarnation: effectiveIncarnation,
 								direct,
 							});
+							const notificationsOptOut = options.notificationsOptOut ?? isNotificationsEnvOptedOut(process.env);
 							const published = await index.append({
 								type: "host_registered",
 								...input,
@@ -8482,6 +8492,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 								endpointMtimeMs,
 								endpointFileId,
 								...(options.ephemeral ? { ephemeral: true } : {}),
+								...(notificationsOptOut ? { notificationsOptOut: true } : {}),
 								...(options.lifecycleRequestId ? { lifecycleRequestId: options.lifecycleRequestId } : {}),
 								...(masterRole ? { masterRole } : {}),
 							});
