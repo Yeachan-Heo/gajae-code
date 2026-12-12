@@ -464,6 +464,29 @@ describe("fresh-audit evidence bundle", () => {
 		]);
 	});
 
+	it("keeps an own __proto__ tool argument through masking and bounding", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-proto-"));
+		tempDirs.push(dir);
+		// JSON.parse defines `__proto__` as an own property, as a parsed tool call does.
+		const args = JSON.parse('{"__proto__":{"note":"tenant-a keeps this"},"command":"echo tenant-a"}');
+		for (const redact of [undefined, (text: string) => text.replace(/tenant-a/g, "TENANT")]) {
+			const { bundle } = await collectEvidenceBundle({
+				sessionId: "s1",
+				cwd: dir,
+				entries: [entry(assistant([{ type: "toolCall", id: "call-0", name: "bash", arguments: args }]))],
+				images: { save: async () => "artifact" + "://0", load: async () => undefined },
+				...(redact ? { redact } : {}),
+			});
+			const [call] = bundle.trace.entries as Array<{ arguments: Record<string, unknown> }>;
+			const label = redact ? "TENANT" : "tenant-a";
+			expect(Object.hasOwn(call.arguments, "__proto__")).toBe(true);
+			expect(Object.getPrototypeOf(call.arguments)).toBe(Object.prototype);
+			expect(JSON.stringify(call.arguments)).toBe(
+				JSON.stringify(JSON.parse(`{"__proto__":{"note":"${label} keeps this"},"command":"echo ${label}"}`)),
+			);
+		}
+	});
+
 	it("leaves a workspace path that links to a network share unchecked, and still follows local links", async () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-links-"));
 		tempDirs.push(dir);

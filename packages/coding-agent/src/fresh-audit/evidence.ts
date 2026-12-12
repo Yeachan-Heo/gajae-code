@@ -278,6 +278,15 @@ function truncateHeadTail(text: string, max: number): { text: string; truncatedC
 	};
 }
 
+/**
+ * Copy one property of an arbitrary string-keyed object (tool arguments) as an
+ * own data property. Plain assignment of `__proto__` would set the prototype
+ * and drop the value.
+ */
+function setOwn(target: Record<string, unknown>, key: string, value: unknown): void {
+	Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
+}
+
 function boundValue(value: unknown, depth = 0): unknown {
 	if (typeof value === "string") {
 		if (value.length <= MAX_ARGUMENT_STRING_CHARS) return value;
@@ -289,7 +298,7 @@ function boundValue(value: unknown, depth = 0): unknown {
 	if (value && typeof value === "object") {
 		const bounded: Record<string, unknown> = {};
 		for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-			bounded[key] = boundValue(item, depth + 1);
+			setOwn(bounded, key, boundValue(item, depth + 1));
 		}
 		return bounded;
 	}
@@ -358,7 +367,7 @@ export function redactStrings<T>(value: T, redact: FreshAuditRedactor, keepBinar
 		let name = masked;
 		for (let n = 2; Object.hasOwn(copy, name); n++) name = `${masked}#${n}`;
 		const modelWritten = record.type === "toolCall" && key === "arguments";
-		copy[name] = redactStrings(item, redact, keepBinary && !modelWritten);
+		setOwn(copy, name, redactStrings(item, redact, keepBinary && !modelWritten));
 	}
 	return copy as T;
 }
