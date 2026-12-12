@@ -1136,7 +1136,8 @@ describe("fresh-audit publication and sharing", () => {
 		expect(JSON.stringify(ctx.sessionManager.getBranch())).not.toContain(goal);
 		mock.reset();
 
-		const { record } = await runFreshAudit(ctx.session);
+		const { artifact } = await runFreshAudit(ctx.session);
+		const record = await loadFreshAuditRecord(ctx.session, artifact);
 		expect(record.bundle.userRequests.entries.map(entry => entry.text)).toEqual([goal, "continue"]);
 		expect(record.bundle.userRequests.omitted).toBe(0);
 		const wire = JSON.stringify(mock.calls[0]?.context.messages);
@@ -1145,6 +1146,16 @@ describe("fresh-audit publication and sharing", () => {
 			expect(text).not.toContain("cold storage");
 			expect(text).not.toContain("evicted");
 		}
+	});
+
+	it("does not launch the critic or publish when the fidelity snapshot fails", async () => {
+		await submit();
+		vi.spyOn(ctx.sessionManager, "getBranchForFidelity").mockImplementationOnce(() => {
+			throw new Error("snapshot unavailable");
+		});
+		await expect(runFreshAudit(ctx.session)).rejects.toThrow("snapshot unavailable");
+		expect(mock.calls).toHaveLength(0);
+		noPublication();
 	});
 
 	it("rejects a tampered audit artifact without preventing another audit", async () => {
