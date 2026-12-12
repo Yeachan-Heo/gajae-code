@@ -18,6 +18,7 @@ import {
 	type SetSessionConfigOptionResponse,
 	type Stream,
 } from "@agentclientprotocol/sdk/unstable";
+import { withTimeout } from "@gajae-code/utils";
 
 /**
  * The ACP SDK ends the whole connection when one incoming message passes its
@@ -64,7 +65,7 @@ const EXITED_CHILD_DRAIN_MS = 1_000;
  */
 export async function acpChildExited(proc: Bun.Subprocess, connection: AcpAgentPeer): Promise<void> {
 	await proc.exited;
-	await Promise.race([connection.closed, Bun.sleep(EXITED_CHILD_DRAIN_MS)]);
+	await withTimeout(connection.closed, EXITED_CHILD_DRAIN_MS, "agent output still open").catch(() => {});
 }
 
 /** Sent as `null`. Typed `never` because no protocol response type allows it. */
