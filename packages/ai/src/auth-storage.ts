@@ -8241,7 +8241,11 @@ export class AuthStorage {
 			logger.warn("Refresh of a rejected OAuth access token failed", {
 				provider: storageProvider,
 				credentialId: rejected.id,
-				error: scrubHealthReason(error, [rejected.access, rejected.refresh]),
+				error: scrubHealthReason(error, [
+					rejected.access,
+					rejected.refresh,
+					getAttemptedRefreshToken(error) ?? rejected.refresh,
+				]),
 			});
 		} finally {
 			if (this.#rejectedOAuthAccessTokens.get(rejected.id) === rejected.access) {

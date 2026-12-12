@@ -113,14 +113,30 @@ describe("AuthStorage OAuth refresh race", () => {
 		});
 	});
 
-	test("redacts both rejected access and attempted refresh tokens when disabling fails", async () => {
+	test.each([
+		false,
+		true,
+	])("redacts rejected access and attempted refresh tokens when disabling fails (peer rotation: %s)", async peerRotation => {
 		if (!authStorage || !store) throw new Error("test setup failed");
 		authStorage.setUsageProbeMode("cache-only");
 		await authStorage.set("anthropic", [
 			{ type: "oauth", access: "secret-access", refresh: "secret-refresh", expires: Date.now() + 3_600_000 },
 		]);
+		if (peerRotation) {
+			const sharedStore = store;
+			const claim = sharedStore.claimOAuthRefreshLease!.bind(sharedStore);
+			vi.spyOn(sharedStore, "claimOAuthRefreshLease").mockImplementation((...args) => {
+				sharedStore.updateAuthCredential(args[0], {
+					type: "oauth",
+					access: "secret-access",
+					refresh: "adopted-secret",
+					expires: 0,
+				});
+				return claim(...args);
+			});
+		}
 		vi.spyOn(oauthUtils, "refreshOAuthToken").mockRejectedValue(
-			new Error("invalid_grant secret-access secret-refresh"),
+			new Error(`invalid_grant secret-access ${peerRotation ? "adopted-secret" : "secret-refresh"}`),
 		);
 		vi.spyOn(store, "tryDisableAuthCredentialIfMatches").mockImplementation(() => {
 			throw new Error("disable unavailable");
@@ -131,6 +147,7 @@ describe("AuthStorage OAuth refresh race", () => {
 		expect(diagnostic).toBeDefined();
 		expect(JSON.stringify(diagnostic)).not.toContain("secret-access");
 		expect(JSON.stringify(diagnostic)).not.toContain("secret-refresh");
+		expect(JSON.stringify(diagnostic)).not.toContain("adopted-secret");
 	});
 
 	test("refuses an indeterminate early refresh after restart until a new token is stored", async () => {
