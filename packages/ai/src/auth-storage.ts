@@ -1304,6 +1304,19 @@ type UsageRequestDescriptor = {
 	baseUrl?: string;
 };
 
+// Broker polls and gateway checks may have no model URL. Pin the adapter's destination before refresh or fetch.
+function pinUsageDestination(
+	provider: UsageProvider,
+	credential: AuthCredential,
+	request: UsageRequestDescriptor,
+): boolean {
+	if (credential.origin === undefined) return true;
+	const destination = provider.resolveUsageBaseUrl ? provider.resolveUsageBaseUrl(request) : request.baseUrl;
+	if (!credentialMatchesOrigin(credential, destination)) return false;
+	request.baseUrl = destination;
+	return true;
+}
+
 export type AuthApiKeyOptions = {
 	baseUrl?: string;
 	modelId?: string;
@@ -5586,14 +5599,7 @@ export class AuthStorage {
 						? this.#buildUsageRequest(provider, { type: "api_key", apiKey: credential.key }, baseUrl)
 						: this.#buildUsageRequestForOauth(provider, credential, baseUrl);
 				if (providerImpl.supports && !providerImpl.supports(request)) continue;
-				if (credential.origin !== undefined) {
-					// Broker polls have no model URL. Pin the adapter's actual destination before caching or fetching.
-					const destination = providerImpl.resolveUsageBaseUrl
-						? providerImpl.resolveUsageBaseUrl(request)
-						: baseUrl;
-					if (!credentialMatchesOrigin(credential, destination)) continue;
-					request.baseUrl = destination;
-				}
+				if (!pinUsageDestination(providerImpl, credential, request)) continue;
 				requests.push(request);
 			}
 		}
@@ -6253,15 +6259,15 @@ export class AuthStorage {
 
 			const baseUrl = options?.baseUrlResolver?.(row.provider as Provider);
 			const cred = row.credential;
-			if (!credentialMatchesOrigin(cred, baseUrl)) {
-				base.reason = "credential origin does not match the probe destination";
-				results.push(base);
-				continue;
-			}
 			const initialRequest: UsageRequestDescriptor =
 				cred.type === "api_key"
 					? this.#buildUsageRequest(row.provider as Provider, { type: "api_key", apiKey: cred.key }, baseUrl)
 					: this.#buildUsageRequestForOauth(row.provider as Provider, cred, baseUrl);
+			if (!pinUsageDestination(providerImpl, cred, initialRequest)) {
+				base.reason = "credential origin does not match the probe destination";
+				results.push(base);
+				continue;
+			}
 
 			if (providerImpl.supports && !providerImpl.supports(initialRequest)) {
 				base.reason = `usage probe does not support ${cred.type} credentials for ${row.provider}`;

@@ -169,7 +169,10 @@ function makeReport(account: string): UsageReport {
 	};
 }
 
-it("checks each bound broker usage row against its GitHub API destination without a model URL", async () => {
+it.each([
+	"broker",
+	"gateway",
+])("checks bound %s rows against GitHub API destinations without a model URL", async mode => {
 	const rows = [
 		["https://api.github.com", undefined],
 		["https://api.githubcopilot.com", undefined],
@@ -186,7 +189,12 @@ it("checks each bound broker usage row against its GitHub API destination withou
 	const probe = vi.spyOn(githubCopilotUsageProvider, "fetchUsage").mockResolvedValue(null);
 	try {
 		await storage.reload();
-		await storage.fetchUsageReports({ provider: "github-copilot" });
+		if (mode === "broker") {
+			await storage.fetchUsageReports({ provider: "github-copilot" });
+		} else {
+			const results = await storage.checkCredentials({ provider: "github-copilot" });
+			expect(results.filter(row => row.reason?.includes("origin")).map(row => row.id)).toEqual([2, 4]);
+		}
 		expect(probe.mock.calls.map(([request]) => [request.credential.accessToken, request.baseUrl]).sort()).toEqual([
 			["oat-1", "https://api.github.com"],
 			["oat-3", "https://api.example.org"],
