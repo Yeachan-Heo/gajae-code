@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
 import * as path from "node:path";
-import type { AgentSideConnection, SessionNotification } from "@agentclientprotocol/sdk";
+import type { SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import { AcpAgent } from "@gajae-code/coding-agent/modes/acp/acp-agent";
+import type { AcpClientPeer } from "@gajae-code/coding-agent/modes/acp/acp-connection";
 import type { TempDir } from "@gajae-code/utils";
 import { waitForCondition } from "../../../utils/test/helpers/wait-for";
 import packageJson from "../../package.json" with { type: "json" };
@@ -299,7 +300,7 @@ describe("ACP transcript replay continuation recovery", () => {
 			},
 			signal: connectionAbort.signal,
 			closed: Promise.withResolvers<void>().promise,
-		} as unknown as AgentSideConnection;
+		} as unknown as AcpClientPeer;
 		const acp = new AcpAgent(connection, { agentDir });
 		const created = await bounded(acp.newSession({ cwd, mcpServers: [] }), "a new session");
 		await waitFor(

@@ -9,7 +9,7 @@
  * These assert on the wire `data`, never on message text.
  */
 import { describe, expect, it } from "bun:test";
-import { RequestError } from "@agentclientprotocol/sdk";
+import { RequestError } from "@agentclientprotocol/sdk/unstable";
 import { AcpPromptFailureError, acpRequestFailure } from "@gajae-code/coding-agent/modes/acp/acp-agent";
 import { AcpSdkAdapterError } from "../../src/sdk/acp";
 import { failedPromptOutcome } from "../../src/sdk/prompt-failure";
