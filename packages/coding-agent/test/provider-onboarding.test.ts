@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { clampThinkingLevelForModel, Effort, getSupportedEfforts } from "@gajae-code/ai";
-import { getAgentDbPath, getAgentDir, logger, setAgentDir } from "@gajae-code/utils";
+import { getAgentDbPath, getAgentDir, hookFetch, logger, setAgentDir } from "@gajae-code/utils";
 import { YAML } from "bun";
 import { parseSetupArgs } from "../src/cli/setup-cli";
 import { prepareModelProfileActivation } from "../src/config/model-profile-activation";
@@ -28,6 +28,7 @@ import {
 	redactSecret,
 	reloadAndRefreshDiscoveryCatalog,
 	validateModelApi,
+	validateModelInput,
 } from "../src/setup/provider-onboarding";
 import { formatUnknownBuiltinSlashCommandDiagnostic } from "../src/slash-commands/builtin-registry";
 
@@ -677,6 +678,146 @@ describe("provider onboarding setup core", () => {
 		expect(provider?.models).toBeUndefined();
 	});
 
+	it("adds Morse with a seeded vendor/model list", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({ preset: "morse", modelsPath });
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as {
+			providers?: Record<
+				string,
+				{
+					baseUrl?: string;
+					api?: string;
+					apiKeyEnv?: string;
+					discovery?: unknown;
+					compat?: Record<string, unknown>;
+					models?: Array<{ id: string; input?: string[] }>;
+				}
+			>;
+		};
+		const provider = parsed.providers?.morse;
+		const seeded = [
+			"deepseek/deepseek-v4.1-flash",
+			"z-ai/glm-5.3",
+			"deepseek-ai/deepseek-v4.1-flash-uncensored",
+			"z-ai/glm-5.3-uncensored",
+			"google/gemma-4-26b-a4b-uncensored",
+			"moonshotai/kimi-k3.1-pro-uncensored",
+		];
+
+		expect(result.providerId).toBe("morse");
+		expect(result.presetName).toBe("Morse");
+		expect(provider).toMatchObject({
+			baseUrl: "https://inference.trymorse.ai/v1",
+			api: "openai-completions",
+			apiKeyEnv: "MORSE_API_KEY",
+			compat: {
+				supportsStore: false,
+				supportsDeveloperRole: false,
+				supportsReasoningEffort: true,
+				reasoningContentField: "reasoning_content",
+			},
+		});
+		expect(provider?.discovery).toBeUndefined();
+		expect(result.modelIds).toEqual(seeded);
+		expect(provider?.models?.map(model => model.id)).toEqual(seeded);
+		// Image input follows the catalog's `input_modalities` for the seeded ids.
+		expect(provider?.models?.find(model => model.id === "google/gemma-4-26b-a4b-uncensored")?.input).toEqual([
+			"text",
+			"image",
+		]);
+		expect(provider?.models?.find(model => model.id === "z-ai/glm-5.3")?.input).toBeUndefined();
+		expect(findProviderPreset("trymorse")?.id).toBe("morse");
+	});
+
+	it("loads the generated Morse config with catalog reasoning efforts and image input", async () => {
+		const modelsPath = await tempModelsPath();
+		await addApiCompatibleProvider({ preset: "morse", modelsPath });
+		// Rows shaped like https://inference.trymorse.ai/v1/models: `reasoning_efforts`
+		// is a list of strings, and `none` is the reasoning-off value.
+		const catalog = [
+			{
+				id: "deepseek/deepseek-v4.1-flash",
+				object: "model",
+				type: "chat",
+				input_modalities: ["text", "image"],
+				reasoning_efforts: ["none", "low", "high", "max"],
+			},
+			{ id: "z-ai/glm-5.3", object: "model", type: "chat", reasoning_efforts: ["low", "high", "max"] },
+			{
+				id: "google/gemma-4-26b-a4b-uncensored",
+				object: "model",
+				type: "chat",
+				input_modalities: ["text", "image"],
+				reasoning_efforts: ["high"],
+			},
+			{
+				id: "example/discovered-only",
+				object: "model",
+				type: "chat",
+				input_modalities: ["text", "image"],
+				reasoning_efforts: ["none", "low", "high"],
+			},
+		];
+		const previousPresetRegistryDisabled = Bun.env.GJC_MODEL_PRESET_REGISTRY_DISABLED;
+		Bun.env.GJC_MODEL_PRESET_REGISTRY_DISABLED = "true";
+		const authStorage = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		authStorage.setRuntimeApiKey("morse", "test-key");
+		try {
+			using _hook = hookFetch(input => {
+				const url = String(input);
+				if (url !== "https://inference.trymorse.ai/v1/models") throw new Error(`Unexpected URL: ${url}`);
+				return new Response(JSON.stringify({ object: "list", data: catalog }), {
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				});
+			});
+			const registry = new ModelRegistry(authStorage, modelsPath);
+			await registry.refresh();
+			const deepseek = registry.find("morse", "deepseek/deepseek-v4.1-flash");
+			const glm = registry.find("morse", "z-ai/glm-5.3");
+			const gemma = registry.find("morse", "google/gemma-4-26b-a4b-uncensored");
+			const discoveredOnly = registry.find("morse", "example/discovered-only");
+			if (!deepseek || !glm || !gemma || !discoveredOnly) throw new Error("Expected Morse models to load");
+
+			// `none` is offered as the lowest level and sent as `none`.
+			expect(getSupportedEfforts(deepseek)).toEqual([Effort.Minimal, Effort.Low, Effort.High, Effort.Max]);
+			expect(deepseek.compat).toMatchObject({
+				supportsReasoningEffort: true,
+				reasoningEffortMap: { minimal: "none", low: "low", high: "high", max: "max" },
+			});
+			expect(getSupportedEfforts(glm)).toEqual([Effort.Low, Effort.High, Effort.Max]);
+			expect(getSupportedEfforts(gemma)).toEqual([Effort.High]);
+			expect(getSupportedEfforts(discoveredOnly)).toEqual([Effort.Minimal, Effort.Low, Effort.High]);
+			expect(clampThinkingLevelForModel(glm, Effort.Medium)).not.toBe(Effort.Medium);
+			expect(gemma.input).toEqual(["text", "image"]);
+			expect(glm.input).toEqual(["text"]);
+		} finally {
+			authStorage.close();
+			if (previousPresetRegistryDisabled === undefined) delete Bun.env.GJC_MODEL_PRESET_REGISTRY_DISABLED;
+			else Bun.env.GJC_MODEL_PRESET_REGISTRY_DISABLED = previousPresetRegistryDisabled;
+		}
+	});
+
+	it("keeps image input for the seeded Morse Gemma model when discovery fails", async () => {
+		const modelsPath = await tempModelsPath();
+		await addApiCompatibleProvider({ preset: "morse", modelsPath });
+		const previousPresetRegistryDisabled = Bun.env.GJC_MODEL_PRESET_REGISTRY_DISABLED;
+		Bun.env.GJC_MODEL_PRESET_REGISTRY_DISABLED = "true";
+		const authStorage = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		authStorage.setRuntimeApiKey("morse", "test-key");
+		try {
+			using _hook = hookFetch(() => new Response("unavailable", { status: 503 }));
+			const registry = new ModelRegistry(authStorage, modelsPath);
+			await registry.refresh();
+			expect(registry.find("morse", "google/gemma-4-26b-a4b-uncensored")?.input).toEqual(["text", "image"]);
+			expect(registry.find("morse", "moonshotai/kimi-k3.1-pro-uncensored")?.input).toEqual(["text", "image"]);
+		} finally {
+			authStorage.close();
+			if (previousPresetRegistryDisabled === undefined) delete Bun.env.GJC_MODEL_PRESET_REGISTRY_DISABLED;
+			else Bun.env.GJC_MODEL_PRESET_REGISTRY_DISABLED = previousPresetRegistryDisabled;
+		}
+	});
+
 	it("loads the generated Alibaba Token Plan config into ModelRegistry with per-model routing and exact profile efforts", async () => {
 		const modelsPath = await tempModelsPath();
 		await addApiCompatibleProvider({ preset: "alibaba-token-plan", modelsPath });
@@ -762,6 +903,15 @@ describe("provider onboarding setup core", () => {
 		expect(() =>
 			validateModelApi({ "unknown-model": "openai-responses" }, ["qwen3.8-max-preview", "glm-5.2"], "test-preset"),
 		).toThrow("Provider preset 'test-preset' declares modelApi for unknown model 'unknown-model'.");
+	});
+
+	it("rejects modelInput outside the preset models or without text input", () => {
+		expect(() => validateModelInput({ "unknown-model": ["text", "image"] }, ["glm-5.2"], "test-preset")).toThrow(
+			"Provider preset 'test-preset' declares modelInput for unknown model 'unknown-model'.",
+		);
+		expect(() => validateModelInput({ "glm-5.2": ["image"] }, ["glm-5.2"], "test-preset")).toThrow(
+			"Provider preset 'test-preset' declares invalid modelInput value 'image' for model 'glm-5.2'.",
+		);
 	});
 
 	it("rejects modelApi with an invalid API value", () => {
