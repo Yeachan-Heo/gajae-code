@@ -33,6 +33,8 @@ const scenario = process.argv[2] ?? "chat";
 // The provider appends the `acp` verb after the args, so argv[3] is a receipt path
 // only when the caller actually supplied one.
 const receiptPath = process.argv[3] === "acp" ? undefined : process.argv[3];
+const barrier = scenario === "park-first-session" || scenario === "late-session" ? receiptPath : undefined;
+if (barrier) await fs.promises.appendFile(`${barrier}.starts`, `${process.pid}\n`);
 
 function baseModelOptions(): SessionConfigOption[] {
 	return [
@@ -61,6 +63,7 @@ function baseModelOptions(): SessionConfigOption[] {
 
 class FixtureAgent {
 	#configOptions: SessionConfigOption[] = scenario === "no-model-option" ? [] : baseModelOptions();
+	#sessionCount = 0;
 	#releaseCancel: (() => void) | undefined;
 
 	initialize() {
@@ -71,17 +74,25 @@ class FixtureAgent {
 		};
 	}
 
-	newSession(_params: NewSessionRequest): NewSessionResponse | Promise<NewSessionResponse> {
-		if (scenario === "park-first-session" && receiptPath && !fs.existsSync(receiptPath)) {
-			fs.writeFileSync(receiptPath, String(process.pid));
-			return Promise.withResolvers<NewSessionResponse>().promise;
-		}
+	async newSession(_params: NewSessionRequest): Promise<NewSessionResponse> {
 		if (scenario === "auth") {
 			throw RequestError.authRequired(undefined, "fixture requires login");
 		}
 		const response = { sessionId: `fixture-${scenario}`, configOptions: this.#configOptions };
+		if (barrier) {
+			if (!(await Bun.file(barrier).exists())) {
+				// The late responder stays alive through SIGTERM. Replacement children never wait.
+				if (scenario === "late-session") process.once("SIGTERM", () => {});
+				await Bun.write(`${barrier}.tmp`, String(process.pid));
+				await fs.promises.rename(`${barrier}.tmp`, barrier);
+				while (!(await Bun.file(`${barrier}.release`).exists())) await Bun.sleep(10);
+				// Let the SDK send the response before acknowledging the release to the test.
+				if (scenario === "late-session") setImmediate(() => Bun.write(`${barrier}.replied`, ""));
+			}
+			return { ...response, sessionId: `${process.pid}-${++this.#sessionCount}` };
+		}
 		// A handshake slow enough for the caller to cancel before `session/new` lands.
-		if (scenario === "slow-session") return Bun.sleep(600).then(() => response);
+		if (scenario === "slow-session") await Bun.sleep(600);
 		return response;
 	}
 
@@ -112,6 +123,10 @@ class FixtureAgent {
 		const send = async (update: SessionNotification["update"]): Promise<void> => {
 			await client.notify(methods.client.session.update, { sessionId, update });
 		};
+		if (barrier) {
+			const record = { pid: process.pid, sessionId, prompt: params.prompt };
+			await fs.promises.appendFile(`${barrier}.prompts`, `${JSON.stringify(record)}\n`);
+		}
 		// `slow-chunks`/`slow-session` use the receipt to prove whether a prompt was
 		// forwarded at all; the `cancel` scenario owns the receipt elsewhere.
 		if (
@@ -150,6 +165,7 @@ class FixtureAgent {
 				return { stopReason: "end_turn" };
 			}
 			case "park-first-session":
+			case "late-session":
 			case "slow-session":
 				return { stopReason: "end_turn" };
 			case "chunk-then-silence": {

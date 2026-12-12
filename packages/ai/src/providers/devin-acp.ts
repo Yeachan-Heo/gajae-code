@@ -92,8 +92,6 @@ const ACP_AUTH_REQUIRED_CODE = -32000;
 /** Cap on one tool-call `arguments` payload copied into a transcript message. */
 const ACP_TOOL_ARGUMENT_MAX_BYTES = 16 * 1024;
 const DEVIN_ACP_STDERR_TAIL_BYTES = 4 * 1024;
-/** Bound on waiting for a live ACP session before a cancellation settles anyway. */
-const DEVIN_ACP_CANCEL_DELIVERY_GRACE_MS = 250;
 /** Bound on waiting for a cancelled agent to acknowledge before a child is reaped. */
 const DEVIN_ACP_CANCEL_ACK_GRACE_MS = 500;
 
@@ -524,17 +522,19 @@ function isAuthRequired(error: unknown): boolean {
  * prompt that cannot answer it. They are refused up front with an actionable
  * message instead.
  */
-function refuseNonInteractiveTurn(options: DevinAcpOptions | undefined): void {
+function requireInteractiveSessionId(options: DevinAcpOptions | undefined): string {
 	if (options?.maintenanceCall || options?.initiatorOverride === "agent") {
 		throw new Error(
 			"Devin ACP cannot serve GJC maintenance calls (context compaction, handoff, branch summaries): it is an agent, not a text model. Switch to a non-Devin model for that operation — Devin manages its own conversation context, so GJC-side compaction is not needed for a Devin turn.",
 		);
 	}
-	if (!resolveSessionId(options?.providerSessionId) && !resolveSessionId(options?.sessionId)) {
+	const id = resolveSessionId(options?.providerSessionId) ?? resolveSessionId(options?.sessionId);
+	if (!id) {
 		throw new Error(
 			"Devin ACP turns require a session identity (providerSessionId). GJC utility one-shots such as session-title generation are not supported on a Devin model.",
 		);
 	}
+	return id;
 }
 
 const DEVIN_ACP_INSTALL_HINT =
@@ -547,6 +547,7 @@ function spawnFailureMessage(error: unknown): string {
 }
 
 class DevinAcpBridge implements ProviderSessionState {
+	readonly conversationId: string | undefined;
 	readonly #proc: Bun.Subprocess<"pipe", "pipe", "pipe">;
 	readonly #connection: AcpAgentPeer;
 	readonly #cwd: string;
@@ -554,7 +555,7 @@ class DevinAcpBridge implements ProviderSessionState {
 	#permissionMode: DevinAcpPermissionMode;
 	#permissionHandler: DevinAcpPermissionHandler | undefined;
 	#init: Promise<InitializeResponse> | undefined;
-	#session: Promise<DevinAcpSessionHandle> | undefined;
+	#session: DevinAcpSessionHandle | undefined;
 	#promptCapabilities: PromptCapabilities | undefined;
 	#turn: ActiveTurn | null = null;
 	#stderrTail = "";
@@ -562,11 +563,13 @@ class DevinAcpBridge implements ProviderSessionState {
 	#disposed = false;
 
 	constructor(config: {
+		conversationId?: string;
 		argv: readonly string[];
 		cwd: string;
 		permissionMode: DevinAcpPermissionMode;
 		permissionHandler?: DevinAcpPermissionHandler;
 	}) {
+		this.conversationId = config.conversationId;
 		this.#cwd = config.cwd;
 		this.#permissionMode = config.permissionMode;
 		this.#permissionHandler = config.permissionHandler;
@@ -678,24 +681,19 @@ class DevinAcpBridge implements ProviderSessionState {
 	}
 
 	async #ensureSession(): Promise<DevinAcpSessionHandle> {
-		this.#session ??= (async () => {
-			await this.#ensureInitialized();
-			try {
-				const response = await this.#connection.newSession({ cwd: this.#cwd, mcpServers: [] });
-				return { id: response.sessionId, configOptions: response.configOptions ?? null };
-			} catch (error) {
-				if (isAuthRequired(error)) {
-					throw new Error(
-						"Devin CLI is not authenticated. Run `devin auth login` (or set WINDSURF_API_KEY for enterprise builds) and retry.",
-					);
-				}
-				throw error;
-			}
-		})();
+		// beginTurn admits one turn at a time. Only a completed handshake can receive session/cancel.
+		if (this.#session) return this.#session;
+		await this.#ensureInitialized();
 		try {
-			return await this.#session;
+			const response = await this.#connection.newSession({ cwd: this.#cwd, mcpServers: [] });
+			this.#session = { id: response.sessionId, configOptions: response.configOptions ?? null };
+			return this.#session;
 		} catch (error) {
-			this.#session = undefined;
+			if (isAuthRequired(error)) {
+				throw new Error(
+					"Devin CLI is not authenticated. Run `devin auth login` (or set WINDSURF_API_KEY for enterprise builds) and retry.",
+				);
+			}
 			throw error;
 		}
 	}
@@ -801,15 +799,6 @@ class DevinAcpBridge implements ProviderSessionState {
 		// message: the loop uses it to publish streaming updates and to hold the
 		// partial while the turn runs.
 		turn.stream.push({ type: "start", partial: output });
-		try {
-			refuseNonInteractiveTurn(options);
-		} catch (error) {
-			output.stopReason = "error";
-			output.errorMessage = errorMessage(error);
-			settleTurn(turn, "error");
-			if (this.#turn === turn) this.#turn = null;
-			return;
-		}
 		// The bridge is cached per conversation, so the permission policy is applied
 		// per turn: a later turn that tightens the mode, or supplies its own handler,
 		// must not inherit whichever turn happened to create the child.
@@ -818,16 +807,16 @@ class DevinAcpBridge implements ProviderSessionState {
 		const startedAt = Date.now();
 		const idleTimeoutMs = options?.streamIdleTimeoutMs ?? getStreamIdleTimeoutMs();
 		const firstEventTimeoutMs = options?.streamFirstEventTimeoutMs ?? getStreamFirstEventTimeoutMs(idleTimeoutMs);
-		let watchdog: ReturnType<typeof setTimeout> | undefined;
+		let watchdog: NodeJS.Timeout | undefined;
 		const arm = (budgetMs: number | undefined, label: string) => {
 			if (watchdog !== undefined) clearTimeout(watchdog);
 			if (budgetMs === undefined || !Number.isFinite(budgetMs) || budgetMs <= 0) return;
 			watchdog = setTimeout(() => {
-				void this.cancelTurn(new Error(`Devin ACP ${label} timed out after ${budgetMs}ms`));
+				void this.#cancelTurn(turn, new Error(`Devin ACP ${label} timed out after ${budgetMs}ms`));
 			}, budgetMs);
 		};
 		const onAbort = () => {
-			void this.cancelTurn();
+			void this.#cancelTurn(turn);
 		};
 		options?.signal?.addEventListener("abort", onAbort, { once: true });
 		try {
@@ -914,14 +903,9 @@ class DevinAcpBridge implements ProviderSessionState {
 	}
 
 	/** Cancel the in-flight turn: notify the agent best-effort, then settle the stream. */
-	async cancelTurn(reason?: Error): Promise<void> {
-		const turn = this.#turn;
-		if (!turn || turn.settled) return;
-		const session = await Promise.race([
-			this.#session?.catch(() => undefined) ?? Promise.resolve(undefined),
-			Bun.sleep(DEVIN_ACP_CANCEL_DELIVERY_GRACE_MS).then(() => undefined),
-		]);
+	async #cancelTurn(turn: ActiveTurn, reason?: Error): Promise<void> {
 		if (this.#turn !== turn || turn.settled) return;
+		const session = this.#session;
 		if (session) {
 			try {
 				await this.#connection.cancel({ sessionId: session.id });
@@ -929,17 +913,19 @@ class DevinAcpBridge implements ProviderSessionState {
 				// The agent may already have finished; the turn settles below regardless.
 			}
 		}
-		// Only now wake a parked handshake or prompt: the cancellation must be delivered
-		// before `#runTurn` unwinds and a disposable child is reaped.
+		// Deliver session/cancel before waking a parked prompt on a disposable bridge.
 		turn.requestCancellation();
-		if (!turn.settled) {
-			turn.output.stopReason = reason ? "error" : "aborted";
-			if (reason) turn.output.errorMessage = errorMessage(reason);
-			settleTurn(turn, reason ? "error" : "aborted");
-			// Without a session id we cannot cancel the pending handshake over ACP.
-			// Retire its child so the next turn never inherits the parked promise.
-			if (!session) this.close();
-		}
+		if (turn.settled) return;
+		turn.output.stopReason = reason ? "error" : "aborted";
+		if (reason) turn.output.errorMessage = errorMessage(reason);
+		settleTurn(turn, turn.output.stopReason);
+		if (session) return;
+
+		// Retire the bridge before the next turn, even if this child ignores SIGTERM.
+		this.close();
+		const forceKill = setTimeout(() => this.#kill("SIGKILL"), DEVIN_ACP_CANCEL_ACK_GRACE_MS);
+		await this.#proc.exited;
+		clearTimeout(forceKill);
 	}
 
 	close(): void {
@@ -950,8 +936,12 @@ class DevinAcpBridge implements ProviderSessionState {
 			turn.output.stopReason = "aborted";
 			settleTurn(turn, "aborted");
 		}
+		this.#kill("SIGTERM");
+	}
+
+	#kill(signal: NodeJS.Signals): void {
 		try {
-			this.#proc.kill();
+			this.#proc.kill(signal);
 		} catch {
 			// Already exited.
 		}
@@ -1017,7 +1007,7 @@ export function devinAcpBridgeIdentity(
  * process is killed by GJC's session teardown. Without that map the caller gets a
  * disposable bridge, and `streamDevinAcp` closes it when the turn settles.
  */
-function resolveBridge(config: { streamOptions: DevinAcpOptions | undefined; conversationId: string | undefined }): {
+function resolveBridge(config: { streamOptions: DevinAcpOptions | undefined; conversationId: string }): {
 	bridge: DevinAcpBridge;
 	owned: boolean;
 } {
@@ -1027,6 +1017,7 @@ function resolveBridge(config: { streamOptions: DevinAcpOptions | undefined; con
 	const cwd = acp?.cwd ?? process.cwd();
 	const spawn = () =>
 		new DevinAcpBridge({
+			conversationId: config.conversationId,
 			argv,
 			cwd,
 			permissionMode: devinAcpResolvePermissionMode(acp?.permissionMode),
@@ -1038,14 +1029,12 @@ function resolveBridge(config: { streamOptions: DevinAcpOptions | undefined; con
 	const existing = stateMap.get(key);
 	if (existing instanceof DevinAcpBridge && existing.reusable) return { bridge: existing, owned: false };
 	if (existing) existing.close();
-	// One conversation maps to one live child. A cwd (or argv) change supersedes the
-	// previous bridge, and leaving it in the map would keep a child bound to the
-	// abandoned directory running until session teardown.
-	const prefix = `devin-acp:${config.conversationId ?? "ephemeral"}:`;
+	// A cwd or argv change supersedes only this conversation. IDs can contain colons.
 	for (const [candidateKey, candidate] of stateMap) {
-		if (candidateKey === key || !candidateKey.startsWith(prefix)) continue;
+		if (candidateKey === key || !(candidate instanceof DevinAcpBridge)) continue;
+		if (candidate.conversationId !== config.conversationId) continue;
 		stateMap.delete(candidateKey);
-		if (candidate instanceof DevinAcpBridge) candidate.close();
+		candidate.close();
 	}
 	const created = spawn();
 	stateMap.set(key, created);
@@ -1057,10 +1046,19 @@ export const streamDevinAcp: (
 	context: Context,
 	options?: DevinAcpOptions,
 ) => AssistantMessageEventStreamType = (model, context, options) => {
+	const turn = createTurn(model);
+	let conversationId: string;
 	try {
-		const conversationId = resolveSessionId(options?.providerSessionId) ?? resolveSessionId(options?.sessionId);
+		conversationId = requireInteractiveSessionId(options);
+	} catch (error) {
+		turn.stream.push({ type: "start", partial: turn.output });
+		turn.output.stopReason = "error";
+		turn.output.errorMessage = errorMessage(error);
+		settleTurn(turn, "error");
+		return turn.stream;
+	}
+	try {
 		const { bridge, owned } = resolveBridge({ streamOptions: options, conversationId });
-		const turn = createTurn(model);
 		const settled = bridge.beginTurn(turn, model, context, options);
 		if (owned) {
 			// A disposable child is reaped as soon as the turn unwinds, which the
@@ -1074,7 +1072,6 @@ export const streamDevinAcp: (
 	} catch (error) {
 		// Launch failures must surface as a stream error, never as a thrown
 		// provider call: callers (and the lazy dispatch wrapper) expect a stream.
-		const turn = createTurn(model);
 		turn.output.stopReason = "error";
 		turn.output.errorMessage = spawnFailureMessage(error);
 		settleTurn(turn, "error");
