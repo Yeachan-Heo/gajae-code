@@ -85,7 +85,7 @@ interface ChildRecord {
 	readonly label: string;
 	readonly initialTurn: SubsessionTurn;
 	readonly turns: Map<string, SubsessionTurn>;
-	readonly prompts: Map<string, { digest: string; result: Promise<SubsessionTurn> }>;
+	readonly prompts: Map<string, { digest: string; clientRef: string; result?: Promise<SubsessionTurn> }>;
 	hostState: SubsessionReceipt["hostState"];
 	close?: Promise<"closed" | "uncertain">;
 }
@@ -128,7 +128,7 @@ function digest(value: unknown): string {
 export class SubsessionService {
 	readonly #authority: SubsessionParentAuthority;
 	readonly #children = new Map<string, ChildRecord>();
-	readonly #spawns = new Map<string, { digest: string; result: Promise<SubsessionReceipt> }>();
+	readonly #spawns = new Map<string, { digest: string; result?: Promise<SubsessionReceipt> }>();
 	#disposed = false;
 	#disposal: Promise<readonly SubsessionReceipt[]> | undefined;
 
@@ -151,12 +151,12 @@ export class SubsessionService {
 		if (existing) {
 			if (existing.digest !== binding)
 				throw new SubsessionError("idempotency_conflict", "requestKey already names a different spawn.");
-			return existing.result;
+			if (existing.result) return existing.result.then(receipt => this.#receipt(this.#owned(receipt.handle)));
 		}
 		// This is a retention bound, NOT the Broker's concurrent-host root budget.
-		// Failed/uncertain admissions retain their keys rather than enabling retries
-		// to accidentally create another host.
-		if (this.#spawns.size >= MAX_RETAINED_CHILDREN)
+		// Failed/uncertain admissions retain their binding. A retry must re-enter
+		// the Broker with the SAME key to reconcile, never allocate a new identity.
+		if (!existing && this.#spawns.size >= MAX_RETAINED_CHILDREN)
 			throw new SubsessionError("capacity", "This parent has reached its retained child limit.");
 		const result = Promise.resolve().then(async () => {
 			const child = await this.#authority.spawn(request);
@@ -183,7 +183,11 @@ export class SubsessionService {
 			if (this.#disposed) await this.#close(record);
 			return this.#receipt(record);
 		});
-		this.#spawns.set(request.requestKey, { digest: binding, result });
+		const entry = { digest: binding, result: result as Promise<SubsessionReceipt> | undefined };
+		this.#spawns.set(request.requestKey, entry);
+		void result.catch(() => {
+			if (entry.result === result) entry.result = undefined;
+		});
 		return result;
 	}
 
@@ -198,11 +202,11 @@ export class SubsessionService {
 		if (existing) {
 			if (existing.digest !== binding)
 				throw new SubsessionError("idempotency_conflict", "requestKey already names a different prompt.");
-			return existing.result;
+			if (existing.result) return existing.result;
 		}
-		if (record.prompts.size >= MAX_RETAINED_TURNS - 1)
+		if (!existing && record.prompts.size >= MAX_RETAINED_TURNS - 1)
 			throw new SubsessionError("capacity", "This child has reached its retained turn limit.");
-		const clientRef = randomUUID();
+		const clientRef = existing?.clientRef ?? randomUUID();
 		const result = Promise.resolve().then(async () => {
 			const turn = copyTurn(await record.child.prompt(prompt, clientRef));
 			if (turn.clientRef !== clientRef)
@@ -210,7 +214,11 @@ export class SubsessionService {
 			record.turns.set(turn.clientRef, turn);
 			return turn;
 		});
-		record.prompts.set(requestKey, { digest: binding, result });
+		const entry = { digest: binding, clientRef, result: result as Promise<SubsessionTurn> | undefined };
+		record.prompts.set(requestKey, entry);
+		void result.catch(() => {
+			if (entry.result === result) entry.result = undefined;
+		});
 		return result;
 	}
 

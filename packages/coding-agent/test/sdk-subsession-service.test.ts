@@ -285,6 +285,41 @@ describe("SubsessionService ownership and observation", () => {
 		expect(await service.dispose()).toHaveLength(256);
 	});
 
+	test("uncertain admission can reconcile using the same request key", async () => {
+		const fixture = childFixture("one");
+		const keys: string[] = [];
+		const service = new SubsessionService({
+			spawn: async input => {
+				keys.push(input.requestKey);
+				if (keys.length === 1) throw new Error("acknowledgement lost");
+				return fixture.child;
+			},
+		});
+		await expect(service.spawn(seed)).rejects.toThrow("acknowledgement lost");
+		const receipt = await service.spawn(seed);
+		expect(keys).toEqual([seed.requestKey, seed.requestKey]);
+		expect(receipt.sessionId).toBe("one");
+		await service.cancel(receipt.handle, { scope: "session" });
+		expect((await service.spawn(seed)).hostState).toBe("closed");
+		await service.dispose();
+	});
+
+	test("uncertain prompt replay preserves the client reference", async () => {
+		const fixture = childFixture("one");
+		const references: string[] = [];
+		fixture.child.prompt = async (_text, clientRef) => {
+			references.push(clientRef);
+			if (references.length === 1) throw new Error("acknowledgement lost");
+			return { clientRef, commandId: "command", turnId: "turn" };
+		};
+		const service = new SubsessionService({ spawn: async () => fixture.child });
+		const receipt = await service.spawn(seed);
+		await expect(service.prompt(receipt.handle, "continue", "next")).rejects.toThrow("acknowledgement lost");
+		const turn = await service.prompt(receipt.handle, "continue", "next");
+		expect(references).toEqual([turn.clientRef, turn.clientRef]);
+		await service.dispose();
+	});
+
 	test("owned cancellation forwards only the issued exact turn", async () => {
 		const fixture = childFixture("one");
 		const service = new SubsessionService({ spawn: async () => fixture.child });
