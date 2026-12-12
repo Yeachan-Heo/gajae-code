@@ -15,8 +15,6 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as zlib from "node:zlib";
 import {
-	type Client,
-	ClientSideConnection,
 	ndJsonStream,
 	type RequestPermissionRequest,
 	type RequestPermissionResponse,
@@ -24,6 +22,7 @@ import {
 } from "@agentclientprotocol/sdk";
 import { startFixtureBrokerWithLeaseForTest } from "../src/sdk/broker/ensure";
 import { buildChildEnv } from "./helpers/acp-child-env";
+import { type AcpTestClient, type AcpTestConnection, connectAcpClient } from "./helpers/acp-client";
 import {
 	cleanupFixtureRoots,
 	createFixtureRootCleanup,
@@ -39,7 +38,7 @@ const cleanupRoots: FixtureRootCleanup[] = [];
 const servers: Array<{ stop(closeActiveConnections?: boolean): void }> = [];
 const STDERR_CAP = 64 * 1024;
 
-class OracleClient implements Client {
+class OracleClient implements AcpTestClient {
 	async requestPermission(_params: RequestPermissionRequest): Promise<RequestPermissionResponse> {
 		return { outcome: { outcome: "selected", optionId: "allow_once" } };
 	}
@@ -193,7 +192,7 @@ describe("ACP large inline image wire oracle (real subprocess stdio)", () => {
 			}
 		})();
 		const sessionIds: string[] = [];
-		let connection: ClientSideConnection | undefined;
+		let connection: AcpTestConnection | undefined;
 		registerFixtureRuntime(cleanup, {
 			key: "acp-large-image-subprocess",
 			requiredOwner: "runtime-and-broker",
@@ -214,7 +213,7 @@ describe("ACP large inline image wire oracle (real subprocess stdio)", () => {
 			dispose: () => stderrDrain,
 		});
 
-		const acp = new ClientSideConnection(() => new OracleClient(), ndJsonStream(subprocessInput(proc), proc.stdout));
+		const acp = connectAcpClient(new OracleClient(), ndJsonStream(subprocessInput(proc), proc.stdout));
 		connection = acp;
 		const png = noisePng(600, 560);
 		expect(png.length).toBeGreaterThan(1_000_000);
@@ -299,7 +298,7 @@ describe("ACP large inline image wire oracle (real subprocess stdio)", () => {
 			}
 		})();
 		const sessionIds: string[] = [];
-		let connection: ClientSideConnection | undefined;
+		let connection: AcpTestConnection | undefined;
 		registerFixtureRuntime(cleanup, {
 			key: "acp-oversized-image-subprocess",
 			requiredOwner: "runtime-and-broker",
@@ -318,7 +317,7 @@ describe("ACP large inline image wire oracle (real subprocess stdio)", () => {
 			dispose: () => stderrDrain,
 		});
 
-		const acp = new ClientSideConnection(() => new OracleClient(), ndJsonStream(subprocessInput(proc), proc.stdout));
+		const acp = connectAcpClient(new OracleClient(), ndJsonStream(subprocessInput(proc), proc.stdout));
 		connection = acp;
 
 		try {
@@ -407,7 +406,7 @@ describe("ACP large inline image wire oracle (real subprocess stdio)", () => {
 			}
 		})();
 		const sessionIds: string[] = [];
-		let connection: ClientSideConnection | undefined;
+		let connection: AcpTestConnection | undefined;
 		registerFixtureRuntime(cleanup, {
 			key: "acp-reconnect-subprocess",
 			requiredOwner: "runtime-and-broker",
@@ -426,7 +425,7 @@ describe("ACP large inline image wire oracle (real subprocess stdio)", () => {
 			dispose: () => stderrDrain,
 		});
 
-		const acp = new ClientSideConnection(() => new OracleClient(), ndJsonStream(subprocessInput(proc), proc.stdout));
+		const acp = connectAcpClient(new OracleClient(), ndJsonStream(subprocessInput(proc), proc.stdout));
 		connection = acp;
 		const png = noisePng(300, 300);
 		const pngBase64 = png.toString("base64");

@@ -7,7 +7,7 @@
  * dir is owned by the test and rooted under an isolated temp root, so session
  * transcripts and artifacts never land in the developer's real `~/.gjc`.
  *
- * Over the public SDK 1.2.1 surface (`ClientSideConnection` / `ndJsonStream`)
+ * Over the public SDK surface (`client()` / `ndJsonStream`)
  * this proves the full lifecycle against a real subprocess: capability
  * advertisement → create → explicit scoped list → artifact creation → delete →
  * post-delete list absence → transcript/artifact absence → repeat-delete no-op
@@ -21,8 +21,6 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
-	type Client,
-	ClientSideConnection,
 	type CreateTerminalRequest,
 	type CreateTerminalResponse,
 	ndJsonStream,
@@ -32,6 +30,7 @@ import {
 } from "@agentclientprotocol/sdk";
 import { startFixtureBrokerWithLeaseForTest } from "../src/sdk/broker/ensure";
 import { buildChildEnv } from "./helpers/acp-child-env";
+import { type AcpTestClient, type AcpTestConnection, connectAcpClient } from "./helpers/acp-client";
 import {
 	cleanupFixtureRoots,
 	createFixtureRootCleanup,
@@ -41,7 +40,7 @@ import {
 } from "./helpers/fixture-broker-cleanup";
 
 /** Minimal host→client callback impl for the SDK callbacks. */
-class OracleClient implements Client {
+class OracleClient implements AcpTestClient {
 	async requestPermission(_params: RequestPermissionRequest): Promise<RequestPermissionResponse> {
 		return { outcome: { outcome: "selected", optionId: "allow_once" } };
 	}
@@ -117,7 +116,7 @@ afterEach(async () => {
 
 interface Oracle {
 	proc: AcpProc;
-	connection: ClientSideConnection;
+	connection: AcpTestConnection;
 	root: string;
 	workspace: string;
 	stderrTail: () => string;
@@ -187,10 +186,7 @@ async function spawnOracle(): Promise<Oracle> {
 		}
 	})();
 
-	const connection = new ClientSideConnection(
-		() => new OracleClient(),
-		ndJsonStream(subprocessInput(proc), proc.stdout),
-	);
+	const connection = connectAcpClient(new OracleClient(), ndJsonStream(subprocessInput(proc), proc.stdout));
 
 	const oracle: Oracle = {
 		proc,

@@ -1,7 +1,5 @@
 import { describe, expect, it } from "bun:test";
 import {
-	type Client,
-	ClientSideConnection,
 	type CreateTerminalRequest,
 	type CreateTerminalResponse,
 	ndJsonStream,
@@ -10,8 +8,9 @@ import {
 	type SessionNotification,
 } from "@agentclientprotocol/sdk";
 import { createAcpConnection } from "../src/modes/acp/acp-mode";
+import { type AcpTestClient, connectAcpClient } from "./helpers/acp-client";
 
-class TestClient implements Client {
+class TestClient implements AcpTestClient {
 	readonly updates: SessionNotification[] = [];
 
 	async requestPermission(_params: RequestPermissionRequest): Promise<RequestPermissionResponse> {
@@ -32,10 +31,7 @@ describe("ACP lazy startup", () => {
 		const clientToAgent = new TransformStream();
 		const agentToClient = new TransformStream();
 		const client = new TestClient();
-		const agentConnection = new ClientSideConnection(
-			() => client,
-			ndJsonStream(clientToAgent.writable, agentToClient.readable),
-		);
+		const agentConnection = connectAcpClient(client, ndJsonStream(clientToAgent.writable, agentToClient.readable));
 		const serverConnection = createAcpConnection(ndJsonStream(agentToClient.writable, clientToAgent.readable));
 
 		try {
@@ -52,10 +48,7 @@ describe("ACP lazy startup", () => {
 				}),
 			);
 		} finally {
-			const closeConnection = (connection: unknown): void => {
-				(connection as { connection: { close(error?: Error): void } }).connection.close();
-			};
-			closeConnection(agentConnection);
+			agentConnection.close();
 			serverConnection.close();
 			await Promise.allSettled([agentConnection.closed, serverConnection.closed]);
 		}

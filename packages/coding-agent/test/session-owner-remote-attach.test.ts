@@ -21,8 +21,6 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
-	type Client,
-	ClientSideConnection,
 	ndJsonStream,
 	type RequestPermissionRequest,
 	type RequestPermissionResponse,
@@ -36,6 +34,7 @@ import { lifecycleRequestTimeoutMs } from "../src/sdk/broker/startup-budget";
 import { SdkClient, type SdkRequestOptions } from "../src/sdk/client";
 import { SessionManager } from "../src/session/session-manager";
 import { buildChildEnv } from "./helpers/acp-child-env";
+import { type AcpTestClient, connectAcpClient } from "./helpers/acp-client";
 import {
 	cleanupFixtureRoots,
 	createFixtureRootCleanup,
@@ -149,7 +148,7 @@ function startFakeModel(holds: readonly string[]): FakeModel {
 	};
 }
 
-class RecordingClient implements Client {
+class RecordingClient implements AcpTestClient {
 	readonly updates: SessionNotification[] = [];
 	async requestPermission(_params: RequestPermissionRequest): Promise<RequestPermissionResponse> {
 		return { outcome: { outcome: "selected", optionId: "allow_once" } };
@@ -532,7 +531,7 @@ function startAcp(fixture: Fixture) {
 		dispose: () => stderrDrain,
 	});
 	const client = new RecordingClient();
-	const connection = new ClientSideConnection(() => client, ndJsonStream(subprocessInput(acp), acp.stdout));
+	const connection = connectAcpClient(client, ndJsonStream(subprocessInput(acp), acp.stdout));
 	return { acp, client, connection, stderr: () => stderr };
 }
 
