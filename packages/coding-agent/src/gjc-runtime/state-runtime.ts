@@ -2254,14 +2254,26 @@ export function nonCrystalExecutionApprovalRecordPath(
 	return path.join(sessionStateDir(cwd, sessionId), `${stage}-ordinary-execution-approval.json`);
 }
 
-async function nonCrystalApprovalPublication(cwd: string, sessionId: string, stage: ExecutionApprovalStage) {
+async function nonCrystalApprovalPublication(
+	cwd: string,
+	sessionId: string,
+	stage: ExecutionApprovalStage,
+	retryMutationId?: string,
+) {
 	if ((await executionApprovalLineage(cwd, sessionId, stage)) !== "ordinary")
 		throw new StateCommandError(2, "ordinary execution approval cannot authorize Crystal lineage");
 	const statePath = modeStateFile(cwd, stage, sessionId);
 	const read = await readExistingStateForMutation(statePath);
 	if (read.kind !== "valid") throw new StateCommandError(2, "execution approval state is unavailable");
 	const state = read.value;
-	if (state.active !== true || !["final", "handoff"].includes(String(state.current_phase)))
+	const recoveringHandoff =
+		stage === "ralplan" &&
+		retryMutationId !== undefined &&
+		state.active === false &&
+		state.current_phase === "handoff" &&
+		state.handoff_to === "ultragoal" &&
+		persistedWorkflowReceipt(state.receipt, stage)?.mutation_id === retryMutationId;
+	if (!recoveringHandoff && (state.active !== true || !["final", "handoff"].includes(String(state.current_phase))))
 		throw new StateCommandError(2, "execution approval requires an active final publication");
 	if (stage === "ralplan") {
 		const final = await verifiedRalplanFinalEvidence(cwd, sessionId, state);
@@ -2530,11 +2542,17 @@ async function assertNonCrystalApprovalCurrent(
 	sessionId: string,
 	stage: ExecutionApprovalStage,
 	status: "pending" | "consumed",
+	retryMutationId?: string,
 ) {
 	const record = await readNonCrystalApproval(cwd, sessionId, stage);
 	if (!record || record.status !== status || (status === "pending" && Date.parse(record.expires_at) <= Date.now()))
 		throw new StateCommandError(2, "ordinary execution approval is missing, expired or consumed");
-	const publication = await nonCrystalApprovalPublication(cwd, sessionId, stage);
+	const publication = await nonCrystalApprovalPublication(
+		cwd,
+		sessionId,
+		stage,
+		status === "consumed" ? retryMutationId : undefined,
+	);
 	// Alias-era records persisted absolute state and artifact paths under the
 	// invocation's symlink spelling. Authenticate both by physical identity.
 	if (
@@ -2546,7 +2564,7 @@ async function assertNonCrystalApprovalCurrent(
 	for (const key of ["artifact_sha256", "run_id"] as const)
 		if (record[key] !== publication[key])
 			throw new StateCommandError(2, "ordinary execution approval publication is stale");
-	if (record.state_revision !== publication.state_revision) {
+	if (retryMutationId !== undefined || record.state_revision !== publication.state_revision) {
 		const current = await readExistingStateForMutation(publication.state_path);
 		const sanctionedPhaseTransition =
 			stage === "ralplan" &&
@@ -4461,8 +4479,8 @@ async function handleHandoffUnlocked(
 		!(existingCaller.current_phase === "handoff" && existingCaller.handoff_to === callee)
 	)
 		throw new StateCommandError(2, `gjc state ${caller} handoff: caller is not active`);
+	const exactRecovery = existingCaller.active === false && existingCaller.handoff_to === callee;
 	if (caller === "deep-interview" && callee === "ultragoal") {
-		const exactRecovery = existingCaller.active === false && existingCaller.handoff_to === callee;
 		if ((!exactRecovery && existingCaller.active !== true) || existingCaller.current_phase !== "handoff")
 			throw new StateCommandError(2, "deep-interview execution handoff requires active handoff phase");
 		if (existingCaller.version !== WORKFLOW_STATE_VERSION)
@@ -4486,14 +4504,15 @@ async function handleHandoffUnlocked(
 	if (caller === "ralplan" && (await hasDurableRalplanPlanningStuck(cwd, sessionId, existingCaller)))
 		throw new StateCommandError(2, "planning-stuck Ralplan is terminal and cannot hand off");
 	let ralplanExecutionFinal: VerifiedRalplanFinalEvidence | undefined;
+	let requiresOrdinaryApproval = false;
 	if (caller === "ralplan" && callee === "ultragoal") {
 		ralplanExecutionFinal = await verifiedRalplanFinalEvidence(cwd, sessionId, existingCaller);
 		if (!ralplanExecutionFinal)
 			throw new StateCommandError(2, "Ralplan execution handoff requires non-stuck verified final plan evidence");
-		if (
+		requiresOrdinaryApproval =
 			(await executionApprovalLineage(cwd, sessionId, "ralplan")) === "ordinary" &&
-			!(await hasSanctionedRalplanFinalAdmission(cwd, sessionId, existingCaller))
-		)
+			!(await hasSanctionedRalplanFinalAdmission(cwd, sessionId, existingCaller));
+		if (requiresOrdinaryApproval && !exactRecovery)
 			await assertNonCrystalApprovalCurrent(cwd, sessionId, "ralplan", "consumed");
 	}
 	if (callee === "ultragoal" && caller !== "deep-interview")
@@ -4625,7 +4644,6 @@ async function handleHandoffUnlocked(
 	const calleeRead = await readExistingStateForMutation(calleePath);
 	if (calleeRead.kind === "valid")
 		assertNoFutureWorkflowEnvelope(calleeRead.value, workflowCallee, `handoff to ${workflowCallee}`);
-	const exactRecovery = existingCaller.active === false && existingCaller.handoff_to === callee;
 	const callerReceiptForRetry = isPlainObject(existingCaller.receipt) ? existingCaller.receipt : undefined;
 	const retryMutationId =
 		callerReceiptForRetry && typeof callerReceiptForRetry.mutation_id === "string"
@@ -4733,6 +4751,22 @@ async function handleHandoffUnlocked(
 				throw new StateCommandError(2, "handoff recovery journal identity mismatch");
 		}
 		const retryCalleeState = calleeRead.value;
+		// Only the matching persisted pair may validate consumed consent against an inactive final.
+		if (requiresOrdinaryApproval) {
+			if (
+				retryCalleeState.active !== true ||
+				!(await handoffReceiptMatches(
+					retryCalleeState.receipt,
+					workflowCallee,
+					calleePath,
+					activePath,
+					retryMutationId,
+					retryAt,
+				))
+			)
+				throw new StateCommandError(2, "handoff retry cannot authenticate the persisted callee receipt");
+			await assertNonCrystalApprovalCurrent(cwd, sessionId, "ralplan", "consumed", retryMutationId);
+		}
 		// Apply return cleanup for backward handoff (UG->RP) to clear reverse edge,
 		// matching the main path logic to prevent cycle detection errors on re-entry.
 		const needsReturnCleanup =

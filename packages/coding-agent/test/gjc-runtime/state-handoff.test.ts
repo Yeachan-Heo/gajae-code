@@ -38,8 +38,10 @@ import {
 	captureExecutionApprovalPresentation,
 	captureExecutionApprovalTranscriptBoundary,
 	deepInterviewExecutionApprovalRecordPath,
+	nonCrystalExecutionApprovalRecordPath,
 	reconcileWorkflowSkillState,
 	recordDeepInterviewExecutionApproval,
+	recordNonCrystalExecutionApproval,
 	runNativeStateCommand,
 	type StateCommandResult,
 } from "../../src/gjc-runtime/state-runtime";
@@ -221,6 +223,7 @@ async function recordExecutionApproval(
 	cwd: string,
 	questionId = "execution-approval",
 	approvalStage: "deep-interview" | "ralplan" = "deep-interview",
+	lineage: "ordinary" | "crystal" = "crystal",
 ): Promise<void> {
 	const existingRecord = await readJson(deepInterviewExecutionApprovalRecordPath(cwd, TEST_SESSION_ID));
 	if (typeof existingRecord?.transcript_path === "string" && questionId === "execution-approval") return;
@@ -276,7 +279,9 @@ async function recordExecutionApproval(
 		}
 	}
 	const transcript = await Bun.file(transcriptPath).text();
-	await recordDeepInterviewExecutionApproval({
+	const recordApproval =
+		lineage === "ordinary" ? recordNonCrystalExecutionApproval : recordDeepInterviewExecutionApproval;
+	await recordApproval({
 		cwd,
 		sessionId: TEST_SESSION_ID,
 		questionId,
@@ -3272,7 +3277,7 @@ describe("gjc state handoff regression: lineage cleanup (#8330)", () => {
 		});
 	});
 
-	async function prepareReturnedPlan(cwd: string) {
+	async function prepareReturnedPlan(cwd: string, autoHandoff: "ultragoal" | "off" = "ultragoal") {
 		const sessionId = TEST_SESSION_ID;
 		const rpPath = modeStatePath(cwd, sessionId, "ralplan");
 		const ugPath = modeStatePath(cwd, sessionId, "ultragoal");
@@ -3285,7 +3290,7 @@ describe("gjc state handoff regression: lineage cleanup (#8330)", () => {
 		const returned = await runNativeStateCommand(["handoff", "--mode", "ultragoal", "--to", "ralplan"], cwd);
 		expect(returned.status, returned.stderr).toBe(0);
 		const returnAt = (await readJson(rpPath))!.handoff_at as string;
-		await Bun.write(path.join(cwd, ".gjc", "config.yml"), "gjc:\n  ralplan:\n    autoHandoff: ultragoal\n");
+		await Bun.write(path.join(cwd, ".gjc", "config.yml"), `gjc:\n  ralplan:\n    autoHandoff: ${autoHandoff}\n`);
 		const seed = await runNativeRalplanCommand(["--json", "revise the returned plan"], cwd);
 		expect(seed.status, seed.stderr).toBe(0);
 		const runId = parseRequiredJson(seed.stdout, "ralplan seed stdout").run_id as string;
@@ -3298,6 +3303,58 @@ describe("gjc state handoff regression: lineage cleanup (#8330)", () => {
 		expect(final.status, final.stderr).toBe(0);
 		return { sessionId, rpPath, ugPath, returnAt };
 	}
+
+	it("recovers ordinary-approved RP->UG after caller persistence only for the exact approved pair", async () => {
+		await withTempCwd(async cwd => {
+			const { sessionId, rpPath, ugPath, returnAt } = await prepareReturnedPlan(cwd, "off");
+			const args = ["handoff", "--mode", "ralplan", "--to", "ultragoal", "--json"];
+			await recordExecutionApproval(cwd, "approve-revision", "ralplan", "ordinary");
+			expect((await runNativeStateCommand(args, cwd)).status).toBe(2);
+			const approved = await runNativeStateCommand(["approve-execution", "--mode", "ralplan", "--json"], cwd);
+			expect(approved.status, approved.stderr).toBe(0);
+			const handoffAt = new Date(Date.parse(returnAt) + 1000).toISOString();
+			const mutationId = `ralplan:handoff:ultragoal:${handoffAt}`;
+			const priorFailpoint = process.env.GJC_STATE_HANDOFF_FAIL_AFTER_CALLER;
+			const originalToISOString = Date.prototype.toISOString;
+			Date.prototype.toISOString = () => handoffAt;
+			process.env.GJC_STATE_HANDOFF_FAIL_AFTER_CALLER = mutationId;
+			try {
+				const interrupted = await runNativeStateCommand(args, cwd);
+				expect(interrupted.status, interrupted.stderr).toBe(1);
+				expect(interrupted.stderr).toContain("injected handoff failure after caller write");
+			} finally {
+				Date.prototype.toISOString = originalToISOString;
+				restoreEnvironmentValue("GJC_STATE_HANDOFF_FAIL_AFTER_CALLER", priorFailpoint);
+			}
+			const caller = (await readJson(rpPath))!;
+			const callee = (await readJson(ugPath))!;
+			expect(caller).toMatchObject({ active: false, handoff_to: "ultragoal", handoff_at: handoffAt });
+			expect(caller.handoff_from).toBeUndefined();
+			const receipt = { ...(callee.receipt as Record<string, unknown>), mutation_id: "unrelated" };
+			await writeJson(ugPath, stampWorkflowEnvelopeChecksum({ ...callee, receipt }, ugPath));
+			const rejected = await runNativeStateCommand(args, cwd);
+			expect(rejected.status).toBe(2);
+			expect(rejected.stderr).toContain("cannot authenticate the persisted callee receipt");
+			await writeJson(ugPath, callee);
+			const approvalPath = nonCrystalExecutionApprovalRecordPath(cwd, sessionId, "ralplan");
+			await fs.rename(approvalPath, `${approvalPath}.saved`);
+			expect((await runNativeStateCommand(args, cwd)).status).toBe(2);
+			await fs.rename(`${approvalPath}.saved`, approvalPath);
+			expect(await readWorkflowTransactionJournal(cwd, sessionId, mutationId)).toMatchObject({
+				status: "pending",
+				steps: ["callee-mode-state", "caller-mode-state"],
+			});
+			const retry = await runNativeStateCommand(args, cwd);
+			expect(retry.status, retry.stderr).toBe(0);
+			expect(await readJson(rpPath)).toEqual(caller);
+			expect(await readJson(ugPath)).toEqual(callee);
+			const active = await readJson(activeSnapshotPath(cwd, sessionId));
+			const skills = active?.active_skills as Array<Record<string, unknown>>;
+			expect(skills.find(entry => entry.skill === "ultragoal")?.active).toBe(true);
+			expect(skills.find(entry => entry.skill === "ralplan")?.active).toBe(false);
+			expect(await readWorkflowTransactionJournal(cwd, sessionId, mutationId)).toBeUndefined();
+		});
+	});
 
 	it("hands off an amended plan without replaying a completed UG->RP return with a stale reverse edge", async () => {
 		await withTempCwd(async cwd => {
