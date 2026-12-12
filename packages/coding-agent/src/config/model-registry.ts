@@ -7906,6 +7906,7 @@ export class ModelRegistry {
 		// Search transports use fixed destinations independent of model configuration.
 		if (storageProvider === "kagi") return "https://kagi.com";
 		if (storageProvider === "parallel") return "https://api.parallel.ai";
+		if (storageProvider === "perplexity") return "https://www.perplexity.ai";
 		if (storageProvider === "tavily") return "https://api.tavily.com";
 		const baseUrl = this.#getProviderBaseUrlForDiscovery(storageProvider);
 		if (!baseUrl) return undefined;

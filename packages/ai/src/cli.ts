@@ -64,6 +64,7 @@ export function getCredentialBaseUrl(loginProvider: OAuthProvider): string | und
 	// Search transports use fixed destinations independent of model configuration.
 	if (provider === "kagi") return "https://kagi.com";
 	if (provider === "parallel") return "https://api.parallel.ai";
+	if (provider === "perplexity") return "https://www.perplexity.ai";
 	if (provider === "tavily") return "https://api.tavily.com";
 
 	const key = `${provider.replace(/[^A-Za-z0-9]+/g, "_").toUpperCase()}_BASE_URL`;
