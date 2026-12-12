@@ -635,6 +635,8 @@ import { getEntriesForInternalRead, getSessionContextForInternalRead } from "./s
 import {
 	bindToolLineage,
 	classifyOwnedEnvelope,
+	findOwnedRegistrationsForTurn,
+	isOwnedAttemptRegistrationIncomplete,
 	isOwnedCompletionEnvelope,
 	isOwnedCompletionEnvelopeAllowed,
 	lookupOwnedRegistration,
@@ -643,6 +645,7 @@ import {
 	type OwnedCompletionEnvelope,
 	registerTerminalTurnScope,
 	retireOwnedRegistrationsForEndpoint,
+	settleOwnedWork,
 	settleToolLineageRegistrationWindow,
 	unregisterOwnedRegistration,
 } from "./terminal-abort";
@@ -17147,6 +17150,27 @@ export class AgentSession {
 		return this.#humanStoppedGoalSessions.has(sessionId);
 	}
 
+	async #abortLocalGoalTurn() {
+		const handle = this.activePromptHandle;
+		if (!handle) {
+			this.cancelPendingPreflightForTerminalAbort();
+			return { turn: "no_active_turn", ownedWork: "uncertain" };
+		}
+		const proof = await this.abortPromptAndWait(handle, {
+			graceMs: 1000,
+			terminal: { scope: "owned", expectedEpoch: this.getTerminalTurnEpoch() },
+		});
+		const turn = proof.status === "settled" ? "stopped" : "uncertain";
+		const scope = proof.terminalScope;
+		if (!scope) return { turn, ownedWork: "uncertain" };
+		const { lineageIdHash, abortedAttemptEpoch } = scope;
+		const jobs = findOwnedRegistrationsForTurn(lineageIdHash, abortedAttemptEpoch);
+		const manager = this.#ownedAsyncJobManager;
+		const settled = jobs.length === 0 || (manager && (await settleOwnedWork(manager, jobs, 500)) === "stopped");
+		const complete = !isOwnedAttemptRegistrationIncomplete(lineageIdHash, abortedAttemptEpoch);
+		return { turn, ownedWork: turn === "stopped" && settled && complete ? "stopped" : "uncertain" };
+	}
+
 	/** Human host/control channel only. Never exposed on the model tool or ExtensionContext. */
 	async forceDropGoal(idempotencyKey: string = crypto.randomUUID()): Promise<unknown> {
 		const sessionId = this.sessionId;
@@ -17158,13 +17182,16 @@ export class AgentSession {
 			logger.warn("Failed to publish human goal stop", { error: String(error) });
 		});
 		const abortOwned = this.#humanGoalStopAbort;
+		const generation = this.#promptGeneration;
 		// Commit the restart fence before abort can terminate this process. A failed
 		// cancellation write must not dispatch terminal abort or report a durable stop.
 		await cancelUltragoalRun(cwd, sessionId);
-		const abort = Promise.resolve().then(
-			() =>
-				abortOwned?.(`goal-stop:${idempotencyKey}`) ?? { turn: "uncertain", reason: "terminal_abort_unavailable" },
-		);
+		const abort = Promise.resolve().then(() => {
+			// The plan lock may have outlived the original turn or even this session.
+			if (this.sessionId !== sessionId || generation !== this.#promptGeneration)
+				return { turn: "uncertain", ownedWork: "uncertain", reason: "active_turn_changed" };
+			return abortOwned ? abortOwned(`goal-stop:${idempotencyKey}`) : this.#abortLocalGoalTurn();
+		});
 		// Observe rejection immediately while the remaining goal state is cleared.
 		const abortResult = abort.catch(error => ({
 			turn: "uncertain",

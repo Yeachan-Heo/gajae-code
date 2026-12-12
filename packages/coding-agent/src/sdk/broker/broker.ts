@@ -5715,7 +5715,8 @@ export class Broker {
 					// Broker generation or the generic operator-abort capability.
 					const capabilities = objectRecord(await client.query("runtime.capabilities", {}));
 					const page = objectRecord(capabilities?.page);
-					const advertised = Array.isArray(page?.items) ? objectRecord(page.items[0]) : undefined;
+					const advertised =
+						Array.isArray(page?.items) && page.items.length === 1 ? objectRecord(page.items[0]) : undefined;
 					if (capabilities?.ok !== true || advertised?.humanGoalStopVersion !== 1)
 						return error("operator_control_unsupported", "session host does not support durable human goal stop");
 				}

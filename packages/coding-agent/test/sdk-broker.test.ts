@@ -4979,8 +4979,8 @@ describe("SDK broker identity and discovery", () => {
 		}
 	});
 
-	for (const version of [undefined, 0, 1, 2]) {
-		it(`requires endpoint-bound human goal stop version 1 (advertised ${version})`, async () => {
+	for (const version of [undefined, 0, 1, 2, "1", "ambiguous"]) {
+		it(`requires endpoint-bound human goal stop version 1 (advertised ${JSON.stringify(version)})`, async () => {
 			const dir = await temp();
 			const stateRoot = path.join(dir, ".gjc", "state");
 			const sessionId = "goal-stop-capability";
@@ -5005,7 +5005,12 @@ describe("SDK broker identity and discovery", () => {
 								JSON.stringify({
 									id: frame.id,
 									ok: true,
-									page: { items: [{ humanGoalStopVersion: version }] },
+									page: {
+										items:
+											version === "ambiguous"
+												? [{ humanGoalStopVersion: 1 }, {}]
+												: [{ humanGoalStopVersion: version }],
+									},
 								}),
 							);
 						} else if (frame.type === "control_request") {

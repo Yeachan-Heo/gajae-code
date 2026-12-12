@@ -44,7 +44,7 @@ afterEach(async () => {
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-async function harness(busyPromptMode: "steer" | "queue" = "steer", seedPlan = true) {
+async function harness(busyPromptMode: "steer" | "queue" = "steer", seedPlan = true, hosted = true) {
 	const root = TempDir.createSync("@gjc-human-stop-");
 	const auth = await AuthStorage.create(path.join(root.path(), "auth.db"));
 	auth.setRuntimeApiKey("anthropic", "test-key");
@@ -107,7 +107,7 @@ async function harness(busyPromptMode: "steer" | "queue" = "steer", seedPlan = t
 	// Production registers this same terminal-abort seam from the owning SDK host.
 	// The focused test exercises the real AgentSession terminal settlement without a network host.
 	let aborts = 0;
-	session.registerHumanGoalStopAbort?.(async () => {
+	const abortHosted = async () => {
 		aborts++;
 		const handle = session.activePromptHandle;
 		if (!handle) return { turn: "no_active_turn" };
@@ -119,7 +119,8 @@ async function harness(busyPromptMode: "steer" | "queue" = "steer", seedPlan = t
 			turn: proof.status === "settled" ? "stopped" : "uncertain",
 			ownedWork: proof.status === "settled" ? "stopped" : "uncertain",
 		};
-	});
+	};
+	if (hosted) session.registerHumanGoalStopAbort(abortHosted);
 	let confirm = true;
 	let confirmations = 0;
 	const errors: string[] = [];
@@ -233,6 +234,26 @@ describe("human-authoritative Ultragoal stop", () => {
 			expect(h.requests()).toBe(1);
 			expect(h.submissions).toEqual([]);
 		});
+
+	test("without SDK or notification callbacks the TUI commits cancellation before aborting locally", async () => {
+		const h = await harness("steer", true, false);
+		const prompt = h.session.prompt("Execute without a host");
+		await h.started.promise;
+		const abort = h.session.abortPromptAndWait.bind(h.session);
+		let committed = false;
+		const local = vi.spyOn(h.session, "abortPromptAndWait").mockImplementation(async (handle, options) => {
+			committed = (await readUltragoalPlan(h.root.path(), h.manager.getSessionId()))?.humanCancelled !== undefined;
+			return abort(handle, options);
+		});
+		await h.drop();
+		expect(h.errors).toEqual([]);
+		expect(h.aborts()).toBe(0);
+		expect(local.mock.calls[0]?.[1].terminal?.scope).toBe("owned");
+		expect(committed).toBe(true);
+		await prompt;
+		expect(h.session.isStreaming).toBe(false);
+		expect(h.session.getGoalModeState()).toBeUndefined();
+	});
 
 	test("confirmation refusal leaves the run and turn alone", async () => {
 		const h = await harness();
