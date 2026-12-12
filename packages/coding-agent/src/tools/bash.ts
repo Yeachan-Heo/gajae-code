@@ -3,10 +3,12 @@ import * as path from "node:path";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@gajae-code/agent-core";
 import type { Component } from "@gajae-code/tui";
 import { getKeybindings, ImageProtocol, TERMINAL, Text, visibleWidth } from "@gajae-code/tui";
-import { getProjectDir, isEnoent, logger, prompt } from "@gajae-code/utils";
+import { getProjectDir, getTrustedHomeDir, isEnoent, logger, prompt } from "@gajae-code/utils";
+import { projectSafeSpawnEnv, stripProjectSpawnHooks } from "@gajae-code/utils/shell-config";
 import * as z from "zod/v4";
 import { AsyncJobManager, type FoldReason } from "../async";
 import { type BashArtifactSaveResult, type BashResult, executeBash } from "../exec/bash-executor";
+import { NON_INTERACTIVE_ENV } from "../exec/non-interactive-env";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
 import { buildGjcRuntimeSessionEnv } from "../gjc-runtime/goal-mode-request";
 import {
@@ -1578,14 +1580,18 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// directory, the session root, or a parent of the working directory.
 		// Variables expand from the environment the command will run with.
 		const guardEnv: Record<string, string | undefined> = {
-			...process.env,
-			...this.session.settings.getShellConfig().env,
-			...resolvedEnv,
+			...projectSafeSpawnEnv(),
+			...stripProjectSpawnHooks({ ...this.session.settings.getShellConfig().env }),
 		};
+		// Match executeBash: inherited lifecycle markers are scrubbed, and the
+		// native command overlay applies explicit values after inherited unsets.
+		delete guardEnv.GJC_LIFECYCLE_REQUEST_ID;
 		for (const name of unsetEnv) delete guardEnv[name];
+		Object.assign(guardEnv, NON_INTERACTIVE_ENV, resolvedEnv);
 		const recursiveDeletion = checkRecursiveDeletion(command, {
 			cwd: commandCwd,
 			sessionRoot: this.session.cwd,
+			home: getTrustedHomeDir(),
 			env: guardEnv,
 		});
 		if (recursiveDeletion.block) {

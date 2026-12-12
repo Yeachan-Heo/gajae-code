@@ -19,15 +19,15 @@
  * scripts, shell functions and interpreter one-liners are out of its reach.
  */
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
+import { getTrustedHomeDir } from "@gajae-code/utils/dirs";
 
 export interface RecursiveDeleteGuardOptions {
 	/** Directory the command runs in. */
 	cwd: string;
 	/** Root of the agent session; deleting it is refused. */
 	sessionRoot?: string;
-	/** The agent process's home directory, which is always protected. Defaults to `$HOME` of this process, else `os.homedir()`. */
+	/** Trusted account home, independent of shell HOME overrides. */
 	home?: string;
 	/** Environment the command runs with. Defaults to `process.env`. */
 	env?: Record<string, string | undefined>;
@@ -42,7 +42,7 @@ export interface RecursiveDeleteGuardResult {
 
 type Part =
 	| { kind: "text"; text: string; quoted: boolean }
-	| { kind: "var"; name: string; fallback?: string; unsetOnly?: boolean }
+	| { kind: "var"; name: string; quoted: boolean; fallback?: string; unsetOnly?: boolean }
 	| { kind: "tilde" }
 	| { kind: "sub"; body: string }
 	| { kind: "opaque" };
@@ -422,6 +422,7 @@ class Parser {
 			if (simple) {
 				this.#push({
 					kind: "var",
+					quoted,
 					name: simple[1]!,
 					fallback: simple[2] ? simple[3] : undefined,
 					unsetOnly: simple[2] === "-",
@@ -433,7 +434,7 @@ class Parser {
 		}
 		const name = /^[A-Za-z_][A-Za-z0-9_]*/u.exec(src.slice(index + 1))?.[0];
 		if (name) {
-			this.#push({ kind: "var", name });
+			this.#push({ kind: "var", name, quoted });
 			return index + 1 + name.length;
 		}
 		if (next !== undefined && /[0-9@*#?$!-]/u.test(next)) {
@@ -594,6 +595,7 @@ function expandPart(part: Part, whole: boolean, state: State, ctx: Context): Exp
 			return variants.map(text => ({ text, glob: text, globbed: /[*?[]/u.test(text), temp: false, script: text }));
 		}
 		case "tilde":
+			if (state.vars.has("HOME")) return lookupVariable("HOME", state);
 			return [literal(homeText(state, ctx))];
 		case "var": {
 			let options: Expansion[];
@@ -603,8 +605,14 @@ function expandPart(part: Part, whole: boolean, state: State, ctx: Context): Exp
 				const empty = values.length === 0 || (!part.unsetOnly && values.every(value => value.text === ""));
 				options = empty ? [literal(part.fallback)] : values;
 			}
-			// A temporary directory or a loop's glob stands for its value only when it is the whole word.
-			return whole ? options : options.map(option => (option.temp || option.globbed ? unknown() : option));
+			return options.map(option => {
+				if (!whole && (option.temp || option.globbed)) return unknown();
+				const { text } = option;
+				if (part.quoted || text === undefined) return option;
+				// Field splitting precedes pathname expansion. Do not guess word boundaries.
+				if (/\s/u.test(text)) return unknown();
+				return /[*?[]/u.test(text) ? { ...option, glob: text, globbed: true } : option;
+			});
 		}
 		default:
 			return [unknown()];
@@ -697,9 +705,12 @@ function protectedTargets(cwd: string, home: string, sessionRoot: string | undef
 	for (const form of canonical(cwd, ctx)) add(pathApi.parse(form).root, "the filesystem root");
 	for (const form of canonical(home, ctx)) add(form, "the home directory");
 	if (sessionRoot) for (const form of canonical(sessionRoot, ctx)) add(form, "the session root");
-	for (const form of canonical(cwd, ctx)) {
+	for (const [form, label] of [
+		...targets,
+		...canonical(cwd, ctx).map(form => [form, "the working directory"] as const),
+	]) {
 		for (let current = pathApi.dirname(form); ; current = pathApi.dirname(current)) {
-			add(current, "a directory that contains the working directory");
+			add(current, `a directory that contains ${label}`);
 			if (pathApi.dirname(current) === current) break;
 		}
 	}
@@ -786,7 +797,12 @@ function checkOperand(operand: Expansion, state: State, ctx: Context): string | 
 
 interface Simple {
 	command: Command;
-	previous: Command | undefined;
+	previous: Simple | undefined;
+}
+
+function executable(program: string, ctx: Context): string {
+	const base = ctx.pathApi.basename(program);
+	return ctx.windows ? base.toLowerCase().replace(/\.exe$/u, "") : base;
 }
 
 function refusal(problem: string): string {
@@ -811,20 +827,33 @@ function recursiveRmOperands(args: Word[], state: State, ctx: Context): Expansio
 	return recursive ? operands : undefined;
 }
 
-/** Start paths of a `find` that deletes what it finds, or undefined. */
-function findDeleteStarts(args: Word[], state: State, ctx: Context): Expansion[] | undefined {
+/** Check fixed action operands as well as the traversal supplying `{}`. */
+function findDeleteOperands(args: Word[], state: State, ctx: Context): Expansion[] | undefined {
 	const texts = args.map(arg => textOf(arg, state, ctx));
 	let deletes = texts.includes("-delete");
-	for (let index = 0; index < texts.length && !deletes; index += 1) {
+	const fixed: Expansion[] = [];
+	for (let index = 0; index < texts.length; index += 1) {
 		if (!["-exec", "-execdir", "-ok", "-okdir"].includes(texts[index] ?? "")) continue;
+		const changesDirectory = texts[index]!.endsWith("dir");
 		let end = index + 1;
-		while (end < texts.length && texts[end] !== ";" && texts[end] !== "+") end += 1;
-		const [program, ...rest] = args.slice(index + 1, end);
+		while (end < texts.length && texts[end] !== ";" && !(texts[end] === "+" && texts[end - 1] === "{}")) end += 1;
+		const action = unwrapWords(args.slice(index + 1, end), state, ctx);
+		index = end;
+		if (action.splitString) return [unknown()];
+		const [program, ...rest] = action.words;
 		const name = textOf(program, state, ctx);
-		if (name !== undefined && path.basename(name) === "rm" && recursiveRmOperands(rest, state, ctx)) deletes = true;
+		if (name !== undefined && executable(name, ctx) !== "rm") continue;
+		const operands = recursiveRmOperands(rest, state, ctx);
+		if (!operands) continue;
+		deletes = true;
+		for (const operand of operands) {
+			const { text } = operand;
+			if (text === "{}") continue;
+			if (!text || text.includes("{}") || (changesDirectory && !ctx.pathApi.isAbsolute(text))) return [unknown()];
+			fixed.push(operand);
+		}
 	}
-	if (!deletes) return undefined;
-	return startPaths(args, state, ctx);
+	return deletes ? [...fixed, ...startPaths(args, state, ctx)] : undefined;
 }
 
 function startPaths(args: Word[], state: State, ctx: Context): Expansion[] {
@@ -848,11 +877,11 @@ function stdinRedirect(command: Command): Redirect | undefined {
 
 /** The program and arguments of the command piped into this one, if any. */
 function producer(simple: Simple, state: State, ctx: Context): { base: string; args: Word[] } | undefined {
-	const previous = simple.previous;
+	const previous = simple.previous?.command;
 	if (previous?.next !== "|") return undefined;
 	const [name, ...args] = unwrapWords(previous.words, state, ctx).words;
 	const program = textOf(name, state, ctx);
-	return program === undefined ? undefined : { base: path.basename(program), args };
+	return program === undefined ? undefined : { base: executable(program, ctx), args };
 }
 
 /** Words a command reads on standard input, when the guard can see them. */
@@ -875,11 +904,27 @@ function stdinWords(simple: Simple, state: State, ctx: Context): Expansion[] | u
 
 /** Script text a shell reading standard input would run, when the guard can see it. */
 function stdinScripts(simple: Simple, state: State, ctx: Context): string[] | undefined {
-	const input = stdinRedirect(simple.command);
-	if (input?.target) return expandWord(input.target, state, ctx).map(expansion => expansion.script);
-	const source = producer(simple, state, ctx);
-	if (source?.base !== "echo" && source?.base !== "printf") return undefined;
-	return scriptsOf(source.args, state, ctx);
+	for (let stage: Simple | undefined = simple; stage; stage = stage.previous) {
+		const input = stdinRedirect(stage.command);
+		if (input?.target) return expandWord(input.target, state, ctx).map(expansion => expansion.script);
+		const source = producer(stage, state, ctx);
+		if (source?.base === "cat" && !source.args.length && !stage.previous?.command.redirects.length) continue;
+		if (source?.base !== "echo" && source?.base !== "printf") return undefined;
+		const words = source.args.map(arg => expandWord(arg, state, ctx));
+		if (words.some(values => values.length !== 1 || values[0]?.globbed || values[0]?.text === undefined)) {
+			return undefined;
+		}
+		const args = words.map(values => values[0]!.text!);
+		if (source.base === "printf") {
+			const [format, ...values] = args;
+			if (format === "%s" || format === "%s\\n") return [values.join(format === "%s" ? "" : "\n")];
+			if (!format || /[%\\]/u.test(format)) return undefined;
+			return [format];
+		}
+		if (args[0]?.startsWith("-") || args.some(arg => arg.includes("\\"))) return undefined;
+		return [args.join(" ")];
+	}
+	return undefined;
 }
 
 /** Drops leading assignments, keywords and wrapper commands. */
@@ -900,7 +945,7 @@ function unwrapWords(
 			index += 1;
 			continue;
 		}
-		const name = text === undefined ? undefined : path.basename(text);
+		const name = text === undefined ? undefined : executable(text, ctx);
 		if (name === undefined || !WRAPPERS.has(name)) break;
 		index += 1;
 		const withArgument = OPTIONS_WITH_ARGUMENT[name];
@@ -981,7 +1026,7 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 	const program = textOf(name, state, ctx);
 	// A command name that is only known at run time, such as `$(which rm)`, may be `rm`.
 	if (program === undefined) return checkOperands(recursiveRmOperands(args, state, ctx), state, ctx);
-	const base = path.basename(program);
+	const base = executable(program, ctx);
 
 	if (base === "eval") return checkNested(scriptsOf(args, state, ctx), state, ctx, depth);
 	if (base === "trap") {
@@ -991,6 +1036,7 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 	if (SHELLS.has(base)) {
 		let index = 0;
 		let inline = false;
+		let stdin = false;
 		for (; index < args.length; index += 1) {
 			const text = textOf(args[index], state, ctx);
 			if (text === "--") {
@@ -999,12 +1045,17 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 			}
 			if (text === undefined || !/^[-+]./u.test(text)) break;
 			if (/^-[A-Za-z]*c/u.test(text)) inline = true;
+			if (/^-[A-Za-z]*s/u.test(text)) stdin = true;
 			if (["-o", "+o", "-O", "+O"].includes(text)) index += 1;
 		}
 		let scripts: string[] | undefined;
 		if (inline) scripts = args[index] ? expandWord(args[index]!, state, ctx).map(e => e.script) : undefined;
-		else if (index >= args.length || textOf(args[index], state, ctx) === "-")
+		else if (stdin || index >= args.length || textOf(args[index], state, ctx) === "-") {
 			scripts = stdinScripts(simple, state, ctx);
+			if (simple.previous && (!scripts || scripts.some(script => script.includes(UNKNOWN)))) {
+				return refusal("the shell pipeline input cannot be checked");
+			}
+		}
 		return checkNested(scripts ?? [], state, ctx, depth);
 	}
 	if (base === "xargs") {
@@ -1020,12 +1071,12 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 		}
 		const [innerName, ...innerArgs] = unwrapWords(args.slice(index), state, ctx).words;
 		const inner = textOf(innerName, state, ctx);
-		const innerBase = inner === undefined ? undefined : path.basename(inner);
+		const innerBase = inner === undefined ? undefined : executable(inner, ctx);
 		const fixed =
 			innerBase === "rm"
 				? recursiveRmOperands(innerArgs, state, ctx)
 				: innerBase === "find"
-					? findDeleteStarts(innerArgs, state, ctx)
+					? findDeleteOperands(innerArgs, state, ctx)
 					: undefined;
 		if (!fixed) return undefined;
 		const input = stdinWords(simple, state, ctx);
@@ -1033,7 +1084,7 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 		return checkOperands([...fixed, ...input], state, ctx);
 	}
 	if (base === "rm") return checkOperands(recursiveRmOperands(args, state, ctx), state, ctx);
-	if (base === "find") return checkOperands(findDeleteStarts(args, state, ctx), state, ctx);
+	if (base === "find") return checkOperands(findDeleteOperands(args, state, ctx), state, ctx);
 	return undefined;
 }
 
@@ -1126,7 +1177,7 @@ function checkScript(script: string, state: State, ctx: Context, depth: number):
 	if (depth > MAX_DEPTH) {
 		return /\brm\b|-delete\b/u.test(script) ? refusal("the command is nested too deeply to check") : undefined;
 	}
-	let previous: Command | undefined;
+	let previous: Simple | undefined;
 	for (const command of new Parser(script).parse()) {
 		const words = [
 			...command.words,
@@ -1135,15 +1186,24 @@ function checkScript(script: string, state: State, ctx: Context, depth: number):
 		const bodies = words.flatMap(word => word.parts.flatMap(part => (part.kind === "sub" ? [part.body] : [])));
 		const nested = checkNested(bodies, state, ctx, depth);
 		if (nested) return nested;
-		const simple = { command, previous };
+		const separator = previous?.command.next;
+		const simple: Simple = { command, previous: separator === "|" ? previous : undefined };
 		const problem = checkSimple(simple, state, ctx, depth);
 		if (problem) return problem;
+		// A skipped branch must not replace a known protected value with a safe one.
+		const before = separator === "&&" || separator === "||" ? cloneState(state) : undefined;
 		applyEffects(simple, state, ctx);
+		if (before) {
+			for (const [name, values] of state.vars) {
+				if (values !== before.vars.get(name)) state.vars.set(name, [unknown()]);
+			}
+			state.cwds = [...new Set([...state.cwds, ...before.cwds])];
+		}
 		if (command.next !== "&&" && command.next !== "|" && state.pendingCwds.length > 0) {
 			state.cwds = [...new Set([...state.cwds, ...state.pendingCwds])];
 			state.pendingCwds = [];
 		}
-		previous = command;
+		previous = simple;
 	}
 	return undefined;
 }
@@ -1157,7 +1217,7 @@ export function checkRecursiveDeletion(
 	const pathApi = windows ? path.win32 : path.posix;
 	const cwd = pathApi.resolve(options.cwd);
 	const ctx: Context = {
-		accountHome: pathApi.resolve(options.home ?? (process.env.HOME || os.homedir())),
+		accountHome: pathApi.resolve(options.home ?? getTrustedHomeDir()),
 		targets: new Map(),
 		pathApi,
 		windows,
@@ -1166,7 +1226,7 @@ export function checkRecursiveDeletion(
 	const sessionRoot = options.sessionRoot === undefined ? undefined : pathApi.resolve(options.sessionRoot);
 	ctx.targets = protectedTargets(cwd, ctx.accountHome, sessionRoot, ctx);
 	const env = { ...(options.env ?? process.env), PWD: undefined };
-	const state: State = { vars: new Map(), env, cwds: [cwd], pendingCwds: [], cwdUnknown: false };
+	const state: State = { vars: new Map(), env, cwds: canonical(cwd, ctx), pendingCwds: [], cwdUnknown: false };
 	// The marker stands only for unknown text the guard itself inserts.
 	const reason = checkScript(command.replaceAll(UNKNOWN, ""), state, ctx, 0);
 	return reason ? { block: true, reason } : { block: false };
