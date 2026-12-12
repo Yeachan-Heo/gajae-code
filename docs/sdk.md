@@ -1906,8 +1906,8 @@ Inside a GJC session, `/notify` controls the current session only:
   and redaction state without printing secrets;
 - `/notify off` disables the current session's notification endpoint and removes
   its discovery record without mutating global Settings;
-- `/notify on` re-enables the current session when global setup is complete and
-  `GJC_NOTIFICATIONS=0` is not forcing opt-out.
+- `/notify on` re-enables the current session when global setup is complete, even
+  when `GJC_NOTIFICATIONS=0` suppresses automatic admission.
 
 ## Compatibility and migration
 
