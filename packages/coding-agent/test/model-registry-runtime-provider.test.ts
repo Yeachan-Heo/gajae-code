@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -121,6 +121,47 @@ describe("ModelRegistry runtime provider registration", () => {
 			expect(await registry.getApiKey({ ...model, baseUrl: "https://other.example.test/v1" })).toBeUndefined();
 			expect(await registry.getApiKeyForProvider("bound", undefined, `${baseUrl}/models`)).toBe("bound-secret");
 		} finally {
+			registry.dispose();
+		}
+	});
+
+	test("Codex device login uses the storage provider destination without overriding explicit destinations", async () => {
+		const baseUrl = "https://codex.example.test/v1";
+		await Bun.write(
+			modelsJsonPath,
+			JSON.stringify({ providers: { "openai-codex": { baseUrl, credential: "store" } } }),
+		);
+		const registry = new ModelRegistry(authStorage, modelsJsonPath);
+		try {
+			expect(registry.getCredentialBaseUrl("openai-codex-device")).toBe(baseUrl);
+			await authStorage.set("openai-codex", bindCredentialToOrigin({ type: "api_key", key: "codex-key" }, baseUrl));
+			expect(await registry.getApiKeyForProvider("openai-codex")).toBe("codex-key");
+			expect(await registry.getApiKeyForProvider("openai-codex", undefined, "https://chatgpt.com")).toBeUndefined();
+		} finally {
+			registry.dispose();
+		}
+	});
+
+	test("Codex discovery checks OAuth expiry and resolves keys against its backend, not the inference override", async () => {
+		const backend = "https://chatgpt.com/backend-api";
+		const baseUrl = "https://codex.example.test/v1";
+		await Bun.write(modelsJsonPath, JSON.stringify({ providers: { "openai-codex": { baseUrl } } }));
+		const registry = new ModelRegistry(authStorage, modelsJsonPath);
+		const refresh = spyOn(authStorage, "getApiKey").mockResolvedValue(undefined);
+		const peek = spyOn(authStorage, "peekApiKey").mockResolvedValue(undefined);
+		try {
+			const token = { type: "oauth" as const, access: "access", refresh: "refresh", expires: Date.now() + 30_000 };
+			await authStorage.set("openai-codex", bindCredentialToOrigin(token, baseUrl));
+			await registry.refreshProvider("openai-codex", "online");
+			expect(refresh).not.toHaveBeenCalled();
+			expect(peek).toHaveBeenCalledWith("openai-codex", expect.objectContaining({ baseUrl: backend }));
+
+			await authStorage.set("openai-codex", bindCredentialToOrigin(token, backend));
+			await registry.refreshProvider("openai-codex", "online");
+			expect(refresh).toHaveBeenCalledWith("openai-codex", undefined, expect.objectContaining({ baseUrl: backend }));
+		} finally {
+			peek.mockRestore();
+			refresh.mockRestore();
 			registry.dispose();
 		}
 	});
