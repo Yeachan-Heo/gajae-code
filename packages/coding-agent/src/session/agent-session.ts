@@ -8344,6 +8344,18 @@ export class AgentSession {
 		if (failures.length > 0) throw new AggregateError(failures, message);
 	}
 
+	getBackgroundActivity() {
+		// A startup extension may have installed another session's global manager.
+		const manager = this.#ownedAsyncJobManager;
+		if (!manager) return undefined;
+		return {
+			// Monitors run indefinitely and should not keep the pane working.
+			running: () =>
+				manager.getRunningJobs({ ownerId: this.getAgentId() }).filter(job => !job.metadata?.monitor).length,
+			onChange: (listener: () => void) => manager.onChange(listener),
+		};
+	}
+
 	getAsyncJobSnapshot(options?: { recentLimit?: number }): AsyncJobSnapshot | null {
 		// The session's OWNED manager first: /jobs, the status header, and the
 		// active-background count must reflect THIS session's jobs — with

@@ -23,7 +23,6 @@ import {
 import { startupProjectEnvSnapshot } from "@gajae-code/utils/env";
 import { canonicalEnvKey } from "@gajae-code/utils/env-file";
 import chalk from "chalk";
-import { AsyncJobManager } from "./async";
 import { discoverAppendSystemPromptFile } from "./cli/append-system-prompt";
 import { type Args, resolvePlanModelOverride } from "./cli/args";
 import { processFileArguments } from "./cli/file-processor";
@@ -3026,14 +3025,8 @@ export async function runRootCommand(
 		applyCliRuntimeApiKeyOverride(authStorage, parsedArgs.apiKey, session.model);
 		// Herdr integration: report gjc lifecycle state when running in a herdr TUI
 		// pane (`herdr pane report-agent`) or an herdr-core terminal (OSC 7501).
-		const herdrJobs = AsyncJobManager.instance();
 		installHerdrReporter(listener => session.subscribe(listener), {
-			// detached subagents and backgrounded bash keep the pane `working`; monitors run indefinitely
-			background: herdrJobs && {
-				running: () =>
-					herdrJobs.getRunningJobs({ ownerId: session.getAgentId() }).filter(job => !job.metadata?.monitor).length,
-				onChange: cb => herdrJobs.onChange(cb),
-			},
+			background: session.getBackgroundActivity(),
 		});
 		installHerdrCoreStatusReporter(listener => session.subscribe(listener), { interactive: isInteractive });
 
