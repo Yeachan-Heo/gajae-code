@@ -8,6 +8,7 @@ import type {
 	PermissionOption as AcpPermissionOption,
 	ClientCapabilities,
 	RequestPermissionRequest,
+	TerminalHandle,
 	ToolCallUpdate,
 } from "@agentclientprotocol/sdk/unstable";
 import type {
@@ -19,7 +20,7 @@ import type {
 	ClientBridgePermissionToolCall,
 	ClientBridgeTerminalHandle,
 } from "../../session/client-bridge";
-import type { AcpClientPeer, AcpClientTerminal } from "./acp-connection";
+import type { AcpClientPeer } from "./acp-connection";
 import { resolveAcpPermissionMode } from "./permission-mode";
 
 export { type AcpPermissionMode, resolveAcpPermissionMode } from "./permission-mode";
@@ -90,7 +91,7 @@ async function createTerminalHandle(
 	return wrapTerminalHandle(handle);
 }
 
-function wrapTerminalHandle(handle: AcpClientTerminal): ClientBridgeTerminalHandle {
+function wrapTerminalHandle(handle: TerminalHandle): ClientBridgeTerminalHandle {
 	return {
 		terminalId: handle.id,
 		async currentOutput() {

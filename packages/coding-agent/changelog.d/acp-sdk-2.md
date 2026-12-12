@@ -6,6 +6,7 @@
 - `gjc --mode acp` now rejects messages without `"jsonrpc": "2.0"` with `-32600`. It used to accept them.
 - Any MCP server entry gjc cannot use is now rejected with `-32602`. gjc used to open the session without that server and report nothing.
 - `session/fork` with a `cursorId` is now rejected with `-32602`. gjc has no session cursors, and used to ignore the field and fork the whole session.
+- The exported ACP modules follow the new SDK: `createAcpConnection` returns the SDK's `AgentConnection`, and `AcpAgent`, `createAcpReverseConnection` and `createAcpClientBridge` take gjc's own `AcpClientPeer` in place of the removed `AgentSideConnection`.
 
 ### Fixed
 

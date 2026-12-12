@@ -53,8 +53,8 @@ code, see [ACP local development](./acp-local-development.md).
   succeeded. A client may send further requests right after `initialize` without waiting
   for its reply.
 - One message may be as large as `ACP_MAX_MESSAGE_BYTES` in
-  `packages/coding-agent/src/modes/acp/acp-mode.ts`: 16 images of 20 MiB each,
-  base64-encoded, plus 64 MiB for text and framing. A larger message ends the connection
+  `packages/coding-agent/src/modes/acp/acp-mode.ts`: the largest set of images
+  a [prompt](#prompts) may carry, base64-encoded, plus 64 MiB for text and framing. A larger message ends the connection
   and the `gjc acp` process.
 - The process also exits when the client closes stdin. Saved sessions stay available:
   start a new process and open them with `session/load` or `session/resume`.

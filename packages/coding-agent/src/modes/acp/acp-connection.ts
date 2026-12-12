@@ -13,7 +13,6 @@ import {
 	type ForkSessionResponse,
 	type InitializeRequest,
 	type InitializeResponse,
-	type KillTerminalResponse,
 	type ListSessionsRequest,
 	type ListSessionsResponse,
 	type LoadSessionRequest,
@@ -25,7 +24,6 @@ import {
 	type PromptResponse,
 	type ReadTextFileRequest,
 	type ReadTextFileResponse,
-	type ReleaseTerminalResponse,
 	type RequestPermissionRequest,
 	type RequestPermissionResponse,
 	type ResumeSessionRequest,
@@ -37,8 +35,7 @@ import {
 	type SetSessionModeRequest,
 	type SetSessionModeResponse,
 	type Stream,
-	type TerminalOutputResponse,
-	type WaitForTerminalExitResponse,
+	type TerminalHandle,
 	type WriteTextFileRequest,
 	type WriteTextFileResponse,
 } from "@agentclientprotocol/sdk/unstable";
@@ -56,15 +53,6 @@ export const ACP_EXTENSION_METHODS: readonly string[] = [
 	"_gjc/sdk/query",
 ];
 
-/** A command running in a terminal the client owns. */
-export interface AcpClientTerminal {
-	readonly id: string;
-	currentOutput(): Promise<TerminalOutputResponse>;
-	waitForExit(): Promise<WaitForTerminalExitResponse>;
-	kill(): Promise<KillTerminalResponse>;
-	release(): Promise<ReleaseTerminalResponse>;
-}
-
 /** The connected ACP client, as the agent calls it. */
 export interface AcpClientPeer {
 	/** Aborts when the connection closes. */
@@ -76,7 +64,7 @@ export interface AcpClientPeer {
 	requestPermission(params: RequestPermissionRequest): Promise<RequestPermissionResponse>;
 	readTextFile(params: ReadTextFileRequest): Promise<ReadTextFileResponse>;
 	writeTextFile(params: WriteTextFileRequest): Promise<WriteTextFileResponse>;
-	createTerminal(params: CreateTerminalRequest): Promise<AcpClientTerminal>;
+	createTerminal(params: CreateTerminalRequest): Promise<TerminalHandle>;
 }
 
 /** The ACP requests and notifications gjc handles. */
@@ -99,26 +87,22 @@ export interface AcpAgentHandlers {
 
 function createClientPeer(connection: AgentConnection): AcpClientPeer {
 	const { client } = connection;
-	return {
+	// Left without a type annotation on purpose: a call that does not match its method
+	// falls through to the SDK's untyped overload, and only fails the return when
+	// inferred first.
+	const peer = {
 		signal: connection.signal,
 		closed: connection.closed,
-		request: (method, params, options) => client.request(method, params, options),
-		sessionUpdate: params => client.notify(methods.client.session.update, params),
-		requestPermission: params => client.request(methods.client.session.requestPermission, params),
-		readTextFile: params => client.request(methods.client.fs.readTextFile, params),
-		writeTextFile: params => client.request(methods.client.fs.writeTextFile, params),
-		async createTerminal(params) {
-			const { terminalId } = await client.request(methods.client.terminal.create, params);
-			const terminal = { sessionId: params.sessionId, terminalId };
-			return {
-				id: terminalId,
-				currentOutput: () => client.request(methods.client.terminal.output, terminal),
-				waitForExit: () => client.request(methods.client.terminal.waitForExit, terminal),
-				kill: () => client.request(methods.client.terminal.kill, terminal),
-				release: () => client.request(methods.client.terminal.release, terminal),
-			};
-		},
+		request: (method: string, params: JsonObject, options?: SendRequestOptions) =>
+			client.request(method, params, options),
+		sessionUpdate: (params: SessionNotification) => client.notify(methods.client.session.update, params),
+		requestPermission: (params: RequestPermissionRequest) =>
+			client.request(methods.client.session.requestPermission, params),
+		readTextFile: (params: ReadTextFileRequest) => client.request(methods.client.fs.readTextFile, params),
+		writeTextFile: (params: WriteTextFileRequest) => client.request(methods.client.fs.writeTextFile, params),
+		createTerminal: (params: CreateTerminalRequest) => client.createTerminal(params),
 	};
+	return peer;
 }
 
 /** Serves gjc's ACP agent to the client on the other end of `stream`. */

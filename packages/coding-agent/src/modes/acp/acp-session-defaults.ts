@@ -22,7 +22,6 @@ function withSessionDefaults(message: AnyMessage): AnyMessage {
 	if (!("method" in message) || !SESSION_SETUP_METHODS.has(message.method) || !isRecord(message.params))
 		return message;
 	const params = { ...message.params };
-	for (const list of ["mcpServers", "additionalDirectories"]) if (params[list] === null) params[list] = [];
 	if (Array.isArray(params.mcpServers)) params.mcpServers = params.mcpServers.map(withServerDefaults);
 	return { ...message, params };
 }

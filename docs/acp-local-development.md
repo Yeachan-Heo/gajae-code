@@ -170,10 +170,14 @@ In both cases, update the
    3 days; wait until the version is old enough.
 3. Import types, apps, and constants from `@agentclientprotocol/sdk/unstable` everywhere.
    `session/fork`, `configOptions` on session responses, and prompt `usage` are outside the
-   library's stable entry.
-4. Read the library's changelog for changes to message validation, batches, the `initialize` gate,
+   library's stable entry. A minor release may change what that entry exports, so follow this
+   checklist for minor updates too, including the ones Dependabot proposes.
+4. Read the [library's release notes](https://github.com/agentclientprotocol/typescript-sdk/releases)
+   for changes to message validation, batches, the `initialize` gate,
    and size limits: the library implements those parts of the contract. Its default message cap is
-   32 MiB, so both sides must keep passing their own.
+   32 MiB, so both sides must keep passing their own. Also compare the comments on
+   `AgentRequestHandlersByMethod` in its type declarations: they state what a handler must do with
+   new fields, such as refusing an unknown `cursorId`, which the type check cannot catch.
 5. Run `bun run check:ts` and the checks in [Automated checks](#automated-checks).
 
 ## Checking a change
