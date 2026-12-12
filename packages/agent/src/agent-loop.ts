@@ -1263,13 +1263,13 @@ function createAgentStream(): EventStream<AgentEvent, AgentMessage[]> {
  * completes (on `agent_end` or a bare `end`). Copying before completion means
  * a caller never observes a finished run with stale history, and a failed copy
  * throws into the loop and fails the still-open stream. A run that fails
- * first keeps its provisional history private, unless that history already
- * holds a tool call the provider executed: such an attempt is published live
- * and its side effects cannot be undone, so the caller must keep its provenance
- * or a retry from the stale tail would resend the request and repeat them.
+ * first keeps its provisional history private unless a local tool started
+ * or the provider executed a tool. Retrying without that history could
+ * repeat irreversible side effects.
  */
 class ContinuationHistoryStream extends EventStream<AgentEvent, AgentMessage[]> {
 	#copied = false;
+	#toolStarted = false;
 	readonly #callerLength: number;
 
 	constructor(
@@ -1281,6 +1281,7 @@ class ContinuationHistoryStream extends EventStream<AgentEvent, AgentMessage[]> 
 	}
 
 	override push(event: AgentEvent): void {
+		if (event.type === "tool_execution_start") this.#toolStarted = true;
 		if (event.type === "agent_end") this.#copyBack();
 		super.push(event);
 	}
@@ -1291,7 +1292,7 @@ class ContinuationHistoryStream extends EventStream<AgentEvent, AgentMessage[]> 
 	}
 
 	override fail(err: unknown): void {
-		if (!this.#copied && !this.done && this.#holdsProviderExecutedOutput()) {
+		if (!this.#copied && !this.done && (this.#toolStarted || this.#holdsProviderExecutedOutput())) {
 			try {
 				this.#copyBack();
 			} catch {

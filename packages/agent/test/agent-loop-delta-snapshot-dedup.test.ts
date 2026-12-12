@@ -3,6 +3,7 @@ import type { AssistantMessage, AssistantMessageEvent, Message } from "@gajae-co
 import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { kProviderResolvedToolCall } from "@gajae-code/ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
+import * as z from "zod/v4";
 import { Agent } from "../src/agent";
 import { agentLoop, agentLoopContinue, managedSnapshotJsonByteLength } from "../src/agent-loop";
 import { createUserMessage } from "./helpers";
@@ -765,6 +766,37 @@ describe("agent-loop streaming delta snapshot deduplication", () => {
 		expect(caught).toBeInstanceOf(TypeError);
 		expect(events).not.toContain("agent_end");
 		await expect(loop.result()).rejects.toBe(caught);
+	});
+
+	it("retains completed local tool history when the next provider request fails", async () => {
+		const call = { type: "toolCall" as const, id: "local-1", name: "increment", arguments: {} };
+		const model = createMockModel({ responses: [{ content: [call] }] });
+		const messages: Message[] = [createUserMessage("increment once")];
+		const failure = new Error("follow-up failed");
+		let executions = 0;
+		const tool = {
+			name: call.name,
+			label: "Increment",
+			description: "Increment the counter",
+			parameters: z.object({}),
+			async execute() {
+				executions++;
+				return { content: [{ type: "text" as const, text: "incremented" }], details: {} };
+			},
+		};
+		const loop = agentLoopContinue(
+			{ systemPrompt: [], messages, tools: [tool] },
+			{ model, convertToLlm: history => history as Message[] },
+			undefined,
+			(...args) => {
+				if (executions) throw failure;
+				return model.stream(...args);
+			},
+		);
+		await expect(loop.result()).rejects.toBe(failure);
+		expect(executions).toBe(1);
+		expect(messages[1]).toMatchObject({ role: "assistant", content: [call] });
+		expect(messages[2]).toMatchObject({ role: "toolResult", toolCallId: call.id, isError: false });
 	});
 
 	it.each([
