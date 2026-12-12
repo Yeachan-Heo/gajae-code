@@ -26,12 +26,8 @@
 
 import {
 	type ToolCall as AcpToolCall,
-	type Agent,
-	type Client,
-	ClientSideConnection,
 	type ContentBlock,
 	type InitializeResponse,
-	ndJsonStream,
 	type PermissionOption,
 	type PromptCapabilities,
 	RequestError,
@@ -41,7 +37,7 @@ import {
 	type SessionNotification,
 	type StopReason,
 	type ToolCallUpdate,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import { $inheritedEnv, canonicalEnvKey, startupProjectEnvSnapshot, VERSION } from "@gajae-code/utils";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import type {
@@ -57,7 +53,13 @@ import type {
 import { kProviderResolvedToolCall, type ProviderResolvedCarrier } from "../utils/block-symbols";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
-import { UNSUPPORTED_ACP_CLIENT_METHODS } from "./acp-unsupported-client";
+import {
+	type AcpAgentPeer,
+	type AcpClientHandlers,
+	acpChildExited,
+	acpChildStream,
+	connectAcpChild,
+} from "./acp-transport";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -545,7 +547,7 @@ function spawnFailureMessage(error: unknown): string {
 class DevinAcpBridge implements ProviderSessionState {
 	readonly conversationId: string | undefined;
 	readonly #proc: Bun.Subprocess<"pipe", "pipe", "pipe">;
-	readonly #connection: ClientSideConnection;
+	readonly #connection: AcpAgentPeer;
 	readonly #cwd: string;
 	/** Re-applied per turn: the bridge is cached, the policy is not. */
 	#permissionMode: DevinAcpPermissionMode;
@@ -593,10 +595,7 @@ class DevinAcpBridge implements ProviderSessionState {
 				}
 			},
 		});
-		this.#connection = new ClientSideConnection(
-			(_agent: Agent) => this.#client(),
-			ndJsonStream(output, this.#proc.stdout),
-		);
+		this.#connection = connectAcpChild(acpChildStream(output, this.#proc.stdout), this.#client());
 		void this.#drainStderr();
 		void this.#watchExit();
 	}
@@ -613,7 +612,7 @@ class DevinAcpBridge implements ProviderSessionState {
 	 */
 	#exitFailure(): Error | null {
 		if (this.#exitError) return this.#exitError;
-		const code = this.#proc.exitCode;
+		const code = this.#proc.exitCode ?? this.#proc.signalCode;
 		if (code === null) return null;
 		const tail = this.#stderrTail.trim();
 		return new Error(`Devin ACP process exited with code ${code}${tail.length > 0 ? `: ${tail}` : "."}`);
@@ -623,9 +622,8 @@ class DevinAcpBridge implements ProviderSessionState {
 		return this.#promptCapabilities?.image === true;
 	}
 
-	#client(): Client {
+	#client(): AcpClientHandlers {
 		return {
-			...UNSUPPORTED_ACP_CLIENT_METHODS,
 			requestPermission: params => this.#handlePermission(params),
 			sessionUpdate: notification => {
 				const turn = this.#turn;
@@ -652,7 +650,7 @@ class DevinAcpBridge implements ProviderSessionState {
 	}
 
 	async #watchExit(): Promise<void> {
-		await this.#proc.exited;
+		await acpChildExited(this.#proc, this.#connection);
 		if (this.#disposed) return;
 		this.#disposed = true;
 		this.#exitError = this.#exitFailure();

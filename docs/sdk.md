@@ -136,9 +136,9 @@ Broker and Router validate process identity, endpoint generation, incarnation, a
 
 ### Internal broker launch isolation
 
-When the SDK starts its default internal broker or session host from the published TypeScript source, GJC uses a fixed Bun launch policy: `--no-env-file`, a product-owned empty `bunfig.toml`, absolute product entrypoint paths, and no inherited `BUN_OPTIONS` or mutable compiled-mode markers. The broker bootstraps from the product SDK directory; a session host runs with the lifecycle-authorized workspace as its process cwd.
+When the SDK starts its default internal broker or session host from the published TypeScript source, GJC uses a fixed Bun launch policy: `--no-env-file`, a product-owned empty `bunfig.toml`, absolute product entrypoint paths, and no inherited `BUN_OPTIONS`, `BUN_INSPECT_PRELOAD`, or mutable compiled-mode markers. The broker bootstraps from the product SDK directory; a session host runs with the lifecycle-authorized workspace as its process cwd.
 
-This boundary prevents a child from newly loading caller-cwd or user-global Bun preload/dotenv policy. It cannot determine how a value already present in the parent environment was originally loaded, so ordinary provider/GJC environment values remain inherited. Default internal children, including compiled self-spawns, remove inherited `BUN_OPTIONS` so that parent eval/test/inspect/debug/runtime options cannot be replayed into a detached child. Compiled binaries otherwise keep their self-spawn command contract, corroborated by a dedicated embedded marker and exact anchored Bun virtual-filesystem identity.
+This boundary prevents a child from newly loading caller-cwd or user-global Bun preload/dotenv policy. It cannot determine how a value already present in the parent environment was originally loaded, so ordinary provider/GJC environment values remain inherited. Default internal children, including compiled self-spawns, remove inherited `BUN_OPTIONS` and `BUN_INSPECT_PRELOAD` so that parent eval/test/inspect/debug/runtime options cannot be replayed into a detached child. Compiled binaries otherwise keep their self-spawn command contract, corroborated by a dedicated embedded marker and exact anchored Bun virtual-filesystem identity.
 
 The explicit `GJC_SDK_SESSION_COMMAND` session-host override is a trusted legacy operator boundary and is not parsed as a shell-safe general command API. There is no broker-command override.
 
@@ -336,7 +336,10 @@ from history to live events:
 A `gap` in the response (`sequence_gap` or `generation_reset`) means the replay is
 incomplete. Repeat from step 2 and re-run the queries listed in `gap.resyncQueries`.
 
-A token is single-use, bound to its connection, and valid until `expiresAt`.
+A token is single-use and valid until `expiresAt`. Q01 accepts it only on the connection
+that received it, and sending it on another connection uses it up; Q30 can exchange an
+unused one on another connection. A `page.continuationCursor` always stays with its
+connection.
 
 To reconnect, attach with the same capabilities and buffer live events as in step 1. Then
 replay from a position you saved:
@@ -344,12 +347,18 @@ replay from a position you saved:
 - **The last event you handled:** send `event_replay` with its `generation` and `seq` as
   `sinceGeneration` and `sinceSeq`. This needs no token.
 - **An unused token:** send Q30 on the new connection with the token as
-  `input.checkpointToken`. It returns a new token and the original `checkpoint`; replay
+  `input.checkpointToken`. It returns a new token and the original `checkpoint`. If you
+  have not read the transcript yet, read it with the new token as in step 2. Then replay
   from that position.
 
 Merge as in step 4, dropping an event only when you have already handled the same
 `generation` and `seq`. A `gap` means the same as above. Live-only events sent while you
 were disconnected cannot be replayed.
+
+If the connection closed while you were paging the transcript, request a checkpoint without
+input and read the transcript again from its first page. Replay from your earlier position,
+not the new checkpoint: the last event you handled, or the first `checkpoint` if you had
+handled none. Replayed events can repeat rows that the new transcript already contains.
 
 If you have neither, or the host rejects the token, start again from step 1. Q30 without
 input marks the current position, so replaying from it skips the events you missed: read

@@ -1,4 +1,5 @@
 import { $which, logger } from "@gajae-code/utils";
+import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { $ } from "bun";
 import { getRecorderInstallHint } from "./setup";
 import { resolvePython } from "./transcriber";
@@ -46,6 +47,7 @@ async function ensurePythonWhisper(options?: EnsureOptions): Promise<void> {
 
 	// Check if whisper module is already importable
 	const check = Bun.spawnSync([pythonCmd, "-c", "import whisper"], {
+		env: projectSafeSpawnEnv(),
 		stdout: "pipe",
 		stderr: "pipe",
 	});
@@ -54,7 +56,7 @@ async function ensurePythonWhisper(options?: EnsureOptions): Promise<void> {
 	options?.onProgress?.({ stage: "Installing openai-whisper (this may take a few minutes)..." });
 	logger.debug("Installing openai-whisper via pip");
 
-	const install = await $`${pythonCmd} -m pip install -q openai-whisper`.quiet().nothrow();
+	const install = await $`${pythonCmd} -m pip install -q openai-whisper`.env(projectSafeSpawnEnv()).quiet().nothrow();
 	if (install.exitCode !== 0) {
 		const stderr = install.stderr.toString().trim();
 		throw new Error(`Failed to install openai-whisper: ${stderr.split("\n").pop()}`);
