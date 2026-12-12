@@ -362,26 +362,24 @@ fn validate_directed_frame(json: String) -> Option<(String, RequiredCapabilities
 	let frame_type = object.get("type").and_then(serde_json::Value::as_str);
 	match frame_type {
 		Some("inherited_context_install" | "parent_capability_verify") => return None,
-		Some("inherited_context_install_result") => {
-			if !only_keys(&frame, &["type", "id", "ok"])
+		Some("inherited_context_install_result")
+			if (!only_keys(&frame, &["type", "id", "ok"])
 				|| !frame.get("id").is_some_and(serde_json::Value::is_string)
-				|| !frame.get("ok").is_some_and(serde_json::Value::is_boolean)
-			{
-				return None;
-			}
+				|| !frame.get("ok").is_some_and(serde_json::Value::is_boolean)) =>
+		{
+			return None;
 		},
-		Some("parent_capability_verify_result") => {
-			if !only_keys(&frame, &["type", "id", "ok", "nonce", "epoch", "context"])
+		Some("parent_capability_verify_result")
+			if (!only_keys(&frame, &["type", "id", "ok", "nonce", "epoch", "context"])
 				|| !["id", "nonce", "epoch"]
 					.iter()
 					.all(|key| frame.get(key).is_some_and(serde_json::Value::is_string))
 				|| !frame.get("ok").is_some_and(serde_json::Value::is_boolean)
 				|| frame
 					.get("context")
-					.is_some_and(|context| !valid_inherited_context(context))
-			{
-				return None;
-			}
+					.is_some_and(|context| !valid_inherited_context(context))) =>
+		{
+			return None;
 		},
 		_ => {},
 	}
