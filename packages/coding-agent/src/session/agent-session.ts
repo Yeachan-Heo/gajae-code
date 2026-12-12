@@ -421,6 +421,7 @@ import {
 import {
 	cancelUltragoalRun,
 	isUltragoalRunCancelled,
+	readUltragoalPlan,
 	recoverHumanCancellationLedger,
 } from "../gjc-runtime/ultragoal-runtime";
 import {
@@ -7662,7 +7663,7 @@ export class AgentSession {
 				if (await this.isGoalRunCancelled())
 					throw new Error("This run was cancelled by the human operator. Start a new goal in a new session.");
 			},
-			canContinue: () => !this.#humanStoppedGoalSessions.has(this.sessionId),
+			canContinue: () => !this.#humanStoppedGoalSessions.has(this.sessionManager.getSessionId()),
 			getState: () => this.#goalModeState,
 			setState: state => this.#applyGoalModeState(state),
 			getCurrentUsage: () => {
@@ -11109,9 +11110,12 @@ export class AgentSession {
 		resourceRunId?: string,
 		sdkOwnership?: SdkContinuationOwnership,
 		remoteInput?: boolean,
+		humanStopGeneration = this.#humanGoalStopGeneration,
 	): Promise<boolean> {
+		if (humanStopGeneration !== this.#humanGoalStopGeneration) return false;
 		this.#stripOverflowFailedTurnForRetry();
 		const snapshot = await this.#compactionStateSnapshot();
+		if (humanStopGeneration !== this.#humanGoalStopGeneration) return false;
 		if (
 			snapshot.goal?.status === "paused" &&
 			!snapshot.queuedMessages &&
@@ -11161,7 +11165,10 @@ export class AgentSession {
 		sdkOwnership?: SdkContinuationOwnership,
 		/** The run it continues carries remote input (with or without an SDK token). */
 		remoteInput?: boolean,
+		humanStopGeneration = this.#humanGoalStopGeneration,
 	): void {
+		const revoked = () => humanStopGeneration !== this.#humanGoalStopGeneration;
+		if (revoked()) return;
 		// Counted like every other continuation scheduler, so the terminal that scheduled this one knows the
 		// turn is not over and publishes no recap before the continuation's own terminal does.
 		this.#agentContinueScheduleCount++;
@@ -11175,6 +11182,7 @@ export class AgentSession {
 					deferredPredecessorAgentEnd,
 					sdkOwnership,
 					remoteInput,
+					humanStopGeneration,
 				);
 			return;
 		}
@@ -11196,7 +11204,7 @@ export class AgentSession {
 				this.#logCompactionContinuationSkipped("auto_continue_prompt", "aborted_signal");
 				return false;
 			}
-			if (this.#isDisposed || this.#promptGeneration !== scheduledGeneration) {
+			if (revoked() || this.#isDisposed || this.#promptGeneration !== scheduledGeneration) {
 				this.#logCompactionContinuationSkipped(
 					"auto_continue_prompt",
 					this.#isDisposed ? "session_disposed" : "generation_changed",
@@ -11257,6 +11265,7 @@ export class AgentSession {
 						predecessorAgentEnd,
 						scheduledSdkOwnership,
 						scheduledRemoteInput,
+						humanStopGeneration,
 					);
 				} finally {
 					this.#endSelectionFenceDeferralTracking(selectionFenceGeneration);
@@ -11285,7 +11294,7 @@ export class AgentSession {
 								this.#logCompactionContinuationSkipped("auto_continue_prompt", "aborted_signal");
 								return;
 							}
-							if (this.#promptGeneration !== scheduledGeneration) {
+							if (revoked() || this.#promptGeneration !== scheduledGeneration) {
 								this.#logCompactionContinuationSkipped("auto_continue_prompt", "generation_changed");
 								return;
 							}
@@ -11300,6 +11309,7 @@ export class AgentSession {
 								recoverySnapshot.activeSkills,
 							);
 							const promptText = recoveryPrompt ?? autoContinuePrompt;
+							if (revoked() || signal.aborted || this.#promptGeneration !== scheduledGeneration) return;
 							await this.#promptWithMessage(
 								{
 									role: "developer",
@@ -17145,7 +17155,7 @@ export class AgentSession {
 	}
 
 	async isGoalRunCancelled(): Promise<boolean> {
-		const sessionId = this.sessionId;
+		const sessionId = this.sessionManager.getSessionId();
 		if (this.#humanStoppedGoalSessions.has(sessionId)) return true;
 		const cwd = this.sessionManager.getCwd();
 		if (await isUltragoalRunCancelled(cwd, sessionId)) {
@@ -17181,11 +17191,13 @@ export class AgentSession {
 
 	/** Human host/control channel only. Never exposed on the model tool or ExtensionContext. */
 	async forceDropGoal(idempotencyKey: string = crypto.randomUUID()): Promise<unknown> {
-		const sessionId = this.sessionId;
+		const sessionId = this.sessionManager.getSessionId();
 		const cwd = this.sessionManager.getCwd();
+		const provenance = this.#goalModeState?.goal?.provenance;
 		// Revoke admission synchronously, before filesystem work or abort settlement.
 		this.#humanStoppedGoalSessions.add(sessionId);
 		this.#humanGoalStopGeneration++;
+		this.#deferredAutoContinueDuringTransition = undefined;
 		void this.#emitSessionEvent({ type: "goal_updated", goal: null }).catch(error => {
 			logger.warn("Failed to publish human goal stop", { error: String(error) });
 		});
@@ -17194,22 +17206,33 @@ export class AgentSession {
 		// Commit the restart fence before abort can terminate this process. A failed
 		// cancellation write must not dispatch terminal abort or report a durable stop.
 		const failures: unknown[] = [];
+		let durable = provenance?.source === "ultragoal" && provenance.runId === sessionId;
 		let originalStop = false;
 		try {
-			await cancelUltragoalRun(cwd, sessionId, () => {
+			durable ||=
+				!!(await readUltragoalPlan(cwd, sessionId)) || !!(await consumePendingGoalModeRequest(cwd, sessionId));
+			if (durable) {
+				await cancelUltragoalRun(cwd, sessionId, () => {
+					originalStop = true;
+				});
+			} else {
 				originalStop = true;
-			});
+			}
 		} catch (error) {
 			// Ledger or mode-state cleanup can fail after goals.json was committed.
 			// A write attempt alone is never proof of a durable cancellation.
-			if (!(await isUltragoalRunCancelled(cwd, sessionId))) throw error;
+			if (!(await isUltragoalRunCancelled(cwd, sessionId))) {
+				if (!durable) this.#humanStoppedGoalSessions.delete(sessionId);
+				throw error;
+			}
+			durable = true;
 			failures.push(error);
 		}
 		const abort = Promise.resolve().then(() => {
 			// A recorded stop authorizes cleanup only, never targeting the current turn anew.
 			if (!originalStop) return { turn: "uncertain", ownedWork: "uncertain", reason: "already_cancelled" };
 			// The plan lock may have outlived the original turn or even this session.
-			if (this.sessionId !== sessionId || generation !== this.#promptGeneration)
+			if (this.sessionManager.getSessionId() !== sessionId || generation !== this.#promptGeneration)
 				return { turn: "uncertain", ownedWork: "uncertain", reason: "active_turn_changed" };
 			return abortOwned ? abortOwned(`goal-stop:${idempotencyKey}`) : this.#abortLocalGoalTurn();
 		});
@@ -17219,16 +17242,20 @@ export class AgentSession {
 			reason: error instanceof Error ? error.message : String(error),
 		}));
 		try {
-			await clearPendingGoalModeRequest(cwd, sessionId);
+			if (durable) await clearPendingGoalModeRequest(cwd, sessionId);
 		} catch (error) {
 			failures.push(error);
 		}
 		try {
-			if (this.sessionId === sessionId) await this.#goalRuntime.dropGoal();
+			if (this.sessionManager.getSessionId() === sessionId) await this.#goalRuntime.dropGoal();
 		} catch (error) {
 			failures.push(error);
 		}
 		const execution = await abortResult;
+		if (!durable) {
+			this.#humanStoppedGoalSessions.delete(sessionId);
+			if (failures.length) throw new AggregateError(failures, "Failed to drop the inline goal.");
+		}
 		if (failures.length > 0) {
 			const stopped =
 				typeof execution === "object" &&
@@ -17341,7 +17368,7 @@ export class AgentSession {
 	}
 
 	getGoalModeState(): GoalModeState | undefined {
-		if (this.#humanStoppedGoalSessions.has(this.sessionId)) return undefined;
+		if (this.#humanStoppedGoalSessions.has(this.sessionManager.getSessionId())) return undefined;
 		return this.#goalModeState;
 	}
 
@@ -21566,9 +21593,13 @@ export class AgentSession {
 		// previous run's workflow owner in place for the recovery projector.
 		this.#lastCompactionActiveSkills = [];
 		try {
-			const state = await readVisibleSkillActiveState(this.sessionManager.getCwd(), this.sessionId, {
-				bypassCache: true,
-			});
+			const state = await readVisibleSkillActiveState(
+				this.sessionManager.getCwd(),
+				this.sessionManager.getSessionId(),
+				{
+					bypassCache: true,
+				},
+			);
 			const cancelled = await this.isGoalRunCancelled();
 			snapshot.activeSkills = (state?.active_skills ?? [])
 				.filter(entry => entry.active !== false && !(cancelled && entry.skill === "ultragoal"))
@@ -21650,7 +21681,9 @@ export class AgentSession {
 		const cwd = this.sessionManager.getCwd();
 		// Ultragoal runs own the live execution contract; prefer their plan.
 		if (entries.some(entry => entry.skill === "ultragoal") && !(await this.isGoalRunCancelled())) {
-			const projection = await projectUltragoalRun({ cwd, sessionId: this.sessionId }).catch(() => undefined);
+			const projection = await projectUltragoalRun({ cwd, sessionId: this.sessionManager.getSessionId() }).catch(
+				() => undefined,
+			);
 			if (projection) return projection;
 		}
 		if (entries.some(entry => entry.skill === "ralplan")) {
@@ -29671,6 +29704,7 @@ export class AgentSession {
 			return { kind: "failed", errorMessage };
 		}
 		const generation = this.#promptGeneration;
+		const humanStopGeneration = this.#humanGoalStopGeneration;
 		if (
 			options?.deferHandoffMaintenance !== false &&
 			!deferred &&
@@ -29681,7 +29715,7 @@ export class AgentSession {
 			this.#schedulePostPromptTask(
 				async signal => {
 					await Promise.resolve();
-					if (signal.aborted) return;
+					if (signal.aborted || humanStopGeneration !== this.#humanGoalStopGeneration) return;
 					await this.#runAutoCompaction(reason, willRetry, true, options);
 				},
 				{ generation, resourceRunId: options?.resourceRunId },
@@ -29784,6 +29818,7 @@ export class AgentSession {
 							undefined,
 							options?.sdkOwnership,
 							options?.remoteInput,
+							humanStopGeneration,
 						);
 					}
 
@@ -29846,6 +29881,7 @@ export class AgentSession {
 								options?.resourceRunId,
 								options?.sdkOwnership,
 								options?.remoteInput,
+								humanStopGeneration,
 							)
 						: false;
 				await this.#emitSessionEvent({
@@ -29904,6 +29940,7 @@ export class AgentSession {
 						undefined,
 						options?.sdkOwnership,
 						options?.remoteInput,
+						humanStopGeneration,
 					);
 				}
 				return { kind: "skipped" };
@@ -30235,6 +30272,7 @@ export class AgentSession {
 							options?.resourceRunId,
 							options?.sdkOwnership,
 							options?.remoteInput,
+							humanStopGeneration,
 						)
 					: false;
 
@@ -30277,6 +30315,7 @@ export class AgentSession {
 					undefined,
 					options?.sdkOwnership,
 					options?.remoteInput,
+					humanStopGeneration,
 				);
 			}
 			return { kind: "compacted" };

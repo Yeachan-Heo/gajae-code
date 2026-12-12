@@ -586,8 +586,8 @@ export class GoalModeController {
 		if (force) {
 			if (
 				!(await this.ctx.showHookConfirm(
-					"Stop and abandon Ultragoal?",
-					"Stop the current turn and its exact owned background work, disable automatic continuation, and abandon the durable run? The plan and ledger are retained; unfinished work is not marked complete.",
+					"Stop and drop this goal?",
+					"Stop the current turn and its exact owned background work, disable automatic continuation, and abandon any associated Ultragoal run? The plan and ledger are retained; unfinished work is not marked complete.",
 				))
 			)
 				return;
@@ -597,12 +597,10 @@ export class GoalModeController {
 			};
 			await this.exit({ reason: "dropped", silent: true });
 			if (result.execution?.turn === "stopped" && result.execution?.ownedWork === "stopped") {
-				this.ctx.showStatus(
-					"Ultragoal abandoned. Execution and its exact owned work stopped; audit history retained.",
-				);
+				this.ctx.showStatus("Goal dropped. Execution and its exact owned work stopped.");
 			} else {
 				this.ctx.showWarning(
-					"Ultragoal abandoned and automatic continuation disabled. Execution termination is uncertain; do not assume the turn or its owned work stopped.",
+					"Goal dropped and automatic continuation disabled. Execution termination is uncertain; do not assume the turn or its owned work stopped.",
 				);
 			}
 			return;

@@ -44,7 +44,12 @@ afterEach(async () => {
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-async function harness(busyPromptMode: "steer" | "queue" = "steer", seedPlan = true, hosted = true) {
+async function harness(
+	busyPromptMode: "steer" | "queue" = "steer",
+	seedPlan = true,
+	hosted = true,
+	options?: { providerSessionId?: string; goal?: "user" | "none" },
+) {
 	const root = TempDir.createSync("@gjc-human-stop-");
 	const auth = await AuthStorage.create(path.join(root.path(), "auth.db"));
 	auth.setRuntimeApiKey("anthropic", "test-key");
@@ -88,7 +93,13 @@ async function harness(busyPromptMode: "steer" | "queue" = "steer", seedPlan = t
 		busyPromptMode,
 	});
 	const registry = new ModelRegistry(auth);
-	const session = new AgentSession({ agent, sessionManager: manager, settings, modelRegistry: registry });
+	const session = new AgentSession({
+		agent,
+		sessionManager: manager,
+		settings,
+		modelRegistry: registry,
+		providerSessionId: options?.providerSessionId,
+	});
 	cleanups.push(async () => {
 		await session.abort();
 		await session.dispose();
@@ -102,10 +113,15 @@ async function harness(busyPromptMode: "steer" | "queue" = "steer", seedPlan = t
 				brief: "Implement a durable human stop and preserve unfinished work.",
 			})
 		: undefined;
-	await session.goalRuntime.createGoal({
-		objective: plan?.gjcObjective ?? "Prepare the durable goal plan",
-		provenance: { source: "ultragoal", runId: manager.getSessionId(), goalId: "aggregate" },
-	});
+	if (options?.goal !== "none") {
+		await session.goalRuntime.createGoal({
+			objective: plan?.gjcObjective ?? "Prepare the durable goal plan",
+			provenance:
+				options?.goal === "user"
+					? { source: "user" }
+					: { source: "ultragoal", runId: manager.getSessionId(), goalId: "aggregate" },
+		});
+	}
 	// Production registers this same terminal-abort seam from the owning SDK host.
 	// The focused test exercises the real AgentSession terminal settlement without a network host.
 	let aborts = 0;
@@ -210,6 +226,75 @@ async function harness(busyPromptMode: "steer" | "queue" = "steer", seedPlan = t
 }
 
 describe("human-authoritative Ultragoal stop", () => {
+	test("provider override never owns the logical run cancellation", async () => {
+		const providerSessionId = crypto.randomUUID();
+		const h = await harness("steer", true, true, { providerSessionId });
+		const sessionId = h.manager.getSessionId();
+		expect(h.session.sessionId).toBe(providerSessionId);
+		await h.drop();
+		expect(h.errors).toEqual([]);
+		expect((await getUltragoalStatus(h.root.path(), sessionId)).status).toBe("cancelled");
+		expect(await readUltragoalPlan(h.root.path(), providerSessionId)).toBeNull();
+	});
+
+	test("an unconsumed logical request fences late publication without an inline goal", async () => {
+		const h = await harness("steer", false, true, { goal: "none", providerSessionId: crypto.randomUUID() });
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		await writePendingGoalModeRequest({ cwd, sessionId, objective: "Await plan publication" });
+		await h.drop();
+		expect(h.errors).toEqual([]);
+		expect((await getUltragoalStatus(cwd, sessionId)).status).toBe("cancelled");
+	});
+
+	for (const goal of ["user", "none"] as const) {
+		test(`force drop with ${goal} goal and no run permits another ordinary goal`, async () => {
+			const h = await harness("steer", false, true, { goal });
+			await h.drop();
+			expect(h.errors).toEqual([]);
+			expect(await h.session.isGoalRunCancelled()).toBe(false);
+			expect(await readUltragoalPlan(h.root.path(), h.manager.getSessionId())).toBeNull();
+			await h.session.goalRuntime.createGoal({ objective: "Start fresh" });
+			expect(h.session.getGoalModeState()?.goal.objective).toBe("Start fresh");
+		});
+	}
+
+	test("force drop while overflow recovery reads its snapshot prevents a synthetic prompt", async () => {
+		const h = await harness();
+		const prompt = vi.spyOn(h.session.agent, "prompt").mockResolvedValue();
+		const reading = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const check = h.session.isGoalRunCancelled.bind(h.session);
+		let snapshots = 0;
+		vi.spyOn(h.session, "isGoalRunCancelled").mockImplementation(async () => {
+			// Overflow eligibility, continuation authorization, then recovery prompt construction.
+			if (++snapshots === 3) {
+				reading.resolve();
+				await release.promise;
+			}
+			return check();
+		});
+		const message = {
+			...createAssistantMessage(""),
+			// Overflow recovery ignores errors from a previous model.
+			provider: h.session.model!.provider,
+			model: h.session.model!.id,
+			stopReason: "error" as const,
+			errorMessage: "prompt is too long: 1000001 tokens > 1000000 maximum",
+		};
+		h.manager.appendMessage(message);
+		h.session.agent.emitExternalEvent({ type: "message_end", message });
+		h.session.agent.emitExternalEvent({ type: "agent_end", messages: [message] });
+		await reading.promise;
+		try {
+			await h.session.forceDropGoal();
+		} finally {
+			release.resolve();
+		}
+		await h.session.waitForIdle();
+		expect(prompt).not.toHaveBeenCalled();
+	});
+
 	test("force drop before the first plan publication fences a late create", async () => {
 		const h = await harness("steer", false);
 		await h.drop();
