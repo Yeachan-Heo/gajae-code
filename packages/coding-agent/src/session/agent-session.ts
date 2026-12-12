@@ -134,8 +134,11 @@ import {
 	isUsageLimitError,
 	modelSupportsMaintenanceCalls,
 	modelSupportsServiceTier,
+	modelSupportsUltrafastTier,
 	modelsAreEqual,
 	resolveOAuthStorageProvider,
+	resolveServiceTier,
+	shouldSendServiceTier,
 	streamSimple,
 } from "@gajae-code/ai/core";
 import { clearAnthropicFastModeFallback, normalizeAnthropicBaseUrl } from "@gajae-code/ai/providers/anthropic";
@@ -26538,6 +26541,31 @@ export class AgentSession {
 	}
 
 	/**
+	 * True when the configured tier resolves to ultrafast for `provider` and the model opts in.
+	 * Providers send ultrafast only for models with `compat.supportsUltrafastTier`; others omit it.
+	 */
+	isUltrafastForProvider(provider?: string, supportsUltrafastTier = false): boolean {
+		return (
+			supportsUltrafastTier &&
+			resolveServiceTier(this.serviceTier, provider) === "ultrafast" &&
+			shouldSendServiceTier(this.serviceTier, provider, false, supportsUltrafastTier)
+		);
+	}
+
+	/**
+	 * Ultrafast for subagent-scoped service tier (e.g. when checking a role model's tier).
+	 * See {@link isFastForSubagentProvider} for context.
+	 */
+	isUltrafastForSubagentProvider(provider?: string, supportsUltrafastTier = false): boolean {
+		const tier = this.#subagentServiceTier();
+		return (
+			supportsUltrafastTier &&
+			resolveServiceTier(tier, provider) === "ultrafast" &&
+			shouldSendServiceTier(tier, provider, false, supportsUltrafastTier)
+		);
+	}
+
+	/**
 	 * Provider/API-session key used to scope the fast-mode auto-disable marker.
 	 * Mirrors the provider's own per-session `fastModeDisabled` scope (the key in
 	 * {@link #providerSessionState} cleared by `clearAnthropicFastModeFallback`),
@@ -26592,6 +26620,12 @@ export class AgentSession {
 		return (
 			this.isFastForProvider(provider, supportsServiceTier) && !this.#isFastModeAutoDisabledForProvider(provider)
 		);
+	}
+
+	/** True when the current model supports the configured ultrafast service tier. */
+	isUltrafastActive(): boolean {
+		const provider = this.model?.provider;
+		return this.isUltrafastForProvider(provider, modelSupportsUltrafastTier(this.model));
 	}
 
 	async setServiceTier(serviceTier: ServiceTier | undefined): Promise<void> {
