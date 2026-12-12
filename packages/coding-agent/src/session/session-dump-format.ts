@@ -494,13 +494,26 @@ function sanitizeSchemaValue(
 ): unknown {
 	if (typeof value === "string") return scrubText(value, takeLeafSpans(plan), markerPath);
 	if (Array.isArray(value)) {
-		return value.map((item, index) => {
+		const sanitizedItems = value.map((item, index) => {
 			const itemPath = nestedMarkerPath(markerPath, index);
 			const sanitized = sanitizeSchemaValue(item, propertyName, plan, schemaPosition, itemPath);
 			// An array slot cannot be omitted without shifting later slots, so a covered scalar keeps
 			// its marker form here; the arrays that reach this branch hold literal data (`enum`,
 			// `examples`) or schemas, and a string is valid in both.
 			return sanitized === OMIT_SCHEMA_VALUE ? markerWithPath(PRIVATE_KEY_REDACTION_MARKER, itemPath) : sanitized;
+		});
+		// Reserve retained literals before allocating markers, including literals in later slots.
+		// A path alone is not unique when a caller already supplied that exact marker spelling.
+		const reserved = new Set(
+			sanitizedItems.filter((item, index): item is string => typeof item === "string" && item === value[index]),
+		);
+		return sanitizedItems.map((item, index) => {
+			if (typeof item !== "string" || item === value[index]) return item;
+			let unique = item;
+			let suffix = 2;
+			while (reserved.has(unique)) unique = `${item}#${suffix++}`;
+			reserved.add(unique);
+			return unique;
 		});
 	}
 	if (value === null || typeof value !== "object") {

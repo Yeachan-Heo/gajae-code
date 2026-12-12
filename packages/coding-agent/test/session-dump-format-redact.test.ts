@@ -1674,6 +1674,32 @@ describe("formatSessionDumpText credential scrub", () => {
 		expect(dumped).not.toContain(body);
 	});
 
+	it("keeps schema enum markers distinct from retained marker-shaped literals", () => {
+		const marker = "«redacted-github-token»#properties.token.enum[0]";
+		const retained = [marker, `${marker}#2`, "ordinary"];
+		const dumped = formatSessionDumpText({
+			messages: [],
+			tools: [
+				{
+					name: "synthetic_schema",
+					description: "synthetic enum collision",
+					parameters: {
+						type: "object",
+						properties: { token: { type: "string", enum: [githubToken, ...retained] } },
+					},
+				},
+			],
+		});
+		const properties = JSON.parse(parameterValue(dumped, "properties") ?? "null") as {
+			token: { type: string; enum: string[] };
+		};
+		expect(dumped).not.toContain(githubToken);
+		expect(properties.token.enum).toEqual([`${marker}#3`, ...retained]);
+		expect(new Set(properties.token.enum).size).toBe(properties.token.enum.length);
+		const ajv = new Ajv2020({ strict: false });
+		expect(ajv.validateSchema({ type: "object", properties })).toBe(true);
+	});
+
 	it("bounds unclosed credential containers in the session dump", () => {
 		const line = "secret={unclosed\n";
 		const measure = (lines: number): number => {
@@ -1954,6 +1980,11 @@ describe("formatSessionDumpText credential scrub", () => {
 
 		expect(dumped).toContain(banner);
 		expect(dumped).not.toContain("«redacted-private-key»");
+	});
+
+	it("keeps an unclosed key excerpt followed by a certificate footer", () => {
+		const content = "-----BEGIN PRIVATE KEY-----\nRFVNTVlfRVhDRVJQVA==\n-----END CERTIFICATE-----";
+		expect(dump([{ role: "user", content, timestamp: 1 }])).toContain(content);
 	});
 
 	it("keeps an unclosed private-key banner in the session dump", () => {

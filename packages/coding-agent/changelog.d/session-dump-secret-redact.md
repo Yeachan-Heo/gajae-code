@@ -20,10 +20,11 @@
 - A comment line shaped like a container assignment (`# wrapper: ["ignored` …) no longer opens a container that hides the real block scalar below it, so the credential body is masked and the surrounding text is printed verbatim.
 - Session dump metadata, tool names, invoke names, custom types, branch ids and file paths now go through the same original-text detection pass as body content. The single-boundary rule covers the whole dump, not just structured body content.
 - Every mask in a rendered schema carries a `#<path>` suffix. A marker is only ever longer than its base form; masking strength is never traded for uniqueness.
+- Generated string markers in schema lists such as `enum` and `required` reserve retained literals before allocation and add a further suffix on collision, preserving both uniqueness and the retained literals even when a literal already spells the marker's path or numbered suffix.
 
 ### Limitations
 
-- Marker identities are not collision-free. A retained literal that already ends in the same `#<path>` suffix, a uniqueness-constrained list (`required`, `enum`) that keeps such a literal, and sibling keys whose paths disagree with the literal spelling (`a.b` beside nested `a` → `b`) can render duplicate or ambiguous placeholders. Marker allocation and reconstruction validation are follow-up work; the current renderer does not reject a document it has made invalid.
+- Marker identities are not globally collision-free. Sibling keys whose paths disagree with the literal spelling (`a.b` beside nested `a` → `b`) can still render ambiguous placeholders across separate containers. Global marker allocation and reconstruction validation are follow-up work; the current renderer does not reject a document it has made invalid.
 - Covered identifier-list entries (for example `required`) print a location-unique placeholder rather than the original name: when marker identities do not collide, the document remains valid JSON Schema, but the identifiers are not preserved.
 - `dependentRequired` has no dedicated handling; its covered values rely on the same marker-per-location rule.
 
