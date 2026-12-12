@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import type { AsyncJobAdmission, AsyncJobManager } from "../async/job-manager";
 import type { SubsessionParentConnection } from "./lifecycle/parent-connection";
 import type { CreateAgentSessionOptions } from "./session";
 import { sanitizeTurnResultContent, type TurnResultPage } from "./turn-result";
@@ -82,6 +83,7 @@ export class SubsessionError extends Error {
 }
 
 interface ChildRecord {
+	readonly observations: Set<string>;
 	readonly child: SubsessionChild;
 	readonly handle: string;
 	readonly label: string;
@@ -128,6 +130,7 @@ function digest(value: unknown): string {
  * backend objects (including accidental credential fields) are never returned.
  */
 export class SubsessionService {
+	readonly #jobs?: { manager: AsyncJobManager; ownerId: string };
 	readonly #authority: SubsessionParentAuthority;
 	readonly #connection: SubsessionParentConnection;
 	readonly #mayPersistChildren: boolean;
@@ -139,8 +142,11 @@ export class SubsessionService {
 	constructor(
 		authority: SubsessionParentAuthority,
 		connection: SubsessionParentConnection,
-		options: Pick<CreateAgentSessionOptions, "sessionManager" | "allowPersistedChildren">,
+		options: Pick<CreateAgentSessionOptions, "sessionManager" | "allowPersistedChildren"> & {
+			jobs?: { manager: AsyncJobManager; ownerId: string };
+		},
 	) {
+		this.#jobs = options.jobs;
 		this.#authority = authority;
 		this.#connection = connection;
 		// Bootstrap must supply the resolved parent manager, not a caller-selected
@@ -179,31 +185,45 @@ export class SubsessionService {
 		if (!existing && this.#spawns.size >= MAX_RETAINED_CHILDREN)
 			throw new SubsessionError("capacity", "This parent has reached its retained child limit.");
 		const result = Promise.resolve().then(async () => {
-			await this.#connection.connect();
-			this.#connection.assertCurrent();
-			const child = await this.#authority.spawn(request);
-			let record: ChildRecord;
+			const admission = this.#jobs?.manager.reserveCapacity();
 			try {
-				const initialTurn = copyTurn(child.initialTurn);
-				text(child.sessionId, 256, "sessionId");
-				text(child.cwd, 4096, "cwd");
-				text(child.transcriptRef, 4096, "transcriptRef");
-				record = {
-					child,
-					handle: randomUUID(),
-					label: request.label ?? "Hosted session",
-					initialTurn,
-					turns: new Map([[initialTurn.clientRef, initialTurn]]),
-					prompts: new Map(),
-					hostState: "open",
-				};
-			} catch (error) {
-				await child.close();
-				throw error;
+				await this.#connection.connect();
+				this.#connection.assertCurrent();
+				const child = await this.#authority.spawn(request);
+				let record: ChildRecord;
+				try {
+					const initialTurn = copyTurn(child.initialTurn);
+					text(child.sessionId, 256, "sessionId");
+					text(child.cwd, 4096, "cwd");
+					text(child.transcriptRef, 4096, "transcriptRef");
+					record = {
+						observations: new Set(),
+						child,
+						handle: randomUUID(),
+						label: request.label ?? "Hosted session",
+						initialTurn,
+						turns: new Map([[initialTurn.clientRef, initialTurn]]),
+						prompts: new Map(),
+						hostState: "open",
+					};
+				} catch (error) {
+					await child.close();
+					throw error;
+				}
+				this.#children.set(record.handle, record);
+				if (this.#disposed) await this.#close(record);
+				else {
+					try {
+						this.#observe(record, record.initialTurn, admission);
+					} catch (error) {
+						await this.#close(record);
+						throw error;
+					}
+				}
+				return this.#receipt(record);
+			} finally {
+				if (admission) this.#jobs!.manager.releaseCapacity(admission);
 			}
-			this.#children.set(record.handle, record);
-			if (this.#disposed) await this.#close(record);
-			return this.#receipt(record);
 		});
 		const entry = { digest: binding, result: result as Promise<SubsessionReceipt> | undefined };
 		this.#spawns.set(request.requestKey, entry);
@@ -230,11 +250,18 @@ export class SubsessionService {
 			throw new SubsessionError("capacity", "This child has reached its retained turn limit.");
 		const clientRef = existing?.clientRef ?? randomUUID();
 		const result = Promise.resolve().then(async () => {
-			const turn = copyTurn(await record.child.prompt(prompt, clientRef));
-			if (turn.clientRef !== clientRef)
-				throw new SubsessionError("unavailable", "The child returned a mismatched prompt reference.");
-			record.turns.set(turn.clientRef, turn);
-			return turn;
+			this.#assertOpen();
+			const admission = this.#jobs?.manager.reserveCapacity();
+			try {
+				const turn = copyTurn(await record.child.prompt(prompt, clientRef));
+				if (turn.clientRef !== clientRef)
+					throw new SubsessionError("unavailable", "The child returned a mismatched prompt reference.");
+				record.turns.set(turn.clientRef, turn);
+				if (!this.#disposed && record.hostState === "open") this.#observe(record, turn, admission);
+				return turn;
+			} finally {
+				if (admission) this.#jobs!.manager.releaseCapacity(admission);
+			}
 		});
 		const entry = { digest: binding, clientRef, result: result as Promise<SubsessionTurn> | undefined };
 		record.prompts.set(requestKey, entry);
@@ -306,6 +333,7 @@ export class SubsessionService {
 		handle: string,
 		turn: SubsessionTurn,
 		timeoutMs = 30_000,
+		signal?: AbortSignal,
 	): Promise<{
 		status: "terminal" | "timeout";
 		result?: TurnResultPage;
@@ -316,10 +344,13 @@ export class SubsessionService {
 		let changed = Promise.withResolvers<void>();
 		const unsubscribe = record.child.subscribe(() => changed.resolve());
 		const timeout = Promise.withResolvers<"timeout">();
+		const stop = () => timeout.resolve("timeout");
+		signal?.addEventListener("abort", stop, { once: true });
 		const timer = setTimeout(() => timeout.resolve("timeout"), timeoutMs);
 		let latest: TurnResultPage | undefined;
 		try {
 			for (;;) {
+				if (signal?.aborted) return { status: "timeout" };
 				// Capture notification before querying so a terminal event arriving during
 				// the query cannot be lost. Events only wake Q26 reconciliation.
 				const observed = changed;
@@ -332,9 +363,39 @@ export class SubsessionService {
 				if (changed === observed) changed = Promise.withResolvers<void>();
 			}
 		} finally {
+			signal?.removeEventListener("abort", stop);
 			clearTimeout(timer);
 			unsubscribe();
 		}
+	}
+
+	// Generic async task delivery, not a Task subagent. Cancelling the observer
+	// never signals a child process or a successor turn.
+	#observe(record: ChildRecord, turn: SubsessionTurn, admissionToken?: AsyncJobAdmission): void {
+		if (!this.#jobs) return;
+		const { manager, ownerId } = this.#jobs;
+		const label = `Hosted turn ${record.handle} / ${turn.clientRef}`;
+		const id = manager.register(
+			"task",
+			label,
+			async ({ jobId, signal }) => {
+				try {
+					while (!signal.aborted) {
+						const page = await this.wait(record.handle, turn, 10_000, signal);
+						if (page.status !== "terminal") continue;
+						if (page.result?.status === "terminal_ok") return `${label} completed.`;
+						throw new Error();
+					}
+					return `${label} observation stopped.`;
+				} catch {
+					throw new Error(`${label} failed or is unavailable.`);
+				} finally {
+					record.observations.delete(jobId);
+				}
+			},
+			{ ownerId, admissionToken },
+		);
+		record.observations.add(id);
 	}
 
 	async cancel(
@@ -407,6 +468,7 @@ export class SubsessionService {
 	#close(record: ChildRecord): Promise<"closed" | "uncertain"> {
 		if (record.close) return record.close;
 		record.hostState = "closing";
+		for (const id of record.observations) this.#jobs?.manager.cancel(id, { ownerId: this.#jobs.ownerId });
 		record.close = Promise.resolve().then(async () => {
 			try {
 				const state = await record.child.close();

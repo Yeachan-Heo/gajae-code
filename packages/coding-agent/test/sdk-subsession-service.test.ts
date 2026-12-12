@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { TempDir } from "@gajae-code/utils";
+import { AsyncJobManager } from "../src/async/job-manager";
 import { parseArgs } from "../src/cli/args";
 import type { CreateAgentSessionOptions } from "../src/sdk/session";
 import {
@@ -8,7 +9,7 @@ import {
 	type SubsessionParentAuthority,
 	type SubsessionTurn,
 } from "../src/sdk/subsession-service";
-import type { TurnResultPage } from "../src/sdk/turn-result";
+import { sanitizeTurnResultContent, type TurnResultPage } from "../src/sdk/turn-result";
 import { SessionManager } from "../src/session/session-manager";
 
 function childFixture(sessionId: string) {
@@ -103,6 +104,45 @@ class SubsessionService extends Service {
 }
 
 describe("SubsessionService ownership and observation", () => {
+	test("accounts once per accepted turn, wakes on Q26 and releases observation on shutdown", async () => {
+		const f = childFixture("hosted");
+		const delivery = Promise.withResolvers<string>();
+		const jobs = new AsyncJobManager({
+			maxRunningJobs: 1,
+			onJobComplete: async (_, text) => delivery.resolve(text),
+		});
+		const service = new Service(
+			{ spawn: async () => f.child },
+			{ async connect() {}, assertCurrent() {}, async close() {} },
+			{ allowPersistedChildren: true, jobs: { manager: jobs, ownerId: "owner" } },
+		);
+		try {
+			const receipt = await service.spawn(seed);
+			await service.spawn(seed);
+			expect(jobs.getRunningJobs({ ownerId: "owner" })).toHaveLength(1);
+			expect(f.listeners.size).toBe(1);
+			await expect(service.prompt(receipt.handle, "next", "key")).rejects.toThrow("limit");
+			expect(f.prompts).toHaveLength(0);
+			f.setLookup(async () => ({ status: "terminal_ok", content: sanitizeTurnResultContent("private child text") }));
+			f.emit();
+			const text = await delivery.promise;
+			expect(text).toContain(receipt.handle);
+			expect(text).not.toContain("private child text");
+			f.setLookup(async () => ({ status: "in_flight" }));
+			await service.prompt(receipt.handle, "next", "key");
+			await service.prompt(receipt.handle, "next", "key");
+			expect(f.prompts).toHaveLength(1);
+			expect(jobs.getRunningJobs()).toHaveLength(1);
+			await service.dispose();
+			expect(f.listeners.size).toBe(0);
+			expect(jobs.getRunningJobs()).toHaveLength(0);
+			expect(f.cancellations).toHaveLength(0);
+		} finally {
+			await service.dispose();
+			await jobs.dispose();
+		}
+	});
+
 	test("no-session spawn requires trusted consent before connecting or launching", async () => {
 		let launches = 0;
 		const service = new SubsessionService(

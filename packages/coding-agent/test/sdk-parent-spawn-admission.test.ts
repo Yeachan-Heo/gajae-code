@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { AuthStorage } from "@gajae-code/ai/core";
 import { getAgentDbPath } from "@gajae-code/utils";
+import { AsyncJobManager } from "../src/async/job-manager";
 import { Broker, type SpawnQ26Reconciliation, type SpawnRegistrationRequest } from "../src/sdk/broker/broker";
 import { getBrokerIdentityKey } from "../src/sdk/broker/identity";
 import { readSessionLifecycleLaunchRequest } from "../src/sdk/broker/lifecycle";
@@ -22,12 +23,17 @@ import { PersistentParentBrokerConnection } from "../src/sdk/lifecycle/parent-co
 import { SessionRouter } from "../src/sdk/router/session-router";
 import { RouterSubsessionParentAuthority } from "../src/sdk/router/subsession-child";
 import { getSecureLocalAuthority } from "../src/sdk/secure-local-authority";
+import { createSubsessionService } from "../src/sdk/subsession-bootstrap";
 import { SubsessionService } from "../src/sdk/subsession-service";
+import { SessionManager } from "../src/session/session-manager";
 import { trackTempDirs } from "./helpers/tracked-temp-dirs";
 
 const temporary = trackTempDirs();
 
-async function fixture(mode: "supported" | "unsupported" | "missing" = "supported", persistent = false) {
+async function fixture(
+	mode: "supported" | "unsupported" | "missing" = "supported",
+	persistent: boolean | "bootstrap" = false,
+) {
 	const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-admission-"));
 	const cwd = path.join(root, "workspace");
 	await fs.mkdir(cwd);
@@ -299,8 +305,8 @@ async function fixture(mode: "supported" | "unsupported" | "missing" = "supporte
 	}
 	const owner = await client();
 	const parentConnection = new PersistentParentBrokerConnection(root, "parent-session", cwd, grant);
-	if (persistent) await parentConnection.connect();
-	else
+	if (persistent === true) await parentConnection.connect();
+	else if (!persistent)
 		await owner.global("subsession.enroll", {
 			ownerSessionId: "parent-session",
 			cwd,
@@ -317,8 +323,9 @@ async function fixture(mode: "supported" | "unsupported" | "missing" = "supporte
 		attachFilter: id => id !== "parent-session",
 		deps: { createIndex: () => broker.index },
 	});
-	if (persistent) await router.start();
+	if (persistent === true) await router.start();
 	return {
+		grant,
 		root,
 		cwd,
 		broker,
@@ -428,6 +435,48 @@ async function fixture(mode: "supported" | "unsupported" | "missing" = "supporte
 }
 
 describe("connection-owned parent spawn admission", () => {
+	it("bootstraps lazily with invocation consent, only attaching verified children until parent disposal", async () => {
+		const f = await fixture("supported", "bootstrap");
+		const manager = new AsyncJobManager({ onJobComplete: async () => {} });
+		const sessionManager = SessionManager.inMemory(f.cwd);
+		const id = spyOn(sessionManager, "getSessionId").mockReturnValue("parent-session");
+		const options = {
+			agentDir: f.root,
+			cwd: f.cwd,
+			sessionManager,
+			grant: f.grant,
+			jobs: { manager, ownerId: "main" },
+			allowPersistedChildren: false,
+		};
+		const denied = createSubsessionService(options);
+		options.allowPersistedChildren = true;
+		let filter: ((id: string) => boolean) | undefined;
+		const service = createSubsessionService(options, config => {
+			filter = config.attachFilter;
+			return new SessionRouter({ ...config, deps: { createIndex: () => f.broker.index } });
+		});
+		try {
+			const input = { requestKey: "factory", prompt: "start" };
+			expect(() => denied.spawn(input)).toThrow("--allow-persisted-children");
+			expect(f.counts.launches).toBe(0);
+			const receipt = await service.spawn(input);
+			expect(filter?.("parent-session")).toBe(false);
+			expect(filter?.("other")).toBe(false);
+			expect(filter?.(receipt.sessionId)).toBe(true);
+			expect(f.counts.launches).toBe(1);
+			await service.dispose();
+			expect(f.counts.closes).toBe(1);
+			expect(manager.getRunningJobs()).toHaveLength(0);
+			expect(() => service.spawn(input)).toThrow("closing");
+		} finally {
+			id.mockRestore();
+			await service.dispose();
+			await denied.dispose();
+			await manager.dispose();
+			await f.dispose();
+		}
+	});
+
 	it("runs spawn, Router turn, scoped abort and close on the persistent owner's socket", async () => {
 		const f = await fixture("supported", true);
 		const service = new SubsessionService(

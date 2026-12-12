@@ -268,6 +268,7 @@ import {
 	lifecycleStartupCapabilityOption,
 	type SdkStartupCapability,
 } from "./startup-capability";
+import { bindSessionSubsessions } from "./subsession-bootstrap";
 
 export type { AutomationToolName, AutomationTools } from "../tools";
 
@@ -503,7 +504,7 @@ function resolveAgentRosterLabel(label: string | undefined, agentId: string, dis
 // Types
 export interface CreateAgentSessionOptions {
 	/** Trusted per-invocation consent for saved children of an in-memory parent. Default: false.
-	 * Internal until production subsession bootstrap is wired; never inherited from settings or child payloads. */
+	 * Internal until hosted children are usable; never inherited from settings or child payloads. */
 	allowPersistedChildren?: boolean;
 	/** @internal Broker-owned child gate, constructed before SDK host registration. */
 	inheritedContext?: InheritedContextGate;
@@ -1668,6 +1669,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		);
 	const automationTools = validateAutomationTools(options);
 	const primaryControlSurface = primaryControlSurfaceFor(options);
+	const allowPersistedChildren = options.allowPersistedChildren === true;
 	const masterModeContext = options.masterModeContext;
 	const lifecycleStartupCapability = (
 		options as CreateAgentSessionOptions & { [lifecycleStartupCapabilityOption]?: SdkStartupCapability }
@@ -4395,8 +4397,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		);
 		const sdkHostEligible =
 			shouldHostSdk(notificationCfg, isTopLevelSdkSession) && (options.sdkHostModeSupported ?? true);
-		// Enrollment is private to this exact saved session, never an extension,
-		// environment or model capability. Ephemeral consent is handled separately.
+		// Enrollment is private to this exact interactive session. The service
+		// checks persistence consent before opening the parent connection.
 		const parentSessionId = sessionManager.getSessionId();
 		const parentSessionFile = sessionManager.getSessionFile();
 		if (options.inheritedContext) {
@@ -4407,7 +4409,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (
 			isTopLevelSdkSession &&
 			sdkHostEligible &&
-			parentSessionFile &&
+			primaryControlSurface === "cli" &&
+			asyncJobManager &&
+			!lifecycleStartupCapability &&
 			!options.ephemeral &&
 			!options.inheritedContext
 		) {
@@ -4416,6 +4420,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				cwd,
 				() =>
 					hasSession &&
+					(Boolean(parentSessionFile) || allowPersistedChildren) &&
 					!session.isDisposed &&
 					sessionManager.getSessionId() === parentSessionId &&
 					sessionManager.getSessionFile() === parentSessionFile,
@@ -6270,9 +6275,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// carried by the host replay ring through the internal runtime seam above.
 		if (autoroutingInactive) session.configWarnings.push(AUTOROUTING_INACTIVE_WARNING);
 		hasSession = true;
-		if (parentCapabilityGrant) {
-			const grant = parentCapabilityGrant;
-			session.registerToolSessionTransitionCleanup(() => grant.revoke());
+		if (parentCapabilityGrant && asyncJobManager) {
+			bindSessionSubsessions(session, {
+				agentDir,
+				cwd,
+				sessionManager,
+				allowPersistedChildren,
+				grant: parentCapabilityGrant,
+				jobs: { manager: asyncJobManager, ownerId: resolvedAgentId },
+			});
 		}
 		if (taskFacade) {
 			const unregisterTaskMoveListener = sessionManager.registerAfterMoveListener(move =>

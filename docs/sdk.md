@@ -324,8 +324,10 @@ their existing lifecycle semantics are unchanged. This Broker-only operation
 adds no native host frame or public schema version.
 
 `RouterSubsessionParentAuthority` now supplies the concrete child capability to
-the service. Trusted bootstrap supplies an already-running, appropriately scoped
-Router and the same persistent parent connection. Internal `subsession.child`
+the service. Eligible top-level interactive CLI sessions with an SDK host and
+owned async job manager bind one internal service to the current session. Its
+observer Router starts lazily, admitting only child IDs confirmed on the same
+persistent parent connection. Internal `subsession.child`
 returns the owning connection's complete host pin; the Router matches generation,
 PID/incarnation, cwd and state root before retaining the exact attachment and its
 transport connection identity. Attachment replacement fails closed rather than
@@ -342,16 +344,23 @@ abort performs the atomic run comparison, never public `turn.abort`. Prompt and
 steer references, result selectors and bounded transcript continuations stay local
 to the child capability. Attachment notifications only wake result reconciliation.
 
+Seed and prompt submissions reserve local job capacity before dispatch. Each
+accepted turn gets one generic async task observation, not a Task subagent record
+or live handle. Q26 reconciliation drives completion delivery without embedding
+child text. Cancelling observation does not signal a process or cancel the turn.
+Session transition and disposal retire the service, close owned children through
+the parent connection and stop the Router. Connection loss retires observation;
+orphan cleanup remains Broker-owned.
+
 The service's persistence gate snapshots the resolved parent session manager and
 trusted `CreateAgentSessionOptions.allowPersistedChildren` at construction. An
 in-memory parent cannot spawn a saved child without explicit consent; rejection
 happens before Broker enrollment or admission and explains transcript persistence
 and discoverability. Saved parents need no additional consent. CLI parsing accepts
 the invocation-only `--allow-persisted-children` switch, but it is intentionally
-hidden from help/catalogs until production bootstrap is connected. Environment,
-settings and spawn payloads cannot grant consent. **Production subsession spawn is
-not yet functional:** the production factory must pass the resolved parent manager
-and invocation options into the service. This gate does not bypass any Broker
+hidden from help/catalogs until hosted children are usable. Environment,
+settings and spawn payloads cannot grant consent. The internal bootstrap is
+wired but there is no registered subsession tool yet. Consent does not bypass Broker
 ownership, policy, context or capacity checks. Print/ACP consent remains deferred.
 
 This is additive internal wire only, not a public operation/schema or wire-version

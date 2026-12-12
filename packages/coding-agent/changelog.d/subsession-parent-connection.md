@@ -1,8 +1,8 @@
 ### Changed
 
-- Gate internal saved-child admission for in-memory parents on trusted invocation-only consent, before enrollment or launch. The hidden `--allow-persisted-children` parser forwards consent to SDK options; production service factory/bootstrap and public help remain pending, so production spawn is not yet functional.
+- Bind internal hosted-child control to eligible interactive parent sessions, with lazy scoped Router startup, async turn observations and session teardown. The resolved manager and invocation-only `--allow-persisted-children` consent gate saved-child admission before enrollment. The flag remains hidden pending usable tool and native support.
 
-- Add concrete pinned Router child capabilities over the enrolled parent connection: owned prompts, exact-run steer/abort, result and transcript reads, and scoped close. Broker-generated turn reservations and Q26 reconciliation reject foreign/revoked leases and mismatched runs; attachment alone never confers ownership. Confirmed close frees capacity while uncertainty retains it. Production bootstrap/jobs and tool registration remain deferred.
+- Add concrete pinned Router child capabilities over the enrolled parent connection: owned prompts, exact-run steer/abort, result and transcript reads, and scoped close. Broker-generated turn reservations and Q26 reconciliation reject foreign/revoked leases and mismatched runs; attachment alone never confers ownership. Confirmed close frees capacity while uncertainty retains it.
 
 - Add private connection-owned child close through the existing exact substrate cleanup. Foreign/revoked leases and payload authority are rejected; concurrent/repeated close is idempotent, and uncertain release retains the root capacity slot. Public close and master admission are unchanged.
 

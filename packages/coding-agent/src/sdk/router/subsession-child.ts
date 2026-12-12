@@ -45,12 +45,13 @@ function pinFrom(value: unknown): SpawnHostRegistration {
 	};
 }
 
-/** Trusted callers supply an already-running Router and the SAME enrolled parent socket as the service. */
+/** Trusted callers supply a scoped Router and the SAME enrolled parent socket as the service. */
 export class RouterSubsessionParentAuthority implements SubsessionParentAuthority {
 	constructor(
 		readonly connection: Parent,
 		readonly router: SessionRouter,
 		readonly cwd: string,
+		readonly admitAttachment?: (sessionId: string) => Promise<void>,
 	) {}
 
 	async spawn(input: SubsessionSpawnInput): Promise<SubsessionChild> {
@@ -72,7 +73,10 @@ export class RouterSubsessionParentAuthority implements SubsessionParentAuthorit
 		};
 		const pin = pinFrom(result(await this.connection.childAuthority(sessionId)).pin);
 		if (pin.sessionId !== sessionId) throw new SubsessionError("not_owned", "Child pin mismatch.");
+		await this.admitAttachment?.(sessionId);
+		this.connection.assertCurrent();
 		await this.router.reconcile();
+		this.connection.assertCurrent();
 		const attachment = this.router.pinnedAttachment(pin);
 		if (!attachment)
 			throw new SubsessionError("unavailable", "The exact child host is not attached; retry the same spawn key.");

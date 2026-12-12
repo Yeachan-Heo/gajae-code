@@ -15,16 +15,24 @@ export class PersistentParentBrokerConnection implements SubsessionParentConnect
 	readonly #ownerSessionId: string;
 	readonly #cwd: string;
 	readonly #grant: ParentCapabilityGrant;
+	readonly #onLost?: () => void;
 	#client: SdkClient | undefined;
 	#opening: Promise<void> | undefined;
 	#closed = false;
 	#enrolled = false;
 
-	constructor(agentDir: string, ownerSessionId: string, cwd: string, grant: ParentCapabilityGrant) {
+	constructor(
+		agentDir: string,
+		ownerSessionId: string,
+		cwd: string,
+		grant: ParentCapabilityGrant,
+		onLost?: () => void,
+	) {
 		this.#agentDir = agentDir;
 		this.#ownerSessionId = ownerSessionId;
 		this.#cwd = cwd;
 		this.#grant = grant;
+		this.#onLost = onLost;
 	}
 
 	connect(): Promise<void> {
@@ -41,9 +49,11 @@ export class PersistentParentBrokerConnection implements SubsessionParentConnect
 			const client = new SdkClient(discovery.url, discovery.token, { reconnectAttempts: 0 });
 			this.#client = client;
 			client.onDisconnect(() => {
+				const lost = this.#enrolled;
 				this.#closed = true;
 				this.#enrolled = false;
 				this.#grant.revoke();
+				if (lost) this.#onLost?.();
 			});
 			await client.connect();
 			if (this.#closed) throw new Error("Parent connection has been revoked.");
