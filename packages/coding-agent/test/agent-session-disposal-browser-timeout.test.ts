@@ -13,9 +13,11 @@ import type { Process } from "@gajae-code/natives";
 import { logger, TempDir } from "@gajae-code/utils";
 import { nativeProcessBindings } from "@gajae-code/utils/native-process";
 import type { Browser } from "puppeteer-core";
-import type { BrowserHandle } from "../src/tools/browser/registry";
+import * as launch from "../src/tools/browser/launch";
+import { acquireBrowser, type BrowserHandle } from "../src/tools/browser/registry";
 
 describe("AgentSession disposal with browser tab release timeout", () => {
+	const nativePlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
 	let tempDir: TempDir;
 	let authStorage: AuthStorage;
 	let session: AgentSession;
@@ -40,6 +42,7 @@ describe("AgentSession disposal with browser tab release timeout", () => {
 	});
 
 	afterEach(async () => {
+		Object.defineProperty(process, "platform", nativePlatform);
 		vi.useRealTimers();
 		vi.restoreAllMocks();
 		await session.dispose().catch(() => {});
@@ -48,17 +51,20 @@ describe("AgentSession disposal with browser tab release timeout", () => {
 		tempDir.removeSync();
 	});
 
-	for (const scenario of [
-		"wedged close",
-		"wedged worker",
-		"sdk outer",
-		"already expired",
-		"attached",
-		"connected",
-		"shared",
-		"missing pid",
-	] as const) {
-		it(`expires browser ownership before publishing disposal timeout: ${scenario}`, async () => {
+	for (const { scenario, platform } of (
+		[
+			"wedged close",
+			"wedged worker",
+			"sdk outer",
+			"already expired",
+			"attached",
+			"connected",
+			"shared",
+			"missing pid",
+		] as const
+	).flatMap(scenario => ["linux", "win32"].map(platform => ({ scenario, platform })))) {
+		it(`expires browser ownership before publishing disposal timeout: ${scenario} (${platform})`, async () => {
+			Object.defineProperty(process, "platform", { value: platform, configurable: true });
 			releaseTabs.mockRestore();
 			const budget = scenario === "sdk outer" ? 5_000 : scenario === "already expired" ? 0 : 50;
 			const shouldKill = ["wedged close", "wedged worker", "sdk outer", "already expired"].includes(scenario);
@@ -95,23 +101,31 @@ describe("AgentSession disposal with browser tab release timeout", () => {
 			});
 			const browser = {
 				connected: true,
-				process: () => (scenario === "missing pid" ? null : { pid: 424242, exitCode: null, kill: childKill }),
+				process: () =>
+					scenario === "missing pid"
+						? null
+						: { pid: 424242, exitCode: null, signalCode: null, kill: childKill, once: vi.fn() },
+				version: vi.fn(async () => "Chrome/test"),
 				close,
 				disconnect,
 			} as unknown as Browser;
-			const handle: BrowserHandle = {
-				key: `disposal:${scenario}`,
-				kind:
-					scenario === "attached"
-						? { kind: "spawned", path: "/external/browser" }
-						: scenario === "connected"
-							? { kind: "connected", cdpUrl: "http://localhost:9222" }
-							: { kind: "headless", headless: true },
-				browser,
-				pid: 424242,
-				refCount: scenario === "shared" ? 2 : 1,
-				stealth: { browserSession: null, override: null },
-			};
+			vi.spyOn(launch, "launchHeadlessBrowser").mockResolvedValue({ browser });
+			const handle: BrowserHandle = shouldKill
+				? await acquireBrowser({ kind: "headless", headless: true }, { cwd: tempDir.path() })
+				: {
+						key: `disposal:${scenario}`,
+						kind:
+							scenario === "attached"
+								? { kind: "spawned", path: "/external/browser" }
+								: scenario === "connected"
+									? { kind: "connected", cdpUrl: "http://localhost:9222" }
+									: { kind: "headless", headless: true },
+						browser,
+						pid: 424242,
+						refCount: scenario === "shared" ? 2 : 1,
+						stealth: { browserSession: null, override: null },
+					};
+			handle.refCount = scenario === "shared" ? 2 : 1;
 			const handlers = new Set<(message: { type: string }) => void>();
 			const tab = {
 				name: `disposal:${scenario}`,

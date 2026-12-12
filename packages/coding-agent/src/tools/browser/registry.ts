@@ -66,7 +66,12 @@ export interface BrowserHandle {
 type SpawnedChromeProfileKind = Extract<BrowserKind, { kind: "chrome-profile" }>;
 
 const browsers = new Map<string, BrowserHandle>();
-const browserOpenPromises = new Map<string, Promise<BrowserHandle>>();
+interface BrowserOpening {
+	promise: Promise<BrowserHandle>;
+	waiters: (AbortSignal | undefined)[];
+}
+
+const browserOpenPromises = new Map<string, BrowserOpening>();
 const deadlineTerminatedBrowsers = new WeakSet<BrowserHandle>();
 const launchedProcesses = new WeakMap<BrowserHandle, Process>();
 
@@ -193,6 +198,7 @@ async function processDeferredCleanup(): Promise<void> {
 }
 
 export async function acquireBrowser(kind: BrowserKind, opts: AcquireBrowserOptions): Promise<BrowserHandle> {
+	if (opts.signal?.aborted) throw new ToolAbortError();
 	const geo = kind.kind === "headless" ? normalizeGeo(opts.geo) : undefined;
 	const key = browserKey(kind, geo, opts.profileReuse);
 	const existing = browsers.get(key);
@@ -201,22 +207,33 @@ export async function acquireBrowser(kind: BrowserKind, opts: AcquireBrowserOpti
 		browsers.delete(key);
 		await disposeBrowserHandle(existing, { kill: false });
 	}
-	const pending = browserOpenPromises.get(key);
-	if (pending) return await pending;
-
-	// Opportunistically clean up any deferred dirs when acquiring a new browser.
-	// This ensures they don't pile up across multiple browser sessions.
-	await processDeferredCleanup();
-
-	const opening = openBrowserHandle(kind, opts, geo, key).then(handle => {
-		browsers.set(key, handle);
-		return handle;
-	});
-	browserOpenPromises.set(key, opening);
+	let pending = browserOpenPromises.get(key);
+	if (!pending) {
+		const waiters: (AbortSignal | undefined)[] = [];
+		const promise: Promise<BrowserHandle> = (async () => {
+			// Register the shared opening before yielding, including deferred cleanup.
+			await processDeferredCleanup();
+			const handle = await openBrowserHandle(kind, opts, geo, key);
+			if (!waiters.some(signal => !signal?.aborted)) {
+				// The callers may already have returned via untilAborted. No tab lease
+				// will be installed for them, so the opening itself must release Chrome.
+				if (browserOpenPromises.get(key)?.waiters === waiters) browserOpenPromises.delete(key);
+				await disposeBrowserHandle(handle, { kill: false });
+				throw new ToolAbortError();
+			}
+			browsers.set(key, handle);
+			return handle;
+		})();
+		pending = { promise, waiters };
+		browserOpenPromises.set(key, pending);
+	}
+	pending.waiters.push(opts.signal);
 	try {
-		return await opening;
+		const handle = await pending.promise;
+		if (opts.signal?.aborted) throw new ToolAbortError();
+		return handle;
 	} finally {
-		if (browserOpenPromises.get(key) === opening) browserOpenPromises.delete(key);
+		if (browserOpenPromises.get(key) === pending) browserOpenPromises.delete(key);
 	}
 }
 
@@ -562,7 +579,15 @@ export function terminateReleasedHeadlessBrowser(handle: BrowserHandle): void {
 	if (handle.kind.kind !== "headless" || handle.refCount !== 0 || deadlineTerminatedBrowsers.has(handle)) return;
 	const proc = handle.browser.process();
 	const pid = proc?.pid;
-	if (!proc || pid === undefined || !Number.isInteger(pid) || pid <= 0 || proc.exitCode != null) return;
+	if (
+		!proc ||
+		pid === undefined ||
+		!Number.isInteger(pid) ||
+		pid <= 0 ||
+		proc.exitCode != null ||
+		proc.signalCode != null
+	)
+		return;
 	try {
 		if (process.platform === "win32") {
 			// The launch-time native handle remains bound to Chrome even if its PID is reused.

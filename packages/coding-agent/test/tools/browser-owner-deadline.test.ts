@@ -70,6 +70,27 @@ afterEach(() => {
 });
 
 describe("browser owner deadline", () => {
+	it("does not signal a process group after Chrome exited by signal", () => {
+		const { browser } = fixture(0);
+		const kill = vi.fn(() => true);
+		vi.spyOn(browser.browser, "process").mockReturnValue({
+			pid: 424242,
+			exitCode: null,
+			signalCode: "SIGTERM",
+			kill,
+		} as unknown as childProcess.ChildProcess);
+		const signal = vi.spyOn(process, "kill").mockReturnValue(true);
+		const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+		try {
+			Object.defineProperty(process, "platform", { value: "linux", configurable: true });
+			terminateReleasedHeadlessBrowser(browser);
+			expect(signal).not.toHaveBeenCalled();
+			expect(kill).not.toHaveBeenCalled();
+		} finally {
+			Object.defineProperty(process, "platform", platform);
+		}
+	});
+
 	it("uses the launch-bound Windows process-tree handle without resolving any executable", async () => {
 		const { browser } = fixture(0);
 		vi.spyOn(launch, "launchHeadlessBrowser").mockResolvedValue({ browser: browser.browser });
