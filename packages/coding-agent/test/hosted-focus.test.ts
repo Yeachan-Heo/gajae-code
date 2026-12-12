@@ -145,6 +145,10 @@ test("live tool is scoped to the attached child and retired on close", async () 
 		args: { path: "test.ts" },
 	});
 	expect(f.view()).toContain("read");
+	f.keys("G");
+	const range = f.view().match(/\[(\d+)-(\d+)\/(\d+)\]/);
+	expect(Number(range?.[1])).toBeLessThan(Number(range?.[2]));
+	expect(range?.[2]).toBe(range?.[3]);
 	f.overlay.dispose();
 	expect(f.listeners.size).toBe(0);
 });

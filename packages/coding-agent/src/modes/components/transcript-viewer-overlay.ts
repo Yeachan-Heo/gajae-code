@@ -223,19 +223,10 @@ export class TranscriptViewerOverlay extends Container {
 						),
 					),
 				];
-		const scrollRange =
-			this.#lines.length > this.#viewportHeight
-				? theme.fg(
-						"dim",
-						`[${this.#scrollOffset + 1}-${Math.min(this.#scrollOffset + this.#viewportHeight, this.#lines.length)}/${this.#lines.length}]`,
-					)
-				: "";
-		const footer = this.#fullscreen
-			? defaultFooter
-			: [...(this.#options.getFooterLines?.() ?? []).map(sanitizeText), scrollRange, ...defaultFooter].filter(
-					Boolean,
-				);
-		this.#viewportHeight = Math.max(5, (process.stdout.rows || 40) - header.length - footer.length - 5);
+		const footer = this.#fullscreen ? [] : (this.#options.getFooterLines?.() ?? []).map(sanitizeText).filter(Boolean);
+		const available = (process.stdout.rows || 40) - header.length - footer.length - defaultFooter.length - 5;
+		const showRange = !this.#fullscreen && this.#lines.length > Math.max(5, available);
+		this.#viewportHeight = Math.max(5, available - Number(showRange));
 		this.#contentOrigin = header.length + 2;
 		const maxScroll = Math.max(0, this.#lines.length - this.#viewportHeight);
 		if (this.#followTailPending) {
@@ -244,6 +235,11 @@ export class TranscriptViewerOverlay extends Container {
 		}
 		this.#scrollOffset = Math.max(0, Math.min(this.#scrollOffset, maxScroll));
 		const visible = this.#lines.slice(this.#scrollOffset, this.#scrollOffset + this.#viewportHeight);
+		if (showRange)
+			footer.push(
+				theme.fg("dim", `[${this.#scrollOffset + 1}-${this.#scrollOffset + visible.length}/${this.#lines.length}]`),
+			);
+		footer.push(...defaultFooter);
 		const lines = [
 			...new DynamicBorder().render(this.#width),
 			...header.map(line => ` ${line}`),
