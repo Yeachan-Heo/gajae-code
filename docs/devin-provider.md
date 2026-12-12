@@ -158,6 +158,12 @@ convert Devin usage into GJC token accounting; use Devin's `/usage` or
   working directory is part of that cache identity, so `/move` starts a fresh
   ACP session in the new directory (Devin's own conversation history restarts,
   as it would for a new session) and closes the child it replaced.
+- Two limits apply to a repository `.env`. Loader settings it declares, such as
+  `NODE_OPTIONS` or `PYTHONPATH`, are not passed to the child. If it declares
+  `DEVIN_PERMISSION_MODE`, Devin starts in `normal` mode unless the launching
+  shell exports a different value. A variable reference in that declaration
+  always gives `normal`. A mode set only in a user/agent `.env` file applies
+  when the repository does not declare one.
 - Authentication, model catalog, tool execution, and usage stay inside Devin;
   GJC never reads or stores Devin credentials.
 

@@ -8,6 +8,7 @@ import {
 	type NotifyCommandArgs,
 	type NotifyCommandDeps,
 	parseNotifyArgs,
+	printNotifyHelp,
 	promptForToken,
 	runNotifyCliCommand,
 	runNotifyCommand as runNotifyCommandImpl,
@@ -915,6 +916,22 @@ const userOn = { id: 1, username: "bot", has_topics_enabled: true };
 const userOff = { id: 1, username: "bot", has_topics_enabled: false };
 const userMissing = { id: 1, username: "bot" };
 
+function expectSessionTopicGuidance(output: string, occurrences = 1): void {
+	const text = output.replace(/\s+/g, " ");
+	expect(text).not.toContain("coordinator/lifecycle");
+	expect(text).toContain("Threaded Mode enabled on the bot");
+	expect(text).toContain("Telegram notifications configured and active");
+	expect(text.match(/each session can have its own private-chat topic/g)).toHaveLength(occurrences);
+	expect(text).toContain("ordinary interactive sessions");
+}
+
+test("printNotifyHelp explains Telegram topic eligibility and fallback", async () => {
+	const { stdout } = await captureOutput(async () => printNotifyHelp());
+	expectSessionTopicGuidance(stdout);
+	expect(stdout).toContain("getMe.has_topics_enabled");
+	expect(stdout).toContain("paired private chat");
+});
+
 describe("notify setup threaded mode verification", () => {
 	test("threaded ON interactive verifies capability and pairs", async () => {
 		const settings = setupSettings();
@@ -937,6 +954,9 @@ describe("notify setup threaded mode verification", () => {
 			),
 		);
 		expect(stdout).toContain("Threaded Mode capability verified");
+		expectSessionTopicGuidance(stdout);
+		expect(stdout).toContain("notifications fall back to this flat chat");
+		expect(stdout).toContain("one-time Threaded Mode nudge");
 		expect(stdout).toContain("threaded=verified");
 		expect(stdout).toContain(maskToken(token));
 		expect(stdout).not.toContain(token);
@@ -956,6 +976,7 @@ describe("notify setup threaded mode verification", () => {
 				setupPreflight: NO_DAEMON_PREFLIGHT,
 			}),
 		);
+		expectSessionTopicGuidance(stdout);
 		expect(stdout).toContain("threaded=verified");
 		expect(calls.filter(c => c.method === "getUpdates")).toHaveLength(0);
 		expect(getNotificationConfig(settings).enabled).toBe(true);
@@ -1094,8 +1115,8 @@ describe("notify setup threaded mode verification", () => {
 			],
 			getUpdates: privateUpdates(),
 		});
-		const { prompt } = makePrompt([""]);
-		const { stdout } = await captureOutput(() =>
+		const { prompt, asked } = makePrompt([""]);
+		const { stdout, stderr } = await captureOutput(() =>
 			runTelegramSetupWithAttachedDaemon(
 				{ action: "setup", rawArgs: [] },
 				{
@@ -1111,11 +1132,14 @@ describe("notify setup threaded mode verification", () => {
 			),
 		);
 		expect(stdout).toContain("Threaded Mode is OFF");
+		expectSessionTopicGuidance(stdout, 2);
+		expect(asked[0]).toContain("Press Enter after enabling Threaded Mode");
 		expect(stdout).toContain("@BotFather");
 		expect(stdout).toContain("Bot Settings > Threads Settings");
 		expect(stdout).toContain("inline ask buttons only");
 		expect(stdout).toContain("threaded=verified");
 		expect(calls.filter(c => c.method === "getMe")).toHaveLength(2);
+		expect(`${stdout}\n${stderr}`).not.toContain(token);
 	});
 
 	test("threaded OFF interactive skip completes with unverified warning", async () => {
