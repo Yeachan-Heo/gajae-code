@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
-from contextlib import closing
+from contextlib import closing, contextmanager
 import ctypes as c
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -172,7 +172,7 @@ def inventory(call):
 
 def automation_state(call):
     listing = call('automations', 'list')
-    require(listing['orphanCount'] == 0 and not listing.get('truncated')
+    require(isinstance(listing.get('automations'), list) and listing['orphanCount'] == 0 and not listing.get('truncated')
             and not listing.get('nextCursor'), 'automation_inventory_incomplete')
     pinned, settlement_ids, known = set(), set(), set()
     for auto in listing['automations']:
@@ -184,7 +184,7 @@ def automation_state(call):
             settlement_ids.add(auto['id'])
     # No explicit limit: the CLI walks all pages, not just the latest 100.
     listing = call('automations', 'runs')
-    require(not listing.get('nextCursor') and not listing.get('truncated'),
+    require(isinstance(listing.get('runs'), list) and not listing.get('nextCursor') and not listing.get('truncated'),
             'automation_run_inventory_incomplete')
     active, unmapped = set(), False
     settlement_running = False
@@ -475,6 +475,22 @@ def quiet(before, after):
                                               for start, end in zip(before, after))
 
 
+@contextmanager
+def settlement_fence():
+    # Provisioned by the scheduler, never by the reaper. All producers must
+    # hold LOCK_SH on this stable inode from before admission through completion.
+    path = STATE / 'settlement-admission.lock'
+    fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                and info.st_nlink == 1, 'settlement_fence_unverified')
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
 def settlement_clear(inv, deadline):
     require(time.monotonic() < deadline, 'settlement_clearance_expired')
     require(not inv.settlement_running, 'settlement_automation_active')
@@ -484,6 +500,7 @@ def settlement_clear(inv, deadline):
             'settlement_launchd_unverified')
     for line in lines[1:]:
         pid, _, label = line.split(None, 2)
+        require(pid == '-' or pid.isdecimal(), 'settlement_launchd_unverified')
         require(not (pid.isdecimal() and SETTLEMENT.search(label)), 'settlement_launchd_active')
 
 
@@ -523,12 +540,15 @@ def reap(kernel, call, pid, session, baseline, cpu, root, omp, idle, deadline):
         settlement_clear(inv, deadline)
         proof, after = inspect(kernel, inv, processes(), pid, session, open_file, omp, idle)
         require(proof == baseline and quiet(cpu, after), 'revalidation_changed')
-        # A prompt admitted during settlement or inspection may not yet have
-        # produced CPU or transcript activity. Keep this the last RPC.
-        verify_live_agent(call, session, baseline.activity[1])
-        require(not queue.control(None, 1, 0) and time.monotonic() < deadline,
-                'process_exited_or_clearance_expired')
-        error = kernel.terminate(proof.identity)
+        # A snapshot alone cannot exclude a start during the last agent RPC.
+        with settlement_fence():
+            inv.pinned, inv.active, inv.unmapped, inv.settlement_running = automation_state(call)
+            settlement_clear(inv, deadline)
+            inv.activity(session, time.time(), idle)
+            verify_live_agent(call, session, baseline.activity[1])
+            require(not queue.control(None, 1, 0) and time.monotonic() < deadline,
+                    'process_exited_or_clearance_expired')
+            error = kernel.terminate(proof.identity)
         if error:
             return error, False
         try:
@@ -625,7 +645,13 @@ def parse_args(argv=None):
     parser.add_argument('--limit', type=int, choices=range(1, MAX_TERMS + 1), default=MAX_TERMS)
     parser.add_argument('--settlement-clear-for', type=int, metavar='SECONDS',
                         help='operator-confirmed collection/closing-free window; required for --apply (1–300s)')
+    parser.add_argument('--settlement-fenced', action='store_true',
+                        help=f'confirm ALL settlement producers including launchd hold a shared flock on '
+                             f'{STATE}/settlement-admission.lock before admission through completion, '
+                             'without replacing the file. If unknown or unsupported, use dry-run only.')
     args = parser.parse_args(argv)
+    if args.apply != args.settlement_fenced:
+        parser.error('--apply and --settlement-fenced must be used together')
     if args.idle_seconds <= 0:
         parser.error('--idle-seconds must be positive')
     if args.apply != (args.settlement_clear_for is not None) or (
