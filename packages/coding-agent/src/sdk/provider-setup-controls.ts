@@ -522,13 +522,13 @@ export class ProviderSetupControls {
 		return !pastedKey && (savedSends || this.#ambientKey(provider));
 	}
 
-	/** The refusal of an unconfirmed move; the caller confirms with `keepStoredKey: true`. */
+	/** Confirming a move does not change a stored key's origin binding. */
 	#moveRefusal(): ProviderSetupError {
 		return new ProviderSetupError(
 			"credential_rebind_required",
 			this.#brokerStore()
 				? "Keys from a credential broker can't be checked when a provider's address changes. Confirm that any key it has should also be used with the new address."
-				: "This provider has a key for its current address. Confirm that the key should also be used with the new address.",
+				: "This provider has a key for its current address. Confirm the address change. If the key is bound to the old address, save a key for the new address.",
 		);
 	}
 

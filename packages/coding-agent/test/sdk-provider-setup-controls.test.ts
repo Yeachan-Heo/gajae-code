@@ -1490,7 +1490,7 @@ describe("SDK secure-local provider setup controls", () => {
 			await expect(replace("https://new.example.test/v1", "sk-new")).rejects.toMatchObject({
 				code: "credential_rebind_required",
 				message:
-					"This provider has a key for its current address. Confirm that the key should also be used with the new address.",
+					"This provider has a key for its current address. Confirm the address change. If the key is bound to the old address, save a key for the new address.",
 			});
 			expect(await currentBaseUrl()).toBe("https://old.example.test/v1");
 			expect(auth.get("my-gw")).toEqual({ type: "api_key", key: "sk-old", origin: "https://old.example.test" });
