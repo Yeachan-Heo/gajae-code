@@ -4617,6 +4617,7 @@ export function createNotificationsExtension(
 		masterCapability?: string;
 		/** Trusted bootstrap enrollment; never exposed through ExtensionContext. */
 		parentCapabilityVerify?: SessionSdkHostOptions["parentCapabilityVerify"];
+		inheritedContext?: SessionSdkHostOptions["inheritedContext"];
 		/** Opaque direct-role epoch this effective host may adopt. */
 		masterAttestationEpoch?: string;
 		/** Stable master lineage identity retained across session switches/branches. */
@@ -8739,6 +8740,7 @@ export function createNotificationsExtension(
 					replay: consumedMasterNonces,
 				}),
 			parentCapabilityVerify: options.parentCapabilityVerify,
+			inheritedContext: options.inheritedContext,
 			connectionCapabilities: liveHostCapabilities,
 			installProviderDefinitions,
 			onProviderDefinitionsRemoved: removeProviderDefinitions,

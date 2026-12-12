@@ -3,6 +3,7 @@ import { AUTOROUTING_INACTIVE_WARNING } from "../../config/autorouting-contract"
 import { isFileLockAcquireTimeout } from "../../config/file-lock";
 import { findOperatorMessage } from "../../session/operator-error-message";
 import type { ParentCapabilityAnswer, ParentCapabilityChallenge } from "../broker/parent-capability";
+import type { InheritedContextGate } from "../inherited-context";
 import {
 	SecureLocalGrantReplayFence,
 	secureLocalFrameOperation,
@@ -123,6 +124,7 @@ export interface SessionSdkHostOptions extends HostEndpointAdapters {
 	};
 	/** Trusted parent enrollment only; private frames never enter request observers or replay. */
 	parentCapabilityVerify?: (frame: ParentCapabilityChallenge) => Promise<ParentCapabilityAnswer>;
+	inheritedContext?: InheritedContextGate;
 }
 
 /** Shared by the replay filter and transport live broadcasts: a connection
@@ -445,7 +447,11 @@ export class SessionSdkHost {
 			this.#started = true;
 			const disposer = this.#options.onFrame((connectionId, frame) => {
 				if (!this.#started || this.#stopping) return;
-				if (!secureLocalFrameOperation(frame) && frame.type !== "parent_capability_verify")
+				if (
+					!secureLocalFrameOperation(frame) &&
+					frame.type !== "parent_capability_verify" &&
+					frame.type !== "inherited_context_install"
+				)
 					this.#options.onFrameAdmitted?.(connectionId, frame);
 				void this.#onFrame(connectionId, frame);
 			});
@@ -739,7 +745,7 @@ export class SessionSdkHost {
 				}
 			}
 			const admissionFrame =
-				frame.type === "parent_capability_verify"
+				frame.type === "parent_capability_verify" || frame.type === "inherited_context_install"
 					? { type: frame.type, id: frame.id }
 					: sensitive
 						? { type: frame.type, id: frame.id, operation: frame.operation, query: frame.query }
@@ -750,6 +756,15 @@ export class SessionSdkHost {
 				return;
 			}
 			switch (frame.type) {
+				case "inherited_context_install": {
+					const ok = this.#options.inheritedContext?.install(frame) ?? false;
+					await this.#sendBestEffort(connectionId, {
+						type: "inherited_context_install_result",
+						id: typeof frame.id === "string" ? frame.id : "",
+						ok,
+					});
+					break;
+				}
 				case "parent_capability_verify": {
 					let result: ParentCapabilityAnswer = { ok: false, nonce: "", epoch: "" };
 					try {
@@ -760,6 +775,7 @@ export class SessionSdkHost {
 								epoch: frame.epoch,
 								capability: frame.capability,
 								cwd: frame.cwd,
+								contextRequired: frame.contextRequired,
 							})) ?? result;
 					} catch {
 						// Verification failures never expose callback or credential payloads.
@@ -770,6 +786,7 @@ export class SessionSdkHost {
 						ok: result.ok,
 						nonce: result.nonce,
 						epoch: result.epoch,
+						...(result.context ? { context: result.context } : {}),
 					});
 					break;
 				}
@@ -789,6 +806,22 @@ export class SessionSdkHost {
 					break;
 				}
 				case "control_request": {
+					if (
+						this.#options.inheritedContext &&
+						!this.#options.inheritedContext.installed &&
+						frame.operation !== "session.close"
+					) {
+						await this.#sendBestEffort(connectionId, {
+							type: "control_response",
+							id: requiredString(frame, "id"),
+							ok: false,
+							error: {
+								code: "operation_prohibited",
+								message: "Inherited context must be installed before accepting controls.",
+							},
+						});
+						break;
+					}
 					if (!sensitive) this.#observeRequest("control", connectionId, frame);
 					// Deferred readiness withholds `session_ready`, but the control
 					// dispatcher was still reachable, so the pre-activation interval made

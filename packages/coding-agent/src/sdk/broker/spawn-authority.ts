@@ -937,6 +937,7 @@ export class SpawnAuthorityStore {
 	async persistTransition(
 		lifecycleIdentity: string,
 		transition: SpawnClaimTransition,
+		authorize?: () => void,
 	): Promise<SpawnAuthorityTransitionResult> {
 		return await this.#serial(async () => {
 			const current = this.#latest.get(lifecycleIdentity);
@@ -1123,7 +1124,7 @@ export class SpawnAuthorityStore {
 			next = { ...next, updatedAt: claimTimestampAfter(current.updatedAt) };
 			if (!isSpawnClaimV2(next) || (nextAuthority !== undefined && !matchingAuthority(next, nextAuthority)))
 				throw new SpawnAuthorityTransitionError("invalid_transition");
-			await this.#append(next, nextAuthority);
+			await this.#append(next, nextAuthority, authorize);
 			return {
 				claim: cloneClaim(next),
 				...(nextAuthority === undefined ? {} : { authority: cloneAuthority(nextAuthority)! }),
@@ -1209,18 +1210,22 @@ export class SpawnAuthorityStore {
 		}
 	}
 
-	async #append(claim: SpawnClaimV2, authority?: SpawnAuthorityV1): Promise<void> {
+	async #append(claim: SpawnClaimV2, authority?: SpawnAuthorityV1, authorize?: () => void): Promise<void> {
 		if (!isSpawnClaimV2(claim) || (authority !== undefined && !matchingAuthority(claim, authority)))
 			throw new Error("Refusing to persist invalid spawn authority evidence.");
 		const write: SpawnAuthorityDurableWrite = { claim, ...(authority === undefined ? {} : { authority }) };
 		const row: StoredClaim = { version: 1, ...write, integrity: claimIntegrity(this.#identityKey, claim, authority) };
-		await this.#appendRow(row, write);
-		this.#latest.set(claim.lifecycleIdentity, claim);
-		if (authority) this.#authorities.set(claim.lifecycleIdentity, authority);
-		else this.#authorities.delete(claim.lifecycleIdentity);
+		const publish = (): void => {
+			authorize?.();
+			this.#latest.set(claim.lifecycleIdentity, claim);
+			if (authority) this.#authorities.set(claim.lifecycleIdentity, authority);
+			else this.#authorities.delete(claim.lifecycleIdentity);
+		};
+		await this.#appendRow(row, write, authorize ? publish : undefined);
+		if (!authorize) publish();
 	}
 
-	async #appendRow(row: unknown, write?: SpawnAuthorityDurableWrite): Promise<void> {
+	async #appendRow(row: unknown, write?: SpawnAuthorityDurableWrite, publish?: () => void): Promise<void> {
 		// The row is appended before the durability barrier, so a barrier failure
 		// can leave a physically written line that in-memory state never accepted.
 		// A retry would then append a second row for the same claim and reopen
@@ -1258,6 +1263,12 @@ export class SpawnAuthorityStore {
 						await directory.close();
 					}
 				}
+				if (publish) {
+					if (write) await this.#options.afterSyncForTest?.(write);
+					// The final authorization and visibility change have no await between them.
+					// Revocation while fsync was pending rolls the unpublished record back.
+					publish();
+				}
 			} catch (error) {
 				try {
 					await handle.truncate(priorSize);
@@ -1275,7 +1286,7 @@ export class SpawnAuthorityStore {
 		} finally {
 			await handle.close();
 		}
-		if (write) await this.#options.afterSyncForTest?.(write);
+		if (write && !publish) await this.#options.afterSyncForTest?.(write);
 	}
 
 	async #serial<T>(operation: () => Promise<T>): Promise<T> {

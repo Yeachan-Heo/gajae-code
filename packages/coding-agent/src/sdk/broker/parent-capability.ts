@@ -1,6 +1,7 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { type InheritedContext, isInheritedContext } from "../inherited-context";
 import { readEndpoint, type SessionEndpoint } from "./master-capability";
 import { type IndexedSession, isSessionAuthorityEligible, type SessionIndex } from "./session-index";
 
@@ -10,12 +11,14 @@ export interface ParentCapabilityChallenge {
 	epoch: unknown;
 	capability: unknown;
 	cwd: unknown;
+	contextRequired?: unknown;
 }
 
 export interface ParentCapabilityAnswer {
 	ok: boolean;
 	nonce: string;
 	epoch: string;
+	context?: InheritedContext;
 }
 
 /** Broker-private identity evidence, never a model-facing receipt. */
@@ -27,6 +30,7 @@ export interface VerifiedParentHost {
 	ownerIncarnation: string;
 	ownerCwd: string;
 	ownerStateRoot: string;
+	context?: InheritedContext;
 }
 
 const OPAQUE = /^[A-Za-z0-9_-]{32,128}$/;
@@ -50,10 +54,11 @@ export async function createParentCapabilityGrant(
 	ownerSessionId: string,
 	cwdRoot: string,
 	isCurrent: () => boolean = () => true,
+	getContext?: () => InheritedContext,
 ): Promise<ParentCapabilityGrant> {
 	if (ownerSessionId.length === 0 || ownerSessionId.length > 256 || !path.isAbsolute(cwdRoot))
 		throw new Error("Parent enrollment requires a session identity and absolute cwd root.");
-	return new ParentCapabilityGrantImpl(ownerSessionId, await fs.realpath(cwdRoot), isCurrent);
+	return new ParentCapabilityGrantImpl(ownerSessionId, await fs.realpath(cwdRoot), isCurrent, getContext);
 }
 
 /**
@@ -66,13 +71,15 @@ class ParentCapabilityGrantImpl implements ParentCapabilityGrant {
 	readonly #ownerSessionId: string;
 	readonly #cwdRoot: string;
 	readonly #isCurrent: () => boolean;
+	readonly #getContext: (() => InheritedContext) | undefined;
 	readonly epoch = randomBytes(32).toString("base64url");
 	#revoked = false;
 
-	constructor(ownerSessionId: string, cwdRoot: string, isCurrent: () => boolean) {
+	constructor(ownerSessionId: string, cwdRoot: string, isCurrent: () => boolean, getContext?: () => InheritedContext) {
 		this.#ownerSessionId = ownerSessionId;
 		this.#cwdRoot = cwdRoot;
 		this.#isCurrent = isCurrent;
+		this.#getContext = getContext;
 	}
 
 	/** Trusted bootstrap only; never put this value in environment, tool input or receipts. */
@@ -109,6 +116,11 @@ class ParentCapabilityGrantImpl implements ParentCapabilityGrant {
 			const relative = path.relative(this.#cwdRoot, cwd);
 			if (this.#revoked || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative))
 				return denied;
+			if (input.contextRequired === true) {
+				const context = this.#getContext?.();
+				if (!isInheritedContext(context)) return denied;
+				return { ok: true, nonce: input.nonce, epoch: this.epoch, context };
+			}
 			return { ok: true, nonce: input.nonce, epoch: this.epoch };
 		} catch {
 			return denied;
@@ -145,17 +157,17 @@ function sameHost(left: IndexedSession, right: IndexedSession): boolean {
 async function challengeHost(
 	endpoint: SessionEndpoint,
 	input: ParentCapabilityChallenge & { nonce: string; epoch: string },
-): Promise<boolean> {
-	const result = Promise.withResolvers<boolean>();
+): Promise<ParentCapabilityAnswer | undefined> {
+	const result = Promise.withResolvers<ParentCapabilityAnswer | undefined>();
 	let socket: WebSocket | undefined;
 	let sent = false;
-	const timer = setTimeout(() => result.resolve(false), VERIFY_TIMEOUT_MS);
+	const timer = setTimeout(() => result.resolve(undefined), VERIFY_TIMEOUT_MS);
 	try {
 		const url = new URL(endpoint.url);
 		url.searchParams.set("token", endpoint.token);
 		socket = new WebSocket(url);
-		socket.addEventListener("error", () => result.resolve(false));
-		socket.addEventListener("close", () => result.resolve(false));
+		socket.addEventListener("error", () => result.resolve(undefined));
+		socket.addEventListener("close", () => result.resolve(undefined));
 		socket.addEventListener("message", event => {
 			try {
 				const frame = JSON.parse(String(event.data)) as Record<string, unknown>;
@@ -172,17 +184,25 @@ async function challengeHost(
 						frame.id === input.nonce &&
 							frame.ok === true &&
 							frame.nonce === input.nonce &&
-							frame.epoch === input.epoch,
+							frame.epoch === input.epoch &&
+							(input.contextRequired !== true || isInheritedContext(frame.context))
+							? {
+									ok: true,
+									nonce: input.nonce,
+									epoch: input.epoch,
+									...(isInheritedContext(frame.context) ? { context: frame.context } : {}),
+								}
+							: undefined,
 					);
 				}
 			} catch {
-				result.resolve(false);
+				result.resolve(undefined);
 			}
 		});
 		return await result.promise;
 	} catch (error) {
 		if (error instanceof ParentCapabilityUnsupportedError) throw error;
-		return false;
+		return undefined;
 	} finally {
 		clearTimeout(timer);
 		try {
@@ -196,7 +216,7 @@ async function challengeHost(
 /** Verify a private parent grant against one exact live host, without granting master authority. */
 export async function verifyParentCapability(
 	index: SessionIndex,
-	input: { ownerSessionId: string; epoch: string; capability: string; cwd: string },
+	input: { ownerSessionId: string; epoch: string; capability: string; cwd: string; contextRequired?: boolean },
 ): Promise<VerifiedParentHost | undefined> {
 	if (!OPAQUE.test(input.epoch) || input.capability.length !== 43 || !path.isAbsolute(input.cwd)) return undefined;
 	try {
@@ -221,6 +241,7 @@ export async function verifyParentCapability(
 			ownerIncarnation: (pinned.hostIncarnation ?? pinned.processIncarnation)!,
 			ownerCwd: pinned.locator.cwd,
 			ownerStateRoot: pinned.locator.stateRoot,
+			...(allowed.context ? { context: allowed.context } : {}),
 		};
 	} catch (error) {
 		if (error instanceof ParentCapabilityUnsupportedError) throw error;

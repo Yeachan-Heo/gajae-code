@@ -71,6 +71,13 @@ export class PersistentParentBrokerConnection implements SubsessionParentConnect
 		if (!this.#enrolled || this.#closed) throw new Error("Parent connection has been revoked.");
 	}
 
+	/** Uses the enrolled socket; never opens an ambient, short-lived lifecycle connection. */
+	async spawn(input: { task: string; cwd: string }, idempotencyKey: string, timeoutMs: number): Promise<unknown> {
+		await this.connect();
+		this.assertCurrent();
+		return await this.#client!.global("subsession.spawn", input, { idempotencyKey, timeoutMs, connectedOnly: true });
+	}
+
 	async close(): Promise<void> {
 		this.#closed = true;
 		this.#enrolled = false;

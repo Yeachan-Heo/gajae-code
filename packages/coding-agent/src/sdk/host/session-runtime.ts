@@ -863,6 +863,7 @@ export interface CreateSdkSessionRuntimeOptions {
 	masterCapability?: string;
 	/** Trusted bootstrap enrollment; never exposed through ExtensionContext. */
 	parentCapabilityVerify?: SessionSdkHostOptions["parentCapabilityVerify"];
+	inheritedContext?: SessionSdkHostOptions["inheritedContext"];
 	/** Opaque direct-role epoch this effective host may adopt. */
 	masterAttestationEpoch?: string;
 	/** Stable master lineage identity retained across session switches/branches. */
@@ -8218,6 +8219,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 					replay: consumedMasterNonces,
 				}),
 			parentCapabilityVerify: options.parentCapabilityVerify,
+			inheritedContext: options.inheritedContext,
 			onFrameAdmission: (_connectionId, frame) =>
 				inputGate.quiescing ? quiescingFrame(frame as Record<string, unknown>) : undefined,
 			control: async (connectionId, frame, signal) => {

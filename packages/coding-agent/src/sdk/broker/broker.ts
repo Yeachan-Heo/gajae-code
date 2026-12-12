@@ -28,7 +28,9 @@ import {
 	BROKER_RUNTIME_REVISE_CAPABILITY_FIELD,
 } from "../host/control/runtime-gate";
 import { createDefaultSdkHostModelResolver, type SdkHostModelResolver } from "../host/model-pin";
+import { type InheritedContext, inheritedContextFrame } from "../inherited-context";
 import { normalizeSdkRevisionInput, type SdkRevisionInput } from "../protocol/revision-contracts";
+import { getSecureLocalAuthority } from "../secure-local-authority";
 import { canonicalServiceRootDigest } from "../service-artifact-paths";
 import {
 	type DirectoryMigrationPolicy,
@@ -135,7 +137,7 @@ import {
 import { reconcileRunningManagedVerification, verifyManagedTaskAttempt } from "./managed-task-verification";
 import { createMasterCapabilityVerifier, readEndpoint } from "./master-capability";
 import { verifyParentCapability } from "./parent-capability";
-import { type BrokerConnectionIdentity, ParentConnections } from "./parent-connections";
+import { type BrokerConnectionIdentity, type ParentConnectionLease, ParentConnections } from "./parent-connections";
 import {
 	isProcessIncarnation,
 	observeProcessIncarnation,
@@ -627,6 +629,7 @@ export interface SpawnPromptLayer {
 }
 
 type SpawnAdmissionInput = {
+	parent?: { connection: BrokerConnectionIdentity; lease: ParentConnectionLease; context: InheritedContext };
 	task: string;
 	masterCapability: string;
 	ownerSessionId: string;
@@ -2183,6 +2186,76 @@ export class Broker {
 			? await verifier.verifyMasterCapability(ownerSessionId, rawCapability, attestationEpoch)
 			: { allowed: false };
 	}
+	async #handleParentSpawn(
+		input: Record<string, unknown>,
+		idempotencyKey: string | undefined,
+		connection: BrokerConnectionIdentity | undefined,
+	): Promise<BrokerResponse> {
+		if (
+			!idempotencyKey ||
+			idempotencyKey.length > MAX_SPAWN_IDEMPOTENCY_KEY_LENGTH ||
+			Object.keys(input).some(key => !["task", "cwd"].includes(key)) ||
+			typeof input.task !== "string" ||
+			input.task.length === 0 ||
+			input.task.length > 1_000_000 ||
+			typeof input.cwd !== "string" ||
+			!path.isAbsolute(input.cwd)
+		)
+			return error(
+				"invalid_input",
+				"subsession.spawn requires a task, absolute cwd and idempotency key; authority is connection-owned.",
+			);
+		let parent: SpawnAdmissionInput["parent"];
+		try {
+			const authorized = await this.parentConnections.authorize(connection, input.cwd);
+			if (
+				!authorized.host.context ||
+				path.resolve(authorized.host.context.agentDir) !== path.resolve(this.settings.agentDir)
+			)
+				return error("not_owned", "Parent and child must use the same persisted authentication profile.");
+			parent = { connection: connection!, lease: authorized.lease, context: authorized.host.context };
+		} catch {
+			return error(
+				"not_owned",
+				"Parent connection or inherited context was denied. Re-enroll a live parent using persisted auth login without runtime keys, selectors or client-backed tools.",
+			);
+		}
+		const lifecycleIdentity = await deriveIdempotencyIdentity(
+			this.settings.agentDir,
+			"subsession.spawn",
+			`${parent.lease.host.ownerSessionId}:${idempotencyKey}`,
+		);
+		const active = this.#spawnInFlight.get(lifecycleIdentity);
+		if (active) return error("spawn_in_progress", "subsession.spawn is already in progress");
+		const completion = Promise.withResolvers<BrokerResponse>();
+		const inFlight: SpawnInFlight = { completion: completion.promise, resolve: completion.resolve };
+		const admission: SpawnAdmissionInput = {
+			task: input.task,
+			cwd: input.cwd,
+			masterCapability: "",
+			ownerSessionId: parent.lease.host.ownerSessionId,
+			attestationEpoch: parent.lease.epoch,
+			modelId: parent.context.modelId,
+			parent,
+		};
+		this.#spawnInFlight.set(lifecycleIdentity, inFlight);
+		let owner = false;
+		let response: BrokerResponse = error("spawn_failed", "Parent spawn admission failed.");
+		try {
+			this.parentConnections.bindChild(parent.connection, parent.lease, lifecycleIdentity);
+			response = await this.#driveVerifiedSpawn(lifecycleIdentity, admission, inFlight, value => {
+				owner = value;
+			});
+			return response;
+		} catch {
+			return response;
+		} finally {
+			completion.resolve(response);
+			this.#spawnInFlight.delete(lifecycleIdentity);
+			if (owner) await this.#spawnAuthority?.releaseOwner(lifecycleIdentity);
+		}
+	}
+
 	async #handleSpawn(input: Record<string, unknown>, idempotencyKey: string | undefined): Promise<BrokerResponse> {
 		const admission = parseSpawnInput(input, idempotencyKey);
 		if (isBrokerResponse(admission)) return admission;
@@ -2286,6 +2359,7 @@ export class Broker {
 		setOwner: (owned: boolean) => void,
 	): Promise<BrokerResponse> {
 		const key = await getBrokerIdentityKey(this.settings.agentDir);
+		admission.parent?.lease.assertCurrent(admission.parent.connection);
 		const authority = this.#spawnAuthority;
 		if (!authority) return error("unavailable", "spawn authority is unavailable");
 		const requestBindingMac = spawnBindingMac(
@@ -2296,6 +2370,7 @@ export class Broker {
 		);
 		const existing = authority.claim(lifecycleIdentity);
 		const resolveModels = async (): Promise<BrokerResponse | undefined> => {
+			admission.parent?.lease.assertCurrent(admission.parent.connection);
 			if (admission.modelPreset !== undefined) {
 				const validated = validateBrokerModelPresetSync(this.settings.agentDir, admission.modelPreset);
 				if (isBrokerResponse(validated)) return validated;
@@ -2307,6 +2382,7 @@ export class Broker {
 				if (resolved.model === null) return error("unknown_model", "session.spawn modelId could not be resolved.");
 				admission.modelId = resolved.model;
 			}
+			admission.parent?.lease.assertCurrent(admission.parent.connection);
 			return undefined;
 		};
 		let decision: SpawnClaimDecision | undefined;
@@ -2986,10 +3062,20 @@ export class Broker {
 		// ambiguous, never an ordinary pre-effect failure.
 		let launchedProof: SpawnSubstrateProof | undefined;
 		let pinnedRegistration: SpawnHostRegistration | undefined;
+		let contextInstallationPending = false;
 		try {
 			if (current.state === "prepared") {
+				admission.parent?.lease.assertCurrent(admission.parent.connection);
 				const prep = prepareSpawnChildHostLaunch(this, {
 					cwd: admission.cwd,
+					...(admission.parent
+						? {
+								inheritedContext: {
+									leaseId: admission.parent.lease.id,
+									grantEpoch: admission.parent.lease.epoch,
+								},
+							}
+						: {}),
 					...(admission.modelId === undefined ? {} : { modelId: admission.modelId }),
 					...(admission.modelPreset === undefined ? {} : { modelPreset: admission.modelPreset }),
 				});
@@ -3027,6 +3113,7 @@ export class Broker {
 					).claim;
 				}
 				inFlight.phase = current.state;
+				admission.parent?.lease.assertCurrent(admission.parent.connection);
 				const launched = await provider.launch({
 					childSessionId: prep.childId,
 					cwd: prep.cwd,
@@ -3346,6 +3433,30 @@ export class Broker {
 						`sdk broker: spawn child ${prep.childId} admitted by the post-deadline recheck (first observation: ${firstMiss})`,
 					);
 				pinnedRegistration = registration.registration;
+				if (admission.parent) {
+					const { lease, connection, context } = admission.parent;
+					contextInstallationPending = true;
+					lease.assertCurrent(connection);
+					const frame = inheritedContextFrame(
+						await getSecureLocalAuthority(this.settings.agentDir),
+						{ childId: prep.childId, leaseId: lease.id, grantEpoch: lease.epoch },
+						context,
+					);
+					lease.assertCurrent(connection);
+					const installed = await this.#spawnChildExchange({
+						sessionId: prep.childId,
+						pinned: pinnedRegistration,
+						frame: id => ({ ...frame, id }),
+						responseType: "inherited_context_install_result",
+						timeoutMs: 2_000,
+						requiredCapability: "inherited_context_install_v1",
+						signal: lease.signal,
+						beforeSend: () => lease.assertCurrent(connection),
+					});
+					lease.assertCurrent(connection);
+					if (installed.frame?.ok !== true) throw new Error("Inherited child context installation was denied.");
+					contextInstallationPending = false;
+				}
 				// Taken now, while the registration is fresh, so attribution never depends
 				// on where a symlinked spelling points later.
 				// Same primitive as `spawnOwnerForRow`'s `resolveEquivalentPath`, minus its
@@ -3359,6 +3470,16 @@ export class Broker {
 					claimId: current.claimId,
 					childId: prep.childId,
 					ownerSessionId: admission.ownerSessionId,
+					...(admission.parent
+						? {
+								ownerKind: "parent" as const,
+								ownerEndpointGeneration: admission.parent.lease.host.ownerEndpointGeneration,
+								ownerPid: admission.parent.lease.host.ownerPid,
+								ownerIncarnation: admission.parent.lease.host.ownerIncarnation,
+								ownerCwd: admission.parent.lease.host.ownerCwd,
+								ownerStateRoot: admission.parent.lease.host.ownerStateRoot,
+							}
+						: {}),
 					lifecycleIdentity,
 					substrateKind: proof.substrateKind,
 					providerIdentity: proof.providerIdentity,
@@ -3378,13 +3499,19 @@ export class Broker {
 					updatedAt: now,
 				};
 				current = (
-					await store.persistTransition(lifecycleIdentity, {
-						claimId: current.claimId,
-						from: "substrate_starting",
-						to: "authority_active",
-						childId: prep.childId,
-						authority: authorityRecord,
-					})
+					await store.persistTransition(
+						lifecycleIdentity,
+						{
+							claimId: current.claimId,
+							from: "substrate_starting",
+							to: "authority_active",
+							childId: prep.childId,
+							authority: authorityRecord,
+						},
+						admission.parent
+							? () => admission.parent!.lease.assertCurrent(admission.parent!.connection)
+							: undefined,
+					)
 				).claim;
 				inFlight.phase = current.state;
 			}
@@ -3451,13 +3578,15 @@ export class Broker {
 			// Dispatch without a complete pin must never consume the pre-send lease.
 			if (exactPinnedRegistration === undefined)
 				return error("terminal_uncertain", "session.spawn endpoint pin is unavailable before dispatch");
-			const dispatchSeed = async (): Promise<SpawnPromptDispatch> =>
-				await this.#spawnPromptLayer.dispatch({
+			const dispatchSeed = async (): Promise<SpawnPromptDispatch> => {
+				admission.parent?.lease.assertCurrent(admission.parent.connection);
+				return await this.#spawnPromptLayer.dispatch({
 					sessionId: childId,
 					task: admission.task,
 					clientRef: preparedSeed.clientRef,
 					pinned: exactPinnedRegistration,
 				});
+			};
 			let dispatched: SpawnPromptDispatch;
 			if (admission.managedAttempt && admission.managedBinding && admission.managedNativeVector) {
 				try {
@@ -3487,15 +3616,22 @@ export class Broker {
 				}
 			} else {
 				current = (
-					await store.persistTransition(lifecycleIdentity, {
-						claimId: current.claimId,
-						from: "seed_prepared",
-						to: "dispatching",
-						leaseEpoch: current.preSendLease.epoch,
-						seed: { ...preparedSeed, phase: "dispatching" },
-					})
+					await store.persistTransition(
+						lifecycleIdentity,
+						{
+							claimId: current.claimId,
+							from: "seed_prepared",
+							to: "dispatching",
+							leaseEpoch: current.preSendLease.epoch,
+							seed: { ...preparedSeed, phase: "dispatching" },
+						},
+						admission.parent
+							? () => admission.parent!.lease.assertCurrent(admission.parent!.connection)
+							: undefined,
+					)
 				).claim;
 				inFlight.phase = current.state;
+				admission.parent?.lease.assertCurrent(admission.parent.connection);
 				handedOff = true;
 				dispatched = await dispatchSeed();
 			}
@@ -3545,6 +3681,12 @@ export class Broker {
 			return error("terminal_uncertain", "session.spawn seed delivery outcome is uncertain");
 		} catch {
 			// Once a substrate exists the outcome is ambiguous even before handoff:
+			if (admission.parent && !handedOff && store.authority(lifecycleIdentity)) {
+				const closed = await this.#closeSpawnAuthority(lifecycleIdentity);
+				return closed === "closed"
+					? error("spawn_failed", "Parent authority was revoked before seed delivery; the child was closed.")
+					: error("terminal_uncertain", "Parent spawn cleanup could not prove child release.");
+			}
 			// reporting an ordinary failure would downgrade retained uncertainty.
 			let ambiguous = handedOff || launchedProof !== undefined;
 			// A launched substrate with no persisted authority is invisible to the
@@ -3558,7 +3700,9 @@ export class Broker {
 					const failure: SpawnSubstrateFailure = {
 						substrateKind: launchedProof?.substrateKind ?? "headless",
 						code: "child_registration_failed",
-						message: "session.spawn child host failed before registration",
+						message: contextInstallationPending
+							? "Inherited child context was not installed. Update host support for inherited_context_install_v1 and retry with a live parent using persisted auth."
+							: "session.spawn child host failed before registration",
 					};
 					try {
 						await store.persistTransition(lifecycleIdentity, {
@@ -3968,6 +4112,9 @@ export class Broker {
 		frame: (id: string, row: IndexedSession) => Record<string, unknown> | undefined;
 		responseType: string;
 		timeoutMs: number;
+		requiredCapability?: string;
+		signal?: AbortSignal;
+		beforeSend?: () => void;
 	}): Promise<{ handedOff: boolean; frame?: Record<string, unknown> }> {
 		let row: IndexedSession | undefined;
 		try {
@@ -4021,6 +4168,15 @@ export class Broker {
 				}
 				if (frame.type === "hello") {
 					try {
+						if (
+							input.signal?.aborted ||
+							(input.requiredCapability &&
+								(!Array.isArray(frame.capabilities) || !frame.capabilities.includes(input.requiredCapability)))
+						) {
+							settle(undefined);
+							return;
+						}
+						input.beforeSend?.();
 						socket?.send(JSON.stringify(request));
 						handedOff = true;
 					} catch {
@@ -6034,6 +6190,7 @@ export class Broker {
 				return error("not_owned", "Parent connection enrollment was denied.");
 			}
 		}
+		if (operation === "subsession.spawn") return this.#handleParentSpawn(input, idempotencyKey, connection);
 		if (operation !== "session.revise" && input.body !== undefined)
 			return error("invalid_input", "body is supported only by session.revise, not lifecycle history operations.");
 		// Spawn bypasses generic raw-input transforms. They must never observe task

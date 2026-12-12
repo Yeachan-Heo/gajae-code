@@ -31,6 +31,7 @@ const BROKER_OPERATIONS = new Set([
 	"model.resolve",
 	"session.spawn",
 	"subsession.enroll",
+	"subsession.spawn",
 	"task.dag",
 ]);
 type RequestInput = Record<string, unknown>;

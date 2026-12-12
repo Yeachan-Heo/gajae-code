@@ -253,6 +253,7 @@ import { EventBus } from "../utils/event-bus";
 import { buildNamedToolChoice, buildNamedToolChoiceResult } from "../utils/tool-choice";
 import type { WorkspaceTree } from "../workspace-tree";
 import { createParentCapabilityGrant, type ParentCapabilityGrant } from "./broker/parent-capability";
+import { credentialStoreFingerprint, type InheritedContextGate } from "./inherited-context";
 import { JobObservation, JobObservationError } from "./job-observation";
 import { createSessionLifecycleService } from "./lifecycle/client";
 import {
@@ -501,6 +502,8 @@ function resolveAgentRosterLabel(label: string | undefined, agentId: string, dis
 }
 // Types
 export interface CreateAgentSessionOptions {
+	/** @internal Broker-owned child gate, constructed before SDK host registration. */
+	inheritedContext?: InheritedContextGate;
 	/** Broker-owned temporary session; retained on runtime registration. */
 	ephemeral?: boolean;
 	/** Working directory for project-local discovery. Default: getProjectDir() */
@@ -1654,6 +1657,12 @@ function nativeProjectMcpAutoload(settings: Settings): {
 }
 
 export async function createAgentSession(options: CreateAgentSessionOptions = {}): Promise<CreateAgentSessionResult> {
+	const inheritedModel =
+		options.inheritedContext && options.modelPattern ? parseModelString(options.modelPattern) : undefined;
+	if (options.inheritedContext && (!inheritedModel?.provider || options.authStorage || options.modelRegistry))
+		throw new Error(
+			"Inherited children require a pinned model and independently discovered persisted authentication.",
+		);
 	const automationTools = validateAutomationTools(options);
 	const primaryControlSurface = primaryControlSurfaceFor(options);
 	const masterModeContext = options.masterModeContext;
@@ -1782,6 +1791,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		throw discoveredAuthStorage.error;
 	}
 	const authStorage = discoveredAuthStorage.value;
+	if (inheritedModel) authStorage.requirePersistedCredentials(inheritedModel.provider);
 	const startupCredentialDisabledEvents = startupCredentialDisabledEventsByAuthStorage.get(authStorage) ?? [];
 	startupCredentialDisabledEventsByAuthStorage.delete(authStorage);
 	const preserveCredentialDisabledEventsForRetry = (): void => {
@@ -4386,7 +4396,18 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// environment or model capability. Ephemeral consent is handled separately.
 		const parentSessionId = sessionManager.getSessionId();
 		const parentSessionFile = sessionManager.getSessionFile();
-		if (isTopLevelSdkSession && sdkHostEligible && parentSessionFile && !options.ephemeral) {
+		if (options.inheritedContext) {
+			if (!startupAuthConfig?.credentialStoreIdentity)
+				throw new Error("Inherited persisted credential authority is unavailable.");
+			options.inheritedContext.bindCredentialStore(startupAuthConfig.credentialStoreIdentity);
+		}
+		if (
+			isTopLevelSdkSession &&
+			sdkHostEligible &&
+			parentSessionFile &&
+			!options.ephemeral &&
+			!options.inheritedContext
+		) {
 			parentCapabilityGrant = await createParentCapabilityGrant(
 				parentSessionId,
 				cwd,
@@ -4395,6 +4416,40 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					!session.isDisposed &&
 					sessionManager.getSessionId() === parentSessionId &&
 					sessionManager.getSessionFile() === parentSessionFile,
+				() => {
+					if (
+						hasInjectedAuth ||
+						session.clientBridge ||
+						session.getSdkPermissionProvider() ||
+						options.credentialSelector ||
+						options.preferredCredentialSelector ||
+						options.customTools?.length ||
+						options.hookPaths?.length ||
+						options.extensions?.length ||
+						!session.model ||
+						!session.credentialStoreIdentity
+					)
+						throw new Error("Hosted children require persisted authentication and transferable tools.");
+					authStorage.assertPersistedCredentialContext(
+						session.model.provider,
+						session.credentialSessionId,
+						modelRegistry.getAuthStorageOwner(),
+					);
+					return {
+						version: 1,
+						agentDir,
+						auth: "persisted",
+						authStore: credentialStoreFingerprint(session.credentialStoreIdentity),
+						modelId: `${session.model.provider}/${session.model.id}`,
+						tools: session.getActiveToolNames().filter(name => name !== "goal" || !options.goalToolAllowedOps),
+						readOnly: Boolean(
+							options.bashRestrictionProfile ||
+								options.bashAllowedPrefixes?.length ||
+								session.sdkPermissionMode !== "allow",
+						),
+						plan: session.getPlanModeState()?.enabled === true,
+					};
+				},
 			);
 		}
 		const parentCapabilityVerify: ParentCapabilityGrant["verify"] = async frame =>
@@ -4426,6 +4481,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							settings,
 							primaryControlSurface,
 							parentCapabilityVerify,
+							inheritedContext: options.inheritedContext,
 
 							controller: notificationSessionController,
 							spawnedByGjc,
@@ -4520,6 +4576,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							configOverrides: new Map(),
 							primaryControlSurface,
 							parentCapabilityVerify,
+							inheritedContext: options.inheritedContext,
 							...(masterModeContext
 								? {
 										masterCapability: masterModeContext.getCapability(),
@@ -6066,6 +6123,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			: undefined;
 
 		session = new AgentSession({
+			inheritedContext: options.inheritedContext,
 			agent,
 			thinkingLevel,
 			sessionManager,

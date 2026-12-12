@@ -466,6 +466,7 @@ import { omitPluginMcpNameShadows, retainPluginMcpMandatoryNames } from "../runt
 import { type ExactMcpControls, getExactMcpControls, revokeExactMcpControls } from "../runtime-mcp/redaction";
 import type { MCPServerConfig } from "../runtime-mcp/types";
 import type { NotificationSessionController } from "../sdk/bus/session-control";
+import type { InheritedContextGate } from "../sdk/inherited-context";
 import { buildSyntheticModelId, syntheticNamespaceCollision } from "../sdk/model-profile-model";
 import { sanitizePromptFailure } from "../sdk/prompt-failure";
 import { obfuscateMessages, type SecretObfuscator } from "../secrets/obfuscator";
@@ -1075,6 +1076,7 @@ export interface AgentSessionLifecycleState {
 }
 
 export interface AgentSessionConfig {
+	inheritedContext?: InheritedContextGate;
 	agent: Agent;
 	sessionManager: SessionManager;
 	settings: Settings;
@@ -3439,6 +3441,7 @@ interface SendCustomMessageOptions {
 }
 
 export class AgentSession {
+	readonly #inheritedContext: InheritedContextGate | undefined;
 	#provisionalStreamingToolCallIds = new Set<string>();
 	readonly agent: Agent;
 	sessionManager: SessionManager;
@@ -6883,6 +6886,7 @@ export class AgentSession {
 	}
 
 	constructor(config: AgentSessionConfig) {
+		this.#inheritedContext = config.inheritedContext;
 		this.agent = config.agent;
 		this.agent.setProvisionalAssistantMessageEventInterceptor((message, assistantMessageEvent) => {
 			const contentIndex = assistantMessageEvent.contentIndex ?? 0;
@@ -7543,6 +7547,7 @@ export class AgentSession {
 		// original tool call id and must retain the same owned-completion origin.
 		// They are superseded by a rebind on the same id or by bounded eviction.
 		this.agent.beforeToolCall = (ctx, signal) => {
+			this.#inheritedContext?.assertTool(ctx.toolCall.name);
 			const lineageIdHash = this.#turnLineageIdHash;
 			if (lineageIdHash) {
 				bindToolLineage(ctx.toolCall.id, {
@@ -8803,6 +8808,7 @@ export class AgentSession {
 	 * there is nothing to re-attempt (off, an exempt child, a claimed session), so ordering is unchanged.
 	 */
 	#sessionOwnershipTurnGate(): Promise<void> | undefined {
+		this.#inheritedContext?.assertTurn();
 		const reclaim = reclaimCurrentSession(this.sessionManager);
 		return reclaim?.then(result => {
 			if (result.refusal) throw result.refusal;
@@ -15932,7 +15938,20 @@ export class AgentSession {
 				),
 			),
 		);
-		const wrapped = (this.#extensionRunner ? new ExtensionToolWrapper(guarded, this.#extensionRunner) : guarded) as T;
+		const extensionWrapped = (
+			this.#extensionRunner ? new ExtensionToolWrapper(guarded, this.#extensionRunner) : guarded
+		) as T;
+		const wrapped = this.#inheritedContext
+			? new Proxy(extensionWrapped, {
+					get: (target, prop) => {
+						if (prop !== "execute") return Reflect.get(target, prop, target);
+						return (...args: Parameters<AgentTool["execute"]>) => {
+							this.#inheritedContext!.assertTool(target.name);
+							return target.execute(...args);
+						};
+					},
+				})
+			: extensionWrapped;
 		// The object published into `agent.state.tools` — and therefore the object the
 		// agent loop actually dispatches to — is this guard wrapper, not the registry
 		// entry. A wrapper built from a proven built-in inherits that proof; one built

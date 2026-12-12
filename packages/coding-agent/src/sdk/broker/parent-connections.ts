@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import type { VerifiedParentHost } from "./parent-capability";
 import type { SpawnAuthorityV1 } from "./spawn-authority";
 
@@ -9,6 +10,7 @@ export interface ParentEnrollmentInput {
 	epoch: string;
 	capability: string;
 	cwd: string;
+	contextRequired?: boolean;
 }
 
 /** Revocation fences context installation and provides the scoped seed cancellation hook. */
@@ -17,6 +19,7 @@ export class ParentConnectionLease {
 	readonly #connection: BrokerConnectionIdentity;
 	readonly host: Readonly<VerifiedParentHost>;
 	readonly epoch: string;
+	readonly id = randomBytes(32).toString("base64url");
 
 	constructor(connection: BrokerConnectionIdentity, host: VerifiedParentHost, epoch: string) {
 		this.#connection = connection;
@@ -57,6 +60,7 @@ export class ParentConnections {
 	readonly #epochs = new Map<string, Set<string>>();
 	readonly #children = new Map<string, ParentConnectionLease>();
 	readonly #acceptedOrder = new Map<string, number>();
+	readonly #verify = new WeakMap<ParentConnectionLease, (cwd: string) => Promise<VerifiedParentHost | undefined>>();
 	#verificationOrder = 0;
 
 	open(disconnect: () => void): BrokerConnectionIdentity {
@@ -100,10 +104,49 @@ export class ParentConnections {
 		this.#acceptedOrder.set(host.ownerSessionId, order);
 		prior?.revoke();
 		const lease = new ParentConnectionLease(connection, host, input.epoch);
-		lease.signal.addEventListener("abort", () => this.close(connection), { once: true });
+		const enrollment = { ...input };
+		this.#verify.set(lease, cwd => verify({ ...enrollment, cwd, contextRequired: true }));
+		lease.signal.addEventListener(
+			"abort",
+			() => {
+				this.#verify.delete(lease);
+				this.close(connection);
+			},
+			{ once: true },
+		);
 		leases.add(lease);
 		this.#parents.set(host.ownerSessionId, lease);
 		return lease;
+	}
+
+	/** The socket selects its lease; payload identities never participate in admission. */
+	async authorize(
+		connection: BrokerConnectionIdentity | undefined,
+		cwd: string,
+	): Promise<{
+		lease: ParentConnectionLease;
+		host: VerifiedParentHost;
+	}> {
+		if (!connection) throw new Error("Parent connection is not owned.");
+		const leases = this.#connections.get(connection);
+		if (leases?.size !== 1) throw new Error("Parent connection is not enrolled.");
+		const lease = [...leases][0]!;
+		lease.assertCurrent(connection);
+		const host = await this.#verify.get(lease)?.(cwd);
+		lease.assertCurrent(connection);
+		if (
+			!host?.context ||
+			host.ownerSessionId !== lease.host.ownerSessionId ||
+			host.ownerEndpointGeneration !== lease.host.ownerEndpointGeneration ||
+			host.ownerPid !== lease.host.ownerPid ||
+			host.ownerIncarnation !== lease.host.ownerIncarnation ||
+			host.ownerCwd !== lease.host.ownerCwd ||
+			host.ownerStateRoot !== lease.host.ownerStateRoot
+		)
+			throw new Error(
+				"Parent context is unavailable. Use persisted auth login without runtime API keys, credential selectors or client-backed tools.",
+			);
+		return { lease, host };
 	}
 
 	/** Admission must bind before publishing ownership or handing off a seed. Never rebind a lifecycle. */

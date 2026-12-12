@@ -233,7 +233,7 @@ A running session publishes an implementation-private credential record for Brok
 
 The record path, schema, credential transport, and handshake are not public client contracts. ACP, MCP, Coordinator, CLI, provider daemons, extensions, and integrations must use Router-issued attachments or Broker lifecycle services; they must not scan state roots, parse discovery files, retain endpoint credentials, or open raw per-session WebSockets. Broker and Router validate process identity, endpoint generation, incarnation, and file integrity before attachment, and fail closed on stale or uncertain state.
 
-### Parent-owned subsession connection groundwork
+### Parent-owned subsession admission and inherited context
 
 The internal subsession service requires one authenticated parent-to-Broker
 connection before its first spawn attempt and retains that connection through
@@ -251,12 +251,47 @@ bound to that lease becomes eligible for the existing orphan-grace reaper even
 while the old parent endpoint remains live. Neither a new grant nor a reconnect
 transfers an existing child; Broker restart also loses these live leases.
 
-This is an additive internal protocol boundary, not a public operation/schema
-or wire-version change. Parent spawn admission is still disabled. Inherited
-context transport/installation, actual seed-run cancellation, finite admission
-budgets, and production session/tool integration remain separate work. The
-revocation signal and guarded install hook are implemented, but are not evidence
-that a child seed or credential handoff has been enabled.
+Internal `subsession.spawn` accepts only a task, absolute cwd and idempotency key
+on that enrolled connection. The Broker checks the live connection lease first,
+then re-challenges the exact parent grant for the requested cwd and its current
+credential-free execution snapshot. Payload owner IDs or capabilities cannot
+select authority. Admission enters the existing durable spawn driver; it does
+not grant master authority or introduce another launcher.
+
+The parent launch path inherits only an explicit platform environment allowlist,
+not Broker provider keys, auth-broker tokens or arbitrary environment values.
+The child starts with an inherited-context-required barrier: controls other than
+close and local turns are denied until installation. A private, signed, single-use
+frame binds the child session, connection lease and parent grant epoch. The child
+also checks its pinned model, agent directory and credential-store fingerprint.
+No API keys or OAuth credentials are sent in this frame, launch request or public
+spawn receipt. Private frames are excluded from request observers and replay.
+
+Only independently discoverable persisted authentication is supported. Runtime
+keys, credential selectors/preferences, command-backed keys, injected auth and
+client-backed permission/tool authority fail closed with an actionable refusal.
+Child credential lookup is restricted to the inherited provider and persisted
+store; it cannot fall back to environment or runtime keys. The inherited tool
+allowlist is immutable at execution, including nested tool dispatch. Read-only,
+restricted or plan parents narrow children to `read`, `find` and `search`; changing
+child mode or tool discovery cannot lift that ceiling. Nested hosted enrollment
+is not enabled in this phase.
+
+Ownership becomes visible only after installation and a final live-lease check
+inside the durable publication barrier. The seed follows installation and another
+lease check. Unsupported host hello rejects without sending the context frame;
+failed or missing installation closes the exact launched substrate. The Broker
+exchange is bounded to two seconds, and a child whose Broker disappears before
+installation shuts down after its own ten-second installation deadline.
+
+This is additive internal wire only, not a public operation/schema or wire-version
+change. The native positive path depends on #8378 (`parent_capability_verify_v1`
+and `inherited_context_install_v1`); an older native host fails closed. Finite
+root admission budgets, exact run-scoped seed cancellation after handoff, concrete
+Router child capabilities and production session/tool integration remain separate
+work. The current tests distinguish real loopback transport and AgentSession tool
+guards from injected substrate/provider fixtures; they are not separate-host
+provider acceptance evidence.
 
 ### Internal broker launch isolation
 
