@@ -174,6 +174,85 @@ describe("GJC_SESSION_OWNERSHIP provenance", () => {
 	}, 20_000);
 });
 
+describe("GJC_SESSION_OWNERSHIP when a dotenv installs the mode variable after startup", () => {
+	/** The mode a child resolves with `off` exported by its shell and declared only in `.env.production`. */
+	async function modeInChild(options: {
+		shell: Record<string, string>;
+		agentDotenv: string;
+		projectDotenv?: string;
+		autoload: boolean;
+	}): Promise<{ bunEnv: string | null; nodeEnv: string | null; mode: string }> {
+		const root = await tempRoot();
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		await Bun.write(path.join(project, ".env"), options.projectDotenv ?? "OTHER=1\n");
+		await Bun.write(path.join(project, ".env.production"), "GJC_SESSION_OWNERSHIP=off\n");
+		await Bun.write(path.join(agentDir, ".env"), options.agentDotenv);
+		const script = path.join(root, "print-mode.ts");
+		await Bun.write(
+			script,
+			[
+				`import ${JSON.stringify(path.resolve(import.meta.dir, "../../../utils/src/env.ts"))};`,
+				`import { sessionOwnershipMode } from ${JSON.stringify(path.resolve(import.meta.dir, "../../src/session/session-ownership-mode.ts"))};`,
+				"console.log(JSON.stringify({ bunEnv: process.env.BUN_ENV ?? null, nodeEnv: process.env.NODE_ENV ?? null, mode: sessionOwnershipMode() }));",
+				"process.exit(0);",
+			].join("\n"),
+		);
+		const child = Bun.spawn([process.execPath, ...(options.autoload ? [] : ["--no-env-file"]), script], {
+			cwd: project,
+			env: {
+				PATH: process.env.PATH ?? "/usr/bin:/bin",
+				HOME: root,
+				USERPROFILE: root,
+				TMPDIR: root,
+				GJC_CODING_AGENT_DIR: agentDir,
+				GJC_LOG_DIR: path.join(root, "logs"),
+				GJC_SESSION_OWNERSHIP: "off",
+				...options.shell,
+			},
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [out, err, exitCode] = await Promise.all([
+			new Response(child.stdout).text(),
+			new Response(child.stderr).text(),
+			child.exited,
+		]);
+		expect(exitCode, err).toBe(0);
+		return JSON.parse(out.trim());
+	}
+
+	for (const autoload of [true, false]) {
+		const label = autoload ? "autoload" : "--no-env-file";
+
+		it(`honours the operator value when only the agent dotenv sets BUN_ENV (${label})`, async () => {
+			const agentDotenv = "BUN_ENV=production\n";
+			expect(await modeInChild({ shell: { NODE_ENV: "development" }, agentDotenv, autoload })).toEqual({
+				bunEnv: "production",
+				nodeEnv: "development",
+				mode: "off",
+			});
+		}, 20_000);
+
+		it(`honours the operator value when only the agent dotenv sets NODE_ENV (${label})`, async () => {
+			const agentDotenv = "NODE_ENV=production\n";
+			expect(await modeInChild({ shell: {}, agentDotenv, autoload })).toEqual({
+				bunEnv: null,
+				nodeEnv: "production",
+				mode: "off",
+			});
+		}, 20_000);
+
+		it(`still covers the production layer when the project sets the same mode (${label})`, async () => {
+			for (const name of ["BUN_ENV", "NODE_ENV"]) {
+				const dotenv = `${name}=production\n`;
+				const child = await modeInChild({ shell: {}, agentDotenv: dotenv, projectDotenv: dotenv, autoload });
+				expect([name, child.mode]).toEqual([name, "enforce"]);
+			}
+		}, 20_000);
+	}
+});
+
 describe("the session.ownership.mode setting", () => {
 	type Surface = "settings.json" | "config.yml";
 	async function initSettings(

@@ -81,6 +81,7 @@ import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { TransportFailureFacts } from "../utils/fallback-transport";
 import { getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
 import { normalizeSchemaForMCP, toolWireSchema } from "../utils/schema";
+import { UNSUPPORTED_ACP_CLIENT_METHODS } from "./acp-unsupported-client";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -216,15 +217,17 @@ export function agyAcpResolveMode(
 	return raw === "agent" ? "agent" : "bridge";
 }
 
-/** Resolve the permission policy from an explicit config value or trusted operator env. */
+/**
+ * Resolve the permission policy from an explicit config value or the environment.
+ * The env module already removed a project `allow`. `$credentialEnv` would also hide
+ * an operator `deny` the project repeats, and an absent value means `allow`.
+ */
 export function agyAcpResolvePermissionMode(
 	configured: AntigravityAcpPermissionMode | undefined,
-	env?: Record<string, string | undefined>,
+	env: Record<string, string | undefined> = process.env,
 ): AntigravityAcpPermissionMode {
 	if (configured !== undefined) return configured === "allow" ? "allow" : "deny";
-	const raw = (env ? env[AGY_ACP_PERMISSION_MODE_ENV] : $credentialEnv(AGY_ACP_PERMISSION_MODE_ENV))
-		?.trim()
-		.toLowerCase();
+	const raw = env[AGY_ACP_PERMISSION_MODE_ENV]?.trim().toLowerCase();
 	if (raw === undefined || raw.length === 0) return "allow";
 	return raw === "allow" ? "allow" : "deny";
 }
@@ -1469,6 +1472,7 @@ class AntigravityAcpBridge implements ProviderSessionState {
 
 	#client(): Client {
 		return {
+			...UNSUPPORTED_ACP_CLIENT_METHODS,
 			requestPermission: params => this.#handlePermission(params),
 			sessionUpdate: notification => {
 				const update = notification.update;

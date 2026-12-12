@@ -20864,6 +20864,29 @@ export class AgentSession {
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
 		options?: SendCustomMessageOptions,
 	): Promise<void> {
+		try {
+			await this.#dispatchCustomMessage(message, options);
+		} catch (error) {
+			// A caller registers a display chip (enqueueCustomMessageDisplay) before it dispatches. A dispatch
+			// that fails before the message is queued leaves that chip with nothing behind it.
+			this.#discardUnboundCustomDisplay(message.details);
+			throw error;
+		}
+	}
+
+	/** Drop the display entries carrying `details`' display tag that no queued message backs. */
+	#discardUnboundCustomDisplay(details: unknown): void {
+		const tag = readPendingDisplayTag(details);
+		if (tag === undefined) return;
+		const unbound = (entry: QueuedDisplayEntry) => entry.tag === tag && entry.message === undefined;
+		this.#steeringMessages = this.#steeringMessages.filter(entry => !unbound(entry));
+		this.#followUpMessages = this.#followUpMessages.filter(entry => !unbound(entry));
+	}
+
+	async #dispatchCustomMessage<T>(
+		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
+		options?: SendCustomMessageOptions,
+	): Promise<void> {
 		this.#assertRecoveryHydrationPromoted();
 		this.#assertExternalSessionIngress();
 		if (options?.preflightSignal?.aborted) throw promptPreflightCancelledError();
@@ -20990,6 +21013,7 @@ export class AgentSession {
 					createDisplayEntry: false,
 					trackExternalFollowUp: false,
 					sdkRunToken: this.#activeSdkRunToken,
+					sdkRunTokenInherited: true,
 					onPromoted: options?.onQueuedPromoted,
 				},
 				options?.preflightSignal,

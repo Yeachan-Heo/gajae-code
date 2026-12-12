@@ -36,7 +36,9 @@ function coordinatorDoctorPayload(): {
 		id: "workdir_roots",
 		status: config.allowedRoots.length > 0 ? "pass" : "fail",
 		detail:
-			config.allowedRoots.length > 0 ? config.allowedRoots.join(":") : "GJC_COORDINATOR_MCP_WORKDIR_ROOTS is empty",
+			config.allowedRoots.length > 0
+				? config.allowedRoots.join(":")
+				: "GJC_COORDINATOR_MCP_WORKDIR_ROOTS is empty; a value that the project .env also declares is ignored",
 	});
 	checks.push({
 		id: "session_mutations",
