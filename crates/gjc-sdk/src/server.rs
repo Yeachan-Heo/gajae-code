@@ -2222,6 +2222,7 @@ async fn handle_conn(ws: ConnectionWebSocket, state: Arc<ServerState>, cancel: C
 			capabilities::TOOL_ACTIVITY_V1.into(),
 			capabilities::AWAITING_INPUT_V1.into(),
 			capabilities::EPHEMERAL_TURN_V1.into(),
+			capabilities::PARENT_CAPABILITY_VERIFY_V1.into(),
 		],
 		connection_id:    Some(connection_id.clone()),
 	});
@@ -2815,6 +2816,7 @@ fn is_v3_frame(text: &str) -> bool {
 				| "reverse_response"
 				| "session_activate"
 				| "master_capability_verify"
+				| "parent_capability_verify"
 		)
 	)
 }
@@ -3739,6 +3741,14 @@ mod tests {
 		assert!(!is_v3_frame(r#"{"type":"user_message","id":"inbound-1"}"#));
 	}
 
+	#[test]
+	fn parent_capability_verify_is_a_v3_frame() {
+		assert!(is_v3_frame(r#"{"type":"parent_capability_verify","id":"verify-parent"}"#));
+		assert!(!is_v3_frame(r#"{"type":"parent_capability_verify_result"}"#));
+		assert!(!is_v3_frame(r#"{"type":null}"#));
+		assert!(!is_v3_frame("invalid json"));
+	}
+
 	#[tokio::test]
 	async fn hello_publishes_negotiated_capabilities() {
 		let handle = start(ServerConfig::new("s", "secret")).await.unwrap();
@@ -4648,6 +4658,7 @@ mod tests {
 			capabilities::TOOL_ACTIVITY_V1,
 			capabilities::AWAITING_INPUT_V1,
 			capabilities::EPHEMERAL_TURN_V1,
+			capabilities::PARENT_CAPABILITY_VERIFY_V1,
 		]);
 
 		match next_server_msg(&mut ws).await {

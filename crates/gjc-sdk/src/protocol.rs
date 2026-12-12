@@ -1273,6 +1273,9 @@ pub mod capabilities {
 	pub const AWAITING_INPUT_V1: &str = "awaiting_input_v1";
 	/// Ephemeral side-turn request, cancellation, and terminal result frames.
 	pub const EPHEMERAL_TURN_V1: &str = "ephemeral_turn_v1";
+	/// Transport support for private parent enrollment verification, not
+	/// authority.
+	pub const PARENT_CAPABILITY_VERIFY_V1: &str = "parent_capability_verify_v1";
 }
 
 #[cfg(test)]
