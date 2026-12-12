@@ -791,6 +791,24 @@ describe("InputController escape behavior", () => {
 		expect(ctx.showTreeSelector).toHaveBeenCalledTimes(1);
 	});
 
+	for (const processFlag of ["isBashRunning", "isEvalRunning"] as const) {
+		it(`returns queued input without interrupting a standalone command (${processFlag})`, () => {
+			const { ctx, editor, spies } = createContext();
+			Object.assign(ctx.session, { isCompacting: true, [processFlag]: true });
+			ctx.compactionQueuedMessages = [{ text: "queued", mode: "followUp" }];
+			new InputController(ctx).setupKeyHandlers();
+			editor.setText("draft");
+			editor.onEscape?.();
+
+			expect(spies.abortCompaction).toHaveBeenCalledTimes(1);
+			expect(spies.abort).not.toHaveBeenCalled();
+			expect(spies.abortBash).not.toHaveBeenCalled();
+			expect(spies.abortEval).not.toHaveBeenCalled();
+			expect(ctx.compactionQueuedMessages).toHaveLength(0);
+			expect(editor.getText()).toBe("queued\n\ndraft");
+		});
+	}
+
 	it("cancels compaction even when the composer contains a draft", () => {
 		const { ctx, editor, spies } = createContext();
 		(ctx.session as { isCompacting: boolean }).isCompacting = true;

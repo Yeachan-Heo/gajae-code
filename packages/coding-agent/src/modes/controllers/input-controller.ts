@@ -586,7 +586,14 @@ export class InputController {
 			options.maintenance &&
 			(this.ctx.session.isCompacting || this.ctx.autoCompactionLoader || this.ctx.autoCompactionEscapeHandler)
 		) {
-			this.restoreQueuedMessagesToEditor({ abort: true });
+			// Idle maintenance can overlap a standalone command. A full session
+			// interrupt would also terminate that command, which owns a separate Esc.
+			if (this.ctx.session.isBashRunning || this.ctx.session.isEvalRunning) {
+				this.restoreQueuedMessagesToEditor();
+				this.ctx.session.abortCompaction();
+			} else {
+				this.restoreQueuedMessagesToEditor({ abort: true });
+			}
 			return true;
 		}
 		if (options.maintenance && this.ctx.session.isGeneratingHandoff) {

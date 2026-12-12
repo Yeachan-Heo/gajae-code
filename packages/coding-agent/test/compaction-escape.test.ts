@@ -63,7 +63,7 @@ async function runScenario(
 		activeSubmission?: boolean;
 		newerDraft?: boolean;
 		hookVeto?: boolean;
-		unwindBatch?: boolean;
+		unwindBatch?: "beforeFlush" | "afterFlush";
 		handbackMode?: "steer" | "followUp";
 	} = {},
 ) {
@@ -271,7 +271,14 @@ async function runScenario(
 	const flushedBatches: InteractiveModeContext["compactionQueuedMessages"][] = [];
 	ctx.flushCompactionQueue = value => {
 		flushedBatches.push(ctx.compactionQueuedMessages);
-		return uiHelpers.flushCompactionQueue(value);
+		const flushing = uiHelpers.flushCompactionQueue(value);
+		if (options.unwindBatch === "afterFlush" && flushedBatches.length === 1) {
+			// Simulate an input extension completing after the empty end-event
+			// flush, but before the session clears its compaction flag.
+			expect(session.isCompacting).toBe(true);
+			ctx.compactionQueuedMessages.push({ text: "submitted during cancellation", mode: "followUp" });
+		}
+		return flushing;
 	};
 	const events = new EventController(ctx);
 	// Terminal UI callbacks originate outside the prompt admission async context.
@@ -360,7 +367,9 @@ async function runScenario(
 		if (options.unwindBatch) {
 			expect(session.isCompacting).toBe(true);
 			session.settings.set("compaction.enabled", false);
-			ctx.compactionQueuedMessages.push({ text: "submitted during cancellation", mode: "followUp" });
+			if (options.unwindBatch === "beforeFlush") {
+				ctx.compactionQueuedMessages.push({ text: "submitted during cancellation", mode: "followUp" });
+			}
 			const replacement = ctx.compactionQueuedMessages;
 			await prompt;
 			expect(flushedBatches).toContain(replacement);
@@ -538,9 +547,13 @@ test("a manual compaction hook veto delivers queued input", async () => {
 
 for (const manual of [false, true]) {
 	test(`a replacement UI batch drains after ${manual ? "manual" : "automatic"} cancellation`, async () => {
-		await runScenario("replacement-batch", { manual, queue: "followUp", unwindBatch: true });
+		await runScenario("replacement-batch", { manual, queue: "followUp", unwindBatch: "beforeFlush" });
 	}, 20000);
 }
+
+test("a late submission drains after an empty auto-compaction end flush", async () => {
+	await runScenario("late-batch", { queue: "followUp", unwindBatch: "afterFlush" });
+}, 20000);
 
 for (const handbackMode of ["steer", "followUp"] as const) {
 	test(`manual compaction does not replay an untracked ${handbackMode} handed back during initial abort`, async () => {

@@ -1282,7 +1282,8 @@ export class UiHelpers {
 	}
 
 	async flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void> {
-		if (this.ctx.compactionQueuedMessages.length === 0) return;
+		// An input extension can still append to this batch between the end
+		// event and maintenance actually clearing, even if it is empty now.
 		if (this.ctx.session.isCompacting || this.ctx.session.isBashRunning || this.ctx.session.isEvalRunning) {
 			if (this.#compactionFlushRetryBatch !== this.ctx.compactionQueuedMessages) {
 				const queuedBatch = this.ctx.compactionQueuedMessages;
