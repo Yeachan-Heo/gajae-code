@@ -2874,20 +2874,26 @@ describe("replacement cleanup receipt reconcile TOCTOU resilience", () => {
 		});
 	}
 
-	// Interleave the real rename before capture rechecks its open descriptor.
+	// Interleave the real rename around capture's descriptor recheck.
 	// Even a zero-byte exchange placeholder goes through both stats.
-	function duringCapture(file: string, change: () => void, beforeRead = false) {
+	function duringCapture(
+		file: string,
+		change: () => void,
+		timing: "beforeRead" | "beforeStat" | "afterStat" = "beforeStat",
+	) {
 		let admitted: number | undefined;
 		const original = fs.fstatSync;
 		const expected = fs.lstatSync(file, { bigint: true });
 		const spy = vi.spyOn(fs, "fstatSync").mockImplementation(((fd: number, options?: fs.StatOptions) => {
 			if (fd === admitted) {
 				spy.mockRestore();
+				const stable = timing === "afterStat" ? original(fd, options) : undefined;
 				change();
+				if (stable) return stable;
 			}
 			const observed = original(fd, options);
 			if (observed.dev === expected.dev && observed.ino === expected.ino) {
-				if (beforeRead) {
+				if (timing === "beforeRead") {
 					spy.mockRestore();
 					change();
 				} else admitted = fd;
@@ -2909,7 +2915,7 @@ describe("replacement cleanup receipt reconcile TOCTOU resilience", () => {
 			const store = new ManagedSessionDescendantStore(managedDirectoryRoot(root), root);
 			try {
 				const file = path.join(root, "session.jsonl");
-				fs.writeFileSync(file, "before\n");
+				fs.writeFileSync(file, "before\n", { mode: 0o600 });
 				const expected = store.captureBoundedAppendExpectation("session.jsonl")!;
 				const predecessor = snapshot(file);
 				const { receipt, receiptIdentity } = publishCanonicalReceipt(predecessor, "peer receipt\n");
@@ -2979,23 +2985,27 @@ describe("replacement cleanup receipt reconcile TOCTOU resilience", () => {
 			const store = new ManagedSessionDescendantStore(managedDirectoryRoot(root), root);
 			try {
 				const file = path.join(root, "other.jsonl");
-				fs.writeFileSync(file, "before\n");
+				fs.writeFileSync(file, "before\n", { mode: 0o600 });
 				const expected = store.captureBoundedAppendExpectation("other.jsonl")!;
 				const { pending, receipt } = pendingReceipt(change !== "unbound");
 				fs.utimesSync(pending, 1, 2);
 				const before = snapshot(pending);
 				const bytes = fs.readFileSync(pending);
-				duringCapture(pending, () => {
-					fs.renameSync(pending, receipt);
-					if (change === "copy" || change === "missing") fs.renameSync(receipt, path.join(root, "retained"));
-					if (change === "copy") fs.writeFileSync(receipt, bytes);
-					if (change === "wrong content") {
-						fs.writeFileSync(receipt, Buffer.alloc(bytes.length, 32));
-						fs.utimesSync(receipt, 1, 2);
-					}
-					if (change === "new pending") fs.writeFileSync(pending, "unrelated\n");
-					if (change === "changed target") fs.writeFileSync(file, "winner\n");
-				});
+				duringCapture(
+					pending,
+					() => {
+						fs.renameSync(pending, receipt);
+						if (change === "copy" || change === "missing") fs.renameSync(receipt, path.join(root, "retained"));
+						if (change === "copy") fs.writeFileSync(receipt, bytes);
+						if (change === "wrong content") {
+							fs.writeFileSync(receipt, Buffer.alloc(bytes.length, 32));
+							fs.utimesSync(receipt, 1, 2);
+						}
+						if (change === "new pending") fs.writeFileSync(pending, "unrelated\n");
+						if (change === "changed target") fs.writeFileSync(file, "winner\n");
+					},
+					change === "copy" ? "afterStat" : "beforeStat",
+				);
 				const append = () => store.appendExpectedSync("other.jsonl", Buffer.from("after\n"), expected);
 				if (change === "promotion") append();
 				else if (change === "changed target") expect(append).toThrow(ManagedAppendIdentityMismatchError);
@@ -3034,7 +3044,7 @@ describe("replacement cleanup receipt reconcile TOCTOU resilience", () => {
 					fs.renameSync(receipt, slot);
 					fs.truncateSync(slot);
 				},
-				true,
+				"beforeRead",
 			);
 			const trigger = () => replay("progress");
 			if (binding === "bound") trigger();
