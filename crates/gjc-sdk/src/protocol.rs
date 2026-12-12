@@ -1276,6 +1276,9 @@ pub mod capabilities {
 	/// Transport support for private parent enrollment verification, not
 	/// authority.
 	pub const PARENT_CAPABILITY_VERIFY_V1: &str = "parent_capability_verify_v1";
+	/// Private, credential-free inherited context installation on the owning
+	/// connection.
+	pub const INHERITED_CONTEXT_INSTALL_V1: &str = "inherited_context_install_v1";
 }
 
 #[cfg(test)]
