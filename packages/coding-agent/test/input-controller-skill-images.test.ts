@@ -343,7 +343,7 @@ describe("InputController skill command images", () => {
 		expect(stub.prompts).toHaveLength(0);
 	});
 
-	it("recalls a refused draft with its own images and restores a separate draft on Down", async () => {
+	it.each([false, true])("keeps the displaced draft after an accepted retry (newer input: %s)", async newer => {
 		const stub = createContext({ skillCommands, pendingImages: [IMAGE], realEditor: true, compacting: true });
 		const controller = new InputController(stub.ctx);
 		controller.setupEditorSubmitHandler();
@@ -364,7 +364,8 @@ describe("InputController skill command images", () => {
 		expect(stub.ctx.pendingImages).toEqual([IMAGE]);
 		controller.handleCtrlC();
 		expect(editor.getText()).toBe("");
-		stub.ctx.pendingImages = [OTHER_IMAGE];
+		const displaced = [OTHER_IMAGE];
+		stub.ctx.pendingImages = displaced;
 		editor.setText("different [image 1]");
 		editor.handleInput("\x1b[A");
 		expect(editor.getText()).toBe("inspect [image 1]");
@@ -382,10 +383,28 @@ describe("InputController skill command images", () => {
 		expect(history).not.toHaveBeenCalled();
 		Object.assign(stub.ctx.session, { isCompacting: false, isStreaming: true });
 		editor.handleInput("\r");
+		const latest = [IMAGE, OTHER_IMAGE];
+		if (newer) {
+			stub.ctx.pendingImages = latest;
+			editor.setText("newer [image 1] [image 2]");
+		}
 		await pendingSubmit;
 		expect(stub.prompts).toEqual([
 			{ text: "inspect [image 1]", options: expect.objectContaining({ images: [IMAGE] }) },
 		]);
+		editor.handleInput("\x1b[B");
+		if (newer) {
+			expect(editor.getText()).toBe("newer [image 1] [image 2]");
+			expect(stub.ctx.pendingImages).toBe(latest);
+			editor.handleInput("\x1b[A");
+		}
+		expect(editor.getText()).toBe("different [image 1]");
+		expect(stub.ctx.pendingImages).toBe(displaced);
+		if (newer) {
+			editor.handleInput("\x1b[B");
+			expect(editor.getText()).toBe("newer [image 1] [image 2]");
+			expect(stub.ctx.pendingImages).toBe(latest);
+		}
 	});
 
 	it("keeps a refused image prompt out of history when a newer draft owns the same image slot", async () => {

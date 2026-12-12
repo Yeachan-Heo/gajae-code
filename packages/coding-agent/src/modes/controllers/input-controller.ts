@@ -1173,6 +1173,7 @@ export class InputController {
 		}
 
 		const pendingImages = this.ctx.pendingImages;
+		const submittedBuffer = composer.editor.getText();
 		// The draft as submitted, before an input extension rewrites it. A refusal must hand this
 		// back rather than the rewrite, or resubmitting applies the extension a second time.
 		const draftText = text;
@@ -1367,7 +1368,10 @@ export class InputController {
 			this.maybeGenerateSessionTitle(text);
 			if (this.#canModifyComposer(composer)) {
 				this.ctx.editor.addToHistory(text);
-				this.ctx.editor.setText("");
+				// Enter already emptied the buffer. Input typed during the extension pass belongs to the next draft.
+				if (this.ctx.editor.getText() === submittedBuffer && this.ctx.pendingImages === pendingImages) {
+					this.ctx.editor.setText("");
+				}
 			}
 			const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
 			this.#clearPendingImagesIfOwnedBy(pendingImages, composer);

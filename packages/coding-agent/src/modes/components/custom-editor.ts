@@ -95,7 +95,11 @@ export class CustomEditor extends Editor {
 			text,
 			owner,
 			restore: restore(owner),
-			capture: () => restore(composer.pendingImages),
+			capture: text => {
+				const images = composer.pendingImages;
+				if (!text && images.length === 0) return undefined;
+				return { text, owner: images, restore: restore(images) };
+			},
 			clear: () => {
 				composer.pendingImages = [];
 			},

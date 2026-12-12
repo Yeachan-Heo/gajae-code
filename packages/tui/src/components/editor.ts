@@ -435,7 +435,14 @@ type HistoryCursorAnchor = "start" | "end";
 
 interface HistoryDraft {
 	text: string;
+	owner: object;
 	restore: () => void;
+}
+
+interface HistoryDraftSlot extends HistoryDraft {
+	capture: (text: string) => HistoryDraft | undefined;
+	clear: () => void;
+	displaced?: boolean;
 }
 
 /** Test-only performance counters for advisory baseline tests. */
@@ -518,7 +525,7 @@ export class Editor implements Component, Focusable {
 	// Prompt history for up/down navigation
 	#history: string[] = [];
 	// One temporary entry ahead of ordinary history, never serialized or merged by text.
-	#historyDraft?: HistoryDraft & { owner: object; capture: () => () => void; clear: () => void };
+	#historyDraft?: HistoryDraftSlot;
 	#currentDraft?: HistoryDraft;
 	#historyIndex: number = -1; // -1 = not browsing, 0 = most recent, 1 = older, etc.
 	#historyStorage?: HistoryStorage;
@@ -713,7 +720,7 @@ export class Editor implements Component, Focusable {
 		return this.#historyStorageLoad;
 	}
 
-	setHistoryDraft(draft: HistoryDraft & { owner: object; capture: () => () => void; clear: () => void }): void {
+	setHistoryDraft(draft: HistoryDraftSlot): void {
 		// Editing exits history but retains the attachment owner. Refresh the recalled
 		// entry on refusal and keep the draft displaced by Up one Down away.
 		if (this.#currentDraft && this.#historyDraft?.owner === draft.owner) {
@@ -728,7 +735,11 @@ export class Editor implements Component, Focusable {
 
 	consumeHistoryDraft(owner: object): void {
 		if (this.#historyDraft?.owner !== owner) return;
-		this.#historyDraft = undefined;
+		// Enter resets browsing before acceptance. Keep a different draft reachable by Down,
+		// or by Up if the user has already started another message.
+		const current = this.#currentDraft;
+		this.#historyDraft =
+			current && current.owner !== owner ? { ...this.#historyDraft, ...current, displaced: true } : undefined;
 		this.#currentDraft = undefined;
 		this.#historyIndex = -1;
 	}
@@ -740,10 +751,7 @@ export class Editor implements Component, Focusable {
 	addToHistory(text: string): void {
 		const trimmed = text.trim();
 		if (!trimmed) return;
-		if (this.#historyDraft) {
-			this.#currentDraft = undefined;
-			this.#historyIndex = -1;
-		}
+		if (this.#historyDraft) this.#historyIndex = -1;
 		// Don't add consecutive duplicates
 		if (this.#history.length > 0 && this.#history[0] === trimmed) return;
 		this.#history.unshift(trimmed);
@@ -799,7 +807,7 @@ export class Editor implements Component, Focusable {
 		}
 		if (newIndex < -1 || newIndex >= this.#history.length + offset) return;
 		if (draft && this.#historyIndex === -1) {
-			this.#currentDraft = { text: this.getText(), restore: draft.capture() };
+			this.#currentDraft = draft.capture(this.getText());
 		}
 		this.#historyIndex = newIndex;
 		const entry = newIndex === -1 ? this.#currentDraft : newIndex === 0 ? draft : undefined;
@@ -1618,6 +1626,16 @@ export class Editor implements Component, Focusable {
 			// Down - history navigation or cursor movement
 			if (this.#historyIndex > -1 && this.#isOnLastVisualLine()) {
 				this.#navigateHistory(1); // Navigate to newer history entry or clear
+			} else if (
+				this.#historyIndex === -1 &&
+				this.#historyDraft?.displaced &&
+				this.#isEditorEmpty() &&
+				!this.#historyDraft.capture("")
+			) {
+				const draft = this.#historyDraft;
+				this.#historyDraft = undefined;
+				draft.restore();
+				this.#setTextInternal(draft.text, "end");
 			} else if (this.#isOnLastVisualLine()) {
 				// Already at bottom - jump to end of line
 				this.#moveToLineEnd();
