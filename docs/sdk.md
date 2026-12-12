@@ -336,11 +336,28 @@ from history to live events:
 A `gap` in the response (`sequence_gap` or `generation_reset`) means the replay is
 incomplete. Repeat from step 2 and re-run the queries listed in `gap.resyncQueries`.
 
-A token is single-use, bound to its connection, and valid until `expiresAt`. Q30 takes no
-cursor; given an unused token as `input.checkpointToken`, it returns a new token for the
-current connection at the original position. Issue a fresh checkpoint on reconnect.
+A token is single-use, bound to its connection, and valid until `expiresAt`.
+
+To reconnect, attach with the same capabilities and buffer live events as in step 1. Then
+replay from a position you saved:
+
+- **The last event you handled:** send `event_replay` with its `generation` and `seq` as
+  `sinceGeneration` and `sinceSeq`. This needs no token.
+- **An unused token:** send Q30 on the new connection with the token as
+  `input.checkpointToken`. It returns a new token and the original `checkpoint`; replay
+  from that position.
+
+Merge as in step 4, dropping an event only when you have already handled the same
+`generation` and `seq`. A `gap` means the same as above. Live-only events sent while you
+were disconnected cannot be replayed.
+
+If you have neither, or the host rejects the token, start again from step 1. Q30 without
+input marks the current position, so replaying from it skips the events you missed: read
+the transcript again and re-run the queries whose state you keep.
+
 `gjc sdk session tail` uses this attach, checkpoint, replay, and merge order, and reports
-a gap as `retention_gap`.
+a gap as `retention_gap`. With `--after-transcript-id`, its `--cursor` option resumes from
+a saved token, but a resumed tail does not report events the host no longer retains.
 
 ### Session-local control lifetime
 
@@ -2085,7 +2102,7 @@ The trust model is intentionally strict:
 
 #### Routing in private-chat topics
 
-The paired private chat prefers one Telegram topic per session (Threaded Mode),
+The paired private chat prefers one Telegram topic per eligible session (Threaded Mode),
 however the session was started. The daemon tags messages by session, stores compact
 callback aliases for inline buttons, and routes replies back to the exact session/action.
 When the bot owner enables Threaded Mode in @BotFather, the daemon creates topics once its

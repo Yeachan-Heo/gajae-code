@@ -19,8 +19,10 @@ and a managed Telegram provider supervisor:
 - the Telegram supervisor owns `getUpdates`, rate limits, retries, topics,
   messages, callbacks, and delivery receipts;
 - replies and inline button taps route through the Router attachment to the
-  exact session/action. Every session gets its own Telegram topic when the bot
-  supports topics, however the session was started.
+  exact session/action. Every eligible session gets its own Telegram topic when
+  the bot supports topics, however the session was started. A child session that
+  GJC spawns under `notifications.sessionScope=primary` is not eligible unless it
+  is [explicitly opted in](#5-global-configuration-adapters-and-precedence).
 
 The setup command stores global notification settings in your GJC agent config
 and later sessions auto-connect when notifications are enabled.
@@ -83,7 +85,7 @@ DM. This is intentional for safe local discovery: group chats must not receive
 session names, action ids, or pending status by accident.
 
 
-Telegram private-chat topics: the managed daemon delivers each session through
+Telegram private-chat topics: the managed daemon delivers each eligible session through
 Telegram forum topics (`createForumTopic` + `message_thread_id`). Telegram now
 supports forum topics in **private chats** when the bot owner enables **Threaded
 Mode** for the bot in @BotFather. GJC cannot enable Threaded Mode through the Bot
@@ -267,7 +269,7 @@ retain-configuration choice.
 
 ## 7. Use the Telegram chat
 
-The managed daemon prefers one Telegram forum topic per session in the paired
+The managed daemon prefers one Telegram forum topic per eligible session in the paired
 private chat. When Threaded Mode is available for the bot (verified
 during setup via `getMe.has_topics_enabled`), the daemon calls
 `createForumTopic`/`editForumTopic` and sends messages with `message_thread_id`
