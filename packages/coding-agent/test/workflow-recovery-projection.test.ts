@@ -222,11 +222,18 @@ describe("workflow recovery projection (#4560)", () => {
 			);
 			const projection = await projectLatestRalplanRun({ cwd: tempDir.path(), sessionId: SESSION_ID });
 			expect(projection?.nextAction.actionClass).toBe(expected);
+			if (expected === "run-plan-review") {
+				expect(projection?.nextAction.detail).toBe(
+					"Recover the existing Critic receipt before any fresh lane spawn: read this run's index.jsonl and latest Critic artifact; verify its path and SHA-256 against the index. Replay gjc ralplan --write with the same run, session, stage and stage_n, unchanged artifact, and --lane-verdict matching its explicit Verdict section. Reload durable state before routing. If provenance or verdict cannot be verified, stop and report a recovery blocker; do not start a fresh review.",
+				);
+			}
 		}
 	});
 
-	it("recovers an unindexed Critic before fresh review and blocks unverifiable orphans", async () => {
-		const runId = "orphan-critic";
+	it.each([
+		"orphan-critic",
+		"orphan ' {{verdict}} & critic",
+	])("recovers unindexed Critic %s and blocks unverifiable orphans", async runId => {
 		const runDir = ralplanRunDir(tempDir.path(), runId);
 		await Bun.write(path.join(runDir, "stage-01-planner.md"), FINAL_PLAN);
 		await Bun.write(
@@ -257,10 +264,16 @@ describe("workflow recovery projection (#4560)", () => {
 		expect(projection?.nextAction.detail).toContain("--lane-verdict OKAY");
 		expect(projection?.nextAction.detail).toContain(artifactPath);
 		expect(projection?.nextAction.detail).toContain(crypto.createHash("sha256").update(content).digest("hex"));
+		const quote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
+		expect(projection?.nextAction.detail).toBe(
+			`Recover the unindexed Critic receipt before any fresh lane spawn. Verify ${artifactPath} still has sha256:${crypto.createHash("sha256").update(content).digest("hex")}; replay unchanged bytes with gjc ralplan --write --run-id ${quote(runId)} --session-id ${quote(SESSION_ID)} --stage critic --stage_n 2 --artifact ${quote(artifactPath)} --lane-verdict OKAY --json. Require the returned lane_verdict and reload durable state before routing. If verification or replay fails, stop and report a recovery blocker; do not start a fresh review.`,
+		);
 		await Bun.write(artifactPath, "## Verdict\n**OKAY**\n## Verdict\n**REJECT**\n");
 		const blocked = await projectLatestRalplanRun({ cwd: tempDir.path(), sessionId: SESSION_ID });
 		expect(blocked?.nextAction.actionClass).toBe("awaiting-approval");
-		expect(blocked?.nextAction.detail).toContain("recovery blocker");
+		expect(blocked?.nextAction.detail).toBe(
+			"Critic artifact recovery blocker: interrupted artifacts are ambiguous or unverifiable. Stop and report; do not start a fresh review.",
+		);
 	});
 
 	it("rejects a ralplan run reached through a symlinked ancestor directory", async () => {

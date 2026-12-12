@@ -454,6 +454,7 @@ import planModeReferencePrompt from "../prompts/system/plan-mode-reference.md" w
 import planModeToolDecisionReminderPrompt from "../prompts/system/plan-mode-tool-decision-reminder.md" with {
 	type: "text",
 };
+import reviewRecoveryOverflowPrompt from "../prompts/system/ralplan-review-recovery-overflow.md" with { type: "text" };
 import ttsrInterruptTemplate from "../prompts/system/ttsr-interrupt.md" with { type: "text" };
 import ttsrToolBlockedReminderTemplate from "../prompts/system/ttsr-tool-blocked-reminder.md" with { type: "text" };
 import ttsrToolReminderTemplate from "../prompts/system/ttsr-tool-reminder.md" with { type: "text" };
@@ -787,7 +788,7 @@ function renderWorkflowRecoveryContext(recovery: WorkflowRecoveryProjection): st
 		const detail =
 			recovery.nextAction.detail.length <= 2400
 				? sanitizeCompactionStateText(recovery.nextAction.detail, 2400)
-				: "Recovery blocker: procedure exceeds the safe projection limit. Stop and report; do not start a fresh review.";
+				: prompt.render(reviewRecoveryOverflowPrompt).trim();
 		lines.push(`Recovery procedure: ${detail}`);
 	}
 	if (recovery.provenance.sha256) lines.push(`Contract digest: ${recovery.provenance.sha256}`);

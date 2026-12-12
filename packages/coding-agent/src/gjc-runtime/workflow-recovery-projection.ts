@@ -18,6 +18,10 @@ import * as crypto from "node:crypto";
 import { constants as nodeFsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { prompt } from "@gajae-code/utils";
+import indexedReviewRecoveryPrompt from "../prompts/system/ralplan-indexed-review-recovery.md" with { type: "text" };
+import orphanReviewRecoveryPrompt from "../prompts/system/ralplan-orphan-review-recovery.md" with { type: "text" };
+import reviewRecoveryBlockerPrompt from "../prompts/system/ralplan-review-recovery-blocker.md" with { type: "text" };
 import { modeStatePath, sessionPlansDir } from "./session-layout";
 import { getUltragoalPaths, readUltragoalLedger, readUltragoalPlan } from "./ultragoal-runtime";
 
@@ -287,8 +291,7 @@ async function orphanCriticRecovery(
 ): Promise<WorkflowRecoveryProjection["nextAction"] | undefined> {
 	const blocker: WorkflowRecoveryProjection["nextAction"] = {
 		actionClass: "awaiting-approval",
-		detail:
-			"Critic artifact recovery blocker: interrupted artifacts are ambiguous or unverifiable. Stop and report; do not start a fresh review.",
+		detail: prompt.render(reviewRecoveryBlockerPrompt).trim(),
 	};
 	let names: string[];
 	try {
@@ -324,7 +327,17 @@ async function orphanCriticRecovery(
 	const stageN = Number(candidates[0].split("-")[1]);
 	return {
 		actionClass: "run-plan-review",
-		detail: `Recover the unindexed Critic receipt before any fresh lane spawn. Verify ${artifactPath} still has ${artifact.sha256}; replay unchanged bytes with gjc ralplan --write --run-id ${quote(input.runId)} --session-id ${quote(input.sessionId)} --stage critic --stage_n ${stageN} --artifact ${quote(artifactPath)} --lane-verdict ${verdict} --json. Require the returned lane_verdict and reload durable state before routing. If verification or replay fails, stop and report a recovery blocker; do not start a fresh review.`,
+		detail: prompt
+			.render(orphanReviewRecoveryPrompt, {
+				artifactPath,
+				sha256: artifact.sha256,
+				runId: quote(input.runId),
+				sessionId: quote(input.sessionId),
+				stageN,
+				artifactArgument: quote(artifactPath),
+				verdict,
+			})
+			.trim(),
 	};
 }
 
@@ -413,8 +426,7 @@ async function projectRalplanRunInternal(
 			!currentVerdict || !["OKAY", "ITERATE", "REJECT"].includes(input.lastReviewVerdict ?? "")
 				? {
 						actionClass: "run-plan-review",
-						detail:
-							"Recover the existing Critic receipt before any fresh lane spawn: read this run's index.jsonl and latest Critic artifact; verify its path and SHA-256 against the index. Replay gjc ralplan --write with the same run, session, stage and stage_n, unchanged artifact, and --lane-verdict matching its explicit Verdict section. Reload durable state before routing. If provenance or verdict cannot be verified, stop and report a recovery blocker; do not start a fresh review.",
+						detail: prompt.render(indexedReviewRecoveryPrompt).trim(),
 					}
 				: input.lastReviewVerdict === "OKAY"
 					? { actionClass: "reconcile-intent" }
