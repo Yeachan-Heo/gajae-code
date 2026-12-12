@@ -9822,7 +9822,10 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		return !markerWasDeleted; // Return true if rows remain, false if marker was deleted
 	}
 
-	/** Record a pending revocation for a broker credential that failed to disable. */
+	/**
+	 * Record unresolved cleanup, not authority to disable this ID. The protocol supplies no
+	 * store incarnation or original-row provenance; ID reuse makes automatic replay unsafe.
+	 */
 	writePendingRevocation(brokerAuthority: string, provider: string, brokerCredentialId: number): void {
 		const now = Math.floor(Date.now() / 1000);
 		this.#db
@@ -9832,7 +9835,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			.run(brokerAuthority, provider, brokerCredentialId, now);
 	}
 
-	/** Remove a pending revocation after successful disable. */
+	/** Remove only after independently verified original-target cleanup, never an ID-only response. */
 	deletePendingRevocation(brokerAuthority: string, provider: string, brokerCredentialId: number): void {
 		this.#db
 			.query(
@@ -9854,21 +9857,17 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		}));
 	}
 
-	/** Record a fallback intent for broker-to-local recovery. */
-	writeFallbackIntent(
-		brokerAuthority: string,
-		provider: string,
-		mode: "upsert" | "replace",
-		credentials: AuthCredential[],
-	): string {
+	/** Record exclusive, metadata-only intent custody; recovery cannot reconstruct credentials. */
+	writeFallbackIntent(brokerAuthority: string, provider: string, mode: "upsert" | "replace"): string {
 		const now = Math.floor(Date.now() / 1000);
 		const owner = crypto.randomUUID();
-		const credentialsJson = JSON.stringify(credentials);
+		// Keep the existing NOT NULL column inert. Never read or rewrite legacy payloads:
+		// they remain unresolved, and rewriting would not erase historical DB/WAL copies.
 		this.#db
 			.query(
 				"INSERT INTO auth_broker_fallback_intents (broker_authority, provider, mode, credentials_json, created_at, owner) VALUES (?, ?, ?, ?, ?, ?)",
 			)
-			.run(brokerAuthority, provider, mode, credentialsJson, now, owner);
+			.run(brokerAuthority, provider, mode, "[]", now, owner);
 		return owner;
 	}
 
@@ -9880,18 +9879,15 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	/** List all fallback intents for a broker authority. */
-	listFallbackIntents(
-		brokerAuthority: string,
-	): Array<{ provider: string; mode: "upsert" | "replace"; credentials: AuthCredential[] }> {
+	listFallbackIntents(brokerAuthority: string): Array<{ provider: string; mode: "upsert" | "replace" }> {
 		const rows = this.#db
-			.query<{ provider: string; mode: string; credentials_json: string }, [string]>(
-				"SELECT provider, mode, credentials_json FROM auth_broker_fallback_intents WHERE broker_authority = ?",
+			.query<{ provider: string; mode: string }, [string]>(
+				"SELECT provider, mode FROM auth_broker_fallback_intents WHERE broker_authority = ?",
 			)
 			.all(brokerAuthority);
 		return rows.map(row => ({
 			provider: row.provider,
 			mode: row.mode as "upsert" | "replace",
-			credentials: JSON.parse(row.credentials_json) as AuthCredential[],
 		}));
 	}
 

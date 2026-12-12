@@ -122,7 +122,7 @@ describe("PR 7930 public routing regressions", () => {
 				"snapshot unauthorized",
 			);
 			expect(brokerStorage.listCredentialInventory("openai")).toHaveLength(1);
-			expect(local.listFallbackIntents(AUTHORITY)[0]?.credentials).toEqual([credential]);
+			expect(local.listFallbackIntents(AUTHORITY)).toEqual([{ provider: "openai", mode: "upsert" }]);
 		} finally {
 			refresh.mockRestore();
 		}
@@ -137,7 +137,7 @@ describe("PR 7930 public routing regressions", () => {
 			await expect(hybrid().replaceAuthCredentialsRemote("openai", [credential])).rejects.toThrow(
 				"upload unauthorized",
 			);
-			expect(local.listFallbackIntents(AUTHORITY)[0]?.credentials).toEqual([credential]);
+			expect(local.listFallbackIntents(AUTHORITY)).toEqual([{ provider: "openai", mode: "replace" }]);
 		} finally {
 			upload.mockRestore();
 		}
@@ -162,7 +162,7 @@ describe("PR 7930 public routing regressions", () => {
 			await expect(store.upsertAuthCredentialRemote("openai", credential)).rejects.toThrow("401");
 			expect(requests).toBe(2);
 			expect(brokerStorage.listCredentialInventory("openai")).toHaveLength(1);
-			expect(local.listFallbackIntents(AUTHORITY)[0]?.credentials).toEqual([credential]);
+			expect(local.listFallbackIntents(AUTHORITY)).toEqual([{ provider: "openai", mode: "upsert" }]);
 		} finally {
 			retryRemote.close();
 		}
@@ -193,15 +193,16 @@ describe("PR 7930 public routing regressions", () => {
 	});
 
 	test("R10 F3 v7 ownerless intents survive schema upgrade and cannot be claimed", async () => {
-		local.writeFallbackIntent(AUTHORITY, PROVIDER, "upsert", [credential]);
+		local.writeFallbackIntent(AUTHORITY, PROVIDER, "upsert");
 		local.close();
 		const db = new Database(path.join(dir, "agent.db"));
+		db.query("UPDATE auth_broker_fallback_intents SET credentials_json = ?").run(JSON.stringify([credential]));
 		db.exec("ALTER TABLE auth_broker_fallback_intents DROP COLUMN owner; UPDATE auth_schema_version SET version = 7");
 		db.close();
 		local = await SqliteAuthCredentialStore.open(path.join(dir, "agent.db"));
 		local.deleteFallbackIntent(AUTHORITY, PROVIDER, "new-owner");
-		expect(local.listFallbackIntents(AUTHORITY)[0]?.credentials).toEqual([credential]);
-		expect(() => local.writeFallbackIntent(AUTHORITY, PROVIDER, "upsert", [credential])).toThrow();
+		expect(local.listFallbackIntents(AUTHORITY)).toEqual([{ provider: PROVIDER, mode: "upsert" }]);
+		expect(() => local.writeFallbackIntent(AUTHORITY, PROVIDER, "upsert")).toThrow();
 		await expect(hybrid().waitForReady?.()).rejects.toThrow("re-sync");
 	});
 
@@ -229,7 +230,7 @@ describe("PR 7930 public routing regressions", () => {
 			expect(String(await first)).toContain("Lost response");
 			staleRead.mockRestore();
 			expect(upload).toHaveBeenCalledTimes(1);
-			expect(peerLocal.listFallbackIntents(AUTHORITY)[0]?.credentials).toEqual([credential]);
+			expect(peerLocal.listFallbackIntents(AUTHORITY)).toEqual([{ provider: "openai", mode: "upsert" }]);
 			await expect(peer.waitForReady?.()).rejects.toThrow("re-sync");
 		} finally {
 			loseResponse.resolve();
@@ -242,11 +243,11 @@ describe("PR 7930 public routing regressions", () => {
 	test("R10 F3 completion is owner-scoped across connections and successive operations", async () => {
 		const peer = await SqliteAuthCredentialStore.open(path.join(dir, "agent.db"));
 		try {
-			const first = local.writeFallbackIntent(AUTHORITY, PROVIDER, "upsert", [credential]);
+			const first = local.writeFallbackIntent(AUTHORITY, PROVIDER, "upsert");
 			peer.deleteFallbackIntent(AUTHORITY, PROVIDER, "not-the-owner");
 			expect(local.listFallbackIntents(AUTHORITY)).toHaveLength(1);
 			local.deleteFallbackIntent(AUTHORITY, PROVIDER, first);
-			const second = peer.writeFallbackIntent(AUTHORITY, PROVIDER, "upsert", [credential]);
+			const second = peer.writeFallbackIntent(AUTHORITY, PROVIDER, "upsert");
 			local.deleteFallbackIntent(AUTHORITY, PROVIDER, first);
 			expect(peer.listFallbackIntents(AUTHORITY)).toHaveLength(1);
 			peer.deleteFallbackIntent(AUTHORITY, PROVIDER, second);
@@ -270,7 +271,7 @@ describe("PR 7930 public routing regressions", () => {
 			await expect(restarted.upsertAuthCredentialRemote("openai", credential)).rejects.toThrow("re-sync");
 			await expect(restarted.deleteAuthCredentialsRemote("openai", "logout")).rejects.toThrow("re-sync");
 			expect(upload).toHaveBeenCalledTimes(1);
-			expect(local.listFallbackIntents(AUTHORITY)[0]?.credentials).toEqual([credential]);
+			expect(local.listFallbackIntents(AUTHORITY)).toEqual([{ provider: "openai", mode: "upsert" }]);
 			expect(brokerStorage.listCredentialInventory("openai")).toHaveLength(1);
 		} finally {
 			upload.mockRestore();
@@ -278,7 +279,7 @@ describe("PR 7930 public routing regressions", () => {
 	});
 
 	test("R9 F1 recovery uses a fresh configuration only after broker-side cleanup", async () => {
-		local.writeFallbackIntent(AUTHORITY, "openai", "upsert", [credential]);
+		local.writeFallbackIntent(AUTHORITY, "openai", "upsert");
 		await expect(hybrid().waitForReady?.()).rejects.toThrow("fresh configuration directory");
 		// The user revokes uncertain credentials on the broker and relogs in using a fresh directory.
 		await brokerStorage.set("openai", credential);
@@ -288,7 +289,7 @@ describe("PR 7930 public routing regressions", () => {
 			const fresh = new HybridAuthCredentialStore({ broker: remote, local: freshLocal, brokerAuthority: AUTHORITY });
 			await fresh.upsertAuthCredentialRemote("openai", credential);
 			expect(fresh.listAuthCredentials("openai")[0]?.credential).toEqual(credential);
-			expect(local.listFallbackIntents(AUTHORITY)[0]?.credentials).toEqual([credential]);
+			expect(local.listFallbackIntents(AUTHORITY)).toEqual([{ provider: "openai", mode: "upsert" }]);
 			expect(freshLocal.listFallbackIntents(AUTHORITY)).toEqual([]);
 		} finally {
 			freshLocal.close();
@@ -297,9 +298,9 @@ describe("PR 7930 public routing regressions", () => {
 
 	test("R9 F2 unrelated existing broker row cannot complete a pending login", async () => {
 		await remote.upsertAuthCredentialRemote("openai", { type: "api_key", key: "unrelated" });
-		local.writeFallbackIntent(AUTHORITY, "openai", "upsert", [credential]);
+		local.writeFallbackIntent(AUTHORITY, "openai", "upsert");
 		await expect(hybrid().waitForReady?.()).rejects.toThrow("openai");
-		expect(local.listFallbackIntents(AUTHORITY)[0]?.credentials).toEqual([credential]);
+		expect(local.listFallbackIntents(AUTHORITY)).toEqual([{ provider: "openai", mode: "upsert" }]);
 		expect(remote.listAuthCredentials("openai")[0]?.credential).toEqual({ type: "api_key", key: "unrelated" });
 	});
 
@@ -340,7 +341,7 @@ describe("PR 7930 public routing regressions", () => {
 			await expect(store.insertAuthCredentialRemoteIfProviderEmpty("openai", credential)).rejects.toThrow(
 				"without credential IDs",
 			);
-			expect(local.listFallbackIntents(AUTHORITY)[0]?.credentials).toEqual([credential]);
+			expect(local.listFallbackIntents(AUTHORITY)).toEqual([{ provider: "openai", mode: "upsert" }]);
 			await expect(store.waitForReady?.()).rejects.toThrow("re-sync");
 			expect(local.listBrokerLocalProviders(AUTHORITY)).toEqual([]);
 		} finally {
@@ -348,7 +349,7 @@ describe("PR 7930 public routing regressions", () => {
 		}
 	});
 
-	test("R9 F4 hard logout retains the final row and routing until revocation succeeds", async () => {
+	test("R9 F4 hard logout retains the final row and routing when original-row cleanup is unverifiable", async () => {
 		local.markBrokerLocalProvider(AUTHORITY, PROVIDER);
 		local.upsertAuthCredentialForProvider(`${AUTHORITY}:${PROVIDER}`, credential);
 		local.writePendingRevocation(AUTHORITY, PROVIDER, 999);
@@ -366,9 +367,9 @@ describe("PR 7930 public routing regressions", () => {
 			disable.mockRestore();
 		}
 		await store.retryPendingRevocations();
-		expect(local.listPendingRevocations(AUTHORITY)).toEqual([]);
-		expect(store.removeAuthCredentialsHard(PROVIDER, targets).kind).toBe("removed");
-		expect(local.listBrokerLocalProviders(AUTHORITY)).toEqual([]);
+		expect(local.listPendingRevocations(AUTHORITY)).toEqual([{ provider: PROVIDER, brokerCredentialId: 999 }]);
+		expect(() => store.removeAuthCredentialsHard(PROVIDER, targets)).toThrow("administrator reconciliation");
+		expect(local.listBrokerLocalProviders(AUTHORITY)).toEqual([PROVIDER]);
 	});
 
 	test("R9 F3 occupied but unserved broker provider does not import or fall back", async () => {
@@ -443,7 +444,7 @@ describe("PR 7930 public routing regressions", () => {
 		expect(local.listBrokerLocalProviders(AUTHORITY)).toEqual([]);
 	});
 
-	test("CR4 HTTP 500 with 404 in status text retains revocation and blocks logout; typed 404 clears it", async () => {
+	test("CR4 neither HTTP 500 nor unbound 404 permits ID-only revocation or clears the logout guard", async () => {
 		let status = 500;
 		const client = new AuthBrokerClient({
 			url: server.url,
@@ -473,7 +474,10 @@ describe("PR 7930 public routing regressions", () => {
 			expect(local.listAuthCredentials(`${AUTHORITY}:${PROVIDER}`)).toHaveLength(1);
 			status = 404;
 			await store.retryPendingRevocations();
-			expect(local.listPendingRevocations(AUTHORITY)).toEqual([]);
+			expect(local.listPendingRevocations(AUTHORITY)).toEqual([{ provider: PROVIDER, brokerCredentialId: 123 }]);
+			await expect(store.deleteAuthCredentialsRemote(PROVIDER, "logout")).rejects.toThrow(
+				"administrator reconciliation",
+			);
 		} finally {
 			failingRemote.close();
 		}

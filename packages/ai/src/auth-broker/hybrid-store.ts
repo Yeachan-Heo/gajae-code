@@ -29,7 +29,6 @@ import type {
 	StoredAuthCredential,
 } from "../auth-storage";
 import type { Provider } from "../types";
-import { AuthBrokerError } from "./client";
 import type { RemoteAuthCredentialStore } from "./remote-store";
 import { AuthBrokerMutationRejectedError, AuthBrokerUnservedProviderError } from "./remote-store";
 
@@ -94,9 +93,9 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		this.#localProviders = new Set(this.#local.listBrokerLocalProviders(this.#brokerAuthority));
 	}
 
-	#writeIntent(provider: string, mode: "upsert" | "replace", credentials: AuthCredential[]): void {
+	#writeIntent(provider: string, mode: "upsert" | "replace"): void {
 		if (!this.#brokerAuthority) return;
-		const owner = this.#local.writeFallbackIntent(this.#brokerAuthority, provider, mode, credentials);
+		const owner = this.#local.writeFallbackIntent(this.#brokerAuthority, provider, mode);
 		this.#intentOwners.set(provider, owner);
 	}
 
@@ -130,29 +129,11 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		this.#local.close();
 	}
 
-	/** Retry all pending revocations for this broker. Must be called after construction. */
+	/** Report unresolved revocations; the current protocol cannot safely retry them by ID. */
 	async retryPendingRevocations(): Promise<void> {
 		if (!this.#brokerAuthority) return;
 		const pending = this.#local.listPendingRevocations(this.#brokerAuthority);
-		for (const { provider, brokerCredentialId } of pending) {
-			try {
-				await this.#broker.disableCredentialsById([brokerCredentialId], "auth-broker-no-serve");
-				this.#local.deletePendingRevocation(this.#brokerAuthority, provider, brokerCredentialId);
-			} catch (error) {
-				// P2-2: Treat broker 404 (confirmed absent) as completed (idempotent),
-				// while retrying transport/5xx failures.
-				if (error instanceof AuthBrokerError && error.status === 404) {
-					// Credential already disabled on broker side; delete pending record
-					this.#local.deletePendingRevocation(this.#brokerAuthority, provider, brokerCredentialId);
-				} else {
-					logger.warn("Failed to retry pending revocation for broker credential; will retry later", {
-						provider,
-						brokerCredentialId,
-						error: String(error),
-					});
-				}
-			}
-		}
+		if (pending.length > 0) this.#reportUnresolvedRevocations(pending.length);
 	}
 
 	/** A snapshot cannot prove an interrupted upload did not create hidden broker rows. */
@@ -294,9 +275,9 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		);
 		if (local !== undefined) return local;
 		// P3: Write recovery intent BEFORE broker call
-		// Preserve the credential and block unsafe retries if the broker outcome becomes ambiguous.
+		// Preserve metadata and block unsafe retries if the broker outcome becomes ambiguous.
 		if (this.#brokerAuthority) {
-			this.#writeIntent(provider, "replace", credentials);
+			this.#writeIntent(provider, "replace");
 		}
 
 		try {
@@ -314,7 +295,6 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 				this.#commitLocalFallback(provider, unservedIds, qualified =>
 					this.#local.replaceAuthCredentialsForProvider(qualified, credentials),
 				);
-				await this.#disableUnservedEntries(unservedIds, provider);
 				return this.listAuthCredentials(provider);
 			}
 			// Any other error: leave the intent in place and rethrow
@@ -330,9 +310,9 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		);
 		if (local !== undefined) return local;
 		// P3: Write recovery intent BEFORE broker call
-		// Preserve the credential and block unsafe retries if the broker outcome becomes ambiguous.
+		// Preserve metadata and block unsafe retries if the broker outcome becomes ambiguous.
 		if (this.#brokerAuthority) {
-			this.#writeIntent(provider, "upsert", [credential]);
+			this.#writeIntent(provider, "upsert");
 		}
 
 		try {
@@ -350,7 +330,6 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 				this.#commitLocalFallback(provider, unservedIds, qualified =>
 					this.#local.upsertAuthCredentialForProvider(qualified, credential),
 				);
-				await this.#disableUnservedEntries(unservedIds, provider);
 				return this.listAuthCredentials(provider);
 			}
 			// Any other error: leave the intent in place and rethrow
@@ -413,9 +392,9 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 			return { ...local, provider, entries: local.entries.map(row => toHybridRow(row, provider)) };
 		}
 		// P3: Write recovery intent BEFORE broker call
-		// Preserve the credential and block unsafe retries if the broker outcome becomes ambiguous.
+		// Preserve metadata and block unsafe retries if the broker outcome becomes ambiguous.
 		if (this.#brokerAuthority) {
-			this.#writeIntent(provider, "upsert", [credential]);
+			this.#writeIntent(provider, "upsert");
 		}
 
 		try {
@@ -433,7 +412,6 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 				const result = this.#commitLocalFallback(provider, unservedIds, qualified =>
 					this.#local.upsertAuthCredentialForProviderIfAbsent(qualified, credential),
 				);
-				await this.#disableUnservedEntries(unservedIds, provider);
 				return {
 					...result,
 					provider,
@@ -477,7 +455,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 			return { ...local, provider, entries: local.entries.map(row => toHybridRow(row, provider)) };
 		}
 		if (this.#brokerAuthority) {
-			this.#writeIntent(provider, "upsert", [credential]);
+			this.#writeIntent(provider, "upsert");
 		}
 		try {
 			const result = await this.#upload(provider, () =>
@@ -491,7 +469,6 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 			const result = this.#commitLocalFallback(provider, unservedIds, qualified =>
 				this.#local.insertAuthCredentialIfProviderEmpty(qualified, credential),
 			);
-			await this.#disableUnservedEntries(unservedIds, provider);
 			return { ...result, provider, entries: result.entries.map(row => toHybridRow(row, provider)) };
 		}
 	}
@@ -851,6 +828,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 			return persisted;
 		});
 		this.#refreshLocalProviders();
+		if (unservedIds.length > 0) this.#reportUnresolvedRevocations(unservedIds.length);
 		return result;
 	}
 
@@ -887,31 +865,15 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	/**
-	 * Disable credentials the broker accepted but did not serve back. Their pending revocation rows
-	 * were committed with the local fallback, so a failure here leaves them for the startup retry.
+	 * Even a live upload receipt contains only IDs, not original-row/store provenance. A broker
+	 * replacement can reuse them before the first disable (or a transport retry). Keep the atomic
+	 * fallback's journal intact; neither an ID-only success nor a 404 would prove cleanup.
 	 */
-	async #disableUnservedEntries(unservedIds: readonly number[], provider: string): Promise<void> {
-		if (unservedIds.length === 0) return;
-		try {
-			await this.#broker.disableCredentialsById(unservedIds, "auth-broker-no-serve");
-			// Delete pending records on successful disable
-			if (this.#brokerAuthority) {
-				for (const id of unservedIds) {
-					this.#local.deletePendingRevocation(this.#brokerAuthority, provider, id);
-				}
-			}
-		} catch (error) {
-			// Failed to disable: pending records remain so they can be retried later.
-			// The credential is already stored locally, so backing out would leave it
-			// in an inconsistent state.
-			logger.warn(
-				"Failed to disable accepted-but-unserved broker credentials; pending revocation records will retry at next startup",
-				{
-					count: unservedIds.length,
-					error: String(error),
-				},
-			);
-		}
+	#reportUnresolvedRevocations(count: number): void {
+		logger.warn(
+			"Broker credential revocation remains unresolved; automatic ID-only disable is unsafe. Preserve agent.db and ask the broker administrator to verify the original target and outcome. See docs/auth-broker-gateway.md; without that evidence, retain the pending state and restrictions.",
+			{ count },
+		);
 	}
 
 	#assertNoPendingRevocations(provider: string): void {
@@ -920,7 +882,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 			const pendingForProvider = pending.filter(p => p.provider === provider);
 			if (pendingForProvider.length > 0) {
 				throw new Error(
-					`Cannot logout of ${provider}: ${pendingForProvider.length} pending credential revocation(s) must complete first`,
+					`Cannot logout of ${provider}: ${pendingForProvider.length} pending credential revocation(s) remain unresolved. Preserve agent.db; administrator reconciliation must verify the original target and outcome before recovery. See docs/auth-broker-gateway.md.`,
 				);
 			}
 		}

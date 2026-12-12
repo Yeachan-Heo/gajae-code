@@ -133,7 +133,7 @@ describe("HybridAuthCredentialStore and broker-local providers", () => {
 		}
 	});
 
-	test("HybridAuthCredentialStore stores unserved credentials locally and disables them on broker", async () => {
+	test("HybridAuthCredentialStore returns uploaded credentials through its provider route", async () => {
 		const credential: AuthCredential = { type: "api_key", key: "test-key" };
 		const dbPath = path.join(tempDir, "agent.db");
 

@@ -115,7 +115,7 @@ describe("R11 persistent pins and SDK hybrid account IDs", () => {
 	});
 
 	test("R12 F4 CLI logout retains fallback rows with an unresolved intent", async () => {
-		local.writeFallbackIntent(authority, "anthropic", "upsert", [oauth()]);
+		local.writeFallbackIntent(authority, "anthropic", "upsert");
 		expect(await pin("fallback@example.com", true)).toMatchObject({ ok: false });
 		expect(local.listAuthCredentials(`${authority}:anthropic`)).toHaveLength(1);
 		expect(local.listFallbackIntents(authority)).toHaveLength(1);

@@ -1,9 +1,12 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { logger } from "@gajae-code/utils";
 import {
 	AuthBrokerClient,
+	AuthBrokerError,
 	type AuthBrokerServerHandle,
 	AuthStorage,
 	RemoteAuthCredentialStore,
@@ -129,3 +132,172 @@ test("F3 local presentation cache persists across store restart and remains auth
 	hybrid.deleteCachePrefix("usage_cache:");
 	expect(hybrid.getCache("usage_cache:test")).toBeNull();
 });
+
+test("R11 F2 interrupted upload retains exclusive metadata without persisting credential payloads", async () => {
+	const secret = { type: "oauth" as const, access: "private-access", refresh: "private-refresh", expires: 12345 };
+	vi.spyOn(client, "uploadCredential").mockRejectedValue(new Error("unknown outcome"));
+	await expect(hybrid.upsertAuthCredentialRemote("anthropic", secret)).rejects.toThrow("unknown outcome");
+	const db = new Database(path.join(dir, "local.db"), { readonly: true });
+	try {
+		const row = db.query("SELECT * FROM auth_broker_fallback_intents").get();
+		expect(row).toMatchObject({
+			broker_authority: "authority",
+			provider: "anthropic",
+			mode: "upsert",
+			credentials_json: "[]",
+			owner: expect.any(String),
+		});
+		for (const value of [secret.access, secret.refresh, btoa(secret.access), btoa(secret.refresh)]) {
+			expect(JSON.stringify(row)).not.toContain(value);
+		}
+	} finally {
+		db.close();
+	}
+	expect(local.listFallbackIntents("authority")).toEqual([{ provider: "anthropic", mode: "upsert" }]);
+	await expect(hybrid.waitForReady!()).rejects.toThrow("unverified outcome");
+	await expect(hybrid.upsertAuthCredentialRemote("anthropic", secret)).rejects.toThrow("unverified outcome");
+});
+
+test("R11 F2 legacy payload intents remain untouched and unresolved across restart", async () => {
+	const payload = JSON.stringify([credential]);
+	const db = new Database(path.join(dir, "local.db"));
+	try {
+		db.query(
+			"INSERT INTO auth_broker_fallback_intents (broker_authority, provider, mode, credentials_json, created_at, owner) VALUES (?, ?, ?, ?, ?, ?)",
+		).run("authority", "anthropic", "upsert", payload, 1, "legacy-owner");
+		for (let restart = 0; restart < 2; restart++) {
+			await expect(hybrid.waitForReady!()).rejects.toThrow("unverified outcome");
+			expect(local.listFallbackIntents("authority")).toEqual([{ provider: "anthropic", mode: "upsert" }]);
+			expect(db.query("SELECT credentials_json, owner FROM auth_broker_fallback_intents").get()).toEqual({
+				credentials_json: payload,
+				owner: "legacy-owner",
+			});
+			local.close();
+			local = await SqliteAuthCredentialStore.open(path.join(dir, "local.db"));
+			hybrid = new HybridAuthCredentialStore({ broker: remote, local, brokerAuthority: "authority" });
+		}
+	} finally {
+		db.close();
+	}
+});
+
+test("R11 F4 unsupported import 404 remains unresolved and blocked, not proof of non-mutation", async () => {
+	const upload = vi
+		.spyOn(client, "uploadCredentialIfProviderEmpty")
+		.mockRejectedValue(new AuthBrokerError("unsupported endpoint", { status: 404 }));
+	await expect(hybrid.insertAuthCredentialRemoteIfProviderEmpty("anthropic", credential)).rejects.toThrow(
+		"cannot import without possibly updating an existing credential",
+	);
+	expect(local.listFallbackIntents("authority")).toHaveLength(1);
+	expect(local.listFallbackIntents("authority")[0]).toMatchObject({ provider: "anthropic", mode: "upsert" });
+	await expect(hybrid.waitForReady!()).rejects.toThrow("unverified outcome");
+	await expect(hybrid.insertAuthCredentialRemoteIfProviderEmpty("anthropic", credential)).rejects.toThrow(
+		"unverified outcome",
+	);
+	expect(upload).toHaveBeenCalledTimes(1);
+	expect(local.listBrokerLocalProviders("authority")).toEqual([]);
+});
+
+for (const operation of ["upsert", "replace", "ifAbsent", "import"] as const) {
+	test(`R12 F2 ${operation} commits fallback and pending state without even an immediate ID-only disable`, async () => {
+		const snapshot = await remote.refreshSnapshot();
+		vi.spyOn(remote, "refreshSnapshot").mockResolvedValue(snapshot);
+		const disable = vi.spyOn(client, "disableCredential");
+		const warn = vi.spyOn(logger, "warn");
+		if (operation === "upsert") await hybrid.upsertAuthCredentialRemote("anthropic", credential);
+		else if (operation === "replace") await hybrid.replaceAuthCredentialsRemote("anthropic", [credential]);
+		else if (operation === "ifAbsent") await hybrid.upsertAuthCredentialRemoteIfAbsent!("anthropic", credential);
+		else await hybrid.insertAuthCredentialRemoteIfProviderEmpty("anthropic", credential);
+		const id = backing.listCredentialInventory("anthropic")[0]!.id;
+		expect(disable).not.toHaveBeenCalled();
+		expect(local.listPendingRevocations("authority")).toEqual([{ provider: "anthropic", brokerCredentialId: id }]);
+		expect(local.listFallbackIntents("authority")).toEqual([]);
+		expect(hybrid.listAuthCredentials("anthropic")[0]?.credential).toEqual(credential);
+		await hybrid.retryPendingRevocations();
+		expect(disable).not.toHaveBeenCalled();
+		expect(() => hybrid.deleteAuthCredentialsForProvider("anthropic", "logout")).toThrow(
+			"administrator reconciliation",
+		);
+		expect(JSON.stringify(warn.mock.calls)).toContain("remains unresolved");
+		expect(JSON.stringify(warn.mock.calls)).not.toContain(credential.key);
+	});
+}
+
+test("R12 F2 replaced broker store reusing an ID cannot revoke the new credential on retries or restart", async () => {
+	await backing.set("anthropic", credential);
+	const originalId = backing.listCredentialInventory("anthropic")[0]!.id;
+	local.markBrokerLocalProvider("authority", "anthropic");
+	local.upsertAuthCredentialForProvider("authority:anthropic", credential);
+	local.writePendingRevocation("authority", "anthropic", originalId);
+	const url = new URL(server.url);
+	await server.close();
+	backing.close();
+	backing = new AuthStorage(await SqliteAuthCredentialStore.open(path.join(dir, "replacement.db")));
+	const replacement = { type: "api_key" as const, key: "different-credential" };
+	await backing.set("anthropic", replacement);
+	expect(backing.listCredentialInventory("anthropic")[0]!.id).toBe(originalId);
+	server = startAuthBroker({
+		storage: backing,
+		bind: `${url.hostname}:${url.port}`,
+		bearerTokens: ["token"],
+		disableRefresher: true,
+	});
+	remote.close();
+	remote = new RemoteAuthCredentialStore({
+		client,
+		streamSnapshots: false,
+		presentationPath: path.join(dir, "replacement-presentation.json"),
+	});
+	hybrid = new HybridAuthCredentialStore({ broker: remote, local, brokerAuthority: "authority" });
+	const disable = vi.spyOn(client, "disableCredential");
+	for (let restart = 0; restart < 2; restart++) {
+		await remote.refreshSnapshot();
+		await hybrid.retryPendingRevocations();
+		await hybrid.retryPendingRevocations();
+		expect(disable).not.toHaveBeenCalled();
+		expect(backing.getAll().anthropic).toEqual(replacement);
+		expect(local.listPendingRevocations("authority")).toEqual([
+			{ provider: "anthropic", brokerCredentialId: originalId },
+		]);
+		expect(() =>
+			hybrid.removeAuthCredentialsHard("anthropic", hybrid.listCredentialRemovalTargets("anthropic")),
+		).toThrow("pending credential revocation");
+		expect(local.listBrokerLocalProviders("authority")).toEqual(["anthropic"]);
+		local.close();
+		local = await SqliteAuthCredentialStore.open(path.join(dir, "local.db"));
+		hybrid = new HybridAuthCredentialStore({ broker: remote, local, brokerAuthority: "authority" });
+	}
+});
+
+for (const status of [200, 404, 500]) {
+	test(`R12 F2 missing provenance and unknown outcome never send mutations to transport returning ${status}`, async () => {
+		const mutation = vi.fn(async () => new Response("unbound outcome", { status }));
+		const transport = async (input: string | URL | Request, init?: RequestInit) =>
+			init?.method === "POST" ? mutation() : fetch(input, init);
+		const retryClient = new AuthBrokerClient({
+			url: server.url,
+			token: "token",
+			maxRetries: 2,
+			fetchImpl: Object.assign(transport, { preconnect: fetch.preconnect }),
+		});
+		const retryRemote = new RemoteAuthCredentialStore({ client: retryClient, streamSnapshots: false });
+		local.markBrokerLocalProvider("authority", "anthropic");
+		local.upsertAuthCredentialForProvider("authority:anthropic", credential);
+		local.writePendingRevocation("authority", "anthropic", 991);
+		try {
+			for (const authority of ["other", "authority", "authority"]) {
+				const store = new HybridAuthCredentialStore({ broker: retryRemote, local, brokerAuthority: authority });
+				await store.retryPendingRevocations();
+				expect(local.listPendingRevocations("authority")).toEqual([
+					{ provider: "anthropic", brokerCredentialId: 991 },
+				]);
+				expect(local.listPendingRevocations("other")).toEqual([]);
+			}
+			expect(mutation).not.toHaveBeenCalled();
+			await hybrid.waitForReady!(); // Pending cleanup alone is not a new global startup lock.
+			expect(hybrid.listAuthCredentials("anthropic")[0]?.credential).toEqual(credential);
+		} finally {
+			retryRemote.close();
+		}
+	});
+}

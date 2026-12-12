@@ -245,10 +245,10 @@ describe("Auth broker fallback with recovery", () => {
 				// The interrupted transaction lost the broker IDs; an empty snapshot is not proof of revocation.
 				await expect(hybrid.waitForReady?.()).rejects.toThrow("re-sync");
 
-				// Preserve the only durable copy rather than silently forgetting the hidden broker row.
+				// Preserve unresolved metadata without taking custody of the credential payload.
 				const intentsAfter = localStore.listFallbackIntents("test-broker");
 				expect(intentsAfter).toHaveLength(1);
-				expect(intentsAfter[0].credentials).toEqual([credential]);
+				expect(intentsAfter[0]).toEqual({ provider: UNSERVED_PROVIDER, mode: "upsert" });
 
 				// No usable fallback may be created with unknown remote revocation identity.
 				const rows = localStore.listAuthCredentials(`test-broker:${UNSERVED_PROVIDER}`);
@@ -333,7 +333,10 @@ describe("Auth broker fallback with recovery", () => {
 				const rows = localStore.listAuthCredentials(`test-broker:${UNSERVED_PROVIDER}`);
 				expect(rows).toHaveLength(0);
 				expect(localStore.listFallbackIntents("test-broker")).toHaveLength(1);
-				expect(localStore.listFallbackIntents("test-broker")[0].credentials).toEqual([credential]);
+				expect(localStore.listFallbackIntents("test-broker")[0]).toEqual({
+					provider: UNSERVED_PROVIDER,
+					mode: "upsert",
+				});
 				hybrid.close();
 			} finally {
 				localStore.close();
@@ -420,10 +423,10 @@ describe("Auth broker fallback with recovery", () => {
 
 				await expect(hybrid.waitForReady?.()).rejects.toThrow("re-sync");
 
-				// Preserve the uncertain operation and its credential.
+				// Preserve the uncertain operation, not its credential.
 				const intents = localStore.listFallbackIntents("test-broker");
 				expect(intents).toHaveLength(1);
-				expect(intents[0].credentials).toEqual([credential]);
+				expect(intents[0]).toEqual({ provider: UNSERVED_PROVIDER, mode: "upsert" });
 
 				const rows = localStore.listAuthCredentials(`test-broker:${UNSERVED_PROVIDER}`);
 				expect(rows).toHaveLength(0);
@@ -435,7 +438,10 @@ describe("Auth broker fallback with recovery", () => {
 
 				expect(deleteCalled).toBe(false);
 				expect(deleteCalledProvider).toBe("");
-				expect(localStore.listFallbackIntents("test-broker")[0].credentials).toEqual([credential]);
+				expect(localStore.listFallbackIntents("test-broker")[0]).toEqual({
+					provider: UNSERVED_PROVIDER,
+					mode: "upsert",
+				});
 
 				// After logout, credential should be gone
 				const rowsAfter = localStore.listAuthCredentials(`test-broker:${UNSERVED_PROVIDER}`);
@@ -500,7 +506,7 @@ describe("Auth broker fallback with recovery", () => {
 		}
 	});
 
-	test("Finding 3: Retry pending revocations on store open", async () => {
+	test("Finding 3: Retain unverifiable pending revocations on store open without an ID-only retry", async () => {
 		const dbPath = path.join(tempDir, "agent-retry.db");
 		const brokerAuthority = "test-broker-auth";
 		const brokerCredentialId = 54321;
@@ -526,12 +532,12 @@ describe("Auth broker fallback with recovery", () => {
 		{
 			const localStore = await SqliteAuthCredentialStore.open(dbPath);
 			try {
-				// Create a mock broker for retry
+				let disables = 0;
 				const mockBroker = {
 					client: { baseUrl: brokerUrl },
 					listAuthCredentials: () => [],
 					disableCredentialsById: async (ids: number[]) => {
-						// Successfully disable
+						disables++;
 						expect(ids).toContain(brokerCredentialId);
 					},
 					close: () => {},
@@ -548,9 +554,10 @@ describe("Auth broker fallback with recovery", () => {
 				// retryPendingRevocations should be called after construction
 				await hybrid.retryPendingRevocations();
 
-				// After successful retry, pending should be cleared
+				// No original-row provenance: retain the journal and never send a mutation.
 				const pending = localStore.listPendingRevocations(brokerAuthority);
-				expect(pending).toHaveLength(0);
+				expect(pending).toEqual([{ provider: UNSERVED_PROVIDER, brokerCredentialId }]);
+				expect(disables).toBe(0);
 
 				hybrid.close();
 			} finally {
