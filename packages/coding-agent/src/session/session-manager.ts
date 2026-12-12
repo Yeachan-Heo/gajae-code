@@ -22247,6 +22247,59 @@ export class SessionManager {
 	}
 
 	/**
+	 * First and latest five non-blank user texts on the active branch, oldest first and untrimmed.
+	 * Cold-spilled entries are skipped; only text sentinels are resolved, never images.
+	 * The exact first message requires a full parent walk, but retained text and cycle state
+	 * are constant-size rather than proportional to branch length.
+	 */
+	getActiveBranchUserTexts(): string[] {
+		const texts: string[] = [];
+		let first: string | undefined;
+		const readText = (value: unknown): string => {
+			if (typeof value === "string") return value;
+			if (!isResidentBlobSentinel(value) || value.kind !== "text") return "";
+			return materializeResidentValueSync(
+				value,
+				this.#residentBlobStores(),
+				undefined,
+				new Map(),
+				"placeholder",
+			) as string;
+		};
+		let current = this.#leafId ? this.#resolveEntry(this.#leafId) : undefined;
+		// Brent's cycle detection needs one checkpoint, not a branch-sized visited set.
+		let checkpoint = current?.id;
+		let power = 1;
+		let distance = 0;
+		while (current) {
+			if (current.type === "message" && !current.evictedContent && current.message.role === "user") {
+				const content = current.message.content;
+				const text = Array.isArray(content)
+					? content
+							.filter(block => block !== null && typeof block === "object" && block.type === "text")
+							.map(block => readText(block.text))
+							.join("\n")
+					: readText(content);
+				if (text.trim()) {
+					if (texts.length < 5) texts.push(text);
+					else first = text;
+				}
+			}
+			current = current.parentId ? this.#resolveEntry(current.parentId) : undefined;
+			distance++;
+			if (current && current.id === checkpoint) return [];
+			if (distance === power) {
+				checkpoint = current?.id;
+				power *= 2;
+				distance = 0;
+			}
+		}
+		texts.reverse();
+		if (first !== undefined) texts.unshift(first);
+		return texts;
+	}
+
+	/**
 	 * Build the session context (what gets sent to the LLM).
 	 * Uses tree traversal from current leaf.
 	 */

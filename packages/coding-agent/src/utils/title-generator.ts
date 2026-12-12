@@ -11,6 +11,7 @@ import { resolveRoleSelection } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import titleSystemPrompt from "../prompts/system/title-system.md" with { type: "text" };
 import { collectEnvSecrets, createSecretObfuscator, loadSecrets } from "../secrets";
+import type { SessionManager } from "../session/session-manager";
 import { syncCmuxWorkspaceTitle } from "./cmux-workspace";
 import { syncHerdrPaneTitle } from "./herdr-pane";
 
@@ -34,46 +35,44 @@ const SET_TITLE_TOOL_NAME = "set_title";
 const MAX_TITLE_CHARS = 80;
 const MAX_TITLE_WORDS = 12;
 
-/**
- * Build a bounded conversation digest for title regeneration. Regeneration
- * reads several messages so a throwaway first prompt can be corrected, while
- * the automatic first-message path intentionally uses only its initial input.
- * `obfuscateText`, when set, runs on each kept message's full text before the
- * per-message character cut so a secret cannot be split by that cut.
- */
-export function buildConversationTitleInput(
-	messages: readonly AgentMessage[],
-	obfuscateText?: (text: string) => string,
-): string | undefined {
-	const userMessages: string[] = [];
+/** Text of one user message's content: the string itself, or its text blocks joined by newlines. */
+function userMessageText(content: string | readonly { type: string; text?: unknown }[]): string {
+	if (typeof content === "string") return content;
+	return content
+		.filter(block => block.type === "text" && typeof block.text === "string")
+		.map(block => block.text as string)
+		.join("\n");
+}
+
+/** Non-blank user message texts, oldest first, untrimmed so the obfuscator sees edge whitespace. */
+function liveUserMessageTexts(messages: readonly AgentMessage[]): string[] {
+	const texts: string[] = [];
 	for (const message of messages) {
 		if (message.role !== "user") continue;
-		const content = message.content;
-		const text =
-			typeof content === "string"
-				? content
-				: content
-						.filter(block => block.type === "text")
-						.map(block => block.text)
-						.join("\n");
-		const trimmed = text.trim();
-		if (!trimmed) continue;
-		// Emptiness uses the trimmed text. With an obfuscator, keep the original
-		// so a secret that includes edge whitespace still matches, then trim.
-		userMessages.push(obfuscateText ? text : trimmed);
+		const text = userMessageText(message.content);
+		if (text.trim()) texts.push(text);
 	}
+	return texts;
+}
 
+/**
+ * Format user message texts into a bounded conversation digest. Messages are selected first
+ * (the first plus the latest ones), and only the kept messages are obfuscated, each on its full
+ * text before the per-message character cut so a secret cannot be split by that cut.
+ */
+function formatUserMessagesForTitle(
+	userMessages: readonly string[],
+	obfuscateText?: (text: string) => string,
+): string | undefined {
 	if (userMessages.length === 0) return undefined;
-
+	// Select retained messages first, then obfuscate only the selected messages.
 	const keptMessages =
 		userMessages.length > MAX_TITLE_CONVERSATION_MESSAGES
 			? [userMessages[0]!, ...userMessages.slice(-(MAX_TITLE_CONVERSATION_MESSAGES - 1))]
 			: userMessages;
-	// Obfuscate the full kept text first. The 400-character cut below, and the
-	// later 2,000-character cap, then keep their existing limits.
-	const preparedMessages = obfuscateText
-		? keptMessages.map(message => obfuscateText(message).trim()).filter(message => message.length > 0)
-		: keptMessages;
+	const preparedMessages = keptMessages
+		.map(message => (obfuscateText ? obfuscateText(message) : message).trim())
+		.filter(message => message.length > 0);
 	if (preparedMessages.length === 0) return undefined;
 	// Reserve separator and ellipsis room so the digest is already within the
 	// generator's MAX_INPUT_CHARS bound; its existing truncation is a no-op here.
@@ -84,6 +83,58 @@ export function buildConversationTitleInput(
 	return preparedMessages
 		.map(message => (message.length > maxMessageChars ? `${message.slice(0, maxMessageChars)}…` : message))
 		.join("\n");
+}
+
+/**
+ * Build a bounded conversation digest for title regeneration. Regeneration
+ * reads several messages so a throwaway first prompt can be corrected, while
+ * the automatic first-message path intentionally uses only its initial input.
+ */
+export function buildConversationTitleInput(
+	messages: readonly AgentMessage[],
+	obfuscateText?: (text: string) => string,
+): string | undefined {
+	return formatUserMessagesForTitle(liveUserMessageTexts(messages), obfuscateText);
+}
+
+/**
+ * Title input for `/rename` without an argument. After compaction the live context may hold no
+ * user message, so this falls back, in order, to the user text persisted on the active branch
+ * (cold-spilled entries skipped, only text payloads resolved) and then to the newest compaction or branch
+ * summary in the live context.
+ */
+export function buildConversationTitleInputWithFallback(
+	messages: readonly AgentMessage[],
+	sessionManager: Pick<SessionManager, "getActiveBranchUserTexts"> | undefined,
+	obfuscateText?: (text: string) => string,
+): string | undefined {
+	const live = buildConversationTitleInput(messages, obfuscateText);
+	if (live) return live;
+
+	// Read only the bounded eligible active-branch user text, filtering evicted entries
+	// before resolving any payloads, while preserving persisted-user-before-summary precedence.
+	const persisted = sessionManager
+		? formatUserMessagesForTitle(sessionManager.getActiveBranchUserTexts(), obfuscateText)
+		: undefined;
+	if (persisted) return persisted;
+
+	// Select the latest eligible active-path summary so the generated title reflects
+	// the current context. Active-path summaries are oldest first, so iterate backwards
+	// and select the first (newest) match found.
+	let newestSummary: string | undefined;
+	for (let index = messages.length - 1; index >= 0; index--) {
+		const message = messages[index]!;
+		if (message.role !== "compactionSummary" && message.role !== "branchSummary") continue;
+		const summary = (obfuscateText ? obfuscateText(message.summary) : message.summary).trim();
+		if (!summary) continue;
+		newestSummary = summary;
+		break;
+	}
+	return newestSummary
+		? newestSummary.length > MAX_INPUT_CHARS
+			? `${newestSummary.slice(0, MAX_INPUT_CHARS)}…`
+			: newestSummary
+		: undefined;
 }
 
 const setTitleTool: Tool = {
