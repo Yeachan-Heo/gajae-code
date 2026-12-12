@@ -4987,7 +4987,7 @@ describe("SDK broker identity and discovery", () => {
 		}
 	});
 
-	it("routes confirmed operator terminal aborts with the indexed private capability", async () => {
+	it("rejects confirmed force drop and routes only terminal abort with the indexed private capability", async () => {
 		const dir = await temp();
 		const stateRoot = path.join(dir, ".gjc", "state");
 		const sessionId = "operator-abort";
@@ -5053,6 +5053,14 @@ describe("SDK broker identity and discovery", () => {
 				endpointGeneration: 1,
 				pid: process.pid,
 			});
+			expect(
+				await broker.handleRequest(
+					"session.control",
+					{ sessionId, operation: "mode.goal.operate", input: { op: "drop", force: true }, confirm: true },
+					"goal-stop-key",
+				),
+			).toMatchObject({ ok: false, error: { code: "invalid_input" } });
+			expect(requests).toEqual([]);
 			expect(
 				await broker.handleRequest(
 					"session.control",

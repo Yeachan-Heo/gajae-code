@@ -478,6 +478,9 @@ export interface SdkOnlyReconciliationStore {
 }
 
 export interface SdkOnlyTerminalAbortSeams {
+	/** Trusted in-process human controls; deliberately absent from ExtensionContext. */
+	registerHumanGoalStopAbort?: (abort: (key: string) => Promise<unknown>) => void;
+	forceDropGoal?: (key?: string) => Promise<unknown>;
 	/** Factory-owned identity for shared image budgets; never supplied by a client or extension context. */
 	getImageAdmissionSession?: () => object;
 	/** Definitive event-driven observation: never abort, seal or quarantine a run to reclaim images. */
@@ -4947,6 +4950,9 @@ function createControlSurface(
 	 * Ephemeral side question (`/btw`): answered from the session-owned runner,
 	 * owning no turn and appending nothing to the transcript.
 	 */
+	terminalAbortSeams?.registerHumanGoalStopAbort?.(key =>
+		terminalAbort({ mode: "terminal", scope: "owned", operator: true }, key),
+	);
 	const askBtw = createBtwAskHandler(askEphemeralQuestion);
 	// A steer with a clientRef is reserved durably before dispatch, so a retry of
 	// the same clientRef replays the recorded outcome instead of queueing again.
@@ -5194,8 +5200,13 @@ function createControlSurface(
 			);
 		},
 		setPlanMode: on => (ctx.setPlanMode ? ctx.setPlanMode(on) : unavailable("mode.plan.set")()),
-		operateGoal: (op, objective) =>
-			ctx.operateGoal ? ctx.operateGoal(op as never, objective) : unavailable("mode.goal.operate")(),
+		operateGoal: (op, objective, force, key) => {
+			if (force)
+				return terminalAbortSeams?.forceDropGoal
+					? terminalAbortSeams.forceDropGoal(key)
+					: unavailable("mode.goal.operate")();
+			return ctx.operateGoal ? ctx.operateGoal(op as never, objective) : unavailable("mode.goal.operate")();
+		},
 		replaceTodo: items => typed("todo.replace", { items }),
 		preferenceControl: (operation, input) => typed(operation, input),
 

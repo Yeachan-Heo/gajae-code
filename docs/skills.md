@@ -10,6 +10,14 @@ The four bundled GJC workflow skills — `autoresearch`, `deep-interview`, `ralp
 `ultragoal` — are always available and can never be replaced by a filesystem
 skill with the same name.
 
+## Stopping autonomous work
+
+Type `/goal pause` to park the inline goal, or `/goal drop` and confirm to remove it. These human commands work during streaming and bypass the model's nudge/critic gates, but do not abort the turn or abandon Ultragoal. Pause/drop first, then interrupt (Esc by default); a queued steer can make the first Esc continue instead.
+
+Use the human-only `/goal drop --force` and confirm to abandon the durable run, disable automatic continuation and request termination of the current turn and its exact owned background work. The plan and ledger remain for audit; unfinished work is never marked complete. Check the result: uncertainty is not proof of termination. Cancelled runs must not reactivate during status, session restoration or compaction recovery. Start again explicitly in a new session.
+
+`gjc state ultragoal clear --session-id <id> --force` repairs derived workflow state only; it is not permanent cancellation. The [local SDK human-stop equivalent](sdk-session-cli.md#human-goal-stop) uses the same host operation.
+
 ## Canonical locations (loaded directly)
 
 Project scope (trusted from the repository you open):

@@ -53,6 +53,9 @@ function harness(objective: string) {
 	const titles: string[] = [];
 	const session = {
 		settings: { get: (key: string) => key === "goal.enabled" },
+		isGoalRunCancelled() {
+			return false;
+		},
 		setGoalModeState(next: { goal?: Goal } | undefined) {
 			stored = next;
 		},

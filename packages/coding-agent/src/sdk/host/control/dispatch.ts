@@ -633,6 +633,10 @@ export function dispatchControl(
 		);
 	if (!isInput(request.input))
 		return Promise.resolve(failure(request.id, "invalid_input", "Control input must be an object."));
+	if (row.sdkId === "mode.goal.operate" && Object.hasOwn(request.input, "force"))
+		return Promise.resolve(
+			failure(request.id, "operation_prohibited", "Confirm /goal drop --force in the owning terminal instead."),
+		);
 	if (
 		row.sdkId === "turn.steer" &&
 		Object.hasOwn(request.input, "expectedSdkRunToken") &&

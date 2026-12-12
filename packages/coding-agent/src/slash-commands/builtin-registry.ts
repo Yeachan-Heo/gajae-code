@@ -1159,9 +1159,17 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		subcommands: [
 			{ name: "set", description: "Set or replace the goal", usage: "<objective>" },
 			{ name: "show", description: "Show current goal details" },
-			{ name: "pause", description: "Pause the current goal" },
+			{ name: "pause", description: "Human pause: park the inline goal; does not interrupt the running turn" },
 			{ name: "resume", description: "Resume a paused goal" },
-			{ name: "drop", description: "Drop the current goal" },
+			{
+				name: "drop",
+				description: "Human drop: remove the inline goal after confirmation; does not abandon Ultragoal",
+				usage: "[--force]",
+			},
+			{
+				name: "drop --force",
+				description: "Human-only force drop: stop and abandon Ultragoal; preserve audit history",
+			},
 		],
 		inlineHint: "[objective]",
 		allowArgs: true,

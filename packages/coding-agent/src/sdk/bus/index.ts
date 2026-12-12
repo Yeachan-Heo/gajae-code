@@ -2773,6 +2773,8 @@ function sdkControlSurface(
 		lookupSteer?: KindAwareReconciliation["lookupSteer"];
 	},
 	terminalAbortSeams?: {
+		registerHumanGoalStopAbort?: (abort: (key: string) => Promise<unknown>) => void;
+		forceDropGoal?: (key?: string) => Promise<unknown>;
 		getTerminalTurnEpoch: () => number | undefined;
 		cancelPendingPreflightForTerminalAbort: () => void;
 		captureTerminalAbortSteeringSnapshot?: () => void;
@@ -3924,7 +3926,11 @@ function sdkControlSurface(
 
 			return { state: await ctx.setPlanMode(on) };
 		},
-		operateGoal: (op, objective) => {
+		operateGoal: (op, objective, force, key) => {
+			if (force)
+				return terminalAbortSeams?.forceDropGoal
+					? terminalAbortSeams.forceDropGoal(key)
+					: unavailable("mode.goal.operate", "human stop is unavailable")();
 			if (!bindings.has("operateGoal") || !ctx.operateGoal)
 				return unavailable("mode.goal.operate", "no goal-mode seam is installed")();
 			if (!["create", "get", "resume", "pause", "complete", "drop"].includes(op))
@@ -4125,6 +4131,9 @@ function sdkControlSurface(
 		installedOperations: surfacePolicy.installedControls,
 		revisionProvider: resource => (resource === "config" ? String(configRevision.current) : undefined),
 	};
+	terminalAbortSeams?.registerHumanGoalStopAbort?.(async key =>
+		surface.abortTerminal!({ mode: "terminal", scope: "owned", operator: true }, key),
+	);
 	return surface;
 }
 
@@ -4624,6 +4633,8 @@ export function createNotificationsExtension(
 		 * preflight outside the durable admission path (review thread P2).
 		 */
 		terminalAbortSeams?: {
+			registerHumanGoalStopAbort?: (abort: (key: string) => Promise<unknown>) => void;
+			forceDropGoal?: (key?: string) => Promise<unknown>;
 			/** Factory-owned identity shared with direct SDK image admission, never client supplied. */
 			getImageAdmissionSession?: () => object;
 			/** Definitive event-driven observation; never mutates the owning run. */

@@ -466,6 +466,11 @@ export async function readUltragoalVerificationState(input: {
 		}
 		return { state: "inactive", message: "No Ultragoal plan exists." };
 	}
+	if (plan.humanCancelled)
+		return {
+			state: "inactive",
+			message: "Ultragoal was cancelled by the human operator; unfinished work was not completed.",
+		};
 	if (!currentGoal || !objectiveMatches(currentGoal, plan, input.sessionId))
 		return { state: "unrelated_goal", message: "Current goal is not an active Ultragoal objective." };
 	if (plan.goals.some(goal => goal.status === "review_blocked")) {
@@ -569,6 +574,11 @@ export async function verifyUltragoalDurableCompletionState(input: {
 		};
 	}
 	if (!plan) return { state: "inactive", message: "No Ultragoal plan exists." };
+	if (plan.humanCancelled)
+		return {
+			state: "inactive",
+			message: "Ultragoal was cancelled by the human operator; unfinished work was not completed.",
+		};
 
 	if (plan.goals.some(goal => goal.status === "review_blocked")) {
 		return {
@@ -714,6 +724,11 @@ export async function isUltragoalAskBlocked(
 		});
 	}
 
+	if (plan.humanCancelled)
+		return inactiveAskDiagnostic({
+			reason: "Ultragoal was cancelled by the human operator.",
+			source: "durable_state",
+		});
 	if (plan.goals.some(goal => goal.status === "review_blocked")) {
 		const goalIds = plan.goals.filter(goal => goal.status === "review_blocked").map(goal => goal.id);
 		return activeAskDiagnostic({
@@ -779,6 +794,9 @@ const NUDGE_SURFACE_LABEL: Record<UltragoalNudgeSurface, string> = {
 	premature_complete: "finishing the story early",
 };
 
+export const ULTRAGOAL_HUMAN_STOP_GUIDANCE =
+	"This refusal applies to the agent's goal tool, not to the human operator. In the GJC terminal, type `/goal pause` to park the inline goal, or `/goal drop` and confirm to remove it. These commands do not interrupt the current turn or abandon the durable run. To stop and abandon this Ultragoal run, the human operator can type `/goal drop --force`. This preserves its audit history without claiming completion. The agent must not invoke or emulate this human-only action.";
+
 const NUDGE_SURFACE_REASON: Record<UltragoalNudgeSurface, string> = {
 	pause: "an active story still has resolvable work",
 	drop: "the aggregate run still has unfinished stories",
@@ -804,6 +822,7 @@ export function formatUltragoalNudgeMessage(input: {
 		`Ultragoal try-harder nudge (${input.attempt}/${input.budget}) for ${input.goalId}: ${label} was refused before the normal gate.`,
 		`Resolving this is part of the goal, not a reason to stop. Try a different approach first: inspect the failure, run a focused test or replay, find local credentials/config if access is the blocker, split the obstacle with \`gjc ultragoal steer --kind add_subgoal\`, delegate an executor, or record concrete review blockers.`,
 		`Reason: ${reason}.`,
+		ULTRAGOAL_HUMAN_STOP_GUIDANCE,
 	].join("\n");
 }
 
@@ -824,7 +843,7 @@ async function consumeUltragoalNudge(input: {
 	const sessionId = input.sessionId?.trim() || (await ultragoalReadPaths(input.cwd)).sessionId;
 	if (!sessionId) return { nudged: false };
 	const plan = await readUltragoalPlan(input.cwd, sessionId);
-	if (!plan) return { nudged: false };
+	if (!plan || plan.humanCancelled) return { nudged: false };
 	const fence = await readUltragoalSuccessionFence(input.cwd, sessionId);
 	// A goal handed off to a successor run is not this run's resolvable work. Skip
 	// fenced goals while selecting, so a retained source-owned goal can still receive
@@ -1005,6 +1024,7 @@ export async function assertUltragoalPauseAllowed(cwd: string, agentDir?: string
 	throw new Error(
 		[
 			diagnostic.reason,
+			ULTRAGOAL_HUMAN_STOP_GUIDANCE,
 			"Resolvable blockers must be worked, not paused: investigate, `gjc ultragoal steer --kind add_subgoal`, delegate an executor, or `gjc ultragoal record-review-blockers`.",
 			'If the blocker is genuinely human-only, record `gjc ultragoal classify-blocker --classification human_blocked --evidence "<human-only dependency>"`, then record a clean bound `gjc ultragoal record-critic-verdict --terminus pause --classification-event-id <eventId> --verdict OKAY --evidence "<critic evidence>"` before pausing.',
 		].join("\n"),
@@ -1031,7 +1051,7 @@ export async function assertUltragoalDropAllowed(input: {
 		({ paths, sessionId } = await ultragoalReadPaths(input.cwd));
 	} catch (error) {
 		throw new Error(
-			`Unable to classify Ultragoal drop (durable state unreadable): ${error instanceof Error ? error.message : String(error)}`,
+			`Unable to classify Ultragoal drop (durable state unreadable): ${error instanceof Error ? error.message : String(error)}\n${ULTRAGOAL_HUMAN_STOP_GUIDANCE}`,
 		);
 	}
 	if (sessionId === null) return;
@@ -1040,7 +1060,7 @@ export async function assertUltragoalDropAllowed(input: {
 	} catch (error) {
 		if (isEnoent(error)) return;
 		throw new Error(
-			`Unable to classify Ultragoal drop (durable state present but unreadable): ${error instanceof Error ? error.message : String(error)}`,
+			`Unable to classify Ultragoal drop (durable state present but unreadable): ${error instanceof Error ? error.message : String(error)}\n${ULTRAGOAL_HUMAN_STOP_GUIDANCE}`,
 		);
 	}
 	let plan: UltragoalPlan | null;
@@ -1048,14 +1068,16 @@ export async function assertUltragoalDropAllowed(input: {
 		plan = await readUltragoalPlan(input.cwd, sessionId);
 	} catch (error) {
 		throw new Error(
-			`Unable to classify Ultragoal drop (goals.json unreadable): ${error instanceof Error ? error.message : String(error)}`,
+			`Unable to classify Ultragoal drop (goals.json unreadable): ${error instanceof Error ? error.message : String(error)}\n${ULTRAGOAL_HUMAN_STOP_GUIDANCE}`,
 		);
 	}
 	if (!plan) {
-		throw new Error("Unable to classify Ultragoal drop: durable state exists but goals.json is missing or empty.");
+		throw new Error(
+			`Unable to classify Ultragoal drop: durable state exists but goals.json is missing or empty.\n${ULTRAGOAL_HUMAN_STOP_GUIDANCE}`,
+		);
 	}
 	// Out of scope: per-story mode drops keep today's behavior.
-	if (plan.gjcGoalMode !== "aggregate") return;
+	if (plan.humanCancelled || plan.gjcGoalMode !== "aggregate") return;
 	// A real give-up requires an active aggregate goal to actually be abandoned. With no
 	// current goal-mode goal (or a non-active one), `drop` is a no-op/reset before a fresh
 	// `create`, never a give-up — so it is left un-nudged.

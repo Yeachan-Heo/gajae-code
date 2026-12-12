@@ -715,6 +715,16 @@ request cannot succeed until the session restarts on a current gjc.
 an SDK-core implementation detail. The raw hatch validates operation names and
 adapter dispositions up front and never renders endpoint-disclosure results.
 
+### Human goal stop
+
+An operator terminal abort targets the selected execution, not the durable Ultragoal workflow. `/goal pause` and `/goal drop` disable only inline continuation. To abandon the run, enter `/goal drop --force` directly in the owning interactive TUI and confirm the prompt there.
+
+There is no force-drop equivalent in the raw SDK CLI, Broker `session.control`, SDK `mode.goal.operate`, ACP, MCP or the model `goal` tool. A caller can supply `--confirm` and an idempotency key without human involvement.
+
+Durable cancellation must commit before terminal abort is dispatched. A persistence failure prevents abort dispatch and requires retrying the human stop. Cancellation records a ledger event, discards pending create requests, disables automatic continuation, drops the inline goal and demotes the workflow. Goals and receipts remain intact; unfinished goals are not marked complete. A cancelled run cannot be resumed or recreated by status, restore or compaction recovery; a new explicit start requires a new session.
+
+Cancellation alone does not prove execution stopped. The TUI requests terminal abort with owned scope. With `GJC_SDK_DISABLE=1` and no notification host, it uses local owned-scope abort and can report both the turn and owned work stopped when the turn settles and owned-work registration proof is complete. An absent turn, missing proof, timeout or unavailable abort does not establish that owned work stopped. Independently requested work is not globally cancelled.
+
 ## Lossless prompt results
 
 `turn.result` with `kind: "prompt"` reports `admitted`, `accepted`, `in_flight`,

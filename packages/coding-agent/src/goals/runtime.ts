@@ -10,6 +10,8 @@ import {
 } from "./state";
 
 export interface GoalRuntimeHost {
+	assertCanActivate?(): Promise<void>;
+	canContinue?(): boolean;
 	getState(): GoalModeState | undefined;
 	setState(state: GoalModeState | undefined): void;
 	getCurrentUsage(): GoalTokenUsage;
@@ -259,6 +261,7 @@ export class GoalRuntime {
 	}
 
 	async onThreadResumed(): Promise<GoalModeState | undefined> {
+		if (this.#host.canContinue?.() === false) return undefined;
 		const state = this.#getStateClone();
 		if (!state) return undefined;
 		if (state.goal.status === "active") {
@@ -334,6 +337,7 @@ export class GoalRuntime {
 	async createGoal(input: { objective: string; provenance?: Goal["provenance"] }): Promise<GoalModeState> {
 		const objective = validateGoalObjective(input.objective, "create");
 		return await this.#withAccounting(async () => {
+			await this.#host.assertCanActivate?.();
 			const existing = this.#getStateClone();
 			if (existing?.goal && existing.goal.status !== "dropped" && existing.goal.status !== "complete") {
 				throw new Error("cannot create a new goal because this session already has a goal");
@@ -349,6 +353,7 @@ export class GoalRuntime {
 	async replaceGoal(input: { objective: string }): Promise<GoalModeState> {
 		const objective = validateGoalObjective(input.objective, "replace");
 		return await this.#withAccounting(async () => {
+			await this.#host.assertCanActivate?.();
 			const existing = this.#getStateClone();
 			if (!existing?.enabled || !isAccountingStatus(existing.goal)) {
 				throw new Error("cannot replace goal because no goal is active");
@@ -363,6 +368,7 @@ export class GoalRuntime {
 
 	async resumeGoal(): Promise<GoalModeState> {
 		return await this.#withAccounting(async () => {
+			await this.#host.assertCanActivate?.();
 			const state = this.#getStateClone();
 			if (!state?.goal) throw new Error("No paused goal.");
 			if (state.goal.status === "complete") throw new Error("Goal is already complete.");
@@ -438,11 +444,13 @@ export class GoalRuntime {
 	}
 
 	buildActivePrompt(): string | undefined {
+		if (this.#host.canContinue?.() === false) return undefined;
 		const state = this.#getStateClone();
 		return state?.enabled && state.goal.status === "active" ? renderGoalPrompt("active", state.goal) : undefined;
 	}
 
 	buildContinuationPrompt(): string | undefined {
+		if (this.#host.canContinue?.() === false) return undefined;
 		const state = this.#getStateClone();
 		return state?.enabled && state.goal.status === "active"
 			? renderGoalPrompt("continuation", state.goal)

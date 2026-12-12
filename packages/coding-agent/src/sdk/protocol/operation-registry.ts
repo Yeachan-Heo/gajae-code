@@ -87,7 +87,7 @@ const controls = [
 	["C08", "workflow.plan_approve", "Approve a workflow plan."],
 	["C09", "skill.invoke", "Invoke a skill."],
 	["C10", "mode.plan.set", "Set plan mode."],
-	["C11", "mode.goal.operate", "Operate goal mode."],
+	["C11", "mode.goal.operate", "Operate goal mode. Force drop is unavailable through the SDK."],
 	["C12", "todo.replace", "Replace the session todo list."],
 	["C13", "model.set", "Set the active model, optionally promoting its effective thinking level as the default."],
 	["C14", "model.cycle", "Cycle the active model."],

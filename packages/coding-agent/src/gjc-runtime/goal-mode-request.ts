@@ -12,6 +12,7 @@ import {
 import { sessionStateDir, sessionUltragoalDir } from "./session-layout";
 import { resolveGjcSessionForRead, resolveGjcSessionForWrite, writeSessionActivityMarker } from "./session-resolution";
 import { removeFileAudited, writeJsonAtomic } from "./state-writer";
+import { isUltragoalRunCancelled } from "./ultragoal-cancellation";
 
 export const GJC_SESSION_FILE_ENV = "GJC_SESSION_FILE";
 export const GJC_SESSION_ID_ENV = "GJC_SESSION_ID";
@@ -44,6 +45,7 @@ export type CurrentSessionGoalModeWriteResult =
 	| { status: "updated"; goal: Goal; sessionFile: string };
 
 interface UltragoalPlanShape {
+	humanCancelled?: unknown;
 	gjcObjective?: unknown;
 	goals?: Array<{ id?: unknown }>;
 }
@@ -60,6 +62,15 @@ function requestPath(cwd: string, sessionId: string): string {
 
 function ultragoalGoalsPath(cwd: string, sessionId: string): string {
 	return path.join(sessionUltragoalDir(cwd, sessionId), "goals.json");
+}
+
+export async function clearPendingGoalModeRequest(cwd: string, sessionId: string): Promise<void> {
+	await removeFileAudited(requestPath(cwd, sessionId), {
+		cwd,
+		audit: { category: "prune", verb: "remove", owner: "gjc-runtime", sessionId },
+	}).catch(error => {
+		if (!isEnoent(error)) throw error;
+	});
 }
 
 function isCreateGoalsArg(value: string): boolean {
@@ -114,6 +125,8 @@ export async function writePendingGoalModeRequest(input: {
 		input.sessionId?.trim() ||
 		resolveGjcSessionForWrite(input.cwd, { envSessionId: process.env.GJC_SESSION_ID }).gjcSessionId;
 	const sessionId = resolvedSessionId;
+	if (await isUltragoalRunCancelled(input.cwd, sessionId))
+		throw new Error("Ultragoal was cancelled by the human operator; refusing goal activation.");
 	const request: PendingGoalModeRequest = {
 		version: REQUEST_VERSION,
 		kind: "goal_mode_request",
@@ -186,6 +199,7 @@ function nextSessionEntryId(entries: readonly SessionEntry[]): string {
 }
 
 export async function writeCurrentSessionGoalModeState(input: {
+	cwd?: string;
 	sessionFile?: string | null;
 	objective: string;
 	provenance?: Goal["provenance"];
@@ -201,6 +215,13 @@ export async function writeCurrentSessionGoalModeState(input: {
 	if (fileEntries.length === 0) return { status: "unavailable", reason: "empty_session_file" };
 
 	const requestedProvenance = input.provenance;
+	if (
+		input.cwd &&
+		requestedProvenance?.source === "ultragoal" &&
+		(await isUltragoalRunCancelled(input.cwd, requestedProvenance.runId))
+	) {
+		throw new Error("Ultragoal was cancelled by the human operator; refusing goal activation.");
+	}
 	const context = buildSessionContext(entries);
 	const existingGoal = goalFromModeData(context.modeData);
 	if ((context.mode === "goal" || context.mode === "goal_paused") && isNonTerminalGoal(existingGoal)) {
@@ -238,6 +259,10 @@ export async function consumePendingGoalModeRequest(
 		? { gjcSessionId: currentSessionId.trim() }
 		: await resolveGjcSessionForRead(cwd, { envSessionId: process.env.GJC_SESSION_ID });
 	const filePath = requestPath(cwd, session.gjcSessionId);
+	if (await isUltragoalRunCancelled(cwd, session.gjcSessionId)) {
+		await clearPendingGoalModeRequest(cwd, session.gjcSessionId);
+		return null;
+	}
 	let raw: unknown;
 	try {
 		raw = await Bun.file(filePath).json();

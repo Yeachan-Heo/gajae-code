@@ -286,6 +286,11 @@ export class GoalModeController {
 		options?: { recoveryHydration?: boolean },
 	): Promise<boolean> {
 		const recoveryHydration = options?.recoveryHydration === true;
+		if (await this.ctx.session.isGoalRunCancelled()) {
+			this.ctx.session.setGoalModeState(undefined);
+			await this.exit({ reason: "dropped", silent: true });
+			return sessionContext.mode === "goal" || sessionContext.mode === "goal_paused";
+		}
 		const goalEnabled = this.ctx.session.settings.get("goal.enabled");
 		if (!goalEnabled && (sessionContext.mode === "goal" || sessionContext.mode === "goal_paused")) {
 			if (recoveryHydration) return false;
@@ -330,7 +335,7 @@ export class GoalModeController {
 		const pendingGoal = goalEnabled
 			? await consumePendingGoalModeRequest(this.ctx.sessionManager.getCwd(), this.ctx.sessionManager.getSessionId())
 			: null;
-		if (!pendingGoal) return false;
+		if (!pendingGoal || (await this.ctx.session.isGoalRunCancelled())) return false;
 		await this.enter({ objective: pendingGoal.objective, provenance: pendingGoal.provenance, silent: true });
 		this.scheduleContinuation();
 		return true;
@@ -338,6 +343,7 @@ export class GoalModeController {
 
 	async handleCommand(rest?: string): Promise<void> {
 		try {
+			if (rest?.trim() === "drop --force") return await this.#drop(true);
 			if (this.ctx.planModeActive) return this.ctx.showWarning("Exit plan mode first.");
 			if (!this.ctx.session.settings.get("goal.enabled"))
 				return this.ctx.showWarning("Goal mode is disabled. Enable it in settings (goal.enabled).");
@@ -529,7 +535,8 @@ export class GoalModeController {
 			case "resume":
 				return await this.#resume();
 			case "drop":
-				return await this.#drop();
+				if (rest && rest !== "--force") return this.ctx.showWarning("Usage: /goal drop [--force]");
+				return await this.#drop(rest === "--force");
 		}
 	}
 
@@ -575,12 +582,34 @@ export class GoalModeController {
 		this.scheduleContinuation();
 	}
 
-	async #drop(): Promise<void> {
+	async #drop(force = false): Promise<void> {
+		if (force) {
+			if (
+				!(await this.ctx.showHookConfirm(
+					"Stop and drop this goal?",
+					"Stop the current turn and its exact owned background work, disable automatic continuation, and abandon any associated Ultragoal run? The plan and ledger are retained; unfinished work is not marked complete.",
+				))
+			)
+				return;
+			this.cancelContinuation();
+			const result = (await this.ctx.session.forceDropGoal()) as {
+				execution?: { turn?: string; ownedWork?: string };
+			};
+			await this.exit({ reason: "dropped", silent: true });
+			if (result.execution?.turn === "stopped" && result.execution?.ownedWork === "stopped") {
+				this.ctx.showStatus("Goal dropped. Execution and its exact owned work stopped.");
+			} else {
+				this.ctx.showWarning(
+					"Goal dropped and automatic continuation disabled. Execution termination is uncertain; do not assume the turn or its owned work stopped.",
+				);
+			}
+			return;
+		}
 		if (!this.#enabled && !this.#getPausedState()) return this.ctx.showWarning("No goal to drop.");
 		if (
 			!(await this.ctx.showHookConfirm(
 				"Drop goal?",
-				"This removes the goal record. Accumulated usage stays in the session log.",
+				"Remove the inline goal? This does not interrupt the running turn or cancel the durable Ultragoal plan. Accumulated usage stays in the session log.",
 			))
 		)
 			return;
