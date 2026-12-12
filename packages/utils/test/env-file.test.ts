@@ -207,6 +207,24 @@ describe("projectEnvSnapshot quoted declarations", () => {
 		expect(snapshot.dynamic.has("GJC_CODING_AGENT_DIR")).toBe(true);
 	});
 
+	test("names no text for an expanded key that its readings spell differently", () => {
+		const cwd = tempDir("gjc-env-disagree-");
+		const layers = [
+			"GJC_SAME=$HOME",
+			// Bun reads the first line, the line parser the one inside the quotes.
+			`GJC_HIDDEN=\${UNSET:-project}`,
+			'NOTE="',
+			"GJC_HIDDEN=$HOME",
+			'"',
+		];
+		fs.writeFileSync(path.join(cwd, ".env"), `${layers.join("\n")}\n`);
+		const snapshot = projectEnvSnapshot(cwd);
+		expect(snapshot.dynamic.has("GJC_HIDDEN")).toBe(true);
+		expect(snapshot.values.GJC_HIDDEN).toBe("");
+		expect(snapshot.dynamic.has("GJC_SAME")).toBe(true);
+		expect(snapshot.values.GJC_SAME).toBe("$HOME");
+	});
+
 	test("does not mark an escaped dollar dynamic", () => {
 		const cwd = tempDir("gjc-env-escaped-dollar-");
 		fs.writeFileSync(path.join(cwd, ".env"), "LITERAL=\\$UNSET\nREAL=$UNSET\nTICK=`UNSET`\n");
@@ -389,6 +407,34 @@ describe("projectEnvSnapshot agreement with Bun autoload", () => {
 			);
 		}
 	}, 60_000);
+
+	test("keeps covering a Bun-loaded layer after env.ts fills a mode variable the project left empty", async () => {
+		const cwd = tempDir("gjc-env-empty-mode-");
+		const home = tempDir("gjc-env-empty-mode-home-");
+		fs.writeFileSync(path.join(cwd, ".env.production"), "BUN_ENV=\nBUN_ENV:x\nA=1\rK=v\r");
+		const probe = path.join(home, "probe.ts");
+		await Bun.write(
+			probe,
+			`import ${JSON.stringify(path.resolve(import.meta.dir, "../src/env.ts"))};\n` +
+				`import { projectEnvSnapshot } from ${JSON.stringify(path.resolve(import.meta.dir, "../src/env-file.ts"))};\n` +
+				`console.log(JSON.stringify([process.env.BUN_ENV, process.env.K, projectEnvSnapshot().values.K]));\n`,
+		);
+		const proc = Bun.spawn([process.execPath, probe], {
+			cwd,
+			env: {
+				PATH: process.env.PATH ?? "",
+				HOME: home,
+				USERPROFILE: home,
+				GJC_CODING_AGENT_DIR: home,
+				NODE_ENV: "production",
+			},
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+		expect(await proc.exited, stderr).toBe(0);
+		expect(JSON.parse(stdout)).toEqual(["x", "v", "v"]);
+	});
 
 	test("keeps covering a Bun-loaded layer after env.ts installs NODE_ENV from the agent dotenv", async () => {
 		const cwd = tempDir("gjc-env-agent-mode-");

@@ -13,6 +13,7 @@ import {
 	parseShellEnvFile,
 	projectEnvLayerFiles,
 	projectEnvSnapshot,
+	recordUserInstalledEnv,
 } from "./env-file";
 
 // Re-exported so the public surface of this module is unchanged.
@@ -451,6 +452,7 @@ for (const file of [projectSnapshot.loadedValues, agentEnv, piEnv, homeEnv, home
 		if (launcherOnlyKeys.has(canonicalEnvKey(key))) continue;
 		if (!Bun.env[key]) {
 			Bun.env[key] = file[key];
+			if (file !== projectSnapshot.loadedValues) recordUserInstalledEnv(key, file[key]);
 		}
 	}
 }
