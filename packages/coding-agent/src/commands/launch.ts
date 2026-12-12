@@ -10,6 +10,7 @@ import { writeCoordinatorAtomic } from "../coordinator-mcp/durability";
 import { launchDefaultTmuxIfNeeded } from "../gjc-runtime/launch-tmux";
 import {
 	type GjcLaunchWorktreePlan,
+	LaunchWorktreeRefusal,
 	type PreparedLaunchWorktree,
 	parseLaunchWorktreeMode,
 	planLaunchWorktree,
@@ -66,9 +67,9 @@ export async function persistCoordinatorLaunchFailure(
 	await writeCoordinatorAtomic(stateFile, `${JSON.stringify(payload, null, 2)}\n`);
 }
 
-function worktreeInUseError(worktreePath: string, occupant?: string): Error {
+function worktreeInUseError(worktreePath: string, occupant?: string): LaunchWorktreeRefusal {
 	const holder = occupant ? `session ${occupant}` : "another launch";
-	return new Error(
+	return new LaunchWorktreeRefusal(
 		`worktree_in_use:${worktreePath} is already held by ${holder}. ` +
 			"Use gjc --worktree <name> for a separate checkout, or stop that session.",
 	);
@@ -166,7 +167,10 @@ export default class Index extends Command {
 		} catch (error) {
 			await reservation?.release();
 			await persistCoordinatorLaunchFailure(error, process.cwd());
-			throw error;
+			if (!(error instanceof LaunchWorktreeRefusal)) throw error;
+			process.stderr.write(`${error.message}\n`);
+			process.exitCode = 1;
+			return;
 		}
 		try {
 			if (launch.worktree.enabled) {
