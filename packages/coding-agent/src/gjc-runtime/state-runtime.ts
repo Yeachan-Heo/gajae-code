@@ -4018,14 +4018,35 @@ async function assertDeepInterviewExecutionLineage(
 		const upstreamState = migrateWorkflowState(upstreamRead.value, upstream).state;
 		if (upstreamState.version !== WORKFLOW_STATE_VERSION)
 			throw new StateCommandError(2, "execution handoff requires current upstream workflow state version");
-		// The newly written callee points back to the caller, not to an earlier ancestor.
-		if (
-			caller === "ralplan" &&
-			currentSkill === caller &&
-			upstream === "ultragoal" &&
-			(await isPendingRalplanReentry(cwd, sessionId, existingCaller, upstreamRead.value))
-		)
-			return;
+		if (caller === "ralplan" && currentSkill === caller && upstream === "ultragoal") {
+			if (await isPendingRalplanReentry(cwd, sessionId, existingCaller, upstreamRead.value)) return;
+			// A completed return can retain the earlier RP→UG edge. Only the authenticated
+			// direct return belongs to the active plan; do not follow its historical reverse edge.
+			if (upstreamState.handoff_from === caller) {
+				const at = existingCaller.handoff_at;
+				if (
+					existingCaller.active !== true ||
+					existingCaller.handoff_from !== upstream ||
+					typeof at !== "string" ||
+					!at.trim() ||
+					upstreamState.active !== false ||
+					upstreamState.current_phase !== "handoff" ||
+					upstreamState.handoff_to !== caller ||
+					upstreamState.handoff_at !== at ||
+					!(await handoffReceiptMatches(
+						upstreamState.receipt,
+						upstream,
+						upstreamPath,
+						activeStateFile(cwd, sessionId),
+						`${upstream}:handoff:${caller}:${at}`,
+						at,
+					)) ||
+					(await warnAndAuditOutOfBandIfNeeded(cwd, sessionId, upstreamPath, upstream))
+				)
+					throw new StateCommandError(2, "execution handoff cannot authenticate Ultragoal return lineage");
+				return;
+			}
+		}
 		if (upstream === "ralplan" && !(await verifiedRalplanFinalEvidence(cwd, sessionId, upstreamState)))
 			throw new StateCommandError(2, "execution handoff cannot traverse a stuck or unverifiable Ralplan final");
 		if (upstream === "deep-interview") {

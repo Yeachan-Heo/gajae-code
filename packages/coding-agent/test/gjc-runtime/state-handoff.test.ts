@@ -3261,31 +3261,71 @@ describe("gjc state handoff regression: lineage cleanup (#8330)", () => {
 		});
 	});
 
+	async function prepareReturnedPlan(cwd: string) {
+		const sessionId = TEST_SESSION_ID;
+		const rpPath = modeStatePath(cwd, sessionId, "ralplan");
+		const ugPath = modeStatePath(cwd, sessionId, "ultragoal");
+		await writeJson(ugPath, {
+			skill: "ultragoal",
+			version: WORKFLOW_STATE_VERSION,
+			active: true,
+			current_phase: "executing",
+		});
+		const returned = await runNativeStateCommand(["handoff", "--mode", "ultragoal", "--to", "ralplan"], cwd);
+		expect(returned.status, returned.stderr).toBe(0);
+		const returnAt = (await readJson(rpPath))!.handoff_at as string;
+		await Bun.write(path.join(cwd, ".gjc", "config.yml"), "gjc:\n  ralplan:\n    autoHandoff: ultragoal\n");
+		const seed = await runNativeRalplanCommand(["--json", "revise the returned plan"], cwd);
+		expect(seed.status, seed.stderr).toBe(0);
+		const runId = parseRequiredJson(seed.stdout, "ralplan seed stdout").run_id as string;
+		const artifact = path.join(cwd, "final.md");
+		await Bun.write(artifact, "# Revised final plan\n");
+		const final = await runNativeRalplanCommand(
+			["--write", "--stage", "final", "--stage_n", "1", "--artifact", artifact, "--run-id", runId, "--json"],
+			cwd,
+		);
+		expect(final.status, final.stderr).toBe(0);
+		return { sessionId, rpPath, ugPath, returnAt };
+	}
+
+	it("hands off an amended plan without replaying a completed UG->RP return with a stale reverse edge", async () => {
+		await withTempCwd(async cwd => {
+			const { rpPath, ugPath, returnAt } = await prepareReturnedPlan(cwd);
+			const returned = (await readJson(ugPath))!;
+			const historical = {
+				...returned,
+				handoff_from: "ralplan",
+				upstream_handoff_at: new Date(Date.parse(returnAt) - 1000).toISOString(),
+			};
+			const args = ["handoff", "--mode", "ralplan", "--to", "ultragoal", "--json"];
+			const receipt = { ...(returned.receipt as Record<string, unknown>), mutation_id: "unrelated" };
+			await writeJson(ugPath, stampWorkflowEnvelopeChecksum({ ...historical, receipt }, ugPath));
+			const rejected = await runNativeStateCommand(args, cwd);
+			expect(rejected.status, rejected.stderr).toBe(2);
+			expect(rejected.stderr).toContain("cannot authenticate Ultragoal return lineage");
+			expect(await readJson(rpPath)).toMatchObject({
+				active: true,
+				handoff_from: "ultragoal",
+				handoff_at: returnAt,
+			});
+
+			await writeJson(ugPath, stampWorkflowEnvelopeChecksum(historical, ugPath));
+			const forward = await runNativeStateCommand(args, cwd);
+			expect(forward.status, forward.stderr).toBe(0);
+			const plan = (await readJson(rpPath))!;
+			expect(plan).toMatchObject({ active: false, handoff_to: "ultragoal" });
+			expect(plan.handoff_from).toBeUndefined();
+			expect(await readJson(ugPath)).toMatchObject({
+				active: true,
+				handoff_from: "ralplan",
+				handoff_at: plan.handoff_at,
+			});
+		});
+	});
+
 	it("recovers RP->UG after the callee write with a distinct UG->RP return timestamp", async () => {
 		await withTempCwd(async cwd => {
-			const sessionId = TEST_SESSION_ID;
-			const rpPath = modeStatePath(cwd, sessionId, "ralplan");
-			const ugPath = modeStatePath(cwd, sessionId, "ultragoal");
-			await writeJson(ugPath, {
-				skill: "ultragoal",
-				version: WORKFLOW_STATE_VERSION,
-				active: true,
-				current_phase: "executing",
-			});
-			const returned = await runNativeStateCommand(["handoff", "--mode", "ultragoal", "--to", "ralplan"], cwd);
-			expect(returned.status, returned.stderr).toBe(0);
-			const returnAt = (await readJson(rpPath))!.handoff_at as string;
-			await fs.writeFile(path.join(cwd, ".gjc", "config.yml"), "gjc:\n  ralplan:\n    autoHandoff: ultragoal\n");
-			const seed = await runNativeRalplanCommand(["--json", "revise the returned plan"], cwd);
-			expect(seed.status, seed.stderr).toBe(0);
-			const runId = parseRequiredJson(seed.stdout, "ralplan seed stdout").run_id as string;
-			const artifact = path.join(cwd, "final.md");
-			await fs.writeFile(artifact, "# Revised final plan\n");
-			const final = await runNativeRalplanCommand(
-				["--write", "--stage", "final", "--stage_n", "1", "--artifact", artifact, "--run-id", runId, "--json"],
-				cwd,
-			);
-			expect(final.status, final.stderr).toBe(0);
+			const { sessionId, rpPath, ugPath, returnAt } = await prepareReturnedPlan(cwd);
 
 			const args = ["handoff", "--mode", "ralplan", "--to", "ultragoal", "--json"];
 			const handoffAt = new Date(Date.parse(returnAt) + 1000).toISOString();
