@@ -508,6 +508,44 @@ describe("connection-owned parent spawn admission", () => {
 		}
 	});
 
+	it("rejects a reservation for another incarnation before caching or dispatching it", async () => {
+		const f = await fixture("supported", true);
+		const authority = new RouterSubsessionParentAuthority(f.parentConnection, f.router, f.cwd);
+		const prepare = spyOn(f.parentConnection, "prepareTurn");
+		try {
+			const child = await authority.spawn({ requestKey: "reservation-pin", prompt: "start" });
+			const { result } = (await f.parentConnection.childAuthority(child.sessionId)) as {
+				result: { pin: { processIncarnation: string } };
+			};
+			const pin = { ...result.pin, processIncarnation: `${result.pin.processIncarnation}-other` };
+			prepare.mockResolvedValueOnce({ ok: true, result: { pin, clientRef: "foreign" } });
+			const attempts = f.seedAttempts.length;
+			await expect(child.prompt("continue", "next")).rejects.toMatchObject({ code: "not_owned" });
+			expect(f.seedAttempts).toHaveLength(attempts);
+			const turn = await child.prompt("continue", "next");
+			expect(prepare).toHaveBeenCalledTimes(2);
+			expect(await child.cancelTurn(turn)).toBe("cancelled");
+		} finally {
+			prepare.mockRestore();
+			await f.dispose();
+		}
+	});
+
+	it("returns stale_turn for a superseded reserved run without aborting its successor", async () => {
+		const f = await fixture("supported", true);
+		const authority = new RouterSubsessionParentAuthority(f.parentConnection, f.router, f.cwd);
+		try {
+			const child = await authority.spawn({ requestKey: "stale-run", prompt: "start" });
+			const turn = await child.prompt("continue", "next");
+			f.setRouterResult({ status: "in_flight", clientRef: "other", commandId: "other", turnId: "other" });
+			await expect(child.cancelTurn({ ...turn, turnId: "other" })).rejects.toMatchObject({ code: "not_owned" });
+			expect(await child.cancelTurn(turn)).toBe("stale_turn");
+			expect(f.seedAborts).toEqual([]);
+		} finally {
+			await f.dispose();
+		}
+	});
+
 	it("does not adopt a replacement Router attachment or transfer ownership to its observer", async () => {
 		const f = await fixture("supported", true);
 		const authority = new RouterSubsessionParentAuthority(f.parentConnection, f.router, f.cwd);

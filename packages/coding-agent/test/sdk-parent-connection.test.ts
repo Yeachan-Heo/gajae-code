@@ -199,6 +199,32 @@ describe("persistent parent Broker connection", () => {
 		}
 	});
 
+	for (const reply of [
+		null,
+		{ ok: false, error: { code: "not_owned" } },
+		{ result: { enrolled: true } },
+		{ ok: true, enrolled: true },
+		{ ok: true, result: { enrolled: false } },
+		{ ok: true, result: { enrolled: "true" } },
+	]) {
+		it(`revokes the connection on a fulfilled but invalid enrollment: ${JSON.stringify(reply)}`, async () => {
+			const f = await fixture();
+			const connection = new PersistentParentBrokerConnection(f.root, "parent", f.cwd, f.grant);
+			const request = spyOn(SdkClient.prototype, "global").mockResolvedValueOnce(reply);
+			try {
+				await expect(connection.connect()).rejects.toThrow("enrollment failed");
+				expect(() => connection.assertCurrent()).toThrow("revoked");
+				expect(() => f.grant.capability).toThrow("revoked");
+				await expect(connection.connect()).rejects.toThrow("revoked");
+				expect(request).toHaveBeenCalledTimes(1);
+			} finally {
+				request.mockRestore();
+				await connection.close();
+				await f.dispose();
+			}
+		});
+	}
+
 	it("service enrolls once before spawn, retains the socket through children, and revokes on disposal", async () => {
 		const f = await fixture();
 		const connection = new PersistentParentBrokerConnection(f.root, "parent", f.cwd, f.grant);
