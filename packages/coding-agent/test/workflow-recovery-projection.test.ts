@@ -225,6 +225,44 @@ describe("workflow recovery projection (#4560)", () => {
 		}
 	});
 
+	it("recovers an unindexed Critic before fresh review and blocks unverifiable orphans", async () => {
+		const runId = "orphan-critic";
+		const runDir = ralplanRunDir(tempDir.path(), runId);
+		await Bun.write(path.join(runDir, "stage-01-planner.md"), FINAL_PLAN);
+		await Bun.write(
+			path.join(runDir, "index.jsonl"),
+			[
+				{
+					stage: "planner",
+					stage_n: 1,
+					path: "stage-01-planner.md",
+					sha256: crypto.createHash("sha256").update(FINAL_PLAN).digest("hex"),
+				},
+				{ stage: "architect", stage_n: 2, path: "stage-02-architect.md" },
+			]
+				.map(row => JSON.stringify(row))
+				.join("\n"),
+		);
+		await Bun.write(
+			path.join(tempDir.path(), ".gjc", `_session-${SESSION_ID}`, "state", "ralplan-state.json"),
+			JSON.stringify({ run_id: runId }),
+		);
+		const artifactPath = path.join(runDir, "stage-02-critic.md");
+		const content = "## Verdict\n**OKAY**\n";
+		await Bun.write(artifactPath, content);
+		const projection = await projectLatestRalplanRun({ cwd: tempDir.path(), sessionId: SESSION_ID });
+		expect(projection?.nextAction.actionClass).toBe("run-plan-review");
+		expect(projection?.nextAction.detail).toContain("gjc ralplan --write");
+		expect(projection?.nextAction.detail).toContain("--stage_n 2");
+		expect(projection?.nextAction.detail).toContain("--lane-verdict OKAY");
+		expect(projection?.nextAction.detail).toContain(artifactPath);
+		expect(projection?.nextAction.detail).toContain(crypto.createHash("sha256").update(content).digest("hex"));
+		await Bun.write(artifactPath, "## Verdict\n**OKAY**\n## Verdict\n**REJECT**\n");
+		const blocked = await projectLatestRalplanRun({ cwd: tempDir.path(), sessionId: SESSION_ID });
+		expect(blocked?.nextAction.actionClass).toBe("awaiting-approval");
+		expect(blocked?.nextAction.detail).toContain("recovery blocker");
+	});
+
 	it("rejects a ralplan run reached through a symlinked ancestor directory", async () => {
 		// Regression for #4560 review P1-6: checking only the leaf run directory
 		// let a symlinked ancestor relocate the effective recovery root.

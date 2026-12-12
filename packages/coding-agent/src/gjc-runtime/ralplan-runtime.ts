@@ -1389,15 +1389,15 @@ async function applyLaneVerdictUpdate(
 			let existing: Record<string, unknown> = existingRead.kind === "valid" ? existingRead.value : {};
 			if (expectedActiveRunId !== undefined && existing.run_id !== expectedActiveRunId) return false;
 			if (replayContent !== undefined) {
-				// A historical receipt remains replayable, but only the current indexed
-				// stage may repair routing state. Re-read under the state lock rather
+				// Same-pass sibling receipts remain replayable without replacing their
+				// routing projection. Re-read under the state lock rather
 				// than trusting the earlier deduplication snapshot.
 				if (typeof existing.run_id !== "string") return false;
 				const index = await loadRalplanIndexForCap(cwd, sessionId, existing.run_id);
 				const latest = index.rows.at(-1);
 				if (
-					latest?.stage !== update.lane ||
-					latest.stageN !== update.stageN ||
+					(latest?.stage !== "architect" && latest?.stage !== "critic") ||
+					latest?.stageN !== update.stageN ||
 					index.rows.some(row => (row.stageN ?? 0) > update.stageN) ||
 					(typeof existing.last_review_verdict_stage_n === "number" &&
 						existing.last_review_verdict_stage_n > update.stageN)
@@ -1431,6 +1431,7 @@ async function applyLaneVerdictUpdate(
 						"cannot repair ralplan review without a matching artifact-bound lane verdict",
 					);
 				}
+				if (latest.stage !== update.lane) return true;
 			}
 			Object.assign(existing, {
 				last_review_verdict: update.verdict,

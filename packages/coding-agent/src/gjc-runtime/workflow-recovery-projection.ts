@@ -278,6 +278,56 @@ interface RalplanProjectionRow {
 	planning_stuck?: unknown;
 }
 
+/** Discover the artifact-before-index crash gap before spending another lane pass. */
+async function orphanCriticRecovery(
+	input: RalplanProjectionInput,
+	runDir: string,
+	plansRoot: string,
+	rows: RalplanProjectionRow[],
+): Promise<WorkflowRecoveryProjection["nextAction"] | undefined> {
+	const blocker: WorkflowRecoveryProjection["nextAction"] = {
+		actionClass: "awaiting-approval",
+		detail:
+			"Critic artifact recovery blocker: interrupted artifacts are ambiguous or unverifiable. Stop and report; do not start a fresh review.",
+	};
+	let names: string[];
+	try {
+		names = await fs.readdir(runDir);
+	} catch {
+		return blocker;
+	}
+	const latestStageN = Math.max(0, ...rows.map(row => (typeof row.stage_n === "number" ? row.stage_n : 0)));
+	const candidates = names.filter(name => {
+		const match = /^stage-(\d{2,3})-critic\.md$/.exec(name);
+		if (!match) return false;
+		const stageN = Number(match[1]);
+		return (
+			stageN >= latestStageN &&
+			stageN >= 1 &&
+			stageN <= 999 &&
+			name === `stage-${String(stageN).padStart(2, "0")}-critic.md` &&
+			!rows.some(row => row.stage === "critic" && row.stage_n === stageN)
+		);
+	});
+	if (candidates.length === 0) return undefined;
+	if (candidates.length !== 1) return blocker;
+	const artifactPath = await resolveRalplanArtifactPath(runDir, candidates[0], plansRoot);
+	const artifact = artifactPath ? await readArtifactWithDigest(artifactPath) : undefined;
+	if (!artifact || !artifactPath) return blocker;
+	const sections = [...artifact.text.matchAll(/^## ([^\r\n]+)\r?\n\s*([^\r\n]+)/gm)].filter(
+		match => match[1].trim() === "Verdict",
+	);
+	const token = sections[0]?.[2].trim().match(/^(?:\*\*([A-Z]+)\*\*|`([A-Z]+)`|([A-Z]+))\.?$/);
+	const verdict = token?.[1] ?? token?.[2] ?? token?.[3];
+	if (sections.length !== 1 || !verdict || !["OKAY", "ITERATE", "REJECT"].includes(verdict)) return blocker;
+	const quote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
+	const stageN = Number(candidates[0].split("-")[1]);
+	return {
+		actionClass: "run-plan-review",
+		detail: `Recover the unindexed Critic receipt before any fresh lane spawn. Verify ${artifactPath} still has ${artifact.sha256}; replay unchanged bytes with gjc ralplan --write --run-id ${quote(input.runId)} --session-id ${quote(input.sessionId)} --stage critic --stage_n ${stageN} --artifact ${quote(artifactPath)} --lane-verdict ${verdict} --json. Require the returned lane_verdict and reload durable state before routing. If verification or replay fails, stop and report a recovery blocker; do not start a fresh review.`,
+	};
+}
+
 /**
  * Build a recovery projection from the newest complete Ralplan `final` stage
  * row of a run. Returns undefined when no parseable final artifact exists —
@@ -345,11 +395,15 @@ async function projectRalplanRunInternal(
 	const stage = typeof artifactRow.stage === "string" ? artifactRow.stage : "unknown";
 	const latestStage = typeof rows.at(-1)?.stage === "string" ? rows.at(-1)?.stage : undefined;
 	const planningStuck = rows.some(row => row.event === "planning_stuck" && row.planning_stuck === true);
+	const orphanRecovery =
+		!planningStuck && stage !== "final" ? await orphanCriticRecovery(input, runDir, plansRoot, rows) : undefined;
 	let nextAction: WorkflowRecoveryProjection["nextAction"];
 	if (planningStuck) {
 		nextAction = { actionClass: "awaiting-approval", detail: "planning-stuck" };
 	} else if (stage === "final") {
 		nextAction = { actionClass: "awaiting-approval" };
+	} else if (orphanRecovery) {
+		nextAction = orphanRecovery;
 	} else if (latestStage === "critic") {
 		const currentVerdict =
 			input.lastReviewVerdictLane === "critic" &&

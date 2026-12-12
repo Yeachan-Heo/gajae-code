@@ -3179,6 +3179,37 @@ describe("ralplan review lane budget rigor and receipts", () => {
 });
 
 describe("ralplan HUD lane verdict carriage", () => {
+	it("returns same-stage sibling verdicts without overwriting the latest projection", async () => {
+		for (const firstLane of ["architect", "critic"] as const) {
+			const root = await tempDir();
+			const runId = "sibling-replay";
+			const secondLane = firstLane === "architect" ? "critic" : "architect";
+			const content = { architect: "## Architectural Status\n**CLEAR**", critic: "## Verdict\n**OKAY**" };
+			const verdict = { architect: "CLEAR", critic: "OKAY" };
+			expect((await writeRalplanArtifact(root, runId, "planner", 1, "# plan")).status).toBe(0);
+			for (const lane of [firstLane, secondLane] as const) {
+				expect(
+					(await writeRalplanLaneVerdictArtifact(root, runId, lane, 2, content[lane], verdict[lane])).status,
+				).toBe(0);
+			}
+			const before = await fs.readFile(ralplanStatePath(root), "utf-8");
+			const replay = await writeRalplanLaneVerdictArtifact(
+				root,
+				runId,
+				firstLane,
+				2,
+				content[firstLane],
+				verdict[firstLane],
+			);
+			expect(replay.status).toBe(0);
+			expect(JSON.parse(replay.stdout ?? "{}").lane_verdict).toEqual({
+				lane: firstLane,
+				verdict: verdict[firstLane],
+			});
+			expect(await fs.readFile(ralplanStatePath(root), "utf-8")).toBe(before);
+		}
+	});
+
 	it("does not rewind a newer verdict or repair an obsolete indexed stage", async () => {
 		for (const newerVerdict of [true, false]) {
 			const root = await tempDir();
