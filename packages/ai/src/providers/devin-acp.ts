@@ -599,8 +599,9 @@ class DevinAcpBridge implements ProviderSessionState {
 		void this.#watchExit();
 	}
 
-	get exitError(): Error | null {
-		return this.#exitFailure();
+	get reusable(): boolean {
+		// A killed child may not have published its exit code yet.
+		return !this.#disposed && !this.#exitFailure();
 	}
 
 	/**
@@ -915,10 +916,12 @@ class DevinAcpBridge implements ProviderSessionState {
 	/** Cancel the in-flight turn: notify the agent best-effort, then settle the stream. */
 	async cancelTurn(reason?: Error): Promise<void> {
 		const turn = this.#turn;
+		if (!turn || turn.settled) return;
 		const session = await Promise.race([
 			this.#session?.catch(() => undefined) ?? Promise.resolve(undefined),
 			Bun.sleep(DEVIN_ACP_CANCEL_DELIVERY_GRACE_MS).then(() => undefined),
 		]);
+		if (this.#turn !== turn || turn.settled) return;
 		if (session) {
 			try {
 				await this.#connection.cancel({ sessionId: session.id });
@@ -928,11 +931,14 @@ class DevinAcpBridge implements ProviderSessionState {
 		}
 		// Only now wake a parked handshake or prompt: the cancellation must be delivered
 		// before `#runTurn` unwinds and a disposable child is reaped.
-		turn?.requestCancellation();
-		if (turn && !turn.settled) {
+		turn.requestCancellation();
+		if (!turn.settled) {
 			turn.output.stopReason = reason ? "error" : "aborted";
 			if (reason) turn.output.errorMessage = errorMessage(reason);
 			settleTurn(turn, reason ? "error" : "aborted");
+			// Without a session id we cannot cancel the pending handshake over ACP.
+			// Retire its child so the next turn never inherits the parked promise.
+			if (!session) this.close();
 		}
 	}
 
@@ -1030,7 +1036,7 @@ function resolveBridge(config: { streamOptions: DevinAcpOptions | undefined; con
 	if (!stateMap) return { bridge: spawn(), owned: true };
 	const key = devinAcpBridgeIdentity(config.conversationId, cwd, argv);
 	const existing = stateMap.get(key);
-	if (existing instanceof DevinAcpBridge && !existing.exitError) return { bridge: existing, owned: false };
+	if (existing instanceof DevinAcpBridge && existing.reusable) return { bridge: existing, owned: false };
 	if (existing) existing.close();
 	// One conversation maps to one live child. A cwd (or argv) change supersedes the
 	// previous bridge, and leaving it in the map would keep a child bound to the
