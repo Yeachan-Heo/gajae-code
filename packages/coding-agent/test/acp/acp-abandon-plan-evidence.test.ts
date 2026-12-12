@@ -10,15 +10,11 @@
 import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import {
-	type AgentSideConnection,
-	type PromptRequest,
-	RequestError,
-	type SessionNotification,
-} from "@agentclientprotocol/sdk";
+import { type PromptRequest, RequestError, type SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import { waitForCondition } from "../../../utils/test/helpers/wait-for";
 import packageJson from "../../package.json" with { type: "json" };
 import { AcpAgent, acpRequestFailure } from "../../src/modes/acp/acp-agent";
+import type { AcpClientPeer } from "../../src/modes/acp/acp-connection";
 import { writeBrokerDiscovery } from "../../src/sdk/broker/discovery";
 import { SessionIndex } from "../../src/sdk/broker/session-index";
 import { ACP_PROMPT_INFERENCE_TIMEOUT_MS } from "../../src/sdk/prompt-watchdog";
@@ -261,7 +257,7 @@ async function createFixture(): Promise<Fixture> {
 			},
 			signal: abort.signal,
 			closed: Promise.withResolvers<void>().promise,
-		} as unknown as AgentSideConnection,
+		} as unknown as AcpClientPeer,
 		{ agentDir, promptWatchdogClock: clock },
 	);
 	const created = await bounded(agent.newSession({ cwd, mcpServers: [] }), "new session");

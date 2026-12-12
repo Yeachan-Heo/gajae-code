@@ -157,11 +157,16 @@ Environment is filtered before launching the runner:
 
 Runtime selection order:
 
-1. Active/located venv (`VIRTUAL_ENV`, then `<cwd>/.venv`, `<cwd>/venv`)
-2. Managed venv at `~/.gjc/python-env`
-3. `python` or `python3` on PATH
+1. `VIRTUAL_ENV` from the launching shell or a user-owned `.env` file
+2. `<cwd>/.venv` or `<cwd>/venv`, when `VIRTUAL_ENV` from any source names that directory
+3. `CONDA_PREFIX` from the launching shell or a user-owned `.env` file
+4. `<cwd>/.venv`, then `<cwd>/venv`
+5. Managed venv at `~/.gjc/python-env`
+6. `python` or `python3` on PATH
 
 When a venv is selected, its bin/Scripts path is prepended to `PATH`.
+
+`VIRTUAL_ENV` and `CONDA_PREFIX` select an interpreter only when they come from the launching shell or a user-owned `.env` file. GJC runs the interpreter they name without checking it, so a value the project `.env` declares is not used for this choice, though commands still see it. A shell value identical to the project's declaration is ambiguous and is treated as the project's. A project's own environment is checked on disk instead: in steps 2 and 4, `<cwd>/.venv` or `<cwd>/venv` is used only when it contains `pyvenv.cfg` and its interpreter resolves outside the project.
 
 The runner additionally receives `PYTHONUNBUFFERED=1` and `PYTHONIOENCODING=utf-8` so streamed output reaches the host promptly.
 

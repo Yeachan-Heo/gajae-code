@@ -1,8 +1,6 @@
 import { randomUUID } from "node:crypto";
 import * as path from "node:path";
 import {
-	type Agent,
-	type AgentSideConnection,
 	type AuthenticateRequest,
 	type AuthenticateResponse,
 	type AuthMethod,
@@ -34,9 +32,10 @@ import {
 	type SetSessionConfigOptionResponse,
 	type SetSessionModeRequest,
 	type SetSessionModeResponse,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import { getAgentDir, logger } from "@gajae-code/utils";
 import packageJson from "../../../package.json" with { type: "json" };
+import { parseSkillInvocations } from "../../extensibility/skill-invocations";
 import { PROJECT_PROGRESS_SNAPSHOT_SCHEMA, type ProjectProgressSnapshot } from "../../progress/progress-contract";
 import { PROGRESS_COMMAND_ACP_DESCRIPTION, renderProgressSnapshot } from "../../progress/render-progress";
 import {
@@ -77,6 +76,7 @@ import { findOperatorMessage } from "../../session/operator-error-message";
 import { sessionOwnerHolderSummary } from "../../session/session-owner-holder";
 import { MAX_STAGED_PROMPT_IMAGES } from "../../utils/image-limits";
 import { resolveAcpAbortScope } from "./abort-scope";
+import { ACP_EXTENSION_METHODS, type AcpAgentHandlers, type AcpClientPeer } from "./acp-connection";
 import {
 	type AgentSessionEvent,
 	buildToolCallStartUpdate,
@@ -315,6 +315,8 @@ type SessionRecord = {
 	inboundSequence: number;
 	/** Updated at ingress so a prompt acknowledgement can distinguish a steer from a fresh turn. */
 	busy: boolean;
+	/** Shared only while a complete, current skill catalog snapshot is being fetched. */
+	inlineSkillDiscovery?: Promise<{ skills: unknown; commands: Map<string, { name: string }> }>;
 	/** Last SDK activity state; ACP prompt settlement can precede the SDK's idle publication. */
 	sdkIdle: boolean;
 	backgroundBusy: boolean;
@@ -607,6 +609,47 @@ export function acpAvailableCommandsFromSkills(query: unknown): AvailableCommand
 		});
 	}
 	return [...commands.values()];
+}
+
+function acpSkillCommandMap(query: unknown): Map<string, { name: string }> {
+	const skills = new Map<string, { name: string }>();
+	for (const command of acpAvailableCommandsFromSkills(query)) {
+		if (!command.name.startsWith("skill:")) continue;
+		const name = command.name.slice("skill:".length);
+		skills.set(command.name, { name });
+	}
+	return skills;
+}
+
+const MAX_SKILL_COMMAND_PAGES = 100;
+
+async function collectInlineSkillCatalog(
+	adapter: Pick<AcpSdkAdapter, "query">,
+): Promise<{ skills: unknown; commands: Map<string, { name: string }> }> {
+	const items: unknown[] = [];
+	const seenCursors = new Set<string>();
+	let cursor: string | undefined;
+	for (let pageCount = 0; pageCount < MAX_SKILL_COMMAND_PAGES; pageCount++) {
+		const page = queryPage(await adapter.query("skill.list/state", {}, cursor));
+		if (!page) throw new AcpSdkAdapterError("protocol_error", "skill.list/state returned no page.");
+		if (!Array.isArray(page.items))
+			throw new AcpSdkAdapterError("protocol_error", "skill.list/state returned a malformed page.");
+		items.push(...page.items);
+		if (page.complete === true) {
+			const skills = { page: { items, complete: true } };
+			return { skills, commands: acpSkillCommandMap(skills) };
+		}
+		if (typeof page.continuationCursor !== "string" || page.continuationCursor.length === 0)
+			throw new AcpSdkAdapterError(
+				"protocol_error",
+				"skill.list/state page is incomplete without a continuation cursor.",
+			);
+		if (seenCursors.has(page.continuationCursor))
+			throw new AcpSdkAdapterError("protocol_error", "skill.list/state repeated a continuation cursor.");
+		seenCursors.add(page.continuationCursor);
+		cursor = page.continuationCursor;
+	}
+	throw new AcpSdkAdapterError("protocol_error", "skill.list/state exceeded the page budget.");
 }
 
 function hasCorrelation(correlation: PromptCorrelation): boolean {
@@ -1323,6 +1366,17 @@ function configValues(query: unknown): Map<string, string> {
 	return values;
 }
 
+/** Older reusable hosts omit this default-enabled setting; explicit false still disables it. */
+function isInlineSkillDiscoveryEnabled(configQuery: unknown): boolean {
+	const setting = configValues(configQuery).get("enableSkillCommands");
+	return setting === undefined || setting === "true";
+}
+
+/** Cheap pre-check so prompts without a `/skill:` token never pay for config or skill queries. */
+function hasInlineSkillTokenCandidate(text: string, multipleBlocks: boolean): boolean {
+	return (multipleBlocks || !text.startsWith("/")) && /(?:^|\s)\/skill:\S/i.test(text);
+}
+
 /**
  * Recover a session-scoped preset only when the host's current model carries
  * the synthetic profile namespace. A plain `modelPreset` value may be the
@@ -1610,12 +1664,22 @@ export function acpSessionStateFromConfig(
 	};
 }
 
-/** Recognize a canonical ACP skill command only when it is the complete, single text prompt. */
-export function acpSkillInvocation(blocks: PromptRequest["prompt"]): { name: string; args: string } | undefined {
-	if (blocks.length !== 1 || blocks[0]?.type !== "text") return undefined;
-	const match = /^\/skill:([^\s]+)(?:\s+([\s\S]*))?$/.exec(blocks[0].text.trim());
-	if (!match?.[1]) return undefined;
-	return { name: match[1], args: match[2]?.trim() ?? "" };
+/** Recognize a complete ACP skill command or a single known inline skill token. */
+export function acpSkillInvocation(
+	blocks: PromptRequest["prompt"],
+	inlineSkills?: ReadonlyMap<string, { name: string }>,
+): { name: string; args: string } | undefined {
+	if (!blocks.every(block => block.type === "text")) return undefined;
+	const rawText = blocks.map(block => block.text).join("\n");
+	const text = rawText.trim();
+	const match = /^\/skill:([^\s]+)(?:\s+([\s\S]*))?$/.exec(text);
+	if (blocks.length === 1 && match?.[1]) return { name: match[1], args: match[2]?.trim() ?? "" };
+	if ((blocks.length === 1 && text.startsWith("/")) || !inlineSkills) return undefined;
+	const invocations = parseSkillInvocations(rawText, inlineSkills);
+	if (invocations.length !== 1) return undefined;
+	const invocation = invocations[0];
+	if (!invocation) return undefined;
+	return { name: invocation.skill.name, args: invocation.args };
 }
 
 /**
@@ -1797,7 +1861,7 @@ const ACP_PERMISSION_OPTION_KINDS: ReadonlySet<string> = new Set([
 ]);
 const MAX_ACP_PERMISSION_COMMENT_CHARS = 4096;
 
-export function createAcpReverseConnection(connection: AgentSideConnection, sessionId: string): AcpReverseConnection {
+export function createAcpReverseConnection(connection: AcpClientPeer, sessionId: string): AcpReverseConnection {
 	const methods: Record<string, string> = {
 		request: "session/request_permission",
 		"permission.request": "session/request_permission",
@@ -1892,8 +1956,8 @@ type SessionStateCatalog = {
  * endpoint. This class deliberately imports neither AgentSession nor any local
  * runtime host component.
  */
-export class AcpAgent implements Agent {
-	readonly #connection: AgentSideConnection;
+export class AcpAgent implements AcpAgentHandlers {
+	readonly #connection: AcpClientPeer;
 	readonly #agentDir: string;
 	readonly #router: SessionRouter;
 	readonly #pendingRouterAdapters = new Map<string, AcpSdkAdapter>();
@@ -1956,7 +2020,7 @@ export class AcpAgent implements Agent {
 	#disposePromise: Promise<void> | undefined;
 
 	constructor(
-		connection: AgentSideConnection,
+		connection: AcpClientPeer,
 		options?:
 			| {
 					agentDir?: string;
@@ -2184,6 +2248,9 @@ export class AcpAgent implements Agent {
 	}
 
 	async unstable_forkSession(params: ForkSessionRequest): Promise<ForkSessionResponse> {
+		// gjc announces no session cursors, and a fork at an unknown one must not copy the whole session.
+		if (params.cursorId != null)
+			throw new AcpSdkAdapterError("invalid_input", "ACP session cursors are not supported.");
 		const mcpServers = this.#mcpServers(params);
 		this.#assertAbsoluteCwd(params.cwd);
 		this.#assertNoAdditionalDirectories(params.additionalDirectories);
@@ -2663,6 +2730,14 @@ export class AcpAgent implements Agent {
 	): Promise<PromptResponse> {
 		const record = this.#sessions.get(params.sessionId);
 		if (!record) throw new AcpSdkAdapterError("not_found", `Unknown session, not found: ${params.sessionId}`);
+		const text = params.prompt.every(block => block.type === "text")
+			? params.prompt.map(block => block.text).join("\n")
+			: undefined;
+		// The host's enableSkillCommands setting is read under admission ownership below (review P2).
+		const needsInlineSkillDiscovery =
+			text !== undefined && hasInlineSkillTokenCandidate(text, params.prompt.length > 1);
+		const discoveryAdapter = record.adapter;
+		let inlineSkillCommands: Map<string, { name: string }> | undefined;
 		let admissionReservation: PromptAdmissionReservation | undefined;
 		if (record.pendingPromptAdmission)
 			throw new AcpSdkAdapterError("conflict", "ACP session already has an active prompt.");
@@ -2677,20 +2752,71 @@ export class AcpAgent implements Agent {
 			const { promise: woken, resolve: wake } = Promise.withResolvers<void>();
 			admissionReservation = { wake, woken };
 			record.pendingPromptAdmission = admissionReservation;
+		} else if (needsInlineSkillDiscovery) {
+			// The first turn while the authorized retry is still pending must not be stolen by
+			// a competing prompt's discovery (review P1, issue #5574).
+			if (record.pendingFirstPromptRetry && record.pendingFirstPromptRetry !== retryReservation)
+				throw new AcpSdkAdapterError("conflict", "ACP session is retrying its first prompt.");
+			const { promise: woken, resolve: wake } = Promise.withResolvers<void>();
+			admissionReservation = { localCommand: true, wake, woken };
+			record.pendingPromptAdmission = admissionReservation;
 		}
 		try {
 			if (admissionReservation) {
-				const settled = await this.#waitForPromptSettlement(activePrompt as PromptWaiter, admissionReservation);
-				const settlement = admissionReservation.settlement;
-				if (settlement?.kind === "rejected") throw settlement.error;
-				if (settlement?.kind === "cancelled" || admissionReservation.cancelled) return { stopReason: "cancelled" };
-				if (!settled) throw new AcpSdkAdapterError("conflict", "ACP session already has an active prompt.");
-				await this.#drainPromptPublicationTails(params.sessionId);
-				if (admissionReservation.settlement?.kind === "rejected") throw admissionReservation.settlement.error;
-				if (admissionReservation.settlement?.kind === "cancelled" || admissionReservation.cancelled)
-					return { stopReason: "cancelled" };
+				if (activePrompt) {
+					const settled = await this.#waitForPromptSettlement(activePrompt, admissionReservation);
+					const settlement = admissionReservation.settlement;
+					if (settlement?.kind === "rejected") throw settlement.error;
+					if (settlement?.kind === "cancelled" || admissionReservation.cancelled)
+						return { stopReason: "cancelled" };
+					if (!settled) throw new AcpSdkAdapterError("conflict", "ACP session already has an active prompt.");
+					await this.#drainPromptPublicationTails(params.sessionId);
+					if (admissionReservation.settlement?.kind === "rejected") throw admissionReservation.settlement.error;
+					if (admissionReservation.settlement?.kind === "cancelled" || admissionReservation.cancelled)
+						return { stopReason: "cancelled" };
+				}
 			}
-			return await this.#submitPromptCore(params, echoUserMessage, retryReservation, admissionReservation);
+			if (needsInlineSkillDiscovery) {
+				const discoveryReservation = admissionReservation;
+				if (!discoveryReservation) throw new Error("Inline skill discovery requires prompt admission ownership.");
+				// Discovery runs before a host turn exists, even when this prompt first waited
+				// for a cancelled predecessor to settle.
+				discoveryReservation.localCommand = true;
+				// Config is optional for skill-capable hosts; only an explicit false disables discovery.
+				const discovery = discoveryAdapter
+					.query("config.list/get")
+					.catch(() => undefined)
+					.then(config =>
+						isInlineSkillDiscoveryEnabled(config)
+							? this.#discoverInlineSkillCommands(record, discoveryAdapter)
+							: undefined,
+					);
+				void discovery.catch(() => undefined);
+				const result = await Promise.race([
+					discovery.then(
+						value => ({ value }),
+						() => ({ unavailable: true as const }),
+					),
+					discoveryReservation.woken.then(() => ({ cancelled: true as const })),
+				]);
+				const settlement = discoveryReservation.settlement;
+				if (settlement?.kind === "rejected") throw settlement.error;
+				if (settlement?.kind === "cancelled" || discoveryReservation.cancelled || "cancelled" in result)
+					return { stopReason: "cancelled" };
+				if ("value" in result) inlineSkillCommands = result.value?.commands;
+				if (this.#sessions.get(params.sessionId) !== record || record.adapter !== discoveryAdapter)
+					throw new AcpSdkAdapterError(
+						"conflict",
+						"ACP session attachment changed during inline skill discovery; retry the prompt.",
+					);
+			}
+			return await this.#submitPromptCore(
+				params,
+				echoUserMessage,
+				retryReservation,
+				admissionReservation,
+				inlineSkillCommands,
+			);
 		} finally {
 			if (record.pendingPromptAdmission === admissionReservation) record.pendingPromptAdmission = undefined;
 		}
@@ -2752,6 +2878,7 @@ export class AcpAgent implements Agent {
 		echoUserMessage: boolean,
 		retryReservation?: FirstPromptRetryReservation,
 		admissionReservation?: PromptAdmissionReservation,
+		inlineSkillCommands?: Map<string, { name: string }>,
 	): Promise<PromptResponse> {
 		const admissionSettlement = admissionReservation?.settlement;
 		if (admissionSettlement?.kind === "rejected") throw admissionSettlement.error;
@@ -2813,7 +2940,7 @@ export class AcpAgent implements Agent {
 			);
 
 		const payload = acpPromptPayload(params.prompt);
-		const skillInvocation = acpSkillInvocation(params.prompt);
+		const skillInvocation = acpSkillInvocation(params.prompt, inlineSkillCommands);
 		const clientRef = randomUUID();
 		if (!skillInvocation) {
 			const promptError = validateRequiredPromptText("turn.prompt", {
@@ -3653,13 +3780,7 @@ export class AcpAgent implements Agent {
 		// An unrecognized extension method is a protocol failure, not an application
 		// result: it must reach the client as JSON-RPC -32601 rather than a resolved
 		// payload. Recognized `_gjc/*` methods keep their `{ok:false}` result contract.
-		if (
-			method !== "session/set_model" &&
-			method !== "_gjc/sdk/global" &&
-			method !== "_gjc/sdk/control" &&
-			method !== "_gjc/sdk/query"
-		)
-			throw RequestError.methodNotFound(method);
+		if (!ACP_EXTENSION_METHODS.includes(method)) throw RequestError.methodNotFound(method);
 		try {
 			if (method === "session/set_model") {
 				const sessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
@@ -3770,7 +3891,6 @@ export class AcpAgent implements Agent {
 		return true;
 	}
 
-	async extNotification(_method: string, _params: JsonObject): Promise<void> {}
 	get signal(): AbortSignal {
 		return this.#connection.signal;
 	}
@@ -4811,7 +4931,14 @@ export class AcpAgent implements Agent {
 		try {
 			await this.#attachExisting(id, cwd, mcpServers);
 			const current = this.#sessions.get(id);
-			if (current) void this.#publishPromptPhase(id, current.adapter, this.#promptPhaseOwner(current));
+			if (current) {
+				void this.#publishPromptPhase(id, current.adapter, this.#promptPhaseOwner(current));
+				void this.#publishAvailableCommands(id, current.adapter).catch(error =>
+					logger.warn(`ACP session ${id} could not republish commands after transport recovery`, {
+						error: error instanceof Error ? error.message : String(error),
+					}),
+				);
+			}
 		} catch (attachError) {
 			logger.warn(`ACP session ${id} auto-reattach after transport loss failed: ${String(attachError)}`);
 			// A close, delete or disposal that started meanwhile now owns the session: it is not a
@@ -6514,10 +6641,35 @@ export class AcpAgent implements Agent {
 		};
 	}
 
+	#discoverInlineSkillCommands(
+		record: SessionRecord,
+		adapter: AcpSdkAdapter,
+	): Promise<{
+		skills: unknown;
+		commands: Map<string, { name: string }>;
+	}> {
+		if (record.inlineSkillDiscovery) return record.inlineSkillDiscovery;
+		const discovery = collectInlineSkillCatalog(adapter);
+		record.inlineSkillDiscovery = discovery;
+		void discovery.then(
+			() => {
+				if (record.inlineSkillDiscovery === discovery) record.inlineSkillDiscovery = undefined;
+			},
+			() => {
+				if (record.inlineSkillDiscovery === discovery) record.inlineSkillDiscovery = undefined;
+			},
+		);
+		return discovery;
+	}
+
 	async #publishAvailableCommands(id: string, adapter: AcpSdkAdapter): Promise<void> {
 		let skills: unknown;
+		const record = this.#sessions.get(id);
 		try {
-			skills = await adapter.query("skill.list/state");
+			skills =
+				record?.adapter === adapter
+					? (await this.#discoverInlineSkillCommands(record, adapter)).skills
+					: (await collectInlineSkillCatalog(adapter)).skills;
 		} catch {
 			// Builtins remain useful when an older SDK host cannot expose skill state.
 		}

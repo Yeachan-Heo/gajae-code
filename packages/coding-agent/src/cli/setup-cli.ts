@@ -8,6 +8,7 @@ import * as path from "node:path";
 import { createInterface } from "node:readline/promises";
 import { AuthStorage, SqliteAuthCredentialStore } from "@gajae-code/ai/core";
 import { $which, APP_NAME, getAgentDbPath, getPythonEnvDir } from "@gajae-code/utils";
+import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { $ } from "bun";
 import chalk from "chalk";
 import { installDefaultGjcDefinitions } from "../defaults/gjc-defaults";
@@ -318,7 +319,7 @@ async function checkPythonSetup(): Promise<PythonCheckResult> {
 	if (!pythonPath) {
 		return result;
 	}
-	const probe = await $`${pythonPath} -c "import sys;sys.exit(0)"`.quiet().nothrow();
+	const probe = await $`${pythonPath} -c "import sys;sys.exit(0)"`.env(projectSafeSpawnEnv()).quiet().nothrow();
 	result.pythonPath = pythonPath;
 	result.available = probe.exitCode === 0;
 	result.usingManagedEnv = pythonPath === managedPath;
@@ -734,7 +735,7 @@ async function handleSttSetup(flags: { json?: boolean; check?: boolean }): Promi
 		console.log(chalk.dim(`\nInstalling openai-whisper...`));
 		const { resolvePython } = await import("../stt/transcriber");
 		const pythonCmd = resolvePython()!;
-		const result = await $`${pythonCmd} -m pip install -q openai-whisper`.nothrow();
+		const result = await $`${pythonCmd} -m pip install -q openai-whisper`.env(projectSafeSpawnEnv()).nothrow();
 		if (result.exitCode !== 0) {
 			console.error(chalk.red(`\n${theme.status.error} Failed to install openai-whisper`));
 			console.error(chalk.dim("Try manually: pip install openai-whisper"));
@@ -948,6 +949,7 @@ ${chalk.bold("Provider example:")}
   ${APP_NAME} setup provider --preset llmtr
   ${APP_NAME} setup provider --preset worldrouter
   ${APP_NAME} setup provider --preset teamorouter
+  ${APP_NAME} setup provider --preset atlara
   ${APP_NAME} setup provider --preset litellm --base-url https://litellm.example.com/v1
   ${APP_NAME} setup provider --preset openai-compatible-proxy --base-url https://gateway.example.com/v1
   MY_PROVIDER_KEY=sk-... ${APP_NAME} setup provider --compat openai --provider my-oai --base-url https://api.example.com/v1 --api-key-env MY_PROVIDER_KEY --model gpt-example

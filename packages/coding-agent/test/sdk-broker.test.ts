@@ -178,6 +178,7 @@ it("isolates source SDK children and preserves compiled self-spawn", () => {
 	const sourceEnvironment = {
 		...process.env,
 		BUN_OPTIONS: "--inspect",
+		BUN_INSPECT_PRELOAD: "/preload.ts",
 		PI_COMPILED: "1",
 		GJC_COMPILED: "1",
 	};
@@ -192,6 +193,7 @@ it("isolates source SDK children and preserves compiled self-spawn", () => {
 		"broker-internal",
 	]);
 	expect(source.env.BUN_OPTIONS).toBeUndefined();
+	expect(source.env.BUN_INSPECT_PRELOAD).toBeUndefined();
 	expect(source.env.PI_COMPILED).toBeUndefined();
 	expect(source.env.GJC_COMPILED).toBeUndefined();
 	expect(source.cwd).toBe(path.resolve(import.meta.dir, "../src/sdk/broker"));
@@ -200,7 +202,12 @@ it("isolates source SDK children and preserves compiled self-spawn", () => {
 		file: process.execPath,
 	});
 
-	const environment = { PATH: process.env.PATH, BUN_OPTIONS: "--inspect", PI_COMPILED: "spoofed" };
+	const environment = {
+		PATH: process.env.PATH,
+		BUN_OPTIONS: "--inspect",
+		BUN_INSPECT_PRELOAD: "/preload.ts",
+		PI_COMPILED: "spoofed",
+	};
 	const markerPath = "/$bunfs/root/internal-source-marker-2178-abcd.txt";
 	const compiled = resolveSdkInternalSpawnCommandForTest("session-host-internal", {
 		execPath: process.execPath,
@@ -252,6 +259,7 @@ it("treats explicit broker env as a complete allowlist and still scrubs runtime 
 		PATH: process.env.PATH,
 		OWNED_SENTINEL: "kept",
 		BUN_OPTIONS: "--inspect",
+		BUN_INSPECT_PRELOAD: "/preload.ts",
 		PI_COMPILED: "spoofed",
 		GJC_COMPILED: "spoofed",
 	});
