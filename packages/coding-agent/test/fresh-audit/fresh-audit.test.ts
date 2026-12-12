@@ -4631,6 +4631,24 @@ describe("fresh audit workflow retirement", () => {
 		expect(await liveSkills()).toEqual(["ultragoal"]);
 	});
 
+	it("closes an ultragoal run whose live phase is failed", async () => {
+		await createPlan("Render the chart. Then verify the exported image. Then publish the report.");
+		const started = await runNativeUltragoalCommand(["complete-goals"], cwd);
+		expect(started.status, started.stderr).toBe(0);
+		const failed = await runNativeUltragoalCommand(
+			["checkpoint", "--goal-id", "G001", "--status", "failed", "--evidence", "The export crashed."],
+			cwd,
+		);
+		expect(failed.status, failed.stderr).toBe(0);
+		const [entry] = listActiveSkills(await readVisibleSkillActiveState(cwd, sourceId));
+		expect(entry).toMatchObject({ skill: "ultragoal", phase: "failed" });
+		const result = await restartFromAuditArtifact(ctx.session, artifact);
+		expect(result).toMatchObject({ superseded: [{ skill: "ultragoal" }], failed: [] });
+		expect((await soleRestartCleanupIntent(cwd, sourceId))?.status).toBe("complete");
+		await expectStatus("superseded");
+		expect(await liveSkills()).toEqual([]);
+	});
+
 	it("retires the exact ultragoal plan on reopen when the projection was already cleared", async () => {
 		await createPlan();
 		const runNative = stateRuntimeModule.runNativeStateCommand;

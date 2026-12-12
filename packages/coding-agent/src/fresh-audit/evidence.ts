@@ -1169,6 +1169,10 @@ async function assertConfigStaysLocal(
 /** Metadata files git reads for status and diff that must be regular files in place, not links. */
 const IN_PLACE_GIT_FILES = [
 	["index"],
+	// Git quotes lines of these two in its errors and warnings (an unexpected `packed-refs` line,
+	// an unrecognized cone pattern), so a link would copy another file's contents into the bundle.
+	["packed-refs"],
+	["info", "sparse-checkout"],
 	["info", "exclude"],
 	["info", "attributes"],
 	["info", "grafts"],

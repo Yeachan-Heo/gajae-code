@@ -45,6 +45,9 @@ describe("createAgentSession with skipIgnoreFiles", () => {
 		const now = spyOn(Date, "now").mockImplementation(() => realNow() + offset);
 		const auth = await AuthStorage.create(path.join(temp.path(), "auth.db"));
 		auth.setRuntimeApiKey("anthropic", "test-key");
+		const modelRegistry = new ModelRegistry(auth, path.join(temp.path(), "models.yml"), undefined, {
+			automaticRefresh: false,
+		});
 		try {
 			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 			if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
@@ -52,7 +55,7 @@ describe("createAgentSession with skipIgnoreFiles", () => {
 				cwd: temp.path(),
 				agentDir: temp.path(),
 				authStorage: auth,
-				modelRegistry: new ModelRegistry(auth, path.join(temp.path(), "models.yml")),
+				modelRegistry,
 				model,
 				settings: Settings.isolated({ "workspaceTree.mode": "eager", "compaction.enabled": false }),
 				agentRegistry: new AgentRegistry(),
@@ -91,6 +94,7 @@ describe("createAgentSession with skipIgnoreFiles", () => {
 		} finally {
 			now.mockRestore();
 			scans.mockRestore();
+			await modelRegistry.dispose();
 			auth.close();
 			temp.removeSync();
 		}

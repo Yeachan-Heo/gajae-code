@@ -11,6 +11,7 @@ import {
 	STATE_CLEAR_PRECONDITION_FAILED_STATUS,
 } from "../../src/gjc-runtime/state-runtime";
 import * as stateWriter from "../../src/gjc-runtime/state-writer";
+import { runNativeUltragoalCommand } from "../../src/gjc-runtime/ultragoal-runtime";
 import * as activeStateModule from "../../src/skill-state/active-state";
 import { listActiveSkills, readVisibleSkillActiveState } from "../../src/skill-state/active-state";
 
@@ -223,6 +224,44 @@ describe("gjc state clear --expect-activated-at", () => {
 			const digest = await modeStateDigest(modeStatePath(cwd, SESSION_ID, "ralplan"));
 			expect((await clear(cwd, activatedAt, digest)).status).toBe(0);
 			expect(await liveActivatedAt(cwd)).toBeUndefined();
+		});
+	});
+
+	it("clears a live run whose phase is terminal only when both expectations name it", async () => {
+		await withTempCwd(async cwd => {
+			const brief = "Render the chart. Then verify the exported image.";
+			const previousSession = process.env.GJC_SESSION_ID;
+			process.env.GJC_SESSION_ID = SESSION_ID;
+			try {
+				for (const args of [
+					["create-goals", "--brief", brief],
+					["complete-goals"],
+					["checkpoint", "--goal-id", "G001", "--status", "failed", "--evidence", "The export crashed."],
+				]) {
+					const result = await runNativeUltragoalCommand(args, cwd);
+					expect(result.status, result.stderr).toBe(0);
+				}
+			} finally {
+				if (previousSession === undefined) delete process.env.GJC_SESSION_ID;
+				else process.env.GJC_SESSION_ID = previousSession;
+			}
+			const live = async () =>
+				listActiveSkills(await readVisibleSkillActiveState(cwd, SESSION_ID)).find(
+					item => item.skill === "ultragoal",
+				);
+			const entry = await live();
+			expect(entry?.phase).toBe("failed");
+			const activatedAt = entry?.activated_at ?? "";
+			const digest = await modeStateDigest(modeStatePath(cwd, SESSION_ID, "ultragoal"));
+			const clearUltragoal = (...expected: string[]) =>
+				runNativeStateCommand(["clear", "--mode", "ultragoal", "--session-id", SESSION_ID, ...expected], cwd);
+			const unbound = await clearUltragoal("--expect-activated-at", activatedAt);
+			expect(unbound.status).toBe(2);
+			expect(unbound.stderr).toContain("mode-state is already terminal (failed)");
+			expect((await live())?.activated_at).toBe(activatedAt);
+			const bound = await clearUltragoal("--expect-activated-at", activatedAt, "--expect-state-sha256", digest);
+			expect(bound.status, bound.stderr).toBe(0);
+			expect(await live()).toBeUndefined();
 		});
 	});
 

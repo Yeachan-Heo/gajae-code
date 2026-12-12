@@ -1858,7 +1858,11 @@ async function handleClear(
 			if (existingRead.kind === "valid") assertNoFutureWorkflowEnvelope(existingRead.value, mode, `clear ${mode}`);
 			const existing = existingRead.kind === "valid" ? existingRead.value : {};
 			const staleReason = await describeStaleClearState(cwd, sessionId, mode, existing);
-			if (staleReason && !forced) {
+			// A clear bound to both the activation stamp and the mode state bytes already names the
+			// exact run, so a live run whose phase is terminal (an ultragoal with a failed goal stays
+			// live as `failed`) or whose projection lags its mode state is cleared, not refused.
+			const bound = expectedActivatedAt !== undefined && expectedStateSha256 !== undefined;
+			if (staleReason && !forced && !bound) {
 				throw new StateCommandError(
 					2,
 					`existing state for ${mode} is stale (${staleReason}); use --force to clear`,

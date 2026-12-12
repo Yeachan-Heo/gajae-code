@@ -2378,6 +2378,27 @@ describe("fresh-audit evidence bundle", () => {
 			}
 		});
 
+		it.each([
+			"packed-refs",
+			"info/sparse-checkout",
+		])("refuses a linked %s, whose lines git would quote, before git reads it", async file => {
+			const dir = repo();
+			commit(dir);
+			gitIn(dir, "config", "core.sparseCheckout", "true");
+			gitIn(dir, "config", "core.sparseCheckoutCone", "true");
+			const outside = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-outside-"));
+			tempDirs.push(outside);
+			const secret = path.join(outside, "secret.txt");
+			fs.writeFileSync(secret, "TOKEN=sk-outside-secret\n");
+			const link = path.join(dir, ".git", ...file.split("/"));
+			fs.mkdirSync(path.dirname(link), { recursive: true });
+			fs.rmSync(link, { force: true });
+			fs.symlinkSync(secret, link);
+			await refusedBeforeGitRuns(dir, "is a link or not a regular file");
+			const state = await collectWorkspaceState(dir);
+			expect(JSON.stringify(state)).not.toContain("sk-outside-secret");
+		});
+
 		it("refuses a shallow or grafts file that is a link", async () => {
 			const shallow = repo();
 			fs.symlinkSync("//attacker/share/shallow", path.join(shallow, ".git", "shallow"));
