@@ -1746,6 +1746,7 @@ describe.skipIf(!hardwareIdToolAvailable())("chat daemon worker", () => {
 				await index.append({
 					type: "host_registered",
 					sessionId: host.sessionId,
+					notificationsOptOut: false,
 					locator: { cwd: root, worktreeRoot: null, stateRoot: path.join(root, ".gjc", "state") },
 					endpointGeneration,
 					pid: host.endpoint.pid,
