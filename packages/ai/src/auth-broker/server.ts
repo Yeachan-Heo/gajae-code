@@ -41,6 +41,7 @@ import {
 import {
 	credentialDisableRequestSchema,
 	credentialRefreshRequestSchema,
+	credentialReplaceRequestSchema,
 	credentialUploadRequestSchema,
 } from "./wire-schemas";
 
@@ -798,6 +799,19 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 						const message = cleanReason(error) ?? "Credential import failed";
 						logger.warn("auth-broker upload-if-provider-empty failed", { provider, type: credential.type, peer });
 						return json(500, { error: message });
+					}
+				}
+				if (req.method === "POST" && pathname === "/v1/credential/replace") {
+					const parsed = await parseBody(req, credentialReplaceRequestSchema);
+					if (!parsed.ok) return parsed.response;
+					const { provider, credentials } = parsed.data;
+					try {
+						// AuthStorage.set replaces all provider rows in one SQLite transaction.
+						await opts.storage.set(provider, credentials);
+						return json(200, { ok: true });
+					} catch {
+						logger.warn("auth-broker credential replacement failed", { provider, peer });
+						return json(500, { error: "Credential replacement failed" });
 					}
 				}
 				if (req.method === "POST" && pathname === "/v1/credential") {

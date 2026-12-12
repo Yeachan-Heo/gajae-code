@@ -11,6 +11,9 @@ import * as kagiModule from "../src/utils/oauth/kagi";
 import * as ollamaCloudModule from "../src/utils/oauth/ollama-cloud";
 import * as openrouterModule from "../src/utils/oauth/openrouter";
 
+const origin = "https://api.example.test";
+const baseUrl = `${origin}/v1`;
+
 function countCredentialRows(dbPath: string, provider: string): number {
 	const db = new Database(dbPath, { readonly: true });
 	try {
@@ -68,8 +71,8 @@ describe("AuthStorage api-key login replacement", () => {
 			onPrompt: async () => "",
 		};
 
-		await authStorage.login("kagi", controller);
-		await authStorage.login("kagi", controller);
+		await authStorage.login("kagi", controller, { baseUrl });
+		await authStorage.login("kagi", controller, { baseUrl });
 
 		expect(countCredentialRows(dbPath, "kagi")).toBe(1);
 		const credentials = store.listAuthCredentials("kagi");
@@ -80,8 +83,9 @@ describe("AuthStorage api-key login replacement", () => {
 			throw new Error("expected stored api-key credential");
 		}
 		expect(stored.credential.key).toBe("same-kagi-key");
-		expect(store.getApiKey("kagi")).toBe("same-kagi-key");
-		expect(await authStorage.getApiKey("kagi", "session-kagi-relogin")).toBe("same-kagi-key");
+		expect(stored.credential.origin).toBe(origin);
+		expect(store.getApiKey("kagi", baseUrl)).toBe("same-kagi-key");
+		expect(await authStorage.getApiKey("kagi", "session-kagi-relogin", { baseUrl })).toBe("same-kagi-key");
 	});
 
 	it("reuses the stored api-key row when ollama-cloud re-login returns the same key", async () => {
@@ -94,8 +98,8 @@ describe("AuthStorage api-key login replacement", () => {
 			onPrompt: async () => "",
 		};
 
-		await authStorage.login("ollama-cloud", controller);
-		await authStorage.login("ollama-cloud", controller);
+		await authStorage.login("ollama-cloud", controller, { baseUrl });
+		await authStorage.login("ollama-cloud", controller, { baseUrl });
 
 		expect(countCredentialRows(dbPath, "ollama-cloud")).toBe(1);
 		const credentials = store.listAuthCredentials("ollama-cloud");
@@ -106,19 +110,24 @@ describe("AuthStorage api-key login replacement", () => {
 			throw new Error("expected stored api-key credential");
 		}
 		expect(stored.credential.key).toBe("same-ollama-cloud-key");
-		expect(store.getApiKey("ollama-cloud")).toBe("same-ollama-cloud-key");
-		expect(await authStorage.getApiKey("ollama-cloud", "session-ollama-cloud-relogin")).toBe("same-ollama-cloud-key");
+		expect(stored.credential.origin).toBe(origin);
+		expect(store.getApiKey("ollama-cloud", baseUrl)).toBe("same-ollama-cloud-key");
+		const key = await authStorage.getApiKey("ollama-cloud", "session-ollama-cloud-relogin", { baseUrl });
+		expect(key).toBe("same-ollama-cloud-key");
 	});
 
 	it("stores Command Code login credentials under the canonical provider id", async () => {
 		if (!store || !authStorage || !dbPath) throw new Error("test setup failed");
 		loginCommandCodeSpy.mockResolvedValueOnce("cmd-test-key").mockResolvedValueOnce("cmd-test-key-2");
 		const controller = { onAuth: () => {}, onPrompt: async () => "" };
-		await authStorage.login("commandcode-goat", controller);
-		await authStorage.login("commandcode-goat", controller);
+		await authStorage.login("commandcode-goat", controller, { baseUrl });
+		await authStorage.login("commandcode-goat", controller, { baseUrl });
 		expect(countCredentialRows(dbPath, "commandcode-goat")).toBe(2);
-		expect(store.getApiKey("commandcode-goat")).toBe("cmd-test-key-2");
-		expect(await authStorage.getApiKey("commandcode-goat", "session-commandcode")).toBe("cmd-test-key-2");
+		expect(store.listAuthCredentials("commandcode-goat")[0]?.credential.origin).toBe(origin);
+		expect(store.getApiKey("commandcode-goat", baseUrl)).toBe("cmd-test-key-2");
+		expect(await authStorage.getApiKey("commandcode-goat", "session-commandcode", { baseUrl })).toBe(
+			"cmd-test-key-2",
+		);
 	});
 
 	it("stores DeepSeek login credentials as a reusable api-key credential", async () => {
@@ -131,8 +140,8 @@ describe("AuthStorage api-key login replacement", () => {
 			onPrompt: async () => "",
 		};
 
-		await authStorage.login("deepseek", controller);
-		await authStorage.login("deepseek", controller);
+		await authStorage.login("deepseek", controller, { baseUrl });
+		await authStorage.login("deepseek", controller, { baseUrl });
 
 		expect(countCredentialRows(dbPath, "deepseek")).toBe(1);
 		const credentials = store.listAuthCredentials("deepseek");
@@ -143,8 +152,11 @@ describe("AuthStorage api-key login replacement", () => {
 			throw new Error("expected stored api-key credential");
 		}
 		expect(stored.credential.key).toBe("same-deepseek-key");
-		expect(store.getApiKey("deepseek")).toBe("same-deepseek-key");
-		expect(await authStorage.getApiKey("deepseek", "session-deepseek-relogin")).toBe("same-deepseek-key");
+		expect(stored.credential.origin).toBe(origin);
+		expect(store.getApiKey("deepseek", baseUrl)).toBe("same-deepseek-key");
+		expect(await authStorage.getApiKey("deepseek", "session-deepseek-relogin", { baseUrl })).toBe(
+			"same-deepseek-key",
+		);
 	});
 
 	it("stores OpenRouter login credentials as a reusable api-key credential", async () => {
@@ -152,7 +164,7 @@ describe("AuthStorage api-key login replacement", () => {
 
 		loginOpenRouterSpy.mockResolvedValueOnce("or-test-key");
 
-		await authStorage.login("openrouter", { onAuth: () => {}, onPrompt: async () => "" });
+		await authStorage.login("openrouter", { onAuth: () => {}, onPrompt: async () => "" }, { baseUrl });
 
 		expect(countCredentialRows(dbPath, "openrouter")).toBe(1);
 		const credentials = store.listAuthCredentials("openrouter");
@@ -163,15 +175,17 @@ describe("AuthStorage api-key login replacement", () => {
 			throw new Error("expected stored api-key credential");
 		}
 		expect(stored.credential.key).toBe("or-test-key");
-		expect(await authStorage.getApiKey("openrouter", "session-openrouter")).toBe("or-test-key");
+		expect(stored.credential.origin).toBe(origin);
+		expect(await authStorage.getApiKey("openrouter", "session-openrouter", { baseUrl })).toBe("or-test-key");
 	});
 
 	it("lists api-key credentials as removal targets and hard-removes them (logout)", async () => {
 		if (!store || !authStorage || !dbPath) throw new Error("test setup failed");
 
 		loginOpenRouterSpy.mockResolvedValueOnce("or-test-key");
-		await authStorage.login("openrouter", { onAuth: () => {}, onPrompt: async () => "" });
+		await authStorage.login("openrouter", { onAuth: () => {}, onPrompt: async () => "" }, { baseUrl });
 		expect(countCredentialRows(dbPath, "openrouter")).toBe(1);
+		expect(store.getApiKey("openrouter", baseUrl)).toBe("or-test-key");
 
 		const targets = store.listCredentialRemovalTargets("openrouter");
 		expect(targets).toHaveLength(1);
@@ -183,6 +197,6 @@ describe("AuthStorage api-key login replacement", () => {
 		);
 		expect(result.kind).toBe("removed");
 		expect(countCredentialRows(dbPath, "openrouter")).toBe(0);
-		expect(store.getApiKey("openrouter")).toBeNull();
+		expect(store.getApiKey("openrouter", baseUrl)).toBeNull();
 	});
 });

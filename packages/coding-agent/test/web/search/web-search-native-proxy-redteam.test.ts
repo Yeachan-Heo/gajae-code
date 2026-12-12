@@ -10,7 +10,18 @@ import {
 } from "../../../src/web/search/provider";
 import { AnthropicProvider } from "../../../src/web/search/providers/anthropic";
 import { GeminiProvider } from "../../../src/web/search/providers/gemini";
+import { findApiKey as findSyntheticKey } from "../../../src/web/search/providers/synthetic";
+import { findApiKey as findZaiKey } from "../../../src/web/search/providers/zai";
 import type { ActiveSearchModelContext } from "../../../src/web/search/types";
+
+it("does not retry fixed search endpoints with unscoped credentials after an origin mismatch", async () => {
+	const authStorage = {
+		getApiKey: async (_provider: string, _session: unknown, options?: { baseUrl?: string }) =>
+			options?.baseUrl && new URL(options.baseUrl).origin !== "https://proxy.example" ? undefined : "proxy-key",
+	} as unknown as AuthStorage;
+	expect(await findSyntheticKey(authStorage)).toBeUndefined();
+	expect(await findZaiKey(authStorage)).toBeNull();
+});
 
 function keyAuth(keys: Record<string, string> = {}): AuthStorage {
 	return {

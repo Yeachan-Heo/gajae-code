@@ -194,7 +194,10 @@ async function findOAuthToken(
 		// api_key overrides and stored api_key credentials are intentionally
 		// suppressed so we don't POST an `api.perplexity.ai` key to the
 		// `www.perplexity.ai` session/SSE endpoint.
-		const access = await authStorage.getOAuthAccess("perplexity", sessionId, { signal });
+		const access = await authStorage.getOAuthAccess("perplexity", sessionId, {
+			signal,
+			baseUrl: PERPLEXITY_OAUTH_ASK_URL,
+		});
 		const token = access?.accessToken;
 		if (!token) return null;
 		// Trust the JWT's own `exp` claim if it has one; otherwise treat as

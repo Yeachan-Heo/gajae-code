@@ -161,6 +161,7 @@ function buildWeeklyUsageLimit(usage: WeeklyBillingUsage): UsageLimit {
 
 export const grokCliUsageProvider: UsageProvider = {
 	id: "grok-build",
+	resolveUsageBaseUrl: params => normalizeGrokBaseUrl(params.baseUrl),
 
 	supports(params) {
 		return params.provider === "grok-build";

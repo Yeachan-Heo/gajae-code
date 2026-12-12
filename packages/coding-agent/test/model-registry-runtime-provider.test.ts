@@ -1,8 +1,14 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { type AssistantMessageEventStream, clearCustomApis, Effort, getCustomApi } from "@gajae-code/ai";
+import {
+	type AssistantMessageEventStream,
+	bindCredentialToOrigin,
+	clearCustomApis,
+	Effort,
+	getCustomApi,
+} from "@gajae-code/ai";
 import { getOAuthProviders, unregisterOAuthProviders } from "@gajae-code/ai/utils/oauth";
 import type { OAuthCredentials } from "@gajae-code/ai/utils/oauth/types";
 import { ModelRegistry, type ProviderConfigInput } from "@gajae-code/coding-agent/config/model-registry";
@@ -94,6 +100,106 @@ describe("ModelRegistry runtime provider registration", () => {
 		expect(registry.find(providerName, modelId)?.baseUrl).toBe(baseUrl);
 		expect(registry.find(providerName, modelId)?.headers?.[headerName]).toBe(headerValue);
 	}
+
+	test("stored provider keys follow the request origin, not just the provider ID", async () => {
+		const baseUrl = "https://api.example.test/v1";
+		await Bun.write(
+			modelsJsonPath,
+			JSON.stringify({
+				providers: {
+					bound: { baseUrl, api: "openai-responses", credential: "store", models: [{ id: "example" }] },
+				},
+			}),
+		);
+		const registry = new ModelRegistry(authStorage, modelsJsonPath);
+		try {
+			const model = registry.find("bound", "example");
+			if (!model) throw new Error("Missing configured model");
+			expect(registry.getCredentialBaseUrl("bound")).toBe(baseUrl);
+			await authStorage.set("bound", bindCredentialToOrigin({ type: "api_key", key: "bound-secret" }, baseUrl));
+			expect(await registry.getApiKey(model)).toBe("bound-secret");
+			expect(await registry.getApiKey({ ...model, baseUrl: "https://other.example.test/v1" })).toBeUndefined();
+			expect(await registry.getApiKeyForProvider("bound", undefined, `${baseUrl}/models`)).toBe("bound-secret");
+		} finally {
+			registry.dispose();
+		}
+	});
+
+	test("Codex image defaults agree with the bundled login destination but not a different origin", () => {
+		const registry = new ModelRegistry(authStorage, modelsJsonPath);
+		try {
+			expect(registry.getCredentialBaseUrl("openai-codex")).toBe("https://chatgpt.com/backend-api");
+			const image = registry.find("openai-codex", "gpt-image-2");
+			if (!image) throw new Error("Missing bundled image model");
+			const original = image.baseUrl;
+			try {
+				image.baseUrl = "https://other.example.test";
+				expect(registry.getCredentialBaseUrl("openai-codex")).toBeUndefined();
+			} finally {
+				image.baseUrl = original;
+			}
+		} finally {
+			registry.dispose();
+		}
+	});
+
+	test.each([
+		["kagi", "https://kagi.com"],
+		["parallel", "https://api.parallel.ai"],
+		["tavily", "https://api.tavily.com"],
+	])("%s binds search credentials without a bundled model", async (provider, origin) => {
+		const registry = new ModelRegistry(authStorage, modelsJsonPath);
+		try {
+			expect(registry.getCredentialBaseUrl(provider)).toBe(origin);
+			expect(registry.getCredentialBaseUrl("unknown-search")).toBeUndefined();
+			await authStorage.set(provider, bindCredentialToOrigin({ type: "api_key", key: "search-test" }, origin));
+			expect(await registry.getApiKeyForProvider(provider)).toBe("search-test");
+			expect(await registry.getApiKeyForProvider(provider, undefined, "https://other.example.test")).toBeUndefined();
+		} finally {
+			registry.dispose();
+		}
+	});
+
+	test("Codex device login uses the storage provider destination without overriding explicit destinations", async () => {
+		const baseUrl = "https://codex.example.test/v1";
+		await Bun.write(
+			modelsJsonPath,
+			JSON.stringify({ providers: { "openai-codex": { baseUrl, credential: "store" } } }),
+		);
+		const registry = new ModelRegistry(authStorage, modelsJsonPath);
+		try {
+			expect(registry.getCredentialBaseUrl("openai-codex-device")).toBe(baseUrl);
+			await authStorage.set("openai-codex", bindCredentialToOrigin({ type: "api_key", key: "codex-key" }, baseUrl));
+			expect(await registry.getApiKeyForProvider("openai-codex")).toBe("codex-key");
+			expect(await registry.getApiKeyForProvider("openai-codex", undefined, "https://chatgpt.com")).toBeUndefined();
+		} finally {
+			registry.dispose();
+		}
+	});
+
+	test("Codex discovery checks OAuth expiry and resolves keys against its backend, not the inference override", async () => {
+		const backend = "https://chatgpt.com/backend-api";
+		const baseUrl = "https://codex.example.test/v1";
+		await Bun.write(modelsJsonPath, JSON.stringify({ providers: { "openai-codex": { baseUrl } } }));
+		const registry = new ModelRegistry(authStorage, modelsJsonPath);
+		const refresh = spyOn(authStorage, "getApiKey").mockResolvedValue(undefined);
+		const peek = spyOn(authStorage, "peekApiKey").mockResolvedValue(undefined);
+		try {
+			const token = { type: "oauth" as const, access: "access", refresh: "refresh", expires: Date.now() + 30_000 };
+			await authStorage.set("openai-codex", bindCredentialToOrigin(token, baseUrl));
+			await registry.refreshProvider("openai-codex", "online");
+			expect(refresh).not.toHaveBeenCalled();
+			expect(peek).toHaveBeenCalledWith("openai-codex", expect.objectContaining({ baseUrl: backend }));
+
+			await authStorage.set("openai-codex", bindCredentialToOrigin(token, backend));
+			await registry.refreshProvider("openai-codex", "online");
+			expect(refresh).toHaveBeenCalledWith("openai-codex", undefined, expect.objectContaining({ baseUrl: backend }));
+		} finally {
+			peek.mockRestore();
+			refresh.mockRestore();
+			registry.dispose();
+		}
+	});
 
 	test("loads custom provider API keys from typed apiKeyEnv without falling back to the env var name", async () => {
 		const keyEnv = `GJC_TEST_PROVIDER_KEY_${Snowflake.next()}`;

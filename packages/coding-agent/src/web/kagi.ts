@@ -119,7 +119,7 @@ export async function findKagiApiKey(
 	sessionId?: string,
 	signal?: AbortSignal,
 ): Promise<string | null> {
-	return (await authStorage.getApiKey("kagi", sessionId, { signal })) ?? null;
+	return (await authStorage.getApiKey("kagi", sessionId, { signal, baseUrl: KAGI_SEARCH_URL })) ?? null;
 }
 
 function getAuthHeaders(apiKey: string): Record<string, string> {

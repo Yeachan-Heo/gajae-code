@@ -338,6 +338,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	#queuePresentationWrite(): void {
+		if (this.#closed) return;
 		const next = this.#presentationWriteChain
 			.catch(() => {})
 			.then(async () => {
@@ -1017,25 +1018,23 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		};
 	}
 
-	/**
-	 * Replace-all semantics: disable every active credential for the provider,
-	 * then upload each of the new credentials. Used by API-key login so a new
-	 * key clobbers any previously stored key for the same provider.
-	 */
+	/** Never emulate replacement with separate disable and upload requests. */
 	async replaceAuthCredentialsRemote(
 		provider: string,
 		credentials: AuthCredential[],
 	): Promise<StoredAuthCredential[]> {
-		const existing = this.listAuthCredentials(provider);
-		for (const entry of existing) {
-			await this.#client.disableCredential(entry.id, "replaced by newer credential");
+		try {
+			await this.#client.replaceCredentials(provider, credentials);
+		} catch (error) {
+			if (error instanceof AuthBrokerError && error.status === 404) {
+				throw new AuthBrokerError("Upgrade the auth broker to support atomic credential replacement.", {
+					status: 404,
+					cause: error,
+				});
+			}
+			throw error;
 		}
 		await this.refreshSnapshot();
-		for (const credential of credentials) {
-			await this.#client.uploadCredential(provider, credential);
-			await this.refreshSnapshot();
-		}
-		this.#maybeRefreshSnapshot("replace");
 		return this.listAuthCredentials(provider);
 	}
 
@@ -1509,11 +1508,15 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 
 	close(): void {
 		if (this.#closed) return;
-		this.#backgroundAbort.abort();
-		void this.#presentationWriteChain.finally(() => {
-			this.#persistedPresentations.clear();
-		});
 		this.#closed = true;
+		this.#backgroundAbort.abort();
+		// Keep the original rejection for flushPresentationPersistence without
+		// creating a second rejected promise via a detached finally().
+		const clear = () => this.#persistedPresentations.clear();
+		void this.#presentationWriteChain.then(clear, error => {
+			clear();
+			logger.warn("auth-broker presentation sidecar write failed during close", { error: String(error) });
+		});
 		this.#snapshotListeners.clear();
 		this.#cache.clear();
 		this.#usagePresentations.clear();

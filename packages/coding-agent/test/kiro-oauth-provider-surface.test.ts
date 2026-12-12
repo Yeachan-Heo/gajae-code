@@ -86,8 +86,11 @@ describe("Kiro OAuth CLI surface (package/direct)", () => {
 
 			const store = await kiroOAuthModule.SqliteAuthCredentialStore.open(getAgentDbPath());
 			try {
-				const oauth = store.getOAuth("kiro");
+				const { baseUrl } = kiroOAuthModule.getBundledModel("kiro", "auto");
+				const oauth = store.getOAuth("kiro", baseUrl);
 				expect(oauth?.access).toBe("broker-kiro-access");
+				expect(store.getOAuth("kiro")).toBeNull();
+				expect(store.getOAuth("kiro", "https://device.sso.us-east-1.amazonaws.com/")).toBeNull();
 			} finally {
 				store.close();
 			}

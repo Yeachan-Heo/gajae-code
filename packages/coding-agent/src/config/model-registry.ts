@@ -17,6 +17,7 @@ import {
 	codexContextOverrideKey,
 	createModelManager,
 	createTrustedStrippedModelClone,
+	credentialMatchesOrigin,
 	Effort,
 	enrichModelThinking,
 	getBundledModels,
@@ -44,6 +45,7 @@ import {
 	unregisterCustomApis,
 } from "@gajae-code/ai/core";
 import { fetchModelsDevPayload, isRapidMlxCatalogRecord } from "@gajae-code/ai/provider-models/openai-compat";
+import { CODEX_BASE_URL } from "@gajae-code/ai/providers/openai-codex/constants";
 import { isDirectXaiReasoningEffortModel } from "@gajae-code/ai/providers/openai-completions-compat";
 
 import {
@@ -1237,6 +1239,7 @@ function filterMaterializedRegistryProfiles(
 }
 type SpecialProviderDescriptor = {
 	providerId: string;
+	discoveryBaseUrl: string;
 	resolveKey: (value: string | undefined) => string | undefined;
 	resolveProjectId?: (key: string, rawValue: string | undefined) => string | undefined;
 	createOptions: (key: string | undefined, projectId?: string) => ModelManagerOptions<Api>;
@@ -5484,6 +5487,8 @@ export class ModelRegistry {
 		return [
 			{
 				providerId: "openai-codex",
+				// fetchCodexModels uses its own backend, not a model's inference override.
+				discoveryBaseUrl: CODEX_BASE_URL,
 				resolveKey: value => value,
 				createOptions: accessToken => {
 					const accountId = accessToken
@@ -5552,7 +5557,8 @@ export class ModelRegistry {
 		// preemptive refresh can break discovery when the refresh endpoint is unavailable.
 		// Pin the credential row identity used for key resolution so expiry check and refresh
 		// use the same row, and detect selector changes during async refresh.
-		const peekKey = async (descriptor: { providerId: string }) => {
+		const peekKey = async (descriptor: { providerId: string; discoveryBaseUrl?: string }) => {
+			const baseUrl = descriptor.discoveryBaseUrl ?? this.#getProviderBaseUrlForDiscovery(descriptor.providerId);
 			// Pin existing soft session affinity as well as hard selectors. Initial resolution
 			// may establish affinity; explicit switches are fenced by switchGeneration below.
 			const hasSessionRow =
@@ -5592,11 +5598,16 @@ export class ModelRegistry {
 				const oauthCred =
 					effectiveRowId === undefined
 						? this.authStorage.getOAuthCredential(descriptor.providerId, credentialSessionId, {
+								baseUrl,
 								owner: this.#authStorageConfigOwner,
 							})
 						: this.authStorage.exportSnapshot().credentials.find(row => row.id === effectiveRowId)?.credential;
 				// Refresh if token is already expired or within AuthStorage's 60-second skew window.
-				if (oauthCred?.type === "oauth" && Date.now() + 60_000 >= oauthCred.expires) {
+				if (
+					oauthCred?.type === "oauth" &&
+					credentialMatchesOrigin(oauthCred, baseUrl) &&
+					Date.now() + 60_000 >= oauthCred.expires
+				) {
 					refreshOAuth = true;
 				}
 			}
@@ -5605,6 +5616,7 @@ export class ModelRegistry {
 				apiKey =
 					(strategy === "offline" ? this.#offlineDiscoveryEvidenceKey(descriptor.providerId) : undefined) ??
 					(await this.#peekApiKeyForProvider(descriptor.providerId, {
+						baseUrl,
 						credentialSessionId,
 						refreshOAuth,
 						credentialRowId: effectiveRowId,
@@ -5633,6 +5645,7 @@ export class ModelRegistry {
 			}
 			return {
 				apiKey,
+				baseUrl,
 				authGeneration: this.#getProviderEvidenceGeneration(descriptor.providerId, apiKey),
 				credentialRowId: currentRowId,
 				isCurrentSelection,
@@ -5648,6 +5661,7 @@ export class ModelRegistry {
 			const { apiKey, authGeneration, credentialRowId, isCurrentSelection } = standardProviderCredentials[i];
 			const requestApiKey = isVllmNoAuthToken(descriptor.providerId, apiKey) ? undefined : apiKey;
 			const baseUrl = this.#getProviderBaseUrlForDiscovery(descriptor.providerId);
+			if (standardProviderCredentials[i].baseUrl !== baseUrl) continue;
 			const allowsKeylessDiscovery =
 				descriptor.allowUnauthenticated &&
 				((descriptor.providerId !== "vllm" && descriptor.providerId !== "sglang") ||
@@ -5697,7 +5711,7 @@ export class ModelRegistry {
 					(!descriptor.resolveProjectId ||
 						(key ? descriptor.resolveProjectId(key, apiKeyValue) : undefined) === projectId);
 				const managerOptions = descriptor.createOptions(key, projectId);
-				const baseUrl = this.#getProviderBaseUrlForDiscovery(descriptor.providerId) ?? "";
+				const baseUrl = descriptor.discoveryBaseUrl;
 				options.push({
 					options: managerOptions,
 					authGeneration,
@@ -6017,6 +6031,7 @@ export class ModelRegistry {
 			(this.#isCredentiallessProvider(providerConfig.provider)
 				? kNoAuth
 				: await this.authStorage.getApiKey(providerConfig.provider, undefined, {
+						baseUrl: endpoint,
 						owner: this.#authStorageConfigOwner,
 					}));
 		if (
@@ -6104,6 +6119,7 @@ export class ModelRegistry {
 			(this.#isCredentiallessProvider(providerConfig.provider)
 				? kNoAuth
 				: await this.authStorage.getApiKey(providerConfig.provider, undefined, {
+						baseUrl,
 						owner: this.#authStorageConfigOwner,
 					}));
 		if (
@@ -7884,6 +7900,32 @@ export class ModelRegistry {
 		return override !== undefined && toPositiveNumberOrUndefined(override.contextWindow) !== undefined;
 	}
 
+	/** A provider-wide key cannot safely inherit an arbitrary model's destination. */
+	getCredentialBaseUrl(provider: string): string | undefined {
+		const storageProvider = resolveOAuthStorageProvider(provider);
+		// Search transports use fixed destinations independent of model configuration.
+		if (storageProvider === "kagi") return "https://kagi.com";
+		if (storageProvider === "parallel") return "https://api.parallel.ai";
+		if (storageProvider === "perplexity") return "https://www.perplexity.ai";
+		if (storageProvider === "tavily") return "https://api.tavily.com";
+		const baseUrl = this.#getProviderBaseUrlForDiscovery(storageProvider);
+		if (!baseUrl) return undefined;
+		try {
+			const { origin, protocol } = new URL(baseUrl);
+			if (protocol !== "https:" && protocol !== "http:") return undefined;
+			for (const model of this.#models) {
+				if (model.provider !== storageProvider) continue;
+				const destination =
+					model.api === "openai-codex-responses" && model.baseUrl === "" ? CODEX_BASE_URL : model.baseUrl;
+				const url = new URL(destination);
+				if (url.protocol !== protocol || url.origin !== origin) return undefined;
+			}
+			return baseUrl;
+		} catch {
+			return undefined;
+		}
+	}
+
 	/**
 	 * Get the base URL associated with a provider, if any model defines one.
 	 */
@@ -8060,7 +8102,7 @@ export class ModelRegistry {
 		this.#refreshRotatingConfigApiKey(provider);
 		const apiKey = await this.#getApiKeyOrNoAuth(provider, () =>
 			this.authStorage.getApiKey(provider, sessionId, {
-				baseUrl,
+				baseUrl: baseUrl ?? this.getCredentialBaseUrl(provider),
 				credentialSelector: options.credentialSelector,
 				preferredCredentialSelector: options.preferredCredentialSelector,
 				owner: this.#authStorageConfigOwner,
@@ -8086,7 +8128,7 @@ export class ModelRegistry {
 		let credentialRowId: number | undefined;
 		const apiKey = await this.#getApiKeyOrNoAuth(provider, async () => {
 			const resolved = await this.authStorage.getApiKeyWithCredentialRowId(provider, sessionId, {
-				baseUrl,
+				baseUrl: baseUrl ?? this.getCredentialBaseUrl(provider),
 				credentialSelector: options.credentialSelector,
 				preferredCredentialSelector: options.preferredCredentialSelector,
 				owner: this.#authStorageConfigOwner,
@@ -8312,6 +8354,7 @@ export class ModelRegistry {
 			});
 		}
 		const peekOptions = {
+			baseUrl: options.baseUrl,
 			owner: this.#authStorageConfigOwner,
 			sessionId: options.credentialSessionId,
 			...(options.credentialRowId !== undefined

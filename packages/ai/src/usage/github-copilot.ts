@@ -315,6 +315,7 @@ function normalizeBillingUsage(data: BillingUsageResponse): UsageLimit[] {
 
 export const githubCopilotUsageProvider: UsageProvider = {
 	id: "github-copilot",
+	resolveUsageBaseUrl: resolveGitHubApiBaseUrl,
 	supports: ({ provider, credential }) => {
 		if (provider !== "github-copilot") return false;
 		if (credential.type === "oauth") {

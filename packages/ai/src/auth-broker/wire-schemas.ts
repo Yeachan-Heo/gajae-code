@@ -15,6 +15,7 @@ import {
 	isCanonicalMCPOAuthBinding,
 	isMCPOAuthBindingTransportAdmitted,
 	REMOTE_REFRESH_SENTINEL,
+	resolveMCPOAuthResourceOrigin,
 } from "../auth-storage";
 import { usageReportSchema } from "../usage";
 
@@ -34,10 +35,13 @@ export const mcpOAuthBindingSchema = z
 	.strict()
 	.refine(isCanonicalMCPOAuthBinding, { message: "MCP OAuth binding must use canonical HTTP(S) URLs" });
 
+const credentialOriginSchema = z.string().refine(origin => resolveMCPOAuthResourceOrigin(origin) === origin);
+
 /** Real OAuth credential (broker-side) — refresh token is the actual upstream value. */
 export const oauthCredentialSchema = z
 	.object({
 		type: z.literal("oauth"),
+		origin: credentialOriginSchema.optional(),
 		refresh: z
 			.string()
 			.min(1)
@@ -75,6 +79,7 @@ export const remoteOauthCredentialSchema = oauthCredentialSchema.omit({ dpopKey:
 export const apiKeyCredentialSchema = z
 	.object({
 		type: z.literal("api_key"),
+		origin: credentialOriginSchema.optional(),
 		key: z.string().min(1),
 	})
 	.strict();
@@ -268,6 +273,15 @@ const credentialIfAbsentReasonSchema = z.enum([
 	"skipped-existing-fallback",
 	"skipped-invalid",
 ]);
+
+export const credentialReplaceRequestSchema = z
+	.object({
+		provider: z.string().min(1),
+		credentials: z.array(writableAuthCredentialSchema),
+	})
+	.strict();
+
+export const credentialReplaceResponseSchema = z.object({ ok: z.literal(true) }).strict();
 
 export const credentialUploadRequestSchema = z
 	.object({

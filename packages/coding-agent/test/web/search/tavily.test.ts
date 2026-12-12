@@ -73,11 +73,14 @@ describe("Tavily searchTavily request shape (integration)", () => {
 
 	it("does not send topic=news to the upstream API when recency is set", async () => {
 		process.env.TAVILY_API_KEY = "test-key";
+		const lookup = vi.spyOn(fakeAuthStorage, "getApiKey");
 
 		let capturedBody: Record<string, unknown> | undefined;
 		using _hook = hookFetch(async (input, init) => {
 			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
 			if (url === "https://api.tavily.com/search") {
+				expect(lookup).toHaveBeenCalledWith("tavily", undefined, expect.objectContaining({ baseUrl: url }));
+				expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer test-key");
 				capturedBody = JSON.parse(init?.body as string);
 				return new Response(
 					JSON.stringify({

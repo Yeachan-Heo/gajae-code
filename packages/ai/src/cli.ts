@@ -1,7 +1,10 @@
 #!/usr/bin/env bun
 import * as readline from "node:readline";
+import { $pickCredentialEnv } from "@gajae-code/utils";
 import { AuthStorage, SqliteAuthCredentialStore } from "./auth-storage";
-import { getOAuthProviders } from "./utils/oauth";
+import { type GeneratedProvider, getBundledModels } from "./models";
+import { CODEX_BASE_URL } from "./providers/openai-codex/constants";
+import { getOAuthProviders, resolveOAuthStorageProvider } from "./utils/oauth";
 import type { OAuthProvider } from "./utils/oauth/types";
 
 const PROVIDERS = getOAuthProviders();
@@ -56,7 +59,35 @@ function prompt(rl: readline.Interface, question: string): Promise<string> {
 	return promise;
 }
 
+export function getCredentialBaseUrl(loginProvider: OAuthProvider): string | undefined {
+	const provider = resolveOAuthStorageProvider(loginProvider);
+	// Search transports use fixed destinations independent of model configuration.
+	if (provider === "kagi") return "https://kagi.com";
+	if (provider === "parallel") return "https://api.parallel.ai";
+	if (provider === "perplexity") return "https://www.perplexity.ai";
+	if (provider === "tavily") return "https://api.tavily.com";
+
+	const key = `${provider.replace(/[^A-Za-z0-9]+/g, "_").toUpperCase()}_BASE_URL`;
+	const configured = $pickCredentialEnv(key);
+	if (configured) return configured;
+
+	// The standalone CLI has no agent registry. Only use a unanimous bundled destination.
+	const urls = getBundledModels(provider as GeneratedProvider).map(model =>
+		model.api === "openai-codex-responses" && model.baseUrl === "" ? CODEX_BASE_URL : model.baseUrl,
+	);
+	const baseUrl = urls[0];
+	if (!baseUrl) return undefined;
+	const url = URL.parse(baseUrl);
+	if (!url || (url.protocol !== "https:" && url.protocol !== "http:")) return undefined;
+	for (const value of urls) {
+		const destination = URL.parse(value);
+		if (destination?.protocol !== url.protocol || destination.origin !== url.origin) return undefined;
+	}
+	return baseUrl;
+}
+
 async function login(provider: OAuthProvider): Promise<void> {
+	const baseUrl = getCredentialBaseUrl(provider);
 	const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
 	const promptFn = (msg: string) => prompt(rl, `${msg} `);
 	const store = await SqliteAuthCredentialStore.open();
@@ -64,7 +95,7 @@ async function login(provider: OAuthProvider): Promise<void> {
 	await storage.reload();
 
 	try {
-		await storage.login(provider, {
+		const callbacks: Parameters<AuthStorage["login"]>[1] = {
 			onAuth(info) {
 				const { url, instructions } = info;
 				console.log(`\nOpen this URL in your browser:\n${url}`);
@@ -77,7 +108,8 @@ async function login(provider: OAuthProvider): Promise<void> {
 			onPrompt(p) {
 				return promptFn(`${p.message}${p.placeholder ? ` (${p.placeholder})` : ""}:`);
 			},
-		});
+		};
+		await storage.login(provider, callbacks, { baseUrl });
 		console.log(`\nCredentials saved to ~/.gjc/agent/agent.db`);
 	} finally {
 		store.close();
@@ -142,16 +174,16 @@ Examples:
 			} else {
 				console.log("Logged-in providers:\n");
 				for (const provider of providers) {
-					const oauth = storage.getOAuth(provider);
-					if (oauth) {
+					const rows = storage.listAuthCredentials(provider);
+					const oauth = rows.find(row => row.credential.type === "oauth")?.credential;
+					if (oauth?.type === "oauth") {
 						const expires = new Date(oauth.expires);
 						const expired = Date.now() >= oauth.expires;
 						const status = expired ? "(expired)" : `(expires ${expires.toLocaleString()})`;
 						console.log(`  ${provider.padEnd(20)} ${status}`);
 						continue;
 					}
-					const apiKey = storage.getApiKey(provider);
-					if (apiKey) {
+					if (rows.some(row => row.credential.type === "api_key")) {
 						console.log(`  ${provider.padEnd(20)} (api key)`);
 					}
 				}
@@ -204,9 +236,7 @@ Examples:
 				process.exit(1);
 			}
 
-			const oauth = storage.getOAuth(provider);
-			const apiKey = storage.getApiKey(provider);
-			if (!oauth && !apiKey) {
+			if (!storage.listProviders().includes(provider)) {
 				console.error(`Not logged in to ${provider}`);
 				process.exit(1);
 			}
@@ -261,7 +291,9 @@ Examples:
 	process.exit(1);
 }
 
-main().catch(err => {
-	console.error("Error:", err.message);
-	process.exit(1);
-});
+if (import.meta.main) {
+	main().catch(err => {
+		console.error("Error:", err.message);
+		process.exit(1);
+	});
+}

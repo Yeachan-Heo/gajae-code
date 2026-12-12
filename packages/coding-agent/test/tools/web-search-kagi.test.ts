@@ -6,7 +6,9 @@ import { searchKagi } from "../../src/web/search/providers/kagi";
 import { SearchProviderError } from "../../src/web/search/types";
 
 const fakeAuthStorage = {
-	async getApiKey() {
+	async getApiKey(provider: string, _sessionId: string | undefined, options: { baseUrl?: string }) {
+		expect(provider).toBe("kagi");
+		expect(options.baseUrl).toBe("https://kagi.com/api/v0/search");
 		return process.env.KAGI_API_KEY ?? undefined;
 	},
 	hasAuth() {

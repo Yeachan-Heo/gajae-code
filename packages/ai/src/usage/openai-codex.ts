@@ -347,6 +347,7 @@ function buildAdditionalUsageLimit(args: {
 
 export const openaiCodexUsageProvider: UsageProvider = {
 	id: "openai-codex",
+	resolveUsageBaseUrl: params => normalizeCodexBaseUrl(params.baseUrl),
 	supports(params: UsageFetchParams): boolean {
 		return params.provider === "openai-codex" && params.credential.type === "oauth";
 	},

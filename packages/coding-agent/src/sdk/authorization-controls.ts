@@ -1,5 +1,6 @@
 import * as crypto from "node:crypto";
 import {
+	bindCredentialToOrigin,
 	getOAuthProvider,
 	getOAuthProviders,
 	getProviderAuthDescriptor,
@@ -623,6 +624,7 @@ export class AuthorizationControls {
 					void this.#requireWarningConfirmation(flow, event);
 				});
 				flow.warningUnsubscribe = warningUnsubscribe;
+				const baseUrl = this.#session.modelRegistry.getCredentialBaseUrl(provider);
 				await this.#session.modelRegistry.authStorage.login(
 					provider,
 					{
@@ -669,7 +671,7 @@ export class AuthorizationControls {
 								}
 							: {}),
 					},
-					{ manualCode },
+					baseUrl == null ? { manualCode } : { manualCode, baseUrl },
 				);
 				flow.state.stored = this.#status(provider).stored;
 				if (!this.#live(flow)) return;
@@ -841,6 +843,9 @@ export class AuthorizationControls {
 		)
 			throw new Error("API key storage is unavailable");
 		return this.#exclusive(async (): Promise<AuthorizationKeyStored> => {
+			const baseUrl = this.#session.modelRegistry.getCredentialBaseUrl(provider);
+			if (!baseUrl) throw new Error("API key storage requires a single known provider origin");
+			const credential = bindCredentialToOrigin({ type: "api_key", key }, baseUrl);
 			if (getProviderAuthDescriptor(provider).methods.apiKey?.validates) {
 				try {
 					await validateProviderApiKey(provider, key, { signal: this.#signal });
@@ -856,10 +861,11 @@ export class AuthorizationControls {
 			}
 			// Replace, not add: stored keys resolve before sign-ins, so a key beside OAuth rows
 			// would silently move the provider to key billing (`methods.apiKey.replacesSignIn`).
-			await this.#session.modelRegistry.authStorage.set(provider, { type: "api_key", key });
+			await this.#session.modelRegistry.authStorage.set(provider, credential);
 			this.#assertCurrent();
 			const stored = this.#session.modelRegistry.authStorage.get(resolveOAuthStorageProvider(provider));
-			if (stored?.type !== "api_key" || stored.key !== key) throw new Error("API key was not stored");
+			if (stored?.type !== "api_key" || stored.key !== key || stored.origin !== credential.origin)
+				throw new Error("API key was not stored");
 			return { provider, saved: true, catalogRefreshed: await this.#refreshCatalog(provider) };
 		});
 	}
