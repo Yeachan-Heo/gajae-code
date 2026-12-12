@@ -219,11 +219,9 @@ async function reopen(f: ProfileFixture): Promise<SessionManager> {
 }
 
 describe("model profile activation in a managed session", () => {
-	for (const [cause, code, rpcCode] of [
-		["disabled provider", "invalid_input", -32602],
-		["missing credentials", "authentication_failed", -32000],
-	] as const) {
-		it(`C53 preserves the current bindings and reports ${cause} to ACP`, async () => {
+	for (const authenticated of [true, false]) {
+		it(`C53 preserves bindings and redacts disabled provider errors for ACP (authenticated: ${authenticated})`, async () => {
+			const code = "invalid_input";
 			const f = await fixture();
 			await f.session.activateModelProfileForControl("previous");
 			await f.manager.flush();
@@ -232,8 +230,8 @@ describe("model profile activation in a managed session", () => {
 			expect(row?.errorCodes).toContain(code);
 			const surface = { setModelProfile: id => f.session.activateModelProfileForControl(id) } as ControlSurface;
 			const request = { id: "select", operation: "model.profile.set", input: { id: profileName } };
-			if (cause === "disabled provider") f.settings.setDisabledProviders([provider]);
-			else f.registry.authStorage.removeRuntimeApiKey(provider);
+			f.settings.setDisabledProviders([provider]);
+			if (!authenticated) f.registry.authStorage.removeRuntimeApiKey(provider);
 
 			const scope = f.session.credentialSessionId;
 			expect(f.registry.getAll(scope).filter(model => model.provider === provider)).toHaveLength(3);
@@ -256,17 +254,13 @@ describe("model profile activation in a managed session", () => {
 			const { error } = response;
 			if (!error) throw new Error("Expected a profile activation error");
 			expect(error.code).toBe(code);
-			expect(error.message).toContain(provider);
+			expect(error.message).toBe("Model profile unavailable. Check provider settings or choose another profile.");
+			expect(error.message).not.toContain(provider);
 			expect(acpRequestFailure(new AcpSdkAdapterError(error.code, error.message))).toMatchObject({
-				code: rpcCode,
+				code: -32602,
 				data: { code, details: error.message },
 			});
-			if (cause === "missing credentials") {
-				expect(error.message).toContain("/login");
-				return;
-			}
-			expect(error.message).not.toContain("/login");
-			expect(error.message).toMatch(/enable.*provider.*or.*profile/i);
+			if (!authenticated) return;
 			f.settings.setDisabledProviders([]);
 			expect(f.registry.getAvailable(scope).filter(model => model.provider === provider)).toHaveLength(3);
 			expect(await dispatchControl(surface, row, request)).toMatchObject({ ok: true, result: true });

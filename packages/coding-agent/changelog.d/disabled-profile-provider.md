@@ -1,3 +1,3 @@
 ### Fixed
 
-- When disabled providers are the only reason a profile has no usable default model, `model.profile.set` now returns `invalid_input` and suggests enabling a provider or choosing another profile. Missing credentials still prompt you to run `/login`.
+- Interactive startup warns when a saved profile depends on disabled providers, and explicit `--model` and `--mpreset` choices still apply. `model.profile.set` returns a generic `invalid_input` for disabled providers and missing credentials without revealing provider names or credential status.

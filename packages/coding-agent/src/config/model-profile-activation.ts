@@ -885,6 +885,17 @@ export class ModelProfileUnknownProviderError extends ModelProfileCredentialErro
 	}
 }
 
+// Like unknown providers, disabled defaults are recoverable during eligible startup.
+class ModelProfileDisabledProviderError extends ModelProfileCredentialError {
+	readonly code = "invalid_input";
+
+	constructor(profileLabel: string, providers: readonly string[]) {
+		super(profileLabel, providers, "default");
+		this.name = "ModelProfileDisabledProviderError";
+		this.message = `Model profile "${profileLabel}" has default models only on disabled providers: ${providers.join(", ")}. Enable a listed provider or choose another profile.`;
+	}
+}
+
 /**
  * Rewrite a selector only within the selector provider's own alternative group.
  * Strict providers are never rewritten, and authenticated alternative providers
@@ -1902,12 +1913,7 @@ export async function prepareModelProfileActivation(
 				const missing = getAliasCredentialProviders(alias, remaining);
 				if (missing.length > 0) return new ModelProfileCredentialError(profileLabel, missing, "default");
 			}
-			return Object.assign(
-				new Error(
-					`Model profile "${profileLabel}" has default models only on disabled providers: ${providers.join(", ")}. Enable a listed provider or choose another profile.`,
-				),
-				{ code: "invalid_input" },
-			);
+			return new ModelProfileDisabledProviderError(profileLabel, providers);
 		};
 		const defaultChain =
 			defaultSelectors.length > 0
