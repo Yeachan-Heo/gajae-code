@@ -18,6 +18,8 @@ NOW = 10_000
 OMP = Path('/test/omp')
 GOOD = {'type': 'message', 'message': {'role': 'assistant', 'stopReason': 'stop'}}
 OTHER = '87654321-1234-1234-1234-123456789abc'
+DONE = {'orcaSessionId': SESSION, 'hostId': 'local', 'kind': 'chat', 'agent': 'omp',
+        'state': 'done', 'updatedAt': 1000}
 
 
 def orca_rpc(*args):
@@ -185,7 +187,6 @@ class SafetyTests(unittest.TestCase):
     def test_revalidation_refuses_changed_identity_and_a_resumed_turn(self):
         kernel = Mock()
         baseline = reaper.Proof(b'original', (), ('inode',), (1000, 1000), 1)
-        place = {'orcaSessionId': SESSION, 'state': 'done', 'updatedAt': 1000}
         queue = Mock()
         with patch.multiple(reaper, inventory=Mock(return_value=inventory()), settlement_clear=Mock(),
                             processes=Mock(), applications=Mock(return_value=({42: SESSION}, {})),
@@ -193,10 +194,41 @@ class SafetyTests(unittest.TestCase):
             for state, token, reason in [('working', b'original', 'agent_changed'),
                                          ('done', b'reused', 'revalidation_changed')]:
                 with self.subTest(reason=reason), patch.object(reaper, 'inspect', return_value=(replace(baseline, identity=token), (1,))):
-                    call = Mock(return_value={'places': [{**place, 'state': state}]})
+                    call = Mock(return_value={'places': [{**DONE, 'state': state}]})
                     with self.assertRaisesRegex(reaper.Unverified, reason):
                         reaper.reap(kernel, call, 42, SESSION, baseline, (1,), None, OMP, 1800, time.monotonic() + 60)
         kernel.terminate.assert_not_called()
+
+    def test_final_live_check_after_settlement_and_inspection(self):
+        baseline = reaper.Proof(b'original', (), ('inode',), (1000, 1000), 1)
+        for final in ({'places': [{**DONE, 'state': 'working'}]},
+                      {'places': [{**DONE, 'updatedAt': 2000}]},
+                      {'places': [DONE], 'truncated': True}, {'places': []},
+                      {'places': [DONE, DONE]}, {'places': [DONE]}):
+            kernel = Mock()
+            kernel.terminate.return_value = 0
+            reaper.select.kqueue.return_value.control.return_value = []
+            events = []
+            def show(*args):
+                self.assertEqual(args, ('agent', 'show', 'orca_session_id:' + SESSION))
+                events.append('show')
+                return {'places': [DONE]} if len(events) == 1 else final
+
+            with self.subTest(final=final), patch.multiple(
+                    reaper, inventory=Mock(return_value=inventory()), processes=Mock(),
+                    applications=Mock(return_value=({42: SESSION}, {})),
+                    transcripts=Mock(return_value={42: ('fd',)}), settlement_clear=Mock(),
+                    automation_state=Mock(side_effect=lambda _: events.append('refresh') or (set(), set(), False, False)),
+                    inspect=Mock(side_effect=lambda *_: events.append('inspect') or (baseline, (1,)))):
+                args = kernel, show, 42, SESSION, baseline, (1,), None, OMP, 1800, time.monotonic() + 60
+                if final == {'places': [DONE]}:
+                    self.assertEqual(reaper.reap(*args), (0, False))
+                    kernel.terminate.assert_called_once_with(b'original')
+                else:
+                    with self.assertRaisesRegex(reaper.Unverified, 'agent_changed'):
+                        reaper.reap(*args)
+                    kernel.terminate.assert_not_called()
+                self.assertEqual(events, ['show', 'inspect', 'refresh', 'inspect', 'show'])
 
     def test_settlement_starting_during_revalidation_blocks_dispatch(self):
         clear = b'PID\tStatus\tLabel\n'
@@ -208,7 +240,7 @@ class SafetyTests(unittest.TestCase):
             run = {'status': 'dispatched', 'chatSessionId': OTHER,
                    'automationId': 'new' if reason == 'settlement_automation_unverified' else 'id'}
             call = Mock(side_effect=[
-                {'places': [{'orcaSessionId': SESSION, 'state': 'done', 'updatedAt': 1000}]},
+                {'places': [DONE]},
                 {'orphanCount': 0, 'automations': [{'id': 'id', 'name': 'closing'}]},
                 {'runs': [] if reason == 'settlement_launchd_active' else [run]},
             ])

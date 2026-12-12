@@ -477,6 +477,18 @@ def settlement_clear(inv, deadline):
         require(not (pid.isdecimal() and SETTLEMENT.search(label)), 'settlement_launchd_active')
 
 
+def verify_live_agent(call, session, updated_at):
+    result = call('agent', 'show', 'orca_session_id:' + session)
+    places = result.get('places')
+    require(result.get('truncated', False) is False and isinstance(places, list)
+            and len(places) == 1 and isinstance(places[0], dict), 'agent_changed')
+    place = places[0]
+    require(sid(place.get('orcaSessionId')) == session
+            and (place.get('hostId'), place.get('kind'), place.get('agent')) == ('local', 'chat', 'omp')
+            and place.get('state') == 'done' and type(place.get('updatedAt')) in (int, float)
+            and place['updatedAt'] == updated_at, 'agent_changed')
+
+
 def reap(kernel, call, pid, session, baseline, cpu, root, omp, idle, deadline):
     inv = inventory(call)  # Repeat every Orca protection for this signal, not once per batch.
     inv.activity(session, time.time(), idle)
@@ -493,10 +505,7 @@ def reap(kernel, call, pid, session, baseline, cpu, root, omp, idle, deadline):
         require(open_file is not None and list(files.values()).count(open_file) == 1,
                 'transcript_fd_unverified')
         # Old bulk state cannot authorize a signal if a turn resumed while lsof ran.
-        places = call('agent', 'show', 'orca_session_id:' + session)['places']
-        require(len(places) == 1 and sid(places[0]['orcaSessionId']) == session
-                and places[0].get('state') == 'done'
-                and places[0].get('updatedAt') == baseline.activity[1], 'agent_changed')
+        verify_live_agent(call, session, baseline.activity[1])
         proof, after = inspect(kernel, inv, processes(), pid, session, open_file, omp, idle)
         require(proof == baseline and quiet(cpu, after), 'revalidation_changed')
         # lsof and transcript inspection can outlive the initial settlement snapshot.
@@ -504,6 +513,9 @@ def reap(kernel, call, pid, session, baseline, cpu, root, omp, idle, deadline):
         settlement_clear(inv, deadline)
         proof, after = inspect(kernel, inv, processes(), pid, session, open_file, omp, idle)
         require(proof == baseline and quiet(cpu, after), 'revalidation_changed')
+        # A prompt admitted during settlement or inspection may not yet have
+        # produced CPU or transcript activity. Keep this the last RPC.
+        verify_live_agent(call, session, baseline.activity[1])
         require(not queue.control(None, 1, 0) and time.monotonic() < deadline,
                 'process_exited_or_clearance_expired')
         error = kernel.terminate(proof.identity)
