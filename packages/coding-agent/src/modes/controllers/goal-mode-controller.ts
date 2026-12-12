@@ -159,6 +159,7 @@ export class GoalModeController {
 			}
 			const latestState = this.ctx.session.getGoalModeState();
 			if (!latestState?.enabled || latestState.goal.status !== "active") return;
+			if (!this.ctx.session.goalRuntime.buildContinuationPrompt()) return;
 			this.#continuationTurnInFlight = true;
 			this.ctx.inputCallback(
 				this.ctx.startPendingSubmission({ text: prompt, customType: "goal-continuation", display: false }),
@@ -287,9 +288,20 @@ export class GoalModeController {
 	): Promise<boolean> {
 		const recoveryHydration = options?.recoveryHydration === true;
 		if (await this.ctx.session.isGoalRunCancelled()) {
-			this.ctx.session.setGoalModeState(undefined);
-			await this.exit({ reason: "dropped", silent: true });
-			return sessionContext.mode === "goal" || sessionContext.mode === "goal_paused";
+			this.cancelContinuation();
+			if (sessionContext.mode !== "goal" && sessionContext.mode !== "goal_paused") return false;
+			this.#enabled = false;
+			this.#paused = false;
+			if (!(await this.ctx.session.isGoalRunCancelled({ confirmedOnly: true }))) {
+				const goal = normalizeGoal(sessionContext.modeData?.goal);
+				if (goal && (goal.status === "active" || goal.status === "paused")) {
+					this.ctx.session.setGoalModeState({ enabled: false, mode: "active", goal });
+				}
+				this.ctx.showWarning(
+					"Automatic continuation held. Confirm /goal drop --force interactively to abandon the goal.",
+				);
+			}
+			return true;
 		}
 		const goalEnabled = this.ctx.session.settings.get("goal.enabled");
 		if (!goalEnabled && (sessionContext.mode === "goal" || sessionContext.mode === "goal_paused")) {

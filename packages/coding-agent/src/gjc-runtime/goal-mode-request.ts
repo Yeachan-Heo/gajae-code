@@ -12,7 +12,7 @@ import {
 import { sessionStateDir, sessionUltragoalDir } from "./session-layout";
 import { resolveGjcSessionForRead, resolveGjcSessionForWrite, writeSessionActivityMarker } from "./session-resolution";
 import { removeFileAudited, writeJsonAtomic } from "./state-writer";
-import { isUltragoalRunCancelled } from "./ultragoal-cancellation";
+import { isUltragoalRunHeld } from "./ultragoal-cancellation";
 
 export const GJC_SESSION_FILE_ENV = "GJC_SESSION_FILE";
 export const GJC_SESSION_ID_ENV = "GJC_SESSION_ID";
@@ -45,7 +45,6 @@ export type CurrentSessionGoalModeWriteResult =
 	| { status: "updated"; goal: Goal; sessionFile: string };
 
 interface UltragoalPlanShape {
-	humanCancelled?: unknown;
 	gjcObjective?: unknown;
 	goals?: Array<{ id?: unknown }>;
 }
@@ -125,8 +124,7 @@ export async function writePendingGoalModeRequest(input: {
 		input.sessionId?.trim() ||
 		resolveGjcSessionForWrite(input.cwd, { envSessionId: process.env.GJC_SESSION_ID }).gjcSessionId;
 	const sessionId = resolvedSessionId;
-	if (await isUltragoalRunCancelled(input.cwd, sessionId))
-		throw new Error("Ultragoal was cancelled by the human operator; refusing goal activation.");
+	if (isUltragoalRunHeld(input.cwd, sessionId)) throw new Error("Ultragoal is on hold; refusing goal activation.");
 	const request: PendingGoalModeRequest = {
 		version: REQUEST_VERSION,
 		kind: "goal_mode_request",
@@ -218,9 +216,9 @@ export async function writeCurrentSessionGoalModeState(input: {
 	if (
 		input.cwd &&
 		requestedProvenance?.source === "ultragoal" &&
-		(await isUltragoalRunCancelled(input.cwd, requestedProvenance.runId))
+		isUltragoalRunHeld(input.cwd, requestedProvenance.runId)
 	) {
-		throw new Error("Ultragoal was cancelled by the human operator; refusing goal activation.");
+		throw new Error("Ultragoal is on hold; refusing goal activation.");
 	}
 	const context = buildSessionContext(entries);
 	const existingGoal = goalFromModeData(context.modeData);
@@ -259,10 +257,7 @@ export async function consumePendingGoalModeRequest(
 		? { gjcSessionId: currentSessionId.trim() }
 		: await resolveGjcSessionForRead(cwd, { envSessionId: process.env.GJC_SESSION_ID });
 	const filePath = requestPath(cwd, session.gjcSessionId);
-	if (await isUltragoalRunCancelled(cwd, session.gjcSessionId)) {
-		await clearPendingGoalModeRequest(cwd, session.gjcSessionId);
-		return null;
-	}
+	if (isUltragoalRunHeld(cwd, session.gjcSessionId)) return null;
 	let raw: unknown;
 	try {
 		raw = await Bun.file(filePath).json();

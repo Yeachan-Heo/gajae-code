@@ -466,13 +466,10 @@ export async function readUltragoalVerificationState(input: {
 		}
 		return { state: "inactive", message: "No Ultragoal plan exists." };
 	}
-	if (plan.humanCancelled)
-		return {
-			state: "inactive",
-			message: "Ultragoal was cancelled by the human operator; unfinished work was not completed.",
-		};
 	if (!currentGoal || !objectiveMatches(currentGoal, plan, input.sessionId))
 		return { state: "unrelated_goal", message: "Current goal is not an active Ultragoal objective." };
+	if (plan.stopHeld)
+		return { state: "unreadable_fail_closed", message: "Ultragoal is on hold; completion is not verified." };
 	if (plan.goals.some(goal => goal.status === "review_blocked")) {
 		return {
 			state: "active_review_blocked_recorded",
@@ -574,10 +571,10 @@ export async function verifyUltragoalDurableCompletionState(input: {
 		};
 	}
 	if (!plan) return { state: "inactive", message: "No Ultragoal plan exists." };
-	if (plan.humanCancelled)
+	if (plan.stopHeld)
 		return {
-			state: "inactive",
-			message: "Ultragoal was cancelled by the human operator; unfinished work was not completed.",
+			state: "unreadable_fail_closed",
+			message: "Ultragoal is on hold; completion is not verified.",
 		};
 
 	if (plan.goals.some(goal => goal.status === "review_blocked")) {
@@ -724,11 +721,7 @@ export async function isUltragoalAskBlocked(
 		});
 	}
 
-	if (plan.humanCancelled)
-		return inactiveAskDiagnostic({
-			reason: "Ultragoal was cancelled by the human operator.",
-			source: "durable_state",
-		});
+	// A hold prevents continuation, but does not make unfinished work inactive.
 	if (plan.goals.some(goal => goal.status === "review_blocked")) {
 		const goalIds = plan.goals.filter(goal => goal.status === "review_blocked").map(goal => goal.id);
 		return activeAskDiagnostic({
@@ -843,7 +836,7 @@ async function consumeUltragoalNudge(input: {
 	const sessionId = input.sessionId?.trim() || (await ultragoalReadPaths(input.cwd)).sessionId;
 	if (!sessionId) return { nudged: false };
 	const plan = await readUltragoalPlan(input.cwd, sessionId);
-	if (!plan || plan.humanCancelled) return { nudged: false };
+	if (!plan || plan.stopHeld) return { nudged: false };
 	const fence = await readUltragoalSuccessionFence(input.cwd, sessionId);
 	// A goal handed off to a successor run is not this run's resolvable work. Skip
 	// fenced goals while selecting, so a retained source-owned goal can still receive
@@ -1048,7 +1041,7 @@ export async function assertUltragoalDropAllowed(input: {
 	let paths: UltragoalPaths;
 	let sessionId: string | null;
 	try {
-		({ paths, sessionId } = await ultragoalReadPaths(input.cwd));
+		({ paths, sessionId } = await ultragoalReadPaths(input.cwd, { sessionId: input.sessionId }));
 	} catch (error) {
 		throw new Error(
 			`Unable to classify Ultragoal drop (durable state unreadable): ${error instanceof Error ? error.message : String(error)}\n${ULTRAGOAL_HUMAN_STOP_GUIDANCE}`,
@@ -1077,7 +1070,7 @@ export async function assertUltragoalDropAllowed(input: {
 		);
 	}
 	// Out of scope: per-story mode drops keep today's behavior.
-	if (plan.humanCancelled || plan.gjcGoalMode !== "aggregate") return;
+	if (plan.gjcGoalMode !== "aggregate") return;
 	// A real give-up requires an active aggregate goal to actually be abandoned. With no
 	// current goal-mode goal (or a non-active one), `drop` is a no-op/reset before a fresh
 	// `create`, never a give-up — so it is left un-nudged.
@@ -1087,6 +1080,8 @@ export async function assertUltragoalDropAllowed(input: {
 	if (!objectiveMatches(input.currentGoal, plan, sessionId)) return;
 	// All required stories complete: a legitimate reset, not a give-up.
 	if (getUltragoalRunCompletionState(plan).allComplete) return;
+	if (plan.stopHeld)
+		throw new Error(`A persisted hold does not authorize dropping this goal.\n${ULTRAGOAL_HUMAN_STOP_GUIDANCE}`);
 	const nudge = await consumeUltragoalNudge({
 		cwd: input.cwd,
 		surface: "drop",

@@ -96,7 +96,7 @@ import {
 	writeArtifact,
 	writeGuardedWorkflowEnvelopeAtomic,
 } from "./state-writer";
-import { isUltragoalRunCancelled } from "./ultragoal-cancellation";
+import { isUltragoalRunHeld } from "./ultragoal-cancellation";
 import {
 	anchorInputFileArgs,
 	assertSafePathComponent,
@@ -1316,11 +1316,8 @@ async function reconcileWorkflowSkillStateUnlocked(
 	sessionId: string,
 ): Promise<{ stateFile: string }> {
 	const { cwd, mode, threadId, turnId, active, payload } = options;
-	if (mode === "ultragoal" && active && (await isUltragoalRunCancelled(cwd, sessionId))) {
-		throw new StateCommandError(
-			2,
-			"Ultragoal was cancelled by the human operator; refusing reactivation. Start a new run in a new session.",
-		);
+	if (mode === "ultragoal" && active && isUltragoalRunHeld(cwd, sessionId)) {
+		throw new StateCommandError(2, "Ultragoal is on hold; refusing reactivation. Start a new run in a new session.");
 	}
 	const filePath = modeStateFile(cwd, mode, sessionId);
 	if (mode === "deep-interview") assertDeepInterviewStructuredResponseWithinLimit(payload);
@@ -1529,10 +1526,10 @@ async function handleWrite(args: readonly string[], cwd: string): Promise<StateC
 	const { gjcSessionId: sessionId, threadId, turnId, payload } = selectors;
 	if (!payload) throw new StateCommandError(2, "gjc state write requires --input '<json>'");
 	const mode = selectors.mode ?? (await inferModeFromActiveState(cwd, sessionId));
-	if (mode === "ultragoal" && (await isUltragoalRunCancelled(cwd, sessionId))) {
+	if (mode === "ultragoal" && isUltragoalRunHeld(cwd, sessionId)) {
 		throw new StateCommandError(
 			2,
-			"Ultragoal was cancelled by the human operator; refusing state mutation. Start a new run in a new session.",
+			"Ultragoal is on hold; refusing state mutation. Start a new run in a new session.",
 		);
 	}
 	if (!mode)
@@ -4350,11 +4347,8 @@ async function handleHandoffUnlocked(
 ): Promise<StateCommandResult> {
 	const { selectors, caller, callee, calleeIsWorkflow, callerPath, calleePath } = resolved;
 	const { gjcSessionId: sessionId, threadId, turnId } = selectors;
-	if (callee === "ultragoal" && (await isUltragoalRunCancelled(cwd, sessionId))) {
-		throw new StateCommandError(
-			2,
-			"Ultragoal was cancelled by the human operator; refusing handoff. Start a new run in a new session.",
-		);
+	if (callee === "ultragoal" && isUltragoalRunHeld(cwd, sessionId)) {
+		throw new StateCommandError(2, "Ultragoal is on hold; refusing handoff. Start a new run in a new session.");
 	}
 	const forced = hasFlag(args, "--force");
 	const callerRead = await readExistingStateForMutation(callerPath);

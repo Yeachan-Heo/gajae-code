@@ -418,12 +418,7 @@ import {
 	relocateCoordinatorRuntimeStateForRescope,
 	UNPROVEN_TOOL_LABEL,
 } from "../gjc-runtime/session-state-sidecar";
-import {
-	cancelUltragoalRun,
-	isUltragoalRunCancelled,
-	readUltragoalPlan,
-	recoverHumanCancellationLedger,
-} from "../gjc-runtime/ultragoal-runtime";
+import { cancelUltragoalRun, isUltragoalRunHeld, readUltragoalPlan } from "../gjc-runtime/ultragoal-runtime";
 import {
 	isWorkflowRecoveryStalled,
 	projectLatestRalplanRun,
@@ -4460,6 +4455,7 @@ export class AgentSession {
 	#humanGoalStopAbort: ((key: string) => Promise<unknown>) | undefined;
 	#humanGoalStopGeneration = 0;
 	#humanStoppedGoalSessions = new Set<string>();
+	#committingGoalStops = new Set<string>();
 	#lastInjectedGoalContextSig: string | undefined = undefined;
 	#lastInjectedPlanContextSig: string | undefined = undefined;
 	#goalTurnCounter = 0;
@@ -7661,9 +7657,9 @@ export class AgentSession {
 		this.#goalRuntime = new GoalRuntime({
 			assertCanActivate: async () => {
 				if (await this.isGoalRunCancelled())
-					throw new Error("This run was cancelled by the human operator. Start a new goal in a new session.");
+					throw new Error("This run is held. Confirm /goal drop --force interactively to abandon it.");
 			},
-			canContinue: () => !this.#humanStoppedGoalSessions.has(this.sessionManager.getSessionId()),
+			canContinue: () => !this.#goalContinuationHeld(),
 			getState: () => this.#goalModeState,
 			setState: state => this.#applyGoalModeState(state),
 			getCurrentUsage: () => {
@@ -17154,18 +17150,17 @@ export class AgentSession {
 		this.#humanGoalStopAbort = abort;
 	}
 
-	async isGoalRunCancelled(): Promise<boolean> {
+	#goalContinuationHeld(): boolean {
 		const sessionId = this.sessionManager.getSessionId();
-		if (this.#humanStoppedGoalSessions.has(sessionId)) return true;
-		const cwd = this.sessionManager.getCwd();
-		if (await isUltragoalRunCancelled(cwd, sessionId)) {
-			this.#humanStoppedGoalSessions.add(sessionId);
-			await recoverHumanCancellationLedger(cwd, sessionId).catch(error => {
-				logger.warn("Failed to recover human cancellation ledger", { error: String(error) });
-			});
-			return true;
-		}
-		return this.#humanStoppedGoalSessions.has(sessionId);
+		return (
+			this.#humanStoppedGoalSessions.has(sessionId) || isUltragoalRunHeld(this.sessionManager.getCwd(), sessionId)
+		);
+	}
+
+	/** Admission veto only. A workspace hold is not permission to clear the goal. */
+	async isGoalRunCancelled(options?: { confirmedOnly: boolean }): Promise<boolean> {
+		if (options?.confirmedOnly) return this.#humanStoppedGoalSessions.has(this.sessionManager.getSessionId());
+		return this.#goalContinuationHeld();
 	}
 
 	async #abortLocalGoalTurn() {
@@ -17195,6 +17190,9 @@ export class AgentSession {
 		const cwd = this.sessionManager.getCwd();
 		const provenance = this.#goalModeState?.goal?.provenance;
 		// Revoke admission synchronously, before filesystem work or abort settlement.
+		const retry = this.#humanStoppedGoalSessions.has(sessionId);
+		if (this.#committingGoalStops.has(sessionId)) throw new Error("A goal stop is already in progress.");
+		this.#committingGoalStops.add(sessionId);
 		this.#humanStoppedGoalSessions.add(sessionId);
 		this.#humanGoalStopGeneration++;
 		this.#deferredAutoContinueDuringTransition = undefined;
@@ -17210,19 +17208,28 @@ export class AgentSession {
 		let originalStop = false;
 		try {
 			durable ||=
-				!!(await readUltragoalPlan(cwd, sessionId)) || !!(await consumePendingGoalModeRequest(cwd, sessionId));
+				retry ||
+				isUltragoalRunHeld(cwd, sessionId) ||
+				!!(await readUltragoalPlan(cwd, sessionId)) ||
+				!!(await consumePendingGoalModeRequest(cwd, sessionId));
 			if (durable) {
-				await cancelUltragoalRun(cwd, sessionId, () => {
-					originalStop = true;
-				});
+				await cancelUltragoalRun(
+					cwd,
+					sessionId,
+					retry
+						? undefined
+						: () => {
+								originalStop = true;
+							},
+				);
 			} else {
 				originalStop = true;
 			}
 		} catch (error) {
-			// Ledger or mode-state cleanup can fail after goals.json was committed.
-			// A write attempt alone is never proof of a durable cancellation.
-			if (!(await isUltragoalRunCancelled(cwd, sessionId))) {
-				if (!durable) this.#humanStoppedGoalSessions.delete(sessionId);
+			// Only our successful commit can authorize teardown, never a pre-existing file.
+			if (!originalStop && !retry) {
+				this.#committingGoalStops.delete(sessionId);
+				this.#humanStoppedGoalSessions.delete(sessionId);
 				throw error;
 			}
 			durable = true;
@@ -17252,6 +17259,7 @@ export class AgentSession {
 			failures.push(error);
 		}
 		const execution = await abortResult;
+		this.#committingGoalStops.delete(sessionId);
 		if (!durable) {
 			this.#humanStoppedGoalSessions.delete(sessionId);
 			if (failures.length) throw new AggregateError(failures, "Failed to drop the inline goal.");
@@ -21522,7 +21530,12 @@ export class AgentSession {
 				? normalizeGoal(sessionContext.modeData?.goal)
 				: undefined;
 		if (!savedGoal) return;
-		if (await this.isGoalRunCancelled()) return;
+		if (await this.isGoalRunCancelled()) {
+			if (!this.#humanStoppedGoalSessions.has(this.sessionManager.getSessionId()) && savedGoal.status === "active") {
+				this.setGoalModeState({ enabled: false, mode: "active", goal: savedGoal });
+			}
+			return;
+		}
 
 		// When an SDK session explicitly requests zero tools (--no-tools), the goal
 		// tool is excluded to honor that contract. In this case, do not enable the goal

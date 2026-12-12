@@ -9,6 +9,7 @@ import { Settings } from "../src/config/settings";
 import { consumePendingGoalModeRequest, writePendingGoalModeRequest } from "../src/gjc-runtime/goal-mode-request";
 import { modeStatePath, sessionStateDir } from "../src/gjc-runtime/session-layout";
 import { runNativeStateCommand } from "../src/gjc-runtime/state-runtime";
+import { humanCancellationPath } from "../src/gjc-runtime/ultragoal-cancellation";
 import { formatUltragoalNudgeMessage, isUltragoalPauseBlocked } from "../src/gjc-runtime/ultragoal-guard";
 import {
 	createUltragoalPlan,
@@ -233,7 +234,7 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect(h.session.sessionId).toBe(providerSessionId);
 		await h.drop();
 		expect(h.errors).toEqual([]);
-		expect((await getUltragoalStatus(h.root.path(), sessionId)).status).toBe("cancelled");
+		expect((await getUltragoalStatus(h.root.path(), sessionId)).status).toBe("held");
 		expect(await readUltragoalPlan(h.root.path(), providerSessionId)).toBeNull();
 	});
 
@@ -244,7 +245,7 @@ describe("human-authoritative Ultragoal stop", () => {
 		await writePendingGoalModeRequest({ cwd, sessionId, objective: "Await plan publication" });
 		await h.drop();
 		expect(h.errors).toEqual([]);
-		expect((await getUltragoalStatus(cwd, sessionId)).status).toBe("cancelled");
+		expect((await getUltragoalStatus(cwd, sessionId)).status).toBe("held");
 	});
 
 	for (const goal of ["user", "none"] as const) {
@@ -300,11 +301,11 @@ describe("human-authoritative Ultragoal stop", () => {
 		await h.drop();
 		expect(h.errors).toEqual([]);
 		const status = await getUltragoalStatus(h.root.path(), h.manager.getSessionId());
-		expect(status.status).toBe("cancelled");
+		expect(status.status).toBe("held");
 		expect(status.goals).toEqual([]);
 		await expect(
 			createUltragoalPlan({ cwd: h.root.path(), sessionId: h.manager.getSessionId(), brief: "Late plan creation" }),
-		).rejects.toThrow("cancelled");
+		).rejects.toThrow("held");
 	});
 	for (const mode of ["steer", "queue"] as const)
 		test(`streaming force drop is local and aborts in ${mode} mode`, async () => {
@@ -338,7 +339,7 @@ describe("human-authoritative Ultragoal stop", () => {
 			cancelled: true,
 			execution: { turn: "stopped", ownedWork: "stopped" },
 		});
-		expect((await readUltragoalPlan(cwd, sessionId))?.humanCancelled).toBeDefined();
+		expect((await readUltragoalPlan(cwd, sessionId))?.stopHeld).toBe(true);
 		expect(h.aborts()).toBe(1);
 		await prompt;
 		expect(h.session.isStreaming).toBe(false);
@@ -369,7 +370,7 @@ describe("human-authoritative Ultragoal stop", () => {
 		const abort = h.session.abortPromptAndWait.bind(h.session);
 		let committed = false;
 		const local = vi.spyOn(h.session, "abortPromptAndWait").mockImplementation(async (handle, options) => {
-			committed = (await readUltragoalPlan(h.root.path(), h.manager.getSessionId()))?.humanCancelled !== undefined;
+			committed = (await readUltragoalPlan(h.root.path(), h.manager.getSessionId()))?.stopHeld === true;
 			return abort(handle, options);
 		});
 		await h.drop();
@@ -382,13 +383,51 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect(h.session.getGoalModeState()).toBeUndefined();
 	});
 
+	for (const evidence of ['{"source":"human","at":"2000-01-01T00:00:00Z"}', "{"]) {
+		test(`project evidence ${evidence} holds continuation but requires fresh consent`, async () => {
+			const h = await harness();
+			const cwd = h.root.path();
+			const sessionId = h.manager.getSessionId();
+			const { paths } = await getUltragoalStatus(cwd, sessionId);
+			const before = await Bun.file(paths.goalsPath).text();
+			const rows = async () =>
+				(await readUltragoalLedger(cwd, sessionId)).filter(row => row.event === "human_cancelled");
+			expect(h.session.goalRuntime.buildContinuationPrompt()).toBeDefined();
+			await Bun.write(humanCancellationPath(cwd, sessionId), evidence);
+			expect(h.session.goalRuntime.buildContinuationPrompt()).toBeUndefined();
+			expect((await getUltragoalStatus(cwd, sessionId)).status).toBe("held");
+			expect(await h.session.isGoalRunCancelled({ confirmedOnly: true })).toBe(false);
+			expect((await isUltragoalPauseBlocked(cwd, { sessionId })).blocked).toBe(true);
+			const tool = new GoalTool({
+				cwd,
+				getGoalRuntime: () => h.session.goalRuntime,
+				getGoalModeState: () => h.session.getGoalModeState(),
+				getSessionId: () => sessionId,
+			} as ToolSession);
+			await expect(tool.execute("ordinary-drop", { op: "drop" })).rejects.toThrow("/goal drop --force");
+			h.setConfirm(false);
+			await h.drop();
+			expect(h.aborts()).toBe(0);
+			expect(h.session.getGoalModeState()?.goal.status).toBe("active");
+			expect(await rows()).toEqual([]);
+			h.setConfirm(true);
+			await h.drop();
+			expect(h.confirmations()).toBe(2);
+			expect(h.aborts()).toBe(1);
+			expect(h.session.getGoalModeState()).toBeUndefined();
+			expect(await rows()).toMatchObject([{ source: "human", cancelledAt: expect.any(String) }]);
+			expect((await rows())[0].cancelledAt).not.toBe("2000-01-01T00:00:00Z");
+			expect(await Bun.file(paths.goalsPath).text()).toBe(before);
+		});
+	}
+
 	test("confirmation refusal leaves the run and turn alone", async () => {
 		const h = await harness();
 		h.setConfirm(false);
 		await h.drop();
 		expect(h.aborts()).toBe(0);
 		expect(h.session.getGoalModeState()?.goal.status).toBe("active");
-		expect((await getUltragoalStatus(h.root.path(), h.manager.getSessionId())).status).not.toBe("cancelled");
+		expect((await getUltragoalStatus(h.root.path(), h.manager.getSessionId())).status).not.toBe("held");
 	});
 
 	test("pending continuation callback and pending create request cannot recreate a cancelled run", async () => {
@@ -410,7 +449,7 @@ describe("human-authoritative Ultragoal stop", () => {
 		continuation!();
 		expect(h.submissions).toEqual([]);
 		expect(await consumePendingGoalModeRequest(h.root.path(), h.manager.getSessionId())).toBeNull();
-		await expect(h.session.goalRuntime.createGoal({ objective: "recreate" })).rejects.toThrow("cancelled");
+		await expect(h.session.goalRuntime.createGoal({ objective: "recreate" })).rejects.toThrow("held");
 	});
 
 	test("writes without a session return the CLI session hint", async () => {
@@ -433,17 +472,17 @@ describe("human-authoritative Ultragoal stop", () => {
 		try {
 			const result = await runNativeUltragoalCommand(["status", "--json"], h.root.path());
 			expect(result.status).toBe(0);
-			expect(JSON.parse(result.stdout!).status).toBe("cancelled");
+			expect(JSON.parse(result.stdout!).status).toBe("held");
 			expect(
 				await Bun.file(modeStatePath(h.root.path(), h.manager.getSessionId(), "ultragoal")).json(),
 			).toMatchObject({ active: false, current_phase: "cancelled" });
 			const history = await runNativeUltragoalCommand(["succession", "status", "--json"], h.root.path());
 			expect(history.status).toBe(0);
 			const offer = await runNativeUltragoalCommand(["succession", "offer"], h.root.path());
-			expect(offer.stderr).toContain("cancelled by the human operator");
+			expect(offer.stderr).toContain("held");
 			const recreate = await runNativeUltragoalCommand(["create-goals", "--brief", "recreate"], h.root.path());
 			expect(recreate.status).toBe(1);
-			expect(recreate.stderr).toContain("cancelled by the human operator");
+			expect(recreate.stderr).toContain("held");
 			expect(
 				(
 					await runNativeStateCommand(
@@ -464,7 +503,7 @@ describe("human-authoritative Ultragoal stop", () => {
 			),
 		).toBe(true);
 		expect((await isUltragoalPauseBlocked(h.root.path(), { sessionId: h.manager.getSessionId() })).blocked).toBe(
-			false,
+			true,
 		);
 		expect(await projectUltragoalRun({ cwd: h.root.path(), sessionId: h.manager.getSessionId() })).toBeUndefined();
 	});
@@ -491,10 +530,10 @@ describe("human-authoritative Ultragoal stop", () => {
 		});
 		try {
 			expect(await consumePendingGoalModeRequest(cwd, sessionId)).toBeNull();
-			await expect(restarted.goalRuntime.createGoal({ objective: request.objective })).rejects.toThrow("cancelled");
+			await expect(restarted.goalRuntime.createGoal({ objective: request.objective })).rejects.toThrow("held");
 			expect(restarted.getGoalModeState()).toBeUndefined();
 			expect(await projectUltragoalRun({ cwd, sessionId })).toBeUndefined();
-			expect((await getUltragoalStatus(cwd, sessionId)).status).toBe("cancelled");
+			expect((await getUltragoalStatus(cwd, sessionId)).status).toBe("held");
 		} finally {
 			await restarted.dispose();
 		}
@@ -502,10 +541,10 @@ describe("human-authoritative Ultragoal stop", () => {
 		const plan = await createUltragoalPlan({ cwd, sessionId: next, brief: stalePlan.brief });
 		await writePendingGoalModeRequest({ cwd, sessionId: next, objective: plan.gjcObjective });
 		expect(await consumePendingGoalModeRequest(cwd, next)).toMatchObject({ sessionId: next });
-		expect((await getUltragoalStatus(cwd, sessionId)).status).toBe("cancelled");
+		expect((await getUltragoalStatus(cwd, sessionId)).status).toBe("held");
 	});
 
-	test("reloading stale inline state repairs a missing cancellation row without reactivating the run", async () => {
+	test("reloading stale inline state preserves the goal without repairing a human row or continuing", async () => {
 		const h = await harness();
 		const saved = h.session.getGoalModeState()!;
 		const cwd = h.root.path();
@@ -513,11 +552,10 @@ describe("human-authoritative Ultragoal stop", () => {
 		const { paths } = await getUltragoalStatus(cwd, sessionId);
 		const before = await Bun.file(paths.ledgerPath).text();
 		await h.drop();
-		const marker = (await readUltragoalPlan(cwd, sessionId))?.humanCancelled;
-		expect(marker).toBeDefined();
+		expect((await readUltragoalPlan(cwd, sessionId))?.stopHeld).toBe(true);
 		// Simulate interruption between committing the cancellation marker and appending the event.
 		await Bun.write(paths.ledgerPath, before);
-		// A fresh AgentSession instance sees even a stale active transcript through the canonical tombstone.
+		// A fresh host cannot authenticate the previous host's stop.
 		const reloaded = new AgentSession({
 			agent: new Agent({ initialState: { tools: [], messages: [] } }),
 			sessionManager: h.manager,
@@ -550,16 +588,18 @@ describe("human-authoritative Ultragoal stop", () => {
 					{ recoveryHydration: true },
 				);
 				expect(handled).toBe(true);
-				expect(reloaded.getGoalModeState()).toBeUndefined();
+				expect(reloaded.getGoalModeState()).toMatchObject({
+					enabled: false,
+					goal: { objective: saved.goal.objective },
+				});
 				expect(controller.enabled).toBe(false);
 			}
 			const rows = async () =>
 				(await readUltragoalLedger(cwd, sessionId)).filter(row => row.event === "human_cancelled");
-			expect(await rows()).toMatchObject([{ source: "human", cancelledAt: marker?.at }]);
-			await Bun.write(paths.ledgerPath, before);
+			expect(await rows()).toEqual([]);
 			await Promise.all([getUltragoalStatus(cwd, sessionId), getUltragoalStatus(cwd, sessionId)]);
-			expect(await rows()).toHaveLength(1);
-			expect((await readUltragoalPlan(cwd, sessionId))?.humanCancelled).toEqual(marker);
+			expect(await rows()).toEqual([]);
+			expect((await readUltragoalPlan(cwd, sessionId))?.stopHeld).toBe(true);
 			for (const mode of ["plan", "plan_paused"] as const) {
 				expect(await controller.restoreFromSession({ ...context, mode })).toBe(false);
 			}
@@ -588,8 +628,7 @@ describe("human-authoritative Ultragoal stop", () => {
 		const h = await harness();
 		let cancelledAtAbort: boolean | undefined;
 		h.session.registerHumanGoalStopAbort(async () => {
-			cancelledAtAbort =
-				(await readUltragoalPlan(h.root.path(), h.manager.getSessionId()))?.humanCancelled !== undefined;
+			cancelledAtAbort = (await readUltragoalPlan(h.root.path(), h.manager.getSessionId()))?.stopHeld === true;
 			return { turn: "stopped", ownedWork: "stopped" };
 		});
 		await h.session.forceDropGoal("durability-order");
@@ -601,7 +640,7 @@ describe("human-authoritative Ultragoal stop", () => {
 		h.session.registerHumanGoalStopAbort?.(async () => ({ turn: "uncertain", ownedWork: "uncertain" }));
 		await h.drop();
 		expect(h.warnings.join("\n")).toContain("termination is uncertain");
-		expect((await getUltragoalStatus(h.root.path(), h.manager.getSessionId())).status).toBe("cancelled");
+		expect((await getUltragoalStatus(h.root.path(), h.manager.getSessionId())).status).toBe("held");
 	});
 
 	test("SDK force cannot stop a turn even with private local authority and confirmation", async () => {
@@ -640,7 +679,7 @@ describe("human-authoritative Ultragoal stop", () => {
 			expect(h.session.activePromptHandle).toBe(handle);
 			expect(h.session.isStreaming).toBe(true);
 			expect(h.session.getGoalModeState()?.goal.status).toBe("active");
-			expect((await readUltragoalPlan(h.root.path(), h.manager.getSessionId()))?.humanCancelled).toBeUndefined();
+			expect((await readUltragoalPlan(h.root.path(), h.manager.getSessionId()))?.stopHeld).toBeUndefined();
 		} finally {
 			setBrokerRuntimeAbortCapabilityForTest(undefined);
 			await h.session.abort();

@@ -1,40 +1,17 @@
+import { lstatSync } from "node:fs";
 import * as path from "node:path";
 import { sessionUltragoalDir } from "./session-layout";
-
-export interface UltragoalHumanCancellation {
-	at: string;
-	source: "human";
-}
 
 export function humanCancellationPath(cwd: string, sessionId: string): string {
 	return path.join(sessionUltragoalDir(cwd, sessionId), "human-cancellation.json");
 }
 
-export async function readHumanCancellation(
-	cwd: string,
-	sessionId: string,
-): Promise<UltragoalHumanCancellation | undefined> {
-	let value: unknown;
+/** Project files can veto continuation but never authenticate an operator. Don't follow or parse them. */
+export function isUltragoalRunHeld(cwd: string, sessionId: string): boolean {
 	try {
-		value = await Bun.file(humanCancellationPath(cwd, sessionId)).json();
-	} catch (error) {
-		if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") return undefined;
-		throw error;
+		return lstatSync(humanCancellationPath(cwd, sessionId), { throwIfNoEntry: false }) !== undefined;
+	} catch {
+		// An unreadable state directory cannot establish that it is safe to continue.
+		return true;
 	}
-	if (
-		typeof value !== "object" ||
-		value === null ||
-		!("at" in value) ||
-		typeof value.at !== "string" ||
-		!Number.isFinite(Date.parse(value.at)) ||
-		!("source" in value) ||
-		value.source !== "human"
-	)
-		throw new Error("Invalid Ultragoal human cancellation record; refusing to reactivate the run.");
-	return { at: value.at, source: "human" };
-}
-
-/** Native-free canonical tombstone check shared by state, bridge and host admission. */
-export async function isUltragoalRunCancelled(cwd: string, sessionId: string): Promise<boolean> {
-	return (await readHumanCancellation(cwd, sessionId)) !== undefined;
 }

@@ -23,8 +23,8 @@ import {
 	writeGuardedJsonAtomic,
 	writeGuardedWorkflowEnvelopeAtomic,
 } from "../gjc-runtime/state-writer";
+import { isUltragoalRunHeld } from "../gjc-runtime/ultragoal-cancellation";
 import { isUltragoalBypassPrompt, verifyUltragoalDurableCompletionState } from "../gjc-runtime/ultragoal-guard";
-import { isUltragoalRunCancelled } from "../gjc-runtime/ultragoal-runtime";
 import { getSkillManifest } from "../gjc-runtime/workflow-manifest";
 import { buildSessionContext, loadEntriesFromFile, type SessionEntry } from "../session/session-manager";
 import {
@@ -620,8 +620,8 @@ export async function ensureWorkflowSkillActivationSeed(
 	const noRollback = async () => false;
 	if (!isGjcWorkflowSkill(skill)) return { state: null, seeded: false, rollback: noRollback };
 	const resolvedSessionId = await resolveBoundarySessionId(input.cwd, input.sessionId);
-	if (skill === "ultragoal" && resolvedSessionId && (await isUltragoalRunCancelled(input.cwd, resolvedSessionId))) {
-		throw new Error("Ultragoal was cancelled by the human operator. Start a new run in a new session.");
+	if (skill === "ultragoal" && resolvedSessionId && isUltragoalRunHeld(input.cwd, resolvedSessionId)) {
+		throw new Error("Ultragoal is on hold. Start a new run in a new session.");
 	}
 	const existing = await readVisibleSkillActiveState(input.cwd, resolvedSessionId, input.stateDir);
 	const alreadyActive = listActiveSkills(existing).some(
@@ -874,7 +874,7 @@ function buildDeepInterviewPlaintextAskLeakMessage(statePath: string): string {
 
 export async function buildActiveUltragoalPromptContext(input: UserPromptSubmitStateInput): Promise<string | null> {
 	const resolvedSessionId = await resolveBoundarySessionId(input.cwd, input.sessionId);
-	if (resolvedSessionId && (await isUltragoalRunCancelled(input.cwd, resolvedSessionId))) return null;
+	if (resolvedSessionId && isUltragoalRunHeld(input.cwd, resolvedSessionId)) return null;
 	const visibleModeState = await readVisibleModeState(input.cwd, "ultragoal", resolvedSessionId, input.stateDir);
 	if (!visibleModeState) return null;
 	if (isTerminalModeState(visibleModeState.state)) return null;
@@ -930,7 +930,7 @@ export async function buildSkillStopOutput(input: StopHookInput): Promise<Record
 	if (!skillState || activeEntries.length === 0) return null;
 
 	for (const entry of activeEntries) {
-		if (entry.skill === "ultragoal" && (await isUltragoalRunCancelled(input.cwd, resolvedSessionId))) continue;
+		if (entry.skill === "ultragoal" && isUltragoalRunHeld(input.cwd, resolvedSessionId)) continue;
 		const modeState = guardContext.modeStates.get(entry.skill) ?? null;
 		const handoffRequired = isHandoffRequiredSkill(entry.skill);
 		if (!modeState && handoffRequired) {
