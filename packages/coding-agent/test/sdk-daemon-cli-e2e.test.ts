@@ -153,6 +153,7 @@ describe("SDK session CLI", () => {
 	let explicitReplayGap: Record<string, unknown> | undefined;
 	let earlyLiveEvents: Record<string, unknown>[] = [];
 	let preCheckpointLiveEvents: Record<string, unknown>[] = [];
+	let attachmentReplayEvents: Record<string, unknown>[] = [];
 	let wireLog: string[] = [];
 	// Retained transcript rows served by `transcript.list`. Non-empty rows make
 	// the checkpoint advertise a cursor so the CLI actually drains the page.
@@ -189,6 +190,7 @@ describe("SDK session CLI", () => {
 		explicitReplayGap = undefined;
 		earlyLiveEvents = [];
 		preCheckpointLiveEvents = [];
+		attachmentReplayEvents = [];
 		wireLog = [];
 		transcriptRows = [];
 		freshMints = 0;
@@ -300,8 +302,8 @@ describe("SDK session CLI", () => {
 									id: frame.id,
 									ok: true,
 									generation: 1,
-									lastSeq: 0,
-									events: [],
+									lastSeq: attachmentReplayEvents.at(-1)?.seq ?? 0,
+									events: attachmentReplayEvents,
 								}),
 							);
 							return;
@@ -1090,6 +1092,27 @@ describe("SDK session CLI", () => {
 		expect(second.exitCode, second.stderr).toBe(0);
 		const secondResult = JSON.parse(second.stdout).result as { items: Array<{ kind: string; seq?: number }> };
 		expect(secondResult.items.filter(item => item.kind === "turn_end").map(item => item.seq)).toEqual([2, 3]);
+	}, 60_000);
+
+	it("emits a revisionless attachment event once when saved-cursor replay sees a newer transcript", async () => {
+		trackCheckpointWatermarks = true;
+		checkpointWatermarks.set("saved", { revision: 1, generation: 1, seq: 1, idle: true });
+		checkpointRecord = { revision: 2, generation: 1, seq: 3, idle: true };
+		transcriptRows = [{ id: "boundary", role: "assistant", content: "already observed" }];
+		const end = { type: "event", generation: 1, seq: 2, kind: "turn_end", payload: { type: "turn_end" } };
+		attachmentReplayEvents = [end];
+		replayEvents = [end, { ...end, seq: 3 }];
+
+		const args = ["tail", "live", "--cursor", "saved", "--after-transcript-id", "boundary", "--until-idle"];
+		const tail = await runCli(root, agentDir, args);
+		expect(tail.exitCode, tail.stderr).toBe(0);
+		expect(wireLog).toContain("replay_from:1:1");
+		const items = JSON.parse(tail.stdout).result.items;
+		expect(items).toHaveLength(2);
+		expect(items).toMatchObject([
+			{ kind: "turn_end", revision: 1, generation: 1, seq: 2 },
+			{ kind: "turn_end", revision: 2, generation: 1, seq: 3 },
+		]);
 	}, 60_000);
 
 	for (const strict of [false, true]) {

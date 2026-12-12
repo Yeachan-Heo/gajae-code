@@ -1842,6 +1842,16 @@ async function runLiveTail(
 	// evidence.
 	const seenTranscript = new Set<string>();
 	const seenEvents = new Set<string>();
+	// Older hosts omit revision. Match those frames before either path stamps
+	// them: attachment and saved-cursor replay can observe different checkpoints.
+	const seenRevisionless = new Set<string>();
+	const firstDelivery = (item: SdkTailItemV1): boolean => {
+		if (item.revision !== undefined || typeof classifyTailPosition(item) !== "object") return true;
+		const key = `${item.kind}\u0000${item.generation}\u0000${item.seq}`;
+		if (seenRevisionless.has(key)) return false;
+		seenRevisionless.add(key);
+		return true;
+	};
 	const liveRevisionBuffer = new TailRevisionBuffer();
 	let checkpoint: SdkCheckpointRecordV1 | undefined;
 	let transcriptCheckpoint: SdkCheckpointRecordV1 | undefined;
@@ -1926,7 +1936,7 @@ async function runLiveTail(
 		if (!acceptingLiveFrames) return;
 		if (attachment.sessionId !== sessionId) return;
 		const item = tailItemFromRouterFrame(frame);
-		if (!item) return;
+		if (!item || !firstDelivery(item)) return;
 		try {
 			applyLifecycle(mergeEventTailItems(eventItems, seenEvents, liveRevisionBuffer.push(item), include));
 		} catch (error) {
@@ -2129,12 +2139,14 @@ async function runLiveTail(
 					raw.seq,
 				);
 			}
-			const replayItems = rawEvents.map(event => {
+			const replayItems: SdkTailItemV1[] = [];
+			for (const event of rawEvents) {
 				const it = toTailItemV1(event, { kind: "event" });
+				if (!firstDelivery(it)) continue;
 				if (it.revision === undefined && transcriptCheckpoint?.revision !== undefined)
 					it.revision = transcriptCheckpoint.revision;
-				return it;
-			});
+				replayItems.push(it);
+			}
 			applyLifecycle(mergeEventTailItems(eventItems, seenEvents, replayItems, include));
 			if (malformed !== undefined) throw malformed;
 			if (transcriptCheckpoint !== undefined) {
