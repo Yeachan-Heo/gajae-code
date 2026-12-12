@@ -141,6 +141,7 @@ CLIs. Both are built on the
 | --- | --- |
 | `packages/coding-agent/src/modes/acp/acp-connection.ts` | Registers each protocol method by name, lists the extension requests in `ACP_EXTENSION_METHODS`, and defines `AcpClientPeer`, GJC's own interface for calls to the client. |
 | `packages/coding-agent/src/modes/acp/acp-mode.ts` | Owns the stdio transport and `ACP_MAX_MESSAGE_BYTES`, derived from the limits in `packages/coding-agent/src/utils/image-limits.ts`. |
+| `packages/coding-agent/src/modes/acp/acp-session-defaults.ts` | Fills in empty MCP server lists that a client left out, before the library validates the request. |
 | `packages/coding-agent/src/modes/acp/acp-agent.ts` | Implements the handlers on top of GJC's SDK. `acpRequestFailure` maps GJC errors to JSON-RPC errors. |
 | `packages/ai/src/providers/acp-transport.ts` | The shared client-side connection for `devin-acp.ts` and `antigravity-acp.ts`. Its message cap is `ACP_CHILD_MAX_MESSAGE_BYTES`, 512 MiB. |
 

@@ -81,7 +81,7 @@ The `initialize` response carries:
 | `session/new` | Creates a session in the absolute path `cwd`. |
 | `session/load` | Opens a saved or live session and replays its history. |
 | `session/resume` | Opens a saved or live session without replay. |
-| `session/fork` | Copies a saved session into a new one. |
+| `session/fork` | Copies a whole saved session into a new one. GJC announces no session cursors and refuses a `cursorId`. |
 | `session/list` | Lists saved and live sessions; see [Session history](#session-history-sessionlist). |
 | `session/close`, `session/delete` | End or delete a session started through ACP. For a session started in a terminal, `session/close` releases only the client's attachment, and `session/delete` is refused with `operation_prohibited`. |
 | `session/set_mode`, `session/set_config_option` | Change the options in [Session options](#session-options). |
@@ -129,6 +129,8 @@ Clients supply MCP servers in `mcpServers` on `session/new`, `session/load`,
 `session/resume`, and `session/fork`, at most 64 per session:
 
 - A stdio server needs an absolute `command`.
+- `args`, `env`, and `headers` may be left out when empty. An entry that still does not match the
+  ACP schema gets the whole request refused with `-32602`.
 - An HTTP server is reached over Streamable HTTP. GJC accepts the type `sse` too and
   connects to its URL over Streamable HTTP. A server that offers only the legacy HTTP+SSE
   transport is unsupported, which is why `initialize` advertises `http` alone.
