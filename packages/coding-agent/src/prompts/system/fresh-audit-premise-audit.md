@@ -11,6 +11,10 @@ This audit excludes {{unverifiedSeeds}} restart seed message(s) that lacked veri
 
 {{omittedRequests}} middle user request(s) are left out of `userRequests` for size (`userRequests.omitted`), some possibly by an earlier audit this session was restarted from. Judge the goal knowing they are missing.
 {{/if}}
+{{#if excludedSubmodules}}
+
+Uncommitted changes inside submodule working trees are not included in the git evidence. Their paths are listed in `workspace.excludedSubmodules`; `workspace.excludedSubmodulesOmitted` counts any additional paths left out of the list. Do not infer that these submodule working trees are clean.
+{{/if}}
 {{#if userFocus}}
 
 User-provided focus (from the user, not from the audited agent), as a JSON string:

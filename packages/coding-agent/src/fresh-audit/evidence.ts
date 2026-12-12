@@ -39,6 +39,7 @@ const MAX_COMMAND_CHARS = 2_000;
 const MAX_FOCUS_CHARS = 4_000;
 const MAX_GIT_STATUS_CHARS = 20_000;
 const MAX_GIT_DIFF_CHARS = 60_000;
+const MAX_EXCLUDED_SUBMODULES = 40;
 const MAX_ARTIFACT_PATHS = 40;
 
 /**
@@ -189,6 +190,9 @@ export type FreshAuditWorkspaceState =
 			statusTruncatedChars?: number;
 			diff: string;
 			diffTruncatedChars?: number;
+			/** Repository-relative paths whose submodule working-tree changes were not collected. */
+			excludedSubmodules?: string[];
+			excludedSubmodulesOmitted?: number;
 	  }
 	| { kind: "not_git" }
 	| { kind: "git_error"; message: string };
@@ -1622,7 +1626,7 @@ export async function collectWorkspaceState(
 		await assertNestedGitStaysLocal(root, signal);
 		const inert = { inertWorktreeRead: true, signal } as const;
 		// The audit workspace is the session cwd, which may be a subdirectory of the repository: git
-		// runs there, so the pathspec `.` keeps sibling changes out of status and every diff.
+		// runs there, so the pathspec `.` keeps sibling paths and changes out of the evidence.
 		const scope = ["."] as const;
 		const status = truncateChars(
 			redact(
@@ -1641,6 +1645,10 @@ export async function collectWorkspaceState(
 			? await git.diff(checkedCwd, { ...inert, base: "HEAD", files: scope })
 			: `${await git.diff(checkedCwd, { ...inert, cached: true, files: scope })}${await git.diff(checkedCwd, { ...inert, files: scope })}`;
 		const diff = truncateChars(redactUnifiedDiff(diffText, redact), MAX_GIT_DIFF_CHARS);
+		// Inert status and diff omit submodule dirtiness. The parent index can name what they did not inspect.
+		const gitlinks = await git.ls.inertGitlinks(checkedCwd, scope, signal);
+		const excludedSubmodules = gitlinks.slice(0, MAX_EXCLUDED_SUBMODULES).map(redact);
+		const excludedSubmodulesOmitted = gitlinks.length - excludedSubmodules.length;
 		return {
 			kind: "git",
 			root: redact(root),
@@ -1649,6 +1657,8 @@ export async function collectWorkspaceState(
 			...(status.truncatedChars ? { statusTruncatedChars: status.truncatedChars } : {}),
 			diff: diff.text,
 			...(diff.truncatedChars ? { diffTruncatedChars: diff.truncatedChars } : {}),
+			...(excludedSubmodules.length ? { excludedSubmodules } : {}),
+			...(excludedSubmodulesOmitted ? { excludedSubmodulesOmitted } : {}),
 		};
 	} catch (error) {
 		return { kind: "git_error", message: redact(error instanceof Error ? error.message : String(error)) };

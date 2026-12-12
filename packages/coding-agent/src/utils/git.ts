@@ -1649,6 +1649,19 @@ export const ls = {
 		return ls.files(cwd, { others: true, excludeStandard: true, signal });
 	},
 
+	/** Read submodule paths from the preflighted parent's index, without entering child repositories. */
+	async inertGitlinks(cwd: string, pathspecs: readonly string[], signal?: AbortSignal): Promise<string[]> {
+		const options = await inertWorktreeOptions(cwd, { signal });
+		const args = ["ls-files", "--stage", "-z", "--full-name", "--no-recurse-submodules", "--", ...pathspecs];
+		const output = await runText(cwd, args, options);
+		const paths = new Set<string>();
+		for (const entry of output.split("\0")) {
+			const tab = entry.indexOf("\t");
+			if (tab >= 0 && entry.startsWith("160000 ")) paths.add(entry.slice(tab + 1));
+		}
+		return [...paths];
+	},
+
 	/** List submodule paths (recursive). */
 	async submodules(cwd: string, signal?: AbortSignal): Promise<string[]> {
 		const output = await runCommand(cwd, ["submodule", "--quiet", "foreach", "--recursive", "echo $sm_path"], {

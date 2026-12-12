@@ -6,6 +6,13 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage } from "@gajae-code/agent-core";
 import {
+	FRESH_AUDIT_MODE,
+	FRESH_AUDIT_RECORD_SCHEMA,
+	FRESH_AUDIT_ROLE,
+	renderFreshAuditMarkdown,
+	renderPremiseAuditAssignment,
+} from "../../src/fresh-audit/audit";
+import {
 	annotateArtifactPathExistence,
 	assertNestedGitStaysLocal,
 	type BuildEvidenceBundleInput,
@@ -2491,6 +2498,91 @@ describe("fresh-audit evidence bundle", () => {
 			if (state.kind === "git") expect(state.diff).toContain("+changed");
 			// The parent sees the submodule by recorded commit only, and its config holds no redirect.
 			expect((await collectWorkspaceState(parent)).kind).toBe("git");
+		});
+
+		itInertGit("discloses excluded submodule worktrees only within the audited scope", async () => {
+			const library = repo();
+			commit(library);
+			const parent = repo();
+			commit(parent);
+			const sub = addSubmodule(parent, library, "vendor/private library");
+			const sibling = path.join(parent, "app");
+			fs.mkdirSync(sibling);
+			fs.writeFileSync(path.join(sub, "a.txt"), "dirty child content\n");
+			const redact = (text: string) => text.replaceAll("private library", "[MASKED]");
+
+			for (const cwd of [library, sibling]) {
+				const state = await collectWorkspaceState(cwd);
+				expect(state.kind).toBe("git");
+				expect(state).not.toHaveProperty("excludedSubmodules");
+			}
+			const workspace = await collectWorkspaceState(parent, undefined, redact);
+			if (workspace.kind !== "git") throw new Error(`Expected git state, got ${workspace.kind}`);
+			expect(workspace.status).toBe("");
+			expect(workspace.diff).toBe("");
+			expect(workspace.excludedSubmodules).toEqual(["vendor/[MASKED]"]);
+			expect(workspace).not.toHaveProperty("excludedSubmodulesOmitted");
+			expect(await collectWorkspaceState(path.dirname(sub), undefined, redact)).toMatchObject({
+				kind: "git",
+				excludedSubmodules: ["vendor/[MASKED]"],
+			});
+			const { bundle, bundleHash, evidenceHash } = build({
+				sessionId: "test",
+				cwd: parent,
+				entries: [],
+				workspace,
+				artifactPaths: [],
+			});
+			const assignment = renderPremiseAuditAssignment(bundle, bundleHash);
+			expect(assignment).toContain(
+				"Uncommitted changes inside submodule working trees are not included in the git evidence",
+			);
+			expect(assignment).toContain("vendor/[MASKED]");
+			expect(assignment).not.toContain("private library");
+			expect(assignment).not.toContain("dirty child content");
+			const verdict = {
+				verdict: "OKAY" as const,
+				goal: "Audit test",
+				premise_assessment: "Test premise",
+				hidden_assumptions: [],
+				goal_mismatches: [],
+				alternative_strategy: "",
+				repeats_prior_audit: false,
+				evidence_refs: [],
+			};
+			const markdown = renderFreshAuditMarkdown({
+				artifact: "artifact://1",
+				record: {
+					schema: FRESH_AUDIT_RECORD_SCHEMA,
+					createdAt: new Date(0).toISOString(),
+					sourceSessionId: bundle.sessionId,
+					role: FRESH_AUDIT_ROLE,
+					mode: FRESH_AUDIT_MODE,
+					model: { requested: [] },
+					bundleHash,
+					evidenceHash,
+					bundle,
+					verdict,
+					criticOutput: JSON.stringify(verdict),
+				},
+			});
+			expect(markdown).toContain(
+				"Incomplete git evidence: uncommitted changes inside 1 submodule working tree are not included",
+			);
+		});
+
+		itInertGit("bounds the excluded submodule list and counts omitted gitlinks", async () => {
+			const parent = repo();
+			commit(parent);
+			const oid = gitIn(parent, "rev-parse", "HEAD").trim();
+			const paths = Array.from({ length: 42 }, (_, i) => `sub-${String(i).padStart(2, "0")}`);
+			gitIn(parent, "update-index", "--add", ...paths.flatMap(file => ["--cacheinfo", `160000,${oid},${file}`]));
+			const state = await collectWorkspaceState(parent);
+			expect(state).toMatchObject({
+				kind: "git",
+				excludedSubmodules: paths.slice(0, 40),
+				excludedSubmodulesOmitted: 2,
+			});
 		});
 
 		itInertGit(

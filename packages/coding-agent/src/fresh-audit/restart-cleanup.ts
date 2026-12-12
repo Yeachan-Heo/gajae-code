@@ -43,6 +43,7 @@ import {
 } from "../gjc-runtime/state-writer";
 import {
 	getUltragoalPaths,
+	getUltragoalRunCompletionState,
 	readUltragoalPlan,
 	retireUltragoalPlan,
 	withExistingUltragoalPlanOwnership,
@@ -96,10 +97,8 @@ export interface SupersedeTarget {
 	/** Digest of the authoritative ultragoal goals.json, when present. */
 	planSha256?: string;
 	/**
-	 * The mode state is active but no active-state entry projects it (the
-	 * workflow's best-effort projection was never written). Such a run is reported
-	 * while it stays unprojected; a projection published later over the same
-	 * mode state digest binds it, and it is then closed like any target.
+	 * A run known only from its mode state or ultragoal plan. An entry published
+	 * later over the same mode state digest binds it like a projected target.
 	 */
 	unprojected?: true;
 }
@@ -419,8 +418,12 @@ export async function supersedeActiveWorkflows(
 	targets: SupersedeTargets,
 ): Promise<SupersedeOutcome> {
 	const outcome: SupersedeOutcome = { superseded: [], failed: [] };
-	const reportUnconfirmed = (skills: readonly SupersededSkill[], error: string) => {
-		for (const skill of skills) outcome.failed.push({ skill, sessionId, error, kind: "unconfirmed" });
+	const planTarget = targets === "unknown" ? undefined : targets.find(target => target.planSha256);
+	const reportUnconfirmed = (skills: readonly SupersededSkill[], error: string, retryPlan = false) => {
+		for (const skill of skills) {
+			const kind = retryPlan && planTarget?.unprojected && skill === planTarget.skill ? "close" : "unconfirmed";
+			outcome.failed.push({ skill, sessionId, error, kind });
+		}
 	};
 	let live: SkillActiveEntry[];
 	try {
@@ -431,7 +434,7 @@ export async function supersedeActiveWorkflows(
 		const snapshot = getSkillActiveStatePaths(cwd, sessionId).sessionPath;
 		if (read.status === "failed") {
 			// Unreadable state cannot name its runs; report it against every workflow it may hold.
-			reportUnconfirmed(SUPERSEDED_ON_RESTART, `workflow state at ${snapshot} is unreadable`);
+			reportUnconfirmed(SUPERSEDED_ON_RESTART, `workflow state at ${snapshot} is unreadable`, true);
 			return outcome;
 		}
 		if (read.status === "recovered") {
@@ -446,7 +449,7 @@ export async function supersedeActiveWorkflows(
 			);
 		}
 	} catch (error) {
-		reportUnconfirmed(SUPERSEDED_ON_RESTART, error instanceof Error ? error.message : String(error));
+		reportUnconfirmed(SUPERSEDED_ON_RESTART, error instanceof Error ? error.message : String(error), true);
 		return outcome;
 	}
 	for (const entry of live) {
@@ -521,7 +524,7 @@ export async function supersedeActiveWorkflows(
 			let closedElsewhere = false;
 			if (target.planSha256) {
 				try {
-					closedElsewhere = await retireAlreadyClearedUltragoal(cwd, sessionId, target.planSha256);
+					closedElsewhere = (await retireAlreadyClearedUltragoal(cwd, sessionId, target.planSha256)) === "retired";
 				} catch (caught) {
 					const message = caught instanceof Error ? caught.message : String(caught);
 					outcome.failed.push({ skill, ...phase, sessionId, error: message, kind: "close" });
@@ -570,7 +573,7 @@ export async function supersedeActiveWorkflows(
 			? SUPERSEDED_ON_RESTART
 			: targets.filter(target => target.unprojected).map(target => target.skill);
 	for (const skill of unprojected) {
-		if (live.some(entry => entry.skill === skill)) continue;
+		if (skill === planTarget?.skill || live.some(entry => entry.skill === skill)) continue;
 		// Already reported as a run the snapshot could not rule out.
 		if (outcome.failed.some(failure => failure.skill === skill)) continue;
 		if (!(await modeStateMayBeActive(cwd, sessionId, skill))) continue;
@@ -581,23 +584,48 @@ export async function supersedeActiveWorkflows(
 			kind: "unconfirmed",
 		});
 	}
-	const planTarget = targets === "unknown" ? undefined : targets.find(target => target.planSha256);
-	if (planTarget?.planSha256 && planTarget.activatedAt && !live.some(entry => entry.skill === "ultragoal")) {
+	const planFailure = outcome.failed.find(failure => failure.skill === "ultragoal");
+	if (
+		planTarget?.planSha256 &&
+		(planTarget.unprojected || (planTarget.activatedAt && !live.some(entry => entry.skill === "ultragoal"))) &&
+		planFailure?.kind !== "close" &&
+		!outcome.superseded.some(entry => entry.skill === "ultragoal")
+	) {
+		const reportPlanFailure = (kind: SupersedeFailure["kind"], error: string) => {
+			if (planFailure) Object.assign(planFailure, { kind, error });
+			else outcome.failed.push({ skill: "ultragoal", sessionId, error, kind });
+		};
 		try {
-			if (await retireAlreadyClearedUltragoal(cwd, sessionId, planTarget.planSha256)) {
+			const retirement = await retireAlreadyClearedUltragoal(
+				cwd,
+				sessionId,
+				planTarget.planSha256,
+				planTarget.unprojected ? planTarget.stateSha256 : undefined,
+			);
+			if (retirement === "retired") {
 				outcome.superseded.push({
 					skill: "ultragoal",
 					sessionId,
 					reason: `superseded by restart from audit ${sourceArtifact}`,
 				});
+			} else if (planTarget.unprojected) {
+				if (retirement === "plan-changed") {
+					reportPlanFailure(
+						"unconfirmed",
+						"the ultragoal plan changed since the restart began and was left untouched",
+					);
+				} else {
+					// The exact plan still exists, so a projection conflict must not settle its retirement.
+					reportPlanFailure(
+						"close",
+						(await modeStateMayBeActive(cwd, sessionId, "ultragoal"))
+							? "its mode state is active, so the run was left open with its plan; close it if it is the superseded run"
+							: "the ultragoal projection was not confirmed inactive, so its plan was left untouched",
+					);
+				}
 			}
 		} catch (error) {
-			outcome.failed.push({
-				skill: "ultragoal",
-				sessionId,
-				error: error instanceof Error ? error.message : String(error),
-				kind: "close",
-			});
+			reportPlanFailure("close", error instanceof Error ? error.message : String(error));
 		}
 	}
 	return outcome;
@@ -672,23 +700,36 @@ async function clearRun(
 }
 
 /**
- * Whether the run of the exact plan `planSha256` is closed: its projection is not live and the
- * plan is retired. A projection cleared without retiring that plan gets it retired here.
+ * Retire an exact plan whose projection was already cleared or never published.
  */
-async function retireAlreadyClearedUltragoal(cwd: string, sessionId: string, planSha256: string): Promise<boolean> {
+async function retireAlreadyClearedUltragoal(
+	cwd: string,
+	sessionId: string,
+	planSha256: string,
+	unprojectedStateSha256?: string,
+): Promise<"retired" | "plan-changed" | "projection-open"> {
+	const statePath = modeStatePath(cwd, sessionId, "ultragoal");
 	return withExistingUltragoalPlanOwnership(cwd, sessionId, async goalsPath =>
 		goalsPath === undefined
-			? false
+			? "plan-changed"
 			: withWorkflowStateLock(
-					modeStatePath(cwd, sessionId, "ultragoal"),
+					statePath,
 					async () => {
-						if (await stillLive(cwd, sessionId, "ultragoal")) return false;
+						const live = await stillLive(cwd, sessionId, "ultragoal");
+						if (live && unprojectedStateSha256 === undefined) return "projection-open";
 						const plan = await readUltragoalPlan(cwd, sessionId);
-						if (plan?.supersededPlanSha256 === planSha256) return true;
-						if ((await modeStateDigest(getUltragoalPaths(cwd, sessionId).goalsPath)) !== planSha256) return false;
-						if (!(await clearAlreadyRecorded(cwd, sessionId, "ultragoal"))) return false;
+						if (plan?.supersededPlanSha256 === planSha256) return live ? "projection-open" : "retired";
+						if ((await modeStateDigest(goalsPath)) !== planSha256) return "plan-changed";
+						if (live) return "projection-open";
+						const unprojected =
+							unprojectedStateSha256 !== undefined &&
+							(await modeStateDigest(statePath)) === unprojectedStateSha256 &&
+							!(await modeStateMayBeActive(cwd, sessionId, "ultragoal"));
+						if (!unprojected && !(await clearAlreadyRecorded(cwd, sessionId, "ultragoal"))) {
+							return "projection-open";
+						}
 						await retireUltragoalPlan(cwd, sessionId, planSha256);
-						return true;
+						return "retired";
 					},
 					{ cwd },
 				),
@@ -833,10 +874,19 @@ export async function captureRestartTargets(
 			);
 			const read = await readVisibleSkillActiveStateWithStatus(cwd, sessionId);
 			const live = listActiveSkills(read.state);
-			const unprojected =
-				read.status !== "failed" &&
-				!live.some(entry => entry.skill === "ultragoal") &&
-				(await modeStateMayBeActive(cwd, sessionId, "ultragoal"));
+			let unprojected = false;
+			if (read.status !== "failed" && !live.some(entry => entry.skill === "ultragoal")) {
+				unprojected = await modeStateMayBeActive(cwd, sessionId, "ultragoal");
+				if (!unprojected && planSha256 && planSha256 !== ABSENT_MODE_STATE_DIGEST) {
+					// The producer commits the plan before either of its projections. An unreadable plan
+					// names no run to close and must not cost the capture of the other workflows.
+					const plan = await readUltragoalPlan(cwd, sessionId).catch(() => null);
+					unprojected =
+						!!plan &&
+						!plan.supersededPlanSha256 &&
+						getUltragoalRunCompletionState(plan).incompleteGoals.length > 0;
+				}
+			}
 			return { status: read.status, live, planSha256, ultragoalSha256, unprojected };
 		};
 		// A reconciliation already holding the plan must finish publishing before we capture its digest.
@@ -848,7 +898,7 @@ export async function captureRestartTargets(
 		if (status === "failed") return "unknown";
 		const digests = { ralplan: ralplanSha256, ultragoal: ultragoalSha256 };
 		const targets = supersedeTargets(live, digests);
-		// A workflow may persist its mode state and lose the best-effort projection that names the run.
+		// An interrupted workflow may persist the run but never publish its active entry.
 		for (const skill of SUPERSEDED_ON_RESTART) {
 			if (targets.some(target => target.skill === skill)) continue;
 			if (!(skill === "ultragoal" ? unprojected : await modeStateMayBeActive(cwd, sessionId, skill))) continue;

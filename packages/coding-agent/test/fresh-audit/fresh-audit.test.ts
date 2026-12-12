@@ -780,6 +780,37 @@ describe("/fresh-audit runtime", () => {
 		expect(await chainFor(["openai/gpt-5"], "openai/o3")).toEqual(["openai/o3"]);
 	});
 
+	it("discards an explicitly pinned audit whose critic reports another model", async () => {
+		ctx.session.modelRegistry.authStorage.setRuntimeApiKey("openai", "test-key");
+		const reporting =
+			(report: Partial<SingleResult>): CriticRunner =>
+			async options => ({ ...criticResult(options, JSON.stringify(VERDICT)), ...report });
+		const substituted = { requested: "openai/o3", effective: "openai/o3-mini", reason: "assistant_model_mismatch" };
+		for (const report of [
+			{ effectiveModel: "openai/o3-mini" },
+			{ effectiveModel: "openai/o3-mini", modelSubstitutionWarning: substituted },
+			{ modelSubstitutionWarning: substituted },
+			// A substitution the executor reported counts even when the final model string matches.
+			{ effectiveModel: "openai/o3", modelSubstitutionWarning: substituted },
+		] as Array<Partial<SingleResult>>) {
+			await expect(
+				runFreshAudit(ctx.session, {
+					model: "openai/o3",
+					runCritic: reporting(report),
+					resolveCritic: async () => forkAllowedCritic(),
+				}),
+			).rejects.toThrow("not the pinned openai/o3; the verdict was discarded");
+		}
+		expect(auditEntries(ctx.session)).toEqual([]);
+		// The pinned model itself is accepted.
+		const pinned = await runFreshAudit(ctx.session, {
+			model: "openai/o3",
+			runCritic: reporting({ effectiveModel: "openai/o3" }),
+			resolveCritic: async () => forkAllowedCritic(),
+		});
+		expect(pinned.record.model.effective).toBe("openai/o3");
+	});
+
 	it("links a repeated audit to the prior artifact and reports unchanged evidence", async () => {
 		const first = await runFreshAudit(ctx.session, {
 			runCritic: recordingRunner().runner,
@@ -4780,6 +4811,195 @@ describe("fresh audit workflow retirement", () => {
 		expect((await soleRestartCleanupIntent(cwd, sourceId))?.status).toBe("complete");
 		await expectStatus("superseded");
 		expect(await liveSkills()).toEqual([]);
+	});
+
+	async function createUnprojectedPlan() {
+		const stateFile = modeStatePath(cwd, sourceId, "ultragoal");
+		// Interrupt publication, not the command that commits the authoritative plan.
+		const publish = vi.spyOn(stateRuntimeModule, "reconcileWorkflowSkillState").mockResolvedValueOnce({ stateFile });
+		const result = await runNativeUltragoalCommand(["create-goals", "--brief", "Verify the exported chart"], cwd);
+		expect(result.status, result.stderr).toBe(0);
+		expect(publish).toHaveBeenCalledTimes(1);
+		publish.mockRestore();
+		const { paths, status } = await getUltragoalStatus(cwd, sourceId);
+		expect(status).toBe("pending");
+		expect(fs.existsSync(stateFile)).toBe(false);
+		expect((await activeStateModule.readVisibleSkillActiveStateWithStatus(cwd, sourceId)).status).toBe("absent");
+		return paths.goalsPath;
+	}
+
+	it("retires an unfinished ultragoal plan that never published either projection", async () => {
+		const goalsPath = await createUnprojectedPlan();
+		const planSha256 = await modeStateDigest(goalsPath);
+		const sourceFile = ctx.session.sessionFile!;
+		const result = await restartFromAuditArtifact(ctx.session, artifact);
+		expect(result).toMatchObject({ superseded: [{ skill: "ultragoal" }], failed: [] });
+		expect(await soleRestartCleanupIntent(cwd, sourceId)).toMatchObject({
+			status: "complete",
+			runs: [{ skill: "ultragoal", planSha256, unprojected: true }],
+		});
+		expect(await Bun.file(goalsPath).json()).toMatchObject({ supersededPlanSha256: planSha256 });
+		const source = await reopenSession(sourceFile, cwd);
+		reopened.push(source.close);
+		expect(await liveSkills()).toEqual([]);
+		await expectStatus("superseded");
+		expect(await liveSkills()).toEqual([]);
+	});
+
+	it("keeps an unprojected ultragoal retirement pending when the plan write fails", async () => {
+		const goalsPath = await createUnprojectedPlan();
+		const planSha256 = await modeStateDigest(goalsPath);
+		const sourceFile = ctx.session.sessionFile!;
+		const write = stateWriterModule.writeGuardedJsonAtomic;
+		const interrupted = vi
+			.spyOn(stateWriterModule, "writeGuardedJsonAtomic")
+			.mockImplementation((file, value, options) => {
+				if (file === goalsPath && options.audit?.verb === "supersede") {
+					throw new Error("could not retire unprojected plan");
+				}
+				return write(file, value, options);
+			});
+		const result = await restartFromAuditArtifact(ctx.session, artifact);
+		interrupted.mockRestore();
+		const failure = { skill: "ultragoal", kind: "close", error: "could not retire unprojected plan" };
+		expect(result).toMatchObject({ superseded: [], failed: [failure] });
+		expect(await soleRestartCleanupIntent(cwd, sourceId)).toMatchObject({
+			status: "pending",
+			lastAttempt: { outcome: { superseded: [], failed: [failure] } },
+		});
+		expect(await modeStateDigest(goalsPath)).toBe(planSha256);
+		const source = await reopenSession(sourceFile, cwd);
+		reopened.push(source.close);
+		expect(await soleRestartCleanupIntent(cwd, sourceId)).toMatchObject({
+			status: "complete",
+			outcome: { superseded: [{ skill: "ultragoal" }], failed: [] },
+		});
+		await expectStatus("superseded");
+		expect(await liveSkills()).toEqual([]);
+	});
+
+	it("leaves a finished ultragoal plan that never published either projection alone", async () => {
+		const goalsPath = await createUnprojectedPlan();
+		const plan = await Bun.file(goalsPath).json();
+		for (const goal of plan.goals) goal.status = "complete";
+		await Bun.write(goalsPath, `${JSON.stringify(plan, null, 2)}\n`);
+		const planSha256 = await modeStateDigest(goalsPath);
+		const result = await restartFromAuditArtifact(ctx.session, artifact);
+		expect(result).toMatchObject({ superseded: [], failed: [] });
+		expect(await soleRestartCleanupIntent(cwd, sourceId)).toBeUndefined();
+		expect(await modeStateDigest(goalsPath)).toBe(planSha256);
+	});
+
+	it("keeps an unprojected ultragoal plan pending when its projection is published during the restart", async () => {
+		const goalsPath = await createUnprojectedPlan();
+		const planSha256 = await modeStateDigest(goalsPath);
+		const hold = holdAfterProvenance();
+		const restart = restartFromAuditArtifact(ctx.session, artifact);
+		try {
+			await Promise.race([hold.entered, restart]);
+			// A reconciliation catches up and publishes the run the restart captured without a projection.
+			const status = await runNativeUltragoalCommand(["status"], cwd);
+			expect(status.status, status.stderr).toBe(0);
+			expect(await liveSkills()).toEqual(["ultragoal"]);
+			hold.release();
+			const result = await restart;
+			expect(result?.superseded.some(entry => entry.skill === "ultragoal")).toBe(false);
+			expect(result?.failed).toEqual([expect.objectContaining({ skill: "ultragoal" })]);
+		} finally {
+			hold.release();
+			await Promise.allSettled([restart]);
+		}
+		expect(await Bun.file(goalsPath).json()).not.toHaveProperty("supersededPlanSha256", planSha256);
+		expect((await soleRestartCleanupIntent(cwd, sourceId))?.status).toBe("pending");
+	});
+
+	it("still closes a live ralplan run when an unprojected ultragoal plan is unreadable", async () => {
+		const goalsPath = await createUnprojectedPlan();
+		fs.writeFileSync(goalsPath, "{not json");
+		expect((await runNativeRalplanCommand(["--session-id", sourceId, "a plan"], cwd)).status).toBe(0);
+		expect(await liveSkills()).toEqual(["ralplan"]);
+		const result = await restartFromAuditArtifact(ctx.session, artifact);
+		expect(result?.superseded).toEqual([expect.objectContaining({ skill: "ralplan" })]);
+		expect(result?.failed).toEqual([]);
+		expect(await liveSkills()).toEqual([]);
+		expect(fs.readFileSync(goalsPath, "utf8")).toBe("{not json");
+	});
+
+	it("keeps an unfinished ultragoal plan open with an active mode state but no projection", async () => {
+		await createPlan();
+		// The mode state stays active while its active-state projection is lost.
+		const statePath = modeStatePath(cwd, sourceId, "ultragoal");
+		fs.rmSync(path.join(path.dirname(statePath), "active"), { recursive: true, force: true });
+		fs.rmSync(getSkillActiveStatePaths(cwd, sourceId).sessionPath, { force: true });
+		expect(await liveSkills()).toEqual([]);
+		expect((await Bun.file(statePath).json()).active).toBe(true);
+		const { goalsPath } = (await getUltragoalStatus(cwd, sourceId)).paths;
+		const planSha256 = await modeStateDigest(goalsPath);
+		const result = await restartFromAuditArtifact(ctx.session, artifact);
+		const failure = { skill: "ultragoal", kind: "close", error: expect.stringContaining("its mode state is active") };
+		expect(result).toMatchObject({ superseded: [], failed: [failure] });
+		expect((await soleRestartCleanupIntent(cwd, sourceId))?.status).toBe("pending");
+		expect(await modeStateDigest(goalsPath)).toBe(planSha256);
+	});
+
+	it("does not retire an unprojected ultragoal plan whose later projection a clear left live", async () => {
+		const goalsPath = await createUnprojectedPlan();
+		const planSha256 = await modeStateDigest(goalsPath);
+		const hold = holdAfterProvenance();
+		const restart = restartFromAuditArtifact(ctx.session, artifact);
+		try {
+			await Promise.race([hold.entered, restart]);
+			const status = await runNativeUltragoalCommand(["status"], cwd);
+			expect(status.status, status.stderr).toBe(0);
+			// A clear records the finished mode state and is interrupted before it retires the entry.
+			const modeFile = modeStatePath(cwd, sourceId, "ultragoal");
+			const current = await Bun.file(modeFile).json();
+			await stateWriterModule.writeWorkflowEnvelopeAtomic(
+				modeFile,
+				{ ...current, active: false, current_phase: "complete", updated_at: new Date().toISOString() },
+				{ cwd },
+			);
+			expect(await liveSkills()).toEqual(["ultragoal"]);
+			hold.release();
+			const result = await restart;
+			expect(result?.superseded.some(entry => entry.skill === "ultragoal")).toBe(false);
+			expect(result?.failed).toEqual([expect.objectContaining({ skill: "ultragoal", kind: "close" })]);
+		} finally {
+			hold.release();
+			await Promise.allSettled([restart]);
+		}
+		expect(await Bun.file(goalsPath).json()).not.toHaveProperty("supersededPlanSha256", planSha256);
+		expect((await soleRestartCleanupIntent(cwd, sourceId))?.status).toBe("pending");
+	});
+
+	it("reports a replacement ultragoal plan without retiring it when neither plan was projected", async () => {
+		const goalsPath = await createUnprojectedPlan();
+		const planSha256 = await modeStateDigest(goalsPath);
+		const hold = holdAfterProvenance();
+		const restart = restartFromAuditArtifact(ctx.session, artifact);
+		try {
+			await Promise.race([hold.entered, restart]);
+			await createUltragoalPlan({ cwd, sessionId: sourceId, brief: "Verify the replacement report" });
+			expect(await liveSkills()).toEqual([]);
+			const replacementSha256 = await modeStateDigest(goalsPath);
+			expect(replacementSha256).not.toBe(planSha256);
+			hold.release();
+			const failure = {
+				skill: "ultragoal",
+				kind: "unconfirmed",
+				error: expect.stringContaining("the ultragoal plan changed"),
+			};
+			expect(await restart).toMatchObject({ superseded: [], failed: [failure] });
+			expect(await soleRestartCleanupIntent(cwd, sourceId)).toMatchObject({
+				status: "complete",
+				outcome: { superseded: [], failed: [failure] },
+			});
+			expect(await modeStateDigest(goalsPath)).toBe(replacementSha256);
+			expect((await getUltragoalStatus(cwd, sourceId)).status).toBe("pending");
+		} finally {
+			hold.release();
+			await Promise.allSettled([restart]);
+		}
 	});
 
 	it("retires the exact ultragoal plan on reopen when the projection was already cleared", async () => {

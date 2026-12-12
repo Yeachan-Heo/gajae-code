@@ -200,6 +200,7 @@ export function renderPremiseAuditAssignment(
 		imageCount,
 		unverifiedSeeds: bundle.userRequests.unverifiedSeeds ?? 0,
 		omittedRequests: bundle.userRequests.omitted,
+		excludedSubmodules: bundle.workspace.kind === "git" && !!bundle.workspace.excludedSubmodules?.length,
 	});
 }
 
@@ -623,6 +624,13 @@ async function runAdmittedFreshAudit(session: AgentSession, options: RunFreshAud
 		throw new Error(`Fresh audit critic failed: ${result.error ?? result.stderr ?? `exit ${result.exitCode}`}`);
 	}
 	const effectiveModel = result.effectiveModel ?? result.modelSubstitutionWarning?.effective ?? explicit?.effective;
+	// `--model` pins the critic: a verdict from any other model, even one the provider reports after a
+	// successful reply, is not the audit the user asked for.
+	if (explicit && (result.modelSubstitutionWarning || effectiveModel !== explicit.effective)) {
+		throw new Error(
+			`Fresh audit critic ran on ${result.modelSubstitutionWarning?.effective ?? effectiveModel ?? "an unreported model"}, not the pinned ${explicit.effective}; the verdict was discarded.`,
+		);
+	}
 	if (!effectiveModel && !options.runCritic) throw new Error("Fresh audit critic did not report its effective model.");
 	// The critic's own session unmasks what its tools read, so its output is masked again before it is
 	// stored, string by string: in the raw JSON an escaped or multiline secret no longer matches.
@@ -746,6 +754,12 @@ export function renderFreshAuditMarkdown(result: FreshAuditResult): string {
 	const unverified = record.bundle.userRequests.unverifiedSeeds;
 	const workspace = record.bundle.workspace;
 	if (workspace.kind === "git_error") lines.push(`No git evidence: ${workspace.message}`);
+	if (workspace.kind === "git" && workspace.excludedSubmodules?.length) {
+		const count = workspace.excludedSubmodules.length + (workspace.excludedSubmodulesOmitted ?? 0);
+		lines.push(
+			`Incomplete git evidence: uncommitted changes inside ${count} submodule working ${count === 1 ? "tree" : "trees"} are not included. See the audit artifact for paths.`,
+		);
+	}
 	if (unverified) {
 		lines.push(
 			`Incomplete: ${unverified} restart seed message(s) lacked verifiable provenance or appeared out of order, so the original requests they carried are not in this audit.`,
