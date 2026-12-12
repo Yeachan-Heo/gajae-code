@@ -115,6 +115,51 @@ describe("agy provider surface in coding-agent", () => {
 		});
 	});
 
+	test("keeps discovered agy models when an extension source's providers are cleared", async () => {
+		await withTempHome(async () => {
+			prevCliEnv = process.env[AGY_ACP_CLI_ENV];
+			process.env[AGY_ACP_CLI_ENV] = FIXTURE_AGY_BIN;
+			const dir = createTempDir("@agy-source-clear-");
+			const auth = await AuthStorage.create(path.join(dir.path(), "auth.db"));
+			const registry = new ModelRegistry(auth, path.join(dir.path(), "models.yml"));
+			const extensionSource = "/extensions/runtime-provider.ts";
+			registry.registerProvider(
+				"runtime-extension-provider",
+				{
+					baseUrl: "https://runtime-extension.test/v1",
+					apiKey: "RUNTIME_EXTENSION_KEY",
+					api: "openai-completions",
+					models: [
+						{
+							id: "runtime-model",
+							name: "Runtime Model",
+							reasoning: false,
+							input: ["text"],
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+							contextWindow: 128_000,
+							maxTokens: 8_192,
+						},
+					],
+				},
+				extensionSource,
+			);
+			expect(await refreshMissingQualifiedModelProviders("agy/gemini-4-neon:high", registry)).toBe(true);
+			expect(registry.find("agy", "gemini-4-neon")).toBeDefined();
+			expect(registry.getActiveProviders().some(provider => provider.provider === "agy")).toBe(true);
+			const canonicalBefore = registry.getCanonicalId(registry.find("agy", "gemini-4-neon")!);
+
+			// createAgentSession clears every active extension source before re-registering it,
+			// on the registry a subagent shares with its parent.
+			registry.clearSourceRegistrations(extensionSource);
+
+			expect(registry.find("runtime-extension-provider", "runtime-model")).toBeUndefined();
+			const neon = registry.getAvailable().find(model => model.provider === "agy" && model.id === "gemini-4-neon");
+			expect(neon?.api).toBe("antigravity-acp");
+			expect(registry.getActiveProviders().some(provider => provider.provider === "agy")).toBe(true);
+			expect(registry.getCanonicalId(neon!)).toBe(canonicalBefore);
+		});
+	});
+
 	test("supports /model role assignments (default, executor, architect, planner, critic, all-role-agents) on cold cache with effort levels", async () => {
 		await withTempHome(async () => {
 			prevCliEnv = process.env[AGY_ACP_CLI_ENV];
