@@ -45,6 +45,18 @@ describe("recursive deletion preflight (parser only)", () => {
 		"printf '%s' 'rm -rf ~' | cat | sh -s arg",
 		'echo "$SCRIPT" | cat | bash',
 		"generate | bash",
+		'cmd="rm -rf $HOME"; $cmd',
+		'D="rm -rf"; command $D /home/agent',
+		"$D /home/agent",
+		'while false; do export HOME=/tmp; done; rm -rf "$HOME"',
+		'until true; do HOME=/tmp; done; rm -rf "$HOME"',
+		'for d in; do export HOME=/tmp; done; rm -rf "$HOME"',
+		'D=$HOME; for D in; do :; done; rm -rf "$D"',
+		'D=dist; for i in a b; do rm -rf "$D"; D=$HOME; done',
+		`eval "$(printf 'rm -rf /home/agent')"`,
+		`bash -c "$(printf 'rm -rf /home/agent')"`,
+		"ln -s /home /tmp/gjc-home-alias; rm -rf /tmp/gjc-home-alias/agent",
+		"(ln -s /home /tmp/alias); find /tmp/alias/agent -delete",
 	])("blocks %s", command => {
 		expect(checkRecursiveDeletion(command, options).block).toBe(true);
 	});
@@ -65,6 +77,10 @@ describe("recursive deletion preflight (parser only)", () => {
 		'D=/home/agent*; rm -rf "$D"',
 		"find build -exec rm -rf {} +",
 		"echo 'echo ok' | cat | bash",
+		'eval "$(ssh-agent -s)"',
+		'for d in dist build; do rm -rf "$d"; done',
+		'cmd="echo hello"; "$cmd"',
+		"ln -s /home /tmp/alias; echo ok",
 	])("allows %s", command => {
 		expect(checkRecursiveDeletion(command, options).block).toBe(false);
 	});
@@ -91,6 +107,8 @@ describe("recursive deletion preflight (parser only)", () => {
 		"rm -rf //server/share/*",
 		"rm -rf /d/*",
 		"rm -rf /mnt/c/Users/Alice",
+		"rm -rf /home/alice",
+		"find /root -delete",
 		"find /mnt/c/work/repo -delete",
 	])("protects drive and share roots and WSL mounts: %s", command => {
 		const windows = {

@@ -2964,7 +2964,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					cwd: commandCwd,
 					settings: this.session.settings,
 					sessionKey: this.session.getSessionId?.() ?? undefined,
-					oneShot: this.session.bashRestrictionProfile === "read-only" || directMasterSpawn,
+					// Preflight starts with fresh shell state even in managerless child sessions.
+					oneShot: true,
 					timeout: timeoutMs,
 					signal,
 					env: resolvedEnv,

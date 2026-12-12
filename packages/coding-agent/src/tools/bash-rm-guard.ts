@@ -99,6 +99,8 @@ interface Context {
 	pathApi: typeof path.posix;
 	windows: boolean;
 	realpath: boolean;
+	/** Shared even across subshells: they can change the same filesystem. */
+	linksMayChange: boolean;
 }
 
 /** Stands for text that cannot be known; recognized in every quoting context. */
@@ -815,9 +817,11 @@ function checkGlob(operand: Expansion, cwd: string, ctx: Context): string | unde
 }
 
 function checkOperand(operand: Expansion, state: State, ctx: Context): string | undefined {
+	if (ctx.linksMayChange) return "a preceding link operation may redirect the deletion";
 	if (operand.temp) return undefined;
 	if (operand.text === undefined) return "its target cannot be worked out before the command runs";
 	const text = toHostPath(operand.text, ctx);
+	if (ctx.windows && /^\/(?!\/)/u.test(text)) return "the shell's POSIX root cannot be mapped to a Windows drive";
 	const absolute = ctx.pathApi.isAbsolute(text);
 	if (!absolute && state.cwdUnknown) return `the directory "${operand.text}" is relative to is not known`;
 	for (const cwd of absolute ? [ctx.pathApi.parse(ctx.pathApi.resolve(text)).root] : state.cwds) {
@@ -1056,6 +1060,7 @@ function cloneState(state: State): State {
 
 function checkNested(scripts: Iterable<string>, state: State, ctx: Context, depth: number): string | undefined {
 	for (const script of scripts) {
+		if (script.includes(UNKNOWN)) return refusal("generated shell code cannot be checked");
 		const problem = checkScript(script, cloneState(state), ctx, depth + 1);
 		if (problem) return problem;
 	}
@@ -1091,11 +1096,24 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 	const [name, ...args] = unwrapped.words;
 	if (!name) return undefined;
 	const program = textOf(name, state, ctx);
-	// A command name that is only known at run time, such as `$(which rm)`, may be `rm`.
-	if (program === undefined) return checkOperands(recursiveRmOperands(args, state, ctx), state, ctx);
+	// Field splitting can supply the entire argv, not just the executable.
+	if (program === undefined || program === "") return refusal("the expanded command cannot be checked");
 	const base = executable(program, ctx);
 
-	if (base === "eval") return checkNested(scriptsOf(args, state, ctx), state, ctx, depth);
+	if (base === "ln") ctx.linksMayChange = true;
+	if (base === "eval") {
+		// The standalone agent setup emits environment assignments, not arbitrary script input.
+		const parts = args[0]?.parts;
+		if (
+			args.length === 1 &&
+			parts?.length === 1 &&
+			parts[0]?.kind === "sub" &&
+			parts[0].body.trim() === "ssh-agent -s"
+		) {
+			return undefined;
+		}
+		return checkNested(scriptsOf(args, state, ctx), state, ctx, depth);
+	}
 	if (base === "trap") {
 		const handler = args[0] ? expandWord(args[0], state, ctx).map(expansion => expansion.script) : [];
 		return checkNested(handler, state, ctx, depth);
@@ -1209,10 +1227,12 @@ function changeDirectory(simple: Simple, program: string, args: Word[], state: S
 function applyEffects(simple: Simple, state: State, ctx: Context) {
 	const words = simple.command.words;
 	let index = 0;
+	while (index < words.length && KEYWORDS.has(textOf(words[index], state, ctx) ?? "")) index++;
+	const start = index;
 	while (index < words.length && assignmentOf(words[index]!)) index += 1;
 	// Assignments with no command persist; before a command they apply to that command alone.
 	if (index === words.length) {
-		for (const word of words) assign(assignmentOf(word)!, state, ctx);
+		for (const word of words.slice(start)) assign(assignmentOf(word)!, state, ctx);
 		return;
 	}
 	const [name, ...args] = unwrapWords(words.slice(index), state, ctx).words;
@@ -1255,8 +1275,38 @@ function checkScript(script: string, state: State, ctx: Context, depth: number):
 	}
 	let previous: Simple | undefined;
 	let conditionalDepth = 0;
-	for (const command of new Parser(script).parse()) {
+	const loops: State[] = [];
+	const commands = new Parser(script).parse();
+	let loopStart = -1;
+	let replaying = false;
+	for (let index = 0; index < commands.length; index++) {
+		const command = commands[index]!;
 		const keyword = textOf(command.words[0], state, ctx);
+		const loopHeader = keyword === "for" || keyword === "select";
+		if (loopHeader || keyword === "while" || keyword === "until") {
+			if (!loops.length) loopStart = index;
+			loops.push(cloneState(state));
+		}
+		if (keyword === "done") {
+			const entry = loops.pop();
+			// A for variable is defined inside the body but may never have been assigned on exit.
+			if (entry) {
+				for (const [name, values] of state.vars) {
+					if (values !== entry.vars.get(name)) state.vars.set(name, [unknown()]);
+				}
+				// Recheck earlier uses with loop-carried mutations. Only replay the
+				// outer loop to keep work bounded even for deeply nested loops.
+				if (!loops.length) {
+					if (state.cwds.some(dir => !entry.cwds.includes(dir))) state.cwdUnknown = true;
+					if (!replaying) {
+						replaying = true;
+						index = loopStart - 1;
+						continue;
+					}
+					replaying = false;
+				}
+			}
+		}
 		if (keyword === "if") conditionalDepth++;
 		if (keyword === "fi" && conditionalDepth) conditionalDepth--;
 		const words = [
@@ -1277,6 +1327,7 @@ function checkScript(script: string, state: State, ctx: Context, depth: number):
 		// A skipped branch must not replace a known protected value with a safe one.
 		const uncertain =
 			conditionalDepth > 0 ||
+			(loops.length > 0 && !loopHeader) ||
 			command.inSubshell ||
 			command.next === "|" ||
 			separator === "|" ||
@@ -1313,6 +1364,7 @@ export function checkRecursiveDeletion(
 		pathApi,
 		windows,
 		realpath: platform === process.platform,
+		linksMayChange: false,
 	};
 	const sessionRoot = options.sessionRoot === undefined ? undefined : pathApi.resolve(options.sessionRoot);
 	const homes = new Set([ctx.accountHome]);
