@@ -151,7 +151,7 @@ describe("AgentSession concurrent prompt guard", () => {
 		await firstPrompt.catch(() => {}); // Ignore abort error
 	});
 
-	it("aborts stalled API-key preflight, clears the submission, and accepts the next prompt", async () => {
+	it("aborts stalled API-key preflight, returns the submission for retry, and accepts the next prompt", async () => {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		let streamCalls = 0;
 		const agent = new Agent({
@@ -184,6 +184,7 @@ describe("AgentSession concurrent prompt guard", () => {
 		const mode = {
 			markPendingSubmissionStarted: vi.fn(() => true),
 			finishPendingSubmission: vi.fn(),
+			handleRefusedSessionTurn: vi.fn(),
 			showError: vi.fn(),
 			checkShutdownRequested: vi.fn(async () => {}),
 			waitForAgentEnd: vi.fn(() => ({
@@ -212,6 +213,11 @@ describe("AgentSession concurrent prompt guard", () => {
 			expect(outcome).toBe("settled");
 			expect(preflightSignal?.aborted).toBe(true);
 			expect(mode.finishPendingSubmission).toHaveBeenCalledWith(input);
+			expect(mode.handleRefusedSessionTurn).toHaveBeenCalledTimes(1);
+			expect(mode.handleRefusedSessionTurn).toHaveBeenCalledWith(
+				expect.objectContaining({ name: "PromptPreflightCancelledError" }),
+				input,
+			);
 			expect(mode.showError).not.toHaveBeenCalled();
 			expect(session.isStreaming).toBe(false);
 			expect(
