@@ -148,7 +148,7 @@ export function connectAcpAgent(
 			({ params }) => handlers.extMethod(method, params),
 		);
 	const connection = app.connect(stream);
-	// Messages are dispatched from the stream in later tasks, so none can arrive before this.
+	// The stream is read asynchronously, so no message is dispatched before this returns.
 	const handlers = createHandlers(createClientPeer(connection));
 	return connection;
 }

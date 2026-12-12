@@ -2248,6 +2248,9 @@ export class AcpAgent implements AcpAgentHandlers {
 	}
 
 	async unstable_forkSession(params: ForkSessionRequest): Promise<ForkSessionResponse> {
+		// gjc announces no session cursors, and a fork at an unknown one must not copy the whole session.
+		if (params.cursorId != null)
+			throw new AcpSdkAdapterError("invalid_input", "ACP session cursors are not supported.");
 		const mcpServers = this.#mcpServers(params);
 		this.#assertAbsoluteCwd(params.cwd);
 		this.#assertNoAdditionalDirectories(params.additionalDirectories);
