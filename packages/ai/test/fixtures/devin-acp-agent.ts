@@ -282,6 +282,33 @@ class FixtureAgent {
 				process.exit(9);
 				break;
 			}
+			case "unsupported-client-requests": {
+				const targetFile = receiptPath ?? "should-not-exist.txt";
+				const probes: Array<[method: string, params: Record<string, unknown>]> = [
+					["fs/write_text_file", { path: targetFile, content: "nope" }],
+					["fs/read_text_file", { path: targetFile }],
+					["terminal/create", { command: "echo" }],
+					["terminal/output", { terminalId: "term-1" }],
+					["terminal/wait_for_exit", { terminalId: "term-1" }],
+					["terminal/kill", { terminalId: "term-1" }],
+					["terminal/release", { terminalId: "term-1" }],
+				];
+				const results: Record<string, { ok: boolean; code?: number; message?: string }> = {};
+				for (const [method, probeParams] of probes) {
+					try {
+						await client.request(method, { sessionId, ...probeParams });
+						results[method] = { ok: true };
+					} catch (error) {
+						const err = error as { code?: number; message?: string };
+						results[method] = { ok: false, code: err.code, message: err.message };
+					}
+				}
+				await send({
+					sessionUpdate: "agent_message_chunk",
+					content: { type: "text", text: JSON.stringify(results) },
+				});
+				return { stopReason: "end_turn" };
+			}
 			case "refusal":
 				return { stopReason: "refusal" };
 			case "limits":

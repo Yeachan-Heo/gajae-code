@@ -453,6 +453,31 @@ agent()
 			return { stopReason: "max_tokens" };
 		}
 
+		if (activeText.includes("[probe-unsupported-client-requests]")) {
+			const targetFile = path.join(session.cwd, "never-written.txt");
+			const probes: Array<[method: string, params: Record<string, unknown>]> = [
+				["fs/write_text_file", { path: targetFile, content: "nope" }],
+				["fs/read_text_file", { path: targetFile }],
+				["terminal/create", { command: "echo" }],
+				["terminal/output", { terminalId: "term-1" }],
+				["terminal/wait_for_exit", { terminalId: "term-1" }],
+				["terminal/kill", { terminalId: "term-1" }],
+				["terminal/release", { terminalId: "term-1" }],
+			];
+			const results: Record<string, { ok: boolean; code?: number; message?: string }> = {};
+			for (const [method, probeParams] of probes) {
+				try {
+					await client.request(method, { sessionId: session.id, ...probeParams });
+					results[method] = { ok: true };
+				} catch (error) {
+					const err = error as { code?: number; message?: string };
+					results[method] = { ok: false, code: err.code, message: err.message };
+				}
+			}
+			await sendText(JSON.stringify(results));
+			return { stopReason: "end_turn" };
+		}
+
 		if (activeText.includes("[bridge-security-probe]")) {
 			if (!session.mcpServer) throw new Error("No MCP server registered on session");
 			const wrongPathUrl = session.mcpServer.url.replace(/\/mcp\/[^/]+$/, "/mcp/wrong-token");

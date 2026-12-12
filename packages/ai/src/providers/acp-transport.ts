@@ -68,23 +68,15 @@ export async function acpChildExited(proc: Bun.Subprocess, connection: AcpAgentP
 	await withTimeout(connection.closed, EXITED_CHILD_DRAIN_MS, "agent output still open").catch(() => {});
 }
 
-/** Sent as `null`. Typed `never` because no protocol response type allows it. */
-const NO_RESULT = undefined as never;
-
-/** Connects to an agent CLI as its ACP client. Pending requests reject once the child's stdout ends. */
+/**
+ * Connects to an agent CLI as its ACP client. Pending requests reject once the
+ * child's stdout ends. gjc advertises neither file nor terminal access, and the SDK
+ * answers a request without a handler with `-32601` (Method not found).
+ */
 export function connectAcpChild(stream: Stream, handlers: AcpClientHandlers): AcpAgentPeer {
 	const connection = client()
 		.onRequest(methods.client.session.requestPermission, ({ params }) => handlers.requestPermission(params))
 		.onNotification(methods.client.session.update, ({ params }) => handlers.sessionUpdate(params))
-		// gjc advertises neither file nor terminal access. An agent that calls these
-		// anyway has always received an empty result rather than "method not found".
-		.onRequest(methods.client.fs.writeTextFile, () => {})
-		.onRequest(methods.client.fs.readTextFile, () => NO_RESULT)
-		.onRequest(methods.client.terminal.create, () => NO_RESULT)
-		.onRequest(methods.client.terminal.output, () => NO_RESULT)
-		.onRequest(methods.client.terminal.release, () => {})
-		.onRequest(methods.client.terminal.waitForExit, () => NO_RESULT)
-		.onRequest(methods.client.terminal.kill, () => {})
 		.connect(stream);
 	const { agent } = connection;
 	// Left without a type annotation on purpose: the SDK's untyped overload infers
