@@ -374,7 +374,6 @@ import type { SessionSwitchEvent } from "../extensibility/shared-events";
 import {
 	buildSkillPromptMessage,
 	getSkillSlashCommandName,
-	isNamespacedSkillSlashCommandName,
 	type ParsedSkillInvocation,
 	parseSkillInvocations,
 	type Skill,
@@ -1390,12 +1389,35 @@ type SendUserMessageDispatchOptions = SendUserMessageOptions & {
 	expectedSdkRunToken?: string;
 };
 
-/**
- * `sdkRunRemote` says whether the run that `sdkRunToken` hands its SDK ownership to carries a remote
- * client's message (`isSdkRunActive`). Only SDK ingress, which reads the token from a remote
- * client's run capability, sets it; a token passed without it is not remote input.
- */
-type InternalPromptOptions = PromptOptions & { sdkRunToken?: string; sdkRunRemote?: boolean };
+type InternalPromptOptions = PromptOptions & { sdkRunToken?: string };
+type PromptAdmissionFence = {
+	generation: number;
+	signal: AbortSignal;
+	sessionId: string | undefined;
+	predecessorCancellationGeneration?: number;
+};
+type EagerTodoPrelude = { message: AgentMessage; toolChoice?: ToolChoice };
+type SkillPromptPrelude = {
+	eagerTodoPrelude?: EagerTodoPrelude;
+	workflowIntentDiff?: WorkflowIntentDiff;
+	onQueued?: () => void;
+};
+type SkillInvocationOptions = Pick<
+	PromptOptions,
+	| "onPreflightAccepted"
+	| "onPreflightAcceptCommit"
+	| "onSkillPrepared"
+	| "preflightSignal"
+	| "sdkRunCapability"
+	| "streamingBehavior"
+	| "followUpQueuePolicy"
+	| "steerQueuePolicy"
+	| "toolChoice"
+	| "skipCompactionCheck"
+> & {
+	promptAdmissionFence?: PromptAdmissionFence;
+	promptPrelude?: SkillPromptPrelude;
+};
 interface SdkContinuationOwnership {
 	scope: AttemptScope;
 	token: string;
@@ -1412,10 +1434,11 @@ type InternalCustomMessageOptions = Pick<
 	| "onPreflightAccepted"
 	| "onPreflightAcceptCommit"
 	| "preflightSignal"
+	| "skipCompactionCheck"
 > & {
 	sdkRunToken?: string;
-	/** See `InternalPromptOptions.sdkRunRemote`. */
-	sdkRunRemote?: boolean;
+	promptPreflightGuard?: () => void;
+	promptPrelude?: SkillPromptPrelude;
 };
 
 function assertQueuedInputQueuePolicy(queuePolicy: unknown): asserts queuePolicy is QueuedInputQueuePolicy | undefined {
@@ -3395,6 +3418,9 @@ interface SessionRecapSnapshot extends SessionRecapTurn {
 /** Delivery options of {@link AgentSession.sendCustomMessage}. */
 interface SendCustomMessageOptions {
 	triggerTurn?: boolean;
+	onQueuedOwner?: (owner: QueuedFollowUpOwner) => void;
+	/** Cancels queued delivery before the message is consumed. */
+	preflightSignal?: AbortSignal;
 	deliverAs?: "steer" | "followUp" | "nextTurn";
 	followUpQueuePolicy?: "respect-mode" | "sequential";
 	steerQueuePolicy?: "respect-mode" | "sequential";
@@ -4602,6 +4628,7 @@ export class AgentSession {
 	#deepInterviewTurnOwnerEpoch = 0;
 	#deepInterviewGenuineUserMessageEpochs = new WeakMap<object, number>();
 	#deepInterviewPreclaimedCustomInputEpochs = new WeakMap<object, number>();
+	#userTurnFallbackResetMessages = new WeakSet<object>();
 	#deepInterviewAssistantIdentities = new WeakMap<object, string>();
 	#nextDeepInterviewAssistantFallbackId = 0;
 	#handledDeepInterviewAssistantIds = new Set<string>();
@@ -5701,10 +5728,17 @@ export class AgentSession {
 		if (this.#livePromptsInFlight() > 0 || this.agent.state.isStreaming) {
 			await this.abort({ cause: "session_switch" });
 		}
+		// Cancel any ongoing preflight (skill preparation) that may be pending.
+		// This ensures that skill invocations queued during the old tree cannot
+		// run on the new tree after navigation (issue #7314).
+		if (this.#livePromptsInFlight() === 0 && !this.agent.state.isStreaming) {
+			this.#promptGeneration++;
+			this.#promptPreflightCancellationGeneration++;
+			this.#promptPreflightAbortController.abort();
+			this.#promptPreflightAbortController = new AbortController();
+		}
 		const activeAdmission = this.#activeSessionAdmission;
 		if (activeAdmission?.kind === "prompt") {
-			if (this.#livePromptsInFlight() === 0 && !this.agent.state.isStreaming)
-				this.cancelPendingPreflightForTerminalAbort();
 			await activeAdmission.settled.promise;
 		}
 	}
@@ -6175,6 +6209,11 @@ export class AgentSession {
 		if (this.#isPromptPreflightCancelled(generation, signal)) {
 			throw promptPreflightCancelledError();
 		}
+	}
+
+	#assertPromptAdmissionFence(fence: PromptAdmissionFence): void {
+		this.#throwIfPromptPreflightCancelled(fence.generation, fence.signal);
+		if (this.sessionManager.getSessionId() !== fence.sessionId) throw promptPreflightCancelledError();
 	}
 
 	async #awaitPromptPreflight<T>(generation: number, signal: AbortSignal, pending: Promise<T>): Promise<T> {
@@ -9526,6 +9565,18 @@ export class AgentSession {
 			if (epoch !== undefined) {
 				this.#deepInterviewContinuationBudget = { epoch, committed: 0, reserved: 0 };
 				this.#deepInterviewTurnOwnerEpoch = epoch;
+			}
+			if (
+				event.message.role === "custom" &&
+				event.message.customType === SKILL_PROMPT_MESSAGE_TYPE &&
+				event.message.attribution === "user" &&
+				!this.#userTurnFallbackResetMessages.has(event.message)
+			) {
+				this.#userTurnFallbackResetMessages.add(event.message);
+				await this.#resetDefaultFallbackForNewTurn();
+				await this.#ensureDefaultFallbackResolution();
+				this.#defaultFallbackChain().resetAttemptBudget();
+				this.#overflowMaintenanceAttempts = 0;
 			}
 		}
 		const userMessageText =
@@ -17029,6 +17080,7 @@ export class AgentSession {
 			steeringMode: this.steeringMode,
 			followUpMode: this.followUpMode,
 			toolInterruptPolicy: this.toolInterruptPolicy,
+			enableSkillCommands: String(this.#skillsSettings?.enableSkillCommands !== false),
 		};
 	}
 
@@ -17050,18 +17102,51 @@ export class AgentSession {
 	async invokeSkill(
 		name: string,
 		args = "",
-		options?: Pick<
-			PromptOptions,
-			"onPreflightAccepted" | "onPreflightAcceptCommit" | "onSkillPrepared" | "preflightSignal" | "sdkRunCapability"
-		>,
+		options?: SkillInvocationOptions,
 	): Promise<{ name: string; path: string; args?: string; lineCount?: number }> {
 		// A skill always starts a turn; refuse before claiming its epoch or running preflight.
 		this.#assertTranscriptAcceptsTurn();
-		const internalOptions = {
+		const { promptAdmissionFence, promptPrelude } = options ?? {};
+		const promptOptions = {
 			...options,
 			sdkRunToken: readSdkRunCapability(options?.sdkRunCapability),
 		};
-		if (options?.preflightSignal?.aborted) throw promptPreflightCancelledError();
+		const assertPromptAdmission = (): void => {
+			refreshPredecessorFence();
+			if (promptAdmissionFence) this.#assertPromptAdmissionFence(promptAdmissionFence);
+		};
+		const refreshPredecessorFence = (): boolean => {
+			if (
+				!promptAdmissionFence ||
+				promptAdmissionFence.predecessorCancellationGeneration === undefined ||
+				promptAdmissionFence.predecessorCancellationGeneration !== this.#promptPreflightCancellationGeneration ||
+				promptAdmissionFence.generation === this.#promptGeneration ||
+				promptOptions.preflightSignal?.aborted ||
+				promptAdmissionFence.sessionId !== this.sessionManager.getSessionId()
+			)
+				return false;
+			promptAdmissionFence.generation = this.#promptGeneration;
+			promptAdmissionFence.signal = promptOptions.preflightSignal
+				? AbortSignal.any([this.#promptPreflightAbortController.signal, promptOptions.preflightSignal])
+				: this.#promptPreflightAbortController.signal;
+			return true;
+		};
+		const awaitPreparation = async <T>(work: Promise<T>): Promise<T> => {
+			for (;;) {
+				try {
+					return await awaitPromptInvocationPreflight(
+						work,
+						promptAdmissionFence?.signal ?? promptOptions.preflightSignal,
+					);
+				} catch (error) {
+					// A predecessor starting its turn is not cancellation. Keep the same preparation
+					// promise (and its side effects), but follow the new generation's cancellation.
+					if (!refreshPredecessorFence()) throw error;
+				}
+			}
+		};
+		assertPromptAdmission();
+		if (promptOptions.preflightSignal?.aborted) throw promptPreflightCancelledError();
 		const skillName = name.trim();
 		if (!skillName) throw Object.assign(new Error("skill.invoke requires a skill name."), { code: "invalid_input" });
 		if (typeof args !== "string")
@@ -17073,24 +17158,28 @@ export class AgentSession {
 			throw Object.assign(new Error(`Skill ${skillName} was not found.${availableHint}`), { code: "invalid_input" });
 		}
 		const deepInterviewUserIntentEpoch = this.#claimDeepInterviewUserIntent();
-		const activation = await awaitPromptInvocationPreflight(
+		const activation = await awaitPreparation(
 			resolveSubskillActivationForSkillInvocation({
 				cwd: this.sessionManager.getCwd(),
 				sessionId: this.sessionId,
 				skillName: skill.name,
 				args,
 			}),
-			options?.preflightSignal,
 		);
-		const built = await awaitPromptInvocationPreflight(
+		assertPromptAdmission();
+		const internalOptions = promptOptions;
+		const built = await awaitPreparation(
 			buildSkillPromptMessage(skill, activation.cleanedArgs, {
 				subskillActivation: activation.activation,
 				subskillActivationSet: activation.activeSubskillsToPersist,
 				cwd: this.sessionManager.getCwd(),
 				sessionId: this.sessionId,
 			}),
-			options?.preflightSignal,
 		);
+		assertPromptAdmission();
+		// Register a display entry for queued skill messages so the queue system can properly
+		// clean up when the message is removed or its admission fails (review P2).
+		let pendingDisplayTag: string | undefined;
 		const skillPromptMessage = {
 			customType: SKILL_PROMPT_MESSAGE_TYPE,
 			content: built.message,
@@ -17099,14 +17188,40 @@ export class AgentSession {
 			attribution: "user" as const,
 		};
 		this.#deepInterviewPreclaimedCustomInputEpochs.set(skillPromptMessage, deepInterviewUserIntentEpoch);
-		if (options?.preflightSignal?.aborted) throw promptPreflightCancelledError();
-		options?.onSkillPrepared?.({
+		if (promptOptions.preflightSignal?.aborted) throw promptPreflightCancelledError();
+		promptOptions.onSkillPrepared?.({
 			name: skill.name,
 			path: skill.filePath,
 			lineCount: built.details.lineCount,
 			cleanedArgs: activation.cleanedArgs || undefined,
 		});
-		await this.promptCustomMessage(skillPromptMessage, internalOptions as InternalCustomMessageOptions);
+		assertPromptAdmission();
+		// Check if the message will be queued: if streaming or admission is already active.
+		const willBeQueued =
+			this.isStreaming ||
+			this.#activeSessionAdmission?.kind === "prompt" ||
+			this.#sessionAdmissionQueue.some(e => e.kind === "prompt");
+		if (willBeQueued) {
+			pendingDisplayTag = this.enqueueCustomMessageDisplay(
+				`/skill:${skill.name}${activation.cleanedArgs ? ` ${activation.cleanedArgs}` : ""}`,
+				"followUp",
+			);
+			skillPromptMessage.details.__pendingDisplayTag = pendingDisplayTag;
+		}
+		try {
+			await this.promptCustomMessage(skillPromptMessage, {
+				...internalOptions,
+				...(promptAdmissionFence && this.isStreaming ? { preflightSignal: promptAdmissionFence.signal } : {}),
+				...(promptAdmissionFence ? { promptPreflightGuard: assertPromptAdmission } : {}),
+				...(promptPrelude ? { promptPrelude } : {}),
+			} as InternalCustomMessageOptions);
+		} catch (error) {
+			if (pendingDisplayTag) {
+				this.#followUpMessages = this.#followUpMessages.filter(entry => entry.tag !== pendingDisplayTag);
+				this.#steeringMessages = this.#steeringMessages.filter(entry => entry.tag !== pendingDisplayTag);
+			}
+			throw error;
+		}
 		return {
 			name: skill.name,
 			path: skill.filePath,
@@ -18278,7 +18393,7 @@ export class AgentSession {
 	 * that must mirror it, such as startup title seeding.
 	 */
 	resolvePromptSkillInvocation(text: string, images?: readonly unknown[]): ParsedSkillInvocation | undefined {
-		if (images?.length || !text.startsWith("/") || !isNamespacedSkillSlashCommandName(text.slice(1))) return;
+		if (this.#skillsSettings?.enableSkillCommands === false || images?.length) return;
 		const skillCommands = new Map(this.skills.map(skill => [getSkillSlashCommandName(skill), skill]));
 		const invocations = parseSkillInvocations(text, skillCommands);
 		return invocations.length === 1 ? invocations[0] : undefined;
@@ -18313,37 +18428,83 @@ export class AgentSession {
 		if (options?.synthetic !== true && options?.attribution !== "agent") {
 			invalidateSessionTitleGeneration(this.sessionManager);
 		}
-		const sdkRunToken = readSdkRunCapability(options?.sdkRunCapability);
-		// A token read from a run capability is SDK ingress: a remote client's prompt.
-		const internalOptions: InternalPromptOptions | undefined = options
-			? { ...options, ...(sdkRunToken ? { sdkRunToken, sdkRunRemote: true } : {}) }
-			: undefined;
-		this.#assertRecoveryHydrationPromoted();
 		this.#assertExternalSessionIngress();
 		const owner = this.#sessionAdmissionContext.getStore();
 		if (owner && !owner.released) throw this.#sessionAdmissionBusyError();
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
+		const claimsGenuineUserIntent = !options?.synthetic && options?.attribution !== "agent";
+
+		// Every prompt path can mutate Agent state, regardless of expansion or attribution.
+		this.#assertRecoveryHydrationPromoted();
 
 		if (expandPromptTemplates) {
-			const invocation = this.resolvePromptSkillInvocation(text, options?.images);
+			const invocation = claimsGenuineUserIntent
+				? this.resolvePromptSkillInvocation(text, options?.images)
+				: undefined;
 			if (invocation) {
-				await this.invokeSkill(
-					invocation.skill.name,
-					invocation.args,
-					options?.onPreflightAccepted ||
-						options?.onPreflightAcceptCommit ||
-						options?.preflightSignal ||
-						internalOptions?.sdkRunToken
-						? {
-								...(options?.onPreflightAccepted ? { onPreflightAccepted: options.onPreflightAccepted } : {}),
-								...(options?.onPreflightAcceptCommit
-									? { onPreflightAcceptCommit: options.onPreflightAcceptCommit }
-									: {}),
-								...(options?.preflightSignal ? { preflightSignal: options.preflightSignal } : {}),
-								...(options?.sdkRunCapability ? { sdkRunCapability: options.sdkRunCapability } : {}),
-							}
-						: undefined,
-				);
+				const sessionId = this.sessionManager.getSessionId();
+				let promptAdmissionFence: PromptAdmissionFence = {
+					generation: this.#promptGeneration,
+					signal: options?.preflightSignal
+						? AbortSignal.any([this.#promptPreflightAbortController.signal, options.preflightSignal])
+						: this.#promptPreflightAbortController.signal,
+					sessionId,
+				};
+				if (this.#pendingSelectionFences > 0)
+					await awaitPromptInvocationPreflight(this.#selectionFenceTail, promptAdmissionFence.signal);
+				if (this.#abortUnwind) {
+					if (!(await this.#awaitAbortUnwindFence())) throw promptPreflightCancelledError();
+					promptAdmissionFence = {
+						...promptAdmissionFence,
+						generation: this.#promptGeneration,
+						signal: options?.preflightSignal
+							? AbortSignal.any([this.#promptPreflightAbortController.signal, options.preflightSignal])
+							: this.#promptPreflightAbortController.signal,
+					};
+				}
+				this.#assertPromptAdmissionFence(promptAdmissionFence);
+				const promptAdmissionContended =
+					options?.streamingBehavior !== undefined &&
+					(this.#activeSessionAdmission?.kind === "prompt" ||
+						this.#sessionAdmissionQueue.some(entry => entry.kind === "prompt"));
+				if (promptAdmissionContended)
+					promptAdmissionFence.predecessorCancellationGeneration = this.#promptPreflightCancellationGeneration;
+				const busySubmission = this.#isLiveTurnBusy() || promptAdmissionContended;
+				if (busySubmission && !options?.streamingBehavior) throw new AgentBusyError();
+				const hasPendingUserDirective = this.#toolChoiceQueue.inspect().includes("user-force");
+				const eagerTodoPrelude =
+					!busySubmission && !hasPendingUserDirective ? this.#createEagerTodoPrelude(text) : undefined;
+				const workflowIntentDiff = buildWorkflowIntentDiff(text) ?? undefined;
+				const skillOptions: SkillInvocationOptions = {
+					...(options?.onPreflightAccepted ? { onPreflightAccepted: options.onPreflightAccepted } : {}),
+					...(options?.onPreflightAcceptCommit
+						? { onPreflightAcceptCommit: options.onPreflightAcceptCommit }
+						: {}),
+					...(options?.onSkillPrepared ? { onSkillPrepared: options.onSkillPrepared } : {}),
+					...(options?.preflightSignal ? { preflightSignal: options.preflightSignal } : {}),
+					...(options?.sdkRunCapability !== undefined ? { sdkRunCapability: options.sdkRunCapability } : {}),
+					...(options?.streamingBehavior !== undefined ? { streamingBehavior: options.streamingBehavior } : {}),
+					...(options?.followUpQueuePolicy !== undefined
+						? { followUpQueuePolicy: options.followUpQueuePolicy }
+						: {}),
+					...(options?.steerQueuePolicy !== undefined ? { steerQueuePolicy: options.steerQueuePolicy } : {}),
+					...(options?.toolChoice !== undefined ? { toolChoice: options.toolChoice } : {}),
+					...(options?.skipCompactionCheck !== undefined
+						? { skipCompactionCheck: options.skipCompactionCheck }
+						: {}),
+					promptAdmissionFence,
+					promptPrelude: {
+						...(eagerTodoPrelude ? { eagerTodoPrelude } : {}),
+						...(workflowIntentDiff ? { workflowIntentDiff } : {}),
+					},
+				};
+				await this.invokeSkill(invocation.skill.name, invocation.args, skillOptions);
+				// Preserve plan-mode enforcement for inline skill invocations (review P2 #7321).
+				// A queued (followUp/steer) skill has not run yet; the last assistant message belongs to the
+				// active predecessor turn, so enforcing here would judge the wrong turn.
+				if (!options?.synthetic && !options?.streamingBehavior) {
+					await this.#enforcePlanModeToolDecision();
+				}
 				return;
 			}
 		}
@@ -18384,7 +18545,6 @@ export class AgentSession {
 			throw Object.assign(new Error("Prompt must not be empty."), { code: "invalid_input" });
 		assertImagePlaceholdersHavePayload(expandedText, options?.images);
 		const workflowIntentDiff = options?.synthetic ? null : buildWorkflowIntentDiff(expandedText);
-		const claimsGenuineUserIntent = !options?.synthetic && options?.attribution !== "agent";
 		let admissionGeneration = this.#promptGeneration;
 		let admissionSignal = options?.preflightSignal
 			? AbortSignal.any([this.#promptPreflightAbortController.signal, options.preflightSignal])
@@ -18677,9 +18837,12 @@ export class AgentSession {
 			| "onPreflightAcceptCommit"
 			| "preflightSignal"
 			| "sdkRunCapability"
+			| "skipCompactionCheck"
 		> & {
 			/** While streaming, observes the queued follow-up; see `sendCustomMessage`. */
 			onQueuedPromoted?: (promotion: { startsOwnRun?: boolean; removed?: boolean }) => void;
+			promptPreflightGuard?: () => void;
+			promptPrelude?: SkillPromptPrelude;
 		},
 	): Promise<void> {
 		const sdkRunToken = readSdkRunCapability(options?.sdkRunCapability);
@@ -18689,6 +18852,7 @@ export class AgentSession {
 			: undefined;
 		this.#assertTranscriptAcceptsTurn();
 		this.#assertExternalSessionIngress();
+		options?.promptPreflightGuard?.();
 		if (options?.preflightSignal?.aborted) throw promptPreflightCancelledError();
 		const textContent =
 			typeof message.content === "string"
@@ -18712,12 +18876,37 @@ export class AgentSession {
 			}
 			if (preclaimedUserIntentEpoch !== undefined)
 				this.#deepInterviewPreclaimedCustomInputEpochs.set(message, preclaimedUserIntentEpoch);
-			await this.sendCustomMessage(message, {
-				deliverAs: options.streamingBehavior,
-				followUpQueuePolicy: options.followUpQueuePolicy,
-				steerQueuePolicy: options.steerQueuePolicy,
-				onQueuedPromoted: options.onQueuedPromoted,
-			});
+			let queuedOwner: QueuedFollowUpOwner | undefined;
+			try {
+				await this.sendCustomMessage(message, {
+					deliverAs: options.streamingBehavior,
+					followUpQueuePolicy: options.followUpQueuePolicy,
+					steerQueuePolicy: options.steerQueuePolicy,
+					onQueuedPromoted: options.onQueuedPromoted,
+					// Carry cancellation through queued skill follow-up (review P2 #7321).
+					preflightSignal: options.preflightSignal,
+					onQueuedOwner: owner => {
+						queuedOwner = owner;
+					},
+				});
+				options.promptPreflightGuard?.();
+				if (options.preflightSignal?.aborted) throw promptPreflightCancelledError();
+				this.#assertExternalSessionIngress();
+				if (options.onPreflightAcceptCommit) await options.onPreflightAcceptCommit();
+				else options.onPreflightAccepted?.();
+				options.promptPreflightGuard?.();
+				if (options.preflightSignal?.aborted) throw promptPreflightCancelledError();
+				this.#assertExternalSessionIngress();
+				if (options.promptPrelude?.workflowIntentDiff)
+					this.sessionManager.appendCustomEntry(
+						WORKFLOW_INTENT_DIFF_CUSTOM_TYPE,
+						options.promptPrelude.workflowIntentDiff,
+					);
+				options.promptPrelude?.onQueued?.();
+			} catch (error) {
+				queuedOwner?.cancel();
+				throw error;
+			}
 			return;
 		}
 
@@ -18726,6 +18915,7 @@ export class AgentSession {
 		await this.#withSessionAdmission(
 			"prompt",
 			async admission => {
+				options?.promptPreflightGuard?.();
 				this.#throwIfPromptPreflightCancelled(admissionGeneration, admissionSignal);
 				if (options?.preflightSignal?.aborted) throw promptPreflightCancelledError();
 				const customMessage: CustomMessage<T> = {
@@ -18761,12 +18951,22 @@ export class AgentSession {
 					}
 				};
 				try {
+					if (options?.promptPrelude?.eagerTodoPrelude?.toolChoice) {
+						this.#toolChoiceQueue.pushOnce(options.promptPrelude.eagerTodoPrelude.toolChoice, {
+							label: "eager-todo",
+						});
+					}
 					await this.#promptWithMessage(customMessage, textContent, {
 						...internalOptions,
+						prependMessages: options?.promptPrelude?.eagerTodoPrelude
+							? [options.promptPrelude.eagerTodoPrelude.message]
+							: undefined,
+						workflowIntentDiff: options?.promptPrelude?.workflowIntentDiff,
 						onPreflightAccepted: undefined,
 						onPreflightAcceptCommit: commitAcceptance,
 						admissionLease: admission,
 						resetRetryReplaySafety: true,
+						skipCompactionCheck: options?.skipCompactionCheck,
 					});
 				} catch (error) {
 					if (isPromptPreflightCancelledError(error) || !durableAcceptanceCompleted) {
@@ -18775,6 +18975,7 @@ export class AgentSession {
 					}
 					throw error;
 				} finally {
+					this.#toolChoiceQueue.removeByLabel("eager-todo");
 					if (!preflightCancelled) await this.#syncSkillPromptActiveStateSafely(customMessage, false);
 				}
 			},
@@ -18887,7 +19088,12 @@ export class AgentSession {
 		try {
 			this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
 			if (options?.resetRetryReplaySafety) this.#resetRetryReplaySafety();
-			if (message.role === "user") {
+			const userSkillPrompt =
+				message.role === "custom" &&
+				message.customType === SKILL_PROMPT_MESSAGE_TYPE &&
+				message.attribution === "user";
+			if (message.role === "user" || userSkillPrompt) {
+				if (userSkillPrompt) this.#userTurnFallbackResetMessages.add(message);
 				await this.#resetDefaultFallbackForNewTurn();
 				await this.#ensureDefaultFallbackResolution();
 				this.#defaultFallbackChain().resetAttemptBudget();
@@ -20380,31 +20586,9 @@ export class AgentSession {
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
 		options?: SendCustomMessageOptions,
 	): Promise<void> {
-		try {
-			await this.#dispatchCustomMessage(message, options);
-		} catch (error) {
-			// A caller registers a display chip (enqueueCustomMessageDisplay) before it dispatches. A dispatch
-			// that fails before the message is queued leaves that chip with nothing behind it.
-			this.#discardUnboundCustomDisplay(message.details);
-			throw error;
-		}
-	}
-
-	/** Drop the display entries carrying `details`' display tag that no queued message backs. */
-	#discardUnboundCustomDisplay(details: unknown): void {
-		const tag = readPendingDisplayTag(details);
-		if (tag === undefined) return;
-		const unbound = (entry: QueuedDisplayEntry) => entry.tag === tag && entry.message === undefined;
-		this.#steeringMessages = this.#steeringMessages.filter(entry => !unbound(entry));
-		this.#followUpMessages = this.#followUpMessages.filter(entry => !unbound(entry));
-	}
-
-	async #dispatchCustomMessage<T>(
-		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
-		options?: SendCustomMessageOptions,
-	): Promise<void> {
 		this.#assertRecoveryHydrationPromoted();
 		this.#assertExternalSessionIngress();
+		if (options?.preflightSignal?.aborted) throw promptPreflightCancelledError();
 		const appMessage: CustomMessage<T> = {
 			role: "custom",
 			customType: message.customType,
@@ -20433,6 +20617,20 @@ export class AgentSession {
 			if (this.agent.steer(appMessage, sequential).admitted) {
 				if (sequential) this.#sequentialSteerMessages.add(appMessage);
 				this.#bindCustomDisplayEntry(appMessage, "steer");
+				// Create cancellation owner for admitted steer (review P2 issue #7321)
+				const cancelAdmittedSteer = (): boolean => {
+					const removedQueues = this.agent.removeQueuedMessages(candidate => candidate === appMessage);
+					const removed = removedQueues.steering > 0 || removedQueues.followUp > 0;
+					if (!removed) return false;
+					this.#steeringMessages = this.#steeringMessages.filter(entry => entry.message !== appMessage);
+					this.#followUpMessages = this.#followUpMessages.filter(entry => entry.message !== appMessage);
+					this.#sequentialSteerMessages.delete(appMessage);
+					this.#fireQueuedRemovalHooks([appMessage]);
+					this.#releaseDeferredSdkFollowUps();
+					return true;
+				};
+				this.#bindPreflightAbortCancellation(options?.preflightSignal, { cancel: cancelAdmittedSteer });
+				options.onQueuedOwner?.({ cancel: cancelAdmittedSteer });
 			} else {
 				// No live run to steer, so this becomes next-turn work. Provenance —
 				// never the caller's `triggerTurn` delivery preference — decides what a
@@ -20441,7 +20639,7 @@ export class AgentSession {
 				// survive; a continuation produced by the aborted turn's own machinery
 				// (preview/plan reminder) is dropped with its removal disposition
 				// rather than leaking into an unrelated later turn.
-				const independentOfTurn = appMessage.attribution === "user" || options.origin === "external";
+				const independentOfTurn = appMessage.attribution === "user" || options?.origin === "external";
 				if (this.#isTurnContinuationBlocked() && !independentOfTurn) {
 					const displayTag = readPendingDisplayTag(appMessage.details);
 					if (displayTag !== undefined) {
@@ -20451,14 +20649,24 @@ export class AgentSession {
 					this.#settleDeliveredOwnedRegistrations([appMessage]);
 					return;
 				}
-				await this.#queueFollowUpAfterReservation(appMessage, this.#getCustomMessageTextContent(appMessage), {
-					forceOneAtATime: sequential !== undefined,
-					createDisplayEntry: false,
-					trackExternalFollowUp: false,
-					sdkRunToken: this.#activeSdkRunToken,
-					sdkRunTokenInherited: true,
-					onPromoted: options.onQueuedPromoted,
-				});
+				const queuedFollowUp = await this.#queueFollowUpAfterReservation(
+					appMessage,
+					this.#getCustomMessageTextContent(appMessage),
+					{
+						forceOneAtATime: sequential !== undefined,
+						createDisplayEntry: false,
+						trackExternalFollowUp: false,
+						sdkRunToken: this.#activeSdkRunToken,
+						sdkRunTokenInherited: true,
+						onPromoted: options.onQueuedPromoted,
+					},
+					options.preflightSignal,
+				);
+				// Bind cancellation signal to queued follow-up so an aborted preflight prevents execution
+				// (review P2 issue #7321)
+				this.#bindPreflightAbortCancellation(options?.preflightSignal, queuedFollowUp);
+				options.onQueuedOwner?.(queuedFollowUp);
+				if (options.preflightSignal?.aborted) throw promptPreflightCancelledError();
 				if (this.#abortUnwind && !sequential) this.#abortUnwindSteerFallbacks.push(appMessage);
 				// The chip now describes follow-up work: keep its mode and identity
 				// aligned with where the executable message actually landed.
@@ -20474,7 +20682,11 @@ export class AgentSession {
 			}
 			return;
 		}
-		if (this.isStreaming) {
+		const followUpAdmissionContended =
+			options?.deliverAs === "followUp" &&
+			(this.#activeSessionAdmission?.kind === "prompt" ||
+				this.#sessionAdmissionQueue.some(entry => entry.kind === "prompt"));
+		if (this.isStreaming || followUpAdmissionContended) {
 			// A handoff transition owns the session; a background/custom trigger (cron,
 			// monitor, skill) must not steer/follow-up/queue against the outgoing turn
 			// while an (auto-)handoff is unwinding it.
@@ -20484,15 +20696,28 @@ export class AgentSession {
 				return;
 			}
 
-			await this.#queueFollowUpAfterReservation(appMessage, this.#getCustomMessageTextContent(appMessage), {
-				forceOneAtATime: options?.followUpQueuePolicy === "sequential",
-				createDisplayEntry: false,
-				trackExternalFollowUp: false,
-				sdkRunToken: this.#activeSdkRunToken,
-				sdkRunTokenInherited: true,
-				onPromoted: options?.onQueuedPromoted,
-			});
+			const independentOfTurn = appMessage.attribution === "user" || options?.origin === "external";
+			const queuedFollowUp = await this.#queueFollowUpAfterReservation(
+				appMessage,
+				this.#getCustomMessageTextContent(appMessage),
+				{
+					forceOneAtATime: options?.followUpQueuePolicy === "sequential",
+					createDisplayEntry: false,
+					trackExternalFollowUp: false,
+					sdkRunToken: this.#activeSdkRunToken,
+					onPromoted: options?.onQueuedPromoted,
+				},
+				options?.preflightSignal,
+			);
+			// Bind abort signal to the queued custom-message follow-up (review P2 #7321).
+			this.#bindPreflightAbortCancellation(options?.preflightSignal, queuedFollowUp);
+			options?.onQueuedOwner?.(queuedFollowUp);
+			if (options?.preflightSignal?.aborted) throw promptPreflightCancelledError();
 			this.#bindCustomDisplayEntry(appMessage, "followUp");
+			if (independentOfTurn) {
+				this.#externalFollowUps.add(appMessage);
+				if (this.#isTurnContinuationBlocked()) this.#freshRootLineageRequests.add(appMessage);
+			}
 			// The session can report streaming while no agent loop owns the queue
 			// (post-prompt unwind): without a scheduled delivery a cron/monitor
 			// notification would sit queued until unrelated activity.
@@ -28256,7 +28481,7 @@ export class AgentSession {
 		});
 	}
 
-	#createEagerTodoPrelude(promptText: string): { message: AgentMessage; toolChoice?: ToolChoice } | undefined {
+	#createEagerTodoPrelude(promptText: string): EagerTodoPrelude | undefined {
 		const eagerTodosEnabled = this.settings.get("todo.eager");
 		const todosEnabled = this.settings.get("todo.enabled");
 		if (!eagerTodosEnabled || !todosEnabled) {
