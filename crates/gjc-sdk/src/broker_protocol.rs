@@ -44,6 +44,8 @@ pub enum BrokerOperation {
 	SessionResume,
 	#[serde(rename = "session.close")]
 	SessionClose,
+	#[serde(rename = "session.release_idle")]
+	SessionReleaseIdle,
 	#[serde(rename = "session.delete")]
 	SessionDelete,
 }
@@ -107,6 +109,23 @@ mod tests {
 		let value = serde_json::to_value(&hello).unwrap();
 		assert_eq!(value, json!({"type":"broker_hello", "protocolVersion": 3}));
 		assert_eq!(serde_json::from_value::<BrokerClientFrame>(value).unwrap(), hello);
+	}
+
+	#[test]
+	fn release_idle_is_distinct_from_close() {
+		let wire = json!({
+			"type": "broker_request", "id": "r1", "operation": "session.release_idle",
+			"input": {"sessionId": "s", "endpointIncarnation": "e"}, "idempotencyKey": "k"
+		});
+		let frame: BrokerClientFrame = serde_json::from_value(wire.clone()).unwrap();
+		assert!(matches!(
+			&frame,
+			BrokerClientFrame::BrokerRequest(BrokerRequest {
+				operation: BrokerOperation::SessionReleaseIdle,
+				..
+			})
+		));
+		assert_eq!(serde_json::to_value(frame).unwrap(), wire);
 	}
 
 	#[test]

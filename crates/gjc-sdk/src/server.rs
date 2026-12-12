@@ -80,6 +80,8 @@ pub struct ServerConfig {
 	/// so the host resolves the real gate then calls
 	/// [`ServerHandle::resolve_client`].
 	pub forward_replies:    bool,
+	/// Enable only when the host handles fenced release and durable checkpointing.
+	pub idle_release_v1:    bool,
 }
 
 impl ServerConfig {
@@ -94,6 +96,7 @@ impl ServerConfig {
 			resolver_available: true,
 			state_root:         None,
 			forward_replies:    false,
+			idle_release_v1:    false,
 		}
 	}
 }
@@ -843,6 +846,7 @@ pub struct CapabilityUpdate {
 #[derive(Debug)]
 struct ServerState {
 	token:               String,
+	idle_release_v1:     bool,
 	registry:            Mutex<ActionRegistry>,
 	tx:                  broadcast::Sender<ServerMessage>,
 	resolver_available:  AtomicBool,
@@ -1989,6 +1993,7 @@ pub async fn start(config: ServerConfig) -> std::io::Result<ServerHandle> {
 	let (close_tx, close_rx) = mpsc::unbounded_channel();
 	let state = Arc::new(ServerState {
 		token: config.token,
+		idle_release_v1: config.idle_release_v1,
 		registry: Mutex::new(ActionRegistry::new()),
 		tx,
 		resolver_available: AtomicBool::new(config.resolver_available),
@@ -2205,7 +2210,7 @@ async fn handle_conn(ws: ConnectionWebSocket, state: Arc<ServerState>, cancel: C
 	let queued_directed_frames = Arc::new(AtomicUsize::new(0));
 	let mut rx = state.tx.subscribe();
 	let (mut write, mut read) = ws.split();
-	let hello = ServerMessage::Hello(ServerHello {
+	let mut hello = ServerHello {
 		protocol_version: PROTOCOL_VERSION,
 		capabilities:     vec![
 			capabilities::THREADED.into(),
@@ -2224,8 +2229,11 @@ async fn handle_conn(ws: ConnectionWebSocket, state: Arc<ServerState>, cancel: C
 			capabilities::EPHEMERAL_TURN_V1.into(),
 		],
 		connection_id:    Some(connection_id.clone()),
-	});
-	if send_msg(&mut write, &hello).await.is_err() {
+	};
+	if state.idle_release_v1 {
+		hello.capabilities.push(capabilities::SESSION_RELEASE_IDLE_V1.into());
+	}
+	if send_msg(&mut write, &ServerMessage::Hello(hello)).await.is_err() {
 		return;
 	}
 
@@ -5480,6 +5488,29 @@ mod tests {
 		}
 		handle.stop();
 	}
+	#[tokio::test]
+	async fn release_idle_requires_host_opt_in_and_forwards_control_unchanged() {
+		for enabled in [false, true] {
+			let mut config = ServerConfig::new("s", "secret");
+			config.idle_release_v1 = enabled;
+			let handle = start(config).await.unwrap();
+			let mut frames = handle.take_frame_receiver().unwrap();
+			let mut ws = connect(&handle, "secret").await;
+			let hello = next_server_hello(&mut ws).await;
+			assert_eq!(hello.capabilities.iter().any(|c| c == "session.release_idle.v1"), enabled);
+			if enabled {
+				let raw = r#"{"type":"control_request","id":"r1","operation":"session.release_idle","input":{"sessionId":"s"}}"#;
+				ws.send(Message::Text(raw.into())).await.unwrap();
+				let (source, frame) = tokio::time::timeout(std::time::Duration::from_secs(2), frames.recv())
+					.await
+					.unwrap()
+					.unwrap();
+				assert_eq!(Some(source), hello.connection_id);
+				assert_eq!(frame, raw);
+			}
+		}
+	}
+
 	#[tokio::test]
 	async fn v3_frames_keep_connection_identity_and_direct_sends_do_not_broadcast() {
 		let handle = start(ServerConfig::new("s", "secret")).await.unwrap();
