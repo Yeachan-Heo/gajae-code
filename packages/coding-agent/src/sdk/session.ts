@@ -198,7 +198,7 @@ import {
 import { AuthBrokerClient, AuthStorage, RemoteAuthCredentialStore } from "../session/auth-storage";
 import { sessionClaimSetOf } from "../session/internal/session-claim-set";
 import { type CustomMessage, convertToLlm } from "../session/messages";
-import { primaryControlSurfaceFor } from "../session/primary-control-surface";
+import { isInteractiveParent, primaryControlSurfaceFor } from "../session/primary-control-surface";
 import { createReadonlySessionManager, SessionManager, sessionArtifactCapability } from "../session/session-manager";
 import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/session-ownership";
 import { sessionOwnershipModeFor } from "../session/session-ownership-mode";
@@ -241,7 +241,7 @@ import {
 	computeEssentialBuiltinNames,
 	createTools,
 	HIDDEN_TOOLS,
-	type LazyAgentTool,
+	LazyAgentTool,
 	resolveEffectiveDiscoveryMode,
 	type Tool,
 	type ToolSession,
@@ -268,7 +268,7 @@ import {
 	lifecycleStartupCapabilityOption,
 	type SdkStartupCapability,
 } from "./startup-capability";
-import { bindSessionSubsessions } from "./subsession-bootstrap";
+import { bindSessionSubsessions, sessionSubsessions } from "./subsession-bootstrap";
 
 export type { AutomationToolName, AutomationTools } from "../tools";
 
@@ -4409,7 +4409,19 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (
 			isTopLevelSdkSession &&
 			sdkHostEligible &&
-			primaryControlSurface === "cli" &&
+			isInteractiveParent(options) &&
+			options.hasUI &&
+			!notificationsExtensionEligible &&
+			(parentSessionFile || allowPersistedChildren) &&
+			(!options.toolNames || options.toolNames.some(name => name.toLowerCase() === "subsession")) &&
+			startupAuthConfig?.credentialStoreIdentity &&
+			model &&
+			!options.credentialSelector &&
+			!options.preferredCredentialSelector &&
+			!options.customTools?.length &&
+			!options.hookPaths?.length &&
+			!options.additionalExtensionPaths?.length &&
+			!options.mcpConfigPath &&
 			asyncJobManager &&
 			!lifecycleStartupCapability &&
 			!options.ephemeral &&
@@ -4426,14 +4438,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					sessionManager.getSessionFile() === parentSessionFile,
 				() => {
 					if (
-						hasInjectedAuth ||
 						session.clientBridge ||
 						session.getSdkPermissionProvider() ||
 						options.credentialSelector ||
 						options.preferredCredentialSelector ||
 						options.customTools?.length ||
 						options.hookPaths?.length ||
-						options.extensions?.length ||
+						!isInteractiveParent(options) ||
 						!session.model ||
 						!session.credentialStoreIdentity
 					)
@@ -4449,7 +4460,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						auth: "persisted",
 						authStore: credentialStoreFingerprint(session.credentialStoreIdentity),
 						modelId: `${session.model.provider}/${session.model.id}`,
-						tools: session.getActiveToolNames().filter(name => name !== "goal" || !options.goalToolAllowedOps),
+						tools: session
+							.getActiveToolNames()
+							.filter(name => name !== "subsession" && (name !== "goal" || !options.goalToolAllowedOps)),
 						readOnly: Boolean(
 							options.bashRestrictionProfile ||
 								options.bashAllowedPrefixes?.length ||
@@ -4459,6 +4472,29 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					};
 				},
 			);
+			// Only the SDK WebSocket host currently supports the private handshake.
+			// Check credentials before advertising, then again at Broker challenge.
+			try {
+				authStorage.assertPersistedCredentialContext(
+					model.provider,
+					credentialSessionId,
+					modelRegistry.getAuthStorageOwner(),
+				);
+			} catch {
+				parentCapabilityGrant.revoke();
+				parentCapabilityGrant = undefined;
+			}
+			if (parentCapabilityGrant) {
+				// The tool registry precedes AgentSession construction. Never hand
+				// out a capability before binding or cache it across transitions.
+				toolSession.getSubsessions = () => (hasSession ? sessionSubsessions(session) : undefined);
+				const descriptor = BUILTIN_TOOL_DESCRIPTORS.subsession;
+				builtinTools.push(
+					wrapToolWithMetaNotice(
+						new LazyAgentTool(descriptor, undefined, () => descriptor.load(toolSession), toolSession),
+					),
+				);
+			}
 		}
 		const parentCapabilityVerify: ParentCapabilityGrant["verify"] = async frame =>
 			(await parentCapabilityGrant?.verify(frame)) ?? { ok: false, nonce: "", epoch: "" };

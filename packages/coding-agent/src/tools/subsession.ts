@@ -1,0 +1,195 @@
+import { createHash } from "node:crypto";
+import type { AgentTool, AgentToolResult } from "@gajae-code/agent-core";
+import { prompt } from "@gajae-code/utils";
+import * as z from "zod/v4";
+import subsessionDescription from "../prompts/tools/subsession.md" with { type: "text" };
+import { SubsessionError, type SubsessionService } from "../sdk/subsession-service";
+
+const referenceSchema = z
+	.string()
+	.min(1)
+	.max(256)
+	.refine(value => value.trim().length > 0);
+const subsessionSchema = z.strictObject({
+	action: z.enum(["spawn", "prompt", "steer", "read", "wait", "cancel", "list"]),
+	handle: referenceSchema.optional().describe("Opaque child handle issued to this parent"),
+	prompt: z
+		.string()
+		.min(1)
+		.max(1_000_000)
+		.refine(value => value.trim().length > 0)
+		.optional(),
+	label: referenceSchema.optional(),
+	turn: z
+		.strictObject({
+			clientRef: referenceSchema,
+			commandId: referenceSchema,
+			turnId: referenceSchema,
+		})
+		.optional()
+		.describe("Exact issued turn reference; never a session ID"),
+	timeoutMs: z.number().int().min(1).max(300_000).optional(),
+	scope: z.enum(["turn", "session"]).optional().describe("Required cancellation scope"),
+	offset: z.number().int().min(0).max(256).optional(),
+	cursor: z
+		.string()
+		.min(1)
+		.max(4096)
+		.refine(value => value.trim().length > 0)
+		.optional(),
+	limit: z.number().int().min(1).max(100).optional(),
+});
+
+type SubsessionParams = z.infer<typeof subsessionSchema>;
+type Receipt = Record<string, unknown>;
+
+const allowedFields: Record<SubsessionParams["action"], readonly (keyof SubsessionParams)[]> = {
+	spawn: ["prompt", "label"],
+	prompt: ["handle", "prompt"],
+	steer: ["handle", "turn", "prompt"],
+	read: ["handle", "turn", "cursor", "limit"],
+	wait: ["handle", "turn", "timeoutMs"],
+	cancel: ["handle", "scope", "turn"],
+	list: ["offset", "limit"],
+};
+
+const errorMessages = {
+	invalid_input: "Invalid subsession arguments. Supply only the fields documented for this action.",
+	not_owned: "This parent does not own the requested child or turn.",
+	idempotency_conflict: "This tool call already identifies a different request.",
+	capacity: "Subsession capacity has been reached.",
+	closed: "The parent or child is closed for this operation.",
+	unavailable: "The subsession service or operation is unavailable; completion is not confirmed.",
+} as const;
+
+function required<T>(value: T | undefined): T {
+	if (value === undefined) throw new SubsessionError("invalid_input", errorMessages.invalid_input);
+	return value;
+}
+
+function requestKey(toolCallId: string): string {
+	if (typeof toolCallId !== "string" || toolCallId.trim().length === 0)
+		throw new SubsessionError("invalid_input", errorMessages.invalid_input);
+	// Only the runtime-issued call ID participates: retries cannot choose new authority or identity.
+	return createHash("sha256").update(toolCallId).digest("hex");
+}
+
+function receipt(details: Receipt, isError = false): AgentToolResult<Receipt> {
+	return {
+		content: [{ type: "text", text: JSON.stringify(details) }],
+		details,
+		...(isError ? { isError: true } : {}),
+	};
+}
+
+export class SubsessionTool implements AgentTool<typeof subsessionSchema, Receipt> {
+	readonly name = "subsession";
+	readonly label = "Subsession";
+	readonly summary = "Manage this parent's hosted child sessions and exact turns";
+	readonly description = prompt.render(subsessionDescription);
+	readonly parameters = subsessionSchema;
+	readonly strict = true;
+	readonly intent = "omit";
+	readonly loadMode = "discoverable";
+	readonly #getService: () => Omit<SubsessionService, "dispose"> | undefined;
+
+	constructor(getService: () => Omit<SubsessionService, "dispose"> | undefined) {
+		this.#getService = getService;
+	}
+
+	async execute(
+		toolCallId: string,
+		params: SubsessionParams,
+		signal?: AbortSignal,
+	): Promise<AgentToolResult<Receipt>> {
+		try {
+			const parsed = subsessionSchema.safeParse(params);
+			if (!parsed.success) throw new SubsessionError("invalid_input", errorMessages.invalid_input);
+			const input = parsed.data;
+			const fields = allowedFields[input.action];
+			if (Object.keys(input).some(key => key !== "action" && !fields.includes(key as keyof SubsessionParams)))
+				throw new SubsessionError("invalid_input", errorMessages.invalid_input);
+			if (
+				(input.action === "read" && input.turn !== undefined && ("cursor" in input || "limit" in input)) ||
+				(input.action === "cancel" && input.scope === "session" && "turn" in input)
+			)
+				throw new SubsessionError("invalid_input", errorMessages.invalid_input);
+			const service = this.#getService();
+			if (!service) throw new SubsessionError("unavailable", errorMessages.unavailable);
+			switch (input.action) {
+				case "spawn":
+					return receipt({
+						action: input.action,
+						...(await service.spawn({
+							requestKey: requestKey(toolCallId),
+							prompt: required(input.prompt),
+							...(input.label === undefined ? {} : { label: input.label }),
+						})),
+					});
+				case "prompt":
+					return receipt({
+						action: input.action,
+						handle: required(input.handle),
+						turn: await service.prompt(required(input.handle), required(input.prompt), requestKey(toolCallId)),
+					});
+				case "steer":
+					return receipt({
+						action: input.action,
+						handle: required(input.handle),
+						turn: required(input.turn),
+						status: await service.steer(
+							required(input.handle),
+							required(input.turn),
+							required(input.prompt),
+							requestKey(toolCallId),
+						),
+					});
+				case "read":
+					return input.turn === undefined
+						? receipt({
+								action: input.action,
+								handle: required(input.handle),
+								...(await service.read(required(input.handle), {
+									...(input.cursor === undefined ? {} : { cursor: input.cursor }),
+									...(input.limit === undefined ? {} : { limit: input.limit }),
+								})),
+							})
+						: receipt({
+								action: input.action,
+								handle: required(input.handle),
+								result: await service.result(required(input.handle), input.turn),
+							});
+				case "wait":
+					return receipt({
+						action: input.action,
+						handle: required(input.handle),
+						turn: required(input.turn),
+						...(await service.wait(required(input.handle), required(input.turn), input.timeoutMs, signal)),
+					});
+				case "cancel": {
+					const scope = required(input.scope);
+					const selection = scope === "turn" ? { scope, turn: required(input.turn) } : { scope };
+					return receipt({
+						action: input.action,
+						handle: required(input.handle),
+						scope,
+						status: await service.cancel(required(input.handle), selection),
+					});
+				}
+				case "list":
+					return receipt({
+						action: input.action,
+						...service.list({
+							...(input.offset === undefined ? {} : { offset: input.offset }),
+							...(input.limit === undefined ? {} : { limit: input.limit }),
+						}),
+					});
+			}
+		} catch (error) {
+			// Backend messages, causes, stacks, and validation inputs can contain credentials.
+			const code =
+				error instanceof SubsessionError && Object.hasOwn(errorMessages, error.code) ? error.code : "unavailable";
+			return receipt({ error: { code, message: errorMessages[code] } }, true);
+		}
+	}
+}

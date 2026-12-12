@@ -10,7 +10,15 @@ import {
 	type SubsessionTurn,
 } from "../src/sdk/subsession-service";
 import { sanitizeTurnResultContent, type TurnResultPage } from "../src/sdk/turn-result";
+import {
+	isInteractiveParent,
+	markInteractiveParent,
+	setPrimaryControlSurface,
+} from "../src/session/primary-control-surface";
 import { SessionManager } from "../src/session/session-manager";
+import type { ToolSession } from "../src/tools";
+import { BUILTIN_TOOL_DESCRIPTORS } from "../src/tools/descriptors";
+import { SubsessionTool } from "../src/tools/subsession";
 
 function childFixture(sessionId: string) {
 	const initialTurn = Object.freeze({
@@ -102,6 +110,127 @@ class SubsessionService extends Service {
 		);
 	}
 }
+
+describe("hosted tool registration and control", () => {
+	test("only the exact CLI startup objects qualify; copies and additional extensions fail closed", () => {
+		const storage = {};
+		const registry = {};
+		const registration = () => {};
+		const options = { authStorage: storage, modelRegistry: registry, extensions: [registration] };
+		setPrimaryControlSurface(options, "cli");
+		expect(isInteractiveParent(options)).toBe(false);
+		markInteractiveParent(options, storage, registry, registration);
+		expect(isInteractiveParent(options)).toBe(true);
+		const copied = { ...options };
+		setPrimaryControlSurface(copied, "cli");
+		expect(isInteractiveParent(copied)).toBe(false);
+		options.authStorage = {};
+		expect(isInteractiveParent(options)).toBe(false);
+		options.authStorage = storage;
+		options.extensions.push(() => {});
+		expect(isInteractiveParent(options)).toBe(false);
+	});
+
+	test("descriptor and loaded tool both follow parent retirement", async () => {
+		let service: Service | undefined;
+		const session = { settings: { get: () => undefined }, getSubsessions: () => service } as unknown as ToolSession;
+		const descriptor = BUILTIN_TOOL_DESCRIPTORS.subsession;
+		expect(descriptor.isAvailable(session)).toBe(false);
+		expect(await descriptor.load(session)).toBeNull();
+		service = new SubsessionService({ spawn: async () => childFixture("child").child });
+		expect(descriptor.isAvailable(session)).toBe(true);
+		const tool = await descriptor.load(session);
+		if (!tool) throw new Error("Expected the hosted tool");
+		expect(tool.description).toContain("opaque handles");
+		expect((await tool.execute("one", { action: "list" })).details.children).toEqual([]);
+		await service.dispose();
+		service = undefined;
+		expect(descriptor.isAvailable(session)).toBe(false);
+		expect((await tool.execute("two", { action: "list" })).details.error.code).toBe("unavailable");
+	});
+
+	test("exact receipts, retries, timeout and scoped cancellation use only the current parent", async () => {
+		const child = childFixture("owned");
+		let launches = 0;
+		const service = new SubsessionService({
+			spawn: async () => {
+				launches++;
+				return child.child;
+			},
+		});
+		const tool = new SubsessionTool(() => service);
+		const start = { action: "spawn", prompt: "start" } as const;
+		const spawned = await tool.execute("seed", start);
+		expect(await tool.execute("seed", start)).toEqual(spawned);
+		expect(launches).toBe(1);
+		const handle = String(spawned.details?.handle);
+		const turn = child.child.initialTurn;
+		expect(spawned.details?.initialTurn).toEqual(turn);
+		expect((await tool.execute("list", { action: "list" })).details?.children).toMatchObject([{ handle }]);
+		expect((await tool.execute("steer", { action: "steer", handle, turn, prompt: "adjust" })).details?.status).toBe(
+			"queued",
+		);
+		expect((await tool.execute("read", { action: "read", handle })).details?.entries).toEqual([]);
+		expect((await tool.execute("read", { action: "read", handle, turn })).details?.result).toEqual({
+			...turn,
+			kind: "prompt",
+			status: "in_flight",
+		});
+		expect((await tool.execute("wait", { action: "wait", handle, turn, timeoutMs: 1 })).details?.status).toBe(
+			"timeout",
+		);
+		expect(child.cancellations).toHaveLength(0);
+		const follow = { action: "prompt", handle, prompt: "again" } as const;
+		expect(await tool.execute("follow", follow)).toEqual(await tool.execute("follow", follow));
+		expect(child.prompts).toHaveLength(1);
+		const cancel = { action: "cancel", scope: "turn", handle, turn } as const;
+		const other = new SubsessionService({ spawn: async () => child.child });
+		expect((await new SubsessionTool(() => other).execute("foreign", cancel)).details?.error).toMatchObject({
+			code: "not_owned",
+		});
+		expect(
+			(await tool.execute("wrong", { ...cancel, turn: { ...turn, turnId: "successor" } })).details?.error,
+		).toMatchObject({ code: "not_owned" });
+		expect(child.cancellations).toHaveLength(0);
+		await tool.execute("cancel", cancel);
+		expect(child.cancellations).toEqual([turn]);
+		await tool.execute("close", { action: "cancel", scope: "session", handle });
+		expect(child.closes).toBe(1);
+		await other.dispose();
+		await service.dispose();
+	});
+
+	test("rejects injected authority and ambiguous controls without dispatch or error leakage", async () => {
+		let attempts = 0;
+		const service = new SubsessionService({
+			spawn: async () => {
+				attempts++;
+				throw new Error("private-endpoint-token");
+			},
+		});
+		const tool = new SubsessionTool(() => service);
+		for (const field of [
+			"requestKey",
+			"allowPersistedChildren",
+			"cwd",
+			"model",
+			"profile",
+			"parentId",
+			"endpoint",
+			"capability",
+			"turn",
+		]) {
+			const result = await tool.execute("id", { action: "spawn", prompt: "start", [field]: true });
+			expect(result.details?.error).toMatchObject({ code: "invalid_input" });
+		}
+		expect(attempts).toBe(0);
+		const error = await tool.execute("id", { action: "spawn", prompt: "start" });
+		expect(attempts).toBe(1);
+		expect(error.details?.error).toMatchObject({ code: "unavailable" });
+		expect(JSON.stringify(error)).not.toContain("private-endpoint-token");
+		await service.dispose();
+	});
+});
 
 describe("SubsessionService ownership and observation", () => {
 	test("accounts once per accepted turn, wakes on Q26 and releases observation on shutdown", async () => {
