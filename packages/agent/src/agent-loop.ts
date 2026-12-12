@@ -4764,11 +4764,27 @@ async function runLoopBody(
 			// The run's steering (which the poll above deliberately leaves queued once
 			// the signal is aborted) is disowned by the terminal instead.
 			if (loopSignal.aborted) break;
-			if (config.shouldPause?.()) {
+			let pauseReason = config.shouldPause?.();
+			if (pauseReason === "awaited_jobs") {
+				const results = await config.holdAwaitedJobs?.(loopSignal);
+				if (results !== undefined) {
+					pauseReason = false;
+					pendingMessages = results;
+				}
+			}
+			if (loopSignal.aborted) {
+				commitMessages(pendingMessages, attemptScope);
+				finishCancelled(attemptScope);
+				return;
+			}
+			if (pauseReason) {
 				publishAgentEnd(
 					stream,
 					config,
-					buildAgentEndEvent(newMessages, telemetry, stepCounter.count, "paused", attemptScope),
+					{
+						...buildAgentEndEvent(newMessages, telemetry, stepCounter.count, "paused", attemptScope),
+						...(pauseReason === "awaited_jobs" ? { pauseReason } : {}),
+					},
 					attemptScope,
 				);
 				stream.end(newMessages);
@@ -4821,7 +4837,7 @@ async function runLoopBody(
 			// forcing an extra iteration after the final answer.
 			if (hasMoreToolCalls && config.getStepBoundaryMessages) {
 				const boundaryMessages = config.getStepBoundaryMessages();
-				if (boundaryMessages.length > 0) pendingMessages = boundaryMessages;
+				if (boundaryMessages.length > 0) pendingMessages.push(...boundaryMessages);
 			}
 		}
 
@@ -4837,11 +4853,30 @@ async function runLoopBody(
 			finishCancelled(lastAttemptScope);
 			return;
 		}
-		if (!loopSignal.aborted && config.shouldPause?.()) {
+		let pauseReason = !loopSignal.aborted && config.shouldPause?.();
+		if (pauseReason === "awaited_jobs") {
+			const results = await config.holdAwaitedJobs?.(loopSignal);
+			if (results !== undefined) {
+				pauseReason = false;
+				if (loopSignal.aborted) {
+					commitMessages(results, lastAttemptScope);
+					finishCancelled(lastAttemptScope);
+					return;
+				}
+				if (results.length > 0) {
+					pendingMessages = results;
+					continue;
+				}
+			}
+		}
+		if (pauseReason) {
 			publishAgentEnd(
 				stream,
 				config,
-				buildAgentEndEvent(newMessages, telemetry, stepCounter.count, "paused", lastAttemptScope),
+				{
+					...buildAgentEndEvent(newMessages, telemetry, stepCounter.count, "paused", lastAttemptScope),
+					...(pauseReason === "awaited_jobs" ? { pauseReason } : {}),
+				},
 				lastAttemptScope,
 			);
 			stream.end(newMessages);

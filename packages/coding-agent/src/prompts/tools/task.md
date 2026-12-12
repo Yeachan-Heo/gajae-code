@@ -1,10 +1,11 @@
 Launches subagents to parallelize workflows.
 
 - Results are delivered automatically when complete.
+- When your next step depends on child results, mark each dependency with `tasks[].await:true` and end the turn instead of polling. One owner-scoped barrier waits for all opted-in jobs; omitted/false items remain independent. Completion, failure and cancellation all count as outcomes; paused children remain pending until resumed or cancelled.
 - The tool result lists the assigned task ids (e.g. `0-AuthLoader`) — those are the live agent ids.
 - Coordinate with running tasks via `irc` when available, using those ids. `subagent` cancel terminates a task and **cannot carry a message**.
 - Use `subagent` action `inspect` or `list` to snapshot manager state.
-- To wait or cancel, use the `subagent` tool; its await/cancel doctrine is authoritative.
+- For existing jobs, use `subagent` to inspect or cancel; its bounded `action:"await"` observes work already running. Prefer launch-time `await:true` for new dependencies.
 
 Subagents have no conversation history. Every fact, file path, and direction they need MUST be explicit in {{#if contextEnabled}}`context` or `assignment`{{else}}each `assignment`{{/if}}.
 Use `irc` for live coordination when it is available.
@@ -15,6 +16,7 @@ Use `irc` for live coordination when it is available.
  - `.id`: filesystem-safe, ≤48 chars, matching `[A-Za-z0-9][A-Za-z0-9_-]*`; prefer CamelCase
  - `.description`: UI label only — subagent never sees it
  - `.assignment`: complete self-contained instructions; one-liners and missing acceptance criteria are PROHIBITED
+ - `.await` (optional, default false): suspend autonomous continuation until all awaited jobs settle. Supported only by hosts that can start result-driven turns; unsupported hosts reject it.
 {{#if contextEnabled}}- `context`: shared background prepended to every assignment; session-specific only{{/if}}
 {{#if contextEnabled}}
 - `.inheritContext` (optional): fork-context mode for seeding the subagent with sanitized parent conversation. Omit it or set `"none"` for no copied context. `"receipt"` copies a minimal receipt-sized snapshot, `"last-turn"` copies only the latest exchange, `"bounded"` copies the bounded default snapshot, and `"full"` copies a larger snapshot up to the configured/model token cap. Non-`none` modes work only when global `task.forkContext.enabled` is true and the target agent declares `forkContext: allowed`; otherwise the call is rejected. Bundled agents that support it: `executor`, `architect`. Use inherited context only when the subagent's value depends on parent context; cloned tokens are billed to the child as fresh input and surfaced in task receipts as fork-context cloned-token accounting.

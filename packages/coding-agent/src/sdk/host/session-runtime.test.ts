@@ -5689,6 +5689,40 @@ async function invocationHarness(
 	};
 }
 
+for (const operation of ["turn.prompt", "skill.invoke"] as const) {
+	test(`awaited hold marker is invocation-scoped through SDK host dispatch (${operation})`, async () => {
+		for (const hold of [false, true]) {
+			const cwd = await fsPromises.mkdtemp(path.join(os.tmpdir(), "sdk-awaited-hold-"));
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			let received: boolean | undefined;
+			const observe = async (options?: PreflightHooks) => {
+				received = (options as { holdAwaitedJobs?: boolean } | undefined)?.holdAwaitedJobs;
+				await options?.onPreflightAcceptCommit?.();
+				entered.resolve();
+				await release.promise;
+			};
+			const harness = await invocationHarness(`awaited-${hold}`, cwd, {
+				sendUserMessage: async (_content, options) => observe(options),
+				invokeSkill: async (_name, _args, options) => observe(options),
+			});
+			try {
+				const result = await harness.control(operation, {
+					...(operation === "skill.invoke" ? { name: "fixture" } : { text: "launch" }),
+					...(hold ? { holdAwaitedJobs: true } : {}),
+				});
+				await entered.promise;
+				expect(result.ok).toBe(true);
+				expect(received === true).toBe(hold);
+			} finally {
+				release.resolve();
+				await harness.stop();
+				await fsPromises.rm(cwd, { recursive: true, force: true });
+			}
+		}
+	});
+}
+
 test("ordinary asks expose a public pending page and a settling session-bound answer control", async () => {
 	const cwd = await fsPromises.mkdtemp(path.join(os.tmpdir(), "sdk-ordinary-ask-"));
 	const sessionId = "sdk-ordinary-ask";

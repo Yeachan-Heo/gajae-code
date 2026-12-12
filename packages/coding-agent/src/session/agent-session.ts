@@ -249,6 +249,7 @@ import {
 	type OwnerSubagentShutdownLease,
 	type SubagentLifecycle,
 } from "../async";
+import { AwaitedJobs } from "../async/awaited-jobs";
 import { asyncJobEndpointId as deriveAsyncJobEndpointId } from "../async/endpoint-id";
 import { formatAsyncResultForFollowUp } from "../async/result-formatting";
 import { reset as resetCapabilities } from "../capability";
@@ -1303,6 +1304,8 @@ type PreSubmitBuilder = {
 
 /** Options for AgentSession.prompt() */
 export interface PromptOptions {
+	/** Internal single-shot host policy: keep this invocation open across dependency waits. */
+	holdAwaitedJobs?: boolean;
 	/** Whether to expand file-based prompt templates (default: true) */
 	expandPromptTemplates?: boolean;
 	/** Image attachments */
@@ -1347,6 +1350,8 @@ export interface PromptOptions {
 export type QueuedRunStartFailure = { readonly disposition: "not-started"; readonly error: unknown };
 
 export interface SendUserMessageOptions {
+	/** Internal ACP invocation policy, not an attachment-wide capability. */
+	holdAwaitedJobs?: boolean;
 	deliverAs?: QueuedInputDelivery;
 	/** Preserve a busy SDK dispatch as queued work across an admission fence. */
 	queuedAtDispatch?: boolean;
@@ -1403,6 +1408,7 @@ type SkillPromptPrelude = {
 };
 type SkillInvocationOptions = Pick<
 	PromptOptions,
+	| "holdAwaitedJobs"
 	| "onPreflightAccepted"
 	| "onPreflightAcceptCommit"
 	| "onSkillPrepared"
@@ -1426,6 +1432,7 @@ interface SdkContinuationOwnership {
 }
 type InternalCustomMessageOptions = Pick<
 	PromptOptions,
+	| "holdAwaitedJobs"
 	| "streamingBehavior"
 	| "toolChoice"
 	| "followUpQueuePolicy"
@@ -4797,6 +4804,14 @@ export class AgentSession {
 	 * this undefined and **MUST NOT** dispose the global instance on teardown.
 	 */
 	readonly #ownedAsyncJobManager: AsyncJobManager | undefined;
+	readonly #awaitedJobs = new AwaitedJobs();
+	#activeHeldAwaitedTurn = false;
+	#deferHeldAwaitedResults = false;
+	#awaitedResultPending = false;
+	#awaitedResultGeneration = 0;
+	/** Idle yield injection is serialized by the session admission lock. */
+	#idleYieldAccepted = false;
+	#awaitedIngressSequence = 0;
 	readonly #disposeAsyncJobManager: boolean;
 	#ownedMcpManager: MCPManager | undefined;
 	#mcpManagerReplacement: Promise<void> = Promise.resolve();
@@ -7218,10 +7233,47 @@ export class AgentSession {
 		this.agent.setRawSseEventInterceptor(this.#onSseEvent);
 		this.#setGuardedAgentTools(this.agent.state.tools);
 		this.#bindWorkflowGateEmitter();
+		const streamingGroups = new WeakMap<
+			AgentMessage,
+			{ identity: number; generation: number; awaited: boolean; remaining: number }
+		>();
 		this.yieldQueue = new YieldQueue({
+			isHeld: () => this.#awaitedJobs.holding || this.#deferHeldAwaitedResults,
+			retainRejectedIdleBatch: () => this.#awaitedResultPending && !this.#idleYieldAccepted && !this.#isDisposed,
+			onPermanentIdleFailure: (messages, error) => this.#surfaceUnadmittedAwaitedOutcomes(messages, error),
+			onEntriesRetained: (kind, entries) => {
+				if (kind !== "async-result") return;
+				for (const entry of entries) {
+					const job = (entry as { job?: AsyncJob }).job;
+					if (job?.awaited) this.#ownedAsyncJobManager?.retainDeliveryClaim(job);
+				}
+			},
+			onEmptyFlush: () => {
+				this.#awaitedResultPending = false;
+			},
 			isStreaming: () =>
 				this.isStreaming || this.#sessionTransitionKind !== undefined || this.#handoffTransitionActive,
+			onStreamingGroups: messages => {
+				const batch = {
+					identity: this.sessionManager.getSessionIdentityGeneration(),
+					generation: this.#awaitedResultGeneration,
+					awaited: this.#awaitedResultPending,
+					remaining: messages.length,
+				};
+				for (const message of messages) streamingGroups.set(message, batch);
+			},
 			injectStreaming: message => {
+				const batch = streamingGroups.get(message)!;
+				const settleGroup = () => {
+					if (
+						--batch.remaining === 0 &&
+						batch.awaited &&
+						batch.generation === this.#awaitedResultGeneration &&
+						!this.yieldQueue.has("async-result")
+					) {
+						this.#awaitedResultPending = false;
+					}
+				};
 				// Mandated boundary comment (corrected turn semantics): turn-scope
 				// abort blocks only deliveries whose origin is a continuation of the
 				// aborted turn. Owned-completion deliveries from work deliberately
@@ -7230,7 +7282,9 @@ export class AgentSession {
 				// A denied owned-completion entry (owned scope, forged tuple, or
 				// missing scope) is DROPPED here — it must never call followUp/prompt.
 				const action = ownedCompletionResumeAction(message);
-				if (action === "drop") {
+				if (action === "drop" || batch.identity !== this.sessionManager.getSessionIdentityGeneration()) {
+					settleGroup();
+					this.yieldQueue.releaseBuiltMessage(message);
 					// A denied owned-completion entry is terminal: settle its
 					// registration before discarding it. An owned_unsettled abort
 					// (e.g. a job missing the settlement grace) leaves the tuple in
@@ -7255,20 +7309,41 @@ export class AgentSession {
 						: message.role === "user"
 							? this.#getUserMessageText(message)
 							: "";
-				void this.#queueFollowUpAfterReservation(message, displayText, {
+				const admission = this.#queueFollowUpAfterReservation(message, displayText, {
 					createDisplayEntry: false,
 					trackExternalFollowUp: false,
 					sdkRunToken: this.#activeSdkRunToken,
 					sdkRunTokenInherited: true,
-				}).catch(error => {
-					this.#settleDeliveredOwnedRegistrations([message]);
-					logger.warn("Owned streaming follow-up was rejected", { error: String(error) });
-				});
+				})
+					.then(() => {
+						this.yieldQueue.releaseBuiltMessage(message);
+						settleGroup();
+					})
+					.catch(error => {
+						if (
+							batch.awaited &&
+							!this.#isDisposed &&
+							this.sessionManager.getSessionIdentityGeneration() === batch.identity &&
+							this.yieldQueue.retainRejectedMessage(message)
+						) {
+							this.#awaitedResultPending = true;
+						} else {
+							settleGroup();
+							this.yieldQueue.releaseBuiltMessage(message);
+							this.#settleDeliveredOwnedRegistrations([message]);
+						}
+						logger.warn("Owned streaming follow-up was rejected", { error: String(error) });
+					});
+				// A held request must not publish its terminal before its result follow-up is admitted.
+				if (this.#activeHeldAwaitedTurn) return admission;
 			},
 			withIdleAdmission: (body, signal) =>
 				this.#withSessionAdmission("prompt", async () => body(), signal, undefined, { idleDelivery: true }),
 			onIdleEntriesDropped: (kind, entries) => this.#releaseDroppedYieldEntries(kind, entries),
 			injectIdle: async (messages, signal) => {
+				this.#idleYieldAccepted = false;
+				const awaitedBatch = this.#awaitedResultPending;
+				const awaitedGeneration = this.#awaitedResultGeneration;
 				// The token and its remote input are taken together, so the delivery's run restores both.
 				const sdkRunToken = this.#activeSdkRunToken;
 				const sdkRunRemote = this.#runInProgressRemote();
@@ -7284,7 +7359,10 @@ export class AgentSession {
 				// must not occupy the bounded registry (review thread P2).
 				if (dropped.length > 0) this.#settleDeliveredOwnedRegistrations(dropped);
 				const first = survivors[0];
-				if (!first) return;
+				if (!first) {
+					this.#awaitedResultPending = false;
+					return;
+				}
 				const settleIfDisposing = (): boolean => {
 					if (!this.#isDisposed && !this.#sessionAdmissionClosing && !this.#disposeAbortController.signal.aborted)
 						return false;
@@ -7297,8 +7375,8 @@ export class AgentSession {
 						await awaitPromptInvocationPreflight(this.agent.waitForIdle(), signal);
 						if (settleIfDisposing()) return;
 					}
-					// An idle delivery starts a turn without #promptWithMessage: the same ownership gate. A
-					// refused delivery is dropped (the yield queue logs the rejection), so say so.
+					// An idle delivery starts a turn without #promptWithMessage: the same ownership gate.
+					// Awaited batches retain their entries until acceptance; ordinary delivery keeps its policy.
 					const ownershipGate = this.#sessionOwnershipTurnGate();
 					if (ownershipGate) {
 						try {
@@ -7319,6 +7397,8 @@ export class AgentSession {
 						await this.agent.prompt(first, {
 							...this.#managedFallbackPromptOptions(),
 							onRunAccepted: (handle: AttemptRunHandle) => {
+								this.#idleYieldAccepted = true;
+								if (this.#awaitedResultGeneration === awaitedGeneration) this.#awaitedResultPending = false;
 								if (handle) this.#acceptSdkAttemptRun(handle, sdkRunToken, undefined, undefined, sdkRunRemote);
 							},
 						});
@@ -7326,11 +7406,14 @@ export class AgentSession {
 						await this.agent.prompt(survivors, {
 							...this.#managedFallbackPromptOptions(),
 							onRunAccepted: (handle: AttemptRunHandle) => {
+								this.#idleYieldAccepted = true;
+								if (this.#awaitedResultGeneration === awaitedGeneration) this.#awaitedResultPending = false;
 								if (handle) this.#acceptSdkAttemptRun(handle, sdkRunToken, undefined, undefined, sdkRunRemote);
 							},
 						});
 					}
 				} finally {
+					// Awaited pre-admission failures remain queue-owned and retain their exact origins for retry.
 					// The owned completions were delivered OR the prompt attempt
 					// failed (e.g. provider rejection): either way the yield
 					// queue already drained the entries, so this is their only
@@ -7338,7 +7421,8 @@ export class AgentSession {
 					// failure, otherwise repeated failed idle resumptions leak
 					// terminal tuples into the global registries until capacity
 					// is exhausted (review thread P2).
-					this.#settleDeliveredOwnedRegistrations(survivors);
+					if (this.#idleYieldAccepted || !awaitedBatch || this.#isDisposed)
+						this.#settleDeliveredOwnedRegistrations(survivors);
 				}
 			},
 			scheduleIdleFlush: (run, onSkip) => {
@@ -7355,7 +7439,15 @@ export class AgentSession {
 			},
 			getIdleFlushSignal: () => this.#postPromptTasksAbortController.signal,
 		});
-		this.agent.setOnBeforeYield(() => this.yieldQueue.flush("streaming"));
+		this.yieldQueue.register<{ id: string; identity: number; message: AgentMessage }>("awaited-ingress", {
+			isStale: entry => entry.identity !== this.sessionManager.getSessionIdentityGeneration(),
+			groupKey: entry => entry.id,
+			build: entries => entries[0]?.message ?? null,
+		});
+		this.agent.setOnBeforeYield(async () => {
+			await this.#deliverAwaitedJobs();
+			await this.yieldQueue.flush("streaming");
+		});
 		// Step-boundary delivery: eligible entries (ordinary async results, MCP
 		// notifications) reach the running turn at its next tool step instead of
 		// waiting for before-yield, which would force an extra iteration after the
@@ -7367,6 +7459,7 @@ export class AgentSession {
 			if (this.#sessionTransitionKind !== undefined || this.#handoffTransitionActive) return [];
 			if (this.#abortUnwind !== undefined || this.#isDisposed || this.#sessionAdmissionClosing) return [];
 			const messages = this.yieldQueue.drainStepBoundary();
+			if (messages.length > 0 && !this.yieldQueue.has()) this.#awaitedResultPending = false;
 			// This is the delivery boundary for these messages (the loop commits
 			// them synchronously), so settle their terminal owned registrations as
 			// onFollowUpConsumed does; unsettled tuples would fill the bounded
@@ -7386,7 +7479,9 @@ export class AgentSession {
 		// requestPause, RLM research). Capture and OR it rather than replace it.
 		const configuredShouldPause = this.agent.shouldPause;
 		this.agent.setShouldPause(() => {
-			if (configuredShouldPause?.() === true) return true;
+			const configuredPause = configuredShouldPause?.();
+			if (configuredPause) return configuredPause;
+			if (this.#awaitedJobs.consumeLaunchPause()) return "awaited_jobs";
 			if (!this.#foldStopRequested) return false;
 			this.#foldStopRequested = false;
 			// The folded turn has now actually stopped: steering admission must be
@@ -7395,6 +7490,7 @@ export class AgentSession {
 			this.agent.setSteeringAdmissionFence(undefined);
 			return true;
 		});
+		this.agent.setHoldAwaitedJobs(signal => this.#holdAwaitedJobs(signal));
 		this.agent.setMaintainContext((context, lifecycle) =>
 			this.#trackMidRunMaintenance(
 				this.awaitPendingContextTransformations().then(() => this.#runMidRunMaintenance(context, lifecycle)),
@@ -7571,6 +7667,7 @@ export class AgentSession {
 		this.agent.onQueuedRunStartDecision = decision => this.#handleQueuedRunStartDecision(decision);
 		this.agent.onMessageQueued = message => this.#queuedMessageOwner.getStore()?.add(message);
 		this.agent.onFollowUpConsumed = (messages, promotion = { startsOwnRun: false }) => {
+			this.#parkAwaitedAutomaticMessages(messages);
 			// A follow-up whose owned-completion origin is DENIED — an owned
 			// scope landed after the result was queued, or the tuple is
 			// forged/vanished-disabled — must NOT resume the agent: remove it
@@ -7663,6 +7760,7 @@ export class AgentSession {
 		// submitter to the in-flight run instead of parking the correlation for
 		// an unrelated later agent_start (#4668).
 		this.agent.onSteeringConsumed = (messages, promotion = { startsOwnRun: false }) => {
+			this.#parkAwaitedAutomaticMessages(messages);
 			const consumedSdkRunToken = this.#inRunSdkToken(messages);
 			if (
 				consumedSdkRunToken !== undefined &&
@@ -7729,6 +7827,31 @@ export class AgentSession {
 		// Always subscribe to agent events for internal handling
 		// (session persistence, hooks, auto-compaction, retry logic)
 		this.#unsubscribeAgent = this.agent.subscribeCanonicalEvents(this.#trackAgentEvent);
+		if (this.#ownedAsyncJobManager) {
+			const unbind = this.#ownedAsyncJobManager.bindAwaitedJobs(
+				this.#agentId,
+				this.#awaitedJobs,
+				() =>
+					this.#disposeAsyncJobManager &&
+					this.yieldQueue.hasDispatcher("async-result") &&
+					(!this.#clientBridge?.deferAgentInitiatedTurns || this.#activeHeldAwaitedTurn) &&
+					!this.#isDisposed,
+			);
+			const unsubscribe = this.#ownedAsyncJobManager.onChange(() => {
+				if (this.isStreaming || !this.#awaitedJobs.ready) return;
+				void this.#deliverAwaitedJobs().catch(error => {
+					logger.warn("Awaited job outcomes retained after delivery failure", { error: String(error) });
+				});
+			});
+			this.#disposeAbortController.signal.addEventListener(
+				"abort",
+				() => {
+					unsubscribe();
+					unbind();
+				},
+				{ once: true },
+			);
+		}
 
 		// Re-evaluate append-only context mode when the setting changes at runtime.
 		this.#unsubscribeAppendOnly = onAppendOnlyModeChanged(_value => this.#syncAppendOnlyContext(this.model));
@@ -8533,6 +8656,185 @@ export class AgentSession {
 	getAsyncJobManager(): AsyncJobManager | undefined {
 		return this.#ownedAsyncJobManager;
 	}
+
+	/** One admission policy shared by reminder owners, timers and result delivery. */
+	get isAwaitingJobs(): boolean {
+		return this.#awaitedJobs.holding || this.#awaitedResultPending;
+	}
+
+	async #holdAwaitedJobs(signal: AbortSignal): Promise<AgentMessage[] | undefined> {
+		if (!this.#activeHeldAwaitedTurn) return undefined;
+		const changed = Promise.withResolvers<void>();
+		const aborted = Promise.withResolvers<void>();
+		const wake = () => {
+			if (signal.aborted) aborted.resolve();
+			if (signal.aborted || this.#awaitedJobs.ready || !this.#awaitedJobs.holding) changed.resolve();
+		};
+		const unsubscribe = this.#ownedAsyncJobManager?.onChange(wake);
+		signal.addEventListener("abort", wake, { once: true });
+		this.emitNotice("info", "Waiting for awaited jobs.", "awaited-jobs-wait");
+		try {
+			wake();
+			await changed.promise;
+			if (!signal.aborted) await Promise.race([this.#deliverAwaitedJobs(), aborted.promise]);
+			if (signal.aborted) {
+				this.#deferHeldAwaitedResults = true;
+				return [];
+			}
+			const messages = this.yieldQueue.drainStepBoundary();
+			if (!this.yieldQueue.has()) this.#awaitedResultPending = false;
+			this.#settleDeliveredOwnedRegistrations(messages);
+			return messages;
+		} finally {
+			unsubscribe?.();
+			signal.removeEventListener("abort", wake);
+			this.emitNotice("info", "Awaited job wait released.", "awaited-jobs-resume");
+		}
+	}
+
+	#isAwaitedUserBypass(message: AgentMessage): boolean {
+		if (message.role === "custom" && message.customType === "goal-continuation") return false;
+		return (
+			message.role === "user" ||
+			this.#deepInterviewGenuineUserMessageEpochs.has(message) ||
+			(message.role === "custom" && message.attribution === "user")
+		);
+	}
+
+	#retirePredecessorAwaitedWork(): void {
+		// A held queue never reaches its stale checks. Retire both the dependency
+		// and its parked ingress at adoption, even for sessions without an agent id.
+		this.#awaitedJobs.clear();
+		this.#awaitedResultGeneration++;
+		this.#awaitedResultPending = false;
+		this.#deferHeldAwaitedResults = false;
+		this.yieldQueue.clearKind("awaited-ingress");
+	}
+
+	#enqueueAwaitedIngress(message: AgentMessage): void {
+		this.yieldQueue.enqueue("awaited-ingress", {
+			id: String(++this.#awaitedIngressSequence),
+			identity: this.sessionManager.getSessionIdentityGeneration(),
+			message,
+		});
+	}
+
+	#parkAwaitedAutonomousPrompt(message: AgentMessage): boolean {
+		if (!this.isAwaitingJobs || this.#isDisposed || this.#isAwaitedUserBypass(message)) return false;
+		// A timer's precomputed goal reminder is obsolete after the dependency result arrives.
+		if (message.role !== "custom" || message.customType !== "goal-continuation") {
+			this.#enqueueAwaitedIngress(message);
+		}
+		return true;
+	}
+
+	#parkAwaitedAutomaticMessages(messages: AgentMessage[]): void {
+		if (!this.#awaitedJobs.holding) return;
+		for (let index = 0; index < messages.length; ) {
+			const message = messages[index];
+			if (this.#isAwaitedUserBypass(message)) {
+				this.#awaitedJobs.consumeLaunchPause();
+				index++;
+				continue;
+			}
+			this.#enqueueAwaitedIngress(message);
+			messages.splice(index, 1);
+		}
+	}
+
+	async #deliverAwaitedJobs(): Promise<void> {
+		const delivered = await this.#awaitedJobs.deliver(async (jobs, isCurrent) => {
+			const endpointId = this.#ownedAsyncJobManager && AsyncJobManager.endpointIdOf(this.#ownedAsyncJobManager);
+			const fallbackBytes = Math.floor((64 * 1024) / jobs.length);
+			const entries = await Promise.all(
+				jobs.map(async job => {
+					const registration = lookupOwnedRegistration(job.id, job.generation, endpointId);
+					const outcome = `Job ${job.id}: ${job.status}\n${job.errorText ?? job.resultText ?? "(no output)"}`;
+					let result: string;
+					try {
+						result = await formatAsyncResultForFollowUp(this.sessionManager, outcome);
+					} catch (error) {
+						const reason = truncateHeadBytes(operatorErrorMessage(error), 1024).text;
+						const bounded = truncateHeadBytes(outcome, fallbackBytes);
+						result = `${bounded.text}${bounded.bytes < Buffer.byteLength(outcome) ? "\n[Outcome truncated because artifact formatting failed.]" : ""}\nOutcome formatting failed for ${job.id}: ${reason}`;
+						if (isCurrent() && !this.#isDisposed)
+							this.emitNotice(
+								"warning",
+								`Awaited job ${job.id}: outcome formatting failed (${reason}); delivering the bounded original outcome.`,
+								"awaited-jobs",
+							);
+					}
+					return {
+						jobId: job.id,
+						generation: job.generation,
+						job,
+						result,
+						...(registration
+							? {
+									ownedCompletion: {
+										lineageIdHash: registration.lineageIdHash,
+										promptAttemptEpoch: registration.promptAttemptEpoch,
+										registration,
+									},
+								}
+							: {}),
+					};
+				}),
+			);
+			if (!isCurrent() || this.#isDisposed) return;
+			this.#awaitedResultGeneration++;
+			this.#awaitedResultPending = true;
+			for (const entry of entries) {
+				this.#ownedAsyncJobManager?.retainDeliveryClaim(entry.job);
+				this.yieldQueue.enqueue("async-result", entry);
+			}
+		});
+		if (delivered) this.yieldQueue.rearmIdle();
+		if (delivered && this.#awaitedJobs.ready) await this.#deliverAwaitedJobs();
+	}
+
+	async #surfaceUnadmittedAwaitedOutcomes(messages: readonly AgentMessage[], error: unknown): Promise<void> {
+		const settledGeneration = this.#awaitedResultGeneration;
+		const ids: string[] = [];
+		let persistenceFailure: string | undefined;
+		for (const message of messages) {
+			this.agent.appendMessage(message);
+			if (message.role !== "custom") continue;
+			const jobs = (message.details as { jobs?: unknown } | undefined)?.jobs;
+			if (Array.isArray(jobs)) {
+				for (const job of jobs as unknown[]) {
+					if (ids.length >= 100) break;
+					const id =
+						typeof job === "string"
+							? job
+							: job && typeof job === "object" && "jobId" in job && typeof job.jobId === "string"
+								? job.jobId
+								: undefined;
+					if (id) ids.push(truncateHeadBytes(id, 128).text);
+				}
+			}
+			try {
+				await this.#appendCustomMessageEntry(
+					message.customType,
+					message.content,
+					message.display,
+					message.details,
+					message.attribution ?? "agent",
+					getSessionMessageObservationId(message),
+				);
+			} catch (writeError) {
+				persistenceFailure = truncateHeadBytes(operatorErrorMessage(writeError), 1024).text;
+			}
+		}
+		if (this.#awaitedResultGeneration === settledGeneration) this.#awaitedResultPending = false;
+		this.#settleDeliveredOwnedRegistrations(messages);
+		const reason = truncateHeadBytes(operatorErrorMessage(error), 1024).text;
+		this.emitNotice(
+			"warning",
+			`Awaited jobs ${ids.join(", ") || "(background batch)"}: automatic result admission failed twice (${reason}). Outcomes are retained in session context; no further automatic admission retry will run.${persistenceFailure ? ` Transcript persistence also failed: ${persistenceFailure}` : ""}`,
+			"awaited-jobs",
+		);
+	}
 	get isDisposed(): boolean {
 		return this.#isDisposed;
 	}
@@ -8644,6 +8946,8 @@ export class AgentSession {
 	 * No-op when no manager is installed or this session has no agent id.
 	 */
 	#cancelOwnAsyncJobs(): void {
+		this.#awaitedJobs.clear();
+		this.#awaitedResultPending = false;
 		if (!this.#agentId) return;
 		// The session's OWNED manager first: with concurrent top-level sessions
 		// the process-global instance may belong to a different session, and a
@@ -9560,6 +9864,7 @@ export class AgentSession {
 		if (event.type === "message_start") {
 			const epoch = this.#deepInterviewGenuineUserMessageEpochs.get(event.message);
 			if (epoch !== undefined) {
+				this.#todoReminderCount = 0;
 				this.#deepInterviewContinuationBudget = { epoch, committed: 0, reserved: 0 };
 				this.#deepInterviewTurnOwnerEpoch = epoch;
 			}
@@ -10127,6 +10432,13 @@ export class AgentSession {
 
 		// Check auto-retry and auto-compaction after agent completes
 		if (event.type === "agent_end") {
+			if (this.#activeHeldAwaitedTurn && this.isAwaitingJobs) this.#deferHeldAwaitedResults = true;
+			this.#activeHeldAwaitedTurn = false;
+			if (this.#awaitedJobs.ready) {
+				this.#schedulePostPromptTask(() => this.#deliverAwaitedJobs(), {
+					excludeFromPostPromptRecovery: true,
+				});
+			}
 			// Cooperative mid-run maintenance interruption (issue #2035). The loop
 			// ended the run losslessly after #runMidRunMaintenance did prune/
 			// compact/promote; this handler is the SINGLE continuation owner. Resume
@@ -10851,6 +11163,10 @@ export class AgentSession {
 							"prompt",
 							async () => {
 								const canContinue = (): boolean => {
+									if (this.isAwaitingJobs && !options?.continueQueuedOnly) {
+										skip("queue_drained");
+										return false;
+									}
 									if (scheduledSignal.aborted || this.#isDisposed) {
 										skip("aborted_signal");
 										return false;
@@ -11217,6 +11533,7 @@ export class AgentSession {
 			signal: AbortSignal,
 			hasPendingNextTurnMessages = false,
 		): Promise<boolean> => {
+			if (this.isAwaitingJobs) return false;
 			const snapshot = await this.#compactionStateSnapshot();
 			if (signal.aborted) {
 				this.#logCompactionContinuationSkipped("auto_continue_prompt", "aborted_signal");
@@ -18465,6 +18782,7 @@ export class AgentSession {
 					!busySubmission && !hasPendingUserDirective ? this.#createEagerTodoPrelude(text) : undefined;
 				const workflowIntentDiff = buildWorkflowIntentDiff(text) ?? undefined;
 				const skillOptions: SkillInvocationOptions = {
+					holdAwaitedJobs: options?.holdAwaitedJobs,
 					...(options?.onPreflightAccepted ? { onPreflightAccepted: options.onPreflightAccepted } : {}),
 					...(options?.onPreflightAcceptCommit
 						? { onPreflightAcceptCommit: options.onPreflightAcceptCommit }
@@ -18818,6 +19136,7 @@ export class AgentSession {
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
 		options?: Pick<
 			PromptOptions,
+			| "holdAwaitedJobs"
 			| "streamingBehavior"
 			| "toolChoice"
 			| "followUpQueuePolicy"
@@ -18978,6 +19297,7 @@ export class AgentSession {
 		expandedText: string,
 		options?: Pick<
 			PromptOptions,
+			| "holdAwaitedJobs"
 			| "toolChoice"
 			| "images"
 			| "skipCompactionCheck"
@@ -19004,6 +19324,7 @@ export class AgentSession {
 		// Every turn ends up here, including the auto-continue prompt, hidden next-turn
 		// deliveries, sendCustomMessage with triggerTurn and cancelAndSubmit. Refuse a
 		// stuck transcript before the system prompt build, recall and before_agent_start.
+		if (this.#parkAwaitedAutonomousPrompt(message)) return;
 		this.#assertTranscriptAcceptsTurn();
 		this.#assertNoHandoffTransition();
 		if (options?.preflightSignal?.aborted) throw promptPreflightCancelledError();
@@ -19092,8 +19413,13 @@ export class AgentSession {
 			// Retry anything whose previous post-turn persistence failed before the new prompt.
 			await this.#flushPendingPromptMessages();
 
-			// Reset todo reminder count on new user prompt
-			this.#todoReminderCount = 0;
+			// Background notifications are not new user intent and cannot buy more reminders.
+			if (
+				message.role === "user" ||
+				(message.role === "custom" && message.attribution === "user" && message.customType !== "goal-continuation")
+			) {
+				this.#todoReminderCount = 0;
+			}
 
 			// Validate model
 			if (!this.model) {
@@ -19370,6 +19696,10 @@ export class AgentSession {
 					this.#resetInjectedContextSignatures();
 					return null;
 				}
+				if (this.#parkAwaitedAutonomousPrompt(message)) {
+					this.#resetInjectedContextSignatures();
+					return null;
+				}
 				attemptMessages = messages;
 				return messages;
 			};
@@ -19395,6 +19725,8 @@ export class AgentSession {
 				...this.#managedFallbackPromptOptions(),
 				...(options?.sdkRunToken ? { sdkRunToken: options.sdkRunToken } : {}),
 				onRunAccepted: (handle: AttemptRunHandle) => {
+					this.#deferHeldAwaitedResults = false;
+					this.#activeHeldAwaitedTurn = options?.holdAwaitedJobs === true;
 					// Remote input comes only from an explicit `sdkRunRemote`: SDK ingress sets it, a
 					// continuation passes its ownership's, a re-submitted queued message its own. A
 					// token passed without it fails safe as local input.
@@ -20614,6 +20946,10 @@ export class AgentSession {
 			const epoch = preclaimedUserIntentEpoch ?? this.#claimDeepInterviewUserIntent();
 			this.#deepInterviewGenuineUserMessageEpochs.set(appMessage, epoch);
 		}
+		if (this.isAwaitingJobs && appMessage.attribution !== "user" && options?.triggerTurn) {
+			this.#enqueueAwaitedIngress(appMessage);
+			return;
+		}
 		// An explicit steer request routes the same way at every session phase: the
 		// Agent admits it only into a live run, and anything else becomes a
 		// sequential follow-up the next turn delivers. Routing this on the session's
@@ -21195,6 +21531,7 @@ export class AgentSession {
 			};
 			await this.prompt(text, {
 				expandPromptTemplates: false,
+				holdAwaitedJobs: options?.holdAwaitedJobs,
 				images,
 				sdkRunToken: internalOptions?.sdkRunToken,
 				// This token was read from the caller's run capability: a remote client's message.
@@ -21579,6 +21916,7 @@ export class AgentSession {
 	}
 
 	setTodoPhases(phases: TodoPhase[]): void {
+		if (!util.isDeepStrictEqual(this.#todoPhases, phases)) this.#todoReminderCount = 0;
 		this.#todoPhases = this.#cloneTodoPhases(phases);
 	}
 
@@ -27626,6 +27964,8 @@ export class AgentSession {
 				// manager under it (review thread P1).
 				this.#rekeyJobManagerForSessionIdentity(rollbackSessionState.sessionId, rollbackSessionState.sessionFile);
 				committed = true;
+				// Invalidate predecessor formatting only once rollback is no longer possible.
+				this.#retirePredecessorAwaitedWork();
 				await this.#runToolSessionTransitionCleanups();
 				this.#terminalizeQueuedSdkWorkForSessionTransition([
 					...rollbackAgentSteeringQueue,
@@ -28384,6 +28724,7 @@ export class AgentSession {
 	}
 
 	#enforceRewindBeforeYield(): boolean {
+		if (this.isAwaitingJobs) return false;
 		if (!this.#checkpointState || this.#pendingRewindReport) {
 			return false;
 		}
@@ -28536,6 +28877,7 @@ export class AgentSession {
 	}
 
 	async #checkGoalCompletion(assistantMessage: AssistantMessage): Promise<boolean> {
+		if (this.isAwaitingJobs) return false;
 		const state = this.getGoalModeState();
 		if (!state?.enabled || state.goal.status !== "active") {
 			this.#lastGoalReminderAssistantTimestamp = undefined;
@@ -28591,6 +28933,7 @@ export class AgentSession {
 		agentEndGeneration: number | undefined,
 		ownerEpoch: number | undefined,
 	): Promise<"not_applicable" | "continued" | "superseded" | "already_handled"> {
+		if (this.isAwaitingJobs) return "already_handled";
 		const identity = this.#deepInterviewAssistantIdentity(assistantMessage);
 		if (this.#handledDeepInterviewAssistantIds.has(identity)) return "already_handled";
 
@@ -28665,6 +29008,7 @@ export class AgentSession {
 	 * Check if agent stopped with incomplete todos and prompt to continue.
 	 */
 	async #checkTodoCompletion(): Promise<void> {
+		if (this.isAwaitingJobs) return;
 		// Skip todo reminders when the most recent turn was driven by an explicit user force —
 		// the user wanted exactly that tool, not a follow-up nag about incomplete todos.
 		const lastServedLabel = this.#toolChoiceQueue.consumeLastServedLabel();
@@ -35431,6 +35775,7 @@ export class AgentSession {
 					throw new Error("Exact MCP control retirement changed before session adoption");
 				this.#commitPreparedSessionWithExactMcpBoundary(prepared);
 				this.#commitSessionTransition();
+				this.#retirePredecessorAwaitedWork();
 				await exactRetirement?.commit();
 			} catch (error) {
 				await exactRetirement?.abort();

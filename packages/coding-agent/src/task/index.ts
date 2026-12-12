@@ -1409,6 +1409,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					{
 						id: `${descriptor.task.id}-resume-${Snowflake.next()}`,
 						ownerId: session.getAgentId?.() ?? undefined,
+						await: descriptor.task.await,
 						metadata: {
 							subagent: {
 								id: descriptor.task.id,
@@ -1511,6 +1512,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			const singleParams: TaskParams = { ...params, tasks: [taskItem] };
 			const label = uniqueId;
 			try {
+				if (taskItem.await) manager.assertAwaitedJobsSupported(session.getAgentId?.() ?? undefined);
 				const managedPersistence = asyncParentArtifactManager?.getManagedStore()
 					? createManagedTaskPersistence(asyncParentArtifactManager, uniqueId)
 					: undefined;
@@ -1658,6 +1660,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					{
 						id: label,
 						ownerId: session.getAgentId?.() ?? undefined,
+						await: taskItem.await,
 						metadata: {
 							subagent: {
 								id: uniqueId,

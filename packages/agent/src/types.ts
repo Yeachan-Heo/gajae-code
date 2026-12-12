@@ -428,7 +428,9 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * Returning true ends the current loop with `agent_end.stopReason === "paused"`
 	 * without aborting any in-flight model or tool work.
 	 */
-	shouldPause?: () => boolean;
+	shouldPause?: () => boolean | "awaited_jobs";
+	/** Optional host-owned wait. Returned messages resume this run; undefined keeps the ordinary pause. */
+	holdAwaitedJobs?: (signal: AbortSignal) => Promise<AgentMessage[] | undefined>;
 	/**
 	 * Hook fired right before the loop would exit.
 	 *
@@ -881,6 +883,8 @@ export type AgentEvent =
 			messages: AgentMessage[];
 			/** Indicates whether the loop ended normally, suspended, cancelled, or entered maintenance. */
 			stopReason?: "completed" | "paused" | "cancelled" | "maintenance";
+			/** Runtime dependency suspension, distinct from a manually paused child. */
+			pauseReason?: "awaited_jobs";
 			/** Present iff `stopReason === "maintenance"`; the maintenance outcome. */
 			maintenanceOutcome?: MidRunMaintenanceOutcome;
 			/**

@@ -17,8 +17,14 @@ import { subagentRunOutcomeFromSingleResult } from "../../src/task";
 import { runSubprocess } from "../../src/task/executor";
 import { buildTaskReceipt } from "../../src/task/receipt";
 import type { AgentDefinition, AgentProgress } from "../../src/task/types";
-import { createLocalErrorSummary, createSetupFailureSummary, type SingleResult } from "../../src/task/types";
+import {
+	createLocalErrorSummary,
+	createSetupFailureSummary,
+	type SingleResult,
+	taskSchema,
+} from "../../src/task/types";
 import type { ToolSession } from "../../src/tools";
+import { BashTool } from "../../src/tools/bash";
 import { capCodePointsAndBytes, SubagentTool } from "../../src/tools/implementations";
 import type { SubagentToolDetails } from "../../src/tools/subagent";
 import { subagentBodyCacheTestHooks, subagentToolRenderer } from "../../src/tools/subagent-render";
@@ -43,6 +49,51 @@ function createManager(): AsyncJobManager {
 	AsyncJobManager.setInstance(manager);
 	return manager;
 }
+
+describe("await creation schemas", () => {
+	it("recommends awaited bash only when its async schema is enabled", () => {
+		const session = createSession();
+		const disabled = new BashTool(session);
+		expect(disabled.description).toContain("Async bash is disabled");
+		expect(disabled.description).not.toContain("async:true, await:true");
+		session.settings.set("async.enabled", true);
+		const enabled = new BashTool(session);
+		expect(enabled.description).toContain("async:true, await:true");
+		expect(enabled.description).not.toContain("Async bash is disabled");
+	});
+
+	it("keeps awaited and independent tasks distinct within the same batch", () => {
+		const batch = taskSchema.parse({
+			agent: "executor",
+			tasks: [
+				{ id: "dependent", description: "dependency", assignment: "work", await: true },
+				{ id: "independent", description: "independent", assignment: "work", await: false },
+				{ id: "default", description: "default", assignment: "work" },
+			],
+		});
+		expect(batch.tasks.map(task => task.await)).toEqual([true, false, undefined]);
+	});
+
+	it("requires async bash and rejects hosts that cannot wake before registering work", async () => {
+		const session = createSession();
+		session.settings.set("async.enabled", true);
+		const manager = new AsyncJobManager({ onJobComplete: async () => {} });
+		session.getAsyncJobManager = () => manager;
+		const tool = new BashTool(session);
+		expect(tool.parameters.safeParse({ command: "true", await: true }).success).toBe(false);
+		expect(tool.parameters.safeParse({ command: "true", async: false, await: true }).success).toBe(false);
+		expect(tool.parameters.parse({ command: "true", async: true, await: true })).toMatchObject({ await: true });
+		// No result-continuation owner, rather than ACP's now-supported held-turn capability.
+		try {
+			await expect(tool.execute("unsupported-await", { command: "true", async: true, await: true })).rejects.toThrow(
+				"cannot wake",
+			);
+			expect(manager.getAllJobs()).toHaveLength(0);
+		} finally {
+			await manager.dispose();
+		}
+	});
+});
 
 function getText(result: { content: Array<{ type: string; text?: string }> }): string {
 	return result.content.find(part => part.type === "text")?.text ?? "";

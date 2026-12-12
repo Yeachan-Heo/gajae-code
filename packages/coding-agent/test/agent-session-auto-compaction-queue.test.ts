@@ -5,6 +5,7 @@ import { Agent } from "@gajae-code/agent-core";
 import type { AssistantMessage, ToolResultMessage } from "@gajae-code/ai";
 import { getBundledModel } from "@gajae-code/ai/models";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
+import { AsyncJobManager } from "@gajae-code/coding-agent/async/job-manager";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { loadExtensions } from "@gajae-code/coding-agent/extensibility/extensions/loader";
@@ -14,6 +15,7 @@ import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { convertToLlm } from "@gajae-code/coding-agent/session/messages";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { getProjectAgentDir, TempDir, withTimeout } from "@gajae-code/utils";
+import { createAssistantMessage } from "./helpers/agent-session-setup";
 
 const runtimeSignalStoreKey = "__gjcRuntimeSignals";
 const autoPostAppendGateStoreKey = "__gjcAutoPostAppendGate";
@@ -165,6 +167,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 		});
 
 		session = new AgentSession({
+			ownedAsyncJobManager: new AsyncJobManager({ onJobComplete: () => {} }),
 			agent,
 			sessionManager,
 			settings: Settings.isolated({
@@ -187,6 +190,49 @@ describe("AgentSession auto-compaction queue resume", () => {
 		getRuntimeSignals().length = 0;
 		(globalThis as RuntimeSignalGlobal)[autoPostAppendGateStoreKey] = undefined;
 		vi.restoreAllMocks();
+	});
+
+	it("compaction recovery does not call the provider while awaited dependencies remain", async () => {
+		vi.useRealTimers();
+		session.settings.set("compaction.autoContinue", true);
+		session.setTodoPhases([{ name: "dependent", tasks: [{ content: "use outcome", status: "pending" }] }]);
+		const done = Promise.withResolvers<string>();
+		const manager = session.getAsyncJobManager()!;
+		session.yieldQueue.register<{ generation: string }>("async-result", {
+			build: entries => {
+				for (const entry of entries) manager.releaseDeliveryClaim(entry.generation);
+				return null;
+			},
+		});
+		const id = manager.register(
+			"bash",
+			"dependency",
+			({ signal }) => {
+				signal.addEventListener("abort", () => done.resolve("cancelled"), { once: true });
+				return done.promise;
+			},
+			{ await: true },
+		);
+		const compacted = Promise.withResolvers<void>();
+		session.subscribe(event => {
+			if (event.type === "auto_compaction_end") compacted.resolve();
+		});
+		const message = createAssistantMessage("launch complete");
+		message.usage.input = 190_000;
+		message.usage.totalTokens = 190_000;
+		session.agent.emitExternalEvent({ type: "message_end", message });
+		session.agent.emitExternalEvent({ type: "agent_end", messages: [message] });
+		await compacted.promise;
+		await session.waitForIdle();
+		vi.useFakeTimers();
+		vi.advanceTimersByTime(60_000);
+		for (let i = 0; i < 30; i++) await Promise.resolve();
+		expect(streamCallCount).toBe(0);
+		expect(getRuntimeSignals()).not.toContain("todo:1/3");
+		expect(manager.getJob(id)?.status).toBe("running");
+		vi.useRealTimers();
+		manager.cancel(id);
+		await manager.getJob(id)!.promise;
 	});
 
 	it("resumes after threshold compaction when only agent-level queued messages exist", async () => {

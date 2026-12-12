@@ -1,4 +1,5 @@
 import { describe, expect, test, vi } from "bun:test";
+import { AwaitedJobs } from "@gajae-code/coding-agent/async/awaited-jobs";
 import { AsyncJobManager } from "@gajae-code/coding-agent/async/job-manager";
 import {
 	lookupOwnedRegistration,
@@ -8,9 +9,304 @@ import {
 import { logger } from "@gajae-code/utils";
 import { waitForCondition } from "../../../utils/test/helpers/wait-for";
 import { JobsObserver } from "../../src/modes/jobs-observer";
+import { awaitedJobSession } from "../helpers/awaited-job-session";
 
 const waitFor = (predicate: () => boolean, timeoutMs = 5_000): Promise<void> =>
 	waitForCondition(predicate, timeoutMs, { intervalMs: 10 });
+
+describe("awaited job delivery ownership", () => {
+	test("a later refused origin group retries without replaying the admitted group", async () => {
+		const h = await awaitedJobSession();
+		const queue = h.session.yieldQueue;
+		queue.register<{ generation: string; result: string }>("async-result", {
+			groupKey: entry => entry.generation,
+			build: entries => {
+				for (const entry of entries) h.manager.releaseDeliveryClaim(entry.generation);
+				return {
+					role: "custom",
+					customType: "async-result",
+					content: entries.map(entry => entry.result).join("\n"),
+					display: false,
+					timestamp: Date.now(),
+				};
+			},
+		});
+		const run = h.session.prompt("launch", { holdAwaitedJobs: true });
+		try {
+			await Promise.race([h.waiting, run]);
+			const second = h.manager.register("bash", "second", async () => "LATER-OUTCOME", { await: true });
+			await h.manager.getJob(second)!.promise;
+			// Resume the provider at the step boundary, leaving both origin groups for streaming admission.
+			queue.register("checkpoint", {
+				deliverAtStepBoundary: () => true,
+				build: () => ({
+					role: "custom",
+					customType: "checkpoint",
+					content: "resume",
+					display: false,
+					timestamp: Date.now(),
+				}),
+			});
+			queue.enqueue("checkpoint", {});
+			h.complete();
+			await Promise.race([h.continued, run]);
+			const admit = h.session.agent.followUp.bind(h.session.agent);
+			let attempts = 0;
+			const followUp = vi.spyOn(h.session.agent, "followUp").mockImplementation((message, options) => {
+				if (++attempts === 2) throw new Error("transient admission refusal");
+				return admit(message, options);
+			});
+			try {
+				await queue.flush("streaming");
+				expect(followUp).toHaveBeenCalledTimes(2);
+				expect(queue.has("async-result")).toBe(true);
+				expect(h.session.isAwaitingJobs).toBe(true);
+			} finally {
+				followUp.mockRestore();
+			}
+			await queue.flush("streaming");
+			expect(h.session.isAwaitingJobs).toBe(false);
+			const admitted = JSON.stringify(h.session.agent.snapshotFollowUp());
+			expect(admitted.match(/EXACT-ONCE-OUTCOME/g)).toHaveLength(1);
+			expect(admitted.match(/LATER-OUTCOME/g)).toHaveLength(1);
+			h.finish();
+			await run;
+		} finally {
+			await h.dispose();
+			await run.catch(() => {});
+		}
+	});
+
+	test("failed capacity admission creates no phantom dependency and paused generations follow resume", async () => {
+		const manager = new AsyncJobManager({ onJobComplete: () => {}, maxRunningJobs: 1 });
+		const barrier = new AwaitedJobs();
+		const unbind = manager.bindAwaitedJobs("owner", barrier, () => true);
+		const done = Promise.withResolvers<string>();
+		const metadata = { subagent: { id: "child", agent: "executor", agentSource: "bundled" as const } };
+		try {
+			const initial = manager.register("task", "paused", async () => ({ kind: "paused" }), {
+				ownerId: "owner",
+				await: true,
+				metadata,
+			});
+			expect(() =>
+				manager.register("bash", "rejected", async () => "unexpected", { ownerId: "owner", await: true }),
+			).toThrow("limit");
+			await manager.getJob(initial)!.promise;
+			expect(barrier.ready).toBe(false);
+			const resumed = manager.register("task", "resumed", () => done.promise, {
+				ownerId: "owner",
+				await: true,
+				metadata,
+			});
+			done.resolve("resumed outcome");
+			await manager.getJob(resumed)!.promise;
+			const identities: string[] = [];
+			await barrier.deliver(async jobs => {
+				identities.push(...jobs.map(job => job.generation));
+			});
+			expect(identities).toEqual([manager.getJob(resumed)!.generation]);
+			expect(barrier.holding).toBe(false);
+		} finally {
+			done.resolve("cleanup");
+			unbind();
+			await manager.dispose();
+		}
+	});
+
+	test("held resume observes both outcomes when idle formatting predates the second launch", async () => {
+		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const barrier = new AwaitedJobs();
+		const unbind = manager.bindAwaitedJobs("owner", barrier, () => true);
+		const gate = Promise.withResolvers<void>();
+		const dispatched: string[] = [];
+		try {
+			const first = manager.register("bash", "previous", async () => "FIRST", { ownerId: "owner", await: true });
+			await manager.getJob(first)!.promise;
+			const idle = barrier.deliver(async jobs => {
+				await gate.promise;
+				dispatched.push(...jobs.map(job => `${job.id}:${job.resultText}`));
+			});
+			const second = manager.register("bash", "held", async () => "SECOND", { ownerId: "owner", await: true });
+			await manager.getJob(second)!.promise;
+			const resume = async () => {
+				await barrier.deliver(async jobs => {
+					dispatched.push(...jobs.map(job => `${job.id}:${job.resultText}`));
+				});
+				return dispatched.splice(0);
+			};
+			const held = resume();
+			gate.resolve();
+			expect(await held).toEqual([`${first}:FIRST`, `${second}:SECOND`]);
+			await idle;
+			expect(barrier.holding).toBe(false);
+		} finally {
+			gate.resolve();
+			unbind();
+			await manager.dispose();
+		}
+	});
+
+	test("identity replacement fences an in-flight acceptance without blocking the successor", async () => {
+		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const barrier = new AwaitedJobs();
+		const unbind = manager.bindAwaitedJobs("owner", barrier, () => true);
+		const gate = Promise.withResolvers<void>();
+		try {
+			const first = manager.register("bash", "old", async () => "old", { ownerId: "owner", await: true });
+			await manager.getJob(first)!.promise;
+			const accepted: string[] = [];
+			const stale = barrier.deliver(async (jobs, isCurrent) => {
+				await gate.promise;
+				if (isCurrent()) accepted.push(...jobs.map(job => job.id));
+			});
+			barrier.clear();
+			const second = manager.register("bash", "new", async () => "new", { ownerId: "owner", await: true });
+			await manager.getJob(second)!.promise;
+			await barrier.deliver(async jobs => {
+				accepted.push(...jobs.map(job => job.id));
+			});
+			gate.resolve();
+			expect(await stale).toBe(false);
+			expect(accepted).toEqual([second]);
+		} finally {
+			gate.resolve();
+			unbind();
+			await manager.dispose();
+		}
+	});
+
+	test("unsupported owners reject before executing and omitted/false retain ordinary delivery", async () => {
+		const delivered: string[] = [];
+		const manager = new AsyncJobManager({
+			onJobComplete: id => {
+				delivered.push(id);
+			},
+		});
+		const run = vi.fn(async () => "result");
+		try {
+			expect(() => manager.register("bash", "unsupported", run, { await: true })).toThrow("cannot wake");
+			expect(run).not.toHaveBeenCalled();
+			const first = manager.register("bash", "default", run);
+			const second = manager.register("task", "false", run, { await: false });
+			await manager.waitForAll();
+			await manager.drainDeliveries();
+			expect(delivered.sort()).toEqual([first, second].sort());
+		} finally {
+			await manager.dispose();
+		}
+	});
+
+	test("retains all outcomes beyond the merge window and retention; retries acceptance exactly once", async () => {
+		vi.useFakeTimers();
+		const ordinary = vi.fn();
+		const manager = new AsyncJobManager({ onJobComplete: ordinary, retentionMs: 1_000 });
+		const barrier = new AwaitedJobs();
+		const unbind = manager.bindAwaitedJobs("owner", barrier, () => true);
+		const pending = Promise.withResolvers<string>();
+		try {
+			const first = manager.register("bash", "first", async () => "FIRST", { ownerId: "owner", await: true });
+			const second = manager.register("bash", "second", () => pending.promise, { ownerId: "owner", await: true });
+			await manager.getJob(first)!.promise;
+			vi.advanceTimersByTime(2_000);
+			expect(barrier.ready).toBe(false);
+			expect(
+				await barrier.deliver(async () => {
+					throw new Error("early");
+				}),
+			).toBe(false);
+			pending.resolve("SECOND");
+			await manager.getJob(second)!.promise;
+			const accept = vi.fn(async () => {
+				throw new Error("admission refused");
+			});
+			await expect(barrier.deliver(accept)).rejects.toThrow("admission refused");
+			expect(barrier.holding).toBe(true);
+			const accepted: string[][] = [];
+			const record = async (jobs: readonly { id: string; resultText?: string }[]) => {
+				accepted.push(jobs.map(job => `${job.id}:${job.resultText}`));
+			};
+			await Promise.all([barrier.deliver(record), barrier.deliver(record)]);
+			expect(accepted).toEqual([[`${first}:FIRST`, `${second}:SECOND`]]);
+			expect(await barrier.deliver(record)).toBe(false);
+			expect(ordinary).not.toHaveBeenCalled();
+		} finally {
+			pending.resolve("cleanup");
+			unbind();
+			vi.useRealTimers();
+			await manager.dispose();
+		}
+	});
+
+	for (const outcome of ["failed", "cancelled", "timeout"] as const) {
+		test(`settles ${outcome} without requiring the ordinary completion callback`, async () => {
+			const manager = new AsyncJobManager({
+				onJobComplete: () => {
+					throw new Error("ordinary callback");
+				},
+			});
+			const barrier = new AwaitedJobs();
+			const unbind = manager.bindAwaitedJobs("owner", barrier, () => true);
+			const done = Promise.withResolvers<string>();
+			try {
+				const id = manager.register(
+					"bash",
+					outcome,
+					({ signal }) => {
+						signal.addEventListener("abort", () => done.resolve("cleanup"), { once: true });
+						return done.promise;
+					},
+					{ ownerId: "owner", await: true },
+				);
+				if (outcome === "cancelled") manager.cancel(id, { ownerId: "owner" });
+				else done.reject(new Error(outcome === "timeout" ? "Command timed out after 1s" : "exit code 1"));
+				await manager.getJob(id)!.promise;
+				const accepted: string[] = [];
+				await barrier.deliver(async jobs => {
+					accepted.push(...jobs.map(job => job.status));
+				});
+				expect(accepted).toEqual([outcome === "cancelled" ? "cancelled" : "failed"]);
+				expect(barrier.holding).toBe(false);
+			} finally {
+				done.resolve("cleanup");
+				unbind();
+				await manager.dispose();
+			}
+		});
+	}
+
+	test("identical ids in different managers and child owners never share a barrier", async () => {
+		const managers = [
+			new AsyncJobManager({ onJobComplete: () => {} }),
+			new AsyncJobManager({ onJobComplete: () => {} }),
+		];
+		const barriers = [new AwaitedJobs(), new AwaitedJobs(), new AwaitedJobs()];
+		const cleanups = [
+			managers[0]!.bindAwaitedJobs("main", barriers[0]!, () => true),
+			managers[1]!.bindAwaitedJobs("main", barriers[1]!, () => true),
+			managers[0]!.bindAwaitedJobs("child", barriers[2]!, () => true),
+		];
+		const done = Promise.withResolvers<string>();
+		try {
+			managers[0]!.register("bash", "first", () => done.promise, { id: "same", ownerId: "main", await: true });
+			const second = managers[1]!.register("bash", "second", async () => "second", {
+				id: "same",
+				ownerId: "main",
+				await: true,
+			});
+			await managers[1]!.getJob(second)!.promise;
+			expect(barriers.map(barrier => [barrier.holding, barrier.ready])).toEqual([
+				[true, false],
+				[true, true],
+				[false, false],
+			]);
+		} finally {
+			done.resolve("cleanup");
+			for (const cleanup of cleanups) cleanup();
+			for (const manager of managers) await manager.dispose();
+		}
+	});
+});
 
 describe("AsyncJobManager delivery reliability", () => {
 	test("reentrant drains wait for the enrolled delivery callback", async () => {

@@ -2,6 +2,13 @@
 
 > Wait for or cancel background jobs managed by the session async runtime.
 
+For new work whose results are prerequisites, set `await:true` at creation on async
+bash, monitors, or individual task items, and end the turn. This session/owner barrier
+waits for **all** enrolled jobs without model polling or goal/todo reminder churn.
+`job.poll` remains an observation operation: it returns on **any** running job's
+completion or the configurable `async.pollWaitDuration` deadline (30 seconds by
+default; 5s, 10s, 30s, 1m or 5m). It cannot enroll already-running jobs retroactively.
+
 ## Source
 - Entry: `packages/coding-agent/src/tools/job.ts`
 - Model-facing prompt: `packages/coding-agent/src/prompts/tools/job.md`

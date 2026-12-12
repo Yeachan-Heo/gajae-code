@@ -16,6 +16,7 @@ import {
 	ACP_PROMPT_TOOL_ACTIVITY_TIMEOUT_MS,
 } from "../src/sdk/prompt-watchdog";
 import { REQUEST_FRAME_BYTES } from "../src/sdk/transport/relay";
+import { awaitedJobSession } from "./helpers/awaited-job-session";
 import {
 	type ExactSessionAuthorityFixture,
 	type ExactSessionAuthorityOptions,
@@ -161,6 +162,8 @@ function toolCallUpdates(updates: SessionNotification[]): number {
 }
 
 type FixtureOptions = {
+	onUpdate?: (update: SessionNotification) => void;
+	onPrompt?: (input: Record<string, unknown>) => void;
 	agentStartBeforeAcknowledgement?: boolean;
 	deferFirstPromptAcknowledgement?: boolean;
 	cancelSettlementGraceMs?: number;
@@ -413,6 +416,7 @@ async function createFixture(options: FixtureOptions = {}): Promise<Fixture> {
 					turnCount += 1;
 					commandId = `watchdog-command-${turnCount}`;
 					turnId = `watchdog-turn-${turnCount}`;
+					options.onPrompt?.(input);
 				}
 				if (frame.operation === "turn.prompt" && options.agentStartBeforeAcknowledgement)
 					socket.send(JSON.stringify({ type: "agent_start", sessionId, commandId, turnId }));
@@ -488,7 +492,10 @@ async function createFixture(options: FixtureOptions = {}): Promise<Fixture> {
 	});
 	const agent = new AcpAgent(
 		{
-			sessionUpdate: async (update: SessionNotification) => updates.push(update),
+			sessionUpdate: async (update: SessionNotification) => {
+				updates.push(update);
+				options.onUpdate?.(update);
+			},
 			signal: abort.signal,
 			closed: Promise.withResolvers<void>().promise,
 		} as unknown as AcpClientPeer,
@@ -2038,3 +2045,199 @@ test("a control-submitted replacement turn publishes frames that precede its res
 		fixture.dispose();
 	}
 });
+
+test("a correlated awaited-wait notice disarms the ACP inactivity watchdog", async () => {
+	const observed = Promise.withResolvers<void>();
+	const fixture = await createFixture({
+		onUpdate: update => {
+			if (JSON.stringify(update).includes("waiting fixture")) observed.resolve();
+		},
+	});
+	const { pending } = await startTurn(fixture);
+	try {
+		fixture.send({
+			type: "event",
+			sessionId: fixture.sessionId,
+			...fixture.correlation(),
+			kind: "notice",
+			payload: {
+				event_type: "notice",
+				event: { type: "notice", source: "awaited-jobs-wait", level: "info", message: "waiting fixture" },
+			},
+		});
+		await observed.promise;
+		expect(fixture.clock.pending).toBe(0);
+		fixture.clock.advance(2 * ACP_PROMPT_TOOL_ACTIVITY_TIMEOUT_MS);
+		fixture.sendAssistantText("finished result");
+		fixture.sendStopped("end_turn");
+		expect(await pending).toEqual({ stopReason: "end_turn" });
+	} finally {
+		fixture.sendStopped("cancelled");
+		await pending.catch(() => {});
+		fixture.dispose();
+	}
+});
+
+test("an ACP prompt replacing a held wait is admitted instead of conflicting", async () => {
+	const observed = Promise.withResolvers<void>();
+	const submitted = Promise.withResolvers<void>();
+	const fixture = await createFixture({
+		onPrompt: input => {
+			if (input.text === "replacement") submitted.resolve();
+		},
+		onUpdate: update => {
+			if (JSON.stringify(update).includes("waiting fixture")) observed.resolve();
+		},
+	});
+	const { pending } = await startTurn(fixture);
+	try {
+		fixture.send({
+			type: "event",
+			sessionId: fixture.sessionId,
+			...fixture.correlation(),
+			kind: "notice",
+			payload: {
+				event_type: "notice",
+				event: { type: "notice", source: "awaited-jobs-wait", level: "info", message: "waiting fixture" },
+			},
+		});
+		await observed.promise;
+		const replacement = prompt(fixture, "replacement");
+		const outcome = replacement.then(
+			value => ({ value }),
+			error => ({ error }),
+		);
+		fixture.sendStopped("cancelled");
+		expect(await pending).toEqual({ stopReason: "cancelled" });
+		// The prompt's acknowledged start is an event-driven barrier for the second submission.
+		await Promise.race([submitted.promise, outcome]);
+		if (fixture.promptDeliveryCount() === 2) {
+			fixture.sendAssistantText("replacement finished");
+			fixture.sendStopped("end_turn");
+		}
+		expect(await outcome).toEqual({ value: { stopReason: "end_turn" } });
+	} finally {
+		fixture.sendStopped("cancelled");
+		await pending.catch(() => {});
+		fixture.dispose();
+	}
+});
+
+for (const route of ["prompt", "skill"] as const) {
+	for (const action of ["complete", "cancel", "replace"] as const) {
+		test(`ACP awaited ${route} holds one turn through ${action}, without a watchdog or lost result`, async () => {
+			const h = await awaitedJobSession();
+			const wireWaiting = Promise.withResolvers<void>();
+			let fixture: Fixture;
+			let sequence = 0;
+			let send: (frame: Record<string, unknown>) => void = () => {};
+			let correlation = { commandId: "", turnId: "" };
+			const runs: Promise<void>[] = [];
+			fixture = await createFixture({
+				onUpdate: update => {
+					if (JSON.stringify(update).includes("Waiting for awaited jobs.")) wireWaiting.resolve();
+				},
+				controlRequest: request => {
+					if (request.operation === "turn.prompt" || request.operation === "skill.invoke") {
+						send = request.send;
+						correlation = { commandId: `held-command-${++sequence}`, turnId: `held-turn-${sequence}` };
+						request.respond({ ...correlation, accepted: true });
+						runs.push(
+							request.operation === "skill.invoke"
+								? h.session
+										.invokeSkill(String(request.input.name), "", {
+											holdAwaitedJobs: request.input.holdAwaitedJobs === true,
+										})
+										.then(() => {})
+								: h.session.sendUserMessage(String(request.input.text), {
+										holdAwaitedJobs: request.input.holdAwaitedJobs === true,
+									}),
+						);
+						return true;
+					}
+					if (request.operation === "turn.abort") {
+						void h.cancelTurn().then(() =>
+							request.respond({
+								ok: true,
+								selection: "turn",
+								turn: "stopped",
+								ownedWork: "left_running",
+								automaticDelivery: "enabled",
+								resumeOnOwnedCompletion: true,
+							}),
+						);
+						return true;
+					}
+					return false;
+				},
+			});
+			const unsubscribe = h.session.subscribe(event => {
+				if (event.type === "agent_start") send({ ...event, sessionId: fixture.sessionId, ...correlation });
+				else if (event.type === "agent_end")
+					send({
+						type: "agent_end",
+						sessionId: fixture.sessionId,
+						...correlation,
+						outcome: {
+							kind: "stopped",
+							reason: event.stopReason === "cancelled" ? "cancelled" : "end_turn",
+							provenance: event.stopReason === "cancelled" ? "client_cancel" : "agent",
+						},
+					});
+				else
+					send({
+						type: "event",
+						kind: event.type,
+						sessionId: fixture.sessionId,
+						...correlation,
+						payload: { event_type: event.type, event },
+					});
+			});
+			let settled = false;
+			const first = prompt(fixture, route === "skill" ? "/skill:held-fixture" : "launch").finally(() => {
+				settled = true;
+			});
+			try {
+				await Promise.race([wireWaiting.promise, first]);
+				expect(settled).toBe(false);
+				expect(
+					fixture.controlFrames.find(
+						frame => frame.operation === (route === "skill" ? "skill.invoke" : "turn.prompt"),
+					)?.input.holdAwaitedJobs,
+				).toBe(true);
+				expect(fixture.clock.pending).toBe(0);
+				fixture.clock.advance(2 * ACP_PROMPT_TOOL_ACTIVITY_TIMEOUT_MS);
+				expect(h.job().status).toBe("running");
+				expect(h.events.filter(event => event.type === "agent_end")).toHaveLength(0);
+				let next: Promise<{ stopReason: StoppedReason }> | undefined;
+				if (action === "cancel") {
+					await fixture.agent.cancel({ sessionId: fixture.sessionId });
+					expect(await first).toEqual({ stopReason: "cancelled" });
+				} else if (action === "replace") {
+					next = prompt(fixture, "new request");
+					expect(await first).toEqual({ stopReason: "cancelled" });
+				}
+				expect(h.job().abortController.signal.aborted).toBe(false);
+				h.complete();
+				await h.job().promise;
+				if (action === "cancel") next = prompt(fixture, "collect result");
+				await h.continued;
+				h.finish();
+				expect(await (next ?? first)).toEqual({ stopReason: "end_turn" });
+				await Promise.all(runs);
+				const results = h.session.state.messages.filter(
+					message => message.role === "custom" && message.customType === "async-result",
+				);
+				expect(results).toHaveLength(1);
+				expect(JSON.stringify(results).match(/EXACT-ONCE-OUTCOME/g)).toHaveLength(1);
+				expect(h.events.filter(event => event.type === "agent_end")).toHaveLength(action === "complete" ? 1 : 2);
+			} finally {
+				await h.dispose();
+				await Promise.allSettled(runs);
+				unsubscribe();
+				fixture.dispose();
+				await first.catch(() => {});
+			}
+		});
+	}
+}

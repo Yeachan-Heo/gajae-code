@@ -266,6 +266,12 @@ function invokeAbort(
 		idempotencyKey,
 	);
 }
+// ACP and raw SDK callers share this per-invocation option. It requests a hold,
+// not permission to deliver results; the session still checks ownership.
+function requestsAwaitedHold(input: ControlInput): boolean {
+	return Object.hasOwn(input, "holdAwaitedJobs") && input.holdAwaitedJobs === true;
+}
+
 function invoke(
 	surface: ControlSurface,
 	operation: string,
@@ -276,7 +282,13 @@ function invoke(
 ): Promise<ControlValue> | ControlValue {
 	switch (operation) {
 		case "turn.prompt":
-			return surface.prompt(text(input), input.images, input.clientRef as string | undefined, input.stagedImages);
+			return surface.prompt(
+				text(input),
+				input.images,
+				input.clientRef as string | undefined,
+				input.stagedImages,
+				requestsAwaitedHold(input),
+			);
 		case "turn.image.begin":
 			if (!surface.imageBegin) invalidInput("Image uploads are not installed for this session.");
 			return surface.imageBegin(input);
@@ -331,6 +343,7 @@ function invoke(
 				text(input, "name"),
 				input.args,
 				typeof input.clientRef === "string" ? input.clientRef : undefined,
+				requestsAwaitedHold(input),
 			);
 		case "mode.plan.set":
 			return surface.setPlanMode(input.on as boolean);
