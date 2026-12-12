@@ -10,7 +10,7 @@
 import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { type PromptRequest, RequestError, type SessionNotification } from "@agentclientprotocol/sdk";
+import { type PromptRequest, RequestError, type SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import { waitForCondition } from "../../../utils/test/helpers/wait-for";
 import packageJson from "../../package.json" with { type: "json" };
 import { AcpAgent, acpRequestFailure } from "../../src/modes/acp/acp-agent";

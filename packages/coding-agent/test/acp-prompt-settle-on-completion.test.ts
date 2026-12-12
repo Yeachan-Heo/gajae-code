@@ -1,7 +1,7 @@
 import { expect, setDefaultTimeout, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { CancelNotification, PromptRequest, SessionNotification } from "@agentclientprotocol/sdk";
+import type { CancelNotification, PromptRequest, SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import { TempDir } from "@gajae-code/utils";
 import { waitForCondition } from "../../utils/test/helpers/wait-for";
 import packageJson from "../package.json" with { type: "json" };

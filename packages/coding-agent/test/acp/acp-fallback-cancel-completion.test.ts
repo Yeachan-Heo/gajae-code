@@ -9,7 +9,7 @@ import {
 	type RequestPermissionRequest,
 	type RequestPermissionResponse,
 	type SessionNotification,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import { AcpAgent, acpRequestFailure } from "@gajae-code/coding-agent/modes/acp/acp-agent";
 import type { AcpClientPeer } from "@gajae-code/coding-agent/modes/acp/acp-connection";
 import { createAcpConnection } from "@gajae-code/coding-agent/modes/acp/acp-mode";

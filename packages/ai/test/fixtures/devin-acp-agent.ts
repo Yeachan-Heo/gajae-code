@@ -27,7 +27,7 @@ import {
 	type SessionConfigOption,
 	type SessionNotification,
 	type SetSessionConfigOptionRequest,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 
 const scenario = process.argv[2] ?? "chat";
 // The provider appends the `acp` verb after the args, so argv[3] is a receipt path

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import type { ClientCapabilities, RequestPermissionRequest } from "@agentclientprotocol/sdk";
+import type { ClientCapabilities, RequestPermissionRequest } from "@agentclientprotocol/sdk/unstable";
 import { createAcpClientBridge } from "../src/modes/acp/acp-client-bridge";
 import type { AcpClientPeer } from "../src/modes/acp/acp-connection";
 

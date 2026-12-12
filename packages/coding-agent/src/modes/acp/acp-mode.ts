@@ -1,5 +1,5 @@
 import * as stream from "node:stream";
-import { type AgentConnection, ndJsonStream, type Stream } from "@agentclientprotocol/sdk";
+import { type AgentConnection, ndJsonStream, type Stream } from "@agentclientprotocol/sdk/unstable";
 import { MAX_IMAGE_INPUT_BYTES, MAX_STAGED_PROMPT_IMAGES } from "../../utils/image-limits";
 import { AcpAgent, acpRequestFailure } from "./acp-agent";
 import { type AcpAgentHandlers, connectAcpAgent } from "./acp-connection";

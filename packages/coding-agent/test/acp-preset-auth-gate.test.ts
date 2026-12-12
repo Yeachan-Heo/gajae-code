@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import { mkdir, mkdtemp, rm, stat } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { SessionNotification } from "@agentclientprotocol/sdk";
+import type { SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import packageJson from "../package.json" with { type: "json" };
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";

@@ -1,7 +1,7 @@
 import { expect, setDefaultTimeout, test, vi } from "bun:test";
 import * as crypto from "node:crypto";
 import * as path from "node:path";
-import type { PromptRequest, SessionNotification } from "@agentclientprotocol/sdk";
+import type { PromptRequest, SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import { getProviderFirstEventTimeoutFallbackMs } from "@gajae-code/ai/utils/idle-iterator";
 import { logger } from "@gajae-code/utils";
 import { waitForCondition } from "../../utils/test/helpers/wait-for";

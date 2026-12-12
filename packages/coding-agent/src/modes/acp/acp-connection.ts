@@ -41,7 +41,7 @@ import {
 	type WaitForTerminalExitResponse,
 	type WriteTextFileRequest,
 	type WriteTextFileResponse,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 
 type JsonObject = Record<string, unknown>;
 
@@ -127,9 +127,6 @@ export function connectAcpAgent(
 	createHandlers: (client: AcpClientPeer) => AcpAgentHandlers,
 ): AgentConnection {
 	const app = agent()
-		// Through SDK 1.x a message reaches a handler later the further down it is registered.
-		// A cancel must stay ahead of the session requests below it, or a request sent right
-		// after the cancel runs first.
 		.onRequest(methods.agent.initialize, ({ params }) => handlers.initialize(params))
 		.onRequest(methods.agent.session.new, ({ params }) => handlers.newSession(params))
 		.onRequest(methods.agent.authenticate, ({ params }) => handlers.authenticate(params))

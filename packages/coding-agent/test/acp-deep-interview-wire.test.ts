@@ -9,7 +9,7 @@ import {
 	type RequestPermissionRequest,
 	type RequestPermissionResponse,
 	type SessionNotification,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import { waitForCondition } from "../../utils/test/helpers/wait-for";
 import { startFixtureBrokerWithLeaseForTest } from "../src/sdk/broker/ensure";
 import { resolveSessionLocator, type SessionLocatorV2 } from "../src/sdk/broker/session-index";

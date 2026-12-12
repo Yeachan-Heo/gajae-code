@@ -17,7 +17,7 @@ import {
 	type SetSessionConfigOptionRequest,
 	type SetSessionConfigOptionResponse,
 	type Stream,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 
 /**
  * The ACP SDK ends the whole connection when one incoming message passes its
@@ -58,9 +58,6 @@ const NO_RESULT = undefined as never;
 /** Connects to an agent CLI as its ACP client. Pending requests reject once the child's stdout ends. */
 export function connectAcpChild(stream: Stream, handlers: AcpClientHandlers): AcpAgentPeer {
 	const { agent } = client()
-		// `session/update` must stay ahead of the handlers below: each handler in
-		// front of it delays an update, and one that arrives together with the prompt
-		// response would then be applied after the turn has settled.
 		.onRequest(methods.client.session.requestPermission, ({ params }) => handlers.requestPermission(params))
 		.onNotification(methods.client.session.update, ({ params }) => handlers.sessionUpdate(params))
 		// gjc advertises neither file nor terminal access. An agent that calls these

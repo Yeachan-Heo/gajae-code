@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, setDefaultTimeout, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { SessionNotification } from "@agentclientprotocol/sdk";
+import type { SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import { AcpAgent } from "../../src/modes/acp/acp-agent";
 import type { AcpClientPeer } from "../../src/modes/acp/acp-connection";
 import { AcpSdkAdapter, AcpSdkAdapterError } from "../../src/sdk/acp/adapter";

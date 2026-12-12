@@ -1,5 +1,5 @@
 import { expect } from "bun:test";
-import acpProtocolSchema from "@agentclientprotocol/sdk/schema/schema.json" with { type: "json" };
+import acpProtocolSchema from "@agentclientprotocol/sdk/schema/v1/schema.unstable.json" with { type: "json" };
 import type * as z from "zod/v4";
 import { fromJSONSchema } from "zod/v4";
 import type * as zCore from "zod/v4/core";

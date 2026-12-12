@@ -6,7 +6,7 @@ import {
 	type RequestPermissionRequest,
 	type RequestPermissionResponse,
 	type SessionNotification,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import { createAcpConnection } from "../src/modes/acp/acp-mode";
 import { type AcpTestClient, connectAcpClient } from "./helpers/acp-client";
 

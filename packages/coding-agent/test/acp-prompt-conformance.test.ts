@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { PromptRequest } from "@agentclientprotocol/sdk";
+import type { PromptRequest } from "@agentclientprotocol/sdk/unstable";
 import { acpPromptPayload } from "../src/modes/acp/acp-agent";
 
 /**

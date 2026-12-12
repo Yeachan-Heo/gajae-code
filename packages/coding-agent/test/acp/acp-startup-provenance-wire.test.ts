@@ -15,7 +15,7 @@ import {
 	ndJsonStream,
 	type RequestPermissionRequest,
 	type RequestPermissionResponse,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import packageJson from "../../package.json" with { type: "json" };
 import { AcpAgent } from "../../src/modes/acp/acp-agent";
 import type { AcpClientPeer } from "../../src/modes/acp/acp-connection";

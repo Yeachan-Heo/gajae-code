@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
 import * as path from "node:path";
-import type { SessionNotification } from "@agentclientprotocol/sdk";
+import type { SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import { AcpAgent } from "@gajae-code/coding-agent/modes/acp/acp-agent";
 import type { AcpClientPeer } from "@gajae-code/coding-agent/modes/acp/acp-connection";
 import type { TempDir } from "@gajae-code/utils";

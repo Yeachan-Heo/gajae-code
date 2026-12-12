@@ -53,7 +53,7 @@ import {
 	type SessionNotification,
 	type StopReason,
 	type ToolCallUpdate,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import { $credentialEnv, extractRetryHint, VERSION } from "@gajae-code/utils";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { Effort } from "../model-thinking";

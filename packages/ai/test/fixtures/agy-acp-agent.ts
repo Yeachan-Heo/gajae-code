@@ -23,7 +23,7 @@ import {
 	RequestError,
 	type SessionConfigOption,
 	type SessionNotification,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 
 interface FakeModelCatalogEntry {
 	id: string;

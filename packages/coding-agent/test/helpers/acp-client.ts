@@ -24,7 +24,7 @@ import {
 	type RequestPermissionResponse,
 	type SessionNotification,
 	type Stream,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 
 type JsonObject = Record<string, unknown>;
 

@@ -1,6 +1,6 @@
 import { expect, setDefaultTimeout, test, vi } from "bun:test";
 import * as path from "node:path";
-import { type PromptRequest, RequestError, type SessionNotification } from "@agentclientprotocol/sdk";
+import { type PromptRequest, RequestError, type SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import { logger } from "@gajae-code/utils";
 import packageJson from "../package.json" with { type: "json" };
 import { AcpAgent, acpRequestFailure } from "../src/modes/acp/acp-agent";

@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { InitializeRequest } from "@agentclientprotocol/sdk";
+import type { InitializeRequest } from "@agentclientprotocol/sdk/unstable";
 import { getConfigRootDir, setAgentDir } from "@gajae-code/utils";
 import { AcpAgent } from "../src/modes/acp/acp-agent";
 import type { AcpClientPeer } from "../src/modes/acp/acp-connection";

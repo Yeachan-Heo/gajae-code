@@ -37,7 +37,7 @@ import {
 	type SessionNotification,
 	type StopReason,
 	type ToolCallUpdate,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import { VERSION } from "@gajae-code/utils";
 import type {
 	Api,
