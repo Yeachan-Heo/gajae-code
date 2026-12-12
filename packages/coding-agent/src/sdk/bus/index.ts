@@ -5163,7 +5163,8 @@ export function createNotificationsExtension(
 	async function startSession(ctx: ExtensionContext): Promise<SessionStartResult> {
 		const id = sessionId(ctx);
 		const { settings, cfg, settingsAvailable } = resolveSettings(options.settings);
-		const notificationsEnabledForSession = controller.query(ctx).genericSessionEnabled;
+		const notificationStatus = controller.query(ctx);
+		const notificationsEnabledForSession = notificationStatus.genericSessionEnabled;
 		const sdkEnabledForSession =
 			(options.sdkHostModeSupported ?? true) && shouldHostSdk(settings, isNotificationEligibleContext(ctx));
 		const lifecycleRequired = lifecycleStartupCapability !== undefined;
@@ -9858,7 +9859,11 @@ export function createNotificationsExtension(
 				sessionId: id,
 				...buildIdentity(ctx.cwd, ctx.sessionManager.getSessionName(), telegramTopicsEnabled()),
 			};
-			emitSessionEvent(initializedRuntime, identityHeader);
+			// A dormant command can share the SDK transport. Until opt-in, keep
+			// notification identity out of both replay and live delivery.
+			let identityPublished =
+				notificationStatus.eligible && notificationStatus.genericEligibilitySource !== "hard_opt_out";
+			if (identityPublished) emitSessionEvent(initializedRuntime, identityHeader);
 			const endpoint = await sdkRuntime.startTransport();
 			initializedRuntime.notificationOwnerState = "ready";
 			if (notificationsEnabledForSession && settingsAvailable && settings) {
@@ -9914,36 +9919,29 @@ export function createNotificationsExtension(
 				return { status: "failed" };
 			}
 
-			server.pushFrame(JSON.stringify(identityHeader));
+			if (identityPublished) server.pushFrame(JSON.stringify(identityHeader));
 			let publishedSessionName = identityHeader.title;
-			const sessionNameObserver = setInterval(() => {
+			const publishCurrentIdentity = () => {
 				if (runtime?.stopping || runtimes.get(id) !== runtime) return;
 				if (ctx.sessionManager.getSessionId() !== id) return;
 				const sessionName = ctx.sessionManager.getSessionName();
-				if (!sessionName || sessionName === publishedSessionName) return;
-				publishedSessionName = sessionName;
+				if (identityPublished && (!sessionName || sessionName === publishedSessionName)) return;
 				const identity = {
 					type: "identity_header",
 					sessionId: id,
 					...buildIdentity(ctx.cwd, sessionName, telegramTopicsEnabled()),
 				};
+				publishedSessionName = identity.title;
+				identityPublished = true;
 				const positionedRecipients = emitSessionEvent(initializedRuntime, identity);
 				server.pushFrame(JSON.stringify(identity), positionedRecipients);
+			};
+			const sessionNameObserver = setInterval(() => {
+				if (identityPublished) publishCurrentIdentity();
 			}, 250);
 			sessionNameObserver.unref?.();
 			runtime.stopSessionNameObserver = () => clearInterval(sessionNameObserver);
-			const sessionNameAfterStartup =
-				ctx.sessionManager.getSessionId() === id ? ctx.sessionManager.getSessionName() : undefined;
-			if (sessionNameAfterStartup && sessionNameAfterStartup !== publishedSessionName) {
-				publishedSessionName = sessionNameAfterStartup;
-				const identity = {
-					type: "identity_header",
-					sessionId: id,
-					...buildIdentity(ctx.cwd, sessionNameAfterStartup, telegramTopicsEnabled()),
-				};
-				const positionedRecipients = emitSessionEvent(initializedRuntime, identity);
-				server.pushFrame(JSON.stringify(identity), positionedRecipients);
-			}
+			if (identityPublished) publishCurrentIdentity();
 			const agentDir = brokerAgentDir;
 			if (lifecycleRequired && !agentDir) throw new Error("Lifecycle SDK host requires an agent directory.");
 			if (lifecycleRequired && !lifecycleRequestId)
@@ -10057,6 +10055,7 @@ export function createNotificationsExtension(
 			initializedRuntime.enableNotifications = () => {
 				const runtime = startedRuntime;
 				if (runtime.notificationsActive) return;
+				if (!identityPublished) publishCurrentIdentity();
 				ephemeralTurns.enable();
 				runtime.notificationsActive = true;
 				runtime.disposeAnswerSource = registerInteractiveAnswerSource(

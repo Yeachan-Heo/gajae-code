@@ -1,4 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Settings } from "../src/config/settings";
 import { type NotificationConfig, telegramActivationIdentity } from "../src/sdk/bus/config";
 import {
 	type BoundNotificationSession,
@@ -7,6 +11,8 @@ import {
 	NotificationSessionController,
 	type NotificationSessionRuntime,
 } from "../src/sdk/bus/session-control";
+import { createAgentSession } from "../src/sdk/session";
+import { SessionManager } from "../src/session/session-manager";
 
 const BASE_CONFIG: NotificationConfig = {
 	enabled: false,
@@ -753,6 +759,61 @@ describe("NotificationSessionController", () => {
 			{ kind: "start", cwd: "/workspace/two", sessionId: "session-two" },
 		]);
 	});
+
+	test("registers a working /notify on without automatic admission or an SDK-only fallback", async () => {
+		const cwd = await mkdtemp(join(tmpdir(), "notify-opt-in-"));
+		const previous = new Map(
+			["GJC_NOTIFICATIONS", "GJC_NOTIFICATIONS_TOKEN", "GJC_NOTIFY"].map(key => [key, process.env[key]] as const),
+		);
+		try {
+			process.env.GJC_NOTIFICATIONS = "0";
+			delete process.env.GJC_NOTIFICATIONS_TOKEN;
+			delete process.env.GJC_NOTIFY;
+			const { session } = await createAgentSession({
+				cwd,
+				agentDir: cwd,
+				sessionManager: SessionManager.inMemory(cwd),
+				settings: Settings.isolated({
+					"notifications.enabled": true,
+					"notifications.telegram.enabled": true,
+					"notifications.telegram.botToken": "1234567890:ABCDEFghijkLmnOpQrsTuvWxYz012345678",
+					"notifications.telegram.chatId": "12345",
+				}),
+				sdkHostModeSupported: false,
+				disableExtensionDiscovery: true,
+				enableMCP: false,
+				enableLsp: false,
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+			});
+			try {
+				const runner = session.extensionRunner;
+				const command = runner?.getCommand("notify");
+				const controller = session.notificationSessionController;
+				if (!runner || !command || !controller) throw new Error("Missing session notification command");
+				const ctx = runner.createCommandContext();
+				const calls: Call[] = [];
+				controller.attachRuntime(createRuntime(calls));
+				await runner.emit({ type: "session_start" });
+				expect(controller.query(ctx).genericSessionEnabled).toBe(false);
+				expect(calls).toEqual([]);
+				await command.handler("on", ctx);
+				expect(calls.map(call => call.kind)).toEqual(["daemon", "start"]);
+				expect(controller.query(ctx).running).toBe(true);
+				expect(process.env.GJC_NOTIFICATIONS).toBe("0");
+			} finally {
+				await session.dispose();
+			}
+		} finally {
+			for (const [key, value] of previous) {
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			}
+			await rm(cwd, { recursive: true, force: true });
+		}
+	}, 30_000);
 
 	test("suppresses automatic admission with GJC_NOTIFICATIONS=0 while allowing explicit session opt-in", async () => {
 		const offCalls: Call[] = [];
