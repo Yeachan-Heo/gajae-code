@@ -55,6 +55,8 @@ export type CompactionQueuedMessage = {
 export type SubmittedUserInput = {
 	text: string;
 	images?: ImageContent[];
+	/** Retry runs input hooks again, so restore their input rather than their output. */
+	originalDraft?: { text: string; images?: ImageContent[] };
 	/** Original composer marker number for each submitted image, before input hooks rewrite text. */
 	imageSlots?: readonly number[];
 	customType?: string;
@@ -331,6 +333,7 @@ export interface InteractiveModeContext {
 			text: string;
 			images?: ImageContent[];
 			imageSlots?: readonly number[];
+			originalDraft?: SubmittedUserInput["originalDraft"];
 			customType?: string;
 			display?: boolean;
 		},

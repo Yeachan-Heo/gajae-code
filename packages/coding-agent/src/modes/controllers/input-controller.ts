@@ -118,6 +118,7 @@ type InputExtensionResult =
 			text: string;
 			inputImages: InteractiveModeContext["pendingImages"] | undefined;
 			imageSlots?: readonly number[];
+			originalDraft?: SubmittedUserInput["originalDraft"];
 			effectiveImages: InteractiveModeContext["pendingImages"];
 	  };
 
@@ -131,6 +132,7 @@ export class InputController {
 		text: string;
 		images?: InteractiveModeContext["pendingImages"];
 		imageSlots?: readonly number[];
+		originalDraft?: SubmittedUserInput["originalDraft"];
 		composer: ComposerSubmissionOptions;
 	};
 	#imagePlaceholderDeletionUndo?: {
@@ -1240,7 +1242,7 @@ export class InputController {
 			return;
 		}
 		text = extensionResult.text;
-		const { inputImages, effectiveImages, imageSlots } = extensionResult;
+		const { inputImages, effectiveImages, imageSlots, originalDraft } = extensionResult;
 
 		if (!text) return;
 
@@ -1402,18 +1404,17 @@ export class InputController {
 
 		this.maybeGenerateSessionTitle(text);
 
+		const images = inputImages?.length ? [...inputImages] : undefined;
+		const input = { text, images, imageSlots, ...(originalDraft && { originalDraft }) };
 		if (this.ctx.onInputCallback) {
-			// Include any pending images from clipboard paste
-			const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
 			this.#clearPendingImagesIfOwnedBy(pendingImages, composer);
 
 			// Render user message immediately, then let session events catch up
-			const submission = this.ctx.startPendingSubmission({ text, images, imageSlots }, composer);
+			const submission = this.ctx.startPendingSubmission(input, composer);
 
 			this.ctx.onInputCallback(submission);
 		} else if (!this.#deferredSubmission) {
-			const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
-			this.#deferredSubmission = { text, images, imageSlots, composer };
+			this.#deferredSubmission = { ...input, composer };
 			if (this.#canModifyComposer(composer)) {
 				this.ctx.editor.setText("");
 				this.#clearPendingImagesIfOwnedBy(pendingImages, composer);
@@ -1433,14 +1434,8 @@ export class InputController {
 		const deferredSubmission = this.#deferredSubmission;
 		if (!deferredSubmission) return undefined;
 		this.#deferredSubmission = undefined;
-		return this.ctx.startPendingSubmission(
-			{
-				text: deferredSubmission.text,
-				images: deferredSubmission.images,
-				imageSlots: deferredSubmission.imageSlots,
-			},
-			{ ownsComposer: false, editor: deferredSubmission.composer.editor },
-		);
+		const { composer, ...input } = deferredSubmission;
+		return this.ctx.startPendingSubmission(input, { ownsComposer: false, editor: composer.editor });
 	}
 
 	takeDeferredSubmissionForShutdown(): { text: string; images?: InteractiveModeContext["pendingImages"] } | undefined {
@@ -2593,7 +2588,9 @@ export class InputController {
 		// text cannot pull in another pending attachment.
 		let effectiveImages = this.#selectedImagesByNumber(text, pendingImages);
 		let resultText = text;
+		let originalDraft: SubmittedUserInput["originalDraft"];
 		if (runner?.hasHandlers("input")) {
+			originalDraft = { text, images: inputImages?.map(image => ({ ...image })) };
 			// `InputEvent.images` is mutable and the runner reports no change when the handler
 			// returns the same array, so compare against a copy taken before the call.
 			const imagesBefore = inputImages ? [...inputImages] : undefined;
@@ -2607,7 +2604,7 @@ export class InputController {
 				effectiveImages = this.#alignReplacedImages(text, pendingImages, inputImages);
 			}
 		}
-		return { handled: false, text: resultText, inputImages, imageSlots, effectiveImages };
+		return { handled: false, text: resultText, inputImages, imageSlots, originalDraft, effectiveImages };
 	}
 
 	#sameImages(

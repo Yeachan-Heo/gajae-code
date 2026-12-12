@@ -1928,6 +1928,7 @@ describe("InputController command palette", () => {
 
 		expect(spies.startPendingSubmission.mock.calls[0]?.[0]).toEqual({
 			text: "transformed prompt",
+			originalDraft: { text: "/delayed", images: undefined },
 			images: undefined,
 		});
 		expect(spies.startPendingSubmission.mock.calls[0]?.[1]).toEqual({ ownsComposer: false, editor });
@@ -2013,6 +2014,7 @@ describe("InputController command palette", () => {
 		await execution;
 		expect(spies.startPendingSubmission.mock.calls[0]?.[0]).toEqual({
 			text: "replacement prompt",
+			originalDraft: { text: "/delayed", images: undefined },
 			images: undefined,
 		});
 		expect(spies.startPendingSubmission.mock.calls[0]?.[1]).toEqual({ ownsComposer: false, editor });

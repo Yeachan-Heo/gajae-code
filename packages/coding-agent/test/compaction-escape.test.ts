@@ -79,7 +79,10 @@ async function runScenario(
 		`export default function(pi) {
 			pi.on("session_before_compact", event => globalThis.__reproCompactHook(event));
 			if (${!!options.swapMarkers}) pi.on("input", event => {
-				if (event.text === "inspect [image 1] [image 2]") return { text: "inspect [image 2] [image 1]" };
+				return {
+					text: "prefix: " + event.text.replace("[image 1] [image 2]", "[image 2] [image 1]"),
+					images: event.images?.slice().reverse(),
+				};
 			});
 		}`,
 	);
@@ -321,8 +324,9 @@ async function runScenario(
 	const submissionText = options.newerDraft
 		? 'inspect [image 2] source="/tmp/[image 2].png" again [image 2]'
 		: options.swapMarkers
-			? "inspect [image 2] [image 1]"
+			? "prefix: inspect [image 2] [image 1]"
 			: "inspect this [image 1]";
+	const original = options.swapMarkers ? "inspect [image 1] [image 2]" : submissionText;
 	const images = [{ type: "image" as const, data: "aGVsbG8=", mimeType: "image/png" }];
 	if (options.swapMarkers) images.push({ ...images[0], data: "d29ybGQ=" });
 	try {
@@ -363,12 +367,11 @@ async function runScenario(
 		async function prepareActive(active: InteractiveMode) {
 			const controller = new InputController(active);
 			active.pendingImages = options.newerDraft ? [{ ...images[0], data: "b2xk" }, ...images] : [...images];
-			const original = options.swapMarkers ? "inspect [image 1] [image 2]" : submissionText;
 			await controller.submitText(original, { ownsComposer: true, editor: active.editor });
 			const submission = controller.takeDeferredSubmission();
 			if (!submission) throw new Error("Missing deferred submission");
 			expect(submission.text).toBe(submissionText);
-			expect(submission.images).toEqual(images);
+			expect(submission.images).toEqual(options.swapMarkers ? [images[1], images[0]] : images);
 			return submission;
 		}
 		const prompt = options.manual
@@ -455,8 +458,8 @@ async function runScenario(
 				options.newerDraft
 					? 'inspect [image 1] source="/tmp/[image 2].png" again [image 1]\n\nnewer draft [image 2] source="/tmp/[image 1].png"'
 					: options.queue
-						? `${submissionText}\n\nqueued during compaction`
-						: submissionText,
+						? `${original}\n\nqueued during compaction`
+						: original,
 			);
 			expect(mode.pendingImages).toEqual(
 				options.newerDraft ? [...images, { ...images[0], data: "bmV3ZXI=" }] : images,
@@ -467,7 +470,10 @@ async function runScenario(
 			if (options.newerDraft || options.swapMarkers) {
 				const retry = new InputController(mode);
 				const sent: InteractiveModeContext["pendingImages"][] = [];
-				mode.onInputCallback = submission => sent.push(submission.images ?? []);
+				mode.onInputCallback = submission => {
+					if (options.swapMarkers) expect(submission.text).toBe(submissionText);
+					sent.push(submission.images ?? []);
+				};
 				await retry.submitText(mode.editor.getText(), { ownsComposer: true, editor: mode.editor });
 				expect(sent).toEqual([
 					options.swapMarkers ? [images[1], images[0]] : [...images, { ...images[0], data: "bmV3ZXI=" }],
@@ -556,7 +562,7 @@ test("preflight Esc retries a sparse attachment before the newer draft without r
 	await runScenario("active-and-newer", { preflight: true, activeSubmission: true, newerDraft: true });
 }, 20000);
 
-test("preflight Esc retries swapped input-hook markers with their original attachments", async () => {
+test("preflight Esc restores original attachments and retry applies the prefix and image swap once", async () => {
 	await runScenario("swapped-markers", { preflight: true, activeSubmission: true, swapMarkers: true });
 }, 20000);
 

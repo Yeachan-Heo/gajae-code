@@ -1405,6 +1405,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			text: string;
 			images?: ImageContent[];
 			imageSlots?: readonly number[];
+			originalDraft?: SubmittedUserInput["originalDraft"];
 			customType?: string;
 			display?: boolean;
 		},
@@ -1414,6 +1415,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			text: input.text,
 			images: input.images,
 			imageSlots: input.imageSlots,
+			originalDraft: input.originalDraft,
 			customType: input.customType,
 			display: input.display,
 			cancelled: false,
@@ -1458,9 +1460,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#goalModeController.onPendingSubmissionFinished(submission.customType);
 		this.stopLoadingAnimation();
 		if (!submission.customType) {
-			this.pendingImages = submission.images ? [...submission.images] : [];
+			const original = submission.originalDraft ?? submission;
+			this.pendingImages = original.images ? [...original.images] : [];
 			this.rebuildChatFromMessages("reconcile-same-transcript");
-			this.editor.setText(restoreSubmittedImageReferences(submission.text, submission.imageSlots));
+			this.editor.setText(restoreSubmittedImageReferences(original.text, submission.imageSlots));
 		}
 		this.updateEditorChrome();
 		this.ui.requestRender();
@@ -2816,11 +2819,12 @@ export class InteractiveMode implements InteractiveModeContext {
 	 */
 	/** A turn refused before it recorded anything: enforce ownership or prompt ingress. The draft goes back. */
 	handleRefusedSessionTurn(error: unknown, input: SubmittedUserInput): void {
+		const original = input.originalDraft ?? input;
 		if (error instanceof Error && error.name === "PromptPreflightCancelledError" && !input.customType) {
 			// Esc may already have returned queued input to the editor. Keep that draft
 			// after the unadmitted submission, including any newly attached images.
-			const images = input.images ?? [];
-			const submitted = restoreSubmittedImageReferences(input.text, input.imageSlots);
+			const images = original.images ?? [];
+			const submitted = restoreSubmittedImageReferences(original.text, input.imageSlots);
 			const draft = remapImageReferences(this.editor.getText(), number => number + images.length);
 			this.pendingImages = [...images, ...this.pendingImages];
 			this.editor.setText([submitted, draft].filter(Boolean).join("\n\n"));
@@ -2832,14 +2836,15 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Like the controller's hand-back, the draft only returns to a composer nothing newer has used.
 		const restored =
 			!input.customType &&
-			(input.text.length > 0 || (input.images?.length ?? 0) > 0) &&
+			(original.text.length > 0 || (original.images?.length ?? 0) > 0) &&
 			this.editor.getText().trim().length === 0 &&
 			this.pendingImages.length === 0;
 		// The optimistic user message was never sent, whether or not the draft can come back.
 		if (!input.customType) this.rebuildChatFromMessages("reconcile-same-transcript");
 		if (restored) {
-			if (input.text.length > 0) this.editor.setText(restoreSubmittedImageReferences(input.text, input.imageSlots));
-			if (input.images?.length) this.pendingImages = [...input.images];
+			if (original.text.length > 0)
+				this.editor.setText(restoreSubmittedImageReferences(original.text, input.imageSlots));
+			if (original.images?.length) this.pendingImages = [...original.images];
 			this.updateEditorChrome();
 		}
 		this.ui.requestRender();
