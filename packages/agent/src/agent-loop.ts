@@ -1236,6 +1236,7 @@ export function agentLoopContinue(
 			: undefined;
 		const attemptStream = transaction ?? stream;
 		try {
+			stream.assertWritableHistory();
 			prepareResourceOwnership(config, true);
 			if (emitAgentStart) stream.push({ type: "agent_start", ...(scope ? { scope } : {}) });
 			attemptStream.push({ type: "turn_start", ...(scope ? { scope } : {}) });
@@ -1268,7 +1269,7 @@ function createAgentStream(): EventStream<AgentEvent, AgentMessage[]> {
  * repeat irreversible side effects.
  */
 class ContinuationHistoryStream extends EventStream<AgentEvent, AgentMessage[]> {
-	#copied = false;
+	#copyAttempted = false;
 	#toolStarted = false;
 	readonly #callerLength: number;
 
@@ -1278,6 +1279,20 @@ class ContinuationHistoryStream extends EventStream<AgentEvent, AgentMessage[]> 
 	) {
 		super(isAgentEndEvent, agentEndMessages);
 		this.#callerLength = callerMessages.length;
+	}
+
+	assertWritableHistory(): void {
+		// Copy-back grows the array and rewrites existing slots. Check both
+		// without publishing provisional messages or invoking caller setters.
+		const target = this.callerMessages;
+		if (!Object.isExtensible(target) || !Object.getOwnPropertyDescriptor(target, "length")?.writable) {
+			throw new TypeError("Continuation history must be extendable");
+		}
+		for (let index = 0; index < target.length; index++) {
+			if (!Object.getOwnPropertyDescriptor(target, index)?.writable) {
+				throw new TypeError(`Continuation history entry ${index} must be writable`);
+			}
+		}
 	}
 
 	override push(event: AgentEvent): void {
@@ -1292,7 +1307,7 @@ class ContinuationHistoryStream extends EventStream<AgentEvent, AgentMessage[]> 
 	}
 
 	override fail(err: unknown): void {
-		if (!this.#copied && !this.done && (this.#toolStarted || this.#holdsProviderExecutedOutput())) {
+		if (!this.#copyAttempted && !this.done && (this.#toolStarted || this.#holdsProviderExecutedOutput())) {
 			try {
 				this.#copyBack();
 			} catch {
@@ -1311,8 +1326,9 @@ class ContinuationHistoryStream extends EventStream<AgentEvent, AgentMessage[]> 
 	}
 
 	#copyBack(): void {
-		if (this.#copied || this.done) return;
-		this.#copied = true;
+		if (this.#copyAttempted || this.done) return;
+		// Retrying a partial copy could shift caller appends twice.
+		this.#copyAttempted = true;
 		// Element-wise rather than a variadic splice: spreading a long history into
 		// call arguments exceeds the engine's argument limit.
 		const messages = this.loopContext.messages;
@@ -5179,6 +5195,8 @@ async function runLoopBody(
 						});
 					}
 				} else {
+					// The caller may have locked history during provider streaming.
+					if (stream instanceof ContinuationHistoryStream) stream.assertWritableHistory();
 					const executionResult = await executeToolCalls(
 						currentContext,
 						message,

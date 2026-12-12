@@ -740,7 +740,7 @@ describe("agent-loop streaming delta snapshot deduplication", () => {
 
 	it("fails the continuation stream instead of completing when history copyback throws", async () => {
 		const model = createMockModel();
-		const callerMessages: Message[] = Object.freeze([createUserMessage("continue")]) as Message[];
+		const callerMessages: Message[] = [createUserMessage("continue")];
 		const reply = createMutableStreamingAssistant(model, "reply");
 		const events: string[] = [];
 		const loop = agentLoopContinue(
@@ -750,6 +750,7 @@ describe("agent-loop streaming delta snapshot deduplication", () => {
 			() => {
 				const stream = new AssistantMessageEventStream();
 				queueMicrotask(() => {
+					Object.freeze(callerMessages);
 					stream.push({ type: "start", partial: reply });
 					stream.push({ type: "done", reason: "stop", message: reply });
 				});
@@ -766,6 +767,46 @@ describe("agent-loop streaming delta snapshot deduplication", () => {
 		expect(caught).toBeInstanceOf(TypeError);
 		expect(events).not.toContain("agent_end");
 		await expect(loop.result()).rejects.toBe(caught);
+	});
+
+	it.each([
+		"frozen",
+		"length",
+		"entry",
+		"during streaming",
+	])("blocks local tools with locked history: %s", async lock => {
+		const call = { type: "toolCall" as const, id: "local-1", name: "increment", arguments: {} };
+		const model = createMockModel({ responses: [{ content: [call] }] });
+		const messages: Message[] = [createUserMessage("increment once")];
+		if (lock === "frozen") Object.freeze(messages);
+		if (lock === "length") Object.defineProperty(messages, "length", { writable: false });
+		if (lock === "entry") Object.defineProperty(messages, 0, { writable: false });
+		let executions = 0;
+		let requests = 0;
+		const tool = {
+			name: call.name,
+			label: "Increment",
+			description: "Increment the counter",
+			parameters: z.object({}),
+			async execute() {
+				executions++;
+				return { content: [{ type: "text" as const, text: "incremented" }], details: {} };
+			},
+		};
+		const loop = agentLoopContinue(
+			{ systemPrompt: [], messages, tools: [tool] },
+			{ model, convertToLlm: history => history as Message[] },
+			undefined,
+			(...args) => {
+				requests++;
+				if (lock === "during streaming") Object.freeze(messages);
+				return model.stream(...args);
+			},
+		);
+		await expect(loop.result()).rejects.toThrow("Continuation history");
+		expect(requests).toBe(lock === "during streaming" ? 1 : 0);
+		expect(executions).toBe(0);
+		expect(messages).toHaveLength(1);
 	});
 
 	it("retains completed local tool history when the next provider request fails", async () => {
