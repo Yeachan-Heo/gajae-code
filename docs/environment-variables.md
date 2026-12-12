@@ -348,6 +348,8 @@ Coordinator MCP currently exposes durable polling/await tools, not push subscrip
 
  Consume `gjc_coordinator_read_coordination_status`, `gjc_coordinator_read_turn`, or bounded `gjc_coordinator_await_turn` for state changes.
 
+The coordinator does not take these from the `.env` of the project it starts in: `GJC_COORDINATOR_MCP_WORKDIR_ROOTS`, `GJC_COORDINATOR_MCP_MUTATIONS` and its older name, and `GJC_COORDINATOR_MCP_FORCE_STOP`. Set them in the MCP host's `env` block, the launching shell, or a user or agent `.env`. Do not repeat them in the project `.env`: a host or shell value that the project declares identically or through a variable reference is ignored, and the gate then stays closed. A user or agent `.env` value applies only when it is the value in effect. `GJC_COORDINATOR_MCP_REQUIRE_WORKTREE` is a restriction: a project `.env` can turn it on but cannot turn it off.
+
 | Variable | Behavior |
 | --- | --- |
 | `GJC_COORDINATOR_MCP_WORKDIR_ROOTS` | Required allowlist for workdir and artifact paths. `gjc setup hermes` renders absolute normalized paths joined with the platform path delimiter (`:` on POSIX, `;` on Windows). The bridge parser also accepts commas, semicolons, and newlines for legacy manual configs. |
