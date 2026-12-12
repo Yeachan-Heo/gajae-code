@@ -626,12 +626,12 @@ These are read as runtime signals; they are usually set by the terminal/OS rathe
 
 | Variable                  | Behavior                                                                              |
 | ------------------------- | ------------------------------------------------------------------------------------- |
-| `GJC_NOTIFICATIONS`       | `0` withholds asks, turn content, and idle markers for the life of the process (see [the SDK guide](./sdk.md) for what is still published); `1` explicitly enables the generic current-session path even without a globally configured adapter. |
+| `GJC_NOTIFICATIONS`       | `0` suppresses automatic managed delivery of asks, turn content, and idle markers at startup. [`/notify on`](./sdk.md#local-notify) can override it for the current session only, subject to normal eligibility and provider or token requirements. `1` explicitly enables the generic current-session path even without a globally configured adapter. |
 | `GJC_NOTIFICATIONS_TOKEN` | An explicit generic current-session opt-in token. It has the same runtime precedence as `GJC_NOTIFICATIONS=1`; it does not supply or override global Telegram credentials. |
 | `GJC_NOTIFICATIONS_STREAM` | `1` forces live assistant-output streaming for this process; `0` / `off` / `false` disables it. Unset or unknown values defer to the global `notifications.telegram.streaming.enabled` preference, which defaults to `true` and activates durable streaming only for a configured Telegram adapter. |
 | `GJC_NOTIFICATIONS_STREAM_INTERVAL_MS` | Minimum interval between live Telegram stream edits; defaults to `500` and clamps to at least `200`. |
 | `GJC_NOTIFICATIONS_TURN_MAX` | Optional finalized turn-text cap for notification streaming; defaults to the bounded full-turn ceiling for split-capable clients. |
-| `GJC_NOTIFY`              | `off` / `0` / `false` suppresses the notification control surface for this process, including completion notifications; global config is untouched and child processes inherit it. It wins over explicit notification opt-in. Use it for non-interactive runs (`gjc -p --no-session`) that must remain silent. |
+| `GJC_NOTIFY`              | `off` / `0` / `false` disables notification controls and completion notifications for this process. Neither `/notify on` nor explicit environment opt-in can override it. Global config is untouched and child processes inherit it. [SDK lifecycle sessions](./sdk.md#local-notify) still publish their identity header under either opt-out. Use it for non-interactive runs (`gjc -p --no-session`) that must remain silent. |
 | `GJC_TUI_WRITE_LOG`        | If set, logs TUI writes to file                                                       |
 | `GJC_HARDWARE_CURSOR`      | If `1`, enables hardware cursor mode                                                  |
 | `GJC_CLEAR_ON_SHRINK`      | If `1`, clears empty rows when content shrinks                                        |
