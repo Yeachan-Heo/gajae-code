@@ -234,16 +234,24 @@ describe("assistant message credential attribution through a real session", () =
 			const credential = credentials[provider];
 			return credential ? { apiKey: credential.access, newCredentials: credential } : null;
 		});
-		const keys = registerProvider(key => key === "fresh-access" ? "ok" : "auth");
+		const keys = registerProvider(key => (key === "fresh-access" ? "ok" : "auth"));
 		const { authStorage, sessionManager, session } = await setup([]);
 		authStorage.setUsageProbeMode("cache-only");
-		await authStorage.set(PROVIDER, ["a", "b"].map(account => ({
-			type: "oauth" as const, access: `access-${account}`, refresh: `refresh-${account}`,
-			accountId: account, expires: Date.now() + 3_600_000,
-		})));
+		await authStorage.set(
+			PROVIDER,
+			["a", "b"].map(account => ({
+				type: "oauth" as const,
+				access: `access-${account}`,
+				refresh: `refresh-${account}`,
+				accountId: account,
+				expires: Date.now() + 3_600_000,
+			})),
+		);
 		const rows = authStorage.exportSnapshot().credentials;
 		const refresh = vi.spyOn(oauth, "refreshOAuthToken").mockResolvedValue({
-			access: "fresh-access", refresh: "fresh-refresh", expires: Date.now() + 3_600_000,
+			access: "fresh-access",
+			refresh: "fresh-refresh",
+			expires: Date.now() + 3_600_000,
 		});
 		await session.prompt("hello");
 		await session.waitForIdle();

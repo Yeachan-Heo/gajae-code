@@ -344,7 +344,9 @@ describe("RemoteAuthCredentialStore SSE integration", () => {
 		};
 		let local = await connect();
 		const refresh = vi.spyOn(oauthUtils, "refreshOAuthToken").mockResolvedValue({
-			access: "rotated-access", refresh: "rotated-refresh", expires: Date.now() + 3_600_000,
+			access: "rotated-access",
+			refresh: "rotated-refresh",
+			expires: Date.now() + 3_600_000,
 		});
 		const complete = vi.spyOn(store!, "completeOAuthRefreshLease").mockImplementation(() => {
 			throw new Error("broker interrupted before commit");
