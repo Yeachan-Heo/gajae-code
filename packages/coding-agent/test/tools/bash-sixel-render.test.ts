@@ -3,12 +3,17 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { RenderResultOptions } from "@gajae-code/agent-core";
 import { KeybindingsManager } from "@gajae-code/coding-agent/config/keybindings";
-import { type IrcSidebarTheme, IrcSplitViewComponent } from "@gajae-code/coding-agent/modes/components/irc-sidebar";
-import { IrcObservationLedger } from "@gajae-code/coding-agent/modes/irc-observation-ledger";
 import { setThemeInstance } from "@gajae-code/coding-agent/modes/theme/theme";
 import { bashToolRenderer } from "@gajae-code/coding-agent/tools/bash";
 import { getOutputBlockContentWidth } from "@gajae-code/coding-agent/tui/output-block";
-import { getKeybindings, ImageProtocol, setKeybindings, TERMINAL, visibleWidth } from "@gajae-code/tui";
+import {
+	getKeybindings,
+	ImageProtocol,
+	setKeybindings,
+	TERMINAL,
+	visibleWidth,
+	withTerminalGraphicsFallback,
+} from "@gajae-code/tui";
 import { sanitizeText } from "@gajae-code/utils";
 import { loadTestTheme } from "../helpers/test-theme";
 
@@ -17,12 +22,6 @@ type MutableTerminalInfo = {
 };
 
 const terminal = TERMINAL as unknown as MutableTerminalInfo;
-
-const sidebarTheme = {
-	fg: (_color: "dim" | "accent", text: string) => text,
-	bold: (text: string) => text,
-	boxSharp: { vertical: "|" },
-} satisfies IrcSidebarTheme;
 
 describe("bashToolRenderer", () => {
 	const originalProtocol = TERMINAL.imageProtocol;
@@ -249,7 +248,7 @@ describe("bashToolRenderer", () => {
 		expect(lines.filter(line => line === sixel)).toHaveLength(1);
 		expect(lines.some(line => line.includes("ctrl+o to expand"))).toBe(false);
 	});
-	it("replaces SIXEL output with bordered text while rendered through the visible IRC split", async () => {
+	it("replaces SIXEL output with bordered text while rendered in a graphics fallback", async () => {
 		terminal.imageProtocol = ImageProtocol.Sixel;
 		const theme = await loadTestTheme();
 		expect(theme).toBeDefined();
@@ -260,15 +259,11 @@ describe("bashToolRenderer", () => {
 			theme!,
 			{ command: "echo sixel" },
 		);
-		const split = new IrcSplitViewComponent(component, new IrcObservationLedger(), sidebarTheme);
-
-		expect(split.render(160).join("\n")).toContain(sixel);
-		split.setVisible(true);
-		const visible = split.render(160).join("\n");
-		expect(visible.match(/\[SIXEL image hidden while IRC sidebar is visible\]/g)).toHaveLength(1);
+		expect(component.render(160).join("\n")).toContain(sixel);
+		const visible = withTerminalGraphicsFallback(() => component.render(160).join("\n"));
+		expect(visible.match(/\[SIXEL image hidden in this layout\]/g)).toHaveLength(1);
 		expect(visible).not.toContain("\x1bP");
-		split.setVisible(false);
-		expect(split.render(160).join("\n")).toContain(sixel);
+		expect(component.render(160).join("\n")).toContain(sixel);
 	});
 
 	it("highlights every line of a multi-line bash command in renderResult", async () => {

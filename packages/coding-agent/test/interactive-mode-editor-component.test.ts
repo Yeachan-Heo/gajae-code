@@ -20,7 +20,6 @@ import type {
 } from "../src/extensibility/extensions";
 import { CustomEditor } from "../src/modes/components/custom-editor";
 import { HookSelectorComponent } from "../src/modes/components/hook-selector";
-import { computeIrcWorkLaneWidths, IrcSplitViewComponent } from "../src/modes/components/irc-sidebar";
 import { resolveWelcomeIntroTickMs, WelcomeComponent } from "../src/modes/components/welcome";
 import { ExtensionUiController } from "../src/modes/controllers/extension-ui-controller";
 import { SelectorController } from "../src/modes/controllers/selector-controller";
@@ -361,24 +360,16 @@ describe("InteractiveMode.setEditorComponent", () => {
 		expect(lines.join("\n")).not.toContain("›");
 	});
 
-	it("keeps transcript anchoring registered across live IRC sidebar settings", () => {
+	it("keeps transcript anchoring registered across IRC session resets", () => {
 		const setViewportAnchor = vi.spyOn(mode.ui, "setViewportAnchorComponent");
 		mode.settings.set("irc.enabled", true);
-		mode.settings.set("irc.sidebar.enabled", true);
-		mode.applyIrcSidebarAvailability(true);
-		mode.toggleIrcSidebar();
-		mode.settings.set("irc.sidebar.enabled", false);
-		mode.applyIrcSidebarAvailability(false);
+		mode.resetIrcSession();
 		expect(setViewportAnchor).not.toHaveBeenCalled();
 	});
 
 	it("captures a null resolved toggle key from an explicitly empty binding and suppresses the live hint", () => {
 		mode.settings.set("irc.enabled", true);
-		mode.settings.set("irc.sidebar.enabled", true);
-		mode.applyIrcSidebarAvailability(true);
-		vi.spyOn(mode.keybindings, "getKeys").mockImplementation(action =>
-			action === "app.irc.sidebar.toggle" ? [] : [],
-		);
+		vi.spyOn(mode.keybindings, "getKeys").mockImplementation(action => (action === "app.hub.irc.open" ? [] : []));
 
 		const arrival = mode.captureIrcArrivalSnapshot();
 		expect(arrival.resolvedToggleKey).toBeNull();
@@ -395,58 +386,29 @@ describe("InteractiveMode.setEditorComponent", () => {
 			arrival,
 		);
 		const rendered = components.flatMap(component => component.render(120)).map(line => Bun.stripANSI(line));
-		expect(rendered.join("\n")).not.toContain("opens sidebar");
+		expect(rendered.join("\n")).not.toContain("opens Agent Hub: IRC");
 	});
 
 	it("suppresses a toggle hint when a built-in editor action owns the configured key", () => {
 		mode.settings.set("irc.enabled", true);
-		mode.settings.set("irc.sidebar.enabled", true);
-		mode.applyIrcSidebarAvailability(true);
 		vi.spyOn(mode.keybindings, "getKeys").mockImplementation(action =>
-			action === "app.irc.sidebar.toggle" ? ["ctrl+c", "alt+i"] : [],
+			action === "app.hub.irc.open" ? ["ctrl+c", "alt+i"] : [],
 		);
 		vi.spyOn(mode.editor, "hasActionKey").mockImplementation(key => key === "ctrl+c");
 
 		expect(mode.captureIrcArrivalSnapshot().resolvedToggleKey).toBe("alt+i");
 	});
 
-	it("preserves requested IRC visibility across the exact width boundary round trip", async () => {
+	it("keeps transcript and todos full width across terminal width round trips", async () => {
 		vi.spyOn(mode.ui, "start").mockImplementation(() => {});
 		await mode.init();
-		mode.settings.set("irc.enabled", true);
-		mode.settings.set("irc.sidebar.enabled", true);
-		mode.applyIrcSidebarAvailability(true);
-		mode.toggleIrcSidebar();
 		mode.addMessageToChat({ role: "user", content: "anchored transcript", timestamp: 1 });
-
-		const split = mode.ui.children.find(component => component instanceof IrcSplitViewComponent);
-		if (!(split instanceof IrcSplitViewComponent)) throw new Error("Expected IRC split in the production root");
-		for (const columns of [64, 65, 80, 120, 160, 120, 80, 65, 64]) {
-			forceTerminalSize(mode, columns, 24);
-			const arrival = mode.captureIrcArrivalSnapshot();
-			const layout = computeIrcWorkLaneWidths(columns, arrival.panelVisible);
-			const rendered = mode.ui.render(columns).map(stripRenderControls);
-			const splitLines = split.render(columns).map(stripRenderControls);
-			expect(arrival.panelRequestedVisible).toBe(true);
-			expect(arrival.panelVisible).toBe(columns >= 65);
-			expect(layout.leftWidth + layout.separatorWidth + layout.rightWidth).toBe(columns);
-			expect(layout.separatorWidth === 3).toBe(columns >= 65);
-			expect(splitLines.some(line => line.includes(theme.boxSharp.vertical))).toBe(columns >= 65);
-			expect(rendered.every(line => visibleWidth(line) <= columns)).toBe(true);
-		}
-	});
-	it("keeps todos in the transcript lane without changing the production root order", async () => {
-		await mode.init();
-		mode.settings.set("irc.enabled", true);
-		mode.settings.set("irc.sidebar.enabled", true);
-		mode.applyIrcSidebarAvailability(true);
-		mode.toggleIrcSidebar();
-		mode.setTodos([{ content: "A long todo that must not occupy IRC cells", status: "in_progress" }]);
-
+		mode.setTodos([{ content: "A long todo that uses the full terminal width", status: "in_progress" }]);
 		const root = mode.ui.children;
-		const splitIndex = root.findIndex(component => component instanceof IrcSplitViewComponent);
-		expect(root.slice(splitIndex, splitIndex + 10)).toEqual([
-			root[splitIndex],
+		const transcriptIndex = root.indexOf(mode.chatContainer);
+		expect(transcriptIndex).toBeGreaterThanOrEqual(0);
+		expect(root.slice(transcriptIndex, transcriptIndex + 10)).toEqual([
+			mode.chatContainer,
 			mode.pendingMessagesContainer,
 			mode.statusContainer,
 			mode.todoContainer,
@@ -457,12 +419,18 @@ describe("InteractiveMode.setEditorComponent", () => {
 			mode.petFloorContainer,
 			mode.hookWidgetContainerBelow,
 		]);
-		expect(mode.todoContainer.render(65).every(line => visibleWidth(line) <= 32)).toBe(true);
-
-		forceTerminalSize(mode, 64, 24);
-		expect(mode.todoContainer.render(64).some(line => visibleWidth(line) > 32)).toBe(true);
-		forceTerminalSize(mode, 80, 24);
-		expect(mode.todoContainer.render(80).every(line => visibleWidth(line) <= 47)).toBe(true);
+		const renderTranscript = vi.spyOn(mode.chatContainer, "render");
+		for (const columns of [64, 65, 80, 120, 160, 120, 80, 65, 64]) {
+			forceTerminalSize(mode, columns, 24);
+			renderTranscript.mockClear();
+			const rendered = mode.ui.render(columns).map(stripRenderControls);
+			expect(renderTranscript).toHaveBeenCalledWith(columns);
+			expect(rendered.join("\n")).toContain("anchored transcript");
+			expect(rendered.every(line => visibleWidth(line) <= columns)).toBe(true);
+			const todos = mode.todoContainer.render(columns);
+			expect(todos.every(line => visibleWidth(line) <= columns)).toBe(true);
+			expect(todos.some(line => visibleWidth(line) > 32)).toBe(true);
+		}
 	});
 	it("expands the todo HUD from the collapsed five-task view and back", async () => {
 		await mode.init();
@@ -665,30 +633,27 @@ describe("InteractiveMode.setEditorComponent", () => {
 		}
 	});
 
-	it("suppresses the toggle hint when the panel is requested-open but yielded at narrow width", () => {
+	it("keeps the bound Hub hint available at narrow terminal widths", () => {
 		mode.settings.set("irc.enabled", true);
-		mode.settings.set("irc.sidebar.enabled", true);
-		mode.applyIrcSidebarAvailability(true);
-		mode.toggleIrcSidebar();
 		forceTerminalSize(mode, 64, 24);
+		vi.spyOn(mode.keybindings, "getKeys").mockImplementation(action =>
+			action === "app.hub.irc.open" ? ["alt+i"] : [],
+		);
+		vi.spyOn(mode.editor, "hasActionKey").mockReturnValue(false);
 
 		const arrival = mode.captureIrcArrivalSnapshot();
-		expect(arrival.panelVisible).toBe(false);
-		expect(arrival.panelRequestedVisible).toBe(true);
+		expect(arrival).toEqual({ resolvedToggleKey: "alt+i" });
 
-		const record = mode.ircLedger.observe(
-			{
-				observationId: "yielded-panel-arrival",
-				kind: "incoming",
-				from: "worker",
-				to: "you",
-				text: "no misleading hint",
-				timestamp: 1,
-			},
-			arrival.panelVisible,
-		);
+		const record = mode.ircLedger.observe({
+			observationId: "yielded-panel-arrival",
+			kind: "incoming",
+			from: "worker",
+			to: "you",
+			text: "no misleading hint",
+			timestamp: 1,
+		});
 		if (!record) throw new Error("Expected yielded-panel observation to be retained");
-		expect(record.mode).toBe("persistent");
+		expect(mode.ircLedger.getHistoryRecords()).toEqual([record]);
 
 		const components = mode.addLiveIrcObservationToChat(
 			{
@@ -702,7 +667,7 @@ describe("InteractiveMode.setEditorComponent", () => {
 			arrival,
 		);
 		const rendered = components.flatMap(component => component.render(120)).map(line => Bun.stripANSI(line));
-		expect(rendered.join("\n")).not.toContain("opens sidebar");
+		expect(rendered.join("\n")).toContain("opens Agent Hub: IRC");
 	});
 
 	it("marks only durable transcript messages as viewport-anchor eligible", async () => {
@@ -728,40 +693,16 @@ describe("InteractiveMode.setEditorComponent", () => {
 		expect(statusRow).toBeGreaterThanOrEqual(0);
 		expect(rendered.anchors[statusRow]).toBeNull();
 
-		mode.settings.set("irc.enabled", true);
-		mode.settings.set("irc.sidebar.enabled", true);
-		mode.applyIrcSidebarAvailability(true);
-		mode.toggleIrcSidebar();
-		const visibleSplit = mode.ui.renderWithViewportAnchors(80);
-		const visibleDurable = visibleSplit.anchors.findIndex(anchor => anchor?.id === durableId);
-		expect(visibleDurable).toBeGreaterThanOrEqual(0);
-		expect(visibleSplit.anchors[visibleDurable]).not.toBeNull();
-
-		mode.applyIrcSidebarAvailability(false);
-		const temporarilyUnavailable = mode.ui.renderWithViewportAnchors(80);
-		const temporaryRow = temporarilyUnavailable.anchors.findIndex(anchor => anchor?.id === durableId);
-		expect(temporaryRow).toBeGreaterThanOrEqual(0);
-		expect(temporarilyUnavailable.anchors[temporaryRow]).not.toBeNull();
-		mode.applyIrcSidebarAvailability(true);
-		const restoredVisible = mode.ui.renderWithViewportAnchors(80);
-		const restoredRow = restoredVisible.anchors.findIndex(anchor => anchor?.id === durableId);
-		expect(restoredRow).toBeGreaterThanOrEqual(0);
-		expect(restoredVisible.anchors[restoredRow]).not.toBeNull();
-
-		mode.settings.set("irc.sidebar.enabled", false);
-		mode.applyIrcSidebarAvailability(false);
-		const hiddenSplit = mode.ui.renderWithViewportAnchors(80);
-		const hiddenDurable = hiddenSplit.anchors.findIndex(anchor => anchor?.id === durableId);
-		expect(hiddenDurable).toBeGreaterThanOrEqual(0);
-		expect(hiddenSplit.anchors[hiddenDurable]).not.toBeNull();
-
-		mode.settings.set("irc.enabled", false);
-		mode.settings.set("irc.sidebar.enabled", true);
-		mode.applyIrcSidebarAvailability(false);
-		const unavailable = mode.ui.renderWithViewportAnchors(80);
-		const unavailableRow = unavailable.anchors.findIndex(anchor => anchor?.id === durableId);
-		expect(unavailableRow).toBeGreaterThanOrEqual(0);
-		expect(unavailable.anchors[unavailableRow]).not.toBeNull();
+		for (const columns of [64, 80, 120]) {
+			forceTerminalSize(mode, columns, 24);
+			const fullWidth = mode.ui.renderWithViewportAnchors(columns);
+			const durableRow = fullWidth.anchors.findIndex(anchor => anchor?.id === durableId);
+			expect(durableRow).toBeGreaterThanOrEqual(0);
+			expect(fullWidth.anchors[durableRow]).not.toBeNull();
+		}
+		mode.resetIrcSession();
+		const afterReset = mode.ui.renderWithViewportAnchors(80);
+		expect(afterReset.anchors.some(anchor => anchor?.id === durableId)).toBe(true);
 	});
 
 	it("keeps duplicate transcript occurrences distinct and stable across rebuild", () => {

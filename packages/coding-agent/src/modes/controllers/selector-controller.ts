@@ -116,6 +116,7 @@ function credentialStoreOperationError(action: "Login" | "Logout", error: unknow
 	return `${action} failed: credential store operation failed${typeof code === "string" ? ` (${code})` : ""}.`;
 }
 
+import { sessionSubsessions } from "../../sdk/subsession-bootstrap";
 import {
 	filterAutoImportOAuthCredentials,
 	formatDiscoverySummary,
@@ -175,7 +176,6 @@ import {
 import type { PetMode } from "../components/gajae-pet-widget";
 import { HistorySearchComponent } from "../components/history-search";
 import { HookSelectorComponent } from "../components/hook-selector";
-import { JobsOverlayComponent } from "../components/jobs-overlay";
 import { ModelSelectorComponent } from "../components/model-selector";
 import { OAuthSelectorComponent } from "../components/oauth-selector";
 import { isPetAvailable } from "../components/pet-capability";
@@ -197,11 +197,11 @@ import {
 	heldSessionWarningDialog,
 	SESSION_HOST_WAITING_MESSAGE,
 } from "../components/session-held-warning";
+import { type HubTab, SessionHub } from "../components/session-hub";
 import { SessionObserverOverlayComponent, steerFocusedSubagent } from "../components/session-observer-overlay";
 import { SessionSelectorComponent } from "../components/session-selector";
 import { dashboardSessions, SessionsDashboardComponent } from "../components/sessions-dashboard";
 import { SettingsSelectorComponent } from "../components/settings-selector";
-import { TasksPaneComponent } from "../components/tasks-pane";
 import { ThemeSelectorComponent } from "../components/theme-selector";
 import { ThinkingSelectorComponent } from "../components/thinking-selector";
 import { ToolExecutionComponent } from "../components/tool-execution";
@@ -212,7 +212,6 @@ import { UserMessageSelectorComponent } from "../components/user-message-selecto
 import type { JobsObserver } from "../jobs-observer";
 import type { SessionObserverRegistry } from "../session-observer-registry";
 import { buildOAuthLoginAnchor, createOAuthUrlCopyLease } from "../shared/oauth-url-copy";
-import type { TasksAggregator } from "../tasks-aggregator";
 import type { TranscriptItemRegistry } from "../transcript-item-registry";
 import { resolveExplicitUiLanguage, type UiLanguage } from "../ui-language";
 import { acquireResumeProgressLease, type ResumeProgressLease } from "../utils/ui-helpers";
@@ -289,8 +288,6 @@ export class SelectorController {
 	#transcriptViewer?: TranscriptViewerOverlay;
 	#sessionsDashboardOpen = false;
 	#sessionsDashboard?: SessionsDashboardComponent;
-	#tasksPane?: TasksPaneComponent;
-	#closeTasksPane?: () => void;
 
 	#credentialAutoImportStateStore?: CredentialAutoImportStateStore;
 
@@ -1558,14 +1555,6 @@ export class SelectorController {
 				this.ctx.ui.requestRender();
 				break;
 			}
-			case "irc.enabled":
-			case "irc.sidebar.enabled":
-				this.ctx.applyIrcSidebarAvailability(
-					this.ctx.session.settings.get("irc.enabled") === true &&
-						this.ctx.session.settings.get("irc.sidebar.enabled") === true,
-				);
-				break;
-
 			// Provider settings - update runtime preferences
 			case "providers.webSearch":
 				if (typeof value === "string" && isSearchProviderPreference(value)) {
@@ -2255,7 +2244,7 @@ export class SelectorController {
 						branchFailure ??= error;
 					}
 					try {
-						this.ctx.resetIrcSidebarSession();
+						this.ctx.resetIrcSession();
 						this.ctx.resetObserverRegistry();
 						this.#refreshSessionTerminalTitle();
 						this.ctx.statusLine.invalidate();
@@ -2536,7 +2525,7 @@ export class SelectorController {
 		if (!detached) {
 			return false;
 		}
-		this.ctx.resetIrcSidebarSession();
+		this.ctx.resetIrcSession();
 
 		this.#refreshSessionTerminalTitle();
 
@@ -2684,7 +2673,7 @@ export class SelectorController {
 			progressLease.clear();
 			this.#clearTransientSessionUi({ restoreBackground: false, clearSpecializedLoaders: true });
 			const switchingToDifferentSession = previousSessionId !== this.ctx.sessionManager.getSessionId();
-			if (switchingToDifferentSession) this.ctx.resetIrcSidebarSession();
+			if (switchingToDifferentSession) this.ctx.resetIrcSession();
 			this.#refreshSessionTerminalTitle();
 			this.ctx.updateEditorBorderColor();
 
@@ -3404,7 +3393,13 @@ export class SelectorController {
 		});
 	}
 
-	showSessionObserver(registry: SessionObserverRegistry): void {
+	showSessionObserver(registry: SessionObserverRegistry, jobs?: JobsObserver, initial?: HubTab, id?: string): void {
+		const parent = this.ctx.session;
+		const service = sessionSubsessions(parent);
+		const hosted = () =>
+			this.ctx.session === parent && !parent.isDisposed && service === sessionSubsessions(parent)
+				? (service?.focusRoster() ?? [])
+				: [];
 		const observeKeys = this.ctx.keybindings.getKeys("app.session.observe");
 		let cleanup: (() => void) | undefined;
 		let overlayHandle: OverlayHandle | undefined;
@@ -3416,24 +3411,48 @@ export class SelectorController {
 			this.ctx.ui.requestRender();
 		};
 
-		const selector = new SessionObserverOverlayComponent(registry, done, observeKeys, {
+		const selector = new SessionObserverOverlayComponent(registry, done, [], {
+			startOnRoster: true,
+			hosted,
+			service,
 			requestRender: () => this.ctx.ui.requestRender(),
-			intervene: (id, text) =>
-				steerFocusedSubagent(this.ctx.session.getAsyncJobManager(), this.ctx.session.getAgentId(), id, text),
+			intervene: async (id, text) => {
+				if (this.ctx.session !== parent || parent.isDisposed) throw new Error("Parent session unavailable.");
+				await steerFocusedSubagent(parent.getAsyncJobManager(), parent.getAgentId(), id, text);
+			},
 		});
 
-		cleanup = registry.onChange(() => {
+		const refresh = () => {
 			selector.refreshFromRegistry();
 			this.ctx.ui.requestRender();
-		});
+		};
+		const offTask = registry.onChange(refresh);
+		const offHosted = service?.onRosterChange(refresh);
+		cleanup = () => {
+			selector.dispose();
+			offTask();
+			offHosted?.();
+		};
 
-		overlayHandle = this.ctx.ui.showOverlay(selector, {
+		const hub = new SessionHub(
+			selector,
+			this.ctx.ircLedger,
+			jobs,
+			observeKeys,
+			{
+				close: done,
+				requestRender: () => this.ctx.ui.requestRender(),
+			},
+			initial,
+			id,
+		);
+		overlayHandle = this.ctx.ui.showOverlay(hub, {
 			anchor: "bottom-center",
 			width: "100%",
 			maxHeight: "100%",
 			margin: 0,
 		});
-		this.ctx.ui.setFocus(selector);
+		this.ctx.ui.setFocus(hub);
 		this.ctx.ui.requestRender();
 	}
 
@@ -3523,70 +3542,5 @@ export class SelectorController {
 			this.ctx.ui.setFocus(overlay);
 			this.ctx.ui.requestRender();
 		});
-	}
-
-	/**
-	 * Jobs overlay: navigate ongoing monitor + cron jobs (Monitors then Crons,
-	 * newest-first), drill into per-type detail, and cancel/delete with a y/N
-	 * confirm. Built from nested SelectLists (list -> detail -> confirm) so focus
-	 * stays on the active SelectList.
-	 */
-	showJobsOverlay(observer: JobsObserver): void {
-		let overlay: JobsOverlayComponent | undefined;
-		const close = () => {
-			this.ctx.editorContainer.clear();
-			this.ctx.editorContainer.addChild(this.ctx.editor);
-			this.ctx.ui.setFocus(this.ctx.editor);
-			this.ctx.ui.requestRender();
-		};
-		overlay = new JobsOverlayComponent(observer, {
-			close,
-			requestRender: () => {
-				if (overlay) this.ctx.ui.setFocus(overlay.getFocus());
-				this.ctx.ui.requestRender();
-			},
-		});
-		// The composer is reusable across overlays; detach it before clearing so
-		// clear() disposes only the transient overlay, not the editor's
-		// tab-width listener / paste state (disposal is terminal).
-		this.ctx.editorContainer.detachChild(this.ctx.editor);
-		this.ctx.editorContainer.clear();
-		this.ctx.editorContainer.addChild(overlay);
-		this.ctx.ui.setFocus(overlay.getFocus());
-		this.ctx.ui.requestRender();
-	}
-
-	showTasksPane(aggregator: TasksAggregator): void {
-		if (this.#closeTasksPane) {
-			this.#closeTasksPane();
-			return;
-		}
-		let unsubscribe: (() => void) | undefined;
-		const close = () => {
-			unsubscribe?.();
-			this.#tasksPane = undefined;
-			this.#closeTasksPane = undefined;
-			this.ctx.editorContainer.clear();
-			this.ctx.editorContainer.addChild(this.ctx.editor);
-			this.ctx.ui.setFocus(this.ctx.editor);
-			this.ctx.ui.requestRender();
-		};
-		this.#closeTasksPane = close;
-		this.#tasksPane = new TasksPaneComponent(aggregator, {
-			close,
-			requestRender: () => {
-				if (this.#tasksPane) this.ctx.ui.setFocus(this.#tasksPane.getFocus());
-				this.ctx.ui.requestRender();
-			},
-		});
-		unsubscribe = aggregator.onChange(() => this.#tasksPane?.refresh());
-		// The composer is reusable across overlays; detach it before clearing so
-		// clear() disposes only the transient pane, not the editor's
-		// tab-width listener / paste state (disposal is terminal).
-		this.ctx.editorContainer.detachChild(this.ctx.editor);
-		this.ctx.editorContainer.clear();
-		this.ctx.editorContainer.addChild(this.#tasksPane);
-		this.ctx.ui.setFocus(this.#tasksPane.getFocus());
-		this.ctx.ui.requestRender();
 	}
 }

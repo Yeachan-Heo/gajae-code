@@ -134,6 +134,158 @@ A running session publishes an implementation-private credential record for Brok
 
 Broker and Router validate process identity, endpoint generation, incarnation, and file integrity before attachment, and fail closed on stale or uncertain state.
 
+### Parent-owned subsession admission and inherited context
+
+The internal subsession service requires one authenticated parent-to-Broker
+connection before its first spawn attempt and retains that connection through
+child cleanup and service disposal. This is separate from Router attachment:
+viewing a child never owns it or keeps it independent of its parent. The master
+CLI's short-lived `dispatchSpawnGlobal` connection and master-only admission are
+unchanged.
+
+Internal `subsession.enroll` verifies the private bootstrap grant against its
+exact live host. Broker transport supplies an opaque process-local socket
+identity to the dispatcher; request payloads cannot supply that identity.
+Disconnect or replacement permanently revokes the connection lease, invalidates
+unfinished context-install commits, and aborts its cancellation signal. A child
+bound to that lease becomes eligible for the existing orphan-grace reaper even
+while the old parent endpoint remains live. Neither a new grant nor a reconnect
+transfers an existing child; Broker restart also loses these live leases.
+
+Internal `subsession.spawn` accepts only a task, absolute cwd and idempotency key
+on that enrolled connection. The Broker checks the live connection lease first,
+then re-challenges the exact parent grant for the requested cwd and its current
+credential-free execution snapshot. Payload owner IDs or capabilities cannot
+select authority. Admission enters the existing durable spawn driver; it does
+not grant master authority or introduce another launcher.
+
+The Broker admits at most **four hosted children per root parent**. Its serialized
+durable claim reserves a slot before launch or seed, including starting children
+without a registered endpoint. Idle, uncertain and closing hosts retain slots
+across Broker restart; finishing a turn does not free one. Capacity rejection
+names the cap and instructs the caller to close a child and wait for confirmed
+host release. Proven close, including close after failed context installation,
+releases a reusable slot. Same-key replay does not consume another slot. Nested
+enrollment remains disabled, so the enrolled top-level parent is the root.
+
+The parent launch path inherits only an explicit platform environment allowlist,
+not Broker provider keys, auth-broker tokens or arbitrary environment values.
+The child starts with an inherited-context-required barrier: controls other than
+close and local turns are denied until installation. A private, signed, single-use
+frame binds the child session, connection lease and parent grant epoch. The child
+also checks its pinned model, agent directory and credential-store fingerprint.
+No API keys or OAuth credentials are sent in this frame, launch request or public
+spawn receipt. Private frames are excluded from request observers and replay.
+
+Only independently discoverable persisted authentication is supported. Runtime
+keys, credential selectors/preferences, command-backed keys, injected auth and
+client-backed permission/tool authority fail closed with an actionable refusal.
+Child credential lookup is restricted to the inherited provider and persisted
+store; it cannot fall back to environment or runtime keys. The inherited tool
+allowlist is immutable at execution, including nested tool dispatch. Read-only,
+restricted or plan parents narrow children to `read`, `find` and `search`; changing
+child mode or tool discovery cannot lift that ceiling. Nested hosted enrollment
+is not enabled in this phase.
+
+Ownership becomes visible only after installation and a final live-lease check
+inside the durable publication barrier. The seed follows installation and another
+lease check. Unsupported host hello rejects without sending the context frame;
+failed or missing installation closes the exact launched substrate. The Broker
+exchange is bounded to two seconds, and a child whose Broker disappears before
+installation shuts down after its own ten-second installation deadline.
+
+Internal `subsession.seed.abort` uses the enrolled parent socket and the exact
+child session, seed command and turn IDs. The Broker rejects foreign leases and
+non-seed correlations before contacting the child. A signed private control binds
+the installed child/lease/grant epoch to that exact SDK run token; the host checks
+the signature and the session compares and cancels the run synchronously. An ended
+seed cannot select an unrelated human successor. Private authorization payloads
+are excluded from request observers and replay. This is not generic operator
+authority: public `turn.abort` and `turn.steer` behavior is unchanged.
+
+Lease revocation requests the same scoped cancellation, including revocation while
+seed acceptance is pending. A lost acceptance response is reconciled by its exact
+client reference before cancellation; unknown correlation never licenses a broad
+abort. Pre-send revocation fences the prompt at the endpoint exchange. Cancellation
+acknowledges a request, not proven host release: it does not free a capacity slot,
+and durable turn results remain the completion authority. Orphan reaping still
+owns eventual exact host cleanup.
+
+Internal `subsession.close` accepts only an exact child session ID on the enrolled
+parent socket. The ID selects a durable claim, not authority: the Broker requires
+that claim's current connection-owned lease and parent authority before invoking
+the existing exact substrate close. Unenrolled, foreign and revoked connections
+cannot close the child, and payload lease/owner fields are rejected. Concurrent
+requests join one close attempt; completed close replays without another signal.
+Only confirmed host release returns `closed` and frees the root slot. Unproven
+release returns `uncertain`, retains the slot, and can be retried by the same live
+owner. Lease revocation continues through scoped seed abort and orphan reaping;
+attachment cannot re-adopt a child. Public `session.close`, master admission and
+their existing lifecycle semantics are unchanged. This Broker-only operation
+adds no native host frame or public schema version.
+
+`RouterSubsessionParentAuthority` now supplies the concrete child capability to
+the service. Eligible top-level interactive CLI sessions with an SDK host and
+owned async job manager bind one internal service to the current session. Its
+observer Router starts lazily, admitting only child IDs confirmed on the same
+persistent parent connection. Internal `subsession.child`
+returns the owning connection's complete host pin; the Router matches generation,
+PID/incarnation, cwd and state root before retaining the exact attachment and its
+transport connection identity. Attachment replacement fails closed rather than
+adopting a successor. Each request checks parent authority and its pinned transport;
+losing observation does not remove the owner's Broker-only cleanup capability.
+
+Internal `subsession.turn.prepare` reserves a Broker-generated, bounded, replayable
+client reference on the owning lease before a Router prompt. `subsession.turn.abort`
+requires that reservation and independently reconciles Q26 against the exact child
+pin before comparing command/turn IDs. Caller-provided lease fields, foreign
+connections and unknown correlations are rejected. Confirmed cancellation replays
+without another abort; an already-ended run is a no-op. The existing signed scoped
+abort performs the atomic run comparison, never public `turn.abort`. Prompt and
+steer references, result selectors and bounded transcript continuations stay local
+to the child capability. Attachment notifications only wake result reconciliation.
+
+Seed and prompt submissions reserve local job capacity before dispatch. Each
+accepted turn gets one generic async task observation, not a Task subagent record
+or live handle. Q26 reconciliation drives completion delivery without embedding
+child text. Cancelling observation does not signal a process or cancel the turn.
+Session transition and disposal retire the service, close owned children through
+the parent connection and stop the Router. Connection loss retires observation;
+orphan cleanup remains Broker-owned.
+
+The service's persistence gate snapshots the resolved parent session manager and
+trusted `CreateAgentSessionOptions.allowPersistedChildren` at construction. An
+in-memory parent cannot spawn a saved child without explicit consent; rejection
+happens before Broker enrollment or admission and explains transcript persistence
+and discoverability. Saved parents need no additional consent. CLI parsing accepts
+the invocation-only `--allow-persisted-children` switch, but it is intentionally
+hidden from help/catalogs until hosted children are usable. Environment,
+settings and spawn payloads cannot grant consent. Consent does not bypass Broker
+ownership, policy, context or capacity checks. Print/ACP consent remains deferred.
+
+The discoverable `subsession` tool is limited to eligible interactive CLI
+parents using the SDK WebSocket host, persisted credentials and the CLI's own
+store and identity-registration extension. No service is offered through the
+notification adapter, to nested sessions, or outside the parent's tool selection.
+The grant rechecks live credentials and policy at spawn. The child cannot use
+`subsession` recursively. Runtime keys, credential selectors, custom tool
+registrations and unsupported authority overrides are not transferable.
+
+`spawn` takes a prompt and optional label. Keep the returned `handle` and
+`initialTurn` together. `prompt` returns a new turn; `steer` targets an exact
+turn. `read` pages the transcript or returns one specified result, `wait` times
+out without cancelling, `cancel` requires explicit `turn` or `session` scope,
+and `list` pages only this parent's records. A new tool call is not a replay:
+after uncertain delivery, reconcile rather than spawning again.
+
+This is additive internal wire only, not a public operation/schema or wire-version
+change. The native positive path depends on #8378 (`parent_capability_verify_v1`
+and `inherited_context_install_v1`); an older native host fails closed. The scoped
+abort uses the existing control envelope, not a new native frame. The
+current tests distinguish real loopback transport and AgentSession tool
+guards/run cancellation from injected substrate/provider fixtures; they are not separate-host
+provider acceptance evidence.
+
 ### Internal broker launch isolation
 
 When the SDK starts its default internal broker or session host from the published TypeScript source, GJC uses a fixed Bun launch policy: `--no-env-file`, a product-owned empty `bunfig.toml`, absolute product entrypoint paths, and no inherited `BUN_OPTIONS`, `BUN_INSPECT_PRELOAD`, or mutable compiled-mode markers. The broker bootstraps from the product SDK directory; a session host runs with the lifecycle-authorized workspace as its process cwd.

@@ -1,0 +1,168 @@
+import { describe, expect, test } from "bun:test";
+import * as path from "node:path";
+import { getBundledModel } from "@gajae-code/ai";
+import { getProjectDir, setProjectDir, TempDir } from "@gajae-code/utils";
+import { AsyncJobManager } from "../src/async/job-manager";
+import { parseArgs } from "../src/cli/args";
+import { Settings } from "../src/config/settings";
+import { runRootCommand } from "../src/main";
+import { createParentCapabilityGrant } from "../src/sdk/broker/parent-capability";
+import { registerParentHostCleanup, SessionSdkSessionRuntime } from "../src/sdk/host/session-runtime";
+import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "../src/sdk/session";
+import { bindSessionSubsessions, sessionSubsessions } from "../src/sdk/subsession-bootstrap";
+import { SubsessionService } from "../src/sdk/subsession-service";
+import type { AgentSession } from "../src/session/agent-session";
+import { AuthStorage } from "../src/session/auth-storage";
+import { SessionManager } from "../src/session/session-manager";
+import { EventBus } from "../src/utils/event-bus";
+
+const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+if (!model) throw new Error("Expected bundled test model");
+
+async function captureOptions(dir: string, flags: string[]): Promise<CreateAgentSessionOptions> {
+	const previous = getProjectDir();
+	setProjectDir(dir);
+	const auth = await AuthStorage.create(path.join(dir, "auth.db"));
+	const settings = await Settings.loadForScope({ cwd: dir, agentDir: dir });
+	settings.override("marketplace.autoUpdate", "off");
+	settings.override("startup.checkUpdate", false);
+	let captured: CreateAgentSessionOptions | undefined;
+	try {
+		// Print captures trusted CLI options without starting an interactive host.
+		await runRootCommand(
+			parseArgs(["--print", "--no-session", "--no-tools", "--no-lsp", "--no-skills", "--no-rules", ...flags]),
+			[],
+			{
+				createAgentSession: async options => {
+					captured = options;
+					return {
+						session: {
+							sessionId: "consent-startup",
+							model,
+							dispose: async () => {},
+							subscribe: () => () => {},
+						} as unknown as AgentSession,
+						extensionsResult: {},
+						setToolUIContext: () => {},
+						eventBus: new EventBus(),
+					} as unknown as CreateAgentSessionResult;
+				},
+				discoverAuthStorage: async () => auth,
+				settings,
+				suppressProcessExit: true,
+				initTheme: async () => {},
+				readPipedInput: async () => undefined,
+				runStartupCredentialAutoImportIfNeeded: async () => undefined,
+				getChangelogForDisplay: async () => undefined,
+				runPrintMode: async () => {},
+			},
+		);
+	} finally {
+		auth.close();
+		setProjectDir(previous);
+	}
+	if (!captured) throw new Error("Session options were not captured");
+	return captured;
+}
+
+function admission(options: CreateAgentSessionOptions) {
+	const attempts: string[] = [];
+	const service = new SubsessionService(
+		{
+			spawn: async () => {
+				attempts.push("spawn");
+				throw new Error("existing authority gate");
+			},
+		},
+		{
+			connect: async () => {
+				attempts.push("connect");
+			},
+			assertCurrent: () => {
+				attempts.push("assertCurrent");
+			},
+			close: async () => {},
+		},
+		options,
+	);
+	return { service, attempts };
+}
+
+describe("trusted persisted-child consent startup", () => {
+	test("host shutdown fences the bound service and joins transition cleanup", async () => {
+		using temp = TempDir.createSync("@gjc-parent-host-");
+		const cwd = temp.path();
+		const sessionManager = SessionManager.inMemory(cwd);
+		const sessionId = sessionManager.getSessionId();
+		const grant = await createParentCapabilityGrant(sessionId, cwd);
+		let transition: (() => Promise<void> | void) | undefined;
+		const session = {
+			registerToolSessionTransitionCleanup(cleanup: () => Promise<void> | void) {
+				transition = cleanup;
+			},
+		} as unknown as AgentSession;
+		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const cleanup = bindSessionSubsessions(session, {
+			agentDir: cwd,
+			cwd,
+			sessionManager,
+			grant,
+			allowPersistedChildren: true,
+			jobs: { manager, ownerId: sessionId },
+		});
+		const verify = grant.verify.bind(grant);
+		registerParentHostCleanup(verify, cleanup);
+		const runtime = new SessionSdkSessionRuntime({
+			parentCapabilityVerify: verify,
+			transport: {
+				sessionId,
+				stateRoot: cwd,
+				token: crypto.randomUUID(),
+				onFrame: () => undefined,
+				sendFrame: () => {},
+				start: async () => ({ url: "ws://127.0.0.1" }),
+				stop: async () => {},
+			},
+		});
+		await runtime.start();
+		const bound = sessionSubsessions(session);
+		expect(bound).toBeDefined();
+		expect(bound).not.toHaveProperty("dispose");
+		const stopped = runtime.stop();
+		expect(sessionSubsessions(session)).toBeUndefined();
+		expect(() => grant.capability).toThrow("revoked");
+		expect(() => bound!.spawn({ requestKey: "late", prompt: "hello" })).toThrow("closing");
+		expect(transition).toBeDefined();
+		await Promise.all([transition!(), stopped]);
+		await manager.dispose();
+	});
+
+	test("actual CLI options reach the service gate and do not carry across invocations", async () => {
+		using temp = TempDir.createSync("@gjc-consent-startup-");
+		const allowed = admission(await captureOptions(temp.path(), ["--allow-persisted-children"]));
+		await expect(allowed.service.spawn({ requestKey: "one", prompt: "hello" })).rejects.toThrow(
+			"existing authority gate",
+		);
+		expect(allowed.attempts).toEqual(["connect", "assertCurrent", "spawn"]);
+		const denied = admission(await captureOptions(temp.path(), []));
+		expect(() => denied.service.spawn({ requestKey: "two", prompt: "hello" })).toThrow("--allow-persisted-children");
+		expect(denied.attempts).toEqual([]);
+	});
+
+	test("environment and project settings cannot supply consent", async () => {
+		using temp = TempDir.createSync("@gjc-consent-untrusted-");
+		await Bun.write(path.join(temp.path(), ".gjc", "config.yml"), "allowPersistedChildren: true\n");
+		const previous = process.env.GJC_ALLOW_PERSISTED_CHILDREN;
+		process.env.GJC_ALLOW_PERSISTED_CHILDREN = "true";
+		try {
+			const denied = admission(await captureOptions(temp.path(), []));
+			expect(() => denied.service.spawn({ requestKey: "three", prompt: "hello" })).toThrow(
+				"--allow-persisted-children",
+			);
+			expect(denied.attempts).toEqual([]);
+		} finally {
+			if (previous === undefined) delete process.env.GJC_ALLOW_PERSISTED_CHILDREN;
+			else process.env.GJC_ALLOW_PERSISTED_CHILDREN = previous;
+		}
+	});
+});

@@ -13,7 +13,11 @@ import {
 	readArgsTargetInternalUrl,
 } from "../../modes/components/read-tool-group";
 import { TodoReminderComponent } from "../../modes/components/todo-reminder";
-import { ToolExecutionComponent, type ToolExecutionHandle } from "../../modes/components/tool-execution";
+import {
+	hubReceiptOptions,
+	ToolExecutionComponent,
+	type ToolExecutionHandle,
+} from "../../modes/components/tool-execution";
 import { TtsrNotificationComponent } from "../../modes/components/ttsr-notification";
 import { getSymbolTheme, theme } from "../../modes/theme/theme";
 import {
@@ -30,8 +34,6 @@ import type { AgentSessionEvent } from "../../session/agent-session";
 import { type CustomMessage, isSilentAbort, readPendingDisplayTag } from "../../session/messages";
 import { transferSessionMessageIdentity } from "../../session/session-manager";
 import type { ResolveToolDetails } from "../../tools/resolve";
-import { computeIrcSplitWidths, getIrcSidebarSemanticToken } from "../components/irc-sidebar";
-import type { IrcObservationRecord } from "../irc-observation-ledger";
 import { interruptHint } from "../shared";
 import { buildAbortDisplayMessage } from "../utils/abort-message";
 import { emitHostStatus } from "../utils/host-status";
@@ -151,7 +153,6 @@ export class EventController {
 	#readToolCallAssistantComponents = new Map<string, AssistantMessageComponent>();
 	#lastAssistantComponent: AssistantMessageComponent | undefined = undefined;
 	#idleCompactionTimer?: NodeJS.Timeout;
-	#ircExpiryTimers = new Map<string, NodeJS.Timeout>();
 	#renderedIrcComponents = new Map<string, readonly Component[]>();
 	#toolIntentCache = new Map<string, { args: unknown; intent: string | undefined }>();
 	#thinkingContentIndices = new Set<number>();
@@ -221,7 +222,6 @@ export class EventController {
 			this.ctx.retryLoader.stop();
 			this.ctx.retryLoader = undefined;
 		}
-		this.clearIrcExpiryTimers();
 	}
 
 	#cancelAssistantTextPresentation(): void {
@@ -467,12 +467,8 @@ export class EventController {
 		const parsed = parseIrcMessage(message);
 		if (!parsed) return;
 		const arrival = this.ctx.captureIrcArrivalSnapshot();
-		const rightWidth = arrival.panelVisible
-			? computeIrcSplitWidths(this.ctx.ui.terminal?.columns ?? 0).rightWidth
-			: 0;
-		const beforeToken = rightWidth > 0 ? getIrcSidebarSemanticToken(this.ctx.ircLedger, rightWidth) : "";
 		const anchorEntryId = this.ctx.sessionManager.getLeafId() ?? undefined;
-		const record = this.ctx.ircLedger.observe(parsed, arrival.panelVisible, anchorEntryId);
+		const record = this.ctx.ircLedger.observe(parsed, anchorEntryId);
 		const evictedInlineRemoved = this.#cleanupIrcObservationIds(this.ctx.ircLedger.drainEvictedObservationIds());
 		if (!record) return;
 		const signature = `irc:${record.observationId}`;
@@ -481,10 +477,8 @@ export class EventController {
 		this.#resetReadGroup();
 		const components = this.ctx.addLiveIrcObservationToChat(record, arrival);
 		this.#renderedIrcComponents.set(record.observationId, components);
-		this.#scheduleIrcExpiry(record, components);
 		this.ctx.ui.requestRender();
-		const afterToken = rightWidth > 0 ? getIrcSidebarSemanticToken(this.ctx.ircLedger, rightWidth) : "";
-		if (components.length > 0 || evictedInlineRemoved || (rightWidth > 0 && beforeToken !== afterToken)) {
+		if (components.length > 0 || evictedInlineRemoved) {
 			this.#recordVisibleTranscriptMutation();
 		}
 	}
@@ -492,9 +486,6 @@ export class EventController {
 	#cleanupIrcObservationIds(observationIds: readonly string[]): boolean {
 		const removedComponents = new Set<Component>();
 		for (const observationId of observationIds) {
-			const timer = this.#ircExpiryTimers.get(observationId);
-			if (timer) clearTimeout(timer);
-			this.#ircExpiryTimers.delete(observationId);
 			for (const component of this.#renderedIrcComponents.get(observationId) ?? []) {
 				removedComponents.add(component);
 			}
@@ -503,22 +494,6 @@ export class EventController {
 				removedComponents.add(component);
 			}
 			this.#renderedCustomMessages.delete(`irc:${observationId}`);
-		}
-		for (const component of removedComponents) this.ctx.chatContainer.removeChild(component);
-		return removedComponents.size > 0;
-	}
-
-	#cleanupEvictedIrcObservations(): void {
-		if (this.#cleanupIrcObservationIds(this.ctx.ircLedger.drainEvictedObservationIds())) {
-			this.#recordVisibleTranscriptMutation();
-		}
-	}
-
-	#cleanupExpiredIrcInlineComponents(observationId: string): boolean {
-		const removedComponents = new Set<Component>(this.#renderedIrcComponents.get(observationId));
-		this.#renderedIrcComponents.delete(observationId);
-		for (const component of this.ctx.removeRenderedIrcInlineComponents(observationId) ?? []) {
-			removedComponents.add(component);
 		}
 		for (const component of removedComponents) this.ctx.chatContainer.removeChild(component);
 		return removedComponents.size > 0;
@@ -623,15 +598,7 @@ export class EventController {
 		this.#observeIrcMessage(event.message);
 	}
 
-	clearIrcExpiryTimers(): void {
-		for (const timer of this.#ircExpiryTimers.values()) {
-			clearTimeout(timer);
-		}
-		this.#ircExpiryTimers.clear();
-	}
-
-	resetIrcObservations(): void {
-		this.clearIrcExpiryTimers();
+	resetIrcSession(): void {
 		const observationIds = new Set<string>(this.#renderedIrcComponents.keys());
 		for (const observationId of this.ctx.ircLedger.drainEvictedObservationIds()) observationIds.add(observationId);
 		this.#cleanupIrcObservationIds([...observationIds]);
@@ -642,62 +609,6 @@ export class EventController {
 		for (const signature of this.#renderedCustomMessages) {
 			if (signature.startsWith("irc:")) this.#renderedCustomMessages.delete(signature);
 		}
-	}
-
-	reconcileIrcExpiryTimers(componentsByObservationId: Map<string, readonly Component[]>): void {
-		this.clearIrcExpiryTimers();
-		this.#renderedIrcComponents.clear();
-		const now = Date.now();
-		const inlineProjection = this.ctx.ircLedger.getInlineProjection(now);
-
-		this.#cleanupEvictedIrcObservations();
-		const projectedObservationIds = new Set(inlineProjection.map(record => record.observationId));
-		for (const [observationId, components] of componentsByObservationId) {
-			if (!projectedObservationIds.has(observationId)) {
-				for (const component of components) {
-					this.ctx.chatContainer.removeChild(component);
-				}
-				componentsByObservationId.delete(observationId);
-			}
-		}
-		for (const record of inlineProjection) {
-			const components = componentsByObservationId.get(record.observationId);
-			if (!components) continue;
-			this.#renderedIrcComponents.set(record.observationId, components);
-			// #scheduleIrcExpiry owns the single expiry clock read: a record that
-			// crossed its deadline while projection/reconciliation ran above is
-			// cleaned up there (old timers were already cleared, so silently
-			// skipping the timer would leave the row inline indefinitely).
-			if (!this.#scheduleIrcExpiry(record, components)) {
-				componentsByObservationId.delete(record.observationId);
-			}
-		}
-	}
-
-	/**
-	 * Arms the removal timer for an ephemeral record using a single clock read.
-	 * Returns false when the record's deadline has already elapsed — in that
-	 * case the rendered components are removed from the chat container and
-	 * {@link #renderedIrcComponents} here, and the caller must drop its own
-	 * bookkeeping entry. Persistent records always return true (no timer).
-	 */
-	#scheduleIrcExpiry(record: IrcObservationRecord, components: readonly Component[]): boolean {
-		if (record.mode !== "ephemeral" || components.length === 0 || this.#ircExpiryTimers.has(record.observationId)) {
-			return true;
-		}
-		const remainingMs = record.expiresAt! - Date.now();
-		if (remainingMs <= 0) {
-			if (this.#cleanupExpiredIrcInlineComponents(record.observationId)) this.#observeVisibleTranscriptMutation();
-			return false;
-		}
-		const timer = setTimeout(() => {
-			this.#ircExpiryTimers.delete(record.observationId);
-			if (this.#cleanupExpiredIrcInlineComponents(record.observationId)) this.#observeVisibleTranscriptMutation();
-			this.ctx.ui.requestRender();
-		}, remainingMs);
-		timer.unref?.();
-		this.#ircExpiryTimers.set(record.observationId, timer);
-		return true;
 	}
 
 	async #handleSubagentSteerMessage(
@@ -816,6 +727,7 @@ export class EventController {
 						renderArgs,
 						{
 							showImages: settings.get("terminal.showImages"),
+							...hubReceiptOptions(content.name, this.ctx),
 							editFuzzyThreshold: settings.get("edit.fuzzyThreshold"),
 							editAllowFuzzy: settings.get("edit.fuzzyMatch"),
 							onVisibleTranscriptMutation: () => this.#observeVisibleTranscriptMutation(),
@@ -938,6 +850,7 @@ export class EventController {
 				event.args,
 				{
 					showImages: settings.get("terminal.showImages"),
+					...hubReceiptOptions(event.toolName, this.ctx),
 					editFuzzyThreshold: settings.get("edit.fuzzyThreshold"),
 					editAllowFuzzy: settings.get("edit.fuzzyMatch"),
 					onVisibleTranscriptMutation: () => this.#observeVisibleTranscriptMutation(),
@@ -1162,8 +1075,8 @@ export class EventController {
 			this.ctx.showWarning(event.errorMessage);
 		} else if (isHandoffAction) {
 			// Reset BEFORE rebuild so the new session's transcript is not replayed
-			// from the old ledger and then cleared out from under its timers.
-			this.ctx.resetIrcSidebarSession();
+			// from the old ledger.
+			this.ctx.resetIrcSession();
 			this.ctx.rebuildChatFromMessages("replace-identity");
 			this.ctx.statusLine.invalidate();
 			this.ctx.updateEditorTopBorder();

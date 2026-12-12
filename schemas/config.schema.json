@@ -2544,17 +2544,6 @@
 					"type": "boolean",
 					"description": "Enable agent-to-agent IRC messaging via the irc tool",
 					"default": true
-				},
-				"sidebar": {
-					"type": "object",
-					"properties": {
-						"enabled": {
-							"type": "boolean",
-							"description": "Enable the IRC message sidebar (opens with the toggle key; starts closed)",
-							"default": true
-						}
-					},
-					"additionalProperties": false
 				}
 			},
 			"additionalProperties": false
@@ -3060,17 +3049,6 @@
 				"sharedPoolIdleMs": {
 					"type": "number",
 					"default": 300000
-				}
-			},
-			"additionalProperties": false
-		},
-		"tasksPane": {
-			"type": "object",
-			"properties": {
-				"defaultVisible": {
-					"type": "boolean",
-					"description": "Open the unified tasks pane when the interactive UI starts",
-					"default": false
 				}
 			},
 			"additionalProperties": false

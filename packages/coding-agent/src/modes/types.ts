@@ -34,6 +34,7 @@ import type { PetMode } from "./components/gajae-pet-widget";
 import type { HookEditorComponent } from "./components/hook-editor";
 import type { HookInputComponent } from "./components/hook-input";
 import type { HookSelectorComponent } from "./components/hook-selector";
+import type { HubTab } from "./components/session-hub";
 import type { ToolExecutionHandle } from "./components/tool-execution";
 import type { StatusLineComponent } from "./components/tool-status-header";
 import type { EventController } from "./controllers/event-controller";
@@ -187,10 +188,6 @@ export type TodoPhase = {
 };
 
 export type IrcArrivalSnapshot = Readonly<{
-	panelVisible: boolean;
-	/** User-requested open state; may be true while the panel yields at narrow widths. */
-	panelRequestedVisible: boolean;
-	sidebarAvailable: boolean;
 	resolvedToggleKey: string | null;
 }>;
 
@@ -385,18 +382,16 @@ export interface InteractiveModeContext {
 	reloadTodos(): Promise<void>;
 	toggleTodoExpansion(): void;
 
-	// IRC sidebar
-	toggleIrcSidebar(): void;
+	// IRC history
 	captureIrcArrivalSnapshot(): IrcArrivalSnapshot;
-	applyIrcSidebarAvailability(enabled: boolean): void;
-	resetIrcSidebarSession(): void;
+	resetIrcSession(): void;
 	// Command handling
 	handleExportCommand(text: string): Promise<void>;
 	handleShareCommand(): Promise<void>;
 	handleCopyCommand(): void;
 	handleTodoCommand(args: string): Promise<void>;
 	handleSessionCommand(): Promise<void>;
-	handleJobsCommand(): Promise<void>;
+
 	handleUsageCommand(reports?: UsageReport[] | null): Promise<void>;
 	handleChangelogCommand(showFull?: boolean): Promise<void>;
 	handleHotkeysCommand(): void;
@@ -459,9 +454,7 @@ export interface InteractiveModeContext {
 	showOAuthSelector(mode: "login" | "logout", providerId?: string, options?: OAuthSelectorOptions): Promise<void>;
 	showHookConfirm(title: string, message: string): Promise<boolean>;
 	showDebugSelector(): void;
-	showSessionObserver(): void;
-	showJobsOverlay(): void;
-	showTasksPane(): void;
+	showSessionObserver(tab?: HubTab, id?: string): void;
 	showTranscriptViewer(): void;
 	isTranscriptViewerOpen(): boolean;
 	refreshTranscriptViewer(): void;

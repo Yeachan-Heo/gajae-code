@@ -48,7 +48,7 @@ function createContext(options: {
 			resolveConfiguredDefaultModel: vi.fn(() => getBundledModel("anthropic", "claude-opus-4-8")),
 			setModel: options.setModel,
 		},
-		resetIrcSidebarSession: vi.fn(),
+		resetIrcSession: vi.fn(),
 		sessionManager: {
 			getCwd: () => "/tmp/project",
 			getSessionDir: () => "/tmp/project/sessions",

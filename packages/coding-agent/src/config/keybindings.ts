@@ -58,7 +58,6 @@ interface AppKeybindings {
 	"app.session.resume": true;
 	"app.session.observe": true;
 	"app.session.dashboard": true;
-	"app.jobs.open": true;
 	"app.session.togglePath": true;
 	"app.session.toggleSort": true;
 	"app.session.rename": true;
@@ -69,7 +68,7 @@ interface AppKeybindings {
 	"app.plan.toggle": true;
 	"app.history.search": true;
 	"app.stt.toggle": true;
-	"app.irc.sidebar.toggle": true;
+	"app.hub.irc.open": true;
 	"app.transcript.browse": true;
 	"app.transcript.prevTurn": true;
 	"app.transcript.nextTurn": true;
@@ -212,17 +211,13 @@ export const KEYBINDINGS = {
 	},
 	"app.session.observe": {
 		defaultKeys: "ctrl+s",
-		description: "Observe subagent sessions",
+		description: "Open Agent Hub: Sessions",
 	},
 	"app.session.dashboard": {
 		defaultKeys: [],
 		description: "Show all persisted sessions dashboard",
 	},
 
-	"app.jobs.open": {
-		defaultKeys: "alt+j",
-		description: "Open monitor/cron jobs overlay",
-	},
 	"app.session.togglePath": {
 		defaultKeys: "ctrl+p",
 		description: "Toggle session path display",
@@ -263,9 +258,9 @@ export const KEYBINDINGS = {
 		defaultKeys: "alt+h",
 		description: "Toggle speech-to-text",
 	},
-	"app.irc.sidebar.toggle": {
+	"app.hub.irc.open": {
 		defaultKeys: "alt+i",
-		description: "Toggle IRC sidebar",
+		description: "Open Agent Hub: IRC",
 	},
 	"app.transcript.browse": {
 		defaultKeys: [],
@@ -285,7 +280,7 @@ export const KEYBINDINGS = {
 	},
 	"app.tasks.toggle": {
 		defaultKeys: "alt+t",
-		description: "Toggle tasks pane",
+		description: "Open Agent Hub: Jobs",
 	},
 	"app.todo.toggle": {
 		defaultKeys: "alt+shift+t",

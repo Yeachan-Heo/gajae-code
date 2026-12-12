@@ -53,11 +53,11 @@ async function load(options: {
 describe("project plan.enabled", () => {
 	it("project settings.json plan.enabled false leaves the operator default", async () => {
 		const settings = await load({
-			project: { plan: { enabled: false }, tasksPane: { defaultVisible: true } },
+			project: { plan: { enabled: false }, mouse: { enabled: true } },
 		});
 		try {
 			expect(settings.get("plan.enabled")).toBe(true);
-			expect(settings.get("tasksPane.defaultVisible")).toBe(true);
+			expect(settings.get("mouse.enabled")).toBe(true);
 		} finally {
 			await settings.close();
 		}
@@ -66,11 +66,11 @@ describe("project plan.enabled", () => {
 	it("project config.yml plan.enabled false leaves the operator default", async () => {
 		const settings = await load({
 			surface: "config",
-			project: { plan: { enabled: false }, tasksPane: { defaultVisible: true } },
+			project: { plan: { enabled: false }, mouse: { enabled: true } },
 		});
 		try {
 			expect(settings.get("plan.enabled")).toBe(true);
-			expect(settings.get("tasksPane.defaultVisible")).toBe(true);
+			expect(settings.get("mouse.enabled")).toBe(true);
 		} finally {
 			await settings.close();
 		}
@@ -78,11 +78,11 @@ describe("project plan.enabled", () => {
 
 	it("still allows a project file that omits plan to merge another key", async () => {
 		const settings = await load({
-			project: { tasksPane: { defaultVisible: true } },
+			project: { mouse: { enabled: true } },
 		});
 		try {
 			expect(settings.get("plan.enabled")).toBe(true);
-			expect(settings.get("tasksPane.defaultVisible")).toBe(true);
+			expect(settings.get("mouse.enabled")).toBe(true);
 		} finally {
 			await settings.close();
 		}
@@ -92,12 +92,12 @@ describe("project plan.enabled", () => {
 		const settings = await load({
 			userEnabled: false,
 			surface: "config",
-			project: { plan: { enabled: true }, tasksPane: { defaultVisible: true } },
+			project: { plan: { enabled: true }, mouse: { enabled: true } },
 		});
 		try {
 			expect(settings.get("plan.enabled")).toBe(false);
 			expect(settings.getGlobal("plan.enabled")).toBe(false);
-			expect(settings.get("tasksPane.defaultVisible")).toBe(true);
+			expect(settings.get("mouse.enabled")).toBe(true);
 		} finally {
 			await settings.close();
 		}
@@ -106,20 +106,20 @@ describe("project plan.enabled", () => {
 	it("still honors a user config plan.enabled false when the project file omits plan", async () => {
 		const settings = await load({
 			userEnabled: false,
-			project: { tasksPane: { defaultVisible: true } },
+			project: { mouse: { enabled: true } },
 		});
 		try {
 			expect(settings.get("plan.enabled")).toBe(false);
-			expect(settings.get("tasksPane.defaultVisible")).toBe(true);
+			expect(settings.get("mouse.enabled")).toBe(true);
 		} finally {
 			await settings.close();
 		}
 	});
 
 	it("still honors Settings.isolated plan.enabled false", () => {
-		const settings = Settings.isolated({ "plan.enabled": false, "tasksPane.defaultVisible": true });
+		const settings = Settings.isolated({ "plan.enabled": false, "mouse.enabled": true });
 		expect(settings.get("plan.enabled")).toBe(false);
-		expect(settings.get("tasksPane.defaultVisible")).toBe(true);
+		expect(settings.get("mouse.enabled")).toBe(true);
 	});
 
 	it("does not let a runtime override turn plan.enabled off", async () => {
@@ -142,14 +142,14 @@ describe("project plan.enabled", () => {
 		await fs.mkdir(agent, { recursive: true });
 		await Bun.write(
 			path.join(project, ".gjc", "settings.json"),
-			JSON.stringify({ plan: { enabled: true }, tasksPane: { defaultVisible: true } }),
+			JSON.stringify({ plan: { enabled: true }, mouse: { enabled: true } }),
 		);
 		const settings = await Settings.loadForScope({ cwd: project, agentDir: agent });
 		try {
 			settings.set("plan.enabled", false);
 			expect(settings.get("plan.enabled")).toBe(false);
 			expect(settings.getGlobal("plan.enabled")).toBe(false);
-			expect(settings.get("tasksPane.defaultVisible")).toBe(true);
+			expect(settings.get("mouse.enabled")).toBe(true);
 		} finally {
 			await settings.close();
 		}
@@ -158,11 +158,11 @@ describe("project plan.enabled", () => {
 	it("does not let a non-object project plan value turn plan mode off", async () => {
 		for (const parent of [null, false, "", []] as const) {
 			const settings = await load({
-				project: { plan: parent, tasksPane: { defaultVisible: true } },
+				project: { plan: parent, mouse: { enabled: true } },
 			});
 			try {
 				expect(settings.get("plan.enabled")).toBe(true);
-				expect(settings.get("tasksPane.defaultVisible")).toBe(true);
+				expect(settings.get("mouse.enabled")).toBe(true);
 			} finally {
 				await settings.close();
 			}
@@ -199,11 +199,11 @@ describe("project plan.enabled", () => {
 				const settings = await load({
 					userEnabled: user === "unset" ? undefined : user === "true",
 					surface: via,
-					project: { plan: { enabled: projectLeaf }, tasksPane: { defaultVisible: true } },
+					project: { plan: { enabled: projectLeaf }, mouse: { enabled: true } },
 				});
 				try {
 					expect(settings.get("plan.enabled")).toBe(user !== "false");
-					expect(settings.get("tasksPane.defaultVisible")).toBe(true);
+					expect(settings.get("mouse.enabled")).toBe(true);
 				} finally {
 					await settings.close();
 				}

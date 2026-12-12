@@ -564,7 +564,17 @@ function isStringArray(value: unknown): value is string[] {
 	return Array.isArray(value) && value.every((item: unknown) => typeof item === "string");
 }
 
+// Both the native notification adapter and the SDK-only adapter forward the
+// exact verifier. Associate teardown with that enrollment, never a reusable ID.
+type ParentVerifier = NonNullable<SessionSdkHostOptions["parentCapabilityVerify"]>;
+const parentCleanups = new WeakMap<ParentVerifier, () => Promise<void>>();
+
+export function registerParentHostCleanup(verify: ParentVerifier, cleanup: () => Promise<void>): void {
+	parentCleanups.set(verify, cleanup);
+}
+
 export class SessionSdkSessionRuntime {
+	readonly #closeParent?: () => Promise<void>;
 	readonly host: SessionSdkHost;
 	readonly transport: SessionSdkTransport;
 	readonly #connectionCapabilities = new Map<string, ReadonlySet<string>>();
@@ -579,6 +589,7 @@ export class SessionSdkSessionRuntime {
 	#transportStartPromise?: Promise<{ url: string }>;
 
 	constructor(options: SessionSdkRuntimeOptions) {
+		if (options.parentCapabilityVerify) this.#closeParent = parentCleanups.get(options.parentCapabilityVerify);
 		this.transport = options.transport;
 		this.#connectionCapabilitiesProvider =
 			options.connectionCapabilities ?? (connectionId => this.#connectionCapabilities.get(connectionId));
@@ -750,7 +761,20 @@ export class SessionSdkSessionRuntime {
 	}
 
 	async startHost(): Promise<"started" | "already"> {
-		return await this.host.start();
+		try {
+			return await this.host.start();
+		} catch (error) {
+			await this.#cleanupFailedParentStartup(error);
+			throw error;
+		}
+	}
+
+	async #cleanupFailedParentStartup(error: unknown): Promise<void> {
+		try {
+			await this.#closeParent?.();
+		} catch (cleanupError) {
+			throw new AggregateError([error, cleanupError], "SDK parent startup cleanup failed.");
+		}
 	}
 
 	async startTransport(): Promise<{ url: string }> {
@@ -774,6 +798,9 @@ export class SessionSdkSessionRuntime {
 		this.#transportStartPromise = startPromise;
 		try {
 			return await startPromise;
+		} catch (error) {
+			await this.#cleanupFailedParentStartup(error);
+			throw error;
 		} finally {
 			if (this.#transportStartPromise === startPromise) this.#transportStartPromise = undefined;
 		}
@@ -807,6 +834,11 @@ export class SessionSdkSessionRuntime {
 	}
 
 	async stop(options: { allowLockContention?: boolean; unregisterReason?: "detached_idle" } = {}): Promise<void> {
+		// Revoke synchronously, but never skip endpoint teardown on a child cleanup failure.
+		const parentCleanup = this.#closeParent?.().then(
+			() => undefined,
+			(error: unknown) => ({ error }),
+		);
 		this.abortBtwQuestions();
 		this.#connectionDisposer?.();
 		this.#capabilitiesDisposer?.();
@@ -820,13 +852,17 @@ export class SessionSdkSessionRuntime {
 			this.host.reverse.dispose();
 		}
 		this.#transportStarted = false;
+		let transportError: unknown;
 		try {
 			await this.transport.stop();
 		} catch (error) {
-			if (hostError !== undefined) throw new AggregateError([hostError, error], "SDK runtime shutdown failed.");
-			throw error;
+			transportError = error;
 		}
-		if (hostError !== undefined) throw hostError;
+		const parentFailure = await parentCleanup;
+		const failures: unknown[] = [hostError, transportError].filter(error => error !== undefined);
+		if (parentFailure) failures.push(parentFailure.error);
+		if (failures.length > 1) throw new AggregateError(failures, "SDK runtime shutdown failed.");
+		if (failures.length) throw failures[0];
 	}
 
 	async registerWithBroker(writer: BrokerIndexWriter): Promise<void> {
@@ -861,6 +897,10 @@ export interface CreateSdkSessionRuntimeOptions {
 	configOverrides?: Map<string, unknown>;
 	/** In-memory master capability for private broker verification only. */
 	masterCapability?: string;
+	/** Trusted bootstrap enrollment; never exposed through ExtensionContext. */
+	parentCapabilityVerify?: SessionSdkHostOptions["parentCapabilityVerify"];
+	inheritedContext?: SessionSdkHostOptions["inheritedContext"];
+	abortInheritedSeed?: SessionSdkHostOptions["abortInheritedSeed"];
 	/** Opaque direct-role epoch this effective host may adopt. */
 	masterAttestationEpoch?: string;
 	/** Stable master lineage identity retained across session switches/branches. */
@@ -8215,6 +8255,18 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 					expectedEpoch: options.masterAttestationEpoch,
 					replay: consumedMasterNonces,
 				}),
+			parentCapabilityVerify: options.parentCapabilityVerify,
+			inheritedContext: options.inheritedContext,
+			abortInheritedSeed: token => {
+				const pending = acceptedQueueCancellations.get(token);
+				if (pending && (pending.disposition === "preflight" || pending.disposition === "queued")) {
+					pending.controller.abort();
+					// Promotion can win cancellation; the session seam still compares this exact token.
+					options.abortInheritedSeed?.(token);
+					return true;
+				}
+				return options.abortInheritedSeed?.(token) ?? false;
+			},
 			onFrameAdmission: (_connectionId, frame) =>
 				inputGate.quiescing ? quiescingFrame(frame as Record<string, unknown>) : undefined,
 			control: async (connectionId, frame, signal) => {

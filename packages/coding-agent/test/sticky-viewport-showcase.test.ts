@@ -266,7 +266,7 @@ afterAll(async () => {
 	if (pristine) await fs.rm(await pristine, { recursive: true, force: true });
 });
 describe("sticky viewport production evidence verifier", () => {
-	it("derives IRC resize coverage from the production split renderer", () => {
+	it("derives IRC resize coverage from the production transcript renderer", () => {
 		expect(STICKY_VIEWPORT_SHOWCASE_COVERAGE.irc).toEqual(["empty", "streaming", "long"]);
 		expect(STICKY_VIEWPORT_SHOWCASE_COVERAGE.todo).toEqual([
 			"empty",
@@ -302,7 +302,7 @@ describe("sticky viewport production evidence verifier", () => {
 			await fs.readFile(path.join(root, "multiline-editor-hooks-pet/80x24/unicode-color", "metadata.json"), "utf8"),
 		);
 		expect(metadata.state.root_order).toEqual([
-			"irc-split",
+			"chat-container",
 			"pending-messages",
 			"status-container",
 			"todos",
@@ -321,20 +321,27 @@ describe("sticky viewport production evidence verifier", () => {
 			64, 65, 80, 120, 160, 120, 80, 65, 64,
 		]);
 		expect(metadata.state.resize_probes[0]).toMatchObject({
-			effective_lane: "transcript",
+			transcript_width: 64,
+			todo_width: 64,
 			irc_records: 0,
 			todo_rows: 0,
 		});
 		expect(metadata.state.resize_probes[1]).toMatchObject({
-			effective_lane: "split",
-			separator_width: 3,
+			transcript_width: 65,
+			todo_width: 65,
 			irc_records: 1,
 			todo_rows: 1,
 			todo_expanded: false,
 		});
 		expect(metadata.state.resize_probes[2]).toMatchObject({ todo_expanded: true });
 		expect(metadata.state.visible_empty_irc_frame.text).not.toContain("worker → you");
-		expect(metadata.state.resize_probes[3].frame.text).toContain("worker → you");
+		for (const probe of metadata.state.resize_probes) {
+			expect(probe.transcript_width).toBe(probe.columns);
+			expect(probe.todo_width).toBe(probe.columns);
+			expect(probe.frame.text).not.toContain("worker → you");
+			expect(probe.frame.text).not.toContain("long IRC observation");
+			expect(probe.frame.text).not.toContain("streaming IRC observation");
+		}
 	}, 120_000);
 	it("renders inverse ANSI as effective colors and closes spans across resets", () => {
 		const html = ansiToHtml("\x1b[31;44;7mX\x1b[27mY\x1b[0mZ");
@@ -1068,7 +1075,10 @@ describe("sticky viewport production evidence verifier", () => {
 		const oraclePath = resolveRepositoryPath("packages/coding-agent/scripts/verify-sticky-viewport-showcase.ts");
 		const original = await fs.readFile(oraclePath, "utf8");
 		try {
-			const mutated = original.replace(/("manual-new-output\/80x24\/unicode-color":\s*\{\s*frameRow:\s*)0/, "$11");
+			const mutated = original.replace(
+				/("manual-new-output\/80x24\/unicode-color":\s*\{\s*frameRow:\s*)(\d+)/,
+				(_, prefix, row) => `${prefix}${Number(row) + 1}`,
+			);
 			expect(mutated).not.toBe(original);
 			await Bun.write(oraclePath, mutated);
 			// Restamp exactly as the oracle did: metadata, manifest, review input, and

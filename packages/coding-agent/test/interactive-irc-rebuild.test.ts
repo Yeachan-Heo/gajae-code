@@ -1,5 +1,5 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
-import { EventController } from "@gajae-code/coding-agent/modes/controllers/event-controller";
+import { getIrcHistorySemanticProjection } from "@gajae-code/coding-agent/modes/components/irc-history";
 import { IrcObservationLedger } from "@gajae-code/coding-agent/modes/irc-observation-ledger";
 import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
 import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/types";
@@ -13,9 +13,7 @@ afterEach(() => vi.useRealTimers());
 function makeContext(branchEntryIds: string[] = []) {
 	const chatContainer = new Container();
 	const ledger = new IrcObservationLedger();
-	const mockSessionManager = {
-		getBranch: () => branchEntryIds.map(id => ({ id }) as any),
-	};
+	const mockSessionManager = { getBranch: () => branchEntryIds.map(id => ({ id })) };
 	const ctx = {
 		chatContainer,
 		pendingTools: new Map(),
@@ -29,11 +27,10 @@ function makeContext(branchEntryIds: string[] = []) {
 	ctx.resetRenderedIrcInlineComponents = () => helpers.resetRenderedIrcInlineComponents();
 	ctx.addMessageToChat = message => helpers.addMessageToChat(message);
 	ctx.getUserMessageText = message => helpers.getUserMessageText(message);
-	return { ctx, ledger, helpers, chatContainer, mockSessionManager };
+	return { ledger, helpers, chatContainer, mockSessionManager };
 }
 
 const emptyContext = { messages: [] } as unknown as SessionContext;
-
 const incoming = {
 	observationId: "inline",
 	kind: "incoming" as const,
@@ -42,344 +39,126 @@ const incoming = {
 	text: "first line\nsecond line",
 	timestamp: 0,
 };
+const eligibleArrival = { resolvedToggleKey: "Ctrl+I" };
+function transcript(container: Container): string {
+	return Bun.stripANSI(container.render(100).join("\n"));
+}
 
-const eligibleArrival = {
-	panelVisible: false,
-	panelRequestedVisible: false,
-	sidebarAvailable: true,
-	resolvedToggleKey: "Ctrl+I",
-};
-
-it("renders rebuilt IRC observations as one header and one multiline body without consuming the live hint", () => {
+it("rebuilds one compact header without consuming the first live hint", () => {
 	const { helpers, chatContainer } = makeContext();
-	const rebuilt = vi.spyOn(helpers, "addRebuiltIrcObservationToChat");
-	const live = vi.spyOn(helpers, "addLiveIrcObservationToChat");
-
-	const rebuiltComponents = helpers.addRebuiltIrcObservationToChat(incoming);
-	expect(rebuiltComponents).toHaveLength(2);
-	expect(Bun.stripANSI(chatContainer.render(100).join("\n"))).not.toContain("opens sidebar");
-
+	expect(helpers.addRebuiltIrcObservationToChat(incoming)).toHaveLength(1);
+	expect(transcript(chatContainer)).toContain("[IRC] peer → you");
+	expect(transcript(chatContainer)).not.toContain("opens Agent Hub: IRC");
+	expect(transcript(chatContainer)).not.toContain("first line");
 	chatContainer.clear();
-	const liveComponents = helpers.addLiveIrcObservationToChat(incoming, eligibleArrival);
-	expect(liveComponents).toHaveLength(2);
-	expect(Bun.stripANSI(chatContainer.render(100).join("\n"))).toContain("Ctrl+I opens sidebar");
-	expect(rebuilt).toHaveBeenCalledTimes(1);
-	expect(live).toHaveBeenCalledTimes(1);
+	expect(helpers.addLiveIrcObservationToChat(incoming, eligibleArrival)).toHaveLength(1);
+	expect(transcript(chatContainer)).toContain("Ctrl+I opens Agent Hub: IRC");
+	expect(transcript(chatContainer)).not.toContain("second line");
 });
 
-it("does not consume the hint for visible or unavailable live arrivals", () => {
+it("shows the live hint once and rearms it only on explicit reset", () => {
 	const { helpers, chatContainer } = makeContext();
-	helpers.addLiveIrcObservationToChat(incoming, { ...eligibleArrival, panelVisible: true });
-	helpers.addLiveIrcObservationToChat(
-		{ ...incoming, observationId: "unavailable" },
-		{
-			...eligibleArrival,
-			sidebarAvailable: false,
-		},
-	);
+	helpers.addLiveIrcObservationToChat(incoming, eligibleArrival);
 	chatContainer.clear();
-
-	helpers.addLiveIrcObservationToChat({ ...incoming, observationId: "eligible" }, eligibleArrival);
-	expect(Bun.stripANSI(chatContainer.render(100).join("\n"))).toContain("Ctrl+I opens sidebar");
+	helpers.addLiveIrcObservationToChat({ ...incoming, observationId: "second" }, eligibleArrival);
+	expect(transcript(chatContainer)).not.toContain("opens Agent Hub: IRC");
+	helpers.resetIrcHint();
+	chatContainer.clear();
+	helpers.addLiveIrcObservationToChat({ ...incoming, observationId: "third" }, eligibleArrival);
+	expect(transcript(chatContainer)).toContain("Ctrl+I opens Agent Hub: IRC");
 });
 
-it("suppresses the sidebar hint for an unbound toggle without consuming a later eligible hint", () => {
+it("does not consume the hint while the Hub toggle is unbound", () => {
 	const { helpers, chatContainer } = makeContext();
-	helpers.addLiveIrcObservationToChat(incoming, { ...eligibleArrival, resolvedToggleKey: null });
-	expect(Bun.stripANSI(chatContainer.render(100).join("\n"))).not.toContain("opens sidebar");
-
-	chatContainer.clear();
-	helpers.addLiveIrcObservationToChat(
-		{ ...incoming, observationId: "empty" },
-		{ ...eligibleArrival, resolvedToggleKey: "" },
-	);
-	expect(Bun.stripANSI(chatContainer.render(100).join("\n"))).not.toContain("opens sidebar");
-
-	chatContainer.clear();
-	helpers.addLiveIrcObservationToChat({ ...incoming, observationId: "bound" }, eligibleArrival);
-	expect(Bun.stripANSI(chatContainer.render(100).join("\n"))).toContain("Ctrl+I opens sidebar");
+	for (const resolvedToggleKey of [null, ""]) {
+		helpers.addLiveIrcObservationToChat(incoming, { resolvedToggleKey });
+		expect(transcript(chatContainer)).not.toContain("opens Agent Hub: IRC");
+		chatContainer.clear();
+	}
+	helpers.addLiveIrcObservationToChat(incoming, eligibleArrival);
+	expect(transcript(chatContainer)).toContain("Ctrl+I opens Agent Hub: IRC");
 });
 
-it("uses the rebuild-only API for ledger projection", () => {
+it("uses only the rebuild API for ledger projection", () => {
 	const { ledger, helpers } = makeContext();
-	ledger.observe(incoming, false);
+	ledger.observe(incoming);
 	const rebuilt = vi.spyOn(helpers, "addRebuiltIrcObservationToChat");
 	const live = vi.spyOn(helpers, "addLiveIrcObservationToChat");
-
 	helpers.renderSessionContext(emptyContext);
-
 	expect(rebuilt).toHaveBeenCalledWith(expect.objectContaining({ observationId: "inline" }));
 	expect(live).not.toHaveBeenCalled();
 });
 
 describe("IRC rebuild projection", () => {
-	it("keeps the remaining absolute TTL when a rebuild reconciles its timer", () => {
-		vi.useFakeTimers({ now: 0 });
-		const { ctx, ledger, helpers, chatContainer } = makeContext();
-		ledger.observe(
-			{ observationId: "ephemeral", kind: "incoming", from: "peer", to: "you", text: "hello", timestamp: 0 },
-			true,
-		);
-		vi.advanceTimersByTime(4_000);
-		helpers.renderSessionContext(emptyContext);
-		new EventController(ctx).reconcileIrcExpiryTimers(helpers.getRenderedIrcInlineComponents());
-
-		vi.advanceTimersByTime(5_999);
-		expect(chatContainer.children).toHaveLength(2);
-		vi.advanceTimersByTime(1);
-		expect(chatContainer.children).toHaveLength(0);
-	});
-
-	it("omits expired ephemeral records and retains persistent relays through rebuild", () => {
+	it("retains incoming and relay headers across elapsed time and repeated rebuilds with bodies only in history", () => {
 		vi.useFakeTimers({ now: 0 });
 		const { ledger, helpers, chatContainer } = makeContext();
-		ledger.observe(
-			{ observationId: "expired", kind: "incoming", from: "peer", to: "you", text: "old", timestamp: 0 },
-			true,
-		);
-		ledger.observe(
-			{ observationId: "relay", kind: "relay", from: "one", to: "two", text: "visible", timestamp: 0 },
-			false,
-		);
-		vi.advanceTimersByTime(10_000);
-		helpers.renderSessionContext({
-			messages: [
-				{
-					role: "custom",
-					customType: "irc:incoming",
-					content: "old",
-					display: true,
-					attribution: "agent",
-					timestamp: 0,
-					details: { observationId: "expired", from: "peer", message: "old" },
-				},
-			],
-		} as unknown as SessionContext);
-
-		expect(helpers.getRenderedIrcInlineComponents().has("expired")).toBe(false);
-		expect(helpers.getRenderedIrcInlineComponents().has("relay")).toBe(true);
-		expect(chatContainer.children).toHaveLength(2);
-	});
-
-	it("removes inline components that expire between rendering and reconciliation", () => {
-		vi.useFakeTimers({ now: 0 });
-		const { ctx, ledger, helpers, chatContainer } = makeContext();
-		ledger.observe(
-			{
-				observationId: "expired-during-rebuild",
-				kind: "incoming",
-				from: "peer",
-				to: "you",
-				text: "hello",
-				timestamp: 0,
-			},
-			true,
-		);
-		helpers.renderSessionContext(emptyContext);
-		expect(chatContainer.children).toHaveLength(2);
-
-		vi.advanceTimersByTime(10_000);
-		new EventController(ctx).reconcileIrcExpiryTimers(helpers.getRenderedIrcInlineComponents());
-
-		expect(chatContainer.children).toHaveLength(0);
-		expect(helpers.getRenderedIrcInlineComponents().has("expired-during-rebuild")).toBe(false);
-	});
-
-	it("removes inline components that cross their deadline between projection and timer scheduling", () => {
-		vi.useFakeTimers({ now: 0 });
-		const { ctx, ledger, helpers, chatContainer } = makeContext();
-		ledger.observe(
-			{
-				observationId: "expires-mid-reconcile",
-				kind: "incoming",
-				from: "peer",
-				to: "you",
-				text: "hello",
-				timestamp: 0,
-			},
-			true,
-		);
-		helpers.renderSessionContext(emptyContext);
-		expect(chatContainer.children).toHaveLength(2);
-
-		// The projection snapshot (single clock read #1) sees the record alive
-		// at 9_999; the scheduler's own single clock read (#2) crosses the
-		// deadline at 10_001 — the previously missed scheduling boundary now
-		// owned by #scheduleIrcExpiry's cleanup path.
-		const realNow = Date.now;
-		let calls = 0;
-		Date.now = () => (++calls === 1 ? 9_999 : 10_001);
-		try {
-			new EventController(ctx).reconcileIrcExpiryTimers(helpers.getRenderedIrcInlineComponents());
-		} finally {
-			Date.now = realNow;
+		ledger.observe(incoming);
+		ledger.observe({ ...incoming, observationId: "relay", kind: "relay", text: "relay body" });
+		for (const elapsed of [0, 10_000, 60_000]) {
+			vi.advanceTimersByTime(elapsed);
+			chatContainer.clear();
+			helpers.renderSessionContext(emptyContext);
+			expect(chatContainer.children).toHaveLength(2);
+			expect(helpers.getRenderedIrcInlineComponents().size).toBe(2);
+			expect(transcript(chatContainer).match(/\[IRC\]/g)).toHaveLength(2);
+			const history = getIrcHistorySemanticProjection(ledger, 100)
+				.lines.map(line => line.text)
+				.join("\n");
+			for (const body of ["first line", "second line", "relay body"]) {
+				expect(transcript(chatContainer)).not.toContain(body);
+				expect(history).toContain(body);
+			}
 		}
-
-		expect(chatContainer.children).toHaveLength(0);
-		expect(helpers.getRenderedIrcInlineComponents().has("expires-mid-reconcile")).toBe(false);
 	});
 
-	it("arms an expiry timer even when a legacy recheck window would have crossed the deadline", () => {
-		// Root-cause regression for the split-clock-read defect: reads are
-		// 9_999 (projection), 9_999 (what the removed reconcile-loop recheck
-		// would have seen), 10_001 (what the old scheduler's separate read saw,
-		// making it silently skip timer creation). The fixed implementation
-		// performs only two reads and arms a timer from the second (alive)
-		// read, so advancing fake time must remove the row.
-		vi.useFakeTimers({ now: 0 });
-		const { ctx, ledger, helpers, chatContainer } = makeContext();
-		ledger.observe(
-			{
-				observationId: "legacy-recheck-window",
-				kind: "incoming",
-				from: "peer",
-				to: "you",
-				text: "hello",
-				timestamp: 0,
-			},
-			true,
-		);
-		helpers.renderSessionContext(emptyContext);
-		expect(chatContainer.children).toHaveLength(2);
-
-		const realNow = Date.now;
-		let calls = 0;
-		Date.now = () => (++calls <= 2 ? 9_999 : 10_001);
-		try {
-			new EventController(ctx).reconcileIrcExpiryTimers(helpers.getRenderedIrcInlineComponents());
-		} finally {
-			Date.now = realNow;
-		}
-
-		// The row must not be stuck: either it was removed synchronously or a
-		// timer was armed. With the fixed two-read implementation a 1ms timer
-		// exists; fire it and assert removal.
-		vi.advanceTimersByTime(2);
-		expect(chatContainer.children).toHaveLength(0);
-	});
-
-	it("keeps persisted IRC observations between surrounding messages across rebuilds", () => {
+	it("keeps persisted headers between surrounding messages without duplicating the ledger tail", () => {
 		const { ledger, helpers, chatContainer } = makeContext();
-		ledger.observe(
-			{ observationId: "persisted", kind: "incoming", from: "peer", to: "you", text: "middle", timestamp: 0 },
-			false,
-		);
+		ledger.observe(incoming);
 		const context = {
 			messages: [
 				{ role: "user", content: "before", timestamp: 0 },
 				{
 					role: "custom",
 					customType: "irc:incoming",
-					content: "middle",
+					content: incoming.text,
 					display: true,
 					attribution: "agent",
 					timestamp: 0,
-					details: { observationId: "persisted", from: "peer", message: "middle" },
+					details: { observationId: incoming.observationId, from: "peer", message: incoming.text },
 				},
 				{ role: "user", content: "after", timestamp: 1 },
 			],
 		} as unknown as SessionContext;
-
 		for (let rebuild = 0; rebuild < 2; rebuild++) {
 			chatContainer.clear();
 			helpers.renderSessionContext(context);
-			const transcript = Bun.stripANSI(chatContainer.render(100).join("\n"));
-			expect(transcript.indexOf("before")).toBeLessThan(transcript.indexOf("[IRC]"));
-			expect(transcript.indexOf("[IRC]")).toBeLessThan(transcript.indexOf("after"));
+			const text = transcript(chatContainer);
+			expect(text.indexOf("before")).toBeLessThan(text.indexOf("[IRC]"));
+			expect(text.indexOf("[IRC]")).toBeLessThan(text.indexOf("after"));
+			expect(text.match(/\[IRC\]/g)).toHaveLength(1);
+			expect(text).not.toContain("first line");
 			expect(helpers.getRenderedIrcInlineComponents().size).toBe(1);
-			expect(chatContainer.children).toHaveLength(4);
+			expect(chatContainer.children).toHaveLength(3);
 		}
 	});
 
-	it("excludes off-branch persistent IRC observations on branch navigation", () => {
-		// Regression test for fix/tree-irc-flood:
-		// When switching branches, persistent observations from other branches
-		// should not appear in the new branch's transcript.
-		// Runtime-only persistent relay observations should not appear on other branches.
-		const branchAEntryId = "entry-branch-a";
-		const branchBEntryId = "entry-branch-b";
-		const { ledger, helpers, chatContainer, mockSessionManager } = makeContext([branchAEntryId]);
-
-		// Simulate branch A with a persistent IRC observation (relay observed while panel was closed)
-		const branchAObservation = {
-			observationId: "branch-a-relay",
-			kind: "relay" as const,
-			from: "alice",
-			to: "charlie",
-			text: "relay from branch A",
-			timestamp: 0,
-		};
-		ledger.observe(branchAObservation, false, branchAEntryId); // persistent, anchored to branch A
-
-		// Render branch A's context (relay not in history, so it appears only in tail)
-		helpers.renderSessionContext({ messages: [] } as unknown as SessionContext);
-		let transcript = Bun.stripANSI(chatContainer.render(100).join("\n"));
-		expect(transcript).toContain("relay from branch A");
-		expect(helpers.getRenderedIrcInlineComponents().has("branch-a-relay")).toBe(true);
-
-		// Switch to branch B by updating the session manager's branch
-		chatContainer.clear();
-		helpers.resetRenderedIrcInlineComponents();
-		mockSessionManager.getBranch = () => [{ id: branchBEntryId } as any];
-
-		// Add a runtime-only persistent relay observation anchored to branch B
-		const branchBObservation = {
-			observationId: "branch-b-relay",
-			kind: "relay" as const,
-			from: "bob",
-			to: "charlie",
-			text: "relay from branch B",
-			timestamp: 1000,
-		};
-		ledger.observe(branchBObservation, false, branchBEntryId); // persistent, anchored to branch B
-
-		// Render branch B's context (empty messages, no IRC entries)
-		helpers.renderSessionContext({ messages: [] } as unknown as SessionContext);
-
-		// Verify branch B's transcript:
-		// - Should NOT contain branch A's relay (anchored to branch A entry, which is not on branch B)
-		// - Should contain branch B's relay (anchored to branch B entry)
-		transcript = Bun.stripANSI(chatContainer.render(100).join("\n"));
-		expect(transcript).not.toContain("relay from branch A");
-		expect(transcript).toContain("relay from branch B");
-		expect(helpers.getRenderedIrcInlineComponents().has("branch-a-relay")).toBe(false);
-		expect(helpers.getRenderedIrcInlineComponents().has("branch-b-relay")).toBe(true);
-	});
-
-	it("retains runtime-only persistent observations after same-branch rebuild", () => {
-		// When rendering the same branch multiple times (e.g., reconcile-same-transcript),
-		// runtime-only persistent observations anchored to that branch should persist.
-		const branchAEntryId = "entry-branch-a";
-		const { ledger, helpers, chatContainer, mockSessionManager } = makeContext([branchAEntryId]);
-
-		// Observe a persistent relay on branch A
-		const relayObservation = {
-			observationId: "persistent-relay",
-			kind: "relay" as const,
-			from: "alice",
-			to: "bob",
-			text: "persistent message",
-			timestamp: 0,
-		};
-		ledger.observe(relayObservation, false, branchAEntryId);
-
-		// First render of branch A
-		helpers.renderSessionContext({ messages: [] } as unknown as SessionContext);
-		let transcript = Bun.stripANSI(chatContainer.render(100).join("\n"));
-		expect(transcript).toContain("persistent message");
-
-		// Same-branch rebuild (simulating reconcile-same-transcript)
-		chatContainer.clear();
-		helpers.resetRenderedIrcInlineComponents();
-		// Branch is still A
-		mockSessionManager.getBranch = () => [{ id: branchAEntryId } as any];
-
-		// Re-render the same branch
-		helpers.renderSessionContext({ messages: [] } as unknown as SessionContext);
-
-		// The observation should still appear
-		transcript = Bun.stripANSI(chatContainer.render(100).join("\n"));
-		expect(transcript).toContain("persistent message");
-		expect(helpers.getRenderedIrcInlineComponents().has("persistent-relay")).toBe(true);
+	it("excludes off-branch notices while retaining same-branch runtime observations on rebuild", () => {
+		const { ledger, helpers, chatContainer, mockSessionManager } = makeContext(["branch-a"]);
+		ledger.observe({ ...incoming, observationId: "relay-a", kind: "relay", from: "alice" }, "branch-a");
+		helpers.renderSessionContext(emptyContext);
+		expect(transcript(chatContainer)).toContain("[IRC] alice → you");
+		mockSessionManager.getBranch = () => [{ id: "branch-b" }];
+		ledger.observe({ ...incoming, observationId: "relay-b", kind: "relay", from: "bob" }, "branch-b");
+		for (let rebuild = 0; rebuild < 2; rebuild++) {
+			chatContainer.clear();
+			helpers.resetRenderedIrcInlineComponents();
+			helpers.renderSessionContext(emptyContext);
+			expect(transcript(chatContainer)).not.toContain("alice");
+			expect(transcript(chatContainer)).toContain("[IRC] bob → you");
+			expect(helpers.getRenderedIrcInlineComponents().has("relay-a")).toBe(false);
+			expect(helpers.getRenderedIrcInlineComponents().has("relay-b")).toBe(true);
+			expect(chatContainer.children).toHaveLength(1);
+		}
 	});
 });

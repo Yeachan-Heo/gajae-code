@@ -127,13 +127,13 @@ describe("protected settings under a non-object ancestor", () => {
 				it(`keeps the user ${entry.path} under a project ${surface} ${label}`, async () => {
 					const settings = await loadWithProject(
 						nested(entry.path, entry.value),
-						{ [root]: parent, tasksPane: { defaultVisible: true } },
+						{ [root]: parent, mouse: { enabled: true } },
 						surface,
 					);
 					try {
 						expectGlobalWins(settings, entry);
 						// The rest of the project file still applies.
-						if (!projectLayerSkipped(root, parent)) expect(settings.get("tasksPane.defaultVisible")).toBe(true);
+						if (!projectLayerSkipped(root, parent)) expect(settings.get("mouse.enabled")).toBe(true);
 					} finally {
 						await settings.close();
 					}

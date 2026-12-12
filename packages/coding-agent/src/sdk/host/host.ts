@@ -2,6 +2,8 @@ import { logger } from "@gajae-code/utils";
 import { AUTOROUTING_INACTIVE_WARNING } from "../../config/autorouting-contract";
 import { isFileLockAcquireTimeout } from "../../config/file-lock";
 import { findOperatorMessage } from "../../session/operator-error-message";
+import type { ParentCapabilityAnswer, ParentCapabilityChallenge } from "../broker/parent-capability";
+import { type InheritedContextGate, SCOPED_SEED_ABORT_OPERATION } from "../inherited-context";
 import {
 	SecureLocalGrantReplayFence,
 	secureLocalFrameOperation,
@@ -120,6 +122,11 @@ export interface SessionSdkHostOptions extends HostEndpointAdapters {
 		nonce: string;
 		attestationEpoch: string;
 	};
+	/** Trusted parent enrollment only; private frames never enter request observers or replay. */
+	parentCapabilityVerify?: (frame: ParentCapabilityChallenge) => Promise<ParentCapabilityAnswer>;
+	inheritedContext?: InheritedContextGate;
+	/** Session-owned atomic compare-and-cancel seam; not exposed through public control dispatch. */
+	abortInheritedSeed?: (expectedSdkRunToken: string) => boolean;
 }
 
 /** Shared by the replay filter and transport live broadcasts: a connection
@@ -442,7 +449,12 @@ export class SessionSdkHost {
 			this.#started = true;
 			const disposer = this.#options.onFrame((connectionId, frame) => {
 				if (!this.#started || this.#stopping) return;
-				if (!secureLocalFrameOperation(frame)) this.#options.onFrameAdmitted?.(connectionId, frame);
+				if (
+					!secureLocalFrameOperation(frame) &&
+					frame.type !== "parent_capability_verify" &&
+					frame.type !== "inherited_context_install"
+				)
+					this.#options.onFrameAdmitted?.(connectionId, frame);
 				void this.#onFrame(connectionId, frame);
 			});
 			this.#unsubscribe = typeof disposer === "function" ? disposer : undefined;
@@ -734,15 +746,53 @@ export class SessionSdkHost {
 					return;
 				}
 			}
-			const admissionFrame = sensitive
-				? { type: frame.type, id: frame.id, operation: frame.operation, query: frame.query }
-				: frame;
+			const scopedSeedAbort = frame.type === "control_request" && frame.operation === SCOPED_SEED_ABORT_OPERATION;
+			const admissionFrame =
+				frame.type === "parent_capability_verify" || frame.type === "inherited_context_install"
+					? { type: frame.type, id: frame.id }
+					: sensitive || scopedSeedAbort
+						? { type: frame.type, id: frame.id, operation: frame.operation, query: frame.query }
+						: frame;
 			const admissionRejection = this.#options.onFrameAdmission?.(connectionId, admissionFrame);
 			if (admissionRejection !== undefined) {
 				await this.#send(connectionId, admissionRejection);
 				return;
 			}
 			switch (frame.type) {
+				case "inherited_context_install": {
+					const ok = this.#options.inheritedContext?.install(frame) ?? false;
+					await this.#sendBestEffort(connectionId, {
+						type: "inherited_context_install_result",
+						id: typeof frame.id === "string" ? frame.id : "",
+						ok,
+					});
+					break;
+				}
+				case "parent_capability_verify": {
+					let result: ParentCapabilityAnswer = { ok: false, nonce: "", epoch: "" };
+					try {
+						result =
+							(await this.#options.parentCapabilityVerify?.({
+								nonce: frame.nonce,
+								ownerSessionId: frame.ownerSessionId,
+								epoch: frame.epoch,
+								capability: frame.capability,
+								cwd: frame.cwd,
+								contextRequired: frame.contextRequired,
+							})) ?? result;
+					} catch {
+						// Verification failures never expose callback or credential payloads.
+					}
+					await this.#sendBestEffort(connectionId, {
+						type: "parent_capability_verify_result",
+						id: typeof frame.id === "string" ? frame.id : "",
+						ok: result.ok,
+						nonce: result.nonce,
+						epoch: result.epoch,
+						...(result.context ? { context: result.context } : {}),
+					});
+					break;
+				}
 				case "master_capability_verify": {
 					const result = this.#options.masterCapabilityVerify?.({
 						nonce: frame.nonce,
@@ -759,6 +809,40 @@ export class SessionSdkHost {
 					break;
 				}
 				case "control_request": {
+					if (scopedSeedAbort) {
+						const token = this.#options.inheritedContext?.seedAbortRun(frame.input);
+						const available = this.#options.abortInheritedSeed;
+						await this.#sendBestEffort(connectionId, {
+							type: "control_response",
+							id: requiredString(frame, "id"),
+							...(token && available
+								? { ok: true, result: { status: available(token) ? "cancelled" : "stale_turn" } }
+								: {
+										ok: false,
+										error: {
+											code: "not_owned",
+											message: "Scoped seed abort authority is unavailable or invalid.",
+										},
+									}),
+						});
+						break;
+					}
+					if (
+						this.#options.inheritedContext &&
+						!this.#options.inheritedContext.installed &&
+						frame.operation !== "session.close"
+					) {
+						await this.#sendBestEffort(connectionId, {
+							type: "control_response",
+							id: requiredString(frame, "id"),
+							ok: false,
+							error: {
+								code: "operation_prohibited",
+								message: "Inherited context must be installed before accepting controls.",
+							},
+						});
+						break;
+					}
 					if (!sensitive) this.#observeRequest("control", connectionId, frame);
 					// Deferred readiness withholds `session_ready`, but the control
 					// dispatcher was still reachable, so the pre-activation interval made

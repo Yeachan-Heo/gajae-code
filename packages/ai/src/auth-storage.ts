@@ -1695,6 +1695,8 @@ export class AuthStorage {
 	/** Provider -> credentials cache, populated from store on reload(). */
 	#data: Map<string, StoredCredential[]> = new Map();
 	#runtimeOverrides: Map<string, string> = new Map();
+	#persistedCredentialsRequired = false;
+	#persistedCredentialProvider: string | undefined;
 	#configOverrides: Map<string, string> = new Map();
 	/** Effective config override registrations, including owner-scoped model registries. */
 	#configOverrideRegistrations: Map<string, Map<object, ConfigApiKeyRegistration>> = new Map();
@@ -2591,6 +2593,34 @@ export class AuthStorage {
 	/** Whether a provider is currently authenticated by a runtime API-key override. */
 	hasRuntimeApiKey(provider: string): boolean {
 		return Boolean(this.#runtimeOverrides.get(resolveOAuthStorageProvider(provider)));
+	}
+
+	/** Hosted children cannot adopt a host process's ambient or runtime credential authority. */
+	requirePersistedCredentials(provider: string): void {
+		this.#persistedCredentialsRequired = true;
+		const canonical = resolveOAuthStorageProvider(provider);
+		if (this.#persistedCredentialProvider !== undefined && this.#persistedCredentialProvider !== canonical)
+			throw new Error("Inherited credential provider cannot be changed.");
+		this.#persistedCredentialProvider = canonical;
+	}
+
+	assertPersistedCredentialContext(provider: string, sessionId?: string, owner?: object): void {
+		provider = resolveOAuthStorageProvider(provider);
+		if (
+			(this.#persistedCredentialProvider !== undefined && this.#persistedCredentialProvider !== provider) ||
+			this.hasRuntimeApiKey(provider) ||
+			this.hasEffectiveCredentialSelector(provider, sessionId) ||
+			this.hasRuntimePreferredCredentialSelector(provider) ||
+			this.#hasConfigOverride(provider, owner) ||
+			this.#getCredentialsForProvider(provider).length === 0 ||
+			this.#getCredentialsForProvider(provider).some(
+				credential =>
+					credential.type === "api_key" && (credential.key.startsWith("!") || credential.key.startsWith("$")),
+			)
+		)
+			throw new Error(
+				"Hosted children require persisted auth login without runtime keys, selectors or command-backed credentials.",
+			);
 	}
 
 	/** Whether a provider is currently authenticated by a config API-key override. */
@@ -7706,6 +7736,11 @@ export class AuthStorage {
 		options?: AuthApiKeyOptions & { sessionId?: string },
 	): Promise<string | undefined> {
 		provider = resolveOAuthStorageProvider(provider);
+		if (this.#persistedCredentialsRequired) {
+			this.assertPersistedCredentialContext(provider, options?.sessionId, options?.owner);
+			if (options?.credentialSelector || options?.preferredCredentialSelector)
+				throw new Error("Hosted children require persisted auth without runtime selectors.");
+		}
 		const runtimeKey = this.#runtimeOverrides.get(provider);
 		if (runtimeKey) return runtimeKey;
 
@@ -7780,7 +7815,9 @@ export class AuthStorage {
 			}
 		}
 
-		return getEnvApiKey(provider) || this.#resolveFallback(provider, options?.owner);
+		return this.#persistedCredentialsRequired
+			? undefined
+			: getEnvApiKey(provider) || this.#resolveFallback(provider, options?.owner);
 	}
 
 	/**
@@ -7825,6 +7862,11 @@ export class AuthStorage {
 		onCredentialRowResolved?: (rowId: number) => void,
 	): Promise<string | undefined> {
 		provider = resolveOAuthStorageProvider(provider);
+		if (this.#persistedCredentialsRequired) {
+			this.assertPersistedCredentialContext(provider, sessionId, options?.owner);
+			if (options?.credentialSelector || options?.preferredCredentialSelector)
+				throw new Error("Hosted children require persisted auth without runtime selectors.");
+		}
 		const selectedCredential = this.#resolveSelectedStoredCredential(provider, options, sessionId);
 
 		// Runtime override takes highest priority after selector validation.
@@ -7920,6 +7962,7 @@ export class AuthStorage {
 		// authenticate via env/fallback, not OAuth, so clear the sticky now so that
 		// getOAuthAccountId() correctly suppresses account_uuid for this session.
 		if (sessionId) this.#sessionLastCredential.get(provider)?.delete(sessionId);
+		if (this.#persistedCredentialsRequired) return undefined;
 		const envKey = getEnvApiKey(provider);
 		if (envKey) return envKey;
 		return this.#resolveFallback(provider, options?.owner) ?? undefined;
@@ -7993,6 +8036,11 @@ export class AuthStorage {
 		options?: AuthApiKeyOptions,
 	): Promise<OAuthAccess | undefined> {
 		provider = resolveOAuthStorageProvider(provider);
+		if (this.#persistedCredentialsRequired) {
+			this.assertPersistedCredentialContext(provider, sessionId, options?.owner);
+			if (options?.credentialSelector || options?.preferredCredentialSelector)
+				throw new Error("Hosted children require persisted auth without runtime selectors.");
+		}
 		// Runtime / config overrides intentionally short-circuit OAuth: when the
 		// user has pinned an API key, they expect the OAuth identity to be
 		// suppressed (same contract as `getOAuthAccountId`).

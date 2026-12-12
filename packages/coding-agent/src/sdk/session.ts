@@ -185,7 +185,11 @@ import { createReconciliationStore, type ReconciliationStore } from "../sdk/bus/
 import { NotificationSessionController } from "../sdk/bus/session-control";
 import { shouldHostSdk } from "../sdk/host";
 import { markAutoroutingInactive } from "../sdk/host/internal-autorouting-state";
-import { createSdkSessionRuntimeExtension, registerSdkOnlyNotificationCommand } from "../sdk/host/session-runtime";
+import {
+	createSdkSessionRuntimeExtension,
+	registerParentHostCleanup,
+	registerSdkOnlyNotificationCommand,
+} from "../sdk/host/session-runtime";
 import { createSdkWebSocketTransport } from "../sdk/host/websocket-transport";
 import type { SecretObfuscator } from "../secrets";
 import {
@@ -198,7 +202,7 @@ import {
 import { AuthBrokerClient, AuthStorage, RemoteAuthCredentialStore } from "../session/auth-storage";
 import { sessionClaimSetOf } from "../session/internal/session-claim-set";
 import { type CustomMessage, convertToLlm } from "../session/messages";
-import { primaryControlSurfaceFor } from "../session/primary-control-surface";
+import { isInteractiveParent, primaryControlSurfaceFor } from "../session/primary-control-surface";
 import { createReadonlySessionManager, SessionManager, sessionArtifactCapability } from "../session/session-manager";
 import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/session-ownership";
 import { sessionOwnershipModeFor } from "../session/session-ownership-mode";
@@ -241,7 +245,7 @@ import {
 	computeEssentialBuiltinNames,
 	createTools,
 	HIDDEN_TOOLS,
-	type LazyAgentTool,
+	LazyAgentTool,
 	resolveEffectiveDiscoveryMode,
 	type Tool,
 	type ToolSession,
@@ -252,6 +256,8 @@ import { guardToolForUltragoalAsk } from "../tools/ultragoal-ask-guard";
 import { EventBus } from "../utils/event-bus";
 import { buildNamedToolChoice, buildNamedToolChoiceResult } from "../utils/tool-choice";
 import type { WorkspaceTree } from "../workspace-tree";
+import { createParentCapabilityGrant, type ParentCapabilityGrant } from "./broker/parent-capability";
+import { credentialStoreFingerprint, type InheritedContextGate } from "./inherited-context";
 import { JobObservation, JobObservationError } from "./job-observation";
 import { createSessionLifecycleService } from "./lifecycle/client";
 import {
@@ -266,6 +272,7 @@ import {
 	lifecycleStartupCapabilityOption,
 	type SdkStartupCapability,
 } from "./startup-capability";
+import { bindSessionSubsessions, sessionSubsessions } from "./subsession-bootstrap";
 
 export type { AutomationToolName, AutomationTools } from "../tools";
 
@@ -500,6 +507,11 @@ function resolveAgentRosterLabel(label: string | undefined, agentId: string, dis
 }
 // Types
 export interface CreateAgentSessionOptions {
+	/** Trusted per-invocation consent for saved children of an in-memory parent. Default: false.
+	 * Internal until hosted children are usable; never inherited from settings or child payloads. */
+	allowPersistedChildren?: boolean;
+	/** @internal Broker-owned child gate, constructed before SDK host registration. */
+	inheritedContext?: InheritedContextGate;
 	/** Broker-owned temporary session; retained on runtime registration. */
 	ephemeral?: boolean;
 	/** Working directory for project-local discovery. Default: getProjectDir() */
@@ -1653,8 +1665,15 @@ function nativeProjectMcpAutoload(settings: Settings): {
 }
 
 export async function createAgentSession(options: CreateAgentSessionOptions = {}): Promise<CreateAgentSessionResult> {
+	const inheritedModel =
+		options.inheritedContext && options.modelPattern ? parseModelString(options.modelPattern) : undefined;
+	if (options.inheritedContext && (!inheritedModel?.provider || options.authStorage || options.modelRegistry))
+		throw new Error(
+			"Inherited children require a pinned model and independently discovered persisted authentication.",
+		);
 	const automationTools = validateAutomationTools(options);
 	const primaryControlSurface = primaryControlSurfaceFor(options);
+	const allowPersistedChildren = options.allowPersistedChildren === true;
 	const masterModeContext = options.masterModeContext;
 	const lifecycleStartupCapability = (
 		options as CreateAgentSessionOptions & { [lifecycleStartupCapabilityOption]?: SdkStartupCapability }
@@ -1781,6 +1800,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		throw discoveredAuthStorage.error;
 	}
 	const authStorage = discoveredAuthStorage.value;
+	if (inheritedModel) authStorage.requirePersistedCredentials(inheritedModel.provider);
 	const startupCredentialDisabledEvents = startupCredentialDisabledEventsByAuthStorage.get(authStorage) ?? [];
 	startupCredentialDisabledEventsByAuthStorage.delete(authStorage);
 	const preserveCredentialDisabledEventsForRetry = (): void => {
@@ -1883,6 +1903,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	let session!: AgentSession;
 	let sessionManager!: SessionManager;
 	let hasSession = false;
+	let parentCapabilityGrant: ParentCapabilityGrant | undefined;
 	let processCwdClaimed = false;
 	let hasRegistered = false;
 	let asyncJobManager: AsyncJobManager | undefined;
@@ -4380,6 +4401,120 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		);
 		const sdkHostEligible =
 			shouldHostSdk(notificationCfg, isTopLevelSdkSession) && (options.sdkHostModeSupported ?? true);
+		// Enrollment is private to this exact interactive session. The service
+		// checks persistence consent before opening the parent connection.
+		const parentSessionId = sessionManager.getSessionId();
+		const parentSessionFile = sessionManager.getSessionFile();
+		if (options.inheritedContext) {
+			if (!startupAuthConfig?.credentialStoreIdentity)
+				throw new Error("Inherited persisted credential authority is unavailable.");
+			options.inheritedContext.bindCredentialStore(startupAuthConfig.credentialStoreIdentity);
+		}
+		if (
+			isTopLevelSdkSession &&
+			sdkHostEligible &&
+			isInteractiveParent(options) &&
+			options.hasUI &&
+			!notificationsExtensionEligible &&
+			(parentSessionFile || allowPersistedChildren) &&
+			(!options.toolNames || options.toolNames.some(name => name.toLowerCase() === "subsession")) &&
+			startupAuthConfig?.credentialStoreIdentity &&
+			model &&
+			!options.credentialSelector &&
+			!options.preferredCredentialSelector &&
+			!options.customTools?.length &&
+			!options.hookPaths?.length &&
+			!options.additionalExtensionPaths?.length &&
+			!options.mcpConfigPath &&
+			asyncJobManagerOwned &&
+			asyncJobManager &&
+			!masterModeContext &&
+			!lifecycleStartupCapability &&
+			!options.ephemeral &&
+			!options.inheritedContext
+		) {
+			parentCapabilityGrant = await createParentCapabilityGrant(
+				parentSessionId,
+				cwd,
+				() =>
+					hasSession &&
+					(Boolean(parentSessionFile) || allowPersistedChildren) &&
+					!session.isDisposed &&
+					sessionManager.getSessionId() === parentSessionId &&
+					sessionManager.getSessionFile() === parentSessionFile,
+				() => {
+					if (
+						// Root CLI discovers persisted auth before calling the SDK. Other
+						// injected registries do not establish credential-store provenance.
+						(hasInjectedAuth && options.modelRegistryStartupMutation?.owner !== "cli-root") ||
+						session.clientBridge ||
+						session.getSdkPermissionProvider() ||
+						options.credentialSelector ||
+						options.preferredCredentialSelector ||
+						options.customTools?.length ||
+						options.hookPaths?.length ||
+						!isInteractiveParent(options) ||
+						!session.model ||
+						!session.credentialStoreIdentity
+					)
+						throw new Error("Hosted children require persisted authentication and transferable tools.");
+					authStorage.assertPersistedCredentialContext(
+						session.model.provider,
+						session.credentialSessionId,
+						modelRegistry.getAuthStorageOwner(),
+					);
+					return {
+						version: 1,
+						agentDir,
+						auth: "persisted",
+						authStore: credentialStoreFingerprint(session.credentialStoreIdentity),
+						modelId: `${session.model.provider}/${session.model.id}`,
+						tools: session
+							.getActiveToolNames()
+							.filter(name => name !== "subsession" && (name !== "goal" || !options.goalToolAllowedOps)),
+						readOnly: Boolean(
+							options.bashRestrictionProfile ||
+								options.bashAllowedPrefixes?.length ||
+								session.sdkPermissionMode !== "allow",
+						),
+						plan: session.getPlanModeState()?.enabled === true,
+					};
+				},
+			);
+			// Only the SDK WebSocket host currently supports the private handshake.
+			// Check credentials before advertising, then again at Broker challenge.
+			try {
+				authStorage.assertPersistedCredentialContext(
+					model.provider,
+					credentialSessionId,
+					modelRegistry.getAuthStorageOwner(),
+				);
+			} catch {
+				parentCapabilityGrant.revoke();
+				parentCapabilityGrant = undefined;
+			}
+			if (parentCapabilityGrant) {
+				// The tool registry precedes AgentSession construction. Never hand
+				// out a capability before binding or cache it across transitions.
+				toolSession.getSubsessions = () => (hasSession ? sessionSubsessions(session) : undefined);
+				const descriptor = BUILTIN_TOOL_DESCRIPTORS.subsession;
+				builtinTools.push(
+					wrapToolWithMetaNotice(
+						new LazyAgentTool(descriptor, undefined, () => descriptor.load(toolSession), toolSession),
+					),
+				);
+			}
+		}
+		const parentCapabilityVerify = parentCapabilityGrant?.verify.bind(parentCapabilityGrant);
+		let closeSubsessions: (() => Promise<void>) | undefined;
+		let parentHostStopped = false;
+		if (parentCapabilityVerify) {
+			registerParentHostCleanup(parentCapabilityVerify, async () => {
+				parentHostStopped = true;
+				parentCapabilityGrant?.revoke();
+				await closeSubsessions?.();
+			});
+		}
 		const ownerEndpointGeneration = masterModeContext
 			? createOwnerEndpointGenerationTracker(
 					masterModeContext.ownerSessionId,
@@ -4406,6 +4541,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							ephemeral: options.ephemeral,
 							settings,
 							primaryControlSurface,
+							parentCapabilityVerify,
+							inheritedContext: options.inheritedContext,
+							abortInheritedSeed: token => session?.abortInheritedSeed(token) ?? false,
 
 							controller: notificationSessionController,
 							spawnedByGjc,
@@ -4499,6 +4637,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							settings,
 							configOverrides: new Map(),
 							primaryControlSurface,
+							parentCapabilityVerify,
+							inheritedContext: options.inheritedContext,
+							abortInheritedSeed: token => session?.abortInheritedSeed(token) ?? false,
 							...(masterModeContext
 								? {
 										masterCapability: masterModeContext.getCapability(),
@@ -6045,6 +6186,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			: undefined;
 
 		session = new AgentSession({
+			inheritedContext: options.inheritedContext,
 			agent,
 			thinkingLevel,
 			sessionManager,
@@ -6186,6 +6328,16 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// carried by the host replay ring through the internal runtime seam above.
 		if (autoroutingInactive) session.configWarnings.push(AUTOROUTING_INACTIVE_WARNING);
 		hasSession = true;
+		if (parentCapabilityGrant && asyncJobManager && !parentHostStopped) {
+			closeSubsessions = bindSessionSubsessions(session, {
+				agentDir,
+				cwd,
+				sessionManager,
+				allowPersistedChildren,
+				grant: parentCapabilityGrant,
+				jobs: { manager: asyncJobManager, ownerId: resolvedAgentId },
+			});
+		}
 		if (taskFacade) {
 			const unregisterTaskMoveListener = sessionManager.registerAfterMoveListener(move =>
 				taskFacade.invalidateForSessionMove(move.newCwd),
@@ -6900,6 +7052,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		bindSessionClientControlResources(creationResult);
 		return creationResult;
 	} catch (error) {
+		parentCapabilityGrant?.revoke();
 		// Capture pending owner work before asynchronous startup teardown can yield.
 		const startupPythonCleanup = disposeKernelSessionsByOwner(evalKernelOwnerId);
 		void startupPythonCleanup.catch(() => {});

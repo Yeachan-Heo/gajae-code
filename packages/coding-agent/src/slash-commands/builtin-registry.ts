@@ -1685,8 +1685,28 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		},
 	},
 	{
+		name: "hub",
+		description: "Open Agent Hub: Sessions, Jobs or IRC",
+		allowArgs: true,
+		subcommands: [
+			{ name: "sessions", description: "Inspect Task or GJC children", usage: "[id]" },
+			{ name: "jobs", description: "Inspect background jobs", usage: "[id]" },
+			{ name: "irc", description: "Browse IRC history" },
+		],
+		handleTui: (command, runtime) => {
+			const [name = "sessions", id, extra] = command.args.split(/\s+/).filter(Boolean);
+			const tab = name === "sessions" ? "Sessions" : name === "jobs" ? "Jobs" : name === "irc" ? "IRC" : undefined;
+			if (!tab || extra || (tab === "IRC" && id)) {
+				runtime.ctx.showError("Usage: /hub sessions [id] | /hub jobs [id] | /hub irc");
+				return;
+			}
+			if (canClearComposer(runtime)) runtime.ctx.editor.setText("");
+			runtime.ctx.showSessionObserver(tab, id);
+		},
+	},
+	{
 		name: "jobs",
-		description: "Show async background jobs status",
+		description: "Open Agent Hub: Jobs",
 		acpDescription: "Show background jobs",
 		handle: async (_command, runtime) => {
 			const snapshot = runtime.session.getAsyncJobSnapshot({ recentLimit: 5 });
@@ -1715,9 +1735,9 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 			await runtime.output(lines.join("\n"));
 			return commandConsumed();
 		},
-		handleTui: async (_command, runtime) => {
-			await runtime.ctx.handleJobsCommand();
-			runtime.ctx.editor.setText("");
+		handleTui: (_command, runtime) => {
+			if (canClearComposer(runtime)) runtime.ctx.editor.setText("");
+			runtime.ctx.showSessionObserver("Jobs");
 		},
 	},
 	{
@@ -2024,10 +2044,10 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "monitors",
-		description: "Open the monitor/cron jobs overlay",
+		description: "Open Agent Hub: Jobs (monitors and cron)",
 		handleTui: (_command, runtime) => {
-			runtime.ctx.showJobsOverlay();
-			runtime.ctx.editor.setText("");
+			if (canClearComposer(runtime)) runtime.ctx.editor.setText("");
+			runtime.ctx.showSessionObserver("Jobs");
 		},
 	},
 	{

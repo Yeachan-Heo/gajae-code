@@ -768,7 +768,7 @@ describe.if(supported)("enforce refusals (5a)", () => {
 				settings: { get: () => undefined, getAgentDir },
 				showHookSelector: async () => fork,
 				showStatus: (message: string) => statuses.push(message),
-				resetIrcSidebarSession: () => {},
+				resetIrcSession: () => {},
 				resetAssistantTextPresentation: () => {},
 				updateEditorBorderColor: () => {},
 				rebuildInitialMessages: () => {},
@@ -1982,7 +1982,7 @@ async function resumeOwnFile(session: AgentSession, manager: SessionManager, fil
 			showStatus: (message: string) => {
 				status = message;
 			},
-			resetIrcSidebarSession: () => {},
+			resetIrcSession: () => {},
 			resetAssistantTextPresentation: () => {},
 			updateEditorBorderColor: () => {},
 			rebuildInitialMessages: () => {},

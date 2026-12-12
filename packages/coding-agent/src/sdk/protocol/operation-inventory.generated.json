@@ -5772,6 +5772,17 @@
 		}
 	},
 	{
+		"sourceId": "agent_session:abortInheritedSeed",
+		"sourceFile": "packages/coding-agent/src/session/agent-session.ts",
+		"sourceKind": "agent_session",
+		"decision": "exclude",
+		"rationale": "internal inherited-child compare-and-cancel seam, reachable only after Broker lease/run authentication; not public turn.abort authority",
+		"exclusionMetadata": {
+			"adapterMappings": "not_applicable",
+			"testIds": "not_applicable"
+		}
+	},
+	{
 		"sourceId": "agent_session:abortPromptAndWait",
 		"sourceFile": "packages/coding-agent/src/session/agent-session.ts",
 		"sourceKind": "agent_session",

@@ -1,0 +1,199 @@
+import { beforeAll, expect, test } from "bun:test";
+import type { AgentEvent } from "@gajae-code/agent-core";
+import { SessionObserverOverlayComponent } from "../src/modes/components/session-observer-overlay";
+import { SessionObserverRegistry } from "../src/modes/session-observer-registry";
+import { initTheme } from "../src/modes/theme/theme";
+import {
+	type SubsessionChild,
+	SubsessionService,
+	type SubsessionTranscriptPage,
+	type SubsessionTurn,
+} from "../src/sdk/subsession-service";
+
+beforeAll(() => initTheme());
+const flush = () => Bun.sleep(0);
+async function fixture() {
+	const listeners = new Map<string, (event?: AgentEvent) => void>();
+	const sent: { id: string; text: string; turn: SubsessionTurn }[] = [];
+	const children = new Map<string, SubsessionChild>();
+	const service = new SubsessionService(
+		{
+			async spawn({ requestKey: id }) {
+				const child: SubsessionChild = {
+					sessionId: id,
+					cwd: "/repo",
+					transcriptRef: id,
+					initialTurn: { clientRef: id, commandId: id, turnId: id },
+					async read() {
+						return {
+							entries: Array.from({ length: 24 }, (_, i) => ({
+								id: `${id}-${i}`,
+								text: JSON.stringify({ role: "assistant", body: `${id} line ${i}` }),
+							})),
+							truncated: false,
+							retentionGap: false,
+						};
+					},
+					async result() {
+						return { status: "in_flight" };
+					},
+					subscribe(listener) {
+						listeners.set(id, listener);
+						return () => {
+							listeners.delete(id);
+						};
+					},
+					async steer(text, _, turn) {
+						sent.push({ id, text, turn });
+						return "queued";
+					},
+					async prompt(_, clientRef) {
+						return { clientRef, turnId: "next", commandId: "next" };
+					},
+					async close() {
+						return "closed";
+					},
+					async cancelTurn() {
+						return "cancelled";
+					},
+				};
+				children.set(id, child);
+				return child;
+			},
+		},
+		{ async connect() {}, assertCurrent() {}, async close() {} },
+		{ allowPersistedChildren: true },
+	);
+	const a = await service.spawn({ requestKey: "alpha", prompt: "seed", label: "검토" });
+	await service.spawn({ requestKey: "beta", prompt: "seed", label: "Review" });
+	let closed = false;
+	const registry = new SessionObserverRegistry();
+	registry.setMainSession();
+	const overlay = new SessionObserverOverlayComponent(
+		registry,
+		() => {
+			closed = true;
+		},
+		[],
+		{ hosted: () => service.focusRoster(), service },
+	);
+	const keys = (...keys: string[]) => {
+		for (const key of keys) overlay.handleInput(key);
+	};
+	const view = () => Bun.stripANSI(overlay.render(80).join("\n"));
+	await flush();
+	return { keys, view, listeners, children, sent, overlay, service, a, closed: () => closed };
+}
+test("hosted focus follows tools, restores manual anchors and isolates drafts", async () => {
+	const f = await fixture();
+	expect(f.view()).toContain("alpha line 23");
+	f.keys("g");
+	const start = f.overlay.selectedEntryId;
+	f.listeners.get("alpha")?.({ type: "tool_execution_start", toolCallId: "call", toolName: "read", args: {} });
+	expect(f.view()).toContain("New output");
+	expect(f.overlay.selectedEntryId).toBe(start);
+	f.keys("i", "draft", "\x1b", "]");
+	await flush();
+	f.keys("i");
+	expect(f.view()).not.toContain("draft");
+	f.keys("\x1b", "[");
+	await flush();
+	expect(f.overlay.selectedEntryId).toBe(start);
+	f.keys("G", "i");
+	expect(f.view()).toContain("draft");
+	f.keys("\x1b", "\x1b");
+	expect(f.view()).toContain("Sessions [2]");
+	expect(f.closed()).toBe(false);
+	f.keys("\x1b");
+	expect(f.closed()).toBe(true);
+});
+test("late success after replacement cannot clear the old draft or claim acceptance", async () => {
+	const f = await fixture();
+	const response = Promise.withResolvers<"queued">();
+	f.children.get("alpha")!.steer = () => response.promise;
+	f.keys("i", "retain", "\r");
+	await f.service.prompt(f.a.handle, "next", "replacement");
+	response.resolve("queued");
+	await flush();
+	expect(f.view()).toContain("unavailable");
+	expect(f.view()).toContain("retain");
+	expect(f.view()).not.toContain("Steer queued");
+});
+test("ambiguous delivery retries with the same request identity", async () => {
+	const f = await fixture();
+	const refs: string[] = [];
+	f.children.get("alpha")!.steer = async (_, ref) => {
+		refs.push(ref);
+		if (refs.length === 1) throw Object.assign(new Error("lost"), { phase: "ambiguous" });
+		return "acknowledged";
+	};
+	f.keys("i", "retain", "\r");
+	await flush();
+	expect(f.view()).toContain("Delivery unconfirmed");
+	f.keys("\r");
+	await flush();
+	expect(refs).toHaveLength(2);
+	expect(refs[0]).toBe(refs[1]);
+	expect(f.view()).toContain("Steer acknowledged");
+});
+test("live tool is scoped to the attached child and retired on close", async () => {
+	const f = await fixture();
+	f.listeners.get("alpha")?.({
+		type: "tool_execution_start",
+		toolCallId: "x",
+		toolName: "read",
+		args: { path: "test.ts" },
+	});
+	expect(f.view()).toContain("read");
+	f.keys("G");
+	const range = f.view().match(/\[(\d+)-(\d+)\/(\d+)\]/);
+	expect(Number(range?.[1])).toBeLessThan(Number(range?.[2]));
+	expect(range?.[2]).toBe(range?.[3]);
+	f.overlay.dispose();
+	expect(f.listeners.size).toBe(0);
+});
+test("only selected run receives steer; pending locks navigation and queued clears draft", async () => {
+	const f = await fixture();
+	f.keys("]");
+	await flush();
+	f.keys("i", "check", "\r", "]", "\x1b", "\r");
+	expect(f.view()).toContain("Sending");
+	await flush();
+	expect(f.sent).toEqual([{ id: "beta", text: "check", turn: f.children.get("beta")!.initialTurn }]);
+	expect(f.view()).toContain("Steer queued for beta");
+	f.keys("i");
+	expect(f.view()).not.toContain("check");
+});
+test("rejected run retains draft and changed turn cannot receive it", async () => {
+	const f = await fixture();
+	f.children.get("alpha")!.steer = async () => {
+		throw new Error("run ended");
+	};
+	f.keys("i", "keep", "\r");
+	await flush();
+	expect(f.view()).toContain("run ended");
+	expect(f.view()).toContain("keep");
+	await f.service.prompt(f.a.handle, "next", "key");
+	f.keys("\r");
+	await flush();
+	expect(f.view()).toContain("unavailable");
+	expect(f.sent).toEqual([]);
+});
+test("late snapshot and stale event cannot replace selected child", async () => {
+	const f = await fixture();
+	const delayed = Promise.withResolvers<SubsessionTranscriptPage>();
+	f.children.get("beta")!.read = () => delayed.promise;
+	f.keys("]");
+	const stale = f.listeners.get("beta");
+	f.keys("[");
+	await flush();
+	delayed.resolve({
+		entries: [{ id: "late", text: JSON.stringify({ role: "assistant", body: "wrong child" }) }],
+		retentionGap: false,
+		truncated: false,
+	});
+	stale?.({ type: "tool_execution_start", toolName: "wrong tool", toolCallId: "late", args: {} });
+	await flush();
+	expect(f.view()).toContain("alpha line 23");
+	expect(f.view()).not.toContain("wrong");
+});

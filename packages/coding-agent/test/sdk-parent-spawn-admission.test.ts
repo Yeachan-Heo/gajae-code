@@ -1,0 +1,1253 @@
+import { describe, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { AuthStorage } from "@gajae-code/ai/core";
+import { getAgentDbPath } from "@gajae-code/utils";
+import { AsyncJobManager } from "../src/async/job-manager";
+import { Broker, type SpawnQ26Reconciliation, type SpawnRegistrationRequest } from "../src/sdk/broker/broker";
+import { getBrokerIdentityKey } from "../src/sdk/broker/identity";
+import { readSessionLifecycleLaunchRequest } from "../src/sdk/broker/lifecycle";
+import { createParentCapabilityGrant, type ParentCapabilityChallenge } from "../src/sdk/broker/parent-capability";
+import type { BrokerConnectionIdentity, ParentConnectionLease } from "../src/sdk/broker/parent-connections";
+import { processIncarnation } from "../src/sdk/broker/process-incarnation";
+import type { IndexedSession } from "../src/sdk/broker/session-index";
+import { HOSTED_CHILDREN_PER_ROOT, SpawnAuthorityStore } from "../src/sdk/broker/spawn-authority";
+import { SdkClient } from "../src/sdk/client/client";
+import { SessionSdkHost } from "../src/sdk/host/host";
+import type { SessionSdkTransport } from "../src/sdk/host/session-runtime";
+import type { SdkFrame } from "../src/sdk/host/types";
+import { createSdkWebSocketTransport } from "../src/sdk/host/websocket-transport";
+import { credentialStoreFingerprint, type InheritedContext, InheritedContextGate } from "../src/sdk/inherited-context";
+import { PersistentParentBrokerConnection } from "../src/sdk/lifecycle/parent-connection";
+import { SessionRouter } from "../src/sdk/router/session-router";
+import { RouterSubsessionParentAuthority } from "../src/sdk/router/subsession-child";
+import { getSecureLocalAuthority } from "../src/sdk/secure-local-authority";
+import { createSubsessionService } from "../src/sdk/subsession-bootstrap";
+import { SubsessionService } from "../src/sdk/subsession-service";
+import { SessionManager } from "../src/session/session-manager";
+import { trackTempDirs } from "./helpers/tracked-temp-dirs";
+
+const temporary = trackTempDirs();
+
+async function fixture(
+	mode: "supported" | "unsupported" | "missing" = "supported",
+	persistent: boolean | "bootstrap" = false,
+) {
+	const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-admission-"));
+	const cwd = path.join(root, "workspace");
+	await fs.mkdir(cwd);
+	const auth = await AuthStorage.create(getAgentDbPath(root));
+	await auth.set("fixture", { type: "api_key", key: "persisted-fixture-key" });
+	await Bun.write(
+		path.join(root, "models.yml"),
+		"providers:\n  fixture:\n    baseUrl: http://127.0.0.1:1/v1\n    credential: store\n    api: openai-completions\n    models:\n      - id: child\n        name: Child\n        contextWindow: 32768\n        maxTokens: 4096\n",
+	);
+	const incarnation = processIncarnation(process.pid)!;
+	const context: InheritedContext = {
+		version: 1,
+		agentDir: root,
+		auth: "persisted",
+		authStore: credentialStoreFingerprint("test-store"),
+		modelId: "fixture/child",
+		tools: ["read", "write", "bash"],
+		readOnly: false,
+		plan: false,
+	};
+	let contextDenied = false;
+	const grant = await createParentCapabilityGrant(
+		"parent-session",
+		cwd,
+		() => true,
+		() => {
+			if (contextDenied) throw new Error("private-runtime-key-do-not-disclose");
+			auth.assertPersistedCredentialContext("fixture");
+			return context;
+		},
+	);
+	let challenge: (frame: ParentCapabilityChallenge) => Promise<void> = async () => {};
+	const hosts: SessionSdkHost[] = [];
+	const transports: SessionSdkTransport[] = [];
+	const observed: SdkFrame[] = [];
+	const clients: SdkClient[] = [];
+	const rows: IndexedSession[] = [];
+	let childGate: InheritedContextGate | undefined;
+	let childUrl: string | undefined;
+	let childId: string | undefined;
+	let installFrame: SdkFrame | undefined;
+	let beforeInstall: (() => void) | undefined;
+	let launchCount = 0;
+	let seedCount = 0;
+	let closeCount = 0;
+	let childAlive = false;
+	let closeReleases = true;
+	let beforeClose: (() => Promise<void>) | undefined;
+	let activeSeedToken: string | undefined;
+	let beforeSeedResult: (() => Promise<void>) | undefined;
+	let seedUncertain = false;
+	let routerResult: SpawnQ26Reconciliation | undefined;
+	const seedAborts: string[] = [];
+	const seedAborted = Promise.withResolvers<void>();
+	let launchEnvironment: Record<string, string> = {};
+	const seedAttempts: SdkFrame[] = [];
+	const preInstallResponses: unknown[] = [];
+
+	async function host(sessionId: string, stateRoot: string, gate?: InheritedContextGate) {
+		const transport = await createSdkWebSocketTransport({ sessionId, stateRoot, token: "private-endpoint-token" });
+		transports.push(transport);
+		const sdkHost = new SessionSdkHost({
+			sessionId,
+			stateRoot,
+			token: "private-endpoint-token",
+			inheritedContext: gate,
+			abortInheritedSeed: token => {
+				seedAborts.push(token);
+				seedAborted.resolve();
+				if (token !== activeSeedToken) return false;
+				activeSeedToken = undefined;
+				return true;
+			},
+			onFrame(handler) {
+				return transport.onFrame((connection, frame) => {
+					if (frame.type === "inherited_context_install") {
+						installFrame = frame;
+						beforeInstall?.();
+						if (mode === "missing") return;
+					}
+					handler(connection, frame);
+				});
+			},
+			sendFrame: async (connection, frame) =>
+				(await transport.sendFrame(connection, frame)) === "dropped" ? "dropped" : "written",
+			onFrameAdmission: (_connection, frame) => {
+				observed.push(frame);
+				return undefined;
+			},
+			onRequest: (_kind, _connection, frame) => observed.push(frame),
+			onFrameAdmitted: (_connection, frame) => observed.push(frame),
+			parentCapabilityVerify: async frame => {
+				await challenge(frame);
+				return grant.verify(frame);
+			},
+			query: async (_connection, frame) => {
+				if (frame.query === "turn.result") return { id: frame.id, ok: true, result: routerResult };
+				return {
+					id: frame.id,
+					ok: true,
+					page: {
+						items: [
+							{ id: "one", text: "first" },
+							{ id: "two", text: "second" },
+						],
+						complete: true,
+					},
+				};
+			},
+			control: async (_connection, frame) => {
+				seedAttempts.push(frame);
+				if (frame.operation === "turn.prompt") {
+					const input = frame.input as { clientRef: string };
+					routerResult = {
+						status: "in_flight",
+						clientRef: input.clientRef,
+						commandId: "router-command",
+						turnId: "router-turn",
+					};
+					activeSeedToken = "router-command:router-turn";
+					return { id: frame.id, ok: true, result: { accepted: true, ...routerResult } };
+				}
+				return { id: frame.id, ok: true, result: { accepted: true } };
+			},
+		});
+		hosts.push(sdkHost);
+		await sdkHost.start();
+		const endpoint = await transport.start();
+		const endpointPath = path.join(stateRoot, "sdk", `${sessionId}.json`);
+		const stat = await fs.stat(endpointPath);
+		rows.push({
+			sessionId,
+			locator: { cwd, stateRoot, worktreeRoot: null },
+			endpointGeneration: 1,
+			pid: process.pid,
+			processIncarnation: incarnation,
+			endpointMtimeMs: stat.mtimeMs,
+			endpointFileId: `${stat.dev}:${stat.ino}`,
+			live: true,
+			terminal: false,
+			indexSeq: rows.length + 1,
+			identityProvenance: "composite",
+			ambiguous: false,
+		});
+		return endpoint.url;
+	}
+	await host("parent-session", path.join(root, "parent-state"));
+	const broker = new Broker({
+		agentDir: root,
+		spawnSubstrateProvider: {
+			async launch(input) {
+				launchCount++;
+				launchEnvironment = { ...input.inheritedEnv, ...input.env };
+				const request = readSessionLifecycleLaunchRequest(input.env!.GJC_SDK_LIFECYCLE_REQUEST!);
+				childId = request.sessionId;
+				childGate = new InheritedContextGate(
+					await getSecureLocalAuthority(root),
+					request.inheritedContext!,
+					root,
+					request.modelId!,
+				);
+				childGate.bindCredentialStore("test-store");
+				childUrl = await host(request.sessionId, request.stateRoot, childGate);
+				if (mode === "unsupported") {
+					// An actual old-host hello: no request is accepted or answered by this endpoint.
+					const old = Bun.serve({
+						hostname: "127.0.0.1",
+						port: 0,
+						fetch(req, server) {
+							if (server.upgrade(req)) return;
+							return new Response(null, { status: 400 });
+						},
+						websocket: {
+							open(socket) {
+								socket.send(JSON.stringify({ type: "hello", capabilities: [] }));
+							},
+							message() {
+								throw new Error("Unsupported host must receive no context frame");
+							},
+						},
+					});
+					oldServers.push(old);
+					const file = path.join(request.stateRoot, "sdk", `${request.sessionId}.json`);
+					const data = await Bun.file(file).json();
+					await Bun.write(file, JSON.stringify({ ...data, url: `ws://127.0.0.1:${old.port}` }));
+					const stat = await fs.stat(file);
+					Object.assign(rows.at(-1)!, {
+						endpointMtimeMs: stat.mtimeMs,
+						endpointFileId: `${stat.dev}:${stat.ino}`,
+					});
+				}
+				const client = await SdkClient.connect(childUrl, "private-endpoint-token", { reconnectAttempts: 0 });
+				clients.push(client);
+				for (const operation of ["turn.prompt", "turn.steer", "turn.abort", "btw.ask"]) {
+					try {
+						await client.request({ type: "control_request", operation, input: { text: "pre-install seed" } });
+					} catch (error) {
+						preInstallResponses.push(error);
+					}
+				}
+				childAlive = true;
+				return {
+					ok: true,
+					proof: {
+						substrateKind: "headless",
+						providerIdentity: "fixture-parent-child",
+						pid: process.pid,
+						processIncarnation: incarnation,
+					},
+				};
+			},
+			verify: async () => (childAlive ? "verified" : "gone"),
+			resolveLifecycleOwner: async () => ({ ok: true, owner: { pid: process.pid, incarnation } }),
+			close: async () => {
+				closeCount++;
+				await beforeClose?.();
+				if (closeReleases) childAlive = false;
+				return { ok: true };
+			},
+		},
+		spawnPromptLayer: {
+			close: async () => "unavailable",
+			awaitRegistration: async (input: SpawnRegistrationRequest) => ({
+				ok: true,
+				registration: {
+					sessionId: input.childId,
+					lifecycleRequestId: input.effectMarker,
+					endpointGeneration: 1,
+					pid: process.pid,
+					processIncarnation: incarnation,
+					cwd: input.cwd,
+					stateRoot: input.stateRoot,
+				},
+			}),
+			dispatch: async () => {
+				childGate!.assertTurn();
+				seedCount++;
+				activeSeedToken = "seed-command:seed-turn";
+				await beforeSeedResult?.();
+				if (seedUncertain) return { kind: "uncertain" };
+				return { kind: "accepted", commandId: "seed-command", turnId: "seed-turn", acceptedAt: Date.now() };
+			},
+			reconcile: async input =>
+				routerResult ?? {
+					status: seedUncertain ? "in_flight" : "terminal_ok",
+					clientRef: input.clientRef,
+					commandId: "seed-command",
+					turnId: "seed-turn",
+				},
+		},
+	});
+	const oldServers: Bun.Server<undefined>[] = [];
+	await broker.start();
+	const refresh = spyOn(broker.index, "refresh").mockResolvedValue(undefined);
+	const list = spyOn(broker.index, "listSessionIdentities").mockImplementation(() => rows);
+	let enrolled: { connection: BrokerConnectionIdentity; lease: ParentConnectionLease } | undefined;
+	const originalEnroll = broker.parentConnections.enroll.bind(broker.parentConnections);
+	const enrollment = spyOn(broker.parentConnections, "enroll").mockImplementation(
+		async (connection, input, verify) => {
+			const lease = await originalEnroll(connection, input, verify);
+			enrolled = { connection: connection!, lease };
+			return lease;
+		},
+	);
+	async function client() {
+		const value = await SdkClient.connect(broker.discovery!.url, broker.discovery!.token, { reconnectAttempts: 0 });
+		clients.push(value);
+		return value;
+	}
+	const owner = await client();
+	const parentConnection = new PersistentParentBrokerConnection(root, "parent-session", cwd, grant);
+	if (persistent === true) await parentConnection.connect();
+	else if (!persistent)
+		await owner.global("subsession.enroll", {
+			ownerSessionId: "parent-session",
+			cwd,
+			epoch: grant.epoch,
+			capability: grant.capability,
+		});
+	const listSessions = spyOn(broker.index, "listSessions").mockImplementation(() => ({
+		indexSeq: rows.length,
+		sessions: rows,
+		warnings: [],
+	}));
+	const router = new SessionRouter({
+		agentDir: root,
+		attachFilter: id => id !== "parent-session",
+		deps: { createIndex: () => broker.index },
+	});
+	if (persistent === true) await router.start();
+	return {
+		grant,
+		root,
+		cwd,
+		broker,
+		owner,
+		parentConnection,
+		router,
+		context,
+		client,
+		observed,
+		preInstallResponses,
+		seedAttempts,
+		seedAborts,
+		seedAborted: seedAborted.promise,
+		setRouterResult(value: SpawnQ26Reconciliation) {
+			routerResult = value;
+		},
+		setSeedUncertain() {
+			seedUncertain = true;
+		},
+		setCloseReleases(value: boolean) {
+			closeReleases = value;
+		},
+		setBeforeClose(value: () => Promise<void>) {
+			beforeClose = value;
+		},
+		setActiveSeedToken(token: string) {
+			activeSeedToken = token;
+		},
+		setBeforeSeedResult(value: () => Promise<void>) {
+			beforeSeedResult = value;
+		},
+		get lease() {
+			return enrolled!.lease;
+		},
+		get connection() {
+			return enrolled!.connection;
+		},
+		get gate() {
+			return childGate!;
+		},
+		get frame() {
+			return installFrame;
+		},
+		get environment() {
+			return launchEnvironment;
+		},
+		get counts() {
+			return { launches: launchCount, seeds: seedCount, closes: closeCount };
+		},
+		setContextDenied() {
+			contextDenied = true;
+		},
+		setChallenge(value: typeof challenge) {
+			challenge = value;
+		},
+		setRuntimeKey() {
+			auth.setRuntimeApiKey("fixture", "runtime-only-secret");
+		},
+		revokeGrant() {
+			grant.revoke();
+		},
+		setMode(value: typeof mode) {
+			mode = value;
+		},
+		setBeforeInstall(value: () => void) {
+			beforeInstall = value;
+		},
+		async spawn(key = "owned-request") {
+			return await owner.global("subsession.spawn", { task: "child task", cwd }, { idempotencyKey: key });
+		},
+		async store() {
+			const store = new SpawnAuthorityStore(root, await getBrokerIdentityKey(root));
+			await store.open();
+			return {
+				listAuthorities: () =>
+					store.claims().flatMap(claim => {
+						const authority = store.authority(claim.lifecycleIdentity);
+						return authority ? [authority] : [];
+					}),
+				claims: () => store.claims(),
+			};
+		},
+		async childClient() {
+			const client = await SdkClient.connect(childUrl!, "private-endpoint-token", { reconnectAttempts: 0 });
+			clients.push(client);
+			return client;
+		},
+		get childId() {
+			return childId!;
+		},
+		async dispose() {
+			await router.stop();
+			await parentConnection.close();
+			await Promise.all(clients.map(client => client.close()));
+			await broker.stop();
+			await Promise.all(hosts.map(host => host.stop()));
+			await Promise.all(transports.map(transport => transport.stop()));
+			for (const server of oldServers) server.stop(true);
+			refresh.mockRestore();
+			list.mockRestore();
+			listSessions.mockRestore();
+			enrollment.mockRestore();
+			grant.revoke();
+			auth.close();
+		},
+	};
+}
+
+describe("connection-owned parent spawn admission", () => {
+	it("bootstraps lazily with invocation consent, only attaching verified children until parent disposal", async () => {
+		const f = await fixture("supported", "bootstrap");
+		const manager = new AsyncJobManager({ onJobComplete: async () => {} });
+		const sessionManager = SessionManager.inMemory(f.cwd);
+		const id = spyOn(sessionManager, "getSessionId").mockReturnValue("parent-session");
+		const options = {
+			agentDir: f.root,
+			cwd: f.cwd,
+			sessionManager,
+			grant: f.grant,
+			jobs: { manager, ownerId: "main" },
+			allowPersistedChildren: false,
+		};
+		const denied = createSubsessionService(options);
+		options.allowPersistedChildren = true;
+		let filter: ((id: string) => boolean) | undefined;
+		const service = createSubsessionService(options, config => {
+			filter = config.attachFilter;
+			return new SessionRouter({ ...config, deps: { createIndex: () => f.broker.index } });
+		});
+		try {
+			const input = { requestKey: "factory", prompt: "start" };
+			expect(() => denied.spawn(input)).toThrow("--allow-persisted-children");
+			expect(f.counts.launches).toBe(0);
+			const receipt = await service.spawn(input);
+			expect(filter?.("parent-session")).toBe(false);
+			expect(filter?.("other")).toBe(false);
+			expect(filter?.(receipt.sessionId)).toBe(true);
+			expect(f.counts.launches).toBe(1);
+			await service.dispose();
+			expect(f.counts.closes).toBe(1);
+			expect(manager.getRunningJobs()).toHaveLength(0);
+			expect(() => service.spawn(input)).toThrow("closing");
+		} finally {
+			id.mockRestore();
+			await service.dispose();
+			await denied.dispose();
+			await manager.dispose();
+			await f.dispose();
+		}
+	});
+
+	it("runs spawn, Router turn, scoped abort and close on the persistent owner's socket", async () => {
+		const f = await fixture("supported", true);
+		const service = new SubsessionService(
+			new RouterSubsessionParentAuthority(f.parentConnection, f.router, f.cwd),
+			f.parentConnection,
+			{ allowPersistedChildren: true },
+		);
+		try {
+			const receipt = await service.spawn({ requestKey: "router-child", prompt: "start" });
+			expect(receipt.initialTurn.commandId).toBe("seed-command");
+			const turn = await service.prompt(receipt.handle, "continue", "next");
+			expect(turn.commandId).toBe("router-command");
+			expect(await service.result(receipt.handle, turn)).toMatchObject({ status: "in_flight", ...turn });
+			expect(await service.steer(receipt.handle, turn, "adjust", "steer-one")).toBe("queued");
+			const first = await service.read(receipt.handle, { limit: 1 });
+			expect(first.entries.map(entry => entry.id)).toEqual(["one"]);
+			expect(first.truncated).toBe(true);
+			const second = await service.read(receipt.handle, { cursor: first.cursor, limit: 1 });
+			expect(second.entries.map(entry => entry.id)).toEqual(["two"]);
+			expect(second.cursor).toBeUndefined();
+			expect(await service.cancel(receipt.handle, { scope: "turn", turn })).toBe("cancelled");
+			expect(await service.cancel(receipt.handle, { scope: "turn", turn })).toBe("cancelled");
+			expect(f.seedAborts).toContain("router-command:router-turn");
+			expect(await service.cancel(receipt.handle, { scope: "session" })).toBe("closed");
+			expect(f.counts.closes).toBe(1);
+		} finally {
+			await service.dispose();
+			await f.dispose();
+		}
+	});
+
+	it("rejects a reservation for another incarnation before caching or dispatching it", async () => {
+		const f = await fixture("supported", true);
+		const authority = new RouterSubsessionParentAuthority(f.parentConnection, f.router, f.cwd);
+		const prepare = spyOn(f.parentConnection, "prepareTurn");
+		try {
+			const child = await authority.spawn({ requestKey: "reservation-pin", prompt: "start" });
+			const { result } = (await f.parentConnection.childAuthority(child.sessionId)) as {
+				result: { pin: { processIncarnation: string } };
+			};
+			const pin = { ...result.pin, processIncarnation: `${result.pin.processIncarnation}-other` };
+			prepare.mockResolvedValueOnce({ ok: true, result: { pin, clientRef: "foreign" } });
+			const attempts = f.seedAttempts.length;
+			await expect(child.prompt("continue", "next")).rejects.toMatchObject({ code: "not_owned" });
+			expect(f.seedAttempts).toHaveLength(attempts);
+			const turn = await child.prompt("continue", "next");
+			expect(prepare).toHaveBeenCalledTimes(2);
+			expect(await child.cancelTurn(turn)).toBe("cancelled");
+		} finally {
+			prepare.mockRestore();
+			await f.dispose();
+		}
+	});
+
+	it("returns stale_turn for a superseded reserved run without aborting its successor", async () => {
+		const f = await fixture("supported", true);
+		const authority = new RouterSubsessionParentAuthority(f.parentConnection, f.router, f.cwd);
+		try {
+			const child = await authority.spawn({ requestKey: "stale-run", prompt: "start" });
+			const turn = await child.prompt("continue", "next");
+			f.setRouterResult({ status: "in_flight", clientRef: "other", commandId: "other", turnId: "other" });
+			await expect(child.cancelTurn({ ...turn, turnId: "other" })).rejects.toMatchObject({ code: "not_owned" });
+			expect(await child.cancelTurn(turn)).toBe("stale_turn");
+			expect(f.seedAborts).toEqual([]);
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("does not adopt a replacement Router attachment or transfer ownership to its observer", async () => {
+		const f = await fixture("supported", true);
+		const authority = new RouterSubsessionParentAuthority(f.parentConnection, f.router, f.cwd);
+		try {
+			const child = await authority.spawn({ requestKey: "pin-child", prompt: "start" });
+			const attachment = f.router.attachment(child.sessionId)!;
+			await attachment.retire!();
+			await f.router.reconcile();
+			expect(f.router.attachment(child.sessionId)).not.toBe(attachment);
+			await expect(child.prompt("must not dispatch", "next")).rejects.toThrow("replaced");
+			await expect(child.cancelTurn(child.initialTurn)).rejects.toThrow("replaced");
+			await expect(f.owner.global("subsession.close", { sessionId: child.sessionId })).rejects.toMatchObject({
+				code: "not_owned",
+			});
+			// Losing observation never removes the owner's exact scoped cleanup capability.
+			expect(await child.close()).toBe("closed");
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("enforces consent and root capacity through the Router authority; only confirmed close frees a slot", async () => {
+		const f = await fixture("supported", true);
+		const authority = new RouterSubsessionParentAuthority(f.parentConnection, f.router, f.cwd);
+		const denied = new SubsessionService(authority, f.parentConnection, {});
+		const service = new SubsessionService(authority, f.parentConnection, { allowPersistedChildren: true });
+		const closing = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		try {
+			expect(() => denied.spawn({ requestKey: "private", prompt: "start" })).toThrow("--allow-persisted-children");
+			expect(f.counts.launches).toBe(0);
+			const receipts = [];
+			for (let i = 0; i < HOSTED_CHILDREN_PER_ROOT; i++)
+				receipts.push(await service.spawn({ requestKey: `router-${i}`, prompt: "start" }));
+			await expect(service.spawn({ requestKey: "overflow", prompt: "start" })).rejects.toMatchObject({
+				code: "capacity",
+			});
+			f.setCloseReleases(false);
+			expect(await service.cancel(receipts[0]!.handle, { scope: "session" })).toBe("uncertain");
+			await expect(service.spawn({ requestKey: "still-full", prompt: "start" })).rejects.toMatchObject({
+				code: "capacity",
+			});
+			f.setCloseReleases(true);
+			f.setBeforeClose(async () => {
+				closing.resolve();
+				await release.promise;
+			});
+			const close = service.cancel(receipts[1]!.handle, { scope: "session" });
+			await closing.promise;
+			await expect(service.spawn({ requestKey: "closing-full", prompt: "start" })).rejects.toMatchObject({
+				code: "capacity",
+			});
+			release.resolve();
+			expect(await close).toBe("closed");
+			expect((await service.spawn({ requestKey: "replacement", prompt: "start" })).hostState).toBe("open");
+		} finally {
+			release.resolve();
+			f.setCloseReleases(true);
+			await service.dispose();
+			await f.dispose();
+		}
+	});
+
+	it("authorizes a pinned child and aborts only a Broker-reserved Router run", async () => {
+		const f = await fixture();
+		try {
+			await f.spawn();
+			const input = { sessionId: f.childId };
+			const foreign = await f.client();
+			for (const operation of ["subsession.child", "subsession.turn.prepare"])
+				await expect(foreign.global(operation, input, { idempotencyKey: "next" })).rejects.toMatchObject({
+					code: "not_owned",
+				});
+			const prepared = (await f.owner.global("subsession.turn.prepare", input, { idempotencyKey: "next" })) as {
+				result: unknown;
+			};
+			const result = prepared.result as { clientRef: string; pin: { sessionId: string } };
+			expect(result.pin.sessionId).toBe(f.childId);
+			expect(await f.owner.global("subsession.turn.prepare", input, { idempotencyKey: "next" })).toMatchObject({
+				result,
+			});
+			const selected = { ...input, clientRef: result.clientRef, commandId: "router-command", turnId: "router-turn" };
+			f.setRouterResult({ status: "in_flight", ...selected });
+			f.setActiveSeedToken("router-command:router-turn");
+			await expect(foreign.global("subsession.turn.abort", selected)).rejects.toMatchObject({ code: "not_owned" });
+			await expect(
+				f.owner.global("subsession.turn.abort", { ...selected, leaseId: f.lease.id }),
+			).rejects.toMatchObject({ code: "invalid_input" });
+			await expect(f.owner.global("subsession.turn.abort", { ...selected, turnId: "wrong" })).rejects.toMatchObject({
+				code: "stale_turn",
+			});
+			await expect(
+				f.owner.global("subsession.turn.abort", { ...selected, clientRef: "unissued" }),
+			).rejects.toMatchObject({ code: "not_owned" });
+			expect(f.seedAborts).toEqual([]);
+			expect(await f.owner.global("subsession.turn.abort", selected)).toMatchObject({
+				result: { status: "cancelled" },
+			});
+			f.setRouterResult({ status: "terminal_ok", ...selected });
+			expect(await f.owner.global("subsession.turn.abort", selected)).toMatchObject({
+				result: { status: "already_terminal" },
+			});
+			expect(f.seedAborts).toEqual(["router-command:router-turn"]);
+			const connection = f.connection;
+			f.lease.revoke();
+			expect(await f.broker.handleRequest("subsession.turn.abort", selected, undefined, connection)).toMatchObject({
+				ok: false,
+				error: { code: "not_owned" },
+			});
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("closes only the enrolled owner's exact child and replays without closing twice", async () => {
+		const f = await fixture();
+		try {
+			await f.spawn();
+			const input = { sessionId: f.childId };
+			const ownerLease = f.lease;
+			const ownerConnection = f.connection;
+			const foreign = await f.client();
+			await expect(foreign.global("subsession.close", input)).rejects.toMatchObject({ code: "not_owned" });
+			await expect(f.owner.global("subsession.close", { sessionId: "parent-session" })).rejects.toMatchObject({
+				code: "not_owned",
+			});
+			await expect(f.owner.global("subsession.close", { ...input, leaseId: f.lease.id })).rejects.toMatchObject({
+				code: "invalid_input",
+			});
+			const other = f.broker.parentConnections.open(() => {});
+			await f.broker.parentConnections.enroll(
+				other,
+				{ ownerSessionId: "other-parent", cwd: f.cwd, epoch: "other-epoch", capability: "fixture" },
+				async () => ({ ...f.lease.host, ownerSessionId: "other-parent" }),
+			);
+			expect(await f.broker.handleRequest("subsession.close", input, undefined, other)).toMatchObject({
+				ok: false,
+				error: { code: "not_owned" },
+			});
+			f.broker.parentConnections.close(other);
+			expect(f.counts.closes).toBe(0);
+			const replies = await Promise.all([
+				f.owner.global("subsession.close", input),
+				f.owner.global("subsession.close", input),
+			]);
+			expect(replies).toMatchObject([{ result: { status: "closed" } }, { result: { status: "closed" } }]);
+			expect(await f.owner.global("subsession.close", input)).toMatchObject({ result: { status: "closed" } });
+			expect(f.counts.closes).toBe(1);
+			ownerLease.revoke();
+			expect(await f.broker.handleRequest("subsession.close", input, undefined, ownerConnection)).toMatchObject({
+				ok: false,
+				error: { code: "not_owned" },
+			});
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("keeps an uncertain parent close charged to the root cap", async () => {
+		const f = await fixture();
+		try {
+			for (let i = 0; i < HOSTED_CHILDREN_PER_ROOT; i++) await f.spawn(`child-${i}`);
+			f.setCloseReleases(false);
+			expect(await f.owner.global("subsession.close", { sessionId: f.childId })).toMatchObject({
+				result: { status: "uncertain" },
+			});
+			await expect(f.spawn("replacement")).rejects.toMatchObject({ code: "capacity" });
+			expect(f.counts.launches).toBe(HOSTED_CHILDREN_PER_ROOT);
+		} finally {
+			f.setCloseReleases(true);
+			await f.dispose();
+		}
+	});
+
+	it("retains a closing host slot until exact release and then admits a replacement", async () => {
+		const f = await fixture();
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		try {
+			for (let i = 0; i < HOSTED_CHILDREN_PER_ROOT; i++) await f.spawn(`child-${i}`);
+			f.setBeforeClose(async () => {
+				entered.resolve();
+				await release.promise;
+			});
+			const closing = f.broker.handleRequest("session.close", { sessionId: f.childId }, "close-child");
+			await entered.promise;
+			await expect(f.spawn("blocked-while-closing")).rejects.toMatchObject({ code: "capacity" });
+			release.resolve();
+			expect((await closing).ok).toBe(true);
+			expect(await f.spawn("replacement")).toMatchObject({ ok: true });
+			expect(f.counts.seeds).toBe(HOSTED_CHILDREN_PER_ROOT + 1);
+		} finally {
+			release.resolve();
+			await f.dispose();
+		}
+	});
+
+	it("does not reuse an install-failure slot on close acknowledgement without proven release", async () => {
+		const f = await fixture();
+		try {
+			for (let i = 0; i < HOSTED_CHILDREN_PER_ROOT - 1; i++) await f.spawn(`child-${i}`);
+			f.setCloseReleases(false);
+			f.setMode("unsupported");
+			await expect(f.spawn("failed-install")).rejects.toMatchObject({ code: "terminal_uncertain" });
+			f.setMode("supported");
+			await expect(f.spawn("replacement")).rejects.toMatchObject({ code: "capacity" });
+			expect(f.counts.seeds).toBe(HOSTED_CHILDREN_PER_ROOT - 1);
+		} finally {
+			f.setCloseReleases(true);
+			await f.dispose();
+		}
+	});
+
+	it("requires the owning lease and exact seed; refuses another parent and a stale human successor", async () => {
+		const f = await fixture();
+		try {
+			await f.spawn();
+			const input = { sessionId: f.childId, commandId: "seed-command", turnId: "seed-turn" };
+			const other = f.broker.parentConnections.open(() => {});
+			await f.broker.parentConnections.enroll(
+				other,
+				{ ownerSessionId: "other-parent", cwd: f.cwd, epoch: "other-epoch", capability: "fixture" },
+				async () => ({ ...f.lease.host, ownerSessionId: "other-parent" }),
+			);
+			expect(await f.broker.handleRequest("subsession.seed.abort", input, undefined, other)).toMatchObject({
+				ok: false,
+				error: { code: "not_owned" },
+			});
+			await expect(
+				f.owner.global("subsession.seed.abort", { ...input, turnId: "other-turn" }),
+			).rejects.toMatchObject({ code: "stale_turn" });
+			expect(f.seedAborts).toEqual([]);
+			const child = await f.childClient();
+			await expect(
+				child.control("subsession.seed.abort", { expectedSdkRunToken: "seed-command:seed-turn" }),
+			).rejects.toMatchObject({ code: "not_owned" });
+			expect(f.seedAborts).toEqual([]);
+			expect(await f.owner.global("subsession.seed.abort", input)).toMatchObject({
+				result: { status: "cancelled" },
+			});
+			f.setActiveSeedToken("human-command:human-turn");
+			expect(await f.owner.global("subsession.seed.abort", input)).toMatchObject({
+				result: { status: "stale_turn" },
+			});
+			expect(f.seedAborts).toEqual(["seed-command:seed-turn", "seed-command:seed-turn"]);
+			expect(JSON.stringify(f.observed)).not.toContain(f.lease.id);
+			expect(f.seedAttempts).toEqual([]);
+			f.broker.parentConnections.close(other);
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	for (const phase of ["accepted", "awaiting-acceptance", "uncertain"] as const) {
+		it(`lease revocation aborts only its seed after ${phase}`, async () => {
+			const f = await fixture();
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			try {
+				if (phase === "uncertain") f.setSeedUncertain();
+				if (phase === "awaiting-acceptance")
+					f.setBeforeSeedResult(async () => {
+						entered.resolve();
+						await release.promise;
+					});
+				const spawn = f.broker.handleRequest(
+					"subsession.spawn",
+					{ task: "child", cwd: f.cwd },
+					"revoked-seed",
+					f.connection,
+				);
+				if (phase === "awaiting-acceptance") await entered.promise;
+				else expect((await spawn).ok).toBe(phase !== "uncertain");
+				f.lease.revoke();
+				release.resolve();
+				await spawn;
+				await f.seedAborted;
+				expect(f.seedAborts).toEqual(["seed-command:seed-turn"]);
+				expect(
+					await f.broker.handleRequest(
+						"subsession.seed.abort",
+						{ sessionId: f.childId, commandId: "seed-command", turnId: "seed-turn" },
+						undefined,
+						f.connection,
+					),
+				).toMatchObject({ ok: false, error: { code: "not_owned" } });
+			} finally {
+				release.resolve();
+				await f.dispose();
+			}
+		});
+	}
+
+	it("counts idle and starting hosts before seed; cap rejection names the limit and release action", async () => {
+		const f = await fixture();
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const original = SpawnAuthorityStore.prototype.persistTransition;
+		let hold = false;
+		const transition = spyOn(SpawnAuthorityStore.prototype, "persistTransition").mockImplementation(async function (
+			this: SpawnAuthorityStore,
+			identity,
+			update,
+			authorize,
+		) {
+			const result = await original.call(this, identity, update, authorize);
+			if (hold && update.to === "substrate_starting") {
+				hold = false;
+				entered.resolve();
+				await release.promise;
+			}
+			return result;
+		});
+		try {
+			for (let i = 0; i < HOSTED_CHILDREN_PER_ROOT - 1; i++) await f.spawn(`idle-${i}`);
+			hold = true;
+			const starting = f.spawn("starting");
+			await entered.promise;
+			await expect(f.spawn("excess")).rejects.toMatchObject({
+				code: "capacity",
+				message: expect.stringContaining(`cap ${HOSTED_CHILDREN_PER_ROOT}`),
+			});
+			await expect(f.spawn("excess")).rejects.toMatchObject({
+				message: expect.stringContaining("Close an existing child"),
+			});
+			expect(f.counts.seeds).toBe(HOSTED_CHILDREN_PER_ROOT - 1);
+			release.resolve();
+			await starting;
+			// Replaying an existing seed neither consumes another slot nor sends another seed.
+			await f.spawn("idle-0");
+			expect(f.counts.seeds).toBe(HOSTED_CHILDREN_PER_ROOT);
+		} finally {
+			release.resolve();
+			transition.mockRestore();
+			await f.dispose();
+		}
+	});
+
+	it("reuses the last slot after close-on-install-failure", async () => {
+		const f = await fixture();
+		try {
+			for (let i = 0; i < HOSTED_CHILDREN_PER_ROOT - 1; i++) await f.spawn(`idle-${i}`);
+			f.setMode("unsupported");
+			await expect(f.spawn("failed-install")).rejects.toMatchObject({ code: "spawn_failed" });
+			expect(f.counts.closes).toBe(1);
+			f.setMode("supported");
+			await f.spawn("replacement");
+			await expect(f.spawn("excess")).rejects.toMatchObject({ code: "capacity" });
+			expect(f.counts.seeds).toBe(HOSTED_CHILDREN_PER_ROOT);
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("serializes root reservations across concurrent admissions and reopen; closing retains its slot", async () => {
+		const f = await fixture();
+		try {
+			await f.spawn();
+			const source = (await f.store()).listAuthorities()[0]!;
+			const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-cap-"));
+			const key = await getBrokerIdentityKey(root);
+			const store = new SpawnAuthorityStore(root, key);
+			await store.open();
+			const attempts = await Promise.all(
+				Array.from({ length: HOSTED_CHILDREN_PER_ROOT + 1 }, (_, i) =>
+					store.claimOrJoin(`slot-${i}`, "a".repeat(64), "a".repeat(64), "root"),
+				),
+			);
+			expect(attempts.filter(value => value.kind === "owner")).toHaveLength(HOSTED_CHILDREN_PER_ROOT);
+			expect(attempts.at(-1)).toEqual({ kind: "capacity", cap: HOSTED_CHILDREN_PER_ROOT });
+			const claim = store.claim("slot-0")!;
+			await store.persistTransition("slot-0", {
+				claimId: claim.claimId,
+				from: "prepared",
+				to: "substrate_starting",
+				childId: source.childId,
+			});
+			const authority = { ...source, ownerSessionId: "root", claimId: claim.claimId, lifecycleIdentity: "slot-0" };
+			await store.persistTransition("slot-0", {
+				claimId: claim.claimId,
+				from: "substrate_starting",
+				to: "authority_active",
+				childId: source.childId,
+				authority,
+			});
+			await store.persistAuthority("slot-0", {
+				...authority,
+				closeState: "close_requested",
+				closeRequestedAt: authority.updatedAt + 1,
+				updatedAt: authority.updatedAt + 1,
+			});
+			const reopened = new SpawnAuthorityStore(root, key);
+			await reopened.open();
+			expect(await reopened.claimOrJoin("excess", "a".repeat(64), "a".repeat(64), "root")).toEqual({
+				kind: "capacity",
+				cap: HOSTED_CHILDREN_PER_ROOT,
+			});
+			await reopened.persistAuthority("slot-0", {
+				...reopened.authority("slot-0")!,
+				closeState: "closed",
+				closedAt: authority.updatedAt + 2,
+				updatedAt: authority.updatedAt + 2,
+			});
+			expect((await reopened.claimOrJoin("replacement", "a".repeat(64), "a".repeat(64), "root")).kind).toBe("owner");
+			expect((await reopened.claimOrJoin("independent", "a".repeat(64), "a".repeat(64), "other-root")).kind).toBe(
+				"owner",
+			);
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("enters the existing driver only after context install; refuses every pre-install control and replay", async () => {
+		const f = await fixture();
+		try {
+			const result = await f.spawn();
+			expect(result).toMatchObject({ ok: true });
+			const publicAndDurable =
+				JSON.stringify(result) + (await Bun.file(path.join(f.root, "sdk", "spawn-authority.jsonl")).text());
+			for (const secret of [
+				"persisted-fixture-key",
+				"private-endpoint-token",
+				"authStore",
+				"leaseId",
+				"grantEpoch",
+				"signature",
+			])
+				expect(publicAndDurable).not.toContain(secret);
+			expect(f.preInstallResponses).toHaveLength(4);
+			for (const response of f.preInstallResponses) expect(response).toMatchObject({ code: "operation_prohibited" });
+			expect(f.seedAttempts).toEqual([]);
+			expect(f.counts).toEqual({ launches: 1, seeds: 1, closes: 0 });
+			const store = await f.store();
+			const authority = store.listAuthorities()[0]!;
+			expect(authority).toMatchObject({ childId: f.childId, ownerKind: "parent", ownerSessionId: "parent-session" });
+			expect(f.broker.parentConnections.owns(authority)).toBe(true);
+			expect(f.gate.install(f.frame!)).toBe(false);
+			const child = await f.childClient();
+			await expect(child.request(f.frame!)).rejects.toMatchObject({ code: "unavailable" });
+			expect(
+				await child.request({
+					type: "control_request",
+					operation: "turn.prompt",
+					input: { text: "after install" },
+				}),
+			).toMatchObject({ ok: true });
+			expect(f.seedAttempts).toHaveLength(1);
+			expect(JSON.stringify(f.observed)).not.toContain("private-endpoint-token");
+			expect(JSON.stringify(f.observed)).not.toContain("signature");
+			expect(JSON.stringify(f.observed)).not.toContain("authStore");
+			expect(await f.spawn()).toMatchObject({ ok: true });
+			expect(f.counts.launches).toBe(1);
+			expect(f.counts.seeds).toBe(1);
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("rejects payload authority, an unenrolled socket and fabricated or revoked connection identities before durable ownership", async () => {
+		const f = await fixture();
+		try {
+			const stranger = await f.client();
+			await expect(
+				stranger.global("subsession.spawn", { task: "child", cwd: f.cwd }, { idempotencyKey: "wrong-socket" }),
+			).rejects.toMatchObject({ code: "not_owned" });
+			await expect(
+				f.owner.global(
+					"subsession.spawn",
+					{ task: "child", cwd: f.cwd, ownerSessionId: "parent-session" },
+					{ idempotencyKey: "payload" },
+				),
+			).rejects.toMatchObject({ code: "invalid_input" });
+			expect(
+				await f.broker.handleRequest("subsession.spawn", { task: "child", cwd: f.cwd }, "fabricated", {}),
+			).toMatchObject({ ok: false, error: { code: "not_owned" } });
+			f.lease.revoke();
+			expect(
+				await f.broker.handleRequest("subsession.spawn", { task: "child", cwd: f.cwd }, "revoked", f.connection),
+			).toMatchObject({ ok: false, error: { code: "not_owned" } });
+			expect((await f.store()).listAuthorities()).toEqual([]);
+			expect(f.counts).toEqual({ launches: 0, seeds: 0, closes: 0 });
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("does not publish or launch after a grant/context denial and never echoes callback secrets", async () => {
+		const f = await fixture();
+		try {
+			f.setContextDenied();
+			let failure: unknown;
+			try {
+				await f.spawn();
+			} catch (error) {
+				failure = error;
+			}
+			expect(failure).toMatchObject({ code: "not_owned" });
+			expect(String(failure)).toContain("persisted auth login");
+			expect(String(failure)).not.toContain("private-runtime-key-do-not-disclose");
+			expect((await f.store()).listAuthorities()).toEqual([]);
+			expect(f.counts.launches).toBe(0);
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("revocation while the grant challenge is pending fences all effects", async () => {
+		const f = await fixture();
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		try {
+			f.setChallenge(async frame => {
+				if (frame.contextRequired) {
+					entered.resolve();
+					await release.promise;
+				}
+			});
+			const spawn = f.broker.handleRequest("subsession.spawn", { task: "child", cwd: f.cwd }, "race", f.connection);
+			await entered.promise;
+			f.lease.revoke();
+			release.resolve();
+			expect(await spawn).toMatchObject({ ok: false, error: { code: "not_owned" } });
+			expect((await f.store()).listAuthorities()).toEqual([]);
+			expect(f.counts.launches).toBe(0);
+		} finally {
+			release.resolve();
+			await f.dispose();
+		}
+	});
+
+	it("revocation during private install closes the exact child without publishing ownership or seed", async () => {
+		const f = await fixture();
+		try {
+			f.setBeforeInstall(() => f.lease.revoke());
+			const result = await f.broker.handleRequest(
+				"subsession.spawn",
+				{ task: "child", cwd: f.cwd },
+				"install-race",
+				f.connection,
+			);
+			expect(result.ok).toBe(false);
+			expect((await f.store()).listAuthorities()).toEqual([]);
+			expect(f.counts).toEqual({ launches: 1, seeds: 0, closes: 1 });
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("revocation while authority publication waits rolls back the unowned child", async () => {
+		const f = await fixture();
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const original = SpawnAuthorityStore.prototype.persistTransition;
+		const transition = spyOn(SpawnAuthorityStore.prototype, "persistTransition").mockImplementation(async function (
+			this: SpawnAuthorityStore,
+			identity,
+			update,
+			authorize,
+		) {
+			if (update.to === "authority_active") {
+				entered.resolve();
+				await release.promise;
+			}
+			return await original.call(this, identity, update, authorize);
+		});
+		try {
+			const spawn = f.broker.handleRequest(
+				"subsession.spawn",
+				{ task: "child", cwd: f.cwd },
+				"publication-race",
+				f.connection,
+			);
+			await entered.promise;
+			f.lease.revoke();
+			release.resolve();
+			expect((await spawn).ok).toBe(false);
+			expect((await f.store()).listAuthorities()).toEqual([]);
+			expect(f.counts).toEqual({ launches: 1, seeds: 0, closes: 1 });
+		} finally {
+			release.resolve();
+			transition.mockRestore();
+			await f.dispose();
+		}
+	});
+
+	it("the guarded durable store rechecks after fsync and removes a revoked authority from the journal", async () => {
+		const f = await fixture();
+		try {
+			await f.spawn();
+			const source = (await f.store()).listAuthorities()[0]!;
+			const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-publish-"));
+			const key = await getBrokerIdentityKey(root);
+			let current = true;
+			const store = new SpawnAuthorityStore(root, key, {
+				afterSyncForTest: write => {
+					if (write.authority) current = false;
+				},
+			});
+			await store.open();
+			const claimed = await store.claimOrJoin("guarded-child", "a".repeat(64));
+			if (claimed.kind !== "owner") throw new Error("Expected new claim");
+			await store.persistTransition("guarded-child", {
+				claimId: claimed.claim.claimId,
+				from: "prepared",
+				to: "substrate_starting",
+				childId: source.childId,
+			});
+			await expect(
+				store.persistTransition(
+					"guarded-child",
+					{
+						claimId: claimed.claim.claimId,
+						from: "substrate_starting",
+						to: "authority_active",
+						childId: source.childId,
+						authority: { ...source, claimId: claimed.claim.claimId, lifecycleIdentity: "guarded-child" },
+					},
+					() => {
+						if (!current) throw new Error("revoked");
+					},
+				),
+			).rejects.toThrow("revoked");
+			expect(store.authority("guarded-child")).toBeUndefined();
+			const reopened = new SpawnAuthorityStore(root, key);
+			await reopened.open();
+			expect(reopened.authority("guarded-child")).toBeUndefined();
+			expect(reopened.claim("guarded-child")?.state).toBe("substrate_starting");
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	for (const restriction of ["readOnly", "plan"] as const) {
+		it(`installs the live parent's ${restriction} restriction before the seed`, async () => {
+			const f = await fixture();
+			try {
+				f.context[restriction] = true;
+				await f.spawn();
+				expect(() => f.gate.assertTool("write")).toThrow("inherited parent restrictions");
+				expect(() => f.gate.assertTool("bash")).toThrow("inherited parent restrictions");
+				expect(f.counts.seeds).toBe(1);
+			} finally {
+				await f.dispose();
+			}
+		});
+	}
+
+	for (const mode of ["unsupported", "missing"] as const) {
+		it(`${mode} install closes the child, retires the claim and permits a new request`, async () => {
+			const f = await fixture(mode);
+			try {
+				await expect(f.spawn()).rejects.toMatchObject({ code: "spawn_failed" });
+				expect(f.counts).toEqual({ launches: 1, seeds: 0, closes: 1 });
+				expect((await f.store()).listAuthorities()).toEqual([]);
+				if (mode === "unsupported") expect(f.frame).toBeUndefined();
+				expect((await f.store()).claims()[0]?.state).toBe("pre_send_rejected");
+				f.setMode("supported");
+				expect(await f.spawn("new-request")).toMatchObject({ ok: true });
+				expect(f.counts).toEqual({ launches: 2, seeds: 1, closes: 1 });
+			} finally {
+				await f.dispose();
+			}
+		});
+	}
+
+	for (const failure of ["revoked grant", "runtime-only auth"] as const) {
+		it(`rejects ${failure} before ownership or launch`, async () => {
+			const f = await fixture();
+			try {
+				if (failure === "revoked grant") f.revokeGrant();
+				else f.setRuntimeKey();
+				await expect(f.spawn()).rejects.toMatchObject({ code: "not_owned" });
+				expect(f.counts).toEqual({ launches: 0, seeds: 0, closes: 0 });
+				expect((await f.store()).listAuthorities()).toEqual([]);
+				expect(JSON.stringify(f.observed)).not.toContain("runtime-only-secret");
+			} finally {
+				await f.dispose();
+			}
+		});
+	}
+
+	it("uses an allowlisted environment for the actual child process, not Broker ambient auth", async () => {
+		const f = await fixture();
+		const previous = process.env.GJC_PARENT_ADMISSION_DUMMY_CREDENTIAL;
+		try {
+			process.env.GJC_PARENT_ADMISSION_DUMMY_CREDENTIAL = "broker-ambient-secret";
+			await f.spawn();
+			expect(f.environment.GJC_PARENT_ADMISSION_DUMMY_CREDENTIAL).toBeUndefined();
+			const probe = Bun.spawn(
+				[
+					process.execPath,
+					"-e",
+					"process.stdout.write(JSON.stringify({credential:process.env.GJC_PARENT_ADMISSION_DUMMY_CREDENTIAL??null,auth:process.env.OPENAI_API_KEY??null}))",
+				],
+				{ env: f.environment, stdout: "pipe", stderr: "pipe" },
+			);
+			expect(await new Response(probe.stdout).json()).toEqual({ credential: null, auth: null });
+			expect(await probe.exited).toBe(0);
+		} finally {
+			if (previous === undefined) delete process.env.GJC_PARENT_ADMISSION_DUMMY_CREDENTIAL;
+			else process.env.GJC_PARENT_ADMISSION_DUMMY_CREDENTIAL = previous;
+			await f.dispose();
+		}
+	});
+});

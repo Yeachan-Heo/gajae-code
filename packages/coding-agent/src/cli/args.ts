@@ -21,7 +21,16 @@ for (const [name, descriptor] of Object.entries(LAUNCH_PARSE_FLAGS)) {
 	if (descriptor.char) ROOT_FLAG_TOKENS.add(`-${descriptor.char}`);
 }
 
-const INTERNAL_ROOT_FLAG_TOKENS = new Set(["--help", "-h", "--version", "-v", "--session", "--provider-session-id"]);
+const INTERNAL_ROOT_FLAG_TOKENS = new Set([
+	"--help",
+	"-h",
+	"--version",
+	"-v",
+	"--session",
+	"--provider-session-id",
+	// Hidden until production subsession bootstrap is wired.
+	"--allow-persisted-children",
+]);
 
 function isExternallyParsedRootFlagToken(arg: string): boolean {
 	return (
@@ -66,6 +75,8 @@ export interface Args {
 	version?: boolean;
 	mode?: Mode;
 	noSession?: boolean;
+	/** Trusted invocation-only consent; never loaded from environment or settings. */
+	allowPersistedChildren?: boolean;
 	sessionDir?: string;
 	providerSessionId?: string;
 	fork?: string;
@@ -294,6 +305,9 @@ export function parseArgs(args: string[], authority: ParseArgsAuthority = "local
 			result.providerSessionId = takeFlagValue(args, i++, "--provider-session-id");
 		} else if (arg === "--no-session") {
 			result.noSession = true;
+		} else if (arg === "--allow-persisted-children") {
+			if (hasInlineValue) throw new CliParseError("--allow-persisted-children does not accept a value");
+			result.allowPersistedChildren = true;
 		} else if (arg === "--session-dir") {
 			result.sessionDir = takeFlagValue(args, i++, "--session-dir");
 		} else if (arg === "--models") {

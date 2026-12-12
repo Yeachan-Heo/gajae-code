@@ -117,7 +117,7 @@ function createHarness(options: { isStreaming: boolean }): Harness {
 		updateEditorTopBorder: () => {},
 		updateEditorBorderColor: () => {},
 		resetAssistantTextPresentation: vi.fn(),
-		resetIrcSidebarSession: () => {},
+		resetIrcSession: () => {},
 		resetObserverRegistry: () => {},
 		reloadTodos: async () => {},
 		isStopped: () => false,

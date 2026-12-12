@@ -4,6 +4,7 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { NativeExactFileIdentity, NativeExactUnlinkResult } from "@gajae-code/natives";
+import { type InheritedContextBinding, isInheritedContextBinding } from "../inherited-context";
 
 let nativeLifecycleBindings: typeof import("@gajae-code/natives") | undefined;
 
@@ -722,6 +723,8 @@ export interface SessionLifecycleTranscriptIdentity {
  */
 export type SessionLifecycleReadiness = "immediate" | "deferred";
 export interface SessionLifecycleLaunchRequestBase {
+	/** Private binding only; credentials and execution context never enter launch environment. */
+	inheritedContext?: InheritedContextBinding;
 	operation: "session.create" | "session.fork" | "session.resume";
 	sessionId: string;
 	cwd: string;
@@ -914,6 +917,14 @@ export function readSessionLifecycleLaunchRequest(
 	if ("body" in parsed && parsed.body !== undefined)
 		throw new Error("Lifecycle launch body is unsupported; use session.revise for prompt edits.");
 	const request = parsed as Partial<SessionLifecycleLaunchRequest>;
+	if (
+		request.inheritedContext !== undefined &&
+		(!isInheritedContextBinding(request.inheritedContext) ||
+			request.inheritedContext.childId !== request.sessionId ||
+			request.operation !== "session.create" ||
+			typeof request.modelId !== "string")
+	)
+		throw new Error("Lifecycle inherited context binding is invalid.");
 	if (
 		(request.operation !== "session.create" &&
 			request.operation !== "session.fork" &&
@@ -1912,6 +1923,7 @@ export function prepareSpawnChildHostLaunch(
 	broker: Broker,
 	input: {
 		cwd: string;
+		inheritedContext?: Omit<InheritedContextBinding, "childId">;
 		modelId?: string;
 		modelPreset?: string;
 		childId?: string;
@@ -1926,6 +1938,7 @@ export function prepareSpawnChildHostLaunch(
 	const deadlines = deriveLifecycleDeadlines(input.receivedAt ?? Date.now(), DEFAULT_READINESS_TIMEOUT_MS);
 	const request: SessionLifecycleLaunchRequest = {
 		operation: "session.create",
+		...(input.inheritedContext ? { inheritedContext: { ...input.inheritedContext, childId } } : {}),
 		sessionId: childId,
 		cwd,
 		stateRoot,
@@ -1939,7 +1952,13 @@ export function prepareSpawnChildHostLaunch(
 	const inherited = "kind" in cmd ? cmd.env : process.env;
 	const inheritedEnv = Object.fromEntries(
 		Object.entries(inherited).filter(
-			(entry): entry is [string, string] => entry[0] !== "GJC_MASTER_CAPABILITY" && typeof entry[1] === "string",
+			(entry): entry is [string, string] =>
+				entry[0] !== "GJC_MASTER_CAPABILITY" &&
+				typeof entry[1] === "string" &&
+				(!input.inheritedContext ||
+					["PATH", "HOME", "TMPDIR", "TMP", "TEMP", "SYSTEMROOT", "WINDIR", "LANG", "LC_ALL", "TERM"].includes(
+						entry[0],
+					)),
 		),
 	);
 	return {

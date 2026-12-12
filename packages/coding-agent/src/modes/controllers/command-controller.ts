@@ -8,7 +8,6 @@ import { type Keybinding, Loader, Markdown, padding, Spacer, Text, visibleWidth 
 import { formatBytes, formatDuration, sanitizeDisplayLine, setProjectDir } from "@gajae-code/utils";
 import { canonicalEnvKey, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { resolveAppendOnlyMode } from "../../append-only-mode";
-import { jobElapsedMs } from "../../async";
 import { reset as resetCapabilities } from "../../capability";
 import type { KeybindingsManager } from "../../config/keybindings";
 import { clearClaudePluginRootsCache } from "../../discovery/helpers";
@@ -29,7 +28,6 @@ import {
 import { computeContextBreakdown, renderContextUsage } from "../../modes/utils/context-usage";
 import { buildHotkeysMarkdown, formatHotkeyMarkdownCode } from "../../modes/utils/hotkeys-markdown";
 import { buildToolsMarkdown } from "../../modes/utils/tools-markdown";
-import type { AsyncJobSnapshotItem } from "../../session/agent-session";
 import type { AuthStorage } from "../../session/auth-storage";
 import { computeCacheMissCostSummary, formatCacheMissSummaryLines } from "../../session/cache-economics";
 import { operatorErrorMessage } from "../../session/operator-error-message";
@@ -78,6 +76,9 @@ export function buildHelpMarkdown(keybindings: Pick<KeybindingsManager, "getAcce
 	const selectModelKey = formatHotkeyMarkdownCode(displayKey("app.model.select"));
 	const queueMessageKey = formatHotkeyMarkdownCode(displayKey("app.message.queue"));
 	const dequeueMessageKey = formatHotkeyMarkdownCode(displayKey("app.message.dequeue"));
+	const observeSessionsKey = formatHotkeyMarkdownCode(displayKey("app.session.observe"));
+	const tasksKey = formatHotkeyMarkdownCode(displayKey("app.tasks.toggle"));
+	const ircKey = formatHotkeyMarkdownCode(displayKey("app.hub.irc.open"));
 	const autocompleteNavigationKeys = formatHotkeyMarkdownCode(
 		`${displayKey("tui.select.up")}/${displayKey("tui.select.down")}`,
 		false,
@@ -101,6 +102,16 @@ export function buildHelpMarkdown(keybindings: Pick<KeybindingsManager, "getAcce
 		`| Queue a message for the next turn | ${queueMessageKey} |`,
 		`| Select or edit a queued message | ${dequeueMessageKey} |`,
 		"| Show all shortcuts | `?` on an empty prompt or `/hotkeys` |",
+		"",
+		"**Agent Hub**",
+		"",
+		"Open `/hub [sessions|jobs|irc] [id]` to browse sessions, jobs, and IRC.",
+		"",
+		"| Action | How |",
+		"|---|---|",
+		`| Agent Hub: Sessions | ${observeSessionsKey} or \`/hub sessions\` |`,
+		`| Agent Hub: Jobs | ${tasksKey} or \`/hub jobs\` |`,
+		`| Agent Hub: IRC | ${ircKey} or \`/hub irc\` |`,
 		"",
 		"**Finding commands**",
 		"",
@@ -807,47 +818,6 @@ export class CommandController {
 		this.ctx.ui.requestRender();
 	}
 
-	async handleJobsCommand(): Promise<void> {
-		const snapshot = this.ctx.session.getAsyncJobSnapshot({ recentLimit: 5 });
-		if (!snapshot) {
-			this.ctx.showWarning("Async background jobs are unavailable in this session.");
-			return;
-		}
-
-		const now = Date.now();
-		const lineWidth = Math.max(24, (this.ctx.ui.terminal.columns ?? 100) - 24);
-		let info = `${theme.bold("Background Jobs")}\n\n`;
-		info += `${theme.fg("dim", "Running:")} ${snapshot.running.length}\n`;
-
-		if (snapshot.running.length === 0 && snapshot.recent.length === 0) {
-			info += `\n${theme.fg("dim", "No async jobs yet.")}\n`;
-			this.ctx.chatContainer.addChild(new Spacer(1));
-			this.ctx.chatContainer.addChild(new Text(info, 1, 0));
-			this.ctx.ui.requestRender();
-			return;
-		}
-
-		if (snapshot.running.length > 0) {
-			info += `\n${theme.bold("Running Jobs")}\n`;
-			for (const job of snapshot.running) {
-				info += `${renderJobLine(job, now)}\n`;
-				info += `  ${theme.fg("dim", truncateJobLabel(job.label, lineWidth))}\n`;
-			}
-		}
-
-		if (snapshot.recent.length > 0) {
-			info += `\n${theme.bold("Recent Jobs")}\n`;
-			for (const job of snapshot.recent) {
-				info += `${renderJobLine(job, now)}\n`;
-				info += `  ${theme.fg("dim", truncateJobLabel(job.label, lineWidth))}\n`;
-			}
-		}
-
-		this.ctx.chatContainer.addChild(new Spacer(1));
-		this.ctx.chatContainer.addChild(new Text(info.trimEnd(), 1, 0));
-		this.ctx.ui.requestRender();
-	}
-
 	async handleUsageCommand(reports?: UsageReport[] | null): Promise<void> {
 		let usageReports = reports ?? null;
 		if (!usageReports) {
@@ -1248,7 +1218,7 @@ export class CommandController {
 		clearInteractiveActivityLoaders(this.ctx);
 
 		stopInteractiveActivityIndicator(this.ctx, { foregroundSettled: true });
-		this.ctx.resetIrcSidebarSession();
+		this.ctx.resetIrcSession();
 		this.ctx.resetObserverRegistry();
 		setSessionTerminalTitle(this.ctx.sessionManager.getSessionName(), this.ctx.sessionManager.getCwd());
 
@@ -1663,7 +1633,7 @@ export class CommandController {
 				this.ctx.showError("Handoff cancelled");
 				return;
 			}
-			this.ctx.resetIrcSidebarSession();
+			this.ctx.resetIrcSession();
 
 			// Rebuild chat from the new session (which now contains the handoff document)
 			this.ctx.rebuildChatFromMessages("replace-identity");
@@ -1739,19 +1709,6 @@ export class CommandController {
 
 const BAR_WIDTH_MAX = 24;
 const BAR_WIDTH_MIN = 4;
-
-function renderJobLine(job: AsyncJobSnapshotItem, now: number): string {
-	const duration = formatDuration(jobElapsedMs(job, now));
-	const status = formatJobStatus(job.status);
-	return `${theme.fg("dim", job.id)} ${theme.fg("dim", `[${job.type}]`)} ${status} ${theme.fg("dim", `(${duration})`)}`;
-}
-
-function formatJobStatus(status: AsyncJobSnapshotItem["status"]): string {
-	if (status === "running") return theme.fg("warning", "running");
-	if (status === "completed") return theme.fg("success", "completed");
-	if (status === "cancelled") return theme.fg("dim", "cancelled");
-	return theme.fg("error", "failed");
-}
 
 function truncateJobLabel(label: string, maxWidth: number): string {
 	if (visibleWidth(label) <= maxWidth) return label;

@@ -1,0 +1,650 @@
+import { describe, expect, test } from "bun:test";
+import { TempDir } from "@gajae-code/utils";
+import { AsyncJobManager } from "../src/async/job-manager";
+import { parseArgs } from "../src/cli/args";
+import type { CreateAgentSessionOptions } from "../src/sdk/session";
+import {
+	SubsessionService as Service,
+	type SubsessionChild,
+	type SubsessionParentAuthority,
+	type SubsessionTurn,
+} from "../src/sdk/subsession-service";
+import { sanitizeTurnResultContent, type TurnResultPage } from "../src/sdk/turn-result";
+import {
+	isInteractiveParent,
+	markInteractiveParent,
+	setPrimaryControlSurface,
+} from "../src/session/primary-control-surface";
+import { SessionManager } from "../src/session/session-manager";
+import type { ToolSession } from "../src/tools";
+import { BUILTIN_TOOL_DESCRIPTORS } from "../src/tools/descriptors";
+import { SubsessionTool } from "../src/tools/subsession";
+
+function childFixture(sessionId: string) {
+	const initialTurn = Object.freeze({
+		clientRef: `${sessionId}-seed`,
+		commandId: `${sessionId}-command`,
+		turnId: `${sessionId}-turn`,
+	});
+	const listeners = new Set<() => void>();
+	const prompts: { text: string; clientRef: string }[] = [];
+	const cancellations: SubsessionTurn[] = [];
+	let closes = 0;
+	let lookups = 0;
+	let lookup: () => Promise<TurnResultPage> = async () => ({ status: "in_flight" });
+	const child: SubsessionChild = {
+		sessionId,
+		cwd: "/workspace",
+		transcriptRef: `session:${sessionId}`,
+		initialTurn,
+		prompt: async (text, clientRef) => {
+			prompts.push({ text, clientRef });
+			return { clientRef, commandId: `${clientRef}-command`, turnId: `${clientRef}-turn` };
+		},
+		steer: async () => "queued",
+		result: async () => {
+			lookups++;
+			return await lookup();
+		},
+		read: async () => ({ entries: [], truncated: false, retentionGap: false }),
+		subscribe: listener => {
+			listeners.add(listener);
+			return () => {
+				listeners.delete(listener);
+			};
+		},
+		cancelTurn: async turn => {
+			cancellations.push(turn);
+			return "cancelled";
+		},
+		close: async () => {
+			closes++;
+			return "closed";
+		},
+	};
+	return {
+		child,
+		prompts,
+		cancellations,
+		listeners,
+		get closes() {
+			return closes;
+		},
+		get lookups() {
+			return lookups;
+		},
+		setLookup(value: () => Promise<TurnResultPage>) {
+			lookup = value;
+		},
+		emit() {
+			for (const listener of listeners) listener();
+		},
+	};
+}
+
+const seed = { requestKey: "tool-call-1", prompt: "Investigate." };
+
+/** Unit fixtures model a live connection; transport lifetime is covered separately. */
+class SubsessionService extends Service {
+	constructor(
+		authority: SubsessionParentAuthority,
+		options: Pick<CreateAgentSessionOptions, "sessionManager" | "allowPersistedChildren"> = {
+			allowPersistedChildren: true,
+		},
+	) {
+		let connected = false;
+		super(
+			authority,
+			{
+				async connect() {
+					connected = true;
+				},
+				assertCurrent() {
+					if (!connected) throw new Error("Disconnected parent");
+				},
+				async close() {
+					connected = false;
+				},
+			},
+			options,
+		);
+	}
+}
+
+describe("hosted tool registration and control", () => {
+	test.each([
+		"closed",
+		"uncertain",
+		"rejected",
+	] as const)("roster projects retained children and isolates listeners through %s closure", async outcome => {
+		const fixture = childFixture("roster-child");
+		const closure = Promise.withResolvers<"closed" | "uncertain">();
+		let closes = 0;
+		fixture.child.close = () => {
+			closes++;
+			return closure.promise;
+		};
+		const service = new SubsessionService({ spawn: async () => fixture.child });
+		const states: string[] = [];
+		const unsubscribeFailure = service.onRosterChange(() => {
+			throw new Error("Listener failure");
+		});
+		const unsubscribe = service.onRosterChange(() => {
+			states.push(service.roster()[0].hostState);
+		});
+		expect(service.roster()).toEqual([]);
+		const receipt = await service.spawn({ ...seed, label: "Roster child" });
+		const admitted = service.roster();
+		expect(admitted).toEqual([
+			{ sessionId: "roster-child", label: "Roster child", cwd: "/workspace", hostState: "open" },
+		]);
+		await service.spawn({ ...seed, label: "Roster child" });
+		expect(states).toEqual(["open"]);
+		const closing = service.cancel(receipt.handle, { scope: "session" });
+		expect(states).toEqual(["open", "closing"]);
+		expect(admitted[0].hostState).toBe("open");
+		if (outcome === "rejected") closure.reject(new Error("Close failed"));
+		else closure.resolve(outcome);
+		const finalState = outcome === "closed" ? "closed" : "uncertain";
+		expect(await closing).toBe(finalState);
+		expect(states).toEqual(["open", "closing", finalState]);
+		expect(service.roster()[0].hostState).toBe(finalState);
+		unsubscribe();
+		unsubscribe();
+		unsubscribeFailure();
+		await service.spawn({ requestKey: "second-child", prompt: "Again" });
+		expect(states).toEqual(["open", "closing", finalState]);
+		await service.dispose();
+		expect(closes).toBe(2);
+		expect(service.roster()).toHaveLength(2);
+	});
+
+	test("only the exact CLI startup objects qualify; copies and additional extensions fail closed", () => {
+		const storage = {};
+		const registry = {};
+		const registration = () => {};
+		const options = { authStorage: storage, modelRegistry: registry, extensions: [registration] };
+		setPrimaryControlSurface(options, "cli");
+		expect(isInteractiveParent(options)).toBe(false);
+		markInteractiveParent(options, storage, registry, registration);
+		expect(isInteractiveParent(options)).toBe(true);
+		const copied = { ...options };
+		setPrimaryControlSurface(copied, "cli");
+		expect(isInteractiveParent(copied)).toBe(false);
+		options.authStorage = {};
+		expect(isInteractiveParent(options)).toBe(false);
+		options.authStorage = storage;
+		options.extensions.push(() => {});
+		expect(isInteractiveParent(options)).toBe(false);
+	});
+
+	test("descriptor and loaded tool both follow parent retirement", async () => {
+		let service: Service | undefined;
+		const session = { settings: { get: () => undefined }, getSubsessions: () => service } as unknown as ToolSession;
+		const descriptor = BUILTIN_TOOL_DESCRIPTORS.subsession;
+		expect(descriptor.isAvailable(session)).toBe(false);
+		expect(await descriptor.load(session)).toBeNull();
+		service = new SubsessionService({ spawn: async () => childFixture("child").child });
+		expect(descriptor.isAvailable(session)).toBe(true);
+		const tool = await descriptor.load(session);
+		if (!tool) throw new Error("Expected the hosted tool");
+		expect(tool.description).toContain("opaque handles");
+		expect((await tool.execute("one", { action: "list" })).details.children).toEqual([]);
+		await service.dispose();
+		service = undefined;
+		expect(descriptor.isAvailable(session)).toBe(false);
+		expect((await tool.execute("two", { action: "list" })).details.error.code).toBe("unavailable");
+	});
+
+	test("exact receipts, retries, timeout and scoped cancellation use only the current parent", async () => {
+		const child = childFixture("owned");
+		let launches = 0;
+		const service = new SubsessionService({
+			spawn: async () => {
+				launches++;
+				return child.child;
+			},
+		});
+		const tool = new SubsessionTool(() => service);
+		const start = { action: "spawn", prompt: "start" } as const;
+		const spawned = await tool.execute("seed", start);
+		expect(await tool.execute("seed", start)).toEqual(spawned);
+		expect(launches).toBe(1);
+		const handle = String(spawned.details?.handle);
+		const turn = child.child.initialTurn;
+		expect(spawned.details?.initialTurn).toEqual(turn);
+		expect((await tool.execute("list", { action: "list" })).details?.children).toMatchObject([{ handle }]);
+		expect((await tool.execute("steer", { action: "steer", handle, turn, prompt: "adjust" })).details?.status).toBe(
+			"queued",
+		);
+		expect((await tool.execute("read", { action: "read", handle })).details?.entries).toEqual([]);
+		expect((await tool.execute("read", { action: "read", handle, turn })).details?.result).toEqual({
+			...turn,
+			kind: "prompt",
+			status: "in_flight",
+		});
+		expect((await tool.execute("wait", { action: "wait", handle, turn, timeoutMs: 1 })).details?.status).toBe(
+			"timeout",
+		);
+		expect(child.cancellations).toHaveLength(0);
+		const follow = { action: "prompt", handle, prompt: "again" } as const;
+		expect(await tool.execute("follow", follow)).toEqual(await tool.execute("follow", follow));
+		expect(child.prompts).toHaveLength(1);
+		const cancel = { action: "cancel", scope: "turn", handle, turn } as const;
+		const other = new SubsessionService({ spawn: async () => child.child });
+		expect((await new SubsessionTool(() => other).execute("foreign", cancel)).details?.error).toMatchObject({
+			code: "not_owned",
+		});
+		expect(
+			(await tool.execute("wrong", { ...cancel, turn: { ...turn, turnId: "successor" } })).details?.error,
+		).toMatchObject({ code: "not_owned" });
+		expect(child.cancellations).toHaveLength(0);
+		await tool.execute("cancel", cancel);
+		expect(child.cancellations).toEqual([turn]);
+		await tool.execute("close", { action: "cancel", scope: "session", handle });
+		expect(child.closes).toBe(1);
+		await other.dispose();
+		await service.dispose();
+	});
+
+	test("rejects injected authority and ambiguous controls without dispatch or error leakage", async () => {
+		let attempts = 0;
+		const service = new SubsessionService({
+			spawn: async () => {
+				attempts++;
+				throw new Error("private-endpoint-token");
+			},
+		});
+		const tool = new SubsessionTool(() => service);
+		for (const field of [
+			"requestKey",
+			"allowPersistedChildren",
+			"cwd",
+			"model",
+			"profile",
+			"parentId",
+			"endpoint",
+			"capability",
+			"turn",
+		]) {
+			const result = await tool.execute("id", { action: "spawn", prompt: "start", [field]: true });
+			expect(result.details?.error).toMatchObject({ code: "invalid_input" });
+		}
+		expect(attempts).toBe(0);
+		const error = await tool.execute("id", { action: "spawn", prompt: "start" });
+		expect(attempts).toBe(1);
+		expect(error.details?.error).toMatchObject({ code: "unavailable" });
+		expect(JSON.stringify(error)).not.toContain("private-endpoint-token");
+		await service.dispose();
+	});
+});
+
+describe("SubsessionService ownership and observation", () => {
+	test("accounts once per accepted turn, wakes on Q26 and releases observation on shutdown", async () => {
+		const f = childFixture("hosted");
+		const delivery = Promise.withResolvers<string>();
+		const jobs = new AsyncJobManager({
+			maxRunningJobs: 1,
+			onJobComplete: async (_, text) => delivery.resolve(text),
+		});
+		const service = new Service(
+			{ spawn: async () => f.child },
+			{ async connect() {}, assertCurrent() {}, async close() {} },
+			{ allowPersistedChildren: true, jobs: { manager: jobs, ownerId: "owner" } },
+		);
+		try {
+			const receipt = await service.spawn(seed);
+			await service.spawn(seed);
+			expect(jobs.getRunningJobs({ ownerId: "owner" })).toHaveLength(1);
+			expect(f.listeners.size).toBe(1);
+			await expect(service.prompt(receipt.handle, "next", "key")).rejects.toThrow("limit");
+			expect(f.prompts).toHaveLength(0);
+			f.setLookup(async () => ({ status: "terminal_ok", content: sanitizeTurnResultContent("private child text") }));
+			f.emit();
+			const text = await delivery.promise;
+			expect(text).toContain(receipt.handle);
+			expect(text).not.toContain("private child text");
+			f.setLookup(async () => ({ status: "in_flight" }));
+			await service.prompt(receipt.handle, "next", "key");
+			await service.prompt(receipt.handle, "next", "key");
+			expect(f.prompts).toHaveLength(1);
+			expect(jobs.getRunningJobs()).toHaveLength(1);
+			await service.dispose();
+			expect(f.listeners.size).toBe(0);
+			expect(jobs.getRunningJobs()).toHaveLength(0);
+			expect(f.cancellations).toHaveLength(0);
+		} finally {
+			await service.dispose();
+			await jobs.dispose();
+		}
+	});
+
+	test("no-session spawn requires trusted consent before connecting or launching", async () => {
+		let launches = 0;
+		const service = new SubsessionService(
+			{
+				spawn: async () => {
+					launches++;
+					return childFixture("private").child;
+				},
+			},
+			{},
+		);
+		expect(() => service.spawn(seed)).toThrow("--allow-persisted-children");
+		expect(launches).toBe(0);
+	});
+
+	test("payload cannot opt into persisted children", () => {
+		const service = new SubsessionService({ spawn: async () => childFixture("private").child }, {});
+		const payload = { ...seed, allowPersistedChildren: true, sessionManager: { getSessionFile: () => "saved" } };
+		expect(() => service.spawn(payload)).toThrow("--allow-persisted-children");
+	});
+
+	test("explicit CLI consent allows admission but cannot bypass authority gates", async () => {
+		const parsed = parseArgs(["--no-session", "--allow-persisted-children"]);
+		const service = new SubsessionService({ spawn: async () => childFixture("consented").child }, parsed);
+		expect((await service.spawn(seed)).sessionId).toBe("consented");
+		const denied = new SubsessionService(
+			{
+				spawn: async () => {
+					throw new Error("root capacity reached");
+				},
+			},
+			parsed,
+		);
+		await expect(denied.spawn(seed)).rejects.toThrow("root capacity reached");
+	});
+
+	test("consent is snapshotted and not enabled by later option mutation", () => {
+		const options = { allowPersistedChildren: false };
+		const service = new SubsessionService({ spawn: async () => childFixture("private").child }, options);
+		options.allowPersistedChildren = true;
+		expect(() => service.spawn(seed)).toThrow("--allow-persisted-children");
+	});
+
+	test("flag text in prompts or inline false cannot silently grant consent", () => {
+		for (const args of [["--", "--allow-persisted-children"], ["Please use --allow-persisted-children"]]) {
+			const service = new SubsessionService({ spawn: async () => childFixture("private").child }, parseArgs(args));
+			expect(() => service.spawn(seed)).toThrow("--allow-persisted-children");
+		}
+		expect(() => parseArgs(["--allow-persisted-children=false"])).toThrow("does not accept a value");
+	});
+
+	test("a saved parent needs no additional consent, an in-memory parent does", async () => {
+		using temp = TempDir.createSync("@gjc-consent-saved-");
+		const saved = SessionManager.create(temp.path(), SessionManager.explicitDestination(temp.path()));
+		const service = new SubsessionService(
+			{ spawn: async () => childFixture("saved").child },
+			{ sessionManager: saved },
+		);
+		expect((await service.spawn(seed)).sessionId).toBe("saved");
+		const memory = new SubsessionService(
+			{ spawn: async () => childFixture("private").child },
+			{ sessionManager: SessionManager.inMemory() },
+		);
+		expect(() => memory.spawn(seed)).toThrow("does not save its session");
+	});
+
+	test("two children have distinct handles; another parent cannot borrow either handle", async () => {
+		const first = childFixture("first");
+		const second = childFixture("second");
+		let count = 0;
+		const parent = new SubsessionService({ spawn: async () => (count++ === 0 ? first.child : second.child) });
+		const foreign = new SubsessionService({ spawn: async () => first.child });
+		const a = await parent.spawn(seed);
+		const b = await parent.spawn({ ...seed, requestKey: "tool-call-2" });
+		expect(a.handle).not.toBe(b.handle);
+		expect(a.handle).not.toBe(a.sessionId);
+		expect(() => foreign.prompt(a.handle, "intrude", "other-call")).toThrow("does not own");
+		await expect(foreign.cancel(b.handle, { scope: "session" })).rejects.toThrow("does not own");
+		expect(first.prompts).toHaveLength(0);
+		expect(second.closes).toBe(0);
+		await parent.dispose();
+	});
+
+	test("unissued and cross-child turns are rejected before querying, steering or cancelling", async () => {
+		const fixture = childFixture("one");
+		const service = new SubsessionService({ spawn: async () => fixture.child });
+		const receipt = await service.spawn(seed);
+		const forged = { ...receipt.initialTurn, commandId: "human-command" };
+		await expect(service.result(receipt.handle, forged)).rejects.toThrow("did not submit");
+		await expect(service.steer(receipt.handle, forged, "intrude", "s1")).rejects.toThrow("did not submit");
+		await expect(service.cancel(receipt.handle, { scope: "turn", turn: forged })).rejects.toThrow("did not submit");
+		expect(fixture.lookups).toBe(0);
+		expect(fixture.cancellations).toHaveLength(0);
+		await service.dispose();
+	});
+
+	test("concurrent seed and prompt replay do not submit twice; changed input conflicts", async () => {
+		const fixture = childFixture("one");
+		let launches = 0;
+		const service = new SubsessionService({
+			spawn: async () => {
+				launches++;
+				return fixture.child;
+			},
+		});
+		const [a, b] = await Promise.all([service.spawn(seed), service.spawn({ ...seed })]);
+		expect(a).toEqual(b);
+		expect(launches).toBe(1);
+		expect(() => service.spawn({ ...seed, prompt: "different" })).toThrow("different spawn");
+		const [first, replay] = await Promise.all([
+			service.prompt(a.handle, "continue", "next"),
+			service.prompt(a.handle, "continue", "next"),
+		]);
+		expect(first).toEqual(replay);
+		expect(fixture.prompts).toHaveLength(1);
+		expect(() => service.prompt(a.handle, "changed", "next")).toThrow("different prompt");
+		await service.dispose();
+	});
+
+	test("wait subscribes before query and reconciles an event during the query", async () => {
+		const fixture = childFixture("one");
+		const service = new SubsessionService({ spawn: async () => fixture.child });
+		const receipt = await service.spawn(seed);
+		fixture.setLookup(async () => {
+			expect(fixture.listeners.size).toBe(1);
+			if (fixture.lookups === 1) {
+				fixture.emit();
+				return { status: "in_flight" };
+			}
+			return { status: "terminal_ok" };
+		});
+		expect(await service.wait(receipt.handle, receipt.initialTurn)).toMatchObject({
+			status: "terminal",
+			result: { status: "terminal_ok" },
+		});
+		expect(fixture.lookups).toBe(2);
+		expect(fixture.listeners.size).toBe(0);
+		await service.dispose();
+	});
+
+	test("wait timeout bounds even a hung query and never cancels the child", async () => {
+		const fixture = childFixture("one");
+		const pending = Promise.withResolvers<TurnResultPage>();
+		fixture.setLookup(() => pending.promise);
+		const service = new SubsessionService({ spawn: async () => fixture.child });
+		const receipt = await service.spawn(seed);
+		expect(await service.wait(receipt.handle, receipt.initialTurn, 1)).toEqual({ status: "timeout" });
+		expect(fixture.cancellations).toHaveLength(0);
+		expect(fixture.closes).toBe(0);
+		expect(fixture.listeners.size).toBe(0);
+		pending.resolve({ status: "terminal_ok" });
+		await service.dispose();
+	});
+
+	test("wait removes its subscription when the durable query fails", async () => {
+		const fixture = childFixture("one");
+		fixture.setLookup(async () => {
+			throw new Error("disconnected");
+		});
+		const service = new SubsessionService({ spawn: async () => fixture.child });
+		const receipt = await service.spawn(seed);
+		await expect(service.wait(receipt.handle, receipt.initialTurn)).rejects.toThrow("disconnected");
+		expect(fixture.listeners.size).toBe(0);
+		expect(fixture.cancellations).toHaveLength(0);
+		await service.dispose();
+	});
+
+	test("dispose captures an in-flight admission, closes it once and rejects new work", async () => {
+		const fixture = childFixture("one");
+		const admission = Promise.withResolvers<SubsessionChild>();
+		const service = new SubsessionService({ spawn: () => admission.promise });
+		const spawn = service.spawn(seed);
+		const disposal = service.dispose();
+		expect(service.dispose()).toBe(disposal);
+		expect(() => service.spawn({ ...seed, requestKey: "late" })).toThrow("parent session is closing");
+		admission.resolve(fixture.child);
+		const receipt = await spawn;
+		expect(receipt.hostState).toBe("closed");
+		expect(await disposal).toEqual([receipt]);
+		expect(fixture.closes).toBe(1);
+		expect(() => service.prompt(receipt.handle, "late", "late")).toThrow("parent session is closing");
+	});
+
+	test("startup failure does not prevent disposal of another admitted child", async () => {
+		const fixture = childFixture("one");
+		let attempts = 0;
+		const service = new SubsessionService({
+			spawn: async () => {
+				if (attempts++ === 0) throw new Error("startup failed");
+				return fixture.child;
+			},
+		});
+		await expect(service.spawn(seed)).rejects.toThrow("startup failed");
+		await service.spawn({ ...seed, requestKey: "second" });
+		expect(await service.dispose()).toMatchObject([{ sessionId: "one", hostState: "closed" }]);
+		expect(fixture.closes).toBe(1);
+	});
+
+	test("close failure is retained as uncertainty and does not skip siblings", async () => {
+		const first = childFixture("one");
+		const second = childFixture("two");
+		first.child.close = async () => {
+			throw new Error("broker unavailable");
+		};
+		let count = 0;
+		const service = new SubsessionService({ spawn: async () => (count++ === 0 ? first.child : second.child) });
+		await service.spawn(seed);
+		await service.spawn({ ...seed, requestKey: "second" });
+		expect(await service.dispose()).toMatchObject([{ hostState: "uncertain" }, { hostState: "closed" }]);
+		expect(second.closes).toBe(1);
+	});
+
+	test("result correlation is exact and content is UTF-8 bounded without copying backend authority", async () => {
+		const fixture = childFixture("one");
+		const service = new SubsessionService({ spawn: async () => fixture.child });
+		const receipt = await service.spawn(seed);
+		fixture.setLookup(async () => ({ status: "terminal_ok", commandId: "foreign" }));
+		await expect(service.result(receipt.handle, receipt.initialTurn)).rejects.toThrow("mismatched turn");
+		fixture.setLookup(async () => ({
+			status: "terminal_ok",
+			outcome: { token: "secret-do-not-export" },
+			content: { version: 1, type: "text", text: "界".repeat(10_000), byteLength: 30_000, truncated: false },
+		}));
+		const result = await service.result(receipt.handle, receipt.initialTurn);
+		expect(result.content?.truncated).toBe(true);
+		expect(result.content?.byteLength).toBeLessThanOrEqual(16_384);
+		expect(result.content?.text).not.toContain("�");
+		expect(JSON.stringify(result)).not.toContain("secret-do-not-export");
+		expect(result).not.toHaveProperty("outcome");
+		await service.dispose();
+	});
+
+	test("list is bounded, retains closed children and gives an explicit continuation", async () => {
+		let count = 0;
+		const service = new SubsessionService({ spawn: async () => childFixture(`${++count}`).child });
+		const first = await service.spawn(seed);
+		await service.spawn({ ...seed, requestKey: "second" });
+		await service.cancel(first.handle, { scope: "session" });
+		const page = service.list({ limit: 1 });
+		expect(page.children).toMatchObject([{ sessionId: "1", hostState: "closed" }]);
+		expect(page.nextOffset).toBe(1);
+		expect(service.list({ offset: page.nextOffset, limit: 1 }).children).toMatchObject([{ sessionId: "2" }]);
+		expect(() => service.list({ limit: 101 })).toThrow("limit");
+		expect(() => service.list({ offset: -1 })).toThrow("offset");
+		await service.dispose();
+	});
+
+	test("transcript pages project safe fields and preserve cursor and gap evidence", async () => {
+		const fixture = childFixture("one");
+		fixture.child.read = async input => {
+			expect(input).toEqual({ cursor: "prior", limit: 1, maxBytes: 32_768 });
+			return {
+				entries: [{ id: "entry-1", text: "partial tool output", token: "private" }],
+				cursor: "next",
+				truncated: true,
+				retentionGap: true,
+				endpoint: "private",
+			};
+		};
+		const service = new SubsessionService({ spawn: async () => fixture.child });
+		const receipt = await service.spawn(seed);
+		expect(await service.read(receipt.handle, { cursor: "prior", limit: 1 })).toEqual({
+			entries: [{ id: "entry-1", text: "partial tool output" }],
+			cursor: "next",
+			truncated: true,
+			retentionGap: true,
+		});
+		fixture.child.read = async () => ({
+			entries: [{ id: "entry-1", text: "x".repeat(32_769) }],
+			truncated: false,
+			retentionGap: false,
+		});
+		await expect(service.read(receipt.handle)).rejects.toThrow("transcript page bound");
+		await service.dispose();
+	});
+
+	test("retention capacity counts in-flight admissions instead of racing the bound", async () => {
+		const service = new SubsessionService({ spawn: async input => childFixture(input.requestKey).child });
+		const spawns = Array.from({ length: 256 }, (_, index) => service.spawn({ ...seed, requestKey: String(index) }));
+		expect(() => service.spawn({ ...seed, requestKey: "over-capacity" })).toThrow("retained child limit");
+		await Promise.all(spawns);
+		expect(await service.dispose()).toHaveLength(256);
+	});
+
+	test("uncertain admission can reconcile using the same request key", async () => {
+		const fixture = childFixture("one");
+		const keys: string[] = [];
+		const service = new SubsessionService({
+			spawn: async input => {
+				keys.push(input.requestKey);
+				if (keys.length === 1) throw new Error("acknowledgement lost");
+				return fixture.child;
+			},
+		});
+		await expect(service.spawn(seed)).rejects.toThrow("acknowledgement lost");
+		const receipt = await service.spawn(seed);
+		expect(keys).toEqual([seed.requestKey, seed.requestKey]);
+		expect(receipt.sessionId).toBe("one");
+		await service.cancel(receipt.handle, { scope: "session" });
+		expect((await service.spawn(seed)).hostState).toBe("closed");
+		await service.dispose();
+	});
+
+	test("uncertain prompt replay preserves the client reference", async () => {
+		const fixture = childFixture("one");
+		const references: string[] = [];
+		fixture.child.prompt = async (_text, clientRef) => {
+			references.push(clientRef);
+			if (references.length === 1) throw new Error("acknowledgement lost");
+			return { clientRef, commandId: "command", turnId: "turn" };
+		};
+		const service = new SubsessionService({ spawn: async () => fixture.child });
+		const receipt = await service.spawn(seed);
+		await expect(service.prompt(receipt.handle, "continue", "next")).rejects.toThrow("acknowledgement lost");
+		const turn = await service.prompt(receipt.handle, "continue", "next");
+		expect(references).toEqual([turn.clientRef, turn.clientRef]);
+		await service.dispose();
+	});
+
+	test("owned cancellation forwards only the issued exact turn", async () => {
+		const fixture = childFixture("one");
+		const service = new SubsessionService({ spawn: async () => fixture.child });
+		const receipt = await service.spawn(seed);
+		expect(await service.cancel(receipt.handle, { scope: "turn", turn: receipt.initialTurn })).toBe("cancelled");
+		expect(fixture.cancellations).toEqual([receipt.initialTurn]);
+		expect(fixture.closes).toBe(0);
+		await service.dispose();
+	});
+});

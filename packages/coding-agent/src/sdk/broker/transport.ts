@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { logger } from "@gajae-code/utils";
 import type { ServerWebSocket } from "bun";
 import type { Broker } from "./broker";
+import type { BrokerConnectionIdentity } from "./parent-connections";
 
 const PROTOCOL_VERSION = 3;
 /** Maximum UTF-8 byte length accepted for a single broker JSON frame. */
@@ -29,6 +30,13 @@ const BROKER_OPERATIONS = new Set([
 	"broker.lookup_lifecycle",
 	"model.resolve",
 	"session.spawn",
+	"subsession.enroll",
+	"subsession.spawn",
+	"subsession.close",
+	"subsession.seed.abort",
+	"subsession.child",
+	"subsession.turn.prepare",
+	"subsession.turn.abort",
 	"task.dag",
 ]);
 type RequestInput = Record<string, unknown>;
@@ -68,6 +76,7 @@ export class BrokerTransport {
 	#server: Bun.Server<undefined> | null = null;
 	#port = 0;
 	readonly #clients = new Set<ServerWebSocket<unknown>>();
+	readonly #connections = new Map<ServerWebSocket<unknown>, BrokerConnectionIdentity>();
 	readonly #shutdownBackpressured = new WeakSet<ServerWebSocket<unknown>>();
 	#shutdownRequested = false;
 	constructor(broker: Broker, token: string, port = 0) {
@@ -102,9 +111,16 @@ export class BrokerTransport {
 				maxPayloadLength: MAX_BROKER_JSON_FRAME_BYTES * 2,
 				open: socket => {
 					this.#clients.add(socket);
+					this.#connections.set(
+						socket,
+						this.#broker.parentConnections.open(() => socket.close()),
+					);
 					send(socket, { type: "broker_hello", protocolVersion: PROTOCOL_VERSION });
 				},
 				close: socket => {
+					const connection = this.#connections.get(socket);
+					if (connection) this.#broker.parentConnections.close(connection);
+					this.#connections.delete(socket);
 					this.#clients.delete(socket);
 					this.#shutdownBackpressured.delete(socket);
 				},
@@ -120,6 +136,8 @@ export class BrokerTransport {
 	async stop(): Promise<void> {
 		const server = this.#server;
 		this.#server = null;
+		for (const connection of this.#connections.values()) this.#broker.parentConnections.close(connection);
+		this.#connections.clear();
 		if (server) await server.stop(true);
 	}
 	async #handleMessage(socket: ServerWebSocket<unknown>, raw: string | Buffer): Promise<void> {
@@ -178,7 +196,12 @@ export class BrokerTransport {
 			return;
 		}
 		try {
-			const result = await this.#broker.handleRequest(frame.operation, frame.input, frame.idempotencyKey);
+			const result = await this.#broker.handleRequest(
+				frame.operation,
+				frame.input,
+				frame.idempotencyKey,
+				this.#connections.get(socket),
+			);
 			send(socket, { type: "broker_response", id: frame.id, ...result });
 		} catch (error) {
 			logger.warn(`sdk broker request failed: ${error instanceof Error ? error.message : String(error)}`);
