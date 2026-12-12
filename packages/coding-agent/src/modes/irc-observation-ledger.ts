@@ -32,6 +32,8 @@ export type IrcObservationRecord = Readonly<
 		sequence: number;
 		expiresAt?: number;
 		retainedUtf8Bytes: number;
+		/** Entry id of the session leaf at observation time; undefined if session was empty. */
+		anchorEntryId?: string;
 	}
 >;
 
@@ -121,7 +123,11 @@ export class IrcObservationLedger {
 	}
 
 	/** Inline observations expire after 10 seconds; closed-panel observations persist inline. */
-	observe(message: ParsedIrcMessage, panelVisibleAtObservation: boolean): IrcObservationRecord | undefined {
+	observe(
+		message: ParsedIrcMessage,
+		panelVisibleAtObservation: boolean,
+		anchorEntryId?: string,
+	): IrcObservationRecord | undefined {
 		const existing = this.#records.get(message.observationId);
 		if (existing) return existing;
 		const estimatedBytes = measureRetainedUtf8Bytes(message);
@@ -137,6 +143,7 @@ export class IrcObservationLedger {
 			sequence: this.#nextSequence++,
 			...(mode === "ephemeral" ? { expiresAt: observedAt + 10_000 } : {}),
 			retainedUtf8Bytes: estimatedBytes,
+			...(anchorEntryId !== undefined ? { anchorEntryId } : {}),
 		});
 		this.#records.set(record.observationId, record);
 		this.#retainedUtf8Bytes += estimatedBytes;

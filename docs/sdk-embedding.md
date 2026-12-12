@@ -346,6 +346,13 @@ try {
 - `probeSessionOwners` never takes a claim and never creates files. A held session it reports as `self: true` is one this process holds; opening it again shares that claim.
 - Remote control does not open a second writer: ACP `session/load` and `gjc sdk session send` attach to the holder's endpoint.
 
+**A process that serves several sessions** (an application with one endpoint per session) must not be closed for one of them:
+- Initialize the session's extensions with an `onSessionClose` handler (`InitializeExtensionsOptions`) to answer a broker `session.close` of the session in place. Throw an error with `code: "busy"` to refuse an `ifIdle` close; otherwise resolve, and dispose the session once the SDK calls `onShutdown`. Only that session's endpoint registration carries the broker-private close marker, and it carries no process identity, so no broker, of any version, can verify the process to signal it. The broker closes such a session only through its endpoint, never signals the process, and answers `close_refused` when the owner cannot take the close.
+- The budgets nest: answer the close at once and aim to let go of the session (unregister) within 5 seconds; the broker waits 7 seconds for that, inside the client's default 10-second request timeout. An owner that lets go later still lets go, but the broker has then answered `close_refused`.
+- A broker that predates this refuses every close of such a session. Publish endpoints only while `brokerSupportsOwnerSessionClose(agentDir)` is true (it starts the broker on demand, which can take seconds, so bound the wait and reuse the answer), so a remote close is answered by the owner; leave `sdkHostModeSupported` off otherwise.
+- `sdkEndpointAttachedClients(sessionId)` counts the clients attached to the session's endpoint, leaving out observer-only sockets (an idle chat daemon). Use it to keep a session open while a remote client is attached. `session.isSdkRunActive` tells whether the run in progress carries a remote client's message received through the endpoint, rather than only the process's own prompts, its queued messages or an extension's turns. It is true from `agent_start` for a run a remote prompt started, and from the moment a remote steer or follow-up is consumed into a running run; read it at `agent_start` and at `turn_start` to see both.
+- A process that sanitizes its own `process.env` names the environment a broker it launches starts from with `setBrokerLaunchEnvironment(env)`. The broker outlives the process and launches hosts for other sessions, which should see the user's environment as a terminal-launched broker's hosts do.
+
 ## Model and auth wiring
 
 `createAgentSession()` uses `ModelRegistry` + `AuthStorage` for model selection and API key resolution.
@@ -428,6 +435,193 @@ account. An explicit runtime key or literal provider key registered by the
 current model registry can override that availability failure without clearing
 the unavailable-pin marker. Another registry's key or an `apiKeyEnv` indirection
 must not authorize selection of a different stored account.
+
+### Authorization controls and the provider auth catalog
+
+Secure-local hosts register providers through the authorization controls
+(`auth.providers.status`, `auth.status`, `auth.start/read/answer/cancel`,
+`auth.apiKey.store`, `auth.accounts.list/remove`, `auth.import.discover/apply`;
+see [SDK](sdk.md#secure-local-provider-authorization)).
+Each status carries the provider's entry from the `@gajae-code/ai` provider
+auth catalog (`getProviderAuthDescriptor`): `displayName`, `category`
+(`subscription`, `api-key`, `cloud`, `local`, `gateway`, `search-tool`),
+`methods` and `desktopHidden?`. `methods` says how the provider registers:
+
+- `signIn` (`browser`, `device`, `key-page`, `email-code`; `manualCodeFallback`
+  when a pasted code can replace the browser callback, `manualCodeOnly` when
+  the sign-in has no callback and finishes only with the pasted code, as for
+  `glm-zcode`);
+- `apiKey` (`required`, `validates`, `envVars`, and `replacesSignIn` when the
+  provider also signs in). It is absent where a stored key is never used:
+  `openai-codex`, `openai-codex-device`,
+  `amazon-bedrock`, `perplexity`, `opencodex`, `devin`;
+- `endpoint.fields` for values besides a credential (base URL, Azure resource,
+  Cloudflare account and gateway);
+- `external.hint` for credentials only another tool provides (AWS, gcloud ADC);
+- `keyless` for local servers that need no credential.
+
+`canEnroll` requires `methods.signIn`; `canStoreApiKey` requires
+`methods.apiKey`. Storing a key replaces every credential of that provider,
+signed-in accounts included, because stored keys resolve before sign-ins; when
+`replacesSignIn` is set and `credentialKinds` includes `oauth`, ask before
+storing.
+
+### Provider setup controls
+
+`ProviderSetupControls` (exported next to `AuthorizationControls`) registers
+providers in the session registry's `models.yml`. It is the same trusted,
+exact-session service shape: secure-local operations only, one mutation at a
+time, closed with its session. Errors carry a fixed `code` and fixed text; keys,
+paths, endpoint replies and exception text are not included.
+
+| Operation | Input | Result |
+| --- | --- | --- |
+| `provider.presets.list` | `{}` | `[{ id, name, description, compatibility, baseUrl, requiresBaseUrl, needsKey, keyStored, provider, configured, configuredBaseUrl }]` |
+| `provider.preset.add` | `{ presetId, apiKey?, baseUrl?, replace?, keepStoredKey? }` | `{ provider, saved, credential, catalogRefreshed, catalogStatus? }` |
+| `provider.custom.add` | `{ id, compatibility, api?, baseUrl, apiKey, models?, discover?, replace?, keepStoredKey? }` | `{ provider, saved, credential, catalogRefreshed, catalogStatus? }` |
+| `provider.endpoint.get` | `{ provider }` | `{ provider, fields, values, source, keyless? }` |
+| `provider.endpoint.set` | `{ provider, values, keepStoredKey? }` | `{ provider, saved, shadowedBy?, catalogRefreshed, catalogStatus? }` |
+
+- A pasted key is stored in `agent.db` with `credential: store`, replacing the
+  provider's stored key. If the provider has signed-in (OAuth) accounts the add
+  is refused with `signed_in_accounts` and they are left alone, with nothing
+  written. On the local credential store that check is repeated in the same
+  transaction as the key write, so a sign-in committed after the add started is
+  not replaced either. A broker-backed store can't order that check with another
+  client's sign-in, so there a pasted key is refused with `unavailable` before
+  anything is written. A preset's key can be stored with `auth.apiKey.store`
+  first; a custom provider, which needs a key, is added with the CLI. On a broker,
+  any change of a provider's address also counts as moving its key (see
+  `keepStoredKey` below). (`gjc setup provider` and the terminal wizard keep replacing
+  the provider's credentials as before.) A preset added (or replaced) without a
+  key keeps using the keys already stored for it, untouched (checked again under
+  the `models.yml` lock). `keyStored` reports a stored key row that is not already
+  known to yield nothing; the list runs no `!command`. The add itself resolves a
+  `!command` key and refuses one that fails or prints nothing. With no usable
+  key, the preset's environment reference is written, and the add is refused
+  while `needsKey` is true. `credential`
+  reports `stored` when a stored key is used, and `unverified` when the store
+  could not be read to tell. `baseUrl` is accepted only for presets with `requiresBaseUrl`.
+  `configuredBaseUrl` is the address models.yml holds for a configured preset
+  (without userinfo, query or fragment, as `endpoint.get` returns it), so a
+  client can prefill it after a reload; null otherwise.
+- Custom ids cannot be built-in, preset or catalog ids; a custom id that only
+  `models.yml` declares can be replaced. No add or endpoint write touches an id
+  an active extension provides (with or without models, even if `models.yml`
+  also declares it): that is refused with `invalid_input`.
+  `api` is `openai-responses` (default) or `openai-completions` for an OpenAI
+  provider, `anthropic-messages` for an Anthropic one; listed and discovered
+  models use it. `discover: true` with no `models` listed probes `/v1/models`
+  before writing and fails with `discovery_failed` when that finds no models;
+  with `models` listed nothing is probed before the write, the add is saved, and
+  the catalog fetch after it (see `catalogStatus`) reports whether discovery
+  answered.
+- An add writes `models.yml` before storing its key. A crash between the two
+  leaves `credential: store` with no stored key: the provider fails closed (no
+  key is sent anywhere) until the key is entered again (#8202).
+- Endpoint providers: `azure-openai` (resource name or URL),
+  `cloudflare-ai-gateway` (account and gateway ids), `litellm`, `lm-studio`,
+  `ollama`, `llama.cpp`, `vllm`, `sglang`, `omlx` and `rapid-mlx` (both
+  loopback-only, by the runtime's loopback rule, which does not keep
+  `*.localhost` names). URLs must be https, or http on a loopback host
+  (`localhost`, `localhost.`, `*.localhost` or a loopback address, as
+  `gjc setup provider` accepts). Most providers get only `baseUrl`. Ollama, llama.cpp,
+  vLLM and SGLang also get the `api` and `discovery` entry their discovery
+  needs, and `auth: none` while no key resolves. vLLM and SGLang get it only on
+  a loopback endpoint; a remote one without a key is refused with
+  `credential_required`. A key counts only when it resolves: a non-empty
+  `apiKey` (the runtime reads it as an env var name if one is set, otherwise as
+  the literal key; a `!command` is not run at save time), an
+  `apiKeyEnv` variable that is set, a stored key that yields one (a `!command`
+  that fails or prints nothing does not, even with `keepStoredKey`; the command
+  runs before the `models.yml` lock is taken, and a key row added or changed while
+  the lock is held counts as no key), or another credential for the provider
+  (environment key, sign-in, and the provider's environment key also when a
+  stored key yields nothing, as the runtime falls through to it);
+  `credential: store` with no stored key does not. An
+  entry that declares a key that doesn't resolve is refused with
+  `credential_required` rather than saved without models. Key presence is read by
+  reloading the credential store under the `models.yml` lock as the entry is
+  written; a key stored after the write is picked up by the next
+  `provider.endpoint.set` (`keyless` in `provider.endpoint.get` shows the current
+  state). Fields already in the entry and the rest of `models.yml` are kept;
+  comments are not. Provider setup, `gjc setup provider` and custom model-profile
+  edits write `models.yml` under the same lock and merge into the document as it
+  is when they re-read it just before writing; if a change made outside that
+  lock has altered the same provider's entry by then, the write is refused with
+  `busy` and can be retried. An uncoordinated editor that writes between that
+  final re-read and the rename can still be overwritten. A write that waits for
+  the `models.yml` lock while the session retires writes nothing.
+- `fields` are the provider auth catalog's `methods.endpoint.fields`
+  (`getProviderAuthDescriptor` in `@gajae-code/ai`). `values` do not include
+  URL credentials or query strings, and a value read back can be written as
+  is. `source` reports where each value comes from: `models.yml`, `env` or
+  `default`. Azure reads `AZURE_OPENAI_BASE_URL` and
+  `AZURE_OPENAI_RESOURCE_NAME` ahead of `models.yml`; a save they override
+  returns `shadowedBy: "env"`.
+- Adds refuse an existing provider with `already_exists` unless `replace` is
+  true. After a write the controls reload the configuration and then fetch the changed
+  provider's catalog from its (new) address, so a cached row from its previous
+  address or an earlier failed attempt cannot stand in for it; the fetch also
+  rewrites the shared model cache other sessions and the terminal read.
+  `catalogRefreshed` is true only when that fetch succeeded and listed models.
+  A provider discovered through its bundled descriptor keeps no discovery state:
+  only a fetch from its configured address counts, never its bundled entries or
+  a cached list (a provider with no discovery at all counts its listed models).
+  Otherwise the save still stands and `catalogStatus` says why: `unreachable`
+  (no answer), `unauthenticated` (no accepted key), `empty` (it answered with no
+  models), `stale` (fetch failed, an earlier list remains) or `config_error`. Refusal messages are written for people and name
+  no request fields.
+- `preset.add`, `custom.add` and `endpoint.set` share one rule: saving a
+  provider at another origin than its current one, while anything would send
+  a credential there, is refused with `credential_rebind_required` before any
+  write unless the caller confirms with `keepStoredKey: true`. A credential is:
+  - a runtime key override (it outranks even a key pasted in the request);
+  - any enabled stored row, usable or not, and the provider's environment key
+    (such as `VLLM_API_KEY` or `LITELLM_API_KEY`): a pasted key is stored only
+    after the `models.yml` commit, and until then the entry resolves those;
+  - without a pasted key: the saved entry's own key or headers (a resolving
+    `apiKey` or `apiKeyEnv`, either under `openaiCompat`, any configured header,
+    or any header or body field a `requestTransform` adds, since a field's
+    purpose can't be told from its name; for an add, the preset's environment
+    reference it writes), and the config override.
+
+  So a first LiteLLM preset away from its default address with
+  `LITELLM_API_KEY` set asks once. The previous origin is the endpoint in
+  effect, with the runtime's precedence: the `models.yml` URL (for
+  `endpoint.set` on Azure, its environment URL first), else the runtime's
+  endpoint for it (bundled default or `<ID>_BASE_URL`), else the endpoint
+  default; when none is known nothing was bound to a host and the save goes
+  ahead (first Azure endpoint, a custom id with no endpoint). The check runs
+  inside the write's `models.yml` lock after reloading the credential store,
+  and again at the commit, where the rename runs under the local credential
+  store's write lock, so a key another process stores lands before it (and is
+  checked) or after it. With a credential broker another client's key can't
+  be ordered with the commit, so there any origin change counts as a move.
+- Endpoint URLs can't include a query (`invalid_input`), and `endpoint.set`
+  refuses with `unsupported_endpoint` to overwrite a `models.yml` URL that has
+  one. An environment URL with a query in effect is shown by `endpoint.get`
+  without it, so only writing that shown value back is refused (it would drop
+  the query); a different address may still override the environment one.
+  Discovery requests to a loopback host (the setup probe and the runtime catalog
+  fetch) connect directly rather than through an environment HTTP proxy; other
+  hosts keep the proxy, and model requests themselves still follow the proxy
+  settings, except Rapid-MLX.
+
+Residuals (known, not handled by these controls):
+
+- Key writers outside these controls (the terminal's `/login`, `auth.apiKey.store`,
+  `auth.start`, credential import, other tools writing `agent.db`) do not take
+  the `models.yml` lock, but on the local credential store their writes are
+  ordered with the commit by the store's write lock: a key committed before the
+  rename refuses the move, and a key committed after it is indistinguishable
+  from one deliberately saved for the new address, so it is used there.
+- On a broker another client's write is not ordered with the commit; there every
+  origin change needs confirmation instead. Closing that would need credentials
+  bound to an origin, which these controls do not have.
+- On `custom.add` and a keyed `preset.add` such a key is replaced by the new
+  key; on a keyless `preset.add` it outranks the preset's environment reference.
+- An add writes `models.yml` before storing its key (#8202, above).
 
 ## Event subscription model
 

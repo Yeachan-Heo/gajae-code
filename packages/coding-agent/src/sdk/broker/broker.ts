@@ -406,7 +406,7 @@ export type BrokerResponse =
 			error: {
 				code: BrokerErrorCode;
 				message: string;
-				details?: ModelProfileErrorDetails | SpawnSubstrateFailure;
+				details?: ModelProfileErrorDetails | SpawnSubstrateFailure | Record<string, unknown>;
 				/** `live_session` from `session.resume` or `session.delete`: the process that holds the session (single-owner). */
 				holder?: SessionOwnerHolderSummary;
 				endpoint?: "unavailable";
@@ -3214,31 +3214,42 @@ export class Broker {
 				// commit); admission below still needs the exact predicate on that fresh
 				// read and the late verdict, which requires the host's startup commit.
 				let firstMiss: SpawnRegistrationMiss | undefined;
+				// Retain exact-launch validated evidence for refusal diagnostics only, not
+				// cleanup authority: promotion may fence the receipt before the next read.
+				let observedStartupFailure: LifecycleFailureArtifact | undefined;
 				const ownerAlive = (): boolean => processIncarnationForBroker(this, pid) === incarnation;
 				if (
 					!registration.ok &&
 					registration.reason !== "mismatch" &&
 					ownerAlive() &&
-					(await hasSessionLifecycleReadiness(prep.stateRoot, prep.childId, marker)) &&
-					(await readSessionLifecycleFailure(prep.stateRoot, prep.childId, marker)) === undefined
+					(await hasSessionLifecycleReadiness(prep.stateRoot, prep.childId, marker))
 				) {
-					firstMiss = registration.reason ?? "inconclusive";
-					registration = await this.#spawnPromptLayer.awaitRegistration({
-						...registrationRequest,
-						deadlineAt: Date.now() + SPAWN_LATE_REGISTRATION_RECHECK_MS,
-						// An owner that provably exited or a readable failure receipt already
-						// decides the refusal; do not hold the spawn (or keep polling a
-						// contended index) for the bound. Only the tri-state observer decides
-						// exit: an owner it cannot query (a Windows PID that fails to open is
-						// one) is uncertain, not death, and a receipt still being promoted is
-						// not yet readable (ending on it would misreport the failure as a
-						// timeout); both keep waiting.
-						recheck: {
-							decided: async () =>
-								spawnOwnerProvablyExited(pid, incarnation) ||
-								(await readSessionLifecycleFailure(prep.stateRoot, prep.childId, marker)) !== undefined,
-						},
-					});
+					observedStartupFailure = await readSessionLifecycleFailure(prep.stateRoot, prep.childId, marker);
+					if (observedStartupFailure === undefined) {
+						firstMiss = registration.reason ?? "inconclusive";
+						registration = await this.#spawnPromptLayer.awaitRegistration({
+							...registrationRequest,
+							deadlineAt: Date.now() + SPAWN_LATE_REGISTRATION_RECHECK_MS,
+							// An owner that provably exited or a readable failure receipt already
+							// decides the refusal; do not hold the spawn (or keep polling a
+							// contended index) for the bound. Only the tri-state observer decides
+							// exit: an owner it cannot query (a Windows PID that fails to open is
+							// one) is uncertain, not death, and a receipt still being promoted is
+							// not yet readable (ending on it would misreport the failure as a
+							// timeout); both keep waiting.
+							recheck: {
+								decided: async () => {
+									if (spawnOwnerProvablyExited(pid, incarnation)) return true;
+									observedStartupFailure ??= await readSessionLifecycleFailure(
+										prep.stateRoot,
+										prep.childId,
+										marker,
+									);
+									return observedStartupFailure !== undefined;
+								},
+							},
+						});
+					}
 				}
 				const registrationMatches =
 					registration.ok &&
@@ -3270,7 +3281,8 @@ export class Broker {
 					const startupFailure =
 						lateVerdict.kind === "failed"
 							? lateVerdict.failure
-							: await readSessionLifecycleFailure(prep.stateRoot, prep.childId, marker);
+							: (observedStartupFailure ??
+								(await readSessionLifecycleFailure(prep.stateRoot, prep.childId, marker)));
 					const miss: SpawnRegistrationMiss | undefined = !registration.ok
 						? registration.reason
 						: registrationMatches
@@ -4893,6 +4905,9 @@ export class Broker {
 				// broker answers. An old broker simply omits both.
 				diagnosticGeneration: this.#diagnosticGeneration,
 				diagnosticProtocol: 1,
+				// Owner-routed close (`runtime-close-capability.ts`). A test seam publishes a broker
+				// without it, standing in for one that predates it.
+				...(process.env.GJC_SDK_TEST_BROKER_WITHOUT_OWNER_CLOSE === "1" ? {} : { ownerSessionClose: 1 as const }),
 				host: "127.0.0.1",
 				port,
 				url: `ws://127.0.0.1:${port}`,
@@ -5800,6 +5815,7 @@ export class Broker {
 			const {
 				lifecycleRequestId: _lifecycleRequestId,
 				abortCapability: _abortCapability,
+				closeCapability: _closeCapability,
 				...publicSession
 			} = session;
 			const incarnation = endpointIncarnation(session, session.sessionId);

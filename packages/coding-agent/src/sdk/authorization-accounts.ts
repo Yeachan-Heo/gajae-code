@@ -1,0 +1,191 @@
+/**
+ * Account management and credential import behind the secure-local
+ * authorization controls. Nothing here returns a credential: accounts carry an
+ * email, an organization or the last four characters of a key, and import
+ * candidates carry their provider's redacted summary.
+ */
+import {
+	type AuthStorage,
+	CredentialImportUnsupportedError,
+	type CredentialInventoryRecord,
+	getProviderAuthDescriptor,
+	resolveOAuthStorageProvider,
+} from "@gajae-code/ai/core";
+import type { Settings } from "../config/settings";
+import { clearPersistentPinForRemovedRows } from "../session/account-inventory";
+import { EXTERNAL_PROVIDER_LABELS, type ImportableCredential } from "../setup/credential-import";
+
+export interface AuthorizationAccount {
+	/** Opaque account id for `auth.accounts.remove`. */
+	id: string;
+	kind: "api_key" | "oauth";
+	/** An email, an organization, or `…last4` of a key; never a secret. */
+	label: string;
+	/** False for a row taken out of use (for example after a failed refresh). */
+	active: boolean;
+}
+
+export interface AuthorizationAccountRemoved {
+	provider: string;
+	accountId: string;
+	removed: true;
+	catalogRefreshed: boolean;
+}
+
+/**
+ * The account lives in an auth broker's store. Removal belongs to the broker host (as with
+ * `gjc accounts logout`); nothing is changed here, pins included.
+ */
+export class AuthorizationBrokerManagedError extends Error {
+	readonly code = "broker_managed";
+	constructor() {
+		super("This account is managed by the credential broker; remove it on the broker host.");
+		this.name = "AuthorizationBrokerManagedError";
+	}
+}
+
+export interface AuthorizationImportCandidate {
+	/** Opaque id for `auth.import.apply`, valid until the next discovery. */
+	id: string;
+	provider: string;
+	origin: string;
+	label: string;
+	kind: "api_key" | "oauth";
+	expired?: true;
+}
+
+export interface AuthorizationImportResult {
+	id: string;
+	provider: string;
+	/** `skipped-existing`: the provider already has a credential, which is kept unchanged. */
+	/** `unsupported`: the credential store (an older auth broker) cannot import without risking an update. */
+	outcome: "imported" | "skipped-existing" | "invalid" | "unsupported" | "failed";
+}
+
+export interface AuthorizationImportApplied {
+	results: AuthorizationImportResult[];
+	catalogRefreshed: boolean;
+}
+
+function displayLabel(text: string): string {
+	const safe = text.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").trim();
+	return safe.length > 120 ? `${safe.slice(0, 119)}…` : safe;
+}
+
+function accountLabel(auth: AuthStorage, row: CredentialInventoryRecord, apiKey: string | undefined): string {
+	if (row.credentialKind === "api_key")
+		return apiKey && apiKey.length >= 12 ? `API key …${displayLabel(apiKey.slice(-4))}` : "API key";
+	// Not identityLabel: it can be an internal id (a Google Cloud project), not a name a person picked.
+	// Imported OAuth metadata is untrusted, so a value carrying the row's own access or refresh token
+	// is never shown. The check runs against the stored credential: the snapshot redacts the refresh.
+	const identity = [row.email, row.organizationName].find(
+		value => value && !auth.credentialRowExposedBy(row.provider, row.id, value),
+	);
+	return identity ? displayLabel(identity) : "Signed-in account";
+}
+
+export function listAccounts(auth: AuthStorage, provider: string): AuthorizationAccount[] {
+	const storageProvider = resolveOAuthStorageProvider(provider);
+	const apiKeys = new Map<number, string>();
+	for (const entry of auth.exportSnapshot().credentials)
+		if (entry.provider === storageProvider && entry.credential.type === "api_key")
+			apiKeys.set(entry.id, entry.credential.key);
+	return auth
+		.listCredentialInventory(storageProvider)
+		.filter(row => row.provider === storageProvider)
+		.map(row => ({
+			id: String(row.id),
+			kind: row.credentialKind,
+			label: accountLabel(auth, row, apiKeys.get(row.id)),
+			active: !row.disabled,
+		}));
+}
+
+/**
+ * Delete one stored credential from the local store. A row the local store cannot
+ * remove belongs to an auth broker and is refused (`broker_managed`) untouched.
+ *
+ * A persistent pin naming the row is cleared first. If that settings write fails,
+ * nothing has been removed and the call can be retried; if the delete then fails,
+ * the account is intact and merely unpinned. The reverse order could leave a pin
+ * to a deleted row, which makes the provider unavailable at startup. A numeric pin
+ * is cleared only when it was persisted for this same store.
+ */
+export async function removeAccount(
+	auth: AuthStorage,
+	settings: Settings,
+	provider: string,
+	accountId: string,
+	activeStoreIdentity: string | undefined,
+): Promise<void> {
+	if (!/^[0-9]{1,15}$/.test(accountId)) throw new Error("Invalid account id");
+	const id = Number(accountId);
+	const storageProvider = resolveOAuthStorageProvider(provider);
+	const inventory = auth.listCredentialInventory(storageProvider).filter(row => row.provider === storageProvider);
+	if (!inventory.some(row => row.id === id)) throw new Error("Unknown account");
+	// Listed but not locally removable: the store is a broker's (the TUI's /logout rule).
+	const target = auth.listCredentialRemovalTargets(storageProvider).find(candidate => candidate.id === id);
+	if (!target) throw new AuthorizationBrokerManagedError();
+	await clearPersistentPinForRemovedRows(settings, storageProvider, inventory, [id], { activeStoreIdentity });
+	const result = auth.removeAuthCredentialsHard(storageProvider, [target]);
+	if (result.kind !== "removed") throw new Error("Account inventory changed");
+}
+
+export function importCandidate(id: string, credential: ImportableCredential): AuthorizationImportCandidate {
+	const identity = credential.identity?.email ?? credential.identity?.accountId ?? credential.redactedToken;
+	return {
+		id,
+		provider: credential.provider,
+		origin: credential.origin,
+		label: displayLabel(`${EXTERNAL_PROVIDER_LABELS[credential.provider]} · ${identity}`),
+		kind: credential.kind,
+		...(credential.kind === "oauth" && credential.expiresAt !== undefined && credential.expiresAt <= Date.now()
+			? { expired: true as const }
+			: {}),
+	};
+}
+
+/**
+ * A key may be imported only for a provider that reads stored keys: a Codex `OPENAI_API_KEY`
+ * filed under `openai-codex` would replace its sign-ins and then never be used.
+ */
+export function isImportUsable(credential: ImportableCredential): boolean {
+	return (
+		credential.credential.type !== "api_key" ||
+		getProviderAuthDescriptor(credential.provider).methods.apiKey !== undefined
+	);
+}
+
+/**
+ * Import each credential only where its provider has no credential row at all (disabled
+ * included). The store decides that in the same transaction as the insert (the broker's,
+ * for a broker store), so a row another client commits first is never updated or replaced.
+ * A broker too old to decide atomically refuses with `unsupported` instead of falling back.
+ */
+export async function applyImports(
+	auth: AuthStorage,
+	owner: object | undefined,
+	selected: readonly [string, ImportableCredential][],
+): Promise<AuthorizationImportResult[]> {
+	const results: AuthorizationImportResult[] = [];
+	for (const [id, credential] of selected) {
+		let outcome: AuthorizationImportResult["outcome"];
+		if (!isImportUsable(credential)) {
+			results.push({ id, provider: credential.provider, outcome: "invalid" });
+			continue;
+		}
+		try {
+			const result = await auth.importCredentialIfProviderEmpty(credential.provider, credential.credential, owner);
+			outcome =
+				result.reason === "inserted"
+					? "imported"
+					: result.reason === "skipped-invalid"
+						? "invalid"
+						: "skipped-existing";
+		} catch (error) {
+			outcome = error instanceof CredentialImportUnsupportedError ? "unsupported" : "failed";
+		}
+		results.push({ id, provider: credential.provider, outcome });
+	}
+	return results;
+}

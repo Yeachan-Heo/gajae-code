@@ -19,7 +19,6 @@ This document describes operator-visible behavior for session export/share/fork/
 | `/dump`                                 | Interactive slash command | No                                    | No                                                                                 | Clipboard text                                                                   |
 | `/export [path]`                        | Interactive slash command | No                                    | No                                                                                 | HTML file                                                                        |
 | `--export <session.jsonl> [outputPath]` | CLI startup fast-path     | No runtime session mutation           | No active session; reads target file                                               | HTML file                                                                        |
-| `/share`                                | Interactive slash command | No                                    | No                                                                                 | Temp HTML + share URL/gist                                                       |
 | `/star`                                | Interactive/headless slash command | Yes (append-only header metadata)      | No; marks only the active session                                               | None                                                                             |
 | `/unstar`                              | Interactive/headless slash command | Yes (append-only header metadata)      | No; clears the active session's star                                            | None                                                                             |
 | `/fork`                                 | Interactive slash command | Original unchanged; active session switches | Opens the user-prompt selector; selection creates and switches to a persistent session containing history before that prompt | Selected prompt text is restored to the editor |
@@ -104,7 +103,9 @@ No session persistence changes are made by dumping.
 
 ## Share
 
-`/share` is interactive-only and always starts by exporting current session to a temp HTML file.
+> **Not reachable.** `/share` is not a registered slash command: it was dropped from `builtin-registry.ts` in the slash cleanup (#35), and nothing calls `handleShareCommand()` in `command-controller.ts`. Typing `/share` does not run the flow below. Use `/export [path]` for an HTML file. The rest of this section describes the handler code that is still in the tree.
+
+The handler always starts by exporting the current session to a temp HTML file.
 
 ### Phase 1: temp export
 
@@ -288,6 +289,10 @@ For `newSession`, `fork`, and `switchSession`:
 
 `ExtensionRunner.emit()` returns early on the first cancelling before-event result.
 
+### Context clear lifecycle event
+
+`AgentSession.clearContext()` emits `session_context_clear` with the unchanged `sessionId` once the clear has taken effect, that is, once `SessionManager` kept its context-clear root and the session's leaf moved onto it. The live agent's messages are reset at that same point, so a failure before it, such as a flush or fsync error or an append refused before writing, leaves the agent, the transcript and extensions on the old context together. Because the clear aborts the running turn with the persisting event processor disconnected, the agent's history then follows the transcript: it is put back as it was before that disconnect, plus the messages the abort drained whose entries reached the branch since (a command result typed before the clear). Anything the abort drained without saving (an admitted background IRC exchange, the aborted reply) is dropped rather than kept only in memory, and a refusal that changed nothing keeps the very same history. A background exchange or command result that arrives while the clear runs is held and delivered, saved, once it settles. It is not cancellable. Every clear goes through that method, so the event fires for TUI `/clear`, SDK and remote `context.clear`, an extension's `ctx.clearContext()`, the task executor and the ACP `/clear` handler alike. The event therefore also fires when persistence reports an error after that point, even though `clearContext()` then rejects with it: a near-limit or committed-uncertain root append throws while `SessionManager` keeps the root, and a later model or thinking-level append can fail after the root landed. It is not fired for a clear refused before it took effect (a latched transcript or claim failure caught up front, or an append refused before writing, which rolls the root back), or for input that only looks like `/clear` (for example `/clear note`, or a `/clear` sent with the queued follow-up shortcut, both of which are sent as prompts). Handler failures and slow handlers are contained by the runner, as for `session_switch`.
+
 ### Custom tool `onSession` behavior
 
 SDK bridges extension session events to custom tool `onSession` callbacks:
@@ -305,14 +310,14 @@ These callbacks are observational; they do not cancel switch/fork.
 - `/fork` is blocked while a response, compaction, foreground Bash/Python execution, or prompt submission is active.
 - `/resume` selector can be cancelled by user closing selector.
 - Cross-project `--resume <id>` can be cancelled by declining fork prompt.
-- `/share` has UI abort path (`Share cancelled`) for gist flow; it does not wire process-kill semantics for `gh gist create` in this code path.
+- The unreachable share handler has a UI abort path (`Share cancelled`) for the gist flow; it does not wire process-kill semantics for `gh gist create` in this code path.
 
 ## Non-persistent (in-memory) session behavior
 
 When session manager is created with `SessionManager.inMemory()` (`--no-session`):
 
 - Session file path is absent.
-- `/export` and `/share` fail with `Cannot export in-memory session to HTML` (propagated to command error UI).
+- `/export` fails with `Cannot export in-memory session to HTML` (propagated to command error UI).
 - `/fork` fails because `SessionManager.fork()` requires persistence.
 - `/dump` still works because it serializes in-memory agent state.
 - CLI resume/continue semantics are bypassed if `--no-session` is set, because manager creation returns in-memory immediately.
@@ -320,5 +325,5 @@ When session manager is created with `SessionManager.inMemory()` (`--no-session`
 ## Known implementation caveats (as of current code)
 
 - `SelectorController.handleResumeSession()` does not check the boolean result from `session.switchSession(...)`; a hook-cancelled switch can still proceed through UI "Resumed session" repaint/status path.
-- `/share` custom-share failures do not degrade to default gist fallback; they terminate the command with error.
+- In the unreachable share handler, custom-share failures do not degrade to default gist fallback; they terminate the command with error.
 - `/export` argument tokenization is simplistic and does not preserve quoted paths with spaces.

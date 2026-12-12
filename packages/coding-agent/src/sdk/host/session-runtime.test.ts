@@ -63,8 +63,10 @@ import { PromptDeadlineManager } from "../prompt-deadline-manager";
 import {
 	AUTHORIZATION_QUERY_OPERATIONS,
 	isSecureLocalOperation,
+	PROVIDER_SETUP_QUERY_OPERATIONS,
 	SECURE_LOCAL_OPERATIONS,
 } from "../protocol/client-control-contracts";
+import { ProviderSetupError } from "../provider-setup-controls";
 import { getSecureLocalAuthority, tryGetSecureLocalAuthority } from "../secure-local-authority";
 import { SECURE_LOCAL_PROOF_FIELD, signSecureLocalFrame } from "../secure-local-controls";
 import { abortAndPromptSteerClientRef } from "./control";
@@ -176,6 +178,9 @@ test("public factory advertises authorization only with affirmative installed au
 		if (authority === true) {
 			expect(capabilities.secureLocalOperations).toContain("auth.apiKey.store");
 			expect(capabilities.secureLocalOperations).toContain("auth.status");
+			expect(capabilities.secureLocalOperations).toEqual(
+				expect.arrayContaining(["provider.presets.list", "provider.endpoint.get", "provider.endpoint.set"]),
+			);
 		} else {
 			expect(capabilities.secureLocalOperations).toBeUndefined();
 		}
@@ -371,6 +376,116 @@ test.each(["settled", "deadline"] as const)("canonical gate drain warns only whe
 	}
 	if (failures.length === 1) throw failures[0];
 	if (failures.length > 1) throw new AggregateError(failures, "SDK gate fixture cleanup failed");
+});
+
+test.each([
+	"workflow.gate_answer",
+	"workflow.plan_approve",
+] as const)("concurrent same-gate %s rejections cannot clear a later valid answer's terminalization proof", async operation => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-concurrent-gate-proof-"));
+	const responses = new Map<string, SdkFrame>();
+	const allSettled = Promise.withResolvers<void>();
+	const transport = memoryTransport(frame => {
+		if (frame.type === "control_response" && typeof frame.id === "string") {
+			responses.set(frame.id, frame);
+			if (responses.size === 3) allSettled.resolve();
+		}
+	});
+	const emitter = new BrokerWorkflowGateEmitter(transport.sessionId, new FileGateStore(path.join(cwd, "gates.json")));
+	const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<void> | void>();
+	const api = {
+		on(event: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void> | void) {
+			handlers.set(event, handler);
+		},
+		sendUserMessage: async () => {},
+	} as unknown as ExtensionAPI;
+	const ctx: ExtensionContext = { ...extensionContext(transport.sessionId, cwd), workflowGate: emitter };
+	const gateEmitted = Promise.withResolvers<string>();
+	createSdkSessionRuntimeExtension(api, {
+		agentDir: cwd,
+		createTransport: async () => transport,
+		ensureBrokerImpl: async () => testBrokerDiscovery,
+	});
+	try {
+		await handlers.get("session_start")!({}, ctx);
+		emitter.onGateEmitted!(gate => gateEmitted.resolve(gate.gate_id));
+		const continuation = emitter.emitGate({
+			stage: "ralplan",
+			kind: "approval",
+			schema: { type: "string", enum: ["approve"] },
+		});
+		void continuation.catch(() => {});
+		const gateId = await gateEmitted.promise;
+		const inputOf = (value: unknown) =>
+			operation === "workflow.gate_answer"
+				? { id: gateId, response: value, expectedSessionId: transport.sessionId }
+				: { id: gateId, choice: value, expectedSessionId: transport.sessionId };
+		// Feed two invalid answers and a valid answer for the same gate in one turn
+		// before the first broker lock continuation resolves.
+		transport.feed("client", {
+			type: "control_request",
+			id: "bad-1",
+			operation,
+			idempotencyKey: "bad-1",
+			input: inputOf("reject-1"),
+		} as SdkFrame);
+		transport.feed("client", {
+			type: "control_request",
+			id: "bad-2",
+			operation,
+			idempotencyKey: "bad-2",
+			input: inputOf("reject-2"),
+		} as SdkFrame);
+		transport.feed("client", {
+			type: "control_request",
+			id: "good-3",
+			operation,
+			idempotencyKey: "good-3",
+			input: inputOf("approve"),
+		} as SdkFrame);
+
+		await allSettled.promise;
+		expect(responses.get("bad-1")).toMatchObject({ ok: true, result: { status: "rejected" } });
+		expect(responses.get("bad-2")).toMatchObject({ ok: true, result: { status: "rejected" } });
+		expect(responses.get("good-3")).toMatchObject({ ok: true, result: { status: "accepted" } });
+		expect(await continuation).toBe("approve");
+	} finally {
+		emitter.fence();
+		await handlers.get("session_shutdown")?.({}, ctx);
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
+test("BrokerWorkflowGateEmitter scopes prepared terminalization proofs by owner token", async () => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-owned-gate-proof-"));
+	const emitter = new BrokerWorkflowGateEmitter(
+		"owned-proof-session",
+		new FileGateStore(path.join(cwd, "gates.json")),
+	);
+	const gateEmitted = Promise.withResolvers<string>();
+	emitter.onGateEmitted!(gate => gateEmitted.resolve(gate.gate_id));
+	const continuation = emitter.emitGate({
+		stage: "ralplan",
+		kind: "approval",
+		schema: { type: "string", enum: ["approve"] },
+	});
+	void continuation.catch(() => {});
+	try {
+		const gateId = await gateEmitted.promise;
+		const ownerA = {};
+		const ownerB = {};
+		expect(emitter.prepareTerminalization(gateId, "not_published", ownerA)).toBe(true);
+		expect(emitter.prepareTerminalization(gateId, "not_published", ownerB)).toBe(true);
+		// Clearing ownerA's proof must leave ownerB's proof intact for resolution.
+		emitter.clearPreparedTerminalization(gateId, ownerA);
+		expect(
+			await emitter.resolveGate({ gate_id: gateId, answer: "approve", idempotency_key: "owner-b-valid" }),
+		).toMatchObject({ status: "accepted" });
+		expect(await continuation).toBe("approve");
+	} finally {
+		emitter.fence();
+		await rm(cwd, { recursive: true, force: true });
+	}
 });
 
 function memoryTransport(onSend?: (frame: SdkFrame) => void): SessionSdkTransport & {
@@ -4809,7 +4924,7 @@ describe("SessionSdkSessionRuntime", () => {
 					ok: false,
 					error: { code: "operation_prohibited" },
 				});
-			for (const query of AUTHORIZATION_QUERY_OPERATIONS)
+			for (const query of [...AUTHORIZATION_QUERY_OPERATIONS, ...PROVIDER_SETUP_QUERY_OPERATIONS])
 				expect(await request({ type: "query_request", query, input: {} })).toMatchObject({
 					ok: false,
 					error: { code: "operation_prohibited" },
@@ -4822,6 +4937,71 @@ describe("SessionSdkSessionRuntime", () => {
 			} else if (mode === "symlink-key") {
 				expect(await fsPromises.readlink(keyPath)).toBe(preservedPath);
 			}
+		} finally {
+			await handlers.get("session_shutdown")?.({}, context);
+			await rm(cwd, { recursive: true, force: true });
+		}
+	});
+
+	test("granted provider setup operations reach the session controls with their inputs and fixed error codes", async () => {
+		const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-sdk-provider-setup-route-"));
+		const agentDir = path.join(cwd, "agent");
+		const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<void> | void>();
+		const waiters = new Map<string, (frame: SdkFrame) => void>();
+		const transport = memoryTransport(frame => {
+			if (typeof frame.id === "string") waiters.get(frame.id)?.(frame);
+		});
+		const api = {
+			on(event: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void> | void) {
+				handlers.set(event, handler);
+			},
+		} as unknown as ExtensionAPI;
+		const calls: [string, unknown][] = [];
+		const context: ExtensionContext = {
+			...extensionContext(transport.sessionId, cwd),
+			sdkBindings: () => ["sdkControl"],
+			getSdkClientControlOperations: () => [...SECURE_LOCAL_OPERATIONS],
+			sdkControl: async (operation, input) => {
+				calls.push([operation, input]);
+				if (operation === "provider.endpoint.set")
+					throw new ProviderSetupError(
+						"invalid_input",
+						"This provider accepts only a localhost or loopback address.",
+					);
+				return { provider: "omlx", fields: [], values: {}, source: {} };
+			},
+		};
+		try {
+			const authority = await getSecureLocalAuthority(agentDir);
+			const request = async (frame: SdkFrame): Promise<SdkFrame> => {
+				const id = `provider-setup-${waiters.size}`;
+				const response = Promise.withResolvers<SdkFrame>();
+				waiters.set(id, response.resolve);
+				const wireFrame: SdkFrame = { ...frame, id, connectionId: "client" };
+				wireFrame[SECURE_LOCAL_PROOF_FIELD] = signSecureLocalFrame(authority, transport.token, wireFrame);
+				transport.feed("client", wireFrame);
+				return await response.promise;
+			};
+			createTestRuntimeExtension(api, { agentDir, createTransport: async () => transport });
+			await handlers.get("session_start")?.({}, context);
+			expect(
+				await request({ type: "query_request", query: "provider.endpoint.get", input: { provider: "omlx" } }),
+			).toMatchObject({ ok: true, result: { provider: "omlx" } });
+			const values = { baseUrl: "https://omlx.example.test/v1" };
+			expect(
+				await request({
+					type: "control_request",
+					operation: "provider.endpoint.set",
+					input: { provider: "omlx", values },
+				}),
+			).toMatchObject({
+				ok: false,
+				error: { code: "invalid_input", message: "This provider accepts only a localhost or loopback address." },
+			});
+			expect(calls).toEqual([
+				["provider.endpoint.get", { provider: "omlx" }],
+				["provider.endpoint.set", { provider: "omlx", values }],
+			]);
 		} finally {
 			await handlers.get("session_shutdown")?.({}, context);
 			await rm(cwd, { recursive: true, force: true });
@@ -5225,7 +5405,7 @@ function makeTestPng(): Buffer {
 }
 
 interface InvocationHarness {
-	control(operation: string, input: Record<string, unknown>): Promise<ResponseFrame>;
+	control(operation: string, input: Record<string, unknown>, confirm?: boolean): Promise<ResponseFrame>;
 	controlAs(
 		connectionId: string,
 		operation: string,
@@ -5275,6 +5455,10 @@ async function invocationHarness(
 				| undefined,
 		) => void;
 		sdkControl?: (operation: string, input: Record<string, unknown>) => Promise<unknown>;
+		/** The session's compaction, context clear and active-tool selection, as the control surface calls them. */
+		compact?: () => Promise<void>;
+		clearContext?: () => Promise<boolean>;
+		setActiveTools?: (names: string[]) => Promise<void>;
 		/** Install the authoritative test transport liveness and disconnect callbacks. */
 		connectionLiveness?: boolean;
 		/** Throw to inject a durable-write failure for matching transitions. */
@@ -5323,6 +5507,7 @@ async function invocationHarness(
 			const result = await hooks.sendUserMessage?.(content, options);
 			return result === undefined ? "completed" : result;
 		},
+		...(hooks.setActiveTools ? { setActiveTools: hooks.setActiveTools } : {}),
 	} as unknown as ExtensionAPI;
 	const interceptorStore = hooks.persistInterceptor
 		? createInterceptorReconciliationStore(
@@ -5410,6 +5595,8 @@ async function invocationHarness(
 		],
 		...(hooks.setSdkPermissionProvider ? { setSdkPermissionProvider: hooks.setSdkPermissionProvider } : {}),
 		...(hooks.sdkControl ? { sdkControl: hooks.sdkControl } : {}),
+		...(hooks.compact ? { compact: hooks.compact } : {}),
+		...(hooks.clearContext ? { clearContext: hooks.clearContext } : {}),
 		isIdle: hooks.isIdle ?? (() => true),
 		abort: hooks.abort ?? (() => {}),
 		getActivePromptHandle: hooks.activePromptHandle ?? (() => undefined),
@@ -5431,7 +5618,8 @@ async function invocationHarness(
 		return promise;
 	};
 	return {
-		control: (operation, input) => request({ type: "control_request", operation, input }),
+		control: (operation, input, confirm) =>
+			request({ type: "control_request", operation, input, ...(confirm ? { confirm } : {}) }),
 		controlAs: (connectionId, operation, input, idempotencyKey) =>
 			request(
 				{
@@ -10609,6 +10797,41 @@ describe("post-acceptance invocation terminalization", () => {
 				receiptState: "missing",
 				error: { code: "live_session" },
 			});
+			await harness.stop();
+		} finally {
+			await Bun.sleep(50);
+			await rm(cwd, { recursive: true, force: true });
+		}
+	});
+
+	test("a compaction, a context clear or an active-tool change on a held session answers live_session with the holder", async () => {
+		const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-control-held-"));
+		try {
+			const refusal = new SessionHeldError("held-session-2", {
+				surface: "terminal",
+				pid: 4343,
+				host: "build-box",
+				gjcVersion: "0.0.0",
+			});
+			const refuse = async (): Promise<never> => {
+				throw refusal;
+			};
+			const harness = await invocationHarness("control-held", cwd, {
+				compact: refuse,
+				clearContext: refuse,
+				setActiveTools: refuse,
+			});
+			const refused = {
+				ok: false,
+				error: {
+					code: "live_session",
+					message: refusal.operatorMessage,
+					holder: { surface: "terminal", pid: 4343 },
+				},
+			};
+			expect(await harness.control("compaction.run", {})).toMatchObject(refused);
+			expect(await harness.control("context.clear", {}, true)).toMatchObject(refused);
+			expect(await harness.control("tools.active.set", { names: ["read"] })).toMatchObject(refused);
 			await harness.stop();
 		} finally {
 			await Bun.sleep(50);

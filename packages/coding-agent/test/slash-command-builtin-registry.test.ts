@@ -18,10 +18,12 @@ import {
 	BUILTIN_SLASH_COMMAND_DEFS,
 	BUILTIN_SLASH_COMMANDS_INTERNAL,
 	executeBuiltinSlashCommand,
+	isSessionResetSlashCommand,
 	lookupBuiltinSlashCommand,
 } from "@gajae-code/coding-agent/slash-commands/builtin-registry";
 import { buildAutoroutingStatusReport } from "@gajae-code/coding-agent/slash-commands/helpers/autorouting-status";
 import { ImageProtocol, TERMINAL } from "@gajae-code/tui";
+import { SessionHeldError } from "../src/session/session-owner-holder";
 
 const model = (provider: string, id: string): Model =>
 	({
@@ -81,6 +83,37 @@ function createClearTuiRuntime() {
 		setText,
 	};
 }
+
+describe("removed /sessions slash command", () => {
+	it("is neither registered nor advertised by builtin command catalogs", () => {
+		expect(lookupBuiltinSlashCommand("sessions")).toBeUndefined();
+		for (const commands of [
+			BUILTIN_SLASH_COMMANDS_INTERNAL,
+			BUILTIN_SLASH_COMMAND_DEFS,
+			BUILTIN_SLASH_COMMANDS,
+			ACP_BUILTIN_SLASH_COMMANDS,
+			getBuiltinSlashCommandsForSession(false),
+			getBuiltinSlashCommandsForSession(true),
+		]) {
+			expect(commands.map(command => command.name)).not.toContain("sessions");
+		}
+	});
+});
+
+describe("isSessionResetSlashCommand", () => {
+	it("matches the reset built-ins and their aliases as the dispatcher parses them", () => {
+		for (const text of ["/clear", "/clear:", "/new", "/drop", "/exit", "/quit"]) {
+			expect(isSessionResetSlashCommand(text)).toBe(true);
+		}
+	});
+
+	it("rejects input the reset built-ins would not consume", () => {
+		// `/clear note` has arguments the built-in rejects, so it goes on as a prompt.
+		for (const text of ["/clear note", "/clear: note", "/quit now", "/clearing", "/compact", "clear", "/"]) {
+			expect(isSessionResetSlashCommand(text)).toBe(false);
+		}
+	});
+});
 
 describe("builtin /pet slash command", () => {
 	it("exposes the named Gajae choices", () => {
@@ -901,6 +934,28 @@ describe("builtin /mcp slash command", () => {
 		expect(rendered).toContain("spoofed server");
 		expect(rendered.split("\n")).toHaveLength(2);
 		expect(rendered).not.toMatch(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/u);
+	});
+
+	it("shows a held session's holder sentence for a refused control, and the generic message otherwise", async () => {
+		const held = new SessionHeldError("held-session-7", { surface: "terminal", pid: 5050 });
+		const failures: unknown[] = [held, new Error("backend detail /private/path")];
+		const showError = vi.fn();
+		const ctx = {
+			session: {
+				hasExactMcpControls: true,
+				controlExactMcpServer: async () => {
+					throw failures.shift();
+				},
+			},
+			showStatus: vi.fn(),
+			showError,
+			showWarning: vi.fn(),
+			editor: { setText: vi.fn() },
+		} as unknown as InteractiveModeContext;
+
+		for (const _ of [0, 1])
+			await executeBuiltinSlashCommand("/mcp suspend exact", { ctx, handleBackgroundCommand: () => undefined });
+		expect(showError.mock.calls.map(call => call[0])).toEqual([held.operatorMessage, "MCP suspend failed."]);
 	});
 
 	it("sanitizes server names in control results", async () => {

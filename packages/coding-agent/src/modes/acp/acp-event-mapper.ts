@@ -11,9 +11,13 @@ import type { AgentSessionEvent } from "../../session/agent-session";
 
 export type { AgentSessionEvent };
 
+import { boundAcpFinalText } from "../../sdk/acp/final-text";
 import { resolveToCwd } from "../../tools/path-utils";
 import type { TodoStatus } from "../../tools/todo-write";
-import type { AgentWireEventPayload } from "../shared/agent-wire/event-contract";
+import type {
+	AgentWireMappableEventPayload,
+	AgentWireTurnStreamCompactMessageUpdateEvent,
+} from "../shared/agent-wire/event-contract";
 
 interface MessageProgress {
 	textEmitted: boolean;
@@ -153,10 +157,13 @@ export function mapToolKind(toolName: string): ToolKind {
 }
 
 export function mapAgentWireEventPayloadToAcpSessionUpdates(
-	payload: AgentWireEventPayload,
+	payload: AgentWireMappableEventPayload,
 	sessionId: string,
 	options: AcpEventMapperOptions = {},
 ): SessionNotification[] {
+	if (payload.event.type === "message_update") {
+		return mapAssistantMessageUpdate(payload.event, sessionId, options);
+	}
 	return mapAgentSessionEventToAcpSessionUpdates(payload.event, sessionId, options);
 }
 
@@ -416,7 +423,7 @@ function assertNeverAcp(event: never): SessionNotification[] {
 }
 
 function mapAssistantMessageUpdate(
-	event: Extract<AgentSessionEvent, { type: "message_update" }>,
+	event: Extract<AgentSessionEvent, { type: "message_update" }> | AgentWireTurnStreamCompactMessageUpdateEvent,
 	sessionId: string,
 	options: AcpEventMapperOptions,
 ): SessionNotification[] {
@@ -446,6 +453,20 @@ function mapAssistantMessageUpdate(
 				progress.thoughtEmitted = true;
 			}
 			break;
+		// A summary that only arrives at its end (no deltas) would otherwise never reach the client.
+		case "reasoning_summary_end": {
+			if (!progress || progress.thoughtEmitted) {
+				return [];
+			}
+			const summary = event.assistantMessageEvent.content;
+			if (typeof summary !== "string" || summary.trim().length === 0) {
+				return [];
+			}
+			sessionUpdate = "agent_thought_chunk";
+			text = summary;
+			progress.thoughtEmitted = true;
+			break;
+		}
 		case "done":
 			if (progress?.textEmitted) {
 				return [];
@@ -941,6 +962,11 @@ function extractToolCallContent(value: unknown): ToolCallContent[] {
 		terminalId && !hasTerminalContent(richContent, terminalId)
 			? [...richContent, terminalToolCallContent(terminalId)]
 			: richContent;
+	// Structured blocks already carry the result; the JSON/text fallback would only duplicate them
+	// (or dump base64 image data as text).
+	if (richContent.length > 0) {
+		return content;
+	}
 	const fallbackText = extractReadableText(value);
 	if (!fallbackText) {
 		return content;
@@ -1168,10 +1194,13 @@ function extractAssistantMessageText(value: unknown): string {
 	if (!Array.isArray(content)) {
 		return "";
 	}
-	return content
-		.map(block => extractStructuredText(block))
+	// Assistant text is not a tool preview: bound it like the final text so a non-streamed reply
+	// is not cut at the preview limit (which would also make it diverge from the final text).
+	const joined = content
+		.map(block => extractStringProperty<TextLikeContent>(block, "text"))
 		.filter((chunk): chunk is string => typeof chunk === "string" && chunk.length > 0)
 		.join("\n");
+	return boundAcpFinalText(joined).text;
 }
 
 function extractStructuredText(value: unknown): string | undefined {

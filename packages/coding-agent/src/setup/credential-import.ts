@@ -16,10 +16,11 @@
  *     read-only from `auth_kv` key `kirocli:social:token`.
  */
 import { Database } from "bun:sqlite";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AuthCredential, OAuthCredential } from "@gajae-code/ai/core";
+import { type AuthCredential, credentialSecrets, exposesCredential, type OAuthCredential } from "@gajae-code/ai/core";
 import { $credentialEnv, isEnoent } from "@gajae-code/utils";
 import { redactSecret } from "./provider-onboarding";
 
@@ -100,11 +101,14 @@ export interface DiscoveryOptions {
 	/**
 	 * Reader for the macOS Keychain `Claude Code-credentials` entry. Defaults to
 	 * shelling out to `security`; injected in tests. Returns the raw JSON string,
-	 * or `null` when no entry exists.
+	 * or `null` when no entry exists. It receives the discovery signal and must
+	 * stop (the default kills `security`) when it aborts.
 	 */
-	readClaudeKeychain?: () => Promise<string | null>;
+	readClaudeKeychain?: (signal?: AbortSignal) => Promise<string | null>;
 	/** Absolute Kiro CLI data.sqlite3 override, primarily for tests and embedders. */
 	kiroCliDatabasePath?: string;
+	/** Stops discovery, including a pending keychain read; discovery then rejects with the abort reason. */
+	signal?: AbortSignal;
 }
 
 export type CredentialUpserter = (provider: string, credential: AuthCredential) => unknown | Promise<unknown>;
@@ -182,6 +186,43 @@ function sanitizedFailureReason(
 	return detail ? `${base} (${detail})` : base;
 }
 
+/** Largest credential file read; real Claude and Codex files are a few KiB. */
+const MAX_CREDENTIAL_FILE_BYTES = 1024 * 1024;
+
+/** A credential source that exists but is not a regular file (FIFO, socket, device, directory). */
+class NotRegularCredentialFileError extends Error {
+	constructor() {
+		super("credential source is not a regular file");
+		this.name = "NotRegularCredentialFileError";
+	}
+}
+
+/**
+ * Read a JSON credential file without letting a special file stall discovery.
+ *
+ * `O_NONBLOCK` makes opening a FIFO return immediately instead of waiting for a
+ * writer, and the type check runs on the opened descriptor, so a path swapped
+ * after a check cannot reach the read. Symlinks are followed: users link these
+ * files. The read is bounded and takes the discovery signal.
+ */
+async function readCredentialFile(filePath: string, signal: AbortSignal | undefined): Promise<string> {
+	const handle = await fs.open(filePath, fsSync.constants.O_RDONLY | (fsSync.constants.O_NONBLOCK ?? 0));
+	try {
+		const stat = await handle.stat();
+		if (!stat.isFile()) throw new NotRegularCredentialFileError();
+		if (stat.size > MAX_CREDENTIAL_FILE_BYTES) throw new RangeError("credential file is too large");
+		return await handle.readFile({ encoding: "utf-8", signal });
+	} finally {
+		await handle.close();
+	}
+}
+
+function unreadableReason(err: unknown): string {
+	return err instanceof NotRegularCredentialFileError
+		? "credential file is not a regular file"
+		: sanitizedFailureReason("unreadable credential file", err);
+}
+
 // ─── Claude Code discovery ───────────────────────────────────────────────────
 
 function parseClaudeCredentials(
@@ -240,20 +281,21 @@ interface ResolvedExternalDir {
 
 async function discoverClaudeCode(
 	opts: Required<Pick<DiscoveryOptions, "platform">> &
-		Pick<DiscoveryOptions, "readClaudeKeychain"> & { configDir: ResolvedExternalDir },
+		Pick<DiscoveryOptions, "readClaudeKeychain" | "signal"> & { configDir: ResolvedExternalDir },
 	result: CredentialDiscoveryResult,
 ): Promise<void> {
 	const filePath = path.join(opts.configDir.dir, ".credentials.json");
 	const displayPath = `${opts.configDir.display}/.credentials.json`;
 	let fileRaw: string | null = null;
 	try {
-		fileRaw = await fs.readFile(filePath, "utf-8");
+		fileRaw = await readCredentialFile(filePath, opts.signal);
 	} catch (err) {
+		if (opts.signal?.aborted) throw opts.signal.reason ?? err;
 		if (!isEnoent(err)) {
 			result.skipped.push({
 				origin: "claude-code-file",
 				source: `Claude Code (${displayPath})`,
-				reason: sanitizedFailureReason("unreadable credential file", err),
+				reason: unreadableReason(err),
 			});
 		}
 	}
@@ -264,8 +306,9 @@ async function discoverClaudeCode(
 		const reader = opts.readClaudeKeychain ?? defaultClaudeKeychainReader;
 		let keychainRaw: string | null = null;
 		try {
-			keychainRaw = await reader();
+			keychainRaw = await reader(opts.signal);
 		} catch (err) {
+			if (opts.signal?.aborted) throw opts.signal.reason ?? err;
 			result.skipped.push({
 				origin: "claude-code-keychain",
 				source: "Claude Code (macOS Keychain)",
@@ -279,12 +322,21 @@ async function discoverClaudeCode(
 	}
 }
 
-async function defaultClaudeKeychainReader(): Promise<string | null> {
-	const { $ } = await import("bun");
-	const proc = await $`security find-generic-password -s ${"Claude Code-credentials"} -w`.quiet().nothrow();
-	if (proc.exitCode !== 0) return null;
-	const out = proc.stdout.toString().trim();
-	return out.length > 0 ? out : null;
+async function defaultClaudeKeychainReader(signal?: AbortSignal): Promise<string | null> {
+	signal?.throwIfAborted();
+	// Bun.spawn rather than Bun Shell: the abort signal must kill `security`, which can sit
+	// behind a keychain access dialog indefinitely.
+	const proc = Bun.spawn(["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"], {
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "ignore",
+		signal,
+	});
+	const [out, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+	signal?.throwIfAborted();
+	if (exitCode !== 0) return null;
+	const trimmed = out.trim();
+	return trimmed.length > 0 ? trimmed : null;
 }
 
 // ─── Codex discovery ─────────────────────────────────────────────────────────
@@ -358,18 +410,23 @@ function parseCodexAuth(raw: string, source: string): ImportableCredential | Ski
 	return { origin: "codex-file", source, reason: "no OAuth tokens or OPENAI_API_KEY present (unsupported shape)" };
 }
 
-async function discoverCodex(home: ResolvedExternalDir, result: CredentialDiscoveryResult): Promise<void> {
+async function discoverCodex(
+	home: ResolvedExternalDir,
+	signal: AbortSignal | undefined,
+	result: CredentialDiscoveryResult,
+): Promise<void> {
 	const filePath = path.join(home.dir, "auth.json");
 	const displayPath = `${home.display}/auth.json`;
 	let raw: string | null = null;
 	try {
-		raw = await fs.readFile(filePath, "utf-8");
+		raw = await readCredentialFile(filePath, signal);
 	} catch (err) {
+		if (signal?.aborted) throw signal.reason ?? err;
 		if (!isEnoent(err)) {
 			result.skipped.push({
 				origin: "codex-file",
 				source: `Codex CLI (${displayPath})`,
-				reason: sanitizedFailureReason("unreadable credential file", err),
+				reason: unreadableReason(err),
 			});
 		}
 		return;
@@ -546,7 +603,21 @@ function discoverEnvironment(env: Record<string, string | undefined>, result: Cr
 
 function pushOutcome(result: CredentialDiscoveryResult, outcome: ImportableCredential | SkippedCredential): void {
 	if ("reason" in outcome) result.skipped.push(outcome);
-	else result.importable.push(outcome);
+	else result.importable.push(withDisplaySafeIdentity(outcome));
+}
+
+/** Drops identity fields that carry the credential's own secrets; they are display-only. */
+function withDisplaySafeIdentity(credential: ImportableCredential): ImportableCredential {
+	if (!credential.identity) return credential;
+	const secrets = credentialSecrets(credential.credential);
+	const email = credential.identity.email;
+	const accountId = credential.identity.accountId;
+	const identity = {
+		...(email && !exposesCredential(email, secrets) ? { email } : {}),
+		...(accountId && !exposesCredential(accountId, secrets) ? { accountId } : {}),
+	};
+	const { identity: _dropped, ...rest } = credential;
+	return Object.keys(identity).length > 0 ? { ...rest, identity } : rest;
 }
 
 /**
@@ -597,12 +668,17 @@ export async function discoverExternalCredentials(options: DiscoveryOptions = {}
 		LOCALAPPDATA: $credentialEnv("LOCALAPPDATA"),
 		XDG_DATA_HOME: $credentialEnv("XDG_DATA_HOME"),
 	};
+	const signal = options.signal;
+	signal?.throwIfAborted();
 	await discoverClaudeCode(
-		{ configDir: claudeConfigDir, platform, readClaudeKeychain: options.readClaudeKeychain },
+		{ configDir: claudeConfigDir, platform, readClaudeKeychain: options.readClaudeKeychain, signal },
 		result,
 	);
-	await discoverCodex(codexHome, result);
+	signal?.throwIfAborted();
+	await discoverCodex(codexHome, signal, result);
+	signal?.throwIfAborted();
 	await discoverKiroCliSocialCredential(homeDir, platform, kiroPathEnv, options.kiroCliDatabasePath, result);
+	signal?.throwIfAborted();
 	discoverEnvironment(env, result);
 	return result;
 }

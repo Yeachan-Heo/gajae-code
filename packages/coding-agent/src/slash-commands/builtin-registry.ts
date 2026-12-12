@@ -43,6 +43,7 @@ import { PROGRESS_COMMAND_ACP_DESCRIPTION } from "../progress/render-progress";
 import type { NotificationProvider } from "../sdk/bus/config";
 import type { AgentSession, ExactMcpStatusSnapshot, SessionMcpControlAction } from "../session/agent-session";
 import { computeCacheMissCostSummary, formatCacheMissSummaryLines } from "../session/cache-economics";
+import { findOperatorMessage } from "../session/operator-error-message";
 import { formatProviderSessionImportSummary, runSessionImportCommand } from "../session-import";
 import {
 	formatModelOnboardingGuidance,
@@ -299,7 +300,7 @@ function providerSetupUsage(): string {
 	return [
 		"Provider onboarding",
 		"Presets: /provider add --preset <id> [--force]",
-		"Aliases include minimax, zai, alibaba, cline, command-code, goat, ionet, runcrate, cheaper-inference, standardcompute, uberllm, requesty, and llmtr.",
+		"Aliases include minimax, zai, alibaba, cline, command-code, goat, ionet, runcrate, cheaper-inference, standardcompute, uberllm, requesty, llmtr, worldrouter, teamorouter, and atlara.",
 		`API providers: ${MODEL_ONBOARDING_API_PROVIDER_COMMAND} [--force]`,
 		`Available presets:\n${formatProviderPresetList()}`,
 		"Credential status: /provider status",
@@ -445,11 +446,20 @@ async function handleSessionMcpTui(
 				break;
 		}
 	} catch (error) {
-		if ((error as { code?: string } | undefined)?.code === "busy")
-			runtime.ctx.showWarning(`MCP ${subcommand} is unavailable while this session is busy.`);
-		else runtime.ctx.showError(`MCP ${subcommand} failed.`);
+		reportMcpControlFailure(runtime, subcommand, error);
 	}
 	return commandConsumed();
+}
+
+/**
+ * A /mcp control that threw: a busy session warns; a refusal with operator text (another process
+ * holds the session) shows that text; any other failure keeps the generic message, since its own
+ * message may carry backend detail.
+ */
+function reportMcpControlFailure(runtime: BuiltinSlashCommandRuntime, subcommand: string, error: unknown): void {
+	if ((error as { code?: string } | undefined)?.code === "busy")
+		runtime.ctx.showWarning(`MCP ${subcommand} is unavailable while this session is busy.`);
+	else runtime.ctx.showError(findOperatorMessage(error) ?? `MCP ${subcommand} failed.`);
 }
 
 /** One status row. Arrays keep the historical comma join; controls never reach the terminal. */
@@ -661,10 +671,16 @@ async function resolveModelCommandSelection(
 	}
 
 	const providerRef = parseProviderQualifiedSelector(selector);
-	const discoverableProviders = runtime.session.modelRegistry?.getDiscoverableProviders?.() ?? [];
-	if (providerRef && discoverableProviders.includes(providerRef.provider)) {
+	const refreshableProviders =
+		runtime.session.modelRegistry?.getRefreshableProviders?.() ??
+		runtime.session.modelRegistry?.getDiscoverableProviders?.() ??
+		[];
+	const canonicalProvider = providerRef
+		? refreshableProviders.find(candidate => candidate.toLowerCase() === providerRef.provider.toLowerCase())
+		: undefined;
+	if (providerRef && canonicalProvider) {
 		await runtime.session.modelRegistry.refreshProvider?.(
-			providerRef.provider,
+			canonicalProvider,
 			"online",
 			runtime.session.credentialSessionId,
 		);
@@ -680,7 +696,7 @@ async function resolveModelCommandSelection(
 		return {
 			ok: false,
 			failure: {
-				message: formatDiscoverableProviderFailure(selector, providerRef.provider, providerRef.modelId, runtime),
+				message: formatDiscoverableProviderFailure(selector, canonicalProvider, providerRef.modelId, runtime),
 			},
 		};
 	}
@@ -1924,11 +1940,7 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 				try {
 					result = await runtime.ctx.session.controlExactMcpServer(subcommand, name);
 				} catch (error) {
-					if ((error as { code?: string } | undefined)?.code === "busy") {
-						runtime.ctx.showWarning(`MCP ${subcommand} is unavailable while this session is busy.`);
-						return commandConsumed();
-					}
-					runtime.ctx.showError(`MCP ${subcommand} failed.`);
+					reportMcpControlFailure(runtime, subcommand, error);
 					return commandConsumed();
 				}
 				if (!result) {
@@ -2457,15 +2469,6 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		},
 	},
 	{
-		name: "sessions",
-		priority: 91,
-		description: "Show all persisted sessions (read-only)",
-		handleTui: (_command, runtime) => {
-			runtime.ctx.showSessionsDashboard();
-			runtime.ctx.editor.setText("");
-		},
-	},
-	{
 		name: "btw",
 		description: "Start an ephemeral multi-turn side chat using the current session context",
 		inlineHint: "<question>",
@@ -2765,6 +2768,23 @@ export async function executeLocalHeadlessBuiltinSlashCommand(
 	if (parsed.args.length > 0 && !command.allowArgs) return false;
 	return (await command.handle(parsed, runtime)) ?? { consumed: true };
 }
+
+/** Built-ins that end or replace the session's current context. Aliases resolve to these specs, so `quit` is `exit`. */
+const SESSION_RESET_COMMAND_NAMES: ReadonlySet<string> = new Set(["clear", "new", "drop", "exit"]);
+
+/**
+ * Whether {@link executeBuiltinSlashCommand} would consume this input as a session reset. It follows
+ * the same parser (whitespace or `:` separator), alias lookup and argument policy, so `/clear:` is a
+ * reset while `/clear note` is not: the built-in rejects its arguments and the input goes on as a prompt.
+ */
+export function isSessionResetSlashCommand(text: string): boolean {
+	const parsed = parseSlashCommand(text);
+	if (!parsed) return false;
+	const command = lookupBuiltinSlashCommand(parsed.name);
+	if (!command || !SESSION_RESET_COMMAND_NAMES.has(command.name)) return false;
+	return parsed.args.length === 0 || command.allowArgs === true;
+}
+
 /** Look up a unified spec by name or alias. Used by the ACP dispatcher. */
 export function lookupBuiltinSlashCommand(name: string): SlashCommandSpec | undefined {
 	return BUILTIN_SLASH_COMMAND_LOOKUP.get(name);

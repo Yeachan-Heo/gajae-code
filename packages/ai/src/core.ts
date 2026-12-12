@@ -13,10 +13,12 @@ export * from "./auth-gateway/types";
 export * from "./auth-storage";
 export * from "./codex-tools";
 export * from "./context-cap-policy";
+export * from "./credential-exposure";
 export * from "./model-cache";
 export * from "./model-manager";
 export * from "./model-thinking";
 export * from "./models";
+export * from "./provider-auth-catalog";
 export * from "./provider-diagnostic";
 export * from "./provider-models";
 export {
@@ -24,7 +26,12 @@ export {
 	PROVIDER_RUNTIME_DESCRIPTORS,
 	type ProviderRuntimeDescriptor,
 } from "./providers/register-builtins";
-export { hasAdjacentPrivateThinkingBlocks } from "./providers/transform-messages";
+export {
+	carryThinkingPrefixInvalidated,
+	hasAdjacentPrivateThinkingBlocks,
+	isThinkingPrefixInvalidated,
+	markThinkingPrefixInvalidated,
+} from "./providers/transform-messages";
 export * from "./rate-limit-utils";
 export * from "./stream";
 export * from "./types";
@@ -34,6 +41,8 @@ export * from "./utils/fallback-transport";
 export * from "./utils/oauth";
 export type {
 	OAuthCredentials,
+	OAuthPrompt,
+	OAuthPromptKind,
 	OAuthProvider,
 	OAuthProviderId,
 	OAuthProviderInfo,

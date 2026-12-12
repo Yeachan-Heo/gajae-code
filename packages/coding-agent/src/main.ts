@@ -53,6 +53,7 @@ import { getDefault, type SettingPath, Settings, settings } from "./config/setti
 import { resolveMachineLocalUpdateChannel, type UpdateChannel } from "./config/update-channel";
 import { BUNDLED_GROK_BUILD_EXTENSION_ID, getBundledGrokBuildExtensionFactory } from "./defaults/gjc-grok-cli";
 import { initializeWithSettings } from "./discovery";
+import { findExactMCPConfigPathSymlink, formatExactMCPConfigSymlinkWarning } from "./discovery/mcp-json";
 import { exportFromFile } from "./export/html";
 import type { ExtensionUIContext } from "./extensibility/extensions/types";
 import { releaseLaunchWorktreeReservationAfterRegistration } from "./gjc-runtime/launch-worktree-reservation";
@@ -97,6 +98,7 @@ import {
 	ManagedAppendIdentityMismatchError,
 	RESUME_REJECTED_OPERATOR_MESSAGE,
 } from "./session/internal/managed-session-storage";
+import { isUnsentTurnRefusal } from "./session/internal/prompt-ingress-refusal";
 import { probeHeldSessions, resolveSessionOwnership } from "./session/internal/session-claim-set";
 import { SessionMigrationBusyError } from "./session/internal/session-open-errors";
 import { composeOperatorMessage, operatorErrorMessage } from "./session/operator-error-message";
@@ -123,6 +125,7 @@ import {
 	sessionOwnerHolderPhrase,
 	sessionOwnerSurface,
 	setSessionOwnerSurface,
+	setSessionOwnershipNoticeSink,
 } from "./session/session-ownership";
 import { dropProjectSuppliedSessionOwnershipOverride, sessionOwnershipModeFor } from "./session/session-ownership-mode";
 import { resolveStartupAuthConfig } from "./session/startup-auth-config";
@@ -411,10 +414,11 @@ export async function submitInteractiveInput(
 	if (input.cancelled) {
 		return;
 	}
-	// A turn enforce refused (another process holds the session, or gjc could not check) restores
-	// the draft; a held session gets the held warning.
+	// A turn enforce refused (another process holds the session, or gjc could not check), or one
+	// refused at prompt ingress (a session transition or busy admission), restores the draft; a held
+	// session gets the held warning.
 	const reportFailure = (error: unknown): void => {
-		const refused = error instanceof SessionHeldError || error instanceof SessionOwnershipError;
+		const refused = isUnsentTurnRefusal(error);
 		if (refused && mode.handleRefusedSessionTurn) mode.handleRefusedSessionTurn(error, input);
 		else mode.showError(operatorErrorMessage(error));
 	};
@@ -1157,8 +1161,9 @@ export async function runInteractiveMode(
 	}
 	logger.time("interactive:firstPaint", () => mode.renderInitialMessages(undefined, { preserveExistingChat: true }));
 	if (options?.stopAfterFirstPaint) {
-		// GJC_TIMING=x probe: the cold-start measurement ends here, so tear the UI
-		// down with the same shutdown/stop order the interactive exit path uses.
+		// GJC_TIMING=x ends at first paint. Report before shutdown, which can
+		// exit the process through postmortem.quit before control returns to main.
+		logger.printTimings();
 		await mode.shutdown();
 		mode.stop();
 		return;
@@ -1176,6 +1181,8 @@ export async function runInteractiveMode(
 			mode.showStatus(notify.message);
 		}
 	}
+	// A session claim that could not lock under enforce (design §2.7): shown once, as startup notices are.
+	setSessionOwnershipNoticeSink(message => mode.showWarning(message));
 
 	// Open model selector on startup if session has no model and a fallback message.
 	if (options?.openModelSelectorWithFallback) {
@@ -1798,7 +1805,16 @@ async function buildSessionOptions(
 	const options: CreateAgentSessionOptions = {
 		cwd: parsed.cwd ?? getProjectDir(),
 	};
-	if (parsed.mcpConfig !== undefined) options.mcpConfigPath = parsed.mcpConfig;
+	if (parsed.mcpConfig !== undefined) {
+		options.mcpConfigPath = parsed.mcpConfig;
+		// The exact-file reader rejects linked paths with a generic warning (#8140);
+		// name the link here, where the path is the operator's own argument. ACP
+		// rejects the option itself, so link advice could not help there.
+		const symlink = parsed.mode === "acp" ? undefined : await findExactMCPConfigPathSymlink(parsed.mcpConfig);
+		if (symlink) {
+			process.stderr.write(`${chalk.yellow(`Warning: ${formatExactMCPConfigSymlinkWarning(symlink)}`)}\n`);
+		}
+	}
 	if (parsed.noMcp === true) options.enableMcpAutoload = false;
 
 	const systemPromptSource = parsed.systemPrompt;
@@ -3210,10 +3226,8 @@ export async function runRootCommand(
 					);
 				} catch (error) {
 					logger.warn("Timing probe interactive boot failed", { error: String(error) });
+					logger.printTimings();
 				}
-				// Report before teardown so Total ends at first paint, not at the end
-				// of session persistence and resource cleanup.
-				logger.printTimings();
 				await session.dispose();
 				process.exit(0);
 			}

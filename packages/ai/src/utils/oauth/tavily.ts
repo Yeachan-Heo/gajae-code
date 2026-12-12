@@ -31,6 +31,7 @@ export async function loginTavily(options: OAuthController): Promise<string> {
 	const apiKey = await options.onPrompt({
 		message: "Paste your Tavily API key",
 		placeholder: "tvly-...",
+		kind: "secret",
 	});
 
 	if (options.signal?.aborted) {

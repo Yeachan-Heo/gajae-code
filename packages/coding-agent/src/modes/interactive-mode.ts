@@ -61,7 +61,7 @@ import type { HistoryStorage } from "../session/history-storage";
 import { operatorErrorMessage } from "../session/operator-error-message";
 import type { SessionContext, SessionManager } from "../session/session-manager";
 import { getRecentSessions, getSessionMessageEntryId } from "../session/session-manager";
-import { SessionHeldError, type SessionOwnershipError } from "../session/session-ownership";
+import { SessionHeldError } from "../session/session-ownership";
 import { createDefaultPaseoAnnounceDependencies, startPaseoAnnouncement } from "../setup/paseo/announce";
 import type { LspStartupServerInfo } from "../tools";
 import { formatPhaseDisplayName } from "../tools/todo-write";
@@ -293,7 +293,9 @@ function configureDefaultComposerChrome(editor: CustomEditor): void {
 	editor.setPlaceholder(getDefaultComposerPlaceholder());
 	editor.setPaddingX(1);
 	editor.setRightGutterWidth(COMPOSER_RIGHT_GUTTER_WIDTH);
-	editor.setTopBorder(undefined);
+	if (typeof editor.getTopBorder !== "function" || editor.getTopBorder() !== undefined) {
+		editor.setTopBorder(undefined);
+	}
 }
 
 interface WorkingMessageAccent {
@@ -575,6 +577,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#goalModeController;
 	}
 
+	get eventController(): EventController {
+		return this.#eventController;
+	}
+
 	#jobsObserver?: JobsObserver;
 	#tasksAggregator?: TasksAggregator;
 	#foregroundActivity = false;
@@ -598,6 +604,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#ircSplitView: IrcSplitViewComponent;
 	#ircSidebarAvailable = false;
 	#ircSidebarRequestedVisible = false;
+	#topBorderClearedEditors = new WeakSet<object>();
 
 	constructor(
 		session: AgentSession,
@@ -1580,7 +1587,15 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	#setComposerTopBorder(): void {
 		// Keep the composer as a plain closed input rectangle; status-line
-		// rendering stays outside the input area.
+		// rendering stays outside the input area. Guard against redundant calls
+		// so Editor.#layoutCache is not invalidated when top border is already unset.
+		if (typeof this.editor.getTopBorder === "function") {
+			if (this.editor.getTopBorder() === undefined) return;
+			this.editor.setTopBorder(undefined);
+			return;
+		}
+		if (this.#topBorderClearedEditors.has(this.editor)) return;
+		this.#topBorderClearedEditors.add(this.editor);
 		this.editor.setTopBorder(undefined);
 	}
 
@@ -2796,16 +2811,22 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * comes back to the editor, after any text typed since. A held session then gets the held-session
 	 * warning, through `/resume`'s flow for this session's own file, with Fork and Cancel only.
 	 */
-	handleRefusedSessionTurn(error: SessionHeldError | SessionOwnershipError, input: SubmittedUserInput): void {
-		const restored = !input.customType && (input.text.length > 0 || (input.images?.length ?? 0) > 0);
+	/** A turn refused before it recorded anything: enforce ownership or prompt ingress. The draft goes back. */
+	handleRefusedSessionTurn(error: unknown, input: SubmittedUserInput): void {
+		// Like the controller's hand-back, the draft only returns to a composer nothing newer has used.
+		const restored =
+			!input.customType &&
+			(input.text.length > 0 || (input.images?.length ?? 0) > 0) &&
+			this.editor.getText().trim().length === 0 &&
+			this.pendingImages.length === 0;
+		// The optimistic user message was never sent, whether or not the draft can come back.
+		if (!input.customType) this.rebuildChatFromMessages("reconcile-same-transcript");
 		if (restored) {
-			this.rebuildChatFromMessages("reconcile-same-transcript");
-			const typed = this.editor.getText();
-			if (input.text.length > 0) this.editor.setText(typed.length === 0 ? input.text : `${typed}\n${input.text}`);
-			if (input.images?.length) this.pendingImages = [...this.pendingImages, ...input.images];
+			if (input.text.length > 0) this.editor.setText(input.text);
+			if (input.images?.length) this.pendingImages = [...input.images];
 			this.updateEditorChrome();
-			this.ui.requestRender();
 		}
+		this.ui.requestRender();
 		const sessionFile = this.sessionManager.getSessionFile();
 		if (
 			!(error instanceof SessionHeldError) ||
