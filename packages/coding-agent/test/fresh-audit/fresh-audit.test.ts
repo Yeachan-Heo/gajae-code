@@ -54,6 +54,7 @@ import {
 	recoverRestartCleanup,
 	restartCleanupIntentDir,
 	restartCleanupIntentPath,
+	type SupersedeOutcome,
 	seedIsDurable,
 	supersedeActiveWorkflows,
 } from "../../src/fresh-audit/restart-cleanup";
@@ -4504,6 +4505,129 @@ describe("fresh audit workflow retirement", () => {
 			outcome: { superseded: [], failed: [expect.objectContaining({ skill: "ultragoal", kind: "unconfirmed" })] },
 		});
 		await expectStatus("pending");
+		expect(await liveSkills()).toEqual(["ultragoal"]);
+	});
+
+	it("reports the ultragoal closed when the source and successor recover the same restart at once", async () => {
+		await createPlan();
+		const crash = vi
+			.spyOn(restartCleanupModule, "completeRestartCleanup")
+			.mockRejectedValue(new Error("crash after seed"));
+		await expect(restartFromAuditArtifact(ctx.session, artifact)).rejects.toThrow("crash after seed");
+		crash.mockRestore();
+		const successorId = ctx.session.sessionId;
+		expect(successorId).not.toBe(sourceId);
+		expect((await soleRestartCleanupIntent(cwd, sourceId))?.status).toBe("pending");
+		expect(await liveSkills()).toEqual(["ultragoal"]);
+		const { paths } = await getUltragoalStatus(cwd, sourceId);
+		// Both recoveries read the live run before either clears it: the first holds the plan lock
+		// until the second has reached it.
+		const lock = fileLockModule.withFileLock;
+		const secondArrived = Promise.withResolvers<void>();
+		let arrivals = 0;
+		vi.spyOn(fileLockModule, "withFileLock").mockImplementation((file, fn, options) => {
+			if (file !== paths.goalsPath) return lock(file, fn, options);
+			arrivals++;
+			if (arrivals === 2) secondArrived.resolve();
+			if (arrivals !== 1) return lock(file, fn, options);
+			return lock(
+				file,
+				async () => {
+					await secondArrived.promise;
+					return fn();
+				},
+				options,
+			);
+		});
+		const warned: SupersedeOutcome[] = [];
+		const onUnresolved = (_intent: unknown, outcome: SupersedeOutcome) => {
+			warned.push(outcome);
+		};
+		const [fromSource, fromSuccessor] = await Promise.all([
+			recoverRestartCleanup(cwd, sourceId, { onUnresolved }),
+			recoverRestartCleanup(cwd, successorId, { onUnresolved }),
+		]);
+		vi.restoreAllMocks();
+		expect(arrivals).toBeGreaterThanOrEqual(2);
+		const closed = { superseded: [expect.objectContaining({ skill: "ultragoal" })], failed: [] };
+		expect([...fromSource, ...fromSuccessor]).toEqual([
+			expect.objectContaining({ status: "completed", outcome: closed }),
+			expect.objectContaining({ status: "completed", outcome: closed }),
+		]);
+		expect(warned).toEqual([]);
+		expect(await soleRestartCleanupIntent(cwd, sourceId)).toMatchObject({ status: "complete", outcome: closed });
+		await expectStatus("superseded");
+		expect(await liveSkills()).toEqual([]);
+	});
+
+	it.each([
+		false,
+		true,
+	])("retires the plan of an ultragoal another clear closed while the restart was clearing it (retirement fails: %s)", async retirementFails => {
+		await createPlan();
+		const runNative = stateRuntimeModule.runNativeStateCommand;
+		let external: Awaited<ReturnType<typeof runNative>> | undefined;
+		vi.spyOn(stateRuntimeModule, "runNativeStateCommand").mockImplementation(async (args, root, options) => {
+			if (!external && args[0] === "clear" && args.includes("ultragoal")) {
+				// A plain clear lands after the restart read the run and before its own clear.
+				external = await runNative(["clear", "--mode", "ultragoal", "--session-id", sourceId], root);
+			}
+			return runNative(args, root, options);
+		});
+		if (retirementFails) {
+			const write = stateWriterModule.writeGuardedJsonAtomic;
+			vi.spyOn(stateWriterModule, "writeGuardedJsonAtomic").mockImplementation((file, value, options) => {
+				if (options.audit?.verb === "supersede") throw new Error("could not persist plan retirement");
+				return write(file, value, options);
+			});
+		}
+		const result = await restartFromAuditArtifact(ctx.session, artifact);
+		vi.restoreAllMocks();
+		expect(external?.status, external?.stderr).toBe(0);
+		expect(await liveSkills()).toEqual([]);
+		if (retirementFails) {
+			expect(result).toMatchObject({
+				superseded: [],
+				failed: [{ skill: "ultragoal", kind: "close", error: "could not persist plan retirement" }],
+			});
+			expect((await getUltragoalStatus(cwd, sourceId)).status).not.toBe("superseded");
+			expect((await soleRestartCleanupIntent(cwd, sourceId))?.status).toBe("pending");
+			await reopenSuccessor();
+			expect((await soleRestartCleanupIntent(cwd, sourceId))?.status).toBe("complete");
+		} else {
+			expect(result).toMatchObject({ superseded: [{ skill: "ultragoal" }], failed: [] });
+		}
+		await expectStatus("superseded");
+	});
+
+	it("does not report a retired ultragoal closed while its projection is still live", async () => {
+		await createPlan();
+		const modeFile = modeStatePath(cwd, sourceId, "ultragoal");
+		const write = stateWriterModule.writeGuardedWorkflowEnvelopeAtomic;
+		const interrupted = vi
+			.spyOn(stateWriterModule, "writeGuardedWorkflowEnvelopeAtomic")
+			.mockImplementation((file, value, options) => {
+				if (options.audit?.skill === "ultragoal" && options.audit.verb === "clear") {
+					throw new Error("crash before clearing the projection");
+				}
+				return write(file, value, options);
+			});
+		await restartFromAuditArtifact(ctx.session, artifact);
+		interrupted.mockRestore();
+		expect((await getUltragoalStatus(cwd, sourceId)).status).toBe("superseded");
+		expect(await liveSkills()).toEqual(["ultragoal"]);
+		// Another writer changes the mode state under the live projection, so the retried clear is refused.
+		const current = await Bun.file(modeFile).json();
+		await stateWriterModule.writeWorkflowEnvelopeAtomic(
+			modeFile,
+			{ ...current, updated_at: new Date(Date.now() + 1000).toISOString() },
+			{ cwd },
+		);
+		await reopenSuccessor();
+		expect(await soleRestartCleanupIntent(cwd, sourceId)).toMatchObject({
+			status: "complete",
+			outcome: { superseded: [], failed: [expect.objectContaining({ skill: "ultragoal", kind: "unconfirmed" })] },
+		});
 		expect(await liveSkills()).toEqual(["ultragoal"]);
 	});
 

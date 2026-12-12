@@ -35,8 +35,16 @@ import { gitVersionAtLeastInertRead } from "../../src/utils/git";
 
 // Git evidence needs git 2.38 (`safe.bareRepository=explicit` in protected config); an older git
 // yields a `git_error` instead, which the version-requirement test below checks on any non-Windows host.
-const inertGit = gitVersionAtLeastInertRead(Bun.spawnSync(["git", "--version"]).stdout.toString());
-const itInertGit = it.skipIf(!inertGit);
+// Locally the real-git cases skip on an older git; under CI they run and fail, so the coverage cannot drop silently.
+const gitVersion = Bun.spawnSync(["git", "--version"]).stdout.toString().trim();
+const inertGit = gitVersionAtLeastInertRead(gitVersion);
+const underCi = !/^(?:|0|false)$/i.test(process.env.CI?.trim() ?? "");
+const skipInertGit = !inertGit && !underCi;
+const itInertGit = it.skipIf(skipInertGit);
+
+it.skipIf(!underCi)("has git 2.38 or newer for the real-git evidence cases under CI", () => {
+	expect(inertGit, `${gitVersion || "git --version printed nothing"}; git 2.38 or newer is required`).toBe(true);
+});
 
 let counter = 0;
 function entry(message: AgentMessage): SessionEntry {
@@ -1224,7 +1232,7 @@ describe("fresh-audit evidence bundle", () => {
 		expect(redactUnifiedDiff(diff, redact)).toBe(diff.replaceAll("needle", "#MASK#"));
 	});
 
-	it.skipIf(process.platform === "win32" || !inertGit)(
+	it.skipIf(process.platform === "win32" || skipInertGit)(
 		"masks a configured secret in the recorded workspace paths, where JSON would escape its backslash",
 		async () => {
 			const base = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-path-secret-"));
@@ -1530,7 +1538,7 @@ describe("fresh-audit evidence bundle", () => {
 			await refusedBeforeGitRuns(dir);
 		});
 
-		it.skipIf(process.platform === "win32" || process.getuid?.() === 0 || !inertGit)(
+		it.skipIf(process.platform === "win32" || process.getuid?.() === 0 || skipInertGit)(
 			"reads a working tree with a directory git cannot search, as git does",
 			async () => {
 				const dir = repo();

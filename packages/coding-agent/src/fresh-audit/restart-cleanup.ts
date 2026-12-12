@@ -515,8 +515,22 @@ export async function supersedeActiveWorkflows(
 			));
 		}
 		if (changed) {
-			if (!(await stillLive(cwd, sessionId, skill)) && !target.planSha256) {
-				// Closed by someone else between the check and the clear.
+			// Closed by someone else between the check and the clear. An ultragoal counts as closed only
+			// once its exact plan is retired too, as a concurrent recovery of this restart leaves it;
+			// that is checked under the plan's ownership lock.
+			let closedElsewhere = false;
+			if (target.planSha256) {
+				try {
+					closedElsewhere = await retireAlreadyClearedUltragoal(cwd, sessionId, target.planSha256);
+				} catch (caught) {
+					const message = caught instanceof Error ? caught.message : String(caught);
+					outcome.failed.push({ skill, ...phase, sessionId, error: message, kind: "close" });
+					continue;
+				}
+			} else {
+				closedElsewhere = !(await stillLive(cwd, sessionId, skill));
+			}
+			if (closedElsewhere) {
 				outcome.superseded.push({
 					skill,
 					...phase,
@@ -657,7 +671,10 @@ async function clearRun(
 	}
 }
 
-/** Finish an intent whose projection was already cleared without retiring its exact plan. */
+/**
+ * Whether the run of the exact plan `planSha256` is closed: its projection is not live and the
+ * plan is retired. A projection cleared without retiring that plan gets it retired here.
+ */
 async function retireAlreadyClearedUltragoal(cwd: string, sessionId: string, planSha256: string): Promise<boolean> {
 	return withExistingUltragoalPlanOwnership(cwd, sessionId, async goalsPath =>
 		goalsPath === undefined
@@ -665,15 +682,11 @@ async function retireAlreadyClearedUltragoal(cwd: string, sessionId: string, pla
 			: withWorkflowStateLock(
 					modeStatePath(cwd, sessionId, "ultragoal"),
 					async () => {
+						if (await stillLive(cwd, sessionId, "ultragoal")) return false;
 						const plan = await readUltragoalPlan(cwd, sessionId);
 						if (plan?.supersededPlanSha256 === planSha256) return true;
 						if ((await modeStateDigest(getUltragoalPaths(cwd, sessionId).goalsPath)) !== planSha256) return false;
-						if (
-							!(await clearAlreadyRecorded(cwd, sessionId, "ultragoal")) ||
-							(await stillLive(cwd, sessionId, "ultragoal"))
-						) {
-							return false;
-						}
+						if (!(await clearAlreadyRecorded(cwd, sessionId, "ultragoal"))) return false;
 						await retireUltragoalPlan(cwd, sessionId, planSha256);
 						return true;
 					},
