@@ -931,18 +931,47 @@ export function boundConversationTextForSummary(
 	model: Model,
 	outputMaxTokens: number,
 ): string {
-	const contextWindow = model.contextWindow;
-	if (!Number.isFinite(contextWindow) || contextWindow <= 0) return conversationText;
+	const inputBudgetTokens = summaryInputBudgetTokens(model, outputMaxTokens);
+	if (inputBudgetTokens === undefined) return conversationText;
+	return boundTextToTokens(conversationText, inputBudgetTokens, "older conversation");
+}
 
-	const OVERHEAD_TOKENS = 4096;
-	const SAFETY_FACTOR = 0.6;
-	const inputBudgetTokens = Math.floor(
-		(contextWindow - Math.max(0, outputMaxTokens) - OVERHEAD_TOKENS) * SAFETY_FACTOR,
+/**
+ * Input tokens a summarization request may spend on the conversation and the previous summary together,
+ * or `undefined` when the model's context window is unknown.
+ */
+function summaryInputBudgetTokens(model: Model, outputMaxTokens: number): number | undefined {
+	const contextWindow = model.contextWindow;
+	if (!Number.isFinite(contextWindow) || contextWindow <= 0) return undefined;
+	return Math.floor(
+		(contextWindow - Math.max(0, outputMaxTokens) - SUMMARY_PROMPT_OVERHEAD_TOKENS) * SUMMARY_INPUT_SAFETY_FACTOR,
 	);
+}
+
+const SUMMARY_PROMPT_OVERHEAD_TOKENS = 4096;
+const SUMMARY_INPUT_SAFETY_FACTOR = 0.6;
+
+/**
+ * Output tokens to reserve for a summary: `requested`, but never more than half of what the window leaves
+ * after the prompt overhead. On a small window the default reserve would otherwise leave no input budget,
+ * and the request would drop the conversation and the previous summary it is meant to summarize.
+ */
+function summaryOutputTokens(model: Model, requested: number): number {
+	const contextWindow = model.contextWindow;
+	if (!Number.isFinite(contextWindow) || contextWindow <= 0) return requested;
+	return Math.max(0, Math.min(requested, Math.floor((contextWindow - SUMMARY_PROMPT_OVERHEAD_TOKENS) / 2)));
+}
+
+/**
+ * Cut `text` to `inputBudgetTokens`, keeping the head (origin/goals) and the tail (most recent state) and
+ * eliding the middle. `what` names the elided part in the marker.
+ */
+function boundTextToTokens(text: string, inputBudgetTokens: number, what: string): string {
+	const conversationText = text;
 	const totalEstimatedTokens = estimateTextTokensHeuristic(conversationText);
 	const assemble = (head: string, tail: string): string => {
 		const elided = conversationText.length - head.length - tail.length;
-		return `${head}\n\n[... ${elided} characters of older conversation elided so this summarization request fits within the model context window ...]\n\n${tail}`;
+		return `${head}\n\n[... ${elided} characters of ${what} elided so this summarization request fits within the model context window ...]\n\n${tail}`;
 	};
 	const bareMarker = assemble("", "");
 	const fitsBudget = (candidate: string) => estimateTextTokensHeuristic(candidate) <= inputBudgetTokens;
@@ -1031,7 +1060,7 @@ function outboundSummaryText(text: string, convert: ConvertToLlm): string {
 
 /**
  * Frame a stored previous summary at the model boundary.
- * Outbound conversion already ran; this text is not clipped.
+ * Outbound conversion and the input budget already ran on this text.
  * Fence and conversation closers stay neutralized, and previous-summary closers are too.
  */
 export function frameOutboundPreviousSummary(text: string): string {
@@ -1052,7 +1081,7 @@ export async function generateSummary(
 	options?: SummaryOptions,
 ): Promise<string> {
 	assertEndpointConfiguration(options?.endpointConfiguration);
-	const maxTokens = Math.floor(0.8 * reserveTokens);
+	const maxTokens = summaryOutputTokens(model, Math.floor(0.8 * reserveTokens));
 
 	// Use update prompt if we have a previous summary, otherwise initial prompt
 	let basePrompt = previousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
@@ -1066,18 +1095,35 @@ export async function generateSummary(
 	// Serialize conversation to text so model doesn't try to continue it
 	// Convert to LLM messages first (handles custom app messages when caller provides a transformer).
 	const llmMessages = (options?.convertToLlm ?? convertToLlm)(currentMessages);
-	const conversationText = clippedSummaryConversation(serializeConversation(llmMessages), model, maxTokens);
-
-	// Build the prompt with conversation wrapped in tags.
+	const serializedConversation = serializeConversation(llmMessages);
 	// The stored summary stays unchanged; only this outbound copy is converted.
 	// A summary stored before issue #8204 can carry copied thinking parts; they
 	// leave the outbound copy first.
-	let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n`;
-	if (previousSummary) {
-		const outboundPreviousSummary = outboundSummaryText(
-			stripLegacyThinkingParts(previousSummary),
-			options?.convertToLlm ?? convertToLlm,
+	let outboundPreviousSummary = previousSummary
+		? outboundSummaryText(stripLegacyThinkingParts(previousSummary), options?.convertToLlm ?? convertToLlm)
+		: undefined;
+	// The conversation and the previous summary share one input budget. The summary gets at most half,
+	// so an oversized one (a summary stacked by older split-turn compactions) is cut instead of crowding
+	// out the request; whatever it leaves unused goes to the conversation.
+	const inputBudgetTokens = summaryInputBudgetTokens(model, maxTokens);
+	let conversationBudgetTokens = inputBudgetTokens;
+	if (inputBudgetTokens !== undefined && outboundPreviousSummary !== undefined) {
+		outboundPreviousSummary = boundTextToTokens(
+			outboundPreviousSummary,
+			Math.floor(inputBudgetTokens / 2),
+			"the previous summary",
 		);
+		conversationBudgetTokens = inputBudgetTokens - estimateTextTokensHeuristic(outboundPreviousSummary);
+	}
+	const conversationText = frameSummaryConversationAfterClip(
+		conversationBudgetTokens === undefined
+			? serializedConversation
+			: boundTextToTokens(serializedConversation, conversationBudgetTokens, "older conversation"),
+	);
+
+	// Build the prompt with conversation wrapped in tags.
+	let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n`;
+	if (outboundPreviousSummary !== undefined) {
 		const framedPreviousSummary = frameOutboundPreviousSummary(outboundPreviousSummary);
 		promptText += `<previous-summary>\n${framedPreviousSummary}\n</previous-summary>\n\n`;
 	}
@@ -1696,9 +1742,24 @@ export async function compact(
 			summaryOptions.preferWebsockets !== false,
 	);
 
-	if (isSplitTurn && turnPrefixMessages.length > 0) {
-		// With no new history to summarize, the previous summary is still the history: it
-		// carries earlier goals and the recorded user language the prefix cannot see.
+	if (isSplitTurn && turnPrefixMessages.length > 0 && messagesToSummarize.length === 0 && previousSummary) {
+		// The turn right after a compaction is being split, so the previous summary is the whole
+		// history. Fold the prefix into it through the update format: the result stays one bounded
+		// summary, however many turns are split this way, and keeps the recorded user language.
+		summary = await generateSummary(
+			turnPrefixMessages,
+			model,
+			settings.reserveTokens,
+			apiKey,
+			signal,
+			customInstructions,
+			previousSummary,
+			summaryOptions,
+		);
+		if (!summary.trim()) {
+			throw new Error("Summarization failed: empty summary update");
+		}
+	} else if (isSplitTurn && turnPrefixMessages.length > 0) {
 		const runHistorySummary = () =>
 			messagesToSummarize.length > 0
 				? generateSummary(
@@ -1711,7 +1772,7 @@ export async function compact(
 						previousSummary,
 						summaryOptions,
 					)
-				: Promise.resolve(previousSummary ?? "No prior history.");
+				: Promise.resolve("No prior history.");
 		const runTurnPrefixSummary = () =>
 			generateTurnPrefixSummary(turnPrefixMessages, model, settings.reserveTokens, apiKey, signal, summaryOptions);
 
@@ -1777,7 +1838,7 @@ async function generateTurnPrefixSummary(
 	options?: SummaryOptions,
 ): Promise<string> {
 	assertEndpointConfiguration(options?.endpointConfiguration);
-	const maxTokens = Math.floor(0.5 * reserveTokens); // Smaller budget for turn prefix
+	const maxTokens = summaryOutputTokens(model, Math.floor(0.5 * reserveTokens)); // Smaller budget for turn prefix
 
 	const llmMessages = (options?.convertToLlm ?? convertToLlm)(messages);
 	const conversationText = clippedSummaryConversation(serializeConversation(llmMessages), model, maxTokens);

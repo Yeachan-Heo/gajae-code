@@ -5,8 +5,10 @@ import {
 	compact,
 	DEFAULT_COMPACTION_SETTINGS,
 	generateSummary,
+	prepareCompaction,
 	renderHandoffPrompt,
 } from "../src/compaction/compaction";
+import type { CompactionEntry, SessionEntry, SessionMessageEntry } from "../src/compaction/entries";
 import { createFileOps } from "../src/compaction/utils";
 import type { AgentMessage } from "../src/types";
 
@@ -118,8 +120,34 @@ describe("compaction summaries record the user's language", () => {
 		);
 	});
 
-	it("carries the previous summary into a split turn with no new history", async () => {
-		const captured = spyCompleteSimple("## Original Request\n\nRun the tests\n\n## User Language\n\nNot shown here");
+	it.each(["textless", "whitespace-only"])("rejects a %s split-turn checkpoint update", async kind => {
+		const response = makeAssistantMessage(" \n\t");
+		if (kind === "textless") response.content = [];
+		vi.spyOn(ai, "completeSimple").mockResolvedValue(response);
+		await expect(
+			compact(
+				{
+					firstKeptEntryId: "kept-1",
+					messagesToSummarize: [],
+					turnPrefixMessages: [makeAssistantMessage("Running tests.")],
+					recentMessages: [],
+					isSplitTurn: true,
+					tokensBefore: 10,
+					previousSummary: "## Goal\nFix the build\n\n## Constraints & Preferences\n- User language: Korean",
+					fileOps: createFileOps(),
+					settings: { ...DEFAULT_COMPACTION_SETTINGS, remoteEnabled: false },
+					tokenCorrection: { ratio: 1, keepRecentTokensCorrected: 1 },
+				},
+				MODEL,
+				"test-key",
+			),
+		).rejects.toThrow("Summarization failed: empty summary update");
+	});
+
+	it("folds a split turn that follows a compaction into the previous summary", async () => {
+		const folded =
+			"## Goal\nFix the build\n\n## Constraints & Preferences\n- User language: Korean\n\n## Progress\n- Ran the tests";
+		const captured = spyCompleteSimple(folded);
 		const previousSummary = "## Goal\nFix the build\n\n## Constraints & Preferences\n- User language: Korean";
 		const result = await compact(
 			{
@@ -139,10 +167,80 @@ describe("compaction summaries record the user's language", () => {
 			"test-key",
 		);
 
+		// One request: the prefix is merged into the previous summary by the update format, which
+		// preserves the recorded language. The prefix has no user message to read one from.
 		expect(captured).toHaveLength(1);
-		expect(result.summary).toBe(
-			`${previousSummary}\n\n---\n\n**Turn Context (split turn):**\n\n## Original Request\n\nRun the tests\n\n## User Language\n\nNot shown here`,
-		);
+		const prompt = promptText(captured[0]);
+		expect(prompt).toContain("[Assistant]: Running the test suite now.");
+		expect(prompt).toContain("- User language: Korean");
+		const format = instructions(prompt);
+		expect(format).toContain("You MUST incorporate new messages");
+		expect(format).toContain("- User language: [Preserve existing;");
+		expect(result.summary).toBe(folded);
+	});
+
+	it("keeps one bounded summary when every turn after a compaction is split again", async () => {
+		const timestamp = "2026-06-12T00:00:00.000Z";
+		const messageEntry = (id: string, message: AgentMessage): SessionMessageEntry =>
+			({ type: "message", id, parentId: null, timestamp, message }) as SessionMessageEntry;
+		const settings = {
+			...DEFAULT_COMPACTION_SETTINGS,
+			keepRecentTokens: 40,
+			reserveTokens: 2_048,
+			remoteEnabled: false,
+		};
+		const entries: SessionEntry[] = [];
+		const summaries: string[] = [];
+
+		for (let round = 0; round < 4; round++) {
+			// One user message, then a turn long enough that the cut lands inside it.
+			entries.push(messageEntry(`u${round}`, userMessage(`${KOREAN_REQUEST} ${round}`)));
+			for (let step = 0; step < 12; step++) {
+				entries.push(
+					messageEntry(
+						`a${round}-${step}`,
+						makeAssistantMessage(`round ${round} step ${step} alpha beta gamma delta`),
+					),
+				);
+			}
+
+			const preparation = prepareCompaction(entries, settings);
+			expect(preparation?.isSplitTurn).toBe(true);
+			// Nothing but the split turn follows the previous compaction.
+			expect(preparation?.messagesToSummarize).toHaveLength(0);
+			expect(preparation?.previousSummary).toBe(summaries.at(-1));
+
+			const reply = `## Goal\nFix the build\n\n## Constraints & Preferences\n- User language: Korean\n\n## Progress\n- Round ${round}`;
+			const captured = spyCompleteSimple(reply);
+			const result = await compact(preparation!, MODEL, "test-key");
+			vi.restoreAllMocks();
+
+			expect(captured).toHaveLength(1);
+			if (round === 0) {
+				// The first long turn has no summary to merge into: its prefix summary stands alone.
+				expect(result.summary).toBe(`No prior history.\n\n---\n\n**Turn Context (split turn):**\n\n${reply}`);
+			} else {
+				// The previous summary goes back through the model instead of being copied forward.
+				const prompt = promptText(captured[0]);
+				expect(prompt).toContain("<previous-summary>");
+				expect(prompt).toContain(`- Round ${round - 1}`);
+				expect(result.summary).toBe(reply);
+			}
+			summaries.push(result.summary);
+			entries.push({
+				type: "compaction",
+				id: `c${round}`,
+				parentId: null,
+				timestamp,
+				summary: result.summary,
+				firstKeptEntryId: result.firstKeptEntryId,
+				tokensBefore: result.tokensBefore,
+			} as CompactionEntry);
+		}
+
+		// Four compactions of one growing turn leave a summary the size of the second one.
+		expect(summaries).toHaveLength(4);
+		expect(summaries[3].length).toBe(summaries[1].length);
 	});
 
 	it("asks for it in the turn-prefix summary, which can be the only summary of a long first turn", async () => {
