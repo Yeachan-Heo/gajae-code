@@ -1610,6 +1610,9 @@ export class InputController {
 			this.ctx.showWarning("No active run to steer. The message is still waiting for the model switch.");
 		} else if (outcome.reason === "run_bound") {
 			this.ctx.showWarning("This message is bound to its original run. Restore it to the editor to retry.");
+		} else if (outcome.reason === "stale") {
+			this.ctx.showWarning("The selected message is no longer queued.");
+			this.ctx.updatePendingMessagesDisplay();
 		} else {
 			this.ctx.showStatus("Send already in progress");
 		}
@@ -1954,6 +1957,9 @@ export class InputController {
 					cwd: this.ctx.sessionManager.getCwd(),
 					sessionId: this.ctx.session.sessionId,
 				});
+				// Skills bypass prompt(). Fence before choosing idle vs streaming delivery
+				// or registering a display twin, including for each skill in a chain.
+				while (this.ctx.session.isModelSelectionPending) await this.ctx.session.waitForModelSelection();
 				// Activation and prompt building await. New Session can finish meanwhile, and this
 				// AgentSession accepts the dispatch afterwards, so images would reach the successor.
 				if (this.ctx.sessionManager.getSessionId() !== origin.sessionId) return true;

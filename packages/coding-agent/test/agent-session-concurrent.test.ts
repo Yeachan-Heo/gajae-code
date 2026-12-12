@@ -169,9 +169,15 @@ describe("AgentSession concurrent prompt guard", () => {
 		const stream = await started.promise;
 		const selection = session.setDefaultModelSelection(session.model!, undefined);
 		const sending = session.prompt("recover me", { streamingBehavior: "followUp" });
+		let admittedId: string | undefined;
 		try {
 			const [row] = session.getQueuedMessageEntries();
 			expect(await session.cancelAndSubmit(row!.text, { queuedEntryId: row!.id })).toEqual({ kind: "submitted" });
+			admittedId = session.getQueuedMessageEntries()[0]!.id;
+			expect(await session.cancelAndSubmit(row!.text, { queuedEntryId: admittedId })).toEqual({
+				kind: "refused",
+				reason: "run_bound",
+			});
 			expect(session.agent.snapshotSteering()).toHaveLength(1);
 		} finally {
 			stream.push({
@@ -186,6 +192,11 @@ describe("AgentSession concurrent prompt guard", () => {
 		const rows = session.getQueuedMessageEntries();
 		expect(rows).toHaveLength(1);
 		expect(rows[0]?.label).toBe("Not sent — edit to retry");
+		expect(await session.cancelAndSubmit("recover me", { queuedEntryId: admittedId })).toEqual({
+			kind: "refused",
+			reason: "stale",
+		});
+		expect(JSON.stringify(session.agent.state.messages)).not.toContain("recover me");
 		expect(session.removeQueuedMessageForEditing(rows[0]!.id)).toBe("recover me");
 		expect(session.getQueuedMessageEntries()).toEqual([]);
 	});

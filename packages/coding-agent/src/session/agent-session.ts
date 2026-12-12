@@ -206,7 +206,7 @@ export type AutoSessionTitleResult =
 export type AbortOutcome = { kind: "settled" } | { kind: "timeout" } | { kind: "error"; cause: unknown };
 export type CancelAndSubmitOutcome =
 	| { kind: "submitted" }
-	| { kind: "refused"; reason: "duplicate" | "compaction" | "run_bound" | "no_active_run" }
+	| { kind: "refused"; reason: "duplicate" | "compaction" | "run_bound" | "no_active_run" | "stale" }
 	| { kind: "rolled_back"; outcome: Extract<AbortOutcome, { kind: "timeout" | "error" }> };
 
 export interface ForkContextSeed {
@@ -16700,6 +16700,10 @@ export class AgentSession {
 		return this.#pendingSelectionFences > this.#pendingHotReloadFences;
 	}
 
+	waitForModelSelection(): Promise<void> {
+		return this.#selectionFenceTail;
+	}
+
 	/** Stable resource ownership identifier for the active prompt run. */
 	get activePromptHandle(): string | undefined {
 		return this.agent.activeResourceRunId;
@@ -22781,6 +22785,19 @@ export class AgentSession {
 			return pending.settled.promise;
 		}
 
+		// Reject a repeat press before admission can wait behind selection and lose
+		// the binding when the outgoing run polls or recovers this steer.
+		const id = options?.queuedEntryId;
+		const requested =
+			id === undefined
+				? undefined
+				: (this.#steeringMessages.find(entry => this.#queuedMessageEditId("steer", entry.sequence) === id) ??
+					this.#followUpMessages.find(entry => this.#queuedMessageEditId("followUp", entry.sequence) === id));
+		if (id !== undefined && !requested) return { kind: "refused", reason: "stale" };
+		const isBound = (message: AgentMessage) =>
+			this.#runBoundSteerTargets.has(message) || this.#runBoundFollowUpTargets.has(message);
+		if (requested?.message && isBound(requested.message)) return { kind: "refused", reason: "run_bound" };
+
 		this.#cancelAndSubmitInProgress = true;
 		try {
 			return await this.#withSessionAdmission("prompt", async admission => {
@@ -22800,14 +22817,11 @@ export class AgentSession {
 					});
 				};
 				let selected = (() => {
-					if (options?.queuedEntryId === undefined) return undefined;
-					const [mode, sequenceText] = options.queuedEntryId.split(":");
-					const sequence = Number(sequenceText);
-					if ((mode !== "steer" && mode !== "followUp") || !Number.isInteger(sequence)) return undefined;
+					if (!requested) return undefined;
+					const mode = id === this.#queuedMessageEditId("steer", requested.sequence) ? "steer" : "followUp";
 					const displays = mode === "steer" ? steeringDisplaySnapshot : followUpDisplaySnapshot;
-					const index = displays.findIndex(entry => entry.sequence === sequence);
-					if (index === -1) return undefined;
-					const display = displays[index]!;
+					if (!displays.includes(requested)) return undefined;
+					const display = requested;
 					const queue = mode === "steer" ? queueSnapshot.steering : queueSnapshot.followUp;
 					const message =
 						display.message ??
@@ -22817,6 +22831,7 @@ export class AgentSession {
 						});
 					const deferred =
 						mode === "followUp" && message !== undefined && deferredFollowUpSnapshot.includes(message);
+					if (!message || (!deferred && !queue.includes(message))) return undefined;
 					return {
 						display,
 						message,
@@ -22824,11 +22839,8 @@ export class AgentSession {
 						deferred,
 					};
 				})();
-				// A run-bound follow-up belongs to the run this call would abort; it can never
-				// become the replacement prompt (nor its text). Refuse before anything changes:
-				// it stays queued for its own run and is removed when that run ends.
-				if (selected?.message !== undefined && this.#runBoundFollowUpTargets.has(selected.message))
-					return { kind: "refused", reason: "run_bound" } as const;
+				if (requested && !selected) return { kind: "refused", reason: "stale" } as const;
+				if (selected && isBound(selected.message)) return { kind: "refused", reason: "run_bound" } as const;
 				let cancelledSelection: typeof selected;
 				const selectedPromotionHook = selected?.message
 					? (this.#followUpPromotionHooks.get(selected.message) ?? this.#steerPromotionHooks.get(selected.message))
@@ -22975,6 +22987,13 @@ export class AgentSession {
 							);
 						}
 						return { kind: "rolled_back", outcome };
+					}
+
+					// A caller can supply independent replacement text for cancellation during
+					// abort. The UI passes the row's own text, never replay that stale copy.
+					if (cancelledSelection && text === cancelledSelection.display.text) {
+						restore();
+						return { kind: "refused", reason: "stale" } as const;
 					}
 
 					const currentQueues = this.agent.snapshotQueues();

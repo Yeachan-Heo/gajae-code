@@ -501,7 +501,56 @@ describe("pending model switch submissions (#8340)", () => {
 		};
 	}
 
+	it("distinguishes selection metadata appends from navigating away from the selected leaf", async () => {
+		const manager = SessionManager.inMemory(process.cwd());
+		const generation = manager.getBranchGeneration();
+		const stage = await manager.stageDefaultModelSelection("anthropic/switch-target", "off");
+		expect(manager.promoteDefaultModelSelection(stage).kind).toBe("promoted");
+		expect(manager.getLeafId()).not.toBeNull();
+		expect(manager.getBranchGeneration()).toBe(generation);
+		manager.resetLeaf();
+		expect(manager.getBranchGeneration()).toBeGreaterThan(generation);
+	});
+
 	for (const mode of ["queue", "steer"] as const) {
+		it(`fences ${mode} skill Enter until selection and delivers the custom message once`, async () => {
+			const h = await start(mode);
+			const baseDir = h.ctx.sessionManager.getCwd();
+			const filePath = path.join(baseDir, "SKILL.md");
+			await Bun.write(filePath, "---\nname: fenced\ndescription: Test skill\n---\nFollow these instructions.");
+			h.ctx.skillCommands.set("skill:fenced", {
+				name: "fenced",
+				description: "Test skill",
+				filePath,
+				baseDir,
+				source: "test",
+			});
+			const entered = Promise.withResolvers<void>();
+			const wait = h.live.waitForModelSelection.bind(h.live);
+			vi.spyOn(h.live, "waitForModelSelection").mockImplementation(() => {
+				entered.resolve();
+				return wait();
+			});
+			const dispatch = vi.spyOn(h.live, "promptCustomMessage");
+			const sending = h.submit(`/skill:fenced ${sentinel}`);
+			try {
+				await Promise.race([entered.promise, sending]);
+				expect(h.ctx.showError).not.toHaveBeenCalled();
+				expect(h.live.waitForModelSelection).toHaveBeenCalled();
+				expect(dispatch).not.toHaveBeenCalled();
+				expect(h.live.getQueuedMessageEntries()).toEqual([]);
+			} finally {
+				h.releaseTool.resolve();
+				await Promise.all([sending, h.first, h.selection]);
+			}
+			expect(h.live.model?.id).toBe(h.target.id);
+			expect(h.ctx.showError).not.toHaveBeenCalled();
+			expect(dispatch).toHaveBeenCalledTimes(1);
+			expect(
+				h.agent.state.messages.filter(m => m.role === "custom" && JSON.stringify(m.content).includes(sentinel)),
+			).toHaveLength(1);
+		});
+
 		it(`queues ${mode} Enter after streaming ends while selection is still pending`, async () => {
 			const h = await start(mode, false, true);
 			h.releaseTool.resolve();
@@ -693,6 +742,11 @@ describe("pending model switch submissions (#8340)", () => {
 			expect(h.live.model?.id).toBe(h.model.id);
 			expect(h.live.getQueuedMessageEntries()).toHaveLength(1);
 			expect(h.live.getQueuedMessageEntries()[0]?.label).toBe("Steer");
+			await h.controller.sendNow();
+			expect(h.ctx.showWarning).toHaveBeenCalledWith(
+				"This message is bound to its original run. Restore it to the editor to retry.",
+			);
+			expect(h.agent.snapshotSteering()).toHaveLength(1);
 		} finally {
 			h.releaseTool.resolve();
 			await sending;
