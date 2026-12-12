@@ -21,7 +21,7 @@ After a lost `auth.start` reply, an application granted `auth.status` can recove
 
 Provider status includes the provider auth catalog entry: `displayName`, `category`, `methods` (`signIn`, `apiKey`, `endpoint`, `external`, `keyless`) and `desktopHidden?`. Status lists every catalog provider, including local servers that are not running. `canEnroll` requires a sign-in method and `canStoreApiKey` a key method, so providers that never read a stored key (for example `openai-codex` or `amazon-bedrock`) refuse `auth.apiKey.store`; an extension that registers sign-in under a built-in key-only id keeps enrollment. A flow prompt is `{id, message, placeholder?, allowEmpty, kind, fallback?}`: `kind` is `secret`, `email`, `code`, `url` or `text` (`secret` when the provider declares none or an unknown kind), and `fallback: true` marks the optional pasted-code alternative to a browser callback still being awaited. Only `secret` and `code` answers are treated as credentials for redaction and URL checks, so an enterprise domain or email can appear in later provider URLs. Built-in providers' prompt text, `instructions` and latest `progress` pass through with every known secret and credential answer redacted, then bounded; device-code flows pass only `Enter code: <code>`. Extension providers' prompts get the fixed label "Enter the authorization answer supplied by the provider" and no progress. A failed flow reports `errorCode` (`invalid_key`, `network`, `timeout`, `provider_rejected`, `cancelled`, `unsafe_url`, `unknown`) with one fixed `error` text per code; provider exception text never crosses. A keyless local server (`methods.keyless`) completes as `stored` even when no credential was saved. `auth.apiKey.store` checks the key against the provider's models endpoint when `methods.apiKey.validates`, and fails before anything is stored with `invalid_key` (HTTP 401/403, or a key the request header cannot carry, such as one with a zero-width space or another character outside Latin-1, refused without a request), `network` (no response), `timeout`, or `provider_unavailable` (any other status, such as 429 or 5xx, or a body that is not a model list). It replaces the provider's credentials, sign-ins included. Stores and completed sign-ins refresh that provider's models `online-if-uncached`.
 
-`auth.accounts.list({provider})` (Q50) returns the provider's stored accounts as `[{id, kind: "api_key" | "oauth", label, active}]`; the label is an email, an organization or `API key …last4`, never a secret, and `active: false` marks a row taken out of use. `auth.accounts.remove({provider, accountId})` (C85) deletes that one row from the local credential store and returns `{provider, accountId, removed: true, catalogRefreshed}`. An account held by an auth broker is refused with `broker_managed` ("This account is managed by the credential broker; remove it on the broker host.") and nothing changes, pins included, as with `gjc accounts logout`. A persistent pin naming the row is cleared first: if that settings write fails the account is left intact and the request can be retried, so no pin is left pointing at a removed row. A numeric `id:` pin is cleared only when it was persisted for the active credential store; a pin bound to another store is kept. `auth.import.discover({})` (C86) is a control, not a query, because it reads other tools' credential stores (Claude Code, Codex, Kiro CLI) and on macOS may read the Claude Code keychain entry: call it only on an explicit user action. It returns `[{id, provider, origin, label, kind, expired?}]` with no credential payload; ids are valid until the next discovery. A discovered key is not offered for a provider that never reads a stored key (a Codex `OPENAI_API_KEY` under `openai-codex`). Discovery runs one at a time, is bounded (30 s by default), and runs outside the authorization slot, so a keychain dialog does not hold other operations busy. On timeout or close the discovery is aborted (the keychain `security` process is killed) and joined; a new discovery returns `busy` until the previous one has actually stopped. `auth.import.apply({ids})` (C87) imports each selected credential only where its provider has none and reports `imported`, `skipped-existing`, `invalid`, `unsupported` or `failed` per id. A provider with any stored credential row, disabled ones included, is `skipped-existing`: an import never updates or replaces an existing credential, even for the same account. The credential store checks for rows in the same transaction as the insert (on a broker, in the broker's transaction), so a row another client adds first is never overwritten. An auth broker too old to make that check reports `unsupported` instead of importing. Account removal and import apply share the authorization slot and return `busy` beside an active flow or another mutation.
+`auth.accounts.list({provider})` (Q50) returns the provider's stored accounts as `[{id, kind: "api_key" | "oauth", label, active}]`; the label is an email, an organization, `API key …last4`, plain `API key` for a key shorter than 12 characters, or `Signed-in account` when no safe name is stored, never a secret, and `active: false` marks a row taken out of use. `auth.accounts.remove({provider, accountId})` (C85) deletes that one row from the local credential store and returns `{provider, accountId, removed: true, catalogRefreshed}`. An account held by an auth broker is refused with `broker_managed` ("This account is managed by the credential broker; remove it on the broker host.") and nothing changes, pins included, as with `gjc accounts logout`. A persistent pin naming the row is cleared first: if that settings write fails the account is left intact and the request can be retried, so no pin is left pointing at a removed row. A numeric `id:` pin is cleared only when it was persisted for the active credential store; a pin bound to another store is kept. `auth.import.discover({})` (C86) is a control, not a query, because it reads other tools' credential stores (Claude Code, Codex, Kiro CLI) and on macOS may read the Claude Code keychain entry: call it only on an explicit user action. It returns `[{id, provider, origin, label, kind, expired?}]` with no credential payload; ids are valid until the next discovery. A discovered key is not offered for a provider that never reads a stored key (a Codex `OPENAI_API_KEY` under `openai-codex`). Discovery runs one at a time, is bounded (30 s by default), and runs outside the authorization slot, so a keychain dialog does not hold other operations busy. On timeout or close the discovery is aborted (the keychain `security` process is killed) and joined; a new discovery returns `busy` until the previous one has actually stopped. `auth.import.apply({ids})` (C87) imports each selected credential only where its provider has none and reports `imported`, `skipped-existing`, `invalid`, `unsupported` or `failed` per id. A provider with any stored credential row, disabled ones included, is `skipped-existing`: an import never updates or replaces an existing credential, even for the same account. The credential store checks for rows in the same transaction as the insert (on a broker, in the broker's transaction), so a row another client adds first is never overwritten. An auth broker too old to make that check reports `unsupported` instead of importing. Account removal and import apply share the authorization slot and return `busy` beside an active flow or another mutation.
 
 ## Managed user Bash and Python operators
 
@@ -145,7 +145,7 @@ references and reconcile rather than blindly replaying a mutation.
 Oversized essential sanitized error evidence may be retained for exactly 24
 hours in `<effective-agent-dir>/cli-error-evidence-v1`: 64 committed records,
 1 MiB each, 16 MiB committed aggregate, with one additional pending file up to
-1 MiB and a lock up to 4096 bytes. Follow a verified continuation using
+1 MiB and a lock up to 512 bytes. Follow a verified continuation using
 `gjc sdk` or `gjc daemon` with `--error-ref <id> --error-sha256 <digest>`, optional
 `--error-page <N> --error-agent-dir <dir>`, and `--json` for machine output.
 Retrieval is root-only, exclusive with help/operations, and never searches other
@@ -293,7 +293,7 @@ broker-bound CLI, or Coordinator MCP instead.
 { "type": "action_resolved", "id": "act_9e31", "resolvedBy": "local" }
 ```
 
-`resolvedBy` is `local` (a local/direct control retired the presentation), `client` (a remote generic reply won), or `timeout`.
+`resolvedBy` is `local` (a local/direct control retired the presentation), `client` (a remote generic reply won), or `timeout` (reserved; current servers do not emit it).
 
 `reply_rejected` — sent only to the client whose reply failed:
 
@@ -331,7 +331,7 @@ not evidence that a running tool produced no output.
 - A replayed frame may describe a job that has since finished. `runtime.jobs.list` is the source of truth: each running/recent job carries `metadata.backgrounded` and, whenever it is `true` because of a fold, `metadata.foldReason` with the same values. The `bash.background` control (C52) returns `{ backgrounded: true, jobId }` on a fresh fold, `already_backgrounded` when no wait is foldable but a running job of this session was already folded (by steer, chord, timer, or a prior control call), `no_active_bash` when nothing is running or foldable, and `not_foldable` when a live wait refused the fold.
 - A `turn.steer` that folds a running bash behaves exactly like a TUI steer: the steer is consumed by the same turn at the tool boundary immediately after the fold result; `turn.steer_status` is unchanged.
 
-The frames above are the internal transport contract implemented by SDK-core attachments. Managed adapters may receive optional server → client frames they can render or ignore: `identity_header` (one-time per-session repo/branch/machine header; Telegram topic-capable sessions additionally carry `telegramTopicsEnabled`), `context_update` (last message, task, goal, token usage, model, diff), `turn_stream` (live/finalized turn output), `image_attachment` (agent-produced images), `activity` (busy/idle, drives the typing indicator), `inbound_ack` (delivery state of an injected user message), `session_closed` (endpoint teardown; threaded adapters may delete/archive the remote conversation), `config_update` (current verbosity/redact), `hello` (server capability/version), `awaiting_input` (a foreground `bash` command printed a browser sign-in or device-code prompt and went quiet; carries only `toolCallId`, `toolName`, and `kind` — `browser_auth` or `device_code` — never the URL, code, command, or output; delivered live only to clients that advertise the `awaiting_input_v1` capability and never retained for `event_replay`; a notice detected while notification policy is provisional is held and delivered on activation if the command is still running), and `pong`.
+The frames above are the internal transport contract implemented by SDK-core attachments. Managed adapters may receive optional server → client frames they can render or ignore: `identity_header` (one-time per-session repo/branch/machine header; Telegram topic-capable sessions additionally carry `telegramTopicsEnabled`), `context_update` (last message, task, goal, token usage, model, diff), `turn_stream` (live/finalized turn output), `image_attachment` (agent-produced images), `file_attachment` (agent-produced files), `tool_activity` and `reasoning_summary` (tool progress and finalized reasoning summaries, delivered only to clients that advertise `tool_activity_v2`), `activity` (busy/idle, drives the typing indicator), `inbound_ack` (delivery state of an injected user message), `session_closed` (endpoint teardown; threaded adapters may delete/archive the remote conversation), `config_update` (current verbosity/redact), `hello` (server capability/version), `awaiting_input` (a foreground `bash` command printed a browser sign-in or device-code prompt and went quiet; carries only `toolCallId`, `toolName`, and `kind` — `browser_auth` or `device_code` — never the URL, code, command, or output; delivered live only to clients that advertise the `awaiting_input_v1` capability and never retained for `event_replay`; a notice detected while notification policy is provisional is held and delivered on activation if the command is still running), and `pong`.
 
 ### Internal inbound frames
 
@@ -400,7 +400,7 @@ models without provider-specific metadata:
 {
   "provider": "gajae-code",
   "id": "codex-eco",
-  "name": "Codex Eco",
+  "name": "codex-eco",
   "contextWindow": 222222,
   "maxTokens": 8888,
   "reasoning": false,
@@ -414,7 +414,9 @@ models without provider-specific metadata:
   value back through the generic `model.set` control (or the ACP `Model`
   select) to activate the profile.
 - Synthetic rows are **availability-filtered**: only profiles whose required and
-  alternative providers have usable stored credentials are listed. The profile
+  alternative providers have usable stored credentials, and whose default chain
+  resolves, are listed. The active profile's row stays listed as the current readback
+  even when its providers are unavailable or its definition is gone. The profile
   id suffix is parsed losslessly after the first namespace slash, so profile ids
   containing additional slashes or punctuation round-trip exactly.
 - `contextWindow`/`maxTokens` mirror the profile's resolvable default model when
@@ -691,9 +693,13 @@ not submit, and of prompts it cancelled, stays unpublished.
 
 ### Cancellation outcomes and inactivity limits
 
-`turn.abort` returns a typed disposition. A caller that does not own the target
-receives `resource_gone`; it must not treat that result as cancellation of another
-prompt.
+`turn.abort` returns a typed disposition: `{ aborted: true }` when the caller's own
+run, preflight, or queued submission was cancelled;
+`{ aborted: false, turn: "no_active_turn" }` when the caller does not own the active
+run and had nothing of its own to cancel; and
+`{ aborted: false, reason: "queue_terminal_unconfirmed" }` when a queued submission's
+terminal could not be confirmed. A caller must not treat an `aborted: false` result
+as cancellation of another prompt.
 
 `turn.abort_and_prompt` carries the same authority. When the requester does not own
 the active run (another connection's prompt, or a turn the host started itself, such
@@ -796,7 +802,7 @@ mean prompt and skill `clientRef` values never collide. Skill records use the sa
 capacity/retention limits, but an active skill record at restart settles with
 `error.code = process_restart`.
 
-## Correlated steer acknowledgement (Q30)
+## Correlated steer acknowledgement (Q31)
 
 `turn.steer` accepts an optional `clientRef` (trimmed, non-empty, at most 128 characters). When present, GJC hashes the exact validated steer text with SHA-256 and durably reserves `dispatching` before queueing. The result contains `sessionId`, `clientRef`, `status: accepted | rejected | uncertain`, known `acceptedAt` or `terminalAt`, and bounded error metadata; it never echoes text.
 
@@ -811,13 +817,15 @@ Q31 returns `accepted`, `rejected`, `uncertain`, or `unknown` and never dispatch
 ## Model profile discovery and validation (Q27)
 
 `Q27` / `models.profiles.list` pages the effective model-profile catalog owned by
-the attached session. Rows are sorted by exact ID and contain only:
+the attached session. Rows are sorted by exact ID:
 
 ```json
-{ "id": "codex-medium", "displayName": "codex-medium", "source": "builtin" }
+{ "id": "codex-medium", "displayName": "codex-medium", "source": "builtin", "providerGroup": "CODEX", "providerGroupRank": 0 }
 ```
 
-`source` is `builtin` or `configured`. The attached host also adds a boolean `available`:
+`source` is `builtin` or `configured`; `configured` covers both `models.yml` and
+signed-registry profiles. `providerGroup` names the display group, and the optional
+`providerGroupRank` gives its position among ranked groups. The attached host also adds a boolean `available`:
 `false` means activation preflight already knows it would refuse the profile, for any
 reason: missing credentials, an unknown model, or an invalid proxy setting (a non-default
 role only has to exist in the catalog; bare role selectors need credentials). The field
@@ -827,19 +835,23 @@ credential state, `available` is omitted: absence is unknown and must not be tre
 as missing credentials. Profiles from `<agentDir>/models.yml`
 override built-ins with the same exact ID, including their display label. Profile
 IDs are not trimmed, case-folded, sanitized, or restricted to safe-token names;
-discover the exact ID and send it unchanged. The retired `codex-standard` alias is
-fallback-only and never shadows a configured profile with that exact ID.
+discover the exact ID and send it unchanged. The retired aliases `codex-standard`
+(now `codex-medium`) and `codex-sol61` (now `codex-pro`) are fallback-only and never
+shadow a configured profile with that exact ID.
 
 Q27 uses retained-revision, connection-bound pagination. Continue an issued cursor
 to finish its stable snapshot; a fresh cursorless query observes the current
 registry. The query accepts no root, path, or selector input. An invalid or
-unreadable `models.yml` fails closed with `model_profile_registry_error` rather
-than returning a plausible built-ins-only catalog.
+unreadable `models.yml` removes the profiles it defines; built-in and
+signed-registry profiles stay listed. The query returns
+`model_profile_registry_error` only when a registry error leaves no profile at all.
 
 Broker `session.create`, `session.fork`, and `session.resume` validate `modelPreset`
 before spawning against the same `<broker.settings.agentDir>/models.yml` authority
 that the child receives through `GJC_AGENT_DIR` / `GJC_CODING_AGENT_DIR`. Unknown
-IDs return `unknown_model_profile`. Both typed errors include bounded `details`
+IDs return `unknown_model_profile`, or `model_profile_registry_error` while
+`models.yml` or the signed preset registry is invalid; a listed ID is still accepted
+in that state. Both typed errors include bounded `details`
 with `requestedProfile` where applicable, whole exact `availableProfiles` entries
 that fit the detail budget, and `discoveryQuery: "models.profiles.list"`. The
 discovery pointer is authoritative when the bounded error cannot include every ID.
@@ -893,7 +905,7 @@ cross-query or selector mismatches return `invalid_input`.
 
 ## Ordinary interactive asks (Q34 / C06)
 
-`ask.requests.list` (`Q34`, new after 0.19.3) lists pending ordinary **attended
+`ask.requests.list` (`Q34`, first released in 0.20.0; 0.19.3 does not expose it) lists pending ordinary **attended
 TUI** asks. `ask.answer` (`C06`) answers exactly one listed interaction. Use the
 Router-issued attachment's existing query/control methods; no terminal parsing,
 PTY input, private-registry access, or workflow-gate synthesis is needed.
@@ -994,8 +1006,7 @@ notification answers, SDK answers, cancellation, timeout, and session teardown
 remove pending rows; local/remote races use the same AskTool receipt lifecycle
 and cannot both commit. Observation and attachment do not replace terminal or
 notification answer sources, and disconnecting an observing app does not
-cancel the terminal's question. This source change is not an installed-CLI fix
-until a containing release is installed; 0.19.3 does not expose Q34.
+cancel the terminal's question.
 
 ## Project progress snapshot (Q32)
 
@@ -1356,12 +1367,12 @@ The trust model is intentionally strict:
 
 ### Routing in private-chat topics
 
-The paired private chat prefers Telegram topics for coordinator/lifecycle sessions
-(Threaded Mode). The daemon tags messages by session, stores compact callback
+The paired private chat prefers one Telegram topic per session (Threaded Mode),
+however the session was started. The daemon tags messages by session, stores compact callback
 aliases for inline buttons, and routes replies back to the exact session/action.
-Ordinary sessions use flat delivery and do not create topics. A forum-enabled
-supergroup is no longer required: when the bot owner enables Threaded Mode in
-@BotFather, the daemon creates topics only for admitted orchestration sessions.
+A forum-enabled supergroup is no longer required: when the bot owner enables
+Threaded Mode in @BotFather, the daemon creates topics once its topic registry is
+loaded.
 GJC cannot enable Threaded Mode through the Bot API; setup only verifies the
 capability and guides the manual BotFather toggle.
 
@@ -1444,7 +1455,8 @@ or gateway details outside logged payloads.
 answer remotely, so its `question` and `options` are always sent unredacted
 (otherwise it would be unanswerable). When redaction is enabled, `idle`
 summaries are removed and streamed content frames (`turn_stream`,
-`context_update`, `image_attachment`) are suppressed at their emit sites. The
+`context_update`, `image_attachment`, `file_attachment`, `reasoning_summary`,
+`tool_activity`) are suppressed at their emit sites and in event replay. The
 content-free `awaiting_input` notice is still delivered. When redaction is
 disabled, all content is delivered unchanged.
 
@@ -1492,7 +1504,10 @@ SDK core exposes two related provider-neutral capabilities:
    the exact indexed endpoint generation, keeps credentials and `SdkClient`
    instances private, replays from the attachment cursor, reconnects after
    rotation, and revokes stale capabilities. Provider-facing attachments expose
-   only `sessionId`, `generation`, `isCurrent()`, and `send()`.
+   `sessionId`, `generation`, `isCurrent()`, and `send()`, plus the optional opaque
+   `authorityId` and `connectionId` identities, the `sendMaintenance()` lease
+   heartbeat, and `retire()`, which revokes that attachment. None of these carries an
+   endpoint URL or token.
 
 ### Dispatch-boundary observers (managed router path)
 
