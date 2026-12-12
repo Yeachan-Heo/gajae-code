@@ -1,2 +1,3 @@
 ### Fixed
 - Venice DeepSeek turns that leak a wrapperless `_i` invocation followed by a `path`, `code`, `input`, or other named parameter now end as `venice_deepseek_malformed_tool_call` and get the existing one-shot retry. Detection previously required the next parameter to be `command`, so edit/read/REPL calls leaked as plain text and the turn ended silently with no tool run.
+- A wrapperless `_i` example quoted in a Markdown code span or fenced block (for any following parameter name, including `command`) now stays visible text instead of being classified as a malformed call. Its literal parameter closes are kept as written.

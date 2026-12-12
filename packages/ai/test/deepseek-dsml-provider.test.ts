@@ -174,6 +174,26 @@ describe("DeepSeek DSML provider streaming", () => {
 		expect(text(result)).toBe(example);
 	});
 
+	it.each(["command", "path"])("preserves a quoted multi-parameter example followed by %s", async name => {
+		const example = `For example: \`<｜DSML｜ invoke name="_i" string="true">probe</｜DSML｜ parameter><｜DSML｜ parameter name="${name}" string="true">x</｜DSML｜ parameter>\`. Keep this sentence.`;
+		const result = await response(
+			[{ content: example.slice(0, 40) }, { content: example.slice(40) }],
+			{},
+			offeredTools,
+			"venice",
+		);
+		expect(result.stopReason).toBe("stop");
+		expect(text(result)).toBe(example);
+	});
+
+	it("preserves a multi-parameter example inside a fenced block", async () => {
+		const example =
+			'Example:\n```\n<｜DSML｜ invoke name="_i" string="true">probe</｜DSML｜ parameter><｜DSML｜ parameter name="path" string="true">x</｜DSML｜ parameter>\n```\nDone.';
+		const result = await response([{ content: example }], {}, offeredTools, "venice");
+		expect(result.stopReason).toBe("stop");
+		expect(text(result)).toBe(example);
+	});
+
 	it("preserves the whole wrapperless answer when tools are forbidden", async () => {
 		const content =
 			'Before <｜DSML｜ invoke name="_i" string="true">sample</｜DSML｜ parameter><｜DSML｜ parameter name="command" string="true">sample</｜DSML｜ parameter> After';
