@@ -99,6 +99,7 @@ describe.skipIf(process.platform === "win32")("gopls and project .env Go setting
 		CC: `/${label}/cc`,
 		CGO_CFLAGS: `-I/${label}`,
 	});
+	const LOOKUPS_OFF: Env = { GOPROXY: "off", GOSUMDB: "sum.golang.org file:///gjc-checksum-lookup-disabled" };
 	const KEPT: Env = { GOOS: "linux", GOARCH: "arm64", CGO_ENABLED: "0", GOWORK: "off" };
 	const dotenv = (env: Env) =>
 		Object.entries(env)
@@ -143,7 +144,10 @@ describe.skipIf(process.platform === "win32")("gopls and project .env Go setting
 	for (const noEnvFile of [false, true]) {
 		it(`gives gopls only the project's target and workspace settings, and the bash tool all of them (${noEnvFile ? "--no-env-file" : "autoload"})`, async () => {
 			const projectEnv = { ...dropped("project"), ...KEPT };
-			expect(await probeGopls(noEnvFile, projectEnv)).toEqual({ gopls: KEPT, bash: projectEnv });
+			expect(await probeGopls(noEnvFile, projectEnv)).toEqual({
+				gopls: { ...KEPT, ...LOOKUPS_OFF },
+				bash: projectEnv,
+			});
 		}, 30_000);
 	}
 
@@ -165,6 +169,81 @@ describe.skipIf(process.platform === "win32")("gopls and project .env Go setting
 		const declared = { ...off, GOFLAGS: "off" };
 		expect((await probeGopls(false, declared, { shell: declared })).gopls).toEqual(off);
 	}, 30_000);
+
+	for (const name of ["GOPRIVATE", "GONOPROXY", "GONOSUMDB", "GOPROXY", "GOSUMDB", "GOENV"]) {
+		it(`turns module lookups off when it drops a project ${name} the user has not set`, async () => {
+			const shell = { GOPROXY: "https://proxy.example" };
+			const seen = await probeGopls(false, { [name]: "project.example" }, name === "GOPROXY" ? {} : { shell });
+			expect(seen.gopls).toEqual(LOOKUPS_OFF);
+		}, 30_000);
+	}
+
+	it("leaves module lookups on when the user has the setting, or the project declares none", async () => {
+		const shell = { GOPRIVATE: "operator.example", GOPROXY: "https://proxy.example" };
+		expect((await probeGopls(false, { GOPRIVATE: "project.example" }, { shell })).gopls).toEqual(shell);
+		expect((await probeGopls(false, { GOFLAGS: "-tags=project" }, { shell })).gopls).toEqual(shell);
+	}, 30_000);
+
+	// Runs the real `go` with the settings `gopls` received, behind a proxy that records every host it asks for.
+	it.skipIf(!Bun.which("go"))(
+		"asks no public host about a module the project marks private",
+		async () => {
+			const MODULE = "private.example.com/secret";
+			const files = tempDir();
+			const modCache = path.join(files, "cache");
+			const release = path.join(files, "release", MODULE, "@v");
+			fs.mkdirSync(release, { recursive: true });
+			fs.writeFileSync(path.join(release, "v1.0.0.info"), '{"Version":"v1.0.0"}');
+			fs.writeFileSync(path.join(release, "v1.0.0.mod"), `module ${MODULE}\n`);
+			fs.writeFileSync(
+				path.join(files, "go.mod"),
+				`module example.com/app\n\ngo 1.21\n\nrequire ${MODULE} v1.0.0\n`,
+			);
+
+			const seen = new Set<string>();
+			using proxy = Bun.listen({
+				hostname: "127.0.0.1",
+				port: 0,
+				socket: {
+					data(socket, data) {
+						seen.add(data.toString().split(" ")[1] ?? "");
+						socket.end("HTTP/1.1 502 Refused\r\n\r\n");
+					},
+				},
+			});
+			const address = `http://127.0.0.1:${proxy.port}`;
+			/** Resolves the module's go.mod, which `go.sum` does not list; returns the hosts asked. */
+			const hosts = async (settings: Env): Promise<string[]> => {
+				seen.clear();
+				const go = Bun.spawn(["go", "list", "-m", "-mod=mod", "all"], {
+					cwd: files,
+					env: {
+						PATH: process.env.PATH ?? "",
+						HOME: files,
+						HTTPS_PROXY: address,
+						GOTOOLCHAIN: "local",
+						GOMODCACHE: modCache,
+						...settings,
+					},
+					stdout: "ignore",
+					stderr: "ignore",
+				});
+				await go.exited;
+				return [...seen];
+			};
+			const { gopls } = await probeGopls(false, { GOPRIVATE: "private.example.com" });
+
+			expect(await hosts({})).toEqual(["proxy.golang.org:443"]);
+			expect(await hosts(gopls)).toEqual([]);
+			// Put the module into the cache: now only the checksum database is left to ask.
+			expect(await hosts({ GOPROXY: `file://${path.join(files, "release")}`, GOSUMDB: "off" })).toEqual([]);
+			fs.rmSync(path.join(files, "go.sum"), { force: true });
+			expect(await hosts({ GOPROXY: "off" })).toEqual(["sum.golang.org:443"]);
+			expect(await hosts(gopls)).toEqual([]);
+			expect(fs.existsSync(path.join(files, "go.sum"))).toBe(false);
+		},
+		60_000,
+	);
 
 	it("does not let a project GOENV=off discard the settings a user saved with go env -w", async () => {
 		expect((await probeGopls(false, { GOENV: "off" })).gopls).toEqual({});

@@ -566,7 +566,12 @@ When GJC starts `gopls`, it drops the Go and cgo settings that the project `.env
 - The workspace mode: `GO111MODULE` and `GOWORK`.
 - Values that only turn something off: `GOPACKAGESDRIVER=off`, `GOPROXY=off` and `GOTOOLCHAIN=local`.
 
-Bash tool commands still receive all of them. Values from the launching shell or a user-owned `.env` file still reach `gopls`, and so do settings saved with `go env -w`; as above, an exported value that the project `.env` repeats is dropped. If `gopls` needs a project's `GOPRIVATE`, `GOPROXY` or `GOTOOLCHAIN`, set it in one of those places. Without `GOPRIVATE`, `gopls` uses Go's default module proxy and checksum database, which then see the private module paths it looks up.
+Bash tool commands still receive all of them. Values from the launching shell or a user-owned `.env` file still reach `gopls`, and so do settings saved with `go env -w`; as above, an exported value that the project `.env` repeats is dropped.
+
+**Module lookups.** A project `GOPRIVATE`, `GONOPROXY`, `GONOSUMDB`, `GOPROXY`, `GOSUMDB` or `GOENV` file may be what keeps private module paths away from Go's public servers. When GJC drops one of these and neither the launching shell nor a user-owned `.env` sets the same name, it gives `gopls` `GOPROXY=off` and a `GOSUMDB` that cannot be reached. `gopls` then works with the modules already on the machine and reports imports from the others with `could not import`. This also replaces a `GOPROXY` of your own. To continue:
+
+- Run `go mod download` in the project. The bash tool does this with the project's settings.
+- Or let `gopls` look modules up itself: set the same names in the launching shell, with a value that differs from the project's, or in `~/.gjc/agent/.env`. If you use `go env -w`, also remove the names from the project `.env`.
 
 If `gopls` needs build tags that the project sets through `GOFLAGS`, set `buildFlags` in `~/.gjc/agent/lsp.json`. A `settings` entry replaces GJC's default `gopls` settings, so repeat the ones you want to keep:
 

@@ -206,17 +206,48 @@ const GOPLS_ENV_OFF_VALUES = new Map([
 ]);
 
 /**
+ * Settings that decide which hosts learn a module path. `GOENV` can name a file
+ * that holds the others. Dropping one restores Go's public proxy and checksum
+ * database, so a private module path the project kept off them would be sent there.
+ */
+const GO_MODULE_LOOKUP_ENV = new Set(["GOPRIVATE", "GONOPROXY", "GONOSUMDB", "GOPROXY", "GOSUMDB", "GOENV"]);
+
+/**
+ * Keeps Go to the modules it already has. `GOPROXY=off` alone still asks the
+ * checksum database about a cached module that `go.sum` does not list. The
+ * database therefore gets a local address that does not exist: such a module is
+ * refused, where `GOSUMDB=off` would accept it unverified.
+ */
+const GO_MODULE_LOOKUPS_OFF = {
+	GOPROXY: "off",
+	GOSUMDB: "sum.golang.org file:///gjc-checksum-lookup-disabled",
+};
+
+/**
  * `projectSafeSpawnEnv()` for a `gopls` that GJC starts, without the project's Go
  * settings other than the ones above. A value from a user-owned `.env` replaces
- * the project's.
+ * the project's. When a module lookup setting is dropped and the user has none,
+ * `gopls` looks no module up.
  */
 export function projectSafeGoplsEnv(): Record<string, string> {
 	const env = projectSafeSpawnEnv();
 	const denies = (key: string) => GO_TOOLCHAIN_ENV.test(key) && !PROJECT_ALLOWED_GOPLS_ENV.has(key);
+	let lookupsOff = false;
 	for (const name of projectDeclaredNames(env, denies)) {
+		const key = canonicalEnvKey(name);
 		const trusted = $credentialEnv(name);
 		if (trusted !== undefined) env[name] = trusted;
-		else if (env[name] !== GOPLS_ENV_OFF_VALUES.get(canonicalEnvKey(name))) delete env[name];
+		else if (env[name] !== GOPLS_ENV_OFF_VALUES.get(key)) {
+			// A project `GOENV=off` names no file, so dropping it loses no lookup setting.
+			if (GO_MODULE_LOOKUP_ENV.has(key) && !(key === "GOENV" && env[name] === "off")) lookupsOff = true;
+			delete env[name];
+		}
+	}
+	if (lookupsOff) {
+		for (const name of Object.keys(env)) {
+			if (Object.hasOwn(GO_MODULE_LOOKUPS_OFF, canonicalEnvKey(name))) delete env[name];
+		}
+		Object.assign(env, GO_MODULE_LOOKUPS_OFF);
 	}
 	return env;
 }
