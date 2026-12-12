@@ -783,6 +783,9 @@ function renderWorkflowRecoveryContext(recovery: WorkflowRecoveryProjection): st
 		? fenceClippedCompactionText(recovery.nextAction.goalId, RECOVERY_GOAL_ID_MAX)
 		: "";
 	lines.push(`Next action: ${recovery.nextAction.actionClass}${nextGoalId ? ` (${nextGoalId})` : ""}`);
+	if (recovery.nextAction.detail) {
+		lines.push(`Recovery procedure: ${sanitizeCompactionStateText(recovery.nextAction.detail, 600)}`);
+	}
 	if (recovery.provenance.sha256) lines.push(`Contract digest: ${recovery.provenance.sha256}`);
 	return lines;
 }

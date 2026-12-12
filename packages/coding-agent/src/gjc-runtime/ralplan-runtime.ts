@@ -1389,6 +1389,20 @@ async function applyLaneVerdictUpdate(
 			let existing: Record<string, unknown> = existingRead.kind === "valid" ? existingRead.value : {};
 			if (expectedActiveRunId !== undefined && existing.run_id !== expectedActiveRunId) return false;
 			if (replayContent !== undefined) {
+				// A historical receipt remains replayable, but only the current indexed
+				// stage may repair routing state. Re-read under the state lock rather
+				// than trusting the earlier deduplication snapshot.
+				if (typeof existing.run_id !== "string") return false;
+				const index = await loadRalplanIndexForCap(cwd, sessionId, existing.run_id);
+				const latest = index.rows.at(-1);
+				if (
+					latest?.stage !== update.lane ||
+					latest.stageN !== update.stageN ||
+					index.rows.some(row => (row.stageN ?? 0) > update.stageN) ||
+					(typeof existing.last_review_verdict_stage_n === "number" &&
+						existing.last_review_verdict_stage_n > update.stageN)
+				)
+					return false;
 				// State is authoritative for a completed same-stage write, including
 				// older artifacts that did not carry a machine-readable verdict.
 				if (

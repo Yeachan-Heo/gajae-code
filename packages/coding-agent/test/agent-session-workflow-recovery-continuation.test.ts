@@ -286,6 +286,41 @@ describe("AgentSession workflow recovery continuation (#4560)", () => {
 		expect(text).toContain("recovery projection");
 	});
 
+	it("recovers a stale Critic receipt after compaction without a retained skill prompt", async () => {
+		await seedActiveSkillState("critic", "ralplan");
+		await seedRalplanReview();
+		const root = path.join(tempDir.path(), ".gjc", `_session-${session.sessionId}`);
+		const runDir = path.join(root, "plans", "ralplan", "review-run");
+		const artifactPath = path.join(runDir, "stage-06-critic.md");
+		const artifact = "## Verdict\n**OKAY**\n";
+		await Bun.write(artifactPath, artifact);
+		fs.appendFileSync(
+			path.join(runDir, "index.jsonl"),
+			`${JSON.stringify({ stage: "critic", stage_n: 6, path: artifactPath, sha256: crypto.createHash("sha256").update(artifact).digest("hex") })}\n`,
+		);
+		await Bun.write(
+			path.join(root, "state", "ralplan-state.json"),
+			JSON.stringify({
+				run_id: "review-run",
+				current_phase: "critic",
+				active: true,
+				last_review_verdict: "ITERATE",
+				last_review_verdict_lane: "critic",
+				last_review_verdict_stage_n: 4,
+			}),
+		);
+		expect(JSON.stringify(session.agent.state.messages)).not.toContain("SKILL.md");
+		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue();
+		await compact("length");
+		const text = JSON.stringify(promptSpy.mock.calls.at(-1));
+		expect(text).toContain("workflow-recovery");
+		expect(text).toContain("before any fresh lane spawn");
+		expect(text).toContain("verify its path and SHA-256");
+		expect(text).toContain("--lane-verdict");
+		expect(text).toContain("same run, session, stage and stage_n");
+		expect(text).toContain("stop and report a recovery blocker");
+	});
+
 	it("preserves the joined cohort source identity across repeated compaction", async () => {
 		// #4560 forced-compaction matrix: repeated compaction during boundary review
 		// must keep projecting the same frozen source basis and the same next action,

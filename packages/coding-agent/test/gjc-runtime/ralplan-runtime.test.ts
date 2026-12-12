@@ -3179,6 +3179,28 @@ describe("ralplan review lane budget rigor and receipts", () => {
 });
 
 describe("ralplan HUD lane verdict carriage", () => {
+	it("does not rewind a newer verdict or repair an obsolete indexed stage", async () => {
+		for (const newerVerdict of [true, false]) {
+			const root = await tempDir();
+			const runId = "older-indexed-replay";
+			const oldContent = "## Verdict\n**ITERATE**";
+			expect((await writeRalplanArtifact(root, runId, "planner", 1, "# plan")).status).toBe(0);
+			expect((await writeRalplanLaneVerdictArtifact(root, runId, "critic", 4, oldContent, "ITERATE")).status).toBe(
+				0,
+			);
+			expect((await writeRalplanArtifact(root, runId, "revision", 5, "# revised plan")).status).toBe(0);
+			const newer = newerVerdict
+				? await writeRalplanLaneVerdictArtifact(root, runId, "critic", 6, "## Verdict\n**OKAY**", "OKAY")
+				: await writeRalplanArtifact(root, runId, "critic", 6, "## Verdict\n**OKAY**");
+			expect(newer.status).toBe(0);
+			const stateBefore = await fs.readFile(ralplanStatePath(root), "utf-8");
+			const replay = await writeRalplanLaneVerdictArtifact(root, runId, "critic", 4, oldContent, "ITERATE");
+			expect(replay.status).toBe(0);
+			expect(JSON.parse(replay.stdout ?? "{}").lane_verdict).toBeUndefined();
+			expect(await fs.readFile(ralplanStatePath(root), "utf-8")).toBe(stateBefore);
+		}
+	});
+
 	it("rejects conflicting indexed verdict replays and preserves the original review route", async () => {
 		for (const verdict of ["REJECT", "ITERATE"]) {
 			const root = await tempDir();

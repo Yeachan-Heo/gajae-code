@@ -359,7 +359,8 @@ async function projectRalplanRunInternal(
 			!currentVerdict || !["OKAY", "ITERATE", "REJECT"].includes(input.lastReviewVerdict ?? "")
 				? {
 						actionClass: "run-plan-review",
-						detail: "Recover the existing Critic receipt and its stage-bound verdict before routing.",
+						detail:
+							"Recover the existing Critic receipt before any fresh lane spawn: read this run's index.jsonl and latest Critic artifact; verify its path and SHA-256 against the index. Replay gjc ralplan --write with the same run, session, stage and stage_n, unchanged artifact, and --lane-verdict matching its explicit Verdict section. Reload durable state before routing. If provenance or verdict cannot be verified, stop and report a recovery blocker; do not start a fresh review.",
 					}
 				: input.lastReviewVerdict === "OKAY"
 					? { actionClass: "reconcile-intent" }
