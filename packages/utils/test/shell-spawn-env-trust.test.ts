@@ -53,6 +53,7 @@ const HOOK_KEYS = [
 	"LD_AUDIT",
 	"LD_LIBRARY_PATH",
 	"DYLD_LIBRARY_PATH",
+	"DEVELOPER_DIR",
 	"GIT_ASKPASS",
 	"SSH_ASKPASS",
 	"GIT_EXEC_PATH",
@@ -327,6 +328,7 @@ describe("bash spawn env runtime preloads and hook commands", () => {
 		COMPILER_PATH: "./bin",
 		GCC_EXEC_PREFIX: "./gcc/",
 		LLVM_CACHE_PLUGIN_PATH: "./plugin.so",
+		DEVELOPER_DIR: "./developer",
 	};
 	const dotenv = Object.entries(DECLARED)
 		.map(([name, value]) => `${name}=${value}\n`)
@@ -356,6 +358,7 @@ describe("bash spawn env runtime preloads and hook commands", () => {
 				COMPILER_PATH: "/opt/operator/bin",
 				GCC_EXEC_PREFIX: "/opt/operator/gcc/",
 				LLVM_CACHE_PLUGIN_PATH: "/opt/operator/plugin.so",
+				DEVELOPER_DIR: "/Applications/Xcode-beta.app/Contents/Developer",
 			};
 			expect(await probeIn(projectDir(dotenv), autoload, operator)).toMatchObject(operator);
 		});

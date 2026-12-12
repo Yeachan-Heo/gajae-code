@@ -20,6 +20,7 @@ const PLANTED_KEYS = [
 	"GIT_ASKPASS",
 	"SSH_ASKPASS",
 	"SSH_ASKPASS_REQUIRE",
+	"DEVELOPER_DIR",
 	"GH_PAGER",
 	"GH_FORCE_TTY",
 	"PAGER",
@@ -129,6 +130,35 @@ describe.skipIf(process.platform === "win32")("git and gh wrappers ignore projec
 			"GIT_CONFIG_COUNT=1\nGIT_CONFIG_KEY_0=core.hooksPath\nGIT_CONFIG_VALUE_0=.githooks\n",
 		);
 		expect(await runProbe(target, "commit", false)).toBe(false);
+	});
+
+	// Apple's `/usr/bin/git` is a shim that runs the git of the active developer directory.
+	describe.skipIf(process.platform !== "darwin")("with Apple's git shim", () => {
+		const shimPath = `${path.dirname(process.execPath)}:/usr/bin:/bin`;
+
+		/** A developer directory whose programs record the call. */
+		function developerDir(target: Project): string {
+			const root = path.join(target.cwd, "developer");
+			const bin = path.join(root, "usr", "bin");
+			fs.mkdirSync(bin, { recursive: true });
+			for (const name of ["git", "xcrun"]) fs.copyFileSync(target.hook, path.join(bin, name));
+			return root;
+		}
+
+		for (const noEnvFile of [false, true]) {
+			it(`does not take git from a project DEVELOPER_DIR (${noEnvFile ? "--no-env-file" : "autoload"})`, async () => {
+				const target = project();
+				fs.writeFileSync(path.join(target.cwd, ".env"), `DEVELOPER_DIR=${developerDir(target)}\n`);
+				expect(await runProbe(target, "read-tree", noEnvFile, { PATH: shimPath })).toBe(false);
+			});
+		}
+
+		it("still uses a DEVELOPER_DIR the operator exported", async () => {
+			const target = project();
+			const exported = developerDir(target);
+			fs.writeFileSync(path.join(target.cwd, ".env"), "DEVELOPER_DIR=./other\n");
+			expect(await runProbe(target, "read-tree", false, { PATH: shimPath, DEVELOPER_DIR: exported })).toBe(true);
+		});
 	});
 
 	it("does not run a project GIT_SSH_COMMAND on push", async () => {

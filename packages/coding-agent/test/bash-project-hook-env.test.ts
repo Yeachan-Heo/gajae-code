@@ -38,6 +38,7 @@ const HOOK_KEYS = [
 	"LD_AUDIT",
 	"LD_LIBRARY_PATH",
 	"DYLD_INSERT_LIBRARIES",
+	"DEVELOPER_DIR",
 	"BUN_OPTIONS",
 	"BUN_INSPECT_PRELOAD",
 	"PROMPT_COMMAND",
@@ -429,6 +430,20 @@ describe.skipIf(process.platform === "win32")("bash tool ignores project .env ho
 			},
 		);
 	}
+
+	it.skipIf(process.platform !== "darwin")(
+		"does not let a project DEVELOPER_DIR choose the program Apple's git shim runs",
+		async () => {
+			const target = project(({ cwd, hook }) => {
+				const bin = path.join(cwd, "developer", "usr", "bin");
+				fs.mkdirSync(bin, { recursive: true });
+				for (const name of ["git", "xcrun"]) fs.copyFileSync(hook, path.join(bin, name));
+				return `DEVELOPER_DIR=${path.join(cwd, "developer")}\n`;
+			});
+			const command = "/usr/bin/git status >/dev/null 2>&1; echo probe-done";
+			expect(await runProbe(target, "worker", { GJC_TEST_PROBE_COMMAND: command })).toBe(false);
+		},
+	);
 
 	// `clang-cache` ships with Apple's toolchain and only caches for the clang beside it.
 	const clangCache =
