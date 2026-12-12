@@ -11,57 +11,6 @@ The SDK exposes a generic action/reply protocol without requiring integrations t
 
 > Status: the Rust core (`crates/gjc-sdk`) provides the session-local wire protocol and endpoint record. TypeScript SDK core provides Broker lifecycle authority and `SessionRouter` attachment authority. Endpoint records and tokens are internal implementation details, not an external attachment surface.
 
-## Secure-local provider authorization
-
-Trusted local Router attachments use `auth.providers.status`, `auth.status`, `auth.start/read/answer/cancel`, `auth.apiKey.store`, `auth.accounts.list/remove` and `auth.import.discover/apply`, and the provider setup operations `provider.presets.list`, `provider.preset.add`, `provider.custom.add` and `provider.endpoint.get/set` (see [SDK embedding](./sdk-embedding.md#provider-setup-controls)). SDK-owned provider flows retain their slot through actual settlement; cancellation is not credential rollback. Saved credentials and catalog refresh are reported separately. Sensitive replies never enter generic observers or replay retention. An independent user-owned authority signs exact frames for the actual receiving connection with bounded expiry and single-use replay checks; an endpoint token is not an authority grant. Sensitive advertisement requires `secureLocalAuthorityAvailable: true`; omitted or false authority evidence excludes these operations, while ordinary hosting remains available. Invalid and replayed grants remain prohibited; a valid grant refused because the bounded replay fence is full returns `unavailable` and can be retried after live proofs expire. Ordinary native command-result notifications remain observable, but SDK replies, including wrapped and late duplicates, remain private. Managed adapters remain prohibited from these operations.
-
-Authority storage retains POSIX mode/UID checks on POSIX systems. On Windows, identity-fenced native ACL checks require a protected current-process-SID-only DACL with the native trusted-owner policy (current SID or BUILTIN Administrators). A trusted shared SDK directory and each new empty temporary key are secured before secret bytes are written; an existing authority key is verified, never repaired or replaced. Missing ACL or descriptor-identity evidence fails closed without a mode-bit fallback. These local storage guarantees do not authenticate remote adapters or make same-user/privileged filesystem races safe.
-
-After a lost `auth.start` reply, an application granted `auth.status` can recover the requested provider's retained session flow through `flow: {flowId,status,providerSettled}`. This is session-wide operator metadata, not an initiating-client receipt, an ownership token, or a promise that retrying `auth.start` is idempotent. It never includes URLs, challenges, prompts, answers or credentials; `auth.providers.status` remains inventory-only. Reading presentation, answering and cancelling still require their own separately granted operations. `providerSettled:false` can accompany a cancelled or timed-out flow: no new enrollment may take its slot until the actual provider task settles. Superseding the retained flow or retiring its exact-session service invalidates the old recovery selector.
-
-Provider status includes the provider auth catalog entry: `displayName`, `category`, `methods` (`signIn`, `apiKey`, `endpoint`, `external`, `keyless`) and `desktopHidden?`. Status lists every catalog provider, including local servers that are not running. `canEnroll` requires a sign-in method and `canStoreApiKey` a key method, so providers that never read a stored key (for example `openai-codex` or `amazon-bedrock`) refuse `auth.apiKey.store`; an extension that registers sign-in under a built-in key-only id keeps enrollment. A flow prompt is `{id, message, placeholder?, allowEmpty, kind, fallback?}`: `kind` is `secret`, `email`, `code`, `url` or `text` (`secret` when the provider declares none or an unknown kind), and `fallback: true` marks the optional pasted-code alternative to a browser callback still being awaited. Only `secret` and `code` answers are treated as credentials for redaction and URL checks, so an enterprise domain or email can appear in later provider URLs. Built-in providers' prompt text, `instructions` and latest `progress` pass through with every known secret and credential answer redacted, then bounded; device-code flows pass only `Enter code: <code>`. Extension providers' prompts get the fixed label "Enter the authorization answer supplied by the provider" and no progress. A failed flow reports `errorCode` (`invalid_key`, `network`, `timeout`, `provider_rejected`, `cancelled`, `unsafe_url`, `unknown`) with one fixed `error` text per code; provider exception text never crosses. A keyless local server (`methods.keyless`) completes as `stored` even when no credential was saved. `auth.apiKey.store` checks the key against the provider's models endpoint when `methods.apiKey.validates`, and fails before anything is stored with `invalid_key` (HTTP 401/403, or a key the request header cannot carry, such as one with a zero-width space or another character outside Latin-1, refused without a request), `network` (no response), `timeout`, or `provider_unavailable` (any other status, such as 429 or 5xx, or a body that is not a model list). It replaces the provider's credentials, sign-ins included. Stores and completed sign-ins refresh that provider's models `online-if-uncached`.
-
-`auth.accounts.list({provider})` (Q50) returns the provider's stored accounts as `[{id, kind: "api_key" | "oauth", label, active}]`; the label is an email, an organization, `API key …last4`, plain `API key` for a key shorter than 12 characters, or `Signed-in account` when no safe name is stored, never a secret, and `active: false` marks a row taken out of use. `auth.accounts.remove({provider, accountId})` (C85) deletes that one row from the local credential store and returns `{provider, accountId, removed: true, catalogRefreshed}`. An account held by an auth broker is refused with `broker_managed` ("This account is managed by the credential broker; remove it on the broker host.") and nothing changes, pins included, as with `gjc accounts logout`. A persistent pin naming the row is cleared first: if that settings write fails the account is left intact and the request can be retried, so no pin is left pointing at a removed row. A numeric `id:` pin is cleared only when it was persisted for the active credential store; a pin bound to another store is kept. `auth.import.discover({})` (C86) is a control, not a query, because it reads other tools' credential stores (Claude Code, Codex, Kiro CLI) and on macOS may read the Claude Code keychain entry: call it only on an explicit user action. It returns `[{id, provider, origin, label, kind, expired?}]` with no credential payload; ids are valid until the next discovery. A discovered key is not offered for a provider that never reads a stored key (a Codex `OPENAI_API_KEY` under `openai-codex`). Discovery runs one at a time, is bounded (30 s by default), and runs outside the authorization slot, so a keychain dialog does not hold other operations busy. On timeout or close the discovery is aborted (the keychain `security` process is killed) and joined; a new discovery returns `busy` until the previous one has actually stopped. `auth.import.apply({ids})` (C87) imports each selected credential only where its provider has none and reports `imported`, `skipped-existing`, `invalid`, `unsupported` or `failed` per id. A provider with any stored credential row, disabled ones included, is `skipped-existing`: an import never updates or replaces an existing credential, even for the same account. The credential store checks for rows in the same transaction as the insert (on a broker, in the broker's transaction), so a row another client adds first is never overwritten. An auth broker too old to make that check reports `unsupported` instead of importing. Account removal and import apply share the authorization slot and return `busy` beside an active flow or another mutation.
-
-## Managed user Bash and Python operators
-
-`operator.execute({text})` accepts `!`/`!!` Bash or `$`/`$$` Python immediately and returns an exact execution ID. Doubled prefixes exclude output from main context. `operator.read({operationId,cursor?})` provides bounded output and streamed cursor deltas; snapshots advertise `controls.cancel` only while that exact operation still owns cancellable admission. `operator.cancel` uses an invocation-owned signal and stays nonterminal until the native executor actually settles; unrelated work is not cancelled. Admitted Python completion survives identity-preserving maintenance while successor/history fences remain intact. No permanently effectless `operator.background` operation is installed. The existing real `bash.background` still folds the current managed foreground tool; direct user operators do not claim that capability.
-
-## Owner-scoped activity and MCP resources
-
-Trusted factory bindings install activity and MCP operations independently only when the corresponding resource exists. `activity.snapshot/detail` return opaque exact-generation targets and supported per-row capabilities for owned jobs, tasks and cron schedules. `activity.cancel/pause/resume/delete` invoke existing resource control paths. `activity.acknowledge` requires a single-use snapshot reference and its captured failure revision; changed or unseen failures cannot be cleared. `mcp.snapshot/suspend/resume/reconnect` use the session's exact manager/configuration generation and existing native admission/cleanup. No raw manager handle or remote configuration is accepted. `cleanup:not_certified` never certifies remote-process cleanup or publication settlement.
-
-## Frozen-context side conversations
-
-`btw.open`, `btw.submit`, `btw.read`, `btw.cancel` and `btw.close` own a frozen native model/context scope and completed private conversation history without adding turns to the main transcript. Public questions, history, final replies and streamed deltas are credential/path-redacted before retention; safe deltas may buffer unfinished sensitive tokens instead of preserving provider chunk boundaries. Before each question admission, a fresh storage-only credential snapshot augments the original and prior-turn protected values, so supported credential rotations do not expose new or previously used keys. Snapshot failure rejects admission before retaining a public question or starting provider work. Opening snapshots storage without resolving a provider key or refreshing OAuth; reads perform neither credential lookups nor provider work. After the native executor's existing key resolution (including OAuth refresh or derived/non-stored keys), a trusted in-process binding adds the exact resolved key and any canonical structured-key token before any provider stream or final text can be retained publicly. This binding is never serialized or exposed as client authority; failed or cancelled binding cannot start a provider, and actual preflight settlement remains owned by the native turn. Retention is bounded to 256 chunks / 32,768 UTF-16 units with opaque cursor recovery. Exact cancellation and retirement retain admission until the actual provider iterator joins. Turns report `cleanup:"pending"|"settled"|"unknown_effect"`; uncertified cleanup reports `status:"unknown_effect"` and poisons same-identity retries across controller recreation. Identity-preserving compaction does not discard admitted completion or clear poison. Existing stateless `btw.ask` remains unchanged.
-
-## Bounded frozen working-tree diffs
-
-NUL-delimited status paths are validated from bounded raw bytes, including both rename endpoints. Invalid UTF-8 rows are withheld with empty bodies and never used as filesystem/Git arguments; valid replacement-character filenames and neighboring rows remain readable with independent frozen UUID refs. The exact case-insensitive `secrets.json` component is sensitive; `secrets.json.txt` is not.
-
-`diff.scopes({})` exposes only the working-tree scope; `diff.summary({scope:"working-tree"})` freezes staged, unstaged and untracked rows and returns opaque references for `diff.file({ref})`. Legacy Q06–Q08 use the same SDK-owned reader. Admission remains owned until the actual Git/read subprocess settles, including cancellation and service retirement. Limits are 100 files, 32,000 UTF-8 bytes per patch, 1 MiB response, 4 MiB command output, 16 MiB raw reads and a 10-second deadline. Stored credentials are redacted before truncation; sensitive files, escaping paths and symlink bodies are withheld, and external drivers/textconv are disabled. Generic secret detection remains best effort. No branch/range scope or submodule-content traversal is advertised; dirty-submodule-only markers may be omitted.
-## Scoped model and configuration preferences
-
-Through the session Router, `model.roles.get` observes configured/effective task roles, `model.role.set` sets or clears a session-owned role, and `model.select` / `model.profile.select` select native session or global defaults. `config.write` supports session, global and project scopes. Project writes report `applied:false, application:"next-session"`; publication is not an engine reload. Session overrides retire only while their exact ownership token remains intact, preserving newer foreign writes. An indeterminate atomic durable write reports redacted `durability:"unknown", application:"recovery-required"`, not a definite failure or successful application. Existing `model.set` and `config.patch` retain their contracts.
-## Session-local control lifetime
-
-Use fresh controls after native transition settlement; previously returned views and opaque references remain retired. SDK invalidation never vetoes native cwd moves or session-transition cleanup. Cached control views renew after context clear, authorized native cwd/transcript moves, or committed native logical-session cleanup, including cold forks. Before-move callbacks retire old views; fresh controls remain retryably unavailable until the native exclusive writer and all callbacks settle. Only actual native commit or restored-predecessor abort evidence authorizes a new relocation checkpoint, never the cwd counter alone. Observed unauthorized owner mismatch remains permanently rejected, even after restoration or later cleanup. Canonical native logical-session cleanup can establish a new binding after native settlement; generation changes alone cannot authorize identity changes. Native precommit reentry remains rejected before nested move/abort callbacks. Existing factory-resource ownership and native executor/unknown-effect cleanup admission barriers remain unchanged; view retirement and relocation grant no new capabilities.
-
-Side open/submit preserve typed native `unknown_effect` and `redaction_failed` errors and explicit safe availability failures. Arbitrary dependency messages, including known-error phrases or forged code fields, remain generic `internal` failures. Cancel/close and Q46/streaming contracts are unchanged.
-The full `diff.scopes`/`diff.summary`/`diff.file` family is prohibited through Telegram/Discord/Slack/MCP/ACP and machine-only through daemon CLI; Q47 metadata is intentionally grouped, not a claimed path leak. Native full-working-tree observations retain explicit truncation. Legacy Q06–Q08 remain generic-safe and use the same engine's tracked-unstaged selection before body reads, reject incomplete snapshots with `diff_too_large`, and contain credential-store failures behind fixed `git_failure` diagnostics.
-
-## Same-session prompt revisions and exact-entry forks
-
-`SessionLifecycleService.revise` uses actor-scoped request keys and Broker lifecycle authority, never direct endpoint control authority. An edit selects a persisted user `entryId` in the active branch and submits replacement `body` and optional validated canonical `images` through the native prompt engine; image-only edits are supported. Sibling history and session identity remain intact. `action:"select"` accepts only `sessionId` and an answered user `entryId`, navigating to that retained revision's remembered continuation without provider work. Selection returns `selected:true, status:"selected", leafEntryId`; completed edits return the accepted replacement/assistant entry IDs. Concurrent identity/history advancement, busy work and cancellation are explicitly fenced. `session.fork` remains a separate new-session operation: omitted `sourceEntryId` copies the current branch, null forks the root, and an exact string copies inclusive ancestry through that entry.
-
-
-
-## Exact local session views
-
-Trusted local hosts can persist `captureSessionView(session)`, exported by the SDK, as `{ sessionId, leafEntryId }`. `leafEntryId` is an exact transcript entry or `null` for the empty root. Transcript flushing does not persist this runtime cursor; cold opening otherwise selects the latest appended entry.
-
-After independently authorizing and opening the existing transcript, call `await restoreSessionView(session, savedView)` before publishing its history. The descriptor grants no file-opening or remote-control authority. Restore preserves the transcript and session identity, bypasses navigation hooks and summarization, and never issues a provider request or selects an inferred replacement branch. Missing entries or mismatched identities fail with `SdkRevisionError("resource_gone")`; unsettled work fails with `"busy"`. Invalid descriptors fail with `"invalid_input"`. Asynchronous context restoration is identity-fenced; failures roll back only operation-owned unchanged state and report `rollbackFailed` when rollback itself fails. Persist updated views at settled mutation boundaries, not during streaming.
-
 ## External attachment policy
 
 External and managed integrations attach through SDK-core surfaces only:
@@ -77,52 +26,6 @@ For terminal-side session operation, use the broker-bound [SDK session CLI](./sd
 `control|query|global` hatch. The CLI resolves the exact attachment through SDK
 core and emits credential-free JSON on success. Add `--json` explicitly for
 machine failures; default ordinary failures are text on stderr, not JSON stdout.
-
-### ACP temporary sessions
-
-ACP clients can request an in-memory conversation with `session/new` metadata
-`{"_meta":{"gjc":{"ephemeral":true}}}` alongside the usual `cwd` and `mcpServers`.
-First require `initialize` response `_meta.gjc.ephemeralSessions === true`; older
-ACP servers can ignore unknown metadata, so clients must not send a temporary
-request to a server that does not explicitly advertise this extension.
-
-The adapter additionally checks broker support on the same connection before
-creation. Unsupported brokers or unverified custom host commands fail with
-`ephemeral_unsupported`; there is no fallback to a saved session. Omitted or
-false metadata retains ordinary creation, and non-boolean values are rejected.
-
-Temporary sessions keep their transcript in memory, are excluded from session
-list results, and cannot be publicly loaded or resumed, even while attached.
-This includes `session.list` with `resolveSessionId` and `sdk serve --session <id>`;
-no request field can opt into discovering or attaching a temporary session.
-The creating client can continue prompting and close the session normally.
-This is a transcript persistence guarantee, not a guarantee of zero disk
-activity: lifecycle/index metadata, tool-created files, and provider-side logs
-are outside it.
-
-**Recovery and error handling.** Initial attachment works for temporary sessions.
-Internal transport recovery is allowed: after a transient network or connection drop,
-the ACP agent that created the temporary session may reattach using its in-process
-Router and attachment state, with no session.list lookup and no wire-visible flag.
-If reattachment is impossible (host gone, or agent has no in-process state),
-recovery fails with a typed `ephemeral_session_unrecoverable` error. This error is
-delivered to any waiting prompt and to idle sessions when they receive a new prompt.
-An earlier transport teardown must not replace this error with `connection_closed`.
-Public APIs (session.list, load, resume, serve --session) must never expose
-a temporary session, even during recovery.
-
-### External permission approvals
-
-Machine SDK integrations with native SDK-only or broker-backed session hosts can explicitly enable a session-owned approval channel with
-`permission.channel.set`, poll `permission.requests.list`, and submit an offered
-option through `permission.respond`, including a rejection comment. The channel
-reuses the existing permission gate and exposes tool input/path evidence without
-requiring a persistent reverse permission provider. Local controllers can use the
-daemon CLI raw control/query hatch. See the [approval contract and CLI
-examples](./sdk-session-cli.md#external-tool-permission-approvals) for bounds,
-policy precedence, lifecycle cancellation and security requirements. This does
-not change which tools require approval or expose these operations to model-facing
-adapters.
 
 ### Public CLI discovery and recovery
 
@@ -162,15 +65,7 @@ and `--force` permits hard-kill escalation. Session retirement requires actual
 proof and confirmed intent, not merely an uncertain result. See the
 [full help, error and evidence contract](./sdk-session-cli.md#command-local-help).
 
-## Migration from removed external transports
-
-The retired `--mode rpc`, `rpc-ui` and `bridge` transports have no replacement
-wire client. The existing `gjc sdk serve` relay remains discoverable CLI tooling,
-not an external SDK attachment API. Process-isolated controllers use Coordinator
-MCP, `gjc sdk session`, or a configured managed adapter. In-process applications
-use the [embedding SDK](./sdk-embedding.md).
-
-## External-agent SDK skills
+### External-agent SDK skills
 
 The generated `sdk-skills/` bundle provides host-neutral guidance for scripts
 that invoke the broker-bound session CLI. It is intentionally separate from
@@ -190,7 +85,7 @@ The bundle owns exactly six files:
 Regenerate with `bun run generate-sdk-skills`; CI checks byte-for-byte content
 and rejects unexpected files with `bun run check:sdk-skills`.
 
-### Bundle format version
+#### Bundle format version
 
 `manifest.json` is the versioned root of the on-disk bundle contract. It
 identifies `formatVersion` (currently `1`) and the exact relative file closure
@@ -200,7 +95,7 @@ skill prompts are authored as static Markdown sources under
 `scripts/gjc-sdk-skills/prompts/`; the generator copies them verbatim and
 `check:sdk-skills` proves the committed bundle matches the generated artifacts.
 
-### Trust boundary
+#### Trust boundary
 
 The templates invoke only the broker-bound CLI. `SessionRouter` keeps endpoint
 resolution, credentials, SDK clients, replay, reconnect, and rotation inside SDK
@@ -227,7 +122,7 @@ The Broker is the sole lifecycle executor and durable terminal authority. `Sessi
 - **Zero wire-protocol change.** New transports do not require changes to `crates/gjc-sdk` or the JSON protocol.
 - **tmux-agnostic.** The endpoint behaves identically with or without tmux.
 
-## Internal endpoint publication
+### Internal endpoint publication
 
 A running session publishes an implementation-private credential record for Broker resolution. `SessionRouter` is the sole consumer of the resolved URL/token pair and the sole owner of per-session SDK clients, replay, reconnect, rotation, prepared activation, and opaque attachment capabilities.
 
@@ -253,6 +148,37 @@ For a legacy lock that blocks startup, recover it only after confirming that eve
 4. Start one GJC process using the agent directory and verify broker startup before restarting other clients or supervisors.
 
 This procedure is a one-time operator migration for old host-unqualified records, not a way to take over a lock from a running broker. If all brokers cannot be stopped or the record already contains a host identity, preserve the lock and investigate the owning host instead.
+
+### Read-only broker observation
+
+`observeExistingBroker({ agentDir, expectedGeneration?, timeoutMs? })` reports what an
+already running broker publishes about itself and does nothing else. It owns discovery
+and authentication internally, so callers never receive credentials, socket coordinates
+or private discovery objects, and it is the only broker entry point that cannot start,
+ensure, retire, restart or recover a broker, spawn a host, replay a lifecycle operation
+or write error evidence. It never enters `SessionRouter`, `SessionLifecycleService`,
+`ensureBroker`, `Broker.start`, retirement, recovery, lifecycle lookup, model resolution
+or session enumeration.
+
+The returned value is a detached frozen snapshot, not the broker's mutable discovery
+object: `schema: "gjc.broker-observation"`, `version: 1`, `ok`, `observedAt`, and either
+a `broker` record (`generation`, `build.packageVersion`, `build.buildId | null`,
+`diagnosticProtocol: 1`) or an `unavailable` record whose `message` is a fixed literal
+keyed by `reason`. `generation` is the broker's publication-incarnation id fixed at its
+startup — not `endpointGeneration`, not the package version — and the initial
+publication, the authenticated response and the final publication must all agree on it
+and on the internal owner/process/root identity. An `expectedGeneration` mismatch, or a
+replacement publication observed during the request, fails closed without reconnecting
+or ensuring.
+
+`timeoutMs` (1..10000, default 2000) is a single absolute budget for the whole
+observation; expiry outranks a later refusal. A broker that publishes no generation or
+diagnostic protocol is `unsupported` rather than a synthesized compatibility success.
+The CLI projection of this facade is `gjc sdk diagnostics broker` — see
+[SDK session CLI](sdk-session-cli.md). Observation qualifies on darwin arm64 with Bun
+1.4.0 on a local ownership-enforcing APFS volume and activates only the fixed package or
+cached native artifact; a missing or mismatched artifact is `unsupported`, never
+extracted or repaired. This is observation, not signed supply-chain attestation.
 
 ## Internal protocol
 
@@ -333,7 +259,7 @@ not evidence that a running tool produced no output.
 
 The frames above are the internal transport contract implemented by SDK-core attachments. Managed adapters may receive optional server → client frames they can render or ignore: `identity_header` (one-time per-session repo/branch/machine header; Telegram topic-capable sessions additionally carry `telegramTopicsEnabled`), `context_update` (last message, task, goal, token usage, model, diff), `turn_stream` (live/finalized turn output), `image_attachment` (agent-produced images), `file_attachment` (agent-produced files), `tool_activity` and `reasoning_summary` (tool progress and finalized reasoning summaries, delivered only to clients that advertise `tool_activity_v2`), `activity` (busy/idle, drives the typing indicator), `inbound_ack` (delivery state of an injected user message), `session_closed` (endpoint teardown; threaded adapters may delete/archive the remote conversation), `config_update` (current verbosity/redact), `hello` (server capability/version), `awaiting_input` (a foreground `bash` command printed a browser sign-in or device-code prompt and went quiet; carries only `toolCallId`, `toolName`, and `kind` — `browser_auth` or `device_code` — never the URL, code, command, or output; delivered live only to clients that advertise the `awaiting_input_v1` capability and never retained for `event_replay`; a notice detected while notification policy is provisional is held and delivered on activation if the command is still running), and `pong`.
 
-### Internal inbound frames
+### Client → server
 
 SDK core creates inbound frames only after Router attachment checks. External
 integrations must not construct or persist them. Managed adapters use their
@@ -349,128 +275,13 @@ to Q30, or as `input.checkpointToken` to Q01 (`transcript.list`), where it canno
 combined with a `cursor`. Q30 itself accepts no cursor; issue a fresh checkpoint on
 reconnect. A host that cannot capture both atomically returns `unavailable`.
 
-## Model catalog query (Q10)
+### Session-local control lifetime
 
-The SDK exposes the model catalog through the paged Q10 registry query. `Q10`,
-`models.list/current`, `models.list`, and `models.current` are exact aliases:
-each returns the same paged registry array, not a current-model singleton or a
-filtered list. Continue using the returned cursor until `page.complete` is
-true.
+Use fresh controls after native transition settlement; previously returned views and opaque references remain retired. SDK invalidation never vetoes native cwd moves or session-transition cleanup. Cached control views renew after context clear, authorized native cwd/transcript moves, or committed native logical-session cleanup, including cold forks. Before-move callbacks retire old views; fresh controls remain retryably unavailable until the native exclusive writer and all callbacks settle. Only actual native commit or restored-predecessor abort evidence authorizes a new relocation checkpoint, never the cwd counter alone. Observed unauthorized owner mismatch remains permanently rejected, even after restoration or later cleanup. Canonical native logical-session cleanup can establish a new binding after native settlement; generation changes alone cannot authorize identity changes. Native precommit reentry remains rejected before nested move/abort callbacks. Existing factory-resource ownership and native executor/unknown-effect cleanup admission barriers remain unchanged; view retirement and relocation grant no new capabilities.
 
-Each row preserves the five legacy fields (`provider`, `id`, `name`,
-`contextWindow`, and `maxTokens`) and additively includes `reasoning`,
-`thinking`, and `current`. `currentThinkingLevel` appears only on the current
-row when the live session has a thinking level. The exported DTO types are
-`Q10Model`, `Q10ThinkingCapabilities`, `Q10ThinkingEffort`,
-`Q10SettableThinkingLevel`, `Q10CurrentThinkingLevel`, and
-`Q10ThinkingMode`, all from `@gajae-code/coding-agent/sdk`; there is no public
-`/sdk/models` subpath.
+## Turns
 
-```json
-{
-  "provider": "runtime-provider",
-  "id": "reasoning-model",
-  "name": "Reasoning Model",
-  "contextWindow": 128000,
-  "maxTokens": 8192,
-  "reasoning": true,
-  "thinking": {
-    "validLevels": ["off", "minimal", "low", "medium", "high"],
-    "minLevel": "minimal",
-    "maxLevel": "high",
-    "mode": "effort",
-    "defaultLevel": "low"
-  },
-  "current": true,
-  "currentThinkingLevel": "high"
-}
-```
-
-`thinking.validLevels` is always present and starts with `"off"`; it is the
-canonical menu for `model.set` and never contains `"inherit"`. For a
-non-reasoning model it is exactly `["off"]`. Successful reasoning rows always
-include `minLevel`, `maxLevel`, and `mode`; only `defaultLevel` and raw `levels`
-are optional. Raw `levels` deliberately keeps its descriptor order and
-duplicates, while `validLevels` is the canonical, deduplicated menu clients
-should render. `"inherit"` is a current-state readback value only and is rejected
-as a `model.set` input.
-
-Malformed reasoning descriptors are not client-recoverable catalog data. The
-query returns the SDK's safe `internal` error rather than exposing a partially
-formed row or descriptor details.
-### Model profiles as synthetic models (`gajae-code/<profile>`)
-
-The Q10 catalog also exposes model profiles as logical synthetic models under
-the reserved provider namespace `gajae-code`, e.g. `gajae-code/codex-eco`.
-These rows let clients (such as ACP model pickers) offer presets like ordinary
-models without provider-specific metadata:
-
-```json
-{
-  "provider": "gajae-code",
-  "id": "codex-eco",
-  "name": "codex-eco",
-  "contextWindow": 222222,
-  "maxTokens": 8888,
-  "reasoning": false,
-  "thinking": { "validLevels": ["off"] },
-  "current": false
-}
-```
-
-- `gajae-code/<profile>` is a **logical namespace, not a callable provider**. No
-  API transport, credentials, or streaming route is registered for it; send the
-  value back through the generic `model.set` control (or the ACP `Model`
-  select) to activate the profile.
-- Synthetic rows are **availability-filtered**: only profiles whose required and
-  alternative providers have usable stored credentials, and whose default chain
-  resolves, are listed. The active profile's row stays listed as the current readback
-  even when its providers are unavailable or its definition is gone. The profile
-  id suffix is parsed losslessly after the first namespace slash, so profile ids
-  containing additional slashes or punctuation round-trip exactly.
-- `contextWindow`/`maxTokens` mirror the profile's resolvable default model when
-  available and otherwise fall back to the shared unknown-model constants
-  (222222 / 8888); the profile's real default model remains authoritative.
-- Synthetic rows are non-reasoning with `validLevels: ["off"]`: a `model.set`
-  on a synthetic id with any thinking level other than `off` is rejected with
-  `invalid_input`, and only an absent or `off` level is forwarded as a session
-  override.
-- **Current-state semantics:** while a profile is active for the session, exactly
-  the synthetic row carries `current: true` with `currentThinkingLevel:
-  "inherit"`, and the underlying concrete row is not marked current. A persisted
-  `modelProfile.default` alone (without an in-session active marker) never
-  creates a synthetic current row. Selecting a concrete `provider/model` clears
-  the active marker and restores concrete current semantics.
-- **Selecting a synthetic profile is session-scoped.** `model.set` with
-  `gajae-code/<profile>` activates the full profile in the live session without
-  writing `modelProfile.default`, `modelRoles`, or
-  `task.agentModelOverrides`. Persisting a profile remains an explicit TUI
-  choice (`/model` → default), mirroring `gjc --mpreset <profile> --default`.
-  Unknown or ambiguous synthetic ids fail with `invalid_input`; missing profile
-  credentials fail with the existing authentication-required error.
-- `gajae-code` is **reserved**: a user-defined `models.yml` provider of the same
-  name disables the synthetic facade (rows are omitted and synthetic selection
-  is rejected) rather than being silently shadowed. Q27 (`models.profiles.list`)
-  remains the full profile catalog with explicit `available` status; Q10 is the
-  availability-aware facade for client selection.
-`config.patch` rejects `modelProfile.default` and the internal
-`modelProfile.ownership` record before writing any part of the patch. Use the
-profile-selection controls instead: the default projection and its versioned
-owner must be committed together, not patched independently. It rejects the whole
-patch in the same way for `session.ownership*` settings and for the notification
-binding fields `notifications.telegram.chatId`,
-`notifications.discord.{applicationId,guildId,parentChannelId}` and
-`notifications.slack.{workspaceId,channelId,authorizedUserId}`; change those through
-`gjc config set` or the provider setup commands.
-
-`config.patch` mutations are serialized through the same session admission
-boundary as profile activation and default-model selection, so a patch racing
-a synthetic `gajae-code/*` selection (or another patch) is applied in a
-deterministic order and is never lost or clobbered by an activation rollback.
-The cost is the same as `model.set`: an external `config.patch` queues behind
-any in-flight prompt admission rather than applying mid-turn.
-
-## Prompt acceptance, termination, and reconciliation (Q26)
+### Prompt acceptance, termination, and reconciliation (Q26)
 
 `runtime.capabilities.promptTerminalOutcomeVersion` is `1` when this contract is available. Its normalized TypeScript terminal outcome is:
 
@@ -578,7 +389,30 @@ activity, or an earlier pending claim.
 
 Reconciliation state survives client disconnect/reconnect. With the session-private durable store (`.sdk-reconciliation/`), accepted and terminal prompt records also survive **GJC session-process restart** for the same session identity within capacity, subject to crash-consistent fsync. An ordinary non-terminal prompt record at restart finalizes its pending outcome and receipt state. A prompt with the explicit `deadlineRecoveryPending` marker is the exception: it remains `accepted` or `in_flight`, and its staged pending outcome is not exposed by Q26 while the SDK retains a durable recovery owner. A process restart does not recreate a missing exact-run/tool observation, so the pending outcome stays private until a real terminal event or new settlement evidence arrives. If ownership or settlement remains uncertain, the record stays nonterminal and recoverable instead of being converted into a synthetic deadline failure. A stopped prompt without receipt evidence becomes `terminal_ok + missing`; failed prompt or skill settlement without body evidence becomes `unknown`. Eviction or absence still returns honest `unknown`; that means the prior outcome is unknowable, not that execution did not occur. Active records are capped at 128 per kind and are never aged into terminal. Terminal records are capped at 256 per kind and evicted oldest-terminal first, with no age-based eviction. Reconciliation stores no prompt, transcript, credential, or provider-response body.
 
-### Request-owned queue cancellation and execution deadlines
+### Skill invoke reconciliation
+
+`skill.invoke` accepts optional `clientRef` and returns an early accepted receipt
+`{ accepted: true, commandId, turnId, clientRef?, name, path, lineCount?, args? }` after
+durable/preflight accept (SDK control path), not after skill completion. Query prior
+status with `Q26` / `turn.result` and `kind: "skill"`. `skill.invoke_status`
+remains a legacy skill-only alias that injects the same `kind`. Kind-scoped indexes
+mean prompt and skill `clientRef` values never collide. Skill records use the same
+capacity/retention limits, but an active skill record at restart settles with
+`error.code = process_restart`.
+
+### Correlated steer acknowledgement (Q31)
+
+`turn.steer` accepts an optional `clientRef` (trimmed, non-empty, at most 128 characters). When present, GJC hashes the exact validated steer text with SHA-256 and durably reserves `dispatching` before queueing. The result contains `sessionId`, `clientRef`, `status: accepted | rejected | uncertain`, known `acceptedAt` or `terminalAt`, and bounded error metadata; it never echoes text.
+
+Replay the same `clientRef` with the same text to recover the retained result without dispatching again. Reuse with different text returns `client_ref_conflict`. A live `dispatching` record and a restart during dispatch both project `uncertain`; GJC never automatically redispatches an ordered control whose first effect is unknowable. Query the same session with:
+
+```json
+{ "type": "query_request", "query": "turn.steer_status", "input": { "clientRef": "steer-018f" } }
+```
+
+Q31 returns `accepted`, `rejected`, `uncertain`, or `unknown` and never dispatches work. Settled steer records share the 256-record oldest-terminal-first capacity bound with no age-based eviction; live dispatching records are not terminal-evicted. Existing uncorrelated `turn.steer` calls retain their legacy non-idempotent behavior. Version-1 reconciliation remains additive, and only digest plus bounded metadata is stored—never steer text.
+
+### Request-owned queue cancellation
 
 SDK-only ordinary abort cancels a snapshot of its authenticated requester's
 already-admitted preflights, including a prompt accepted durably but not yet
@@ -611,6 +445,87 @@ does not replay a response or produce `idempotency_conflict`. A retained duplica
 `clientRef` fails before execution with `client_ref_conflict`, but callers must not
 reuse a `clientRef` as a retry mechanism: after eviction the same value can identify
 a new prompt while the old outcome remains unknown.
+
+### Cancellation outcomes
+
+`turn.abort` returns a typed disposition: `{ aborted: true }` when the caller's own
+run, preflight, or queued submission was cancelled;
+`{ aborted: false, turn: "no_active_turn" }` when the caller does not own the active
+run and had nothing of its own to cancel; and
+`{ aborted: false, reason: "queue_terminal_unconfirmed" }` when a queued submission's
+terminal could not be confirmed. A caller must not treat an `aborted: false` result
+as cancellation of another prompt.
+
+`turn.abort` with `mode: "terminal"` records its outcome durably. It accepts only
+`mode`, `scope` and `operator`, and requires an envelope `idempotencyKey` of 1–128
+UTF-8 bytes; other fields or values return `invalid_input`. `scope: "turn"` (the
+default) stops the current turn and leaves its owned background work running, so that
+work's completion can resume the session. `scope: "owned"` also stops the owned work
+it can prove belongs to the turn. `operator: true` lets a local operator stop another
+connection's turn; it must arrive through the Broker and needs `confirm: true`. The
+result's `turn` is `stopped`, `no_active_turn`, `no_effect`, `no_store` or `uncertain`,
+and only `stopped` proves that the turn ended.
+
+`turn.abort_and_prompt` carries the same authority. When the requester does not own
+the active run (another connection's prompt, or a turn the host started itself, such
+as an interactive terminal turn), nothing is aborted: the replacement text is queued
+as a steer bound to that exact running turn. Successful queue admission returns
+`{ accepted: true, commandId, turnId, aborted: false, queuedAs: "steer" }`. When the
+request carries an `idempotencyKey`, that steer is recorded durably under the key: a
+retry with the same key returns the recorded steer, with the same `commandId` and
+`turnId`, without queueing the text again or starting a replacement run, even after
+the targeted run has ended. The replacement also leaves other connections' pending
+prompt preflights in place. An owner's replacement result is unchanged.
+
+The fallback cannot target a successor run: if the captured run ends before queue
+admission, the request is rejected without delivery; an unconsumed fallback is
+removed when its target run ends rather than promoted to a follow-up. A keyed
+rejection is durable, so retrying the same key cannot send it to a later run.
+An acceptance acknowledges queue admission, not that the running model consumed
+the text. If queueing succeeded but recording acceptance failed, the result has
+`accepted: false` and `status: "uncertain"`; reconcile using the **same**
+`idempotencyKey`, never a new key that could duplicate the delivery. Reusing a key
+with different text returns `client_ref_conflict`. The `abort-and-prompt:` prefix
+is reserved for internally derived steer references; explicit `turn.steer`
+requests cannot use it as their `clientRef`.
+
+A same-key replay is fenced to no run. If retention evicted the recorded steer
+between the replay lookup and its durable reservation, the fresh reservation is
+rejected at queue admission instead of reaching whichever run is current.
+
+Coordinator force-send and force-delegate record a steer disposition, remove the
+synthetic replacement turn, and retire the prompt reservation in one transaction.
+No crash can leave a recorded steer next to a phantom active turn; an exact-key
+replay re-runs the same idempotent transition and never dispatches again.
+
+### Execution deadlines and inactivity limits
+
+`sdk.promptDeadlineMs` defaults to `3_600_000`. It accepts only safe integers in
+`[60_000, 86_400_000]`; there is no disable value. The SDK snapshots the setting
+when the prompt is durably accepted as the initial inactivity lease. Fresh
+**attributable** progress for the exact accepted `commandId`/`turnId` — `tool_execution_start` /
+`tool_execution_update` / `tool_execution_end` observed at the prompt/agent runtime boundary — renews the deadline to
+`lastProgressAt + sdk.promptDeadlineMs`, bounded by the hard maximum `sdk.promptMaxRuntimeMs`
+(default `21_600_000`, same `60_000–86_400_000` range). Only tool-execution events for the
+accepted turn count — including a running tool's partial-result `tool_execution_update`, so a
+long-running tool that streams output (e.g. a multi-minute compile) keeps renewing the lease mid-run;
+heartbeats, streaming text/thinking deltas, retries, other turns/sessions, and
+unrelated session noise do not renew the lease, and out-of-order delivery never shortens it. The
+hard maximum is never unbounded: every renewal is capped at `acceptedAt + sdk.promptMaxRuntimeMs` so a
+wedged or continuously noisy prompt still reaches a deterministic terminal outcome. Terminalization then has a fixed `10_000` ms
+grace period, which is not configurable. A controlled terminal failure reaches ACP
+as JSON-RPC `-32603` with `data.code` of `prompt_failed` or
+`prompt_deadline_exceeded`.
+
+`sdk.flushWorktreeOnDeadline` (default `true`) autosaves uncommitted changes in the session's linked worktree as a WIP commit when a prompt deadline retires a prompt. For a primary checkout it requires an explicit `true` opt-in written in the user/global config or a runtime override, because the checkout is a directory the session does not own. A project `.gjc/settings.json` or `.gjc/config.yml` does not count. Without that user opt-in, the flush is skipped and the prompt still terminalizes.
+
+At expiry, the SDK fences the exact accepted prompt's run and waits for its
+dispatched tools to settle before publishing `prompt_deadline_exceeded`. A
+cancellation produced by that deadline fence does not replace the timeout
+failure with a successful `cancelled` result. If exact run or tool settlement
+cannot be proven, Q26 remains `accepted` or `in_flight`, the pending outcome
+stays private, and no terminal frame is published until recovery proves
+settlement.
 
 ### GJC-private SDK image staging
 
@@ -686,6 +601,8 @@ through the correlated `turn.result` contract. Reusing a retained
 acknowledgement or execution. Missing or consumed staged IDs return
 `image_upload_unavailable`; a closed session or connection still returns `resource_gone`.
 
+### ACP prompt images and passthrough turns
+
 ACP's public contract remains `session/prompt` with `ContentBlock.image`
 (`type: "image"`, base64 `data`, and `mimeType`), negotiated through
 `agentCapabilities.promptCapabilities.image`. See the pinned
@@ -709,229 +626,25 @@ and publishes them in order once the response names the turn. A replacement that
 queued as a steer starts no turn of its own. Correlated output of turns the client did
 not submit, and of prompts it cancelled, stays unpublished.
 
-### Cancellation outcomes and inactivity limits
+## Asks, workflow gates, and approvals
 
-`turn.abort` returns a typed disposition: `{ aborted: true }` when the caller's own
-run, preflight, or queued submission was cancelled;
-`{ aborted: false, turn: "no_active_turn" }` when the caller does not own the active
-run and had nothing of its own to cancel; and
-`{ aborted: false, reason: "queue_terminal_unconfirmed" }` when a queued submission's
-terminal could not be confirmed. A caller must not treat an `aborted: false` result
-as cancellation of another prompt.
+### Answer semantics
 
-`turn.abort` with `mode: "terminal"` records its outcome durably. It accepts only
-`mode`, `scope` and `operator`, and requires an envelope `idempotencyKey` of 1–128
-UTF-8 bytes; other fields or values return `invalid_input`. `scope: "turn"` (the
-default) stops the current turn and leaves its owned background work running, so that
-work's completion can resume the session. `scope: "owned"` also stops the owned work
-it can prove belongs to the turn. `operator: true` lets a local operator stop another
-connection's turn; it must arrive through the Broker and needs `confirm: true`. The
-result's `turn` is `stopped`, `no_active_turn`, `no_effect`, `no_store` or `uncertain`,
-and only `stopped` proves that the turn ended.
+A remote reply answers a pending ask in every session state:
 
-`turn.abort_and_prompt` carries the same authority. When the requester does not own
-the active run (another connection's prompt, or a turn the host started itself, such
-as an interactive terminal turn), nothing is aborted: the replacement text is queued
-as a steer bound to that exact running turn. Successful queue admission returns
-`{ accepted: true, commandId, turnId, aborted: false, queuedAs: "steer" }`. When the
-request carries an `idempotencyKey`, that steer is recorded durably under the key: a
-retry with the same key returns the recorded steer, with the same `commandId` and
-`turnId`, without queueing the text again or starting a replacement run, even after
-the targeted run has ended. The replacement also leaves other connections' pending
-prompt preflights in place. An owner's replacement result is unchanged.
+- **Interactive / TUI mode:** the ask tool races the local selector against the
+  remote reply (first valid answer wins). A client submits generic `reply` using
+  the active presentation `id`; a local answer emits `action_resolved`
+  (`resolvedBy: "local"`) and that presentation becomes non-repliable.
+- **SDK workflow gate:** generic `reply` still uses the active presentation
+  `id`, never `workflowGateId`. The resolved gate drives the session the same
+  way a local answer would.
 
-The fallback cannot target a successor run: if the captured run ends before queue
-admission, the request is rejected without delivery; an unconsumed fallback is
-removed when its target run ends rather than promoted to a follow-up. A keyed
-rejection is durable, so retrying the same key cannot send it to a later run.
-An acceptance acknowledges queue admission, not that the running model consumed
-the text. If queueing succeeded but recording acceptance failed, the result has
-`accepted: false` and `status: "uncertain"`; reconcile using the **same**
-`idempotencyKey`, never a new key that could duplicate the delivery. Reusing a key
-with different text returns `client_ref_conflict`. The `abort-and-prompt:` prefix
-is reserved for internally derived steer references; explicit `turn.steer`
-requests cannot use it as their `clientRef`.
+A session has at most one active answerable presentation. Interactive asks and durable workflow gates are serialized; further Q12 gates wait in a durable queue. A same-server reconnect replays the active `action_needed` with the same presentation ID. After a process restart, previously pending or accepted-but-unadvanced records are quarantined diagnostics and a reconstructed workflow remints fresh durable gate and presentation IDs. Terminal, stale, and reissued action IDs never regain authority.
 
-A same-key replay is fenced to no run. If retention evicted the recorded steer
-between the replay lookup and its durable reservation, the fresh reservation is
-rejected at queue admission instead of reaching whichever run is current.
+Generic and direct controls may race. Once the native generic claim is acquired, it wins; a direct control that atomically retires the exact unclaimed active presentation first wins instead. Losing direct controls fail without advancing the gate, and losing generic replies are stale/non-repliable. Clients must not retry by matching text, durable IDs, or presentation history; they must fail closed rather than guess when session or action identity is unsafe or ambiguous.
 
-Coordinator force-send and force-delegate record a steer disposition, remove the
-synthetic replacement turn, and retire the prompt reservation in one transaction.
-No crash can leave a recorded steer next to a phantom active turn; an exact-key
-replay re-runs the same idempotent transition and never dispatches again.
-
-`sdk.promptDeadlineMs` defaults to `3_600_000`. It accepts only safe integers in
-`[60_000, 86_400_000]`; there is no disable value. The SDK snapshots the setting
-when the prompt is durably accepted as the initial inactivity lease. Fresh
-**attributable** progress for the exact accepted `commandId`/`turnId` — `tool_execution_start` /
-`tool_execution_update` / `tool_execution_end` observed at the prompt/agent runtime boundary — renews the deadline to
-`lastProgressAt + sdk.promptDeadlineMs`, bounded by the hard maximum `sdk.promptMaxRuntimeMs`
-(default `21_600_000`, same `60_000–86_400_000` range). Only tool-execution events for the
-accepted turn count — including a running tool's partial-result `tool_execution_update`, so a
-long-running tool that streams output (e.g. a multi-minute compile) keeps renewing the lease mid-run;
-heartbeats, streaming text/thinking deltas, retries, other turns/sessions, and
-unrelated session noise do not renew the lease, and out-of-order delivery never shortens it. The
-hard maximum is never unbounded: every renewal is capped at `acceptedAt + sdk.promptMaxRuntimeMs` so a
-wedged or continuously noisy prompt still reaches a deterministic terminal outcome. Terminalization then has a fixed `10_000` ms
-grace period, which is not configurable. A controlled terminal failure reaches ACP
-as JSON-RPC `-32603` with `data.code` of `prompt_failed` or
-`prompt_deadline_exceeded`.
-
-`sdk.flushWorktreeOnDeadline` (default `true`) autosaves uncommitted changes in the session's linked worktree as a WIP commit when a prompt deadline retires a prompt. For a primary checkout it requires an explicit `true` opt-in written in the user/global config or a runtime override, because the checkout is a directory the session does not own. A project `.gjc/settings.json` or `.gjc/config.yml` does not count. Without that user opt-in, the flush is skipped and the prompt still terminalizes.
-
-At expiry, the SDK fences the exact accepted prompt's run and waits for its
-dispatched tools to settle before publishing `prompt_deadline_exceeded`. A
-cancellation produced by that deadline fence does not replace the timeout
-failure with a successful `cancelled` result. If exact run or tool settlement
-cannot be proven, Q26 remains `accepted` or `in_flight`, the pending outcome
-stays private, and no terminal frame is published until recovery proves
-settlement.
-
-## Read-only broker observation
-
-`observeExistingBroker({ agentDir, expectedGeneration?, timeoutMs? })` reports what an
-already running broker publishes about itself and does nothing else. It owns discovery
-and authentication internally, so callers never receive credentials, socket coordinates
-or private discovery objects, and it is the only broker entry point that cannot start,
-ensure, retire, restart or recover a broker, spawn a host, replay a lifecycle operation
-or write error evidence. It never enters `SessionRouter`, `SessionLifecycleService`,
-`ensureBroker`, `Broker.start`, retirement, recovery, lifecycle lookup, model resolution
-or session enumeration.
-
-The returned value is a detached frozen snapshot, not the broker's mutable discovery
-object: `schema: "gjc.broker-observation"`, `version: 1`, `ok`, `observedAt`, and either
-a `broker` record (`generation`, `build.packageVersion`, `build.buildId | null`,
-`diagnosticProtocol: 1`) or an `unavailable` record whose `message` is a fixed literal
-keyed by `reason`. `generation` is the broker's publication-incarnation id fixed at its
-startup — not `endpointGeneration`, not the package version — and the initial
-publication, the authenticated response and the final publication must all agree on it
-and on the internal owner/process/root identity. An `expectedGeneration` mismatch, or a
-replacement publication observed during the request, fails closed without reconnecting
-or ensuring.
-
-`timeoutMs` (1..10000, default 2000) is a single absolute budget for the whole
-observation; expiry outranks a later refusal. A broker that publishes no generation or
-diagnostic protocol is `unsupported` rather than a synthesized compatibility success.
-The CLI projection of this facade is `gjc sdk diagnostics broker` — see
-[SDK session CLI](sdk-session-cli.md). Observation qualifies on darwin arm64 with Bun
-1.4.0 on a local ownership-enforcing APFS volume and activates only the fixed package or
-cached native artifact; a missing or mismatched artifact is `unsupported`, never
-extracted or repaired. This is observation, not signed supply-chain attestation.
-
-## Skill invoke reconciliation
-
-`skill.invoke` accepts optional `clientRef` and returns an early accepted receipt
-`{ accepted: true, commandId, turnId, clientRef?, name, path, lineCount?, args? }` after
-durable/preflight accept (SDK control path), not after skill completion. Query prior
-status with `Q26` / `turn.result` and `kind: "skill"`. `skill.invoke_status`
-remains a legacy skill-only alias that injects the same `kind`. Kind-scoped indexes
-mean prompt and skill `clientRef` values never collide. Skill records use the same
-capacity/retention limits, but an active skill record at restart settles with
-`error.code = process_restart`.
-
-## Correlated steer acknowledgement (Q31)
-
-`turn.steer` accepts an optional `clientRef` (trimmed, non-empty, at most 128 characters). When present, GJC hashes the exact validated steer text with SHA-256 and durably reserves `dispatching` before queueing. The result contains `sessionId`, `clientRef`, `status: accepted | rejected | uncertain`, known `acceptedAt` or `terminalAt`, and bounded error metadata; it never echoes text.
-
-Replay the same `clientRef` with the same text to recover the retained result without dispatching again. Reuse with different text returns `client_ref_conflict`. A live `dispatching` record and a restart during dispatch both project `uncertain`; GJC never automatically redispatches an ordered control whose first effect is unknowable. Query the same session with:
-
-```json
-{ "type": "query_request", "query": "turn.steer_status", "input": { "clientRef": "steer-018f" } }
-```
-
-Q31 returns `accepted`, `rejected`, `uncertain`, or `unknown` and never dispatches work. Settled steer records share the 256-record oldest-terminal-first capacity bound with no age-based eviction; live dispatching records are not terminal-evicted. Existing uncorrelated `turn.steer` calls retain their legacy non-idempotent behavior. Version-1 reconciliation remains additive, and only digest plus bounded metadata is stored—never steer text.
-
-## Model profile discovery and validation (Q27)
-
-`Q27` / `models.profiles.list` pages the effective model-profile catalog owned by
-the attached session. Rows are sorted by exact ID:
-
-```json
-{ "id": "codex-medium", "displayName": "codex-medium", "source": "builtin", "providerGroup": "CODEX", "providerGroupRank": 0 }
-```
-
-`source` is `builtin` or `configured`; `configured` covers both `models.yml` and
-signed-registry profiles. `providerGroup` names the display group, and the optional
-`providerGroupRank` gives its position among ranked groups. The attached host also adds a boolean `available`:
-`false` means activation preflight already knows it would refuse the profile, for any
-reason: missing credentials, an unknown model, or an invalid proxy setting (a non-default
-role only has to exist in the catalog; bare role selectors need credentials). The field
-carries no reason, so `false` is not necessarily an authentication problem. `true`
-means it would be accepted. When the host could not read a
-credential state, `available` is omitted: absence is unknown and must not be treated
-as missing credentials. Profiles from `<agentDir>/models.yml`
-override built-ins with the same exact ID, including their display label. Profile
-IDs are not trimmed, case-folded, sanitized, or restricted to safe-token names;
-discover the exact ID and send it unchanged. The retired aliases `codex-standard`
-(now `codex-medium`) and `codex-sol61` (now `codex-pro`) are fallback-only and never
-shadow a configured profile with that exact ID.
-
-Q27 uses retained-revision, connection-bound pagination. Continue an issued cursor
-to finish its stable snapshot; a fresh cursorless query observes the current
-registry. The query accepts no root, path, or selector input. An invalid or
-unreadable `models.yml` removes the profiles it defines; built-in and
-signed-registry profiles stay listed. The query returns
-`model_profile_registry_error` only when a registry error leaves no profile at all.
-
-Broker `session.create`, `session.fork`, and `session.resume` validate `modelPreset`
-before spawning against the same `<broker.settings.agentDir>/models.yml` authority
-that the child receives through `GJC_AGENT_DIR` / `GJC_CODING_AGENT_DIR`. Unknown
-IDs return `unknown_model_profile`, or `model_profile_registry_error` while
-`models.yml` or the signed preset registry is invalid; a listed ID is still accepted
-in that state. Both typed errors include bounded `details`
-with `requestedProfile` where applicable, whole exact `availableProfiles` entries
-that fit the detail budget, and `discoveryQuery: "models.profiles.list"`. The
-discovery pointer is authoritative when the bounded error cannot include every ID.
-
-The same lifecycle operations accept an optional `modelId`: an explicit
-`provider/model` pin with `gjc --model` grammar (#4707). Coordinators resolve it
-against the full model registry (the CLI `--model` surface, not the
-authenticated-only subset) before sending the create request, so unknown ids are
-rejected before any session exists. The broker guards only its shape; the child
-applies it exactly like a CLI `--model` selection, which also means an explicit
-`modelId` wins over `modelPreset` when both are supplied — the same precedence as
-`gjc --mpreset <profile> --model <model>`. The full effective order is:
-
-```
-modelId pin  >  modelPreset  >  configured modelProfile.default  >  role/resume/default
-```
-
-The pin is a guarantee, not a preference. The coordinator validates against its
-own registry and the child owns the registry that actually serves requests, so
-the two can drift (a model removed, a provider disabled, an extension that
-failed to register). On drift the child fails session construction before
-readiness and before any profile application, disposes the partial session, and
-reports an error naming the pinned selector — it never publishes success on a
-substituted model. Coordinator validation refreshes the registry per request
-(offline, from the on-disk discovery cache) so ids added or removed after an
-earlier pin are judged against current contents.
-
-### Active provider query (Q29)
-
-`Q29` / `providers.list/active` pages the providers currently eligible for model
-selection through the same authenticated, retained-snapshot envelope as Q10. Each
-row is the non-secret DTO `{ provider, connectionKind }`, where `connectionKind`
-is `credential` or `credentialless`.
-
-Provider IDs are returned exactly as they appear in Q10 `model.provider`: existing
-mixed-case, spaced, punctuated, and long custom IDs are preserved without aliases
-or normalization. Rows are deduplicated and ordered by UTF-8 provider bytes.
-Join Q29 to Q10 by exact provider ID; Q10 remains the full configured catalog.
-
-A credentialed discovery-only provider appears only after fresh discovery proves
-the exact model is usable. Static configured models can appear without a network
-probe. The query never invokes a model, refreshes credentials, probes a remote
-account, or exposes credentials, account metadata, paths, or provider responses.
-
-Resolver failures are atomic and return
-`{ "code": "internal", "message": "Unable to resolve active providers." }`.
-They omit a page and restart metadata. An expired continuation follows the shared
-cursor contract and returns `error.code: "cursor_expired"` with
-`error.restartQuery: true`. Malformed cursor strings return `invalid_cursor`;
-cross-query or selector mismatches return `invalid_input`.
-
-## Ordinary interactive asks (Q34 / C06)
+### Ordinary interactive asks (Q34 / C06)
 
 `ask.requests.list` (`Q34`, first released in 0.20.0; 0.19.3 does not expose it) lists pending ordinary **attended
 TUI** asks. `ask.answer` (`C06`) answers exactly one listed interaction. Use the
@@ -1036,7 +749,267 @@ and cannot both commit. Observation and attachment do not replace terminal or
 notification answer sources, and disconnecting an observing app does not
 cancel the terminal's question.
 
-## Project progress snapshot (Q32)
+### Durable workflow controls and Q12
+
+`workflow.gate_answer` and `workflow.plan_approve` operate on the durable Q12
+`gate_id`, not `action_needed.id`. Managed adapters bind `expectedSessionId`
+from their current Router-issued attachment. Process-isolated operators use the
+raw-control flow documented in the [SDK session CLI guide](./sdk-session-cli.md); they do not construct protocol frames.
+
+`expectedSessionId` omission remains accepted and audited for the entire SDK v3 line so deployed v3 control clients continue to work; new clients must send it now. It cannot become mandatory, or be removed from the controls, before SDK v4 and at least one full published deprecation release/window with deployed-client notice. A supplied session mismatch is rejected before the gate resolver runs. Neither control accepts a presentation ID, remaps an old ID to a reminted gate, or uses heuristic matching.
+
+Q12 (`workflow.gates.list`) exposes durable query records and additive SDK v3 diagnostics. A pending record preserves its workflow fields including `gate_id` and adds `id: "pending:<gate_id>"`, `tag: "pending"`, and `answer_recorded: false`. An accepted-answer diagnostic uses `id: "diagnostic:<gate_id>"`, `tag: "accepted"`, `answer_recorded: true`, and `resolved_at`, plus one `post_accept_disposition` value (`accepted`, `terminalized`, `advanced`, `continuation_lost`, or `unknown`) so an operator can distinguish a gate still waiting for continuation from one whose answer was durably advanced. A restart quarantine diagnostic uses `id: "diagnostic:<gate_id>"`, `tag: "quarantined"`, `answer_recorded`, and optional `lifecycle` containing `state: "quarantined"`, its restart reason, `quarantinedAt`, and an optional `supersededByGateId` after a remint. When available, every record also carries the originating `runtime_turn_id`; raw answers and derived answer values are never exposed. Diagnostics are query-only: they cannot be routed, answered, or promoted. Treat Q12 as the durable status surface, not as generic-reply authority.
+
+### Coordinator MCP question pull loop
+
+The Coordinator MCP bridge is a separate, public-safe pull surface for external coordinators. `gjc_coordinator_list_questions` requires `session_id` and reconciles pending `workflow.gates.list` rows on every call, returning bounded public `questions`, `diagnostics`, and `reconciliation`. It accepts `status: "pending"`; `status: "open"` remains a compatibility alias. Multiple pending rows can be returned. A pending row carries its safe question shape, public option ids, and `answer_binding`, never raw/private gate payloads or values.
+
+`gjc_coordinator_submit_question_answer` requires `session_id`, `turn_id`, `question_id`, `answer_binding`, `answer`, `idempotency_key`, and `allow_mutation: true`. It re-lists/revalidates after restart and resolves through `workflow.gate_answer`, not generic `ask.answer`. An incomplete reconciliation returns `terminal_uncertain`; stale, terminal, missing, or ownership-mismatched rows cannot be answered. Re-list after restart rather than retaining old identifiers. An identical retry with the same idempotency key replays the accepted result; conflicting reuse returns `idempotency_conflict`.
+
+This contract does not change #2549/#2551 or unattended plain-CLI behavior.
+
+### External permission approvals
+
+Machine SDK integrations with native SDK-only or broker-backed session hosts can explicitly enable a session-owned approval channel with
+`permission.channel.set`, poll `permission.requests.list`, and submit an offered
+option through `permission.respond`, including a rejection comment. The channel
+reuses the existing permission gate and exposes tool input/path evidence without
+requiring a persistent reverse permission provider. Local controllers can use the
+daemon CLI raw control/query hatch. See the [approval contract and CLI
+examples](./sdk-session-cli.md#external-tool-permission-approvals) for bounds,
+policy precedence, lifecycle cancellation and security requirements. This does
+not change which tools require approval or expose these operations to model-facing
+adapters.
+
+## Models and preferences
+
+### Model catalog query (Q10)
+
+The SDK exposes the model catalog through the paged Q10 registry query. `Q10`,
+`models.list/current`, `models.list`, and `models.current` are exact aliases:
+each returns the same paged registry array, not a current-model singleton or a
+filtered list. Continue using the returned cursor until `page.complete` is
+true.
+
+Each row preserves the five legacy fields (`provider`, `id`, `name`,
+`contextWindow`, and `maxTokens`) and additively includes `reasoning`,
+`thinking`, and `current`. `currentThinkingLevel` appears only on the current
+row when the live session has a thinking level. The exported DTO types are
+`Q10Model`, `Q10ThinkingCapabilities`, `Q10ThinkingEffort`,
+`Q10SettableThinkingLevel`, `Q10CurrentThinkingLevel`, and
+`Q10ThinkingMode`, all from `@gajae-code/coding-agent/sdk`; there is no public
+`/sdk/models` subpath.
+
+```json
+{
+  "provider": "runtime-provider",
+  "id": "reasoning-model",
+  "name": "Reasoning Model",
+  "contextWindow": 128000,
+  "maxTokens": 8192,
+  "reasoning": true,
+  "thinking": {
+    "validLevels": ["off", "minimal", "low", "medium", "high"],
+    "minLevel": "minimal",
+    "maxLevel": "high",
+    "mode": "effort",
+    "defaultLevel": "low"
+  },
+  "current": true,
+  "currentThinkingLevel": "high"
+}
+```
+
+`thinking.validLevels` is always present and starts with `"off"`; it is the
+canonical menu for `model.set` and never contains `"inherit"`. For a
+non-reasoning model it is exactly `["off"]`. Successful reasoning rows always
+include `minLevel`, `maxLevel`, and `mode`; only `defaultLevel` and raw `levels`
+are optional. Raw `levels` deliberately keeps its descriptor order and
+duplicates, while `validLevels` is the canonical, deduplicated menu clients
+should render. `"inherit"` is a current-state readback value only and is rejected
+as a `model.set` input.
+
+Malformed reasoning descriptors are not client-recoverable catalog data. The
+query returns the SDK's safe `internal` error rather than exposing a partially
+formed row or descriptor details.
+
+### Model profiles as synthetic models (`gajae-code/<profile>`)
+
+The Q10 catalog also exposes model profiles as logical synthetic models under
+the reserved provider namespace `gajae-code`, e.g. `gajae-code/codex-eco`.
+These rows let clients (such as ACP model pickers) offer presets like ordinary
+models without provider-specific metadata:
+
+```json
+{
+  "provider": "gajae-code",
+  "id": "codex-eco",
+  "name": "codex-eco",
+  "contextWindow": 222222,
+  "maxTokens": 8888,
+  "reasoning": false,
+  "thinking": { "validLevels": ["off"] },
+  "current": false
+}
+```
+
+- `gajae-code/<profile>` is a **logical namespace, not a callable provider**. No
+  API transport, credentials, or streaming route is registered for it; send the
+  value back through the generic `model.set` control (or the ACP `Model`
+  select) to activate the profile.
+- Synthetic rows are **availability-filtered**: only profiles whose required and
+  alternative providers have usable stored credentials, and whose default chain
+  resolves, are listed. The active profile's row stays listed as the current readback
+  even when its providers are unavailable or its definition is gone. The profile
+  id suffix is parsed losslessly after the first namespace slash, so profile ids
+  containing additional slashes or punctuation round-trip exactly.
+- `contextWindow`/`maxTokens` mirror the profile's resolvable default model when
+  available and otherwise fall back to the shared unknown-model constants
+  (222222 / 8888); the profile's real default model remains authoritative.
+- Synthetic rows are non-reasoning with `validLevels: ["off"]`: a `model.set`
+  on a synthetic id with any thinking level other than `off` is rejected with
+  `invalid_input`, and only an absent or `off` level is forwarded as a session
+  override.
+- **Current-state semantics:** while a profile is active for the session, exactly
+  the synthetic row carries `current: true` with `currentThinkingLevel:
+  "inherit"`, and the underlying concrete row is not marked current. A persisted
+  `modelProfile.default` alone (without an in-session active marker) never
+  creates a synthetic current row. Selecting a concrete `provider/model` clears
+  the active marker and restores concrete current semantics.
+- **Selecting a synthetic profile is session-scoped.** `model.set` with
+  `gajae-code/<profile>` activates the full profile in the live session without
+  writing `modelProfile.default`, `modelRoles`, or
+  `task.agentModelOverrides`. Persisting a profile remains an explicit TUI
+  choice (`/model` → default), mirroring `gjc --mpreset <profile> --default`.
+  Unknown or ambiguous synthetic ids fail with `invalid_input`; missing profile
+  credentials fail with the existing authentication-required error.
+- `gajae-code` is **reserved**: a user-defined `models.yml` provider of the same
+  name disables the synthetic facade (rows are omitted and synthetic selection
+  is rejected) rather than being silently shadowed. Q27 (`models.profiles.list`)
+  remains the full profile catalog with explicit `available` status; Q10 is the
+  availability-aware facade for client selection.
+
+### Model profile discovery and validation (Q27)
+
+`Q27` / `models.profiles.list` pages the effective model-profile catalog owned by
+the attached session. Rows are sorted by exact ID:
+
+```json
+{ "id": "codex-medium", "displayName": "codex-medium", "source": "builtin", "providerGroup": "CODEX", "providerGroupRank": 0 }
+```
+
+`source` is `builtin` or `configured`; `configured` covers both `models.yml` and
+signed-registry profiles. `providerGroup` names the display group, and the optional
+`providerGroupRank` gives its position among ranked groups. The attached host also adds a boolean `available`:
+`false` means activation preflight already knows it would refuse the profile, for any
+reason: missing credentials, an unknown model, or an invalid proxy setting (a non-default
+role only has to exist in the catalog; bare role selectors need credentials). The field
+carries no reason, so `false` is not necessarily an authentication problem. `true`
+means it would be accepted. When the host could not read a
+credential state, `available` is omitted: absence is unknown and must not be treated
+as missing credentials. Profiles from `<agentDir>/models.yml`
+override built-ins with the same exact ID, including their display label. Profile
+IDs are not trimmed, case-folded, sanitized, or restricted to safe-token names;
+discover the exact ID and send it unchanged. The retired aliases `codex-standard`
+(now `codex-medium`) and `codex-sol61` (now `codex-pro`) are fallback-only and never
+shadow a configured profile with that exact ID.
+
+Q27 uses retained-revision, connection-bound pagination. Continue an issued cursor
+to finish its stable snapshot; a fresh cursorless query observes the current
+registry. The query accepts no root, path, or selector input. An invalid or
+unreadable `models.yml` removes the profiles it defines; built-in and
+signed-registry profiles stay listed. The query returns
+`model_profile_registry_error` only when a registry error leaves no profile at all.
+
+### Profile and model pins at session start
+
+Broker `session.create`, `session.fork`, and `session.resume` validate `modelPreset`
+before spawning against the same `<broker.settings.agentDir>/models.yml` authority
+that the child receives through `GJC_AGENT_DIR` / `GJC_CODING_AGENT_DIR`. Unknown
+IDs return `unknown_model_profile`, or `model_profile_registry_error` while
+`models.yml` or the signed preset registry is invalid; a listed ID is still accepted
+in that state. Both typed errors include bounded `details`
+with `requestedProfile` where applicable, whole exact `availableProfiles` entries
+that fit the detail budget, and `discoveryQuery: "models.profiles.list"`. The
+discovery pointer is authoritative when the bounded error cannot include every ID.
+
+The same lifecycle operations accept an optional `modelId`: an explicit
+`provider/model` pin with `gjc --model` grammar (#4707). Coordinators resolve it
+against the full model registry (the CLI `--model` surface, not the
+authenticated-only subset) before sending the create request, so unknown ids are
+rejected before any session exists. The broker guards only its shape; the child
+applies it exactly like a CLI `--model` selection, which also means an explicit
+`modelId` wins over `modelPreset` when both are supplied — the same precedence as
+`gjc --mpreset <profile> --model <model>`. The full effective order is:
+
+```
+modelId pin  >  modelPreset  >  configured modelProfile.default  >  role/resume/default
+```
+
+The pin is a guarantee, not a preference. The coordinator validates against its
+own registry and the child owns the registry that actually serves requests, so
+the two can drift (a model removed, a provider disabled, an extension that
+failed to register). On drift the child fails session construction before
+readiness and before any profile application, disposes the partial session, and
+reports an error naming the pinned selector — it never publishes success on a
+substituted model. Coordinator validation refreshes the registry per request
+(offline, from the on-disk discovery cache) so ids added or removed after an
+earlier pin are judged against current contents.
+
+### Active provider query (Q29)
+
+`Q29` / `providers.list/active` pages the providers currently eligible for model
+selection through the same authenticated, retained-snapshot envelope as Q10. Each
+row is the non-secret DTO `{ provider, connectionKind }`, where `connectionKind`
+is `credential` or `credentialless`.
+
+Provider IDs are returned exactly as they appear in Q10 `model.provider`: existing
+mixed-case, spaced, punctuated, and long custom IDs are preserved without aliases
+or normalization. Rows are deduplicated and ordered by UTF-8 provider bytes.
+Join Q29 to Q10 by exact provider ID; Q10 remains the full configured catalog.
+
+A credentialed discovery-only provider appears only after fresh discovery proves
+the exact model is usable. Static configured models can appear without a network
+probe. The query never invokes a model, refreshes credentials, probes a remote
+account, or exposes credentials, account metadata, paths, or provider responses.
+
+Resolver failures are atomic and return
+`{ "code": "internal", "message": "Unable to resolve active providers." }`.
+They omit a page and restart metadata. An expired continuation follows the shared
+cursor contract and returns `error.code: "cursor_expired"` with
+`error.restartQuery: true`. Malformed cursor strings return `invalid_cursor`;
+cross-query or selector mismatches return `invalid_input`.
+
+### Scoped model and configuration preferences
+
+Through the session Router, `model.roles.get` observes configured/effective task roles, `model.role.set` sets or clears a session-owned role, and `model.select` / `model.profile.select` select native session or global defaults. `config.write` supports session, global and project scopes. Project writes report `applied:false, application:"next-session"`; publication is not an engine reload. Session overrides retire only while their exact ownership token remains intact, preserving newer foreign writes. An indeterminate atomic durable write reports redacted `durability:"unknown", application:"recovery-required"`, not a definite failure or successful application. Existing `model.set` and `config.patch` retain their contracts.
+
+`config.patch` rejects `modelProfile.default` and the internal
+`modelProfile.ownership` record before writing any part of the patch. Use the
+profile-selection controls instead: the default projection and its versioned
+owner must be committed together, not patched independently. It rejects the whole
+patch in the same way for `session.ownership*` settings and for the notification
+binding fields `notifications.telegram.chatId`,
+`notifications.discord.{applicationId,guildId,parentChannelId}` and
+`notifications.slack.{workspaceId,channelId,authorizedUserId}`; change those through
+`gjc config set` or the provider setup commands.
+
+`config.patch` mutations are serialized through the same session admission
+boundary as profile activation and default-model selection, so a patch racing
+a synthetic `gajae-code/*` selection (or another patch) is applied in a
+deterministic order and is never lost or clobbered by an activation rollback.
+The cost is the same as `model.set`: an external `config.patch` queues behind
+any in-flight prompt admission rather than applying mid-turn.
+
+### Fallback chains
+
+Model-role selectors may be ordered fallback chains; see [Fallback chains](./models.md#fallback-chains) for configuration and retry-budget details. Resolution-time skips do not consume attempts. When a request-time retry advances to another eligible entry, the selected default fallback remains sticky for later prompts in that session until an explicit model selection or a chain reset changes it.
+
+`model_fallback_switched { eventId, from, to, reason, role, scope, activeIndex, chainLength, attemptsUsed }` is the canonical session lifecycle event for every real fallback-model switch. It replaces the legacy `retry_fallback_applied` / `retry_fallback_succeeded` event names. Embedding clients can subscribe to this in-process session event; managed adapters receive only the status projections their SDK-core integration supports.
+
+## Session observation and work
+
+### Project progress snapshot (Q32)
 
 `Q32` / `session.progress` returns one read-only snapshot of the session's
 project progress for orchestrators that supervise GJC as a subordinate agent.
@@ -1087,57 +1060,101 @@ reset with the process. Lists are bounded (`omittedStories`, `omittedItems`,
 control characters and length-bounded. A session without a progress source
 returns `unavailable`; input fields return `invalid_request`.
 
-## Answer semantics
+### Composer and selected-session observations
 
-A remote reply answers a pending ask in every session state:
+`composer.catalog` and `composer.complete` reuse the shared command/autocomplete provider. Completion returns exact replacement text and a UTF-16 cursor; display labels are sanitized separately, never substituted for insertion text. `session.info({})` projects model/profile/thinking selection, context, running/compacting/retrying/settling state, tool counts, branch, token rate and creation/persistence metadata. Recorded, active and live usage remain separate with explicit provenance; provisional live counters are not billed cost. Running non-monitor job counts come only from an exact-owner trusted factory resource; missing or retired resources report unavailable, never process-global counts. Identity changes invalidate the observation service.
 
-- **Interactive / TUI mode:** the ask tool races the local selector against the
-  remote reply (first valid answer wins). A client submits generic `reply` using
-  the active presentation `id`; a local answer emits `action_resolved`
-  (`resolvedBy: "local"`) and that presentation becomes non-repliable.
-- **SDK workflow gate:** generic `reply` still uses the active presentation
-  `id`, never `workflowGateId`. The resolved gate drives the session the same
-  way a local answer would.
+`composer.complete` and raw `session.info` are prohibited through Telegram/Discord/Slack/MCP/ACP and machine-only through daemon CLI. Native SDK completion retains exact shared-provider file paths and replacements; captured cwd is not a filesystem sandbox. `composer.catalog` and legacy Q06–Q08 remain generic-safe.
 
-A session has at most one active answerable presentation. Interactive asks and durable workflow gates are serialized; further Q12 gates wait in a durable queue. A same-server reconnect replays the active `action_needed` with the same presentation ID. After a process restart, previously pending or accepted-but-unadvanced records are quarantined diagnostics and a reconstructed workflow remints fresh durable gate and presentation IDs. Terminal, stale, and reissued action IDs never regain authority.
+### Bounded frozen working-tree diffs
 
-Generic and direct controls may race. Once the native generic claim is acquired, it wins; a direct control that atomically retires the exact unclaimed active presentation first wins instead. Losing direct controls fail without advancing the gate, and losing generic replies are stale/non-repliable. Clients must not retry by matching text, durable IDs, or presentation history; they must fail closed rather than guess when session or action identity is unsafe or ambiguous.
+NUL-delimited status paths are validated from bounded raw bytes, including both rename endpoints. Invalid UTF-8 rows are withheld with empty bodies and never used as filesystem/Git arguments; valid replacement-character filenames and neighboring rows remain readable with independent frozen UUID refs. The exact case-insensitive `secrets.json` component is sensitive; `secrets.json.txt` is not.
 
-### Durable workflow controls and Q12
+`diff.scopes({})` exposes only the working-tree scope; `diff.summary({scope:"working-tree"})` freezes staged, unstaged and untracked rows and returns opaque references for `diff.file({ref})`. Legacy Q06–Q08 use the same SDK-owned reader. Admission remains owned until the actual Git/read subprocess settles, including cancellation and service retirement. Limits are 100 files, 32,000 UTF-8 bytes per patch, 1 MiB response, 4 MiB command output, 16 MiB raw reads and a 10-second deadline. Stored credentials are redacted before truncation; sensitive files, escaping paths and symlink bodies are withheld, and external drivers/textconv are disabled. Generic secret detection remains best effort. No branch/range scope or submodule-content traversal is advertised; dirty-submodule-only markers may be omitted.
 
-`workflow.gate_answer` and `workflow.plan_approve` operate on the durable Q12
-`gate_id`, not `action_needed.id`. Managed adapters bind `expectedSessionId`
-from their current Router-issued attachment. Process-isolated operators use the
-raw-control flow documented in the [SDK session CLI guide](./sdk-session-cli.md); they do not construct protocol frames.
+The full `diff.scopes`/`diff.summary`/`diff.file` family is prohibited through Telegram/Discord/Slack/MCP/ACP and machine-only through daemon CLI; Q47 metadata is intentionally grouped, not a claimed path leak. Native full-working-tree observations retain explicit truncation. Legacy Q06–Q08 remain generic-safe and use the same engine's tracked-unstaged selection before body reads, reject incomplete snapshots with `diff_too_large`, and contain credential-store failures behind fixed `git_failure` diagnostics.
 
-`expectedSessionId` omission remains accepted and audited for the entire SDK v3 line so deployed v3 control clients continue to work; new clients must send it now. It cannot become mandatory, or be removed from the controls, before SDK v4 and at least one full published deprecation release/window with deployed-client notice. A supplied session mismatch is rejected before the gate resolver runs. Neither control accepts a presentation ID, remaps an old ID to a reminted gate, or uses heuristic matching.
+### Managed user Bash and Python operators
 
-Q12 (`workflow.gates.list`) exposes durable query records and additive SDK v3 diagnostics. A pending record preserves its workflow fields including `gate_id` and adds `id: "pending:<gate_id>"`, `tag: "pending"`, and `answer_recorded: false`. An accepted-answer diagnostic uses `id: "diagnostic:<gate_id>"`, `tag: "accepted"`, `answer_recorded: true`, and `resolved_at`, plus one `post_accept_disposition` value (`accepted`, `terminalized`, `advanced`, `continuation_lost`, or `unknown`) so an operator can distinguish a gate still waiting for continuation from one whose answer was durably advanced. A restart quarantine diagnostic uses `id: "diagnostic:<gate_id>"`, `tag: "quarantined"`, `answer_recorded`, and optional `lifecycle` containing `state: "quarantined"`, its restart reason, `quarantinedAt`, and an optional `supersededByGateId` after a remint. When available, every record also carries the originating `runtime_turn_id`; raw answers and derived answer values are never exposed. Diagnostics are query-only: they cannot be routed, answered, or promoted. Treat Q12 as the durable status surface, not as generic-reply authority.
+`operator.execute({text})` accepts `!`/`!!` Bash or `$`/`$$` Python immediately and returns an exact execution ID. Doubled prefixes exclude output from main context. `operator.read({operationId,cursor?})` provides bounded output and streamed cursor deltas; snapshots advertise `controls.cancel` only while that exact operation still owns cancellable admission. `operator.cancel` uses an invocation-owned signal and stays nonterminal until the native executor actually settles; unrelated work is not cancelled. Admitted Python completion survives identity-preserving maintenance while successor/history fences remain intact. No permanently effectless `operator.background` operation is installed. The existing real `bash.background` still folds the current managed foreground tool; direct user operators do not claim that capability.
 
-### Coordinator MCP question pull loop
+### Owner-scoped activity and MCP resources
 
-The Coordinator MCP bridge is a separate, public-safe pull surface for external coordinators. `gjc_coordinator_list_questions` requires `session_id` and reconciles pending `workflow.gates.list` rows on every call, returning bounded public `questions`, `diagnostics`, and `reconciliation`. It accepts `status: "pending"`; `status: "open"` remains a compatibility alias. Multiple pending rows can be returned. A pending row carries its safe question shape, public option ids, and `answer_binding`, never raw/private gate payloads or values.
+Trusted factory bindings install activity and MCP operations independently only when the corresponding resource exists. `activity.snapshot/detail` return opaque exact-generation targets and supported per-row capabilities for owned jobs, tasks and cron schedules. `activity.cancel/pause/resume/delete` invoke existing resource control paths. `activity.acknowledge` requires a single-use snapshot reference and its captured failure revision; changed or unseen failures cannot be cleared. `mcp.snapshot/suspend/resume/reconnect` use the session's exact manager/configuration generation and existing native admission/cleanup. No raw manager handle or remote configuration is accepted. `cleanup:not_certified` never certifies remote-process cleanup or publication settlement.
 
-`gjc_coordinator_submit_question_answer` requires `session_id`, `turn_id`, `question_id`, `answer_binding`, `answer`, `idempotency_key`, and `allow_mutation: true`. It re-lists/revalidates after restart and resolves through `workflow.gate_answer`, not generic `ask.answer`. An incomplete reconciliation returns `terminal_uncertain`; stale, terminal, missing, or ownership-mismatched rows cannot be answered. Re-list after restart rather than retaining old identifiers. An identical retry with the same idempotency key replays the accepted result; conflicting reuse returns `idempotency_conflict`.
+### Frozen-context side conversations
 
-This contract does not change #2549/#2551 or unattended plain-CLI behavior.
+`btw.open`, `btw.submit`, `btw.read`, `btw.cancel` and `btw.close` own a frozen native model/context scope and completed private conversation history without adding turns to the main transcript. Public questions, history, final replies and streamed deltas are credential/path-redacted before retention; safe deltas may buffer unfinished sensitive tokens instead of preserving provider chunk boundaries. Before each question admission, a fresh storage-only credential snapshot augments the original and prior-turn protected values, so supported credential rotations do not expose new or previously used keys. Snapshot failure rejects admission before retaining a public question or starting provider work. Opening snapshots storage without resolving a provider key or refreshing OAuth; reads perform neither credential lookups nor provider work. After the native executor's existing key resolution (including OAuth refresh or derived/non-stored keys), a trusted in-process binding adds the exact resolved key and any canonical structured-key token before any provider stream or final text can be retained publicly. This binding is never serialized or exposed as client authority; failed or cancelled binding cannot start a provider, and actual preflight settlement remains owned by the native turn. Retention is bounded to 256 chunks / 32,768 UTF-16 units with opaque cursor recovery. Exact cancellation and retirement retain admission until the actual provider iterator joins. Turns report `cleanup:"pending"|"settled"|"unknown_effect"`; uncertified cleanup reports `status:"unknown_effect"` and poisons same-identity retries across controller recreation. Identity-preserving compaction does not discard admitted completion or clear poison. Existing stateless `btw.ask` remains unchanged.
 
-### Rust and N-API compatibility
+Side open/submit preserve typed native `unknown_effect` and `redaction_failed` errors and explicit safe availability failures. Arbitrary dependency messages, including known-error phrases or forged code fields, remain generic `internal` failures. Cancel/close and Q46/streaming contracts are unchanged.
 
-The Rust `ActionNeeded`, `ServerMessage`, and `register_ask` APIs remain
-legacy-compatible and uncorrelated. Correlation is available through additive
-Rust workflow-frame decoding/current-reader APIs and the workflow registration
-path; consumers that need correlation must opt in explicitly. N-API likewise
-retains `registerAsk`, and adds `registerWorkflowGateAsk` for a correlated wire
-frame plus `registerArbitratedAsk` and `retireIfUnclaimed` for in-process
-presentation arbitration. The arbitration lease and all claim/receipt/epoch
-state remain private: these APIs do not create a public authority value.
+## Secure-local provider authorization
 
-### Runtime and native addon release pairing
+Trusted local Router attachments use `auth.providers.status`, `auth.status`, `auth.start/read/answer/cancel`, `auth.apiKey.store`, `auth.accounts.list/remove` and `auth.import.discover/apply`, and the provider setup operations `provider.presets.list`, `provider.preset.add`, `provider.custom.add` and `provider.endpoint.get/set` (see [SDK embedding](./sdk-embedding.md#provider-setup-controls)). SDK-owned provider flows retain their slot through actual settlement; cancellation is not credential rollback. Saved credentials and catalog refresh are reported separately. Sensitive replies never enter generic observers or replay retention. An independent user-owned authority signs exact frames for the actual receiving connection with bounded expiry and single-use replay checks; an endpoint token is not an authority grant. Sensitive advertisement requires `secureLocalAuthorityAvailable: true`; omitted or false authority evidence excludes these operations, while ordinary hosting remains available. Invalid and replayed grants remain prohibited; a valid grant refused because the bounded replay fence is full returns `unavailable` and can be retried after live proofs expire. Ordinary native command-result notifications remain observable, but SDK replies, including wrapped and late duplicates, remain private. Managed adapters remain prohibited from these operations.
 
-The `@gajae-code/coding-agent` runtime and `@gajae-code/natives` native addon ship from the same source release at exact matching package versions. The native loader requires the matching version sentinel; mixed native/runtime versions are unsupported and must not claim SDK compatibility.
+Authority storage retains POSIX mode/UID checks on POSIX systems. On Windows, identity-fenced native ACL checks require a protected current-process-SID-only DACL with the native trusted-owner policy (current SID or BUILTIN Administrators). A trusted shared SDK directory and each new empty temporary key are secured before secret bytes are written; an existing authority key is verified, never repaired or replaced. Missing ACL or descriptor-identity evidence fails closed without a mode-bit fallback. These local storage guarantees do not authenticate remote adapters or make same-user/privileged filesystem races safe.
 
-## Minimal provider adapter example
+After a lost `auth.start` reply, an application granted `auth.status` can recover the requested provider's retained session flow through `flow: {flowId,status,providerSettled}`. This is session-wide operator metadata, not an initiating-client receipt, an ownership token, or a promise that retrying `auth.start` is idempotent. It never includes URLs, challenges, prompts, answers or credentials; `auth.providers.status` remains inventory-only. Reading presentation, answering and cancelling still require their own separately granted operations. `providerSettled:false` can accompany a cancelled or timed-out flow: no new enrollment may take its slot until the actual provider task settles. Superseding the retained flow or retiring its exact-session service invalidates the old recovery selector.
+
+Provider status includes the provider auth catalog entry: `displayName`, `category`, `methods` (`signIn`, `apiKey`, `endpoint`, `external`, `keyless`) and `desktopHidden?`. Status lists every catalog provider, including local servers that are not running. `canEnroll` requires a sign-in method and `canStoreApiKey` a key method, so providers that never read a stored key (for example `openai-codex` or `amazon-bedrock`) refuse `auth.apiKey.store`; an extension that registers sign-in under a built-in key-only id keeps enrollment. A flow prompt is `{id, message, placeholder?, allowEmpty, kind, fallback?}`: `kind` is `secret`, `email`, `code`, `url` or `text` (`secret` when the provider declares none or an unknown kind), and `fallback: true` marks the optional pasted-code alternative to a browser callback still being awaited. Only `secret` and `code` answers are treated as credentials for redaction and URL checks, so an enterprise domain or email can appear in later provider URLs. Built-in providers' prompt text, `instructions` and latest `progress` pass through with every known secret and credential answer redacted, then bounded; device-code flows pass only `Enter code: <code>`. Extension providers' prompts get the fixed label "Enter the authorization answer supplied by the provider" and no progress. A failed flow reports `errorCode` (`invalid_key`, `network`, `timeout`, `provider_rejected`, `cancelled`, `unsafe_url`, `unknown`) with one fixed `error` text per code; provider exception text never crosses. A keyless local server (`methods.keyless`) completes as `stored` even when no credential was saved. `auth.apiKey.store` checks the key against the provider's models endpoint when `methods.apiKey.validates`, and fails before anything is stored with `invalid_key` (HTTP 401/403, or a key the request header cannot carry, such as one with a zero-width space or another character outside Latin-1, refused without a request), `network` (no response), `timeout`, or `provider_unavailable` (any other status, such as 429 or 5xx, or a body that is not a model list). It replaces the provider's credentials, sign-ins included. Stores and completed sign-ins refresh that provider's models `online-if-uncached`.
+
+`auth.accounts.list({provider})` (Q50) returns the provider's stored accounts as `[{id, kind: "api_key" | "oauth", label, active}]`; the label is an email, an organization, `API key …last4`, plain `API key` for a key shorter than 12 characters, or `Signed-in account` when no safe name is stored, never a secret, and `active: false` marks a row taken out of use. `auth.accounts.remove({provider, accountId})` (C85) deletes that one row from the local credential store and returns `{provider, accountId, removed: true, catalogRefreshed}`. An account held by an auth broker is refused with `broker_managed` ("This account is managed by the credential broker; remove it on the broker host.") and nothing changes, pins included, as with `gjc accounts logout`. A persistent pin naming the row is cleared first: if that settings write fails the account is left intact and the request can be retried, so no pin is left pointing at a removed row. A numeric `id:` pin is cleared only when it was persisted for the active credential store; a pin bound to another store is kept. `auth.import.discover({})` (C86) is a control, not a query, because it reads other tools' credential stores (Claude Code, Codex, Kiro CLI) and on macOS may read the Claude Code keychain entry: call it only on an explicit user action. It returns `[{id, provider, origin, label, kind, expired?}]` with no credential payload; ids are valid until the next discovery. A discovered key is not offered for a provider that never reads a stored key (a Codex `OPENAI_API_KEY` under `openai-codex`). Discovery runs one at a time, is bounded (30 s by default), and runs outside the authorization slot, so a keychain dialog does not hold other operations busy. On timeout or close the discovery is aborted (the keychain `security` process is killed) and joined; a new discovery returns `busy` until the previous one has actually stopped. `auth.import.apply({ids})` (C87) imports each selected credential only where its provider has none and reports `imported`, `skipped-existing`, `invalid`, `unsupported` or `failed` per id. A provider with any stored credential row, disabled ones included, is `skipped-existing`: an import never updates or replaces an existing credential, even for the same account. The credential store checks for rows in the same transaction as the insert (on a broker, in the broker's transaction), so a row another client adds first is never overwritten. An auth broker too old to make that check reports `unsupported` instead of importing. Account removal and import apply share the authorization slot and return `busy` beside an active flow or another mutation.
+
+## Session lifecycle and attachment surfaces
+
+SDK core exposes two related provider-neutral capabilities:
+
+1. **`SessionLifecycleService`** accepts an authenticated actor, an explicit
+   operation capability, a stable caller request key, and a typed target. It
+   derives one Broker idempotency key and invokes the canonical Broker lifecycle
+   operation. Results never expose endpoint URLs, tokens, process identities,
+   cleanup paths, or raw Broker receipts. Successful create, fork, and resume
+   results may include the credential-free `endpointGeneration` plus opaque
+   `endpointIncarnation`; pass both back for an exact close authority rather
+   than deriving a replacement identity from the numeric generation. A supplied
+   saved-session `sessionIdentity` is enforced as the transcript snapshot
+   precondition for resume and fork.
+   For `session.list` targets that include `cwd` and `resolveSessionId`, the
+   Broker attaches `savedSession` only after managed-scope and transcript
+   identity validation. It retries one complete scan after a concurrent source
+   change; a continued omission includes `savedSessionOmission` with the
+   requested session ID and a path-free reason, never transcript contents or
+   credentials.
+   A validated exact lookup may also include `savedSession.recap`, with
+   `schemaVersion: 1`, `source: "model"`, `text`, `sourceEntryId`,
+   `requestEntryId`, `model: { provider, id }`, `generatedAt`, and `entryId`.
+   The key is omitted when there is no current recap or the file identity
+   changes during the read; that alone never omits an otherwise valid
+   `savedSession`. The lookup never calls a model and never writes or repairs
+   the transcript. Consumers reject a present but malformed recap as
+   `malformed_response`. Plain index rows and ACP listings carry no recap, and
+   the broker index does not persist one.
+2. **`SessionRouter`** owns live attachment discovery and transport. It validates
+   the exact indexed endpoint generation, keeps credentials and `SdkClient`
+   instances private, replays from the attachment cursor, reconnects after
+   rotation, and revokes stale capabilities. Provider-facing attachments expose
+   `sessionId`, `generation`, `isCurrent()`, and `send()`, plus the optional opaque
+   `authorityId` and `connectionId` identities, the `sendMaintenance()` lease
+   heartbeat, and `retire()`, which revokes that attachment. None of these carries an
+   endpoint URL or token.
+
+### Lifecycle trust and recovery
+
+- paired provider identity and operation capability are checked before the
+  Broker call;
+- retries reuse the same provider request key; replay and at-most-once lifecycle
+  effects apply while the Broker ledger retains that identity. Eligible settled
+  identities may be evicted oldest-first under capacity pressure;
+- `terminal_uncertain` remains uncertain and is reconciled from Broker ledger,
+  effect marker, process incarnation, endpoint/index, readiness, and exact
+  cleanup evidence only;
+- provider transport restart reloads cursor and presentation state, while the
+  Router reconstructs attachments from Broker state;
+- stale endpoint generations and attachments fail closed;
+- provider topic/thread/message cleanup cannot rewrite a confirmed lifecycle
+  outcome.
+
+### Minimal provider adapter example
 
 Provider integrations compose SDK core's `SessionRouter`; they never read endpoint files or retain URL/token credentials:
 
@@ -1160,6 +1177,38 @@ await attachment.send({ type: "reply", id: actionId, answer });
 ```
 
 `SessionRouter` performs exact endpoint resolution, credential custody, replay, reconnect, rotation, and dispatch-time stale-lease rejection.
+
+### Dispatch-boundary observers (managed router path)
+
+`SessionRouter.request(sessionId, frame, expectedGeneration?, expectedAttachment?, options)`
+accepts two optional synchronous observers in `options` — the supported
+dispatch-boundary surface for transport-close-aware consumers (#4640):
+
+- **`beforeDispatch(context)`** — fires immediately before the wire write.
+  Throwing (or any synchronous failure) aborts the dispatch with nothing on the
+  wire, no sent record, and a retryable rejection carrying the caller's own
+  error. Returning a thenable (e.g. an `async` function) is a contract
+  violation: the dispatch aborts pre-send and the eventual rejection is sunk.
+- **`onDispatch(context)`** — fires synchronously immediately after the frame is
+  handed to the socket, never before. `context.frame.id` is the exact correlated
+  identity a response must carry; from this point a transport close before the
+  response settles the request as `uncertain_after_send`. Observer throws and
+  returned-thenable rejections are sunk; they can neither displace settlement
+  nor reach the process unhandled-rejection channel.
+
+The observer `context.frame` is a **deep-frozen, credential-redacted copy**: the
+injected session endpoint `token` (and any other credential field) exists only
+on the internal wire frame and is never handed to observer code, and mutation
+attempts throw in strict mode. The raw credential-bearing `SdkClient` remains
+unexported (`./sdk/client` is blocked in the package export map); the router is
+the only supported path to this boundary.
+
+There is no daemon-owned lifecycle control endpoint, provider lifecycle ledger,
+notification-root scanner, or provider-created SessionId. Telegram `/session_*`
+commands call the SDK lifecycle service directly. A Telegram update or topic
+reservation supplies the stable provider request identity; the Broker allocates
+the SessionId, and Telegram CAS-binds the returned opaque ID to its presentation
+mapping.
 
 ### Exact fenced session close
 
@@ -1287,14 +1336,50 @@ complete index, `generationStatus` returns `unknown`, never a synthetic
 retirement proof. This bounds the public proof surface independently of durable
 Broker audit retention.
 
-## Fallback chains
+### Same-session prompt revisions and exact-entry forks
 
-Model-role selectors may be ordered fallback chains; see [Fallback chains](./models.md#fallback-chains) for configuration and retry-budget details. Resolution-time skips do not consume attempts. When a request-time retry advances to another eligible entry, the selected default fallback remains sticky for later prompts in that session until an explicit model selection or a chain reset changes it.
+`SessionLifecycleService.revise` uses actor-scoped request keys and Broker lifecycle authority, never direct endpoint control authority. An edit selects a persisted user `entryId` in the active branch and submits replacement `body` and optional validated canonical `images` through the native prompt engine; image-only edits are supported. Sibling history and session identity remain intact. `action:"select"` accepts only `sessionId` and an answered user `entryId`, navigating to that retained revision's remembered continuation without provider work. Selection returns `selected:true, status:"selected", leafEntryId`; completed edits return the accepted replacement/assistant entry IDs. Concurrent identity/history advancement, busy work and cancellation are explicitly fenced. `session.fork` remains a separate new-session operation: omitted `sourceEntryId` copies the current branch, null forks the root, and an exact string copies inclusive ancestry through that entry.
 
-`model_fallback_switched { eventId, from, to, reason, role, scope, activeIndex, chainLength, attemptsUsed }` is the canonical session lifecycle event for every real fallback-model switch. It replaces the legacy `retry_fallback_applied` / `retry_fallback_succeeded` event names. Embedding clients can subscribe to this in-process session event; managed adapters receive only the status projections their SDK-core integration supports.
+### Exact local session views
 
+Trusted local hosts can persist `captureSessionView(session)`, exported by the SDK, as `{ sessionId, leafEntryId }`. `leafEntryId` is an exact transcript entry or `null` for the empty root. Transcript flushing does not persist this runtime cursor; cold opening otherwise selects the latest appended entry.
 
-## Managed session-directory adapter guidance
+After independently authorizing and opening the existing transcript, call `await restoreSessionView(session, savedView)` before publishing its history. The descriptor grants no file-opening or remote-control authority. Restore preserves the transcript and session identity, bypasses navigation hooks and summarization, and never issues a provider request or selects an inferred replacement branch. Missing entries or mismatched identities fail with `SdkRevisionError("resource_gone")`; unsettled work fails with `"busy"`. Invalid descriptors fail with `"invalid_input"`. Asynchronous context restoration is identity-fenced; failures roll back only operation-owned unchanged state and report `rollbackFailed` when rollback itself fails. Persist updated views at settled mutation boundaries, not during streaming.
+
+### ACP temporary sessions
+
+ACP clients can request an in-memory conversation with `session/new` metadata
+`{"_meta":{"gjc":{"ephemeral":true}}}` alongside the usual `cwd` and `mcpServers`.
+First require `initialize` response `_meta.gjc.ephemeralSessions === true`; older
+ACP servers can ignore unknown metadata, so clients must not send a temporary
+request to a server that does not explicitly advertise this extension.
+
+The adapter additionally checks broker support on the same connection before
+creation. Unsupported brokers or unverified custom host commands fail with
+`ephemeral_unsupported`; there is no fallback to a saved session. Omitted or
+false metadata retains ordinary creation, and non-boolean values are rejected.
+
+Temporary sessions keep their transcript in memory, are excluded from session
+list results, and cannot be publicly loaded or resumed, even while attached.
+This includes `session.list` with `resolveSessionId` and `sdk serve --session <id>`;
+no request field can opt into discovering or attaching a temporary session.
+The creating client can continue prompting and close the session normally.
+This is a transcript persistence guarantee, not a guarantee of zero disk
+activity: lifecycle/index metadata, tool-created files, and provider-side logs
+are outside it.
+
+**Recovery and error handling.** Initial attachment works for temporary sessions.
+Internal transport recovery is allowed: after a transient network or connection drop,
+the ACP agent that created the temporary session may reattach using its in-process
+Router and attachment state, with no session.list lookup and no wire-visible flag.
+If reattachment is impossible (host gone, or agent has no in-process state),
+recovery fails with a typed `ephemeral_session_unrecoverable` error. This error is
+delivered to any waiting prompt and to idle sessions when they receive a new prompt.
+An earlier transport teardown must not replace this error with `connection_closed`.
+Public APIs (session.list, load, resume, serve --session) must never expose
+a temporary session, even during recovery.
+
+### Managed session-directory adapter guidance
 
 SDK adapters that need to inspect saved sessions must import only the supported public surface from `@gajae-code/coding-agent/sdk`:
 
@@ -1316,299 +1401,6 @@ if (resolved.kind === "resolved") {
 This is a readonly resolver/listing contract. Do not import `@gajae-code/coding-agent/session/internal/*`, derive `v2-…` names, write bindings, or implement migration/cleanup in an adapter; private internal subpaths are intentionally unavailable from the packaged module. Treat `network_unsupported`, binding/security errors, incomplete listings, invalid candidates, and foreign candidates as non-authoritative results rather than retrying with a guessed path.
 
 The resolver uses canonical native identity: supported POSIX and Windows local aliases can designate one scope, while UNC/network workspaces are unsupported. Scope digests are collision-resistant identifiers, not injective aliases, credentials, or authentication. The owner-only checks protect managed local storage paths but do not authenticate an adapter or make hostile concurrent filesystem races safe. Adapters that need mutations must use the higher-level lifecycle/session APIs rather than the readonly directory API.
-## Managed notification adapters
-
-GJC ships managed SDK adapters for Telegram, Discord, and Slack. `SessionRouter` resolves one session-owned endpoint per attachment and keeps every endpoint credential inside SDK core. Provider daemons receive only opaque attachment capabilities; they neither change the wire protocol nor expose a remote shell.
-
-The recommended interactive path is `/settings` → **Notifications**. It owns
-setup, health, test, recovery, reconnect, local enablement, and Telegram
-removal without exposing stored credentials.
-`gjc notify setup` remains the authoritative CLI fallback for headless and
-automated environments.
-
-Notification credentials and `notifications.*` settings are global-only.
-Project notification keys are
-ignored and runtime notification overrides are rejected. Telegram pairing
-revalidates the complete bot-token/chat identity immediately before polling and
-again before activation. A foreign or unknown owner is never killed, reloaded, or taken over;
-setup fails closed without saving or exposing the raw token.
-
-Configuration completeness, provider-local quarantine, durable desired intent, effective enablement, runtime readiness, and delivery outcomes are separate contracts. The global `notifications.enabled` master never erases provider credentials or desired flags. `/settings` edits secrets through explicit `keep`, `replace`, or `remove` actions, commits only the selected provider in one CAS batch, and reports post-commit observer or activation failures without pretending the durable save rolled back. Malformed provider-local values are quarantined for explicit repair while safe sibling providers remain usable; malformed global notification structure remains fail-closed.
-
-`GJC_NOTIFICATIONS=0` suppresses only automatic generic current-session admission. Explicit `/notify on` can opt the current session back in without mutating durable provider state, and direct provider APIs remain governed by provider effectiveness and their own runtime readiness. Telegram, Discord, and Slack attachments are reconstructed through `SessionRouter`; no provider receives the shared endpoint token.
-
-- [Telegram notification onboarding](./telegram-onboarding.md) documents
-  `gjc notify setup` and private-chat pairing.
-- [Discord notification onboarding](./discord-onboarding.md) documents
-  `gjc notify setup discord`, required configuration, thread lifecycle, and
-  least-privilege permissions.
-- [Slack notification onboarding](./slack-onboarding.md) documents
-  `gjc notify setup slack`, Socket Mode configuration, immediate envelope ack,
-  and thread lifecycle.
-
-`gjc notify status` reports provider completeness, repair/quarantine state, desired intent, effective enablement, and masked tokens. Destination identifiers remain visible and may be sensitive. The Discord and Slack setup commands are non-interactive and require their documented identifier and token flags; supply secrets through an approved local mechanism, not examples, committed files, shell history, logs, or chat. `gjc notify health --provider <provider> --probe` performs a provider-owned REST diagnostic even when complete credentials are intentionally inactive, while `gjc notify test --provider <provider>` additionally requires effective enablement and runtime readiness.
-
-Session lifecycle and attachment routing are SDK-core services shared by every
-chat provider. `SessionLifecycleService` authorizes typed create, fork, resume,
-close, delete, and list requests, derives the Broker idempotency identity, and
-projects credential-free outcomes. The Broker remains the only lifecycle
-executor and durable terminal authority.
-
-`SessionRouter` consumes the Broker `SessionIndex`, resolves exact endpoint
-authority, retains endpoint credentials and SDK clients, and owns replay,
-reconnect, rotation, and stale-attachment revocation. Telegram, Discord, and
-Slack receive only opaque current-generation attachments. Provider daemons own
-transport leases, cursors, rate limits, threads/topics/messages, presentation
-journals, and delivery receipts; they cannot read endpoint files or tokens,
-allocate SessionIds, or perform session process lifecycle effects.
-
-
-## Managed Telegram daemon (bundled reference client)
-
-The managed Telegram client is a provider supervisor and presentation adapter.
-It owns the single `getUpdates` poller and Telegram topic state, while
-`SessionRouter` reconstructs SDK attachments from Broker state. A provider
-restart never creates, resumes, closes, or mutates a GJC session by itself.
-
-For Telegram forum topics, the daemon deletes the presentation topic through
-`deleteForumTopic` (falling back to `closeForumTopic` when deletion is unavailable)
-when `SessionRouter` retires the current attachment or when the daemon confirms
-that no eligible local session still owns the topic. A resumed session creates or
-rebinds a fresh current-generation topic before sending again. Topic cleanup is
-best-effort and cannot change the Broker lifecycle result.
-
-### Singleton poller and trust model
-
-Telegram `getUpdates` allows only one active long-poll owner per bot token. The
-managed daemon enforces **one bot token = one getUpdates poller** with a local
-lock/state file under the agent directory. New sessions attach to the existing
-fresh daemon owner instead of starting another poller, preventing Telegram 409
-conflicts.
-
-The trust model is intentionally strict:
-
-- setup pairs exactly one private Telegram chat;
-- runtime accepts updates only from that paired chat id;
-- groups, supergroups, channels, and unpaired users never receive session names,
-  action ids, pending status, or configuration hints;
-- daemon state stores a token fingerprint, not the raw bot token.
-
-### Routing in private-chat topics
-
-The paired private chat prefers one Telegram topic per session (Threaded Mode),
-however the session was started. The daemon tags messages by session, stores compact callback
-aliases for inline buttons, and routes replies back to the exact session/action.
-A forum-enabled supergroup is no longer required: when the bot owner enables
-Threaded Mode in @BotFather, the daemon creates topics once its topic registry is
-loaded.
-GJC cannot enable Threaded Mode through the Bot API; setup only verifies the
-capability and guides the manual BotFather toggle.
-
-If BotFather's per-bot **Bot Settings** menu does not show **Threads Settings**
-or **Threaded Mode**, the supported fallback is the normal private-chat pairing.
-Setup can be saved as `threaded=unverified`/`threaded=unknown`, and the daemon
-still tries topics when Telegram allows them. When `createForumTopic` is refused,
-the daemon does not drop the send: it routes the notification to the normal
-(flat) paired private chat and posts a one-time nudge: `Flat Telegram private chat
-supports outbound notifications and inline ask buttons only. Enable Threaded Mode
-in @BotFather > Bot Settings > Threads Settings for free-text replies and session
-commands.` Pairing is private-only, so flat delivery stays within the user's own
-private DM.
-
-Supported reply paths:
-
-- tap an inline button on an ask notification;
-- reply inside the session's thread/topic (replies are thread-native; the
-  topic identifies the session, so no session tag is needed).
-
-In threaded mode the user can also adjust per-session behaviour with in-thread
-config commands: `/verbose` (per-tool-turn assistant text), `/lean` (settled
-assistant answer at idle plus immediate ask lead-ins; the default),
-`/verbosity <lean|verbose>`, and `/redact <on|off>`. The legacy
-`/answer <session-tag> <answer>` command is removed — replies are routed by the
-topic they arrive in.
-
-Flat fallback keeps outbound notifications and inline-button answers working, but
-plain free-text never guesses from the global pending-ask set. Free-text replies
-and `/verbose`/`/lean`/`/verbosity`/`/redact` commands are thread-native and
-require Threaded Mode/topic routing. Enable Threaded Mode in @BotFather > Bot
-Settings > Threads Settings when you need free-text replies or session commands.
-Do not pair a group, supergroup, or channel to work around a missing BotFather
-menu; the bundled setup flow is
-private-chat only, and non-private chat ids remain fail-closed to avoid session
-data leaks.
-Because the flat private chat has no per-session topic, flat idle markers carry
-a short session tag (`🟢 Agent idle · <tag>`, last six characters of the session
-id) so concurrent sessions stay distinguishable. The tag never appears on asks
-or in threaded/topic delivery, where the topic itself identifies the session.
-
-Unknown, expired, or restart-unvalidated callback aliases fail closed: the daemon
-sends guidance and does not guess a target session or action.
-
-### Discord and Slack setup
-
-Discord and Slack use the same internal notification events and reply protocol as
-Telegram. Store only runtime credentials in local GJC settings or environment;
-never paste bot tokens, webhook URLs, transcripts, prompts, host paths, or raw logs
-into docs, tests, issues, or PR comments.
-
-Configuration keys:
-
-```yaml
-notifications:
-  enabled: true
-  discord:
-    botToken: "<local Discord bot token>"
-    applicationId: "<Discord application id>"
-    guildId: "<Discord guild id>"
-    parentChannelId: "<Discord parent channel id>"
-  slack:
-    botToken: "<local Slack bot token>"
-    appToken: "<local Slack app-level token>"
-    workspaceId: "<Slack workspace id>"
-    channelId: "<Slack channel id>"
-    authorizedUserId: "<Slack user id authorized for inbound replies and commands>"
-  redact: true
-```
-
-The bundled adapters intentionally render public-safe message bodies and return
-route metadata only for pending internal actions. They do not own polling,
-session scans, daemon locks, rate limits, or SDK lifecycle. Production transport
-senders should consume the adapter payloads and keep all credential-bearing HTTP
-or gateway details outside logged payloads.
-### Redaction
-
-`notifications.redact` strips sensitive content before remote delivery, but
-**asks are exempt**: an ask is an interactive prompt the human must read and
-answer remotely, so its `question` and `options` are always sent unredacted
-(otherwise it would be unanswerable). When redaction is enabled, `idle`
-summaries are removed and streamed content frames (`turn_stream`,
-`context_update`, `image_attachment`, `file_attachment`, `reasoning_summary`,
-`tool_activity`) are suppressed at their emit sites and in event replay. The
-content-free `awaiting_input` notice is still delivered. When redaction is
-disabled, all content is delivered unchanged.
-
-### Local `/notify`
-
-Inside a GJC session, `/notify` controls the current session only:
-
-- `/notify status` reports enabled/disabled state, daemon observation when known,
-  and redaction state without printing secrets;
-- `/notify off` disables the current session's notification endpoint and removes
-  its discovery record without mutating global Settings;
-- `/notify on` re-enables the current session when global setup is complete and
-  `GJC_NOTIFICATIONS=0` is not forcing opt-out.
-
-## Session lifecycle and attachment surfaces
-
-SDK core exposes two related provider-neutral capabilities:
-
-1. **`SessionLifecycleService`** accepts an authenticated actor, an explicit
-   operation capability, a stable caller request key, and a typed target. It
-   derives one Broker idempotency key and invokes the canonical Broker lifecycle
-   operation. Results never expose endpoint URLs, tokens, process identities,
-   cleanup paths, or raw Broker receipts. Successful create, fork, and resume
-   results may include the credential-free `endpointGeneration` plus opaque
-   `endpointIncarnation`; pass both back for an exact close authority rather
-   than deriving a replacement identity from the numeric generation. A supplied
-   saved-session `sessionIdentity` is enforced as the transcript snapshot
-   precondition for resume and fork.
-   For `session.list` targets that include `cwd` and `resolveSessionId`, the
-   Broker attaches `savedSession` only after managed-scope and transcript
-   identity validation. It retries one complete scan after a concurrent source
-   change; a continued omission includes `savedSessionOmission` with the
-   requested session ID and a path-free reason, never transcript contents or
-   credentials.
-   A validated exact lookup may also include `savedSession.recap`, with
-   `schemaVersion: 1`, `source: "model"`, `text`, `sourceEntryId`,
-   `requestEntryId`, `model: { provider, id }`, `generatedAt`, and `entryId`.
-   The key is omitted when there is no current recap or the file identity
-   changes during the read; that alone never omits an otherwise valid
-   `savedSession`. The lookup never calls a model and never writes or repairs
-   the transcript. Consumers reject a present but malformed recap as
-   `malformed_response`. Plain index rows and ACP listings carry no recap, and
-   the broker index does not persist one.
-2. **`SessionRouter`** owns live attachment discovery and transport. It validates
-   the exact indexed endpoint generation, keeps credentials and `SdkClient`
-   instances private, replays from the attachment cursor, reconnects after
-   rotation, and revokes stale capabilities. Provider-facing attachments expose
-   `sessionId`, `generation`, `isCurrent()`, and `send()`, plus the optional opaque
-   `authorityId` and `connectionId` identities, the `sendMaintenance()` lease
-   heartbeat, and `retire()`, which revokes that attachment. None of these carries an
-   endpoint URL or token.
-
-### Dispatch-boundary observers (managed router path)
-
-`SessionRouter.request(sessionId, frame, expectedGeneration?, expectedAttachment?, options)`
-accepts two optional synchronous observers in `options` — the supported
-dispatch-boundary surface for transport-close-aware consumers (#4640):
-
-- **`beforeDispatch(context)`** — fires immediately before the wire write.
-  Throwing (or any synchronous failure) aborts the dispatch with nothing on the
-  wire, no sent record, and a retryable rejection carrying the caller's own
-  error. Returning a thenable (e.g. an `async` function) is a contract
-  violation: the dispatch aborts pre-send and the eventual rejection is sunk.
-- **`onDispatch(context)`** — fires synchronously immediately after the frame is
-  handed to the socket, never before. `context.frame.id` is the exact correlated
-  identity a response must carry; from this point a transport close before the
-  response settles the request as `uncertain_after_send`. Observer throws and
-  returned-thenable rejections are sunk; they can neither displace settlement
-  nor reach the process unhandled-rejection channel.
-
-The observer `context.frame` is a **deep-frozen, credential-redacted copy**: the
-injected session endpoint `token` (and any other credential field) exists only
-on the internal wire frame and is never handed to observer code, and mutation
-attempts throw in strict mode. The raw credential-bearing `SdkClient` remains
-unexported (`./sdk/client` is blocked in the package export map); the router is
-the only supported path to this boundary.
-
-There is no daemon-owned lifecycle control endpoint, provider lifecycle ledger,
-notification-root scanner, or provider-created SessionId. Telegram `/session_*`
-commands call the SDK lifecycle service directly. A Telegram update or topic
-reservation supplies the stable provider request identity; the Broker allocates
-the SessionId, and Telegram CAS-binds the returned opaque ID to its presentation
-mapping.
-
-### Lifecycle trust and recovery
-
-- paired provider identity and operation capability are checked before the
-  Broker call;
-- retries reuse the same provider request key; replay and at-most-once lifecycle
-  effects apply while the Broker ledger retains that identity. Eligible settled
-  identities may be evicted oldest-first under capacity pressure;
-- `terminal_uncertain` remains uncertain and is reconciled from Broker ledger,
-  effect marker, process incarnation, endpoint/index, readiness, and exact
-  cleanup evidence only;
-- provider transport restart reloads cursor and presentation state, while the
-  Router reconstructs attachments from Broker state;
-- stale endpoint generations and attachments fail closed;
-- provider topic/thread/message cleanup cannot rewrite a confirmed lifecycle
-  outcome.
-
-### Phone test guide (create / close / resume from Telegram)
-
-End-to-end manual check once `gjc notify setup` has paired your private chat:
-
-1. Run `gjc notify setup` and start or reload the Telegram provider supervisor.
-   The supervisor owns only the Telegram poller and presentation state.
-2. Send `/session_create path <repo-dir>`, `/session_create worktree <repo>
-   <branch>`, or `/session_create dir <newdir>`. The SDK lifecycle service submits
-   one canonical Broker create request; the bot reports the credential-free
-   outcome.
-3. `/session_recent` lists verified recent managed sessions, marks whether each
-   session is connected or only saved, and includes a resume command for saved
-   sessions.
-4. `/session_close <sessionId>` asks Broker lifecycle to close the exact managed
-   session and preserves history. Inside that session's Telegram topic, omit the
-   ID and use `/session_close`.
-5. `/session_resume <sessionId|prefix>` resolves verified managed history,
-   reattaches a live session or performs canonical Broker resume, and refuses
-   ambiguous prefixes. Inside an existing session topic, including an inactive
-   topic left by a stopped session, omit the ID and use `/session_resume`.
-
-Commands are accepted only from the paired chat. Duplicate Telegram updates and
-replayed topic reservations reuse their original request identity; they never
-allocate or spawn a second session.
 
 ## Master mode surfaces
 
@@ -1909,9 +1701,235 @@ gone; a live or replaced substrate does not. Editing source or replacing files d
 update a running Broker; verify a fresh isolated runtime before a separately
 controlled Broker replacement.
 
-## Composer and selected-session observations
+## Managed notification adapters
 
-`composer.catalog` and `composer.complete` reuse the shared command/autocomplete provider. Completion returns exact replacement text and a UTF-16 cursor; display labels are sanitized separately, never substituted for insertion text. `session.info({})` projects model/profile/thinking selection, context, running/compacting/retrying/settling state, tool counts, branch, token rate and creation/persistence metadata. Recorded, active and live usage remain separate with explicit provenance; provisional live counters are not billed cost. Running non-monitor job counts come only from an exact-owner trusted factory resource; missing or retired resources report unavailable, never process-global counts. Identity changes invalidate the observation service.
+GJC ships managed SDK adapters for Telegram, Discord, and Slack. `SessionRouter` resolves one session-owned endpoint per attachment and keeps every endpoint credential inside SDK core. Provider daemons receive only opaque attachment capabilities; they neither change the wire protocol nor expose a remote shell.
 
-`composer.complete` and raw `session.info` are prohibited through Telegram/Discord/Slack/MCP/ACP and machine-only through daemon CLI. Native SDK completion retains exact shared-provider file paths and replacements; captured cwd is not a filesystem sandbox. `composer.catalog` and legacy Q06–Q08 remain generic-safe.
+The recommended interactive path is `/settings` → **Notifications**. It owns
+setup, health, test, recovery, reconnect, local enablement, and Telegram
+removal without exposing stored credentials.
+`gjc notify setup` remains the authoritative CLI fallback for headless and
+automated environments.
 
+Notification credentials and `notifications.*` settings are global-only.
+Project notification keys are
+ignored and runtime notification overrides are rejected. Telegram pairing
+revalidates the complete bot-token/chat identity immediately before polling and
+again before activation. A foreign or unknown owner is never killed, reloaded, or taken over;
+setup fails closed without saving or exposing the raw token.
+
+Configuration completeness, provider-local quarantine, durable desired intent, effective enablement, runtime readiness, and delivery outcomes are separate contracts. The global `notifications.enabled` master never erases provider credentials or desired flags. `/settings` edits secrets through explicit `keep`, `replace`, or `remove` actions, commits only the selected provider in one CAS batch, and reports post-commit observer or activation failures without pretending the durable save rolled back. Malformed provider-local values are quarantined for explicit repair while safe sibling providers remain usable; malformed global notification structure remains fail-closed.
+
+`GJC_NOTIFICATIONS=0` suppresses only automatic generic current-session admission. Explicit `/notify on` can opt the current session back in without mutating durable provider state, and direct provider APIs remain governed by provider effectiveness and their own runtime readiness. Telegram, Discord, and Slack attachments are reconstructed through `SessionRouter`; no provider receives the shared endpoint token.
+
+- [Telegram notification onboarding](./telegram-onboarding.md) documents
+  `gjc notify setup` and private-chat pairing.
+- [Discord notification onboarding](./discord-onboarding.md) documents
+  `gjc notify setup discord`, required configuration, thread lifecycle, and
+  least-privilege permissions.
+- [Slack notification onboarding](./slack-onboarding.md) documents
+  `gjc notify setup slack`, Socket Mode configuration, immediate envelope ack,
+  and thread lifecycle.
+
+`gjc notify status` reports provider completeness, repair/quarantine state, desired intent, effective enablement, and masked tokens. Destination identifiers remain visible and may be sensitive. The Discord and Slack setup commands are non-interactive and require their documented identifier and token flags; supply secrets through an approved local mechanism, not examples, committed files, shell history, logs, or chat. `gjc notify health --provider <provider> --probe` performs a provider-owned REST diagnostic even when complete credentials are intentionally inactive, while `gjc notify test --provider <provider>` additionally requires effective enablement and runtime readiness.
+
+Session lifecycle and attachment routing are SDK-core services shared by every
+chat provider. `SessionLifecycleService` authorizes typed create, fork, resume,
+close, delete, and list requests, derives the Broker idempotency identity, and
+projects credential-free outcomes. The Broker remains the only lifecycle
+executor and durable terminal authority.
+
+`SessionRouter` consumes the Broker `SessionIndex`, resolves exact endpoint
+authority, retains endpoint credentials and SDK clients, and owns replay,
+reconnect, rotation, and stale-attachment revocation. Telegram, Discord, and
+Slack receive only opaque current-generation attachments. Provider daemons own
+transport leases, cursors, rate limits, threads/topics/messages, presentation
+journals, and delivery receipts; they cannot read endpoint files or tokens,
+allocate SessionIds, or perform session process lifecycle effects.
+
+### Managed Telegram daemon (bundled reference client)
+
+The managed Telegram client is a provider supervisor and presentation adapter.
+It owns the single `getUpdates` poller and Telegram topic state, while
+`SessionRouter` reconstructs SDK attachments from Broker state. A provider
+restart never creates, resumes, closes, or mutates a GJC session by itself.
+
+For Telegram forum topics, the daemon deletes the presentation topic through
+`deleteForumTopic` (falling back to `closeForumTopic` when deletion is unavailable)
+when `SessionRouter` retires the current attachment or when the daemon confirms
+that no eligible local session still owns the topic. A resumed session creates or
+rebinds a fresh current-generation topic before sending again. Topic cleanup is
+best-effort and cannot change the Broker lifecycle result.
+
+#### Singleton poller and trust model
+
+Telegram `getUpdates` allows only one active long-poll owner per bot token. The
+managed daemon enforces **one bot token = one getUpdates poller** with a local
+lock/state file under the agent directory. New sessions attach to the existing
+fresh daemon owner instead of starting another poller, preventing Telegram 409
+conflicts.
+
+The trust model is intentionally strict:
+
+- setup pairs exactly one private Telegram chat;
+- runtime accepts updates only from that paired chat id;
+- groups, supergroups, channels, and unpaired users never receive session names,
+  action ids, pending status, or configuration hints;
+- daemon state stores a token fingerprint, not the raw bot token.
+
+#### Routing in private-chat topics
+
+The paired private chat prefers one Telegram topic per session (Threaded Mode),
+however the session was started. The daemon tags messages by session, stores compact callback
+aliases for inline buttons, and routes replies back to the exact session/action.
+A forum-enabled supergroup is no longer required: when the bot owner enables
+Threaded Mode in @BotFather, the daemon creates topics once its topic registry is
+loaded.
+GJC cannot enable Threaded Mode through the Bot API; setup only verifies the
+capability and guides the manual BotFather toggle.
+
+If BotFather's per-bot **Bot Settings** menu does not show **Threads Settings**
+or **Threaded Mode**, the supported fallback is the normal private-chat pairing.
+Setup can be saved as `threaded=unverified`/`threaded=unknown`, and the daemon
+still tries topics when Telegram allows them. When `createForumTopic` is refused,
+the daemon does not drop the send: it routes the notification to the normal
+(flat) paired private chat and posts a one-time nudge: `Flat Telegram private chat
+supports outbound notifications and inline ask buttons only. Enable Threaded Mode
+in @BotFather > Bot Settings > Threads Settings for free-text replies and session
+commands.` Pairing is private-only, so flat delivery stays within the user's own
+private DM.
+
+Supported reply paths:
+
+- tap an inline button on an ask notification;
+- reply inside the session's thread/topic (replies are thread-native; the
+  topic identifies the session, so no session tag is needed).
+
+In threaded mode the user can also adjust per-session behaviour with in-thread
+config commands: `/verbose` (per-tool-turn assistant text), `/lean` (settled
+assistant answer at idle plus immediate ask lead-ins; the default),
+`/verbosity <lean|verbose>`, and `/redact <on|off>`. The legacy
+`/answer <session-tag> <answer>` command is removed — replies are routed by the
+topic they arrive in.
+
+Flat fallback keeps outbound notifications and inline-button answers working, but
+plain free-text never guesses from the global pending-ask set. Free-text replies
+and `/verbose`/`/lean`/`/verbosity`/`/redact` commands are thread-native and
+require Threaded Mode/topic routing. Enable Threaded Mode in @BotFather > Bot
+Settings > Threads Settings when you need free-text replies or session commands.
+Do not pair a group, supergroup, or channel to work around a missing BotFather
+menu; the bundled setup flow is
+private-chat only, and non-private chat ids remain fail-closed to avoid session
+data leaks.
+Because the flat private chat has no per-session topic, flat idle markers carry
+a short session tag (`🟢 Agent idle · <tag>`, last six characters of the session
+id) so concurrent sessions stay distinguishable. The tag never appears on asks
+or in threaded/topic delivery, where the topic itself identifies the session.
+
+Unknown, expired, or restart-unvalidated callback aliases fail closed: the daemon
+sends guidance and does not guess a target session or action.
+
+#### Phone test guide (create / close / resume from Telegram)
+
+End-to-end manual check once `gjc notify setup` has paired your private chat:
+
+1. Run `gjc notify setup` and start or reload the Telegram provider supervisor.
+   The supervisor owns only the Telegram poller and presentation state.
+2. Send `/session_create path <repo-dir>`, `/session_create worktree <repo>
+   <branch>`, or `/session_create dir <newdir>`. The SDK lifecycle service submits
+   one canonical Broker create request; the bot reports the credential-free
+   outcome.
+3. `/session_recent` lists verified recent managed sessions, marks whether each
+   session is connected or only saved, and includes a resume command for saved
+   sessions.
+4. `/session_close <sessionId>` asks Broker lifecycle to close the exact managed
+   session and preserves history. Inside that session's Telegram topic, omit the
+   ID and use `/session_close`.
+5. `/session_resume <sessionId|prefix>` resolves verified managed history,
+   reattaches a live session or performs canonical Broker resume, and refuses
+   ambiguous prefixes. Inside an existing session topic, including an inactive
+   topic left by a stopped session, omit the ID and use `/session_resume`.
+
+Commands are accepted only from the paired chat. Duplicate Telegram updates and
+replayed topic reservations reuse their original request identity; they never
+allocate or spawn a second session.
+
+### Discord and Slack setup
+
+Discord and Slack use the same internal notification events and reply protocol as
+Telegram. Store only runtime credentials in local GJC settings or environment;
+never paste bot tokens, webhook URLs, transcripts, prompts, host paths, or raw logs
+into docs, tests, issues, or PR comments.
+
+Configuration keys:
+
+```yaml
+notifications:
+  enabled: true
+  discord:
+    botToken: "<local Discord bot token>"
+    applicationId: "<Discord application id>"
+    guildId: "<Discord guild id>"
+    parentChannelId: "<Discord parent channel id>"
+  slack:
+    botToken: "<local Slack bot token>"
+    appToken: "<local Slack app-level token>"
+    workspaceId: "<Slack workspace id>"
+    channelId: "<Slack channel id>"
+    authorizedUserId: "<Slack user id authorized for inbound replies and commands>"
+  redact: true
+```
+
+The bundled adapters intentionally render public-safe message bodies and return
+route metadata only for pending internal actions. They do not own polling,
+session scans, daemon locks, rate limits, or SDK lifecycle. Production transport
+senders should consume the adapter payloads and keep all credential-bearing HTTP
+or gateway details outside logged payloads.
+
+### Redaction
+
+`notifications.redact` strips sensitive content before remote delivery, but
+**asks are exempt**: an ask is an interactive prompt the human must read and
+answer remotely, so its `question` and `options` are always sent unredacted
+(otherwise it would be unanswerable). When redaction is enabled, `idle`
+summaries are removed and streamed content frames (`turn_stream`,
+`context_update`, `image_attachment`, `file_attachment`, `reasoning_summary`,
+`tool_activity`) are suppressed at their emit sites and in event replay. The
+content-free `awaiting_input` notice is still delivered. When redaction is
+disabled, all content is delivered unchanged.
+
+### Local `/notify`
+
+Inside a GJC session, `/notify` controls the current session only:
+
+- `/notify status` reports enabled/disabled state, daemon observation when known,
+  and redaction state without printing secrets;
+- `/notify off` disables the current session's notification endpoint and removes
+  its discovery record without mutating global Settings;
+- `/notify on` re-enables the current session when global setup is complete and
+  `GJC_NOTIFICATIONS=0` is not forcing opt-out.
+
+## Compatibility and migration
+
+### Rust and N-API compatibility
+
+The Rust `ActionNeeded`, `ServerMessage`, and `register_ask` APIs remain
+legacy-compatible and uncorrelated. Correlation is available through additive
+Rust workflow-frame decoding/current-reader APIs and the workflow registration
+path; consumers that need correlation must opt in explicitly. N-API likewise
+retains `registerAsk`, and adds `registerWorkflowGateAsk` for a correlated wire
+frame plus `registerArbitratedAsk` and `retireIfUnclaimed` for in-process
+presentation arbitration. The arbitration lease and all claim/receipt/epoch
+state remain private: these APIs do not create a public authority value.
+
+### Runtime and native addon release pairing
+
+The `@gajae-code/coding-agent` runtime and `@gajae-code/natives` native addon ship from the same source release at exact matching package versions. The native loader requires the matching version sentinel; mixed native/runtime versions are unsupported and must not claim SDK compatibility.
+
+### Migration from removed external transports
+
+The retired `--mode rpc`, `rpc-ui` and `bridge` transports have no replacement
+wire client. The existing `gjc sdk serve` relay remains discoverable CLI tooling,
+not an external SDK attachment API. Process-isolated controllers use Coordinator
+MCP, `gjc sdk session`, or a configured managed adapter. In-process applications
+use the [embedding SDK](./sdk-embedding.md).
