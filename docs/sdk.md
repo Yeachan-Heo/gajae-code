@@ -316,11 +316,29 @@ separate: they call `SessionLifecycleService` directly.
 ### Session checkpoint (Q30)
 
 `Q30` / `session.checkpoint` captures the transcript and the event-stream position in
-one step, so a client can replay history and then subscribe without a gap. It returns
-`{ checkpointToken, checkpoint, revisionId, issuedAt, expiresAt }`. Pass the token back
-to Q30, or as `input.checkpointToken` to Q01 (`transcript.list`), where it cannot be
-combined with a `cursor`. Q30 itself accepts no cursor; issue a fresh checkpoint on
-reconnect. A host that cannot capture both atomically returns `unavailable`.
+one step. It returns `{ checkpointToken, checkpoint, revisionId, issuedAt, expiresAt }`.
+`checkpoint` holds the position (`revision`, `generation`, `seq`) and whether the session
+was `idle`. A host that cannot capture both atomically returns `unavailable`.
+
+The checkpoint marks a position; delivering events from it is the client's job. To go
+from history to live events:
+
+1. Attach to the session and buffer the live events that arrive.
+2. Request the checkpoint, then read the transcript with Q01 (`transcript.list`), passing
+   the token as `input.checkpointToken`. It cannot be combined with a `cursor`.
+3. Send `event_replay` with `sinceGeneration` and `sinceSeq` from `checkpoint`.
+4. Discard buffered events at or before the checkpoint position. Merge the rest with the
+   replayed events, dropping duplicates by `generation` and `seq`. Events without a
+   position are live-only; keep them in arrival order.
+
+A `gap` in the response (`sequence_gap` or `generation_reset`) means the replay is
+incomplete. Repeat from step 2 and re-run the queries listed in `gap.resyncQueries`.
+
+A token is single-use, bound to its connection, and valid until `expiresAt`. Q30 takes no
+cursor; given an unused token as `input.checkpointToken`, it returns a new token for the
+current connection at the original position. Issue a fresh checkpoint on reconnect.
+`gjc sdk session tail` uses this attach, checkpoint, replay, and merge order, and reports
+a gap as `retention_gap`.
 
 ### Session-local control lifetime
 
@@ -2076,6 +2094,7 @@ BotFather toggle.
 Supported reply paths:
 
 - tap an inline button on an ask notification;
+- use Telegram's reply on an ask message and type the answer, with or without topics;
 - reply inside the session's thread/topic (replies are thread-native; the
   topic identifies the session, so no session tag is needed). This replaces the removed
   `/answer <session-tag> <answer>` command.
@@ -2101,11 +2120,11 @@ in @BotFather > Bot Settings > Threads Settings for free-text replies and sessio
 commands.` Pairing is private-only, so flat delivery stays within the user's own
 private DM.
 
-Flat fallback keeps outbound notifications and inline-button answers working, but
-plain free-text never guesses from the global pending-ask set. Free-text replies
-and `/verbose`/`/lean`/`/verbosity`/`/redact` commands are thread-native and
-require Threaded Mode/topic routing. Enable Threaded Mode in @BotFather > Bot
-Settings > Threads Settings when you need free-text replies or session commands.
+In the flat chat, answer an ask with its inline buttons, or use Telegram's reply on the
+ask message and type the answer. `/session_*`, `/rich`, and `/toolactivity` commands also
+work there. Prompts and per-session commands such as `/verbose`, `/lean`, `/verbosity`,
+and `/redact` require Threaded Mode/topic routing; enable it in
+@BotFather > Bot Settings > Threads Settings.
 Do not pair a group, supergroup, or channel to work around a missing BotFather
 menu; the bundled setup flow is
 private-chat only, and non-private chat ids remain fail-closed to avoid session

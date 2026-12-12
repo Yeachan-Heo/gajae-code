@@ -100,8 +100,8 @@ menu to appear through the Bot API. The safe fallback is to continue setup with 
 private DM pairing: choose `skip` in the interactive prompt (or use
 `--token <botToken> --chat-id <chatId>` for non-interactive setup). GJC will save
 `threaded=unverified`/`threaded=unknown`, try topics at runtime when possible,
-and otherwise deliver flat to the paired private chat with outbound notifications
-and inline ask buttons only plus the one-time nudge shown below.
+and otherwise deliver flat to the paired private chat, where pending asks can still be
+answered, with the one-time nudge shown below.
 
 Setup verification is capability verification, not a delivery guarantee: even when
 setup reports `threaded=verified`, the first runtime `createForumTopic` for the
@@ -119,8 +119,8 @@ The final setup line reports a `threaded=` status:
   was true during setup);
 - `threaded=unverified`: Threaded Mode was off and you skipped, or setup ran
   non-interactively; setup is saved, topics are attempted when available, and
-  runtime delivery falls back to the paired flat private chat with outbound
-  notifications and inline ask buttons only when Telegram refuses topic creation;
+  runtime delivery falls back to the paired flat private chat, for notifications and
+  ask answers, when Telegram refuses topic creation;
 - `threaded=unknown`: the Telegram response did not include `has_topics_enabled`,
   so capability could not be verified.
 
@@ -286,17 +286,12 @@ on that session connection. A non-capable or older third-party client receives
 the non-actionable `action_unavailable` diagnostic instead of a controlled ask
 with stripped option buttons, so it cannot be left with unusable controls.
 
-Flat private chat is notification-only plus inline ask buttons. It is not a
-free-text chat surface: replies typed as normal messages and session commands such
-as `/verbose`, `/lean`, `/verbosity`, and `/redact` require Threaded Mode/topic
-routing.
-
-Flat private-chat fallback preserves outbound notifications and inline-button
-answers, but it cannot provide a separate Telegram topic per
-session. Free-
-text replies and in-topic config commands depend on topic routing, so enable
-Threaded Mode in @BotFather > Bot Settings > Threads Settings when you need
-multi-session reply separation or session commands from Telegram. Do not
+The flat private chat delivers notifications and takes answers to pending asks: tap an
+inline button, or use Telegram's reply on the ask message and type the answer.
+`/session_*`, `/rich`, and `/toolactivity` commands also work there. Prompts and
+per-session commands such as `/verbose`, `/lean`, `/verbosity`, and `/redact` require a
+topic per session, so enable
+Threaded Mode in @BotFather > Bot Settings > Threads Settings when you need them. Do not
 pair a group, supergroup, or channel as a substitute: setup intentionally accepts
 only a private DM, and hand-edited non-private chat ids remain fail-closed to
 avoid leaking session data. If you specifically want group topics, create a
@@ -324,8 +319,8 @@ does not affect assistant output, ask prompts, or session notifications.
 Reply paths:
 
 - tap an inline button on an ask notification;
-- reply in the session topic with free text when forum-topic routing is
-  available;
+- use Telegram's reply on an ask message and type the answer, with or without topics;
+- send free text in the session topic when forum-topic routing is available;
 - send in-topic config commands:
   - `/verbose` — per-tool-turn assistant text (and opt-in live streaming)
   - `/lean` — settled assistant answer when the agent reaches idle, plus immediate ask lead-ins (default; no intermediate tool-turn flood)
@@ -425,9 +420,9 @@ pairing; this is supported. GJC cannot enable Threaded Mode through the Bot API,
 and no paid/Stars option is required just to receive flat private-chat
 notifications. When `createForumTopic` is refused for the paired chat, the daemon
 falls back to flat delivery in the paired private chat and posts a one-time nudge
-that points to @BotFather > Bot Settings > Threads Settings. Flat fallback is
-limited to outbound notifications and inline ask buttons; free-text replies and
-session commands require Threaded Mode/topic routing.
+that points to @BotFather > Bot Settings > Threads Settings. Flat fallback carries
+notifications and answers to pending asks; prompts and per-session commands require
+Threaded Mode/topic routing.
 
 ### Managed adapter lacks ask controls
 
