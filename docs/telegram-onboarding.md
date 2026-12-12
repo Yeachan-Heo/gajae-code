@@ -327,7 +327,9 @@ does not affect assistant output, ask prompts, or session notifications.
 Reply paths:
 
 - tap an inline button on an ask notification;
-- use Telegram's reply on an ask message and type the answer, with or without topics;
+- use Telegram's reply on an ask message and type the answer, with or without topics.
+  Without topics, a card sent before the notification daemon restarted no longer accepts
+  a reply; use the card the daemon sends again for the open ask;
 - send free text in the session topic when forum-topic routing is available;
 - send in-topic config commands:
   - `/verbose` — per-tool-turn assistant text (and opt-in live streaming)
