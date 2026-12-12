@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { SubsessionParentConnection } from "./lifecycle/parent-connection";
+import type { CreateAgentSessionOptions } from "./session";
 import { sanitizeTurnResultContent, type TurnResultPage } from "./turn-result";
 
 /** Public references never confer authority outside the service that issued them. */
@@ -129,18 +130,34 @@ function digest(value: unknown): string {
 export class SubsessionService {
 	readonly #authority: SubsessionParentAuthority;
 	readonly #connection: SubsessionParentConnection;
+	readonly #mayPersistChildren: boolean;
 	readonly #children = new Map<string, ChildRecord>();
 	readonly #spawns = new Map<string, { digest: string; result?: Promise<SubsessionReceipt> }>();
 	#disposed = false;
 	#disposal: Promise<readonly SubsessionReceipt[]> | undefined;
 
-	constructor(authority: SubsessionParentAuthority, connection: SubsessionParentConnection) {
+	constructor(
+		authority: SubsessionParentAuthority,
+		connection: SubsessionParentConnection,
+		options: Pick<CreateAgentSessionOptions, "sessionManager" | "allowPersistedChildren">,
+	) {
 		this.#authority = authority;
 		this.#connection = connection;
+		// Bootstrap must supply the resolved parent manager, not a caller-selected
+		// session ID. Missing persistence evidence fails closed. Snapshot consent
+		// so later config/object mutations cannot silently change privacy policy.
+		this.#mayPersistChildren =
+			options.sessionManager?.getSessionFile() !== undefined || options.allowPersistedChildren === true;
 	}
 
 	spawn(input: SubsessionSpawnInput): Promise<SubsessionReceipt> {
 		this.#assertOpen();
+		if (!this.#mayPersistChildren) {
+			throw new SubsessionError(
+				"unavailable",
+				"This parent does not save its session. Hosted children save transcripts and remain discoverable. Restart with --allow-persisted-children to explicitly consent, or use a saved parent session.",
+			);
+		}
 		const request: SubsessionSpawnInput = {
 			requestKey: text(input.requestKey, 256, "requestKey"),
 			prompt: text(input.prompt, 1_000_000, "prompt"),

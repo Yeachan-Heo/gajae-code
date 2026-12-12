@@ -241,6 +241,7 @@ describe("persistent parent Broker connection", () => {
 				},
 			},
 			connection,
+			{ allowPersistedChildren: true },
 		);
 		try {
 			await Promise.all([

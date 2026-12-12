@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { TempDir } from "@gajae-code/utils";
+import { parseArgs } from "../src/cli/args";
+import type { CreateAgentSessionOptions } from "../src/sdk/session";
 import {
 	SubsessionService as Service,
 	type SubsessionChild,
@@ -6,6 +9,7 @@ import {
 	type SubsessionTurn,
 } from "../src/sdk/subsession-service";
 import type { TurnResultPage } from "../src/sdk/turn-result";
+import { SessionManager } from "../src/session/session-manager";
 
 function childFixture(sessionId: string) {
 	const initialTurn = Object.freeze({
@@ -73,23 +77,98 @@ const seed = { requestKey: "tool-call-1", prompt: "Investigate." };
 
 /** Unit fixtures model a live connection; transport lifetime is covered separately. */
 class SubsessionService extends Service {
-	constructor(authority: SubsessionParentAuthority) {
+	constructor(
+		authority: SubsessionParentAuthority,
+		options: Pick<CreateAgentSessionOptions, "sessionManager" | "allowPersistedChildren"> = {
+			allowPersistedChildren: true,
+		},
+	) {
 		let connected = false;
-		super(authority, {
-			async connect() {
-				connected = true;
+		super(
+			authority,
+			{
+				async connect() {
+					connected = true;
+				},
+				assertCurrent() {
+					if (!connected) throw new Error("Disconnected parent");
+				},
+				async close() {
+					connected = false;
+				},
 			},
-			assertCurrent() {
-				if (!connected) throw new Error("Disconnected parent");
-			},
-			async close() {
-				connected = false;
-			},
-		});
+			options,
+		);
 	}
 }
 
 describe("SubsessionService ownership and observation", () => {
+	test("no-session spawn requires trusted consent before connecting or launching", async () => {
+		let launches = 0;
+		const service = new SubsessionService(
+			{
+				spawn: async () => {
+					launches++;
+					return childFixture("private").child;
+				},
+			},
+			{},
+		);
+		expect(() => service.spawn(seed)).toThrow("--allow-persisted-children");
+		expect(launches).toBe(0);
+	});
+
+	test("payload cannot opt into persisted children", () => {
+		const service = new SubsessionService({ spawn: async () => childFixture("private").child }, {});
+		const payload = { ...seed, allowPersistedChildren: true, sessionManager: { getSessionFile: () => "saved" } };
+		expect(() => service.spawn(payload)).toThrow("--allow-persisted-children");
+	});
+
+	test("explicit CLI consent allows admission but cannot bypass authority gates", async () => {
+		const parsed = parseArgs(["--no-session", "--allow-persisted-children"]);
+		const service = new SubsessionService({ spawn: async () => childFixture("consented").child }, parsed);
+		expect((await service.spawn(seed)).sessionId).toBe("consented");
+		const denied = new SubsessionService(
+			{
+				spawn: async () => {
+					throw new Error("root capacity reached");
+				},
+			},
+			parsed,
+		);
+		await expect(denied.spawn(seed)).rejects.toThrow("root capacity reached");
+	});
+
+	test("consent is snapshotted and not enabled by later option mutation", () => {
+		const options = { allowPersistedChildren: false };
+		const service = new SubsessionService({ spawn: async () => childFixture("private").child }, options);
+		options.allowPersistedChildren = true;
+		expect(() => service.spawn(seed)).toThrow("--allow-persisted-children");
+	});
+
+	test("flag text in prompts or inline false cannot silently grant consent", () => {
+		for (const args of [["--", "--allow-persisted-children"], ["Please use --allow-persisted-children"]]) {
+			const service = new SubsessionService({ spawn: async () => childFixture("private").child }, parseArgs(args));
+			expect(() => service.spawn(seed)).toThrow("--allow-persisted-children");
+		}
+		expect(() => parseArgs(["--allow-persisted-children=false"])).toThrow("does not accept a value");
+	});
+
+	test("a saved parent needs no additional consent, an in-memory parent does", async () => {
+		using temp = TempDir.createSync("@gjc-consent-saved-");
+		const saved = SessionManager.create(temp.path(), SessionManager.explicitDestination(temp.path()));
+		const service = new SubsessionService(
+			{ spawn: async () => childFixture("saved").child },
+			{ sessionManager: saved },
+		);
+		expect((await service.spawn(seed)).sessionId).toBe("saved");
+		const memory = new SubsessionService(
+			{ spawn: async () => childFixture("private").child },
+			{ sessionManager: SessionManager.inMemory() },
+		);
+		expect(() => memory.spawn(seed)).toThrow("does not save its session");
+	});
+
 	test("two children have distinct handles; another parent cannot borrow either handle", async () => {
 		const first = childFixture("first");
 		const second = childFixture("second");

@@ -502,6 +502,9 @@ function resolveAgentRosterLabel(label: string | undefined, agentId: string, dis
 }
 // Types
 export interface CreateAgentSessionOptions {
+	/** Trusted per-invocation consent for saved children of an in-memory parent. Default: false.
+	 * Internal until production subsession bootstrap is wired; never inherited from settings or child payloads. */
+	allowPersistedChildren?: boolean;
 	/** @internal Broker-owned child gate, constructed before SDK host registration. */
 	inheritedContext?: InheritedContextGate;
 	/** Broker-owned temporary session; retained on runtime registration. */

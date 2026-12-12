@@ -1804,6 +1804,7 @@ async function buildSessionOptions(
 ): Promise<{ options: CreateAgentSessionOptions }> {
 	const options: CreateAgentSessionOptions = {
 		cwd: parsed.cwd ?? getProjectDir(),
+		allowPersistedChildren: parsed.allowPersistedChildren === true,
 	};
 	if (parsed.mcpConfig !== undefined) {
 		options.mcpConfigPath = parsed.mcpConfig;

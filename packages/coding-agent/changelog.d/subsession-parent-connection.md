@@ -1,5 +1,7 @@
 ### Changed
 
+- Gate internal saved-child admission for in-memory parents on trusted invocation-only consent, before enrollment or launch. The hidden `--allow-persisted-children` parser forwards consent to SDK options; production service factory/bootstrap, Router capabilities and public help remain pending, so production spawn is not yet functional.
+
 - Add private connection-owned child close through the existing exact substrate cleanup. Foreign/revoked leases and payload authority are rejected; concurrent/repeated close is idempotent, and uncertain release retains the root capacity slot. Public close and master admission are unchanged.
 
 - Add internal persistent parent-to-Broker connection ownership and distinct parent spawn admission through the existing driver. Socket loss or replacement revokes the parent lease; payload identities never confer ownership. A private single-use inherited-context barrier blocks child turns until persisted credential authority and effective tool restrictions are installed. Parent launches drop Broker-ambient credentials, and failed installation closes the exact child. A durable four-host root cap counts starting, idle and closing children until proven release. Seed cancellation is bound to the owning lease and exact run, including revocation during acceptance; unrelated successor turns cannot be aborted. Router attachment, public turn controls and master spawn admission remain unchanged. Native positive-path support depends on #8378; production tool integration remains pending.

@@ -323,6 +323,18 @@ attachment cannot re-adopt a child. Public `session.close`, master admission and
 their existing lifecycle semantics are unchanged. This Broker-only operation
 adds no native host frame or public schema version.
 
+The service's persistence gate snapshots the resolved parent session manager and
+trusted `CreateAgentSessionOptions.allowPersistedChildren` at construction. An
+in-memory parent cannot spawn a saved child without explicit consent; rejection
+happens before Broker enrollment or admission and explains transcript persistence
+and discoverability. Saved parents need no additional consent. CLI parsing accepts
+the invocation-only `--allow-persisted-children` switch, but it is intentionally
+hidden from help/catalogs until production bootstrap is connected. Environment,
+settings and spawn payloads cannot grant consent. **Production subsession spawn is
+not yet functional:** the production factory must pass the resolved parent manager
+and invocation options into the service. This gate does not bypass any Broker
+ownership, policy, context or capacity checks. Print/ACP consent remains deferred.
+
 This is additive internal wire only, not a public operation/schema or wire-version
 change. The native positive path depends on #8378 (`parent_capability_verify_v1`
 and `inherited_context_install_v1`); an older native host fails closed. The scoped
