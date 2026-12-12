@@ -498,7 +498,8 @@ Related vars:
 | `GJC_PYTHON_SKIP_CHECK`    | If `1`, skips Python interpreter availability checks (subprocess runner still starts on demand)                     |
 | `GJC_PYTHON_INTEGRATION`   | If `1`, opts gated integration tests in (e.g. `python-runner.integration.test.ts`) into running against real Python |
 | `GJC_PYTHON_IPC_TRACE`     | If `1`, logs NDJSON frames exchanged with the Python runner subprocess                                              |
-| `VIRTUAL_ENV`             | Highest-priority venv path for Python runtime resolution                                                            |
+| `VIRTUAL_ENV`             | Highest-priority venv path for Python runtime resolution. A project `.env` value selects the interpreter only when it names the project's own `.venv` or `venv` and that directory passes the on-disk check; it still reaches commands |
+| `CONDA_PREFIX`            | Conda environment path for Python runtime resolution, used when `VIRTUAL_ENV` selects nothing. A project `.env` value does not select the interpreter; it still reaches commands |
 
 Extra conditional behavior:
 
