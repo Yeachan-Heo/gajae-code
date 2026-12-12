@@ -79,6 +79,21 @@ function recoverableRecord(
 }
 
 describe("compactCrashIndex", () => {
+	it("recovers a base-produced v2 folded-header record without a journal event", async () => {
+		const paths = await tempPaths();
+		// Produced by 8efbdc6523ef4d602ba72fad5555bb6dfabef146, not the current normalizer.
+		const fingerprint = "97ad19b3ab35bf4219043f8e229f99a7";
+		await Bun.write(
+			paths.crashLog,
+			"2026-08-11T12:00:00.000Z pid=1 [Uncaught Exception] Error: token:\n  «redacted»\n  base-second-canary\ngjc-crash-record.v1 fp:97ad19b3ab35bf4219043f8e229f99a7 fpv:2 id:0000000000000787\n\n",
+		);
+		const recovered = await compactCrashIndex({ paths, now: NOW });
+		expect(recovered.signatures[fingerprint]?.lifetimeCount).toBe(1);
+		expect(recovered.signatures[fingerprint]?.fpv).toBe(2);
+		expect(recovered.signatures[fingerprint]?.messageClass).not.toContain("base-second-canary");
+		expect((await compactCrashIndex({ paths, now: NOW })).signatures[fingerprint]?.lifetimeCount).toBe(1);
+	});
+
 	it("counts every journaled occurrence exactly once, including across repeated compactions", async () => {
 		const paths = await tempPaths();
 		for (let index = 0; index < 5; index++)
@@ -275,6 +290,27 @@ describe("compactCrashIndex", () => {
 			retainedCount: 1,
 			lastRecordId: id,
 			lastAppendRecordId: id,
+		});
+	});
+
+	it("recovers a persisted multiline v1 Cookie record without a journal", async () => {
+		const paths = await tempPaths();
+		const message = "Cookie:\n  «redacted»\n  legacy-continuation";
+		const headline = `Error: ${message}`;
+		const stack = `${headline}\n    at recovered (packages/coding-agent/src/crash/recovery.ts:1:1)`;
+		// Frozen pre-folded-header normalizer output, not computed by the validator under test.
+		const fingerprint = "34f8a52849b75f53d848f038fc9bc2c8";
+		const id = recordId(203);
+		await fs.writeFile(
+			paths.crashLog,
+			`2026-08-11T12:00:00.000Z pid=1 [Uncaught Exception] ${headline}\n${stack}\n${formatCrashRecordMarker(fingerprint, 1, id)}\n\n`,
+		);
+		const index = await compactCrashIndex({ paths, now: NOW });
+		expect(index.signatures[fingerprint]).toMatchObject({
+			fpv: 1,
+			lifetimeCount: 1,
+			retainedCount: 1,
+			lastRecordId: id,
 		});
 	});
 

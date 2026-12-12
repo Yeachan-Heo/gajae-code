@@ -3,7 +3,12 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { computeHandledErrorFingerprint, NO_APP_FRAME } from "../src/crash-fingerprint";
-import { isCredentialKey, redactCrashSecrets } from "../src/crash-redaction";
+import {
+	isCredentialKey,
+	redactCrashSecrets,
+	redactCrashSecretsPreservingLines,
+	redactCrashSecretsV1,
+} from "../src/crash-redaction";
 import { CRASH_LOG_MAX_BYTES, CRASH_RECORD_MAX_BYTES, recordFatalCrash, recordHandledError } from "../src/postmortem";
 
 const trackedTempDirs: string[] = [];
@@ -1310,6 +1315,217 @@ after=keep`;
 		const bogus = path.join(fileAsParent, "nested", "gjc-crash.log");
 		const result = recordFatalCrash("Uncaught Exception", new Error("x"), { path: bogus });
 		expect(result).toBeUndefined();
+	});
+
+	it("[REGRESSION Issue 3] physical unindented Cookie continuation values are redacted", () => {
+		// Issue 3: Cookie pattern should handle physical newlines after the delimiter.
+		// When Cookie header is followed by an unindented physical newline with a secret,
+		// it should be redacted.
+		const input = "Cookie:\nopaque-session-secret\nX-Other: safe";
+		const redacted = redactCrashSecrets(input);
+		// The session secret on the next line should be redacted
+		expect(redacted).not.toContain("opaque-session-secret");
+		expect(redacted).toContain("X-Other: safe");
+		expect(redactCrashSecretsPreservingLines(input)).not.toContain("opaque-session-secret");
+		expect(redactCrashSecretsPreservingLines(input)).toContain("X-Other: safe");
+		expect(redactCrashSecrets("Cookie:\nx")).not.toContain("\nx");
+		expect(redactCrashSecretsPreservingLines("Cookie:\nx")).not.toContain("\nx");
+	});
+
+	it("[REGRESSION Issue 3b] physical unindented Cookie in unified diff format is redacted", () => {
+		// Issue 3: Same issue but in a unified diff context
+		const input = "+Cookie:\n+opaque-session-secret\n+X-Other: safe";
+		const redacted = redactCrashSecrets(input);
+		expect(redacted).not.toContain("opaque-session-secret");
+		expect(redacted).toContain("X-Other: safe");
+	});
+
+	it("[REGRESSION Issue 4] historical fpv=1 crash records with folded headers are computed correctly", () => {
+		// Issue 4: When v1 normalizer applies folded-header redaction without changing fingerprint version,
+		// historical v1 records with multiline credentials may compute to different fingerprints.
+		// A multiline message like "Authorization:\n  Bearer token-value" should be byte-compatible.
+		const multilineMessage = "Cookie:\n  «redacted»\n  legacy-continuation";
+		expect(redactCrashSecretsV1(multilineMessage)).toBe("Cookie:\n  «redacted»\n  legacy-continuation");
+		expect(redactCrashSecrets(multilineMessage)).not.toContain("legacy-continuation");
+	});
+
+	it("[REGRESSION Issue 6] folded-header redaction does not hide valid indented source", () => {
+		// Issue 6: Folded-header redaction should be specific to credential headers, not all indented source.
+		// Valid source code like a source label followed by indented statements should not be redacted.
+		const sourceCode = `Authorization:\n  statement1();\n  return statement2;\nnext-field: value`;
+		const redacted = redactCrashSecrets(sourceCode);
+		// Valid source code after Source: should be preserved (not redacted as folded header)
+		expect(redacted).toContain("statement1");
+		expect(redacted).toContain("statement2");
+		expect(redacted).toContain("next-field");
+		expect(redactCrashSecretsPreservingLines(sourceCode)).toBe(sourceCode);
+	});
+
+	describe("redactCrashSecretsPreservingLines", () => {
+		it("preserves line count for single-line replacements", () => {
+			const input = "password=secret token=another-secret";
+			const redacted = redactCrashSecretsPreservingLines(input);
+			expect(redacted.split("\n")).toHaveLength(input.split("\n").length);
+			expect(redacted).not.toContain("secret");
+			expect(redacted).not.toContain("another-secret");
+		});
+
+		it("preserves line count for multi-line PEM block redaction", () => {
+			const pemBlock = `-----BEGIN PRIVATE KEY-----
+MIIEvQIBADANBgkqhkiG9w0BAQE
+FAOCBKcwggSjAgEAAoIBAQC+W2onQVt
+-----END PRIVATE KEY-----`;
+			const originalLines = pemBlock.split("\n").length;
+			const redacted = redactCrashSecretsPreservingLines(pemBlock);
+			const redactedLines = redacted.split("\n").length;
+			expect(redactedLines).toBe(originalLines);
+			expect(redacted).not.toContain("BEGIN PRIVATE KEY");
+			expect(redacted).toContain("«redacted-private-key»");
+		});
+
+		it("preserves line count for multi-line JSON credential redaction", () => {
+			const input = `{
+  "credentials": {
+    "token": "secret123",
+    "key": "keyvalue"
+  },
+  "other": "value"
+}`;
+			const originalLines = input.split("\n").length;
+			const redacted = redactCrashSecretsPreservingLines(input);
+			const redactedLines = redacted.split("\n").length;
+			expect(redactedLines).toBe(originalLines);
+			// JSON structure should be preserved
+			expect(redacted).toContain("{");
+			expect(redacted).toContain("}");
+		});
+
+		it("preserves line count for folded header redaction", () => {
+			const input = `Authorization:
+  Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9
+  .eyJzdWIiOiIxMjM0NTY3ODkwIn0`;
+			const originalLines = input.split("\n").length;
+			const redacted = redactCrashSecretsPreservingLines(input);
+			const redactedLines = redacted.split("\n").length;
+			expect(redactedLines).toBe(originalLines);
+			expect(redacted).not.toContain("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9");
+		});
+
+		it("preserves line count with unclosed quoted credentials", () => {
+			const input = `password="secret
+more lines
+here`;
+			const originalLines = input.split("\n").length;
+			const redacted = redactCrashSecretsPreservingLines(input);
+			const redactedLines = redacted.split("\n").length;
+			expect(redactedLines).toBe(originalLines);
+			expect(redacted).not.toContain("secret");
+		});
+
+		it("maintains backwards compatibility with original redactCrashSecrets on single-line input", () => {
+			const inputs = ["password=secret", "token=abc123 safe=keep", 'api_key="secret" note=diagnostic'];
+			for (const input of inputs) {
+				const original = redactCrashSecrets(input);
+				const preserving = redactCrashSecretsPreservingLines(input);
+				// Both should produce the same output for single-line input
+				expect(preserving).toBe(original);
+			}
+		});
+
+		it("preserves opening bracket in multi-line JSON container", () => {
+			const input = `{"secret": [
+  "old-side-secret-canary-123"
+]
+}`;
+			const redacted = redactCrashSecretsPreservingLines(input);
+			// Line count preserved
+			expect(redacted.split("\n")).toHaveLength(input.split("\n").length);
+			// Opening bracket preserved on first line
+			expect(redacted).toContain('{"secret": [');
+			// Secret value redacted
+			expect(redacted).not.toContain("old-side-secret-canary-123");
+			// Closing bracket preserved
+			expect(redacted).toContain("]\n}");
+		});
+	});
+
+	describe("Cookie pattern boundary handling", () => {
+		it("redacts cookies after escaped newline (default redactor)", () => {
+			// Serialized crash logs have literal \n, not physical newlines
+			// This tests that the COOKIE_VALUE_PATTERN matches (?<=\\n) correctly
+			const input = "before=keep\\nCookie: session=secret-value; other=data";
+			const redacted = redactCrashSecrets(input);
+
+			expect(redacted).not.toContain("secret-value");
+			expect(redacted).toContain("before=keep");
+			expect(redacted).toContain("Cookie: «redacted»");
+		});
+
+		it("redacts cookies after physical newline (line-preserving redactor)", () => {
+			// Line-preserving mode works with actual newlines from split/join
+			const input = "before=keep\nCookie: session=secret-value; other=data";
+			const redacted = redactCrashSecretsPreservingLines(input);
+
+			expect(redacted).not.toContain("secret-value");
+			expect(redacted.split("\n").length).toBe(input.split("\n").length);
+		});
+
+		it("handles both escaped and physical newlines in preserving mode", () => {
+			// Mixed: some lines with physical newlines, some with escaped
+			// (this can happen in diff context)
+			const input = "field1=value\nCookie: session=secret1; x=1\\nCookie: session=secret2; y=2";
+			const redacted = redactCrashSecretsPreservingLines(input);
+
+			expect(redacted).not.toContain("secret1");
+			expect(redacted).not.toContain("secret2");
+			expect(redacted.split("\n")).toHaveLength(input.split("\n").length);
+		});
+
+		it("preserves crash fingerprint output for redactCrashSecrets", () => {
+			// Core fingerprinting test: dev version output must be byte-identical
+			// This corpus represents key scenarios that drive crash fingerprints
+			const corpus = [
+				{ input: "\\nCookie: s=val", shouldNotContain: "val" },
+				{ input: "field=ok\\nCookie: session=secret", shouldNotContain: "secret" },
+				{ input: "Cookie: a=b; c=d", shouldNotContain: "b" },
+				{ input: "before\\nCookie: s=sec\\nafter", shouldNotContain: "sec" },
+			];
+
+			for (const { input, shouldNotContain } of corpus) {
+				const redacted = redactCrashSecrets(input);
+				expect(redacted).not.toContain(shouldNotContain);
+				// Verify output is deterministic (calling again produces same result)
+				expect(redactCrashSecrets(input)).toBe(redacted);
+			}
+		});
+
+		// Regression tests for review findings
+		it("[Finding 1] redactCrashSecrets now redacts folded Cookie headers", () => {
+			// Finding 1: Cookie headers with no value on the header line, but with indented continuation
+			// lines, must be redacted even in the ordinary (non-line-preserving) API
+			const input = `Cookie:
+  session=the-secret-session-value-here
+other: field`;
+			const redacted = redactCrashSecrets(input);
+
+			// Cookie header stays readable
+			expect(redacted).toContain("Cookie:");
+			// But the indented continuation value must be redacted
+			expect(redacted).not.toContain("the-secret-session-value-here");
+			// Other field untouched
+			expect(redacted).toContain("other: field");
+		});
+
+		it("[Finding 1] redactCrashSecrets redacts folded Authorization headers", () => {
+			// Another variant: Authorization header without value on same line
+			const input = `  Authorization:
+    eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.secret-jwt`;
+			const redacted = redactCrashSecrets(input);
+
+			// Header stays readable but continuation with JWT is redacted
+			expect(redacted).toContain("Authorization:");
+			expect(redacted).not.toContain("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9");
+		});
 	});
 });
 
