@@ -1786,18 +1786,28 @@ export class CommandController {
 		]);
 		if (this.ctx.isStopped?.()) return;
 		if (choice === shareOption) {
+			const onBranch =
+				this.ctx.session === session &&
+				session.sessionManager.getSessionId() === audit.record.sourceSessionId &&
+				session.sessionManager.getBranch().some(entry => {
+					if (entry.type !== "custom" || entry.customType !== FRESH_AUDIT_ENTRY_TYPE) return false;
+					const data = entry.data as FreshAuditEntryData | undefined;
+					return data?.artifact === audit.artifact && data.bundleHash === audit.record.bundleHash;
+				});
+			if (!onBranch || session.isStreaming) {
+				this.ctx.showError(
+					`Could not share ${audit.artifact}: the audited branch is no longer active or a response is streaming.`,
+				);
+				return;
+			}
+			// The message reaches the agent's context before it is written to the transcript, so a
+			// failed send is reported as not shared only when the context did not gain it.
+			const isShared = (message: (typeof session.messages)[number]) =>
+				message.role === "custom" &&
+				message.customType === FRESH_AUDIT_SHARED_MESSAGE_TYPE &&
+				message.content === markdown;
+			const sharedBefore = session.messages.filter(isShared).length;
 			try {
-				const onBranch =
-					this.ctx.session === session &&
-					session.sessionManager.getSessionId() === audit.record.sourceSessionId &&
-					session.sessionManager.getBranch().some(entry => {
-						if (entry.type !== "custom" || entry.customType !== FRESH_AUDIT_ENTRY_TYPE) return false;
-						const data = entry.data as FreshAuditEntryData | undefined;
-						return data?.artifact === audit.artifact && data.bundleHash === audit.record.bundleHash;
-					});
-				if (!onBranch || session.isStreaming) {
-					throw new Error("The audited branch is no longer active or a response is streaming.");
-				}
 				await session.sendCustomMessage(
 					{
 						customType: FRESH_AUDIT_SHARED_MESSAGE_TYPE,
@@ -1807,11 +1817,24 @@ export class CommandController {
 					},
 					{ deliverAs: "nextTurn" },
 				);
-				if (this.ctx.isStopped?.()) return;
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				const reason = operatorErrorMessage(error, message);
+				this.ctx.showError(
+					session.messages.filter(isShared).length > sharedBefore
+						? `Shared ${audit.artifact} with the agent, but it was not saved to the transcript: ${reason}`
+						: `Could not share ${audit.artifact}: ${reason}`,
+				);
+				return;
+			}
+			if (this.ctx.isStopped?.()) return;
+			try {
 				this.ctx.rebuildChatFromMessages("reconcile-same-transcript");
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
-				this.ctx.showError(`Could not share ${audit.artifact}: ${operatorErrorMessage(error, message)}`);
+				this.ctx.showError(
+					`Shared ${audit.artifact} with the agent, but the chat view was not refreshed: ${operatorErrorMessage(error, message)}`,
+				);
 				return;
 			}
 		}

@@ -1479,6 +1479,44 @@ describe("fresh-audit publication and sharing", () => {
 		expect(JSON.stringify(mock.calls.at(-1)?.context.messages)).not.toContain(VERDICT.premise_assessment);
 	});
 
+	it("reports a share that reached the agent when saving or redrawing it fails", async () => {
+		await submit();
+		setThemeInstance(await loadTestTheme());
+		const persist = vi.spyOn(ctx.sessionManager, "appendCustomMessageEntry").mockImplementationOnce(() => {
+			throw new Error("disk full");
+		});
+		const tui = view(options => options[0]);
+		await tui.command.handleFreshAuditCommand("");
+		persist.mockRestore();
+		const [prior] = auditEntries(ctx.session);
+		expect(tui.showError).toHaveBeenCalledWith(
+			expect.stringMatching(/^Shared .* but it was not saved to the transcript: .*disk full/),
+		);
+		// The agent still receives what the error said was shared.
+		await ctx.session.prompt("Apply the suggested fix");
+		expect(JSON.stringify(mock.calls.at(-1)?.context.messages)).toContain(prior.artifact);
+
+		const redraw = view(options => options[0]);
+		redraw.rebuildChatFromMessages.mockImplementation(() => {
+			throw new Error("render failed");
+		});
+		await redraw.command.handleFreshAuditCommand("");
+		expect(redraw.showError).toHaveBeenCalledWith(
+			expect.stringMatching(/^Shared .* but the chat view was not refreshed: .*render failed/),
+		);
+		const [, second] = auditEntries(ctx.session);
+		expect(
+			ctx.sessionManager
+				.getBranch()
+				.some(
+					entry =>
+						entry.type === "custom_message" &&
+						entry.customType === FRESH_AUDIT_SHARED_MESSAGE_TYPE &&
+						String(entry.content).includes(second.artifact),
+				),
+		).toBe(true);
+	});
+
 	it("refuses to share a saved audit after the selector leaves its audited branch", async () => {
 		await submit();
 		setThemeInstance(await loadTestTheme());
