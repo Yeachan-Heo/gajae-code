@@ -1,24 +1,24 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import { Agent, type AgentMessage, type AgentTool } from "@gajae-code/agent-core";
-import type { ToolCall } from "@gajae-code/ai";
-import { createMockModel, registerMockApi } from "@gajae-code/ai/providers/mock";
+import type { Message, ToolCall } from "@gajae-code/ai";
+import { createMockModel, type MockHandler, registerMockApi } from "@gajae-code/ai/providers/mock";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { convertToLlm } from "@gajae-code/coding-agent/session/messages";
-import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import { SessionAppendPersistenceError, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import { TempDir } from "@gajae-code/utils";
 import { z } from "zod";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { mulberry32 } from "./helpers/seeded-random";
 
 registerMockApi();
 
-type IrcRecord = AgentMessage & { customType: string; content: unknown };
+type IrcRecord = Extract<AgentMessage, { role: "custom" }>;
 
 function ircRecords(messages: readonly AgentMessage[]): IrcRecord[] {
 	return messages.filter(
-		(message): message is IrcRecord =>
-			message.role === "custom" && String((message as { customType?: unknown }).customType).startsWith("irc:"),
+		(message): message is IrcRecord => message.role === "custom" && message.customType.startsWith("irc:"),
 	);
 }
 
@@ -45,6 +45,7 @@ function incomingLabels(messages: readonly AgentMessage[]): string[] {
 }
 
 const sessions: AgentSession[] = [];
+const tempDirs: TempDir[] = [];
 
 async function waitFor(predicate: () => boolean, timeoutMs = 5_000): Promise<void> {
 	const deadline = Date.now() + timeoutMs;
@@ -56,6 +57,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 5_000): Promise<voi
 
 afterEach(async () => {
 	for (const session of sessions.splice(0)) await session.dispose();
+	for (const directory of tempDirs.splice(0)) await directory.remove();
 });
 
 interface HarnessOptions {
@@ -63,6 +65,9 @@ interface HarnessOptions {
 	readonly steeringMode?: "all" | "one-at-a-time";
 	/** Drives a real tool pause between two provider steps. */
 	readonly pausedTool?: boolean;
+	readonly sessionManager?: SessionManager;
+	readonly backgroundReplies?: readonly MockHandler[];
+	readonly getBackgroundApiKey?: () => Promise<string>;
 }
 
 interface Harness {
@@ -70,6 +75,7 @@ interface Harness {
 	readonly agent: Agent;
 	/** Messages handed to the provider, one snapshot per request. */
 	readonly requests: AgentMessage[][];
+	readonly modelRequests: Message[][];
 	readonly providerCalls: () => number;
 	/** First provider step opened. */
 	readonly firstStream: Promise<void>;
@@ -85,8 +91,9 @@ interface Harness {
 function createHarness(options: HarnessOptions = {}): Harness {
 	// The agent loop runs on the scripted stream below; the mock provider answers
 	// the ephemeral `respondAsBackground` reply generation.
-	const model = createMockModel({ handler: () => ({ content: ["pong"] }) });
+	const model = createMockModel({ responses: options.backgroundReplies, handler: () => ({ content: ["pong"] }) });
 	const requests: AgentMessage[][] = [];
+	const modelRequests: Message[][] = [];
 	const firstStream = Promise.withResolvers<void>();
 	const toolStarted = Promise.withResolvers<void>();
 	const secondStream = Promise.withResolvers<void>();
@@ -119,11 +126,13 @@ function createHarness(options: HarnessOptions = {}): Harness {
 			requests.push([...messages]);
 			return convertToLlm(messages);
 		},
-		streamFn: () => {
+		streamFn: (requestModel, context) => {
+			modelRequests.push([...context.messages]);
 			const call = ++providerCalls;
 			const stream = new AssistantMessageEventStream();
 			void (async () => {
-				const partial = createAssistantMessage("");
+				const { api, provider, id } = requestModel;
+				const partial = { ...createAssistantMessage(""), api, provider, model: id };
 				if (call === 1 && options.pausedTool) {
 					partial.content = [toolCall];
 					partial.stopReason = "toolUse";
@@ -159,10 +168,11 @@ function createHarness(options: HarnessOptions = {}): Harness {
 	});
 	const session = new AgentSession({
 		agent,
-		sessionManager: SessionManager.inMemory(),
+		sessionManager: options.sessionManager ?? SessionManager.inMemory(),
 		settings: Settings.isolated({ "compaction.enabled": false }),
 		modelRegistry: {
-			getApiKey: async () => "test-key",
+			getApiKey: options.getBackgroundApiKey ?? (async () => "test-key"),
+			getAll: () => [model],
 			getAvailable: () => [model],
 			withConsumerLease: async <T>(body: () => T | Promise<T>): Promise<T> => await body(),
 		} as never,
@@ -172,6 +182,7 @@ function createHarness(options: HarnessOptions = {}): Harness {
 		session,
 		agent,
 		requests,
+		modelRequests,
 		providerCalls: () => providerCalls,
 		firstStream: firstStream.promise,
 		toolStarted: toolStarted.promise,
@@ -188,7 +199,436 @@ async function queuePair(session: AgentSession, question: string): Promise<void>
 	if (result.replyText === null) throw new Error("Expected the background exchange to produce a reply");
 }
 
+function holdBackgroundReply(reply: string) {
+	const started = Promise.withResolvers<void>();
+	const gate = Promise.withResolvers<void>();
+	return {
+		started: started.promise,
+		release: gate.resolve,
+		response: async () => {
+			started.resolve();
+			await gate.promise;
+			return { content: [reply] };
+		},
+	};
+}
+
 describe("background IRC exchange delivery", () => {
+	for (const outcome of ["succeeds", "fails"] as const) {
+		it(`preserves exchanges accepted during the abort and flush when a clear ${outcome}`, async () => {
+			const directory = await TempDir.create("@gjc-clear-irc-");
+			tempDirs.push(directory);
+			const manager = SessionManager.create(directory.path(), directory.join("sessions"));
+			const abortReply = holdBackgroundReply("abort pong");
+			const flushReply = holdBackgroundReply("flush pong");
+			const { session, agent, firstStream, releaseFirstStream } = createHarness({
+				sessionManager: manager,
+				backgroundReplies: [{ content: ["pong"] }, abortReply.response, flushReply.response],
+			});
+			const { api, provider, id } = agent.state.model!;
+			agent.emitExternalEvent({
+				type: "message_end",
+				message: { ...createAssistantMessage("earlier answer"), api, provider, model: id },
+			});
+			await session.awaitSessionSettlement();
+			const sessionId = session.sessionId;
+			const sessionFile = manager.getSessionFile()!;
+			const expectHistory = (messages: readonly AgentMessage[]) => {
+				expect(JSON.stringify(messages).includes("earlier answer")).toBe(outcome === "fails");
+				expect(ircRecords(messages)).toMatchObject([
+					{ customType: "irc:incoming", details: { message: "abort ping" } },
+					{ customType: "irc:autoreply", details: { reply: "abort pong" } },
+					{ customType: "irc:incoming", details: { message: "flush ping" } },
+					{ customType: "irc:autoreply", details: { reply: "flush pong" } },
+				]);
+			};
+
+			const abortEntered = Promise.withResolvers<void>();
+			const releaseAbort = Promise.withResolvers<void>();
+			const flushEntered = Promise.withResolvers<void>();
+			const releaseFlush = Promise.withResolvers<void>();
+			const turn = session.prompt("interrupted question");
+			const operations: Promise<unknown>[] = [turn];
+			try {
+				await firstStream;
+				// A run that refuses steering leaves the accepted pair in the session's pending queue.
+				using _admission = vi
+					.spyOn(agent, "steerCohort")
+					.mockReturnValueOnce({ admitted: false, reason: "aborting" });
+				await queuePair(session, "pre-clear ping");
+				expect(ircRecords(agent.snapshotSteering())).toEqual([]);
+				expect(ircRecords(agent.state.messages)).toEqual([]);
+
+				// Start both replies before clear closes ingress. Their exchanges are accepted when the replies finish.
+				const duringAbort = queuePair(session, "abort ping");
+				operations.push(duringAbort);
+				await abortReply.started;
+				const duringFlush = queuePair(session, "flush ping");
+				operations.push(duringFlush);
+				await flushReply.started;
+
+				const waitForIdle = agent.waitForIdle.bind(agent);
+				using _abort = vi.spyOn(agent, "waitForIdle").mockImplementationOnce(async () => {
+					abortEntered.resolve();
+					await releaseAbort.promise;
+					await waitForIdle();
+				});
+				const flush = manager.flush.bind(manager);
+				using _flush = vi.spyOn(manager, "flush").mockImplementationOnce(async () => {
+					flushEntered.resolve();
+					await releaseFlush.promise;
+					if (outcome === "fails") throw new Error("fsync failed");
+					await flush();
+				});
+
+				const clear = session.clearContext();
+				operations.push(clear);
+				await abortEntered.promise;
+				abortReply.release();
+				await duringAbort;
+				releaseFirstStream();
+				releaseAbort.resolve();
+				await flushEntered.promise;
+				flushReply.release();
+				await duringFlush;
+				releaseFlush.resolve();
+
+				let clearResult: unknown;
+				try {
+					clearResult = await clear;
+				} catch (error) {
+					clearResult = error;
+				}
+				if (outcome === "fails") expect(clearResult).toMatchObject({ message: "fsync failed" });
+				else expect(clearResult).toBe(true);
+
+				// Start /new without yielding to a separate delivery or persistence drain.
+				const liveAfterClear = agent.state.messages.slice();
+				const transcriptAfterClear = session.buildDisplaySessionContext().messages;
+				expect(await session.newSession()).toBe(true);
+				expect(session.sessionId).not.toBe(sessionId);
+				expect(ircRecords(agent.state.messages)).toEqual([]);
+				expect(await session.switchSession(sessionFile)).toBe(true);
+				expect(session.sessionId).toBe(sessionId);
+				expectHistory(agent.state.messages);
+				expectHistory(liveAfterClear);
+				expectHistory(transcriptAfterClear);
+				await turn;
+			} finally {
+				abortReply.release();
+				flushReply.release();
+				releaseFirstStream();
+				releaseAbort.resolve();
+				releaseFlush.resolve();
+				await Promise.allSettled(operations);
+			}
+		});
+	}
+
+	for (const outcome of [
+		"refused once",
+		"committed before error",
+		"unreadable after error",
+		"refused twice",
+	] as const) {
+		it(`reconciles a held IRC reply when its append is ${outcome}`, async () => {
+			const directory = await TempDir.create("@gjc-clear-irc-append-");
+			tempDirs.push(directory);
+			const manager = SessionManager.create(directory.path(), directory.join("sessions"));
+			const sessionFile = manager.getSessionFile()!;
+			const reply = holdBackgroundReply("confirmed pong");
+			const { session } = createHarness({ sessionManager: manager, backgroundReplies: [reply.response] });
+			const flushEntered = Promise.withResolvers<void>();
+			const releaseFlush = Promise.withResolvers<void>();
+			const flush = manager.flush.bind(manager);
+			using _flush = vi.spyOn(manager, "flush").mockImplementationOnce(async () => {
+				flushEntered.resolve();
+				await releaseFlush.promise;
+				await flush();
+			});
+			const append = manager.appendCustomMessageEntry.bind(manager);
+			const uncertain = outcome === "committed before error" || outcome === "unreadable after error";
+			let attempts = 0;
+			using _append = vi.spyOn(manager, "appendCustomMessageEntry").mockImplementation((...args) => {
+				if (args[0] !== "irc:autoreply") return append(...args);
+				attempts++;
+				if (outcome === "refused twice" || (outcome === "refused once" && attempts === 1)) {
+					throw new Error("transcript_busy");
+				}
+				const entryId = append(...args);
+				if (uncertain && attempts === 1) {
+					throw new SessionAppendPersistenceError("current_append", entryId, new Error("append outcome unknown"));
+				}
+				return entryId;
+			});
+			const reconciliationEntered = Promise.withResolvers<void>();
+			const releaseReconciliation = Promise.withResolvers<void>();
+			const capture = manager.captureCommittedSnapshot.bind(manager);
+			using _capture = vi.spyOn(manager, "captureCommittedSnapshot").mockImplementationOnce(async observationId => {
+				reconciliationEntered.resolve();
+				if (outcome === "committed before error") await releaseReconciliation.promise;
+				if (outcome === "unreadable after error") return { kind: "unsupported", reason: "injected read failure" };
+				return capture(observationId);
+			});
+			const observations: string[] = [];
+			const unsubscribe = session.subscribe(event => {
+				if (event.type === "irc_message")
+					observations.push((event.message.details as { observationId: string }).observationId);
+			});
+
+			const exchange = session.respondAsBackground({ from: "0-Main", message: "confirmed ping" });
+			const operations: Promise<unknown>[] = [exchange];
+			try {
+				await reply.started;
+				const clear = session.clearContext();
+				operations.push(clear);
+				await flushEntered.promise;
+				reply.release();
+				expect(await exchange).toEqual({ replyText: "confirmed pong" });
+				releaseFlush.resolve();
+
+				if (outcome === "committed before error") {
+					const first = await Promise.race([
+						reconciliationEntered.promise.then(() => "reconciling"),
+						clear.then(
+							() => "finished",
+							() => "failed",
+						),
+					]);
+					expect(first).toBe("reconciling");
+					expect(() => session.newSession()).toThrow(/clear-context/);
+					releaseReconciliation.resolve();
+				}
+				if (outcome === "refused twice" || outcome === "unreadable after error") {
+					await expect(clear).rejects.toThrow("Could not save 1 IRC exchange");
+				} else {
+					expect(await clear).toBe(true);
+				}
+				expect(await session.newSession()).toBe(true);
+				expect(await session.switchSession(sessionFile)).toBe(true);
+				const records = ircRecords(session.buildDisplaySessionContext().messages);
+				if (outcome === "refused twice") {
+					expect(records).toMatchObject([{ customType: "irc:incoming", details: { message: "confirmed ping" } }]);
+				} else {
+					expect(records).toMatchObject([
+						{ customType: "irc:incoming", details: { message: "confirmed ping" } },
+						{ customType: "irc:autoreply", details: { reply: "confirmed pong" } },
+					]);
+				}
+				expect(observations).toHaveLength(2);
+				expect(records.map(record => (record.details as { observationId: string }).observationId)).toEqual(
+					outcome === "refused twice" ? observations.slice(0, 1) : observations,
+				);
+				expect(attempts).toBe(uncertain ? 1 : 2);
+			} finally {
+				reply.release();
+				releaseFlush.resolve();
+				releaseReconciliation.resolve();
+				await Promise.allSettled(operations);
+				unsubscribe();
+			}
+		});
+	}
+
+	for (const clearOutcome of ["early reply", "late reply", "rollback"] as const) {
+		it(`uses the actual reply snapshot to isolate IRC after a clear with ${clearOutcome}`, async () => {
+			const directory = await TempDir.create("@gjc-clear-irc-snapshot-");
+			tempDirs.push(directory);
+			const manager = SessionManager.create(directory.path(), directory.join("sessions"));
+			const oldText = "marker from the earlier conversation";
+			const oldQuestion = "question for the first IRC reply";
+			const oldReplyText = `first reply saw ${oldText}`;
+			const freshQuestion = "question for the second IRC reply";
+			const freshReplyText = "second reply had fresh context";
+			const rollBack = clearOutcome === "rollback";
+			const releaseFirstReply = Promise.withResolvers<void>();
+			const firstSnapshot = Promise.withResolvers<boolean>();
+			const secondCredentialEntered = Promise.withResolvers<void>();
+			const releaseSecondCredential = Promise.withResolvers<void>();
+			let credentials = 0;
+			const { session, agent, modelRequests, releaseFirstStream } = createHarness({
+				sessionManager: manager,
+				getBackgroundApiKey: async () => {
+					if (++credentials === 2) {
+						secondCredentialEntered.resolve();
+						await releaseSecondCredential.promise;
+					}
+					return "test-key";
+				},
+				backgroundReplies: [
+					async context => {
+						const sawOldText = JSON.stringify(context.messages).includes(oldText);
+						firstSnapshot.resolve(sawOldText);
+						await releaseFirstReply.promise;
+						return { content: [sawOldText ? oldReplyText : "first reply had fresh context"] };
+					},
+					context => ({
+						content: [
+							JSON.stringify(context.messages).includes(oldText)
+								? "second reply saw old context"
+								: freshReplyText,
+						],
+					}),
+				],
+			});
+			await agent.emitExternalEvent(
+				{ type: "message_end", message: { role: "user", content: oldText, timestamp: Date.now() } },
+				{ awaitCanonical: true },
+			);
+			const sessionFile = manager.getSessionFile()!;
+			const flushEntered = Promise.withResolvers<void>();
+			const releaseFlush = Promise.withResolvers<void>();
+			const flush = manager.flush.bind(manager);
+			using _flush = vi.spyOn(manager, "flush").mockImplementationOnce(async () => {
+				flushEntered.resolve();
+				await releaseFlush.promise;
+				if (rollBack) throw new Error("clear refused before the root");
+				await flush();
+			});
+			const first = session.respondAsBackground({ from: "0-Main", message: oldQuestion });
+			const operations: Promise<unknown>[] = [first];
+			try {
+				expect(await firstSnapshot.promise).toBe(true);
+				const second = session.respondAsBackground({ from: "0-Main", message: freshQuestion });
+				operations.push(second);
+				await secondCredentialEntered.promise;
+				const clear = session.clearContext();
+				operations.push(clear);
+				await flushEntered.promise;
+				if (clearOutcome !== "late reply") {
+					releaseFirstReply.resolve();
+					await first;
+				}
+				releaseFlush.resolve();
+				if (rollBack) await expect(clear).rejects.toThrow("clear refused before the root");
+				else expect(await clear).toBe(true);
+				releaseFirstReply.resolve();
+				expect(await first).toEqual({ replyText: oldReplyText });
+				releaseSecondCredential.resolve();
+				const secondReply = rollBack ? "second reply saw old context" : freshReplyText;
+				expect(await second).toEqual({ replyText: secondReply });
+				if (clearOutcome === "late reply") {
+					expect(await session.newSession()).toBe(true);
+					expect(await session.switchSession(sessionFile)).toBe(true);
+				}
+				await session.awaitSessionSettlement();
+
+				const expectStoredPair = () => {
+					expect(ircRecords(session.buildDisplaySessionContext().messages)).toMatchObject([
+						{ customType: "irc:incoming", details: { message: oldQuestion } },
+						{ customType: "irc:autoreply", details: { reply: oldReplyText } },
+						{ customType: "irc:incoming", details: { message: freshQuestion } },
+						{ customType: "irc:autoreply", details: { reply: secondReply } },
+					]);
+				};
+				const expectModelContext = async (prompt: string) => {
+					await session.prompt(prompt);
+					const input = JSON.stringify(modelRequests.at(-1));
+					expect(input).toContain(prompt);
+					expect(input).toContain(freshQuestion);
+					expect(input).toContain(secondReply);
+					for (const text of [oldText, oldQuestion, oldReplyText]) expect(input.includes(text)).toBe(rollBack);
+				};
+				expectStoredPair();
+				releaseFirstStream();
+				await expectModelContext("prompt after clear");
+				expect(await session.newSession()).toBe(true);
+				expect(await session.switchSession(sessionFile)).toBe(true);
+				expectStoredPair();
+				await expectModelContext("prompt after reload");
+			} finally {
+				releaseFirstReply.resolve();
+				releaseSecondCredential.resolve();
+				releaseFlush.resolve();
+				releaseFirstStream();
+				await Promise.allSettled(operations);
+			}
+		});
+	}
+
+	for (const destination of ["original", "cleared"] as const) {
+		it(`uses the ${destination} history root when an IRC reply lands after /tree`, async () => {
+			const directory = await TempDir.create("@gjc-tree-irc-snapshot-");
+			tempDirs.push(directory);
+			const manager = SessionManager.create(directory.path(), directory.join("sessions"));
+			const originalText = "the original branch topic";
+			const clearedText = "the cleared branch topic";
+			const question = "question from the peer";
+			const replyText = "answer based on the original context";
+			const crossesClear = destination === "cleared";
+			const snapshot = Promise.withResolvers<readonly Message[]>();
+			const releaseReply = Promise.withResolvers<void>();
+			const { session, agent, modelRequests, releaseFirstStream } = createHarness({
+				sessionManager: manager,
+				backgroundReplies: [
+					async context => {
+						snapshot.resolve(context.messages);
+						await releaseReply.promise;
+						return { content: [replyText] };
+					},
+				],
+			});
+			const { api, provider, id } = agent.state.model!;
+			const seedBranch = async (text: string) => {
+				await agent.emitExternalEvent(
+					{ type: "message_end", message: { role: "user", content: text, timestamp: Date.now() } },
+					{ awaitCanonical: true },
+				);
+				await agent.emitExternalEvent(
+					{
+						type: "message_end",
+						message: { ...createAssistantMessage(`answer to ${text}`), api, provider, model: id },
+					},
+					{ awaitCanonical: true },
+				);
+				return manager.getLeafId()!;
+			};
+			if (crossesClear) expect(await session.clearContext()).toBe(true);
+			const originalLeaf = await seedBranch(originalText);
+			const sessionFile = manager.getSessionFile()!;
+			const clear = async () => {
+				expect(await session.clearContext()).toBe(true);
+				expect(JSON.stringify(session.messages)).not.toContain(originalText);
+				return await seedBranch(clearedText);
+			};
+			const clearedLeaf = crossesClear ? await clear() : undefined;
+			if (crossesClear) expect((await session.navigateTree(originalLeaf)).cancelled).toBe(false);
+
+			const exchange = session.respondAsBackground({ from: "0-Main", message: question });
+			try {
+				const replyInput = JSON.stringify(await snapshot.promise);
+				expect(replyInput).toContain(originalText);
+				expect(replyInput).not.toContain(clearedText);
+				if (!crossesClear) await clear();
+				expect((await session.navigateTree(clearedLeaf ?? originalLeaf)).cancelled).toBe(false);
+				releaseReply.resolve();
+				expect(await exchange).toEqual({ replyText });
+				await session.awaitSessionSettlement();
+
+				const expectDelivery = async (prompt: string) => {
+					expect(ircRecords(session.buildDisplaySessionContext().messages)).toMatchObject([
+						{ customType: "irc:incoming", display: true, details: { message: question } },
+						{ customType: "irc:autoreply", display: true, details: { reply: replyText } },
+					]);
+					await session.prompt(prompt);
+					const input = JSON.stringify(modelRequests.at(-1));
+					expect(input).toContain(prompt);
+					expect(input.includes(clearedText)).toBe(crossesClear);
+					for (const text of [originalText, question, replyText]) expect(input.includes(text)).toBe(!crossesClear);
+				};
+				releaseFirstStream();
+				await expectDelivery("prompt after navigation");
+				expect(await session.newSession()).toBe(true);
+				expect(await session.switchSession(sessionFile)).toBe(true);
+				await expectDelivery("prompt after reopening");
+			} finally {
+				releaseReply.resolve();
+				releaseFirstStream();
+				await Promise.allSettled([exchange]);
+			}
+		});
+	}
+
 	it("keeps an exchange in one steering unit for the default one-at-a-time mode", async () => {
 		const harness = createHarness();
 		const prompt = harness.session.prompt("hello");

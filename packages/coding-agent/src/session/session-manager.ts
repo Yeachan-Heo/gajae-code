@@ -277,6 +277,7 @@ import {
 	type FileMentionMessage,
 	type HookMessage,
 	type PythonExecutionMessage,
+	readIrcExchangeObservationId,
 	sanitizeRehydratedOpenAIResponsesAssistantMessage,
 	stripInternalDetailsFields,
 } from "./messages";
@@ -2073,6 +2074,7 @@ export interface CommittedTranscriptSnapshot {
 	readonly leafId: string | null;
 	readonly digest: string;
 	readonly size: number;
+	readonly ircObservationEntryId?: string;
 }
 
 /**
@@ -8554,6 +8556,7 @@ export class SessionManager {
 	#leafRevision = 0;
 	/** See {@link getBranchGeneration}. */
 	#branchGeneration = 0;
+	#contextClearRootCache: { branchGeneration: number; rootId: string | null } | undefined;
 	/** Export/header cache invalidation contract; consumers may arrive after the revision field. */
 	#headerExportRevision = 0;
 	/** Label-view cache invalidation contract; consumers may arrive after the revision field. */
@@ -20724,7 +20727,7 @@ export class SessionManager {
 	 * transcript follows its parent's artifact root after a move. It changes no cursor,
 	 * entry, or resident-store state.
 	 */
-	async captureCommittedSnapshot(): Promise<CommittedTranscriptRead> {
+	async captureCommittedSnapshot(ircObservationId?: string): Promise<CommittedTranscriptRead> {
 		// A child transcript follows its parent's artifact root after a move, so the path
 		// has to be re-rooted before reading; otherwise this returns a snapshot of a file
 		// the next publish will not write against.
@@ -20750,7 +20753,11 @@ export class SessionManager {
 		}
 		let entries: ReturnType<typeof parseSessionEntries>;
 		try {
-			entries = parseSessionEntries(text);
+			// A skipped or torn line cannot establish that an observation is absent.
+			entries =
+				ircObservationId === undefined
+					? parseSessionEntries(text)
+					: buildStoredSessionEntries<FileEntry>(Bun.JSONL.parse(text) as Array<FileEntry | SessionPatchRecord>);
 		} catch (error) {
 			return { kind: "unsupported", reason: error instanceof Error ? error.message : String(error) };
 		}
@@ -20762,6 +20769,12 @@ export class SessionManager {
 		const entryIds = entries
 			.slice(1)
 			.flatMap(entry => ("id" in entry && typeof entry.id === "string" ? [entry.id] : []));
+		const ircEntry =
+			ircObservationId === undefined
+				? undefined
+				: entries.find(
+						entry => entry.type === "custom_message" && readIrcExchangeObservationId(entry) === ircObservationId,
+					);
 		return {
 			kind: "snapshot",
 			snapshot: {
@@ -20771,6 +20784,7 @@ export class SessionManager {
 				leafId: entryIds.at(-1) ?? null,
 				digest: crypto.createHash("sha256").update(snapshot.bytes).digest("hex"),
 				size: snapshot.bytes.byteLength,
+				...(ircEntry && { ircObservationEntryId: ircEntry.id }),
 			},
 		};
 	}
@@ -21213,7 +21227,7 @@ export class SessionManager {
 	 * happen in one synchronous step, so no turn can interleave.
 	 */
 	appendSessionRecap(input: SessionRecapInput): SessionRecapAppendResult {
-		const plan = planSessionRecapAppend(this.#walkActiveBranchNewestFirst(), input);
+		const plan = planSessionRecapAppend(this.#walkActiveBranchNewestFirst(toRecapLineageEntry), input);
 		if (!plan.ok) return { status: "rejected", reason: plan.reason };
 		return { status: "appended", entryId: this.appendCustomEntry(SESSION_RECAP_ENTRY, plan.data) };
 	}
@@ -21225,17 +21239,16 @@ export class SessionManager {
 	 * falls back to an older recap and never generates one.
 	 */
 	getSessionRecap(): SessionRecapRecord | undefined {
-		return findCurrentSessionRecap(this.#walkActiveBranchNewestFirst());
+		return findCurrentSessionRecap(this.#walkActiveBranchNewestFirst(toRecapLineageEntry));
 	}
 
-	/** Leaf-to-root walk reduced to the facts recap freshness depends on; yields fresh objects. */
-	*#walkActiveBranchNewestFirst(): Generator<RecapLineageEntry, void, undefined> {
+	*#walkActiveBranchNewestFirst<T>(project: (entry: SessionEntry) => T): Generator<T, void, undefined> {
 		const visited = new Set<string>();
 		let current = this.#leafId ? this.#resolveEntry(this.#leafId) : undefined;
 		while (current) {
 			if (visited.has(current.id)) return;
 			visited.add(current.id);
-			yield toRecapLineageEntry(current);
+			yield project(current);
 			current = current.parentId ? this.#resolveEntry(current.parentId) : undefined;
 		}
 	}
@@ -21429,6 +21442,43 @@ export class SessionManager {
 		);
 	}
 
+	/** Save an IRC observation, retrying only after a refusal or confirmed absence. */
+	async appendIrcObservationDurably(message: CustomMessage, observationId: string): Promise<string> {
+		const parentId = this.#leafId;
+		for (let attempt = 0; ; attempt++) {
+			try {
+				const entryId = this.appendCustomMessageEntry(
+					message.customType,
+					message.content,
+					message.display,
+					message.details,
+					message.attribution,
+					observationId,
+				);
+				if (this.persist) {
+					await this.ensureOnDisk();
+					await this.flush();
+				}
+				return entryId;
+			} catch (error) {
+				const read = this.persist
+					? await this.captureCommittedSnapshot(observationId)
+					: { kind: "absent" as const };
+				const snapshot =
+					read.kind === "snapshot" && read.snapshot.sessionId === this.#sessionId ? read.snapshot : undefined;
+				const committedId = snapshot?.ircObservationEntryId;
+				if (committedId && this.#resolveEntry(committedId)) return committedId;
+
+				const refusedBeforeWrite = isTranscriptBusy(error) || classifyAppendFailure(error).kind === "not_committed";
+				const confirmedMissing =
+					!committedId &&
+					this.#leafId === parentId &&
+					(snapshot ? snapshot.leafId === parentId : read.kind === "absent" && refusedBeforeWrite);
+				if (!confirmedMissing || attempt > 0) throw error;
+			}
+		}
+	}
+
 	#appendCustomMessageEntryWithId<T>(
 		customType: string,
 		content: string | (TextContent | ImageContent)[],
@@ -21565,6 +21615,23 @@ export class SessionManager {
 
 	getLeafId(): string | null {
 		return this.#leafId;
+	}
+
+	/** The active `/clear` root ID, or null for history without a clear root. */
+	getContextClearRootId(): string | null {
+		const branchGeneration = this.#branchGeneration;
+		if (this.#contextClearRootCache?.branchGeneration === branchGeneration) {
+			return this.#contextClearRootCache.rootId;
+		}
+		let rootId: string | null = null;
+		for (const entry of this.#walkActiveBranchNewestFirst(entry => entry)) {
+			if (entry.parentId === null && entry.type === "custom" && entry.customType === "context_clear") {
+				rootId = entry.id;
+				break;
+			}
+		}
+		this.#contextClearRootCache = { branchGeneration, rootId };
+		return rootId;
 	}
 
 	/**

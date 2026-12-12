@@ -70,6 +70,7 @@ function createHarness(options: { isStreaming: boolean }): Harness {
 	const evalGate = Promise.withResolvers<ExecutionResult>();
 	const queuedFollowUps: string[] = [];
 	const rebuiltTranscriptRows: string[] = [];
+	const resetAssistantTextPresentation = vi.fn();
 	let bashChunkSink: ((chunk: string) => void) | undefined;
 	let evalChunkSink: ((chunk: string) => void) | undefined;
 
@@ -116,7 +117,11 @@ function createHarness(options: { isStreaming: boolean }): Harness {
 		statusLine: { invalidate: () => {}, setSessionStartTime: () => {} },
 		updateEditorTopBorder: () => {},
 		updateEditorBorderColor: () => {},
-		resetAssistantTextPresentation: vi.fn(),
+		resetAssistantTextPresentation,
+		rebuildChatFromMessages() {
+			resetAssistantTextPresentation();
+			chatContainer.clear();
+		},
 		resetIrcSidebarSession: () => {},
 		resetObserverRegistry: () => {},
 		reloadTodos: async () => {},
