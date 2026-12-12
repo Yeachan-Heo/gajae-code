@@ -2,15 +2,16 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
-import sys
 import tempfile
 import time
 import unittest
 from dataclasses import replace
 from unittest.mock import Mock, patch
 
-import acp_idle_reaper_macos as reaper
+if __package__:
+    from . import acp_idle_reaper_macos as reaper
+else:
+    import acp_idle_reaper_macos as reaper
 
 SESSION = '12345678-1234-1234-1234-123456789abc'
 NOW = 10_000
@@ -56,6 +57,10 @@ def inventory():
 
 
 class SafetyTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(reaper, 'select', Mock()))
+        self.enterContext(patch.object(reaper, 'command', side_effect=AssertionError('unexpected command')))
+
     def test_inventory_keeps_paged_workers_and_newly_dispatched_pinned_runs(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(reaper, 'STATE', Path(directory)):
             inv = reaper.inventory(orca_rpc)
@@ -193,13 +198,37 @@ class SafetyTests(unittest.TestCase):
                         reaper.reap(kernel, call, 42, SESSION, baseline, (1,), None, OMP, 1800, time.monotonic() + 60)
         kernel.terminate.assert_not_called()
 
+    def test_settlement_starting_during_revalidation_blocks_dispatch(self):
+        clear = b'PID\tStatus\tLabel\n'
+        baseline = reaper.Proof(b'original', (), ('inode',), (1000, 1000), 1)
+        for reason in ('settlement_automation_active', 'settlement_launchd_active',
+                       'settlement_automation_unverified'):
+            kernel = Mock()
+            launch = clear + (b'99\t0\tclosing\n' if reason == 'settlement_launchd_active' else b'')
+            run = {'status': 'dispatched', 'chatSessionId': OTHER,
+                   'automationId': 'new' if reason == 'settlement_automation_unverified' else 'id'}
+            call = Mock(side_effect=[
+                {'places': [{'orcaSessionId': SESSION, 'state': 'done', 'updatedAt': 1000}]},
+                {'orphanCount': 0, 'automations': [{'id': 'id', 'name': 'closing'}]},
+                {'runs': [] if reason == 'settlement_launchd_active' else [run]},
+            ])
+            with self.subTest(reason=reason), patch.multiple(
+                    reaper, inventory=Mock(return_value=inventory()), processes=Mock(),
+                    applications=Mock(return_value=({42: SESSION}, {})),
+                    transcripts=Mock(return_value={42: ('fd',)}),
+                    inspect=Mock(return_value=(baseline, (1,))),
+                    command=Mock(side_effect=[(0, clear), (0, launch)])):
+                with self.assertRaisesRegex(reaper.Unverified, reason):
+                    reaper.reap(kernel, call, 42, SESSION, baseline, (1,), None, OMP, 1800, time.monotonic() + 60)
+                kernel.terminate.assert_not_called()
+
     def test_apply_requires_unambiguous_settlement_clearance(self):
-        script = Path(reaper.__file__)
         for options in [('--apply',), ('--apply', '--dry-run'), ('--app',),
                         ('--apply', '--settlement-clear-for', '301')]:
             with self.subTest(options=options):
-                completed = subprocess.run([sys.executable, '-B', str(script), *options], capture_output=True)
-                self.assertEqual(completed.returncode, 2)
+                with patch('sys.stderr'), self.assertRaises(SystemExit) as error:
+                    reaper.parse_args(options)
+                self.assertEqual(error.exception.code, 2)
 
 
 if __name__ == '__main__':

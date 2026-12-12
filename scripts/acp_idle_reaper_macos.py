@@ -156,10 +156,17 @@ def inventory(call):
             seen.add(cursor)
             args = (*base, '--cursor', cursor)
 
+    return Inventory(app['pid'], own, agents, chats, workers, *automation_state(call),
+                     protected_ids, patterns)
+
+
+def automation_state(call):
     listing = call('automations', 'list')
-    require(listing['orphanCount'] == 0, 'automation_inventory_incomplete')
-    pinned, settlement_ids = set(), set()
+    require(listing['orphanCount'] == 0 and not listing.get('truncated')
+            and not listing.get('nextCursor'), 'automation_inventory_incomplete')
+    pinned, settlement_ids, known = set(), set(), set()
     for auto in listing['automations']:
+        known.add(auto['id'])
         chat = (auto.get('bot') or {}).get('chat')
         if chat is not None:
             pinned.add(sid(chat['sessionId']))
@@ -174,13 +181,14 @@ def inventory(call):
     for run in listing['runs']:
         if run['status'] in TERMINAL_RUNS:
             continue
+        # A dispatch can race the definitions snapshot. Unknown is not clear.
+        require(run.get('automationId') in known, 'settlement_automation_unverified')
         settlement_running |= run['automationId'] in settlement_ids
         if run.get('chatSessionId'):
             active.add(sid(run['chatSessionId']))
         elif run.get('sessionKind') != 'terminal':
             unmapped = True
-    return Inventory(app['pid'], own, agents, chats, workers, pinned, active, unmapped,
-                     settlement_running, protected_ids, patterns)
+    return pinned, active, unmapped, settlement_running
 
 
 @dataclass
@@ -489,8 +497,11 @@ def reap(kernel, call, pid, session, baseline, cpu, root, omp, idle, deadline):
         require(len(places) == 1 and sid(places[0]['orcaSessionId']) == session
                 and places[0].get('state') == 'done'
                 and places[0].get('updatedAt') == baseline.activity[1], 'agent_changed')
+        proof, after = inspect(kernel, inv, processes(), pid, session, open_file, omp, idle)
+        require(proof == baseline and quiet(cpu, after), 'revalidation_changed')
+        # lsof and transcript inspection can outlive the initial settlement snapshot.
+        inv.pinned, inv.active, inv.unmapped, inv.settlement_running = automation_state(call)
         settlement_clear(inv, deadline)
-        # RPC and launchctl occur before the last local proof and token check.
         proof, after = inspect(kernel, inv, processes(), pid, session, open_file, omp, idle)
         require(proof == baseline and quiet(cpu, after), 'revalidation_changed')
         require(not queue.control(None, 1, 0) and time.monotonic() < deadline,
@@ -582,7 +593,7 @@ def launch_agent(script):
     }
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--dry-run', action='store_true', help='report only (default)')
@@ -592,12 +603,17 @@ def main():
     parser.add_argument('--limit', type=int, choices=range(1, MAX_TERMS + 1), default=MAX_TERMS)
     parser.add_argument('--settlement-clear-for', type=int, metavar='SECONDS',
                         help='operator-confirmed collection/closing-free window; required for --apply (1–300s)')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.idle_seconds <= 0:
         parser.error('--idle-seconds must be positive')
     if args.apply != (args.settlement_clear_for is not None) or (
             args.apply and not 1 <= args.settlement_clear_for <= 300):
         parser.error('--apply requires --settlement-clear-for between 1 and 300 seconds')
+    return args
+
+
+def main():
+    args = parse_args()
     if args.print_launchd_plist:
         plistlib.dump(launch_agent(Path(__file__).resolve()), sys.stdout.buffer)
         return 0
