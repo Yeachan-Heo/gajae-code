@@ -49,6 +49,27 @@ describe("flushCompactionQueue failure", () => {
 		}
 	});
 
+	it("does not replay a first prompt cancelled after acceptance", async () => {
+		const prompt = vi.fn(async (_text: string, options: { onPreflightAccepted: () => void }) => {
+			options.onPreflightAccepted();
+			throw Object.assign(new Error("cancelled"), { name: "PromptPreflightCancelledError" });
+		});
+		const live = {
+			collectQueuedMessages: (_owned: unknown, deliver: () => Promise<void>) => deliver(),
+			dropQueuedUserInput: vi.fn(),
+			prompt,
+		};
+		const ctx = flushContext(live as unknown as AgentSession, [{ text: "accepted", mode: "steer" }], vi.fn());
+		const setText = vi.spyOn(ctx.editor, "setText");
+		const helper = new UiHelpers(ctx);
+		await helper.flushCompactionQueue();
+		await helper.flushCompactionQueue();
+		expect(prompt).toHaveBeenCalledTimes(1);
+		expect(setText).not.toHaveBeenCalled();
+		expect(live.dropQueuedUserInput).not.toHaveBeenCalled();
+		expect(ctx.compactionQueuedMessages).toEqual([]);
+	});
+
 	it("does not let a delayed flush replay a cancelled or replacement batch", async () => {
 		const release = Promise.withResolvers<void>();
 		const sleep = vi.spyOn(Bun, "sleep").mockImplementation(() => release.promise);

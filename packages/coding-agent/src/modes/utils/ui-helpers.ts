@@ -19,6 +19,7 @@ import {
 import { SkillMessageComponent } from "../../modes/components/skill-message";
 import { ToolExecutionComponent } from "../../modes/components/tool-execution";
 import { UserMessageComponent } from "../../modes/components/user-message";
+import { restorePreflightDraft } from "../../modes/controllers/input-controller";
 import { theme } from "../../modes/theme/theme";
 import {
 	type CompactionQueuedMessage,
@@ -1400,10 +1401,29 @@ export class UiHelpers {
 							streamingBehavior: "steer" as const,
 							steerQueuePolicy: this.#compactionSteerQueuePolicy(firstPrompt),
 						};
+			// An idle drain can start another preflight. Esc drains the other queues,
+			// but only this closure still owns the first draft until admission.
+			const submittedSessionId = this.ctx.sessionManager?.getSessionId();
+			let accepted = false;
 			const promptPromise = this.ctx.session
-				.collectQueuedMessages(ownedByFlush, () => this.ctx.session.prompt(firstPrompt.text, firstPromptOptions))
+				.collectQueuedMessages(ownedByFlush, () =>
+					this.ctx.session.prompt(firstPrompt.text, {
+						...firstPromptOptions,
+						onPreflightAccepted: () => {
+							accepted = true;
+						},
+					}),
+				)
 				.catch((error: unknown) => {
 					disposeFirstPrompt();
+					if (error instanceof Error && error.name === "PromptPreflightCancelledError") {
+						if (!accepted && !restored && this.ctx.sessionManager?.getSessionId() === submittedSessionId) {
+							restorePreflightDraft(this.ctx, { text: firstPrompt.originalText ?? firstPrompt.text });
+							this.ctx.updateEditorBorderColor();
+							this.ctx.ui.requestRender();
+						}
+						return;
+					}
 					restoreQueue(error);
 				});
 

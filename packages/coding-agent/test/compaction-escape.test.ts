@@ -64,6 +64,7 @@ async function runScenario(
 		newerDraft?: boolean;
 		swapMarkers?: boolean;
 		freshFollowUp?: boolean;
+		drainedPreflight?: boolean;
 		hookVeto?: boolean;
 		unwindBatch?: "beforeFlush" | "afterFlush";
 		handbackMode?: "steer" | "followUp";
@@ -100,13 +101,16 @@ async function runScenario(
 		previous.resolve(kind);
 	};
 	const sequence: string[] = [];
+	let hookCount = 0;
 	hookGlobal.__reproCompactHook = async event => {
+		const drained = options.drainedPreflight && ++hookCount === 2;
 		sequence.push("compaction:hook-enter");
 		compactEntered.resolve();
 		publish("compaction");
-		await Promise.race([compactRelease.promise, abortGate(event.signal)]);
+		if (drained) await abortGate(event.signal);
+		else await Promise.race([compactRelease.promise, abortGate(event.signal)]);
 		sequence.push(`compaction:hook-exit:aborted=${event.signal.aborted}`);
-		if (options.hookVeto) return { cancel: true };
+		if (options.hookVeto || options.drainedPreflight) return { cancel: true };
 		return {
 			compaction: {
 				summary: "compacted",
@@ -208,12 +212,14 @@ async function runScenario(
 		});
 	if (options.todo)
 		session.setTodoPhases([{ name: "repro", tasks: [{ content: "Keep working", status: "in_progress" }] }]);
+	const handback = Promise.withResolvers<void>();
 	let text = "";
 	const listeners: Array<(data: string) => { consume?: boolean } | undefined> = [];
 	const editor = {
 		onEscape: undefined as (() => void) | undefined,
 		setText: (value: string) => {
 			text = value;
+			if (value) handback.resolve();
 		},
 		getText: () => text,
 		getCursor: () => ({ line: 0, col: text.length }),
@@ -402,6 +408,22 @@ async function runScenario(
 			});
 		}
 		let next = activity.promise;
+		if (options.drainedPreflight) {
+			// Veto manual compaction so the unchanged history forces fresh preflight.
+			compactRelease.resolve();
+			await prompt;
+			expect(await next).toBe("compaction");
+			expect(ctx.compactionQueuedMessages).toHaveLength(0);
+			press();
+			await handback.promise;
+			await session.waitForIdle();
+			await uiHelpers.flushCompactionQueue();
+			expect(text).toBe("queued during compaction");
+			expect(session.getQueuedMessageEntries()).toEqual([]);
+			expect(ctx.compactionQueuedMessages).toHaveLength(0);
+			expect(calls).toBe(0);
+			return { presses, calls, sequence };
+		}
 		if (options.allowCompaction || options.hookVeto) compactRelease.resolve();
 		else press();
 		if (options.unwindBatch) {
@@ -609,6 +631,10 @@ test("a hook veto delivers the compaction queue", async () => {
 
 test("a post-turn hook veto does not suppress goal continuation", async () => {
 	await runScenario("hook-goal", { goal: true, hookVeto: true });
+}, 20000);
+
+test("Esc during fresh preflight restores the first drained original draft once", async () => {
+	await runScenario("drained-preflight", { manual: true, preflight: true, queue: "followUp", drainedPreflight: true });
 }, 20000);
 
 test("a manual compaction hook veto delivers queued input", async () => {
