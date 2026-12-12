@@ -107,6 +107,11 @@ export async function awaitedJobSession() {
 		job: () => manager.getJob(jobId)!,
 		complete: () => done.resolve("EXACT-ONCE-OUTCOME"),
 		finish: () => finish.resolve(),
+		async cancelTurn() {
+			const handle = session.activePromptHandle;
+			if (!handle) throw new Error("Expected a held active prompt");
+			return await session.abortPromptAndWait(handle, { graceMs: 1_000, terminal: { scope: "turn" } });
+		},
 		async dispose() {
 			done.resolve("cleanup");
 			finish.resolve();

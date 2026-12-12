@@ -2155,7 +2155,7 @@ for (const route of ["prompt", "skill"] as const) {
 						return true;
 					}
 					if (request.operation === "turn.abort") {
-						void h.session.abort().then(() =>
+						void h.cancelTurn().then(() =>
 							request.respond({
 								ok: true,
 								selection: "turn",

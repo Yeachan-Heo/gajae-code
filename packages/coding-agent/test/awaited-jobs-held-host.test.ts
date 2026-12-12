@@ -40,7 +40,7 @@ test("turn cancel releases an indefinite held monitor without cancelling or losi
 	try {
 		await Promise.race([h.waiting, run]);
 		expect(h.events.filter(e => e.type === "agent_end")).toHaveLength(0);
-		await h.session.abort();
+		await h.cancelTurn();
 		await run;
 		expect(h.job().status).toBe("running");
 		expect(h.job().abortController.signal.aborted).toBe(false);
