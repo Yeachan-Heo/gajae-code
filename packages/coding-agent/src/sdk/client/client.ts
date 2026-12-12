@@ -323,6 +323,7 @@ export class SdkClient {
 	#frameHandlers = new Set<SdkFrameHandler>();
 	#reconnectHandlers = new Set<SdkReconnectHandler>();
 	#reconnectFailedHandlers = new Set<SdkReconnectFailedHandler>();
+	#disconnectHandlers = new Set<() => void>();
 	#closePromise: Promise<void> | undefined;
 
 	#closed = false;
@@ -365,6 +366,12 @@ export class SdkClient {
 	onReconnect(handler: SdkReconnectHandler): () => void {
 		this.#reconnectHandlers.add(handler);
 		return () => this.#reconnectHandlers.delete(handler);
+	}
+
+	/** Synchronous loss of the authenticated socket, before any later reconnect. */
+	onDisconnect(handler: () => void): () => void {
+		this.#disconnectHandlers.add(handler);
+		return () => this.#disconnectHandlers.delete(handler);
 	}
 
 	onReconnectFailed(handler: SdkReconnectFailedHandler): () => void {
@@ -564,7 +571,8 @@ export class SdkClient {
 		const sentIdempotencyKey =
 			typeof serializedFrame.idempotencyKey === "string" ? serializedFrame.idempotencyKey : undefined;
 		const isSpawn = sentOperation === "session.spawn";
-		const sensitive = secureLocalFrameOperation(serializedFrame) !== undefined;
+		const sensitive =
+			sentOperation === "subsession.enroll" || secureLocalFrameOperation(serializedFrame) !== undefined;
 		if (sensitive && this.#sensitivePending.size >= 256)
 			throw new SdkClientError("unavailable", "Too many pending secure-local SDK requests.");
 		const sentFingerprint =
@@ -1175,6 +1183,15 @@ export class SdkClient {
 		if (this.#currentSocketRecord === incarnation) this.#currentSocketRecord = null;
 		if (incarnation.cycle.candidate === incarnation) incarnation.cycle.candidate = null;
 		this.#teardown(incarnation, closeSocket);
+		if (phase === "active") {
+			for (const handler of [...this.#disconnectHandlers]) {
+				try {
+					handler();
+				} catch {
+					/* A listener must not block transport retirement. */
+				}
+			}
+		}
 	}
 	#teardown(incarnation: Incarnation, closeSocket: boolean): void {
 		if (incarnation.tornDown) return;

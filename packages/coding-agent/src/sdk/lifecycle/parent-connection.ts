@@ -1,0 +1,81 @@
+import { ensureBroker } from "../broker/ensure";
+import type { ParentCapabilityGrant } from "../broker/parent-capability";
+import { SdkClient } from "../client/client";
+import { readSdkBrokerDiscovery } from "../client/discovery";
+
+export interface SubsessionParentConnection {
+	connect(): Promise<void>;
+	assertCurrent(): void;
+	close(): Promise<void>;
+}
+
+/** One authenticated socket per parent service. Loss is terminal, never a reconnect/adoption. */
+export class PersistentParentBrokerConnection implements SubsessionParentConnection {
+	readonly #agentDir: string;
+	readonly #ownerSessionId: string;
+	readonly #cwd: string;
+	readonly #grant: ParentCapabilityGrant;
+	#client: SdkClient | undefined;
+	#opening: Promise<void> | undefined;
+	#closed = false;
+	#enrolled = false;
+
+	constructor(agentDir: string, ownerSessionId: string, cwd: string, grant: ParentCapabilityGrant) {
+		this.#agentDir = agentDir;
+		this.#ownerSessionId = ownerSessionId;
+		this.#cwd = cwd;
+		this.#grant = grant;
+	}
+
+	connect(): Promise<void> {
+		if (this.#closed) return Promise.reject(new Error("Parent connection has been revoked."));
+		this.#opening ??= this.#open();
+		return this.#opening;
+	}
+
+	async #open(): Promise<void> {
+		try {
+			await ensureBroker({ agentDir: this.#agentDir });
+			const discovery = await readSdkBrokerDiscovery(this.#agentDir);
+			if (!discovery || this.#closed) throw new Error("Parent broker is unavailable.");
+			const client = new SdkClient(discovery.url, discovery.token, { reconnectAttempts: 0 });
+			this.#client = client;
+			client.onDisconnect(() => {
+				this.#closed = true;
+				this.#enrolled = false;
+				this.#grant.revoke();
+			});
+			await client.connect();
+			if (this.#closed) throw new Error("Parent connection has been revoked.");
+			await client.global(
+				"subsession.enroll",
+				{
+					ownerSessionId: this.#ownerSessionId,
+					epoch: this.#grant.epoch,
+					capability: this.#grant.capability,
+					cwd: this.#cwd,
+				},
+				{ connectedOnly: true },
+			);
+			if (this.#closed) throw new Error("Parent connection has been revoked.");
+			this.#enrolled = true;
+		} catch {
+			this.#closed = true;
+			this.#grant.revoke();
+			await this.#client?.close();
+			throw new Error("Parent broker connection enrollment failed.");
+		}
+	}
+
+	assertCurrent(): void {
+		if (!this.#enrolled || this.#closed) throw new Error("Parent connection has been revoked.");
+	}
+
+	async close(): Promise<void> {
+		this.#closed = true;
+		this.#enrolled = false;
+		this.#grant.revoke();
+		await this.#client?.close();
+		await this.#opening?.catch(() => undefined);
+	}
+}

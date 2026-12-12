@@ -134,6 +134,8 @@ import {
 } from "./managed-task-dag";
 import { reconcileRunningManagedVerification, verifyManagedTaskAttempt } from "./managed-task-verification";
 import { createMasterCapabilityVerifier, readEndpoint } from "./master-capability";
+import { verifyParentCapability } from "./parent-capability";
+import { type BrokerConnectionIdentity, ParentConnections } from "./parent-connections";
 import {
 	isProcessIncarnation,
 	observeProcessIncarnation,
@@ -2046,6 +2048,8 @@ export class Broker {
 	readonly settings: ResolvedBrokerSettings;
 	readonly index: SessionIndex;
 	readonly ledger: LifecycleLedger;
+	/** Internal transport/admission boundary; never exposed through Router attachments. */
+	readonly parentConnections = new ParentConnections();
 	discovery: BrokerDiscovery | null = null;
 	#lock: string;
 	#owner = randomBytes(12).toString("hex");
@@ -4442,7 +4446,8 @@ export class Broker {
 				}
 				const ownerAlive =
 					authority.ownerKind === "parent"
-						? rows.some(
+						? this.parentConnections.owns(authority) &&
+							rows.some(
 								row =>
 									row.sessionId === authority.ownerSessionId &&
 									row.endpointGeneration > 0 &&
@@ -5933,6 +5938,7 @@ export class Broker {
 		operation: string,
 		input: Record<string, unknown>,
 		idempotencyKey?: string,
+		connection?: BrokerConnectionIdentity,
 	): Promise<BrokerResponse> {
 		if (
 			this.#publication !== null &&
@@ -5965,7 +5971,7 @@ export class Broker {
 		let release!: () => void;
 		const admission = new Promise<void>(resolve => (release = resolve));
 		this.#admitted.add(admission);
-		return this.#handleRequest(operation, input, idempotencyKey).finally(() => {
+		return this.#handleRequest(operation, input, idempotencyKey, connection).finally(() => {
 			release();
 			this.#admitted.delete(admission);
 		});
@@ -6000,8 +6006,34 @@ export class Broker {
 		operation: string,
 		input: Record<string, unknown>,
 		idempotencyKey?: string,
+		connection?: BrokerConnectionIdentity,
 	): Promise<BrokerResponse> {
 		if (this.#stopping) return error("broker_restarting", "broker is stopping");
+		if (operation === "subsession.enroll") {
+			if (
+				Object.keys(input).some(key => !["ownerSessionId", "epoch", "capability", "cwd"].includes(key)) ||
+				typeof input.ownerSessionId !== "string" ||
+				typeof input.epoch !== "string" ||
+				typeof input.capability !== "string" ||
+				typeof input.cwd !== "string"
+			)
+				return error("invalid_input", "Invalid parent enrollment.");
+			try {
+				await this.parentConnections.enroll(
+					connection,
+					{
+						ownerSessionId: input.ownerSessionId,
+						epoch: input.epoch,
+						capability: input.capability,
+						cwd: input.cwd,
+					},
+					input => verifyParentCapability(this.index, input),
+				);
+				return { ok: true, result: { enrolled: true } };
+			} catch {
+				return error("not_owned", "Parent connection enrollment was denied.");
+			}
+		}
 		if (operation !== "session.revise" && input.body !== undefined)
 			return error("invalid_input", "body is supported only by session.revise, not lifecycle history operations.");
 		// Spawn bypasses generic raw-input transforms. They must never observe task

@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { type SubsessionChild, SubsessionService, type SubsessionTurn } from "../src/sdk/subsession-service";
+import {
+	SubsessionService as Service,
+	type SubsessionChild,
+	type SubsessionParentAuthority,
+	type SubsessionTurn,
+} from "../src/sdk/subsession-service";
 import type { TurnResultPage } from "../src/sdk/turn-result";
 
 function childFixture(sessionId: string) {
@@ -65,6 +70,24 @@ function childFixture(sessionId: string) {
 }
 
 const seed = { requestKey: "tool-call-1", prompt: "Investigate." };
+
+/** Unit fixtures model a live connection; transport lifetime is covered separately. */
+class SubsessionService extends Service {
+	constructor(authority: SubsessionParentAuthority) {
+		let connected = false;
+		super(authority, {
+			async connect() {
+				connected = true;
+			},
+			assertCurrent() {
+				if (!connected) throw new Error("Disconnected parent");
+			},
+			async close() {
+				connected = false;
+			},
+		});
+	}
+}
 
 describe("SubsessionService ownership and observation", () => {
 	test("two children have distinct handles; another parent cannot borrow either handle", async () => {

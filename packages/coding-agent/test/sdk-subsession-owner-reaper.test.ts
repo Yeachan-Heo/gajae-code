@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Broker } from "../src/sdk/broker/broker";
 import { getBrokerIdentityKey } from "../src/sdk/broker/identity";
+import type { VerifiedParentHost } from "../src/sdk/broker/parent-capability";
 import type { IndexedSession } from "../src/sdk/broker/session-index";
 import { isSpawnAuthorityV1, SpawnAuthorityStore, type SpawnAuthorityV1 } from "../src/sdk/broker/spawn-authority";
 import { trackTempDirs } from "./helpers/tracked-temp-dirs";
@@ -24,7 +25,7 @@ function parentRow(): IndexedSession {
 	};
 }
 
-async function fixture() {
+async function fixture(bindChild = true) {
 	const agentDir = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-reaper-"));
 	const key = await getBrokerIdentityKey(agentDir);
 	const store = new SpawnAuthorityStore(agentDir, key);
@@ -91,8 +92,30 @@ async function fixture() {
 	const rows: IndexedSession[] = [parentRow()];
 	const listed = spyOn(broker.index, "listSessionIdentities").mockImplementation(() => rows);
 	await broker.start();
+	const connection = broker.parentConnections.open(() => broker.parentConnections.close(connection));
+	const host: VerifiedParentHost = {
+		ownerSessionId: "parent-session",
+		ownerKind: "parent",
+		ownerEndpointGeneration: 7,
+		ownerPid: 1234,
+		ownerIncarnation: "parent-incarnation",
+		ownerCwd: "/parent",
+		ownerStateRoot: "/parent/.gjc/state",
+	};
+	const enrollment = {
+		ownerSessionId: host.ownerSessionId,
+		epoch: "parent-epoch",
+		capability: "fixture",
+		cwd: "/parent",
+	};
+	const lease = await broker.parentConnections.enroll(connection, enrollment, async () => host);
+	if (bindChild) broker.parentConnections.bindChild(connection, lease, authority.lifecycleIdentity);
 	return {
 		broker,
+		connection,
+		lease,
+		host,
+		enrollment,
 		rows,
 		closed,
 		authority,
@@ -110,6 +133,105 @@ async function fixture() {
 }
 
 describe("parent-owned spawn reaping", () => {
+	it("a recovered durable child without its original connection is orphaned despite fresh enrollment", async () => {
+		const f = await fixture(false);
+		try {
+			expect(f.lease.signal.aborted).toBe(false);
+			await f.broker.reapSpawnOrphansOnce();
+			await f.broker.reapSpawnOrphansOnce();
+			expect(f.closed).toEqual(["4321:child-incarnation"]);
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("a delayed old verification cannot replace a newer accepted enrollment", async () => {
+		const f = await fixture();
+		const verified = Promise.withResolvers<VerifiedParentHost>();
+		try {
+			const old = f.broker.parentConnections.open(() => f.broker.parentConnections.close(old));
+			const pending = f.broker.parentConnections.enroll(
+				old,
+				{ ...f.enrollment, epoch: "delayed" },
+				() => verified.promise,
+			);
+			const next = f.broker.parentConnections.open(() => f.broker.parentConnections.close(next));
+			const accepted = await f.broker.parentConnections.enroll(
+				next,
+				{ ...f.enrollment, epoch: "newest" },
+				async () => f.host,
+			);
+			verified.resolve(f.host);
+			await expect(pending).rejects.toThrow("superseded");
+			expect(accepted.signal.aborted).toBe(false);
+			expect(f.lease.signal.aborted).toBe(true);
+		} finally {
+			verified.resolve(f.host);
+			await f.dispose();
+		}
+	});
+
+	it("connection loss revokes seed/install hooks and reaps despite a live parent and fresh enrollment", async () => {
+		const f = await fixture();
+		try {
+			await f.broker.reapSpawnOrphansOnce();
+			expect((await f.current())?.orphanedAt).toBeUndefined();
+			const prepared = Promise.withResolvers<string>();
+			const commits: string[] = [];
+			let aborts = 0;
+			f.lease.signal.addEventListener("abort", () => aborts++);
+			const install = f.lease.install(
+				f.connection,
+				() => prepared.promise,
+				value => commits.push(value),
+			);
+			f.broker.parentConnections.close(f.connection);
+			expect(aborts).toBe(1);
+			prepared.resolve("private-context");
+			await expect(install).rejects.toThrow("not owned");
+			expect(commits).toEqual([]);
+			const successor = f.broker.parentConnections.open(() => f.broker.parentConnections.close(successor));
+			await expect(f.broker.parentConnections.enroll(successor, f.enrollment, async () => f.host)).rejects.toThrow(
+				"not owned",
+			);
+			const newLease = await f.broker.parentConnections.enroll(
+				successor,
+				{ ...f.enrollment, epoch: "new-epoch" },
+				async () => f.host,
+			);
+			expect(() => f.broker.parentConnections.bindChild(successor, newLease, f.authority.lifecycleIdentity)).toThrow(
+				"another parent connection",
+			);
+			f.rows.push({ ...parentRow(), sessionId: "router-viewer" });
+			await f.broker.reapSpawnOrphansOnce();
+			await f.broker.reapSpawnOrphansOnce();
+			expect(f.closed).toEqual(["4321:child-incarnation"]);
+			expect((await f.current())?.closeState).toBe("closed");
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("replacement revokes the old lease and cannot transfer its child", async () => {
+		const f = await fixture();
+		try {
+			const replacement = f.broker.parentConnections.open(() => f.broker.parentConnections.close(replacement));
+			const lease = await f.broker.parentConnections.enroll(
+				replacement,
+				{ ...f.enrollment, epoch: "replacement" },
+				async () => f.host,
+			);
+			expect(f.lease.signal.aborted).toBe(true);
+			expect(lease.signal.aborted).toBe(false);
+			expect(f.broker.parentConnections.owns(f.authority)).toBe(false);
+			await f.broker.reapSpawnOrphansOnce();
+			await f.broker.reapSpawnOrphansOnce();
+			expect(f.closed).toEqual(["4321:child-incarnation"]);
+		} finally {
+			await f.dispose();
+		}
+	});
+
 	it("retains a live parent, then closes the exact child after parent death despite a viewer", async () => {
 		const f = await fixture();
 		try {

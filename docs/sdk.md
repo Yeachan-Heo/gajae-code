@@ -233,6 +233,31 @@ A running session publishes an implementation-private credential record for Brok
 
 The record path, schema, credential transport, and handshake are not public client contracts. ACP, MCP, Coordinator, CLI, provider daemons, extensions, and integrations must use Router-issued attachments or Broker lifecycle services; they must not scan state roots, parse discovery files, retain endpoint credentials, or open raw per-session WebSockets. Broker and Router validate process identity, endpoint generation, incarnation, and file integrity before attachment, and fail closed on stale or uncertain state.
 
+### Parent-owned subsession connection groundwork
+
+The internal subsession service requires one authenticated parent-to-Broker
+connection before its first spawn attempt and retains that connection through
+child cleanup and service disposal. This is separate from Router attachment:
+viewing a child never owns it or keeps it independent of its parent. The master
+CLI's short-lived `dispatchSpawnGlobal` connection and master-only admission are
+unchanged.
+
+Internal `subsession.enroll` verifies the private bootstrap grant against its
+exact live host. Broker transport supplies an opaque process-local socket
+identity to the dispatcher; request payloads cannot supply that identity.
+Disconnect or replacement permanently revokes the connection lease, invalidates
+unfinished context-install commits, and aborts its cancellation signal. A child
+bound to that lease becomes eligible for the existing orphan-grace reaper even
+while the old parent endpoint remains live. Neither a new grant nor a reconnect
+transfers an existing child; Broker restart also loses these live leases.
+
+This is an additive internal protocol boundary, not a public operation/schema
+or wire-version change. Parent spawn admission is still disabled. Inherited
+context transport/installation, actual seed-run cancellation, finite admission
+budgets, and production session/tool integration remain separate work. The
+revocation signal and guarded install hook are implemented, but are not evidence
+that a child seed or credential handoff has been enabled.
+
 ### Internal broker launch isolation
 
 When the SDK starts its default internal broker or session host from the published TypeScript source, GJC uses a fixed Bun launch policy: `--no-env-file`, a product-owned empty `bunfig.toml`, absolute product entrypoint paths, and no inherited `BUN_OPTIONS` or mutable compiled-mode markers. The broker bootstraps from the product SDK directory rather than the caller project; a session host still runs with the lifecycle-authorized workspace as its process cwd.

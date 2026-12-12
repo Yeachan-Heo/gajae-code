@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import type { SubsessionParentConnection } from "./lifecycle/parent-connection";
 import { sanitizeTurnResultContent, type TurnResultPage } from "./turn-result";
 
 /** Public references never confer authority outside the service that issued them. */
@@ -127,13 +128,15 @@ function digest(value: unknown): string {
  */
 export class SubsessionService {
 	readonly #authority: SubsessionParentAuthority;
+	readonly #connection: SubsessionParentConnection;
 	readonly #children = new Map<string, ChildRecord>();
 	readonly #spawns = new Map<string, { digest: string; result?: Promise<SubsessionReceipt> }>();
 	#disposed = false;
 	#disposal: Promise<readonly SubsessionReceipt[]> | undefined;
 
-	constructor(authority: SubsessionParentAuthority) {
+	constructor(authority: SubsessionParentAuthority, connection: SubsessionParentConnection) {
 		this.#authority = authority;
+		this.#connection = connection;
 	}
 
 	spawn(input: SubsessionSpawnInput): Promise<SubsessionReceipt> {
@@ -159,6 +162,8 @@ export class SubsessionService {
 		if (!existing && this.#spawns.size >= MAX_RETAINED_CHILDREN)
 			throw new SubsessionError("capacity", "This parent has reached its retained child limit.");
 		const result = Promise.resolve().then(async () => {
+			await this.#connection.connect();
+			this.#connection.assertCurrent();
 			const child = await this.#authority.spawn(request);
 			let record: ChildRecord;
 			try {
@@ -346,6 +351,7 @@ export class SubsessionService {
 		this.#disposal = (async () => {
 			await Promise.allSettled([...this.#spawns.values()].map(spawn => spawn.result));
 			await Promise.allSettled([...this.#children.values()].map(record => this.#close(record)));
+			await this.#connection.close();
 			return [...this.#children.values()].map(record => this.#receipt(record));
 		})();
 		return this.#disposal;
@@ -358,6 +364,7 @@ export class SubsessionService {
 	#owned(handle: string): ChildRecord {
 		const record = this.#children.get(handle);
 		if (!record) throw new SubsessionError("not_owned", "This parent does not own that child handle.");
+		this.#connection.assertCurrent();
 		return record;
 	}
 
