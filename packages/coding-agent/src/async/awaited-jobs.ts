@@ -4,7 +4,7 @@ import type { AsyncJob } from "./job-manager";
 export class AwaitedJobs {
 	readonly #jobs = new Map<string, AsyncJob>();
 	#launchPending = false;
-	#deliveryToken: symbol | undefined;
+	#delivery: PromiseWithResolvers<void> | undefined;
 	#generation = 0;
 
 	get holding(): boolean {
@@ -48,10 +48,16 @@ export class AwaitedJobs {
 	}
 
 	async deliver(accept: (jobs: readonly AsyncJob[], isCurrent: () => boolean) => Promise<void>): Promise<boolean> {
-		if (!this.ready || this.#deliveryToken) return false;
-		const token = Symbol("awaited-delivery");
+		if (!this.ready) return false;
 		const generation = this.#generation;
-		this.#deliveryToken = token;
+		// A held turn must not drain the queue while an idle formatter still owns
+		// admission. Its snapshot may also predate jobs enrolled by this turn.
+		while (this.#delivery) {
+			await this.#delivery.promise;
+			if (this.#generation !== generation || !this.ready) return false;
+		}
+		const delivery = Promise.withResolvers<void>();
+		this.#delivery = delivery;
 		const jobs = [...this.#jobs.values()];
 		try {
 			await accept(jobs, () => this.#generation === generation);
@@ -59,13 +65,15 @@ export class AwaitedJobs {
 			for (const job of jobs) this.#jobs.delete(job.generation);
 			return true;
 		} finally {
-			if (this.#deliveryToken === token) this.#deliveryToken = undefined;
+			if (this.#delivery === delivery) this.#delivery = undefined;
+			delivery.resolve();
 		}
 	}
 
 	clear(): void {
 		this.#generation++;
-		this.#deliveryToken = undefined;
+		this.#delivery?.resolve();
+		this.#delivery = undefined;
 		this.#jobs.clear();
 		this.#launchPending = false;
 	}

@@ -51,6 +51,39 @@ describe("awaited job delivery ownership", () => {
 		}
 	});
 
+	test("held resume observes both outcomes when idle formatting predates the second launch", async () => {
+		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const barrier = new AwaitedJobs();
+		const unbind = manager.bindAwaitedJobs("owner", barrier, () => true);
+		const gate = Promise.withResolvers<void>();
+		const dispatched: string[] = [];
+		try {
+			const first = manager.register("bash", "previous", async () => "FIRST", { ownerId: "owner", await: true });
+			await manager.getJob(first)!.promise;
+			const idle = barrier.deliver(async jobs => {
+				await gate.promise;
+				dispatched.push(...jobs.map(job => `${job.id}:${job.resultText}`));
+			});
+			const second = manager.register("bash", "held", async () => "SECOND", { ownerId: "owner", await: true });
+			await manager.getJob(second)!.promise;
+			const resume = async () => {
+				await barrier.deliver(async jobs => {
+					dispatched.push(...jobs.map(job => `${job.id}:${job.resultText}`));
+				});
+				return dispatched.splice(0);
+			};
+			const held = resume();
+			gate.resolve();
+			expect(await held).toEqual([`${first}:FIRST`, `${second}:SECOND`]);
+			await idle;
+			expect(barrier.holding).toBe(false);
+		} finally {
+			gate.resolve();
+			unbind();
+			await manager.dispose();
+		}
+	});
+
 	test("identity replacement fences an in-flight acceptance without blocking the successor", async () => {
 		const manager = new AsyncJobManager({ onJobComplete: () => {} });
 		const barrier = new AwaitedJobs();

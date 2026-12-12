@@ -39,9 +39,17 @@ mixed batch. When subsequent work depends on results, mark the dependent items t
 and end the turn instead of polling. Successfully admitted items join the same
 session/owner barrier as awaited bash and monitors; failed admission creates no wait.
 All terminal outcomes release dependencies, including cancellation and failure.
-Paused or queued children remain unsettled. User input is never held. Unsupported
-hosts (including deferred-turn ACP and child hosts without autonomous wake ownership)
-reject true rather than promise a wake. Existing jobs cannot be enrolled retroactively.
+Paused or queued children remain unsettled. User input is never held. Existing jobs
+cannot be enrolled retroactively.
+
+ACP v1 supports `await: true` during an active held prompt because that prompt
+can deliver the results even when autonomous turns are disabled. Deferred-turn
+and child hosts without an active result-delivery owner reject `await: true`.
+
+Raw SDK callers can request the same behavior for a single `turn.prompt` or
+`skill.invoke` by setting `holdAwaitedJobs: true` in the control input. This keeps
+the invocation open and suspends its prompt deadline during dependency waits.
+Omit the field for the normal pause between turns.
 
 ### Working in another repository
 
