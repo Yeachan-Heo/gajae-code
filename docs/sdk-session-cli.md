@@ -315,7 +315,7 @@ transcript entries.
   or the event ring dropped entries before the checkpoint.
 - `--until-idle` exits once the current turn reaches a terminal state; a session
   close exits any tail as `terminal: true`, while a bare live tail otherwise
-  remains attached until `--timeout-ms`. Each item carries `revision` (the durable checkpoint revision); the triple `(revision,generation,seq)` is unique for the session, while `generation:seq` alone is revision-local and restarts each accepted prompt — key idempotency on the triple. Lifecycle
+  remains attached until `--timeout-ms`. Each item carries `revision` (the durable checkpoint revision); the triple `(revision,generation,seq)` is unique for the session, so key idempotency on it. An event's `seq` restarts only when the session host starts, with a new `generation`. Lifecycle
   events that carry a `(generation, seq)` position are reconciled and emitted in
   that canonical order rather than arrival order, so a retained terminal event
   from an earlier turn does not complete a newer turn that is still running, and
@@ -887,7 +887,7 @@ The store is `<effective-agent-dir>/cli-error-evidence-v1`. Records expire exact
 24 hours after creation, without sliding reads. Expiry refuses retrieval; lazy
 cleanup is not a promise of immediate secure erasure. Limits are 64 committed
 records, 1 MiB per record and 16 MiB committed aggregate, plus at most one 1 MiB
-pending file and one 4096-byte lock: at most 66 files and 17 MiB + 4096 bytes of
+pending file and one 512-byte lock: at most 66 files and 17 MiB + 512 bytes of
 logical payload (filesystem allocation overhead is separate). Unexpired records
 are not evicted to make space. POSIX owner-only permissions are verified; an
 unsupported secure permission mechanism fails closed. No success/help output
