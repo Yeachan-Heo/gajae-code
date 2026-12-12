@@ -111,6 +111,7 @@ function compiledExecutable(options: SdkInternalRuntimeDescriptorTestOptions): s
 function internalEnvironment(environment: NodeJS.ProcessEnv, source: boolean): NodeJS.ProcessEnv {
 	const isolated = { ...environment };
 	delete isolated.BUN_OPTIONS;
+	delete isolated.BUN_INSPECT_PRELOAD;
 	if (source) {
 		delete isolated.PI_COMPILED;
 		delete isolated.GJC_COMPILED;
