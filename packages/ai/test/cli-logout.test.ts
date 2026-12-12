@@ -5,8 +5,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { getAgentDbPath } from "@gajae-code/utils";
 import { SqliteAuthCredentialStore } from "../src/auth-storage";
+import { getCredentialBaseUrl } from "../src/cli";
 
 const CLI_PATH = path.join(import.meta.dir, "..", "src", "cli.ts");
+
+test("Codex login resolves bundled image transports before comparing origins", () => {
+	expect(getCredentialBaseUrl("openai-codex")).toBe("https://chatgpt.com/backend-api");
+	expect(getCredentialBaseUrl("openai-codex-device")).toBe("https://chatgpt.com/backend-api");
+});
 
 describe("pi-ai cli credential management", () => {
 	let agentDir = "";

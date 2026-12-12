@@ -3,6 +3,8 @@ import { hookFetch } from "@gajae-code/utils";
 import type { AuthStorage } from "../../../src/session/auth-storage";
 import { AnthropicProvider } from "../../../src/web/search/providers/anthropic";
 import { GeminiProvider } from "../../../src/web/search/providers/gemini";
+import { findApiKey as findSyntheticKey } from "../../../src/web/search/providers/synthetic";
+import { findApiKey as findZaiKey } from "../../../src/web/search/providers/zai";
 import type { ActiveSearchModelContext } from "../../../src/web/search/types";
 
 /** Auth storage where only `keys[provider]` resolves an API key (no OAuth). */
@@ -31,6 +33,23 @@ afterEach(() => {
 		else process.env[key] = value;
 		delete savedEnv[key];
 	}
+});
+
+it("selects Synthetic and Z.AI keys for their fixed search destinations", async () => {
+	const { signal } = new AbortController();
+	const authStorage = {
+		getApiKey: async (provider: string, sessionId: string, options: { baseUrl?: string; signal?: AbortSignal }) => {
+			expect(sessionId).toBe("search-session");
+			expect(options.signal).toBe(signal);
+			return `${provider}:${options.baseUrl}`;
+		},
+	} as unknown as AuthStorage;
+	expect(await findSyntheticKey(authStorage, "search-session", signal)).toBe(
+		"synthetic:https://api.synthetic.new/v2/search",
+	);
+	expect(await findZaiKey(authStorage, "search-session", signal)).toBe(
+		"zai:https://api.z.ai/api/mcp/web_search_prime/mcp",
+	);
 });
 
 describe("Anthropic native search over a proxy", () => {

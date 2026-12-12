@@ -3,7 +3,8 @@ import * as readline from "node:readline";
 import { $pickCredentialEnv } from "@gajae-code/utils";
 import { AuthStorage, SqliteAuthCredentialStore } from "./auth-storage";
 import { type GeneratedProvider, getBundledModels } from "./models";
-import { getOAuthProviders } from "./utils/oauth";
+import { CODEX_BASE_URL } from "./providers/openai-codex/constants";
+import { getOAuthProviders, resolveOAuthStorageProvider } from "./utils/oauth";
 import type { OAuthProvider } from "./utils/oauth/types";
 
 const PROVIDERS = getOAuthProviders();
@@ -58,7 +59,8 @@ function prompt(rl: readline.Interface, question: string): Promise<string> {
 	return promise;
 }
 
-function getCredentialBaseUrl(provider: OAuthProvider): string | undefined {
+export function getCredentialBaseUrl(loginProvider: OAuthProvider): string | undefined {
+	const provider = resolveOAuthStorageProvider(loginProvider);
 	// Tavily search uses a fixed endpoint, not a configurable model base URL.
 	if (provider === "tavily") return "https://api.tavily.com";
 
@@ -67,11 +69,18 @@ function getCredentialBaseUrl(provider: OAuthProvider): string | undefined {
 	if (configured) return configured;
 
 	// The standalone CLI has no agent registry. Only use a unanimous bundled destination.
-	const models = getBundledModels(provider as GeneratedProvider);
-	const baseUrl = models[0]?.baseUrl;
+	const urls = getBundledModels(provider as GeneratedProvider).map(model =>
+		model.api === "openai-codex-responses" && model.baseUrl === "" ? CODEX_BASE_URL : model.baseUrl,
+	);
+	const baseUrl = urls[0];
 	if (!baseUrl) return undefined;
-	const { origin } = new URL(baseUrl);
-	return models.every(model => new URL(model.baseUrl).origin === origin) ? baseUrl : undefined;
+	const url = URL.parse(baseUrl);
+	if (!url || (url.protocol !== "https:" && url.protocol !== "http:")) return undefined;
+	for (const value of urls) {
+		const destination = URL.parse(value);
+		if (destination?.protocol !== url.protocol || destination.origin !== url.origin) return undefined;
+	}
+	return baseUrl;
 }
 
 async function login(provider: OAuthProvider): Promise<void> {
@@ -279,7 +288,9 @@ Examples:
 	process.exit(1);
 }
 
-main().catch(err => {
-	console.error("Error:", err.message);
-	process.exit(1);
-});
+if (import.meta.main) {
+	main().catch(err => {
+		console.error("Error:", err.message);
+		process.exit(1);
+	});
+}

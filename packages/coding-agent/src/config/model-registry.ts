@@ -7903,13 +7903,19 @@ export class ModelRegistry {
 	/** A provider-wide key cannot safely inherit an arbitrary model's destination. */
 	getCredentialBaseUrl(provider: string): string | undefined {
 		const storageProvider = resolveOAuthStorageProvider(provider);
+		// Tavily search has a fixed destination independent of model configuration.
+		if (storageProvider === "tavily") return "https://api.tavily.com";
 		const baseUrl = this.#getProviderBaseUrlForDiscovery(storageProvider);
 		if (!baseUrl) return undefined;
 		try {
 			const { origin, protocol } = new URL(baseUrl);
 			if (protocol !== "https:" && protocol !== "http:") return undefined;
 			for (const model of this.#models) {
-				if (model.provider === storageProvider && new URL(model.baseUrl).origin !== origin) return undefined;
+				if (model.provider !== storageProvider) continue;
+				const destination =
+					model.api === "openai-codex-responses" && model.baseUrl === "" ? CODEX_BASE_URL : model.baseUrl;
+				const url = new URL(destination);
+				if (url.protocol !== protocol || url.origin !== origin) return undefined;
 			}
 			return baseUrl;
 		} catch {

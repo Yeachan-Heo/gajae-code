@@ -125,6 +125,38 @@ describe("ModelRegistry runtime provider registration", () => {
 		}
 	});
 
+	test("Codex image defaults agree with the bundled login destination but not a different origin", () => {
+		const registry = new ModelRegistry(authStorage, modelsJsonPath);
+		try {
+			expect(registry.getCredentialBaseUrl("openai-codex")).toBe("https://chatgpt.com/backend-api");
+			const image = registry.find("openai-codex", "gpt-image-2");
+			if (!image) throw new Error("Missing bundled image model");
+			const original = image.baseUrl;
+			try {
+				image.baseUrl = "https://other.example.test";
+				expect(registry.getCredentialBaseUrl("openai-codex")).toBeUndefined();
+			} finally {
+				image.baseUrl = original;
+			}
+		} finally {
+			registry.dispose();
+		}
+	});
+
+	test("Tavily binds search credentials without a bundled model", async () => {
+		const registry = new ModelRegistry(authStorage, modelsJsonPath);
+		try {
+			const baseUrl = registry.getCredentialBaseUrl("tavily");
+			if (!baseUrl) throw new Error("Missing Tavily search destination");
+			expect(baseUrl).toBe("https://api.tavily.com");
+			await authStorage.set("tavily", bindCredentialToOrigin({ type: "api_key", key: "tvly-test" }, baseUrl));
+			expect(await registry.getApiKeyForProvider("tavily")).toBe("tvly-test");
+			expect(await registry.getApiKeyForProvider("tavily", undefined, "https://other.example.test")).toBeUndefined();
+		} finally {
+			registry.dispose();
+		}
+	});
+
 	test("Codex device login uses the storage provider destination without overriding explicit destinations", async () => {
 		const baseUrl = "https://codex.example.test/v1";
 		await Bun.write(
