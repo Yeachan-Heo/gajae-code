@@ -134,8 +134,9 @@ paseo delete <agent-id>
 ```
 
 Paseo lists **Gajae Code** with GJC's model catalog (filtered to providers with usable stored
-credentials), Default/Plan modes, and thinking levels, because GJC emits the spec-defined `category`
-on the `mode`, `model`, and `thought_level` select options.
+credentials), modes, and thinking levels, because GJC emits the spec-defined `category` on the
+`mode`, `model`, and `thought_level` select options. The mode list shows Default and Plan, but GJC
+refuses Plan over ACP.
 
 ### Cancel semantics
 
