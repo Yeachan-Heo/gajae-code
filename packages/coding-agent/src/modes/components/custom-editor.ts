@@ -1,6 +1,7 @@
 import { Editor, type EditorTopBorder, type KeyId, matchesKey, parseKittySequence } from "@gajae-code/tui";
 import { BracketedPasteHandler } from "@gajae-code/tui/bracketed-paste";
 import { type AppKeybinding, KEYBINDINGS } from "../../config/keybindings";
+import type { InteractiveModeContext } from "../types";
 import { autocompleteOwnsCancellation } from "../utils/interrupt-ownership";
 import { macosOptionChordForComposedText } from "../utils/macos-option-forwarding";
 
@@ -81,6 +82,26 @@ interface PendingPasteDecision {
  * Custom editor that handles configurable app-level shortcuts for coding-agent.
  */
 export class CustomEditor extends Editor {
+	rememberImageDraft(
+		text: string,
+		owner: InteractiveModeContext["pendingImages"],
+		composer: Pick<InteractiveModeContext, "pendingImages">,
+	): void {
+		// The refused owner belongs to Enter; capture the displaced owner only on Up.
+		const restore = (images: InteractiveModeContext["pendingImages"]) => () => {
+			composer.pendingImages = images;
+		};
+		this.setHistoryDraft({
+			text,
+			owner,
+			restore: restore(owner),
+			capture: () => restore(composer.pendingImages),
+			clear: () => {
+				composer.pendingImages = [];
+			},
+		});
+	}
+
 	onEscape?: () => void;
 	/**
 	 * Optional high-priority interrupt consumer. Invoked when the interrupt key
