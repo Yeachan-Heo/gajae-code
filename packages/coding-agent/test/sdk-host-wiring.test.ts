@@ -2289,7 +2289,7 @@ for (const [key, value] of [
 	}
 }
 
-test("/notify on under GJC_NOTIFICATIONS=0 requires fresh consent after /new", async () => {
+test("/notify on under GJC_NOTIFICATIONS=0 requires fresh consent after /new or a same-ID copy", async () => {
 	const cwd = trackedTemp.mkdtempSync(path.join(os.tmpdir(), "gjc-sdk-notify-new-"));
 	dirs.push(cwd);
 	process.env.GJC_NOTIFICATIONS = "0";
@@ -2307,10 +2307,18 @@ test("/notify on under GJC_NOTIFICATIONS=0 requires fresh consent after /new", a
 	const first = `notify-first-${Date.now()}`;
 	const next = `notify-next-${Date.now()}`;
 	let activeId = first;
+	const original = path.join(cwd, `${first}.jsonl`);
+	const copy = path.join(cwd, `copy-${first}.jsonl`);
+	let activeFile = original;
 	const base = context(cwd, first);
 	const ctx = {
 		...base,
-		sessionManager: { ...(base.sessionManager as object), getSessionId: () => activeId, getCwd: () => cwd },
+		sessionManager: {
+			...(base.sessionManager as object),
+			getSessionId: () => activeId,
+			getSessionFile: () => activeFile,
+			getCwd: () => cwd,
+		},
 		ui: { notify: () => {} },
 	};
 	const handlers = start(
@@ -2328,8 +2336,22 @@ test("/notify on under GJC_NOTIFICATIONS=0 requires fresh consent after /new", a
 		await handlers.get("session_start")!({ type: "session_start" }, ctx);
 		const notify = commands.get("notify")!;
 		await notify.handler("on", ctx);
-		expect(controller.query(ctx).genericSessionEnabled).toBe(true);
+		expect((await controller.reconcileCurrentSession(ctx)).status.running).toBe(true);
+		activeFile = copy;
+		await handlers.get("session_switch")!(
+			{ type: "session_switch", reason: "resume", previousSessionFile: original },
+			ctx,
+		);
+		expect(controller.query(ctx)).toMatchObject({ genericEligibilitySource: "hard_opt_out", running: false });
+		expect(getAskAnswerSource(first)).toBeUndefined();
+		activeFile = original;
+		await handlers.get("session_switch")!(
+			{ type: "session_switch", reason: "resume", previousSessionFile: copy },
+			ctx,
+		);
+		expect(controller.query(ctx).running).toBe(true);
 		activeId = next;
+		activeFile = path.join(cwd, `${next}.jsonl`);
 		await handlers.get("session_switch")!({ type: "session_switch", reason: "new" }, ctx);
 		expect(controller.query(ctx)).toMatchObject({
 			genericSessionEnabled: false,

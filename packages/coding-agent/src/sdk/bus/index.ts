@@ -10346,6 +10346,8 @@ export function createNotificationsExtension(
 		activate: binding => {
 			const runtime = runtimes.get(binding.sessionId);
 			if (!runtime || runtime.stopping) return;
+			// A queued reconciliation can outlive a same-ID transcript switch.
+			if ((binding.context.sessionManager.getSessionFile?.() ?? undefined) !== binding.sessionFile) return;
 			// Activation is only valid after the controller commits a stable policy;
 			// never expose deferred presentations while provisional policy is held.
 			if (runtime.policySuspended) return;
@@ -10610,6 +10612,12 @@ export function createNotificationsExtension(
 		const newId = sessionId(ctx);
 		const prevId = activeRuntimeId ?? sessionIdFromFile(event.previousSessionFile);
 		if (prevId === newId) {
+			// Keep the SDK lifecycle owner, but detach delivery before awaiting
+			// startup or reconciling a different transcript with the same header.
+			const current = runtimes.get(newId);
+			if (current?.notificationsActive && event.previousSessionFile !== ctx.sessionManager.getSessionFile?.()) {
+				await stopSession(newId, "notifications", current);
+			}
 			const pendingStartup = sessionStartPromises.get(newId);
 			if (pendingStartup) {
 				if (awaitStartup) {

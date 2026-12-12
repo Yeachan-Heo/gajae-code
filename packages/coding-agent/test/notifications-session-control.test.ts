@@ -819,6 +819,28 @@ describe("NotificationSessionController", () => {
 		}
 	}, 30_000);
 
+	test("snapshots consent before a queued opt-in and restores it only for the original transcript", async () => {
+		const controller = new NotificationSessionController({
+			eligible: true,
+			getConfig: telegramConfig,
+			env: { GJC_NOTIFICATIONS: "0" },
+		});
+		controller.attachRuntime(createRuntime([]));
+		const { context } = createContext();
+		let file = "/workspace/original.jsonl";
+		context.sessionManager.getSessionFile = () => file;
+		const enabling = controller.setLocalEnabled(context, true);
+		file = "/workspace/copy.jsonl";
+		await enabling;
+		expect((await controller.reconcileCurrentSession(context)).status).toMatchObject({
+			genericSessionEnabled: false,
+			genericEligibilitySource: "hard_opt_out",
+			running: false,
+		});
+		file = "/workspace/original.jsonl";
+		expect((await controller.reconcileCurrentSession(context)).status.running).toBe(true);
+	});
+
 	test("keeps explicit opt-in with the original session ID across rekeys", async () => {
 		const calls: Call[] = [];
 		const controller = new NotificationSessionController({

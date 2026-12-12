@@ -13,6 +13,7 @@ export interface NotificationSessionContext {
 	sessionManager: {
 		getCwd(): string;
 		getSessionId(): string;
+		getSessionFile?(): string | null | undefined;
 	};
 }
 
@@ -21,7 +22,14 @@ export interface BoundNotificationSession<Context extends NotificationSessionCon
 	readonly context: Context;
 	readonly cwd: string;
 	readonly sessionId: string;
+	readonly sessionFile: string | undefined;
 	unbind(): void;
+}
+
+// A copied transcript retains the header ID. Only consent uses the file as
+// well; lifecycle ownership and operation serialization still share the ID.
+function consentKey(binding: BoundNotificationSession): string {
+	return JSON.stringify([binding.sessionId, binding.sessionFile]);
 }
 
 export type NotificationEndpointStartResult = "started" | "already" | "disabled" | "failed";
@@ -161,6 +169,7 @@ export class NotificationSessionController {
 		return {
 			cwd,
 			sessionId: context.sessionManager.getSessionId(),
+			sessionFile: context.sessionManager.getSessionFile?.() ?? undefined,
 			unbind: () => {
 				bound = false;
 			},
@@ -171,7 +180,7 @@ export class NotificationSessionController {
 		};
 	}
 
-	/** Carry safety restrictions across a rekey, but keep explicit opt-in with the consenting session ID. */
+	/** Carry safety restrictions across a rekey, but keep explicit opt-in with the consenting transcript. */
 	rekeySession(previousSessionId: string, nextSessionId: string): void {
 		if (previousSessionId === nextSessionId) return;
 		if (this.#disabledSessions.delete(previousSessionId)) this.#disabledSessions.add(nextSessionId);
@@ -289,10 +298,10 @@ export class NotificationSessionController {
 				if (enabled) {
 					this.#disabledSessions.delete(binding.sessionId);
 					this.#shuttingDownSessions.delete(binding.sessionId);
-					this.#manualOptInSessions.add(binding.sessionId);
+					this.#manualOptInSessions.add(consentKey(binding));
 				} else {
 					this.#disabledSessions.add(binding.sessionId);
-					this.#manualOptInSessions.delete(binding.sessionId);
+					this.#manualOptInSessions.delete(consentKey(binding));
 				}
 				return await this.#reconcile(binding);
 			});
@@ -526,7 +535,7 @@ export class NotificationSessionController {
 		const locallyEnabled = !this.#disabledSessions.has(binding.sessionId);
 		const blockedRuntime = this.#blockedRuntimeSessions.has(binding.sessionId);
 		const shuttingDown = this.#shuttingDownSessions.has(binding.sessionId);
-		const manualOptIn = this.#manualOptInSessions.has(binding.sessionId);
+		const manualOptIn = this.#manualOptInSessions.has(consentKey(binding));
 		const eligibilityEnv =
 			manualOptIn && this.#env.GJC_NOTIFICATIONS === "0"
 				? { ...this.#env, GJC_NOTIFICATIONS: undefined }
