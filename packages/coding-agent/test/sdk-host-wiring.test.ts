@@ -85,12 +85,13 @@ import { sessionHostAttachedClients, sessionHostWorkLeaseActive } from "../src/s
 import { SessionIndex } from "../src/sdk/broker/session-index";
 import { formatPromptSettlementDiagnostic, PresentationArbiter } from "../src/sdk/bus";
 import { getTelegramFileSink } from "../src/sdk/bus/attachment-registry";
+import { getNotificationConfig } from "../src/sdk/bus/config";
 import {
 	createReconciliationStore,
 	type ReconciliationStoreDocument,
 	reconciliationStorePath,
 } from "../src/sdk/bus/reconciliation-store";
-import type { NotificationSessionController } from "../src/sdk/bus/session-control";
+import { NotificationSessionController } from "../src/sdk/bus/session-control";
 import { SdkClient } from "../src/sdk/client";
 import {
 	POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY,
@@ -2287,6 +2288,61 @@ for (const [key, value] of [
 		}, 30_000);
 	}
 }
+
+test("/notify on under GJC_NOTIFICATIONS=0 requires fresh consent after /new", async () => {
+	const cwd = trackedTemp.mkdtempSync(path.join(os.tmpdir(), "gjc-sdk-notify-new-"));
+	dirs.push(cwd);
+	process.env.GJC_NOTIFICATIONS = "0";
+	const settings = isolatedNotificationSettings(cwd, {
+		"notifications.enabled": true,
+		"notifications.telegram.enabled": true,
+		"notifications.telegram.botToken": "123456:token",
+		"notifications.telegram.chatId": "42",
+	});
+	const controller = new NotificationSessionController({
+		eligible: true,
+		getConfig: () => getNotificationConfig(settings),
+	});
+	const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
+	const first = `notify-first-${Date.now()}`;
+	const next = `notify-next-${Date.now()}`;
+	let activeId = first;
+	const base = context(cwd, first);
+	const ctx = {
+		...base,
+		sessionManager: { ...(base.sessionManager as object), getSessionId: () => activeId, getCwd: () => cwd },
+		ui: { notify: () => {} },
+	};
+	const handlers = start(
+		ctx,
+		settings,
+		undefined,
+		false,
+		commands,
+		undefined,
+		false,
+		async () => "attached",
+		controller,
+	);
+	try {
+		await handlers.get("session_start")!({ type: "session_start" }, ctx);
+		const notify = commands.get("notify")!;
+		await notify.handler("on", ctx);
+		expect(controller.query(ctx).genericSessionEnabled).toBe(true);
+		activeId = next;
+		await handlers.get("session_switch")!({ type: "session_switch", reason: "new" }, ctx);
+		expect(controller.query(ctx)).toMatchObject({
+			genericSessionEnabled: false,
+			genericEligibilitySource: "hard_opt_out",
+			running: false,
+		});
+		expect(getAskAnswerSource(next)).toBeUndefined();
+		await notify.handler("on", ctx);
+		expect(controller.query(ctx).genericSessionEnabled).toBe(true);
+	} finally {
+		await handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx);
+	}
+}, 30_000);
 
 test("serializes concurrent /notify on across overlapping replacement startups", async () => {
 	const cwd = trackedTemp.mkdtempSync(path.join(os.tmpdir(), "gjc-sdk-host-notify-startup-"));

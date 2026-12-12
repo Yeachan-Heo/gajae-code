@@ -819,6 +819,25 @@ describe("NotificationSessionController", () => {
 		}
 	}, 30_000);
 
+	test("keeps explicit opt-in with the original session ID across rekeys", async () => {
+		const calls: Call[] = [];
+		const controller = new NotificationSessionController({
+			eligible: true,
+			getConfig: telegramConfig,
+			env: { GJC_NOTIFICATIONS: "0" },
+		});
+		controller.attachRuntime(createRuntime(calls));
+		const host = createContext();
+		await controller.setLocalEnabled(host.context, true);
+		controller.rekeySession("session-one", "session-two");
+		host.setSession("/workspace/one", "session-two");
+		expect((await controller.reconcileCurrentSession(host.context)).outcome).toBe("disabled");
+		expect(calls.map(call => call.sessionId)).toEqual(["session-one", "session-one"]);
+		controller.rekeySession("session-two", "session-one");
+		host.setSession("/workspace/one", "session-one");
+		expect(controller.query(host.context).genericSessionEnabled).toBe(true);
+	});
+
 	test("suppresses automatic admission with GJC_NOTIFICATIONS=0 while allowing explicit session opt-in", async () => {
 		const offCalls: Call[] = [];
 		const offController = new NotificationSessionController({

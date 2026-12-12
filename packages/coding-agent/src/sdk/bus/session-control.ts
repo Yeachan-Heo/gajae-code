@@ -171,11 +171,10 @@ export class NotificationSessionController {
 		};
 	}
 
-	/** Preserve session-local safety state and pending-operation ownership across a session rekey. */
+	/** Carry safety restrictions across a rekey, but keep explicit opt-in with the consenting session ID. */
 	rekeySession(previousSessionId: string, nextSessionId: string): void {
 		if (previousSessionId === nextSessionId) return;
 		if (this.#disabledSessions.delete(previousSessionId)) this.#disabledSessions.add(nextSessionId);
-		if (this.#manualOptInSessions.delete(previousSessionId)) this.#manualOptInSessions.add(nextSessionId);
 		if (this.#blockedRuntimeSessions.delete(previousSessionId)) this.#blockedRuntimeSessions.add(nextSessionId);
 		if (this.#shuttingDownSessions.delete(previousSessionId)) this.#shuttingDownSessions.add(nextSessionId);
 
