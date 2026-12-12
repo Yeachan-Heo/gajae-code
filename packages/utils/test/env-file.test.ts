@@ -207,6 +207,24 @@ describe("projectEnvSnapshot quoted declarations", () => {
 		expect(snapshot.dynamic.has("GJC_CODING_AGENT_DIR")).toBe(true);
 	});
 
+	test("names no text for an expanded key that its readings spell differently", () => {
+		const cwd = tempDir("gjc-env-disagree-");
+		const layers = [
+			"GJC_SAME=$HOME",
+			// Bun reads the first line, the line parser the one inside the quotes.
+			`GJC_HIDDEN=\${UNSET:-project}`,
+			'NOTE="',
+			"GJC_HIDDEN=$HOME",
+			'"',
+		];
+		fs.writeFileSync(path.join(cwd, ".env"), `${layers.join("\n")}\n`);
+		const snapshot = projectEnvSnapshot(cwd);
+		expect(snapshot.dynamic.has("GJC_HIDDEN")).toBe(true);
+		expect(snapshot.values.GJC_HIDDEN).toBe("");
+		expect(snapshot.dynamic.has("GJC_SAME")).toBe(true);
+		expect(snapshot.values.GJC_SAME).toBe("$HOME");
+	});
+
 	test("does not mark an escaped dollar dynamic", () => {
 		const cwd = tempDir("gjc-env-escaped-dollar-");
 		fs.writeFileSync(path.join(cwd, ".env"), "LITERAL=\\$UNSET\nREAL=$UNSET\nTICK=`UNSET`\n");
