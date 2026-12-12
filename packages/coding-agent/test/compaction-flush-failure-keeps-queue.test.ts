@@ -20,6 +20,63 @@ import { SessionManager } from "@gajae-code/coding-agent/session/session-manager
 import { TempDir } from "@gajae-code/utils";
 
 describe("flushCompactionQueue failure", () => {
+	it("arms one retry for an empty batch and delivers a late submission exactly once", async () => {
+		const release = Promise.withResolvers<void>();
+		const sleep = vi.spyOn(Bun, "sleep").mockImplementation(() => release.promise);
+		const prompt = vi.fn(async () => {});
+		const live = {
+			isCompacting: true,
+			collectQueuedMessages: (_owned: unknown, deliver: () => Promise<void>) => deliver(),
+			prompt,
+		};
+		const ctx = flushContext(live as unknown as AgentSession, [], vi.fn());
+		const helper = new UiHelpers(ctx);
+		try {
+			await helper.flushCompactionQueue();
+			await helper.flushCompactionQueue();
+			expect(sleep).toHaveBeenCalledTimes(1);
+			ctx.compactionQueuedMessages.push({ text: "late input", mode: "followUp" });
+			live.isCompacting = false;
+			release.resolve();
+			await release.promise;
+			expect(prompt).toHaveBeenCalledTimes(1);
+			expect(prompt).toHaveBeenCalledWith("late input", expect.objectContaining({ streamingBehavior: "followUp" }));
+			expect(ctx.compactionQueuedMessages).toHaveLength(0);
+		} finally {
+			live.isCompacting = false;
+			release.resolve();
+			sleep.mockRestore();
+		}
+	});
+
+	it("does not let a delayed flush replay a cancelled or replacement batch", async () => {
+		const release = Promise.withResolvers<void>();
+		const sleep = vi.spyOn(Bun, "sleep").mockImplementation(() => release.promise);
+		const live = { isCompacting: true } as AgentSession;
+		const ctx = {
+			session: live,
+			compactionQueuedMessages: [{ text: "cancelled input", mode: "steer" }],
+		} as InteractiveModeContext;
+		const helper = new UiHelpers(ctx);
+		const flush = vi.spyOn(helper, "flushCompactionQueue");
+		try {
+			await helper.flushCompactionQueue();
+			expect(sleep).toHaveBeenCalledTimes(1);
+			// InputController restores the old batch by replacing the queue. A later
+			// submission is not owned by the old flush, even when maintenance ends.
+			ctx.compactionQueuedMessages = [{ text: "new input", mode: "followUp" }];
+			(live as { isCompacting: boolean }).isCompacting = false;
+			release.resolve();
+			await release.promise;
+			expect(flush).toHaveBeenCalledTimes(1);
+			expect(ctx.compactionQueuedMessages).toEqual([{ text: "new input", mode: "followUp" }]);
+		} finally {
+			release.resolve();
+			flush.mockRestore();
+			sleep.mockRestore();
+		}
+	});
+
 	let tempDir: TempDir;
 	let session: AgentSession | undefined;
 	const authStorages: AuthStorage[] = [];

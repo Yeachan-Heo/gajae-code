@@ -22,7 +22,7 @@ import { UserMessageComponent } from "../../modes/components/user-message";
 import { theme } from "../../modes/theme/theme";
 import {
 	type CompactionQueuedMessage,
-	type ComposerSubmissionOptions,
+	type CompactionQueueOptions,
 	canApplyComposerSubmission,
 	type InteractiveModeContext,
 	type IrcArrivalSnapshot,
@@ -392,7 +392,7 @@ export function trimChatChildren(ctx: InteractiveModeContext): void {
 }
 
 export class UiHelpers {
-	#compactionFlushRetryScheduled = false;
+	#compactionFlushRetryBatch: CompactionQueuedMessage[] | undefined;
 	#renderedIrcInlineComponents = new Map<string, readonly Component[]>();
 	#viewportAnchorOccurrences = new WeakMap<object, { base: string; epoch: number; id: string }>();
 	#nextViewportAnchorOccurrence = new Map<string, number>();
@@ -1135,8 +1135,11 @@ export class UiHelpers {
 		}
 	}
 
-	queueCompactionMessage(text: string, mode: "steer" | "followUp", options?: ComposerSubmissionOptions): void {
+	queueCompactionMessage(text: string, mode: "steer" | "followUp", options?: CompactionQueueOptions): void {
 		const entry: CompactionQueuedMessage = { text, mode };
+		if (options?.originalText !== undefined && options.originalText !== text) {
+			entry.originalText = options.originalText;
+		}
 		// A composer steer keeps the same one-per-poll delivery it would have had
 		// without compaction: the mark has to survive the park/replay round trip.
 		if (mode === "steer") {
@@ -1282,18 +1285,23 @@ export class UiHelpers {
 	}
 
 	async flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void> {
+		// An input extension can still append to this batch between the end
+		// event and maintenance actually clearing, even if it is empty now.
 		if (this.ctx.session.isCompacting || this.ctx.session.isBashRunning || this.ctx.session.isEvalRunning) {
-			if (!this.#compactionFlushRetryScheduled) {
-				this.#compactionFlushRetryScheduled = true;
+			if (this.#compactionFlushRetryBatch !== this.ctx.compactionQueuedMessages) {
+				const queuedBatch = this.ctx.compactionQueuedMessages;
+				this.#compactionFlushRetryBatch = queuedBatch;
 				void (async () => {
 					while (
-						this.ctx.session.isCompacting ||
-						this.ctx.session.isBashRunning ||
-						this.ctx.session.isEvalRunning
+						this.ctx.compactionQueuedMessages === queuedBatch &&
+						(this.ctx.session.isCompacting || this.ctx.session.isBashRunning || this.ctx.session.isEvalRunning)
 					) {
 						await Bun.sleep(50);
 					}
-					this.#compactionFlushRetryScheduled = false;
+					if (this.#compactionFlushRetryBatch === queuedBatch) this.#compactionFlushRetryBatch = undefined;
+					// Restoring input on Esc replaces the queue. A delayed flush belongs
+					// only to its original batch, never to a later submission.
+					if (this.ctx.compactionQueuedMessages !== queuedBatch) return;
 					await this.flushCompactionQueue(options);
 				})();
 			}

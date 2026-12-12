@@ -43,6 +43,8 @@ import {
 	imageReferenceNumbers,
 	locatePastedImageReferenceAroundCursor,
 	parsePastedImagePaths,
+	remapImageReferences,
+	restoreSubmittedImageReferences,
 } from "../../utils/pasted-image-path";
 import { invalidateSessionTitleGeneration } from "../../utils/session-title-generation";
 import { generateSessionTitle, setSessionTerminalTitle } from "../../utils/title-generator";
@@ -117,8 +119,23 @@ type InputExtensionResult =
 			handled: false;
 			text: string;
 			inputImages: InteractiveModeContext["pendingImages"] | undefined;
+			imageSlots?: readonly number[];
+			originalDraft?: SubmittedUserInput["originalDraft"];
 			effectiveImages: InteractiveModeContext["pendingImages"];
 	  };
+
+/** Esc may already have returned queued input to the editor. Keep it after the unadmitted draft. */
+export function restorePreflightDraft(
+	ctx: InteractiveModeContext,
+	input: Pick<SubmittedUserInput, "text" | "images" | "originalDraft" | "imageSlots">,
+): void {
+	const original = input.originalDraft ?? input;
+	const images = original.images ?? [];
+	const submitted = restoreSubmittedImageReferences(original.text, input.imageSlots);
+	const draft = remapImageReferences(ctx.editor.getText(), number => number + images.length);
+	ctx.pendingImages = [...images, ...ctx.pendingImages];
+	ctx.editor.setText([submitted, draft].filter(Boolean).join("\n\n"));
+}
 
 export class InputController {
 	readonly actionRegistry: ActionRegistry<void>;
@@ -129,6 +146,8 @@ export class InputController {
 	#deferredSubmission?: {
 		text: string;
 		images?: InteractiveModeContext["pendingImages"];
+		imageSlots?: readonly number[];
+		originalDraft?: SubmittedUserInput["originalDraft"];
 		composer: ComposerSubmissionOptions;
 	};
 	#imagePlaceholderDeletionUndo?: {
@@ -586,7 +605,14 @@ export class InputController {
 			options.maintenance &&
 			(this.ctx.session.isCompacting || this.ctx.autoCompactionLoader || this.ctx.autoCompactionEscapeHandler)
 		) {
-			this.ctx.session.abortCompaction();
+			// Idle maintenance can overlap a standalone command. A full session
+			// interrupt would also terminate that command, which owns a separate Esc.
+			if (this.ctx.session.isBashRunning || this.ctx.session.isEvalRunning) {
+				this.restoreQueuedMessagesToEditor();
+				this.ctx.session.abortCompaction();
+			} else {
+				this.restoreQueuedMessagesToEditor({ abort: true });
+			}
 			return true;
 		}
 		if (options.maintenance && this.ctx.session.isGeneratingHandoff) {
@@ -706,6 +732,7 @@ export class InputController {
 	}
 
 	#abortInteractive(options?: { silent?: boolean }): Promise<void> {
+		this.ctx.goalModeController?.onUserInterrupt();
 		const sessionId = this.ctx.sessionManager.getSessionId();
 		this.#interruptCounts.set(sessionId, this.#interruptCountFor(sessionId) + 1);
 		this.#cancelPendingFollowUp();
@@ -1211,7 +1238,7 @@ export class InputController {
 			return;
 		}
 		text = extensionResult.text;
-		const { inputImages, effectiveImages } = extensionResult;
+		const { inputImages, effectiveImages, imageSlots, originalDraft } = extensionResult;
 
 		if (!text) return;
 
@@ -1327,7 +1354,11 @@ export class InputController {
 				this.ctx.showStatus("Compaction in progress. Retry after it completes to send images.");
 				return;
 			}
-			this.ctx.queueCompactionMessage(text, "steer", composer);
+			this.ctx.queueCompactionMessage(
+				text,
+				"steer",
+				originalDraft ? { ...composer, originalText: originalDraft.text } : composer,
+			);
 			this.#titleQueuedCompactionText(text);
 			return;
 		}
@@ -1373,18 +1404,17 @@ export class InputController {
 
 		this.maybeGenerateSessionTitle(text);
 
+		const images = inputImages?.length ? [...inputImages] : undefined;
+		const input = { text, images, imageSlots, ...(originalDraft && { originalDraft }) };
 		if (this.ctx.onInputCallback) {
-			// Include any pending images from clipboard paste
-			const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
 			this.#clearPendingImagesIfOwnedBy(pendingImages, composer);
 
 			// Render user message immediately, then let session events catch up
-			const submission = this.ctx.startPendingSubmission({ text, images }, composer);
+			const submission = this.ctx.startPendingSubmission(input, composer);
 
 			this.ctx.onInputCallback(submission);
 		} else if (!this.#deferredSubmission) {
-			const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
-			this.#deferredSubmission = { text, images, composer };
+			this.#deferredSubmission = { ...input, composer };
 			if (this.#canModifyComposer(composer)) {
 				this.ctx.editor.setText("");
 				this.#clearPendingImagesIfOwnedBy(pendingImages, composer);
@@ -1404,10 +1434,8 @@ export class InputController {
 		const deferredSubmission = this.#deferredSubmission;
 		if (!deferredSubmission) return undefined;
 		this.#deferredSubmission = undefined;
-		return this.ctx.startPendingSubmission(
-			{ text: deferredSubmission.text, images: deferredSubmission.images },
-			{ ownsComposer: false, editor: deferredSubmission.composer.editor },
-		);
+		const { composer, ...input } = deferredSubmission;
+		return this.ctx.startPendingSubmission(input, { ownsComposer: false, editor: composer.editor });
 	}
 
 	takeDeferredSubmissionForShutdown(): { text: string; images?: InteractiveModeContext["pendingImages"] } | undefined {
@@ -2069,6 +2097,7 @@ export class InputController {
 			}
 			// The extension await let the user keep typing; only an untouched composer is cleared.
 			this.ctx.queueCompactionMessage(text, "followUp", {
+				originalText: draft,
 				ownsComposer: this.#composerStillHolds(draft, pendingImages),
 				editor: this.ctx.editor,
 			});
@@ -2144,16 +2173,36 @@ export class InputController {
 			return;
 		}
 
-		// Not streaming — just submit normally
+		// The input hook can outlast the stream. Like Enter, opt into rejection if
+		// Esc cancels the fresh prompt before admission, without rerunning the hook.
 		this.ctx.editor.addToHistory(text);
-		this.#clearFollowUpComposer(draft, pendingImages);
-		await this.#sendOrHandBack(draft, pendingImages, undefined, () =>
-			this.ctx.withLocalSubmission(
+		const cleared = this.#clearFollowUpComposer(draft, pendingImages);
+		let accepted = false;
+		try {
+			await this.ctx.withLocalSubmission(
 				text,
-				() => (images ? this.ctx.session.prompt(text, { images }) : this.ctx.session.prompt(text)),
+				() =>
+					this.ctx.session.prompt(text, {
+						images,
+						onPreflightAccepted: () => {
+							accepted = true;
+						},
+					}),
 				{ imageCount: images?.length ?? 0 },
-			),
-		);
+			);
+		} catch (error) {
+			if (!accepted && error instanceof Error && error.name === "PromptPreflightCancelledError") {
+				if (cleared && this.ctx.sessionManager.getSessionId() === submittedSessionId) {
+					const { originalDraft, imageSlots } = extensionResult;
+					restorePreflightDraft(this.ctx, { text, images, originalDraft, imageSlots });
+					this.ctx.updateEditorBorderColor();
+					this.ctx.ui.requestRender();
+				}
+				return;
+			}
+			if (!accepted && isUnsentTurnRefusal(error)) this.#handBackDraft(draft, pendingImages);
+			throw error;
+		}
 	}
 
 	/** Send editor text explicitly as a queued next-turn message. */
@@ -2170,8 +2219,9 @@ export class InputController {
 		}
 
 		this.ctx.locallySubmittedUserSignatures.delete(`${queuedText}\u00000`);
-		this.#invalidateImagesForRestoredText(queuedText);
-		this.ctx.editor.setText(queuedText);
+		const draft = compactionQueued?.originalText ?? queuedText;
+		this.#invalidateImagesForRestoredText(draft);
+		this.ctx.editor.setText(draft);
 		this.ctx.updatePendingMessagesDisplay();
 		return 1;
 	}
@@ -2179,7 +2229,7 @@ export class InputController {
 	restoreQueuedMessagesToEditor(options?: { abort?: boolean; currentText?: string }): number {
 		this.ctx.locallySubmittedUserSignatures.clear();
 		const { steering, followUp } = this.ctx.session.clearQueue();
-		const compactionQueued = (this.ctx.compactionQueuedMessages ?? []).map(entry => entry.text);
+		const compactionQueued = (this.ctx.compactionQueuedMessages ?? []).map(entry => entry.originalText ?? entry.text);
 		this.ctx.compactionQueuedMessages = [];
 		const allQueued = [...steering, ...followUp, ...compactionQueued];
 		if (allQueued.length === 0) {
@@ -2465,10 +2515,11 @@ export class InputController {
 	 * extension can take a while, and the user may type a new draft or attach another image in
 	 * the meantime; that newer state must survive.
 	 */
-	#clearFollowUpComposer(draft: string, pendingImages: InteractiveModeContext["pendingImages"]): void {
-		if (!this.#composerStillHolds(draft, pendingImages)) return;
+	#clearFollowUpComposer(draft: string, pendingImages: InteractiveModeContext["pendingImages"]): boolean {
+		if (!this.#composerStillHolds(draft, pendingImages)) return false;
 		this.ctx.editor.setText("");
 		this.ctx.pendingImages = [];
+		return true;
 	}
 
 	/**
@@ -2553,12 +2604,16 @@ export class InputController {
 		pendingImages: InteractiveModeContext["pendingImages"],
 	): Promise<InputExtensionResult> {
 		const runner = this.ctx.session.extensionRunner;
-		let inputImages = this.#visiblePendingImagesForText(text, pendingImages);
+		const referenced = this.#referencedImagesForText(text, pendingImages);
+		const imageSlots = referenced.length ? referenced.map(({ number }) => number) : undefined;
+		let inputImages = referenced.length ? referenced.map(({ image }) => image) : undefined;
 		// Only the images the submitted text selected qualify, so an extension that rewrites the
 		// text cannot pull in another pending attachment.
 		let effectiveImages = this.#selectedImagesByNumber(text, pendingImages);
 		let resultText = text;
+		let originalDraft: SubmittedUserInput["originalDraft"];
 		if (runner?.hasHandlers("input")) {
+			originalDraft = { text, images: inputImages?.map(image => ({ ...image })) };
 			// `InputEvent.images` is mutable and the runner reports no change when the handler
 			// returns the same array, so compare against a copy taken before the call.
 			const imagesBefore = inputImages ? [...inputImages] : undefined;
@@ -2572,7 +2627,7 @@ export class InputController {
 				effectiveImages = this.#alignReplacedImages(text, pendingImages, inputImages);
 			}
 		}
-		return { handled: false, text: resultText, inputImages, effectiveImages };
+		return { handled: false, text: resultText, inputImages, imageSlots, originalDraft, effectiveImages };
 	}
 
 	#sameImages(

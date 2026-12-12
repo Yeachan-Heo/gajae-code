@@ -46,6 +46,8 @@ import type { ParsedIrcMessage } from "./utils/irc-message";
 export type TranscriptRebuildPolicy = "replace-identity" | "reconcile-same-transcript";
 export type CompactionQueuedMessage = {
 	text: string;
+	/** Editor handback only; normal delivery uses the input hook's result in text. */
+	originalText?: string;
 	mode: "steer" | "followUp";
 	followUpQueuePolicy?: "sequential";
 	/** Composer steers stay one per poll even under `steeringMode: "all"`. */
@@ -55,6 +57,10 @@ export type CompactionQueuedMessage = {
 export type SubmittedUserInput = {
 	text: string;
 	images?: ImageContent[];
+	/** Retry runs input hooks again, so restore their input rather than their output. */
+	originalDraft?: { text: string; images?: ImageContent[] };
+	/** Original composer marker number for each submitted image, before input hooks rewrite text. */
+	imageSlots?: readonly number[];
 	customType?: string;
 	display?: boolean;
 	cancelled: boolean;
@@ -65,6 +71,7 @@ export type ComposerSubmissionOptions = Readonly<{
 	ownsComposer: boolean;
 	editor: CustomEditor;
 }>;
+export type CompactionQueueOptions = ComposerSubmissionOptions & { originalText?: string };
 
 export function canApplyComposerSubmission(
 	options: ComposerSubmissionOptions | undefined,
@@ -299,7 +306,7 @@ export interface InteractiveModeContext {
 	showNewVersionNotification(newVersion: string): void;
 	clearEditor(): void;
 	updatePendingMessagesDisplay(): void;
-	queueCompactionMessage(text: string, mode: "steer" | "followUp", options?: ComposerSubmissionOptions): void;
+	queueCompactionMessage(text: string, mode: "steer" | "followUp", options?: CompactionQueueOptions): void;
 	flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void>;
 	flushPendingBashComponents(): void;
 	setWorkingMessage(message?: string): void;
@@ -328,6 +335,8 @@ export interface InteractiveModeContext {
 		input: {
 			text: string;
 			images?: ImageContent[];
+			imageSlots?: readonly number[];
+			originalDraft?: SubmittedUserInput["originalDraft"];
 			customType?: string;
 			display?: boolean;
 		},
@@ -499,7 +508,7 @@ export interface InteractiveModeContext {
 	>;
 	goalModeController: Pick<
 		import("./controllers/goal-mode-controller").GoalModeController,
-		"enabled" | "paused" | "handleCommand" | "cancelContinuation" | "scheduleContinuation"
+		"enabled" | "paused" | "handleCommand" | "cancelContinuation" | "scheduleContinuation" | "onUserInterrupt"
 	>;
 	setHookWidget(key: string, content: ExtensionWidgetContent, options?: ExtensionWidgetOptions): void;
 	setHookStatus(key: string, text: string | undefined): void;

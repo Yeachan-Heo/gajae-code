@@ -7,13 +7,17 @@
  * abort source. Downstream callers (e.g. `executeCompaction`) discriminate
  * cancellation from other failures via `instanceof CompactionCancelledError`
  * rather than introspecting error messages or `name` fields — the typed
- * sentinel makes classification source-agnostic and refactor-stable.
+ * sentinel makes classification refactor-stable. The source distinguishes a
+ * maintenance-only hook veto from an interruption that also cancels user work.
  */
 
 export class CompactionCancelledError extends Error {
 	readonly name = "CompactionCancelledError" as const;
 
-	constructor(message = "Compaction cancelled") {
+	constructor(
+		message = "Compaction cancelled",
+		readonly source: "signal" | "hook" = "signal",
+	) {
 		super(message);
 	}
 }

@@ -417,8 +417,11 @@ export async function submitInteractiveInput(
 	// A turn enforce refused (another process holds the session, or gjc could not check), or one
 	// refused at prompt ingress (a session transition or busy admission), restores the draft; a held
 	// session gets the held warning.
+	let accepted = false;
 	const reportFailure = (error: unknown): void => {
-		const refused = isUnsentTurnRefusal(error);
+		const refused =
+			isUnsentTurnRefusal(error) ||
+			(!accepted && error instanceof Error && error.name === "PromptPreflightCancelledError");
 		if (refused && mode.handleRefusedSessionTurn) mode.handleRefusedSessionTurn(error, input);
 		else mode.showError(operatorErrorMessage(error));
 	};
@@ -442,7 +445,14 @@ export async function submitInteractiveInput(
 						display: input.display ?? false,
 						attribution: "agent",
 					})
-				: session.prompt(input.text, { images: input.images });
+				: session.prompt(input.text, {
+						images: input.images,
+						// Opt into rejection before admission, rather than the legacy silent
+						// cancellation, so the retained submission can be handed back intact.
+						onPreflightAccepted: () => {
+							accepted = true;
+						},
+					});
 			const promptResult = prompt.then(
 				() => ({ type: "prompt" as const }),
 				(error: unknown) => ({ type: "error" as const, error }),
