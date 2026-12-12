@@ -7149,25 +7149,8 @@ export class AgentSession {
 				if (shouldCapture && model && isAuthenticated(apiKey)) this.#captureManagedFallbackActiveCredential(model);
 				return resolution;
 			};
-			const managedGetApiKey = async (provider: string): Promise<ApiKeyResolution> => {
-				this.#rejectedOAuthCredential = undefined;
-				const { result, credential } = await this.#modelRegistry.authStorage.captureOAuthCredential(() =>
-					resolveManagedApiKey(provider),
-				);
-				const apiKey = typeof result === "string" ? result : result?.apiKey;
-				const model = this.agent.state.model;
-				const displacedByGatewayAuthorization =
-					model?.transport === "pi-native" &&
-					Object.keys(model.headers ?? {}).some(name => name.toLowerCase() === "authorization");
-				if (
-					!displacedByGatewayAuthorization &&
-					credential?.provider === resolveOAuthStorageProvider(provider) &&
-					credential.apiKey === apiKey
-				) {
-					this.#rejectedOAuthCredential = credential;
-				}
-				return result;
-			};
+			const managedGetApiKey = (provider: string): Promise<ApiKeyResolution> =>
+				this.resolveRequestOAuthCredential(provider, () => resolveManagedApiKey(provider));
 			this.agent.getApiKey = managedGetApiKey;
 			this.#restoreManagedFallbackGetApiKey = () => {
 				if (this.agent.getApiKey === managedGetApiKey) this.agent.getApiKey = originalGetApiKey;
@@ -30328,6 +30311,28 @@ export class AgentSession {
 			message.provider === "openai-codex" &&
 			message.transportFailure?.credentialModelUnavailable === true
 		);
+	}
+
+	/** Internal SDK dispatch seam: capture initial and replacement OAuth resolutions identically. */
+	async resolveRequestOAuthCredential<T extends ApiKeyResolution>(
+		provider: string,
+		resolve: () => Promise<T>,
+	): Promise<T> {
+		this.#rejectedOAuthCredential = undefined;
+		const { result, credential } = await this.#modelRegistry.authStorage.captureOAuthCredential(resolve);
+		const apiKey = typeof result === "string" ? result : result?.apiKey;
+		const model = this.agent.state.model;
+		const displacedByGatewayAuthorization =
+			model?.transport === "pi-native" &&
+			Object.keys(model.headers ?? {}).some(name => name.toLowerCase() === "authorization");
+		if (
+			!displacedByGatewayAuthorization &&
+			credential?.provider === resolveOAuthStorageProvider(provider) &&
+			credential.apiKey === apiKey
+		) {
+			this.#rejectedOAuthCredential = credential;
+		}
+		return result;
 	}
 
 	/**
