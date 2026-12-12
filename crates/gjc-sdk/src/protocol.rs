@@ -1274,10 +1274,10 @@ pub mod capabilities {
 	/// Ephemeral side-turn request, cancellation, and terminal result frames.
 	pub const EPHEMERAL_TURN_V1: &str = "ephemeral_turn_v1";
 	/// Transport support for private parent enrollment verification, not
-	/// authority.
+	/// authority. Advertised only with a live raw frame consumer.
 	pub const PARENT_CAPABILITY_VERIFY_V1: &str = "parent_capability_verify_v1";
 	/// Private, credential-free inherited context installation on the owning
-	/// connection.
+	/// connection. Advertised only with a live raw frame consumer.
 	pub const INHERITED_CONTEXT_INSTALL_V1: &str = "inherited_context_install_v1";
 }
 

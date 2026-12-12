@@ -885,6 +885,7 @@ struct ServerState {
 	inbound_tx:          mpsc::UnboundedSender<InboundMessage>,
 	/// v3 frames, kept raw so the SDK host owns their protocol semantics.
 	frame_tx:            mpsc::UnboundedSender<(String, String)>,
+	frame_receiver_taken: AtomicBool,
 	/// Negotiated capability snapshots for host-side per-connection policy.
 	cap_tx:              mpsc::UnboundedSender<CapabilityUpdate>,
 	/// Connection lifecycle notifications for provider lease cleanup.
@@ -1270,9 +1271,17 @@ impl ServerHandle {
 	}
 
 	/// Take raw v3 frames paired with their originating connection id.
+	/// Enables private context capabilities for new connections while the receiver is open.
 	#[must_use]
 	pub fn take_frame_receiver(&self) -> Option<mpsc::UnboundedReceiver<(String, String)>> {
-		self.frame_rx.lock().take()
+		let receiver = self.frame_rx.lock().take()?;
+		self.state.frame_receiver_taken.store(true, Ordering::Release);
+		Some(receiver)
+	}
+
+	/// Close an unused raw frame channel without ever advertising a consumer.
+	pub fn discard_frame_receiver(&self) {
+		drop(self.frame_rx.lock().take());
 	}
 
 	/// Take connection-close notifications paired with the disconnected
@@ -2027,6 +2036,7 @@ pub async fn start(config: ServerConfig) -> std::io::Result<ServerHandle> {
 		reply_tx,
 		inbound_tx,
 		frame_tx,
+		frame_receiver_taken: AtomicBool::new(false),
 		cap_tx,
 		close_tx,
 		connections: Mutex::new(HashMap::new()),
@@ -2237,7 +2247,7 @@ async fn handle_conn(ws: ConnectionWebSocket, state: Arc<ServerState>, cancel: C
 	let queued_directed_frames = Arc::new(AtomicUsize::new(0));
 	let mut rx = state.tx.subscribe();
 	let (mut write, mut read) = ws.split();
-	let hello = ServerMessage::Hello(ServerHello {
+	let mut hello = ServerHello {
 		protocol_version: PROTOCOL_VERSION,
 		capabilities:     vec![
 			capabilities::THREADED.into(),
@@ -2254,12 +2264,16 @@ async fn handle_conn(ws: ConnectionWebSocket, state: Arc<ServerState>, cancel: C
 			capabilities::TOOL_ACTIVITY_V1.into(),
 			capabilities::AWAITING_INPUT_V1.into(),
 			capabilities::EPHEMERAL_TURN_V1.into(),
-			capabilities::PARENT_CAPABILITY_VERIFY_V1.into(),
-			capabilities::INHERITED_CONTEXT_INSTALL_V1.into(),
 		],
 		connection_id:    Some(connection_id.clone()),
-	});
-	if send_msg(&mut write, &hello).await.is_err() {
+	};
+	if state.frame_receiver_taken.load(Ordering::Acquire) && !state.frame_tx.is_closed() {
+		hello.capabilities.extend([
+			capabilities::PARENT_CAPABILITY_VERIFY_V1.to_owned(),
+			capabilities::INHERITED_CONTEXT_INSTALL_V1.to_owned(),
+		]);
+	}
+	if send_msg(&mut write, &ServerMessage::Hello(hello)).await.is_err() {
 		return;
 	}
 
@@ -2586,8 +2600,18 @@ where
 	if is_v3_frame(text) {
 		// event_replay can negotiate capabilities on the same authenticated socket
 		// as hello. Publish the merged native snapshot before forwarding the request.
-		if let Ok(frame) = serde_json::from_str::<serde_json::Value>(text)
-			&& frame.get("type").and_then(serde_json::Value::as_str) == Some("event_replay")
+		let Ok(frame) = serde_json::from_str::<serde_json::Value>(text) else {
+			return true;
+		};
+		let kind = frame.get("type").and_then(serde_json::Value::as_str);
+		if matches!(kind, Some("inherited_context_install" | "parent_capability_verify")) {
+			// Unsupported requests (including a receiver lost after Hello) are ignored.
+			if state.frame_receiver_taken.load(Ordering::Acquire) {
+				let _ = state.frame_tx.send((connection_id.to_owned(), text.to_owned()));
+			}
+			return true;
+		}
+		if kind == Some("event_replay")
 			&& let Some(requested) = frame
 				.get("capabilities")
 				.and_then(serde_json::Value::as_array)
@@ -4003,12 +4027,38 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn private_context_requires_live_frame_consumer() {
+		let handle = start(ServerConfig::new("s", "secret")).await.unwrap();
+		for discarded in [false, true] {
+			if discarded {
+				handle.discard_frame_receiver();
+			}
+			let mut ws = connect(&handle, "secret").await;
+			let hello = next_server_hello(&mut ws).await;
+			assert!(!hello.capabilities.iter().any(|cap| {
+				cap == capabilities::PARENT_CAPABILITY_VERIFY_V1
+					|| cap == capabilities::INHERITED_CONTEXT_INSTALL_V1
+			}));
+			for request in [
+				context_install_fixture(),
+				serde_json::json!({"type":"parent_capability_verify","id":"verify"}),
+			] {
+				ws.send(Message::Text(request.to_string().into())).await.unwrap();
+			}
+			ws.send(Message::Text(r#"{"type":"ping","nonce":"barrier"}"#.into())).await.unwrap();
+			assert!(matches!(next_server_msg(&mut ws).await, ServerMessage::Pong(_)));
+		}
+		handle.stop();
+	}
+
+	#[tokio::test]
 	async fn private_context_frames_are_connection_local_and_not_replayed() {
 		let handle = start(ServerConfig::new("s", "secret")).await.unwrap();
 		let mut frames = handle.take_frame_receiver().unwrap();
 		let mut closed = handle.take_close_receiver().unwrap();
 		let mut owner = connect(&handle, "secret").await;
 		let hello = next_server_hello(&mut owner).await;
+		assert!(hello.capabilities.iter().any(|cap| cap == capabilities::PARENT_CAPABILITY_VERIFY_V1));
 		assert!(
 			hello
 				.capabilities
@@ -4999,8 +5049,6 @@ mod tests {
 			capabilities::TOOL_ACTIVITY_V1,
 			capabilities::AWAITING_INPUT_V1,
 			capabilities::EPHEMERAL_TURN_V1,
-			capabilities::PARENT_CAPABILITY_VERIFY_V1,
-			capabilities::INHERITED_CONTEXT_INSTALL_V1,
 		]);
 
 		match next_server_msg(&mut ws).await {
