@@ -81,19 +81,20 @@ interface PendingPasteDecision {
  * Custom editor that handles configurable app-level shortcuts for coding-agent.
  */
 export class CustomEditor extends Editor {
-	rememberImageDraft(text: string, composer: Pick<InteractiveModeContext, "pendingImages">): void {
-		const capture = () => {
-			// Composer ownership uses array identity; image edits replace the array.
-			const images = composer.pendingImages;
-			return () => {
-				composer.pendingImages = images;
-			};
+	rememberImageDraft(
+		text: string,
+		owner: InteractiveModeContext["pendingImages"],
+		composer: Pick<InteractiveModeContext, "pendingImages">,
+	): void {
+		// The refused owner belongs to Enter; capture the displaced owner only on Up.
+		const restore = (images: InteractiveModeContext["pendingImages"]) => () => {
+			composer.pendingImages = images;
 		};
 		this.setHistoryDraft({
 			text,
-			owner: composer.pendingImages,
-			restore: capture(),
-			capture,
+			owner,
+			restore: restore(owner),
+			capture: () => restore(composer.pendingImages),
 			clear: () => {
 				composer.pendingImages = [];
 			},

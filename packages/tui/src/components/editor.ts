@@ -714,6 +714,12 @@ export class Editor implements Component, Focusable {
 	}
 
 	setHistoryDraft(draft: HistoryDraft & { owner: object; capture: () => () => void; clear: () => void }): void {
+		// Enter and setText both exit history. A refused retry is still at index zero,
+		// with the draft displaced by Up waiting one Down away.
+		if (this.#currentDraft && this.#historyDraft?.owner === draft.owner && this.#historyDraft.text === draft.text) {
+			this.#historyIndex = 0;
+			return;
+		}
 		this.#historyDraft = draft;
 		this.#currentDraft = undefined;
 		this.#historyIndex = -1;

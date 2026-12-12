@@ -279,7 +279,9 @@ describe("InputController skill command images", () => {
 		expect(editor.getText()).toBe("inspect [image 1]");
 		expect(stub.ctx.pendingImages).toBe(images);
 		editor.handleInput("\x1b[A");
-		await new Promise<void>(resolve => setImmediate(resolve));
+		const loaded = Promise.withResolvers<void>();
+		setImmediate(loaded.resolve);
+		await loaded.promise;
 		expect(editor.getText()).toBe("saved prompt");
 		expect(stub.ctx.pendingImages).toEqual([]);
 		editor.handleInput("\x1b[B");
@@ -305,6 +307,36 @@ describe("InputController skill command images", () => {
 		editor.handleInput("\x1b[A");
 		expect(editor.getText()).toBe("queued text");
 		expect(stub.ctx.pendingImages).toEqual([]);
+	});
+
+	it("keeps the displaced draft on Down when Enter refuses the recalled draft again", async () => {
+		const original = [IMAGE];
+		const current = [OTHER_IMAGE];
+		const stub = createContext({ skillCommands, pendingImages: original, realEditor: true, compacting: true });
+		new InputController(stub.ctx).setupEditorSubmitHandler();
+		const { editor } = stub.ctx;
+		const submit = stub.editor.onSubmit;
+		if (!submit) throw new Error("expected an installed editor submit handler");
+		await submit("inspect [image 1]");
+		stub.ctx.pendingImages = current;
+		editor.setText("different [image 1]");
+		editor.handleInput("\x1b[A");
+		expect(stub.ctx.pendingImages).toBe(original);
+		let retry: Promise<void> | undefined;
+		stub.editor.onSubmit = text => {
+			retry = submit(text);
+			return retry;
+		};
+		editor.handleInput("\r");
+		await retry;
+		expect(editor.getText()).toBe("inspect [image 1]");
+		expect(stub.ctx.pendingImages).toBe(original);
+		editor.handleInput("\x1b[B");
+		expect(editor.getText()).toBe("different [image 1]");
+		expect(stub.ctx.pendingImages).toBe(current);
+		editor.handleInput("\x1b[A");
+		expect(stub.ctx.pendingImages).toBe(original);
+		expect(stub.prompts).toHaveLength(0);
 	});
 
 	it("recalls a refused draft with its own images and restores a separate draft on Down", async () => {
