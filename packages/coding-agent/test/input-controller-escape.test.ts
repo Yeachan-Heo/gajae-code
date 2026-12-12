@@ -8,6 +8,7 @@ import { KEYBINDINGS } from "@gajae-code/coding-agent/config/keybindings";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings, settings } from "@gajae-code/coding-agent/config/settings";
 import { submitInteractiveInput } from "@gajae-code/coding-agent/main";
+import { ExtensionUiController } from "@gajae-code/coding-agent/modes/controllers/extension-ui-controller";
 import {
 	AVAILABILITY_GATED_NAV_PALETTE_ACTIONS,
 	InputController,
@@ -249,6 +250,7 @@ function createContext(options: { interruptKeys?: string[]; clearKeys?: string[]
 			queuedMessageCount: 0,
 			drainableQueuedMessageCount: 0,
 			pendingMessageCounts: { steering: 0, followUp: 0, nextTurn: 0 },
+			getQueuedMessageEntries: () => [],
 			hasQueuedSteering: false,
 			messages: [],
 			extensionRunner: undefined,
@@ -353,7 +355,7 @@ describe("pending model switch submissions (#8340)", () => {
 		vi.restoreAllMocks();
 	});
 
-	async function start(mode: "queue" | "steer" = "queue", blockPreflight = false) {
+	async function start(mode: "queue" | "steer" = "queue", blockPreflight = false, blockSelection = false) {
 		const temp = TempDir.createSync("@gjc-pending-model-switch-");
 		const auth = await AuthStorage.create(path.join(temp.path(), "auth.db"));
 		auth.setRuntimeApiKey("anthropic", "test-key");
@@ -361,6 +363,8 @@ describe("pending model switch submissions (#8340)", () => {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Missing bundled test model");
 		const target = { ...model, id: "switch-target", name: "Switch target" };
+		const validationEntered = Promise.withResolvers<void>();
+		const releaseValidation = Promise.withResolvers<void>();
 		const toolStarted = Promise.withResolvers<void>();
 		const releaseTool = Promise.withResolvers<void>();
 		const preflightEntered = Promise.withResolvers<void>();
@@ -376,7 +380,12 @@ describe("pending model switch submissions (#8340)", () => {
 			return {};
 		});
 		const mock = createMockModel({
-			responses: [{ content: [{ type: "toolCall", name: "blocks", arguments: {} }] }, { content: ["done"] }],
+			responses: [
+				{ content: [{ type: "toolCall", name: "blocks", arguments: {} }] },
+				{ content: ["done"] },
+				{ content: ["first accepted"] },
+				{ content: ["second accepted"] },
+			],
 		});
 		const agent = new Agent({
 			getApiKey: () => "test-key",
@@ -414,9 +423,11 @@ describe("pending model switch submissions (#8340)", () => {
 		cleanup = async () => {
 			releaseTool.resolve();
 			releasePreflight.resolve();
+			releaseValidation.resolve();
 			await live.abort();
 			await Promise.allSettled([first, selection]);
 			await live.dispose();
+			await registry.dispose();
 			auth.close();
 			temp.removeSync();
 		};
@@ -452,7 +463,16 @@ describe("pending model switch submissions (#8340)", () => {
 			}),
 		]);
 		// setDefaultModelSelection establishes its fence synchronously, before returning.
-		selection = live.setDefaultModelSelection(target, ThinkingLevel.Off).catch(() => {});
+		selection = live
+			.setDefaultModelSelection(target, ThinkingLevel.Off, {
+				onBeforeMutationAdmissionForTests: blockSelection
+					? async () => {
+							validationEntered.resolve();
+							await releaseValidation.promise;
+						}
+					: undefined,
+			})
+			.catch(() => {});
 		const submit = (text = sentinel) => {
 			// Reproduce Editor's real submit boundary, which clears before invoking onSubmit.
 			editor.setText("");
@@ -465,6 +485,7 @@ describe("pending model switch submissions (#8340)", () => {
 			controller,
 			live,
 			registry,
+			runner,
 			agent,
 			model,
 			target,
@@ -473,6 +494,8 @@ describe("pending model switch submissions (#8340)", () => {
 			releaseTool,
 			preflightEntered,
 			releasePreflight,
+			validationEntered,
+			releaseValidation,
 			submitted,
 			submit,
 		};
@@ -503,6 +526,97 @@ describe("pending model switch submissions (#8340)", () => {
 			).toHaveLength(1);
 		});
 	}
+
+	it("disposes the model registry during fixture cleanup", async () => {
+		const h = await start();
+		const dispose = vi.spyOn(h.registry, "dispose");
+		await cleanup?.();
+		cleanup = undefined;
+		expect(dispose).toHaveBeenCalledTimes(1);
+	});
+
+	it("keeps an image follow-up withdrawable when its input hook outlives the stream", async () => {
+		const h = await start("queue", false, true);
+		const draft = `${sentinel} [image 1]`;
+		const inputEntered = Promise.withResolvers<void>();
+		const releaseInput = Promise.withResolvers<void>();
+		vi.spyOn(h.runner, "hasHandlers").mockReturnValue(true);
+		vi.spyOn(h.runner, "emitInput").mockImplementation(async () => {
+			inputEntered.resolve();
+			await releaseInput.promise;
+			return { text: draft };
+		});
+		const image = { type: "image" as const, data: "follow-up-image", mimeType: "image/png" };
+		h.editor.setText(draft);
+		h.ctx.pendingImages = [image];
+		const sending = h.controller.handleFollowUp().then(
+			() => undefined,
+			error => error,
+		);
+		try {
+			await inputEntered.promise;
+			h.releaseTool.resolve();
+			await h.agent.waitForIdle();
+			await h.validationEntered.promise;
+			expect(h.live.isStreaming).toBe(false);
+			releaseInput.resolve();
+			await h.submitted.promise;
+			expect(h.ctx.pendingMessagesContainer.render(160).join("\n")).toContain(sentinel);
+			expect(h.live.getQueuedMessageEntries()).toEqual([expect.objectContaining({ text: draft })]);
+			h.editor.onEscape?.();
+			expect(await sending).toMatchObject({ name: "PromptPreflightCancelledError" });
+			expect(h.editor.getText()).toBe(draft);
+			expect(h.ctx.pendingImages).toEqual([image]);
+			expect(h.live.getQueuedMessageEntries()).toHaveLength(0);
+		} finally {
+			releaseInput.resolve();
+			h.releaseValidation.resolve();
+			await sending;
+			await h.selection;
+		}
+		expect(h.agent.state.messages.some(m => m.role === "user" && JSON.stringify(m.content).includes(sentinel))).toBe(
+			false,
+		);
+	});
+
+	it("rejects SDK moves of pending rows without changing admission or losing submissions", async () => {
+		const h = await start();
+		const sending = h.submit();
+		await h.submitted.promise;
+		const second = h.live.prompt("second pending row", { streamingBehavior: "followUp" });
+		const entries = h.live.getQueuedMessageEntries();
+		h.ctx.updateEditorChrome = vi.fn();
+		const ui = new ExtensionUiController(h.ctx);
+		ui.initializeHookRunner(ui.createBackgroundUiContext(), false);
+		const sdkControl = h.runner.createContext().sdkControl!;
+		try {
+			expect(entries).toHaveLength(2);
+			for (const [index, direction] of [
+				[0, "down"],
+				[1, "up"],
+			] as const) {
+				const id = entries[index]!.id;
+				await expect(
+					sdkControl("queue.message.move", {
+						id,
+						...(direction === "up" ? { before: entries[0]!.id } : { after: entries[1]!.id }),
+					}),
+				).rejects.toMatchObject({
+					code: "queue_not_movable",
+					message: "Cannot move a submission before queue admission",
+				});
+			}
+			expect(h.live.getQueuedMessageEntries()).toEqual(entries);
+		} finally {
+			h.releaseTool.resolve();
+			await Promise.all([sending, second, h.first, h.selection]);
+		}
+		for (const text of [sentinel, "second pending row"]) {
+			expect(
+				h.agent.state.messages.filter(m => m.role === "user" && JSON.stringify(m.content).includes(text)),
+			).toHaveLength(1);
+		}
+	});
 
 	it("force-sends the waiting item into the current run without switching first or duplicating it", async () => {
 		const h = await start();
@@ -601,6 +715,40 @@ describe("pending model switch submissions (#8340)", () => {
 			false,
 		);
 	});
+
+	for (const imageOnly of [true, false]) {
+		for (const latest of [true, false]) {
+			it(`restores ${imageOnly ? "image-only" : "text and image"} pending input with newer attachments via ${latest ? "latest" : "selected"} dequeue`, async () => {
+				const h = await start();
+				const image = { type: "image" as const, data: "withdrawn-image", mimeType: "image/png" };
+				const newer = { ...image, data: "newer-image" };
+				const text = imageOnly ? "" : "queued note [image 1]";
+				const sending = h.live.prompt(text, { images: [image], streamingBehavior: "followUp" });
+				expect(h.live.getQueuedMessageEntries()[0]).not.toHaveProperty("images");
+				h.editor.setText("newer draft [image 1]");
+				h.ctx.pendingImages = [newer];
+				if (latest) expect(h.controller.restoreLatestQueuedMessageToEditor()).toBe(1);
+				else h.controller.handleDequeue();
+				await sending;
+				expect(h.editor.getText()).toBe(
+					`${imageOnly ? "[image 2]" : "queued note [image 2]"}\n\nnewer draft [image 1]`,
+				);
+				expect(h.ctx.pendingImages).toEqual([newer, image]);
+				expect(h.live.getQueuedMessageEntries()).toHaveLength(0);
+				h.releaseTool.resolve();
+				await h.first;
+				await h.selection;
+				expect(JSON.stringify(h.agent.state.messages)).not.toContain("withdrawn-image");
+				await h.controller.handleFollowUp();
+				const admitted = h.agent.state.messages.filter(
+					message => message.role === "user" && JSON.stringify(message.content).includes("withdrawn-image"),
+				);
+				expect(admitted).toHaveLength(1);
+				expect(JSON.stringify(admitted)).toContain("newer-image");
+				expect(h.live.getQueuedMessageEntries()).toHaveLength(0);
+			});
+		}
+	}
 
 	it("dequeues a fence-waiting item for editing without delivering or restoring a second copy", async () => {
 		const h = await start();

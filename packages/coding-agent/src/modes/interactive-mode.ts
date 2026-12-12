@@ -68,7 +68,6 @@ import type { LspStartupServerInfo } from "../tools";
 import { formatPhaseDisplayName } from "../tools/todo-write";
 import { copyToClipboard } from "../utils/clipboard";
 import type { EventBus } from "../utils/event-bus";
-import { imageReferenceNumbers, locatePastedImageReferenceAroundCursor } from "../utils/pasted-image-path";
 import { getSessionAccentAnsi, getSessionAccentHex } from "../utils/session-color";
 import { popTerminalTitle, pushTerminalTitle, setSessionTerminalTitle } from "../utils/title-generator";
 import type { AssistantMessageComponent } from "./components/assistant-message";
@@ -149,6 +148,7 @@ import {
 	type TranscriptRebuildPolicy,
 } from "./types";
 import type { ParsedIrcMessage } from "./utils/irc-message";
+import { mergeSubmittedInput } from "./utils/merge-submitted-input";
 import { addChatChild, prepareTranscriptRebuild, UiHelpers } from "./utils/ui-helpers";
 
 function buildComposerPlaceholder(
@@ -2826,29 +2826,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (restored) {
 			let text = input.text;
 			if (cancelled) {
-				const images = input.images ?? [];
-				const offset = this.pendingImages.length;
-				// Composer submissions pack images in distinct reference order, not placeholder-number order.
-				const references = [...new Set(imageReferenceNumbers(text))];
-				const remapped = new Map(
-					references.slice(0, images.length).map((number, index) => [number, offset + index + 1]),
-				);
-				text = text
-					.split("\n")
-					.map(line =>
-						line.replace(/\[image ([1-9]\d*)\]/g, (match, number: string, index: number) => {
-							// A placeholder-looking token inside a source path must remain literal path text.
-							const reference = locatePastedImageReferenceAroundCursor(line, index + match.length);
-							const replacement = reference && remapped.get(Number(number));
-							return replacement ? `[image ${replacement}]` : match;
-						}),
-					)
-					.join("\n");
-				const unreferenced = images
-					.slice(references.length)
-					.map((_, index) => `[image ${offset + references.length + index + 1}]`);
-				text = [text, ...unreferenced, this.editor.getText()].filter(part => part.trim()).join("\n\n");
-				this.pendingImages = [...this.pendingImages, ...images];
+				const merged = mergeSubmittedInput(input, { text: this.editor.getText(), images: this.pendingImages });
+				text = merged.text;
+				this.pendingImages = merged.images;
 			} else if (input.images?.length) {
 				this.pendingImages = [...input.images];
 			}

@@ -2579,6 +2579,7 @@ type QueuedDisplayEntry = { text: string; tag?: string; sequence: number; messag
 
 interface PendingSelectionSubmission {
 	entry: QueuedDisplayEntry;
+	images: readonly ImageContent[];
 	mode: "steer" | "followUp";
 	controller: AbortController;
 	force: PromiseWithResolvers<void>;
@@ -2642,6 +2643,7 @@ export interface QueuedMessageEditEntry {
 	text: string;
 	mode: QueuedMessageEditMode;
 	label: string;
+	moveDisabledReason?: string;
 }
 
 /** A custom message contributed at the before-agent-start point. */
@@ -8484,9 +8486,11 @@ export class AgentSession {
 		text: string,
 		mode: "steer" | "followUp",
 		refresh: (() => void) | undefined,
+		images: readonly ImageContent[] | undefined,
 	): PendingSelectionSubmission {
 		const pending: PendingSelectionSubmission = {
 			entry: this.#createQueuedDisplayEntry(text),
+			images: images ? [...images] : [],
 			mode,
 			controller: new AbortController(),
 			force: Promise.withResolvers<void>(),
@@ -18274,7 +18278,12 @@ export class AgentSession {
 			typeof text === "string" &&
 			!this.isLocallyHandledSlashCommand(text) &&
 			!this.resolvePromptSkillInvocation(text, options.images)
-				? this.#createPendingSelectionSubmission(text, options.streamingBehavior, options.onPendingSubmissionChange)
+				? this.#createPendingSelectionSubmission(
+						text,
+						options.streamingBehavior,
+						options.onPendingSubmissionChange,
+						options.images,
+					)
 				: undefined;
 		if (pending) {
 			const accepted = options?.onPreflightAccepted;
@@ -18588,6 +18597,11 @@ export class AgentSession {
 					options.preflightSignal?.aborted !== true &&
 					!this.#abortUnwind
 				) {
+					// The predecessor reset only the shared preflight generation. Keep the
+					// submission's own cancellation signal, not the retired generation's.
+					admissionSignal = options.preflightSignal
+						? AbortSignal.any([this.#promptPreflightAbortController.signal, options.preflightSignal])
+						: this.#promptPreflightAbortController.signal;
 					admission.release();
 					const queued =
 						options.streamingBehavior === "followUp"
@@ -21260,17 +21274,22 @@ export class AgentSession {
 				text: pending.entry.text,
 				mode: pending.mode,
 				label: pending.waiting ? "Waiting for model switch" : "Preparing",
+				moveDisabledReason: "Cannot move a submission before queue admission",
 			});
 		}
 		return entries;
 	}
 
-	removeQueuedMessageForEditing(id: string): string | undefined {
+	removeQueuedMessageForEditing(
+		id: string,
+		onPendingRemoved?: (images: readonly ImageContent[]) => void,
+	): string | undefined {
 		const pending = this.#pendingSelectionSubmissions.get(id);
 		if (pending) {
 			pending.withdrawn = true;
 			pending.controller.abort();
 			this.#retirePendingSelectionSubmission(pending);
+			onPendingRemoved?.(pending.images);
 			return pending.entry.text;
 		}
 		const [mode, sequenceText] = id.split(":");
@@ -21337,6 +21356,11 @@ export class AgentSession {
 	}
 
 	moveQueuedMessageForEditing(id: string, direction: "up" | "down"): boolean {
+		if (this.#pendingSelectionSubmissions.has(id)) {
+			throw Object.assign(new Error("Cannot move a submission before queue admission"), {
+				code: "queue_not_movable",
+			});
+		}
 		const [mode, sequenceText] = id.split(":");
 		if ((mode !== "steer" && mode !== "followUp") || sequenceText === undefined) return false;
 		const sequence = Number(sequenceText);
@@ -21397,7 +21421,7 @@ export class AgentSession {
 	 * Returns the popped entry's `.text`; the tag (if any) dies with the
 	 * record — no orphan state can outlive the queue entry.
 	 */
-	popLastQueuedMessage(): string | undefined {
+	popLastQueuedMessage(onPendingRemoved?: (images: readonly ImageContent[]) => void): string | undefined {
 		const steeringEntry = this.#steeringMessages.at(-1);
 		const followUpEntry = this.#followUpMessages.at(-1);
 		const pending = [...this.#pendingSelectionSubmissions.values()].at(-1);
@@ -21406,7 +21430,10 @@ export class AgentSession {
 			pending.entry.sequence > (steeringEntry?.sequence ?? -1) &&
 			pending.entry.sequence > (followUpEntry?.sequence ?? -1)
 		) {
-			return this.removeQueuedMessageForEditing(this.#queuedMessageEditId(pending.mode, pending.entry.sequence));
+			return this.removeQueuedMessageForEditing(
+				this.#queuedMessageEditId(pending.mode, pending.entry.sequence),
+				onPendingRemoved,
+			);
 		}
 
 		if (steeringEntry && (!followUpEntry || steeringEntry.sequence > followUpEntry.sequence)) {

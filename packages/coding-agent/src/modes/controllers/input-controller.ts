@@ -1,6 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type AgentMessage, ThinkingLevel } from "@gajae-code/agent-core";
+import type { ImageContent } from "@gajae-code/ai/core";
 import type { ClipboardImage } from "@gajae-code/natives";
 import { type AutocompleteProvider, getKeybindings, matchesKey, type SlashCommand } from "@gajae-code/tui";
 import { $pickenv, logger, sanitizeText } from "@gajae-code/utils";
@@ -54,6 +55,7 @@ import { type QueuedMessageMoveDirection, QueuedMessageSelectorComponent } from 
 import { focusedUiOwnsInterrupt } from "../utils/interrupt-ownership";
 import { matchesAppInterrupt } from "../utils/keybinding-matchers";
 import { createUnforwardedOptionChordWarner } from "../utils/macos-option-forwarding";
+import { mergeSubmittedInput } from "../utils/merge-submitted-input";
 
 const QUEUE_SELECTOR_NAVIGATION_ACTIONS = [
 	"tui.select.up",
@@ -605,7 +607,12 @@ export class InputController {
 			}
 			this.ctx.retryEscapePrimed = false;
 		}
-		if (options.streaming && this.ctx.session.isStreaming) {
+		if (
+			options.streaming &&
+			(this.ctx.session.isStreaming ||
+				(this.ctx.session.drainableQueuedMessageCount > 0 &&
+					this.ctx.session.getQueuedMessageEntries().some(entry => entry.moveDisabledReason !== undefined)))
+		) {
 			if (this.ctx.session.hasQueuedSteering && !this.#isSteerConsumePending()) {
 				// First Esc with a queued steer: silently consume it and
 				// auto-continue via steer-on-interrupt instead of stalling on
@@ -1729,7 +1736,10 @@ export class InputController {
 		this.ctx.ui.requestRender();
 	}
 
-	#removeQueuedMessageForEditing(id: string): string | undefined {
+	#removeQueuedMessageForEditing(
+		id: string,
+		onPendingRemoved?: (images: readonly ImageContent[]) => void,
+	): string | undefined {
 		const compactionPrefix = "compaction:";
 		if (id.startsWith(compactionPrefix)) {
 			const index = Number(id.slice(compactionPrefix.length));
@@ -1737,7 +1747,7 @@ export class InputController {
 			const [entry] = this.ctx.compactionQueuedMessages.splice(index, 1);
 			return entry?.text;
 		}
-		return this.ctx.session.removeQueuedMessageForEditing(id);
+		return this.ctx.session.removeQueuedMessageForEditing(id, onPendingRemoved);
 	}
 	#parseCompactionQueuedMessageId(id: string): number | undefined {
 		const compactionPrefix = "compaction:";
@@ -1795,17 +1805,33 @@ export class InputController {
 			this.ctx.updatePendingMessagesDisplay();
 			return 0;
 		}
-		const queuedText = this.#removeQueuedMessageForEditing(entry.id);
-		if (!queuedText) {
+		let images: readonly ImageContent[] | undefined;
+		const queuedText = this.#removeQueuedMessageForEditing(entry.id, pendingImages => {
+			images = pendingImages;
+		});
+		if (queuedText === undefined) {
 			this.ctx.updatePendingMessagesDisplay();
 			return 0;
 		}
 
 		this.ctx.locallySubmittedUserSignatures.delete(`${queuedText}\u00000`);
-		this.#invalidateImagesForRestoredText(queuedText);
-		this.ctx.editor.setText(queuedText);
+		this.#restoreQueuedInput(queuedText, images);
 		this.ctx.updatePendingMessagesDisplay();
 		return 1;
+	}
+
+	#restoreQueuedInput(text: string, images: readonly ImageContent[] | undefined): void {
+		if (images !== undefined) {
+			const merged = mergeSubmittedInput(
+				{ text, images },
+				{ text: this.ctx.editor.getText(), images: this.ctx.pendingImages },
+			);
+			this.ctx.pendingImages = merged.images;
+			this.ctx.editor.setText(merged.text);
+		} else {
+			this.#invalidateImagesForRestoredText(text);
+			this.ctx.editor.setText(text);
+		}
 	}
 
 	/**
@@ -2174,13 +2200,19 @@ export class InputController {
 			return;
 		}
 
-		// Not streaming — just submit normally
+		// Keep follow-up ownership if the stream ended during input-extension processing.
 		this.ctx.editor.addToHistory(text);
 		this.#clearFollowUpComposer(draft, pendingImages);
 		await this.#sendOrHandBack(draft, pendingImages, undefined, () =>
 			this.ctx.withLocalSubmission(
 				text,
-				() => (images ? this.ctx.session.prompt(text, { images }) : this.ctx.session.prompt(text)),
+				() =>
+					this.ctx.session.prompt(text, {
+						streamingBehavior: "followUp",
+						images,
+						followUpQueuePolicy: "sequential",
+						onPendingSubmissionChange: () => this.#refreshPendingSubmissions(),
+					}),
 				{ imageCount: images?.length ?? 0 },
 			),
 		);
@@ -2193,15 +2225,19 @@ export class InputController {
 
 	restoreLatestQueuedMessageToEditor(): number {
 		const compactionQueued = this.ctx.compactionQueuedMessages.pop();
-		const queuedText = compactionQueued?.text ?? this.ctx.session.popLastQueuedMessage();
-		if (!queuedText) {
+		let images: readonly ImageContent[] | undefined;
+		const queuedText =
+			compactionQueued?.text ??
+			this.ctx.session.popLastQueuedMessage(pendingImages => {
+				images = pendingImages;
+			});
+		if (queuedText === undefined) {
 			this.ctx.updatePendingMessagesDisplay();
 			return 0;
 		}
 
 		this.ctx.locallySubmittedUserSignatures.delete(`${queuedText}\u00000`);
-		this.#invalidateImagesForRestoredText(queuedText);
-		this.ctx.editor.setText(queuedText);
+		this.#restoreQueuedInput(queuedText, images);
 		this.ctx.updatePendingMessagesDisplay();
 		return 1;
 	}
