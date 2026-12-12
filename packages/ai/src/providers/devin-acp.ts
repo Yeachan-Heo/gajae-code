@@ -522,17 +522,19 @@ function isAuthRequired(error: unknown): boolean {
  * prompt that cannot answer it. They are refused up front with an actionable
  * message instead.
  */
-function refuseNonInteractiveTurn(options: DevinAcpOptions | undefined): void {
+function requireInteractiveSessionId(options: DevinAcpOptions | undefined): string {
 	if (options?.maintenanceCall || options?.initiatorOverride === "agent") {
 		throw new Error(
 			"Devin ACP cannot serve GJC maintenance calls (context compaction, handoff, branch summaries): it is an agent, not a text model. Switch to a non-Devin model for that operation — Devin manages its own conversation context, so GJC-side compaction is not needed for a Devin turn.",
 		);
 	}
-	if (!resolveSessionId(options?.providerSessionId) && !resolveSessionId(options?.sessionId)) {
+	const id = resolveSessionId(options?.providerSessionId) ?? resolveSessionId(options?.sessionId);
+	if (!id) {
 		throw new Error(
 			"Devin ACP turns require a session identity (providerSessionId). GJC utility one-shots such as session-title generation are not supported on a Devin model.",
 		);
 	}
+	return id;
 }
 
 const DEVIN_ACP_INSTALL_HINT =
@@ -797,15 +799,6 @@ class DevinAcpBridge implements ProviderSessionState {
 		// message: the loop uses it to publish streaming updates and to hold the
 		// partial while the turn runs.
 		turn.stream.push({ type: "start", partial: output });
-		try {
-			refuseNonInteractiveTurn(options);
-		} catch (error) {
-			output.stopReason = "error";
-			output.errorMessage = errorMessage(error);
-			settleTurn(turn, "error");
-			if (this.#turn === turn) this.#turn = null;
-			return;
-		}
 		// The bridge is cached per conversation, so the permission policy is applied
 		// per turn: a later turn that tightens the mode, or supplies its own handler,
 		// must not inherit whichever turn happened to create the child.
@@ -1014,7 +1007,7 @@ export function devinAcpBridgeIdentity(
  * process is killed by GJC's session teardown. Without that map the caller gets a
  * disposable bridge, and `streamDevinAcp` closes it when the turn settles.
  */
-function resolveBridge(config: { streamOptions: DevinAcpOptions | undefined; conversationId: string | undefined }): {
+function resolveBridge(config: { streamOptions: DevinAcpOptions | undefined; conversationId: string }): {
 	bridge: DevinAcpBridge;
 	owned: boolean;
 } {
@@ -1053,10 +1046,19 @@ export const streamDevinAcp: (
 	context: Context,
 	options?: DevinAcpOptions,
 ) => AssistantMessageEventStreamType = (model, context, options) => {
+	const turn = createTurn(model);
+	let conversationId: string;
 	try {
-		const conversationId = resolveSessionId(options?.providerSessionId) ?? resolveSessionId(options?.sessionId);
+		conversationId = requireInteractiveSessionId(options);
+	} catch (error) {
+		turn.stream.push({ type: "start", partial: turn.output });
+		turn.output.stopReason = "error";
+		turn.output.errorMessage = errorMessage(error);
+		settleTurn(turn, "error");
+		return turn.stream;
+	}
+	try {
 		const { bridge, owned } = resolveBridge({ streamOptions: options, conversationId });
-		const turn = createTurn(model);
 		const settled = bridge.beginTurn(turn, model, context, options);
 		if (owned) {
 			// A disposable child is reaped as soon as the turn unwinds, which the
@@ -1070,7 +1072,6 @@ export const streamDevinAcp: (
 	} catch (error) {
 		// Launch failures must surface as a stream error, never as a thrown
 		// provider call: callers (and the lazy dispatch wrapper) expect a stream.
-		const turn = createTurn(model);
 		turn.output.stopReason = "error";
 		turn.output.errorMessage = spawnFailureMessage(error);
 		settleTurn(turn, "error");

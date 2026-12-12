@@ -269,13 +269,33 @@ describe("devin turn mapping", () => {
 		expect(message.errorMessage).toContain("maintenance calls");
 	});
 
-	test("refuses utility one-shots that carry no session identity", async () => {
-		const { message } = await drain(
-			streamDevinAcp(devinModel(), userContext("title this session"), { devinAcp: fixtureCli("chat") }),
-		);
-		expect(message.stopReason).toBe("error");
-		expect(message.errorMessage).toContain("session identity");
-		expect(message.content).toEqual([]);
+	test("refuses utility one-shots without caching a child under the literal ID ephemeral", async () => {
+		const state = new Map<string, ProviderSessionState>();
+		try {
+			const { events, message } = await drain(
+				streamDevinAcp(devinModel(), userContext("title this session"), {
+					devinAcp: fixtureCli("chat"),
+					providerSessionState: state,
+				}),
+			);
+			expect(events.map(event => event.type)).toEqual(["start", "error"]);
+			expect(message.stopReason).toBe("error");
+			expect(message.errorMessage).toContain("session identity");
+			expect(message.content).toEqual([]);
+			expect(state.size).toBe(0);
+
+			const next = await drain(
+				streamDevinAcp(devinModel(), userContext("hi"), {
+					devinAcp: fixtureCli("session"),
+					sessionId: "ephemeral",
+					providerSessionState: state,
+				}),
+			);
+			expect(next.message.stopReason).toBe("stop");
+			expect(state.size).toBe(1);
+		} finally {
+			closeAll(state);
+		}
 	});
 });
 
