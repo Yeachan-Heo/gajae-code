@@ -343,7 +343,12 @@ describe("command palette InteractiveMode host", () => {
 		const disposeFailure = new Error("dispose failed");
 		const stop = vi.spyOn(host.mode, "stop");
 		const abort = vi.spyOn(host.session, "abort").mockRejectedValue(abortFailure);
-		const dispose = vi.spyOn(host.session, "dispose").mockRejectedValue(disposeFailure);
+		const disposeSession = host.session.dispose.bind(host.session);
+		const dispose = vi.spyOn(host.session, "dispose").mockImplementation(async () => {
+			// Release the real session claim before simulating a teardown failure.
+			await disposeSession();
+			throw disposeFailure;
+		});
 		const close = vi.spyOn(host.authStorage, "close");
 		const remove = vi.spyOn(host.tempDir, "removeSync");
 
