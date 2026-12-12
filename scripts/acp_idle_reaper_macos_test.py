@@ -60,8 +60,27 @@ def inventory():
 
 class SafetyTests(unittest.TestCase):
     def setUp(self):
+        self.command = reaper.command
         self.enterContext(patch.object(reaper, 'select', Mock()))
         self.enterContext(patch.object(reaper, 'command', side_effect=AssertionError('unexpected command')))
+
+    def test_helper_timeout_bounds_cleanup(self):
+        expired = reaper.subprocess.TimeoutExpired('helper', 2)
+        for waits, reason in [([0], 'inventory_command_timed_out'),
+                              ([expired, -9], 'inventory_command_timed_out'),
+                              ([expired, expired], 'inventory_command_cleanup_timed_out')]:
+            with self.subTest(reason=reason), patch.object(reaper.subprocess, 'Popen') as spawn:
+                child = spawn.return_value
+                child.communicate.side_effect = expired
+                child.wait.side_effect = waits
+                with self.assertRaisesRegex(reaper.Unverified, reason):
+                    self.command('helper', timeout=1)
+                child.communicate.assert_called_once_with(timeout=1)
+                child.terminate.assert_called_once_with()
+                self.assertEqual(child.kill.call_count, len(waits) - 1)
+                self.assertEqual([c.kwargs for c in child.wait.call_args_list], [{'timeout': 2}] * len(waits))
+                child.stdout.close.assert_called_once_with()
+                child.__exit__.assert_not_called()
 
     def test_inventory_keeps_paged_workers_and_newly_dispatched_pinned_runs(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(reaper, 'STATE', Path(directory)):

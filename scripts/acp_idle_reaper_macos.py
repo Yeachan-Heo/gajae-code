@@ -47,15 +47,25 @@ def require(condition, reason):
 
 
 def command(*argv, timeout=60):
-    # A timeout aborts the tick. Only the read-only helper we just spawned gets
-    # SIGTERM, not any managed process. subprocess.run would use SIGKILL here.
-    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, env={**os.environ, 'LC_ALL': 'C'}) as child:
+    # Popen.__exit__ waits without a deadline. Bound cleanup of our helper
+    # separately, even if a descendant holds the output pipe open.
+    child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, env={**os.environ, 'LC_ALL': 'C'})
+    try:
+        output, _ = child.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        child.terminate()
         try:
-            output, _ = child.communicate(timeout=timeout)
+            child.wait(timeout=2)
         except subprocess.TimeoutExpired:
-            child.terminate()
-            raise Unverified('inventory_command_timed_out') from None
+            child.kill()
+            try:
+                child.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                raise Unverified('inventory_command_cleanup_timed_out') from None
+        raise Unverified('inventory_command_timed_out') from None
+    finally:
+        child.stdout.close()
     return child.returncode, output
 
 
@@ -580,7 +590,7 @@ def sweep(kernel, call, root, omp, idle, limit, deadline=None):
                 error, gone = reap(kernel, call, pid, session, baseline, cpu, root, omp, idle, deadline)
             except Unverified as exc:
                 report.setdefault('revalidationSkipped', Counter())[str(exc)] += 1
-                if str(exc).startswith('settlement_'):
+                if str(exc).startswith(('settlement_', 'inventory_command_')):
                     break
                 continue
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
