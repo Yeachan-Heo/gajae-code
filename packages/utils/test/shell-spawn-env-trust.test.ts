@@ -183,13 +183,13 @@ describe.each([
 		expect(probe.BASH_ENV).toBeNull();
 	});
 
-	it("drops a dynamic-only hook declaration without a parsed value", async () => {
+	it("drops a hook declaration whose value contains a carriage return", async () => {
 		const value = "./hook\r.sh";
 		const probe = await probeIn(projectDir(`BASH_ENV=${value}\n`), autoload, { BASH_ENV: value });
 		expect(probe).toMatchObject({
 			LIVE_BASH_ENV: value,
 			PROJECT_DYNAMIC_BASH_ENV: true,
-			PROJECT_HAS_BASH_ENV_VALUE: false,
+			PROJECT_HAS_BASH_ENV_VALUE: true,
 			BASH_ENV: null,
 		});
 	});

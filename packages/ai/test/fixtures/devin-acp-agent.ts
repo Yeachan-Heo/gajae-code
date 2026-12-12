@@ -72,6 +72,10 @@ class FixtureAgent {
 	}
 
 	newSession(_params: NewSessionRequest): NewSessionResponse | Promise<NewSessionResponse> {
+		if (scenario === "park-first-session" && receiptPath && !fs.existsSync(receiptPath)) {
+			fs.writeFileSync(receiptPath, String(process.pid));
+			return Promise.withResolvers<NewSessionResponse>().promise;
+		}
 		if (scenario === "auth") {
 			throw RequestError.authRequired(undefined, "fixture requires login");
 		}
@@ -145,6 +149,7 @@ class FixtureAgent {
 				});
 				return { stopReason: "end_turn" };
 			}
+			case "park-first-session":
 			case "slow-session":
 				return { stopReason: "end_turn" };
 			case "chunk-then-silence": {
