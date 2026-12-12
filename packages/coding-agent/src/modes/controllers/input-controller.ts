@@ -1345,8 +1345,12 @@ export class InputController {
 			if ((inputImages?.length ?? 0) > 0) {
 				// Enter already emptied the editor. The compaction queue cannot carry images,
 				// so return the original draft, not an extension rewrite that would run twice.
-				this.#handBackDraft(draftText, pendingImages, composer);
-				if (this.#canModifyComposer(composer)) this.ctx.editor.addToHistory(draftText);
+				// History stores only text. Without handback, recall could pair old placeholders with newer images.
+				if (!this.#handBackDraft(draftText, pendingImages, composer)) {
+					this.ctx.showStatus("Compaction in progress. Image prompt not queued or restored; newer draft kept.");
+					return;
+				}
+				this.ctx.editor.addToHistory(draftText);
 				this.ctx.showStatus(
 					"Compaction in progress. Images cannot be queued yet; draft kept. Send it again after compaction.",
 				);
@@ -2655,13 +2659,13 @@ export class InputController {
 		text: string,
 		pendingImages: InteractiveModeContext["pendingImages"],
 		composer?: ComposerSubmissionOptions,
-	): void {
+	): boolean {
 		const available = !composer || this.#canModifyComposer(composer);
 		const imagesFree = this.ctx.pendingImages.length === 0 || this.ctx.pendingImages === pendingImages;
-		if (available && imagesFree && this.ctx.editor.getText().trim().length === 0) {
-			if (pendingImages.length > 0) this.ctx.pendingImages = pendingImages;
-			this.ctx.editor.setText(text);
-		}
+		if (!available || !imagesFree || this.ctx.editor.getText().trim().length > 0) return false;
+		if (pendingImages.length > 0) this.ctx.pendingImages = pendingImages;
+		this.ctx.editor.setText(text);
+		return true;
 	}
 
 	/**

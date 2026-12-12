@@ -236,6 +236,58 @@ describe("InputController skill command images", () => {
 		});
 	}
 
+	it("keeps a refused image prompt out of history when a newer draft owns the same image slot", async () => {
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const stub = createContext({
+			skillCommands,
+			pendingImages: [IMAGE],
+			realEditor: true,
+			compacting: true,
+			extensionRunner: {
+				hasHandlers: (event: string) => event === "input",
+				emitInput: vi.fn(async () => {
+					started.resolve();
+					await release.promise;
+					return {};
+				}),
+			},
+		});
+		const controller = new InputController(stub.ctx);
+		controller.setupEditorSubmitHandler();
+		const submit = stub.editor.onSubmit;
+		if (!submit) throw new Error("expected an installed editor submit handler");
+		let pendingSubmit: Promise<void> | undefined;
+		stub.editor.onSubmit = text => {
+			pendingSubmit = submit(text);
+			return pendingSubmit;
+		};
+		const { editor } = stub.ctx;
+		editor.addToHistory("previous prompt");
+		editor.setText("older [image 1]");
+		editor.handleInput("\r");
+		await started.promise;
+		stub.ctx.pendingImages = [OTHER_IMAGE];
+		editor.setText("newer [image 1]");
+		release.resolve();
+		await pendingSubmit;
+		expect(editor.getText()).toBe("newer [image 1]");
+		expect(stub.ctx.pendingImages).toEqual([OTHER_IMAGE]);
+		expect(stub.ctx.showStatus).toHaveBeenCalledWith(
+			"Compaction in progress. Image prompt not queued or restored; newer draft kept.",
+		);
+		Object.assign(stub.ctx.session, { isCompacting: false, isStreaming: true });
+		editor.handleInput("\r");
+		await pendingSubmit;
+		expect(stub.prompts).toEqual([
+			{ text: "newer [image 1]", options: expect.objectContaining({ images: [OTHER_IMAGE] }) },
+		]);
+		editor.handleInput("\x1b[A");
+		expect(editor.getText()).toBe("newer [image 1]");
+		editor.handleInput("\x1b[A");
+		expect(editor.getText()).toBe("previous prompt");
+	});
+
 	it("restores the original compaction-refused draft after an input extension and attachment cleanup", async () => {
 		const draft = "inspect [image 1]";
 		const images = [IMAGE];
