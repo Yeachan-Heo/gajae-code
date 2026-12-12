@@ -945,6 +945,7 @@ ${chalk.bold("Provider example:")}
   ${APP_NAME} setup provider --preset standardcompute
   ${APP_NAME} setup provider --preset uberllm
   ${APP_NAME} setup provider --preset requesty
+  ${APP_NAME} setup provider --preset aigrow
   ${APP_NAME} setup provider --preset llmtr
   ${APP_NAME} setup provider --preset worldrouter
   ${APP_NAME} setup provider --preset teamorouter
