@@ -9,11 +9,74 @@ import {
 import { logger } from "@gajae-code/utils";
 import { waitForCondition } from "../../../utils/test/helpers/wait-for";
 import { JobsObserver } from "../../src/modes/jobs-observer";
+import { awaitedJobSession } from "../helpers/awaited-job-session";
 
 const waitFor = (predicate: () => boolean, timeoutMs = 5_000): Promise<void> =>
 	waitForCondition(predicate, timeoutMs, { intervalMs: 10 });
 
 describe("awaited job delivery ownership", () => {
+	test("a later refused origin group retries without replaying the admitted group", async () => {
+		const h = await awaitedJobSession();
+		const queue = h.session.yieldQueue;
+		queue.register<{ generation: string; result: string }>("async-result", {
+			groupKey: entry => entry.generation,
+			build: entries => {
+				for (const entry of entries) h.manager.releaseDeliveryClaim(entry.generation);
+				return {
+					role: "custom",
+					customType: "async-result",
+					content: entries.map(entry => entry.result).join("\n"),
+					display: false,
+					timestamp: Date.now(),
+				};
+			},
+		});
+		const run = h.session.prompt("launch", { holdAwaitedJobs: true });
+		try {
+			await Promise.race([h.waiting, run]);
+			const second = h.manager.register("bash", "second", async () => "LATER-OUTCOME", { await: true });
+			await h.manager.getJob(second)!.promise;
+			// Resume the provider at the step boundary, leaving both origin groups for streaming admission.
+			queue.register("checkpoint", {
+				deliverAtStepBoundary: () => true,
+				build: () => ({
+					role: "custom",
+					customType: "checkpoint",
+					content: "resume",
+					display: false,
+					timestamp: Date.now(),
+				}),
+			});
+			queue.enqueue("checkpoint", {});
+			h.complete();
+			await Promise.race([h.continued, run]);
+			const admit = h.session.agent.followUp.bind(h.session.agent);
+			let attempts = 0;
+			const followUp = vi.spyOn(h.session.agent, "followUp").mockImplementation((message, options) => {
+				if (++attempts === 2) throw new Error("transient admission refusal");
+				return admit(message, options);
+			});
+			try {
+				await queue.flush("streaming");
+				expect(followUp).toHaveBeenCalledTimes(2);
+				expect(queue.has("async-result")).toBe(true);
+				expect(h.session.isAwaitingJobs).toBe(true);
+			} finally {
+				followUp.mockRestore();
+			}
+			await queue.flush("streaming");
+			expect(h.session.isAwaitingJobs).toBe(false);
+			const admitted = JSON.stringify(h.session.agent.snapshotFollowUp());
+			expect(admitted.match(/EXACT-ONCE-OUTCOME/g)).toHaveLength(1);
+			expect(admitted.match(/LATER-OUTCOME/g)).toHaveLength(1);
+			h.finish();
+			await run;
+		} finally {
+			await h.dispose();
+			await run.catch(() => {});
+		}
+	});
+
 	test("failed capacity admission creates no phantom dependency and paused generations follow resume", async () => {
 		const manager = new AsyncJobManager({ onJobComplete: () => {}, maxRunningJobs: 1 });
 		const barrier = new AwaitedJobs();

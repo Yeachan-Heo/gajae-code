@@ -7233,6 +7233,10 @@ export class AgentSession {
 		this.agent.setRawSseEventInterceptor(this.#onSseEvent);
 		this.#setGuardedAgentTools(this.agent.state.tools);
 		this.#bindWorkflowGateEmitter();
+		const streamingGroups = new WeakMap<
+			AgentMessage,
+			{ identity: number; generation: number; awaited: boolean; remaining: number }
+		>();
 		this.yieldQueue = new YieldQueue({
 			isHeld: () => this.#awaitedJobs.holding || this.#deferHeldAwaitedResults,
 			retainRejectedIdleBatch: () => this.#awaitedResultPending && !this.#idleYieldAccepted && !this.#isDisposed,
@@ -7249,10 +7253,27 @@ export class AgentSession {
 			},
 			isStreaming: () =>
 				this.isStreaming || this.#sessionTransitionKind !== undefined || this.#handoffTransitionActive,
+			onStreamingGroups: messages => {
+				const batch = {
+					identity: this.sessionManager.getSessionIdentityGeneration(),
+					generation: this.#awaitedResultGeneration,
+					awaited: this.#awaitedResultPending,
+					remaining: messages.length,
+				};
+				for (const message of messages) streamingGroups.set(message, batch);
+			},
 			injectStreaming: message => {
-				const awaitedBatch = this.#awaitedResultPending;
-				const awaitedGeneration = this.#awaitedResultGeneration;
-				const deliveryIdentity = this.sessionManager.getSessionIdentityGeneration();
+				const batch = streamingGroups.get(message)!;
+				const settleGroup = () => {
+					if (
+						--batch.remaining === 0 &&
+						batch.awaited &&
+						batch.generation === this.#awaitedResultGeneration &&
+						!this.yieldQueue.has("async-result")
+					) {
+						this.#awaitedResultPending = false;
+					}
+				};
 				// Mandated boundary comment (corrected turn semantics): turn-scope
 				// abort blocks only deliveries whose origin is a continuation of the
 				// aborted turn. Owned-completion deliveries from work deliberately
@@ -7261,8 +7282,8 @@ export class AgentSession {
 				// A denied owned-completion entry (owned scope, forged tuple, or
 				// missing scope) is DROPPED here — it must never call followUp/prompt.
 				const action = ownedCompletionResumeAction(message);
-				if (action === "drop") {
-					this.#awaitedResultPending = false;
+				if (action === "drop" || batch.identity !== this.sessionManager.getSessionIdentityGeneration()) {
+					settleGroup();
 					this.yieldQueue.releaseBuiltMessage(message);
 					// A denied owned-completion entry is terminal: settle its
 					// registration before discarding it. An owned_unsettled abort
@@ -7296,17 +7317,18 @@ export class AgentSession {
 				})
 					.then(() => {
 						this.yieldQueue.releaseBuiltMessage(message);
-						if (awaitedBatch && this.#awaitedResultGeneration === awaitedGeneration)
-							this.#awaitedResultPending = false;
+						settleGroup();
 					})
 					.catch(error => {
 						if (
-							awaitedBatch &&
+							batch.awaited &&
 							!this.#isDisposed &&
-							this.sessionManager.getSessionIdentityGeneration() === deliveryIdentity
+							this.sessionManager.getSessionIdentityGeneration() === batch.identity &&
+							this.yieldQueue.retainRejectedMessage(message)
 						) {
-							this.#awaitedResultPending = this.yieldQueue.retainRejectedMessage(message);
+							this.#awaitedResultPending = true;
 						} else {
+							settleGroup();
 							this.yieldQueue.releaseBuiltMessage(message);
 							this.#settleDeliveredOwnedRegistrations([message]);
 						}
@@ -7417,7 +7439,8 @@ export class AgentSession {
 			},
 			getIdleFlushSignal: () => this.#postPromptTasksAbortController.signal,
 		});
-		this.yieldQueue.register<{ id: string; message: AgentMessage }>("awaited-ingress", {
+		this.yieldQueue.register<{ id: string; identity: number; message: AgentMessage }>("awaited-ingress", {
+			isStale: entry => entry.identity !== this.sessionManager.getSessionIdentityGeneration(),
 			groupKey: entry => entry.id,
 			build: entries => entries[0]?.message ?? null,
 		});
@@ -8678,11 +8701,29 @@ export class AgentSession {
 		);
 	}
 
+	#retirePredecessorAwaitedWork(): void {
+		// A held queue never reaches its stale checks. Retire both the dependency
+		// and its parked ingress at adoption, even for sessions without an agent id.
+		this.#awaitedJobs.clear();
+		this.#awaitedResultGeneration++;
+		this.#awaitedResultPending = false;
+		this.#deferHeldAwaitedResults = false;
+		this.yieldQueue.clearKind("awaited-ingress");
+	}
+
+	#enqueueAwaitedIngress(message: AgentMessage): void {
+		this.yieldQueue.enqueue("awaited-ingress", {
+			id: String(++this.#awaitedIngressSequence),
+			identity: this.sessionManager.getSessionIdentityGeneration(),
+			message,
+		});
+	}
+
 	#parkAwaitedAutonomousPrompt(message: AgentMessage): boolean {
 		if (!this.isAwaitingJobs || this.#isDisposed || this.#isAwaitedUserBypass(message)) return false;
 		// A timer's precomputed goal reminder is obsolete after the dependency result arrives.
 		if (message.role !== "custom" || message.customType !== "goal-continuation") {
-			this.yieldQueue.enqueue("awaited-ingress", { id: String(++this.#awaitedIngressSequence), message });
+			this.#enqueueAwaitedIngress(message);
 		}
 		return true;
 	}
@@ -8696,7 +8737,7 @@ export class AgentSession {
 				index++;
 				continue;
 			}
-			this.yieldQueue.enqueue("awaited-ingress", { id: String(++this.#awaitedIngressSequence), message });
+			this.#enqueueAwaitedIngress(message);
 			messages.splice(index, 1);
 		}
 	}
@@ -20906,10 +20947,7 @@ export class AgentSession {
 			this.#deepInterviewGenuineUserMessageEpochs.set(appMessage, epoch);
 		}
 		if (this.isAwaitingJobs && appMessage.attribution !== "user" && options?.triggerTurn) {
-			this.yieldQueue.enqueue("awaited-ingress", {
-				id: String(++this.#awaitedIngressSequence),
-				message: appMessage,
-			});
+			this.#enqueueAwaitedIngress(appMessage);
 			return;
 		}
 		// An explicit steer request routes the same way at every session phase: the
@@ -27927,9 +27965,7 @@ export class AgentSession {
 				this.#rekeyJobManagerForSessionIdentity(rollbackSessionState.sessionId, rollbackSessionState.sessionFile);
 				committed = true;
 				// Invalidate predecessor formatting only once rollback is no longer possible.
-				this.#awaitedJobs.clear();
-				this.#awaitedResultGeneration++;
-				this.#awaitedResultPending = false;
+				this.#retirePredecessorAwaitedWork();
 				await this.#runToolSessionTransitionCleanups();
 				this.#terminalizeQueuedSdkWorkForSessionTransition([
 					...rollbackAgentSteeringQueue,
@@ -35739,6 +35775,7 @@ export class AgentSession {
 					throw new Error("Exact MCP control retirement changed before session adoption");
 				this.#commitPreparedSessionWithExactMcpBoundary(prepared);
 				this.#commitSessionTransition();
+				this.#retirePredecessorAwaitedWork();
 				await exactRetirement?.commit();
 			} catch (error) {
 				await exactRetirement?.abort();

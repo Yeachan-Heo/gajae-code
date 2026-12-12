@@ -60,6 +60,37 @@ test("turn cancel releases an indefinite held monitor without cancelling or losi
 	}
 });
 
+test("branch after a held abort discards monitor ingress queued by the predecessor", async () => {
+	const h = await awaitedJobSession();
+	const run = h.session.prompt("launch", { holdAwaitedJobs: true });
+	try {
+		await Promise.race([h.waiting, run]);
+		await h.cancelTurn();
+		await run;
+		await h.session.sendCustomMessage(
+			{ customType: "monitor", content: "PREDECESSOR-ONLY", display: false, details: {} },
+			{ triggerTurn: true },
+		);
+		expect(h.session.yieldQueue.has("awaited-ingress")).toBe(true);
+		const user = h.session.sessionManager.getBranch().find(e => e.type === "message" && e.message.role === "user");
+		expect((await h.session.branch(user!.id)).cancelled).toBe(false);
+		// Adoption itself retires the held dependency and its ingress, before any flush.
+		expect(h.session.isAwaitingJobs).toBe(false);
+		expect(h.session.yieldQueue.has("awaited-ingress")).toBe(false);
+		const successor = h.session.prompt("successor");
+		await Promise.race([h.continued, successor]);
+		await h.session.yieldQueue.flush("streaming");
+		expect(h.session.yieldQueue.has("awaited-ingress")).toBe(false);
+		expect(JSON.stringify(h.session.agent.snapshotFollowUp())).not.toContain("PREDECESSOR-ONLY");
+		h.finish();
+		await successor;
+		expect(JSON.stringify(h.mock.calls.map(call => call.context.messages))).not.toContain("PREDECESSOR-ONLY");
+	} finally {
+		await h.dispose();
+		await run.catch(() => {});
+	}
+});
+
 for (const mode of ["text", "json"] as const) {
 	test(`${mode} print host waits for job result and the entire continuation before disposal`, async () => {
 		const h = await awaitedJobSession();
