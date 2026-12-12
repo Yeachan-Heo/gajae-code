@@ -37,6 +37,8 @@ export interface LaunchWorktreeAbortOptions {
 	now?: () => number;
 }
 
+export class LaunchWorktreeRefusal extends Error {}
+
 export class WorktreePreparationTimeoutError extends Error {
 	readonly code = "worktree_preparation_timeout";
 	constructor(message = "Worktree preparation exceeded its deadline before the session host was spawned.") {
@@ -284,7 +286,7 @@ function ensureRepositoryBucketIgnored(repoRoot: string, bucketPath: string): vo
 		});
 		if (result.exitCode === 0) return;
 	}
-	throw new Error(
+	throw new LaunchWorktreeRefusal(
 		[
 			"worktree_bucket_not_ignored",
 			"The GJC launch worktree bucket is inside the repository but is not ignored by Git.",
