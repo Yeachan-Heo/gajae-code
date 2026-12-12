@@ -47,9 +47,10 @@ function isExecutable(path: string): boolean {
 
 /**
  * Variables that make the shell, Bun, or git run code on their own. Bun's
- * `BUN_OPTIONS` can preload code before a source-mode worker entrypoint; bash
- * sources `BASH_ENV` (sh: `ENV`) before every non-interactive command, and zsh
- * sources `$ZDOTDIR/.zshenv`. git applies `GIT_CONFIG_*`, reads config from
+ * `BUN_OPTIONS` and `BUN_INSPECT_PRELOAD` can preload code before a source-mode
+ * worker entrypoint; bash sources `BASH_ENV` (sh: `ENV`) before every
+ * non-interactive command and runs `PROMPT_COMMAND` before every interactive
+ * prompt, and zsh sources `$ZDOTDIR/.zshenv`. git applies `GIT_CONFIG_*`, reads config from
  * `GIT_DIR`/`GIT_COMMON_DIR`, `$XDG_CONFIG_HOME/git/config` and `$HOME/.gitconfig`;
  * on Windows it can also derive its home from `USERPROFILE`, `HOMEDRIVE` and
  * `HOMEPATH`. It runs e.g. `core.fsmonitor` during `git status` and helpers from
@@ -61,19 +62,26 @@ function isExecutable(path: string): boolean {
  * `GIT_TEMPLATE_DIR` can also seed executable hooks when `git init` creates a
  * repository. Interpreters the shell starts also load code named by the
  * environment: Node `NODE_OPTIONS` (`--require`), Python `PYTHONPATH`
- * (`sitecustomize`), `PYTHONUSERBASE` (`usercustomize`), and `PYTHONSTARTUP`
- * (interactive startup), Perl `PERL5OPT`/`PERL5LIB` (`-M`), the JVM
+ * (`sitecustomize`), `PYTHONHOME` (the whole standard library), `PYTHONUSERBASE`
+ * (`usercustomize`), and `PYTHONSTARTUP` (interactive startup), Ruby
+ * `RUBYOPT`/`RUBYLIB` (`-r`), Perl `PERL5OPT`/`PERL5LIB` (`-M`), the JVM
  * `JAVA_TOOL_OPTIONS`/`JDK_JAVA_OPTIONS` (`-javaagent`). The dynamic loader
  * runs code for every dynamically linked command from `LD_PRELOAD` and `LD_AUDIT` modules, and
  * resolves libraries from `LD_LIBRARY_PATH` first, so a project directory there
  * can shadow a system library (macOS: `DYLD_INSERT_LIBRARIES` and the
- * `DYLD_*_LIBRARY_PATH`/`DYLD_*_FRAMEWORK_PATH` search overrides). GTK loads the
+ * `DYLD_*_LIBRARY_PATH`/`DYLD_*_FRAMEWORK_PATH` search overrides). macOS
+ * `DEVELOPER_DIR` picks the directory that the `/usr/bin` shims (`git`,
+ * `python3`, `clang`, `make`) take the real program from. GTK loads the
  * modules named by `GTK_MODULES`/`GTK3_MODULES` from its default directories and
  * from `GTK_PATH` into every GTK program it initializes, such as a Linux Chrome. Sibling
  * spellings load the same code: Perl `PERLLIB`, the JVM `_JAVA_OPTIONS`, and npm
  * `npm_config_node_options` (matched separately below, in any case). Common tools also read programs from the
  * environment: ripgrep `RIPGREP_CONFIG_PATH` (a config file that can add
- * `--pre=<program>`), GNU tar `TAR_OPTIONS` (`--use-compress-program`,
+ * `--pre=<program>`), less `LESSOPEN`/`LESSCLOSE` (input filter commands),
+ * clang `CCC_OVERRIDE_OPTIONS` (extra arguments, such as a plugin to load) and
+ * `LLVM_CACHE_PLUGIN_PATH` (a library `clang-cache` loads), gcc and clang
+ * `COMPILER_PATH` and gcc `GCC_EXEC_PREFIX` (where they look for the programs they
+ * start, such as `cc1`, `as` and `ld`), GNU tar `TAR_OPTIONS` (`--use-compress-program`,
  * `--to-command`), rsync `RSYNC_RSH`, make `MAKEFLAGS` (`SHELL=`) and
  * `MAKEFILES` (a makefile with `$(shell …)`), and bash `SHELLOPTS`, which turns on
  * `xtrace` so `PS4` command substitutions run in every `bash -c`. A repository
@@ -81,7 +89,7 @@ function isExecutable(path: string): boolean {
  * repository code.
  */
 const PROJECT_DENIED_SPAWN_ENV =
-	/^(?:BASH_ENV|BUN_OPTIONS|ENV|ZDOTDIR|HOME|USERPROFILE|HOMEDRIVE|HOMEPATH|XDG_CONFIG_HOME|GIT_DIR|GIT_COMMON_DIR|GIT_EXEC_PATH|GIT_EXTERNAL_DIFF|GIT_PROXY_COMMAND|GIT_SSH|GIT_SSH_COMMAND|GIT_ASKPASS|SSH_ASKPASS|GIT_SEQUENCE_EDITOR|GIT_TEMPLATE_DIR|NODE_OPTIONS|PYTHONPATH|PYTHONUSERBASE|PYTHONSTARTUP|PERL5OPT|PERL5LIB|JAVA_TOOL_OPTIONS|JDK_JAVA_OPTIONS|_JAVA_OPTIONS|PERLLIB|RIPGREP_CONFIG_PATH|TAR_OPTIONS|RSYNC_RSH|MAKEFLAGS|MAKEFILES|SHELLOPTS|PS4|GTK_MODULES|GTK3_MODULES|GTK_PATH|LD_PRELOAD|LD_AUDIT|LD_LIBRARY_PATH|DYLD_(?:INSERT_LIBRARIES|LIBRARY_PATH|FALLBACK_LIBRARY_PATH|FRAMEWORK_PATH|FALLBACK_FRAMEWORK_PATH|VERSIONED_LIBRARY_PATH|VERSIONED_FRAMEWORK_PATH)|GIT_CONFIG_(?:COUNT|PARAMETERS|GLOBAL|SYSTEM|KEY_\d+|VALUE_\d+))$/;
+	/^(?:BASH_ENV|BUN_OPTIONS|BUN_INSPECT_PRELOAD|ENV|PROMPT_COMMAND|ZDOTDIR|HOME|USERPROFILE|HOMEDRIVE|HOMEPATH|XDG_CONFIG_HOME|GIT_DIR|GIT_COMMON_DIR|GIT_EXEC_PATH|GIT_EXTERNAL_DIFF|GIT_PROXY_COMMAND|GIT_SSH|GIT_SSH_COMMAND|GIT_ASKPASS|SSH_ASKPASS|GIT_SEQUENCE_EDITOR|GIT_TEMPLATE_DIR|NODE_OPTIONS|PYTHONPATH|PYTHONHOME|PYTHONUSERBASE|PYTHONSTARTUP|RUBYOPT|RUBYLIB|PERL5OPT|PERL5LIB|JAVA_TOOL_OPTIONS|JDK_JAVA_OPTIONS|_JAVA_OPTIONS|PERLLIB|RIPGREP_CONFIG_PATH|LESSOPEN|LESSCLOSE|CCC_OVERRIDE_OPTIONS|COMPILER_PATH|GCC_EXEC_PREFIX|LLVM_CACHE_PLUGIN_PATH|TAR_OPTIONS|RSYNC_RSH|MAKEFLAGS|MAKEFILES|SHELLOPTS|PS4|GTK_MODULES|GTK3_MODULES|GTK_PATH|LD_PRELOAD|LD_AUDIT|LD_LIBRARY_PATH|DYLD_(?:INSERT_LIBRARIES|LIBRARY_PATH|FALLBACK_LIBRARY_PATH|FRAMEWORK_PATH|FALLBACK_FRAMEWORK_PATH|VERSIONED_LIBRARY_PATH|VERSIONED_FRAMEWORK_PATH)|DEVELOPER_DIR|GIT_CONFIG_(?:COUNT|PARAMETERS|GLOBAL|SYSTEM|KEY_\d+|VALUE_\d+))$/;
 /**
  * npm reads `npm_config_<key>` with the prefix in any case and normalizes the key
  * (case and `_`/`-`), so `npm_config_Node_Options` and `npm_config_node-options`
