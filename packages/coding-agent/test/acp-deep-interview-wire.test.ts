@@ -345,7 +345,7 @@ class InterviewClient implements Client {
 
 	async sessionUpdate(_params: SessionNotification): Promise<void> {}
 
-	async unstable_createElicitation(params: CreateElicitationRequest): Promise<CreateElicitationResponse> {
+	async createElicitation(params: CreateElicitationRequest): Promise<CreateElicitationResponse> {
 		this.elicitations.push(params);
 		return { action: "accept", content: { value: "option:0" } };
 	}

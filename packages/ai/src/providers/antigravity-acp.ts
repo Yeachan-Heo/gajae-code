@@ -46,7 +46,6 @@ import {
 	type InitializeResponse,
 	type McpServer,
 	type NewSessionResponse,
-	ndJsonStream,
 	type PermissionOption,
 	type PromptCapabilities,
 	type PromptResponse,
@@ -81,6 +80,7 @@ import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { TransportFailureFacts } from "../utils/fallback-transport";
 import { getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
 import { normalizeSchemaForMCP, toolWireSchema } from "../utils/schema";
+import { acpChildStream } from "./acp-transport";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -1421,7 +1421,10 @@ class AntigravityAcpBridge implements ProviderSessionState {
 				}
 			},
 		});
-		const connection = new ClientSideConnection((_agent: Agent) => this.#client(), ndJsonStream(output, proc.stdout));
+		const connection = new ClientSideConnection(
+			(_agent: Agent) => this.#client(),
+			acpChildStream(output, proc.stdout),
+		);
 		this.#connection = connection;
 		void this.#drainStderr(proc);
 		void this.#watchExit(proc);

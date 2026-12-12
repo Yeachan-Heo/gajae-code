@@ -1,7 +1,17 @@
 import * as stream from "node:stream";
 import { type Agent, AgentSideConnection, ndJsonStream, type Stream } from "@agentclientprotocol/sdk";
+import { MAX_IMAGE_INPUT_BYTES, MAX_STAGED_PROMPT_IMAGES } from "../../utils/image-limits";
 import { AcpAgent, acpRequestFailure } from "./acp-agent";
 import type { AcpStartupOptions } from "./startup-options";
+
+/**
+ * Largest incoming message: every image a prompt may stage, each at the size limit
+ * and base64-encoded, plus room for text and framing. The SDK ends the connection,
+ * and with it every session, when a message passes the cap. Its 32 MiB default is
+ * below two full-size images, so a prompt gjc accepts would drop the client.
+ */
+export const ACP_MAX_MESSAGE_BYTES =
+	MAX_STAGED_PROMPT_IMAGES * Math.ceil(MAX_IMAGE_INPUT_BYTES / 3) * 4 + 64 * 1024 * 1024;
 
 export interface AcpModeOptions {
 	agentDir?: string;
@@ -48,10 +58,15 @@ export function createAcpConnection(transport: Stream, options: AcpModeOptions =
 	return new AgentSideConnection(conn => withAcpRequestFailures(new AcpAgent(conn, options)), transport);
 }
 
+/** Newline-delimited JSON transport to the ACP client. */
+export function createAcpTransport(output: WritableStream<Uint8Array>, input: ReadableStream<Uint8Array>): Stream {
+	return ndJsonStream(output, input, { maxMessageBytes: ACP_MAX_MESSAGE_BYTES });
+}
+
 export async function runAcpMode(options: AcpModeOptions = {}): Promise<never> {
 	const input = stream.Writable.toWeb(process.stdout);
 	const output = stream.Readable.toWeb(process.stdin);
-	const transport = ndJsonStream(input, output);
+	const transport = createAcpTransport(input, output);
 	const connection = createAcpConnection(transport, options);
 	await connection.closed;
 	process.exit(0);

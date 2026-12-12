@@ -1,10 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import path from "node:path";
 import type { SessionNotification } from "@agentclientprotocol/sdk";
-import acpProtocolSchema from "@agentclientprotocol/sdk/schema/schema.json" with { type: "json" };
 import fc from "fast-check";
-import { fromJSONSchema } from "zod/v4";
-import type * as z from "zod/v4/core";
 import {
 	buildToolCallStartUpdate,
 	mapAgentSessionEventToAcpSessionUpdates,
@@ -14,13 +11,9 @@ import {
 import { toAgentWireEventPayload } from "../src/modes/shared/agent-wire/event-envelope";
 import { resolveAcpFinalText } from "../src/sdk/acp/final-text";
 import type { AgentSessionEvent } from "../src/session/agent-session";
-import { expectAcpStructure, expectAcpStructureRejects } from "./helpers/acp-schema";
+import { acpDefinitionSchema, expectAcpStructure, expectAcpStructureRejects } from "./helpers/acp-schema";
 
-const zSessionNotification = fromJSONSchema({
-	$schema: acpProtocolSchema.$schema,
-	$ref: "#/$defs/SessionNotification",
-	$defs: acpProtocolSchema.$defs,
-} as unknown as z.JSONSchema.JSONSchema);
+const zSessionNotification = acpDefinitionSchema("SessionNotification");
 
 function makeAssistantMessage(text: string) {
 	return {

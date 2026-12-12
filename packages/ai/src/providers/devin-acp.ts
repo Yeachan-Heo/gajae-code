@@ -31,7 +31,6 @@ import {
 	ClientSideConnection,
 	type ContentBlock,
 	type InitializeResponse,
-	ndJsonStream,
 	type PermissionOption,
 	type PromptCapabilities,
 	RequestError,
@@ -56,6 +55,7 @@ import type {
 import { kProviderResolvedToolCall, type ProviderResolvedCarrier } from "../utils/block-symbols";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
+import { acpChildStream } from "./acp-transport";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -569,7 +569,7 @@ class DevinAcpBridge implements ProviderSessionState {
 		});
 		this.#connection = new ClientSideConnection(
 			(_agent: Agent) => this.#client(),
-			ndJsonStream(output, this.#proc.stdout),
+			acpChildStream(output, this.#proc.stdout),
 		);
 		void this.#drainStderr();
 		void this.#watchExit();

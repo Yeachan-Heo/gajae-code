@@ -135,6 +135,22 @@ class FixtureAgent implements Agent {
 				}
 				return { stopReason: "end_turn" };
 			}
+			case "oversized-update": {
+				// Past the ACP SDK's 32 MiB default message cap, which ends the connection.
+				await this.#send(sessionId, {
+					sessionUpdate: "tool_call",
+					toolCallId: "call-big",
+					title: "Read a large file",
+					kind: "read",
+					status: "completed",
+					rawOutput: "x".repeat(33 * 1024 * 1024),
+				});
+				await this.#send(sessionId, {
+					sessionUpdate: "agent_message_chunk",
+					content: { type: "text", text: "still connected" },
+				});
+				return { stopReason: "end_turn" };
+			}
 			case "slow-session":
 				return { stopReason: "end_turn" };
 			case "chunk-then-silence": {
