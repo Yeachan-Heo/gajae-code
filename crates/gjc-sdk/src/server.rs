@@ -80,7 +80,8 @@ pub struct ServerConfig {
 	/// so the host resolves the real gate then calls
 	/// [`ServerHandle::resolve_client`].
 	pub forward_replies:    bool,
-	/// Enable only when the host handles fenced release and durable checkpointing.
+	/// Enable only when the host handles fenced release and durable
+	/// checkpointing.
 	pub idle_release_v1:    bool,
 }
 
@@ -2231,9 +2232,14 @@ async fn handle_conn(ws: ConnectionWebSocket, state: Arc<ServerState>, cancel: C
 		connection_id:    Some(connection_id.clone()),
 	};
 	if state.idle_release_v1 {
-		hello.capabilities.push(capabilities::SESSION_RELEASE_IDLE_V1.into());
+		hello
+			.capabilities
+			.push(capabilities::SESSION_RELEASE_IDLE_V1.into());
 	}
-	if send_msg(&mut write, &ServerMessage::Hello(hello)).await.is_err() {
+	if send_msg(&mut write, &ServerMessage::Hello(hello))
+		.await
+		.is_err()
+	{
 		return;
 	}
 
@@ -5497,14 +5503,21 @@ mod tests {
 			let mut frames = handle.take_frame_receiver().unwrap();
 			let mut ws = connect(&handle, "secret").await;
 			let hello = next_server_hello(&mut ws).await;
-			assert_eq!(hello.capabilities.iter().any(|c| c == "session.release_idle.v1"), enabled);
+			assert_eq!(
+				hello
+					.capabilities
+					.iter()
+					.any(|c| c == "session.release_idle.v1"),
+				enabled
+			);
 			if enabled {
 				let raw = r#"{"type":"control_request","id":"r1","operation":"session.release_idle","input":{"sessionId":"s"}}"#;
 				ws.send(Message::Text(raw.into())).await.unwrap();
-				let (source, frame) = tokio::time::timeout(std::time::Duration::from_secs(2), frames.recv())
-					.await
-					.unwrap()
-					.unwrap();
+				let (source, frame) =
+					tokio::time::timeout(std::time::Duration::from_secs(2), frames.recv())
+						.await
+						.unwrap()
+						.unwrap();
 				assert_eq!(Some(source), hello.connection_id);
 				assert_eq!(frame, raw);
 			}
