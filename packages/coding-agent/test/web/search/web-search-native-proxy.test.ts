@@ -29,6 +29,7 @@ afterEach(() => {
 	for (const [key, value] of Object.entries(savedEnv)) {
 		if (value === undefined) delete process.env[key];
 		else process.env[key] = value;
+		delete savedEnv[key];
 	}
 });
 
@@ -41,6 +42,34 @@ describe("Anthropic native search over a proxy", () => {
 		baseUrl: "https://proxy.example",
 		headers: { "X-Tenant": "acme" },
 	};
+
+	it("uses the same canonical endpoint for key selection and dispatch across an environment change", async () => {
+		const endpoint = "https://canonical.example/tenant";
+		savedEnv.CLAUDE_CODE_USE_FOUNDRY = process.env.CLAUDE_CODE_USE_FOUNDRY;
+		process.env.CLAUDE_CODE_USE_FOUNDRY = "0";
+		process.env.ANTHROPIC_BASE_URL = `${endpoint}/`;
+		let selected: string | undefined;
+		const authStorage = {
+			getApiKey: async (_provider: string, _session: unknown, options: { baseUrl?: string }) => {
+				selected = options.baseUrl;
+				process.env.ANTHROPIC_BASE_URL = "https://changed.example";
+				return "sk-synthetic";
+			},
+		} as unknown as AuthStorage;
+		let url = "";
+		using _hook = hookFetch(async input => {
+			url = String(input);
+			return Response.json({
+				id: "msg-test",
+				model: "synthetic",
+				usage: { input_tokens: 1, output_tokens: 1, server_tool_use: { web_search_requests: 1 } },
+				content: [{ type: "text", text: "Answer." }],
+			});
+		});
+		await new AnthropicProvider().search({ query: "hello", systemPrompt: "Search.", authStorage });
+		expect(selected).toBe(endpoint);
+		expect(url).toBe(`${endpoint}/v1/messages?beta=true`);
+	});
 
 	it("reuses the active model's own key + baseUrl when canonical creds are absent", async () => {
 		let capturedUrl = "";

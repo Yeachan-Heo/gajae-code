@@ -8085,7 +8085,7 @@ export class ModelRegistry {
 		this.#refreshRotatingConfigApiKey(provider);
 		const apiKey = await this.#getApiKeyOrNoAuth(provider, () =>
 			this.authStorage.getApiKey(provider, sessionId, {
-				baseUrl,
+				baseUrl: baseUrl ?? this.getCredentialBaseUrl(provider),
 				credentialSelector: options.credentialSelector,
 				preferredCredentialSelector: options.preferredCredentialSelector,
 				owner: this.#authStorageConfigOwner,
@@ -8111,7 +8111,7 @@ export class ModelRegistry {
 		let credentialRowId: number | undefined;
 		const apiKey = await this.#getApiKeyOrNoAuth(provider, async () => {
 			const resolved = await this.authStorage.getApiKeyWithCredentialRowId(provider, sessionId, {
-				baseUrl,
+				baseUrl: baseUrl ?? this.getCredentialBaseUrl(provider),
 				credentialSelector: options.credentialSelector,
 				preferredCredentialSelector: options.preferredCredentialSelector,
 				owner: this.#authStorageConfigOwner,

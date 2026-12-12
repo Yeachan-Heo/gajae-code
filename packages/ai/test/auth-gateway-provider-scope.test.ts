@@ -723,6 +723,8 @@ describe("provider-scoped auth-gateway credential dispatch", () => {
 		const testApi = "auth-gateway-provider-scope-retry-ticket-test" as Api;
 		const provider = "gateway-retry-ticket-provider";
 		const scopedModel = model("retry-ticket-model", provider, testApi);
+		scopedModel.baseUrl = "https://gateway.example/tenant/v1";
+		const endpoints: Array<string | undefined> = [];
 		const keys: string[] = [];
 		const tickets: Array<{ releases: number }> = [];
 		let activeKey = "first-key";
@@ -750,7 +752,10 @@ describe("provider-scoped auth-gateway credential dispatch", () => {
 		);
 		const storage = {
 			exportSnapshot: () => ({ credentials: [{ provider, key: activeKey }] }),
-			getApiKey: async () => activeKey,
+			getApiKey: async (_provider: string, _session: unknown, options: { baseUrl?: string }) => {
+				endpoints.push(options.baseUrl);
+				return activeKey;
+			},
 			invalidateCredentialMatching: async () => {
 				activeKey = "replacement-key";
 				return true;
@@ -782,6 +787,7 @@ describe("provider-scoped auth-gateway credential dispatch", () => {
 			});
 			expect(response.status).toBe(200);
 			expect(keys).toEqual(["first-key", "replacement-key"]);
+			expect(endpoints).toEqual([scopedModel.baseUrl, scopedModel.baseUrl]);
 			expect(tickets).toHaveLength(2);
 			expect(tickets.map(ticket => ticket.releases)).toEqual([1, 1]);
 		} finally {

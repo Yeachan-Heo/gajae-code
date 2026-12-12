@@ -15,6 +15,7 @@ import {
 	buildAnthropicAuthConfig,
 	buildAnthropicSearchHeaders,
 	buildAnthropicUrl,
+	resolveAnthropicBaseUrl,
 } from "@gajae-code/ai/utils/anthropic-auth";
 import { $credentialEnv, $env } from "@gajae-code/utils";
 import type {
@@ -353,10 +354,12 @@ export async function searchAnthropic(
 				extraHeaders = activeCredentials.headers ?? ctx.headers;
 			}
 		} else {
+			const baseUrl = resolveAnthropicBaseUrl();
 			const apiKey = await params.authStorage.getApiKey("anthropic", params.sessionId, {
+				baseUrl,
 				signal: params.signal,
 			});
-			if (apiKey) auth = buildAnthropicAuthConfig(apiKey);
+			if (apiKey) auth = buildAnthropicAuthConfig(apiKey, baseUrl);
 
 			// Fall back to the active model's own credentials + baseUrl when no
 			// canonical Anthropic key exists but the active model speaks the

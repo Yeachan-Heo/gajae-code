@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -1228,7 +1229,7 @@ describe("provider onboarding precommit cancellation", () => {
 				}
 				return handle;
 			});
-			const renameSpy = vi.spyOn(fs, "rename");
+			const renameSpy = vi.spyOn(fsSync, "renameSync");
 			try {
 				await expect(
 					addApiCompatibleProvider({
@@ -1266,9 +1267,9 @@ describe("provider onboarding precommit cancellation", () => {
 		const modelsPath = await tempModelsPath();
 		const controller = new AbortController();
 		const authStorage = await AuthStorage.create(getAgentDbPath());
-		const rename = fs.rename;
-		const renameSpy = vi.spyOn(fs, "rename").mockImplementation(async (...args: Parameters<typeof fs.rename>) => {
-			await rename(...args);
+		const rename = fsSync.renameSync;
+		const renameSpy = vi.spyOn(fsSync, "renameSync").mockImplementation((...args: Parameters<typeof rename>) => {
+			rename(...args);
 			controller.abort();
 		});
 		try {
@@ -1306,14 +1307,22 @@ describe("provider onboarding precommit cancellation", () => {
 					id: 7,
 					provider: "unrestorable",
 					identityKey: null,
-					credential: { type: "oauth", access: "sk-oauth-secret", refresh: "__remote__", expires: 1 },
+					credential: {
+						type: "oauth",
+						access: "sk-oauth-secret",
+						refresh: "__remote__",
+						expires: 1,
+						origin: "https://example.com",
+					},
 				},
 			],
 		});
 		const setSpy = vi.spyOn(authStorage, "set");
 		const removeSpy = vi.spyOn(authStorage, "remove");
 		const originalCause = new Error("rename failed sk-new-secret");
-		const renameSpy = vi.spyOn(fs, "rename").mockRejectedValue(originalCause);
+		const renameSpy = vi.spyOn(fsSync, "renameSync").mockImplementation(() => {
+			throw originalCause;
+		});
 		const logSpy = vi.spyOn(logger, "error").mockImplementation(() => undefined);
 		try {
 			const failure = await addApiCompatibleProvider({
@@ -1342,6 +1351,28 @@ describe("provider onboarding precommit cancellation", () => {
 			removeSpy.mockRestore();
 			renameSpy.mockRestore();
 			logSpy.mockRestore();
+			authStorage.close();
+		}
+	});
+	it("refuses an orphaned legacy key before discovery and config publication", async () => {
+		const modelsPath = await tempModelsPath();
+		const providerId = "orphaned-provider";
+		const baseUrl = "https://new.example.com/v1";
+		const setup = { compatibility: "openai" as const, providerId, baseUrl, modelsPath, apiKeyEnv: "NEW_KEY" };
+		const authStorage = await AuthStorage.create(getAgentDbPath());
+		try {
+			await authStorage.set(providerId, { type: "api_key", key: "sk-legacy-key" });
+			const probeDiscovery = vi.fn(async () => ({ models: ["new-model"], endpoint: baseUrl }));
+			await expect(addApiCompatibleProvider({ ...setup, discover: true, probeDiscovery })).rejects.toThrow(
+				"Cannot verify the destination",
+			);
+			expect(probeDiscovery).not.toHaveBeenCalled();
+			await expect(
+				addApiCompatibleProvider({ ...setup, authStorage, force: true, models: ["new-model"] }),
+			).rejects.toThrow("Cannot verify the destination");
+			expect(await Bun.file(modelsPath).exists()).toBe(false);
+			expect(await authStorage.peekApiKey(providerId)).toBe("sk-legacy-key");
+		} finally {
 			authStorage.close();
 		}
 	});

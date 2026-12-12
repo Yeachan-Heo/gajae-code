@@ -533,32 +533,6 @@ async function resolveLiteralApiKeyForProbe(value: string): Promise<string | und
 	}
 }
 
-/**
- * Pick the store a discovery probe resolves through. A caller-supplied store
- * keeps the session's credential ranking (mode and preferences), so it resolves
- * the same row a request would. The store setup opens itself has no session
- * preferences: with multiple active rows it uses the store's default order,
- * which can differ from a session that pins a preferred account. Setup never
- * picks a row itself.
- */
-async function resolveStoredApiKeyForProbe(
-	providerId: string,
-	baseUrl: string,
-	inputStore: ProviderSetupCredentialStore | undefined,
-): Promise<string | undefined> {
-	let store = inputStore;
-	let ownedStore: AuthStorageImpl | undefined;
-	if (!store) {
-		ownedStore = await createOwnedCredentialStore();
-		store = ownedStore;
-	}
-	try {
-		return await resolveStoredApiKeyValue(store, providerId, baseUrl);
-	} finally {
-		ownedStore?.close();
-	}
-}
-
 function assertReplacementEnvResolves(providerId: string, envName: string): void {
 	if ($rotatingCredentialEnv(envName)?.trim()) return;
 	throw new Error(
@@ -855,6 +829,20 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 	// The SDK supplies its own confirmation-aware credential fence. In CLI/wizard setup,
 	// --force replaces settings, not consent to send an existing key to a new origin.
 	const sdkFenced = input.refuseOverSignIn && input.beforeCommit && input.commit;
+	// Removing models.yml does not remove credentials. Without a prior destination,
+	// require every active row to carry its own binding before resolution or rename.
+	const assertBoundCredentials = (store: ProviderSetupCredentialStore): void => {
+		const provider = resolveOAuthStorageProvider(validated.providerId);
+		const rows = store.exportSnapshot().credentials.filter(row => row.provider === provider);
+		if (
+			rows.some(row => !row.credential.origin || !credentialMatchesOrigin(row.credential, validated.baseUrl)) ||
+			store.listCredentialInventory?.(provider).some(row => !row.disabled && !rows.some(key => key.id === row.id))
+		) {
+			throw new Error(
+				`Cannot verify the destination of stored credentials for '${validated.providerId}'. Use a different provider id or remove the old credentials first.`,
+			);
+		}
+	};
 	const needsFence = (entry: ProviderConfig | undefined): entry is ProviderConfig =>
 		entry !== undefined && !sdkFenced && endpointOrigin(entry.baseUrl) !== endpointOrigin(validated.baseUrl);
 	const assertNoInheritedCredential = (store: ProviderSetupCredentialStore, entry: ProviderConfig): void => {
@@ -909,10 +897,13 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 		// Probe with the credential the runtime will resolve after this write. A
 		// stored api_key is dropped only for the store->env replacement above;
 		// otherwise it survives and outranks the env indirection (#5387).
-		const storedApiKey =
-			credentialSource === "env" && !willRemoveStoredKey && !moving
-				? await resolveStoredApiKeyForProbe(validated.providerId, validated.baseUrl, input.authStorage)
-				: undefined;
+		let storedApiKey: string | undefined;
+		if (credentialSource === "env" && !willRemoveStoredKey && !moving) {
+			await withCredentialStore(async store => {
+				if (!entry && !sdkFenced) assertBoundCredentials(store);
+				storedApiKey = await resolveStoredApiKeyValue(store, validated.providerId, validated.baseUrl);
+			});
+		}
 		// A pasted literal is stored verbatim and resolved by the runtime resolver
 		// at request time, so the probe must resolve it now instead of sending a
 		// `!<command>` or env-name reference.
@@ -1049,15 +1040,17 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 				);
 				configCommitted = true;
 			};
-			if (needsFence(replacedEntry)) {
+			if (needsFence(replacedEntry) || (!replacedEntry && !sdkFenced)) {
 				await withCredentialStore(async store => {
-					assertNoInheritedCredential(store, replacedEntry);
 					await publish(rename => {
-						store.underCredentialWriteLock?.(() => {
-							assertNoInheritedCredential(store, replacedEntry);
+						const commit = (): void => {
+							if (replacedEntry) assertNoInheritedCredential(store, replacedEntry);
+							else assertBoundCredentials(store);
 							if (input.commit) input.commit(rename);
 							else rename();
-						});
+						};
+						if (store.underCredentialWriteLock) store.underCredentialWriteLock(commit);
+						else commit();
 					});
 				});
 			} else await publish(input.commit);

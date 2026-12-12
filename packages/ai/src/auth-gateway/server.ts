@@ -254,7 +254,11 @@ async function resolveGatewayApiKey(
 				`No credential available for provider ${model.provider}`,
 			);
 		}
-		const apiKey = await opts.storage.getApiKey(model.provider, undefined, { modelId: model.id, signal });
+		const apiKey = await opts.storage.getApiKey(model.provider, undefined, {
+			baseUrl: model.baseUrl,
+			modelId: model.id,
+			signal,
+		});
 		if (!apiKey || !opts.validateProviderCredential(model.provider, apiKey) || !hasProviderCredential(opts)) {
 			throw new GatewayCredentialError(
 				401,
