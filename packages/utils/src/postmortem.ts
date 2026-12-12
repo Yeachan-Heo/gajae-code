@@ -144,7 +144,7 @@ const DEFAULT_CLEANUP_DEADLINE_MS = 5_000;
  */
 const MAX_CLEANUP_DEADLINE_MS = 2 ** 31 - 1;
 
-function resolveCleanupDeadlineMs(): number {
+export function resolveCleanupDeadlineMs(): number {
 	const raw = process.env.GJC_CLEANUP_DEADLINE_MS;
 	if (raw === undefined || raw.trim() === "") return DEFAULT_CLEANUP_DEADLINE_MS;
 	const parsed = Number(raw);

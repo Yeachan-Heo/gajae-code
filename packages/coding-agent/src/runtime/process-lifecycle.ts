@@ -40,6 +40,8 @@ const SIGKILL_REAP_CAP_MS = 2_000;
 // group to drain before deregistering. Clean servers drain immediately; a root
 // that backgrounded descendants stays registered past this window.
 const ROOT_EXIT_DRAIN_MS = 250;
+// Cap protocol shutdown even when the configured cleanup deadline is long.
+const POSTMORTEM_PREPARE_CAP_MS = 1_000;
 
 const isPosix = process.platform !== "win32";
 
@@ -146,6 +148,13 @@ export interface SpawnOwnedOptions {
 	processGroup?: boolean;
 	/** Label used in diagnostics. */
 	name?: string;
+	/**
+	 * Optional hook awaited by `runtime:owned-processes` postmortem cleanup before
+	 * `owner.dispose()` sends `SIGTERM`, allowing protocol-level graceful shutdown
+	 * (such as LSP `shutdown`/`exit`) regardless of postmortem registration order.
+	 * The wait is capped so forced teardown still starts inside the cleanup deadline.
+	 */
+	preparePostmortemDispose?: () => Promise<void> | void;
 }
 
 /** Result of a bounded {@link OwnedProcess.awaitExit}. */
@@ -187,13 +196,26 @@ export interface OwnedProcess {
 }
 
 const liveOwners = new Set<OwnedProcess>();
+const postmortemPreparers = new WeakMap<OwnedProcess, (budgetMs: number) => Promise<void> | void>();
 let ownedPostmortemRegistered = false;
 
 function ensureOwnedPostmortem(): void {
 	if (ownedPostmortemRegistered) return;
 	ownedPostmortemRegistered = true;
 	postmortem.register("runtime:owned-processes", async () => {
-		await Promise.all([...liveOwners].map(owner => owner.dispose().catch(() => undefined)));
+		// Reserve a quarter for protocol shutdown, half for SIGTERM and the rest for reaping.
+		const budgetMs = postmortem.resolveCleanupDeadlineMs();
+		const prepareMs = Math.min(POSTMORTEM_PREPARE_CAP_MS, Math.floor(budgetMs / 4));
+		await Promise.all(
+			[...liveOwners].map(async owner => {
+				const prepare = postmortemPreparers.get(owner);
+				if (prepare) {
+					const pending = Promise.try(() => prepare(budgetMs)).catch(() => undefined);
+					if (prepareMs > 0) await Promise.race([pending, delay(prepareMs)]);
+				}
+				await owner.dispose().catch(() => undefined);
+			}),
+		);
 	});
 }
 
@@ -203,7 +225,7 @@ function ensureOwnedPostmortem(): void {
  * on dispose/abort.
  */
 export function spawnOwnedProcess(cmd: string[], opts: SpawnOwnedOptions = {}): OwnedProcess {
-	const gracefulMs = opts.gracefulMs ?? DEFAULT_GRACEFUL_MS;
+	let gracefulMs = opts.gracefulMs ?? DEFAULT_GRACEFUL_MS;
 	const useGroup = (opts.processGroup ?? true) && isPosix;
 
 	ensureOwnedPostmortem();
@@ -381,6 +403,13 @@ export function spawnOwnedProcess(cmd: string[], opts: SpawnOwnedOptions = {}): 
 	};
 
 	liveOwners.add(owner);
+	const prepare = opts.preparePostmortemDispose;
+	if (prepare) {
+		postmortemPreparers.set(owner, budgetMs => {
+			gracefulMs = Math.min(gracefulMs, Math.floor(budgetMs / 2));
+			return prepare();
+		});
+	}
 
 	// When the root exits on its own (not via dispose), reconcile ownership by
 	// the *group*. After a short drain window: if the group is empty, deregister;
