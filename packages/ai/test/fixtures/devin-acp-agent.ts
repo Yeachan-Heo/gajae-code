@@ -152,6 +152,13 @@ class FixtureAgent {
 			case "park-first-session":
 			case "slow-session":
 				return { stopReason: "end_turn" };
+			case "null-prompt-result": {
+				await send({
+					sessionUpdate: "agent_message_chunk",
+					content: { type: "text", text: "partial reply" },
+				});
+				return null as unknown as PromptResponse;
+			}
 			case "chunk-then-silence": {
 				// One update, then silence: the re-armed idle budget must still expire.
 				await send({
