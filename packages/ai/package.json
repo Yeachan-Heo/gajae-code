@@ -49,7 +49,8 @@
 	},
 	"devDependencies": {
 		"@types/bun": "catalog:",
-		"fast-check": "catalog:"
+		"fast-check": "catalog:",
+		"jsonc-parser": "3.3.1"
 	},
 	"engines": {
 		"bun": ">=1.4.0"
