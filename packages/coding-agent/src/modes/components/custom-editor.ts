@@ -88,7 +88,6 @@ export class CustomEditor extends Editor {
 	 * another controller has temporarily installed its own `onEscape` handler.
 	 */
 	onInterruptPriority?: () => boolean;
-	shouldBypassAutocompleteOnEscape?: () => boolean;
 	onClear?: () => void;
 	onExit?: () => void;
 	onCycleThinkingLevel?: () => void;
@@ -437,9 +436,9 @@ export class CustomEditor extends Editor {
 		}
 
 		// Intercept configured interrupt shortcut.
-		// Default behavior keeps autocomplete dismissal, but parent can prioritize global interrupt handling.
+		// Visible autocomplete owns cancellation before background work.
 		if (this.#matchesAction(data, "app.interrupt")) {
-			if (!this.isShowingAutocomplete() || this.shouldBypassAutocompleteOnEscape?.()) {
+			if (!this.isShowingAutocomplete()) {
 				// A priority interrupt consumer (e.g. an open btw panel) must win over any
 				// transient onEscape handler other controllers install (auto-compaction,
 				// auto-retry, manual compaction, etc.) so dismissal stays wired regardless
