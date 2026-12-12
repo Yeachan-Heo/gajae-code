@@ -324,8 +324,10 @@ The checkpoint marks a position; delivering events from it is the client's job. 
 from history to live events:
 
 1. Attach to the session and buffer the live events that arrive.
-2. Request the checkpoint, then read the transcript with Q01 (`transcript.list`), passing
-   the token as `input.checkpointToken`. It cannot be combined with a `cursor`.
+2. Request the checkpoint, then read the transcript with Q01 (`transcript.list`). Pass the
+   token as `input.checkpointToken` in the first request only. Until `page.complete` is
+   true, request the next page with `page.continuationCursor` as the top-level `cursor`,
+   without the token.
 3. Send `event_replay` with `sinceGeneration` and `sinceSeq` from `checkpoint`.
 4. Discard buffered events at or before the checkpoint position. Merge the rest with the
    replayed events, dropping duplicates by `generation` and `seq`. Events without a
@@ -2030,7 +2032,7 @@ Configuration completeness, provider-local quarantine, durable desired intent, e
 - The global `notifications.enabled` master never erases provider credentials or desired flags.
 - `/settings` edits secrets through explicit `keep`, `replace`, or `remove` actions and commits only the selected provider in one CAS batch. An observer or activation failure after the commit is reported as such; the durable save stands.
 - Malformed provider-local values are quarantined for explicit repair while safe sibling providers remain usable; malformed global notification structure remains fail-closed.
-- `GJC_NOTIFICATIONS=0` at launch keeps the session out of managed notification delivery for the life of the process, and [`/notify on`](#local-notify) cannot override it. Durable provider state stays as it is, and direct provider APIs remain governed by provider effectiveness and their own runtime readiness.
+- `GJC_NOTIFICATIONS=0` in the session process's environment keeps asks, turn content, and idle markers out of managed notification delivery for the life of the process, and [`/notify on`](#local-notify) cannot override it. A session created or resumed through the SDK lifecycle takes this variable from the broker's environment and still publishes its identity header (session title, repository, branch, machine name, and session id). A running Telegram daemon sends that header and, where topics are available, opens a topic for the session. Running Slack and Discord daemons open a conversation for opted-out sessions too. Durable provider state stays as it is, and direct provider APIs remain governed by provider effectiveness and their own runtime readiness.
 
 ### Local `/notify`
 
@@ -2120,10 +2122,11 @@ in @BotFather > Bot Settings > Threads Settings for free-text replies and sessio
 commands.` Pairing is private-only, so flat delivery stays within the user's own
 private DM.
 
-In the flat chat, answer an ask with its inline buttons, or use Telegram's reply on the
-ask message and type the answer. `/session_*`, `/rich`, and `/toolactivity` commands also
-work there. Prompts and per-session commands such as `/verbose`, `/lean`, `/verbosity`,
-and `/redact` require Threaded Mode/topic routing; enable it in
+The nudge text is outdated: the flat chat accepts more than inline buttons.
+Answer an ask with its buttons, or use Telegram's reply on the
+ask message and type the answer. `/session_*`, `/rich`, and `/toolactivity` commands
+also work there. Prompts and per-session commands such as `/verbose`, `/lean`,
+`/verbosity`, and `/redact` require Threaded Mode/topic routing; enable it in
 @BotFather > Bot Settings > Threads Settings.
 Do not pair a group, supergroup, or channel to work around a missing BotFather
 menu; the bundled setup flow is

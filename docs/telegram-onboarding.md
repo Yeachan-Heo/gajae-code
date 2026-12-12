@@ -110,8 +110,9 @@ topics are unavailable, the daemon does **not** drop notifications — it routes
 normal (flat) paired chat and posts a one-time nudge: `Flat Telegram private chat
 supports outbound notifications and inline ask buttons only. Enable Threaded Mode
 in @BotFather > Bot Settings > Threads Settings for free-text replies and session
-commands.` Because pairing is private-only, flat delivery lands in your own
-private DM with the bot.
+commands.` That text is outdated: you can also
+[answer asks by reply and use chat-level commands](#flat-chat) there. Because pairing is
+private-only, flat delivery lands in your own private DM with the bot.
 
 The final setup line reports a `threaded=` status:
 
@@ -197,7 +198,8 @@ Provider completeness, malformed-state quarantine, desired intent, effective ena
 Three gates keep SDK hosting, provider setup, and managed delivery separate:
 
 1. An eligible host receives the dormant notification control surface. `GJC_NOTIFY=off`,
-   `0`, or `false` is a hard process opt-out; unsupported hosts and
+   `0`, or `false` is a hard process opt-out, except that a lifecycle session still sends its
+   identity header; unsupported hosts and
    helper/subagent sessions are also ineligible.
 2. Every eligible top-level session hosts its local SDK endpoint and registers
    exact authority with the Broker by default, independently of notification
@@ -220,8 +222,8 @@ Managed-delivery precedence is highest first; it does not change independently
 hosted SDK endpoints:
 
 1. `GJC_NOTIFY=off`, `0`, or `false` prevents the notification control surface
-   for that process.
-2. `GJC_NOTIFICATIONS=0` keeps the session out of managed delivery for the life of the process; `/notify on` cannot override it.
+   for that process. A session created or resumed through the SDK lifecycle still sends its identity header.
+2. `GJC_NOTIFICATIONS=0` in the session process's environment keeps asks, turn content, and idle markers out of managed delivery for the life of the process; `/notify on` cannot override it. A session created or resumed through the SDK lifecycle, including `/session_create`, still sends its identity header.
 3. Local `/notify off` disables managed delivery only for the current session.
 4. `GJC_NOTIFICATIONS=1` or `GJC_NOTIFICATIONS_TOKEN` enables the legacy
    explicit managed-delivery path.
@@ -286,6 +288,8 @@ on that session connection. A non-capable or older third-party client receives
 the non-actionable `action_unavailable` diagnostic instead of a controlled ask
 with stripped option buttons, so it cannot be left with unusable controls.
 
+### Flat chat
+
 The flat private chat delivers notifications and takes answers to pending asks: tap an
 inline button, or use Telegram's reply on the ask message and type the answer.
 `/session_*`, `/rich`, and `/toolactivity` commands also work there. Prompts and
@@ -297,6 +301,8 @@ only a private DM, and hand-edited non-private chat ids remain fail-closed to
 avoid leaking session data. If you specifically want group topics, create a
 forum-enabled Telegram group and use a separate/custom notification integration;
 the bundled `gjc notify setup` onboarding path is private-chat only.
+
+### Rendering and reply paths
 
 The managed daemon can render:
 
@@ -394,7 +400,7 @@ does not edit global config or credentials:
 - `/notify off` disables the current session endpoint and removes its discovery record without changing global setup;
 - `/notify on` explicitly re-enables the current generic session when a complete effective provider or another explicit environment path is available.
 
-`GJC_NOTIFICATIONS=0` at launch disables managed delivery for that process, and `/notify on` cannot override it. Durable provider intent stays as it is. `GJC_NOTIFY=off`, `0`, or `false` remains the hard process-level opt-out and exposes no notification control surface to override.
+`GJC_NOTIFICATIONS=0` at launch withholds asks, turn content, and idle markers for that process, and `/notify on` cannot override it. Durable provider intent stays as it is. For an ordinary session, `GJC_NOTIFY=off`, `0`, or `false` remains the hard process-level opt-out and exposes no notification control surface to override. A session created or resumed through the SDK lifecycle inherits either variable from the broker and still sends its identity header.
 
 
 ## Troubleshooting
@@ -444,7 +450,7 @@ recovery removes only dead-owner artifacts and never touches a live owner.
 Check, in order:
 
 1. `gjc notify status` and confirm Telegram is complete, not quarantined, desired on, and effective
-2. the session has not run `/notify off` (if it has, run `/notify on`), and the process was started without `GJC_NOTIFICATIONS=0` (otherwise restart without that variable)
+2. the session has not run `/notify off` (if it has, run `/notify on`), and the process was started without `GJC_NOTIFICATIONS=0` (otherwise restart without that variable; for a session created through the SDK lifecycle, restart the broker without it, then close and resume the session)
 3. the Broker reports the session as live with a current endpoint generation
 4. the Telegram supervisor is ready and `SessionRouter` has reconstructed the attachment
 5. the provider owner state is fresh under the GJC agent notifications directory
