@@ -160,6 +160,23 @@ describe("ModelRegistry runtime provider registration", () => {
 		}
 	});
 
+	test("Command Code sign-in and lookup agree before first model discovery", async () => {
+		const { getCredentialBaseUrl } = await import("@gajae-code/ai/cli");
+		const provider = "commandcode-goat";
+		const registry = new ModelRegistry(authStorage, modelsJsonPath);
+		try {
+			const baseUrl = registry.getCredentialBaseUrl(provider);
+			expect(baseUrl).toBe("https://api.commandcode.ai/provider/v1");
+			expect(getCredentialBaseUrl(provider)).toBe(baseUrl);
+			if (!baseUrl) throw new Error("Missing Command Code login destination");
+			await authStorage.set(provider, bindCredentialToOrigin({ type: "api_key", key: "fixture-key" }, baseUrl));
+			expect(await registry.getApiKeyForProvider(provider)).toBe("fixture-key");
+			expect(await registry.getApiKeyForProvider(provider, undefined, "https://other.example.test")).toBeUndefined();
+		} finally {
+			registry.dispose();
+		}
+	});
+
 	test("Codex device login uses the storage provider destination without overriding explicit destinations", async () => {
 		const baseUrl = "https://codex.example.test/v1";
 		await Bun.write(

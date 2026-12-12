@@ -1,12 +1,14 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import type { AuthStorage } from "@gajae-code/ai";
+import { type AuthStorage, bindCredentialToOrigin, credentialMatchesOrigin } from "@gajae-code/ai";
 import { hookFetch } from "@gajae-code/utils";
+import { searchCodex } from "../../../src/web/search/providers/codex";
 import { searchKimi } from "../../../src/web/search/providers/kimi";
 import { searchPerplexity } from "../../../src/web/search/providers/perplexity";
 
 const saved = new Map<string, string>();
 beforeEach(() => {
 	for (const name of [
+		"GJC_OPENAI_CODE_WEB_SEARCH_MODEL",
 		"MOONSHOT_SEARCH_API_KEY",
 		"KIMI_SEARCH_API_KEY",
 		"MOONSHOT_SEARCH_BASE_URL",
@@ -20,8 +22,44 @@ beforeEach(() => {
 	}
 });
 afterEach(() => {
+	delete process.env.GJC_OPENAI_CODE_WEB_SEARCH_MODEL;
 	for (const [name, value] of saved) process.env[name] = value;
 	saved.clear();
+});
+
+test.each([
+	"https://chatgpt.com/backend-api",
+	"https://other.example.test",
+])("Codex search checks the response endpoint against OAuth credentials bound to %s", async origin => {
+	process.env.GJC_OPENAI_CODE_WEB_SEARCH_MODEL = "fixture-model";
+	const credential = bindCredentialToOrigin(
+		{ type: "oauth", access: "fixture-token", refresh: "fixture-refresh", expires: Date.now() + 3600000 },
+		origin,
+	);
+	let lookup: string | undefined;
+	const authStorage = {
+		async getOAuthAccess(provider, _session, options) {
+			lookup = options?.baseUrl;
+			if (provider !== "openai-codex" || !credentialMatchesOrigin(credential, lookup)) return undefined;
+			return { accessToken: credential.access, accountId: "fixture-account" };
+		},
+	} satisfies Pick<AuthStorage, "getOAuthAccess">;
+	const requests: string[] = [];
+	using _hook = hookFetch(async input => {
+		requests.push(String(input));
+		return new Response('data: {"type":"response.output_text.delta","delta":"fixture answer"}\n\n', {
+			headers: { "Content-Type": "text/event-stream" },
+		});
+	});
+	const search = searchCodex({ query: "test", systemPrompt: "", authStorage: authStorage as unknown as AuthStorage });
+	if (origin === "https://chatgpt.com/backend-api") {
+		await search;
+		expect(requests).toEqual(["https://chatgpt.com/backend-api/codex/responses"]);
+	} else {
+		await expect(search).rejects.toThrow("No Codex OAuth credentials found");
+		expect(requests).toEqual([]);
+	}
+	expect(lookup).toBe("https://chatgpt.com/backend-api/codex/responses");
 });
 
 test("Kimi uses one destination for both credential lookups and the request", async () => {

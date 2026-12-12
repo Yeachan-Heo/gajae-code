@@ -85,6 +85,7 @@ import {
 } from "../sdk/providers";
 import type { AuthStorage, OAuthCredential } from "../session/auth-storage";
 import { writeExplicitOwnerOnlyTextSync } from "../session/session-storage";
+import providerPresets from "../setup/provider-presets.json";
 import type { ActiveSearchModelContext, WebSearchMode } from "../web/search/types";
 import { type BillingPath, deriveBillingPath } from "./billing-path";
 import { absoluteConfigPath, ConfigError, ConfigFile, type LoadResult } from "./config-file";
@@ -6657,7 +6658,8 @@ export class ModelRegistry {
 			this.#runtimeProviderOverrides.get(provider)?.baseUrl ??
 			this.#providerOverrides.get(provider)?.baseUrl ??
 			resolveProviderBaseUrlFromEnv(provider) ??
-			this.getProviderBaseUrl(provider)
+			this.getProviderBaseUrl(provider) ??
+			(provider === "commandcode-goat" ? providerPresets.find(preset => preset.id === provider)?.baseUrl : undefined)
 		);
 	}
 

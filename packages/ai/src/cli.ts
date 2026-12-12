@@ -71,10 +71,11 @@ export function getCredentialBaseUrl(loginProvider: OAuthProvider): string | und
 	const configured = $pickCredentialEnv(key);
 	if (configured) return configured;
 
-	// The standalone CLI has no agent registry. Only use a unanimous bundled destination.
+	// Command Code discovers its models only after the first key is saved.
 	const urls = getBundledModels(provider as GeneratedProvider).map(model =>
 		model.api === "openai-codex-responses" && model.baseUrl === "" ? CODEX_BASE_URL : model.baseUrl,
 	);
+	if (provider === "commandcode-goat" && urls.length === 0) return "https://api.commandcode.ai/provider/v1";
 	const baseUrl = urls[0];
 	if (!baseUrl) return undefined;
 	const url = URL.parse(baseUrl);
