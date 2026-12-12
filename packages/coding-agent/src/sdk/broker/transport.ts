@@ -34,6 +34,9 @@ const BROKER_OPERATIONS = new Set([
 	"subsession.spawn",
 	"subsession.close",
 	"subsession.seed.abort",
+	"subsession.child",
+	"subsession.turn.prepare",
+	"subsession.turn.abort",
 	"task.dag",
 ]);
 type RequestInput = Record<string, unknown>;

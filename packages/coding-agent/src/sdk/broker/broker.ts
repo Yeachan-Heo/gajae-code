@@ -836,7 +836,7 @@ function spawnPinFromAuthority(authority: SpawnAuthorityV1): SpawnHostRegistrati
 }
 
 /** Exact match of a live index row against a complete endpoint pin. */
-function matchesSpawnPin(candidate: IndexedSession, pinned: SpawnHostRegistration): boolean {
+export function matchesSpawnPin(candidate: IndexedSession, pinned: SpawnHostRegistration): boolean {
 	return (
 		candidate.endpointGeneration === pinned.endpointGeneration &&
 		candidate.pid === pinned.pid &&
@@ -2061,6 +2061,8 @@ export class Broker {
 	readonly parentConnections = new ParentConnections();
 	readonly #parentSeedAbortListeners = new Map<string, () => void>();
 	readonly #parentCloses = new Map<string, Promise<"closed" | "uncertain" | "retained">>();
+	readonly #parentTurns = new Map<string, Map<string, string>>();
+	readonly #parentTurnCancellations = new Map<string, Promise<BrokerResponse>>();
 	discovery: BrokerDiscovery | null = null;
 	#lock: string;
 	#owner = randomBytes(12).toString("hex");
@@ -2294,6 +2296,93 @@ export class Broker {
 		if (exchange.frame?.ok === true && (result?.status === "cancelled" || result?.status === "stale_turn"))
 			return { ok: true, result: { status: result.status } };
 		return error("unavailable", "Scoped seed abort could not be confirmed; no unrelated turn was selected.");
+	}
+
+	/** Reservations belong to the enrolled socket, never to the Router attachment. */
+	async #handleParentChild(
+		operation: string,
+		input: Record<string, unknown>,
+		idempotencyKey: string | undefined,
+		connection?: BrokerConnectionIdentity,
+	): Promise<BrokerResponse> {
+		const abort = operation === "subsession.turn.abort";
+		const fields = abort ? ["sessionId", "clientRef", "commandId", "turnId"] : ["sessionId"];
+		if (
+			Object.keys(input).some(key => !fields.includes(key)) ||
+			!fields.every(
+				key => typeof input[key] === "string" && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(input[key] as string),
+			)
+		)
+			return error("invalid_input", "Scoped child operation requires exact child and turn references.");
+		const claim = this.#spawnAuthority?.claims().find(value => value.childId === input.sessionId);
+		if (!claim) return error("not_owned", "Child is not owned by this parent connection.");
+		let lease: ParentConnectionLease;
+		try {
+			lease = this.parentConnections.childLease(connection, claim.lifecycleIdentity);
+		} catch {
+			return error("not_owned", "Child is not owned by this parent connection.");
+		}
+		const authority = this.#spawnAuthority?.authority(claim.lifecycleIdentity);
+		const pin = authority && spawnPinFromAuthority(authority);
+		if (!pin || authority?.ownerKind !== "parent" || authority.closeState !== "active")
+			return error("not_owned", "Child authority is unavailable or closing.");
+		if (operation === "subsession.child") return { ok: true, result: { pin } };
+		const turns = this.#parentTurns.get(claim.lifecycleIdentity) ?? new Map<string, string>();
+		if (!abort) {
+			if (!idempotencyKey || idempotencyKey.length > 256)
+				return error("invalid_input", "A bounded turn request key is required.");
+			let clientRef = turns.get(idempotencyKey);
+			if (!clientRef) {
+				if (turns.size >= 1024)
+					return error("capacity", "Child turn reservation limit reached; close this child and start another.");
+				clientRef = randomBytes(24).toString("hex");
+				turns.set(idempotencyKey, clientRef);
+				this.#parentTurns.set(claim.lifecycleIdentity, turns);
+			}
+			return { ok: true, result: { pin, clientRef } };
+		}
+		if (![...turns.values()].includes(input.clientRef as string))
+			return error("not_owned", "This parent connection did not reserve that child turn.");
+		const run = await this.#spawnPromptLayer.reconcile({
+			sessionId: pin.sessionId,
+			clientRef: input.clientRef as string,
+			pinned: pin,
+		});
+		try {
+			lease.assertCurrent(connection!);
+		} catch {
+			return error("not_owned", "Parent connection was revoked.");
+		}
+		if (
+			run.clientRef !== input.clientRef ||
+			run.commandId !== input.commandId ||
+			run.turnId !== input.turnId ||
+			run.status === "unknown"
+		)
+			return error("stale_turn", "The requested run is not the reserved child turn.");
+		if (run.status === "terminal_ok" || run.status === "failed")
+			return { ok: true, result: { status: "already_terminal" } };
+		const cancellationKey = `${claim.lifecycleIdentity}:${input.clientRef}:${input.commandId}:${input.turnId}`;
+		let cancellation = this.#parentTurnCancellations.get(cancellationKey);
+		if (!cancellation) {
+			cancellation = this.#abortParentSeed(
+				lease,
+				pin,
+				input.commandId as string,
+				input.turnId as string,
+				connection,
+			);
+			this.#parentTurnCancellations.set(cancellationKey, cancellation);
+		}
+		try {
+			const response = await cancellation;
+			if (!response.ok || (response.result as { status?: string }).status !== "cancelled")
+				this.#parentTurnCancellations.delete(cancellationKey);
+			return response;
+		} catch (caught) {
+			this.#parentTurnCancellations.delete(cancellationKey);
+			throw caught;
+		}
 	}
 
 	async #handleParentClose(
@@ -6378,6 +6467,8 @@ export class Broker {
 			}
 		}
 		if (operation === "subsession.spawn") return this.#handleParentSpawn(input, idempotencyKey, connection);
+		if (["subsession.child", "subsession.turn.prepare", "subsession.turn.abort"].includes(operation))
+			return this.#handleParentChild(operation, input, idempotencyKey, connection);
 		if (operation === "subsession.close") return this.#handleParentClose(input, connection);
 		if (operation === SCOPED_SEED_ABORT_OPERATION) return this.#handleParentSeedAbort(input, connection);
 		if (operation !== "session.revise" && input.body !== undefined)

@@ -323,6 +323,25 @@ attachment cannot re-adopt a child. Public `session.close`, master admission and
 their existing lifecycle semantics are unchanged. This Broker-only operation
 adds no native host frame or public schema version.
 
+`RouterSubsessionParentAuthority` now supplies the concrete child capability to
+the service. Trusted bootstrap supplies an already-running, appropriately scoped
+Router and the same persistent parent connection. Internal `subsession.child`
+returns the owning connection's complete host pin; the Router matches generation,
+PID/incarnation, cwd and state root before retaining the exact attachment and its
+transport connection identity. Attachment replacement fails closed rather than
+adopting a successor. Each request checks parent authority and its pinned transport;
+losing observation does not remove the owner's Broker-only cleanup capability.
+
+Internal `subsession.turn.prepare` reserves a Broker-generated, bounded, replayable
+client reference on the owning lease before a Router prompt. `subsession.turn.abort`
+requires that reservation and independently reconciles Q26 against the exact child
+pin before comparing command/turn IDs. Caller-provided lease fields, foreign
+connections and unknown correlations are rejected. Confirmed cancellation replays
+without another abort; an already-ended run is a no-op. The existing signed scoped
+abort performs the atomic run comparison, never public `turn.abort`. Prompt and
+steer references, result selectors and bounded transcript continuations stay local
+to the child capability. Attachment notifications only wake result reconciliation.
+
 The service's persistence gate snapshots the resolved parent session manager and
 trusted `CreateAgentSessionOptions.allowPersistedChildren` at construction. An
 in-memory parent cannot spawn a saved child without explicit consent; rejection
@@ -338,9 +357,9 @@ ownership, policy, context or capacity checks. Print/ACP consent remains deferre
 This is additive internal wire only, not a public operation/schema or wire-version
 change. The native positive path depends on #8378 (`parent_capability_verify_v1`
 and `inherited_context_install_v1`); an older native host fails closed. The scoped
-abort uses the existing control envelope, not a new native frame. Concrete Router
-child capabilities and production session/tool integration remain separate
-work. The current tests distinguish real loopback transport and AgentSession tool
+abort uses the existing control envelope, not a new native frame. Production
+factory/bootstrap, jobs and session/tool integration remain separate work. The
+current tests distinguish real loopback transport and AgentSession tool
 guards/run cancellation from injected substrate/provider fixtures; they are not separate-host
 provider acceptance evidence.
 

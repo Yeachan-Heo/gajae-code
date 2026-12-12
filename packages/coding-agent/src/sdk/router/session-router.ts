@@ -2,6 +2,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { logger, pathIdentityKey, tryParseJson } from "@gajae-code/utils";
+import { matchesSpawnPin, type SpawnHostRegistration } from "../broker/broker";
 import { endpointIncarnation, matchesIndexedEndpointFile } from "../broker/endpoint-authority";
 import {
 	canonicalSessionCwd,
@@ -653,6 +654,7 @@ export class SessionRouter {
 	readonly #correlateFrame: SessionRouterFrameCorrelator;
 	readonly #index: SessionIndex;
 	readonly #sessions = new Map<string, AttachedSession>();
+	readonly #attachmentListeners = new WeakMap<SessionAttachment, Set<() => void>>();
 	readonly #adopted = new Map<string, AdoptedSession>();
 	readonly #retirements = new Map<string, Promise<void>>();
 	readonly #retirementVersions = new Map<string, number>();
@@ -948,6 +950,33 @@ export class SessionRouter {
 	}
 
 	/** Returns an opaque lease only while the exact attachment generation is live. */
+	pinnedAttachment(pin: SpawnHostRegistration): SessionAttachment | null {
+		const attached = this.#sessions.get(pin.sessionId);
+		if (!attached || !matchesSpawnPin(attached.indexed, pin)) return null;
+		return this.attachment(pin.sessionId, pin.endpointGeneration);
+	}
+
+	/** Notifications carry no authority and only wake an exact attachment's result readers. */
+	subscribeAttachment(attachment: SessionAttachment, listener: () => void): () => void {
+		if (!attachment.isCurrent()) throw new SessionRouterError("pre_send", "SDK session attachment is stale.");
+		const listeners = this.#attachmentListeners.get(attachment) ?? new Set<() => void>();
+		listeners.add(listener);
+		this.#attachmentListeners.set(attachment, listeners);
+		return () => {
+			listeners.delete(listener);
+		};
+	}
+
+	#notifyAttachment(attachment: SessionAttachment): void {
+		for (const listener of this.#attachmentListeners.get(attachment) ?? []) {
+			try {
+				listener();
+			} catch (error) {
+				logger.warn(`SDK attachment listener failed: ${String(error)}`);
+			}
+		}
+	}
+
 	attachment(sessionId: string, expectedGeneration?: number): SessionAttachment | null {
 		const attached = this.#sessions.get(sessionId);
 		if (!attached || !this.#attachmentPublished(attached)) return null;
@@ -2499,6 +2528,7 @@ export class SessionRouter {
 		if (correlated.sessionId !== undefined && correlated.sessionId !== attached.sessionId) return;
 		const notificationFrame = coordinateFreeRouterFrame(correlated);
 		this.#dispatchNotificationFrame(attached, notificationFrame);
+		this.#notifyAttachment(attached.capability);
 		void Promise.resolve(this.#deps.onFrame?.(attached.capability, notificationFrame)).catch(error =>
 			logger.warn(`SDK provider frame hook failed: ${String(error)}`),
 		);
@@ -2551,6 +2581,7 @@ export class SessionRouter {
 						: { ...coordinateFree, generation: outerGeneration, publicationId, seq };
 				try {
 					this.#dispatchNotificationFrame(attached, notificationFrame);
+					this.#notifyAttachment(attached.capability);
 					await this.#deps.onFrame?.(attached.capability, notificationFrame);
 				} catch (error) {
 					if (!this.#attachmentLive(attached)) return;

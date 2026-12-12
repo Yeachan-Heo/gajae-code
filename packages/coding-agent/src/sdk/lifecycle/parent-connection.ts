@@ -88,6 +88,30 @@ export class PersistentParentBrokerConnection implements SubsessionParentConnect
 		return await this.#client!.global("subsession.close", { sessionId }, { connectedOnly: true });
 	}
 
+	async childAuthority(sessionId: string): Promise<unknown> {
+		this.assertCurrent();
+		return await this.#client!.global("subsession.child", { sessionId }, { connectedOnly: true });
+	}
+
+	async prepareTurn(sessionId: string, requestKey: string): Promise<unknown> {
+		this.assertCurrent();
+		return await this.#client!.global(
+			"subsession.turn.prepare",
+			{ sessionId },
+			{ idempotencyKey: requestKey, connectedOnly: true },
+		);
+	}
+
+	async abortTurn(input: {
+		sessionId: string;
+		clientRef: string;
+		commandId: string;
+		turnId: string;
+	}): Promise<unknown> {
+		this.assertCurrent();
+		return await this.#client!.global("subsession.turn.abort", input, { connectedOnly: true });
+	}
+
 	async close(): Promise<void> {
 		this.#closed = true;
 		this.#enrolled = false;

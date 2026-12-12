@@ -1,0 +1,271 @@
+import { randomUUID } from "node:crypto";
+import type { SpawnHostRegistration } from "../broker/broker";
+import type { PersistentParentBrokerConnection } from "../lifecycle/parent-connection";
+import {
+	type SubsessionChild,
+	SubsessionError,
+	type SubsessionParentAuthority,
+	type SubsessionSpawnInput,
+	type SubsessionTranscriptPage,
+	type SubsessionTurn,
+} from "../subsession-service";
+import type { TurnResultPage } from "../turn-result";
+import type { SessionAttachment, SessionRouter } from "./session-router";
+
+type Parent = Pick<
+	PersistentParentBrokerConnection,
+	"assertCurrent" | "spawn" | "childAuthority" | "prepareTurn" | "abortSeed" | "abortTurn" | "closeChild"
+>;
+
+function record(value: unknown): Record<string, unknown> {
+	if (!value || typeof value !== "object" || Array.isArray(value))
+		throw new SubsessionError("unavailable", "Invalid child response.");
+	return value as Record<string, unknown>;
+}
+function result(value: unknown): Record<string, unknown> {
+	const response = record(value);
+	if (response.ok !== true) throw new SubsessionError("unavailable", "Child request was not confirmed.");
+	return record(response.result);
+}
+function string(value: unknown): string {
+	if (typeof value !== "string" || !value) throw new SubsessionError("unavailable", "Missing child correlation.");
+	return value;
+}
+function pinFrom(value: unknown): SpawnHostRegistration {
+	const pin = record(value);
+	if (!Number.isSafeInteger(pin.endpointGeneration) || !Number.isSafeInteger(pin.pid))
+		throw new SubsessionError("unavailable", "Incomplete child host pin.");
+	return {
+		sessionId: string(pin.sessionId),
+		endpointGeneration: pin.endpointGeneration as number,
+		pid: pin.pid as number,
+		processIncarnation: string(pin.processIncarnation),
+		cwd: string(pin.cwd),
+		stateRoot: string(pin.stateRoot),
+	};
+}
+
+/** Trusted callers supply an already-running Router and the SAME enrolled parent socket as the service. */
+export class RouterSubsessionParentAuthority implements SubsessionParentAuthority {
+	constructor(
+		readonly connection: Parent,
+		readonly router: SessionRouter,
+		readonly cwd: string,
+	) {}
+
+	async spawn(input: SubsessionSpawnInput): Promise<SubsessionChild> {
+		this.connection.assertCurrent();
+		if (input.model !== undefined || input.profile !== undefined)
+			throw new SubsessionError(
+				"invalid_input",
+				"Hosted children inherit the parent's model and authentication profile.",
+			);
+		const spawned = result(
+			await this.connection.spawn({ task: input.prompt, cwd: input.cwd ?? this.cwd }, input.requestKey, 60_000),
+		);
+		const sessionId = string(spawned.sessionId);
+		const seed = record(spawned.seed);
+		const initialTurn = {
+			clientRef: string(seed.clientRef),
+			commandId: string(seed.commandId),
+			turnId: string(seed.turnId),
+		};
+		const pin = pinFrom(result(await this.connection.childAuthority(sessionId)).pin);
+		if (pin.sessionId !== sessionId) throw new SubsessionError("not_owned", "Child pin mismatch.");
+		await this.router.reconcile();
+		const attachment = this.router.pinnedAttachment(pin);
+		if (!attachment)
+			throw new SubsessionError("unavailable", "The exact child host is not attached; retry the same spawn key.");
+		return new RouterSubsessionChild(this.connection, this.router, attachment, pin, initialTurn);
+	}
+}
+
+interface ReadCursor {
+	entries: { id: string; text: string }[];
+	remote?: string;
+	truncated: boolean;
+}
+
+/** Attachment grants transport only. Every operation is fenced by the persistent owner's Broker lease. */
+class RouterSubsessionChild implements SubsessionChild {
+	readonly sessionId: string;
+	readonly cwd: string;
+	readonly transcriptRef: string;
+	readonly #connectionId: string;
+	readonly #turns = new Map<string, { wireRef: string; turn?: SubsessionTurn; text?: string }>();
+	readonly #steers = new Map<string, { binding: string; wireRef: string }>();
+	readonly #cursors = new Map<string, ReadCursor>();
+
+	constructor(
+		readonly parent: Parent,
+		readonly router: SessionRouter,
+		readonly attachment: SessionAttachment,
+		readonly pin: SpawnHostRegistration,
+		readonly initialTurn: SubsessionTurn,
+	) {
+		this.sessionId = pin.sessionId;
+		this.cwd = pin.cwd;
+		this.transcriptRef = `session:${pin.sessionId}`;
+		this.#connectionId = string(attachment.connectionId);
+		this.#turns.set(initialTurn.clientRef, { wireRef: initialTurn.clientRef, turn: initialTurn });
+	}
+
+	#assertAttachment(): void {
+		this.parent.assertCurrent();
+		if (
+			this.router.pinnedAttachment(this.pin) !== this.attachment ||
+			!this.attachment.isCurrent() ||
+			this.attachment.connectionId !== this.#connectionId
+		)
+			throw new SubsessionError("not_owned", "The child attachment was replaced; ownership cannot be adopted.");
+	}
+	async #authorize(): Promise<void> {
+		this.#assertAttachment();
+		const pin = pinFrom(result(await this.parent.childAuthority(this.sessionId)).pin);
+		if (JSON.stringify(pin) !== JSON.stringify(this.pin))
+			throw new SubsessionError("not_owned", "Child host authority changed.");
+		this.#assertAttachment();
+	}
+	async #request(frame: Record<string, unknown>): Promise<Record<string, unknown>> {
+		await this.#authorize();
+		const response = await this.router.request(this.sessionId, frame, this.attachment.generation, this.attachment, {
+			beforeDispatch: () => this.#assertAttachment(),
+		});
+		this.#assertAttachment();
+		return response;
+	}
+	#owned(turn: SubsessionTurn): string {
+		const owned = this.#turns.get(turn.clientRef);
+		if (!owned?.turn || owned.turn.commandId !== turn.commandId || owned.turn.turnId !== turn.turnId)
+			throw new SubsessionError("not_owned", "This parent did not submit that child turn.");
+		return owned.wireRef;
+	}
+	async prompt(text: string, clientRef: string): Promise<SubsessionTurn> {
+		await this.#authorize();
+		let reserved = this.#turns.get(clientRef);
+		if (reserved && reserved.text !== text)
+			throw new SubsessionError("idempotency_conflict", "Prompt reference already used.");
+		if (reserved?.turn) return reserved.turn;
+		if (!reserved) {
+			const prepared = result(await this.parent.prepareTurn(this.sessionId, clientRef));
+			reserved = { wireRef: string(prepared.clientRef), text };
+			this.#turns.set(clientRef, reserved);
+		}
+		const response = result(
+			await this.#request({
+				type: "control_request",
+				operation: "turn.prompt",
+				input: { text, clientRef: reserved.wireRef },
+			}),
+		);
+		const turn = { clientRef, commandId: string(response.commandId), turnId: string(response.turnId) };
+		reserved.turn = turn;
+		return turn;
+	}
+	async steer(text: string, clientRef: string, expected: SubsessionTurn): Promise<"queued" | "acknowledged"> {
+		this.#owned(expected);
+		const binding = JSON.stringify([text, expected.commandId, expected.turnId]);
+		let steer = this.#steers.get(clientRef);
+		if (steer && steer.binding !== binding)
+			throw new SubsessionError("idempotency_conflict", "Steer reference already used for different input.");
+		if (!steer) {
+			if (this.#steers.size >= 1024) throw new SubsessionError("capacity", "Child retained steer limit reached.");
+			steer = { binding, wireRef: randomUUID() };
+			this.#steers.set(clientRef, steer);
+		}
+		const response = result(
+			await this.#request({
+				type: "control_request",
+				operation: "turn.steer",
+				input: { text, clientRef: steer.wireRef, expectedSdkRunToken: `${expected.commandId}:${expected.turnId}` },
+			}),
+		);
+		if (response.accepted !== true) throw new SubsessionError("unavailable", "Child steer was not accepted.");
+		return response.status === "acknowledged" ? "acknowledged" : "queued";
+	}
+	async result(turn: SubsessionTurn): Promise<TurnResultPage> {
+		const wireRef = this.#owned(turn);
+		const response = result(
+			await this.#request({
+				type: "query_request",
+				query: "turn.result",
+				input: { kind: "prompt", clientRef: wireRef },
+			}),
+		);
+		if (
+			(response.clientRef !== undefined && response.clientRef !== wireRef) ||
+			(response.commandId !== undefined && response.commandId !== turn.commandId) ||
+			(response.turnId !== undefined && response.turnId !== turn.turnId)
+		)
+			throw new SubsessionError("unavailable", "Child result correlation mismatch.");
+		if (!["unknown", "admitted", "accepted", "in_flight", "terminal_ok", "failed"].includes(String(response.status)))
+			throw new SubsessionError("unavailable", "Invalid child result status.");
+		return { ...response, clientRef: turn.clientRef } as unknown as TurnResultPage;
+	}
+	async read(input: { cursor?: string; limit: number; maxBytes: number }): Promise<SubsessionTranscriptPage> {
+		await this.#authorize();
+		let pending = input.cursor === undefined ? undefined : this.#cursors.get(input.cursor);
+		if (input.cursor !== undefined && !pending)
+			throw new SubsessionError("invalid_input", "Unknown child transcript cursor.");
+		if (!pending || pending.entries.length === 0) {
+			const response = await this.#request({
+				type: "query_request",
+				query: "transcript.list",
+				...(pending?.remote ? { cursor: pending.remote } : {}),
+			});
+			if (response.ok !== true)
+				throw new SubsessionError("unavailable", "Transcript retention or cursor unavailable; restart the read.");
+			const page = record(response.page);
+			if (!Array.isArray(page.items)) throw new SubsessionError("unavailable", "Invalid child transcript page.");
+			pending = {
+				entries: page.items.map(item => {
+					const entry = record(item);
+					return { id: string(entry.id), text: JSON.stringify(entry) };
+				}),
+				remote: typeof page.continuationCursor === "string" ? page.continuationCursor : undefined,
+				truncated: page.preview === true,
+			};
+		}
+		const entries: { id: string; text: string }[] = [];
+		let offset = 0;
+		while (offset < pending.entries.length && entries.length < input.limit) {
+			const entry = pending.entries[offset]!;
+			if (new TextEncoder().encode(JSON.stringify([...entries, entry])).length > input.maxBytes) break;
+			entries.push(entry);
+			offset++;
+		}
+		if (entries.length === 0 && pending.entries.length > 0)
+			throw new SubsessionError("unavailable", "Transcript entry exceeds the requested byte bound.");
+		const more = offset < pending.entries.length || pending.remote !== undefined;
+		let cursor: string | undefined;
+		if (more) {
+			if (this.#cursors.size >= 256) throw new SubsessionError("capacity", "Child transcript cursor limit reached.");
+			cursor = randomUUID();
+			this.#cursors.set(cursor, { ...pending, entries: pending.entries.slice(offset) });
+		}
+		if (input.cursor !== undefined) this.#cursors.delete(input.cursor);
+		return { entries, ...(cursor ? { cursor } : {}), truncated: more || pending.truncated, retentionGap: false };
+	}
+	subscribe(listener: () => void): () => void {
+		this.#assertAttachment();
+		return this.router.subscribeAttachment(this.attachment, listener);
+	}
+	async cancelTurn(turn: SubsessionTurn): Promise<"cancelled" | "already_terminal" | "stale_turn"> {
+		const wireRef = this.#owned(turn);
+		await this.#authorize();
+		const input = { sessionId: this.sessionId, commandId: turn.commandId, turnId: turn.turnId };
+		const response = result(
+			await (turn.clientRef === this.initialTurn.clientRef
+				? this.parent.abortSeed(input)
+				: this.parent.abortTurn({ ...input, clientRef: wireRef })),
+		);
+		if (response.status !== "cancelled" && response.status !== "already_terminal" && response.status !== "stale_turn")
+			throw new SubsessionError("unavailable", "Child cancellation was not confirmed.");
+		return response.status;
+	}
+	async close(): Promise<"closed" | "uncertain"> {
+		this.parent.assertCurrent();
+		const response = result(await this.parent.closeChild(this.sessionId));
+		return response.status === "closed" ? "closed" : "uncertain";
+	}
+}
