@@ -39,9 +39,6 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
 	type ToolCall as AcpToolCall,
-	type Agent,
-	type Client,
-	ClientSideConnection,
 	type ContentBlock,
 	type InitializeResponse,
 	type McpServer,
@@ -80,7 +77,7 @@ import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { TransportFailureFacts } from "../utils/fallback-transport";
 import { getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
 import { normalizeSchemaForMCP, toolWireSchema } from "../utils/schema";
-import { acpChildStream } from "./acp-transport";
+import { type AcpAgentPeer, type AcpClientHandlers, acpChildStream, connectAcpChild } from "./acp-transport";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -1304,7 +1301,7 @@ class AntigravityAcpBridge implements ProviderSessionState {
 	readonly #toolCoalesceMs: number;
 
 	#proc: Bun.Subprocess<"pipe", "pipe", "pipe"> | undefined;
-	#connection: ClientSideConnection | undefined;
+	#connection: AcpAgentPeer | undefined;
 	#workspace: BridgeAgentWorkspace | undefined;
 	#mcpServer: BridgeMcpServer | undefined;
 	#childHasTools = false;
@@ -1421,10 +1418,7 @@ class AntigravityAcpBridge implements ProviderSessionState {
 				}
 			},
 		});
-		const connection = new ClientSideConnection(
-			(_agent: Agent) => this.#client(),
-			acpChildStream(output, proc.stdout),
-		);
+		const connection = connectAcpChild(acpChildStream(output, proc.stdout), this.#client());
 		this.#connection = connection;
 		void this.#drainStderr(proc);
 		void this.#watchExit(proc);
@@ -1470,7 +1464,7 @@ class AntigravityAcpBridge implements ProviderSessionState {
 		return new Error(`Antigravity ACP process exited with code ${code}${tail.length > 0 ? `: ${tail}` : "."}`);
 	}
 
-	#client(): Client {
+	#client(): AcpClientHandlers {
 		return {
 			requestPermission: params => this.#handlePermission(params),
 			sessionUpdate: notification => {

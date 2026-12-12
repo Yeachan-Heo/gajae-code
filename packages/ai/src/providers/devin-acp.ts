@@ -26,9 +26,6 @@
 
 import {
 	type ToolCall as AcpToolCall,
-	type Agent,
-	type Client,
-	ClientSideConnection,
 	type ContentBlock,
 	type InitializeResponse,
 	type PermissionOption,
@@ -55,7 +52,7 @@ import type {
 import { kProviderResolvedToolCall, type ProviderResolvedCarrier } from "../utils/block-symbols";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
-import { acpChildStream } from "./acp-transport";
+import { type AcpAgentPeer, type AcpClientHandlers, acpChildStream, connectAcpChild } from "./acp-transport";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -521,7 +518,7 @@ function spawnFailureMessage(error: unknown): string {
 
 class DevinAcpBridge implements ProviderSessionState {
 	readonly #proc: Bun.Subprocess<"pipe", "pipe", "pipe">;
-	readonly #connection: ClientSideConnection;
+	readonly #connection: AcpAgentPeer;
 	readonly #cwd: string;
 	/** Re-applied per turn: the bridge is cached, the policy is not. */
 	#permissionMode: DevinAcpPermissionMode;
@@ -567,10 +564,7 @@ class DevinAcpBridge implements ProviderSessionState {
 				}
 			},
 		});
-		this.#connection = new ClientSideConnection(
-			(_agent: Agent) => this.#client(),
-			acpChildStream(output, this.#proc.stdout),
-		);
+		this.#connection = connectAcpChild(acpChildStream(output, this.#proc.stdout), this.#client());
 		void this.#drainStderr();
 		void this.#watchExit();
 	}
@@ -596,7 +590,7 @@ class DevinAcpBridge implements ProviderSessionState {
 		return this.#promptCapabilities?.image === true;
 	}
 
-	#client(): Client {
+	#client(): AcpClientHandlers {
 		return {
 			requestPermission: params => this.#handlePermission(params),
 			sessionUpdate: notification => {

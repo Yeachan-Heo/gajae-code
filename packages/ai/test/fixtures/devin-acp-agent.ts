@@ -14,15 +14,18 @@
 import * as fs from "node:fs";
 import * as stream from "node:stream";
 import {
-	type Agent,
-	AgentSideConnection,
+	type AgentContext,
+	agent,
+	methods,
 	type NewSessionRequest,
 	type NewSessionResponse,
 	ndJsonStream,
 	type PromptRequest,
 	type PromptResponse,
 	RequestError,
+	type RequestPermissionRequest,
 	type SessionConfigOption,
+	type SessionNotification,
 	type SetSessionConfigOptionRequest,
 } from "@agentclientprotocol/sdk";
 
@@ -56,14 +59,9 @@ function baseModelOptions(): SessionConfigOption[] {
 	];
 }
 
-class FixtureAgent implements Agent {
-	readonly #connection: AgentSideConnection;
+class FixtureAgent {
 	#configOptions: SessionConfigOption[] = scenario === "no-model-option" ? [] : baseModelOptions();
 	#releaseCancel: (() => void) | undefined;
-
-	constructor(connection: AgentSideConnection) {
-		this.#connection = connection;
-	}
 
 	initialize() {
 		return {
@@ -105,15 +103,11 @@ class FixtureAgent implements Agent {
 		this.#releaseCancel?.();
 	}
 
-	async #send(
-		sessionId: string,
-		update: Parameters<AgentSideConnection["sessionUpdate"]>[0]["update"],
-	): Promise<void> {
-		await this.#connection.sessionUpdate({ sessionId, update });
-	}
-
-	async prompt(params: PromptRequest): Promise<PromptResponse> {
+	async prompt(params: PromptRequest, client: AgentContext): Promise<PromptResponse> {
 		const sessionId = params.sessionId;
+		const send = async (update: SessionNotification["update"]): Promise<void> => {
+			await client.notify(methods.client.session.update, { sessionId, update });
+		};
 		// `slow-chunks`/`slow-session` use the receipt to prove whether a prompt was
 		// forwarded at all; the `cancel` scenario owns the receipt elsewhere.
 		if (
@@ -128,7 +122,7 @@ class FixtureAgent implements Agent {
 				// expires while a whole-turn deadline would.
 				for (let index = 0; index < 8; index++) {
 					await Bun.sleep(120);
-					await this.#send(sessionId, {
+					await send({
 						sessionUpdate: "agent_message_chunk",
 						content: { type: "text", text: `${index}` },
 					});
@@ -137,7 +131,7 @@ class FixtureAgent implements Agent {
 			}
 			case "oversized-update": {
 				// Past the ACP SDK's 32 MiB default message cap, which ends the connection.
-				await this.#send(sessionId, {
+				await send({
 					sessionUpdate: "tool_call",
 					toolCallId: "call-big",
 					title: "Read a large file",
@@ -145,7 +139,7 @@ class FixtureAgent implements Agent {
 					status: "completed",
 					rawOutput: "x".repeat(33 * 1024 * 1024),
 				});
-				await this.#send(sessionId, {
+				await send({
 					sessionUpdate: "agent_message_chunk",
 					content: { type: "text", text: "still connected" },
 				});
@@ -155,7 +149,7 @@ class FixtureAgent implements Agent {
 				return { stopReason: "end_turn" };
 			case "chunk-then-silence": {
 				// One update, then silence: the re-armed idle budget must still expire.
-				await this.#send(sessionId, {
+				await send({
 					sessionUpdate: "agent_message_chunk",
 					content: { type: "text", text: "alive" },
 				});
@@ -163,19 +157,19 @@ class FixtureAgent implements Agent {
 				return { stopReason: "cancelled" };
 			}
 			case "chat": {
-				await this.#send(sessionId, {
+				await send({
 					sessionUpdate: "agent_thought_chunk",
 					content: { type: "text", text: "planning" },
 				});
-				await this.#send(sessionId, {
+				await send({
 					sessionUpdate: "agent_message_chunk",
 					content: { type: "text", text: "hello " },
 				});
-				await this.#send(sessionId, {
+				await send({
 					sessionUpdate: "agent_message_chunk",
 					content: { type: "text", text: "world" },
 				});
-				await this.#send(sessionId, {
+				await send({
 					sessionUpdate: "tool_call",
 					toolCallId: "call-1",
 					title: "Run the test suite",
@@ -183,13 +177,13 @@ class FixtureAgent implements Agent {
 					status: "pending",
 					rawInput: { command: "bun test" },
 				});
-				await this.#send(sessionId, {
+				await send({
 					sessionUpdate: "tool_call_update",
 					toolCallId: "call-1",
 					status: "completed",
 					content: [{ type: "content", content: { type: "text", text: "ok" } }],
 				});
-				await this.#send(sessionId, {
+				await send({
 					sessionUpdate: "agent_message_chunk",
 					content: { type: "text", text: " done" },
 				});
@@ -208,19 +202,20 @@ class FixtureAgent implements Agent {
 						: scenario === "permission-allow-always-only"
 							? [allowAlways, rejectAlways]
 							: [allowOnce, allowAlways, rejectOnce];
-				const response = await this.#connection.requestPermission({
+				const request: RequestPermissionRequest = {
 					sessionId,
 					toolCall: { toolCallId: "call-perm", title: "Delete build output", kind: "delete" },
 					options,
-				});
-				await this.#send(sessionId, {
+				};
+				const response = await client.request(methods.client.session.requestPermission, request);
+				await send({
 					sessionUpdate: "agent_message_chunk",
 					content: { type: "text", text: `decision:${JSON.stringify(response.outcome)}` },
 				});
 				return { stopReason: "end_turn" };
 			}
 			case "cancel": {
-				await this.#send(sessionId, {
+				await send({
 					sessionUpdate: "agent_message_chunk",
 					content: { type: "text", text: "waiting-for-cancel" },
 				});
@@ -230,14 +225,14 @@ class FixtureAgent implements Agent {
 				return { stopReason: "cancelled" };
 			}
 			case "session": {
-				await this.#send(sessionId, {
+				await send({
 					sessionUpdate: "agent_message_chunk",
 					content: { type: "text", text: `session:${sessionId}` },
 				});
 				return { stopReason: "end_turn" };
 			}
 			case "toolcall-then-wait": {
-				await this.#send(sessionId, {
+				await send({
 					sessionUpdate: "tool_call",
 					toolCallId: "call-abort",
 					title: "Run the test suite",
@@ -258,7 +253,7 @@ class FixtureAgent implements Agent {
 			case "model": {
 				const modelOption = this.#configOptions.find(option => option.category === "model");
 				const current = modelOption?.type === "select" ? modelOption.currentValue : "none";
-				await this.#send(sessionId, {
+				await send({
 					sessionUpdate: "agent_message_chunk",
 					content: { type: "text", text: `model:${current}` },
 				});
@@ -267,14 +262,14 @@ class FixtureAgent implements Agent {
 			case "images": {
 				const imageCount = params.prompt.filter(block => block.type === "image").length;
 				const textCount = params.prompt.filter(block => block.type === "text").length;
-				await this.#send(sessionId, {
+				await send({
 					sessionUpdate: "agent_message_chunk",
 					content: { type: "text", text: `images:${imageCount}:texts:${textCount}` },
 				});
 				return { stopReason: "end_turn" };
 			}
 			case "crash": {
-				await this.#send(sessionId, {
+				await send({
 					sessionUpdate: "agent_message_chunk",
 					content: { type: "text", text: "about to crash" },
 				});
@@ -293,8 +288,13 @@ class FixtureAgent implements Agent {
 	}
 }
 
-const connection = new AgentSideConnection(
-	conn => new FixtureAgent(conn),
-	ndJsonStream(stream.Writable.toWeb(process.stdout), stream.Readable.toWeb(process.stdin)),
-);
+const fixture = new FixtureAgent();
+const connection = agent()
+	.onRequest(methods.agent.initialize, () => fixture.initialize())
+	.onRequest(methods.agent.session.new, ({ params }) => fixture.newSession(params))
+	.onRequest(methods.agent.authenticate, () => fixture.authenticate())
+	.onRequest(methods.agent.session.prompt, ({ params, client }) => fixture.prompt(params, client))
+	.onNotification(methods.agent.session.cancel, () => fixture.cancel())
+	.onRequest(methods.agent.session.setConfigOption, ({ params }) => fixture.setSessionConfigOption(params))
+	.connect(ndJsonStream(stream.Writable.toWeb(process.stdout), stream.Readable.toWeb(process.stdin)));
 await connection.closed;
