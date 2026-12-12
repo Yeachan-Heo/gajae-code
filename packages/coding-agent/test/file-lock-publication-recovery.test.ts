@@ -27,6 +27,11 @@ import {
 } from "@gajae-code/natives";
 import { registerOwnedDeletionRoot } from "../../../scripts/safe-cleanup";
 import { sessionIndexStartupLockOptions } from "../src/sdk/broker/session-index";
+import {
+	BrokerStartupError,
+	readBrokerStartupFailureMarker,
+	writeBrokerStartupFailureMarker,
+} from "../src/sdk/broker/startup-failure";
 
 const tempDirs: { directory: string; forgetGrant: () => void }[] = [];
 const quickAcquire = { retries: 3, retryDelayMs: 1 };
@@ -599,6 +604,99 @@ test("bounds persistent access-denied retries independently of the session-index
 	expect(contentionNotifications).toBe(0);
 	await expect(fs.lstat(lock)).rejects.toMatchObject({ code: "ENOENT" });
 	expect(await fs.readdir(root)).toEqual([]);
+});
+
+for (const viaSymlink of [false, true]) {
+	test(`grants cloud-synced locks the extra access-denied attempts${viaSymlink ? " through a symlinked path" : ""}`, async () => {
+		const { root } = await makeFixture();
+		const synced = path.join(root, "synced");
+		await fs.mkdir(synced);
+		let lockDir = synced;
+		if (viaSymlink) {
+			// The lexical path is outside the synced root; only its canonical destination is inside.
+			lockDir = path.join(root, "link");
+			await fs.symlink(synced, lockDir, "dir");
+		}
+		const previousOneDrive = process.env.OneDrive;
+		process.env.OneDrive = synced;
+		let attempts = 0;
+		FileLockTestHooks.nativePublicationBindings = () => ({
+			renameNoReplacePathAsync: async () => {
+				attempts++;
+				return accessDeniedPublication();
+			},
+			renameDirectoryNoReplacePathAsync,
+		});
+		try {
+			const failure = await acquireFileLock(path.join(lockDir, "state.json"), { retries: 2, retryDelayMs: 1 }).then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			expect(failure).toBeInstanceOf(FileLockAcquireError);
+			if (!(failure instanceof FileLockAcquireError)) throw new Error("expected file lock acquisition failure");
+			expect(failure.publicationFailureCode).toBe("access_denied");
+			// Default budget (2) plus the cloud-sync extension (3).
+			expect(failure.attempts).toBe(5);
+			expect(attempts).toBe(expectedBoundedPublicationCalls * 5);
+		} finally {
+			if (previousOneDrive === undefined) delete process.env.OneDrive;
+			else process.env.OneDrive = previousOneDrive;
+		}
+	});
+}
+
+test("a one-retry cloud caller can acquire on the fifth access-denied attempt", async () => {
+	const { root, file, lock } = await makeFixture();
+	const previousOneDrive = process.env.OneDrive;
+	process.env.OneDrive = root;
+	let attempts = 0;
+	FileLockTestHooks.nativePublicationBindings = () => ({
+		renameNoReplacePathAsync: async (source, destination) => {
+			attempts++;
+			if (attempts <= expectedBoundedPublicationCalls * 4) return accessDeniedPublication();
+			await fs.rename(source, destination);
+			return successfulPublication(primaryPrimitive ?? "windows_rename_noreplace");
+		},
+		renameDirectoryNoReplacePathAsync,
+	});
+	try {
+		await expect(withFileLock(file, async () => "entered", { retries: 1, retryDelayMs: 1 })).resolves.toBe("entered");
+		expect(attempts).toBe(expectedBoundedPublicationCalls * 4 + 1);
+		await expect(fs.lstat(lock)).rejects.toMatchObject({ code: "ENOENT" });
+	} finally {
+		if (previousOneDrive === undefined) delete process.env.OneDrive;
+		else process.env.OneDrive = previousOneDrive;
+	}
+});
+
+test("long-path access-denied startup markers preserve actionable cloud-sync guidance", async () => {
+	const { root } = await makeFixture();
+	const file = path.join(root, ...Array.from({ length: 8 }, () => "nested-directory-".repeat(5)), "state.json");
+	const lockError = new FileLockAcquireError(
+		file,
+		`${file}.lock`,
+		5,
+		"unknown holder",
+		"acquire_timeout",
+		undefined,
+		undefined,
+		"access_denied",
+	);
+	expect(lockError.message.length).toBeGreaterThan(512);
+	expect(
+		await writeBrokerStartupFailureMarker(root, {
+			reason: lockError.message,
+			exitCode: 1,
+			signal: null,
+			pid: process.pid,
+		}),
+	).toBe(true);
+	const marker = await readBrokerStartupFailureMarker(root);
+	if (!marker) throw new Error("expected startup failure marker");
+	expect(marker.reason.length).toBeLessThanOrEqual(512);
+	const callerError = new BrokerStartupError(marker);
+	expect(callerError.message).toContain("cloud-synced folder");
+	expect(callerError.message).toContain("move it out of the synced folder or exclude it from sync");
 });
 
 test("recovers when access-denied publication clears within the outer acquisition budget", async () => {
