@@ -214,7 +214,7 @@ const TOKEN = /^[A-Za-z0-9_-]{1,128}$/;
 const AZURE_RESOURCE = /^[a-z0-9][a-z0-9-]{0,62}$/i;
 const AZURE_URL = /^https:\/\/([a-z0-9][a-z0-9-]{0,62})\.openai\.azure\.com\/openai\/v1\/?$/i;
 const CLOUDFLARE_URL =
-	/^https:\/\/gateway\.ai\.cloudflare\.com\/v1\/([A-Za-z0-9_-]{1,128})\/([A-Za-z0-9_-]{1,128})\/anthropic\/?$/;
+	/^https:\/\/gateway\.ai\.cloudflare\.com\/v1\/([A-Za-z0-9_-]{1,128})\/([A-Za-z0-9_-]{1,128})\/anthropic\/?$/i;
 
 function azureUrl(resource: string | undefined): string | undefined {
 	return resource && AZURE_RESOURCE.test(resource) ? `https://${resource}.openai.azure.com/openai/v1` : undefined;
