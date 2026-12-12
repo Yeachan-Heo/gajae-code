@@ -57,12 +57,12 @@ it("renders rebuilt IRC observations as one header and one multiline body withou
 
 	const rebuiltComponents = helpers.addRebuiltIrcObservationToChat(incoming);
 	expect(rebuiltComponents).toHaveLength(2);
-	expect(Bun.stripANSI(chatContainer.render(100).join("\n"))).not.toContain("opens sidebar");
+	expect(Bun.stripANSI(chatContainer.render(100).join("\n"))).not.toContain("opens Agent Hub: IRC");
 
 	chatContainer.clear();
 	const liveComponents = helpers.addLiveIrcObservationToChat(incoming, eligibleArrival);
 	expect(liveComponents).toHaveLength(2);
-	expect(Bun.stripANSI(chatContainer.render(100).join("\n"))).toContain("Ctrl+I opens sidebar");
+	expect(Bun.stripANSI(chatContainer.render(100).join("\n"))).toContain("Ctrl+I opens Agent Hub: IRC");
 	expect(rebuilt).toHaveBeenCalledTimes(1);
 	expect(live).toHaveBeenCalledTimes(1);
 });
@@ -80,24 +80,24 @@ it("does not consume the hint for visible or unavailable live arrivals", () => {
 	chatContainer.clear();
 
 	helpers.addLiveIrcObservationToChat({ ...incoming, observationId: "eligible" }, eligibleArrival);
-	expect(Bun.stripANSI(chatContainer.render(100).join("\n"))).toContain("Ctrl+I opens sidebar");
+	expect(Bun.stripANSI(chatContainer.render(100).join("\n"))).toContain("Ctrl+I opens Agent Hub: IRC");
 });
 
 it("suppresses the sidebar hint for an unbound toggle without consuming a later eligible hint", () => {
 	const { helpers, chatContainer } = makeContext();
 	helpers.addLiveIrcObservationToChat(incoming, { ...eligibleArrival, resolvedToggleKey: null });
-	expect(Bun.stripANSI(chatContainer.render(100).join("\n"))).not.toContain("opens sidebar");
+	expect(Bun.stripANSI(chatContainer.render(100).join("\n"))).not.toContain("opens Agent Hub: IRC");
 
 	chatContainer.clear();
 	helpers.addLiveIrcObservationToChat(
 		{ ...incoming, observationId: "empty" },
 		{ ...eligibleArrival, resolvedToggleKey: "" },
 	);
-	expect(Bun.stripANSI(chatContainer.render(100).join("\n"))).not.toContain("opens sidebar");
+	expect(Bun.stripANSI(chatContainer.render(100).join("\n"))).not.toContain("opens Agent Hub: IRC");
 
 	chatContainer.clear();
 	helpers.addLiveIrcObservationToChat({ ...incoming, observationId: "bound" }, eligibleArrival);
-	expect(Bun.stripANSI(chatContainer.render(100).join("\n"))).toContain("Ctrl+I opens sidebar");
+	expect(Bun.stripANSI(chatContainer.render(100).join("\n"))).toContain("Ctrl+I opens Agent Hub: IRC");
 });
 
 it("uses the rebuild-only API for ledger projection", () => {

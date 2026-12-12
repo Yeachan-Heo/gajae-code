@@ -17,7 +17,7 @@ import {
 	readArgsTargetInternalUrl,
 } from "../../modes/components/read-tool-group";
 import { SkillMessageComponent } from "../../modes/components/skill-message";
-import { ToolExecutionComponent } from "../../modes/components/tool-execution";
+import { hubReceiptOptions, ToolExecutionComponent } from "../../modes/components/tool-execution";
 import { UserMessageComponent } from "../../modes/components/user-message";
 import { theme } from "../../modes/theme/theme";
 import {
@@ -493,7 +493,7 @@ export class UiHelpers {
 		if (showSidebarHint) this.#ircSidebarHintShown = true;
 		return this.#addIrcObservationToChat(
 			message,
-			showSidebarHint ? ` · ${arrival.resolvedToggleKey} opens sidebar` : undefined,
+			showSidebarHint ? ` · ${arrival.resolvedToggleKey} opens Agent Hub: IRC` : undefined,
 		);
 	}
 
@@ -868,6 +868,7 @@ export class UiHelpers {
 						renderArgs,
 						{
 							showImages: settings.get("terminal.showImages"),
+							...hubReceiptOptions(content.name, this.ctx),
 							editFuzzyThreshold: settings.get("edit.fuzzyThreshold"),
 							editAllowFuzzy: settings.get("edit.fuzzyMatch"),
 						},

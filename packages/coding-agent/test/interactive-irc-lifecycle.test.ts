@@ -184,7 +184,7 @@ const eligibleArrival = {
 };
 
 function transcriptIncludesHint(chatContainer: Container): boolean {
-	return Bun.stripANSI(chatContainer.render(100).join("\n")).includes("opens sidebar");
+	return Bun.stripANSI(chatContainer.render(100).join("\n")).includes("opens Agent Hub: IRC");
 }
 
 describe("IRC lifecycle resets", () => {

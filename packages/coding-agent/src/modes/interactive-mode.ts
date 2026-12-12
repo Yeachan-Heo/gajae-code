@@ -94,6 +94,7 @@ import {
 	setVerifiedItermPetAvailability,
 	warnWhenPetCapabilitySettled,
 } from "./components/pet-capability";
+import type { HubTab } from "./components/session-hub";
 import type { ToolExecutionHandle } from "./components/tool-execution";
 import { StatusLineComponent } from "./components/tool-status-header";
 import { composeToolText } from "./components/tool-transcript-format";
@@ -2442,10 +2443,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#commandController.handleSessionCommand();
 	}
 
-	handleJobsCommand(): Promise<void> {
-		return this.#commandController.handleJobsCommand();
-	}
-
 	handleUsageCommand(reports?: UsageReport[] | null): Promise<void> {
 		return this.#commandController.handleUsageCommand(reports);
 	}
@@ -2545,8 +2542,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#selectorController.showDebugSelector();
 	}
 
-	showSessionObserver(): void {
-		this.#selectorController.showSessionObserver(this.#observerRegistry, this.#jobsObserver);
+	showSessionObserver(tab?: HubTab, id?: string): void {
+		this.#selectorController.showSessionObserver(this.#observerRegistry, this.#jobsObserver, tab, id);
 	}
 
 	showSessionsDashboard(): void {
@@ -2658,19 +2655,11 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	showJobsOverlay(): void {
-		if (!this.#jobsObserver) {
-			this.showStatus("Background jobs are unavailable in this session");
-			return;
-		}
-		this.#selectorController.showSessionObserver(this.#observerRegistry, this.#jobsObserver, "Jobs");
+		this.showSessionObserver("Jobs");
 	}
 
 	showTasksPane(): void {
-		if (!this.#tasksAggregator) {
-			this.showStatus("Tasks are unavailable in this session");
-			return;
-		}
-		this.#selectorController.showTasksPane(this.#tasksAggregator);
+		this.showSessionObserver("Jobs");
 	}
 
 	resetObserverRegistry(): void {
@@ -2921,7 +2910,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	#resolveEffectiveIrcSidebarToggleKey(): string | null {
-		for (const key of this.keybindings.getKeys("app.irc.sidebar.toggle")) {
+		for (const key of this.keybindings.getKeys("app.hub.irc.open")) {
 			if (this.editor.hasActionKey(key)) continue;
 			const shadowed = IRC_SIDEBAR_TOGGLE_SHADOWING_ACTIONS.some(action =>
 				this.keybindings.getKeys(action).includes(key),

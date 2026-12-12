@@ -75,6 +75,17 @@ export class JobsOverlayComponent extends Container {
 	get confirming(): boolean {
 		return this.#view === "confirm";
 	}
+	get inDetail(): boolean {
+		return this.#view === "detail";
+	}
+	focusJob(id: string): boolean {
+		const items = buildJobsListItems(this.#controller.getSnapshot()).filter(
+			item => parseJobRef(item.value)?.id === id,
+		);
+		if (items.length !== 1) return false;
+		this.getFocus().onSelect?.(items[0]);
+		return true;
+	}
 
 	back(): void {
 		if (this.#view === "detail") this.#renderList();

@@ -270,22 +270,22 @@ describe("G001 IRC chat-room adversarial QA", () => {
 		};
 		helpers.addLiveIrcObservationToChat(parsed("hint-first", "one"), eligible);
 		helpers.addLiveIrcObservationToChat(parsed("hint-second", "two"), eligible);
-		expect(transcript(chat).match(/opens sidebar/g) ?? []).toHaveLength(1);
+		expect(transcript(chat).match(/opens Agent Hub: IRC/g) ?? []).toHaveLength(1);
 		const carriedHintMessage = parsed("hint-carried", "carried");
 		chat.clear();
 		helpers.addRebuiltIrcObservationToChat(carriedHintMessage);
-		expect(transcript(chat)).not.toContain("opens sidebar");
+		expect(transcript(chat)).not.toContain("opens Agent Hub: IRC");
 		helpers.resetIrcSidebarHint();
 		chat.clear();
 		helpers.addLiveIrcObservationToChat(parsed("hint-reset", "reset"), eligible);
-		expect(transcript(chat)).toContain("Ctrl+I opens sidebar");
+		expect(transcript(chat)).toContain("Ctrl+I opens Agent Hub: IRC");
 		helpers.resetIrcSidebarHint();
 		chat.clear();
 		helpers.addLiveIrcObservationToChat(parsed("hint-unbound", "unbound"), { ...eligible, resolvedToggleKey: null });
-		expect(transcript(chat)).not.toContain("opens sidebar");
+		expect(transcript(chat)).not.toContain("opens Agent Hub: IRC");
 		chat.clear();
 		helpers.addLiveIrcObservationToChat(parsed("hint-bound-after-unbound", "bound"), eligible);
-		expect(transcript(chat)).toContain("Ctrl+I opens sidebar");
+		expect(transcript(chat)).toContain("Ctrl+I opens Agent Hub: IRC");
 		pass(
 			"hint-one-shot",
 			"Rapid arrivals, reset, rebuild replay, and unbound then bound snapshots",

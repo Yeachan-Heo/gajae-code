@@ -376,9 +376,7 @@ describe("InteractiveMode.setEditorComponent", () => {
 		mode.settings.set("irc.enabled", true);
 		mode.settings.set("irc.sidebar.enabled", true);
 		mode.applyIrcSidebarAvailability(true);
-		vi.spyOn(mode.keybindings, "getKeys").mockImplementation(action =>
-			action === "app.irc.sidebar.toggle" ? [] : [],
-		);
+		vi.spyOn(mode.keybindings, "getKeys").mockImplementation(action => (action === "app.hub.irc.open" ? [] : []));
 
 		const arrival = mode.captureIrcArrivalSnapshot();
 		expect(arrival.resolvedToggleKey).toBeNull();
@@ -395,7 +393,7 @@ describe("InteractiveMode.setEditorComponent", () => {
 			arrival,
 		);
 		const rendered = components.flatMap(component => component.render(120)).map(line => Bun.stripANSI(line));
-		expect(rendered.join("\n")).not.toContain("opens sidebar");
+		expect(rendered.join("\n")).not.toContain("opens Agent Hub: IRC");
 	});
 
 	it("suppresses a toggle hint when a built-in editor action owns the configured key", () => {
@@ -403,7 +401,7 @@ describe("InteractiveMode.setEditorComponent", () => {
 		mode.settings.set("irc.sidebar.enabled", true);
 		mode.applyIrcSidebarAvailability(true);
 		vi.spyOn(mode.keybindings, "getKeys").mockImplementation(action =>
-			action === "app.irc.sidebar.toggle" ? ["ctrl+c", "alt+i"] : [],
+			action === "app.hub.irc.open" ? ["ctrl+c", "alt+i"] : [],
 		);
 		vi.spyOn(mode.editor, "hasActionKey").mockImplementation(key => key === "ctrl+c");
 
@@ -702,7 +700,7 @@ describe("InteractiveMode.setEditorComponent", () => {
 			arrival,
 		);
 		const rendered = components.flatMap(component => component.render(120)).map(line => Bun.stripANSI(line));
-		expect(rendered.join("\n")).not.toContain("opens sidebar");
+		expect(rendered.join("\n")).not.toContain("opens Agent Hub: IRC");
 	});
 
 	it("marks only durable transcript messages as viewport-anchor eligible", async () => {

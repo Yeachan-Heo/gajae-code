@@ -3406,7 +3406,7 @@ export class SelectorController {
 		});
 	}
 
-	showSessionObserver(registry: SessionObserverRegistry, jobs?: JobsObserver, initial?: HubTab): void {
+	showSessionObserver(registry: SessionObserverRegistry, jobs?: JobsObserver, initial?: HubTab, id?: string): void {
 		const parent = this.ctx.session;
 		const service = sessionSubsessions(parent);
 		const hosted = () =>
@@ -3457,6 +3457,7 @@ export class SelectorController {
 				requestRender: () => this.ctx.ui.requestRender(),
 			},
 			initial,
+			id,
 		);
 		overlayHandle = this.ctx.ui.showOverlay(hub, {
 			anchor: "bottom-center",

@@ -1,5 +1,6 @@
 import { beforeAll, expect, test } from "bun:test";
 import { visibleWidth } from "@gajae-code/tui";
+import { BUILTIN_SLASH_COMMANDS } from "../src/extensibility/slash-commands";
 import { SessionHub } from "../src/modes/components/session-hub";
 import { SessionObserverOverlayComponent } from "../src/modes/components/session-observer-overlay";
 import { SelectorController } from "../src/modes/controllers/selector-controller";
@@ -8,11 +9,79 @@ import { EMPTY_JOBS_SNAPSHOT } from "../src/modes/jobs-observer";
 import { SessionObserverRegistry } from "../src/modes/session-observer-registry";
 import { initTheme } from "../src/modes/theme/theme";
 import type { InteractiveModeContext } from "../src/modes/types";
+import { type BuiltinSlashCommandRuntime, executeBuiltinSlashCommand } from "../src/slash-commands/builtin-registry";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../src/task/types";
 import { EventBus } from "../src/utils/event-bus";
 
 beforeAll(() => initTheme());
-function fixture() {
+test("hub autocomplete, tab and exact target dispatch share the TUI entry without clearing another draft", async () => {
+	const command = BUILTIN_SLASH_COMMANDS.find(item => item.name === "hub");
+	expect(command?.getArgumentCompletions?.("")?.map(item => item.value)).toEqual(["sessions ", "jobs ", "irc "]);
+	const calls: unknown[][] = [];
+	const runtime = {
+		composer: { ownsComposer: false },
+		ctx: {
+			editor: {
+				setText() {
+					throw Error("draft cleared");
+				},
+			},
+			showSessionObserver(...args: unknown[]) {
+				calls.push(args);
+			},
+			showJobsOverlay() {
+				calls.push(["Jobs"]);
+			},
+			showError() {
+				calls.push(["error"]);
+			},
+		},
+	} as unknown as BuiltinSlashCommandRuntime;
+	for (const text of [
+		"/hub",
+		"/hub sessions review",
+		"/hub jobs watch",
+		"/hub irc",
+		"/hub bad",
+		"/hub sessions a b",
+		"/jobs",
+		"/monitors",
+	])
+		expect(await executeBuiltinSlashCommand(text, runtime)).toBe(true);
+	expect(calls).toEqual([
+		["Sessions", undefined],
+		["Sessions", "review"],
+		["Jobs", "watch"],
+		["IRC", undefined],
+		["error"],
+		["error"],
+		["Jobs"],
+		["Jobs"],
+	]);
+});
+test("inline help follows active context and never takes input from the child", () => {
+	const { bus, keys, view } = fixture();
+	bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, { id: "review", agent: "executor", status: "started", index: 0 });
+	expect(view()).toContain("?:help");
+	keys("?");
+	expect(view()).toContain("j/k:select");
+	keys("?", "j", "\r", "i", "?");
+	expect(view()).not.toContain("Tab/Shift");
+	expect(view()).toContain("Enter:send");
+	keys(esc, esc, "\t", "\r", "j", "j", "j", "j", "\r");
+	expect(view()).not.toContain("Tab/Shift");
+	expect(view()).toContain("y:confirm");
+});
+test("job links resolve exact details and unavailable targets do not open another row", () => {
+	expect(fixture("Jobs", "watch").view()).toContain("compiling");
+	expect(fixture("Jobs", "lost").view()).toContain("delivery failed");
+	for (const tab of ["Jobs", "Sessions"] as const) {
+		const { view } = fixture(tab, "missing");
+		expect(view()).toContain("Target unavailable");
+		expect(view()).not.toContain("compiling");
+	}
+});
+function fixture(initial?: "Jobs" | "Sessions", id?: string) {
 	const registry = new SessionObserverRegistry();
 	registry.setMainSession();
 	const bus = new EventBus();
@@ -62,6 +131,8 @@ function fixture() {
 		},
 		["ctrl+x"],
 		{ close, requestRender() {} },
+		initial,
+		id,
 	);
 	const keys = (...keys: string[]) => {
 		for (const key of keys) hub.handleInput(key);

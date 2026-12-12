@@ -21,6 +21,11 @@ binding backs out one level at a time. Only entering Jobs acknowledges failures;
 the list keeps delivery errors. IRC scrolls bounded retained observations, marks
 only visible bodies read and distinguishes empty history from omitted content.
 All transitions are immediate within one overlay, without replacing the editor.
+Agent Hub receipts use the current observer binding and `/hub sessions` in
+the original tool card. Slash and palette entries use the same overlay.
+`?` toggles inline navigation help; child input and confirmation replace
+navigation hints with local actions. Missing or ambiguous links stay on the
+list with an explicit notice, never selecting another child by label.
 Within the observer, `s` opens a bounded roster including Main Session, arrows or
 j/k select, and Enter focuses. Main Session or roster Escape returns to the untouched
 main editor while background work continues. Existing bracket cycling

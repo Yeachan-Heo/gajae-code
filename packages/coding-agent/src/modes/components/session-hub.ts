@@ -16,6 +16,8 @@ export class SessionHub extends Container {
 	#ircTop?: number;
 	#ircEnd = 0;
 	#ircHeight = 1;
+	#help = false;
+	#missing = false;
 	constructor(
 		readonly sessions: SessionObserverOverlayComponent,
 		readonly ledger: IrcObservationLedger,
@@ -23,9 +25,11 @@ export class SessionHub extends Container {
 		readonly observeKeys: KeyId[],
 		readonly callbacks: JobsOverlayCallbacks,
 		initial: HubTab = "Sessions",
+		id?: string,
 	) {
 		super();
 		this.#activate(initial);
+		if (id) this.#missing = !(initial === "Sessions" ? sessions.focusChild(id) : this.#jobs?.focusJob(id));
 	}
 	#activate(tab: HubTab) {
 		this.#tab = tab;
@@ -39,6 +43,7 @@ export class SessionHub extends Container {
 		this.#jobs?.invalidate();
 	}
 	handleInput(data: string) {
+		this.#missing = false;
 		const key = this.observeKeys.some(binding => matchesKey(data, binding)) ? "\x1b" : data;
 		if (this.#tab === "Sessions" && this.sessions.composing) {
 			this.sessions.handleInput(key);
@@ -48,6 +53,11 @@ export class SessionHub extends Container {
 			this.#jobs.handleInput(key);
 			return;
 		}
+		if (key === "?") {
+			this.#help = !this.#help;
+			return;
+		}
+		this.#help = false;
 		const direction =
 			matchesKey(key, "tab") || matchesKey(key, "right")
 				? 1
@@ -75,7 +85,7 @@ export class SessionHub extends Container {
 	}
 	#history(width: number) {
 		const { lines } = getIrcSidebarSemanticProjection(this.ledger, width);
-		if (!lines.length) return ["No IRC observations"];
+		if (!lines.length) return ["No IRC observations  Esc:main"];
 		this.#ircHeight = Math.max(1, (process.stdout.rows || 40) - 2);
 		this.#ircEnd = Math.max(0, lines.length - this.#ircHeight);
 		const top = Math.min(this.#ircTop ?? this.#ircEnd, this.#ircEnd);
@@ -110,9 +120,32 @@ export class SessionHub extends Container {
 				return this.#tab === name ? theme.fg("accent", `[${label}]`) : label;
 			})
 			.join("  ");
+		const local = this.#tab === "Sessions" ? this.sessions.composing : this.#tab === "Jobs" && this.#jobs?.confirming;
+		const hints = local ? "" : "  ?:help  Tab/Shift+Tab:switch";
+		const help =
+			this.#tab === "Sessions"
+				? this.sessions.onRoster
+					? "j/k:select  Enter:focus  Esc:main"
+					: "[/]:cycle  s:roster  G:follow  Esc:roster"
+				: this.#tab === "Jobs"
+					? "j/k:select  Enter:choose  Esc:back"
+					: "j/k:scroll  g:first  G:follow  Esc:main";
+		const footer =
+			this.#tab !== "Jobs"
+				? ""
+				: !this.#jobs
+					? "Esc:main"
+					: this.#jobs.confirming
+						? "y:confirm  n/Esc:cancel"
+						: this.#jobs.inDetail
+							? "j/k:select  Enter:choose  Esc:list"
+							: "j/k:select  Enter:detail  Esc:main";
 		return [
-			truncateToWidth(`${header}  Tab/Shift+Tab:switch`, width),
+			truncateToWidth(`${header}${hints}`, width),
+			...(this.#missing ? [truncateToWidth("Target unavailable or ambiguous; select a row.", width)] : []),
+			...(this.#help ? [truncateToWidth(`Left/Right:tabs  ${help}`, width)] : []),
 			...body.map(row => truncateToWidth(row, width)),
+			...(footer ? [truncateToWidth(footer, width)] : []),
 		];
 	}
 }

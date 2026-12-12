@@ -236,6 +236,15 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	focusSession(id: string): void {
 		this.#focus(id === "main" ? "main" : `Task:${id}`);
 	}
+	focusChild(id: string): boolean {
+		const matches = this.#rows().filter(row => row.key === `Task:${id}` || row.key === `GJC:${id}`);
+		if (matches.length !== 1) return false;
+		this.#focus(matches[0].key);
+		return true;
+	}
+	get onRoster(): boolean {
+		return this.#rosterKey !== undefined;
+	}
 	#focus(key: string): void {
 		if (this.#composing || !this.#rows().some(row => row.key === key)) return;
 		if (key === "main") {
@@ -311,7 +320,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			const selected = sessions.findIndex(row => row.key === this.#rosterKey);
 			const start = Math.max(0, selected - 7);
 			return [
-				line(`Sessions [${sessions.filter(row => row.key !== "main").length}] — Enter:focus  Esc:main`),
+				line(`Sessions [${sessions.filter(row => row.key !== "main").length}] — j/k:select  Enter:focus  Esc:main`),
 				...sessions
 					.slice(start, start + 15)
 					.map((row, index) => line(`${index + start === selected ? ">" : " "} ${row.text}`)),

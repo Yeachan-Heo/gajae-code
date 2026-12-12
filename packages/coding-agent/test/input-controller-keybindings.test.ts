@@ -66,7 +66,7 @@ type FakeEditor = {
 async function createContext(options?: {
 	busyPromptMode?: "steer" | "queue";
 	followUpKeys?: string[];
-	ircSidebarToggleKeys?: string[];
+	ircHubOpenKeys?: string[];
 	oauthCopyKeys?: string[];
 }) {
 	let editorText = "";
@@ -76,7 +76,7 @@ async function createContext(options?: {
 		"app.message.queue": ["alt+enter"],
 		"app.message.followUp": options?.followUpKeys ?? [],
 		"app.message.dequeue": ["alt+up", "alt+down"],
-		"app.irc.sidebar.toggle": options?.ircSidebarToggleKeys ?? ["alt+i"],
+		"app.hub.irc.open": options?.ircHubOpenKeys ?? ["alt+i"],
 		"tui.select.confirm": ["enter"],
 		"tui.select.cancel": ["escape"],
 		"tui.editor.deleteCharBackward": ["backspace"],
@@ -98,7 +98,7 @@ async function createContext(options?: {
 	const copyOAuthUrl = vi.fn(async () => {});
 	const onInputCallback = vi.fn();
 	const showHookSelector = vi.fn(async () => "Attach images" as string | undefined);
-	const toggleIrcSidebar = vi.fn();
+	const showSessionObserver = vi.fn(async () => {});
 	const startPendingSubmission = vi.fn(
 		(
 			input: {
@@ -325,7 +325,7 @@ async function createContext(options?: {
 		showUserMessageSelector: vi.fn(),
 		showSessionSelector: vi.fn(),
 		handleSTTToggle: vi.fn(),
-		toggleIrcSidebar,
+		showSessionObserver,
 		showDebugSelector: vi.fn(),
 		showHistorySearch: vi.fn(),
 		toggleThinkingBlockVisibility: vi.fn(),
@@ -366,7 +366,7 @@ async function createContext(options?: {
 			getQueuedMessageEntries,
 			removeQueuedMessageForEditing,
 			moveQueuedMessageForEditing,
-			toggleIrcSidebar,
+			showSessionObserver,
 		},
 		queues: {
 			compactionQueuedMessages,
@@ -522,7 +522,7 @@ describe("InputController keybinding setup", () => {
 		}
 	});
 
-	it("registers the default IRC sidebar shortcut and consumes its dispatch", async () => {
+	it("registers the default IRC hub shortcut and consumes its dispatch", async () => {
 		const { InputController, ctx, editor, spies } = await createContext();
 		const controller = new InputController(ctx);
 
@@ -535,11 +535,12 @@ describe("InputController keybinding setup", () => {
 		const handler = registration?.[1] as () => boolean;
 
 		expect(handler()).toBe(true);
-		expect(spies.toggleIrcSidebar).toHaveBeenCalledTimes(1);
+		expect(spies.showSessionObserver).toHaveBeenCalledTimes(1);
+		expect(spies.showSessionObserver).toHaveBeenCalledWith("IRC");
 	});
 
-	it("dispatches only a remapped IRC sidebar shortcut", async () => {
-		const { InputController, ctx, editor, spies } = await createContext({ ircSidebarToggleKeys: ["ctrl+alt+i"] });
+	it("dispatches only a remapped IRC hub shortcut", async () => {
+		const { InputController, ctx, editor, spies } = await createContext({ ircHubOpenKeys: ["ctrl+alt+i"] });
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
@@ -550,14 +551,40 @@ describe("InputController keybinding setup", () => {
 		expect(registration).toBeDefined();
 		expect(editor.setCustomKeyHandler).not.toHaveBeenCalledWith("alt+i", expect.any(Function));
 		expect((registration?.[1] as () => boolean)()).toBe(true);
-		expect(spies.toggleIrcSidebar).toHaveBeenCalledTimes(1);
+		expect(spies.showSessionObserver).toHaveBeenCalledTimes(1);
+		expect(spies.showSessionObserver).toHaveBeenCalledWith("IRC");
 	});
 
-	it("does not register a sidebar handler when the shortcut is explicitly unbound", async () => {
-		const { InputController, ctx, editor } = await createContext({ ircSidebarToggleKeys: [] });
+	it("does not register an IRC hub handler when the shortcut is explicitly unbound", async () => {
+		const { InputController, ctx, editor } = await createContext({ ircHubOpenKeys: [] });
 		new InputController(ctx).setupKeyHandlers();
 
 		expect(editor.setCustomKeyHandler).not.toHaveBeenCalledWith("alt+i", expect.any(Function));
+	});
+
+	it("opens the Sessions and IRC hub tabs from the palette even when the IRC shortcut is unbound", async () => {
+		const { InputController, ctx, spies } = await createContext({ ircHubOpenKeys: [] });
+		const showCommandPalette = vi.fn<NonNullable<InteractiveModeContext["showCommandPalette"]>>();
+		ctx.showCommandPalette = showCommandPalette;
+		const controller = new InputController(ctx);
+
+		controller.setupKeyHandlers();
+		controller.openCommandPalette();
+
+		const actions = showCommandPalette.mock.calls[0]?.[1];
+		const sessions = actions?.find(action => action.id === "app.session.observe");
+		const irc = actions?.find(action => action.id === "app.hub.irc.open");
+		if (!sessions || !irc) throw new Error("Expected Sessions and IRC hub palette actions");
+
+		await sessions.handler();
+		expect(spies.showSessionObserver).toHaveBeenNthCalledWith(1);
+		await irc.handler();
+		expect(spies.showSessionObserver).toHaveBeenNthCalledWith(2, "IRC");
+		expect(spies.showSessionObserver).toHaveBeenCalledTimes(2);
+		ctx.editor.setText("retain draft");
+		await showCommandPalette.mock.calls[0][2]("hub");
+		expect(spies.showSessionObserver).toHaveBeenNthCalledWith(3, "Sessions");
+		expect(ctx.editor.getText()).toBe("retain draft");
 	});
 
 	it("registers an explicit queue action separately from immediate submit", async () => {
