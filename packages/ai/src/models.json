@@ -9366,6 +9366,31 @@
         "minLevel": "minimal",
         "mode": "budget"
       }
+    },
+    "openai/gpt-6.3-astra": {
+      "api": "anthropic-messages",
+      "baseUrl": "https://gateway.ai.cloudflare.com/v1/<account>/<gateway>/anthropic",
+      "contextWindow": 1050000,
+      "cost": {
+        "cacheRead": 0.4,
+        "cacheWrite": 10,
+        "input": 8,
+        "output": 40
+      },
+      "id": "openai/gpt-6.3-astra",
+      "input": [
+        "text",
+        "image"
+      ],
+      "maxTokens": 128000,
+      "name": "GPT-6.3 Astra",
+      "provider": "cloudflare-ai-gateway",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "max",
+        "minLevel": "low",
+        "mode": "budget"
+      }
     }
   },
   "cursor": {
@@ -33602,6 +33627,31 @@
       "thinking": {
         "maxLevel": "xhigh",
         "minLevel": "minimal",
+        "mode": "effort"
+      }
+    },
+    "openai/gpt-6.3-astra": {
+      "api": "openai-completions",
+      "baseUrl": "https://api.kilo.ai/api/gateway",
+      "contextWindow": 1050000,
+      "cost": {
+        "cacheRead": 0.39999999999999997,
+        "cacheWrite": 10,
+        "input": 8,
+        "output": 40
+      },
+      "id": "openai/gpt-6.3-astra",
+      "input": [
+        "text",
+        "image"
+      ],
+      "maxTokens": 128000,
+      "name": "OpenAI: GPT-6.3 Astra (new)",
+      "provider": "kilo",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "max",
+        "minLevel": "low",
         "mode": "effort"
       }
     }
@@ -70005,6 +70055,41 @@
         "minLevel": "minimal",
         "mode": "effort"
       }
+    },
+    "gpt-6.3-astra": {
+      "api": "openai-responses",
+      "applyPatchToolType": "freeform",
+      "baseUrl": "",
+      "contextWindow": 1050000,
+      "cost": {
+        "cacheRead": 0.4,
+        "cacheWrite": 10,
+        "input": 8,
+        "output": 40
+      },
+      "id": "gpt-6.3-astra",
+      "input": [
+        "text",
+        "image"
+      ],
+      "longContextPricing": {
+        "cost": {
+          "cacheRead": 0.8,
+          "cacheWrite": 20,
+          "input": 16,
+          "output": 60
+        },
+        "threshold": 272000
+      },
+      "maxTokens": 128000,
+      "name": "GPT-6.3 Astra",
+      "provider": "openai",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "max",
+        "minLevel": "low",
+        "mode": "effort"
+      }
     }
   },
   "openai-codex": {
@@ -70780,7 +70865,6 @@
       "maxTokens": 128000,
       "name": "GPT-6.2 Astra",
       "preferWebsockets": true,
-      "priority": 1,
       "provider": "openai-codex",
       "reasoning": true,
       "thinking": {
@@ -70963,6 +71047,43 @@
       ],
       "provider": "openai-codex",
       "reasoning": false
+    },
+    "gpt-6.3-astra": {
+      "api": "openai-codex-responses",
+      "applyPatchToolType": "freeform",
+      "baseUrl": "https://chatgpt.com/backend-api",
+      "contextWindow": 1050000,
+      "cost": {
+        "cacheRead": 0.4,
+        "cacheWrite": 10,
+        "input": 8,
+        "output": 40
+      },
+      "id": "gpt-6.3-astra",
+      "input": [
+        "text",
+        "image"
+      ],
+      "longContextPricing": {
+        "cost": {
+          "cacheRead": 0.8,
+          "cacheWrite": 20,
+          "input": 16,
+          "output": 60
+        },
+        "threshold": 272000
+      },
+      "maxTokens": 128000,
+      "name": "GPT-6.3 Astra",
+      "preferWebsockets": true,
+      "priority": 1,
+      "provider": "openai-codex",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "max",
+        "minLevel": "low",
+        "mode": "effort"
+      }
     }
   },
   "opencode": {
@@ -75049,6 +75170,31 @@
         "maxLevel": "xhigh",
         "minLevel": "minimal",
         "mode": "budget"
+      }
+    },
+    "gpt-6.3-astra": {
+      "api": "openai-responses",
+      "baseUrl": "https://opencode.ai/zen/v1",
+      "contextWindow": 1050000,
+      "cost": {
+        "cacheRead": 0.4,
+        "cacheWrite": 10,
+        "input": 8,
+        "output": 40
+      },
+      "id": "gpt-6.3-astra",
+      "input": [
+        "text",
+        "image"
+      ],
+      "maxTokens": 128000,
+      "name": "GPT-6.3 Astra",
+      "provider": "opencode-zen",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "max",
+        "minLevel": "low",
+        "mode": "effort"
       }
     }
   },
@@ -88382,6 +88528,40 @@
         "minLevel": "minimal",
         "mode": "effort"
       }
+    },
+    "openai/gpt-6.3-astra": {
+      "api": "openai-completions",
+      "baseUrl": "https://openrouter.ai/api/v1",
+      "contextWindow": 1050000,
+      "cost": {
+        "cacheRead": 0.39999999999999997,
+        "cacheWrite": 10,
+        "input": 8,
+        "output": 40
+      },
+      "id": "openai/gpt-6.3-astra",
+      "input": [
+        "text",
+        "image"
+      ],
+      "longContextPricing": {
+        "cost": {
+          "cacheRead": 0.7999999999999999,
+          "cacheWrite": 20,
+          "input": 16,
+          "output": 60
+        },
+        "threshold": 272000
+      },
+      "maxTokens": 128000,
+      "name": "OpenAI: GPT-6.3 Astra",
+      "provider": "openrouter",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "max",
+        "minLevel": "low",
+        "mode": "effort"
+      }
     }
   },
   "qianfan": {
@@ -100887,6 +101067,31 @@
       "thinking": {
         "maxLevel": "xhigh",
         "minLevel": "minimal",
+        "mode": "budget"
+      }
+    },
+    "openai/gpt-6.3-astra": {
+      "api": "anthropic-messages",
+      "baseUrl": "https://ai-gateway.vercel.sh",
+      "contextWindow": 1050000,
+      "cost": {
+        "cacheRead": 0.39999999999999997,
+        "cacheWrite": 10,
+        "input": 8,
+        "output": 40
+      },
+      "id": "openai/gpt-6.3-astra",
+      "input": [
+        "text",
+        "image"
+      ],
+      "maxTokens": 128000,
+      "name": "GPT-6.3 Astra",
+      "provider": "vercel-ai-gateway",
+      "reasoning": true,
+      "thinking": {
+        "maxLevel": "max",
+        "minLevel": "low",
         "mode": "budget"
       }
     }

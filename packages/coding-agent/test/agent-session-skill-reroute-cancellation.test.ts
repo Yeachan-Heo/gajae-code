@@ -2,7 +2,7 @@ import { afterEach, expect, test, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Agent, type AgentMessage } from "@gajae-code/agent-core";
+import { Agent, type AgentMessage, type AgentTool } from "@gajae-code/agent-core";
 import { getBundledModel } from "@gajae-code/ai";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
@@ -11,12 +11,26 @@ import { modeStatePath } from "@gajae-code/coding-agent/gjc-runtime/session-layo
 import { readVisibleSkillActiveState } from "@gajae-code/coding-agent/hooks/skill-state";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
+import { FallbackChainController } from "@gajae-code/coding-agent/session/fallback-chain-controller";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import * as z from "zod/v4";
 import { createSdkRunCapability } from "../src/sdk/host/sdk-run-capability";
 
 let session: AgentSession | undefined;
 let authStorage: AuthStorage | undefined;
 let tempDir: string | undefined;
+
+function makeTool(name: string): AgentTool {
+	return {
+		name,
+		label: name,
+		description: `${name} test tool`,
+		parameters: z.object({}),
+		async execute() {
+			return { content: [{ type: "text", text: `${name} called` }] };
+		},
+	};
+}
 
 function createLifecycleIndependentSessionManager(): SessionManager {
 	const lifecycleRequestId = process.env.GJC_LIFECYCLE_REQUEST_ID;
@@ -113,18 +127,242 @@ test.serial("forwards preflight cancellation when a prompt reroutes to a skill",
 	controller.abort();
 
 	await expect(prompt).rejects.toMatchObject({ code: "busy" });
-	expect(invokeSkill).toHaveBeenCalledWith("fixture-skill", "review", {
-		preflightSignal: controller.signal,
-	});
+	expect(invokeSkill).toHaveBeenCalledWith(
+		"fixture-skill",
+		"review",
+		expect.objectContaining({
+			preflightSignal: controller.signal,
+			promptAdmissionFence: expect.any(Object),
+		}),
+	);
+	expect(invokeSkill.mock.calls[0]?.[2]?.promptAdmissionFence?.signal.aborted).toBe(true);
 });
 
-test.serial("does not reroute ordinary text that merely contains a later skill token", async () => {
-	tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-skill-leading-slash-"));
+test.serial("cancels inline skill preparation after a session abort without an external signal", async () => {
+	tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-skill-internal-abort-"));
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 	authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
 	authStorage.setRuntimeApiKey("anthropic", "test-key");
 	const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"));
-	const mock = createMockModel({ responses: [{ content: ["ack"] }] });
+	const contentLoadStarted = Promise.withResolvers<void>();
+	const contentLoadRelease = Promise.withResolvers<void>();
+	const agent = new Agent({
+		getApiKey: () => "test-key",
+		initialState: { model, systemPrompt: ["Test"], tools: [] },
+	});
+	session = new AgentSession({
+		agent,
+		sessionManager: createLifecycleIndependentSessionManager(),
+		settings: Settings.isolated(),
+		modelRegistry,
+		skills: [
+			{
+				name: "fixture-skill",
+				description: "Fixture skill",
+				filePath: "/tmp/fixture-skill/SKILL.md",
+				baseDir: "/tmp/fixture-skill",
+				source: "test",
+				loadContent: async () => {
+					contentLoadStarted.resolve();
+					await contentLoadRelease.promise;
+					return "Fixture skill body";
+				},
+			},
+		],
+	});
+	const promptCustomMessage = vi.spyOn(session, "promptCustomMessage");
+	const pending = session.prompt("Review /skill:fixture-skill while loading");
+	try {
+		await contentLoadStarted.promise;
+		await session.abort();
+		await expect(pending).rejects.toMatchObject({ code: "busy" });
+		expect(promptCustomMessage).not.toHaveBeenCalled();
+	} finally {
+		contentLoadRelease.resolve();
+		await pending.catch(() => undefined);
+	}
+});
+
+for (const codeLiteral of [
+	"ordinary prose\n\n    /skill:fixture-skill",
+	"Explain this literal: ` /skill:fixture-skill \\`",
+]) {
+	test.serial(`loads inline prose skills but not Markdown code: ${JSON.stringify(codeLiteral)}`, async () => {
+		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-skill-leading-slash-"));
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
+		authStorage.setRuntimeApiKey("anthropic", "test-key");
+		const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"));
+		const mock = createMockModel({ responses: [{ content: ["ack"] }] });
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: mock.stream,
+		});
+		session = new AgentSession({
+			agent,
+			sessionManager: createLifecycleIndependentSessionManager(),
+			settings: Settings.isolated({ "compaction.enabled": false }),
+			modelRegistry,
+			skills: [
+				{
+					name: "fixture-skill",
+					description: "Fixture skill",
+					filePath: "/tmp/fixture-skill/SKILL.md",
+					baseDir: "/tmp/fixture-skill",
+					source: "test",
+					content: "Fixture skill body",
+				},
+			],
+		});
+
+		const promptCustomMessage = vi.spyOn(session, "promptCustomMessage").mockResolvedValue(undefined);
+		await session.prompt("xskill:noise /skill:fixture-skill review");
+
+		expect(promptCustomMessage).toHaveBeenCalledTimes(1);
+		expect(promptCustomMessage.mock.calls[0]?.[0]).toMatchObject({
+			content: expect.stringContaining("Fixture skill body"),
+			details: expect.objectContaining({ args: "xskill:noise review", name: "fixture-skill" }),
+		});
+		const agentPrompt = vi.spyOn(agent, "prompt").mockResolvedValue(undefined);
+		await session.prompt("preserve /skill:unknown literally");
+		expect(agentPrompt.mock.calls[0]?.[0]).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({
+					role: "user",
+					content: expect.arrayContaining([{ type: "text", text: "preserve /skill:unknown literally" }]),
+				}),
+			]),
+		);
+		expect(session.resolvePromptSkillInvocation("preserve /skill:unknown literally")).toBeUndefined();
+		for (const literal of [
+			codeLiteral,
+			"Example:\n` /skill:fixture-skill review`",
+			"Example:\n`` /skill:fixture-skill review``",
+			"Example:\n```\n/skill:fixture-skill review",
+			"Example:\n~~~\n/skill:fixture-skill review",
+		]) {
+			agentPrompt.mockClear();
+			promptCustomMessage.mockClear();
+			await session.prompt(literal);
+			expect(promptCustomMessage).not.toHaveBeenCalled();
+			expect(agentPrompt.mock.calls[0]?.[0]).toEqual(
+				expect.arrayContaining([
+					expect.objectContaining({
+						role: "user",
+						content: expect.arrayContaining([{ type: "text", text: literal }]),
+					}),
+				]),
+			);
+		}
+	});
+}
+
+test.serial("keeps synthetic and agent-attributed inline skill text on the ordinary prompt path", async () => {
+	tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-skill-internal-prompt-"));
+	const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+	authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
+	authStorage.setRuntimeApiKey("anthropic", "test-key");
+	const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"));
+	const agent = new Agent({
+		getApiKey: () => "test-key",
+		initialState: { model, systemPrompt: ["Test"], tools: [] },
+	});
+	session = new AgentSession({
+		agent,
+		sessionManager: createLifecycleIndependentSessionManager(),
+		settings: Settings.isolated(),
+		modelRegistry,
+		skills: [
+			{
+				name: "fixture-skill",
+				description: "Fixture skill",
+				filePath: "/tmp/fixture-skill/SKILL.md",
+				baseDir: "/tmp/fixture-skill",
+				source: "test",
+				content: "Fixture skill body",
+			},
+		],
+	});
+	const promptCustomMessage = vi.spyOn(session, "promptCustomMessage").mockResolvedValue(undefined);
+	const agentPrompt = vi.spyOn(agent, "prompt").mockResolvedValue(undefined);
+	await session.prompt("Approved plan /skill:fixture-skill should remain a plan", { synthetic: true });
+	await session.prompt("Worker assignment /skill:fixture-skill remains literal", { attribution: "agent" });
+
+	expect(promptCustomMessage).not.toHaveBeenCalled();
+	expect(agentPrompt.mock.calls[0]?.[0]).toEqual(
+		expect.arrayContaining([expect.objectContaining({ role: "developer" })]),
+	);
+	expect(agentPrompt.mock.calls[1]?.[0]).toEqual(
+		expect.arrayContaining([expect.objectContaining({ role: "user", attribution: "agent" })]),
+	);
+});
+
+test.serial("honors disabled skill commands without disabling explicit skill invocation", async () => {
+	tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-skill-command-disabled-"));
+	const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+	authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
+	authStorage.setRuntimeApiKey("anthropic", "test-key");
+	const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"));
+	const settings = Settings.isolated({ "compaction.enabled": false, "skills.enableSkillCommands": false });
+	const agent = new Agent({
+		getApiKey: () => "test-key",
+		initialState: { model, systemPrompt: ["Test"], tools: [] },
+	});
+	session = new AgentSession({
+		agent,
+		sessionManager: createLifecycleIndependentSessionManager(),
+		settings,
+		skillsSettings: settings.getGroup("skills"),
+		modelRegistry,
+		skills: [
+			{
+				name: "fixture-skill",
+				description: "Fixture skill",
+				filePath: "/tmp/fixture-skill/SKILL.md",
+				baseDir: "/tmp/fixture-skill",
+				source: "test",
+				content: "Fixture skill body",
+			},
+		],
+	});
+	const promptCustomMessage = vi.spyOn(session, "promptCustomMessage").mockResolvedValue(undefined);
+	const agentPrompt = vi.spyOn(agent, "prompt").mockResolvedValue(undefined);
+	await session.prompt("Explain /skill:fixture-skill behavior");
+	expect(promptCustomMessage).not.toHaveBeenCalled();
+	expect(agentPrompt.mock.calls[0]?.[0]).toEqual(
+		expect.arrayContaining([
+			expect.objectContaining({
+				role: "user",
+				content: expect.arrayContaining([{ type: "text", text: "Explain /skill:fixture-skill behavior" }]),
+			}),
+		]),
+	);
+	expect(session.resolvePromptSkillInvocation("Explain /skill:fixture-skill behavior")).toBeUndefined();
+
+	await session.invokeSkill("fixture-skill", "explicit call");
+	expect(promptCustomMessage).toHaveBeenCalledTimes(1);
+	expect(promptCustomMessage.mock.calls[0]?.[0].content).toContain("Fixture skill body");
+});
+
+test.serial("preserves follow-up delivery options when an inline skill reroutes during streaming", async () => {
+	tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-skill-follow-up-reroute-"));
+	const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+	authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
+	authStorage.setRuntimeApiKey("anthropic", "test-key");
+	const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"));
+	const activeTurnStarted = Promise.withResolvers<void>();
+	const activeTurnRelease = Promise.withResolvers<void>();
+	const mock = createMockModel({
+		responses: [
+			async () => {
+				activeTurnStarted.resolve();
+				await activeTurnRelease.promise;
+				return { content: ["active turn complete"] };
+			},
+			{ content: ["skill follow-up complete"] },
+		],
+	});
 	const agent = new Agent({
 		getApiKey: () => "test-key",
 		initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
@@ -142,14 +380,126 @@ test.serial("does not reroute ordinary text that merely contains a later skill t
 				filePath: "/tmp/fixture-skill/SKILL.md",
 				baseDir: "/tmp/fixture-skill",
 				source: "test",
+				content: "Fixture skill body",
 			},
 		],
 	});
+	const activePrompt = session.prompt("active turn");
+	const resetFallbackBudget = vi.spyOn(FallbackChainController.prototype, "resetAttemptBudget");
+	try {
+		await activeTurnStarted.promise;
+		resetFallbackBudget.mockClear();
+		const promptCustomMessage = vi.spyOn(session, "promptCustomMessage");
+		const accepted = vi.fn();
+		await session.prompt("Please handle /skill:fixture-skill this way", {
+			streamingBehavior: "followUp",
+			followUpQueuePolicy: "sequential",
+			onPreflightAcceptCommit: accepted,
+		});
 
-	const invokeSkill = vi.spyOn(session, "invokeSkill");
-	await session.prompt("xskill:noise /skill:fixture-skill review");
+		expect(promptCustomMessage.mock.calls[0]?.[1]).toMatchObject({
+			streamingBehavior: "followUp",
+			followUpQueuePolicy: "sequential",
+		});
+		expect(promptCustomMessage.mock.calls[0]?.[0].content).toContain("Fixture skill body");
+		expect(session.agent.snapshotFollowUp()).toHaveLength(1);
+		expect(accepted).toHaveBeenCalledTimes(1);
+	} finally {
+		activeTurnRelease.resolve();
+		await activePrompt;
+		await session.waitForIdle();
+	}
+	expect(resetFallbackBudget).toHaveBeenCalled();
+});
 
-	expect(invokeSkill).not.toHaveBeenCalled();
+test.serial("enforces plan-mode decisions after an inline skill turn", async () => {
+	tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-skill-plan-mode-reroute-"));
+	const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+	authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
+	authStorage.setRuntimeApiKey("anthropic", "test-key");
+	const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"));
+	const askTool = makeTool("ask");
+	const resolveTool = makeTool("resolve");
+	const mock = createMockModel({
+		responses: [{ content: ["skill complete"] }, { content: ["plan reminder complete"] }],
+	});
+	const agent = new Agent({
+		getApiKey: () => "test-key",
+		initialState: { model, systemPrompt: ["Test"], tools: [askTool, resolveTool], messages: [] },
+		streamFn: mock.stream,
+	});
+	session = new AgentSession({
+		agent,
+		sessionManager: createLifecycleIndependentSessionManager(),
+		settings: Settings.isolated({ "compaction.enabled": false }),
+		modelRegistry,
+		toolRegistry: new Map([
+			[askTool.name, askTool],
+			[resolveTool.name, resolveTool],
+		]),
+		skills: [
+			{
+				name: "fixture-skill",
+				description: "Fixture skill",
+				filePath: "/tmp/fixture-skill/SKILL.md",
+				baseDir: "/tmp/fixture-skill",
+				source: "test",
+				content: "Fixture skill body",
+			},
+		],
+	});
+	session.setPlanModeState({ enabled: true, planFilePath: path.join(tempDir, "plan.md") });
+	const resetFallbackBudget = vi.spyOn(FallbackChainController.prototype, "resetAttemptBudget");
+	const prompt = vi.spyOn(session, "prompt");
+	await session.prompt("Review /skill:fixture-skill and choose the next step");
+
+	expect(resetFallbackBudget).toHaveBeenCalled();
+	expect(prompt).toHaveBeenCalledTimes(2);
+	expect(prompt.mock.calls[1]?.[0]).toContain("ask");
+	expect(prompt.mock.calls[1]?.[1]).toMatchObject({ synthetic: true, toolChoice: "required" });
+});
+
+test.serial("retains the eager-todo prelude for an idle inline skill prompt", async () => {
+	tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-skill-eager-todo-"));
+	const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+	authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
+	authStorage.setRuntimeApiKey("anthropic", "test-key");
+	const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"));
+	const todoWriteTool = makeTool("todo_write");
+	const mock = createMockModel({ responses: [{ content: ["skill complete"] }] });
+	const agent = new Agent({
+		getApiKey: () => "test-key",
+		initialState: { model, systemPrompt: ["Test"], tools: [todoWriteTool], messages: [] },
+		streamFn: mock.stream,
+	});
+	const settings = Settings.isolated({
+		"compaction.enabled": false,
+		"todo.enabled": true,
+		"todo.eager": true,
+	});
+	session = new AgentSession({
+		agent,
+		sessionManager: createLifecycleIndependentSessionManager(),
+		settings,
+		modelRegistry,
+		toolRegistry: new Map([[todoWriteTool.name, todoWriteTool]]),
+		skills: [
+			{
+				name: "fixture-skill",
+				description: "Fixture skill",
+				filePath: "/tmp/fixture-skill/SKILL.md",
+				baseDir: "/tmp/fixture-skill",
+				source: "test",
+				content: "Fixture skill body",
+			},
+		],
+	});
+	const agentPrompt = vi.spyOn(agent, "prompt");
+	await session.prompt("Implement /skill:fixture-skill and add regression tests");
+
+	expect(agentPrompt.mock.calls[0]?.[0]).toEqual(
+		expect.arrayContaining([expect.objectContaining({ role: "custom", customType: "eager-todo-prelude" })]),
+	);
 });
 
 test.serial("keeps SDK ownership when an internal skill invocation becomes a custom prompt", async () => {
@@ -524,3 +874,398 @@ test.serial("releases the next deferred SDK follow-up when a released one is can
 	expect(agent.snapshotFollowUp()).toHaveLength(1);
 	expect(agent.snapshotFollowUp()[0]).toMatchObject({ content: [{ type: "text", text: "owned m2" }] });
 });
+
+test.serial(
+	"F3: an unpromoted recovery session receiving an inline-skill prompt is rejected without persisting workflow state",
+	async () => {
+		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-recovery-inline-skill-"));
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
+		authStorage.setRuntimeApiKey("anthropic", "test-key");
+		const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"));
+		const sessionManager = SessionManager.inMemory();
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model, systemPrompt: ["Test"], tools: [] },
+		});
+
+		// Create a session and append a message, simulating a session with history
+		sessionManager.appendMessage({ role: "user", content: "initial message", timestamp: Date.now() });
+		const entriesBeforeSession = sessionManager.getEntries().length;
+
+		// Create a mock recovery hydration context to simulate a staged recovery session
+		const mockRecoveryContext = { identity: { canonicalPath: "/mock/path" } } as never;
+
+		session = new AgentSession({
+			agent,
+			sessionManager,
+			settings: Settings.isolated(),
+			modelRegistry,
+			recoveryHydrationContext: mockRecoveryContext,
+			skills: [
+				{
+					name: "fixture-skill",
+					description: "Fixture skill",
+					filePath: "/tmp/fixture-skill/SKILL.md",
+					baseDir: "/tmp/fixture-skill",
+					source: "test",
+				},
+			],
+		});
+
+		// Attempting to submit an inline skill while unpromoted should reject immediately
+		// before any preflight can run and seed workflow state
+		await expect(session.prompt("/skill:fixture-skill test")).rejects.toThrow(
+			"Recovery hydration has not been promoted",
+		);
+		const messagesBefore = [...agent.state.messages];
+		for (const options of [
+			{ expandPromptTemplates: false },
+			{ synthetic: true },
+			{ attribution: "agent" as const },
+		]) {
+			await expect(session.prompt("Must not enter memory", options)).rejects.toThrow(
+				"Recovery hydration has not been promoted",
+			);
+			expect(agent.state.messages).toEqual(messagesBefore);
+		}
+
+		// Verify that no new entries were persisted to the session manager after the rejection
+		// (should have same number of entries as before the error)
+		const entriesAfterRejection = sessionManager.getEntries().length;
+		expect(entriesAfterRejection).toBe(entriesBeforeSession);
+	},
+);
+
+async function startActiveTurnWithFixtureSkill(options: { planMode: boolean }) {
+	tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-queued-inline-skill-"));
+	const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+	authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
+	authStorage.setRuntimeApiKey("anthropic", "test-key");
+	const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"));
+	const activeTurnStarted = Promise.withResolvers<void>();
+	const activeTurnRelease = Promise.withResolvers<void>();
+	const askTool = makeTool("ask");
+	const resolveTool = makeTool("resolve");
+	const mock = createMockModel({
+		responses: [
+			async () => {
+				activeTurnStarted.resolve();
+				await activeTurnRelease.promise;
+				return { content: ["active turn complete"] };
+			},
+			{ content: ["skill follow-up complete"] },
+			{ content: ["plan reminder complete"] },
+		],
+	});
+	const agent = new Agent({
+		getApiKey: () => "test-key",
+		initialState: {
+			model,
+			systemPrompt: ["Test"],
+			tools: [askTool, resolveTool],
+			// A completed predecessor answer that did not call ask/resolve.
+			messages: [
+				{ role: "user", content: [{ type: "text", text: "earlier" }], attribution: "user", timestamp: 1 },
+				{
+					role: "assistant",
+					content: [{ type: "text", text: "earlier answer" }],
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+					usage: {
+						input: 0,
+						output: 0,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 0,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason: "stop",
+					timestamp: 2,
+				},
+			] as never,
+		},
+		streamFn: mock.stream,
+	});
+	session = new AgentSession({
+		agent,
+		sessionManager: createLifecycleIndependentSessionManager(),
+		settings: Settings.isolated({ "compaction.enabled": false }),
+		modelRegistry,
+		toolRegistry: new Map([
+			[askTool.name, askTool],
+			[resolveTool.name, resolveTool],
+		]),
+		skills: [
+			{
+				name: "fixture-skill",
+				description: "Fixture skill",
+				filePath: "/tmp/fixture-skill/SKILL.md",
+				baseDir: "/tmp/fixture-skill",
+				source: "test",
+				content: "Fixture skill body",
+			},
+		],
+	});
+	if (options.planMode) session.setPlanModeState({ enabled: true, planFilePath: path.join(tempDir, "plan.md") });
+	const activePrompt = session.prompt("active turn");
+	await activeTurnStarted.promise;
+	return { session, activePrompt, release: () => activeTurnRelease.resolve() };
+}
+
+test.serial(
+	"F4: queuing an inline skill behind an active turn does not enforce plan mode on the predecessor",
+	async () => {
+		const active = await startActiveTurnWithFixtureSkill({ planMode: true });
+		try {
+			const prompt = vi.spyOn(active.session, "prompt");
+			await active.session.prompt("Please handle /skill:fixture-skill now", { streamingBehavior: "followUp" });
+
+			expect(prompt).toHaveBeenCalledTimes(1);
+			expect(active.session.agent.snapshotFollowUp()).toHaveLength(1);
+		} finally {
+			active.release();
+			await active.activePrompt;
+			await active.session.waitForIdle();
+		}
+	},
+);
+
+for (const cancel of [false, true]) {
+	test.serial(
+		`inline skill preparation survives predecessor admission but respects cancellation: ${cancel}`,
+		async () => {
+			tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-skill-contention-"));
+			const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+			authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
+			authStorage.setRuntimeApiKey("anthropic", "test-key");
+			const refreshEntered = Promise.withResolvers<void>();
+			const refreshRelease = Promise.withResolvers<void>();
+			const loadEntered = Promise.withResolvers<void>();
+			const loadRelease = Promise.withResolvers<void>();
+			const turnEntered = Promise.withResolvers<void>();
+			const turnRelease = Promise.withResolvers<void>();
+			const mock = createMockModel({
+				responses: [
+					async () => {
+						turnEntered.resolve();
+						await turnRelease.promise;
+						return { content: ["predecessor complete"] };
+					},
+					{ content: ["skill complete"] },
+				],
+			});
+			const agent = new Agent({
+				getApiKey: () => "test-key",
+				initialState: { model, systemPrompt: ["Test"], tools: [] },
+				streamFn: mock.stream,
+			});
+			session = new AgentSession({
+				agent,
+				sessionManager: createLifecycleIndependentSessionManager(),
+				settings: Settings.isolated({ "compaction.enabled": false }),
+				modelRegistry: new ModelRegistry(authStorage, path.join(tempDir, "models.yml")),
+				skills: [
+					{
+						name: "fixture-skill",
+						description: "Fixture skill",
+						source: "test",
+						filePath: "/tmp/fixture-skill/SKILL.md",
+						baseDir: "/tmp/fixture-skill",
+						loadContent: async () => {
+							loadEntered.resolve();
+							await loadRelease.promise;
+							return "Contended skill body";
+						},
+					},
+				],
+			});
+			const refresh = vi.spyOn(session, "refreshGjcSubskillTools").mockImplementationOnce(async () => {
+				refreshEntered.resolve();
+				await refreshRelease.promise;
+			});
+			const first = session.prompt("predecessor");
+			await refreshEntered.promise;
+			const pending = session.prompt("Please /skill:fixture-skill continue", { streamingBehavior: "followUp" });
+			const outcome = pending.then(
+				() => "queued",
+				(error: unknown) => error,
+			);
+			try {
+				await loadEntered.promise;
+				refreshRelease.resolve();
+				await turnEntered.promise;
+				if (cancel) session.cancelPendingPreflightForTerminalAbort();
+				loadRelease.resolve();
+				if (cancel) {
+					expect(await outcome).toMatchObject({ code: "busy" });
+					expect(agent.snapshotFollowUp()).toHaveLength(0);
+				} else {
+					expect(await outcome).toBe("queued");
+					expect(agent.snapshotFollowUp()).toHaveLength(1);
+				}
+			} finally {
+				refreshRelease.resolve();
+				loadRelease.resolve();
+				turnRelease.resolve();
+				await first;
+				await outcome;
+				await session.waitForIdle();
+				refresh.mockRestore();
+			}
+			expect(
+				session.messages.some(
+					message => message.role === "custom" && JSON.stringify(message.content).includes("Contended skill body"),
+				),
+			).toBe(!cancel);
+		},
+	);
+}
+
+test.serial("refusing a busy skill leaves no pending display", async () => {
+	const active = await startActiveTurnWithFixtureSkill({ planMode: false });
+	try {
+		await expect(active.session.invokeSkill("fixture-skill", "refused")).rejects.toThrow();
+		expect(active.session.getQueuedMessages().followUp).toEqual([]);
+		expect(active.session.agent.snapshotFollowUp()).toEqual([]);
+	} finally {
+		active.release();
+		await active.activePrompt;
+		await active.session.waitForIdle();
+	}
+});
+
+for (const externalSignal of [true, false]) {
+	test.serial(
+		`cancellation during an earlier reservation rejects the queued skill without acceptance (external=${externalSignal})`,
+		async () => {
+			const active = await startActiveTurnWithFixtureSkill({ planMode: false });
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const controller = new AbortController();
+			const accepted = vi.fn();
+			const earlier = active.session.submitUserMessage("reserved predecessor", {
+				deliverAs: "followUp",
+				trackSubmission: true,
+				sdkRunCapability: createSdkRunCapability("skill-reservation-cancel"),
+				onPreflightAcceptCommit: async () => {
+					entered.resolve();
+					await release.promise;
+				},
+			} as never);
+			const earlierOutcome = earlier.then(
+				() => "accepted",
+				(error: unknown) => error,
+			);
+			await entered.promise;
+			const dispatchEntered = Promise.withResolvers<void>();
+			const original = active.session.promptCustomMessage.bind(active.session);
+			vi.spyOn(active.session, "promptCustomMessage").mockImplementation(async (...args) => {
+				const result = original(...args);
+				dispatchEntered.resolve();
+				return result;
+			});
+			const pending = active.session.prompt("Please /skill:fixture-skill continue", {
+				streamingBehavior: "followUp",
+				preflightSignal: externalSignal ? controller.signal : undefined,
+				onPreflightAcceptCommit: accepted,
+			});
+			const outcome = pending.then(
+				() => "accepted",
+				(error: unknown) => error,
+			);
+			try {
+				await dispatchEntered.promise;
+				if (externalSignal) controller.abort();
+				else active.session.cancelPendingPreflightForTerminalAbort();
+				release.resolve();
+				if (externalSignal) expect(await earlierOutcome).toBe("accepted");
+				else expect(await earlierOutcome).toMatchObject({ code: "busy" });
+				expect(await outcome).toMatchObject({ code: "busy" });
+				expect(accepted).not.toHaveBeenCalled();
+				expect(active.session.getQueuedMessages().followUp).not.toContain("/skill:fixture-skill Please continue");
+			} finally {
+				release.resolve();
+				await earlierOutcome;
+				await outcome;
+				active.release();
+				await active.activePrompt;
+				await active.session.waitForIdle();
+			}
+		},
+	);
+}
+
+for (const streamingBehavior of ["followUp", "steer"] as const) {
+	test.serial(`rejected inline skill acceptance cancels only its ${streamingBehavior} queue owner`, async () => {
+		const active = await startActiveTurnWithFixtureSkill({ planMode: false });
+		const intentEntries = () =>
+			active.session.sessionManager
+				.getEntries()
+				.filter(entry => entry.type === "custom" && entry.customType === "workflow-intent-diff");
+		const acceptedIntents = intentEntries();
+		try {
+			await active.session.sendCustomMessage(
+				{ customType: "unrelated", content: "Keep this queued", display: false },
+				{ deliverAs: streamingBehavior },
+			);
+			await expect(
+				active.session.prompt("Please /skill:fixture-skill reject", {
+					streamingBehavior,
+					onPreflightAcceptCommit: async () => {
+						throw new Error("acceptance rejected");
+					},
+				}),
+			).rejects.toThrow("acceptance rejected");
+			expect(intentEntries()).toEqual(acceptedIntents);
+			const queued = [...active.session.agent.snapshotFollowUp(), ...active.session.agent.snapshotSteering()];
+			expect(queued.filter(message => message.role === "custom" && message.customType === "unrelated")).toHaveLength(
+				1,
+			);
+			expect(
+				queued.filter(message => message.role === "custom" && message.customType === "skill-prompt"),
+			).toHaveLength(0);
+		} finally {
+			active.release();
+			await active.activePrompt;
+			await active.session.waitForIdle();
+		}
+		expect(
+			active.session.messages.some(
+				message => message.role === "custom" && JSON.stringify(message.content).includes("Fixture skill body"),
+			),
+		).toBe(false);
+	});
+}
+
+for (const externalSignal of [true, false]) {
+	test.serial(
+		`F5: aborting after inline-skill queue admission removes the queued skill before it runs (external=${externalSignal})`,
+		async () => {
+			const active = await startActiveTurnWithFixtureSkill({ planMode: false });
+			const controller = new AbortController();
+			try {
+				await active.session.prompt("Please handle /skill:fixture-skill now", {
+					streamingBehavior: "followUp",
+					preflightSignal: externalSignal ? controller.signal : undefined,
+					onPreflightAcceptCommit: () => {},
+				});
+				expect(active.session.agent.snapshotFollowUp()).toHaveLength(1);
+
+				if (externalSignal) controller.abort();
+				else active.session.cancelPendingPreflightForTerminalAbort();
+				await Bun.sleep(0);
+				expect(active.session.agent.snapshotFollowUp()).toHaveLength(0);
+			} finally {
+				active.release();
+				await active.activePrompt;
+				await active.session.waitForIdle();
+			}
+			const ranSkill = active.session.messages.some(
+				message => message.role === "custom" && JSON.stringify(message.content).includes("Fixture skill body"),
+			);
+			expect(ranSkill).toBe(false);
+		},
+	);
+}
