@@ -799,14 +799,35 @@ describe("agent-loop streaming delta snapshot deduplication", () => {
 		expect(messages[2]).toMatchObject({ role: "toolResult", toolCallId: call.id, isError: false });
 	});
 
+	it("keeps caller appends after the completed continuation", async () => {
+		const model = createMockModel({ responses: [{ content: [{ type: "text", text: "reply" }] }] });
+		const user = createUserMessage("continue");
+		const messages: Message[] = [user];
+		const next = createUserMessage("next");
+		for await (const event of agentLoopContinue(
+			{ systemPrompt: [], messages, tools: [] },
+			{ model, convertToLlm: messages => messages as Message[] },
+			undefined,
+			(...args) => model.stream(...args),
+		)) {
+			if (event.type === "message_end") {
+				expect(messages).toEqual([user]);
+				messages.push(next);
+			}
+		}
+		expect(messages).toEqual([user, expect.objectContaining({ role: "assistant" }), next]);
+	});
+
 	it.each([
 		"callback",
 		"stream",
+		"public update",
 	] as const)("publishes provider-executed tool provenance when a continuation fails in the %s", async failure => {
 		const model = createMockModel();
 		const user = createUserMessage("continue please");
 		const callerMessages: Message[] = [user];
 		const failureError = new Error(`${failure} failed after provider execution`);
+		const mutated = Promise.withResolvers<void>();
 		const executed = (): AssistantMessage => {
 			const message = createMutableStreamingAssistant(model, "");
 			const call = { type: "toolCall" as const, id: "remote-1", name: "remote_task", arguments: {} };
@@ -822,7 +843,8 @@ describe("agent-loop streaming delta snapshot deduplication", () => {
 			async next() {
 				if (step === 0) {
 					step++;
-					return { done: false, value: { type: "start", partial: executed() } };
+					const partial = failure === "public update" ? createMutableStreamingAssistant(model, "") : executed();
+					return { done: false, value: { type: "start", partial } };
 				}
 				if (step === 1 && failure === "stream") throw failureError;
 				if (step === 1) {
@@ -839,6 +861,10 @@ describe("agent-loop streaming delta snapshot deduplication", () => {
 					} as IteratorResult<AssistantMessageEvent>;
 				}
 				if (step === 2) {
+					if (failure === "public update") {
+						await mutated.promise;
+						throw failureError;
+					}
 					step++;
 					const finalMsg = executed();
 					stream.end(finalMsg);
@@ -850,7 +876,7 @@ describe("agent-loop streaming delta snapshot deduplication", () => {
 		});
 		let caught: unknown;
 		try {
-			for await (const _event of agentLoopContinue(
+			for await (const event of agentLoopContinue(
 				{ systemPrompt: [], messages: callerMessages, tools: [] },
 				{
 					model,
@@ -867,7 +893,10 @@ describe("agent-loop streaming delta snapshot deduplication", () => {
 				undefined,
 				() => stream,
 			)) {
-				// drain
+				if (failure === "public update" && event.type === "message_update") {
+					(event.message as AssistantMessage).content = [];
+					mutated.resolve();
+				}
 			}
 		} catch (error) {
 			caught = error;

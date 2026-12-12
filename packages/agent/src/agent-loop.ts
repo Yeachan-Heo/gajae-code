@@ -1317,7 +1317,12 @@ class ContinuationHistoryStream extends EventStream<AgentEvent, AgentMessage[]> 
 		// call arguments exceeds the engine's argument limit.
 		const messages = this.loopContext.messages;
 		const target = this.callerMessages;
-		target.length = messages.length;
+		// Keep caller appends made while the private continuation was settling.
+		const liveLength = target.length;
+		const appended = Math.max(0, liveLength - this.#callerLength);
+		if (appended && messages.length > this.#callerLength) target.length = messages.length + appended;
+		if (appended) target.copyWithin(messages.length, this.#callerLength, liveLength);
+		target.length = messages.length + appended;
 		for (let index = 0; index < messages.length; index++) target[index] = messages[index]!;
 	}
 }
@@ -5811,7 +5816,9 @@ async function streamAssistantResponse(
 							} else {
 								partialMessage = event.partial;
 							}
-							context.messages.push(partialMessage);
+							context.messages.push(
+								config.fallbackManaged ? privatePartialHistory(partialMessage) : partialMessage,
+							);
 							addedPartial = true;
 							let acceptedStart = true;
 							if (provisionalToolTransaction) {
@@ -5888,7 +5895,9 @@ async function streamAssistantResponse(
 								} else {
 									partialEvent = event;
 								}
-								context.messages[context.messages.length - 1] = partialMessage;
+								context.messages[context.messages.length - 1] = config.fallbackManaged
+									? privatePartialHistory(partialMessage)
+									: partialMessage;
 								let acceptedUpdate = true;
 								if (provisionalToolTransaction) {
 									acceptedUpdate =
@@ -5980,6 +5989,13 @@ async function streamAssistantResponse(
 		});
 		throw err;
 	}
+}
+
+function privatePartialHistory(message: AssistantMessage): AssistantMessage {
+	// Provider execution publishes frames immediately. Neither the public message
+	// nor its nested partial may own the marker used for failure recovery.
+	if (!managedMessageHasProviderResolvedToolCall(message)) return message;
+	return { ...message, content: cloneContentPreservingProviderResolved(message.content) };
 }
 
 function emitAbortedAssistantMessage(
