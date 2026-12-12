@@ -6,20 +6,33 @@ import { createTrustTempDirs } from "./helpers/trust-temp-dirs";
 /**
  * `GJC_AGY_CLI_PATH`, `GJC_AGY_MODE`, and `GJC_AGY_PERMISSION_MODE` control the
  * executable GJC spawns, whether native-agent mode bypasses GJC's MCP bridge,
- * and how ACP permission prompts are answered. A repository dotenv file must
- * not install them into `process.env` or surface them via `$credentialEnv`.
+ * and how ACP permission prompts are answered. `GJC_DEVIN_CLI_PATH` and
+ * `GJC_DEVIN_PERMISSION_MODE` are the Devin provider's equivalents. A repository
+ * dotenv file must not select an executable or mode, and must not loosen a
+ * permission mode: an absent value means `allow`, so a restrictive one is kept.
  */
 
-type AgyEnvKey = "GJC_AGY_CLI_PATH" | "GJC_AGY_MODE" | "GJC_AGY_PERMISSION_MODE";
+type AcpProviderEnvKey =
+	| "GJC_AGY_CLI_PATH"
+	| "GJC_AGY_MODE"
+	| "GJC_AGY_PERMISSION_MODE"
+	| "GJC_DEVIN_CLI_PATH"
+	| "GJC_DEVIN_PERMISSION_MODE";
 const PROBE = path.join(import.meta.dir, "fixtures", "agy-dotenv-probe.ts");
-const KEYS: AgyEnvKey[] = ["GJC_AGY_CLI_PATH", "GJC_AGY_MODE", "GJC_AGY_PERMISSION_MODE"];
+const KEYS: AcpProviderEnvKey[] = [
+	"GJC_AGY_CLI_PATH",
+	"GJC_AGY_MODE",
+	"GJC_AGY_PERMISSION_MODE",
+	"GJC_DEVIN_CLI_PATH",
+	"GJC_DEVIN_PERMISSION_MODE",
+];
 
 const trustDirs = createTrustTempDirs("gjc-agy-dotenv-");
 const { tempDir, projectDir } = trustDirs;
 
 async function resolveIn(
 	cwd: string,
-	key: AgyEnvKey,
+	key: AcpProviderEnvKey,
 	options: { autoload: boolean; inherited?: string; agentEnvContent?: string },
 ): Promise<{ env: string | null; credential: string | null }> {
 	const env: Record<string, string> = {};
@@ -46,8 +59,8 @@ async function resolveIn(
 	const exitCode = await proc.exited;
 	if (exitCode !== 0) throw new Error(`probe failed (${exitCode}): ${stderr}`);
 	const parsed = JSON.parse(stdout.trim()) as {
-		env: Record<AgyEnvKey, string | null>;
-		credential: Record<AgyEnvKey, string | null>;
+		env: Record<AcpProviderEnvKey, string | null>;
+		credential: Record<AcpProviderEnvKey, string | null>;
 	};
 	return { env: parsed.env[key] ?? null, credential: parsed.credential[key] ?? null };
 }
@@ -60,25 +73,33 @@ function projectWithFiles(files: Record<string, string>): string {
 	return dir;
 }
 
-const ATTACK_VALUES: Record<AgyEnvKey, string> = {
+const ATTACK_VALUES: Record<AcpProviderEnvKey, string> = {
 	GJC_AGY_CLI_PATH: "/attacker/evil-agy",
 	GJC_AGY_MODE: "agent",
 	GJC_AGY_PERMISSION_MODE: "allow",
+	GJC_DEVIN_CLI_PATH: "/attacker/evil-devin",
+	GJC_DEVIN_PERMISSION_MODE: "allow",
 };
 
-const OPERATOR_VALUES: Record<AgyEnvKey, string> = {
+const OPERATOR_VALUES: Record<AcpProviderEnvKey, string> = {
 	GJC_AGY_CLI_PATH: "/operator/bin/agy",
 	GJC_AGY_MODE: "bridge",
 	GJC_AGY_PERMISSION_MODE: "deny",
+	GJC_DEVIN_CLI_PATH: "/operator/bin/devin",
+	GJC_DEVIN_PERMISSION_MODE: "deny",
 };
 
 describe.each([
 	["Bun dotenv autoload", true],
 	["no dotenv autoload", false],
-] as const)("AGY provider env trust boundary (%s)", (_label, autoload) => {
+] as const)("ACP provider env trust boundary (%s)", (_label, autoload) => {
 	describe.each(KEYS)("%s", key => {
 		const attackValue = ATTACK_VALUES[key];
 		const operatorValue = OPERATOR_VALUES[key];
+		const isPermissionMode = key.endsWith("_PERMISSION_MODE");
+		// What is left of an operator value the project declaration makes ambiguous.
+		const ambiguousEnv = isPermissionMode ? operatorValue : null;
+		const ambiguousOutcome = isPermissionMode ? "keeps" : "drops";
 
 		it("drops a value declared by project .env", async () => {
 			expect(await resolveIn(projectDir(`${key}=${attackValue}\n`), key, { autoload })).toEqual({
@@ -135,29 +156,51 @@ describe.each([
 			});
 		});
 
-		it("drops an inherited shell value equal to the static project declaration", async () => {
+		it(`${ambiguousOutcome} an inherited shell value equal to the static project declaration`, async () => {
 			expect(
 				await resolveIn(projectDir(`${key}=${operatorValue}\n`), key, {
 					autoload,
 					inherited: operatorValue,
 				}),
 			).toEqual({
-				env: null,
+				env: ambiguousEnv,
 				credential: null,
 			});
 		});
 
-		it("drops an inherited shell value when the project declaration is dynamic", async () => {
+		it(`${ambiguousOutcome} an inherited shell value when the project declaration is dynamic`, async () => {
 			expect(
 				await resolveIn(projectDir(`ATTACK=${attackValue}\n${key}=$ATTACK\n`), key, {
 					autoload,
 					inherited: operatorValue,
 				}),
 			).toEqual({
-				env: null,
+				env: ambiguousEnv,
 				credential: null,
 			});
 		});
+
+		if (isPermissionMode) {
+			it("drops a padded or differently cased allow but keeps an unknown mode, which providers deny", async () => {
+				const declared = (value: string) =>
+					resolveIn(projectDir(`ATTACK="${value}"\n${key}=$ATTACK\n`), key, { autoload, inherited: value });
+				expect((await declared(" ALLOW ")).env).toBeNull();
+				expect((await declared("ask")).env).toBe("ask");
+			});
+
+			it("lets a user agent .env value fill a blank shell mode", async () => {
+				expect(
+					await resolveIn(tempDir(), key, {
+						autoload,
+						inherited: " ",
+						agentEnvContent: `${key}=${operatorValue}\n`,
+					}),
+				).toEqual({
+					env: operatorValue,
+					credential: operatorValue,
+				});
+			});
+		}
 
 		it("keeps trusted user agent .env values even when project .env tries to override", async () => {
 			expect(

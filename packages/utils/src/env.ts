@@ -373,8 +373,13 @@ function installHindsightDefaultSpawnEnv(baseline: Record<string, string>): void
  * An escaped dollar is a literal, not a dynamic declaration.
  * `GJC_AGY_CLI_PATH`, `GJC_AGY_MODE`, and `GJC_AGY_PERMISSION_MODE` select the
  * spawned Antigravity executable, whether native-agent mode bypasses GJC's MCP
- * tool bridge, and how ACP permission prompts are answered. A repository `.env`
- * must not install them into the process environment.
+ * tool bridge, and how ACP permission prompts are answered. `GJC_DEVIN_CLI_PATH`
+ * and `GJC_DEVIN_PERMISSION_MODE` select the spawned Devin executable and how its
+ * ACP permission prompts are answered. A repository `.env` must not select either
+ * executable or Antigravity's native mode, and must not loosen a permission mode.
+ * An unset permission mode means `allow`, so a restrictive runtime value is kept
+ * even when the project declares it: dropping it could discard an operator's `deny`.
+ * A blank mode is removed so a user or agent `.env` value can fill it.
  */
 const PROJECT_DENIED_ENV_NAMES = [
 	"NODE_TLS_REJECT_UNAUTHORIZED",
@@ -386,6 +391,8 @@ const PROJECT_DENIED_ENV_NAMES = [
 	"GJC_AGY_CLI_PATH",
 	"GJC_AGY_MODE",
 	"GJC_AGY_PERMISSION_MODE",
+	"GJC_DEVIN_CLI_PATH",
+	"GJC_DEVIN_PERMISSION_MODE",
 ] as const;
 
 // Bun may have loaded cwd/.env before JS runs. Drop a value the project declares
@@ -416,9 +423,12 @@ if (scrubHindsightDefaultSpawn) {
 }
 for (const name of PROJECT_DENIED_ENV_NAMES) {
 	const key = canonicalEnvKey(name);
+	const runtime = Bun.env[name];
+	const permissionMode = name.endsWith("_PERMISSION_MODE") ? runtime?.trim().toLowerCase() : undefined;
+	if (permissionMode === "") delete Bun.env[name];
+	if (permissionMode && permissionMode !== "allow") continue;
 	const declared = projectEnv[key];
 	if (declared === undefined && !projectSnapshot.dynamic.has(key)) continue;
-	const runtime = Bun.env[name];
 	if (
 		runtime !== undefined &&
 		(projectSnapshot.dynamic.has(key) || runtime === declared || runtime.trim() === declared)
