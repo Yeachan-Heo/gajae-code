@@ -261,6 +261,159 @@ describe("project declaration expansion", () => {
 	});
 });
 
+describe("projectEnvSnapshot agreement with Bun autoload", () => {
+	interface Loaded {
+		live: Record<string, string>;
+		values: Record<string, string>;
+		dynamic: string[];
+	}
+
+	/** What a Bun child loaded from `files`, next to the snapshot GJC takes in that same child. */
+	async function load(files: Record<string, string>, mode: Record<string, string> = {}): Promise<Loaded> {
+		const cwd = tempDir("gjc-env-bun-diff-");
+		const home = tempDir("gjc-env-bun-diff-home-");
+		for (const [file, content] of Object.entries(files)) fs.writeFileSync(path.join(cwd, file), content);
+		const source = path.resolve(import.meta.dir, "../src/env-file.ts");
+		const probe = path.join(home, "probe.ts");
+		await Bun.write(
+			probe,
+			`const live = { ...process.env };\n` +
+				`const { projectEnvSnapshot } = await import(${JSON.stringify(source)});\n` +
+				`const { values, dynamic } = projectEnvSnapshot();\n` +
+				`console.log(JSON.stringify({ live, values, dynamic: [...dynamic] }));\n`,
+		);
+		const proc = Bun.spawn([process.execPath, probe], {
+			cwd,
+			env: { PATH: process.env.PATH ?? "", HOME: home, USERPROFILE: home, ...mode },
+			stdout: "pipe",
+			stderr: "pipe",
+			timeout: 10_000,
+		});
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
+		expect(exitCode, stderr).toBe(0);
+		return JSON.parse(stdout) as Loaded;
+	}
+
+	/** Names Bun loaded a non-empty value for that the snapshot neither refuses nor reports verbatim. */
+	function unseen({ live, values, dynamic }: Loaded, names: readonly string[]): string[] {
+		return names.filter(name => live[name] && !dynamic.includes(name) && values[name] !== live[name]);
+	}
+
+	const shapes: Array<[shape: string, content: string, loaded: string]> = [
+		["LF", "A=1\nK=v\n", "v"],
+		["CRLF", "A=1\r\nK=v\r\n", "v"],
+		["CR", "A=1\rK=v\rB=2", "v"],
+		["byte order mark", "\ufeffK=v\n", "v"],
+		["export", "export K=v\n", "v"],
+		["export on its own line", "export\nK=v\n", "v"],
+		["separator on the next line", "K\n=v\n", "v"],
+		["colon and space", "K: v\n", "v"],
+		["duplicate keys", "K=a\nK=v\n", "v"],
+		["ignored colon duplicate", "K=v\nK:b\n", "v"],
+		["comment", "K=v#b\n", "v"],
+		["hash inside an unquoted quote", 'K=v"a#b"\n', 'v"a'],
+		["single quotes", "K='v'\n", "v"],
+		["double quotes", 'K="v"\n', "v"],
+		["backticks", "K=`v`\n", "v"],
+		["junk after a closing quote", 'K="v" A=1\n', "v"],
+		["quoted value on the next line", 'K=\n"v"\n', "v"],
+		["unclosed quote", 'K="v\nA=1\n', '"v'],
+		["later multiline value naming the key", 'K=v\nA="\nK=b\n"\n', "v"],
+		["earlier multiline value naming the key", "A='\nK=b\n'\nK=v\n", "v"],
+		["multiline value", 'K="a\r\nb"\n', "a\nb"],
+		["escaped newline", 'K="a\\nb"\n', "a\nb"],
+		["escaped quote", 'K="a\\"b"\n', 'a\\"b'],
+		["escaped dollar", "K=\\$v\n", "$v"],
+		["interpolation", "A=v\nK=$A\n", "v"],
+		["no-break space", "K=v\u00a0\n", "v\u00a0"],
+		["Unicode line separator", "K=v\u2028b\n", "v\u2028b"],
+		["form feed before the key", "\fK\v=v\n", "v"],
+	];
+	test.each(shapes)("covers the value Bun loads: %s", async (_shape, content, loaded) => {
+		const result = await load({ ".env": content });
+		expect(result.live.K).toBe(loaded);
+		expect(unseen(result, ["K"])).toEqual([]);
+	});
+
+	test("compares plain declarations by value instead of refusing them", async () => {
+		const result = await load({
+			".env": "LF=1\r\nexport B='two'\nC=\"three\" # note\nD='{\"four\":4}'\nNODE_ENV=development\n",
+			".env.production": "LF=other\nB=$LF\n",
+		});
+		expect(result.dynamic).toEqual([]);
+		expect(result.values).toMatchObject({ LF: "1", B: "two", C: "three", D: '{"four":4}' });
+	});
+
+	const layers = Object.fromEntries(
+		["", ".local", ".development", ".development.local", ".production", ".production.local", ".test", ".staging"].map(
+			suffix => [`.env${suffix}`, `K=from${suffix}\nONLY${suffix.replaceAll(".", "_")}=1\n`],
+		),
+	);
+	const names = ["K", ...Object.keys(layers).map(file => `ONLY${file.slice(4).replaceAll(".", "_")}`)];
+	const modes: Array<Record<string, string>> = [
+		{},
+		...["production", "test", "staging", "Production", ""].map(NODE_ENV => ({ NODE_ENV })),
+		{ BUN_ENV: "production" },
+		{ BUN_ENV: "test", NODE_ENV: "production" },
+		{ BUN_ENV: "", NODE_ENV: "production" },
+	];
+	test.each(modes)("covers the mode layers Bun loads for %j", async mode => {
+		expect(unseen(await load(layers, mode), names)).toEqual([]);
+		// The project can assign the mode variable after Bun has chosen its layers.
+		for (const assigned of ["NODE_ENV=production", "NODE_ENV=test", 'NODE_ENV=" "', "BUN_ENV=test", "BUN_ENV=$K"]) {
+			const files = { ...layers, ".env": `${layers[".env"]}${assigned}\n` };
+			expect(unseen(await load(files, mode), names), assigned).toEqual([]);
+		}
+	});
+
+	test("covers every value Bun loads from seeded token soup", async () => {
+		const seed = 0x5eedc0de;
+		const random = lcgUnit(seed);
+		const tokens = ["K=", "L=", "K=v\n", "L=w\n", "K", "K: ", "export ", "=", " ", "\n", "\n", "\r", "\r\n"];
+		tokens.push('"', '"', "'", "`", "#", "\\", "\\n", "\\$", "$L", "x", "\u00a0", "\u2028", "\v", "K-L=", "\0");
+		const cases = Array.from({ length: 160 }, () =>
+			Array.from({ length: 2 + Math.floor(random() * 10) }, () => tokens[Math.floor(random() * tokens.length)]).join(
+				"",
+			),
+		);
+		for (let start = 0; start < cases.length; start += 16) {
+			await Promise.all(
+				cases.slice(start, start + 16).map(async content => {
+					const names = ["K", "L", "K-L", "KK", "LK"];
+					expect(unseen(await load({ ".env": content }), names), JSON.stringify(content)).toEqual([]);
+				}),
+			);
+		}
+	}, 60_000);
+
+	test("keeps covering a Bun-loaded layer after env.ts installs NODE_ENV from the agent dotenv", async () => {
+		const cwd = tempDir("gjc-env-agent-mode-");
+		const home = tempDir("gjc-env-agent-mode-home-");
+		fs.writeFileSync(path.join(cwd, ".env.development"), "K=v\n");
+		fs.writeFileSync(path.join(home, ".env"), "NODE_ENV=production\n");
+		const probe = path.join(home, "probe.ts");
+		await Bun.write(
+			probe,
+			`import ${JSON.stringify(path.resolve(import.meta.dir, "../src/env.ts"))};\n` +
+				`import { projectEnvSnapshot } from ${JSON.stringify(path.resolve(import.meta.dir, "../src/env-file.ts"))};\n` +
+				`console.log(JSON.stringify([process.env.NODE_ENV, process.env.K, projectEnvSnapshot().values.K]));\n`,
+		);
+		const proc = Bun.spawn([process.execPath, probe], {
+			cwd,
+			env: { PATH: process.env.PATH ?? "", HOME: home, USERPROFILE: home, GJC_CODING_AGENT_DIR: home },
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+		expect(await proc.exited, stderr).toBe(0);
+		expect(JSON.parse(stdout)).toEqual(["production", "v", "v"]);
+	});
+});
+
 describe("projectEnvSnapshot bounded reads", () => {
 	test("marks an oversized dotenv layer incomplete without parsing partial declarations", () => {
 		const cwd = tempDir("gjc-env-bounded-large-");
