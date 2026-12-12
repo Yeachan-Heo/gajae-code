@@ -1222,6 +1222,7 @@ describe("startup update contract", () => {
 			"modelProfile.default": "codex-medium",
 		});
 		const parsed = parseArgs(["--mode", "text", "login", "openai-codex"]);
+		const originalAgentDir = getAgentDir();
 		let printModeStarted = false;
 		const exit = new Error("exit 1");
 		const exitSpy = vi.spyOn(process, "exit").mockImplementation((): never => {
@@ -1235,6 +1236,8 @@ describe("startup update contract", () => {
 		});
 
 		try {
+			// Installed profiles can override the built-in profile's display label.
+			setAgentDir(tempDir.path());
 			await expect(
 				runRootCommand(parsed, [], {
 					createAgentSession: async () => fakeSessionResult(),
@@ -1253,13 +1256,14 @@ describe("startup update contract", () => {
 			expect(printModeStarted).toBe(false);
 			expect(settings.get("modelProfile.default")).toBe("codex-medium");
 			expect(stderr.join("")).toContain(
-				'Model profile "Codex Medium" requires credentials for: openai-codex. Run /login and configure the missing provider(s), then retry.',
+				'Model profile "codex-medium" requires credentials for: openai-codex. Run /login and configure the missing provider(s), then retry.',
 			);
 			expect(getApiKeySpy.mock.calls.map(call => [call[0], call[1]])).toContainEqual([
 				"openai-codex",
 				FAKE_SESSION_ID,
 			]);
 		} finally {
+			setAgentDir(originalAgentDir);
 			stderrSpy.mockRestore();
 			getApiKeySpy.mockRestore();
 			exitSpy.mockRestore();
