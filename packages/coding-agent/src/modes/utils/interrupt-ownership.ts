@@ -1,7 +1,7 @@
 import { Editor } from "@gajae-code/tui";
 import type { InteractiveModeContext } from "../types";
 
-export function autocompleteOwnsInterrupt(
+export function autocompleteOwnsCancellation(
 	editor: Pick<InteractiveModeContext["editor"], "isShowingAutocomplete">,
 	data: string,
 ): boolean {
@@ -15,7 +15,7 @@ export function focusedUiOwnsInterrupt(
 ): boolean {
 	const focused = ctx.ui.getFocusedComponent?.();
 	if (!focused?.handleInput) return false;
-	if (focused === ctx.editor) return autocompleteOwnsInterrupt(ctx.editor, data);
+	if (focused === ctx.editor) return autocompleteOwnsCancellation(ctx.editor, data);
 	// Non-inline hook prompts deliberately retain workflow-level interruption.
 	if (focused === ctx.hookSelector) return ctx.hookSelector.hasActiveInlineInput();
 	return focused !== ctx.hookInput && focused !== ctx.hookEditor;

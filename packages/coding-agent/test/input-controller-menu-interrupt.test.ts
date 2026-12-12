@@ -167,6 +167,38 @@ function mountMenu(
 
 const maintenanceCases = ["manual compact", "manual handoff", "retry", "loader cleanup", "handler cleanup"] as const;
 describe("autocomplete owns Escape before background work", () => {
+	for (const action of ["app.message.queue", "app.clipboard.pasteImage"] as const) {
+		test(`Escape dismisses # before ${action} during streaming`, async () => {
+			const h = createHarness("ctrl+x");
+			try {
+				h.session.isStreaming = true;
+				const shortcut = vi.fn(async () => true);
+				h.editor.setActionKeys(action, ["escape"]);
+				if (action === "app.message.queue") h.editor.onQueue = shortcut;
+				else h.editor.onPasteImage = shortcut;
+				h.editor.setAutocompleteProvider(
+					new PromptActionAutocompleteProvider([], process.cwd(), [
+						{ id: "test", label: "Test action", description: "Test", keywords: [], execute: () => {} },
+					]),
+				);
+				h.terminal.sendInput("Inspect this #");
+				for (let attempt = 0; attempt < 100 && !h.editor.isShowingAutocomplete(); attempt++) {
+					await Bun.sleep(10);
+				}
+				expect(h.editor.isShowingAutocomplete()).toBe(true);
+				h.terminal.sendInput("\x1b");
+				expect(h.editor.isShowingAutocomplete()).toBe(false);
+				expect(h.editor.getText()).toBe("Inspect this #");
+				expect(shortcut).not.toHaveBeenCalled();
+				expect(h.spies.abort).not.toHaveBeenCalled();
+				h.terminal.sendInput("\x1b");
+				expect(shortcut).toHaveBeenCalledTimes(1);
+			} finally {
+				h.close();
+			}
+		});
+	}
+
 	for (const { interrupt, clear, data } of [
 		{ interrupt: "ctrl+x", clear: "ctrl+c", data: "\x18" },
 		{ interrupt: "ctrl+c", clear: "ctrl+x", data: "\x03" },
