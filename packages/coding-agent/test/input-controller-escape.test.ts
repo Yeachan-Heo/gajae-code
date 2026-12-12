@@ -1938,6 +1938,55 @@ describe("InputController command palette", () => {
 		expect(ctx.pendingImages).toEqual([successorImage]);
 		expect(editor.addToHistory).not.toHaveBeenCalled();
 	});
+	it("does not restore an accepted follow-up on a later cancellation error", async () => {
+		const { ctx, editor, spies } = createContext();
+		ctx.withLocalSubmission = async (_text, submit) => submit();
+		editor.setText("already admitted");
+		const error = Object.assign(new Error("cancelled"), { name: "PromptPreflightCancelledError" });
+		spies.prompt.mockImplementation(async (_text, options) => {
+			options.onPreflightAccepted();
+			throw error;
+		});
+		await expect(new InputController(ctx).handleFollowUp()).rejects.toBe(error);
+		expect(editor.getText()).toBe("");
+	});
+	it("hands back a follow-up when its hook outlasts the stream and fresh preflight is cancelled", async () => {
+		const { ctx, editor, spies } = createContext();
+		ctx.withLocalSubmission = async (_text, submit) => submit();
+		const hookEntered = Promise.withResolvers<void>();
+		const hookRelease = Promise.withResolvers<void>();
+		const emitInput = vi.fn(async (text: string) => {
+			hookEntered.resolve();
+			await hookRelease.promise;
+			return { text: `prefix: ${text}` };
+		});
+		Object.assign(ctx.session, {
+			isStreaming: true,
+			extensionRunner: { hasHandlers: () => true, getShortcuts: () => [], emitInput },
+		});
+		const original = { type: "image" as const, data: "b2xk", mimeType: "image/png" };
+		const newer = { ...original, data: "bmV3" };
+		editor.setText("inspect [image 2]");
+		ctx.pendingImages = [newer, original];
+		spies.prompt.mockImplementation(async () => {
+			expect(editor.getText()).toBe("");
+			editor.setText("new [image 1]");
+			ctx.pendingImages = [newer];
+			throw Object.assign(new Error("cancelled"), { name: "PromptPreflightCancelledError" });
+		});
+		const pending = new InputController(ctx).handleFollowUp();
+		await hookEntered.promise;
+		Object.assign(ctx.session, { isStreaming: false });
+		hookRelease.resolve();
+		await pending;
+		expect(emitInput).toHaveBeenCalledTimes(1);
+		expect(spies.prompt).toHaveBeenCalledWith("prefix: inspect [image 2]", {
+			images: [original],
+			onPreflightAccepted: expect.any(Function),
+		});
+		expect(editor.getText()).toBe("inspect [image 1]\n\nnew [image 2]");
+		expect(ctx.pendingImages).toEqual([original, newer]);
+	});
 	for (const mode of ["steer", "followUp"] as const) {
 		it(`reapplies the input hook only once after cancelling a compaction ${mode}`, async () => {
 			const { ctx, editor, spies } = createContext();

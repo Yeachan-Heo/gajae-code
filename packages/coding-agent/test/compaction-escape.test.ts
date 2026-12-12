@@ -63,6 +63,7 @@ async function runScenario(
 		activeSubmission?: boolean;
 		newerDraft?: boolean;
 		swapMarkers?: boolean;
+		freshFollowUp?: boolean;
 		hookVeto?: boolean;
 		unwindBatch?: "beforeFlush" | "afterFlush";
 		handbackMode?: "steer" | "followUp";
@@ -374,10 +375,18 @@ async function runScenario(
 			expect(submission.images).toEqual(options.swapMarkers ? [images[1], images[0]] : images);
 			return submission;
 		}
+		function submitActive(active: InteractiveMode) {
+			if (!options.freshFollowUp) {
+				return prepareActive(active).then(submission => submitInteractiveInput(active, session, submission));
+			}
+			active.editor.setText(original);
+			active.pendingImages = [...images];
+			return new InputController(active).handleFollowUp();
+		}
 		const prompt = options.manual
 			? new CommandController(ctx).executeCompaction()
 			: mode
-				? submitInteractiveInput(mode, session, await prepareActive(mode))
+				? submitActive(mode)
 				: session.prompt("perform the task");
 		await compactEntered.promise;
 		expect(session.isCompacting).toBe(true);
@@ -472,12 +481,16 @@ async function runScenario(
 			);
 			expect(mode.hasPendingSubmission()).toBe(false);
 			expect(mode.optimisticUserMessageSignature).toBeUndefined();
-			expect(reconciled).toBe(1);
+			expect(reconciled).toBe(options.freshFollowUp ? 0 : 1);
 			if (options.newerDraft || options.swapMarkers) {
 				const retry = new InputController(mode);
 				const sent: InteractiveModeContext["pendingImages"][] = [];
 				mode.onInputCallback = submission => {
-					if (options.swapMarkers) expect(submission.text).toBe(submissionText);
+					if (options.swapMarkers) {
+						expect(submission.text).toBe(
+							options.queue ? `${submissionText}\n\nqueued during compaction` : submissionText,
+						);
+					}
 					sent.push(submission.images ?? []);
 				};
 				await retry.submitText(mode.editor.getText(), { ownsComposer: true, editor: mode.editor });
@@ -570,6 +583,16 @@ test("preflight Esc retries a sparse attachment before the newer draft without r
 
 test("preflight Esc restores original attachments and retry applies the prefix and image swap once", async () => {
 	await runScenario("swapped-markers", { preflight: true, activeSubmission: true, swapMarkers: true });
+}, 20000);
+
+test("fresh follow-up preflight Esc restores the original attachments ahead of queued text", async () => {
+	await runScenario("fresh-follow-up", {
+		preflight: true,
+		activeSubmission: true,
+		freshFollowUp: true,
+		swapMarkers: true,
+		queue: "followUp",
+	});
 }, 20000);
 
 test("a hook veto skips estimated preflight compaction without cancelling the prompt", async () => {

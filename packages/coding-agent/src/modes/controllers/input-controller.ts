@@ -43,6 +43,8 @@ import {
 	imageReferenceNumbers,
 	locatePastedImageReferenceAroundCursor,
 	parsePastedImagePaths,
+	remapImageReferences,
+	restoreSubmittedImageReferences,
 } from "../../utils/pasted-image-path";
 import { invalidateSessionTitleGeneration } from "../../utils/session-title-generation";
 import { generateSessionTitle, setSessionTerminalTitle } from "../../utils/title-generator";
@@ -121,6 +123,19 @@ type InputExtensionResult =
 			originalDraft?: SubmittedUserInput["originalDraft"];
 			effectiveImages: InteractiveModeContext["pendingImages"];
 	  };
+
+/** Esc may already have returned queued input to the editor. Keep it after the unadmitted draft. */
+export function restorePreflightDraft(
+	ctx: InteractiveModeContext,
+	input: Pick<SubmittedUserInput, "text" | "images" | "originalDraft" | "imageSlots">,
+): void {
+	const original = input.originalDraft ?? input;
+	const images = original.images ?? [];
+	const submitted = restoreSubmittedImageReferences(original.text, input.imageSlots);
+	const draft = remapImageReferences(ctx.editor.getText(), number => number + images.length);
+	ctx.pendingImages = [...images, ...ctx.pendingImages];
+	ctx.editor.setText([submitted, draft].filter(Boolean).join("\n\n"));
+}
 
 export class InputController {
 	readonly actionRegistry: ActionRegistry<void>;
@@ -2177,16 +2192,36 @@ export class InputController {
 			return;
 		}
 
-		// Not streaming — just submit normally
+		// The input hook can outlast the stream. Like Enter, opt into rejection if
+		// Esc cancels the fresh prompt before admission, without rerunning the hook.
 		this.ctx.editor.addToHistory(text);
-		this.#clearFollowUpComposer(draft, pendingImages);
-		await this.#sendOrHandBack(draft, pendingImages, undefined, () =>
-			this.ctx.withLocalSubmission(
+		const cleared = this.#clearFollowUpComposer(draft, pendingImages);
+		let accepted = false;
+		try {
+			await this.ctx.withLocalSubmission(
 				text,
-				() => (images ? this.ctx.session.prompt(text, { images }) : this.ctx.session.prompt(text)),
+				() =>
+					this.ctx.session.prompt(text, {
+						images,
+						onPreflightAccepted: () => {
+							accepted = true;
+						},
+					}),
 				{ imageCount: images?.length ?? 0 },
-			),
-		);
+			);
+		} catch (error) {
+			if (!accepted && error instanceof Error && error.name === "PromptPreflightCancelledError") {
+				if (cleared && this.ctx.sessionManager.getSessionId() === submittedSessionId) {
+					const { originalDraft, imageSlots } = extensionResult;
+					restorePreflightDraft(this.ctx, { text, images, originalDraft, imageSlots });
+					this.ctx.updateEditorBorderColor();
+					this.ctx.ui.requestRender();
+				}
+				return;
+			}
+			if (!accepted && isUnsentTurnRefusal(error)) this.#handBackDraft(draft, pendingImages);
+			throw error;
+		}
 	}
 
 	/** Send editor text explicitly as a queued next-turn message. */
@@ -2499,10 +2534,11 @@ export class InputController {
 	 * extension can take a while, and the user may type a new draft or attach another image in
 	 * the meantime; that newer state must survive.
 	 */
-	#clearFollowUpComposer(draft: string, pendingImages: InteractiveModeContext["pendingImages"]): void {
-		if (!this.#composerStillHolds(draft, pendingImages)) return;
+	#clearFollowUpComposer(draft: string, pendingImages: InteractiveModeContext["pendingImages"]): boolean {
+		if (!this.#composerStillHolds(draft, pendingImages)) return false;
 		this.ctx.editor.setText("");
 		this.ctx.pendingImages = [];
+		return true;
 	}
 
 	/**

@@ -67,7 +67,7 @@ import type { LspStartupServerInfo } from "../tools";
 import { formatPhaseDisplayName } from "../tools/todo-write";
 import { copyToClipboard } from "../utils/clipboard";
 import type { EventBus } from "../utils/event-bus";
-import { remapImageReferences, restoreSubmittedImageReferences } from "../utils/pasted-image-path";
+import { restoreSubmittedImageReferences } from "../utils/pasted-image-path";
 import { getSessionAccentAnsi, getSessionAccentHex } from "../utils/session-color";
 import { popTerminalTitle, pushTerminalTitle, setSessionTerminalTitle } from "../utils/title-generator";
 import type { AssistantMessageComponent } from "./components/assistant-message";
@@ -109,7 +109,7 @@ import { CommandController } from "./controllers/command-controller";
 import { EventController } from "./controllers/event-controller";
 import { ExtensionUiController } from "./controllers/extension-ui-controller";
 import { GoalModeController } from "./controllers/goal-mode-controller";
-import { InputController } from "./controllers/input-controller";
+import { InputController, restorePreflightDraft } from "./controllers/input-controller";
 import { ModeGate } from "./controllers/mode-gate";
 import { PlanModeController } from "./controllers/plan-mode-controller";
 import { SelectorController } from "./controllers/selector-controller";
@@ -2822,13 +2822,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	handleRefusedSessionTurn(error: unknown, input: SubmittedUserInput): void {
 		const original = input.originalDraft ?? input;
 		if (error instanceof Error && error.name === "PromptPreflightCancelledError" && !input.customType) {
-			// Esc may already have returned queued input to the editor. Keep that draft
-			// after the unadmitted submission, including any newly attached images.
-			const images = original.images ?? [];
-			const submitted = restoreSubmittedImageReferences(original.text, input.imageSlots);
-			const draft = remapImageReferences(this.editor.getText(), number => number + images.length);
-			this.pendingImages = [...images, ...this.pendingImages];
-			this.editor.setText([submitted, draft].filter(Boolean).join("\n\n"));
+			restorePreflightDraft(this, input);
 			this.rebuildChatFromMessages("reconcile-same-transcript");
 			this.updateEditorChrome();
 			this.ui.requestRender();
