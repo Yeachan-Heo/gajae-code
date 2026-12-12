@@ -586,7 +586,7 @@ class DevinAcpBridge implements ProviderSessionState {
 	 */
 	#exitFailure(): Error | null {
 		if (this.#exitError) return this.#exitError;
-		const code = this.#proc.exitCode;
+		const code = this.#proc.exitCode ?? this.#proc.signalCode;
 		if (code === null) return null;
 		const tail = this.#stderrTail.trim();
 		return new Error(`Devin ACP process exited with code ${code}${tail.length > 0 ? `: ${tail}` : "."}`);

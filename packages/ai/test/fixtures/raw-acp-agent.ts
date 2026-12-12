@@ -77,6 +77,10 @@ function handle(frame: Frame): void {
 			else if (scenario === "burst-exit") {
 				finishPrompt(...Array<string>(BURST_EXIT_UPDATES).fill("x"));
 				process.exit(0);
+			} else if (scenario === "killed") {
+				process.stderr.write("boom detail\n");
+				write(textChunk("partial"));
+				process.kill(process.pid, "SIGKILL");
 			}
 			// One write, so the last update and the prompt response reach the client together.
 			else finishPrompt("a", "b", "c", "d");

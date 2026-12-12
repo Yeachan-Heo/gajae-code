@@ -1464,7 +1464,7 @@ class AntigravityAcpBridge implements ProviderSessionState {
 		if (this.#exitError) return this.#exitError;
 		const proc = this.#proc;
 		if (!proc) return null;
-		const code = proc.exitCode;
+		const code = proc.exitCode ?? proc.signalCode;
 		if (code === null) return null;
 		const tail = this.#stderrTail.trim();
 		return new Error(`Antigravity ACP process exited with code ${code}${tail.length > 0 ? `: ${tail}` : "."}`);
@@ -1553,7 +1553,7 @@ class AntigravityAcpBridge implements ProviderSessionState {
 		await acpChildExited(proc, connection);
 		if (this.#disposed || this.#proc !== proc) return;
 		const tail = this.#stderrTail.trim();
-		const code = proc.exitCode;
+		const code = proc.exitCode ?? proc.signalCode;
 		this.#exitError = new Error(
 			`Antigravity ACP process exited with code ${code ?? "unknown"}${tail.length > 0 ? `: ${tail}` : "."}`,
 		);

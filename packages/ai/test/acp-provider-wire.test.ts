@@ -80,4 +80,10 @@ describe.each(providers)("%s ACP client wire behaviour", (_name, run) => {
 	test("keeps the whole reply of an agent that exits right after it", async () => {
 		expect(text(await run("burst-exit"))).toBe("x".repeat(2000));
 	});
+
+	test("reports the signal and the stderr of an agent that was killed", async () => {
+		const message = await run("killed");
+		expect(message.stopReason).toBe("error");
+		expect(message.errorMessage).toContain("exited with code SIGKILL: boom detail");
+	});
 });
