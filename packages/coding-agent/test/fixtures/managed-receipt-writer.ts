@@ -69,11 +69,11 @@ if (mode === "orphan") {
 		if (Date.now() > deadline) throw new Error("Fixture barrier timeout");
 		await Bun.sleep(10);
 	}
-	let completedAppends = 0;
+	const appendedIds: string[] = [];
 	let failure: { name: string; message: string } | null = null;
 	try {
 		for (let i = 0; i < 20; i++) {
-			manager.appendModeChange("goal", {
+			const modeId = manager.appendModeChange("goal", {
 				goal: {
 					id: `goal-${lane}`,
 					objective: "Concurrent persistence",
@@ -84,8 +84,10 @@ if (mode === "orphan") {
 					updatedAt: i,
 				},
 			});
-			manager.appendMessage(makeAssistantMessage());
-			completedAppends += 2;
+			appendedIds.push(modeId);
+			const reply = makeAssistantMessage();
+			reply.content[0].text = `reply-${lane}-${i}`;
+			appendedIds.push(manager.appendMessage(reply));
 			await Bun.sleep(1);
 		}
 		await manager.flush();
@@ -97,16 +99,19 @@ if (mode === "orphan") {
 	}
 	const file = manager.getSessionFile()!;
 	const expected = manager.captureState().managedPersistExpectedIdentity;
+	const close = await manager.closeStrict();
 	const actual = fs.statSync(file, { bigint: true });
 	await Bun.write(
 		path.join(root, `result-${lane}.json`),
 		JSON.stringify({
-			completedAppends,
+			file,
+			completedAppends: appendedIds.length,
+			appendedIds,
+			close: close.kind,
 			failure,
 			expectedInode: String(expected?.ino),
 			actualInode: String(actual.ino),
 		}),
 	);
-	await manager.close().catch(() => {});
-	process.exitCode = failure ? 1 : 0;
+	process.exitCode = failure || close.kind !== "closed" ? 1 : 0;
 }
