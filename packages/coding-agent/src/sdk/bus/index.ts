@@ -5165,6 +5165,8 @@ export function createNotificationsExtension(
 		const id = sessionId(ctx);
 		const { settings, cfg, settingsAvailable } = resolveSettings(options.settings);
 		const notificationStatus = controller.query(ctx);
+		let identityFile = ctx.sessionManager.getSessionFile?.();
+		const ownsIdentity = () => identityFile === ctx.sessionManager.getSessionFile?.();
 		const notificationsEnabledForSession = notificationStatus.genericSessionEnabled;
 		const sdkEnabledForSession =
 			(options.sdkHostModeSupported ?? true) && shouldHostSdk(settings, isNotificationEligibleContext(ctx));
@@ -9865,7 +9867,9 @@ export function createNotificationsExtension(
 			// an ambient request ID must not unmute an ordinary dormant command.
 			let identityPublished =
 				lifecycleRequired ||
-				(notificationStatus.eligible && notificationStatus.genericEligibilitySource !== "hard_opt_out");
+				(ownsIdentity() &&
+					notificationStatus.eligible &&
+					notificationStatus.genericEligibilitySource !== "hard_opt_out");
 			if (identityPublished) emitSessionEvent(initializedRuntime, identityHeader);
 			const endpoint = await sdkRuntime.startTransport();
 			initializedRuntime.notificationOwnerState = "ready";
@@ -9922,11 +9926,13 @@ export function createNotificationsExtension(
 				return { status: "failed" };
 			}
 
-			if (identityPublished) server.pushFrame(JSON.stringify(identityHeader));
+			if (identityPublished && (lifecycleRequired || ownsIdentity()))
+				server.pushFrame(JSON.stringify(identityHeader));
 			let publishedSessionName = identityHeader.title;
 			const publishCurrentIdentity = () => {
 				if (runtime?.stopping || runtimes.get(id) !== runtime) return;
 				if (ctx.sessionManager.getSessionId() !== id) return;
+				if (!lifecycleRequired && !ownsIdentity()) return;
 				const sessionName = ctx.sessionManager.getSessionName();
 				if (identityPublished && (!sessionName || sessionName === publishedSessionName)) return;
 				const identity = {
@@ -10058,7 +10064,9 @@ export function createNotificationsExtension(
 			initializedRuntime.enableNotifications = () => {
 				const runtime = startedRuntime;
 				if (runtime.notificationsActive) return;
-				if (!identityPublished) publishCurrentIdentity();
+				// Only a fresh activation transfers ordinary title publication to a copy.
+				identityFile = ctx.sessionManager.getSessionFile?.();
+				publishCurrentIdentity();
 				ephemeralTurns.enable();
 				runtime.notificationsActive = true;
 				runtime.disposeAnswerSource = registerInteractiveAnswerSource(
@@ -10255,6 +10263,21 @@ export function createNotificationsExtension(
 		}
 	}
 
+	function suspendNotificationPolicy(runtime: SessionRuntime): void {
+		runtime.policyGeneration++;
+		runtime.policySuspended = true;
+		runtime.gatePresentations?.setPublicationSuspended(true);
+		runtime.redact = true;
+		runtime.verbosity = "lean";
+		runtime.stream = false;
+		for (const [toolCallId, tool] of runtime.inFlightTools) {
+			runtime.inFlightTools.set(toolCallId, {
+				toolName: tool.toolName,
+				...(tool.pendingPhase ? { pendingPhase: tool.pendingPhase } : {}),
+			});
+		}
+	}
+
 	const sessionRuntime: NotificationSessionRuntime<ExtensionContext> = {
 		isRunning: binding => {
 			const runtime = runtimes.get(binding.sessionId);
@@ -10314,21 +10337,7 @@ export function createNotificationsExtension(
 		refreshPolicy: (binding, policy) => {
 			const runtime = runtimes.get(binding.sessionId);
 			if (!runtime) return;
-			if (policy.mode === "provisional") {
-				runtime.policyGeneration++;
-				runtime.policySuspended = true;
-				runtime.gatePresentations?.setPublicationSuspended(true);
-				runtime.redact = true;
-				runtime.verbosity = "lean";
-				runtime.stream = false;
-				for (const [toolCallId, tool] of runtime.inFlightTools) {
-					runtime.inFlightTools.set(toolCallId, {
-						toolName: tool.toolName,
-						...(tool.pendingPhase ? { pendingPhase: tool.pendingPhase } : {}),
-					});
-				}
-				return;
-			}
+			if (policy.mode === "provisional") return suspendNotificationPolicy(runtime);
 			const wasPolicySuspended = runtime.policySuspended;
 			const redactionEnabled = policy.redact && !runtime.committedRedact;
 			runtime.policyGeneration++;
@@ -10615,8 +10624,10 @@ export function createNotificationsExtension(
 			// Keep the SDK lifecycle owner, but detach delivery before awaiting
 			// startup or reconciling a different transcript with the same header.
 			const current = runtimes.get(newId);
-			if (current?.notificationsActive && event.previousSessionFile !== ctx.sessionManager.getSessionFile?.()) {
-				await stopSession(newId, "notifications", current);
+			if (current && event.previousSessionFile !== ctx.sessionManager.getSessionFile?.()) {
+				// Inbound authority may already exist even without active local adapters.
+				suspendNotificationPolicy(current);
+				if (current.notificationsActive) await stopSession(newId, "notifications", current);
 			}
 			const pendingStartup = sessionStartPromises.get(newId);
 			if (pendingStartup) {

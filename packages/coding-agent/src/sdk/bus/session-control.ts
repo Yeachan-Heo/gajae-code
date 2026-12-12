@@ -32,6 +32,13 @@ function consentKey(binding: BoundNotificationSession): string {
 	return JSON.stringify([binding.sessionId, binding.sessionFile]);
 }
 
+function isCurrentTranscript(binding: BoundNotificationSession): boolean {
+	const manager = binding.context.sessionManager;
+	return (
+		manager.getSessionId() === binding.sessionId && (manager.getSessionFile?.() ?? undefined) === binding.sessionFile
+	);
+}
+
 export type NotificationEndpointStartResult = "started" | "already" | "disabled" | "failed";
 /**
  * Outcome of the Telegram daemon preflight.
@@ -241,6 +248,7 @@ export class NotificationSessionController {
 				if (preserveSafeSibling && runtime?.isolateTelegram) {
 					this.#blockedRuntimeSessions.add(binding.sessionId);
 					const outcome = await runtime.isolateTelegram(binding);
+					if (!isCurrentTranscript(binding)) return false;
 					if (outcome === "started" || outcome === "already") {
 						this.#blockedRuntimeSessions.delete(binding.sessionId);
 						const cfg = this.#getConfig();
@@ -404,45 +412,32 @@ export class NotificationSessionController {
 
 			const current = this.#status(binding, cfg, runtime);
 			if (!current.genericSessionEnabled || !this.#isCurrentConfig(cfg)) continue;
-			this.#refreshPolicy(
-				runtime,
-				binding,
-				{
-					redact: cfg.redact,
-					verbosity: cfg.verbosity,
-					stream: resolveGenericNotificationStreamPolicy({
-						cfg,
-						env: this.#env,
-						genericSessionEnabled: current.genericSessionEnabled,
-					}).enabled,
-				},
-				"committed",
-			);
+			if (!isCurrentTranscript(binding)) return { outcome: "disabled", status: current };
+			// Committing opens daemon inbound independently of adapter activation.
+			// Keep the provisional fence across a joined or cold startup.
 			const outcome = current.running ? "already" : await runtime.start(binding);
-			// start() may have created a cold runtime after the first committed refresh.
-			// Reapply the stable policy before activate() exposes any notification output.
-			this.#refreshPolicy(
-				runtime,
-				binding,
-				{
-					redact: cfg.redact,
-					verbosity: cfg.verbosity,
-					stream: resolveGenericNotificationStreamPolicy({
-						cfg,
-						env: this.#env,
-						genericSessionEnabled: current.genericSessionEnabled,
-					}).enabled,
-				},
-				"committed",
-			);
+			if (!isCurrentTranscript(binding)) return { outcome: "disabled", status: this.#query(binding) };
 			if (!this.#isCurrentConfig(cfg)) {
-				this.#refreshPolicy(runtime, binding, { redact: true, verbosity: "lean", stream: false }, "provisional");
 				const stopped = runtime.isRunning(binding) ? await runtime.stop(binding) : true;
 				if (!stopped || runtime.isRunning(binding)) {
 					return { outcome: "failed", status: this.#status(binding, this.#getConfig(), runtime) };
 				}
 				continue;
 			}
+			this.#refreshPolicy(
+				runtime,
+				binding,
+				{
+					redact: cfg.redact,
+					verbosity: cfg.verbosity,
+					stream: resolveGenericNotificationStreamPolicy({
+						cfg,
+						env: this.#env,
+						genericSessionEnabled: current.genericSessionEnabled,
+					}).enabled,
+				},
+				"committed",
+			);
 			runtime.activate?.(binding);
 			const afterStart = this.#status(binding, cfg, runtime);
 			if (!afterStart.genericSessionEnabled) {

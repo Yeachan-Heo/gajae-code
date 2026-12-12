@@ -196,7 +196,6 @@ test("commits the stable policy before activating a cold runtime", async () => {
 	expect(policies).toEqual([
 		{ redact: true, stream: false, mode: "provisional" },
 		{ redact: false, stream: true, mode: "committed" },
-		{ redact: false, stream: true, mode: "committed" },
 	]);
 	expect(activated).toBe(1);
 });
@@ -818,6 +817,38 @@ describe("NotificationSessionController", () => {
 			await rm(cwd, { recursive: true, force: true });
 		}
 	}, 30_000);
+
+	test("keeps inbound provisional through pending startup and rejects a stale same-ID commit", async () => {
+		const controller = new NotificationSessionController({
+			eligible: true,
+			getConfig: telegramConfig,
+			env: { GJC_NOTIFICATIONS: "0" },
+		});
+		const { context } = createContext();
+		let file = "/workspace/original.jsonl";
+		context.sessionManager.getSessionFile = () => file;
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const events: string[] = [];
+		controller.attachRuntime({
+			...createRuntime([]),
+			start: async () => {
+				entered.resolve();
+				await release.promise;
+				return "started";
+			},
+			refreshPolicy: (_, policy) => events.push(policy.mode),
+			activate: () => events.push("activated"),
+		});
+		const enabling = controller.setLocalEnabled(context, true);
+		await entered.promise;
+		file = "/workspace/copy.jsonl";
+		expect(events).toEqual(["provisional"]);
+		release.resolve();
+		expect((await enabling).outcome).toBe("disabled");
+		expect(events).toEqual(["provisional"]);
+		expect(controller.query(context).genericEligibilitySource).toBe("hard_opt_out");
+	});
 
 	test("snapshots consent before a queued opt-in and restores it only for the original transcript", async () => {
 		const controller = new NotificationSessionController({

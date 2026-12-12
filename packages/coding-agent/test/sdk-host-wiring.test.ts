@@ -2317,6 +2317,7 @@ test("/notify on under GJC_NOTIFICATIONS=0 requires fresh consent after /new or 
 			...(base.sessionManager as object),
 			getSessionId: () => activeId,
 			getSessionFile: () => activeFile,
+			getSessionName: () => (activeFile === copy ? "Private copy" : activeId === first ? "Original" : "New session"),
 			getCwd: () => cwd,
 		},
 		ui: { notify: () => {} },
@@ -2332,11 +2333,19 @@ test("/notify on under GJC_NOTIFICATIONS=0 requires fresh consent after /new or 
 		async () => "attached",
 		controller,
 	);
+	const push = spyOn(NotificationServer.prototype, "pushFrame");
+	const titles = () =>
+		push.mock.calls
+			.map(([frame]) => JSON.parse(frame))
+			.filter(frame => frame.type === "identity_header")
+			.map(frame => frame.title);
 	try {
 		await handlers.get("session_start")!({ type: "session_start" }, ctx);
+		expect(titles()).toEqual([]);
 		const notify = commands.get("notify")!;
 		await notify.handler("on", ctx);
 		expect((await controller.reconcileCurrentSession(ctx)).status.running).toBe(true);
+		expect(titles()).toEqual(["Original"]);
 		activeFile = copy;
 		await handlers.get("session_switch")!(
 			{ type: "session_switch", reason: "resume", previousSessionFile: original },
@@ -2344,6 +2353,9 @@ test("/notify on under GJC_NOTIFICATIONS=0 requires fresh consent after /new or 
 		);
 		expect(controller.query(ctx)).toMatchObject({ genericEligibilitySource: "hard_opt_out", running: false });
 		expect(getAskAnswerSource(first)).toBeUndefined();
+		// Allow the 250ms session-name observer to sample the unconsented copy.
+		await Bun.sleep(500);
+		expect(titles()).toEqual(["Original"]);
 		activeFile = original;
 		await handlers.get("session_switch")!(
 			{ type: "session_switch", reason: "resume", previousSessionFile: copy },
@@ -2359,9 +2371,12 @@ test("/notify on under GJC_NOTIFICATIONS=0 requires fresh consent after /new or 
 			running: false,
 		});
 		expect(getAskAnswerSource(next)).toBeUndefined();
+		expect(titles()).toEqual(["Original"]);
 		await notify.handler("on", ctx);
 		expect(controller.query(ctx).genericSessionEnabled).toBe(true);
+		await waitFor(() => titles().includes("New session"), "opted-in session title");
 	} finally {
+		push.mockRestore();
 		await handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx);
 	}
 }, 30_000);
