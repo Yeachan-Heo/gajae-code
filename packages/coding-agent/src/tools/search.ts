@@ -333,7 +333,7 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 						? INTERNAL_TOTAL_CAP
 						: Math.min(INTERNAL_TOTAL_CAP, this.options.totalMatchLimit + 1);
 				const ignoreCase = i ?? false;
-				const useGitignore = gitignore ?? true;
+				const useGitignore = this.session.skipIgnoreFiles === true ? false : (gitignore ?? true);
 				const patternHasNewline = normalizedPattern.includes("\n") || normalizedPattern.includes("\\n");
 				const effectiveMultiline = patternHasNewline;
 

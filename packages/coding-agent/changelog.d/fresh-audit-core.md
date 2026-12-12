@@ -1,0 +1,5 @@
+### Added
+
+- Added `/fresh-audit [--model <pattern>] [focus]` to check a session's premise with the bundled `critic` in a fresh, isolated context. The runtime builds and hashes a bundle from verbatim user requests and their images, tool calls and bounded outcomes, referenced artifact paths, and changes in transcript evidence since the previous audit. User `!` and `$` commands are evidence, but `!!` and `$$` commands are not. It leaves out assistant prose and reasoning, masks configured secrets before serialization, and refuses request images while masking is active.
+- The critic can inspect workspace files through read-only `read`, `search`, and `find` tools, without shell or network access. While masking is active, images returned by the critic's tools are replaced with a text placeholder before reaching the model. An explicit model override pins the audit to one available, authenticated model.
+- The completed audit is saved as an `artifact://` record. The TUI shows the verdict and shares it with the session's agent only by explicit choice. SDK hosts can use the exported audit helpers. The command is unavailable over ACP.

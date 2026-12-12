@@ -14,6 +14,15 @@ import type { KeybindingsManager } from "../../config/keybindings";
 import { clearClaudePluginRootsCache } from "../../discovery/helpers";
 import { loadCustomShare } from "../../export/custom-share";
 import type { CompactOptions } from "../../extensibility/extensions/types";
+import {
+	FRESH_AUDIT_SHARED_MESSAGE_TYPE,
+	type FreshAuditResult,
+	isFreshAuditRunning,
+	parseFreshAuditArgs,
+	renderFreshAuditMarkdown,
+	runFreshAudit,
+} from "../../fresh-audit/audit";
+import { FRESH_AUDIT_ENTRY_TYPE, type FreshAuditEntryData } from "../../fresh-audit/evidence";
 import type { HindsightApi, HindsightSessionState } from "../../hindsight";
 import { BashExecutionComponent } from "../../modes/components/bash-execution";
 import { BorderedLoader } from "../../modes/components/bordered-loader";
@@ -1708,6 +1717,105 @@ export class CommandController {
 			}
 			releaseActivityIndicator();
 		}
+	}
+
+	async handleFreshAuditCommand(args: string): Promise<void> {
+		const parsed = parseFreshAuditArgs(args);
+		if (parsed.kind === "error") {
+			this.ctx.showError(parsed.message);
+			return;
+		}
+		if (this.ctx.session.isStreaming) {
+			this.ctx.showWarning("Wait for the current response to finish or abort it before running /fresh-audit.");
+			return;
+		}
+		const session = this.ctx.session;
+		if (isFreshAuditRunning(session)) {
+			this.ctx.showWarning("A fresh audit is already running in this session.");
+			return;
+		}
+
+		const releaseActivityIndicator = suspendInteractiveActivityIndicator(this.ctx);
+		const abortController = new AbortController();
+		const originalOnEscape = this.ctx.editor.onEscape;
+		this.ctx.editor.onEscape = () => {
+			abortController.abort();
+		};
+		const auditLoader = new Loader(
+			this.ctx.ui,
+			spinner => theme.fg("accent", spinner),
+			text => theme.fg("muted", text),
+			"Running fresh audit with an isolated critic… (esc to cancel)",
+			getSymbolTheme().spinnerFrames,
+		);
+		this.ctx.statusContainer.addChild(auditLoader);
+		this.ctx.ui.requestRender();
+
+		let audit: FreshAuditResult;
+		try {
+			audit = await runFreshAudit(session, {
+				model: parsed.model,
+				focus: parsed.focus,
+				signal: abortController.signal,
+			});
+		} catch (error) {
+			if (this.ctx.isStopped?.()) return;
+			if (abortController.signal.aborted) {
+				this.ctx.showError("Fresh audit cancelled");
+			} else {
+				const message = error instanceof Error ? error.message : String(error);
+				this.ctx.showError(`Fresh audit failed: ${operatorErrorMessage(error, message)}`);
+			}
+			return;
+		} finally {
+			auditLoader.stop();
+			if (!this.ctx.isStopped?.()) {
+				this.ctx.statusContainer.clear();
+				this.ctx.editor.onEscape = originalOnEscape;
+			}
+			releaseActivityIndicator();
+		}
+		if (this.ctx.isStopped?.()) return;
+
+		const markdown = renderFreshAuditMarkdown(audit);
+		showMarkdownPanel(this.ctx, "Fresh audit", markdown);
+		const shareOption = "Share the audit with the agent";
+		const choice = await this.ctx.showHookSelector(`Fresh audit verdict: ${audit.record.verdict.verdict}`, [
+			shareOption,
+			"Continue without sharing",
+		]);
+		if (this.ctx.isStopped?.()) return;
+		if (choice === shareOption) {
+			try {
+				const onBranch =
+					this.ctx.session === session &&
+					session.sessionManager.getSessionId() === audit.record.sourceSessionId &&
+					session.sessionManager.getBranch().some(entry => {
+						if (entry.type !== "custom" || entry.customType !== FRESH_AUDIT_ENTRY_TYPE) return false;
+						const data = entry.data as FreshAuditEntryData | undefined;
+						return data?.artifact === audit.artifact && data.bundleHash === audit.record.bundleHash;
+					});
+				if (!onBranch || session.isStreaming) {
+					throw new Error("The audited branch is no longer active or a response is streaming.");
+				}
+				await session.sendCustomMessage(
+					{
+						customType: FRESH_AUDIT_SHARED_MESSAGE_TYPE,
+						content: markdown,
+						display: true,
+						attribution: "user",
+					},
+					{ deliverAs: "nextTurn" },
+				);
+				if (this.ctx.isStopped?.()) return;
+				this.ctx.rebuildChatFromMessages("reconcile-same-transcript");
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				this.ctx.showError(`Could not share ${audit.artifact}: ${operatorErrorMessage(error, message)}`);
+				return;
+			}
+		}
+		this.ctx.showStatus(`Fresh audit saved to ${audit.artifact}.`);
 	}
 
 	async handleContributionPrepCommand(customInstructions?: string): Promise<void> {
