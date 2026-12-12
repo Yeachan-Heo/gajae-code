@@ -23,6 +23,12 @@ function row(provider: string, id: string): Model {
 }
 
 const entry = { name: "Twin", tool_call: true, cost: { input: 0, output: 4 }, limit: { context: 8192, output: 1024 } };
+const routerEntry = {
+	id: "vendor/new",
+	context_length: 8192,
+	top_provider: { max_completion_tokens: 1024 },
+	supported_parameters: ["tools"],
+};
 const seed = `${JSON.stringify(
 	{
 		mistral: { kept: row("mistral", "kept") },
@@ -157,16 +163,7 @@ describe("generate-models --only", () => {
 		const file = dir.join("models.json");
 		await Bun.write(file, "{}");
 		const requests = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected request"));
-		const data = [
-			{
-				id: "vendor/new",
-				name: "New",
-				context_length: 8192,
-				top_provider: { max_completion_tokens: 1024 },
-				supported_parameters: ["tools"],
-				pricing: { prompt: "0.000002", completion: "0.000003" },
-			},
-		];
+		const data = [{ ...routerEntry, pricing: { prompt: "0.000002", completion: "0.000003" } }];
 		for (const rows of [data, data, []]) {
 			requests.mockResolvedValueOnce(Response.json({})).mockResolvedValueOnce(Response.json({ data: rows }));
 		}
@@ -180,12 +177,36 @@ describe("generate-models --only", () => {
 		expect(await Bun.file(file).text()).toBe(first);
 	});
 
+	it("requires both OpenRouter rates for the whole selection but accepts explicit zeroes", async () => {
+		await using dir = await TempDir.create();
+		const file = dir.join("models.json");
+		await Bun.write(file, seed);
+		await fs.utimes(file, 1, 1);
+		const requests = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected request"));
+		// A filtered row with the same ID must not supply prices for the tool-capable row.
+		const filtered = { ...routerEntry, supported_parameters: [], pricing: { prompt: "1", completion: "2" } };
+		const generate = (pricing: Record<string, number | string>) => {
+			requests.mockResolvedValueOnce(Response.json({ openai: { models: { good: entry } } }));
+			requests.mockResolvedValueOnce(Response.json({ data: [{ ...routerEntry, pricing }, filtered] }));
+			return generateModels(["--only", "openai/good", "--only", "openrouter/vendor/new"], file);
+		};
+		await expect(generate({ completion: "0.000003" })).rejects.toThrow(/openrouter\/vendor\/new.*pricing/);
+		await expect(generate({ prompt: "0.000002" })).rejects.toThrow(/openrouter\/vendor\/new.*pricing/);
+		expect(await Bun.file(file).text()).toBe(seed);
+		expect((await fs.stat(file)).mtimeMs).toBe(1000);
+		await generate({ prompt: "0", completion: 0 });
+		const catalog: Catalog = await Bun.file(file).json();
+		expect(catalog.openrouter["vendor/new"].cost).toMatchObject({ input: 0, output: 0 });
+		expect(catalog.openai.good.id).toBe("good");
+	});
+
 	it("rejects ambiguous and inherited provider inputs", () => {
 		const keys = new Set(["alpha/new"]);
 		const target = row("alpha", "new");
-		expect(() => validateSelection(keys, new Map(), [], [target, target])).toThrow(/found 2/);
+		const rates = new Map([["alpha/new", target.cost]]);
+		expect(() => validateSelection(keys, new Map(), [], [target, target], rates)).toThrow(/found 2/);
 		expect(() =>
-			validateSelection(keys, new Map(), [row("beta", "new")], [{ ...target, maxTokens: UNK_MAX_TOKENS }]),
+			validateSelection(keys, new Map(), [row("beta", "new")], [{ ...target, maxTokens: UNK_MAX_TOKENS }], rates),
 		).toThrow(/beta\/new/);
 	});
 

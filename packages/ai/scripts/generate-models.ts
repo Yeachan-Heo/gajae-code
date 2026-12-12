@@ -38,10 +38,12 @@ import { getGitLabDuoModels } from "../src/providers/gitlab-duo";
 import { kiroApiStaticModels } from "../src/providers/kiro-api-key";
 import { JWT_CLAIM_PATH } from "../src/providers/openai-codex/constants";
 import type { Model, OpenAICompat } from "../src/types";
+import { toNumber } from "../src/utils";
 import { fetchCodexModels } from "../src/utils/discovery/codex";
 import type { OAuthProvider } from "../src/utils/oauth/types";
 import {
 	type Catalog,
+	type EndpointRates,
 	parseModelSelection,
 	renderSelection,
 	selectionDescriptors,
@@ -641,7 +643,7 @@ async function resolveProviderApiKey(providerId: string, catalog: CatalogDiscove
 
 async function fetchProviderModelsFromCatalog(
 	descriptor: CatalogProviderDescriptor,
-	freshOnly: boolean,
+	rates?: EndpointRates,
 ): Promise<Model[]> {
 	const apiKey = await resolveProviderApiKey(descriptor.providerId, descriptor.catalogDiscovery);
 
@@ -652,10 +654,19 @@ async function fetchProviderModelsFromCatalog(
 
 	try {
 		console.log(`Fetching models from ${descriptor.catalogDiscovery.label} model manager...`);
-		const manager = createModelManager(descriptor.createModelManagerOptions({ apiKey }));
+		const manager = createModelManager(
+			descriptor.createModelManagerOptions({
+				apiKey,
+				onModelPricing:
+					rates &&
+					((id, input, output) => {
+						rates.set(`${descriptor.providerId}/${id}`, { input: toNumber(input), output: toNumber(output) });
+					}),
+			}),
+		);
 		const result = await manager.refresh("online");
 		// An online refresh can still include cached and static rows.
-		const fresh = freshOnly ? new Set(result.fetched ? result.dynamicModelIds : []) : undefined;
+		const fresh = rates ? new Set(result.fetched ? result.dynamicModelIds : []) : undefined;
 		const models = result.models.filter(
 			model => model.provider === descriptor.providerId && (!fresh || fresh.has(model.id)),
 		);
@@ -766,11 +777,7 @@ export function restoreSeedLimits(models: Model[], seedLimits: Map<string, SeedL
 	});
 }
 
-function applyGlobalModelsDevFallback(
-	models: readonly Model[],
-	modelsDevModels: readonly Model[],
-	only?: ReadonlySet<string>,
-): Model[] {
+function applyGlobalModelsDevFallback(models: readonly Model[], modelsDevModels: readonly Model[]): Model[] {
 	const providerScopedKeys = new Set(modelsDevModels.map(model => `${model.provider}/${model.id}`));
 	const globalReferences = createGlobalModelsDevReferenceMap(modelsDevModels);
 	return models.map(model => {
@@ -785,9 +792,6 @@ function applyGlobalModelsDevFallback(
 		// For provider-specific models (kiro, junie, etc.), only inherit limits to preserve
 		// their own capability definitions and naming.
 		if (model.provider === "openai-codex") {
-			if (only?.has(`${model.provider}/${model.id}`)) {
-				console.log(`${model.provider}/${model.id} uses metadata from ${reference.provider}/${reference.id}`);
-			}
 			return {
 				...model,
 				name: reference.name,
@@ -826,7 +830,7 @@ function hasBillableCost(cost: Model["cost"]): boolean {
 	return cost.input !== 0 || cost.output !== 0 || cost.cacheRead !== 0 || cost.cacheWrite !== 0;
 }
 
-function applyCodexPricingFallback(models: readonly Model[], only?: ReadonlySet<string>): Model[] {
+function applyCodexPricingFallback(models: readonly Model[]): Model[] {
 	const openAIModels = new Map(
 		models
 			.filter(model => model.provider === "openai" && hasBillableCost(model.cost))
@@ -844,9 +848,6 @@ function applyCodexPricingFallback(models: readonly Model[], only?: ReadonlySet<
 		const openAICost = openAIModels.get(model.id);
 		if (!openAICost) {
 			return model;
-		}
-		if (only?.has(`${model.provider}/${model.id}`)) {
-			console.log(`${model.provider}/${model.id} uses pricing from openai/${model.id}`);
 		}
 
 		return {
@@ -982,6 +983,7 @@ export async function generateModels(args: string[], catalogPath = path.join(pac
 	const prevModelsJson: Catalog = JSON.parse(text);
 	// Fetch models from dynamic sources
 	const raw = only ? new Map<Model, ModelsDevModel>() : undefined;
+	const rates: EndpointRates = new Map();
 	const modelsDevModels = await loadModelsDevData(raw);
 	// In selected mode, never look up credentials for unrelated providers or for keys already supplied by models.dev.
 	const pending = new Set(only);
@@ -994,7 +996,7 @@ export async function generateModels(args: string[], catalogPath = path.join(pac
 		await Promise.all(
 			PROVIDER_DESCRIPTORS.filter(isCatalogDescriptor)
 				.filter(descriptor => needsDiscovery(descriptor.providerId))
-				.map(descriptor => fetchProviderModelsFromCatalog(descriptor, !!only)),
+				.map(descriptor => fetchProviderModelsFromCatalog(descriptor, only && rates)),
 		)
 	).flat();
 	// Static providers cannot supply a fresh key. Their existing rows still come from the seed.
@@ -1008,13 +1010,14 @@ export async function generateModels(args: string[], catalogPath = path.join(pac
 		allModels.push(CLOUDFLARE_FALLBACK_MODEL);
 	}
 
-	const codexModels = needsDiscovery("openai-codex") ? await fetchCodexDiscoveryModels() : [];
+	// Codex discovery supplies no prices of its own.
+	const codexModels = only ? [] : await fetchCodexDiscoveryModels();
 	if (codexModels.length > 0) {
 		console.log(`Added ${codexModels.length} models from OpenAI code discovery`);
 		allModels.push(...codexModels);
 	}
 	if (only && raw) {
-		validateSelection(only, raw, modelsDevModels, [...catalogProviderModels, ...codexModels]);
+		validateSelection(only, raw, modelsDevModels, catalogProviderModels, rates);
 	}
 
 	// Merge previous models.json entries as fallback for any provider/model
@@ -1045,9 +1048,9 @@ export async function generateModels(args: string[], catalogPath = path.join(pac
 	}
 	allModels = allModels.filter(model => !isRetiredBundledModel(model));
 
-	allModels = applyGlobalModelsDevFallback(allModels, modelsDevModels, only);
+	allModels = applyGlobalModelsDevFallback(allModels, modelsDevModels);
 	allModels = applyPremiumMultiplierOverrides(allModels);
-	allModels = applyCodexPricingFallback(allModels, only);
+	allModels = applyCodexPricingFallback(allModels);
 	allModels = applyClaudeOpusVisionCorrections(allModels);
 	injectCodexGpt6Models(allModels);
 	injectAlibabaTokenPlanModels(allModels);

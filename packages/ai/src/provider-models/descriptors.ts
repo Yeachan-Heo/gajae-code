@@ -12,6 +12,7 @@ import {
 	alibabaTokenPlanModelManagerOptions,
 	anthropicModelManagerOptions,
 	bizrouterModelManagerOptions,
+	type CatalogPricingSource,
 	cerebrasModelManagerOptions,
 	cloudflareAiGatewayModelManagerOptions,
 	commandCodeModelManagerOptions,
@@ -78,7 +79,9 @@ export interface CatalogDiscoveryConfig {
 /** Unified provider descriptor used by both runtime discovery and catalog generation. */
 export interface ProviderDescriptor {
 	providerId: KnownProvider;
-	createModelManagerOptions(config: { apiKey?: string; baseUrl?: string }): ModelManagerOptions<Api>;
+	createModelManagerOptions(
+		config: { apiKey?: string; baseUrl?: string } & CatalogPricingSource,
+	): ModelManagerOptions<Api>;
 	/** Preferred model ID when no explicit selection is made. */
 	defaultModel: string;
 	/** When true, the runtime creates a model manager even without a valid API key (e.g. ollama). */

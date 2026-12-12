@@ -674,7 +674,9 @@ From the repository root, use an exact catalog key to generate only the new entr
 bun run generate-models --only provider/model-id --only provider/vendor/model-id
 ```
 
-The generator checks models.dev first and tries endpoint discovery for selected providers with missing keys. Cached, seeded and injected rows alone cannot satisfy a selection. If a requested key is unavailable, ambiguous, missing required prices or limits, or needs an unselected new promotion target, the command fails before writing. Existing rows keep their original text and order. The command reports field changes for review.
+The generator checks models.dev first, then tries endpoint discovery for selected providers with missing keys. The source must report both input and output prices. Explicit zeroes are valid. Endpoints that only list IDs or inherit pricing, including the Codex catalog, cannot supply a new key on their own.
+
+If a requested key is unavailable, ambiguous, missing required prices or limits, or needs an unselected new promotion target, the whole selection fails before writing. Existing rows keep their original text and order. The command reports field changes for review.
 
 Run the usual pricing and autorouting checks for additions. Running `bun run generate-models` without arguments still refreshes the entire catalog.
 

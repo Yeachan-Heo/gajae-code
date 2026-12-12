@@ -11,6 +11,7 @@ import type { Model, ModelCost } from "../src/types";
 import { isSafeCatalogModelId } from "../src/utils/discovery/openai-compatible";
 
 export type Catalog = Record<string, Record<string, Model>>;
+export type EndpointRates = Map<string, { input?: number; output?: number }>;
 
 function keyOf(model: Model): string {
 	return `${model.provider}/${model.id}`;
@@ -59,6 +60,7 @@ export function validateSelection(
 	raw: Map<Model, ModelsDevModel>,
 	modelsDev: Model[],
 	discovered: Model[],
+	rates: EndpointRates,
 ): void {
 	for (const key of keys) {
 		const mapped = modelsDev.filter(row => keyOf(row) === key);
@@ -66,7 +68,7 @@ export function validateSelection(
 		if (matches.length !== 1) throw new Error(`${key}: expected one fresh source, found ${matches.length}`);
 		const model = matches[0];
 		const source = raw.get(model);
-		const cost = source ? source.cost : model.cost;
+		const cost = source ? source.cost : rates.get(key);
 		if (!validPrice(cost?.input) || !validPrice(cost?.output)) {
 			throw new Error(`${key}: missing or invalid input/output pricing`);
 		}
