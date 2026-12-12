@@ -449,7 +449,7 @@ recovery removes only dead-owner artifacts and never touches a live owner.
 Check, in order:
 
 1. `gjc notify status` and confirm Telegram is complete, not quarantined, desired on, and effective
-2. the session has not run `/notify off`, and the process was started without `GJC_NOTIFICATIONS=0`; otherwise restart without that variable
+2. the session has not run `/notify off` (if it has, run `/notify on`), and the process was started without `GJC_NOTIFICATIONS=0` (otherwise restart without that variable)
 3. the Broker reports the session as live with a current endpoint generation
 4. the Telegram supervisor is ready and `SessionRouter` has reconstructed the attachment
 5. the provider owner state is fresh under the GJC agent notifications directory
