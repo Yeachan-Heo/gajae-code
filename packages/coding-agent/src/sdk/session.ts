@@ -4371,6 +4371,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			getConfig: () => getNotificationConfig(settings),
 			spawnedByGjc,
 		});
+		// Lifecycle hosts need the SDK identity stream even when the controller
+		// above denies managed delivery. Never grant controller eligibility here.
 		const notificationsExtensionEligible = Boolean(
 			lifecycleStartupCapability ||
 				(notificationHostEligible &&

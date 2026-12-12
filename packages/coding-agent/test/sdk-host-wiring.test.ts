@@ -2214,6 +2214,80 @@ test("startup records identity before an early lifecycle event and publishes it 
 	await handlers.get("session_shutdown")!({ type: "session_shutdown" }, sessionContext);
 });
 
+for (const [key, value] of [
+	["GJC_NOTIFICATIONS", "0"],
+	["GJC_NOTIFY", "off"],
+	["GJC_NOTIFY", "0"],
+	["GJC_NOTIFY", "false"],
+] as const) {
+	for (const lifecycle of [false, true]) {
+		const kind = lifecycle ? "lifecycle" : "ordinary";
+		test(`${key}=${value}: ${kind} SDK live and replay identity without delivery`, async () => {
+			const cwd = trackedTemp.mkdtempSync(path.join(os.tmpdir(), "gjc-sdk-opt-out-"));
+			dirs.push(cwd);
+			const sessionId = `opt-out-${Date.now()}`;
+			const ctx = context(cwd, sessionId);
+			const settings = isolatedNotificationSettings(cwd, {
+				"notifications.enabled": true,
+				"notifications.telegram.enabled": true,
+				"notifications.telegram.botToken": "123456:token",
+				"notifications.telegram.chatId": "42",
+			});
+			const previousNotify = process.env.GJC_NOTIFY;
+			restoreEnv.push(() => {
+				if (previousNotify === undefined) delete process.env.GJC_NOTIFY;
+				else process.env.GJC_NOTIFY = previousNotify;
+			});
+			delete process.env.GJC_NOTIFY;
+			process.env.GJC_NOTIFICATIONS = "1";
+			process.env[key] = value;
+			const capability = lifecycle ? new SdkStartupCapability(undefined, "immediate", sessionId) : undefined;
+			let ensures = 0;
+			const handlers = start(
+				ctx,
+				settings,
+				undefined,
+				false,
+				undefined,
+				capability ? { startupCapability: capability, lifecycleRequired: true } : undefined,
+				false,
+				async () => {
+					ensures++;
+					return "attached";
+				},
+			);
+			const push = spyOn(NotificationServer.prototype, "pushFrame");
+			try {
+				await handlers.get("session_start")!({ type: "session_start" }, ctx);
+				if (capability) await expect(capability.promise).resolves.toEqual({ status: "started" });
+				const file = path.join(cwd, ".gjc", "state", "sdk", `${sessionId}.json`);
+				await waitFor(() => fs.existsSync(file), "SDK endpoint");
+				const endpoint = JSON.parse(fs.readFileSync(file, "utf8")) as { url: string; token: string };
+				const frames: Record<string, unknown>[] = [];
+				const socket = new WebSocket(`${endpoint.url}/?token=${encodeURIComponent(endpoint.token)}`);
+				sockets.push(socket);
+				socket.addEventListener("message", event => frames.push(JSON.parse(String(event.data))));
+				await awaitSocketOpen(socket);
+				socket.send(JSON.stringify({ type: "event_replay", id: "opt-out", sinceSeq: 0 }));
+				await waitFor(() => frames.some(frame => frame.id === "opt-out"), "identity replay");
+				const replay = frames.find(frame => frame.id === "opt-out")!;
+				expect(replay).toMatchObject({ ok: true, type: "event_replay_result" });
+				const events = replay.events as Array<{ payload?: { type?: string } }>;
+				const expected = lifecycle ? [expect.objectContaining({ type: "identity_header", sessionId })] : [];
+				const replayed = events.map(event => event.payload);
+				expect(replayed.filter(payload => payload?.type === "identity_header")).toEqual(expected);
+				const live = push.mock.calls.map(([frame]) => JSON.parse(frame));
+				expect(live.filter(frame => frame.type === "identity_header")).toEqual(expected);
+				expect(ensures).toBe(0);
+				expect(getAskAnswerSource(sessionId)).toBeUndefined();
+			} finally {
+				push.mockRestore();
+				await handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx);
+			}
+		}, 30_000);
+	}
+}
+
 test("serializes concurrent /notify on across overlapping replacement startups", async () => {
 	const cwd = trackedTemp.mkdtempSync(path.join(os.tmpdir(), "gjc-sdk-host-notify-startup-"));
 	dirs.push(cwd);

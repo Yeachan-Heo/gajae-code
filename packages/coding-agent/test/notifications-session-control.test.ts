@@ -797,7 +797,11 @@ describe("NotificationSessionController", () => {
 				const calls: Call[] = [];
 				controller.attachRuntime(createRuntime(calls));
 				await runner.emit({ type: "session_start" });
-				expect(controller.query(ctx).genericSessionEnabled).toBe(false);
+				expect(controller.query(ctx)).toMatchObject({
+					genericSessionEnabled: false,
+					genericEligibilitySource: "hard_opt_out",
+					running: false,
+				});
 				expect(calls).toEqual([]);
 				await command.handler("on", ctx);
 				expect(calls.map(call => call.kind)).toEqual(["daemon", "start"]);

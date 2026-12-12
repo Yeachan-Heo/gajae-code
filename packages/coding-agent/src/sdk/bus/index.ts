@@ -193,6 +193,7 @@ import type { TurnResultContent } from "../turn-result";
 import { registerTelegramFileSink } from "./attachment-registry";
 import { ensureDiscordDaemon, ensureSlackDaemon } from "./chat-daemon-control";
 import {
+	completionNotifyDisabledByEnv,
 	getCurrentTelegramActivationMarker,
 	getNotificationConfig,
 	isProviderEffectivelyEnabled,
@@ -4680,7 +4681,7 @@ export function createNotificationsExtension(
 	const controller =
 		options.controller ??
 		new NotificationSessionController({
-			eligible: true,
+			eligible: !completionNotifyDisabledByEnv(process.env),
 			getConfig: () => resolveSettings(options.settings).cfg,
 			spawnedByGjc: options.spawnedByGjc,
 		});
@@ -9859,10 +9860,12 @@ export function createNotificationsExtension(
 				sessionId: id,
 				...buildIdentity(ctx.cwd, ctx.sessionManager.getSessionName(), telegramTopicsEnabled()),
 			};
-			// A dormant command can share the SDK transport. Until opt-in, keep
-			// notification identity out of both replay and live delivery.
+			// Broker-created/resumed sessions owe SDK clients identity even without
+			// managed delivery. Only the internal capability proves lifecycle ownership;
+			// an ambient request ID must not unmute an ordinary dormant command.
 			let identityPublished =
-				notificationStatus.eligible && notificationStatus.genericEligibilitySource !== "hard_opt_out";
+				lifecycleRequired ||
+				(notificationStatus.eligible && notificationStatus.genericEligibilitySource !== "hard_opt_out");
 			if (identityPublished) emitSessionEvent(initializedRuntime, identityHeader);
 			const endpoint = await sdkRuntime.startTransport();
 			initializedRuntime.notificationOwnerState = "ready";
