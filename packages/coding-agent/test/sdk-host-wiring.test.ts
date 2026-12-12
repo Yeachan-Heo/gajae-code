@@ -85,12 +85,13 @@ import { sessionHostAttachedClients, sessionHostWorkLeaseActive } from "../src/s
 import { SessionIndex } from "../src/sdk/broker/session-index";
 import { formatPromptSettlementDiagnostic, PresentationArbiter } from "../src/sdk/bus";
 import { getTelegramFileSink } from "../src/sdk/bus/attachment-registry";
+import { getNotificationConfig } from "../src/sdk/bus/config";
 import {
 	createReconciliationStore,
 	type ReconciliationStoreDocument,
 	reconciliationStorePath,
 } from "../src/sdk/bus/reconciliation-store";
-import type { NotificationSessionController } from "../src/sdk/bus/session-control";
+import { NotificationSessionController } from "../src/sdk/bus/session-control";
 import { SdkClient } from "../src/sdk/client";
 import {
 	POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY,
@@ -2213,6 +2214,157 @@ test("startup records identity before an early lifecycle event and publishes it 
 	}
 	await handlers.get("session_shutdown")!({ type: "session_shutdown" }, sessionContext);
 });
+
+for (const [key, value] of [
+	["GJC_NOTIFICATIONS", "0"],
+	["GJC_NOTIFY", "off"],
+	["GJC_NOTIFY", "0"],
+	["GJC_NOTIFY", "false"],
+] as const) {
+	for (const lifecycle of [false, true]) {
+		const kind = lifecycle ? "lifecycle" : "ordinary";
+		test(`${key}=${value}: ${kind} SDK live and replay identity without delivery`, async () => {
+			const cwd = trackedTemp.mkdtempSync(path.join(os.tmpdir(), "gjc-sdk-opt-out-"));
+			dirs.push(cwd);
+			const sessionId = `opt-out-${Date.now()}`;
+			const ctx = context(cwd, sessionId);
+			const settings = isolatedNotificationSettings(cwd, {
+				"notifications.enabled": true,
+				"notifications.telegram.enabled": true,
+				"notifications.telegram.botToken": "123456:token",
+				"notifications.telegram.chatId": "42",
+			});
+			const previousNotify = process.env.GJC_NOTIFY;
+			restoreEnv.push(() => {
+				if (previousNotify === undefined) delete process.env.GJC_NOTIFY;
+				else process.env.GJC_NOTIFY = previousNotify;
+			});
+			delete process.env.GJC_NOTIFY;
+			process.env.GJC_NOTIFICATIONS = "1";
+			process.env[key] = value;
+			const capability = lifecycle ? new SdkStartupCapability(undefined, "immediate", sessionId) : undefined;
+			let ensures = 0;
+			const handlers = start(
+				ctx,
+				settings,
+				undefined,
+				false,
+				undefined,
+				capability ? { startupCapability: capability, lifecycleRequired: true } : undefined,
+				false,
+				async () => {
+					ensures++;
+					return "attached";
+				},
+			);
+			const push = spyOn(NotificationServer.prototype, "pushFrame");
+			try {
+				await handlers.get("session_start")!({ type: "session_start" }, ctx);
+				if (capability) await expect(capability.promise).resolves.toEqual({ status: "started" });
+				const file = path.join(cwd, ".gjc", "state", "sdk", `${sessionId}.json`);
+				await waitFor(() => fs.existsSync(file), "SDK endpoint");
+				const endpoint = JSON.parse(fs.readFileSync(file, "utf8")) as { url: string; token: string };
+				const frames: Record<string, unknown>[] = [];
+				const socket = new WebSocket(`${endpoint.url}/?token=${encodeURIComponent(endpoint.token)}`);
+				sockets.push(socket);
+				socket.addEventListener("message", event => frames.push(JSON.parse(String(event.data))));
+				await awaitSocketOpen(socket);
+				socket.send(JSON.stringify({ type: "event_replay", id: "opt-out", sinceSeq: 0 }));
+				await waitFor(() => frames.some(frame => frame.id === "opt-out"), "identity replay");
+				const replay = frames.find(frame => frame.id === "opt-out")!;
+				expect(replay).toMatchObject({ ok: true, type: "event_replay_result" });
+				const events = replay.events as Array<{ payload?: { type?: string } }>;
+				const expected = lifecycle ? [expect.objectContaining({ type: "identity_header", sessionId })] : [];
+				const replayed = events.map(event => event.payload);
+				expect(replayed.filter(payload => payload?.type === "identity_header")).toEqual(expected);
+				const live = push.mock.calls.map(([frame]) => JSON.parse(frame));
+				expect(live.filter(frame => frame.type === "identity_header")).toEqual(expected);
+				expect(ensures).toBe(0);
+				expect(getAskAnswerSource(sessionId)).toBeUndefined();
+			} finally {
+				push.mockRestore();
+				await handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx);
+			}
+		}, 30_000);
+	}
+}
+
+test("/notify on under GJC_NOTIFICATIONS=0 requires fresh consent after /new or a same-ID copy", async () => {
+	const cwd = trackedTemp.mkdtempSync(path.join(os.tmpdir(), "gjc-sdk-notify-new-"));
+	dirs.push(cwd);
+	process.env.GJC_NOTIFICATIONS = "0";
+	const settings = isolatedNotificationSettings(cwd, {
+		"notifications.enabled": true,
+		"notifications.telegram.enabled": true,
+		"notifications.telegram.botToken": "123456:token",
+		"notifications.telegram.chatId": "42",
+	});
+	const controller = new NotificationSessionController({
+		eligible: true,
+		getConfig: () => getNotificationConfig(settings),
+	});
+	const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
+	const first = `notify-first-${Date.now()}`;
+	const next = `notify-next-${Date.now()}`;
+	let activeId = first;
+	const original = path.join(cwd, `${first}.jsonl`);
+	const copy = path.join(cwd, `copy-${first}.jsonl`);
+	let activeFile = original;
+	const base = context(cwd, first);
+	const ctx = {
+		...base,
+		sessionManager: {
+			...(base.sessionManager as object),
+			getSessionId: () => activeId,
+			getSessionFile: () => activeFile,
+			getCwd: () => cwd,
+		},
+		ui: { notify: () => {} },
+	};
+	const handlers = start(
+		ctx,
+		settings,
+		undefined,
+		false,
+		commands,
+		undefined,
+		false,
+		async () => "attached",
+		controller,
+	);
+	try {
+		await handlers.get("session_start")!({ type: "session_start" }, ctx);
+		const notify = commands.get("notify")!;
+		await notify.handler("on", ctx);
+		expect((await controller.reconcileCurrentSession(ctx)).status.running).toBe(true);
+		activeFile = copy;
+		await handlers.get("session_switch")!(
+			{ type: "session_switch", reason: "resume", previousSessionFile: original },
+			ctx,
+		);
+		expect(controller.query(ctx)).toMatchObject({ genericEligibilitySource: "hard_opt_out", running: false });
+		expect(getAskAnswerSource(first)).toBeUndefined();
+		activeFile = original;
+		await handlers.get("session_switch")!(
+			{ type: "session_switch", reason: "resume", previousSessionFile: copy },
+			ctx,
+		);
+		expect(controller.query(ctx).running).toBe(true);
+		activeId = next;
+		activeFile = path.join(cwd, `${next}.jsonl`);
+		await handlers.get("session_switch")!({ type: "session_switch", reason: "new" }, ctx);
+		expect(controller.query(ctx)).toMatchObject({
+			genericSessionEnabled: false,
+			genericEligibilitySource: "hard_opt_out",
+			running: false,
+		});
+		expect(getAskAnswerSource(next)).toBeUndefined();
+		await notify.handler("on", ctx);
+		expect(controller.query(ctx).genericSessionEnabled).toBe(true);
+	} finally {
+		await handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx);
+	}
+}, 30_000);
 
 test("serializes concurrent /notify on across overlapping replacement startups", async () => {
 	const cwd = trackedTemp.mkdtempSync(path.join(os.tmpdir(), "gjc-sdk-host-notify-startup-"));

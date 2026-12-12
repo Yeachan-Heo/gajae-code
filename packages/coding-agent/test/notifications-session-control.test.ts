@@ -1,4 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Settings } from "../src/config/settings";
 import { type NotificationConfig, telegramActivationIdentity } from "../src/sdk/bus/config";
 import {
 	type BoundNotificationSession,
@@ -7,6 +11,8 @@ import {
 	NotificationSessionController,
 	type NotificationSessionRuntime,
 } from "../src/sdk/bus/session-control";
+import { createAgentSession } from "../src/sdk/session";
+import { SessionManager } from "../src/session/session-manager";
 
 const BASE_CONFIG: NotificationConfig = {
 	enabled: false,
@@ -752,6 +758,106 @@ describe("NotificationSessionController", () => {
 			{ kind: "daemon", cwd: "/workspace/two", sessionId: "session-two" },
 			{ kind: "start", cwd: "/workspace/two", sessionId: "session-two" },
 		]);
+	});
+
+	test("registers a working /notify on without automatic admission or an SDK-only fallback", async () => {
+		const cwd = await mkdtemp(join(tmpdir(), "notify-opt-in-"));
+		const previous = new Map(
+			["GJC_NOTIFICATIONS", "GJC_NOTIFICATIONS_TOKEN", "GJC_NOTIFY"].map(key => [key, process.env[key]] as const),
+		);
+		try {
+			process.env.GJC_NOTIFICATIONS = "0";
+			delete process.env.GJC_NOTIFICATIONS_TOKEN;
+			delete process.env.GJC_NOTIFY;
+			const { session } = await createAgentSession({
+				cwd,
+				agentDir: cwd,
+				sessionManager: SessionManager.inMemory(cwd),
+				settings: Settings.isolated({
+					"notifications.enabled": true,
+					"notifications.telegram.enabled": true,
+					"notifications.telegram.botToken": "1234567890:ABCDEFghijkLmnOpQrsTuvWxYz012345678",
+					"notifications.telegram.chatId": "12345",
+				}),
+				sdkHostModeSupported: false,
+				disableExtensionDiscovery: true,
+				enableMCP: false,
+				enableLsp: false,
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+			});
+			try {
+				const runner = session.extensionRunner;
+				const command = runner?.getCommand("notify");
+				const controller = session.notificationSessionController;
+				if (!runner || !command || !controller) throw new Error("Missing session notification command");
+				const ctx = runner.createCommandContext();
+				const calls: Call[] = [];
+				controller.attachRuntime(createRuntime(calls));
+				await runner.emit({ type: "session_start" });
+				expect(controller.query(ctx)).toMatchObject({
+					genericSessionEnabled: false,
+					genericEligibilitySource: "hard_opt_out",
+					running: false,
+				});
+				expect(calls).toEqual([]);
+				await command.handler("on", ctx);
+				expect(calls.map(call => call.kind)).toEqual(["daemon", "start"]);
+				expect(controller.query(ctx).running).toBe(true);
+				expect(process.env.GJC_NOTIFICATIONS).toBe("0");
+			} finally {
+				await session.dispose();
+			}
+		} finally {
+			for (const [key, value] of previous) {
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			}
+			await rm(cwd, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("snapshots consent before a queued opt-in and restores it only for the original transcript", async () => {
+		const controller = new NotificationSessionController({
+			eligible: true,
+			getConfig: telegramConfig,
+			env: { GJC_NOTIFICATIONS: "0" },
+		});
+		controller.attachRuntime(createRuntime([]));
+		const { context } = createContext();
+		let file = "/workspace/original.jsonl";
+		context.sessionManager.getSessionFile = () => file;
+		const enabling = controller.setLocalEnabled(context, true);
+		file = "/workspace/copy.jsonl";
+		await enabling;
+		expect((await controller.reconcileCurrentSession(context)).status).toMatchObject({
+			genericSessionEnabled: false,
+			genericEligibilitySource: "hard_opt_out",
+			running: false,
+		});
+		file = "/workspace/original.jsonl";
+		expect((await controller.reconcileCurrentSession(context)).status.running).toBe(true);
+	});
+
+	test("keeps explicit opt-in with the original session ID across rekeys", async () => {
+		const calls: Call[] = [];
+		const controller = new NotificationSessionController({
+			eligible: true,
+			getConfig: telegramConfig,
+			env: { GJC_NOTIFICATIONS: "0" },
+		});
+		controller.attachRuntime(createRuntime(calls));
+		const host = createContext();
+		await controller.setLocalEnabled(host.context, true);
+		controller.rekeySession("session-one", "session-two");
+		host.setSession("/workspace/one", "session-two");
+		expect((await controller.reconcileCurrentSession(host.context)).outcome).toBe("disabled");
+		expect(calls.map(call => call.sessionId)).toEqual(["session-one", "session-one"]);
+		controller.rekeySession("session-two", "session-one");
+		host.setSession("/workspace/one", "session-one");
+		expect(controller.query(host.context).genericSessionEnabled).toBe(true);
 	});
 
 	test("suppresses automatic admission with GJC_NOTIFICATIONS=0 while allowing explicit session opt-in", async () => {

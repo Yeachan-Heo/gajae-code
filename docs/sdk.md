@@ -2058,7 +2058,8 @@ Configuration completeness, provider-local quarantine, durable desired intent, e
 - The global `notifications.enabled` master never erases provider credentials or desired flags.
 - `/settings` edits secrets through explicit `keep`, `replace`, or `remove` actions and commits only the selected provider in one CAS batch. An observer or activation failure after the commit is reported as such; the durable save stands.
 - Malformed provider-local values are quarantined for explicit repair while safe sibling providers remain usable; malformed global notification structure remains fail-closed.
-- `GJC_NOTIFICATIONS=0` in the session process's environment keeps asks, turn content, and idle markers out of managed notification delivery for the life of the process, and [`/notify on`](#local-notify) cannot override it. A session created or resumed through the SDK lifecycle takes this variable from the broker's environment and still publishes its identity header (session title, repository, branch, machine name, and session id). A running Telegram daemon sends that header and, where topics are available, opens a topic for the session. Running Slack and Discord daemons open a conversation for opted-out sessions too. Durable provider state stays as it is, and direct provider APIs remain governed by provider effectiveness and their own runtime readiness.
+- `GJC_NOTIFICATIONS=0` suppresses automatic managed delivery at startup. Asks, turn content, and idle markers stay out of managed delivery unless you explicitly opt in with [`/notify on`](#local-notify) in that session. `GJC_NOTIFY=off` (`0` or `false`) disables the process's notification controls entirely.
+- A session created or resumed through the SDK lifecycle inherits either setting from the broker and still publishes its identity header (session title, repository, branch, machine name, and session id). A running Telegram daemon sends that header and, where topics are available, opens a topic for the session. Running Slack and Discord daemons open a conversation for opted-out sessions too. Durable provider state stays as it is, and direct provider APIs remain governed by provider effectiveness and their own runtime readiness.
 
 ### Local `/notify`
 
@@ -2068,8 +2069,9 @@ Inside a GJC session, `/notify` controls the current session only:
   and redaction state without printing secrets;
 - `/notify off` disables the current session's notification endpoint and removes
   its discovery record without mutating global Settings;
-- `/notify on` re-enables the current session when global setup is complete and the
-  process was started without `GJC_NOTIFICATIONS=0`.
+- `/notify on` overrides `GJC_NOTIFICATIONS=0` for the current session only. It
+  still requires an eligible session and an effective provider or explicit
+  environment opt-in. It cannot override `GJC_NOTIFY=off`.
 
 ### Redaction
 
