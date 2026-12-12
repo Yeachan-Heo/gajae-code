@@ -1357,6 +1357,7 @@ export class InputController {
 					this.ctx.showStatus("Compaction in progress. Image prompt not queued or restored; newer draft kept.");
 					return;
 				}
+				composer.editor.rememberImageDraft?.(draftText, this.ctx);
 				this.ctx.showStatus(
 					"Compaction in progress. Images cannot be queued yet; draft kept. Send it again after compaction.",
 				);

@@ -1,3 +1,3 @@
 ### Fixed
 
-- Keep the latest image prompt and its attachments for retry after compaction, even when a previous submission is still being processed. Refused drafts stay out of text-only history so they cannot be recalled with the wrong image (#8365).
+- Retry an image prompt refused during compaction directly or press Up to recover it with its original images. Down restores your current draft and its attachments. Refused prompts stay out of text-only history (#8365).

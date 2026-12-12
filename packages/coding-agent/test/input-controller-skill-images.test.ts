@@ -232,7 +232,7 @@ describe("InputController skill command images", () => {
 		});
 	}
 
-	it("cannot recall a discarded compaction draft after a new paste reuses its image slot", async () => {
+	it("recalls a refused draft with its own images and restores a separate draft on Down", async () => {
 		const stub = createContext({ skillCommands, pendingImages: [IMAGE], realEditor: true, compacting: true });
 		const controller = new InputController(stub.ctx);
 		controller.setupEditorSubmitHandler();
@@ -253,17 +253,27 @@ describe("InputController skill command images", () => {
 		expect(stub.ctx.pendingImages).toEqual([IMAGE]);
 		controller.handleCtrlC();
 		expect(editor.getText()).toBe("");
+		stub.ctx.pendingImages = [OTHER_IMAGE];
+		editor.setText("different [image 1]");
+		editor.handleInput("\x1b[A");
+		expect(editor.getText()).toBe("inspect [image 1]");
+		expect(stub.ctx.pendingImages).toEqual([IMAGE]);
 		editor.handleInput("\x1b[A");
 		expect(editor.getText()).toBe("previous prompt");
-		stub.ctx.pendingImages = [OTHER_IMAGE];
-		editor.setText("[image 1]");
-		// addToHistory feeds both Up-arrow and the persistent history search.
+		expect(stub.ctx.pendingImages).toEqual([]);
+		editor.handleInput("\x1b[B");
+		expect(editor.getText()).toBe("inspect [image 1]");
+		expect(stub.ctx.pendingImages).toEqual([IMAGE]);
+		editor.handleInput("\x1b[B");
+		expect(editor.getText()).toBe("different [image 1]");
+		expect(stub.ctx.pendingImages).toEqual([OTHER_IMAGE]);
+		editor.handleInput("\x1b[A");
 		expect(history).not.toHaveBeenCalled();
 		Object.assign(stub.ctx.session, { isCompacting: false, isStreaming: true });
 		editor.handleInput("\r");
 		await pendingSubmit;
 		expect(stub.prompts).toEqual([
-			{ text: "[image 1]", options: expect.objectContaining({ images: [OTHER_IMAGE] }) },
+			{ text: "inspect [image 1]", options: expect.objectContaining({ images: [IMAGE] }) },
 		]);
 	});
 
@@ -372,6 +382,14 @@ describe("InputController skill command images", () => {
 			expect(stub.ctx.pendingImages).toBe(images);
 			expect(history).not.toHaveBeenCalled();
 			expect(stub.ctx.queueCompactionMessage).not.toHaveBeenCalled();
+			editor.setText("");
+			stub.ctx.pendingImages = [];
+			editor.handleInput("\x1b[A");
+			expect(editor.getText()).toBe("newer [image 1]");
+			expect(stub.ctx.pendingImages).toEqual(images);
+			editor.handleInput("\x1b[A");
+			expect(editor.getText()).toBe("previous prompt");
+			editor.handleInput("\x1b[B");
 			Object.assign(stub.ctx.session, { isCompacting: false, isStreaming: true });
 			editor.handleInput("\r");
 			await submissions[2];
@@ -407,8 +425,10 @@ describe("InputController skill command images", () => {
 		expect(stub.ctx.editor.getText()).toBe(draft);
 		expect(stub.ctx.pendingImages).toBe(images);
 		stub.ctx.editor.setText("");
+		stub.ctx.pendingImages = [];
 		stub.ctx.editor.handleInput("\x1b[A");
-		expect(stub.ctx.editor.getText()).toBe("");
+		expect(stub.ctx.editor.getText()).toBe(draft);
+		expect(stub.ctx.pendingImages).toEqual([IMAGE]);
 		expect(stub.prompts).toHaveLength(0);
 		expect(stub.ctx.queueCompactionMessage).not.toHaveBeenCalled();
 	});

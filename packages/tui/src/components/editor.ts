@@ -433,6 +433,11 @@ interface HistoryStorage {
 
 type HistoryCursorAnchor = "start" | "end";
 
+interface HistoryDraft {
+	text: string;
+	restore: () => void;
+}
+
 /** Test-only performance counters for advisory baseline tests. */
 export const __editorPerfCounters = {
 	layoutTextInvocations: 0,
@@ -512,6 +517,9 @@ export class Editor implements Component, Focusable {
 
 	// Prompt history for up/down navigation
 	#history: string[] = [];
+	// One temporary entry ahead of ordinary history, never serialized or merged by text.
+	#historyDraft?: HistoryDraft & { capture: () => () => void; clear: () => void };
+	#currentDraft?: HistoryDraft;
 	#historyIndex: number = -1; // -1 = not browsing, 0 = most recent, 1 = older, etc.
 	#historyStorage?: HistoryStorage;
 	#historyStorageLoader?: () => Promise<HistoryStorage | undefined>;
@@ -704,6 +712,12 @@ export class Editor implements Component, Focusable {
 		return this.#historyStorageLoad;
 	}
 
+	protected setHistoryDraft(draft: HistoryDraft & { capture: () => () => void; clear: () => void }): void {
+		this.#historyDraft = draft;
+		this.#currentDraft = undefined;
+		this.#historyIndex = -1;
+	}
+
 	/**
 	 * Add a prompt to history for up/down arrow navigation.
 	 * Called after successful submission.
@@ -711,6 +725,11 @@ export class Editor implements Component, Focusable {
 	addToHistory(text: string): void {
 		const trimmed = text.trim();
 		if (!trimmed) return;
+		if (this.#historyDraft) {
+			this.#historyDraft = undefined;
+			this.#currentDraft = undefined;
+			this.#historyIndex = -1;
+		}
 		// Don't add consecutive duplicates
 		if (this.#history.length > 0 && this.#history[0] === trimmed) return;
 		this.#history.unshift(trimmed);
@@ -752,7 +771,9 @@ export class Editor implements Component, Focusable {
 
 	#navigateHistory(direction: 1 | -1): void {
 		this.#resetKillSequence();
-		if (this.#history.length === 0) {
+		const draft = this.#historyDraft;
+		const offset = draft ? 1 : 0;
+		if (!draft && this.#history.length === 0) {
 			void this.#ensureHistoryStorage().then(storage => {
 				if (storage && this.#history.length > 0) this.#navigateHistory(direction);
 				this.invalidate();
@@ -760,15 +781,18 @@ export class Editor implements Component, Focusable {
 			return;
 		}
 		const newIndex = this.#historyIndex - direction; // Up(-1) increases index, Down(1) decreases
-		if (newIndex < -1 || newIndex >= this.#history.length) return;
-		this.#historyIndex = newIndex;
-		if (this.#historyIndex === -1) {
-			// Returned to "current" state - clear editor
-			this.#setTextInternal("", "end");
-		} else {
-			const cursorAnchor: HistoryCursorAnchor = direction === -1 ? "start" : "end";
-			this.#setTextInternal(this.#history[this.#historyIndex] || "", cursorAnchor);
+		if (newIndex < -1 || newIndex >= this.#history.length + offset) return;
+		if (draft && this.#historyIndex === -1) {
+			this.#currentDraft = { text: this.getText(), restore: draft.capture() };
 		}
+		this.#historyIndex = newIndex;
+		const entry = newIndex === -1 ? this.#currentDraft : newIndex === 0 ? draft : undefined;
+		// Restore associated state before onChange observes the replacement text.
+		if (entry) entry.restore();
+		else draft?.clear();
+		if (newIndex === -1) this.#currentDraft = undefined;
+		const text = entry?.text ?? this.#history[newIndex - offset] ?? "";
+		this.#setTextInternal(text, direction === -1 ? "start" : "end");
 	}
 	/** Internal setText that doesn't reset history state - used by navigateHistory */
 	#setTextInternal(text: string, cursorAnchor: HistoryCursorAnchor = "end"): void {
@@ -1565,7 +1589,7 @@ export class Editor implements Component, Focusable {
 			// Up - history navigation or cursor movement
 			if (this.#isEditorEmpty()) {
 				this.#navigateHistory(-1); // Start browsing history
-			} else if (this.#historyIndex > -1 && this.#isOnFirstVisualLine()) {
+			} else if ((this.#historyIndex > -1 || this.#historyDraft) && this.#isOnFirstVisualLine()) {
 				this.#navigateHistory(-1); // Navigate to older history entry
 			} else if (this.#isOnFirstVisualLine()) {
 				// Already at top - jump to start of line

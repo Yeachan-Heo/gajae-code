@@ -1,6 +1,7 @@
 import { Editor, type EditorTopBorder, type KeyId, matchesKey, parseKittySequence } from "@gajae-code/tui";
 import { BracketedPasteHandler } from "@gajae-code/tui/bracketed-paste";
 import { type AppKeybinding, KEYBINDINGS } from "../../config/keybindings";
+import type { InteractiveModeContext } from "../types";
 import { macosOptionChordForComposedText } from "../utils/macos-option-forwarding";
 
 type ConfigurableEditorAction = Extract<
@@ -80,6 +81,23 @@ interface PendingPasteDecision {
  * Custom editor that handles configurable app-level shortcuts for coding-agent.
  */
 export class CustomEditor extends Editor {
+	rememberImageDraft(text: string, composer: Pick<InteractiveModeContext, "pendingImages">): void {
+		const capture = () => {
+			const images = composer.pendingImages.slice();
+			return () => {
+				composer.pendingImages = images.slice();
+			};
+		};
+		this.setHistoryDraft({
+			text,
+			restore: capture(),
+			capture,
+			clear: () => {
+				composer.pendingImages = [];
+			},
+		});
+	}
+
 	onEscape?: () => void;
 	/**
 	 * Optional high-priority interrupt consumer. Invoked when the interrupt key
