@@ -1,0 +1,3 @@
+### Fixed
+
+- The `.env` of the project the coordinator starts in can no longer open the coordinator MCP access gates: `GJC_COORDINATOR_MCP_WORKDIR_ROOTS`, `GJC_COORDINATOR_MCP_MUTATIONS` (and the older `GJC_COORDINATOR_MCP_ENABLE_MUTATION_CLASSES`), and `GJC_COORDINATOR_MCP_FORCE_STOP`. It also cannot switch off `GJC_COORDINATOR_MCP_REQUIRE_WORKTREE`. Set these in the MCP host's `env` block, the launching shell, or a user or agent `.env`, and remove them from the project `.env`: a host or shell value that the project declares identically or through a variable reference is ignored, and a user or agent `.env` value applies only when it is the value in effect.

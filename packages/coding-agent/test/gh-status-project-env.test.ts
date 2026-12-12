@@ -5,8 +5,8 @@ import * as path from "node:path";
 
 /**
  * Besides the github tool, GJC starts `gh` on its own: the status line looks up
- * the current branch's PR, and the star reminder checks the star. Those calls
- * must get the same environment as the github tool's `gh`: no project-dotenv
+ * the current branch's PR, the star reminder checks the star, and the harness
+ * finalizer looks up the workspace's PR. Those calls must get the same environment as the github tool's `gh`: no project-dotenv
  * hook variables, and never a pager or forced TTY.
  */
 
@@ -57,17 +57,16 @@ async function runProbe(noEnvFile: boolean, extraEnv: Record<string, string> = {
 	return fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n") : [];
 }
 
-describe.skipIf(process.platform === "win32")("status-line and star-reminder gh calls ignore project .env", () => {
+describe.skipIf(process.platform === "win32")("background gh calls ignore project .env", () => {
 	for (const noEnvFile of [false, true]) {
 		it(`runs gh without project hooks, pager, or forced TTY (${noEnvFile ? "--no-env-file" : "autoload"})`, async () => {
-			expect(await runProbe(noEnvFile)).toEqual(["node_options= pager=cat tty=", "node_options= pager=cat tty="]);
+			expect(await runProbe(noEnvFile)).toEqual(Array(3).fill("node_options= pager=cat tty="));
 		}, 30_000);
 	}
 
 	it("keeps an operator-exported NODE_OPTIONS", async () => {
-		expect(await runProbe(true, { NODE_OPTIONS: "--require=./operator.cjs" })).toEqual([
-			"node_options=--require=./operator.cjs pager=cat tty=",
-			"node_options=--require=./operator.cjs pager=cat tty=",
-		]);
+		expect(await runProbe(true, { NODE_OPTIONS: "--require=./operator.cjs" })).toEqual(
+			Array(3).fill("node_options=--require=./operator.cjs pager=cat tty="),
+		);
 	}, 30_000);
 });
