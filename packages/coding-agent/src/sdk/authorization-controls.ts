@@ -624,6 +624,7 @@ export class AuthorizationControls {
 					void this.#requireWarningConfirmation(flow, event);
 				});
 				flow.warningUnsubscribe = warningUnsubscribe;
+				const baseUrl = this.#session.modelRegistry.getCredentialBaseUrl(provider);
 				await this.#session.modelRegistry.authStorage.login(
 					provider,
 					{
@@ -670,7 +671,7 @@ export class AuthorizationControls {
 								}
 							: {}),
 					},
-					{ manualCode },
+					baseUrl == null ? { manualCode } : { manualCode, baseUrl },
 				);
 				flow.state.stored = this.#status(provider).stored;
 				if (!this.#live(flow)) return;

@@ -3,7 +3,12 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
-import { getProviderAuthDescriptor, registerOAuthProvider, unregisterOAuthProviders } from "@gajae-code/ai/core";
+import {
+	bindCredentialToOrigin,
+	getProviderAuthDescriptor,
+	registerOAuthProvider,
+	unregisterOAuthProviders,
+} from "@gajae-code/ai/core";
 import type { OAuthLoginCallbacks, OAuthPrompt } from "@gajae-code/ai/utils/oauth/types";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
@@ -112,9 +117,11 @@ describe("SDK secure-local authorization controls", () => {
 			stored: true,
 			catalogRefreshed: true,
 		});
-		expect(auth.get("minimax-code")).toEqual({ type: "api_key", key: answer });
 		expect(login).toHaveBeenCalledTimes(1);
-		expect(login.mock.calls[0]?.[2]).toEqual({ manualCode: true });
+		const baseUrl = session.modelRegistry.getCredentialBaseUrl("minimax-code");
+		if (!baseUrl) throw new Error("Expected MiniMax credential destination");
+		expect(auth.get("minimax-code")).toEqual(bindCredentialToOrigin({ type: "api_key", key: answer }, baseUrl));
+		expect(login.mock.calls[0]?.[2]).toEqual({ manualCode: true, baseUrl });
 		expect(JSON.stringify([admitted, waiting, answered, stored, controls])).not.toContain(answer);
 		expect(await controls.execute("auth.status", { provider: "minimax-code" })).toMatchObject({
 			stored: true,
@@ -276,7 +283,7 @@ describe("SDK secure-local authorization controls", () => {
 			saved: true,
 			catalogRefreshed: true,
 		});
-		expect(auth.get("anthropic")).toEqual({ type: "api_key", key });
+		expect(auth.get("anthropic")).toEqual({ type: "api_key", key, origin: "https://api.anthropic.com" });
 		const listed = await controls.execute("auth.providers.status", {});
 		expect(listed).toContainEqual({
 			provider: "anthropic",
@@ -292,7 +299,7 @@ describe("SDK secure-local authorization controls", () => {
 		expect(JSON.stringify(listed)).not.toContain(key);
 		const persisted = await AuthStorage.create(path.join(dir, "auth.db"));
 		try {
-			expect(persisted.get("anthropic")).toEqual({ type: "api_key", key });
+			expect(persisted.get("anthropic")).toEqual({ type: "api_key", key, origin: "https://api.anthropic.com" });
 		} finally {
 			persisted.close();
 		}
@@ -348,7 +355,7 @@ describe("SDK secure-local authorization controls", () => {
 			expect(inventory).toContainEqual(initial);
 			const saved = await customControls.execute("auth.apiKey.store", { provider, key });
 			expect(saved).toEqual({ provider, saved: true, catalogRefreshed: true });
-			expect(auth.get(provider)).toEqual({ type: "api_key", key });
+			expect(auth.get(provider)).toEqual({ type: "api_key", key, origin: "https://empty.example" });
 			const enrolled = await customControls.execute("auth.status", { provider });
 			expect(enrolled).toEqual({
 				provider,
@@ -396,7 +403,11 @@ describe("SDK secure-local authorization controls", () => {
 				saved: true,
 				catalogRefreshed: false,
 			});
-			expect(auth.get("anthropic")).toEqual({ type: "api_key", key: "secret-two" });
+			expect(auth.get("anthropic")).toEqual({
+				type: "api_key",
+				key: "secret-two",
+				origin: "https://api.anthropic.com",
+			});
 		} finally {
 			refresh.mockRestore();
 		}
@@ -682,7 +693,11 @@ describe("SDK secure-local authorization controls", () => {
 		try {
 			release.resolve();
 			await expect(pending).rejects.toThrow("Authorization operation failed or is no longer available");
-			expect(auth.get("anthropic")).toEqual({ type: "api_key", key: "late-key" });
+			expect(auth.get("anthropic")).toEqual({
+				type: "api_key",
+				key: "late-key",
+				origin: "https://api.anthropic.com",
+			});
 		} finally {
 			identity.mockRestore();
 			release.resolve();
@@ -997,6 +1012,7 @@ describe("SDK secure-local authorization controls", () => {
 
 		const extension = flow(await controls.execute("auth.start", { provider: "sdk-auth-extension" }));
 		const extensionPrompt = await observe(controls, extension.id, state => state.status === "waiting");
+		expect(login.mock.calls[2]?.[2]).not.toHaveProperty("baseUrl");
 		expect(extensionPrompt.prompt).toEqual({
 			id: promptId(extensionPrompt),
 			message: "Enter the authorization answer supplied by the provider",
@@ -1183,7 +1199,11 @@ describe("SDK secure-local authorization controls", () => {
 				await controls.execute("auth.apiKey.store", { provider: "deepseek", key: "sk-deepseek-accepted" }),
 			).toEqual({ provider: "deepseek", saved: true, catalogRefreshed: true });
 		}
-		expect(auth.get("deepseek")).toEqual({ type: "api_key", key: "sk-deepseek-accepted" });
+		expect(auth.get("deepseek")).toEqual({
+			type: "api_key",
+			key: "sk-deepseek-accepted",
+			origin: "https://api.deepseek.com",
+		});
 	});
 
 	it("refuses a key no request header can carry as invalid_key, but not a check cut short by retirement", async () => {

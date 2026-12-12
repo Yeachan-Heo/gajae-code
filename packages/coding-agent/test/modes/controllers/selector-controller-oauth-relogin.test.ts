@@ -1,7 +1,38 @@
 import { describe, expect, it } from "bun:test";
 import { AuthStorage } from "@gajae-code/ai";
+import { SelectorController } from "../../../src/modes/controllers/selector-controller";
 
 describe("SelectorController OAuth re-login", () => {
+	it("passes only known registry destinations alongside manual login options", async () => {
+		const calls: unknown[] = [];
+		const baseUrl = "https://configured.example/v1";
+		for (const destination of [baseUrl, undefined]) {
+			const modelRegistry = {
+				getCredentialBaseUrl: (provider: string) => (provider === "anthropic" ? destination : undefined),
+				authStorage: {
+					listCredentialInventory: () => [],
+					listCredentialRemovalTargets: () => [],
+					async login(provider: string, _callbacks: unknown, options: unknown) {
+						calls.push({ provider, options });
+						throw new Error("Stop before refresh");
+					},
+				},
+			};
+			const controller = new SelectorController({
+				session: { modelRegistry },
+				settings: {},
+				oauthManualInput: { clear() {} },
+				showStatus() {},
+				showError() {},
+			} as unknown as ConstructorParameters<typeof SelectorController>[0]);
+			await controller.showOAuthSelector("login", "anthropic", { manualCode: true });
+		}
+		expect(calls).toStrictEqual([
+			{ provider: "anthropic", options: { manualCode: true, baseUrl } },
+			{ provider: "anthropic", options: { manualCode: true } },
+		]);
+	});
+
 	it("should handle already-purged disabled credential as successful cleanup", async () => {
 		const authStorage = await AuthStorage.create(":memory:");
 

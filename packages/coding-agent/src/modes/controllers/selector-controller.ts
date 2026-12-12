@@ -2958,6 +2958,7 @@ export class SelectorController {
 			this.ctx.showStatus("Checking the local OpenCodex proxy…");
 		}
 		try {
+			const baseUrl = this.ctx.session.modelRegistry.getCredentialBaseUrl(providerId);
 			await this.ctx.session.modelRegistry.authStorage.login(
 				providerId as OAuthProvider,
 				{
@@ -3013,7 +3014,7 @@ export class SelectorController {
 					},
 					onManualCodeInput: useManualInput ? () => manualInput.waitForInput(providerId) : undefined,
 				},
-				{ manualCode },
+				baseUrl == null ? { manualCode } : { manualCode, baseUrl },
 			);
 			await this.ctx.session.modelRegistry.refresh("online-if-uncached", this.ctx.session.credentialSessionId);
 

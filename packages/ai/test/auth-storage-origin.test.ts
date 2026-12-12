@@ -9,6 +9,7 @@ import {
 	credentialMatchesOrigin,
 	SqliteAuthCredentialStore,
 } from "../src/auth-storage";
+import { registerOAuthProvider, unregisterOAuthProviders } from "../src/utils/oauth";
 import { withEnv } from "./helpers";
 
 const provider = "fixture-origin";
@@ -46,8 +47,59 @@ describe("stored credentials respect the saved destination", () => {
 		store = await SqliteAuthCredentialStore.open(path.join(directory, "agent.db"));
 	});
 	afterEach(async () => {
+		unregisterOAuthProviders(provider);
 		store.close();
 		await fs.rm(directory, { recursive: true, force: true });
+	});
+
+	test("login captures the approved destination before prompting for keys or OAuth", async () => {
+		const auth = new AuthStorage(store);
+		const options = { baseUrl };
+		const ctrl = { onAuth: vi.fn(), onPrompt: async () => key.key };
+		const oauth = { access: "access", refresh: "refresh", email: "user@example.com", expires: Date.now() + 3600_000 };
+		const login = vi.fn(async () => {
+			options.baseUrl = other;
+			return key.key;
+		});
+		registerOAuthProvider({ id: provider, name: provider, sourceId: provider, login });
+		await expect(auth.login(provider, ctrl, { baseUrl: "invalid" })).rejects.toThrow("base URL");
+		expect(login).not.toHaveBeenCalled();
+		await auth.login(provider, ctrl);
+		expect(store.listAuthCredentials(provider)[0]?.credential).toEqual(key);
+		options.baseUrl = baseUrl;
+		await auth.login(provider, ctrl, options);
+		await expect(auth.login(provider, ctrl)).rejects.toThrow("approved API base URL");
+		expect(store.listAuthCredentials(provider)[0]?.credential).toEqual({ ...key, origin });
+		await auth.logout(provider);
+		unregisterOAuthProviders(provider);
+		registerOAuthProvider({
+			id: provider,
+			name: provider,
+			sourceId: provider,
+			async login() {
+				options.baseUrl = other;
+				return oauth;
+			},
+		});
+		await auth.set(provider, { type: "oauth", ...oauth });
+		options.baseUrl = baseUrl;
+		await auth.login(provider, ctrl, options);
+		await expect(auth.login(provider, ctrl)).rejects.toThrow("approved API base URL");
+		expect(store.listAuthCredentials(provider).map(row => row.credential)).toEqual([
+			{ type: "oauth", ...oauth, origin },
+		]);
+	});
+
+	test("duplicate imports cannot strip or redirect a saved binding", async () => {
+		const auth = new AuthStorage(store);
+		const bound = bindCredentialToOrigin(key, baseUrl);
+		const result = await auth.importCredentialIfProviderEmpty(provider, bound);
+		expect(result.entries[0]?.credential).toEqual(bound);
+		for (const duplicate of [key, bindCredentialToOrigin(key, other)]) {
+			const skipped = await auth.importCredentialIfAbsent(provider, duplicate);
+			expect(skipped.inserted).toBe(false);
+			expect(store.listAuthCredentials(provider)[0]?.credential).toEqual(bound);
+		}
 	});
 
 	test("bound command rows are filtered before resolution, including discovery, pins and env overrides", async () => {
@@ -87,7 +139,14 @@ describe("stored credentials respect the saved destination", () => {
 		await withEnv({ ANTHROPIC_API_KEY: undefined, ANTHROPIC_OAUTH_TOKEN: undefined }, async () => {
 			const refresh = vi.fn(async () => ({ access: "rotated", refresh: "next", expires: Date.now() + 3600_000 }));
 			const auth = new AuthStorage(store, { refreshOAuthCredential: refresh });
-			await auth.set("anthropic", { type: "oauth", origin, access: "old", refresh: "previous", expires: 1 });
+			const imported = await auth.importCredentialIfAbsent("anthropic", {
+				type: "oauth",
+				origin,
+				access: "old",
+				refresh: "previous",
+				expires: 1,
+			});
+			expect(imported.entries[0]?.credential.origin).toBe(origin);
 			expect(await auth.getOAuthAccess("anthropic", undefined, { baseUrl: other })).toBeUndefined();
 			expect(await auth.getApiKey("anthropic")).toBeUndefined();
 			expect(refresh).not.toHaveBeenCalled();

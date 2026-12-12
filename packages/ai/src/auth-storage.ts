@@ -184,14 +184,18 @@ export type OAuthCredential = {
 
 export type AuthCredential = ApiKeyCredential | OAuthCredential;
 
+function requireCredentialOrigin(baseUrl: string): string {
+	const origin = resolveCanonicalHttpUrl(baseUrl)?.origin;
+	if (!origin) throw new Error("Credential binding requires a valid HTTP(S) base URL");
+	return origin;
+}
+
 /** Bind only on an explicit save, never on first use of an existing row. */
 export function bindCredentialToOrigin<T extends AuthCredential>(
 	credential: T,
 	baseUrl: string,
 ): T & { origin: string } {
-	const origin = resolveCanonicalHttpUrl(baseUrl)?.origin;
-	if (!origin) throw new Error("Credential binding requires a valid HTTP(S) base URL");
-	return { ...credential, origin };
+	return { ...credential, origin: requireCredentialOrigin(baseUrl) };
 }
 
 /** Only absent bindings retain legacy behavior. Never normalize malformed stored metadata into a match. */
@@ -4654,11 +4658,14 @@ export class AuthStorage {
 			/** onPrompt is required for some providers (github-copilot, OpenAI code provider) */
 			onPrompt: (prompt: OAuthPrompt) => Promise<string>;
 		},
-		options: OAuthLoginOptions = {},
+		options: OAuthLoginOptions & { baseUrl?: string } = {},
 	): Promise<void> {
+		// Capture the approved API destination before any provider callback runs.
+		const { baseUrl } = options;
+		const binding = baseUrl === undefined ? {} : { origin: requireCredentialOrigin(baseUrl) };
 		let credentials: OAuthCredentials;
 		const saveApiKeyCredential = async (apiKey: string): Promise<void> => {
-			const newCredential: ApiKeyCredential = { type: "api_key", key: apiKey };
+			const newCredential: ApiKeyCredential = { type: "api_key", key: apiKey, ...binding };
 			await this.set(provider, newCredential);
 		};
 		const manualCodeInput = () =>
@@ -4709,7 +4716,7 @@ export class AuthStorage {
 				// Device/headless flow — stores credentials under "OpenAI code provider" so the
 				// provider can pick them up without a separate provider configuration.
 				const deviceCredentials = await loginOpenAICodexDevice(ctrl);
-				const newCredential: OAuthCredential = { type: "oauth", ...deviceCredentials };
+				const newCredential: OAuthCredential = { type: "oauth", ...deviceCredentials, ...binding };
 				await this.#upsertOAuthCredential("openai-codex", newCredential);
 				return;
 			}
@@ -5034,7 +5041,7 @@ export class AuthStorage {
 				break;
 			}
 		}
-		const newCredential: OAuthCredential = { type: "oauth", ...credentials };
+		const newCredential: OAuthCredential = { type: "oauth", ...credentials, ...binding };
 		if (provider === "xai") {
 			const existingOAuthCredentials = this.#getCredentialsForProvider(provider).filter(
 				(credential): credential is OAuthCredential => credential.type === "oauth",
@@ -9294,6 +9301,9 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 					matchesReplacementCredential(providerName, entry.credential, entry.identityKey, credential),
 			);
 			if (match) {
+				if (match.credential?.origin !== undefined && credential.origin === undefined) {
+					throw new Error("Replacing a bound credential requires an approved API base URL");
+				}
 				matchedExistingIds.add(match.id);
 				this.#updateStmt.run(serialized.credentialType, serialized.data, serialized.identityKey, match.id);
 				result.push({
@@ -9339,6 +9349,9 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			let targetId: number | null = null;
 			for (const row of existing) {
 				if (!matchesReplacementCredential(providerName, row.credential, row.identityKey, item)) continue;
+				if (row.credential?.origin !== undefined && item.origin === undefined) {
+					throw new Error("Replacing a bound credential requires an approved API base URL");
+				}
 				if (targetId === null) {
 					targetId = row.id;
 					this.#updateStmt.run(serialized.credentialType, serialized.data, serialized.identityKey, row.id);
@@ -9415,6 +9428,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 					let targetId: number | null = null;
 					for (const row of existing) {
 						if (!matchesReplacementCredential(providerName, row.credential, row.identityKey, item)) continue;
+						// Duplicate imports cannot remove or redirect an existing approval.
+						if (row.credential.origin !== undefined && row.credential.origin !== item.origin) continue;
 						if (targetId === null) {
 							targetId = row.id;
 							this.#updateStmt.run(record.credentialType, record.data, record.identityKey, row.id);
