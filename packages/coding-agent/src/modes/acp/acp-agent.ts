@@ -1374,8 +1374,8 @@ function isInlineSkillDiscoveryEnabled(configQuery: unknown): boolean {
 }
 
 /** Cheap pre-check so prompts without a `/skill:` token never pay for config or skill queries. */
-function hasInlineSkillTokenCandidate(text: string): boolean {
-	return !text.startsWith("/") && /\s\/skill:\S/i.test(text);
+function hasInlineSkillTokenCandidate(text: string, multipleBlocks: boolean): boolean {
+	return (multipleBlocks || !text.startsWith("/")) && /(?:^|\s)\/skill:\S/i.test(text);
 }
 
 /**
@@ -1675,7 +1675,7 @@ export function acpSkillInvocation(
 	const text = rawText.trim();
 	const match = /^\/skill:([^\s]+)(?:\s+([\s\S]*))?$/.exec(text);
 	if (blocks.length === 1 && match?.[1]) return { name: match[1], args: match[2]?.trim() ?? "" };
-	if (text.startsWith("/") || !inlineSkills) return undefined;
+	if ((blocks.length === 1 && text.startsWith("/")) || !inlineSkills) return undefined;
 	const invocations = parseSkillInvocations(rawText, inlineSkills);
 	if (invocations.length !== 1) return undefined;
 	const invocation = invocations[0];
@@ -2732,7 +2732,8 @@ export class AcpAgent implements Agent {
 			? params.prompt.map(block => block.text).join("\n")
 			: undefined;
 		// The host's enableSkillCommands setting is read under admission ownership below (review P2).
-		const needsInlineSkillDiscovery = text !== undefined && hasInlineSkillTokenCandidate(text);
+		const needsInlineSkillDiscovery =
+			text !== undefined && hasInlineSkillTokenCandidate(text, params.prompt.length > 1);
 		const discoveryAdapter = record.adapter;
 		let inlineSkillCommands: Map<string, { name: string }> | undefined;
 		let admissionReservation: PromptAdmissionReservation | undefined;

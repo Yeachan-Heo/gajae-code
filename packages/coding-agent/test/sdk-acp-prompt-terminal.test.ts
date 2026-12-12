@@ -881,6 +881,32 @@ test("ACP inline skill dispatch joins all text blocks in protocol order", async 
 	}
 });
 
+for (const name of ["fixture-skill", "unknown-skill"]) {
+	test(`ACP preserves catalog semantics for leading multi-block skill ${name}`, async () => {
+		const fixture = await createFixture({ skillCatalogNames: ["fixture-skill"] });
+		try {
+			const pending = fixture.agent.prompt({
+				sessionId: fixture.sessionId,
+				prompt: [
+					{ type: "text", text: `/skill:${name}` },
+					{ type: "text", text: "Explain this" },
+				],
+			});
+			await bounded(fixture.promptDelivered, "leading split text delivery");
+			if (name === "fixture-skill") {
+				expect(fixture.mutationInputs[0]).toMatchObject({ name, args: "Explain this" });
+			} else {
+				expect(fixture.mutationInputs[0]).toMatchObject({ text: `/skill:${name}\nExplain this` });
+				expect(fixture.mutationInputs[0]).not.toHaveProperty("name");
+			}
+			fixture.sendStopped("end_turn");
+			expect(await bounded(pending, "leading split text completion")).toEqual({ stopReason: "end_turn" });
+		} finally {
+			fixture.dispose();
+		}
+	});
+}
+
 test("ACP inline skill dispatch preserves an indented-code prefix", async () => {
 	const fixture = await createFixture({ skillCatalogNames: ["fixture-skill"] });
 	try {
