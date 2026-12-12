@@ -4,13 +4,20 @@ import { imageReferenceNumbers, locatePastedImageReferenceAroundCursor } from ".
 /** Prepend an unsent submission without rebinding either draft's image references. */
 export function mergeSubmittedInput(
 	input: { text: string; images?: readonly ImageContent[] },
-	current: { text: string; images: readonly ImageContent[] },
+	current: { text: string; images: readonly ImageContent[]; reservedSlots?: ReadonlySet<number> },
 ): { text: string; images: ImageContent[] } {
 	const images = input.images ?? [];
-	const offset = current.images.length;
+	const reserved = current.reservedSlots ?? new Set(imageReferenceNumbers(current.text));
+	const merged = current.images.slice();
+	// Skip only collisions: a large placeholder number must not size the array.
+	const slots: number[] = [];
+	for (const image of images) {
+		while (reserved.has(merged.length + 1)) merged.length++;
+		slots.push(merged.push(image));
+	}
 	// Composer submissions pack images in distinct reference order, not placeholder-number order.
 	const references = [...new Set(imageReferenceNumbers(input.text))];
-	const remapped = new Map(references.slice(0, images.length).map((number, index) => [number, offset + index + 1]));
+	const remapped = new Map(references.slice(0, images.length).map((number, index) => [number, slots[index]]));
 	const text = input.text
 		.split("\n")
 		.map(line =>
@@ -22,11 +29,9 @@ export function mergeSubmittedInput(
 			}),
 		)
 		.join("\n");
-	const unreferenced = images
-		.slice(references.length)
-		.map((_, index) => `[image ${offset + references.length + index + 1}]`);
+	const unreferenced = slots.slice(references.length).map(slot => `[image ${slot}]`);
 	return {
 		text: [text, ...unreferenced, current.text].filter(part => part.trim()).join("\n\n"),
-		images: [...current.images, ...images],
+		images: merged,
 	};
 }

@@ -718,6 +718,42 @@ describe("pending model switch submissions (#8340)", () => {
 		}
 	});
 
+	it("withdrawal leaves unresolved draft references empty and ignores numbers inside source paths", async () => {
+		const h = await start();
+		const image = { type: "image" as const, data: "withdrawn", mimeType: "image/png" };
+		const sending = h.live.prompt('note [image 1] source="/tmp/[image 1].png"', {
+			images: [image],
+			streamingBehavior: "followUp",
+		});
+		const draft = 'draft [image 1] source="/tmp/[image 2].png" [image 1]';
+		h.editor.setText(draft);
+		expect(h.controller.restoreLatestQueuedMessageToEditor()).toBe(1);
+		h.releaseTool.resolve();
+		await Promise.all([sending, h.first, h.selection]);
+		expect(h.editor.getText()).toBe(`note [image 2] source="/tmp/[image 1].png"\n\n${draft}`);
+		expect(h.ctx.pendingImages[0]).toBeUndefined();
+		expect(h.ctx.pendingImages[1]).toEqual(image);
+	});
+
+	it("bulk restoration skips missing slots in the supplied draft even on later image-only rows", async () => {
+		const h = await start();
+		const draft = { type: "image" as const, data: "draft", mimeType: "image/png" };
+		const steer = { ...draft, data: "steer" };
+		const follow = { ...draft, data: "follow" };
+		const first = h.live.prompt("", { images: [follow], streamingBehavior: "followUp" });
+		const second = h.live.prompt("note [image 1]", { images: [steer], streamingBehavior: "steer" });
+		h.ctx.pendingImages = [draft];
+		const currentText = "draft [image 1] [image 3] [image 9999999999]";
+		expect(h.controller.restoreQueuedMessagesToEditor({ currentText })).toBe(2);
+		h.releaseTool.resolve();
+		await Promise.all([first, second, h.first, h.selection]);
+		expect(h.editor.getText()).toBe(`note [image 2]\n\n[image 4]\n\n${currentText}`);
+		expect(h.ctx.pendingImages).toHaveLength(4);
+		expect(h.ctx.pendingImages.slice(0, 2)).toEqual([draft, steer]);
+		expect(h.ctx.pendingImages[2]).toBeUndefined();
+		expect(h.ctx.pendingImages[3]).toEqual(follow);
+	});
+
 	it("bulk restoration keeps identical pending rows and the newer draft bound to their own images", async () => {
 		const h = await start();
 		const draft = { type: "image" as const, data: "draft", mimeType: "image/png" };

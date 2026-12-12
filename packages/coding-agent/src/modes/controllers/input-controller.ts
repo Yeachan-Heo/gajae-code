@@ -2259,8 +2259,10 @@ export class InputController {
 			}
 			return 0;
 		}
+		const currentText = options?.currentText ?? this.ctx.editor.getText();
 		const hasPending = attachments.steer.length > 0 || attachments.followUp.length > 0;
 		if (hasPending) {
+			const reservedSlots = new Set(imageReferenceNumbers(currentText));
 			let images = this.ctx.pendingImages;
 			for (const [index, text] of allQueued.entries()) {
 				const row =
@@ -2271,7 +2273,7 @@ export class InputController {
 				const count = new Set(imageReferenceNumbers(text)).size;
 				if (count > slots.length) slots.length = count;
 				if (!slots.length) continue;
-				const merged = mergeSubmittedInput({ text, images: slots }, { text: "", images });
+				const merged = mergeSubmittedInput({ text, images: slots }, { text: "", images, reservedSlots });
 				images = merged.images;
 				allQueued[index] = merged.text;
 			}
@@ -2279,7 +2281,6 @@ export class InputController {
 		}
 		const queuedText = allQueued.join("\n\n");
 		if (!hasPending) this.#invalidateImagesForRestoredText(queuedText);
-		const currentText = options?.currentText ?? this.ctx.editor.getText();
 		const combinedText = [queuedText, currentText].filter(t => t.trim()).join("\n\n");
 		this.ctx.editor.setText(combinedText);
 		this.ctx.updatePendingMessagesDisplay();
