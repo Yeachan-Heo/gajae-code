@@ -723,8 +723,13 @@ export class InputController {
 		if (claim) claim.cancelled = true;
 	}
 
-	#clearComposer(): void {
+	#revokeComposerClaims(): void {
+		this.#latestSubmission.delete(this.ctx.editor);
 		this.#cancelPendingFollowUp();
+	}
+
+	#clearComposer(): void {
+		this.#revokeComposerClaims();
 		const text = this.ctx.editor.getText();
 		if (text.trim() && !this.ctx.pendingImages?.length) {
 			this.ctx.editor.addToHistory(text);
@@ -1228,6 +1233,7 @@ export class InputController {
 				this.ctx.ui.requestRender();
 			}
 			if (this.#canModifyComposer(composer)) {
+				composer.editor.consumeHistoryDraft?.(pendingImages);
 				this.ctx.editor.setText("");
 			}
 			this.#clearPendingImagesIfOwnedBy(pendingImages, composer);
@@ -1351,6 +1357,7 @@ export class InputController {
 				// so return the original draft, not an extension rewrite that would run twice.
 				// Keep it out of text-only history: after discard, a new paste can reuse the same image slot.
 				if (
+					!submission ||
 					this.#latestSubmission.get(composer.editor) !== submission ||
 					!this.#handBackDraft(draftText, pendingImages, composer)
 				) {
@@ -1418,10 +1425,12 @@ export class InputController {
 			const submission = this.ctx.startPendingSubmission({ text, images }, composer);
 
 			this.ctx.onInputCallback(submission);
+			composer.editor.consumeHistoryDraft?.(pendingImages);
 		} else if (!this.#deferredSubmission) {
 			const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
 			this.#deferredSubmission = { text, images, composer };
 			if (this.#canModifyComposer(composer)) {
+				composer.editor.consumeHistoryDraft?.(pendingImages);
 				this.ctx.editor.setText("");
 				this.#clearPendingImagesIfOwnedBy(pendingImages, composer);
 				this.ctx.editor.addToHistory(text);
@@ -1465,7 +1474,7 @@ export class InputController {
 		if (now - this.ctx.lastSigintTime < 500) {
 			void this.ctx.shutdown();
 		} else {
-			this.#cancelPendingFollowUp();
+			this.#revokeComposerClaims();
 			this.ctx.clearEditor();
 			this.ctx.lastSigintTime = now;
 		}
@@ -1998,6 +2007,8 @@ export class InputController {
 			if (dispatched === 0 && isUnsentTurnRefusal(err))
 				this.#handBackDraft(draftText ?? text, pendingImages, options);
 			this.ctx.showError(`Failed to load skill: ${operatorErrorMessage(err, String(err))}`);
+		} finally {
+			if (dispatched > 0) (options?.editor ?? this.ctx.editor).consumeHistoryDraft?.(pendingImages);
 		}
 		return true;
 	}
@@ -2090,6 +2101,7 @@ export class InputController {
 				});
 				this.ctx.ui.requestRender();
 			}
+			this.ctx.editor.consumeHistoryDraft?.(pendingImages);
 			this.#clearFollowUpComposer(draft, pendingImages);
 			return;
 		}
@@ -2693,6 +2705,7 @@ export class InputController {
 			if (isUnsentTurnRefusal(error)) this.#handBackDraft(draft, pendingImages, composer);
 			throw error;
 		}
+		(composer?.editor ?? this.ctx.editor).consumeHistoryDraft?.(pendingImages);
 	}
 
 	/**

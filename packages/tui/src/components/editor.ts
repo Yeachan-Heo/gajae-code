@@ -518,7 +518,7 @@ export class Editor implements Component, Focusable {
 	// Prompt history for up/down navigation
 	#history: string[] = [];
 	// One temporary entry ahead of ordinary history, never serialized or merged by text.
-	#historyDraft?: HistoryDraft & { capture: () => () => void; clear: () => void };
+	#historyDraft?: HistoryDraft & { owner: object; capture: () => () => void; clear: () => void };
 	#currentDraft?: HistoryDraft;
 	#historyIndex: number = -1; // -1 = not browsing, 0 = most recent, 1 = older, etc.
 	#historyStorage?: HistoryStorage;
@@ -694,7 +694,8 @@ export class Editor implements Component, Focusable {
 			if (merged.length >= 100) break;
 		}
 		this.#history = merged;
-		this.#historyIndex = -1;
+		// Loading older entries leaves the temporary entry at index zero.
+		if (!this.#historyDraft) this.#historyIndex = -1;
 	}
 
 	setHistoryStorageLoader(loader: (() => Promise<HistoryStorage | undefined>) | undefined): void {
@@ -712,8 +713,15 @@ export class Editor implements Component, Focusable {
 		return this.#historyStorageLoad;
 	}
 
-	protected setHistoryDraft(draft: HistoryDraft & { capture: () => () => void; clear: () => void }): void {
+	setHistoryDraft(draft: HistoryDraft & { owner: object; capture: () => () => void; clear: () => void }): void {
 		this.#historyDraft = draft;
+		this.#currentDraft = undefined;
+		this.#historyIndex = -1;
+	}
+
+	consumeHistoryDraft(owner: object): void {
+		if (this.#historyDraft?.owner !== owner) return;
+		this.#historyDraft = undefined;
 		this.#currentDraft = undefined;
 		this.#historyIndex = -1;
 	}
@@ -726,7 +734,6 @@ export class Editor implements Component, Focusable {
 		const trimmed = text.trim();
 		if (!trimmed) return;
 		if (this.#historyDraft) {
-			this.#historyDraft = undefined;
 			this.#currentDraft = undefined;
 			this.#historyIndex = -1;
 		}
@@ -773,14 +780,16 @@ export class Editor implements Component, Focusable {
 		this.#resetKillSequence();
 		const draft = this.#historyDraft;
 		const offset = draft ? 1 : 0;
-		if (!draft && this.#history.length === 0) {
+		const previousIndex = this.#historyIndex;
+		const newIndex = previousIndex - direction; // Up(-1) increases index, Down(1) decreases
+		if (newIndex >= offset && this.#history.length === 0) {
 			void this.#ensureHistoryStorage().then(storage => {
+				if (this.#historyDraft !== draft || this.#historyIndex !== previousIndex) return;
 				if (storage && this.#history.length > 0) this.#navigateHistory(direction);
 				this.invalidate();
 			});
 			return;
 		}
-		const newIndex = this.#historyIndex - direction; // Up(-1) increases index, Down(1) decreases
 		if (newIndex < -1 || newIndex >= this.#history.length + offset) return;
 		if (draft && this.#historyIndex === -1) {
 			this.#currentDraft = { text: this.getText(), restore: draft.capture() };

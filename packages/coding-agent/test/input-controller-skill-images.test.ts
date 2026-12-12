@@ -232,6 +232,81 @@ describe("InputController skill command images", () => {
 		});
 	}
 
+	it("revokes a pending image handback when the user clears during an input hook", async () => {
+		const release = Promise.withResolvers<void>();
+		const stub = createContext({
+			skillCommands,
+			pendingImages: [IMAGE],
+			realEditor: true,
+			compacting: true,
+			extensionRunner: {
+				hasHandlers: (event: string) => event === "input",
+				emitInput: async () => {
+					await release.promise;
+					return {};
+				},
+			},
+		});
+		const controller = new InputController(stub.ctx);
+		controller.setupEditorSubmitHandler();
+		const { editor } = stub.ctx;
+		editor.addToHistory("previous prompt");
+		const pending = stub.editor.onSubmit?.("inspect [image 1]");
+		controller.handleCtrlC();
+		stub.ctx.pendingImages = [];
+		release.resolve();
+		await pending;
+		expect(editor.getText()).toBe("");
+		expect(stub.ctx.pendingImages).toEqual([]);
+		editor.handleInput("\x1b[A");
+		expect(editor.getText()).toBe("previous prompt");
+		expect(stub.ctx.pendingImages).toEqual([]);
+		expect(stub.ctx.queueCompactionMessage).not.toHaveBeenCalled();
+	});
+
+	it("loads persisted history past a refused startup draft without losing either attachment owner", async () => {
+		const images = [IMAGE];
+		const stub = createContext({ skillCommands, pendingImages: images, realEditor: true, compacting: true });
+		new InputController(stub.ctx).setupEditorSubmitHandler();
+		const { editor } = stub.ctx;
+		const add = vi.fn(async () => {});
+		editor.setHistoryStorageLoader(async () => ({ add, getRecent: () => [{ prompt: "saved prompt" }] }));
+		await stub.editor.onSubmit?.("inspect [image 1]");
+		const other = [OTHER_IMAGE];
+		stub.ctx.pendingImages = other;
+		editor.setText("current [image 1]");
+		editor.handleInput("\x1b[A");
+		expect(editor.getText()).toBe("inspect [image 1]");
+		expect(stub.ctx.pendingImages).toBe(images);
+		editor.handleInput("\x1b[A");
+		await new Promise<void>(resolve => setImmediate(resolve));
+		expect(editor.getText()).toBe("saved prompt");
+		expect(stub.ctx.pendingImages).toEqual([]);
+		editor.handleInput("\x1b[B");
+		expect(stub.ctx.pendingImages).toBe(images);
+		editor.handleInput("\x1b[B");
+		expect(editor.getText()).toBe("current [image 1]");
+		expect(stub.ctx.pendingImages).toBe(other);
+		expect(add).not.toHaveBeenCalled();
+	});
+
+	it("keeps the temporary attachments across unrelated text history additions", async () => {
+		const images = [IMAGE];
+		const stub = createContext({ skillCommands, pendingImages: images, realEditor: true, compacting: true });
+		new InputController(stub.ctx).setupEditorSubmitHandler();
+		const { editor } = stub.ctx;
+		await stub.editor.onSubmit?.("inspect [image 1]");
+		editor.setText("");
+		stub.ctx.pendingImages = [];
+		editor.addToHistory("queued text");
+		editor.handleInput("\x1b[A");
+		expect(editor.getText()).toBe("inspect [image 1]");
+		expect(stub.ctx.pendingImages).toBe(images);
+		editor.handleInput("\x1b[A");
+		expect(editor.getText()).toBe("queued text");
+		expect(stub.ctx.pendingImages).toEqual([]);
+	});
+
 	it("recalls a refused draft with its own images and restores a separate draft on Down", async () => {
 		const stub = createContext({ skillCommands, pendingImages: [IMAGE], realEditor: true, compacting: true });
 		const controller = new InputController(stub.ctx);

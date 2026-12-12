@@ -83,13 +83,15 @@ interface PendingPasteDecision {
 export class CustomEditor extends Editor {
 	rememberImageDraft(text: string, composer: Pick<InteractiveModeContext, "pendingImages">): void {
 		const capture = () => {
-			const images = composer.pendingImages.slice();
+			// Composer ownership uses array identity; image edits replace the array.
+			const images = composer.pendingImages;
 			return () => {
-				composer.pendingImages = images.slice();
+				composer.pendingImages = images;
 			};
 		};
 		this.setHistoryDraft({
 			text,
+			owner: composer.pendingImages,
 			restore: capture(),
 			capture,
 			clear: () => {
