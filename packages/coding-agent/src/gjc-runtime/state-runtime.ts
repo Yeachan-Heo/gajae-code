@@ -2177,65 +2177,17 @@ export async function executionApprovalLineage(
 			// (e.g., from DI->RP->UG->RP flow, use UG->RP handoff_at, not DI->RP upstream_handoff_at)
 			const expectedHandoffAt = current.value.handoff_at;
 
-			// Detect and authenticate pending RP->UG handoff journal for same-run retry.
-			// When a retry occurs after the callee write (UG becomes active with new handoff_at),
-			// skip return-lineage validation for authenticated journals.
-			let isAuthenticatedRetry = false;
-			if (ultragoalRead.value.active !== false && ultragoalRead.value.handoff_at === expectedHandoffAt) {
-				// UG is active - this indicates a possible same-run retry after callee write.
-				// Check for pending RP->UG handoff journal that authenticates this retry.
-				const ralplanPath = modeStateFile(cwd, "ralplan", sessionId);
-				const activePath = activeStateFile(cwd, sessionId);
-				const transactionsDir = path.join(sessionStateDir(cwd, sessionId), "transactions");
-				let names: string[] = [];
-				try {
-					names = await fs.readdir(transactionsDir);
-				} catch (error) {
-					if (!((error as NodeJS.ErrnoException).code === "ENOENT")) throw error;
-				}
-				for (const name of names.filter(entry => entry.endsWith(".json")).sort()) {
-					const journalPath = path.join(transactionsDir, name);
-					let parsed: unknown;
-					try {
-						parsed = JSON.parse(await Bun.file(journalPath).text());
-					} catch {
-						continue;
-					}
-					if (!isPlainObject(parsed) || parsed.status !== "pending") continue;
-					if (parsed.caller !== "ralplan" || parsed.callee !== "ultragoal") continue;
-					// Verify journal paths match (handling alias-era journal paths #7562)
-					if (
-						!(await handoffJournalPathsMatch(
-							parsed as Record<string, unknown>,
-							ralplanPath,
-							ultragoalPath,
-							activePath,
-						))
-					)
-						continue;
-					const journalHandoffAt = typeof parsed.handoff_at === "string" ? parsed.handoff_at : "";
-					const mutationIdPattern = `ralplan:handoff:ultragoal:${expectedHandoffAt}`;
-					if (
-						typeof parsed.mutation_id === "string" &&
-						parsed.mutation_id === mutationIdPattern &&
-						journalHandoffAt === expectedHandoffAt
-					) {
-						isAuthenticatedRetry = true;
-						break;
-					}
-				}
-			}
-
-			// Skip return-lineage validation only for authenticated retries
-			if (!isAuthenticatedRetry) {
-				if (
-					ultragoalRead.value.active !== false ||
-					ultragoalRead.value.current_phase !== "handoff" ||
-					ultragoalRead.value.handoff_to !== stage ||
-					ultragoalRead.value.handoff_at !== expectedHandoffAt
-				)
-					throw new StateCommandError(2, "execution approval cannot authenticate Ultragoal approval lineage");
-			}
+			const matchesReturn =
+				ultragoalRead.value.active === false &&
+				ultragoalRead.value.current_phase === "handoff" &&
+				ultragoalRead.value.handoff_to === stage &&
+				ultragoalRead.value.handoff_at === expectedHandoffAt;
+			if (
+				typeof expectedHandoffAt !== "string" ||
+				!expectedHandoffAt.trim() ||
+				(!matchesReturn && !(await isPendingRalplanReentry(cwd, sessionId, current.value, ultragoalRead.value)))
+			)
+				throw new StateCommandError(2, "execution approval cannot authenticate Ultragoal approval lineage");
 			return "ordinary";
 		}
 		if (!(await hasCurrentDeepInterviewHandoff(cwd, sessionId, "ralplan", current.value))) return "ordinary";
@@ -4066,6 +4018,14 @@ async function assertDeepInterviewExecutionLineage(
 		const upstreamState = migrateWorkflowState(upstreamRead.value, upstream).state;
 		if (upstreamState.version !== WORKFLOW_STATE_VERSION)
 			throw new StateCommandError(2, "execution handoff requires current upstream workflow state version");
+		// The newly written callee points back to the caller, not to an earlier ancestor.
+		if (
+			caller === "ralplan" &&
+			currentSkill === caller &&
+			upstream === "ultragoal" &&
+			(await isPendingRalplanReentry(cwd, sessionId, existingCaller, upstreamRead.value))
+		)
+			return;
 		if (upstream === "ralplan" && !(await verifiedRalplanFinalEvidence(cwd, sessionId, upstreamState)))
 			throw new StateCommandError(2, "execution handoff cannot traverse a stuck or unverifiable Ralplan final");
 		if (upstream === "deep-interview") {
@@ -4191,6 +4151,38 @@ function normalizeUltragoalRalplanReturnLineage(state: Record<string, unknown>):
 	delete normalized.handoff_from;
 	delete normalized.upstream_handoff_at;
 	return normalized;
+}
+
+// Ralplan still carries the return timestamp. Only the new Ultragoal receipt
+// identifies the interrupted forward transition, exactly as in recovery.
+async function isPendingRalplanReentry(
+	cwd: string,
+	sessionId: string,
+	ralplan: Record<string, unknown>,
+	ultragoal: Record<string, unknown>,
+): Promise<boolean> {
+	if (ralplan.active !== true || ralplan.handoff_from !== "ultragoal" || ultragoal.active !== true) return false;
+	const calleePath = modeStateFile(cwd, "ultragoal", sessionId);
+	const activePath = activeStateFile(cwd, sessionId);
+	const pending = await findPendingHandoffRecovery({
+		cwd,
+		sessionId,
+		caller: "ralplan",
+		callee: "ultragoal",
+		callerPath: modeStateFile(cwd, "ralplan", sessionId),
+		calleePath,
+		activePath,
+		calleeState: ultragoal,
+	});
+	if (!pending) return false;
+	return handoffReceiptMatches(
+		ultragoal.receipt,
+		"ultragoal",
+		calleePath,
+		activePath,
+		pending.mutationId,
+		pending.handoffAt,
+	);
 }
 
 async function findPendingHandoffRecovery(options: {
@@ -4882,9 +4874,11 @@ async function handleHandoffUnlocked(
 			updated_at: handoffAt,
 			receipt: callerReceipt,
 		};
-		// Apply return cleanup for backward handoff (UG->RP) to clear reverse edge,
-		// matching the main path logic to prevent cycle detection errors on re-entry.
-		if (caller === "ultragoal" && workflowCallee === "ralplan") {
+		// Match the normal handoff's reverse-edge cleanup in both directions.
+		if (
+			(caller === "ultragoal" && workflowCallee === "ralplan") ||
+			(caller === "ralplan" && workflowCallee === "ultragoal" && recoveryCallerState.handoff_from === "ultragoal")
+		) {
 			delete recoveryCallerState.handoff_from;
 			delete recoveryCallerState.upstream_handoff_at;
 		}
