@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { SpawnHostRegistration } from "../broker/broker";
+import { SdkClientError } from "../client/client";
 import type { PersistentParentBrokerConnection } from "../lifecycle/parent-connection";
 import {
 	type SubsessionChild,
@@ -123,11 +124,13 @@ class RouterSubsessionChild implements SubsessionChild {
 		)
 			throw new SubsessionError("not_owned", "The child attachment was replaced; ownership cannot be adopted.");
 	}
+	#assertPin(value: unknown): void {
+		if (JSON.stringify(pinFrom(value)) !== JSON.stringify(this.pin))
+			throw new SubsessionError("not_owned", "Child host authority changed.");
+	}
 	async #authorize(): Promise<void> {
 		this.#assertAttachment();
-		const pin = pinFrom(result(await this.parent.childAuthority(this.sessionId)).pin);
-		if (JSON.stringify(pin) !== JSON.stringify(this.pin))
-			throw new SubsessionError("not_owned", "Child host authority changed.");
+		this.#assertPin(result(await this.parent.childAuthority(this.sessionId)).pin);
 		this.#assertAttachment();
 	}
 	async #request(frame: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -152,6 +155,7 @@ class RouterSubsessionChild implements SubsessionChild {
 		if (reserved?.turn) return reserved.turn;
 		if (!reserved) {
 			const prepared = result(await this.parent.prepareTurn(this.sessionId, clientRef));
+			this.#assertPin(prepared.pin);
 			reserved = { wireRef: string(prepared.clientRef), text };
 			this.#turns.set(clientRef, reserved);
 		}
@@ -258,11 +262,17 @@ class RouterSubsessionChild implements SubsessionChild {
 		const wireRef = this.#owned(turn);
 		await this.#authorize();
 		const input = { sessionId: this.sessionId, commandId: turn.commandId, turnId: turn.turnId };
-		const response = result(
-			await (turn.clientRef === this.initialTurn.clientRef
-				? this.parent.abortSeed(input)
-				: this.parent.abortTurn({ ...input, clientRef: wireRef })),
-		);
+		let response: Record<string, unknown>;
+		try {
+			response = result(
+				await (turn.clientRef === this.initialTurn.clientRef
+					? this.parent.abortSeed(input)
+					: this.parent.abortTurn({ ...input, clientRef: wireRef })),
+			);
+		} catch (error) {
+			if (error instanceof SdkClientError && error.code === "stale_turn") return "stale_turn";
+			throw error;
+		}
 		if (response.status !== "cancelled" && response.status !== "already_terminal" && response.status !== "stale_turn")
 			throw new SubsessionError("unavailable", "Child cancellation was not confirmed.");
 		return response.status;

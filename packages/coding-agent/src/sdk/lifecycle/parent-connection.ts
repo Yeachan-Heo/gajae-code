@@ -1,3 +1,4 @@
+import { isRecord } from "@gajae-code/utils";
 import { ensureBroker } from "../broker/ensure";
 import type { ParentCapabilityGrant } from "../broker/parent-capability";
 import { SdkClient } from "../client/client";
@@ -57,7 +58,7 @@ export class PersistentParentBrokerConnection implements SubsessionParentConnect
 			});
 			await client.connect();
 			if (this.#closed) throw new Error("Parent connection has been revoked.");
-			await client.global(
+			const reply = await client.global(
 				"subsession.enroll",
 				{
 					ownerSessionId: this.#ownerSessionId,
@@ -68,6 +69,9 @@ export class PersistentParentBrokerConnection implements SubsessionParentConnect
 				{ connectedOnly: true },
 			);
 			if (this.#closed) throw new Error("Parent connection has been revoked.");
+			if (!isRecord(reply) || reply.ok !== true || !isRecord(reply.result) || reply.result.enrolled !== true) {
+				throw new Error("Parent broker did not confirm enrollment.");
+			}
 			this.#enrolled = true;
 		} catch {
 			this.#closed = true;

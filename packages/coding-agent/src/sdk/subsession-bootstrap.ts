@@ -60,26 +60,27 @@ export function sessionSubsessions(session: AgentSession): SessionSubsessions | 
 	return session.isDisposed ? undefined : services.get(session);
 }
 
-export function bindSessionSubsessions(session: AgentSession, options: Bootstrap): void {
+export function bindSessionSubsessions(session: AgentSession, options: Bootstrap): () => Promise<void> {
+	if (services.has(session)) throw new Error("Session already owns a subsession service.");
 	const service = createSubsessionService(options);
-	session.registerToolSessionTransitionCleanup(async () => {
-		services.delete(session);
+	const bound = Object.freeze({
+		spawn: service.spawn.bind(service),
+		prompt: service.prompt.bind(service),
+		steer: service.steer.bind(service),
+		wait: service.wait.bind(service),
+		result: service.result.bind(service),
+		read: service.read.bind(service),
+		cancel: service.cancel.bind(service),
+		list: service.list.bind(service),
+		roster: service.roster.bind(service),
+		onRosterChange: service.onRosterChange.bind(service),
+	});
+	const cleanup = async () => {
+		if (services.get(session) === bound) services.delete(session);
 		options.grant.revoke();
 		await service.dispose();
-	});
-	services.set(
-		session,
-		Object.freeze({
-			spawn: service.spawn.bind(service),
-			prompt: service.prompt.bind(service),
-			steer: service.steer.bind(service),
-			wait: service.wait.bind(service),
-			result: service.result.bind(service),
-			read: service.read.bind(service),
-			cancel: service.cancel.bind(service),
-			list: service.list.bind(service),
-			roster: service.roster.bind(service),
-			onRosterChange: service.onRosterChange.bind(service),
-		}),
-	);
+	};
+	session.registerToolSessionTransitionCleanup(cleanup);
+	services.set(session, bound);
+	return cleanup;
 }
