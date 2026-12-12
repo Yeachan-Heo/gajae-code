@@ -67,6 +67,7 @@ import type { LspStartupServerInfo } from "../tools";
 import { formatPhaseDisplayName } from "../tools/todo-write";
 import { copyToClipboard } from "../utils/clipboard";
 import type { EventBus } from "../utils/event-bus";
+import { remapImageReferences } from "../utils/pasted-image-path";
 import { getSessionAccentAnsi, getSessionAccentHex } from "../utils/session-color";
 import { popTerminalTitle, pushTerminalTitle, setSessionTerminalTitle } from "../utils/title-generator";
 import type { AssistantMessageComponent } from "./components/assistant-message";
@@ -2817,13 +2818,15 @@ export class InteractiveMode implements InteractiveModeContext {
 			// Esc may already have returned queued input to the editor. Keep that draft
 			// after the unadmitted submission, including any newly attached images.
 			const images = input.images ?? [];
-			const draft = this.editor
-				.getText()
-				.replace(/\[image (\d+)\]/g, (marker, number: string) =>
-					Number(number) <= this.pendingImages.length ? `[image ${Number(number) + images.length}]` : marker,
-				);
+			// The controller sends each distinct attachment once, in first-reference order.
+			const slots = new Map<number, number>();
+			const submitted = remapImageReferences(input.text, number => {
+				if (!slots.has(number) && slots.size < images.length) slots.set(number, slots.size + 1);
+				return slots.get(number) ?? number;
+			});
+			const draft = remapImageReferences(this.editor.getText(), number => number + images.length);
 			this.pendingImages = [...images, ...this.pendingImages];
-			this.editor.setText([input.text, draft].filter(Boolean).join("\n\n"));
+			this.editor.setText([submitted, draft].filter(Boolean).join("\n\n"));
 			this.rebuildChatFromMessages("reconcile-same-transcript");
 			this.updateEditorChrome();
 			this.ui.requestRender();

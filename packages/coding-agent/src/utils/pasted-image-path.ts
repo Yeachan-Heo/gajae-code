@@ -393,6 +393,24 @@ function findSourceValueSpans(line: string): Array<{ start: number; end: number 
  */
 export function imageReferenceNumbers(text: string): number[] {
 	const numbers: number[] = [];
+	visitImageReferences(text, number => numbers.push(number));
+	return numbers;
+}
+
+export function remapImageReferences(text: string, remap: (number: number) => number): string {
+	let result = "";
+	let cursor = 0;
+	visitImageReferences(text, (number, start, end) => {
+		const replacement = remap(number);
+		if (replacement === number) return;
+		result += `${text.slice(cursor, start)}[image ${replacement}]`;
+		cursor = end;
+	});
+	return result + text.slice(cursor);
+}
+
+function visitImageReferences(text: string, visit: (number: number, start: number, end: number) => void): void {
+	let offset = 0;
 	for (const line of text.split("\n")) {
 		// Spans are disjoint and in order, and matchAll yields placeholders in order, so one
 		// forward sweep classifies every placeholder in linear time.
@@ -405,10 +423,11 @@ export function imageReferenceNumbers(text: string): number[] {
 			// A placeholder-looking token inside a validated `source="…"` path is part of the path.
 			const span = sourceValueSpans[spanIndex];
 			if (span && match.index >= span.start && match.index < span.end) continue;
-			numbers.push(Number.parseInt(match[1] ?? "", 10));
+			const start = offset + match.index;
+			visit(Number.parseInt(match[1] ?? "", 10), start, start + match[0].length);
 		}
+		offset += line.length + 1;
 	}
-	return numbers;
 }
 
 export function locatePastedImageReferenceAroundCursor(

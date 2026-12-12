@@ -312,7 +312,9 @@ async function runScenario(
 			reconciled++;
 		};
 	}
-	const submissionText = "inspect this [image 1]";
+	const submissionText = options.newerDraft
+		? 'inspect [image 2] source="/tmp/[image 2].png" again [image 2]'
+		: "inspect this [image 1]";
 	const images = [{ type: "image" as const, data: "aGVsbG8=", mimeType: "image/png" }];
 	try {
 		if (options.handbackMode) {
@@ -357,7 +359,7 @@ async function runScenario(
 		await compactEntered.promise;
 		expect(session.isCompacting).toBe(true);
 		if (mode && options.newerDraft) {
-			mode.editor.setText("newer draft [image 1]");
+			mode.editor.setText('newer draft [image 1] source="/tmp/[image 1].png"');
 			mode.pendingImages = [{ ...images[0], data: "bmV3ZXI=" }];
 		}
 		if (options.queue) ctx.compactionQueuedMessages.push({ text: "queued during compaction", mode: options.queue });
@@ -431,7 +433,7 @@ async function runScenario(
 		if (mode) {
 			expect(mode.editor.getText()).toBe(
 				options.newerDraft
-					? `${submissionText}\n\nnewer draft [image 2]`
+					? 'inspect [image 1] source="/tmp/[image 2].png" again [image 1]\n\nnewer draft [image 2] source="/tmp/[image 1].png"'
 					: options.queue
 						? `${submissionText}\n\nqueued during compaction`
 						: submissionText,
@@ -442,6 +444,13 @@ async function runScenario(
 			expect(mode.hasPendingSubmission()).toBe(false);
 			expect(mode.optimisticUserMessageSignature).toBeUndefined();
 			expect(reconciled).toBe(1);
+			if (options.newerDraft) {
+				const retry = new InputController(mode);
+				const sent: InteractiveModeContext["pendingImages"][] = [];
+				mode.onInputCallback = submission => sent.push(submission.images ?? []);
+				await retry.submitText(mode.editor.getText(), { ownsComposer: true, editor: mode.editor });
+				expect(sent).toEqual([[...images, { ...images[0], data: "bmV3ZXI=" }]]);
+			}
 		}
 		if (options.goal) expect(session.getGoalModeState()?.goal.status).toBe("active");
 		return { presses, calls, sequence };
@@ -521,7 +530,7 @@ test("preflight Esc restores the active attachment ahead of queued input", async
 	await runScenario("active-and-queued", { preflight: true, activeSubmission: true, queue: "followUp" });
 }, 20000);
 
-test("preflight Esc preserves a newer draft and remaps its attachment", async () => {
+test("preflight Esc retries a sparse attachment before the newer draft without rewriting source paths", async () => {
 	await runScenario("active-and-newer", { preflight: true, activeSubmission: true, newerDraft: true });
 }, 20000);
 
