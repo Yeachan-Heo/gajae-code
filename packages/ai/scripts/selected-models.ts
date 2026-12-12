@@ -1,6 +1,9 @@
+import * as fs from "node:fs/promises";
 import * as util from "node:util";
+import { isEexist } from "@gajae-code/utils";
 import { applyEdits, type Edit, findNodeAtLocation, type Node, parseTree } from "jsonc-parser";
 import {
+	type CatalogRow,
 	MODELS_DEV_PROVIDER_DESCRIPTORS,
 	type ModelsDevModel,
 	type ModelsDevProviderDescriptor,
@@ -8,10 +11,11 @@ import {
 	UNK_MAX_TOKENS,
 } from "../src/provider-models/openai-compat";
 import type { Model, ModelCost } from "../src/types";
+import { toNumber } from "../src/utils";
 import { isSafeCatalogModelId } from "../src/utils/discovery/openai-compatible";
 
 export type Catalog = Record<string, Record<string, Model>>;
-export type EndpointRates = Map<string, { input?: number; output?: number }>;
+export type EndpointRow = CatalogRow & { key: string };
 
 function keyOf(model: Model): string {
 	return `${model.provider}/${model.id}`;
@@ -50,8 +54,8 @@ function validPrice(value: number | undefined): boolean {
 	return value !== undefined && Number.isFinite(value) && value >= 0;
 }
 
-function validLimit(value: number | undefined): boolean {
-	return value !== undefined && Number.isSafeInteger(value) && value > 0;
+function validLimit(value: unknown, unknownLimit: number): boolean {
+	return typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value !== unknownLimit;
 }
 
 // Check the winning input before seed fallback, normalization and injections can mask missing data.
@@ -60,24 +64,27 @@ export function validateSelection(
 	raw: Map<Model, ModelsDevModel>,
 	modelsDev: Model[],
 	discovered: Model[],
-	rates: EndpointRates,
+	endpointRows: EndpointRow[],
 ): void {
 	for (const key of keys) {
 		const mapped = modelsDev.filter(row => keyOf(row) === key);
 		const matches = mapped.length ? mapped.filter(row => raw.has(row)) : discovered.filter(row => keyOf(row) === key);
+		// The model manager returns one model per ID even when the endpoint returned several eligible rows.
+		const rows = mapped.length ? [] : endpointRows.filter(row => row.key === key);
+		if (rows.length > 1) throw new Error(`${key}: expected one fresh source, found ${rows.length}`);
 		if (matches.length !== 1) throw new Error(`${key}: expected one fresh source, found ${matches.length}`);
 		const model = matches[0];
 		const source = raw.get(model);
-		const cost = source ? source.cost : rates.get(key);
-		if (!validPrice(cost?.input) || !validPrice(cost?.output)) {
+		const input = source ? source.cost?.input : toNumber(rows[0]?.input);
+		const output = source ? source.cost?.output : toNumber(rows[0]?.output);
+		if (!validPrice(input) || !validPrice(output)) {
 			throw new Error(`${key}: missing or invalid input/output pricing`);
 		}
 		if (
-			(source && (!validLimit(source.limit?.context) || !validLimit(source.limit?.output))) ||
-			!validLimit(model.contextWindow) ||
-			!validLimit(model.maxTokens) ||
-			model.contextWindow === UNK_CONTEXT_WINDOW ||
-			model.maxTokens === UNK_MAX_TOKENS
+			!validLimit(source ? source.limit?.context : rows[0]?.contextWindow, UNK_CONTEXT_WINDOW) ||
+			!validLimit(source ? source.limit?.output : rows[0]?.maxTokens, UNK_MAX_TOKENS) ||
+			!validLimit(model.contextWindow, UNK_CONTEXT_WINDOW) ||
+			!validLimit(model.maxTokens, UNK_MAX_TOKENS)
 		) {
 			const refs = modelsDev.filter(row => row.id === model.id && row.provider !== model.provider).map(keyOf);
 			throw new Error(
@@ -153,4 +160,28 @@ export function renderSelection(text: string, generated: Catalog, keys: Set<stri
 	}
 	if (Object.keys(newProviders).length) edits.push(insertMembers(root, newProviders, "", indent, eol));
 	return applyEdits(text, edits);
+}
+
+// Reserve the destination only during publication. Renaming the staged file releases
+// the reservation and publishes the complete catalog in the same operation.
+export async function commitSelection(catalogPath: string, seed: string, output: string): Promise<void> {
+	const pending = `${catalogPath}.lock`;
+	const file = await fs.open(pending, "wx").catch(error => {
+		if (!isEexist(error)) throw error;
+		throw new Error(`Catalog write in progress (${pending}). Retry after it finishes.`);
+	});
+	try {
+		try {
+			await Bun.write(Bun.file(file.fd), output);
+		} finally {
+			await file.close();
+		}
+		if ((await Bun.file(catalogPath).text()) !== seed) {
+			throw new Error("Catalog changed during discovery. Rerun with the updated seed.");
+		}
+		await fs.rename(pending, catalogPath);
+	} catch (error) {
+		await fs.unlink(pending);
+		throw error;
+	}
 }

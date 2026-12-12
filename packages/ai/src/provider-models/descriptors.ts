@@ -12,7 +12,7 @@ import {
 	alibabaTokenPlanModelManagerOptions,
 	anthropicModelManagerOptions,
 	bizrouterModelManagerOptions,
-	type CatalogPricingSource,
+	type CatalogRowSource,
 	cerebrasModelManagerOptions,
 	cloudflareAiGatewayModelManagerOptions,
 	commandCodeModelManagerOptions,
@@ -80,7 +80,7 @@ export interface CatalogDiscoveryConfig {
 export interface ProviderDescriptor {
 	providerId: KnownProvider;
 	createModelManagerOptions(
-		config: { apiKey?: string; baseUrl?: string } & CatalogPricingSource,
+		config: { apiKey?: string; baseUrl?: string } & CatalogRowSource,
 	): ModelManagerOptions<Api>;
 	/** Preferred model ID when no explicit selection is made. */
 	defaultModel: string;

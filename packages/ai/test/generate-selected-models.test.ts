@@ -2,10 +2,11 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import { TempDir } from "@gajae-code/utils";
 import { generateModels } from "../scripts/generate-models";
-import { type Catalog, parseModelSelection, renderSelection, validateSelection } from "../scripts/selected-models";
+import { type Catalog, parseModelSelection, renderSelection } from "../scripts/selected-models";
 import models from "../src/models.json" with { type: "json" };
 import { UNK_MAX_TOKENS } from "../src/provider-models/openai-compat";
 import type { Model } from "../src/types";
+import { withEnv } from "./helpers";
 
 function row(provider: string, id: string): Model {
 	return {
@@ -156,6 +157,39 @@ describe("generate-models --only", () => {
 		vi.spyOn(globalThis, "fetch").mockImplementationOnce(Object.assign(changeSeed, { preconnect: fetch.preconnect }));
 		await expect(generateModels(["--only", "openai/new"], file)).rejects.toThrow(/changed during discovery/);
 		expect(await Bun.file(file).text()).toBe(seed);
+		expect(await Bun.file(`${file}.lock`).exists()).toBe(false);
+	});
+
+	it("leaves a concurrent writer's pending catalog intact and allows retry", async () => {
+		await using dir = await TempDir.create();
+		const file = dir.join("models.json");
+		const lock = `${file}.lock`;
+		await Bun.write(file, "{}");
+		await Bun.write(lock, seed);
+		const requests = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected request"));
+		const snapshot = { openai: { models: { new: entry } } };
+		const args = ["--only", "openai/new"];
+		requests.mockResolvedValueOnce(Response.json(snapshot));
+		await expect(generateModels(args, file)).rejects.toThrow(/Catalog write in progress/);
+		expect(await Bun.file(file).text()).toBe("{}");
+		expect(await Bun.file(lock).text()).toBe(seed);
+		await fs.rename(lock, file);
+		requests.mockResolvedValueOnce(Response.json(snapshot));
+		await generateModels(args, file);
+		expect(Object.keys((await Bun.file(file).json()).openai)).toEqual(["new", "z", "a"]);
+		expect(await Bun.file(lock).exists()).toBe(false);
+	});
+
+	it("treats Object.prototype names as exact model IDs", async () => {
+		await using dir = await TempDir.create();
+		const file = dir.join("models.json");
+		await Bun.write(file, "{}");
+		vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+			Response.json({ openai: { models: { constructor: entry, toString: entry } } }),
+		);
+		await generateModels(["--only", "openai/constructor", "--only", "openai/toString"], file);
+		const catalog: Catalog = await Bun.file(file).json();
+		expect(Object.keys(catalog.openai)).toEqual(["constructor", "toString"]);
 	});
 
 	it("accepts only the IDs returned by the current endpoint, even after a cached success", async () => {
@@ -200,14 +234,47 @@ describe("generate-models --only", () => {
 		expect(catalog.openai.good.id).toBe("good");
 	});
 
-	it("rejects ambiguous and inherited provider inputs", () => {
-		const keys = new Set(["alpha/new"]);
-		const target = row("alpha", "new");
-		const rates = new Map([["alpha/new", target.cost]]);
-		expect(() => validateSelection(keys, new Map(), [], [target, target], rates)).toThrow(/found 2/);
-		expect(() =>
-			validateSelection(keys, new Map(), [row("beta", "new")], [{ ...target, maxTokens: UNK_MAX_TOKENS }], rates),
-		).toThrow(/beta\/new/);
+	it("rejects two eligible endpoint rows before ID deduplication in either order", async () => {
+		await using dir = await TempDir.create();
+		const file = dir.join("models.json");
+		await Bun.write(file, seed);
+		const requests = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected request"));
+		const a = { ...routerEntry, pricing: { prompt: "0.000002", completion: "0" } };
+		const b = { ...routerEntry, pricing: { prompt: "0.000007", completion: "0" } };
+		for (const data of [
+			[a, b],
+			[b, a],
+		]) {
+			requests.mockResolvedValueOnce(Response.json({})).mockResolvedValueOnce(Response.json({ data }));
+			await expect(generateModels(["--only", "openrouter/vendor/new"], file)).rejects.toThrow(
+				/openrouter\/vendor\/new.*found 2/,
+			);
+			expect(await Bun.file(file).text()).toBe(seed);
+		}
+	});
+
+	it("requires both BizRouter limits even when the bundled model can fill them", async () => {
+		await using dir = await TempDir.create();
+		const file = dir.join("models.json");
+		await Bun.write(file, seed);
+		const requests = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected request"));
+		const id = Object.keys(models.bizrouter)[0];
+		const model = { id, input_price_per_1m_usd: 2, output_price_per_1m_usd: 3 };
+		const generate = (limits: Record<string, number>) => {
+			requests
+				.mockResolvedValueOnce(Response.json({ groq: { models: { [id]: entry } } }))
+				.mockResolvedValueOnce(Response.json({ data: [{ ...model, ...limits }] }));
+			return generateModels(["--only", `bizrouter/${id}`], file);
+		};
+		await withEnv({ BIZROUTER_API_KEY: "offline-fixture" }, async () => {
+			await expect(generate({})).rejects.toThrow(/limits.*groq\//);
+			await expect(generate({ context_length: 8192 })).rejects.toThrow(/limits/);
+			await expect(generate({ max_output_tokens: 1024 })).rejects.toThrow(/limits/);
+			await expect(generate({ context_length: 8192, max_output_tokens: UNK_MAX_TOKENS })).rejects.toThrow(/limits/);
+			expect(await Bun.file(file).text()).toBe(seed);
+			await generate({ context_length: 8192, max_output_tokens: 1024 });
+			expect((await Bun.file(file).json()).bizrouter[id]).toMatchObject({ contextWindow: 8192, maxTokens: 1024 });
+		});
 	});
 
 	it("requires a promotion target to be present or explicitly selected", () => {
