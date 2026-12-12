@@ -127,19 +127,22 @@ export function connectAcpAgent(
 	createHandlers: (client: AcpClientPeer) => AcpAgentHandlers,
 ): AgentConnection {
 	const app = agent()
+		// Through SDK 1.x a message reaches a handler later the further down it is registered.
+		// A cancel must stay ahead of the session requests below it, or a request sent right
+		// after the cancel runs first.
 		.onRequest(methods.agent.initialize, ({ params }) => handlers.initialize(params))
-		.onRequest(methods.agent.authenticate, ({ params }) => handlers.authenticate(params))
 		.onRequest(methods.agent.session.new, ({ params }) => handlers.newSession(params))
-		.onRequest(methods.agent.session.load, ({ params }) => handlers.loadSession(params))
-		.onRequest(methods.agent.session.resume, ({ params }) => handlers.resumeSession(params))
-		.onRequest(methods.agent.session.fork, ({ params }) => handlers.unstable_forkSession(params))
-		.onRequest(methods.agent.session.list, ({ params }) => handlers.listSessions(params))
-		.onRequest(methods.agent.session.close, ({ params }) => handlers.closeSession(params))
-		.onRequest(methods.agent.session.delete, ({ params }) => handlers.deleteSession(params))
-		.onRequest(methods.agent.session.setMode, ({ params }) => handlers.setSessionMode(params))
-		.onRequest(methods.agent.session.setConfigOption, ({ params }) => handlers.setSessionConfigOption(params))
+		.onRequest(methods.agent.authenticate, ({ params }) => handlers.authenticate(params))
 		.onRequest(methods.agent.session.prompt, ({ params }) => handlers.prompt(params))
-		.onNotification(methods.agent.session.cancel, ({ params }) => handlers.cancel(params));
+		.onNotification(methods.agent.session.cancel, ({ params }) => handlers.cancel(params))
+		.onRequest(methods.agent.session.load, ({ params }) => handlers.loadSession(params))
+		.onRequest(methods.agent.session.list, ({ params }) => handlers.listSessions(params))
+		.onRequest(methods.agent.session.delete, ({ params }) => handlers.deleteSession(params))
+		.onRequest(methods.agent.session.fork, ({ params }) => handlers.unstable_forkSession(params))
+		.onRequest(methods.agent.session.resume, ({ params }) => handlers.resumeSession(params))
+		.onRequest(methods.agent.session.close, ({ params }) => handlers.closeSession(params))
+		.onRequest(methods.agent.session.setMode, ({ params }) => handlers.setSessionMode(params))
+		.onRequest(methods.agent.session.setConfigOption, ({ params }) => handlers.setSessionConfigOption(params));
 	for (const method of ACP_EXTENSION_METHODS)
 		app.onRequest(
 			method,
