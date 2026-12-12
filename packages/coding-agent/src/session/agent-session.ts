@@ -7481,7 +7481,8 @@ export class AgentSession {
 		this.agent.setShouldPause(() => {
 			const configuredPause = configuredShouldPause?.();
 			if (configuredPause) return configuredPause;
-			if (this.#awaitedJobs.consumeLaunchPause()) return "awaited_jobs";
+			if (this.#awaitedJobs.consumeLaunchPause() || (this.#activeHeldAwaitedTurn && this.#awaitedJobs.holding))
+				return "awaited_jobs";
 			if (!this.#foldStopRequested) return false;
 			this.#foldStopRequested = false;
 			// The folded turn has now actually stopped: steering admission must be
@@ -8664,7 +8665,7 @@ export class AgentSession {
 
 	async #holdAwaitedJobs(signal: AbortSignal): Promise<AgentMessage[] | undefined> {
 		if (!this.#activeHeldAwaitedTurn) return undefined;
-		const changed = Promise.withResolvers<void>();
+		let changed = Promise.withResolvers<void>();
 		const aborted = Promise.withResolvers<void>();
 		const wake = () => {
 			if (signal.aborted) aborted.resolve();
@@ -8674,8 +8675,33 @@ export class AgentSession {
 		signal.addEventListener("abort", wake, { once: true });
 		this.emitNotice("info", "Waiting for awaited jobs.", "awaited-jobs-wait");
 		try {
-			wake();
-			await changed.promise;
+			while (!signal.aborted && this.#awaitedJobs.holding && !this.#awaitedJobs.ready) {
+				// The loop already polled steering. Promote accepted user input through
+				// the normal in-run ownership hooks, leaving automatic work parked.
+				const { steering, followUp } = this.agent.snapshotQueues();
+				const steer = steering.findIndex(message => this.#isAwaitedUserBypass(message));
+				const index = steer >= 0 ? steer : followUp.findIndex(message => this.#isAwaitedUserBypass(message));
+				if (index >= 0) {
+					const message = steer >= 0 ? this.agent.removeSteerAt(index) : this.agent.removeFollowUpAt(index);
+					if (!message) continue;
+					const messages = [message];
+					if (steer >= 0) await this.agent.onSteeringConsumed?.(messages, { startsOwnRun: false });
+					else await this.agent.onFollowUpConsumed?.(messages, { startsOwnRun: false });
+					if (messages.length) return messages;
+					continue;
+				}
+				const arrivals = new AbortController();
+				try {
+					await Promise.race([
+						changed.promise,
+						this.agent.waitForSteeringArrival(arrivals.signal),
+						this.agent.waitForFollowUpArrival(arrivals.signal),
+					]);
+				} finally {
+					arrivals.abort();
+					changed = Promise.withResolvers<void>();
+				}
+			}
 			if (!signal.aborted) await Promise.race([this.#deliverAwaitedJobs(), aborted.promise]);
 			if (signal.aborted) {
 				this.#deferHeldAwaitedResults = true;
@@ -35367,6 +35393,8 @@ export class AgentSession {
 					transitionCleanupCommitted = true;
 					sessionIdentityCommitted = true;
 					differentSessionCommitted = true;
+					this.#retirePredecessorAwaitedWork();
+					this.yieldQueue.clearKind("async-result");
 					// Bind plan before post-commit cleanup. A cleanup failure leaves this
 					// successor active and must not keep the predecessor plan slot.
 					this.#rebindSwitchedSessionMode(sessionContext);

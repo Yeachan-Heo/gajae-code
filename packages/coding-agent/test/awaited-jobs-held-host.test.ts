@@ -1,4 +1,6 @@
 import { expect, test, vi } from "bun:test";
+import * as path from "node:path";
+import { AwaitedJobs } from "../src/async/awaited-jobs";
 import { runPrintMode } from "../src/modes/print-mode";
 import { awaitedJobSession } from "./helpers/awaited-job-session";
 
@@ -33,6 +35,70 @@ for (const filesystem of [false, true]) {
 		}
 	});
 }
+
+for (const route of ["steer", "followUp"] as const) {
+	test(`accepted ${route} wakes a held turn and the next checkpoint waits again`, async () => {
+		const h = await awaitedJobSession();
+		const run = h.session.prompt("launch", { holdAwaitedJobs: true });
+		try {
+			await Promise.race([h.waiting, run]);
+			const waitingAgain = Promise.withResolvers<void>();
+			h.session.subscribe(event => {
+				if (event.type === "notice" && event.source === "awaited-jobs-wait") waitingAgain.resolve();
+			});
+			await h.session[route]("USER-BYPASS");
+			await Promise.race([h.continued, run]);
+			expect(JSON.stringify(h.mock.calls[1]?.context.messages)).toContain("USER-BYPASS");
+			expect(h.job().status).toBe("running");
+			h.finish();
+			await Promise.race([waitingAgain.promise, run]);
+			expect(h.events.filter(event => event.type === "agent_end")).toHaveLength(0);
+			h.complete();
+			await run;
+			const messages = JSON.stringify(h.mock.calls[2]?.context.messages);
+			expect(messages.match(/USER-BYPASS/g)).toHaveLength(1);
+			expect(messages.match(/EXACT-ONCE-OUTCOME/g)).toHaveLength(1);
+		} finally {
+			await h.dispose();
+			await run.catch(() => {});
+		}
+	});
+}
+
+test("switch commits while predecessor awaited output is formatting", async () => {
+	const h = await awaitedJobSession();
+	const manager = h.session.sessionManager;
+	const target = path.join(manager.getCwd(), "successor.jsonl");
+	const started = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<string>();
+	const save = vi.spyOn(manager, "saveArtifact").mockImplementation(async () => {
+		started.resolve();
+		return release.promise;
+	});
+	const delivery = vi.spyOn(AwaitedJobs.prototype, "deliver");
+	try {
+		await h.storage.writeText(target, `${JSON.stringify({ ...manager.getHeader(), id: crypto.randomUUID() })}\n`);
+		await h.session.prompt("launch");
+		const large = h.manager.register("bash", "large", async () => "PREDECESSOR-ONLY".repeat(1000), { await: true });
+		await h.manager.getJob(large)!.promise;
+		h.complete();
+		await started.promise;
+		const pending = delivery.mock.results.map(result => result.value);
+		expect(await h.session.switchSession(target)).toBe(true);
+		release.resolve("predecessor");
+		await Promise.all(pending);
+		expect(h.session.isAwaitingJobs).toBe(false);
+		expect(h.session.yieldQueue.has("async-result")).toBe(false);
+		h.finish();
+		await h.session.prompt("successor");
+		expect(JSON.stringify(h.mock.calls.at(-1)?.context.messages)).not.toContain("PREDECESSOR-ONLY");
+	} finally {
+		release.resolve("cleanup");
+		delivery.mockRestore();
+		save.mockRestore();
+		await h.dispose();
+	}
+});
 
 test("turn cancel releases an indefinite held monitor without cancelling or losing its result", async () => {
 	const h = await awaitedJobSession();

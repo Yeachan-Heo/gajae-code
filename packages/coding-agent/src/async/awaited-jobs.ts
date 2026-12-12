@@ -28,7 +28,9 @@ export class AwaitedJobs {
 		const subagentId = job.metadata?.subagent?.id;
 		if (subagentId) {
 			for (const [generation, previous] of this.#jobs) {
-				if (previous.metadata?.subagent?.id === subagentId) this.#jobs.delete(generation);
+				// Only a pause transfers its dependency. Terminal outcomes still need delivery.
+				if (previous.status === "paused" && previous.metadata?.subagent?.id === subagentId)
+					this.#jobs.delete(generation);
 			}
 		}
 		this.#jobs.set(job.generation, job);

@@ -114,6 +114,35 @@ describe("awaited job delivery ownership", () => {
 		}
 	});
 
+	test("resuming a terminal task keeps both outcomes behind an unsettled sibling", async () => {
+		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const barrier = new AwaitedJobs();
+		const unbind = manager.bindAwaitedJobs("owner", barrier, () => true);
+		const sibling = Promise.withResolvers<string>();
+		const options = { ownerId: "owner", await: true };
+		const metadata = { subagent: { id: "child", agent: "executor", agentSource: "bundled" as const } };
+		try {
+			const pending = manager.register("bash", "sibling", () => sibling.promise, options);
+			for (const outcome of ["original", "resumed"]) {
+				const id = manager.register("task", outcome, async () => outcome, { ...options, metadata });
+				await manager.getJob(id)!.promise;
+				expect(barrier.ready).toBe(false);
+			}
+			sibling.resolve("sibling");
+			await manager.getJob(pending)!.promise;
+			const outcomes: (string | undefined)[] = [];
+			await barrier.deliver(async jobs => {
+				outcomes.push(...jobs.map(job => job.resultText));
+			});
+			expect(outcomes).toEqual(["sibling", "original", "resumed"]);
+			expect(barrier.holding).toBe(false);
+		} finally {
+			sibling.resolve("cleanup");
+			unbind();
+			await manager.dispose();
+		}
+	});
+
 	test("held resume observes both outcomes when idle formatting predates the second launch", async () => {
 		const manager = new AsyncJobManager({ onJobComplete: () => {} });
 		const barrier = new AwaitedJobs();

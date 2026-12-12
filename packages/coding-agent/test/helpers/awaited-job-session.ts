@@ -11,6 +11,7 @@ import { AgentSession, type AgentSessionEvent } from "../../src/session/agent-se
 import { AuthStorage } from "../../src/session/auth-storage";
 import { convertToLlm } from "../../src/session/messages";
 import { SessionManager } from "../../src/session/session-manager";
+import { MemorySessionStorage } from "../../src/session/session-storage";
 
 /** A real tool, manager and agent loop; gates replace subprocess timing and provider latency. */
 export async function awaitedJobSession() {
@@ -62,9 +63,10 @@ export async function awaitedJobSession() {
 		streamFn: mock.stream,
 		convertToLlm,
 	});
+	const storage = new MemorySessionStorage();
 	const session = new AgentSession({
 		agent,
-		sessionManager: SessionManager.inMemory(cwd),
+		sessionManager: SessionManager.inMemory(cwd, storage),
 		settings,
 		modelRegistry: registry,
 		ownedAsyncJobManager: manager,
@@ -99,6 +101,7 @@ export async function awaitedJobSession() {
 	});
 	return {
 		session,
+		storage,
 		manager,
 		mock,
 		events,
