@@ -21,7 +21,6 @@ import {
 	getConfigRootDir,
 	isEnoent,
 	logger,
-	resolveEquivalentPath,
 	resolveExistingEquivalentPath,
 } from "@gajae-code/utils";
 import { YAML } from "bun";
@@ -282,11 +281,16 @@ function readCredentialPreferences(
 }
 
 function localCredentialStoreIdentity(dbPath: string): string {
-	// On first startup SQLite has not created the file yet, but its directory may already be an alias.
-	const resolved =
-		resolveExistingEquivalentPath(dbPath) ??
-		path.join(resolveEquivalentPath(path.dirname(dbPath)), path.basename(dbPath));
-	return `local:${resolved}`;
+	// SQLite may create several missing profile directories beneath an existing alias.
+	const absolute = path.resolve(dbPath);
+	let candidate = absolute;
+	while (true) {
+		const resolved = resolveExistingEquivalentPath(candidate);
+		if (resolved) return `local:${path.join(resolved, path.relative(candidate, absolute))}`;
+		const parent = path.dirname(candidate);
+		if (parent === candidate) return `local:${absolute}`;
+		candidate = parent;
+	}
 }
 
 /** Only resolve the active store. A persisted alias may now point at an unrelated database. */
