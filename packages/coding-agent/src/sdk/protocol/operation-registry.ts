@@ -171,6 +171,17 @@ const controls = [
 		"auth.import.apply",
 		"Import discovered credentials where a provider has none, through secure-local authority.",
 	],
+	["C90", "provider.preset.add", "Add a provider preset to models.yml through secure-local authority."],
+	[
+		"C91",
+		"provider.custom.add",
+		"Add a custom OpenAI- or Anthropic-compatible provider through secure-local authority.",
+	],
+	[
+		"C92",
+		"provider.endpoint.set",
+		"Write a provider's endpoint settings to models.yml through secure-local authority.",
+	],
 ] as const;
 
 const globals = [
@@ -262,6 +273,16 @@ const queries = [
 		"auth.accounts.list",
 		"List one provider's stored accounts without credentials under secure-local authority.",
 	],
+	[
+		"Q55",
+		"provider.presets.list",
+		"List provider presets and their key and configuration state under secure-local authority.",
+	],
+	[
+		"Q56",
+		"provider.endpoint.get",
+		"Read a provider's endpoint settings and their sources under secure-local authority.",
+	],
 ] as const;
 
 const queryAliases: Readonly<Record<string, readonly string[]>> = {
@@ -278,7 +299,7 @@ const reverse = [
 ] as const;
 
 function controlDisposition(id: string): Record<Adapter, AdapterDisposition> {
-	if (["C38", "C65", "C66", "C67", "C68", "C84", "C85", "C86", "C87"].includes(id))
+	if (["C38", "C65", "C66", "C67", "C68", "C84", "C85", "C86", "C87", "C90", "C91", "C92"].includes(id))
 		return dispositions({
 			telegram: "prohibited",
 			discord: "prohibited",
@@ -384,6 +405,20 @@ function controlErrors(id: string): string[] {
 	if (["C80", "C81"].includes(id))
 		return ["invalid_input", "resource_gone", "busy", "unknown_effect", "redaction_failed"];
 	if (["C82", "C83"].includes(id)) return ["invalid_input", "resource_gone", "busy"];
+	if (["C90", "C91", "C92"].includes(id))
+		return [
+			"invalid_input",
+			"busy",
+			"resource_gone",
+			"unavailable",
+			"already_exists",
+			"discovery_failed",
+			"signed_in_accounts",
+			"credential_required",
+			"credential_rebind_required",
+			"unsupported_endpoint",
+			"provider_setup_failed",
+		];
 	if (id === "C84")
 		return [
 			"invalid_input",
@@ -461,6 +496,7 @@ function controlErrors(id: string): string[] {
 		C50: ["nothing_to_retry", "busy"],
 		C51: ["retry_not_pending"],
 		C52: ["not_foldable", "already_backgrounded", "no_active_bash"],
+		C53: ["invalid_input", "authentication_failed", "unknown_provider", "busy"],
 		C54: ["invalid_input", "busy", "resource_gone", "operation_prohibited"],
 		C55: ["invalid_input", "busy", "resource_gone", "operation_prohibited"],
 		C56: ["invalid_input", "busy", "resource_gone", "operation_prohibited"],
@@ -501,7 +537,7 @@ function queryContinuityClass(id: string): QueryContinuityClass {
 }
 
 function queryDisposition(id: string): Record<Adapter, AdapterDisposition> {
-	if (["Q36", "Q37", "Q38", "Q50"].includes(id))
+	if (["Q36", "Q37", "Q38", "Q50", "Q55", "Q56"].includes(id))
 		return dispositions({
 			telegram: "prohibited",
 			discord: "prohibited",
@@ -533,6 +569,7 @@ function queryErrors(id: string): string[] {
 		"response_too_large",
 	];
 	if (["Q36", "Q37", "Q38", "Q50"].includes(id)) return [...common, "operation_prohibited", "internal"];
+	if (["Q55", "Q56"].includes(id)) return [...common, "operation_prohibited", "internal", "provider_setup_failed"];
 	if (id === "Q39") return [...common, ...controlErrors("C69")];
 	if (["Q40", "Q41", "Q42"].includes(id)) return [...common, ...controlErrors("C72")];
 	if (id === "Q46") return [...common, "busy"];
@@ -589,6 +626,9 @@ export const OPERATIONS: readonly Operation[] = [
 								"C81",
 								"C82",
 								"C83",
+								"C90",
+								"C91",
+								"C92",
 							] as string[]
 						).includes(id)
 					? ("fast_lane" as const)

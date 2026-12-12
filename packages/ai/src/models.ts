@@ -1,8 +1,9 @@
 import { readFileSync } from "node:fs";
+import { $credentialEnv } from "@gajae-code/utils";
 import { registerProviderSafetyStopModel } from "./adapter-internals/provider-safety-stop";
 import { getAnthropicCacheWriteOneHourRate, getAnthropicModelCost, getOpenAIModelCost } from "./model-pricing";
 import { isRetiredModelKey } from "./model-retirements";
-import { applyGeneratedModelPolicies, enrichModelThinking } from "./model-thinking";
+import { applyGeneratedModelPolicies } from "./model-thinking";
 // `with { type: "file" }` is embedded by `bun build --compile` and resolves to
 // the bunfs path inside standalone binaries (and to the on-disk path in dev).
 // A plain `createRequire` of a `.json` listed as an extra compile entrypoint is
@@ -10,7 +11,6 @@ import { applyGeneratedModelPolicies, enrichModelThinking } from "./model-thinki
 // the process runs inside a repo checkout — see PR body for the minimal repro.
 import modelsJsonPath from "./models.json" with { type: "file" };
 import type { Api, KnownProvider, Model, ModelCost, Usage } from "./types";
-import { isClaudeForcedToolChoiceIncapableModelId } from "./utils/tool-choice-capability";
 
 /**
  * Static bundled model registry loaded lazily from `models.json`.
@@ -46,42 +46,30 @@ function getProviderModels(provider: GeneratedProvider): Map<string, Model<Api>>
 	if (cached) return cached;
 	const models = getBundledCatalog()[provider];
 	if (!models) return undefined;
-	const providerModels = new Map<string, Model<Api>>();
-	for (const [id, model] of Object.entries(models)) {
+	const policyBatchIds: string[] = [];
+	const policyBatch: Model<Api>[] = [];
+	for (const [id, rawModel] of Object.entries(models)) {
 		if (isRetiredModelKey(provider, id)) {
 			continue;
 		}
-		const bundledModel = applyBundledCompatDefaults(enrichModelThinking(model as Model<Api>));
+		let normalized = rawModel as Model<Api>;
+		if (normalized.id === "minimax-m3" && normalized.name === "MiniMax M3") {
+			normalized = { ...normalized, name: "MiniMax-M3" };
+		}
+		policyBatchIds.push(id);
+		policyBatch.push(normalized);
+	}
+	if (policyBatch.length > 0) {
+		applyGeneratedModelPolicies(policyBatch);
+	}
+	const providerModels = new Map<string, Model<Api>>();
+	for (let i = 0; i < policyBatch.length; i++) {
+		const bundledModel = policyBatch[i]!;
 		registerProviderSafetyStopModel(bundledModel);
-		providerModels.set(id, bundledModel);
+		providerModels.set(policyBatchIds[i]!, bundledModel);
 	}
 	providerModelRegistry.set(provider, providerModels);
 	return providerModels;
-}
-
-/**
- * Bundled-catalog compat defaults applied at load time so stale committed
- * models.json snapshots still receive policy-critical fields (e.g. Claude
- * Mythos rejecting forced tool use) without a full regeneration.
- */
-function applyBundledCompatDefaults(model: Model<Api>): Model<Api> {
-	let normalized = model;
-	if (normalized.id === "minimax-m3" && normalized.name === "MiniMax M3") {
-		normalized = { ...normalized, name: "MiniMax-M3" };
-	}
-	if (
-		(normalized.api === "anthropic-messages" || normalized.api === "bedrock-converse-stream") &&
-		isClaudeForcedToolChoiceIncapableModelId(normalized.id) &&
-		(normalized.compat as { toolChoiceSupport?: string } | undefined)?.toolChoiceSupport === undefined
-	) {
-		return {
-			...normalized,
-			compat: { ...(normalized.compat ?? {}), toolChoiceSupport: "auto" } as Model<Api>["compat"],
-		};
-	}
-	const policyModels = [normalized];
-	applyGeneratedModelPolicies(policyModels);
-	return policyModels[0] ?? normalized;
 }
 
 export type GeneratedProvider = keyof BundledCatalog;
@@ -166,5 +154,9 @@ export const AGENT_LEVEL_PROVIDER_APIS: ReadonlySet<Api> = new Set<Api>(["devin-
  * report a guaranteed refusal, so callers should skip rather than surface it.
  */
 export function modelSupportsMaintenanceCalls(model: Model<Api>): boolean {
-	return !AGENT_LEVEL_PROVIDER_APIS.has(model.api);
+	if (AGENT_LEVEL_PROVIDER_APIS.has(model.api)) return false;
+	if (model.api === "antigravity-acp" && $credentialEnv("GJC_AGY_MODE")?.trim().toLowerCase() === "agent") {
+		return false;
+	}
+	return true;
 }

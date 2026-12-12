@@ -401,16 +401,111 @@ describe("SDK secure-local account and import controls", () => {
 	});
 
 	it("labels a sign-in without an email or organization generically, not by an internal id", async () => {
-		await auth.set("google-gemini-cli", {
+		await auth.set("google", {
 			type: "oauth",
 			access: "secret-gemini-access",
 			refresh: "secret-gemini-refresh",
 			expires: FUTURE,
 			projectId: "internal-project-1234",
 		});
-		const [account] = accounts(await controls.execute("auth.accounts.list", { provider: "google-gemini-cli" }));
+		const [account] = accounts(await controls.execute("auth.accounts.list", { provider: "google" }));
 		expect(account?.label).toBe("Signed-in account");
 	});
+
+	it("never labels an account or import candidate with that credential's own token", async () => {
+		// Access tokens are upper case and refresh tokens lower case, so no 8-character run is shared and
+		// each row's label is caught by the token it actually carries.
+		const access = "ACCESS.JWT.CODEX.0123456789";
+		const refresh = "rt_refresh_codex_9876543210";
+		// Identity metadata is copied from another tool's file, so it can hold the token itself.
+		await auth.set("openai-codex", [
+			{ type: "oauth", access, refresh, expires: FUTURE, email: access },
+			// The refresh token alone: the account snapshot redacts it, so this needs the stored row.
+			{
+				type: "oauth",
+				access: `${access}.TWO`,
+				refresh: `${refresh}_two`,
+				expires: FUTURE,
+				email: `id-${refresh}_two`,
+			},
+			{
+				type: "oauth",
+				access: `${access}.THREE`,
+				refresh: `${refresh}_three`,
+				expires: FUTURE,
+				email: "person@example.com",
+			},
+			// No email, and an organization carrying part of the row's refresh token.
+			{
+				type: "oauth",
+				access: `${access}.FOUR`,
+				refresh: `${refresh}_four`,
+				expires: FUTURE,
+				organizationName: `org ${refresh.slice(3, 15)}`,
+			},
+		]);
+		const listed = accounts(await controls.execute("auth.accounts.list", { provider: "openai-codex" }));
+		expect(listed.map(account => account.label)).toEqual([
+			"Signed-in account",
+			"Signed-in account",
+			"person@example.com",
+			"Signed-in account",
+		]);
+
+		const codexHome = path.join(dir, "codex-home");
+		await fs.mkdir(codexHome);
+		await Bun.write(
+			path.join(codexHome, "auth.json"),
+			JSON.stringify({ tokens: { access_token: access, refresh_token: refresh, account_id: access } }),
+		);
+		await controls.close();
+		controls = new AuthorizationControls(session, {
+			discoverCredentials: signal =>
+				discoverExternalCredentials({ homeDir: dir, codexHome, env: {}, platform: "linux", signal }),
+		});
+		const [candidate] = (await controls.execute("auth.import.discover", {})) as AuthorizationImportCandidate[];
+		expect(candidate?.provider).toBe("openai-codex");
+		expect(candidate?.label).not.toContain(access.slice(0, 12));
+		expect(JSON.stringify(candidate)).not.toContain("JWT.CODEX");
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"skips a FIFO credential source without holding discovery busy",
+		async () => {
+			const codexHome = path.join(dir, "codex-fifo");
+			await fs.mkdir(codexHome);
+			expect(Bun.spawnSync(["mkfifo", path.join(codexHome, "auth.json")]).exitCode).toBe(0);
+			await controls.close();
+			controls = new AuthorizationControls(session, {
+				discoverMs: 2_000,
+				discoverCredentials: signal =>
+					discoverExternalCredentials({
+						homeDir: dir,
+						codexHome,
+						env: {},
+						platform: "linux",
+						kiroCliDatabasePath: path.join(dir, "absent.sqlite3"),
+						signal,
+					}),
+			});
+			// Opening a FIFO for reading waits for a writer; discovery must not.
+			expect(await controls.execute("auth.import.discover", {})).toEqual([]);
+			expect(await controls.execute("auth.import.discover", {})).toEqual([]);
+			const result = await discoverExternalCredentials({
+				homeDir: dir,
+				codexHome,
+				env: {},
+				platform: "linux",
+				kiroCliDatabasePath: path.join(dir, "absent.sqlite3"),
+			});
+			expect(result.skipped).toContainEqual({
+				origin: "codex-file",
+				source: "Codex CLI ($CODEX_HOME/auth.json)",
+				reason: "credential file is not a regular file",
+			});
+		},
+		10_000,
+	);
 
 	it("refuses account and import mutations beside an active flow", async () => {
 		await auth.set("anthropic", { type: "api_key", key: "sk-ant-busy-key-123456" });

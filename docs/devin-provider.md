@@ -125,6 +125,12 @@ coding agent and does not prompt for every tool call. Set
 Devin's own permission mode (`devin --permission-mode`, `DEVIN_PERMISSION_MODE`)
 so it does not ask in the first place.
 
+Set `GJC_DEVIN_CLI_PATH` and `GJC_DEVIN_PERMISSION_MODE` in the launching shell
+or a user/agent `.env` file. A repository `.env` cannot select the spawned
+executable or loosen the permission mode: an exported `deny` stays in effect
+whatever the repository declares. Set `deny` yourself rather than relying on a
+repository `.env` to do it.
+
 ## Billing
 
 Devin usage is billed to **your Devin account** (quota/credits or ACUs,
@@ -152,6 +158,12 @@ convert Devin usage into GJC token accounting; use Devin's `/usage` or
   working directory is part of that cache identity, so `/move` starts a fresh
   ACP session in the new directory (Devin's own conversation history restarts,
   as it would for a new session) and closes the child it replaced.
+- Two limits apply to a repository `.env`. Loader settings it declares, such as
+  `NODE_OPTIONS` or `PYTHONPATH`, are not passed to the child. If it declares
+  `DEVIN_PERMISSION_MODE`, Devin starts in `normal` mode unless the launching
+  shell exports a different value. A variable reference in that declaration
+  always gives `normal`. A mode set only in a user/agent `.env` file applies
+  when the repository does not declare one.
 - Authentication, model catalog, tool execution, and usage stay inside Devin;
   GJC never reads or stores Devin credentials.
 
