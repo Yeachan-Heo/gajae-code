@@ -1726,18 +1726,18 @@ export async function prepareModelProfileActivation(
 	// provider's sticky variant cannot win the new profile's resolution.
 	if (!options.preserveCanonicalVariant) options.modelRegistry.clearCanonicalVariant?.(options.session.sessionId);
 
-	let candidates: ReadonlySet<string> | undefined;
+	const activationProviders = new Set<string>();
 	try {
 		const requiredProviders = aggregateModelProfileRequiredProviders(profile.requiredProviders, profile);
 		const alternativeGroups = profile.alternativeProviderGroups ?? [];
 		const alternativeSet = new Set(alternativeGroups.flat());
 		const requiredProviderSet = new Set(requiredProviders);
-		const authenticationProbeProviders = new Set<string>([
-			...requiredProviders,
-			...alternativeSet,
+		for (const provider of requiredProviders) activationProviders.add(provider);
+		for (const provider of alternativeSet) activationProviders.add(provider);
+		const authenticationProbeProviders = new Set([
+			...activationProviders,
 			...deriveModelProfileMappedProviders(profile),
 		]);
-		candidates = authenticationProbeProviders;
 		// A required provider this build cannot know is a build/config mismatch,
 		// not a credential gap: diagnose it before any auth probing so the user
 		// is never sent to /login for a provider this binary cannot serve (for
@@ -1874,6 +1874,10 @@ export async function prepareModelProfileActivation(
 			);
 		}
 		const defaultSelectors = bindings.defaultSelector ? normalizeModelSelectorValue(bindings.defaultSelector) : [];
+		// Only default resolution can make a mapped fallback relevant to activation.
+		for (const provider of deriveModelProfileMappedProviders({ modelMapping: { default: defaultSelectors } })) {
+			activationProviders.add(provider);
+		}
 		const selectorOptions = {
 			settings: options.settings as Settings,
 			modelRegistry: options.modelRegistry as ModelRegistry,
@@ -2158,7 +2162,7 @@ export async function prepareModelProfileActivation(
 			// A disabled candidate with credentials won't appear in the missing list.
 			error.hasDisabledCandidate = options.settings
 				.get("disabledProviders")
-				.some(provider => candidates?.has(provider) || error.providers.includes(provider));
+				.some(provider => activationProviders.has(provider) || error.providers.includes(provider));
 		}
 		throw error;
 	}

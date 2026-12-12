@@ -99,6 +99,10 @@ async function fixture(): Promise<ProfileFixture> {
 				},
 			},
 			profiles: {
+				optional: {
+					required_providers: [provider],
+					model_mapping: { default: selectedSelector, executor: [fallbackSelector, "openai/gpt-4o"] },
+				},
 				mixed: {
 					required_providers: [provider, "openai"],
 					model_mapping: { default: selectedSelector },
@@ -223,13 +227,13 @@ async function reopen(f: ProfileFixture): Promise<SessionManager> {
 }
 
 describe("model profile activation in a managed session", () => {
-	it("C53 keeps enabled provider failures recoverable through ACP and retries after login", async () => {
+	it("C53 preserves ACP login recovery with a disabled optional executor fallback", async () => {
 		const f = await fixture();
 		f.settings.setDisabledProviders(["openai"]);
 		f.registry.authStorage.removeRuntimeApiKey(provider);
 		const row = findOperation("control", "model.profile.set");
 		const surface = { setModelProfile: id => f.session.activateModelProfileForControl(id) } as ControlSurface;
-		const request = { id: "select", operation: "model.profile.set", input: { id: profileName } };
+		const request = { id: "select", operation: "model.profile.set", input: { id: "optional" } };
 		const { error } = await dispatchControl(surface, row, request);
 		if (!error) throw new Error("Expected a profile activation error");
 		expect(error.code).toBe("authentication_failed");
