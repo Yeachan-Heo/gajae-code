@@ -309,7 +309,7 @@ describe("InputController skill command images", () => {
 		expect(stub.ctx.pendingImages).toEqual([]);
 	});
 
-	it("keeps the displaced draft on Down when Enter refuses the recalled draft again", async () => {
+	it.each(["", "!"])("restores the displaced draft after a refused retry with suffix '%s'", async suffix => {
 		const original = [IMAGE];
 		const current = [OTHER_IMAGE];
 		const stub = createContext({ skillCommands, pendingImages: original, realEditor: true, compacting: true });
@@ -322,6 +322,9 @@ describe("InputController skill command images", () => {
 		editor.setText("different [image 1]");
 		editor.handleInput("\x1b[A");
 		expect(stub.ctx.pendingImages).toBe(original);
+		if (suffix) editor.handleInput(suffix);
+		const retriedText = `inspect [image 1]${suffix}`;
+		expect(editor.getText()).toBe(retriedText);
 		let retry: Promise<void> | undefined;
 		stub.editor.onSubmit = text => {
 			retry = submit(text);
@@ -329,12 +332,13 @@ describe("InputController skill command images", () => {
 		};
 		editor.handleInput("\r");
 		await retry;
-		expect(editor.getText()).toBe("inspect [image 1]");
+		expect(editor.getText()).toBe(retriedText);
 		expect(stub.ctx.pendingImages).toBe(original);
 		editor.handleInput("\x1b[B");
 		expect(editor.getText()).toBe("different [image 1]");
 		expect(stub.ctx.pendingImages).toBe(current);
 		editor.handleInput("\x1b[A");
+		expect(editor.getText()).toBe(retriedText);
 		expect(stub.ctx.pendingImages).toBe(original);
 		expect(stub.prompts).toHaveLength(0);
 	});
