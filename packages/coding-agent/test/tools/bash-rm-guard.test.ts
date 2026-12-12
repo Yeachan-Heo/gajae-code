@@ -1,0 +1,203 @@
+import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { checkRecursiveDeletion } from "@gajae-code/coding-agent/tools/bash-rm-guard";
+import { safeRmSync } from "../../../../scripts/safe-cleanup";
+import type { ToolSession } from "../../src/tools";
+import { BashTool } from "../../src/tools/bash";
+import { stubBashExecutorSettings } from "../helpers/tool-session-settings";
+
+const home = "/home/agent";
+const session = "/home/agent/work/repo";
+const cwd = "/home/agent/work/repo/packages/app";
+const options = { home, cwd, sessionRoot: session, env: { HOME: home, TMPDIR: "/tmp" }, platform: "linux" as const };
+
+describe("checkRecursiveDeletion", () => {
+	it("refuses the command from issue #8338", () => {
+		const result = checkRecursiveDeletion(`HOME=$(mktemp -d) python3 -c 'pass' ; rm -rf "$HOME"`, options);
+		expect(result.block).toBe(true);
+		expect(result.reason).toContain("the home directory");
+	});
+
+	it.each([
+		["rm -rf /"],
+		["rm -fr ~"],
+		["rm -r ~/"],
+		// biome-ignore lint/suspicious/noTemplateCurlyInString: shell syntax under test
+		["rm --recursive --force ${HOME}"],
+		["rm -Rf $HOME/"],
+		["rm -rf -- ~"],
+		["rm -rf ~/*"],
+		["rm -rf /*"],
+		["rm -rf .."],
+		["rm -rf ../.."],
+		["rm -rf /home/agent/work"],
+		["rm -rf /home/agent/work/repo"],
+		["sudo rm -rf /"],
+		["env FOO=1 rm -rf ~"],
+		["timeout 5 rm -rf ~"],
+		["true && rm -rf ~ || echo nope"],
+		["echo hi | rm -rf ~"],
+		['bash -c "rm -rf ~"'],
+		["sh -lc 'cd /tmp && rm -rf $HOME'"],
+		["find ~ -mindepth 1 -delete"],
+		["find / -name '*.tmp' -delete"],
+		["find ~ -maxdepth 0 -exec rm -rf {} +"],
+		// Forms raised in review.
+		['echo $(rm -rf "$HOME")'],
+		["echo `rm -rf ~`"],
+		["rm -rf --no-preserve-root $'/'"],
+		["rm -rf $'\\x2f'"],
+		['{ rm -rf "$HOME"; }'],
+		["if true; then rm -rf ~; fi"],
+		['HOME=$(mktemp -d) rm -rf "$HOME"'],
+		['P=$HOME; rm -rf "$P"'],
+		['export P=~; rm -rf "$P/"'],
+		['env -S "rm -rf $HOME"'],
+		["env -S'rm -rf ~'"],
+		["rm -rf ~/work/r*"],
+		["rm -rf /home/*/work/repo"],
+		["rm -rf ~/{work/repo,tmp}"],
+		["cd ../../..; rm -rf repo"],
+		["cd ../../.. && rm -rf repo"],
+		["eval rm -rf ~"],
+		['eval "rm -rf $HOME"'],
+		["xargs rm -rf <<< ~"],
+		["echo ~ | xargs rm -rf"],
+		["find ~ -maxdepth 0 | xargs rm -rf"],
+		["echo 'rm -rf ~' | bash"],
+		["bash <<< 'rm -rf ~'"],
+		["bash <<'EOF'\nrm -rf ~\nEOF"],
+		["trap 'rm -rf ~' EXIT"],
+		["$(which rm) -rf ~"],
+		["# don't\nrm -rf ~"],
+		["cat <<EOF\ndon't\nEOF\nrm -rf ~"],
+		['for d in tmp ~; do rm -rf "$d"; done'],
+	])("refuses %s", command => {
+		expect(checkRecursiveDeletion(command, options).block).toBe(true);
+	});
+
+	it("refuses $PWD when the working directory is the session root", () => {
+		expect(checkRecursiveDeletion("rm -rf $PWD", { ...options, cwd: session }).block).toBe(true);
+		expect(checkRecursiveDeletion("rm -rf *", { ...options, cwd: session }).block).toBe(true);
+	});
+
+	it.each([
+		["a home path it cannot resolve", 'rm -rf "$HOME/$SUBDIR"'],
+		// biome-ignore lint/suspicious/noTemplateCurlyInString: shell syntax under test
+		["a default expansion it cannot model", 'rm -rf "${HOME%/*}"'],
+		["another user's home", "rm -rf ~other"],
+		["a command substitution next to HOME", 'rm -rf "$HOME$(printf /x)"'],
+		["a command substitution operand", 'rm -rf "$(echo ~)"'],
+		["a variable that is not set", 'rm -rf "$BUILD_ROOT/out"'],
+		["a variable read from input", 'read d; rm -rf "$d"'],
+		["a relative path after an unknown cd", 'cd "$DIR"; rm -rf build'],
+		["xargs reading input it cannot see", "git ls-files | xargs rm -rf"],
+		["a brace sequence", "rm -rf ~/{a..z}"],
+	])("fails closed on %s", (_label, command) => {
+		expect(checkRecursiveDeletion(command, options).block).toBe(true);
+	});
+
+	it.each([
+		["a subdirectory of home", "rm -rf ~/.cache/tool"],
+		["a build directory", "rm -rf dist node_modules"],
+		["a temporary directory", 'tmp=$(mktemp -d); rm -rf "$tmp"'],
+		["a path under an environment variable", 'rm -rf "$TMPDIR/build"'],
+		// biome-ignore lint/suspicious/noTemplateCurlyInString: shell syntax under test
+		["a default for an unset variable", 'rm -rf "${OUT:-dist}"'],
+		["a non-recursive rm", "rm -f ~/.zcompdump"],
+		["rm of a file named like a flag", "rm -f -- -r"],
+		["a glob inside a directory", "rm -rf ~/logs/*.log"],
+		["every entry of a subdirectory", "rm -r *"],
+		["every entry of a subdirectory, spelled ./*", "rm -r ./*"],
+		["a glob that does not reach a protected directory", "rm -rf ~/work/x*"],
+		["entries after cd into a subdirectory", "cd build && rm -rf *"],
+		["a loop over build directories", 'for d in dist build; do rm -rf "$d"; done'],
+		["home braces that stay inside home", "rm -rf ~/{a,b}"],
+		["find without -delete", "find ~ -name '*.log'"],
+		["find -delete under a subdirectory", "find ./build -name '*.o' -delete"],
+		["xargs fed by find under a subdirectory", "find ./build -name '*.o' | xargs rm -rf"],
+		["a quoted mention of rm", "echo 'rm -rf ~'"],
+		["home as a redirection target", "rm -rf build > ~/rm.log 2>&1"],
+		["eval of generated setup", 'eval "$(ssh-agent -s)"'],
+		["a here-document that only mentions rm", "cat <<'EOF'\nrm -rf ~\nEOF"],
+		["a HOME the command sets for itself first", 'export HOME=/tmp/scratch; rm -rf "$HOME"'],
+	])("allows %s", (_label, command) => {
+		expect(checkRecursiveDeletion(command, options).block).toBe(false);
+	});
+
+	it("expands $HOME from the execution environment but still protects the account home", () => {
+		const scratch = { ...options, env: { HOME: "/tmp/scratch" } };
+		expect(checkRecursiveDeletion('rm -rf "$HOME"', scratch).block).toBe(false);
+		expect(checkRecursiveDeletion("rm -rf /home/agent", scratch).block).toBe(true);
+	});
+
+	it("matches MSYS drive paths against Windows directories", () => {
+		const windows = {
+			home: "C:\\Users\\Alice",
+			cwd: "C:\\Users\\Alice\\work\\repo",
+			sessionRoot: "C:\\Users\\Alice\\work\\repo",
+			env: {},
+			platform: "win32" as const,
+		};
+		expect(checkRecursiveDeletion("rm -rf /c/Users/Alice", windows).block).toBe(true);
+		expect(checkRecursiveDeletion("rm -rf /cygdrive/c/users/alice", windows).block).toBe(true);
+		expect(checkRecursiveDeletion("rm -rf /c/Users/Al*", windows).block).toBe(true);
+		expect(checkRecursiveDeletion("rm -rf /c/Users/Alice/work/repo/dist", windows).block).toBe(false);
+	});
+
+	it("resolves symlinks in the parent path but not the operand itself", () => {
+		const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "rm-guard-")));
+		try {
+			const realHome = path.join(root, "home");
+			fs.mkdirSync(realHome);
+			fs.symlinkSync(root, path.join(root, "via"));
+			fs.symlinkSync(realHome, path.join(root, "home-link"));
+			const guard = { home: realHome, cwd: root };
+			// `via/home` is the home directory reached through a symlinked parent.
+			expect(checkRecursiveDeletion("rm -rf via/home", guard).block).toBe(true);
+			// Removing a symlink that points at home removes only the link.
+			expect(checkRecursiveDeletion("rm -rf home-link", guard).block).toBe(false);
+		} finally {
+			safeRmSync(root, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("BashTool recursive deletion guard", () => {
+	it("protects inherited HOME before job admission without treating scratch overrides as home", async () => {
+		const previousHome = process.env.HOME;
+		try {
+			const fakeHome = path.join(os.tmpdir(), "rm-guard-home");
+			const scratch = path.join(os.tmpdir(), "rm-guard-scratch");
+			process.env.HOME = fakeHome;
+			// Never invoke the job callback, even if the guard regresses.
+			const manager = { hasCapacity: () => true, register: () => "stub-job" };
+			const session = {
+				cwd: process.cwd(),
+				getAsyncJobManager: () => manager,
+				getSessionFile: () => null,
+				getSessionId: () => "rm-guard",
+				getMasterOwnerSessionId: () => undefined,
+				settings: {
+					has: () => false,
+					get: () => undefined,
+					getBashInterceptorRules: () => [],
+					...stubBashExecutorSettings,
+				},
+			} as unknown as ToolSession;
+			const tool = new BashTool(session);
+			const command = `HOME=$(mktemp -d) python3 -c 'pass' ; rm -rf "$HOME"`;
+			await expect(tool.startMonitorJob({ command })).rejects.toThrow("recursive deletion refused");
+			const env = { HOME: scratch };
+			await expect(tool.startMonitorJob({ command, env })).resolves.toMatchObject({ jobId: "stub-job" });
+			await expect(tool.startMonitorJob({ command: `rm -rf "${fakeHome}"`, env })).rejects.toThrow(
+				"recursive deletion refused",
+			);
+		} finally {
+			if (previousHome === undefined) delete process.env.HOME;
+			else process.env.HOME = previousHome;
+		}
+	});
+});
