@@ -670,7 +670,7 @@ function projectIdentity(
 		activity: heartbeat?.activity,
 		lastHeartbeatAt: heartbeat?.ts,
 		...(state.registration?.ephemeral || (!state.registration && state.ephemeralLaunch) ? { ephemeral: true } : {}),
-		...(state.registration?.notificationsOptOut ? { notificationsOptOut: true } : {}),
+		notificationsOptOut: state.registration?.notificationsOptOut,
 		ambiguous,
 		terminal,
 		live:
@@ -3021,7 +3021,7 @@ export class SessionIndex {
 					hostIncarnation: event.hostIncarnation,
 					masterRole: event.masterRole,
 					...(event.ephemeral ? { ephemeral: true } : {}),
-					...(event.notificationsOptOut ? { notificationsOptOut: true } : {}),
+					notificationsOptOut: event.notificationsOptOut,
 					identityProvenance: event.hostIncarnation === undefined ? "legacy" : "composite",
 					ambiguous: false,
 					live: alive(event.pid),

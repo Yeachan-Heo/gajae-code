@@ -303,7 +303,7 @@ export interface SessionRouterOptions {
 	attachFilter?: (sessionId: string) => boolean;
 	/** Marks default SDK clients as notification-only observers; demanding by default. */
 	observer?: boolean;
-	/** Skips attaching to sessions whose registration advertised notification opt-out. */
+	/** Require explicit notification eligibility; legacy hosts did not advertise opt-out. */
 	excludeNotificationsOptOut?: boolean;
 	/**
 	 * Negotiates `turn_stream` on default SDK clients, so they receive turns owned by
@@ -1460,7 +1460,7 @@ export class SessionRouter {
 				session.live &&
 				isSessionAuthorityEligible(session) &&
 				!session.terminalUncertain &&
-				(!this.#excludeNotificationsOptOut || session.notificationsOptOut !== true) &&
+				(!this.#excludeNotificationsOptOut || session.notificationsOptOut === false) &&
 				(this.#sessionIds === undefined || this.#sessionIds.has(session.sessionId)) &&
 				(this.#attachFilter === undefined || this.#attachFilter(session.sessionId)),
 		);
@@ -1478,7 +1478,7 @@ export class SessionRouter {
 				indexedSession?.live === true &&
 				isSessionAuthorityEligible(indexedSession) &&
 				!indexedSession.terminalUncertain &&
-				(!this.#excludeNotificationsOptOut || indexedSession.notificationsOptOut !== true) &&
+				(!this.#excludeNotificationsOptOut || indexedSession.notificationsOptOut === false) &&
 				indexedSession.endpointGeneration === adopted.generation &&
 				indexedSession.pid === adopted.pid &&
 				indexedSession.endpointMtimeMs === adopted.endpointMtimeMs;

@@ -183,6 +183,7 @@ describe("notification opt-out suppression (#8383)", () => {
 			endpointGeneration: 1,
 			pid: process.pid,
 			...normalEndpoint,
+			notificationsOptOut: false,
 		});
 
 		const reopened = await new SessionIndex(agentDir).open();
@@ -190,15 +191,15 @@ describe("notification opt-out suppression (#8383)", () => {
 		const optedOutRow = listed.find(row => row.sessionId === "sess-opted-out");
 		const normalRow = listed.find(row => row.sessionId === "sess-normal");
 		expect(optedOutRow?.notificationsOptOut).toBe(true);
-		expect(normalRow?.notificationsOptOut).toBeUndefined();
+		expect(normalRow?.notificationsOptOut).toBe(false);
 
 		const regOptedOut = reopened.findHostRegistration("sess-opted-out", 1, process.pid);
 		const regNormal = reopened.findHostRegistration("sess-normal", 1, process.pid);
 		expect(regOptedOut?.notificationsOptOut).toBe(true);
-		expect(regNormal?.notificationsOptOut).toBeUndefined();
+		expect(regNormal?.notificationsOptOut).toBe(false);
 	});
 
-	test("SessionRouter skips notificationsOptOut sessions only when excludeNotificationsOptOut is enabled", async () => {
+	test("only notification routers skip opted-out and legacy registrations", async () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-optout-router-"));
 		tempDirs.push(root);
 		const agentDir = path.join(root, ".gjc", "agent");
@@ -224,6 +225,15 @@ describe("notification opt-out suppression (#8383)", () => {
 			endpointGeneration: 1,
 			pid: process.pid,
 			...normalEndpoint,
+			notificationsOptOut: false,
+		});
+		await index.append({
+			type: "host_registered",
+			sessionId: "sess-legacy",
+			locator,
+			endpointGeneration: 1,
+			pid: process.pid,
+			...(await seedEndpoint(root, "sess-legacy")),
 		});
 
 		const defaultAttached: string[] = [];
@@ -252,7 +262,7 @@ describe("notification opt-out suppression (#8383)", () => {
 		try {
 			await defaultRouter.start();
 			await notificationRouter.start();
-			expect([...defaultAttached].sort()).toEqual(["sess-normal", "sess-opted-out"]);
+			expect([...defaultAttached].sort()).toEqual(["sess-legacy", "sess-normal", "sess-opted-out"]);
 			expect(notificationAttached).toEqual(["sess-normal"]);
 		} finally {
 			await notificationRouter.stop();
@@ -405,6 +415,7 @@ describe("notification opt-out suppression (#8383)", () => {
 			endpointGeneration: 1,
 			pid: process.pid,
 			...normalEndpoint,
+			notificationsOptOut: false,
 		});
 
 		const discordThreads: DiscordThread[] = [];
@@ -524,6 +535,7 @@ describe("notification opt-out suppression (#8383)", () => {
 			endpointGeneration: 1,
 			pid: process.pid,
 			...tgNormalEp,
+			notificationsOptOut: false,
 		});
 
 		const tgSettings = telegramSettings(tgAgentDir);

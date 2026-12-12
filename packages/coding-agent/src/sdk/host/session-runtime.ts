@@ -8492,7 +8492,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 								endpointMtimeMs,
 								endpointFileId,
 								...(options.ephemeral ? { ephemeral: true } : {}),
-								...(notificationsOptOut ? { notificationsOptOut: true } : {}),
+								notificationsOptOut,
 								...(options.lifecycleRequestId ? { lifecycleRequestId: options.lifecycleRequestId } : {}),
 								...(masterRole ? { masterRole } : {}),
 							});
