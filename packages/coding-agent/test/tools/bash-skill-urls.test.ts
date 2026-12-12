@@ -2655,6 +2655,34 @@ describe("rule:// emitted command keeps its operand under a second parse", () =>
 		expect(cases).toBe(SPECIAL_ROOTS.length * SECOND_PARSE_COMMANDS.length);
 	});
 
+	it("distinguishes command-wrapped shell scripts from ordinary rule path arguments", async () => {
+		const parent = await mkdtemp(path.join(tmpdir(), "bash-rule-wrapper-"));
+		try {
+			const fixture = await writeFixture(parent, "proj[e]po");
+			const options = {
+				skills: [],
+				internalRouter: createInternalRouter({ "rule://deploy": { sourcePath: fixture.rulePath } }),
+				sessionCwd: fixture.authorized,
+			};
+			for (const command of [
+				"command bash -c cat\\ rule://deploy",
+				'command -p -- /bin/sh -c "cat "rule://deploy',
+				'while command >out -p bash -c "cat "rule://deploy; do :; done',
+			]) {
+				await expect(expandInternalUrls(command, options)).rejects.toThrow(/read <rule-url>/);
+			}
+			for (const command of [
+				"command -v bash -c rule://deploy",
+				"printf command bash -c rule://deploy",
+				"command bash -c true rule://deploy",
+			]) {
+				expect(await expandInternalUrls(command, options)).toContain(`'${fixture.canonical}'`);
+			}
+		} finally {
+			await rm(parent, { recursive: true, force: true });
+		}
+	});
+
 	it("refuses a rule URL joined into a -c script word", async () => {
 		const parent = await mkdtemp(path.join(tmpdir(), "bash-rule-cscript-"));
 		try {

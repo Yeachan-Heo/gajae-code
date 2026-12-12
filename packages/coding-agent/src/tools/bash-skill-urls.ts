@@ -370,8 +370,8 @@ const SCRIPT_SHELL_NAMES = new Set(["sh", "bash", "dash", "ksh", "zsh", "ash", "
  */
 const SHELL_COMMAND_KEYWORDS = new Set(["if", "then", "elif", "else", "while", "until", "do", "{", "!", "time"]);
 
-/** The only wrapper form this locator models: `busybox sh -c ...`. */
-const SHELL_WRAPPER_NAMES = new Set(["busybox"]);
+/** Wrappers that leave the following executable in command position. */
+const SHELL_WRAPPER_NAMES = new Set(["busybox", "command"]);
 
 /** An assignment prefix leaves the command word that follows in position. */
 const SHELL_ASSIGNMENT_PREFIX = /^[A-Za-z_][A-Za-z0-9_]*=/;
@@ -396,7 +396,7 @@ interface ShellWordSpan {
  * Command position is tracked from literal structure only: the start of the
  * text, a separator (`;`, `&`, `|`, `(`, `)`, newline), a keyword in
  * {@link SHELL_COMMAND_KEYWORDS}, an assignment prefix, and the documented
- * `busybox` wrapper. A redirection target is not an argument word (Bash
+ * `busybox` and `command` wrappers. A redirection target is not an argument word (Bash
  * strips it from argv), and the position before the redirection survives it:
  * `>out sh -c ...` invokes `sh`, while `cat >out sh -c ...` passes `sh` as
  * data. One redirection is one run of operator bytes (`&>`, `&>>`, `>>`, `>|`,
@@ -410,6 +410,7 @@ function shellWordSpans(command: string): ShellWordSpan[] {
 	let start = -1;
 	let i = 0;
 	let atCommandStart = true;
+	let commandOptions = false;
 	let redirectRestore: boolean | undefined;
 	let redirectTargetPending = false;
 	const flush = (end: number) => {
@@ -426,13 +427,16 @@ function shellWordSpans(command: string): ShellWordSpan[] {
 			return;
 		}
 		words.push({ start, end, value, commandPosition: atCommandStart });
-		if (
-			atCommandStart &&
-			(SHELL_ASSIGNMENT_PREFIX.test(value) || SHELL_COMMAND_KEYWORDS.has(value) || SHELL_WRAPPER_NAMES.has(value))
-		) {
-			// The next word is still the command word.
-		} else {
-			atCommandStart = false;
+		if (atCommandStart) {
+			// `command -p` still executes its operand; -v and -V only look it up.
+			const pathOption = commandOptions && /^-p+$/.test(value);
+			atCommandStart =
+				pathOption ||
+				(commandOptions && value === "--") ||
+				SHELL_ASSIGNMENT_PREFIX.test(value) ||
+				SHELL_COMMAND_KEYWORDS.has(value) ||
+				SHELL_WRAPPER_NAMES.has(value);
+			commandOptions = value === "command" || pathOption;
 		}
 		start = -1;
 		value = "";
@@ -466,7 +470,10 @@ function shellWordSpans(command: string): ShellWordSpan[] {
 		}
 		if (character === "\n") {
 			flush(i);
-			if (!redirectTargetPending) atCommandStart = true;
+			if (!redirectTargetPending) {
+				atCommandStart = true;
+				commandOptions = false;
+			}
 			i++;
 			continue;
 		}
@@ -491,6 +498,7 @@ function shellWordSpans(command: string): ShellWordSpan[] {
 				// separator, not the duplicate half of `>&`.
 				flush(i);
 				atCommandStart = true;
+				commandOptions = false;
 				redirectTargetPending = false;
 				i++;
 				continue;
@@ -500,6 +508,7 @@ function shellWordSpans(command: string): ShellWordSpan[] {
 			if (!redirectTargetPending) {
 				flush(i);
 				atCommandStart = true;
+				commandOptions = false;
 			}
 			i++;
 			continue;
@@ -507,6 +516,7 @@ function shellWordSpans(command: string): ShellWordSpan[] {
 		if (character === ";" || character === "|" || character === "(" || character === ")") {
 			flush(i);
 			atCommandStart = true;
+			commandOptions = false;
 			redirectTargetPending = false;
 			i++;
 			continue;
@@ -545,7 +555,7 @@ function shellWordSpans(command: string): ShellWordSpan[] {
  *
  * Stopping rule: classification covers literal command positions (start of
  * text, separators, pipes, `(`, {@link SHELL_COMMAND_KEYWORDS},
- * an assignment prefix, and the documented `busybox` wrapper), the
+ * an assignment prefix, and the `busybox` and `command` wrappers), the
  * option forms above, and source spans. A shell name in any other position is
  * ordinary argument data, not an interpreter. This is not a shell parser;
  * wrappers and option forms outside this set are not modelled and must not be
