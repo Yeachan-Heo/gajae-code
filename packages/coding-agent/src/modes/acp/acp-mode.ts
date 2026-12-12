@@ -3,6 +3,7 @@ import { type AgentConnection, ndJsonStream, type Stream } from "@agentclientpro
 import { MAX_IMAGE_INPUT_BYTES, MAX_STAGED_PROMPT_IMAGES } from "../../utils/image-limits";
 import { AcpAgent, acpRequestFailure } from "./acp-agent";
 import { type AcpAgentHandlers, connectAcpAgent } from "./acp-connection";
+import { withAcpSessionDefaults } from "./acp-session-defaults";
 import type { AcpStartupOptions } from "./startup-options";
 
 /**
@@ -56,7 +57,9 @@ function withAcpRequestFailures(agent: AcpAgent): AcpAgentHandlers {
 }
 
 export function createAcpConnection(transport: Stream, options: AcpModeOptions = {}): AgentConnection {
-	return connectAcpAgent(transport, client => withAcpRequestFailures(new AcpAgent(client, options)));
+	return connectAcpAgent(withAcpSessionDefaults(transport), client =>
+		withAcpRequestFailures(new AcpAgent(client, options)),
+	);
 }
 
 /** Newline-delimited JSON transport to the ACP client. */
