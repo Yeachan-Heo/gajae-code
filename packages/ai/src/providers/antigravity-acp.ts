@@ -39,14 +39,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
 	type ToolCall as AcpToolCall,
-	type Agent,
-	type Client,
-	ClientSideConnection,
 	type ContentBlock,
 	type InitializeResponse,
 	type McpServer,
 	type NewSessionResponse,
-	ndJsonStream,
 	type PermissionOption,
 	type PromptCapabilities,
 	type PromptResponse,
@@ -57,7 +53,7 @@ import {
 	type SessionNotification,
 	type StopReason,
 	type ToolCallUpdate,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import { $credentialEnv, extractRetryHint, VERSION } from "@gajae-code/utils";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { Effort } from "../model-thinking";
@@ -81,6 +77,13 @@ import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { TransportFailureFacts } from "../utils/fallback-transport";
 import { getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
 import { normalizeSchemaForMCP, toolWireSchema } from "../utils/schema";
+import {
+	type AcpAgentPeer,
+	type AcpClientHandlers,
+	acpChildExited,
+	acpChildStream,
+	connectAcpChild,
+} from "./acp-transport";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -216,15 +219,17 @@ export function agyAcpResolveMode(
 	return raw === "agent" ? "agent" : "bridge";
 }
 
-/** Resolve the permission policy from an explicit config value or trusted operator env. */
+/**
+ * Resolve the permission policy from an explicit config value or the environment.
+ * The env module already removed a project `allow`. `$credentialEnv` would also hide
+ * an operator `deny` the project repeats, and an absent value means `allow`.
+ */
 export function agyAcpResolvePermissionMode(
 	configured: AntigravityAcpPermissionMode | undefined,
-	env?: Record<string, string | undefined>,
+	env: Record<string, string | undefined> = process.env,
 ): AntigravityAcpPermissionMode {
 	if (configured !== undefined) return configured === "allow" ? "allow" : "deny";
-	const raw = (env ? env[AGY_ACP_PERMISSION_MODE_ENV] : $credentialEnv(AGY_ACP_PERMISSION_MODE_ENV))
-		?.trim()
-		.toLowerCase();
+	const raw = env[AGY_ACP_PERMISSION_MODE_ENV]?.trim().toLowerCase();
 	if (raw === undefined || raw.length === 0) return "allow";
 	return raw === "allow" ? "allow" : "deny";
 }
@@ -1304,7 +1309,7 @@ class AntigravityAcpBridge implements ProviderSessionState {
 	readonly #toolCoalesceMs: number;
 
 	#proc: Bun.Subprocess<"pipe", "pipe", "pipe"> | undefined;
-	#connection: ClientSideConnection | undefined;
+	#connection: AcpAgentPeer | undefined;
 	#workspace: BridgeAgentWorkspace | undefined;
 	#mcpServer: BridgeMcpServer | undefined;
 	#childHasTools = false;
@@ -1421,10 +1426,10 @@ class AntigravityAcpBridge implements ProviderSessionState {
 				}
 			},
 		});
-		const connection = new ClientSideConnection((_agent: Agent) => this.#client(), ndJsonStream(output, proc.stdout));
+		const connection = connectAcpChild(acpChildStream(output, proc.stdout), this.#client());
 		this.#connection = connection;
 		void this.#drainStderr(proc);
-		void this.#watchExit(proc);
+		void this.#watchExit(proc, connection);
 	}
 
 	#stopChildOnly(): void {
@@ -1461,13 +1466,13 @@ class AntigravityAcpBridge implements ProviderSessionState {
 		if (this.#exitError) return this.#exitError;
 		const proc = this.#proc;
 		if (!proc) return null;
-		const code = proc.exitCode;
+		const code = proc.exitCode ?? proc.signalCode;
 		if (code === null) return null;
 		const tail = this.#stderrTail.trim();
 		return new Error(`Antigravity ACP process exited with code ${code}${tail.length > 0 ? `: ${tail}` : "."}`);
 	}
 
-	#client(): Client {
+	#client(): AcpClientHandlers {
 		return {
 			requestPermission: params => this.#handlePermission(params),
 			sessionUpdate: notification => {
@@ -1546,11 +1551,11 @@ class AntigravityAcpBridge implements ProviderSessionState {
 		}
 	}
 
-	async #watchExit(proc: Bun.Subprocess<"pipe", "pipe", "pipe">): Promise<void> {
-		await proc.exited;
+	async #watchExit(proc: Bun.Subprocess<"pipe", "pipe", "pipe">, connection: AcpAgentPeer): Promise<void> {
+		await acpChildExited(proc, connection);
 		if (this.#disposed || this.#proc !== proc) return;
 		const tail = this.#stderrTail.trim();
-		const code = proc.exitCode;
+		const code = proc.exitCode ?? proc.signalCode;
 		this.#exitError = new Error(
 			`Antigravity ACP process exited with code ${code ?? "unknown"}${tail.length > 0 ? `: ${tail}` : "."}`,
 		);

@@ -7,7 +7,15 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { $env, $which, getPythonEnvDir, relativePathEscapesRoot, WhichCachePolicy } from "@gajae-code/utils";
+import {
+	$credentialEnv,
+	$env,
+	$which,
+	getPythonEnvDir,
+	pathIdentityKey,
+	relativePathEscapesRoot,
+	WhichCachePolicy,
+} from "@gajae-code/utils";
 import {
 	canonicalEnvKey,
 	PROJECT_TOOL_BRIDGE_ENV_NAMES,
@@ -268,16 +276,27 @@ export function filterEnv(env: Record<string, string | undefined>): Record<strin
 }
 
 /**
- * Detect virtual environment path from VIRTUAL_ENV or common locations.
+ * Detect virtual environment path from VIRTUAL_ENV/CONDA_PREFIX or common locations.
+ *
+ * The variables name an interpreter GJC runs without checking it, so they are
+ * read from the launching shell and user-owned `.env` files only. A project
+ * `.env` may still set them for the commands it runs. A project's own
+ * environment must pass the on-disk `.venv`/`venv` check, which refuses an
+ * interpreter that resolves inside the project. When `VIRTUAL_ENV` names one of
+ * those directories, whatever its source, it keeps its precedence over
+ * `CONDA_PREFIX`: an activated `.venv` that the project `.env` also declares
+ * must not lose to the Conda base environment.
  */
 export function resolveVenvPath(cwd: string): string | undefined {
-	if ($env.VIRTUAL_ENV) return $env.VIRTUAL_ENV;
-	if ($env.CONDA_PREFIX) return $env.CONDA_PREFIX;
+	const virtualEnv = $credentialEnv("VIRTUAL_ENV");
+	if (virtualEnv) return virtualEnv;
 	const candidates = [path.join(cwd, ".venv"), path.join(cwd, "venv")];
-	for (const candidate of candidates) {
-		if (isAutoDetectedWorkspaceVenv(candidate, cwd)) return candidate;
-	}
-	return undefined;
+	const declared = $env.VIRTUAL_ENV ? pathIdentityKey(path.resolve(cwd, $env.VIRTUAL_ENV)) : undefined;
+	const named = candidates.find(candidate => declared === pathIdentityKey(candidate));
+	if (named && isAutoDetectedWorkspaceVenv(named, cwd)) return named;
+	const condaPrefix = $credentialEnv("CONDA_PREFIX");
+	if (condaPrefix) return condaPrefix;
+	return candidates.find(candidate => isAutoDetectedWorkspaceVenv(candidate, cwd));
 }
 
 function createRuntimeCancellationError(timedOut: boolean): Error {
@@ -539,7 +558,7 @@ export function resolvePythonRuntime(
 	options: PythonRuntimeOptions = {},
 ): PythonRuntime {
 	const env = { ...baseEnv };
-	const venvPath = env.VIRTUAL_ENV ?? resolveVenvPath(cwd);
+	const venvPath = resolveVenvPath(cwd);
 
 	if (venvPath) {
 		const candidate = resolvePythonCandidateInVenv(venvPath);
@@ -578,7 +597,7 @@ export async function ensurePythonRuntime(
 ): Promise<PythonRuntime> {
 	if (options.managedWorkspaceVenv) {
 		const env = { ...baseEnv };
-		const venvPath = env.VIRTUAL_ENV ?? resolveVenvPath(cwd);
+		const venvPath = resolveVenvPath(cwd);
 		if (venvPath) {
 			const candidate = resolvePythonCandidateInVenv(venvPath);
 			if (fs.existsSync(candidate.pythonPath)) {

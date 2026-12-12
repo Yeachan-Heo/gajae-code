@@ -2,7 +2,6 @@ import { expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentSideConnection } from "@agentclientprotocol/sdk";
 import { ThinkingLevel } from "@gajae-code/agent-core";
 import { type CliConfig, CliParseError } from "@gajae-code/utils/cli";
 import { parseArgs } from "../src/cli/args";
@@ -18,6 +17,7 @@ import {
 	collectModelCatalogAndActiveProviders,
 	createAcpReverseConnection,
 } from "../src/modes/acp/acp-agent";
+import type { AcpClientPeer } from "../src/modes/acp/acp-connection";
 import type { CreateAgentSessionOptions } from "../src/sdk";
 import {
 	ACP_FINAL_TEXT_LIMIT,
@@ -102,7 +102,7 @@ test("ACP reverse requests use canonical names, session scope, and cancellation"
 			typedCalls.push("createTerminal");
 			return {};
 		},
-	} as unknown as AgentSideConnection;
+	} as unknown as AcpClientPeer;
 	const signal = new AbortController().signal;
 	const reverse = createAcpReverseConnection(connection, "session-1");
 	const requests = [
@@ -145,11 +145,37 @@ test("ACP reverse permission aliases normalize nested and flat outcomes into the
 				{ outcome: "selected", optionId: "allow_always" },
 				{ outcome: "selected", optionId: "allow_always" },
 			],
+			[
+				{
+					outcome: {
+						outcome: "selected",
+						optionId: "reject_once",
+						kind: "reject_once",
+						comment: "Use safer flag",
+					},
+				},
+				{ outcome: "selected", optionId: "reject_once", kind: "reject_once", comment: "Use safer flag" },
+			],
+			[
+				{ outcome: { outcome: "selected", optionId: "allow_once" }, _meta: { comment: "Approved via ACP meta" } },
+				{ outcome: "selected", optionId: "allow_once", comment: "Approved via ACP meta" },
+			],
+			[
+				{
+					outcome: {
+						outcome: "selected",
+						optionId: "reject_once",
+						kind: "k".repeat(300 * 1024),
+						comment: "x".repeat(300 * 1024),
+					},
+				},
+				{ outcome: "selected", optionId: "reject_once", comment: "x".repeat(4096) },
+			],
 			[{ outcome: "cancelled" }, { outcome: "cancelled" }],
 		] as const) {
 			const connection = {
 				request: async () => response,
-			} as unknown as AgentSideConnection;
+			} as unknown as AcpClientPeer;
 			const reverse = createAcpReverseConnection(connection, "session-1");
 			expect(await reverse.request?.(method, { toolCallId: "call-1" })).toEqual(expected);
 		}

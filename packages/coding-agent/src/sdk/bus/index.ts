@@ -20,12 +20,10 @@
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
-import { execFile } from "node:child_process";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { promisify } from "node:util";
 import {
 	type AgentTerminalOwnerContext,
 	isNonDispatchedToolEvent,
@@ -67,7 +65,7 @@ import {
 } from "../../config/settings";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "../../extensibility/extensions";
 import { INTERACTIVE_SELECTOR_RESUME_ORIGIN } from "../../extensibility/shared-events";
-import { toAgentWireEventPayload } from "../../modes/shared/agent-wire/event-envelope";
+import { toAgentWireEventPayload, toCompactTurnStreamEventPayload } from "../../modes/shared/agent-wire/event-envelope";
 import {
 	NotificationGatePolicyChangedError,
 	type WorkflowGateEmitter,
@@ -128,6 +126,7 @@ import {
 	SessionSdkSessionRuntime,
 	shouldHostSdk,
 	TURN_STREAM_CAPABILITY,
+	TURN_STREAM_COMPACT_CAPABILITY,
 	verifyMasterCapabilityFrame,
 } from "../host";
 import {
@@ -214,6 +213,7 @@ import {
 	EXISTING_THREAD_BIND_ENV,
 	isExistingThreadBindingRequested,
 } from "./existing-thread-readiness";
+import { readGitDiffStat } from "./git-diff-stat";
 import {
 	imageAttachmentsFromMessage,
 	messageContinuesToolLoop,
@@ -594,22 +594,6 @@ function compactCwd(cwd: string): string | undefined {
 	if (resolved === home) return "~";
 	const base = path.basename(resolved);
 	return base || path.parse(resolved).root || undefined;
-}
-
-const execFileAsync = promisify(execFile);
-
-/** Best-effort working-tree diff stat for the context update (no throw). */
-async function readGitDiffStat(cwd: string): Promise<string | undefined> {
-	try {
-		const { stdout } = await execFileAsync("git", ["-C", cwd, "diff", "--stat", "--no-color"], {
-			timeout: 3000,
-			maxBuffer: 256 * 1024,
-		});
-		const trimmed = stdout.trim();
-		return trimmed ? trimmed.slice(0, 1500) : undefined;
-	} catch {
-		return undefined;
-	}
 }
 
 interface PendingInteractiveAsk {
@@ -6373,6 +6357,9 @@ export function createNotificationsExtension(
 			)
 				correlations.unshift(root);
 			const owners = new Set<string>();
+			const isMessageUpdate = event.type === "message_update";
+			let payload: ReturnType<typeof toAgentWireEventPayload> | undefined;
+			let compactPayload: ReturnType<typeof toCompactTurnStreamEventPayload> | undefined;
 			for (const correlation of correlations) {
 				// Renewal is attributed exactly like the correlated delivery below.
 				renewPromptDeadline(correlation, event);
@@ -6380,10 +6367,23 @@ export function createNotificationsExtension(
 				const submission = promptSubmissions.get(promptSubmissionKey(correlation));
 				if (!submission || submission.abandoned) continue;
 				owners.add(submission.connectionId);
+				const wantsCompact =
+					isMessageUpdate &&
+					sdkRuntime?.hasConnectionCapability(submission.connectionId, TURN_STREAM_COMPACT_CAPABILITY) === true;
+				let framePayload:
+					| ReturnType<typeof toAgentWireEventPayload>
+					| ReturnType<typeof toCompactTurnStreamEventPayload>;
+				if (wantsCompact) {
+					compactPayload ??= toCompactTurnStreamEventPayload(event);
+					framePayload = compactPayload;
+				} else {
+					payload ??= toAgentWireEventPayload(event);
+					framePayload = payload;
+				}
 				const frame = {
 					type: "event",
 					kind: event.type,
-					payload: toAgentWireEventPayload(event),
+					payload: framePayload,
 					...correlation,
 				};
 				if (!submission.acknowledged) {
@@ -6396,14 +6396,47 @@ export function createNotificationsExtension(
 			// connections opt into turn_stream and receive no other client's correlation.
 			// Keep cumulative partialResult snapshots and authoritative final result
 			// intact, and off the durable lifecycle replay ring, like owner content.
-			for (const connectionId of sdkRuntime?.connectionIdsWithCapabilities([TURN_STREAM_CAPABILITY]) ?? []) {
-				if (owners.has(connectionId)) continue;
+			if (sdkRuntime) {
 				try {
-					sdkRuntime?.sendFrameTo(connectionId, {
-						type: "event",
-						kind: event.type,
-						payload: toAgentWireEventPayload(event),
-					});
+					const observers = sdkRuntime
+						.connectionIdsWithCapabilities([TURN_STREAM_CAPABILITY])
+						.filter(connectionId => !owners.has(connectionId));
+					if (observers.length > 0) {
+						if (!isMessageUpdate) {
+							payload ??= toAgentWireEventPayload(event);
+							sdkRuntime.sendFrameToConnections(observers, {
+								type: "event",
+								kind: event.type,
+								payload,
+							});
+						} else {
+							const compactObservers: string[] = [];
+							const legacyObservers: string[] = [];
+							for (const connectionId of observers) {
+								if (sdkRuntime.hasConnectionCapability(connectionId, TURN_STREAM_COMPACT_CAPABILITY)) {
+									compactObservers.push(connectionId);
+								} else {
+									legacyObservers.push(connectionId);
+								}
+							}
+							if (compactObservers.length > 0) {
+								compactPayload ??= toCompactTurnStreamEventPayload(event);
+								sdkRuntime.sendFrameToConnections(compactObservers, {
+									type: "event",
+									kind: event.type,
+									payload: compactPayload,
+								});
+							}
+							if (legacyObservers.length > 0) {
+								payload ??= toAgentWireEventPayload(event);
+								sdkRuntime.sendFrameToConnections(legacyObservers, {
+									type: "event",
+									kind: event.type,
+									payload,
+								});
+							}
+						}
+					}
 				} catch {
 					// Content delivery is best-effort and must not interrupt execution.
 				}
@@ -8533,13 +8566,7 @@ export function createNotificationsExtension(
 			ctx.ui.notify(message, "warning"),
 		);
 
-		const sendSdkFrame = (connectionId: string, frame: Record<string, unknown>): "written" | "dropped" => {
-			if (extensionShuttingDown || runtime?.stopping || runtimes.get(id) !== runtime) {
-				// Deliberate drop (AC 17/20): no write, no post-write hook, no fallback.
-				abandonPromptResponse(connectionId, frame);
-				return "dropped";
-			}
-			const json = JSON.stringify(frame);
+		const writeSerializedSdkFrame = (connectionId: string, json: string): void => {
 			if (connectionId.startsWith("seam:")) {
 				try {
 					pushSessionFrame(runtime!, {
@@ -8551,19 +8578,37 @@ export function createNotificationsExtension(
 					});
 				} catch (error) {
 					logger.warn(`sdk: seam response delivery failed for ${connectionId}: ${String(error)}`);
-					abandonPromptResponse(connectionId, frame);
 					throw error;
 				}
-				return "written";
+				return;
 			}
 			try {
 				server.sendTo(connectionId, json);
 			} catch (error) {
 				logger.warn(`sdk: directed response delivery failed for ${connectionId}: ${String(error)}`);
+				throw error;
+			}
+		};
+
+		const sendSdkFrame = (connectionId: string, frame: Record<string, unknown>): "written" | "dropped" => {
+			if (extensionShuttingDown || runtime?.stopping || runtimes.get(id) !== runtime) {
+				// Deliberate drop (AC 17/20): no write, no post-write hook, no fallback.
+				abandonPromptResponse(connectionId, frame);
+				return "dropped";
+			}
+			const json = JSON.stringify(frame);
+			try {
+				writeSerializedSdkFrame(connectionId, json);
+			} catch (error) {
 				abandonPromptResponse(connectionId, frame);
 				throw error;
 			}
 			return "written";
+		};
+
+		const sendSerializedSdkFrame = (connectionId: string, serialized: string): void => {
+			if (extensionShuttingDown || runtime?.stopping || runtimes.get(id) !== runtime) return;
+			writeSerializedSdkFrame(connectionId, serialized);
 		};
 
 		/**
@@ -8639,6 +8684,7 @@ export function createNotificationsExtension(
 				stateRoot,
 				token,
 				sendFrame: (connectionId, frame) => sendSdkFrame(connectionId, frame),
+				sendSerializedFrame: (connectionId, serialized) => sendSerializedSdkFrame(connectionId, serialized),
 				onFrame: handler => {
 					inboundSdkFrame = handler as (connectionId: string, frame: SdkFrame) => void;
 					return () => {

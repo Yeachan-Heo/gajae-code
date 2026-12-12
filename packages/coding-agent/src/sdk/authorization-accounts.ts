@@ -72,27 +72,31 @@ function displayLabel(text: string): string {
 	return safe.length > 120 ? `${safe.slice(0, 119)}…` : safe;
 }
 
-function accountLabel(row: CredentialInventoryRecord, key: string | undefined): string {
+function accountLabel(auth: AuthStorage, row: CredentialInventoryRecord, apiKey: string | undefined): string {
 	if (row.credentialKind === "api_key")
-		return key && key.length >= 12 ? `API key …${displayLabel(key.slice(-4))}` : "API key";
+		return apiKey && apiKey.length >= 12 ? `API key …${displayLabel(apiKey.slice(-4))}` : "API key";
 	// Not identityLabel: it can be an internal id (a Google Cloud project), not a name a person picked.
-	const identity = row.email ?? row.organizationName;
+	// Imported OAuth metadata is untrusted, so a value carrying the row's own access or refresh token
+	// is never shown. The check runs against the stored credential: the snapshot redacts the refresh.
+	const identity = [row.email, row.organizationName].find(
+		value => value && !auth.credentialRowExposedBy(row.provider, row.id, value),
+	);
 	return identity ? displayLabel(identity) : "Signed-in account";
 }
 
 export function listAccounts(auth: AuthStorage, provider: string): AuthorizationAccount[] {
 	const storageProvider = resolveOAuthStorageProvider(provider);
-	const keys = new Map<number, string>();
+	const apiKeys = new Map<number, string>();
 	for (const entry of auth.exportSnapshot().credentials)
 		if (entry.provider === storageProvider && entry.credential.type === "api_key")
-			keys.set(entry.id, entry.credential.key);
+			apiKeys.set(entry.id, entry.credential.key);
 	return auth
 		.listCredentialInventory(storageProvider)
 		.filter(row => row.provider === storageProvider)
 		.map(row => ({
 			id: String(row.id),
 			kind: row.credentialKind,
-			label: accountLabel(row, keys.get(row.id)),
+			label: accountLabel(auth, row, apiKeys.get(row.id)),
 			active: !row.disabled,
 		}));
 }

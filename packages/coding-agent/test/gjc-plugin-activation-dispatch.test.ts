@@ -75,6 +75,24 @@ describe("GJC sub-skill activation dispatch", () => {
 		expect(result.activeSubskillsToPersist[0]!.toolPaths.length).toBeGreaterThan(0);
 	});
 
+	test("strips a leading or trailing sub-skill flag without leaving an edge separator", async () => {
+		const cwd = await tempProjectWithFixture("valid-skill-plugin");
+		const cases: Array<[string, string]> = [
+			["--design --interactive", "--interactive"],
+			["--interactive --design", "--interactive"],
+			["--design\nrequirements.md", "requirements.md"],
+			["keep  spacing --design here", "keep  spacing here"],
+			["--design   --interactive", "--interactive"],
+			["--interactive \t --design", "--interactive"],
+			["keep --design   here", "keep here"],
+		];
+		for (const [args, cleaned] of cases) {
+			const result = await resolveSubskillActivationForSkillInvocation({ cwd, skillName: "ralplan", args });
+			expect(result.activation?.activationArg).toBe("design");
+			expect(result.cleanedArgs).toBe(cleaned);
+		}
+	});
+
 	test("resolves a workflow flag to the whole same-plugin activation pack", async () => {
 		const cwd = await tempProjectWithFixture("combined-pack");
 
@@ -242,5 +260,21 @@ describe("GJC sub-skill activation dispatch", () => {
 
 		const cleared = await readActiveSubskillsForParent({ cwd, sessionId, parent: "ralplan", phase: "planner" });
 		expect(cleared).toHaveLength(0);
+	});
+
+	test("escapes regex special chars in activation flag (issue #7314)", async () => {
+		const cwd = await tempProjectWithFixture("valid-skill-plugin");
+
+		// Test that flags with dots don't match unrelated tokens containing those chars
+		const result = await resolveSubskillActivationForSkillInvocation({
+			cwd,
+			skillName: "ralplan",
+			args: "keep --reviewXv1 and --design and --review.v1 more",
+		});
+
+		// Should only remove --design, not --reviewXv1 or any other unrelated tokens
+		expect(result.cleanedArgs).toBe("keep --reviewXv1 and and --review.v1 more");
+		expect(result.activation).toBeDefined();
+		expect(result.activation?.activationArg).toBe("design");
 	});
 });
