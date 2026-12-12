@@ -1073,7 +1073,19 @@ export function ollamaModelManagerOptions(config?: OllamaModelManagerConfig): Mo
 // 10. OpenRouter
 // ---------------------------------------------------------------------------
 
-export interface OpenRouterModelManagerConfig {
+/** Evidence from one eligible endpoint row, before ID deduplication and bundled fallback. */
+export interface CatalogRow {
+	input: unknown;
+	output: unknown;
+	contextWindow: unknown;
+	maxTokens: unknown;
+}
+
+export interface CatalogRowSource {
+	onCatalogRow?: (id: string, row: CatalogRow) => void;
+}
+
+export interface OpenRouterModelManagerConfig extends CatalogRowSource {
 	apiKey?: string;
 	baseUrl?: string;
 }
@@ -1091,9 +1103,17 @@ export function openrouterModelManagerOptions(
 				provider: "openrouter",
 				baseUrl,
 				apiKey,
-				filterModel: (entry: OpenAICompatibleModelRecord) => {
+				filterModel: (entry, model) => {
 					const params = entry.supported_parameters;
-					return Array.isArray(params) && params.includes("tools");
+					if (!Array.isArray(params) || !params.includes("tools")) return false;
+					const pricing = isRecord(entry.pricing) ? entry.pricing : undefined;
+					config?.onCatalogRow?.(model.id, {
+						input: pricing?.prompt,
+						output: pricing?.completion,
+						contextWindow: model.contextWindow,
+						maxTokens: model.maxTokens,
+					});
+					return true;
 				},
 				mapModel: (
 					entry: OpenAICompatibleModelRecord,
@@ -1185,10 +1205,10 @@ function isZenMuxAnthropicModel(entry: OpenAICompatibleModelRecord, modelId: str
 	return modelId.toLowerCase().startsWith("anthropic/");
 }
 
-function getZenMuxPricingValue(pricings: Record<string, unknown> | undefined, key: string): number {
+function getZenMuxPricingValue(pricings: Record<string, unknown> | undefined, key: string): number | undefined {
 	const bucket = pricings?.[key];
 	if (!Array.isArray(bucket)) {
-		return 0;
+		return undefined;
 	}
 	for (const item of bucket) {
 		if (!isRecord(item)) {
@@ -1199,26 +1219,26 @@ function getZenMuxPricingValue(pricings: Record<string, unknown> | undefined, ke
 			return value;
 		}
 	}
-	return 0;
+	return undefined;
 }
 
 function getZenMuxCacheWritePrice(pricings: Record<string, unknown> | undefined): number {
-	const oneHour = getZenMuxPricingValue(pricings, "input_cache_write_1_h");
+	const oneHour = getZenMuxPricingValue(pricings, "input_cache_write_1_h") ?? 0;
 	if (oneHour > 0) {
 		return oneHour;
 	}
-	const fiveMinute = getZenMuxPricingValue(pricings, "input_cache_write_5_min");
+	const fiveMinute = getZenMuxPricingValue(pricings, "input_cache_write_5_min") ?? 0;
 	if (fiveMinute > 0) {
 		return fiveMinute;
 	}
-	return getZenMuxPricingValue(pricings, "input_cache_write");
+	return getZenMuxPricingValue(pricings, "input_cache_write") ?? 0;
 }
 
 // ---------------------------------------------------------------------------
 // 10.5 ZenMux
 // ---------------------------------------------------------------------------
 
-export interface ZenMuxModelManagerConfig {
+export interface ZenMuxModelManagerConfig extends CatalogRowSource {
 	apiKey?: string;
 	baseUrl?: string;
 }
@@ -1238,6 +1258,11 @@ export function zenmuxModelManagerOptions(config?: ZenMuxModelManagerConfig): Mo
 					apiKey,
 					mapModel: (entry, defaults) => {
 						const pricings = isRecord(entry.pricings) ? entry.pricings : undefined;
+						const input = getZenMuxPricingValue(pricings, "prompt");
+						const output = getZenMuxPricingValue(pricings, "completion");
+						const contextWindow = toPositiveNumber(entry.context_length, defaults.contextWindow);
+						const maxTokens = toPositiveNumber(entry.max_completion_tokens, defaults.maxTokens);
+						config?.onCatalogRow?.(defaults.id, { input, output, contextWindow, maxTokens });
 						const capabilities = isRecord(entry.capabilities) ? entry.capabilities : undefined;
 						const isAnthropicModel = isZenMuxAnthropicModel(entry, defaults.id);
 						return {
@@ -1248,13 +1273,13 @@ export function zenmuxModelManagerOptions(config?: ZenMuxModelManagerConfig): Mo
 							reasoning: capabilities?.reasoning === true || defaults.reasoning,
 							input: toInputCapabilities(entry.input_modalities),
 							cost: {
-								input: getZenMuxPricingValue(pricings, "prompt"),
-								output: getZenMuxPricingValue(pricings, "completion"),
-								cacheRead: getZenMuxPricingValue(pricings, "input_cache_read"),
+								input: input ?? 0,
+								output: output ?? 0,
+								cacheRead: getZenMuxPricingValue(pricings, "input_cache_read") ?? 0,
 								cacheWrite: getZenMuxCacheWritePrice(pricings),
 							},
-							contextWindow: toPositiveNumber(entry.context_length, defaults.contextWindow),
-							maxTokens: toPositiveNumber(entry.max_completion_tokens, defaults.maxTokens),
+							contextWindow,
+							maxTokens,
 						};
 					},
 				}),
@@ -1330,7 +1355,7 @@ function toBizRouterPrice(value: unknown, fallback: number): number {
 	return parsed === undefined || parsed < 0 ? fallback : parsed;
 }
 
-export interface BizRouterModelManagerConfig {
+export interface BizRouterModelManagerConfig extends CatalogRowSource {
 	apiKey?: string;
 	baseUrl?: string;
 }
@@ -1351,6 +1376,12 @@ export function bizrouterModelManagerOptions(
 					baseUrl,
 					apiKey,
 					mapModel: (entry, defaults) => {
+						config?.onCatalogRow?.(defaults.id, {
+							input: entry.input_price_per_1m_usd,
+							output: entry.output_price_per_1m_usd,
+							contextWindow: entry.context_length,
+							maxTokens: entry.max_output_tokens,
+						});
 						const mapped = mapWithBundledReference(entry, defaults, references.get(defaults.id));
 						return {
 							...mapped,
@@ -1394,7 +1425,7 @@ export function maraModelManagerOptions(config?: MaraModelManagerConfig): ModelM
 // 10.6 Kilo Gateway
 // ---------------------------------------------------------------------------
 
-export interface KiloModelManagerConfig {
+export interface KiloModelManagerConfig extends CatalogRowSource {
 	apiKey?: string;
 	baseUrl?: string;
 }
@@ -1416,6 +1447,14 @@ export function kiloModelManagerOptions(config?: KiloModelManagerConfig): ModelM
 					const topProvider = isRecord(entry.top_provider) ? entry.top_provider : undefined;
 					const architecture = isRecord(entry.architecture) ? entry.architecture : undefined;
 					const pricing = isRecord(entry.pricing) ? entry.pricing : undefined;
+					const contextWindow = toPositiveNumber(entry.context_length, defaults.contextWindow);
+					const maxTokens = toPositiveNumber(topProvider?.max_completion_tokens, defaults.maxTokens);
+					config?.onCatalogRow?.(defaults.id, {
+						input: pricing?.prompt,
+						output: pricing?.completion,
+						contextWindow,
+						maxTokens,
+					});
 					const params = Array.isArray(entry.supported_parameters) ? entry.supported_parameters : [];
 					const perMillion = (value: unknown): number => {
 						const perToken = toNumber(value);
@@ -1431,8 +1470,8 @@ export function kiloModelManagerOptions(config?: KiloModelManagerConfig): ModelM
 							cacheRead: perMillion(pricing?.input_cache_read),
 							cacheWrite: perMillion(pricing?.input_cache_write),
 						},
-						contextWindow: toPositiveNumber(entry.context_length, defaults.contextWindow),
-						maxTokens: toPositiveNumber(topProvider?.max_completion_tokens, defaults.maxTokens),
+						contextWindow,
+						maxTokens,
 					};
 				},
 			}),
@@ -1474,7 +1513,7 @@ export function alibabaTokenPlanModelManagerOptions(
 // 11. Vercel AI Gateway
 // ---------------------------------------------------------------------------
 
-export interface VercelAiGatewayModelManagerConfig {
+export interface VercelAiGatewayModelManagerConfig extends CatalogRowSource {
 	apiKey?: string;
 	baseUrl?: string;
 }
@@ -1502,9 +1541,17 @@ export function vercelAiGatewayModelManagerOptions(
 				provider: "vercel-ai-gateway",
 				baseUrl: catalogBaseUrl,
 				apiKey,
-				filterModel: (entry: OpenAICompatibleModelRecord) => {
+				filterModel: (entry, model) => {
 					const tags = entry.tags;
-					return Array.isArray(tags) && tags.includes("tool-use");
+					if (!Array.isArray(tags) || !tags.includes("tool-use")) return false;
+					const pricing = isRecord(entry.pricing) ? entry.pricing : undefined;
+					config?.onCatalogRow?.(model.id, {
+						input: pricing?.input,
+						output: pricing?.output,
+						contextWindow: model.contextWindow,
+						maxTokens: model.maxTokens,
+					});
+					return true;
 				},
 				mapModel: (
 					entry: OpenAICompatibleModelRecord,

@@ -666,6 +666,22 @@ A **provider** offers models through a specific API. For example:
 - **OpenAI** models use the `openai-responses` API
 - **Mistral, xAI, Cerebras, Groq, etc.** models use the `openai-completions` API (OpenAI-compatible)
 
+### Adding a bundled model
+
+From the repository root, use an exact catalog key to generate only the new entry in `packages/ai/src/models.json`. Repeat `--only` to request several entries together. Everything after the first slash is the model ID.
+
+```sh
+bun run generate-models --only provider/model-id --only provider/vendor/model-id
+```
+
+The generator checks models.dev first, then tries endpoint discovery for selected providers with missing keys. The source must report both input and output prices. Explicit zeroes are valid. Endpoints that only list IDs or inherit pricing, including the Codex catalog, cannot supply a new key on their own.
+
+If a requested key is unavailable, matches multiple eligible source rows, lacks explicit prices or limits, or needs an unselected new promotion target, the whole selection fails before writing. Existing rows keep their original text and order. The command reports field changes for review.
+
+If two `--only` runs overlap, retry the one that reports a conflict. An interrupted write can leave a `models.json.lock` file beside the catalog. Remove it only after confirming that no generator is still writing.
+
+Run the usual pricing and autorouting checks for additions. Running `bun run generate-models` without arguments still refreshes the entire catalog.
+
 ### Querying Providers and Models
 
 ```typescript

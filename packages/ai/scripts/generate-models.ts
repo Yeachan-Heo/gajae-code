@@ -20,7 +20,6 @@ import {
 	Effort,
 	linkOpenAIPromotionTargets,
 } from "../src/model-thinking";
-import prevModelsJson from "../src/models.json" with { type: "json" };
 import {
 	allowsUnauthenticatedCatalogDiscovery,
 	type CatalogDiscoveryConfig,
@@ -30,6 +29,7 @@ import {
 } from "../src/provider-models/descriptors";
 import {
 	MODELS_DEV_PROVIDER_DESCRIPTORS,
+	type ModelsDevModel,
 	mapModelsDevToModels,
 	UNK_CONTEXT_WINDOW,
 	UNK_MAX_TOKENS,
@@ -40,12 +40,21 @@ import { JWT_CLAIM_PATH } from "../src/providers/openai-codex/constants";
 import type { Model, OpenAICompat } from "../src/types";
 import { fetchCodexModels } from "../src/utils/discovery/codex";
 import type { OAuthProvider } from "../src/utils/oauth/types";
+import {
+	type Catalog,
+	commitSelection,
+	type EndpointRow,
+	parseModelSelection,
+	renderSelection,
+	selectionDescriptors,
+	validateSelection,
+} from "./selected-models";
 
 const AZURE_OPENAI_CATALOG_MODEL_IDS = ["gpt-4.1", "gpt-4o", "gpt-4o-mini", "o3", "o3-mini"] as const;
 
-function createAzureOpenAICatalogModels(): Model<"azure-openai-responses">[] {
+function createAzureOpenAICatalogModels(seed: Catalog): Model<"azure-openai-responses">[] {
 	return AZURE_OPENAI_CATALOG_MODEL_IDS.map(modelId => {
-		const reference = (prevModelsJson as Record<string, Record<string, Model>>).openai?.[modelId];
+		const reference = seed.openai?.[modelId];
 		return {
 			...(reference ?? {
 				name: modelId,
@@ -632,7 +641,10 @@ async function resolveProviderApiKey(providerId: string, catalog: CatalogDiscove
 	return undefined;
 }
 
-async function fetchProviderModelsFromCatalog(descriptor: CatalogProviderDescriptor): Promise<Model[]> {
+async function fetchProviderModelsFromCatalog(
+	descriptor: CatalogProviderDescriptor,
+	rows?: EndpointRow[],
+): Promise<Model[]> {
 	const apiKey = await resolveProviderApiKey(descriptor.providerId, descriptor.catalogDiscovery);
 
 	if (!apiKey && !allowsUnauthenticatedCatalogDiscovery(descriptor)) {
@@ -642,9 +654,18 @@ async function fetchProviderModelsFromCatalog(descriptor: CatalogProviderDescrip
 
 	try {
 		console.log(`Fetching models from ${descriptor.catalogDiscovery.label} model manager...`);
-		const manager = createModelManager(descriptor.createModelManagerOptions({ apiKey }));
+		const manager = createModelManager(
+			descriptor.createModelManagerOptions({
+				apiKey,
+				onCatalogRow: rows && ((id, row) => rows.push({ key: `${descriptor.providerId}/${id}`, ...row })),
+			}),
+		);
 		const result = await manager.refresh("online");
-		const models = result.models.filter(model => model.provider === descriptor.providerId);
+		// An online refresh can still include cached and static rows.
+		const fresh = rows ? new Set(result.fetched ? result.dynamicModelIds : []) : undefined;
+		const models = result.models.filter(
+			model => model.provider === descriptor.providerId && (!fresh || fresh.has(model.id)),
+		);
 		if (models.length === 0) {
 			console.warn(`${descriptor.catalogDiscovery.label} discovery returned no models, using fallback models`);
 			return [];
@@ -657,12 +678,16 @@ async function fetchProviderModelsFromCatalog(descriptor: CatalogProviderDescrip
 	}
 }
 
-async function loadModelsDevData(): Promise<Model[]> {
+async function loadModelsDevData(raw?: Map<Model, ModelsDevModel>): Promise<Model[]> {
 	try {
 		console.log("Fetching models from models.dev API...");
 		const response = await fetch("https://models.dev/api.json");
+		if (raw && !response.ok) throw new Error(`models.dev returned HTTP ${response.status}`);
 		const data = await response.json();
-		const models = mapModelsDevToModels(data as Record<string, unknown>, MODELS_DEV_PROVIDER_DESCRIPTORS);
+		const models = mapModelsDevToModels(
+			data as Record<string, unknown>,
+			raw ? selectionDescriptors(raw) : MODELS_DEV_PROVIDER_DESCRIPTORS,
+		);
 		models.sort((a, b) => a.id.localeCompare(b.id));
 		console.log(`Loaded ${models.length} tool-capable models from models.dev`);
 		return models;
@@ -948,18 +973,32 @@ async function fetchCodexDiscoveryModels(): Promise<Model<"openai-codex-response
 	}
 }
 
-async function generateModels() {
+export async function generateModels(args: string[], catalogPath = path.join(packageRoot, "src/models.json")) {
+	const only = parseModelSelection(args);
+	const text = await Bun.file(catalogPath).text();
+	const prevModelsJson: Catalog = JSON.parse(text);
 	// Fetch models from dynamic sources
-	const modelsDevModels = await loadModelsDevData();
+	const raw = only ? new Map<Model, ModelsDevModel>() : undefined;
+	const endpointRows: EndpointRow[] = [];
+	const modelsDevModels = await loadModelsDevData(raw);
+	// In selected mode, never look up credentials for unrelated providers or for keys already supplied by models.dev.
+	const pending = new Set(only);
+	if (only) {
+		for (const model of modelsDevModels) pending.delete(`${model.provider}/${model.id}`);
+	}
+	const providersToFetch = new Set([...pending].map(key => key.slice(0, key.indexOf("/"))));
+	const needsDiscovery = (provider: string) => !only || providersToFetch.has(provider);
 	const catalogProviderModels = (
 		await Promise.all(
-			PROVIDER_DESCRIPTORS.filter(isCatalogDescriptor).map(descriptor => fetchProviderModelsFromCatalog(descriptor)),
+			PROVIDER_DESCRIPTORS.filter(isCatalogDescriptor)
+				.filter(descriptor => needsDiscovery(descriptor.providerId))
+				.map(descriptor => fetchProviderModelsFromCatalog(descriptor, only && endpointRows)),
 		)
 	).flat();
-	const gitLabDuoModels = getGitLabDuoModels();
-	// Combine models (models.dev has priority)
+	// Static providers cannot supply a fresh key. Their existing rows still come from the seed.
+	const staticModels = only ? [] : [...getGitLabDuoModels(), ...createAzureOpenAICatalogModels(prevModelsJson)];
 	let allModels = applyGlobalModelsDevFallback(
-		[...modelsDevModels, ...catalogProviderModels, ...gitLabDuoModels, ...createAzureOpenAICatalogModels()],
+		[...modelsDevModels, ...catalogProviderModels, ...staticModels],
 		modelsDevModels,
 	);
 
@@ -967,18 +1006,14 @@ async function generateModels() {
 		allModels.push(CLOUDFLARE_FALLBACK_MODEL);
 	}
 
-	const specialDiscoverySources = [{ label: "OpenAI code", fetch: fetchCodexDiscoveryModels }] as const;
-	const specialDiscoveries = await Promise.all(
-		specialDiscoverySources.map(async source => ({
-			label: source.label,
-			models: await source.fetch(),
-		})),
-	);
-	for (const discovery of specialDiscoveries) {
-		if (discovery.models.length > 0) {
-			console.log(`Added ${discovery.models.length} models from ${discovery.label} discovery`);
-			allModels.push(...discovery.models);
-		}
+	// Codex discovery supplies no prices of its own.
+	const codexModels = only ? [] : await fetchCodexDiscoveryModels();
+	if (codexModels.length > 0) {
+		console.log(`Added ${codexModels.length} models from OpenAI code discovery`);
+		allModels.push(...codexModels);
+	}
+	if (only && raw) {
+		validateSelection(only, raw, modelsDevModels, catalogProviderModels, endpointRows);
 	}
 
 	// Merge previous models.json entries as fallback for any provider/model
@@ -993,9 +1028,9 @@ async function generateModels() {
 	const fetchedKeys = new Set(allModels.map(model => `${model.provider}/${model.id}`));
 
 	// Preserve known limits from seed models that will be excluded, in case discovery fails
-	const seedLimits = preserveSeedLimits(prevModelsJson as Record<string, Record<string, Model>>, codexGpt6Ids);
+	const seedLimits = preserveSeedLimits(prevModelsJson, codexGpt6Ids);
 
-	for (const models of Object.values(prevModelsJson as Record<string, Record<string, Model>>)) {
+	for (const models of Object.values(prevModelsJson)) {
 		for (const model of Object.values(models)) {
 			if (
 				!fetchedKeys.has(`${model.provider}/${model.id}`) &&
@@ -1035,17 +1070,23 @@ async function generateModels() {
 	applyUltrafastTierModelPolicies(allModels);
 
 	// Group by provider and sort each provider's models
-	const providers: Record<string, Record<string, Model>> = {};
+	const providers: Catalog = Object.create(null);
 	for (const model of allModels) {
 		if (discoveryOnlyProviders.has(model.provider)) continue;
-		if (!providers[model.provider]) {
-			providers[model.provider] = {};
+		// The first source wins, including for literal IDs such as "constructor".
+		providers[model.provider] ??= Object.create(null);
+		providers[model.provider][model.id] ??= model;
+	}
+
+	if (only) {
+		const output = renderSelection(text, providers, only);
+		if (output === text) {
+			console.log("No new models selected.");
+			return;
 		}
-		// Use model ID as key to automatically deduplicate
-		// Only add if not already present (models.dev takes priority over endpoint discovery)
-		if (!providers[model.provider][model.id]) {
-			providers[model.provider][model.id] = model;
-		}
+		await commitSelection(catalogPath, text, output);
+		console.log("Added selected models to src/models.json");
+		return;
 	}
 
 	// Sort providers alphabetically and models within each provider by ID
@@ -1063,7 +1104,7 @@ async function generateModels() {
 	}
 
 	// Generate JSON file
-	await Bun.write(path.join(packageRoot, "src/models.json"), JSON.stringify(MODELS, null, "	"));
+	await Bun.write(catalogPath, JSON.stringify(MODELS, null, "	"));
 	console.log("Generated src/models.json");
 
 	// Print statistics
@@ -1081,5 +1122,8 @@ Model Statistics:`);
 }
 
 if (import.meta.main) {
-	generateModels().catch(console.error);
+	generateModels(process.argv.slice(2)).catch(error => {
+		console.error(error);
+		process.exitCode = 1;
+	});
 }
