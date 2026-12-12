@@ -29,6 +29,8 @@ export interface RecursiveDeleteGuardOptions {
 	sessionRoot?: string;
 	/** Trusted account home, independent of shell HOME overrides. */
 	home?: string;
+	/** Spawn HOME before shell settings and per-call overrides. Never used for expansion. */
+	inheritedHome?: string;
 	/** Environment the command runs with. Defaults to `process.env`. */
 	env?: Record<string, string | undefined>;
 	/** Platform whose path rules apply. Defaults to `process.platform`. */
@@ -695,7 +697,7 @@ function canonical(target: string, ctx: Context): string[] {
 	}
 }
 
-function protectedTargets(cwd: string, home: string, sessionRoot: string | undefined, ctx: Context) {
+function protectedTargets(cwd: string, homes: Set<string>, sessionRoot: string | undefined, ctx: Context) {
 	const targets = new Map<string, string>();
 	const add = (target: string, label: string) => {
 		const key = keyOf(target, ctx);
@@ -703,7 +705,9 @@ function protectedTargets(cwd: string, home: string, sessionRoot: string | undef
 	};
 	const { pathApi } = ctx;
 	for (const form of canonical(cwd, ctx)) add(pathApi.parse(form).root, "the filesystem root");
-	for (const form of canonical(home, ctx)) add(form, "the home directory");
+	for (const home of homes) {
+		for (const form of canonical(home, ctx)) add(form, "the home directory");
+	}
 	if (sessionRoot) for (const form of canonical(sessionRoot, ctx)) add(form, "the session root");
 	for (const [form, label] of [
 		...targets,
@@ -1224,7 +1228,11 @@ export function checkRecursiveDeletion(
 		realpath: platform === process.platform,
 	};
 	const sessionRoot = options.sessionRoot === undefined ? undefined : pathApi.resolve(options.sessionRoot);
-	ctx.targets = protectedTargets(cwd, ctx.accountHome, sessionRoot, ctx);
+	const homes = new Set([ctx.accountHome]);
+	if (options.inheritedHome && pathApi.isAbsolute(options.inheritedHome)) {
+		homes.add(pathApi.resolve(options.inheritedHome));
+	}
+	ctx.targets = protectedTargets(cwd, homes, sessionRoot, ctx);
 	const env = { ...(options.env ?? process.env), PWD: undefined };
 	const state: State = { vars: new Map(), env, cwds: canonical(cwd, ctx), pendingCwds: [], cwdUnknown: false };
 	// The marker stands only for unknown text the guard itself inserts.

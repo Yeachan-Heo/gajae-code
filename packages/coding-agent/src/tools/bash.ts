@@ -1579,8 +1579,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// Issue #8338: refuse recursive deletion of the filesystem root, the home
 		// directory, the session root, or a parent of the working directory.
 		// Variables expand from the environment the command will run with.
+		const inheritedEnv = projectSafeSpawnEnv();
 		const guardEnv: Record<string, string | undefined> = {
-			...projectSafeSpawnEnv(),
+			...inheritedEnv,
 			...stripProjectSpawnHooks({ ...this.session.settings.getShellConfig().env }),
 		};
 		// Match executeBash: inherited lifecycle markers are scrubbed, and the
@@ -1592,6 +1593,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			cwd: commandCwd,
 			sessionRoot: this.session.cwd,
 			home: getTrustedHomeDir(),
+			inheritedHome: inheritedEnv.HOME,
 			env: guardEnv,
 		});
 		if (recursiveDeletion.block) {

@@ -165,18 +165,17 @@ describe("checkRecursiveDeletion", () => {
 });
 
 describe("BashTool recursive deletion guard", () => {
-	it("refuses the #8338 command before it runs and leaves home in place", async () => {
-		const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "rm-guard-tool-")));
+	it("protects inherited HOME before job admission without treating scratch overrides as home", async () => {
 		const previousHome = process.env.HOME;
 		try {
-			const fakeHome = path.join(root, "home");
-			const project = path.join(root, "project");
-			fs.mkdirSync(fakeHome);
-			fs.mkdirSync(project);
-			fs.writeFileSync(path.join(fakeHome, "sentinel"), "keep");
+			const fakeHome = path.join(os.tmpdir(), "rm-guard-home");
+			const scratch = path.join(os.tmpdir(), "rm-guard-scratch");
 			process.env.HOME = fakeHome;
+			// Never invoke the job callback, even if the guard regresses.
+			const manager = { hasCapacity: () => true, register: () => "stub-job" };
 			const session = {
-				cwd: project,
+				cwd: process.cwd(),
+				getAsyncJobManager: () => manager,
 				getSessionFile: () => null,
 				getSessionId: () => "rm-guard",
 				getMasterOwnerSessionId: () => undefined,
@@ -187,17 +186,17 @@ describe("BashTool recursive deletion guard", () => {
 					...stubBashExecutorSettings,
 				},
 			} as unknown as ToolSession;
-			await expect(
-				new BashTool(session).execute("call", {
-					command: `HOME=$(mktemp -d) python3 -c 'pass' ; rm -rf "$HOME"`,
-					cwd: project,
-				}),
-			).rejects.toThrow("recursive deletion refused");
-			expect(fs.existsSync(path.join(fakeHome, "sentinel"))).toBe(true);
+			const tool = new BashTool(session);
+			const command = `HOME=$(mktemp -d) python3 -c 'pass' ; rm -rf "$HOME"`;
+			await expect(tool.startMonitorJob({ command })).rejects.toThrow("recursive deletion refused");
+			const env = { HOME: scratch };
+			await expect(tool.startMonitorJob({ command, env })).resolves.toMatchObject({ jobId: "stub-job" });
+			await expect(tool.startMonitorJob({ command: `rm -rf "${fakeHome}"`, env })).rejects.toThrow(
+				"recursive deletion refused",
+			);
 		} finally {
 			if (previousHome === undefined) delete process.env.HOME;
 			else process.env.HOME = previousHome;
-			fs.rmSync(root, { recursive: true, force: true });
 		}
 	});
 });
