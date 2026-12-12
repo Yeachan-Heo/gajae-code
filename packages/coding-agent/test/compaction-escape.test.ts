@@ -2,7 +2,7 @@
 // provider wait on explicit release/abort gates. Real session continuation timers run.
 // EventController receives maintenance events only; rendering is a fake UI shell.
 // GoalModeController's separate 800ms UI scheduler is intentionally NOT instantiated.
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, test, vi } from "bun:test";
 import { AsyncResource } from "node:async_hooks";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
@@ -63,6 +63,8 @@ async function runScenario(
 		activeSubmission?: boolean;
 		newerDraft?: boolean;
 		hookVeto?: boolean;
+		unwindBatch?: boolean;
+		handbackMode?: "steer" | "followUp";
 	} = {},
 ) {
 	const temp = TempDir.createSync("repro-compact-esc-");
@@ -112,6 +114,11 @@ async function runScenario(
 			calls++;
 			sequence.push(`request:${calls}:working`);
 			if (calls === 1) {
+				if (options.handbackMode || (options.manual && options.unwindBatch)) {
+					publish("working");
+					await abortGate(streamOptions?.signal);
+					return { content: ["interrupted"] };
+				}
 				if (options.hookVeto && options.manual) {
 					publish("working");
 					await abortGate(streamOptions?.signal);
@@ -261,7 +268,11 @@ async function runScenario(
 	const input = new InputController(ctx);
 	input.setupKeyHandlers();
 	const uiHelpers = new UiHelpers(ctx);
-	ctx.flushCompactionQueue = value => uiHelpers.flushCompactionQueue(value);
+	const flushedBatches: InteractiveModeContext["compactionQueuedMessages"][] = [];
+	ctx.flushCompactionQueue = value => {
+		flushedBatches.push(ctx.compactionQueuedMessages);
+		return uiHelpers.flushCompactionQueue(value);
+	};
 	const events = new EventController(ctx);
 	// Terminal UI callbacks originate outside the prompt admission async context.
 	// Preserve that boundary for this in-process event projection too.
@@ -297,6 +308,40 @@ async function runScenario(
 	const submissionText = "inspect this [image 1]";
 	const images = [{ type: "image" as const, data: "aGVsbG8=", mimeType: "image/png" }];
 	try {
+		if (options.handbackMode) {
+			session.settings.set("compaction.enabled", false);
+			const working = activity.promise;
+			const running = session.prompt("live stream");
+			expect(await working).toBe("working");
+			await session.prompt("untracked UI input", { streamingBehavior: options.handbackMode });
+			expect(session.getQueuedMessageEntries()).toHaveLength(1);
+			const abortEntered = Promise.withResolvers<void>();
+			const abortRelease = Promise.withResolvers<void>();
+			const originalAbort = session.abort.bind(session);
+			const abortSpy = vi.spyOn(session, "abort").mockImplementation(async abortOptions => {
+				if (abortOptions?.cause === "compaction") {
+					abortEntered.resolve();
+					await abortRelease.promise;
+				}
+				await originalAbort(abortOptions);
+			});
+			try {
+				const compact = new CommandController(ctx).handleCompactCommand();
+				await abortEntered.promise;
+				press();
+				expect(text).toBe("untracked UI input");
+				abortRelease.resolve();
+				await compact;
+				await running;
+				expect(session.getQueuedMessageEntries()).toEqual([]);
+				expect(agent.hasQueuedMessages()).toBe(false);
+				expect(calls).toBe(1);
+				return { presses, calls, sequence };
+			} finally {
+				abortRelease.resolve();
+				abortSpy.mockRestore();
+			}
+		}
 		const prompt = options.manual
 			? new CommandController(ctx).executeCompaction()
 			: mode
@@ -312,6 +357,17 @@ async function runScenario(
 		let next = activity.promise;
 		if (options.allowCompaction || options.hookVeto) compactRelease.resolve();
 		else press();
+		if (options.unwindBatch) {
+			expect(session.isCompacting).toBe(true);
+			session.settings.set("compaction.enabled", false);
+			ctx.compactionQueuedMessages.push({ text: "submitted during cancellation", mode: "followUp" });
+			const replacement = ctx.compactionQueuedMessages;
+			await prompt;
+			expect(flushedBatches).toContain(replacement);
+			expect(await next).toBe("working");
+			next = activity.promise;
+			press();
+		}
 		let injectedSteer = false;
 		for (;;) {
 			// UiHelpers may defer its real queue flush until compaction unwinds. Session
@@ -345,18 +401,22 @@ async function runScenario(
 		// A stale deferred UI flush must not replay the cancelled batch after idle.
 		await uiHelpers.flushCompactionQueue();
 		expect(presses, `${name}: ${sequence.join(" -> ")}`).toBe(
-			options.hookVeto && !options.goal && !options.queue ? 0 : 1,
+			options.unwindBatch ? 2 : options.hookVeto && !options.goal && !options.queue ? 0 : 1,
 		);
 		expect(calls).toBe(
-			options.hookVeto
-				? !options.manual && (options.goal || options.queue)
-					? 2
-					: 1
-				: options.preflight || options.manual
-					? 0
-					: options.allowCompaction
+			options.unwindBatch
+				? options.manual
+					? 1
+					: 2
+				: options.hookVeto
+					? !options.manual && (options.goal || options.queue)
 						? 2
-						: 1,
+						: 1
+					: options.preflight || options.manual
+						? 0
+						: options.allowCompaction
+							? 2
+							: 1,
 		);
 		expect(text).toBe(options.queue && !options.hookVeto && !mode ? "queued during compaction" : "");
 		if (mode) {
@@ -475,3 +535,15 @@ test("a post-turn hook veto does not suppress goal continuation", async () => {
 test("a manual compaction hook veto delivers queued input", async () => {
 	await runScenario("manual-hook-queue", { manual: true, hookVeto: true, queue: "followUp" });
 }, 20000);
+
+for (const manual of [false, true]) {
+	test(`a replacement UI batch drains after ${manual ? "manual" : "automatic"} cancellation`, async () => {
+		await runScenario("replacement-batch", { manual, queue: "followUp", unwindBatch: true });
+	}, 20000);
+}
+
+for (const handbackMode of ["steer", "followUp"] as const) {
+	test(`manual compaction does not replay an untracked ${handbackMode} handed back during initial abort`, async () => {
+		await runScenario("manual-session-handback", { manual: true, handbackMode });
+	}, 20000);
+}

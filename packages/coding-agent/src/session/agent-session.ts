@@ -3609,6 +3609,8 @@ export class AgentSession {
 	readonly #queuedRunStartFailureHooks = new WeakMap<AgentMessage, (failure: QueuedRunStartFailure) => void>();
 	/** Deferred follow-ups held outside Agent's live queue until the active run ends. */
 	#deferredSdkFollowUps: AgentMessage[] = [];
+	/** Exact inputs returned to the editor must not be replayed from a maintenance snapshot. */
+	readonly #editorHandbackMessages = new WeakSet<AgentMessage>();
 	/** Per-message delivery policy for deferred follow-ups; WeakSet metadata survives array snapshots. */
 	#deferredFollowUpForceOneAtATime = new WeakSet<AgentMessage>();
 	/** Atomic all-mode cohorts that must be released together from the deferred queue. */
@@ -21008,6 +21010,14 @@ export class AgentSession {
 		// them too or their accepted submissions stay non-terminal forever when the
 		// queue is cleared (exact-head review HIGH).
 		const deferredQueued = [...this.#deferredSdkFollowUps];
+		for (const message of [...steeringQueued, ...followUpQueued, ...deferredQueued]) {
+			this.#editorHandbackMessages.add(message);
+		}
+		// The initial compaction abort may already have emptied the agent queues,
+		// while their display entries still identify the inputs being handed back.
+		for (const entry of [...this.#steeringMessages, ...this.#followUpMessages]) {
+			if (entry.message) this.#editorHandbackMessages.add(entry.message);
+		}
 		this.#steeringMessages = [];
 		this.#followUpMessages = [];
 		this.#deferredSdkFollowUps = [];
@@ -26883,6 +26893,7 @@ export class AgentSession {
 					);
 					const restorableSteering: AgentMessage[] = [];
 					for (const message of missingSteering) {
+						if (this.#editorHandbackMessages.has(message)) continue;
 						const trackedState = trackedSteersBeforeCompaction.get(message);
 						if (trackedState && (trackedState.terminalSettled || trackedState.cancelRequested)) continue;
 						restorableSteering.push(message);
@@ -26893,6 +26904,7 @@ export class AgentSession {
 					const missingFollowUp = followUpBeforeCompaction.filter(message => !followUpAfterAbort.has(message));
 					const restorableFollowUp: AgentMessage[] = [];
 					for (const message of missingFollowUp) {
+						if (this.#editorHandbackMessages.has(message)) continue;
 						const trackedState = trackedFollowUpsBeforeCompaction.get(message);
 						if (trackedState) {
 							const state = trackedState;

@@ -1589,7 +1589,6 @@ export class CommandController {
 		this.ctx.ui.requestRender();
 
 		let outcome: CompactionOutcome = "ok";
-		let hookVetoed = false;
 		try {
 			const instructions = typeof customInstructionsOrOptions === "string" ? customInstructionsOrOptions : undefined;
 			const options =
@@ -1605,7 +1604,6 @@ export class CommandController {
 			this.ctx.updateEditorTopBorder();
 		} catch (error) {
 			outcome = error instanceof CompactionCancelledError ? "cancelled" : "failed";
-			hookVetoed = error instanceof CompactionCancelledError && error.source === "hook";
 			if (this.ctx.isStopped?.()) return outcome;
 			if (outcome === "cancelled") {
 				this.ctx.showError("Compaction cancelled");
@@ -1620,7 +1618,7 @@ export class CommandController {
 			}
 			releaseActivityIndicator();
 		}
-		if (outcome !== "cancelled" || hookVetoed) await this.ctx.flushCompactionQueue({ willRetry: false });
+		await this.ctx.flushCompactionQueue({ willRetry: false });
 		return outcome;
 	}
 

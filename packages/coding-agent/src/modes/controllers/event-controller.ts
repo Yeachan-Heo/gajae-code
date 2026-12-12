@@ -1179,8 +1179,9 @@ export class EventController {
 		} else {
 			this.ctx.showWarning("Auto context-full maintenance failed; continuing without maintenance");
 		}
-		if (!event.aborted || event.abortSource === "hook")
-			await this.ctx.flushCompactionQueue({ willRetry: event.willRetry });
+		// Esc replaces the restored batch. Submissions accepted during cancellation
+		// belong to the replacement and still need a drain when maintenance ends.
+		await this.ctx.flushCompactionQueue({ willRetry: event.willRetry });
 		if (this.ctx.isStopped?.()) return;
 		syncInteractiveActivityIndicator(this.ctx);
 		this.ctx.ui.requestRender();
