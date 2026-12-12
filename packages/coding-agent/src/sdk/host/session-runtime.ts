@@ -15,21 +15,18 @@ import { AsyncJobManager } from "../../async";
 import {
 	getProxyRoutableProviders,
 	inspectProxyProviderId,
-	isModelProfileProxyConfigured,
-	preflightModelProfileRoleBindings,
-	resolveProxyMode,
-	rewriteSelectorForProxy,
 	tryResolveProxyProviderId,
 } from "../../config/model-profile-activation";
-import { isModelProfileProviderAvailable, projectModelProfileCatalog } from "../../config/model-profile-contract";
 import {
-	deriveModelProfileMappedProviders,
-	type ModelProfileDefinition,
-	resolveProfileBindings,
-} from "../../config/model-profiles";
-import { isAuthenticated, kNoAuth } from "../../config/model-registry";
-import { resolveModelChainWithAuth } from "../../config/model-resolver";
-import { type ModelSelectorValue, normalizeModelSelectorValue } from "../../config/model-selector-value";
+	collectModelProfileAuthentication,
+	isModelProfileSelectable,
+	type ModelProfileAuthentication,
+	type ModelProfileAvailability,
+	type ModelProfileAvailabilityContext,
+	resolveModelProfileAvailability,
+} from "../../config/model-profile-availability";
+import { isModelProfileProviderAvailable, projectModelProfileCatalog } from "../../config/model-profile-contract";
+import type { ModelProfileDefinition } from "../../config/model-profiles";
 import {
 	resolveSdkPromptDeadlineMs,
 	resolveSdkPromptMaxRuntimeMs,
@@ -2433,185 +2430,20 @@ function createQuerySurface(
 	};
 	const getProfileCredentialSessionId = () => ctx.credentialSessionId ?? id;
 	const profileSettings = (options.settings ?? ctx.settings) as Pick<Settings, "get"> | undefined;
-	const getProfileAvailableModels = (): Model<Api>[] =>
-		ctx.modelRegistry.getAvailable(getProfileCredentialSessionId());
-	const resolveProfileAvailability = async (
+	const profileAvailabilityContext = (): ModelProfileAvailabilityContext => ({
+		registry: ctx.modelRegistry,
+		settings: profileSettings,
+		resolutionSettings: options.settings,
+		credentialSessionId: getProfileCredentialSessionId(),
+	});
+	const resolveProfileAvailability = (
 		profile: ModelProfileDefinition,
 		authenticatedProviders: ReadonlySet<string>,
-	): Promise<{ available: boolean; defaultModel?: Model<Api>; indeterminate?: boolean }> => {
-		// A credential lookup that throws says nothing about whether credentials exist.
-		let credentialLookupFailed = false;
-		if (profile.source !== "user" && inspectProxyProviderId(profileSettings).status === "invalid")
-			return { available: false };
-		const proxyProvider = profile.source === "user" ? undefined : tryResolveProxyProviderId(profileSettings);
-		const proxyAuthenticated = proxyProvider !== undefined && authenticatedProviders.has(proxyProvider);
-		const profileAuthenticated = new Set(authenticatedProviders);
-		if (proxyAuthenticated) {
-			for (const provider of getProxyRoutableProviders(profile)) profileAuthenticated.add(provider);
-		}
-		const rewriteSelectorProvider = (selector: string): string => {
-			const slash = selector.indexOf("/");
-			if (slash < 0) return selector;
-			const provider = selector.slice(0, slash);
-			if (profileAuthenticated.has(provider)) return selector;
-			const group = (profile.alternativeProviderGroups ?? []).find(candidates => candidates.includes(provider));
-			if (!group) return selector;
-			const replacement = group.find(candidate => profileAuthenticated.has(candidate));
-			return replacement ? replacement + selector.slice(slash) : selector;
-		};
-		try {
-			const proxyMode = profile.source === "user" ? "fallback" : resolveProxyMode(profileSettings);
-			if (proxyProvider !== undefined) {
-				const configuredProviders = ctx.modelRegistry.getConfiguredProviderIds?.();
-				const credentialless =
-					proxyProvider === "opencodex" &&
-					!configuredProviders?.includes(proxyProvider) &&
-					(await ctx.modelRegistry.getApiKeyForProvider(proxyProvider, getProfileCredentialSessionId())) ===
-						kNoAuth;
-				if (!isModelProfileProxyConfigured(proxyProvider, configuredProviders, credentialless))
-					return { available: false };
-			}
-			if (profile.source !== "user" && proxyMode === "always") {
-				if (proxyProvider === undefined || !proxyAuthenticated) return { available: false };
-			}
-			const bindings = resolveProfileBindings(profile);
-			const availableModels = getProfileAvailableModels();
-			// Role preflight reads credentials through the registry itself; a lookup that throws there
-			// is as unknown as one that throws in the default chain.
-			const trackCredentialLookups = (registry: typeof ctx.modelRegistry): typeof ctx.modelRegistry =>
-				new Proxy(registry, {
-					get(target, property) {
-						const member = Reflect.get(target, property, target);
-						if (typeof member !== "function") return member;
-						if (property !== "getApiKeyForProvider") return member.bind(target);
-						return async (...args: unknown[]) => {
-							try {
-								return await member.apply(target, args);
-							} catch (error) {
-								credentialLookupFailed = true;
-								throw error;
-							}
-						};
-					},
-				});
-			const resolutionRegistry = {
-				...ctx.modelRegistry,
-				getAvailable: () => availableModels,
-				getApiKey: async (model: Model<Api>, sessionId?: string) => {
-					try {
-						return await ctx.modelRegistry.getApiKeyForProvider(model.provider, sessionId, model.baseUrl);
-					} catch (error) {
-						credentialLookupFailed = true;
-						throw error;
-					}
-				},
-				resolveCanonicalModel: ctx.modelRegistry.resolveCanonicalModel?.bind(ctx.modelRegistry),
-				getCanonicalVariants: ctx.modelRegistry.getCanonicalVariants?.bind(ctx.modelRegistry),
-				getCanonicalId: ctx.modelRegistry.getCanonicalId?.bind(ctx.modelRegistry),
-				resolveModelByLookupAlias: ctx.modelRegistry.resolveModelByLookupAlias?.bind(ctx.modelRegistry),
-				lookupAliasExists: ctx.modelRegistry.lookupAliasExists?.bind(ctx.modelRegistry),
-				clearCanonicalVariant: ctx.modelRegistry.clearCanonicalVariant?.bind(ctx.modelRegistry),
-				isSelectorCircuitOpen: (selector: string, probeOwner?: string) =>
-					ctx.modelRegistry.isSelectorCircuitOpen?.call(ctx.modelRegistry, selector, probeOwner) ?? false,
-			};
-			const rewriteSelectors = (value: ModelSelectorValue): string[] => {
-				const selectors = normalizeModelSelectorValue(value).map(rewriteSelectorProvider);
-				if (proxyProvider === undefined || !proxyAuthenticated || profile.source === "user") return selectors;
-				return selectors.map(selector =>
-					rewriteSelectorForProxy(
-						selector,
-						proxyProvider,
-						proxyMode,
-						availableModels,
-						new Set(authenticatedProviders),
-						getProxyRoutableProviders(profile),
-					),
-				);
-			};
-			const rewriteBindings = (values: Record<string, ModelSelectorValue>): Record<string, ModelSelectorValue> =>
-				Object.fromEntries(Object.entries(values).map(([key, value]) => [key, rewriteSelectors(value)]));
-			let defaultModel: Model<Api> | undefined;
-			if (bindings.defaultSelector !== undefined) {
-				const resolution = await resolveModelChainWithAuth(
-					rewriteSelectors(bindings.defaultSelector),
-					resolutionRegistry,
-					options.settings,
-					getProfileCredentialSessionId(),
-					{
-						managedFallback: true,
-						aliasIntent: "preset-equivalent",
-						canonicalSessionId: null,
-						credentialSessionId: getProfileCredentialSessionId(),
-					},
-				);
-				if (!resolution.model) return { available: false };
-				defaultModel = resolution.model;
-			}
-			// Non-default roles go through the resolution profile activation runs, so a role
-			// that activation accepts is not reported as unavailable here: qualified role
-			// selectors only have to exist in the catalog, bare ones need credentials.
-			const modelRoles = rewriteBindings(bindings.modelRoles);
-			const agentModelOverrides = rewriteBindings(bindings.agentModelOverrides);
-			if (Object.keys(modelRoles).length > 0 || Object.keys(agentModelOverrides).length > 0) {
-				await preflightModelProfileRoleBindings({
-					profile,
-					bindings: { ...bindings, modelRoles, agentModelOverrides },
-					roleCatalogModels: ctx.modelRegistry.getAll(getProfileCredentialSessionId()),
-					settings: options.settings as Settings,
-					modelRegistry: trackCredentialLookups(ctx.modelRegistry),
-					sessionId: "",
-					credentialSessionId: getProfileCredentialSessionId(),
-					profileLabel: profile.displayName ?? profile.name,
-				});
-			}
-			return { available: true, defaultModel };
-		} catch {
-			return credentialLookupFailed ? { available: false, indeterminate: true } : { available: false };
-		}
-	};
-	const collectProfileAuthentication = async (
+	): Promise<ModelProfileAvailability> =>
+		resolveModelProfileAvailability(profileAvailabilityContext(), profile, authenticatedProviders);
+	const collectProfileAuthentication = (
 		profiles: ReadonlyMap<string, ModelProfileDefinition>,
-	): Promise<{ authenticated: Set<string>; unreadable: Set<string> }> => {
-		const providers = new Set<string>();
-		for (const profile of profiles.values()) {
-			for (const provider of profile.requiredProviders) providers.add(provider);
-			for (const group of profile.alternativeProviderGroups ?? []) {
-				for (const provider of group) providers.add(provider);
-			}
-			for (const provider of deriveModelProfileMappedProviders(profile)) providers.add(provider);
-		}
-		const authenticated = new Set<string>();
-		const unreadable = new Set<string>();
-		await Promise.all(
-			[...providers].map(async provider => {
-				try {
-					const apiKey = await ctx.modelRegistry.getApiKeyForProvider(provider, getProfileCredentialSessionId());
-					if (apiKey === kNoAuth || isAuthenticated(apiKey)) authenticated.add(provider);
-				} catch {
-					// A provider whose credential state cannot be read is not currently configurable,
-					// but that is not proof it has no credentials.
-					unreadable.add(provider);
-				}
-			}),
-		);
-		const proxyProviders = new Set<string>();
-		for (const profile of profiles.values()) {
-			if (profile.source === "user") continue;
-			const proxyProvider = tryResolveProxyProviderId(profileSettings);
-			if (proxyProvider !== undefined) proxyProviders.add(proxyProvider);
-		}
-		for (const proxyProvider of proxyProviders) {
-			try {
-				const apiKey = await ctx.modelRegistry.getApiKeyForProvider(proxyProvider, getProfileCredentialSessionId());
-				if (apiKey === kNoAuth || isAuthenticated(apiKey)) authenticated.add(proxyProvider);
-			} catch {
-				// Passive availability must degrade to unavailable when proxy credential
-				// refresh/storage fails; explicit activation retains its diagnostics.
-				unreadable.add(proxyProvider);
-			}
-		}
-		return { authenticated, unreadable };
-	};
+	): Promise<ModelProfileAuthentication> => collectModelProfileAuthentication(profileAvailabilityContext(), profiles);
 	const getDiff = async () => {
 		try {
 			const snapshot = await readSdkWorkingTreeDiff(ctx.cwd, {
@@ -2875,28 +2707,17 @@ function createQuerySurface(
 			(options.steerStatusLookup ?? (value => reconciliation.lookup("steer", value)))(selector),
 		getModelProfiles: async () => {
 			const profiles = ctx.modelRegistry.getModelProfiles();
-			const { authenticated: authenticatedProviders, unreadable } = await collectProfileAuthentication(profiles);
+			const authentication = await collectProfileAuthentication(profiles);
 			return (await Promise.all(
 				projectModelProfileCatalog(profiles, ctx.modelRegistry.getError()).map(async item => {
-					const profile = profiles.get(item.id)!;
-					const profileAuthenticated = new Set(authenticatedProviders);
-					const proxyProvider = profile.source === "user" ? undefined : tryResolveProxyProviderId(profileSettings);
-					if (proxyProvider !== undefined && profileAuthenticated.has(proxyProvider))
-						for (const provider of getProxyRoutableProviders(profile)) profileAuthenticated.add(provider);
-					const resolved = await resolveProfileAvailability(profile, authenticatedProviders);
-					const available = isModelProfileProviderAvailable(profile, profileAuthenticated) && resolved.available;
+					const available = await isModelProfileSelectable(
+						profileAvailabilityContext(),
+						profiles.get(item.id)!,
+						authentication,
+					);
 					// A credential state that could not be read is unknown, not absent: omit the field so
 					// clients that reject only on `available === false` do not report missing credentials.
-					const needsUnreadable =
-						unreadable.size > 0 &&
-						[
-							...profile.requiredProviders,
-							...(profile.alternativeProviderGroups ?? []).flat(),
-							...deriveModelProfileMappedProviders(profile),
-							...(proxyProvider === undefined ? [] : [proxyProvider]),
-						].some(provider => unreadable.has(provider));
-					if (!available && (resolved.indeterminate || needsUnreadable)) return item;
-					return { ...item, available };
+					return available === undefined ? item : { ...item, available };
 				}),
 			)) as unknown[];
 		},
