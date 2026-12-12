@@ -520,36 +520,115 @@ describe("devin session lifecycle", () => {
 		expect(fs.existsSync(receipt)).toBe(false);
 	});
 
-	for (const cancellation of ["abort", "timeout"]) {
-		test(`replaces a cached child parked in session/new after ${cancellation}`, async () => {
-			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-devin-parked-"));
-			tempDirs.push(dir);
-			const receipt = path.join(dir, "session.pid");
-			const state = new Map<string, ProviderSessionState>();
-			const options = {
-				...fixtureTurn("park-first-session", {}, receipt),
-				providerSessionState: state,
-				streamFirstEventTimeoutMs: 1500,
-			};
-			try {
-				const controller = new AbortController();
-				const first = streamDevinAcp(devinModel(), userContext("one"), {
-					...options,
-					signal: controller.signal,
-				});
-				const pid = Number(await waitForFile(receipt));
-				if (cancellation === "abort") controller.abort();
-				const message = await first.result();
-				expect(message.stopReason).toBe(cancellation === "abort" ? "aborted" : "error");
-				if (cancellation === "timeout") expect(message.errorMessage).toContain("first-agent-update timed out");
-				const next = await streamDevinAcp(devinModel(), userContext("two"), options).result();
-				expect(next.stopReason).toBe("stop");
-				await expectProcessExit(pid);
-			} finally {
-				closeAll(state);
-			}
-		});
+	async function handshakeFixture(late = false) {
+		const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "gjc-devin-handshake-"));
+		tempDirs.push(dir);
+		const receipt = path.join(dir, "handshake");
+		const options = {
+			...fixtureTurn(late ? "late-session" : "park-first-session", {}, receipt),
+			providerSessionState: new Map<string, ProviderSessionState>(),
+		};
+		return { receipt, options };
 	}
+
+	async function expectSessionPrompts(receipt: string, pid: number, texts: string[]): Promise<void> {
+		expect(Bun.JSONL.parse(await Bun.file(`${receipt}.prompts`).text())).toEqual(
+			texts.map(text => ({ pid, sessionId: `${pid}-1`, prompt: [{ type: "text", text }] })),
+		);
+	}
+
+	// Windows terminates the process without delivering a catchable SIGTERM.
+	test.each([
+		"abort",
+		"timeout",
+		"abort just before a reply",
+		...(process.platform === "win32" ? [] : ["late reply"]),
+	])("replaces an unfinished session/new after %s and reuses the replacement", async scenario => {
+		const late = scenario === "late reply";
+		const { receipt, options: fixture } = await handshakeFixture(late);
+		const options = { ...fixture, streamFirstEventTimeoutMs: 1_500 };
+		try {
+			const controller = new AbortController();
+			const first = drain(
+				streamDevinAcp(devinModel(), userContext("one"), { ...options, signal: controller.signal }),
+			);
+			const pid = Number(await waitForFile(receipt));
+			if (scenario !== "timeout") controller.abort();
+			if (scenario === "abort just before a reply") await Bun.write(`${receipt}.release`, "");
+			const { events, message } = await first;
+			expect(events.map(event => event.type)).toEqual(["start", "error"]);
+			expect(message.stopReason).toBe(scenario === "timeout" ? "error" : "aborted");
+			if (scenario === "timeout")
+				expect(message.errorMessage).toContain("first-agent-update timed out after 1500ms");
+			expect(await Bun.file(`${receipt}.prompts`).exists()).toBe(false);
+
+			const second = drain(streamDevinAcp(devinModel(), userContext("two"), options));
+			if (late) {
+				await Bun.write(`${receipt}.release`, "");
+				await waitForFile(`${receipt}.replied`);
+			}
+			expect((await second).message.stopReason).toBe("stop");
+			await expectProcessExit(pid);
+			const third = await drain(streamDevinAcp(devinModel(), userContext("three"), options));
+			expect(third.message.stopReason).toBe("stop");
+
+			const starts = Bun.JSONL.parse(await Bun.file(`${receipt}.starts`).text()) as number[];
+			expect(starts).toEqual([pid, expect.any(Number)]);
+			expect(starts[1]).not.toBe(pid);
+			await expectSessionPrompts(receipt, starts[1], ["two", "three"]);
+		} finally {
+			closeAll(options.providerSessionState);
+			if (late) await Bun.write(`${receipt}.release`, "");
+		}
+	}, 15_000);
+
+	test("retrying session/new leaves a conversation with a shared ID prefix running", async () => {
+		const { receipt, options } = await handshakeFixture();
+		const childReceipt = `${receipt}-child`;
+		const controller = new AbortController();
+		try {
+			const first = drain(
+				streamDevinAcp(devinModel(), userContext("one"), { ...options, signal: controller.signal }),
+			);
+			await waitForFile(receipt);
+			controller.abort();
+			expect((await first).message.stopReason).toBe("aborted");
+
+			const child = drain(
+				streamDevinAcp(devinModel(), userContext("child"), {
+					...fixtureTurn("park-first-session", {}, childReceipt),
+					providerSessionId: `${options.providerSessionId}:child`,
+					providerSessionState: options.providerSessionState,
+				}),
+			);
+			await waitForFile(childReceipt);
+			const retry = drain(streamDevinAcp(devinModel(), userContext("two"), options));
+			await Bun.write(`${childReceipt}.release`, "");
+			await Bun.write(`${receipt}.release`, "");
+			expect((await child).message.stopReason).toBe("stop");
+			expect((await retry).message.stopReason).toBe("stop");
+		} finally {
+			closeAll(options.providerSessionState);
+		}
+	});
+
+	test("keeps an active session/new while rejecting a concurrent turn", async () => {
+		const { receipt, options } = await handshakeFixture();
+		try {
+			const first = drain(streamDevinAcp(devinModel(), userContext("one"), options));
+			const pid = Number(await waitForFile(receipt));
+			const concurrent = await drain(streamDevinAcp(devinModel(), userContext("concurrent"), options));
+			expect(concurrent.message.errorMessage).toContain("already running");
+			await Bun.write(`${receipt}.release`, "");
+			expect((await first).message.stopReason).toBe("stop");
+			const next = await drain(streamDevinAcp(devinModel(), userContext("next"), options));
+			expect(next.message.stopReason).toBe("stop");
+			expect(Bun.JSONL.parse(await Bun.file(`${receipt}.starts`).text())).toEqual([pid]);
+			await expectSessionPrompts(receipt, pid, ["one", "next"]);
+		} finally {
+			closeAll(options.providerSessionState);
+		}
+	});
 
 	test("applies each turn's permission policy on a cached conversation", async () => {
 		const state = new Map<string, ProviderSessionState>();
