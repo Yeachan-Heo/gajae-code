@@ -303,6 +303,8 @@ export interface SessionRouterOptions {
 	attachFilter?: (sessionId: string) => boolean;
 	/** Marks default SDK clients as notification-only observers; demanding by default. */
 	observer?: boolean;
+	/** Require explicit notification eligibility; legacy hosts did not advertise opt-out. */
+	excludeNotificationsOptOut?: boolean;
 	/**
 	 * Negotiates `turn_stream` on default SDK clients, so they receive turns owned by
 	 * other invocations while still counting as demand. `observer` implies it.
@@ -646,6 +648,7 @@ export class SessionRouter {
 	readonly #sessionIds: ReadonlySet<string> | undefined;
 	readonly #attachFilter: ((sessionId: string) => boolean) | undefined;
 	readonly #observer: boolean;
+	readonly #excludeNotificationsOptOut: boolean;
 	readonly #turnStream: boolean;
 	readonly #compactTurnStream: boolean;
 	readonly #positionedNotificationEffects: boolean;
@@ -696,6 +699,7 @@ export class SessionRouter {
 		this.#sessionIds = options.sessionIds === undefined ? undefined : new Set(options.sessionIds);
 		this.#attachFilter = options.attachFilter;
 		this.#observer = options.observer === true;
+		this.#excludeNotificationsOptOut = options.excludeNotificationsOptOut === true;
 		this.#turnStream = options.turnStream === true;
 		this.#compactTurnStream = options.compactTurnStream === true;
 		this.#positionedNotificationEffects = options.positionedNotificationEffects === true;
@@ -1456,6 +1460,7 @@ export class SessionRouter {
 				session.live &&
 				isSessionAuthorityEligible(session) &&
 				!session.terminalUncertain &&
+				(!this.#excludeNotificationsOptOut || session.notificationsOptOut === false) &&
 				(this.#sessionIds === undefined || this.#sessionIds.has(session.sessionId)) &&
 				(this.#attachFilter === undefined || this.#attachFilter(session.sessionId)),
 		);
@@ -1473,6 +1478,7 @@ export class SessionRouter {
 				indexedSession?.live === true &&
 				isSessionAuthorityEligible(indexedSession) &&
 				!indexedSession.terminalUncertain &&
+				(!this.#excludeNotificationsOptOut || indexedSession.notificationsOptOut === false) &&
 				indexedSession.endpointGeneration === adopted.generation &&
 				indexedSession.pid === adopted.pid &&
 				indexedSession.endpointMtimeMs === adopted.endpointMtimeMs;

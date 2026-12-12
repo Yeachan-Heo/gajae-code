@@ -318,6 +318,7 @@ export class ChatDaemonRuntime {
 		this.#router = new SessionRouter({
 			agentDir: input.agentDir,
 			observer: true,
+			excludeNotificationsOptOut: true,
 			// A lean final answer carries no messageRef, so the raw native copy of a
 			// positioned frame has no identity to collapse onto and would post twice.
 			positionedNotificationEffects: true,

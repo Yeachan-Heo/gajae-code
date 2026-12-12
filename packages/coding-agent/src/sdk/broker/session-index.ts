@@ -144,6 +144,8 @@ export interface SessionIndexEvent {
 	sessionId: string;
 	/** Temporary launch/registration intent, retained only for this host identity. */
 	ephemeral?: boolean;
+	/** Session opted out of managed notification delivery; notification daemons skip attachment. */
+	notificationsOptOut?: boolean;
 	locator: SessionLocatorV2;
 	endpointGeneration: number;
 	pid: number;
@@ -191,6 +193,8 @@ export interface IndexedSession {
 	sessionId: string;
 	/** Temporary hosts are internal inventory only, never public list/resume targets. */
 	ephemeral?: boolean;
+	/** Session opted out of managed notification delivery; notification daemons skip attachment. */
+	notificationsOptOut?: boolean;
 	locator: SessionLocatorV2;
 	endpointGeneration: number;
 	pid: number;
@@ -666,6 +670,7 @@ function projectIdentity(
 		activity: heartbeat?.activity,
 		lastHeartbeatAt: heartbeat?.ts,
 		...(state.registration?.ephemeral || (!state.registration && state.ephemeralLaunch) ? { ephemeral: true } : {}),
+		notificationsOptOut: state.registration?.notificationsOptOut,
 		ambiguous,
 		terminal,
 		live:
@@ -3016,6 +3021,7 @@ export class SessionIndex {
 					hostIncarnation: event.hostIncarnation,
 					masterRole: event.masterRole,
 					...(event.ephemeral ? { ephemeral: true } : {}),
+					notificationsOptOut: event.notificationsOptOut,
 					identityProvenance: event.hostIncarnation === undefined ? "legacy" : "composite",
 					ambiguous: false,
 					live: alive(event.pid),

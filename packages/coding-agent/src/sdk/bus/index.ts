@@ -193,6 +193,7 @@ import type { TurnResultContent } from "../turn-result";
 import { registerTelegramFileSink } from "./attachment-registry";
 import { ensureDiscordDaemon, ensureSlackDaemon } from "./chat-daemon-control";
 import {
+	completionNotifyDisabledByEnv,
 	getCurrentTelegramActivationMarker,
 	getNotificationConfig,
 	isProviderEffectivelyEnabled,
@@ -4607,6 +4608,8 @@ export function createNotificationsExtension(
 		spawnedByGjc?: boolean;
 		/** Ephemeral session: no transcript, excluded from list, cannot be resumed. */
 		ephemeral?: boolean;
+		/** Session opted out of managed notification delivery; notification daemons skip attachment. */
+		notificationsOptOut?: boolean;
 		controller?: NotificationSessionController;
 		/** Whether this host mode can own the root SDK endpoint. Default: true. */
 		sdkHostModeSupported?: boolean;
@@ -5163,7 +5166,13 @@ export function createNotificationsExtension(
 	async function startSession(ctx: ExtensionContext): Promise<SessionStartResult> {
 		const id = sessionId(ctx);
 		const { settings, cfg, settingsAvailable } = resolveSettings(options.settings);
-		const notificationsEnabledForSession = controller.query(ctx).genericSessionEnabled;
+		const controllerStatus = controller.query(ctx);
+		const notificationsEnabledForSession = controllerStatus.genericSessionEnabled;
+		const notificationsOptOut =
+			options.notificationsOptOut === true ||
+			!controllerStatus.eligible ||
+			process.env.GJC_NOTIFICATIONS === "0" ||
+			completionNotifyDisabledByEnv(process.env);
 		const sdkEnabledForSession =
 			(options.sdkHostModeSupported ?? true) && shouldHostSdk(settings, isNotificationEligibleContext(ctx));
 		const lifecycleRequired = lifecycleStartupCapability !== undefined;
@@ -9853,12 +9862,14 @@ export function createNotificationsExtension(
 			// ONLY notification delivery, never an ACP/MCP session open. Native
 			// frames are ephemeral, so publish identity first; late SDK consumers
 			// recover it from event_replay.
-			const identityHeader = {
-				type: "identity_header",
-				sessionId: id,
-				...buildIdentity(ctx.cwd, ctx.sessionManager.getSessionName(), telegramTopicsEnabled()),
-			};
-			emitSessionEvent(initializedRuntime, identityHeader);
+			const identityHeader = notificationsOptOut
+				? undefined
+				: {
+						type: "identity_header" as const,
+						sessionId: id,
+						...buildIdentity(ctx.cwd, ctx.sessionManager.getSessionName(), telegramTopicsEnabled()),
+					};
+			if (identityHeader) emitSessionEvent(initializedRuntime, identityHeader);
 			const endpoint = await sdkRuntime.startTransport();
 			initializedRuntime.notificationOwnerState = "ready";
 			if (notificationsEnabledForSession && settingsAvailable && settings) {
@@ -9914,35 +9925,37 @@ export function createNotificationsExtension(
 				return { status: "failed" };
 			}
 
-			server.pushFrame(JSON.stringify(identityHeader));
-			let publishedSessionName = identityHeader.title;
-			const sessionNameObserver = setInterval(() => {
-				if (runtime?.stopping || runtimes.get(id) !== runtime) return;
-				if (ctx.sessionManager.getSessionId() !== id) return;
-				const sessionName = ctx.sessionManager.getSessionName();
-				if (!sessionName || sessionName === publishedSessionName) return;
-				publishedSessionName = sessionName;
-				const identity = {
-					type: "identity_header",
-					sessionId: id,
-					...buildIdentity(ctx.cwd, sessionName, telegramTopicsEnabled()),
-				};
-				const positionedRecipients = emitSessionEvent(initializedRuntime, identity);
-				server.pushFrame(JSON.stringify(identity), positionedRecipients);
-			}, 250);
-			sessionNameObserver.unref?.();
-			runtime.stopSessionNameObserver = () => clearInterval(sessionNameObserver);
-			const sessionNameAfterStartup =
-				ctx.sessionManager.getSessionId() === id ? ctx.sessionManager.getSessionName() : undefined;
-			if (sessionNameAfterStartup && sessionNameAfterStartup !== publishedSessionName) {
-				publishedSessionName = sessionNameAfterStartup;
-				const identity = {
-					type: "identity_header",
-					sessionId: id,
-					...buildIdentity(ctx.cwd, sessionNameAfterStartup, telegramTopicsEnabled()),
-				};
-				const positionedRecipients = emitSessionEvent(initializedRuntime, identity);
-				server.pushFrame(JSON.stringify(identity), positionedRecipients);
+			if (identityHeader) {
+				server.pushFrame(JSON.stringify(identityHeader));
+				let publishedSessionName = identityHeader.title;
+				const sessionNameObserver = setInterval(() => {
+					if (runtime?.stopping || runtimes.get(id) !== runtime) return;
+					if (ctx.sessionManager.getSessionId() !== id) return;
+					const sessionName = ctx.sessionManager.getSessionName();
+					if (!sessionName || sessionName === publishedSessionName) return;
+					publishedSessionName = sessionName;
+					const identity = {
+						type: "identity_header",
+						sessionId: id,
+						...buildIdentity(ctx.cwd, sessionName, telegramTopicsEnabled()),
+					};
+					const positionedRecipients = emitSessionEvent(initializedRuntime, identity);
+					server.pushFrame(JSON.stringify(identity), positionedRecipients);
+				}, 250);
+				sessionNameObserver.unref?.();
+				runtime.stopSessionNameObserver = () => clearInterval(sessionNameObserver);
+				const sessionNameAfterStartup =
+					ctx.sessionManager.getSessionId() === id ? ctx.sessionManager.getSessionName() : undefined;
+				if (sessionNameAfterStartup && sessionNameAfterStartup !== publishedSessionName) {
+					publishedSessionName = sessionNameAfterStartup;
+					const identity = {
+						type: "identity_header",
+						sessionId: id,
+						...buildIdentity(ctx.cwd, sessionNameAfterStartup, telegramTopicsEnabled()),
+					};
+					const positionedRecipients = emitSessionEvent(initializedRuntime, identity);
+					server.pushFrame(JSON.stringify(identity), positionedRecipients);
+				}
 			}
 			const agentDir = brokerAgentDir;
 			if (lifecycleRequired && !agentDir) throw new Error("Lifecycle SDK host requires an agent directory.");
@@ -10001,6 +10014,7 @@ export function createNotificationsExtension(
 								endpointFileId,
 								...(masterRole ? { masterRole } : {}),
 								...(options.ephemeral ? { ephemeral: true } : {}),
+								...(notificationsOptOut ? { notificationsOptOut: true } : {}),
 								...(lifecycleRequestId ? { lifecycleRequestId } : {}),
 							});
 						},

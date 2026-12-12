@@ -5289,6 +5289,7 @@ export class TelegramNotificationDaemon {
 		this.#attachmentRouter = new SessionRouter({
 			agentDir: opts.settings.getAgentDir(),
 			observer: true,
+			excludeNotificationsOptOut: true,
 			deps: {
 				...opts.routerDeps,
 				onNotificationSubscription: subscription => this.#onAttachment(subscription),
