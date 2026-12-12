@@ -17702,7 +17702,8 @@ export class AgentSession {
 			this.sessionManager.getCwd(),
 			this.sessionManager.getSessionId(),
 		);
-		if (!pendingGoal) return false;
+		// The run may have been stopped while the bridge request was being consumed.
+		if (!pendingGoal || (await this.isGoalRunCancelled())) return false;
 		const currentState = this.getGoalModeState();
 		if (currentState?.goal && currentState.goal.status !== "complete" && currentState.goal.status !== "dropped") {
 			return false;

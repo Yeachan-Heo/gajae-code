@@ -6,7 +6,21 @@ export interface UltragoalHumanCancellation {
 	source: "human";
 }
 
-export function parseHumanCancellation(value: unknown): UltragoalHumanCancellation {
+export function humanCancellationPath(cwd: string, sessionId: string): string {
+	return path.join(sessionUltragoalDir(cwd, sessionId), "human-cancellation.json");
+}
+
+export async function readHumanCancellation(
+	cwd: string,
+	sessionId: string,
+): Promise<UltragoalHumanCancellation | undefined> {
+	let value: unknown;
+	try {
+		value = await Bun.file(humanCancellationPath(cwd, sessionId)).json();
+	} catch (error) {
+		if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") return undefined;
+		throw error;
+	}
 	if (
 		typeof value !== "object" ||
 		value === null ||
@@ -22,16 +36,5 @@ export function parseHumanCancellation(value: unknown): UltragoalHumanCancellati
 
 /** Native-free canonical tombstone check shared by state, bridge and host admission. */
 export async function isUltragoalRunCancelled(cwd: string, sessionId: string): Promise<boolean> {
-	let plan: unknown;
-	try {
-		plan = await Bun.file(path.join(sessionUltragoalDir(cwd, sessionId), "goals.json")).json();
-	} catch (error) {
-		if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") return false;
-		throw error;
-	}
-	if (typeof plan !== "object" || plan === null)
-		throw new Error("Invalid Ultragoal plan; refusing to reactivate the run.");
-	if (!("humanCancelled" in plan)) return false;
-	parseHumanCancellation(plan.humanCancelled);
-	return true;
+	return (await readHumanCancellation(cwd, sessionId)) !== undefined;
 }

@@ -7,8 +7,9 @@ import { buildUltragoalHudSummary as buildWorkflowUltragoalHudSummary } from "..
 import { renderCliWriteReceipt } from "./cli-write-receipt";
 import { DEFAULT_ULTRAGOAL_OBJECTIVE } from "./goal-mode-request";
 import {
+	humanCancellationPath,
 	isUltragoalRunCancelled,
-	parseHumanCancellation,
+	readHumanCancellation,
 	type UltragoalHumanCancellation,
 } from "./ultragoal-cancellation";
 
@@ -70,6 +71,7 @@ import {
 	withWorkflowStateLock,
 	writeArtifact,
 	writeGuardedJsonAtomic,
+	writeJsonAtomic,
 } from "./state-writer";
 import {
 	categorizeComputerChangePath,
@@ -180,7 +182,7 @@ export interface UltragoalGoal {
 
 export interface UltragoalPlan {
 	version: 1;
-	/** Terminal human intent; story statuses and receipts remain untouched. */
+	/** Read-only projection of the run's independent terminal marker. */
 	humanCancelled?: UltragoalHumanCancellation;
 	brief: string;
 	gjcGoalMode: UltragoalGjcGoalMode;
@@ -1225,7 +1227,6 @@ function normalizePlan(raw: unknown): UltragoalPlan {
 		version: 1,
 		brief,
 		gjcGoalMode,
-		...(record.humanCancelled !== undefined ? { humanCancelled: parseHumanCancellation(record.humanCancelled) } : {}),
 		gjcObjective,
 		gjcObjectiveAliases: aliases,
 		goals,
@@ -1242,17 +1243,21 @@ export async function readUltragoalPlan(cwd: string, sessionId?: string | null):
 	const resolvedSessionId =
 		sessionId?.trim() ||
 		(await resolveGjcSessionForRead(cwd, { envSessionId: process.env.GJC_SESSION_ID })).gjcSessionId;
+	let plan: UltragoalPlan | undefined;
 	try {
-		return normalizePlan(await Bun.file(getUltragoalPaths(cwd, resolvedSessionId).goalsPath).json());
+		plan = normalizePlan(await Bun.file(getUltragoalPaths(cwd, resolvedSessionId).goalsPath).json());
 	} catch (error) {
-		if (isEnoent(error)) return null;
-		throw error;
+		if (!isEnoent(error)) throw error;
 	}
+	const marker = await readHumanCancellation(cwd, resolvedSessionId);
+	if (!marker) return plan ?? null;
+	// Cancellation can precede the first publication. Never manufacture story evidence.
+	return { ...(plan ?? normalizePlan({ createdAt: marker.at })), humanCancelled: marker };
 }
 
 /** Repair the audit row from the immutable marker, never the other way around. */
 export async function recoverHumanCancellationLedger(cwd: string, sessionId: string): Promise<void> {
-	const marker = (await readUltragoalPlan(cwd, sessionId))?.humanCancelled;
+	const marker = await readHumanCancellation(cwd, sessionId);
 	if (!marker) return;
 	await withWorkflowStateLock(
 		getUltragoalPaths(cwd, sessionId).ledgerPath,
@@ -1272,24 +1277,14 @@ export async function recoverHumanCancellationLedger(cwd: string, sessionId: str
 /** Called only by the human-stop service, never a CLI mutation verb. */
 export async function cancelUltragoalRun(cwd: string, sessionId: string, onFirstWrite?: () => void): Promise<void> {
 	await withUltragoalPlanOwnership(cwd, sessionId, async () => {
-		const now = new Date().toISOString();
-		// Also fence a create already in flight before the first plan was published.
-		// This is an empty cancelled run, not fabricated goals or completion evidence.
-		const plan: UltragoalPlan = (await readUltragoalPlan(cwd, sessionId)) ?? {
-			version: 1,
-			brief: "",
-			gjcGoalMode: "aggregate",
-			gjcObjective: DEFAULT_ULTRAGOAL_OBJECTIVE,
-			goals: [],
-			createdAt: now,
-			updatedAt: now,
-		};
-		if (!plan.humanCancelled) {
-			// Identify the original caller under the lock, even if post-write audit fails.
+		// A delayed create can replace goals.json even after this lock is released.
+		if (!(await isUltragoalRunCancelled(cwd, sessionId))) {
 			onFirstWrite?.();
-			plan.humanCancelled = { at: new Date().toISOString(), source: "human" };
-			plan.updatedAt = plan.humanCancelled.at;
-			await writePlan(cwd, plan, sessionId, { lockHeld: true });
+			const marker: UltragoalHumanCancellation = { at: new Date().toISOString(), source: "human" };
+			await writeJsonAtomic(humanCancellationPath(cwd, sessionId), marker, {
+				cwd,
+				audit: { category: "state", verb: "write", owner: "gjc-runtime", sessionId },
+			});
 		}
 		await recoverHumanCancellationLedger(cwd, sessionId);
 	});

@@ -335,7 +335,7 @@ export class GoalModeController {
 		const pendingGoal = goalEnabled
 			? await consumePendingGoalModeRequest(this.ctx.sessionManager.getCwd(), this.ctx.sessionManager.getSessionId())
 			: null;
-		if (!pendingGoal) return false;
+		if (!pendingGoal || (await this.ctx.session.isGoalRunCancelled())) return false;
 		await this.enter({ objective: pendingGoal.objective, provenance: pendingGoal.provenance, silent: true });
 		this.scheduleContinuation();
 		return true;

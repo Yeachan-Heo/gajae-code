@@ -7,7 +7,7 @@ import { TempDir } from "@gajae-code/utils";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import { consumePendingGoalModeRequest, writePendingGoalModeRequest } from "../src/gjc-runtime/goal-mode-request";
-import { modeStatePath } from "../src/gjc-runtime/session-layout";
+import { modeStatePath, sessionStateDir } from "../src/gjc-runtime/session-layout";
 import { runNativeStateCommand } from "../src/gjc-runtime/state-runtime";
 import { formatUltragoalNudgeMessage, isUltragoalPauseBlocked } from "../src/gjc-runtime/ultragoal-guard";
 import {
@@ -384,6 +384,42 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect(await projectUltragoalRun({ cwd: h.root.path(), sessionId: h.manager.getSessionId() })).toBeUndefined();
 	});
 
+	test("a late plan and request publication cannot undo a stop on restart or block a new run", async () => {
+		const h = await harness();
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		const { paths } = await getUltragoalStatus(cwd, sessionId);
+		const stalePlan = await Bun.file(paths.goalsPath).json();
+		delete stalePlan.state_revision;
+		stalePlan.brief = "Late create";
+		const request = await writePendingGoalModeRequest({ cwd, sessionId, objective: stalePlan.gjcObjective });
+		await h.drop();
+		expect(h.errors).toEqual([]);
+		// Replay the exact publication order without invoking the current writer's admission checks.
+		await Bun.write(paths.goalsPath, JSON.stringify(stalePlan));
+		await Bun.write(path.join(sessionStateDir(cwd, sessionId), "goal-mode-request.json"), JSON.stringify(request));
+		const restarted = new AgentSession({
+			agent: new Agent({ initialState: { tools: [], messages: [] } }),
+			sessionManager: h.manager,
+			settings: h.settings,
+			modelRegistry: h.registry,
+		});
+		try {
+			expect(await consumePendingGoalModeRequest(cwd, sessionId)).toBeNull();
+			await expect(restarted.goalRuntime.createGoal({ objective: request.objective })).rejects.toThrow("cancelled");
+			expect(restarted.getGoalModeState()).toBeUndefined();
+			expect(await projectUltragoalRun({ cwd, sessionId })).toBeUndefined();
+			expect((await getUltragoalStatus(cwd, sessionId)).status).toBe("cancelled");
+		} finally {
+			await restarted.dispose();
+		}
+		const next = crypto.randomUUID();
+		const plan = await createUltragoalPlan({ cwd, sessionId: next, brief: stalePlan.brief });
+		await writePendingGoalModeRequest({ cwd, sessionId: next, objective: plan.gjcObjective });
+		expect(await consumePendingGoalModeRequest(cwd, next)).toMatchObject({ sessionId: next });
+		expect((await getUltragoalStatus(cwd, sessionId)).status).toBe("cancelled");
+	});
+
 	test("reloading stale inline state repairs a missing cancellation row without reactivating the run", async () => {
 		const h = await harness();
 		const saved = h.session.getGoalModeState()!;
@@ -394,7 +430,7 @@ describe("human-authoritative Ultragoal stop", () => {
 		await h.drop();
 		const marker = (await readUltragoalPlan(cwd, sessionId))?.humanCancelled;
 		expect(marker).toBeDefined();
-		// Simulate interruption between committing goals.json and appending the event.
+		// Simulate interruption between committing the cancellation marker and appending the event.
 		await Bun.write(paths.ledgerPath, before);
 		// A fresh AgentSession instance sees even a stale active transcript through the canonical tombstone.
 		const reloaded = new AgentSession({
