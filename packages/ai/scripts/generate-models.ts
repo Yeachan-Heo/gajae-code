@@ -38,12 +38,12 @@ import { getGitLabDuoModels } from "../src/providers/gitlab-duo";
 import { kiroApiStaticModels } from "../src/providers/kiro-api-key";
 import { JWT_CLAIM_PATH } from "../src/providers/openai-codex/constants";
 import type { Model, OpenAICompat } from "../src/types";
-import { toNumber } from "../src/utils";
 import { fetchCodexModels } from "../src/utils/discovery/codex";
 import type { OAuthProvider } from "../src/utils/oauth/types";
 import {
 	type Catalog,
-	type EndpointRates,
+	commitSelection,
+	type EndpointRow,
 	parseModelSelection,
 	renderSelection,
 	selectionDescriptors,
@@ -643,7 +643,7 @@ async function resolveProviderApiKey(providerId: string, catalog: CatalogDiscove
 
 async function fetchProviderModelsFromCatalog(
 	descriptor: CatalogProviderDescriptor,
-	rates?: EndpointRates,
+	rows?: EndpointRow[],
 ): Promise<Model[]> {
 	const apiKey = await resolveProviderApiKey(descriptor.providerId, descriptor.catalogDiscovery);
 
@@ -657,16 +657,12 @@ async function fetchProviderModelsFromCatalog(
 		const manager = createModelManager(
 			descriptor.createModelManagerOptions({
 				apiKey,
-				onModelPricing:
-					rates &&
-					((id, input, output) => {
-						rates.set(`${descriptor.providerId}/${id}`, { input: toNumber(input), output: toNumber(output) });
-					}),
+				onCatalogRow: rows && ((id, row) => rows.push({ key: `${descriptor.providerId}/${id}`, ...row })),
 			}),
 		);
 		const result = await manager.refresh("online");
 		// An online refresh can still include cached and static rows.
-		const fresh = rates ? new Set(result.fetched ? result.dynamicModelIds : []) : undefined;
+		const fresh = rows ? new Set(result.fetched ? result.dynamicModelIds : []) : undefined;
 		const models = result.models.filter(
 			model => model.provider === descriptor.providerId && (!fresh || fresh.has(model.id)),
 		);
@@ -983,7 +979,7 @@ export async function generateModels(args: string[], catalogPath = path.join(pac
 	const prevModelsJson: Catalog = JSON.parse(text);
 	// Fetch models from dynamic sources
 	const raw = only ? new Map<Model, ModelsDevModel>() : undefined;
-	const rates: EndpointRates = new Map();
+	const endpointRows: EndpointRow[] = [];
 	const modelsDevModels = await loadModelsDevData(raw);
 	// In selected mode, never look up credentials for unrelated providers or for keys already supplied by models.dev.
 	const pending = new Set(only);
@@ -996,7 +992,7 @@ export async function generateModels(args: string[], catalogPath = path.join(pac
 		await Promise.all(
 			PROVIDER_DESCRIPTORS.filter(isCatalogDescriptor)
 				.filter(descriptor => needsDiscovery(descriptor.providerId))
-				.map(descriptor => fetchProviderModelsFromCatalog(descriptor, only && rates)),
+				.map(descriptor => fetchProviderModelsFromCatalog(descriptor, only && endpointRows)),
 		)
 	).flat();
 	// Static providers cannot supply a fresh key. Their existing rows still come from the seed.
@@ -1017,7 +1013,7 @@ export async function generateModels(args: string[], catalogPath = path.join(pac
 		allModels.push(...codexModels);
 	}
 	if (only && raw) {
-		validateSelection(only, raw, modelsDevModels, catalogProviderModels, rates);
+		validateSelection(only, raw, modelsDevModels, catalogProviderModels, endpointRows);
 	}
 
 	// Merge previous models.json entries as fallback for any provider/model
@@ -1074,17 +1070,12 @@ export async function generateModels(args: string[], catalogPath = path.join(pac
 	applyUltrafastTierModelPolicies(allModels);
 
 	// Group by provider and sort each provider's models
-	const providers: Record<string, Record<string, Model>> = {};
+	const providers: Catalog = Object.create(null);
 	for (const model of allModels) {
 		if (discoveryOnlyProviders.has(model.provider)) continue;
-		if (!providers[model.provider]) {
-			providers[model.provider] = {};
-		}
-		// Use model ID as key to automatically deduplicate
-		// Only add if not already present (models.dev takes priority over endpoint discovery)
-		if (!providers[model.provider][model.id]) {
-			providers[model.provider][model.id] = model;
-		}
+		// The first source wins, including for literal IDs such as "constructor".
+		providers[model.provider] ??= Object.create(null);
+		providers[model.provider][model.id] ??= model;
 	}
 
 	if (only) {
@@ -1093,10 +1084,7 @@ export async function generateModels(args: string[], catalogPath = path.join(pac
 			console.log("No new models selected.");
 			return;
 		}
-		if ((await Bun.file(catalogPath).text()) !== text) {
-			throw new Error("Catalog changed during discovery. Rerun with the updated seed.");
-		}
-		await Bun.write(catalogPath, output);
+		await commitSelection(catalogPath, text, output);
 		console.log("Added selected models to src/models.json");
 		return;
 	}
