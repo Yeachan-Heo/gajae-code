@@ -475,7 +475,14 @@ describe("TUI manual viewport paging", () => {
 
 			expect(tui.followLiveViewport()).toBe(true);
 			await term.flush();
-			expect(visible(term)).toEqual(["transcript-12", "transcript-13", "later-0", "", "", "status"]);
+			expect(visible(term)).toEqual([
+				"transcript-10",
+				"transcript-11",
+				"transcript-12",
+				"transcript-13",
+				"later-0",
+				"status",
+			]);
 
 			working.replace(["later-0", "later-1"]);
 			tui.requestRender();
@@ -486,7 +493,14 @@ describe("TUI manual viewport paging", () => {
 					.map(line => line.trimEnd())
 					.filter(line => line.startsWith("transcript-")),
 			).toEqual(committedRows);
-			expect(visible(term)).toEqual(["transcript-12", "transcript-13", "later-0", "later-1", "", "status"]);
+			expect(visible(term)).toEqual([
+				"transcript-11",
+				"transcript-12",
+				"transcript-13",
+				"later-0",
+				"later-1",
+				"status",
+			]);
 		} finally {
 			tui.stop();
 		}

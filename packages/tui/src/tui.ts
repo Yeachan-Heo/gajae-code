@@ -1182,6 +1182,7 @@ export class TUI extends Container {
 	#viewportTopRow = 0; // Content row currently mapped to screen row 0
 	#scrollbackResumeViewportTop: number | undefined; // Reflowed history below this frontier is already committed
 	#nativeScrollbackViewportTop = 0;
+	#compactReplayFrontier = false;
 	#nativeScrollbackAdmissionPending = false;
 	#transcriptIdentityResetPending = false;
 	#manualViewportTop: number | undefined;
@@ -1695,6 +1696,7 @@ export class TUI extends Container {
 		this.#viewportAnchorFrame = null;
 		this.#scrollbackResumeViewportTop = undefined;
 		this.#nativeScrollbackViewportTop = 0;
+		this.#compactReplayFrontier = false;
 		this.#nativeScrollbackAdmissionPending = false;
 		this.#manualResumeViewportTop = undefined;
 		this.#transcriptIdentityResetPending = true;
@@ -2037,6 +2039,8 @@ export class TUI extends Container {
 				suffixLineCount: liveSuffixLineCount,
 				frontierSpacerLineCount: liveFrontierSpacerLineCount,
 			},
+			true,
+			this.#scrollbackResumeViewportTop === undefined ? this.#nativeScrollbackViewportTop : undefined,
 		);
 	}
 
@@ -3079,6 +3083,9 @@ export class TUI extends Container {
 		this.#layoutSpareRendered = null;
 		this.#layoutSpareValid = false;
 		this.#durableLineCount = 0;
+		// Foreground output may establish a new native frontier while suspended.
+		// A compact replay from the previous lifecycle cannot authorize clearing it.
+		this.#compactReplayFrontier = false;
 		this.#nativeScrollbackAdmissionPending = false;
 		this.#durableRenderedLines.length = 0;
 		this.#durableRawLines.length = 0;
@@ -4925,6 +4932,7 @@ export class TUI extends Container {
 		placementsToPaint: KittyPlacementSpan[] = placementsToClear,
 		geometry?: { transcriptLineCount: number; suffixLineCount: number; frontierSpacerLineCount?: number },
 		avoidScrollback = true,
+		admitFromViewportTop?: number,
 	): boolean {
 		const paintManual = this.#manualViewportTop !== undefined && !paintLive;
 		const transcriptLineCount = geometry?.transcriptLineCount ?? this.#manualTranscriptLineCount;
@@ -4945,6 +4953,14 @@ export class TUI extends Container {
 		let nextViewportTop = Math.max(0, Math.min(maxViewportTop, viewportTop));
 		if (paintManual)
 			nextViewportTop = this.#kittyViewportTopIncludingPlacementAnchors(nextViewportTop, placementsToPaint);
+		// Following live after output grew in manual history must first admit the
+		// displaced rows. Repaint from the native frontier, then LF only the new
+		// rows into scrollback; repainting just the final viewport would lose them.
+		const paintTop =
+			!paintManual && admitFromViewportTop !== undefined
+				? Math.min(nextViewportTop, admitFromViewportTop)
+				: nextViewportTop;
+		const admissionRows = nextViewportTop - paintTop;
 		const transcriptCapacity = paintManual ? this.#manualTranscriptCapacity(height, suffixLineCount) : height;
 		const noticeRows = paintManual && this.#manualOutputNotice && height > suffixLineCount ? 1 : 0;
 		const deletePlan = this.#kittyPlacementDeletePlan(
@@ -4959,9 +4975,9 @@ export class TUI extends Container {
 					{ top: nextViewportTop, bottom: nextViewportTop + transcriptCapacity },
 					{ top: suffixStart, bottom: suffixStart + suffixLineCount },
 				]
-			: [{ top: nextViewportTop, bottom: nextViewportTop + height }];
+			: [{ top: paintTop, bottom: nextViewportTop + height }];
 		const lineForScreenRow = (screenRow: number): string => {
-			const lineIndex = nextViewportTop + screenRow;
+			const lineIndex = paintTop + screenRow;
 			const suffixRow = screenRow - transcriptCapacity - noticeRows;
 			return paintManual && screenRow === transcriptCapacity && noticeRows > 0
 				? "New output — type to follow"
@@ -4971,22 +4987,27 @@ export class TUI extends Container {
 						? ""
 						: (lines[lineIndex] ?? "");
 		};
-		const visibleLines = Array.from({ length: height }, (_, screenRow) => lineForScreenRow(screenRow));
+		const visibleLines = Array.from({ length: height + admissionRows }, (_, screenRow) =>
+			lineForScreenRow(screenRow),
+		);
 		const preserveRasterLeases =
+			admissionRows === 0 &&
 			this.#rasterLeases.size > 0 &&
 			this.#rasterCleanup.size === 0 &&
 			!visibleLines.some(line => TERMINAL.isImageLine(line));
 		let buffer = `${preserveRasterLeases ? "\x1b[?2026h" : ""}${deletePlan.output}${preserveRasterLeases ? "\x1b[?25l" : ""}`;
 		if (!preserveRasterLeases) buffer += "\x1b[H";
 		const committedTranscriptRows: Array<number | null> = [];
-		for (let screenRow = 0; screenRow < height; screenRow++) {
+		for (let screenRow = 0; screenRow < height + admissionRows; screenRow++) {
 			if (preserveRasterLeases) buffer += `\x1b[${screenRow + 1};1H`;
-			else if (screenRow > 0) buffer += avoidScrollback ? "\r\x1b[1B" : "\r\n";
-			const lineIndex = nextViewportTop + screenRow;
+			else if (screenRow > 0) buffer += avoidScrollback && screenRow < height ? "\r\x1b[1B" : "\r\n";
+			const lineIndex = paintTop + screenRow;
 			const line = visibleLines[screenRow]!;
-			committedTranscriptRows.push(
-				screenRow < transcriptCapacity && lineIndex < transcriptLineCount ? lineIndex : null,
-			);
+			if (screenRow >= admissionRows) {
+				committedTranscriptRows.push(
+					screenRow - admissionRows < transcriptCapacity && lineIndex < transcriptLineCount ? lineIndex : null,
+				);
+			}
 			const isImage = TERMINAL.isImageLine(line);
 			if (!preserveRasterLeases && avoidScrollback && isImage) buffer += "\x1b7\x1b[2K";
 			if (!isImage && this.#visibleWidthForDifferentialGuard(line) > width) {
@@ -5414,6 +5435,16 @@ export class TUI extends Container {
 			this.#lineEmitWidthCache.clear();
 		}
 		const heightChanged = this.#previousHeight !== 0 && this.#previousHeight !== height;
+		// A compact pinned frame can leave the cursor on the bottom row. On height
+		// growth some hosts pull history back into view and others leave it committed.
+		// Rebuild on that resize event rather than guessing the new native frontier.
+		const ambiguousHeightGrowth =
+			this.#compactReplayFrontier &&
+			hasStickySuffix &&
+			frontierPreviousHeight > 0 &&
+			height > frontierPreviousHeight &&
+			prevViewportTop > 0 &&
+			this.#hardwareCursorRow - prevViewportTop === frontierPreviousHeight - 1;
 		const initialRender = this.#previousLines.length === 0 && this.#maxLinesRendered === 0;
 		let coalescedWidthAppend = false;
 		const VIEWPORT_NORMALIZE_OVERSCAN = TUI.#viewportNormalizeOverscan;
@@ -5424,7 +5455,7 @@ export class TUI extends Container {
 		let usedWindowNormalize = false;
 		let stitched = false;
 		let frontierSpacerLineCount = 0;
-		let strandedContractionReplay = false;
+		let contractionGapReplay = false;
 		if (reusedAnchor !== null && layoutPrefixEligible && !layoutPrefixBlocked) {
 			const reused = this.#reuseCachedLayoutPrefix(
 				width,
@@ -5469,28 +5500,28 @@ export class TUI extends Container {
 				// would otherwise stay on screen as a blank gap above the pinned component.
 				const preserveLiveFrontier =
 					!this.#clearOnShrinkReplays() &&
+					!ambiguousHeightGrowth &&
 					!transcriptIdentityReplaced &&
 					!transcriptRebuildPending &&
 					frontierPreviousWidth === width &&
 					(frontierPreviousHeight === height || this.#viewportRepaintHost());
 				// Padding to the committed frontier keeps scrollback rows from being
-				// repainted, but when the contraction ends the transcript at or above that
-				// frontier the padded viewport holds nothing but spacer rows. Replay the
-				// frame instead of leaving a blank screen above the pinned component. A
+				// repainted, but a contraction leaves a blank gap above the pinned suffix
+				// even when some transcript rows remain visible. Replay the compact frame
+				// and erase old scrollback rather than duplicating committed rows. A
 				// pinned suffix that already fills the viewport hides the spacers, so it
 				// keeps the frontier and its scrollback.
-				strandedContractionReplay =
+				contractionGapReplay =
 					preserveLiveFrontier &&
 					!heightChanged &&
 					frontierPreviousHeight === height &&
 					this.overlayStack.length === 0 &&
 					prevViewportTop > 0 &&
 					sourceTranscriptLineCount > 0 &&
-					sourceTranscriptLineCount <= prevViewportTop &&
+					newLines.length < this.#latestRenderedLines.length - this.#latestRenderedFrontierSpacerLineCount &&
 					newLines.length < prevViewportTop + height &&
 					newLines.length - sourceTranscriptLineCount < height;
-				const minimumLineCount =
-					preserveLiveFrontier && !strandedContractionReplay ? prevViewportTop + height : height;
+				const minimumLineCount = preserveLiveFrontier && !contractionGapReplay ? prevViewportTop + height : height;
 				const padded = this.#padBeforeBottomPinnedComponent(
 					newLines,
 					minimumLineCount,
@@ -5738,7 +5769,12 @@ export class TUI extends Container {
 			targetViewportTopOrAllowPastLiveBottom?: number | boolean,
 			allowPastLiveBottom?: boolean,
 		) => boolean;
-		const fullRender = (clear: boolean, reason = "full render", forceScrollbackClear = false): void => {
+		const fullRender = (
+			clear: boolean,
+			reason = "full render",
+			forceScrollbackClear = false,
+			compactReplay = false,
+		): void => {
 			if (
 				clear &&
 				!forceScrollbackClear &&
@@ -5779,6 +5815,7 @@ export class TUI extends Container {
 				!this.#writeRenderBufferAndReanchorImeCursor(buffer, cursorPos, newLines.length, () => {
 					this.#cursorRow = cursorRow;
 					this.#hardwareCursorRow = toRow;
+					this.#compactReplayFrontier = compactReplay;
 					this.#maxLinesRendered = clear ? newLines.length : Math.max(this.#maxLinesRendered, newLines.length);
 					this.#viewportTopRow = Math.max(0, this.#maxLinesRendered - height);
 					this.#nativeScrollbackViewportTop = clear
@@ -5836,6 +5873,15 @@ export class TUI extends Container {
 					this.#previousWidth = width;
 					this.#previousHeight = height;
 					this.#manualTranscriptLineCount = nextTranscriptLineCount;
+					if (heightChanged) {
+						// Hosts can move rows across the native frontier during resize.
+						// Do not admit that uncertain interval again on follow-live.
+						this.#scrollbackResumeViewportTop = Math.max(
+							this.#scrollbackResumeViewportTop ?? 0,
+							this.#nativeScrollbackViewportTop,
+							targetViewportTop,
+						);
+					}
 					this.#manualSuffixLineCount = nextSuffixLineCount;
 					this.#manualFrontierSpacerLineCount = frontierSpacerLineCount;
 					this.#refreshPaintedLiveViewportObservation(height);
@@ -5855,6 +5901,10 @@ export class TUI extends Container {
 		}
 		if (tabWidthRepairPending && !initialRender) {
 			fullRender(true, "tab width changed", true);
+			return;
+		}
+		if (ambiguousHeightGrowth && !initialRender) {
+			fullRender(true, "terminal height changed with bottom cursor", true);
 			return;
 		}
 		// A width change may only use the durable append path when the current raw
@@ -6072,15 +6122,14 @@ export class TUI extends Container {
 		// viewport, and repainting them on screen would duplicate them in history.
 		if (this.#clearOnShrinkReplays() && newLines.length < this.#previousLines.length) {
 			logRedraw(`clearOnShrink (prev=${this.#previousLines.length}, new=${newLines.length})`);
-			fullRender(true, "clearOnShrink", true);
+			fullRender(true, "clearOnShrink", true, true);
 			return;
 		}
-		// Default (clearOnShrink off) still replays when frontier padding would leave the
-		// viewport with no transcript row, e.g. a tall live block collapsing back into
-		// history. Same scrollback erase as above, for the same duplication reason.
-		if (strandedContractionReplay) {
-			logRedraw(`stranded contraction (prev=${this.#previousLines.length}, new=${newLines.length})`);
-			fullRender(true, "stranded contraction", true);
+		// Default (clearOnShrink off) also compacts contractions that would expose
+		// frontier spacer rows. Erase/replay only this transition, not streaming growth.
+		if (contractionGapReplay) {
+			logRedraw(`contraction gap (prev=${this.#previousLines.length}, new=${newLines.length})`);
+			fullRender(true, "clearOnShrink (pinned contraction gap)", true, true);
 			return;
 		}
 
