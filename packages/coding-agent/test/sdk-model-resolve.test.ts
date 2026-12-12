@@ -3,7 +3,14 @@ import { expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { AuthStorage, closeModelCache, readModelCache, SqliteAuthCredentialStore } from "@gajae-code/ai/core";
+import {
+	AuthStorage,
+	closeModelCache,
+	getBundledModel,
+	readModelCache,
+	SqliteAuthCredentialStore,
+	writeModelCache,
+} from "@gajae-code/ai/core";
 import { checkpointModelCacheFixture } from "../../ai/test/model-cache-fixture";
 import { ModelRegistry } from "../src/config/model-registry";
 import { cliModelMatchEvidence, resolveCliModel } from "../src/config/model-resolver";
@@ -141,6 +148,38 @@ test("profiles use shared bindings, explicit models win, fallback stays unverifi
 	});
 });
 
+for (const mode of ["always", "fallback"])
+	test(`qualified built-in defaults defer ${mode} proxy routing, unlike explicit pins and user defaults`, async () => {
+		await fixture(true, async home => {
+			await Bun.write(path.join(home, "agent/agent.db"), "opaque auth store");
+			await Bun.write(
+				path.join(home, "agent/config.yml"),
+				`modelProfile:\n  proxyProvider: gateway\n  proxyMode: ${mode}\n`,
+			);
+			await Bun.write(
+				path.join(home, "agent/models.yml"),
+				"providers:\n  gateway:\n    baseUrl: http://127.0.0.1:1/v1\n    api: openai-completions\n    credential: store\n    models:\n      - id: gpt-6-luna\n        name: Luna\nprofiles:\n  direct:\n    required_providers: []\n    model_mapping:\n      default: openai-codex/gpt-6-luna\n",
+			);
+			const before = await snapshot(home);
+			const args = ["--profile", "codex-eco"];
+			const routed = await run(home, args);
+			expect(routed.code).toBe(0);
+			expect(routed.value.status).toBe("unverified");
+			expect(routed.value.reason).toBe("profile_depends_on_credential_eligibility");
+			expect(routed.value.availability).toBe("auth_unknown");
+			expect(routed.value.provider).toBeUndefined();
+			for (const direct of [
+				["openai-codex/gpt-6-luna", ...args],
+				["--profile", "direct"],
+			]) {
+				const result = await run(home, direct);
+				expect(result.value.status).toBe("resolved");
+				expect(result.value.provider).toBe("openai-codex");
+			}
+			expect(await snapshot(home)).toEqual(before);
+		});
+	});
+
 test("profile alias eligibility is distinct from an explicit model pin", async () => {
 	await fixture(true, async home => {
 		await Bun.write(
@@ -251,8 +290,8 @@ test("a disabled provider remains semantically resolvable but is not configured 
 });
 
 for (const source of ["local", "remote"])
-	test(`${source} auth source defers multi-provider ranking without opening credentials`, async () => {
-		await fixture(false, async home => {
+	test(`${source} auth source defers cache misses and multi-provider ranking without opening credentials`, async () => {
+		await fixture(true, async home => {
 			if (source === "local")
 				await Bun.write(path.join(home, "agent/agent.db"), "not a database; must not be opened");
 			else
@@ -260,7 +299,18 @@ for (const source of ["local", "remote"])
 					path.join(home, "agent/config.yml"),
 					"auth:\n  broker:\n    url: http://127.0.0.1:1\n    token: must-not-be-sent\n",
 				);
+			const db = path.join(home, "agent/models.db");
+			const id = "credential-specific-discovery-only";
+			const model = { ...getBundledModel("openai", "gpt-4o"), id, name: id };
+			writeModelCache("openai", Date.now(), [model], true, "", db, [id], "different-credential-provenance");
+			expect(closeModelCache(db)).toBe(true);
+			checkpointModelCacheFixture(db);
 			const before = await snapshot(home);
+			const miss = await run(home, [`openai/${id}`]);
+			expect(miss.code).toBe(0);
+			expect(miss.value.cache_status).toBe("available");
+			expect(miss.value.status).toBe("unverified");
+			expect(miss.value.message).toContain("credentials");
 			const result = await run(home, ["gpt-4o"]);
 			expect(result.code).toBe(0);
 			expect(result.value.status).toBe("unverified");

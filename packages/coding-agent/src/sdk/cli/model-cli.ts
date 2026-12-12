@@ -14,7 +14,12 @@ import { PublicHelpError, renderPublicCommandHelp } from "../../cli/public-comma
 import { resolveModelProfileName } from "../../config/model-profile-contract";
 import { resolveProfileBindings } from "../../config/model-profiles";
 import { ModelRegistry } from "../../config/model-registry";
-import { cliModelAvailability, cliModelMatchEvidence, resolveCliModel } from "../../config/model-resolver";
+import {
+	cliModelAvailability,
+	cliModelMatchEvidence,
+	cliProfileMayRouteViaProxy,
+	resolveCliModel,
+} from "../../config/model-resolver";
 import { normalizeModelSelectorValue } from "../../config/model-selector-value";
 import { Settings } from "../../config/settings";
 
@@ -100,6 +105,16 @@ export async function runSdkModelCli(argv: readonly string[]): Promise<void> {
 						return;
 					}
 					selector = selectors[0]!;
+					if (cliProfileMayRouteViaProxy(definition, selector, settings)) {
+						emit({
+							status: "unverified",
+							reason: "profile_depends_on_credential_eligibility",
+							availability: "auth_unknown",
+							message:
+								"Profile proxy routing depends on credentials. Supply an explicit provider/model selector or validate through session startup.",
+						});
+						return;
+					}
 				}
 			}
 			cancellation.signal.throwIfAborted();
@@ -113,6 +128,14 @@ export async function runSdkModelCli(argv: readonly string[]): Promise<void> {
 				if (snapshot.status === "unavailable") {
 					unverified(
 						"Selector could not be verified because the model cache is unavailable. Check the selector or refresh the cache through normal startup, then retry.",
+					);
+					return;
+				}
+				// A readable snapshot can still exclude dynamic models discovered with
+				// credentials unavailable to the empty preflight auth store.
+				if (await hasUnobservedAuthSource(agentDir, settings)) {
+					unverified(
+						"Stored credentials may affect which cached models are visible. Verify the selector through session startup.",
 					);
 					return;
 				}

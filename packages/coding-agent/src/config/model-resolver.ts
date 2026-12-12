@@ -18,6 +18,7 @@ import chalk from "chalk";
 import { parseThinkingLevel, resolveThinkingLevelForModel, splitSelectorThinkingSuffix } from "../thinking";
 import { isAuthenticatedOrKeyless } from "./model-auth";
 import { compareEquivalentModelVariants, getFinalSlashSegmentAliasKey } from "./model-equivalence";
+import { type ModelProfileDefinition, PROXY_ROUTABLE_PROVIDER_IDS } from "./model-profiles";
 import { MODEL_ROLE_IDS, type ModelRegistry, type ModelRole } from "./model-registry";
 import { type ModelSelectorValue, normalizeModelSelectorValue } from "./model-selector-value";
 import type { Settings } from "./settings";
@@ -1611,6 +1612,19 @@ export function cliModelAvailability(
 		return "provider_not_configured";
 	}
 	return "auth_unknown";
+}
+
+/** Activation rewrites non-user defaults before matching, even qualified ones. */
+export function cliProfileMayRouteViaProxy(
+	profile: ModelProfileDefinition,
+	selector: string,
+	settings: Pick<Settings, "get">,
+): boolean {
+	if (profile.source === "user" || !settings.get("modelProfile.proxyProvider")?.trim()) return false;
+	const slash = selector.indexOf("/");
+	if (slash < 0) return settings.get("modelProfile.proxyMode") === "always";
+	// Registry profiles additionally route their own mapped providers.
+	return profile.source === "registry" || PROXY_ROUTABLE_PROVIDER_IDS.has(selector.slice(0, slash));
 }
 
 /** Explain matching without changing the CLI resolver's deterministic selection. */

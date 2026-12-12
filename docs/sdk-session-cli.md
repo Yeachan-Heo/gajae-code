@@ -40,7 +40,10 @@ Check `availability` separately:
   emitted without authoritative evidence of absence.
 
 Unknown selectors fail with exit 1 and the ordinary `gjc.command-error` version 1
-envelope (`error.code: "unknown_selector"`) only when the cache source is available.
+envelope (`error.code: "unknown_selector"`) only when the cache source is available
+and no opaque auth source is present. With an auth database or configured broker,
+even a readable cache can omit models discovered under different credentials,
+so a miss returns `unverified` even for a provider-qualified selector.
 Unknown profiles similarly use `unknown_profile` only with complete readable
 registry/cache evidence. Both failures include `cache_status`. Missing, active,
 invalid or unreadable cache evidence instead returns exit 0, `status: "unverified"`
@@ -50,7 +53,10 @@ profile defaults whose equivalent provider choice depends on credentials also
 return `unverified`. A single unqualified default with one semantic candidate can
 resolve. When several candidates remain, `profile_depends_on_credential_eligibility`
 identifies the ambiguity even on a fresh HOME: startup filters by eligibility before
-matching. Supply an explicit provider/model selector for semantic-only preflight.
+matching. The same reason applies when a configured proxy could rewrite a built-in
+or registry profile default, even a qualified one, in fallback or always mode.
+User profiles bypass proxy routing. Supply an explicit provider/model selector
+for semantic-only preflight.
 Usage errors exit 2.
 
 Canonical/alias ranking can itself depend on stored API-key versus OAuth provenance.
