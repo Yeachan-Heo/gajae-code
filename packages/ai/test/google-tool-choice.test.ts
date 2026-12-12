@@ -51,6 +51,44 @@ describe("Google shared tool choice", () => {
 		expect(params.config?.toolConfig?.functionCallingConfig?.mode).toBe("ANY");
 	});
 
+	it.each([
+		"gemini-3-pro-preview",
+		"gemini-3.1-pro",
+		"gemini-4-argon",
+	])("enables argument streaming with tools for %s", id => {
+		const params = buildGoogleGenerateContentParams({ ...model, id }, context, {});
+		expect(params.config?.toolConfig?.functionCallingConfig).toEqual({
+			mode: "AUTO",
+			streamFunctionCallArguments: true,
+		});
+		const withoutTools = buildGoogleGenerateContentParams({ ...model, id }, { ...context, tools: [] }, {});
+		expect(withoutTools.config?.toolConfig).toBeUndefined();
+	});
+
+	it.each([
+		"gemini-2.5-pro",
+		"gemini-1.5-pro",
+		"claude-sonnet",
+		"gemini-test",
+	])("does not enable argument streaming for %s", id => {
+		const params = buildGoogleGenerateContentParams({ ...model, id }, context, { toolChoice: "required" });
+		expect(params.config?.toolConfig?.functionCallingConfig).toEqual({ mode: "ANY" });
+	});
+
+	it("keeps streaming with auto-only capability and explicit NONE", () => {
+		const target = { ...model, id: "gemini-4-argon", compat: { toolChoiceSupport: "auto" as const } };
+		const params = buildGoogleGenerateContentParams(target, context, { toolChoice: "required" });
+		expect(params.config?.toolConfig?.functionCallingConfig).toEqual({
+			mode: "AUTO",
+			streamFunctionCallArguments: true,
+		});
+		const none = buildGoogleGenerateContentParams(target, context, { toolChoice: "none" });
+		expect(none.config?.toolConfig?.functionCallingConfig).toEqual({
+			mode: "NONE",
+			streamFunctionCallArguments: true,
+		});
+	});
+
 	it("omits toolConfig for static forced-tool incapability while keeping tools", () => {
 		const params = buildGoogleGenerateContentParams({ ...model, compat: { toolChoiceSupport: "auto" } }, context, {
 			toolChoice: "required",
