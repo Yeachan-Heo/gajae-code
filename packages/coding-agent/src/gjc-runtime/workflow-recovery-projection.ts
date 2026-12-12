@@ -18,6 +18,10 @@ import * as crypto from "node:crypto";
 import { constants as nodeFsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { prompt } from "@gajae-code/utils";
+import indexedReviewRecoveryPrompt from "../prompts/system/ralplan-indexed-review-recovery.md" with { type: "text" };
+import orphanReviewRecoveryPrompt from "../prompts/system/ralplan-orphan-review-recovery.md" with { type: "text" };
+import reviewRecoveryBlockerPrompt from "../prompts/system/ralplan-review-recovery-blocker.md" with { type: "text" };
 import { modeStatePath, sessionPlansDir } from "./session-layout";
 import { getUltragoalPaths, readUltragoalLedger, readUltragoalPlan } from "./ultragoal-runtime";
 
@@ -266,6 +270,7 @@ export interface RalplanFinalProjectionInput {
 interface RalplanProjectionInput extends RalplanFinalProjectionInput {
 	lastReviewVerdict?: string;
 	lastReviewVerdictLane?: string;
+	lastReviewVerdictStageN?: number;
 }
 
 interface RalplanProjectionRow {
@@ -275,6 +280,65 @@ interface RalplanProjectionRow {
 	sha256?: unknown;
 	event?: unknown;
 	planning_stuck?: unknown;
+}
+
+/** Discover the artifact-before-index crash gap before spending another lane pass. */
+async function orphanCriticRecovery(
+	input: RalplanProjectionInput,
+	runDir: string,
+	plansRoot: string,
+	rows: RalplanProjectionRow[],
+): Promise<WorkflowRecoveryProjection["nextAction"] | undefined> {
+	const blocker: WorkflowRecoveryProjection["nextAction"] = {
+		actionClass: "awaiting-approval",
+		detail: prompt.render(reviewRecoveryBlockerPrompt).trim(),
+	};
+	let names: string[];
+	try {
+		names = await fs.readdir(runDir);
+	} catch {
+		return blocker;
+	}
+	const latestStageN = Math.max(0, ...rows.map(row => (typeof row.stage_n === "number" ? row.stage_n : 0)));
+	const candidates = names.filter(name => {
+		const match = /^stage-(\d{2,3})-critic\.md$/.exec(name);
+		if (!match) return false;
+		const stageN = Number(match[1]);
+		return (
+			stageN >= latestStageN &&
+			stageN >= 1 &&
+			stageN <= 999 &&
+			name === `stage-${String(stageN).padStart(2, "0")}-critic.md` &&
+			!rows.some(row => row.stage === "critic" && row.stage_n === stageN)
+		);
+	});
+	if (candidates.length === 0) return undefined;
+	if (candidates.length !== 1) return blocker;
+	const artifactPath = await resolveRalplanArtifactPath(runDir, candidates[0], plansRoot);
+	const artifact = artifactPath ? await readArtifactWithDigest(artifactPath) : undefined;
+	if (!artifact || !artifactPath) return blocker;
+	const sections = [...artifact.text.matchAll(/^## ([^\r\n]+)\r?\n\s*([^\r\n]+)/gm)].filter(
+		match => match[1].trim() === "Verdict",
+	);
+	const token = sections[0]?.[2].trim().match(/^(?:\*\*([A-Z]+)\*\*|`([A-Z]+)`|([A-Z]+))\.?$/);
+	const verdict = token?.[1] ?? token?.[2] ?? token?.[3];
+	if (sections.length !== 1 || !verdict || !["OKAY", "ITERATE", "REJECT"].includes(verdict)) return blocker;
+	const quote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
+	const stageN = Number(candidates[0].split("-")[1]);
+	return {
+		actionClass: "run-plan-review",
+		detail: prompt
+			.render(orphanReviewRecoveryPrompt, {
+				artifactPath,
+				sha256: artifact.sha256,
+				runId: quote(input.runId),
+				sessionId: quote(input.sessionId),
+				stageN,
+				artifactArgument: quote(artifactPath),
+				verdict,
+			})
+			.trim(),
+	};
 }
 
 /**
@@ -344,16 +408,29 @@ async function projectRalplanRunInternal(
 	const stage = typeof artifactRow.stage === "string" ? artifactRow.stage : "unknown";
 	const latestStage = typeof rows.at(-1)?.stage === "string" ? rows.at(-1)?.stage : undefined;
 	const planningStuck = rows.some(row => row.event === "planning_stuck" && row.planning_stuck === true);
+	const orphanRecovery =
+		!planningStuck && stage !== "final" ? await orphanCriticRecovery(input, runDir, plansRoot, rows) : undefined;
 	let nextAction: WorkflowRecoveryProjection["nextAction"];
 	if (planningStuck) {
 		nextAction = { actionClass: "awaiting-approval", detail: "planning-stuck" };
 	} else if (stage === "final") {
 		nextAction = { actionClass: "awaiting-approval" };
+	} else if (orphanRecovery) {
+		nextAction = orphanRecovery;
 	} else if (latestStage === "critic") {
+		const currentVerdict =
+			input.lastReviewVerdictLane === "critic" &&
+			Number.isInteger(input.lastReviewVerdictStageN) &&
+			input.lastReviewVerdictStageN === rows.at(-1)?.stage_n;
 		nextAction =
-			input.lastReviewVerdictLane === "critic" && input.lastReviewVerdict === "OKAY"
-				? { actionClass: "reconcile-intent" }
-				: { actionClass: "revise-plan" };
+			!currentVerdict || !["OKAY", "ITERATE", "REJECT"].includes(input.lastReviewVerdict ?? "")
+				? {
+						actionClass: "run-plan-review",
+						detail: prompt.render(indexedReviewRecoveryPrompt).trim(),
+					}
+				: input.lastReviewVerdict === "OKAY"
+					? { actionClass: "reconcile-intent" }
+					: { actionClass: "revise-plan" };
 	} else if (latestStage === "planner" || latestStage === "revision") {
 		// The manifest requires planner -> intent before Architect/Critic consensus.
 		// Resuming straight to review here would spend the expensive consensus lanes
@@ -423,6 +500,7 @@ export async function projectLatestRalplanRun(input: {
 			run_id?: unknown;
 			last_review_verdict?: unknown;
 			last_review_verdict_lane?: unknown;
+			last_review_verdict_stage_n?: unknown;
 		};
 		try {
 			state = JSON.parse(stateText) as typeof state;
@@ -437,6 +515,8 @@ export async function projectLatestRalplanRun(input: {
 				lastReviewVerdict: typeof state.last_review_verdict === "string" ? state.last_review_verdict : undefined,
 				lastReviewVerdictLane:
 					typeof state.last_review_verdict_lane === "string" ? state.last_review_verdict_lane : undefined,
+				lastReviewVerdictStageN:
+					typeof state.last_review_verdict_stage_n === "number" ? state.last_review_verdict_stage_n : undefined,
 			});
 		}
 	}

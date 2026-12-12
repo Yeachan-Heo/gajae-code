@@ -13,7 +13,7 @@ const rolePromptSectionContracts = [
 	},
 	{
 		name: "critic",
-		requiredSections: ["Verdict", "Claim Checks", "Missing Evidence", "Approval Boundary", "Required Changes"],
+		requiredSections: ["Verdict", "Analysis", "Findings", "Approval Boundary", "Recommendations"],
 	},
 ] as const;
 
@@ -41,13 +41,12 @@ const ralplanReviewPipelineContractPatterns = [
 	/they never review the superseded pre-reconciliation draft/u,
 	/Review fan-out after Planner persistence/u,
 	/launch the Architect and Critic ONCE per run as detached, resumable review lanes/u,
-	/Plan-only Critic lane/u,
 	/does not consume Architect output/u,
 	/Sequential fallback/u,
 	/await the Architect result before issuing that Architect-dependent Critic pass/u,
 	/Review join gate/u,
 	/both Architect and Critic receipts\/verdicts exist for the same Planner artifact\/pass/u,
-	/Architect and Critic MAY run in the same parallel batch only for the plan-only Critic lane/u,
+	/Architect and Critic MAY run in the same parallel batch only after Planner persistence \(review pass 1\)/u,
 	/Typed conflict gate \(#2902\)/u,
 	/schema `ralplan\.review_conflicts\.v1`/u,
 	/`accept_architect` \| `accept_critic` \| `synthesize` \| `defer_user` \| `reject_both`/u,
@@ -55,6 +54,8 @@ const ralplanReviewPipelineContractPatterns = [
 ] as const;
 
 const staleReviewPipelineContractPatterns = [
+	/Plan-only Critic lane/u,
+	/Architect and Critic MAY run in the same parallel batch only for the plan-only Critic lane/u,
 	/Steps 3 and 4 MUST run sequentially/u,
 	/Do NOT issue both agent Task calls in the same parallel batch/u,
 	/Always await the Architect result before issuing the Critic Task/u,
@@ -83,8 +84,10 @@ const stalePersistedRoleAgentsContractPatterns = [
 	/Architect and Critic are fresh independent spawns each pass/u,
 ] as const;
 
+const staleCriticSectionPatterns = [/Claim Checks/u, /Missing Evidence/u, /Required Changes/u] as const;
+
 const criticReReviewRatchetPatterns = [
-	/<re_review_ratchet>/u,
+	/<re_review_ratchet_consensus_planning_only>/u,
 	/Rule 1 \(delta-only\): from pass 2, review only the delta against the prior pass/u,
 	/The prior pass is identified by the re-review context bundle \(WI-3\): prior reviewed-plan path, prior same-lane review path, and the explicit run-level pass number supplied in the assignment\./u,
 	/Rule 2 \(novelty justification\): a new blocker on previously-reviewed ground requires an explicit "why this was not visible in the prior pass" justification/u,
@@ -148,6 +151,34 @@ function sectionMarkerPattern(section: string): RegExp {
 }
 
 describe("ralplan decision artifacts", () => {
+	it("recovers persisted review bytes before a fresh reviewer can regenerate output", () => {
+		const content =
+			getDefaultGjcDefinitions().find(definition => definition.kind === "skill" && definition.name === "ralplan")
+				?.content ?? "";
+		expect(content).toContain("Before any fresh Architect or Critic spawn after interruption");
+		expect(content).toContain("--artifact <existing-stage-path> --lane-verdict <original-verdict> --json");
+		expect(content).toContain("Only after validating that provenance");
+		expect(content).toContain(
+			"Both replay paths restore the verdict bound to this lane and stage number in the same active run",
+		);
+		expect(content).toContain("Do not regenerate, reformat, or increment stage_n during recovery");
+		expect(content).toContain("Only a confirmed absent artifact permits the fresh-spawn fallback");
+		expect(content).toContain("same Planner path, sha256, and stage_n");
+		expect(content).toContain("does not consume a new review pass");
+	});
+
+	it("keeps architect work-result review scope explicit", () => {
+		const architect = getBundledAgent("architect");
+		expect(architect?.systemPrompt).toContain("Both roles review work results.");
+		expect(architect?.systemPrompt).toContain("implementations, code diffs/PRs, test suites, docs, and configs");
+	});
+
+	it("keeps clean critic verdicts machine-routable", () => {
+		const critic = getBundledAgent("critic");
+		expect(critic?.systemPrompt).toContain('When clean, return **OKAY** and state "no issues found"');
+		expect(critic?.systemPrompt).toContain("never replace the verdict token with prose");
+	});
+
 	it("requires decision artifact sections in bundled role prompts and final handoff", () => {
 		for (const contract of rolePromptSectionContracts) {
 			const agent = getBundledAgent(contract.name);
@@ -185,6 +216,13 @@ describe("ralplan decision artifacts", () => {
 		}
 		for (const pattern of staleCriticApprovalPatterns) {
 			expect(content).not.toMatch(pattern);
+		}
+
+		// Verify Critic prompt does not have the old sections
+		const critic = getBundledAgent("critic");
+		if (!critic) throw new Error("missing bundled critic agent");
+		for (const pattern of staleCriticSectionPatterns) {
+			expect(critic.systemPrompt).not.toMatch(pattern);
 		}
 	});
 
