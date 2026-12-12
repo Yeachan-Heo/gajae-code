@@ -2,6 +2,7 @@ import * as stream from "node:stream";
 import { type Agent, AgentSideConnection, ndJsonStream, type Stream } from "@agentclientprotocol/sdk";
 import { MAX_IMAGE_INPUT_BYTES, MAX_STAGED_PROMPT_IMAGES } from "../../utils/image-limits";
 import { AcpAgent, acpRequestFailure } from "./acp-agent";
+import { withAcpSessionDefaults } from "./acp-session-defaults";
 import type { AcpStartupOptions } from "./startup-options";
 
 /**
@@ -55,7 +56,10 @@ function withAcpRequestFailures(agent: AcpAgent): Agent {
 }
 
 export function createAcpConnection(transport: Stream, options: AcpModeOptions = {}): AgentSideConnection {
-	return new AgentSideConnection(conn => withAcpRequestFailures(new AcpAgent(conn, options)), transport);
+	return new AgentSideConnection(
+		conn => withAcpRequestFailures(new AcpAgent(conn, options)),
+		withAcpSessionDefaults(transport),
+	);
 }
 
 /** Newline-delimited JSON transport to the ACP client. */
