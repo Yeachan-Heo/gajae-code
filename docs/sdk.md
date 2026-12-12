@@ -991,7 +991,7 @@ provider-specific metadata:
 - **Availability.** Only profiles whose required and alternative providers have usable
   stored credentials, and whose default chain resolves, are listed. The active profile's
   row stays listed as the current readback even when its providers are unavailable or its
-  definition is gone. [Q27](#model-profile-discovery-and-validation-q27) is the full
+  definition is gone. An invalid `models.yml` removes every other synthetic row. [Q27](#model-profile-discovery-and-validation-q27) is the full
   profile catalog with explicit `available` status.
 - **IDs.** The profile id suffix is parsed losslessly after the first namespace slash, so
   profile ids containing additional slashes or punctuation round-trip exactly.
@@ -1631,7 +1631,7 @@ task-seeded children via the local-only `gjc sdk spawn` (see the
 The broker is the sole authority for master-created lifecycle: an opaque idempotency
 identity serializes each spawn behind a durable create-or-join claim, seed delivery is
 Q26-correlated (never blindly re-sent), close mutates only an exactly re-proven substrate,
-and orphaned children converge through ordinary close after `sdk.masterOrphanGraceMs`. Task
+and orphaned children converge through ordinary close after `sdk.masterOrphanGraceMs` (default `120_000`). Task
 text and master capability are transient dispatch inputs and never persist in any durable
 store, log, or output.
 
