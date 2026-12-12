@@ -804,6 +804,8 @@ export interface SingleResult {
 	routing?: TaskRoutingEvidence;
 
 	modelOverride?: string | string[];
+	/** Actual provider/model observed by the task executor. */
+	effectiveModel?: string;
 	modelSubstitutionWarning?: ModelSubstitutionWarning;
 	/** Whether the resolved subagent model ran under the effective fast service tier. */
 	fastMode?: boolean;
