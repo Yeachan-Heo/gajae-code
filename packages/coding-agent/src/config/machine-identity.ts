@@ -52,9 +52,9 @@ export class ConfigDirectoryError extends Error {
 		// Path-free operator message. GJC_CONFIG_DIR is only a directory *name* joined
 		// with the home directory, so it cannot route around a read-only home (#8074).
 		this.operatorMessage =
-			`gjc could not create or write to the configuration directory. ` +
-			`Check that your home directory (or GJC_CODING_AGENT_DIR, if you set it) is writable by your account. ` +
-			`GJC_CONFIG_DIR only renames the directory inside your home directory, so it does not help when the home directory itself is read-only. ` +
+			`Check write access to the agent database and its directory under GJC_CODING_AGENT_DIR, ` +
+			`XDG_DATA_HOME or your home directory, as applicable. ` +
+			`GJC_CONFIG_DIR only renames the directory inside your home directory. ` +
 			`Error: ${errno === "EPERM" || errno === "EACCES" ? "Permission denied" : errno?.startsWith("SQLITE_READONLY") ? "Read-only database" : String(errno ?? originalError)}`;
 		this.cause = originalError;
 	}
@@ -75,7 +75,7 @@ export function asConfigDirectoryError(error: unknown, directory: string): Confi
 }
 
 // SQLite result codes that a write denial on an existing database surfaces as (#8201).
-const SQLITE_READONLY_CODES = new Set(["SQLITE_READONLY", "SQLITE_READONLY_DIRECTORY"]);
+const SQLITE_READONLY_CODES = new Set(["SQLITE_READONLY", "SQLITE_READONLY_DIRECTORY", "SQLITE_READONLY_RECOVERY"]);
 
 async function probeWriteDenial(probe: () => Promise<void>): Promise<NodeJS.ErrnoException | undefined> {
 	try {
@@ -93,8 +93,7 @@ async function probeWriteDenial(probe: () => Promise<void>): Promise<NodeJS.Errn
  * Like {@link asConfigDirectoryError}, for failures opening the SQLite database at
  * `dbPath`. When the directory and database already exist, SQLite reports a denied
  * write as a result code rather than an errno:
- * - `SQLITE_READONLY` means the database could only be opened read-only, so it is
- *   wrapped as is.
+ * - Read-only failures on the database, its directory or WAL recovery are wrapped directly.
  * - `SQLITE_CANTOPEN` has other causes too, so it is wrapped only when a write probe on
  *   the directory or the database file is itself denied with EPERM, EACCES or EROFS.
  * Any other error is returned as `undefined`.

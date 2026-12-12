@@ -40,6 +40,7 @@ describe("asConfigDirectoryError", () => {
 		expect(message).toContain("Permission denied");
 		expect(message).toContain("home directory");
 		expect(message).toContain("GJC_CODING_AGENT_DIR");
+		expect(message).toContain("XDG_DATA_HOME");
 		// GJC_CONFIG_DIR is only a directory name under home, so it must not be offered as the fix.
 		expect(message).toContain("GJC_CONFIG_DIR only renames");
 		expect(message).not.toContain("/home/someone");
@@ -148,6 +149,14 @@ describe("asConfigDatabaseError", () => {
 		const wrapped = await asConfigDatabaseError(readonly, path.join(tempDir, "agent.db"));
 		expect(wrapped).toBeInstanceOf(ConfigDirectoryError);
 		expect(wrapped?.cause).toBe(readonly);
+	});
+
+	it("reports a read-only WAL recovery failure without exposing the data directory", async () => {
+		const recovery = errnoError("SQLITE_READONLY_RECOVERY");
+		const wrapped = await asConfigDatabaseError(recovery, path.join(tempDir, "agent.db"));
+		expect(wrapped?.cause).toBe(recovery);
+		expect(wrapped?.operatorMessage).toContain("Read-only database");
+		expect(wrapped?.operatorMessage).not.toContain(tempDir);
 	});
 
 	it("leaves other SQLite codes alone", async () => {
