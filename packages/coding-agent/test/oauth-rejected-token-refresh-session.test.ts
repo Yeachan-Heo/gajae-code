@@ -189,6 +189,46 @@ describe("AgentSession refreshes an OAuth access token the provider rejected ear
 		expect(authStorage.isCredentialAvailable(PROVIDER, rowId)).toBe(true);
 	});
 
+	it.each([
+		"model",
+		"request",
+	])("does not refresh displaced Google OAuth during managed fallback (%s)", async override => {
+		const google = getBundledModel<"google-interactions">("google-ai-ultra", "gemini-4-hydrogen");
+		const fallback = getBundledModel("openai", "gpt-4o-mini");
+		if (!google || !fallback) throw new Error("Expected bundled models");
+		model = { ...google, headers: override === "model" ? { aUtHoRiZaTiOn: "Bearer caller" } : undefined };
+		authStorage.setRuntimeApiKey("openai", "fallback-key");
+		await authStorage.set("google-ai-ultra", [
+			{ type: "oauth", access: "local-google", refresh: "google-refresh", expires: Date.now() + HOUR_MS },
+		]);
+		const rowId = authStorage.listCredentialInventory("google-ai-ultra")[0]!.id;
+		const provider = oauth.getOAuthProvider("google-ai-ultra");
+		if (!provider?.refreshToken) throw new Error("Expected Google OAuth provider");
+		const refresh = vi.spyOn(provider, "refreshToken").mockRejectedValue(new Error("invalid_grant"));
+		const current = createSession(fallback);
+		const sentAuthorization: string[] = [];
+		current.agent.streamFn = (requestModel, context, options) => {
+			if (requestModel.provider !== "google-ai-ultra") return successfulStream(requestModel);
+			return streamGoogleInteractions(
+				{ ...requestModel, headers: model.headers } as Model<"google-interactions">,
+				context,
+				{
+					...options,
+					headers: override === "request" ? { AUTHORIZATION: "Bearer caller" } : undefined,
+					fetch: async (_url, init) => {
+						sentAuthorization.push(new Headers(init?.headers).get("authorization") ?? "");
+						return new Response("", { status: 401 });
+					},
+				},
+			);
+		};
+		await current.prompt("hello");
+		await current.waitForIdle();
+		expect(sentAuthorization).toEqual(["Bearer caller"]);
+		expect(refresh).not.toHaveBeenCalled();
+		expect(authStorage.isCredentialAvailable("google-ai-ultra", rowId)).toBe(true);
+	});
+
 	it("refreshes a Google AI Ultra early 401 before advancing managed fallback", async () => {
 		const google = getBundledModel<"google-interactions">("google-ai-ultra", "gemini-4-hydrogen");
 		const fallback = getBundledModel("openai", "gpt-4o-mini");

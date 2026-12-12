@@ -4,6 +4,7 @@ import { getBundledModels } from "../src/models";
 import { streamGoogleInteractions as stream } from "../src/providers/google-interactions";
 import { stream as dispatchStream, streamSimple as dispatchStreamSimple } from "../src/stream";
 import type { Context, FetchImpl, Model } from "../src/types";
+import { isRejectedAccessTokenFailure, transportFailureFacts } from "../src/utils/fallback-transport";
 
 const model: Model<"google-interactions"> = {
 	id: "gemini-4-hydrogen",
@@ -29,6 +30,39 @@ function sseResponse(frames: string[]): Response {
 }
 
 describe("google-interactions stream", () => {
+	it.each([
+		"model",
+		"request",
+		"restored",
+	])("attributes auth rejection to the effective Authorization (%s)", async override => {
+		const sent: string[] = [];
+		let authRetries = 0;
+		const message = await dispatchStreamSimple(
+			{ ...model, headers: { aUtHoRiZaTiOn: override === "request" ? "Bearer resolved" : "Bearer caller" } },
+			context,
+			{
+				apiKey: "resolved",
+				headers:
+					override === "model"
+						? undefined
+						: { AUTHORIZATION: override === "restored" ? "Bearer resolved" : "Bearer caller" },
+				fetch: async (_url, init) => {
+					sent.push(new Headers(init?.headers).get("authorization") ?? "");
+					return new Response("", { status: 401 });
+				},
+				onAuthError: async () => {
+					authRetries++;
+					return undefined;
+				},
+			},
+		).result();
+		expect(sent).toEqual([override === "restored" ? "Bearer resolved" : "Bearer caller"]);
+		expect(authRetries).toBe(override === "restored" ? 1 : 0);
+		expect(message.errorStatus).toBe(401);
+		const persisted = transportFailureFacts(JSON.parse(JSON.stringify(message.transportFailure)));
+		expect(isRejectedAccessTokenFailure(persisted)).toBe(override === "restored");
+	});
+
 	it("preserves structured early HTTP 401 facts for rejected OAuth recovery", async () => {
 		const message = await stream(model, context, {
 			apiKey: "unexpired-token",

@@ -8931,6 +8931,23 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				credential_id INTEGER PRIMARY KEY,
 				token_fingerprint TEXT NOT NULL
 			);
+			-- Enforce the fence for already-running base-version SQLite claimers,
+			-- which do not read the marker. Known-outcome completion needs no lease write.
+			CREATE TRIGGER IF NOT EXISTS reject_indeterminate_oauth_lease_insert
+			BEFORE INSERT ON oauth_refresh_leases
+			WHEN EXISTS (SELECT 1 FROM oauth_rejected_refresh_attempts
+				WHERE credential_id = NEW.credential_id AND token_fingerprint = NEW.token_fingerprint)
+			BEGIN
+				SELECT RAISE(ABORT, 'OAuth refresh outcome is indeterminate; sign in again before reusing this credential');
+			END;
+			CREATE TRIGGER IF NOT EXISTS reject_indeterminate_oauth_lease_update
+			BEFORE UPDATE ON oauth_refresh_leases
+			WHEN (NEW.expires_at > OLD.expires_at OR NEW.owner != OLD.owner OR NEW.token_fingerprint != OLD.token_fingerprint)
+			AND EXISTS (SELECT 1 FROM oauth_rejected_refresh_attempts
+				WHERE credential_id = NEW.credential_id AND token_fingerprint = NEW.token_fingerprint)
+			BEGIN
+				SELECT RAISE(ABORT, 'OAuth refresh outcome is indeterminate; sign in again before reusing this credential');
+			END;
 		`);
 
 		if (!this.#authCredentialsTableExists()) {

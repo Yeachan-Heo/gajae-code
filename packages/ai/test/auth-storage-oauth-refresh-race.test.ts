@@ -2146,6 +2146,56 @@ describe("AuthStorage OAuth refresh race", () => {
 		}
 	});
 
+	test.each([
+		"reclaim",
+		"renew",
+	])("blocks base-version lease SQL after an indeterminate refresh (%s)", async operation => {
+		if (!authStorage || !(store instanceof SqliteAuthCredentialStore)) throw new Error("test setup failed");
+		await authStorage.set("anthropic", {
+			type: "oauth",
+			access: "rejected-access",
+			refresh: "consumed-refresh",
+			expires: Date.now() + 3_600_000,
+		});
+		const id = store.listAuthCredentials("anthropic")[0]!.id;
+		// Open before the intent is recorded, like an already-running older process.
+		const baseDb = new Database(path.join(tempDir, "agent.db"));
+		try {
+			const claim = store.claimOAuthRefreshLease(id, "consumed-refresh", true, "head-owner", Date.now(), 50);
+			if (claim.kind !== "claimed") throw new Error("Expected initial lease");
+			store.markRejectedOAuthRefreshAttempt(claim.lease);
+			if (operation === "reclaim") baseDb.run("UPDATE oauth_refresh_leases SET expires_at = 0");
+			store.close();
+			store = null;
+			// The base claimer has no marker lookup. Exercise its actual reclaim and
+			// same-owner renewal SQL, including the transaction around delete/insert.
+			const baseClaim = baseDb.transaction(() => {
+				const active = baseDb
+					.query("SELECT owner, expires_at FROM oauth_refresh_leases WHERE credential_id = ?")
+					.get(id) as { owner: string; expires_at: number };
+				if (operation === "renew") {
+					baseDb
+						.query("UPDATE oauth_refresh_leases SET expires_at = ? WHERE credential_id = ? AND owner = ?")
+						.run(Date.now() + 60_000, id, "head-owner");
+				} else {
+					if (active.expires_at > Date.now()) return;
+					baseDb.query("DELETE FROM oauth_refresh_leases WHERE credential_id = ?").run(id);
+					baseDb
+						.query(
+							"INSERT INTO oauth_refresh_leases (credential_id, owner, token_fingerprint, expires_at) VALUES (?, ?, ?, ?)",
+						)
+						.run(id, "base-owner", claim.lease.tokenFingerprint, Date.now() + 60_000);
+				}
+			});
+			expect(() => baseClaim.immediate()).toThrow("OAuth refresh outcome is indeterminate");
+			expect(baseDb.query("SELECT owner FROM oauth_refresh_leases WHERE credential_id = ?").get(id)).toEqual({
+				owner: "head-owner",
+			});
+		} finally {
+			baseDb.close();
+		}
+	});
+
 	test("expires abandoned leases, isolates credentials, and never lets force steal an active lease", async () => {
 		if (!authStorage || !(store instanceof SqliteAuthCredentialStore)) throw new Error("test setup failed");
 		await authStorage.set("anthropic", [
