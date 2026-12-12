@@ -4,7 +4,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { SqliteAuthCredentialStore } from "@gajae-code/ai";
 import { getAgentDbPath, resetAgentDirFromEnvironment, setAgentDir } from "@gajae-code/utils";
+import { YAML } from "bun";
 import { runAccountsCommand } from "../src/cli/accounts-cli";
+import { resetSettingsForTest } from "../src/config/settings";
+import { resolveStartupAuthConfig } from "../src/session/startup-auth-config";
 
 function organizationCredential(suffix: string, organizationId: string, organizationName: string) {
 	return {
@@ -51,6 +54,7 @@ describe("gjc accounts with org:<organization> selectors", () => {
 		originalAgentDir = process.env.GJC_CODING_AGENT_DIR;
 		agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-accounts-logout-org-"));
 		setAgentDir(agentDir);
+		resetSettingsForTest();
 		const store = await SqliteAuthCredentialStore.open(getAgentDbPath());
 		try {
 			// Two organizations share a display name; a third has a name equal to the first one's id.
@@ -72,6 +76,7 @@ describe("gjc accounts with org:<organization> selectors", () => {
 		if (originalAgentDir === undefined) delete process.env.GJC_CODING_AGENT_DIR;
 		else process.env.GJC_CODING_AGENT_DIR = originalAgentDir;
 		resetAgentDirFromEnvironment();
+		resetSettingsForTest();
 		await fs.rm(agentDir, { recursive: true, force: true });
 	});
 
@@ -93,10 +98,41 @@ describe("gjc accounts with org:<organization> selectors", () => {
 	});
 
 	it("removes only the organization whose id matches exactly, not one named after that id", async () => {
+		const pin = await accountsJson({
+			action: "pin",
+			provider: "anthropic",
+			selectors: ["org:org-first"],
+			flags: { persistent: true, json: true },
+		});
+		const selector = `id:${ids[0]}`;
+		expect(pin).toMatchObject({ ok: true, selector });
+		expect((await resolveStartupAuthConfig(agentDir)).credentialPins).toEqual({ anthropic: selector });
 		const result = await logoutJson("org:org-first");
 
 		expect(result).toEqual({ ok: true, provider: "anthropic", removedIds: [ids[0]!] } as never);
 		expect(await remainingIds()).toEqual([ids[1]!, ids[2]!]);
+		expect((await resolveStartupAuthConfig(agentDir)).credentialPins).toEqual({});
+	}, 30_000);
+
+	it("keeps a numeric pin belonging to a different store with the same row id", async () => {
+		const otherDir = path.join(agentDir, "other");
+		const other = await SqliteAuthCredentialStore.open(getAgentDbPath(otherDir));
+		try {
+			other.upsertAuthCredentialForProvider("anthropic", organizationCredential("other", "org-other", "Other"));
+			expect(other.listAuthCredentials("anthropic")[0]?.id).toBe(ids[0]);
+			const { credentialStoreIdentity } = await resolveStartupAuthConfig(otherDir);
+			const auth = {
+				credentialPins: { anthropic: `id:${ids[0]}` },
+				credentialPinStoreIdentity: credentialStoreIdentity,
+			};
+			await Bun.write(path.join(agentDir, "config.yml"), YAML.stringify({ auth }));
+
+			expect(await logoutJson("org:org-first")).toMatchObject({ ok: true, removedIds: [ids[0]] });
+			expect(await remainingIds()).toEqual(ids.slice(1));
+			expect(await resolveStartupAuthConfig(agentDir)).toMatchObject(auth);
+		} finally {
+			other.close();
+		}
 	});
 
 	it("refuses to pin a shared display name and names the candidate rows", async () => {
