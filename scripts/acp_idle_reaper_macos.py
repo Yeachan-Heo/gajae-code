@@ -607,7 +607,7 @@ def sweep(kernel, call, root, omp, idle, limit, deadline=None):
 
 
 def launch_agent(script):
-    log = script.parent.parent / 'state' / 'acp-idle-reaper-macos.jsonl'
+    log = Path.home() / 'Library/Logs/acp-idle-reaper-macos.jsonl'
     return {
         'Label': LABEL, 'ProgramArguments': ['/usr/bin/python3', '-B', str(script), '--dry-run'],
         'StartInterval': 600, 'RunAtLoad': True, 'ProcessType': 'Background', 'Umask': 0o077,

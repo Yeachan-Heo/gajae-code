@@ -202,6 +202,7 @@ class SafetyTests(unittest.TestCase):
         kernel.terminate.assert_not_called()
         agent = reaper.launch_agent(Path('/test/bot/scripts/reaper.py'))
         self.assertEqual((agent['ProgramArguments'][-1], agent['StartInterval']), ('--dry-run', 600))
+        self.assertEqual(Path(agent['StandardOutPath']).parent, Path.home() / 'Library/Logs')
 
     def test_revalidation_refuses_changed_identity_and_a_resumed_turn(self):
         kernel = Mock()
