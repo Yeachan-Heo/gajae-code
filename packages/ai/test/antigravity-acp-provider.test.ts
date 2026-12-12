@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { RequestError } from "@agentclientprotocol/sdk";
+import { RequestError } from "@agentclientprotocol/sdk/unstable";
 import { TempDir } from "@gajae-code/utils";
 import * as z from "zod/v4";
 import { getCustomApi, registerCustomApi } from "../src/api-registry";
@@ -792,6 +792,46 @@ describe("antigravity-acp live fixture transport & bridge behavior", () => {
 		).result();
 		expect(refused.stopReason).toBe("error");
 		expect(refused.errorMessage).toContain("cannot serve GJC maintenance calls");
+	});
+
+	test("rejects unsupported fs and terminal client requests with JSON-RPC -32601 (#8375)", async () => {
+		for (const mode of ["bridge", "agent"] as const) {
+			const dir = makeTempDir(`@agy-unsupported-${mode}-`);
+			const model = makeAgyModel();
+			const state = createStateMap();
+			const msg = await streamAntigravityAcp(
+				model,
+				{ messages: [{ role: "user", timestamp: 1, content: "[probe-unsupported-client-requests]" }] },
+				{
+					providerSessionId: `agy-unsupported-${mode}`,
+					providerSessionState: state,
+					antigravityAcp: {
+						cliPath: process.execPath,
+						cliArgs: [FIXTURE_AGENT],
+						cwd: dir.path(),
+						mode,
+					},
+				},
+			).result();
+			expect(msg.stopReason).toBe("stop");
+			expect(fs.existsSync(path.join(dir.path(), "never-written.txt"))).toBe(false);
+			const text = msg.content.map(block => (block.type === "text" ? block.text : "")).join("");
+			const results = JSON.parse(text) as Record<string, { ok: boolean; code?: number; message?: string }>;
+			for (const method of [
+				"fs/write_text_file",
+				"fs/read_text_file",
+				"terminal/create",
+				"terminal/output",
+				"terminal/wait_for_exit",
+				"terminal/kill",
+				"terminal/release",
+			]) {
+				expect(results[method]).toMatchObject({ ok: false, code: -32601 });
+			}
+			for (const entry of state.values()) entry.close();
+			state.clear();
+			if (process.platform === "win32") await Bun.sleep(100);
+		}
 	});
 
 	test("bridge tool-call IDs are collision-resistant across bridge replacement", async () => {

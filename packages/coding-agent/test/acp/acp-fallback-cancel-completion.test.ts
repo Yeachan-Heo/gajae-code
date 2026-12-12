@@ -1,9 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout, spyOn } from "bun:test";
 import * as path from "node:path";
 import {
-	type AgentSideConnection,
-	type Client,
-	ClientSideConnection,
 	type CreateTerminalRequest,
 	type CreateTerminalResponse,
 	ndJsonStream,
@@ -12,14 +9,16 @@ import {
 	type RequestPermissionRequest,
 	type RequestPermissionResponse,
 	type SessionNotification,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import { AcpAgent, acpRequestFailure } from "@gajae-code/coding-agent/modes/acp/acp-agent";
+import type { AcpClientPeer } from "@gajae-code/coding-agent/modes/acp/acp-connection";
 import { createAcpConnection } from "@gajae-code/coding-agent/modes/acp/acp-mode";
 import { TempDir } from "@gajae-code/utils";
 import packageJson from "../../package.json" with { type: "json" };
 import { AcpSdkAdapterError } from "../../src/sdk/acp";
 import { writeBrokerDiscovery } from "../../src/sdk/broker/discovery";
 import { DEFAULT_READINESS_TIMEOUT_MS, MAX_READINESS_TIMEOUT_MS } from "../../src/sdk/broker/startup-budget";
+import { type AcpTestClient, connectAcpClient } from "../helpers/acp-client";
 import {
 	type ExactSessionAuthorityFixture,
 	type ExactSessionAuthorityOptions,
@@ -30,7 +29,7 @@ import {
 setDefaultTimeout(60_000);
 
 type TestSocket = { send(message: string): void };
-class TestClient implements Client {
+class TestClient implements AcpTestClient {
 	async requestPermission(_params: RequestPermissionRequest): Promise<RequestPermissionResponse> {
 		return { outcome: { outcome: "selected", optionId: "allow_once" } };
 	}
@@ -210,7 +209,7 @@ describe("ACP production cancellation completion", () => {
 			},
 			signal: connectionAbort.signal,
 			closed: Promise.withResolvers<void>().promise,
-		} as unknown as AgentSideConnection;
+		} as unknown as AcpClientPeer;
 		const acp = new AcpAgent(connection, { agentDir });
 		const created = await bounded(acp.newSession({ cwd, mcpServers: [] }), "new session");
 		// A launch that declares no MCP servers still pays the host's cold start, so it must
@@ -331,7 +330,7 @@ describe("ACP request failure codes", () => {
 	});
 
 	function agent(): AcpAgent {
-		return new AcpAgent({ signal: connectionAbort.signal } as unknown as AgentSideConnection, {
+		return new AcpAgent({ signal: connectionAbort.signal } as unknown as AcpClientPeer, {
 			agentDir: "/tmp",
 		});
 	}
@@ -378,8 +377,8 @@ describe("ACP request failure codes", () => {
 		});
 		const clientToAgent = new TransformStream();
 		const agentToClient = new TransformStream();
-		const clientConnection = new ClientSideConnection(
-			() => new TestClient(),
+		const clientConnection = connectAcpClient(
+			new TestClient(),
 			ndJsonStream(clientToAgent.writable, agentToClient.readable),
 		);
 		const serverConnection = createAcpConnection(ndJsonStream(agentToClient.writable, clientToAgent.readable));
@@ -396,11 +395,8 @@ describe("ACP request failure codes", () => {
 			});
 		} finally {
 			initialize.mockRestore();
-			const closeConnection = (connection: unknown): void => {
-				(connection as { connection: { close(error?: Error): void } }).connection.close();
-			};
-			closeConnection(clientConnection);
-			closeConnection(serverConnection);
+			clientConnection.close();
+			serverConnection.close();
 			await Promise.allSettled([clientConnection.closed, serverConnection.closed]);
 		}
 	});
@@ -413,8 +409,8 @@ describe("ACP request failure codes", () => {
 		);
 		const clientToAgent = new TransformStream();
 		const agentToClient = new TransformStream();
-		const clientConnection = new ClientSideConnection(
-			() => new TestClient(),
+		const clientConnection = connectAcpClient(
+			new TestClient(),
 			ndJsonStream(clientToAgent.writable, agentToClient.readable),
 		);
 		const serverConnection = createAcpConnection(ndJsonStream(agentToClient.writable, clientToAgent.readable));
@@ -428,11 +424,8 @@ describe("ACP request failure codes", () => {
 			expect(error).toMatchObject({ code: -32602, data: { code: "invalid_input" } });
 		} finally {
 			initialize.mockRestore();
-			const closeConnection = (connection: unknown): void => {
-				(connection as { connection: { close(error?: Error): void } }).connection.close();
-			};
-			closeConnection(clientConnection);
-			closeConnection(serverConnection);
+			clientConnection.close();
+			serverConnection.close();
 			await Promise.allSettled([clientConnection.closed, serverConnection.closed]);
 		}
 	});

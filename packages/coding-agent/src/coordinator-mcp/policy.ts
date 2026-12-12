@@ -3,6 +3,7 @@ import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { $credentialEnv } from "@gajae-code/utils/env";
 import { canonicalEnvKey, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { coordinatorMcpStateRoot, gjcRoot } from "../gjc-runtime/session-layout";
 import {
@@ -147,6 +148,25 @@ function trustedManagedWorktreeDir(env: NodeJS.ProcessEnv): string | undefined {
 	return trimmed.length > 0 ? trimmed : undefined;
 }
 
+/**
+ * A setting that grants access, read without the project dotenv. The trusted value
+ * counts only while it is the live one. A host value the project also declares is
+ * refused, and a user or agent dotenv must not then replace it with a wider one.
+ * An explicit env map is the caller's value.
+ */
+function operatorEnv(env: NodeJS.ProcessEnv, name: string): string | undefined {
+	if (env !== process.env) return env[name];
+	const trusted = $credentialEnv(name);
+	return trusted === env[name]?.trim() ? trusted : undefined;
+}
+
+/** The older name counts only while the current one is unset, so a refused value cannot widen to it. */
+function operatorMutationClasses(env: NodeJS.ProcessEnv): string | undefined {
+	return env.GJC_COORDINATOR_MCP_MUTATIONS === undefined
+		? operatorEnv(env, "GJC_COORDINATOR_MCP_ENABLE_MUTATION_CLASSES")
+		: operatorEnv(env, "GJC_COORDINATOR_MCP_MUTATIONS");
+}
+
 function resolveManagedWorktreeRoot(root: string, configured: string | undefined): string {
 	// Function replacers so a `$` in the home or repository path is kept verbatim.
 	const template = (configured?.trim() || "{repo}/.worktrees").replace(/^~(?=\/|$)/, () => os.homedir());
@@ -191,14 +211,13 @@ export function buildCoordinatorMcpConfig(env: NodeJS.ProcessEnv = process.env):
 	const stateRootOverride = env.GJC_COORDINATOR_MCP_STATE_ROOT?.trim();
 	const gjcSessionId = env.GJC_SESSION_ID?.trim();
 	const stateRoot = stateRootOverride || defaultCoordinatorMcpStateRoot(process.cwd(), gjcSessionId);
+	const allowedRoots = parseRootList(operatorEnv(env, "GJC_COORDINATOR_MCP_WORKDIR_ROOTS")).map(root =>
+		path.resolve(root),
+	);
 	return {
-		allowedRoots: parseRootList(env.GJC_COORDINATOR_MCP_WORKDIR_ROOTS).map(root => path.resolve(root)),
-		managedWorktreeRoots: parseRootList(env.GJC_COORDINATOR_MCP_WORKDIR_ROOTS).map(root =>
-			resolveManagedWorktreeRoot(path.resolve(root), trustedManagedWorktreeDir(env)),
-		),
-		mutationClasses: parseMutationClasses(
-			env.GJC_COORDINATOR_MCP_MUTATIONS ?? env.GJC_COORDINATOR_MCP_ENABLE_MUTATION_CLASSES,
-		),
+		allowedRoots,
+		managedWorktreeRoots: allowedRoots.map(root => resolveManagedWorktreeRoot(root, trustedManagedWorktreeDir(env))),
+		mutationClasses: parseMutationClasses(operatorMutationClasses(env)),
 		artifactByteCap: parseByteCap(
 			env.GJC_COORDINATOR_MCP_ARTIFACT_BYTE_CAP ?? env.GJC_COORDINATOR_MCP_ARTIFACT_MAX_BYTES,
 		),
@@ -212,7 +231,10 @@ export function buildCoordinatorMcpConfig(env: NodeJS.ProcessEnv = process.env):
 			env.GJC_COORDINATOR_MCP_CODEX_TOKEN_ROOT?.trim() || path.join(stateRoot, "codex-tokens"),
 		),
 		sessionCommand: env.GJC_COORDINATOR_MCP_SESSION_COMMAND?.trim() || null,
-		requireWorktree: parseBool(env.GJC_COORDINATOR_MCP_REQUIRE_WORKTREE),
+		// A restriction: the project may add it but may not switch the operator's off.
+		requireWorktree:
+			parseBool(env.GJC_COORDINATOR_MCP_REQUIRE_WORKTREE) ||
+			(env === process.env && parseBool($credentialEnv("GJC_COORDINATOR_MCP_REQUIRE_WORKTREE"))),
 		sessionIdleTtlMs: parsePositiveIntMs(
 			env.GJC_COORDINATOR_MCP_SESSION_IDLE_TTL_MS,
 			DEFAULT_SESSION_IDLE_TTL_MS,
@@ -223,7 +245,7 @@ export function buildCoordinatorMcpConfig(env: NodeJS.ProcessEnv = process.env):
 			DEFAULT_SESSION_SWEEP_INTERVAL_MS,
 			MIN_SESSION_SWEEP_INTERVAL_MS,
 		),
-		forceStopEnabled: parseBool(env.GJC_COORDINATOR_MCP_FORCE_STOP),
+		forceStopEnabled: parseBool(operatorEnv(env, "GJC_COORDINATOR_MCP_FORCE_STOP")),
 	};
 }
 

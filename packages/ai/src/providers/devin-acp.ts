@@ -26,12 +26,8 @@
 
 import {
 	type ToolCall as AcpToolCall,
-	type Agent,
-	type Client,
-	ClientSideConnection,
 	type ContentBlock,
 	type InitializeResponse,
-	ndJsonStream,
 	type PermissionOption,
 	type PromptCapabilities,
 	RequestError,
@@ -41,8 +37,9 @@ import {
 	type SessionNotification,
 	type StopReason,
 	type ToolCallUpdate,
-} from "@agentclientprotocol/sdk";
-import { VERSION } from "@gajae-code/utils";
+} from "@agentclientprotocol/sdk/unstable";
+import { $inheritedEnv, canonicalEnvKey, startupProjectEnvSnapshot, VERSION } from "@gajae-code/utils";
+import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import type {
 	Api,
 	AssistantMessage,
@@ -56,6 +53,13 @@ import type {
 import { kProviderResolvedToolCall, type ProviderResolvedCarrier } from "../utils/block-symbols";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
+import {
+	type AcpAgentPeer,
+	type AcpClientHandlers,
+	acpChildExited,
+	acpChildStream,
+	connectAcpChild,
+} from "./acp-transport";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -65,6 +69,8 @@ import { getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/i
 export const DEVIN_ACP_CLI_ENV = "GJC_DEVIN_CLI_PATH";
 /** Environment variable selecting how GJC answers Devin permission requests. */
 export const DEVIN_ACP_PERMISSION_MODE_ENV = "GJC_DEVIN_PERMISSION_MODE";
+/** Devin CLI's own permission setting, read by the child rather than by GJC. */
+const DEVIN_CLI_PERMISSION_MODE_ENV = "DEVIN_PERMISSION_MODE";
 /** Executable that serves `devin acp` when nothing overrides it. */
 export const DEVIN_ACP_DEFAULT_CLI = "devin";
 /**
@@ -247,6 +253,27 @@ export function devinAcpSelectPermissionOption(
 		if (found) return { optionId: found.optionId };
 	}
 	return null;
+}
+
+/**
+ * Environment for the Devin child: the process environment without the loader
+ * settings a project `.env` declares, and with a trusted `DEVIN_PERMISSION_MODE`.
+ *
+ * When the project declares that mode, only a launching-shell value known to
+ * differ from the declaration is kept. Any other value may be the project's, so
+ * it becomes `normal`, Devin's strictest mode. Removing it instead would fall
+ * back to `permission_mode` in Devin's own config, which can be looser than an
+ * operator value the project merely repeated.
+ */
+function devinAcpSpawnEnv(): Record<string, string> {
+	const env = projectSafeSpawnEnv();
+	const { values, dynamic } = startupProjectEnvSnapshot();
+	for (const name of Object.keys(env)) {
+		const key = canonicalEnvKey(name);
+		if (key !== DEVIN_CLI_PERMISSION_MODE_ENV || (values[key] === undefined && !dynamic.has(key))) continue;
+		if (dynamic.has(key) || $inheritedEnv(name) === undefined) env[name] = "normal";
+	}
+	return env;
 }
 
 /** Resolve the permission policy from an explicit config value or the environment. */
@@ -521,7 +548,7 @@ function spawnFailureMessage(error: unknown): string {
 
 class DevinAcpBridge implements ProviderSessionState {
 	readonly #proc: Bun.Subprocess<"pipe", "pipe", "pipe">;
-	readonly #connection: ClientSideConnection;
+	readonly #connection: AcpAgentPeer;
 	readonly #cwd: string;
 	/** Re-applied per turn: the bridge is cached, the policy is not. */
 	#permissionMode: DevinAcpPermissionMode;
@@ -548,7 +575,7 @@ class DevinAcpBridge implements ProviderSessionState {
 			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "pipe",
-			env: process.env,
+			env: devinAcpSpawnEnv(),
 		});
 		const sink = this.#proc.stdin;
 		const output = new WritableStream<Uint8Array>({
@@ -567,16 +594,14 @@ class DevinAcpBridge implements ProviderSessionState {
 				}
 			},
 		});
-		this.#connection = new ClientSideConnection(
-			(_agent: Agent) => this.#client(),
-			ndJsonStream(output, this.#proc.stdout),
-		);
+		this.#connection = connectAcpChild(acpChildStream(output, this.#proc.stdout), this.#client());
 		void this.#drainStderr();
 		void this.#watchExit();
 	}
 
-	get exitError(): Error | null {
-		return this.#exitFailure();
+	get reusable(): boolean {
+		// A killed child may not have published its exit code yet.
+		return !this.#disposed && !this.#exitFailure();
 	}
 
 	/**
@@ -586,7 +611,7 @@ class DevinAcpBridge implements ProviderSessionState {
 	 */
 	#exitFailure(): Error | null {
 		if (this.#exitError) return this.#exitError;
-		const code = this.#proc.exitCode;
+		const code = this.#proc.exitCode ?? this.#proc.signalCode;
 		if (code === null) return null;
 		const tail = this.#stderrTail.trim();
 		return new Error(`Devin ACP process exited with code ${code}${tail.length > 0 ? `: ${tail}` : "."}`);
@@ -596,7 +621,7 @@ class DevinAcpBridge implements ProviderSessionState {
 		return this.#promptCapabilities?.image === true;
 	}
 
-	#client(): Client {
+	#client(): AcpClientHandlers {
 		return {
 			requestPermission: params => this.#handlePermission(params),
 			sessionUpdate: notification => {
@@ -624,7 +649,7 @@ class DevinAcpBridge implements ProviderSessionState {
 	}
 
 	async #watchExit(): Promise<void> {
-		await this.#proc.exited;
+		await acpChildExited(this.#proc, this.#connection);
 		if (this.#disposed) return;
 		this.#disposed = true;
 		this.#exitError = this.#exitFailure();
@@ -894,10 +919,12 @@ class DevinAcpBridge implements ProviderSessionState {
 	/** Cancel the in-flight turn: notify the agent best-effort, then settle the stream. */
 	async cancelTurn(reason?: Error): Promise<void> {
 		const turn = this.#turn;
+		if (!turn || turn.settled) return;
 		const session = await Promise.race([
 			this.#session?.catch(() => undefined) ?? Promise.resolve(undefined),
 			Bun.sleep(DEVIN_ACP_CANCEL_DELIVERY_GRACE_MS).then(() => undefined),
 		]);
+		if (this.#turn !== turn || turn.settled) return;
 		if (session) {
 			try {
 				await this.#connection.cancel({ sessionId: session.id });
@@ -907,11 +934,14 @@ class DevinAcpBridge implements ProviderSessionState {
 		}
 		// Only now wake a parked handshake or prompt: the cancellation must be delivered
 		// before `#runTurn` unwinds and a disposable child is reaped.
-		turn?.requestCancellation();
-		if (turn && !turn.settled) {
+		turn.requestCancellation();
+		if (!turn.settled) {
 			turn.output.stopReason = reason ? "error" : "aborted";
 			if (reason) turn.output.errorMessage = errorMessage(reason);
 			settleTurn(turn, reason ? "error" : "aborted");
+			// Without a session id we cannot cancel the pending handshake over ACP.
+			// Retire its child so the next turn never inherits the parked promise.
+			if (!session) this.close();
 		}
 	}
 
@@ -1009,7 +1039,7 @@ function resolveBridge(config: { streamOptions: DevinAcpOptions | undefined; con
 	if (!stateMap) return { bridge: spawn(), owned: true };
 	const key = devinAcpBridgeIdentity(config.conversationId, cwd, argv);
 	const existing = stateMap.get(key);
-	if (existing instanceof DevinAcpBridge && !existing.exitError) return { bridge: existing, owned: false };
+	if (existing instanceof DevinAcpBridge && existing.reusable) return { bridge: existing, owned: false };
 	if (existing) existing.close();
 	// One conversation maps to one live child. A cwd (or argv) change supersedes the
 	// previous bridge, and leaving it in the map would keep a child bound to the
