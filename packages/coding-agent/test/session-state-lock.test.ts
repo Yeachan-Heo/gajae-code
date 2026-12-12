@@ -1684,7 +1684,7 @@ describe("coordinator session state lock", () => {
 		const readyFile = path.join(root, "holder-ready");
 		const releaseFile = path.join(root, "holder-release");
 		const enteredFile = path.join(root, "contender-entered");
-		const lockModule = path.resolve("packages/coding-agent/src/gjc-runtime/session-state-lock.ts");
+		const lockModule = path.join(import.meta.dir, "../src/gjc-runtime/session-state-lock.ts");
 		const holderScript = `
 			import { withSessionStateFileLock } from ${JSON.stringify(lockModule)};
 			const [stateFile, readyFile, releaseFile] = Bun.argv.slice(-3);
