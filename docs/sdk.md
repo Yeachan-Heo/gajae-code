@@ -54,7 +54,7 @@ reconcile instead of replaying the mutation.
 **Error evidence.** Oversized essential sanitized error evidence may be retained for
 exactly 24 hours in `<effective-agent-dir>/cli-error-evidence-v1`: 64 committed records
 of up to 1 MiB each, 16 MiB committed aggregate, one additional pending file of up to
-1 MiB, and a lock of up to 512 bytes. Follow a verified continuation using `gjc sdk` or
+1 MiB, and a lock of up to 4096 bytes. Follow a verified continuation using `gjc sdk` or
 `gjc daemon` with `--error-ref <id> --error-sha256 <digest>`, optional
 `--error-page <N> --error-agent-dir <dir>`, and `--json` for machine output. Retrieval
 works only at the command root, is exclusive with help and operations, and reads only
@@ -287,8 +287,9 @@ lifecycle or session identity authority.
 
 ### Client → server
 
-SDK core creates inbound frames only after Router attachment checks. Managed adapters
-send through `SessionAttachment`, and process-isolated scripts use `gjc sdk session`.
+SDK core creates inbound frames only after Router attachment checks. External integrations
+must not construct or persist them. Managed adapters send through `SessionAttachment`, and
+process-isolated scripts use `gjc sdk session`.
 
 ### Adapter access to operations
 
@@ -320,10 +321,9 @@ reconnect. A host that cannot capture both atomically returns `unavailable`.
 
 ### Session-local control lifetime
 
-Control views and opaque references belong to one session binding. Context clear,
-authorized native cwd/transcript moves, and committed native logical-session cleanup,
-including cold forks, retire the old views; request fresh controls once the transition
-settles.
+Use fresh controls after a native transition settles; previously returned views and opaque
+references stay retired. Cached control views renew after context clear, authorized native
+cwd/transcript moves, or committed native logical-session cleanup, including cold forks.
 
 - Before-move callbacks retire old views. Fresh controls stay retryably unavailable until the native exclusive writer and all callbacks settle.
 - Only actual native commit or restored-predecessor abort evidence authorizes a new relocation checkpoint. The cwd counter alone never does, and generation changes alone cannot authorize identity changes.
@@ -377,7 +377,8 @@ type SdkPromptTerminalOutcome =
 #### Reading an outcome
 
 `Q26` / `turn.result` is the authoritative public reconciliation query, scoped to the
-same live session runtime. `turn.prompt_status` remains a legacy prompt-only alias that
+same live session runtime. Callers supply `kind: "prompt"` or `kind: "skill"` with exactly
+one selector. `turn.prompt_status` remains a legacy prompt-only alias that
 injects `kind: "prompt"`.
 
 Assign one fresh `clientRef` (a trimmed, non-empty string of at most 128 characters) to
@@ -517,7 +518,7 @@ only the digest plus bounded metadata is stored, never steer text.
 `turn.abort` returns a typed disposition:
 
 - `{ aborted: true }`: the caller's own run, preflight, or queued submission was cancelled.
-- `{ aborted: false, turn: "no_active_turn" }`: the caller does not own the active run and had nothing of its own to cancel.
+- `{ aborted: false, turn: "no_active_turn" }`: no active run belongs to the caller, and it had nothing of its own to cancel.
 - `{ aborted: false, reason: "queue_terminal_unconfirmed" }`: a queued submission's terminal could not be confirmed.
 
 `aborted: false` never means that another prompt was cancelled.
@@ -558,8 +559,9 @@ settled and does not retire a live unsettled execution owner.
 
 #### Abort and prompt
 
-`turn.abort_and_prompt` carries the same authority. When the requester does not own the
-active run (another connection's prompt, or a turn the host started itself, such as an
+`turn.abort_and_prompt` carries the same authority. When the requester owns the active run,
+that run is aborted and the replacement is submitted as an ordinary prompt with the usual
+acceptance result. When the requester does not own the active run (another connection's prompt, or a turn the host started itself, such as an
 interactive terminal turn), nothing is aborted: the replacement text is queued as a steer
 bound to that exact running turn, and other connections' pending prompt preflights stay in
 place. Successful queue admission returns
@@ -1215,7 +1217,7 @@ Full-working-tree observations mark truncation explicitly. Admission remains own
 - **Paths.** NUL-delimited status paths are validated from bounded raw bytes, including both rename endpoints. Invalid UTF-8 rows are withheld with empty bodies and never used as filesystem/Git arguments; valid replacement-character filenames and neighboring rows remain readable with independent frozen UUID refs.
 - **Sensitive content.** Stored credentials are redacted before truncation; sensitive files, escaping paths and symlink bodies are withheld, and external drivers/textconv are disabled. The exact case-insensitive `secrets.json` component is sensitive; `secrets.json.txt` is not. Generic secret detection remains best effort.
 
-Legacy Q06–Q08 use the same SDK-owned reader with a tracked-unstaged selection made before body reads. They reject incomplete snapshots with `diff_too_large` and report credential-store failures as fixed `git_failure` diagnostics. Q47 metadata is restricted together with the rest of the `diff.*` family.
+Legacy Q06–Q08 use the same SDK-owned reader with a tracked-unstaged selection made before body reads. They reject incomplete snapshots with `diff_too_large` and report credential-store failures as fixed `git_failure` diagnostics. Q47 is restricted only because it is grouped with the rest of the `diff.*` family; its scope metadata reveals no paths.
 
 ### Managed user Bash and Python operators
 
@@ -1798,7 +1800,7 @@ started) publishes no readiness and is never relayed to.
 
 The supervisor polls for the published intent, validates it against its own binding, generation and
 server key, relays only to a child whose readiness record names that exact child, and relays
-in two durable phases under that lock: it publishes a pending record for that exact intent
+in two durable phases under the generation lock: it publishes a pending record for that exact intent
 (`relay-<generation>.pending.json`), samples the relay instant, rechecks the intent's
 deadline on that instant, relays SIGUSR2 exactly once through its original child spawn
 handle (by signal number: Bun's `Subprocess.kill` resolves signal names with Linux numbers),
