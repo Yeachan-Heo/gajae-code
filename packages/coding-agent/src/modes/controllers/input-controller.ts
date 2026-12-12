@@ -724,7 +724,7 @@ export class InputController {
 	#clearComposer(): void {
 		this.#cancelPendingFollowUp();
 		const text = this.ctx.editor.getText();
-		if (text.trim()) {
+		if (text.trim() && !this.ctx.pendingImages?.length) {
 			this.ctx.editor.addToHistory(text);
 		}
 		this.ctx.clearEditor();
@@ -1345,12 +1345,11 @@ export class InputController {
 			if ((inputImages?.length ?? 0) > 0) {
 				// Enter already emptied the editor. The compaction queue cannot carry images,
 				// so return the original draft, not an extension rewrite that would run twice.
-				// History stores only text. Without handback, recall could pair old placeholders with newer images.
+				// Keep it out of text-only history: after discard, a new paste can reuse the same image slot.
 				if (!this.#handBackDraft(draftText, pendingImages, composer)) {
 					this.ctx.showStatus("Compaction in progress. Image prompt not queued or restored; newer draft kept.");
 					return;
 				}
-				this.ctx.editor.addToHistory(draftText);
 				this.ctx.showStatus(
 					"Compaction in progress. Images cannot be queued yet; draft kept. Send it again after compaction.",
 				);

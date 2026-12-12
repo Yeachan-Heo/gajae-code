@@ -200,7 +200,7 @@ describe("InputController skill command images", () => {
 	});
 
 	for (const draft of ["compare [image 1] and [image 2]", "[image 1] [image 2]"]) {
-		it(`keeps a compaction-refused Enter draft and its history: ${draft}`, async () => {
+		it(`keeps a compaction-refused Enter draft for direct retry: ${draft}`, async () => {
 			const images = [IMAGE, OTHER_IMAGE];
 			const stub = createContext({ skillCommands, pendingImages: images, realEditor: true, compacting: true });
 			const controller = new InputController(stub.ctx);
@@ -223,10 +223,6 @@ describe("InputController skill command images", () => {
 			expect(stub.ctx.showStatus).toHaveBeenCalledWith(
 				"Compaction in progress. Images cannot be queued yet; draft kept. Send it again after compaction.",
 			);
-			// Up-arrow must recover the rejected prompt, not just retain it on screen.
-			stub.ctx.editor.setText("");
-			stub.ctx.editor.handleInput("\x1b[A");
-			expect(stub.ctx.editor.getText()).toBe(draft);
 			Object.assign(stub.ctx.session, { isCompacting: false, isStreaming: true });
 			stub.ctx.editor.handleInput("\r");
 			await pendingSubmit;
@@ -235,6 +231,41 @@ describe("InputController skill command images", () => {
 			expect(stub.ctx.showError).not.toHaveBeenCalled();
 		});
 	}
+
+	it("cannot recall a discarded compaction draft after a new paste reuses its image slot", async () => {
+		const stub = createContext({ skillCommands, pendingImages: [IMAGE], realEditor: true, compacting: true });
+		const controller = new InputController(stub.ctx);
+		controller.setupEditorSubmitHandler();
+		const submit = stub.editor.onSubmit;
+		if (!submit) throw new Error("expected an installed editor submit handler");
+		let pendingSubmit: Promise<void> | undefined;
+		stub.editor.onSubmit = text => {
+			pendingSubmit = submit(text);
+			return pendingSubmit;
+		};
+		const { editor } = stub.ctx;
+		editor.addToHistory("previous prompt");
+		const history = vi.spyOn(editor, "addToHistory");
+		editor.setText("inspect [image 1]");
+		editor.handleInput("\r");
+		await pendingSubmit;
+		expect(editor.getText()).toBe("inspect [image 1]");
+		expect(stub.ctx.pendingImages).toEqual([IMAGE]);
+		controller.handleCtrlC();
+		expect(editor.getText()).toBe("");
+		editor.handleInput("\x1b[A");
+		expect(editor.getText()).toBe("previous prompt");
+		stub.ctx.pendingImages = [OTHER_IMAGE];
+		editor.setText("[image 1]");
+		// addToHistory feeds both Up-arrow and the persistent history search.
+		expect(history).not.toHaveBeenCalled();
+		Object.assign(stub.ctx.session, { isCompacting: false, isStreaming: true });
+		editor.handleInput("\r");
+		await pendingSubmit;
+		expect(stub.prompts).toEqual([
+			{ text: "[image 1]", options: expect.objectContaining({ images: [OTHER_IMAGE] }) },
+		]);
+	});
 
 	it("keeps a refused image prompt out of history when a newer draft owns the same image slot", async () => {
 		const started = Promise.withResolvers<void>();
@@ -313,7 +344,7 @@ describe("InputController skill command images", () => {
 		expect(stub.ctx.pendingImages).toBe(images);
 		stub.ctx.editor.setText("");
 		stub.ctx.editor.handleInput("\x1b[A");
-		expect(stub.ctx.editor.getText()).toBe(draft);
+		expect(stub.ctx.editor.getText()).toBe("");
 		expect(stub.prompts).toHaveLength(0);
 		expect(stub.ctx.queueCompactionMessage).not.toHaveBeenCalled();
 	});

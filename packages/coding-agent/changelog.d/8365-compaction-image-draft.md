@@ -1,3 +1,3 @@
 ### Fixed
 
-- Keep image-bearing prompts and their attachments in the composer when Enter cannot queue them during compaction, record their text in Up-arrow history, and explain that they need resubmission after compaction (#8365).
+- Keep image prompts and attachments in the composer for resubmission after compaction, without saving refused drafts to text-only history where they could be recalled with the wrong image (#8365).
