@@ -35,6 +35,59 @@ export async function resolveConfigValue(config: string, cacheScope?: string): P
 	return envValue || config;
 }
 
+/**
+ * Whether an HTTP `Authorization: Bearer` header can carry the API key exactly as given: no
+ * C0/C1 control characters and accepted by the runtime `Headers` constructor. Setup and
+ * discovery send the whole value as the bearer, so this never unwraps structured keys.
+ */
+export function isHeaderCompatibleApiKey(key: string): boolean {
+	if (!key || /[\u0000-\u001f\u007f-\u009f]/.test(key)) return false;
+	try {
+		new Headers({ authorization: `Bearer ${key}` });
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Header compatibility for a stored credential of any provider. A structured key — a JSON
+ * object with a string `token`, as Kiro and GitHub Copilot store it — is sent as that token,
+ * so the token is what must fit the header; the JSON wrapper may be formatted across lines.
+ */
+function isHeaderCompatibleStoredCredential(key: string): boolean {
+	return isHeaderCompatibleApiKey(structuredApiKeyToken(key) ?? key);
+}
+
+function structuredApiKeyToken(key: string): string | undefined {
+	if (!key.trimStart().startsWith("{")) return undefined;
+	try {
+		const parsed: unknown = JSON.parse(key);
+		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+		const token = (parsed as { token?: unknown }).token;
+		return typeof token === "string" ? token : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Resolve a stored API key config value (`!command`, environment variable name, or literal)
+ * while enforcing header compatibility. Command syntax is determined from the raw stored
+ * reference in `resolveConfigValue`; resolved values that begin with `!` are accepted as long
+ * as they are non-empty and header-compatible. Returns `undefined` when resolution fails, or
+ * when the effective value is empty or cannot be carried in an HTTP Authorization header.
+ */
+export async function resolveApiKeyConfigValue(config: string, cacheScope?: string): Promise<string | undefined> {
+	const resolved = await resolveConfigValue(config, cacheScope);
+	if (resolved === undefined) return undefined;
+	const trimmed = resolved.trim();
+	if (!trimmed || !isHeaderCompatibleStoredCredential(resolved)) {
+		return undefined;
+	}
+	return resolved;
+}
+
 async function executeCommand(commandConfig: string, cacheScope?: string): Promise<string | undefined> {
 	const cacheKey = cacheScope === undefined ? commandConfig : `${cacheScope}\u0000${commandConfig}`;
 	const cached = commandResultCache.get(cacheKey);
