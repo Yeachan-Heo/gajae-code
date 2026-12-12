@@ -482,6 +482,37 @@ describe("provider onboarding setup core", () => {
 		expect(findProviderPreset("teamo-router")?.id).toBe("teamorouter");
 	});
 
+	it("adds Atlara with automatic discovery", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({ preset: "atlara", modelsPath });
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as {
+			providers?: Record<
+				string,
+				{
+					baseUrl?: string;
+					api?: string;
+					apiKeyEnv?: string;
+					discovery?: unknown;
+					models?: Array<{ id: string }>;
+				}
+			>;
+		};
+		const provider = parsed.providers?.atlara;
+
+		expect(result.providerId).toBe("atlara");
+		expect(result.presetName).toBe("Atlara");
+		expect(provider).toMatchObject({
+			baseUrl: "https://api.atlara.ai/v1",
+			api: "openai-completions",
+			apiKeyEnv: "ATLARA_API_KEY",
+			discovery: { type: "openai-models-list" },
+		});
+		expect(result.modelIds).toEqual([]);
+		expect(formatProviderSetupResult(result)).toContain("Models: discovered automatically");
+		expect(provider?.models).toBeUndefined();
+		expect(findProviderPreset("atlara-ai")?.id).toBe("atlara");
+	});
+
 	it("adds Standard Compute with automatic discovery", async () => {
 		const modelsPath = await tempModelsPath();
 		const result = await addApiCompatibleProvider({ preset: "standardcompute", modelsPath });
