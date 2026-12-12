@@ -335,12 +335,7 @@ function invoke(
 		case "mode.plan.set":
 			return surface.setPlanMode(input.on as boolean);
 		case "mode.goal.operate":
-			return surface.operateGoal(
-				text(input, "op"),
-				input.objective as string | undefined,
-				input.force === true,
-				idempotencyKey,
-			);
+			return surface.operateGoal(text(input, "op"), input.objective as string | undefined);
 		case "todo.replace":
 			return surface.replaceTodo(input.items);
 		case "model.role.set":
@@ -627,9 +622,7 @@ export function dispatchControl(
 	const brokerAbortInput = row.sdkId === "turn.abort" && isInput(request.input) ? request.input : undefined;
 	const brokerAbortFieldPresent =
 		brokerAbortInput !== undefined && Object.hasOwn(brokerAbortInput, BROKER_RUNTIME_ABORT_CAPABILITY_FIELD);
-	const brokerAbortAuthorized =
-		(row.sdkId === "turn.abort" || row.sdkId === "mode.goal.operate") &&
-		hasBrokerRuntimeAbortCapability(request.input);
+	const brokerAbortAuthorized = row.sdkId === "turn.abort" && hasBrokerRuntimeAbortCapability(request.input);
 	if (BROKER_LIFECYCLE_CONTROL_OPERATIONS.has(row.sdkId) && !brokerCloseAuthorized && !brokerReviseAuthorized)
 		return Promise.resolve(
 			failure(
@@ -640,30 +633,10 @@ export function dispatchControl(
 		);
 	if (!isInput(request.input))
 		return Promise.resolve(failure(request.id, "invalid_input", "Control input must be an object."));
-	if (row.sdkId === "mode.goal.operate" && Object.hasOwn(request.input, "force")) {
-		if (!brokerAbortAuthorized)
-			return Promise.resolve(
-				failure(
-					request.id,
-					"operation_prohibited",
-					"Human force drop is available only through the local Broker control route.",
-				),
-			);
-		if (
-			request.input.op !== "drop" ||
-			request.input.force !== true ||
-			request.confirm !== true ||
-			!request.idempotencyKey ||
-			Object.keys(request.input).some(key => !["op", "force", BROKER_RUNTIME_ABORT_CAPABILITY_FIELD].includes(key))
-		)
-			return Promise.resolve(
-				failure(
-					request.id,
-					"invalid_input",
-					"Human force drop requires op:drop, force:true, confirm:true and an idempotency key.",
-				),
-			);
-	}
+	if (row.sdkId === "mode.goal.operate" && Object.hasOwn(request.input, "force"))
+		return Promise.resolve(
+			failure(request.id, "operation_prohibited", "Confirm /goal drop --force in the owning terminal instead."),
+		);
 	if (
 		row.sdkId === "turn.steer" &&
 		Object.hasOwn(request.input, "expectedSdkRunToken") &&
@@ -695,10 +668,6 @@ export function dispatchControl(
 			failure(request.id, "operation_not_session_owned", `${request.operation} is not installed for this session.`),
 		);
 	let dispatchRequest: ControlRequest = request;
-	if (row.sdkId === "mode.goal.operate" && request.input.force === true) {
-		const { [BROKER_RUNTIME_ABORT_CAPABILITY_FIELD]: _capability, ...input } = request.input;
-		dispatchRequest = { ...request, input };
-	}
 	if (row.sdkId === "turn.abort" && request.input.mode === "terminal") {
 		const publicInput = brokerAbortInput
 			? (() => {
@@ -745,9 +714,6 @@ export function dispatchControl(
 			throw error;
 		}
 	}
-	// Human stop must preempt ordered controls that may themselves be waiting on the live turn.
-	if (row.sdkId === "mode.goal.operate" && request.input.force === true)
-		return idempotent(surface, row, dispatchRequest, work);
 	if (row.idempotency === "idempotent" && dispatchRequest.idempotencyKey)
 		return idempotent(surface, row, dispatchRequest, work);
 	if (row.sdkId === "turn.steer") {

@@ -1119,17 +1119,8 @@ export function operatorAbortBrokerRequest(
 	input: JsonRecord,
 	args: Pick<SdkSessionCliArgs, "confirm" | "idempotencyKey">,
 ): JsonRecord | undefined {
-	if (operation === "mode.goal.operate" && Object.hasOwn(input, "force")) {
-		if (
-			input.op !== "drop" ||
-			input.force !== true ||
-			Object.keys(input).some(key => key !== "op" && key !== "force")
-		)
-			throw new SdkSessionCliError("invalid_input", "Human goal stop requires exactly op:drop and force:true.", 2);
-		if (args.confirm !== true || !args.idempotencyKey)
-			throw new SdkSessionCliError("invalid_input", "Human goal stop requires --confirm and --idempotency-key.", 2);
-		return { sessionId, operation, input, confirm: true };
-	}
+	if (operation === "mode.goal.operate" && Object.hasOwn(input, "force"))
+		throw new SdkSessionCliError("invalid_input", "Confirm /goal drop --force in the owning terminal instead.", 2);
 	if (!Object.hasOwn(input, "operator")) return undefined;
 	if (operation !== "turn.abort")
 		throw new SdkSessionCliError("invalid_input", "operator is only available for terminal turn.abort.", 2);
@@ -2285,8 +2276,8 @@ async function runRawControl(
 ): Promise<unknown> {
 	const invalid = validateAdapterControl(operation, input, { allowUltrafastTier: true });
 	if (invalid) throw new SdkSessionCliError(invalid.code, invalid.message, 2);
-	await ensureBroker({ agentDir });
 	const operatorRequest = operatorAbortBrokerRequest(sessionId, operation, input, args);
+	await ensureBroker({ agentDir });
 	if (operatorRequest) return await requestBrokerOperatorAbort(agentDir, operatorRequest, args);
 	return await withRouter(
 		agentDir,

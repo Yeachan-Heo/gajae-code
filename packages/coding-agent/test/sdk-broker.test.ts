@@ -4979,99 +4979,7 @@ describe("SDK broker identity and discovery", () => {
 		}
 	});
 
-	for (const version of [undefined, 0, 1, 2, "1", "ambiguous"]) {
-		it(`requires endpoint-bound human goal stop version 1 (advertised ${JSON.stringify(version)})`, async () => {
-			const dir = await temp();
-			const stateRoot = path.join(dir, ".gjc", "state");
-			const sessionId = "goal-stop-capability";
-			const endpointPath = path.join(stateRoot, "sdk", `${sessionId}.json`);
-			const broker = new Broker({ agentDir: dir });
-			const controls: Array<Record<string, unknown>> = [];
-			const server = Bun.serve({
-				hostname: "127.0.0.1",
-				port: 0,
-				fetch(request, server) {
-					if (server.upgrade(request)) return;
-					return new Response("WebSocket required", { status: 426 });
-				},
-				websocket: {
-					open(ws) {
-						ws.send(JSON.stringify({ type: "hello" }));
-					},
-					message(ws, message) {
-						const frame = JSON.parse(String(message)) as Record<string, unknown>;
-						if (frame.type === "query_request") {
-							ws.send(
-								JSON.stringify({
-									id: frame.id,
-									ok: true,
-									page: {
-										items:
-											version === "ambiguous"
-												? [{ humanGoalStopVersion: 1 }, {}]
-												: [{ humanGoalStopVersion: version }],
-									},
-								}),
-							);
-						} else if (frame.type === "control_request") {
-							controls.push(frame);
-							ws.send(JSON.stringify({ id: frame.id, ok: true, result: { cancelled: true } }));
-						}
-					},
-				},
-			});
-			await broker.start();
-			try {
-				await fs.mkdir(path.dirname(endpointPath), { recursive: true });
-				await fs.writeFile(
-					endpointPath,
-					JSON.stringify({
-						sessionId,
-						pid: process.pid,
-						url: `ws://127.0.0.1:${server.port}`,
-						token: "goal-stop-token",
-					}),
-				);
-				await broker.index.append({
-					type: "host_registered",
-					sessionId,
-					locator: { cwd: dir, worktreeRoot: null, stateRoot },
-					endpointGeneration: 1,
-					pid: process.pid,
-					endpointMtimeMs: (await fs.stat(endpointPath)).mtimeMs,
-					lifecycleRequestId: "goal-stop-authority",
-				});
-				await broker.index.append({
-					type: "host_heartbeat",
-					sessionId,
-					locator: { cwd: dir, worktreeRoot: null, stateRoot },
-					endpointGeneration: 1,
-					pid: process.pid,
-				});
-				const result = await broker.handleRequest(
-					"session.control",
-					{ sessionId, operation: "mode.goal.operate", input: { op: "drop", force: true }, confirm: true },
-					"goal-stop-key",
-				);
-				if (version === 1) {
-					expect(result).toEqual({ ok: true, result: { cancelled: true } });
-					expect(controls).toHaveLength(1);
-					expect(controls[0]).toMatchObject({
-						input: { op: "drop", force: true, [BROKER_RUNTIME_ABORT_CAPABILITY_FIELD]: "goal-stop-authority" },
-					});
-				} else {
-					expect(result).toMatchObject({ ok: false, error: { code: "operator_control_unsupported" } });
-					expect(controls).toEqual([]);
-				}
-			} finally {
-				server.stop(true);
-				await broker.stop();
-				await fs.rm(dir, { recursive: true, force: true });
-			}
-		});
-	}
-
-	it("routes confirmed operator terminal aborts with the indexed private capability", async () => {
+	it("rejects confirmed force drop and routes only terminal abort with the indexed private capability", async () => {
 		const dir = await temp();
 		const stateRoot = path.join(dir, ".gjc", "state");
 		const sessionId = "operator-abort";
@@ -5137,6 +5045,14 @@ describe("SDK broker identity and discovery", () => {
 				endpointGeneration: 1,
 				pid: process.pid,
 			});
+			expect(
+				await broker.handleRequest(
+					"session.control",
+					{ sessionId, operation: "mode.goal.operate", input: { op: "drop", force: true }, confirm: true },
+					"goal-stop-key",
+				),
+			).toMatchObject({ ok: false, error: { code: "invalid_input" } });
+			expect(requests).toEqual([]);
 			expect(
 				await broker.handleRequest(
 					"session.control",

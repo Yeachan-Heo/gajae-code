@@ -155,8 +155,6 @@ export interface SdkCapabilities {
 	 * fields. Older hosts omit it and silently ignore `exchanges`.
 	 */
 	btwAskExchangesVersion: 1;
-	/** Durable human cancellation followed by owned-work terminal abort; older hosts silently ignore force. */
-	humanGoalStopVersion: 1;
 	/** Startup surface that owns host-level permission and lifecycle authority. */
 	primaryControlSurface: "cli" | "sdk";
 }
@@ -181,7 +179,6 @@ export function createSdkCapabilities(
 		hostTools,
 		promptTerminalOutcomeVersion: 1,
 		btwAskExchangesVersion: 1,
-		humanGoalStopVersion: 1,
 		primaryControlSurface,
 	};
 }

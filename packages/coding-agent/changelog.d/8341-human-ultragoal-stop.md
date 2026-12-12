@@ -1,3 +1,3 @@
 ### Fixed
 
-- Add confirmed human-only `/goal drop --force` and local SDK goal control to durably cancel Ultragoal, revoke continuation and request exact owned execution termination without falsifying completion; retain audit history and expose human stop guidance.
+- Restrict `/goal drop --force` to human confirmation in a trusted local interactive session. It durably cancels Ultragoal, prevents continuation and requests termination of only the owned execution while preserving audit history without marking the goal complete. SDK clients cannot force a stop.

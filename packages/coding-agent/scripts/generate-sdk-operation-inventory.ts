@@ -14,7 +14,7 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 	"agent_session:registerHumanGoalStopAbort":
 		"internal host-owned terminal-abort binding for human goal stop; never exposed through ExtensionContext",
 	"agent_session:forceDropGoal":
-		"internal human-stop service reached only by TUI confirmation or Broker-authorized mode.goal.operate; not an independent public operation",
+		"internal human-stop service available only after trusted local interactive confirmation; not an SDK operation",
 	"agent_session:isGoalRunCancelled":
 		"internal canonical cancellation admission check for goal creation and restoration; not an independent SDK operation",
 	"agent_session:prepareCloseIfIdle":
