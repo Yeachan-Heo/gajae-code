@@ -235,6 +235,24 @@ describe("human-authoritative Ultragoal stop", () => {
 			expect(h.submissions).toEqual([]);
 		});
 
+	test("future mode state reports cleanup failure without preventing live abort", async () => {
+		const h = await harness();
+		const prompt = h.session.prompt("Execute the durable plan");
+		await h.started.promise;
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		const statePath = modeStatePath(cwd, sessionId, "ultragoal");
+		const future = JSON.stringify({ version: 999, active: true, current_phase: "active" });
+		await Bun.write(statePath, future);
+		await expect(h.session.forceDropGoal()).rejects.toThrow("cleanup failed");
+		expect((await readUltragoalPlan(cwd, sessionId))?.humanCancelled).toBeDefined();
+		expect(h.aborts()).toBe(1);
+		await prompt;
+		expect(h.session.isStreaming).toBe(false);
+		expect(h.session.getGoalModeState()).toBeUndefined();
+		expect(await Bun.file(statePath).text()).toBe(future);
+	});
+
 	test("without SDK or notification callbacks the TUI commits cancellation before aborting locally", async () => {
 		const h = await harness("steer", true, false);
 		const prompt = h.session.prompt("Execute without a host");
@@ -310,6 +328,10 @@ describe("human-authoritative Ultragoal stop", () => {
 			expect(
 				await Bun.file(modeStatePath(h.root.path(), h.manager.getSessionId(), "ultragoal")).json(),
 			).toMatchObject({ active: false, current_phase: "cancelled" });
+			const history = await runNativeUltragoalCommand(["succession", "status", "--json"], h.root.path());
+			expect(history.status).toBe(0);
+			const offer = await runNativeUltragoalCommand(["succession", "offer"], h.root.path());
+			expect(offer.stderr).toContain("cancelled by the human operator");
 			const recreate = await runNativeUltragoalCommand(["create-goals", "--brief", "recreate"], h.root.path());
 			expect(recreate.status).toBe(1);
 			expect(recreate.stderr).toContain("cancelled by the human operator");

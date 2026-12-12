@@ -5608,7 +5608,8 @@ async function dispatchUltragoalCommand(
 	}
 	try {
 		const command = commandName(args);
-		if (command !== "status" && (await isUltragoalRunCancelled(cwd, sessionId))) {
+		const successionStatus = command === "succession" && args.filter(arg => !arg.startsWith("-"))[1] === "status";
+		if (command !== "status" && !successionStatus && (await isUltragoalRunCancelled(cwd, sessionId))) {
 			return {
 				status: 1,
 				stderr:
@@ -5971,7 +5972,7 @@ async function reconcileUltragoalState(cwd: string, agentDir?: string, explicitS
 		const message = error instanceof Error ? error.message : String(error);
 		process.stderr.write(`ultragoal state reconciliation failed: ${message}\n`);
 		try {
-			await appendLedger(cwd, { type: "reconcile_failed", error: message });
+			await appendLedger(cwd, { type: "reconcile_failed", error: message }, sessionId);
 		} catch {
 			// Best-effort audit; never let a secondary failure change command semantics.
 		}

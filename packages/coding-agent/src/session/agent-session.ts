@@ -17185,7 +17185,15 @@ export class AgentSession {
 		const generation = this.#promptGeneration;
 		// Commit the restart fence before abort can terminate this process. A failed
 		// cancellation write must not dispatch terminal abort or report a durable stop.
-		await cancelUltragoalRun(cwd, sessionId);
+		const failures: unknown[] = [];
+		try {
+			await cancelUltragoalRun(cwd, sessionId);
+		} catch (error) {
+			// Ledger or mode-state cleanup can fail after goals.json was committed.
+			// Only the canonical fence authorizes abort, including on a retry.
+			if (!(await isUltragoalRunCancelled(cwd, sessionId))) throw error;
+			failures.push(error);
+		}
 		const abort = Promise.resolve().then(() => {
 			// The plan lock may have outlived the original turn or even this session.
 			if (this.sessionId !== sessionId || generation !== this.#promptGeneration)
@@ -17197,7 +17205,6 @@ export class AgentSession {
 			turn: "uncertain",
 			reason: error instanceof Error ? error.message : String(error),
 		}));
-		const failures: unknown[] = [];
 		try {
 			await clearPendingGoalModeRequest(cwd, sessionId);
 		} catch (error) {
@@ -17219,7 +17226,7 @@ export class AgentSession {
 				execution.ownedWork === "stopped";
 			throw new AggregateError(
 				failures,
-				`Human stop could not finish durable cancellation. Execution termination is ${stopped ? "confirmed" : "uncertain"}. Retry the human stop; do not assume the run was abandoned.`,
+				`Human cancellation was recorded, but cleanup failed. Execution termination is ${stopped ? "confirmed" : "uncertain"}. Retry the human stop to finish cleanup.`,
 			);
 		}
 		return { cancelled: true, execution };
