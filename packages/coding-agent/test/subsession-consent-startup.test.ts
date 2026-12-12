@@ -2,13 +2,18 @@ import { describe, expect, test } from "bun:test";
 import * as path from "node:path";
 import { getBundledModel } from "@gajae-code/ai";
 import { getProjectDir, setProjectDir, TempDir } from "@gajae-code/utils";
+import { AsyncJobManager } from "../src/async/job-manager";
 import { parseArgs } from "../src/cli/args";
 import { Settings } from "../src/config/settings";
 import { runRootCommand } from "../src/main";
+import { createParentCapabilityGrant } from "../src/sdk/broker/parent-capability";
+import { registerParentHostCleanup, SessionSdkSessionRuntime } from "../src/sdk/host/session-runtime";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "../src/sdk/session";
+import { bindSessionSubsessions, sessionSubsessions } from "../src/sdk/subsession-bootstrap";
 import { SubsessionService } from "../src/sdk/subsession-service";
 import type { AgentSession } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
+import { SessionManager } from "../src/session/session-manager";
 import { EventBus } from "../src/utils/event-bus";
 
 const model = getBundledModel("anthropic", "claude-sonnet-4-5");
@@ -23,7 +28,7 @@ async function captureOptions(dir: string, flags: string[]): Promise<CreateAgent
 	settings.override("startup.checkUpdate", false);
 	let captured: CreateAgentSessionOptions | undefined;
 	try {
-		// Print is only a startup harness here: no production child factory exists yet.
+		// Print captures trusted CLI options without starting an interactive host.
 		await runRootCommand(
 			parseArgs(["--print", "--no-session", "--no-tools", "--no-lsp", "--no-skills", "--no-rules", ...flags]),
 			[],
@@ -84,6 +89,54 @@ function admission(options: CreateAgentSessionOptions) {
 }
 
 describe("trusted persisted-child consent startup", () => {
+	test("host shutdown fences the bound service and joins transition cleanup", async () => {
+		using temp = TempDir.createSync("@gjc-parent-host-");
+		const cwd = temp.path();
+		const sessionManager = SessionManager.inMemory(cwd);
+		const sessionId = sessionManager.getSessionId();
+		const grant = await createParentCapabilityGrant(sessionId, cwd);
+		let transition: (() => Promise<void> | void) | undefined;
+		const session = {
+			registerToolSessionTransitionCleanup(cleanup: () => Promise<void> | void) {
+				transition = cleanup;
+			},
+		} as unknown as AgentSession;
+		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const cleanup = bindSessionSubsessions(session, {
+			agentDir: cwd,
+			cwd,
+			sessionManager,
+			grant,
+			allowPersistedChildren: true,
+			jobs: { manager, ownerId: sessionId },
+		});
+		const verify = grant.verify.bind(grant);
+		registerParentHostCleanup(verify, cleanup);
+		const runtime = new SessionSdkSessionRuntime({
+			parentCapabilityVerify: verify,
+			transport: {
+				sessionId,
+				stateRoot: cwd,
+				token: crypto.randomUUID(),
+				onFrame: () => undefined,
+				sendFrame: () => {},
+				start: async () => ({ url: "ws://127.0.0.1" }),
+				stop: async () => {},
+			},
+		});
+		await runtime.start();
+		const bound = sessionSubsessions(session);
+		expect(bound).toBeDefined();
+		expect(bound).not.toHaveProperty("dispose");
+		const stopped = runtime.stop();
+		expect(sessionSubsessions(session)).toBeUndefined();
+		expect(() => grant.capability).toThrow("revoked");
+		expect(() => bound!.spawn({ requestKey: "late", prompt: "hello" })).toThrow("closing");
+		expect(transition).toBeDefined();
+		await Promise.all([transition!(), stopped]);
+		await manager.dispose();
+	});
+
 	test("actual CLI options reach the service gate and do not carry across invocations", async () => {
 		using temp = TempDir.createSync("@gjc-consent-startup-");
 		const allowed = admission(await captureOptions(temp.path(), ["--allow-persisted-children"]));

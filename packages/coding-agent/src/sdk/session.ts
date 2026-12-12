@@ -185,7 +185,11 @@ import { createReconciliationStore, type ReconciliationStore } from "../sdk/bus/
 import { NotificationSessionController } from "../sdk/bus/session-control";
 import { shouldHostSdk } from "../sdk/host";
 import { markAutoroutingInactive } from "../sdk/host/internal-autorouting-state";
-import { createSdkSessionRuntimeExtension, registerSdkOnlyNotificationCommand } from "../sdk/host/session-runtime";
+import {
+	createSdkSessionRuntimeExtension,
+	registerParentHostCleanup,
+	registerSdkOnlyNotificationCommand,
+} from "../sdk/host/session-runtime";
 import { createSdkWebSocketTransport } from "../sdk/host/websocket-transport";
 import type { SecretObfuscator } from "../secrets";
 import {
@@ -4422,7 +4426,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			!options.hookPaths?.length &&
 			!options.additionalExtensionPaths?.length &&
 			!options.mcpConfigPath &&
+			asyncJobManagerOwned &&
 			asyncJobManager &&
+			!masterModeContext &&
 			!lifecycleStartupCapability &&
 			!options.ephemeral &&
 			!options.inheritedContext
@@ -4438,6 +4444,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					sessionManager.getSessionFile() === parentSessionFile,
 				() => {
 					if (
+						// Root CLI discovers persisted auth before calling the SDK. Other
+						// injected registries do not establish credential-store provenance.
+						(hasInjectedAuth && options.modelRegistryStartupMutation?.owner !== "cli-root") ||
 						session.clientBridge ||
 						session.getSdkPermissionProvider() ||
 						options.credentialSelector ||
@@ -4496,8 +4505,16 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				);
 			}
 		}
-		const parentCapabilityVerify: ParentCapabilityGrant["verify"] = async frame =>
-			(await parentCapabilityGrant?.verify(frame)) ?? { ok: false, nonce: "", epoch: "" };
+		const parentCapabilityVerify = parentCapabilityGrant?.verify.bind(parentCapabilityGrant);
+		let closeSubsessions: (() => Promise<void>) | undefined;
+		let parentHostStopped = false;
+		if (parentCapabilityVerify) {
+			registerParentHostCleanup(parentCapabilityVerify, async () => {
+				parentHostStopped = true;
+				parentCapabilityGrant?.revoke();
+				await closeSubsessions?.();
+			});
+		}
 		const ownerEndpointGeneration = masterModeContext
 			? createOwnerEndpointGenerationTracker(
 					masterModeContext.ownerSessionId,
@@ -6311,8 +6328,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// carried by the host replay ring through the internal runtime seam above.
 		if (autoroutingInactive) session.configWarnings.push(AUTOROUTING_INACTIVE_WARNING);
 		hasSession = true;
-		if (parentCapabilityGrant && asyncJobManager) {
-			bindSessionSubsessions(session, {
+		if (parentCapabilityGrant && asyncJobManager && !parentHostStopped) {
+			closeSubsessions = bindSessionSubsessions(session, {
 				agentDir,
 				cwd,
 				sessionManager,
