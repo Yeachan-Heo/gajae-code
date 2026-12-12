@@ -431,8 +431,9 @@ impl NotificationServer {
 		}
 
 		let frame_tsfn = self.on_frame.lock().take();
-		let frame_rx = handle.take_frame_receiver();
-		if let (Some(tsfn), Some(mut rx)) = (frame_tsfn, frame_rx) {
+		if let Some(tsfn) = frame_tsfn
+			&& let Some(mut rx) = handle.take_frame_receiver()
+		{
 			let task = napi::tokio::spawn(async move {
 				while let Some((connection_id, json)) = rx.recv().await {
 					tsfn.call(
@@ -442,6 +443,8 @@ impl NotificationServer {
 				}
 			});
 			self.pump_tasks.lock().push(task);
+		} else {
+			handle.discard_frame_receiver();
 		}
 
 		let capability_tsfn = self.on_negotiated_capabilities.lock().take();

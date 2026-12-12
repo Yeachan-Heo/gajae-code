@@ -1,9 +1,10 @@
 import { describe, expect, it } from "bun:test";
-import type { AgentSideConnection, ClientCapabilities, RequestPermissionRequest } from "@agentclientprotocol/sdk";
+import type { ClientCapabilities, RequestPermissionRequest } from "@agentclientprotocol/sdk/unstable";
 import { createAcpClientBridge } from "../src/modes/acp/acp-client-bridge";
+import type { AcpClientPeer } from "../src/modes/acp/acp-connection";
 
 function expectPermissionPrompt(clientCapabilities: ClientCapabilities | undefined, enabled: boolean): void {
-	const bridge = createAcpClientBridge({} as AgentSideConnection, "session-1", clientCapabilities);
+	const bridge = createAcpClientBridge({} as AcpClientPeer, "session-1", clientCapabilities);
 	expect(bridge.capabilities.requestPermission).toBe(enabled);
 	expect(typeof bridge.requestPermission === "function").toBe(enabled);
 }
@@ -16,7 +17,7 @@ describe("ACP client bridge permission requests", () => {
 				request = params;
 				return { outcome: { outcome: "selected" as const, optionId: "allow_once" } };
 			},
-		} as unknown as AgentSideConnection;
+		} as unknown as AcpClientPeer;
 
 		const bridge = createAcpClientBridge(connection, "session-1", {
 			_meta: { gjc: { permissionHandling: "prompt" } },
@@ -51,7 +52,7 @@ describe("ACP client bridge permission requests", () => {
 			async requestPermission() {
 				return { outcome: { outcome: "cancelled" as const } };
 			},
-		} as unknown as AgentSideConnection;
+		} as unknown as AcpClientPeer;
 		const bridge = createAcpClientBridge(connection, "session-1", {
 			_meta: { gjc: { permissionHandling: "prompt" } },
 		});
