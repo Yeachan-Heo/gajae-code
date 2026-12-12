@@ -74,6 +74,56 @@ async function fixture(available: boolean, action: (home: string) => Promise<voi
 	}
 }
 
+function seedLegacySettings(home: string, disabled: string[] = []) {
+	const db = new Database(path.join(home, "agent/agent.db"));
+	try {
+		db.run("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+		db.run("INSERT INTO settings VALUES ('disabledProviders', ?)", [JSON.stringify(disabled)]);
+	} finally {
+		db.close();
+	}
+}
+
+test("legacy policy is absent-only and an active journal prevents verification", async () => {
+	await fixture(true, async home => {
+		seedLegacySettings(home, ["openai"]);
+		await Bun.write(
+			path.join(home, "agent/models.yml"),
+			"profiles:\n  direct:\n    required_providers: []\n    model_mapping:\n      default: openai/gpt-4o\n",
+		);
+		const args = ["--profile", "direct"];
+		const before = await snapshot(home);
+		expect((await run(home, args)).value.availability).toBe("provider_not_configured");
+		expect(await snapshot(home)).toEqual(before);
+		await Bun.write(path.join(home, "agent/agent.db-wal"), "active");
+		const active = await snapshot(home);
+		expect((await run(home, args)).value.status).toBe("unverified");
+		expect(await snapshot(home)).toEqual(active);
+		await Bun.write(path.join(home, "agent/config.yml"), "disabledProviders: []\n");
+		const overridden = await snapshot(home);
+		expect((await run(home, args)).value.availability).toBe("auth_unknown");
+		expect(await snapshot(home)).toEqual(overridden);
+	});
+});
+
+test("unknown required providers prevent resolution even with a valid pin", async () => {
+	await fixture(true, async home => {
+		await Bun.write(
+			path.join(home, "agent/models.yml"),
+			"profiles:\n  broken:\n    required_providers: [unknown-build-provider]\n    model_mapping:\n      default: openai/gpt-4o\n",
+		);
+		const before = await snapshot(home);
+		for (const pin of [[], ["openai/gpt-4o"]]) {
+			const { code, value } = await run(home, [...pin, "--profile", "broken"]);
+			expect(code).toBe(0);
+			expect(value.status).toBe("unverified");
+			expect(value.message).toContain("required_providers");
+			expect(value.model).toBeUndefined();
+		}
+		expect(await snapshot(home)).toEqual(before);
+	});
+});
+
 test("canonical, alias, qualified and fuzzy selectors resolve without writing HOME", async () => {
 	await fixture(false, async home => {
 		const before = await snapshot(home);
@@ -151,7 +201,7 @@ test("profiles use shared bindings, explicit models win, fallback stays unverifi
 for (const mode of ["always", "fallback"])
 	test(`qualified built-in defaults defer ${mode} proxy routing, unlike explicit pins and user defaults`, async () => {
 		await fixture(true, async home => {
-			await Bun.write(path.join(home, "agent/agent.db"), "opaque auth store");
+			seedLegacySettings(home);
 			await Bun.write(
 				path.join(home, "agent/config.yml"),
 				`modelProfile:\n  proxyProvider: gateway\n  proxyMode: ${mode}\n`,
@@ -248,7 +298,7 @@ test("raw route IDs cannot satisfy a session pin, even with only one candidate",
 		expect(await snapshot(home)).toEqual(initial);
 
 		await Bun.write(config, `providers:\n${provider("gateway")}${provider("mirror")}`);
-		await Bun.write(path.join(home, "agent/agent.db"), "opaque usage history");
+		seedLegacySettings(home);
 		const before = await snapshot(home);
 		const raw = await run(home, [id]);
 		expect(raw.value.status).toBe("unverified");
@@ -273,7 +323,7 @@ test("same-provider fuzzy ranking defers to unobserved usage history", async () 
 			path.join(home, "agent/models.yml"),
 			"providers:\n  gateway:\n    baseUrl: http://127.0.0.1:1/v1\n    api: openai-completions\n    credential: store\n    models:\n      - id: history-test-alpha\n        name: Alpha\n      - id: history-test-beta\n        name: Beta\n",
 		);
-		await Bun.write(path.join(home, "agent/agent.db"), "opaque usage history");
+		seedLegacySettings(home);
 		const before = await snapshot(home);
 		const result = await run(home, ["history-test"]);
 		expect(result.value.status).toBe("unverified");
@@ -429,8 +479,7 @@ test("a disabled provider remains semantically resolvable but is not configured 
 for (const source of ["local", "remote"])
 	test(`${source} auth source defers cache misses and multi-provider ranking without opening credentials`, async () => {
 		await fixture(true, async home => {
-			if (source === "local")
-				await Bun.write(path.join(home, "agent/agent.db"), "not a database; must not be opened");
+			if (source === "local") seedLegacySettings(home);
 			else
 				await Bun.write(
 					path.join(home, "agent/config.yml"),

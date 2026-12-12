@@ -5,6 +5,7 @@ import {
 	AuthStorage,
 	IMAGE_ONLY_CHAT_MESSAGE,
 	openModelCacheSnapshot,
+	readDisabledProvidersSnapshot,
 	SqliteAuthCredentialStore,
 } from "@gajae-code/ai/core";
 import { getAgentDbPath, getAgentDir, logger } from "@gajae-code/utils";
@@ -12,6 +13,7 @@ import { scanPublicCommand } from "../../cli/public-command-entry";
 import { PublicCommandFailure, renderPublicCommandFailure } from "../../cli/public-command-errors";
 import { PublicHelpError, renderPublicCommandHelp } from "../../cli/public-command-help";
 import { resolveModelProfileName } from "../../config/model-profile-contract";
+import { unknownProfileProviders } from "../../config/model-profile-prerequisites";
 import { resolveProfileBindings } from "../../config/model-profiles";
 import { ModelRegistry } from "../../config/model-registry";
 import {
@@ -72,7 +74,12 @@ export async function runSdkModelCli(argv: readonly string[]): Promise<void> {
 		const auth = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
 		let registry: ModelRegistry | undefined;
 		try {
-			const settings = await Settings.loadReadonly({ agentDir, cwd });
+			const settings = await Settings.loadReadonly({
+				agentDir,
+				cwd,
+				readLegacyDisabledProviders: () =>
+					readDisabledProvidersSnapshot(getAgentDbPath(agentDir), cancellation.signal),
+			});
 			cancellation.signal.throwIfAborted();
 			registry = new ModelRegistry(auth, path.join(agentDir, "models.yml"), settings, {
 				agentDir,
@@ -100,6 +107,12 @@ export async function runSdkModelCli(argv: readonly string[]): Promise<void> {
 						return;
 					}
 					throw new PublicCommandFailure({ kind: "unknown_profile", proof: "pre-effect" });
+				}
+				if (unknownProfileProviders(definition, registry).length > 0) {
+					unverified(
+						"Profile requires an unknown provider. Check required_providers and the provider configuration.",
+					);
+					return;
 				}
 				if (!selector) {
 					const selectors = normalizeModelSelectorValue(resolveProfileBindings(definition).defaultSelector);

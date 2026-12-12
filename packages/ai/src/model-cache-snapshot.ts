@@ -47,9 +47,11 @@ async function hasJournal(dbPath: string): Promise<boolean> {
  * an in-memory copy. An active journal is unavailable, never a stale main-file
  * fallback. The caller must treat unavailable as incomplete catalog evidence.
  */
-export async function openModelCacheSnapshot(dbPath: string, signal?: AbortSignal): Promise<ModelCacheSnapshot> {
+async function snapshotDatabase(
+	dbPath: string,
+	signal?: AbortSignal,
+): Promise<{ status: "available"; db: Database } | Exclude<ModelCacheSnapshot, { status: "available" }>> {
 	signal?.throwIfAborted();
-	let db: Database | undefined;
 	try {
 		if (await hasJournal(dbPath)) return { status: "unavailable", reason: "active_journal" };
 		const before = await fs.stat(dbPath, { bigint: true });
@@ -85,7 +87,65 @@ export async function openModelCacheSnapshot(dbPath: string, signal?: AbortSigna
 		// has no journal; normalize its header so SQLite never looks for one.
 		bytes[18] = 1;
 		bytes[19] = 1;
-		db = Database.deserialize(bytes, { readonly: true });
+		return { status: "available", db: Database.deserialize(bytes, { readonly: true }) };
+	} catch (error) {
+		signal?.throwIfAborted();
+		return {
+			status: "unavailable",
+			reason: (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unreadable",
+		};
+	}
+}
+
+/** Query only provider policy, never credential tables or the full legacy settings blob. */
+export async function readDisabledProvidersSnapshot(dbPath: string, signal: AbortSignal): Promise<string[]> {
+	signal.throwIfAborted();
+	try {
+		// A symlink's target may have journals outside the inspected directory.
+		if (!(await fs.lstat(dbPath)).isFile()) throw new Error("Invalid settings database");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT" && !(await hasJournal(dbPath))) return [];
+		throw error;
+	}
+	const snapshot = await snapshotDatabase(dbPath, signal);
+	if (snapshot.status === "unavailable") throw new Error("Legacy provider policy unavailable");
+	const { db } = snapshot;
+	try {
+		db.run("PRAGMA trusted_schema = OFF");
+		const table = db
+			.query<{ type: string }, []>(
+				"SELECT type FROM pragma_table_list WHERE schema='main' AND name='settings' COLLATE NOCASE",
+			)
+			.get();
+		if (!table) return [];
+		if (table.type !== "table") throw new Error("Invalid settings table");
+		const columns = new Set(
+			db
+				.query<{ name: string }, []>("PRAGMA table_info(settings)")
+				.all()
+				.map(row => row.name),
+		);
+		const sql =
+			columns.has("key") && columns.has("value")
+				? "SELECT value FROM settings WHERE key = 'disabledProviders' COLLATE BINARY LIMIT 2"
+				: "SELECT data -> '$.disabledProviders' AS value FROM settings WHERE id = 1 LIMIT 2";
+		const rows = db.query<{ value: string | null }, []>(sql).all();
+		if (!rows.length || (rows.length === 1 && rows[0]!.value === null && !columns.has("key"))) return [];
+		if (rows.length !== 1 || typeof rows[0]!.value !== "string") throw new Error("Invalid settings row");
+		const providers: unknown = JSON.parse(rows[0]!.value);
+		if (!Array.isArray(providers) || !providers.every(provider => typeof provider === "string"))
+			throw new Error("Invalid disabled providers");
+		return providers;
+	} finally {
+		db.close();
+	}
+}
+
+export async function openModelCacheSnapshot(dbPath: string, signal?: AbortSignal): Promise<ModelCacheSnapshot> {
+	const snapshot = await snapshotDatabase(dbPath, signal);
+	if (snapshot.status === "unavailable") return snapshot;
+	let db: Database | undefined = snapshot.db;
+	try {
 		const integrity = db.query<{ quick_check: string }, []>("PRAGMA quick_check");
 		try {
 			const results = integrity.all();
