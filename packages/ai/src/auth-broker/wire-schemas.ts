@@ -274,6 +274,15 @@ const credentialIfAbsentReasonSchema = z.enum([
 	"skipped-invalid",
 ]);
 
+export const credentialReplaceRequestSchema = z
+	.object({
+		provider: z.string().min(1),
+		credentials: z.array(writableAuthCredentialSchema),
+	})
+	.strict();
+
+export const credentialReplaceResponseSchema = z.object({ ok: z.literal(true) }).strict();
+
 export const credentialUploadRequestSchema = z
 	.object({
 		provider: z.string().min(1),
