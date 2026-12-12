@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { checkRecursiveDeletion } from "@gajae-code/coding-agent/tools/bash-rm-guard";
+import { safeRmSync } from "../../../../scripts/safe-cleanup";
 import type { ToolSession } from "../../src/tools";
 import { BashTool } from "../../src/tools/bash";
 import { stubBashExecutorSettings } from "../helpers/tool-session-settings";
@@ -159,7 +160,7 @@ describe("checkRecursiveDeletion", () => {
 			// Removing a symlink that points at home removes only the link.
 			expect(checkRecursiveDeletion("rm -rf home-link", guard).block).toBe(false);
 		} finally {
-			fs.rmSync(root, { recursive: true, force: true });
+			safeRmSync(root, { recursive: true, force: true });
 		}
 	});
 });

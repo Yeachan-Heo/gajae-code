@@ -49,7 +49,7 @@ type Part =
 	| { kind: "var"; name: string; quoted: boolean; fallback?: string; unsetOnly?: boolean }
 	| { kind: "tilde" }
 	| { kind: "sub"; body: string }
-	| { kind: "opaque" };
+	| { kind: "opaque"; body?: string };
 
 interface Word {
 	parts: Part[];
@@ -419,7 +419,7 @@ class Parser {
 		if (next === '"' && !quoted) return this.#readDoubleQuoted(index + 2);
 		if (next === "(") {
 			const end = matchParen(src, index + 1);
-			if (src[index + 2] === "(") this.#push({ kind: "opaque" });
+			if (src[index + 2] === "(") this.#push({ kind: "opaque", body: src.slice(index + 3, end) });
 			else this.#push({ kind: "sub", body: src.slice(index + 2, end) });
 			return end + 1;
 		}
@@ -441,7 +441,7 @@ class Parser {
 					unsetOnly: simple[2] === "-",
 				});
 			} else {
-				this.#push({ kind: "opaque" });
+				this.#push({ kind: "opaque", body: inner });
 			}
 			return end + 1;
 		}
@@ -686,10 +686,10 @@ function assignedValue(value: Word, state: State, ctx: Context): Expansion[] {
 // Paths
 // ---------------------------------------------------------------------------
 
-/** MSYS and Cygwin spell `C:\Users` as `/c/Users` or `/cygdrive/c/Users`. */
+/** Translate MSYS, Cygwin and WSL drive mounts on a Windows host. */
 function toHostPath(target: string, ctx: Context): string {
 	if (!ctx.windows) return target;
-	const match = /^\/(?:cygdrive\/)?([A-Za-z])(?=\/|$)(.*)$/u.exec(target);
+	const match = /^\/(?:(?:cygdrive|mnt)\/)?([A-Za-z])(?=\/|$)(.*)$/u.exec(target);
 	return match ? `${match[1]!.toUpperCase()}:${match[2] || "/"}` : target;
 }
 
@@ -735,6 +735,22 @@ function protectedTargets(cwd: string, homes: Set<string>, sessionRoot: string |
 function protectedHit(target: string, ctx: Context): string | undefined {
 	const { pathApi } = ctx;
 	const resolved = pathApi.resolve(target);
+	if (pathApi.parse(resolved).root === resolved) return `it would delete the filesystem root (${resolved})`;
+	// A physical traversal follows links before stepping up. Never collapse
+	// `link/..` lexically before checking where the link actually leads.
+	const root = pathApi.parse(target).root;
+	const parts = target.slice(root.length).split(ctx.windows ? /[\\/]/u : /\//u);
+	if (ctx.realpath && parts.includes("..")) {
+		let physical = root;
+		for (const part of parts) {
+			if (part === "..") physical = canonical(physical, ctx).at(-1)!;
+			physical = pathApi.join(physical, part);
+		}
+		if (physical !== resolved) {
+			const hit = protectedHit(physical, ctx);
+			if (hit) return hit;
+		}
+	}
 	const parent = pathApi.dirname(resolved);
 	// `rm -r link` removes a symlink, not what it points to, so only the parent directory is resolved.
 	const forms =
@@ -773,18 +789,25 @@ function checkGlob(operand: Expansion, cwd: string, ctx: Context): string | unde
 	const host = toHostPath(operand.glob, ctx);
 	const absolute = ctx.pathApi.isAbsolute(host.replace(/\\(.)/gu, "$1"));
 	const base = slashed(cwd).replace(GLOB_CHARS, "\\$&");
-	let pattern = path.posix.normalize(absolute ? slashed(host) : `${base}/${host}`);
+	const raw = absolute ? slashed(host) : `${base}/${host}`;
+	// A wildcard in a parent can traverse an arbitrary symlink. Do not
+	// enumerate potentially unbounded matches or normalize away such a segment.
+	const directory = path.posix.dirname(raw);
+	if (/(^|[^\\])[*?[]/u.test(directory) || directory.split("/").includes("..")) {
+		return "its glob traverses a directory that cannot be checked safely";
+	}
+	let pattern = path.posix.normalize(raw);
 	if (pattern.length > 1) pattern = pattern.replace(/\/+$/u, "");
 	const matcher = globToRegExp(pattern, ctx);
 	for (const [key, label] of ctx.targets) {
 		if (matcher.test(key)) return `it may delete ${label} (${key})`;
 	}
 	// `dir/*` and `dir/.*` empty `dir`, which is as destructive as removing it.
-	const segments = pattern.split("/");
-	if (/^\.?\*+$/u.test(segments.at(-1) ?? "")) {
-		const parent = segments.slice(0, -1).join("/") || "/";
-		if (!/(^|[^\\])[*?[]/u.test(parent)) {
-			const hit = protectedHit(parent.replace(/\\(.)/gu, "$1"), ctx);
+	if (/^\.?\*+$/u.test(path.posix.basename(pattern))) {
+		// Keep the UNC prefix and drive separator even when the glob is at the root.
+		const parent = `${directory.replace(/\\(.)/gu, "$1")}/`;
+		for (const form of canonical(parent, ctx)) {
+			const hit = protectedHit(form, ctx);
 			if (hit) return hit.replace("it would delete", "it would empty");
 		}
 	}
@@ -800,7 +823,7 @@ function checkOperand(operand: Expansion, state: State, ctx: Context): string | 
 	for (const cwd of absolute ? [ctx.pathApi.parse(ctx.pathApi.resolve(text)).root] : state.cwds) {
 		const problem = operand.globbed
 			? checkGlob(operand, cwd, ctx)
-			: protectedHit(ctx.pathApi.resolve(cwd, text), ctx);
+			: protectedHit(absolute ? text : `${cwd}${ctx.pathApi.sep}${text}`, ctx);
 		if (problem) return problem;
 	}
 	return undefined;
@@ -831,9 +854,10 @@ function recursiveRmOperands(args: Word[], state: State, ctx: Context): Expansio
 	for (const arg of args) {
 		for (const expansion of expandWord(arg, state, ctx)) {
 			const text = expansion.text;
+			if (!optionsEnded && text === undefined && !expansion.temp) return [unknown()];
 			if (!optionsEnded && text === "--") optionsEnded = true;
 			else if (!optionsEnded && text?.startsWith("--") && text.length > 2) {
-				if (text === "--recursive") recursive = true;
+				if ("--recursive".startsWith(text)) recursive = true;
 			} else if (!optionsEnded && text?.startsWith("-") && text.length > 1) {
 				if (/[rR]/u.test(text.slice(1))) recursive = true;
 			} else operands.push(expansion);
@@ -879,12 +903,20 @@ function startPaths(args: Word[], state: State, ctx: Context): Expansion[] {
 	const starts: Expansion[] = [];
 	for (let index = 0; index < args.length; index += 1) {
 		const text = textOf(args[index], state, ctx);
-		if (text === "-P") continue;
+		if (text === "-P" || text === "--" || /^-O[0-3]$/u.test(text ?? "")) continue;
+		if (text === "-O" && /^[0-3]$/u.test(textOf(args[index + 1], state, ctx) ?? "")) {
+			index += 1;
+			continue;
+		}
+		if (text?.startsWith("-O")) return [unknown()];
 		if (text !== undefined && OPTIONS_WITH_ARGUMENT.find!.has(text)) {
 			index += 1;
 			continue;
 		}
-		if (text !== undefined && (text.startsWith("-") || text === "(" || text === "!")) break;
+		if (text !== undefined && (text.startsWith("-") || text === "(" || text === "!")) {
+			if (!starts.length && !["-delete", "-exec", "-execdir", "-ok", "-okdir"].includes(text)) return [unknown()];
+			break;
+		}
 		starts.push(...expandWord(args[index]!, state, ctx));
 	}
 	return starts.length > 0 ? starts : [literal(".")];
@@ -1231,7 +1263,11 @@ function checkScript(script: string, state: State, ctx: Context, depth: number):
 			...command.words,
 			...command.redirects.flatMap(redirect => (redirect.target ? [redirect.target] : [])),
 		];
-		const bodies = words.flatMap(word => word.parts.flatMap(part => (part.kind === "sub" ? [part.body] : [])));
+		const parts = words.flatMap(word => word.parts);
+		if (parts.some(part => part.kind === "opaque" && /[$<>]\(|`/u.test(part.body ?? ""))) {
+			return refusal("a nested substitution inside an expansion cannot be checked");
+		}
+		const bodies = parts.flatMap(part => (part.kind === "sub" ? [part.body] : []));
 		const nested = checkNested(bodies, state, ctx, depth);
 		if (nested) return nested;
 		const separator = previous?.command.next;
