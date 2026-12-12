@@ -1,4 +1,5 @@
 import {
+	type AuthCredentialSelector,
 	type AuthStorage,
 	type CachedCredentialHealth,
 	type CachedUsageReport,
@@ -13,7 +14,7 @@ import {
 	type UsageWindow,
 } from "@gajae-code/ai/core";
 import type { RawSettings, Settings, SettingsAtomicPatch } from "../config/settings";
-import { parsePersistedCredentialSelector } from "./startup-auth-config";
+import { parseCredentialStoreIdentity, parsePersistedCredentialSelector } from "./startup-auth-config";
 
 /** A redacted usage observation attached to an account row. */
 export interface AccountUsageCache extends CachedUsageReport {}
@@ -575,13 +576,11 @@ export async function checkAccountInventory(input: AccountInventoryInput): Promi
 export const checkAccountInventorySnapshot = checkAccountInventory;
 
 function selectorMatchesRemovedRow(
-	selector: string,
+	parsed: AuthCredentialSelector,
 	provider: string,
 	inventory: readonly CredentialInventoryRecord[],
 	removedIds: ReadonlySet<number>,
 ): boolean {
-	const parsed = parsePersistedCredentialSelector(selector);
-	if (!parsed) return false;
 	if (parsed.kind === "id") return removedIds.has(Number(parsed.value));
 	return inventory.some(
 		row =>
@@ -596,15 +595,35 @@ function selectorMatchesRemovedRow(
 }
 
 /**
- * Clear a global persistent pin whose selector names any of `removedIds` (rows being or
- * already removed). SDK account removal calls this before deleting, so a failed settings
- * write leaves the credential intact instead of a pin to a deleted row; `/logout` and
- * `gjc accounts logout` still call it after their removal.
- *
- * With `activeStoreIdentity`, a numeric `id:` pin is cleared only when it was persisted
- * for that same credential store: row numbers are store-local, so a pin bound to another
- * store (an undefined identity never matches) is kept.
+ * Numeric selectors are only meaningful in the store that wrote them. An unknown
+ * authority cannot clear a numeric pin, even if the same row number exists locally.
  */
+export function persistentPinRemovalPatches(
+	current: Readonly<RawSettings>,
+	provider: string,
+	inventory: readonly CredentialInventoryRecord[],
+	removed: ReadonlySet<number>,
+	activeStoreIdentity: string | undefined,
+): SettingsAtomicPatch[] {
+	const auth = asRecord(current.auth);
+	const pins = asRecord(auth?.credentialPins);
+	const raw = pins?.[provider];
+	const selector = typeof raw === "string" ? parsePersistedCredentialSelector(raw) : undefined;
+	if (!selector || !selectorMatchesRemovedRow(selector, provider, inventory, removed)) return [];
+	if (selector.kind === "id") {
+		const pinStore = parseCredentialStoreIdentity(auth?.credentialPinStoreIdentity);
+		if (!activeStoreIdentity || pinStore !== activeStoreIdentity) return [];
+	}
+	const nextPins = { ...pins };
+	delete nextPins[provider];
+	const patches: SettingsAtomicPatch[] = [{ path: "auth.credentialPins", op: "set", value: nextPins }];
+	if (!Object.values(nextPins).some(value => typeof value === "string" && value.startsWith("id:"))) {
+		patches.push({ path: "auth.credentialPinStoreIdentity", op: "unset" });
+	}
+	return patches;
+}
+
+/** After a successful logout, clear only the pin for a row this store actually removed. */
 export async function clearPersistentPinForRemovedRows(
 	settings: Pick<Settings, "commitAtomicBatchWithCurrent">,
 	provider: string,
@@ -616,22 +635,8 @@ export async function clearPersistentPinForRemovedRows(
 	if (removed.size === 0) return false;
 	let cleared = false;
 	await settings.commitAtomicBatchWithCurrent(current => {
-		const auth = asRecord((current as RawSettings).auth);
-		const pins = asRecord(auth?.credentialPins);
-		const selector = pins?.[provider];
-		if (typeof selector !== "string" || !selectorMatchesRemovedRow(selector, provider, inventory, removed)) return [];
-		if (options && parsePersistedCredentialSelector(selector)?.kind === "id") {
-			const pinStore =
-				typeof auth?.credentialPinStoreIdentity === "string" ? auth.credentialPinStoreIdentity.trim() : "";
-			if (!options.activeStoreIdentity || pinStore !== options.activeStoreIdentity) return [];
-		}
-		const nextPins = { ...pins };
-		delete nextPins[provider];
-		cleared = true;
-		const patches: SettingsAtomicPatch[] = [{ path: "auth.credentialPins", op: "set", value: nextPins }];
-		if (!Object.values(nextPins).some(value => typeof value === "string" && value.startsWith("id:"))) {
-			patches.push({ path: "auth.credentialPinStoreIdentity", op: "unset" });
-		}
+		const patches = persistentPinRemovalPatches(current, provider, inventory, removed, options?.activeStoreIdentity);
+		cleared = patches.length > 0;
 		return patches;
 	});
 	return cleared;
