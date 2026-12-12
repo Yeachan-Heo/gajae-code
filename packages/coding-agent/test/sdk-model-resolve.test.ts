@@ -356,6 +356,58 @@ for (const source of ["environment", "apiKey", "apiKeyEnv"])
 		});
 	});
 
+for (const source of ["discovery", "broker"])
+	test(`one loaded candidate does not exclude alternatives from ${source}`, async () => {
+		await fixture(true, async home => {
+			const id = "isolated-preflight-fixture";
+			const providers = {
+				fixed: {
+					baseUrl: "http://127.0.0.1:1/v1",
+					api: "openai-completions",
+					credential: "store",
+					models: [{ id, name: id }],
+				},
+				ollama:
+					source === "discovery"
+						? {
+								baseUrl: "http://127.0.0.1:1",
+								api: "openai-completions",
+								auth: "none",
+								discovery: { type: "ollama" },
+							}
+						: undefined,
+			};
+			const profiles = { isolated: { required_providers: [], model_mapping: { default: id } } };
+			await Bun.write(path.join(home, "agent/models.yml"), JSON.stringify({ providers, profiles }));
+			const env: Record<string, string> = {};
+			if (source === "broker") env.GJC_AUTH_BROKER_URL = "http://127.0.0.1:1";
+			const before = await snapshot(home);
+			for (const args of [["--profile", "isolated"], [id]]) {
+				const { value } = await run(home, args, env);
+				expect(value.status).toBe("unverified");
+				expect(value.candidates).toEqual([{ provider: "fixed", model: id }]);
+				expect(value.provider).toBeUndefined();
+			}
+			expect((await run(home, [`fixed/${id}`], env)).value.status).toBe("resolved");
+			expect(await snapshot(home)).toEqual(before);
+		});
+	});
+
+test("a symlink cannot hide the model cache target's WAL", async () => {
+	await fixture(true, async home => {
+		const db = path.join(home, "agent/models.db");
+		const target = path.join(home, "target.db");
+		await fs.rename(db, target);
+		await fs.symlink(target, db);
+		await Bun.write(`${target}-wal`, "active wal");
+		const before = await snapshot(home);
+		const { value } = await run(home, ["missing/model"]);
+		expect(value.cache_status).toBe("unavailable");
+		expect(value.status).toBe("unverified");
+		expect(await snapshot(home)).toEqual(before);
+	});
+});
+
 test("active WAL and SHM remain byte-for-byte unchanged", async () => {
 	await fixture(false, async home => {
 		await Bun.write(path.join(home, "agent/models.db-wal"), "active wal");

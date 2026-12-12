@@ -184,12 +184,16 @@ export async function runSdkModelCli(argv: readonly string[]): Promise<void> {
 				return;
 			}
 			const soleMatch = evidence.candidates.length === 1 ? evidence.candidates[0] : undefined;
+			// Startup can discover eligible alternatives before matching a profile.
+			// Even a single loaded alias cannot rule out credential-backed routes.
 			const opaque =
 				pin !== "qualified" &&
-				(aliasIntent
-					? soleMatch?.provider !== result.model.provider || soleMatch?.model !== result.model.id
-					: new Set(evidence.candidates.map(candidate => candidate.provider)).size > 1 &&
-						(await hasUnobservedAuthSource(agentDir, settings)));
+				((aliasIntent &&
+					(soleMatch?.provider !== result.model.provider ||
+						soleMatch?.model !== result.model.id ||
+						registry.mayDiscoverModels())) ||
+					registry.getConfiguredProviderIds().some(registry.mayDiscoverModels, registry) ||
+					(await hasUnobservedAuthSource(agentDir, settings)));
 			cancellation.signal.throwIfAborted();
 			if (opaque) {
 				emit({
@@ -200,7 +204,7 @@ export async function runSdkModelCli(argv: readonly string[]): Promise<void> {
 					availability: "auth_unknown",
 					message: aliasIntent
 						? "Profile selection depends on credential eligibility. Supply an explicit provider/model selector or validate through session startup."
-						: "Equivalent provider ranking depends on credential provenance from a configured auth source. Supply an explicit provider/model selector or validate through session startup.",
+						: "Discovery or credential provenance may change provider ranking. Supply an explicit provider/model selector or validate through session startup.",
 					...evidence,
 				});
 				return;

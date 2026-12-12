@@ -54,7 +54,8 @@ async function snapshotDatabase(
 	signal?.throwIfAborted();
 	try {
 		if (await hasJournal(dbPath)) return { status: "unavailable", reason: "active_journal" };
-		const before = await fs.stat(dbPath, { bigint: true });
+		// Journal names beside a symlink do not cover the target's sidecars.
+		const before = await fs.lstat(dbPath, { bigint: true });
 		if (!before.isFile()) return { status: "unavailable", reason: "unreadable" };
 		if (before.size > BigInt(MAX_SNAPSHOT_BYTES)) return { status: "unavailable", reason: "too_large" };
 		const firstCopy = Buffer.from(
@@ -69,7 +70,7 @@ async function snapshotDatabase(
 			.bytes();
 		if (bytes.length > MAX_SNAPSHOT_BYTES) return { status: "unavailable", reason: "too_large" };
 		signal?.throwIfAborted();
-		const after = await fs.stat(dbPath, { bigint: true });
+		const after = await fs.lstat(dbPath, { bigint: true });
 		if (await hasJournal(dbPath)) return { status: "unavailable", reason: "active_journal" };
 		// WAL checkpoints can change data without changing the header counter.
 		// Compare both bounded copies, not timestamps or only the SQLite header.
