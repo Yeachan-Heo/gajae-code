@@ -3669,6 +3669,99 @@ describe("model profile activation", () => {
 		expect(error).toMatchObject({ code: "invalid_input" });
 	});
 
+	function disabledDefaultFixture(
+		defaultSelector: string | string[],
+		missingProviders: string[] = [],
+		disabledProviders = ["provider-a", "provider-c"],
+	) {
+		const profile: ModelProfileDefinition = {
+			name: "optional-defaults",
+			requiredProviders: [],
+			modelMapping: { default: defaultSelector },
+			source: "user",
+		};
+		const registry = fakeRegistry({ profiles: [profile], missingProviders });
+		const unavailable = new Set([...disabledProviders, ...missingProviders]);
+		return {
+			session: fakeSession(),
+			settings: Settings.isolated({ disabledProviders }),
+			profileName: profile.name,
+			modelRegistry: {
+				...registry,
+				getAvailable: () => registry.getAll().filter(model => !unavailable.has(model.provider)),
+				hasUsableAuthForProvider: (provider: string) => !missingProviders.includes(provider),
+			},
+		};
+	}
+
+	for (const selector of [
+		"provider-a/default:high",
+		["provider-a/default", "provider-c/exec*"],
+		["provider-b/removed", "provider-a/default"],
+		"architect",
+		["default", "architect"],
+	]) {
+		test(`reports disabled providers when only disabled defaults resolve for ${selector}`, async () => {
+			await expect(prepareModelProfileActivation(disabledDefaultFixture(selector))).rejects.toMatchObject({
+				code: "invalid_input",
+				message: expect.stringMatching(/disabled.*provider-a/i),
+			});
+		});
+	}
+
+	test("keeps the credential diagnosis for a mixed disabled and unauthenticated default chain", async () => {
+		const options = disabledDefaultFixture(["provider-a/default", "provider-b/executor"], ["provider-b"]);
+		await expect(prepareModelProfileActivation(options)).rejects.toMatchObject({
+			code: "authentication_failed",
+			message: expect.stringContaining("/login"),
+			providers: expect.arrayContaining(["provider-b"]),
+		});
+	});
+
+	for (const id of ["architect", "vendor/architect"]) {
+		test(`does not let a disabled alias match hide missing credentials for provider-c/${id}`, async () => {
+			const options = disabledDefaultFixture(["provider-a/default", "architect"], ["provider-c"], ["provider-a"]);
+			const modelRegistry = {
+				...options.modelRegistry,
+				getAll: () => [model("provider-a", "default"), model("provider-a", "architect"), model("provider-c", id)],
+				getAvailable: () => [],
+				lookupAliasExists: (alias: string) => alias === "architect",
+				// The real lookup filters unavailable variants even when given the full catalog.
+				resolveModelByLookupAlias: () => undefined,
+			};
+			await expect(prepareModelProfileActivation({ ...options, modelRegistry })).rejects.toMatchObject({
+				code: "authentication_failed",
+				providers: ["provider-c"],
+				message: expect.stringContaining("/login"),
+			});
+		});
+	}
+
+	test("keeps the credential diagnosis when a disabled optional default also lacks credentials", async () => {
+		const options = disabledDefaultFixture("provider-a/default", ["provider-a"]);
+		await expect(prepareModelProfileActivation(options)).rejects.toMatchObject({
+			code: "authentication_failed",
+			providers: ["provider-a"],
+		});
+	});
+
+	test("does not attribute an absent default to its disabled provider", async () => {
+		const options = disabledDefaultFixture("provider-a/removed");
+		await expect(prepareModelProfileActivation(options)).rejects.toMatchObject({
+			code: "invalid_input",
+			message: expect.stringContaining("default selector did not resolve"),
+		});
+	});
+
+	test("keeps a disabled default head and activates the available tail", async () => {
+		const chain = ["provider-a/default", "provider-b/executor"];
+		const options = disabledDefaultFixture(chain);
+		await activateModelProfile(options);
+		expect(options.session.model).toMatchObject({ provider: "provider-b", id: "executor" });
+		expect(options.session.getConfiguredModelChain("default")).toEqual(chain);
+		expect(options.session.seedDefaultFallbackResolutionCalls).toMatchObject([{ activeIndex: 1 }]);
+	});
+
 	test("persists profile ownership when a partial profile has no default mapping", async () => {
 		const profile: ModelProfileDefinition = {
 			name: "executor-only-profile",

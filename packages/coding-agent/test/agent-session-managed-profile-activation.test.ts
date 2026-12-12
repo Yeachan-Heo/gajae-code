@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { Agent, ThinkingLevel } from "@gajae-code/agent-core";
 import type { Effort } from "@gajae-code/ai/model-thinking";
@@ -7,6 +8,10 @@ import { activateModelProfile } from "../src/config/model-profile-activation";
 import { readDurableModelProfileOwnership } from "../src/config/model-profile-ownership";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
+import { acpRequestFailure } from "../src/modes/acp/acp-agent";
+import { AcpSdkAdapterError } from "../src/sdk/acp/adapter";
+import { type ControlSurface, dispatchControl } from "../src/sdk/host/control";
+import { findOperation } from "../src/sdk/protocol/operation-registry";
 import { AgentSession } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
 import { SessionManager } from "../src/session/session-manager";
@@ -57,7 +62,7 @@ afterEach(async () => {
 });
 
 async function fixture(): Promise<ProfileFixture> {
-	const root = await fs.mkdtemp(path.join(import.meta.dirname, ".tmp-shared-profile-"));
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-managed-profile-"));
 	roots.push(root);
 	const cwd = path.join(root, "workspace");
 	const agentDir = path.join(root, "agent");
@@ -94,6 +99,10 @@ async function fixture(): Promise<ProfileFixture> {
 				},
 			},
 			profiles: {
+				previous: {
+					required_providers: [provider],
+					model_mapping: { default: initialSelector, executor: selectedSelector },
+				},
 				[profileName]: {
 					required_providers: [provider],
 					model_mapping: { default: defaultChain, executor: fallbackSelector },
@@ -210,6 +219,63 @@ async function reopen(f: ProfileFixture): Promise<SessionManager> {
 }
 
 describe("model profile activation in a managed session", () => {
+	for (const [cause, code, rpcCode] of [
+		["disabled provider", "invalid_input", -32602],
+		["missing credentials", "authentication_failed", -32000],
+	] as const) {
+		it(`C53 preserves the current bindings and reports ${cause} to ACP`, async () => {
+			const f = await fixture();
+			await f.session.activateModelProfileForControl("previous");
+			await f.manager.flush();
+			const row = findOperation("control", "model.profile.set");
+			expect(row?.id).toBe("C53");
+			expect(row?.errorCodes).toContain(code);
+			const surface = { setModelProfile: id => f.session.activateModelProfileForControl(id) } as ControlSurface;
+			const request = { id: "select", operation: "model.profile.set", input: { id: profileName } };
+			if (cause === "disabled provider") f.settings.setDisabledProviders([provider]);
+			else f.registry.authStorage.removeRuntimeApiKey(provider);
+
+			const scope = f.session.credentialSessionId;
+			expect(f.registry.getAll(scope).filter(model => model.provider === provider)).toHaveLength(3);
+			expect(f.registry.getAvailable(scope).filter(model => model.provider === provider)).toHaveLength(0);
+			const before = await Bun.file(f.file).text();
+			const response = await dispatchControl(surface, row, request);
+			expect(response.ok).toBe(false);
+			expect(f.session.model).toMatchObject({ provider, id: "initial" });
+			expect(f.session.getSessionDefaultModelSelector()).toBe(initialSelector);
+			expect(f.session.getActiveModelProfile()).toBe("previous");
+			expect(f.session.getActivatedModelProfile()).toBe("previous");
+			expect(f.session.getConfiguredModelChain("default")).toEqual([initialSelector]);
+			expect(f.settings.get("modelRoles").default).toBe(initialSelector);
+			expect(f.settings.get("task.agentModelOverrides").executor).toBe(selectedSelector);
+			expect(f.settings.getGlobal("task.agentModelOverrides")?.executor).toBe(initialSelector);
+			expect(readDurableModelProfileOwnership(f.settings).marker).toEqual({ kind: "inherit" });
+			await f.manager.flush();
+			expect(await Bun.file(f.file).text()).toBe(before);
+
+			const { error } = response;
+			if (!error) throw new Error("Expected a profile activation error");
+			expect(error.code).toBe(code);
+			expect(error.message).toContain(provider);
+			expect(acpRequestFailure(new AcpSdkAdapterError(error.code, error.message))).toMatchObject({
+				code: rpcCode,
+				data: { code, details: error.message },
+			});
+			if (cause === "missing credentials") {
+				expect(error.message).toContain("/login");
+				return;
+			}
+			expect(error.message).not.toContain("/login");
+			expect(error.message).toMatch(/enable.*provider.*or.*profile/i);
+			f.settings.setDisabledProviders([]);
+			expect(f.registry.getAvailable(scope).filter(model => model.provider === provider)).toHaveLength(3);
+			expect(await dispatchControl(surface, row, request)).toMatchObject({ ok: true, result: true });
+			expect(f.session.model).toMatchObject({ provider, id: "selected" });
+			expect(f.session.getActiveModelProfile()).toBe(profileName);
+			expect(f.settings.get("task.agentModelOverrides").executor).toBe(fallbackSelector);
+		});
+	}
+
 	it("keeps an untouched non-root SDK session on its existing publication mode", async () => {
 		const f = await fixture();
 		await activate(f);
