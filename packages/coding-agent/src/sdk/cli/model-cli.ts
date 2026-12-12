@@ -147,22 +147,32 @@ export async function runSdkModelCli(argv: readonly string[]): Promise<void> {
 				}
 				throw new PublicCommandFailure({ kind: "unknown_selector", proof: "pre-effect" });
 			}
-			const evidence = cliModelMatchEvidence(selector!, registry, aliasIntent);
-			// Startup ranks even same-provider fuzzy matches by usage stored in agent.db.
-			if (evidence.fuzzy && evidence.multiple && (await hasAgentDatabase(agentDir))) {
+			const { pin, ...evidence } = cliModelMatchEvidence(selector!, registry, aliasIntent);
+			// Startup ranks raw route IDs as well as fuzzy matches by stored usage.
+			if ((evidence.fuzzy || pin === "mismatch") && evidence.multiple && (await hasAgentDatabase(agentDir))) {
 				emit({
 					status: "unverified",
 					reason: "ranking_depends_on_usage_history",
 					availability: "auth_unknown",
-					message: "Stored usage history may affect fuzzy ranking. Supply an exact provider/model selector.",
+					message: "Stored usage history may affect ranking. Supply an exact provider/model selector.",
 					...evidence,
 				});
 				return;
 			}
-			const pinned = selector!.includes("/") && !evidence.fuzzy;
+			if (explicit && pin === "mismatch") {
+				emit({
+					status: "unverified",
+					reason: "startup_pin_mismatch",
+					availability: "auth_unknown",
+					message:
+						"The matched model does not satisfy the session startup pin. Prefix the full model ID with its provider.",
+					...evidence,
+				});
+				return;
+			}
 			const soleMatch = evidence.candidates.length === 1 ? evidence.candidates[0] : undefined;
 			const opaque =
-				!pinned &&
+				pin !== "qualified" &&
 				(aliasIntent
 					? soleMatch?.provider !== result.model.provider || soleMatch?.model !== result.model.id
 					: new Set(evidence.candidates.map(candidate => candidate.provider)).size > 1 &&

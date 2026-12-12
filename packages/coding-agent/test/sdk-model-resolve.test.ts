@@ -232,6 +232,41 @@ test("profile alternative providers are uncertain unless explicitly pinned", asy
 	});
 });
 
+test("raw route IDs cannot satisfy a session pin, even with only one candidate", async () => {
+	await fixture(true, async home => {
+		const id = "openai/fixture-route:extended";
+		const provider = (name: string) =>
+			`  ${name}:\n    baseUrl: http://127.0.0.1:1/v1\n    api: openai-completions\n    credential: store\n    models:\n      - id: ${id}\n        name: Route\n`;
+		const config = path.join(home, "agent/models.yml");
+		await Bun.write(config, `providers:\n${provider("gateway")}`);
+		const initial = await snapshot(home);
+		const single = await run(home, [id]);
+		expect(single.value.status).toBe("unverified");
+		expect(single.value.reason).toBe("startup_pin_mismatch");
+		expect(single.value.candidates).toEqual([{ provider: "gateway", model: id }]);
+		expect(single.value.model).toBeUndefined();
+		expect(await snapshot(home)).toEqual(initial);
+
+		await Bun.write(config, `providers:\n${provider("gateway")}${provider("mirror")}`);
+		await Bun.write(path.join(home, "agent/agent.db"), "opaque usage history");
+		const before = await snapshot(home);
+		const raw = await run(home, [id]);
+		expect(raw.value.status).toBe("unverified");
+		expect(raw.value.reason).toBe("ranking_depends_on_usage_history");
+		expect(raw.value.fuzzy).toBe(false);
+		expect(raw.value.multiple).toBe(true);
+		for (const name of ["gateway", "mirror"]) {
+			expect(raw.value.candidates).toContainEqual({ provider: name, model: id });
+		}
+		expect(raw.value.model).toBeUndefined();
+		const qualified = await run(home, [`gateway/${id}:high`]);
+		expect(qualified.value.status).toBe("resolved");
+		expect(qualified.value.provider).toBe("gateway");
+		expect(qualified.value.model).toBe(id);
+		expect(await snapshot(home)).toEqual(before);
+	});
+});
+
 test("same-provider fuzzy ranking defers to unobserved usage history", async () => {
 	await fixture(true, async home => {
 		await Bun.write(

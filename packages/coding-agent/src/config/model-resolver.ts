@@ -1638,6 +1638,7 @@ export function cliModelMatchEvidence(
 	modelRegistry: CliModelRegistry,
 	aliasIntent?: "preset-equivalent",
 ): {
+	pin: "qualified" | "mismatch" | "none";
 	fuzzy: boolean;
 	multiple: boolean;
 	candidates: { provider: string; model: string }[];
@@ -1650,6 +1651,14 @@ export function cliModelMatchEvidence(
 		: selector.trim();
 	const context = buildPreferenceContext(models, undefined);
 	const exact = findStrictExactModelMatch(pattern, models, context, options);
+	// Lifecycle startup compares the parsed pin with the actual provider/id.
+	// A slash inside a raw route ID does not satisfy that comparison.
+	const expected = parseModelString(selector.trim());
+	const pin = !expected
+		? "none"
+		: exact && formatModelString(exact).toLowerCase() === `${expected.provider}/${expected.id}`.toLowerCase()
+			? "qualified"
+			: "mismatch";
 	const alias = aliasIntent && !exact && resolvePresetEquivalentAlias(selector.trim(), models, options).model;
 	const fuzzy = !exact && !alias && Boolean(findFuzzyModelMatch(pattern, models, context));
 	// A bare exact ID may rank canonical variants with *different* IDs. Matching
@@ -1671,7 +1680,7 @@ export function cliModelMatchEvidence(
 		return match ? [match] : [];
 	});
 	const candidates = matches.map(model => ({ provider: model.provider, model: model.id }));
-	return { fuzzy: !exact && !alias, multiple: candidates.length > 1, candidates };
+	return { pin, fuzzy: !exact && !alias, multiple: candidates.length > 1, candidates };
 }
 
 /** Resolve a single model from CLI flags through the staged selector resolver. */
