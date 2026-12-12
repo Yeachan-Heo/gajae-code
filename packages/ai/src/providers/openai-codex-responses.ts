@@ -367,6 +367,110 @@ function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/**
+ * Incremental JSON validator that tracks string/escape/delimiter state across deltas.
+ * Tracks the validation state per-ToolCall block to avoid re-parsing from the start.
+ */
+interface IncrementalJsonValidatorState {
+	/** Whether we're inside a string literal. */
+	inString: boolean;
+	/** Whether the last character was an unescaped backslash (for escape sequences). */
+	lastWasEscape: boolean;
+	/** Stack of opening delimiters: '{' for objects, '[' for arrays. */
+	delimiterStack: Array<"{" | "[">;
+	/** Whether we've seen content (non-whitespace after root open). */
+	sawContent: boolean;
+	/** Buffer size at last validation point. */
+	lastValidatedSize: number;
+	/** Whether a delimiter mismatch or other JSON error was detected. */
+	isInvalid: boolean;
+}
+
+/**
+ * Create initial state for incremental JSON validation.
+ * Returns a state object that can be updated incrementally with new deltas.
+ */
+function createIncrementalJsonValidatorState(): IncrementalJsonValidatorState {
+	return {
+		inString: false,
+		lastWasEscape: false,
+		delimiterStack: [],
+		sawContent: false,
+		lastValidatedSize: 0,
+		isInvalid: false,
+	};
+}
+
+/**
+ * Update incremental JSON validator state with a new delta.
+ * Returns whether the accumulated JSON (up to current position) forms a complete, valid object.
+ * Cost is O(delta length), not O(accumulated length).
+ */
+function updateIncrementalJsonValidatorState(state: IncrementalJsonValidatorState, buffer: string): boolean {
+	// If already marked invalid, stay invalid
+	if (state.isInvalid) {
+		return false;
+	}
+
+	// Process only the new portion of the buffer
+	const startIdx = state.lastValidatedSize;
+	const endIdx = buffer.length;
+
+	for (let i = startIdx; i < endIdx; i++) {
+		const char = buffer[i];
+		const code = char?.charCodeAt(0) ?? 0;
+
+		// Handle escape sequences in strings
+		if (state.inString) {
+			if (state.lastWasEscape) {
+				state.lastWasEscape = false;
+			} else if (code === 0x5c) {
+				// Backslash
+				state.lastWasEscape = true;
+			} else if (code === 0x22) {
+				// Quote - end of string
+				state.inString = false;
+			}
+			continue;
+		}
+
+		// Not in a string, process structural characters
+		if (code === 0x22) {
+			// Quote - start of string
+			state.inString = true;
+		} else if (code === 0x7b) {
+			// Open brace {
+			state.delimiterStack.push("{");
+			state.sawContent = true;
+		} else if (code === 0x7d) {
+			// Close brace }
+			const top = state.delimiterStack.pop();
+			if (top !== "{") {
+				// Mismatched delimiter or unexpected close
+				state.isInvalid = true;
+				return false;
+			}
+		} else if (code === 0x5b) {
+			// Open bracket [
+			state.delimiterStack.push("[");
+			state.sawContent = true;
+		} else if (code === 0x5d) {
+			// Close bracket ]
+			const top = state.delimiterStack.pop();
+			if (top !== "[") {
+				// Mismatched delimiter or unexpected close
+				state.isInvalid = true;
+				return false;
+			}
+		}
+	}
+
+	state.lastValidatedSize = endIdx;
+
+	// Complete JSON object: stack is empty, we saw content, not currently in a string, and no errors
+	return !state.inString && state.delimiterStack.length === 0 && state.sawContent && !state.isInvalid;
+}
+
 function isCompleteJsonObject(value: string): boolean {
 	try {
 		return isPlainJsonObject(JSON.parse(value));
@@ -398,6 +502,8 @@ type CodexOutputBlock =
 			sourceCallId?: string;
 			sourceName?: string;
 			sourceOutputIndex?: number;
+			/** Incremental JSON validator state for per-delta completeness checks. */
+			jsonValidatorState?: IncrementalJsonValidatorState;
 	  });
 export interface OpenAICodexWebSocketDebugStats {
 	fullContextRequests: number;
@@ -531,6 +637,8 @@ interface CodexStreamRuntime {
 	finalizedToolCallIds: Set<string>;
 	/** Event types whose degraded non-string increment was already diagnosed. */
 	degradedIncrementDiagnostics: Set<string>;
+	/** Event queued for publication after a cooperative flush due to replay-eligibility change. */
+	queuedEventAfterFlush: AssistantMessageEvent | null;
 	/** An argument event identified a different active item; never salvage this response. */
 	toolArgumentCorrelationFailed: boolean;
 	/** Bounded event descriptors retained for transient stream-close diagnostics. */
@@ -859,6 +967,7 @@ function removeTransientBlockIndices(output: AssistantMessage): void {
 		delete (block as { index?: number }).index;
 		if (block.type === "toolCall") {
 			delete (block as { partialJson?: string }).partialJson;
+			delete (block as { jsonValidatorState?: unknown }).jsonValidatorState;
 			delete (block as { doneInput?: string }).doneInput;
 			delete (block as { argumentsComplete?: boolean }).argumentsComplete;
 			delete (block as { argumentsAuthoritative?: boolean }).argumentsAuthoritative;
@@ -1309,6 +1418,7 @@ function createCodexStreamRuntime(initial: {
 		toolArgumentCorrelationFailed: false,
 		recentEvents: [],
 		recentEventIndex: 0,
+		queuedEventAfterFlush: null,
 	};
 }
 
@@ -1331,10 +1441,20 @@ async function processCodexResponseStream(
 					rawEvent,
 					firstTokenTime,
 				});
+				// If an event was queued for publication after cooperative flushing, flush now and push it.
+				if (runtime.queuedEventAfterFlush !== null) {
+					await flushCodexEventsCooperatively(context, runtime);
+					// Check abort after flush and before publishing queued event to avoid publishing
+					// a stale intermediate completion event after cancellation.
+					if (!context.options?.signal?.aborted) {
+						context.stream.push(runtime.queuedEventAfterFlush);
+					}
+					runtime.queuedEventAfterFlush = null;
+				}
 				if (runtime.sawTerminalEvent) break;
 			}
 			if (!runtime.sawTerminalEvent) {
-				trySalvageCodexFinalizedToolCalls(
+				await trySalvageCodexFinalizedToolCalls(
 					context,
 					runtime,
 					new Error("Codex stream ended before terminal completion event"),
@@ -1342,7 +1462,7 @@ async function processCodexResponseStream(
 			}
 			return { firstTokenTime };
 		} catch (error) {
-			if (trySalvageCodexFinalizedToolCalls(context, runtime, error)) {
+			if (await trySalvageCodexFinalizedToolCalls(context, runtime, error)) {
 				return { firstTokenTime };
 			}
 			const recovered = await recoverCodexStreamError(context, runtime, error);
@@ -1355,6 +1475,7 @@ async function processCodexResponseStream(
 
 function isCodexPartialOutputReplayEligible(output: AssistantMessage, runtime: CodexStreamRuntime): boolean {
 	return (
+		!runtime.eventsReleased &&
 		runtime.finalizedToolCallIds.size === 0 &&
 		output.content.every(
 			block =>
@@ -1367,6 +1488,39 @@ function isCodexPartialOutputReplayEligible(output: AssistantMessage, runtime: C
 
 function flushCodexEvents(context: CodexStreamProcessingContext, runtime: CodexStreamRuntime): void {
 	for (const event of runtime.bufferedEvents) context.stream.push(event);
+	runtime.bufferedEvents.length = 0;
+	runtime.eventsReleased = true;
+}
+
+/**
+ * Flush buffered events cooperatively with optional abort handling.
+ * When suppressAbortError is true, abort clears the buffer and returns without throwing.
+ */
+async function flushCodexEventsCooperatively(
+	context: CodexStreamProcessingContext,
+	runtime: CodexStreamRuntime,
+	options?: { suppressAbortError?: boolean },
+): Promise<void> {
+	// Flush buffered events cooperatively, yielding periodically to allow timers, abort,
+	// and other work to make progress. Process events in batches to avoid starvation.
+	// Check abort signal before starting and after each batch.
+	const batchSize = 100;
+	for (let i = 0; i < runtime.bufferedEvents.length; i++) {
+		// Check abort signal before pushing each event
+		if (context.options?.signal?.aborted) {
+			runtime.bufferedEvents.length = 0;
+			runtime.eventsReleased = true;
+			if (!options?.suppressAbortError) {
+				throw new Error("Request was aborted");
+			}
+			return;
+		}
+		context.stream.push(runtime.bufferedEvents[i]!);
+		// Yield after each batch to allow other microtasks and abort checks to run
+		if ((i + 1) % batchSize === 0) {
+			await Bun.sleep(0);
+		}
+	}
 	runtime.bufferedEvents.length = 0;
 	runtime.eventsReleased = true;
 }
@@ -1389,7 +1543,19 @@ function emitCodexEvent(
 		context.stream.push(event);
 		return;
 	}
-	// Public consumers cannot retract starts or deltas. Hold replayable attempts
+	// Consumers have no retraction event. Publishing a delta commits this attempt:
+	// flush its preceding events in order and disable all recovery/replay thereafter.
+	const isDeltaEvent = event.type === "text_delta" || event.type === "toolcall_delta";
+	if (isDeltaEvent) {
+		if (runtime.bufferedEvents.length > 0) {
+			runtime.queuedEventAfterFlush = event;
+			return;
+		}
+		flushCodexEvents(context, runtime);
+		context.stream.push(event);
+		return;
+	}
+	// Public consumers cannot retract starts or other structural events. Hold replayable attempts
 	// until they commit, and discard their events when replay resets the output.
 	if (
 		!runtime.eventsReleased &&
@@ -1402,15 +1568,22 @@ function emitCodexEvent(
 		runtime.bufferedEvents.push(event);
 		return;
 	}
+	// Buffered events must be flushed before this non-replay-eligible event is published.
+	// Queue this event for publication after the cooperative flush in the stream processing loop.
+	if (runtime.bufferedEvents.length > 0 && !runtime.eventsReleased) {
+		runtime.queuedEventAfterFlush = event;
+		return;
+	}
+	// If there are no buffered events, publish immediately (all events have already been released).
 	flushCodexEvents(context, runtime);
 	context.stream.push(event);
 }
 
-function trySalvageCodexFinalizedToolCalls(
+async function trySalvageCodexFinalizedToolCalls(
 	context: CodexStreamProcessingContext,
 	runtime: CodexStreamRuntime,
 	error: unknown,
-): boolean {
+): Promise<boolean> {
 	const toolCalls = context.output.content.filter((block): block is ToolCall => block.type === "toolCall");
 	const completeToolCalls = toolCalls.filter(toolCall => {
 		const block = toolCall as ToolCall & {
@@ -1504,7 +1677,8 @@ function trySalvageCodexFinalizedToolCalls(
 		return false;
 	}
 
-	flushCodexEvents(context, runtime);
+	// Use cooperative flush to avoid blocking the event loop during salvage
+	await flushCodexEventsCooperatively(context, runtime);
 	if ((canSalvageFinalizedCall || canSalvageCompleteArguments) && runtime.currentBlock?.type === "thinking") {
 		context.stream.push({
 			type: "thinking_end",
@@ -1551,6 +1725,7 @@ function trySalvageCodexFinalizedToolCalls(
 			Object.assign(activeToolCall, toolCall);
 			captureUnicodeEscapeEvidence(activeToolCall, rawPartialJson);
 			delete (activeToolCall as { partialJson?: string }).partialJson;
+			delete (activeToolCall as { jsonValidatorState?: unknown }).jsonValidatorState;
 			delete (activeToolCall as { argumentsComplete?: boolean }).argumentsComplete;
 			delete (activeToolCall as { argumentsAuthoritative?: boolean }).argumentsAuthoritative;
 			delete (activeToolCall as { sourceItemId?: string }).sourceItemId;
@@ -2038,8 +2213,19 @@ function handleToolCallArgumentsDelta(
 		currentBlock.argumentsComplete = false;
 	}
 	currentBlock.partialJson += delta;
+	// Use incremental validator for O(delta) instead of O(accumulated) per-delta cost
+	if (!currentBlock.jsonValidatorState) {
+		currentBlock.jsonValidatorState = createIncrementalJsonValidatorState();
+	}
+	const delimiterCheckPassed = updateIncrementalJsonValidatorState(
+		currentBlock.jsonValidatorState,
+		currentBlock.partialJson,
+	);
+	// Delimiter balance is necessary but not sufficient: also validate that accumulated text is valid JSON
+	// to prevent malformed balanced arguments (e.g., {"a":1}junk) from being marked complete.
+	// This ensures transient-close salvage never emits non-object or malformed arguments.
+	currentBlock.argumentsComplete = delimiterCheckPassed && isCompleteJsonObject(currentBlock.partialJson);
 	currentBlock.arguments = parseStreamingJson(currentBlock.partialJson);
-	currentBlock.argumentsComplete = isCompleteJsonObject(currentBlock.partialJson);
 	currentBlock.argumentsAuthoritative =
 		currentBlock.argumentsAuthoritative || (currentBlock.argumentsComplete && delta.trim().length > 0);
 	stream.push({ type: "toolcall_delta", contentIndex: blockIndex(), delta, partial: output });
@@ -2055,6 +2241,7 @@ function handleToolCallArgumentsDone(
 	if (typeof args === "string") {
 		currentBlock.partialJson = args;
 		currentBlock.arguments = parseStreamingJson(currentBlock.partialJson);
+		// At terminal boundary, use full parse to ensure authoritative validation
 		currentBlock.argumentsComplete = isCompleteJsonObject(currentBlock.partialJson);
 		currentBlock.argumentsAuthoritative = currentBlock.argumentsComplete;
 		captureUnicodeEscapeEvidence(currentBlock, args);
@@ -2216,6 +2403,7 @@ function handleOutputItemDone(
 		Object.assign(runtime.currentBlock, toolCall);
 		captureUnicodeEscapeEvidence(runtime.currentBlock, item.arguments);
 		delete (runtime.currentBlock as { partialJson?: string }).partialJson;
+		delete (runtime.currentBlock as { jsonValidatorState?: unknown }).jsonValidatorState;
 		delete (runtime.currentBlock as { argumentsComplete?: boolean }).argumentsComplete;
 		delete (runtime.currentBlock as { argumentsAuthoritative?: boolean }).argumentsAuthoritative;
 		delete (runtime.currentBlock as { doneInput?: string }).doneInput;
@@ -2277,6 +2465,7 @@ function handleOutputItemDone(
 		delete runtime.currentBlock.escapedUnicodeArgumentEvidence;
 		Object.assign(runtime.currentBlock, toolCall);
 		delete (runtime.currentBlock as { partialJson?: string }).partialJson;
+		delete (runtime.currentBlock as { jsonValidatorState?: unknown }).jsonValidatorState;
 		delete (runtime.currentBlock as { doneInput?: string }).doneInput;
 		runtime.canSafelyReplayWebsocketOverSse = false;
 		stream.push({ type: "toolcall_end", contentIndex: blockIndex(), toolCall, partial: output });
@@ -2363,6 +2552,8 @@ async function recoverCodexStreamError(
 	error: unknown,
 ): Promise<boolean> {
 	if (isCodexFirstEventTimeout(error)) return false;
+	// Neither provider retries nor websocket recovery may replace published output.
+	if (runtime.eventsReleased) return false;
 	// A post-progress idle timeout has already consumed the stream's silence budget.
 	// Replaying it over another transport can leave the turn silent for another full window.
 	// A tool-call start is progress even without reasoning, usage, or output_item.done.
@@ -2532,9 +2723,8 @@ function codexSerializedToolNames(tools: RequestBody["tools"]): string[] {
 
 /**
  * Handles `websocket_connection_limit_reached` errors by closing the stale connection
- * and opening a fresh websocket. If content has already been emitted to the caller,
- * falls back to SSE replay (same as other WS failures) since we cannot safely
- * continue a partial response on a new connection.
+ * and opening a fresh websocket. Unpublished buffered content can be replayed over
+ * SSE; recoverCodexStreamError rejects recovery once output has been published.
  */
 async function tryReconnectCodexWebSocketOnConnectionLimit(
 	context: CodexStreamProcessingContext,
@@ -2566,8 +2756,7 @@ async function tryReconnectCodexWebSocketOnConnectionLimit(
 	});
 
 	if (context.output.content.length > 0) {
-		// Content already emitted to the caller — cannot safely continue on a new WS.
-		// Reset and replay the full request over SSE.
+		// Buffered content has not reached the caller. Reset and replay over SSE.
 		runtime.canSafelyReplayWebsocketOverSse = true;
 		runtime.currentItem = null;
 		runtime.currentBlock = null;
@@ -2699,8 +2888,8 @@ async function tryReplayWebsocketFailureOverSse(
 		runtime.nativeOutputItemOutputIndexes.length = 0;
 		runtime.finalizedToolCallIds.clear();
 		runtime.toolArgumentCorrelationFailed = false;
-		// The visible websocket output was already released, but the new SSE
-		// attempt is still replayable until it commits or becomes unreplayable.
+		// Discard unpublished websocket output; the new SSE attempt remains
+		// replayable until it commits or becomes unreplayable.
 		discardCodexEvents(runtime, true);
 		resetOutputState(context.output);
 		context.firstTokenTime = undefined;
@@ -2915,7 +3104,11 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 			const completion = await processCodexResponseStream(processingContext, runtime);
 			processingContext.firstTokenTime = completion.firstTokenTime;
 			const message = finalizeCodexResponse(processingContext, runtime, completion);
-			flushCodexEvents(processingContext, runtime);
+			await flushCodexEventsCooperatively(processingContext, runtime);
+			// Recheck abort signal after the cooperative flush returns
+			if (processingContext.options?.signal?.aborted) {
+				throw new Error("Request was aborted");
+			}
 			stream.push({ type: "done", reason: message.stopReason as "stop" | "length" | "toolUse", message });
 			stream.end();
 		} catch (error) {
@@ -2945,7 +3138,14 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 					},
 					startTime,
 				} satisfies CodexStreamProcessingContext);
-			if (runtime) flushCodexEvents(failureContext, runtime);
+			// Flush buffered events, but don't throw on abort since we still need to emit terminal events
+			if (runtime) {
+				try {
+					await flushCodexEventsCooperatively(failureContext, runtime, { suppressAbortError: true });
+				} catch {
+					// If flush fails for other reasons, still continue to emit terminal events
+				}
+			}
 			const failure = await handleCodexStreamFailure(failureContext, error);
 			stream.push({ type: "error", reason: failure.stopReason as "error" | "aborted", error: failure });
 			stream.end();
@@ -3301,15 +3501,6 @@ function buildCodexWebSocketRequestWithoutStats(
 		type: "response.create",
 		...requestBody,
 	};
-	return request;
-}
-
-function buildCodexWebSocketRequest(
-	requestBody: RequestBody,
-	state: CodexWebSocketSessionState | undefined,
-): Record<string, unknown> {
-	const request = buildCodexWebSocketRequestWithoutStats(requestBody, state);
-	recordCodexWebSocketRequestStats(state, request);
 	return request;
 }
 
@@ -3728,25 +3919,6 @@ async function openCodexSseEventStream(
 	}
 	return readSseJson<Record<string, unknown>>(response.body, signal, event =>
 		onSseEvent?.({ event: event.event, data: event.data, raw: [...event.raw] }, undefined),
-	);
-}
-
-async function openCodexWebSocketEventStream(
-	url: string,
-	headers: Headers,
-	request: Record<string, unknown>,
-	state: CodexWebSocketSessionState,
-	signal?: AbortSignal,
-	options?: Pick<OpenAICodexResponsesOptions, "streamFirstEventTimeoutMs" | "streamIdleTimeoutMs" | "onStreamCreated">,
-	firstEventTimeoutMs?: number,
-): Promise<AsyncGenerator<Record<string, unknown>>> {
-	const connection = await getOrCreateCodexWebSocketConnection(state, url, headers, signal, options);
-	return connection.streamRequest(
-		request,
-		signal,
-		firstEventTimeoutMs,
-		getCodexWebSocketIdleTimeoutMs(options?.streamIdleTimeoutMs),
-		options?.onStreamCreated,
 	);
 }
 

@@ -690,7 +690,7 @@ describe("openai-codex streaming", () => {
 		).toHaveLength(1);
 	});
 
-	it("replays an incomplete tool call after a transient stream close", async () => {
+	it("replays an uncommitted tool start after a transient stream close", async () => {
 		const partial = createCodexErrorSse([
 			{ type: "response.output_item.added", item: { type: "reasoning", id: "rs_1", content: [], summary: [] } },
 			{
@@ -703,7 +703,6 @@ describe("openai-codex streaming", () => {
 					arguments: "",
 				},
 			},
-			{ type: "response.function_call_arguments.delta", item_id: "fc_partial", delta: '{"ops":' },
 			{
 				type: "error",
 				code: "request_timeout",
@@ -744,14 +743,13 @@ describe("openai-codex streaming", () => {
 		]);
 	});
 
-	it("replays an incomplete tool call after an ECONNRESET socket close", async () => {
+	it("replays an uncommitted tool start after an ECONNRESET socket close", async () => {
 		const partial = [
 			{ type: "response.output_item.added", item: { type: "reasoning", id: "rs_socket", content: [], summary: [] } },
 			{
 				type: "response.output_item.added",
 				item: { type: "function_call", id: "fc_socket", call_id: "call_socket", name: "todo_write", arguments: "" },
 			},
-			{ type: "response.function_call_arguments.delta", item_id: "fc_socket", delta: '{"ops":' },
 		];
 		const complete = createCodexErrorSse([
 			{
@@ -803,7 +801,6 @@ describe("openai-codex streaming", () => {
 				type: "response.output_item.added",
 				item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "old_tool", arguments: "" },
 			},
-			{ type: "response.function_call_arguments.delta", item_id: "fc_1", delta: '{"old":' },
 		];
 		const secondTimeout = createCodexErrorSse([
 			{
@@ -841,7 +838,6 @@ describe("openai-codex streaming", () => {
 				type: "response.output_item.added",
 				item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "old_tool", arguments: "" },
 			},
-			{ type: "response.function_call_arguments.delta", item_id: "fc_1", delta: '{"old":' },
 			{ type: "error", code: "request_timeout", message: "stream closed before response.completed" },
 		]);
 		const secondPartial = [
@@ -914,7 +910,6 @@ describe("openai-codex streaming", () => {
 				type: "response.output_item.added",
 				item: { type: "function_call", id: "fc_socket", call_id: "call_socket", name: "todo_write", arguments: "" },
 			},
-			{ type: "response.function_call_arguments.delta", item_id: "fc_socket", delta: '{"ops":' },
 		];
 		let requestCount = 0;
 		const fetchMock = vi.fn(async (_input, init) => {
@@ -2136,6 +2131,41 @@ describe("openai-codex streaming", () => {
 		expect(result.content).toEqual([
 			{ type: "toolCall", id: "call_empty_delta|fc_empty_delta", name: "noop", arguments: {} },
 		]);
+	});
+
+	it("does not salvage balanced but malformed argument deltas after a transient close", async () => {
+		const sse = createCodexErrorSse([
+			{
+				type: "response.output_item.added",
+				item: {
+					type: "function_call",
+					id: "fc_malformed_delta",
+					call_id: "call_malformed_delta",
+					name: "noop",
+					arguments: "",
+				},
+			},
+			{ type: "response.function_call_arguments.delta", item_id: "fc_malformed_delta", delta: '{"a":1}' },
+			{ type: "response.function_call_arguments.delta", item_id: "fc_malformed_delta", delta: "junk" },
+			{
+				type: "error",
+				code: "request_timeout",
+				message:
+					"stream disconnected before completion: stream closed before response.completed (code=request_timeout)",
+			},
+		]);
+		global.fetch = vi.fn(
+			async () => new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } }),
+		) as unknown as typeof fetch;
+
+		const result = await streamOpenAICodexResponses(
+			{ ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false },
+			createCodexTestContext(),
+			{ apiKey: createCodexTestToken(), disableProviderRetries: true },
+		).result();
+
+		// Before the fix the balanced-but-invalid text was salvaged as a completed tool call (stopReason "toolUse").
+		expect(result.stopReason).toBe("error");
 	});
 
 	it("rejects an empty object when only the initial snapshot proves it", async () => {
@@ -6959,7 +6989,7 @@ describe("openai-codex streaming", () => {
 		}
 	});
 
-	it("replays over SSE when websocket closes after buffered output without a terminal event", async () => {
+	it("replays over SSE when websocket closes before publishing buffered output", async () => {
 		const tempDir = trackedTempDir("@pi-codex-stream-");
 		setAgentDir(tempDir.path());
 
@@ -7001,7 +7031,6 @@ describe("openai-codex streaming", () => {
 					},
 				});
 				this.sendJson({ type: "response.content_part.added", part: { type: "output_text", text: "" } });
-				this.sendJson({ type: "response.output_text.delta", delta: "Partial output" });
 				this.readyState = MockWebSocket.CLOSED;
 				this.emit("close", { code: 1006 } as unknown as Event);
 			}
@@ -7894,7 +7923,7 @@ describe("openai-codex streaming", () => {
 		expect(requestTurnStates[1]).toBe("turn-state-1");
 	});
 
-	it("discards abandoned tool-call args on timeout partial replay", async () => {
+	it("retains published tool-call args and errors on timeout without replay", async () => {
 		const partial = createCodexErrorSse([
 			{
 				type: "response.output_item.added",
@@ -7956,15 +7985,14 @@ describe("openai-codex streaming", () => {
 		for await (const event of stream) events.push(event);
 		const result = await stream.result();
 
-		expect(requestCount).toBe(2);
-		expect(result.content).toEqual([
-			{ type: "toolCall", id: "call_accepted|fc_accepted", name: "new_tool", arguments: { accepted: true } },
-		]);
+		expect(requestCount).toBe(1);
+		expect(result.stopReason).toBe("error");
+		expect(result.content).toMatchObject([{ type: "toolCall", id: "call_abandoned|fc_abandoned", name: "old_tool" }]);
 		expect(events.filter(event => event.type === "toolcall_start")).toHaveLength(1);
 		expect(events.filter(event => event.type === "toolcall_delta").map(event => event.delta)).toEqual([
-			'{"accepted":true}',
+			'{"abandoned":',
 		]);
-		expect(JSON.stringify(events)).not.toContain("abandoned");
+		expect(events.at(-1)?.type).toBe("error");
 	});
 
 	it("discards abandoned thinking before a replayed tool call", async () => {
@@ -7981,7 +8009,7 @@ describe("openai-codex streaming", () => {
 					arguments: "",
 				},
 			},
-			{ type: "response.function_call_arguments.delta", item_id: "fc_abandoned_thinking", delta: '{"abandoned":' },
+			// Thinking remains buffered until the first tool argument delta commits the attempt.
 			{
 				type: "error",
 				code: "request_timeout",
@@ -8242,7 +8270,7 @@ describe("openai-codex streaming", () => {
 					arguments: "",
 				},
 			},
-			{ type: "response.function_call_arguments.delta", item_id: "fc_partial_allowance", delta: '{"old":' },
+			// Retry is allowed before any tool argument delta is published.
 			{
 				type: "error",
 				code: "request_timeout",
@@ -8338,7 +8366,7 @@ describe("openai-codex streaming", () => {
 		expect(events.map(event => event.type)).toContain("toolcall_delta");
 	});
 
-	it("replays a socket reset partial call with clean accepted events", async () => {
+	it("replays a socket reset before the first tool delta with clean accepted events", async () => {
 		const partial = [
 			{
 				type: "response.output_item.added",
@@ -8350,7 +8378,6 @@ describe("openai-codex streaming", () => {
 					arguments: "",
 				},
 			},
-			{ type: "response.function_call_arguments.delta", item_id: "fc_reset_old", delta: '{"old":' },
 		];
 		const accepted = createCodexErrorSse([
 			{
@@ -8458,7 +8485,7 @@ describe("openai-codex streaming", () => {
 		expect(result.errorMessage).toContain(`code=${code}`);
 	});
 
-	it("replays a partial call when socket-close wording has no non-retryable provider veto", async () => {
+	it("replays an uncommitted call when socket-close wording has no non-retryable provider veto", async () => {
 		const partial = createCodexErrorSse([
 			{
 				type: "response.output_item.added",
@@ -8470,7 +8497,6 @@ describe("openai-codex streaming", () => {
 					arguments: "",
 				},
 			},
-			{ type: "response.function_call_arguments.delta", item_id: "fc_socket_retry", delta: '{"old":' },
 			{ type: "error", code: "request_timeout", message: "The socket connection was closed unexpectedly" },
 		]);
 		const accepted = createCodexErrorSse([
@@ -8569,7 +8595,11 @@ describe("openai-codex streaming", () => {
 		expect(result.content).toEqual([{ type: "text", text: "retry succeeded", textSignature: expect.any(String) }]);
 	});
 
-	it("does not replay partial SSE output after websocket fallback released events", async () => {
+	it.each([
+		{ tool: false, connectionLimit: false },
+		{ tool: true, connectionLimit: false },
+		{ tool: true, connectionLimit: true },
+	])("does not replay committed websocket deltas (%j)", async ({ tool, connectionLimit }) => {
 		let websocketRequests = 0;
 		class VisibleCloseWebSocket extends MockWebSocket {
 			constructor(url: string, options?: { headers?: WsHeaders }) {
@@ -8578,12 +8608,32 @@ describe("openai-codex streaming", () => {
 			}
 			send(): void {
 				websocketRequests += 1;
-				this.sendJson({
-					type: "response.output_item.added",
-					item: { type: "message", id: "ws_msg", role: "assistant", status: "in_progress", content: [] },
-				});
-				this.sendJson({ type: "response.content_part.added", part: { type: "output_text", text: "" } });
-				this.sendJson({ type: "response.output_text.delta", delta: "visible" });
+				if (tool) {
+					this.sendJson({
+						type: "response.output_item.added",
+						item: { type: "function_call", id: "fc_ws", call_id: "call_ws", name: "test", arguments: "" },
+					});
+					this.sendJson({
+						type: "response.function_call_arguments.delta",
+						item_id: "fc_ws",
+						delta: '{"visible":',
+					});
+				} else {
+					this.sendJson({
+						type: "response.output_item.added",
+						item: { type: "message", id: "ws_msg", role: "assistant", status: "in_progress", content: [] },
+					});
+					this.sendJson({ type: "response.content_part.added", part: { type: "output_text", text: "" } });
+					this.sendJson({ type: "response.output_text.delta", delta: "visible" });
+				}
+				if (connectionLimit) {
+					this.sendJson({
+						type: "error",
+						code: "websocket_connection_limit_reached",
+						message: "connection limit",
+					});
+					return;
+				}
 				this.readyState = MockWebSocket.CLOSED;
 				this.emit("close", { code: 1006 } as unknown as Event);
 			}
@@ -8650,12 +8700,14 @@ describe("openai-codex streaming", () => {
 		const result = await stream.result();
 
 		expect(websocketRequests).toBe(1);
-		expect(requestCount).toBe(2);
-		expect(result.content).toEqual([
-			{ type: "toolCall", id: "call_accepted|fc_accepted", name: "new_tool", arguments: { accepted: true } },
-		]);
-		expect(events.filter(event => event.type === "toolcall_start")).toHaveLength(1);
-		expect(events.filter(event => event.type === "toolcall_end")).toHaveLength(1);
+		expect(requestCount).toBe(0);
+		expect(result.stopReason).toBe("error");
+		expect(result.content).toMatchObject(
+			tool ? [{ type: "toolCall", id: "call_ws|fc_ws" }] : [{ type: "text", text: "visible" }],
+		);
+		expect(events.filter(event => event.type === "toolcall_start")).toHaveLength(tool ? 1 : 0);
+		expect(events.filter(event => event.type === (tool ? "toolcall_delta" : "text_delta"))).toHaveLength(1);
+		expect(events.filter(event => event.type === "toolcall_end")).toHaveLength(0);
 		expect(JSON.stringify(events)).not.toContain("abandoned");
 	});
 
