@@ -230,11 +230,6 @@ export function argsWithPartialJson(args: unknown, partialJson: unknown): unknow
 	return renderArgs;
 }
 
-type QueuedMessages = {
-	steering: string[];
-	followUp: string[];
-};
-
 const CHAT_CHILD_CAP = 400;
 const CHAT_COLLAPSE_BATCH_SIZE = 300;
 
@@ -1098,11 +1093,11 @@ export class UiHelpers {
 		for (const component of this.#detachPendingMessages(() => true)) {
 			this.ctx.pendingMessagesContainer.addChild(component);
 		}
-		const queuedMessages = this.ctx.session.getQueuedMessages() as QueuedMessages;
+		const queuedMessages = this.ctx.session.getQueuedMessageEntries();
 
 		const steeringMessages: Array<{ message: string; label: string }> = [];
-		for (const message of queuedMessages.steering) {
-			steeringMessages.push({ message, label: "Steer" });
+		for (const entry of queuedMessages) {
+			if (entry.mode === "steer") steeringMessages.push({ message: entry.text, label: entry.label });
 		}
 		for (const entry of this.ctx.compactionQueuedMessages as CompactionQueuedMessage[]) {
 			if (entry.mode === "steer") {
@@ -1111,8 +1106,8 @@ export class UiHelpers {
 		}
 
 		const followUpMessages: Array<{ message: string; label: string }> = [];
-		for (const message of queuedMessages.followUp) {
-			followUpMessages.push({ message, label: "Queued" });
+		for (const entry of queuedMessages) {
+			if (entry.mode === "followUp") followUpMessages.push({ message: entry.text, label: entry.label });
 		}
 		for (const entry of this.ctx.compactionQueuedMessages as CompactionQueuedMessage[]) {
 			if (entry.mode === "followUp") {
@@ -1257,6 +1252,10 @@ export class UiHelpers {
 					})
 				: this.ctx.session.prompt(message.text, {
 						streamingBehavior: "steer",
+						onPendingSubmissionChange: () => {
+							this.ctx.updatePendingMessagesDisplay();
+							this.ctx.ui.requestRender();
+						},
 						steerQueuePolicy: this.#compactionSteerQueuePolicy(message),
 					}),
 		);

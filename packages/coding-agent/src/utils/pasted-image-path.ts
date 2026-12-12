@@ -392,7 +392,12 @@ function findSourceValueSpans(line: string): Array<{ start: number; end: number 
  * images its text already names.
  */
 export function imageReferenceNumbers(text: string): number[] {
-	const numbers: number[] = [];
+	return Array.from(imageReferenceSpans(text), reference => reference.imageIndex);
+}
+
+/** Placeholder-only spans in text order, with absolute offsets excluding any source suffix. */
+export function* imageReferenceSpans(text: string): Generator<{ imageIndex: number; start: number; end: number }> {
+	let lineStart = 0;
 	for (const line of text.split("\n")) {
 		// Spans are disjoint and in order, and matchAll yields placeholders in order, so one
 		// forward sweep classifies every placeholder in linear time.
@@ -405,10 +410,11 @@ export function imageReferenceNumbers(text: string): number[] {
 			// A placeholder-looking token inside a validated `source="…"` path is part of the path.
 			const span = sourceValueSpans[spanIndex];
 			if (span && match.index >= span.start && match.index < span.end) continue;
-			numbers.push(Number.parseInt(match[1] ?? "", 10));
+			const start = lineStart + match.index;
+			yield { imageIndex: Number.parseInt(match[1] ?? "", 10), start, end: start + match[0].length };
 		}
+		lineStart += line.length + 1;
 	}
-	return numbers;
 }
 
 export function locatePastedImageReferenceAroundCursor(

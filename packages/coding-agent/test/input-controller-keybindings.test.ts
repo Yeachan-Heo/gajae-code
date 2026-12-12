@@ -575,7 +575,9 @@ describe("InputController keybinding setup", () => {
 		expect(ctx.locallySubmittedUserSignatures.has("queue after current response\u00000")).toBe(true);
 		expect(spies.prompt).toHaveBeenCalledWith("queue after current response", {
 			streamingBehavior: "followUp",
+			images: undefined,
 			followUpQueuePolicy: "sequential",
+			onPendingSubmissionChange: expect.any(Function),
 		});
 		expect(spies.updatePendingMessagesDisplay).toHaveBeenCalledTimes(1);
 	});
@@ -621,7 +623,9 @@ describe("InputController keybinding setup", () => {
 		await Bun.sleep(0);
 		expect(spies.prompt).toHaveBeenCalledWith("follow up from shortcut", {
 			streamingBehavior: "followUp",
+			images: undefined,
 			followUpQueuePolicy: "sequential",
+			onPendingSubmissionChange: expect.any(Function),
 		});
 	});
 
@@ -749,7 +753,7 @@ describe("InputController keybinding setup", () => {
 		expect(editor.getText()).toBe("single session queue");
 		expect(queues.sessionQueuedMessages).toEqual([]);
 		expect(spies.clearQueue).not.toHaveBeenCalled();
-		expect(spies.removeQueuedMessageForEditing).toHaveBeenCalledWith("followUp:0");
+		expect(spies.removeQueuedMessageForEditing).toHaveBeenCalledWith("followUp:0", expect.any(Function));
 		expect(spies.updatePendingMessagesDisplay).toHaveBeenCalledTimes(1);
 	});
 
@@ -777,7 +781,7 @@ describe("InputController keybinding setup", () => {
 
 		expect(editor.getText()).toBe("older session queue");
 		expect(queues.sessionQueuedMessages).toEqual(["newest session queue"]);
-		expect(spies.removeQueuedMessageForEditing).toHaveBeenCalledWith("followUp:0");
+		expect(spies.removeQueuedMessageForEditing).toHaveBeenCalledWith("followUp:0", expect.any(Function));
 		expect(spies.updatePendingMessagesDisplay).toHaveBeenCalledTimes(1);
 	});
 
@@ -841,7 +845,7 @@ describe("InputController keybinding setup", () => {
 
 		expect(editor.getText()).toBe("current draft");
 		expect(queues.sessionQueuedMessages).toEqual(["older session queue"]);
-		expect(spies.removeQueuedMessageForEditing).toHaveBeenCalledWith("followUp:1");
+		expect(spies.removeQueuedMessageForEditing).toHaveBeenCalledWith("followUp:1", undefined);
 		expect(spies.updatePendingMessagesDisplay).toHaveBeenCalledTimes(1);
 		expect(spies.showStatus).toHaveBeenCalledWith("Deleted queued message");
 		expect(queues.editorContainerChildren[0]).toBeInstanceOf(QueuedMessageSelectorComponent);
@@ -880,7 +884,7 @@ describe("InputController keybinding setup", () => {
 		selector.getSelectList().handleInput("\n");
 
 		expect(editor.getText()).toBe("newer steer");
-		expect(spies.removeQueuedMessageForEditing).toHaveBeenCalledWith("steer:2");
+		expect(spies.removeQueuedMessageForEditing).toHaveBeenCalledWith("steer:2", expect.any(Function));
 		expect(spies.updatePendingMessagesDisplay).toHaveBeenCalledTimes(1);
 	});
 
@@ -944,6 +948,7 @@ describe("InputController keybinding setup", () => {
 			streamingBehavior: "steer",
 			images: undefined,
 			steerQueuePolicy: "sequential",
+			onPendingSubmissionChange: expect.any(Function),
 		});
 		expect(spies.updatePendingMessagesDisplay).toHaveBeenCalledTimes(1);
 	});
@@ -963,6 +968,7 @@ describe("InputController keybinding setup", () => {
 			streamingBehavior: "steer",
 			images: undefined,
 			steerQueuePolicy: "sequential",
+			onPendingSubmissionChange: expect.any(Function),
 		});
 		expect(spies.updatePendingMessagesDisplay).toHaveBeenCalledTimes(1);
 	});
@@ -1260,7 +1266,9 @@ describe("InputController keybinding setup", () => {
 		expect(ctx.locallySubmittedUserSignatures.has("follow up after current response\u00000")).toBe(true);
 		expect(spies.prompt).toHaveBeenCalledWith("follow up after current response", {
 			streamingBehavior: "followUp",
+			images: undefined,
 			followUpQueuePolicy: "sequential",
+			onPendingSubmissionChange: expect.any(Function),
 		});
 		expect(spies.updatePendingMessagesDisplay).toHaveBeenCalledTimes(1);
 	});
@@ -1274,8 +1282,13 @@ describe("InputController keybinding setup", () => {
 		await controller.handleFollowUp();
 
 		expect(ctx.locallySubmittedUserSignatures.has("plain idle submit\u00000")).toBe(true);
-		// Idle submit calls prompt() with no streamingBehavior.
-		expect(spies.prompt).toHaveBeenCalledWith("plain idle submit");
+		// Idle dispatch retains ownership if a selection fence remains after the stream.
+		expect(spies.prompt).toHaveBeenCalledWith("plain idle submit", {
+			streamingBehavior: "followUp",
+			images: undefined,
+			followUpQueuePolicy: "sequential",
+			onPendingSubmissionChange: expect.any(Function),
+		});
 	});
 
 	it("removes the signature when an idle follow-up submission rejects", async () => {

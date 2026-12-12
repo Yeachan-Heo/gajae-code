@@ -135,6 +135,32 @@ describe("AgentSession concurrent prompt guard", () => {
 	const waitFor = (predicate: () => boolean, timeoutMs = 500): Promise<void> =>
 		waitForCondition(predicate, timeoutMs, { intervalMs: 10 });
 
+	it("refuses send-now without a live run and leaves the selection waiter editable", async () => {
+		await createSession();
+		const release = Promise.withResolvers<void>();
+		const selection = session.setDefaultModelSelection(session.model!, undefined, {
+			onBeforeMutationAdmissionForTests: () => release.promise,
+		});
+		const sending = session.prompt("waiting row", { streamingBehavior: "followUp" });
+		try {
+			const [row] = session.getQueuedMessageEntries();
+			expect(row?.text).toBe("waiting row");
+			expect(await session.cancelAndSubmit(row!.text, { queuedEntryId: row!.id })).toEqual({
+				kind: "refused",
+				reason: "no_active_run",
+			});
+			expect(session.getQueuedMessageEntries()).toEqual([row]);
+			expect(session.agent.snapshotFollowUp()).toHaveLength(0);
+			expect(session.removeQueuedMessageForEditing(row!.id)).toBe("waiting row");
+			await sending;
+		} finally {
+			release.resolve();
+			await Promise.all([selection, sending]);
+		}
+		expect(session.getQueuedMessageEntries()).toHaveLength(0);
+		expect(session.agent.state.messages).toHaveLength(0);
+	});
+
 	it("should throw when prompt() called while streaming", async () => {
 		await createSession();
 
@@ -151,7 +177,7 @@ describe("AgentSession concurrent prompt guard", () => {
 		await firstPrompt.catch(() => {}); // Ignore abort error
 	});
 
-	it("aborts stalled API-key preflight, clears the submission, and accepts the next prompt", async () => {
+	it("reports cancelled API-key preflight, clears the submission, and accepts the next prompt", async () => {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		let streamCalls = 0;
 		const agent = new Agent({
@@ -173,10 +199,12 @@ describe("AgentSession concurrent prompt guard", () => {
 		authStorages.push(authStorage);
 		const modelRegistry = trackModelRegistry(modelRegistries, authStorage, path.join(tempDir, "models.yml"));
 		const apiKeyGate = Promise.withResolvers<string | undefined>();
+		const preflightEntered = Promise.withResolvers<void>();
 		let stallApiKey = true;
 		let preflightSignal: AbortSignal | undefined;
 		vi.spyOn(modelRegistry, "getApiKey").mockImplementation(async (_model, _sessionId, options) => {
 			preflightSignal = options?.signal;
+			preflightEntered.resolve();
 			return stallApiKey ? apiKeyGate.promise : "test-key";
 		});
 		session = new AgentSession({ agent, sessionManager, settings: Settings.isolated(), modelRegistry });
@@ -198,21 +226,19 @@ describe("AgentSession concurrent prompt guard", () => {
 			started: false,
 		};
 		const submission = submitInteractiveInput(mode, session, input);
-		const submissionOutcome = submission.then(() => "settled" as const);
 		let abort: Promise<void> | undefined;
 		try {
-			await waitFor(() => preflightSignal !== undefined);
+			await preflightEntered.promise;
 
 			abort = session.abort();
-			const outcome = await Promise.race([submissionOutcome, Bun.sleep(100).then(() => "pending" as const)]);
-			apiKeyGate.resolve("test-key");
+			// Cancellation must settle without releasing the stalled credential lookup.
 			await submission;
+			apiKeyGate.resolve("test-key");
 			await abort;
 
-			expect(outcome).toBe("settled");
 			expect(preflightSignal?.aborted).toBe(true);
 			expect(mode.finishPendingSubmission).toHaveBeenCalledWith(input);
-			expect(mode.showError).not.toHaveBeenCalled();
+			expect(mode.showError).toHaveBeenCalledWith("Prompt preflight was cancelled before execution.");
 			expect(session.isStreaming).toBe(false);
 			expect(
 				agent.state.messages.filter(message => message.role === "user" || message.role === "assistant"),
@@ -891,6 +917,41 @@ describe("AgentSession concurrent prompt guard", () => {
 		expect(session.clearQueue()).toEqual({ steering: [], followUp: [] });
 		expect(session.pendingMessageCounts.nextTurn).toBe(1);
 		expect(session.getPendingNextTurnMessagesForTests()).toHaveLength(1);
+	});
+
+	it("withdraws a follow-up behind an SDK reservation before publishing its display row", async () => {
+		await createSession();
+		const first = session.prompt("live turn");
+		await waitFor(() => session.agent.state.isStreaming);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const older = session.sendUserMessage("older", {
+			deliverAs: "followUp",
+			onPreflightAcceptCommit: () => {
+				entered.resolve();
+				return release.promise;
+			},
+		});
+		try {
+			await entered.promise;
+			const withdrawal = new AbortController();
+			const original = session.prompt("original", {
+				streamingBehavior: "followUp",
+				preflightSignal: withdrawal.signal,
+			});
+			withdrawal.abort();
+			const edited = session.prompt("edited", { streamingBehavior: "followUp" });
+			release.resolve();
+			await expect(original).rejects.toMatchObject({ name: "PromptPreflightCancelledError" });
+			await Promise.all([older, edited]);
+			expect(session.getQueuedMessageEntries().map(entry => entry.text)).toEqual(["older", "edited"]);
+			expect(session.agent.snapshotFollowUp()).toHaveLength(2);
+		} finally {
+			release.resolve();
+			session.clearQueue();
+			await session.abort();
+			await first.catch(() => {});
+		}
 	});
 
 	it("counts steering and follow-up entries as drainable while hidden context coexists", async () => {

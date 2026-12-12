@@ -58,6 +58,7 @@ import {
 	isSessionDisposalIncompleteError,
 } from "../session/agent-session";
 import type { HistoryStorage } from "../session/history-storage";
+import { PromptPreflightCancelledError } from "../session/internal/prompt-ingress-refusal";
 import { operatorErrorMessage } from "../session/operator-error-message";
 import type { SessionContext, SessionManager } from "../session/session-manager";
 import { getRecentSessions, getSessionMessageEntryId } from "../session/session-manager";
@@ -147,6 +148,7 @@ import {
 	type TranscriptRebuildPolicy,
 } from "./types";
 import type { ParsedIrcMessage } from "./utils/irc-message";
+import { mergeSubmittedInput } from "./utils/merge-submitted-input";
 import { addChatChild, prepareTranscriptRebuild, UiHelpers } from "./utils/ui-helpers";
 
 function buildComposerPlaceholder(
@@ -2813,17 +2815,24 @@ export class InteractiveMode implements InteractiveModeContext {
 	 */
 	/** A turn refused before it recorded anything: enforce ownership or prompt ingress. The draft goes back. */
 	handleRefusedSessionTurn(error: unknown, input: SubmittedUserInput): void {
-		// Like the controller's hand-back, the draft only returns to a composer nothing newer has used.
+		// Cancellation must retain the full unsent input even when a newer draft owns the composer.
+		const cancelled = error instanceof PromptPreflightCancelledError;
 		const restored =
 			!input.customType &&
 			(input.text.length > 0 || (input.images?.length ?? 0) > 0) &&
-			this.editor.getText().trim().length === 0 &&
-			this.pendingImages.length === 0;
+			(cancelled || (this.editor.getText().trim().length === 0 && this.pendingImages.length === 0));
 		// The optimistic user message was never sent, whether or not the draft can come back.
 		if (!input.customType) this.rebuildChatFromMessages("reconcile-same-transcript");
 		if (restored) {
-			if (input.text.length > 0) this.editor.setText(input.text);
-			if (input.images?.length) this.pendingImages = [...input.images];
+			let text = input.text;
+			if (cancelled) {
+				const merged = mergeSubmittedInput(input, { text: this.editor.getText(), images: this.pendingImages });
+				text = merged.text;
+				this.pendingImages = merged.images;
+			} else if (input.images?.length) {
+				this.pendingImages = [...input.images];
+			}
+			this.editor.setText(text);
 			this.updateEditorChrome();
 		}
 		this.ui.requestRender();
