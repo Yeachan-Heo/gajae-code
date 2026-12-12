@@ -320,6 +320,7 @@ describe("/provider preset CLI surface", () => {
 			"minimax-cn",
 			"cheaper-inference",
 			"cloudgpu",
+			"impact-relay",
 			"ionet",
 			"litellm",
 			"llmtr",
