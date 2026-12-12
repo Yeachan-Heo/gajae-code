@@ -6,7 +6,6 @@ import * as fsPromises from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { deflateSync } from "node:zlib";
-import type { AgentSideConnection } from "@agentclientprotocol/sdk";
 import {
 	Agent,
 	type AgentTerminalOwnerContext,
@@ -65,6 +64,7 @@ async function firePreflightAccept(options?: {
 
 import { watchSessionHostBrokerLiveness } from "../src/commands/sdk";
 import { createAcpReverseConnection } from "../src/modes/acp/acp-agent";
+import type { AcpClientPeer } from "../src/modes/acp/acp-connection";
 import { ExtensionUiController } from "../src/modes/controllers/extension-ui-controller";
 import { buildAskGateAnswerSchema as buildDeepInterviewAskGateAnswerSchema } from "../src/modes/shared/agent-wire/deep-interview-gate";
 import {
@@ -9441,7 +9441,7 @@ test("ACP permission attachment normalizes decisions through the registered prov
 			else signal?.addEventListener("abort", observeAbort, { once: true });
 			return await promise;
 		},
-	} as unknown as AgentSideConnection;
+	} as unknown as AcpClientPeer;
 	const client = new SdkClient(endpoint.url, endpoint.token);
 	const routedFrame = (frame: Record<string, unknown>): Record<string, unknown> => ({
 		...frame,

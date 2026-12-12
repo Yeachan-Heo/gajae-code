@@ -164,7 +164,7 @@ API key 提供商、本地运行时（Ollama、LM Studio、vLLM）与网关（Cl
 
 启用并配置 Telegram 通知后，代理需要决策时可 ping 你的 Telegram — 你在任何地方都能回复：
 
-- **仅协调器/生命周期会话使用论坛话题**：可接收实时/最终输出、上下文更新、图片附件、内联按钮、自由文本回复和输入中指示；普通会话使用扁平消息投递。
+- **每个会话独立的论坛话题**：可接收实时/最终输出、上下文更新、图片附件、内联按钮、自由文本回复和输入中指示。
 - **一次配置**：在运行中会话的 `/settings` → Notifications，或无头方式 `gjc notify setup|status|health|test|recovery`。令牌输入即打码，之后永不显示。
 - **`gjc daemon`** 让共享本地 agent 目录和 bot/聊天配置的会话复用现有 long-poll 所有者；其他 GJC 配置目录、主机或程序若也在轮询同一令牌，仍可能发生 Telegram 409 冲突。
 - Discord 与 Slack 也提供托管投递；自建 bot 或移动客户端可接入通用 `action_needed`/`reply` 协议路由回答，无需抓取终端。

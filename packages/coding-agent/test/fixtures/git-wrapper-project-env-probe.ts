@@ -4,6 +4,7 @@
  * the process environment), then the wrapper spawns `git` or `gh`.
  */
 import "@gajae-code/utils/env";
+import { readGitDiffStat } from "@gajae-code/coding-agent/sdk/bus/git-diff-stat";
 import * as git from "@gajae-code/coding-agent/utils/git";
 
 const op = process.argv[2];
@@ -17,6 +18,7 @@ try {
 		await git.fetch(cwd, remote, "HEAD", "refs/probe/head");
 	} else if (op === "read-tree")
 		await git.readTree(cwd, "HEAD", { env: { GIT_INDEX_FILE: `${cwd}/.git/probe-index` } });
+	else if (op === "diff-stat") await readGitDiffStat(cwd);
 	else if (op === "gh") await git.github.run(cwd, ["search", "repos", "gjc-probe", "--limit", "1"]);
 	else throw new Error(`unknown op ${op}`);
 } catch {

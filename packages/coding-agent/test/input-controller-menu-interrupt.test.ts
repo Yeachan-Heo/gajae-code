@@ -16,6 +16,7 @@ import { defaultEditorTheme } from "../../tui/test/test-themes";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal";
 import { ThemeSelectorComponent } from "../src/modes/components/theme-selector";
 import { MCPCommandController } from "../src/modes/controllers/runtime-mcp-command-controller";
+import { PromptActionAutocompleteProvider } from "../src/modes/prompt-action-autocomplete";
 import * as smitheryAuth from "../src/runtime-mcp/smithery-auth";
 import * as openUtils from "../src/utils/open";
 
@@ -165,6 +166,131 @@ function mountMenu(
 }
 
 const maintenanceCases = ["manual compact", "manual handoff", "retry", "loader cleanup", "handler cleanup"] as const;
+describe("autocomplete owns Escape before background work", () => {
+	test("idle Escape remapped to app.clear reaches clear on the first press with autocomplete open", async () => {
+		const h = createHarness("ctrl+x", "escape");
+		try {
+			const clear = vi.fn();
+			h.editor.onClear = clear;
+			h.editor.setAutocompleteProvider(
+				new PromptActionAutocompleteProvider([], process.cwd(), [
+					{ id: "test", label: "Test action", description: "Test", keywords: [], execute: () => {} },
+				]),
+			);
+			h.terminal.sendInput("Inspect this #");
+			for (let attempt = 0; attempt < 100 && !h.editor.isShowingAutocomplete(); attempt++) {
+				await Bun.sleep(10);
+			}
+			expect(h.editor.isShowingAutocomplete()).toBe(true);
+			h.terminal.sendInput("\x1b");
+			expect(clear).toHaveBeenCalledTimes(1);
+		} finally {
+			h.close();
+		}
+	});
+
+	for (const action of ["app.message.queue", "app.clipboard.pasteImage"] as const) {
+		test(`Escape dismisses # before ${action} during streaming`, async () => {
+			const h = createHarness("ctrl+x");
+			try {
+				h.session.isStreaming = true;
+				const shortcut = vi.fn(async () => true);
+				h.editor.setActionKeys(action, ["escape"]);
+				if (action === "app.message.queue") h.editor.onQueue = shortcut;
+				else h.editor.onPasteImage = shortcut;
+				h.editor.setAutocompleteProvider(
+					new PromptActionAutocompleteProvider([], process.cwd(), [
+						{ id: "test", label: "Test action", description: "Test", keywords: [], execute: () => {} },
+					]),
+				);
+				h.terminal.sendInput("Inspect this #");
+				for (let attempt = 0; attempt < 100 && !h.editor.isShowingAutocomplete(); attempt++) {
+					await Bun.sleep(10);
+				}
+				expect(h.editor.isShowingAutocomplete()).toBe(true);
+				h.terminal.sendInput("\x1b");
+				expect(h.editor.isShowingAutocomplete()).toBe(false);
+				expect(h.editor.getText()).toBe("Inspect this #");
+				expect(shortcut).not.toHaveBeenCalled();
+				expect(h.spies.abort).not.toHaveBeenCalled();
+				h.terminal.sendInput("\x1b");
+				expect(shortcut).toHaveBeenCalledTimes(1);
+			} finally {
+				h.close();
+			}
+		});
+	}
+
+	for (const { interrupt, clear, data } of [
+		{ interrupt: "ctrl+x", clear: "ctrl+c", data: "\x18" },
+		{ interrupt: "ctrl+c", clear: "ctrl+x", data: "\x03" },
+	] as const) {
+		for (const compacting of [false, true]) {
+			const work = compacting ? "compaction" : "streaming";
+			test(`${interrupt} still interrupts ${work} with autocomplete open`, async () => {
+				const h = createHarness(interrupt, clear);
+				try {
+					h.session.isStreaming = true;
+					h.session.isCompacting = compacting;
+					h.editor.setAutocompleteProvider(
+						new PromptActionAutocompleteProvider([], process.cwd(), [
+							{ id: "test", label: "Test action", description: "Test", keywords: [], execute: () => {} },
+						]),
+					);
+					h.terminal.sendInput("Inspect this #");
+					for (let attempt = 0; attempt < 100 && !h.editor.isShowingAutocomplete(); attempt++) {
+						await Bun.sleep(10);
+					}
+					expect(h.editor.isShowingAutocomplete()).toBe(true);
+					h.terminal.sendInput(data);
+					expect(h.spies.abortCompaction).toHaveBeenCalledTimes(compacting ? 1 : 0);
+					expect(h.spies.abort).toHaveBeenCalledTimes(compacting ? 0 : 1);
+				} finally {
+					h.close();
+				}
+			});
+		}
+	}
+
+	for (const { prefix, undo } of [
+		{ prefix: "@", undo: undefined },
+		{ prefix: "#", undo: undefined },
+		{ prefix: "#", undo: "escape" },
+	] as const) {
+		for (const compacting of [false, true]) {
+			test(`${prefix} popup during ${compacting ? "compaction" : "streaming"}${undo ? " with Esc bound to undo" : ""}`, async () => {
+				const h = createHarness();
+				try {
+					if (undo) setKeybindings(KeybindingsManager.inMemory({ "tui.editor.undo": undo }));
+					h.session.isStreaming = true;
+					h.session.isCompacting = compacting;
+					h.editor.setAutocompleteProvider(
+						new PromptActionAutocompleteProvider([], process.cwd(), [
+							{ id: "test", label: "Test action", description: "Test", keywords: [], execute: () => {} },
+						]),
+					);
+					h.terminal.sendInput(`Inspect this ${prefix}`);
+					for (let attempt = 0; attempt < 100 && !h.editor.isShowingAutocomplete(); attempt++) {
+						await Bun.sleep(10);
+					}
+					expect(h.editor.isShowingAutocomplete()).toBe(true);
+					const draft = h.editor.getText();
+					h.terminal.sendInput("\x1b");
+					expect(h.editor.isShowingAutocomplete()).toBe(false);
+					expect(h.editor.getText()).toBe(draft);
+					expect(h.spies.abort).not.toHaveBeenCalled();
+					expect(h.spies.abortCompaction).not.toHaveBeenCalled();
+					h.terminal.sendInput("\x1b");
+					if (compacting) expect(h.spies.abortCompaction).toHaveBeenCalledTimes(1);
+					else expect(h.spies.abort).toHaveBeenCalledTimes(1);
+				} finally {
+					h.close();
+				}
+			});
+		}
+	}
+});
+
 describe("focused menus own interrupt before background work", () => {
 	for (const overlay of [false, true]) {
 		for (const state of maintenanceCases) {

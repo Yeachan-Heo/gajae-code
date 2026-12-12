@@ -12,7 +12,7 @@
  * snapshot plus bounded metadata reads for the rows it returns.
  */
 import { randomUUID } from "node:crypto";
-import type { SessionInfo } from "@agentclientprotocol/sdk";
+import type { SessionInfo } from "@agentclientprotocol/sdk/unstable";
 import { AcpSdkAdapterError } from "../../sdk/acp";
 import { resolveRecentSessionScopes } from "../../sdk/lifecycle/recent-sessions";
 import {

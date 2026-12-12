@@ -38,11 +38,14 @@ import {
 	captureExecutionApprovalPresentation,
 	captureExecutionApprovalTranscriptBoundary,
 	deepInterviewExecutionApprovalRecordPath,
+	nonCrystalExecutionApprovalRecordPath,
 	reconcileWorkflowSkillState,
 	recordDeepInterviewExecutionApproval,
+	recordNonCrystalExecutionApproval,
 	runNativeStateCommand,
 	type StateCommandResult,
 } from "../../src/gjc-runtime/state-runtime";
+
 import {
 	beginWorkflowTransactionJournal,
 	readWorkflowTransactionJournal,
@@ -220,6 +223,7 @@ async function recordExecutionApproval(
 	cwd: string,
 	questionId = "execution-approval",
 	approvalStage: "deep-interview" | "ralplan" = "deep-interview",
+	lineage: "ordinary" | "crystal" = "crystal",
 ): Promise<void> {
 	const existingRecord = await readJson(deepInterviewExecutionApprovalRecordPath(cwd, TEST_SESSION_ID));
 	if (typeof existingRecord?.transcript_path === "string" && questionId === "execution-approval") return;
@@ -275,7 +279,9 @@ async function recordExecutionApproval(
 		}
 	}
 	const transcript = await Bun.file(transcriptPath).text();
-	await recordDeepInterviewExecutionApproval({
+	const recordApproval =
+		lineage === "ordinary" ? recordNonCrystalExecutionApproval : recordDeepInterviewExecutionApproval;
+	await recordApproval({
 		cwd,
 		sessionId: TEST_SESSION_ID,
 		questionId,
@@ -3091,6 +3097,355 @@ describe("gjc state handoff", () => {
 			);
 			expect(result.status).toBe(0);
 			expect((await readJson(modeStatePath(cwd, TEST_SESSION_ID, "deep-interview")))?.active).toBe(false);
+		});
+	});
+
+	it("preserves Crystal lineage through forward handoff DI->RP", async () => {
+		await withTempCwd(async cwd => {
+			const diPath = modeStatePath(cwd, TEST_SESSION_ID, "deep-interview");
+			const rpPath = modeStatePath(cwd, TEST_SESSION_ID, "ralplan");
+			await writePublishedReadyCrystal(cwd);
+			await recordExecutionApproval(cwd);
+			await runNativeDeepInterviewCommand(["approve-execution", "--json"], cwd);
+
+			// DI -> RP forward handoff preserves DI lineage on RP
+			const rpHandoff = await runNativeStateCommand(
+				["handoff", "--mode", "deep-interview", "--to", "ralplan", "--json"],
+				cwd,
+			);
+			expect(rpHandoff.status, rpHandoff.stderr).toBe(0);
+
+			// Verify that DI lineage is preserved on RP
+			const diAfterRp = (await readJson(diPath))!;
+			expect(diAfterRp.handoff_from).toBeUndefined();
+			expect(diAfterRp.upstream_handoff_at).toBeUndefined();
+
+			const rpAfterHandoff = (await readJson(rpPath))!;
+			expect(rpAfterHandoff.handoff_from).toBe("deep-interview");
+			expect(rpAfterHandoff.upstream_handoff_at).toBeUndefined();
+		});
+	});
+
+	it("clears lineage on backward handoff UG->RP to allow re-entry", async () => {
+		await withTempCwd(async cwd => {
+			const ugPath = modeStatePath(cwd, TEST_SESSION_ID, "ultragoal");
+			const rpPath = modeStatePath(cwd, TEST_SESSION_ID, "ralplan");
+
+			// Initialize UG with handoff_from (as if it came from RP)
+			const diUgHandoffAt = "2026-01-01T12:00:00.000Z";
+			await writeJson(ugPath, {
+				skill: "ultragoal",
+				version: WORKFLOW_STATE_VERSION,
+				active: true,
+				current_phase: "executing",
+				handoff_from: "ralplan",
+				handoff_at: diUgHandoffAt,
+			});
+
+			// Initialize RP to be ready for return handoff
+			await writeJson(rpPath, {
+				skill: "ralplan",
+				version: WORKFLOW_STATE_VERSION,
+				active: true,
+				current_phase: "planning",
+			});
+
+			// UG -> RP backward handoff
+			const rpReturn = await runNativeStateCommand(
+				["handoff", "--mode", "ultragoal", "--to", "ralplan", "--json"],
+				cwd,
+			);
+			expect(rpReturn.status, rpReturn.stderr).toBe(0);
+
+			// UG should clear its reverse edge on backward handoff
+			const ugAfterReturn = (await readJson(ugPath))!;
+			expect(ugAfterReturn.active).toBe(false);
+			expect(ugAfterReturn.handoff_to).toBe("ralplan");
+			expect(ugAfterReturn.handoff_from).toBeUndefined();
+			expect(ugAfterReturn.upstream_handoff_at).toBeUndefined();
+
+			// RP comes back active with UG lineage
+			const rpAfterReturn = (await readJson(rpPath))!;
+			expect(rpAfterReturn.active).toBe(true);
+			expect(rpAfterReturn.handoff_from).toBe("ultragoal");
+		});
+	});
+});
+
+// Regression tests for issue #8330: lineage cleanup on handoff retry
+// These tests verify that the normalization function clears stale reverse edges
+// to prevent cycle detection errors during same-run re-entry scenarios.
+describe("gjc state handoff regression: lineage cleanup (#8330)", () => {
+	it("clears stale reverse edge during backward handoff (UG->RP)", async () => {
+		await withTempCwd(async cwd => {
+			const sessionId = TEST_SESSION_ID;
+			const ugPath = modeStatePath(cwd, sessionId, "ultragoal");
+			const rpPath = modeStatePath(cwd, sessionId, "ralplan");
+
+			// Simulate base-version handoff: UG->RP without cleanup
+			const ugHandoffAt = "2024-01-01T00:00:00Z";
+
+			// UG must be active to perform handoff
+			await writeJson(ugPath, {
+				skill: "ultragoal",
+				version: WORKFLOW_STATE_VERSION,
+				active: true,
+				current_phase: "executing",
+				handoff_from: "ralplan", // stale reverse edge from base version
+				upstream_handoff_at: ugHandoffAt, // stale reverse edge from base version
+				handoff_at: ugHandoffAt,
+			});
+
+			await writeJson(rpPath, {
+				skill: "ralplan",
+				version: WORKFLOW_STATE_VERSION,
+				active: true,
+				current_phase: "planning",
+			});
+
+			// Perform UG->RP handoff (should apply cleanup and clear stale edges)
+			const ugRetry = await runNativeStateCommand(
+				["handoff", "--mode", "ultragoal", "--to", "ralplan", "--json"],
+				cwd,
+			);
+			expect(ugRetry.status, ugRetry.stderr).toBe(0);
+
+			// UG should have stale edges cleared
+			const ugAfterRetry = (await readJson(ugPath))!;
+			expect(ugAfterRetry.handoff_from).toBeUndefined();
+			expect(ugAfterRetry.upstream_handoff_at).toBeUndefined();
+		});
+	});
+
+	it("persists reverse-edge cleanup on exact retry of a completed UG->RP handoff", async () => {
+		await withTempCwd(async cwd => {
+			const sessionId = TEST_SESSION_ID;
+			const ugPath = modeStatePath(cwd, sessionId, "ultragoal");
+			const rpPath = modeStatePath(cwd, sessionId, "ralplan");
+			const args = ["handoff", "--mode", "ultragoal", "--to", "ralplan", "--json"];
+			await writeJson(ugPath, {
+				skill: "ultragoal",
+				version: WORKFLOW_STATE_VERSION,
+				active: true,
+				current_phase: "executing",
+			});
+
+			await writeJson(rpPath, {
+				skill: "ralplan",
+				version: WORKFLOW_STATE_VERSION,
+				active: true,
+				current_phase: "planning",
+			});
+
+			const completed = await runNativeStateCommand(args, cwd);
+			expect(completed.status, completed.stderr).toBe(0);
+			const caller = (await readJson(ugPath))!;
+			const callee = await readJson(rpPath);
+			expect(caller.active).toBe(false);
+			expect(caller.handoff_to).toBe("ralplan");
+
+			// Restore only the old reverse edge, retaining the real transition receipt and journal.
+			await writeJson(
+				ugPath,
+				stampWorkflowEnvelopeChecksum(
+					{ ...caller, handoff_from: "ralplan", upstream_handoff_at: "2024-01-01T00:00:00Z" },
+					ugPath,
+				),
+			);
+			const ugRetry = await runNativeStateCommand(args, cwd);
+			expect(ugRetry.status, ugRetry.stderr).toBe(0);
+
+			const ugAfterRetry = (await readJson(ugPath))!;
+			expect(ugAfterRetry.active).toBe(false);
+			expect(ugAfterRetry.current_phase).toBe("handoff");
+			expect(ugAfterRetry.handoff_to).toBe("ralplan");
+			expect(ugAfterRetry.handoff_at).toBe(caller.handoff_at);
+			expect(ugAfterRetry.handoff_from).toBeUndefined();
+			expect(ugAfterRetry.upstream_handoff_at).toBeUndefined();
+			expect(await readJson(rpPath)).toEqual(callee);
+
+			const auditCount = async () => {
+				const entries = Bun.JSONL.parse(await Bun.file(auditPath(cwd, sessionId)).text()) as { paths?: string[] }[];
+				return entries.filter(entry => entry.paths?.includes(ugPath)).length;
+			};
+			const countAfterCleanup = await auditCount();
+			expect(countAfterCleanup).toBeGreaterThan(0);
+			const repeated = await runNativeStateCommand(args, cwd);
+			expect(repeated.status, repeated.stderr).toBe(0);
+			expect((await readJson(ugPath))!.state_revision).toBe(ugAfterRetry.state_revision);
+			expect(await auditCount()).toBe(countAfterCleanup);
+		});
+	});
+
+	async function prepareReturnedPlan(cwd: string, autoHandoff: "ultragoal" | "off" = "ultragoal") {
+		const sessionId = TEST_SESSION_ID;
+		const rpPath = modeStatePath(cwd, sessionId, "ralplan");
+		const ugPath = modeStatePath(cwd, sessionId, "ultragoal");
+		await writeJson(ugPath, {
+			skill: "ultragoal",
+			version: WORKFLOW_STATE_VERSION,
+			active: true,
+			current_phase: "executing",
+		});
+		const returned = await runNativeStateCommand(["handoff", "--mode", "ultragoal", "--to", "ralplan"], cwd);
+		expect(returned.status, returned.stderr).toBe(0);
+		const returnAt = (await readJson(rpPath))!.handoff_at as string;
+		await Bun.write(path.join(cwd, ".gjc", "config.yml"), `gjc:\n  ralplan:\n    autoHandoff: ${autoHandoff}\n`);
+		const seed = await runNativeRalplanCommand(["--json", "revise the returned plan"], cwd);
+		expect(seed.status, seed.stderr).toBe(0);
+		const runId = parseRequiredJson(seed.stdout, "ralplan seed stdout").run_id as string;
+		const artifact = path.join(cwd, "final.md");
+		await Bun.write(artifact, "# Revised final plan\n");
+		const final = await runNativeRalplanCommand(
+			["--write", "--stage", "final", "--stage_n", "1", "--artifact", artifact, "--run-id", runId, "--json"],
+			cwd,
+		);
+		expect(final.status, final.stderr).toBe(0);
+		return { sessionId, rpPath, ugPath, returnAt };
+	}
+
+	it("recovers ordinary-approved RP->UG after caller persistence only for the exact approved pair", async () => {
+		await withTempCwd(async cwd => {
+			const { sessionId, rpPath, ugPath, returnAt } = await prepareReturnedPlan(cwd, "off");
+			const args = ["handoff", "--mode", "ralplan", "--to", "ultragoal", "--json"];
+			await recordExecutionApproval(cwd, "approve-revision", "ralplan", "ordinary");
+			expect((await runNativeStateCommand(args, cwd)).status).toBe(2);
+			const approved = await runNativeStateCommand(["approve-execution", "--mode", "ralplan", "--json"], cwd);
+			expect(approved.status, approved.stderr).toBe(0);
+			const handoffAt = new Date(Date.parse(returnAt) + 1000).toISOString();
+			const mutationId = `ralplan:handoff:ultragoal:${handoffAt}`;
+			const priorFailpoint = process.env.GJC_STATE_HANDOFF_FAIL_AFTER_CALLER;
+			const originalToISOString = Date.prototype.toISOString;
+			Date.prototype.toISOString = () => handoffAt;
+			process.env.GJC_STATE_HANDOFF_FAIL_AFTER_CALLER = mutationId;
+			try {
+				const interrupted = await runNativeStateCommand(args, cwd);
+				expect(interrupted.status, interrupted.stderr).toBe(1);
+				expect(interrupted.stderr).toContain("injected handoff failure after caller write");
+			} finally {
+				Date.prototype.toISOString = originalToISOString;
+				restoreEnvironmentValue("GJC_STATE_HANDOFF_FAIL_AFTER_CALLER", priorFailpoint);
+			}
+			const caller = (await readJson(rpPath))!;
+			const callee = (await readJson(ugPath))!;
+			expect(caller).toMatchObject({ active: false, handoff_to: "ultragoal", handoff_at: handoffAt });
+			expect(caller.handoff_from).toBeUndefined();
+			const receipt = { ...(callee.receipt as Record<string, unknown>), mutation_id: "unrelated" };
+			await writeJson(ugPath, stampWorkflowEnvelopeChecksum({ ...callee, receipt }, ugPath));
+			const rejected = await runNativeStateCommand(args, cwd);
+			expect(rejected.status).toBe(2);
+			expect(rejected.stderr).toContain("cannot authenticate the persisted callee receipt");
+			await writeJson(ugPath, callee);
+			const approvalPath = nonCrystalExecutionApprovalRecordPath(cwd, sessionId, "ralplan");
+			await fs.rename(approvalPath, `${approvalPath}.saved`);
+			expect((await runNativeStateCommand(args, cwd)).status).toBe(2);
+			await fs.rename(`${approvalPath}.saved`, approvalPath);
+			expect(await readWorkflowTransactionJournal(cwd, sessionId, mutationId)).toMatchObject({
+				status: "pending",
+				steps: ["callee-mode-state", "caller-mode-state"],
+			});
+			const retry = await runNativeStateCommand(args, cwd);
+			expect(retry.status, retry.stderr).toBe(0);
+			expect(await readJson(rpPath)).toEqual(caller);
+			expect(await readJson(ugPath)).toEqual(callee);
+			const active = await readJson(activeSnapshotPath(cwd, sessionId));
+			const skills = active?.active_skills as Array<Record<string, unknown>>;
+			expect(skills.find(entry => entry.skill === "ultragoal")?.active).toBe(true);
+			expect(skills.find(entry => entry.skill === "ralplan")?.active).toBe(false);
+			expect(await readWorkflowTransactionJournal(cwd, sessionId, mutationId)).toBeUndefined();
+		});
+	});
+
+	it("hands off an amended plan without replaying a completed UG->RP return with a stale reverse edge", async () => {
+		await withTempCwd(async cwd => {
+			const { rpPath, ugPath, returnAt } = await prepareReturnedPlan(cwd);
+			const returned = (await readJson(ugPath))!;
+			const historical = {
+				...returned,
+				handoff_from: "ralplan",
+				upstream_handoff_at: new Date(Date.parse(returnAt) - 1000).toISOString(),
+			};
+			const args = ["handoff", "--mode", "ralplan", "--to", "ultragoal", "--json"];
+			const receipt = { ...(returned.receipt as Record<string, unknown>), mutation_id: "unrelated" };
+			await writeJson(ugPath, stampWorkflowEnvelopeChecksum({ ...historical, receipt }, ugPath));
+			const rejected = await runNativeStateCommand(args, cwd);
+			expect(rejected.status, rejected.stderr).toBe(2);
+			expect(rejected.stderr).toContain("cannot authenticate Ultragoal return lineage");
+			expect(await readJson(rpPath)).toMatchObject({
+				active: true,
+				handoff_from: "ultragoal",
+				handoff_at: returnAt,
+			});
+
+			await writeJson(ugPath, stampWorkflowEnvelopeChecksum(historical, ugPath));
+			const forward = await runNativeStateCommand(args, cwd);
+			expect(forward.status, forward.stderr).toBe(0);
+			const plan = (await readJson(rpPath))!;
+			expect(plan).toMatchObject({ active: false, handoff_to: "ultragoal" });
+			expect(plan.handoff_from).toBeUndefined();
+			expect(await readJson(ugPath)).toMatchObject({
+				active: true,
+				handoff_from: "ralplan",
+				handoff_at: plan.handoff_at,
+			});
+		});
+	});
+
+	it("recovers RP->UG after the callee write with a distinct UG->RP return timestamp", async () => {
+		await withTempCwd(async cwd => {
+			const { sessionId, rpPath, ugPath, returnAt } = await prepareReturnedPlan(cwd);
+
+			const args = ["handoff", "--mode", "ralplan", "--to", "ultragoal", "--json"];
+			const handoffAt = new Date(Date.parse(returnAt) + 1000).toISOString();
+			const mutationId = `ralplan:handoff:ultragoal:${handoffAt}`;
+			const priorFailpoint = process.env.GJC_STATE_HANDOFF_FAIL_AFTER_CALLEE;
+			const originalToISOString = Date.prototype.toISOString;
+			Date.prototype.toISOString = () => handoffAt;
+			process.env.GJC_STATE_HANDOFF_FAIL_AFTER_CALLEE = mutationId;
+			try {
+				const interrupted = await runNativeStateCommand(args, cwd);
+				expect(interrupted.status, interrupted.stderr).toBe(1);
+				expect(interrupted.stderr).toContain("injected handoff failure after callee write");
+			} finally {
+				Date.prototype.toISOString = originalToISOString;
+				restoreEnvironmentValue("GJC_STATE_HANDOFF_FAIL_AFTER_CALLEE", priorFailpoint);
+			}
+			const caller = (await readJson(rpPath))!;
+			const callee = (await readJson(ugPath))!;
+			expect(caller).toMatchObject({ active: true, handoff_from: "ultragoal", handoff_at: returnAt });
+			expect(callee).toMatchObject({ active: true, handoff_from: "ralplan", handoff_at: handoffAt });
+			expect(await readWorkflowTransactionJournal(cwd, sessionId, mutationId)).toMatchObject({
+				status: "pending",
+				steps: ["callee-mode-state"],
+			});
+
+			// A pending journal alone must not authenticate an unrelated callee receipt.
+			const receipt = { ...(callee.receipt as Record<string, unknown>), mutation_id: "unrelated" };
+			await writeJson(ugPath, stampWorkflowEnvelopeChecksum({ ...callee, receipt }, ugPath));
+			const rejected = await runNativeStateCommand(args, cwd);
+			expect(rejected.status, rejected.stderr).toBe(2);
+			expect(rejected.stderr).toContain("journal/callee receipt identity mismatch");
+			expect(await readJson(rpPath)).toEqual(caller);
+			await writeJson(ugPath, callee);
+
+			const retry = await runNativeStateCommand(args, cwd);
+			expect(retry.status, retry.stderr).toBe(0);
+			const recovered = (await readJson(rpPath))!;
+			expect(recovered).toMatchObject({
+				active: false,
+				current_phase: "handoff",
+				handoff_to: "ultragoal",
+				handoff_at: handoffAt,
+				receipt: { mutation_id: mutationId },
+			});
+			expect(recovered.handoff_from).toBeUndefined();
+			expect(recovered.upstream_handoff_at).toBeUndefined();
+			expect(await readJson(ugPath)).toEqual(callee);
+			const active = await readJson(activeSnapshotPath(cwd, sessionId));
+			const skills = active?.active_skills as Array<Record<string, unknown>>;
+			expect(skills.find(entry => entry.skill === "ultragoal")?.active).toBe(true);
+			expect(skills.find(entry => entry.skill === "ralplan")?.active).toBe(false);
+			expect(await readWorkflowTransactionJournal(cwd, sessionId, mutationId)).toBeUndefined();
 		});
 	});
 });

@@ -633,7 +633,7 @@ export class InputController {
 			// focused UI before touching BTW, maintenance, retries or workflow state.
 			// Clear (Ctrl+C by default) remains a global abort, even if the same
 			// key is also configured as interrupt.
-			if (isInterruptKey && !isClearKey && focusedUiOwnsInterrupt(this.ctx)) {
+			if (isInterruptKey && !isClearKey && focusedUiOwnsInterrupt(this.ctx, data)) {
 				this.#resetEscapeGestures();
 				return undefined;
 			}
@@ -731,25 +731,6 @@ export class InputController {
 
 	setupKeyHandlers(): void {
 		this.ctx.editor.setActionKeys("app.interrupt", this.ctx.keybindings.getKeys("app.interrupt"));
-		this.ctx.editor.shouldBypassAutocompleteOnEscape = () => {
-			const bypassAutocomplete = Boolean(
-				this.ctx.loadingAnimation ||
-					this.ctx.hasActiveBtw() ||
-					(this.#isSteerConsumePending() && this.ctx.session.hasQueuedSteering) ||
-					this.ctx.session.isStreaming ||
-					this.ctx.session.isCompacting ||
-					this.ctx.session.isGeneratingHandoff ||
-					this.ctx.session.isRetrying ||
-					this.ctx.session.isBashRunning ||
-					this.ctx.session.isEvalRunning ||
-					this.ctx.autoCompactionLoader ||
-					this.ctx.retryLoader ||
-					this.ctx.autoCompactionEscapeHandler ||
-					this.ctx.retryEscapeHandler,
-			);
-			if (!bypassAutocomplete) this.#resetEscapeGestures();
-			return bypassAutocomplete;
-		};
 		this.#installGlobalInterruptListener();
 		this.#installOAuthCopyListener();
 
