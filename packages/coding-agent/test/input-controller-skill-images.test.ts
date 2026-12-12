@@ -19,6 +19,7 @@ import type { Skill } from "@gajae-code/coding-agent/extensibility/skills";
 import { CustomEditor } from "@gajae-code/coding-agent/modes/components/custom-editor";
 import { InputController } from "@gajae-code/coding-agent/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/types";
+import { UiHelpers } from "@gajae-code/coding-agent/modes/utils/ui-helpers";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager, SessionNearLimitAppendError } from "@gajae-code/coding-agent/session/session-manager";
@@ -196,6 +197,89 @@ describe("InputController skill command images", () => {
 		expect(customMessages).toHaveLength(1);
 		expect(imageBlocks(customMessages[0]?.content)).toEqual([IMAGE]);
 		expect(ctx.pendingImages).toEqual([]);
+	});
+
+	for (const draft of ["compare [image 1] and [image 2]", "[image 1] [image 2]"]) {
+		it(`keeps a compaction-refused Enter draft and its history: ${draft}`, async () => {
+			const images = [IMAGE, OTHER_IMAGE];
+			const stub = createContext({ skillCommands, pendingImages: images, realEditor: true, compacting: true });
+			const controller = new InputController(stub.ctx);
+			controller.setupEditorSubmitHandler();
+			const submit = stub.editor.onSubmit;
+			if (!submit) throw new Error("expected an installed editor submit handler");
+			let pendingSubmit: Promise<void> | undefined;
+			stub.editor.onSubmit = text => {
+				pendingSubmit = submit(text);
+				return pendingSubmit;
+			};
+			stub.ctx.editor.setText(draft);
+			stub.ctx.editor.handleInput("\r");
+			expect(pendingSubmit).toBeDefined();
+			await pendingSubmit;
+			expect(stub.ctx.editor.getText()).toBe(draft);
+			expect(stub.ctx.pendingImages).toBe(images);
+			expect(stub.ctx.queueCompactionMessage).not.toHaveBeenCalled();
+			expect(stub.prompts).toHaveLength(0);
+			expect(stub.ctx.showStatus).toHaveBeenCalledWith(
+				"Compaction in progress. Images cannot be queued yet; draft kept. Send it again after compaction.",
+			);
+			// Up-arrow must recover the rejected prompt, not just retain it on screen.
+			stub.ctx.editor.setText("");
+			stub.ctx.editor.handleInput("\x1b[A");
+			expect(stub.ctx.editor.getText()).toBe(draft);
+			Object.assign(stub.ctx.session, { isCompacting: false, isStreaming: true });
+			stub.ctx.editor.handleInput("\r");
+			await pendingSubmit;
+			expect(stub.prompts).toEqual([{ text: draft, options: expect.objectContaining({ images }) }]);
+			expect(stub.ctx.pendingImages).toEqual([]);
+			expect(stub.ctx.showError).not.toHaveBeenCalled();
+		});
+	}
+
+	it("restores the original compaction-refused draft after an input extension and attachment cleanup", async () => {
+		const draft = "inspect [image 1]";
+		const images = [IMAGE];
+		const extensionRunner = {
+			hasHandlers: (event: string) => event === "input",
+			emitInput: vi.fn(async () => {
+				// Enter's empty-editor cleanup can settle while the extension is running.
+				stub.ctx.pendingImages = [];
+				return { text: `${draft} rewritten`, images: [OTHER_IMAGE] };
+			}),
+		};
+		const stub = createContext({
+			skillCommands,
+			pendingImages: images,
+			realEditor: true,
+			compacting: true,
+			extensionRunner,
+		});
+		const controller = new InputController(stub.ctx);
+		controller.setupEditorSubmitHandler();
+		await stub.editor.onSubmit?.(draft);
+		expect(stub.ctx.editor.getText()).toBe(draft);
+		expect(stub.ctx.pendingImages).toBe(images);
+		stub.ctx.editor.setText("");
+		stub.ctx.editor.handleInput("\x1b[A");
+		expect(stub.ctx.editor.getText()).toBe(draft);
+		expect(stub.prompts).toHaveLength(0);
+		expect(stub.ctx.queueCompactionMessage).not.toHaveBeenCalled();
+	});
+
+	it("queues text-only Enter during compaction and records Up-arrow history", async () => {
+		const stub = createContext({ skillCommands, pendingImages: [], realEditor: true, compacting: true });
+		const helpers = new UiHelpers(stub.ctx);
+		stub.ctx.queueCompactionMessage = (text, mode, options) => helpers.queueCompactionMessage(text, mode, options);
+		const controller = new InputController(stub.ctx);
+		controller.setupEditorSubmitHandler();
+		await stub.editor.onSubmit?.("text while compacting");
+		expect(stub.ctx.compactionQueuedMessages).toEqual([
+			{ text: "text while compacting", mode: "steer", steerQueuePolicy: "sequential" },
+		]);
+		expect(stub.ctx.editor.getText()).toBe("");
+		stub.ctx.editor.handleInput("\x1b[A");
+		expect(stub.ctx.editor.getText()).toBe("text while compacting");
+		expect(stub.ctx.showStatus).toHaveBeenCalledWith("Queued message for after compaction");
 	});
 
 	it("sends only the images the skill args reference", async () => {

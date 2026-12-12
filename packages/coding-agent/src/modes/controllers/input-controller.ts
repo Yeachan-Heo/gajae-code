@@ -1343,7 +1343,13 @@ export class InputController {
 		if (this.ctx.session.isCompacting) {
 			invalidateSessionTitleGeneration(this.ctx.sessionManager);
 			if ((inputImages?.length ?? 0) > 0) {
-				this.ctx.showStatus("Compaction in progress. Retry after it completes to send images.");
+				// Enter already emptied the editor. The compaction queue cannot carry images,
+				// so return the original draft, not an extension rewrite that would run twice.
+				this.#handBackDraft(draftText, pendingImages, composer);
+				if (this.#canModifyComposer(composer)) this.ctx.editor.addToHistory(draftText);
+				this.ctx.showStatus(
+					"Compaction in progress. Images cannot be queued yet; draft kept. Send it again after compaction.",
+				);
 				return;
 			}
 			this.ctx.queueCompactionMessage(text, "steer", composer);
