@@ -203,7 +203,14 @@ export function captureManagedFileNoFollowLimit(
 		}
 		const after = identity(fs.fstatSync(fd, { bigint: true }));
 		const prior = identity(before);
-		const named = sameIdentity(prior, after) ? fs.lstatSync(pathname, { bigint: true }) : undefined;
+		// A rename after fstat is a changed capture, not a missing initial open.
+		// Receipt reconciliation needs the descriptor evidence even when ctime did not advance.
+		let named: fs.BigIntStats | undefined;
+		if (sameIdentity(prior, after)) {
+			named = onChanged
+				? fs.lstatSync(pathname, { bigint: true, throwIfNoEntry: false })
+				: fs.lstatSync(pathname, { bigint: true });
+		}
 		const changed = !named?.isFile() || named.isSymbolicLink() || !sameIdentity(prior, identity(named));
 		if (changed && !onChanged) throw new Error("source_changed");
 		snapshot = { bytes, identity: identity(before, createHash("sha256").update(bytes).digest("hex")) };
