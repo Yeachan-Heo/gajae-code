@@ -355,6 +355,8 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"internal side-chat snapshot lifetime cleanup, not a user-facing SDK control seam",
 	"agent_session:observeMainProviderStream":
 		"internal main provider dispatch observation hook, not a user-facing SDK control seam",
+	"agent_session:resolveRequestOAuthCredential":
+		"internal OAuth dispatch provenance capture, not a user-facing SDK control seam",
 	"agent_session:recordBashResult": "internal accessor/plumbing, not a user-facing control seam",
 	"agent_session:executePython": "internal accessor/plumbing, not a user-facing control seam",
 	"agent_session:assertEvalExecutionAllowed": "internal accessor/plumbing, not a user-facing control seam",

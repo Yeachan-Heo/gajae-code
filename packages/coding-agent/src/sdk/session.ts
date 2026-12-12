@@ -5797,7 +5797,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 								provider,
 								error: error instanceof Error ? error.message : String(error),
 							});
-							const replacement = await resolveAgentApiKey(provider, streamOptions?.signal);
+							const resolveReplacement = () => resolveAgentApiKey(provider, streamOptions?.signal);
+							const replacement = session
+								? await session.resolveRequestOAuthCredential(provider, resolveReplacement)
+								: await resolveReplacement();
 							if (
 								!isStableSessionApiKeyCredentialType(
 									streamOptions?.authCredentialType,

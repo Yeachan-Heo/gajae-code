@@ -1122,6 +1122,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		credential: OAuthCredential,
 		signal?: AbortSignal,
 		expectedRevision?: number,
+		rejectedAccessToken?: string,
 	): Promise<OAuthCredentials> {
 		const toOAuthCredentials = (current: OAuthCredential): OAuthCredentials => ({
 			access: current.access,
@@ -1144,7 +1145,12 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		}
 
 		try {
-			await this.#client.refreshCredential(credentialId, signal, expectedRevision ?? observed?.revision);
+			await this.#client.refreshCredential(
+				credentialId,
+				signal,
+				expectedRevision ?? observed?.revision,
+				rejectedAccessToken,
+			);
 		} catch (error) {
 			if (isErrorStatus(error, 404) && !this.#streamingActive) {
 				await this.refreshSnapshot().catch(refreshError => {

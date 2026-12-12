@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -323,6 +324,55 @@ describe("RemoteAuthCredentialStore SSE integration", () => {
 			access: "access-broker-rotated",
 			refresh: "refresh-broker-rotated",
 		});
+	});
+
+	test("does not replay a rejected-token refresh after an interrupted broker restarts", async () => {
+		const row = store!.listAuthCredentials("anthropic")[0]!;
+		store!.updateAuthCredential(row.id, mintOAuthCredential("a", Date.now() + 3_600_000));
+		await storage!.reload();
+		const connect = async () => {
+			remote = new RemoteAuthCredentialStore({
+				client: new AuthBrokerClient({ url: handle!.url, token }),
+				streamSnapshots: false,
+				presentationPath: path.join(tempDir, "presentations.json"),
+			});
+			await remote.refreshSnapshot();
+			const local = new AuthStorage(remote);
+			local.setUsageProbeMode("cache-only");
+			await local.reload();
+			return local;
+		};
+		let local = await connect();
+		const refresh = vi.spyOn(oauthUtils, "refreshOAuthToken").mockResolvedValue({
+			access: "rotated-access",
+			refresh: "rotated-refresh",
+			expires: Date.now() + 3_600_000,
+		});
+		const complete = vi.spyOn(store!, "completeOAuthRefreshLease").mockImplementation(() => {
+			throw new Error("broker interrupted before commit");
+		});
+		const release = vi.spyOn(store!, "releaseOAuthRefreshLease").mockImplementation(() => {});
+		expect(await local.refreshRejectedOAuthCredential("anthropic", "access-a")).toBe(false);
+		expect(refresh).toHaveBeenCalledTimes(1);
+		complete.mockRestore();
+		release.mockRestore();
+		local.close();
+		await handle!.close();
+		storage!.close();
+		store!.close();
+		const db = new Database(path.join(tempDir, "agent.db"));
+		db.run("UPDATE oauth_refresh_leases SET expires_at = 0");
+		db.close();
+		store = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
+		storage = new AuthStorage(store);
+		await storage.reload();
+		handle = startAuthBroker({ storage, bind: "127.0.0.1:0", bearerTokens: [token], disableRefresher: true });
+		local = await connect();
+		expect(await local.refreshRejectedOAuthCredential("anthropic", "access-a")).toBe(false);
+		expect(refresh).toHaveBeenCalledTimes(1);
+		await expect(storage.forceRefreshCredentialById(row.id)).rejects.toThrow("indeterminate");
+		expect(refresh).toHaveBeenCalledTimes(1);
+		local.close();
 	});
 
 	test("adopts a fresh peer rotation already present in the broker snapshot", async () => {

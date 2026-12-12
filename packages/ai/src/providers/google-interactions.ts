@@ -18,6 +18,7 @@ import type {
 } from "../types";
 import { normalizeSystemPrompts, sanitizeJsonStrings } from "../utils";
 import { AssistantMessageEventStream } from "../utils/event-stream";
+import { transportFailureFacts } from "../utils/fallback-transport";
 import { captureUnicodeEscapeEvidence, parseStreamingJson } from "../utils/json-parse";
 import { getRetryAfterMsFromHeaders, getShouldRetryFromHeaders } from "../utils/retry-after";
 import { toolWireSchema } from "../utils/schema";
@@ -124,6 +125,7 @@ export const streamGoogleInteractions: StreamFunction<"google-interactions"> = (
 			stopReason: "stop",
 			timestamp: Date.now(),
 		};
+		let authCredentialDisplaced = false;
 
 		try {
 			signal.throwIfAborted();
@@ -132,6 +134,7 @@ export const streamGoogleInteractions: StreamFunction<"google-interactions"> = (
 			for (const [name, value] of Object.entries(model.headers ?? {})) headers.set(name, value);
 			for (const [name, value] of Object.entries(options?.headers ?? {})) headers.set(name, value);
 			if (!headers.get("authorization")) throw new Error(`No credentials for provider: ${model.provider}`);
+			authCredentialDisplaced = headers.get("authorization") !== `Bearer ${options?.apiKey}`;
 			const url = `${model.baseUrl.replace(/\/+$/u, "")}/interactions:createPerUserQuota`;
 			let payload: unknown = buildRequest(model, context, options);
 			const nextPayload = await options?.onPayload?.(payload, model, options.attemptScope, signal);
@@ -206,6 +209,13 @@ export const streamGoogleInteractions: StreamFunction<"google-interactions"> = (
 		} catch (error) {
 			output.stopReason = signal.aborted ? "aborted" : "error";
 			output.errorMessage = error instanceof Error ? error.message : String(error);
+			if (error instanceof GoogleInteractionsResponseError) {
+				output.errorStatus = error.status;
+				output.transportFailure = transportFailureFacts(error);
+				if (authCredentialDisplaced && output.transportFailure) {
+					output.transportFailure.authCredentialDisplaced = true;
+				}
+			}
 			eventStream.push({ type: "error", reason: output.stopReason, error: output });
 			eventStream.end();
 		}

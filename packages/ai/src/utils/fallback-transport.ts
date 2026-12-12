@@ -73,6 +73,8 @@ export interface TransportFailureFacts {
 	openaiErrorCode?: string;
 	/** Provider-authoritative model rejection that is specific to the active credential. */
 	credentialModelUnavailable?: true;
+	/** The resolved API key was replaced by caller-owned Authorization at dispatch. */
+	authCredentialDisplaced?: true;
 	headers?: Record<string, string>;
 	/** Safe request-size observation for retry amplification policy. Never contains body content. */
 	requestBytes?: number;
@@ -296,6 +298,7 @@ export function transportFailureFacts(
 		anthropicErrorType,
 		openaiErrorCode,
 		...(credentialModelUnavailable ? { credentialModelUnavailable: true as const } : {}),
+		...(propertyOf(value, "authCredentialDisplaced") === true ? { authCredentialDisplaced: true as const } : {}),
 		headers,
 		...(requestBytes === undefined ? {} : { requestBytes }),
 		...(firstEventElapsedMs === undefined ? {} : { firstEventElapsedMs }),
@@ -435,7 +438,11 @@ export function classifyFallbackTrigger(
 							: "other";
 	const trigger: FallbackTrigger = { class: triggerClass };
 	if (retryAfterMs !== undefined) trigger.retryAfterMs = retryAfterMs;
-	if (triggerClass === "auth") trigger.authDisposition = resolveAuthDisposition(codes, facts.status);
+	if (triggerClass === "auth") {
+		trigger.authDisposition = facts.authCredentialDisplaced
+			? "forbidden"
+			: resolveAuthDisposition(codes, facts.status);
+	}
 	if (triggerClass === "rate_limit" && codes.some(isConcurrencyLimitCode)) trigger.concurrencyLimited = true;
 	return trigger;
 }
@@ -449,4 +456,26 @@ export function classifyFallbackTrigger(
 export function isForbiddenAuthFailure(errorOrFacts: TransportFailureFacts | FallbackTriggerInput | unknown): boolean {
 	const trigger = classifyFallbackTrigger(errorOrFacts);
 	return trigger.class === "auth" && trigger.authDisposition === "forbidden";
+}
+
+/**
+ * True when the provider rejected the bearer token itself: a typed
+ * `token_expired` / `invalid_token` code, or an HTTP 401 whose codes name a
+ * credential fault rather than `forbidden`. For an OAuth credential this means
+ * the access token is dead even if its recorded expiry is still in the future
+ * (providers can revoke or shorten access tokens server-side), so the caller
+ * should refresh it instead of resending it until local expiry.
+ */
+export function isRejectedAccessTokenFailure(
+	errorOrFacts: TransportFailureFacts | FallbackTriggerInput | unknown,
+): boolean {
+	const facts = transportFailureFacts(errorOrFacts);
+	if (!facts) return false;
+	const trigger = classifyFallbackTrigger(facts);
+	if (trigger.class !== "auth" || trigger.authDisposition !== "credential") return false;
+	if (facts.status === 401) return true;
+	return [facts.openaiErrorCode, facts.anthropicErrorType, facts.providerCode].some(code => {
+		const normalized = code?.toLowerCase();
+		return normalized === "token_expired" || normalized === "invalid_token";
+	});
 }

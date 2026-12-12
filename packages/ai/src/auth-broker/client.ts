@@ -287,8 +287,12 @@ export class AuthBrokerClient {
 		id: number,
 		signal?: AbortSignal,
 		expectedRevision?: number,
+		rejectedAccessToken?: string,
 	): Promise<CredentialRefreshResponse> {
-		const body = expectedRevision === undefined ? undefined : { expectedRevision };
+		const body =
+			expectedRevision === undefined && rejectedAccessToken === undefined
+				? undefined
+				: { expectedRevision, rejectedAccessToken };
 		return this.#request("POST", `/v1/credential/${id}/refresh`, {
 			...(body === undefined ? {} : { body }),
 			schema: credentialRefreshResponseSchema,
