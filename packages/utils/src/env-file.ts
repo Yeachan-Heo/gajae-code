@@ -409,13 +409,33 @@ interface DotenvLayers {
 const startupBunEnv = Bun.env.BUN_ENV;
 const startupNodeEnv = process.env.NODE_ENV;
 
+/** Mode values `env.ts` installed from a user or agent dotenv, after every project layer was chosen. */
+const userInstalledModes = new Map<string, string>();
+
+/**
+ * Records that `env.ts` filled an unset variable from a user or agent dotenv.
+ * Project values are installed first, so a value recorded here did not come from
+ * the project, and it cannot have selected the project layers.
+ */
+export function recordUserInstalledEnv(name: string, value: string): void {
+	const key = canonicalEnvKey(name);
+	if (key === "BUN_ENV" || key === "NODE_ENV") userInstalledModes.set(key, value);
+}
+
+/** The live mode variable, or its startup value while the live one is only a user or agent install. */
+function selectingMode(name: "BUN_ENV" | "NODE_ENV", live: string | undefined): string | undefined {
+	if (live === undefined || userInstalledModes.get(name) !== live) return live;
+	return name === "BUN_ENV" ? startupBunEnv : startupNodeEnv;
+}
+
 /**
  * Every declaration set that may be the source of a project value in this process.
  *
  * A value can arrive through Bun's autoload or through `env.ts`, which read the
  * same text and choose the mode layers differently. Both choose before a project
  * layer has assigned `NODE_ENV` or `BUN_ENV`, so a mode variable the project
- * itself declares may have been unset at that point. The first entry is what
+ * itself declares may have been unset at that point. A mode that only a user or
+ * agent dotenv installed came too late to choose any. The first entry is what
  * `env.ts` loads for the current `NODE_ENV`.
  */
 function projectDotenvSources(cwd: string, maxFileBytes?: number): DotenvLayers[] {
@@ -439,28 +459,33 @@ function projectDotenvSources(cwd: string, maxFileBytes?: number): DotenvLayers[
 			incomplete: layers.some(layer => layer.incomplete),
 		};
 	};
+	const liveBunEnv = selectingMode("BUN_ENV", Bun.env.BUN_ENV);
+	const liveNodeEnv = selectingMode("NODE_ENV", process.env.NODE_ENV);
 	/** Values the mode variable may have had before `source` was loaded. */
-	const origins = (source: DotenvLayers, name: string, startup: string | undefined): Set<string | undefined> => {
-		const live = process.env[name];
+	const origins = (
+		source: DotenvLayers,
+		name: "BUN_ENV" | "NODE_ENV",
+		startup: string | undefined,
+	): Set<string | undefined> => {
+		const live = selectingMode(name, process.env[name]);
 		const declaration = source.declared.get(canonicalEnvKey(name));
 		const supplied =
-			source.incomplete || (declaration && (declaration.dynamic || declaration.value === live)) === true;
+			source.incomplete ||
+			(declaration !== undefined &&
+				(declaration.dynamic || declaration.value === live || declaration.value === startup));
 		return new Set(supplied ? [live, startup, undefined] : [live, startup]);
 	};
 
-	const sources = [load("line", process.env.NODE_ENV)];
+	const sources = [load("line", liveNodeEnv)];
 	for (const nodeEnv of new Set([startupNodeEnv, undefined])) {
-		if (nodeEnv === process.env.NODE_ENV) continue;
+		if (nodeEnv === liveNodeEnv) continue;
 		const source = load("line", nodeEnv);
 		if (origins(source, "NODE_ENV", startupNodeEnv).has(nodeEnv)) sources.push(source);
 	}
 	const modes = (bunEnvs: Iterable<string | undefined>, nodeEnvs: Iterable<string | undefined>): Set<string> =>
 		new Set([...bunEnvs].flatMap(bunEnv => [...nodeEnvs].map(nodeEnv => bunDotenvMode(bunEnv, nodeEnv))));
 	// Read a mode's files only when some origin could select it.
-	for (const mode of modes(
-		[Bun.env.BUN_ENV, startupBunEnv, undefined],
-		[process.env.NODE_ENV, startupNodeEnv, undefined],
-	)) {
+	for (const mode of modes([liveBunEnv, startupBunEnv, undefined], [liveNodeEnv, startupNodeEnv, undefined])) {
 		const source = load("bun", mode);
 		const selected = modes(origins(source, "BUN_ENV", startupBunEnv), origins(source, "NODE_ENV", startupNodeEnv));
 		if (selected.has(mode)) sources.push(source);
