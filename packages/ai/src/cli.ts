@@ -1,6 +1,8 @@
 #!/usr/bin/env bun
 import * as readline from "node:readline";
+import { $pickCredentialEnv } from "@gajae-code/utils";
 import { AuthStorage, SqliteAuthCredentialStore } from "./auth-storage";
+import { type GeneratedProvider, getBundledModels } from "./models";
 import { getOAuthProviders } from "./utils/oauth";
 import type { OAuthProvider } from "./utils/oauth/types";
 
@@ -56,7 +58,21 @@ function prompt(rl: readline.Interface, question: string): Promise<string> {
 	return promise;
 }
 
+function getCredentialBaseUrl(provider: OAuthProvider): string | undefined {
+	const key = `${provider.replace(/[^A-Za-z0-9]+/g, "_").toUpperCase()}_BASE_URL`;
+	const configured = $pickCredentialEnv(key);
+	if (configured) return configured;
+
+	// The standalone CLI has no agent registry. Only use a unanimous bundled destination.
+	const models = getBundledModels(provider as GeneratedProvider);
+	const baseUrl = models[0]?.baseUrl;
+	if (!baseUrl) return undefined;
+	const { origin } = new URL(baseUrl);
+	return models.every(model => new URL(model.baseUrl).origin === origin) ? baseUrl : undefined;
+}
+
 async function login(provider: OAuthProvider): Promise<void> {
+	const baseUrl = getCredentialBaseUrl(provider);
 	const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
 	const promptFn = (msg: string) => prompt(rl, `${msg} `);
 	const store = await SqliteAuthCredentialStore.open();
@@ -64,7 +80,7 @@ async function login(provider: OAuthProvider): Promise<void> {
 	await storage.reload();
 
 	try {
-		await storage.login(provider, {
+		const callbacks: Parameters<AuthStorage["login"]>[1] = {
 			onAuth(info) {
 				const { url, instructions } = info;
 				console.log(`\nOpen this URL in your browser:\n${url}`);
@@ -77,7 +93,8 @@ async function login(provider: OAuthProvider): Promise<void> {
 			onPrompt(p) {
 				return promptFn(`${p.message}${p.placeholder ? ` (${p.placeholder})` : ""}:`);
 			},
-		});
+		};
+		await storage.login(provider, callbacks, { baseUrl });
 		console.log(`\nCredentials saved to ~/.gjc/agent/agent.db`);
 	} finally {
 		store.close();

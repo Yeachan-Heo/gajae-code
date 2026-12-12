@@ -11,6 +11,8 @@ import {
 } from "../src/auth-storage";
 import { openaiCodexUsageProvider } from "../src/usage/openai-codex";
 
+const origin = "https://codex.example.test";
+const baseUrl = `${origin}/backend-api/codex`;
 const EMAIL = "user@example.com";
 const TEAM = { id: "ws-team", name: "Acme Team" };
 const PERSONAL = { id: "ws-personal", name: "Personal" };
@@ -136,7 +138,7 @@ describe("AuthStorage openai-codex workspaces", () => {
 	async function login(workspaceId: string, suffix: string, storage = authStorage): Promise<void> {
 		backend.workspaceId = workspaceId;
 		backend.suffix = suffix;
-		await storage.login("openai-codex-device", { onAuth: () => {}, onPrompt: async () => "" });
+		await storage.login("openai-codex-device", { onAuth: () => {}, onPrompt: async () => "" }, { baseUrl });
 	}
 
 	function stored(): Array<{ id: number; credential: OAuthCredential }> {
@@ -148,6 +150,7 @@ describe("AuthStorage openai-codex workspaces", () => {
 	it("keeps one credential per workspace of the same login, labeled by workspace", async () => {
 		await login(TEAM.id, "team");
 		await login(PERSONAL.id, "personal");
+		expect(stored().map(row => row.credential.origin)).toEqual([origin, origin]);
 
 		expect(stored().map(({ credential }) => [credential.organizationId, credential.organizationName])).toEqual([
 			[TEAM.id, TEAM.name],
@@ -237,8 +240,8 @@ describe("AuthStorage openai-codex workspaces", () => {
 		await login(PERSONAL.id, "personal");
 		backend.usedPercentByWorkspace = { [TEAM.id]: 80, [PERSONAL.id]: 5 };
 
-		const reports =
-			(await authStorage.fetchUsageReports())?.filter(report => report.provider === "openai-codex") ?? [];
+		const usage = await authStorage.fetchUsageReports({ baseUrlResolver: () => baseUrl });
+		const reports = usage?.filter(report => report.provider === "openai-codex") ?? [];
 		const byWorkspace = Object.fromEntries(
 			reports.map(report => [
 				report.metadata?.orgId,
@@ -264,18 +267,20 @@ describe("AuthStorage openai-codex workspaces", () => {
 		// Balanced ranking alone would pick the less-used personal workspace.
 		backend.usedPercentByWorkspace = { [TEAM.id]: 40, [PERSONAL.id]: 5 };
 
-		expect(workspaceOf((await preferred.getApiKey("openai-codex", "session")) ?? "")).toBe(TEAM.id);
+		expect(workspaceOf((await preferred.getApiKey("openai-codex", "session", { baseUrl })) ?? "")).toBe(TEAM.id);
 		expect(await preferred.markUsageLimitReached("openai-codex", "session", { retryAfterMs: 60_000 })).toMatchObject({
 			state: "marked",
 		});
-		expect(workspaceOf((await preferred.getApiKey("openai-codex", "session")) ?? "")).toBe(PERSONAL.id);
+		expect(workspaceOf((await preferred.getApiKey("openai-codex", "session", { baseUrl })) ?? "")).toBe(PERSONAL.id);
 	});
 
 	it("skips a preferred workspace whose usage is exhausted", async () => {
 		const preferred = await preferTeamThenPersonal();
 		backend.usedPercentByWorkspace = { [TEAM.id]: 100, [PERSONAL.id]: 5 };
 
-		expect(workspaceOf((await preferred.getApiKey("openai-codex", "exhausted")) ?? "")).toBe(PERSONAL.id);
+		expect(workspaceOf((await preferred.getApiKey("openai-codex", "exhausted", { baseUrl })) ?? "")).toBe(
+			PERSONAL.id,
+		);
 	});
 
 	describe("a row stored before workspaces were tracked", () => {
@@ -373,6 +378,7 @@ describe("AuthStorage openai-codex workspaces", () => {
 			}) as typeof fetch;
 
 			const apiKey = await authStorage.getApiKey("openai-codex", "session", {
+				baseUrl,
 				credentialSelector: { kind: "id", value: String(legacyId) },
 			});
 
@@ -585,6 +591,7 @@ describe("AuthStorage openai-codex workspaces", () => {
 			let apiKey: string | undefined;
 			try {
 				apiKey = await authStorage.getApiKey("openai-codex", "session", {
+					baseUrl,
 					credentialSelector: { kind: "id", value: String(legacyId) },
 				});
 			} finally {
@@ -630,6 +637,7 @@ describe("AuthStorage openai-codex workspaces", () => {
 			let apiKey: string | undefined;
 			try {
 				apiKey = await authStorage.getApiKey("openai-codex", "session", {
+					baseUrl,
 					credentialSelector: { kind: "id", value: String(legacyId) },
 				});
 			} finally {

@@ -62,29 +62,31 @@ describe("stored credentials respect the saved destination", () => {
 			return key.key;
 		});
 		registerOAuthProvider({ id: provider, name: provider, sourceId: provider, login });
+		await expect(auth.login(provider, ctrl)).rejects.toThrow("approved API base URL");
 		await expect(auth.login(provider, ctrl, { baseUrl: "invalid" })).rejects.toThrow("base URL");
 		expect(login).not.toHaveBeenCalled();
-		await auth.login(provider, ctrl);
-		expect(store.listAuthCredentials(provider)[0]?.credential).toEqual(key);
-		options.baseUrl = baseUrl;
+		expect(store.listAuthCredentials(provider)).toEqual([]);
 		await auth.login(provider, ctrl, options);
 		await expect(auth.login(provider, ctrl)).rejects.toThrow("approved API base URL");
+		expect(login).toHaveBeenCalledTimes(1);
+		expect(store.getApiKey(provider, other)).toBeNull();
 		expect(store.listAuthCredentials(provider)[0]?.credential).toEqual({ ...key, origin });
 		await auth.logout(provider);
 		unregisterOAuthProviders(provider);
-		registerOAuthProvider({
-			id: provider,
-			name: provider,
-			sourceId: provider,
-			async login() {
-				options.baseUrl = other;
-				return oauth;
-			},
+		const oauthLogin = vi.fn(async () => {
+			options.baseUrl = other;
+			return { ...oauth, origin: other };
 		});
+		registerOAuthProvider({ id: provider, name: provider, sourceId: provider, login: oauthLogin });
+		await expect(auth.login(provider, ctrl)).rejects.toThrow("approved API base URL");
+		expect(oauthLogin).not.toHaveBeenCalled();
+		expect(store.listAuthCredentials(provider)).toEqual([]);
 		await auth.set(provider, { type: "oauth", ...oauth });
 		options.baseUrl = baseUrl;
 		await auth.login(provider, ctrl, options);
 		await expect(auth.login(provider, ctrl)).rejects.toThrow("approved API base URL");
+		expect(oauthLogin).toHaveBeenCalledTimes(1);
+		expect(store.getOAuth(provider, other)).toBeNull();
 		expect(store.listAuthCredentials(provider).map(row => row.credential)).toEqual([
 			{ type: "oauth", ...oauth, origin },
 		]);

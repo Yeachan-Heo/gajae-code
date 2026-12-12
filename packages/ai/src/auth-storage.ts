@@ -4660,9 +4660,15 @@ export class AuthStorage {
 		},
 		options: OAuthLoginOptions & { baseUrl?: string } = {},
 	): Promise<void> {
+		// This is only a status check; it never saves credentials.
+		if (provider === "opencodex") {
+			await checkOpenCodexStatus(ctrl.onProgress);
+			return;
+		}
 		// Capture the approved API destination before any provider callback runs.
 		const { baseUrl } = options;
-		const binding = baseUrl === undefined ? {} : { origin: requireCredentialOrigin(baseUrl) };
+		if (typeof baseUrl !== "string") throw new Error("Sign-in requires an approved API base URL");
+		const binding = { origin: requireCredentialOrigin(baseUrl) };
 		let credentials: OAuthCredentials;
 		const saveApiKeyCredential = async (apiKey: string): Promise<void> => {
 			const newCredential: ApiKeyCredential = { type: "api_key", key: apiKey, ...binding };
@@ -4672,10 +4678,6 @@ export class AuthStorage {
 			ctrl.onPrompt({ message: "Paste the authorization code (or full redirect URL):", kind: "code" });
 
 		switch (provider) {
-			case "opencodex": {
-				await checkOpenCodexStatus(ctrl.onProgress);
-				return;
-			}
 			case "anthropic": {
 				const { loginAnthropic } = await import("./utils/oauth/anthropic");
 				credentials = await loginAnthropic(

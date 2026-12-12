@@ -211,9 +211,20 @@ async function runLocalLogin(provider: OAuthProvider): Promise<void> {
 	const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
 	const store = await SqliteAuthCredentialStore.open(getAgentDbPath());
 	const storage = new AuthStorage(store);
-	await storage.reload();
 	try {
-		await storage.login(provider, {
+		await storage.reload();
+		const { ModelRegistry } = await import("../config/model-registry");
+		const registry = new ModelRegistry(storage);
+		let baseUrl: string | undefined;
+		try {
+			await registry.refresh("offline");
+			const error = registry.getError();
+			if (error) throw error;
+			baseUrl = registry.getCredentialBaseUrl(provider);
+		} finally {
+			await registry.dispose();
+		}
+		const callbacks: Parameters<AuthStorage["login"]>[1] = {
 			onAuth(info) {
 				const { url, instructions } = info;
 				process.stdout.write(`\nOpen this URL in your browser:\n${url}\n`);
@@ -226,7 +237,8 @@ async function runLocalLogin(provider: OAuthProvider): Promise<void> {
 			onPrompt(p) {
 				return promptForLogin(rl, `${p.message}${p.placeholder ? ` (${p.placeholder})` : ""}: `);
 			},
-		});
+		};
+		await storage.login(provider, callbacks, { baseUrl });
 		process.stdout.write(`\nCredentials saved to ${getAgentDbPath()}\n`);
 	} finally {
 		store.close();
