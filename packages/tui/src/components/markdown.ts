@@ -592,6 +592,114 @@ function sanitizeMarkdownSource(text: string | null | undefined): string {
 	return sanitizeText(text.replace(/\r\n/g, "\n").replace(/\r/g, "\n"));
 }
 
+interface StreamingPrefixCache {
+	source: string;
+	fullSource: string;
+	tokens: Token[];
+	srcOffset: number;
+	envKey: string;
+	contentLines: string[];
+	wrappedSpans?: Array<ViewportAnchorSpan | null>;
+}
+
+function hasLinkDefinitions(tokens: Token[]): boolean {
+	const links = (tokens as { links?: Record<string, unknown> }).links;
+	if (links && Object.keys(links).length > 0) return true;
+	for (let i = 0; i < tokens.length; i += 1) {
+		if (tokens[i]?.type === "def") return true;
+	}
+	return false;
+}
+
+function hasSvgCodeToken(tokens: Token[]): boolean {
+	for (let i = 0; i < tokens.length; i += 1) {
+		const token = tokens[i];
+		if (token?.type !== "code") continue;
+		if (token.lang?.trim().split(/[ \t]/, 1)[0]?.toLowerCase() === "svg") return true;
+	}
+	return false;
+}
+
+/**
+ * Inline lexer state left after `token`, or `undefined` when the token holds no inline HTML.
+ * Marked keeps `inLink` and `inRawBlock` across blocks, and each inline `html` token records
+ * the state after itself, so the last one in document order is the state the lexer carries on.
+ */
+function inlineHtmlStateAfter(token: Token): { inLink: boolean; inRawBlock: boolean } | undefined {
+	let state: { inLink: boolean; inRawBlock: boolean } | undefined;
+	const visit = (current: Token): void => {
+		const node = current as {
+			type: string;
+			block?: boolean;
+			inLink?: boolean;
+			inRawBlock?: boolean;
+			tokens?: Token[];
+			items?: Token[];
+			header?: Array<{ tokens?: Token[] }>;
+			rows?: Array<Array<{ tokens?: Token[] }>>;
+		};
+		if (node.type === "html" && node.block === false) {
+			state = { inLink: node.inLink === true, inRawBlock: node.inRawBlock === true };
+		}
+		for (const child of node.tokens ?? []) visit(child);
+		for (const item of node.items ?? []) visit(item);
+		for (const cell of node.header ?? []) for (const child of cell.tokens ?? []) visit(child);
+		for (const row of node.rows ?? []) for (const cell of row) for (const child of cell.tokens ?? []) visit(child);
+	};
+	visit(token);
+	return state;
+}
+
+/**
+ * Find the latest top-level block boundary in `tokens` whose prefix is safe to
+ * freeze across append-only streaming updates.
+ *
+ * Freezing stops immediately after a blank-line `space` token that is followed
+ * by a non-space block whose first line is already terminated (or followed by a
+ * later token). Because `case "space"` renders independently of `nextTokenType`
+ * and a terminated first line cannot retroactively change into a list item or
+ * indented continuation of an earlier block, appending at EOF cannot alter any
+ * frozen token or its rendered lines unless a later tail introduces a reference
+ * link definition (checked via `hasLinkDefinitions` on the tail).
+ *
+ * The tail is lexed with fresh inline state, so a boundary is only eligible
+ * while no inline `<a>` or raw `<pre>`/`<script>` element is open across it;
+ * `tokens` must itself start from the default inline state.
+ */
+function findStableStreamingPrefixSplit(
+	tokens: Token[],
+	expectedTextLength: number,
+): { split: number; rawLength: number } | undefined {
+	if (tokens.length < 2 || hasLinkDefinitions(tokens)) return undefined;
+	let totalRaw = 0;
+	const prefixRawLengths: number[] = new Array(tokens.length);
+	const defaultInlineStateAfter: boolean[] = new Array(tokens.length);
+	let inlineStateIsDefault = true;
+	for (let i = 0; i < tokens.length; i += 1) {
+		const raw = (tokens[i] as { raw?: unknown }).raw;
+		if (typeof raw !== "string") return undefined;
+		totalRaw += raw.length;
+		prefixRawLengths[i] = totalRaw;
+		const htmlState = inlineHtmlStateAfter(tokens[i]!);
+		if (htmlState) inlineStateIsDefault = !htmlState.inLink && !htmlState.inRawBlock;
+		defaultInlineStateAfter[i] = inlineStateIsDefault;
+	}
+	if (totalRaw !== expectedTextLength) return undefined;
+
+	for (let split = tokens.length - 1; split >= 1; split -= 1) {
+		const sep = tokens[split - 1]!;
+		const next = tokens[split]!;
+		if (sep.type !== "space" || next.type === "space") continue;
+		if (!defaultInlineStateAfter[split - 1]) continue;
+		const sepRaw = (sep as { raw: string }).raw;
+		const nextRaw = (next as { raw: string }).raw;
+		if (!sepRaw.endsWith("\n")) continue;
+		if (split === tokens.length - 1 && !nextRaw.includes("\n")) continue;
+		return { split, rawLength: prefixRawLengths[split - 1]! };
+	}
+	return undefined;
+}
+
 export class Markdown implements Component {
 	#text: string;
 	#paddingX: number; // Left/right padding
@@ -614,6 +722,7 @@ export class Markdown implements Component {
 	#cachedLines?: string[];
 	#cachedAnchorSpans?: Array<ViewportAnchorSpan | null>;
 	#currentParse?: { source: string; tokens: Token[] };
+	#streamPrefix?: StreamingPrefixCache;
 	#rejectedParseKey?: string;
 
 	#streaming = false;
@@ -666,6 +775,9 @@ export class Markdown implements Component {
 		const svgResolverAvailable = this.#theme.resolveSvgFigure !== undefined;
 		const svgResolverChanged = svgResolverAvailable !== this.#svgResolverAvailable;
 		this.#svgResolverAvailable = svgResolverAvailable;
+		if (svgResolverChanged) {
+			this.#streamPrefix = undefined;
+		}
 		if (!svgResolverAvailable) {
 			this.#mayHaveDynamicSvgFigures = false;
 			this.#svgFenceDetectionPending = false;
@@ -689,6 +801,7 @@ export class Markdown implements Component {
 		this.#streaming = streaming;
 		if (!streaming) {
 			this.#clearStaleThrottleTimer();
+			this.#streamPrefix = undefined;
 			this.#lastFullParseAt = 0;
 			this.invalidate();
 		}
@@ -718,6 +831,7 @@ export class Markdown implements Component {
 		this.#disposed = true;
 		this.#clearStaleThrottleTimer();
 		this.#currentParse = undefined;
+		this.#streamPrefix = undefined;
 		this.#rejectedParseKey = undefined;
 		this.#disposeDynamicFiguresFrom(0);
 	}
@@ -727,6 +841,7 @@ export class Markdown implements Component {
 		this.#cachedWidth = undefined;
 		this.#cachedLines = undefined;
 		this.#cachedAnchorSpans = undefined;
+		this.#streamPrefix = undefined;
 		this.#lastFullParseAt = 0;
 		this.#clearStaleThrottleTimer();
 	}
@@ -884,6 +999,7 @@ export class Markdown implements Component {
 		// Don't render anything if there's no actual text
 		if (!this.#text || this.#text.trim() === "") {
 			this.#currentParse = undefined;
+			this.#streamPrefix = undefined;
 			this.#mayHaveDynamicSvgFigures = false;
 			this.#svgFenceDetectionPending = false;
 			this.#disposeDynamicFiguresFrom(0);
@@ -922,7 +1038,10 @@ export class Markdown implements Component {
 		const bgColorProbe = this.#defaultTextStyle?.bgColor ? this.#defaultTextStyle.bgColor("\x01") : "";
 		const headingProbe = this.#theme.heading("");
 		const linkContextSuffix = linkContextKey ? `\x00${linkContextKey}` : "";
-		const cacheKey = `${renderContentKey}\x00${width}\x00${this.#paddingX}\x00${this.#paddingY}\x00${this.#codeBlockIndent}\x00${objectId(this.#theme)}\x00${this.#defaultTextStyle ? objectId(this.#defaultTextStyle) : -1}\x00${TERMINAL.imageProtocol ?? ""}\x00${TERMINAL.hyperlinks ? 1 : 0}${linkContextSuffix}\x00${bgColorProbe}\x00${headingProbe}`;
+		const envKey = `${width}\x00${this.#paddingX}\x00${this.#paddingY}\x00${this.#codeBlockIndent}\x00${objectId(this.#theme)}\x00${this.#defaultTextStyle ? objectId(this.#defaultTextStyle) : -1}\x00${TERMINAL.imageProtocol ?? ""}\x00${TERMINAL.hyperlinks ? 1 : 0}${linkContextSuffix}\x00${bgColorProbe}\x00${headingProbe}`;
+		const cacheKey = `${renderContentKey}\x00${envKey}`;
+		const hasSvgResolver = this.#theme.resolveSvgFigure !== undefined;
+		const streamEnvKey = `${envKey}\x00${copyEnabled ? 1 : 0}\x00${includeAnchors ? 1 : 0}\x00${hasSvgResolver ? 1 : 0}`;
 		const cached = renderCache.get(cacheKey);
 		if (
 			!this.#mayHaveDynamicSvgFigures &&
@@ -940,44 +1059,302 @@ export class Markdown implements Component {
 			this.#cachedImageProtocol = TERMINAL.imageProtocol;
 			this.#cachedLinkContextKey = linkContextKey;
 			if (!this.#streaming || this.#currentParse?.source !== normalizedText) this.#currentParse = undefined;
+			this.#streamPrefix = undefined;
 			return { lines, spans: cached.anchorSpans };
 		}
 
-		// Parse markdown to marked tokens. Parse cache is width/theme independent,
-		// so the same content can be reused across resize/layout renders even when
-		// final wrapped output must differ by width.
-		const cachedParse = parseCache.get(contentKey);
-		let tokens: Token[];
-		if (this.#currentParse?.source === normalizedText) {
-			tokens = this.#currentParse.tokens;
-		} else if (cachedParse !== undefined && cachedParse.source === normalizedText) {
-			tokens = cachedParse.tokens;
-		} else {
+		// Incremental streaming path: when appending to a previously rendered
+		// streaming prefix in the same render environment, lex and render only the
+		// mutable tail after the last guaranteed-closed block boundary.
+		const canUseStreamPrefix =
+			this.#streaming &&
+			!(copyEnabled && renderedText !== normalizedText) &&
+			!this.#mayHaveDynamicSvgFigures &&
+			this.#currentParse?.source !== normalizedText;
+		const existingPrefix =
+			canUseStreamPrefix &&
+			this.#streamPrefix !== undefined &&
+			this.#streamPrefix.envKey === streamEnvKey &&
+			normalizedText.length > this.#streamPrefix.fullSource.length &&
+			normalizedText.startsWith(this.#streamPrefix.fullSource) &&
+			normalizedText.length > this.#streamPrefix.source.length &&
+			normalizedText.startsWith(this.#streamPrefix.source)
+				? this.#streamPrefix
+				: undefined;
+
+		let tokens: Token[] | undefined;
+		let contentLines: string[];
+		let wrappedSpans: Array<ViewportAnchorSpan | null> | undefined;
+		let incrementalSlice:
+			| {
+					prefix: StreamingPrefixCache;
+					tailText: string;
+					tailTokens: Token[];
+					tailContentLines: string[];
+					tailWrappedSpans?: Array<ViewportAnchorSpan | null>;
+					tokenEndLine: number[];
+					tokenEndSrcOffset: number[];
+			  }
+			| undefined;
+
+		if (existingPrefix) {
+			const tailText = normalizedText.slice(existingPrefix.source.length);
 			__markdownPerfCounters.lexerInvocations += 1;
-			__markdownPerfCounters.lexedBytes += normalizedText.length;
-			tokens = markdownParser.lexer(normalizedText);
-		}
-		this.#mayHaveDynamicSvgFigures =
-			this.#theme.resolveSvgFigure !== undefined &&
-			tokens.some(token => {
-				if (token.type !== "code") return false;
-				return token.lang?.trim().split(/[ \t]/, 1)[0]?.toLowerCase() === "svg";
-			});
-		this.#svgFenceDetectionPending = false;
-		if (this.#streaming && this.#text === renderedText) {
-			this.#currentParse = { source: normalizedText, tokens };
-		}
-		// Keep original token spelling (notably code tabs) separate from normalized
-		// render tokens. It is used only as local row source or a one-row token copy.
-		let originalTokens = tokens;
-		if (copyEnabled && renderedText !== normalizedText) {
-			if (this.#originalParse?.source !== renderedText) {
-				__markdownPerfCounters.lexerInvocations += 1;
-				__markdownPerfCounters.lexedBytes += renderedText.length;
-				this.#originalParse = { source: renderedText, tokens: markdownParser.lexer(renderedText) };
+			__markdownPerfCounters.lexedBytes += tailText.length;
+			const tailTokens = markdownParser.lexer(tailText);
+			const tailHasSvg = hasSvgResolver && hasSvgCodeToken(tailTokens);
+			if (
+				tailTokens.length > 0 &&
+				tailTokens[0]!.type !== "space" &&
+				!hasLinkDefinitions(tailTokens) &&
+				!tailHasSvg
+			) {
+				this.#mayHaveDynamicSvgFigures = false;
+				this.#svgFenceDetectionPending = false;
+				tokens = existingPrefix.tokens.concat(tailTokens);
+				if (this.#streaming && this.#text === renderedText) {
+					this.#currentParse = { source: normalizedText, tokens };
+				}
+				const originalCode = new Map<Token, string>();
+				if (copyEnabled) pairOriginalCode(tailTokens, tailTokens, originalCode);
+				this.#nextDynamicFigureIndex = 0;
+				const renderedTail = this.#renderTokensToContentLines({
+					tokens: tailTokens,
+					originalTokens: tailTokens,
+					originalCode,
+					tokenIndexOffset: existingPrefix.tokens.length,
+					initialSrcOffset: existingPrefix.srcOffset,
+					width,
+					contentWidth,
+					includeAnchors,
+					copyEnabled,
+				});
+				this.#disposeDynamicFiguresFrom(this.#nextDynamicFigureIndex);
+				contentLines = existingPrefix.contentLines.concat(renderedTail.contentLines);
+				wrappedSpans = includeAnchors
+					? (existingPrefix.wrappedSpans ?? []).concat(renderedTail.wrappedSpans ?? [])
+					: undefined;
+				incrementalSlice = {
+					prefix: existingPrefix,
+					tailText,
+					tailTokens,
+					tailContentLines: renderedTail.contentLines,
+					tailWrappedSpans: renderedTail.wrappedSpans,
+					tokenEndLine: renderedTail.tokenEndLine,
+					tokenEndSrcOffset: renderedTail.tokenEndSrcOffset,
+				};
+			} else {
+				this.#streamPrefix = undefined;
 			}
-			originalTokens = this.#originalParse.tokens;
 		}
+
+		let fullRendered:
+			| {
+					contentLines: string[];
+					wrappedSpans?: Array<ViewportAnchorSpan | null>;
+					tokenEndLine: number[];
+					tokenEndSrcOffset: number[];
+			  }
+			| undefined;
+
+		if (!tokens) {
+			// Parse markdown to marked tokens. Parse cache is width/theme independent,
+			// so the same content can be reused across resize/layout renders even when
+			// final wrapped output must differ by width.
+			const cachedParse = parseCache.get(contentKey);
+			if (this.#currentParse?.source === normalizedText) {
+				tokens = this.#currentParse.tokens;
+			} else if (cachedParse !== undefined && cachedParse.source === normalizedText) {
+				tokens = cachedParse.tokens;
+			} else {
+				__markdownPerfCounters.lexerInvocations += 1;
+				__markdownPerfCounters.lexedBytes += normalizedText.length;
+				tokens = markdownParser.lexer(normalizedText);
+			}
+			this.#mayHaveDynamicSvgFigures = this.#theme.resolveSvgFigure !== undefined && hasSvgCodeToken(tokens);
+			this.#svgFenceDetectionPending = false;
+			if (this.#streaming && this.#text === renderedText) {
+				this.#currentParse = { source: normalizedText, tokens };
+			}
+			// Keep original token spelling (notably code tabs) separate from normalized
+			// render tokens. It is used only as local row source or a one-row token copy.
+			let originalTokens = tokens;
+			if (copyEnabled && renderedText !== normalizedText) {
+				if (this.#originalParse?.source !== renderedText) {
+					__markdownPerfCounters.lexerInvocations += 1;
+					__markdownPerfCounters.lexedBytes += renderedText.length;
+					this.#originalParse = { source: renderedText, tokens: markdownParser.lexer(renderedText) };
+				}
+				originalTokens = this.#originalParse.tokens;
+			}
+			// Original code text for code blocks at any depth (inside quotes and lists too).
+			const originalCode = new Map<Token, string>();
+			if (copyEnabled) pairOriginalCode(tokens, originalTokens, originalCode);
+
+			this.#nextDynamicFigureIndex = 0;
+			fullRendered = this.#renderTokensToContentLines({
+				tokens,
+				originalTokens,
+				originalCode,
+				tokenIndexOffset: 0,
+				initialSrcOffset: 0,
+				width,
+				contentWidth,
+				includeAnchors,
+				copyEnabled,
+			});
+			this.#disposeDynamicFiguresFrom(this.#nextDynamicFigureIndex);
+			contentLines = fullRendered.contentLines;
+			wrappedSpans = fullRendered.wrappedSpans;
+		}
+
+		// Add top/bottom padding (empty lines)
+		const bgFn = this.#defaultTextStyle?.bgColor;
+		const emptyLine = padding(width);
+		const emptyLines: string[] = [];
+		for (let i = 0; i < this.#paddingY; i++) {
+			const line = bgFn ? applyBackgroundToLine(emptyLine, width, bgFn) : emptyLine;
+			emptyLines.push(line);
+		}
+
+		const rawResult = [...emptyLines, ...contentLines!, ...emptyLines];
+		const rawAnchorSpans = wrappedSpans && [
+			...emptyLines.map(() => null),
+			...wrappedSpans,
+			...emptyLines.map(() => null),
+		];
+		const result = rawResult.length > 0 ? rawResult : [""];
+		const anchorSpans = rawResult.length > 0 ? rawAnchorSpans : wrappedSpans ? [null] : undefined;
+
+		// Styling callbacks may replace text or end streaming. Publish ownership
+		// only after they finish, and never attach an old rejection to new text.
+		if (!this.#streaming && this.#text === renderedText) {
+			const completedParse = parseCache.get(contentKey);
+			// Reparse rejected documents on reflow without retaining their tokens.
+			// Occupied collisions still retry admission to preserve replacement rules.
+			if (
+				completedParse?.source !== normalizedText &&
+				(this.#rejectedParseKey !== contentKey || completedParse !== undefined)
+			) {
+				parseCache.set(contentKey, { source: normalizedText, tokens });
+				this.#rejectedParseKey = parseCache.has(contentKey) ? undefined : contentKey;
+			}
+		}
+		if (!this.#streaming || this.#text !== renderedText) {
+			this.#currentParse = undefined;
+			this.#streamPrefix = undefined;
+		} else if (
+			this.#mayHaveDynamicSvgFigures ||
+			this.#hasActiveDynamicSvgFigures ||
+			this.#hasRetryableSvgFigureFallback ||
+			(copyEnabled && renderedText !== normalizedText)
+		) {
+			this.#streamPrefix = undefined;
+		} else if (incrementalSlice) {
+			incrementalSlice.prefix.fullSource = normalizedText;
+			const nextSplit = findStableStreamingPrefixSplit(
+				incrementalSlice.tailTokens,
+				incrementalSlice.tailText.length,
+			);
+			if (nextSplit) {
+				const frozenEndLine = incrementalSlice.tokenEndLine[nextSplit.split - 1] ?? 0;
+				const frozenSrcOffset =
+					incrementalSlice.tokenEndSrcOffset[nextSplit.split - 1] ?? incrementalSlice.prefix.srcOffset;
+				incrementalSlice.prefix.source += incrementalSlice.tailText.slice(0, nextSplit.rawLength);
+				for (let i = 0; i < nextSplit.split; i += 1) {
+					incrementalSlice.prefix.tokens.push(incrementalSlice.tailTokens[i]!);
+				}
+				for (let i = 0; i < frozenEndLine; i += 1) {
+					incrementalSlice.prefix.contentLines.push(incrementalSlice.tailContentLines[i]!);
+				}
+				if (includeAnchors && incrementalSlice.prefix.wrappedSpans && incrementalSlice.tailWrappedSpans) {
+					for (let i = 0; i < frozenEndLine; i += 1) {
+						incrementalSlice.prefix.wrappedSpans.push(incrementalSlice.tailWrappedSpans[i] ?? null);
+					}
+				}
+				incrementalSlice.prefix.srcOffset = frozenSrcOffset;
+			}
+		} else if (fullRendered) {
+			const initialSplit = findStableStreamingPrefixSplit(tokens, normalizedText.length);
+			if (initialSplit) {
+				const frozenEndLine = fullRendered.tokenEndLine[initialSplit.split - 1] ?? 0;
+				const frozenSrcOffset = fullRendered.tokenEndSrcOffset[initialSplit.split - 1] ?? 0;
+				this.#streamPrefix = {
+					source: normalizedText.slice(0, initialSplit.rawLength),
+					fullSource: normalizedText,
+					tokens: tokens.slice(0, initialSplit.split),
+					srcOffset: frozenSrcOffset,
+					envKey: streamEnvKey,
+					contentLines: fullRendered.contentLines.slice(0, frozenEndLine),
+					...(includeAnchors ? { wrappedSpans: (fullRendered.wrappedSpans ?? []).slice(0, frozenEndLine) } : {}),
+				};
+			} else {
+				this.#streamPrefix = undefined;
+			}
+		}
+
+		// Active figures and retryable fallbacks must render again. A stable
+		// fenced-code fallback is safe in this instance's L1 cache, but possible
+		// SVG fences stay out of shared L2 because resolver state can vary by instance.
+		const copyBoundResult = this.#bindCopySource(result, copyEnabled);
+		if (this.#hasActiveDynamicSvgFigures || this.#hasRetryableSvgFigureFallback) {
+			this.#cachedText = undefined;
+			this.#cachedWidth = undefined;
+			this.#cachedLines = undefined;
+			this.#cachedAnchorSpans = undefined;
+			this.#cachedImageProtocol = undefined;
+			this.#cachedLinkContextKey = undefined;
+		} else {
+			this.#cachedText = renderedText;
+			this.#cachedWidth = width;
+			this.#cachedLines = copyBoundResult;
+			this.#cachedAnchorSpans = anchorSpans;
+			this.#cachedImageProtocol = TERMINAL.imageProtocol;
+			this.#cachedLinkContextKey = linkContextKey;
+			this.#lastFullParseAt = markdownNow();
+		}
+
+		// Update L2 module-level LRU so future instances with the same key skip
+		// the marked.lexer + highlightCode (Rust FFI) work entirely.
+		if (!this.#streaming && !this.#mayHaveDynamicSvgFigures) {
+			renderCache.set(cacheKey, {
+				source: renderCacheSource,
+				lines: result,
+				...(anchorSpans ? { anchorSpans } : {}),
+			});
+		}
+
+		return { lines: copyBoundResult, spans: anchorSpans };
+	}
+
+	#renderTokensToContentLines(params: {
+		tokens: Token[];
+		originalTokens: Token[];
+		originalCode: Map<Token, string>;
+		tokenIndexOffset: number;
+		initialSrcOffset: number;
+		width: number;
+		contentWidth: number;
+		includeAnchors: boolean;
+		copyEnabled: boolean;
+	}): {
+		contentLines: string[];
+		wrappedSpans?: Array<ViewportAnchorSpan | null>;
+		tokenEndLine: number[];
+		tokenEndSrcOffset: number[];
+	} {
+		const {
+			tokens,
+			originalTokens,
+			originalCode,
+			tokenIndexOffset,
+			initialSrcOffset,
+			width,
+			contentWidth,
+			includeAnchors,
+			copyEnabled,
+		} = params;
+
 		// Tab expansion can change block structure (an indented-code tab becomes a
 		// paragraph), shifting token indexes. An original token is trusted only when
 		// it spells exactly the rendered token.
@@ -988,9 +1365,6 @@ export class Markdown implements Component {
 				? original
 				: undefined;
 		};
-		// Original code text for code blocks at any depth (inside quotes and lists too).
-		const originalCode = new Map<Token, string>();
-		if (copyEnabled) pairOriginalCode(tokens, originalTokens, originalCode);
 
 		// Convert tokens to styled terminal output. When anchoring, record each
 		// top-level token's rendered-line range plus a width-invariant source-text
@@ -1009,8 +1383,8 @@ export class Markdown implements Component {
 			tokenSource: string;
 			codeSource?: string;
 		}> = [];
-		let srcOffset = 0;
-		this.#nextDynamicFigureIndex = 0;
+		const tokenEndSrcOffset: number[] = new Array(tokens.length);
+		let srcOffset = initialSrcOffset;
 
 		for (let i = 0; i < tokens.length; i++) {
 			const token = tokens[i];
@@ -1025,6 +1399,7 @@ export class Markdown implements Component {
 			const raw = "raw" in token && typeof token.raw === "string" ? token.raw : "";
 			const srcLo = srcOffset;
 			srcOffset += Math.max(1, raw.length);
+			tokenEndSrcOffset[i] = srcOffset;
 			// Units must align 1:1 with rendered lines; semantic copy uses the same
 			// token ownership even when viewport anchors are not requested.
 			const lineUnits =
@@ -1035,7 +1410,7 @@ export class Markdown implements Component {
 				srcLo,
 				srcHi: srcOffset,
 				units: lineUnits,
-				token: i,
+				token: tokenIndexOffset + i,
 				kind: token.type,
 				tokenSource: (copyEnabled ? originalAt(i)?.raw : undefined) ?? raw,
 				// Code rows of every emitted block map, in order, onto their original lines.
@@ -1043,10 +1418,10 @@ export class Markdown implements Component {
 					codeTexts.length > 0 && codeTexts.every(text => text !== undefined) ? codeTexts.join("\n") : undefined,
 			});
 		}
-		this.#disposeDynamicFiguresFrom(this.#nextDynamicFigureIndex);
 
 		let wrappedLines: string[];
 		let wrappedSpans: Array<ViewportAnchorSpan | null> | undefined;
+		const tokenEndLine: number[] = new Array(tokens.length);
 		const wrappedCopyRows: Array<{
 			token: number;
 			kind: string;
@@ -1107,23 +1482,11 @@ export class Markdown implements Component {
 		if (includeAnchors) {
 			wrappedLines = [];
 			const spans: Array<ViewportAnchorSpan | null> = [];
-			for (const boundary of tokenBoundaries) {
-				// Number this token's width-invariant source-text band [lo, hi) over its
-				// source units — width-invariant structural spans (a list item, a table
-				// row, a blockquote child block; a simple token is one unit) — rather than
-				// over the width-dependent count of final content rows. Each unit reserves
-				// a fixed sub-band, so an earlier unit's rows no longer move when a *later*
-				// unit of the same top-level token rewraps into more rows. That
-				// within-token drift was the P2 the first #2031 pass reintroduced: a
-				// page-down anchor pinned to list item 1 (or a table header) slid into item
-				// 2 (or a data row) once the later unit rewrapped, because every unit shared
-				// one content-row count the later unit inflated.
+			for (let bi = 0; bi < tokenBoundaries.length; bi++) {
+				const boundary = tokenBoundaries[bi]!;
 				const lo = boundary.srcLo * ANCHOR_SOURCE_SCALE;
 				const hi = boundary.srcHi * ANCHOR_SOURCE_SCALE;
 				const lineCount = boundary.end - boundary.start;
-				// Wrap the token's rendered lines exactly as the plain path does (so the
-				// emitted `lines` stay byte-identical to render()), recording each wrapped
-				// row's source unit and its position in `wrappedLines`.
 				const firstWrapped = wrappedLines.length;
 				const rowUnit: number[] = [];
 				let unitCount = 1;
@@ -1141,7 +1504,6 @@ export class Markdown implements Component {
 						rowUnit.push(unit);
 					}
 				}
-				// Blank, decoration-only whitespace, and image rows carry no anchor.
 				const contentRowsByUnit: number[][] = Array.from({ length: unitCount }, () => []);
 				for (let j = 0; j < rowUnit.length; j++) {
 					const globalIdx = firstWrapped + j;
@@ -1161,17 +1523,20 @@ export class Markdown implements Component {
 						spans[rows[c]] = { graphemeStart: start, graphemeEnd: end, cellStart: start, cellEnd: end };
 					}
 				}
+				tokenEndLine[bi] = wrappedLines.length;
 			}
 			wrappedSpans = spans;
 		} else {
 			wrappedLines = [];
-			for (const boundary of tokenBoundaries) {
+			for (let bi = 0; bi < tokenBoundaries.length; bi++) {
+				const boundary = tokenBoundaries[bi]!;
 				for (let lineIndex = boundary.start; lineIndex < boundary.end; lineIndex++) {
 					const line = renderedLines[lineIndex]!;
 					const lineWrapped = TERMINAL.isImageLine(line) ? [line] : wrapTextIfNeeded(line, contentWidth);
 					pushCopyRows(boundary, line, lineWrapped);
 					wrappedLines.push(...lineWrapped);
 				}
+				tokenEndLine[bi] = wrappedLines.length;
 			}
 		}
 
@@ -1186,7 +1551,7 @@ export class Markdown implements Component {
 		for (const indexes of copyRowsByToken.values()) {
 			const first = wrappedCopyRows[indexes[0]!];
 			if (!first) continue;
-			const boundary = tokenBoundaries[first.token]!;
+			const boundary = tokenBoundaries[first.token - tokenIndexOffset]!;
 			let logical = "";
 			let cursor = 0;
 			let codeLine = -1;
@@ -1305,71 +1670,7 @@ export class Markdown implements Component {
 			);
 		}
 
-		// Add top/bottom padding (empty lines)
-		const emptyLine = padding(width);
-		const emptyLines: string[] = [];
-		for (let i = 0; i < this.#paddingY; i++) {
-			const line = bgFn ? applyBackgroundToLine(emptyLine, width, bgFn) : emptyLine;
-			emptyLines.push(line);
-		}
-
-		const rawResult = [...emptyLines, ...contentLines, ...emptyLines];
-		const rawAnchorSpans = wrappedSpans && [
-			...emptyLines.map(() => null),
-			...wrappedSpans,
-			...emptyLines.map(() => null),
-		];
-		const result = rawResult.length > 0 ? rawResult : [""];
-		const anchorSpans = rawResult.length > 0 ? rawAnchorSpans : wrappedSpans ? [null] : undefined;
-
-		// Styling callbacks may replace text or end streaming. Publish ownership
-		// only after they finish, and never attach an old rejection to new text.
-		if (!this.#streaming && this.#text === renderedText) {
-			const completedParse = parseCache.get(contentKey);
-			// Reparse rejected documents on reflow without retaining their tokens.
-			// Occupied collisions still retry admission to preserve replacement rules.
-			if (
-				completedParse?.source !== normalizedText &&
-				(this.#rejectedParseKey !== contentKey || completedParse !== undefined)
-			) {
-				parseCache.set(contentKey, { source: normalizedText, tokens });
-				this.#rejectedParseKey = parseCache.has(contentKey) ? undefined : contentKey;
-			}
-		}
-		if (!this.#streaming || this.#text !== renderedText) this.#currentParse = undefined;
-
-		// Active figures and retryable fallbacks must render again. A stable
-		// fenced-code fallback is safe in this instance's L1 cache, but possible
-		// SVG fences stay out of shared L2 because resolver state can vary by instance.
-		const copyBoundResult = this.#bindCopySource(result, copyEnabled);
-		if (this.#hasActiveDynamicSvgFigures || this.#hasRetryableSvgFigureFallback) {
-			this.#cachedText = undefined;
-			this.#cachedWidth = undefined;
-			this.#cachedLines = undefined;
-			this.#cachedAnchorSpans = undefined;
-			this.#cachedImageProtocol = undefined;
-			this.#cachedLinkContextKey = undefined;
-		} else {
-			this.#cachedText = renderedText;
-			this.#cachedWidth = width;
-			this.#cachedLines = copyBoundResult;
-			this.#cachedAnchorSpans = anchorSpans;
-			this.#cachedImageProtocol = TERMINAL.imageProtocol;
-			this.#cachedLinkContextKey = linkContextKey;
-			this.#lastFullParseAt = markdownNow();
-		}
-
-		// Update L2 module-level LRU so future instances with the same key skip
-		// the marked.lexer + highlightCode (Rust FFI) work entirely.
-		if (!this.#streaming && !this.#mayHaveDynamicSvgFigures) {
-			renderCache.set(cacheKey, {
-				source: renderCacheSource,
-				lines: result,
-				...(anchorSpans ? { anchorSpans } : {}),
-			});
-		}
-
-		return { lines: copyBoundResult, spans: anchorSpans };
+		return { contentLines, wrappedSpans, tokenEndLine, tokenEndSrcOffset };
 	}
 
 	renderWithViewportAnchorSource(
