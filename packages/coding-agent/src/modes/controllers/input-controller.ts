@@ -634,7 +634,7 @@ export class InputController {
 			// focused UI before touching BTW, maintenance, retries or workflow state.
 			// Clear (Ctrl+C by default) remains a global abort, even if the same
 			// key is also configured as interrupt.
-			if (isInterruptKey && !isClearKey && focusedUiOwnsInterrupt(this.ctx)) {
+			if (isInterruptKey && !isClearKey && focusedUiOwnsInterrupt(this.ctx, data)) {
 				this.#resetEscapeGestures();
 				return undefined;
 			}

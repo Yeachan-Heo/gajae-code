@@ -1,6 +1,7 @@
 import { Editor, type EditorTopBorder, type KeyId, matchesKey, parseKittySequence } from "@gajae-code/tui";
 import { BracketedPasteHandler } from "@gajae-code/tui/bracketed-paste";
 import { type AppKeybinding, KEYBINDINGS } from "../../config/keybindings";
+import { autocompleteOwnsInterrupt } from "../utils/interrupt-ownership";
 import { macosOptionChordForComposedText } from "../utils/macos-option-forwarding";
 
 type ConfigurableEditorAction = Extract<
@@ -438,7 +439,7 @@ export class CustomEditor extends Editor {
 		// Intercept configured interrupt shortcut.
 		// Visible autocomplete owns cancellation before background work.
 		if (this.#matchesAction(data, "app.interrupt")) {
-			if (!this.isShowingAutocomplete()) {
+			if (!autocompleteOwnsInterrupt(this, data)) {
 				// A priority interrupt consumer (e.g. an open btw panel) must win over any
 				// transient onEscape handler other controllers install (auto-compaction,
 				// auto-retry, manual compaction, etc.) so dismissal stays wired regardless

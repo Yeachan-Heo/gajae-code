@@ -167,6 +167,31 @@ function mountMenu(
 
 const maintenanceCases = ["manual compact", "manual handoff", "retry", "loader cleanup", "handler cleanup"] as const;
 describe("autocomplete owns Escape before background work", () => {
+	for (const compacting of [false, true]) {
+		test(`Ctrl+X still interrupts ${compacting ? "compaction" : "streaming"} with autocomplete open`, async () => {
+			const h = createHarness("ctrl+x");
+			try {
+				h.session.isStreaming = true;
+				h.session.isCompacting = compacting;
+				h.editor.setAutocompleteProvider(
+					new PromptActionAutocompleteProvider([], process.cwd(), [
+						{ id: "test", label: "Test action", description: "Test", keywords: [], execute: () => {} },
+					]),
+				);
+				h.terminal.sendInput("Inspect this #");
+				for (let attempt = 0; attempt < 100 && !h.editor.isShowingAutocomplete(); attempt++) {
+					await Bun.sleep(10);
+				}
+				expect(h.editor.isShowingAutocomplete()).toBe(true);
+				h.terminal.sendInput("\x18");
+				expect(h.spies.abortCompaction).toHaveBeenCalledTimes(compacting ? 1 : 0);
+				expect(h.spies.abort).toHaveBeenCalledTimes(compacting ? 0 : 1);
+			} finally {
+				h.close();
+			}
+		});
+	}
+
 	for (const prefix of ["@", "#"]) {
 		for (const compacting of [false, true]) {
 			test(`${prefix} popup during ${compacting ? "compaction" : "streaming"}`, async () => {
