@@ -513,35 +513,43 @@ describe("provider onboarding setup core", () => {
 		expect(findProviderPreset("atlara-ai")?.id).toBe("atlara");
 	});
 
-	it("adds airub with automatic discovery", async () => {
+	it("adds airub with per-model API routing", async () => {
 		const modelsPath = await tempModelsPath();
 		const result = await addApiCompatibleProvider({ preset: "airub", modelsPath });
-		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as {
-			providers?: Record<
-				string,
-				{
-					baseUrl?: string;
-					api?: string;
-					apiKeyEnv?: string;
-					discovery?: unknown;
-					models?: Array<{ id: string }>;
-				}
-			>;
-		};
-		const provider = parsed.providers?.airub;
 
 		expect(result.providerId).toBe("airub");
+		expect(result.api).toBe("openai-completions");
 		expect(result.presetName).toBe("airub");
-		expect(provider).toMatchObject({
+		expect(result.modelIds).toEqual(["gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.6-terra", "gpt-5.6-sol", "gpt-6-sol", "gpt-6.2-sol", "gpt-6.2-astra", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2", "claude-opus-5", "claude-sonnet-5", "grok-4.7"]);
+
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as { providers?: Record<string, unknown> };
+		expect(parsed.providers?.airub).toEqual({
 			baseUrl: "https://api.airub.ru/v1",
 			api: "openai-completions",
+			auth: "apiKey",
 			apiKeyEnv: "AIRUB_API_KEY",
-			discovery: { type: "openai-models-list" },
+			models: [
+				{ id: "gpt-5.5", api: "openai-completions" },
+				{ id: "gpt-5.4", api: "openai-responses" },
+				{ id: "gpt-5.4-mini", api: "openai-completions" },
+				{ id: "gpt-5.6-terra", api: "openai-completions" },
+				{ id: "gpt-5.6-sol", api: "openai-completions" },
+				{ id: "gpt-6-sol", api: "openai-completions" },
+				{ id: "gpt-6.2-sol", api: "openai-completions" },
+				{ id: "gpt-6.2-astra", api: "openai-responses" },
+				{ id: "claude-opus-5-5", api: "openai-completions" },
+				{ id: "claude-sonnet-5-5", api: "openai-completions" },
+				{ id: "claude-haiku-5-5", api: "openai-completions" },
+				{ id: "claude-fable-5-2", api: "openai-completions" },
+				{ id: "claude-opus-5", api: "openai-completions" },
+				{ id: "claude-sonnet-5", api: "openai-completions" },
+				{ id: "grok-4.7", api: "openai-completions" },
+			],
 		});
-		expect(result.modelIds).toEqual([]);
-		expect(formatProviderSetupResult(result)).toContain("Models: discovered automatically");
-		expect(provider?.models).toBeUndefined();
 		expect(findProviderPreset("airub-ru")?.id).toBe("airub");
+		await expect(addApiCompatibleProvider({ preset: "airub", models: ["custom"], modelsPath })).rejects.toThrow(
+			"uses fixed model ids",
+		);
 	});
 
 	it("adds Standard Compute with automatic discovery", async () => {
