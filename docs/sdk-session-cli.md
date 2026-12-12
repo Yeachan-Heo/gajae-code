@@ -727,7 +727,9 @@ gjc sdk session raw control <sessionId> \
   --confirm
 ```
 
-The Broker revalidates endpoint identity and supplies its private process-bound capability. A bare force field or confirmation on a public SDK endpoint, ACP or MCP request does not grant this authority. This is an operator control, never a model `goal` tool operation.
+The Broker queries `runtime.capabilities` on the exact authenticated connection and requires `humanGoalStopVersion:1`, then revalidates endpoint identity and supplies its private process-bound capability. For an older host without this feature, the Broker returns `operator_control_unsupported` before dispatch; replacing only the Broker does not upgrade a live host. A bare force field or confirmation on a public SDK endpoint, ACP or MCP request does not grant this authority. This is an operator control, never a model `goal` tool operation.
+
+Durable cancellation must commit before terminal abort is dispatched. A cancellation persistence failure prevents abort dispatch and requires retrying the human stop. With `GJC_SDK_DISABLE=1` and no notification host, local TUI force-drop currently persists cancellation but reports execution termination as uncertain; it does not provide an independent owned-work abort coordinator.
 
 The shared human-stop operation records canonical cancellation and a ledger event, discards pending create requests, disables automatic continuation, drops the inline goal, demotes the workflow and reuses terminal abort with owned scope. Goals and receipts remain intact; unfinished goals are not marked complete. A cancelled run cannot be resumed or recreated by status, restore or compaction recovery; a new explicit start requires a new session. The response contains `cancelled:true` and an `execution` result. Require both `execution.turn:"stopped"` and `execution.ownedWork:"stopped"` for proven termination. `no_active_turn`, an unavailable abort, a timeout or uncertainty is not proof that owned work stopped. Independently requested work is not globally cancelled.
 

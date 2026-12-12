@@ -17158,18 +17158,20 @@ export class AgentSession {
 			logger.warn("Failed to publish human goal stop", { error: String(error) });
 		});
 		const abortOwned = this.#humanGoalStopAbort;
+		// Commit the restart fence before abort can terminate this process. A failed
+		// cancellation write must not dispatch terminal abort or report a durable stop.
+		await cancelUltragoalRun(cwd, sessionId);
 		const abort = Promise.resolve().then(
 			() =>
 				abortOwned?.(`goal-stop:${idempotencyKey}`) ?? { turn: "uncertain", reason: "terminal_abort_unavailable" },
 		);
-		// Observe rejection immediately while durable cancellation is being committed.
+		// Observe rejection immediately while the remaining goal state is cleared.
 		const abortResult = abort.catch(error => ({
 			turn: "uncertain",
 			reason: error instanceof Error ? error.message : String(error),
 		}));
 		const failures: unknown[] = [];
 		try {
-			await cancelUltragoalRun(cwd, sessionId);
 			await clearPendingGoalModeRequest(cwd, sessionId);
 		} catch (error) {
 			failures.push(error);

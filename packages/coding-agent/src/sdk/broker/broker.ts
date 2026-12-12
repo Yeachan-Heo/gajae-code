@@ -5710,6 +5710,15 @@ export class Broker {
 					: error("unavailable", "session endpoint is unavailable");
 			}
 			try {
+				if (operation === "mode.goal.operate") {
+					// Query the exact authenticated connection used for dispatch, not a cached
+					// Broker generation or the generic operator-abort capability.
+					const capabilities = objectRecord(await client.query("runtime.capabilities", {}));
+					const page = objectRecord(capabilities?.page);
+					const advertised = Array.isArray(page?.items) ? objectRecord(page.items[0]) : undefined;
+					if (capabilities?.ok !== true || advertised?.humanGoalStopVersion !== 1)
+						return error("operator_control_unsupported", "session host does not support durable human goal stop");
+				}
 				const currentAuthority = await this.#sessionControlAuthority(sessionId);
 				if (isBrokerResponse(currentAuthority)) return currentAuthority;
 				if (!sameSessionControlAuthority(authority, currentAuthority))

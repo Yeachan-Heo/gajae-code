@@ -362,6 +362,18 @@ describe("human-authoritative Ultragoal stop", () => {
 		for (const command of ["/goal pause", "/goal drop", "/goal drop --force"]) expect(message).toContain(command);
 	});
 
+	test("durable cancellation is committed before terminal abort can terminate the process", async () => {
+		const h = await harness();
+		let cancelledAtAbort: boolean | undefined;
+		h.session.registerHumanGoalStopAbort(async () => {
+			cancelledAtAbort =
+				(await readUltragoalPlan(h.root.path(), h.manager.getSessionId()))?.humanCancelled !== undefined;
+			return { turn: "stopped", ownedWork: "stopped" };
+		});
+		await h.session.forceDropGoal("durability-order");
+		expect(cancelledAtAbort).toBe(true);
+	});
+
 	test("unproven abort reports uncertainty while retaining durable cancellation", async () => {
 		const h = await harness();
 		h.session.registerHumanGoalStopAbort?.(async () => ({ turn: "uncertain", ownedWork: "uncertain" }));
