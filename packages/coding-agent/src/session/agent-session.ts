@@ -2630,6 +2630,7 @@ type QueueFollowUpOptions = {
 	sdkRunTokenInherited?: boolean;
 	onQueued?: (message: AgentMessage) => void;
 	scheduleNonAdmittedWake?: boolean;
+	reservationSignal?: AbortSignal;
 	onQueuedAfterAdmission?: (message: AgentMessage, cancelQueued: () => boolean) => void;
 	allowDuringSessionTransition?: boolean;
 	allowCancelAndSubmit?: boolean;
@@ -12481,15 +12482,11 @@ export class AgentSession {
 			timestamp: Date.now(),
 		};
 		this.#ensureTtsrResumePromise();
-		void this.#queueFollowUpAfterReservation(
-			message,
-			this.#getCustomMessageTextContent(message),
-			{
-				createDisplayEntry: false,
-				trackExternalFollowUp: false,
-			},
-			ttsrAbortSignal,
-		)
+		void this.#queueFollowUpAfterReservation(message, this.#getCustomMessageTextContent(message), {
+			createDisplayEntry: false,
+			trackExternalFollowUp: false,
+			reservationSignal: ttsrAbortSignal,
+		})
 			.then(() => {
 				if (this.#abortEpoch !== ttsrAbortEpoch || ttsrAbortSignal.aborted) {
 					this.#resolveTtsrResume();
@@ -18678,6 +18675,7 @@ export class AgentSession {
 				const queued = await this.#queueSteer(expandedText, options?.images, {
 					claimsGenuineUserIntent,
 					forceOneAtATime: true,
+					reservationSignal: admissionSignal,
 					onQueuedAfterAdmission,
 				});
 				await this.#finishQueuedPromptAcceptance(queued, workflowIntentDiff, options);
@@ -18702,6 +18700,7 @@ export class AgentSession {
 			const queued = await this.#queueSteer(expandedText, options?.images, {
 				claimsGenuineUserIntent,
 				forceOneAtATime: options.steerQueuePolicy === "sequential",
+				reservationSignal: pending ? admissionSignal : options.preflightSignal,
 				onQueuedAfterAdmission,
 			});
 			await this.#finishQueuedPromptAcceptance(queued, workflowIntentDiff, options);
@@ -18728,16 +18727,19 @@ export class AgentSession {
 			if (!options?.streamingBehavior) {
 				throw new AgentBusyError();
 			}
+			const reservationSignal = pending ? admissionSignal : options.preflightSignal;
 			const queued =
 				options.streamingBehavior === "followUp"
 					? await this.#queueFollowUpTextAfterReservation(expandedText, options?.images, {
 							forceOneAtATime: options.followUpQueuePolicy === "sequential",
 							claimsGenuineUserIntent,
+							reservationSignal,
 							onQueuedAfterAdmission,
 						})
 					: await this.#queueSteer(expandedText, options?.images, {
 							claimsGenuineUserIntent,
 							forceOneAtATime: options.steerQueuePolicy === "sequential",
+							reservationSignal,
 							onQueuedAfterAdmission,
 						});
 			await this.#finishQueuedPromptAcceptance(queued, workflowIntentDiff, options);
@@ -18763,16 +18765,19 @@ export class AgentSession {
 						? AbortSignal.any([this.#promptPreflightAbortController.signal, options.preflightSignal])
 						: this.#promptPreflightAbortController.signal;
 					admission.release();
+					const reservationSignal = pending ? admissionSignal : options.preflightSignal;
 					const queued =
 						options.streamingBehavior === "followUp"
 							? await this.#queueFollowUpTextAfterReservation(expandedText, options?.images, {
 									forceOneAtATime: options.followUpQueuePolicy === "sequential",
 									claimsGenuineUserIntent,
+									reservationSignal,
 									onQueuedAfterAdmission,
 								})
 							: await this.#queueSteer(expandedText, options?.images, {
 									claimsGenuineUserIntent,
 									forceOneAtATime: options.steerQueuePolicy === "sequential",
+									reservationSignal,
 									onQueuedAfterAdmission,
 								});
 					await this.#finishQueuedPromptAcceptance(queued, workflowIntentDiff, options);
@@ -19962,6 +19967,7 @@ export class AgentSession {
 			onPromoted?: (promotion: { startsOwnRun?: boolean; removed?: boolean }) => void;
 			onQueuedRunStartFailed?: (failure: QueuedRunStartFailure) => void;
 			onQueued?: (message: AgentMessage) => void;
+			reservationSignal?: AbortSignal;
 			onQueuedAfterAdmission?: (message: AgentMessage, cancelQueued: () => boolean) => void;
 			external?: boolean;
 			sdkRunToken?: string;
@@ -20018,6 +20024,7 @@ export class AgentSession {
 					options?.onQueued?.(message);
 				},
 				onQueuedAfterAdmission: options?.onQueuedAfterAdmission,
+				reservationSignal: options?.reservationSignal,
 				allowDuringSessionTransition: options?.allowDuringSessionTransition,
 				allowCancelAndSubmit: options?.allowCancelAndSubmit,
 			});
@@ -20269,8 +20276,10 @@ export class AgentSession {
 		message: AgentMessage,
 		displayText: string,
 		options?: QueueFollowUpOptions,
-		reservationSignal?: AbortSignal,
 	): Promise<QueuedFollowUpOwner> {
+		// A Preparing row can be withdrawn while an older SDK reservation owns the head.
+		// Cancel before publishing any display entry or installing queue metadata.
+		const reservationSignal = options?.reservationSignal;
 		if (reservationSignal?.aborted) throw promptPreflightCancelledError();
 		const transitionGeneration = this.#coordinatorPersistGeneration;
 		const reservationEpoch = ++this.#followUpReservationEpoch;
@@ -20777,8 +20786,8 @@ export class AgentSession {
 						sdkRunToken: this.#activeSdkRunToken,
 						sdkRunTokenInherited: true,
 						onPromoted: options.onQueuedPromoted,
+						reservationSignal: options.preflightSignal,
 					},
-					options.preflightSignal,
 				);
 				// Bind cancellation signal to queued follow-up so an aborted preflight prevents execution
 				// (review P2 issue #7321)
@@ -20824,8 +20833,8 @@ export class AgentSession {
 					trackExternalFollowUp: false,
 					sdkRunToken: this.#activeSdkRunToken,
 					onPromoted: options?.onQueuedPromoted,
+					reservationSignal: options?.preflightSignal,
 				},
-				options?.preflightSignal,
 			);
 			// Bind abort signal to the queued custom-message follow-up (review P2 #7321).
 			this.#bindPreflightAbortCancellation(options?.preflightSignal, queuedFollowUp);

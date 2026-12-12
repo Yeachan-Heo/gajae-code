@@ -893,6 +893,41 @@ describe("AgentSession concurrent prompt guard", () => {
 		expect(session.getPendingNextTurnMessagesForTests()).toHaveLength(1);
 	});
 
+	it("withdraws a follow-up behind an SDK reservation before publishing its display row", async () => {
+		await createSession();
+		const first = session.prompt("live turn");
+		await waitFor(() => session.agent.state.isStreaming);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const older = session.sendUserMessage("older", {
+			deliverAs: "followUp",
+			onPreflightAcceptCommit: () => {
+				entered.resolve();
+				return release.promise;
+			},
+		});
+		try {
+			await entered.promise;
+			const withdrawal = new AbortController();
+			const original = session.prompt("original", {
+				streamingBehavior: "followUp",
+				preflightSignal: withdrawal.signal,
+			});
+			withdrawal.abort();
+			const edited = session.prompt("edited", { streamingBehavior: "followUp" });
+			release.resolve();
+			await expect(original).rejects.toMatchObject({ name: "PromptPreflightCancelledError" });
+			await Promise.all([older, edited]);
+			expect(session.getQueuedMessageEntries().map(entry => entry.text)).toEqual(["older", "edited"]);
+			expect(session.agent.snapshotFollowUp()).toHaveLength(2);
+		} finally {
+			release.resolve();
+			session.clearQueue();
+			await session.abort();
+			await first.catch(() => {});
+		}
+	});
+
 	it("counts steering and follow-up entries as drainable while hidden context coexists", async () => {
 		await createSession();
 

@@ -800,6 +800,33 @@ describe("pending model switch submissions (#8340)", () => {
 		);
 	});
 
+	it("dispatches only the edited content once after dequeuing a Preparing follow-up", async () => {
+		const h = await start("queue", true);
+		const sending = h.submit();
+		await h.submitted.promise;
+		h.releaseTool.resolve();
+		await h.preflightEntered.promise;
+		try {
+			expect(h.live.getQueuedMessageEntries()).toEqual([
+				expect.objectContaining({ label: "Preparing", text: sentinel }),
+			]);
+			h.controller.handleDequeue();
+			expect(h.editor.getText()).toBe(sentinel);
+			h.editor.setText(`${sentinel} edited`);
+		} finally {
+			h.releasePreflight.resolve();
+			await sending;
+		}
+		expect(h.editor.getText()).toBe(`${sentinel} edited`);
+		await h.controller.handleFollowUp();
+		expect(h.live.getQueuedMessageEntries()).toHaveLength(0);
+		const delivered = h.agent.state.messages.filter(
+			m => m.role === "user" && JSON.stringify(m.content).includes(sentinel),
+		);
+		expect(delivered).toHaveLength(1);
+		expect(JSON.stringify(delivered[0])).toContain(`${sentinel} edited`);
+	});
+
 	it("preflight cancellation preserves both the submitted image and a newer draft attachment", async () => {
 		const h = await start("queue", true);
 		const submitted = { type: "image" as const, data: "submitted", mimeType: "image/png" };
