@@ -46,6 +46,8 @@ import type { ParsedIrcMessage } from "./utils/irc-message";
 export type TranscriptRebuildPolicy = "replace-identity" | "reconcile-same-transcript";
 export type CompactionQueuedMessage = {
 	text: string;
+	/** Editor handback only; normal delivery uses the input hook's result in text. */
+	originalText?: string;
 	mode: "steer" | "followUp";
 	followUpQueuePolicy?: "sequential";
 	/** Composer steers stay one per poll even under `steeringMode: "all"`. */
@@ -69,6 +71,7 @@ export type ComposerSubmissionOptions = Readonly<{
 	ownsComposer: boolean;
 	editor: CustomEditor;
 }>;
+export type CompactionQueueOptions = ComposerSubmissionOptions & { originalText?: string };
 
 export function canApplyComposerSubmission(
 	options: ComposerSubmissionOptions | undefined,
@@ -303,7 +306,7 @@ export interface InteractiveModeContext {
 	showNewVersionNotification(newVersion: string): void;
 	clearEditor(): void;
 	updatePendingMessagesDisplay(): void;
-	queueCompactionMessage(text: string, mode: "steer" | "followUp", options?: ComposerSubmissionOptions): void;
+	queueCompactionMessage(text: string, mode: "steer" | "followUp", options?: CompactionQueueOptions): void;
 	flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void>;
 	flushPendingBashComponents(): void;
 	setWorkingMessage(message?: string): void;

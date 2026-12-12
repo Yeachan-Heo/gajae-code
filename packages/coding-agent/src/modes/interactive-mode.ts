@@ -138,6 +138,7 @@ import { type RegisterTranscriptItem, TranscriptItemRegistry, transcriptItemId }
 import {
 	type ActivityIndicatorStopOptions,
 	type CompactionQueuedMessage,
+	type CompactionQueueOptions,
 	type ComposerSubmissionOptions,
 	canApplyComposerSubmission,
 	type InteractiveModeContext,
@@ -2332,7 +2333,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#uiHelpers.updatePendingMessagesDisplay();
 	}
 
-	queueCompactionMessage(text: string, mode: "steer" | "followUp", options?: ComposerSubmissionOptions): void {
+	queueCompactionMessage(text: string, mode: "steer" | "followUp", options?: CompactionQueueOptions): void {
 		this.#uiHelpers.queueCompactionMessage(text, mode, options);
 	}
 

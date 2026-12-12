@@ -385,7 +385,13 @@ async function runScenario(
 			mode.editor.setText('newer draft [image 1] source="/tmp/[image 1].png"');
 			mode.pendingImages = [{ ...images[0], data: "bmV3ZXI=" }];
 		}
-		if (options.queue) ctx.compactionQueuedMessages.push({ text: "queued during compaction", mode: options.queue });
+		if (options.queue) {
+			ctx.compactionQueuedMessages.push({
+				text: "prefix: queued during compaction",
+				originalText: "queued during compaction",
+				mode: options.queue,
+			});
+		}
 		let next = activity.promise;
 		if (options.allowCompaction || options.hookVeto) compactRelease.resolve();
 		else press();

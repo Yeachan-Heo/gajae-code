@@ -22,7 +22,7 @@ import { UserMessageComponent } from "../../modes/components/user-message";
 import { theme } from "../../modes/theme/theme";
 import {
 	type CompactionQueuedMessage,
-	type ComposerSubmissionOptions,
+	type CompactionQueueOptions,
 	canApplyComposerSubmission,
 	type InteractiveModeContext,
 	type IrcArrivalSnapshot,
@@ -1135,8 +1135,11 @@ export class UiHelpers {
 		}
 	}
 
-	queueCompactionMessage(text: string, mode: "steer" | "followUp", options?: ComposerSubmissionOptions): void {
+	queueCompactionMessage(text: string, mode: "steer" | "followUp", options?: CompactionQueueOptions): void {
 		const entry: CompactionQueuedMessage = { text, mode };
+		if (options?.originalText !== undefined && options.originalText !== text) {
+			entry.originalText = options.originalText;
+		}
 		// A composer steer keeps the same one-per-poll delivery it would have had
 		// without compaction: the mark has to survive the park/replay round trip.
 		if (mode === "steer") {

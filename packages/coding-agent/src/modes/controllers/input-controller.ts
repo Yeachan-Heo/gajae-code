@@ -1358,7 +1358,11 @@ export class InputController {
 				this.ctx.showStatus("Compaction in progress. Retry after it completes to send images.");
 				return;
 			}
-			this.ctx.queueCompactionMessage(text, "steer", composer);
+			this.ctx.queueCompactionMessage(
+				text,
+				"steer",
+				originalDraft ? { ...composer, originalText: originalDraft.text } : composer,
+			);
 			this.#titleQueuedCompactionText(text);
 			return;
 		}
@@ -2097,6 +2101,7 @@ export class InputController {
 			}
 			// The extension await let the user keep typing; only an untouched composer is cleared.
 			this.ctx.queueCompactionMessage(text, "followUp", {
+				originalText: draft,
 				ownsComposer: this.#composerStillHolds(draft, pendingImages),
 				editor: this.ctx.editor,
 			});
@@ -2198,8 +2203,9 @@ export class InputController {
 		}
 
 		this.ctx.locallySubmittedUserSignatures.delete(`${queuedText}\u00000`);
-		this.#invalidateImagesForRestoredText(queuedText);
-		this.ctx.editor.setText(queuedText);
+		const draft = compactionQueued?.originalText ?? queuedText;
+		this.#invalidateImagesForRestoredText(draft);
+		this.ctx.editor.setText(draft);
 		this.ctx.updatePendingMessagesDisplay();
 		return 1;
 	}
@@ -2207,7 +2213,7 @@ export class InputController {
 	restoreQueuedMessagesToEditor(options?: { abort?: boolean; currentText?: string }): number {
 		this.ctx.locallySubmittedUserSignatures.clear();
 		const { steering, followUp } = this.ctx.session.clearQueue();
-		const compactionQueued = (this.ctx.compactionQueuedMessages ?? []).map(entry => entry.text);
+		const compactionQueued = (this.ctx.compactionQueuedMessages ?? []).map(entry => entry.originalText ?? entry.text);
 		this.ctx.compactionQueuedMessages = [];
 		const allQueued = [...steering, ...followUp, ...compactionQueued];
 		if (allQueued.length === 0) {

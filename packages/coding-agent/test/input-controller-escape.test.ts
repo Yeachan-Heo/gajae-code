@@ -18,6 +18,7 @@ import type {
 	InteractiveModeContext,
 	SubmittedUserInput,
 } from "@gajae-code/coding-agent/modes/types";
+import { UiHelpers } from "@gajae-code/coding-agent/modes/utils/ui-helpers";
 import { AgentSession, type AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import {
@@ -1937,6 +1938,33 @@ describe("InputController command palette", () => {
 		expect(ctx.pendingImages).toEqual([successorImage]);
 		expect(editor.addToHistory).not.toHaveBeenCalled();
 	});
+	for (const mode of ["steer", "followUp"] as const) {
+		it(`reapplies the input hook only once after cancelling a compaction ${mode}`, async () => {
+			const { ctx, editor, spies } = createContext();
+			const helpers = new UiHelpers(ctx);
+			ctx.compactionQueuedMessages = [];
+			ctx.queueCompactionMessage = helpers.queueCompactionMessage.bind(helpers);
+			const emitInput = vi.fn(async (text: string) => ({ text: `prefix: ${text}` }));
+			Object.assign(ctx.session, {
+				isCompacting: true,
+				extensionRunner: { hasHandlers: () => true, getShortcuts: () => [], emitInput },
+			});
+			const controller = new InputController(ctx);
+			controller.setupKeyHandlers();
+			const composer = { ownsComposer: true, editor: ctx.editor };
+			editor.setText("check status");
+			if (mode === "steer") await controller.submitText(editor.getText(), composer);
+			else await controller.handleFollowUp();
+			expect(ctx.compactionQueuedMessages[0]).toMatchObject({ text: "prefix: check status", mode });
+			expect(editor.getText()).toBe("");
+			editor.onEscape?.();
+			expect(editor.getText()).toBe("check status");
+			Object.assign(ctx.session, { isCompacting: false });
+			await controller.submitText(editor.getText(), composer);
+			expect(emitInput).toHaveBeenCalledTimes(2);
+			expect(spies.startPendingSubmission.mock.calls[0]?.[0]).toMatchObject({ text: "prefix: check status" });
+		});
+	}
 	it("preserves successor composer state for transformed streaming and compaction paths", async () => {
 		for (const mode of ["streaming", "compacting"] as const) {
 			const { ctx, editor, spies } = createContext();
@@ -1978,6 +2006,7 @@ describe("InputController command palette", () => {
 				expect(spies.prompt).toHaveBeenCalledTimes(1);
 			} else {
 				expect(queueCompactionMessage).toHaveBeenCalledWith("transformed prompt", "steer", {
+					originalText: "/delayed",
 					ownsComposer: false,
 					editor,
 				});
