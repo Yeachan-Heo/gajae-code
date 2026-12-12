@@ -137,6 +137,13 @@ class FixtureAgent implements Agent {
 			}
 			case "slow-session":
 				return { stopReason: "end_turn" };
+			case "null-prompt-result": {
+				await this.#send(sessionId, {
+					sessionUpdate: "agent_message_chunk",
+					content: { type: "text", text: "partial reply" },
+				});
+				return null as unknown as PromptResponse;
+			}
 			case "chunk-then-silence": {
 				// One update, then silence: the re-armed idle budget must still expire.
 				await this.#send(sessionId, {

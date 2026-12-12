@@ -458,6 +458,21 @@ describe("devin session lifecycle", () => {
 		}
 	});
 
+	test("ends a null ACP prompt result as an error", async () => {
+		const state = new Map<string, ProviderSessionState>();
+		try {
+			const stream = streamDevinAcp(devinModel(), userContext("hello"), {
+				...fixtureTurn("null-prompt-result"),
+				providerSessionState: state,
+			});
+			const result = await Promise.race([stream.result(), Bun.sleep(2000).then(() => null)]);
+			expect(result?.stopReason).toBe("error");
+			expect(result?.errorMessage).toContain("invalid session/prompt response");
+		} finally {
+			closeAll(state);
+		}
+	});
+
 	test("keeps an active turn alive on a gap-based idle budget", async () => {
 		// 8 updates 120ms apart (~1s of activity) with a 400ms idle budget: only a
 		// gap-based budget lets the turn finish, a whole-turn deadline would not.

@@ -835,8 +835,8 @@ class DevinAcpBridge implements ProviderSessionState {
 			// A child that never answers `session/prompt` must not park `#runTurn` forever,
 			// or a disposable bridge could never be reaped.
 			void promptCall.catch(() => undefined);
-			const response = await Promise.race([
-				promptCall,
+			const outcome = await Promise.race([
+				promptCall.then(response => ({ response })),
 				turn.cancellation.then(async () => {
 					// Grace for the cancelled agent to answer `session/cancel` before a
 					// disposable child is reaped; a hung agent still unwinds after this bound.
@@ -846,7 +846,7 @@ class DevinAcpBridge implements ProviderSessionState {
 			]);
 			// A cancel that raced the prompt settles the stream first; never rewrite the
 			// terminal state of a turn that has already been published.
-			if (response === null || turn.settled) return;
+			if (outcome === null || turn.settled) return;
 			closeTextBlock(turn);
 			closeThinkingBlock(turn);
 			if (options?.signal?.aborted) {
@@ -854,7 +854,10 @@ class DevinAcpBridge implements ProviderSessionState {
 				settleTurn(turn, "aborted");
 				return;
 			}
-			output.stopReason = devinAcpStopReason(response.stopReason);
+			if (outcome.response === null) {
+				throw new Error("Devin ACP returned an invalid session/prompt response: expected an object, got null.");
+			}
+			output.stopReason = devinAcpStopReason(outcome.response.stopReason);
 			if (output.stopReason === "length") {
 				output.errorMessage = "Devin ended the turn at its own turn or token limit.";
 			}

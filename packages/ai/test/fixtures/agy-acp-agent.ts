@@ -430,6 +430,11 @@ new AgentSideConnection(
 					});
 				};
 
+				if (activeText.includes("[null-prompt-result]")) {
+					await sendText("partial reply");
+					return null as unknown as PromptResponse;
+				}
+
 				if (activeText.includes("[crash]")) {
 					process.stderr.write("fatal simulated crash\n");
 					process.exit(17);

@@ -1956,10 +1956,13 @@ class AntigravityAcpBridge implements ProviderSessionState {
 			const promptCall = this.#connection!.prompt({ sessionId: session.id, prompt: blocks });
 			void promptCall.catch(() => undefined);
 			this.#inFlightPrompt = { promise: promptCall, sessionId: session.id };
-			const response = await Promise.race([promptCall, turn.cancellation.then(() => null)]);
+			const outcome = await Promise.race([
+				promptCall.then(response => ({ response })),
+				turn.cancellation.then(() => null),
+			]);
 			this.#inFlightPrompt = null;
-			if (response === null || turn.settled) {
-				if (response === null) this.#stopChildIfMatches(procAtTurn);
+			if (outcome === null || turn.settled) {
+				if (outcome === null) this.#stopChildIfMatches(procAtTurn);
 				return;
 			}
 			closeTextBlock(turn);
@@ -1971,8 +1974,13 @@ class AntigravityAcpBridge implements ProviderSessionState {
 				settleTurn(turn, cancelReason ? "error" : "aborted");
 				return;
 			}
-			applyUsageFromPrompt(turn, response, this.#lastUsageUpdateUsed);
-			output.stopReason = agyAcpStopReason(response.stopReason);
+			if (outcome.response === null) {
+				throw new Error(
+					"Antigravity ACP returned an invalid session/prompt response: expected an object, got null.",
+				);
+			}
+			applyUsageFromPrompt(turn, outcome.response, this.#lastUsageUpdateUsed);
+			output.stopReason = agyAcpStopReason(outcome.response.stopReason);
 			if (output.stopReason === "length") {
 				output.errorMessage = "Antigravity ended the turn at its own turn or token limit.";
 			}
@@ -2270,6 +2278,9 @@ class AntigravityAcpBridge implements ProviderSessionState {
 			if (cancelReason) turn.output.errorMessage = errorMessage(cancelReason);
 			settleTurn(turn, cancelReason ? "error" : "aborted");
 			return;
+		}
+		if (outcome.response === null) {
+			throw new Error("Antigravity ACP returned an invalid session/prompt response: expected an object, got null.");
 		}
 		applyUsageFromPrompt(turn, outcome.response, this.#lastUsageUpdateUsed);
 		turn.output.stopReason = agyAcpStopReason(outcome.response.stopReason);
