@@ -1,0 +1,230 @@
+import { Database } from "bun:sqlite";
+import { expect, test } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { AuthStorage, closeModelCache, readModelCache, SqliteAuthCredentialStore } from "@gajae-code/ai/core";
+import { ModelRegistry } from "../src/config/model-registry";
+import { resolveCliModel } from "../src/config/model-resolver";
+import { Settings } from "../src/config/settings";
+
+const cli = path.resolve(import.meta.dir, "../src/cli.ts");
+async function snapshot(root: string): Promise<Record<string, string>> {
+	const result: Record<string, string> = {};
+	for (const entry of await fs.readdir(root, { withFileTypes: true })) {
+		const full = path.join(root, entry.name);
+		if (entry.isDirectory()) {
+			result[`${entry.name}/`] = "directory";
+			for (const [name, value] of Object.entries(await snapshot(full))) result[`${entry.name}/${name}`] = value;
+		} else result[entry.name] = Buffer.from(await Bun.file(full).bytes()).toString("base64");
+	}
+	return result;
+}
+async function run(home: string, args: string[]) {
+	const child = Bun.spawn(
+		[
+			process.execPath,
+			cli,
+			"sdk",
+			"model",
+			"resolve",
+			...args,
+			"--json",
+			"--agent-dir",
+			path.join(home, "agent"),
+			"--cwd",
+			home,
+		],
+		{
+			cwd: home,
+			env: { PATH: process.env.PATH, HOME: home, TMPDIR: "/tmp", BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" },
+			stdout: "pipe",
+			stderr: "pipe",
+		},
+	);
+	const [stdout, stderr, code] = await Promise.all([
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+		child.exited,
+	]);
+	expect(stderr).toBe("");
+	return { code, value: JSON.parse(stdout) };
+}
+async function fixture(available: boolean, action: (home: string) => Promise<void>) {
+	const home = await fs.mkdtemp(path.join(os.tmpdir(), "sdk-model-resolve-"));
+	try {
+		await fs.mkdir(path.join(home, "agent"));
+		if (available) {
+			const db = path.join(home, "agent/models.db");
+			readModelCache("openai", 1000, Date.now, db);
+			closeModelCache(db);
+		}
+		await action(home);
+	} finally {
+		await fs.rm(home, { recursive: true, force: true });
+	}
+}
+
+test("canonical, alias, qualified and fuzzy selectors resolve without writing HOME", async () => {
+	await fixture(false, async home => {
+		const before = await snapshot(home);
+		for (const selector of ["openai/gpt-4o", "gpt-4o", "sonnet", "gpt-4o-m"]) {
+			const { code, value } = await run(home, [selector]);
+			expect(code).toBe(0);
+			expect(value.status).toBe("resolved");
+			expect(value.cache_status).toBe("unavailable");
+			expect(value.model).toEqual(expect.any(String));
+			expect(value.provider).toEqual(expect.any(String));
+			expect(value.candidates).toContainEqual({ provider: value.provider, model: value.model });
+			if (selector === "openai/gpt-4o") {
+				expect(value.provider).toBe("openai");
+				expect(value.model).toBe("gpt-4o");
+				expect(value.fuzzy).toBe(false);
+				expect(value.multiple).toBe(false);
+			}
+			if (selector === "gpt-4o-m") {
+				expect(value.fuzzy).toBe(true);
+				expect(value.multiple).toBe(true);
+			}
+		}
+		expect(await snapshot(home)).toEqual(before);
+	});
+});
+for (const available of [false, true])
+	test(`unknown selector with cache available=${available}`, async () => {
+		await fixture(available, async home => {
+			const before = await snapshot(home);
+			const { code, value } = await run(home, ["missing-provider/no-such-model"]);
+			expect(code).toBe(available ? 1 : 0);
+			if (available) {
+				expect(value.schema).toBe("gjc.command-error");
+				expect(value.error.code).toBe("unknown_selector");
+			} else {
+				expect(value.status).toBe("unverified");
+				expect(value.message).toContain("cache");
+			}
+			expect(value.cache_status).toBe(available ? "available" : "unavailable");
+			expect(await snapshot(home)).toEqual(before);
+		});
+	});
+
+test("profiles use shared bindings, explicit models win, fallback stays unverified", async () => {
+	await fixture(true, async home => {
+		await Bun.write(
+			path.join(home, "agent/models.yml"),
+			`profiles:\n  single:\n    required_providers: []\n    model_mapping:\n      default: openai/gpt-4o\n  chain:\n    required_providers: []\n    model_mapping:\n      default: [openai/gpt-4o, anthropic/claude-sonnet-4-5]\n`,
+		);
+		const before = await snapshot(home);
+		const builtin = await run(home, ["--profile", "codex-eco"]);
+		expect(builtin.value.status).toBe("resolved");
+		expect(builtin.value.provider).toBe("openai-codex");
+		expect(builtin.value.model).toBe("gpt-6-luna");
+		expect(builtin.value.thinking_level).toBe("low");
+		const single = await run(home, ["--profile", "single"]);
+		expect(single.code).toBe(0);
+		expect(single.value.status).toBe("resolved");
+		expect(single.value.model).toBe("gpt-4o");
+		const explicit = await run(home, ["openai/gpt-4o-mini", "--profile", "chain"]);
+		expect(explicit.value.status).toBe("resolved");
+		expect(explicit.value.model).toBe("gpt-4o-mini");
+		const chain = await run(home, ["--profile", "chain"]);
+		expect(chain.code).toBe(0);
+		expect(chain.value.status).toBe("unverified");
+		expect(chain.value.message).toContain("credential");
+		const unknown = await run(home, ["--profile", "absent-profile"]);
+		expect(unknown.code).toBe(1);
+		expect(unknown.value.error.code).toBe("unknown_profile");
+		expect(await snapshot(home)).toEqual(before);
+	});
+});
+
+test("active WAL and SHM remain byte-for-byte unchanged", async () => {
+	await fixture(false, async home => {
+		await Bun.write(path.join(home, "agent/models.db-wal"), "active wal");
+		await Bun.write(path.join(home, "agent/models.db-shm"), "active shm");
+		const before = await snapshot(home);
+		expect((await run(home, ["missing/model"])).value.status).toBe("unverified");
+		expect(await snapshot(home)).toEqual(before);
+	});
+});
+
+test("invalid profile registry is unverified, never silently replaced by bundled models", async () => {
+	await fixture(true, async home => {
+		await Bun.write(path.join(home, "agent/models.yml"), "profiles: [invalid]\n");
+		const before = await snapshot(home);
+		const result = await run(home, ["openai/gpt-4o"]);
+		expect(result.code).toBe(0);
+		expect(result.value.status).toBe("unverified");
+		expect(result.value.message).toContain("registry");
+		expect(await snapshot(home)).toEqual(before);
+	});
+});
+
+test("help and usage retain public envelopes without writing HOME", async () => {
+	await fixture(false, async home => {
+		const before = await snapshot(home);
+		const help = await run(home, ["--help"]);
+		expect(help.code).toBe(0);
+		expect(help.value.schema).toBe("gjc.command-help");
+		const invalidHelp = await run(home, ["--help", "--help-page", "999999"]);
+		expect(invalidHelp.code).toBe(2);
+		expect(invalidHelp.value.schema).toBe("gjc.command-error");
+		const usage = await run(home, []);
+		expect(usage.code).toBe(2);
+		expect(usage.value.schema).toBe("gjc.command-error");
+		expect(await snapshot(home)).toEqual(before);
+	});
+});
+
+test("fresh HOME alias choice matches the unchanged session model resolver", async () => {
+	await fixture(false, async home => {
+		const auth = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
+		const agentDir = path.join(home, "agent");
+		const settings = await Settings.loadReadonly({ agentDir, cwd: home });
+		const registry = new ModelRegistry(auth, path.join(agentDir, "models.yml"), settings, {
+			agentDir,
+			automaticRefresh: false,
+			readModelCache: () => null,
+		});
+		try {
+			for (const selector of ["gpt-4o", "sonnet", "gpt-4o-m", "openrouter/openai/gpt-4o:extended", "sonnet:high"]) {
+				const expected = resolveCliModel({ cliModel: selector, modelRegistry: registry });
+				expect(expected.model).toBeDefined();
+				const result = await run(home, [selector]);
+				expect(result.value.status).toBe("resolved");
+				expect(result.value.provider).toBe(expected.model!.provider);
+				expect(result.value.model).toBe(expected.model!.id);
+				expect(result.value.candidates).toContainEqual({
+					provider: expected.model!.provider,
+					model: expected.model!.id,
+				});
+			}
+		} finally {
+			await registry.dispose();
+			auth.close();
+		}
+	});
+});
+
+for (const source of ["local", "remote"])
+	test(`${source} auth source defers multi-provider ranking without opening credentials`, async () => {
+		await fixture(false, async home => {
+			if (source === "local")
+				await Bun.write(path.join(home, "agent/agent.db"), "not a database; must not be opened");
+			else
+				await Bun.write(
+					path.join(home, "agent/config.yml"),
+					"auth:\n  broker:\n    url: http://127.0.0.1:1\n    token: must-not-be-sent\n",
+				);
+			const before = await snapshot(home);
+			const result = await run(home, ["gpt-4o"]);
+			expect(result.code).toBe(0);
+			expect(result.value.status).toBe("unverified");
+			expect(result.value.reason).toBe("ranking_depends_on_credential_provenance");
+			expect(result.value.candidates.length).toBeGreaterThan(1);
+			const qualified = await run(home, ["openai/gpt-4o"]);
+			expect(qualified.value.status).toBe("resolved");
+			expect(qualified.value.model).toBe("gpt-4o");
+			expect(await snapshot(home)).toEqual(before);
+		});
+	});

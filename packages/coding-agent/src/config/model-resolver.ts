@@ -1601,6 +1601,37 @@ export interface ResolveCliModelResult {
 	error: string | undefined;
 }
 
+/** Explain matching without changing the CLI resolver's deterministic selection. */
+export function cliModelMatchEvidence(
+	selector: string,
+	modelRegistry: CliModelRegistry,
+): {
+	fuzzy: boolean;
+	multiple: boolean;
+	candidates: { provider: string; model: string }[];
+} {
+	const models = modelRegistry.getAll();
+	const options = { modelRegistry, allowInvalidThinkingSelectorFallback: false };
+	const resolved = resolveSelector(selector.trim(), models, options);
+	const pattern = resolved.explicitThinkingLevel
+		? splitSelectorThinkingSuffix(selector.trim()).selector
+		: selector.trim();
+	const context = buildPreferenceContext(models, undefined);
+	const exact = findStrictExactModelMatch(pattern, models, context, options);
+	const fuzzy = !exact && Boolean(findFuzzyModelMatch(pattern, models, context));
+	const matches = models.flatMap(model => {
+		const single = [model];
+		const match = exact
+			? findStrictExactModelMatch(pattern, single, context, options)
+			: fuzzy
+				? findFuzzyModelMatch(pattern, single, context)
+				: findGlobMatch(pattern, single, context);
+		return match ? [match] : [];
+	});
+	const candidates = matches.map(model => ({ provider: model.provider, model: model.id }));
+	return { fuzzy: !exact, multiple: candidates.length > 1, candidates };
+}
+
 /** Resolve a single model from CLI flags through the staged selector resolver. */
 export function resolveCliModel(options: {
 	cliProvider?: string;

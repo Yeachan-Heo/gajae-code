@@ -26,6 +26,15 @@ process.title = APP_NAME;
 
 /** Run the CLI with argv excluding process.argv prefix. */
 export async function runCli(argv: string[]): Promise<void> {
+	// Model preflight bypasses ordinary startup: no recovery, sessions or logging files.
+	if (argv[0] === "sdk" && argv[1] !== "diagnostics") {
+		const { scanPublicCommand } = await import("./cli/public-command-entry");
+		if (scanPublicCommand("sdk", argv.slice(1)).descriptor.command[1] === "model") {
+			const { runSdkModelCli } = await import("./sdk/cli/model-cli");
+			await runSdkModelCli(argv.slice(1));
+			return;
+		}
+	}
 	// Exact-token diagnostics selector, ahead of every effectful branch. A private
 	// worker marker AFTER this prefix is a diagnostics usage error, never a worker
 	// dispatch; a private marker BEFORE it is not a diagnostics invocation at all
