@@ -4735,10 +4735,13 @@ async function handleHandoffUnlocked(
 		const retryCalleeState = calleeRead.value;
 		// Apply return cleanup for backward handoff (UG->RP) to clear reverse edge,
 		// matching the main path logic to prevent cycle detection errors on re-entry.
-		let normalizedExistingCaller = existingCaller;
-		if (caller === "ultragoal" && workflowCallee === "ralplan") {
-			normalizedExistingCaller = normalizeUltragoalRalplanReturnLineage(existingCaller);
-		}
+		const needsReturnCleanup =
+			caller === "ultragoal" &&
+			workflowCallee === "ralplan" &&
+			(Object.hasOwn(existingCaller, "handoff_from") || Object.hasOwn(existingCaller, "upstream_handoff_at"));
+		const normalizedExistingCaller = needsReturnCleanup
+			? normalizeUltragoalRalplanReturnLineage(existingCaller)
+			: existingCaller;
 		await syncHandoffRetryProjection({
 			cwd,
 			sessionId,
@@ -4752,10 +4755,8 @@ async function handleHandoffUnlocked(
 			turnId,
 			handoffAt: retryAt,
 		});
-		// Persist the normalized caller state to the canonical mode-state file.
-		// This ensures the stale reverse edge (handoff_from: ralplan for UG->RP) is cleared
-		// in the on-disk ultragoal state, preventing cycle detection errors on re-entry.
-		if (caller === "ultragoal" && workflowCallee === "ralplan") {
+		// A canonical write advances the revision and appends an audit entry even on an exact retry.
+		if (needsReturnCleanup) {
 			const callerReceiptForWrite = isPlainObject(normalizedExistingCaller.receipt)
 				? normalizedExistingCaller.receipt
 				: undefined;

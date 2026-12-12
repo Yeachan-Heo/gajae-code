@@ -3258,6 +3258,17 @@ describe("gjc state handoff regression: lineage cleanup (#8330)", () => {
 			expect(ugAfterRetry.handoff_from).toBeUndefined();
 			expect(ugAfterRetry.upstream_handoff_at).toBeUndefined();
 			expect(await readJson(rpPath)).toEqual(callee);
+
+			const auditCount = async () => {
+				const entries = Bun.JSONL.parse(await Bun.file(auditPath(cwd, sessionId)).text()) as { paths?: string[] }[];
+				return entries.filter(entry => entry.paths?.includes(ugPath)).length;
+			};
+			const countAfterCleanup = await auditCount();
+			expect(countAfterCleanup).toBeGreaterThan(0);
+			const repeated = await runNativeStateCommand(args, cwd);
+			expect(repeated.status, repeated.stderr).toBe(0);
+			expect((await readJson(ugPath))!.state_revision).toBe(ugAfterRetry.state_revision);
+			expect(await auditCount()).toBe(countAfterCleanup);
 		});
 	});
 
