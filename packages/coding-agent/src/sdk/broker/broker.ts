@@ -2402,6 +2402,7 @@ export class Broker {
 				lifecycleIdentity,
 				existingBindingMac,
 				existingBindingMac ?? requestBindingMac,
+				admission.parent ? admission.ownerSessionId : undefined,
 			);
 			if (decision.kind === "owner") {
 				setOwner(true);
@@ -2421,7 +2422,12 @@ export class Broker {
 			if (modelError) {
 				const raced = authority.claim(lifecycleIdentity);
 				if (raced === undefined) return modelError;
-				decision = await authority.claimOrJoin(lifecycleIdentity, undefined, requestBindingMac);
+				decision = await authority.claimOrJoin(
+					lifecycleIdentity,
+					undefined,
+					requestBindingMac,
+					admission.parent ? admission.ownerSessionId : undefined,
+				);
 				if (decision.kind === "owner") {
 					setOwner(true);
 					return modelError;
@@ -2433,10 +2439,20 @@ export class Broker {
 					admission.modelId ?? null,
 					admission.modelPreset ?? null,
 				);
-				decision = await authority.claimOrJoin(lifecycleIdentity, bindingMac, requestBindingMac);
+				decision = await authority.claimOrJoin(
+					lifecycleIdentity,
+					bindingMac,
+					requestBindingMac,
+					admission.parent ? admission.ownerSessionId : undefined,
+				);
 			}
 		}
 		if (!decision) return error("spawn_failed", "session.spawn admission could not be durably established");
+		if (decision.kind === "capacity")
+			return error(
+				"capacity",
+				`Hosted child cap ${decision.cap} reached for this root. Close an existing child and wait for confirmed host release to free a slot; finishing its turn does not free a slot.`,
+			);
 		if (decision.kind === "managed_key_conflict")
 			return error("idempotency_conflict", "idempotency key is reserved by a managed task.dag attempt");
 		if (decision.kind === "idempotency_conflict")

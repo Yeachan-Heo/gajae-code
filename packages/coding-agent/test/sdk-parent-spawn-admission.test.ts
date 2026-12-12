@@ -11,7 +11,7 @@ import { createParentCapabilityGrant, type ParentCapabilityChallenge } from "../
 import type { BrokerConnectionIdentity, ParentConnectionLease } from "../src/sdk/broker/parent-connections";
 import { processIncarnation } from "../src/sdk/broker/process-incarnation";
 import type { IndexedSession } from "../src/sdk/broker/session-index";
-import { SpawnAuthorityStore } from "../src/sdk/broker/spawn-authority";
+import { HOSTED_CHILDREN_PER_ROOT, SpawnAuthorityStore } from "../src/sdk/broker/spawn-authority";
 import { SdkClient } from "../src/sdk/client/client";
 import { SessionSdkHost } from "../src/sdk/host/host";
 import type { SessionSdkTransport } from "../src/sdk/host/session-runtime";
@@ -334,6 +334,125 @@ async function fixture(mode: "supported" | "unsupported" | "missing" = "supporte
 }
 
 describe("connection-owned parent spawn admission", () => {
+	it("counts idle and starting hosts before seed; cap rejection names the limit and release action", async () => {
+		const f = await fixture();
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const original = SpawnAuthorityStore.prototype.persistTransition;
+		let hold = false;
+		const transition = spyOn(SpawnAuthorityStore.prototype, "persistTransition").mockImplementation(async function (
+			this: SpawnAuthorityStore,
+			identity,
+			update,
+			authorize,
+		) {
+			const result = await original.call(this, identity, update, authorize);
+			if (hold && update.to === "substrate_starting") {
+				hold = false;
+				entered.resolve();
+				await release.promise;
+			}
+			return result;
+		});
+		try {
+			for (let i = 0; i < HOSTED_CHILDREN_PER_ROOT - 1; i++) await f.spawn(`idle-${i}`);
+			hold = true;
+			const starting = f.spawn("starting");
+			await entered.promise;
+			await expect(f.spawn("excess")).rejects.toMatchObject({
+				code: "capacity",
+				message: expect.stringContaining(`cap ${HOSTED_CHILDREN_PER_ROOT}`),
+			});
+			await expect(f.spawn("excess")).rejects.toMatchObject({
+				message: expect.stringContaining("Close an existing child"),
+			});
+			expect(f.counts.seeds).toBe(HOSTED_CHILDREN_PER_ROOT - 1);
+			release.resolve();
+			await starting;
+			// Replaying an existing seed neither consumes another slot nor sends another seed.
+			await f.spawn("idle-0");
+			expect(f.counts.seeds).toBe(HOSTED_CHILDREN_PER_ROOT);
+		} finally {
+			release.resolve();
+			transition.mockRestore();
+			await f.dispose();
+		}
+	});
+
+	it("reuses the last slot after close-on-install-failure", async () => {
+		const f = await fixture();
+		try {
+			for (let i = 0; i < HOSTED_CHILDREN_PER_ROOT - 1; i++) await f.spawn(`idle-${i}`);
+			f.setMode("unsupported");
+			await expect(f.spawn("failed-install")).rejects.toMatchObject({ code: "spawn_failed" });
+			expect(f.counts.closes).toBe(1);
+			f.setMode("supported");
+			await f.spawn("replacement");
+			await expect(f.spawn("excess")).rejects.toMatchObject({ code: "capacity" });
+			expect(f.counts.seeds).toBe(HOSTED_CHILDREN_PER_ROOT);
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("serializes root reservations across concurrent admissions and reopen; closing retains its slot", async () => {
+		const f = await fixture();
+		try {
+			await f.spawn();
+			const source = (await f.store()).listAuthorities()[0]!;
+			const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-cap-"));
+			const key = await getBrokerIdentityKey(root);
+			const store = new SpawnAuthorityStore(root, key);
+			await store.open();
+			const attempts = await Promise.all(
+				Array.from({ length: HOSTED_CHILDREN_PER_ROOT + 1 }, (_, i) =>
+					store.claimOrJoin(`slot-${i}`, "a".repeat(64), "a".repeat(64), "root"),
+				),
+			);
+			expect(attempts.filter(value => value.kind === "owner")).toHaveLength(HOSTED_CHILDREN_PER_ROOT);
+			expect(attempts.at(-1)).toEqual({ kind: "capacity", cap: HOSTED_CHILDREN_PER_ROOT });
+			const claim = store.claim("slot-0")!;
+			await store.persistTransition("slot-0", {
+				claimId: claim.claimId,
+				from: "prepared",
+				to: "substrate_starting",
+				childId: source.childId,
+			});
+			const authority = { ...source, ownerSessionId: "root", claimId: claim.claimId, lifecycleIdentity: "slot-0" };
+			await store.persistTransition("slot-0", {
+				claimId: claim.claimId,
+				from: "substrate_starting",
+				to: "authority_active",
+				childId: source.childId,
+				authority,
+			});
+			await store.persistAuthority("slot-0", {
+				...authority,
+				closeState: "close_requested",
+				closeRequestedAt: authority.updatedAt + 1,
+				updatedAt: authority.updatedAt + 1,
+			});
+			const reopened = new SpawnAuthorityStore(root, key);
+			await reopened.open();
+			expect(await reopened.claimOrJoin("excess", "a".repeat(64), "a".repeat(64), "root")).toEqual({
+				kind: "capacity",
+				cap: HOSTED_CHILDREN_PER_ROOT,
+			});
+			await reopened.persistAuthority("slot-0", {
+				...reopened.authority("slot-0")!,
+				closeState: "closed",
+				closedAt: authority.updatedAt + 2,
+				updatedAt: authority.updatedAt + 2,
+			});
+			expect((await reopened.claimOrJoin("replacement", "a".repeat(64), "a".repeat(64), "root")).kind).toBe("owner");
+			expect((await reopened.claimOrJoin("independent", "a".repeat(64), "a".repeat(64), "other-root")).kind).toBe(
+				"owner",
+			);
+		} finally {
+			await f.dispose();
+		}
+	});
+
 	it("enters the existing driver only after context install; refuses every pre-install control and replay", async () => {
 		const f = await fixture();
 		try {

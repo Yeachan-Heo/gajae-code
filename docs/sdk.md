@@ -258,6 +258,15 @@ credential-free execution snapshot. Payload owner IDs or capabilities cannot
 select authority. Admission enters the existing durable spawn driver; it does
 not grant master authority or introduce another launcher.
 
+The Broker admits at most **four hosted children per root parent**. Its serialized
+durable claim reserves a slot before launch or seed, including starting children
+without a registered endpoint. Idle, uncertain and closing hosts retain slots
+across Broker restart; finishing a turn does not free one. Capacity rejection
+names the cap and instructs the caller to close a child and wait for confirmed
+host release. Proven close, including close after failed context installation,
+releases a reusable slot. Same-key replay does not consume another slot. Nested
+enrollment remains disabled, so the enrolled top-level parent is the root.
+
 The parent launch path inherits only an explicit platform environment allowlist,
 not Broker provider keys, auth-broker tokens or arbitrary environment values.
 The child starts with an inherited-context-required barrier: controls other than
@@ -286,8 +295,8 @@ installation shuts down after its own ten-second installation deadline.
 
 This is additive internal wire only, not a public operation/schema or wire-version
 change. The native positive path depends on #8378 (`parent_capability_verify_v1`
-and `inherited_context_install_v1`); an older native host fails closed. Finite
-root admission budgets, exact run-scoped seed cancellation after handoff, concrete
+and `inherited_context_install_v1`); an older native host fails closed. Exact
+run-scoped seed cancellation after handoff, concrete
 Router child capabilities and production session/tool integration remain separate
 work. The current tests distinguish real loopback transport and AgentSession tool
 guards from injected substrate/provider fixtures; they are not separate-host
