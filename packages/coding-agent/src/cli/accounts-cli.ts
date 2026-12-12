@@ -17,6 +17,7 @@ import {
 	selectOrganizationMatches,
 } from "@gajae-code/ai/core";
 import { getAgentDir } from "@gajae-code/utils";
+import { ConfigDirectoryError } from "../config/machine-identity";
 import { ModelRegistry } from "../config/model-registry";
 import { type RawSettings, Settings, type SettingsAtomicPatch } from "../config/settings";
 import { discoverAuthStorage } from "../sdk/session";
@@ -57,6 +58,7 @@ class AccountsCommandError extends Error {
 	}
 }
 export function toAccountsCommandError(error: unknown): AccountsCommandError | undefined {
+	if (error instanceof ConfigDirectoryError) return new AccountsCommandError(error.operatorMessage);
 	if (isSqliteCorruptionError(error)) return new AccountsCommandError(CREDENTIAL_STORE_UNREADABLE_MESSAGE);
 	if (error instanceof OAuthCredentialSelectorError) return new AccountsCommandError(error.message);
 	return undefined;

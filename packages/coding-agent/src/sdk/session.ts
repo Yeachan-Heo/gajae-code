@@ -58,6 +58,7 @@ import { loadCapability, reset as resetCapabilities } from "../capability";
 import { type Rule, ruleCapability, setActiveRules } from "../capability/rule";
 import type { SourceMeta } from "../capability/types";
 import { AUTOROUTING_INACTIVE_WARNING } from "../config/autorouting-contract";
+import { asConfigDatabaseError } from "../config/machine-identity";
 import {
 	isSessionCredentialPinBlocking,
 	ModelProfileCredentialError,
@@ -856,12 +857,19 @@ export async function discoverAuthStorage(
 		return rejectDuplicateCredentialPreferences(await reloadDiscoveredAuthStorage(storage), agentDir);
 	}
 	const dbPath = getAgentDbPath(agentDir);
-	const storage = await AuthStorage.create(dbPath, {
-		configValueResolver: resolveConfigValue,
-		sourceLabel: `local ${dbPath}`,
-		credentialRankingMode,
-		credentialPreferences,
-	});
+	let storage: AuthStorage;
+	try {
+		storage = await AuthStorage.create(dbPath, {
+			configValueResolver: resolveConfigValue,
+			sourceLabel: `local ${dbPath}`,
+			credentialRankingMode,
+			credentialPreferences,
+		});
+	} catch (error) {
+		// A read-only home (or agent dir) fails here first at startup (#8074). With an
+		// existing database the denial surfaces as a SQLite code instead of an errno.
+		throw (await asConfigDatabaseError(error, dbPath)) ?? error;
+	}
 	return rejectDuplicateCredentialPreferences(await reloadDiscoveredAuthStorage(storage), agentDir);
 }
 
