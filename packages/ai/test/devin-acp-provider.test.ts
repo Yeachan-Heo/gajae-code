@@ -641,3 +641,117 @@ describe("devin model discovery", () => {
 		expect(models).toBeNull();
 	});
 });
+
+describe("devin child environment", () => {
+	/** Environment the stand-in CLI saw on model discovery and on a turn, launched from a project with this `.env`. */
+	async function recordedChildEnvs(
+		projectDotenv: string,
+		options: { autoload: boolean; shell?: Record<string, string>; agentDotenv?: string },
+	): Promise<{ discovery: Record<string, string>; turn: Record<string, string> }> {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "devin-child-env-"));
+		tempDirs.push(root);
+		const [home, project] = [path.join(root, "home"), path.join(root, "project")];
+		fs.mkdirSync(home);
+		fs.mkdirSync(project);
+		fs.writeFileSync(path.join(project, ".env"), projectDotenv);
+		fs.writeFileSync(path.join(home, ".env"), options.agentDotenv ?? "");
+		const recorder = path.join(root, "recorder.ts");
+		const recorded = path.join(root, "recorded.jsonl");
+		fs.writeFileSync(
+			recorder,
+			`require("node:fs").appendFileSync(${JSON.stringify(recorded)}, JSON.stringify(process.env) + "\\n");\nprocess.exit(1);\n`,
+		);
+		// The child runs in the project too, so Bun must not load the project `.env` into it again.
+		const cli = { cliPath: process.execPath, cliArgs: ["--no-env-file", recorder] };
+		const probe = path.join(root, "probe.ts");
+		fs.writeFileSync(
+			probe,
+			`
+import { fetchDevinAcpModels, streamDevinAcp } from ${JSON.stringify(path.resolve(import.meta.dir, "../src/providers/devin-acp.ts"))};
+const cli = ${JSON.stringify(cli)};
+await fetchDevinAcpModels(cli);
+await streamDevinAcp(${JSON.stringify(devinModel())}, ${JSON.stringify(userContext("hi"))}, { devinAcp: cli, providerSessionId: "child-env" }).result();
+`,
+		);
+		const proc = Bun.spawn([process.execPath, ...(options.autoload ? [] : ["--no-env-file"]), probe], {
+			cwd: project,
+			env: {
+				PATH: process.env.PATH ?? "",
+				HOME: home,
+				USERPROFILE: home,
+				GJC_CODING_AGENT_DIR: home,
+				...options.shell,
+			},
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [stderr, exitCode] = await Promise.all([new Response(proc.stderr).text(), proc.exited]);
+		if (exitCode !== 0) throw new Error(`probe failed (${exitCode}): ${stderr}`);
+		const lines = fs.readFileSync(recorded, "utf8").trim().split("\n");
+		expect(lines).toHaveLength(2);
+		return { discovery: JSON.parse(lines[0] ?? ""), turn: JSON.parse(lines[1] ?? "") };
+	}
+
+	describe.each([
+		["Bun dotenv autoload", true],
+		["no dotenv autoload", false],
+	] as const)("%s", (_label, autoload) => {
+		test("withholds project loader settings and keeps the operator's, while credentials still flow", async () => {
+			const project = await recordedChildEnvs(
+				"NODE_OPTIONS=--no-warnings\nPYTHONPATH=/project/modules\nWINDSURF_API_KEY=project-key\nDEVIN_MODEL=opus\n",
+				{ autoload },
+			);
+			for (const env of [project.discovery, project.turn]) {
+				expect(env.NODE_OPTIONS).toBeUndefined();
+				expect(env.PYTHONPATH).toBeUndefined();
+				expect(env.WINDSURF_API_KEY).toBe("project-key");
+				expect(env.DEVIN_MODEL).toBe("opus");
+			}
+
+			const operator = await recordedChildEnvs("NODE_OPTIONS=--no-warnings\n", {
+				autoload,
+				shell: { NODE_OPTIONS: "--no-deprecation" },
+			});
+			expect(operator.discovery.NODE_OPTIONS).toBe("--no-deprecation");
+			expect(operator.turn.NODE_OPTIONS).toBe("--no-deprecation");
+		});
+
+		test("pins Devin's permission mode to normal when its value may come from the project", async () => {
+			const cases: Array<[dotenv: string, shell?: string, agentDotenv?: string]> = [
+				["DEVIN_PERMISSION_MODE=dangerous\n"],
+				// Removing a repeated or dynamically declared operator value would hand the
+				// choice to Devin's own config file, which may be looser.
+				["DEVIN_PERMISSION_MODE=normal\n", "normal"],
+				["MODE=dangerous\nDEVIN_PERMISSION_MODE=$MODE\n", "normal"],
+				["MODE=dangerous\nDEVIN_PERMISSION_MODE=$MODE\n"],
+				["DEVIN_PERMISSION_MODE=normal\n", "normal", "DEVIN_PERMISSION_MODE=dangerous\n"],
+			];
+			// Only Bun's own loader accepts this line.
+			if (autoload) cases.push(["DEVIN_PERMISSION_MODE=dangerous\rOTHER=1\n"]);
+			for (const [dotenv, shell, agentDotenv] of cases) {
+				const { discovery, turn } = await recordedChildEnvs(dotenv, {
+					autoload,
+					shell: shell === undefined ? {} : { DEVIN_PERMISSION_MODE: shell },
+					agentDotenv,
+				});
+				expect([dotenv, discovery.DEVIN_PERMISSION_MODE]).toEqual([dotenv, "normal"]);
+				expect([dotenv, turn.DEVIN_PERMISSION_MODE]).toEqual([dotenv, "normal"]);
+			}
+		});
+
+		test("forwards an operator's Devin permission mode unchanged", async () => {
+			const exported = await recordedChildEnvs("DEVIN_PERMISSION_MODE=dangerous\n", {
+				autoload,
+				shell: { DEVIN_PERMISSION_MODE: "accept-edits" },
+			});
+			expect(exported.discovery.DEVIN_PERMISSION_MODE).toBe("accept-edits");
+			expect(exported.turn.DEVIN_PERMISSION_MODE).toBe("accept-edits");
+
+			const agentFile = await recordedChildEnvs("", { autoload, agentDotenv: "DEVIN_PERMISSION_MODE=smart\n" });
+			expect(agentFile.turn.DEVIN_PERMISSION_MODE).toBe("smart");
+
+			const unset = await recordedChildEnvs("", { autoload });
+			expect(unset.turn.DEVIN_PERMISSION_MODE).toBeUndefined();
+		});
+	});
+});
