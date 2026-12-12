@@ -1304,6 +1304,12 @@ export class Editor implements Component, Focusable {
 			return;
 		}
 
+		// A visible popup owns cancellation even when undo or Tab shares the key.
+		if (this.isShowingAutocomplete() && Editor.isAutocompleteCancelKey(data)) {
+			this.#cancelAutocomplete(true);
+			return;
+		}
+
 		// Undo
 		if (kb.matches(data, "tui.editor.undo")) {
 			this.#applyUndo();
@@ -1316,13 +1322,8 @@ export class Editor implements Component, Focusable {
 
 		// Handle autocomplete special keys first (but don't block other input)
 		if (this.#autocompleteState && this.#autocompleteList) {
-			// Escape - cancel autocomplete
-			if (kb.matches(data, "tui.select.cancel")) {
-				this.#cancelAutocomplete(true);
-				return;
-			}
 			// Let the autocomplete list handle navigation and selection
-			else if (
+			if (
 				kb.matches(data, "tui.select.up") ||
 				kb.matches(data, "tui.select.down") ||
 				kb.matches(data, "tui.select.pageUp") ||
@@ -3239,6 +3240,11 @@ https://github.com/EsotericSoftware/spine-runtimes/actions/runs/19536643416/job/
 		if (notifyCancel && wasAutocompleting) {
 			this.onAutocompleteCancel?.();
 		}
+	}
+
+	/** Ctrl+C belongs to the app even when it is also bound to selection cancellation. */
+	static isAutocompleteCancelKey(data: string): boolean {
+		return !matchesKey(data, "ctrl+c") && getKeybindings().matches(data, "tui.select.cancel");
 	}
 
 	isShowingAutocomplete(): boolean {

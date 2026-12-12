@@ -2,9 +2,9 @@ import { afterEach, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentSideConnection } from "@agentclientprotocol/sdk";
 import packageJson from "../package.json" with { type: "json" };
 import { AcpAgent } from "../src/modes/acp/acp-agent";
+import type { AcpClientPeer } from "../src/modes/acp/acp-connection";
 import { writeBrokerDiscovery } from "../src/sdk/broker/discovery";
 
 type TestServer = {
@@ -80,7 +80,7 @@ test("AcpAgent detects broker endpoint changes (both url AND token) and reconnec
 
 	// Create AcpAgent and make first request to verify initial connection works
 	const controller1 = new AbortController();
-	const agent = new AcpAgent({ signal: controller1.signal } as unknown as AgentSideConnection, { agentDir });
+	const agent = new AcpAgent({ signal: controller1.signal } as unknown as AcpClientPeer, { agentDir });
 	try {
 		const initialListResult = await bounded(agent.listSessions({}), "initial list sessions");
 		expect(initialListResult).toMatchObject({ sessions: [] });
@@ -234,7 +234,7 @@ test("AcpAgent detects broker token changes even on the same port", async () => 
 
 	// Create AcpAgent and make first request
 	const controller2 = new AbortController();
-	const agent = new AcpAgent({ signal: controller2.signal } as unknown as AgentSideConnection, { agentDir });
+	const agent = new AcpAgent({ signal: controller2.signal } as unknown as AcpClientPeer, { agentDir });
 	try {
 		const initialListResult = await bounded(agent.listSessions({}), "initial list sessions");
 		expect(initialListResult).toMatchObject({ sessions: [] });
@@ -327,7 +327,7 @@ test("AcpAgent never reacquires a broker connection when disposal overlaps a req
 	});
 
 	const controller = new AbortController();
-	const agent = new AcpAgent({ signal: controller.signal } as unknown as AgentSideConnection, { agentDir });
+	const agent = new AcpAgent({ signal: controller.signal } as unknown as AcpClientPeer, { agentDir });
 	await bounded(agent.listSessions({}), "initial list sessions");
 	expect(opened).toBe(1);
 
@@ -405,7 +405,7 @@ test("AcpAgent drops the cached connection while broker discovery is absent and 
 	await publishBroker(agentDir, first, "token-first");
 
 	const controller = new AbortController();
-	const agent = new AcpAgent({ signal: controller.signal } as unknown as AgentSideConnection, { agentDir });
+	const agent = new AcpAgent({ signal: controller.signal } as unknown as AcpClientPeer, { agentDir });
 	try {
 		await bounded(agent.listSessions({}), "initial list sessions");
 		expect(firstFrames).toBe(1);
@@ -445,7 +445,7 @@ test("AcpAgent keeps the cached connection when broker discovery is unreadable",
 	await publishBroker(agentDir, broker, "token-only");
 
 	const controller = new AbortController();
-	const agent = new AcpAgent({ signal: controller.signal } as unknown as AgentSideConnection, { agentDir });
+	const agent = new AcpAgent({ signal: controller.signal } as unknown as AcpClientPeer, { agentDir });
 	try {
 		await bounded(agent.listSessions({}), "initial list sessions");
 
@@ -477,7 +477,7 @@ test("AcpAgent keeps the cached connection when a live broker's discovery heartb
 	await publishBroker(agentDir, broker, "token-live");
 
 	const controller = new AbortController();
-	const agent = new AcpAgent({ signal: controller.signal } as unknown as AgentSideConnection, { agentDir });
+	const agent = new AcpAgent({ signal: controller.signal } as unknown as AcpClientPeer, { agentDir });
 	try {
 		await bounded(agent.listSessions({}), "initial list sessions");
 

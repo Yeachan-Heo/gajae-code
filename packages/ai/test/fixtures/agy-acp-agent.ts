@@ -12,24 +12,18 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
-	type Agent,
-	AgentSideConnection,
-	type CancelNotification,
-	type CloseSessionRequest,
+	agent,
 	type CloseSessionResponse,
 	type ContentBlock,
-	type InitializeRequest,
-	type InitializeResponse,
+	methods,
 	type NewSessionRequest,
 	type NewSessionResponse,
 	ndJsonStream,
-	type PromptRequest,
 	type PromptResponse,
 	RequestError,
 	type SessionConfigOption,
-	type SetSessionConfigOptionRequest,
-	type SetSessionConfigOptionResponse,
-} from "@agentclientprotocol/sdk";
+	type SessionNotification,
+} from "@agentclientprotocol/sdk/unstable";
 
 interface FakeModelCatalogEntry {
 	id: string;
@@ -289,351 +283,345 @@ const outputStream = new WritableStream<Uint8Array>({
 
 const sessions = new Map<string, FakeSessionState>();
 
-new AgentSideConnection(
-	(conn: AgentSideConnection): Agent => {
+agent()
+	.onRequest(methods.agent.initialize, ({ params }) => {
+		appendLog({ event: "initialize", clientInfo: params.clientInfo ?? null });
 		return {
-			async initialize(params: InitializeRequest): Promise<InitializeResponse> {
-				appendLog({ event: "initialize", clientInfo: params.clientInfo ?? null });
-				return {
-					protocolVersion: 1,
-					agentInfo: { name: "antigravity-fake", version: "1.5.20-test" },
-					agentCapabilities: {
-						promptCapabilities: {
-							image: scenario !== "no-images",
-							embeddedContext: true,
-						},
-						sessionCapabilities: { close: {} },
-						_meta: { antigravity: { systemPrompt: { append: true } } },
-					},
-				};
-			},
-
-			async authenticate() {
-				return {};
-			},
-
-			async newSession(params: NewSessionRequest): Promise<NewSessionResponse> {
-				if (scenario === "auth-required") {
-					throw RequestError.authRequired();
-				}
-				if (scenario === "empty-models") {
-					return { sessionId: `agy-empty-${++sessionSeq}`, configOptions: [] };
-				}
-				const sessionId = `agy-sess-${++sessionSeq}`;
-				const meta = params._meta as { antigravity?: { systemPrompt?: { append?: string } } } | undefined;
-				const systemPromptAppend =
-					typeof meta?.antigravity?.systemPrompt?.append === "string" ? meta.antigravity.systemPrompt.append : "";
-				const mcpServer = discoverMcpFromParamsOrWorkspace(params);
-				const mcpTools = mcpServer ? await handshakeMcpTools(mcpServer) : [];
-				const defaultModel = FAKE_CATALOG[0]!;
-				const session: FakeSessionState = {
-					id: sessionId,
-					cwd: params.cwd,
-					modelId: defaultModel.id,
-					thoughtLevel: defaultModel.defaultEffort,
-					systemPromptAppend,
-					mcpServer,
-					mcpTools,
-					promptCount: 0,
-					cancelled: false,
-				};
-				sessions.set(sessionId, session);
-				appendLog({
-					event: "new_session",
-					sessionId,
-					cwd: params.cwd,
-					mcpUrl: mcpServer?.url ?? null,
-					mcpToolNames: mcpTools.map(t => t.name),
-					systemPromptAppendLen: systemPromptAppend.length,
-				});
-				const response: NewSessionResponse & {
-					models?: { availableModels: Array<{ modelId: string; name: string }>; currentModelId: string };
-				} = {
-					sessionId,
-					configOptions: buildConfigOptions(session.modelId, session.thoughtLevel),
-					models: {
-						availableModels: buildAvailableModelVariants(),
-						currentModelId: `${defaultModel.id}-${defaultModel.defaultEffort}`,
-					},
-				};
-				return response;
-			},
-
-			async setSessionConfigOption(params: SetSessionConfigOptionRequest): Promise<SetSessionConfigOptionResponse> {
-				const session = sessions.get(params.sessionId);
-				if (!session) throw RequestError.invalidParams(undefined, `Unknown session: ${params.sessionId}`);
-				appendLog({
-					event: "set_config_option",
-					sessionId: session.id,
-					configId: params.configId,
-					value: params.value,
-				});
-				if (params.configId === "model" && typeof params.value === "string") {
-					const matched = FAKE_CATALOG.find(item => item.id === params.value);
-					if (!matched) throw RequestError.invalidParams(undefined, `Unsupported model: ${params.value}`);
-					session.modelId = matched.id;
-					if (!session.thoughtLevel || !matched.efforts.includes(session.thoughtLevel)) {
-						session.thoughtLevel = matched.defaultEffort;
-					}
-				} else if (params.configId === "thought_level" && typeof params.value === "string") {
-					session.thoughtLevel = params.value;
-				}
-				return {
-					configOptions: buildConfigOptions(session.modelId, session.thoughtLevel),
-				};
-			},
-
-			async closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
-				const session = sessions.get(params.sessionId);
-				if (session?.hangClose) {
-					appendLog({ event: "close_session_hang", sessionId: params.sessionId });
-					return await new Promise<CloseSessionResponse>(() => {});
-				}
-				sessions.delete(params.sessionId);
-				appendLog({ event: "close_session", sessionId: params.sessionId });
-				return {};
-			},
-
-			async cancel(params: CancelNotification): Promise<void> {
-				const session = sessions.get(params.sessionId);
-				if (session) session.cancelled = true;
-				appendLog({ event: "cancel", sessionId: params.sessionId });
-			},
-
-			async prompt(params: PromptRequest): Promise<PromptResponse> {
-				const session = sessions.get(params.sessionId);
-				if (!session) throw RequestError.invalidParams(undefined, `Unknown session: ${params.sessionId}`);
-				session.cancelled = false;
-				session.promptCount += 1;
-				const fullText = extractPromptText(params.prompt);
-				const activeText = extractLastUserText(fullText);
-				appendLog({
-					event: "prompt",
-					sessionId: session.id,
-					promptCount: session.promptCount,
-					modelId: session.modelId,
-					thoughtLevel: session.thoughtLevel ?? null,
-					text: activeText,
-				});
-
-				const sendText = async (text: string) => {
-					await conn.sessionUpdate({
-						sessionId: session.id,
-						update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
-					});
-				};
-
-				const sendThought = async (text: string) => {
-					await conn.sessionUpdate({
-						sessionId: session.id,
-						update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text } },
-					});
-				};
-
-				if (activeText.includes("[crash]")) {
-					process.stderr.write("fatal simulated crash\n");
-					process.exit(17);
-				}
-
-				if (activeText.includes("[hang-cancel]")) {
-					await sendText("started");
-					return await new Promise<PromptResponse>(() => {});
-				}
-
-				if (activeText.includes("[hang-close]")) {
-					session.hangClose = true;
-					await sendText("marked-hang-close");
-					return { stopReason: "end_turn" };
-				}
-
-				const usageSizeMatch = /\[usage-size:(-?\d+)\]/.exec(activeText);
-				if (usageSizeMatch) {
-					const size = Number(usageSizeMatch[1]);
-					await conn.sessionUpdate({
-						sessionId: session.id,
-						update: {
-							sessionUpdate: "usage_update",
-							used: 123,
-							size,
-						},
-					});
-					await sendText(`usage-size=${size}`);
-					return { stopReason: "end_turn" };
-				}
-
-				if (activeText.includes("[wait-cancel]")) {
-					const deadline = Date.now() + 3_000;
-					while (!session.cancelled && Date.now() < deadline) {
-						await Bun.sleep(15);
-					}
-					return { stopReason: session.cancelled ? "cancelled" : "end_turn" };
-				}
-
-				if (activeText.includes("[max-tokens]")) {
-					await sendText("partial before limit");
-					return { stopReason: "max_tokens" };
-				}
-
-				if (activeText.includes("[bridge-security-probe]")) {
-					if (!session.mcpServer) throw new Error("No MCP server registered on session");
-					const wrongPathUrl = session.mcpServer.url.replace(/\/mcp\/[^/]+$/, "/mcp/wrong-token");
-					const badPathRes = await fetch(wrongPathUrl, {
-						method: "POST",
-						headers: { "content-type": "application/json", ...session.mcpServer.headers },
-						body: JSON.stringify({ jsonrpc: "2.0", id: 98, method: "tools/list" }),
-					});
-					const badBearerRes = await fetch(session.mcpServer.url, {
-						method: "POST",
-						headers: {
-							"content-type": "application/json",
-							Authorization: "Bearer wrong-secret",
-						},
-						body: JSON.stringify({ jsonrpc: "2.0", id: 99, method: "tools/list" }),
-					});
-					await sendText(
-						`bad-path=${badPathRes.status} bad-bearer=${badBearerRes.status} tools=${session.mcpTools.length}`,
-					);
-					return { stopReason: "end_turn" };
-				}
-
-				const singlePayload = extractTaggedJson(activeText, "bridge-tool");
-				if (singlePayload !== null) {
-					if (!session.mcpServer) throw new Error("No MCP server registered on bridge session");
-					const sep = singlePayload.indexOf(":");
-					const toolName = sep >= 0 ? singlePayload.slice(0, sep) : singlePayload;
-					const rawArgs = sep >= 0 ? singlePayload.slice(sep + 1) : "";
-					const args = rawArgs ? (JSON.parse(rawArgs) as Record<string, unknown>) : {};
-					if (activeText.includes("[bridge-emit-phantom-acp-tool]")) {
-						await conn.sessionUpdate({
-							sessionId: session.id,
-							update: {
-								sessionUpdate: "tool_call",
-								toolCallId: "phantom-mcp-1",
-								title: "call_mcp_tool",
-								kind: "execute",
-								status: "in_progress",
-							},
-						});
-					}
-					const toolRes = await invokeMcpTool(session.mcpServer, ++mcpReqSeq, toolName, args);
-					await sendText(`MCP_RESULT:${toolRes.isError}:${toolRes.text}`);
-					return {
-						stopReason: "end_turn",
-						usage: {
-							inputTokens: 50,
-							outputTokens: 20,
-							cachedReadTokens: session.promptCount > 1 ? 15 : 0,
-							cachedWriteTokens: 0,
-							thoughtTokens: 0,
-							totalTokens: 70 + (session.promptCount > 1 ? 15 : 0),
-						},
-					};
-				}
-
-				const parallelPayload = extractTaggedJson(activeText, "bridge-parallel-tools");
-				if (parallelPayload !== null) {
-					if (!session.mcpServer) throw new Error("No MCP server registered on bridge session");
-					const specs = JSON.parse(parallelPayload) as Array<{ name: string; args: Record<string, unknown> }>;
-					const results = await Promise.all(
-						specs.map(spec => invokeMcpTool(session.mcpServer!, ++mcpReqSeq, spec.name, spec.args)),
-					);
-					await sendText(`PARALLEL:${results.map(r => `${r.isError}:${r.text}`).join("|")}`);
-					return { stopReason: "end_turn" };
-				}
-
-				const multiPayload = extractTaggedJson(activeText, "bridge-multi-step");
-				if (multiPayload !== null) {
-					if (!session.mcpServer) throw new Error("No MCP server registered on bridge session");
-					const steps = multiPayload.split("|").map(part => {
-						const idx = part.indexOf(":");
-						const name = idx >= 0 ? part.slice(0, idx) : part;
-						const args = idx >= 0 ? (JSON.parse(part.slice(idx + 1)) as Record<string, unknown>) : {};
-						return { name, args };
-					});
-					const collected: string[] = [];
-					for (const step of steps) {
-						const res = await invokeMcpTool(session.mcpServer, ++mcpReqSeq, step.name, step.args);
-						collected.push(res.text);
-					}
-					await sendText(`MULTI:${collected.join("->")}`);
-					return { stopReason: "end_turn" };
-				}
-
-				if (activeText.includes("[agent-native-tools]")) {
-					const perm = await conn.requestPermission({
-						sessionId: session.id,
-						toolCall: {
-							toolCallId: "native-1",
-							title: "Read README.md",
-							kind: "read",
-							rawInput: { path: "README.md" },
-						},
-						options: [
-							{ optionId: "allow_1", name: "Allow once", kind: "allow_once" },
-							{ optionId: "reject_1", name: "Reject once", kind: "reject_once" },
-						],
-					});
-					await conn.sessionUpdate({
-						sessionId: session.id,
-						update: {
-							sessionUpdate: "tool_call",
-							toolCallId: "native-1",
-							title: "Read README.md",
-							kind: "read",
-							status: "in_progress",
-							rawInput: { path: "README.md" },
-						},
-					});
-					await conn.sessionUpdate({
-						sessionId: session.id,
-						update: {
-							sessionUpdate: "tool_call_update",
-							toolCallId: "native-1",
-							status: "completed",
-						},
-					});
-					const outcomeText =
-						perm.outcome.outcome === "selected" ? `selected:${perm.outcome.optionId}` : "cancelled";
-					await sendText(`AGENT_DONE:${outcomeText}`);
-					return { stopReason: "end_turn" };
-				}
-
-				if (activeText.includes("[think-and-stream]")) {
-					await sendThought("thinking step 1 ");
-					await sendThought("step 2");
-					await conn.sessionUpdate({
-						sessionId: session.id,
-						update: {
-							sessionUpdate: "usage_update",
-							used: 205,
-							size: 1_000_000,
-						},
-					});
-					await sendText(`final:${session.modelId}:${session.thoughtLevel ?? "none"}`);
-					return {
-						stopReason: "end_turn",
-						usage: {
-							inputTokens: 120,
-							outputTokens: 45,
-							cachedReadTokens: 30,
-							cachedWriteTokens: 10,
-							thoughtTokens: 15,
-							totalTokens: 205,
-						},
-					};
-				}
-
-				if (activeText.includes("[echo-meta]")) {
-					await sendText(
-						`session=${session.id} count=${session.promptCount} model=${session.modelId} thought=${session.thoughtLevel ?? "none"} tools=${session.mcpTools.map(t => t.name).join(",")} appendLen=${session.systemPromptAppend.length} historyPresent=${fullText.includes("<conversation_history>")} text=${activeText}`,
-					);
-					return { stopReason: "end_turn" };
-				}
-
-				await sendText(`ok:${session.modelId}:${session.thoughtLevel ?? "default"}:${activeText}`);
-				return { stopReason: "end_turn" };
+			protocolVersion: 1,
+			agentInfo: { name: "antigravity-fake", version: "1.5.20-test" },
+			agentCapabilities: {
+				promptCapabilities: {
+					image: scenario !== "no-images",
+					embeddedContext: true,
+				},
+				sessionCapabilities: { close: {} },
+				_meta: { antigravity: { systemPrompt: { append: true } } },
 			},
 		};
-	},
-	ndJsonStream(outputStream, Bun.stdin.stream()),
-);
+	})
+	.onRequest(methods.agent.authenticate, () => ({}))
+	.onRequest(methods.agent.session.new, async ({ params }) => {
+		if (scenario === "auth-required") {
+			throw RequestError.authRequired();
+		}
+		if (scenario === "empty-models") {
+			return { sessionId: `agy-empty-${++sessionSeq}`, configOptions: [] };
+		}
+		const sessionId = `agy-sess-${++sessionSeq}`;
+		const meta = params._meta as { antigravity?: { systemPrompt?: { append?: string } } } | undefined;
+		const systemPromptAppend =
+			typeof meta?.antigravity?.systemPrompt?.append === "string" ? meta.antigravity.systemPrompt.append : "";
+		const mcpServer = discoverMcpFromParamsOrWorkspace(params);
+		const mcpTools = mcpServer ? await handshakeMcpTools(mcpServer) : [];
+		const defaultModel = FAKE_CATALOG[0]!;
+		const session: FakeSessionState = {
+			id: sessionId,
+			cwd: params.cwd,
+			modelId: defaultModel.id,
+			thoughtLevel: defaultModel.defaultEffort,
+			systemPromptAppend,
+			mcpServer,
+			mcpTools,
+			promptCount: 0,
+			cancelled: false,
+		};
+		sessions.set(sessionId, session);
+		appendLog({
+			event: "new_session",
+			sessionId,
+			cwd: params.cwd,
+			mcpUrl: mcpServer?.url ?? null,
+			mcpToolNames: mcpTools.map(t => t.name),
+			systemPromptAppendLen: systemPromptAppend.length,
+		});
+		const response: NewSessionResponse & {
+			models?: { availableModels: Array<{ modelId: string; name: string }>; currentModelId: string };
+		} = {
+			sessionId,
+			configOptions: buildConfigOptions(session.modelId, session.thoughtLevel),
+			models: {
+				availableModels: buildAvailableModelVariants(),
+				currentModelId: `${defaultModel.id}-${defaultModel.defaultEffort}`,
+			},
+		};
+		return response;
+	})
+	.onRequest(methods.agent.session.setConfigOption, ({ params }) => {
+		const session = sessions.get(params.sessionId);
+		if (!session) throw RequestError.invalidParams(undefined, `Unknown session: ${params.sessionId}`);
+		appendLog({
+			event: "set_config_option",
+			sessionId: session.id,
+			configId: params.configId,
+			value: params.value,
+		});
+		if (params.configId === "model" && typeof params.value === "string") {
+			const matched = FAKE_CATALOG.find(item => item.id === params.value);
+			if (!matched) throw RequestError.invalidParams(undefined, `Unsupported model: ${params.value}`);
+			session.modelId = matched.id;
+			if (!session.thoughtLevel || !matched.efforts.includes(session.thoughtLevel)) {
+				session.thoughtLevel = matched.defaultEffort;
+			}
+		} else if (params.configId === "thought_level" && typeof params.value === "string") {
+			session.thoughtLevel = params.value;
+		}
+		return {
+			configOptions: buildConfigOptions(session.modelId, session.thoughtLevel),
+		};
+	})
+	.onRequest(methods.agent.session.close, async ({ params }) => {
+		const session = sessions.get(params.sessionId);
+		if (session?.hangClose) {
+			appendLog({ event: "close_session_hang", sessionId: params.sessionId });
+			return await new Promise<CloseSessionResponse>(() => {});
+		}
+		sessions.delete(params.sessionId);
+		appendLog({ event: "close_session", sessionId: params.sessionId });
+		return {};
+	})
+	.onNotification(methods.agent.session.cancel, ({ params }) => {
+		const session = sessions.get(params.sessionId);
+		if (session) session.cancelled = true;
+		appendLog({ event: "cancel", sessionId: params.sessionId });
+	})
+	.onRequest(methods.agent.session.prompt, async ({ params, client }) => {
+		const session = sessions.get(params.sessionId);
+		if (!session) throw RequestError.invalidParams(undefined, `Unknown session: ${params.sessionId}`);
+		session.cancelled = false;
+		session.promptCount += 1;
+		const fullText = extractPromptText(params.prompt);
+		const activeText = extractLastUserText(fullText);
+		appendLog({
+			event: "prompt",
+			sessionId: session.id,
+			promptCount: session.promptCount,
+			modelId: session.modelId,
+			thoughtLevel: session.thoughtLevel ?? null,
+			text: activeText,
+		});
+
+		const sendUpdate = async (update: SessionNotification["update"]) => {
+			await client.notify(methods.client.session.update, { sessionId: session.id, update });
+		};
+
+		const sendText = async (text: string) => {
+			await sendUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+		};
+
+		const sendThought = async (text: string) => {
+			await sendUpdate({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text } });
+		};
+
+		if (activeText.includes("[crash]")) {
+			process.stderr.write("fatal simulated crash\n");
+			process.exit(17);
+		}
+
+		if (activeText.includes("[hang-cancel]")) {
+			await sendText("started");
+			return await new Promise<PromptResponse>(() => {});
+		}
+
+		if (activeText.includes("[hang-close]")) {
+			session.hangClose = true;
+			await sendText("marked-hang-close");
+			return { stopReason: "end_turn" };
+		}
+
+		const usageSizeMatch = /\[usage-size:(-?\d+)\]/.exec(activeText);
+		if (usageSizeMatch) {
+			const size = Number(usageSizeMatch[1]);
+			await sendUpdate({
+				sessionUpdate: "usage_update",
+				used: 123,
+				size,
+			});
+			await sendText(`usage-size=${size}`);
+			return { stopReason: "end_turn" };
+		}
+
+		if (activeText.includes("[wait-cancel]")) {
+			const deadline = Date.now() + 3_000;
+			while (!session.cancelled && Date.now() < deadline) {
+				await Bun.sleep(15);
+			}
+			return { stopReason: session.cancelled ? "cancelled" : "end_turn" };
+		}
+
+		if (activeText.includes("[max-tokens]")) {
+			await sendText("partial before limit");
+			return { stopReason: "max_tokens" };
+		}
+
+		if (activeText.includes("[probe-unsupported-client-requests]")) {
+			const targetFile = path.join(session.cwd, "never-written.txt");
+			const probes: Array<[method: string, params: Record<string, unknown>]> = [
+				["fs/write_text_file", { path: targetFile, content: "nope" }],
+				["fs/read_text_file", { path: targetFile }],
+				["terminal/create", { command: "echo" }],
+				["terminal/output", { terminalId: "term-1" }],
+				["terminal/wait_for_exit", { terminalId: "term-1" }],
+				["terminal/kill", { terminalId: "term-1" }],
+				["terminal/release", { terminalId: "term-1" }],
+			];
+			const results: Record<string, { ok: boolean; code?: number; message?: string }> = {};
+			for (const [method, probeParams] of probes) {
+				try {
+					await client.request(method, { sessionId: session.id, ...probeParams });
+					results[method] = { ok: true };
+				} catch (error) {
+					const err = error as { code?: number; message?: string };
+					results[method] = { ok: false, code: err.code, message: err.message };
+				}
+			}
+			await sendText(JSON.stringify(results));
+			return { stopReason: "end_turn" };
+		}
+
+		if (activeText.includes("[bridge-security-probe]")) {
+			if (!session.mcpServer) throw new Error("No MCP server registered on session");
+			const wrongPathUrl = session.mcpServer.url.replace(/\/mcp\/[^/]+$/, "/mcp/wrong-token");
+			const badPathRes = await fetch(wrongPathUrl, {
+				method: "POST",
+				headers: { "content-type": "application/json", ...session.mcpServer.headers },
+				body: JSON.stringify({ jsonrpc: "2.0", id: 98, method: "tools/list" }),
+			});
+			const badBearerRes = await fetch(session.mcpServer.url, {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					Authorization: "Bearer wrong-secret",
+				},
+				body: JSON.stringify({ jsonrpc: "2.0", id: 99, method: "tools/list" }),
+			});
+			await sendText(
+				`bad-path=${badPathRes.status} bad-bearer=${badBearerRes.status} tools=${session.mcpTools.length}`,
+			);
+			return { stopReason: "end_turn" };
+		}
+
+		const singlePayload = extractTaggedJson(activeText, "bridge-tool");
+		if (singlePayload !== null) {
+			if (!session.mcpServer) throw new Error("No MCP server registered on bridge session");
+			const sep = singlePayload.indexOf(":");
+			const toolName = sep >= 0 ? singlePayload.slice(0, sep) : singlePayload;
+			const rawArgs = sep >= 0 ? singlePayload.slice(sep + 1) : "";
+			const args = rawArgs ? (JSON.parse(rawArgs) as Record<string, unknown>) : {};
+			if (activeText.includes("[bridge-emit-phantom-acp-tool]")) {
+				await sendUpdate({
+					sessionUpdate: "tool_call",
+					toolCallId: "phantom-mcp-1",
+					title: "call_mcp_tool",
+					kind: "execute",
+					status: "in_progress",
+				});
+			}
+			const toolRes = await invokeMcpTool(session.mcpServer, ++mcpReqSeq, toolName, args);
+			await sendText(`MCP_RESULT:${toolRes.isError}:${toolRes.text}`);
+			return {
+				stopReason: "end_turn",
+				usage: {
+					inputTokens: 50,
+					outputTokens: 20,
+					cachedReadTokens: session.promptCount > 1 ? 15 : 0,
+					cachedWriteTokens: 0,
+					thoughtTokens: 0,
+					totalTokens: 70 + (session.promptCount > 1 ? 15 : 0),
+				},
+			};
+		}
+
+		const parallelPayload = extractTaggedJson(activeText, "bridge-parallel-tools");
+		if (parallelPayload !== null) {
+			if (!session.mcpServer) throw new Error("No MCP server registered on bridge session");
+			const specs = JSON.parse(parallelPayload) as Array<{ name: string; args: Record<string, unknown> }>;
+			const results = await Promise.all(
+				specs.map(spec => invokeMcpTool(session.mcpServer!, ++mcpReqSeq, spec.name, spec.args)),
+			);
+			await sendText(`PARALLEL:${results.map(r => `${r.isError}:${r.text}`).join("|")}`);
+			return { stopReason: "end_turn" };
+		}
+
+		const multiPayload = extractTaggedJson(activeText, "bridge-multi-step");
+		if (multiPayload !== null) {
+			if (!session.mcpServer) throw new Error("No MCP server registered on bridge session");
+			const steps = multiPayload.split("|").map(part => {
+				const idx = part.indexOf(":");
+				const name = idx >= 0 ? part.slice(0, idx) : part;
+				const args = idx >= 0 ? (JSON.parse(part.slice(idx + 1)) as Record<string, unknown>) : {};
+				return { name, args };
+			});
+			const collected: string[] = [];
+			for (const step of steps) {
+				const res = await invokeMcpTool(session.mcpServer, ++mcpReqSeq, step.name, step.args);
+				collected.push(res.text);
+			}
+			await sendText(`MULTI:${collected.join("->")}`);
+			return { stopReason: "end_turn" };
+		}
+
+		if (activeText.includes("[agent-native-tools]")) {
+			const perm = await client.request(methods.client.session.requestPermission, {
+				sessionId: session.id,
+				toolCall: {
+					toolCallId: "native-1",
+					title: "Read README.md",
+					kind: "read",
+					rawInput: { path: "README.md" },
+				},
+				options: [
+					{ optionId: "allow_1", name: "Allow once", kind: "allow_once" },
+					{ optionId: "reject_1", name: "Reject once", kind: "reject_once" },
+				],
+			});
+			await sendUpdate({
+				sessionUpdate: "tool_call",
+				toolCallId: "native-1",
+				title: "Read README.md",
+				kind: "read",
+				status: "in_progress",
+				rawInput: { path: "README.md" },
+			});
+			await sendUpdate({
+				sessionUpdate: "tool_call_update",
+				toolCallId: "native-1",
+				status: "completed",
+			});
+			const outcomeText = perm.outcome.outcome === "selected" ? `selected:${perm.outcome.optionId}` : "cancelled";
+			await sendText(`AGENT_DONE:${outcomeText}`);
+			return { stopReason: "end_turn" };
+		}
+
+		if (activeText.includes("[think-and-stream]")) {
+			await sendThought("thinking step 1 ");
+			await sendThought("step 2");
+			await sendUpdate({
+				sessionUpdate: "usage_update",
+				used: 205,
+				size: 1_000_000,
+			});
+			await sendText(`final:${session.modelId}:${session.thoughtLevel ?? "none"}`);
+			return {
+				stopReason: "end_turn",
+				usage: {
+					inputTokens: 120,
+					outputTokens: 45,
+					cachedReadTokens: 30,
+					cachedWriteTokens: 10,
+					thoughtTokens: 15,
+					totalTokens: 205,
+				},
+			};
+		}
+
+		if (activeText.includes("[echo-meta]")) {
+			await sendText(
+				`session=${session.id} count=${session.promptCount} model=${session.modelId} thought=${session.thoughtLevel ?? "none"} tools=${session.mcpTools.map(t => t.name).join(",")} appendLen=${session.systemPromptAppend.length} historyPresent=${fullText.includes("<conversation_history>")} text=${activeText}`,
+			);
+			return { stopReason: "end_turn" };
+		}
+
+		await sendText(`ok:${session.modelId}:${session.thoughtLevel ?? "default"}:${activeText}`);
+		return { stopReason: "end_turn" };
+	})
+	.connect(ndJsonStream(outputStream, Bun.stdin.stream()));
