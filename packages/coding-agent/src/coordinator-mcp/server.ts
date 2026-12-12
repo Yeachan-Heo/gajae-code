@@ -31,7 +31,7 @@ import { type EnsureBrokerSettings, ensureBroker } from "../sdk/broker/ensure";
 import { DEAD_HOST_HEARTBEAT_SILENCE_MS } from "../sdk/broker/session-index";
 import { lifecycleRequestTimeoutMs } from "../sdk/broker/startup-budget";
 import { UnsupportedStateVersionError } from "../sdk/broker/state-version";
-import { SdkClient, SdkClientError } from "../sdk/client/client";
+import { SdkClient, SdkClientError, type SdkClientOptions } from "../sdk/client/client";
 import { readSdkBrokerDiscovery } from "../sdk/client/discovery";
 import { reduceTerminalReceiptState } from "../sdk/receipt-state";
 import { type SessionAttachment, SessionRouter, type SessionRouterDeps, SessionRouterError } from "../sdk/router";
@@ -304,7 +304,7 @@ function isStrictTerminalRuntimeState(
 }
 
 interface CoordinatorServices {
-	connectBroker?: (url: string, token: string) => Promise<SdkClient>;
+	connectBroker?: (url: string, token: string, options?: SdkClientOptions) => Promise<SdkClient>;
 	routerDeps?: SessionRouterDeps;
 	ensureBroker?: (settings: EnsureBrokerSettings) => Promise<BrokerDiscovery>;
 	readSdkBrokerDiscovery?: (agentDir: string) => Promise<BrokerDiscovery | null>;
@@ -5659,10 +5659,9 @@ export function createCoordinatorMcpServer(options: CoordinatorMcpServerOptions 
 
 		let client: SdkClient;
 		try {
-			client = await (services.connectBroker ?? ((url, token) => SdkClient.connect(url, token)))(
-				discovery.url,
-				discovery.token,
-			);
+			client = await (services.connectBroker ?? SdkClient.connect)(discovery.url, discovery.token, {
+				capabilities: ["gate_responder_v1"],
+			});
 		} catch (error) {
 			throw toCoordinatorBrokerError("connect", error);
 		}

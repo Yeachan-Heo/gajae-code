@@ -72,7 +72,7 @@ import {
 } from "../src/sdk/broker/ensure";
 import type { SessionIndex } from "../src/sdk/broker/session-index";
 import { UnsupportedStateVersionError } from "../src/sdk/broker/state-version";
-import { type SdkClient, SdkClientError } from "../src/sdk/client/client";
+import { SdkClient, SdkClientError } from "../src/sdk/client/client";
 import { resolveSdkHostModel, type SdkHostModelRegistryLoader } from "../src/sdk/host/model-pin";
 import { type SessionRouterClient, SessionRouterError } from "../src/sdk/router";
 import { writeDurableCoordinatorSession } from "./helpers/coordinator-session-fixture";
@@ -13320,5 +13320,30 @@ describe("Coordinator MCP deep-audit regressions", () => {
 			ok: true,
 			events: [expect.objectContaining({ kind: "report.written", report_id: expect.any(String) })],
 		});
+	});
+
+	it("coordinator client negotiates gate responder capability", async () => {
+		const root = await tempRoot();
+		const discovery = testBrokerDiscovery();
+		const connect = vi.spyOn(SdkClient, "connect").mockRejectedValue(new Error("connection probe"));
+		try {
+			const server = createCoordinatorMcpServer({
+				env: {
+					GJC_COORDINATOR_MCP_WORKDIR_ROOTS: root,
+					GJC_COORDINATOR_MCP_STATE_ROOT: path.join(root, ".gjc", "coordinator-state"),
+				},
+				services: {
+					getAgentDir: () => path.join(root, "agent-global"),
+					ensureBroker: async () => discovery,
+					readSdkBrokerDiscovery: async () => discovery,
+				},
+			});
+			await server.callTool("gjc_coordinator_list_sessions", {});
+			expect(connect).toHaveBeenCalledWith(discovery.url, discovery.token, {
+				capabilities: ["gate_responder_v1"],
+			});
+		} finally {
+			connect.mockRestore();
+		}
 	});
 });

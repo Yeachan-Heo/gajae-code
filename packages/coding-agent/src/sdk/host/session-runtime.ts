@@ -139,6 +139,7 @@ import {
 } from "./control/runtime-gate";
 import { ExternalPermissionRuntime } from "./external-permissions";
 import {
+	GATE_RESPONDER_CAPABILITY,
 	SessionSdkHost,
 	type SessionSdkHostOptions,
 	TURN_STREAM_CAPABILITY,
@@ -577,6 +578,7 @@ export class SessionSdkSessionRuntime {
 	readonly #capabilitiesDisposer?: () => void;
 	#transportStarted = false;
 	#transportStartPromise?: Promise<{ url: string }>;
+	readonly #connectionStateListeners = new Set<() => void>();
 
 	constructor(options: SessionSdkRuntimeOptions) {
 		this.transport = options.transport;
@@ -626,6 +628,7 @@ export class SessionSdkSessionRuntime {
 							connectionId,
 							new Set([...(this.#connectionCapabilities.get(connectionId) ?? []), ...frame.capabilities]),
 						);
+						this.#notifyConnectionStateChanged();
 					}
 					handler(connectionId, frame);
 				}),
@@ -636,6 +639,7 @@ export class SessionSdkSessionRuntime {
 			for (const controller of this.#btwControllers.get(connectionId) ?? []) controller.abort();
 			options.onDisconnected?.(connectionId);
 			this.host.handleDisconnect(connectionId);
+			this.#notifyConnectionStateChanged();
 		});
 		this.#capabilitiesDisposer = options.transport.onNegotiatedCapabilities?.((connectionId, negotiated) => {
 			if (options.connectionCapabilities && this.#connectionCapabilitiesProvider(connectionId) === undefined) return;
@@ -644,6 +648,7 @@ export class SessionSdkSessionRuntime {
 				connectionId,
 				new Set([...(this.#connectionCapabilities.get(connectionId) ?? []), ...negotiated]),
 			);
+			this.#notifyConnectionStateChanged();
 		});
 		this.#malformedDisposer = options.transport.onMalformedFrame?.((connectionId, message) => {
 			this.host.handleMalformedFrame(connectionId, message);
@@ -827,6 +832,42 @@ export class SessionSdkSessionRuntime {
 			throw error;
 		}
 		if (hostError !== undefined) throw hostError;
+	}
+
+	/**
+	 * Returns whether any connected client has the gate-responder capability,
+	 * indicating that workflow gates (autoresearch asks, ralplan approvals) can be answered.
+	 * Passive clients that only poll query endpoints do not negotiate this capability.
+	 */
+	hasRemoteGateAnswerChannel(): boolean {
+		return [...this.#connectionIds].some(
+			connectionId => this.#connectionCapabilitiesProvider(connectionId)?.has(GATE_RESPONDER_CAPABILITY) === true,
+		);
+	}
+
+	/**
+	 * Register a listener that is called immediately and whenever the set of connected clients or their
+	 * capabilities changes. This allows callers to monitor whether a gate-answer channel
+	 * becomes available or unavailable.
+	 */
+	onConnectionStateChanged(listener: () => void): () => void {
+		this.#connectionStateListeners.add(listener);
+		try {
+			listener();
+		} catch (error) {
+			logger.warn("Connection state listener threw", { error });
+		}
+		return () => this.#connectionStateListeners.delete(listener);
+	}
+
+	#notifyConnectionStateChanged(): void {
+		for (const listener of this.#connectionStateListeners) {
+			try {
+				listener();
+			} catch (error) {
+				logger.warn("Connection state listener threw", { error });
+			}
+		}
 	}
 
 	async registerWithBroker(writer: BrokerIndexWriter): Promise<void> {
@@ -8340,6 +8381,17 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		const disposeWorkflowGate = ctx.workflowGate?.onGateEmitted?.(gate =>
 			runtime.emitEvent({ kind: "workflow_gate", payload: gate }),
 		);
+		// Ask admission and its live description consult the emitter, not the SDK
+		// transport. Hold one registration while this runtime has any responders.
+		let disposeAnswerChannel: (() => void) | undefined;
+		const disposeConnectionState = runtime.onConnectionStateChanged(() => {
+			if (runtime.hasRemoteGateAnswerChannel()) {
+				disposeAnswerChannel ??= ctx.workflowGate?.registerRemoteGateAnswerChannel?.();
+			} else {
+				disposeAnswerChannel?.();
+				disposeAnswerChannel = undefined;
+			}
+		});
 		// Every fold (steer, chord, auto-background timer, `bash.background`)
 		// publishes one replayable `bash_folded` frame; `runtime.jobs.list`
 		// `foldReason` remains the source of truth clients reconcile against after
@@ -8374,6 +8426,9 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			externalPermissions.dispose();
 			if (externalPermissionsEnabled) ctx.setSdkPermissionProvider?.(undefined);
 			disposeWorkflowGate?.();
+			disposeConnectionState();
+			disposeAnswerChannel?.();
+			disposeAnswerChannel = undefined;
 			disposeFold?.();
 			disposeStream?.();
 		};

@@ -29,7 +29,7 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@gajae-code/tui";
-import { logger, prompt, untilAborted } from "@gajae-code/utils";
+import { logger, untilAborted } from "@gajae-code/utils";
 import {
 	formatDeepInterviewSelectorPrompt,
 	isDeepInterviewAskQuestion,
@@ -63,7 +63,7 @@ import {
 } from "../modes/shared/agent-wire/deep-interview-gate";
 
 import { getMarkdownTheme, type Theme, theme } from "../modes/theme/theme";
-import askDescription from "../prompts/tools/ask.md" with { type: "text" };
+import { askToolDescriptionForSession } from "../tools/session-descriptions";
 import { renderStatusLine } from "../tui";
 import type {
 	AskAnswerRequest,
@@ -832,7 +832,6 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 	readonly name = "ask";
 	readonly label = "Ask";
 	readonly summary = "Ask the user a clarifying question";
-	readonly description: string;
 	get parameters(): AskParametersSchema {
 		return selectAskParameters(this.session.getDeepInterviewAskStage?.());
 	}
@@ -848,9 +847,12 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 	 */
 	readonly displaySafeEscapedArgFields = ["questions.question", "questions.options.label"] as const;
 	readonly loadMode = "discoverable";
-	constructor(private readonly session: ToolSession) {
-		this.description = prompt.render(askDescription);
+	// Use a getter to dynamically render the session-aware description,
+	// preserving answer-channel availability even after tool materialization.
+	get description(): string {
+		return askToolDescriptionForSession(this.session);
 	}
+	constructor(private readonly session: ToolSession) {}
 
 	static createIf(session: ToolSession): AskTool | null {
 		if (!(session.hasUI || session.workflowGateEligible || session.getWorkflowGateEmitter?.())) return null;
@@ -1130,6 +1132,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 		// attended TUI asks would route to emitGate() and hang forever waiting on
 		// a remote responder.
 		const hasInteractiveUi = context?.hasUI === true && !!context.ui;
+		if (signal?.aborted) throw new ToolAbortError("Ask input was cancelled");
 		let initialAnswerSource = this.session.getAskAnswerSource?.();
 		// Human-blocked asks permit only interactive UI answers; disable remote/programmatic
 		// sources to enforce human-origin provenance for the answer.
@@ -1137,7 +1140,10 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 			initialAnswerSource = undefined;
 		}
 		const canUseWorkflowGate =
-			!hasInteractiveUi && !initialAnswerSource && gateEmitter?.supportsRemoteGateAnswers() === true;
+			!hasInteractiveUi &&
+			!initialAnswerSource &&
+			gateEmitter?.supportsRemoteGateAnswers() === true &&
+			gateEmitter.hasRemoteGateAnswerChannel?.() === true;
 		// Headless fallback: an SDK answer source or workflow gate is the non-TUI answer path.
 		// Human-blocked asks cannot use headless mode; they require interactive UI.
 		if (!hasInteractiveUi && !initialAnswerSource && !canUseWorkflowGate) {
@@ -1635,6 +1641,11 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 				// answer cannot advance it. The answer deadline aborts it too.
 				const revokeGate = new AbortController();
 				try {
+					// Recheck immediately before opening the gate: the channel might have been closed
+					// between the initial workflow-gate availability check and this point.
+					if (!gateEmitter.hasRemoteGateAnswerChannel?.()) {
+						throw new ToolAbortError("Ask could not open: no active workflow-gate answer channel");
+					}
 					const gateAnswer = gateEmitter.emitGate(questionToGate(gateQuestion), {
 						signal: signal ? AbortSignal.any([signal, revokeGate.signal]) : revokeGate.signal,
 					});
@@ -1718,7 +1729,9 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 					options: remoteSelectorOptions,
 					interaction: "selector",
 					...(recommended === undefined ? {} : { recommendedIndex: recommended }),
-					...(timeout === undefined || timeout === null ? {} : { timeoutMs: timeout }),
+					...(q.requireExplicitAnswer !== true && timeout !== undefined && timeout !== null
+						? { timeoutMs: timeout }
+						: {}),
 					...(clarificationOptionLabel ? { transitionCount: 2 } : { transitionCount: 1 }),
 					multi: q.multi === true,
 					selectedOptions: [...(initialSelection?.selectedOptions ?? [])],
@@ -1740,13 +1753,14 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 					timedOut,
 				} = await askSingleQuestion(ui, displayQuestion, optionLabels, q.multi ?? false, {
 					recommended,
-					timeout: timeout ?? undefined,
+					timeout: q.requireExplicitAnswer === true ? undefined : (timeout ?? undefined),
 					signal,
 					initialSelection,
 					navigation: options?.navigation,
 					scrollTitleRows: DEEP_INTERVIEW_SELECTOR_SCROLL_TITLE_ROWS,
 					otherOptionLabel,
 					autoSelectOnTimeout:
+						q.requireExplicitAnswer !== true &&
 						!intentContract(q.deepInterview) &&
 						!intentReview(q.deepInterview) &&
 						(q.workflowGate === undefined || q.workflowGate.kind === "question"),
@@ -1760,7 +1774,10 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 							...(state.interaction === "selector" && recommended !== undefined
 								? { recommendedIndex: recommended }
 								: {}),
-							...(state.interaction === "selector" && timeout !== undefined && timeout !== null
+							...(state.interaction === "selector" &&
+							q.requireExplicitAnswer !== true &&
+							timeout !== undefined &&
+							timeout !== null
 								? { timeoutMs: timeout }
 								: {}),
 							...(state.interaction === "selector"
@@ -1783,6 +1800,11 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 						};
 					},
 				});
+				if (timedOut && q.requireExplicitAnswer === true) {
+					await settleActiveRemote({ kind: "resolve_without_commit", reason: "timed_out" });
+					context?.abort();
+					throw new ToolAbortError("Ask timed out without an explicit user answer");
+				}
 				const selectedOptions = shouldNumberOptions
 					? displaySelectedOptions.map(selected => {
 							const displayIndex = optionLabels.indexOf(selected);
