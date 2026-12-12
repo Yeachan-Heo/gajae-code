@@ -4353,8 +4353,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const spawnProvenance = process.env[SPAWN_PROVENANCE_ENV];
 		const spawnedByGjc = typeof spawnProvenance === "string" && spawnProvenance.trim().length > 0;
 		delete process.env[SPAWN_PROVENANCE_ENV];
+		// Registration must allow explicit /notify on. Keep the real environment
+		// for controller reconciliation so registration alone never opts in.
+		const notificationRegistrationEnv =
+			process.env.GJC_NOTIFICATIONS === "0" ? { ...process.env, GJC_NOTIFICATIONS: undefined } : process.env;
 		const notificationHostEligible = isGenericNotificationHostEligible({
-			env: process.env,
+			env: notificationRegistrationEnv,
 			hostModeSupported: options.notificationHostModeSupported ?? true,
 			taskDepth,
 			parentTaskPrefix: options.parentTaskPrefix,
@@ -4367,16 +4371,19 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			getConfig: () => getNotificationConfig(settings),
 			spawnedByGjc,
 		});
+		// Lifecycle hosts need the SDK identity stream even when the controller
+		// above denies managed delivery. Never grant controller eligibility here.
 		const notificationsExtensionEligible = Boolean(
 			lifecycleStartupCapability ||
-				shouldRegisterGenericNotificationsExtension({
-					env: process.env,
-					cfg: notificationCfg,
-					taskDepth,
-					parentTaskPrefix: options.parentTaskPrefix,
-					currentAgentType: options.currentAgentType,
-					spawnedByGjc,
-				}),
+				(notificationHostEligible &&
+					shouldRegisterGenericNotificationsExtension({
+						env: notificationRegistrationEnv,
+						cfg: notificationCfg,
+						taskDepth,
+						parentTaskPrefix: options.parentTaskPrefix,
+						currentAgentType: options.currentAgentType,
+						spawnedByGjc,
+					})),
 		);
 		const sdkHostEligible =
 			shouldHostSdk(notificationCfg, isTopLevelSdkSession) && (options.sdkHostModeSupported ?? true);
