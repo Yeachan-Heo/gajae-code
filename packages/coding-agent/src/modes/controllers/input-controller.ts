@@ -1343,7 +1343,7 @@ export class InputController {
 					this.#latestSubmission.get(composer.editor) !== submission ||
 					!this.#handBackDraft(draftText, pendingImages, composer)
 				) {
-					this.ctx.showStatus("Compaction in progress. Image prompt not queued or restored; newer draft kept.");
+					this.ctx.showStatus("Compaction in progress. Image prompt not queued or restored.");
 					return;
 				}
 				composer.editor.rememberImageDraft?.(draftText, pendingImages, this.ctx);

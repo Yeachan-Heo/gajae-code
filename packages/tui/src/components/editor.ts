@@ -739,7 +739,9 @@ export class Editor implements Component, Focusable {
 		// or by Up if the user has already started another message.
 		const current = this.#currentDraft;
 		this.#historyDraft =
-			current && current.owner !== owner ? { ...this.#historyDraft, ...current, displaced: true } : undefined;
+			current && (current.owner !== owner || current.text !== this.#historyDraft.text)
+				? { ...this.#historyDraft, ...current, displaced: true }
+				: undefined;
 		this.#currentDraft = undefined;
 		this.#historyIndex = -1;
 	}

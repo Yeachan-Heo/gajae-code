@@ -343,7 +343,8 @@ describe("InputController skill command images", () => {
 		expect(stub.prompts).toHaveLength(0);
 	});
 
-	it.each([false, true])("keeps the displaced draft after an accepted retry (newer input: %s)", async newer => {
+	it.each(["different owner", "shared owner", "newer input"])("keeps displaced text on retry (%s)", async scenario => {
+		const newer = scenario === "newer input";
 		const stub = createContext({ skillCommands, pendingImages: [IMAGE], realEditor: true, compacting: true });
 		const controller = new InputController(stub.ctx);
 		controller.setupEditorSubmitHandler();
@@ -362,10 +363,12 @@ describe("InputController skill command images", () => {
 		await pendingSubmit;
 		expect(editor.getText()).toBe("inspect [image 1]");
 		expect(stub.ctx.pendingImages).toEqual([IMAGE]);
-		controller.handleCtrlC();
-		expect(editor.getText()).toBe("");
-		const displaced = [OTHER_IMAGE];
-		stub.ctx.pendingImages = displaced;
+		if (scenario !== "shared owner") {
+			controller.handleCtrlC();
+			expect(editor.getText()).toBe("");
+			stub.ctx.pendingImages = [OTHER_IMAGE];
+		}
+		const displaced = stub.ctx.pendingImages;
 		editor.setText("different [image 1]");
 		editor.handleInput("\x1b[A");
 		expect(editor.getText()).toBe("inspect [image 1]");
@@ -378,7 +381,7 @@ describe("InputController skill command images", () => {
 		expect(stub.ctx.pendingImages).toEqual([IMAGE]);
 		editor.handleInput("\x1b[B");
 		expect(editor.getText()).toBe("different [image 1]");
-		expect(stub.ctx.pendingImages).toEqual([OTHER_IMAGE]);
+		expect(stub.ctx.pendingImages).toBe(displaced);
 		editor.handleInput("\x1b[A");
 		expect(history).not.toHaveBeenCalled();
 		Object.assign(stub.ctx.session, { isCompacting: false, isStreaming: true });
@@ -405,6 +408,34 @@ describe("InputController skill command images", () => {
 			expect(editor.getText()).toBe("newer [image 1] [image 2]");
 			expect(stub.ctx.pendingImages).toBe(latest);
 		}
+	});
+
+	it("does not claim a draft was kept after an empty editor replaces the submitting editor", async () => {
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const stub = createContext({
+			skillCommands,
+			pendingImages: [IMAGE],
+			realEditor: true,
+			compacting: true,
+			extensionRunner: {
+				hasHandlers: (event: string) => event === "input",
+				emitInput: vi.fn(async () => {
+					started.resolve();
+					await release.promise;
+					return {};
+				}),
+			},
+		});
+		new InputController(stub.ctx).setupEditorSubmitHandler();
+		const pending = stub.editor.onSubmit?.("older [image 1]");
+		await started.promise;
+		const replacement = createContext({ skillCommands, pendingImages: [], realEditor: true });
+		Object.assign(stub.ctx, { editor: replacement.ctx.editor });
+		release.resolve();
+		await pending;
+		expect(stub.ctx.editor.getText()).toBe("");
+		expect(stub.ctx.showStatus).toHaveBeenCalledWith("Compaction in progress. Image prompt not queued or restored.");
 	});
 
 	it("keeps a refused image prompt out of history when a newer draft owns the same image slot", async () => {
@@ -444,9 +475,7 @@ describe("InputController skill command images", () => {
 		await pendingSubmit;
 		expect(editor.getText()).toBe("newer [image 1]");
 		expect(stub.ctx.pendingImages).toEqual([OTHER_IMAGE]);
-		expect(stub.ctx.showStatus).toHaveBeenCalledWith(
-			"Compaction in progress. Image prompt not queued or restored; newer draft kept.",
-		);
+		expect(stub.ctx.showStatus).toHaveBeenCalledWith("Compaction in progress. Image prompt not queued or restored.");
 		Object.assign(stub.ctx.session, { isCompacting: false, isStreaming: true });
 		editor.handleInput("\r");
 		await pendingSubmit;
