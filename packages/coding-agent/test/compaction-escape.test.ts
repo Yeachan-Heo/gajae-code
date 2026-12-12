@@ -62,6 +62,7 @@ async function runScenario(
 		maintenanceOnly?: boolean;
 		activeSubmission?: boolean;
 		newerDraft?: boolean;
+		swapMarkers?: boolean;
 		hookVeto?: boolean;
 		unwindBatch?: "beforeFlush" | "afterFlush";
 		handbackMode?: "steer" | "followUp";
@@ -75,7 +76,12 @@ async function runScenario(
 	const extensionPath = path.resolve(temp.path(), "compact-extension.ts");
 	await Bun.write(
 		extensionPath,
-		'export default function(pi) { pi.on("session_before_compact", event => globalThis.__reproCompactHook(event)); }',
+		`export default function(pi) {
+			pi.on("session_before_compact", event => globalThis.__reproCompactHook(event));
+			if (${!!options.swapMarkers}) pi.on("input", event => {
+				if (event.text === "inspect [image 1] [image 2]") return { text: "inspect [image 2] [image 1]" };
+			});
+		}`,
 	);
 	const loaded = await loadExtensions([extensionPath], temp.path());
 	expect(loaded.errors).toEqual([]);
@@ -314,8 +320,11 @@ async function runScenario(
 	}
 	const submissionText = options.newerDraft
 		? 'inspect [image 2] source="/tmp/[image 2].png" again [image 2]'
-		: "inspect this [image 1]";
+		: options.swapMarkers
+			? "inspect [image 2] [image 1]"
+			: "inspect this [image 1]";
 	const images = [{ type: "image" as const, data: "aGVsbG8=", mimeType: "image/png" }];
+	if (options.swapMarkers) images.push({ ...images[0], data: "d29ybGQ=" });
 	try {
 		if (options.handbackMode) {
 			session.settings.set("compaction.enabled", false);
@@ -351,10 +360,21 @@ async function runScenario(
 				abortSpy.mockRestore();
 			}
 		}
+		async function prepareActive(active: InteractiveMode) {
+			const controller = new InputController(active);
+			active.pendingImages = options.newerDraft ? [{ ...images[0], data: "b2xk" }, ...images] : [...images];
+			const original = options.swapMarkers ? "inspect [image 1] [image 2]" : submissionText;
+			await controller.submitText(original, { ownsComposer: true, editor: active.editor });
+			const submission = controller.takeDeferredSubmission();
+			if (!submission) throw new Error("Missing deferred submission");
+			expect(submission.text).toBe(submissionText);
+			expect(submission.images).toEqual(images);
+			return submission;
+		}
 		const prompt = options.manual
 			? new CommandController(ctx).executeCompaction()
 			: mode
-				? submitInteractiveInput(mode, session, mode.startPendingSubmission({ text: submissionText, images }))
+				? submitInteractiveInput(mode, session, await prepareActive(mode))
 				: session.prompt("perform the task");
 		await compactEntered.promise;
 		expect(session.isCompacting).toBe(true);
@@ -444,12 +464,14 @@ async function runScenario(
 			expect(mode.hasPendingSubmission()).toBe(false);
 			expect(mode.optimisticUserMessageSignature).toBeUndefined();
 			expect(reconciled).toBe(1);
-			if (options.newerDraft) {
+			if (options.newerDraft || options.swapMarkers) {
 				const retry = new InputController(mode);
 				const sent: InteractiveModeContext["pendingImages"][] = [];
 				mode.onInputCallback = submission => sent.push(submission.images ?? []);
 				await retry.submitText(mode.editor.getText(), { ownsComposer: true, editor: mode.editor });
-				expect(sent).toEqual([[...images, { ...images[0], data: "bmV3ZXI=" }]]);
+				expect(sent).toEqual([
+					options.swapMarkers ? [images[1], images[0]] : [...images, { ...images[0], data: "bmV3ZXI=" }],
+				]);
 			}
 		}
 		if (options.goal) expect(session.getGoalModeState()?.goal.status).toBe("active");
@@ -532,6 +554,10 @@ test("preflight Esc restores the active attachment ahead of queued input", async
 
 test("preflight Esc retries a sparse attachment before the newer draft without rewriting source paths", async () => {
 	await runScenario("active-and-newer", { preflight: true, activeSubmission: true, newerDraft: true });
+}, 20000);
+
+test("preflight Esc retries swapped input-hook markers with their original attachments", async () => {
+	await runScenario("swapped-markers", { preflight: true, activeSubmission: true, swapMarkers: true });
 }, 20000);
 
 test("a hook veto skips estimated preflight compaction without cancelling the prompt", async () => {

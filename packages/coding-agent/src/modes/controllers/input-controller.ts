@@ -117,6 +117,7 @@ type InputExtensionResult =
 			handled: false;
 			text: string;
 			inputImages: InteractiveModeContext["pendingImages"] | undefined;
+			imageSlots?: readonly number[];
 			effectiveImages: InteractiveModeContext["pendingImages"];
 	  };
 
@@ -129,6 +130,7 @@ export class InputController {
 	#deferredSubmission?: {
 		text: string;
 		images?: InteractiveModeContext["pendingImages"];
+		imageSlots?: readonly number[];
 		composer: ComposerSubmissionOptions;
 	};
 	#imagePlaceholderDeletionUndo?: {
@@ -1238,7 +1240,7 @@ export class InputController {
 			return;
 		}
 		text = extensionResult.text;
-		const { inputImages, effectiveImages } = extensionResult;
+		const { inputImages, effectiveImages, imageSlots } = extensionResult;
 
 		if (!text) return;
 
@@ -1406,12 +1408,12 @@ export class InputController {
 			this.#clearPendingImagesIfOwnedBy(pendingImages, composer);
 
 			// Render user message immediately, then let session events catch up
-			const submission = this.ctx.startPendingSubmission({ text, images }, composer);
+			const submission = this.ctx.startPendingSubmission({ text, images, imageSlots }, composer);
 
 			this.ctx.onInputCallback(submission);
 		} else if (!this.#deferredSubmission) {
 			const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
-			this.#deferredSubmission = { text, images, composer };
+			this.#deferredSubmission = { text, images, imageSlots, composer };
 			if (this.#canModifyComposer(composer)) {
 				this.ctx.editor.setText("");
 				this.#clearPendingImagesIfOwnedBy(pendingImages, composer);
@@ -1432,7 +1434,11 @@ export class InputController {
 		if (!deferredSubmission) return undefined;
 		this.#deferredSubmission = undefined;
 		return this.ctx.startPendingSubmission(
-			{ text: deferredSubmission.text, images: deferredSubmission.images },
+			{
+				text: deferredSubmission.text,
+				images: deferredSubmission.images,
+				imageSlots: deferredSubmission.imageSlots,
+			},
 			{ ownsComposer: false, editor: deferredSubmission.composer.editor },
 		);
 	}
@@ -2580,7 +2586,9 @@ export class InputController {
 		pendingImages: InteractiveModeContext["pendingImages"],
 	): Promise<InputExtensionResult> {
 		const runner = this.ctx.session.extensionRunner;
-		let inputImages = this.#visiblePendingImagesForText(text, pendingImages);
+		const referenced = this.#referencedImagesForText(text, pendingImages);
+		const imageSlots = referenced.length ? referenced.map(({ number }) => number) : undefined;
+		let inputImages = referenced.length ? referenced.map(({ image }) => image) : undefined;
 		// Only the images the submitted text selected qualify, so an extension that rewrites the
 		// text cannot pull in another pending attachment.
 		let effectiveImages = this.#selectedImagesByNumber(text, pendingImages);
@@ -2599,7 +2607,7 @@ export class InputController {
 				effectiveImages = this.#alignReplacedImages(text, pendingImages, inputImages);
 			}
 		}
-		return { handled: false, text: resultText, inputImages, effectiveImages };
+		return { handled: false, text: resultText, inputImages, imageSlots, effectiveImages };
 	}
 
 	#sameImages(

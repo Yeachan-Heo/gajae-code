@@ -67,7 +67,7 @@ import type { LspStartupServerInfo } from "../tools";
 import { formatPhaseDisplayName } from "../tools/todo-write";
 import { copyToClipboard } from "../utils/clipboard";
 import type { EventBus } from "../utils/event-bus";
-import { remapImageReferences } from "../utils/pasted-image-path";
+import { remapImageReferences, restoreSubmittedImageReferences } from "../utils/pasted-image-path";
 import { getSessionAccentAnsi, getSessionAccentHex } from "../utils/session-color";
 import { popTerminalTitle, pushTerminalTitle, setSessionTerminalTitle } from "../utils/title-generator";
 import type { AssistantMessageComponent } from "./components/assistant-message";
@@ -1404,6 +1404,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		input: {
 			text: string;
 			images?: ImageContent[];
+			imageSlots?: readonly number[];
 			customType?: string;
 			display?: boolean;
 		},
@@ -1412,6 +1413,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const submission: SubmittedUserInput = {
 			text: input.text,
 			images: input.images,
+			imageSlots: input.imageSlots,
 			customType: input.customType,
 			display: input.display,
 			cancelled: false,
@@ -1458,7 +1460,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!submission.customType) {
 			this.pendingImages = submission.images ? [...submission.images] : [];
 			this.rebuildChatFromMessages("reconcile-same-transcript");
-			this.editor.setText(submission.text);
+			this.editor.setText(restoreSubmittedImageReferences(submission.text, submission.imageSlots));
 		}
 		this.updateEditorChrome();
 		this.ui.requestRender();
@@ -2818,12 +2820,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			// Esc may already have returned queued input to the editor. Keep that draft
 			// after the unadmitted submission, including any newly attached images.
 			const images = input.images ?? [];
-			// The controller sends each distinct attachment once, in first-reference order.
-			const slots = new Map<number, number>();
-			const submitted = remapImageReferences(input.text, number => {
-				if (!slots.has(number) && slots.size < images.length) slots.set(number, slots.size + 1);
-				return slots.get(number) ?? number;
-			});
+			const submitted = restoreSubmittedImageReferences(input.text, input.imageSlots);
 			const draft = remapImageReferences(this.editor.getText(), number => number + images.length);
 			this.pendingImages = [...images, ...this.pendingImages];
 			this.editor.setText([submitted, draft].filter(Boolean).join("\n\n"));
@@ -2841,7 +2838,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// The optimistic user message was never sent, whether or not the draft can come back.
 		if (!input.customType) this.rebuildChatFromMessages("reconcile-same-transcript");
 		if (restored) {
-			if (input.text.length > 0) this.editor.setText(input.text);
+			if (input.text.length > 0) this.editor.setText(restoreSubmittedImageReferences(input.text, input.imageSlots));
 			if (input.images?.length) this.pendingImages = [...input.images];
 			this.updateEditorChrome();
 		}

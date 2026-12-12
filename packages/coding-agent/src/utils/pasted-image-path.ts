@@ -397,6 +397,13 @@ export function imageReferenceNumbers(text: string): number[] {
 	return numbers;
 }
 
+/** Restore markers against the dense image array, independent of post-hook reference order. */
+export function restoreSubmittedImageReferences(text: string, imageSlots?: readonly number[]): string {
+	if (!imageSlots?.length) return text;
+	const slots = new Map(imageSlots.map((number, index) => [number, index + 1] as const));
+	return remapImageReferences(text, number => slots.get(number) ?? number);
+}
+
 export function remapImageReferences(text: string, remap: (number: number) => number): string {
 	let result = "";
 	let cursor = 0;

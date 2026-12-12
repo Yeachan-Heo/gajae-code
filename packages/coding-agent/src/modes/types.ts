@@ -55,6 +55,8 @@ export type CompactionQueuedMessage = {
 export type SubmittedUserInput = {
 	text: string;
 	images?: ImageContent[];
+	/** Original composer marker number for each submitted image, before input hooks rewrite text. */
+	imageSlots?: readonly number[];
 	customType?: string;
 	display?: boolean;
 	cancelled: boolean;
@@ -328,6 +330,7 @@ export interface InteractiveModeContext {
 		input: {
 			text: string;
 			images?: ImageContent[];
+			imageSlots?: readonly number[];
 			customType?: string;
 			display?: boolean;
 		},
