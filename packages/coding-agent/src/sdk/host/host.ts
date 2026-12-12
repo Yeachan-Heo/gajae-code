@@ -64,6 +64,8 @@ export interface SessionSdkHostOptions extends HostEndpointAdapters {
 	onFrameAdmitted?: (connectionId: string, frame: SdkFrame) => void;
 	/** Synchronously rejects external input while a runtime is being replaced. */
 	onFrameAdmission?: (connectionId: string, frame: SdkFrame) => SdkFrame | undefined;
+	/** Distinct broker-only admission path; never dispatch through administrative close. */
+	releaseIdle?: (frame: SdkFrame) => Promise<SdkFrame>;
 	/** Best-effort diagnostic observation of accepted control/query frames. */
 	onRequest?: SdkRequestObserver;
 	/** Runs before a control response is sent; identity transitions use sendTerminal. */
@@ -323,6 +325,8 @@ export class SessionSdkHost {
 	readonly #secureLocalGrants = new SecureLocalGrantReplayFence();
 	#started = false;
 	#stopping = false;
+	#dispatches = 0;
+	#releasing = false;
 	#stopPromise?: Promise<"stopped">;
 	#unsubscribe?: () => void;
 	#registration?: { writer: BrokerIndexWriter; generation: number };
@@ -443,7 +447,10 @@ export class SessionSdkHost {
 			const disposer = this.#options.onFrame((connectionId, frame) => {
 				if (!this.#started || this.#stopping) return;
 				if (!secureLocalFrameOperation(frame)) this.#options.onFrameAdmitted?.(connectionId, frame);
-				void this.#onFrame(connectionId, frame);
+				this.#dispatches++;
+				void this.#onFrame(connectionId, frame).finally(() => {
+					this.#dispatches--;
+				});
 			});
 			this.#unsubscribe = typeof disposer === "function" ? disposer : undefined;
 			if (this.#registration) await this.#publishRegistration(this.#registration.writer);
@@ -696,6 +703,25 @@ export class SessionSdkHost {
 		}
 	}
 
+	async #releaseIdle(frame: SdkFrame): Promise<SdkFrame> {
+		const id = requiredString(frame, "id");
+		if (!this.#options.releaseIdle)
+			return { id, ok: false, error: { code: "operation_prohibited", message: "Idle release unsupported." } };
+		// Count even preflight and response writes. No await between observing exclusive
+		// dispatch and barring new ingress while the durable checks run.
+		if (this.#dispatches !== 1)
+			return { id, ok: false, error: { code: "busy", message: "Host dispatch in progress." } };
+		this.#releasing = true;
+		try {
+			const response = await this.#options.releaseIdle(frame);
+			if (response.ok !== true) this.#releasing = false;
+			return response;
+		} catch {
+			this.#releasing = false;
+			return { id, ok: false, error: { code: "terminal_uncertain", message: "Idle release not confirmed." } };
+		}
+	}
+
 	async #onFrame(connectionId: string, frame: SdkFrame): Promise<void> {
 		if (!this.#started || this.#stopping) return;
 		try {
@@ -737,6 +763,21 @@ export class SessionSdkHost {
 			const admissionFrame = sensitive
 				? { type: frame.type, id: frame.id, operation: frame.operation, query: frame.query }
 				: frame;
+			if (this.#releasing) {
+				const error = { code: "busy", message: "Idle release in progress; retry after resolving the endpoint." };
+				await this.#send(
+					connectionId,
+					frame.type === "control_request" || frame.type === "query_request"
+						? {
+								type: frame.type === "control_request" ? "control_response" : "query_response",
+								id: frame.id,
+								ok: false,
+								error,
+							}
+						: { type: "transport_error", ...error },
+				);
+				return;
+			}
 			const admissionRejection = this.#options.onFrameAdmission?.(connectionId, admissionFrame);
 			if (admissionRejection !== undefined) {
 				await this.#send(connectionId, admissionRejection);
@@ -776,10 +817,14 @@ export class SessionSdkHost {
 						});
 						break;
 					}
-					const result = await this.#options.control?.(connectionId, frame);
+					const release = frame.operation === "session.release_idle";
+					const result = release
+						? await this.#releaseIdle(frame)
+						: await this.#options.control?.(connectionId, frame);
 					if (result !== undefined) {
 						const response = { type: "control_response", ...(result as SdkFrame) };
-						const acceptedClose = frame.operation === "session.close" && (result as { ok?: unknown }).ok === true;
+						const acceptedClose =
+							(release || frame.operation === "session.close") && (result as { ok?: unknown }).ok === true;
 						let terminalSent = false;
 						let sendOutcome: "written" | "rejected" | "dropped" = "dropped";
 						const sendTerminal = async (): Promise<"written" | "rejected" | "dropped"> => {

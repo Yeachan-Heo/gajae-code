@@ -240,6 +240,7 @@ export async function createSdkWebSocketTransport(
 											TURN_STREAM_COMPACT_CAPABILITY,
 											SESSION_HOST_OBSERVER_CAPABILITY,
 											CLIENT_PING_PONG_CAPABILITY,
+											"session.release_idle.v1",
 										],
 									}),
 								);

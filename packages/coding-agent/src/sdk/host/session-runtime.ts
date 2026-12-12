@@ -51,7 +51,7 @@ import {
 } from "../../session/terminal-abort";
 import { parseThinkingLevel } from "../../thinking";
 import { answerPendingAsk, closePendingAsks, listPendingAsks } from "../../tools/pending-asks";
-import { readEndpointFile } from "../broker/endpoint-authority";
+import { endpointIncarnation, readEndpointFile } from "../broker/endpoint-authority";
 import { ensureBroker } from "../broker/ensure";
 import { processIncarnation } from "../broker/process-incarnation";
 import { RecoveryBackoffTracker } from "../broker/recovery-backoff";
@@ -112,6 +112,7 @@ import {
 	createKindAwareReconciliation,
 	createReconciliationStore,
 	type KindAwareReconciliation,
+	type ReconciliationStore,
 	type ReconciliationStoreInstrumentationEvent,
 	resolveReconciliationSessionFile,
 } from "../reconciliation-extensions";
@@ -462,6 +463,9 @@ export interface SdkOnlyEvictedTerminalKeyEntry {
 
 export interface SdkOnlyReconciliationStore {
 	readonly path: string | null;
+	readonly sessionId?: string;
+	snapshot?: ReconciliationStore["snapshot"];
+	drain?: ReconciliationStore["drain"];
 	load(): Promise<unknown[]>;
 	transact(mutator: (records: SdkOnlyInvocationRecord[]) => SdkOnlyInvocationRecord[]): Promise<void>;
 	snapshotTerminalScopes(): SdkOnlyTerminalScopeRecord[];
@@ -1044,6 +1048,7 @@ interface InvocationRecord extends InvocationCorrelation {
 	providerDiagnostic?: ProviderDiagnostic;
 }
 export interface InvocationReconciliation {
+	readyForIdleRelease(): Promise<boolean>;
 	/** Shared v2 reconciliation owner; present for durable terminal admission. */
 	readonly store?: SdkOnlyReconciliationStore;
 	/**
@@ -1225,6 +1230,7 @@ export function createInvocationReconciliation(
 			? path.join(options.stateRoot, ".sdk-reconciliation", `${options.sessionId}.json`)
 			: undefined;
 	let persistenceChain: Promise<void> = Promise.resolve();
+	let persistenceFailed = false;
 	let mutationRevision = 0;
 	const pendingFinalizations = new Map<
 		string,
@@ -1360,7 +1366,9 @@ export function createInvocationReconciliation(
 		const pending = persistenceChain.then(run, run);
 		persistenceChain = pending.then(
 			() => undefined,
-			() => undefined,
+			() => {
+				persistenceFailed = true;
+			},
 		);
 		try {
 			await pending;
@@ -1469,6 +1477,23 @@ export function createInvocationReconciliation(
 	};
 	return {
 		store,
+		async readyForIdleRelease() {
+			const tail = persistenceChain;
+			await tail;
+			return (
+				tail === persistenceChain &&
+				!persistenceFailed &&
+				pendingFinalizations.size === 0 &&
+				pendingTerminalVisibility.size === 0 &&
+				[...reservationCounts.values()].every(count => count === 0) &&
+				[...records.values()].every(
+					record =>
+						record.terminalAt !== undefined &&
+						(record.status === "terminal_ok" || record.status === "failed") &&
+						!record.deadlineRecoveryPending,
+				)
+			);
+		},
 		admit(kind, clientRef, correlation) {
 			cleanup();
 			const active = [...records.values()].filter(
@@ -8197,6 +8222,8 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			provider => ctx.setSdkPermissionProvider?.(provider),
 			() => Boolean(runtime.host.reverse.getLease("permission")),
 		);
+		let releaseRegistration: SessionIndexEvent | undefined;
+		let receiptDrainFailed = false;
 		runtime = new SessionSdkSessionRuntime({
 			secureLocalAuthority,
 			transport,
@@ -8217,6 +8244,159 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 				}),
 			onFrameAdmission: (_connectionId, frame) =>
 				inputGate.quiescing ? quiescingFrame(frame as Record<string, unknown>) : undefined,
+			releaseIdle: async frame => {
+				const id = frame.id;
+				const refuse = (code = "operation_prohibited") => ({
+					id,
+					ok: false,
+					error: { code, message: "Durable idle release could not be established." },
+				});
+				const registration = releaseRegistration;
+				const input = frame.input as Record<string, unknown> | undefined;
+				if (
+					!registration ||
+					!registration.endpointFileId ||
+					!registration.hostIncarnation ||
+					!options.brokerRegistrationRequired ||
+					!options.lifecycleRequestId ||
+					options.ephemeral ||
+					registration.lifecycleRequestId !== options.lifecycleRequestId ||
+					registration.pid !== process.pid ||
+					!input ||
+					input[BROKER_RUNTIME_CLOSE_CAPABILITY_FIELD] !== options.lifecycleRequestId ||
+					input.sessionId !== sessionId ||
+					input.hostIncarnation !== registration.hostIncarnation ||
+					input.endpointGeneration !== registration.endpointGeneration ||
+					typeof input.endpointIncarnation !== "string" ||
+					input.endpointIncarnation !== endpointIncarnation(registration, sessionId) ||
+					typeof input.operationId !== "string" ||
+					!input.operationId.trim() ||
+					!ctx.sdkControl ||
+					!path.isAbsolute(sessionFile) ||
+					!reconciliationStore.path ||
+					receiptDrainFailed ||
+					!reconciliationStore.snapshot ||
+					reconciliationStore.sessionId !== sessionId ||
+					!reconciliationStore.drain
+				)
+					return refuse();
+				const owner = lifecycleOwnerHolder.state;
+				if (!owner) return refuse();
+				const jobsIdle = () => {
+					const jobs = ctx.getJobs() as {
+						running?: unknown;
+						delivery?: {
+							queued: number;
+							delivering: boolean;
+							pendingJobIds: string[];
+							deadLettered: number;
+							nextRetryAt?: number;
+						};
+					} | null;
+					return (
+						Array.isArray(jobs?.running) &&
+						jobs.running.length === 0 &&
+						jobs.delivery?.queued === 0 &&
+						jobs.delivery.delivering === false &&
+						jobs.delivery.deadLettered === 0 &&
+						jobs.delivery.nextRetryAt === undefined &&
+						Array.isArray(jobs.delivery.pendingJobIds) &&
+						!jobs.delivery.pendingJobIds.length
+					);
+				};
+				const idle = () =>
+					owner === active &&
+					!inputGate.quiescing &&
+					brokerRegistered &&
+					!brokerRecoveryStopped &&
+					!brokerRegistrationInFlight &&
+					releaseRegistration === registration &&
+					ctx.sessionManager.getSessionId() === sessionId &&
+					ctx.sessionManager.getSessionFile?.() === sessionFile &&
+					ctx.isIdle() === true &&
+					ctx.hasPendingMessages() === false &&
+					ctx.getPendingMessageCounts().nextTurn === 0 &&
+					jobsIdle() &&
+					ctx.getPendingMessageCounts().steering === 0 &&
+					ctx.getPendingMessageCounts().followUp === 0 &&
+					!owner.lifecycleActive &&
+					!owner.activeInvocation &&
+					!owner.pending.length &&
+					!owner.openLifecycleBatches.length &&
+					!owner.attachedInvocations?.length &&
+					!owner.drainedInvocations?.length &&
+					!owner.lifecycleTasks.size &&
+					!hasQueuedTerminalRecovery(owner) &&
+					!skillRecoveryTasks.size &&
+					!inFlightGateResolutions.size &&
+					!listPendingAsks(sessionId).length &&
+					!ambiguousLifecycleIdentities.has(sessionIdentity);
+				if (!idle() || !(await reconciliation.readyForIdleRelease())) return refuse("busy");
+				try {
+					await reconciliationStore.drain();
+				} catch {
+					// drain consumes write-failure evidence. Never let a retry erase that refusal.
+					receiptDrainFailed = true;
+					return refuse();
+				}
+				const file = await readEndpointFile(path.join(stateRoot, "sdk", `${sessionId}.json`));
+				if (
+					!file ||
+					`${file.dev}:${file.ino}` !== registration.endpointFileId ||
+					file.mtimeMs !== registration.endpointMtimeMs
+				)
+					return refuse();
+				const endpoint = JSON.parse(file.source);
+				if (
+					endpoint.sessionId !== sessionId ||
+					endpoint.token !== transport.token ||
+					endpoint.pid !== process.pid ||
+					endpoint.url !== publishedEndpointUrl
+				)
+					return refuse();
+				if (
+					!idle() ||
+					reconciliationStore
+						.snapshot()
+						.some(row =>
+							row.kind === "steer"
+								? !row.settledAt || (row.status !== "accepted" && row.status !== "rejected")
+								: !row.terminalAt ||
+									(row.status !== "terminal_ok" && row.status !== "failed") ||
+									row.pendingOutcome ||
+									row.pendingReceiptState ||
+									row.deadlineRecoveryPending,
+						) ||
+					reconciliationStore
+						.snapshotTerminalScopes()
+						.some(
+							scope =>
+								scope.responseState !== "delivered" ||
+								(scope.turnDisposition !== "stopped" && scope.turnDisposition !== "no_effect"),
+						)
+				)
+					return refuse("busy");
+				try {
+					// AgentSession owns the synchronous non-SDK prompt/job fence and checkpoint.
+					const result = await ctx.sdkControl("session.release_idle", input);
+					if (!result || typeof result !== "object" || !("released" in result) || result.released !== true)
+						return refuse();
+				} catch (error) {
+					const code = errorCode(error);
+					return refuse(code === "busy" || code === "operation_prohibited" ? code : "terminal_uncertain");
+				}
+				owner.quiesceInput();
+				owner.fenceGateResolutions();
+				return {
+					id,
+					ok: true,
+					result: {
+						outcome: "accepted",
+						operationId: input.operationId,
+						endpointIncarnation: input.endpointIncarnation,
+					},
+				};
+			},
 			control: async (connectionId, frame, signal) => {
 				options.onFrameAdmitted?.();
 				const request = controlRequestFromFrame(frame as Record<string, unknown>);
@@ -8333,7 +8513,11 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			installProviderDefinitions,
 			onProviderDefinitionsRemoved: removeProviderDefinitions,
 			afterControlResponse: async (_connectionId, request, response) => {
-				if (request.operation === "session.close" && response.ok === true) ctx.shutdown();
+				if (
+					(request.operation === "session.close" || request.operation === "session.release_idle") &&
+					response.ok === true
+				)
+					ctx.shutdown();
 			},
 		});
 		if (isAutoroutingInactive(api)) markAutoroutingInactive(runtime.host);
@@ -8486,6 +8670,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 								...(masterRole ? { masterRole } : {}),
 							});
 							brokerRegistrationEvent = published;
+							releaseRegistration = published;
 							if (brokerRecoveryStopped) {
 								// Teardown may have run before append returned its ownership proof.
 								await index.unregisterIfCurrent(published);
