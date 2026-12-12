@@ -133,6 +133,11 @@ a Devin session to see them.
 - GJC runs one `devin acp` child process per session and working directory, reuses it across turns,
   and kills it at session teardown (`providerSessionState`). `/move` therefore starts a fresh ACP
   session in the new directory, with a new Devin conversation history, and closes the previous child.
+- Two limits apply to a repository `.env`. Loader settings it declares, such as `NODE_OPTIONS` or
+  `PYTHONPATH`, are not passed to the child. If it declares `DEVIN_PERMISSION_MODE`, Devin starts in
+  `normal` mode unless the launching shell exports a different value. A variable reference in that
+  declaration always gives `normal`. A mode set only in a user/agent `.env` file applies when the
+  repository does not declare one.
 - GJC never reads or stores Devin credentials.
 
 See also: [Models and providers](./models.md),
