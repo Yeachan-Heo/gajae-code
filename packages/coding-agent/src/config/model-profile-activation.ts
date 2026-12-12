@@ -10,6 +10,7 @@ import type {
 	SessionAgentModelOverrideState,
 } from "../session/agent-session";
 import { clampExplicitThinkingLevelForModel, formatClampedModelSelector } from "../thinking";
+import { getFinalSlashSegmentAliasKey } from "./model-equivalence";
 import { resolveModelProfileName, validateModelProfileName } from "./model-profile-contract";
 import {
 	aggregateModelProfileRequiredProviders,
@@ -167,6 +168,7 @@ export interface PrepareModelProfileActivationOptions {
 				ModelRegistry,
 				| "getAvailable"
 				| "hasUsableAuthForProvider"
+				| "isCredentiallessProvider"
 				| "isStagedReloadCandidate"
 				| "resolveModelByLookupAlias"
 				| "lookupAliasExists"
@@ -786,6 +788,7 @@ export async function materializeActiveModelProfileAssignments(
 
 export class ModelProfileCredentialError extends Error {
 	readonly code: string = "authentication_failed";
+	hasDisabledCandidate = false;
 	readonly profileLabel: string;
 	readonly providers: readonly string[];
 	readonly role: string | undefined;
@@ -880,6 +883,17 @@ export class ModelProfileUnknownProviderError extends ModelProfileCredentialErro
 		super(profileLabel, providers, role);
 		this.name = "ModelProfileUnknownProviderError";
 		this.message = formatModelProfileUnknownProviderError(profileLabel, providers);
+	}
+}
+
+// Like unknown providers, disabled defaults are recoverable during eligible startup.
+class ModelProfileDisabledProviderError extends ModelProfileCredentialError {
+	readonly code = "invalid_input";
+
+	constructor(profileLabel: string, providers: readonly string[]) {
+		super(profileLabel, providers, "default");
+		this.name = "ModelProfileDisabledProviderError";
+		this.message = `Model profile "${profileLabel}" has default models only on disabled providers: ${providers.join(", ")}. Enable a listed provider or choose another profile.`;
 	}
 }
 
@@ -1423,19 +1437,10 @@ function formatMaterializedSelector(selector: string, model: Model<Api>): string
 	if (!explicitThinkingLevel || parseModelString(clampedSelector)?.thinkingLevel) return clampedSelector;
 	return formatModelSelectorValue(clampedSelector, explicitThinkingLevel);
 }
-function getBareSelectorCredentialProviders(
-	selector: string,
-	modelRegistry: ModelRegistry,
-	credentialSessionId?: string,
-): string[] {
-	const suffix = splitSelectorThinkingSuffix(selector);
-	const alias = (suffix.thinkingLevel ? suffix.selector : selector).trim().toLowerCase();
-	const providers = modelRegistry
-		.getAll(credentialSessionId)
-		.filter(model => {
-			const modelId = model.id.trim().toLowerCase();
-			return modelId === alias || modelId.slice(modelId.lastIndexOf("/") + 1) === alias;
-		})
+
+function getAliasCredentialProviders(alias: string, catalog: Model<Api>[]): string[] {
+	const providers = catalog
+		.filter(model => getFinalSlashSegmentAliasKey(model.id) === alias)
 		.map(model => model.provider);
 	return [...new Set(providers)];
 }
@@ -1453,6 +1458,8 @@ async function resolveAndClampSelectorValue(
 	},
 	profileLabel: string,
 	role: string,
+	unavailableProviders: (providers: readonly string[]) => Error = providers =>
+		new ModelProfileCredentialError(profileLabel, providers, role),
 ): Promise<ModelSelectorValue> {
 	const selectors = normalizeModelSelectorValue(selectorValue);
 	const clamped: string[] = [];
@@ -1502,15 +1509,18 @@ async function resolveAndClampSelectorValue(
 		}
 		if (!resolved.model) {
 			if (bareAlias) {
-				const providers = getBareSelectorCredentialProviders(
-					selector,
-					options.modelRegistry,
-					options.credentialSessionId,
-				);
 				const selectorSuffix = splitSelectorThinkingSuffix(selector);
-				const bareSelector = selectorSuffix.thinkingLevel ? selectorSuffix.selector : selector;
-				const aliasKnown =
-					options.modelRegistry.lookupAliasExists?.(bareSelector.toLowerCase()) ?? providers.length > 0;
+				// A known alias can include a literal thinking-level suffix, e.g. route:high.
+				const bareSelector =
+					selectorSuffix.thinkingLevel && !options.modelRegistry.lookupAliasExists?.(selector.toLowerCase())
+						? selectorSuffix.selector
+						: selector;
+				const alias = bareSelector.trim().toLowerCase();
+				const providers = getAliasCredentialProviders(
+					alias,
+					options.modelRegistry.getAll(options.credentialSessionId),
+				);
+				const aliasKnown = options.modelRegistry.lookupAliasExists?.(alias) ?? providers.length > 0;
 				if (selectors.length === 1) {
 					if (!aliasKnown) {
 						throw Object.assign(
@@ -1520,11 +1530,7 @@ async function resolveAndClampSelectorValue(
 							{ code: "invalid_input" },
 						);
 					}
-					throw new ModelProfileCredentialError(
-						profileLabel,
-						providers.length > 0 ? providers : [bareSelector],
-						role,
-					);
+					throw unavailableProviders(providers.length > 0 ? providers : [bareSelector]);
 				}
 				if (aliasKnown) {
 					for (const provider of providers.length > 0 ? providers : [bareSelector]) {
@@ -1544,7 +1550,7 @@ async function resolveAndClampSelectorValue(
 		clamped.push(formatMaterializedSelector(selector, resolved.model));
 	}
 	if (!resolvedAny && everySelectorIsKnownBare && unresolvedKnownBareProviders.size > 0) {
-		throw new ModelProfileCredentialError(profileLabel, [...unresolvedKnownBareProviders].sort(), role);
+		throw unavailableProviders([...unresolvedKnownBareProviders].sort());
 	}
 	if (options.requireQualifiedResolution && !resolvedAny && unresolvedQualifiedSelectors.length > 0) {
 		throw Object.assign(
@@ -1720,6 +1726,7 @@ export async function prepareModelProfileActivation(
 	// provider's sticky variant cannot win the new profile's resolution.
 	if (!options.preserveCanonicalVariant) options.modelRegistry.clearCanonicalVariant?.(options.session.sessionId);
 
+	let candidates: ReadonlySet<string> | undefined;
 	try {
 		const requiredProviders = aggregateModelProfileRequiredProviders(profile.requiredProviders, profile);
 		const alternativeGroups = profile.alternativeProviderGroups ?? [];
@@ -1730,6 +1737,7 @@ export async function prepareModelProfileActivation(
 			...alternativeSet,
 			...deriveModelProfileMappedProviders(profile),
 		]);
+		candidates = authenticationProbeProviders;
 		// A required provider this build cannot know is a build/config mismatch,
 		// not a credential gap: diagnose it before any auth probing so the user
 		// is never sent to /login for a provider this binary cannot serve (for
@@ -1866,21 +1874,60 @@ export async function prepareModelProfileActivation(
 			);
 		}
 		const defaultSelectors = bindings.defaultSelector ? normalizeModelSelectorValue(bindings.defaultSelector) : [];
+		const selectorOptions = {
+			settings: options.settings as Settings,
+			modelRegistry: options.modelRegistry as ModelRegistry,
+			sessionId: options.session.sessionId,
+			credentialSessionId,
+			aliasIntent: "preset-equivalent" as const,
+		};
+		const unavailableDefaults = (providers: readonly string[]): Error => {
+			const disabled = new Set(options.settings.get("disabledProviders"));
+			if (!providers.every(provider => disabled.has(provider))) {
+				return new ModelProfileCredentialError(profileLabel, providers, "default");
+			}
+			// Reuse preflight results. Bare aliases can identify additional providers,
+			// so check those without fetching credentials.
+			const disabledOnly = new Set(
+				[...disabled].filter(provider => {
+					if (authenticationProbeProviders.has(provider)) return authenticatedProviders.includes(provider);
+					return (
+						options.modelRegistry.isCredentiallessProvider?.(provider) ||
+						options.modelRegistry.hasUsableAuthForProvider?.(provider, credentialSessionId)
+					);
+				}),
+			);
+			if (!providers.every(provider => disabledOnly.has(provider))) {
+				return new ModelProfileCredentialError(profileLabel, providers, "default");
+			}
+			// A disabled alias or glob match can mask another provider in the full catalog.
+			const remaining = roleCatalogModels.filter(model => !disabledOnly.has(model.provider));
+			const alternative = resolveModelRoleValue(defaultSelectors, remaining, selectorOptions).model;
+			if (alternative) return new ModelProfileCredentialError(profileLabel, [alternative.provider], "default");
+			// Final-segment alias lookup always filters unavailable variants, even
+			// with catalog candidates. Check known aliases against their raw IDs too.
+			for (const selector of defaultSelectors) {
+				if (selector.includes("/")) continue;
+				// A literal alias such as route:free takes precedence over a thinking suffix.
+				const full = selector.toLowerCase();
+				const alias = options.modelRegistry.lookupAliasExists?.(full)
+					? full
+					: splitSelectorThinkingSuffix(full).selector;
+				const missing = getAliasCredentialProviders(alias, remaining);
+				if (missing.length > 0) return new ModelProfileCredentialError(profileLabel, missing, "default");
+			}
+			return new ModelProfileDisabledProviderError(profileLabel, providers);
+		};
 		const defaultChain =
 			defaultSelectors.length > 0
 				? normalizeModelSelectorValue(
 						await resolveAndClampSelectorValue(
 							bindings.defaultSelector!,
 							availableModels,
-							{
-								settings: options.settings as Settings,
-								modelRegistry: options.modelRegistry as ModelRegistry,
-								sessionId: options.session.sessionId,
-								credentialSessionId,
-								aliasIntent: "preset-equivalent",
-							},
+							selectorOptions,
 							profileLabel,
 							"default",
+							unavailableDefaults,
 						),
 					)
 				: [];
@@ -1916,39 +1963,23 @@ export async function prepareModelProfileActivation(
 		const defaultActiveIndex = defaultModel ? defaultResolution.activeIndex : undefined;
 		const defaultResolutionSkips = defaultResolution.skips;
 		if (bindings.defaultSelector && !defaultModel) {
-			const configuredDefaults = normalizeModelSelectorValue(bindings.defaultSelector);
-			// A default chain is an authentication failure only when some configured
-			// selector resolves against the full catalog (credential-filtered); a chain
-			// whose selectors are all absent from the catalog is invalid input, whatever
-			// skip reason (including a stale open circuit) the resolver recorded.
+			// A catalog miss remains invalid input even when the resolver skipped
+			// the selector for a different reason (such as a stale open circuit).
 			const fullCatalog = options.modelRegistry.getAll(credentialSessionId);
-			const credentialErrorProviders = [
+			const resolvedProviders = [
 				...new Set(
-					configuredDefaults.flatMap(selector => {
-						const resolved = resolveModelRoleValue(selector, fullCatalog, {
-							settings: options.settings as Settings,
-							modelRegistry: options.modelRegistry as ModelRegistry,
-							sessionId: options.session.sessionId,
-							credentialSessionId,
-							aliasIntent: "preset-equivalent",
-						}).model;
+					defaultSelectors.flatMap(selector => {
+						const resolved = resolveModelRoleValue(selector, fullCatalog, selectorOptions).model;
 						return resolved ? [resolved.provider] : [];
 					}),
 				),
 			].sort();
-			const errorCode = credentialErrorProviders.length > 0 ? "authentication_failed" : "invalid_input";
-			if (configuredDefaults.length === 1) {
-				if (errorCode === "authentication_failed") {
-					// Preserve credential errors through proper class rather than a typed plain Error
-					throw new ModelProfileCredentialError(profileLabel, credentialErrorProviders, "default");
-				}
+			if (resolvedProviders.length > 0) throw unavailableDefaults(resolvedProviders);
+			if (defaultSelectors.length === 1) {
 				throw Object.assign(
-					new Error(`Model profile "${profileLabel}" default selector did not resolve: ${configuredDefaults[0]}`),
+					new Error(`Model profile "${profileLabel}" default selector did not resolve: ${defaultSelectors[0]}`),
 					{ code: "invalid_input" },
 				);
-			}
-			if (errorCode === "authentication_failed") {
-				throw new ModelProfileCredentialError(profileLabel, credentialErrorProviders, "default");
 			}
 			throw Object.assign(
 				new Error(`Model profile "${profileLabel}" default selectors did not resolve to an authenticated model`),
@@ -2120,6 +2151,12 @@ export async function prepareModelProfileActivation(
 			throw incompleteModelProfileRollbackError("preparation", "profile preflight", error, [
 				{ stage: "restore canonical model variant", error: rollbackError },
 			]);
+		}
+		if (error instanceof ModelProfileCredentialError && !(error instanceof ModelProfileUnknownProviderError)) {
+			// A disabled candidate with credentials won't appear in the missing list.
+			error.hasDisabledCandidate = options.settings
+				.get("disabledProviders")
+				.some(provider => candidates?.has(provider) || error.providers.includes(provider));
 		}
 		throw error;
 	}
