@@ -337,8 +337,9 @@ async function deliverLeanFinalThroughProductionHost(
 		await index.append({
 			type: "host_registered",
 			sessionId: host.sessionId,
+			notificationsOptOut: false,
 			locator: { cwd: root, worktreeRoot: null, stateRoot: path.join(root, ".gjc", "state") },
-			endpointGeneration: 1,
+			endpointGeneration: await host.readGeneration(),
 			pid: host.endpoint.pid,
 			endpointMtimeMs: host.endpointMtimeMs,
 		});
@@ -416,6 +417,7 @@ describe.skipIf(!hardwareIdToolAvailable())("chat daemon worker", () => {
 		await index.append({
 			type: "host_registered",
 			sessionId: "session",
+			notificationsOptOut: false,
 			locator: { cwd: root, worktreeRoot: null, stateRoot },
 			endpointGeneration: 1,
 			pid: process.pid,
@@ -686,6 +688,7 @@ describe.skipIf(!hardwareIdToolAvailable())("chat daemon worker", () => {
 		await index.append({
 			type: "host_registered",
 			sessionId: "session",
+			notificationsOptOut: false,
 			locator: { cwd: root, worktreeRoot: null, stateRoot: path.join(stateRoot, "chat") },
 			endpointGeneration: 1,
 			pid: process.pid,
@@ -739,6 +742,7 @@ describe.skipIf(!hardwareIdToolAvailable())("chat daemon worker", () => {
 		await index.append({
 			type: "host_registered",
 			sessionId: "session",
+			notificationsOptOut: false,
 			locator: { cwd: root, worktreeRoot: null, stateRoot },
 			endpointGeneration: 1,
 			pid: process.pid,
@@ -804,6 +808,7 @@ describe.skipIf(!hardwareIdToolAvailable())("chat daemon worker", () => {
 		await index.append({
 			type: "host_registered",
 			sessionId: "session",
+			notificationsOptOut: false,
 			locator: { cwd: root, worktreeRoot: null, stateRoot },
 			endpointGeneration: 1,
 			pid: process.pid,
@@ -849,6 +854,7 @@ describe.skipIf(!hardwareIdToolAvailable())("chat daemon worker", () => {
 		await index.append({
 			type: "host_registered",
 			sessionId: "session",
+			notificationsOptOut: false,
 			locator: { cwd: root, worktreeRoot: null, stateRoot },
 			endpointGeneration: 2,
 			pid: process.pid,
@@ -890,6 +896,7 @@ describe.skipIf(!hardwareIdToolAvailable())("chat daemon worker", () => {
 			await index.append({
 				type: "host_registered",
 				sessionId: "session",
+				notificationsOptOut: false,
 				locator: { cwd: root, worktreeRoot: null, stateRoot },
 				endpointGeneration: 1,
 				pid: process.pid,
@@ -959,6 +966,7 @@ describe.skipIf(!hardwareIdToolAvailable())("chat daemon worker", () => {
 			await index.append({
 				type: "host_registered",
 				sessionId: "session",
+				notificationsOptOut: false,
 				locator: { cwd: root, worktreeRoot: null, stateRoot },
 				endpointGeneration: scenario.generation,
 				pid: process.pid,
@@ -1021,6 +1029,7 @@ describe.skipIf(!hardwareIdToolAvailable())("chat daemon worker", () => {
 		await index.append({
 			type: "host_registered",
 			sessionId: "session",
+			notificationsOptOut: false,
 			locator: { cwd: root, worktreeRoot: null, stateRoot },
 			endpointGeneration: 1,
 			pid: process.pid,
@@ -1180,6 +1189,7 @@ describe.skipIf(!hardwareIdToolAvailable())("chat daemon worker", () => {
 		await index.append({
 			type: "host_registered",
 			sessionId: "session",
+			notificationsOptOut: false,
 			locator: { cwd: root, worktreeRoot: null, stateRoot },
 			endpointGeneration: 1,
 			pid: process.pid,
@@ -1359,6 +1369,7 @@ describe.skipIf(!hardwareIdToolAvailable())("chat daemon worker", () => {
 		await index.append({
 			type: "host_registered",
 			sessionId: "session",
+			notificationsOptOut: false,
 			locator: { cwd: root, worktreeRoot: null, stateRoot },
 			endpointGeneration: 1,
 			pid: process.pid,
@@ -1600,6 +1611,7 @@ describe.skipIf(!hardwareIdToolAvailable())("chat daemon worker", () => {
 			await index.append({
 				type: "host_registered",
 				sessionId: "session",
+				notificationsOptOut: false,
 				locator: { cwd: root, worktreeRoot: null, stateRoot },
 				endpointGeneration: 1,
 				pid: process.pid,
