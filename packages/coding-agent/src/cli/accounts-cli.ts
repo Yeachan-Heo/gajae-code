@@ -29,6 +29,7 @@ import { CREDENTIAL_STORE_UNREADABLE_MESSAGE } from "../session/credential-store
 import {
 	type CredentialPreferenceEntryValue,
 	isValidCredentialPreferenceCap,
+	parseCredentialStoreIdentity,
 	parsePreferenceAccount,
 	resolveStartupAuthConfig,
 	type StartupAuthConfigSnapshot,
@@ -213,18 +214,16 @@ function pinsFromCurrent(current: Readonly<RawSettings>): Record<string, string>
 
 async function writePersistentPin(
 	provider: string,
-	selector: string | undefined,
-	clear: boolean,
-	credentialStoreIdentity?: string,
+	pin?: { storage: AuthStorage; target: OAuthPinTarget; credentialStoreIdentity: string },
 ): Promise<void> {
 	const settings = await Settings.init();
+	const credentialStoreIdentity = pin?.credentialStoreIdentity;
 	await settings.commitAtomicBatchWithCurrent(current => {
+		// A removal can win after selector resolution. Recheck the exact row under
+		// the YAML writer lock so a reused email cannot retarget the pin.
+		if (pin) pin.storage.resolveOAuthPinTarget(provider, pin.target.canonicalSelector);
 		const pins = pinsFromCurrent(current);
-		const currentAuth = asRecord(current.auth);
-		const existingStoreIdentity =
-			typeof currentAuth?.credentialPinStoreIdentity === "string"
-				? currentAuth.credentialPinStoreIdentity.trim()
-				: undefined;
+		const existingStoreIdentity = parseCredentialStoreIdentity(asRecord(current.auth)?.credentialPinStoreIdentity);
 		if (
 			Object.values(pins).some(value => value.startsWith("id:")) &&
 			credentialStoreIdentity &&
@@ -234,14 +233,14 @@ async function writePersistentPin(
 				if (pinnedSelector.startsWith("id:")) delete pins[pinnedProvider];
 			}
 		}
-		if (clear) delete pins[provider];
-		else if (selector) pins[provider] = selector;
+		if (pin) pins[provider] = `id:${pin.target.credentialId}`;
+		else delete pins[provider];
 		const patches: SettingsAtomicPatch[] = [{ path: "auth.credentialPins", op: "set", value: pins }];
 		const hasNumericPins = Object.values(pins).some(value => value.startsWith("id:"));
 		if (hasNumericPins) {
 			if (credentialStoreIdentity && (!existingStoreIdentity || existingStoreIdentity === credentialStoreIdentity)) {
 				patches.push({ path: "auth.credentialPinStoreIdentity", op: "set", value: credentialStoreIdentity });
-			} else if (!clear) {
+			} else if (pin) {
 				throw new AccountsCommandError(
 					"Numeric persistent pins require a credential-store identity; no pin was written.",
 				);
@@ -267,7 +266,7 @@ async function runPin(
 		throw new AccountsCommandError("Pin requires a selector, or use --clear to remove the persistent pin.");
 	}
 	if (flags.clear) {
-		await writePersistentPin(provider, undefined, true);
+		await writePersistentPin(provider);
 		if (flags.json) writeJson({ ok: true, provider, cleared: true });
 		else writeText([`Cleared persistent account pin for ${provider}.`]);
 		return;
@@ -288,7 +287,11 @@ async function runPin(
 			throw toAccountsCommandError(error) ?? error;
 		}
 		const canonicalSelector = `${target.canonicalSelector.kind}:${target.canonicalSelector.value}`;
-		await writePersistentPin(provider, canonicalSelector, false, startupAuth.credentialStoreIdentity);
+		await writePersistentPin(provider, {
+			storage,
+			target,
+			credentialStoreIdentity: startupAuth.credentialStoreIdentity,
+		});
 		if (flags.json) writeJson({ ok: true, provider, selector: canonicalSelector });
 		else writeText([`Pinned ${provider} to ${canonicalSelector}.`]);
 	});
@@ -525,7 +528,9 @@ async function runLogout(providerArg: string | undefined, flags: AccountsCommand
 			);
 		}
 		const settings = await Settings.init();
-		await clearPersistentPinForRemovedRows(settings, provider, inventory, result.ids);
+		await clearPersistentPinForRemovedRows(settings, provider, inventory, result.ids, {
+			activeStoreIdentity: startupAuth.credentialStoreIdentity,
+		});
 		if (flags.json) writeJson({ ok: true, provider, removedIds: [...result.ids] });
 		else
 			writeText([

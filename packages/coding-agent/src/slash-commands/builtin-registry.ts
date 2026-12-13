@@ -2415,6 +2415,32 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		},
 	},
 	{
+		name: "fresh-audit",
+		priority: 70,
+		description: "Audit this session's premise with an isolated critic",
+		inlineHint: "[--model <pattern>] [focus]",
+		allowArgs: true,
+		acp: false,
+		handle: async (command, runtime) => {
+			// Lazy: the audit runtime pulls in the task executor, which imports this registry.
+			const { parseFreshAuditArgs, renderFreshAuditMarkdown, runFreshAudit } = await import("../fresh-audit/audit");
+			const parsed = parseFreshAuditArgs(command.args);
+			if (parsed.kind === "error") return usage(parsed.message, runtime);
+			let audit: Awaited<ReturnType<typeof runFreshAudit>>;
+			try {
+				audit = await runFreshAudit(runtime.session, { model: parsed.model, focus: parsed.focus });
+			} catch (err) {
+				return usage(`Fresh audit failed: ${errorMessage(err)}`, runtime);
+			}
+			await runtime.output(renderFreshAuditMarkdown(audit));
+			return commandConsumed();
+		},
+		handleTui: async (command, runtime) => {
+			runtime.ctx.editor.setText("");
+			await runtime.ctx.handleFreshAuditCommand(command.args);
+		},
+	},
+	{
 		name: "contribute-pr",
 		aliases: ["contribution-prep"],
 		description: "Dump redacted session context and write a worker prompt for a separate terminal",
