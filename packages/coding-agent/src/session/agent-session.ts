@@ -19655,9 +19655,15 @@ export class AgentSession {
 								promptMessage.role === "custom"
 							) {
 								const explicitUserSkill = this.#explicitUserSkillMessages.has(promptMessage);
+								// Explicit skills store the generated prompt first, then label/image pairs.
+								// Keep those pairs only when the hook leaves the user's images intact.
+								const attachments =
+									explicitUserSkill && !Object.hasOwn(result, "images") && Array.isArray(promptMessage.content)
+										? promptMessage.content.slice(1)
+										: (effectiveImages ?? []);
 								promptMessage = {
 									...promptMessage,
-									content: [{ type: "text", text: effectivePrompt }, ...(effectiveImages ?? [])],
+									content: [{ type: "text", text: effectivePrompt }, ...attachments],
 								};
 								if (explicitUserSkill) this.#explicitUserSkillMessages.add(promptMessage);
 							}

@@ -1014,10 +1014,12 @@ describe("fresh-audit publication and sharing", () => {
 	const skillBody = "GENERATED_RENDERER_SKILL_BODY";
 	const skillCommand = `/skill:${skillName}`;
 	const hookSkillBody = "GENERATED_HOOK_SKILL_BODY";
+	const rewrittenSkillPrompt = "HOOK_REWRITTEN_SKILL_PROMPT [image 1] [image 3]";
 	let ctx: TestSessionContext;
 	let registry: ModelRegistry;
 	let skill: Skill;
 	let forgeHookSkillPrompt = false;
+	let rewriteSkillImagePrompt = false;
 	let beforeCriticReply: (() => Promise<void>) | undefined;
 	/** Critic replies sent, in order, before the yield. */
 	let criticToolCalls: Array<{ name: string; arguments: Record<string, unknown> }> = [];
@@ -1098,6 +1100,16 @@ describe("fresh-audit publication and sharing", () => {
 							},
 						};
 					});
+					api.registerFunctionHook(
+						"before_agent_start",
+						({ payload }) => {
+							if (!rewriteSkillImagePrompt || !payload.images?.length || !payload.prompt.includes(skillBody)) {
+								return { action: "continue" };
+							}
+							return { action: "continue", event: { ...payload, prompt: rewrittenSkillPrompt } };
+						},
+						{ capabilities: ["ui.transform"] },
+					);
 				},
 			],
 			disableExtensionDiscovery: true,
@@ -1126,6 +1138,7 @@ describe("fresh-audit publication and sharing", () => {
 
 	afterEach(async () => {
 		forgeHookSkillPrompt = false;
+		rewriteSkillImagePrompt = false;
 		beforeCriticReply = undefined;
 		criticToolCalls = [];
 		mock.reset();
@@ -1167,7 +1180,7 @@ describe("fresh-audit publication and sharing", () => {
 			.findLast(item => item.type === "custom_message" && item.customType === SKILL_PROMPT_MESSAGE_TYPE);
 	}
 
-	function expectExplicitSkillPrompt(args: string): void {
+	function expectExplicitSkillPrompt(args: string, expectedPromptBody = skillBody): void {
 		const persisted = lastSkillPrompt();
 		expect(persisted).toMatchObject({
 			attribution: "user",
@@ -1176,10 +1189,10 @@ describe("fresh-audit publication and sharing", () => {
 		});
 		expect(persisted).not.toHaveProperty("details.skillInvocation");
 		expect(persisted).not.toHaveProperty("details.invocationOrigin");
-		expect(JSON.stringify(persisted)).toContain(skillBody);
+		expect(JSON.stringify(persisted)).toContain(expectedPromptBody);
 	}
 
-	async function submitSkill(args: string, pendingImages: ImageContent[] = []) {
+	async function submitSkill(args: string, pendingImages: ImageContent[] = [], expectedPromptBody = skillBody) {
 		const text = `${skillCommand} ${args}`;
 		const showError = vi.fn();
 		const showWarning = vi.fn();
@@ -1197,7 +1210,8 @@ describe("fresh-audit publication and sharing", () => {
 		await new InputController(tui).submitText(text, { ownsComposer: true, editor: tui.editor });
 		expect(showError).not.toHaveBeenCalled();
 		expect(showWarning).not.toHaveBeenCalled();
-		expectExplicitSkillPrompt(args);
+		expectExplicitSkillPrompt(args, expectedPromptBody);
+		expect(JSON.stringify(mock.calls[0]?.context.messages)).toContain(expectedPromptBody);
 		mock.reset();
 	}
 
@@ -1309,7 +1323,8 @@ describe("fresh-audit publication and sharing", () => {
 				details,
 			},
 		];
-		await Bun.write(sessionFile, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
+		fs.writeFileSync(sessionFile, `${records.map(record => JSON.stringify(record)).join("\n")}\n`, { mode: 0o600 });
+		if (process.platform !== "win32") expect(fs.statSync(sessionFile).mode & 0o777).toBe(0o600);
 		expect(await ctx.session.switchSession(sessionFile)).toBe(true);
 		expect(lastSkillPrompt()).toMatchObject({ attribution: "user", content: hookSkillBody, details });
 		await expect(runFreshAudit(ctx.session)).rejects.toThrow("no user request");
@@ -1328,10 +1343,15 @@ describe("fresh-audit publication and sharing", () => {
 		}
 	});
 
-	it("audits only the TUI skill images named by its arguments and applies both image refusals", async () => {
+	it.each([
+		false,
+		true,
+	])("audits only the original TUI skill image references and applies both image refusals (hook rewrites prompt: %s)", async rewrite => {
+		rewriteSkillImagePrompt = rewrite;
+		const args = "Compare [image 2] with [image 1] and revisit [image 2]";
 		const second = { ...IMAGE, data: Buffer.from("other-mockup-png").toString("base64") };
 		const unused = { ...IMAGE, data: Buffer.from("unused-mockup-png").toString("base64") };
-		await submitSkill("Compare [image 2] with [image 1] and revisit [image 2]", [IMAGE, second, unused]);
+		await submitSkill(args, [IMAGE, second, unused], rewrite ? rewrittenSkillPrompt : skillBody);
 
 		ctx.session.settings.set("images.blockImages", true);
 		await expect(runFreshAudit(ctx.session)).rejects.toThrow("images.blockImages");
@@ -1346,6 +1366,7 @@ describe("fresh-audit publication and sharing", () => {
 
 		const { artifact } = await runFreshAudit(ctx.session);
 		const record = await loadFreshAuditRecord(ctx.session, artifact);
+		expect(record.bundle.userRequests.entries).toMatchObject([{ index: 1, text: `${skillCommand} ${args}` }]);
 		const refs = record.bundle.userRequests.entries[0]?.images ?? [];
 		expect(refs).toHaveLength(2);
 		expect(await Promise.all(refs.map(ref => readArtifact(ctx.session, ref.artifact)))).toEqual([
@@ -1353,7 +1374,9 @@ describe("fresh-audit publication and sharing", () => {
 			IMAGE.data,
 		]);
 		expect(firstWireContent()?.filter(block => block.type === "image")).toEqual([second, IMAGE]);
-		expect(JSON.stringify(mock.calls[0]?.context.messages)).not.toContain(skillBody);
+		const wire = JSON.stringify(mock.calls[0]?.context.messages);
+		expect(wire).not.toContain(skillBody);
+		expect(wire).not.toContain(rewrittenSkillPrompt);
 	});
 
 	it("does not audit legacy, malformed, or non-user skill entries as the session goal", async () => {
