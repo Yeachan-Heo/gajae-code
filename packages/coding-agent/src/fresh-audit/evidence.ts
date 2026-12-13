@@ -2030,7 +2030,7 @@ export async function collectEvidenceBundle(options: {
 	userFocus?: string;
 	/** Masks configured secrets in session text, the workspace state, and the focus before bounding. */
 	redact?: FreshAuditRedactor;
-	/** Bounded Git-aware masking for repository data. With only `redact`, all Git evidence is omitted. */
+	/** Masks repository data including the recorded cwd. With only `redact`, all Git evidence is omitted. */
 	redactGit?: FreshAuditRedactor;
 	signal?: AbortSignal;
 }): Promise<{
@@ -2064,7 +2064,9 @@ export async function collectEvidenceBundle(options: {
 		...buildEvidenceBundle({
 			sessionId: options.sessionId,
 			// Only the recorded copy is masked; the audit itself runs in the real workspace.
-			cwd: redact ? redact(options.cwd) : options.cwd,
+			cwd: options.redactGit?.withholdWorkspace
+				? "[workspace withheld]"
+				: ((options.redactGit ?? redact)?.(options.cwd) ?? options.cwd),
 			entries,
 			userRequests,
 			workspace,

@@ -662,6 +662,31 @@ describe("/fresh-audit runtime", () => {
 		expect(renderFreshAuditMarkdown(second)).toContain("evidence changed in workspace");
 	});
 
+	it.each([
+		"obfuscate",
+		"replace",
+	] as const)("masks anchored filenames in status, patch headers, critic input and storage (%s)", async mode => {
+		const cwd = ctx.sessionManager.getCwd();
+		runTestGit(cwd, "init", "-q", "--template=");
+		if (!gitVersionAtLeastInertRead(runTestGit(cwd, "--version"))) return;
+		const secret = "canary-secret";
+		const obfuscator = createSecretObfuscator([{ type: "regex", content: `^${secret}$`, mode }]);
+		Object.defineProperty(ctx.session, "secretObfuscator", { get: () => obfuscator });
+		await Bun.write(path.join(cwd, secret), "untracked\n");
+		await Bun.write(path.join(cwd, `tracked-${secret}.txt`), "safe content\n");
+		runTestGit(cwd, "add", `tracked-${secret}.txt`);
+		expect(runTestGit(cwd, "status", "--porcelain")).toContain(`?? ${secret}`);
+		const { calls, runner } = recordingRunner();
+		const audit = await runFreshAudit(ctx.session, { runCritic: runner });
+		const stored = await loadFreshAuditRecord(ctx.session, audit.artifact);
+		const workspace = stored.bundle.workspace;
+		if (workspace?.kind !== "git") throw new Error("Expected usable Git evidence");
+		expect(workspace.status).toContain("?? ");
+		expect(workspace.diff).toContain("+safe content");
+		for (const text of [JSON.stringify(audit.record.bundle), calls[0].task, JSON.stringify(stored)])
+			expect(text).not.toContain(secret);
+	});
+
 	it("redacts multiline-anchored regex matches in Git changes and context without withholding the hunk", async () => {
 		const cwd = ctx.sessionManager.getCwd();
 		using profile = TempDir.createSync("@gjc-audit-secrets-profile-");

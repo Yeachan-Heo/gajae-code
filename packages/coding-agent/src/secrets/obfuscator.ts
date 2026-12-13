@@ -248,6 +248,14 @@ export class SecretObfuscator {
 			return Object.assign(() => "[Git evidence withheld]", { withholdDiff: true, withholdWorkspace: true });
 		}
 		const fragments = new Set<string>();
+		// Git adds status columns, path prefixes and rename separators. A match
+		// anchored to the original filename need not match the decorated text.
+		// The allowlist above guarantees a single nonempty literal per pattern.
+		for (const { regex } of this.#regexEntries) {
+			if (regex.sticky || regex.source.startsWith("^") || regex.source.endsWith("$")) {
+				fragments.add(regex.source.replace(/^\^|\$$/g, ""));
+			}
+		}
 		for (const keys of [this.#plainMappings.keys(), this.#replaceMappings.keys()]) {
 			for (const secret of keys) {
 				if (!/[\r\n]/.test(secret)) continue;

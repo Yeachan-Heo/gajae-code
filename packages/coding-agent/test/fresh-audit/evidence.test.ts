@@ -1274,6 +1274,29 @@ describe("fresh-audit evidence bundle", () => {
 		}
 	});
 
+	itInertGit("masks anchored directory names and Git links without broadening transcript matches", async () => {
+		const secret = "canary-secret";
+		const cwd = path.join(repo(), secret);
+		fs.mkdirSync(cwd);
+		gitIn(cwd, "init", "-q");
+		commit(cwd);
+		const oid = gitIn(cwd, "rev-parse", "HEAD").trim();
+		gitIn(cwd, "update-index", "--add", "--cacheinfo", `160000,${oid},lib/${secret}`);
+		const obfuscator = createSecretObfuscator([{ type: "regex", content: `^${secret}$`, mode: "replace" }]);
+		expect(obfuscator.obfuscate(cwd)).toBe(cwd);
+		const { bundle } = await collectEvidenceBundle({
+			sessionId: "sdk",
+			cwd,
+			entries: [],
+			images: { save: async () => "unused", load: async () => undefined },
+			redact: text => obfuscator.obfuscate(text),
+			redactGit: obfuscator.createGitRedactor(),
+		});
+		if (bundle.workspace?.kind !== "git") throw new Error("Expected usable Git evidence");
+		expect(bundle.workspace.excludedSubmodules).toHaveLength(1);
+		expect(JSON.stringify(bundle)).not.toContain(secret);
+	});
+
 	itInertGit("omits partial credentials when the SDK receives only a transcript redactor", async () => {
 		const cwd = repo();
 		const file = path.join(cwd, "sample.txt");
