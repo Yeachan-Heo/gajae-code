@@ -208,6 +208,7 @@ import { createReadonlySessionManager, SessionManager, sessionArtifactCapability
 import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/session-ownership";
 import { sessionOwnershipModeFor } from "../session/session-ownership-mode";
 import {
+	parseCredentialStoreIdentity,
 	parsePersistedCredentialSelector,
 	resolveStartupAuthConfig,
 	type StartupAuthConfigSnapshot,
@@ -2359,7 +2360,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					if (
 						pin.kind === "id" &&
 						(!startupAuthConfig?.credentialStoreIdentity ||
-							record.credentialStoreIdentity !== startupAuthConfig.credentialStoreIdentity)
+							parseCredentialStoreIdentity(record.credentialStoreIdentity) !==
+								startupAuthConfig.credentialStoreIdentity)
 					) {
 						throw new Error("Durable numeric credential pin authority changed");
 					}

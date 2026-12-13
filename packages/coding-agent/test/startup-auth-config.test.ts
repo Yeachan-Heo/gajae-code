@@ -77,7 +77,7 @@ describe("startup auth config", () => {
 		tempDirs.push(absentDir);
 		await expect(resolveStartupAuthConfig(absentDir)).resolves.toEqual({
 			broker: null,
-			credentialStoreIdentity: `local:${getAgentDbPath(absentDir)}`,
+			credentialStoreIdentity: `local:${getAgentDbPath(await fs.realpath(absentDir))}`,
 			credentialRankingMode: "balanced",
 			credentialPins: {},
 			credentialPreferences: {},
@@ -86,11 +86,37 @@ describe("startup auth config", () => {
 		const emptyDir = await makeAgentDir("");
 		await expect(resolveStartupAuthConfig(emptyDir)).resolves.toEqual({
 			broker: null,
-			credentialStoreIdentity: `local:${getAgentDbPath(emptyDir)}`,
+			credentialStoreIdentity: `local:${getAgentDbPath(await fs.realpath(emptyDir))}`,
 			credentialRankingMode: "balanced",
 			credentialPins: {},
 			credentialPreferences: {},
 		});
+	});
+
+	it("keeps the same local identity when an alias is used before SQLite creates the database", async () => {
+		clearAuthEnv();
+		const profile = await makeAgentDir("");
+		const alias = path.join(await makeAgentDir(""), "alias");
+		await fs.symlink(profile, alias, process.platform === "win32" ? "junction" : "dir");
+		const before = await resolveStartupAuthConfig(alias);
+		const store = await SqliteAuthCredentialStore.open(getAgentDbPath(profile));
+		store.close();
+		const after = await resolveStartupAuthConfig(profile);
+		expect(before.credentialStoreIdentity).toBe(after.credentialStoreIdentity);
+	});
+
+	it("keeps the local identity when SQLite creates a missing profile beneath a symlink", async () => {
+		clearAuthEnv();
+		const root = await makeAgentDir("");
+		const alias = path.join(await makeAgentDir(""), "alias");
+		await fs.symlink(root, alias, process.platform === "win32" ? "junction" : "dir");
+		const profile = path.join(alias, "profiles", "new");
+		const before = await resolveStartupAuthConfig(profile);
+		const store = await SqliteAuthCredentialStore.open(getAgentDbPath(profile));
+		store.close();
+		const after = await resolveStartupAuthConfig(profile);
+		expect(before.credentialStoreIdentity).toBe(after.credentialStoreIdentity);
+		expect(after.credentialStoreIdentity).toBe(`local:${await fs.realpath(getAgentDbPath(profile))}`);
 	});
 
 	it("fails closed with a typed unreadable-config error", async () => {
