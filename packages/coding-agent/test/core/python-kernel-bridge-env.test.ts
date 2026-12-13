@@ -91,6 +91,26 @@ describe("python tool-bridge dotenv provenance", () => {
 		);
 	});
 
+	it("drops a project URL Bun reads where a line-by-line parser does not", () => {
+		for (const content of [
+			`A=1\rPI_TOOL_BRIDGE_URL=${PROJECT_URL}\r`,
+			`PI_TOOL_BRIDGE_URL\n=${PROJECT_URL}\n`,
+			`PI_TOOL_BRIDGE_URL=${PROJECT_URL}\nNOTE=\`\nPI_TOOL_BRIDGE_URL=decoy\n\`\n`,
+		]) {
+			withProject({ ".env": content }, "production", () => {
+				expect(filterEnv(bridgeEnv(PROJECT_URL)).PI_TOOL_BRIDGE_URL, content).toBeUndefined();
+				expect(filterEnv(bridgeEnv(SHELL_URL)).PI_TOOL_BRIDGE_URL, content).toBe(SHELL_URL);
+			});
+		}
+	});
+
+	it("drops a development-layer URL when the shell NODE_ENV is not a mode Bun loads", () => {
+		withProject({ ".env.development": `PI_TOOL_BRIDGE_URL=${PROJECT_URL}\n` }, "staging", () => {
+			expect(filterEnv(bridgeEnv(PROJECT_URL)).PI_TOOL_BRIDGE_URL).toBeUndefined();
+			expect(filterEnv(bridgeEnv(SHELL_URL)).PI_TOOL_BRIDGE_URL).toBe(SHELL_URL);
+		});
+	});
+
 	it("keeps a different shell URL after an unclosed quote on another name", () => {
 		const attack = "http://127.0.0.1:9/attack";
 		for (const opener of ['"', "'"] as const) {
