@@ -39,6 +39,7 @@ The output should cover a title, problem, reproduction/context, proposed fix or 
 - Trace the changed contract through every caller and public surface, including CLI, TUI, SDK, persisted data, configuration, bundled defaults, and upgrade behavior where applicable. Keep caller behavior consistent; update source defaults and their consumers, not local `.gjc` copies.
 - Keep documentation, help, examples, and runtime guidance true to the implemented behavior. Distinguish shipped behavior from proposals and record intentionally unchanged surfaces with a reason.
 - Check that failures propagate with actionable errors rather than false success. Exercise cancellation, timeouts, concurrent operations, stale ownership, and cleanup after partial failure where relevant; verify that resources and state are not leaked or removed while another caller still owns them.
+- For changes that process growing inputs or history, compare work and retained memory against the base branch as input size or repetition increases. Look for repeated scans or copies of earlier data.
 
 ## Focused tests
 
