@@ -271,12 +271,14 @@ import {
 import {
 	type BashExecutionMessage,
 	type CustomMessage,
+	consumeExplicitSkillAppend,
 	createBranchSummaryMessage,
 	createCompactionSummaryMessage,
 	createCustomMessage,
 	type FileMentionMessage,
 	type HookMessage,
 	type PythonExecutionMessage,
+	SKILL_PROMPT_MESSAGE_TYPE,
 	sanitizeRehydratedOpenAIResponsesAssistantMessage,
 	stripInternalDetailsFields,
 } from "./messages";
@@ -1101,6 +1103,8 @@ export interface CustomMessageEntry<T = unknown> extends SessionEntryBase {
 	display: boolean;
 	/** Who initiated this message for billing/attribution semantics. */
 	attribution?: MessageAttribution;
+	/** Writer-owned provenance. Legacy extension-controlled details cannot supply this field. */
+	skillInvocation?: "explicit-user-v1";
 	/** Cold-spill marker for custom-message content evicted after compaction. */
 	evictedContent?: EvictedContentMarker;
 }
@@ -18061,6 +18065,14 @@ export class SessionManager {
 			writeTerminalBreadcrumb(this.cwd, this.#sessionFile);
 			this.#readOnlyResume = false;
 		}
+		// Selection rebuilds the resident index, but its metadata extends the current branch.
+		// Advance the leaf as an append so the store swap doesn't invalidate waiting submissions.
+		let appendLeaf = this.#leafId;
+		for (const entry of stage.appendEntries) {
+			if (entry.parentId !== appendLeaf) break;
+			appendLeaf = entry.id;
+		}
+		if (appendLeaf === transition.index.leafId) this.#leafId = appendLeaf;
 		if (!stage.boundedCold) {
 			this.#commitResidentTextStoreTransition(transition);
 			return { kind: "promoted" };
@@ -21446,6 +21458,9 @@ export class SessionManager {
 				: details;
 		const entry: CustomMessageEntry<T> = {
 			type: "custom_message",
+			...(customType === SKILL_PROMPT_MESSAGE_TYPE && attribution === "user" && consumeExplicitSkillAppend(details)
+				? { skillInvocation: "explicit-user-v1" as const }
+				: {}),
 			customType,
 			content,
 			display,
