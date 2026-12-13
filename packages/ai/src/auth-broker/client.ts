@@ -28,7 +28,6 @@ import {
 	credentialIfAbsentUploadResponseSchema,
 	credentialMetadataResponseSchema,
 	credentialRefreshResponseSchema,
-	credentialReplaceResponseSchema,
 	credentialUploadResponseSchema,
 	healthzResponseSchema,
 	snapshotResponseSchema,
@@ -54,11 +53,16 @@ export interface AuthBrokerClientOptions {
 export class AuthBrokerError extends Error {
 	readonly status: number | undefined;
 	readonly body: string | undefined;
-	constructor(message: string, opts: { status?: number; body?: string; cause?: unknown } = {}) {
+	readonly rejectedBeforeMutation: boolean;
+	constructor(
+		message: string,
+		opts: { status?: number; body?: string; cause?: unknown; rejectedBeforeMutation?: boolean } = {},
+	) {
 		super(message, { cause: opts.cause });
 		this.name = "AuthBrokerError";
 		this.status = opts.status;
 		this.body = opts.body;
+		this.rejectedBeforeMutation = opts.rejectedBeforeMutation ?? false;
 	}
 }
 
@@ -363,14 +367,18 @@ export class AuthBrokerClient {
 		}) as Promise<CredentialIfAbsentUploadResponse>;
 	}
 
-	async replaceCredentials(provider: string, credentials: AuthCredential[], signal?: AbortSignal): Promise<void> {
-		await this.#request("POST", "/v1/credential/replace", {
+	async replaceCredentials(
+		provider: string,
+		credentials: AuthCredential[],
+		signal?: AbortSignal,
+	): Promise<CredentialUploadResponse> {
+		return this.#request("POST", "/v1/credential/replace", {
 			body: { provider, credentials },
-			schema: credentialReplaceResponseSchema,
+			schema: credentialUploadResponseSchema,
 			// A lost acknowledgement must not replay a replacement over a newer login.
 			maxRetries: 0,
 			signal,
-		});
+		}) as Promise<CredentialUploadResponse>;
 	}
 
 	async #request<TSchema extends ZodType>(
@@ -456,6 +464,8 @@ export class AuthBrokerClient {
 					throw new AuthBrokerError(`Auth broker request failed: ${response.status} ${response.statusText}`, {
 						status: response.status,
 						body: text,
+						// A previous lost response may already have mutated broker state.
+						rejectedBeforeMutation: attempt === 0 && response.status === 401,
 					});
 				}
 				return response;

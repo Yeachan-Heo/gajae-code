@@ -111,7 +111,7 @@ export const snapshotCredentialSchema = z.discriminatedUnion("type", [
 
 export const credentialSnapshotEntrySchema = z
 	.object({
-		id: z.number().int(),
+		id: z.number().int().positive(),
 		provider: z.string().min(1),
 		credential: snapshotCredentialSchema,
 		identityKey: z.string().nullable(),
@@ -280,8 +280,6 @@ export const credentialReplaceRequestSchema = z
 		credentials: z.array(writableAuthCredentialSchema),
 	})
 	.strict();
-
-export const credentialReplaceResponseSchema = z.object({ ok: z.literal(true) }).strict();
 
 export const credentialUploadRequestSchema = z
 	.object({

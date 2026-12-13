@@ -807,8 +807,8 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					const { provider, credentials } = parsed.data;
 					try {
 						// AuthStorage.set replaces all provider rows in one SQLite transaction.
-						await opts.storage.set(provider, credentials);
-						return json(200, { ok: true });
+						const entries = await opts.storage.setWithReceipt(provider, credentials);
+						return json(200, { entries });
 					} catch {
 						logger.warn("auth-broker credential replacement failed", { provider, peer });
 						return json(500, { error: "Credential replacement failed" });
