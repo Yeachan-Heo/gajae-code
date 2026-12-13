@@ -1374,6 +1374,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		resolvedEnv: Record<string, string>;
 		unsetEnv: string[];
 		directMasterSpawn: boolean;
+		requiresFreshShell: boolean;
 		requestedTimeoutSec: number;
 		timeoutSec: number;
 		timeoutMs: number;
@@ -1656,6 +1657,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			resolvedEnv,
 			unsetEnv,
 			directMasterSpawn,
+			requiresFreshShell: recursiveDeletion.requiresFreshShell === true,
 			requestedTimeoutSec,
 			timeoutSec,
 			timeoutMs,
@@ -1917,6 +1919,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			resolvedEnv,
 			unsetEnv,
 			directMasterSpawn,
+			requiresFreshShell,
 			requestedTimeoutSec,
 			timeoutSec,
 			timeoutMs,
@@ -2964,8 +2967,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					cwd: commandCwd,
 					settings: this.session.settings,
 					sessionKey: this.session.getSessionId?.() ?? undefined,
-					// Preflight starts with fresh shell state even in managerless child sessions.
-					oneShot: true,
+					oneShot: this.session.bashRestrictionProfile === "read-only" || directMasterSpawn || requiresFreshShell,
 					timeout: timeoutMs,
 					signal,
 					env: resolvedEnv,

@@ -42,6 +42,7 @@ export interface RecursiveDeleteGuardOptions {
 export interface RecursiveDeleteGuardResult {
 	block: boolean;
 	reason?: string;
+	requiresFreshShell?: boolean;
 }
 
 type Part =
@@ -101,6 +102,7 @@ interface Context {
 	realpath: boolean;
 	/** Shared even across subshells: they can change the same filesystem. */
 	linksMayChange: boolean;
+	requiresFreshShell: boolean;
 }
 
 /** Stands for text that cannot be known; recognized in every quoting context. */
@@ -126,7 +128,28 @@ const WRAPPERS = new Set([
 	"busybox",
 ]);
 const OPTIONS_WITH_ARGUMENT: Record<string, Set<string>> = {
-	sudo: new Set(["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U"]),
+	sudo: new Set([
+		"-u",
+		"-g",
+		"-C",
+		"-h",
+		"-p",
+		"-r",
+		"-t",
+		"-U",
+		"-R",
+		"-T",
+		"--user",
+		"--group",
+		"--close-from",
+		"--host",
+		"--prompt",
+		"--role",
+		"--type",
+		"--other-user",
+		"--chroot",
+		"--command-timeout",
+	]),
 	doas: new Set(["-u", "-C"]),
 	exec: new Set(["-a"]),
 	nice: new Set(["-n"]),
@@ -625,7 +648,13 @@ function expandPart(part: Part, whole: boolean, state: State, ctx: Context): Exp
 				const { text } = option;
 				if (part.quoted || text === undefined) return option;
 				// Field splitting precedes pathname expansion. Do not guess word boundaries.
-				if (/\s/u.test(text)) return unknown();
+				const separators = lookupVariable("IFS", state);
+				if (
+					/\s/u.test(text) ||
+					(isSet("IFS", state) &&
+						separators.some(({ text: ifs }) => ifs === undefined || [...ifs].some(char => text.includes(char))))
+				)
+					return unknown();
 				return /[*?[]/u.test(text) ? { ...option, glob: text, globbed: true } : option;
 			});
 		}
@@ -941,10 +970,8 @@ function producer(simple: Simple, state: State, ctx: Context): { base: string; a
 
 /** Words a command reads on standard input, when the guard can see them. */
 function stdinWords(simple: Simple, state: State, ctx: Context): Expansion[] | undefined {
-	const source = producer(simple, state, ctx);
-	if (!stdinRedirect(simple.command) && (source?.base === "find" || source?.base === "fd")) {
-		return startPaths(source.args, state, ctx);
-	}
+	// Traversal roots do not describe find/fd stdout, even for a simple walk:
+	// filenames can contain xargs separators and actions can emit arbitrary text.
 	// xargs parses emitted text, not the producer's shell words. Refuse quoting
 	// and escaping rather than guessing where those item boundaries fall.
 	const output = stdinScripts(simple, state, ctx);
@@ -1010,12 +1037,16 @@ function unwrapWords(
 			if (option === undefined || !option.startsWith("-") || option === "-") break;
 			index += 1;
 			if (option === "--") break;
-			if (name === "env" && (option.startsWith("-C") || option === "--chdir" || option.startsWith("--chdir="))) {
+			const shortDir = name === "sudo" ? "-D" : "-C";
+			if (
+				(name === "env" || name === "sudo") &&
+				(option.startsWith(shortDir) || option === "--chdir" || option.startsWith("--chdir="))
+			) {
 				const dir =
-					option === "-C" || option === "--chdir"
+					option === shortDir || option === "--chdir"
 						? textOf(words[index++], state, ctx)
-						: option.slice(option.startsWith("-C") ? 2 : "--chdir=".length);
-				chdirs.push(dir);
+						: option.slice(option.startsWith(shortDir) ? 2 : "--chdir=".length);
+				chdirs.push(name === "sudo" && dir?.startsWith("~") ? undefined : dir);
 				continue;
 			}
 			if (name === "env" && (/^-[^-]*S/u.test(option) || option.startsWith("--split-string"))) {
@@ -1100,6 +1131,14 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 	if (program === undefined || program === "") return refusal("the expanded command cannot be checked");
 	const base = executable(program, ctx);
 
+	// Prior shell variables, options and cwd are not part of preflight's input.
+	if (
+		["rm", "find", "xargs", "eval", "trap"].includes(base) ||
+		SHELLS.has(base) ||
+		name.parts.some(part => part.kind !== "text")
+	) {
+		ctx.requiresFreshShell = true;
+	}
 	if (base === "ln") ctx.linksMayChange = true;
 	if (base === "eval") {
 		// The standalone agent setup emits environment assignments, not arbitrary script input.
@@ -1307,8 +1346,8 @@ function checkScript(script: string, state: State, ctx: Context, depth: number):
 				}
 			}
 		}
-		if (keyword === "if") conditionalDepth++;
-		if (keyword === "fi" && conditionalDepth) conditionalDepth--;
+		if (keyword === "if" || keyword === "case") conditionalDepth++;
+		if ((keyword === "fi" || keyword === "esac") && conditionalDepth) conditionalDepth--;
 		const words = [
 			...command.words,
 			...command.redirects.flatMap(redirect => (redirect.target ? [redirect.target] : [])),
@@ -1365,6 +1404,7 @@ export function checkRecursiveDeletion(
 		windows,
 		realpath: platform === process.platform,
 		linksMayChange: false,
+		requiresFreshShell: false,
 	};
 	const sessionRoot = options.sessionRoot === undefined ? undefined : pathApi.resolve(options.sessionRoot);
 	const homes = new Set([ctx.accountHome]);
@@ -1381,5 +1421,5 @@ export function checkRecursiveDeletion(
 		const reason = checkScript(script.replaceAll(UNKNOWN, ""), options.prefix ? cloneState(state) : state, ctx, 0);
 		if (reason) return { block: true, reason };
 	}
-	return { block: false };
+	return { block: false, requiresFreshShell: ctx.requiresFreshShell };
 }

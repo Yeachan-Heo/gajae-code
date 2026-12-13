@@ -94,6 +94,7 @@ describe("checkRecursiveDeletion", () => {
 		["a variable read from input", 'read d; rm -rf "$d"'],
 		["a relative path after an unknown cd", 'cd "$DIR"; rm -rf build'],
 		["xargs reading input it cannot see", "git ls-files | xargs rm -rf"],
+		["xargs splitting unpredictable filenames", "find ./build -name '*.o' | xargs rm -rf"],
 		["a brace sequence", "rm -rf ~/{a..z}"],
 	])("fails closed on %s", (_label, command) => {
 		expect(checkRecursiveDeletion(command, options).block).toBe(true);
@@ -117,7 +118,6 @@ describe("checkRecursiveDeletion", () => {
 		["home braces that stay inside home", "rm -rf ~/{a,b}"],
 		["find without -delete", "find ~ -name '*.log'"],
 		["find -delete under a subdirectory", "find ./build -name '*.o' -delete"],
-		["xargs fed by find under a subdirectory", "find ./build -name '*.o' | xargs rm -rf"],
 		["a quoted mention of rm", "echo 'rm -rf ~'"],
 		["home as a redirection target", "rm -rf build > ~/rm.log 2>&1"],
 		["eval of generated setup", 'eval "$(ssh-agent -s)"'],

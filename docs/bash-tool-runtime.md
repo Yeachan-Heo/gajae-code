@@ -98,6 +98,8 @@ Session-level bang-command executions pass `sessionKey: this.sessionId`.
 
 Tool-call executions pass `sessionKey: this.session.getSessionId?.()`, when available. In both surfaces, a session key isolates shell reuse per session; without one, reuse falls back to shell config/snapshot/env.
 
+Ordinary foreground Bash tool calls remain eligible for reuse. Commands involving `rm`, `find`, `xargs`, nested shells, `eval`, `trap`, or dynamically expanded program names run one-shot so deletion preflight does not depend on state left by earlier calls. Supply needed variables in the call environment or set them in the same script.
+
 ## Shell config and snapshot behavior
 
 At each call, executor loads settings shell config (`shell`, `env`, optional `prefix`).

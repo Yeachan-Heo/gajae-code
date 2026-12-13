@@ -28,6 +28,15 @@ describe("recursive deletion preflight (parser only)", () => {
 		'echo "/tmp/safe /home/agent" | xargs rm -rf',
 		"printf '%s' '/tmp/safe /home/agent' | xargs rm -rf",
 		"env -C /home rm -rf agent",
+		"sudo -D /home/agent rm -rf ../agent",
+		"sudo -D/home rm -rf agent",
+		"sudo --chdir=/home rm -rf agent",
+		"sudo --chdir /home --user root rm -rf agent",
+		"sudo --user root rm -rf /home/agent",
+		'sudo -D "$UNKNOWN" rm -rf child',
+		'case "$MODE" in prep) HOME=/tmp ;; delete) rm -rf "$HOME" ;; esac',
+		'find /tmp -maxdepth 0 -printf "$HOME\\n" | xargs rm -rf',
+		"fd pattern /tmp -x echo /home/agent | xargs rm -rf",
 		"env --chdir /home rm -rf agent",
 		"env --chdir=/home rm -rf agent",
 		'false && HOME=/tmp; rm -rf "$HOME"',
@@ -59,6 +68,23 @@ describe("recursive deletion preflight (parser only)", () => {
 		"(ln -s /home /tmp/alias); find /tmp/alias/agent -delete",
 	])("blocks %s", command => {
 		expect(checkRecursiveDeletion(command, options).block).toBe(true);
+	});
+
+	it("does not assume a single operand under custom field splitting", () => {
+		const root = { ...options, cwd: "/" };
+		const script = "IFS=/; p=home/agent/work/repo/tmp;";
+		expect(checkRecursiveDeletion(`${script} rm -rf $p`, root).block).toBe(true);
+		expect(checkRecursiveDeletion(`${script} rm -rf "$p"`, root).block).toBe(false);
+	});
+
+	it("keeps ordinary calls reusable but isolates deletion from prior shell state", () => {
+		for (const command of ["export REVIEW_VAR=kept", `printf '%s' "$REVIEW_VAR"`]) {
+			expect(checkRecursiveDeletion(command, options).requiresFreshShell).toBe(false);
+		}
+		expect(checkRecursiveDeletion("sudo -D /tmp rm -rf build", options)).toEqual({
+			block: false,
+			requiresFreshShell: true,
+		});
 	});
 
 	it("checks the configured prefix in the same shell as the command", () => {
