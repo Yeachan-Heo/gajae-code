@@ -18,6 +18,7 @@ const BROKER_OPERATIONS = new Set([
 	"session.revise",
 	"session.resume",
 	"session.close",
+	"session.release_idle",
 	"session.delete",
 	"session.reconcile_uncertain",
 	"session.lookup",

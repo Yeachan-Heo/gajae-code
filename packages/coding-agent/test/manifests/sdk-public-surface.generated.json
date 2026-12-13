@@ -446,6 +446,7 @@
     "parseSkillInvocations",
     "patch",
     "pickResumableSession",
+    "prepareIdleRelease",
     "previewTheme",
     "prioritizeStarredSessions",
     "probeSessionOwners",
