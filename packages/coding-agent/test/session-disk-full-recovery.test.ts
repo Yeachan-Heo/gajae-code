@@ -100,18 +100,26 @@ describe("SessionManager disk-full recovery", () => {
 		});
 	}
 
-	// Linux routes managed appends through the native store, which reports a full disk as the
-	// result code `no_space` rather than an errno; the wrapper must carry it to recovery.
-	it.skipIf(process.platform !== "linux")("recovers from the native store's no_space result", async () => {
+	// Linux routes managed appends through the native store. A full device reports `no_space`
+	// with the file as the cut-short append left it; the session must rewrite from that
+	// identity, not refuse its own partial bytes as another writer's change.
+	it.skipIf(process.platform !== "linux")("repairs a native append a full device cut short", async () => {
 		const manager = await managedSession();
 		try {
 			const sessionFile = await onDisk(manager);
-			const appendSpy = vi
-				.spyOn(native.RecoveryFsRoot.prototype, "appendManaged")
-				.mockImplementation(
-					() => ({ ok: false, code: "no_space" }) as ReturnType<native.RecoveryFsRoot["appendManaged"]>,
-				);
-			// The wrappers report an uncertain committed append and keep the native code in the cause chain.
+			const realAppend = native.RecoveryFsRoot.prototype.appendManaged;
+			const appendSpy = vi.spyOn(native.RecoveryFsRoot.prototype, "appendManaged").mockImplementation(function (
+				this: native.RecoveryFsRoot,
+				relativePath,
+				data,
+				...expected
+			) {
+				// Commit the record's first half, as a device that ran out mid-write leaves it.
+				const bytes = data instanceof Uint8Array ? data : new Uint8Array(data as ArrayBuffer);
+				const partial = realAppend.call(this, relativePath, bytes.subarray(0, bytes.length >> 1), ...expected);
+				if (!partial.ok || !partial.identity) throw new Error("partial append did not commit");
+				return { ok: false, code: "no_space", identity: partial.identity };
+			});
 			let failure: unknown;
 			try {
 				manager.appendMessage({ role: "user", content: "while-full", timestamp: 2 });
@@ -121,17 +129,49 @@ describe("SessionManager disk-full recovery", () => {
 			const messages: string[] = [];
 			for (let current = failure; current instanceof Error; current = current.cause) messages.push(current.message);
 			expect(messages).toContain("no_space");
+			expect(await persistedContents(sessionFile)).toBe("torn");
 
 			appendSpy.mockRestore();
 			manager.appendMessage({ role: "user", content: "after-free", timestamp: 3 });
 			await manager.flush();
-			const contents = await persistedContents(sessionFile);
-			expect(contents).not.toBe("torn");
-			expect(contents).toContain("after-free");
+			expect(manager.getLatchedPersistenceFailure()).toBeUndefined();
+			expect(await persistedContents(sessionFile)).toEqual(["before", "while-full", "after-free"]);
 		} finally {
 			await manager.close();
 		}
 	});
+
+	// The cut-short identity is only ever this append's own: a change by another writer
+	// after it must still stop the repair.
+	it.skipIf(process.platform !== "linux")(
+		"still refuses another writer's change after a cut-short native append",
+		async () => {
+			const manager = await managedSession();
+			try {
+				const sessionFile = await onDisk(manager);
+				const realAppend = native.RecoveryFsRoot.prototype.appendManaged;
+				const appendSpy = vi.spyOn(native.RecoveryFsRoot.prototype, "appendManaged").mockImplementation(function (
+					this: native.RecoveryFsRoot,
+					relativePath,
+					data,
+					...expected
+				) {
+					const bytes = data instanceof Uint8Array ? data : new Uint8Array(data as ArrayBuffer);
+					const partial = realAppend.call(this, relativePath, bytes.subarray(0, bytes.length >> 1), ...expected);
+					if (!partial.ok || !partial.identity) throw new Error("partial append did not commit");
+					return { ok: false, code: "no_space", identity: partial.identity };
+				});
+				expect(() => manager.appendMessage({ role: "user", content: "while-full", timestamp: 2 })).toThrow();
+				appendSpy.mockRestore();
+				await fsp.appendFile(sessionFile, '{"foreign":true}\n');
+
+				expect(() => manager.appendMessage({ role: "user", content: "after-free", timestamp: 3 })).toThrow();
+				expect((await Bun.file(sessionFile).text()).includes('{"foreign":true}')).toBe(true);
+			} finally {
+				await manager.close().catch(() => {});
+			}
+		},
+	);
 
 	it("rewrites a line a full disk tore, once space clears", async () => {
 		const manager = await fileSession();

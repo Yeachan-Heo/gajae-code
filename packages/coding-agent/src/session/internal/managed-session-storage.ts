@@ -166,6 +166,29 @@ export class ManagedCommittedMutationError extends Error {
  * fence's refusal (a change found after the write is `identity_changed_after_write`), and
  * `transcript_busy` a bounded wait for another writer that ran out.
  */
+/**
+ * A managed append a full device or quota cut short. Part of the record may be on disk,
+ * written by this append under the transcript lock; `identity` is the file as it left
+ * it, so the caller's repair rewrite can expect its own bytes and still refuse any
+ * other writer's change.
+ */
+export class ManagedAppendNoSpaceError extends Error {
+	constructor(readonly identity: ManagedFileIdentity) {
+		super("no_space");
+		this.name = "ManagedAppendNoSpaceError";
+	}
+}
+
+/** The native append's failure as an error; a cut-short append keeps the file it left. */
+function nativeAppendFailure(result: RecoveryFsResult): Error {
+	if (result.code === "no_space" && result.identity)
+		return new ManagedCommittedMutationError(
+			"append",
+			new ManagedAppendNoSpaceError(managedFileIdentityFromNative(result.identity)),
+		);
+	return managedAppendFailure(result.code);
+}
+
 const MANAGED_APPEND_PRE_WRITE_CODES = new Set([
 	"content_too_large",
 	"too_large",
@@ -2813,7 +2836,7 @@ export class ManagedSessionDescendantStore {
 			appendExpectation.ctimeNs,
 			appendExpectation.sha256,
 		);
-		if (!appended.ok) throw managedAppendFailure(appended.code);
+		if (!appended.ok) throw nativeAppendFailure(appended);
 		if (!appended.identity)
 			throw new ManagedCommittedMutationError("append", new Error("managed_append_identity_unavailable"));
 		this.#assertBound();
@@ -2881,7 +2904,7 @@ export class ManagedSessionDescendantStore {
 				observed.identity.ctimeNs,
 				expectedSha256,
 			);
-			if (!appended.ok) throw managedAppendFailure(appended.code);
+			if (!appended.ok) throw nativeAppendFailure(appended);
 			if (!appended.identity)
 				throw new ManagedCommittedMutationError("append", new Error("managed_append_identity_unavailable"));
 			const receipt = managedAppendReceiptFromIdentity(managedFileIdentityFromNative(appended.identity));

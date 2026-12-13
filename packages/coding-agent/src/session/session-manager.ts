@@ -164,6 +164,7 @@ import {
 	assertManagedDirectoryRoot,
 	fsyncManagedArtifactTree,
 	ManagedAppendIdentityMismatchError,
+	ManagedAppendNoSpaceError,
 	type ManagedAppendReceipt,
 	type ManagedBoundedAppendExpectation,
 	ManagedCommittedMutationError,
@@ -2631,6 +2632,15 @@ function isDiskFull(error: unknown): boolean {
 		current = current.cause;
 	}
 	return false;
+}
+
+/** The transcript as a cut-short managed append left it, when the failure carries it. */
+function diskFullAppendIdentity(error: unknown): ManagedFileIdentity | undefined {
+	for (let current = error, depth = 0; current instanceof Error && depth < 8; depth++) {
+		if (current instanceof ManagedAppendNoSpaceError) return current.identity;
+		current = current.cause;
+	}
+	return undefined;
 }
 
 function isOwnershipWriteRefusal(error: unknown): error is SessionHeldError | SessionOwnershipError {
@@ -13555,6 +13565,10 @@ export class SessionManager {
 		// a partial write tore is rewritten whole, and close() retries it.
 		if (isDiskFull(normalized)) {
 			this.#needsFullRewriteOnNextPersist = true;
+			// The bytes a cut-short managed append left are this process's own: expect the file as
+			// it left it, so the repair rewrite is not refused as another writer's change.
+			const leftBehind = diskFullAppendIdentity(normalized);
+			if (leftBehind) this.#managedPersistExpectedIdentity = leftBehind;
 			// A strictly resumed session skips ordinary rewrite debt at close; mark the repair as
 			// a pending mutation so closeStrict() publishes it or reports the failure.
 			if (this.#readOnlyResume) this.#strictResumeMutationPending = true;
