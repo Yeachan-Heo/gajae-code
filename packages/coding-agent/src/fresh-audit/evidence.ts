@@ -373,7 +373,10 @@ function splitContent(
 }
 
 /** Masks configured secrets in session text; see {@link redactSessionEntries}. */
-export type FreshAuditRedactor = ((text: string) => string) & { readonly withholdDiff?: boolean };
+export type FreshAuditRedactor = ((text: string) => string) & {
+	readonly withholdDiff?: boolean;
+	readonly withholdWorkspace?: boolean;
+};
 
 /**
  * Copy of `value` with `redact` applied to every string, property names
@@ -1693,7 +1696,7 @@ async function checkNestedGit(
 
 /** Line that replaces the body of a hunk withheld by {@link redactUnifiedDiff}. */
 export const WITHHELD_HUNK_LINE = "[hunk body withheld: it holds a configured secret that spans lines]";
-const WITHHELD_REGEX_DIFF = "[Git diff withheld: a configured secret may span lines beyond a hunk]";
+const WITHHELD_REGEX_DIFF = "[Git diff withheld: safe line masking unavailable]";
 
 const HUNK_HEADER = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/;
 
@@ -1718,7 +1721,7 @@ function maskGitMetadata(line: string): string {
  * that masks clipped fragments or sets `withholdDiff` for uncertain matches.
  */
 export function redactUnifiedDiff(diff: string, redact: FreshAuditRedactor): string {
-	if (redact.withholdDiff) return WITHHELD_REGEX_DIFF;
+	if (redact.withholdWorkspace || redact.withholdDiff) return WITHHELD_REGEX_DIFF;
 	const lines = diff.split("\n");
 	const out: string[] = [];
 	const spansLines = (side: string[]) =>
@@ -1794,6 +1797,12 @@ export async function collectWorkspaceState(
 	signal?: AbortSignal,
 	redact: FreshAuditRedactor = unmaskedGitText,
 ): Promise<FreshAuditWorkspaceState> {
+	signal?.throwIfAborted();
+	if (redact.withholdWorkspace)
+		return {
+			kind: "git_error",
+			message: "Git evidence withheld: the configured redactor cannot guarantee bounded masking of repository data.",
+		};
 	try {
 		const { physical: checkedCwd, volume, found } = await checkLocalGitMetadata(cwd, signal);
 		if (!found) return { kind: "not_git" };
@@ -2021,7 +2030,7 @@ export async function collectEvidenceBundle(options: {
 	userFocus?: string;
 	/** Masks configured secrets in session text, the workspace state, and the focus before bounding. */
 	redact?: FreshAuditRedactor;
-	/** Git-aware masking for clipped hunks. With only `redact`, the diff is omitted. */
+	/** Bounded Git-aware masking for repository data. With only `redact`, all Git evidence is omitted. */
 	redactGit?: FreshAuditRedactor;
 	signal?: AbortSignal;
 }): Promise<{
@@ -2032,7 +2041,7 @@ export async function collectEvidenceBundle(options: {
 }> {
 	const { redact } = options;
 	const gitRedactor =
-		options.redactGit ?? (redact && Object.assign((text: string) => redact(text), { withholdDiff: true }));
+		options.redactGit ?? (redact && Object.assign((text: string) => redact(text), { withholdWorkspace: true }));
 	const entries = redact ? redactSessionEntries(options.entries, redact) : options.entries;
 	const [workspace, artifactPaths] = await Promise.all([
 		collectWorkspaceState(options.cwd, options.signal, gitRedactor),

@@ -236,6 +236,17 @@ export class SecretObfuscator {
 
 	/** @internal Git can show just one line of a multiline secret, even in a hunk heading. */
 	createGitRedactor() {
+		// Git controls paths, diagnostics and status as well as diff lines. Never
+		// run a general backtracking expression on any of them. Only allow a
+		// short nonempty literal with optional anchors and no regex operators.
+		if (
+			this.#regexEntries.some(
+				({ regex }) =>
+					regex.ignoreCase || regex.source.length > 256 || !/^\^?[a-zA-Z0-9 _:-]+\$?$/.test(regex.source),
+			)
+		) {
+			return Object.assign(() => "[Git evidence withheld]", { withholdDiff: true, withholdWorkspace: true });
+		}
 		const fragments = new Set<string>();
 		for (const keys of [this.#plainMappings.keys(), this.#replaceMappings.keys()]) {
 			for (const secret of keys) {
@@ -251,14 +262,7 @@ export class SecretObfuscator {
 			for (const line of lines) masked = masked.replaceAll(line, "[redacted]");
 			return masked;
 		};
-		// A hunk can omit either end of a match. Only admit expressions whose
-		// atoms cannot consume LF: no escapes (including escaped newlines),
-		// character classes, or dotAll (global or scoped). `m` only changes anchors.
-		const withholdDiff = this.#regexEntries.some(
-			({ regex }) =>
-				regex.dotAll || regex.source.includes("\\") || regex.source.includes("[") || regex.source.includes("(?"),
-		);
-		return Object.assign(redact, { withholdDiff });
+		return Object.assign(redact, { withholdDiff: false, withholdWorkspace: false });
 	}
 
 	/** Obfuscate all secrets in text. Bidirectional placeholders for obfuscate mode, one-way for replace mode. */

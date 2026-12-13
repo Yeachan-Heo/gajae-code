@@ -727,11 +727,12 @@ describe("/fresh-audit runtime", () => {
 		const { calls, runner } = recordingRunner();
 		const audit = await runFreshAudit(ctx.session, { runCritic: runner });
 		const stored = await loadFreshAuditRecord(ctx.session, audit.artifact);
-		expect(stored.bundle.workspace).toMatchObject({ kind: "git", status: expect.stringContaining("report.txt") });
+		expect(stored.bundle.workspace?.kind).toBe("git_error");
 		for (const text of [calls[0].task, JSON.stringify(stored)]) {
 			expect(text).not.toContain("fixture-two");
 			expect(text).not.toContain("fixture-three");
-			expect(text).toContain("Git diff withheld");
+			expect(text).not.toContain("report.txt");
+			expect(text).toContain("Git evidence withheld");
 		}
 	});
 

@@ -1233,6 +1233,28 @@ describe("fresh-audit evidence bundle", () => {
 		expect(result).not.toContain("+end");
 	});
 
+	it.each([
+		"^(a+)+$",
+		"a*a*a*b",
+		"(a|aa)+$",
+		"a{1,10}",
+		"a?",
+		"a.b",
+		"^$",
+	])("never runs unbounded workspace regex %s on repository data", async content => {
+		const dir = repo();
+		const obfuscator = createSecretObfuscator([{ type: "regex", content }]);
+		const mask = vi.spyOn(obfuscator, "obfuscate");
+		const redact = obfuscator.createGitRedactor();
+		const line = "aaaa!";
+		expect(redactUnifiedDiff(`@@ -0,0 +1 @@\n+${line}\n`, redact)).toContain("Git diff withheld");
+		expect(await collectWorkspaceState(dir, undefined, redact)).toMatchObject({
+			kind: "git_error",
+			message: expect.stringContaining("Git evidence withheld"),
+		});
+		expect(mask).not.toHaveBeenCalled();
+	});
+
 	itInertGit("does not acquire staged or unstaged diff bodies for ambiguous regexes before first commit", async () => {
 		const dir = repo();
 		await Bun.write(path.join(dir, "partial.txt"), "fragment\n");
@@ -1243,10 +1265,8 @@ describe("fresh-audit evidence bundle", () => {
 		try {
 			const state = await collectWorkspaceState(dir, undefined, redact);
 			expect(state).toMatchObject({
-				kind: "git",
-				head: null,
-				diff: expect.stringContaining("Git diff withheld"),
-				status: expect.stringContaining("partial.txt"),
+				kind: "git_error",
+				message: expect.stringContaining("Git evidence withheld"),
 			});
 			expect(diff).not.toHaveBeenCalled();
 		} finally {
@@ -1273,7 +1293,10 @@ describe("fresh-audit evidence bundle", () => {
 			redact: text => text.replaceAll(secret, "[masked]"),
 		});
 		expect(JSON.stringify(bundle)).not.toContain("private-fragment");
-		expect(bundle.workspace).toMatchObject({ kind: "git", diff: expect.stringContaining("Git diff withheld") });
+		expect(bundle.workspace).toMatchObject({
+			kind: "git_error",
+			message: expect.stringContaining("Git evidence withheld"),
+		});
 	});
 
 	it("withholds a hunk whose body ends before its line counts", () => {
@@ -1319,6 +1342,7 @@ describe("fresh-audit evidence bundle", () => {
 				entries: [],
 				images: { save: async () => "artifact" + "://0", load: async () => undefined },
 				redact: text => obfuscator.obfuscate(text),
+				redactGit: obfuscator.createGitRedactor(),
 			});
 			expect(bundle.workspace?.kind).toBe("git");
 			const root = bundle.workspace?.kind === "git" ? bundle.workspace.root : "";
