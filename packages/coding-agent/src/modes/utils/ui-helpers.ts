@@ -1235,7 +1235,8 @@ export class UiHelpers {
 			return;
 		}
 		if (this.isKnownSlashCommand(message.text)) {
-			await this.ctx.session.prompt(message.text);
+			if (message.inputRewritten) await this.ctx.session.prompt(message.text, { inputRewritten: true });
+			else await this.ctx.session.prompt(message.text);
 			return;
 		}
 		await this.ctx.withLocalSubmission(message.text, () =>
@@ -1244,6 +1245,7 @@ export class UiHelpers {
 						followUpQueuePolicy: this.#compactionFollowUpQueuePolicy(message),
 					})
 				: this.ctx.session.prompt(message.text, {
+						...(message.inputRewritten ? { inputRewritten: true } : {}),
 						streamingBehavior: "steer",
 						steerQueuePolicy: this.#compactionSteerQueuePolicy(message),
 					}),
@@ -1381,7 +1383,12 @@ export class UiHelpers {
 							steerQueuePolicy: this.#compactionSteerQueuePolicy(firstPrompt),
 						};
 			const promptPromise = this.ctx.session
-				.collectQueuedMessages(ownedByFlush, () => this.ctx.session.prompt(firstPrompt.text, firstPromptOptions))
+				.collectQueuedMessages(ownedByFlush, () =>
+					this.ctx.session.prompt(
+						firstPrompt.text,
+						firstPrompt.inputRewritten ? { ...firstPromptOptions, inputRewritten: true } : firstPromptOptions,
+					),
+				)
 				.catch((error: unknown) => {
 					disposeFirstPrompt();
 					restoreQueue(error);

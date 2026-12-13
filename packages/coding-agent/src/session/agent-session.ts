@@ -1319,6 +1319,8 @@ type PreSubmitBuilder = {
 
 /** Options for AgentSession.prompt() */
 export interface PromptOptions {
+	/** @internal A TUI rewrite may resolve as a skill here after a registry refresh. */
+	inputRewritten?: true;
 	/** Internal single-shot host policy: keep this invocation open across dependency waits. */
 	holdAwaitedJobs?: boolean;
 	/** Whether to expand file-based prompt templates (default: true) */
@@ -18930,7 +18932,7 @@ export class AgentSession {
 						...(workflowIntentDiff ? { workflowIntentDiff } : {}),
 					},
 				};
-				this.#userPromptSkillInvocations.add(skillOptions);
+				if (!options?.inputRewritten) this.#userPromptSkillInvocations.add(skillOptions);
 				await this.invokeSkill(invocation.skill.name, invocation.args, skillOptions);
 				// Preserve plan-mode enforcement for inline skill invocations (review P2 #7321).
 				// A queued (followUp/steer) skill has not run yet; the last assistant message belongs to the

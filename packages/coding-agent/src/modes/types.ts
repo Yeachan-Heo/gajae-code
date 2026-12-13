@@ -56,6 +56,7 @@ export type CompactionQueuedMessage = {
 
 export type SubmittedUserInput = {
 	text: string;
+	inputRewritten?: true;
 	images?: ImageContent[];
 	customType?: string;
 	display?: boolean;

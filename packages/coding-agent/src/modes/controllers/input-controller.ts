@@ -1331,6 +1331,8 @@ export class InputController {
 			}
 		}
 
+		// The session may resolve a slash command before the TUI skill map catches up.
+		const rewrittenSkillCandidate = text !== draftText && text.startsWith("/");
 		// Queue input during compaction
 		if (this.ctx.session.isCompacting) {
 			invalidateSessionTitleGeneration(this.ctx.sessionManager);
@@ -1390,9 +1392,17 @@ export class InputController {
 					? { streamingBehavior, images, followUpQueuePolicy: "sequential" as const }
 					: { streamingBehavior, images, steerQueuePolicy: "sequential" as const };
 			await this.#sendOrHandBack(draftText, pendingImages, composer, () =>
-				this.ctx.withLocalSubmission(text, () => this.ctx.session.prompt(text, promptOptions), {
-					imageCount: images?.length ?? 0,
-				}),
+				this.ctx.withLocalSubmission(
+					text,
+					() =>
+						this.ctx.session.prompt(
+							text,
+							rewrittenSkillCandidate ? { ...promptOptions, inputRewritten: true } : promptOptions,
+						),
+					{
+						imageCount: images?.length ?? 0,
+					},
+				),
 			);
 			this.ctx.updatePendingMessagesDisplay();
 			this.ctx.ui.requestRender();
@@ -1405,6 +1415,9 @@ export class InputController {
 		this.ctx.flushPendingBashComponents();
 
 		this.maybeGenerateSessionTitle(text);
+		const promptComposer: ComposerSubmissionOptions = rewrittenSkillCandidate
+			? { ...composer, inputRewritten: true }
+			: composer;
 
 		if (this.ctx.onInputCallback) {
 			// Include any pending images from clipboard paste
@@ -1412,13 +1425,13 @@ export class InputController {
 			this.#clearPendingImagesIfOwnedBy(pendingImages, composer);
 
 			// Render user message immediately, then let session events catch up
-			const submission = this.ctx.startPendingSubmission({ text, images }, composer);
+			const submission = this.ctx.startPendingSubmission({ text, images }, promptComposer);
 
 			this.ctx.onInputCallback(submission);
 			composer.editor.consumeHistoryDraft?.(pendingImages);
 		} else if (!this.#deferredSubmission) {
 			const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
-			this.#deferredSubmission = { text, images, composer };
+			this.#deferredSubmission = { text, images, composer: promptComposer };
 			if (this.#canModifyComposer(composer)) {
 				composer.editor.consumeHistoryDraft?.(pendingImages);
 				this.ctx.editor.setText("");
@@ -1441,7 +1454,7 @@ export class InputController {
 		this.#deferredSubmission = undefined;
 		return this.ctx.startPendingSubmission(
 			{ text: deferredSubmission.text, images: deferredSubmission.images },
-			{ ownsComposer: false, editor: deferredSubmission.composer.editor },
+			{ ...deferredSubmission.composer, ownsComposer: false },
 		);
 	}
 
@@ -2087,6 +2100,7 @@ export class InputController {
 		}
 		const text = extensionResult.text;
 		if (!text) return;
+		const rewrittenSkillCandidate = text !== draft && text.startsWith("/");
 		if (this.#rejectUnattachedImageReferences(text, extensionResult.effectiveImages)) return;
 		if (this.ctx.session.isCompacting) {
 			// Compaction may have started during the extension await, after the pre-await image
@@ -2161,6 +2175,7 @@ export class InputController {
 					text,
 					() =>
 						this.ctx.session.prompt(text, {
+							...(rewrittenSkillCandidate ? { inputRewritten: true } : {}),
 							streamingBehavior: "followUp",
 							images,
 							followUpQueuePolicy: "sequential",
@@ -2179,7 +2194,12 @@ export class InputController {
 		await this.#sendOrHandBack(draft, pendingImages, undefined, () =>
 			this.ctx.withLocalSubmission(
 				text,
-				() => (images ? this.ctx.session.prompt(text, { images }) : this.ctx.session.prompt(text)),
+				() =>
+					rewrittenSkillCandidate
+						? this.ctx.session.prompt(text, { images, inputRewritten: true })
+						: images
+							? this.ctx.session.prompt(text, { images })
+							: this.ctx.session.prompt(text),
 				{ imageCount: images?.length ?? 0 },
 			),
 		);

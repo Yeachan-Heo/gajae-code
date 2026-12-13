@@ -442,7 +442,10 @@ export async function submitInteractiveInput(
 						display: input.display ?? false,
 						attribution: "agent",
 					})
-				: session.prompt(input.text, { images: input.images });
+				: session.prompt(input.text, {
+						images: input.images,
+						...(input.inputRewritten ? { inputRewritten: true } : {}),
+					});
 			const promptResult = prompt.then(
 				() => ({ type: "prompt" as const }),
 				(error: unknown) => ({ type: "error" as const, error }),

@@ -1410,6 +1410,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	): SubmittedUserInput {
 		const submission: SubmittedUserInput = {
 			text: input.text,
+			...(options?.inputRewritten ? { inputRewritten: true } : {}),
 			images: input.images,
 			customType: input.customType,
 			display: input.display,

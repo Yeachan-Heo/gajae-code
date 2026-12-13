@@ -32,6 +32,7 @@ import { CommandController } from "../../src/modes/controllers/command-controlle
 import { InputController } from "../../src/modes/controllers/input-controller";
 import { setThemeInstance } from "../../src/modes/theme/theme";
 import type { InteractiveModeContext } from "../../src/modes/types";
+import { UiHelpers } from "../../src/modes/utils/ui-helpers";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "../../src/sdk";
 import * as sdkModule from "../../src/sdk";
@@ -1268,6 +1269,54 @@ describe("fresh-audit publication and sharing", () => {
 		await expect(runFreshAudit(ctx.session)).rejects.toThrow("no user request");
 		expect(mock.calls).toHaveLength(0);
 		noPublication();
+	});
+
+	it.each([
+		{ mode: "steer", inputRewritten: false },
+		{ mode: "steer", inputRewritten: true },
+		{ mode: "followUp", inputRewritten: false },
+		{ mode: "followUp", inputRewritten: true },
+	] as const)("keeps skill provenance on compaction's first prompt fallback %j", async ({ mode, inputRewritten }) => {
+		const args = "Render the chart after compaction";
+		const text = `${skillCommand} ${args}`;
+		const showError = vi.fn();
+		const recordLocalSubmission = vi.fn(() => () => {});
+		const tui = {
+			session: ctx.session,
+			compactionQueuedMessages: [],
+			editor: { addToHistory: vi.fn(), setText: vi.fn() },
+			// The session knows this skill even though the TUI cannot classify it as a command.
+			skillCommands: new Map(),
+			fileSlashCommands: new Set(),
+			recordLocalSubmission,
+			updatePendingMessagesDisplay: vi.fn(),
+			showStatus: vi.fn(),
+			showError,
+		} as unknown as InteractiveModeContext;
+		expect(ctx.session.skills).toContainEqual(expect.objectContaining({ name: skillName }));
+		const helpers = new UiHelpers(tui);
+		const prompt = vi.spyOn(ctx.session, "prompt");
+		helpers.queueCompactionMessage(text, mode, {
+			ownsComposer: true,
+			editor: tui.editor,
+			...(inputRewritten ? { inputRewritten: true } : {}),
+		});
+		await helpers.flushCompactionQueue({ willRetry: false });
+		// Flush launches the first prompt without awaiting it. Observe the real call's promise.
+		expect(recordLocalSubmission).toHaveBeenCalledWith(text);
+		expect(prompt).toHaveBeenCalledTimes(1);
+		await prompt.mock.results[0]!.value;
+		expect(showError).not.toHaveBeenCalled();
+		expect(tui.compactionQueuedMessages).toEqual([]);
+		expect(JSON.stringify(mock.calls[0]?.context.messages)).toContain(skillBody);
+
+		const persisted = lastSkillPrompt();
+		expect(persisted).toMatchObject({ details: { name: skillName, args } });
+		if (inputRewritten) {
+			expect(persisted).not.toHaveProperty("skillInvocation");
+		} else {
+			expect(persisted).toHaveProperty("skillInvocation", "explicit-user-v1");
+		}
 	});
 
 	it("keeps skill image labels through both hook rewrites without claiming user intent", async () => {
