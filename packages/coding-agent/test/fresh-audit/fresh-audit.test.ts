@@ -1319,6 +1319,25 @@ describe("fresh-audit publication and sharing", () => {
 		}
 	});
 
+	it("does not stamp an inline skill rewritten before the session resolves it", async () => {
+		const draft = "ordinary input";
+		inputRewrite = { from: draft, to: `Fix renderer ${skillCommand}` };
+		const tui = {
+			editor: { getText: () => draft, addToHistory: vi.fn(), setText: vi.fn() },
+			hasActiveBtw: () => false,
+			pendingImages: [],
+			session: ctx.session,
+			sessionManager: ctx.sessionManager,
+			settings: ctx.session.settings,
+			skillCommands: new Map(),
+			withLocalSubmission: (_text: string, send: () => Promise<void>) => send(),
+		} as unknown as InteractiveModeContext;
+		await new InputController(tui).handleFollowUp();
+		expect(lastSkillPrompt()).toMatchObject({ details: { name: skillName } });
+		expect(lastSkillPrompt()).not.toHaveProperty("skillInvocation");
+		await expect(runFreshAudit(ctx.session)).rejects.toThrow("no user request");
+	});
+
 	it("keeps skill image labels through both hook rewrites without claiming user intent", async () => {
 		const from = `${skillCommand} original [image 2]`;
 		inputRewrite = { from, to: `${skillCommand} changed [image 2]` };

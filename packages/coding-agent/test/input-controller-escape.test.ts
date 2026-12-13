@@ -1903,7 +1903,11 @@ describe("InputController command palette", () => {
 			text: "transformed prompt",
 			images: undefined,
 		});
-		expect(spies.startPendingSubmission.mock.calls[0]?.[1]).toEqual({ ownsComposer: false, editor });
+		expect(spies.startPendingSubmission.mock.calls[0]?.[1]).toEqual({
+			ownsComposer: false,
+			editor,
+			inputRewritten: true,
+		});
 		expect(editor.getText()).toBe("new draft");
 		expect(editor.getCursor()).toEqual({ line: 0, col: 4 });
 		expect(ctx.pendingImages).toEqual([successorImage]);
@@ -1989,7 +1993,11 @@ describe("InputController command palette", () => {
 			text: "replacement prompt",
 			images: undefined,
 		});
-		expect(spies.startPendingSubmission.mock.calls[0]?.[1]).toEqual({ ownsComposer: false, editor });
+		expect(spies.startPendingSubmission.mock.calls[0]?.[1]).toEqual({
+			ownsComposer: false,
+			editor,
+			inputRewritten: true,
+		});
 
 		expect(replacement.setText).not.toHaveBeenCalled();
 		expect(replacement.addToHistory).not.toHaveBeenCalled();

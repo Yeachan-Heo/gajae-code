@@ -1230,7 +1230,7 @@ export class InputController {
 		const slashResult = await executeBuiltinSlashCommand(text, {
 			ctx: this.ctx,
 			handleBackgroundCommand: () => this.handleBackgroundCommand(),
-			composer,
+			composer: text === draftText ? composer : { ...composer, inputRewritten: true },
 		});
 		if (slashResult === true) {
 			return;
@@ -1331,8 +1331,8 @@ export class InputController {
 			}
 		}
 
-		// The session may resolve a slash command before the TUI skill map catches up.
-		const rewrittenSkillCandidate = text !== draftText && text.startsWith("/");
+		// The session may resolve an inline skill before the TUI skill map catches up.
+		const rewrittenSkillCandidate = text !== draftText;
 		// Queue input during compaction
 		if (this.ctx.session.isCompacting) {
 			invalidateSessionTitleGeneration(this.ctx.sessionManager);
@@ -2100,7 +2100,7 @@ export class InputController {
 		}
 		const text = extensionResult.text;
 		if (!text) return;
-		const rewrittenSkillCandidate = text !== draft && text.startsWith("/");
+		const rewrittenSkillCandidate = text !== draft;
 		if (this.#rejectUnattachedImageReferences(text, extensionResult.effectiveImages)) return;
 		if (this.ctx.session.isCompacting) {
 			// Compaction may have started during the extension await, after the pre-await image
