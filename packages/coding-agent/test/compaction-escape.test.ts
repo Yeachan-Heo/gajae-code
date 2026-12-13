@@ -62,6 +62,7 @@ async function runScenario(
 		maintenanceOnly?: boolean;
 		activeSubmission?: boolean;
 		newerDraft?: boolean;
+		stripNewerImage?: boolean;
 		swapMarkers?: boolean;
 		freshFollowUp?: boolean;
 		drainedPreflight?: boolean;
@@ -80,6 +81,9 @@ async function runScenario(
 		extensionPath,
 		`export default function(pi) {
 			pi.on("session_before_compact", event => globalThis.__reproCompactHook(event));
+			if (${!!options.stripNewerImage}) pi.on("input", event => {
+				if (event.text.startsWith("newer draft")) return { text: "newer draft", images: [] };
+			});
 			if (${!!options.swapMarkers}) pi.on("input", event => {
 				return {
 					text: "prefix: " + event.text.replace("[image 1] [image 2]", "[image 2] [image 1]"),
@@ -397,8 +401,18 @@ async function runScenario(
 		await compactEntered.promise;
 		expect(session.isCompacting).toBe(true);
 		if (mode && options.newerDraft) {
-			mode.editor.setText('newer draft [image 1] source="/tmp/[image 1].png"');
+			const draft = 'newer draft [image 1] source="/tmp/[image 1].png"';
 			mode.pendingImages = [{ ...images[0], data: "bmV3ZXI=" }];
+			if (options.stripNewerImage) {
+				// Enter empties the editor before the input hook runs.
+				const attachments = mode.pendingImages;
+				await new InputController(mode).submitText(draft, { ownsComposer: true, editor: mode.editor });
+				expect(mode.compactionQueuedMessages).toHaveLength(0);
+				expect(mode.editor.getText()).toBe(draft);
+				expect(mode.pendingImages).toBe(attachments);
+			} else {
+				mode.editor.setText(draft);
+			}
 		}
 		if (options.queue) {
 			ctx.compactionQueuedMessages.push({
@@ -601,6 +615,15 @@ test("preflight Esc restores the active attachment ahead of queued input", async
 
 test("preflight Esc retries a sparse attachment before the newer draft without rewriting source paths", async () => {
 	await runScenario("active-and-newer", { preflight: true, activeSubmission: true, newerDraft: true });
+}, 20000);
+
+test("preflight Esc keeps both drafts when a hook strips the newer image during compaction", async () => {
+	await runScenario("stripped-image", {
+		preflight: true,
+		activeSubmission: true,
+		newerDraft: true,
+		stripNewerImage: true,
+	});
 }, 20000);
 
 test("preflight Esc restores original attachments and retry applies the prefix and image swap once", async () => {
