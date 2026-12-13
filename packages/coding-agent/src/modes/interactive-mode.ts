@@ -2708,6 +2708,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#commandController.handleHandoffCommand(customInstructions);
 	}
 
+	handleFreshAuditCommand(args: string): Promise<void> {
+		return this.#commandController.handleFreshAuditCommand(args);
+	}
+
 	handleContributionPrepCommand(customInstructions?: string): Promise<void> {
 		return this.#commandController.handleContributionPrepCommand(customInstructions);
 	}

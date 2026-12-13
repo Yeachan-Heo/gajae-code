@@ -645,6 +645,9 @@ import { ToolChoiceQueue } from "./tool-choice-queue";
 import { pruneSupersededMaintenanceReminders, pruneSupersededVolatileProjectContext } from "./volatile-context-pruning";
 import { TerminalIdleAdmissionError, YieldQueue } from "./yield-queue";
 
+/** Internal lifecycle capability; not a public session control. */
+export const prepareIdleRelease = Symbol("prepareIdleRelease");
+
 /**
  * Message shapes this session persists through the manager. `appendMessage` also accepts hook
  * messages, which this session never writes.
@@ -1079,6 +1082,8 @@ export interface AgentSessionConfig {
 	agent: Agent;
 	sessionManager: SessionManager;
 	settings: Settings;
+	/** Keep prompt text literal and omit automatic per-turn prompt context. */
+	trustedPromptOnly?: boolean;
 	/** The session's REQUESTED effective agent directory, independent of the
 	 * global Settings singleton (which may be reused across sessions). */
 	agentDir?: string;
@@ -1159,6 +1164,12 @@ export interface AgentSessionConfig {
 	) => Promise<{ systemPrompt: string[] }>;
 	/** Initial workspace tree snapshot used for the first volatile per-turn context message. */
 	workspaceTree?: WorkspaceTree;
+	/**
+	 * The session's tools read no ignore file (`ToolSession.skipIgnoreFiles`).
+	 * The workspace tree is then never re-scanned, since a scan opens them: the
+	 * initial `workspaceTree` stays the session's tree.
+	 */
+	skipIgnoreFiles?: boolean;
 	/** Called after a lazy first-turn scan publishes the resolved tree to the stable prompt builder. */
 	onWorkspaceTreeReady?: (tree: WorkspaceTree) => void | Promise<void>;
 	/** Rebuild the SSH tool from current capability discovery results. */
@@ -4960,6 +4971,7 @@ export class AgentSession {
 	#workerIntegrationRequestedForTurn = false;
 	// First-party internal before-agent-start contributors (not user hooks).
 	#beforeAgentStartContributors: BeforeAgentStartContributor[] = [];
+	readonly #trustedPromptOnly: boolean;
 
 	#skills: Skill[];
 	#skillWarnings: SkillWarning[];
@@ -5015,6 +5027,7 @@ export class AgentSession {
 	#requestedToolNames: ReadonlySet<string> | undefined;
 	#baseSystemPrompt: string[];
 	#initialWorkspaceTree: WorkspaceTree | undefined;
+	#skipIgnoreFiles: boolean;
 	#workspaceTreeService: LazyService<WorkspaceTreeRuntime> | undefined;
 	#onWorkspaceTreeReady: ((tree: WorkspaceTree) => void | Promise<void>) | undefined;
 	#networkPrewarmService: LazyService<NetworkPrewarmRuntime> | undefined;
@@ -5394,9 +5407,76 @@ export class AgentSession {
 	/** Atomically refuse busy retirement or fence every prompt admission until disposal. */
 	prepareCloseIfIdle(): void {
 		this.#assertSessionAdmissionOpen();
+		this.#assertIdleForRetirement();
+		this.#sessionAdmissionClosing = true;
+	}
+
+	async [prepareIdleRelease](sessionId: string): Promise<{ released: true }> {
+		this.#assertSessionAdmissionOpen();
+		const transcript = this.sessionManager;
+		const file = transcript.getSessionFile();
+		if (!file || !transcript.isPersisted() || transcript.getSessionId() !== sessionId)
+			throw new Error("Idle release requires the current durable session.");
+		const leaf = transcript.getLeafId();
+		const manager = this.#ownedAsyncJobManager ?? AsyncJobManager.instance();
+		this.#assertIdleForRetirement(true);
+		// Neither fence may yield before both are held. Successful release retains
+		// both through host teardown; a refused release must leave a usable host.
+		const jobs = manager?.beginIdleRelease();
+		if (manager && !jobs) throw Object.assign(new AgentBusyError("Session jobs are not idle."), { code: "busy" });
+		this.#sessionAdmissionClosing = true;
+		try {
+			transcript.assertTranscriptUnchanged();
+			await transcript.ensureOnDisk();
+			await transcript.flush();
+			transcript.assertTranscriptUnchanged();
+			this.#assertIdleForRetirement(true);
+			if (
+				this.#isDisposed ||
+				this.#sessionAdmissionClosed ||
+				this.sessionManager !== transcript ||
+				transcript.getSessionId() !== sessionId ||
+				transcript.getSessionFile() !== file ||
+				transcript.getLeafId() !== leaf ||
+				transcript.getTranscriptFileBytes() <= 0 ||
+				transcript.getLatchedPersistenceFailure() ||
+				(this.#ownedAsyncJobManager ?? AsyncJobManager.instance()) !== manager ||
+				(jobs && !jobs.stillIdle())
+			)
+				throw new Error("Session changed during idle release checkpoint.");
+			return { released: true };
+		} catch (error) {
+			jobs?.rollback();
+			if (!this.#isDisposed && !this.#sessionAdmissionClosed) this.#sessionAdmissionClosing = false;
+			throw error;
+		}
+	}
+
+	#assertIdleForRetirement(release = false): void {
 		const manager = this.#ownedAsyncJobManager ?? AsyncJobManager.instance();
 		const ownerFilter = this.#agentId ? { ownerId: this.#agentId } : undefined;
 		if (
+			(release &&
+				(this.isCompacting ||
+					this.#isSessionSettlementPending() ||
+					this.#pendingSdkAgentEnds.size > 0 ||
+					this.#activeSdkRunToken !== undefined ||
+					this.#activeLogicalRunId !== undefined ||
+					this.#autoSessionTitleInFlight !== undefined ||
+					this.isGeneratingHandoff ||
+					this.isRetrying ||
+					this.hasPendingBashMessages ||
+					this.hasPendingPythonMessages ||
+					this.#startupTurnBarrierPending ||
+					this.#abortUnwind !== undefined ||
+					this.#postPromptTasks.size > 0 ||
+					this.#activeFollowUpReservationEpochs.size > 0 ||
+					this.#trackedQueuedInputs.size > 0 ||
+					this.#trackedQueuedInputsAwaitingOwnRun.size > 0 ||
+					this.#steeringMessages.length > 0 ||
+					this.#followUpMessages.length > 0 ||
+					!this.#canonicalMessageAdmissionTail.released ||
+					this.yieldQueue.has())) ||
 			this.isStreaming ||
 			this.#btwTurns.size > 0 ||
 			this.isBashRunning ||
@@ -5419,9 +5499,6 @@ export class AgentSession {
 		) {
 			throw Object.assign(new AgentBusyError("Session is not idle."), { code: "busy" });
 		}
-		// No await may separate the idle read from this fence. Existing ingress and
-		// continuation admissions recheck it before starting any agent work.
-		this.#sessionAdmissionClosing = true;
 	}
 
 	/**
@@ -7502,7 +7579,9 @@ export class AgentSession {
 		this.#getMcpServerInstructions = config.getMcpServerInstructions;
 		this.#reloadSshTool = config.reloadSshTool;
 		this.#baseSystemPrompt = this.agent.state.systemPrompt;
+		this.#trustedPromptOnly = config.trustedPromptOnly === true;
 		this.#initialWorkspaceTree = config.workspaceTree;
+		this.#skipIgnoreFiles = config.skipIgnoreFiles === true;
 		this.#workspaceTreeService = config.workspaceTreeService;
 		this.#networkPrewarmService = config.networkPrewarmService;
 		this.#onWorkspaceTreeReady = config.onWorkspaceTreeReady;
@@ -7861,7 +7940,7 @@ export class AgentSession {
 		// session factory, while retaining the durable emitter created above.
 		this.#workflowGateToolRestoration = new Promise<void>((resolve, reject) => {
 			queueMicrotask(() => {
-				if (this.#isDisposed) {
+				if (this.#isDisposed || this.#trustedPromptOnly) {
 					resolve();
 					return;
 				}
@@ -14935,6 +15014,11 @@ export class AgentSession {
 		return this.#sdkPermissionMode;
 	}
 
+	/** The configured secret obfuscator this session applies at the model boundary, if any secrets are loaded. */
+	get secretObfuscator(): SecretObfuscator | undefined {
+		return this.#obfuscator;
+	}
+
 	/** Permission-only provider for descendants, fenced by the parent's current policy epoch. */
 	getSdkPermissionProvider(): ClientBridge["requestPermission"] {
 		const provider = this.#sdkPermissionProvider;
@@ -16863,6 +16947,7 @@ export class AgentSession {
 	 * Refresh plugin sub-skill tools after workflow/sub-skill activation or phase changes.
 	 */
 	async refreshGjcSubskillTools(): Promise<void> {
+		if (this.#trustedPromptOnly) return;
 		// Retry failed restoration during turn preflight, not the cancellation-sensitive terminal path.
 		if (this.#workflowHydrationRetrySessionId === this.sessionManager.getSessionId()) {
 			await this.#attachAskToolIfWorkflowActive();
@@ -17076,6 +17161,7 @@ export class AgentSession {
 		hindsightRecall: string | undefined;
 		hindsightState: HindsightSessionState | undefined;
 	}> {
+		if (this.#trustedPromptOnly) return { hindsightRecall: undefined, hindsightState: undefined };
 		const volatileProjectContextMessage = await this.#buildVolatileProjectContextMessage();
 		this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
 		if (!this.#isLatestRetainedEphemeralCopy(volatileProjectContextMessage)) {
@@ -18625,8 +18711,8 @@ export class AgentSession {
 			this.#initialWorkspaceTree = undefined;
 			includeTree = this.#cachedWorkspaceTree;
 		} else if (
-			this.#pendingWorkspaceTreeRescope ||
-			Date.now() - this.#cachedWorkspaceTreeAt >= VOLATILE_TREE_TTL_MS
+			!this.#skipIgnoreFiles &&
+			(this.#pendingWorkspaceTreeRescope || Date.now() - this.#cachedWorkspaceTreeAt >= VOLATILE_TREE_TTL_MS)
 		) {
 			// A rescope retires the cached tree regardless of TTL, and must re-scan
 			// rather than reuse the launch-root snapshot the service already holds.
@@ -18763,7 +18849,7 @@ export class AgentSession {
 		this.#assertExternalSessionIngress();
 		const owner = this.#sessionAdmissionContext.getStore();
 		if (owner && !owner.released) throw this.#sessionAdmissionBusyError();
-		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
+		const expandPromptTemplates = !this.#trustedPromptOnly && (options?.expandPromptTemplates ?? true);
 		const claimsGenuineUserIntent = !options?.synthetic && options?.attribution !== "agent";
 
 		// Every prompt path can mutate Agent state, regardless of expansion or attribution.
@@ -19413,7 +19499,7 @@ export class AgentSession {
 		const preflightSignal = options?.preflightSignal
 			? AbortSignal.any([sessionPreflightSignal, options.preflightSignal])
 			: sessionPreflightSignal;
-		const rosterClaim = this.#claimIrcRosterCandidate();
+		const rosterClaim = this.#trustedPromptOnly ? null : this.#claimIrcRosterCandidate();
 		let hasPendingNextTurnMessages = false;
 		let pendingNextTurnMessageCount = 0;
 		let skipPostPromptRecoveryWait =
@@ -19509,6 +19595,13 @@ export class AgentSession {
 				if (options?.onFinalPreflight && !(await options.onFinalPreflight({ hasPendingNextTurnMessages }))) {
 					this.#resetInjectedContextSignatures();
 					return null;
+				}
+				// Audit evidence is literal data. In particular, even extracting an @mention can stat a
+				// path before the audit tool guard runs. Do not enter the ordinary enrichment pipeline.
+				if (this.#trustedPromptOnly) {
+					this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
+					this.sessionManager.buildSessionContext();
+					return [promptMessage];
 				}
 				if (!phaseACompleted) {
 					phaseACompleted = true;
