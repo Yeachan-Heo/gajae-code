@@ -334,6 +334,9 @@ describe("InputController /btw multi-turn routing", () => {
 		harness.editor.setText(text);
 		await new InputController(harness.ctx).handleFollowUp();
 
-		expect(harness.prompt).toHaveBeenCalledWith(text, expect.objectContaining({ streamingBehavior: "followUp" }));
+		expect(harness.prompt).toHaveBeenCalledWith(text, {
+			images: undefined,
+			onPreflightAccepted: expect.any(Function),
+		});
 	});
 });
