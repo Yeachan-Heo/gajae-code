@@ -6,7 +6,11 @@ import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { convertToLlm } from "@gajae-code/coding-agent/session/messages";
-import { SessionAppendPersistenceError, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import {
+	loadEntriesFromFile,
+	SessionAppendPersistenceError,
+	SessionManager,
+} from "@gajae-code/coding-agent/session/session-manager";
 import { TempDir } from "@gajae-code/utils";
 import { z } from "zod";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
@@ -321,6 +325,53 @@ describe("background IRC exchange delivery", () => {
 				releaseAbort.resolve();
 				releaseFlush.resolve();
 				await Promise.allSettled(operations);
+			}
+		});
+	}
+
+	for (const outcome of ["refused", "uncertain", "branch changed", "tail changed"] as const) {
+		it(`reconciles an IRC append behind the physical tail: ${outcome}`, async () => {
+			const directory = await TempDir.create("@gjc-branch-irc-append-");
+			tempDirs.push(directory);
+			const manager = SessionManager.create(directory.path(), directory.join("sessions"));
+			try {
+				const root = manager.appendContextClearEntry();
+				const sibling = manager.appendCustomEntry("newer");
+				await manager.ensureOnDisk();
+				await manager.flush();
+				manager.branch(root);
+				const details = { observationId: "branch-reply", snapshotClearRootId: root, excludeFromContext: true };
+				const error =
+					outcome === "uncertain"
+						? new SessionAppendPersistenceError("current_append", "unknown", new Error("unknown"))
+						: new Error("transcript_busy");
+				using append = vi.spyOn(manager, "appendCustomMessageEntry").mockImplementationOnce(() => {
+					if (outcome === "branch changed") manager.branch(sibling);
+					throw error;
+				});
+				const capture = manager.captureCommittedSnapshot.bind(manager);
+				using _capture = vi.spyOn(manager, "captureCommittedSnapshot").mockImplementationOnce(async id => {
+					const read = await capture(id);
+					if (outcome !== "tail changed" || read.kind !== "snapshot") return read;
+					return { kind: "snapshot", snapshot: { ...read.snapshot, entryIds: [root], leafId: root } };
+				});
+				const result = manager.appendIrcObservationDurably(
+					{ role: "custom", customType: "irc:autoreply", content: "pong", display: true, details, timestamp: 1 },
+					details.observationId,
+				);
+				if (outcome !== "refused") {
+					await expect(result).rejects.toBe(error);
+					expect(append).toHaveBeenCalledTimes(1);
+					return;
+				}
+				const id = await result;
+				expect(append).toHaveBeenCalledTimes(2);
+				const entries = await loadEntriesFromFile(manager.getSessionFile()!);
+				expect(entries.filter(entry => entry.type === "custom_message")).toMatchObject([
+					{ id, parentId: root, customType: "irc:autoreply", details },
+				]);
+			} finally {
+				await manager.close();
 			}
 		});
 	}

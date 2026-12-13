@@ -21459,6 +21459,11 @@ export class SessionManager {
 	/** Save an IRC observation, retrying only after a refusal or confirmed absence. */
 	async appendIrcObservationDurably(message: CustomMessage, observationId: string): Promise<string> {
 		const parentId = this.#leafId;
+		const generation = this.#branchGeneration;
+		const sessionId = this.#sessionId;
+		// /tree moves the append parent without moving the physical end of the transcript.
+		const tail = this.#fileEntries.at(-1);
+		const physicalTailId = tail && tail.type !== "session" ? tail.id : null;
 		for (let attempt = 0; ; attempt++) {
 			try {
 				const entryId = this.appendCustomMessageEntry(
@@ -21478,16 +21483,21 @@ export class SessionManager {
 				const read = this.persist
 					? await this.captureCommittedSnapshot(observationId)
 					: { kind: "absent" as const };
+				if (this.#sessionId !== sessionId) throw error;
 				const snapshot =
-					read.kind === "snapshot" && read.snapshot.sessionId === this.#sessionId ? read.snapshot : undefined;
+					read.kind === "snapshot" && read.snapshot.sessionId === sessionId ? read.snapshot : undefined;
 				const committedId = snapshot?.ircObservationEntryId;
 				if (committedId && this.#resolveEntry(committedId)) return committedId;
 
 				const refusedBeforeWrite = isTranscriptBusy(error) || classifyAppendFailure(error).kind === "not_committed";
+				// Only a known refusal can retry behind a newer physical tail. An uncertain
+				// append still needs the committed transcript to end at its parent.
+				const expectedTailId = refusedBeforeWrite ? physicalTailId : parentId;
 				const confirmedMissing =
 					!committedId &&
+					this.#branchGeneration === generation &&
 					this.#leafId === parentId &&
-					(snapshot ? snapshot.leafId === parentId : read.kind === "absent" && refusedBeforeWrite);
+					(snapshot ? snapshot.leafId === expectedTailId : read.kind === "absent" && refusedBeforeWrite);
 				if (!confirmedMissing || attempt > 0) throw error;
 			}
 		}
