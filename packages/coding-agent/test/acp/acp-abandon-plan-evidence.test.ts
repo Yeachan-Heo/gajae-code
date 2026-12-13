@@ -245,6 +245,7 @@ async function createFixture(): Promise<Fixture> {
 		version: 1,
 		protocolVersion: 3,
 		packageGeneration: packageJson.version,
+		sessionIndexVersion: 5,
 		ownerId: "test-owner",
 		pid: process.pid,
 		host: "127.0.0.1",

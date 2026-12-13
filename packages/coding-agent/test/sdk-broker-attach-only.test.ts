@@ -54,6 +54,7 @@ async function writeDiscovery(dir: string, overrides: Record<string, unknown>): 
 			version: 1,
 			protocolVersion: 3,
 			packageGeneration: resolveBrokerPackageGeneration(),
+			sessionIndexVersion: 5,
 			host: "127.0.0.1",
 			port: 1,
 			url: "ws://127.0.0.1:1",
@@ -111,6 +112,15 @@ it("refuses without spawning when the discovery heartbeat is stale", async () =>
 	const dir = await agentDir();
 	await writeDiscovery(dir, { heartbeatAt: 0 });
 	await expectUnavailableWithoutSpawn(dir);
+});
+
+it("refuses a same-package pre-v5 owner without spawning or replacing it", async () => {
+	process.env[SDK_BROKER_AUTOSTART_ENV] = "0";
+	const dir = await agentDir();
+	await writeDiscovery(dir, { sessionIndexVersion: undefined });
+	expect((await readBrokerDiscovery(dir))?.pid).toBe(process.pid);
+	await expectUnavailableWithoutSpawn(dir);
+	expect((await readBrokerDiscovery(dir))?.pid).toBe(process.pid);
 });
 
 it("refuses a live but incompatible owner without retiring it", async () => {

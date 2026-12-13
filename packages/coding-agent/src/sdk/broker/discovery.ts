@@ -393,6 +393,8 @@ export interface BrokerDiscovery {
 	version: typeof SDK_STATE_VERSION;
 	protocolVersion: 3;
 	packageGeneration: string;
+	/** Absent on pre-v5 brokers, which cannot replay new host registrations. */
+	sessionIndexVersion?: number;
 	/**
 	 * The runtime image this broker launches internal SDK processes with. Present
 	 * whenever the publisher could classify its own runtime, including when that

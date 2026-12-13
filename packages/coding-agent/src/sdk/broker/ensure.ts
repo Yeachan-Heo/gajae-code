@@ -41,6 +41,7 @@ import {
 	clearBrokerStartupFailureMarker,
 	readBrokerStartupFailureMarker,
 } from "./startup-failure";
+import { SESSION_INDEX_EVENT_VERSION } from "./state-version";
 
 /** Result of launching a broker through a hop/trampoline or as an exact fixture child. */
 export interface BrokerSpawnResult {
@@ -672,7 +673,10 @@ function brokerStartupExitStatus(
 
 export function isBrokerGenerationCompatible(discovery: BrokerDiscovery | null): boolean {
 	if (!discovery) return false;
-	return discovery.packageGeneration === resolveExpectedBrokerGeneration();
+	return (
+		discovery.packageGeneration === resolveExpectedBrokerGeneration() &&
+		discovery.sessionIndexVersion === SESSION_INDEX_EVENT_VERSION
+	);
 }
 
 /**

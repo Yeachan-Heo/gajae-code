@@ -4,7 +4,7 @@ import path from "node:path";
 import packageJson from "../package.json" with { type: "json" };
 import { Broker, resolveBrokerPackageGeneration } from "../src/sdk/broker/broker";
 import type { BrokerDiscovery } from "../src/sdk/broker/discovery";
-import { readBrokerDiscovery } from "../src/sdk/broker/discovery";
+import { brokerDiscoveryPath, readBrokerDiscovery } from "../src/sdk/broker/discovery";
 import { brokerOwnerIdentityMatchesForTest, ensureBroker } from "../src/sdk/broker/ensure";
 import { observeProcessIncarnation } from "../src/sdk/broker/process-incarnation";
 import { SdkClient } from "../src/sdk/client/client";
@@ -109,6 +109,24 @@ describe("sdk broker stale-generation fence (#5227)", () => {
 			await Bun.sleep(300);
 		} finally {
 			await staleBroker.stop().catch(() => {});
+			await shutdownPublishedBroker(agentDir);
+			await fs.rm(agentDir, { recursive: true, force: true });
+		}
+	});
+
+	test("ensureBroker replaces a live same-package owner predating the v5 index", async () => {
+		const agentDir = await fs.mkdtemp(path.join(import.meta.dir, "../.tmp-old-index-"));
+		const broker = new Broker({ agentDir });
+		try {
+			const stale = await broker.start();
+			await Bun.write(brokerDiscoveryPath(agentDir), JSON.stringify({ ...stale, sessionIndexVersion: undefined }));
+			expect((await readBrokerDiscovery(agentDir))?.ownerId).toBe(stale.ownerId);
+			const fresh = await ensureBroker({ agentDir });
+			expect(fresh.ownerId).not.toBe(stale.ownerId);
+			expect(fresh.sessionIndexVersion).toBe(5);
+			expect(fresh.packageGeneration).toBe(stale.packageGeneration);
+		} finally {
+			await broker.stop().catch(() => {});
 			await shutdownPublishedBroker(agentDir);
 			await fs.rm(agentDir, { recursive: true, force: true });
 		}

@@ -289,6 +289,7 @@ async function createFixture(yaml: string, options: { primaryControlSurface?: "c
 		version: 1,
 		protocolVersion: 3,
 		packageGeneration: packageJson.version,
+		sessionIndexVersion: 5,
 		ownerId: "test-owner",
 		pid: process.pid,
 		incarnation: processIncarnation,
