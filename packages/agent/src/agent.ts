@@ -1106,8 +1106,12 @@ export class Agent {
 			}
 		}
 
+		// Dispatch can change subscriptions, and a synchronous processor returns undefined.
+		const hasProcessor = this.#canonicalEventProcessor !== undefined;
 		const completion = this.#emit(event);
-		if (options) return completion ?? Promise.reject(new Error("The session transcript processor is unavailable"));
+		if (!options) return;
+		if (!hasProcessor) return Promise.reject(new Error("The session transcript processor is unavailable"));
+		return completion ?? Promise.resolve();
 	}
 
 	createExternalEventEmitterForCurrentRun(): ((event: AgentEvent) => void) | undefined {

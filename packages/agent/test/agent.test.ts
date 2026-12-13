@@ -844,6 +844,49 @@ describe("Agent", () => {
 		await Promise.all(completions.map(item => item.promise));
 	});
 
+	it("acknowledges a synchronous canonical processor exactly once even if it unsubscribes", async () => {
+		const agent = new Agent();
+		const message: AgentMessage = { role: "user", content: "sync", timestamp: 1 };
+		const processed: AgentMessage[] = [];
+		const unsubscribe = agent.subscribeCanonicalEvents(event => {
+			if (event.type === "message_end") processed.push(event.message);
+			unsubscribe();
+			return undefined;
+		});
+		const completion = agent.emitExternalEvent({ type: "message_end", message }, { awaitCanonical: true });
+		await expect(completion).resolves.toBeUndefined();
+		expect(processed).toEqual([message]);
+		expect(agent.state.messages).toEqual([message]);
+	});
+
+	it("rejects canonical acknowledgment when no processor was present at dispatch", async () => {
+		const agent = new Agent();
+		const message: AgentMessage = { role: "user", content: "missing", timestamp: 1 };
+		agent.subscribe(() => {
+			agent.subscribeCanonicalEvents(() => undefined);
+		});
+		const completion = agent.emitExternalEvent({ type: "message_end", message }, { awaitCanonical: true });
+		await expect(completion).rejects.toThrow("The session transcript processor is unavailable");
+	});
+
+	it("propagates synchronous and deferred canonical failures", async () => {
+		const agent = new Agent();
+		const message: AgentMessage = { role: "user", content: "failure", timestamp: 1 };
+		const publish = () => agent.emitExternalEvent({ type: "message_end", message }, { awaitCanonical: true });
+		const failure = new Error("publication failed");
+		const unsubscribe = agent.subscribeCanonicalEvents(() => {
+			throw failure;
+		});
+		await expect(publish()).rejects.toBe(failure);
+		unsubscribe();
+
+		const pending = Promise.withResolvers<void>();
+		agent.subscribeCanonicalEvents(() => pending.promise);
+		const completion = publish();
+		pending.reject(failure);
+		await expect(completion).rejects.toBe(failure);
+	});
+
 	it("returns static metadata via the plain setter", () => {
 		const agent = new Agent();
 		expect(agent.metadata).toBeUndefined();
