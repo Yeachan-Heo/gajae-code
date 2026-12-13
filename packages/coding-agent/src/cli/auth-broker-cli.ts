@@ -34,6 +34,7 @@ import {
 	SqliteAuthCredentialStore,
 	startAuthBroker,
 } from "@gajae-code/ai/core";
+import { checkOpenCodexStatus } from "@gajae-code/ai/providers/openai-opencodex-responses";
 import { $which, APP_NAME, getAgentDbPath, logger, VERSION } from "@gajae-code/utils";
 import { $ } from "bun";
 import chalk from "chalk";
@@ -198,6 +199,9 @@ function promptForLogin(rl: readline.Interface, question: string): Promise<strin
 }
 
 async function runLocalLogin(provider: OAuthProvider): Promise<void> {
+	if (provider === "opencodex") {
+		return checkOpenCodexStatus(message => process.stdout.write(`${message}\n`));
+	}
 	// Drive AuthStorage.login() in-process against the local SQLite store the
 	// broker uses. Previously this spawned a child process resolved via
 	// `import.meta.resolve("@gajae-code/ai/cli")`, which requires an on-disk
