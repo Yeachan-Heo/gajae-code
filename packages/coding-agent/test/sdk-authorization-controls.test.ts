@@ -23,6 +23,7 @@ import {
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import * as utils from "@gajae-code/utils";
 import { hookFetch } from "@gajae-code/utils";
 import { type ControlSurface, dispatchControl } from "../src/sdk/host/control";
 import { findOperation } from "../src/sdk/protocol/operation-registry";
@@ -65,6 +66,12 @@ describe("SDK secure-local authorization controls", () => {
 	beforeEach(async () => {
 		dir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-sdk-auth-"));
 		auth = await AuthStorage.create(path.join(dir, "auth.db"));
+		// The registry resolves trusted endpoint aliases during construction, before the test runs.
+		const { $pickCredentialEnv } = utils;
+		const pick = spyOn(utils, "$pickCredentialEnv").mockImplementation((...keys) =>
+			keys.includes("OPENAI_BASE_URL") ? undefined : $pickCredentialEnv(...keys),
+		);
+		restore.push(() => pick.mockRestore());
 		const registry = new ModelRegistry(auth, path.join(dir, "models.json"), Settings.isolated());
 		session = new AgentSession({
 			agent: new Agent({ initialState: { systemPrompt: ["Test"], tools: [], messages: [] } }),
@@ -273,6 +280,28 @@ describe("SDK secure-local authorization controls", () => {
 			expect(providerStatus(await controls.execute("auth.status", { provider: "anthropic" })).flow).toBeUndefined();
 		} finally {
 			release.resolve();
+		}
+	});
+
+	it("stores OpenAI keys against the implicit transport origin", async () => {
+		using _fetch = hookFetch(() => Response.json({ data: [] }));
+		const { readEndpointConfiguration } = utils;
+		const read = spyOn(utils, "readEndpointConfiguration").mockImplementation((configuration, key) =>
+			key === "OPENAI_BASE_URL" ? undefined : readEndpointConfiguration(configuration, key),
+		);
+		try {
+			const provider = "openai";
+			const key = "sdk-openai-fixture";
+			expect(await controls.execute("auth.apiKey.store", { provider, key })).toMatchObject({ saved: true });
+			expect(auth.get(provider)).toEqual({ type: "api_key", key, origin: "https://api.openai.com" });
+			const registry = session.modelRegistry;
+			const model = registry.getAll().find(model => model.provider === provider && model.baseUrl === "");
+			if (!model) throw new Error("Missing implicit OpenAI model");
+			expect(await registry.getApiKey(model)).toBe(key);
+			expect((await registry.getApiKeyWithCredentialRowId(model)).apiKey).toBe(key);
+			expect(await registry.getApiKey({ ...model, baseUrl: "https://other.example.test" })).not.toBe(key);
+		} finally {
+			read.mockRestore();
 		}
 	});
 

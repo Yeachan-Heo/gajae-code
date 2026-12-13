@@ -45,6 +45,7 @@ import {
 	unregisterCustomApis,
 } from "@gajae-code/ai/core";
 import { fetchModelsDevPayload, isRapidMlxCatalogRecord } from "@gajae-code/ai/provider-models/openai-compat";
+import { resolveOpenAIProviderBaseUrl } from "@gajae-code/ai/providers/openai-base-url";
 import { CODEX_BASE_URL } from "@gajae-code/ai/providers/openai-codex/constants";
 import { isDirectXaiReasoningEffortModel } from "@gajae-code/ai/providers/openai-completions-compat";
 
@@ -1255,6 +1256,11 @@ const PROVIDER_BASE_URL_ENV_ALIASES: Record<string, readonly string[]> = {
 	"google-vertex": ["GOOGLE_VERTEX_BASE_URL", "GOOGLE_BASE_URL", "GEMINI_BASE_URL"],
 	openai: ["OPENAI_BASE_URL"],
 };
+
+function modelCredentialBaseUrl(model: Model<Api>): string {
+	if (model.provider === "openai" && model.baseUrl === "") return resolveOpenAIProviderBaseUrl("", "api_key");
+	return model.baseUrl;
+}
 
 function getProviderBaseUrlEnvKeys(provider: string): string[] {
 	const normalized = provider
@@ -7967,7 +7973,11 @@ export class ModelRegistry {
 		if (storageProvider === "parallel") return "https://api.parallel.ai";
 		if (storageProvider === "perplexity") return "https://www.perplexity.ai";
 		if (storageProvider === "tavily") return "https://api.tavily.com";
-		const baseUrl = this.#getProviderBaseUrlForDiscovery(storageProvider);
+		let baseUrl = this.#getProviderBaseUrlForDiscovery(storageProvider);
+		if (baseUrl === undefined && storageProvider === "openai") {
+			const model = this.#models.find(model => model.provider === storageProvider);
+			if (model) baseUrl = modelCredentialBaseUrl(model);
+		}
 		if (!baseUrl) return undefined;
 		try {
 			const { origin, protocol } = new URL(baseUrl);
@@ -7975,7 +7985,9 @@ export class ModelRegistry {
 			for (const model of this.#models) {
 				if (model.provider !== storageProvider) continue;
 				const destination =
-					model.api === "openai-codex-responses" && model.baseUrl === "" ? CODEX_BASE_URL : model.baseUrl;
+					model.api === "openai-codex-responses" && model.baseUrl === ""
+						? CODEX_BASE_URL
+						: modelCredentialBaseUrl(model);
 				const url = new URL(destination);
 				if (url.protocol !== protocol || url.origin !== origin) return undefined;
 			}
@@ -8061,7 +8073,7 @@ export class ModelRegistry {
 		this.#refreshRotatingConfigApiKey(model.provider);
 		const apiKey = await this.#getApiKeyOrNoAuth(model.provider, () =>
 			this.authStorage.getApiKey(model.provider, sessionId, {
-				baseUrl: model.baseUrl,
+				baseUrl: modelCredentialBaseUrl(model),
 				modelId: model.id,
 				credentialSelector: options.credentialSelector,
 				preferredCredentialSelector: options.preferredCredentialSelector,
@@ -8087,7 +8099,7 @@ export class ModelRegistry {
 		let credentialRowId: number | undefined;
 		const apiKey = await this.#getApiKeyOrNoAuth(model.provider, async () => {
 			const resolved = await this.authStorage.getApiKeyWithCredentialRowId(model.provider, sessionId, {
-				baseUrl: model.baseUrl,
+				baseUrl: modelCredentialBaseUrl(model),
 				modelId: model.id,
 				credentialSelector: options.credentialSelector,
 				preferredCredentialSelector: options.preferredCredentialSelector,
@@ -8726,6 +8738,7 @@ export class ModelRegistry {
 
 			if (config.oauth?.modifyModels) {
 				const credential = this.authStorage.getOAuthCredential(providerName, undefined, {
+					baseUrl: config.baseUrl,
 					owner: this.#authStorageConfigOwner,
 				});
 				if (credential) {

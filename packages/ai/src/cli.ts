@@ -5,6 +5,7 @@ import * as readline from "node:readline";
 import { $pickCredentialEnv, getAgentDir, isEnoent, isRecord } from "@gajae-code/utils";
 import { AuthStorage, SqliteAuthCredentialStore } from "./auth-storage";
 import { type GeneratedProvider, getBundledModels } from "./models";
+import { resolveOpenAIProviderBaseUrl } from "./providers/openai-base-url";
 import { CODEX_BASE_URL } from "./providers/openai-codex/constants";
 import { getOAuthProviders, resolveOAuthStorageProvider } from "./utils/oauth";
 import type { OAuthProvider } from "./utils/oauth/types";
@@ -93,9 +94,10 @@ export function getCredentialBaseUrl(loginProvider: OAuthProvider, agentDir = ge
 	const urls =
 		configured !== undefined
 			? [configured]
-			: getBundledModels(provider as GeneratedProvider).map(model =>
-					model.api === "openai-codex-responses" && model.baseUrl === "" ? CODEX_BASE_URL : model.baseUrl,
-				);
+			: getBundledModels(provider as GeneratedProvider).map(model => {
+					if (provider === "openai" && model.baseUrl === "") return resolveOpenAIProviderBaseUrl("", "api_key");
+					return model.api === "openai-codex-responses" && model.baseUrl === "" ? CODEX_BASE_URL : model.baseUrl;
+				});
 	if (urls.length === 0) {
 		if (provider === "commandcode-goat") return "https://api.commandcode.ai/provider/v1";
 		if (provider === "lm-studio") return "http://127.0.0.1:1234/v1";

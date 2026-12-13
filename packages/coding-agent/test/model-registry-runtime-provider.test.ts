@@ -9,10 +9,12 @@ import {
 	Effort,
 	getCustomApi,
 } from "@gajae-code/ai";
+import { getCredentialBaseUrl } from "@gajae-code/ai/cli";
 import { getOAuthProviders, unregisterOAuthProviders } from "@gajae-code/ai/utils/oauth";
 import type { OAuthCredentials } from "@gajae-code/ai/utils/oauth/types";
 import { ModelRegistry, type ProviderConfigInput } from "@gajae-code/coding-agent/config/model-registry";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
+import * as utils from "@gajae-code/utils";
 import { Snowflake } from "@gajae-code/utils";
 
 describe("ModelRegistry runtime provider registration", () => {
@@ -125,6 +127,72 @@ describe("ModelRegistry runtime provider registration", () => {
 		}
 	});
 
+	test.each([true, false])("OAuth routing requires the registered origin (matches: %s)", async matches => {
+		const provider = "oauth-provider";
+		const baseUrl = "https://api.example.test/v1";
+		const token = { type: "oauth" as const, access: "fixture", refresh: "refresh", expires: Date.now() + 600_000 };
+		await authStorage.set(provider, bindCredentialToOrigin(token, matches ? baseUrl : "https://other.example.test"));
+		const registry = new ModelRegistry(authStorage, modelsJsonPath);
+		const seen: string[] = [];
+		try {
+			const config: ProviderConfigInput = {
+				baseUrl,
+				api: "openai-completions",
+				models: [baseModel],
+				oauth: {
+					name: "Custom OAuth",
+					login: async () => token,
+					refreshToken: async credentials => credentials,
+					getApiKey: credentials => credentials.access,
+					modifyModels(models, credentials) {
+						seen.push(credentials.access);
+						return models.map(model =>
+							model.provider === provider ? { ...model, baseUrl: `${baseUrl}/tenant` } : model,
+						);
+					},
+				},
+			};
+			registry.registerProvider(provider, config, "ext://oauth");
+			expect(seen).toEqual(matches ? [token.access] : []);
+			expect(registry.find(provider, baseModel.id)?.baseUrl).toBe(matches ? `${baseUrl}/tenant` : baseUrl);
+		} finally {
+			registry.dispose();
+		}
+	});
+
+	test("OpenAI enrollment follows transport defaults and trusted overrides", () => {
+		const { $pickCredentialEnv, readEndpointConfiguration } = utils;
+		for (const override of [undefined, "https://proxy.example.test/v1"]) {
+			const endpoint = override ?? "https://api.openai.com/v1";
+			const pick = spyOn(utils, "$pickCredentialEnv").mockImplementation((...keys) =>
+				keys.includes("OPENAI_BASE_URL") ? override : $pickCredentialEnv(...keys),
+			);
+			const read = spyOn(utils, "readEndpointConfiguration").mockImplementation((configuration, key) =>
+				key === "OPENAI_BASE_URL" ? override : readEndpointConfiguration(configuration, key),
+			);
+			try {
+				const registry = new ModelRegistry(authStorage, modelsJsonPath);
+				try {
+					expect(registry.getCredentialBaseUrl("openai")).toBe(endpoint);
+					const model = getProviderModels(registry, "openai")[0];
+					if (!model) throw new Error("Missing OpenAI model");
+					const original = model.baseUrl;
+					try {
+						model.baseUrl = "https://other.example.test";
+						expect(registry.getCredentialBaseUrl("openai")).toBeUndefined();
+					} finally {
+						model.baseUrl = original;
+					}
+				} finally {
+					registry.dispose();
+				}
+			} finally {
+				read.mockRestore();
+				pick.mockRestore();
+			}
+		}
+	});
+
 	test("Codex image defaults agree with the bundled login destination but not a different origin", () => {
 		const registry = new ModelRegistry(authStorage, modelsJsonPath);
 		try {
@@ -165,7 +233,6 @@ describe("ModelRegistry runtime provider registration", () => {
 		["ollama", "OLLAMA_BASE_URL", "http://127.0.0.1:11434"],
 	] as const) {
 		test(`${provider} binds first sign-in to the discovery destination without a cached model`, async () => {
-			const { getCredentialBaseUrl } = await import("@gajae-code/ai/cli");
 			const previous = Bun.env[variable];
 			try {
 				delete Bun.env[variable];
@@ -196,7 +263,6 @@ describe("ModelRegistry runtime provider registration", () => {
 	}
 
 	test("Command Code sign-in and lookup agree before first model discovery", async () => {
-		const { getCredentialBaseUrl } = await import("@gajae-code/ai/cli");
 		const provider = "commandcode-goat";
 		const registry = new ModelRegistry(authStorage, modelsJsonPath);
 		try {
