@@ -246,9 +246,7 @@ const GO_LOOKUP_NEUTRAL_VALUES = new Map([
 ]);
 
 /** Whether `gopls` may ask a public host about a private module once this project value is dropped. */
-function droppingExposesLookups(key: string, value: string | undefined, platform: NodeJS.Platform): boolean {
-	// Only on Windows does it hold the settings file, as a `GOENV` file does.
-	if (key === "APPDATA") return platform === "win32";
+function droppingExposesLookups(key: string, value: string | undefined): boolean {
 	return GO_MODULE_LOOKUP_ENV.has(key) && !GO_LOOKUP_NEUTRAL_VALUES.get(key)?.includes(value ?? "");
 }
 
@@ -275,21 +273,26 @@ export function projectSafeGoplsEnv(platform: NodeJS.Platform = process.platform
 	const denies = (key: string) =>
 		GO_DIRECTORY_ENV.has(key) || (GO_TOOLCHAIN_ENV.test(key) && !PROJECT_ALLOWED_GOPLS_ENV.has(key));
 	let lookupsOff = false;
-	let cacheDropped = false;
+	const dropped = new Set<string>();
 	for (const name of projectDeclaredNames(env, denies)) {
 		const key = canonicalEnvKey(name);
 		const trusted = $credentialEnv(name);
 		if (trusted !== undefined) env[name] = trusted;
 		else if (env[name] !== GOPLS_ENV_OFF_VALUES.get(key)) {
-			if (droppingExposesLookups(key, env[name], platform)) lookupsOff = true;
+			if (droppingExposesLookups(key, env[name])) lookupsOff = true;
 			delete env[name];
-			if (key === "GOCACHE" || key === "LOCALAPPDATA") cacheDropped = true;
+			dropped.add(key);
 		}
 	}
-	if (cacheDropped && platform === "win32") {
-		const name = Object.keys(env).find(key => canonicalEnvKey(key) === "LOCALAPPDATA") ?? "LOCALAPPDATA";
-		const home = env[name] ? undefined : trustedHome();
-		if (home !== undefined) env[name] = path.win32.join(home, "AppData", "Local");
+	if (platform === "win32") {
+		const nameOf = (key: string) => Object.keys(env).find(name => canonicalEnvKey(name) === key) ?? key;
+		// It holds the settings file, as a `GOENV` file does, unless the user's own `GOENV` says otherwise.
+		if (dropped.has("APPDATA") && !env[nameOf("GOENV")]) lookupsOff = true;
+		const cache = nameOf("LOCALAPPDATA");
+		if ((dropped.has("GOCACHE") || dropped.has("LOCALAPPDATA")) && !env[cache]) {
+			const home = trustedHome();
+			if (home !== undefined) env[cache] = path.win32.join(home, "AppData", "Local");
+		}
 	}
 	if (lookupsOff) {
 		for (const name of Object.keys(env)) {

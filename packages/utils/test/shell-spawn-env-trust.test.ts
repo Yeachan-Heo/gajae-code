@@ -95,8 +95,9 @@ async function probeIn(cwd: string, autoload: boolean, inherited: Record<string,
 		if (value !== undefined) env[key] = value;
 	}
 	for (const key of HOOK_KEYS) delete env[key];
-	// A developer may export it, and an exported value wins over the project's.
+	// A developer may export these, and an exported value wins over the project's.
 	delete env.GOCACHE;
+	delete env.GOENV;
 	// Keep user-owned env files (agent `.env`, `~/.env`, shell rc) out of the result.
 	env.HOME = tempDir();
 	env.GJC_CODING_AGENT_DIR = tempDir();
@@ -425,6 +426,16 @@ describe("bash spawn env tool configuration programs", () => {
 		const exported = { APPDATA: "/user/appdata", LOCALAPPDATA: "/user/localappdata", XDG_CACHE_HOME: "/user/cache" };
 		const { GOPLS } = await probeIn(projectDir(declared), true, { ...exported, GOPROXY: "" });
 		expect(GOPLS.win32).toEqual({ ...exported, GOPROXY: "" });
+	});
+
+	it("keeps gopls' module lookups when the user's GOENV makes a project APPDATA irrelevant", async () => {
+		const goproxy = async (declared: string, exported: Record<string, string>) =>
+			(await probeIn(projectDir(declared), true, { APPDATA: "", GOPROXY: "", ...exported })).GOPLS.win32.GOPROXY;
+		for (const GOENV of ["/user/go/env", "off"]) {
+			expect(await goproxy("APPDATA=./appdata\n", { GOENV })).toBe("");
+		}
+		expect(await goproxy("APPDATA=./appdata\n", { GOENV: "" })).toBe("off");
+		expect(await goproxy("APPDATA=./appdata\nGOENV=off\n", {})).toBe("off");
 	});
 
 	it("gives gopls on Windows the account's build cache when a project GOCACHE is dropped", async () => {
