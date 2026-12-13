@@ -497,8 +497,11 @@ export const WARMUP_TIMEOUT_MS = 5000;
 /** Max time to wait for the server to report project loading completion via $/progress */
 const PROJECT_LOAD_TIMEOUT_MS = 15_000;
 
-function isGopls(command: string): boolean {
-	return /^gopls(?:\.exe)?$/i.test(path.basename(command));
+/** Whether this server is `gopls`: by its config entry, or because the command names it (`go run …/gopls@latest`). */
+function startsGopls(config: ServerConfig): boolean {
+	if (config.isGopls) return true;
+	const command = [config.resolvedCommand ?? config.command, ...(config.args ?? [])];
+	return command.some(word => /^gopls(?:\.exe|@.*)?$/i.test(path.basename(word)));
 }
 
 /**
@@ -544,7 +547,7 @@ export async function getOrCreateClient(config: ServerConfig, cwd: string, initT
 		const owner = spawnOwnedProcess([command, ...args], {
 			cwd,
 			stdin: "pipe",
-			env: { ...(isGopls(baseCommand) ? projectSafeGoplsEnv() : projectSafeSpawnEnv()), ...env },
+			env: { ...(startsGopls(config) ? projectSafeGoplsEnv() : projectSafeSpawnEnv()), ...env },
 			name: `lsp:${config.command}`,
 		});
 		const proc = owner.child;

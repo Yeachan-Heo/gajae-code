@@ -117,7 +117,11 @@ describe.skipIf(process.platform === "win32")("gopls and project .env Go setting
 	async function probeGopls(
 		noEnvFile: boolean,
 		projectEnv: Env,
-		{ shell = {}, agent = {} }: { shell?: Env; agent?: Env } = {},
+		{
+			shell = {},
+			agent = {},
+			lsp,
+		}: { shell?: Env; agent?: Env; lsp?: { name: string; command: string; args: string[] } } = {},
 	): Promise<{ gopls: Env; bash: Env }> {
 		const cwd = tempDir();
 		const home = tempDir();
@@ -127,13 +131,29 @@ describe.skipIf(process.platform === "win32")("gopls and project .env Go setting
 		fs.writeFileSync(path.join(cwd, ".env"), dotenv(projectEnv));
 		fs.writeFileSync(path.join(agentDir, ".env"), dotenv(agent));
 		const gopls = path.join(bin, "gopls");
+		const seenFile = path.join(bin, "seen");
 		fs.writeFileSync(gopls, '#!/bin/sh\nenv > "$1.tmp" && mv "$1.tmp" "$1"\n', { mode: 0o755 });
+		if (lsp) {
+			// A user-wide LSP config entry; `BIN` stands for the folder of the stand-in.
+			fs.copyFileSync(gopls, path.join(bin, "wrapper"));
+			const inBin = (word: string) => word.replace("BIN", bin);
+			const server = {
+				command: inBin(lsp.command),
+				args: [...lsp.args.map(inBin), seenFile],
+				fileTypes: [".go"],
+				rootMarkers: ["."],
+			};
+			const userConfig = path.join(home, ".gjc", "agent");
+			fs.mkdirSync(userConfig, { recursive: true });
+			fs.writeFileSync(path.join(userConfig, "lsp.json"), JSON.stringify({ servers: { [lsp.name]: server } }));
+		}
 		const env: Env = {};
 		for (const [key, value] of Object.entries(process.env)) {
 			if (value !== undefined && !GO_NAME.test(key)) env[key] = value;
 		}
 		Object.assign(env, { HOME: home, GJC_CODING_AGENT_DIR: agentDir }, shell);
-		const argv = ["bun", ...(noEnvFile ? ["--no-env-file"] : []), GOPLS_PROBE, gopls, path.join(bin, "seen")];
+		const argv = ["bun", ...(noEnvFile ? ["--no-env-file"] : []), GOPLS_PROBE, gopls, seenFile];
+		if (lsp) argv.push(lsp.name);
 		const proc = Bun.spawn(argv, { cwd, env, stdout: "pipe", stderr: "pipe" });
 		const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
 		if ((await proc.exited) !== 0) throw new Error(`probe failed: ${stderr}`);
@@ -168,6 +188,22 @@ describe.skipIf(process.platform === "win32")("gopls and project .env Go setting
 		const off = { GOPACKAGESDRIVER: "off", GOPROXY: "off", GOTOOLCHAIN: "local" };
 		const declared = { ...off, GOCACHE: "off" };
 		expect((await probeGopls(false, declared, { shell: declared })).gopls).toEqual(off);
+	}, 30_000);
+
+	for (const [how, lsp] of [
+		["a wrapper that the user set for the gopls entry", { name: "gopls", command: "BIN/wrapper", args: [] }],
+		["a command that names gopls", { name: "go-tools", command: "/usr/bin/env", args: ["BIN/gopls"] }],
+	] as const) {
+		it(`gives the same settings to gopls started through ${how}`, async () => {
+			const projectEnv = { ...dropped("project"), ...KEPT };
+			const seen = await probeGopls(false, projectEnv, { lsp: { ...lsp, args: [...lsp.args] } });
+			expect(seen.gopls).toEqual({ ...KEPT, ...LOOKUPS_OFF });
+		}, 30_000);
+	}
+
+	it("leaves the project's Go settings to other Go-based servers", async () => {
+		const lsp = { name: "go-lint", command: "BIN/wrapper", args: [] };
+		expect((await probeGopls(false, dropped("project"), { lsp })).gopls).toEqual(dropped("project"));
 	}, 30_000);
 
 	const LOOKUP_SETTINGS: Env = {

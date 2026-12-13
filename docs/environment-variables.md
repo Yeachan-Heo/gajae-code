@@ -568,14 +568,16 @@ When GJC starts `gopls`, it drops the Go and cgo settings that the project `.env
 
 Bash tool commands still receive all of them. Values from the launching shell or a user-owned `.env` file still reach `gopls`, and so do settings saved with `go env -w`; as above, an exported value that the project `.env` repeats is dropped.
 
+This also covers a `gopls` that you start through a wrapper: the `gopls` entry in your LSP config, whatever its command, and any entry whose command or arguments name `gopls`, such as `go run golang.org/x/tools/gopls@latest`. Other Go-based servers keep the project's settings.
+
 **Module lookups.** These project settings may be what keeps private module paths away from Go's public servers:
 
 - `GOPRIVATE`, `GONOPROXY`, `GONOSUMDB`, `GOPROXY`, `GOSUMDB`, or a `GOENV` file, which name the hosts to ask, and `GOAUTH`, which signs in to them.
 - `GOROOT` or `GOTOOLCHAIN`, which pick a Go installation that can bring such settings in its own `go.env`.
 - `GOMODCACHE`, `GOPATH` or `GOPACKAGESDRIVER`, which take modules from somewhere else.
-- `GOFLAGS`, which can do the same (`-mod=vendor`, `-modfile`, `-overlay`) or leave out the files that import a private module (`-tags`), and `GOFIPS140`, which also sets a build tag.
+- `GOFLAGS`, which can do the same (`-mod=vendor`, `-modfile`, `-overlay`) or leave out the files that import a private module (`-tags`), and `GOFIPS140` with a module version, which also sets a build tag.
 
-When GJC drops one of them and neither the launching shell nor a user-owned `.env` sets the same name, it gives `gopls` `GOPROXY=off` and a `GOSUMDB` that cannot be reached, also in place of your own. `gopls` then works with the modules and Go toolchains in your own module cache, and reports imports from other modules with `could not import`. To continue, do one of these:
+When GJC drops one of them and neither the launching shell nor a user-owned `.env` sets the same name, it gives `gopls` `GOPROXY=off` and a `GOSUMDB` that cannot be reached, also in place of your own. `gopls` then works with the modules and Go toolchains in your own module cache, and reports imports from other modules with `could not import`. A `gopls` started with `go run golang.org/x/tools/gopls@…` does not start, because `go run` looks its module up each time; install `gopls` instead. To continue, do one of these:
 
 - Set the same name in the launching shell, with a value that differs from the project's, or in `~/.gjc/agent/.env`. If you use `go env -w`, also remove the name from the project `.env`. Your value replaces the project's, so a `GOPRIVATE` of your own must also cover the project's private modules.
 - Unless the setting takes modules from somewhere else, run `go mod download` in the project. The bash tool does this with the project's settings, and fills your module cache unless the project also sets `GOMODCACHE` or `GOPATH`.
