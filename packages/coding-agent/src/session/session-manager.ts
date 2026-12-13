@@ -2620,6 +2620,17 @@ export const SESSION_OVERSIZED_RECOVERY_MESSAGE =
  * Enforce's write gate refused a write before it wrote anything (another process holds the session,
  * or its claim failed): not a persistence failure, and nothing to keep in memory.
  */
+/** The device or the user's quota has no room left; freeing space makes the same write succeed. */
+function isDiskFull(error: unknown): boolean {
+	// Storage layers wrap the errno (committed-mutation, append-persistence), so follow causes.
+	for (let current = error, depth = 0; current instanceof Error && depth < 8; depth++) {
+		const code = (current as NodeJS.ErrnoException).code;
+		if (code === "ENOSPC" || code === "EDQUOT") return true;
+		current = current.cause;
+	}
+	return false;
+}
+
 function isOwnershipWriteRefusal(error: unknown): error is SessionHeldError | SessionOwnershipError {
 	return error instanceof SessionHeldError || error instanceof SessionOwnershipError;
 }
@@ -13536,6 +13547,18 @@ export class SessionManager {
 		if (isOwnershipWriteRefusal(normalized)) return normalized;
 		// So is a bounded wait for another writer that ran out: nothing was written.
 		if (isTranscriptBusy(normalized)) return normalized;
+		// A full disk is transient and every entry is still resident. Latching it would refuse
+		// every later write even after space is freed, and rethrow it from unrelated async
+		// paths. Owe a full rewrite instead: it replaces the transcript atomically, so a line
+		// a partial write tore is rewritten whole, and close() retries it.
+		if (isDiskFull(normalized)) {
+			this.#needsFullRewriteOnNextPersist = true;
+			logger.warn("Session transcript write failed: the disk is full.", {
+				sessionFile: this.#sessionFile,
+				error: normalized.message,
+			});
+			return normalized;
+		}
 		if (!this.#persistError) this.#persistError = normalized;
 		if (!this.#persistErrorReported) {
 			this.#persistErrorReported = true;
