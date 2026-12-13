@@ -384,7 +384,7 @@ import { expandSlashCommand, type FileSlashCommand } from "../extensibility/slas
 import { assertDeepInterviewIntentManifest } from "../gjc-runtime/deep-interview-state";
 import {
 	buildGjcRuntimeSessionEnv,
-	clearPendingGoalModeRequest,
+	clearCancelledGoalModeRequest,
 	consumePendingGoalModeRequest,
 } from "../gjc-runtime/goal-mode-request";
 import {
@@ -18005,7 +18005,7 @@ export class AgentSession {
 			failures.push(error);
 		}
 		try {
-			if (durable) await clearPendingGoalModeRequest(cwd, sessionId);
+			if (durable) await clearCancelledGoalModeRequest(cwd, sessionId);
 		} catch (error) {
 			failures.push(error);
 		}

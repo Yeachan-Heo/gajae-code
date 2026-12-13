@@ -12,7 +12,7 @@ import {
 import { sessionStateDir, sessionUltragoalDir } from "./session-layout";
 import { resolveGjcSessionForRead, resolveGjcSessionForWrite, writeSessionActivityMarker } from "./session-resolution";
 import { removeFileAudited, writeJsonAtomic } from "./state-writer";
-import { isUltragoalRunHeld } from "./ultragoal-cancellation";
+import { cancellationEvidenceExists, isUltragoalRunHeld } from "./ultragoal-cancellation";
 
 export const GJC_SESSION_FILE_ENV = "GJC_SESSION_FILE";
 export const GJC_SESSION_ID_ENV = "GJC_SESSION_ID";
@@ -57,6 +57,10 @@ function isEnoent(error: unknown): boolean {
 
 function requestPath(cwd: string, sessionId: string): string {
 	return path.join(sessionStateDir(cwd, sessionId), "goal-mode-request.json");
+}
+
+export function pendingGoalModeRequestExists(cwd: string, sessionId: string): boolean {
+	return cancellationEvidenceExists(requestPath(cwd, sessionId));
 }
 
 function ultragoalGoalsPath(cwd: string, sessionId: string): string {
@@ -261,10 +265,20 @@ export async function consumePendingGoalModeRequest(
 	return request;
 }
 
-export async function peekPendingGoalModeRequest(
-	cwd: string,
-	sessionId: string,
-): Promise<PendingGoalModeRequest | null> {
+/** Cleanup runs after the hold, so inspect the file without admitting it for execution. */
+export async function clearCancelledGoalModeRequest(cwd: string, sessionId: string): Promise<void> {
+	const filePath = requestPath(cwd, sessionId);
+	if (!pendingGoalModeRequestExists(cwd, sessionId)) return;
+	if (
+		!(await fs.lstat(filePath)).isFile() ||
+		!parsePendingGoalModeRequest(await Bun.file(filePath).json(), sessionId)
+	) {
+		throw new Error("Cannot safely remove invalid or foreign pending goal request.");
+	}
+	await clearPendingGoalModeRequest(cwd, sessionId);
+}
+
+async function peekPendingGoalModeRequest(cwd: string, sessionId: string): Promise<PendingGoalModeRequest | null> {
 	const filePath = requestPath(cwd, sessionId);
 	if (isUltragoalRunHeld(cwd, sessionId)) return null;
 	let raw: unknown;
@@ -274,8 +288,14 @@ export async function peekPendingGoalModeRequest(
 		if (isEnoent(error)) return null;
 		throw error;
 	}
+	return parsePendingGoalModeRequest(raw, sessionId);
+}
+
+function parsePendingGoalModeRequest(raw: unknown, sessionId: string): PendingGoalModeRequest | null {
+	if (!raw || typeof raw !== "object") return null;
 	const candidate = raw as Partial<PendingGoalModeRequest>;
 	if (
+		(candidate.sessionId !== undefined && typeof candidate.sessionId !== "string") ||
 		candidate.version !== REQUEST_VERSION ||
 		candidate.kind !== "goal_mode_request" ||
 		candidate.source !== "ultragoal" ||

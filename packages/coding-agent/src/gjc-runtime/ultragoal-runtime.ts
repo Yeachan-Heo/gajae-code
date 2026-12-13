@@ -7,7 +7,7 @@ import { logger } from "@gajae-code/utils";
 import type { WorkflowHudSummary } from "../skill-state/active-state";
 import { buildUltragoalHudSummary as buildWorkflowUltragoalHudSummary } from "../skill-state/workflow-hud";
 import { renderCliWriteReceipt } from "./cli-write-receipt";
-import { DEFAULT_ULTRAGOAL_OBJECTIVE, peekPendingGoalModeRequest } from "./goal-mode-request";
+import { DEFAULT_ULTRAGOAL_OBJECTIVE, pendingGoalModeRequestExists } from "./goal-mode-request";
 import { cancellationEvidenceExists, humanCancellationPath, isUltragoalRunHeld } from "./ultragoal-cancellation";
 
 export { isUltragoalRunHeld } from "./ultragoal-cancellation";
@@ -1283,7 +1283,7 @@ export async function cancelUltragoalRun(
 			!durable &&
 			!isUltragoalRunHeld(cwd, sessionId) &&
 			!cancellationEvidenceExists(getUltragoalPaths(cwd, sessionId).goalsPath) &&
-			!(await peekPendingGoalModeRequest(cwd, sessionId))
+			!pendingGoalModeRequestExists(cwd, sessionId)
 		) {
 			await writeJsonAtomic(publicationPath(cwd, sessionId), { generation: confirmation.eventId }, { cwd });
 			onCommit();

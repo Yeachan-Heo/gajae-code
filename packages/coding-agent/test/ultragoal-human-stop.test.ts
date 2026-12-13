@@ -382,6 +382,25 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect(await readUltragoalPlan(cwd, sessionId)).not.toBeNull();
 	});
 
+	for (const damaged of ["{", "null", "{}", undefined]) {
+		test(`pending request (${damaged ?? "directory"}) alone fences the run and survives cleanup retries`, async () => {
+			const h = await harness("steer", false, true, { goal: "none" });
+			const cwd = h.root.path();
+			const sessionId = h.manager.getSessionId();
+			const request = path.join(sessionStateDir(cwd, sessionId), "goal-mode-request.json");
+			if (damaged === undefined) await mkdir(request, { recursive: true });
+			else await Bun.write(request, damaged);
+			await expect(h.stop()).rejects.toThrow("cleanup failed");
+			expect(await Bun.file(humanCancellationPath(cwd, sessionId)).json()).toEqual({ held: true });
+			expect(await h.session.isGoalRunCancelled()).toBe(true);
+			expect(await consumePendingGoalModeRequest(cwd, sessionId)).toBeNull();
+			await expect(h.stop()).rejects.toThrow("cleanup failed");
+			expect(h.aborts()).toBe(1);
+			if (damaged === undefined) await rmdir(request);
+			else expect(await Bun.file(request).text()).toBe(damaged);
+		});
+	}
+
 	test("malformed plan without provenance is held and preserved before cleanup fails", async () => {
 		const h = await harness("steer", false, true, { goal: "none" });
 		const hold = humanCancellationPath(h.root.path(), h.manager.getSessionId());
