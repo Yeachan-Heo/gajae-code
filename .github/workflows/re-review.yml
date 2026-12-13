@@ -141,16 +141,42 @@ jobs:
 
             const reviewerMap = latestReviewByUser(reviews, prAuthor);
 
-            // Find reviewers whose latest review still awaits a response and who
-            // are not currently requested. A dismissed change request leaves the
-            // reviewer's latest review in DISMISSED, and that reviewer must still be
-            // asked to look at the new head.
-            const pendingReviewStates = new Set(['CHANGES_REQUESTED', 'COMMENTED', 'DISMISSED']);
+            // DISMISSED alone doesn't distinguish a stale approval from a
+            // manual dismissal. Match the timeline evidence by review ID.
+            const staleApprovals = new Set();
+            const candidates = [...reviewerMap].filter(([login]) => !currentlyRequested.has(login));
+            if (candidates.some(([, review]) => review.state === 'DISMISSED')) {
+              try {
+                const events = await github.paginate(github.rest.issues.listEventsForTimeline, {
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: pr.data.number,
+                  per_page: 100,
+                });
+                for (const event of events) {
+                  const dismissal = event.dismissed_review;
+                  if (
+                    event.event === 'review_dismissed' &&
+                    dismissal?.state === 'approved' &&
+                    Number.isSafeInteger(dismissal.review_id) &&
+                    typeof dismissal.dismissal_commit_id === 'string' &&
+                    dismissal.dismissal_commit_id.trim()
+                  ) {
+                    staleApprovals.add(dismissal.review_id);
+                  }
+                }
+              } catch (error) {
+                staleApprovals.clear();
+                core.warning(`Skipping dismissed reviews: timeline unavailable (${error.status ?? 'unknown'})`);
+              }
+            }
+
+            const pendingReviewStates = new Set(['CHANGES_REQUESTED', 'COMMENTED']);
             const reviewersToRequest = [];
-            for (const [reviewer, review] of reviewerMap) {
+            for (const [reviewer, review] of candidates) {
               if (
-                pendingReviewStates.has(review.state) &&
-                !currentlyRequested.has(reviewer)
+                pendingReviewStates.has(review.state) ||
+                (review.state === 'DISMISSED' && staleApprovals.has(review.id))
               ) {
                 reviewersToRequest.push(reviewer);
               }
