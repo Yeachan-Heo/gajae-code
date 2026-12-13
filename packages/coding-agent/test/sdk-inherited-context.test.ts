@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Agent, type AgentTool } from "@gajae-code/agent-core";
@@ -82,12 +82,11 @@ describe("private inherited context", () => {
 		expect(child.seedAbortRun(scopedSeedAbortInput("c".repeat(64), binding, token))).toBeUndefined();
 	});
 
-	it("atomically aborts the actual seed run, never an unrelated human successor", async () => {
-		const cwd = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-seed-abort-"));
-		const auth = await AuthStorage.create(path.join(cwd, "auth.db"));
-		await auth.set("anthropic", { type: "api_key", key: "test-persisted-key" });
+	describe("seed ownership", () => {
+		let auth: AuthStorage;
+		let registry: ModelRegistry;
+		let session: AgentSession;
 		const child = gate();
-		child.install(inheritedContextFrame(key, binding, context));
 		const seedStarted = Promise.withResolvers<void>();
 		const releaseSeed = Promise.withResolvers<void>();
 		const humanStarted = Promise.withResolvers<void>();
@@ -106,48 +105,77 @@ describe("private inherited context", () => {
 				},
 			],
 		});
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
-		const agent = new Agent({
-			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
-			getApiKey: () => "test-key",
-			streamFn: mock.stream,
+
+		// Keep cold database and synchronous catalog loading outside the two live turns.
+		beforeAll(async () => {
+			const cwd = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-seed-abort-"));
+			auth = await AuthStorage.create(path.join(cwd, "auth.db"));
+			await auth.set("anthropic", { type: "api_key", key: "test-persisted-key" });
+			const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+			const settings = Settings.isolated({ "compaction.enabled": false });
+			settings.setModelRole("default", `${model.provider}/${model.id}`);
+			registry = new ModelRegistry(auth, path.join(cwd, "models.yml"), settings, { automaticRefresh: false });
+			session = new AgentSession({
+				agent: new Agent({
+					initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+					getApiKey: () => "test-key",
+					streamFn: mock.stream,
+				}),
+				sessionManager: SessionManager.inMemory(cwd),
+				settings,
+				modelRegistry: registry,
+				inheritedContext: child,
+			});
 		});
-		const settings = Settings.isolated({ "compaction.enabled": false });
-		settings.setModelRole("default", `${model.provider}/${model.id}`);
-		const session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(cwd),
-			settings,
-			modelRegistry: new ModelRegistry(auth),
-			inheritedContext: child,
+
+		afterAll(async () => {
+			try {
+				await session?.dispose();
+			} finally {
+				await registry?.dispose();
+				auth?.close();
+			}
 		});
-		let seed: Promise<void> | undefined;
-		let human: Promise<void> | undefined;
-		try {
-			seed = session.sendUserMessage("seed", { sdkRunCapability: createSdkRunCapability("command-seed:turn-seed") });
-			await seedStarted.promise;
-			expect(session.abortInheritedSeed("command-other:turn-other")).toBe(false);
-			expect(mock.calls[0]!.options!.signal!.aborted).toBe(false);
-			expect(session.abortInheritedSeed("command-seed:turn-seed")).toBe(true);
-			expect(mock.calls[0]!.options!.signal!.aborted).toBe(true);
-			releaseSeed.resolve();
-			await seed;
-			await session.waitForIdle();
-			human = session.sendUserMessage("human successor");
-			await humanStarted.promise;
-			expect(session.abortInheritedSeed("command-seed:turn-seed")).toBe(false);
-			expect(mock.calls[1]!.options!.signal!.aborted).toBe(false);
-			releaseHuman.resolve();
-			await human;
-			await session.waitForIdle();
-			expect(mock.calls).toHaveLength(2);
-		} finally {
-			releaseSeed.resolve();
-			releaseHuman.resolve();
-			await Promise.all([seed?.catch(() => {}), human?.catch(() => {})]);
-			await session.dispose();
-			auth.close();
+
+		async function waitForStream(started: Promise<void>, turn: Promise<void>) {
+			await Promise.race([
+				started,
+				turn.then(() => {
+					throw new Error("Turn settled before entering the mock stream");
+				}),
+			]);
 		}
+
+		it("atomically aborts the actual seed run, never an unrelated human successor", async () => {
+			expect(child.install(inheritedContextFrame(key, binding, context))).toBe(true);
+			let seed: Promise<void> | undefined;
+			let human: Promise<void> | undefined;
+			try {
+				seed = session.sendUserMessage("seed", {
+					sdkRunCapability: createSdkRunCapability("command-seed:turn-seed"),
+				});
+				await waitForStream(seedStarted.promise, seed);
+				expect(session.abortInheritedSeed("command-other:turn-other")).toBe(false);
+				expect(mock.calls[0]!.options!.signal!.aborted).toBe(false);
+				expect(session.abortInheritedSeed("command-seed:turn-seed")).toBe(true);
+				expect(mock.calls[0]!.options!.signal!.aborted).toBe(true);
+				releaseSeed.resolve();
+				await seed;
+				await session.waitForIdle();
+				human = session.sendUserMessage("human successor");
+				await waitForStream(humanStarted.promise, human);
+				expect(session.abortInheritedSeed("command-seed:turn-seed")).toBe(false);
+				expect(mock.calls[1]!.options!.signal!.aborted).toBe(false);
+				releaseHuman.resolve();
+				await human;
+				await session.waitForIdle();
+				expect(mock.calls).toHaveLength(2);
+			} finally {
+				releaseSeed.resolve();
+				releaseHuman.resolve();
+				await Promise.allSettled([seed, human]);
+			}
+		});
 	});
 
 	it("denies turns and tools until an exact single-use child/lease/grant frame is installed", () => {
