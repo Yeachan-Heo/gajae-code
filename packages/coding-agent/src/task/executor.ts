@@ -341,7 +341,7 @@ export interface ExecutorOptions {
 	index: number;
 	id: string;
 	modelOverride?: string | string[];
-	/** Require the resolved child to use this exact provider/model before sending its prompt. */
+	/** Require this exact provider/model before prompt dispatch and for all maintenance calls. */
 	requiredModel?: string;
 	runMode?: "initial" | "resume" | "message";
 	resumeMessage?: string;
@@ -1247,8 +1247,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 		subagentSettings.set("compaction.remoteEnabled", false);
 	}
 	if (options.requiredModel) {
-		// Context promotion and compaction can send evidence outside the configured model chain.
-		subagentSettings.set("contextPromotion.enabled", false);
+		// Keep ordinary compaction off; forced compaction is restricted by the session's maintenance pin.
 		subagentSettings.set("compaction.enabled", false);
 	}
 	const configuredSubagentServiceTier = subagentSettings.get("serviceTier");
@@ -2229,6 +2228,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 					settings: subagentSettings,
 					providerSessionId: canonicalChildScope,
 					model,
+					requiredMaintenanceModel: options.requiredModel,
 					thinkingLevel: effectiveThinkingLevel,
 					activeModelProfile: options.parentActiveModelProfile,
 					modelProfileOwnershipMarker: options.parentModelProfileOwnershipMarker,
