@@ -207,6 +207,8 @@ describe("installed ooo bridge flow", () => {
 		vi.spyOn(runtimeMcpModule, "connectToServer").mockResolvedValue(connection);
 		const pendingBeforeSwitch = Promise.withResolvers<MCPToolCallResult>();
 		const pendingBeforeClear = Promise.withResolvers<MCPToolCallResult>();
+		const answeringBeforeSwitch = Promise.withResolvers<void>();
+		const answeringBeforeClear = Promise.withResolvers<void>();
 		const callSpy = vi
 			.spyOn(runtimeMcpModule, "callTool")
 			.mockResolvedValueOnce(
@@ -215,17 +217,24 @@ describe("installed ooo bridge flow", () => {
 					phase: "start",
 				}),
 			)
-			.mockImplementationOnce(() => pendingBeforeSwitch.promise)
+			.mockImplementationOnce(() => {
+				answeringBeforeSwitch.resolve();
+				return pendingBeforeSwitch.promise;
+			})
 			.mockResolvedValueOnce(
 				result("Session interview_before_clear\n\nAnother question?", {
 					session_id: "interview_before_clear",
 					phase: "start",
 				}),
 			)
-			.mockImplementationOnce(() => pendingBeforeClear.promise);
+			.mockImplementationOnce(() => {
+				answeringBeforeClear.resolve();
+				return pendingBeforeClear.promise;
+			});
 		const disconnectSpy = vi.spyOn(runtimeMcpModule, "disconnectServer").mockResolvedValue();
 		const examplePath = path.resolve(import.meta.dirname, "../examples/extensions/ooo-bridge.ts");
 		const loaded = await loadExtensions([examplePath], "/tmp/ooo-session-controls");
+		expect(loaded.errors).toEqual([]);
 		const runner = new ExtensionRunner(
 			loaded.extensions,
 			loaded.runtime,
@@ -270,11 +279,19 @@ describe("installed ooo bridge flow", () => {
 			const controller = new InputController(ctx);
 			const composer = { ownsComposer: false, editor };
 
+			async function waitForDispatch(submission: Promise<void>, dispatched: Promise<void>, stage: string) {
+				const reached = await Promise.race([dispatched.then(() => true), submission.then(() => false)]);
+				if (!reached) {
+					throw new Error(`Submission completed before ${stage} (${callSpy.mock.calls.length} MCP calls)`);
+				}
+			}
+
 			await controller.submitText("ooo interview Before new", composer);
 			const answerBeforeSwitch = controller.submitText("pending answer before new", composer);
-			await Bun.sleep(0);
+			await waitForDispatch(answerBeforeSwitch, answeringBeforeSwitch.promise, "switch answer dispatch");
+			// submitText synchronously queues ordinary input behind the pending answer. Waiting for
+			// bridge dispatch would deadlock: both resets should discard that input before dispatch.
 			const queuedExplicitBeforeSwitch = controller.submitText("ooo interview queued before new", composer);
-			await Bun.sleep(10);
 			expect(callSpy).toHaveBeenCalledTimes(2);
 			await session.newSession();
 			pendingBeforeSwitch.resolve(
@@ -290,9 +307,8 @@ describe("installed ooo bridge flow", () => {
 
 			await controller.submitText("ooo interview Before clear", composer);
 			const answerBeforeClear = controller.submitText("pending answer before clear", composer);
-			await Bun.sleep(0);
+			await waitForDispatch(answerBeforeClear, answeringBeforeClear.promise, "clear answer dispatch");
 			const queuedExplicitBeforeClear = controller.submitText("ooo interview queued before clear", composer);
-			await Bun.sleep(10);
 			expect(callSpy).toHaveBeenCalledTimes(4);
 			await controller.submitText("/clear", composer);
 			pendingBeforeClear.resolve(
