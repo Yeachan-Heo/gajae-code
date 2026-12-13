@@ -451,6 +451,10 @@ describe("bash spawn env tool configuration programs", () => {
 		}
 		const other = await probeIn(projectDir("APPDATA=./appdata\n"), true, unset);
 		expect(other.GOPLS.win32).toMatchObject({ APPDATA: own, GOPROXY: "off" });
+		// A relative path depends on the directory gopls runs in, even when it names the account's from here.
+		const cwd = projectDir("APPDATA='..\\AppData\\Roaming'\n");
+		const relative = await probeIn(cwd, true, { ...unset, HOME: path.dirname(cwd) });
+		expect(relative.GOPLS.win32.GOPROXY).toBe("off");
 	});
 
 	it("gives gopls on Windows the account's build cache when a project GOCACHE is dropped", async () => {
