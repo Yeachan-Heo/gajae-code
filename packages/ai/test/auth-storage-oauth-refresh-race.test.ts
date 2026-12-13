@@ -150,6 +150,34 @@ describe("AuthStorage OAuth refresh race", () => {
 		expect(JSON.stringify(diagnostic)).not.toContain("adopted-secret");
 	});
 
+	test("a rejected-token waiter protects an already dispatched broker refresh across restart", async () => {
+		if (!authStorage || !store) throw new Error("test setup failed");
+		await authStorage.set("anthropic", [
+			{ type: "oauth", access: "early-access", refresh: "consumed-refresh", expires: Date.now() + 3_600_000 },
+		]);
+		const id = store.listAuthCredentials("anthropic")[0]!.id;
+		const started = Promise.withResolvers<void>();
+		const pending = Promise.withResolvers<never>();
+		const refresh = vi.spyOn(oauthUtils, "refreshOAuthToken").mockImplementation(() => {
+			started.resolve();
+			return pending.promise;
+		});
+		const owner = authStorage.refreshCredentialById(id);
+		await started.promise;
+		const waiter = authStorage.refreshCredentialById(id, undefined, {}, undefined, "early-access");
+		pending.reject(new Error("response lost"));
+		const results = await Promise.allSettled([owner, waiter]);
+		expect(results.map(result => result.status)).toEqual(["rejected", "rejected"]);
+		store.close();
+		store = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
+		authStorage = new AuthStorage(store);
+		await authStorage.reload();
+		await expect(authStorage.refreshCredentialById(id, undefined, {}, undefined, "early-access")).rejects.toThrow(
+			"indeterminate",
+		);
+		expect(refresh).toHaveBeenCalledTimes(1);
+	});
+
 	test("refuses an indeterminate early refresh after restart until a new token is stored", async () => {
 		if (!authStorage || !store) throw new Error("test setup failed");
 		authStorage.setUsageProbeMode("cache-only");
@@ -2196,7 +2224,7 @@ describe("AuthStorage OAuth refresh race", () => {
 		}
 	});
 
-	test("expires abandoned leases, isolates credentials, and never lets force steal an active lease", async () => {
+	test("blocks expired unmarked legacy leases, isolates credentials, and never steals an active lease", async () => {
 		if (!authStorage || !(store instanceof SqliteAuthCredentialStore)) throw new Error("test setup failed");
 		await authStorage.set("anthropic", [
 			{ type: "oauth", access: "a", refresh: "first-secret", expires: Date.now() - 60_000 },
@@ -2211,8 +2239,15 @@ describe("AuthStorage OAuth refresh race", () => {
 		expect(forcedPeerClaim.kind).toBe("busy");
 		const secondClaim = store.claimOAuthRefreshLease(second.id, "second-secret", false, "owner-b", now + 1, 50);
 		expect(secondClaim.kind).toBe("claimed");
-		const recovered = store.claimOAuthRefreshLease(first.id, "first-secret", false, "owner-b", now + 51, 50);
-		expect(recovered.kind).toBe("claimed");
-		if (recovered.kind === "claimed") expect(recovered.lease.tokenFingerprint).not.toContain("first-secret");
+		// Base processes persisted only the lease before spending the token.
+		store.close();
+		const reopened = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
+		store = reopened;
+		for (const force of [false, true]) {
+			expect(() =>
+				reopened.claimOAuthRefreshLease(first.id, "first-secret", force, "owner-b", now + 1000, 50),
+			).toThrow("indeterminate");
+		}
+		if (firstClaim.kind === "claimed") expect(firstClaim.lease.tokenFingerprint).not.toContain("first-secret");
 	});
 });

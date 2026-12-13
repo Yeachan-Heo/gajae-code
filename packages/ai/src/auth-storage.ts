@@ -1858,7 +1858,14 @@ export class AuthStorage {
 	#generationListeners: Set<(generation: number) => void> = new Set();
 	#oauthRefreshInFlight: Map<number, Promise<AuthCredentialSnapshotEntry>> = new Map();
 	#oauthCredentialRefreshInFlight: Map<number, Promise<RefreshedOAuthCredentials>> = new Map();
-	#oauthRefreshLeaseHolders = new Map<string, number>();
+	#oauthRefreshLeaseHolders = new Map<number, { lease: OAuthRefreshLease; count: number; marked: boolean }>();
+
+	#markActiveRejectedRefresh(id: number): void {
+		const active = this.#oauthRefreshLeaseHolders.get(id);
+		if (!active || active.marked) return;
+		this.#store.markRejectedOAuthRefreshAttempt?.(active.lease);
+		active.marked = true;
+	}
 	/**
 	 * Locally failed refresh attempts keyed by `${credentialId}:${refreshToken}`.
 	 * See {@link OAUTH_REFRESH_FAILURE_REPLAY_GUARD_MS}.
@@ -7071,18 +7078,18 @@ export class AuthStorage {
 		let refreshLeaseCompleted = false;
 		const decrementRefreshLeaseHolder = (): void => {
 			if (!refreshLease) return;
-			const key = String(refreshLease.credentialId);
+			const key = refreshLease.credentialId;
 			const holders = this.#oauthRefreshLeaseHolders.get(key);
-			if (holders === undefined || holders <= 1) {
+			if (holders === undefined || holders.count <= 1) {
 				this.#oauthRefreshLeaseHolders.delete(key);
 			} else {
-				this.#oauthRefreshLeaseHolders.set(key, holders - 1);
+				holders.count--;
 			}
 		};
 		const releaseRefreshLease = (): void => {
 			if (!refreshLease || refreshLeaseCompleted) return;
 			refreshLeaseCompleted = true;
-			const holders = this.#oauthRefreshLeaseHolders.get(String(refreshLease.credentialId)) ?? 1;
+			const holders = this.#oauthRefreshLeaseHolders.get(refreshLease.credentialId)?.count ?? 1;
 			decrementRefreshLeaseHolder();
 			if (holders > 1) return;
 			try {
@@ -7155,8 +7162,10 @@ export class AuthStorage {
 
 						if (claim.kind === "claimed") {
 							refreshLease = claim.lease;
-							const key = String(claim.lease.credentialId);
-							this.#oauthRefreshLeaseHolders.set(key, (this.#oauthRefreshLeaseHolders.get(key) ?? 0) + 1);
+							const key = claim.lease.credentialId;
+							const holders = this.#oauthRefreshLeaseHolders.get(key);
+							if (holders) holders.count++;
+							else this.#oauthRefreshLeaseHolders.set(key, { lease: claim.lease, count: 1, marked: false });
 							if (claim.credential.origin !== credential.origin) {
 								releaseRefreshLease();
 								throw new Error("Credential origin changed during refresh");
@@ -7227,7 +7236,7 @@ export class AuthStorage {
 			}
 			if (refreshLease && this.#rejectedOAuthAccessTokens.has(refreshLease.credentialId)) {
 				try {
-					this.#store.markRejectedOAuthRefreshAttempt?.(refreshLease);
+					this.#markActiveRejectedRefresh(refreshLease.credentialId);
 				} catch (error) {
 					releaseRefreshLease();
 					throw error;
@@ -8344,6 +8353,7 @@ export class AuthStorage {
 		const { sessionId, ...apiKeyOptions } = options;
 		this.#rejectedOAuthAccessTokens.set(rejected.id, rejected.access);
 		try {
+			this.#markActiveRejectedRefresh(rejected.id);
 			await this.#resolveOAuthSelection(storageProvider, sessionId, {
 				...apiKeyOptions,
 				credentialSelector: { kind: "id", value: String(rejected.id) },
@@ -8415,7 +8425,15 @@ export class AuthStorage {
 		rejectedAccessToken?: string,
 	): Promise<AuthCredentialSnapshotEntry> {
 		const existing = this.#oauthRefreshInFlight.get(id);
-		if (existing) return raceCredentialRefreshWithSignal(existing, signal);
+		if (existing) {
+			if (rejectedAccessToken !== undefined) {
+				// The owner may already be dialing, or still waiting for its lease.
+				// Keep the intent until the owner settles even if this waiter aborts.
+				this.#rejectedOAuthAccessTokens.set(id, rejectedAccessToken);
+				this.#markActiveRejectedRefresh(id);
+			}
+			return raceCredentialRefreshWithSignal(existing, signal);
+		}
 
 		const promise = (async () => {
 			this.#bumpGeneration("credential-refresh-start");
@@ -8426,9 +8444,7 @@ export class AuthStorage {
 				this.#bumpGeneration("credential-refresh-failure");
 				throw error;
 			} finally {
-				if (rejectedAccessToken !== undefined && this.#rejectedOAuthAccessTokens.get(id) === rejectedAccessToken) {
-					this.#rejectedOAuthAccessTokens.delete(id);
-				}
+				this.#rejectedOAuthAccessTokens.delete(id);
 				this.#oauthRefreshInFlight.delete(id);
 			}
 		})();
@@ -9399,8 +9415,11 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				return { kind: "adopted", credential };
 			}
 			const active = this.#withStatement(
-				"SELECT owner, expires_at FROM oauth_refresh_leases WHERE credential_id = ?",
-				statement => statement.get(credentialId) as { owner?: string; expires_at?: number } | undefined,
+				"SELECT owner, expires_at, token_fingerprint FROM oauth_refresh_leases WHERE credential_id = ?",
+				statement =>
+					statement.get(credentialId) as
+						| { owner: string; expires_at: number; token_fingerprint: string }
+						| undefined,
 			);
 			const tokenFingerprint = crypto.createHash("sha256").update(credential.refresh).digest("hex");
 			const indeterminate = this.#withStatement(
@@ -9410,8 +9429,15 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			// A live peer can still commit a known outcome. Once its lease expires,
 			// neither restart nor force may replay a token whose outcome is unknown.
 			if (
-				indeterminate?.token_fingerprint === tokenFingerprint &&
-				!(active?.owner !== owner && typeof active?.expires_at === "number" && active.expires_at > effectiveNowMs)
+				// Legacy owners left only the lease after interruption. Expiry
+				// does not prove that the provider never consumed this token.
+				(active?.token_fingerprint === tokenFingerprint && active.expires_at <= effectiveNowMs) ||
+				(indeterminate?.token_fingerprint === tokenFingerprint &&
+					!(
+						active?.owner !== owner &&
+						typeof active?.expires_at === "number" &&
+						active.expires_at > effectiveNowMs
+					))
 			) {
 				throw new Error("OAuth refresh outcome is indeterminate; sign in again before reusing this credential");
 			}
