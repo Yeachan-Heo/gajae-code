@@ -11,6 +11,76 @@ The session CLI is advisory tooling over the SDK: every semantic verb resolves
 sessions through the SDK broker, and output is rendered through a versioned,
 credential-free DTO. Endpoint credentials are never printed.
 
+## Read-only model preflight
+
+`gjc sdk model resolve [selector] [--profile <name>] --json` resolves models without
+creating a session, opening credentials, refreshing tokens, contacting a broker or
+provider, or writing GJC state. Use `--agent-dir <dir>` and `--cwd <dir>` to select
+the same registry and scoped settings as session startup.
+
+Like `session.create`'s separate `modelId` and `modelPreset` inputs, the positional
+selector and `--profile` are separate: an explicit selector overrides the profile
+default. Profile names and bindings use the shared startup helpers. Only profile
+defaults enable startup's preset-equivalent alias lookup before fuzzy matching.
+No `preset:<name>` selector syntax is introduced.
+
+Successful JSON has `schema: "gjc.sdk.model-resolve"`, `version: 1`, `ok: true` and
+`cache_status: "available" | "unavailable"`. A `status: "resolved"` result includes
+`provider`, `model`, `canonical`, optional `thinking_level` and `profile`, and
+`fuzzy`, `multiple`, and `candidates` (provider/model pairs). Fuzzy or multiple
+matches preserve the session resolver's deterministic selection, not an ambiguity
+error. `resolved` confirms a semantic match, **not** readiness to send a turn.
+Check `availability` separately:
+
+- `provider_not_configured`: the matched provider is disabled in `disabledProviders`
+  or not registered in the static registry. Enable or configure it before use.
+- `auth_unknown`: preflight cannot establish credential eligibility. Validate through
+  normal session startup. This applies even without a local auth database: an empty
+  in-memory store is not proof of missing credentials. No `auth_missing` result is
+  emitted without authoritative evidence of absence.
+
+Unknown selectors fail with exit 1 and the ordinary `gjc.command-error` version 1
+envelope (`error.code: "unknown_selector"`) only when the cache source is available
+and no opaque auth source is present. With an auth database or configured broker,
+even a readable cache can omit models discovered under different credentials,
+so a miss returns `unverified` even for a provider-qualified selector.
+Unknown profiles similarly use `unknown_profile` only with complete readable
+registry/cache evidence. Both failures include `cache_status`. Missing, active,
+invalid or unreadable cache evidence instead returns exit 0, `status: "unverified"`
+and an actionable `message`; this is **not** confirmation that the selector is valid.
+Invalid registries, credential-dependent profile fallback chains, and unqualified
+profile defaults whose equivalent provider choice depends on credentials also
+return `unverified`. A single unqualified default with one semantic candidate can
+resolve. When several candidates remain, `profile_depends_on_credential_eligibility`
+identifies the ambiguity even on a fresh HOME: startup filters by eligibility before
+matching. The same reason applies when a configured proxy could rewrite a built-in
+or registry profile default, even a qualified one, in fallback or always mode.
+User profiles bypass proxy routing. Supply an explicit provider/model selector
+for semantic-only preflight.
+Usage errors exit 2.
+
+Canonical/alias ranking can itself depend on stored API-key versus OAuth provenance.
+When several provider candidates exist and an auth database or remote broker is
+configured, the command reports `status: "unverified"`,
+`reason: "ranking_depends_on_credential_provenance"`, `availability: "auth_unknown"`,
+and the candidates. It checks
+only auth-store path existence and broker configuration; it never opens the store
+or calls the broker. Qualified selectors remain semantically resolvable. A fresh
+HOME without an auth source uses the same deterministic resolver as session startup.
+Read-only credential provenance snapshots remain a subsequent slice.
+
+The cache uses two bounded reads (at most 32 MiB each) and a private in-memory
+SQLite snapshot; source WAL/SHM/journals are never opened or changed. SIGINT/SIGTERM
+cancel the read-only operation. When running from TypeScript source rather than
+the shipped executable, set `BUN_RUNTIME_TRANSPILER_CACHE_PATH=0` to disable Bun's
+own transpilation cache writes independently of GJC.
+
+```sh
+gjc sdk model resolve openai/gpt-4o --json
+gjc sdk model resolve --profile codex-eco --agent-dir ~/.gjc/agent --json
+gjc sdk model resolve openai/gpt-4o --profile codex-eco --json
+```
+
 ## Prompt revision payloads
 
 Use `gjc sdk session raw global --op session.revise --idempotency-key <key> --json-input '<payload>'` through the existing Broker lifecycle route. Edit payloads contain `sessionId`, `entryId`, optional `action:"edit"`, and `body` and/or canonical `images`. Image-only edits normalize the body to an empty string and still require native image decoding/validation. To select a retained answered sibling without provider work, send exactly `{"sessionId":"...","entryId":"...","action":"select"}`; body, images and unknown fields are rejected. No direct per-session revision control is admitted.

@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
 import type { AssistantMessage, ToolCall } from "@gajae-code/ai";
 import { getBundledModel } from "@gajae-code/ai/models";
+import { AsyncJobManager } from "@gajae-code/coding-agent/async/job-manager";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { sessionRuntimeDir } from "@gajae-code/coding-agent/gjc-runtime/session-layout";
@@ -37,6 +38,7 @@ describe("AgentSession active goal reminders", () => {
 		if (!model) throw new Error("Expected built-in anthropic model to exist");
 
 		session = new AgentSession({
+			ownedAsyncJobManager: new AsyncJobManager({ onJobComplete: () => {} }),
 			agent: new Agent({
 				initialState: {
 					model,
@@ -141,6 +143,34 @@ describe("AgentSession active goal reminders", () => {
 		for (let i = 0; i < 5; i++) await Promise.resolve();
 
 		expect(statsSpy).toHaveBeenCalledTimes(1);
+	});
+
+	it("does not append goal reminders while an awaited dependency is unsettled", async () => {
+		setActiveGoal();
+		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
+		const done = Promise.withResolvers<string>();
+		const manager = session.getAsyncJobManager()!;
+		session.yieldQueue.register<{ generation: string }>("async-result", {
+			build: entries => {
+				for (const entry of entries) manager.releaseDeliveryClaim(entry.generation);
+				return null;
+			},
+		});
+		const id = manager.register(
+			"bash",
+			"dependency",
+			({ signal }) => {
+				signal.addEventListener("abort", () => done.resolve("cancelled"), { once: true });
+				return done.promise;
+			},
+			{ await: true },
+		);
+		await emitAssistantStop(99);
+		expect(continueSpy).not.toHaveBeenCalled();
+		expect(developerReminderCount()).toBe(0);
+		expect(session.getGoalModeState()?.goal.status).toBe("active");
+		manager.cancel(id);
+		await manager.getJob(id)!.promise;
 	});
 
 	it("continues after an assistant stop when an active goal remains uncleared", async () => {
