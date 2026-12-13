@@ -1,0 +1,165 @@
+import type { Model } from "@gajae-code/ai/core";
+import { Input, matchesKey, truncateToWidth, visibleWidth } from "@gajae-code/tui";
+import { sanitizeDisplayLine } from "@gajae-code/utils";
+import { theme } from "../theme/theme";
+
+const WINDOW = 8;
+const key = (model: Model): string => `${model.provider}/${model.id}`;
+const clean = (text: string): string => sanitizeDisplayLine(text).replaceAll("\t", " ");
+const number = (value: number): string => (Number.isFinite(value) && value >= 0 ? String(value) : "unknown");
+
+/** Authorized catalog only; recent selectors and badge keys are provider/model IDs. */
+export class RoleModelPicker {
+	readonly #models: readonly Model[];
+	readonly #recent: readonly string[];
+	readonly #badges: ReadonlyMap<string, string>;
+	readonly #rate: (model: Model) => number | null;
+	readonly #providers: string[];
+	readonly #search = new Input();
+	#group = 0;
+	#sidebar = false;
+	#selected = 0;
+	#image = false;
+	#reasoning = false;
+	#pinned: Model | undefined;
+
+	constructor(
+		models: readonly Model[],
+		recent: readonly string[],
+		badges: ReadonlyMap<string, string>,
+		rate: (model: Model) => number | null,
+		initial?: Model,
+	) {
+		this.#models = [...new Map(models.map(model => [key(model), model])).values()];
+		this.#recent = [...new Set(recent)];
+		this.#badges = badges;
+		this.#rate = rate;
+		this.#providers = [...new Set(models.map(model => model.provider))].sort();
+		this.#selected = initial
+			? Math.max(
+					0,
+					this.#models.findIndex(model => key(model) === key(initial)),
+				)
+			: 0;
+	}
+
+	#filtered(): Model[] {
+		const query = clean(this.#search.getValue()).toLocaleLowerCase().trim();
+		const provider = this.#providers[this.#group - 2];
+		const models =
+			this.#group === 1
+				? this.#recent.flatMap(selector => this.#models.filter(model => key(model) === selector))
+				: this.#models;
+		return models.filter(
+			model =>
+				(this.#group < 2 || model.provider === provider) &&
+				(!this.#image || model.input.includes("image")) &&
+				(!this.#reasoning || model.reasoning) &&
+				clean(`${key(model)} ${model.name}`)
+					.toLocaleLowerCase()
+					.includes(query),
+		);
+	}
+
+	handleInput(data: string): Model | "cancel" | undefined {
+		if (matchesKey(data, "escape")) return "cancel";
+		if (matchesKey(data, "tab") || matchesKey(data, "shift+tab")) {
+			this.#sidebar = !this.#sidebar;
+			return;
+		}
+		if (matchesKey(data, "ctrl+v")) {
+			this.#image = !this.#image;
+			this.#selected = 0;
+			return;
+		}
+		if (matchesKey(data, "ctrl+r")) {
+			this.#reasoning = !this.#reasoning;
+			this.#selected = 0;
+			return;
+		}
+		const models = this.#filtered();
+		if (matchesKey(data, "ctrl+p")) {
+			const model = models[this.#selected];
+			if (model) this.#pinned = this.#pinned && key(this.#pinned) === key(model) ? undefined : model;
+			return;
+		}
+		if (matchesKey(data, "enter") || data === "\n") {
+			if (this.#sidebar && this.#group === this.#providers.length + 2) return "cancel";
+			if (this.#sidebar) this.#sidebar = false;
+			else return models[this.#selected];
+			return;
+		}
+		const direction = matchesKey(data, "up") ? -1 : matchesKey(data, "down") ? 1 : 0;
+		if (direction) {
+			if (this.#sidebar) {
+				this.#group = (this.#group + direction + this.#providers.length + 3) % (this.#providers.length + 3);
+				this.#selected = 0;
+			} else if (models.length) {
+				this.#selected = (this.#selected + direction + models.length) % models.length;
+			}
+			return;
+		}
+		const before = this.#search.getValue();
+		this.#search.handleInput(data);
+		if (before !== this.#search.getValue()) this.#selected = 0;
+	}
+
+	#details(model: Model, label: string): string[] {
+		const rate = this.#rate(model);
+		return [
+			`${label}: ${clean(key(model))}`,
+			`Catalog $/1M: input ${number(model.cost.input)} / output ${number(model.cost.output)}`,
+			`Cache read ${number(model.cost.cacheRead)} / write ${number(model.cost.cacheWrite)}`,
+			`Context ${number(model.contextWindow)} / max output ${number(model.maxTokens)}`,
+			`Session output: ${rate !== null && Number.isFinite(rate) && rate >= 0 ? `${rate.toFixed(1)} tok/s` : "unknown"}`,
+		];
+	}
+
+	render(width: number): string[] {
+		const columns = Number.isFinite(width) ? Math.max(0, Math.floor(width)) : 0;
+		if (!columns) return [];
+		const fit = (text: string, size = columns): string => truncateToWidth(text, size);
+		const models = this.#filtered();
+		const groups = ["All", "Recent", ...this.#providers, "Back to Roles"];
+		const group = clean(groups[this.#group]);
+		const lines = [theme.bold(theme.fg("accent", "Choose role model"))];
+		lines.push(theme.fg("muted", `Provider: ${group} | ${this.#sidebar ? "providers focused" : "models focused"}`));
+		lines.push(`Search: ${clean(this.#search.getValue()) || "(type to search)"}`);
+		lines.push(
+			theme.fg(
+				"muted",
+				`Image ${this.#image ? "on" : "off"} | Reasoning ${this.#reasoning ? "on" : "off"} | ${models.length ? this.#selected + 1 : 0}/${models.length}`,
+			),
+		);
+		const start = Math.max(0, Math.min(this.#selected - Math.floor(WINDOW / 2), models.length - WINDOW));
+		const groupStart = Math.max(0, Math.min(this.#group - Math.floor(WINDOW / 2), groups.length - WINDOW));
+		const sidebarWidth = columns >= 72 ? Math.min(24, Math.floor(columns / 4)) : 0;
+		for (let row = 0; row < WINDOW; row++) {
+			const index = start + row;
+			const model = models[index];
+			let text = model
+				? `${!this.#sidebar && index === this.#selected ? ">" : " "} ${clean(key(model))} · ${clean(model.name)}${this.#badges.has(key(model)) ? ` [${clean(this.#badges.get(key(model))!)}]` : ""}${this.#pinned && key(this.#pinned) === key(model) ? " [pinned]" : ""}`
+				: row === 0
+					? "No matching models"
+					: "";
+			if (model && index === this.#selected) text = theme.fg("accent", text);
+			if (sidebarWidth) {
+				const groupIndex = groupStart + row;
+				const label = groups[groupIndex];
+				const side = fit(
+					label === undefined ? "" : `${this.#sidebar && groupIndex === this.#group ? ">" : " "} ${clean(label)}`,
+					sidebarWidth,
+				);
+				text = `${theme.fg(groupIndex === this.#group ? "accent" : "muted", side)}${" ".repeat(sidebarWidth - visibleWidth(side))} | ${fit(text, columns - sidebarWidth - 3)}`;
+			}
+			lines.push(text);
+		}
+		const selected = models[this.#selected];
+		if (selected) lines.push(...this.#details(selected, "Selected").map(line => theme.fg("muted", line)));
+		if (this.#pinned)
+			lines.push(...this.#details(this.#pinned, "Pinned comparison").map(line => theme.fg("dim", line)));
+		lines.push(theme.fg("dim", "Tab providers/models · ↑↓ move · Enter pick · Esc cancel"));
+		lines.push(theme.fg("dim", "Ctrl+V image · Ctrl+R reasoning · Ctrl+P pin/unpin"));
+		return lines.map(line => fit(line));
+	}
+}
