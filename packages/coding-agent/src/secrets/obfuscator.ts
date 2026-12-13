@@ -234,7 +234,26 @@ export class SecretObfuscator {
 		return this.#hasAny;
 	}
 
-	/** Obfuscate all secrets in text. Bidirectional placeholders for obfuscate mode, one-way for replace. */
+	/** @internal Git can show just one line of a multiline secret, even in a hunk heading. */
+	createGitRedactor(): (text: string) => string {
+		const fragments = new Set<string>();
+		for (const keys of [this.#plainMappings.keys(), this.#replaceMappings.keys()]) {
+			for (const secret of keys) {
+				if (!/[\r\n]/.test(secret)) continue;
+				for (const line of secret.split(/[\r\n]+/)) {
+					if (line) fragments.add(line);
+				}
+			}
+		}
+		const lines = [...fragments].sort((a, b) => b.length - a.length);
+		return text => {
+			let masked = this.obfuscate(text);
+			for (const line of lines) masked = masked.replaceAll(line, "[redacted]");
+			return masked;
+		};
+	}
+
+	/** Obfuscate all secrets in text. Bidirectional placeholders for obfuscate mode, one-way for replace mode. */
 	obfuscate(text: string): string {
 		if (!this.#hasAny) return text;
 		let result = this.#obfuscatePlainMappings(text);

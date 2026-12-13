@@ -507,7 +507,7 @@ async function runAdmittedFreshAudit(session: AgentSession, options: RunFreshAud
 		images: requestImageStore(session, stage),
 		knownImages: await priorAuditImages(session, entries),
 		userFocus: options.focus,
-		...(redact ? { redact } : {}),
+		...(redact && obfuscator ? { redact, redactGit: obfuscator.createGitRedactor() } : {}),
 		signal: options.signal,
 	});
 	if (bundle.userRequests.entries.length === 0) {

@@ -657,6 +657,120 @@ describe("/fresh-audit runtime", () => {
 		expect(renderFreshAuditMarkdown(second)).toContain("evidence changed in workspace");
 	});
 
+	it("keeps partial multiline secrets in Git context and hunk headers out of the task and stored record", async () => {
+		const fragments = [
+			"-----BEGIN AUDIT FIXTURE 46XZ-----",
+			"AuditFixtureFuncname-46XZ",
+			"AuditFixtureMiddle-46XZ",
+			"AuditFixtureLast-46XZ",
+			"-----END AUDIT FIXTURE 46XZ-----",
+		];
+		const secret = fragments.join("\n");
+		const obfuscator = createSecretObfuscator([{ type: "plain", content: secret }]);
+		Object.defineProperty(ctx.session, "secretObfuscator", { get: () => obfuscator });
+		const cwd = ctx.sessionManager.getCwd();
+		runTestGit(cwd, "init", "-q", "--template=");
+		runTestGit(cwd, "config", "diff.context", "3");
+		await Bun.write(path.join(cwd, ".git", "info", "exclude"), "/*\n!/before.txt\n!/after.txt\n");
+		const separator = "neutral line\n".repeat(10);
+		await Bun.write(path.join(cwd, "before.txt"), `leading=1\n${secret}\n`);
+		await Bun.write(path.join(cwd, "after.txt"), `${secret}\ntrailing=1\n${separator}public=old\n`);
+		runTestGit(cwd, "add", "before.txt", "after.txt");
+		runTestGit(cwd, "-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "-qm", "initial fixtures");
+		await Bun.write(path.join(cwd, "before.txt"), `leading=2\n${secret}\n`);
+		await Bun.write(path.join(cwd, "after.txt"), `${secret}\ntrailing=2\n${separator}public=new\n`);
+		runTestGit(cwd, "add", "before.txt");
+
+		// Git clips opposite ends of the secret. The funcname itself only appears in the second diff's header.
+		const before = runTestGit(cwd, "diff", "HEAD", "--", "before.txt");
+		expect(before).toContain(`\n ${fragments[0]}\n ${fragments[1]}\n ${fragments[2]}`);
+		expect(before).not.toContain(fragments[3]);
+		const after = runTestGit(cwd, "diff", "HEAD", "--", "after.txt");
+		expect(after).toContain(`@@ ${fragments[1]}\n ${fragments[2]}\n ${fragments[3]}\n ${fragments[4]}\n`);
+		expect(after).not.toContain(fragments[0]);
+		expect(after).not.toContain(`\n ${fragments[1]}\n`);
+
+		const { calls, runner } = recordingRunner();
+		const audit = await runFreshAudit(ctx.session, { runCritic: runner });
+		const stored = await loadFreshAuditRecord(ctx.session, audit.artifact);
+		if (!gitVersionAtLeastInertRead(runTestGit(cwd, "--version"))) {
+			expect(stored.bundle.workspace).toMatchObject({
+				kind: "git_error",
+				message: expect.stringContaining("git 2.38"),
+			});
+			return;
+		}
+		expect(stored.bundle.workspace?.kind).toBe("git");
+		for (const text of [calls[0].task, JSON.stringify(stored)]) {
+			for (const fragment of fragments) expect(text).not.toContain(fragment);
+			expect(text).toContain("M  before.txt");
+			expect(text).toContain(" M after.txt");
+			expect(text).toContain("diff --git a/after.txt b/after.txt");
+			expect(text).toContain("-public=old");
+			expect(text).toContain("+public=new");
+		}
+	});
+
+	it("keeps raw and Git C-quoted secrets in modified and untracked filenames out of the task and stored record", async () => {
+		const secrets = ["秘密監査-4V8K"];
+		// Windows cannot create filenames containing a literal quote or backslash.
+		if (process.platform !== "win32") secrets.push('audit"team\\vault-4V8K');
+		const obfuscator = createSecretObfuscator(secrets.map(content => ({ type: "plain", content })));
+		Object.defineProperty(ctx.session, "secretObfuscator", { get: () => obfuscator });
+		const cwd = ctx.sessionManager.getCwd();
+		runTestGit(cwd, "init", "-q", "--template=");
+		runTestGit(cwd, "config", "core.quotePath", "true");
+		await Bun.write(
+			path.join(cwd, ".git", "info", "exclude"),
+			"/*\n!/modified-*.txt\n!/untracked-*.txt\n!/public.txt\n!/public-note.txt\n",
+		);
+		const modified = secrets.map(secret => `modified-${secret}.txt`);
+		for (const file of [...modified, "public.txt"]) await Bun.write(path.join(cwd, file), "public before\n");
+		runTestGit(cwd, "add", "--", ...modified, "public.txt");
+		runTestGit(cwd, "-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "-qm", "initial fixtures");
+		const safeChanges = secrets.map((_, index) => `public update ${index}`);
+		for (const [index, secret] of secrets.entries()) {
+			await Bun.write(path.join(cwd, modified[index]), `${safeChanges[index]}\n`);
+			await Bun.write(path.join(cwd, `untracked-${secret}.txt`), "untracked contents\n");
+		}
+		await Bun.write(path.join(cwd, "public.txt"), "unrelated tracked update\n");
+		await Bun.write(path.join(cwd, "public-note.txt"), "untracked note\n");
+
+		const octalSecret = Array.from(Buffer.from(secrets[0]), byte =>
+			byte >= 128 ? `\\${byte.toString(8).padStart(3, "0")}` : String.fromCharCode(byte),
+		).join("");
+		const jsonEscape = (text: string) => JSON.stringify(text).slice(1, -1);
+		const quoted = [octalSecret, ...secrets.slice(1).map(jsonEscape)];
+		const rawStatus = runTestGit(cwd, "status", "--porcelain=v1", "--untracked-files=all");
+		const rawDiff = runTestGit(cwd, "diff", "HEAD");
+		for (const escaped of quoted) {
+			expect(rawStatus).toContain(`M "modified-${escaped}.txt"`);
+			expect(rawStatus).toContain(`?? "untracked-${escaped}.txt"`);
+			expect(rawDiff).toContain(`diff --git "a/modified-${escaped}.txt" "b/modified-${escaped}.txt"`);
+		}
+
+		const { calls, runner } = recordingRunner();
+		const audit = await runFreshAudit(ctx.session, { runCritic: runner });
+		const stored = await loadFreshAuditRecord(ctx.session, audit.artifact);
+		if (!gitVersionAtLeastInertRead(runTestGit(cwd, "--version"))) {
+			expect(stored.bundle.workspace).toMatchObject({
+				kind: "git_error",
+				message: expect.stringContaining("git 2.38"),
+			});
+			return;
+		}
+		expect(stored.bundle.workspace?.kind).toBe("git");
+		const leakForms = [...new Set([...secrets, ...quoted, ...quoted.map(jsonEscape)])];
+		for (const text of [calls[0].task, JSON.stringify(stored)]) {
+			for (const form of leakForms) expect(text).not.toContain(form);
+			for (const change of safeChanges) expect(text).toContain(`+${change}`);
+			expect(text).toContain(" M public.txt");
+			expect(text).toContain("?? public-note.txt");
+			expect(text).toContain("diff --git a/public.txt b/public.txt");
+			expect(text).toContain("+unrelated tracked update");
+		}
+	});
+
 	it("keeps a configured secret in a refused HEAD ref name out of the critic task and the audit record", async () => {
 		const secret = "team\\vault-7731";
 		const obfuscator = createSecretObfuscator([{ type: "plain", content: secret }]);

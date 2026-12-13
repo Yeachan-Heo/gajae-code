@@ -1480,6 +1480,14 @@ export const WITHHELD_HUNK_LINE = "[hunk body withheld: it holds a configured se
 
 const HUNK_HEADER = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/;
 
+const unmaskedGitText: FreshAuditRedactor = text => text;
+
+// Git C-quotes paths containing special bytes, including octal escapes. Literal
+// redaction cannot safely inspect those spellings. Keep ordinary hunk bodies.
+function maskGitMetadata(line: string): string {
+	return line.includes('"') ? "[quoted Git metadata withheld]" : line;
+}
+
 /**
  * Mask configured secrets in a unified diff (read with `--no-color`). Each
  * line's `+`, `-`, or ` ` marker interrupts a secret that spans lines, so a
@@ -1499,8 +1507,9 @@ export function redactUnifiedDiff(diff: string, redact: FreshAuditRedactor): str
 	let index = 0;
 	while (index < lines.length) {
 		const line = lines[index++];
-		out.push(line);
 		const header = HUNK_HEADER.exec(line);
+		// Git may truncate the function context after @@ in the middle of a credential.
+		out.push(redact === unmaskedGitText ? line : (header?.[0] ?? maskGitMetadata(line)));
 		if (!header) continue;
 		let oldLeft = header[1] === undefined ? 1 : Number(header[1]);
 		let newLeft = header[2] === undefined ? 1 : Number(header[2]);
@@ -1559,7 +1568,7 @@ function workspaceGitError(error: unknown, redact: FreshAuditRedactor): FreshAud
 export async function collectWorkspaceState(
 	cwd: string,
 	signal?: AbortSignal,
-	redact: FreshAuditRedactor = text => text,
+	redact: FreshAuditRedactor = unmaskedGitText,
 ): Promise<FreshAuditWorkspaceState> {
 	try {
 		const checkedCwd = await assertLocalGitMetadata(cwd, signal);
@@ -1571,15 +1580,14 @@ export async function collectWorkspaceState(
 		// The audit workspace is the session cwd, which may be a subdirectory of the repository: git
 		// runs there, so the pathspec `.` keeps sibling paths and changes out of the evidence.
 		const scope = ["."] as const;
+		const rawStatus = await git.status(checkedCwd, {
+			...inert,
+			porcelainV1: true,
+			untrackedFiles: "all",
+			pathspecs: scope,
+		});
 		const status = truncateChars(
-			redact(
-				await git.status(checkedCwd, {
-					...inert,
-					porcelainV1: true,
-					untrackedFiles: "all",
-					pathspecs: scope,
-				}),
-			),
+			redact(redact === unmaskedGitText ? rawStatus : rawStatus.split("\n").map(maskGitMetadata).join("\n")),
 			MAX_GIT_STATUS_CHARS,
 		);
 		const head = await git.head.sha(checkedCwd, signal, inert);
@@ -1787,6 +1795,8 @@ export async function collectEvidenceBundle(options: {
 	userFocus?: string;
 	/** Masks configured secrets in session text, the workspace state, and the focus before bounding. */
 	redact?: FreshAuditRedactor;
+	/** Also mask individual lines from multiline credentials in partial Git hunks. */
+	redactGit?: FreshAuditRedactor;
 	signal?: AbortSignal;
 }): Promise<{
 	bundle: FreshAuditEvidenceBundle;
@@ -1797,7 +1807,7 @@ export async function collectEvidenceBundle(options: {
 	const { redact } = options;
 	const entries = redact ? redactSessionEntries(options.entries, redact) : options.entries;
 	const [workspace, artifactPaths] = await Promise.all([
-		collectWorkspaceState(options.cwd, options.signal, redact),
+		collectWorkspaceState(options.cwd, options.signal, options.redactGit ?? redact),
 		// Paths are taken from the masked text; existence is checked on the paths they were masked from.
 		annotateArtifactPathExistence(
 			extractArtifactPaths(entries),

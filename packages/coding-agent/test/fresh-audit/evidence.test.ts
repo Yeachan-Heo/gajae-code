@@ -1226,7 +1226,7 @@ describe("fresh-audit evidence bundle", () => {
 		);
 	});
 
-	it("keeps a diff unchanged when no secret spans its lines, including a no-newline marker", () => {
+	it("omits potentially truncated hunk labels but preserves ordinary lines and no-newline markers", () => {
 		const redact = (text: string) => text.replaceAll("needle", "#MASK#");
 		const diff = [
 			"diff --git a/a.txt b/a.txt",
@@ -1243,7 +1243,7 @@ describe("fresh-audit evidence bundle", () => {
 			"+y",
 			"",
 		].join("\n");
-		expect(redactUnifiedDiff(diff, redact)).toBe(diff.replaceAll("needle", "#MASK#"));
+		expect(redactUnifiedDiff(diff, redact)).toBe(diff.replace(" section needle", "").replace("needle", "#MASK#"));
 	});
 
 	it.skipIf(process.platform === "win32" || skipInertGit)(
@@ -2692,6 +2692,62 @@ describe("fresh-audit evidence bundle", () => {
 		]) {
 			expect(gitVersionAtLeastInertRead(current)).toBe(true);
 		}
+	});
+
+	itInertGit("removes case variants of Git stdio redirects from every evidence spawn", () => {
+		const repo = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-stdio-"));
+		tempDirs.push(repo);
+		const run = (...args: string[]) => {
+			const result = Bun.spawnSync(["git", ...args], { cwd: repo });
+			expect(result.exitCode, result.stderr.toString()).toBe(0);
+		};
+		run("init", "-q");
+		fs.writeFileSync(path.join(repo, "staged.txt"), "staged\n");
+		run("add", "staged.txt");
+
+		// Observe the cached version preflight in a fresh process as well as the actual reads.
+		const evidence = new URL("../../src/fresh-audit/evidence.ts", import.meta.url).href;
+		const script = `
+			const redirectKeys = env => Object.keys(env).filter(name => name.toUpperCase().startsWith("GIT_REDIRECT_"));
+			Object.assign(process.env, {
+				GIT_REDIRECT_STDOUT: "off",
+				gIt_ReDiReCt_StDiN: "off",
+				Git_Redirect_Stderr: "off",
+			});
+			const inherited = redirectKeys(process.env);
+			const calls = [];
+			const spawn = Bun.spawn;
+			Bun.spawn = (...args) => {
+				const [argv, options] = args;
+				if (Array.isArray(argv) && argv[0] === "git") calls.push({ argv, redirects: redirectKeys(options.env) });
+				return spawn(...args);
+			};
+			const { collectWorkspaceState } = await import(${JSON.stringify(evidence)});
+			const state = await collectWorkspaceState(${JSON.stringify(repo)});
+			console.log(JSON.stringify({ state, calls, inherited }));
+		`;
+		const result = Bun.spawnSync([process.execPath, "-e", script]);
+		expect(result.exitCode, result.stderr.toString()).toBe(0);
+		const { state, calls, inherited } = JSON.parse(result.stdout.toString().trim().split("\n").at(-1) ?? "") as {
+			state: FreshAuditWorkspaceState;
+			calls: { argv: string[]; redirects: string[] }[];
+			inherited: string[];
+		};
+		expect(inherited.map(name => name.toUpperCase())).toEqual(
+			expect.arrayContaining(["GIT_REDIRECT_STDIN", "GIT_REDIRECT_STDOUT", "GIT_REDIRECT_STDERR"]),
+		);
+		for (const command of ["--version", "--file", "--get-regexp", "status", "rev-parse", "diff", "ls-files"]) {
+			expect(
+				calls.some(({ argv }) => argv.includes(command)),
+				command,
+			).toBe(true);
+		}
+		for (const { argv, redirects } of calls) expect(redirects, argv.join(" ")).toEqual([]);
+		expect(state).toMatchObject({
+			kind: "git",
+			status: expect.stringContaining("A  staged.txt"),
+			diff: expect.stringContaining("+staged"),
+		});
 	});
 
 	it.skipIf(process.platform === "win32")(

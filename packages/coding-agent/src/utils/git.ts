@@ -180,19 +180,20 @@ interface CommandOptions {
 	 */
 	readonly noLazyFetch?: boolean;
 	/**
-	 * Disable trace output, including targets set by global or system config.
+	 * Disable trace output and prevent Git from replacing the child's stdio handles.
 	 */
-	readonly noTrace?: boolean;
+	readonly inertEnv?: boolean;
 	readonly readOnly?: boolean;
 	readonly signal?: AbortSignal;
 	readonly stdin?: string | Uint8Array | ArrayBuffer | SharedArrayBuffer;
 }
 
-/** Clear inherited trace settings and turn off configured Trace2 destinations. */
-function withoutTraceEnv(env: Record<string, string | undefined>): Record<string, string | undefined> {
+/** Disable configured Trace2 destinations and drop Git for Windows stdio overrides. */
+function inertSpawnEnv(env: Record<string, string | undefined>): Record<string, string | undefined> {
 	const cleared = { ...env };
 	for (const name of Object.keys(env)) {
 		if (name.toUpperCase().startsWith("GIT_TRACE")) cleared[name] = undefined;
+		else if (/^GIT_REDIRECT_(?:STDIN|STDOUT|STDERR)$/i.test(name)) delete cleared[name];
 	}
 	return { ...cleared, GIT_TRACE2: "0", GIT_TRACE2_EVENT: "0", GIT_TRACE2_PERF: "0" };
 }
@@ -230,7 +231,7 @@ async function runCommand(
 	const configuredEnv = options.env
 		? { ...projectSafeSpawnEnv(), GIT_OPTIONAL_LOCKS: "0", ...options.env }
 		: projectSafeSpawnEnv();
-	const baseEnv = options.noTrace ? withoutTraceEnv(configuredEnv) : configuredEnv;
+	const baseEnv = options.inertEnv ? inertSpawnEnv(configuredEnv) : configuredEnv;
 	const child = Bun.spawn(["git", ...commandArgs], {
 		cwd,
 		// The inherited environment holds the autoloaded project `.env`; without
@@ -290,7 +291,7 @@ function inertRepositoryOptions(
 		if (/^GIT_CONFIG(?:_(?:COUNT|PARAMETERS|KEY_\d+|VALUE_\d+))?$/i.test(name)) env[name] = undefined;
 	}
 	Object.assign(env, EXPLICIT_BARE_CONFIG);
-	return { ...options, env, noLazyFetch: true, noTrace: true, readOnly: true };
+	return { ...options, env, noLazyFetch: true, inertEnv: true, readOnly: true };
 }
 
 /**
