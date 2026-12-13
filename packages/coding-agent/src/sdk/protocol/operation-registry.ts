@@ -487,7 +487,7 @@ function controlErrors(id: string): string[] {
 		C40: ["provider_required", "registration_failed"],
 		C42: ["unknown_tool", "required_tool", "revision_conflict", "live_session"],
 		C43: ["already_delivered", "resource_gone", "revision_conflict"],
-		C44: ["already_delivered", "invalid_position", "resource_gone"],
+		C44: ["already_delivered", "invalid_position", "queue_not_movable", "resource_gone"],
 		C45: ["already_delivered", "invalid_message", "resource_gone"],
 		C46: ["unknown_extension", "reload_failed", "revision_conflict"],
 		C47: ["busy", "clear_failed", "live_session"],

@@ -16,6 +16,8 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 
 	"agent_session:isGoalRunCancelled":
 		"internal canonical cancellation admission check for goal creation and restoration; not an independent SDK operation",
+	"agent_session:waitForModelSelection": "internal selection barrier, not an independent SDK operation",
+	"agent_session:beginSkillSelectionWait": "interactive skill draft ownership during selection, not an SDK operation",
 	"agent_session:prepareCloseIfIdle":
 		"internal Broker-authorized idle close admission fence; not an independent public SDK operation",
 	"agent_session:getSdkPermissionProvider":

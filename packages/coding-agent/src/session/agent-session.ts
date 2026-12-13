@@ -206,7 +206,7 @@ export type AutoSessionTitleResult =
 export type AbortOutcome = { kind: "settled" } | { kind: "timeout" } | { kind: "error"; cause: unknown };
 export type CancelAndSubmitOutcome =
 	| { kind: "submitted" }
-	| { kind: "refused"; reason: "duplicate" | "compaction" | "run_bound" }
+	| { kind: "refused"; reason: "duplicate" | "compaction" | "run_bound" | "no_active_run" | "stale" }
 	| { kind: "rolled_back"; outcome: Extract<AbortOutcome, { kind: "timeout" | "error" }> };
 
 export interface ForkContextSeed {
@@ -557,6 +557,7 @@ import {
 	type FallbackChainRuntimeState,
 	sanitizeCompactionCandidateFailureMessage,
 } from "./fallback-chain-controller";
+import { PromptPreflightCancelledError } from "./internal/prompt-ingress-refusal";
 
 export { DefaultModelSelectionRecoveryError } from "./default-model-selection";
 
@@ -1325,6 +1326,8 @@ type PreSubmitBuilder = {
 
 /** Options for AgentSession.prompt() */
 export interface PromptOptions {
+	/** Refresh the existing queue UI when a selection-fenced local submission changes ownership. */
+	onPendingSubmissionChange?: () => void;
 	/** Internal single-shot host policy: keep this invocation open across dependency waits. */
 	holdAwaitedJobs?: boolean;
 	/** Whether to expand file-based prompt templates (default: true) */
@@ -1495,9 +1498,7 @@ function assertLegacySendUserMessageOptions(options: unknown): void {
 }
 
 function promptPreflightCancelledError(): Error {
-	const error = Object.assign(new Error("Prompt preflight was cancelled before execution."), { code: "busy" });
-	error.name = "PromptPreflightCancelledError";
-	return error;
+	return new PromptPreflightCancelledError();
 }
 async function awaitPromptInvocationPreflight<T>(pending: Promise<T>, signal?: AbortSignal): Promise<T> {
 	if (!signal) return await pending;
@@ -1513,7 +1514,7 @@ async function awaitPromptInvocationPreflight<T>(pending: Promise<T>, signal?: A
 }
 
 function isPromptPreflightCancelledError(error: unknown): boolean {
-	return error instanceof Error && error.name === "PromptPreflightCancelledError";
+	return error instanceof PromptPreflightCancelledError;
 }
 
 /** Result from a handoff operation. */
@@ -2626,6 +2627,28 @@ function extractPermissionLocations(
  *  rely on the existing text-equality match. `sequence` gives each queued chip a
  *  stable edit id while the display arrays preserve delivery order. */
 type QueuedDisplayEntry = { text: string; tag?: string; sequence: number; message?: AgentMessage };
+
+export interface SkillSelectionWait {
+	readonly signal: AbortSignal;
+	readonly forcedRun: string | undefined;
+	settle(submitted: boolean): void;
+	wait(): Promise<void>;
+	close(): "withdrawn" | "cancelled" | "ready";
+}
+
+interface PendingSelectionSubmission {
+	customSkill?: boolean;
+	entry: QueuedDisplayEntry;
+	images: readonly ImageContent[];
+	mode: "steer" | "followUp";
+	controller: AbortController;
+	force: PromiseWithResolvers<void>;
+	settled: PromiseWithResolvers<CancelAndSubmitOutcome>;
+	waiting: boolean;
+	forcedRun: string | undefined;
+	withdrawn: boolean;
+	refresh: (() => void) | undefined;
+}
 /** Authority follows the exact delegated callable, including through task option plumbing. */
 const inheritedPermissionEpochs = new WeakMap<NonNullable<ClientBridge["requestPermission"]>, AbortSignal>();
 type IrcRosterClaim = { token: symbol; signature: string; epoch: number; message: CustomMessage };
@@ -2644,6 +2667,7 @@ type QueueFollowUpOptions = {
 	sdkRunTokenInherited?: boolean;
 	onQueued?: (message: AgentMessage) => void;
 	scheduleNonAdmittedWake?: boolean;
+	reservationSignal?: AbortSignal;
 	onQueuedAfterAdmission?: (message: AgentMessage, cancelQueued: () => boolean) => void;
 	allowDuringSessionTransition?: boolean;
 	allowCancelAndSubmit?: boolean;
@@ -2680,6 +2704,7 @@ export interface QueuedMessageEditEntry {
 	text: string;
 	mode: QueuedMessageEditMode;
 	label: string;
+	moveDisabledReason?: string;
 }
 
 /** A custom message contributed at the before-agent-start point. */
@@ -3444,6 +3469,8 @@ interface SessionRecapSnapshot extends SessionRecapTurn {
 
 /** Delivery options of {@link AgentSession.sendCustomMessage}. */
 interface SendCustomMessageOptions {
+	skillWait?: SkillSelectionWait;
+	expectedPromptHandle?: string;
 	triggerTurn?: boolean;
 	onQueuedOwner?: (owner: QueuedFollowUpOwner) => void;
 	/** Cancels queued delivery before the message is consumed. */
@@ -3644,6 +3671,10 @@ export class AgentSession {
 	 *  invocations dispatched while streaming) — the custom-role dequeue
 	 *  matches by `.tag` so duplicate-args queued skills cannot collide. */
 	#steeringMessages: QueuedDisplayEntry[] = [];
+	/** Owned local submissions, not executable Agent queue entries until selection/admission finishes. */
+	#pendingSelectionSubmissions = new Map<string, PendingSelectionSubmission>();
+	#forcedSelectionSteers = new WeakMap<AgentMessage, PendingSelectionSubmission>();
+	#skillWaitOwners = new WeakMap<SkillSelectionWait, PendingSelectionSubmission>();
 	/** Tracks pending follow-up messages for UI display. Removed when delivered.
 	 *  See `#steeringMessages` for entry shape. */
 	#followUpMessages: QueuedDisplayEntry[] = [];
@@ -4052,6 +4083,21 @@ export class AgentSession {
 		for (const message of messages) {
 			this.#externalSteerMessages.delete(message);
 			this.#sequentialSteerMessages.delete(message);
+			const pending = this.#forcedSelectionSteers.get(message);
+			if (!pending) continue;
+			this.#forcedSelectionSteers.delete(message);
+			// Disowned before polling: restore only an editable draft, never executable work.
+			pending.waiting = false;
+			this.#pendingSelectionSubmissions.set(
+				this.#queuedMessageEditId(pending.mode, pending.entry.sequence),
+				pending,
+			);
+			// Projections, newest-row selection and Escape all consume Map order. A newer
+			// waiter may have arrived while the original row belonged to the run.
+			this.#pendingSelectionSubmissions = new Map(
+				[...this.#pendingSelectionSubmissions].sort(([, a], [, b]) => a.entry.sequence - b.entry.sequence),
+			);
+			this.#refreshPendingSelectionSubmission(pending);
 		}
 		this.#fireQueuedRemovalHooks(messages);
 	}
@@ -4251,6 +4297,7 @@ export class AgentSession {
 		let callbackError: unknown;
 		for (const message of messages) {
 			if (promotion?.startsOwnRun === false) this.#queuedRunStartFailureHooks.delete(message);
+			this.#forcedSelectionSteers.delete(message);
 			const steerHook = this.#steerPromotionHooks.get(message);
 			if (steerHook) {
 				this.#steerPromotionHooks.delete(message);
@@ -5711,6 +5758,8 @@ export class AgentSession {
 			this.#sessionTransitionCompletion = completion.promise;
 			this.#resolveSessionTransitionCompletion = completion.resolve;
 			if (kind !== "mcp-control" && kind !== "compact" && kind !== "auto-compaction") {
+				// Custom skills prepare outside prompt admission. Revoke them before transition awaits.
+				this.#cancelSkillWaits();
 				// Fence already-admitted preflight/stream callbacks before transition awaits.
 				// A cancelled transition keeps its scopes valid, but not its aborted work.
 				this.#btwAbortController.abort(new Error("The /btw session was retired."));
@@ -5839,6 +5888,7 @@ export class AgentSession {
 		// run on the new tree after navigation (issue #7314).
 		if (this.#livePromptsInFlight() === 0 && !this.agent.state.isStreaming) {
 			this.#promptGeneration++;
+			this.#cancelSkillWaits();
 			this.#promptPreflightCancellationGeneration++;
 			this.#promptPreflightAbortController.abort();
 			this.#promptPreflightAbortController = new AbortController();
@@ -6184,6 +6234,7 @@ export class AgentSession {
 		const active = this.#activeSessionAdmission;
 		if (active?.kind === "prompt") {
 			this.#promptGeneration++;
+			this.#cancelSkillWaits();
 			this.#promptPreflightCancellationGeneration++;
 			this.#promptPreflightAbortController.abort();
 		}
@@ -8728,6 +8779,47 @@ export class AgentSession {
 
 	#queuedMessageEditId(mode: QueuedMessageEditMode, sequence: number): string {
 		return `${mode}:${sequence}`;
+	}
+
+	#createPendingSelectionSubmission(
+		text: string,
+		mode: "steer" | "followUp",
+		refresh: (() => void) | undefined,
+		images: readonly ImageContent[] | undefined,
+		customSkill = false,
+	): PendingSelectionSubmission {
+		const pending: PendingSelectionSubmission = {
+			customSkill,
+			entry: this.#createQueuedDisplayEntry(text),
+			images: images ? [...images] : [],
+			mode,
+			controller: new AbortController(),
+			force: Promise.withResolvers<void>(),
+			settled: Promise.withResolvers<CancelAndSubmitOutcome>(),
+			waiting: true,
+			forcedRun: undefined,
+			withdrawn: false,
+			refresh,
+		};
+		this.#pendingSelectionSubmissions.set(this.#queuedMessageEditId(mode, pending.entry.sequence), pending);
+		this.#refreshPendingSelectionSubmission(pending);
+		return pending;
+	}
+
+	#refreshPendingSelectionSubmission(pending: PendingSelectionSubmission): void {
+		try {
+			pending.refresh?.();
+		} catch {
+			logger.warn("Pending submission display refresh failed");
+		}
+	}
+
+	#retirePendingSelectionSubmission(pending: PendingSelectionSubmission): void {
+		const id = this.#queuedMessageEditId(pending.mode, pending.entry.sequence);
+		if (this.#pendingSelectionSubmissions.get(id) === pending) {
+			this.#pendingSelectionSubmissions.delete(id);
+			this.#refreshPendingSelectionSubmission(pending);
+		}
 	}
 	/** Register a compact display string for a custom message that the caller is
 	 *  about to dispatch via `promptCustomMessage` / `sendCustomMessage`.
@@ -12888,15 +12980,11 @@ export class AgentSession {
 			timestamp: Date.now(),
 		};
 		this.#ensureTtsrResumePromise();
-		void this.#queueFollowUpAfterReservation(
-			message,
-			this.#getCustomMessageTextContent(message),
-			{
-				createDisplayEntry: false,
-				trackExternalFollowUp: false,
-			},
-			ttsrAbortSignal,
-		)
+		void this.#queueFollowUpAfterReservation(message, this.#getCustomMessageTextContent(message), {
+			createDisplayEntry: false,
+			trackExternalFollowUp: false,
+			reservationSignal: ttsrAbortSignal,
+		})
 			.then(() => {
 				if (this.#abortEpoch !== ttsrAbortEpoch || ttsrAbortSignal.aborted) {
 					this.#resolveTtsrResume();
@@ -17098,6 +17186,61 @@ export class AgentSession {
 		return this.#sessionWorkLease;
 	}
 
+	get isModelSelectionPending(): boolean {
+		return this.#pendingSelectionFences > this.#pendingHotReloadFences;
+	}
+
+	waitForModelSelection(): Promise<void> {
+		return this.#selectionFenceTail;
+	}
+
+	#cancelSkillWaits(): void {
+		for (const pending of this.#pendingSelectionSubmissions.values()) {
+			if (pending.customSkill) pending.controller.abort();
+		}
+	}
+
+	/** Keep the draft editable through preparation; only its owner can dispatch the built custom message. */
+	beginSkillSelectionWait(
+		text: string,
+		mode: "steer" | "followUp",
+		images: readonly ImageContent[],
+		refresh: () => void,
+	): SkillSelectionWait {
+		const pending = this.#createPendingSelectionSubmission(text, mode, refresh, images, true);
+		// A sibling root rotates the turn controller without cancelling this draft.
+		const signal = pending.controller.signal;
+		const waiter: SkillSelectionWait = {
+			signal,
+			get forcedRun() {
+				return pending.forcedRun;
+			},
+			settle: (submitted: boolean) => {
+				pending.settled.resolve(submitted ? { kind: "submitted" } : { kind: "refused", reason: "stale" });
+			},
+			wait: async () => {
+				try {
+					const ready = Promise.race([this.waitForModelSelection(), pending.force.promise]);
+					await awaitPromptInvocationPreflight(ready, signal);
+				} catch (error) {
+					if (!signal.aborted) throw error;
+				}
+			},
+			close: () => {
+				if (
+					pending.forcedRun !== undefined &&
+					(!this.agent.state.isStreaming || this.activePromptHandle !== pending.forcedRun)
+				) {
+					pending.controller.abort();
+				}
+				this.#retirePendingSelectionSubmission(pending);
+				return pending.withdrawn ? "withdrawn" : signal.aborted ? "cancelled" : "ready";
+			},
+		};
+		this.#skillWaitOwners.set(waiter, pending);
+		return waiter;
+	}
+
 	/** Stable resource ownership identifier for the active prompt run. */
 	get activePromptHandle(): string | undefined {
 		return this.agent.activeResourceRunId;
@@ -18972,6 +19115,46 @@ export class AgentSession {
 	 * @throws Error if no model selected or no API key available (when not streaming)
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<void> {
+		const relevantFences =
+			options?.streamingBehavior === "steer"
+				? this.#pendingSelectionFences - this.#pendingHotReloadFences
+				: this.#pendingSelectionFences;
+		const pending =
+			relevantFences > 0 &&
+			options?.streamingBehavior &&
+			!options.sdkRunCapability &&
+			typeof text === "string" &&
+			!this.isLocallyHandledSlashCommand(text) &&
+			!this.resolvePromptSkillInvocation(text, options.images)
+				? this.#createPendingSelectionSubmission(
+						text,
+						options.streamingBehavior,
+						options.onPendingSubmissionChange,
+						options.images,
+					)
+				: undefined;
+		if (pending) {
+			const accepted = options?.onPreflightAccepted;
+			const acceptCommit = options?.onPreflightAcceptCommit;
+			options = {
+				...options,
+				...(acceptCommit
+					? {
+							onPreflightAcceptCommit: async () => {
+								await acceptCommit();
+								this.#retirePendingSelectionSubmission(pending);
+							},
+						}
+					: {}),
+				preflightSignal: options?.preflightSignal
+					? AbortSignal.any([options.preflightSignal, pending.controller.signal])
+					: pending.controller.signal,
+				onPreflightAccepted: () => {
+					this.#retirePendingSelectionSubmission(pending);
+					accepted?.();
+				},
+			};
+		}
 		const latchedAtEntry = this.sessionManager.getAppendIdentityMismatch();
 		this.#btwPrefixLedger.clear();
 		const releaseStartupPromptWaiter = this.#reserveStartupPromptWaiter();
@@ -19007,9 +19190,17 @@ export class AgentSession {
 				text,
 				observer ? { ...options, onRunAccepted: notifyRunAccepted } : options,
 				releaseStartupPromptWaiter,
+				pending,
 			);
 			this.#throwLatchedAppendRejection(latchedAtEntry);
+		} catch (error) {
+			// Editing/dequeue transfers ownership to the caller; never restore a second copy.
+			if (!pending?.withdrawn) throw error;
 		} finally {
+			if (pending) {
+				this.#retirePendingSelectionSubmission(pending);
+				pending.settled.resolve({ kind: "submitted" });
+			}
 			if (observedLogicalRunId !== undefined) {
 				const observers = this.#promptRunAcceptedObservers.get(observedLogicalRunId);
 				observers?.delete(notifyRunAccepted);
@@ -19053,6 +19244,7 @@ export class AgentSession {
 		text: string,
 		options: PromptOptions | undefined,
 		releaseStartupPromptWaiter: () => void,
+		pending?: PendingSelectionSubmission,
 	): Promise<void> {
 		const hasUsableImage =
 			options?.images?.some(image => typeof image?.data === "string" && image.data.trim().length > 0) === true;
@@ -19197,6 +19389,56 @@ export class AgentSession {
 		}
 		const deepInterviewUserIntentEpoch =
 			claimsGenuineUserIntent && !this.isStreaming ? this.#claimDeepInterviewUserIntent() : undefined;
+		const cancellationGeneration = this.#promptPreflightCancellationGeneration;
+		const onQueuedAfterAdmission = pending
+			? (message: AgentMessage, cancelQueued: () => boolean): void => {
+					// A predecessor rotates the shared turn signal without cancelling this waiter.
+					if (
+						options?.preflightSignal?.aborted ||
+						cancellationGeneration !== this.#promptPreflightCancellationGeneration
+					) {
+						if (cancelQueued()) throw promptPreflightCancelledError();
+						throw new Error("This message was already delivered; check the conversation before resending.");
+					}
+					// Transfer ownership synchronously with queue admission, before another UI
+					// action can withdraw the waiter while leaving its executable copy behind.
+					if (pending.forcedRun !== undefined) {
+						// Separate identity so late preflight/finally cleanup cannot retire a restored draft.
+						this.#forcedSelectionSteers.set(message, { ...pending, controller: new AbortController() });
+					}
+					this.#retirePendingSelectionSubmission(pending);
+				}
+			: undefined;
+
+		if (pending) {
+			const fence = this.#selectionFenceTail;
+			while (true) {
+				await awaitPromptInvocationPreflight(Promise.race([fence, pending.force.promise]), admissionSignal);
+				if (pending.forcedRun === undefined) break;
+				let queued: QueuedFollowUpOwner;
+				try {
+					queued = await this.#queueSteer(expandedText, options?.images, {
+						claimsGenuineUserIntent,
+						forceOneAtATime: true,
+						expectedPromptHandle: pending.forcedRun,
+						reservationSignal: admissionSignal,
+						onQueuedAfterAdmission,
+					});
+				} catch (error) {
+					// The run can end between the keypress and steer admission. Keep the original waiter.
+					if (!(error instanceof Error && "code" in error && error.code === "turn_not_active")) throw error;
+					pending.settled.resolve({ kind: "refused", reason: "no_active_run" });
+					pending.settled = Promise.withResolvers<CancelAndSubmitOutcome>();
+					pending.force = Promise.withResolvers<void>();
+					pending.forcedRun = undefined;
+					continue;
+				}
+				await this.#finishQueuedPromptAcceptance(queued, workflowIntentDiff, options);
+				return;
+			}
+			pending.waiting = false;
+			this.#refreshPendingSelectionSubmission(pending);
+		}
 
 		// Steers bypass hot reload selection fences since they're meant to interrupt an active turn.
 		// Check if this is a steer during a busy turn BEFORE waiting on selection fences (#7613).
@@ -19215,6 +19457,8 @@ export class AgentSession {
 			const queued = await this.#queueSteer(expandedText, options?.images, {
 				claimsGenuineUserIntent,
 				forceOneAtATime: options.steerQueuePolicy === "sequential",
+				reservationSignal: pending ? admissionSignal : options.preflightSignal,
+				onQueuedAfterAdmission,
 			});
 			await this.#finishQueuedPromptAcceptance(queued, workflowIntentDiff, options);
 			return;
@@ -19240,15 +19484,20 @@ export class AgentSession {
 			if (!options?.streamingBehavior) {
 				throw new AgentBusyError();
 			}
+			const reservationSignal = pending ? admissionSignal : options.preflightSignal;
 			const queued =
 				options.streamingBehavior === "followUp"
 					? await this.#queueFollowUpTextAfterReservation(expandedText, options?.images, {
 							forceOneAtATime: options.followUpQueuePolicy === "sequential",
 							claimsGenuineUserIntent,
+							reservationSignal,
+							onQueuedAfterAdmission,
 						})
 					: await this.#queueSteer(expandedText, options?.images, {
 							claimsGenuineUserIntent,
 							forceOneAtATime: options.steerQueuePolicy === "sequential",
+							reservationSignal,
+							onQueuedAfterAdmission,
 						});
 			await this.#finishQueuedPromptAcceptance(queued, workflowIntentDiff, options);
 			return;
@@ -19264,19 +19513,30 @@ export class AgentSession {
 				if (
 					options?.streamingBehavior !== undefined &&
 					this.#isPromptPreflightCancelled(admissionGeneration, admissionSignal) &&
+					cancellationGeneration === this.#promptPreflightCancellationGeneration &&
 					options.preflightSignal?.aborted !== true &&
 					!this.#abortUnwind
 				) {
+					// The predecessor reset only the shared preflight generation. Keep the
+					// submission's own cancellation signal, not the retired generation's.
+					admissionSignal = options.preflightSignal
+						? AbortSignal.any([this.#promptPreflightAbortController.signal, options.preflightSignal])
+						: this.#promptPreflightAbortController.signal;
 					admission.release();
+					const reservationSignal = pending ? admissionSignal : options.preflightSignal;
 					const queued =
 						options.streamingBehavior === "followUp"
 							? await this.#queueFollowUpTextAfterReservation(expandedText, options?.images, {
 									forceOneAtATime: options.followUpQueuePolicy === "sequential",
 									claimsGenuineUserIntent,
+									reservationSignal,
+									onQueuedAfterAdmission,
 								})
 							: await this.#queueSteer(expandedText, options?.images, {
 									claimsGenuineUserIntent,
 									forceOneAtATime: options.steerQueuePolicy === "sequential",
+									reservationSignal,
+									onQueuedAfterAdmission,
 								});
 					await this.#finishQueuedPromptAcceptance(queued, workflowIntentDiff, options);
 					return;
@@ -19476,6 +19736,8 @@ export class AgentSession {
 		> & {
 			/** While streaming, observes the queued follow-up; see `sendCustomMessage`. */
 			onQueuedPromoted?: (promotion: { startsOwnRun?: boolean; removed?: boolean }) => void;
+			expectedPromptHandle?: string;
+			skillWait?: SkillSelectionWait;
 			promptPreflightGuard?: () => void;
 			promptPrelude?: SkillPromptPrelude;
 		},
@@ -19489,6 +19751,15 @@ export class AgentSession {
 		this.#assertExternalSessionIngress();
 		options?.promptPreflightGuard?.();
 		if (options?.preflightSignal?.aborted) throw promptPreflightCancelledError();
+		if (
+			options?.expectedPromptHandle !== undefined &&
+			(options.streamingBehavior !== "steer" ||
+				!this.isStreaming ||
+				this.activePromptHandle !== options.expectedPromptHandle)
+		) {
+			this.#discardUnboundCustomDisplay(message.details);
+			throw new AgentBusyError();
+		}
 		const textContent =
 			typeof message.content === "string"
 				? message.content
@@ -19514,6 +19785,8 @@ export class AgentSession {
 			let queuedOwner: QueuedFollowUpOwner | undefined;
 			try {
 				await this.sendCustomMessage(message, {
+					skillWait: options.skillWait,
+					expectedPromptHandle: options.expectedPromptHandle,
 					deliverAs: options.streamingBehavior,
 					followUpQueuePolicy: options.followUpQueuePolicy,
 					steerQueuePolicy: options.steerQueuePolicy,
@@ -20154,17 +20427,6 @@ export class AgentSession {
 			if (!skipPostPromptRecoveryWait) {
 				await this.#waitForPostPromptRecovery();
 			}
-		} catch (error) {
-			// Session identity changes historically cancel local setup silently. Only SDK
-			// submissions provide an acceptance callback and require an explicit terminal
-			// preflight failure for their remote request authority.
-			if (
-				isPromptPreflightCancelledError(error) &&
-				!options?.onPreflightAccepted &&
-				!options?.onPreflightAcceptCommit
-			)
-				return;
-			throw error;
 		} finally {
 			if (rosterClaim) {
 				this.agent.replaceMessages(
@@ -20497,6 +20759,7 @@ export class AgentSession {
 			onPromoted?: (promotion: { startsOwnRun?: boolean; removed?: boolean }) => void;
 			onQueuedRunStartFailed?: (failure: QueuedRunStartFailure) => void;
 			onQueued?: (message: AgentMessage) => void;
+			reservationSignal?: AbortSignal;
 			onQueuedAfterAdmission?: (message: AgentMessage, cancelQueued: () => boolean) => void;
 			external?: boolean;
 			sdkRunToken?: string;
@@ -20553,6 +20816,7 @@ export class AgentSession {
 					options?.onQueued?.(message);
 				},
 				onQueuedAfterAdmission: options?.onQueuedAfterAdmission,
+				reservationSignal: options?.reservationSignal,
 				allowDuringSessionTransition: options?.allowDuringSessionTransition,
 				allowCancelAndSubmit: options?.allowCancelAndSubmit,
 			});
@@ -20761,7 +21025,6 @@ export class AgentSession {
 				return removed;
 			},
 		};
-		options?.onQueuedAfterAdmission?.(message, owner.cancel);
 		// Existing deferred work is part of the same FIFO even when the Agent
 		// queue is currently empty. Enqueuing a newer successor directly into the
 		// Agent in that state would let it run before the older deferred request.
@@ -20782,6 +21045,7 @@ export class AgentSession {
 		} else {
 			this.agent.followUp(message, options?.forceOneAtATime ? { forceOneAtATime: true } : undefined);
 		}
+		options?.onQueuedAfterAdmission?.(message, owner.cancel);
 		if (queueWasEmpty) {
 			this.#scheduleQueuedFollowUpContinuation(() =>
 				this.agent.snapshotFollowUp().some(candidate => candidate === message),
@@ -20804,8 +21068,10 @@ export class AgentSession {
 		message: AgentMessage,
 		displayText: string,
 		options?: QueueFollowUpOptions,
-		reservationSignal?: AbortSignal,
 	): Promise<QueuedFollowUpOwner> {
+		// A Preparing row can be withdrawn while an older SDK reservation owns the head.
+		// Cancel before publishing any display entry or installing queue metadata.
+		const reservationSignal = options?.reservationSignal;
 		if (reservationSignal?.aborted) throw promptPreflightCancelledError();
 		const transitionGeneration = this.#coordinatorPersistGeneration;
 		const reservationEpoch = ++this.#followUpReservationEpoch;
@@ -21294,7 +21560,21 @@ export class AgentSession {
 			// (cron, monitor, skill) must not steer against the outgoing turn.
 			this.#assertNoHandoffTransition();
 			const sequential = options.steerQueuePolicy === "sequential" ? { forceOneAtATime: true } : undefined;
+			const target = options.expectedPromptHandle;
+			if (target !== undefined && this.activePromptHandle !== target) throw new AgentBusyError();
+			const pending = options.skillWait && this.#skillWaitOwners.get(options.skillWait);
+			if (
+				options.skillWait &&
+				(!pending || target === undefined || pending.forcedRun !== target || options.skillWait.signal.aborted)
+			) {
+				throw new AgentBusyError();
+			}
 			if (this.agent.steer(appMessage, sequential).admitted) {
+				if (target !== undefined) this.#runBoundSteerTargets.set(appMessage, target);
+				if (pending && options.skillWait) {
+					this.#skillWaitOwners.delete(options.skillWait);
+					this.#forcedSelectionSteers.set(appMessage, { ...pending, controller: new AbortController() });
+				}
 				if (sequential) this.#sequentialSteerMessages.add(appMessage);
 				this.#bindCustomDisplayEntry(appMessage, "steer");
 				// Create cancellation owner for admitted steer (review P2 issue #7321)
@@ -21312,6 +21592,7 @@ export class AgentSession {
 				this.#bindPreflightAbortCancellation(options?.preflightSignal, { cancel: cancelAdmittedSteer });
 				options.onQueuedOwner?.({ cancel: cancelAdmittedSteer });
 			} else {
+				if (target !== undefined) throw new AgentBusyError();
 				// No live run to steer, so this becomes next-turn work. Provenance —
 				// never the caller's `triggerTurn` delivery preference — decides what a
 				// terminal abort's retained fence does with it: genuine user input and
@@ -21339,8 +21620,8 @@ export class AgentSession {
 						sdkRunToken: this.#activeSdkRunToken,
 						sdkRunTokenInherited: true,
 						onPromoted: options.onQueuedPromoted,
+						reservationSignal: options.preflightSignal,
 					},
-					options.preflightSignal,
 				);
 				// Bind cancellation signal to queued follow-up so an aborted preflight prevents execution
 				// (review P2 issue #7321)
@@ -21387,8 +21668,8 @@ export class AgentSession {
 					sdkRunToken: this.#activeSdkRunToken,
 					sdkRunTokenInherited: true,
 					onPromoted: options?.onQueuedPromoted,
+					reservationSignal: options?.preflightSignal,
 				},
-				options?.preflightSignal,
 			);
 			// Bind abort signal to the queued custom-message follow-up (review P2 #7321).
 			this.#bindPreflightAbortCancellation(options?.preflightSignal, queuedFollowUp);
@@ -21908,9 +22189,16 @@ export class AgentSession {
 	 * Clear queued messages and return them.
 	 * Useful for restoring to editor when user aborts.
 	 */
-	clearQueue(): { steering: string[]; followUp: string[] } {
+	clearQueue(
+		onPendingRemoved?: (mode: "steer" | "followUp", index: number, images: readonly ImageContent[]) => void,
+	): { steering: string[]; followUp: string[] } {
 		const steering = this.#steeringMessages.map(e => e.text);
 		const followUp = this.#followUpMessages.map(e => e.text);
+		for (const [id, pending] of this.#pendingSelectionSubmissions) {
+			const queue = pending.mode === "steer" ? steering : followUp;
+			const index = queue.push(pending.entry.text) - 1;
+			this.removeQueuedMessageForEditing(id, images => onPendingRemoved?.(pending.mode, index, images));
+		}
 		const steeringQueued = this.agent.snapshotSteering();
 		const followUpQueued = this.agent.snapshotFollowUp();
 		// Deferred SDK follow-ups are held OUTSIDE the Agent live queue: snapshot
@@ -21978,7 +22266,7 @@ export class AgentSession {
 
 	/** Number of pending messages (includes steering, follow-up, and next-turn messages) */
 	get queuedMessageCount(): number {
-		return this.#steeringMessages.length + this.#followUpMessages.length + this.#pendingNextTurnMessages.length;
+		return this.drainableQueuedMessageCount + this.#pendingNextTurnMessages.length;
 	}
 	/**
 	 * Number of pending messages a user-facing drain can actually deliver back:
@@ -21993,13 +22281,14 @@ export class AgentSession {
 	 * can clear, locking the user out of their own input (#4741).
 	 */
 	get drainableQueuedMessageCount(): number {
-		return this.#steeringMessages.length + this.#followUpMessages.length;
+		return this.#steeringMessages.length + this.#followUpMessages.length + this.#pendingSelectionSubmissions.size;
 	}
 	/** Typed pending-message counts per queue (steering, follow-up, next-turn). */
 	get pendingMessageCounts(): { steering: number; followUp: number; nextTurn: number } {
+		const queued = this.getQueuedMessages();
 		return {
-			steering: this.#steeringMessages.length,
-			followUp: this.#followUpMessages.length,
+			steering: queued.steering.length,
+			followUp: queued.followUp.length,
 			nextTurn: this.#pendingNextTurnMessages.length,
 		};
 	}
@@ -22021,9 +22310,16 @@ export class AgentSession {
 	 *  (`updatePendingMessagesDisplay`, `restoreQueuedMessagesToEditor`) see
 	 *  the unchanged historical shape. */
 	getQueuedMessages(): { steering: readonly string[]; followUp: readonly string[] } {
+		const pending = [...this.#pendingSelectionSubmissions.values()];
 		return {
-			steering: this.#steeringMessages.map(e => e.text),
-			followUp: this.#followUpMessages.map(e => e.text),
+			steering: [
+				...this.#steeringMessages.map(e => e.text),
+				...pending.filter(e => e.mode === "steer").map(e => e.entry.text),
+			],
+			followUp: [
+				...this.#followUpMessages.map(e => e.text),
+				...pending.filter(e => e.mode === "followUp").map(e => e.entry.text),
+			],
 		};
 	}
 
@@ -22045,10 +22341,34 @@ export class AgentSession {
 				label: "Queued",
 			});
 		}
+		for (const [id, pending] of this.#pendingSelectionSubmissions) {
+			entries.push({
+				id,
+				text: pending.entry.text,
+				mode: pending.mode,
+				label: pending.waiting
+					? "Waiting for model switch"
+					: pending.forcedRun
+						? "Not sent — edit to retry"
+						: "Preparing",
+				moveDisabledReason: "Cannot move a submission before queue admission",
+			});
+		}
 		return entries;
 	}
 
-	removeQueuedMessageForEditing(id: string): string | undefined {
+	removeQueuedMessageForEditing(
+		id: string,
+		onPendingRemoved?: (images: readonly ImageContent[]) => void,
+	): string | undefined {
+		const pending = this.#pendingSelectionSubmissions.get(id);
+		if (pending) {
+			pending.withdrawn = true;
+			pending.controller.abort();
+			this.#retirePendingSelectionSubmission(pending);
+			onPendingRemoved?.(pending.images);
+			return pending.entry.text;
+		}
 		const [mode, sequenceText] = id.split(":");
 		if ((mode !== "steer" && mode !== "followUp") || sequenceText === undefined) return undefined;
 		const sequence = Number(sequenceText);
@@ -22113,6 +22433,11 @@ export class AgentSession {
 	}
 
 	moveQueuedMessageForEditing(id: string, direction: "up" | "down"): boolean {
+		if (this.#pendingSelectionSubmissions.has(id)) {
+			throw Object.assign(new Error("Cannot move a submission before queue admission"), {
+				code: "queue_not_movable",
+			});
+		}
 		const [mode, sequenceText] = id.split(":");
 		if ((mode !== "steer" && mode !== "followUp") || sequenceText === undefined) return false;
 		const sequence = Number(sequenceText);
@@ -22173,9 +22498,20 @@ export class AgentSession {
 	 * Returns the popped entry's `.text`; the tag (if any) dies with the
 	 * record — no orphan state can outlive the queue entry.
 	 */
-	popLastQueuedMessage(): string | undefined {
+	popLastQueuedMessage(onPendingRemoved?: (images: readonly ImageContent[]) => void): string | undefined {
 		const steeringEntry = this.#steeringMessages.at(-1);
 		const followUpEntry = this.#followUpMessages.at(-1);
+		const pending = [...this.#pendingSelectionSubmissions.values()].at(-1);
+		if (
+			pending &&
+			pending.entry.sequence > (steeringEntry?.sequence ?? -1) &&
+			pending.entry.sequence > (followUpEntry?.sequence ?? -1)
+		) {
+			return this.removeQueuedMessageForEditing(
+				this.#queuedMessageEditId(pending.mode, pending.entry.sequence),
+				onPendingRemoved,
+			);
+		}
 
 		if (steeringEntry && (!followUpEntry || steeringEntry.sequence > followUpEntry.sequence)) {
 			return this.removeQueuedMessageForEditing(this.#queuedMessageEditId("steer", steeringEntry.sequence));
@@ -22615,6 +22951,7 @@ export class AgentSession {
 		this.abortRetry();
 		this.#promptGeneration++;
 		this.#abortEpoch++;
+		this.#cancelSkillWaits();
 		this.#promptPreflightCancellationGeneration++;
 		this.#promptPreflightAbortController.abort();
 		this.#promptPreflightAbortController = new AbortController();
@@ -22691,6 +23028,7 @@ export class AgentSession {
 			// Cancellation fence: a prompt admitted before this abort keeps a live
 			// generation and preflight signal otherwise, and would start after the
 			// shared unwind resolves — work the user has already aborted twice.
+			this.#cancelSkillWaits();
 			this.#promptPreflightCancellationGeneration++;
 			this.#promptPreflightAbortController.abort();
 			this.#promptPreflightAbortController = new AbortController();
@@ -22840,6 +23178,7 @@ export class AgentSession {
 	 * reset for the next admission. No run handle exists for a preflight prompt.
 	 */
 	cancelPendingPreflightForTerminalAbort(): void {
+		this.#cancelSkillWaits();
 		this.#promptPreflightCancellationGeneration++;
 		this.#promptPreflightAbortController.abort();
 		this.#promptPreflightAbortController = new AbortController();
@@ -23118,6 +23457,7 @@ export class AgentSession {
 			// resetRetryReplaySafety) advances the epoch before minting, so the
 			// next turn after the abort gets a distinct (lineage, epoch) and is
 			// never captured by this scope (review thread P2).
+			this.#cancelSkillWaits();
 			this.#promptPreflightCancellationGeneration++;
 			this.#promptPreflightAbortController.abort();
 			this.#promptPreflightAbortController = new AbortController();
@@ -23249,6 +23589,32 @@ export class AgentSession {
 	async cancelAndSubmit(text: string, options?: { queuedEntryId?: string }): Promise<CancelAndSubmitOutcome> {
 		if (this.#cancelAndSubmitInProgress) return { kind: "refused", reason: "duplicate" };
 		if (this.isCompacting) return { kind: "refused", reason: "compaction" };
+		const pending = options?.queuedEntryId ? this.#pendingSelectionSubmissions.get(options.queuedEntryId) : undefined;
+		if (pending) {
+			if (pending.controller.signal.aborted) return { kind: "refused", reason: "stale" };
+			// Explicit send-now transfers only this waiter into the current run. Other
+			// submissions retain their selection fence; never abort the predecessor here.
+			if (!pending.waiting && pending.forcedRun !== undefined) return { kind: "refused", reason: "run_bound" };
+			if (!pending.waiting || pending.forcedRun !== undefined) return { kind: "refused", reason: "duplicate" };
+			const run = this.activePromptHandle;
+			if (!this.agent.state.isStreaming || run === undefined) return { kind: "refused", reason: "no_active_run" };
+			pending.forcedRun = run;
+			pending.force.resolve();
+			return pending.settled.promise;
+		}
+
+		// Reject a repeat press before admission can wait behind selection and lose
+		// the binding when the outgoing run polls or recovers this steer.
+		const id = options?.queuedEntryId;
+		const requested =
+			id === undefined
+				? undefined
+				: (this.#steeringMessages.find(entry => this.#queuedMessageEditId("steer", entry.sequence) === id) ??
+					this.#followUpMessages.find(entry => this.#queuedMessageEditId("followUp", entry.sequence) === id));
+		if (id !== undefined && !requested) return { kind: "refused", reason: "stale" };
+		const isBound = (message: AgentMessage) =>
+			this.#runBoundSteerTargets.has(message) || this.#runBoundFollowUpTargets.has(message);
+		if (requested?.message && isBound(requested.message)) return { kind: "refused", reason: "run_bound" };
 
 		this.#cancelAndSubmitInProgress = true;
 		try {
@@ -23269,14 +23635,11 @@ export class AgentSession {
 					});
 				};
 				let selected = (() => {
-					if (options?.queuedEntryId === undefined) return undefined;
-					const [mode, sequenceText] = options.queuedEntryId.split(":");
-					const sequence = Number(sequenceText);
-					if ((mode !== "steer" && mode !== "followUp") || !Number.isInteger(sequence)) return undefined;
+					if (!requested) return undefined;
+					const mode = id === this.#queuedMessageEditId("steer", requested.sequence) ? "steer" : "followUp";
 					const displays = mode === "steer" ? steeringDisplaySnapshot : followUpDisplaySnapshot;
-					const index = displays.findIndex(entry => entry.sequence === sequence);
-					if (index === -1) return undefined;
-					const display = displays[index]!;
+					if (!displays.includes(requested)) return undefined;
+					const display = requested;
 					const queue = mode === "steer" ? queueSnapshot.steering : queueSnapshot.followUp;
 					const message =
 						display.message ??
@@ -23286,6 +23649,7 @@ export class AgentSession {
 						});
 					const deferred =
 						mode === "followUp" && message !== undefined && deferredFollowUpSnapshot.includes(message);
+					if (!message || (!deferred && !queue.includes(message))) return undefined;
 					return {
 						display,
 						message,
@@ -23293,11 +23657,8 @@ export class AgentSession {
 						deferred,
 					};
 				})();
-				// A run-bound follow-up belongs to the run this call would abort; it can never
-				// become the replacement prompt (nor its text). Refuse before anything changes:
-				// it stays queued for its own run and is removed when that run ends.
-				if (selected?.message !== undefined && this.#runBoundFollowUpTargets.has(selected.message))
-					return { kind: "refused", reason: "run_bound" } as const;
+				if (requested && !selected) return { kind: "refused", reason: "stale" } as const;
+				if (selected && isBound(selected.message)) return { kind: "refused", reason: "run_bound" } as const;
 				let cancelledSelection: typeof selected;
 				const selectedPromotionHook = selected?.message
 					? (this.#followUpPromotionHooks.get(selected.message) ?? this.#steerPromotionHooks.get(selected.message))
@@ -23444,6 +23805,13 @@ export class AgentSession {
 							);
 						}
 						return { kind: "rolled_back", outcome };
+					}
+
+					// A caller can supply independent replacement text for cancellation during
+					// abort. The UI passes the row's own text, never replay that stale copy.
+					if (cancelledSelection && text === cancelledSelection.display.text) {
+						restore();
+						return { kind: "refused", reason: "stale" } as const;
 					}
 
 					const currentQueues = this.agent.snapshotQueues();
@@ -26790,19 +27158,10 @@ export class AgentSession {
 	}
 
 	async #getScopedModelsWithApiKey(): Promise<Array<{ model: Model; thinkingLevel?: ThinkingLevel }>> {
-		const apiKeysByProvider = new Map<string, string | undefined>();
 		const result: Array<{ model: Model; thinkingLevel?: ThinkingLevel }> = [];
 
 		for (const scoped of this.#scopedModels) {
-			const provider = scoped.model.provider;
-			let apiKey: string | undefined;
-			if (apiKeysByProvider.has(provider)) {
-				apiKey = apiKeysByProvider.get(provider);
-			} else {
-				apiKey = await this.#modelRegistry.getApiKeyForProvider(provider, this.credentialSessionId);
-				apiKeysByProvider.set(provider, apiKey);
-			}
-
+			const apiKey = await this.#modelRegistry.getApiKey(scoped.model, this.credentialSessionId);
 			if (apiKey) {
 				result.push(scoped);
 			}
