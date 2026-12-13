@@ -334,6 +334,11 @@ describe("InputController /btw multi-turn routing", () => {
 		harness.editor.setText(text);
 		await new InputController(harness.ctx).handleFollowUp();
 
-		expect(harness.prompt).toHaveBeenCalledWith(text, expect.objectContaining({ streamingBehavior: "followUp" }));
+		// An idle follow-up is a fresh prompt like Enter: the literal text, no queue
+		// options, no rewrite mark, and opted into rejection if its preflight is cancelled.
+		expect(harness.prompt).toHaveBeenCalledWith(text, {
+			images: undefined,
+			onPreflightAccepted: expect.any(Function),
+		});
 	});
 });
