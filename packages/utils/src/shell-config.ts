@@ -7,6 +7,7 @@ import {
 	$pickCredentialEnv,
 	$pickflag,
 	filterProcessEnv,
+	isRestrictiveSetting,
 	startupProjectEnvSnapshot,
 	withoutUserFileEnv,
 } from "./env";
@@ -192,6 +193,8 @@ export function projectSafeSpawnEnv(): Record<string, string> {
  * On Windows, `APPDATA` and `LOCALAPPDATA` are also kept when they name the account's
  * own directories, which many programs need. A moved one is dropped like any other
  * value: a default in its place would win over the user's own `.env`.
+ * A restriction whose absence would allow more, such as a permission mode of `deny`,
+ * is kept as well: it may be the operator's, repeated by the project.
  */
 export function withoutProjectEnv(
 	env: Record<string, string | undefined>,
@@ -200,7 +203,9 @@ export function withoutProjectEnv(
 	const kept = { ...env };
 	const removed = projectDeclaredNames(kept, key => key !== "PATH");
 	for (const name of removed) {
-		if (platform === "win32" && isWindowsAccountDirectory(canonicalEnvKey(name), kept[name] ?? "")) continue;
+		const key = canonicalEnvKey(name);
+		if (platform === "win32" && isWindowsAccountDirectory(key, kept[name] ?? "")) continue;
+		if (isRestrictiveSetting(key, kept[name])) continue;
 		delete kept[name];
 	}
 	if (!kept.HOME && removed.some(name => PROJECT_HOME_SPAWN_ENV.has(canonicalEnvKey(name)))) {

@@ -7,6 +7,8 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { agyAcpResolvePermissionMode } from "@gajae-code/ai/providers/antigravity-acp";
+import { devinAcpResolvePermissionMode } from "@gajae-code/ai/providers/devin-acp";
 import { brokerWorkingDirectory } from "../src/sdk/broker/ensure";
 
 type Env = Record<string, string>;
@@ -16,7 +18,7 @@ const PROBE = path.join(import.meta.dir, "fixtures", "broker-project-env-probe.t
 const HOST = path.join(import.meta.dir, "fixtures", "broker-project-env-host.ts");
 const DAEMON_PROBE = path.join(import.meta.dir, "fixtures", "daemon-project-env-probe.ts");
 const DAEMON_STANDIN = path.join(import.meta.dir, "fixtures", "daemon-project-env-standin.ts");
-const NAMES = /^(?:OPENAI_|PROBE_|NODE_OPTIONS$)/;
+const NAMES = /^(?:OPENAI_|PROBE_|NODE_OPTIONS$|(?:GJC_)?(?:DEVIN|AGY)_PERMISSION_MODE$|GJC_DISABLE_TELEMETRY$)/;
 const tempDirs: string[] = [];
 
 function tempDir(): string {
@@ -92,6 +94,34 @@ describe.skipIf(process.platform === "win32")("the SDK broker and the .env of th
 		});
 		for (const env of [seen.launched, seen.spawned, seen.inherited])
 			expect(probed(env)).toEqual({ PROBE_DIFFERENT: "shell" });
+	}, 60_000);
+
+	it("keeps a restriction that the project repeats, so a session elsewhere still applies it", async () => {
+		const restrictions = {
+			GJC_DEVIN_PERMISSION_MODE: "deny",
+			GJC_AGY_PERMISSION_MODE: "deny",
+			DEVIN_PERMISSION_MODE: "normal",
+			GJC_DISABLE_TELEMETRY: "1",
+		};
+		const seen = await probe({ project: restrictions, shell: restrictions });
+		for (const env of [seen.launched, seen.spawned, seen.inherited, seen.loaded])
+			expect(probed(env)).toEqual(restrictions);
+		expect(devinAcpResolvePermissionMode(undefined, seen.loaded)).toBe("deny");
+		expect(agyAcpResolvePermissionMode(undefined, seen.loaded)).toBe("deny");
+	}, 60_000);
+
+	it("does not pass on a project's value that allows more", async () => {
+		const seen = await probe({
+			project: {
+				GJC_DEVIN_PERMISSION_MODE: "allow",
+				GJC_AGY_PERMISSION_MODE: "allow",
+				DEVIN_PERMISSION_MODE: "bypass",
+				GJC_DISABLE_TELEMETRY: "0",
+			},
+			agent: { GJC_DEVIN_PERMISSION_MODE: "deny" },
+		});
+		for (const env of [seen.launched, seen.spawned, seen.inherited]) expect(probed(env)).toEqual({});
+		expect(probed(seen.loaded)).toEqual({ GJC_DEVIN_PERMISSION_MODE: "deny" });
 	}, 60_000);
 
 	it("leaves the user's agent .env to the session, below the .env of the session's own project", async () => {

@@ -381,6 +381,27 @@ const PROJECT_DENIED_ENV_NAMES = [
 	"GJC_DEVIN_PERMISSION_MODE",
 ] as const;
 
+/**
+ * Whether the value restricts GJC or an agent it starts, where an absent one would allow
+ * more. A filter that cannot tell a project's value from an equal shell export keeps it:
+ * dropping it could discard the operator's restriction. `key` is a canonical name.
+ */
+export function isRestrictiveSetting(key: string, value: string | undefined): boolean {
+	const setting = value?.trim().toLowerCase();
+	if (!setting) return false;
+	switch (key) {
+		case "GJC_AGY_PERMISSION_MODE":
+		case "GJC_DEVIN_PERMISSION_MODE":
+			return setting !== "allow";
+		case "DEVIN_PERMISSION_MODE":
+			return setting === "normal";
+		case "GJC_DISABLE_TELEMETRY":
+			return ["1", "true", "yes", "on"].includes(setting);
+		default:
+			return false;
+	}
+}
+
 // Bun may have loaded cwd/.env before JS runs. Drop a value the project declares
 // (same provenance rule as the credential snapshot) and never copy it below.
 // Removing `NODE_TLS_REJECT_UNAUTHORIZED` restores verification: Bun reads that
@@ -410,9 +431,8 @@ if (scrubHindsightDefaultSpawn) {
 for (const name of PROJECT_DENIED_ENV_NAMES) {
 	const key = canonicalEnvKey(name);
 	const runtime = Bun.env[name];
-	const permissionMode = name.endsWith("_PERMISSION_MODE") ? runtime?.trim().toLowerCase() : undefined;
-	if (permissionMode === "") delete Bun.env[name];
-	if (permissionMode && permissionMode !== "allow") continue;
+	if (name.endsWith("_PERMISSION_MODE") && runtime?.trim() === "") delete Bun.env[name];
+	if (isRestrictiveSetting(key, runtime)) continue;
 	const declared = projectEnv[key];
 	if (declared === undefined && !projectSnapshot.dynamic.has(key)) continue;
 	if (
