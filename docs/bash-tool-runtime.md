@@ -100,6 +100,8 @@ Tool-call executions pass `sessionKey: this.session.getSessionId?.()`, when avai
 
 Ordinary foreground Bash tool calls remain eligible for reuse. Commands involving `rm`, `find`, `xargs`, nested shells, `eval`, `trap`, or dynamically expanded program names run one-shot so deletion preflight does not depend on state left by earlier calls. Supply needed variables in the call environment or set them in the same script.
 
+Deletion preflight refuses recursive removal after `mv`, `ln`, or shell function definitions, and when the configured shell uses an unsupported dialect such as Fish. It also refuses shell actions under `find` and `xargs`, even for non-deleting scripts, because their arguments can change at execution time. Use a separate call with explicit paths for cleanup.
+
 ## Shell config and snapshot behavior
 
 At each call, executor loads settings shell config (`shell`, `env`, optional `prefix`).

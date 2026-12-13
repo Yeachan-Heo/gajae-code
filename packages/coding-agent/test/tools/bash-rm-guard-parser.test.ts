@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { checkRecursiveDeletion } from "@gajae-code/coding-agent/tools/bash-rm-guard";
 
@@ -8,6 +9,43 @@ const sessionRoot = `${home}/work/repo`;
 const options = { home, sessionRoot, cwd: "/tmp", env: { HOME: home }, platform: "linux" as const };
 
 describe("recursive deletion preflight (parser only)", () => {
+	it.each([
+		"mv -Tf /tmp/home-link /tmp/alias && rm -rf /tmp/alias/agent",
+		"find /tmp -maxdepth 0 -exec sh -c 'rm -rf /home/agent' \\;",
+		"printf x | xargs sh -c 'rm -rf /home/agent' _",
+		'f() { local HOME=/tmp; }; f; rm -rf "$HOME"',
+		'function f { local HOME=/tmp; }; f; rm -rf "$HOME"',
+		`unset HOME; cd /tmp && rm -rf "\${HOME-/home/agent}"`,
+		`HOME=; cd /tmp && rm -rf "\${HOME:-/home/agent}"`,
+	])("refuses unsafe replay: %s", command => {
+		expect(checkRecursiveDeletion(command, options).block).toBe(true);
+	});
+
+	it("distinguishes set-empty from unset for a non-colon fallback", () => {
+		expect(checkRecursiveDeletion(`HOME=; rm -rf "\${HOME-/home/agent}"`, options).block).toBe(false);
+	});
+
+	it("refuses recursive deletion under an unsupported dialect, not ordinary commands", () => {
+		const fish = { ...options, shell: "/usr/bin/fish" };
+		expect(checkRecursiveDeletion('rm -rf (echo "$HOME")', fish).block).toBe(true);
+		expect(checkRecursiveDeletion('echo (echo "$HOME")', fish).block).toBe(false);
+	});
+
+	it.skipIf(process.platform === "win32")("matches partial globs through a linked parent", async () => {
+		const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "guard-glob-"));
+		try {
+			const home = path.join(root, "homes", "agent");
+			await fs.promises.mkdir(home, { recursive: true });
+			await fs.promises.symlink(path.dirname(home), path.join(root, "alias"));
+			const local = { home, cwd: root, env: { HOME: home } };
+			expect(checkRecursiveDeletion("rm -rf alias/agent*", local).block).toBe(true);
+			expect(checkRecursiveDeletion("find alias/agen? -delete", local).block).toBe(true);
+			expect(checkRecursiveDeletion("rm -rf alias/build*", local).block).toBe(false);
+		} finally {
+			await fs.promises.rm(root, { recursive: true, force: true });
+		}
+	});
+
 	it.each([
 		`TMPDIR=/ bash -c 'rm -rf --no-preserve-root "$TMPDIR"'`,
 		`env X=1 'TMPDIR=/' sh -c 'rm -rf "$TMPDIR"'`,

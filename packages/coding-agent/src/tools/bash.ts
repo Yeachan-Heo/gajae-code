@@ -1593,6 +1593,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		for (const name of unsetEnv) delete guardEnv[name];
 		Object.assign(guardEnv, NON_INTERACTIVE_ENV, resolvedEnv);
 		const recursiveDeletion = checkRecursiveDeletion(command, {
+			shell: shellConfig.shell,
 			prefix: interactive || this.#isolateRestrictedShell() || directMasterSpawn ? undefined : shellConfig.prefix,
 			cwd: commandCwd,
 			sessionRoot: this.session.cwd,
