@@ -18,6 +18,9 @@ import { Settings } from "@gajae-code/coding-agent/config/settings";
 import * as pythonExecutor from "@gajae-code/coding-agent/eval/py/executor";
 import { loadExtensions } from "@gajae-code/coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@gajae-code/coding-agent/extensibility/extensions/runner";
+import type { ExtensionUIContext } from "@gajae-code/coding-agent/extensibility/extensions/types";
+import { ExtensionUiController } from "@gajae-code/coding-agent/modes/controllers/extension-ui-controller";
+import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/types";
 import { createSdkOperatorControls } from "@gajae-code/coding-agent/sdk/operator-controls";
 import type { AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-session";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
@@ -26,6 +29,7 @@ import { convertToLlm } from "@gajae-code/coding-agent/session/messages";
 import { getLatestCompactionEntry, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { getProjectAgentDir, hookFetch, TempDir } from "@gajae-code/utils";
 import * as z from "zod/v4";
+import { createSdkRunCapability } from "../src/sdk/host/sdk-run-capability";
 
 /**
  * Reproduction for issue #2035: threshold auto-compaction used to run only at
@@ -515,6 +519,48 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 			backend.mockRestore();
 			compaction.mockRestore();
 		}
+	});
+
+	it("returns auto-compaction refusals to SDK senders without echoing them into the receiving terminal", async () => {
+		await preseed();
+		const showError = vi.fn();
+		const addToHistory = vi.fn();
+		const controller = new ExtensionUiController({
+			session,
+			showError,
+			editor: { addToHistory },
+			updatePendingMessagesDisplay: () => {},
+			ui: { requestRender: () => {} },
+		} as unknown as InteractiveModeContext);
+		const initialize = vi.spyOn(session.extensionRunner!, "initialize");
+		controller.initializeHookRunner({} as ExtensionUIContext, false);
+		const [actions] = initialize.mock.calls[0];
+		initialize.mockRestore();
+		const results: Promise<unknown>[] = [];
+		session.subscribe(event => {
+			if (event.type !== "auto_compaction_start") return;
+			for (const deliverAs of ["steer", "followUp", undefined] as const) {
+				const options = { deliverAs, sdkRunCapability: createSdkRunCapability(`remote:${deliverAs}`) };
+				results.push(Promise.resolve(actions.sendUserMessage("remote", options)).catch(error => error));
+			}
+		});
+		responder = call =>
+			call === 1
+				? toolCallTurn(THRESHOLD + 80_000)
+				: assistant({ content: [{ type: "text", text: "done" }], totalTokens: 5_000, stopReason: "stop" });
+		await session.prompt("go");
+		await session.waitForIdle();
+		expect(results).toHaveLength(3);
+		for (const result of await Promise.all(results)) {
+			expect(result).toMatchObject({
+				code: "busy",
+				message: "Cannot submit work while auto-compaction is in progress.",
+			});
+		}
+		expect(showError).not.toHaveBeenCalled();
+		expect(addToHistory).not.toHaveBeenCalled();
+		expect(session.queuedMessageCount).toBe(0);
+		expect(streamCallCount).toBe(2);
 	});
 
 	it("runs threshold maintenance mid-loop and resumes without a provider overflow", async () => {

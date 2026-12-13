@@ -1,4 +1,4 @@
-import { ThinkingLevel } from "@gajae-code/agent-core";
+import { AgentBusyError, ThinkingLevel } from "@gajae-code/agent-core";
 import {
 	type Component,
 	Container,
@@ -59,6 +59,7 @@ import { isSideConversationOperation } from "../../sdk/side-conversation";
 
 import { bashBackgroundControlError } from "../../session/fold-coordinator";
 import { operatorErrorMessage } from "../../session/operator-error-message";
+import { readSdkRunCapability } from "../../session/sdk-run-capability";
 import { createReadonlySessionManager } from "../../session/session-manager";
 import { parseThinkingLevel } from "../../thinking";
 import type { TodoPhase } from "../../tools/todo-write";
@@ -1623,12 +1624,21 @@ export class ExtensionUiController {
 		if (invalidContentError) return Promise.reject(invalidContentError);
 		// Compute queued BEFORE send: prompt() may flip session.isStreaming synchronously.
 		const queued = Boolean(options?.deliverAs) || this.ctx.session.isStreaming;
+		// Ingress checks this fence synchronously. It may already be gone when catch runs.
+		const blocked = this.ctx.session.isAutoCompactionBlockingInput;
+		const remote =
+			blocked &&
+			options &&
+			"sdkRunCapability" in options &&
+			readSdkRunCapability(options.sdkRunCapability) !== undefined;
 		// Call send first so the busy/queued path finds the session queue populated
 		// (queueSteer/queueFollowUp push synchronously) before refreshing pending display.
 		const send = this.ctx.session.sendUserMessage(content, options);
-		applyInjectedUserSubmission(this.ctx, { content, queued });
+		if (!blocked) applyInjectedUserSubmission(this.ctx, { content, queued });
 		void send.catch((err: unknown) => {
 			if (this.#isStopped()) return;
+			// The SDK reports busy to the sender. Ordinary extensions may be fire-and-forget.
+			if (remote && err instanceof AgentBusyError) return;
 			this.ctx.showError(`Extension sendUserMessage failed: ${operatorErrorMessage(err, String(err))}`);
 		});
 		return send;

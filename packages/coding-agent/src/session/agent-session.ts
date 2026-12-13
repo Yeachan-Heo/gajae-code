@@ -17159,7 +17159,12 @@ export class AgentSession {
 		);
 	}
 
-	/** Whether auto-compaction is currently running */
+	/** The ingress fence, unlike isCompacting, excludes manual compaction and automatic handoff. */
+	get isAutoCompactionBlockingInput(): boolean {
+		return this.#sessionTransitionKind === "auto-compaction";
+	}
+
+	/** Whether manual or automatic compaction is currently running. */
 	get isCompacting(): boolean {
 		return this.#autoCompactionAbortController !== undefined || this.#compactionAbortController !== undefined;
 	}
