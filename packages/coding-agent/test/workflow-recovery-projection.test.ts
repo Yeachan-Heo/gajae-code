@@ -265,8 +265,17 @@ describe("workflow recovery projection (#4560)", () => {
 		expect(projection?.nextAction.detail).toContain(artifactPath);
 		expect(projection?.nextAction.detail).toContain(crypto.createHash("sha256").update(content).digest("hex"));
 		const quote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
-		expect(projection?.nextAction.detail).toBe(
-			`Recover the unindexed Critic receipt before any fresh lane spawn. Verify ${artifactPath} still has sha256:${crypto.createHash("sha256").update(content).digest("hex")}; replay unchanged bytes with gjc ralplan --write --run-id ${quote(runId)} --session-id ${quote(SESSION_ID)} --stage critic --stage_n 2 --artifact ${quote(artifactPath)} --lane-verdict OKAY --json. Require the returned lane_verdict and reload durable state before routing. If verification or replay fails, stop and report a recovery blocker; do not start a fresh review.`,
+		expect(projection?.nextAction.detail).toContain(
+			`Before replay, read the original Critic artifact and interrupted assignment and verify that both identify the same Planner receipt: path ${path.join(runDir, "stage-01-planner.md")}, sha256 sha256:${crypto.createHash("sha256").update(FINAL_PLAN).digest("hex")}, stage_n 1.`,
+		);
+		expect(projection?.nextAction.detail).toContain(
+			"The Planner stage_n is distinct from the Critic stage_n 2; verify that the interrupted Critic assignment uses that Critic stage_n too.",
+		);
+		expect(projection?.nextAction.detail).toContain(
+			"If the assignment or reviewed Planner receipt is missing, unverifiable, or mismatched in path, digest, or pass, stop and report a recovery blocker; do not replay or start a fresh review. Only after this provenance check, verify",
+		);
+		expect(projection?.nextAction.detail).toContain(
+			`replay unchanged bytes with gjc ralplan --write --run-id ${quote(runId)} --session-id ${quote(SESSION_ID)} --stage critic --stage_n 2 --artifact ${quote(artifactPath)} --lane-verdict OKAY --json. Require the returned lane_verdict and reload durable state before routing.`,
 		);
 		await Bun.write(artifactPath, "## Verdict\n**OKAY**\n## Verdict\n**REJECT**\n");
 		const blocked = await projectLatestRalplanRun({ cwd: tempDir.path(), sessionId: SESSION_ID });
@@ -274,6 +283,38 @@ describe("workflow recovery projection (#4560)", () => {
 		expect(blocked?.nextAction.detail).toBe(
 			"Critic artifact recovery blocker: interrupted artifacts are ambiguous or unverifiable. Stop and report; do not start a fresh review.",
 		);
+	});
+
+	it.each([
+		undefined,
+		0,
+		1.5,
+		1000,
+		"1",
+	])("blocks orphan replay when the Planner receipt stage_n is %s", async stageN => {
+		const runId = "orphan-invalid-planner-receipt";
+		const runDir = ralplanRunDir(tempDir.path(), runId);
+		await Bun.write(path.join(runDir, "stage-01-planner.md"), FINAL_PLAN);
+		await Bun.write(path.join(runDir, "stage-02-critic.md"), "## Verdict\n**OKAY**\n");
+		await Bun.write(
+			path.join(runDir, "index.jsonl"),
+			JSON.stringify({
+				stage: "planner",
+				stage_n: stageN,
+				path: "stage-01-planner.md",
+				sha256: crypto.createHash("sha256").update(FINAL_PLAN).digest("hex"),
+			}),
+		);
+		await Bun.write(
+			path.join(tempDir.path(), ".gjc", `_session-${SESSION_ID}`, "state", "ralplan-state.json"),
+			JSON.stringify({ run_id: runId }),
+		);
+		const projection = await projectLatestRalplanRun({ cwd: tempDir.path(), sessionId: SESSION_ID });
+		expect(projection?.nextAction).toEqual({
+			actionClass: "awaiting-approval",
+			detail:
+				"Critic artifact recovery blocker: interrupted artifacts are ambiguous or unverifiable. Stop and report; do not start a fresh review.",
+		});
 	});
 
 	it("rejects a ralplan run reached through a symlinked ancestor directory", async () => {

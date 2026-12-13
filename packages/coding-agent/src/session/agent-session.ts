@@ -788,11 +788,17 @@ function renderWorkflowRecoveryContext(recovery: WorkflowRecoveryProjection): st
 		: "";
 	lines.push(`Next action: ${recovery.nextAction.actionClass}${nextGoalId ? ` (${nextGoalId})` : ""}`);
 	if (recovery.nextAction.detail) {
-		// Never truncate a replay command into a different or incomplete action.
-		const detail =
-			recovery.nextAction.detail.length <= 2400
-				? sanitizeCompactionStateText(recovery.nextAction.detail, 2400)
-				: prompt.render(reviewRecoveryOverflowPrompt).trim();
+		const raw = recovery.nextAction.detail;
+		const limit = 2400;
+		// Reserve the full escaped size, but keep shell arguments literal in the prompt.
+		const escaped = sanitizeCompactionStateText(raw, limit + 1);
+		let detail = escaped;
+		if (recovery.skill === "ralplan" && raw !== escaped) {
+			detail = `<![CDATA[${raw}]]>`;
+		}
+		if (escaped.length > limit || detail.length > limit || (detail !== escaped && /]]>|\r|\n/.test(raw))) {
+			detail = prompt.render(reviewRecoveryOverflowPrompt).trim();
+		}
 		lines.push(`Recovery procedure: ${detail}`);
 	}
 	if (recovery.provenance.sha256) lines.push(`Contract digest: ${recovery.provenance.sha256}`);

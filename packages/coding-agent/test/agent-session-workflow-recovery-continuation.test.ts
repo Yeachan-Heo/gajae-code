@@ -153,8 +153,7 @@ describe("AgentSession workflow recovery continuation (#4560)", () => {
 		);
 	}
 
-	async function seedRalplanReview(): Promise<void> {
-		const runId = "review-run";
+	async function seedRalplanReview(runId = "review-run"): Promise<void> {
 		const runDir = path.join(tempDir.path(), ".gjc", `_session-${session.sessionId}`, "plans", "ralplan", runId);
 		const plan = `Plan the durable recovery contract.\n\n## Accepted Scope\n- recovery projection\n\n## Non-Goals\n- unrelated UI changes\n\n## Acceptance Criteria\n- forced compaction resumes plan review\n`;
 		const artifactPath = path.join(runDir, "stage-01-planner.md");
@@ -321,17 +320,10 @@ describe("AgentSession workflow recovery continuation (#4560)", () => {
 		expect(text).toContain("stop and report a recovery blocker");
 	});
 
-	it("preserves the complete orphan Critic replay procedure through compaction", async () => {
+	async function compactOrphan(runId: string): Promise<{ text: string; artifactPath: string; artifact: string }> {
 		await seedActiveSkillState("critic", "ralplan");
-		await seedRalplanReview();
-		const runDir = path.join(
-			tempDir.path(),
-			".gjc",
-			`_session-${session.sessionId}`,
-			"plans",
-			"ralplan",
-			"review-run",
-		);
+		await seedRalplanReview(runId);
+		const runDir = path.join(tempDir.path(), ".gjc", `_session-${session.sessionId}`, "plans", "ralplan", runId);
 		const artifactPath = path.join(runDir, "stage-02-critic.md");
 		const artifact = "## Verdict\n**OKAY**\n";
 		await Bun.write(artifactPath, artifact);
@@ -339,14 +331,29 @@ describe("AgentSession workflow recovery continuation (#4560)", () => {
 		expect(JSON.stringify(session.agent.state.messages)).not.toContain("SKILL.md");
 		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue();
 		await compact("length");
-		const text = JSON.stringify(promptSpy.mock.calls.at(-1));
+		return { text: JSON.stringify(promptSpy.mock.calls.at(-1)), artifactPath, artifact };
+	}
+
+	it.each([
+		"review-run",
+		"review&run",
+		"a".repeat(90),
+	])("preserves complete orphan Critic replay for %s", async runId => {
+		const { text, artifactPath, artifact } = await compactOrphan(runId);
 		expect(text).toContain("Recover the unindexed Critic receipt");
-		expect(text).toContain(artifactPath);
+		expect(text).toContain(`--artifact '${artifactPath}'`);
+		expect(text).toContain(`--run-id '${runId}'`);
 		expect(text).toContain(crypto.createHash("sha256").update(artifact).digest("hex"));
 		expect(text).toContain("--stage_n 2");
 		expect(text).toContain("--lane-verdict OKAY --json");
 		expect(text).toContain("Require the returned lane_verdict and reload durable state");
 		expect(text).toContain("stop and report a recovery blocker; do not start a fresh review.");
+	});
+
+	it("blocks rather than clipping replay when XML escaping exceeds the projection limit", async () => {
+		const { text } = await compactOrphan("&".repeat(90));
+		expect(text).toContain("procedure exceeds the safe projection limit");
+		expect(text).not.toContain("gjc ralplan --write");
 	});
 
 	it("preserves the joined cohort source identity across repeated compaction", async () => {

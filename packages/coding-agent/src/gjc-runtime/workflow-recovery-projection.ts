@@ -288,6 +288,7 @@ async function orphanCriticRecovery(
 	runDir: string,
 	plansRoot: string,
 	rows: RalplanProjectionRow[],
+	plannerReceipt: { path: string; sha256: string; stageN: unknown },
 ): Promise<WorkflowRecoveryProjection["nextAction"] | undefined> {
 	const blocker: WorkflowRecoveryProjection["nextAction"] = {
 		actionClass: "awaiting-approval",
@@ -299,7 +300,15 @@ async function orphanCriticRecovery(
 	} catch {
 		return blocker;
 	}
-	const latestStageN = Math.max(0, ...rows.map(row => (typeof row.stage_n === "number" ? row.stage_n : 0)));
+	// An invalid Planner pass must not hide the orphan from the blocker below.
+	const validPlannerPass =
+		typeof plannerReceipt.stageN === "number" &&
+		Number.isInteger(plannerReceipt.stageN) &&
+		plannerReceipt.stageN >= 1 &&
+		plannerReceipt.stageN <= 999;
+	const latestStageN = validPlannerPass
+		? Math.max(0, ...rows.map(row => (typeof row.stage_n === "number" ? row.stage_n : 0)))
+		: 0;
 	const candidates = names.filter(name => {
 		const match = /^stage-(\d{2,3})-critic\.md$/.exec(name);
 		if (!match) return false;
@@ -313,7 +322,7 @@ async function orphanCriticRecovery(
 		);
 	});
 	if (candidates.length === 0) return undefined;
-	if (candidates.length !== 1) return blocker;
+	if (candidates.length !== 1 || !validPlannerPass) return blocker;
 	const artifactPath = await resolveRalplanArtifactPath(runDir, candidates[0], plansRoot);
 	const artifact = artifactPath ? await readArtifactWithDigest(artifactPath) : undefined;
 	if (!artifact || !artifactPath) return blocker;
@@ -329,6 +338,9 @@ async function orphanCriticRecovery(
 		actionClass: "run-plan-review",
 		detail: prompt
 			.render(orphanReviewRecoveryPrompt, {
+				plannerPath: plannerReceipt.path,
+				plannerSha256: plannerReceipt.sha256,
+				plannerStageN: plannerReceipt.stageN,
 				artifactPath,
 				sha256: artifact.sha256,
 				runId: quote(input.runId),
@@ -409,7 +421,13 @@ async function projectRalplanRunInternal(
 	const latestStage = typeof rows.at(-1)?.stage === "string" ? rows.at(-1)?.stage : undefined;
 	const planningStuck = rows.some(row => row.event === "planning_stuck" && row.planning_stuck === true);
 	const orphanRecovery =
-		!planningStuck && stage !== "final" ? await orphanCriticRecovery(input, runDir, plansRoot, rows) : undefined;
+		!planningStuck && stage !== "final"
+			? await orphanCriticRecovery(input, runDir, plansRoot, rows, {
+					path: artifactPath,
+					sha256,
+					stageN: artifactRow.stage_n,
+				})
+			: undefined;
 	let nextAction: WorkflowRecoveryProjection["nextAction"];
 	if (planningStuck) {
 		nextAction = { actionClass: "awaiting-approval", detail: "planning-stuck" };
