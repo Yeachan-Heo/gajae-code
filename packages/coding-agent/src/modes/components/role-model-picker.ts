@@ -123,7 +123,12 @@ export class RoleModelPicker {
 		const groups = ["All", "Recent", ...this.#providers, "Back to Roles"];
 		const group = clean(groups[this.#group]);
 		const lines = [theme.bold(theme.fg("accent", "Choose role model"))];
-		lines.push(theme.fg("muted", `Provider: ${group} | ${this.#sidebar ? "providers focused" : "models focused"}`));
+		lines.push(
+			theme.fg(
+				this.#sidebar ? "accent" : "muted",
+				`${this.#sidebar ? "> " : ""}Provider: ${group} | ${this.#sidebar ? "providers focused" : "models focused"}`,
+			),
+		);
 		lines.push(`Search: ${clean(this.#search.getValue()) || "(type to search)"}`);
 		lines.push(
 			theme.fg(
@@ -131,10 +136,11 @@ export class RoleModelPicker {
 				`Image ${this.#image ? "on" : "off"} | Reasoning ${this.#reasoning ? "on" : "off"} | ${models.length ? this.#selected + 1 : 0}/${models.length}`,
 			),
 		);
-		const start = Math.max(0, Math.min(this.#selected - Math.floor(WINDOW / 2), models.length - WINDOW));
+		const size = columns < 56 ? 5 : WINDOW;
+		const start = Math.max(0, Math.min(this.#selected - Math.floor(size / 2), models.length - size));
 		const groupStart = Math.max(0, Math.min(this.#group - Math.floor(WINDOW / 2), groups.length - WINDOW));
 		const sidebarWidth = columns >= 72 ? Math.min(24, Math.floor(columns / 4)) : 0;
-		for (let row = 0; row < WINDOW; row++) {
+		for (let row = 0; row < size; row++) {
 			const index = start + row;
 			const model = models[index];
 			let text = model
@@ -155,11 +161,29 @@ export class RoleModelPicker {
 			lines.push(text);
 		}
 		const selected = models[this.#selected];
-		if (selected) lines.push(...this.#details(selected, "Selected").map(line => theme.fg("muted", line)));
+		const details = (model: Model, label: string) => {
+			if (columns >= 56) return this.#details(model, label);
+			const rate = this.#rate(model);
+			return [
+				`${label}: ${clean(key(model))}`,
+				`$/1M in ${number(model.cost.input)} out ${number(model.cost.output)}`,
+				`Cache R ${number(model.cost.cacheRead)} W ${number(model.cost.cacheWrite)}`,
+				`Ctx ${number(model.contextWindow)} max ${number(model.maxTokens)}`,
+				`Session ${rate === null ? "unknown" : `${rate.toFixed(1)} tok/s`}`,
+			];
+		};
+		if (selected) lines.push(...details(selected, "Selected").map(line => theme.fg("muted", line)));
 		if (this.#pinned)
-			lines.push(...this.#details(this.#pinned, "Pinned comparison").map(line => theme.fg("dim", line)));
-		lines.push(theme.fg("dim", "Tab providers/models · ↑↓ move · Enter pick · Esc cancel"));
-		lines.push(theme.fg("dim", "Ctrl+V image · Ctrl+R reasoning · Ctrl+P pin/unpin"));
+			lines.push(
+				...details(this.#pinned, columns < 56 ? "Pin" : "Pinned comparison").map(line => theme.fg("dim", line)),
+			);
+		for (const hint of columns < 56
+			? ["Tab focus · ↑↓ move", "Enter pick · Esc cancel", "Ctrl+P pin/unpin", "Ctrl+V image", "Ctrl+R reasoning"]
+			: [
+					"Tab providers/models · ↑↓ move · Enter pick · Esc cancel",
+					"Ctrl+V image · Ctrl+R reasoning · Ctrl+P pin/unpin",
+				])
+			lines.push(theme.fg("dim", hint));
 		return lines.map(line => fit(line));
 	}
 }

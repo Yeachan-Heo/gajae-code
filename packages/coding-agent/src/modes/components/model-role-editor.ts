@@ -308,9 +308,9 @@ export class ModelRoleEditor {
 		for (const [i, { role, index }] of rows.slice(start, start + 9).entries()) {
 			const selected = i + start === this.#cursor;
 			const { base, effort } = split(role.chain[index] ?? "", models);
-			const label = index ? `  retry ${index}` : role.name;
+			const label = index ? `  retry ${index}` : truncateToWidth(clean(role.name), 10);
 			const line = column(
-				`${selected ? ">" : " "} ${label.padEnd(10)} ${base || `Auto: ${this.#preview(role)}`}`,
+				`${selected ? ">" : " "} ${label}${" ".repeat(Math.max(1, 11 - Bun.stringWidth(label)))}${base || `Auto: ${this.#preview(role)}`}`,
 				effort ?? "auto",
 			);
 			lines.push(selected ? theme.fg("accent", line) : line);
@@ -320,22 +320,23 @@ export class ModelRoleEditor {
 			`Cycle: ${clean(this.#cycle.join(" > ")) || "none"}`,
 			`Compaction: ${this.#limit < 0 ? "default" : `${this.#limit} tokens`}`,
 		);
-		if (this.#newName !== undefined) lines.push(`New role: ${this.#newName}_`);
+		if (this.#newName !== undefined) lines.push(`New role: ${this.#newName}_`, "Enter pick · Esc cancel");
 		if (this.#saving || this.#notice) lines.push(this.#saving ? "Saving…" : theme.fg("warning", this.#notice));
-		for (const group of [
-			["Enter pick", "f add retry", "x clear", "t thinking", "[ ] reorder"],
-			["Tab filter", "c cycle", "n new role", "l limit", "s save", "Esc cancel"],
-		]) {
-			let line = "";
-			for (const hint of group) {
-				if (line && line.length + hint.length + 3 > width) {
-					lines.push(line);
-					line = "";
+		if (this.#newName === undefined)
+			for (const group of [
+				["Enter pick", "f add retry", "x clear", "t thinking", "[ ] reorder"],
+				["Tab filter", "c cycle", "n new role", "l limit", "s save", "Esc cancel"],
+			]) {
+				let line = "";
+				for (const hint of group) {
+					if (line && line.length + hint.length + 3 > width) {
+						lines.push(line);
+						line = "";
+					}
+					line += `${line ? " · " : ""}${hint}`;
 				}
-				line += `${line ? " · " : ""}${hint}`;
+				lines.push(line);
 			}
-			lines.push(line);
-		}
 		return lines.map(line => truncateToWidth(line, width));
 	}
 }

@@ -62,6 +62,10 @@ describe("role model picker key/render harness", () => {
 		catalog.handleInput("\t");
 		catalog.handleInput(down);
 		expect(text(catalog)).toContain("Provider: Recent");
+		expect(text(catalog, 28)).toContain("> Provider: Recent");
+		expect(text(catalog, 28)).toContain("Enter pick · Esc cancel");
+		expect(text(catalog, 28)).toContain("Ctrl+P pin/unpin");
+		expect(text(catalog, 28)).toContain("Ctx 200000 max 4096");
 		expect(text(catalog)).not.toContain("missing/model");
 		expect(catalog.handleInput(enter)).toBeUndefined();
 		expect(catalog.handleInput(enter)).toBe(beta);
