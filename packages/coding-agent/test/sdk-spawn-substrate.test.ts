@@ -359,6 +359,7 @@ describe("Broker spawn substrate provider", () => {
 			inheritedEnv: {
 				FOO_BAR: "retained",
 				"FOO-BAR": "dropped",
+				"ProgramFiles(x86)": "windows-only",
 				TOO_LARGE: "x".repeat(4097),
 			},
 			env: { CHILD_SETTING: "enabled" },
@@ -367,7 +368,39 @@ describe("Broker spawn substrate provider", () => {
 		expect(receivedEnvironment).toMatchObject({ FOO_BAR: "retained", CHILD_SETTING: "enabled" });
 		expect(receivedEnvironment?.["FOO-BAR"]).toBeUndefined();
 		expect(receivedEnvironment?.TOO_LARGE).toBeUndefined();
-		expect(drops).toEqual([["FOO-BAR", "TOO_LARGE"]]);
+		expect(receivedEnvironment?.["ProgramFiles(x86)"]).toBeUndefined();
+		expect(drops).toEqual([["FOO-BAR", "ProgramFiles(x86)", "TOO_LARGE"]]);
+	});
+
+	it("allows ProgramFiles(x86) only as a bounded inherited Windows entry", async () => {
+		const key = "ProgramFiles(x86)";
+		const directory = "C:\\Program Files (x86)";
+		const environments: NodeJS.ProcessEnv[] = [];
+		const drops: string[][] = [];
+		const provider = createSpawnSubstrateProvider({
+			platform: "win32",
+			env: { [key]: directory, "ProgramFiles(x64)": "unsupported" },
+			onInheritedEnvironmentDrop: names => drops.push([...names]),
+			startHeadless: (_spec, environment) => {
+				environments.push(environment);
+				throw new Error("stop after capturing the launch environment");
+			},
+		});
+		const spec = { ...launchSpec("C:\\workspace"), env: { CHILD_SETTING: "enabled" } };
+		await provider.launch(spec);
+		for (const value of ["bad\0value", "x".repeat(4097)]) {
+			await provider.launch({ ...spec, inheritedEnv: { [key]: value } });
+		}
+		expect(await provider.launch({ ...spec, env: { [key]: directory } })).toMatchObject({
+			ok: false,
+			code: "substrate_proof_failed",
+		});
+		expect(environments).toEqual([
+			{ [key]: directory, CHILD_SETTING: "enabled" },
+			{ CHILD_SETTING: "enabled" },
+			{ CHILD_SETTING: "enabled" },
+		]);
+		expect(drops).toEqual([["ProgramFiles(x64)"], [key], [key]]);
 	});
 
 	it("selects headless on Windows before any multiplexer probe or managed launch so the host stays resolvable", async () => {

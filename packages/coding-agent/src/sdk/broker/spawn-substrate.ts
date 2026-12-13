@@ -158,7 +158,10 @@ function validLaunchSpec(spec: SpawnSubstrateLaunchSpec, platform: NodeJS.Platfo
 	);
 }
 
-function filterInheritedEnvironment(environment: NodeJS.ProcessEnv | Readonly<Record<string, string>>): {
+function filterInheritedEnvironment(
+	environment: NodeJS.ProcessEnv | Readonly<Record<string, string>>,
+	platform: NodeJS.Platform,
+): {
 	environment: NodeJS.ProcessEnv;
 	dropped: string[];
 } {
@@ -167,7 +170,8 @@ function filterInheritedEnvironment(environment: NodeJS.ProcessEnv | Readonly<Re
 	for (const [name, value] of Object.entries(environment).sort(([left], [right]) =>
 		left < right ? -1 : left > right ? 1 : 0,
 	)) {
-		if (ENVIRONMENT_NAME.test(name) && isBoundedString(value) && !value.includes("\0")) filtered[name] = value;
+		const allowedName = ENVIRONMENT_NAME.test(name) || (platform === "win32" && name === "ProgramFiles(x86)");
+		if (allowedName && isBoundedString(value) && !value.includes("\0")) filtered[name] = value;
 		else dropped.push(name);
 	}
 	return { environment: filtered, dropped };
@@ -463,7 +467,7 @@ export function createSpawnSubstrateProvider(
 		async launch(spec) {
 			if (!validLaunchSpec(spec, platform))
 				return { ok: false, code: "substrate_proof_failed", message: messageFor("substrate_proof_failed") };
-			const inherited = filterInheritedEnvironment(spec.inheritedEnv ?? env);
+			const inherited = filterInheritedEnvironment(spec.inheritedEnv ?? env, platform);
 			if (inherited.dropped.length > 0) {
 				if (dependencies.onInheritedEnvironmentDrop) dependencies.onInheritedEnvironmentDrop(inherited.dropped);
 				else
