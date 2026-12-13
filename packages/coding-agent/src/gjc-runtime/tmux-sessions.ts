@@ -4,7 +4,7 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type Process, verifyOwnerOnlyPathSecurity } from "@gajae-code/natives";
-import { restrictiveSetting, startupProjectEnvSnapshot } from "@gajae-code/utils/env";
+import { startupProjectEnvSnapshot } from "@gajae-code/utils/env";
 import { canonicalEnvKey, type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { nativeProcessBindings } from "@gajae-code/utils/native-process";
 import { hasMacOSMallocEnv, macOSMallocEnvUnsetArgs } from "../cli/malloc-env-guard";
@@ -799,65 +799,6 @@ export function statusGjcTmuxSession(sessionName: string, env: NodeJS.ProcessEnv
 	throw new Error(`gjc_tmux_session_not_found:${sessionName}`);
 }
 
-/** Names a pane takes from tmux or the account, not from the process that started the server. */
-const TMUX_PANE_OWNED_ENV =
-	/^(?:TERM|TERM_PROGRAM|TERM_PROGRAM_VERSION|TMUX|TMUX_PANE|PWD|HOME|PATH|SHELL|USER|LOGNAME)$/;
-
-/**
- * The end of an entry of `show-environment -s`, `NAME="value"; export NAME;`. tmux escapes a
- * quote inside the value. Do not read names from the start of a line: it can be the middle of
- * a multi-line value, such as a private key.
- */
-const TMUX_EXPORTED_NAME = /(?<!\\)(?:\\\\)*"; export ([^\s=;]+);$/gm;
-
-/** A whole entry with a plain value. Its unescaped quotes cannot occur inside another value. */
-const TMUX_EXPORTED_PLAIN_VALUE = /^([^\s=;"]+)="([^"\\\n]*)"; export \1;$/gm;
-
-/** Names with a value that restricts, see `restrictiveSetting()`. */
-function tmuxRestrictiveNames(output: string): ReadonlySet<string> {
-	const names = new Set<string>();
-	for (const [, name, value] of output.matchAll(TMUX_EXPORTED_PLAIN_VALUE)) {
-		if (name && restrictiveSetting(name, value) !== undefined) names.add(name);
-	}
-	return names;
-}
-
-/**
- * Names a running tmux server would add to a pane although `childNames` lacks them.
- * A server keeps the environment of the process that started it, which can be a
- * gjc in another repository, with the values of that project's `.env`. Only names
- * are used, so no value reaches a command line. Without a server there is nothing
- * to remove: the new one starts with the environment of this launch. A restriction is
- * left in place, because the pane would allow more without it.
- */
-function tmuxServerOnlyEnvNames(
-	tmuxCommand: string,
-	env: NodeJS.ProcessEnv,
-	isPsmux: boolean,
-	childNames: ReadonlySet<string>,
-): string[] {
-	let output: string;
-	try {
-		const result = Bun.spawnSync([tmuxCommand, ...tmuxClientFlags(isPsmux), "show-environment", "-g", "-s"], {
-			stdout: "pipe",
-			stderr: "ignore",
-			env,
-		});
-		if (result.exitCode !== 0) return [];
-		output = result.stdout.toString();
-	} catch {
-		// tmux cannot run; creating the session reports that.
-		return [];
-	}
-	const restrictive = tmuxRestrictiveNames(output);
-	const names = new Set<string>();
-	for (const [, name] of output.matchAll(TMUX_EXPORTED_NAME)) {
-		if (!name || childNames.has(name) || restrictive.has(name) || TMUX_PANE_OWNED_ENV.test(name)) continue;
-		names.add(name);
-	}
-	return [...names];
-}
-
 export function createGjcTmuxSession(
 	env: NodeJS.ProcessEnv = process.env,
 	options: CreateGjcTmuxSessionOptions = {},
@@ -916,18 +857,7 @@ export function createGjcTmuxSession(
 				}
 			: {}),
 	};
-	// A running server does not take this launch's environment, so assign its restrictions in
-	// the pane. `restrictiveSetting()` returns fixed words: the original could be a secret.
-	const restrictions: Record<string, string> = {};
-	for (const [name, value] of launch ? Object.entries(env) : []) {
-		const restriction = restrictiveSetting(name, value);
-		if (restriction !== undefined) restrictions[name] = restriction;
-	}
-	const childEnvironment: Record<string, string> = {
-		...restrictions,
-		...(launch?.env ?? {}),
-		...managedEnvironment,
-	};
+	const childEnvironment: Record<string, string> = { ...(launch?.env ?? {}), ...managedEnvironment };
 	const executionEnv = { ...identityEnv, ...managedEnvironment };
 	const shellQuote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
 	const supervisorArgv = options.supervisorArgvForTest ?? managedOwnerSupervisorArgv(platform);
@@ -942,16 +872,7 @@ export function createGjcTmuxSession(
 					// The pane process must stay the exact supervisor; never let the CLI malloc
 					// guard re-exec it below the pane PID.
 					const unsetArgs = launch && platform === "darwin" ? `${macOSMallocEnvUnsetArgs().join(" ")} ` : "";
-					const serverOnly = launch
-						? tmuxServerOnlyEnvNames(
-								tmuxCommand,
-								executionEnv,
-								provider.kind !== "native-tmux",
-								new Set([...Object.keys(env), ...Object.keys(childEnvironment)]),
-							)
-						: [];
-					const unsetServerOnly = serverOnly.map(name => `-u ${shellQuote(name)} `).join("");
-					return `exec env ${unsetArgs}${unsetServerOnly}${Object.entries(childEnvironment)
+					return `exec env ${unsetArgs}${Object.entries(childEnvironment)
 						// An explicit spawn override must not re-add what the scrub removed.
 						.filter(([name]) => !unsetArgs || !hasMacOSMallocEnv({ [name]: "" }))
 						.map(([name, value]) => `${name}=${shellQuote(value)}`)

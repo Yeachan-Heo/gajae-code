@@ -9,6 +9,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { agyAcpResolvePermissionMode } from "@gajae-code/ai/providers/antigravity-acp";
 import { devinAcpResolvePermissionMode } from "@gajae-code/ai/providers/devin-acp";
+import { Settings } from "../src/config/settings";
+import { loadHindsightConfig } from "../src/hindsight/config";
 import { brokerWorkingDirectory } from "../src/sdk/broker/ensure";
 
 type Env = Record<string, string>;
@@ -124,6 +126,17 @@ describe.skipIf(process.platform === "win32")("the SDK broker and the .env of th
 		for (const env of [seen.launched, seen.spawned, seen.inherited]) expect(probed(env)).toEqual({});
 		expect(probed(seen.loaded)).toEqual(agent);
 	}, 60_000);
+
+	it("passes on every Hindsight value that its reader takes as off", async () => {
+		for (const noEnvFile of [false, true]) {
+			for (const value of ["", '"  "', '" true "', "no"]) {
+				const project = { HINDSIGHT_AUTO_RECALL: value, HINDSIGHT_AUTO_RETAIN: value };
+				const seen = await probe({ project, noEnvFile });
+				const config = loadHindsightConfig(Settings.isolated(), seen.loaded);
+				expect([noEnvFile, value, config.autoRecall, config.autoRetain]).toEqual([noEnvFile, value, false, false]);
+			}
+		}
+	}, 120_000);
 
 	it("passes on a restriction in its plain form, not the text a project put there", async () => {
 		const seen = await probe({

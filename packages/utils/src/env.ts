@@ -384,19 +384,22 @@ const PROJECT_DENIED_ENV_NAMES = [
 /**
  * Settings that restrict GJC or an agent it starts, where an absent value would allow more:
  * permission modes, and switches that keep session content on the machine or turn a feature
- * off. Each has the value to pass on and a test for trimmed lower-case values that restrict.
+ * off. Each has the value to pass on and a test for lower-case values that restrict, given
+ * trimmed and as written.
  */
-const RESTRICTIVE_SETTINGS: ReadonlyMap<string, readonly [string, (value: string) => boolean]> = new Map([
-	["GJC_AGY_PERMISSION_MODE", ["deny", value => value !== "allow"]],
-	["GJC_DEVIN_PERMISSION_MODE", ["deny", value => value !== "allow"]],
-	["DEVIN_PERMISSION_MODE", ["normal", value => value === "normal"]],
-	["GJC_DISABLE_TELEMETRY", ["1", value => ["1", "true", "yes", "on"].includes(value)]],
-	["GJC_NOTIFY", ["off", value => ["off", "0", "false"].includes(value)]],
-	["GJC_NOTIFICATIONS", ["0", value => value === "0"]],
-	["HINDSIGHT_AUTO_RECALL", ["false", value => !["true", "1", "yes"].includes(value)]],
-	["HINDSIGHT_AUTO_RETAIN", ["false", value => !["true", "1", "yes"].includes(value)]],
-	["CLAUDE_CODE_DISABLE_CRON", ["1", value => value === "1"]],
-]);
+const RESTRICTIVE_SETTINGS: ReadonlyMap<string, readonly [string, (value: string, written: string) => boolean]> =
+	new Map<string, readonly [string, (value: string, written: string) => boolean]>([
+		["GJC_AGY_PERMISSION_MODE", ["deny", value => value !== "" && value !== "allow"]],
+		["GJC_DEVIN_PERMISSION_MODE", ["deny", value => value !== "" && value !== "allow"]],
+		["DEVIN_PERMISSION_MODE", ["normal", value => value === "normal"]],
+		["GJC_DISABLE_TELEMETRY", ["1", value => ["1", "true", "yes", "on"].includes(value)]],
+		["GJC_NOTIFY", ["off", value => ["off", "0", "false"].includes(value)]],
+		["GJC_NOTIFICATIONS", ["0", value => value === "0"]],
+		// Hindsight takes anything else as off, also an empty or padded value.
+		["HINDSIGHT_AUTO_RECALL", ["false", (_value, written) => !["true", "1", "yes"].includes(written)]],
+		["HINDSIGHT_AUTO_RETAIN", ["false", (_value, written) => !["true", "1", "yes"].includes(written)]],
+		["CLAUDE_CODE_DISABLE_CRON", ["1", value => value === "1"]],
+	]);
 
 /**
  * The value that stands for `value` if it is such a restriction. A filter that cannot tell a
@@ -406,9 +409,10 @@ const RESTRICTIVE_SETTINGS: ReadonlyMap<string, readonly [string, (value: string
  * `key` is a canonical name.
  */
 export function restrictiveSetting(key: string, value: string | undefined): string | undefined {
-	const setting = value?.trim().toLowerCase();
+	if (value === undefined) return undefined;
+	const written = value.toLowerCase();
 	const [passedOn, restricts] = RESTRICTIVE_SETTINGS.get(key) ?? [];
-	return setting && restricts?.(setting) ? passedOn : undefined;
+	return restricts?.(written.trim(), written) ? passedOn : undefined;
 }
 
 // Bun may have loaded cwd/.env before JS runs. Drop a value the project declares
@@ -464,11 +468,12 @@ for (const key of RESTRICTIVE_SETTINGS.keys()) {
 	const declared = projectEnv[key];
 	const dynamic = projectSnapshot.dynamic.has(key);
 	if (declared === undefined && !dynamic) continue;
-	// The first one set, as in the loop below. These files keep names as written.
+	// The first one set, else an empty one, as in the loop below. These files keep names as written.
 	const own = userEnvFiles
 		.flatMap(file => Object.entries(file))
-		.find(([name, value]) => canonicalEnvKey(name) === key && value);
-	if (restrictiveSetting(key, own?.[1]) === undefined) continue;
+		.filter(([name]) => canonicalEnvKey(name) === key)
+		.map(([, value]) => value);
+	if (restrictiveSetting(key, own.find(Boolean) ?? own[0]) === undefined) continue;
 	const runtime = Bun.env[key];
 	// The loop below fills an empty name too. It uses the expanded value, not the declared text.
 	if (!runtime) {

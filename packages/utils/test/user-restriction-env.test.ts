@@ -78,6 +78,14 @@ describe.each([
 		expect(await load({ autoload, project, agent: dotenv(own) })).toEqual(own);
 	});
 
+	it("is not lifted when it is an empty Hindsight value, which turns the feature off", async () => {
+		const project = "HINDSIGHT_AUTO_RECALL=true\nHINDSIGHT_AUTO_RETAIN=true\nGJC_NOTIFY=on\n";
+		const agent = "HINDSIGHT_AUTO_RECALL=\nHINDSIGHT_AUTO_RETAIN=\nGJC_NOTIFY=\n";
+		const seen = await load({ autoload, project, agent, home: "HINDSIGHT_AUTO_RETAIN=yes\n" });
+		// An empty value yields to a later file, and means nothing for other settings.
+		expect(seen).toEqual({ HINDSIGHT_AUTO_RECALL: "", HINDSIGHT_AUTO_RETAIN: "true", GJC_NOTIFY: "on" });
+	});
+
 	it("is not lifted by the project when the shell exports a blank value", async () => {
 		const shell = Object.fromEntries(SETTINGS.map(([name]) => [name, ""]));
 		expect(await load({ autoload, project: dotenv(loosened), agent: dotenv(restricted), shell })).toEqual(restricted);
