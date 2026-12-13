@@ -57,18 +57,19 @@ describe("concurrent models.yml writers", () => {
 	});
 
 	it("keeps a profile saved while provider setup is committing", async () => {
-		// Pause provider setup at its atomic rename, inside the models.yml lock and after its read.
+		// Pause provider setup at its temporary file, inside the models.yml lock and after its read.
 		const entered = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		const rename = fs.rename;
-		const renameSpy = spyOn(fs, "rename").mockImplementation(async (from, to) => {
-			if (to === modelsPath) {
+		const open = fs.open;
+		const openSpy = spyOn(fs, "open").mockImplementation(async (file, flags, mode) => {
+			const name = path.basename(String(file));
+			if (name.startsWith(".models.yml.") && name.endsWith(".tmp")) {
 				entered.resolve();
 				await release.promise;
 			}
-			return rename(from, to);
+			return open(file, flags, mode);
 		});
-		restore.push(() => renameSpy.mockRestore());
+		restore.push(() => openSpy.mockRestore());
 		const adding = addProvider();
 		await entered.promise;
 		const saving = registry.saveCustomModelProfile("during-setup", profile);
