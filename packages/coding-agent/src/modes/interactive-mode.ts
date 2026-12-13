@@ -58,7 +58,6 @@ import {
 	isSessionDisposalIncompleteError,
 } from "../session/agent-session";
 import type { HistoryStorage } from "../session/history-storage";
-import { PromptPreflightCancelledError } from "../session/internal/prompt-ingress-refusal";
 import { operatorErrorMessage } from "../session/operator-error-message";
 import type { SessionContext, SessionManager } from "../session/session-manager";
 import { getRecentSessions, getSessionMessageEntryId } from "../session/session-manager";
@@ -68,6 +67,7 @@ import type { LspStartupServerInfo } from "../tools";
 import { formatPhaseDisplayName } from "../tools/todo-write";
 import { copyToClipboard } from "../utils/clipboard";
 import type { EventBus } from "../utils/event-bus";
+import { restoreSubmittedImageReferences } from "../utils/pasted-image-path";
 import { getSessionAccentAnsi, getSessionAccentHex } from "../utils/session-color";
 import { popTerminalTitle, pushTerminalTitle, setSessionTerminalTitle } from "../utils/title-generator";
 import type { AssistantMessageComponent } from "./components/assistant-message";
@@ -104,7 +104,7 @@ import { CommandController } from "./controllers/command-controller";
 import { EventController } from "./controllers/event-controller";
 import { ExtensionUiController } from "./controllers/extension-ui-controller";
 import { GoalModeController } from "./controllers/goal-mode-controller";
-import { InputController } from "./controllers/input-controller";
+import { InputController, restorePreflightDraft } from "./controllers/input-controller";
 import { ModeGate } from "./controllers/mode-gate";
 import { PlanModeController } from "./controllers/plan-mode-controller";
 import { SelectorController } from "./controllers/selector-controller";
@@ -133,6 +133,7 @@ import { type RegisterTranscriptItem, TranscriptItemRegistry, transcriptItemId }
 import {
 	type ActivityIndicatorStopOptions,
 	type CompactionQueuedMessage,
+	type CompactionQueueOptions,
 	type ComposerSubmissionOptions,
 	canApplyComposerSubmission,
 	type InteractiveModeContext,
@@ -143,7 +144,6 @@ import {
 	type TranscriptRebuildPolicy,
 } from "./types";
 import type { ParsedIrcMessage } from "./utils/irc-message";
-import { mergeSubmittedInput } from "./utils/merge-submitted-input";
 import { addChatChild, prepareTranscriptRebuild, UiHelpers } from "./utils/ui-helpers";
 
 function buildComposerPlaceholder(
@@ -1393,6 +1393,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		input: {
 			text: string;
 			images?: ImageContent[];
+			imageSlots?: readonly number[];
+			originalDraft?: SubmittedUserInput["originalDraft"];
 			customType?: string;
 			display?: boolean;
 		},
@@ -1401,6 +1403,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		const submission: SubmittedUserInput = {
 			text: input.text,
 			images: input.images,
+			imageSlots: input.imageSlots,
+			originalDraft: input.originalDraft,
 			customType: input.customType,
 			display: input.display,
 			cancelled: false,
@@ -1445,9 +1449,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#goalModeController.onPendingSubmissionFinished(submission.customType);
 		this.stopLoadingAnimation();
 		if (!submission.customType) {
-			this.pendingImages = submission.images ? [...submission.images] : [];
+			const original = submission.originalDraft ?? submission;
+			this.pendingImages = original.images ? [...original.images] : [];
 			this.rebuildChatFromMessages("reconcile-same-transcript");
-			this.editor.setText(submission.text);
+			this.editor.setText(restoreSubmittedImageReferences(original.text, submission.imageSlots));
 		}
 		this.updateEditorChrome();
 		this.ui.requestRender();
@@ -2312,7 +2317,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#uiHelpers.updatePendingMessagesDisplay();
 	}
 
-	queueCompactionMessage(text: string, mode: "steer" | "followUp", options?: ComposerSubmissionOptions): void {
+	queueCompactionMessage(text: string, mode: "steer" | "followUp", options?: CompactionQueueOptions): void {
 		this.#uiHelpers.queueCompactionMessage(text, mode, options);
 	}
 
@@ -2777,24 +2782,26 @@ export class InteractiveMode implements InteractiveModeContext {
 	 */
 	/** A turn refused before it recorded anything: enforce ownership or prompt ingress. The draft goes back. */
 	handleRefusedSessionTurn(error: unknown, input: SubmittedUserInput): void {
-		// Cancellation must retain the full unsent input even when a newer draft owns the composer.
-		const cancelled = error instanceof PromptPreflightCancelledError;
+		const original = input.originalDraft ?? input;
+		if (error instanceof Error && error.name === "PromptPreflightCancelledError" && !input.customType) {
+			restorePreflightDraft(this, input);
+			this.rebuildChatFromMessages("reconcile-same-transcript");
+			this.updateEditorChrome();
+			this.ui.requestRender();
+			return;
+		}
+		// Like the controller's hand-back, the draft only returns to a composer nothing newer has used.
 		const restored =
 			!input.customType &&
-			(input.text.length > 0 || (input.images?.length ?? 0) > 0) &&
-			(cancelled || (this.editor.getText().trim().length === 0 && this.pendingImages.length === 0));
+			(original.text.length > 0 || (original.images?.length ?? 0) > 0) &&
+			this.editor.getText().trim().length === 0 &&
+			this.pendingImages.length === 0;
 		// The optimistic user message was never sent, whether or not the draft can come back.
 		if (!input.customType) this.rebuildChatFromMessages("reconcile-same-transcript");
 		if (restored) {
-			let text = input.text;
-			if (cancelled) {
-				const merged = mergeSubmittedInput(input, { text: this.editor.getText(), images: this.pendingImages });
-				text = merged.text;
-				this.pendingImages = merged.images;
-			} else if (input.images?.length) {
-				this.pendingImages = [...input.images];
-			}
-			this.editor.setText(text);
+			if (original.text.length > 0)
+				this.editor.setText(restoreSubmittedImageReferences(original.text, input.imageSlots));
+			if (original.images?.length) this.pendingImages = [...original.images];
 			this.updateEditorChrome();
 		}
 		this.ui.requestRender();

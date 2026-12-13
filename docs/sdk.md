@@ -1787,7 +1787,7 @@ deduplicate another generation's events.
 
 `SessionLifecycleService.revise` uses actor-scoped request keys and Broker lifecycle authority, never direct endpoint control authority. Sibling history and session identity remain intact. Concurrent identity/history advancement, busy work and cancellation are explicitly fenced.
 
-- **Edit.** Selects a persisted user `entryId` in the active branch and submits replacement `body` and optional validated canonical `images` through the native prompt engine; image-only edits are supported. Completed edits return the accepted replacement/assistant entry IDs.
+- **Edit.** Selects a persisted user `entryId` in the active branch and submits replacement `body` and optional validated canonical `images` through the native prompt engine; image-only edits are supported. Completed edits return the accepted replacement/assistant entry IDs. An edit whose turn starts a background job with `await:true` and stops to wait for it also returns `status:"completed"`: `assistantEntryId` is then the assistant's tool-call message, the branch ends at that call's result, and the job's result later starts its own turn on the revised branch.
 - **Select.** `action:"select"` accepts only `sessionId` and an answered user `entryId`, and navigates to that retained revision's remembered continuation without provider work. It returns `selected:true, status:"selected", leafEntryId`.
 
 `session.fork` is a separate new-session operation: omitted `sourceEntryId` copies the current branch, null forks the root, and an exact string copies inclusive ancestry through that entry.

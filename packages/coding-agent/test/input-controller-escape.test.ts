@@ -36,6 +36,7 @@ import { ExtensionRuntime } from "../src/extensibility/extensions/loader";
 import { ExtensionRunner } from "../src/extensibility/extensions/runner";
 import { convertToLlm, SKILL_PROMPT_MESSAGE_TYPE } from "../src/session/messages";
 import { SessionHeldError } from "../src/session/session-owner-holder";
+import { imageReferenceNumbers } from "../src/utils/pasted-image-path";
 
 beforeAll(async () => {
 	resetSettingsForTest();
@@ -937,10 +938,13 @@ describe("pending model switch submissions (#8340)", () => {
 			try {
 				h.editor.onEscape?.();
 				await sending;
-				expect(h.ctx.pendingImages).toEqual(newerImage ? [draftImage, image] : [image]);
-				expect(h.editor.getText()).toBe(
-					`${sentinel} [image ${newerImage ? 2 : 1}] source="/tmp/[image 3].png"\n\n${newerImage ? "newer draft [image 1]" : "newer draft"}`,
+				const restored = h.editor.getText();
+				expect(restored).toBe(
+					`${sentinel} [image 1] source="/tmp/[image 3].png"\n\n${newerImage ? "newer draft [image 2]" : "newer draft"}`,
 				);
+				expect(h.ctx.pendingImages).toHaveLength(newerImage ? 2 : 1);
+				const attachments = imageReferenceNumbers(restored).map(slot => h.ctx.pendingImages[slot - 1]);
+				expect(attachments).toEqual(newerImage ? [image, draftImage] : [image]);
 				expect(mode.finishPendingSubmission).toHaveBeenCalledWith(input);
 			} finally {
 				release.resolve();
@@ -1481,6 +1485,30 @@ describe("InputController escape behavior", () => {
 		expect(editor.getText()).toBe("");
 	});
 
+	it("keeps duplicate queued rows and repeated image references distinct on maintenance Escape", () => {
+		const { ctx, editor, spies } = createContext();
+		(ctx.session as { isCompacting: boolean }).isCompacting = true;
+		const image = (data: string) => ({ type: "image" as const, mimeType: "image/png", data });
+		const newer = image("bmV3");
+		ctx.pendingImages = [newer];
+		editor.setText("draft [image 1]");
+		const row = "inspect [image 5] [image 2] [image 5]";
+		const first = [image("YQ=="), image("Yg==")];
+		const second = [image("Yw=="), image("ZA==")];
+		spies.clearQueue.mockImplementation((removed: NonNullable<Parameters<typeof ctx.session.clearQueue>[0]>) => {
+			removed("steer", 1, first);
+			removed("followUp", 0, second);
+			return { steering: ["plain", row], followUp: [row] };
+		});
+		new InputController(ctx).setupKeyHandlers();
+		editor.onEscape?.();
+		expect(editor.getText()).toBe(
+			"plain\n\ninspect [image 2] [image 3] [image 2]\n\ninspect [image 4] [image 5] [image 4]\n\ndraft [image 1]",
+		);
+		expect(ctx.pendingImages).toEqual([newer, ...first, ...second]);
+		expect(spies.clearQueue).toHaveBeenCalledTimes(1);
+	});
+
 	it("still restores queued work behind a loader after the turn ended (#4741)", () => {
 		const { ctx, editor, spies } = createContext();
 		ctx.loadingAnimation = {} as InteractiveModeContext["loadingAnimation"];
@@ -1664,6 +1692,27 @@ describe("InputController escape behavior", () => {
 		expect(ctx.showTreeSelector).toHaveBeenCalledTimes(1);
 	});
 
+	for (const processFlag of ["isBashRunning", "isEvalRunning"] as const) {
+		it(`returns queued input without interrupting a standalone command (${processFlag})`, () => {
+			const { ctx, editor, spies } = createContext();
+			Object.assign(ctx.session, { isCompacting: true, [processFlag]: true });
+			const onUserInterrupt = vi.fn();
+			Object.assign(ctx, { goalModeController: { onUserInterrupt } });
+			ctx.compactionQueuedMessages = [{ text: "queued", mode: "followUp" }];
+			new InputController(ctx).setupKeyHandlers();
+			editor.setText("draft");
+			editor.onEscape?.();
+
+			expect(onUserInterrupt).toHaveBeenCalledTimes(1);
+			expect(spies.abortCompaction).toHaveBeenCalledTimes(1);
+			expect(spies.abort).not.toHaveBeenCalled();
+			expect(spies.abortBash).not.toHaveBeenCalled();
+			expect(spies.abortEval).not.toHaveBeenCalled();
+			expect(ctx.compactionQueuedMessages).toHaveLength(0);
+			expect(editor.getText()).toBe("queued\n\ndraft");
+		});
+	}
+
 	it("cancels compaction even when the composer contains a draft", () => {
 		const { ctx, editor, spies } = createContext();
 		(ctx.session as { isCompacting: boolean }).isCompacting = true;
@@ -1673,9 +1722,10 @@ describe("InputController escape behavior", () => {
 		editor.setText("draft while compacting");
 		editor.onEscape?.();
 
-		expect(spies.abortCompaction).toHaveBeenCalledTimes(1);
+		expect(spies.abortCompaction).not.toHaveBeenCalled();
 		expect(spies.abortHandoff).not.toHaveBeenCalled();
-		expect(spies.abort).not.toHaveBeenCalled();
+		expect(spies.abort).toHaveBeenCalledTimes(1);
+		expect(spies.abort).toHaveBeenCalledWith(expect.objectContaining({ cause: "user_interrupt" }));
 		expect(spies.clearEditor).not.toHaveBeenCalled();
 		expect(editor.getText()).toBe("draft while compacting");
 	});
@@ -1696,7 +1746,7 @@ describe("InputController escape behavior", () => {
 		expect(editor.getText()).toBe("draft while handing off");
 	});
 
-	it("cancels auto-handoff through the compaction controller", () => {
+	it("cancels auto-handoff through the full user interrupt", () => {
 		const { ctx, editor, spies } = createContext();
 		(ctx.session as { isCompacting: boolean; isGeneratingHandoff: boolean }).isCompacting = true;
 		(ctx.session as { isGeneratingHandoff: boolean }).isGeneratingHandoff = true;
@@ -1705,7 +1755,9 @@ describe("InputController escape behavior", () => {
 		controller.setupKeyHandlers();
 		editor.onEscape?.();
 
-		expect(spies.abortCompaction).toHaveBeenCalledTimes(1);
+		expect(spies.abort).toHaveBeenCalledTimes(1);
+		expect(spies.abort).toHaveBeenCalledWith(expect.objectContaining({ cause: "user_interrupt" }));
+		expect(spies.abortCompaction).not.toHaveBeenCalled();
 		expect(spies.abortHandoff).not.toHaveBeenCalled();
 	});
 
@@ -1812,8 +1864,10 @@ describe("InputController escape behavior", () => {
 				setup: (ctx: InteractiveModeContext) => {
 					(ctx.session as { isCompacting: boolean }).isCompacting = true;
 				},
-				assert: (spies: ReturnType<typeof createContext>["spies"]) =>
-					expect(spies.abortCompaction).toHaveBeenCalledTimes(1),
+				assert: (spies: ReturnType<typeof createContext>["spies"]) => {
+					expect(spies.abort).toHaveBeenCalledTimes(1);
+					expect(spies.abort).toHaveBeenCalledWith(expect.objectContaining({ cause: "user_interrupt" }));
+				},
 			},
 			{
 				name: "retry",
@@ -2483,7 +2537,7 @@ describe("InputController deferred submissions", () => {
 
 		expect(submission).toEqual(createSubmission({ text: "[image 1] deferred message", images }));
 		expect(spies.startPendingSubmission).toHaveBeenCalledWith(
-			{ text: "[image 1] deferred message", images },
+			{ text: "[image 1] deferred message", images, imageSlots: [1] },
 			{ ownsComposer: false, editor: ctx.editor },
 		);
 		expect(spies.startPendingSubmission.mock.calls[0]?.[0].images).not.toBe(images);
@@ -2779,6 +2833,7 @@ describe("InputController command palette", () => {
 
 		expect(spies.startPendingSubmission.mock.calls[0]?.[0]).toEqual({
 			text: "transformed prompt",
+			originalDraft: { text: "/delayed", images: undefined },
 			images: undefined,
 		});
 		expect(spies.startPendingSubmission.mock.calls[0]?.[1]).toEqual({ ownsComposer: false, editor });
@@ -2787,6 +2842,117 @@ describe("InputController command palette", () => {
 		expect(ctx.pendingImages).toEqual([successorImage]);
 		expect(editor.addToHistory).not.toHaveBeenCalled();
 	});
+	it("does not restore an accepted follow-up on a later cancellation error", async () => {
+		const { ctx, editor, spies } = createContext();
+		ctx.withLocalSubmission = async (_text, submit) => submit();
+		editor.setText("already admitted");
+		const error = Object.assign(new Error("cancelled"), { name: "PromptPreflightCancelledError" });
+		spies.prompt.mockImplementation(async (_text, options) => {
+			options.onPreflightAccepted();
+			throw error;
+		});
+		await expect(new InputController(ctx).handleFollowUp()).rejects.toBe(error);
+		expect(editor.getText()).toBe("");
+	});
+	for (const [replacement, suffix] of [
+		["same draft", ""],
+		["new text", "\n\nnew [image 1]"],
+		["new image", "\n\ninspect [image 2]"],
+	] as const) {
+		it(`restores a cancelled follow-up once after an input hook edit: ${replacement}`, async () => {
+			const { ctx, editor, spies } = createContext();
+			ctx.withLocalSubmission = async (_text, submit) => submit();
+			const original = { type: "image" as const, data: "b2xk", mimeType: "image/png" };
+			const newer = { ...original, data: "bmV3" };
+			const draft = "inspect [image 1]";
+			editor.setText(draft);
+			ctx.pendingImages = [original];
+			Object.assign(ctx.session, {
+				isStreaming: true,
+				extensionRunner: {
+					hasHandlers: () => true,
+					getShortcuts: () => [],
+					emitInput: async () => {
+						Object.assign(ctx.session, { isStreaming: false });
+						if (replacement === "new text") editor.setText("new [image 1]");
+						ctx.pendingImages = [replacement === "new image" ? newer : original];
+						return { text: `prefix: ${draft}` };
+					},
+				},
+			});
+			spies.prompt.mockImplementation(async () => {
+				throw Object.assign(new Error("cancelled"), { name: "PromptPreflightCancelledError" });
+			});
+			await new InputController(ctx).handleFollowUp();
+			expect(spies.prompt).toHaveBeenCalledTimes(1);
+			expect(editor.getText()).toBe(draft + suffix);
+			expect(ctx.pendingImages).toEqual(replacement === "new image" ? [original, newer] : [original]);
+		});
+	}
+	it("hands back a follow-up when its hook outlasts the stream and fresh preflight is cancelled", async () => {
+		const { ctx, editor, spies } = createContext();
+		ctx.withLocalSubmission = async (_text, submit) => submit();
+		const hookEntered = Promise.withResolvers<void>();
+		const hookRelease = Promise.withResolvers<void>();
+		const emitInput = vi.fn(async (text: string) => {
+			hookEntered.resolve();
+			await hookRelease.promise;
+			return { text: `prefix: ${text}` };
+		});
+		Object.assign(ctx.session, {
+			isStreaming: true,
+			extensionRunner: { hasHandlers: () => true, getShortcuts: () => [], emitInput },
+		});
+		const original = { type: "image" as const, data: "b2xk", mimeType: "image/png" };
+		const newer = { ...original, data: "bmV3" };
+		editor.setText("inspect [image 2]");
+		ctx.pendingImages = [newer, original];
+		spies.prompt.mockImplementation(async () => {
+			expect(editor.getText()).toBe("");
+			editor.setText("new [image 1]");
+			ctx.pendingImages = [newer];
+			throw Object.assign(new Error("cancelled"), { name: "PromptPreflightCancelledError" });
+		});
+		const pending = new InputController(ctx).handleFollowUp();
+		await hookEntered.promise;
+		Object.assign(ctx.session, { isStreaming: false });
+		hookRelease.resolve();
+		await pending;
+		expect(emitInput).toHaveBeenCalledTimes(1);
+		expect(spies.prompt).toHaveBeenCalledWith("prefix: inspect [image 2]", {
+			images: [original],
+			onPreflightAccepted: expect.any(Function),
+		});
+		expect(editor.getText()).toBe("inspect [image 1]\n\nnew [image 2]");
+		expect(ctx.pendingImages).toEqual([original, newer]);
+	});
+	for (const mode of ["steer", "followUp"] as const) {
+		it(`reapplies the input hook only once after cancelling a compaction ${mode}`, async () => {
+			const { ctx, editor, spies } = createContext();
+			const helpers = new UiHelpers(ctx);
+			ctx.compactionQueuedMessages = [];
+			ctx.queueCompactionMessage = helpers.queueCompactionMessage.bind(helpers);
+			const emitInput = vi.fn(async (text: string) => ({ text: `prefix: ${text}` }));
+			Object.assign(ctx.session, {
+				isCompacting: true,
+				extensionRunner: { hasHandlers: () => true, getShortcuts: () => [], emitInput },
+			});
+			const controller = new InputController(ctx);
+			controller.setupKeyHandlers();
+			const composer = { ownsComposer: true, editor: ctx.editor };
+			editor.setText("check status");
+			if (mode === "steer") await controller.submitText(editor.getText(), composer);
+			else await controller.handleFollowUp();
+			expect(ctx.compactionQueuedMessages[0]).toMatchObject({ text: "prefix: check status", mode });
+			expect(editor.getText()).toBe("");
+			editor.onEscape?.();
+			expect(editor.getText()).toBe("check status");
+			Object.assign(ctx.session, { isCompacting: false });
+			await controller.submitText(editor.getText(), composer);
+			expect(emitInput).toHaveBeenCalledTimes(2);
+			expect(spies.startPendingSubmission.mock.calls[0]?.[0]).toMatchObject({ text: "prefix: check status" });
+		});
+	}
 	it("preserves successor composer state for transformed streaming and compaction paths", async () => {
 		for (const mode of ["streaming", "compacting"] as const) {
 			const { ctx, editor, spies } = createContext();
@@ -2828,6 +2994,7 @@ describe("InputController command palette", () => {
 				expect(spies.prompt).toHaveBeenCalledTimes(1);
 			} else {
 				expect(queueCompactionMessage).toHaveBeenCalledWith("transformed prompt", "steer", {
+					originalText: "/delayed",
 					ownsComposer: false,
 					editor,
 				});
@@ -2864,6 +3031,7 @@ describe("InputController command palette", () => {
 		await execution;
 		expect(spies.startPendingSubmission.mock.calls[0]?.[0]).toEqual({
 			text: "replacement prompt",
+			originalDraft: { text: "/delayed", images: undefined },
 			images: undefined,
 		});
 		expect(spies.startPendingSubmission.mock.calls[0]?.[1]).toEqual({ ownsComposer: false, editor });
