@@ -54,7 +54,6 @@ afterEach(() => {
 type FakeEditor = {
 	onEscape?: () => void;
 	onSubmit?: (text: string) => Promise<void>;
-	shouldBypassAutocompleteOnEscape?: () => boolean;
 	onClear?: () => void;
 	onExit?: () => void;
 	onSuspend?: () => void;
@@ -513,7 +512,7 @@ describe("pending model switch submissions (#8340)", () => {
 	});
 
 	for (const mode of ["queue", "steer"] as const) {
-		it(`fences ${mode} skill Enter until selection and delivers the custom message once`, async () => {
+		async function startSkill() {
 			const h = await start(mode);
 			const baseDir = h.ctx.sessionManager.getCwd();
 			const filePath = path.join(baseDir, "SKILL.md");
@@ -532,13 +531,52 @@ describe("pending model switch submissions (#8340)", () => {
 				return wait();
 			});
 			const dispatch = vi.spyOn(h.live, "promptCustomMessage");
+			return { h, entered, dispatch };
+		}
+
+		for (const cancel of ["Esc", "newSession"] as const) {
+			it(`${cancel} revokes a ${mode} skill wait and restores both image drafts once`, async () => {
+				const { h, entered, dispatch } = await startSkill();
+				const image = { type: "image" as const, data: "skill-image", mimeType: "image/png" };
+				const newer = { ...image, data: "new-image" };
+				h.ctx.pendingImages = [image];
+				const sending = h.submit(`/skill:fenced ${sentinel} [image 1]`);
+				try {
+					await Promise.race([entered.promise, sending]);
+					expect(h.live.getQueuedMessageEntries()).toHaveLength(1);
+					h.editor.setText("newer [image 1]");
+					h.ctx.pendingImages = [newer];
+					if (cancel === "Esc") h.editor.onEscape?.();
+					const transition = cancel === "newSession" ? h.live.newSession() : undefined;
+					await sending;
+					h.releaseTool.resolve();
+					await transition;
+					expect(h.editor.getText()).toBe(`/skill:fenced ${sentinel} [image 2]\n\nnewer [image 1]`);
+					expect(h.ctx.pendingImages).toEqual([newer, image]);
+					expect(h.live.getQueuedMessageEntries()).toHaveLength(0);
+				} finally {
+					h.releaseTool.resolve();
+					await Promise.all([sending, h.first, h.selection]);
+				}
+				expect(dispatch).not.toHaveBeenCalled();
+			});
+		}
+
+		it(`fences ${mode} skill Enter until selection and delivers the custom message once`, async () => {
+			const { h, entered, dispatch } = await startSkill();
 			const sending = h.submit(`/skill:fenced ${sentinel}`);
 			try {
 				await Promise.race([entered.promise, sending]);
 				expect(h.ctx.showError).not.toHaveBeenCalled();
 				expect(h.live.waitForModelSelection).toHaveBeenCalled();
 				expect(dispatch).not.toHaveBeenCalled();
-				expect(h.live.getQueuedMessageEntries()).toEqual([]);
+				expect(h.live.getQueuedMessageEntries()).toMatchObject([
+					{
+						text: `/skill:fenced ${sentinel}`,
+						label: "Waiting for model switch",
+						mode: mode === "queue" ? "followUp" : "steer",
+					},
+				]);
 			} finally {
 				h.releaseTool.resolve();
 				await Promise.all([sending, h.first, h.selection]);
@@ -690,6 +728,33 @@ describe("pending model switch submissions (#8340)", () => {
 		expect(h.agent.state.messages.some(m => m.role === "user" && JSON.stringify(m.content).includes(sentinel))).toBe(
 			false,
 		);
+	});
+
+	it("rejects SDK edits before withdrawing a pending image prompt and keeps Esc recovery intact", async () => {
+		const h = await start();
+		const image = { type: "image" as const, data: "pending-image", mimeType: "image/png" };
+		const draft = `${sentinel} [image 1]`;
+		h.ctx.pendingImages = [image];
+		const sending = h.submit(draft);
+		try {
+			await h.submitted.promise;
+			const entries = h.live.getQueuedMessageEntries();
+			h.ctx.updateEditorChrome = vi.fn();
+			const ui = new ExtensionUiController(h.ctx);
+			ui.initializeHookRunner(ui.createBackgroundUiContext(), false);
+			const sdkControl = h.runner.createContext().sdkControl!;
+			await expect(
+				sdkControl("queue.message.update", { id: entries[0]!.id, patch: { text: "replacement" } }),
+			).rejects.toMatchObject({ code: "invalid_message" });
+			expect(h.live.getQueuedMessageEntries()).toEqual(entries);
+			h.editor.onEscape?.();
+			await sending;
+			expect(h.editor.getText()).toBe(draft);
+			expect(h.ctx.pendingImages).toEqual([image]);
+		} finally {
+			h.releaseTool.resolve();
+			await Promise.all([sending, h.first, h.selection]);
+		}
 	});
 
 	it("rejects SDK moves of pending rows without changing admission or losing submissions", async () => {
@@ -1099,7 +1164,6 @@ describe("InputController escape behavior", () => {
 		expect(spies.startPendingSubmission.mock.calls[0]?.[0]).toEqual({ text: "hello", images: undefined });
 		expect(spies.startPendingSubmission.mock.calls[0]?.[1]).toEqual({ ownsComposer: true, editor: ctx.editor });
 		expect(spies.onInputCallback).toHaveBeenCalledWith(submission);
-		expect(editor.shouldBypassAutocompleteOnEscape?.()).toBe(true);
 
 		editor.onEscape?.();
 		expect(spies.cancelPendingSubmission).toHaveBeenCalledTimes(1);
@@ -1258,7 +1322,6 @@ describe("InputController escape behavior", () => {
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		expect(editor.shouldBypassAutocompleteOnEscape?.()).toBe(true);
 		editor.onEscape?.();
 
 		expect(spies.handleBtwEscape).toHaveBeenCalledTimes(1);
@@ -1272,7 +1335,6 @@ describe("InputController escape behavior", () => {
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		expect(editor.shouldBypassAutocompleteOnEscape?.()).toBe(true);
 		editor.onEscape?.();
 
 		expect(spies.handleBtwEscape).toHaveBeenCalledTimes(1);
@@ -1288,7 +1350,6 @@ describe("InputController escape behavior", () => {
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		expect(editor.shouldBypassAutocompleteOnEscape?.()).toBe(true);
 		editor.onEscape?.();
 
 		expect(spies.handleBtwEscape).toHaveBeenCalledTimes(1);
@@ -1926,7 +1987,6 @@ describe("InputController escape behavior", () => {
 		expect(spies.abort.mock.calls[1]?.[0]?.silent).toBeUndefined();
 		expect(spies.clearQueue).toHaveBeenCalledTimes(1);
 		expect(editor.getText()).toBe("stop after this");
-		expect(editor.shouldBypassAutocompleteOnEscape?.()).toBe(false);
 	});
 
 	it("treats Esc as a fresh steer consume once the continuation has started", () => {
@@ -2209,13 +2269,15 @@ describe("InputController escape behavior", () => {
 		expect(spies.showStatus).toHaveBeenCalledTimes(2);
 	});
 	it("disarms draft clearing when autocomplete consumes Esc", () => {
-		const { ctx, editor, spies } = createContext();
+		const { ctx, editor, spies, inputListeners } = createContext();
 		const controller = new InputController(ctx);
 		controller.setupKeyHandlers();
 
 		editor.setText("draft");
 		editor.onEscape?.();
-		expect(editor.shouldBypassAutocompleteOnEscape?.()).toBe(false);
+		ctx.ui.getFocusedComponent = () => ctx.editor;
+		Object.assign(editor, { handleInput: () => {}, isShowingAutocomplete: () => true });
+		for (const listener of inputListeners) listener("\x1b");
 		editor.onEscape?.();
 
 		expect(spies.clearEditor).not.toHaveBeenCalled();

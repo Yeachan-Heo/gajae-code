@@ -27,7 +27,6 @@ function pasteTextContext(signal = new AbortController().signal): PasteTextConte
 }
 type FakeEditor = {
 	onEscape?: () => void;
-	shouldBypassAutocompleteOnEscape?: () => boolean;
 	onClear?: () => void;
 	onExit?: () => void;
 	onSuspend?: () => void;

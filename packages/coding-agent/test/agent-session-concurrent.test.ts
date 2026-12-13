@@ -136,6 +136,28 @@ describe("AgentSession concurrent prompt guard", () => {
 	const waitFor = (predicate: () => boolean, timeoutMs = 500): Promise<void> =>
 		waitForCondition(predicate, timeoutMs, { intervalMs: 10 });
 
+	it("withdraws a custom skill without waiting for selection or admitting slash text", async () => {
+		await createSession();
+		const release = Promise.withResolvers<void>();
+		const selection = session.setDefaultModelSelection(session.model!, undefined, {
+			onBeforeMutationAdmissionForTests: () => release.promise,
+		});
+		const skill = session.beginSkillSelectionWait("/skill:test", "steer", [], () => {});
+		try {
+			const waiting = skill.wait();
+			const [row] = session.getQueuedMessageEntries();
+			expect(session.removeQueuedMessageForEditing(row!.id)).toBe("/skill:test");
+			await waiting;
+			expect(skill.close()).toBe("withdrawn");
+			expect(session.getQueuedMessageEntries()).toHaveLength(0);
+		} finally {
+			release.resolve();
+			await selection;
+		}
+		expect(session.agent.snapshotSteering()).toHaveLength(0);
+		expect(session.agent.state.messages).toHaveLength(0);
+	});
+
 	it("refuses send-now without a live run and leaves the selection waiter editable", async () => {
 		await createSession();
 		const release = Promise.withResolvers<void>();

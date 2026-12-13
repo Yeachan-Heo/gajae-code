@@ -2601,6 +2601,7 @@ function extractPermissionLocations(
 type QueuedDisplayEntry = { text: string; tag?: string; sequence: number; message?: AgentMessage };
 
 interface PendingSelectionSubmission {
+	customSkill?: boolean;
 	entry: QueuedDisplayEntry;
 	images: readonly ImageContent[];
 	mode: "steer" | "followUp";
@@ -5632,6 +5633,10 @@ export class AgentSession {
 			this.#sessionTransitionCompletion = completion.promise;
 			this.#resolveSessionTransitionCompletion = completion.resolve;
 			if (kind !== "mcp-control" && kind !== "compact" && kind !== "auto-compaction") {
+				// Custom skills prepare outside prompt admission. Revoke them before transition awaits.
+				for (const pending of this.#pendingSelectionSubmissions.values()) {
+					if (pending.customSkill) pending.controller.abort();
+				}
 				// Fence already-admitted preflight/stream callbacks before transition awaits.
 				// A cancelled transition keeps its scopes valid, but not its aborted work.
 				this.#btwAbortController.abort(new Error("The /btw session was retired."));
@@ -8539,8 +8544,10 @@ export class AgentSession {
 		mode: "steer" | "followUp",
 		refresh: (() => void) | undefined,
 		images: readonly ImageContent[] | undefined,
+		customSkill = false,
 	): PendingSelectionSubmission {
 		const pending: PendingSelectionSubmission = {
+			customSkill,
 			entry: this.#createQueuedDisplayEntry(text),
 			images: images ? [...images] : [],
 			mode,
@@ -16704,6 +16711,31 @@ export class AgentSession {
 		return this.#selectionFenceTail;
 	}
 
+	/** Keep the draft editable through preparation; only its owner can dispatch the built custom message. */
+	beginSkillSelectionWait(
+		text: string,
+		mode: "steer" | "followUp",
+		images: readonly ImageContent[],
+		refresh: () => void,
+	) {
+		const pending = this.#createPendingSelectionSubmission(text, mode, refresh, images, true);
+		const signal = AbortSignal.any([pending.controller.signal, this.#promptPreflightAbortController.signal]);
+		return {
+			signal,
+			wait: async () => {
+				try {
+					await awaitPromptInvocationPreflight(this.waitForModelSelection(), signal);
+				} catch (error) {
+					if (!signal.aborted) throw error;
+				}
+			},
+			close: () => {
+				this.#retirePendingSelectionSubmission(pending);
+				return pending.withdrawn ? "withdrawn" : signal.aborted ? "cancelled" : "ready";
+			},
+		};
+	}
+
 	/** Stable resource ownership identifier for the active prompt run. */
 	get activePromptHandle(): string | undefined {
 		return this.agent.activeResourceRunId;
@@ -20750,6 +20782,29 @@ export class AgentSession {
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
 		options?: SendCustomMessageOptions,
 	): Promise<void> {
+		try {
+			await this.#dispatchCustomMessage(message, options);
+		} catch (error) {
+			// A caller registers a display chip (enqueueCustomMessageDisplay) before it dispatches. A dispatch
+			// that fails before the message is queued leaves that chip with nothing behind it.
+			this.#discardUnboundCustomDisplay(message.details);
+			throw error;
+		}
+	}
+
+	/** Drop the display entries carrying `details`' display tag that no queued message backs. */
+	#discardUnboundCustomDisplay(details: unknown): void {
+		const tag = readPendingDisplayTag(details);
+		if (tag === undefined) return;
+		const unbound = (entry: QueuedDisplayEntry) => entry.tag === tag && entry.message === undefined;
+		this.#steeringMessages = this.#steeringMessages.filter(entry => !unbound(entry));
+		this.#followUpMessages = this.#followUpMessages.filter(entry => !unbound(entry));
+	}
+
+	async #dispatchCustomMessage<T>(
+		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
+		options?: SendCustomMessageOptions,
+	): Promise<void> {
 		this.#assertRecoveryHydrationPromoted();
 		this.#assertExternalSessionIngress();
 		if (options?.preflightSignal?.aborted) throw promptPreflightCancelledError();
@@ -20869,6 +20924,7 @@ export class AgentSession {
 					createDisplayEntry: false,
 					trackExternalFollowUp: false,
 					sdkRunToken: this.#activeSdkRunToken,
+					sdkRunTokenInherited: true,
 					onPromoted: options?.onQueuedPromoted,
 					reservationSignal: options?.preflightSignal,
 				},
@@ -22774,6 +22830,7 @@ export class AgentSession {
 		if (this.isCompacting) return { kind: "refused", reason: "compaction" };
 		const pending = options?.queuedEntryId ? this.#pendingSelectionSubmissions.get(options.queuedEntryId) : undefined;
 		if (pending) {
+			if (pending.customSkill) return { kind: "refused", reason: "duplicate" };
 			// Explicit send-now transfers only this waiter into the current run. Other
 			// submissions retain their selection fence; never abort the predecessor here.
 			if (!pending.waiting && pending.forcedRun !== undefined) return { kind: "refused", reason: "run_bound" };
