@@ -166,7 +166,7 @@ describe.skipIf(process.platform === "win32")("gopls and project .env Go setting
 
 	it("keeps an exported value that only turns a setting off when the project .env repeats it", async () => {
 		const off = { GOPACKAGESDRIVER: "off", GOPROXY: "off", GOTOOLCHAIN: "local" };
-		const declared = { ...off, GOFLAGS: "off" };
+		const declared = { ...off, GOCACHE: "off" };
 		expect((await probeGopls(false, declared, { shell: declared })).gopls).toEqual(off);
 	}, 30_000);
 
@@ -180,9 +180,11 @@ describe.skipIf(process.platform === "win32")("gopls and project .env Go setting
 		GOMODCACHE: "/project/cache",
 		GOPATH: "/project/path",
 		GOPACKAGESDRIVER: "/project/driver",
-		GOFLAGS: "-tags=project -mod=vendor",
+		GOFLAGS: "-tags=project",
+		GOROOT: "/project/root",
+		GOTOOLCHAIN: "go1.27.4-project",
 	};
-	for (const [name, value] of [...Object.entries(LOOKUP_SETTINGS), ["GOFLAGS", "-modfile=local.mod"] as const]) {
+	for (const [name, value] of Object.entries(LOOKUP_SETTINGS)) {
 		it(`turns module lookups off when it drops a project ${name}=${value} the user has not set`, async () => {
 			const shell = { GOPROXY: "https://proxy.example" };
 			const seen = await probeGopls(false, { [name]: value }, name === "GOPROXY" ? {} : { shell });
@@ -193,7 +195,7 @@ describe.skipIf(process.platform === "win32")("gopls and project .env Go setting
 	it("leaves module lookups on when the user has the setting, or the project declares none", async () => {
 		const shell = { GOPRIVATE: "operator.example", GOPROXY: "https://proxy.example" };
 		expect((await probeGopls(false, { GOPRIVATE: "project.example" }, { shell })).gopls).toEqual(shell);
-		const unrelated = { GOFLAGS: "-tags=project -mod=mod", GOOGLE_API_KEY: "project", CC: "/project/cc" };
+		const unrelated = { GOCACHE: "/project/cache", GOOGLE_API_KEY: "project", CC: "/project/cc" };
 		expect((await probeGopls(false, unrelated, { shell })).gopls).toEqual(shell);
 	}, 30_000);
 

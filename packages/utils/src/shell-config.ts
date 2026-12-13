@@ -207,8 +207,11 @@ const GOPLS_ENV_OFF_VALUES = new Map([
 
 /**
  * Settings that can keep a private module path away from Go's public proxy and
- * checksum database: by naming the hosts to ask, or by naming where the modules
- * already are. `GOENV` can name a file that holds the others.
+ * checksum database: by naming the hosts to ask, by naming where the modules
+ * already are, or by changing which imports there are to resolve. `GOENV` names a
+ * file that can hold the others, and so can the `go.env` of the Go installation
+ * that `GOROOT` or `GOTOOLCHAIN` picks. Match names only: `GOFLAGS` alone does this
+ * through `-mod`, `-modfile`, `-overlay` and `-tags`.
  */
 const GO_MODULE_LOOKUP_ENV = new Set([
 	"GOPRIVATE",
@@ -220,14 +223,13 @@ const GO_MODULE_LOOKUP_ENV = new Set([
 	"GOMODCACHE",
 	"GOPATH",
 	"GOPACKAGESDRIVER",
+	"GOFLAGS",
+	"GOROOT",
+	"GOTOOLCHAIN",
 ]);
-
-/** `GOFLAGS` that take modules from a vendor folder or from another go.mod, such as one with local replacements. */
-const GO_LOCAL_MODULE_FLAGS = /-mod(?:=vendor|file=)/;
 
 /** Whether `gopls` may ask a public host about a private module once this project value is dropped. */
 function droppingExposesLookups(key: string, value: string | undefined): boolean {
-	if (key === "GOFLAGS") return GO_LOCAL_MODULE_FLAGS.test(value ?? "");
 	// `GOENV=off` names no file, so dropping it loses no lookup setting.
 	return GO_MODULE_LOOKUP_ENV.has(key) && !(key === "GOENV" && value === "off");
 }
