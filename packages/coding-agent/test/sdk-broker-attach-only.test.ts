@@ -15,6 +15,7 @@ import {
 	SDK_BROKER_AUTOSTART_ENV,
 	startFixtureBrokerWithLeaseForTest,
 } from "../src/sdk/broker/ensure";
+import { SESSION_INDEX_EVENT_VERSION } from "../src/sdk/broker/state-version";
 import { runSdkSessionCli, type SdkSessionCliArgs } from "../src/sdk/cli/session-cli";
 import { SdkClientError } from "../src/sdk/client/client";
 import { AgentDirSessionLifecycleClient, dispatchSpawnGlobal } from "../src/sdk/lifecycle/broker-client";
@@ -54,7 +55,7 @@ async function writeDiscovery(dir: string, overrides: Record<string, unknown>): 
 			version: 1,
 			protocolVersion: 3,
 			packageGeneration: resolveBrokerPackageGeneration(),
-			sessionIndexVersion: 5,
+			sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 			host: "127.0.0.1",
 			port: 1,
 			url: "ws://127.0.0.1:1",

@@ -7,6 +7,7 @@ import type { BrokerDiscovery } from "../src/sdk/broker/discovery";
 import { brokerDiscoveryPath, readBrokerDiscovery } from "../src/sdk/broker/discovery";
 import { brokerOwnerIdentityMatchesForTest, ensureBroker } from "../src/sdk/broker/ensure";
 import { observeProcessIncarnation } from "../src/sdk/broker/process-incarnation";
+import { SESSION_INDEX_EVENT_VERSION } from "../src/sdk/broker/state-version";
 import { SdkClient } from "../src/sdk/client/client";
 
 const currentGeneration = (packageJson as { version: string }).version;
@@ -114,7 +115,7 @@ describe("sdk broker stale-generation fence (#5227)", () => {
 		}
 	});
 
-	test("ensureBroker replaces a live same-package owner predating the v5 index", async () => {
+	test("ensureBroker replaces a live same-package owner missing the session index version", async () => {
 		const agentDir = await fs.mkdtemp(path.join(import.meta.dir, "../.tmp-old-index-"));
 		const broker = new Broker({ agentDir });
 		try {
@@ -123,7 +124,7 @@ describe("sdk broker stale-generation fence (#5227)", () => {
 			expect((await readBrokerDiscovery(agentDir))?.ownerId).toBe(stale.ownerId);
 			const fresh = await ensureBroker({ agentDir });
 			expect(fresh.ownerId).not.toBe(stale.ownerId);
-			expect(fresh.sessionIndexVersion).toBe(5);
+			expect(fresh.sessionIndexVersion).toBe(SESSION_INDEX_EVENT_VERSION);
 			expect(fresh.packageGeneration).toBe(stale.packageGeneration);
 		} finally {
 			await broker.stop().catch(() => {});

@@ -9,6 +9,7 @@ import { AcpAgent } from "../src/modes/acp/acp-agent";
 import type { AcpClientPeer } from "../src/modes/acp/acp-connection";
 import { writeBrokerDiscovery } from "../src/sdk/broker/discovery";
 import { SessionIndex } from "../src/sdk/broker/session-index";
+import { SESSION_INDEX_EVENT_VERSION } from "../src/sdk/broker/state-version";
 import { ACP_PROMPT_INFERENCE_TIMEOUT_MS } from "../src/sdk/prompt-watchdog";
 
 setDefaultTimeout(20_000);
@@ -275,7 +276,7 @@ async function createFixture(
 		version: 1,
 		protocolVersion: 3,
 		packageGeneration: packageJson.version,
-		sessionIndexVersion: 5,
+		sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 		ownerId: "test-owner",
 		pid: process.pid,
 		host: "127.0.0.1",

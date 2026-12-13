@@ -18,6 +18,7 @@ import packageJson from "../../package.json" with { type: "json" };
 import { AcpSdkAdapterError } from "../../src/sdk/acp";
 import { writeBrokerDiscovery } from "../../src/sdk/broker/discovery";
 import { DEFAULT_READINESS_TIMEOUT_MS, MAX_READINESS_TIMEOUT_MS } from "../../src/sdk/broker/startup-budget";
+import { SESSION_INDEX_EVENT_VERSION } from "../../src/sdk/broker/state-version";
 import { type AcpTestClient, connectAcpClient } from "../helpers/acp-client";
 import {
 	type ExactSessionAuthorityFixture,
@@ -193,7 +194,7 @@ describe("ACP production cancellation completion", () => {
 			version: 1,
 			protocolVersion: 3,
 			packageGeneration: packageJson.version,
-			sessionIndexVersion: 5,
+			sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 			ownerId: "test-owner",
 			pid: process.pid,
 			host: "127.0.0.1",
