@@ -1919,6 +1919,29 @@ export type SpawnChildHostLaunch = {
 	terminationStartDeadlineAt: number;
 };
 
+const hostedChildEnvironment = new Set([
+	"PATH",
+	"HOME",
+	"TMPDIR",
+	"TMP",
+	"TEMP",
+	"SYSTEMROOT",
+	"WINDIR",
+	"LANG",
+	"LC_ALL",
+	"TERM",
+]);
+
+function allowHostedChildVariable(name: string): boolean {
+	const key = name.toUpperCase();
+	return (
+		hostedChildEnvironment.has(process.platform === "win32" ? key : name) ||
+		key === "LOCALAPPDATA" ||
+		key === "PROGRAMFILES" ||
+		key === "PROGRAMFILES(X86)"
+	);
+}
+
 export function prepareSpawnChildHostLaunch(
 	broker: Broker,
 	input: {
@@ -1955,10 +1978,7 @@ export function prepareSpawnChildHostLaunch(
 			(entry): entry is [string, string] =>
 				entry[0] !== "GJC_MASTER_CAPABILITY" &&
 				typeof entry[1] === "string" &&
-				(!input.inheritedContext ||
-					["PATH", "HOME", "TMPDIR", "TMP", "TEMP", "SYSTEMROOT", "WINDIR", "LANG", "LC_ALL", "TERM"].includes(
-						entry[0],
-					)),
+				(!input.inheritedContext || allowHostedChildVariable(entry[0])),
 		),
 	);
 	return {
@@ -1968,6 +1988,8 @@ export function prepareSpawnChildHostLaunch(
 		argv: [cmd.file, ...cmd.args],
 		inheritedEnv,
 		env: {
+			// The Broker's ambient opt-ins cannot authorize delivery for a parent-backed child.
+			...(input.inheritedContext ? { GJC_NOTIFY: "off", GJC_NOTIFICATIONS: "0" } : {}),
 			GJC_AGENT_DIR: broker.settings.agentDir,
 			GJC_CODING_AGENT_DIR: broker.settings.agentDir,
 			GJC_SESSION_ID: childId,

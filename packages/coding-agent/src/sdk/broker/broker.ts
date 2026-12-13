@@ -2252,7 +2252,6 @@ export class Broker {
 		let owner = false;
 		let response: BrokerResponse = error("spawn_failed", "Parent spawn admission failed.");
 		try {
-			this.parentConnections.bindChild(parent.connection, parent.lease, lifecycleIdentity);
 			response = await this.#driveVerifiedSpawn(lifecycleIdentity, admission, inFlight, value => {
 				owner = value;
 			});
@@ -2324,7 +2323,7 @@ export class Broker {
 		}
 		const authority = this.#spawnAuthority?.authority(claim.lifecycleIdentity);
 		const pin = authority && spawnPinFromAuthority(authority);
-		if (!pin || authority?.ownerKind !== "parent" || authority.closeState !== "active")
+		if (!pin || !authority || !this.parentConnections.owns(authority) || authority.closeState !== "active")
 			return error("not_owned", "Child authority is unavailable or closing.");
 		if (operation === "subsession.child") return { ok: true, result: { pin } };
 		const turns = this.#parentTurns.get(claim.lifecycleIdentity) ?? new Map<string, string>();
@@ -2403,7 +2402,8 @@ export class Broker {
 			return error("not_owned", "Child is not owned by this parent connection.");
 		}
 		const authority = this.#spawnAuthority?.authority(claim.lifecycleIdentity);
-		if (authority?.ownerKind !== "parent") return error("not_owned", "Child authority is unavailable.");
+		if (!authority || !this.parentConnections.owns(authority))
+			return error("not_owned", "Child authority is unavailable.");
 		let closing = this.#parentCloses.get(claim.lifecycleIdentity);
 		if (!closing) {
 			closing = this.#closeSpawnAuthority(claim.lifecycleIdentity);
@@ -2441,7 +2441,8 @@ export class Broker {
 			return error("stale_turn", "The requested run is not this child's owned seed.");
 		const authority = this.#spawnAuthority?.authority(claim.lifecycleIdentity);
 		const pin = authority && spawnPinFromAuthority(authority);
-		if (!pin || authority?.ownerKind !== "parent") return error("not_owned", "Child authority is unavailable.");
+		if (!pin || !authority || !this.parentConnections.owns(authority))
+			return error("not_owned", "Child authority is unavailable.");
 		return await this.#abortParentSeed(lease, pin, input.commandId as string, input.turnId as string, connection);
 	}
 
@@ -2678,6 +2679,14 @@ export class Broker {
 			if (decision.claim.substrateProof !== undefined && decision.claim.authorityRef === undefined)
 				return await this.#reconcileUncertainRegistration(lifecycleIdentity, decision.claim);
 			return error("terminal_uncertain", "session.spawn outcome is uncertain");
+		}
+		// A durable request match cannot transfer an existing child to another socket.
+		if (admission.parent && decision.claim.authorityRef) {
+			const persisted = authority.authority(lifecycleIdentity);
+			if (!persisted || !this.parentConnections.owns(persisted))
+				return error("not_owned", "Child authority is unavailable.");
+			const lease = this.parentConnections.childLease(admission.parent.connection, lifecycleIdentity);
+			if (lease !== admission.parent.lease) return error("not_owned", "Child belongs to another lease.");
 		}
 		if (decision.kind === "terminal") return this.#spawnTerminalResponse(decision.claim);
 		if (decision.kind === "replay") return await this.#reconcileSpawnReplay(lifecycleIdentity, decision.claim);
@@ -3296,7 +3305,9 @@ export class Broker {
 		let contextInstallationPending = false;
 		try {
 			if (current.state === "prepared") {
-				admission.parent?.lease.assertCurrent(admission.parent.connection);
+				// Only an exclusively owned, pre-launch claim may create a binding.
+				if (admission.parent)
+					this.parentConnections.bindChild(admission.parent.connection, admission.parent.lease, lifecycleIdentity);
 				const prep = prepareSpawnChildHostLaunch(this, {
 					cwd: admission.cwd,
 					...(admission.parent
@@ -3351,7 +3362,9 @@ export class Broker {
 					cwd: prep.cwd,
 					argv: prep.argv,
 					inheritedEnv: prep.inheritedEnv,
-					env: prep.env,
+					env: admission.parent
+						? { ...prep.env, GJC_SPAWNED_BY_SESSION: admission.parent.lease.host.ownerSessionId }
+						: prep.env,
 				});
 				if (launched.ok) launchedProof = launched.proof;
 				if (!launched.ok) {
@@ -4177,6 +4190,16 @@ export class Broker {
 		if (!store) return;
 		for (const claim of store.claims()) {
 			try {
+				// Parent grants cannot resume after restart. Launch requires a durable
+				// substrate_starting transition, so only prepared proves no effect.
+				if (claim.state === "prepared" && claim.parentRootSessionId !== undefined) {
+					await store.persistTransition(claim.lifecycleIdentity, {
+						claimId: claim.claimId,
+						from: "prepared",
+						to: "closed",
+					});
+					continue;
+				}
 				if (claim.state === "substrate_starting") {
 					await store.persistTransition(claim.lifecycleIdentity, {
 						claimId: claim.claimId,

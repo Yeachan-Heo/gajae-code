@@ -90,6 +90,8 @@ for (const enabled of [false, true]) {
 		const options = await captureLifecycleOptions(undefined, enabled);
 		expect(options.inheritedContext?.installed).toBe(false);
 		expect(options.enableMcpAutoload).toBe(enabled);
+		expect(options.notificationHostModeSupported).toBe(false);
+		expect(options.sdkHostModeSupported).not.toBe(false);
 	});
 }
 
@@ -101,6 +103,7 @@ test("lifecycle session prompt ends with the user append system prompt file", as
 
 	const options = await captureLifecycleOptions(appendFile);
 
+	expect(options.notificationHostModeSupported).not.toBe(false);
 	expect(typeof options.systemPrompt).toBe("function");
 	const build = options.systemPrompt as (defaultPrompt: string[]) => string[];
 	expect(build(["base prompt", "context"])).toEqual(["base prompt", "context", "Address the user as Captain."]);

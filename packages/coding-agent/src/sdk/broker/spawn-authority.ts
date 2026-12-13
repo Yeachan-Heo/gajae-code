@@ -480,7 +480,12 @@ export function isSpawnAuthorityV1(value: unknown): value is SpawnAuthorityV1 {
 function hasClaimStateShape(claim: SpawnClaimV2): boolean {
 	switch (claim.state) {
 		case "prepared":
-			return claim.childId === undefined && claim.seed === undefined && claim.authorityRef === undefined;
+			return (
+				claim.childId === undefined &&
+				claim.substrateProof === undefined &&
+				claim.seed === undefined &&
+				claim.authorityRef === undefined
+			);
 		case "substrate_starting":
 			return claim.childId !== undefined && claim.seed === undefined && claim.authorityRef === undefined;
 		case "authority_active":

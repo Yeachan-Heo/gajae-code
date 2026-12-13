@@ -33,10 +33,11 @@ const temporary = trackTempDirs();
 async function fixture(
 	mode: "supported" | "unsupported" | "missing" = "supported",
 	persistent: boolean | "bootstrap" = false,
+	existingRoot?: string,
 ) {
-	const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-admission-"));
+	const root = existingRoot ?? (await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-admission-")));
 	const cwd = path.join(root, "workspace");
-	await fs.mkdir(cwd);
+	await fs.mkdir(cwd, { recursive: true });
 	const auth = await AuthStorage.create(getAgentDbPath(root));
 	await auth.set("fixture", { type: "api_key", key: "persisted-fixture-key" });
 	await Bun.write(
@@ -901,6 +902,58 @@ describe("connection-owned parent spawn admission", () => {
 		}
 	});
 
+	it("does not transfer an accepted child to a fresh lease on conflicting replay after restart", async () => {
+		const first = await fixture();
+		try {
+			await first.spawn();
+		} finally {
+			await first.dispose();
+		}
+		const resumed = await fixture("supported", false, first.root);
+		try {
+			const authority = (await resumed.store()).listAuthorities()[0]!;
+			expect(authority.closeState).toBe("active");
+			await expect(resumed.spawn()).rejects.toMatchObject({ code: "idempotency_conflict" });
+			expect(() =>
+				resumed.broker.parentConnections.childLease(resumed.connection, authority.lifecycleIdentity),
+			).toThrow();
+			for (const operation of ["subsession.child", "subsession.close"])
+				await expect(resumed.owner.global(operation, { sessionId: first.childId })).rejects.toMatchObject({
+					code: "not_owned",
+				});
+			expect(resumed.counts).toEqual({ launches: 0, seeds: 0, closes: 0 });
+		} finally {
+			await resumed.dispose();
+		}
+	});
+
+	it("releases only proven pre-launch parent reservations on startup before enforcing capacity", async () => {
+		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-recovery-"));
+		const store = new SpawnAuthorityStore(root, await getBrokerIdentityKey(root));
+		await store.open();
+		const mac = "a".repeat(64);
+		await store.claimOrJoin("master", mac, mac);
+		for (let i = 0; i < HOSTED_CHILDREN_PER_ROOT; i++)
+			await store.claimOrJoin(`slot-${i}`, mac, mac, "parent-session");
+		await store.persistTransition("slot-0", {
+			claimId: store.claim("slot-0")!.claimId,
+			from: "prepared",
+			to: "substrate_starting",
+			childId: "possibly-launched",
+		});
+		const f = await fixture("supported", false, root);
+		try {
+			const claims = (await f.store()).claims();
+			expect(claims.find(c => c.lifecycleIdentity === "master")?.state).toBe("prepared");
+			expect(claims.find(c => c.lifecycleIdentity === "slot-0")?.state).toBe("uncertain");
+			expect(claims.filter(c => c.state === "closed")).toHaveLength(HOSTED_CHILDREN_PER_ROOT - 1);
+			for (let i = 1; i < HOSTED_CHILDREN_PER_ROOT; i++) await f.spawn(`replacement-${i}`);
+			await expect(f.spawn("excess")).rejects.toMatchObject({ code: "capacity" });
+		} finally {
+			await f.dispose();
+		}
+	});
+
 	it("serializes root reservations across concurrent admissions and reopen; closing retains its slot", async () => {
 		const f = await fixture();
 		try {
@@ -1245,10 +1298,32 @@ describe("connection-owned parent spawn admission", () => {
 
 	it("uses an allowlisted environment for the actual child process, not Broker ambient auth", async () => {
 		const f = await fixture();
-		const previous = process.env.GJC_PARENT_ADMISSION_DUMMY_CREDENTIAL;
+		const installPaths = {
+			LOCALAPPDATA: "D:\\Managed Profile\\Local",
+			ProgramFiles: "D:\\Applications",
+			"ProgramFiles(x86)": "D:\\Applications (x86)",
+		};
+		const ambient = {
+			...installPaths,
+			GJC_PARENT_ADMISSION_DUMMY_CREDENTIAL: "broker-ambient-secret",
+			GJC_NOTIFY: "off",
+			GJC_NOTIFICATIONS: "1",
+			GJC_NOTIFICATIONS_TOKEN: "broker-only-token",
+			GJC_SPAWNED_BY_SESSION: "unrelated-ancestor",
+			PUPPETEER_EXECUTABLE_PATH: "broker-only-browser",
+		};
+		const previous = Object.keys(ambient).map(key => [key, process.env[key]] as const);
 		try {
-			process.env.GJC_PARENT_ADMISSION_DUMMY_CREDENTIAL = "broker-ambient-secret";
+			Object.assign(process.env, ambient);
 			await f.spawn();
+			expect(f.environment).toMatchObject({
+				...installPaths,
+				GJC_NOTIFY: "off",
+				GJC_NOTIFICATIONS: "0",
+				GJC_SPAWNED_BY_SESSION: "parent-session",
+			});
+			expect(f.environment.GJC_NOTIFICATIONS_TOKEN).toBeUndefined();
+			expect(f.environment.PUPPETEER_EXECUTABLE_PATH).toBeUndefined();
 			expect(f.environment.GJC_PARENT_ADMISSION_DUMMY_CREDENTIAL).toBeUndefined();
 			const probe = Bun.spawn(
 				[
@@ -1261,8 +1336,10 @@ describe("connection-owned parent spawn admission", () => {
 			expect(await new Response(probe.stdout).json()).toEqual({ credential: null, auth: null });
 			expect(await probe.exited).toBe(0);
 		} finally {
-			if (previous === undefined) delete process.env.GJC_PARENT_ADMISSION_DUMMY_CREDENTIAL;
-			else process.env.GJC_PARENT_ADMISSION_DUMMY_CREDENTIAL = previous;
+			for (const [key, value] of previous) {
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			}
 			await f.dispose();
 		}
 	});

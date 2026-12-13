@@ -1283,7 +1283,10 @@ export async function runSessionHost(
 				const sessionOptions: Parameters<typeof createLifecycleSession>[0] = {
 					inheritedContext,
 					// The full context arrives after registration, too late to prevent MCP connections.
-					...(inheritedContext ? { enableMcpAutoload: inheritedContext.enableMcpAutoload } : {}),
+					// Deny managed delivery without disabling the SDK lifecycle identity stream.
+					...(inheritedContext
+						? { enableMcpAutoload: inheritedContext.enableMcpAutoload, notificationHostModeSupported: false }
+						: {}),
 					cwd,
 					agentDir,
 					ephemeral: request.ephemeral,
