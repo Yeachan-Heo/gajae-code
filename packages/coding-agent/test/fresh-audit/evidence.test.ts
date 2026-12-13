@@ -23,7 +23,8 @@ import {
 	resolveUserRequestImages,
 } from "../../src/fresh-audit/evidence";
 import { createSecretObfuscator } from "../../src/secrets";
-import type { SessionEntry } from "../../src/session/session-manager";
+import { SKILL_PROMPT_MESSAGE_TYPE } from "../../src/session/messages";
+import type { CustomMessageEntry, SessionEntry } from "../../src/session/session-manager";
 
 let counter = 0;
 function entry(message: AgentMessage): SessionEntry {
@@ -39,6 +40,21 @@ function entry(message: AgentMessage): SessionEntry {
 
 function user(text: string, extra: Record<string, unknown> = {}): AgentMessage {
 	return { role: "user", content: text, timestamp: 1, ...extra } as AgentMessage;
+}
+
+function skillEntry(details: unknown, extra: Partial<CustomMessageEntry> = {}): CustomMessageEntry {
+	return {
+		type: "custom_message",
+		customType: SKILL_PROMPT_MESSAGE_TYPE,
+		attribution: "user",
+		display: true,
+		details,
+		content: "GENERATED_SKILL_BODY",
+		id: `e${++counter}`,
+		parentId: null,
+		timestamp: new Date(0).toISOString(),
+		...extra,
+	};
 }
 
 function assistant(content: unknown[]): AgentMessage {
@@ -174,6 +190,97 @@ describe("fresh-audit evidence bundle", () => {
 			"Make the export render charts/summary.png correctly",
 			"Still broken, the chart is blank",
 		]);
+	});
+
+	it("recovers only user-attributed skill metadata and images with matching argument labels", () => {
+		const text = (text: string) => ({ type: "text" as const, text });
+		const first = { type: "image" as const, data: PNG_A.replace(/=+$/, ""), mimeType: "image/png" };
+		const second = { ...first, data: PNG_B };
+		const args = 'match [image 8], then [image 2], [image 8], source="notes/[image 3]" [image 4] [image 5] [image 6]';
+		const invocation = { name: "demo", args };
+		const requests = extractUserRequests([
+			skillEntry(invocation, { attribution: "agent" }),
+			skillEntry(invocation, { attribution: undefined }),
+			skillEntry(invocation, { customType: "handoff" }),
+			skillEntry(null),
+			skillEntry({ args: "missing name" }),
+			skillEntry({ name: "not a command", args }),
+			skillEntry({ name: "demo", args: { goal: "not an argument string" } }),
+			skillEntry(invocation, {
+				content: [
+					text("[image 6]"), // The first block is generated text, never an image label.
+					first,
+					text("[image 2]"),
+					second,
+					text("[image 8]"),
+					first,
+					text("[image 8]"),
+					second, // duplicate label
+					text("[image 3]"),
+					first, // only in a quoted source path
+					text("[image 4]"),
+					{ ...first, data: "not base64" },
+					text("[image 5]"),
+					{ ...first, mimeType: "text/plain" },
+				],
+			}),
+			skillEntry({ name: "bare" }),
+			entry(user("continue")),
+		]);
+		expect(requests).toEqual({
+			entries: [
+				{ index: 1, text: `/skill:demo ${args}`, pendingImages: [first, second] },
+				{ index: 2, text: "/skill:bare" },
+				{ index: 3, text: "continue" },
+			],
+			omitted: 0,
+		});
+	});
+
+	it("masks and bounds skill arguments without losing image selection or stable request hashes", async () => {
+		const secret = 'private"skill\\argument';
+		const obfuscator = createSecretObfuscator([{ type: "plain", content: secret }]);
+		const redact = (text: string) => obfuscator.obfuscate(text.replace(/^\[image 2\]/, "[masked image label]"));
+		const prefix = `[image 2] ${"x".repeat(15_940)}`;
+		const args = `${prefix}${secret}${"y".repeat(64)}`;
+		const image = { type: "image" as const, data: PNG_A, mimeType: "image/png" };
+		const options = {
+			sessionId: "s1",
+			cwd: "/work",
+			entries: [
+				skillEntry(
+					{ name: "demo", args },
+					{
+						content: [{ type: "text", text: "GENERATED_SKILL_BODY" }, { type: "text", text: "[image 2]" }, image],
+					},
+				),
+				entry(
+					user("", {
+						content: [
+							{ type: "text", text: "ordinary" },
+							{ type: "text", text: "[image 2]" },
+						],
+					}),
+				),
+			],
+			redact,
+		};
+		const first = await collectEvidenceBundle({ ...options, images: memoryStore(1) });
+		const second = await collectEvidenceBundle({ ...options, images: memoryStore(40) });
+		const beforeSecret = `/skill:demo ${redact(prefix)}`;
+		expect(first.bundle.userRequests.entries).toEqual([
+			{
+				index: 1,
+				text: beforeSecret,
+				truncatedChars: redact(args).length - redact(prefix).length,
+				images: [refFor(PNG_A, "artifact://1")],
+			},
+			{ index: 2, text: "ordinary\n[masked image label]" },
+		]);
+		expect(first.attachments).toEqual([image]);
+		expect(second.bundle.userRequests.entries[0].images).toEqual([refFor(PNG_A, "artifact://40")]);
+		expect(second.evidenceHash).toBe(first.evidenceHash);
+		expect(second.bundleHash).not.toBe(first.bundleHash);
 	});
 
 	it("strips assistant prose, thinking, redacted thinking, and model-authored custom messages", () => {

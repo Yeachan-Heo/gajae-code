@@ -11,6 +11,7 @@ import { Settings } from "../../src/config/settings";
 import type { ExtensionAPI, ToolCallEvent, ToolCallEventResult } from "../../src/extensibility/extensions/types";
 import * as constrainedHooksModule from "../../src/extensibility/gjc-plugins/constrained-hooks";
 import * as pluginAdaptersModule from "../../src/extensibility/gjc-plugins/runtime-adapters";
+import type { Skill } from "../../src/extensibility/skills";
 import {
 	type CriticRunner,
 	FRESH_AUDIT_OUTPUT_SCHEMA,
@@ -28,6 +29,7 @@ import type { InternalUrl } from "../../src/internal-urls/types";
 import { buildMemoryToolDeveloperInstructions, getMemoryRoot } from "../../src/memories";
 import { resolveMemoryBackendId } from "../../src/memory-backend/resolve";
 import { CommandController } from "../../src/modes/controllers/command-controller";
+import { InputController } from "../../src/modes/controllers/input-controller";
 import { setThemeInstance } from "../../src/modes/theme/theme";
 import type { InteractiveModeContext } from "../../src/modes/types";
 import { AgentRegistry } from "../../src/registry/agent-registry";
@@ -38,6 +40,7 @@ import { AgentSession, type AgentSessionEvent } from "../../src/session/agent-se
 import { ArtifactManager } from "../../src/session/artifacts";
 import { AuthStorage } from "../../src/session/auth-storage";
 import { ManagedSessionDescendantStore } from "../../src/session/internal/managed-session-storage";
+import { SKILL_PROMPT_MESSAGE_TYPE } from "../../src/session/messages";
 import { SessionManager } from "../../src/session/session-manager";
 import {
 	BUILTIN_SLASH_COMMAND_DEFS,
@@ -1123,6 +1126,147 @@ describe("fresh-audit publication and sharing", () => {
 	function view(choose: (options: string[]) => string | undefined | Promise<string | undefined>) {
 		return freshAuditCommandView(ctx, choose);
 	}
+
+	const skillBody = "GENERATED_RENDERER_SKILL_BODY";
+	const skillCommand = "/skill:renderer-audit-fixture";
+
+	async function submitSkill(args: string, pendingImages: ImageContent[] = []) {
+		const filePath = path.join(ctx.tempDir, "renderer-audit-fixture.md");
+		await Bun.write(filePath, skillBody);
+		const skill: Skill = {
+			name: "renderer-audit-fixture",
+			description: "Fixture skill for chart rendering",
+			filePath,
+			baseDir: ctx.tempDir,
+			source: "test",
+		};
+		const text = `${skillCommand} ${args}`;
+		const showError = vi.fn();
+		const showWarning = vi.fn();
+		const tui = {
+			editor: { getText: () => text, addToHistory: vi.fn(), setText: vi.fn() },
+			hasActiveBtw: () => false,
+			pendingImages,
+			session: ctx.session,
+			sessionManager: ctx.sessionManager,
+			settings: ctx.session.settings,
+			showError,
+			showWarning,
+			skillCommands: new Map([[`skill:${skill.name}`, skill]]),
+		} as unknown as InteractiveModeContext;
+		await new InputController(tui).submitText(text, { ownsComposer: true, editor: tui.editor });
+		expect(showError).not.toHaveBeenCalled();
+		expect(showWarning).not.toHaveBeenCalled();
+		const persisted = ctx.sessionManager
+			.getBranchForFidelity()
+			.findLast(item => item.type === "custom_message" && item.customType === SKILL_PROMPT_MESSAGE_TYPE);
+		expect(persisted).toMatchObject({ attribution: "user", details: { name: skill.name, args } });
+		expect(JSON.stringify(persisted)).toContain(skillBody);
+		mock.reset();
+	}
+
+	it("audits a TUI skill invocation alone and keeps its user arguments before a later continue", async () => {
+		const args = "Fix the blank renderer\nCompare  both versions.";
+		const goal = `${skillCommand} ${args}`;
+		await submitSkill(args);
+		const first = await runFreshAudit(ctx.session);
+		expect(first.record.bundle.userRequests.entries).toEqual([{ index: 1, text: goal }]);
+		const firstWire = JSON.stringify(mock.calls[0]?.context.messages);
+		expect(firstWire).toContain("Compare  both versions.");
+		expect(firstWire).not.toContain(skillBody);
+		expect(await readArtifact(ctx.session, first.artifact)).not.toContain(skillBody);
+
+		await ctx.session.prompt("continue");
+		const next = await runFreshAudit(ctx.session);
+		const record = await loadFreshAuditRecord(ctx.session, next.artifact);
+		expect(record.bundle.userRequests.entries).toEqual([
+			{ index: 1, text: goal },
+			{ index: 2, text: "continue" },
+		]);
+		expect(record.bundle.priorAudit?.delta.changedSections).toEqual(["userRequests"]);
+	});
+
+	it("audits only the TUI skill images named by its arguments and applies both image refusals", async () => {
+		const second = { ...IMAGE, data: Buffer.from("other-mockup-png").toString("base64") };
+		const unused = { ...IMAGE, data: Buffer.from("unused-mockup-png").toString("base64") };
+		await submitSkill("Compare [image 2] with [image 1] and revisit [image 2]", [IMAGE, second, unused]);
+
+		ctx.session.settings.set("images.blockImages", true);
+		await expect(runFreshAudit(ctx.session)).rejects.toThrow("images.blockImages");
+		ctx.session.settings.set("images.blockImages", false);
+		const obfuscator = createSecretObfuscator([{ type: "plain", content: "[image 2]" }]);
+		const original = ctx.session.secretObfuscator;
+		Object.defineProperty(ctx.session, "secretObfuscator", { get: () => obfuscator, configurable: true });
+		await expect(runFreshAudit(ctx.session)).rejects.toThrow("configured secrets are masked");
+		expect(mock.calls).toHaveLength(0);
+		noPublication();
+		Object.defineProperty(ctx.session, "secretObfuscator", { get: () => original, configurable: true });
+
+		const { artifact } = await runFreshAudit(ctx.session);
+		const record = await loadFreshAuditRecord(ctx.session, artifact);
+		const refs = record.bundle.userRequests.entries[0]?.images ?? [];
+		expect(refs).toHaveLength(2);
+		expect(await Promise.all(refs.map(ref => readArtifact(ctx.session, ref.artifact)))).toEqual([
+			second.data,
+			IMAGE.data,
+		]);
+		expect(firstWireContent()?.filter(block => block.type === "image")).toEqual([second, IMAGE]);
+		expect(JSON.stringify(mock.calls[0]?.context.messages)).not.toContain(skillBody);
+	});
+
+	it("does not audit malformed or non-user skill entries as the session goal", async () => {
+		ctx.sessionManager.appendCustomMessageEntry(
+			SKILL_PROMPT_MESSAGE_TYPE,
+			"User: GENERATED_ARG_NOT_USER_TEXT",
+			true,
+			{ name: "renderer-audit-fixture", args: { goal: "not a string" } },
+			"user",
+		);
+		ctx.sessionManager.appendCustomMessageEntry(SKILL_PROMPT_MESSAGE_TYPE, "AGENT_SKILL_CONTENT", true, {
+			name: "renderer-audit-fixture",
+			args: "agent chose this",
+		});
+		ctx.sessionManager.appendCustomMessageEntry(
+			"handoff",
+			"UNRELATED_CUSTOM_CONTENT",
+			true,
+			{ name: "renderer-audit-fixture", args: "looks like a skill" },
+			"user",
+		);
+		await expect(runFreshAudit(ctx.session)).rejects.toThrow("no user request");
+		expect(mock.calls).toHaveLength(0);
+		noPublication();
+
+		ctx.sessionManager.appendCustomMessageEntry(
+			SKILL_PROMPT_MESSAGE_TYPE,
+			[
+				{ type: "text", text: "GENERATED_MALFORMED_IMAGE_PROMPT" },
+				IMAGE, // unlabelled
+				{ type: "text", text: "[image 1]" },
+				{ ...IMAGE, data: "not base64" },
+			],
+			true,
+			{ name: "renderer-audit-fixture", args: "Review [image 1]" },
+			"user",
+		);
+		await ctx.session.prompt("continue");
+		mock.reset();
+		const { record } = await runFreshAudit(ctx.session);
+		expect(record.bundle.userRequests.entries).toEqual([
+			{ index: 1, text: `${skillCommand} Review [image 1]` },
+			{ index: 2, text: "continue" },
+		]);
+		expect(firstWireContent()?.filter(block => block.type === "image")).toEqual([]);
+		const wire = JSON.stringify(mock.calls[0]?.context.messages);
+		for (const content of [
+			"GENERATED_ARG_NOT_USER_TEXT",
+			"AGENT_SKILL_CONTENT",
+			"UNRELATED_CUSTOM_CONTENT",
+			"GENERATED_MALFORMED_IMAGE_PROMPT",
+		]) {
+			expect(wire).not.toContain(content);
+		}
+	});
 
 	it("audits a request that compaction moved to cold storage by its original text", async () => {
 		const goal = `keep original goal ${"x".repeat(2048)}`;
