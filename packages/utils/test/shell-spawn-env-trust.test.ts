@@ -83,6 +83,7 @@ type Probe = Record<
 	PROJECT_DYNAMIC_BASH_ENV: boolean;
 	PROJECT_HAS_BASH_ENV_VALUE: boolean;
 	NPM_NODE_OPTIONS_NAMES: string[];
+	GOPLS: Record<"win32" | "linux", Record<string, string | undefined>>;
 };
 
 const trustDirs = createTrustTempDirs("gjc-spawn-env-trust-");
@@ -400,6 +401,24 @@ describe("bash spawn env tool configuration programs", () => {
 			});
 		});
 	}
+
+	// Go finds its settings file and build cache in these when `GOENV` and `GOCACHE` are unset.
+	it("does not let a project pick the directories of gopls' Go settings and build cache", async () => {
+		const directories = { APPDATA: "./appdata", LOCALAPPDATA: "./localappdata", XDG_CACHE_HOME: "./cache" };
+		const declared = Object.entries(directories)
+			.map(([name, value]) => `${name}=${value}\n`)
+			.join("");
+		const unset = { APPDATA: "", LOCALAPPDATA: "", XDG_CACHE_HOME: "", GOPROXY: "" };
+		for (const autoload of [true, false]) {
+			const { GOPLS } = await probeIn(projectDir(declared), autoload, unset);
+			// On Windows the project's settings file may have kept private modules off public hosts.
+			expect(GOPLS.win32).toEqual({ GOPROXY: "off" });
+			expect(GOPLS.linux).toEqual({ GOPROXY: "" });
+		}
+		const exported = { APPDATA: "/user/appdata", LOCALAPPDATA: "/user/localappdata", XDG_CACHE_HOME: "/user/cache" };
+		const { GOPLS } = await probeIn(projectDir(declared), true, { ...exported, GOPROXY: "" });
+		expect(GOPLS.win32).toEqual({ ...exported, GOPROXY: "" });
+	});
 
 	// npm reads `npm_config_*` in any case and treats `-` like `_`, so every
 	// spelling a dotenv file can declare must be dropped, not just the two

@@ -172,6 +172,14 @@ export function projectSafeSpawnEnv(): Record<string, string> {
 const GO_TOOLCHAIN_ENV = /^(?:GO|CGO_|(?:CC|CXX|FC|AR|GCCGO|PKG_CONFIG)$)/;
 
 /**
+ * Directories Go derives a setting from when the setting itself is absent: its
+ * settings file (`GOENV`) from `APPDATA` on Windows, and its build cache
+ * (`GOCACHE`), which holds tools that Go runs, from `LOCALAPPDATA` on Windows and
+ * `XDG_CACHE_HOME` elsewhere. `HOME` and `XDG_CONFIG_HOME` are in the shared filter.
+ */
+const GO_DIRECTORY_ENV = new Set(["APPDATA", "LOCALAPPDATA", "XDG_CACHE_HOME"]);
+
+/**
  * Settings a project may still give `gopls`: the build target and how the
  * workspace is laid out. Keep settings out that name a program, a directory, a
  * compiler flag, a toolchain, or where modules come from and how they are verified.
@@ -238,7 +246,9 @@ const GO_LOOKUP_NEUTRAL_VALUES = new Map([
 ]);
 
 /** Whether `gopls` may ask a public host about a private module once this project value is dropped. */
-function droppingExposesLookups(key: string, value: string | undefined): boolean {
+function droppingExposesLookups(key: string, value: string | undefined, platform: NodeJS.Platform): boolean {
+	// Only on Windows does it hold the settings file, as a `GOENV` file does.
+	if (key === "APPDATA") return platform === "win32";
 	return GO_MODULE_LOOKUP_ENV.has(key) && !GO_LOOKUP_NEUTRAL_VALUES.get(key)?.includes(value ?? "");
 }
 
@@ -259,16 +269,17 @@ const GO_MODULE_LOOKUPS_OFF = {
  * the project's. When a setting that may have kept lookups private is dropped and
  * the user has none, `gopls` looks no module up.
  */
-export function projectSafeGoplsEnv(): Record<string, string> {
+export function projectSafeGoplsEnv(platform: NodeJS.Platform = process.platform): Record<string, string> {
 	const env = projectSafeSpawnEnv();
-	const denies = (key: string) => GO_TOOLCHAIN_ENV.test(key) && !PROJECT_ALLOWED_GOPLS_ENV.has(key);
+	const denies = (key: string) =>
+		GO_DIRECTORY_ENV.has(key) || (GO_TOOLCHAIN_ENV.test(key) && !PROJECT_ALLOWED_GOPLS_ENV.has(key));
 	let lookupsOff = false;
 	for (const name of projectDeclaredNames(env, denies)) {
 		const key = canonicalEnvKey(name);
 		const trusted = $credentialEnv(name);
 		if (trusted !== undefined) env[name] = trusted;
 		else if (env[name] !== GOPLS_ENV_OFF_VALUES.get(key)) {
-			if (droppingExposesLookups(key, env[name])) lookupsOff = true;
+			if (droppingExposesLookups(key, env[name], platform)) lookupsOff = true;
 			delete env[name];
 		}
 	}
