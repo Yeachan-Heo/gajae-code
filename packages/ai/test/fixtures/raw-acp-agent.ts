@@ -34,8 +34,12 @@ const CLIENT_CALLS: ReadonlyArray<[label: string, method: string, params: object
 	["_vendor/unknown", "_vendor/unknown", {}],
 ];
 
+function encode(...frames: object[]): string {
+	return frames.map(frame => `${JSON.stringify({ jsonrpc: "2.0", ...frame })}\n`).join("");
+}
+
 function write(...frames: object[]): void {
-	process.stdout.write(frames.map(frame => `${JSON.stringify({ jsonrpc: "2.0", ...frame })}\n`).join(""));
+	process.stdout.write(encode(...frames));
 }
 
 function textChunk(text: string): object {
@@ -51,8 +55,13 @@ function textChunk(text: string): object {
 let promptId: number | string | undefined;
 const answers: Record<string, unknown> = {};
 
+/** The updates and the prompt response, in the one write that sends them together. */
+function promptReply(...texts: string[]): string {
+	return encode(...texts.map(textChunk), { id: promptId, result: { stopReason: "end_turn" } });
+}
+
 function finishPrompt(...texts: string[]): void {
-	write(...texts.map(textChunk), { id: promptId, result: { stopReason: "end_turn" } });
+	process.stdout.write(promptReply(...texts));
 }
 
 function handle(frame: Frame): void {
@@ -75,8 +84,10 @@ function handle(frame: Frame): void {
 			if (scenario === "client-calls")
 				write(...CLIENT_CALLS.map(([, method, params], id) => ({ id, method, params })));
 			else if (scenario === "burst-exit") {
-				finishPrompt(...Array<string>(BURST_EXIT_UPDATES).fill("x"));
-				process.exit(0);
+				// The exit waits for the write. A reply this size is larger than the child's
+				// stdout takes at once on Linux, and an exit that follows the write directly
+				// drops the rest unless the client was already reading: no response reaches it.
+				process.stdout.write(promptReply(...Array<string>(BURST_EXIT_UPDATES).fill("x")), () => process.exit(0));
 			} else if (scenario === "killed") {
 				process.stderr.write("boom detail\n");
 				write(textChunk("partial"));

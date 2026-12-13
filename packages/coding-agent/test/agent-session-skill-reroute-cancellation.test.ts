@@ -412,52 +412,55 @@ test.serial("preserves follow-up delivery options when an inline skill reroutes 
 	expect(resetFallbackBudget).toHaveBeenCalled();
 });
 
-test.serial("enforces plan-mode decisions after an inline skill turn", async () => {
-	tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-skill-plan-mode-reroute-"));
-	const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
-	authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
-	authStorage.setRuntimeApiKey("anthropic", "test-key");
-	const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"));
-	const askTool = makeTool("ask");
-	const resolveTool = makeTool("resolve");
-	const mock = createMockModel({
-		responses: [{ content: ["skill complete"] }, { content: ["plan reminder complete"] }],
-	});
-	const agent = new Agent({
-		getApiKey: () => "test-key",
-		initialState: { model, systemPrompt: ["Test"], tools: [askTool, resolveTool], messages: [] },
-		streamFn: mock.stream,
-	});
-	session = new AgentSession({
-		agent,
-		sessionManager: createLifecycleIndependentSessionManager(),
-		settings: Settings.isolated({ "compaction.enabled": false }),
-		modelRegistry,
-		toolRegistry: new Map([
-			[askTool.name, askTool],
-			[resolveTool.name, resolveTool],
-		]),
-		skills: [
-			{
-				name: "fixture-skill",
-				description: "Fixture skill",
-				filePath: "/tmp/fixture-skill/SKILL.md",
-				baseDir: "/tmp/fixture-skill",
-				source: "test",
-				content: "Fixture skill body",
-			},
-		],
-	});
-	session.setPlanModeState({ enabled: true, planFilePath: path.join(tempDir, "plan.md") });
-	const resetFallbackBudget = vi.spyOn(FallbackChainController.prototype, "resetAttemptBudget");
-	const prompt = vi.spyOn(session, "prompt");
-	await session.prompt("Review /skill:fixture-skill and choose the next step");
+test.serial.each([undefined, "followUp"] as const)(
+	"enforces plan-mode decisions after an idle inline skill turn (%p)",
+	async streamingBehavior => {
+		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-skill-plan-mode-reroute-"));
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
+		authStorage.setRuntimeApiKey("anthropic", "test-key");
+		const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"));
+		const askTool = makeTool("ask");
+		const resolveTool = makeTool("resolve");
+		const mock = createMockModel({
+			responses: [{ content: ["skill complete"] }, { content: ["plan reminder complete"] }],
+		});
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model, systemPrompt: ["Test"], tools: [askTool, resolveTool], messages: [] },
+			streamFn: mock.stream,
+		});
+		session = new AgentSession({
+			agent,
+			sessionManager: createLifecycleIndependentSessionManager(),
+			settings: Settings.isolated({ "compaction.enabled": false }),
+			modelRegistry,
+			toolRegistry: new Map([
+				[askTool.name, askTool],
+				[resolveTool.name, resolveTool],
+			]),
+			skills: [
+				{
+					name: "fixture-skill",
+					description: "Fixture skill",
+					filePath: "/tmp/fixture-skill/SKILL.md",
+					baseDir: "/tmp/fixture-skill",
+					source: "test",
+					content: "Fixture skill body",
+				},
+			],
+		});
+		session.setPlanModeState({ enabled: true, planFilePath: path.join(tempDir, "plan.md") });
+		const resetFallbackBudget = vi.spyOn(FallbackChainController.prototype, "resetAttemptBudget");
+		const prompt = vi.spyOn(session, "prompt");
+		await session.prompt("Review /skill:fixture-skill and choose the next step", { streamingBehavior });
 
-	expect(resetFallbackBudget).toHaveBeenCalled();
-	expect(prompt).toHaveBeenCalledTimes(2);
-	expect(prompt.mock.calls[1]?.[0]).toContain("ask");
-	expect(prompt.mock.calls[1]?.[1]).toMatchObject({ synthetic: true, toolChoice: "required" });
-});
+		expect(resetFallbackBudget).toHaveBeenCalled();
+		expect(prompt).toHaveBeenCalledTimes(2);
+		expect(prompt.mock.calls[1]?.[0]).toContain("ask");
+		expect(prompt.mock.calls[1]?.[1]).toMatchObject({ synthetic: true, toolChoice: "required" });
+	},
+);
 
 test.serial("retains the eager-todo prelude for an idle inline skill prompt", async () => {
 	tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-skill-eager-todo-"));

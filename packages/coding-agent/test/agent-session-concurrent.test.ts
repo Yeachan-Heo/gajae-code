@@ -18,7 +18,8 @@ import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { TtsrManager } from "@gajae-code/coding-agent/export/ttsr";
 import type { ExtensionRunner } from "@gajae-code/coding-agent/extensibility/extensions/runner";
 import { submitInteractiveInput } from "@gajae-code/coding-agent/main";
-import type { SubmittedUserInput } from "@gajae-code/coding-agent/modes/types";
+import { InputController } from "@gajae-code/coding-agent/modes/controllers/input-controller";
+import type { InteractiveModeContext, SubmittedUserInput } from "@gajae-code/coding-agent/modes/types";
 import type { QueuedInputSubmission } from "@gajae-code/coding-agent/sdk";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
@@ -343,7 +344,50 @@ describe("AgentSession concurrent prompt guard", () => {
 		await firstPrompt.catch(() => {}); // Ignore abort error
 	});
 
-	it("reports cancelled API-key preflight, clears the submission, and accepts the next prompt", async () => {
+	it("queues a follow-up submitted before the previous prompt is streaming", async () => {
+		await createSession(stream =>
+			stream.push({ type: "done", reason: "stop", message: createAssistantMessage("ok") }),
+		);
+		let draft = "second";
+		const ctx = {
+			session,
+			sessionManager: {
+				getSessionName: () => "named",
+				getSessionId: () => session.sessionManager.getSessionId(),
+				getBranchGeneration: () => 0,
+			},
+			editor: {
+				getText: () => draft,
+				setText: (text: string) => {
+					draft = text;
+				},
+				addToHistory: vi.fn(),
+			},
+			hasActiveBtw: () => false,
+			ui: { requestRender: vi.fn() },
+			pendingImages: [],
+			withLocalSubmission: async (_text: string, submit: () => Promise<void>) => submit(),
+			updatePendingMessagesDisplay: vi.fn(),
+			updateEditorBorderColor: vi.fn(),
+			showStatus: vi.fn(),
+			showError: vi.fn(),
+		} as unknown as InteractiveModeContext;
+
+		const first = session.prompt("first");
+		expect(session.isStreaming).toBe(false);
+		await new InputController(ctx).handleFollowUp();
+		await first;
+		await session.waitForIdle();
+
+		expect(draft).toBe("");
+		const sent = session.agent.state.messages.filter(message => message.role === "user");
+		expect(sent.map(message => JSON.stringify(message.content))).toEqual([
+			expect.stringContaining("first"),
+			expect.stringContaining("second"),
+		]);
+	});
+
+	it("aborts stalled API-key preflight, returns the submission for retry, and accepts the next prompt", async () => {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		let streamCalls = 0;
 		const agent = new Agent({
@@ -378,6 +422,7 @@ describe("AgentSession concurrent prompt guard", () => {
 		const mode = {
 			markPendingSubmissionStarted: vi.fn(() => true),
 			finishPendingSubmission: vi.fn(),
+			handleRefusedSessionTurn: vi.fn(),
 			showError: vi.fn(),
 			checkShutdownRequested: vi.fn(async () => {}),
 			waitForAgentEnd: vi.fn(() => ({
@@ -404,7 +449,15 @@ describe("AgentSession concurrent prompt guard", () => {
 
 			expect(preflightSignal?.aborted).toBe(true);
 			expect(mode.finishPendingSubmission).toHaveBeenCalledWith(input);
-			expect(mode.showError).toHaveBeenCalledWith("Prompt preflight was cancelled before execution.");
+			expect(mode.handleRefusedSessionTurn).toHaveBeenCalledTimes(1);
+			expect(mode.handleRefusedSessionTurn).toHaveBeenCalledWith(
+				expect.objectContaining({
+					name: "PromptPreflightCancelledError",
+					message: "Prompt preflight was cancelled before execution.",
+				}),
+				input,
+			);
+			expect(mode.showError).not.toHaveBeenCalled();
 			expect(session.isStreaming).toBe(false);
 			expect(
 				agent.state.messages.filter(message => message.role === "user" || message.role === "assistant"),
