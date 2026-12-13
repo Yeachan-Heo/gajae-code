@@ -4071,6 +4071,11 @@ export class AgentSession {
 				this.#queuedMessageEditId(pending.mode, pending.entry.sequence),
 				pending,
 			);
+			// Projections, newest-row selection and Escape all consume Map order. A newer
+			// waiter may have arrived while the original row belonged to the run.
+			this.#pendingSelectionSubmissions = new Map(
+				[...this.#pendingSelectionSubmissions].sort(([, a], [, b]) => a.entry.sequence - b.entry.sequence),
+			);
 			this.#refreshPendingSelectionSubmission(pending);
 		}
 		this.#fireQueuedRemovalHooks(messages);

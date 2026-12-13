@@ -231,7 +231,7 @@ describe("AgentSession concurrent prompt guard", () => {
 		});
 	}
 
-	it("recovers only the original forced skill draft and image when the run fails before polling", async () => {
+	it("drains the original forced skill draft and image before a later waiter when the run fails before polling", async () => {
 		const started = Promise.withResolvers<AssistantMessageEventStream>();
 		await createSession(started.resolve);
 		const first = session.prompt("first");
@@ -241,6 +241,7 @@ describe("AgentSession concurrent prompt guard", () => {
 		const image = { type: "image" as const, data: "skill-image", mimeType: "image/png" };
 		const skill = session.beginSkillSelectionWait(text, "followUp", [image], () => {});
 		const [row] = session.getQueuedMessageEntries();
+		let laterId: string | undefined;
 		try {
 			const forced = session.cancelAndSubmit(text, { queuedEntryId: row!.id });
 			await skill.wait();
@@ -259,6 +260,8 @@ describe("AgentSession concurrent prompt guard", () => {
 			skill.settle(true);
 			expect(await forced).toEqual({ kind: "submitted" });
 			expect(session.agent.snapshotSteering()).toHaveLength(1);
+			session.beginSkillSelectionWait("later draft", "followUp", [], () => {});
+			laterId = session.getQueuedMessageEntries().find(entry => entry.text === "later draft")!.id;
 		} finally {
 			stream.push({
 				type: "error",
@@ -271,11 +274,17 @@ describe("AgentSession concurrent prompt guard", () => {
 		expect(session.agent.snapshotFollowUp()).toEqual([]);
 		expect(session.getQueuedMessageEntries()).toMatchObject([
 			{ id: row!.id, text, mode: "followUp", label: "Not sent — edit to retry" },
+			{ id: laterId, text: "later draft", mode: "followUp" },
 		]);
+		const expected = { steering: [], followUp: [text, "later draft"] };
+		expect(session.getQueuedMessages()).toEqual(expected);
 		const restore = vi.fn();
-		expect(session.removeQueuedMessageForEditing(row!.id, restore)).toBe(text);
-		expect(restore).toHaveBeenCalledTimes(1);
-		expect(restore).toHaveBeenCalledWith([image]);
+		expect(session.clearQueue(restore)).toEqual(expected);
+		expect(restore.mock.calls).toEqual([
+			["followUp", 0, [image]],
+			["followUp", 1, []],
+		]);
+		expect(session.clearQueue()).toEqual({ steering: [], followUp: [] });
 		expect(session.getQueuedMessageEntries()).toEqual([]);
 	});
 

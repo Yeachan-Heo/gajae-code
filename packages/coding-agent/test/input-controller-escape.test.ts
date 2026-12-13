@@ -3104,6 +3104,53 @@ describe("InputController availability-gated navigation palette entries", () => 
 		expect(revealViewportAnchor).toHaveBeenCalledWith("anchor-2", "top");
 	});
 
+	for (const view of ["pane", "selector"]) {
+		it(`refreshes the stale ${view} on move without moving a replacement row`, () => {
+			const { ctx } = createContext();
+			stubQueueKeyFormatting(ctx);
+			const move = vi.fn(() => false);
+			let admitted = false;
+			Object.assign(ctx.session, {
+				getQueuedMessageEntries: () => [
+					{
+						id: admitted ? "followUp:3" : "followUp:2",
+						text: "draft",
+						mode: "followUp",
+						label: admitted ? "Queued" : "Waiting",
+						moveDisabledReason: admitted ? undefined : "Waiting for admission",
+					},
+					{ id: "followUp:1", text: "other", mode: "followUp", label: "Queued" },
+				],
+				moveQueuedMessageForEditing: move,
+			});
+			Object.assign(ctx, {
+				compactionQueuedMessages: [],
+				editorContainer: new Container(),
+				updatePendingMessagesDisplay: vi.fn(),
+			});
+			const focused: { handleInput(key: string): void }[] = [];
+			Object.assign(ctx.ui, {
+				showOverlay: () => ({ hide: vi.fn() }),
+				setFocus: (component: (typeof focused)[number]) => focused.push(component),
+			});
+			if (view === "pane")
+				listPalette(ctx)
+					.find(action => action.id === "app.queue.togglePane")
+					?.handler();
+			else new InputController(ctx).handleDequeue();
+			const initial = focused.at(-1)!;
+			initial.handleInput("\x1b[1;5B");
+			expect(focused.at(-1)).toBe(initial);
+			admitted = true;
+			initial.handleInput("\x1b[1;5B");
+			expect(focused.at(-1)).not.toBe(initial);
+			expect(move).not.toHaveBeenCalled();
+			focused.at(-1)!.handleInput("\x1b[1;5B");
+			expect(move).toHaveBeenCalledTimes(1);
+			expect(move).toHaveBeenCalledWith("followUp:3", "down");
+		});
+	}
+
 	it("opens the queue overlay from the palette with a queued entry present", () => {
 		const { ctx } = createContext();
 		const overlay = { hide: vi.fn() };

@@ -21,6 +21,7 @@ export class QueuedMessageSelectorComponent extends Container {
 	#onCancel: () => void;
 	#entries: QueuedMessageEditEntry[];
 	#moveNotice = new Text("", 1, 0);
+	#refreshIfStale?: (entry: QueuedMessageEditEntry, index: number) => boolean;
 	#matchesSelectAction: (keyData: string, action: QueueSelectorAction) => boolean;
 	#resolveSelectNavigation: (keyData: string) => QueueSelectorNavigationAction | undefined;
 	constructor(
@@ -31,6 +32,7 @@ export class QueuedMessageSelectorComponent extends Container {
 		onCancel: () => void,
 		options?: {
 			selectedIndex?: number;
+			refreshIfStale?: (entry: QueuedMessageEditEntry, index: number) => boolean;
 			formatKeyHint?: (key: string) => string;
 			formatSelectAction?: (action: QueueSelectorAction) => string;
 			matchesSelectAction?: (keyData: string, action: QueueSelectorAction) => boolean;
@@ -40,6 +42,7 @@ export class QueuedMessageSelectorComponent extends Container {
 		super();
 
 		this.#onDelete = onDelete;
+		this.#refreshIfStale = options?.refreshIfStale;
 		this.#onMove = onMove;
 		this.#onSelect = onSelect;
 		this.#onCancel = onCancel;
@@ -119,11 +122,14 @@ export class QueuedMessageSelectorComponent extends Container {
 			return;
 		}
 		if (
-			this.#selectedEntry?.moveDisabledReason &&
+			this.#selectedEntry &&
 			(["ctrl+up", "ctrl+shift+up", "ctrl+down", "ctrl+shift+down"] as const).some(key => matchesKey(keyData, key))
 		) {
-			this.#moveNotice.setText(this.#selectedEntry.moveDisabledReason);
-			return;
+			if (this.#refreshIfStale?.(this.#selectedEntry, this.#selectedIndex)) return;
+			if (this.#selectedEntry.moveDisabledReason) {
+				this.#moveNotice.setText(this.#selectedEntry.moveDisabledReason);
+				return;
+			}
 		}
 		if (matchesKey(keyData, "ctrl+up") || matchesKey(keyData, "ctrl+shift+up")) {
 			if (this.#selectedEntry) this.#onMove(this.#selectedEntry, this.#selectedIndex, "up");

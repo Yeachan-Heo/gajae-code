@@ -1544,6 +1544,14 @@ export class InputController {
 		};
 		const pane = new QueuePaneComponent(entries, {
 			selectedIndex,
+			refreshIfStale: (entry, index) => {
+				const current = this.ctx.session.getQueuedMessageEntries();
+				const next = this.#staleQueueSelection(entry, index, current);
+				if (next === undefined) return false;
+				if (current.length === 0) close();
+				else refresh(next);
+				return true;
+			},
 			formatKeyHint: key => this.ctx.keybindings.formatKeyHint(key),
 			formatSelectAction: action => this.ctx.keybindings.getDisplayString(action),
 			matchesSelectAction: (keyData, action) =>
@@ -1694,6 +1702,18 @@ export class InputController {
 		this.ctx.ui.setFocus(this.ctx.editor);
 	}
 
+	// Consume the stale move instead of applying it to a replacement row at the same index.
+	#staleQueueSelection(
+		entry: QueuedMessageEditEntry,
+		index: number,
+		current: QueuedMessageEditEntry[],
+	): number | undefined {
+		const live = current[index];
+		if (live?.id === entry.id && live.moveDisabledReason === entry.moveDisabledReason) return undefined;
+		const retained = current.findIndex(row => row.id === entry.id);
+		return retained < 0 ? index : retained;
+	}
+
 	#showQueuedMessageSelector(entries: QueuedMessageEditEntry[], selectedIndex = 0): void {
 		const selector = new QueuedMessageSelectorComponent(
 			entries,
@@ -1740,6 +1760,16 @@ export class InputController {
 			},
 			{
 				selectedIndex,
+				refreshIfStale: (entry, index) => {
+					const current = this.#getEditableQueuedMessages();
+					const next = this.#staleQueueSelection(entry, index, current);
+					if (next === undefined) return false;
+					if (current.length === 0) {
+						this.#restoreEditorFocus();
+						this.ctx.ui.requestRender();
+					} else this.#showQueuedMessageSelector(current, next);
+					return true;
+				},
 				formatKeyHint: key => this.ctx.keybindings.formatKeyHint(key),
 				formatSelectAction: action => this.ctx.keybindings.getDisplayString(action),
 				matchesSelectAction: (keyData, action) =>
