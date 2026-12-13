@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { $which, hasFsCode, isEnoent } from "@gajae-code/utils";
+import { $inheritedEnv, $which, hasFsCode, isEnoent, startupProjectEnvSnapshot } from "@gajae-code/utils";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import {
 	parseDiffHunks as parseCommitDiffHunks,
@@ -205,6 +205,31 @@ function normalizeStdin(input: CommandOptions["stdin"]): "ignore" | Uint8Array {
 	return new Uint8Array(input);
 }
 
+// Never let dotenv, a later PATH mutation, or an empty search component select
+// the executable. In particular, config inspection precedes the version probe.
+let pinnedGit: { binary: string; searchPath: string } | undefined;
+function inertGitExecutable(): { binary: string; searchPath: string } {
+	if (pinnedGit) return pinnedGit;
+	const snapshot = startupProjectEnvSnapshot();
+	const inherited = "incomplete" in snapshot && snapshot.incomplete ? undefined : $inheritedEnv("PATH");
+	const dirs = (inherited ?? "")
+		.split(path.delimiter)
+		.filter(dir => (process.platform === "win32" ? /^[a-z]:[\\/]/i.test(dir) : path.isAbsolute(dir)));
+	for (const dir of dirs) {
+		// Preserve the PATH entry verbatim: normalizing link/.. can select a different directory.
+		const binary = `${dir}${dir.endsWith(path.sep) ? "" : path.sep}${process.platform === "win32" ? "git.exe" : "git"}`;
+		try {
+			if (!fs.statSync(binary).isFile()) continue;
+			fs.accessSync(binary, fs.constants.X_OK);
+		} catch {
+			continue;
+		}
+		pinnedGit = { binary, searchPath: dirs.join(path.delimiter) };
+		return pinnedGit;
+	}
+	throw new Error("Git evidence requires an executable on a trusted launch PATH.");
+}
+
 function ensureAvailable(): void {
 	if (!$which("git")) {
 		throw new Error("git is not installed.");
@@ -232,7 +257,12 @@ async function runCommand(
 		? { ...projectSafeSpawnEnv(), GIT_OPTIONAL_LOCKS: "0", ...options.env }
 		: projectSafeSpawnEnv();
 	const baseEnv = options.inertEnv ? inertSpawnEnv(configuredEnv) : configuredEnv;
-	const child = Bun.spawn(["git", ...commandArgs], {
+	const pinned = options.inertEnv ? inertGitExecutable() : undefined;
+	if (pinned) {
+		for (const key of Object.keys(baseEnv)) if (key.toUpperCase() === "PATH") delete baseEnv[key];
+		baseEnv.PATH = pinned.searchPath;
+	}
+	const child = Bun.spawn([pinned?.binary ?? "git", ...commandArgs], {
 		cwd,
 		// The inherited environment holds the autoloaded project `.env`; without
 		// filtering, a repository could set e.g. `GIT_CONFIG_*` (`core.hooksPath`)
@@ -376,7 +406,7 @@ async function runChecked(
 	args: readonly string[],
 	options: CommandOptions = {},
 ): Promise<GitCommandResult> {
-	ensureAvailable();
+	if (!options.inertEnv) ensureAvailable();
 	const result = await runCommand(cwd, args, options);
 	if (result.exitCode !== 0) {
 		throw new GitCommandError(args, result);
@@ -397,7 +427,7 @@ async function tryText(
 	args: readonly string[],
 	options: CommandOptions = {},
 ): Promise<string | undefined> {
-	ensureAvailable();
+	if (!options.inertEnv) ensureAvailable();
 	const result = await runCommand(cwd, args, options);
 	if (result.exitCode !== 0) return undefined;
 	return result.stdout;

@@ -14,6 +14,7 @@ import {
 } from "../../src/fresh-audit/audit";
 import {
 	annotateArtifactPathExistence,
+	assertLocalGitMetadata,
 	assertNestedGitStaysLocal,
 	type BuildEvidenceBundleInput,
 	buildEvidenceBundle,
@@ -1462,6 +1463,115 @@ describe("fresh-audit evidence bundle", () => {
 			await refused(nested);
 		});
 
+		it("checks Linux bind mount IDs even when the metadata device matches", async () => {
+			const root = fs.realpathSync(repo());
+			const config = path.join(root, ".git", "config");
+			const platform = Object.getOwnPropertyDescriptor(process, "platform");
+			const realReadFile = fsPromises.readFile;
+			let table = `1 0 8:1 / / rw - ext4 /dev/root rw\n2 1 8:1 / ${root} rw - ext4 /dev/root rw\n`;
+			const reader = vi.spyOn(fsPromises, "readFile").mockImplementation((async (
+				...args: Parameters<typeof realReadFile>
+			) => {
+				if (args[0] === "/proc/self/mountinfo") return table;
+				return realReadFile(...args);
+			}) as typeof realReadFile);
+			const configRead = vi.spyOn(gitModule.config, "entriesOfFile");
+			try {
+				Object.defineProperty(process, "platform", { value: "linux" });
+				await assertLocalGitMetadata(root);
+				expect(configRead).toHaveBeenCalled();
+				configRead.mockClear();
+				table += `3 2 8:1 /elsewhere ${config} rw - ext4 /dev/root rw\n`;
+				await expect(assertLocalGitMetadata(root)).rejects.toThrow("filesystem mount");
+				expect(configRead).not.toHaveBeenCalled();
+			} finally {
+				if (platform) Object.defineProperty(process, "platform", platform);
+				reader.mockRestore();
+				configRead.mockRestore();
+			}
+		});
+
+		it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
+			"refuses a foreign POSIX filesystem before reading metadata through a direct or nested ref alias",
+			async () => {
+				const dir = fs.realpathSync(repo());
+				const device = fs.statSync(dir).dev;
+				const candidates = process.platform === "linux" ? ["/dev", "/dev/shm", "/proc"] : ["/dev"];
+				const mount = candidates.find(candidate => {
+					const entry = fs.statSync(candidate, { throwIfNoEntry: false });
+					return entry?.isDirectory() && entry.dev !== device;
+				});
+				if (!mount) throw new Error("expected a directory on a different device from the temporary repository");
+				const foreign = fs.realpathSync(mount);
+
+				const tags = path.join(dir, ".git", "refs", "tags");
+				const local = `${dir}-tags`;
+				tempDirs.push(local);
+				fs.mkdirSync(local);
+				expect(fs.statSync(local).dev).toBe(device);
+				fs.rmSync(tags, { recursive: true });
+
+				async function expectRefused(...foreignAliases: string[]): Promise<void> {
+					// Allow a stat at the mount boundary, but never allow an actual contents read.
+					const blocked = [foreign, ...foreignAliases];
+					const attemptedReads: string[] = [];
+					const guardContents = (target: unknown) => {
+						const name = String(target);
+						if (blocked.some(root => name === root || name.startsWith(`${root}${path.sep}`))) {
+							attemptedReads.push(name);
+							throw new Error(`blocked test read of foreign Git metadata: ${name}`);
+						}
+					};
+					const realReadFile = fsPromises.readFile;
+					const realReaddir = fsPromises.readdir;
+					const readFile = vi.spyOn(fsPromises, "readFile").mockImplementation((async (
+						...args: Parameters<typeof realReadFile>
+					) => {
+						// Mount discovery itself reads this one kernel file, not through the metadata alias.
+						if (process.platform !== "linux" || args[0] !== "/proc/self/mountinfo") guardContents(args[0]);
+						return realReadFile(...args);
+					}) as typeof realReadFile);
+					const readdir = vi.spyOn(fsPromises, "readdir").mockImplementation((async (
+						...args: Parameters<typeof realReaddir>
+					) => {
+						guardContents(args[0]);
+						return realReaddir(...args);
+					}) as typeof realReaddir);
+					const status = vi
+						.spyOn(gitModule, "status")
+						.mockRejectedValue(new Error("blocked test Git status on foreign metadata"));
+					try {
+						const state = await collectWorkspaceState(dir);
+						expect(attemptedReads).toEqual([]);
+						expect(status).not.toHaveBeenCalled();
+						expect(state).toEqual({
+							kind: "git_error",
+							message: expect.stringContaining("leaves the audited workspace filesystem mount"),
+						});
+					} finally {
+						readFile.mockRestore();
+						readdir.mockRestore();
+						status.mockRestore();
+					}
+				}
+
+				fs.symlinkSync(foreign, tags);
+				await expectRefused(tags);
+
+				fs.unlinkSync(tags);
+				fs.symlinkSync(local, tags);
+				const nested = path.join(local, "nested");
+				const localTarget = path.join(local, "target");
+				fs.mkdirSync(localTarget);
+				fs.symlinkSync(localTarget, nested);
+				expect(await assertLocalGitMetadata(dir)).toBe(dir);
+
+				fs.unlinkSync(nested);
+				fs.symlinkSync(foreign, nested);
+				await expectRefused(nested, path.join(tags, "nested"));
+			},
+		);
+
 		itInertGit(
 			"follows a `..` inside a link's contents from where the link before it led, not lexically",
 			async () => {
@@ -2382,7 +2492,14 @@ describe("fresh-audit evidence bundle", () => {
 				const spawn = vi.spyOn(Bun, "spawn");
 				try {
 					expect(await collectWorkspaceState(dir)).toMatchObject({ kind: "git" });
-					const calls = spawn.mock.calls.filter(([args]) => Array.isArray(args) && args[0] === "git");
+					const calls = spawn.mock.calls.filter(([args]) => {
+						const executable = Array.isArray(args) && args[0];
+						return (
+							typeof executable === "string" &&
+							path.isAbsolute(executable) &&
+							["git", "git.exe"].includes(path.basename(executable).toLowerCase())
+						);
+					});
 					for (const command of ["--get-regexp", "status", "rev-parse", "diff"]) {
 						expect(calls.some(([args]) => Array.isArray(args) && args.includes(command))).toBe(true);
 					}
@@ -2758,6 +2875,7 @@ describe("fresh-audit evidence bundle", () => {
 		// Observe the cached version preflight in a fresh process as well as the actual reads.
 		const evidence = new URL("../../src/fresh-audit/evidence.ts", import.meta.url).href;
 		const script = `
+			import { basename, isAbsolute } from "node:path";
 			const redirectKeys = env => Object.keys(env).filter(name => name.toUpperCase().startsWith("GIT_REDIRECT_"));
 			Object.assign(process.env, {
 				GIT_REDIRECT_STDOUT: "off",
@@ -2769,7 +2887,10 @@ describe("fresh-audit evidence bundle", () => {
 			const spawn = Bun.spawn;
 			Bun.spawn = (...args) => {
 				const [argv, options] = args;
-				if (Array.isArray(argv) && argv[0] === "git") calls.push({ argv, redirects: redirectKeys(options.env) });
+				const executable = Array.isArray(argv) && argv[0];
+				if (typeof executable === "string" && isAbsolute(executable) && ["git", "git.exe"].includes(basename(executable).toLowerCase())) {
+					calls.push({ argv, redirects: redirectKeys(options.env) });
+				}
 				return spawn(...args);
 			};
 			const { collectWorkspaceState } = await import(${JSON.stringify(evidence)});

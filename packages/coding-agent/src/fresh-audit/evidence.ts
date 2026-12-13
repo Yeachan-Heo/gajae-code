@@ -8,7 +8,7 @@
  * outcomes, Git working-tree state, and referenced non-code artifact paths survive.
  */
 import { createHash } from "node:crypto";
-import type { Dirent } from "node:fs";
+import type { Dirent, Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -772,7 +772,8 @@ function refuseNetwork(what: string): UnsafeGitMetadataError {
  * drive than `volume` (the workspace's filesystem root). A Windows drive
  * letter may be mapped to a network share, and even an `lstat` there is
  * network I/O, so metadata and environment paths must stay on the
- * workspace's own drive. On POSIX every absolute path shares the root `/`.
+ * workspace's own drive. This is a lexical check; POSIX mount identities
+ * are checked separately after the workspace is located.
  */
 export function leavesWorkspaceVolume(target: string, volume: string, pathApi: typeof path.posix = path): boolean {
 	if (isNetworkPath(target)) return true;
@@ -787,18 +788,129 @@ function refuseRedirect(what: string): UnsafeGitMetadataError {
 	return new UnsafeGitMetadataError(`${what}; the working tree was not read`);
 }
 
+function refuseMount(what: string): UnsafeGitMetadataError {
+	return refuseRedirect(`${what} leads to a network or device path or leaves the audited workspace filesystem mount`);
+}
+
+interface GitVolume {
+	root: string;
+	posix?: {
+		device: number;
+		ancestorDevices: ReadonlySet<number>;
+		linux?: {
+			points: ReadonlyMap<string, string>;
+			id: string;
+			ancestorIds: ReadonlySet<string>;
+		};
+	};
+}
+
+/** The visible mount ID at an already component-resolved pathname. */
+function linuxMountAt(points: ReadonlyMap<string, string>, target: string): string | undefined {
+	for (let dir = target; ; dir = path.dirname(dir)) {
+		const id = points.get(dir);
+		if (id !== undefined || dir === "/") return id;
+	}
+}
+
+/** Snapshot the Linux mount namespace without opening any candidate metadata. */
+async function linuxMountPoints(): Promise<Map<string, string> | undefined> {
+	if (process.platform !== "linux") return undefined;
+	let info: string;
+	try {
+		info = await fs.readFile("/proc/self/mountinfo", "utf8");
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		// Restricted environments may not expose procfs. They still get st_dev checks.
+		if (isMissing(error) || code === "EACCES" || code === "EPERM") return undefined;
+		throw error;
+	}
+	const mountsByPoint = new Map<string, Map<string, string>>();
+	const ids = new Set<string>();
+	for (const line of info.split("\n")) {
+		const [id, parent, , , encodedPoint] = line.split(" ");
+		if (!encodedPoint) continue;
+		const point = encodedPoint.replace(/\\([0-7]{3})/g, (_match, octal: string) =>
+			String.fromCharCode(Number.parseInt(octal, 8)),
+		);
+		ids.add(id);
+		let stack = mountsByPoint.get(point);
+		if (stack === undefined) {
+			stack = new Map();
+			mountsByPoint.set(point, stack);
+		}
+		stack.set(parent, id);
+	}
+	const points = new Map<string, string>();
+	for (const point of [...mountsByPoint.keys()].sort((a, b) => a.length - b.length)) {
+		const stack = mountsByPoint.get(point)!;
+		// A mount covering another one has the covered mount as its parent.
+		// Ignore descendants of hidden mounts: their parent isn't visible here.
+		let id = linuxMountAt(points, path.dirname(point));
+		if (point === "/") {
+			id = [...stack].find(([parent, child]) => parent === child || !ids.has(parent))?.[1];
+		}
+		if (id === undefined) continue;
+		const inherited = id;
+		for (let over = stack.get(id); over !== undefined && over !== id; over = stack.get(id)) id = over;
+		if (point === "/" || id !== inherited) points.set(point, id);
+	}
+	if (!points.has("/")) throw refuseRedirect("the Linux mount namespace could not be determined");
+	return points;
+}
+
+async function bindGitVolume(volume: GitVolume, cwd: string): Promise<GitVolume> {
+	if (process.platform === "win32") return volume;
+	const device = (await fs.lstat(cwd)).dev;
+	const ancestorDevices = new Set<number>();
+	const points = await linuxMountPoints();
+	const id = points && linuxMountAt(points, cwd);
+	const linux = points && id !== undefined ? { points, id, ancestorIds: new Set<string>() } : undefined;
+	for (let dir = cwd; dir !== "/"; ) {
+		dir = path.dirname(dir);
+		if (linux) linux.ancestorIds.add(linuxMountAt(linux.points, dir)!);
+		else ancestorDevices.add((await fs.lstat(dir)).dev);
+	}
+	return { ...volume, posix: { device, ancestorDevices, linux } };
+}
+
+/** Return true if Linux identifies this component as already on the checkout mount. */
+function assertMountAtPath(volume: GitVolume, target: string, what: string, ancestor = false): boolean {
+	const linux = volume.posix?.linux;
+	if (!linux) return false;
+	const id = linuxMountAt(linux.points, target);
+	if (id === linux.id) return true;
+	if (ancestor && id !== undefined && linux.ancestorIds.has(id)) return false;
+	throw refuseMount(what);
+}
+
+function assertDevice(volume: GitVolume, device: number, what: string, ancestor = false): void {
+	const posix = volume.posix;
+	if (posix && device !== posix.device && !(ancestor && posix.ancestorDevices.has(device))) throw refuseMount(what);
+}
+
+/** Whether an already resolved directory lies on the workspace mount. */
+async function isOnGitMount(volume: GitVolume, dir: string): Promise<boolean> {
+	const posix = volume.posix;
+	if (!posix) return true;
+	if (posix.linux && linuxMountAt(posix.linux.points, dir) !== posix.linux.id) return false;
+	return (await fs.lstat(dir)).dev === posix.device;
+}
+
 /**
  * Where `target` (absolute) resolves, following each symlink one component at
  * a time with `lstat` and `readlink`, as the kernel does: a `..` (in `target`
  * or in a link's contents) climbs from where the components before it led,
  * never lexically. A nonexistent tail is kept. Throws
- * {@link UnsafeGitMetadataError} before touching a target that leaves the
- * workspace's `volume` ({@link leavesWorkspaceVolume}).
+ * {@link UnsafeGitMetadataError} before reading or listing a target outside
+ * the workspace's volume. Ordinary ancestors can be traversed to reach the
+ * checkout's mount, but may not be the resolved target.
  */
-async function localGitPath(volume: string, target: string, what: string): Promise<string> {
-	if (leavesWorkspaceVolume(target, volume)) throw refuseNetwork(what);
+async function localGitPath(volume: GitVolume, target: string, what: string): Promise<string> {
+	if (leavesWorkspaceVolume(target, volume.root)) throw refuseNetwork(what);
 	const parsed = path.parse(target);
 	let current = parsed.root;
+	let device: number | undefined;
 	let components = target.slice(parsed.root.length).split(PATH_SEPARATORS).filter(Boolean);
 	let hops = 0;
 	while (components.length > 0) {
@@ -806,27 +918,35 @@ async function localGitPath(volume: string, target: string, what: string): Promi
 		if (component === ".") continue;
 		if (component === "..") {
 			current = path.dirname(current);
+			device = undefined;
 			continue;
 		}
 		const next = path.join(current, component);
-		let stats: Awaited<ReturnType<typeof fs.lstat>>;
+		const onLinuxMount = assertMountAtPath(volume, next, what, true);
+		let stats: Stats;
 		try {
 			stats = await fs.lstat(next);
 		} catch (error) {
 			if (isMissing(error)) {
 				// What lies past a missing directory cannot be followed; a `..` there would be climbed lexically.
 				if (components.includes("..")) throw refuseRedirect(`${what} climbs out of a missing directory`);
-				return path.join(next, ...components);
+				const unresolved = path.join(next, ...components);
+				assertMountAtPath(volume, unresolved, what);
+				if (volume.posix) assertDevice(volume, device ?? (await fs.lstat(current)).dev, what);
+				return unresolved;
 			}
 			throw error;
 		}
+		// Linux also checks st_dev once the path is on the expected mount.
+		if (onLinuxMount || !volume.posix?.linux) assertDevice(volume, stats.dev, what, !onLinuxMount);
 		if (!stats.isSymbolicLink()) {
 			current = next;
+			device = stats.dev;
 			continue;
 		}
 		if (++hops > MAX_GIT_METADATA_LINK_HOPS) throw new Error(`${what} has too many levels of symbolic links`);
 		const link = await fs.readlink(next);
-		if (leavesWorkspaceVolume(link, volume)) throw refuseNetwork(what);
+		if (leavesWorkspaceVolume(link, volume.root)) throw refuseNetwork(what);
 		// The link's own components, `..` included, are followed in place; a relative link starts from `current`.
 		// (A rooted Windows link without a drive, `\\x`, was refused above as off the workspace's drive.)
 		const linkRoot = path.parse(link).root;
@@ -835,9 +955,12 @@ async function localGitPath(volume: string, target: string, what: string): Promi
 			if (!path.isAbsolute(link)) throw refuseRedirect(`${what} goes through a drive-relative link`);
 			// One spelling of the root (`C:/` and `C:\\` are the same), so physical paths compare equal.
 			current = path.resolve(linkRoot);
+			device = undefined;
 		}
 		components = [...link.slice(linkRoot.length).split(PATH_SEPARATORS).filter(Boolean), ...components];
 	}
+	assertMountAtPath(volume, current, what);
+	if (volume.posix) assertDevice(volume, device ?? (await fs.lstat(current)).dev, what);
 	return current;
 }
 
@@ -854,13 +977,14 @@ async function sameCheckedPath(left: string, right: string): Promise<boolean> {
 
 /** Kind of what `target` resolves to after {@link localGitPath}; undefined when it does not exist. */
 async function localGitEntry(
-	volume: string,
+	volume: GitVolume,
 	target: string,
 	what: string,
 ): Promise<{ path: string; kind: "file" | "directory" | "other" } | undefined> {
 	const resolved = await localGitPath(volume, target, what);
 	try {
 		const stats = await fs.lstat(resolved);
+		assertDevice(volume, stats.dev, what);
 		return { path: resolved, kind: stats.isFile() ? "file" : stats.isDirectory() ? "directory" : "other" };
 	} catch (error) {
 		if (isMissing(error)) return undefined;
@@ -869,7 +993,7 @@ async function localGitEntry(
 }
 
 /** Contents of a metadata file, read only once its own path is local and it is a regular file. */
-async function readGitMetadataFile(volume: string, file: string, what: string): Promise<string | undefined> {
+async function readGitMetadataFile(volume: GitVolume, file: string, what: string): Promise<string | undefined> {
 	const entry = await localGitEntry(volume, file, what);
 	return entry?.kind === "file" ? fs.readFile(entry.path, "utf8") : undefined;
 }
@@ -882,10 +1006,10 @@ async function readGitMetadataFile(volume: string, file: string, what: string): 
  * path, while the repository resolver trims them, so the two would open
  * different paths: a value with either is refused.
  */
-async function localStoredPath(volume: string, stored: string, base: string, what: string): Promise<string> {
+async function localStoredPath(volume: GitVolume, stored: string, base: string, what: string): Promise<string> {
 	if (stored !== stored.trim()) throw refuseRedirect(`${what} starts or ends with whitespace`);
 	if (stored.includes("\0")) throw refuseRedirect(`${what} contains a NUL byte`);
-	if (leavesWorkspaceVolume(stored, volume)) throw refuseNetwork(what);
+	if (leavesWorkspaceVolume(stored, volume.root)) throw refuseNetwork(what);
 	return localGitPath(volume, path.isAbsolute(stored) ? stored : `${base}${path.sep}${stored}`, what);
 }
 
@@ -895,7 +1019,7 @@ async function localStoredPath(volume: string, stored: string, base: string, wha
  * `physical`, the one git reads and this check walked.
  */
 async function assertResolverReadsSameDir(
-	volume: string,
+	volume: GitVolume,
 	logical: string,
 	physical: string,
 	what: string,
@@ -931,14 +1055,34 @@ async function listDirectory(dir: string, what: string): Promise<Dirent[] | unde
 	}
 }
 
-/** Whether `entry` (in `dir`) is a symbolic link, a directory, or neither; undefined when it is gone. */
-async function entryKind(dir: string, entry: Dirent): Promise<"link" | "directory" | "other" | undefined> {
-	if (entry.isSymbolicLink()) return "link";
-	if (entry.isDirectory()) return "directory";
-	if (entry.isFile()) return "other";
-	// The directory listing did not say what this is.
+/** Only an exact mountpoint can switch mounts in one step from a checked parent. */
+function assertGitChildMount(volume: GitVolume, named: string): void {
+	if (volume.posix?.linux?.points.has(named)) throw refuseMount(named);
+}
+
+/** Stat, without following links, a child of a directory already checked on the workspace mount. */
+async function lstatGitChild(volume: GitVolume, named: string): Promise<Stats> {
+	assertGitChildMount(volume, named);
+	const stats = await fs.lstat(named);
+	assertDevice(volume, stats.dev, named);
+	return stats;
+}
+
+/** Kind of an entry in a checked directory, also refusing a directly mounted file or directory. */
+async function entryKind(
+	volume: GitVolume,
+	named: string,
+	entry: Dirent,
+): Promise<"link" | "directory" | "other" | undefined> {
+	if (!volume.posix || volume.posix.linux) {
+		assertGitChildMount(volume, named);
+		if (entry.isSymbolicLink()) return "link";
+		if (entry.isDirectory()) return "directory";
+		if (entry.isFile()) return "other";
+	}
+	// Without a Linux mount snapshot the dirent alone cannot identify the device.
 	try {
-		const stats = await fs.lstat(path.join(dir, entry.name));
+		const stats = await lstatGitChild(volume, named);
 		return stats.isSymbolicLink() ? "link" : stats.isDirectory() ? "directory" : "other";
 	} catch (error) {
 		if (isMissing(error)) return undefined;
@@ -948,15 +1092,15 @@ async function entryKind(dir: string, entry: Dirent): Promise<"link" | "director
 
 /**
  * Check every entry below `dir`, a git metadata directory already found
- * local: each symbolic link must stay on the workspace's `volume`
- * ({@link localGitPath}), and a linked directory is walked the same way. Git
+ * local: direct mounts and symbolic links to other volumes are refused
+ * ({@link localGitPath}), and a local linked directory is walked the same way. Git
  * and the repository resolver open loose refs, packs, loose objects, and
  * state files at any depth below a git dir, so a link anywhere there could
  * lead them to a share. An object store cannot use links at all: they can
  * redirect loose or packed object reads to another local repository.
  */
 async function assertMetadataTreeStaysLocal(
-	volume: string,
+	volume: GitVolume,
 	dir: string,
 	walk: MetadataWalk,
 	objectStore = false,
@@ -971,7 +1115,7 @@ async function assertMetadataTreeStaysLocal(
 			throw refuseRedirect(`the git metadata holds more than ${MAX_GIT_METADATA_ENTRIES} entries to check`);
 		}
 		const named = path.join(dir, entry.name);
-		const kind = await entryKind(dir, entry);
+		const kind = await entryKind(volume, named, entry);
 		if (kind === "directory") {
 			await assertMetadataTreeStaysLocal(volume, named, walk, objectStore);
 		} else if (kind === "link") {
@@ -991,7 +1135,7 @@ async function assertMetadataTreeStaysLocal(
  * refused; what is left only descends, so it stays inside the walked
  * directories however the resolver spells them.
  */
-async function assertHeadRefStaysLocal(volume: string, gitDir: string, lookupDirs: string[]): Promise<boolean> {
+async function assertHeadRefStaysLocal(volume: GitVolume, gitDir: string, lookupDirs: string[]): Promise<boolean> {
 	const headFile = path.join(gitDir, "HEAD");
 	const head = await readGitMetadataFile(volume, headFile, headFile);
 	const trimmed = head?.trim();
@@ -1021,7 +1165,7 @@ async function assertHeadRefStaysLocal(volume: string, gitDir: string, lookupDir
 }
 
 /** No object directory or nonempty alternates file may redirect Git to borrowed objects. */
-async function assertOwnGitObjects(gitDir: string, volume: string, walk: MetadataWalk): Promise<void> {
+async function assertOwnGitObjects(gitDir: string, volume: GitVolume, walk: MetadataWalk): Promise<void> {
 	const objects = path.join(gitDir, "objects");
 	const entry = await localGitEntry(volume, objects, objects);
 	if (!entry) return;
@@ -1042,8 +1186,7 @@ async function assertOwnGitObjects(gitDir: string, volume: string, walk: Metadat
 
 /** Where the metadata being checked sends git. */
 interface GitDirContext {
-	/** The workspace's filesystem root; see {@link leavesWorkspaceVolume}. */
-	volume: string;
+	volume: GitVolume;
 	/**
 	 * The physical working tree git reads, except for a common directory's
 	 * `config.worktree`, which does not apply to the linked checkout.
@@ -1106,7 +1249,7 @@ async function assertConfigStaysLocal(
 		if (
 			(key === "core.attributesfile" || key === "core.excludesfile") &&
 			value &&
-			(leavesWorkspaceVolume(value, context.volume) || leavesWorkspaceVolume(value.trim(), context.volume))
+			(leavesWorkspaceVolume(value, context.volume.root) || leavesWorkspaceVolume(value.trim(), context.volume.root))
 		) {
 			throw refuseNetwork(`${key} in ${file}`);
 		}
@@ -1145,8 +1288,9 @@ async function assertLinkedWorktree(gitDir: string, commonDir: string, context: 
 }
 
 /** Git stores a submodule under `modules/` in an ancestor checkout's gitdir. */
-async function isSubmoduleGitDir(gitDir: string, worktree: string, volume: string): Promise<boolean> {
+async function isSubmoduleGitDir(gitDir: string, worktree: string, volume: GitVolume): Promise<boolean> {
 	for (let dir = path.dirname(worktree); ; dir = path.dirname(dir)) {
+		if (!(await isOnGitMount(volume, dir))) return false;
 		const candidate = path.join(dir, ".git");
 		const entry = await localGitEntry(volume, candidate, candidate);
 		if (entry?.path === candidate) {
@@ -1270,7 +1414,7 @@ const GIT_REDIRECTING_ENV = [
  * links off it (discovery resolves each entry). Trace destinations are
  * disabled by the audit's git commands.
  */
-async function assertGitEnvironmentStaysLocal(volume: string): Promise<void> {
+async function assertGitEnvironmentStaysLocal(volume: GitVolume): Promise<void> {
 	const redirecting = new Set<string>(GIT_REDIRECTING_ENV);
 	for (const [rawName, value] of Object.entries(projectSafeSpawnEnv())) {
 		if (!value) continue;
@@ -1279,7 +1423,7 @@ async function assertGitEnvironmentStaysLocal(volume: string): Promise<void> {
 		if (redirecting.has(name)) throw refuseRedirect(`the environment variable ${name} redirects git`);
 		if (name !== "GIT_CEILING_DIRECTORIES") continue;
 		for (const target of value.split(path.delimiter)) {
-			if (leavesWorkspaceVolume(target, volume)) throw refuseNetwork(`the environment variable ${name}`);
+			if (leavesWorkspaceVolume(target, volume.root)) throw refuseNetwork(`the environment variable ${name}`);
 			if (path.isAbsolute(target)) await localGitPath(volume, target, `the environment variable ${name}`);
 		}
 	}
@@ -1300,7 +1444,7 @@ function gitWrittenDirPointer(content: string): string | undefined {
  */
 async function assertDotGitStaysLocal(
 	dir: string,
-	volume: string,
+	volume: GitVolume,
 	proven: Set<string>,
 	signal?: AbortSignal,
 ): Promise<boolean> {
@@ -1323,7 +1467,7 @@ async function assertDotGitStaysLocal(
 	const pointer = gitWrittenDirPointer(content);
 	const resolverPointer = git.parseGitDirPointer(content);
 	if (!pointer) {
-		if (resolverPointer && leavesWorkspaceVolume(resolverPointer, volume)) throw refuseNetwork(what);
+		if (resolverPointer && leavesWorkspaceVolume(resolverPointer, volume.root)) throw refuseNetwork(what);
 		throw refuseRedirect(`${candidate} is not a gitdir file`);
 	}
 	// A relative pointer starts in the directory holding the .git name, not a link target.
@@ -1347,9 +1491,9 @@ async function assertDotGitStaysLocal(
 }
 
 /** Check only entry names, never the files or link targets of a possible bare gitdir. */
-async function hasGitMetadataEntry(dir: string, name: string): Promise<boolean> {
+async function hasGitMetadataEntry(volume: GitVolume, dir: string, name: string): Promise<boolean> {
 	try {
-		await fs.lstat(path.join(dir, name));
+		await lstatGitChild(volume, path.join(dir, name));
 		return true;
 	} catch (error) {
 		if (isMissing(error)) return false;
@@ -1359,11 +1503,11 @@ async function hasGitMetadataEntry(dir: string, name: string): Promise<boolean> 
 
 /**
  * Refuse a workspace whose git metadata leads to a UNC or device path or to
- * another drive than the workspace's ({@link leavesWorkspaceVolume}), or
+ * a different mount (POSIX) or drive (Windows), or
  * redirects git to objects or a working tree outside the audited repository,
  * before resolving the repository or collecting Git evidence. An environment
  * that redirects git, or names a ceiling directory off the workspace's
- * drive, is refused
+ * mount or drive, is refused
  * ({@link assertGitEnvironmentStaysLocal}).
  * Stop at the first valid `.git`, like Git. Refuse invalid entries instead
  * of letting Git and the resolver disagree. Refuse possible implicit bare
@@ -1371,23 +1515,33 @@ async function hasGitMetadataEntry(dir: string, name: string): Promise<boolean> 
  * `safe.bareRepository` setting exempts (e.g. inside `.git/modules`).
  */
 export async function assertLocalGitMetadata(cwd: string, signal?: AbortSignal): Promise<string> {
+	return (await checkLocalGitMetadata(cwd, signal)).physical;
+}
+
+async function checkLocalGitMetadata(
+	cwd: string,
+	signal?: AbortSignal,
+): Promise<{ physical: string; volume: GitVolume; found: boolean }> {
 	const logical = path.resolve(cwd);
-	const volume = path.parse(logical).root;
-	await assertGitEnvironmentStaysLocal(volume);
-	const physical = await localGitPath(volume, logical, logical);
+	const lexical = { root: path.parse(logical).root };
+	if (process.platform === "win32") await assertGitEnvironmentStaysLocal(lexical);
+	const physical = await localGitPath(lexical, logical, logical);
+	const volume = await bindGitVolume(lexical, physical);
+	if (volume.posix) await assertGitEnvironmentStaysLocal(volume);
 	const proven = new Set<string>();
 	for (let dir = physical; ; ) {
 		signal?.throwIfAborted();
-		if (await assertDotGitStaysLocal(dir, volume, proven, signal)) return physical;
+		if (await assertDotGitStaysLocal(dir, volume, proven, signal)) return { physical, volume, found: true };
 		if (
-			(await hasGitMetadataEntry(dir, "HEAD")) &&
-			((await hasGitMetadataEntry(dir, "commondir")) ||
-				((await hasGitMetadataEntry(dir, "objects")) && (await hasGitMetadataEntry(dir, "refs"))))
+			(await hasGitMetadataEntry(volume, dir, "HEAD")) &&
+			((await hasGitMetadataEntry(volume, dir, "commondir")) ||
+				((await hasGitMetadataEntry(volume, dir, "objects")) && (await hasGitMetadataEntry(volume, dir, "refs"))))
 		) {
 			throw refuseRedirect(`${dir} looks like an implicit bare git repository`);
 		}
 		const parent = path.dirname(dir);
-		if (parent === dir) return physical;
+		// The JS repository resolver itself can climb across a mount boundary.
+		if (parent === dir || !(await isOnGitMount(volume, parent))) return { physical, volume, found: false };
 		dir = parent;
 	}
 }
@@ -1396,9 +1550,9 @@ export async function assertLocalGitMetadata(cwd: string, signal?: AbortSignal):
  * Whether `<dir>/.git` exists for git: a `.git` that cannot be reached
  * (`dir` cannot be searched) is no nested repository to git either.
  */
-async function gitCanReachDotGit(dir: string): Promise<boolean> {
+async function gitCanReachDotGit(volume: GitVolume, dir: string): Promise<boolean> {
 	try {
-		await fs.lstat(path.join(dir, ".git"));
+		await lstatGitChild(volume, path.join(dir, ".git"));
 		return true;
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException).code;
@@ -1427,7 +1581,8 @@ function containsCanonicalPath(root: string, target: string): boolean {
  * directory for a nested repository, opening its `.git` and the git dir that
  * names, and status and diff resolve the `HEAD` of each submodule. On
  * POSIX a link in the working tree is not followed, as git does not follow
- * it. Git for Windows walks into a directory junction as into a directory,
+ * it, but a direct mount is not a link and must be refused. Git for Windows
+ * walks into a directory junction as into a directory,
  * and Node cannot tell a junction from a directory symlink, so on Windows
  * every link to a directory must resolve inside `cwd`, the audited portion
  * of the repository. Check its canonical target, including linked ancestors,
@@ -1435,8 +1590,22 @@ function containsCanonicalPath(root: string, target: string): boolean {
  * too: that costs time, but cannot miss one git probes.
  */
 export async function assertNestedGitStaysLocal(root: string, signal?: AbortSignal, cwd = root): Promise<void> {
-	const top = path.resolve(root);
-	const volume = path.parse(top).root;
+	const lexical = { root: path.parse(path.resolve(root)).root };
+	const volume =
+		process.platform === "win32"
+			? lexical
+			: await bindGitVolume(lexical, await localGitPath(lexical, path.resolve(cwd), cwd));
+	await checkNestedGit(root, volume, signal, cwd);
+}
+
+async function checkNestedGit(
+	root: string,
+	volume: GitVolume,
+	signal: AbortSignal | undefined,
+	cwd: string,
+): Promise<void> {
+	const logical = path.resolve(root);
+	const top = volume.posix ? await localGitPath(volume, logical, root) : logical;
 	const checkDirectoryLinks = gitWalksDirectoryLinks();
 	// First check each component for off-volume redirects. Native realpath then
 	// supplies the filesystem's spelling for the containment test and cycle set.
@@ -1452,7 +1621,8 @@ export async function assertNestedGitStaysLocal(root: string, signal?: AbortSign
 		signal?.throwIfAborted();
 		const dir = stack.pop() as string;
 		// Opened by path, as git opens it: a case-insensitive volume finds `.GIT` too.
-		if (dir !== top && (await gitCanReachDotGit(dir))) await assertDotGitStaysLocal(dir, volume, proven, signal);
+		if (dir !== top && (await gitCanReachDotGit(volume, dir)))
+			await assertDotGitStaysLocal(dir, volume, proven, signal);
 		let entries: Dirent[] | undefined;
 		try {
 			entries = await listDirectory(dir, "a nested repository below it cannot be checked");
@@ -1466,7 +1636,7 @@ export async function assertNestedGitStaysLocal(root: string, signal?: AbortSign
 				throw refuseRedirect(`the working tree holds more than ${MAX_WORKTREE_ENTRIES} entries to check`);
 			if (entry.name === ".git") continue;
 			const named = path.join(dir, entry.name);
-			const kind = await entryKind(dir, entry);
+			const kind = await entryKind(volume, named, entry);
 			if (kind === "directory") {
 				stack.push(named);
 			} else if (kind === "link" && scope !== undefined) {
@@ -1594,11 +1764,11 @@ export async function collectWorkspaceState(
 	redact: FreshAuditRedactor = unmaskedGitText,
 ): Promise<FreshAuditWorkspaceState> {
 	try {
-		const checkedCwd = await assertLocalGitMetadata(cwd, signal);
-		// Do not run Git discovery on a directory whose .git entry did not resolve.
+		const { physical: checkedCwd, volume, found } = await checkLocalGitMetadata(cwd, signal);
+		if (!found) return { kind: "not_git" };
 		const root = (await git.repo.resolve(checkedCwd))?.repoRoot;
 		if (!root) return { kind: "not_git" };
-		await assertNestedGitStaysLocal(root, signal, checkedCwd);
+		await checkNestedGit(root, volume, signal, checkedCwd);
 		const inert = { inertWorktreeRead: true, signal } as const;
 		// The audit workspace is the session cwd, which may be a subdirectory of the repository: git
 		// runs there, so the pathspec `.` keeps sibling paths and changes out of the evidence.
