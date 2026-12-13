@@ -151,10 +151,18 @@ export class GitCommandError extends Error {
 	}
 }
 
+export class GitOutputLimitError extends Error {
+	constructor() {
+		super("Git output exceeded the 2 MiB per-stream limit; command output omitted.");
+		this.name = "GitOutputLimitError";
+	}
+}
+
 // ════════════════════════════════════════════════════════════════════════════
 // Internal: Core execution
 // ════════════════════════════════════════════════════════════════════════════
 
+const INERT_GIT_OUTPUT_LIMIT = 2 * 1024 * 1024;
 const NO_OPTIONAL_LOCKS = "--no-optional-locks";
 const HEAD_REF_PREFIX = "ref:";
 const LOCAL_BRANCH_PREFIX = "refs/heads/";
@@ -248,11 +256,27 @@ function formatCommandFailure(
 	return `git ${args.join(" ")} failed with exit code ${result.exitCode}`;
 }
 
+type GitPipeReader = import("node:stream/web").ReadableStreamDefaultReader<Uint8Array>;
+
+async function readInertGitOutput(reader: GitPipeReader): Promise<string> {
+	const decoder = new TextDecoder();
+	let bytes = 0;
+	let text = "";
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) return text + decoder.decode();
+		bytes += value.byteLength;
+		if (bytes > INERT_GIT_OUTPUT_LIMIT) throw new GitOutputLimitError();
+		text += decoder.decode(value, { stream: true });
+	}
+}
+
 async function runCommand(
 	cwd: string,
 	args: readonly string[],
 	options: CommandOptions = {},
 ): Promise<GitCommandResult> {
+	if (options.inertEnv) throwIfAborted(options.signal);
 	const commandArgs = withShortLivedGitConfig(options.readOnly ? withNoOptionalLocks(args) : [...args]);
 	const configuredEnv = options.env
 		? { ...projectSafeSpawnEnv(), GIT_OPTIONAL_LOCKS: "0", ...options.env }
@@ -269,12 +293,49 @@ async function runCommand(
 		// filtering, a repository could set e.g. `GIT_CONFIG_*` (`core.hooksPath`)
 		// or `GIT_SSH_COMMAND` and have GJC's own commit/fetch/push run its code.
 		env: options.noLazyFetch ? { ...baseEnv, ...NO_LAZY_FETCH_ENV } : baseEnv,
-		signal: options.signal,
+		// Start the inert pipes only when the bounded readers attach.
+		lazy: options.inertEnv,
+		signal: options.inertEnv ? undefined : options.signal,
 		stdin: normalizeStdin(options.stdin),
 		stdout: "pipe",
 		stderr: "pipe",
 		windowsHide: true,
 	});
+
+	if (options.inertEnv) {
+		const { signal } = options;
+		const aborted = Promise.withResolvers<never>();
+		const onAbort = () => aborted.reject(new ToolAbortError());
+		let stdoutReader: GitPipeReader | undefined;
+		let stderrReader: GitPipeReader | undefined;
+		try {
+			if (!child.stdout || !child.stderr) throw new Error("Failed to capture git command output.");
+			stdoutReader = child.stdout.getReader();
+			stderrReader = child.stderr.getReader();
+			const output = Promise.all([readInertGitOutput(stdoutReader), readInertGitOutput(stderrReader), child.exited]);
+			signal?.addEventListener("abort", onAbort, { once: true });
+			if (signal?.aborted) onAbort();
+			const [stdout, stderr, exitCode] = await Promise.race([output, aborted.promise]);
+			throwIfAborted(signal);
+			return { exitCode: exitCode ?? 0, stdout, stderr };
+		} catch (error) {
+			// Stop Git and close both pipes, including a read still pending on the other stream.
+			// A racing process exit must not replace the original error.
+			try {
+				if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+			} catch {}
+			await Promise.allSettled([
+				stdoutReader ? stdoutReader.cancel() : child.stdout?.cancel(),
+				stderrReader ? stderrReader.cancel() : child.stderr?.cancel(),
+				child.exited,
+			]);
+			throw error;
+		} finally {
+			signal?.removeEventListener("abort", onAbort);
+			stdoutReader?.releaseLock();
+			stderrReader?.releaseLock();
+		}
+	}
 
 	if (!child.stdout || !child.stderr) {
 		throw new Error("Failed to capture git command output.");
@@ -295,7 +356,7 @@ async function runCommand(
  * never follows a symlinked in-tree `.gitignore` or `.gitattributes`.
  */
 const MIN_INERT_READ_GIT = [2, 38] as const;
-let gitVersionReadsInertly: Promise<boolean> | undefined;
+let gitVersionReadsInertly: boolean | undefined;
 
 /** Whether `git --version` output names a git at least {@link MIN_INERT_READ_GIT}. */
 export function gitVersionAtLeastInertRead(versionOutput: string): boolean {
@@ -306,10 +367,13 @@ export function gitVersionAtLeastInertRead(versionOutput: string): boolean {
 	return major > needMajor || (major === needMajor && minor >= needMinor);
 }
 
-function readsInertly(cwd: string): Promise<boolean> {
-	gitVersionReadsInertly ??= runCommand(cwd, ["--version"], inertRepositoryOptions()).then(
-		result => result.exitCode === 0 && gitVersionAtLeastInertRead(result.stdout),
-	);
+async function readsInertly(cwd: string, signal?: AbortSignal): Promise<boolean> {
+	throwIfAborted(signal);
+	// Cache only a completed probe so aborting one caller cannot affect another.
+	if (gitVersionReadsInertly === undefined) {
+		const result = await runCommand(cwd, ["--version"], inertRepositoryOptions({ signal }));
+		gitVersionReadsInertly = result.exitCode === 0 && gitVersionAtLeastInertRead(result.stdout);
+	}
 	return gitVersionReadsInertly;
 }
 
@@ -341,7 +405,7 @@ function inertRepositoryOptions(
  * fails the command instead of running it unfiltered.
  */
 async function inertWorktreeOptions(cwd: string, options: CommandOptions): Promise<CommandOptions> {
-	if (!(await readsInertly(cwd))) {
+	if (!(await readsInertly(cwd, options.signal))) {
 		throw new Error(`git ${MIN_INERT_READ_GIT.join(".")} or newer is required for an inert working tree read.`);
 	}
 	const protectedOptions = inertRepositoryOptions(options);

@@ -816,20 +816,27 @@ function linuxMountAt(points: ReadonlyMap<string, string>, target: string): stri
 /** Snapshot the Linux mount namespace without opening any candidate metadata. */
 async function linuxMountPoints(): Promise<Map<string, string> | undefined> {
 	if (process.platform !== "linux") return undefined;
+	const unavailable = () => refuseRedirect("Linux mount identity could not be determined");
 	let info: string;
 	try {
 		info = await fs.readFile("/proc/self/mountinfo", "utf8");
-	} catch (error) {
-		const code = (error as NodeJS.ErrnoException).code;
-		// Restricted environments may not expose procfs. They still get st_dev checks.
-		if (isMissing(error) || code === "EACCES" || code === "EPERM") return undefined;
-		throw error;
+	} catch {
+		// st_dev alone cannot distinguish a bind mount from its backing filesystem.
+		throw unavailable();
 	}
 	const mountsByPoint = new Map<string, Map<string, string>>();
 	const ids = new Set<string>();
 	for (const line of info.split("\n")) {
+		if (!line) continue;
 		const [id, parent, , , encodedPoint] = line.split(" ");
-		if (!encodedPoint) continue;
+		if (
+			!/^\d+$/.test(id) ||
+			!/^\d+$/.test(parent) ||
+			ids.has(id) ||
+			!encodedPoint?.startsWith("/") ||
+			!line.includes(" - ")
+		)
+			throw unavailable();
 		const point = encodedPoint.replace(/\\([0-7]{3})/g, (_match, octal: string) =>
 			String.fromCharCode(Number.parseInt(octal, 8)),
 		);
@@ -855,7 +862,7 @@ async function linuxMountPoints(): Promise<Map<string, string> | undefined> {
 		for (let over = stack.get(id); over !== undefined && over !== id; over = stack.get(id)) id = over;
 		if (point === "/" || id !== inherited) points.set(point, id);
 	}
-	if (!points.has("/")) throw refuseRedirect("the Linux mount namespace could not be determined");
+	if (!points.has("/")) throw unavailable();
 	return points;
 }
 
@@ -992,10 +999,32 @@ async function localGitEntry(
 	}
 }
 
+const MAX_GIT_METADATA_BYTES = 1024 * 1024;
+
+/** Bound both the allocation and reads, even if a small metadata file grows after stat. */
+async function readCheckedMetadata(file: string): Promise<string> {
+	const handle = await fs.open(file, "r");
+	try {
+		const { size } = await handle.stat();
+		const tooLarge = () => refuseRedirect(`${file} exceeds the Git metadata size limit`);
+		if (size > MAX_GIT_METADATA_BYTES) throw tooLarge();
+		const buffer = Buffer.allocUnsafe(size + 1);
+		let offset = 0;
+		while (offset <= size) {
+			const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
+			if (!bytesRead) return buffer.toString("utf8", 0, offset);
+			offset += bytesRead;
+		}
+		throw tooLarge();
+	} finally {
+		await handle.close();
+	}
+}
+
 /** Contents of a metadata file, read only once its own path is local and it is a regular file. */
 async function readGitMetadataFile(volume: GitVolume, file: string, what: string): Promise<string | undefined> {
 	const entry = await localGitEntry(volume, file, what);
-	return entry?.kind === "file" ? fs.readFile(entry.path, "utf8") : undefined;
+	return entry?.kind === "file" ? readCheckedMetadata(entry.path) : undefined;
 }
 
 /**
@@ -1297,7 +1326,7 @@ async function isSubmoduleGitDir(gitDir: string, worktree: string, volume: GitVo
 			let superGitDir: string | undefined;
 			if (entry.kind === "directory") superGitDir = candidate;
 			else if (entry.kind === "file") {
-				const pointer = gitWrittenDirPointer(await fs.readFile(candidate, "utf8"));
+				const pointer = gitWrittenDirPointer(await readCheckedMetadata(candidate));
 				if (pointer) superGitDir = await localStoredPath(volume, pointer, dir, candidate);
 			}
 			if (superGitDir && (await localGitEntry(volume, superGitDir, candidate))?.kind === "directory") {
@@ -1460,9 +1489,7 @@ async function assertDotGitStaysLocal(
 		await assertLocalGitDir(entry.path, { volume, worktree, bases: [candidate], walk }, true, signal);
 		return true;
 	}
-	if ((await fs.lstat(entry.path)).size > 1024 * 1024)
-		throw refuseRedirect(`${candidate} is too large to be a gitdir file`);
-	const content = await fs.readFile(entry.path, "utf8");
+	const content = await readCheckedMetadata(entry.path);
 	const what = `the gitdir named by ${candidate}`;
 	const pointer = gitWrittenDirPointer(content);
 	const resolverPointer = git.parseGitDirPointer(content);

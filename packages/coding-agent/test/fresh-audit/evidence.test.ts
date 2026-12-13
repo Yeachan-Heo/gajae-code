@@ -1357,6 +1357,20 @@ describe("fresh-audit evidence bundle", () => {
 		return result.stdout.toString();
 	}
 
+	itInertGit("refuses oversized Git diff stdout without capping non-inert reads", async () => {
+		const dir = repo();
+		commit(dir);
+		fs.writeFileSync(path.join(dir, "a.txt"), `evidence line ${"x".repeat(520)}\n`.repeat(4096));
+
+		const fullDiff = await gitModule.diff(dir, { base: "HEAD", files: ["."] });
+		expect(Buffer.byteLength(fullDiff)).toBeGreaterThan(2 * 1024 * 1024);
+		expect(fullDiff).toContain("+evidence line ");
+		expect(await collectWorkspaceState(dir)).toEqual({
+			kind: "git_error",
+			message: expect.stringContaining("Git output exceeded"),
+		});
+	});
+
 	function addWorktree(main: string): { worktree: string; gitDir: string } {
 		const worktree = `${main}-wt`;
 		tempDirs.push(worktree);
@@ -1544,6 +1558,42 @@ describe("fresh-audit evidence bundle", () => {
 				if (platform) Object.defineProperty(process, "platform", platform);
 				reader.mockRestore();
 				configRead.mockRestore();
+			}
+		});
+
+		it.each([
+			"ENOENT",
+			"EACCES",
+			"malformed",
+		])("refuses Linux mountinfo %s before inspecting Git metadata", async fault => {
+			const dir = fs.realpathSync(repo());
+			const metadata = path.join(dir, ".git");
+			const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+			const realReadFile = fsPromises.readFile;
+			const readFile = vi.spyOn(fsPromises, "readFile").mockImplementation((async (
+				...args: Parameters<typeof realReadFile>
+			) => {
+				if (args[0] !== "/proc/self/mountinfo") return realReadFile(...args);
+				if (fault === "malformed") return "1 0 8:1 / / rw - ext4 /dev/root rw\ninvalid mount record\n";
+				throw Object.assign(new Error(`mountinfo read failed: ${fault}`), { code: fault });
+			}) as typeof realReadFile);
+			const lstat = vi.spyOn(fsPromises, "lstat");
+			const spawn = vi.spyOn(Bun, "spawn");
+			try {
+				Object.defineProperty(process, "platform", { value: "linux" });
+				expect(await collectWorkspaceState(dir)).toEqual({
+					kind: "git_error",
+					message: expect.stringContaining("mount identity"),
+				});
+				expect(readFile).toHaveBeenCalledWith("/proc/self/mountinfo", "utf8");
+				expect(statCallsUnder(lstat, [metadata])).toEqual([]);
+				expect(statCallsUnder(readFile, [metadata])).toEqual([]);
+				expect(spawn).not.toHaveBeenCalled();
+			} finally {
+				Object.defineProperty(process, "platform", platform);
+				readFile.mockRestore();
+				lstat.mockRestore();
+				spawn.mockRestore();
 			}
 		});
 
@@ -2520,6 +2570,47 @@ describe("fresh-audit evidence bundle", () => {
 				await refused(nested, "is not valid git metadata", unchecked);
 			});
 
+			itInertGit("refuses an oversized HEAD before reading its contents", async () => {
+				const dir = fs.realpathSync(repo());
+				commit(dir);
+				const headFile = path.join(dir, ".git", "HEAD");
+				expect(await collectWorkspaceState(dir)).toMatchObject({
+					kind: "git",
+					head: gitIn(dir, "rev-parse", "HEAD").trim(),
+					status: "",
+					diff: "",
+				});
+				fs.truncateSync(headFile, 1024 * 1024 + 1);
+
+				const readHead = vi.fn(async () => {
+					throw new Error("attempted to read oversized HEAD contents");
+				});
+				const realOpen = fsPromises.open;
+				const open = vi.spyOn(fsPromises, "open").mockImplementation(async (file, ...args) => {
+					const handle = await realOpen(file, ...args);
+					if (file === headFile) {
+						handle.read = readHead;
+						handle.readFile = readHead;
+					}
+					return handle;
+				});
+				const readFile = vi.spyOn(fsPromises, "readFile");
+				const spawn = vi.spyOn(Bun, "spawn");
+				try {
+					expect(await collectWorkspaceState(dir)).toEqual({
+						kind: "git_error",
+						message: expect.stringContaining("metadata size limit"),
+					});
+					expect(readHead).not.toHaveBeenCalled();
+					expect(statCallsUnder(readFile, [headFile])).toEqual([]);
+					expect(spawn).not.toHaveBeenCalled();
+				} finally {
+					open.mockRestore();
+					readFile.mockRestore();
+					spawn.mockRestore();
+				}
+			});
+
 			itInertGit("treats HEAD as git does when a vertical tab or form feed follows ref:", async () => {
 				const main = repo();
 				commit(main);
@@ -2975,6 +3066,30 @@ describe("fresh-audit evidence bundle", () => {
 			status: expect.stringContaining("A  staged.txt"),
 			diff: expect.stringContaining("+staged"),
 		});
+	});
+
+	itInertGit("refuses oversized Git diff stderr without exposing its contents", () => {
+		const dir = repo();
+		commit(dir);
+		const evidence = new URL("../../src/fresh-audit/evidence.ts", import.meta.url).href;
+		// Replace only the diff command with a real subprocess that writes to its stderr pipe.
+		const emitStderr = 'require("node:fs").writeFileSync(2, "fixture diagnostic ".repeat(120_000));';
+		const script = `
+			const spawn = Bun.spawn;
+			Bun.spawn = (argv, options) => Array.isArray(argv) && argv.includes("--no-ext-diff")
+				? spawn([process.execPath, "-e", ${JSON.stringify(emitStderr)}], options)
+				: spawn(argv, options);
+			const { collectWorkspaceState } = await import(${JSON.stringify(evidence)});
+			console.log(JSON.stringify(await collectWorkspaceState(${JSON.stringify(dir)})));
+		`;
+		const result = Bun.spawnSync([process.execPath, "-e", script]);
+		expect(result.exitCode, result.stderr.toString()).toBe(0);
+		const output = result.stdout.toString();
+		expect(JSON.parse(output.trim().split("\n").at(-1) ?? "")).toEqual({
+			kind: "git_error",
+			message: expect.stringContaining("Git output exceeded"),
+		});
+		expect(`${output}${result.stderr.toString()}`).not.toContain("fixture diagnostic");
 	});
 
 	it.skipIf(process.platform === "win32")(
