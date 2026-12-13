@@ -23,7 +23,13 @@ import {
 	renderFreshAuditMarkdown,
 	runFreshAudit,
 } from "../../src/fresh-audit/audit";
-import { FRESH_AUDIT_ENTRY_TYPE, type FreshAuditEntryData } from "../../src/fresh-audit/evidence";
+import {
+	evidenceHashFromSections,
+	FRESH_AUDIT_ENTRY_TYPE,
+	type FreshAuditEntryData,
+	hashEvidenceBundle,
+	hashWorkspaceState,
+} from "../../src/fresh-audit/evidence";
 import { ArtifactProtocolHandler } from "../../src/internal-urls/artifact-protocol";
 import type { InternalUrl } from "../../src/internal-urls/types";
 import { buildMemoryToolDeveloperInstructions, getMemoryRoot } from "../../src/memories";
@@ -55,6 +61,7 @@ import type { ExecutorOptions } from "../../src/task/executor";
 import * as executorModule from "../../src/task/executor";
 import type { AgentDefinition, SingleResult } from "../../src/task/types";
 import { EventBus } from "../../src/utils/event-bus";
+import { gitVersionAtLeastInertRead } from "../../src/utils/git";
 import { loadTestTheme } from "../helpers/test-theme";
 import { createTestSession, type TestSessionContext, userMsg } from "../utilities";
 
@@ -145,6 +152,20 @@ async function readArtifact(session: TestSessionContext["session"], uri: string)
 	const url = new URL(uri) as InternalUrl;
 	const resource = await handler.resolve(url, { getArtifactsDir: () => session.sessionManager.getArtifactsDir() });
 	return resource.content;
+}
+
+function runTestGit(cwd: string, ...args: string[]): string {
+	const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_")));
+	const result = Bun.spawnSync(["git", ...args], {
+		cwd,
+		env: {
+			...env,
+			GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
+			GIT_CONFIG_NOSYSTEM: "1",
+		},
+	});
+	expect(result.exitCode, result.stderr.toString()).toBe(0);
+	return result.stdout.toString().trim();
 }
 
 function auditEntries(session: TestSessionContext["session"]): FreshAuditEntryData[] {
@@ -328,6 +349,92 @@ describe("/fresh-audit runtime", () => {
 		expect(auditEntries(ctx.session).map(entry => entry.artifact)).toEqual([result.artifact]);
 		const loaded = await loadFreshAuditRecord(ctx.session, result.artifact);
 		expect(loaded.bundleHash).toBe(result.record.bundleHash);
+		expect(loaded.bundle.workspace).toEqual({ kind: "not_git" });
+		expect(loaded.bundle.sectionHashes.workspace).toMatch(/^[a-f0-9]{64}$/);
+	});
+
+	it("loads a stored pre-workspace audit artifact with its original three section hashes", async () => {
+		// Captured from runFreshAudit on 7d3af9ad8253 with a fixed clock and fixture cwd.
+		const bytes = String.raw`{
+  "schema": "gjc.fresh_audit.v1",
+  "createdAt": "1970-01-01T00:00:00.000Z",
+  "sourceSessionId": "01a26fbb-362b-7301-9133-428d134839ef",
+  "role": "critic",
+  "mode": "premise-audit",
+  "model": {
+    "requested": [
+      "anthropic/claude-sonnet-4-5"
+    ]
+  },
+  "bundleHash": "8ecb1091c6e8c1e49de41f3c316f765c4d9d7e0aebb2cb0b8e3765509cc99deb",
+  "evidenceHash": "e8cb9c76f401938043bb916afb76766adf0c0f15b8421bfb1c670252ddd761ac",
+  "bundle": {
+    "schema": "gjc.fresh_audit.evidence.v1",
+    "sessionId": "01a26fbb-362b-7301-9133-428d134839ef",
+    "cwd": "/workspace/legacy-audit",
+    "userRequests": {
+      "entries": [
+        {
+          "index": 1,
+          "text": "Render the chart"
+        }
+      ],
+      "omitted": 0
+    },
+    "trace": {
+      "entries": [],
+      "total": 0,
+      "omitted": 0
+    },
+    "artifactPaths": [],
+    "sectionHashes": {
+      "userRequests": "86850b00f9c48d116b47aa4a3103525a3ce52523dcf43a9087193c8abfca306a",
+      "trace": "506fa871fa95b09107f5be0ab366dbdd638898e81b42a5cea1632e7911955eb7",
+      "artifactPaths": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+    }
+  },
+  "verdict": {
+    "verdict": "OKAY",
+    "goal": "Render the chart",
+    "premise_assessment": "The renderer is the right target",
+    "hidden_assumptions": [],
+    "goal_mismatches": [],
+    "alternative_strategy": "",
+    "repeats_prior_audit": false,
+    "evidence_refs": []
+  },
+  "criticOutput": "{\"verdict\":\"OKAY\",\"goal\":\"Render the chart\",\"premise_assessment\":\"The renderer is the right target\",\"hidden_assumptions\":[],\"goal_mismatches\":[],\"alternative_strategy\":\"\",\"repeats_prior_audit\":false,\"evidence_refs\":[]}"
+}
+`;
+		await ctx.session.newSession();
+		ctx.sessionManager.appendMessage(userMsg("Render the chart"));
+		const id = await ctx.sessionManager.saveArtifact(bytes, "fresh-audit");
+		if (id === undefined) throw new Error("legacy audit artifact missing");
+		const artifact = `artifact://${id}`;
+		const artifactPath = await ctx.sessionManager.getArtifactPath(id);
+		if (!artifactPath) throw new Error("legacy audit artifact path missing");
+		expect(path.basename(artifactPath)).toBe(`${id}.fresh-audit.log`);
+		const record = await loadFreshAuditRecord(ctx.session, artifact);
+		expect(record).toEqual(JSON.parse(bytes));
+		expect(record.bundle).not.toHaveProperty("workspace");
+		expect(Object.keys(record.bundle.sectionHashes)).toEqual(["userRequests", "trace", "artifactPaths"]);
+		const markdown = renderFreshAuditMarkdown({ record, artifact });
+		expect(markdown).toContain("The renderer is the right target");
+		expect(markdown).not.toContain("git evidence");
+
+		ctx.sessionManager.appendCustomEntry(FRESH_AUDIT_ENTRY_TYPE, {
+			artifact,
+			bundleHash: record.bundleHash,
+			verdict: record.verdict.verdict,
+			createdAt: record.createdAt,
+			sectionHashes: record.bundle.sectionHashes,
+			traceTotal: record.bundle.trace.total,
+		} satisfies FreshAuditEntryData);
+		const { record: next } = await runFreshAudit(ctx.session, { runCritic: recordingRunner().runner });
+		expect(next.bundle.priorAudit).toMatchObject({
+			artifact,
+			delta: { evidenceChanged: true, changedSections: ["workspace"], newTraceEntries: 0 },
+		});
 	});
 
 	it("labels the evidence hash, not the full bundle hash, as the evidence sha256", async () => {
@@ -498,6 +605,119 @@ describe("/fresh-audit runtime", () => {
 			data: placeholder,
 			mimeType: "text/plain",
 		});
+	});
+
+	it("captures Git changes in the critic task and persisted audit, and reports a workspace-only delta", async () => {
+		const cwd = ctx.sessionManager.getCwd();
+		runTestGit(cwd, "init", "-q", "--template=");
+		// The session's own files must not change the Git status between audits.
+		await Bun.write(path.join(cwd, ".git", "info", "exclude"), "/*\n!/chart.ts\n!/untracked.md\n");
+		await Bun.write(path.join(cwd, "chart.ts"), "export const chart = 'empty';\n");
+		runTestGit(cwd, "add", "chart.ts");
+		runTestGit(cwd, "-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "-qm", "initial chart");
+		const head = runTestGit(cwd, "rev-parse", "HEAD");
+		const first = await runFreshAudit(ctx.session, { runCritic: recordingRunner().runner });
+		if (!gitVersionAtLeastInertRead(runTestGit(cwd, "--version"))) {
+			const stored = await loadFreshAuditRecord(ctx.session, first.artifact);
+			expect(stored.bundle.workspace).toMatchObject({
+				kind: "git_error",
+				message: expect.stringContaining("git 2.38"),
+			});
+			expect(renderFreshAuditMarkdown(first)).toContain("No git evidence:");
+			return;
+		}
+		expect(first.record.bundle.workspace).toEqual({
+			kind: "git",
+			root: fs.realpathSync(cwd),
+			head,
+			status: "",
+			diff: "",
+		});
+
+		await Bun.write(path.join(cwd, "chart.ts"), "export const chart = 'updated';\n");
+		await Bun.write(path.join(cwd, "untracked.md"), "untracked contents\n");
+		const { calls, runner } = recordingRunner();
+		const second = await runFreshAudit(ctx.session, { runCritic: runner });
+		const stored = await loadFreshAuditRecord(ctx.session, second.artifact);
+		expect(stored.bundle.workspace).toMatchObject({
+			kind: "git",
+			head,
+			status: expect.stringContaining(" M chart.ts\n?? untracked.md"),
+			diff: expect.stringContaining("+export const chart = 'updated';"),
+		});
+		expect(calls[0].task).toContain("?? untracked.md");
+		expect(calls[0].task).toContain("+export const chart = 'updated';");
+		expect(calls[0].task).not.toContain("untracked contents");
+		expect(stored.bundle.sectionHashes.workspace).not.toBe(first.record.bundle.sectionHashes.workspace);
+		expect(stored.evidenceHash).not.toBe(first.record.evidenceHash);
+		expect(stored.bundle.priorAudit).toMatchObject({
+			artifact: first.artifact,
+			delta: { evidenceChanged: true, changedSections: ["workspace"], newTraceEntries: 0 },
+		});
+		expect(renderFreshAuditMarkdown(second)).toContain("evidence changed in workspace");
+	});
+
+	it("keeps a configured secret in a refused HEAD ref name out of the critic task and the audit record", async () => {
+		const secret = "team\\vault-7731";
+		const obfuscator = createSecretObfuscator([{ type: "plain", content: secret }]);
+		Object.defineProperty(ctx.session, "secretObfuscator", { get: () => obfuscator });
+		const cwd = ctx.sessionManager.getCwd();
+		runTestGit(cwd, "init", "-q", "--template=");
+		// Refused for its backslash; an escaped spelling in the message would slip past masking.
+		await Bun.write(path.join(cwd, ".git", "HEAD"), `ref: refs/heads/${secret}\n`);
+		const { calls, runner } = recordingRunner();
+		const audit = await runFreshAudit(ctx.session, { runCritic: runner });
+		expect(audit.record.bundle.workspace).toMatchObject({
+			kind: "git_error",
+			message: expect.stringContaining("names a ref git would refuse"),
+		});
+		for (const text of [
+			calls[0].task,
+			JSON.stringify(audit.record),
+			await readArtifact(ctx.session, audit.artifact),
+		]) {
+			expect(text).not.toContain("vault-7731");
+		}
+	});
+
+	it("keeps a configured secret in a refused config include key out of the critic task and the audit record", async () => {
+		// Git lowercases config keys, which would prevent a case-sensitive secret match.
+		const secret = "Vault-7731-Mixed";
+		const obfuscator = createSecretObfuscator([{ type: "plain", content: secret }]);
+		Object.defineProperty(ctx.session, "secretObfuscator", { get: () => obfuscator });
+		const cwd = ctx.sessionManager.getCwd();
+		runTestGit(cwd, "init", "-q", "--template=");
+		const config = path.join(cwd, ".git", "config");
+		const originalConfig = await Bun.file(config).text();
+		await Bun.write(config, `${originalConfig}[include]\n\t${secret} = x\n[include "${secret}"]\n\tpath = y\n`);
+		const { calls, runner } = recordingRunner();
+		const audit = await runFreshAudit(ctx.session, { runCritic: runner });
+		expect(audit.record.bundle.workspace).toMatchObject({
+			kind: "git_error",
+			message: expect.stringContaining("includes another config file"),
+		});
+		for (const text of [
+			calls[0].task,
+			JSON.stringify(audit.record),
+			await readArtifact(ctx.session, audit.artifact),
+		]) {
+			expect(text.toLowerCase()).not.toContain(secret.toLowerCase());
+		}
+	});
+
+	it("names why the audit has no Git evidence in the verdict the user sees", async () => {
+		const cwd = ctx.sessionManager.getCwd();
+		runTestGit(cwd, "init", "-q", "--template=");
+		// Borrowed objects are refused before Git runs, on any Git version.
+		await Bun.write(path.join(cwd, ".git", "objects", "info", "alternates"), "/elsewhere/objects\n");
+		const audit = await runFreshAudit(ctx.session, { runCritic: recordingRunner().runner });
+		const record = await loadFreshAuditRecord(ctx.session, audit.artifact);
+		const { workspace } = record.bundle;
+		if (workspace?.kind !== "git_error") throw new Error("expected Git capture to fail");
+		expect(workspace.message).toContain("uses git object alternates");
+		expect(renderFreshAuditMarkdown({ record, artifact: audit.artifact })).toContain(
+			`No git evidence: ${workspace.message}`,
+		);
 	});
 
 	it("defaults the critic model to the role binding chain without an explicit --model", async () => {
@@ -1679,6 +1899,48 @@ describe("fresh-audit publication and sharing", () => {
 		expect(next.artifact).not.toBe(artifact);
 		expect((await loadFreshAuditRecord(ctx.session, next.artifact)).verdict).toEqual(VERDICT);
 		expect(auditEntries(ctx.session).map(entry => entry.artifact)).toEqual([artifact, next.artifact]);
+	});
+
+	it("rejects corrupt workspace evidence even when the outer hashes verify", async () => {
+		await submit();
+		const { artifact } = await runFreshAudit(ctx.session);
+		const artifactPath = await ctx.sessionManager.getArtifactPath(artifact.slice("artifact://".length));
+		if (!artifactPath) throw new Error("audit artifact missing");
+		const original = await loadFreshAuditRecord(ctx.session, artifact);
+		expect(original.bundle.workspace).toEqual({ kind: "not_git" });
+		const missingWorkspace = structuredClone(original.bundle);
+		delete missingWorkspace.workspace;
+		const missingDigest = structuredClone(original.bundle);
+		delete missingDigest.sectionHashes.workspace;
+		const changedWorkspace = structuredClone(original.bundle);
+		changedWorkspace.workspace = { kind: "git_error", message: "forged error" };
+		const malformedWorkspace = structuredClone(original.bundle);
+		malformedWorkspace.workspace = { kind: "git_error" } as NonNullable<typeof original.bundle.workspace>;
+		malformedWorkspace.sectionHashes.workspace = hashWorkspaceState(malformedWorkspace.workspace);
+		const invalidCount = structuredClone(original.bundle);
+		invalidCount.workspace = {
+			kind: "git",
+			root: ctx.tempDir,
+			head: null,
+			status: "",
+			diff: "",
+			excludedSubmodules: ["vendor"],
+			excludedSubmodulesOmitted: -1,
+		};
+		invalidCount.sectionHashes.workspace = hashWorkspaceState(invalidCount.workspace);
+
+		for (const bundle of [missingWorkspace, missingDigest, changedWorkspace, malformedWorkspace, invalidCount]) {
+			await Bun.write(
+				artifactPath,
+				JSON.stringify({
+					...original,
+					bundle,
+					bundleHash: hashEvidenceBundle(bundle),
+					evidenceHash: evidenceHashFromSections(bundle.sectionHashes),
+				}),
+			);
+			await expect(loadFreshAuditRecord(ctx.session, artifact)).rejects.toThrow("failed its evidence hash check");
+		}
 	});
 
 	it("refuses unknown, ambiguous, and unauthenticated destinations before dispatch", async () => {

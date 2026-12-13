@@ -56,6 +56,8 @@ export interface DiffOptions {
 	readonly env?: Record<string, string | undefined>;
 	readonly files?: readonly string[];
 	readonly head?: string;
+	/** Disable helpers, index refresh, and lazy fetch. Requires preflighted Git metadata. */
+	readonly inertWorktreeRead?: boolean;
 	readonly nameOnly?: boolean;
 	readonly noIndex?: { left: string; right: string };
 	readonly numstat?: boolean;
@@ -64,6 +66,8 @@ export interface DiffOptions {
 }
 
 export interface StatusOptions {
+	/** Disable helpers, index refresh, and lazy fetch. Requires preflighted Git metadata. */
+	readonly inertWorktreeRead?: boolean;
 	readonly pathspecs?: readonly string[];
 	readonly porcelainV1?: boolean;
 	readonly signal?: AbortSignal;
@@ -160,12 +164,37 @@ const SHORT_LIVED_GIT_CONFIG: readonly (readonly [key: string, value: string])[]
 	["core.untrackedCache", "false"],
 ];
 const REMOTE_ALREADY_EXISTS = /remote .* already exists/i;
+const NO_LAZY_FETCH_ENV = { GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" } as const;
+const EXPLICIT_BARE_CONFIG = {
+	GIT_CONFIG_COUNT: "1",
+	GIT_CONFIG_KEY_0: "safe.bareRepository",
+	GIT_CONFIG_VALUE_0: "explicit",
+} as const;
 
 interface CommandOptions {
 	readonly env?: Record<string, string | undefined>;
+	/**
+	 * Fail instead of fetching missing partial-clone objects. Sets
+	 * `GIT_NO_LAZY_FETCH=1` and allows no transport (`GIT_ALLOW_PROTOCOL` empty),
+	 * so a git that predates the former still cannot reach a promisor remote.
+	 */
+	readonly noLazyFetch?: boolean;
+	/**
+	 * Disable trace output, including targets set by global or system config.
+	 */
+	readonly noTrace?: boolean;
 	readonly readOnly?: boolean;
 	readonly signal?: AbortSignal;
 	readonly stdin?: string | Uint8Array | ArrayBuffer | SharedArrayBuffer;
+}
+
+/** Clear inherited trace settings and turn off configured Trace2 destinations. */
+function withoutTraceEnv(env: Record<string, string | undefined>): Record<string, string | undefined> {
+	const cleared = { ...env };
+	for (const name of Object.keys(env)) {
+		if (name.toUpperCase().startsWith("GIT_TRACE")) cleared[name] = undefined;
+	}
+	return { ...cleared, GIT_TRACE2: "0", GIT_TRACE2_EVENT: "0", GIT_TRACE2_PERF: "0" };
 }
 
 function normalizeStdin(input: CommandOptions["stdin"]): "ignore" | Uint8Array {
@@ -198,12 +227,16 @@ async function runCommand(
 	options: CommandOptions = {},
 ): Promise<GitCommandResult> {
 	const commandArgs = withShortLivedGitConfig(options.readOnly ? withNoOptionalLocks(args) : [...args]);
+	const configuredEnv = options.env
+		? { ...projectSafeSpawnEnv(), GIT_OPTIONAL_LOCKS: "0", ...options.env }
+		: projectSafeSpawnEnv();
+	const baseEnv = options.noTrace ? withoutTraceEnv(configuredEnv) : configuredEnv;
 	const child = Bun.spawn(["git", ...commandArgs], {
 		cwd,
 		// The inherited environment holds the autoloaded project `.env`; without
 		// filtering, a repository could set e.g. `GIT_CONFIG_*` (`core.hooksPath`)
 		// or `GIT_SSH_COMMAND` and have GJC's own commit/fetch/push run its code.
-		env: options.env ? { ...projectSafeSpawnEnv(), GIT_OPTIONAL_LOCKS: "0", ...options.env } : projectSafeSpawnEnv(),
+		env: options.noLazyFetch ? { ...baseEnv, ...NO_LAZY_FETCH_ENV } : baseEnv,
 		signal: options.signal,
 		stdin: normalizeStdin(options.stdin),
 		stdout: "pipe",
@@ -222,6 +255,95 @@ async function runCommand(
 	]);
 
 	return { exitCode: exitCode ?? 0, stdout, stderr };
+}
+
+/**
+ * Git 2.38 supports `safe.bareRepository=explicit` in protected config.
+ * It also treats `core.fsmonitor=false` as disabled, not a hook path, and
+ * never follows a symlinked in-tree `.gitignore` or `.gitattributes`.
+ */
+const MIN_INERT_READ_GIT = [2, 38] as const;
+let gitVersionReadsInertly: Promise<boolean> | undefined;
+
+/** Whether `git --version` output names a git at least {@link MIN_INERT_READ_GIT}. */
+export function gitVersionAtLeastInertRead(versionOutput: string): boolean {
+	const match = /git version (\d+)\.(\d+)/.exec(versionOutput);
+	if (!match) return false;
+	const [major, minor] = [Number(match[1]), Number(match[2])];
+	const [needMajor, needMinor] = MIN_INERT_READ_GIT;
+	return major > needMajor || (major === needMajor && minor >= needMinor);
+}
+
+function readsInertly(cwd: string): Promise<boolean> {
+	gitVersionReadsInertly ??= runCommand(cwd, ["--version"], inertRepositoryOptions()).then(
+		result => result.exitCode === 0 && gitVersionAtLeastInertRead(result.stdout),
+	);
+	return gitVersionReadsInertly;
+}
+
+function inertRepositoryOptions(
+	options: CommandOptions = {},
+): CommandOptions & { env: Record<string, string | undefined> } {
+	const env: Record<string, string | undefined> = { ...options.env };
+	for (const name of Object.keys({ ...projectSafeSpawnEnv(), ...env })) {
+		// GIT_CONFIG selects an alternate file only for `git config`, not for status or diff.
+		if (/^GIT_CONFIG(?:_(?:COUNT|PARAMETERS|KEY_\d+|VALUE_\d+))?$/i.test(name)) env[name] = undefined;
+	}
+	Object.assign(env, EXPLICIT_BARE_CONFIG);
+	return { ...options, env, noLazyFetch: true, noTrace: true, readOnly: true };
+}
+
+/**
+ * Prepare a preflighted `status` or `diff` to read without side effects.
+ * Status honors `--no-optional-locks`; diff needs its own index-refresh guard.
+ * Refuse config-named order files rather than resolving their paths. Neither
+ * read writes the index, so no hook fires. Clear configured excludes and
+ * attributes files and all filter commands. The callers also suppress
+ * submodule worktree reads, external diff, and textconv. Common command
+ * config disables fsmonitor.
+ *
+ * The overrides go through `GIT_CONFIG_COUNT`, which takes any key `git config`
+ * lists (a `-c` argument would split a driver name at its first `=`).
+ * Drop inherited command config so it cannot redirect or override these reads.
+ * A git older than {@link MIN_INERT_READ_GIT}, or a key git cannot parse back,
+ * fails the command instead of running it unfiltered.
+ */
+async function inertWorktreeOptions(cwd: string, options: CommandOptions): Promise<CommandOptions> {
+	if (!(await readsInertly(cwd))) {
+		throw new Error(`git ${MIN_INERT_READ_GIT.join(".")} or newer is required for an inert working tree read.`);
+	}
+	const protectedOptions = inertRepositoryOptions(options);
+	const { env } = protectedOptions;
+	const listArgs = ["config", "--name-only", "-z", "--get-regexp", "^(filter\\.|diff\\.orderfile$)"];
+	const listed = await runCommand(cwd, listArgs, protectedOptions);
+	// Exit 1 means no key matched.
+	if (listed.exitCode !== 0 && listed.exitCode !== 1) throw new GitCommandError(listArgs, listed);
+	const drivers = new Set<string>();
+	for (const key of listed.stdout.split("\0")) {
+		if (key === "diff.orderfile") {
+			throw new Error(`Cannot read the working tree inertly with ${key} configured.`);
+		}
+		const last = key.lastIndexOf(".");
+		// `filter..clean` is the empty-named driver that the attribute `filter=` selects.
+		if (key.startsWith("filter.") && last >= "filter.".length) drivers.add(key.slice("filter.".length, last));
+	}
+	const overrides = [
+		["core.excludesFile", ""],
+		["core.attributesFile", ""],
+		["diff.autoRefreshIndex", "false"],
+		...[...drivers].flatMap(driver => [
+			[`filter.${driver}.clean`, ""],
+			[`filter.${driver}.smudge`, ""],
+			[`filter.${driver}.process`, ""],
+			[`filter.${driver}.required`, "false"],
+		]),
+	];
+	env.GIT_CONFIG_COUNT = String(overrides.length + 1);
+	for (const [index, [key, value]] of overrides.entries()) {
+		env[`GIT_CONFIG_KEY_${index + 1}`] = key;
+		env[`GIT_CONFIG_VALUE_${index + 1}`] = value;
+	}
+	return protectedOptions;
 }
 
 function withNoOptionalLocks(args: readonly string[]): string[] {
@@ -343,6 +465,10 @@ function trimScalar(text: string | undefined): string | undefined {
 
 function buildDiffArgs(options: DiffOptions): string[] {
 	const args = ["diff"];
+	if (options.inertWorktreeRead) {
+		// Inline submodule diffs would start an unguarded child git.
+		args.push("--no-ext-diff", "--no-textconv", "--no-color", "--submodule=short", "--ignore-submodules=dirty");
+	}
 	if (options.binary) args.push("--binary");
 	if (options.cached) args.push("--cached");
 	if (options.nameOnly) args.push("--name-only");
@@ -460,7 +586,8 @@ async function readOptionalText(filePath: string): Promise<string | null> {
 	return retryOnEintr(async () => await Bun.file(filePath).text());
 }
 
-function parseGitDirPointer(content: string): string | null {
+/** The path a `.git` file names (`gitdir: <path>`), with the grammar repository discovery uses. */
+export function parseGitDirPointer(content: string): string | null {
 	const match = /^gitdir:\s*(.+)\s*$/iu.exec(content.trim());
 	return match?.[1] ?? null;
 }
@@ -729,11 +856,18 @@ function parseStatusPorcelain(text: string): GitStatusSummary {
 /** Run `git diff` with the given options. Returns raw diff text. */
 export const diff = Object.assign(
 	async function diff(cwd: string, options: DiffOptions = {}): Promise<string> {
+		let commandOptions: CommandOptions = {
+			env: options.env,
+			readOnly: true,
+			signal: options.signal,
+		};
 		const args = buildDiffArgs(options);
+		if (options.inertWorktreeRead) commandOptions = await inertWorktreeOptions(cwd, commandOptions);
+
 		if (options.allowFailure) {
-			return (await runCommand(cwd, args, { env: options.env, readOnly: true, signal: options.signal })).stdout;
+			return (await runCommand(cwd, args, commandOptions)).stdout;
 		}
-		return runText(cwd, args, { env: options.env, readOnly: true, signal: options.signal });
+		return runText(cwd, args, commandOptions);
 	},
 	{
 		/** List changed file paths. */
@@ -803,10 +937,13 @@ export const status = Object.assign(
 	async function status(cwd: string, options: StatusOptions = {}): Promise<string> {
 		const args = ["status"];
 		args.push(options.porcelainV1 ? "--porcelain=v1" : "--porcelain");
+		if (options.inertWorktreeRead) args.push("--ignore-submodules=dirty");
 		if (options.z) args.push("-z");
 		if (options.untrackedFiles) args.push(`--untracked-files=${options.untrackedFiles}`);
 		if (options.pathspecs?.length) args.push("--", ...options.pathspecs);
-		return runText(cwd, args, { readOnly: true, signal: options.signal });
+		let commandOptions: CommandOptions = { readOnly: true, signal: options.signal };
+		if (options.inertWorktreeRead) commandOptions = await inertWorktreeOptions(cwd, commandOptions);
+		return runText(cwd, args, commandOptions);
 	},
 	{
 		/** Parsed status counts (staged, unstaged, untracked). */
@@ -1177,6 +1314,33 @@ export const config = {
 		await runEffect(cwd, ["config", key, value], { signal });
 	},
 
+	/**
+	 * Every entry of one config file as git parses it, as `[key, value]` (`value`
+	 * undefined for a bare boolean key), without following its includes and
+	 * without reading any repository: `GIT_DIR` names a directory that does not
+	 * exist, so nothing is discovered from the working directory.
+	 */
+	async entriesOfFile(file: string, signal?: AbortSignal): Promise<Array<[key: string, value: string | undefined]>> {
+		const args = ["config", "--file", file, "--no-includes", "--null", "--list"];
+		const scratch = os.tmpdir();
+		const result = await runCommand(
+			scratch,
+			args,
+			inertRepositoryOptions({
+				env: { GIT_DIR: path.join(scratch, `gjc-no-repository-${crypto.randomUUID()}`) },
+				signal,
+			}),
+		);
+		if (result.exitCode !== 0) throw new GitCommandError(args, result);
+		return result.stdout
+			.split("\0")
+			.filter(item => item.length > 0)
+			.map(item => {
+				const lineBreak = item.indexOf("\n");
+				return lineBreak < 0 ? [item, undefined] : [item.slice(0, lineBreak), item.slice(lineBreak + 1)];
+			});
+	},
+
 	async getBranch(cwd: string, branchName: string, key: string, signal?: AbortSignal): Promise<string | undefined> {
 		return config.get(cwd, `branch.${branchName}.${key}`, signal);
 	},
@@ -1485,6 +1649,19 @@ export const ls = {
 		return ls.files(cwd, { others: true, excludeStandard: true, signal });
 	},
 
+	/** Read submodule paths from the preflighted parent's index, without entering child repositories. */
+	async inertGitlinks(cwd: string, pathspecs: readonly string[], signal?: AbortSignal): Promise<string[]> {
+		const options = await inertWorktreeOptions(cwd, { signal });
+		const args = ["ls-files", "--stage", "-z", "--full-name", "--no-recurse-submodules", "--", ...pathspecs];
+		const output = await runText(cwd, args, options);
+		const paths = new Set<string>();
+		for (const entry of output.split("\0")) {
+			const tab = entry.indexOf("\t");
+			if (tab >= 0 && entry.startsWith("160000 ")) paths.add(entry.slice(tab + 1));
+		}
+		return [...paths];
+	},
+
 	/** List submodule paths (recursive). */
 	async submodules(cwd: string, signal?: AbortSignal): Promise<string[]> {
 		const output = await runCommand(cwd, ["submodule", "--quiet", "foreach", "--recursive", "echo $sm_path"], {
@@ -1519,7 +1696,14 @@ export const head = {
 	},
 
 	/** Current HEAD commit SHA. */
-	async sha(cwd: string, signal?: AbortSignal): Promise<string | null> {
+	async sha(cwd: string, signal?: AbortSignal, options: { inertWorktreeRead?: boolean } = {}): Promise<string | null> {
+		if (options.inertWorktreeRead) {
+			// Use the same discovery and environment as inert status and diff, even for an unborn HEAD.
+			const args = ["rev-parse", "--verify", "-q", "HEAD"];
+			const result = await runCommand(cwd, args, inertRepositoryOptions({ signal }));
+			if (result.exitCode !== 0 && result.exitCode !== 1) throw new GitCommandError(args, result);
+			return result.stdout.trim() || null;
+		}
 		const headState = await head.resolve(cwd);
 		if (headState?.commit) return headState.commit;
 		const result = await runCommand(cwd, ["rev-parse", "HEAD"], { readOnly: true, signal });
