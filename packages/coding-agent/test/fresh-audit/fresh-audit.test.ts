@@ -705,6 +705,36 @@ describe("/fresh-audit runtime", () => {
 		}
 	});
 
+	it.each([
+		"obfuscate",
+		"replace",
+	] as const)("withholds clipped multiline regex credentials in Git evidence (%s)", async mode => {
+		const cwd = ctx.sessionManager.getCwd();
+		runTestGit(cwd, "init", "-q", "--template=");
+		if (!gitVersionAtLeastInertRead(runTestGit(cwd, "--version"))) return;
+		const file = path.join(cwd, "report.txt");
+		const credential = "BEGIN REPORT\nfixture-one\nfixture-two\nfixture-three\nEND REPORT";
+		const obfuscator = createSecretObfuscator([{ type: "regex", content: "BEGIN REPORT[\\s\\S]+?END REPORT", mode }]);
+		expect(obfuscator.obfuscate(credential)).not.toContain("fixture-two");
+		Object.defineProperty(ctx.session, "secretObfuscator", { get: () => obfuscator });
+		await Bun.write(file, `${credential}\nold\n`);
+		runTestGit(cwd, "add", "report.txt");
+		runTestGit(cwd, "-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "-qm", "report");
+		await Bun.write(file, `${credential}\nnew\n`);
+		const raw = runTestGit(cwd, "diff", "HEAD", "--", "report.txt");
+		expect(raw).toContain("fixture-two");
+		expect(raw).not.toContain("BEGIN REPORT");
+		const { calls, runner } = recordingRunner();
+		const audit = await runFreshAudit(ctx.session, { runCritic: runner });
+		const stored = await loadFreshAuditRecord(ctx.session, audit.artifact);
+		expect(stored.bundle.workspace).toMatchObject({ kind: "git", status: expect.stringContaining("report.txt") });
+		for (const text of [calls[0].task, JSON.stringify(stored)]) {
+			expect(text).not.toContain("fixture-two");
+			expect(text).not.toContain("fixture-three");
+			expect(text).toContain("Git diff withheld");
+		}
+	});
+
 	it("keeps partial multiline secrets in Git context and hunk headers out of the task and stored record", async () => {
 		const fragments = [
 			"-----BEGIN AUDIT FIXTURE 46XZ-----",

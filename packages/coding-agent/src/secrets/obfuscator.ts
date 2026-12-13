@@ -235,7 +235,7 @@ export class SecretObfuscator {
 	}
 
 	/** @internal Git can show just one line of a multiline secret, even in a hunk heading. */
-	createGitRedactor(): (text: string) => string {
+	createGitRedactor() {
 		const fragments = new Set<string>();
 		for (const keys of [this.#plainMappings.keys(), this.#replaceMappings.keys()]) {
 			for (const secret of keys) {
@@ -246,11 +246,19 @@ export class SecretObfuscator {
 			}
 		}
 		const lines = [...fragments].sort((a, b) => b.length - a.length);
-		return text => {
+		const redact = (text: string) => {
 			let masked = this.obfuscate(text);
 			for (const line of lines) masked = masked.replaceAll(line, "[redacted]");
 			return masked;
 		};
+		// A hunk can omit either end of a match. Only admit expressions whose
+		// atoms cannot consume LF: no escapes (including escaped newlines),
+		// character classes, or dotAll (global or scoped). `m` only changes anchors.
+		const withholdDiff = this.#regexEntries.some(
+			({ regex }) =>
+				regex.dotAll || regex.source.includes("\\") || regex.source.includes("[") || regex.source.includes("(?"),
+		);
+		return Object.assign(redact, { withholdDiff });
 	}
 
 	/** Obfuscate all secrets in text. Bidirectional placeholders for obfuscate mode, one-way for replace mode. */

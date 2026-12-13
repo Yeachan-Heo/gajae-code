@@ -1220,6 +1220,40 @@ describe("fresh-audit evidence bundle", () => {
 		expect(state.diff).toContain(WITHHELD_HUNK_LINE);
 	});
 
+	it.each([
+		"start\\nend",
+		"start\nend",
+		"start[^x]+end",
+		"/start.*end/s",
+		"start\\x0aend",
+	])("withholds direct SDK diffs for possible cross-line regex %s", content => {
+		const redact = createSecretObfuscator([{ type: "regex", content }]).createGitRedactor();
+		const result = redactUnifiedDiff("@@ -0,0 +1 @@\n+end\n", redact);
+		expect(result).toContain("Git diff withheld");
+		expect(result).not.toContain("+end");
+	});
+
+	itInertGit("does not acquire staged or unstaged diff bodies for ambiguous regexes before first commit", async () => {
+		const dir = repo();
+		await Bun.write(path.join(dir, "partial.txt"), "fragment\n");
+		gitIn(dir, "add", "partial.txt");
+		await Bun.write(path.join(dir, "partial.txt"), "different\n");
+		const redact = createSecretObfuscator([{ type: "regex", content: "prefix\\s+fragment" }]).createGitRedactor();
+		const diff = vi.spyOn(gitModule, "diff");
+		try {
+			const state = await collectWorkspaceState(dir, undefined, redact);
+			expect(state).toMatchObject({
+				kind: "git",
+				head: null,
+				diff: expect.stringContaining("Git diff withheld"),
+				status: expect.stringContaining("partial.txt"),
+			});
+			expect(diff).not.toHaveBeenCalled();
+		} finally {
+			diff.mockRestore();
+		}
+	});
+
 	it("withholds a hunk whose body ends before its line counts", () => {
 		const diff = ["@@ -1,3 +1,3 @@", " one", "+two", "diff --git a/b b/b", ""].join("\n");
 		expect(redactUnifiedDiff(diff, text => text)).toBe(

@@ -373,7 +373,7 @@ function splitContent(
 }
 
 /** Masks configured secrets in session text; see {@link redactSessionEntries}. */
-export type FreshAuditRedactor = (text: string) => string;
+export type FreshAuditRedactor = ((text: string) => string) & { readonly withholdDiff?: boolean };
 
 /**
  * Copy of `value` with `redact` applied to every string, property names
@@ -1666,6 +1666,7 @@ async function checkNestedGit(
 
 /** Line that replaces the body of a hunk withheld by {@link redactUnifiedDiff}. */
 export const WITHHELD_HUNK_LINE = "[hunk body withheld: it holds a configured secret that spans lines]";
+const WITHHELD_REGEX_DIFF = "[Git diff withheld: a configured regex may span lines beyond a hunk]";
 
 const HUNK_HEADER = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/;
 
@@ -1689,6 +1690,7 @@ function maskGitMetadata(line: string): string {
  * masked line by line.
  */
 export function redactUnifiedDiff(diff: string, redact: FreshAuditRedactor): string {
+	if (redact.withholdDiff) return WITHHELD_REGEX_DIFF;
 	const lines = diff.split("\n");
 	const out: string[] = [];
 	const spansLines = (side: string[]) =>
@@ -1785,9 +1787,11 @@ export async function collectWorkspaceState(
 		);
 		const head = await git.head.sha(checkedCwd, signal, inert);
 		// Without a HEAD commit there is nothing to diff against; report staged and unstaged changes.
-		const diffText = head
-			? await git.diff(checkedCwd, { ...inert, base: "HEAD", files: scope })
-			: `${await git.diff(checkedCwd, { ...inert, cached: true, files: scope })}${await git.diff(checkedCwd, { ...inert, files: scope })}`;
+		const diffText = redact.withholdDiff
+			? ""
+			: head
+				? await git.diff(checkedCwd, { ...inert, base: "HEAD", files: scope })
+				: `${await git.diff(checkedCwd, { ...inert, cached: true, files: scope })}${await git.diff(checkedCwd, { ...inert, files: scope })}`;
 		const diff = truncateChars(redactUnifiedDiff(diffText, redact), MAX_GIT_DIFF_CHARS);
 		// Inert status and diff omit submodule dirtiness. The parent index can name what they did not inspect.
 		const gitlinks = await git.ls.inertGitlinks(checkedCwd, scope, signal);
