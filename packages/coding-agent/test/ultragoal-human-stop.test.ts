@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
+import { mkdir, rename, rmdir } from "node:fs/promises";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
 import { getBundledModel } from "@gajae-code/ai/models";
@@ -7,7 +8,7 @@ import { TempDir } from "@gajae-code/utils";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import { consumePendingGoalModeRequest, writePendingGoalModeRequest } from "../src/gjc-runtime/goal-mode-request";
-import { modeStatePath, sessionStateDir } from "../src/gjc-runtime/session-layout";
+import { auditPath, modeStatePath, sessionStateDir } from "../src/gjc-runtime/session-layout";
 import { runNativeStateCommand } from "../src/gjc-runtime/state-runtime";
 import { humanCancellationPath } from "../src/gjc-runtime/ultragoal-cancellation";
 import { formatUltragoalNudgeMessage, isUltragoalPauseBlocked } from "../src/gjc-runtime/ultragoal-guard";
@@ -323,6 +324,38 @@ describe("human-authoritative Ultragoal stop", () => {
 			expect(h.requests()).toBe(1);
 			expect(h.submissions).toEqual([]);
 		});
+
+	for (const target of ["audit", "ledger"] as const) {
+		test(`${target} failure after hold publication aborts once and retries missing accounting`, async () => {
+			const h = await harness();
+			const cwd = h.root.path();
+			const sessionId = h.manager.getSessionId();
+			const { paths } = await getUltragoalStatus(cwd, sessionId);
+			const file = target === "audit" ? auditPath(cwd, sessionId) : paths.ledgerPath;
+			const prompt = h.session.prompt("Execute the durable plan");
+			await h.started.promise;
+			await rename(file, `${file}.saved`);
+			await mkdir(file);
+			await expect(h.session.forceDropGoal()).rejects.toMatchObject({
+				cancelled: true,
+				execution: { turn: "stopped", ownedWork: "stopped" },
+			});
+			expect(h.aborts()).toBe(1);
+			await prompt;
+			expect((await readUltragoalPlan(cwd, sessionId))?.stopHeld).toBe(true);
+			await rmdir(file);
+			await rename(`${file}.saved`, file);
+			const rows = async () =>
+				(await readUltragoalLedger(cwd, sessionId)).filter(row => row.event === "human_cancelled");
+			expect(await rows()).toEqual([]);
+			await h.session.forceDropGoal();
+			const recorded = await rows();
+			expect(recorded).toMatchObject([{ source: "human", cancelledAt: expect.any(String) }]);
+			await h.session.forceDropGoal();
+			expect(await rows()).toEqual(recorded);
+			expect(h.aborts()).toBe(1);
+		});
+	}
 
 	test("future mode state reports cleanup failure without preventing live abort", async () => {
 		const h = await harness();

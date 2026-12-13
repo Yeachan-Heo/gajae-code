@@ -61,6 +61,7 @@ import {
 import { renderUltragoalStatusMarkdown } from "./state-renderer";
 import { reconcileWorkflowSkillState } from "./state-runtime";
 import {
+	appendAuditEntry,
 	appendJsonl,
 	persistedStateRevision,
 	withWorkflowStateLock,
@@ -1247,26 +1248,44 @@ export async function readUltragoalPlan(cwd: string, sessionId?: string | null):
 }
 
 /** Called only by the human-stop service, never a CLI mutation verb. */
-export async function cancelUltragoalRun(cwd: string, sessionId: string, onCommit?: () => void): Promise<void> {
+export async function cancelUltragoalRun(
+	cwd: string,
+	sessionId: string,
+	confirmation: { eventId: string; cancelledAt: string; audited: boolean },
+	onCommit?: () => void,
+): Promise<void> {
 	await withUltragoalPlanOwnership(cwd, sessionId, async () => {
 		// Only the live host can distinguish a first confirmation from cleanup retry.
+		const holdPath = humanCancellationPath(cwd, sessionId);
+		const { eventId, cancelledAt } = confirmation;
 		if (onCommit) {
-			const cancelledAt = new Date().toISOString();
-			await writeJsonAtomic(
-				humanCancellationPath(cwd, sessionId),
-				{ held: true },
-				{
-					cwd,
-					audit: { category: "state", verb: "write", owner: "gjc-runtime", sessionId },
-				},
-			);
+			// The atomic rename commits the hold. Audit and ledger are retryable cleanup.
+			await writeJsonAtomic(holdPath, { held: true }, { cwd });
 			onCommit();
-			await withWorkflowStateLock(
-				getUltragoalPaths(cwd, sessionId).ledgerPath,
-				() => appendLedger(cwd, { event: "human_cancelled", source: "human", cancelledAt }, sessionId),
-				{ cwd },
-			);
 		}
+		if (!confirmation.audited) {
+			await appendAuditEntry(cwd, sessionId, {
+				ts: cancelledAt,
+				category: "state",
+				verb: "write",
+				owner: "gjc-runtime",
+				mutation_id: eventId,
+				forced: false,
+				paths: [holdPath],
+			});
+			confirmation.audited = true;
+		}
+		await withWorkflowStateLock(
+			getUltragoalPaths(cwd, sessionId).ledgerPath,
+			async () => {
+				if (!onCommit) {
+					const rows = await readUltragoalLedger(cwd, sessionId);
+					if (rows.some(row => row.eventId === eventId && row.event === "human_cancelled")) return;
+				}
+				await appendLedger(cwd, { eventId, event: "human_cancelled", source: "human", cancelledAt }, sessionId);
+			},
+			{ cwd },
+		);
 	});
 	await reconcileUltragoalState(cwd, undefined, sessionId, true);
 }

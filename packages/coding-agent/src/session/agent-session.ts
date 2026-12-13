@@ -4480,7 +4480,7 @@ export class AgentSession {
 	#goalRuntime: GoalRuntime;
 	#humanGoalStopAbort: ((key: string) => Promise<unknown>) | undefined;
 	#humanGoalStopGeneration = 0;
-	#humanStoppedGoalSessions = new Set<string>();
+	#humanStoppedGoalSessions = new Map<string, { eventId: string; cancelledAt: string; audited: boolean }>();
 	#committingGoalStops = new Set<string>();
 	#lastInjectedGoalContextSig: string | undefined = undefined;
 	#lastInjectedPlanContextSig: string | undefined = undefined;
@@ -17305,10 +17305,15 @@ export class AgentSession {
 		const cwd = this.sessionManager.getCwd();
 		const provenance = this.#goalModeState?.goal?.provenance;
 		// Revoke admission synchronously, before filesystem work or abort settlement.
-		const retry = this.#humanStoppedGoalSessions.has(sessionId);
+		const retry = this.#humanStoppedGoalSessions.get(sessionId);
 		if (this.#committingGoalStops.has(sessionId)) throw new Error("A goal stop is already in progress.");
 		this.#committingGoalStops.add(sessionId);
-		this.#humanStoppedGoalSessions.add(sessionId);
+		const confirmation = retry ?? {
+			eventId: crypto.randomUUID(),
+			cancelledAt: new Date().toISOString(),
+			audited: false,
+		};
+		this.#humanStoppedGoalSessions.set(sessionId, confirmation);
 		this.#humanGoalStopGeneration++;
 		this.#deferredAutoContinueDuringTransition = undefined;
 		void this.#emitSessionEvent({ type: "goal_updated", goal: null }).catch(error => {
@@ -17323,7 +17328,7 @@ export class AgentSession {
 		let originalStop = false;
 		try {
 			durable ||=
-				retry ||
+				!!retry ||
 				isUltragoalRunHeld(cwd, sessionId) ||
 				!!(await readUltragoalPlan(cwd, sessionId)) ||
 				!!(await consumePendingGoalModeRequest(cwd, sessionId));
@@ -17331,6 +17336,7 @@ export class AgentSession {
 				await cancelUltragoalRun(
 					cwd,
 					sessionId,
+					confirmation,
 					retry
 						? undefined
 						: () => {
