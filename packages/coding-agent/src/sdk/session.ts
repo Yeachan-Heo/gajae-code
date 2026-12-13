@@ -91,6 +91,7 @@ import { describeFoldReceipt } from "../session/fold-coordinator";
 import type { BashRestrictionProfile } from "../tools/bash-allowed-prefixes";
 import { wrapUntrustedContent } from "../tools/fetch";
 import { SearchTool } from "../tools/search";
+import { escapeXmlAttribute } from "../utils/xml-escape";
 import "../discovery";
 import { resolveConfigValue } from "../config/resolve-config-value";
 import { resolveGlobalUserSkillLinkTrust } from "../config/skill-settings-defaults";
@@ -310,7 +311,7 @@ export function captureCursorEditTool<T>(
 	return toolRegistry.has("edit") ? createReplaceTool() : undefined;
 }
 
-function buildAsyncResultBatchMessage(entries: AsyncResultEntry[]): CustomMessage<AsyncResultDetails> | null {
+export function buildAsyncResultBatchMessage(entries: AsyncResultEntry[]): CustomMessage<AsyncResultDetails> | null {
 	if (entries.length === 0) return null;
 	// Partition denied owned-completion entries out ENTIRELY before batch
 	// construction (AC 36 zero final calls from stopped work): a denied entry —
@@ -376,7 +377,12 @@ function buildAsyncResultBatchMessage(entries: AsyncResultEntry[]): CustomMessag
 		customType: "async-result",
 		content: prompt.render(asyncResultTemplate, {
 			multiple: jobs.length > 1,
-			jobs,
+			jobs: jobs.map(job => ({
+				...job,
+				jobId: escapeXmlAttribute(job.jobId),
+				label: job.label === undefined ? undefined : escapeXmlAttribute(job.label),
+				result: escapeXmlAttribute(job.result),
+			})),
 		}),
 		display: true,
 		attribution: "agent",
@@ -4353,8 +4359,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const spawnProvenance = process.env[SPAWN_PROVENANCE_ENV];
 		const spawnedByGjc = typeof spawnProvenance === "string" && spawnProvenance.trim().length > 0;
 		delete process.env[SPAWN_PROVENANCE_ENV];
+		// Registration must allow explicit /notify on. Keep the real environment
+		// for controller reconciliation so registration alone never opts in.
+		const notificationRegistrationEnv =
+			process.env.GJC_NOTIFICATIONS === "0" ? { ...process.env, GJC_NOTIFICATIONS: undefined } : process.env;
 		const notificationHostEligible = isGenericNotificationHostEligible({
-			env: process.env,
+			env: notificationRegistrationEnv,
 			hostModeSupported: options.notificationHostModeSupported ?? true,
 			taskDepth,
 			parentTaskPrefix: options.parentTaskPrefix,
@@ -4367,16 +4377,19 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			getConfig: () => getNotificationConfig(settings),
 			spawnedByGjc,
 		});
+		// Lifecycle hosts need the SDK identity stream even when the controller
+		// above denies managed delivery. Never grant controller eligibility here.
 		const notificationsExtensionEligible = Boolean(
 			lifecycleStartupCapability ||
-				shouldRegisterGenericNotificationsExtension({
-					env: process.env,
-					cfg: notificationCfg,
-					taskDepth,
-					parentTaskPrefix: options.parentTaskPrefix,
-					currentAgentType: options.currentAgentType,
-					spawnedByGjc,
-				}),
+				(notificationHostEligible &&
+					shouldRegisterGenericNotificationsExtension({
+						env: notificationRegistrationEnv,
+						cfg: notificationCfg,
+						taskDepth,
+						parentTaskPrefix: options.parentTaskPrefix,
+						currentAgentType: options.currentAgentType,
+						spawnedByGjc,
+					})),
 		);
 		const sdkHostEligible =
 			shouldHostSdk(notificationCfg, isTopLevelSdkSession) && (options.sdkHostModeSupported ?? true);

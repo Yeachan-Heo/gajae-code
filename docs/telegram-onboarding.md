@@ -225,7 +225,7 @@ hosted SDK endpoints:
 
 1. `GJC_NOTIFY=off`, `0`, or `false` prevents the notification control surface
    for that process. A session created or resumed through the SDK lifecycle still sends its identity header.
-2. `GJC_NOTIFICATIONS=0` in the session process's environment keeps asks, turn content, and idle markers out of managed delivery for the life of the process; `/notify on` cannot override it. A session created or resumed through the SDK lifecycle, including `/session_create`, still sends its identity header.
+2. `GJC_NOTIFICATIONS=0` suppresses automatic managed delivery at startup. An explicit `/notify on` skips this check for the current session only; the remaining eligibility rules still apply. A session created or resumed through the SDK lifecycle, including `/session_create`, still sends its identity header.
 3. Local `/notify off` disables managed delivery only for the current session.
 4. `GJC_NOTIFICATIONS=1` or `GJC_NOTIFICATIONS_TOKEN` enables the legacy
    explicit managed-delivery path.
@@ -404,7 +404,7 @@ does not edit global config or credentials:
 - `/notify off` disables the current session endpoint and removes its discovery record without changing global setup;
 - `/notify on` explicitly re-enables the current generic session when a complete effective provider or another explicit environment path is available.
 
-`GJC_NOTIFICATIONS=0` at launch withholds asks, turn content, and idle markers for that process, and `/notify on` cannot override it. Durable provider intent stays as it is. For an ordinary session, `GJC_NOTIFY=off`, `0`, or `false` remains the hard process-level opt-out and exposes no notification control surface to override. A session created or resumed through the SDK lifecycle inherits either variable from the broker and still sends its identity header.
+With `GJC_NOTIFICATIONS=0` at launch, managed delivery withholds asks, turn content, and idle markers until you opt in with `/notify on` in that session. This leaves durable provider settings unchanged. `GJC_NOTIFY=off`, `0`, or `false` is a hard process-level opt-out: there are no notification controls to override it. A session created or resumed through the SDK lifecycle inherits either variable from the broker and still sends its identity header.
 
 
 ## Troubleshooting
@@ -454,7 +454,7 @@ recovery removes only dead-owner artifacts and never touches a live owner.
 Check, in order:
 
 1. `gjc notify status` and confirm Telegram is complete, not quarantined, desired on, and effective
-2. the session has not run `/notify off` (if it has, run `/notify on`), and the process was started without `GJC_NOTIFICATIONS=0` (otherwise restart without that variable; for a session created through the SDK lifecycle, restart the broker without it, then close and resume the session)
+2. `/notify status` shows delivery enabled. After `/notify off` or startup with `GJC_NOTIFICATIONS=0`, run `/notify on` in the affected session without restarting. If `GJC_NOTIFY=off`, `0`, or `false` disabled the controls, restart without that setting (for SDK lifecycle sessions, restart the broker without it, then close and resume the session)
 3. the Broker reports the session as live with a current endpoint generation
 4. the Telegram supervisor is ready and `SessionRouter` has reconstructed the attachment
 5. the provider owner state is fresh under the GJC agent notifications directory

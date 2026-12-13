@@ -1,6 +1,6 @@
 # monitor
 
-> Start a background monitor that streams stdout lines as task notifications. Mirrors Claude Code's `Monitor` tool surface.
+> Start a background monitor that streams stdout lines as task notifications. Extends Claude Code's `Monitor` surface with GJC's opt-in await barrier.
 
 ## Source
 
@@ -21,6 +21,18 @@
 | `description` | `string` | Yes | Short human-readable summary of what is being monitored. |
 | `timeout` | `number` | No | Maximum wall-clock seconds the monitor may run before automatic shutdown, from 1 to 3600 (the Bash timeout ceiling). `execute(...)` rejects larger values with a `ToolError` before any job is created. Omit for session lifetime. |
 | `persistent` | `boolean` | No | Keep the monitor running after its first emitted event. Persistent monitors survive until session end, timeout, or explicit cancel via `job`. Defaults to `false`. |
+| `await` | `boolean` | No | GJC extension, default false. Wait without model polling for the first line (one-shot) or termination (persistent), together with all other awaited jobs. |
+
+With `await:true`, end the launching turn. Intermediate stdout never wakes the model;
+the terminal outcome retains captured output. A one-shot monitor still cancels its
+process at the first line, retaining that line in its outcome. Persistent monitors
+wait for exit, failure, timeout or cancellation; without a timeout they may wait
+indefinitely. User input bypasses the hold without cancelling jobs. ACP v1 keeps
+the originating prompt open; cancel or a replacement prompt releases that wait
+with a cancelled response, leaving jobs running under default turn scope. Results
+not yet delivered remain queued for a later prompt. Print/JSON stays alive through
+the continuation. Only hosts without a result-continuation owner reject true.
+Omitted/false retains the notification lifecycle below.
 
 ## Outputs
 
@@ -82,4 +94,4 @@ Poll CI status until the build completes (15-minute timeout):
 The schema and behavior captured in this doc are pinned by the fixture at
 `packages/coding-agent/test/fixtures/claude-code-tools/monitor.schema.json`,
 captured from the upstream Claude Code CLI (`claude --version 2.1.152`). Any
-deviation from that fixture is a parity bug.
+deviation other than the explicitly tested GJC `await` field is a parity bug.
