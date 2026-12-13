@@ -142,12 +142,19 @@ function isWithinSrc(sourcePath: string): boolean {
 }
 
 describe("session descriptions import boundaries", () => {
+	it("identifies static tool implementations even when the constructor is aliased", async () => {
+		const paths = await resolveLoaderImplementationPaths(`
+			import { SubsessionTool as Hosted } from "./subsession";
+			const loaders = { subsession: session => new Hosted(session.getSubsessions) };
+		`);
+		expect(paths).toEqual([path.join(srcRoot, "tools", "subsession.ts")]);
+	});
+
 	it("keeps direct imports and transitive value imports outside tool implementations", async () => {
-		const loaderPaths = await resolveLoaderImplementationPaths(await Bun.file(descriptorsPath).text());
-		expect(loaderPaths).toContain(path.join(srcRoot, "tools", "subsession.ts"));
-		for (const loaderPath of loaderPaths) {
+		for (const loaderPath of await resolveLoaderImplementationPaths(await Bun.file(descriptorsPath).text())) {
 			forbiddenPaths.add(loaderPath);
 		}
+		expect(forbiddenPaths.has(path.join(srcRoot, "tools", "subsession.ts"))).toBe(true);
 
 		for (const specifier of await directSpecifiers(sessionDescriptionsPath)) {
 			const resolved = specifier.startsWith(".")
