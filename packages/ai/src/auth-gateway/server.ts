@@ -24,6 +24,7 @@ import type { AuthStorage } from "../auth-storage";
 import { Effort } from "../model-thinking";
 import * as anthropicMessages from "../providers/anthropic-messages-server";
 import * as openaiChat from "../providers/openai-chat-server";
+import { CODEX_BASE_URL } from "../providers/openai-codex/constants";
 import * as openaiResponses from "../providers/openai-responses-server";
 import * as piNative from "../providers/pi-native-server";
 import { streamSimple } from "../stream";
@@ -254,7 +255,11 @@ async function resolveGatewayApiKey(
 				`No credential available for provider ${model.provider}`,
 			);
 		}
-		const apiKey = await opts.storage.getApiKey(model.provider, undefined, { modelId: model.id, signal });
+		const apiKey = await opts.storage.getApiKey(model.provider, undefined, {
+			baseUrl: model.api === "openai-codex-responses" && model.baseUrl === "" ? CODEX_BASE_URL : model.baseUrl,
+			modelId: model.id,
+			signal,
+		});
 		if (!apiKey || !opts.validateProviderCredential(model.provider, apiKey) || !hasProviderCredential(opts)) {
 			throw new GatewayCredentialError(
 				401,

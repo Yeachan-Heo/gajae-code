@@ -116,7 +116,10 @@ async function searchWithAuthStorage(
 	authStorage: AuthStorage,
 	sessionId?: string,
 ): Promise<ParallelSearchResult> {
-	const apiKey = await authStorage.getApiKey("parallel", sessionId, { signal: params.signal });
+	const apiKey = await authStorage.getApiKey("parallel", sessionId, {
+		signal: params.signal,
+		baseUrl: PARALLEL_SEARCH_URL,
+	});
 	if (!apiKey) {
 		throw new ParallelApiError(
 			"Parallel credentials not found. Set PARALLEL_API_KEY or login with 'gjc /login parallel'.",
