@@ -28,7 +28,9 @@ export function parseModelSelection(args: string[]): Set<string> | undefined {
 	if (!keys.size) throw new Error("Expected --only provider/model");
 	for (const key of keys) {
 		const slash = key.indexOf("/");
-		if (slash < 1 || !isSafeCatalogModelId(key.slice(slash + 1)) || /[\s*?[\]]/u.test(key)) {
+		const provider = key.slice(0, slash);
+		const id = key.slice(slash + 1);
+		if (slash < 1 || /[\s*?[\]]/u.test(provider) || !isSafeCatalogModelId(id) || /[\s*?]/u.test(id)) {
 			throw new Error(`Expected --only provider/model, got ${JSON.stringify(key)}`);
 		}
 	}

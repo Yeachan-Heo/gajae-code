@@ -674,6 +674,8 @@ From the repository root, use an exact catalog key to generate only the new entr
 bun run generate-models --only provider/model-id --only provider/vendor/model-id
 ```
 
+Quote keys such as `--only 'minimax/MiniMax-M3[1m]'` so the shell passes the brackets literally.
+
 The generator checks models.dev first, then tries endpoint discovery for selected providers with missing keys. The source must report both input and output prices. Explicit zeroes are valid. Endpoints that only list IDs or inherit pricing, including the Codex catalog, cannot supply a new key on their own.
 
 If a requested key is unavailable, matches multiple eligible source rows, lacks explicit prices or limits, or needs an unselected new promotion target, the whole selection fails before writing. Existing rows keep their original text and order. The command reports field changes for review.

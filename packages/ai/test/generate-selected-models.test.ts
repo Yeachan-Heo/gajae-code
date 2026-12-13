@@ -51,11 +51,28 @@ describe("generate-models --only", () => {
 			["--only", "bare"],
 			["--only", "openai/"],
 			["--only", "/x"],
+			["--only", "a[b]/x"],
 			["--only", "a/*"],
+			["--only", "a/m?"],
+			["--only", "a/model id"],
 			["--onyl", "a/new"],
 		]) {
 			expect(() => parseModelSelection(args)).toThrow();
 		}
+	});
+
+	it("matches bracketed MiniMax IDs literally on both providers", async () => {
+		await using dir = await TempDir.create();
+		const file = dir.join("models.json");
+		await Bun.write(file, "{}");
+		const id = "MiniMax-M3[1m]";
+		const source = { models: { [id]: entry, "MiniMax-M31": entry, "MiniMax-M3m": entry } };
+		vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json({ minimax: source, "minimax-cn": source }));
+
+		await generateModels(["--only", `minimax/${id}`, `--only=minimax-cn/${id}`], file);
+		const catalog: Catalog = await Bun.file(file).json();
+		expect(Object.keys(catalog.minimax)).toEqual([id]);
+		expect(Object.keys(catalog["minimax-cn"])).toEqual([id]);
 	});
 
 	it("inserts one exact ID, reports price drift and preserves the other bytes through replay", async () => {
