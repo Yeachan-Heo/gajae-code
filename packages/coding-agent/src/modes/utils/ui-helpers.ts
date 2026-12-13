@@ -31,7 +31,7 @@ import {
 import { BTW_HANDOFF_MESSAGE_TYPE, type BtwHandoffDetails } from "../../session/btw-contract";
 import {
 	type CustomMessage,
-	createExplicitUserSkillPrompt,
+	createSkillPromptEnvelope,
 	isSilentAbort,
 	SKILL_PROMPT_MESSAGE_TYPE,
 	type SkillPromptDetails,
@@ -1138,6 +1138,7 @@ export class UiHelpers {
 
 	queueCompactionMessage(text: string, mode: "steer" | "followUp", options?: ComposerSubmissionOptions): void {
 		const entry: CompactionQueuedMessage = { text, mode };
+		if (options?.inputRewritten) entry.inputRewritten = true;
 		// A composer steer keeps the same one-per-poll delivery it would have had
 		// without compaction: the mark has to survive the park/replay round trip.
 		if (mode === "steer") {
@@ -1203,7 +1204,7 @@ export class UiHelpers {
 			}
 
 			const isLast = index === invocations.length - 1;
-			const skillPrompt = createExplicitUserSkillPrompt(built.message, details);
+			const skillPrompt = createSkillPromptEnvelope(built.message, details, !message.inputRewritten);
 			if (!this.ctx.session.isStreaming && !isLast) {
 				await this.ctx.session.sendCustomMessage(skillPrompt);
 				continue;

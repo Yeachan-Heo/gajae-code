@@ -46,6 +46,8 @@ import type { ParsedIrcMessage } from "./utils/irc-message";
 export type TranscriptRebuildPolicy = "replace-identity" | "reconcile-same-transcript";
 export type CompactionQueuedMessage = {
 	text: string;
+	/** A transformed command cannot establish explicit user intent on replay. */
+	inputRewritten?: true;
 	mode: "steer" | "followUp";
 	followUpQueuePolicy?: "sequential";
 	/** Composer steers stay one per poll even under `steeringMode: "all"`. */
@@ -64,6 +66,7 @@ export type SubmittedUserInput = {
 export type ComposerSubmissionOptions = Readonly<{
 	ownsComposer: boolean;
 	editor: CustomEditor;
+	inputRewritten?: true;
 }>;
 
 export function canApplyComposerSubmission(

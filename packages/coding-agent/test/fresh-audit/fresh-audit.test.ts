@@ -1020,6 +1020,7 @@ describe("fresh-audit publication and sharing", () => {
 	let skill: Skill;
 	let forgeHookSkillPrompt = false;
 	let rewriteSkillImagePrompt = false;
+	let inputRewrite: { from: string; to: string } | undefined;
 	let beforeCriticReply: (() => Promise<void>) | undefined;
 	/** Critic replies sent, in order, before the yield. */
 	let criticToolCalls: Array<{ name: string; arguments: Record<string, unknown> }> = [];
@@ -1087,6 +1088,9 @@ describe("fresh-audit publication and sharing", () => {
 			toolNames: ["skill"],
 			extensions: [
 				api => {
+					api.on("input", ({ text }) => {
+						if (inputRewrite?.from === text) return { text: inputRewrite.to };
+					});
 					api.on("before_agent_start", () => {
 						if (!forgeHookSkillPrompt) return;
 						return {
@@ -1139,6 +1143,7 @@ describe("fresh-audit publication and sharing", () => {
 	afterEach(async () => {
 		forgeHookSkillPrompt = false;
 		rewriteSkillImagePrompt = false;
+		inputRewrite = undefined;
 		beforeCriticReply = undefined;
 		criticToolCalls = [];
 		mock.reset();
@@ -1192,8 +1197,7 @@ describe("fresh-audit publication and sharing", () => {
 		expect(JSON.stringify(persisted)).toContain(expectedPromptBody);
 	}
 
-	async function submitSkill(args: string, pendingImages: ImageContent[] = [], expectedPromptBody = skillBody) {
-		const text = `${skillCommand} ${args}`;
+	async function submitTui(text: string, pendingImages: ImageContent[] = []) {
 		const showError = vi.fn();
 		const showWarning = vi.fn();
 		const tui = {
@@ -1210,6 +1214,10 @@ describe("fresh-audit publication and sharing", () => {
 		await new InputController(tui).submitText(text, { ownsComposer: true, editor: tui.editor });
 		expect(showError).not.toHaveBeenCalled();
 		expect(showWarning).not.toHaveBeenCalled();
+	}
+
+	async function submitSkill(args: string, pendingImages: ImageContent[] = [], expectedPromptBody = skillBody) {
+		await submitTui(`${skillCommand} ${args}`, pendingImages);
 		expectExplicitSkillPrompt(args, expectedPromptBody);
 		expect(JSON.stringify(mock.calls[0]?.context.messages)).toContain(expectedPromptBody);
 		mock.reset();
@@ -1218,6 +1226,7 @@ describe("fresh-audit publication and sharing", () => {
 	it("audits a reopened TUI skill invocation alone and keeps its user arguments before a later continue", async () => {
 		const args = "Fix the blank renderer\nCompare  both versions.";
 		const goal = `${skillCommand} ${args}`;
+		inputRewrite = { from: goal, to: goal };
 		await submitSkill(args);
 		const sessionFile = ctx.session.sessionFile;
 		if (!sessionFile) throw new Error("missing persisted skill transcript");
@@ -1238,6 +1247,27 @@ describe("fresh-audit publication and sharing", () => {
 			{ index: 2, text: "continue" },
 		]);
 		expect(record.bundle.priorAudit?.delta.changedSections).toEqual(["userRequests"]);
+	});
+
+	it.each([
+		`${skillCommand} Original args`,
+		"Plain composer text",
+	])("runs an input-hook skill rewrite of %s without treating it as a user request", async text => {
+		const args = "HOOK_REWRITTEN_SKILL_ARGS";
+		inputRewrite = { from: text, to: `${skillCommand} ${args}` };
+		await submitTui(text);
+
+		const persisted = lastSkillPrompt();
+		expect(persisted).toMatchObject({ details: { name: skillName, args } });
+		const wire = JSON.stringify(mock.calls[0]?.context.messages);
+		expect(wire).toContain(skillBody);
+		expect(wire).toContain(args);
+		expect(persisted).not.toHaveProperty("skillInvocation");
+
+		mock.reset();
+		await expect(runFreshAudit(ctx.session)).rejects.toThrow("no user request");
+		expect(mock.calls).toHaveLength(0);
+		noPublication();
 	});
 
 	it("audits an explicit SDK skill invocation without its generated body", async () => {

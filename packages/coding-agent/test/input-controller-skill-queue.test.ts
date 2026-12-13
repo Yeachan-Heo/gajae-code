@@ -32,7 +32,11 @@ import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/type
 import { UiHelpers } from "@gajae-code/coding-agent/modes/utils/ui-helpers";
 import { AgentSession, type AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
-import { SKILL_PROMPT_MESSAGE_TYPE, type SkillPromptDetails } from "@gajae-code/coding-agent/session/messages";
+import {
+	isExplicitUserSkillPrompt,
+	SKILL_PROMPT_MESSAGE_TYPE,
+	type SkillPromptDetails,
+} from "@gajae-code/coding-agent/session/messages";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { Container } from "@gajae-code/tui";
 import { TempDir } from "@gajae-code/utils";
@@ -275,6 +279,27 @@ describe("InputController #invokeSkillCommand (E1-E3)", () => {
 		expect(messageArg.content).toContain("User: from compaction");
 		expect(firstCall[1]).toEqual({ streamingBehavior: "followUp", followUpQueuePolicy: "sequential" });
 		expect(ctx.compactionQueuedMessages).toEqual([]);
+	});
+
+	it.each([false, true])("preserves input provenance across compaction replay (rewrite: %s)", async rewrite => {
+		const { ctx, promptCustomMessage } = createStubInputControllerContext({ skillCommands, isStreaming: false });
+		const ui = new UiHelpers(ctx);
+		Object.assign(ctx, { showStatus: vi.fn(), queueCompactionMessage: ui.queueCompactionMessage.bind(ui) });
+		Object.assign(ctx.session, {
+			isCompacting: true,
+			extensionRunner: {
+				hasHandlers: () => true,
+				emitInput: async (text: string) => ({ text: rewrite ? "/skill:test-skill changed" : text }),
+			},
+		});
+		ctx.editor.setText("/skill:test-skill original");
+		await new InputController(ctx).handleFollowUp();
+		Object.assign(ctx.session, { isCompacting: false });
+		await ui.flushCompactionQueue();
+		expect(promptCustomMessage).toHaveBeenCalledTimes(1);
+		const message = promptCustomMessage.mock.calls[0]![0];
+		expect(message.details.args).toBe(rewrite ? "changed" : "original");
+		expect(isExplicitUserSkillPrompt(message)).toBe(!rewrite);
 	});
 
 	it("E3d: compaction replay keeps composer steers one per poll", async () => {

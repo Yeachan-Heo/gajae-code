@@ -91,8 +91,12 @@ export interface SkillPromptDetails {
 const explicitUserSkillPrompts = new WeakSet<object>();
 const explicitSkillAppends = new WeakSet<object>();
 
-/** @internal Build the envelope for an explicit TUI or SDK skill dispatch. */
-export function createExplicitUserSkillPrompt(content: CustomMessage["content"], details: SkillPromptDetails) {
+/** @internal Dispatch attribution does not establish whether the input came directly from the user. */
+export function createSkillPromptEnvelope(
+	content: CustomMessage["content"],
+	details: SkillPromptDetails,
+	explicitUserSkill: boolean,
+) {
 	const message = {
 		customType: SKILL_PROMPT_MESSAGE_TYPE,
 		content,
@@ -100,7 +104,7 @@ export function createExplicitUserSkillPrompt(content: CustomMessage["content"],
 		details,
 		attribution: "user" as const,
 	};
-	explicitUserSkillPrompts.add(message);
+	if (explicitUserSkill) explicitUserSkillPrompts.add(message);
 	return message;
 }
 

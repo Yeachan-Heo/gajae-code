@@ -21,7 +21,7 @@ import {
 } from "../../modes/types";
 import type { AgentSession, AgentSessionEvent, QueuedMessageEditEntry } from "../../session/agent-session";
 import { isUnsentTurnRefusal } from "../../session/internal/prompt-ingress-refusal";
-import { createExplicitUserSkillPrompt } from "../../session/messages";
+import { createSkillPromptEnvelope } from "../../session/messages";
 import { operatorErrorMessage } from "../../session/operator-error-message";
 import { getUserMessageViewportAnchorIds } from "../../session/session-manager";
 import { executeBuiltinSlashCommand, isSessionResetSlashCommand } from "../../slash-commands/builtin-registry";
@@ -1956,7 +1956,8 @@ export class InputController {
 							]),
 						]
 					: built.message;
-				const skillPrompt = createExplicitUserSkillPrompt(content, details);
+				// Dispatch the transformed command, but never attribute a rewrite to the user.
+				const skillPrompt = createSkillPromptEnvelope(content, details, text === draftText);
 				if (!this.ctx.session.isStreaming && !isLast) {
 					await this.ctx.session.sendCustomMessage(skillPrompt);
 					dispatched += 1;
@@ -2093,6 +2094,7 @@ export class InputController {
 			this.ctx.queueCompactionMessage(text, "followUp", {
 				ownsComposer: this.#composerStillHolds(draft, pendingImages),
 				editor: this.ctx.editor,
+				...(text !== draft ? { inputRewritten: true } : {}),
 			});
 			this.#titleQueuedCompactionText(text);
 			return;

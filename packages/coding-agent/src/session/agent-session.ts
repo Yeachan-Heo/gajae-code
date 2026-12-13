@@ -581,8 +581,8 @@ import {
 	type CompactionSummaryMessage,
 	type CustomMessage,
 	convertToLlm,
-	createExplicitUserSkillPrompt,
 	createPreAdmissionArtifactSpillPreview,
+	createSkillPromptEnvelope,
 	type FileMentionMessage,
 	isExplicitUserSkillPrompt,
 	type PythonExecutionMessage,
@@ -17613,15 +17613,7 @@ export class AgentSession {
 		// Register a display entry for queued skill messages so the queue system can properly
 		// clean up when the message is removed or its admission fails (review P2).
 		let pendingDisplayTag: string | undefined;
-		const skillPromptMessage = explicitUserSkill
-			? createExplicitUserSkillPrompt(built.message, built.details)
-			: {
-					customType: SKILL_PROMPT_MESSAGE_TYPE,
-					content: built.message,
-					display: true,
-					details: built.details,
-					attribution: "user" as const,
-				};
+		const skillPromptMessage = createSkillPromptEnvelope(built.message, built.details, explicitUserSkill);
 		this.#deepInterviewPreclaimedCustomInputEpochs.set(skillPromptMessage, deepInterviewUserIntentEpoch);
 		if (promptOptions.preflightSignal?.aborted) throw promptPreflightCancelledError();
 		promptOptions.onSkillPrepared?.({
