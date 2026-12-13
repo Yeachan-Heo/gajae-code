@@ -272,6 +272,74 @@ describe("notification opt-out suppression (#8383)", () => {
 		}
 	});
 
+	test("withdrawal retires a live subscription before queued activity, even if the notice is lost", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-optout-revoke-"));
+		tempDirs.push(root);
+		const agentDir = path.join(root, ".gjc", "agent");
+		const index = await new SessionIndex(agentDir).open();
+		const sessionId = "sess-revoked";
+		const host = {
+			type: "host_registered" as const,
+			sessionId,
+			locator: await resolveSessionLocator(root, path.join(root, ".gjc", "state")),
+			endpointGeneration: 1,
+			pid: process.pid,
+			...(await seedEndpoint(root, sessionId)),
+		};
+		await index.append({ ...host, notificationsOptOut: false });
+		const activity: string[] = [];
+		let active = () => false;
+		let emit!: (frame: Record<string, unknown>) => void;
+		const router = new SessionRouter({
+			agentDir,
+			observer: true,
+			excludeNotificationsOptOut: true,
+			deps: {
+				setInterval: (() => 0) as unknown as typeof setInterval,
+				clearInterval: (() => {}) as unknown as typeof clearInterval,
+				createClient: async () => ({
+					...createFakeRouterClient(sessionId),
+					onFrame(handler) {
+						emit = handler;
+						return () => {};
+					},
+				}),
+				onNotificationSubscription: subscription => {
+					active = () => subscription.isActive();
+				},
+				onNotificationFrame: (_, frame) => {
+					if (frame.body.type === "activity") activity.push("notification");
+				},
+				onFrame: (_, frame) => {
+					if (frame.body.type === "activity") activity.push("provider");
+				},
+			},
+		});
+		try {
+			await router.start();
+			expect(active()).toBe(true);
+			const busy = { type: "activity", sessionId, state: "busy" };
+			emit(busy);
+			await waitFor(() => activity.length === 2);
+			expect(activity.sort()).toEqual(["notification", "provider"]);
+			await index.append({ ...host, notificationsOptOut: true });
+			emit(busy);
+			await waitFor(() => !active());
+			expect(activity).toHaveLength(2);
+
+			await index.append({ ...host, notificationsOptOut: false });
+			await router.reconcile();
+			expect(active()).toBe(true);
+			await index.append({ ...host, notificationsOptOut: true });
+			emit(busy);
+			emit({ type: "notifications_revoked", sessionId });
+			expect(active()).toBe(false);
+		} finally {
+			await router.stop();
+		}
+		expect(activity).toHaveLength(2);
+	});
+
 	test("eligible lifecycle notifications host advertises explicit admission and attaches to a notification router", async () => {
 		await withNotificationEnv(
 			{ GJC_NOTIFICATIONS: "1", GJC_NOTIFY: undefined, GJC_NOTIFICATIONS_TOKEN: undefined },

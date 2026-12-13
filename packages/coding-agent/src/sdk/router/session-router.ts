@@ -1668,6 +1668,7 @@ export class SessionRouter {
 		if (listing.warnings.some(warning => warningAffectsSession(warning, indexed.sessionId))) return null;
 		const current = listing.sessions.find(session => session.sessionId === indexed.sessionId);
 		if (!current || !sameIndexedAuthority(indexed, current)) return null;
+		if (this.#excludeNotificationsOptOut && current.notificationsOptOut !== false) return null;
 		return { endpoint, identity: provenIdentity };
 	}
 
@@ -1962,6 +1963,13 @@ export class SessionRouter {
 		});
 		const disposeFrames = client.onFrame(frame => {
 			if (!attached) return;
+			if (frame.type === "notifications_revoked") {
+				// Bypass replay and the delivery queue. Retirement invalidates this
+				// capability synchronously, even while a provider hook is pending.
+				if (this.#excludeNotificationsOptOut && frame.sessionId === attached.sessionId)
+					this.#schedule(this.#retireAttachment(attached, "removed"));
+				return;
+			}
 			const responseId = typeof frame.id === "string" ? frame.id : frame.requestId;
 			const wrapped =
 				frame.type === "control_command_result" && typeof frame.message === "string"
@@ -2053,7 +2061,9 @@ export class SessionRouter {
 				attachment: capability,
 			});
 		try {
+			if (this.#excludeNotificationsOptOut && !(await this.#proveNotificationConsent(attached))) return false;
 			await this.#deps.onAttachment?.(capability);
+			if (!this.#attachmentLive(attached)) return false;
 			this.#recordNotificationReceipt(notificationSubscription, "pending");
 			void Promise.resolve()
 				.then(() => this.#deps.onNotificationSubscription?.(notificationSubscription))
@@ -2189,6 +2199,7 @@ export class SessionRouter {
 		const current = Promise.resolve().then(async () => {
 			if (!this.#attachmentLive(attached)) return;
 			const proven = await this.#readProvenEndpoint(attached.indexed);
+			if (!this.#attachmentLive(attached)) return;
 			if (
 				!proven ||
 				proven.endpoint.url !== attached.endpoint.url ||
@@ -2328,11 +2339,34 @@ export class SessionRouter {
 		void work;
 	}
 
+	// The observer notice is live-only. Check durable consent for queued and
+	// replayed frames too, without forcing a full index scan on every frame.
+	async #proveNotificationConsent(attached: AttachedSession): Promise<boolean> {
+		try {
+			await this.#index.refreshIfChanged();
+			if (!this.#attachmentLive(attached)) return false;
+			const { sessionId } = attached;
+			const listing = this.#index.listSessions(undefined, new Set([sessionId]));
+			const current = listing.sessions.find(session => session.sessionId === sessionId);
+			if (
+				current?.notificationsOptOut === false &&
+				sameIndexedAuthority(attached.indexed, current) &&
+				!listing.warnings.some(warning => warningAffectsSession(warning, sessionId))
+			)
+				return true;
+		} catch {
+			// Unreadable consent cannot authorize external effects.
+		}
+		if (this.#attachmentLive(attached)) await this.#retireAttachment(attached);
+		return false;
+	}
+
 	#dispatchNotificationFrame(attached: AttachedSession, frame: SessionRouterFrame): void {
 		if (attached.notificationCancelled || !this.#attachmentLive(attached)) return;
 		const callback = this.#deps.onNotificationFrame;
 		if (!callback) return;
 		const work = this.#boundedNotificationWork(async () => {
+			if (attached.notificationCancelled || !this.#attachmentLive(attached)) return false;
 			await callback(attached.notificationSubscription, frame);
 			return true;
 		}).then(
@@ -2341,6 +2375,7 @@ export class SessionRouter {
 					this.#detachNotification(attached, "cancelled");
 					return;
 				}
+				if (!result) return;
 				// A delivered frame ends the consecutive-failure run.
 				attached.notificationFailures = 0;
 				if (frame.seq !== undefined)
@@ -2504,6 +2539,8 @@ export class SessionRouter {
 		if (!correlated) return;
 		if (correlated.sessionId !== undefined && correlated.sessionId !== attached.sessionId) return;
 		const notificationFrame = coordinateFreeRouterFrame(correlated);
+		if (this.#excludeNotificationsOptOut && !(await this.#proveNotificationConsent(attached))) return;
+		if (!this.#attachmentLive(attached)) return;
 		this.#dispatchNotificationFrame(attached, notificationFrame);
 		void Promise.resolve(this.#deps.onFrame?.(attached.capability, notificationFrame)).catch(error =>
 			logger.warn(`SDK provider frame hook failed: ${String(error)}`),
@@ -2556,6 +2593,8 @@ export class SessionRouter {
 						? coordinateFree
 						: { ...coordinateFree, generation: outerGeneration, publicationId, seq };
 				try {
+					if (this.#excludeNotificationsOptOut && !(await this.#proveNotificationConsent(attached))) return;
+					if (!this.#attachmentLive(attached)) return;
 					this.#dispatchNotificationFrame(attached, notificationFrame);
 					await this.#deps.onFrame?.(attached.capability, notificationFrame);
 				} catch (error) {

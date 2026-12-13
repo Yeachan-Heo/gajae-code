@@ -10127,7 +10127,22 @@ export function createNotificationsExtension(
 							if (!expected || expected.notificationsOptOut === !consent) return;
 							const { checksum: _checksum, indexSeq, version: _version, ts: _ts, ...host } = expected;
 							const updated = await index.append({ ...host, notificationsOptOut: !consent }, indexSeq);
-							if (registration === expected) registration = updated;
+							if (registration !== expected) return;
+							registration = updated;
+							if (!consent) {
+								// Send a live-only revocation before returning. Never put this in
+								// replay: it would also revoke a later, newly consented subscription.
+								// The durable index fences queued frames and disconnected observers.
+								const notice = JSON.stringify({ type: "notifications_revoked", sessionId: id });
+								for (const connectionId of hostCapCache.keys()) {
+									if (!liveHostCapabilities(connectionId)?.has(SESSION_HOST_OBSERVER_CAPABILITY)) continue;
+									try {
+										sendSerializedSdkFrame(connectionId, notice);
+									} catch {
+										// A lost observer must not prevent local teardown or notifying its peers.
+									}
+								}
+							}
 						};
 					}
 					// Host liveness is derived from alive(pid) and the coalesced heartbeats;
