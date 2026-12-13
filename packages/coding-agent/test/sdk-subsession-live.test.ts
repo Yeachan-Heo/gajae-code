@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { once } from "node:events";
 import * as fs from "node:fs/promises";
+import { tmpdir } from "node:os";
 import * as path from "node:path";
 import type { AuthStorage } from "@gajae-code/ai";
 import { resetAgentDirFromEnvironment, setAgentDir } from "@gajae-code/utils";
@@ -14,6 +15,7 @@ import { discoverAuthStorage } from "../src/sdk/session";
 import { sessionSubsessions } from "../src/sdk/subsession-bootstrap";
 import type { SubsessionReceipt } from "../src/sdk/subsession-service";
 import { resolveStartupAuthConfig } from "../src/session/startup-auth-config";
+import { createFixtureBrokerEnvironment } from "./helpers/fixture-broker-cleanup";
 
 test(
 	"an opted-in unsaved CLI parent observes a hosted child turn and closes the host on disposal",
@@ -28,7 +30,7 @@ test(
 );
 
 async function runFixture(scenario: "complete" | "dispose-in-flight") {
-	const root = await fs.mkdtemp(path.join(process.env.TMPDIR ?? "/tmp", "gjc-subsession-live-"));
+	const root = await fs.mkdtemp(path.join(await fs.realpath(tmpdir()), "gjc-subsession-live-"));
 	const agentDir = path.join(root, "agent");
 	const turn = () => ({
 		prompt: `hosted seed ${crypto.randomUUID()}`,
@@ -77,6 +79,7 @@ async function runFixture(scenario: "complete" | "dispose-in-flight") {
 		for (const key of [
 			"GJC_AGENT_DIR",
 			"GJC_CODING_AGENT_DIR",
+			"PI_CODING_AGENT_DIR",
 			"GJC_STATE_ROOT",
 			"GJC_SDK_DISABLE",
 			"GJC_SDK_SESSION_COMMAND",
@@ -90,6 +93,7 @@ async function runFixture(scenario: "complete" | "dispose-in-flight") {
 			delete process.env[key];
 		}
 		process.env.GJC_AGENT_DIR = agentDir;
+		process.env.PI_CODING_AGENT_DIR = agentDir;
 		// The CLI model registry uses the process-wide directory resolver, not scoped Settings.
 		setAgentDir(agentDir);
 		await fs.mkdir(agentDir, { mode: 0o700 });
@@ -105,7 +109,9 @@ async function runFixture(scenario: "complete" | "dispose-in-flight") {
 		const auth = await discoverAuthStorage(agentDir, await resolveStartupAuthConfig(agentDir));
 		storage = auth;
 		await auth.set("fixture", { type: "api_key", key: "fixture-key" });
-		fixture = await startFixtureBrokerWithLeaseForTest({ agentDir, env: { ...process.env } });
+		await fs.mkdir(path.join(root, "tmp"), { mode: 0o700 });
+		const env = createFixtureBrokerEnvironment(root, agentDir);
+		fixture = await startFixtureBrokerWithLeaseForTest({ agentDir, env });
 		const live = async (id: string) =>
 			(await new SessionIndex(agentDir).open())
 				.listSessionIdentities()
