@@ -2,8 +2,12 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { logger, pathIdentityKey, tryParseJson } from "@gajae-code/utils";
-import { matchesSpawnPin, type SpawnHostRegistration } from "../broker/broker";
-import { endpointIncarnation, matchesIndexedEndpointFile } from "../broker/endpoint-authority";
+import {
+	endpointIncarnation,
+	matchesIndexedEndpointFile,
+	matchesSpawnPin,
+	type SpawnHostRegistration,
+} from "../broker/endpoint-authority";
 import {
 	canonicalSessionCwd,
 	SessionIndex as DefaultSessionIndex,

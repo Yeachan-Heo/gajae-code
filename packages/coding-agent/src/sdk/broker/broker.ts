@@ -75,7 +75,13 @@ import {
 	redactBrokerDiscovery,
 	rollbackBrokerDiscoveryIfCurrent,
 } from "./discovery";
-import { endpointIncarnation, matchesIndexedEndpointFile, readEndpointFile } from "./endpoint-authority";
+import {
+	endpointIncarnation,
+	matchesIndexedEndpointFile,
+	matchesSpawnPin,
+	readEndpointFile,
+	type SpawnHostRegistration,
+} from "./endpoint-authority";
 import {
 	deriveIdempotencyIdentity,
 	deriveLegacyIdentity,
@@ -539,17 +545,6 @@ type SpawnInFlight = {
 	managedRequestHash?: string;
 };
 
-/** Complete five-leg child endpoint pin captured at registration. */
-export type SpawnHostRegistration = {
-	sessionId: string;
-	endpointGeneration: number;
-	pid: number;
-	processIncarnation: string;
-	/** Workspace the child was launched into; bound so a colliding pid elsewhere cannot pass. */
-	cwd: string;
-	stateRoot: string;
-};
-
 export type SpawnPromptDispatch =
 	| { kind: "accepted"; commandId: string; turnId: string; acceptedAt: number }
 	| { kind: "pre_send_rejected" }
@@ -834,17 +829,6 @@ function spawnPinFromAuthority(authority: SpawnAuthorityV1): SpawnHostRegistrati
 		cwd: authority.endpointCwd,
 		stateRoot: authority.endpointStateRoot,
 	};
-}
-
-/** Exact match of a live index row against a complete endpoint pin. */
-export function matchesSpawnPin(candidate: IndexedSession, pinned: SpawnHostRegistration): boolean {
-	return (
-		candidate.endpointGeneration === pinned.endpointGeneration &&
-		candidate.pid === pinned.pid &&
-		(candidate.hostIncarnation ?? candidate.processIncarnation) === pinned.processIncarnation &&
-		resolveEquivalentPath(candidate.locator.cwd) === resolveEquivalentPath(pinned.cwd) &&
-		resolveEquivalentPath(candidate.locator.stateRoot) === resolveEquivalentPath(pinned.stateRoot)
-	);
 }
 
 /**

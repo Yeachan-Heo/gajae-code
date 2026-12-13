@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { AgentEvent } from "@gajae-code/agent-core";
-import type { SpawnHostRegistration } from "../broker/broker";
+import type { SpawnHostRegistration } from "../broker/endpoint-authority";
 import { SdkClientError } from "../client/client";
 import type { PersistentParentBrokerConnection } from "../lifecycle/parent-connection";
 import {
