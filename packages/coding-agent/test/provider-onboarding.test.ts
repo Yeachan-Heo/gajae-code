@@ -710,11 +710,11 @@ describe("provider onboarding setup core", () => {
 		expect(findProviderPreset("impactrelay")?.id).toBe("impact-relay");
 	});
 
-	it("preserves Impact Relay routing, vision and USD pricing for discovered models", async () => {
+	it.each(["impact-relay", "relay-alt"])("applies Impact Relay discovery under %s", async providerId => {
 		const modelsPath = await tempModelsPath();
-		await addApiCompatibleProvider({ preset: "impact-relay", modelsPath });
+		await addApiCompatibleProvider({ preset: "impact-relay", providerId, modelsPath });
 		const authStorage = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
-		authStorage.setRuntimeApiKey("impact-relay", "test-key");
+		authStorage.setRuntimeApiKey(providerId, "test-key");
 		using _hook = hookFetch(input => {
 			const url = String(input);
 			if (url !== "https://api.impact-relay.com/v1/models") {
@@ -762,22 +762,22 @@ describe("provider onboarding setup core", () => {
 		});
 		try {
 			const registry = new ModelRegistry(authStorage, modelsPath);
-			await registry.refreshProvider("impact-relay");
+			await registry.refreshProvider(providerId);
 
-			expect(registry.find("impact-relay", "claude-sonnet-5-5")?.api).toBe("openai-completions");
-			expect(registry.find("impact-relay", "gpt-6.2-sol")?.api).toBe("openai-completions");
-			expect(registry.find("impact-relay", "deepseek-v4.1-flash-free")?.api).toBe("openai-completions");
-			expect(registry.find("impact-relay", "deepseek-v4.1-flash-free")?.cost.input).toBe(0);
-			expect(registry.find("impact-relay", "relay-vision-fixture")).toMatchObject({
+			expect(registry.find(providerId, "claude-sonnet-5-5")?.api).toBe("openai-completions");
+			expect(registry.find(providerId, "gpt-6.2-sol")?.api).toBe("openai-completions");
+			expect(registry.find(providerId, "deepseek-v4.1-flash-free")?.api).toBe("openai-completions");
+			expect(registry.find(providerId, "deepseek-v4.1-flash-free")?.cost.input).toBe(0);
+			expect(registry.find(providerId, "relay-vision-fixture")).toMatchObject({
 				input: ["text", "image"],
 				cost: { input: 0.1, output: 0.5, cacheRead: 0.005, cacheWrite: 0.125 },
 			});
-			expect(registry.find("impact-relay", "relay-token-fixture")).toMatchObject({
+			expect(registry.find(providerId, "relay-token-fixture")).toMatchObject({
 				input: ["text", "image"],
 				cost: { input: 1, output: 4, cacheRead: 0.25, cacheWrite: 2 },
 			});
-			expect(registry.find("impact-relay", "relay-unpriced")).toBeUndefined();
-			expect(registry.find("impact-relay", "relay-unknown-unit")).toBeUndefined();
+			expect(registry.find(providerId, "relay-unpriced")).toBeUndefined();
+			expect(registry.find(providerId, "relay-unknown-unit")).toBeUndefined();
 		} finally {
 			authStorage.close();
 		}

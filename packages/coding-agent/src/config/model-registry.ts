@@ -1431,6 +1431,11 @@ function rapidMlxAdmissionPolicy(providerConfig: DiscoveryProviderConfig): "iden
 	return providerConfig.implicitProbe === true ? "identity-required" : "operator-selected";
 }
 
+function usesImpactRelayCatalog({ provider, discovery }: DiscoveryProviderConfig): boolean {
+	// Presets can be renamed; manually configured providers may only have the canonical ID.
+	return discovery.catalogFormat === "impact-relay" || provider === "impact-relay";
+}
+
 /**
  * Credential-safe fingerprint of the effective configured-discovery request
  * identity: non-secret credential evidence, normalized endpoint, effective
@@ -6521,7 +6526,7 @@ export class ModelRegistry {
 				(providerConfig.compat as { supportsReasoningEffort?: boolean } | undefined)?.supportsReasoningEffort,
 			);
 			const hasEndpointReasoning = endpointReasoningConfig?.thinking !== undefined;
-			const impactRelay = providerConfig.provider === "impact-relay";
+			const impactRelay = usesImpactRelayCatalog(providerConfig);
 			const cost = impactRelay ? impactRelayCost(item) : referenceModel?.cost;
 			// Model costs are mandatory. Don't publish an unknown relay rate as free or use upstream prices.
 			if (impactRelay && !cost) continue;
