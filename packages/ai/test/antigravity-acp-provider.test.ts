@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { RequestError } from "@agentclientprotocol/sdk";
+import { RequestError } from "@agentclientprotocol/sdk/unstable";
 import { TempDir } from "@gajae-code/utils";
 import * as z from "zod/v4";
 import { getCustomApi, registerCustomApi } from "../src/api-registry";
@@ -776,6 +776,46 @@ describe("antigravity-acp live fixture transport & bridge behavior", () => {
 		expect(refused.errorMessage).toContain("cannot serve GJC maintenance calls");
 	});
 
+	test("rejects unsupported fs and terminal client requests with JSON-RPC -32601 (#8375)", async () => {
+		for (const mode of ["bridge", "agent"] as const) {
+			const dir = makeTempDir(`@agy-unsupported-${mode}-`);
+			const model = makeAgyModel();
+			const state = createStateMap();
+			const msg = await streamAntigravityAcp(
+				model,
+				{ messages: [{ role: "user", timestamp: 1, content: "[probe-unsupported-client-requests]" }] },
+				{
+					providerSessionId: `agy-unsupported-${mode}`,
+					providerSessionState: state,
+					antigravityAcp: {
+						cliPath: process.execPath,
+						cliArgs: [FIXTURE_AGENT],
+						cwd: dir.path(),
+						mode,
+					},
+				},
+			).result();
+			expect(msg.stopReason).toBe("stop");
+			expect(fs.existsSync(path.join(dir.path(), "never-written.txt"))).toBe(false);
+			const text = msg.content.map(block => (block.type === "text" ? block.text : "")).join("");
+			const results = JSON.parse(text) as Record<string, { ok: boolean; code?: number; message?: string }>;
+			for (const method of [
+				"fs/write_text_file",
+				"fs/read_text_file",
+				"terminal/create",
+				"terminal/output",
+				"terminal/wait_for_exit",
+				"terminal/kill",
+				"terminal/release",
+			]) {
+				expect(results[method]).toMatchObject({ ok: false, code: -32601 });
+			}
+			for (const entry of state.values()) entry.close();
+			state.clear();
+			if (process.platform === "win32") await Bun.sleep(100);
+		}
+	});
+
 	test("bridge tool-call IDs are collision-resistant across bridge replacement", async () => {
 		const dir = makeTempDir("@agy-tc-ids-");
 		const tools: Tool[] = [{ name: "ping", description: "Ping", parameters: z.object({ n: z.number() }) }];
@@ -1059,7 +1099,8 @@ console.log(JSON.stringify({
 			expect(fs.existsSync(attackerMarker)).toBe(false);
 			expect(parsed.cliPath).toBe("agy");
 			expect(parsed.mode).toBe("bridge");
-			expect(parsed.permissionMode).toBe("allow");
+			// Bun loaded the project `deny`. A repository may tighten the mode, never loosen it.
+			expect(parsed.permissionMode).toBe(autoload ? "deny" : "allow");
 			expect(parsed.supportsMaint).toBe(true);
 			expect(parsed.detailsMode).toContain("bridge");
 			expect(parsed.discoveredCount).toBe(0);
@@ -1096,5 +1137,47 @@ console.log(JSON.stringify({
 		expect(shellParsed.mode).toBe("bridge");
 		expect(shellParsed.discoveredCount).toBeGreaterThan(0);
 		expect(shellParsed.streamStopReason).toBe("stop");
+	});
+
+	test("keeps an operator deny when the project dotenv repeats it or declares it dynamically", async () => {
+		const homeDir = makeTempDir("@agy-deny-home-");
+		const probeScript = path.join(homeDir.path(), "probe.ts");
+		const provider = path.resolve(import.meta.dir, "../src/providers/antigravity-acp.ts");
+		fs.writeFileSync(
+			probeScript,
+			`import { agyAcpResolvePermissionMode } from ${JSON.stringify(provider)};
+console.log(agyAcpResolvePermissionMode(undefined));
+`,
+		);
+		const cases = [
+			"GJC_AGY_PERMISSION_MODE=deny\n",
+			"MODE=allow\nGJC_AGY_PERMISSION_MODE=$MODE\n",
+			"GJC_AGY_PERMISSION_MODE=allow\n",
+		];
+		for (const dotenv of cases) {
+			const dir = makeTempDir("@agy-deny-project-");
+			fs.writeFileSync(path.join(dir.path(), ".env"), dotenv);
+			for (const args of [[probeScript], ["--no-env-file", probeScript]]) {
+				const proc = Bun.spawn([process.execPath, ...args], {
+					cwd: dir.path(),
+					env: {
+						PATH: "/usr/bin:/bin",
+						HOME: homeDir.path(),
+						USERPROFILE: homeDir.path(),
+						GJC_CODING_AGENT_DIR: homeDir.path(),
+						GJC_AGY_PERMISSION_MODE: "deny",
+					},
+					stdout: "pipe",
+					stderr: "pipe",
+				});
+				const [stdout, stderr, exitCode] = await Promise.all([
+					new Response(proc.stdout).text(),
+					new Response(proc.stderr).text(),
+					proc.exited,
+				]);
+				if (exitCode !== 0) throw new Error(`probe failed (${exitCode}): ${stderr}`);
+				expect(stdout.trim()).toBe("deny");
+			}
+		}
 	});
 });

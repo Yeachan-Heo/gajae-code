@@ -153,6 +153,7 @@ describe("SDK session CLI", () => {
 	let explicitReplayGap: Record<string, unknown> | undefined;
 	let earlyLiveEvents: Record<string, unknown>[] = [];
 	let preCheckpointLiveEvents: Record<string, unknown>[] = [];
+	let attachmentReplayEvents: Record<string, unknown>[] = [];
 	let wireLog: string[] = [];
 	// Retained transcript rows served by `transcript.list`. Non-empty rows make
 	// the checkpoint advertise a cursor so the CLI actually drains the page.
@@ -189,6 +190,7 @@ describe("SDK session CLI", () => {
 		explicitReplayGap = undefined;
 		earlyLiveEvents = [];
 		preCheckpointLiveEvents = [];
+		attachmentReplayEvents = [];
 		wireLog = [];
 		transcriptRows = [];
 		freshMints = 0;
@@ -300,13 +302,14 @@ describe("SDK session CLI", () => {
 									id: frame.id,
 									ok: true,
 									generation: 1,
-									lastSeq: 0,
-									events: [],
+									lastSeq: attachmentReplayEvents.at(-1)?.seq ?? 0,
+									events: attachmentReplayEvents,
 								}),
 							);
 							return;
 						}
 						const sinceSeq = typeof frame.sinceSeq === "number" ? frame.sinceSeq : -1;
+						if (trackCheckpointWatermarks) wireLog.push(`replay_from:${frame.sinceGeneration}:${sinceSeq}`);
 						const events = trackCheckpointWatermarks
 							? replayEvents.filter(event => typeof event.seq !== "number" || event.seq > sinceSeq)
 							: replayEvents;
@@ -1057,7 +1060,7 @@ describe("SDK session CLI", () => {
 		]).toEqual([1, 2]);
 	}, 60_000);
 
-	it("resumes event replay from the fresh paging checkpoint", async () => {
+	it("resumes event replay from the exchanged checkpoint even when transcript paging advances", async () => {
 		trackCheckpointWatermarks = true;
 		checkpointRecord = { revision: 1, generation: 1, seq: 0, idle: true };
 		transcriptRows = [{ id: "boundary", role: "assistant", content: "already observed" }];
@@ -1068,9 +1071,7 @@ describe("SDK session CLI", () => {
 		const firstResult = JSON.parse(first.stdout).result as { cursor?: string };
 		expect(firstResult.cursor).toBeString();
 
-		// The exchanged cursor is pinned at seq 1, while the fresh paging
-		// checkpoint observes seq 2. Event seq 2 is already covered by the fresh
-		// snapshot and must not be replayed; only seq 3 is new to this poll.
+		// The fresh transcript sees seq 2, but the caller has only received event 1.
 		checkpointRecord = { revision: 1, generation: 1, seq: 2, idle: true };
 		replayEvents = [
 			{ type: "event", generation: 1, seq: 1, kind: "turn_end", payload: { type: "turn_end" } },
@@ -1090,8 +1091,53 @@ describe("SDK session CLI", () => {
 		]);
 		expect(second.exitCode, second.stderr).toBe(0);
 		const secondResult = JSON.parse(second.stdout).result as { items: Array<{ kind: string; seq?: number }> };
-		expect(secondResult.items.filter(item => item.kind === "turn_end").map(item => item.seq)).toEqual([3]);
+		expect(secondResult.items.filter(item => item.kind === "turn_end").map(item => item.seq)).toEqual([2, 3]);
 	}, 60_000);
+
+	it("emits a revisionless attachment event once when saved-cursor replay sees a newer transcript", async () => {
+		trackCheckpointWatermarks = true;
+		checkpointWatermarks.set("saved", { revision: 1, generation: 1, seq: 1, idle: true });
+		checkpointRecord = { revision: 2, generation: 1, seq: 3, idle: true };
+		transcriptRows = [{ id: "boundary", role: "assistant", content: "already observed" }];
+		const end = { type: "event", generation: 1, seq: 2, kind: "turn_end", payload: { type: "turn_end" } };
+		attachmentReplayEvents = [end];
+		replayEvents = [end, { ...end, seq: 3 }];
+
+		const args = ["tail", "live", "--cursor", "saved", "--after-transcript-id", "boundary", "--until-idle"];
+		const tail = await runCli(root, agentDir, args);
+		expect(tail.exitCode, tail.stderr).toBe(0);
+		expect(wireLog).toContain("replay_from:1:1");
+		const items = JSON.parse(tail.stdout).result.items;
+		expect(items).toHaveLength(2);
+		expect(items).toMatchObject([
+			{ kind: "turn_end", revision: 1, generation: 1, seq: 2 },
+			{ kind: "turn_end", revision: 2, generation: 1, seq: 3 },
+		]);
+	}, 60_000);
+
+	for (const strict of [false, true]) {
+		it(`detects lost events before the fresh transcript snapshot (strict=${strict})`, async () => {
+			trackCheckpointWatermarks = true;
+			checkpointWatermarks.set("saved", { revision: 1, generation: 1, seq: 17, idle: true });
+			checkpointRecord = { revision: 1, generation: 1, seq: 66, idle: true };
+			transcriptRows = [{ id: "boundary", role: "assistant", content: "already observed" }];
+			replayEvents = [{ type: "event", generation: 1, seq: 66, kind: "turn_end", payload: { type: "turn_end" } }];
+			replayGap = { kind: "sequence_gap", fromSeq: 18, toSeq: 65 };
+			const args = ["tail", "live", "--cursor", "saved", "--after-transcript-id", "boundary", "--until-idle"];
+			if (strict) args.push("--strict");
+			const tail = await runCli(root, agentDir, args);
+			expect(wireLog).toContain("replay_from:1:17");
+			const output = JSON.parse(tail.stdout);
+			if (strict) {
+				expect(tail.exitCode).toBe(1);
+				expect(output).toMatchObject({ ok: false, error: { code: "operation_failed" } });
+			} else {
+				expect(tail.exitCode, tail.stderr).toBe(0);
+				expect(output.result.gap).toMatchObject({ code: "retention_gap", missing: { from: 18, to: 65 } });
+				expect(output.result.items).toMatchObject([{ kind: "turn_end", generation: 1, seq: 66 }]);
+			}
+		}, 60_000);
+	}
 
 	for (const failure of ["error", "transport"] as const) {
 		it(`does not return resumable success when final checkpoint mint fails by ${failure}`, async () => {

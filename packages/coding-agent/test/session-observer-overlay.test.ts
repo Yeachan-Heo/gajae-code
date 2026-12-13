@@ -602,8 +602,7 @@ describe("SessionObserverOverlayComponent incremental projection", () => {
 				followTail: true,
 				maxExpandedLines: 100,
 				getHeaderLines: () => ["Observed [active] · test-model"],
-				footerControls:
-					"j/k:select  Enter:expand  PgUp/PgDn:page  [/]/←→:cycle agents  Esc/Ctrl+S:close  g/G:top/bottom",
+				footerControls: "j/k:select  Enter:expand  [/]:agents  s:sessions  i:steer  Esc:main  Ctrl+S:close",
 			});
 			const eager = eagerOverlay.render(80).join("\n");
 			expect(actual).toBe(eager);

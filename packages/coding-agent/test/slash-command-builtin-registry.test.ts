@@ -84,6 +84,22 @@ function createClearTuiRuntime() {
 	};
 }
 
+describe("removed /sessions slash command", () => {
+	it("is neither registered nor advertised by builtin command catalogs", () => {
+		expect(lookupBuiltinSlashCommand("sessions")).toBeUndefined();
+		for (const commands of [
+			BUILTIN_SLASH_COMMANDS_INTERNAL,
+			BUILTIN_SLASH_COMMAND_DEFS,
+			BUILTIN_SLASH_COMMANDS,
+			ACP_BUILTIN_SLASH_COMMANDS,
+			getBuiltinSlashCommandsForSession(false),
+			getBuiltinSlashCommandsForSession(true),
+		]) {
+			expect(commands.map(command => command.name)).not.toContain("sessions");
+		}
+	});
+});
+
 describe("isSessionResetSlashCommand", () => {
 	it("matches the reset built-ins and their aliases as the dispatcher parses them", () => {
 		for (const text of ["/clear", "/clear:", "/new", "/drop", "/exit", "/quit"]) {

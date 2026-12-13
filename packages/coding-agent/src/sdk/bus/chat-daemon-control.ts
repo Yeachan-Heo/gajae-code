@@ -144,8 +144,8 @@ export type ChatDaemonAction = "stop" | "reload";
  * accepting every non-bot guild member.
  */
 export const CHAT_DAEMON_GENERATIONS: Readonly<Record<ChatDaemonKind, number>> = {
-	discord: 93,
-	slack: 100,
+	discord: 94,
+	slack: 101,
 };
 
 export function chatDaemonGeneration(kind: ChatDaemonKind): number {

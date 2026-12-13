@@ -3,9 +3,9 @@ import * as fsSync from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { Api, Model } from "@gajae-code/ai/core";
+import type { Api, KnownApi, Model } from "@gajae-code/ai/core";
 import type { NativeExactFileIdentity, NativeExactUnlinkResult } from "@gajae-code/natives";
-import { $credentialEnv, getAgentDir, isEnoent } from "@gajae-code/utils";
+import { $credentialEnv, getAgentDir, isEnoent, logger } from "@gajae-code/utils";
 import * as z from "zod/v4";
 import { splitSelectorThinkingSuffix } from "../thinking";
 import { withFileLock } from "./file-lock";
@@ -364,26 +364,37 @@ const ThinkingSchema = z
 		}
 	});
 const LongContextPricingSchema = z.object({ threshold: z.number().int().positive(), cost: CostSchema }).strict();
+/**
+ * APIs this build can dispatch. The signed schema must not use this list: signed
+ * revisions outlive client releases, so a row naming an API this build removed or
+ * does not know yet would otherwise fail validation and discard the whole cached
+ * registry. Such rows stay inside the verified documents and are dropped only when
+ * presets are projected for the runtime (`generationPresets`).
+ */
+const SUPPORTED_PRESET_APIS: ReadonlySet<string> = new Set(
+	Object.keys({
+		"anthropic-messages": true,
+		"antigravity-acp": true,
+		"azure-openai-responses": true,
+		"bedrock-converse-stream": true,
+		"cursor-agent": true,
+		"devin-acp": true,
+		"google-generative-ai": true,
+		"google-interactions": true,
+		"google-vertex": true,
+		"kiro-codewhisperer-stream": true,
+		"ollama-chat": true,
+		"openai-codex-responses": true,
+		"openai-completions": true,
+		"openai-responses": true,
+	} satisfies Record<KnownApi, true>),
+);
 const RegistryPresetSchema = z
 	.object({
 		id: z.string().min(1).max(192).regex(PRESET_IDENTIFIER_PATTERN),
 		provider: z.string().min(1).max(192).regex(PROFILE_ID_PATTERN),
 		name: z.string().min(1).max(256).regex(SAFE_TEXT_PATTERN),
-		api: z.enum([
-			"anthropic-messages",
-			"antigravity-acp",
-			"azure-openai-responses",
-			"bedrock-converse-stream",
-			"cursor-agent",
-			"devin-acp",
-			"google-generative-ai",
-			"google-vertex",
-			"kiro-codewhisperer-stream",
-			"ollama-chat",
-			"openai-codex-responses",
-			"openai-completions",
-			"openai-responses",
-		]),
+		api: z.string().min(1).max(128).regex(PROFILE_ID_PATTERN),
 		reasoning: z.boolean(),
 		input: z
 			.array(z.enum(["text", "image"]))
@@ -430,6 +441,304 @@ export type ModelPresetRegistryManifest = z.infer<typeof ModelPresetRegistryMani
 export type ModelPresetRegistrySnapshot = z.infer<typeof ModelPresetRegistrySnapshotSchema>;
 export type ModelPresetRegistryProfiles = z.infer<typeof ModelPresetRegistryProfilesSchema>;
 export type ModelPresetRegistryPresets = z.infer<typeof ModelPresetRegistryPresetsSchema>;
+
+type RegistryPresetEntry = ModelPresetRegistryPresets["presets"][number];
+
+const EFFORT_RANK: Record<string, number> = Object.assign(Object.create(null), {
+	minimal: 0,
+	low: 1,
+	medium: 2,
+	high: 3,
+	xhigh: 4,
+	max: 5,
+});
+
+const THINKING_MODES: ReadonlySet<string> = new Set([
+	"anthropic-adaptive",
+	"anthropic-budget-effort",
+	"budget",
+	"effort",
+	"google-level",
+]);
+
+const COST_KEYS: ReadonlySet<string> = new Set(["input", "output", "cacheRead", "cacheWrite"]);
+const COMPAT_KEYS: ReadonlySet<string> = new Set([
+	"maxTokensField",
+	"reasoningContentField",
+	"thinkingFormat",
+	"reasoningEffortMap",
+	"requiresAssistantContentForToolCalls",
+	"requiresReasoningContentForToolCalls",
+	"supportsDeveloperRole",
+	"supportsMultipleSystemMessages",
+	"supportsReasoningEffort",
+	"supportsStore",
+	"supportsToolChoice",
+	"supportsUsageInStreaming",
+]);
+const THINKING_KEYS: ReadonlySet<string> = new Set(["mode", "minLevel", "maxLevel", "defaultLevel", "levels"]);
+const LONG_CONTEXT_PRICING_KEYS: ReadonlySet<string> = new Set(["threshold", "cost"]);
+const REGISTRY_PRESET_KEYS: ReadonlySet<string> = new Set([
+	"id",
+	"provider",
+	"name",
+	"api",
+	"reasoning",
+	"input",
+	"output",
+	"cost",
+	"contextWindow",
+	"maxTokens",
+	"compat",
+	"thinking",
+	"longContextPricing",
+	"applyPatchToolType",
+	"preferWebsockets",
+	"premiumMultiplier",
+	"priority",
+	"contextPromotionTarget",
+]);
+const PRESETS_DOCUMENT_KEYS: ReadonlySet<string> = new Set(["schemaVersion", "revision", "presets"]);
+
+function isObjectRecord(value: unknown): value is Record<string, unknown> {
+	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function hasOnlyAllowedKeys(value: Record<string, unknown>, allowed: ReadonlySet<string>): boolean {
+	const proto = Object.getPrototypeOf(value);
+	if (proto === Object.prototype || proto === null) {
+		const keys = Object.keys(value);
+		for (let i = 0; i < keys.length; i++) {
+			if (!allowed.has(keys[i]!)) return false;
+		}
+		return true;
+	}
+	for (const key in value) {
+		if (!allowed.has(key)) return false;
+	}
+	return true;
+}
+
+function isNonNegativeFiniteNumber(value: unknown): value is number {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function isPositiveSafeInt(value: unknown): value is number {
+	return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+function isValidProfileId(value: unknown, maxLength: number): value is string {
+	return typeof value === "string" && value.length >= 1 && value.length <= maxLength && PROFILE_ID_PATTERN.test(value);
+}
+
+function isValidPresetIdentifier(value: unknown): value is string {
+	return (
+		typeof value === "string" && value.length >= 1 && value.length <= 192 && PRESET_IDENTIFIER_PATTERN.test(value)
+	);
+}
+
+function isValidSafeText(value: unknown, maxLength: number): value is string {
+	return typeof value === "string" && value.length >= 1 && value.length <= maxLength && SAFE_TEXT_PATTERN.test(value);
+}
+
+function isValidModalities(value: unknown): boolean {
+	if (!Array.isArray(value)) return false;
+	const len = value.length;
+	if (len !== 1 && len !== 2) return false;
+	if (!Object.hasOwn(value, 0)) return false;
+	const first = value[0];
+	if (first !== "text" && first !== "image") return false;
+	if (len === 1) return true;
+	if (!Object.hasOwn(value, 1)) return false;
+	const second = value[1];
+	return (second === "text" || second === "image") && second !== first;
+}
+
+function isValidCost(value: unknown): boolean {
+	if (!isObjectRecord(value)) return false;
+	if (
+		!isNonNegativeFiniteNumber(value.input) ||
+		!isNonNegativeFiniteNumber(value.output) ||
+		!isNonNegativeFiniteNumber(value.cacheRead) ||
+		!isNonNegativeFiniteNumber(value.cacheWrite)
+	) {
+		return false;
+	}
+	return hasOnlyAllowedKeys(value, COST_KEYS);
+}
+
+function isValidReasoningEffortMap(value: unknown): boolean {
+	if (!isObjectRecord(value)) return false;
+	const proto = Object.getPrototypeOf(value);
+	let keyCount = 0;
+	if (proto === Object.prototype || proto === null) {
+		const keys = Object.keys(value);
+		keyCount = keys.length;
+		for (let i = 0; i < keyCount; i++) {
+			const key = keys[i]!;
+			if (EFFORT_RANK[key] === undefined) return false;
+			const entry = value[key];
+			if (entry !== undefined && (typeof entry !== "string" || EFFORT_RANK[entry] === undefined)) return false;
+		}
+	} else {
+		for (const key in value) {
+			if (EFFORT_RANK[key] === undefined) return false;
+			const entry = value[key];
+			if (entry !== undefined && (typeof entry !== "string" || EFFORT_RANK[entry] === undefined)) return false;
+			keyCount += 1;
+		}
+	}
+	return keyCount > 0;
+}
+
+function isValidCompat(value: unknown): boolean {
+	if (!isObjectRecord(value)) return false;
+	if (!hasOnlyAllowedKeys(value, COMPAT_KEYS)) return false;
+	if (value.maxTokensField !== undefined && value.maxTokensField !== "max_tokens") return false;
+	if (value.reasoningContentField !== undefined && value.reasoningContentField !== "reasoning_content") return false;
+	if (value.thinkingFormat !== undefined && value.thinkingFormat !== "zai") return false;
+	if (value.reasoningEffortMap !== undefined && !isValidReasoningEffortMap(value.reasoningEffortMap)) return false;
+	if (
+		value.requiresAssistantContentForToolCalls !== undefined &&
+		typeof value.requiresAssistantContentForToolCalls !== "boolean"
+	)
+		return false;
+	if (
+		value.requiresReasoningContentForToolCalls !== undefined &&
+		typeof value.requiresReasoningContentForToolCalls !== "boolean"
+	)
+		return false;
+	if (value.supportsDeveloperRole !== undefined && typeof value.supportsDeveloperRole !== "boolean") return false;
+	if (value.supportsMultipleSystemMessages !== undefined && typeof value.supportsMultipleSystemMessages !== "boolean")
+		return false;
+	if (value.supportsReasoningEffort !== undefined && typeof value.supportsReasoningEffort !== "boolean") return false;
+	if (value.supportsStore !== undefined && typeof value.supportsStore !== "boolean") return false;
+	if (value.supportsToolChoice !== undefined && typeof value.supportsToolChoice !== "boolean") return false;
+	if (value.supportsUsageInStreaming !== undefined && typeof value.supportsUsageInStreaming !== "boolean")
+		return false;
+	return true;
+}
+
+function isValidThinking(value: unknown): boolean {
+	if (!isObjectRecord(value)) return false;
+	if (!hasOnlyAllowedKeys(value, THINKING_KEYS)) return false;
+	const mode = value.mode;
+	if (typeof mode !== "string" || !THINKING_MODES.has(mode)) return false;
+	const minLevel = value.minLevel;
+	const maxLevel = value.maxLevel;
+	if (typeof minLevel !== "string" || typeof maxLevel !== "string") return false;
+	const minRank = EFFORT_RANK[minLevel];
+	const maxRank = EFFORT_RANK[maxLevel];
+	if (minRank === undefined || maxRank === undefined || minRank > maxRank) return false;
+	const defaultLevel = value.defaultLevel;
+	let defaultRank: number | undefined;
+	if (defaultLevel !== undefined) {
+		if (typeof defaultLevel !== "string") return false;
+		defaultRank = EFFORT_RANK[defaultLevel];
+		if (defaultRank === undefined) return false;
+	}
+	const levels = value.levels;
+	if (levels !== undefined) {
+		if (!Array.isArray(levels) || levels.length < 1 || levels.length > 6) return false;
+		let seenMask = 0;
+		for (let i = 0; i < levels.length; i++) {
+			if (!Object.hasOwn(levels, i)) return false;
+			const level = levels[i];
+			if (typeof level !== "string") return false;
+			const rank = EFFORT_RANK[level];
+			if (rank === undefined || rank < minRank || rank > maxRank) return false;
+			const bit = 1 << rank;
+			if ((seenMask & bit) !== 0) return false;
+			seenMask |= bit;
+		}
+		if ((seenMask & (1 << minRank)) === 0 || (seenMask & (1 << maxRank)) === 0) return false;
+		if (defaultRank !== undefined && (seenMask & (1 << defaultRank)) === 0) return false;
+	} else if (defaultRank !== undefined && (defaultRank < minRank || defaultRank > maxRank)) {
+		return false;
+	}
+	return true;
+}
+
+function isValidLongContextPricing(value: unknown): boolean {
+	if (!isObjectRecord(value)) return false;
+	if (!isPositiveSafeInt(value.threshold) || !isValidCost(value.cost)) return false;
+	return hasOnlyAllowedKeys(value, LONG_CONTEXT_PRICING_KEYS);
+}
+
+function isValidRegistryPreset(value: unknown): value is RegistryPresetEntry {
+	if (!isObjectRecord(value)) return false;
+	if (
+		!isValidPresetIdentifier(value.id) ||
+		!isValidProfileId(value.provider, 192) ||
+		!isValidSafeText(value.name, 256) ||
+		!isValidProfileId(value.api, 128) ||
+		typeof value.reasoning !== "boolean" ||
+		!isValidModalities(value.input) ||
+		!isValidCost(value.cost) ||
+		!isPositiveSafeInt(value.contextWindow) ||
+		!isPositiveSafeInt(value.maxTokens)
+	) {
+		return false;
+	}
+	if (value.output !== undefined && !isValidModalities(value.output)) return false;
+	if (value.compat !== undefined && !isValidCompat(value.compat)) return false;
+	if (value.thinking !== undefined && !isValidThinking(value.thinking)) return false;
+	if (value.longContextPricing !== undefined && !isValidLongContextPricing(value.longContextPricing)) return false;
+	if (value.applyPatchToolType !== undefined && value.applyPatchToolType !== "freeform") return false;
+	if (value.preferWebsockets !== undefined && typeof value.preferWebsockets !== "boolean") return false;
+	if (value.premiumMultiplier !== undefined && !isNonNegativeFiniteNumber(value.premiumMultiplier)) return false;
+	if (
+		value.priority !== undefined &&
+		(typeof value.priority !== "number" || !Number.isSafeInteger(value.priority) || value.priority < 0)
+	) {
+		return false;
+	}
+	if (
+		value.contextPromotionTarget !== undefined &&
+		(typeof value.contextPromotionTarget !== "string" ||
+			value.contextPromotionTarget.length < 3 ||
+			value.contextPromotionTarget.length > 256 ||
+			!CONTEXT_PROMOTION_TARGET_PATTERN.test(value.contextPromotionTarget))
+	) {
+		return false;
+	}
+	return hasOnlyAllowedKeys(value, REGISTRY_PRESET_KEYS);
+}
+
+/**
+ * Exact-parity handwritten validator for `z.array(RegistryPresetSchema).max(100_000)`.
+ * Used on hot cache/document load paths to avoid per-row Zod object parsing over
+ * thousands of presets while enforcing identical strictness and bounds.
+ */
+export function validateRegistryPresetArray(value: unknown): RegistryPresetEntry[] | undefined {
+	if (!Array.isArray(value) || value.length > 100_000) return undefined;
+	for (let i = 0; i < value.length; i++) {
+		if (!Object.hasOwn(value, i) || !isValidRegistryPreset(value[i])) return undefined;
+	}
+	return value as RegistryPresetEntry[];
+}
+
+/**
+ * Exact-parity handwritten validator for `ModelPresetRegistryPresetsSchema`.
+ */
+export function validateModelPresetRegistryPresets(value: unknown): ModelPresetRegistryPresets | undefined {
+	if (!isObjectRecord(value)) return undefined;
+	if (value.schemaVersion !== "1.0.0") return undefined;
+	if (typeof value.revision !== "string" || !REVISION_PATTERN.test(value.revision)) return undefined;
+	const presets = value.presets;
+	if (!Array.isArray(presets) || presets.length > 100_000) return undefined;
+	if (!hasOnlyAllowedKeys(value, PRESETS_DOCUMENT_KEYS)) return undefined;
+	const seen = new Set<string>();
+	for (let i = 0; i < presets.length; i++) {
+		if (!Object.hasOwn(presets, i)) return undefined;
+		const preset = presets[i];
+		if (!isValidRegistryPreset(preset)) return undefined;
+		const key = `${preset.provider}\u0000${preset.id}`;
+		if (seen.has(key)) return undefined;
+		seen.add(key);
+	}
+	return value as ModelPresetRegistryPresets;
+}
 
 type AcceptedGeneration = {
 	manifest: ModelPresetRegistryManifest;
@@ -546,6 +855,24 @@ function registryPaths(agentDir: string) {
 }
 
 type RegistryStatePaths = { state: string; backup: string };
+
+/**
+ * Move registry state copies that cannot be read at all out of the way so a refresh
+ * can start over like a first run. Only applies when no copy parses: a parseable copy
+ * may carry an anti-rollback floor, so its presence keeps recovery fail-closed. The
+ * unreadable files are renamed, never deleted.
+ */
+async function quarantineUnreadableStateCopies(paths: RegistryStatePaths, now: Date): Promise<boolean> {
+	const copies = [paths.state, paths.backup].map(file => ({ file, parsed: readParsedStateSync(file) }));
+	const present = copies.filter(copy => copy.parsed.present);
+	if (present.length === 0 || present.some(copy => copy.parsed.error === undefined)) return false;
+	const suffix = `.unreadable-${now.toISOString().replace(/[:.]/g, "-")}`;
+	for (const copy of present) {
+		await fs.rename(copy.file, `${copy.file}${suffix}`);
+		logger.warn("Quarantined unreadable model preset registry state", { file: `${copy.file}${suffix}` });
+	}
+	return true;
+}
 
 async function writeRegistryState(
 	paths: RegistryStatePaths,
@@ -681,45 +1008,200 @@ function quoteCanonicalString(value: string): string {
 	return JSON_STRING_ESCAPES.test(value) ? JSON.stringify(value) : `"${value}"`;
 }
 
-function serializeCanonicalJson(value: unknown, stack: Set<object>): string {
+class CanonicalOrderedObject {
+	constructor(
+		readonly keys: string[],
+		readonly values: unknown[],
+	) {}
+}
+
+interface CanonicalNormalizeState {
+	needsManualEmit: boolean;
+}
+
+function sortKeysInPlace(keys: string[]): void {
+	const len = keys.length;
+	if (len <= 1) return;
+	if (len <= 24) {
+		for (let i = 1; i < len; i++) {
+			const current = keys[i]!;
+			let j = i - 1;
+			if (keys[j]! <= current) continue;
+			while (j >= 0 && keys[j]! > current) {
+				keys[j + 1] = keys[j]!;
+				j--;
+			}
+			keys[j + 1] = current;
+		}
+		return;
+	}
+	keys.sort();
+}
+
+function normalizeForNativeCanonicalJson(value: unknown, stack: Set<object>, state: CanonicalNormalizeState): unknown {
+	if (value === null) return null;
+	switch (typeof value) {
+		case "string":
+			if (!value.isWellFormed()) assertCanonicalUnicode(value);
+			return value;
+		case "number":
+			if (!Number.isFinite(value)) throw new TypeError("Canonical JSON rejects non-finite numbers.");
+			return value;
+		case "boolean":
+			return value;
+		case "object":
+			break;
+		default:
+			throw new TypeError(`Canonical JSON rejects ${typeof value}.`);
+	}
+	const obj = value as object;
+	if (stack.size > 0 && stack.has(obj)) throw new TypeError("Canonical JSON rejects cycles.");
+	let pushed = false;
+	if (Array.isArray(obj)) {
+		const out: unknown[] = [];
+		for (let index = 0; index < obj.length; index++) {
+			if (!Object.hasOwn(obj, index)) throw new TypeError("Canonical JSON rejects sparse arrays.");
+			const elem = obj[index];
+			if (elem === null) {
+				out.push(null);
+			} else if (typeof elem === "string") {
+				if (!elem.isWellFormed()) assertCanonicalUnicode(elem);
+				out.push(elem);
+			} else if (typeof elem === "number") {
+				if (!Number.isFinite(elem)) throw new TypeError("Canonical JSON rejects non-finite numbers.");
+				out.push(elem);
+			} else if (typeof elem === "boolean") {
+				out.push(elem);
+			} else if (typeof elem === "object") {
+				if (!pushed) {
+					stack.add(obj);
+					pushed = true;
+				}
+				out.push(normalizeForNativeCanonicalJson(elem, stack, state));
+			} else {
+				throw new TypeError(`Canonical JSON rejects ${typeof elem}.`);
+			}
+		}
+		if (pushed) stack.delete(obj);
+		return out;
+	}
+	const proto = Object.getPrototypeOf(obj);
+	if (proto !== Object.prototype && proto !== null) throw new TypeError("Canonical JSON accepts plain objects only.");
+	const record = obj as Record<string, unknown>;
+	const keys = Object.keys(record);
+	const len = keys.length;
+	let sorted = true;
+	let needsOrderedObject = false;
+	for (let i = 0; i < len; i++) {
+		const key = keys[i]!;
+		if (key === "__proto__" || key === "toJSON") {
+			needsOrderedObject = true;
+		} else if (len > 1 && key.length > 0) {
+			const firstCode = key.charCodeAt(0);
+			if (firstCode >= 0x30 && firstCode <= 0x39) needsOrderedObject = true;
+		}
+		if (i > 0 && keys[i - 1]! > key) sorted = false;
+	}
+	if (!sorted) sortKeysInPlace(keys);
+	// ES2015 OwnPropertyKeys orders array-index keys numerically ahead of other keys,
+	// and plain `{}` treats `__proto__` as a prototype setter while JSON.stringify inspects `toJSON`.
+	// Preserve exact sorted key/value pairs without ever re-evaluating getters via a root fallback.
+	if (needsOrderedObject) {
+		state.needsManualEmit = true;
+		const values = new Array<unknown>(len);
+		for (let i = 0; i < len; i++) {
+			const key = keys[i]!;
+			if (!key.isWellFormed()) assertCanonicalUnicode(key);
+			const entry = record[key];
+			if (entry === null) {
+				values[i] = null;
+			} else if (typeof entry === "string") {
+				if (!entry.isWellFormed()) assertCanonicalUnicode(entry);
+				values[i] = entry;
+			} else if (typeof entry === "number") {
+				if (!Number.isFinite(entry)) throw new TypeError("Canonical JSON rejects non-finite numbers.");
+				values[i] = entry;
+			} else if (typeof entry === "boolean") {
+				values[i] = entry;
+			} else if (typeof entry === "object") {
+				if (!pushed) {
+					stack.add(obj);
+					pushed = true;
+				}
+				values[i] = normalizeForNativeCanonicalJson(entry, stack, state);
+			} else {
+				throw new TypeError(`Canonical JSON rejects ${typeof entry}.`);
+			}
+		}
+		if (pushed) stack.delete(obj);
+		return new CanonicalOrderedObject(keys, values);
+	}
+	const out: Record<string, unknown> = {};
+	for (let i = 0; i < len; i++) {
+		const key = keys[i]!;
+		if (!key.isWellFormed()) assertCanonicalUnicode(key);
+		const entry = record[key];
+		if (entry === null) {
+			out[key] = null;
+		} else if (typeof entry === "string") {
+			if (!entry.isWellFormed()) assertCanonicalUnicode(entry);
+			out[key] = entry;
+		} else if (typeof entry === "number") {
+			if (!Number.isFinite(entry)) throw new TypeError("Canonical JSON rejects non-finite numbers.");
+			out[key] = entry;
+		} else if (typeof entry === "boolean") {
+			out[key] = entry;
+		} else if (typeof entry === "object") {
+			if (!pushed) {
+				stack.add(obj);
+				pushed = true;
+			}
+			out[key] = normalizeForNativeCanonicalJson(entry, stack, state);
+		} else {
+			throw new TypeError(`Canonical JSON rejects ${typeof entry}.`);
+		}
+	}
+	if (pushed) stack.delete(obj);
+	return out;
+}
+
+function emitNormalizedCanonicalJson(value: unknown): string {
 	if (value === null) return "null";
 	if (typeof value === "boolean") return value ? "true" : "false";
-	if (typeof value === "number") {
-		if (!Number.isFinite(value)) throw new TypeError("Canonical JSON rejects non-finite numbers.");
-		return JSON.stringify(Object.is(value, -0) ? 0 : value);
-	}
-	if (typeof value === "string") {
-		assertCanonicalUnicode(value);
-		return quoteCanonicalString(value);
-	}
-	if (typeof value !== "object") throw new TypeError(`Canonical JSON rejects ${typeof value}.`);
-	if (stack.has(value)) throw new TypeError("Canonical JSON rejects cycles.");
-	stack.add(value);
-	try {
-		if (Array.isArray(value)) {
-			const entries: string[] = [];
-			for (let index = 0; index < value.length; index++) {
-				if (!Object.hasOwn(value, index)) throw new TypeError("Canonical JSON rejects sparse arrays.");
-				entries.push(serializeCanonicalJson(value[index], stack));
-			}
-			return `[${entries.join(",")}]`;
+	if (typeof value === "number") return JSON.stringify(Object.is(value, -0) ? 0 : value);
+	if (typeof value === "string") return quoteCanonicalString(value);
+	if (Array.isArray(value)) {
+		const entries = new Array<string>(value.length);
+		for (let i = 0; i < value.length; i++) {
+			entries[i] = emitNormalizedCanonicalJson(value[i]);
 		}
-		if (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null)
-			throw new TypeError("Canonical JSON accepts plain objects only.");
-		const record = value as Record<string, unknown>;
-		const entries: string[] = [];
-		for (const key of Object.keys(record).sort()) {
-			assertCanonicalUnicode(key);
-			entries.push(`${quoteCanonicalString(key)}:${serializeCanonicalJson(record[key], stack)}`);
+		return `[${entries.join(",")}]`;
+	}
+	if (value instanceof CanonicalOrderedObject) {
+		const { keys, values } = value;
+		const entries = new Array<string>(keys.length);
+		for (let i = 0; i < keys.length; i++) {
+			entries[i] = `${quoteCanonicalString(keys[i]!)}:${emitNormalizedCanonicalJson(values[i])}`;
 		}
 		return `{${entries.join(",")}}`;
-	} finally {
-		stack.delete(value);
 	}
+	const record = value as Record<string, unknown>;
+	const keys = Object.keys(record);
+	const entries = new Array<string>(keys.length);
+	for (let i = 0; i < keys.length; i++) {
+		const key = keys[i]!;
+		entries[i] = `${quoteCanonicalString(key)}:${emitNormalizedCanonicalJson(record[key])}`;
+	}
+	return `{${entries.join(",")}}`;
 }
 
 export function canonicalModelPresetRegistryJson(value: unknown): string {
-	return serializeCanonicalJson(value, new Set());
+	const state: CanonicalNormalizeState = { needsManualEmit: false };
+	const normalized = normalizeForNativeCanonicalJson(value, new Set(), state);
+	if (!state.needsManualEmit && !("toJSON" in Object.prototype) && !("toJSON" in Array.prototype)) {
+		return JSON.stringify(normalized);
+	}
+	return emitNormalizedCanonicalJson(normalized);
 }
 
 function sha256(bytes: Uint8Array | string): string {
@@ -739,14 +1221,25 @@ function parseCanonicalDocument<T>(bytes: Uint8Array, description: string, schem
 	} catch {
 		throw new Error(`${description} is not valid UTF-8 JSON.`);
 	}
-	const checked = schema.safeParse(value);
-	if (!checked.success)
-		throw new Error(`${description} schema rejected: ${checked.error.issues[0]?.message ?? "invalid"}.`);
-	assertSafeRegistryDocument(checked.data);
-	assertRegistryIdentityPolicy(checked.data);
-	if (text !== canonicalModelPresetRegistryJson(checked.data))
-		throw new Error(`${description} is not canonical JSON.`);
-	return checked.data;
+	let data: T;
+	if (schema === (ModelPresetRegistryPresetsSchema as unknown as z.ZodType<T>)) {
+		const fast = validateModelPresetRegistryPresets(value);
+		if (fast === undefined) {
+			const checked = schema.safeParse(value);
+			const message = !checked.success ? (checked.error.issues[0]?.message ?? "invalid") : "invalid";
+			throw new Error(`${description} schema rejected: ${message}.`);
+		}
+		data = fast as unknown as T;
+	} else {
+		const checked = schema.safeParse(value);
+		if (!checked.success)
+			throw new Error(`${description} schema rejected: ${checked.error.issues[0]?.message ?? "invalid"}.`);
+		data = checked.data;
+	}
+	assertSafeRegistryDocument(data);
+	assertRegistryIdentityPolicy(data);
+	if (text !== canonicalModelPresetRegistryJson(data)) throw new Error(`${description} is not canonical JSON.`);
+	return data;
 }
 
 function compareSemver(left: string, right: string): number {
@@ -831,25 +1324,40 @@ function selectorIdentityCandidates(selector: string): string[] {
 	return suffix.thinkingLevel === undefined ? [selector] : [selector, suffix.selector];
 }
 
+type PresetReferenceIndex = { exact: Set<string>; bare: Set<string>; dynamic: Set<string> };
+
+function presetReferenceIndex(
+	presets: readonly { provider: string; id: string }[],
+	dynamicProviders: Iterable<string>,
+): PresetReferenceIndex {
+	return {
+		exact: new Set(presets.map(preset => `${preset.provider}/${preset.id}`)),
+		bare: new Set(presets.map(preset => preset.id)),
+		dynamic: new Set(dynamicProviders),
+	};
+}
+
+function selectorReferencesPreset(selector: string, index: PresetReferenceIndex): boolean {
+	return selectorIdentityCandidates(selector).some(identity => {
+		if (index.exact.has(identity) || index.bare.has(identity)) return true;
+		const slash = identity.indexOf("/");
+		return slash >= 0 && index.dynamic.has(identity.slice(0, slash));
+	});
+}
+
+function bindingSelectors(binding: string | string[]): string[] {
+	return Array.isArray(binding) ? binding : [binding];
+}
+
 function assertProfilePresetReferences(
 	profiles: ModelPresetRegistryProfiles,
 	presets: ModelPresetRegistryPresets,
 ): void {
-	const exact = new Set(presets.presets.map(preset => `${preset.provider}/${preset.id}`));
-	const bare = new Set(presets.presets.map(preset => preset.id));
-	const dynamic = new Set(profiles.dynamicProviders);
+	const index = presetReferenceIndex(presets.presets, profiles.dynamicProviders);
 	for (const profile of profiles.profiles) {
 		for (const binding of Object.values(profile.roleBindings)) {
-			for (const selector of Array.isArray(binding) ? binding : [binding]) {
-				const identities = selectorIdentityCandidates(selector);
-				const exactMatch = identities.find(identity => exact.has(identity));
-				if (exactMatch) continue;
-				const dynamicMatch = identities.find(identity => {
-					const slash = identity.indexOf("/");
-					return slash >= 0 && dynamic.has(identity.slice(0, slash));
-				});
-				if (dynamicMatch) continue;
-				if (!identities.some(identity => bare.has(identity)))
+			for (const selector of bindingSelectors(binding)) {
+				if (!selectorReferencesPreset(selector, index))
 					throw new Error(`Registry profile ${profile.id} references an unknown model alias.`);
 			}
 		}
@@ -1102,9 +1610,9 @@ function parseState(value: unknown): RegistryState {
 		const manifest = ModelPresetRegistryManifestSchema.safeParse(generation.manifest);
 		const snapshot = ModelPresetRegistrySnapshotSchema.safeParse(generation.snapshot);
 		const profiles = ModelPresetRegistryProfilesSchema.safeParse(generation.profiles);
-		const presets = ModelPresetRegistryPresetsSchema.safeParse(generation.presets);
+		const presets = validateModelPresetRegistryPresets(generation.presets);
 		const retainedProfiles = z.array(RegistryProfileSchema).max(4096).safeParse(generation.retainedProfiles);
-		const retainedPresets = z.array(RegistryPresetSchema).max(100_000).safeParse(generation.retainedPresets);
+		const retainedPresets = validateRegistryPresetArray(generation.retainedPresets);
 		const retainedDynamicProviders = z
 			.array(z.string().min(1).max(128).regex(PROFILE_ID_PATTERN))
 			.max(128)
@@ -1135,9 +1643,9 @@ function parseState(value: unknown): RegistryState {
 			!manifest.success ||
 			!snapshot.success ||
 			!profiles.success ||
-			!presets.success ||
+			presets === undefined ||
 			!retainedProfiles.success ||
-			!retainedPresets.success ||
+			retainedPresets === undefined ||
 			!retainedDynamicProviders.success ||
 			(retainedFromRevision !== undefined &&
 				(!Number.isSafeInteger(retainedFromRevision) || retainedFromRevision <= 0)) ||
@@ -1157,14 +1665,14 @@ function parseState(value: unknown): RegistryState {
 			manifest: manifest.data,
 			snapshot: snapshot.data,
 			profiles: profiles.data,
-			presets: presets.data,
+			presets,
 			manifestSha256: generation.manifestSha256,
 			acceptedAt: generation.acceptedAt,
 			etag: generation.etag,
 			manifestUrl,
 			manifestOrigin: generation.manifestOrigin,
 			retainedProfiles: retainedProfiles.data,
-			retainedPresets: retainedPresets.data,
+			retainedPresets,
 			retainedDynamicProviders: retainedDynamicProviders.data,
 			retainedFromRevision,
 			revoked: generation.revoked === true,
@@ -1343,7 +1851,12 @@ function inspectStateEvidence(
 function recoverStateCopiesSync(
 	agentDir: string,
 	trustedKeys: ReadonlyMap<string, ModelPresetRegistryTrustedKey>,
-	options: { allowInvalidPrimaryFallback?: boolean; allowUnreadablePrimaryFallback?: boolean } = {},
+	options: {
+		allowInvalidPrimaryFallback?: boolean;
+		allowUnreadablePrimaryFallback?: boolean;
+		/** Read-only loads may serve a fully verified backup (and its floor) when the primary cannot be read. */
+		allowVerifiedBackupForUnreadablePrimary?: boolean;
+	} = {},
 ): RegistryStateRecovery {
 	const paths = registryPaths(agentDir);
 	const primary = readParsedStateSync(paths.state);
@@ -1352,7 +1865,11 @@ function recoverStateCopiesSync(
 		return { state: { version: 1, history: [] }, stateIsVerified: true, hadInvalidCopy: false, firstRun: true };
 	const primaryEvidence = inspectStateEvidence(primary, trustedKeys);
 	const backupEvidence = inspectStateEvidence(backup, trustedKeys);
-	if (primary.error !== undefined && !options.allowUnreadablePrimaryFallback)
+	if (
+		primary.error !== undefined &&
+		!options.allowUnreadablePrimaryFallback &&
+		!(options.allowVerifiedBackupForUnreadablePrimary && backupEvidence?.fullyVerified)
+	)
 		throw new Error("Registry primary cache state is unreadable.");
 	if (
 		primaryEvidence &&
@@ -1618,8 +2135,25 @@ function descriptorUrl(descriptor: z.infer<typeof DescriptorSchema>, manifestUrl
 	return url;
 }
 
-function generationProfiles(generation: AcceptedGeneration): Map<string, ModelProfileDefinition> {
-	const definitions = [...generation.retainedProfiles, ...generation.profiles.profiles];
+/**
+ * Projects registry profiles against the presets this build loads. A profile with a
+ * role whose every selector targets a dropped preset (unsupported API) is omitted,
+ * matching the runtime registry, so profile preflight never admits a profile that
+ * activation would reject.
+ */
+function generationProfiles(
+	generation: AcceptedGeneration,
+	presets: readonly Model<Api>[],
+): Map<string, ModelProfileDefinition> {
+	const index = presetReferenceIndex(presets, [
+		...generation.retainedDynamicProviders,
+		...generation.profiles.dynamicProviders,
+	]);
+	const definitions = [...generation.retainedProfiles, ...generation.profiles.profiles].filter(profile =>
+		Object.values(profile.roleBindings).every(binding =>
+			bindingSelectors(binding).some(selector => selectorReferencesPreset(selector, index)),
+		),
+	);
 	return new Map(
 		definitions.map(profile => [
 			profile.id,
@@ -1636,7 +2170,9 @@ function generationProfiles(generation: AcceptedGeneration): Map<string, ModelPr
 	);
 }
 function generationPresets(generation: AcceptedGeneration): Model<Api>[] {
-	return [...generation.retainedPresets, ...generation.presets.presets].map(preset => ({ ...preset }) as Model<Api>);
+	return [...generation.retainedPresets, ...generation.presets.presets]
+		.filter(preset => SUPPORTED_PRESET_APIS.has(preset.api))
+		.map(preset => ({ ...preset }) as Model<Api>);
 }
 
 function acceptedRegistryFromState(
@@ -1667,9 +2203,10 @@ function acceptedRegistryFromState(
 			pinnedRevision: staleControlPin ? undefined : control.pinnedRevision,
 		};
 	const valid = validateGeneration(generation, effectiveTrustedKeys(dependencies, agentDir));
+	const presets = generationPresets(valid);
 	return {
-		profiles: generationProfiles(valid),
-		presets: generationPresets(valid),
+		profiles: generationProfiles(valid, presets),
+		presets,
 		dynamicProviders: [...new Set([...valid.retainedDynamicProviders, ...valid.profiles.dynamicProviders])],
 		revision: valid.manifest.signed.registryRevision,
 		revisionId: valid.manifest.signed.revision,
@@ -1809,7 +2346,9 @@ function loadAcceptedModelPresetRegistryUncached(
 			pinnedRevision: control.pinnedRevision,
 		};
 	try {
-		const recovery = recoverStateCopiesSync(agentDir, effectiveTrustedKeys(dependencies, agentDir));
+		const recovery = recoverStateCopiesSync(agentDir, effectiveTrustedKeys(dependencies, agentDir), {
+			allowVerifiedBackupForUnreadablePrimary: true,
+		});
 		return acceptedRegistryFromState(agentDir, dependencies, control, recovery.state);
 	} catch (error) {
 		return {
@@ -1887,7 +2426,9 @@ async function loadAcceptedModelPresetRegistryAsyncUncached(
 			pinnedRevision: control.pinnedRevision,
 		};
 	try {
-		const recovery = recoverStateCopiesSync(agentDir, effectiveTrustedKeys(dependencies, agentDir));
+		const recovery = recoverStateCopiesSync(agentDir, effectiveTrustedKeys(dependencies, agentDir), {
+			allowVerifiedBackupForUnreadablePrimary: true,
+		});
 		return acceptedRegistryFromState(agentDir, dependencies, control, recovery.state);
 	} catch (error) {
 		return {
@@ -2546,10 +3087,22 @@ async function refreshModelPresetRegistryInner(
 				if (control.disabled || environmentDisabled())
 					return { status: "disabled", revision: control.pinnedRevision };
 				const trustedKeys = effectiveTrustedKeys(dependencies);
-				const stateRecovery = recoverStateCopiesSync(agentDir, trustedKeys, {
-					allowInvalidPrimaryFallback: true,
-					allowUnreadablePrimaryFallback: true,
-				});
+				let stateRecovery: RegistryStateRecovery;
+				try {
+					stateRecovery = recoverStateCopiesSync(agentDir, trustedKeys, {
+						allowInvalidPrimaryFallback: true,
+						allowUnreadablePrimaryFallback: true,
+					});
+				} catch (error) {
+					ensureWritable();
+					if (!(await quarantineUnreadableStateCopies(paths, now))) throw error;
+					stateRecovery = {
+						state: { version: 1, history: [] },
+						stateIsVerified: true,
+						hadInvalidCopy: false,
+						firstRun: true,
+					};
+				}
 				const state = stateRecovery.state;
 				const stateIsVerified = stateRecovery.stateIsVerified;
 				const usableState: RegistryState = state;
@@ -2926,8 +3479,15 @@ export function getModelPresetRegistryStatus(
 	let failureDiagnostic: string | undefined;
 	try {
 		control = loadControlSync(agentDir);
-		state = recoverStateCopiesSync(agentDir, effectiveTrustedKeys(dependencies, agentDir)).state;
+		state = recoverStateCopiesSync(agentDir, effectiveTrustedKeys(dependencies, agentDir), {
+			allowVerifiedBackupForUnreadablePrimary: true,
+		}).state;
 		cacheHealth = state.history.length > 0 ? "valid" : "empty";
+		if (readParsedStateSync(registryPaths(agentDir).state).error !== undefined) {
+			// Serving the verified backup; keep the corrupt-primary diagnostic visible.
+			cacheHealth = "corrupt";
+			loadError = "Registry primary cache state is unreadable.";
+		}
 		if (state.history.length === 0 && state.lastError === undefined)
 			failureDiagnostic = readFailureDiagnostic(agentDir);
 	} catch (error) {
