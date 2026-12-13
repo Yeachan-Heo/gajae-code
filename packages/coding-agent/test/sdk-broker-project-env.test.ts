@@ -1,0 +1,128 @@
+/**
+ * The SDK broker serves every repository. The `.env` of the one it was started from must not
+ * reach the sessions it starts elsewhere; each session reads the `.env` files it would read when
+ * started from a terminal.
+ */
+import { afterEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { brokerWorkingDirectory } from "../src/sdk/broker/ensure";
+
+type Env = Record<string, string>;
+type Seen = Record<"launched" | "spawned" | "inherited" | "loaded", Env>;
+
+const PROBE = path.join(import.meta.dir, "fixtures", "broker-project-env-probe.ts");
+const HOST = path.join(import.meta.dir, "fixtures", "broker-project-env-host.ts");
+const NAMES = /^(?:OPENAI_|PROBE_|NODE_OPTIONS$)/;
+const tempDirs: string[] = [];
+
+function tempDir(): string {
+	const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "gjc-broker-project-env-")));
+	tempDirs.push(dir);
+	return dir;
+}
+
+afterEach(() => {
+	for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+const dotenv = (env: Env) =>
+	Object.entries(env)
+		.map(([name, value]) => `${name}=${value}\n`)
+		.join("");
+const probed = (env: Env): Env => Object.fromEntries(Object.entries(env).filter(([name]) => NAMES.test(name)));
+
+/** Starts a broker from a project with `project` as its `.env`, and a session in another one with `other`. */
+async function probe(input: {
+	project: Env;
+	other?: Env;
+	shell?: Env;
+	agent?: Env;
+	noEnvFile?: boolean;
+	otherAgentDir?: boolean;
+}): Promise<Seen> {
+	const cwd = tempDir();
+	const sessionCwd = tempDir();
+	const home = tempDir();
+	const agentDir = path.join(home, "agent");
+	fs.mkdirSync(agentDir);
+	fs.writeFileSync(path.join(cwd, ".env"), dotenv(input.project));
+	fs.writeFileSync(path.join(sessionCwd, ".env"), dotenv(input.other ?? {}));
+	fs.writeFileSync(path.join(agentDir, ".env"), dotenv(input.agent ?? {}));
+	const env: Env = {};
+	for (const [key, value] of Object.entries(process.env)) {
+		if (value !== undefined && !NAMES.test(key)) env[key] = value;
+	}
+	Object.assign(env, { HOME: home, GJC_CODING_AGENT_DIR: agentDir }, input.shell);
+	const argv = [process.execPath, ...(input.noEnvFile ? ["--no-env-file"] : []), PROBE, sessionCwd, HOST];
+	argv.push(path.join(home, "seen.json"));
+	if (input.otherAgentDir) argv.push(path.join(home, "other-agent"));
+	const proc = Bun.spawn(argv, { cwd, env, stdout: "pipe", stderr: "pipe" });
+	const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+	if ((await proc.exited) !== 0) throw new Error(`probe failed: ${stderr}`);
+	return JSON.parse(stdout.trim().split("\n").at(-1) ?? "") as Seen;
+}
+
+describe.skipIf(process.platform === "win32")("the SDK broker and the .env of the project it was started from", () => {
+	const project = {
+		OPENAI_API_KEY: "project",
+		OPENAI_BASE_URL: "https://project.example",
+		NODE_OPTIONS: "--title=project",
+		PROBE_DYNAMIC: "$HOME/project",
+	};
+	for (const noEnvFile of [false, true]) {
+		it(`keeps the project's values out of the broker and of sessions elsewhere (${noEnvFile ? "--no-env-file" : "autoload"})`, async () => {
+			const seen = await probe({ project, other: { PROBE_OTHER: "other" }, shell: { PROBE_SHELL: "s" }, noEnvFile });
+			const shell = { PROBE_SHELL: "s" };
+			expect(probed(seen.launched)).toEqual(shell);
+			expect(probed(seen.spawned)).toEqual(shell);
+			expect(probed(seen.inherited)).toEqual(shell);
+			// The session still reads the `.env` of its own project.
+			expect(probed(seen.loaded)).toEqual({ ...shell, PROBE_OTHER: "other" });
+		}, 60_000);
+	}
+
+	it("passes on a shell export that the project declares with another value, and drops one it repeats", async () => {
+		const seen = await probe({
+			project: { PROBE_DIFFERENT: "project", PROBE_SAME: "same" },
+			shell: { PROBE_DIFFERENT: "shell", PROBE_SAME: "same" },
+		});
+		for (const env of [seen.launched, seen.spawned, seen.inherited])
+			expect(probed(env)).toEqual({ PROBE_DIFFERENT: "shell" });
+	}, 60_000);
+
+	it("leaves the user's agent .env to the session, below the .env of the session's own project", async () => {
+		const seen = await probe({
+			project: { PROBE_KEY: "project" },
+			other: { PROBE_BOTH: "other" },
+			agent: { PROBE_KEY: "user", PROBE_USER: "user", PROBE_BOTH: "user" },
+		});
+		for (const env of [seen.launched, seen.spawned, seen.inherited]) expect(probed(env)).toEqual({});
+		expect(probed(seen.loaded)).toEqual({ PROBE_KEY: "user", PROBE_USER: "user", PROBE_BOTH: "other" });
+	}, 60_000);
+
+	it("passes the user's agent .env on to a session with another agent directory, which does not read it", async () => {
+		const seen = await probe({ project: {}, agent: { PROBE_USER: "user" }, otherAgentDir: true });
+		expect(probed(seen.inherited)).toEqual({ PROBE_USER: "user" });
+	}, 60_000);
+
+	it("keeps the exported PATH and HOME when the project declares them", async () => {
+		const seen = await probe({ project: { PATH: "$PATH:./bin", HOME: "/project/home" } });
+		for (const env of [seen.launched, seen.spawned, seen.inherited]) {
+			expect(env.PATH).toBe(process.env.PATH ?? "");
+			expect(path.basename(env.HOME ?? "")).toStartWith("gjc-broker-project-env-");
+		}
+	}, 60_000);
+});
+
+it("runs a compiled broker in the agent directory, away from the launching project", () => {
+	const agentDir = path.join(tempDir(), "agent");
+	const compiled = { kind: "compiled", file: "gjc", args: [], env: {} } as const;
+	const directory = brokerWorkingDirectory({ ...compiled, args: [] }, agentDir);
+	expect(directory).toBe(path.join(agentDir, "sdk"));
+	expect(fs.statSync(directory).isDirectory()).toBe(true);
+	expect(brokerWorkingDirectory({ ...compiled, args: [], kind: "bun-source", cwd: "/source" }, agentDir)).toBe(
+		"/source",
+	);
+});

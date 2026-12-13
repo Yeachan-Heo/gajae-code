@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { canonicalEnvKey, getTrustedHomeDir } from "./dirs";
+import { canonicalEnvKey, getAgentDir, getTrustedHomeDir } from "./dirs";
 import {
 	$credentialEnv,
 	$inheritedEnv,
@@ -8,6 +8,7 @@ import {
 	$pickflag,
 	filterProcessEnv,
 	startupProjectEnvSnapshot,
+	withoutUserFileEnv,
 } from "./env";
 import { $which } from "./which";
 
@@ -162,6 +163,36 @@ export function stripProjectSpawnHooks(env: Record<string, string>): Record<stri
  */
 export function projectSafeSpawnEnv(): Record<string, string> {
 	return stripProjectSpawnHooks(filterProcessEnv(Bun.env));
+}
+
+/**
+ * A copy of this process's environment without the values its project `.env` declares,
+ * for a process that also serves other directories, such as the SDK broker. A value the
+ * launching shell exported is kept under the rule of `projectDeclaredSpawnHookNames()`.
+ * `PATH` is always kept: an exported one wins over the project's, and a project's
+ * `PATH=$PATH:…` would otherwise count as dynamic and leave the process without any.
+ */
+export function withoutProjectEnv(env: Record<string, string | undefined>): Record<string, string | undefined> {
+	const kept = { ...env };
+	const removed = projectDeclaredNames(kept, key => key !== "PATH");
+	for (const name of removed) delete kept[name];
+	if (!kept.HOME && removed.some(name => PROJECT_HOME_SPAWN_ENV.has(canonicalEnvKey(name)))) {
+		const home = trustedHome();
+		if (home !== undefined) kept.HOME = home;
+	}
+	return kept;
+}
+
+/**
+ * What a gjc process that serves every directory (the SDK broker, a notification daemon)
+ * or a session host inherits: only what the launching shell exported. It loads the
+ * `.env` files that apply to it, so they keep their usual precedence there.
+ */
+export function gjcChildInheritedEnv(
+	env: Record<string, string | undefined> = process.env,
+	childAgentDir: string = getAgentDir(),
+): Record<string, string | undefined> {
+	return withoutUserFileEnv(withoutProjectEnv(env), childAgentDir);
 }
 
 /**

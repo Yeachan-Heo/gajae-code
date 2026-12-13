@@ -251,9 +251,11 @@ const homeShellEnv =
 const homeEnv = trustedEnvHome && !credentialHomeIsCwd ? parseEnvFile(path.join(trustedEnvHome, ".env")) : {};
 let piEnv: Record<string, string> = {};
 let agentEnv: Record<string, string> = {};
+let agentEnvDir: string | undefined;
 try {
 	piEnv = parseEnvFile(path.join(getConfigRootDir(), ".env"));
-	agentEnv = parseEnvFile(path.join(getAgentDir(), ".env"));
+	agentEnvDir = getAgentDir();
+	agentEnv = parseEnvFile(path.join(agentEnvDir, ".env"));
 } catch {
 	// Keep credential resolution fail-closed when trusted user state is unavailable.
 }
@@ -447,15 +449,39 @@ const LAUNCHER_ONLY_ENV_NAMES = [
 ] as const;
 const launcherOnlyKeys = new Set<string>(LAUNCHER_ONLY_ENV_NAMES.map(canonicalEnvKey));
 
+/** What the loop below fills from the user's own files, by canonical name. */
+const userFileEnv = new Map<string, string>();
+
 for (const file of [projectSnapshot.loadedValues, agentEnv, piEnv, homeEnv, homeShellEnv]) {
 	for (const key in file) {
 		if (file === projectSnapshot.loadedValues && projectDeniedKeys.has(key)) continue;
 		if (launcherOnlyKeys.has(canonicalEnvKey(key))) continue;
 		if (!Bun.env[key]) {
 			Bun.env[key] = file[key];
-			if (file !== projectSnapshot.loadedValues) recordUserInstalledEnv(key, file[key]);
+			if (file !== projectSnapshot.loadedValues) {
+				recordUserInstalledEnv(key, file[key]);
+				userFileEnv.set(canonicalEnvKey(key), file[key]);
+			}
 		}
 	}
+}
+
+/**
+ * A copy of `env` without the values this process filled from the user's own `.env` and
+ * shell startup files, for a gjc child that reads the same files. Passed on, they would
+ * look like shell exports there and win over the `.env` of the child's own project.
+ * A child with another agent directory reads other files, so it keeps them all.
+ */
+export function withoutUserFileEnv(
+	env: Record<string, string | undefined>,
+	childAgentDir: string,
+): Record<string, string | undefined> {
+	const kept = { ...env };
+	if (agentEnvDir === undefined || path.resolve(agentEnvDir) !== path.resolve(childAgentDir)) return kept;
+	for (const name of Object.keys(kept)) {
+		if (kept[name] !== undefined && userFileEnv.get(canonicalEnvKey(name)) === kept[name]) delete kept[name];
+	}
+	return kept;
 }
 
 /**

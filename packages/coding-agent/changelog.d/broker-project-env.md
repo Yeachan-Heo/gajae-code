@@ -1,0 +1,3 @@
+### Fixed
+
+- The SDK broker no longer carries the project `.env` of the repository it was started from into sessions in other repositories. Such values, for example an API key or `OPENAI_BASE_URL`, reached every session the broker started and counted as exported by you. Each broker-started session now reads the project `.env` of its own directory and your own `.env` files, with the same precedence as a session started in a terminal. If sessions in other directories relied on such a value, including worktrees without a `.env`, export it in the shell that starts the broker or put it in `~/.gjc/agent/.env`. A broker that is already running keeps its environment until it restarts.

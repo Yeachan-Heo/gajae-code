@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { logger } from "@gajae-code/utils";
 import { nativeProcessBindings } from "@gajae-code/utils/native-process";
+import { withoutProjectEnv } from "@gajae-code/utils/shell-config";
 import { resolveGjcTmuxBinary } from "../../gjc-runtime/psmux-detect";
 import { sessionRuntimeDir } from "../../gjc-runtime/session-layout";
 import { resolveGjcTmuxProviderContext } from "../../gjc-runtime/tmux-provider-context";
@@ -389,7 +390,7 @@ export function createSpawnSubstrateProvider(
 	dependencies: SpawnSubstrateProviderDependencies = {},
 ): SpawnSubstrateProvider {
 	const platform = dependencies.platform ?? process.platform;
-	const env = dependencies.env ?? process.env;
+	const env = dependencies.env ?? withoutProjectEnv(process.env);
 	const selectMultiplexer = dependencies.selectMultiplexer ?? (() => defaultMultiplexerSelection(platform, env));
 	const launchManaged =
 		dependencies.launchManaged ??
