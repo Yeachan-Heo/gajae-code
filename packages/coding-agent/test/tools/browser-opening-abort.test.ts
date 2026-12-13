@@ -2,16 +2,91 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { Process } from "@gajae-code/natives";
+import type { Process, ProcessStatus } from "@gajae-code/natives";
 import { untilAborted } from "@gajae-code/utils/abortable";
-import { nativeProcessBindings } from "@gajae-code/utils/native-process";
+import * as native from "@gajae-code/utils/native-process";
 import type { Browser } from "puppeteer-core";
 import * as launch from "../../src/tools/browser/launch";
-import { acquireBrowser, type BrowserHandle, releaseBrowser } from "../../src/tools/browser/registry";
+import {
+	acquireBrowser,
+	type BrowserHandle,
+	expireBrowserOpeningsForOwner,
+	releaseBrowser,
+} from "../../src/tools/browser/registry";
+
+function mockLaunchProcess() {
+	const killTree = vi.fn(() => 1);
+	const fromPid = vi.fn(() => ({ killTree }) as unknown as Process);
+	vi.spyOn(native, "nativeProcessBindings").mockReturnValue({
+		Process: { fromPid } as unknown as typeof Process,
+		ProcessStatus: {} as typeof ProcessStatus,
+	});
+	return { killTree, fromPid };
+}
 
 afterEach(() => vi.restoreAllMocks());
 
 describe("browser opening cancellation", () => {
+	for (const phase of ["verification", "close", "shared", "grace"]) {
+		it(`handles a Windows opening stalled during ${phase}`, async () => {
+			const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+			const entered = Promise.withResolvers<void>();
+			const version = Promise.withResolvers<string>();
+			const closing = Promise.withResolvers<void>();
+			const kill = vi.fn(() => true);
+			const child = { pid: 424242, exitCode: null, signalCode: null, once: vi.fn(), kill };
+			const close = vi.fn(async () => {
+				closing.resolve();
+				if (phase !== "shared") await Promise.withResolvers<void>().promise;
+			});
+			const browser = {
+				connected: true,
+				process: () => child,
+				version: () => {
+					entered.resolve();
+					return version.promise;
+				},
+				close,
+			} as unknown as Browser;
+			vi.spyOn(launch, "launchHeadlessBrowser").mockResolvedValue({ browser });
+			const { killTree, fromPid } = mockLaunchProcess();
+			const kind = { kind: "headless", headless: true } as const;
+			const controller = new AbortController();
+			try {
+				Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+				const opening = acquireBrowser(kind, { cwd: "/", ownerId: "owner", signal: controller.signal });
+				const caller = untilAborted(controller.signal, opening).catch(error => error);
+				await entered.promise;
+				const shared = phase === "shared" ? acquireBrowser(kind, { cwd: "/", ownerId: "other" }) : undefined;
+				controller.abort();
+				expect(await caller).toMatchObject({ name: "AbortError" });
+				if (phase === "close" || phase === "grace") {
+					version.resolve("Chrome/test");
+					await closing.promise;
+				}
+				expireBrowserOpeningsForOwner("unrelated");
+				expect(kill).not.toHaveBeenCalled();
+				expect(killTree).not.toHaveBeenCalled();
+				if (phase !== "grace") expireBrowserOpeningsForOwner("owner");
+				if (shared) {
+					expect(kill).not.toHaveBeenCalled();
+					expect(close).not.toHaveBeenCalled();
+					version.resolve("Chrome/test");
+					await releaseBrowser(await shared, { kill: false });
+				} else if (phase === "verification") {
+					expect(kill).toHaveBeenCalledWith("SIGKILL");
+				}
+				expect((await Promise.allSettled([opening]))[0].status).toBe("rejected");
+				expect(fromPid).toHaveBeenCalledTimes(1);
+				expect(killTree).toHaveBeenCalledTimes(phase === "close" || phase === "grace" ? 1 : 0);
+				expect(kill).toHaveBeenCalledTimes(phase === "verification" ? 1 : 0);
+				expect(close).toHaveBeenCalledTimes(1);
+			} finally {
+				version.resolve("Chrome/test");
+				Object.defineProperty(process, "platform", platform);
+			}
+		});
+	}
 	for (const verificationFails of [false, true]) {
 		for (const [abortedWaiters, activeWaiters] of [
 			[1, 0],
@@ -36,9 +111,7 @@ describe("browser opening cancellation", () => {
 				const launching = vi
 					.spyOn(launch, "launchHeadlessBrowser")
 					.mockResolvedValue({ browser, createdUserDataDir: dir });
-				vi.spyOn(nativeProcessBindings().Process, "fromPid").mockReturnValue({
-					killTree: vi.fn(() => 1),
-				} as unknown as Process);
+				mockLaunchProcess();
 				const controllers = Array.from({ length: abortedWaiters + activeWaiters }, () => new AbortController());
 				const openings: Promise<BrowserHandle>[] = [];
 				const callers: Promise<unknown>[] = [];

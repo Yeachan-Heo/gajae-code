@@ -15,6 +15,7 @@ import {
 import {
 	type BrowserHandle,
 	type BrowserKindTag,
+	expireBrowserOpeningsForOwner,
 	holdBrowser,
 	releaseBrowser,
 	terminateReleasedHeadlessBrowser,
@@ -146,6 +147,7 @@ function releaseTabBrowser(tab: TabSession, kill: boolean): Promise<void> {
 /** Runs synchronously before the session disposal deadline is published. */
 export function expireBrowserReleaseForOwner(ownerId: string | null | undefined): void {
 	if (!ownerId) return;
+	expireBrowserOpeningsForOwner(ownerId);
 	const owned = new Set([...tabs.values(), ...pendingBrowserReleases]);
 	const releasedBrowsers = new Set<BrowserHandle>();
 	for (const hold of browserLeases) {
