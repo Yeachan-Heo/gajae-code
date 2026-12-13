@@ -133,7 +133,7 @@ describe("SessionManager managed append overflow recovery", () => {
 			} catch {}
 		}
 	});
-	it("surfaces SessionNearLimitRewriteError when the atomic rewrite exceeds the cap", async () => {
+	it("surfaces SessionNearLimitRewriteError without blocking subsequent writes", async () => {
 		const root = makeTempDir();
 		const cwd = path.join(root, "workspace");
 		const agentDir = path.join(root, "agent");
@@ -174,12 +174,15 @@ describe("SessionManager managed append overflow recovery", () => {
 			expect(rejectedBytes).toBeGreaterThan(0);
 			expect(rewriteError.transcriptBytes).toBe(rejectedBytes);
 			expect(rewriteError.capBytes).toBe(MANAGED_ARTIFACT_MAX_FILE_BYTES);
+
+			vi.restoreAllMocks();
+			manager.appendMessage({ role: "user", content: "after rejection", timestamp: 2 });
+			await manager.flush();
+			const transcript = await Bun.file(sessionFile).text();
+			expect(transcript).toContain("original");
+			expect(transcript).toContain("after rejection");
 		} finally {
-			// The near-limit failure is recorded on the persist chain; suppress the
-			// resulting close error so cleanup does not mask the assertion.
-			try {
-				await manager.close();
-			} catch {}
+			await manager.close();
 		}
 	});
 
