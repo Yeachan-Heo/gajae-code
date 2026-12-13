@@ -14,6 +14,7 @@ import { logger } from "@gajae-code/utils";
 import { isNoAuthBrowserOriginRequest, timingSafeEqual } from "../auth-gateway/http";
 import type { AuthStorage } from "../auth-storage";
 import type { Provider } from "../types";
+import { isLoopbackEndpointUrl } from "../utils/loopback-transport";
 import { assertAuthenticatedOrLoopback, hostHeaderMatchesBind, parseBind } from "../utils/parse-bind";
 import { AUTH_BROKER_EPOCH_HEADER } from "./client";
 import { cleanReason } from "./redact";
@@ -305,10 +306,19 @@ function buildSnapshot(
 	const serverNowMs = Date.now();
 	const base = storage.exportSnapshot();
 	const { wire, nextSweepAt } = resolveRefresherSchedule(refresher, serverNowMs);
-	const credentials: SnapshotEntry[] = base.credentials.map(entry => ({
-		...entry,
-		rotatesInMs: computeRotatesInMs(entry, wire, nextSweepAt, serverNowMs),
-	}));
+	// The same loopback origin names a different listener on each broker client.
+	// Keep local inference keys in the host store, not in pull or stream snapshots.
+	const credentials: SnapshotEntry[] = base.credentials
+		.filter(({ provider, credential }) => {
+			if (provider !== "vllm" && provider !== "sglang") return true;
+			if (credential.type !== "api_key" || credential.origin === undefined) return true;
+			const origin = URL.parse(credential.origin);
+			return origin !== null && !isLoopbackEndpointUrl(origin);
+		})
+		.map(entry => ({
+			...entry,
+			rotatesInMs: computeRotatesInMs(entry, wire, nextSweepAt, serverNowMs),
+		}));
 	return {
 		...(includeEpoch ? { epoch } : {}),
 		generation: base.generation,

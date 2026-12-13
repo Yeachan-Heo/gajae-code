@@ -69,6 +69,26 @@ describe("auth-broker wire surface", () => {
 		}
 	});
 
+	for (const [provider, origin] of [
+		["vllm", "http://127.0.0.1:8000"],
+		["sglang", "http://127.0.0.1:30000"],
+	] as const) {
+		test(`${provider} loopback keys stay local while shared endpoints remain brokered`, async () => {
+			const client = new AuthBrokerClient({ url: handle!.url, token });
+			await storage!.set(provider, { type: "api_key", key: "local-fixture", origin });
+			const local = await client.fetchSnapshot();
+			if (local.status !== 200) throw new Error("expected snapshot");
+			expect(local.snapshot.credentials.map(entry => entry.provider)).toEqual(["anthropic"]);
+			expect(storage!.get(provider)).toMatchObject({ key: "local-fixture", origin });
+
+			const shared = { type: "api_key" as const, key: "shared-fixture", origin: "https://models.example.test" };
+			await storage!.set(provider, shared);
+			const remote = await client.fetchSnapshot();
+			if (remote.status !== 200) throw new Error("expected snapshot");
+			expect(remote.snapshot.credentials.find(entry => entry.provider === provider)?.credential).toEqual(shared);
+		});
+	}
+
 	test("GET /v1/healthz returns ok without auth", async () => {
 		const res = await fetch(`${handle!.url}/v1/healthz`);
 		expect(res.status).toBe(200);
