@@ -225,6 +225,53 @@ describe("SessionManager managed append overflow recovery", () => {
 		}
 	});
 
+	it("keeps a refused initial rewrite owed, so close retries it instead of discarding the entries", async () => {
+		const root = makeTempDir();
+		const cwd = path.join(root, "workspace");
+		const agentDir = path.join(root, "agent");
+		fs.mkdirSync(cwd, { recursive: true });
+		const destination = SessionManager.managedDestination(cwd, agentDir);
+		if (destination.kind !== "managed") throw new Error("Expected managed destination");
+
+		const manager = SessionManager.create(cwd, destination);
+		manager.appendMessage({ role: "user", content: "never-written", timestamp: 1 });
+		// A fresh session has no persisted identity yet, so its first materialization goes
+		// through the plain replace and has no rewrite debt recorded before the refusal.
+		const refuse = () => {
+			throw new Error("content_too_large");
+		};
+		const replaceSpy = vi.spyOn(ManagedSessionDescendantStore.prototype, "replaceSync").mockImplementation(refuse);
+		const replaceExpectedSpy = vi
+			.spyOn(ManagedSessionDescendantStore.prototype, "replaceExpectedIdentitySync")
+			.mockImplementation(refuse);
+		let initialError: unknown;
+		try {
+			await manager.ensureOnDisk();
+		} catch (err) {
+			initialError = err;
+		}
+		expect(initialError).toBeInstanceOf(SessionNearLimitRewriteError);
+
+		// Still over the cap: close must retry the owed rewrite and report it, not
+		// succeed silently and release the only copy of the entries.
+		let closeError: unknown;
+		try {
+			await manager.close();
+		} catch (err) {
+			closeError = err;
+		}
+		expect(closeError).toBeInstanceOf(SessionNearLimitRewriteError);
+		expect(manager.getEntries().some(entry => entry.type === "message")).toBe(true);
+
+		// Once the transcript fits, the retried close writes it.
+		replaceSpy.mockRestore();
+		replaceExpectedSpy.mockRestore();
+		const sessionFile = manager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected managed session file");
+		await manager.close();
+		expect(fs.readFileSync(sessionFile, "utf8")).toContain("never-written");
+	});
+
 	it("keeps the append near-limit contract when the recovery rewrite also overflows", async () => {
 		const root = makeTempDir();
 		const cwd = path.join(root, "workspace");

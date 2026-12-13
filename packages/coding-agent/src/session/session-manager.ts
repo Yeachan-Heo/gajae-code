@@ -13538,8 +13538,10 @@ export class SessionManager {
 		if (isTranscriptBusy(normalized)) return normalized;
 		// A rewrite refused at the per-file cap wrote nothing and keeps every entry resident.
 		// Latching it would refuse every later write, so the compaction its message points to
-		// could never persist. The caller still receives the typed error.
+		// could never persist. The caller still receives the typed error. The rewrite stays
+		// owed so close() retries it instead of releasing the retained entries unwritten.
 		if (normalized instanceof SessionNearLimitRewriteError) {
+			this.#needsFullRewriteOnNextPersist = true;
 			logger.warn("Session transcript exceeds the managed per-file limit.", {
 				sessionFile: this.#sessionFile,
 				transcriptBytes: normalized.transcriptBytes,
