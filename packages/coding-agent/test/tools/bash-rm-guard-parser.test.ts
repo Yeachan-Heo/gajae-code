@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { checkRecursiveDeletion } from "@gajae-code/coding-agent/tools/bash-rm-guard";
@@ -8,6 +8,31 @@ const sessionRoot = `${home}/work/repo`;
 const options = { home, sessionRoot, cwd: "/tmp", env: { HOME: home }, platform: "linux" as const };
 
 describe("recursive deletion preflight (parser only)", () => {
+	it.each([
+		"mv -Tf /tmp/home-link /tmp/alias && rm -rf /tmp/alias/agent",
+		"find /tmp -maxdepth 0 -exec sh -c 'rm -rf /home/agent' \\;",
+		"printf x | xargs sh -c 'rm -rf /home/agent' _",
+		'f() { local HOME=/tmp; }; f; rm -rf "$HOME"',
+		`unset HOME; cd /tmp && rm -rf "\${HOME-/home/agent}"`,
+		`D=; rm -rf "\${D:-/home/agent}"`,
+		'rm -rf (echo "$HOME")',
+	])("rejects uncertain recursive targets: %s", command => {
+		expect(checkRecursiveDeletion(command, options).block).toBe(true);
+	});
+
+	it.skipIf(process.platform === "win32")("matches partial globs through a synthetic parent alias", () => {
+		const local = { ...options, platform: process.platform };
+		const realpath = spyOn(fs, "realpathSync").mockImplementation(((input: fs.PathLike) =>
+			input === "/tmp/alias" ? "/home" : String(input)) as typeof fs.realpathSync);
+		try {
+			expect(checkRecursiveDeletion("rm -rf /tmp/alias/agent*", local).block).toBe(true);
+			expect(checkRecursiveDeletion("find /tmp/alias/agent* -delete", local).block).toBe(true);
+			expect(checkRecursiveDeletion("rm -rf /tmp/alias/*.log", local).block).toBe(false);
+		} finally {
+			realpath.mockRestore();
+		}
+	});
+
 	it.each([
 		`TMPDIR=/ bash -c 'rm -rf --no-preserve-root "$TMPDIR"'`,
 		`env X=1 'TMPDIR=/' sh -c 'rm -rf "$TMPDIR"'`,
@@ -147,6 +172,11 @@ describe("recursive deletion preflight (parser only)", () => {
 
 	it.each([
 		"rm -- -r /home/agent",
+		"mv /tmp/source /tmp/dest; echo ok",
+		"find build -exec sh -c 'echo ok' \\;",
+		"printf x | xargs sh -c 'rm -rf /tmp/build' _",
+		`D=; rm -rf "\${D-/home/agent}"`,
+		`unset D; rm -rf "\${D-/tmp/build}"`,
 		`TMPDIR=/tmp/build sh -c 'rm -rf "$TMPDIR"'`,
 		`env TMPDIR=/tmp/build bash -c 'rm -rf "$TMPDIR"'`,
 		"find -O3 build -delete",

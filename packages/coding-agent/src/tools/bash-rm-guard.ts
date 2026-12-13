@@ -607,8 +607,12 @@ function expandBraces(text: string): string[] | undefined {
 	return [text];
 }
 
+// Shadow the inherited environment without confusing unset with an empty assignment.
+const UNSET: Expansion[] = [literal("")];
+
 function isSet(name: string, state: State): boolean {
-	return state.vars.has(name) || state.env[name] !== undefined || name === "PWD";
+	const assigned = state.vars.get(name);
+	return assigned ? assigned !== UNSET : state.env[name] !== undefined || name === "PWD";
 }
 
 function lookupVariable(name: string, state: State): Expansion[] {
@@ -853,11 +857,19 @@ function checkGlob(operand: Expansion, cwd: string, ctx: Context): string | unde
 	for (const [key, label] of ctx.targets) {
 		if (matcher.test(key)) return `it may delete ${label} (${key})`;
 	}
-	// `dir/*` and `dir/.*` empty `dir`, which is as destructive as removing it.
-	if (/^\.?\*+$/u.test(path.posix.basename(pattern))) {
-		// Keep the UNC prefix and drive separator even when the glob is at the root.
-		const parent = `${directory.replace(/\\(.)/gu, "$1")}/`;
-		for (const form of canonical(parent, ctx)) {
+	// Resolve the fixed parent even for partial basename matches through an alias.
+	const basename = path.posix.basename(pattern);
+	const leaf = globToRegExp(basename, ctx);
+	const parent = `${directory.replace(/\\(.)/gu, "$1")}/`;
+	for (const form of canonical(parent, ctx)) {
+		const parentKey = keyOf(form, ctx);
+		for (const [key, label] of ctx.targets) {
+			if (keyOf(ctx.pathApi.dirname(key), ctx) === parentKey && leaf.test(ctx.pathApi.basename(key))) {
+				return `it may delete ${label} (${key})`;
+			}
+		}
+		// `dir/*` and `dir/.*` empty `dir`, which is as destructive as removing it.
+		if (/^\.?\*+$/u.test(basename)) {
 			const hit = protectedHit(form, ctx);
 			if (hit) return hit.replace("it would delete", "it would empty");
 		}
@@ -920,7 +932,7 @@ function recursiveRmOperands(args: Word[], state: State, ctx: Context): Expansio
 }
 
 /** Check fixed action operands as well as the traversal supplying `{}`. */
-function findDeleteOperands(args: Word[], state: State, ctx: Context): Expansion[] | undefined {
+function findDeleteOperands(args: Word[], state: State, ctx: Context, depth: number): Expansion[] | undefined {
 	const texts = args.map(arg => textOf(arg, state, ctx));
 	let deletes = texts.includes("-delete");
 	const fixed: Expansion[] = [];
@@ -934,6 +946,10 @@ function findDeleteOperands(args: Word[], state: State, ctx: Context): Expansion
 		if (action.splitString || action.chdirs.length) return [unknown()];
 		const [program, ...rest] = action.words;
 		const name = textOf(program, state, ctx);
+		if (name !== undefined && SHELLS.has(executable(name, ctx))) {
+			if (changesDirectory || !fixedShellSafe(rest, state, action.child, ctx, depth)) return [unknown()];
+			continue;
+		}
 		if (name !== undefined && executable(name, ctx) !== "rm") continue;
 		const operands = recursiveRmOperands(rest, state, ctx);
 		if (!operands) continue;
@@ -1141,6 +1157,15 @@ function checkOperands(operands: Expansion[] | undefined, state: State, ctx: Con
 	return undefined;
 }
 
+/** Only a fixed inline script is independent of find substitutions or appended xargs input. */
+function fixedShellSafe(args: Word[], outer: State, child: State, ctx: Context, depth: number): boolean {
+	if (textOf(args[0], outer, ctx) !== "-c" || depth >= MAX_DEPTH) return false;
+	if (!args[1]) return false;
+	const scripts = expandWord(args[1], outer, ctx);
+	if (scripts.length !== 1 || scripts[0]!.globbed || scripts[0]!.script.includes("{}")) return false;
+	return !checkNested([scripts[0]!.script], child, ctx, depth);
+}
+
 function checkSimple(simple: Simple, state: State, ctx: Context, depth: number): string | undefined {
 	const unwrapped = unwrapWords(simple.command.words, state, ctx);
 	if (unwrapped.chdirs.length) {
@@ -1176,7 +1201,7 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 	) {
 		ctx.requiresFreshShell = true;
 	}
-	if (base === "ln") ctx.linksMayChange = true;
+	if (base === "ln" || base === "mv") ctx.linksMayChange = true;
 	if (base === "eval") {
 		// The standalone agent setup emits environment assignments, not arbitrary script input.
 		const parts = args[0]?.parts;
@@ -1234,13 +1259,14 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 		const [innerName, ...innerArgs] = innerCommand.words;
 		const inner = textOf(innerName, state, ctx);
 		const innerBase = inner === undefined ? undefined : executable(inner, ctx);
+		const shell = innerBase !== undefined && SHELLS.has(innerBase);
 		const fixed =
 			innerBase === "rm"
 				? recursiveRmOperands(innerArgs, state, ctx)
 				: innerBase === "find"
-					? findDeleteOperands(innerArgs, state, ctx)
+					? findDeleteOperands(innerArgs, state, ctx, depth)
 					: undefined;
-		if (!fixed) return undefined;
+		if (!fixed && !shell) return undefined;
 		if (
 			innerCommand.chdirs.length ||
 			args
@@ -1249,12 +1275,22 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 		) {
 			return refusal("the xargs input mode or working directory cannot be checked");
 		}
+		if (!fixed) {
+			return fixedShellSafe(innerArgs, state, innerCommand.child, ctx, depth)
+				? undefined
+				: refusal("the xargs shell action cannot be checked safely");
+		}
 		const input = stdinWords(simple, state, ctx);
 		if (!input) return refusal("its targets come from input that cannot be checked before the command runs");
 		return checkOperands([...fixed, ...input], state, ctx);
 	}
-	if (base === "rm") return checkOperands(recursiveRmOperands(args, state, ctx), state, ctx);
-	if (base === "find") return checkOperands(findDeleteOperands(args, state, ctx), state, ctx);
+	if (base === "rm") {
+		const operands = recursiveRmOperands(args, state, ctx);
+		// Without dialect information, `(` may start a Fish substitution, not a separator.
+		if (operands && simple.command.next === "(") return refusal("a substitution may supply deletion targets");
+		return checkOperands(operands, state, ctx);
+	}
+	if (base === "find") return checkOperands(findDeleteOperands(args, state, ctx, depth), state, ctx);
 	return undefined;
 }
 
@@ -1340,12 +1376,14 @@ function applyEffects(simple: Simple, state: State, ctx: Context) {
 	if (DECLARATIONS.has(program)) {
 		for (const arg of args) {
 			const assignment = assignmentOf(arg);
-			if (assignment) assign(assignment, state, ctx);
+			// A function-local binding cannot establish a safe value outside the function.
+			if (program === "local") forget(assignment?.name ?? textOf(arg, state, ctx));
+			else if (assignment) assign(assignment, state, ctx);
 		}
 	} else if (program === "unset") {
 		for (const arg of args) {
 			const variable = textOf(arg, state, ctx);
-			if (variable && !variable.startsWith("-")) state.vars.set(variable, [literal("")]);
+			if (variable && !variable.startsWith("-")) state.vars.set(variable, UNSET);
 		}
 	} else if (["read", "mapfile", "readarray", "getopts"].includes(program)) {
 		for (const arg of args) forget(textOf(arg, state, ctx));
