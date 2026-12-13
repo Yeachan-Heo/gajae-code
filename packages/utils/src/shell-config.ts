@@ -207,11 +207,12 @@ const GOPLS_ENV_OFF_VALUES = new Map([
 
 /**
  * Settings that can keep a private module path away from Go's public proxy and
- * checksum database: by naming the hosts to ask, by naming where the modules
+ * checksum database: by naming the hosts to ask, by signing in to them (Go asks
+ * the next proxy when one answers "not found"), by naming where the modules
  * already are, or by changing which imports there are to resolve. `GOENV` names a
  * file that can hold the others, and so can the `go.env` of the Go installation
  * that `GOROOT` or `GOTOOLCHAIN` picks. Match names only: `GOFLAGS` alone does this
- * through `-mod`, `-modfile`, `-overlay` and `-tags`.
+ * through `-mod`, `-modfile`, `-overlay` and `-tags`, and `GOFIPS140` sets a build tag.
  */
 const GO_MODULE_LOOKUP_ENV = new Set([
 	"GOPRIVATE",
@@ -219,11 +220,13 @@ const GO_MODULE_LOOKUP_ENV = new Set([
 	"GONOSUMDB",
 	"GOPROXY",
 	"GOSUMDB",
+	"GOAUTH",
 	"GOENV",
 	"GOMODCACHE",
 	"GOPATH",
 	"GOPACKAGESDRIVER",
 	"GOFLAGS",
+	"GOFIPS140",
 	"GOROOT",
 	"GOTOOLCHAIN",
 ]);

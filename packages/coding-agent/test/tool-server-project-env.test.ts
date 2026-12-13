@@ -176,11 +176,13 @@ describe.skipIf(process.platform === "win32")("gopls and project .env Go setting
 		GONOSUMDB: "project.example",
 		GOPROXY: "https://project.example",
 		GOSUMDB: "project.example",
+		GOAUTH: "/project/auth",
 		GOENV: "/project/go.env",
 		GOMODCACHE: "/project/cache",
 		GOPATH: "/project/path",
 		GOPACKAGESDRIVER: "/project/driver",
 		GOFLAGS: "-tags=project",
+		GOFIPS140: "v1.0.0",
 		GOROOT: "/project/root",
 		GOTOOLCHAIN: "go1.27.4-project",
 	};
