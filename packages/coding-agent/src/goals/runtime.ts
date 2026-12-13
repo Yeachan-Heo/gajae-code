@@ -10,7 +10,8 @@ import {
 } from "./state";
 
 export interface GoalRuntimeHost {
-	assertCanActivate?(): Promise<void>;
+	assertCanActivate?(operation: "create" | "replace" | "resume"): Promise<void>;
+	isInlineGoalHeld?(goalId: string): boolean;
 	canContinue?(): boolean;
 	getState(): GoalModeState | undefined;
 	setState(state: GoalModeState | undefined): void;
@@ -337,9 +338,14 @@ export class GoalRuntime {
 	async createGoal(input: { objective: string; provenance?: Goal["provenance"] }): Promise<GoalModeState> {
 		const objective = validateGoalObjective(input.objective, "create");
 		return await this.#withAccounting(async () => {
-			await this.#host.assertCanActivate?.();
+			await this.#host.assertCanActivate?.("create");
 			const existing = this.#getStateClone();
-			if (existing?.goal && existing.goal.status !== "dropped" && existing.goal.status !== "complete") {
+			if (
+				existing?.goal &&
+				existing.goal.status !== "dropped" &&
+				existing.goal.status !== "complete" &&
+				!this.#host.isInlineGoalHeld?.(existing.goal.id)
+			) {
 				throw new Error("cannot create a new goal because this session already has a goal");
 			}
 			const state = this.#createGoalState({ objective, provenance: input.provenance ?? { source: "user" } });
@@ -353,7 +359,7 @@ export class GoalRuntime {
 	async replaceGoal(input: { objective: string }): Promise<GoalModeState> {
 		const objective = validateGoalObjective(input.objective, "replace");
 		return await this.#withAccounting(async () => {
-			await this.#host.assertCanActivate?.();
+			await this.#host.assertCanActivate?.("replace");
 			const existing = this.#getStateClone();
 			if (!existing?.enabled || !isAccountingStatus(existing.goal)) {
 				throw new Error("cannot replace goal because no goal is active");
@@ -368,7 +374,7 @@ export class GoalRuntime {
 
 	async resumeGoal(): Promise<GoalModeState> {
 		return await this.#withAccounting(async () => {
-			await this.#host.assertCanActivate?.();
+			await this.#host.assertCanActivate?.("resume");
 			const state = this.#getStateClone();
 			if (!state?.goal) throw new Error("No paused goal.");
 			if (state.goal.status === "complete") throw new Error("Goal is already complete.");

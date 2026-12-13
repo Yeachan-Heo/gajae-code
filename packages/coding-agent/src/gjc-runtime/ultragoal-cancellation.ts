@@ -1,9 +1,15 @@
+import { createHash } from "node:crypto";
 import { lstatSync } from "node:fs";
 import * as path from "node:path";
 import { sessionUltragoalDir } from "./session-layout";
 
 export function humanCancellationPath(cwd: string, sessionId: string): string {
 	return path.join(sessionUltragoalDir(cwd, sessionId), "human-cancellation.json");
+}
+
+export function inlineGoalCancellationPath(cwd: string, sessionId: string, goalId: string): string {
+	const key = createHash("sha256").update(goalId).digest("hex");
+	return path.join(sessionUltragoalDir(cwd, sessionId), `inline-cancellation-${key}.json`);
 }
 
 /** Project files can veto continuation but never authenticate an operator. Don't follow or parse them. */

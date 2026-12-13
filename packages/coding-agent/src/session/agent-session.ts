@@ -418,7 +418,8 @@ import {
 	relocateCoordinatorRuntimeStateForRescope,
 	UNPROVEN_TOOL_LABEL,
 } from "../gjc-runtime/session-state-sidecar";
-import { cancelUltragoalRun, isUltragoalRunHeld } from "../gjc-runtime/ultragoal-runtime";
+import { cancellationEvidenceExists, inlineGoalCancellationPath } from "../gjc-runtime/ultragoal-cancellation";
+import { cancelUltragoalRun, hasUnfinishedUltragoalState, isUltragoalRunHeld } from "../gjc-runtime/ultragoal-runtime";
 import {
 	isWorkflowRecoveryStalled,
 	projectLatestRalplanRun,
@@ -7131,6 +7132,15 @@ export class AgentSession {
 		}
 		this.#registerRuntimeStateFinalizer();
 		this.#unregisterBeforeMoveListener = this.sessionManager.registerBeforeMoveListener(async move => {
+			// The coordinator move does not relocate the cwd-scoped Ultragoal tree.
+			const goal = this.#goalModeState?.goal;
+			if (
+				(goal?.provenance?.source === "ultragoal" && goal.status !== "complete" && goal.status !== "dropped") ||
+				this.#goalContinuationHeld() ||
+				(await hasUnfinishedUltragoalState(move.previousCwd, this.sessionManager.getSessionId()))
+			) {
+				throw new Error("Refusing to rescope: unfinished Ultragoal or held goal state belongs to this workspace.");
+			}
 			const admittedBeforeBarrier = this.#beginCoordinatorRescopeBarrier();
 			await Promise.allSettled([
 				...admittedBeforeBarrier.eventHandlers,
@@ -7944,10 +7954,11 @@ export class AgentSession {
 
 		this.#syncTodoPhasesFromBranch();
 		this.#goalRuntime = new GoalRuntime({
-			assertCanActivate: async () => {
-				if (await this.isGoalRunCancelled())
+			assertCanActivate: async operation => {
+				if (operation === "create" ? this.#goalSessionHeld() : this.#goalContinuationHeld())
 					throw new Error("This run is held. Confirm /goal drop --force interactively to abandon it.");
 			},
+			isInlineGoalHeld: goalId => this.#inlineGoalHeld(goalId),
 			canContinue: () => !this.#goalContinuationHeld(),
 			getState: () => this.#goalModeState,
 			setState: state => this.#applyGoalModeState(state),
@@ -17880,7 +17891,19 @@ export class AgentSession {
 		this.#humanGoalStopAbort = abort;
 	}
 
+	#inlineGoalHeld(goalId: string): boolean {
+		const { sessionManager } = this;
+		return cancellationEvidenceExists(
+			inlineGoalCancellationPath(sessionManager.getCwd(), sessionManager.getSessionId(), goalId),
+		);
+	}
+
 	#goalContinuationHeld(): boolean {
+		const goalId = this.#goalModeState?.goal.id;
+		return this.#goalSessionHeld() || (goalId !== undefined && this.#inlineGoalHeld(goalId));
+	}
+
+	#goalSessionHeld(): boolean {
 		const sessionId = this.sessionManager.getSessionId();
 		return (
 			this.#committingGoalStops.has(sessionId) ||
@@ -17962,6 +17985,7 @@ export class AgentSession {
 		this.#committingGoalStops.add(sessionId);
 		const confirmation = retry ?? {
 			cwd,
+			goalId: this.#goalModeState?.goal.id,
 			eventId: crypto.randomUUID(),
 			cancelledAt: new Date().toISOString(),
 			audited: false,
@@ -18151,7 +18175,10 @@ export class AgentSession {
 	}
 
 	setGoalModeState(state: GoalModeState | undefined): void {
-		this.#applyGoalModeState(state);
+		// Restored project evidence can veto activation, never authorize deletion.
+		this.#applyGoalModeState(
+			state?.enabled && this.#inlineGoalHeld(state.goal.id) ? { ...state, enabled: false } : state,
+		);
 	}
 
 	/**
@@ -22684,7 +22711,7 @@ export class AgentSession {
 				? normalizeGoal(sessionContext.modeData?.goal)
 				: undefined;
 		if (!savedGoal) return;
-		if (await this.isGoalRunCancelled()) {
+		if (this.#inlineGoalHeld(savedGoal.id) || (await this.isGoalRunCancelled())) {
 			if (!this.#humanStoppedGoalSessions.has(this.sessionManager.getSessionId()) && savedGoal.status === "active") {
 				this.setGoalModeState({ enabled: false, mode: "active", goal: savedGoal });
 			}

@@ -8,7 +8,7 @@ import type { WorkflowHudSummary } from "../skill-state/active-state";
 import { buildUltragoalHudSummary as buildWorkflowUltragoalHudSummary } from "../skill-state/workflow-hud";
 import { renderCliWriteReceipt } from "./cli-write-receipt";
 import { DEFAULT_ULTRAGOAL_OBJECTIVE, pendingGoalModeRequestExists } from "./goal-mode-request";
-import { cancellationEvidenceExists, humanCancellationPath, isUltragoalRunHeld } from "./ultragoal-cancellation";
+import { humanCancellationPath, inlineGoalCancellationPath, isUltragoalRunHeld } from "./ultragoal-cancellation";
 
 export { isUltragoalRunHeld } from "./ultragoal-cancellation";
 
@@ -1267,11 +1267,28 @@ export async function readUltragoalPlan(cwd: string, sessionId?: string | null):
 	return plan ?? null;
 }
 
+function isCompletePlan(plan: UltragoalPlan): boolean {
+	return plan.goals.length > 0 && plan.goals.every(goal => TERMINAL_OR_SKIPPED_STATUSES.has(goal.status));
+}
+
+export async function hasUnfinishedUltragoalState(cwd: string, sessionId: string): Promise<boolean> {
+	if (pendingGoalModeRequestExists(cwd, sessionId)) return true;
+	const file = getUltragoalPaths(cwd, sessionId).goalsPath;
+	try {
+		const stat = lstatSync(file, { throwIfNoEntry: false });
+		if (!stat) return false;
+		return !stat.isFile() || !isCompletePlan(normalizePlan(await Bun.file(file).json()));
+	} catch {
+		// Damaged or inaccessible state is not evidence of completion.
+		return true;
+	}
+}
+
 /** Called only by the human-stop service, never a CLI mutation verb. */
 export async function cancelUltragoalRun(
 	cwd: string,
 	sessionId: string,
-	confirmation: { eventId: string; cancelledAt: string; audited: boolean },
+	confirmation: { eventId: string; cancelledAt: string; audited: boolean; goalId?: string },
 	durable: boolean,
 	onCommit?: () => void,
 ): Promise<boolean> {
@@ -1282,10 +1299,13 @@ export async function cancelUltragoalRun(
 			onCommit &&
 			!durable &&
 			!isUltragoalRunHeld(cwd, sessionId) &&
-			!cancellationEvidenceExists(getUltragoalPaths(cwd, sessionId).goalsPath) &&
-			!pendingGoalModeRequestExists(cwd, sessionId)
+			!(await hasUnfinishedUltragoalState(cwd, sessionId))
 		) {
 			await writeJsonAtomic(publicationPath(cwd, sessionId), { generation: confirmation.eventId }, { cwd });
+			if (confirmation.goalId) {
+				const file = inlineGoalCancellationPath(cwd, sessionId, confirmation.goalId);
+				await writeJsonAtomic(file, { held: true }, { cwd });
+			}
 			onCommit();
 			return false;
 		}
@@ -1361,8 +1381,7 @@ export async function getUltragoalStatus(
 	for (const goal of plan.goals) counts[goal.status] += 1;
 	const currentGoal = plan.stopHeld ? undefined : plan.goals.find(goal => SCHEDULABLE_STATUSES.has(goal.status));
 	let status: UltragoalStatusSummary["status"] = "pending";
-	if (plan.goals.length > 0 && plan.goals.every(goal => TERMINAL_OR_SKIPPED_STATUSES.has(goal.status)))
-		status = "complete";
+	if (isCompletePlan(plan)) status = "complete";
 	else if (counts.active > 0) status = "active";
 	else if (counts.failed > 0) status = "failed";
 	else if (counts.blocked > 0 || counts.review_blocked > 0) status = "blocked";
