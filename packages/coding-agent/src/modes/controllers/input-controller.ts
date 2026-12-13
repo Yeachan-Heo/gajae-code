@@ -27,7 +27,7 @@ import type {
 	SkillSelectionWait,
 } from "../../session/agent-session";
 import { isUnsentTurnRefusal, PromptPreflightCancelledError } from "../../session/internal/prompt-ingress-refusal";
-import { SKILL_PROMPT_MESSAGE_TYPE, type SkillPromptDetails } from "../../session/messages";
+import { createSkillPromptEnvelope, sameInputImages } from "../../session/messages";
 import { operatorErrorMessage } from "../../session/operator-error-message";
 import { getUserMessageViewportAnchorIds } from "../../session/session-manager";
 import { executeBuiltinSlashCommand, isSessionResetSlashCommand } from "../../slash-commands/builtin-registry";
@@ -124,6 +124,7 @@ type InputExtensionResult =
 	| {
 			handled: false;
 			text: string;
+			imagesRewritten: boolean;
 			inputImages: InteractiveModeContext["pendingImages"] | undefined;
 			imageSlots?: readonly number[];
 			originalDraft?: SubmittedUserInput["originalDraft"];
@@ -1266,7 +1267,7 @@ export class InputController {
 			return;
 		}
 		text = extensionResult.text;
-		const { inputImages, effectiveImages, imageSlots, originalDraft } = extensionResult;
+		const { inputImages, effectiveImages, imageSlots, originalDraft, imagesRewritten } = extensionResult;
 
 		if (!text) return;
 
@@ -1274,7 +1275,7 @@ export class InputController {
 		const slashResult = await executeBuiltinSlashCommand(text, {
 			ctx: this.ctx,
 			handleBackgroundCommand: () => this.handleBackgroundCommand(),
-			composer,
+			composer: text === draftText && !imagesRewritten ? composer : { ...composer, inputRewritten: true },
 		});
 		if (slashResult === true) {
 			return;
@@ -1375,6 +1376,8 @@ export class InputController {
 			}
 		}
 
+		// The session may resolve an inline skill before the TUI skill map catches up.
+		const rewrittenSkillCandidate = text !== draftText || imagesRewritten;
 		// Queue input during compaction
 		if (this.ctx.session.isCompacting) {
 			invalidateSessionTitleGeneration(this.ctx.sessionManager);
@@ -1397,11 +1400,12 @@ export class InputController {
 				);
 				return;
 			}
-			this.ctx.queueCompactionMessage(
-				text,
-				"steer",
-				originalDraft ? { ...composer, originalText: originalDraft.text } : composer,
-			);
+			// A skill unknown at submission can become available before the queue is flushed.
+			this.ctx.queueCompactionMessage(text, "steer", {
+				...composer,
+				...(originalDraft && { originalText: originalDraft.text }),
+				...(rewrittenSkillCandidate ? { inputRewritten: true } : {}),
+			});
 			this.#titleQueuedCompactionText(text);
 			return;
 		}
@@ -1439,6 +1443,7 @@ export class InputController {
 					() =>
 						this.ctx.session.prompt(text, {
 							...promptOptions,
+							...(rewrittenSkillCandidate ? { inputRewritten: true } : {}),
 							onPendingSubmissionChange: () => this.#refreshPendingSubmissions(),
 						}),
 					{
@@ -1457,6 +1462,9 @@ export class InputController {
 		this.ctx.flushPendingBashComponents();
 
 		this.maybeGenerateSessionTitle(text);
+		const promptComposer: ComposerSubmissionOptions = rewrittenSkillCandidate
+			? { ...composer, inputRewritten: true }
+			: composer;
 
 		const images = inputImages?.length ? [...inputImages] : undefined;
 		const input = { text, images, imageSlots, ...(originalDraft && { originalDraft }) };
@@ -1464,12 +1472,12 @@ export class InputController {
 			this.#clearPendingImagesIfOwnedBy(pendingImages, composer);
 
 			// Render user message immediately, then let session events catch up
-			const submission = this.ctx.startPendingSubmission(input, composer);
+			const submission = this.ctx.startPendingSubmission(input, promptComposer);
 
 			this.ctx.onInputCallback(submission);
 			composer.editor.consumeHistoryDraft?.(pendingImages);
 		} else if (!this.#deferredSubmission) {
-			this.#deferredSubmission = { ...input, composer };
+			this.#deferredSubmission = { ...input, composer: promptComposer };
 			if (this.#canModifyComposer(composer)) {
 				composer.editor.consumeHistoryDraft?.(pendingImages);
 				this.ctx.editor.setText("");
@@ -1491,7 +1499,7 @@ export class InputController {
 		if (!deferredSubmission) return undefined;
 		this.#deferredSubmission = undefined;
 		const { composer, ...input } = deferredSubmission;
-		return this.ctx.startPendingSubmission(input, { ownsComposer: false, editor: composer.editor });
+		return this.ctx.startPendingSubmission(input, { ...composer, ownsComposer: false });
 	}
 
 	takeDeferredSubmissionForShutdown(): { text: string; images?: InteractiveModeContext["pendingImages"] } | undefined {
@@ -2081,7 +2089,7 @@ export class InputController {
 					this.#refuseAfterBranchChange(draftText, pendingImages, options);
 					return true;
 				}
-				const details: SkillPromptDetails = built.details;
+				const details = built.details;
 				const displayText = `/${invocation.commandName}${activationResult.cleanedArgs ? ` ${activationResult.cleanedArgs}` : ""}`;
 				// When the agent is streaming, register a compact slash-form text as
 				// the pending-display twin BEFORE dispatching the CustomMessage. The
@@ -2104,29 +2112,24 @@ export class InputController {
 							{ type: "text" as const, text: built.message },
 							...images.flatMap(({ number, image }) => [
 								{ type: "text" as const, text: `[image ${number}]` },
-								image,
+								// A later hook must not mutate a draft restored on cancellation.
+								{ ...image },
 							]),
 						]
 					: built.message;
+				// Dispatch the transformed command, but never attribute a rewrite to the user.
+				const skillPrompt = createSkillPromptEnvelope(
+					content,
+					details,
+					text === draftText && !extensionResult.imagesRewritten,
+				);
 				if (!this.ctx.session.isStreaming && !isLast) {
-					await this.ctx.session.sendCustomMessage({
-						customType: SKILL_PROMPT_MESSAGE_TYPE,
-						content,
-						display: true,
-						details,
-						attribution: "user",
-					});
+					await this.ctx.session.sendCustomMessage(skillPrompt);
 					dispatched += 1;
 					continue;
 				}
 				await this.ctx.session.promptCustomMessage(
-					{
-						customType: SKILL_PROMPT_MESSAGE_TYPE,
-						content,
-						display: true,
-						details,
-						attribution: "user",
-					},
+					skillPrompt,
 					forcing
 						? {
 								streamingBehavior: "steer",
@@ -2269,6 +2272,7 @@ export class InputController {
 		}
 		const text = extensionResult.text;
 		if (!text) return;
+		const rewrittenSkillCandidate = text !== draft || extensionResult.imagesRewritten;
 		if (this.#rejectUnattachedImageReferences(text, extensionResult.effectiveImages)) return;
 		if (this.ctx.session.isCompacting) {
 			// Compaction may have started during the extension await, after the pre-await image
@@ -2286,6 +2290,7 @@ export class InputController {
 				originalText: draft,
 				ownsComposer: this.#composerStillHolds(draft, pendingImages),
 				editor: this.ctx.editor,
+				...(rewrittenSkillCandidate ? { inputRewritten: true } : {}),
 			});
 			this.#titleQueuedCompactionText(text);
 			return;
@@ -2347,6 +2352,7 @@ export class InputController {
 					text,
 					() =>
 						this.ctx.session.prompt(text, {
+							...(rewrittenSkillCandidate ? { inputRewritten: true } : {}),
 							streamingBehavior: "followUp",
 							images,
 							followUpQueuePolicy: "sequential",
@@ -2371,6 +2377,7 @@ export class InputController {
 				() =>
 					this.ctx.session.prompt(text, {
 						images,
+						...(rewrittenSkillCandidate ? { inputRewritten: true } : {}),
 						onPreflightAccepted: () => {
 							accepted = true;
 						},
@@ -2845,33 +2852,32 @@ export class InputController {
 		let effectiveImages = this.#selectedImagesByNumber(text, pendingImages);
 		let resultText = text;
 		let originalDraft: SubmittedUserInput["originalDraft"];
+		let imagesRewritten = false;
 		if (runner?.hasHandlers("input")) {
-			originalDraft = { text, images: inputImages?.map(image => ({ ...image })) };
-			// `InputEvent.images` is mutable and the runner reports no change when the handler
-			// returns the same array, so compare against a copy taken before the call.
-			const imagesBefore = inputImages ? [...inputImages] : undefined;
+			originalDraft = { text, images: inputImages };
+			// Isolate mutable hook objects without copying their immutable data strings.
+			const imagesBefore = inputImages;
+			inputImages = inputImages?.map(image => ({ ...image }));
 			const result = await runner.emitInput(text, inputImages, "interactive");
 			if (result?.handled) {
 				return { handled: true, handledText: result.text === undefined ? "" : sanitizeText(result.text).trim() };
 			}
 			if (result?.text !== undefined) resultText = result.text.trim();
 			if (result?.images !== undefined) inputImages = result.images;
-			if (inputImages !== undefined && !this.#sameImages(imagesBefore, inputImages)) {
+			imagesRewritten = !sameInputImages(imagesBefore, inputImages);
+			if (inputImages !== undefined && imagesRewritten) {
 				effectiveImages = this.#alignReplacedImages(text, pendingImages, inputImages);
 			}
 		}
-		return { handled: false, text: resultText, inputImages, imageSlots, originalDraft, effectiveImages };
-	}
-
-	#sameImages(
-		before: InteractiveModeContext["pendingImages"] | undefined,
-		after: InteractiveModeContext["pendingImages"],
-	): boolean {
-		return (
-			before !== undefined &&
-			before.length === after.length &&
-			before.every((image, index) => image === after[index])
-		);
+		return {
+			handled: false,
+			text: resultText,
+			inputImages,
+			effectiveImages,
+			imageSlots,
+			originalDraft,
+			imagesRewritten,
+		};
 	}
 
 	#nextImagePlaceholder(): string {

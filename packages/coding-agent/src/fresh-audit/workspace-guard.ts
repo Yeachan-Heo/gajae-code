@@ -155,11 +155,18 @@ function scopeOf(candidate: string, globs: "none" | "search" | "find"): { base: 
 	return { base: splitPathAndSel(candidate).path };
 }
 
-function checkPath(raw: string, globs: "none" | "search" | "find", root: string, realRoot: string): string | undefined {
-	const refusal = `${raw} is outside the audited workspace ${root}`;
-	const normalized = globs === "find" ? normalizeFindPathInput(raw) : normalizePathLikeInput(raw);
-	if (!raw || normalized !== raw || expandPath(raw) !== raw) return `${refusal} (use a literal workspace path)`;
-	if (isNetworkPath(raw)) return refusal;
+function checkPath(
+	input: string,
+	globs: "none" | "search" | "find",
+	root: string,
+	realRoot: string,
+): string | undefined {
+	const refusal = `${input} is outside the audited workspace ${root}`;
+	if (!input || normalizePathLikeInput(input) !== input) return `${refusal} (use a literal workspace path)`;
+	// Find walks its input with every `\` turned into `/`; check exactly the spelling it walks.
+	const raw = globs === "find" ? normalizeFindPathInput(input) : input;
+	if (expandPath(raw) !== raw) return `${refusal} (use a literal workspace path)`;
+	if (isNetworkPath(input) || isNetworkPath(raw)) return refusal;
 	// Read recognizes conflict URIs even with an unrelated path prefix, before routing artifacts.
 	if (globs === "none" && parseConflictUri(raw)) return `${refusal} (use the file path with :conflicts)`;
 	// Read resolves an artifact in its own store. Search and find would pass that backing path

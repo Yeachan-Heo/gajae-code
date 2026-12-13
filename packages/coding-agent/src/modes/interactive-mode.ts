@@ -1404,6 +1404,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	startPendingSubmission(
 		input: {
 			text: string;
+			inputRewritten?: true;
 			images?: ImageContent[];
 			imageSlots?: readonly number[];
 			originalDraft?: SubmittedUserInput["originalDraft"];
@@ -1414,6 +1415,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	): SubmittedUserInput {
 		const submission: SubmittedUserInput = {
 			text: input.text,
+			...(input.inputRewritten || options?.inputRewritten ? { inputRewritten: true } : {}),
 			images: input.images,
 			imageSlots: input.imageSlots,
 			originalDraft: input.originalDraft,

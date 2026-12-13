@@ -23,7 +23,8 @@ import {
 	resolveUserRequestImages,
 } from "../../src/fresh-audit/evidence";
 import { createSecretObfuscator } from "../../src/secrets";
-import type { SessionEntry } from "../../src/session/session-manager";
+import { SKILL_PROMPT_MESSAGE_TYPE } from "../../src/session/messages";
+import type { CustomMessageEntry, SessionEntry } from "../../src/session/session-manager";
 
 let counter = 0;
 function entry(message: AgentMessage): SessionEntry {
@@ -39,6 +40,21 @@ function entry(message: AgentMessage): SessionEntry {
 
 function user(text: string, extra: Record<string, unknown> = {}): AgentMessage {
 	return { role: "user", content: text, timestamp: 1, ...extra } as AgentMessage;
+}
+
+function skillEntry(details: unknown, extra: Partial<CustomMessageEntry> = {}): CustomMessageEntry {
+	return {
+		type: "custom_message",
+		customType: SKILL_PROMPT_MESSAGE_TYPE,
+		attribution: "user",
+		display: true,
+		details,
+		content: "GENERATED_SKILL_BODY",
+		id: `e${++counter}`,
+		parentId: null,
+		timestamp: new Date(0).toISOString(),
+		...extra,
+	};
 }
 
 function assistant(content: unknown[]): AgentMessage {
@@ -174,6 +190,107 @@ describe("fresh-audit evidence bundle", () => {
 			"Make the export render charts/summary.png correctly",
 			"Still broken, the chart is blank",
 		]);
+	});
+
+	it("recovers only proven user skill invocations and images with matching argument labels", () => {
+		const text = (text: string) => ({ type: "text" as const, text });
+		const first = { type: "image" as const, data: PNG_A.replace(/=+$/, ""), mimeType: "image/png" };
+		const second = { ...first, data: PNG_B };
+		const args = 'match [image 8], then [image 2], [image 8], source="notes/[image 3]" [image 4] [image 5] [image 6]';
+		const invocation = { name: "demo", args };
+		const stamp = { skillInvocation: "explicit-user-v1" } as const;
+		const requests = extractUserRequests([
+			skillEntry({ name: "legacy", args }),
+			skillEntry({ ...invocation, ...stamp, invocationOrigin: "user" }),
+			Object.setPrototypeOf(skillEntry(invocation), stamp),
+			{ ...skillEntry(invocation), skillInvocation: "user" } as unknown as CustomMessageEntry,
+			skillEntry(invocation, { ...stamp, attribution: "agent" }),
+			skillEntry(invocation, { ...stamp, attribution: undefined }),
+			skillEntry(invocation, { ...stamp, customType: "handoff" }),
+			skillEntry(null, stamp),
+			skillEntry({ args: "missing name" }, stamp),
+			skillEntry({ ...invocation, name: "not a command" }, stamp),
+			skillEntry({ ...invocation, args: { goal: "not an argument string" } }, stamp),
+			skillEntry(invocation, {
+				...stamp,
+				content: [
+					text("[image 6]"), // The first block is generated text, never an image label.
+					first,
+					text("[image 2]"),
+					second,
+					text("[image 8]"),
+					first,
+					text("[image 8]"),
+					second, // duplicate label
+					text("[image 3]"),
+					first, // only in a quoted source path
+					text("[image 4]"),
+					{ ...first, data: "not base64" },
+					text("[image 5]"),
+					{ ...first, mimeType: "text/plain" },
+				],
+			}),
+			skillEntry({ name: "bare" }, stamp),
+			entry(user("continue")),
+		]);
+		expect(requests).toEqual({
+			entries: [
+				{ index: 1, text: `/skill:demo ${args}`, pendingImages: [first, second] },
+				{ index: 2, text: "/skill:bare" },
+				{ index: 3, text: "continue" },
+			],
+			omitted: 0,
+		});
+	});
+
+	it("masks and bounds skill arguments without losing image selection or stable request hashes", async () => {
+		const secret = 'private"skill\\argument';
+		const obfuscator = createSecretObfuscator([{ type: "plain", content: secret }]);
+		const redact = (text: string) => {
+			if (text === "user") return "[masked provenance]";
+			return obfuscator.obfuscate(text.replace(/^\[image 2\]/, "[masked image label]"));
+		};
+		const prefix = `[image 2] ${"x".repeat(15_940)}`;
+		const args = `${prefix}${secret}${"y".repeat(64)}`;
+		const image = { type: "image" as const, data: PNG_A, mimeType: "image/png" };
+		const options = {
+			sessionId: "s1",
+			cwd: "/work",
+			entries: [
+				skillEntry(
+					{ name: "demo", args },
+					{
+						skillInvocation: "explicit-user-v1",
+						content: [{ type: "text", text: "GENERATED_SKILL_BODY" }, { type: "text", text: "[image 2]" }, image],
+					},
+				),
+				entry(
+					user("", {
+						content: [
+							{ type: "text", text: "ordinary" },
+							{ type: "text", text: "[image 2]" },
+						],
+					}),
+				),
+			],
+			redact,
+		};
+		const first = await collectEvidenceBundle({ ...options, images: memoryStore(1) });
+		const second = await collectEvidenceBundle({ ...options, images: memoryStore(40) });
+		const beforeSecret = `/skill:demo ${redact(prefix)}`;
+		expect(first.bundle.userRequests.entries).toEqual([
+			{
+				index: 1,
+				text: beforeSecret,
+				truncatedChars: redact(args).length - redact(prefix).length,
+				images: [refFor(PNG_A, "artifact://1")],
+			},
+			{ index: 2, text: "ordinary\n[masked image label]" },
+		]);
+		expect(first.attachments).toEqual([image]);
+		expect(second.bundle.userRequests.entries[0].images).toEqual([refFor(PNG_A, "artifact://40")]);
+		expect(second.evidenceHash).toBe(first.evidenceHash);
+		expect(second.bundleHash).not.toBe(first.bundleHash);
 	});
 
 	it("strips assistant prose, thinking, redacted thinking, and model-authored custom messages", () => {
@@ -462,6 +579,29 @@ describe("fresh-audit evidence bundle", () => {
 		expect(collided.bundle.artifactPaths).toEqual([
 			{ path: "out/TENANT.png", source: "tool_argument", tool: "read" },
 		]);
+	});
+
+	it("keeps an own __proto__ tool argument through masking and bounding", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-proto-"));
+		tempDirs.push(dir);
+		// JSON.parse defines `__proto__` as an own property, as a parsed tool call does.
+		const args = JSON.parse('{"__proto__":{"note":"tenant-a keeps this"},"command":"echo tenant-a"}');
+		for (const redact of [undefined, (text: string) => text.replace(/tenant-a/g, "TENANT")]) {
+			const { bundle } = await collectEvidenceBundle({
+				sessionId: "s1",
+				cwd: dir,
+				entries: [entry(assistant([{ type: "toolCall", id: "call-0", name: "bash", arguments: args }]))],
+				images: { save: async () => "artifact" + "://0", load: async () => undefined },
+				...(redact ? { redact } : {}),
+			});
+			const [call] = bundle.trace.entries as Array<{ arguments: Record<string, unknown> }>;
+			const label = redact ? "TENANT" : "tenant-a";
+			expect(Object.hasOwn(call.arguments, "__proto__")).toBe(true);
+			expect(Object.getPrototypeOf(call.arguments)).toBe(Object.prototype);
+			expect(JSON.stringify(call.arguments)).toBe(
+				JSON.stringify(JSON.parse(`{"__proto__":{"note":"${label} keeps this"},"command":"echo ${label}"}`)),
+			);
+		}
 	});
 
 	it("leaves a workspace path that links to a network share unchecked, and still follows local links", async () => {

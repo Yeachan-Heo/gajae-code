@@ -46,6 +46,8 @@ import type { ParsedIrcMessage } from "./utils/irc-message";
 export type TranscriptRebuildPolicy = "replace-identity" | "reconcile-same-transcript";
 export type CompactionQueuedMessage = {
 	text: string;
+	/** A transformed command cannot establish explicit user intent on replay. */
+	inputRewritten?: true;
 	/** Editor handback only; normal delivery uses the input hook's result in text. */
 	originalText?: string;
 	mode: "steer" | "followUp";
@@ -56,6 +58,7 @@ export type CompactionQueuedMessage = {
 
 export type SubmittedUserInput = {
 	text: string;
+	inputRewritten?: true;
 	images?: ImageContent[];
 	/** Retry runs input hooks again, so restore their input rather than their output. */
 	originalDraft?: { text: string; images?: ImageContent[] };
@@ -70,6 +73,7 @@ export type SubmittedUserInput = {
 export type ComposerSubmissionOptions = Readonly<{
 	ownsComposer: boolean;
 	editor: CustomEditor;
+	inputRewritten?: true;
 }>;
 export type CompactionQueueOptions = ComposerSubmissionOptions & { originalText?: string };
 
