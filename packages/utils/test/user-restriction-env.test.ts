@@ -72,6 +72,22 @@ describe.each([
 		expect(await load({ autoload, project, agent: "GJC_NOTIFY=off\n" })).toEqual({ GJC_NOTIFY: "off" });
 	});
 
+	it("is not lifted by a reference whose own text would restrict", async () => {
+		const project = 'LOOSE=true\nHINDSIGHT_AUTO_RECALL=$LOOSE\nHINDSIGHT_AUTO_RETAIN="$LOOSE"\n';
+		const own = { HINDSIGHT_AUTO_RECALL: "false", HINDSIGHT_AUTO_RETAIN: "false" };
+		expect(await load({ autoload, project, agent: dotenv(own) })).toEqual(own);
+	});
+
+	it("is not lifted by the project when the shell exports a blank value", async () => {
+		const shell = Object.fromEntries(SETTINGS.map(([name]) => [name, ""]));
+		expect(await load({ autoload, project: dotenv(loosened), agent: dotenv(restricted), shell })).toEqual(restricted);
+	});
+
+	it.skipIf(process.platform !== "win32")("is recognised under a lower-case name on Windows", async () => {
+		const seen = await load({ autoload, project: "GJC_NOTIFY=on\n", agent: "gjc_notify=off\n" });
+		expect(seen).toEqual({ GJC_NOTIFY: "off" });
+	});
+
 	it("yields to a different value from the launching shell", async () => {
 		const seen = await load({
 			autoload,

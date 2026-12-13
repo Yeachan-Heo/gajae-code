@@ -464,11 +464,15 @@ for (const key of RESTRICTIVE_SETTINGS.keys()) {
 	const declared = projectEnv[key];
 	const dynamic = projectSnapshot.dynamic.has(key);
 	if (declared === undefined && !dynamic) continue;
-	const own = userEnvFiles.map(file => resolveFileEnvValue(file, key)).find(value => value !== undefined);
-	if (restrictiveSetting(key, own) === undefined) continue;
+	// The first one set, as in the loop below. These files keep names as written.
+	const own = userEnvFiles
+		.flatMap(file => Object.entries(file))
+		.find(([name, value]) => canonicalEnvKey(name) === key && value);
+	if (restrictiveSetting(key, own?.[1]) === undefined) continue;
 	const runtime = Bun.env[key];
-	if (runtime === undefined) {
-		if (restrictiveSetting(key, declared) === undefined) projectDeniedKeys.add(key);
+	// The loop below fills an empty name too. It uses the expanded value, not the declared text.
+	if (!runtime) {
+		if (restrictiveSetting(key, projectSnapshot.loadedValues[key]) === undefined) projectDeniedKeys.add(key);
 	} else if (
 		restrictiveSetting(key, runtime) === undefined &&
 		(dynamic || runtime === declared || runtime.trim() === declared)
