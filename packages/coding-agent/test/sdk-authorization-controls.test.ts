@@ -1001,7 +1001,7 @@ describe("SDK secure-local authorization controls", () => {
 		expect(device.methods.apiKey).toBeUndefined();
 	});
 
-	it("keeps status available but rejects sign-in without a known destination", async () => {
+	it("keeps status available and reports missing destinations through sign-in and key storage dispatch", async () => {
 		const destination = spyOn(session.modelRegistry, "getCredentialBaseUrl").mockReturnValue(undefined);
 		const login = spyOn(auth, "login").mockResolvedValue(undefined);
 		restore.push(
@@ -1010,10 +1010,24 @@ describe("SDK secure-local authorization controls", () => {
 		);
 		const provider = "anthropic";
 		expect(providerStatus(await controls.execute("auth.status", { provider })).provider).toBe(provider);
-		await expect(controls.execute("auth.start", { provider })).rejects.toMatchObject({
-			code: "credential_origin_required",
-		});
+		const surface = { authorizationControl: controls.execute.bind(controls) } as unknown as ControlSurface;
+		for (const operation of ["auth.start", "auth.apiKey.store"] as const) {
+			const response = await dispatchControl(surface, findOperation("control", operation), {
+				id: operation,
+				operation,
+				input: operation === "auth.start" ? { provider } : { provider, key: "private-request-key" },
+			});
+			expect(response).toEqual({
+				id: operation,
+				ok: false,
+				error: {
+					code: "credential_origin_required",
+					message: "Set a single provider address before signing in or saving an API key.",
+				},
+			});
+		}
 		expect(login).not.toHaveBeenCalled();
+		expect(auth.get(provider)).toBeUndefined();
 	});
 
 	it("passes built-in prompt metadata and progress, labels extension prompts, and marks the code fallback", async () => {
