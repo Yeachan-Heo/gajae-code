@@ -1998,6 +1998,7 @@ export class SessionIndex {
 	async append(
 		input: Omit<SessionIndexEvent, "version" | "indexSeq" | "checksum" | "ts"> &
 			Partial<Pick<SessionIndexEvent, "ts">>,
+		expectedRegistrationSeq?: number,
 	): Promise<SessionIndexEvent> {
 		const indexPath = path.resolve(logFor(this.#agentDir));
 		return await SessionIndex.#enqueue(indexPath, async () => {
@@ -2036,6 +2037,17 @@ export class SessionIndex {
 					logger.warn(
 						`sdk broker: session index self-repaired before append (${repair.reason ?? "corrupt suffix"}); evidence quarantined at ${repair.quarantinePath ?? "unknown"}`,
 					);
+				}
+				// A delayed consent change must never revive an unregistered or replaced host.
+				if (expectedRegistrationSeq !== undefined) {
+					const latest = this.#events.findLast(
+						event =>
+							event.sessionId === input.sessionId &&
+							event.type !== "host_heartbeat" &&
+							path.resolve(event.locator.stateRoot) === path.resolve(input.locator.stateRoot),
+					);
+					if (latest?.type !== "host_registered" || latest.indexSeq !== expectedRegistrationSeq)
+						throw new Error("Session registration changed before notification consent was published");
 				}
 				const unsigned: Omit<SessionIndexEvent, "checksum"> = {
 					...input,

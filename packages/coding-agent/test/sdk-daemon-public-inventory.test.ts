@@ -11,6 +11,8 @@ import {
 const PATHS = [
 	"sdk",
 	"sdk serve",
+	"sdk model",
+	"sdk model resolve",
 	"sdk broker",
 	"sdk broker run",
 	"sdk broker attest-spawn-anchors",
@@ -44,6 +46,8 @@ const PATHS = [
 const OPERATION_FLAGS: Record<string, string[]> = {
 	sdk: [],
 	"sdk serve": ["stdio", "socket", "session", "pending-ceiling"],
+	"sdk model": [],
+	"sdk model resolve": ["agent-dir", "cwd", "profile"],
 	"sdk broker": [],
 	"sdk broker run": ["agent-dir"],
 	"sdk broker attest-spawn-anchors": ["evidence", "write", "agent-dir"],
@@ -148,7 +152,7 @@ function command(path: string) {
 }
 
 describe("static SDK/daemon public inventory", () => {
-	test("enumerates exactly the 31 reachable public paths and connects immediate children", () => {
+	test("enumerates exactly the reachable public paths and connects immediate children", () => {
 		expect(PUBLIC_COMMANDS.map(row => row.command.join(" ")).sort()).toEqual([...PATHS].sort());
 		for (const path of PATHS) {
 			const descriptor = command(path);

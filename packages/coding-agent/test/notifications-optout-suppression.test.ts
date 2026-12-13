@@ -348,7 +348,7 @@ describe("notification opt-out suppression (#8383)", () => {
 		{ label: "GJC_NOTIFICATIONS=0", env: { GJC_NOTIFICATIONS: "0", GJC_NOTIFY: undefined } },
 		{ label: "GJC_NOTIFY=off", env: { GJC_NOTIFICATIONS: undefined, GJC_NOTIFY: "off" } },
 	] as const) {
-		test(`lifecycle notifications host under ${envCase.label} withholds identity headers and advertises opt-out in SessionIndex`, async () => {
+		test(`lifecycle notifications host under ${envCase.label} replays authenticated identity and rename while advertising daemon opt-out`, async () => {
 			await withNotificationEnv(envCase.env, async () => {
 				const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-optout-lifecycle-"));
 				const agentDir = path.join(cwd, ".gjc", "agent");
@@ -419,9 +419,13 @@ describe("notification opt-out suppression (#8383)", () => {
 						"event_replay_result",
 					);
 
-					// Rename session and wait beyond the 250ms sessionNameObserver interval.
+					// Authenticated SDK clients retain identity updates despite daemon opt-out.
 					sessionName = "Renamed secret title";
-					await sleep(450);
+					await waitFor(
+						() => frames.some(frame => frame.type === "identity_header" && frame.title === sessionName),
+						4_000,
+						"renamed authenticated identity header",
+					);
 
 					// Trigger an agent turn start/end to verify SDK activity frames remain intact for ACP/SDK clients.
 					await handlers.get("agent_start")!({ type: "agent_start" }, ctx);
@@ -438,7 +442,7 @@ describe("notification opt-out suppression (#8383)", () => {
 					const replayedEvents = (replay?.events ?? []) as Array<{
 						kind?: string;
 						name?: string;
-						payload?: { type?: string; name?: string };
+						payload?: { type?: string; name?: string; sessionId?: string; title?: string };
 					}>;
 					expect(
 						replayedEvents.some(
@@ -448,11 +452,21 @@ describe("notification opt-out suppression (#8383)", () => {
 								ev.payload?.name === "session_ready",
 						),
 					).toBe(true);
-					expect(
-						replayedEvents.some(ev => ev.kind === "identity_header" || ev.payload?.type === "identity_header"),
-					).toBe(false);
-					expect(frames.some(frame => frame.type === "identity_header")).toBe(false);
+					expect(replayedEvents.map(ev => ev.payload)).toContainEqual(
+						expect.objectContaining({
+							type: "identity_header",
+							sessionId,
+							title: "Initial secret title",
+						}),
+					);
+					expect(frames).toContainEqual(
+						expect.objectContaining({ type: "identity_header", sessionId, title: "Renamed secret title" }),
+					);
 					expect(frames.some(frame => frame.type === "activity" && frame.state === "busy")).toBe(true);
+					await index.refresh();
+					expect(index.listSessions().sessions.find(session => session.sessionId === sessionId)).toMatchObject({
+						notificationsOptOut: true,
+					});
 				} finally {
 					for (const ws of openSockets.splice(0)) ws.close();
 					await handlers.get("session_shutdown")?.({ type: "session_shutdown" }, ctx);

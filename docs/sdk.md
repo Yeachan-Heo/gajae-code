@@ -136,9 +136,9 @@ Broker and Router validate process identity, endpoint generation, incarnation, a
 
 ### Internal broker launch isolation
 
-When the SDK starts its default internal broker or session host from the published TypeScript source, GJC uses a fixed Bun launch policy: `--no-env-file`, a product-owned empty `bunfig.toml`, absolute product entrypoint paths, and no inherited `BUN_OPTIONS` or mutable compiled-mode markers. The broker bootstraps from the product SDK directory; a session host runs with the lifecycle-authorized workspace as its process cwd.
+When the SDK starts its default internal broker or session host from the published TypeScript source, GJC uses a fixed Bun launch policy: `--no-env-file`, a product-owned empty `bunfig.toml`, absolute product entrypoint paths, and no inherited `BUN_OPTIONS`, `BUN_INSPECT_PRELOAD`, or mutable compiled-mode markers. The broker bootstraps from the product SDK directory; a session host runs with the lifecycle-authorized workspace as its process cwd.
 
-This boundary prevents a child from newly loading caller-cwd or user-global Bun preload/dotenv policy. It cannot determine how a value already present in the parent environment was originally loaded, so ordinary provider/GJC environment values remain inherited. Default internal children, including compiled self-spawns, remove inherited `BUN_OPTIONS` so that parent eval/test/inspect/debug/runtime options cannot be replayed into a detached child. Compiled binaries otherwise keep their self-spawn command contract, corroborated by a dedicated embedded marker and exact anchored Bun virtual-filesystem identity.
+This boundary prevents a child from newly loading caller-cwd or user-global Bun preload/dotenv policy. It cannot determine how a value already present in the parent environment was originally loaded, so ordinary provider/GJC environment values remain inherited. Default internal children, including compiled self-spawns, remove inherited `BUN_OPTIONS` and `BUN_INSPECT_PRELOAD` so that parent eval/test/inspect/debug/runtime options cannot be replayed into a detached child. Compiled binaries otherwise keep their self-spawn command contract, corroborated by a dedicated embedded marker and exact anchored Bun virtual-filesystem identity.
 
 The explicit `GJC_SDK_SESSION_COMMAND` session-host override is a trusted legacy operator boundary and is not parsed as a shell-safe general command API. There is no broker-command override.
 
@@ -1503,6 +1503,54 @@ retirement paths retain their own requirements.
 The session CLI reports `busy` and an unindexed target's `not_found` as these definite
 public codes, not as `operation_failed`.
 
+### Graceful idle host release (SDK)
+
+Use `SdkClient.releaseIdleHost` (broker operation `session.release_idle`) to
+stop a live durable host without deleting its session. Unlike `session.close`
+(even with `ifIdle`),
+release only observes teardown after acceptance. It never escalates to SIGTERM
+or SIGKILL. Do not substitute administrative close if release is unavailable.
+
+First fence incoming work in your controller, including across restarts. Hold
+new events durably and reconcile unconfirmed deliveries and authoring pointers.
+The SDK cannot see those obligations. If a wake wins before dispatch, cancel
+the release. Persist the exact bound target and a unique key before sending:
+
+```ts
+const target = { sessionId, endpointGeneration, endpointIncarnation };
+const result = await client.releaseIdleHost(target, { idempotencyKey });
+```
+
+Use the captured `bindingAuthority()` fields, not a fresh lookup for a retry.
+The broker rechecks live process and endpoint identity and requires the host
+socket to advertise `session.release_idle.v1`. `supportsIdleRelease` describes
+only the current socket, not every host behind a broker. An idle report alone
+is insufficient: the runtime checks outstanding work and unresolved receipts,
+drains receipt writes and fences prompt and job admission at checkpoint time.
+Racing work can prevent release; retry work rejected at the fence only after
+confirming non-admission and restoring a usable binding.
+
+- **`outcome: "released"`** confirms teardown, not just acceptance. Save the
+  returned target and `operationId`. The durable session checkpoint and stored
+  reconciliation receipts remain in place; release does not acknowledge pending
+  output or return a new checkpoint identifier.
+- **`busy` or `close_refused`** is final for this release key. Keep the session;
+  recheck ownership, activity and delivery obligations before a new attempt
+  with a new key. Missing authority, `not_found` and `unknown_operation` are
+  not proof of release. Leave reclamation disabled on unsupported brokers.
+- **`terminal_uncertain`, timeout or lost reply**: shutdown may still finish.
+  Keep the fence and save the target and `operationId` from error details when
+  available. Replay the same request and key, including after restart. A replay
+  can remain uncertain. Reconcile the exact generation and any successor before
+  acting; never redirect a retry or infer exit from a disconnected socket.
+
+On the next wake after confirmed release, use broker `session.resume` with the
+same durable `sessionId` and a separate persisted resume key. Verify the restored
+session and checkpoint, capture fresh endpoint authority and reconcile receipts
+before admitting held events. Do not replay completed side effects. If resume
+is refused or ambiguous, retain the saved binding and events privately;
+reconcile that resume attempt rather than creating a replacement session.
+
 ### Exact generation reconciliation
 
 Managed consumers that close or delete a session can reconcile one previously
@@ -2058,7 +2106,8 @@ Configuration completeness, provider-local quarantine, durable desired intent, e
 - The global `notifications.enabled` master never erases provider credentials or desired flags.
 - `/settings` edits secrets through explicit `keep`, `replace`, or `remove` actions and commits only the selected provider in one CAS batch. An observer or activation failure after the commit is reported as such; the durable save stands.
 - Malformed provider-local values are quarantined for explicit repair while safe sibling providers remain usable; malformed global notification structure remains fail-closed.
-- `GJC_NOTIFICATIONS=0` or `GJC_NOTIFY=off` in the session process's environment disables managed notifications for the life of the process. [`/notify on`](#local-notify) cannot override it. Sessions created or resumed through the SDK lifecycle inherit these settings from the broker. Opted-out sessions publish no `identity_header`, and Telegram, Slack, and Discord daemons neither attach nor open topics or conversations for them. SDK and ACP clients still receive `session_ready` and busy/idle `activity` events. Durable provider state stays as it is, and direct provider APIs remain governed by provider effectiveness and their own runtime readiness.
+- `GJC_NOTIFICATIONS=0` suppresses automatic managed delivery at startup. Asks, turn content, and idle markers stay out of managed delivery unless you explicitly opt in with [`/notify on`](#local-notify) in that session. `GJC_NOTIFY=off` (`0` or `false`) disables the process's notification controls entirely.
+- A session created or resumed through the SDK lifecycle inherits either setting from the broker. Authenticated SDK clients still receive the identity header live and in replay. Telegram, Slack and Discord daemons skip opted-out sessions, so they do not open topics or conversations for them. Explicit consent applies only to the current transcript, not a copy with the same session ID.
 
 ### Local `/notify`
 
@@ -2068,8 +2117,9 @@ Inside a GJC session, `/notify` controls the current session only:
   and redaction state without printing secrets;
 - `/notify off` disables the current session's notification endpoint and removes
   its discovery record without mutating global Settings;
-- `/notify on` re-enables the current session when global setup is complete and the
-  process was started without `GJC_NOTIFICATIONS=0`.
+- `/notify on` overrides `GJC_NOTIFICATIONS=0` for the current session only. It
+  still requires an eligible session and an effective provider or explicit
+  environment opt-in. It cannot override `GJC_NOTIFY=off`.
 
 ### Redaction
 

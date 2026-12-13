@@ -13,6 +13,7 @@ export interface NotificationSessionContext {
 	sessionManager: {
 		getCwd(): string;
 		getSessionId(): string;
+		getSessionFile?(): string | null | undefined;
 	};
 }
 
@@ -21,7 +22,21 @@ export interface BoundNotificationSession<Context extends NotificationSessionCon
 	readonly context: Context;
 	readonly cwd: string;
 	readonly sessionId: string;
+	readonly sessionFile: string | undefined;
 	unbind(): void;
+}
+
+// A copied transcript retains the header ID. Only consent uses the file as
+// well; lifecycle ownership and operation serialization still share the ID.
+function consentKey(binding: BoundNotificationSession): string {
+	return JSON.stringify([binding.sessionId, binding.sessionFile]);
+}
+
+function isCurrentTranscript(binding: BoundNotificationSession): boolean {
+	const manager = binding.context.sessionManager;
+	return (
+		manager.getSessionId() === binding.sessionId && (manager.getSessionFile?.() ?? undefined) === binding.sessionFile
+	);
 }
 
 export type NotificationEndpointStartResult = "started" | "already" | "disabled" | "failed";
@@ -71,6 +86,7 @@ export interface NotificationSessionRuntime<Context extends NotificationSessionC
 	refreshPolicy?(binding: BoundNotificationSession<Context>, policy: NotificationRuntimePolicy): void;
 	/** Enables delivery only after the controller has committed a stable policy. */
 	activate?(binding: BoundNotificationSession<Context>): void;
+	setDaemonConsent?(binding: BoundNotificationSession<Context>, consent: boolean): Promise<void>;
 }
 
 export interface NotificationSessionStatus {
@@ -161,6 +177,7 @@ export class NotificationSessionController {
 		return {
 			cwd,
 			sessionId: context.sessionManager.getSessionId(),
+			sessionFile: context.sessionManager.getSessionFile?.() ?? undefined,
 			unbind: () => {
 				bound = false;
 			},
@@ -171,11 +188,10 @@ export class NotificationSessionController {
 		};
 	}
 
-	/** Preserve session-local safety state and pending-operation ownership across a session rekey. */
+	/** Carry safety restrictions across a rekey, but keep explicit opt-in with the consenting transcript. */
 	rekeySession(previousSessionId: string, nextSessionId: string): void {
 		if (previousSessionId === nextSessionId) return;
 		if (this.#disabledSessions.delete(previousSessionId)) this.#disabledSessions.add(nextSessionId);
-		if (this.#manualOptInSessions.delete(previousSessionId)) this.#manualOptInSessions.add(nextSessionId);
 		if (this.#blockedRuntimeSessions.delete(previousSessionId)) this.#blockedRuntimeSessions.add(nextSessionId);
 		if (this.#shuttingDownSessions.delete(previousSessionId)) this.#shuttingDownSessions.add(nextSessionId);
 
@@ -233,6 +249,7 @@ export class NotificationSessionController {
 				if (preserveSafeSibling && runtime?.isolateTelegram) {
 					this.#blockedRuntimeSessions.add(binding.sessionId);
 					const outcome = await runtime.isolateTelegram(binding);
+					if (!isCurrentTranscript(binding)) return false;
 					if (outcome === "started" || outcome === "already") {
 						this.#blockedRuntimeSessions.delete(binding.sessionId);
 						const cfg = this.#getConfig();
@@ -290,10 +307,10 @@ export class NotificationSessionController {
 				if (enabled) {
 					this.#disabledSessions.delete(binding.sessionId);
 					this.#shuttingDownSessions.delete(binding.sessionId);
-					this.#manualOptInSessions.add(binding.sessionId);
+					this.#manualOptInSessions.add(consentKey(binding));
 				} else {
 					this.#disabledSessions.add(binding.sessionId);
-					this.#manualOptInSessions.delete(binding.sessionId);
+					this.#manualOptInSessions.delete(consentKey(binding));
 				}
 				return await this.#reconcile(binding);
 			});
@@ -330,6 +347,10 @@ export class NotificationSessionController {
 				isProviderEffectivelyEnabled(cfg, "discord") || isProviderEffectivelyEnabled(cfg, "slack");
 			if (nonTelegramEffective) this.#blockedRuntimeSessions.delete(binding.sessionId);
 			const status = this.#status(binding, cfg, runtime);
+			if (runtime?.setDaemonConsent && isCurrentTranscript(binding)) {
+				await runtime.setDaemonConsent(binding, this.#manualOptInSessions.has(consentKey(binding)));
+				if (!isCurrentTranscript(binding)) return { outcome: "disabled", status };
+			}
 			if (!status.genericSessionEnabled) {
 				if (runtime && status.running) await runtime.stop(binding);
 				if (!this.#isCurrentConfig(cfg)) continue;
@@ -396,45 +417,32 @@ export class NotificationSessionController {
 
 			const current = this.#status(binding, cfg, runtime);
 			if (!current.genericSessionEnabled || !this.#isCurrentConfig(cfg)) continue;
-			this.#refreshPolicy(
-				runtime,
-				binding,
-				{
-					redact: cfg.redact,
-					verbosity: cfg.verbosity,
-					stream: resolveGenericNotificationStreamPolicy({
-						cfg,
-						env: this.#env,
-						genericSessionEnabled: current.genericSessionEnabled,
-					}).enabled,
-				},
-				"committed",
-			);
+			if (!isCurrentTranscript(binding)) return { outcome: "disabled", status: current };
+			// Committing opens daemon inbound independently of adapter activation.
+			// Keep the provisional fence across a joined or cold startup.
 			const outcome = current.running ? "already" : await runtime.start(binding);
-			// start() may have created a cold runtime after the first committed refresh.
-			// Reapply the stable policy before activate() exposes any notification output.
-			this.#refreshPolicy(
-				runtime,
-				binding,
-				{
-					redact: cfg.redact,
-					verbosity: cfg.verbosity,
-					stream: resolveGenericNotificationStreamPolicy({
-						cfg,
-						env: this.#env,
-						genericSessionEnabled: current.genericSessionEnabled,
-					}).enabled,
-				},
-				"committed",
-			);
+			if (!isCurrentTranscript(binding)) return { outcome: "disabled", status: this.#query(binding) };
 			if (!this.#isCurrentConfig(cfg)) {
-				this.#refreshPolicy(runtime, binding, { redact: true, verbosity: "lean", stream: false }, "provisional");
 				const stopped = runtime.isRunning(binding) ? await runtime.stop(binding) : true;
 				if (!stopped || runtime.isRunning(binding)) {
 					return { outcome: "failed", status: this.#status(binding, this.#getConfig(), runtime) };
 				}
 				continue;
 			}
+			this.#refreshPolicy(
+				runtime,
+				binding,
+				{
+					redact: cfg.redact,
+					verbosity: cfg.verbosity,
+					stream: resolveGenericNotificationStreamPolicy({
+						cfg,
+						env: this.#env,
+						genericSessionEnabled: current.genericSessionEnabled,
+					}).enabled,
+				},
+				"committed",
+			);
 			runtime.activate?.(binding);
 			const afterStart = this.#status(binding, cfg, runtime);
 			if (!afterStart.genericSessionEnabled) {
@@ -527,7 +535,7 @@ export class NotificationSessionController {
 		const locallyEnabled = !this.#disabledSessions.has(binding.sessionId);
 		const blockedRuntime = this.#blockedRuntimeSessions.has(binding.sessionId);
 		const shuttingDown = this.#shuttingDownSessions.has(binding.sessionId);
-		const manualOptIn = this.#manualOptInSessions.has(binding.sessionId);
+		const manualOptIn = this.#manualOptInSessions.has(consentKey(binding));
 		const eligibilityEnv =
 			manualOptIn && this.#env.GJC_NOTIFICATIONS === "0"
 				? { ...this.#env, GJC_NOTIFICATIONS: undefined }
