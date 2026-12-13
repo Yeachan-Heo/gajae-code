@@ -89,7 +89,13 @@ export interface SkillPromptDetails {
 
 // Neither identity is serializable. Only the entry writer records provenance.
 const explicitUserSkillPrompts = new WeakSet<object>();
+const labeledSkillContents = new WeakSet<object>();
 const explicitSkillAppends = new WeakSet<object>();
+
+/** @internal Input rewrites affect provenance, not the TUI's label/image layout. */
+export function hasSkillImageLabels(content: object): boolean {
+	return labeledSkillContents.has(content);
+}
 
 /** @internal Dispatch attribution does not establish whether the input came directly from the user. */
 export function createSkillPromptEnvelope(
@@ -104,6 +110,7 @@ export function createSkillPromptEnvelope(
 		details,
 		attribution: "user" as const,
 	};
+	if (Array.isArray(content)) labeledSkillContents.add(content);
 	if (explicitUserSkill) explicitUserSkillPrompts.add(message);
 	return message;
 }

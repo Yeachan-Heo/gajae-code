@@ -584,6 +584,7 @@ import {
 	createPreAdmissionArtifactSpillPreview,
 	createSkillPromptEnvelope,
 	type FileMentionMessage,
+	hasSkillImageLabels,
 	isExplicitUserSkillPrompt,
 	type PythonExecutionMessage,
 	prepareSkillPromptDetailsForPersistence,
@@ -19647,10 +19648,12 @@ export class AgentSession {
 								promptMessage.role === "custom"
 							) {
 								const explicitUserSkill = this.#explicitUserSkillMessages.has(promptMessage);
-								// Explicit skills store the generated prompt first, then label/image pairs.
+								// TUI skills store the generated prompt first, then label/image pairs.
 								// Keep those pairs only when the hook leaves the user's images intact.
 								const attachments =
-									explicitUserSkill && !Object.hasOwn(result, "images") && Array.isArray(promptMessage.content)
+									!Object.hasOwn(result, "images") &&
+									Array.isArray(promptMessage.content) &&
+									hasSkillImageLabels(promptMessage.content)
 										? promptMessage.content.slice(1)
 										: (effectiveImages ?? []);
 								promptMessage = {

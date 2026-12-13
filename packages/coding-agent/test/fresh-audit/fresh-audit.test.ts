@@ -1270,6 +1270,21 @@ describe("fresh-audit publication and sharing", () => {
 		noPublication();
 	});
 
+	it("keeps skill image labels through both hook rewrites without claiming user intent", async () => {
+		const from = `${skillCommand} original [image 2]`;
+		inputRewrite = { from, to: `${skillCommand} changed [image 2]` };
+		rewriteSkillImagePrompt = true;
+		await submitTui(from, [IMAGE, IMAGE]);
+		const wire = JSON.stringify(mock.calls[0]?.context.messages);
+		expect(wire).toContain(rewrittenSkillPrompt);
+		expect(wire).toContain("[image 2]");
+		expect(lastSkillPrompt()).not.toHaveProperty("skillInvocation");
+		mock.reset();
+		await expect(runFreshAudit(ctx.session)).rejects.toThrow("no user request");
+		expect(mock.calls).toHaveLength(0);
+		noPublication();
+	});
+
 	it("audits an explicit SDK skill invocation without its generated body", async () => {
 		const args = "Fix the renderer from the SDK";
 		await ctx.session.invokeSkill(skillName, args, {
