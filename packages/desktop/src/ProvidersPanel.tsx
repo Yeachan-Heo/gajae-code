@@ -84,7 +84,7 @@ export interface ProvidersPanelProps {
 	/** The open provider's endpoint values; absent until the owner reads them. */
 	endpoint?: ProviderEndpointState | null;
 	onRetryEndpoint?(provider: string): void;
-	/** `keepStoredKey` only after the user chose to keep the stored key for the new address. */
+	/** `keepStoredKey` only after the user confirmed changing the address of a provider that has a key. */
 	onSaveEndpoint?(provider: string, values: Record<string, string>, keepStoredKey?: boolean): void;
 	/** Drops a save that waits on that choice. */
 	onCancelEndpointRebind?(provider: string): void;
@@ -101,7 +101,7 @@ export interface ProvidersPanelProps {
 	onAddPreset?(input: DesktopPresetAddInput): void;
 	/** `name` is the display name the user typed; the Host takes only the id. */
 	onAddCustom?(input: DesktopCustomProviderInput, name: string): void;
-	/** Sends the add refused for a key that would follow the provider again, confirmed. */
+	/** Sends again, confirmed, the add refused because the provider has a key for another address. */
 	onConfirmAddRebind?(): void;
 	onCancelAddRebind?(): void;
 	/** Opens the model picker; absent when there is no conversation to choose a model for. */

@@ -77,10 +77,15 @@ export interface ProviderEndpointState {
 	/** Why the saved provider's models could not be listed; the save stands. */
 	catalogStatus?: DesktopCatalogStatus;
 	/**
-	 * Values a save refused because the provider's stored key would move to another address; they wait
-	 * here for the user to keep the key for the new address (`keepStoredKey`) or cancel.
+	 * Values a save refused because the provider has a key for its current address; they wait here for
+	 * the user to confirm the change (`keepStoredKey`) or cancel.
 	 */
 	rebind?: Record<string, string>;
+	/**
+	 * The last save was such a confirmed change. A saved key bound to the old address stays bound to it,
+	 * so the provider may need its key saved again; dropped by the next save of a key or of the address.
+	 */
+	rebound?: true;
 	error?: string;
 	/** The Host cannot read or save endpoints yet: the form stays visible but cannot be sent. */
 	unavailable?: boolean;
@@ -118,7 +123,7 @@ export interface ProviderCustomState {
 	error?: string;
 	/** The failure's code, when the step offers a way out for it (signed-in accounts to remove first). */
 	code?: DesktopAuthErrorCode;
-	/** The add was refused because a key would follow the provider to the new address; it waits for an answer. */
+	/** The add was refused because the provider has a key for another address; it waits for an answer. */
 	rebind?: boolean;
 }
 

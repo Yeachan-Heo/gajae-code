@@ -411,7 +411,8 @@ describe("desktop authorization through the public SDK", () => {
 		const auth = h.owner.session.modelRegistry.authStorage;
 		await auth.set("litellm", { type: "api_key", key: "sk-litellm-stored-key-0123456789" });
 		const values = { baseUrl: "https://litellm.example.invalid/v1" };
-		// The stored key was bound to the default local address; another origin is refused, nothing written.
+		// A key stored without an address (as before keys were bound) would follow the provider; another
+		// origin is refused until confirmed, nothing written.
 		const refused = await respondTo(h, "provider.endpoint.set", { provider: "litellm", values });
 		expect(refused).toMatchObject({ ok: false, errorCode: "credential_rebind_required" });
 		expect(

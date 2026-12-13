@@ -587,7 +587,7 @@ export function CustomStep({
 	onAddCustom(input: DesktopCustomProviderInput, name: string): void;
 	/** Opens one provider's detail, where signed-in accounts that block a pasted key can be removed. */
 	onOpenProvider?(provider: string): void;
-	/** Sends the add refused for a key that would follow the provider again, confirmed. */
+	/** Sends again, confirmed, the add refused because the provider has a key for another address. */
 	onConfirmRebind?(): void;
 	onCancelRebind?(): void;
 	/** The own-server form's last unfinished entry, restored when the form mounts. */
@@ -598,7 +598,7 @@ export function CustomStep({
 	const presetsId = useId();
 	// The refusal whose way out is in the provider's Accounts: signed-in accounts a pasted key would replace.
 	const accountsFix = state?.status === "error" && state.code === "signed_in_accounts" ? state.provider : undefined;
-	// A key would follow the provider to the new address; the same add can be sent again, confirmed.
+	// The provider has a key for another address; the same add can be sent again, confirmed.
 	const rebind = state?.status === "error" && state.rebind === true;
 	const rebindId = useId();
 	const result = useRef<HTMLHeadingElement>(null);
@@ -686,12 +686,12 @@ export function CustomStep({
 						<div className="provider-confirm" role="group" aria-labelledby={rebindId}>
 							<h5 id={rebindId} tabIndex={-1}>
 								<TriangleAlert aria-hidden="true" />
-								{t("providers.endpointRebindHeading")}
+								{t("providers.addRebindHeading", { name: state.name })}
 							</h5>
-							<p>{t("providers.endpointRebindBody", { name: state.name })}</p>
+							<p>{t("providers.addRebindBody", { name: state.name })}</p>
 							<div className="provider-actions">
 								<Button disabled={locked} onClick={() => onConfirmRebind?.()}>
-									{t("providers.endpointRebindKeep")}
+									{t("providers.addRebindConfirm")}
 								</Button>
 								<Button onClick={() => onCancelRebind?.()}>{t("providers.endpointRebindCancel")}</Button>
 							</div>

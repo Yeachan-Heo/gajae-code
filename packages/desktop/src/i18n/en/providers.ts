@@ -140,10 +140,16 @@ export const providers = {
 	"providers.fieldInvalidUrl": "Enter a full address that starts with http:// or https://.",
 	"providers.fieldUrlQuery": "Remove the part from ? on. An address can't include a query.",
 	"providers.fieldUrlFragment": "Remove the part from # on. An address can't include a fragment.",
-	"providers.endpointRebindHeading": "Send the current key to the new address?",
+	"providers.endpointRebindHeading": "Change the address?",
 	"providers.endpointRebindBody":
-		"{name} has a key for its current address: a saved key, one from your environment, or one in its settings. Continue to send it to the new address too, or cancel to keep the current address.",
-	"providers.endpointRebindKeep": "Use it at the new address",
+		"{name} already has a key or sign-in. A key from your environment or its settings can be sent to the new address too, and so can a saved key that isn't tied to an address (for example, one saved by an older version). A saved key tied to a different address than the new one is not sent there. Change the address, or cancel to keep the current one.",
+	"providers.endpointRebindKeep": "Change the address",
+	"providers.endpointRebindSaved":
+		"A saved key tied to another address is not used at this one. If {name} stops working, save its key again.",
+	"providers.addRebindHeading": "Add {name} at a different address?",
+	"providers.addRebindBody":
+		"{name} has a key for another address. A key you paste here replaces the saved one and is used at the address you entered. Without one, a key from your environment, or a saved key that isn't tied to another address, is sent there. Add it at this address, or cancel to add nothing.",
+	"providers.addRebindConfirm": "Add at this address",
 	"providers.endpointRebindCancel": "Cancel",
 	"providers.externalHeading": "Set up outside the app",
 	"providers.externalBody":

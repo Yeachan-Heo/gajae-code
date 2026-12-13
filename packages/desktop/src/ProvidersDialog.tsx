@@ -105,7 +105,7 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 	const [presets, setPresets] = useState<ProviderPresetsState | null>(null);
 	const [customState, setCustomState] = useState<ProviderCustomState | null>(null);
 	const [customDraft, setCustomDraft] = useState<CustomProviderDraft | null>(null);
-	/** The add refused for a key that would follow the provider, until the user answers. */
+	/** The add refused because the provider has a key for another address, until the user answers. */
 	const refusedAdd = useRef<{
 		source: string;
 		name: string;
@@ -365,7 +365,13 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 				error: failureText(outcome.failure, nameOf(provider), t("providers.keySaveFailed")),
 				...(code ? { code } : {}),
 			});
-		} else setKeyState({ provider, status: "saved", catalogRefreshed: outcome.value.catalogRefreshed });
+		} else {
+			setKeyState({ provider, status: "saved", catalogRefreshed: outcome.value.catalogRefreshed });
+			// The key just saved is bound to the address in effect, so the hint to save it again is done.
+			setEndpoint(previous =>
+				previous?.provider === provider && previous.rebound ? { ...previous, rebound: undefined } : previous,
+			);
+		}
 		setProvidersRevision(value => value + 1);
 		setAccountsRevision(value => value + 1);
 	}
@@ -407,8 +413,10 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 	}
 
 	/**
-	 * `keepStoredKey` is sent only after the user confirmed moving the provider's stored key to the new
-	 * address; without it the SDK refuses such a save and the values wait for that answer.
+	 * `keepStoredKey` is sent only after the user confirmed changing the address of a provider that has
+	 * a key; without it the SDK refuses such a save and the values wait for that answer. Confirming does
+	 * not move a saved key bound to the old address. Environment and settings keys follow, and so does a
+	 * saved key with no bound address (for example, one saved before keys were bound).
 	 */
 	async function saveEndpoint(provider: string, values: Record<string, string>, keepStoredKey = false) {
 		setEndpoint(previous =>
@@ -445,12 +453,13 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 				catalogRefreshed: outcome.value.catalogRefreshed,
 				...(outcome.value.catalogStatus ? { catalogStatus: outcome.value.catalogStatus } : {}),
 				...(outcome.value.shadowedBy ? { shadowedBy: outcome.value.shadowedBy } : {}),
+				...(keepStoredKey ? { rebound: true as const } : {}),
 			};
 		});
 		if (outcome && "value" in outcome) setProvidersRevision(value => value + 1);
 	}
 
-	/** The user kept the stored key where it is: the refused values are dropped, the form keeps them. */
+	/** The user kept the current address: the refused values are dropped, the form keeps them. */
 	function cancelEndpointRebind(provider: string) {
 		setEndpoint(previous => (previous?.provider === provider ? { ...previous, rebind: undefined } : previous));
 	}
@@ -515,8 +524,8 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 
 	/**
 	 * `provider` is the id the add writes: the preset's provider, or the custom short name. An add
-	 * refused because a key would follow the provider to another address keeps `send` (with the key
-	 * the user pasted) only until it is answered: Continue sends exactly that request again with
+	 * refused because the provider has a key for another address keeps `send` (with the key
+	 * the user pasted) only until it is answered: confirming sends exactly that request again with
 	 * `keepStoredKey`, so a later edit of the form can't take the confirmation with it.
 	 */
 	async function addProvider(

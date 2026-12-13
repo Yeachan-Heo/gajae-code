@@ -412,7 +412,7 @@ export function EndpointMethod({
 	row: ProviderRow;
 	state: ProviderEndpointState | null;
 	locked: boolean;
-	/** `keepStoredKey` only once the user chose to keep the stored key for the new address. */
+	/** `keepStoredKey` only once the user confirmed changing the address of a provider that has a key. */
 	onSave(values: Record<string, string>, keepStoredKey?: boolean): void;
 	/** Drops a save that waits on that choice. */
 	onCancelRebind?(): void;
@@ -425,7 +425,7 @@ export function EndpointMethod({
 	const rebindId = useId();
 	const rebind = state?.rebind;
 	useEffect(() => {
-		// The question takes focus, never the button that moves the key.
+		// The question takes focus, never the button that confirms the change.
 		if (rebind) showQuestion(rebindId);
 	}, [rebind, rebindId]);
 	const heading = useRef<HTMLHeadingElement>(null);
@@ -478,7 +478,7 @@ export function EndpointMethod({
 							spellCheck={false}
 							placeholder={field.placeholder}
 							value={values[field.id] ?? ""}
-							// While the stored-key question is open, Keep sends exactly the values it was asked about.
+							// While the question is open, confirming sends exactly the values it was asked about.
 							disabled={locked || saving || !!rebind}
 							required={field.required}
 							aria-invalid={error ? true : undefined}
@@ -542,6 +542,10 @@ export function EndpointMethod({
 					</p>
 					{/* The save stands; this only says why its models aren't listed yet. */}
 					{state.catalogStatus && <p className="provider-hint">{catalogStatusText(state.catalogStatus)}</p>}
+					{/* Only a saved key can be tied to the old address; environment and settings keys follow. */}
+					{state.rebound && row.credentialKinds.includes("api_key") && (
+						<p className="provider-field-note">{t("providers.endpointRebindSaved", { name: row.name })}</p>
+					)}
 					{state.shadowedBy === "env" && (
 						<p className="provider-field-note" role="status">
 							{t("providers.endpointShadowed", {

@@ -494,10 +494,13 @@ export type DesktopAuthErrorCode =
 	/** The provider needs a key that resolves before this endpoint can be saved; nothing was written. */
 	| "credential_required"
 	/**
-	 * The change saves the provider at another origin while a key would follow it there (a stored or
-	 * environment key, a runtime key, or a key or header in its settings). Repeating the same request
+	 * The change saves the provider at another origin while it has a key for the current one (a stored
+	 * or environment key, a runtime key, or a key or header in its settings). Repeating the same request
 	 * with `keepStoredKey: true` confirms it; this applies to `provider.endpoint.set`,
-	 * `provider.preset.add` and `provider.custom.add`. Nothing was written.
+	 * `provider.preset.add` and `provider.custom.add`. Nothing was written. Confirming does not move a
+	 * saved key bound to the old address. On an endpoint change the others follow, including a saved key
+	 * with no bound address. An add writes a new entry: a pasted key replaces the saved one, and without
+	 * one only an environment key or a saved key not bound to another address is used at the new address.
 	 */
 	| "credential_rebind_required"
 	/** The saved endpoint has a form the app can't change (a URL with a query); models.yml is edited by hand. */
@@ -577,7 +580,7 @@ export interface DesktopPresetAddInput {
 	/** Only, and then required, for a preset with `requiresBaseUrl`. */
 	baseUrl?: string;
 	replace?: boolean;
-	/** Send the provider's current key to the new address too, after the user confirmed it. */
+	/** The user confirmed the add at another address than the one the provider has a key for. */
 	keepStoredKey?: boolean;
 }
 export interface DesktopCustomProviderInput {
@@ -598,14 +601,14 @@ export interface DesktopCustomProviderInput {
 	discover?: boolean;
 	/** Replace a custom provider with the same id. */
 	replace?: boolean;
-	/** Send the provider's current key to the new address too, after the user confirmed it. */
+	/** The user confirmed the add at another address than the one the provider has a key for. */
 	keepStoredKey?: boolean;
 }
 /** `provider.endpoint.set` parameters. */
 export interface DesktopEndpointSetInput {
 	provider: string;
 	values: Record<string, string>;
-	/** Send the provider's current key to the new endpoint's origin too, after the user confirmed it. */
+	/** The user confirmed the change to another origin than the one the provider has a key for. */
 	keepStoredKey?: boolean;
 }
 /**
