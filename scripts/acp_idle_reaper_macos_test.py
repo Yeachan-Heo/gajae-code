@@ -220,12 +220,13 @@ class SafetyTests(unittest.TestCase):
         kernel.terminate.assert_not_called()
 
     def mock_fence(self, events):
-        self.enterContext(patch.object(os, 'open', return_value=123))
+        paths = [reaper.STATE / f'{kind}-admission.lock' for kind in ('settlement', 'chat')]
+        self.enterContext(patch.object(os, 'open', side_effect=lambda path, _: 123 + paths.index(path)))
         self.enterContext(patch.object(os, 'fstat', return_value=Mock(
             st_mode=reaper.stat.S_IFREG, st_uid=os.getuid(), st_nlink=1)))
-        self.enterContext(patch.object(os, 'close', side_effect=lambda _: events.append('release')))
+        self.enterContext(patch.object(os, 'close', side_effect=lambda fd: events.append(('release', fd))))
         return self.enterContext(patch.object(reaper.fcntl, 'flock',
-                                              side_effect=lambda *_: events.append('lock')))
+                                              side_effect=lambda fd, _: events.append(('lock', fd))))
 
     def test_final_live_check_after_settlement_and_inspection(self):
         baseline = reaper.Proof(b'original', (), ('inode',), (1000, 1000), 1)
@@ -237,7 +238,8 @@ class SafetyTests(unittest.TestCase):
                       {'places': [DONE, DONE]}, {'places': [DONE]}):
             kernel = Mock()
             kernel.terminate.side_effect = lambda _: events.append('dispatch') or 0
-            reaper.select.kqueue.return_value.control.return_value = []
+            reaper.select.kqueue.return_value.control.side_effect = (
+                lambda *args: events.append('wait') if args[-1] == 20 else [])
             events.clear()
             def show(*args):
                 self.assertEqual(args, ('agent', 'show', 'orca_session_id:' + SESSION))
@@ -258,9 +260,11 @@ class SafetyTests(unittest.TestCase):
                     with self.assertRaisesRegex(reaper.Unverified, 'agent_changed'):
                         reaper.reap(*args)
                     kernel.terminate.assert_not_called()
-                lock.assert_called_with(123, reaper.fcntl.LOCK_EX | reaper.fcntl.LOCK_NB)
-                self.assertEqual(events, ['show', 'inspect', 'refresh', 'inspect', 'lock', 'refresh', 'show']
-                                 + (['dispatch'] if final == {'places': [DONE]} else []) + ['release'])
+                lock.assert_called_with(124, reaper.fcntl.LOCK_EX | reaper.fcntl.LOCK_NB)
+                self.assertEqual(events, ['show', 'inspect', 'refresh', 'inspect', ('lock', 123),
+                                          ('lock', 124), 'inspect', 'show']
+                                 + (['dispatch', 'wait'] if final == {'places': [DONE]} else [])
+                                 + [('release', 124), ('release', 123)])
 
     def test_settlement_starting_during_revalidation_blocks_dispatch(self):
         clear = b'PID\tStatus\tLabel\n'
@@ -268,10 +272,12 @@ class SafetyTests(unittest.TestCase):
         lock = self.mock_fence(events)
         baseline = reaper.Proof(b'original', (), ('inode',), (1000, 1000), 1)
         for reason in ('settlement_automation_active', 'settlement_launchd_active',
-                       'settlement_automation_unverified', 'settlement_launchd_unverified', 'busy'):
+                       'settlement_automation_unverified', 'settlement_launchd_unverified', 'busy', 'chat_busy'):
             events.clear()
             if reason == 'busy':
                 lock.side_effect = BlockingIOError('busy')
+            elif reason == 'chat_busy':
+                lock.side_effect = [None, BlockingIOError('chat_busy')]
             kernel = Mock()
             launch = clear + (b'99\t0\tclosing\n' if reason == 'settlement_launchd_active' else b'')
             if reason == 'settlement_launchd_unverified':
@@ -285,25 +291,52 @@ class SafetyTests(unittest.TestCase):
                 {'orphanCount': 0, 'automations': [{'id': 'id', 'name': 'closing'}]},
                 {'runs': [] if reason.startswith('settlement_launchd') else [run]},
             ])
+            def snapshot(rpc):
+                inv = inventory()
+                if events:
+                    inv.pinned, inv.active, inv.unmapped, inv.settlement_running = reaper.automation_state(rpc)
+                return inv
+
             with self.subTest(reason=reason), patch.multiple(
-                    reaper, inventory=Mock(return_value=inventory()), processes=Mock(),
+                    reaper, inventory=Mock(side_effect=snapshot), processes=Mock(),
                     applications=Mock(return_value=({42: SESSION}, {})),
                     transcripts=Mock(return_value={42: ('fd',)}),
                     inspect=Mock(return_value=(baseline, (1,))),
                     command=Mock(side_effect=[(0, clear), (0, clear), (0, launch)])):
-                with self.assertRaisesRegex(BlockingIOError if reason == 'busy' else reaper.Unverified, reason):
+                with self.assertRaisesRegex(BlockingIOError if reason.endswith('busy') else reaper.Unverified, reason):
                     reaper.reap(kernel, call, 42, SESSION, baseline, (1,), None, OMP, 1800, time.monotonic() + 60)
-                self.assertEqual(events[-1], 'release')
+                self.assertEqual(events[-1], ('release', 123))
                 kernel.terminate.assert_not_called()
 
-    def test_apply_requires_unambiguous_settlement_clearance(self):
+    def test_missing_chat_fence_aborts_apply_without_dispatch(self):
+        kernel = Mock()
+        proof = reaper.Proof(b'original', (), ('inode',), (1000, 1000), 1)
+        events = []
+        self.mock_fence(events)
+        with patch.object(os, 'open', side_effect=[123, FileNotFoundError()]), patch.multiple(
+                reaper, inventory=Mock(return_value=inventory()), processes=Mock(), SAMPLE=0,
+                applications=Mock(return_value=({42: SESSION}, reaper.Counter())),
+                transcripts=Mock(return_value={42: ('fd',)}), settlement_clear=Mock(),
+                automation_state=Mock(return_value=(set(), set(), False, False)),
+                inspect=Mock(return_value=(proof, (1,)))):
+            report = reaper.sweep(kernel, Mock(return_value={'places': [DONE]}), None, OMP,
+                                  1800, 1, time.monotonic() + 60)
+        self.assertEqual(report['abort'], 'apply_unverified')
+        self.assertEqual(events, [('lock', 123), ('release', 123)])
+        kernel.terminate.assert_not_called()
+
+    def test_apply_requires_unambiguous_admission_clearance(self):
         for options in [('--apply',), ('--apply', '--dry-run'), ('--app',),
                         ('--apply', '--settlement-clear-for', '60'),
-                        ('--apply', '--settlement-fenced', '--settlement-clear-for', '301')]:
+                        ('--apply', '--settlement-fenced', '--settlement-clear-for', '60'),
+                        ('--apply', '--chat-fenced', '--settlement-clear-for', '60'),
+                        ('--apply', '--chat-fenced', '--settlement-fenced', '--settlement-clear-for', '301')]:
             with self.subTest(options=options):
                 with patch('sys.stderr'), self.assertRaises(SystemExit) as error:
                     reaper.parse_args(options)
                 self.assertEqual(error.exception.code, 2)
+        self.assertTrue(reaper.parse_args(['--apply', '--chat-fenced', '--settlement-fenced',
+                                          '--settlement-clear-for', '60']).apply)
 
 
 if __name__ == '__main__':

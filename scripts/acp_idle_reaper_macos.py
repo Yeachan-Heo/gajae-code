@@ -476,15 +476,15 @@ def quiet(before, after):
 
 
 @contextmanager
-def settlement_fence():
-    # Provisioned by the scheduler, never by the reaper. All producers must
+def admission_fence(kind):
+    # Provisioned by the producers, never by the reaper. All producers must
     # hold LOCK_SH on this stable inode from before admission through completion.
-    path = STATE / 'settlement-admission.lock'
+    path = STATE / f'{kind}-admission.lock'
     fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         info = os.fstat(fd)
         require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
-                and info.st_nlink == 1, 'settlement_fence_unverified')
+                and info.st_nlink == 1, f'{kind}_fence_unverified')
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield
     finally:
@@ -540,21 +540,23 @@ def reap(kernel, call, pid, session, baseline, cpu, root, omp, idle, deadline):
         settlement_clear(inv, deadline)
         proof, after = inspect(kernel, inv, processes(), pid, session, open_file, omp, idle)
         require(proof == baseline and quiet(cpu, after), 'revalidation_changed')
-        # A snapshot alone cannot exclude a start during the last agent RPC.
-        with settlement_fence():
-            inv.pinned, inv.active, inv.unmapped, inv.settlement_running = automation_state(call)
+        # A turn could have started and finished before we acquired both fences.
+        # Refresh the full proof under exclusion and hold it through exit observation.
+        with admission_fence('settlement'), admission_fence('chat'):
+            inv = inventory(call)
             settlement_clear(inv, deadline)
-            inv.activity(session, time.time(), idle)
+            proof, after = inspect(kernel, inv, processes(), pid, session, open_file, omp, idle)
+            require(proof == baseline and quiet(cpu, after), 'revalidation_changed')
             verify_live_agent(call, session, baseline.activity[1])
             require(not queue.control(None, 1, 0) and time.monotonic() < deadline,
                     'process_exited_or_clearance_expired')
             error = kernel.terminate(proof.identity)
-        if error:
-            return error, False
-        try:
-            return 0, bool(queue.control(None, 1, 20))
-        except OSError:
-            return 0, False  # Signal accepted; no retry if exit can't be observed.
+            if error:
+                return error, False
+            try:
+                return 0, bool(queue.control(None, 1, 20))
+            except OSError:
+                return 0, False  # Signal accepted; no retry if exit can't be observed.
 
 
 def sweep(kernel, call, root, omp, idle, limit, deadline=None):
@@ -610,7 +612,7 @@ def sweep(kernel, call, root, omp, idle, limit, deadline=None):
                 error, gone = reap(kernel, call, pid, session, baseline, cpu, root, omp, idle, deadline)
             except Unverified as exc:
                 report.setdefault('revalidationSkipped', Counter())[str(exc)] += 1
-                if str(exc).startswith(('settlement_', 'inventory_command_')):
+                if str(exc).startswith(('settlement_', 'chat_fence_', 'inventory_command_')):
                     break
                 continue
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -649,7 +651,14 @@ def parse_args(argv=None):
                         help=f'confirm ALL settlement producers including launchd hold a shared flock on '
                              f'{STATE}/settlement-admission.lock before admission through completion, '
                              'without replacing the file. If unknown or unsupported, use dry-run only.')
+    parser.add_argument('--chat-fenced', action='store_true',
+                        help=f'confirm ALL ACP turn sources, including ordinary chats and resumes, hold '
+                             f'a shared flock on {STATE}/chat-admission.lock from before admission '
+                             'through completion without replacing the file, and recheck process liveness '
+                             'after acquiring it. If unknown or unsupported, use dry-run only.')
     args = parser.parse_args(argv)
+    if args.apply != args.chat_fenced:
+        parser.error('--apply and --chat-fenced must be used together')
     if args.apply != args.settlement_fenced:
         parser.error('--apply and --settlement-fenced must be used together')
     if args.idle_seconds <= 0:
