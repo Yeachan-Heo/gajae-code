@@ -272,6 +272,36 @@ describe("SessionManager managed append overflow recovery", () => {
 		expect(fs.readFileSync(sessionFile, "utf8")).toContain("never-written");
 	});
 
+	it("still latches a real I/O failure of the same rewrite", async () => {
+		const root = makeTempDir();
+		const cwd = path.join(root, "workspace");
+		fs.mkdirSync(cwd, { recursive: true });
+		const destination = SessionManager.managedDestination(cwd, path.join(root, "agent"));
+		if (destination.kind !== "managed") throw new Error("Expected managed destination");
+
+		const manager = SessionManager.create(cwd, destination);
+		manager.appendMessage({ role: "user", content: "never-written", timestamp: 1 });
+		const ioFailure = () => {
+			const error = new Error("EIO: i/o error, write") as NodeJS.ErrnoException;
+			error.code = "EIO";
+			throw error;
+		};
+		vi.spyOn(ManagedSessionDescendantStore.prototype, "replaceSync").mockImplementation(ioFailure);
+		vi.spyOn(ManagedSessionDescendantStore.prototype, "replaceExpectedIdentitySync").mockImplementation(ioFailure);
+		let initialError: unknown;
+		try {
+			await manager.ensureOnDisk();
+		} catch (err) {
+			initialError = err;
+		}
+		expect(initialError).toBeDefined();
+		expect(initialError).not.toBeInstanceOf(SessionNearLimitRewriteError);
+		// Only the near-limit refusal bypasses the latch; an uncertain write stays latched.
+		expect(manager.getLatchedPersistenceFailure()?.message).toContain("EIO");
+		vi.restoreAllMocks();
+		await manager.close().catch(() => {});
+	});
+
 	it("keeps the append near-limit contract when the recovery rewrite also overflows", async () => {
 		const root = makeTempDir();
 		const cwd = path.join(root, "workspace");
