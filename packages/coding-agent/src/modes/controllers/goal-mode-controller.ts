@@ -608,6 +608,12 @@ export class GoalModeController {
 	async #drop(force = false): Promise<void> {
 		if (force) {
 			const session = this.ctx.session;
+			const sessionId = session.sessionManager.getSessionId();
+			const cwd = session.sessionManager.getCwd();
+			const goal = session.getGoalModeState()?.goal;
+			const goalId = goal?.id;
+			const source = goal?.provenance?.source;
+			const runId = goal?.provenance?.source === "ultragoal" ? goal.provenance.runId : undefined;
 			const result = (await confirmInteractiveGoalStop(
 				() => this.ctx.session,
 				() =>
@@ -618,6 +624,16 @@ export class GoalModeController {
 				() => this.cancelContinuation(),
 			)) as { execution?: { turn?: string; ownedWork?: string } } | undefined;
 			if (!result || this.ctx.session !== session) return;
+			// Cleanup can outlive a switch on the same AgentSession. A successful drop clears the goal.
+			if (session.sessionManager.getSessionId() !== sessionId || session.sessionManager.getCwd() !== cwd) return;
+			const current = session.getGoalModeState()?.goal;
+			if (
+				current &&
+				(current.id !== goalId ||
+					current.provenance?.source !== source ||
+					(current.provenance?.source === "ultragoal" && current.provenance.runId !== runId))
+			)
+				return;
 			await this.exit({ reason: "dropped", silent: true });
 			if (result.execution?.turn === "stopped" && result.execution?.ownedWork === "stopped") {
 				this.ctx.showStatus("Goal dropped. Execution and its exact owned work stopped.");
