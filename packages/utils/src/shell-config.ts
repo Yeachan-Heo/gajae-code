@@ -140,6 +140,24 @@ function trustedHome(): string | undefined {
 	}
 }
 
+/** Windows' per-account application directories, below the account's home. */
+const WINDOWS_ACCOUNT_DIRECTORIES: ReadonlyMap<string, string> = new Map([
+	["APPDATA", "AppData\\Roaming"],
+	["LOCALAPPDATA", "AppData\\Local"],
+]);
+
+function windowsAccountDirectory(key: string): string | undefined {
+	const directory = WINDOWS_ACCOUNT_DIRECTORIES.get(key);
+	const home = directory && trustedHome();
+	return home ? path.win32.join(home, directory) : undefined;
+}
+
+/** Whether `value` names the account's own directory for `key`, rather than one the user moved it to. */
+function isWindowsAccountDirectory(key: string, value: string): boolean {
+	const own = windowsAccountDirectory(key);
+	return own !== undefined && path.win32.isAbsolute(value) && path.win32.relative(own, value) === "";
+}
+
 /**
  * Remove project-declared hook variables from a spawn environment in place.
  * If removing a home selector leaves `HOME` unset, provide the trusted account
@@ -171,11 +189,20 @@ export function projectSafeSpawnEnv(): Record<string, string> {
  * launching shell exported is kept under the rule of `projectDeclaredSpawnHookNames()`.
  * `PATH` is always kept: an exported one wins over the project's, and a project's
  * `PATH=$PATH:…` would otherwise count as dynamic and leave the process without any.
+ * On Windows, `APPDATA` and `LOCALAPPDATA` are also kept when they name the account's
+ * own directories, which many programs need. A moved one is dropped like any other
+ * value: a default in its place would win over the user's own `.env`.
  */
-export function withoutProjectEnv(env: Record<string, string | undefined>): Record<string, string | undefined> {
+export function withoutProjectEnv(
+	env: Record<string, string | undefined>,
+	platform: NodeJS.Platform = process.platform,
+): Record<string, string | undefined> {
 	const kept = { ...env };
 	const removed = projectDeclaredNames(kept, key => key !== "PATH");
-	for (const name of removed) delete kept[name];
+	for (const name of removed) {
+		if (platform === "win32" && isWindowsAccountDirectory(canonicalEnvKey(name), kept[name] ?? "")) continue;
+		delete kept[name];
+	}
 	if (!kept.HOME && removed.some(name => PROJECT_HOME_SPAWN_ENV.has(canonicalEnvKey(name)))) {
 		const home = trustedHome();
 		if (home !== undefined) kept.HOME = home;
@@ -324,18 +351,15 @@ export function projectSafeGoplsEnv(platform: NodeJS.Platform = process.platform
 	}
 	if (platform === "win32") {
 		const nameOf = (key: string) => Object.keys(env).find(name => canonicalEnvKey(name) === key) ?? key;
-		const home = trustedHome();
-		const accountDir = (name: string) => home && path.win32.join(home, "AppData", name);
 		const settings = dropped.get("APPDATA");
 		if (settings !== undefined) {
-			const own = accountDir("Roaming");
+			const own = windowsAccountDirectory("APPDATA");
 			if (own) env[nameOf("APPDATA")] = own;
 			// Another directory may have held a settings file, as `GOENV` does, unless the user's own `GOENV` decides.
-			const same = own && path.win32.isAbsolute(settings) && path.win32.relative(own, settings) === "";
-			if (!same && !env[nameOf("GOENV")]) lookupsOff = true;
+			if (!isWindowsAccountDirectory("APPDATA", settings) && !env[nameOf("GOENV")]) lookupsOff = true;
 		}
 		const cache = nameOf("LOCALAPPDATA");
-		const ownCache = accountDir("Local");
+		const ownCache = windowsAccountDirectory("LOCALAPPDATA");
 		if ((dropped.has("GOCACHE") || dropped.has("LOCALAPPDATA")) && !env[cache] && ownCache) env[cache] = ownCache;
 	}
 	if (lookupsOff) {
