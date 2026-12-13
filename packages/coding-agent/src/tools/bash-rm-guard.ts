@@ -1274,21 +1274,40 @@ function assign(assignment: Assignment, state: State, ctx: Context) {
 	state.vars.set(assignment.name, value);
 }
 
-function changeDirectory(simple: Simple, program: string, args: Word[], state: State, ctx: Context) {
-	const operands = args.filter(arg => !/^-[LPe@]+$/u.test(textOf(arg, state, ctx) ?? ""));
-	const targets =
-		program === "popd"
-			? [unknown()]
-			: operands.length === 0
-				? [literal(homeText(state, ctx))]
-				: expandWord(operands[0]!, state, ctx);
-	if (targets.some(target => target.text === undefined || target.text === "-" || target.globbed)) {
+function changeDirectory(simple: Simple, program: string, args: Word[], state: State, child: State, ctx: Context) {
+	let index = 0;
+	if (program === "cd") {
+		while (index < args.length) {
+			const option = textOf(args[index], state, ctx);
+			if (option === "--") {
+				index++;
+				break;
+			}
+			if (!/^-[LPe@]+$/u.test(option ?? "")) break;
+			index++;
+		}
+	}
+	// The shell expands argv before applying assignments local to the builtin.
+	const operand = args[index];
+	const targets = operand ? expandWord(operand, state, ctx) : [literal(homeText(child, ctx))];
+	if (program === "popd" || args.length > index + 1 || (!operand && program === "pushd")) {
 		state.cwdUnknown = true;
 		return;
 	}
+	// CDPATH search depends on which directories exist at execution time.
+	const search = isSet("CDPATH", child) && lookupVariable("CDPATH", child).some(value => value.text !== "");
 	const next = new Set<string>();
 	for (const target of targets) {
-		for (const cwd of state.cwds) next.add(ctx.pathApi.resolve(cwd, toHostPath(target.text!, ctx)));
+		if (!target.text || target.text === "-" || target.globbed) {
+			state.cwdUnknown = true;
+			return;
+		}
+		const dir = toHostPath(target.text, ctx);
+		if (search && !ctx.pathApi.isAbsolute(dir) && !/^\.\.?(?:\/|$)/u.test(target.text)) {
+			state.cwdUnknown = true;
+			return;
+		}
+		for (const cwd of state.cwds) next.add(ctx.pathApi.resolve(cwd, dir));
 	}
 	// Inside `cd dir && ...` the shell is in `dir`; after that chain `cd` may have failed.
 	if (simple.command.next === "&&") {
@@ -1311,7 +1330,8 @@ function applyEffects(simple: Simple, state: State, ctx: Context) {
 		for (const word of words.slice(start)) assign(assignmentOf(word)!, state, ctx);
 		return;
 	}
-	const [name, ...args] = unwrapWords(words.slice(index), state, ctx).words;
+	const unwrapped = unwrapWords(words.slice(start), state, ctx);
+	const [name, ...args] = unwrapped.words;
 	const program = textOf(name, state, ctx);
 	if (program === undefined) return;
 	const forget = (variable: string | undefined) => {
@@ -1341,7 +1361,7 @@ function applyEffects(simple: Simple, state: State, ctx: Context) {
 			inAt === -1 ? [unknown()] : args.slice(inAt + 1).flatMap(arg => expandWord(arg, state, ctx)),
 		);
 	} else if (program === "cd" || program === "pushd" || program === "popd") {
-		changeDirectory(simple, program, args, state, ctx);
+		changeDirectory(simple, program, args, state, unwrapped.child, ctx);
 	}
 }
 

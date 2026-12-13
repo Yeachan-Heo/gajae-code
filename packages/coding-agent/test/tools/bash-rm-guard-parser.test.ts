@@ -122,6 +122,24 @@ describe("recursive deletion preflight (parser only)", () => {
 		});
 	});
 
+	it.each(["cd --", "cd -L --"])("tracks the directory after %s", cd => {
+		const local = { ...options, cwd: sessionRoot };
+		expect(checkRecursiveDeletion(`${cd} "$HOME" && rm -rf work/repo`, local).block).toBe(true);
+		expect(checkRecursiveDeletion(`${cd} "$HOME" && rm -rf work/cache`, local).block).toBe(false);
+	});
+
+	it("treats CDPATH search as uncertain only for searchable directories", () => {
+		const search = { ...options, env: { ...options.env, CDPATH: home } };
+		expect(checkRecursiveDeletion("cd work && rm -rf repo", search).block).toBe(true);
+		expect(checkRecursiveDeletion("cd ./work && rm -rf repo", search).block).toBe(false);
+		expect(checkRecursiveDeletion("cd /tmp/work && rm -rf repo", search).block).toBe(false);
+		expect(checkRecursiveDeletion("CDPATH= cd work && rm -rf repo", search).block).toBe(false);
+	});
+
+	it.each(['CDPATH="$HOME" cd', 'CDPATH="$HOME"; cd'])("tracks shell search paths for %s", cd => {
+		expect(checkRecursiveDeletion(`${cd} -- work && rm -rf repo`, options).block).toBe(true);
+	});
+
 	it("checks the configured prefix in the same shell as the command", () => {
 		const prefixed = { ...options, prefix: "cd /home/agent &&" };
 		expect(checkRecursiveDeletion("rm -rf *", prefixed).block).toBe(true);
