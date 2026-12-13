@@ -130,6 +130,8 @@ Mutating tools require both startup opt-in and per-call consent:
 export GJC_COORDINATOR_MCP_MUTATIONS="sessions,questions,reports"
 ```
 
+Set these in the MCP host's `env` block, the launching shell, or a user or agent `.env`. The coordinator does not take the roots, the mutation classes, or `GJC_COORDINATOR_MCP_FORCE_STOP` from the `.env` of the project it starts in. Do not repeat them there: a host or shell value that file declares identically or through a variable reference is ignored, and the gate then stays closed. A user or agent `.env` value applies only when it is the value in effect.
+
 Every mutating MCP call that requires a caller key must include `allow_mutation: true` and the required caller-provided `idempotency_key`. The bridge durably binds the key to the tool and canonical arguments, serializes concurrent duplicates, replays the original bounded public response, and rejects reuse with different arguments as `idempotency_conflict`. `gjc_coordinator_report_status` also records a canonical report operation in the session ledger before terminal projection; after a process crash, retrying the identical key repairs the canonical projections and retained event delivery before reconstructing the committed report/turn response instead of creating a second report. A replay consults the durable receipt/canonical report before revalidating mutable evidence paths, so deleting or renaming an evidence file cannot invalidate an already committed retry.
 
 `gjc_coordinator_start_session` uses SDK lifecycle control with the configured typed GJC selector. `gjc setup hermes` writes `gjc --worktree` by default:

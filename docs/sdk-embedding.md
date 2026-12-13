@@ -448,7 +448,9 @@ auth catalog (`getProviderAuthDescriptor`): `displayName`, `category`
 `methods` and `desktopHidden?`. `methods` says how the provider registers:
 
 - `signIn` (`browser`, `device`, `key-page`, `email-code`; `manualCodeFallback`
-  when a pasted code can replace the browser callback);
+  when a pasted code can replace the browser callback, `manualCodeOnly` when
+  the sign-in has no callback and finishes only with the pasted code, as for
+  `glm-zcode`);
 - `apiKey` (`required`, `validates`, `envVars`, and `replacesSignIn` when the
   provider also signs in). It is absent where a stored key is never used:
   `openai-codex`, `openai-codex-device`,
@@ -474,7 +476,7 @@ paths, endpoint replies and exception text are not included.
 
 | Operation | Input | Result |
 | --- | --- | --- |
-| `provider.presets.list` | `{}` | `[{ id, name, description, compatibility, baseUrl, requiresBaseUrl, needsKey, keyStored, provider, configured }]` |
+| `provider.presets.list` | `{}` | `[{ id, name, description, compatibility, baseUrl, requiresBaseUrl, needsKey, keyStored, provider, configured, configuredBaseUrl }]` |
 | `provider.preset.add` | `{ presetId, apiKey?, baseUrl?, replace?, keepStoredKey? }` | `{ provider, saved, credential, catalogRefreshed, catalogStatus? }` |
 | `provider.custom.add` | `{ id, compatibility, api?, baseUrl, apiKey, models?, discover?, replace?, keepStoredKey? }` | `{ provider, saved, credential, catalogRefreshed, catalogStatus? }` |
 | `provider.endpoint.get` | `{ provider }` | `{ provider, fields, values, source, keyless? }` |
@@ -500,6 +502,9 @@ paths, endpoint replies and exception text are not included.
   while `needsKey` is true. `credential`
   reports `stored` when a stored key is used, and `unverified` when the store
   could not be read to tell. `baseUrl` is accepted only for presets with `requiresBaseUrl`.
+  `configuredBaseUrl` is the address models.yml holds for a configured preset
+  (without userinfo, query or fragment, as `endpoint.get` returns it), so a
+  client can prefill it after a reload; null otherwise.
 - Custom ids cannot be built-in, preset or catalog ids; a custom id that only
   `models.yml` declares can be replaced. No add or endpoint write touches an id
   an active extension provides (with or without models, even if `models.yml`
@@ -559,11 +564,13 @@ paths, endpoint replies and exception text are not included.
   provider's catalog from its (new) address, so a cached row from its previous
   address or an earlier failed attempt cannot stand in for it; the fetch also
   rewrites the shared model cache other sessions and the terminal read.
-  `catalogRefreshed` is true only when that fetch succeeded (or, for a provider
-  without discovery state, the provider lists models); otherwise the save still
-  stands and `catalogStatus` says why: `unreachable` (no answer), `unauthenticated`
-  (no accepted key), `empty` (no models), `stale` (fetch failed, an earlier list
-  remains) or `config_error`. Refusal messages are written for people and name
+  `catalogRefreshed` is true only when that fetch succeeded and listed models.
+  A provider discovered through its bundled descriptor keeps no discovery state:
+  only a fetch from its configured address counts, never its bundled entries or
+  a cached list (a provider with no discovery at all counts its listed models).
+  Otherwise the save still stands and `catalogStatus` says why: `unreachable`
+  (no answer), `unauthenticated` (no accepted key), `empty` (it answered with no
+  models), `stale` (fetch failed, an earlier list remains) or `config_error`. Refusal messages are written for people and name
   no request fields.
 - `preset.add`, `custom.add` and `endpoint.set` share one rule: saving a
   provider at another origin than its current one, while anything would send

@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { Agent, type AgentEvent, type AgentToolContext } from "@gajae-code/agent-core";
 import type { AssistantMessage } from "@gajae-code/ai";
 import { getBundledModel } from "@gajae-code/ai/models";
+import { AsyncJobManager } from "@gajae-code/coding-agent/async/job-manager";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import type { LoadedSubskillActivation } from "@gajae-code/coding-agent/extensibility/gjc-plugins/types";
@@ -60,6 +61,7 @@ describe("AgentSession deep-interview continuation", () => {
 		if (!model) throw new Error("Expected built-in anthropic model to exist");
 		sessionManager = SessionManager.inMemory(tempDir.path());
 		session = new AgentSession({
+			ownedAsyncJobManager: new AsyncJobManager({ onJobComplete: () => {} }),
 			agent: new Agent({
 				getApiKey: provider => `${provider}-test-key`,
 				initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
@@ -144,6 +146,45 @@ describe("AgentSession deep-interview continuation", () => {
 			.map(message => JSON.stringify(message.content))
 			.filter(content => content.includes("goal is still active and uncleared"));
 	}
+
+	it("awaited work does not spend workflow Stop nudges or reinterpret a checkpoint as abandoned", async () => {
+		await activateWorkflow("deep-interview");
+		await emitSkillPromptStart("deep-interview");
+		setActiveGoal();
+		session.setCheckpointState({
+			checkpointMessageCount: 0,
+			checkpointEntryId: null,
+			startedAt: new Date().toISOString(),
+		});
+		const manager = session.getAsyncJobManager()!;
+		session.yieldQueue.register<{ generation: string }>("async-result", {
+			build: entries => {
+				for (const entry of entries) manager.releaseDeliveryClaim(entry.generation);
+				return null;
+			},
+		});
+		const done = Promise.withResolvers<string>();
+		const id = manager.register(
+			"bash",
+			"dependency",
+			({ signal }) => {
+				signal.addEventListener("abort", () => done.resolve("cancelled"), { once: true });
+				return done.promise;
+			},
+			{ await: true },
+		);
+		const stop = vi.spyOn(skillState, "buildSkillStopOutput");
+		const continuation = vi.spyOn(session.agent, "continue").mockResolvedValue();
+		await emitAssistantStop(100);
+		await emitAssistantStop(101);
+		expect(stop).not.toHaveBeenCalled();
+		expect(continuation).not.toHaveBeenCalled();
+		expect(developerReminders()).toEqual([]);
+		expect(goalReminders()).toEqual([]);
+		expect(session.getCheckpointState()).toBeDefined();
+		manager.cancel(id);
+		await manager.getJob(id)!.promise;
+	});
 
 	it("schedules one wake for an empty non-admitted steer fallback", async () => {
 		const wake = Promise.withResolvers<void>();

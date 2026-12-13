@@ -30,8 +30,24 @@ describe("GPT-6.2 model matcher", () => {
 			expect(isGpt62Model({ id: "gpt-6.1-astra" })).toBe(false);
 		});
 
-		it("rejects gpt-6.3", () => {
-			expect(isGpt62Model({ id: "gpt-6.3-astra" })).toBe(false);
+		it("matches gpt-6.3-astra including provider and display-name forms", () => {
+			for (const id of ["gpt-6.3-astra", "openai/gpt-6.3-astra", "GPT_6_3_ASTRA", "gpt-6.3-astra-fast"]) {
+				expect(isGpt62Model({ id })).toBe(true);
+			}
+			expect(isGpt62Model({ id: "custom", name: "GPT 6.3 Astra" })).toBe(true);
+		});
+
+		it("rejects unreleased 6.3 variants and adjacent versions", () => {
+			for (const id of [
+				"gpt-6.3-sol",
+				"gpt-6.3-luna",
+				"gpt-6.3",
+				"gpt-6.4-astra",
+				"gpt-6.30-astra",
+				"gpt-6.3-astral",
+			]) {
+				expect(isGpt62Model({ id })).toBe(false);
+			}
 		});
 
 		it("rejects gpt-6-astra (missing .2)", () => {

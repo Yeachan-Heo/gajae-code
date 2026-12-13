@@ -216,12 +216,35 @@ const daemonArgs = {
 export const PUBLIC_COMMANDS: readonly PublicCommandDescriptor[] = [
 	node("sdk", {
 		description: "Discover SDK transports, sessions, search, spawn and advisory guides.",
-		children: ["serve", "broker", "search", "spawn", "session", "guides"],
+		children: ["serve", "broker", "search", "spawn", "session", "model", "guides"],
 		syntax: "<command>",
 		constraints: [
 			"A public child command is required unless requesting help or root evidence retrieval.",
 			"Evidence retrieval is exclusive with help, operation arguments and operation flags; duplicate selectors are invalid.",
 		],
+	}),
+	node("sdk model", {
+		description: "Read-only model selector preflight; no authentication or network checks.",
+		children: ["resolve"],
+		syntax: "<command>",
+	}),
+	node("sdk model resolve", {
+		description: "Resolve a session model selector without creating a session or writing files.",
+		args: { selector: argument("Session model selector; overrides the profile default.", { required: false }) },
+		flags: {
+			"agent-dir": agentDir,
+			cwd: stringFlag("Working directory for read-only scoped settings."),
+			profile: stringFlag("Model preset/profile name, as in session.create modelPreset."),
+		},
+		syntax: "[selector] [--profile <name>] [--agent-dir <dir>] [--cwd <dir>] --json",
+		constraints: [
+			"Supply a selector or --profile. An explicit selector overrides the profile default.",
+			"Semantic resolution only: credentials, provider availability and inference are not checked.",
+			"Missing cache evidence or credential-dependent profile fallback returns unverified, not unknown_selector.",
+			"Fuzzy and multiple matches retain the session resolver's deterministic choice and report candidates.",
+			"Cache snapshots are bounded to two 32 MiB reads; SIGINT/SIGTERM cancel without writes.",
+		],
+		example: "gjc sdk model resolve openai/gpt-4o --json",
 	}),
 	node("sdk serve", {
 		description: "Relay SDK frames over stdio or a Unix socket.",

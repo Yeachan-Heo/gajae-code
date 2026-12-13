@@ -2,10 +2,10 @@ import { expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
-import type { AgentSideConnection } from "@agentclientprotocol/sdk";
 import { waitForCondition } from "../../utils/test/helpers/wait-for";
 import packageJson from "../package.json" with { type: "json" };
 import { AcpAgent, acpRequestFailure } from "../src/modes/acp/acp-agent";
+import type { AcpClientPeer } from "../src/modes/acp/acp-connection";
 import { AcpSdkAdapter, type AcpSdkAdapterError, acpMcpLaunchFailure } from "../src/sdk/acp";
 import { writeBrokerDiscovery } from "../src/sdk/broker/discovery";
 import { lifecycleRequestTimeoutMs } from "../src/sdk/broker/startup-budget";
@@ -1313,7 +1313,7 @@ test("the production ACP MCP launch path preserves broker admission timeout fail
 			{
 				signal: controller.signal,
 				closed: Promise.withResolvers<void>().promise,
-			} as unknown as AgentSideConnection,
+			} as unknown as AcpClientPeer,
 			{ agentDir },
 		);
 		await agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
