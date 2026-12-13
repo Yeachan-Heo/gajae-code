@@ -386,7 +386,6 @@ import {
 	buildGjcRuntimeSessionEnv,
 	clearPendingGoalModeRequest,
 	consumePendingGoalModeRequest,
-	peekPendingGoalModeRequest,
 } from "../gjc-runtime/goal-mode-request";
 import {
 	isMemoryGuardClaimsLease,
@@ -419,7 +418,7 @@ import {
 	relocateCoordinatorRuntimeStateForRescope,
 	UNPROVEN_TOOL_LABEL,
 } from "../gjc-runtime/session-state-sidecar";
-import { cancelUltragoalRun, isUltragoalRunHeld, readUltragoalPlan } from "../gjc-runtime/ultragoal-runtime";
+import { cancelUltragoalRun, isUltragoalRunHeld } from "../gjc-runtime/ultragoal-runtime";
 import {
 	isWorkflowRecoveryStalled,
 	projectLatestRalplanRun,
@@ -10686,6 +10685,7 @@ export class AgentSession {
 					) {
 						this.#scheduleAgentContinue({
 							generation: maintenanceGeneration,
+							shouldContinue: () => !this.#goalContinuationHeld(),
 							skipCompactionCheck: true,
 							resourceRunId: activePromptHandle,
 							maintenanceContinuation: true,
@@ -11694,10 +11694,16 @@ export class AgentSession {
 		remoteInput?: boolean,
 		humanStopGeneration = this.#humanGoalStopGeneration,
 	): Promise<boolean> {
-		if (humanStopGeneration !== this.#humanGoalStopGeneration) return false;
+		const revoked = () => {
+			if (humanStopGeneration !== this.#humanGoalStopGeneration) return true;
+			if (!this.#goalContinuationHeld()) return false;
+			if (this.agent.hasQueuedMessages()) this.#scheduleQueuedDelivery();
+			return true;
+		};
+		if (revoked()) return false;
 		this.#stripOverflowFailedTurnForRetry();
 		const snapshot = await this.#compactionStateSnapshot();
-		if (humanStopGeneration !== this.#humanGoalStopGeneration) return false;
+		if (revoked()) return false;
 		if (
 			snapshot.goal?.status === "paused" &&
 			!snapshot.queuedMessages &&
@@ -11708,6 +11714,7 @@ export class AgentSession {
 		}
 		if (this.#isResumableAgentTail()) {
 			this.#scheduleAgentContinue({
+				shouldContinue: () => !revoked(),
 				delayMs: 100,
 				generation,
 				suppressPredecessorAgentEnd: true,
@@ -11749,7 +11756,7 @@ export class AgentSession {
 		remoteInput?: boolean,
 		humanStopGeneration = this.#humanGoalStopGeneration,
 	): void {
-		const revoked = () => humanStopGeneration !== this.#humanGoalStopGeneration;
+		const revoked = () => humanStopGeneration !== this.#humanGoalStopGeneration || this.#goalContinuationHeld();
 		if (revoked()) return;
 		// Counted like every other continuation scheduler, so the terminal that scheduled this one knows the
 		// turn is not over and publishes no recap before the continuation's own terminal does.
@@ -17974,16 +17981,7 @@ export class AgentSession {
 			}
 		};
 		try {
-			durable ||=
-				!!retry ||
-				isUltragoalRunHeld(cwd, sessionId) ||
-				!!(await readUltragoalPlan(cwd, sessionId)) ||
-				!!(await peekPendingGoalModeRequest(cwd, sessionId));
-			if (durable) {
-				await cancelUltragoalRun(cwd, sessionId, confirmation, retry ? undefined : onCommit);
-			} else {
-				onCommit();
-			}
+			durable = await cancelUltragoalRun(cwd, sessionId, confirmation, durable, retry ? undefined : onCommit);
 		} catch (error) {
 			// Only our successful commit can authorize teardown, never a pre-existing file.
 			if (!abortResult && !retry) {
@@ -22703,7 +22701,9 @@ export class AgentSession {
 		try {
 			const goalState = this.getGoalModeState();
 			const goal = goalState?.goal;
-			if (goal) snapshot.goal = { objective: goal.objective, status: goal.status, enabled: goalState.enabled };
+			if (goal && !this.#goalContinuationHeld()) {
+				snapshot.goal = { objective: goal.objective, status: goal.status, enabled: goalState.enabled };
+			}
 		} catch (error) {
 			logger.warn("Failed to read goal state for compaction snapshot", {
 				error: error instanceof Error ? error.message : String(error),
@@ -28972,6 +28972,7 @@ export class AgentSession {
 			if (promoted) {
 				// Retry on the promoted (larger) model without compacting
 				this.#scheduleAgentContinue({
+					shouldContinue: () => !this.#goalContinuationHeld(),
 					delayMs: 100,
 					generation,
 					suppressPredecessorAgentEnd: true,

@@ -1,12 +1,14 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as crypto from "node:crypto";
+import { lstatSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { logger } from "@gajae-code/utils";
 import type { WorkflowHudSummary } from "../skill-state/active-state";
 import { buildUltragoalHudSummary as buildWorkflowUltragoalHudSummary } from "../skill-state/workflow-hud";
 import { renderCliWriteReceipt } from "./cli-write-receipt";
-import { DEFAULT_ULTRAGOAL_OBJECTIVE } from "./goal-mode-request";
-import { humanCancellationPath, isUltragoalRunHeld } from "./ultragoal-cancellation";
+import { DEFAULT_ULTRAGOAL_OBJECTIVE, peekPendingGoalModeRequest } from "./goal-mode-request";
+import { cancellationEvidenceExists, humanCancellationPath, isUltragoalRunHeld } from "./ultragoal-cancellation";
 
 export { isUltragoalRunHeld } from "./ultragoal-cancellation";
 
@@ -709,6 +711,20 @@ export function recordUltragoalHumanBlockedAskAnswered(input: HumanBlockedAskRec
 	);
 }
 
+// Capture before asynchronous brief/review work. Atomic replacement changes the
+// file identity without requiring readers to parse or follow workspace files.
+const publicationFence = new AsyncLocalStorage<string>();
+
+function publicationPath(cwd: string, sessionId: string): string {
+	return path.join(path.dirname(humanCancellationPath(cwd, sessionId)), "publication-generation.json");
+}
+
+function publicationGeneration(cwd: string, sessionId: string): string {
+	const file = publicationPath(cwd, sessionId);
+	const stat = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+	return `${file}:${stat?.ino}:${stat?.ctimeNs}`;
+}
+
 export async function writePlan(
 	cwd: string,
 	plan: UltragoalPlan,
@@ -719,9 +735,13 @@ export async function writePlan(
 	const resolvedSessionId =
 		sessionId?.trim() || resolveGjcSessionForWrite(cwd, { envSessionId: process.env.GJC_SESSION_ID }).gjcSessionId;
 	if (!options.lockHeld) {
-		return withUltragoalPlanOwnership(cwd, resolvedSessionId, () =>
-			writePlan(cwd, plan, resolvedSessionId, { lockHeld: true }),
-		);
+		const generation = publicationFence.getStore() ?? publicationGeneration(cwd, resolvedSessionId);
+		return withUltragoalPlanOwnership(cwd, resolvedSessionId, () => {
+			if (generation !== publicationGeneration(cwd, resolvedSessionId)) {
+				throw new Error("Goal stopped before Ultragoal publication. Start a new run.");
+			}
+			return writePlan(cwd, plan, resolvedSessionId, { lockHeld: true });
+		});
 	}
 	if (isUltragoalRunHeld(cwd, resolvedSessionId)) {
 		throw new Error("Ultragoal is held. Confirm /goal drop --force interactively to abandon the run.");
@@ -1252,9 +1272,23 @@ export async function cancelUltragoalRun(
 	cwd: string,
 	sessionId: string,
 	confirmation: { eventId: string; cancelledAt: string; audited: boolean },
+	durable: boolean,
 	onCommit?: () => void,
-): Promise<void> {
-	await withUltragoalPlanOwnership(cwd, sessionId, async () => {
+): Promise<boolean> {
+	const committed = await withUltragoalPlanOwnership(cwd, sessionId, async () => {
+		// A first writer either published before this lock or must observe the
+		// replacement generation. An inline stop must not hold future runs.
+		if (
+			onCommit &&
+			!durable &&
+			!isUltragoalRunHeld(cwd, sessionId) &&
+			!cancellationEvidenceExists(getUltragoalPaths(cwd, sessionId).goalsPath) &&
+			!(await peekPendingGoalModeRequest(cwd, sessionId))
+		) {
+			await writeJsonAtomic(publicationPath(cwd, sessionId), { generation: confirmation.eventId }, { cwd });
+			onCommit();
+			return false;
+		}
 		// Only the live host can distinguish a first confirmation from cleanup retry.
 		const holdPath = humanCancellationPath(cwd, sessionId);
 		const { eventId, cancelledAt } = confirmation;
@@ -1287,8 +1321,10 @@ export async function cancelUltragoalRun(
 			},
 			{ cwd },
 		);
+		return true;
 	});
-	await reconcileUltragoalState(cwd, undefined, sessionId, true);
+	if (committed) await reconcileUltragoalState(cwd, undefined, sessionId, true);
+	return committed;
 }
 
 function emptyCounts(): Record<UltragoalGoalStatus, number> {
@@ -1440,6 +1476,8 @@ export async function createUltragoalPlan(input: {
 	validationBatches?: UltragoalValidationBatchInput[];
 	validationBatchJson?: string;
 }): Promise<UltragoalPlan> {
+	const sessionId = input.sessionId?.trim() || currentUltragoalSessionId(input.cwd);
+	const generation = publicationFence.getStore() ?? publicationGeneration(input.cwd, sessionId);
 	const brief = input.brief.trim();
 	if (!brief) throw new Error("ultragoal brief is required");
 	if (isWorkflowPlaceholderText(brief)) throw new Error(`ultragoal brief requires ${WORKFLOW_PLACEHOLDER_CORRECTION}`);
@@ -1482,8 +1520,8 @@ export async function createUltragoalPlan(input: {
 		createdAt: now,
 		updatedAt: now,
 	};
-	await writePlan(input.cwd, plan, input.sessionId);
-	await appendLedger(input.cwd, { event: "plan_created", goalIds: plan.goals.map(goal => goal.id) }, input.sessionId);
+	await publicationFence.run(generation, () => writePlan(input.cwd, plan, sessionId));
+	await appendLedger(input.cwd, { event: "plan_created", goalIds: plan.goals.map(goal => goal.id) }, sessionId);
 	return plan;
 }
 
@@ -5624,6 +5662,25 @@ async function dispatchUltragoalCommand(
 		if (error instanceof SessionResolutionError) return { status: 1, stderr: `${error.message}\n` };
 		throw error;
 	}
+	try {
+		const command = commandName(args);
+		if (command === "create" || command === "create-goals" || command === "review") {
+			return await publicationFence.run(publicationGeneration(cwd, sessionId), () =>
+				dispatchResolvedUltragoalCommand(args, cwd, sessionId, agentDir),
+			);
+		}
+		return await dispatchResolvedUltragoalCommand(args, cwd, sessionId, agentDir);
+	} catch (error) {
+		return { status: 1, stderr: `${error instanceof Error ? error.message : String(error)}\n` };
+	}
+}
+
+async function dispatchResolvedUltragoalCommand(
+	args: string[],
+	cwd: string,
+	sessionId: string,
+	agentDir?: string,
+): Promise<UltragoalCommandResult> {
 	try {
 		const command = commandName(args);
 		const successionStatus = command === "succession" && args.filter(arg => !arg.startsWith("-"))[1] === "status";

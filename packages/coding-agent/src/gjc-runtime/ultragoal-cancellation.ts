@@ -8,8 +8,12 @@ export function humanCancellationPath(cwd: string, sessionId: string): string {
 
 /** Project files can veto continuation but never authenticate an operator. Don't follow or parse them. */
 export function isUltragoalRunHeld(cwd: string, sessionId: string): boolean {
+	return cancellationEvidenceExists(humanCancellationPath(cwd, sessionId));
+}
+
+export function cancellationEvidenceExists(file: string): boolean {
 	try {
-		return lstatSync(humanCancellationPath(cwd, sessionId), { throwIfNoEntry: false }) !== undefined;
+		return lstatSync(file, { throwIfNoEntry: false }) !== undefined;
 	} catch {
 		// An unreadable state directory cannot establish that it is safe to continue.
 		return true;

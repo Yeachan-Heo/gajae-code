@@ -345,6 +345,54 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect((await getUltragoalStatus(cwd, sessionId)).status).toBe("held");
 	});
 
+	test("an independent first publisher cannot cross an inline stop", async () => {
+		const h = await harness("steer", false, true, { goal: "user" });
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		const input = { cwd, sessionId, brief: "Publish the first independent durable goal" };
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const write = stateWriter.writeJsonAtomic;
+		const spy = vi.spyOn(stateWriter, "writeJsonAtomic").mockImplementation(async (...args) => {
+			if (path.basename(args[0]) === "publication-generation.json") {
+				entered.resolve();
+				await release.promise;
+			}
+			return write(...args);
+		});
+		try {
+			const stopping = h.stop();
+			await entered.promise;
+			const stale = createUltragoalPlan(input).then(
+				() => null,
+				(error: unknown) => error,
+			);
+			release.resolve();
+			await stopping;
+			expect(await stale).toMatchObject({
+				message: expect.stringContaining("stopped before Ultragoal publication"),
+			});
+		} finally {
+			release.resolve();
+			spy.mockRestore();
+		}
+		expect(await readUltragoalPlan(cwd, sessionId)).toBeNull();
+		expect(await h.session.isGoalRunCancelled()).toBe(false);
+		await createUltragoalPlan(input);
+		expect(await readUltragoalPlan(cwd, sessionId)).not.toBeNull();
+	});
+
+	test("malformed plan without provenance is held and preserved before cleanup fails", async () => {
+		const h = await harness("steer", false, true, { goal: "none" });
+		const hold = humanCancellationPath(h.root.path(), h.manager.getSessionId());
+		const goals = path.join(path.dirname(hold), "goals.json");
+		await Bun.write(goals, "{");
+		await expect(h.stop()).rejects.toThrow("cleanup failed");
+		expect(h.aborts()).toBe(1);
+		expect(await Bun.file(hold).json()).toEqual({ held: true });
+		expect(await Bun.file(goals).text()).toBe("{");
+	});
+
 	for (const goal of ["user", "none"] as const) {
 		test(`force drop with ${goal} goal and no run permits another ordinary goal`, async () => {
 			const h = await harness("steer", false, true, { goal });
