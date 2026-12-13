@@ -1,6 +1,8 @@
 #!/usr/bin/env bun
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import * as readline from "node:readline";
-import { $pickCredentialEnv } from "@gajae-code/utils";
+import { $pickCredentialEnv, getAgentDir, isEnoent, isRecord } from "@gajae-code/utils";
 import { AuthStorage, SqliteAuthCredentialStore } from "./auth-storage";
 import { type GeneratedProvider, getBundledModels } from "./models";
 import { CODEX_BASE_URL } from "./providers/openai-codex/constants";
@@ -59,7 +61,24 @@ function prompt(rl: readline.Interface, question: string): Promise<string> {
 	return promise;
 }
 
-export function getCredentialBaseUrl(loginProvider: OAuthProvider): string | undefined {
+function configuredProviderUrl(provider: string, agentDir: string): string | undefined {
+	// Only the agent's models.yml can redirect login, never a workspace file.
+	let text: string;
+	try {
+		text = readFileSync(join(agentDir, "models.yml"), "utf8");
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+		throw error;
+	}
+	const config = Bun.YAML.parse(text);
+	if (!isRecord(config) || !isRecord(config.providers)) return undefined;
+	const entry = config.providers[provider];
+	if (!isRecord(entry) || !Object.hasOwn(entry, "baseUrl")) return undefined;
+	if (typeof entry.baseUrl !== "string") throw new Error(`Invalid models.yml baseUrl for ${provider}`);
+	return entry.baseUrl;
+}
+
+export function getCredentialBaseUrl(loginProvider: OAuthProvider, agentDir = getAgentDir()): string | undefined {
 	const provider = resolveOAuthStorageProvider(loginProvider);
 	// Search transports use fixed destinations independent of model configuration.
 	if (provider === "kagi") return "https://kagi.com";
@@ -68,13 +87,15 @@ export function getCredentialBaseUrl(loginProvider: OAuthProvider): string | und
 	if (provider === "tavily") return "https://api.tavily.com";
 
 	const key = `${provider.replace(/[^A-Za-z0-9]+/g, "_").toUpperCase()}_BASE_URL`;
-	const configured = $pickCredentialEnv(key);
-	if (configured) return configured;
+	const configured = configuredProviderUrl(provider, agentDir) ?? $pickCredentialEnv(key);
 
 	// Discovery-only providers may have no models at first sign-in.
-	const urls = getBundledModels(provider as GeneratedProvider).map(model =>
-		model.api === "openai-codex-responses" && model.baseUrl === "" ? CODEX_BASE_URL : model.baseUrl,
-	);
+	const urls =
+		configured !== undefined
+			? [configured]
+			: getBundledModels(provider as GeneratedProvider).map(model =>
+					model.api === "openai-codex-responses" && model.baseUrl === "" ? CODEX_BASE_URL : model.baseUrl,
+				);
 	if (urls.length === 0) {
 		if (provider === "commandcode-goat") return "https://api.commandcode.ai/provider/v1";
 		if (provider === "lm-studio") return "http://127.0.0.1:1234/v1";
@@ -92,7 +113,12 @@ export function getCredentialBaseUrl(loginProvider: OAuthProvider): string | und
 }
 
 async function login(provider: OAuthProvider): Promise<void> {
+	if (provider === "opencodex") {
+		const { checkOpenCodexStatus } = await import("./providers/openai-opencodex-responses");
+		return checkOpenCodexStatus(message => console.log(message));
+	}
 	const baseUrl = getCredentialBaseUrl(provider);
+	if (!baseUrl) throw new Error(`Cannot determine a unique HTTP(S) login destination for ${provider}`);
 	const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
 	const promptFn = (msg: string) => prompt(rl, `${msg} `);
 	const store = await SqliteAuthCredentialStore.open();
