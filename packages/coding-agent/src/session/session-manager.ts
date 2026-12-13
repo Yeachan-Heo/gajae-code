@@ -4572,7 +4572,10 @@ function inspectTranscriptHeaderBounded(
 	maxBytes: number,
 	options: { readonly growing?: boolean } = {},
 ):
-	| { ok: true; inspection: { cwd: string | undefined; sessionId: string; confined: boolean } }
+	| {
+			ok: true;
+			inspection: { cwd: string | undefined; sessionId: string; confined: boolean; header: Partial<SessionHeader> };
+	  }
 	| { ok: false; error: ResumeTailError } {
 	const stable = (left: SessionStorageStat, right: SessionStorageStat) =>
 		options.growing === true || sameResumeStat(left, right);
@@ -4603,6 +4606,7 @@ function inspectTranscriptHeaderBounded(
 		return {
 			ok: true,
 			inspection: {
+				header,
 				cwd: typeof header.cwd === "string" ? header.cwd : undefined,
 				sessionId: header.id,
 				confined: isConfinedScope(header),
@@ -5311,8 +5315,18 @@ async function getSortedSessions(
 						const buffer = Buffer.allocUnsafe(SESSION_LIST_PREFIX_BYTES);
 						const content = await readSessionListPrefix(candidate.path, storage, buffer);
 						const entries = parseJsonlLenient<Record<string, unknown>>(content);
-						if (entries.length === 0) return undefined;
-						const header = entries[0] as Record<string, unknown>;
+						let header = entries[0];
+						if (!header && !content.includes("\n")) {
+							const inspected = inspectTranscriptHeaderBounded(
+								candidate.path,
+								storage,
+								BOUNDED_RESUME_TRANSCRIPT_MAX_BYTES,
+								{ growing: true },
+							);
+							if (!inspected.ok) return undefined;
+							header = inspected.inspection.header as Record<string, unknown>;
+						}
+						if (!header) return undefined;
 						if (header.type !== "session" || typeof header.id !== "string" || !isSupportedSessionHeader(header))
 							return undefined;
 						if (typeof header.version === "number" && header.version >= 4) {
@@ -24216,6 +24230,12 @@ export class SessionManager {
 				growing: true,
 			});
 			if (header.ok && !header.inspection.confined) throw new Error(UNCONFINED_TRANSCRIPT_ERROR);
+			if (!header.ok) {
+				if (header.error.reason !== "missing")
+					throw new Error(`Cannot determine transcript confinement: ${header.error.reason}.`);
+				if (confinement === "resume")
+					throw new Error("Cannot create a confined session by resuming a missing path.");
+			}
 		}
 		const admission = await SessionManager.#admitExistingTranscript(owner, filePath, storage);
 		let manager: SessionManager;
@@ -24233,8 +24253,8 @@ export class SessionManager {
 			// The manager took its own share of the claim; this one only covered the open.
 			admission?.release();
 		}
-		// Backstop for a header the bounded read above could not decode.
-		if (confinement === "create" && !manager.isFilesystemConfined()) {
+		// Backstop for a transcript changed after the bounded header inspection.
+		if (confinement !== "none" && !manager.isFilesystemConfined()) {
 			await manager.close();
 			throw new Error(UNCONFINED_TRANSCRIPT_ERROR);
 		}

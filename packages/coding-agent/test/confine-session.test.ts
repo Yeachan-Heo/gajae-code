@@ -328,6 +328,35 @@ describe("--confine session selection", () => {
 			await fs.rm(dir, { recursive: true, force: true });
 		}
 	});
+	for (const confinement of ["resume", "create"] as const) {
+		for (const prefix of ["\n", "invalid\n"]) {
+			it(`rejects an unknown first-line scope before ${confinement} hydration or migration`, async () => {
+				const dir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-unknown-header-"));
+				const file = path.join(dir, "existing.jsonl");
+				writeTranscript(file, "legacy-confined", dir, true);
+				await fs.writeFile(file, prefix + (await fs.readFile(file, "utf8")));
+				const before = await fs.readFile(file);
+				const siblingsBefore = (await fs.readdir(dir)).sort();
+				try {
+					await expect(
+						SessionManager.open(
+							file,
+							SessionManager.explicitDestination(dir),
+							undefined,
+							"copy-retain",
+							"shadow",
+							undefined,
+							confinement,
+						),
+					).rejects.toThrow(/Cannot determine transcript confinement/);
+					expect(await fs.readFile(file)).toEqual(before);
+					expect((await fs.readdir(dir)).sort()).toEqual(siblingsBefore);
+				} finally {
+					await fs.rm(dir, { recursive: true, force: true });
+				}
+			});
+		}
+	}
 	it("lists a v6 transcript as confined when its long cwd pushes the scope past the list prefix", async () => {
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-long-header-"));
 		const file = path.join(dir, "long.jsonl");
@@ -359,6 +388,21 @@ describe("--confine session selection", () => {
 			expect(listed).toMatchObject({ id: "long-confined", filesystemScope: "cwd" });
 			expect(sessionMatchesConfinement(listed!, true)).toBe(true);
 			expect(sessionMatchesConfinement(listed!, false)).toBe(false);
+			const resumed = await SessionManager.continueRecent(
+				header.cwd,
+				SessionManager.explicitDestination(dir),
+				undefined,
+				"copy-retain",
+				"off",
+				undefined,
+				true,
+			);
+			try {
+				expect(resumed.getSessionId()).toBe("long-confined");
+				expect(resumed.isFilesystemConfined()).toBe(true);
+			} finally {
+				await resumed.close();
+			}
 		} finally {
 			await fs.rm(dir, { recursive: true, force: true });
 		}
