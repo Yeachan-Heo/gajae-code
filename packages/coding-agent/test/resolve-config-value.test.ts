@@ -2,7 +2,12 @@ import { expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { clearConfigValueCache, resolveConfigValue } from "../src/config/resolve-config-value";
+import {
+	clearConfigValueCache,
+	isHeaderCompatibleApiKey,
+	resolveApiKeyConfigValue,
+	resolveConfigValue,
+} from "../src/config/resolve-config-value";
 
 test("isolates command cache entries by caller scope", async () => {
 	clearConfigValueCache();
@@ -19,4 +24,65 @@ test("isolates command cache entries by caller scope", async () => {
 		clearConfigValueCache();
 		await fs.rm(tempDir, { recursive: true, force: true });
 	}
+});
+
+test("resolveApiKeyConfigValue rejects header-incompatible and blank values while preserving valid !-prefixed resolved keys", async () => {
+	clearConfigValueCache();
+	const envName = "GJC_TEST_RESOLVE_API_KEY_ENV";
+	const prev = process.env[envName];
+	try {
+		expect(isHeaderCompatibleApiKey("sk-ascii-123")).toBe(true);
+		expect(isHeaderCompatibleApiKey("sk-latin1-\u00e9")).toBe(true);
+		expect(isHeaderCompatibleApiKey("!token-valid")).toBe(true);
+		expect(isHeaderCompatibleApiKey("sk-bad-\u200bzwsp")).toBe(false);
+		expect(isHeaderCompatibleApiKey("sk-bad-한글")).toBe(false);
+		expect(isHeaderCompatibleApiKey("sk-bad-\u0085c1")).toBe(false);
+		expect(isHeaderCompatibleApiKey("sk-bad-\nline")).toBe(false);
+
+		for (const bad of ["sk-bad-\u200bzwsp", "sk-bad-한글", "sk-bad-\u0085c1", "sk-bad-\nline", "   "]) {
+			process.env[envName] = bad;
+			await expect(resolveApiKeyConfigValue(envName)).resolves.toBeUndefined();
+		}
+
+		process.env[envName] = "sk-env-valid";
+		await expect(resolveApiKeyConfigValue(envName)).resolves.toBe("sk-env-valid");
+
+		// Environment-backed and command-backed credentials whose effective value starts with `!`
+		// are already resolved and must not be rejected as unresolved commands.
+		process.env[envName] = "!token-from-env";
+		await expect(resolveApiKeyConfigValue(envName)).resolves.toBe("!token-from-env");
+		await expect(resolveApiKeyConfigValue("!printf %s '!token-from-cmd'")).resolves.toBe("!token-from-cmd");
+		await expect(resolveApiKeyConfigValue("!exit 1")).resolves.toBeUndefined();
+		await expect(resolveApiKeyConfigValue("!printf 'sk-bad-\\342\\200\\213'")).resolves.toBeUndefined();
+
+		delete process.env[envName];
+		await expect(resolveApiKeyConfigValue("sk-literal-\u00ff")).resolves.toBe("sk-literal-\u00ff");
+		await expect(resolveApiKeyConfigValue("sk-literal-\u200b")).resolves.toBeUndefined();
+	} finally {
+		clearConfigValueCache();
+		if (prev === undefined) delete process.env[envName];
+		else process.env[envName] = prev;
+	}
+});
+
+test("structured API keys resolve by their bearer token, while setup checks the full value it sends", async () => {
+	// Kiro and GitHub Copilot store `{ token, ... }` and send only `token` as the bearer.
+	const formatted = JSON.stringify(
+		{ token: "kiro-access-token", profileArn: "arn:aws:codewhisperer:profile/x" },
+		null,
+		2,
+	);
+	expect(formatted).toContain("\n");
+	await expect(resolveApiKeyConfigValue(formatted)).resolves.toBe(formatted);
+	// Setup and discovery send the whole value as the bearer, so the formatted wrapper fails there.
+	expect(isHeaderCompatibleApiKey(formatted)).toBe(false);
+	expect(isHeaderCompatibleApiKey(JSON.stringify({ token: "kiro-access-token" }))).toBe(true);
+
+	const badToken = JSON.stringify({ token: "kiro-\u200b-token" });
+	await expect(resolveApiKeyConfigValue(badToken)).resolves.toBeUndefined();
+	await expect(resolveApiKeyConfigValue(JSON.stringify({ token: "" }, null, 2))).resolves.toBeUndefined();
+
+	// JSON without a string token is an ordinary literal and keeps the literal rule.
+	await expect(resolveApiKeyConfigValue('{\n"key": "x"}')).resolves.toBeUndefined();
+	await expect(resolveApiKeyConfigValue('{"key":"x"}')).resolves.toBe('{"key":"x"}');
 });
