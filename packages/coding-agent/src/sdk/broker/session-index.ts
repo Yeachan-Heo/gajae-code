@@ -138,7 +138,7 @@ function sessionLocatorV2(locator: unknown): locator is SessionLocatorV2 {
 	);
 }
 export interface SessionIndexEvent {
-	version: typeof SDK_STATE_VERSION | 4 | typeof SESSION_INDEX_EVENT_VERSION;
+	version: typeof SDK_STATE_VERSION | typeof SESSION_INDEX_EVENT_VERSION;
 	indexSeq: number;
 	type: SessionIndexEventType;
 	sessionId: string;
@@ -1009,7 +1009,8 @@ function isValidSnapshot(snapshot: unknown): snapshot is { indexSeq: number; eve
  * contributes no events to re-derive). Tombstone rule "retain" exempts deleted sessions
  * from age/row eviction (C4 audit evidence retained); "expire" evicts them like any
  * other session. Registration events retain identity-scoped metadata such as the
- * ephemeral marker.
+ * ephemeral marker and notification consent. Preserve complete events (including
+ * additive fields unknown to resident v4 hosts) and their original checksums.
  */
 function compactEvents(events: SessionIndexEvent[], policy: ResolvedRetentionPolicy): SessionIndexEvent[] {
 	if (events.length === 0) return events;

@@ -1023,7 +1023,7 @@ describe("SDK session index", () => {
 		const sessionsDir = path.join(dir, "sdk", "sessions");
 		await fs.mkdir(sessionsDir, { recursive: true });
 		const snapshotFile = path.join(sessionsDir, "index.snapshot.json");
-		await fs.writeFile(snapshotFile, JSON.stringify({ version: 6, indexSeq: 7, events: [] }));
+		await fs.writeFile(snapshotFile, JSON.stringify({ version: 5, indexSeq: 7, events: [] }));
 		const unsupported = new SessionIndex(dir);
 		expect(await unsupported.diagnose()).toMatchObject({ status: "unsupported", validPrefixSeq: 0, snapshotSeq: 7 });
 		expect(await unsupported.repair()).toMatchObject({ status: "unsupported", repaired: false });
@@ -1054,7 +1054,7 @@ describe("SDK session index", () => {
 			snapshotSeq: 2,
 		});
 		expect(await futureSnapshot.repair()).toMatchObject({ status: "unsupported", repaired: false });
-		await expect(futureSnapshot.open()).rejects.toThrow(/maximum supported version is 5/);
+		await expect(futureSnapshot.open()).rejects.toThrow(/maximum supported version is 4/);
 		const invalidFutureSnapshot = JSON.stringify({
 			version: 2,
 			indexSeq: 99,
@@ -2553,10 +2553,10 @@ describe("SDK session index", () => {
 		expect(await future.diagnose()).toMatchObject({
 			status: "unsupported",
 			validPrefixSeq: 1,
-			reason: expect.stringContaining("maximum supported version is 5"),
+			reason: expect.stringContaining("maximum supported version is 4"),
 		});
 		expect(await future.repair()).toMatchObject({ status: "unsupported", repaired: false });
-		await expect(new SessionIndex(dir).open()).rejects.toThrow(/maximum supported version is 5/);
+		await expect(new SessionIndex(dir).open()).rejects.toThrow(/maximum supported version is 4/);
 		expect(await fs.readFile(logPath, "utf8")).toBe(futureLog);
 		expect(await fs.exists(snapshotPath)).toBe(false);
 
@@ -2591,17 +2591,82 @@ describe("SDK session index", () => {
 		);
 		expect(() => assertSupportedSessionIndexEventVersion("index.jsonl", v4)).not.toThrow();
 		expect(() => assertSupportedSessionIndexEventVersion("index.jsonl", { version: 1 })).not.toThrow();
-		expect(() => assertSupportedSessionIndexEventVersion("index.jsonl", { version: 6 })).toThrow(
-			new UnsupportedStateVersionError("index.jsonl", 6, SESSION_INDEX_EVENT_VERSION),
+		expect(() => assertSupportedSessionIndexEventVersion("index.jsonl", { version: 5 })).toThrow(
+			new UnsupportedStateVersionError("index.jsonl", 5, SESSION_INDEX_EVENT_VERSION),
 		);
 		expect(() =>
 			assertSupportedSnapshotVersion("index.snapshot.json", { version: SESSION_INDEX_SNAPSHOT_VERSION }),
 		).not.toThrow();
 		expect(() => assertSupportedSnapshotVersion("index.snapshot.json", { version: 1 })).not.toThrow();
-		expect(() => assertSupportedSnapshotVersion("index.snapshot.json", { version: 6 })).toThrow(
-			new UnsupportedStateVersionError("index.snapshot.json", 6, SESSION_INDEX_SNAPSHOT_VERSION),
+		expect(() => assertSupportedSnapshotVersion("index.snapshot.json", { version: 5 })).toThrow(
+			new UnsupportedStateVersionError("index.snapshot.json", 5, SESSION_INDEX_SNAPSHOT_VERSION),
 		);
 	});
+	for (const notificationsOptOut of [true, false]) {
+		it(`keeps resident v4 replay and append compatible with notification consent ${notificationsOptOut}`, async () => {
+			const dir = await trackedTemp.mkdtemp(path.join(process.env.TMPDIR ?? "/tmp", "gjc-index-resident-v4-"));
+			const logPath = path.join(dir, "sdk", "sessions", "index.jsonl");
+			const snapshotPath = path.join(dir, "sdk", "sessions", "index.snapshot.json");
+			// Freeze the HEAD^2 v4 fences rather than sharing today's version constants:
+			// otherwise a new writer and this test's resident could silently upgrade together.
+			const residentVersionGuard = (value: { version?: unknown; stateVersion?: unknown }, snapshot = false) => {
+				for (const version of [value.version, value.stateVersion]) {
+					if (
+						typeof version === "number" &&
+						Number.isFinite(version) &&
+						(snapshot ? version > 4 : version !== 1 && version !== 4)
+					)
+						throw new UnsupportedStateVersionError(snapshot ? snapshotPath : logPath, version, 4);
+				}
+			};
+			const residentEventGuard = (row: SessionIndexEvent) => {
+				residentVersionGuard(row);
+				// v4 checksums include unknown additive fields; v4 does not strip them.
+				const { checksum, ...unsigned } = row;
+				expect(checksum).toBe(sessionIndexChecksum(unsigned));
+			};
+			const resident = new SessionIndex(dir);
+			await resident.append(event("resident"));
+			const writer = await new SessionIndex(dir).open();
+			const registration = await writer.append({ ...event("consent"), notificationsOptOut });
+			for (const line of (await fs.readFile(logPath, "utf8")).trim().split("\n")) {
+				residentEventGuard(JSON.parse(line) as SessionIndexEvent);
+			}
+			expect(await resident.refreshIfChanged()).toBe(true);
+			expect(resident.listSessions().sessions.map(row => row.sessionId)).toEqual(["resident", "consent"]);
+			// A resident host's heartbeat carries no consent field, but must neither
+			// fail its pre-append replay nor erase registration-scoped consent.
+			const heartbeat = await resident.append({
+				...event("consent"),
+				type: "host_heartbeat",
+				hostIncarnation: registration.hostIncarnation,
+			});
+			residentEventGuard(heartbeat);
+			expect(heartbeat.indexSeq).toBe(registration.indexSeq + 1);
+			expect(heartbeat.notificationsOptOut).toBeUndefined();
+			await resident.compact();
+			const snapshot = JSON.parse(await fs.readFile(snapshotPath, "utf8")) as {
+				version: number;
+				indexSeq: number;
+				events: SessionIndexEvent[];
+			};
+			residentVersionGuard(snapshot, true);
+			for (const row of snapshot.events) residentEventGuard(row);
+			expect(snapshot.events.find(row => row.indexSeq === registration.indexSeq)).toEqual(registration);
+			expect(snapshot.indexSeq).toBe(heartbeat.indexSeq);
+			expect(await fs.readFile(logPath, "utf8")).toBe("");
+			const reopened = await new SessionIndex(dir).open();
+			expect(reopened.listSessions().sessions.find(row => row.sessionId === "consent")).toMatchObject({
+				notificationsOptOut,
+			});
+			expect(reopened.findHostRegistration("consent", 1, process.pid)?.notificationsOptOut).toBe(
+				notificationsOptOut,
+			);
+			const afterRotation = await resident.append(event("after-rotation"));
+			residentEventGuard(afterRotation);
+			expect(afterRotation.indexSeq).toBe(heartbeat.indexSeq + 1);
+		});
+	}
 	it("canonicalizes cwd and reports null worktree root outside Git", async () => {
 		const real = await trackedTemp.mkdtemp(path.join(process.env.TMPDIR ?? "/tmp", "gjc-index-canonical-"));
 		const link = `${real}-link`;

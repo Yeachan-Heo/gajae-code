@@ -5,9 +5,10 @@ export const SDK_STATE_VERSION = 1;
 // retained row. New v4 events force older brokers to fail closed before they
 // misread `cwd` as the former `repo`; pre-v4 snapshots remain readable only to
 // quarantine legacy rows.
-// Version 5 fences detached v4 notification daemons before they can attach to
-// an opted-out registration. Opted-out hosts never start replacement daemons.
-export const SESSION_INDEX_SNAPSHOT_VERSION = 5;
+// Notification consent is additive registration metadata, not a shared format
+// fence: resident v4 hosts must still replay, append, and compact this index.
+// Notification daemon compatibility is enforced separately from index storage.
+export const SESSION_INDEX_SNAPSHOT_VERSION = 4;
 export const SESSION_INDEX_EVENT_VERSION = SESSION_INDEX_SNAPSHOT_VERSION;
 
 /**
@@ -61,7 +62,6 @@ export function assertSupportedSessionIndexEventVersion(file: string, value: unk
 			typeof version === "number" &&
 			Number.isFinite(version) &&
 			version !== SDK_STATE_VERSION &&
-			version !== 4 &&
 			version !== SESSION_INDEX_EVENT_VERSION
 		) {
 			throw new UnsupportedStateVersionError(file, version, SESSION_INDEX_EVENT_VERSION);
