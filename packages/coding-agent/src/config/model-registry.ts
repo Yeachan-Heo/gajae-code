@@ -1471,6 +1471,8 @@ function fingerprintConfiguredDiscoveryRequestShape(
 		api: providerConfig.api,
 		apiByModelPrefix: sortEntries(providerConfig.discovery.apiByModelPrefix),
 		modelsDevProvider: providerConfig.discovery.modelsDevProvider ?? "",
+		// Older relay catalogs used reference or zero prices and skipped relay image detection.
+		...(usesImpactRelayCatalog(providerConfig) ? { catalogPolicy: "impact-relay-v1" } : {}),
 		...(providerConfig.discovery.outputModalities
 			? { outputModalities: [...providerConfig.discovery.outputModalities].sort() }
 			: {}),

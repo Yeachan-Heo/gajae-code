@@ -8019,6 +8019,93 @@ describe("ModelRegistry", () => {
 			await registry.dispose();
 		});
 
+		test("Impact Relay rejects fresh authoritative base-version zero-cost cache and refetches priced models", async () => {
+			const provider = "impact-relay";
+			const modelId = "impact-relay-cache-regression";
+			const endpoint = "https://impact-relay.example.com/v1";
+			const apiKey = "cached-impact-relay-key";
+			const cachedModel: Model<"openai-completions"> = {
+				id: modelId,
+				name: modelId,
+				api: "openai-completions",
+				provider,
+				baseUrl: endpoint,
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 128000,
+				maxTokens: 8192,
+			};
+			authStorage.setRuntimeApiKey(provider, apiKey);
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl: endpoint,
+					api: "openai-completions",
+					discovery: { type: "openai-models-list" },
+				},
+			});
+			const provenance = configuredDiscoveryProvenance(
+				authStorage.getProviderEvidenceGeneration(provider, apiKey),
+				endpoint,
+				"openai-completions",
+			);
+			writeModelCache(provider, Date.now(), [cachedModel], true, "", cacheDbPath, [modelId], provenance);
+
+			const requestedUrls: string[] = [];
+			using _hook = hookFetch(input => {
+				const url = String(input);
+				requestedUrls.push(url);
+				if (url !== `${endpoint}/models`) throw new Error(`Unexpected URL: ${url}`);
+				return new Response(
+					JSON.stringify({
+						data: [
+							{
+								id: modelId,
+								pricing: {
+									unit: "usd_per_1m_tokens",
+									input: 2,
+									output: 8,
+									cached_input: 0.5,
+									cache_write: 2.5,
+								},
+							},
+						],
+					}),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				);
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), {
+				automaticRefresh: false,
+			});
+			try {
+				expect(registry.find(provider, modelId)).toBeUndefined();
+				expect(registry.getAvailable().some(model => model.provider === provider && model.id === modelId)).toBe(
+					false,
+				);
+				expect(requestedUrls).toEqual([]);
+
+				await registry.refreshProvider(provider, "online-if-uncached");
+
+				expect(requestedUrls).toEqual([`${endpoint}/models`]);
+				expect(registry.find(provider, modelId)?.cost).toEqual({
+					input: 2,
+					output: 8,
+					cacheRead: 0.5,
+					cacheWrite: 2.5,
+				});
+				expect(registry.getAvailable().some(model => model.provider === provider && model.id === modelId)).toBe(
+					true,
+				);
+				expect(registry.getProviderDiscoveryState(provider)).toMatchObject({
+					status: "ok",
+					stale: false,
+					models: [modelId],
+				});
+			} finally {
+				await registry.dispose();
+			}
+		});
+
 		test("retains fresh authoritative empty discovery evidence after online-if-uncached refresh", async () => {
 			const provider = "openai";
 			const endpoint = "http://127.0.0.1:1234/v1";
