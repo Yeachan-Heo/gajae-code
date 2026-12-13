@@ -11,11 +11,31 @@ import type { InteractiveMode } from "../src/modes/interactive-mode";
 import { initializeExtensions } from "../src/modes/runtime-init";
 import { type StartedFixtureBroker, startFixtureBrokerWithLeaseForTest } from "../src/sdk/broker/ensure";
 import { SessionIndex } from "../src/sdk/broker/session-index";
+import { createSpawnSubstrateProvider } from "../src/sdk/broker/spawn-substrate";
 import { discoverAuthStorage } from "../src/sdk/session";
 import { sessionSubsessions } from "../src/sdk/subsession-bootstrap";
 import type { SubsessionReceipt } from "../src/sdk/subsession-service";
 import { resolveStartupAuthConfig } from "../src/session/startup-auth-config";
 import { createFixtureBrokerEnvironment } from "./helpers/fixture-broker-cleanup";
+
+test("Linux managed launch adds only user bus discovery to a restricted hosted environment", async () => {
+	const bus = { XDG_RUNTIME_DIR: "/run/user/1000", DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/1000/bus" };
+	const inheritedEnv = { HOME: "/fixture" };
+	let observed: NodeJS.ProcessEnv | undefined;
+	const provider = createSpawnSubstrateProvider({
+		platform: "linux",
+		env: { ...bus, UNRELATED: "not inherited" },
+		selectMultiplexer: () => "tmux",
+		launchManaged: (_spec, env) => {
+			observed = env;
+			throw new Error("unverified managed launch");
+		},
+	});
+	const result = await provider.launch({ childSessionId: "child", cwd: "/fixture", argv: ["gjc"], inheritedEnv });
+	expect(observed).toEqual({ HOME: "/fixture", ...bus });
+	expect(inheritedEnv).toEqual({ HOME: "/fixture" });
+	expect(result.ok).toBe(false);
+});
 
 test(
 	"an opted-in unsaved CLI parent observes a hosted child turn and closes the host on disposal",
@@ -111,6 +131,13 @@ async function runFixture(scenario: "complete" | "dispose-in-flight") {
 		await auth.set("fixture", { type: "api_key", key: "fixture-key" });
 		await fs.mkdir(path.join(root, "tmp"), { mode: 0o700 });
 		const env = createFixtureBrokerEnvironment(root, agentDir);
+		// Linux service runners need the user bus to establish the isolated tmux scope.
+		if (process.platform === "linux") {
+			for (const name of ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] as const) {
+				const value = process.env[name];
+				if (value !== undefined) env[name] = value;
+			}
+		}
 		fixture = await startFixtureBrokerWithLeaseForTest({ agentDir, env });
 		const live = async (id: string) =>
 			(await new SessionIndex(agentDir).open())

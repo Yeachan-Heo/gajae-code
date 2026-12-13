@@ -482,7 +482,16 @@ export function createSpawnSubstrateProvider(
 			if (selected === "tmux") {
 				let managed: ManagedTmuxLaunchProof;
 				try {
-					managed = launchManaged(spec, launchEnv, platform);
+					// systemd-run --user needs broker bus discovery even when a hosted
+					// child has a restricted inheritedEnv. Keep headless launches unchanged.
+					const managedEnv = { ...launchEnv };
+					if (platform === "linux") {
+						for (const name of ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] as const) {
+							const value = env[name];
+							if (isBoundedString(value) && !value.includes("\0")) managedEnv[name] ??= value;
+						}
+					}
+					managed = launchManaged(spec, managedEnv, platform);
 				} catch (error) {
 					const failure = launchFailureMessage(selected, error);
 					if (!cleanupWasVerifiedAfterManagedLaunchFailure(error))
