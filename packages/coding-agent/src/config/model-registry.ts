@@ -3304,13 +3304,14 @@ export class ModelRegistry {
 	/**
 	 * Reload models from disk (embedded + accepted registry + custom from models.yml).
 	 */
-	async refreshStatic(): Promise<void> {
+	async refreshStatic(options?: { force?: boolean }): Promise<void> {
 		if (this.#disposed) return;
 		await this.#enqueueCatalogMutation(async () => {
 			if (this.#disposed) return;
 			this.#catalogRefreshGeneration++;
 			this.#suspendRebuild();
 			try {
+				if (options?.force) this.#staticModelsLoaded = false;
 				this.#reloadStaticModels();
 				this.#suppressedSelectors.clear();
 				this.#selectorCircuits.clear();
