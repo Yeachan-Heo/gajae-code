@@ -1049,32 +1049,7 @@ describe("fresh-audit publication and sharing", () => {
 		maxTokens: mock.maxTokens,
 	};
 
-	beforeEach(async () => {
-		const temp = TempDir.createSync("@gjc-audit-lifecycle-");
-		const cwd = temp.path();
-		skill = {
-			name: skillName,
-			description: "Fixture skill for chart rendering",
-			filePath: path.join(cwd, `${skillName}.md`),
-			baseDir: cwd,
-			source: "test",
-		};
-		await Bun.write(skill.filePath, skillBody);
-		const auth = await AuthStorage.create(path.join(cwd, "auth.db"));
-		const settings = Settings.isolated({
-			"async.enabled": false,
-			"bash.autoBackground.enabled": false,
-			"startup.networkPrewarm": false,
-			"task.agentModelOverrides": { critic: qualified },
-		});
-		registry = new ModelRegistry(auth, path.join(cwd, "models.yml"), settings, { automaticRefresh: false });
-		registerCustomApi(provider, mock.stream, provider);
-		registry.registerProvider(provider, {
-			api: provider,
-			apiKey: "fresh-audit-test-key",
-			baseUrl: "https://fresh-audit-lifecycle.invalid/v1",
-			models: [modelDefinition],
-		});
+	async function createLifecycleSession(cwd: string, settings: Settings) {
 		const model = registry.find(provider, id);
 		if (!model) throw new Error("missing test model");
 		const sessionManager = SessionManager.create(cwd, SessionManager.managedDestination(cwd, cwd));
@@ -1082,7 +1057,7 @@ describe("fresh-audit publication and sharing", () => {
 			cwd,
 			agentDir: cwd,
 			profileAuthority: "custom",
-			authStorage: auth,
+			authStorage: registry.authStorage,
 			modelRegistry: registry,
 			model,
 			settings,
@@ -1127,6 +1102,36 @@ describe("fresh-audit publication and sharing", () => {
 			skipPythonPreflight: true,
 		});
 		session.subscribe(() => {});
+		return { session, sessionManager };
+	}
+
+	beforeEach(async () => {
+		const temp = TempDir.createSync("@gjc-audit-lifecycle-");
+		const cwd = temp.path();
+		skill = {
+			name: skillName,
+			description: "Fixture skill for chart rendering",
+			filePath: path.join(cwd, `${skillName}.md`),
+			baseDir: cwd,
+			source: "test",
+		};
+		await Bun.write(skill.filePath, skillBody);
+		const auth = await AuthStorage.create(path.join(cwd, "auth.db"));
+		const settings = Settings.isolated({
+			"async.enabled": false,
+			"bash.autoBackground.enabled": false,
+			"startup.networkPrewarm": false,
+			"task.agentModelOverrides": { critic: qualified },
+		});
+		registry = new ModelRegistry(auth, path.join(cwd, "models.yml"), settings, { automaticRefresh: false });
+		registerCustomApi(provider, mock.stream, provider);
+		registry.registerProvider(provider, {
+			api: provider,
+			apiKey: "fresh-audit-test-key",
+			baseUrl: "https://fresh-audit-lifecycle.invalid/v1",
+			models: [modelDefinition],
+		});
+		const { session, sessionManager } = await createLifecycleSession(cwd, settings);
 		auth.setRuntimeApiKey(provider, "fresh-audit-test-key");
 		ctx = {
 			session,
@@ -1166,14 +1171,14 @@ describe("fresh-audit publication and sharing", () => {
 		mock.reset();
 	}
 
-	function files(): string[] {
-		const dir = ctx.sessionManager.getArtifactsDir();
+	function files(sessionManager = ctx.sessionManager): string[] {
+		const dir = sessionManager.getArtifactsDir();
 		return dir && fs.existsSync(dir) ? fs.readdirSync(dir).filter(name => /\.fresh-audit[^.]*\.log$/.test(name)) : [];
 	}
 
-	function noPublication(): void {
-		expect(files()).toEqual([]);
-		expect(auditEntries(ctx.session)).toEqual([]);
+	function noPublication(session = ctx.session): void {
+		expect(files(session.sessionManager)).toEqual([]);
+		expect(auditEntries(session)).toEqual([]);
 	}
 
 	function firstWireContent() {
@@ -1738,7 +1743,7 @@ describe("fresh-audit publication and sharing", () => {
 		noPublication();
 	});
 
-	it("does not promote an explicitly pinned audit to a different model on context overflow", async () => {
+	it("promotes on context overflow only when the audit is unpinned and not masking secrets", async () => {
 		await submit();
 		const second = `${provider}-second`;
 		const target = `${second}/${id}`;
@@ -1748,21 +1753,24 @@ describe("fresh-audit publication and sharing", () => {
 			handler: { content: [{ type: "toolCall", name: "yield", arguments: { result: { data: VERDICT } } }] },
 		});
 		const config = { apiKey: "fresh-audit-overflow-key", baseUrl: "https://fresh-audit-lifecycle.invalid/v1" };
-		registry.registerProvider(provider, {
-			...config,
-			api: provider,
-			models: [{ ...modelDefinition, contextPromotionTarget: target }],
-		});
-		registry.registerProvider(
-			second,
-			{
+		const registerPromotionModels = () => {
+			registry.registerProvider(provider, {
 				...config,
-				api: second,
-				models: [{ ...modelDefinition, contextWindow: 2 * modelDefinition.contextWindow }],
-				streamSimple: alternate.stream,
-			},
-			second,
-		);
+				api: provider,
+				models: [{ ...modelDefinition, contextPromotionTarget: target }],
+			});
+			registry.registerProvider(
+				second,
+				{
+					...config,
+					api: second,
+					models: [{ ...modelDefinition, contextWindow: 2 * modelDefinition.contextWindow }],
+					streamSimple: alternate.stream,
+				},
+				second,
+			);
+		};
+		registerPromotionModels();
 		ctx.session.settings.set("contextPromotion.enabled", true);
 		const overflow = { throw: "context_length_exceeded: Your input exceeds the context window of this model." };
 		mock.push(overflow);
@@ -1775,6 +1783,38 @@ describe("fresh-audit publication and sharing", () => {
 		const promoted = await runFreshAudit(ctx.session);
 		expect(alternate.calls).toHaveLength(1);
 		expect(promoted.record.model.effective).toBe(target);
+
+		const secret = "FreshAuditOverflowSecret-7Kp2";
+		const secretsDir = path.join(ctx.tempDir, ".gjc");
+		fs.mkdirSync(secretsDir, { recursive: true });
+		fs.writeFileSync(path.join(secretsDir, "secrets.yml"), `- type: plain\n  content: ${secret}\n`);
+		const maskedSettings = ctx.session.settings.snapshot();
+		maskedSettings.set("secrets.enabled", true);
+		const { session: maskedSession } = await createLifecycleSession(ctx.tempDir, maskedSettings);
+		try {
+			const obfuscator = maskedSession.secretObfuscator;
+			if (!obfuscator?.hasSecrets()) throw new Error("expected configured secret masking to be active");
+			const placeholder = obfuscator.obfuscate(secret);
+			expect(placeholder).not.toBe(secret);
+			await maskedSession.prompt(`${request} using ${secret}`);
+
+			// Session initialization refreshes the registry. Keep the same larger target eligible.
+			registerPromotionModels();
+			// The primary keeps overflowing, so a successful verdict could only come from the alternate.
+			const overflowing = createMockModel({ provider, id, handler: overflow });
+			registerCustomApi(provider, overflowing.stream, provider);
+			alternate.reset();
+			await expect(runFreshAudit(maskedSession)).rejects.toThrow(
+				"Fresh audit critic failed: context_length_exceeded",
+			);
+			expect(alternate.calls).toHaveLength(0);
+			const wire = JSON.stringify(overflowing.calls[0]?.context.messages);
+			expect(wire).toContain(placeholder);
+			expect(wire).not.toContain(secret);
+			noPublication(maskedSession);
+		} finally {
+			await maskedSession.dispose();
+		}
 	});
 
 	it("keeps request artifacts private during a critic stream and discards them on cancellation", async () => {
