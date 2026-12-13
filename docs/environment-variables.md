@@ -46,10 +46,10 @@ Where this page says that a project `.env` value is ignored or removed, the rule
 
 One SDK broker serves every repository, and it outlives the process that started it. It receives the launching shell's environment without any value from a `.env` file, and runs outside the project. A session it starts receives that same environment and then reads the files above itself: the project `.env` of its own directory, and your own files. The order of precedence is therefore the same as for a session started in a terminal.
 
-- Values in a project `.env`, such as API keys, apply to sessions in that directory only. For a session elsewhere, including a worktree without a `.env`, export the value in the shell that starts the broker or put it in `~/.gjc/agent/.env`.
+- Values in a project `.env` apply to sessions in that directory only. GJC ignores keys and base URLs of hosted providers there, such as `OPENAI_API_KEY` and `OPENAI_BASE_URL`, in a terminal session too. Export those in the shell that starts the broker, or put them in `~/.gjc/agent/.env`. Do the same for any value that a session elsewhere needs, including one in a worktree without a `.env`.
 - A shell value that the project `.env` repeats is dropped, as for credentials. `PATH` is always passed on.
 - Edits to your own `.env` files apply to the next session. An exported value applies after you stop the broker and start it again from that shell.
-- Export `NODE_EXTRA_CA_CERTS` in that shell if connections in general need it. The runtime reads it when a process starts, so in a `.env` file it only applies to [Foundry mode](#anthropic-foundry-gateway-azure--enterprise-proxy), as in a terminal session.
+- Export `NODE_EXTRA_CA_CERTS` in that shell if connections in general need it. The runtime reads it when a process starts, so in your own `.env` file it only applies to [Foundry mode](#anthropic-foundry-gateway-azure--enterprise-proxy), as in a terminal session.
 - A broker you run yourself with `gjc sdk broker run` follows the same rules for its sessions.
 - A session that the broker starts in a running tmux server does not receive variables that only that server has. Where both have a name, the pane keeps the tmux server's value, as in any tmux window.
 - The Telegram, Discord and Slack daemons are started with the shell's environment in the same way.
