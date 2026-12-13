@@ -2836,7 +2836,11 @@ describe("InputController command palette", () => {
 			originalDraft: { text: "/delayed", images: undefined },
 			images: undefined,
 		});
-		expect(spies.startPendingSubmission.mock.calls[0]?.[1]).toEqual({ ownsComposer: false, editor });
+		expect(spies.startPendingSubmission.mock.calls[0]?.[1]).toEqual({
+			ownsComposer: false,
+			editor,
+			inputRewritten: true,
+		});
 		expect(editor.getText()).toBe("new draft");
 		expect(editor.getCursor()).toEqual({ line: 0, col: 4 });
 		expect(ctx.pendingImages).toEqual([successorImage]);
@@ -2921,6 +2925,7 @@ describe("InputController command palette", () => {
 		expect(emitInput).toHaveBeenCalledTimes(1);
 		expect(spies.prompt).toHaveBeenCalledWith("prefix: inspect [image 2]", {
 			images: [original],
+			inputRewritten: true,
 			onPreflightAccepted: expect.any(Function),
 		});
 		expect(editor.getText()).toBe("inspect [image 1]\n\nnew [image 2]");
@@ -2994,6 +2999,7 @@ describe("InputController command palette", () => {
 				expect(spies.prompt).toHaveBeenCalledTimes(1);
 			} else {
 				expect(queueCompactionMessage).toHaveBeenCalledWith("transformed prompt", "steer", {
+					inputRewritten: true,
 					originalText: "/delayed",
 					ownsComposer: false,
 					editor,
@@ -3034,7 +3040,11 @@ describe("InputController command palette", () => {
 			originalDraft: { text: "/delayed", images: undefined },
 			images: undefined,
 		});
-		expect(spies.startPendingSubmission.mock.calls[0]?.[1]).toEqual({ ownsComposer: false, editor });
+		expect(spies.startPendingSubmission.mock.calls[0]?.[1]).toEqual({
+			ownsComposer: false,
+			editor,
+			inputRewritten: true,
+		});
 
 		expect(replacement.setText).not.toHaveBeenCalled();
 		expect(replacement.addToHistory).not.toHaveBeenCalled();

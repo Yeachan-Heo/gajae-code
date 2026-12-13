@@ -32,6 +32,7 @@ import {
 import { BTW_HANDOFF_MESSAGE_TYPE, type BtwHandoffDetails } from "../../session/btw-contract";
 import {
 	type CustomMessage,
+	createSkillPromptEnvelope,
 	isSilentAbort,
 	SKILL_PROMPT_MESSAGE_TYPE,
 	type SkillPromptDetails,
@@ -1133,6 +1134,7 @@ export class UiHelpers {
 
 	queueCompactionMessage(text: string, mode: "steer" | "followUp", options?: CompactionQueueOptions): void {
 		const entry: CompactionQueuedMessage = { text, mode };
+		if (options?.inputRewritten) entry.inputRewritten = true;
 		if (options?.originalText !== undefined && options.originalText !== text) {
 			entry.originalText = options.originalText;
 		}
@@ -1229,7 +1231,7 @@ export class UiHelpers {
 				...origin,
 			}).catch(handleLoadFailure);
 			if (!built || !stillLoading()) return;
-			const details: SkillPromptDetails = built.details;
+			const details = built.details;
 			const displayText = `/${invocation.commandName}${activationResult.cleanedArgs ? ` ${activationResult.cleanedArgs}` : ""}`;
 
 			if (session.isStreaming) {
@@ -1238,14 +1240,9 @@ export class UiHelpers {
 			}
 
 			const isLast = index === invocations.length - 1;
+			const skillPrompt = createSkillPromptEnvelope(built.message, details, !message.inputRewritten);
 			if (!session.isStreaming && !isLast) {
-				await session.sendCustomMessage({
-					customType: SKILL_PROMPT_MESSAGE_TYPE,
-					content: built.message,
-					display: true,
-					details,
-					attribution: "user",
-				});
+				await session.sendCustomMessage(skillPrompt);
 				continue;
 			}
 
@@ -1262,21 +1259,12 @@ export class UiHelpers {
 			// An idle skill starts its own preflight. Only its acceptance transfers ownership.
 			let accepted = false;
 			try {
-				await session.promptCustomMessage(
-					{
-						customType: SKILL_PROMPT_MESSAGE_TYPE,
-						content: built.message,
-						display: true,
-						details,
-						attribution: "user",
+				await session.promptCustomMessage(skillPrompt, {
+					...promptOptions,
+					onPreflightAccepted: () => {
+						accepted = true;
 					},
-					{
-						...promptOptions,
-						onPreflightAccepted: () => {
-							accepted = true;
-						},
-					},
-				);
+				});
 			} catch (error) {
 				if (!(error instanceof Error && error.name === "PromptPreflightCancelledError")) throw error;
 				cancelFrom(accepted ? index + 1 : index);
@@ -1292,7 +1280,8 @@ export class UiHelpers {
 
 	async #deliverQueuedNonSkillMessage(message: CompactionQueuedMessage): Promise<void> {
 		if (this.isKnownSlashCommand(message.text)) {
-			await this.ctx.session.prompt(message.text);
+			if (message.inputRewritten) await this.ctx.session.prompt(message.text, { inputRewritten: true });
+			else await this.ctx.session.prompt(message.text);
 			return;
 		}
 		await this.ctx.withLocalSubmission(message.text, () =>
@@ -1301,6 +1290,7 @@ export class UiHelpers {
 						followUpQueuePolicy: this.#compactionFollowUpQueuePolicy(message),
 					})
 				: this.ctx.session.prompt(message.text, {
+						...(message.inputRewritten ? { inputRewritten: true } : {}),
 						streamingBehavior: "steer",
 						onPendingSubmissionChange: () => {
 							this.ctx.updatePendingMessagesDisplay();
@@ -1485,6 +1475,7 @@ export class UiHelpers {
 				.collectQueuedMessages(ownedByFlush, () =>
 					this.ctx.session.prompt(firstPrompt.text, {
 						...firstPromptOptions,
+						...(firstPrompt.inputRewritten ? { inputRewritten: true } : {}),
 						onPreflightAccepted: () => {
 							accepted = true;
 							admission?.resolve();

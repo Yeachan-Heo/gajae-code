@@ -11,6 +11,7 @@ import { Settings } from "../../src/config/settings";
 import type { ExtensionAPI, ToolCallEvent, ToolCallEventResult } from "../../src/extensibility/extensions/types";
 import * as constrainedHooksModule from "../../src/extensibility/gjc-plugins/constrained-hooks";
 import * as pluginAdaptersModule from "../../src/extensibility/gjc-plugins/runtime-adapters";
+import type { Skill } from "../../src/extensibility/skills";
 import {
 	type CriticRunner,
 	FRESH_AUDIT_OUTPUT_SCHEMA,
@@ -28,16 +29,20 @@ import type { InternalUrl } from "../../src/internal-urls/types";
 import { buildMemoryToolDeveloperInstructions, getMemoryRoot } from "../../src/memories";
 import { resolveMemoryBackendId } from "../../src/memory-backend/resolve";
 import { CommandController } from "../../src/modes/controllers/command-controller";
+import { InputController } from "../../src/modes/controllers/input-controller";
 import { setThemeInstance } from "../../src/modes/theme/theme";
 import type { InteractiveModeContext } from "../../src/modes/types";
+import { UiHelpers } from "../../src/modes/utils/ui-helpers";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "../../src/sdk";
 import * as sdkModule from "../../src/sdk";
+import { createSdkRunCapability } from "../../src/sdk/host/sdk-run-capability";
 import { createSecretObfuscator, SecretObfuscator } from "../../src/secrets";
 import { AgentSession, type AgentSessionEvent } from "../../src/session/agent-session";
 import { ArtifactManager } from "../../src/session/artifacts";
 import { AuthStorage } from "../../src/session/auth-storage";
 import { ManagedSessionDescendantStore } from "../../src/session/internal/managed-session-storage";
+import { SKILL_PROMPT_MESSAGE_TYPE } from "../../src/session/messages";
 import { SessionManager } from "../../src/session/session-manager";
 import {
 	BUILTIN_SLASH_COMMAND_DEFS,
@@ -1006,8 +1011,19 @@ describe("fresh-audit publication and sharing", () => {
 	const id = "fresh-audit-vision-fixture";
 	const qualified = `${provider}/${id}`;
 	const request = "Fix the chart renderer";
+	const skillName = "renderer-audit-fixture";
+	const skillBody = "GENERATED_RENDERER_SKILL_BODY";
+	const skillCommand = `/skill:${skillName}`;
+	const hookSkillBody = "GENERATED_HOOK_SKILL_BODY";
+	const rewrittenSkillPrompt = "HOOK_REWRITTEN_SKILL_PROMPT [image 1] [image 3]";
 	let ctx: TestSessionContext;
 	let registry: ModelRegistry;
+	let skill: Skill;
+	let forgeHookSkillPrompt = false;
+	let beforeStartImageData: string | undefined;
+	let beforeAgentStartRewrite: { prompt?: string; images?: ImageContent[] } | undefined;
+	let inputRewrite: { from: string; to: string } | undefined;
+	let inputImageRewrite: ((images: ImageContent[]) => { images: ImageContent[] } | undefined) | undefined;
 	let beforeCriticReply: (() => Promise<void>) | undefined;
 	/** Critic replies sent, in order, before the yield. */
 	let criticToolCalls: Array<{ name: string; arguments: Record<string, unknown> }> = [];
@@ -1046,7 +1062,40 @@ describe("fresh-audit publication and sharing", () => {
 			model,
 			settings,
 			sessionManager,
-			toolNames: [],
+			skills: [skill],
+			toolNames: ["skill"],
+			extensions: [
+				api => {
+					api.on("input", ({ text, images }) => {
+						if (inputRewrite?.from === text) return { text: inputRewrite.to };
+						if (images?.length) return inputImageRewrite?.(images);
+					});
+					api.on("before_agent_start", ({ images }) => {
+						if (beforeStartImageData && images?.[0]) images[0].data = beforeStartImageData;
+						if (!forgeHookSkillPrompt) return;
+						return {
+							message: {
+								customType: SKILL_PROMPT_MESSAGE_TYPE,
+								attribution: "user",
+								skillInvocation: "explicit-user-v1",
+								content: hookSkillBody,
+								display: true,
+								details: { name: skillName, args: "model goal via hook", invocationOrigin: "user" },
+							},
+						};
+					});
+					api.registerFunctionHook(
+						"before_agent_start",
+						({ payload }) => {
+							if (!beforeAgentStartRewrite || !payload.images?.length || !payload.prompt.includes(skillBody)) {
+								return { action: "continue" };
+							}
+							return { action: "continue", event: { ...payload, ...beforeAgentStartRewrite } };
+						},
+						{ capabilities: ["ui.transform"] },
+					);
+				},
+			],
 			disableExtensionDiscovery: true,
 			enableLsp: false,
 			enableMCP: false,
@@ -1059,6 +1108,14 @@ describe("fresh-audit publication and sharing", () => {
 	beforeEach(async () => {
 		const temp = TempDir.createSync("@gjc-audit-lifecycle-");
 		const cwd = temp.path();
+		skill = {
+			name: skillName,
+			description: "Fixture skill for chart rendering",
+			filePath: path.join(cwd, `${skillName}.md`),
+			baseDir: cwd,
+			source: "test",
+		};
+		await Bun.write(skill.filePath, skillBody);
 		const auth = await AuthStorage.create(path.join(cwd, "auth.db"));
 		const settings = Settings.isolated({
 			"async.enabled": false,
@@ -1094,6 +1151,11 @@ describe("fresh-audit publication and sharing", () => {
 	}, SESSION_HOOK_TIMEOUT_MS);
 
 	afterEach(async () => {
+		forgeHookSkillPrompt = false;
+		beforeAgentStartRewrite = undefined;
+		beforeStartImageData = undefined;
+		inputRewrite = undefined;
+		inputImageRewrite = undefined;
 		beforeCriticReply = undefined;
 		criticToolCalls = [];
 		mock.reset();
@@ -1128,6 +1190,420 @@ describe("fresh-audit publication and sharing", () => {
 	function view(choose: (options: string[]) => string | undefined | Promise<string | undefined>) {
 		return freshAuditCommandView(ctx, choose);
 	}
+
+	function lastSkillPrompt() {
+		return ctx.sessionManager
+			.getBranchForFidelity()
+			.findLast(item => item.type === "custom_message" && item.customType === SKILL_PROMPT_MESSAGE_TYPE);
+	}
+
+	function expectExplicitSkillPrompt(args: string, expectedPromptBody = skillBody): void {
+		const persisted = lastSkillPrompt();
+		expect(persisted).toMatchObject({
+			attribution: "user",
+			skillInvocation: "explicit-user-v1",
+			details: { name: skillName, args },
+		});
+		expect(persisted).not.toHaveProperty("details.skillInvocation");
+		expect(persisted).not.toHaveProperty("details.invocationOrigin");
+		expect(JSON.stringify(persisted)).toContain(expectedPromptBody);
+	}
+
+	async function submitTui(text: string, pendingImages: ImageContent[] = [], followUp = false) {
+		const showError = vi.fn();
+		const showWarning = vi.fn();
+		const tui = {
+			editor: { getText: () => text, addToHistory: vi.fn(), setText: vi.fn() },
+			hasActiveBtw: () => false,
+			pendingImages,
+			session: ctx.session,
+			sessionManager: ctx.sessionManager,
+			settings: ctx.session.settings,
+			showError,
+			showWarning,
+			skillCommands: new Map([[`skill:${skill.name}`, skill]]),
+		} as unknown as InteractiveModeContext;
+		const controller = new InputController(tui);
+		if (followUp) await controller.handleFollowUp();
+		else await controller.submitText(text, { ownsComposer: true, editor: tui.editor });
+		expect(showError).not.toHaveBeenCalled();
+		expect(showWarning).not.toHaveBeenCalled();
+	}
+
+	async function submitSkill(args: string, pendingImages: ImageContent[] = [], expectedPromptBody = skillBody) {
+		await submitTui(`${skillCommand} ${args}`, pendingImages);
+		expectExplicitSkillPrompt(args, expectedPromptBody);
+		expect(JSON.stringify(mock.calls[0]?.context.messages)).toContain(expectedPromptBody);
+		mock.reset();
+	}
+
+	it("audits a reopened TUI skill invocation alone and keeps its user arguments before a later continue", async () => {
+		const args = "Fix the blank renderer\nCompare  both versions.";
+		const goal = `${skillCommand} ${args}`;
+		inputRewrite = { from: goal, to: goal };
+		await submitSkill(args);
+		const sessionFile = ctx.session.sessionFile;
+		if (!sessionFile) throw new Error("missing persisted skill transcript");
+		expect(await ctx.session.switchSession(sessionFile)).toBe(true);
+		expectExplicitSkillPrompt(args);
+		const first = await runFreshAudit(ctx.session);
+		expect(first.record.bundle.userRequests.entries).toEqual([{ index: 1, text: goal }]);
+		const firstWire = JSON.stringify(mock.calls[0]?.context.messages);
+		expect(firstWire).toContain("Compare  both versions.");
+		expect(firstWire).not.toContain(skillBody);
+		expect(await readArtifact(ctx.session, first.artifact)).not.toContain(skillBody);
+
+		await ctx.session.prompt("continue");
+		const next = await runFreshAudit(ctx.session);
+		const record = await loadFreshAuditRecord(ctx.session, next.artifact);
+		expect(record.bundle.userRequests.entries).toEqual([
+			{ index: 1, text: goal },
+			{ index: 2, text: "continue" },
+		]);
+		expect(record.bundle.priorAudit?.delta.changedSections).toEqual(["userRequests"]);
+	});
+
+	it.each([
+		`${skillCommand} Original args`,
+		"Plain composer text",
+	])("runs an input-hook skill rewrite of %s without treating it as a user request", async text => {
+		const args = "HOOK_REWRITTEN_SKILL_ARGS";
+		inputRewrite = { from: text, to: `${skillCommand} ${args}` };
+		await submitTui(text);
+
+		const persisted = lastSkillPrompt();
+		expect(persisted).toMatchObject({ details: { name: skillName, args } });
+		const wire = JSON.stringify(mock.calls[0]?.context.messages);
+		expect(wire).toContain(skillBody);
+		expect(wire).toContain(args);
+		expect(persisted).not.toHaveProperty("skillInvocation");
+
+		mock.reset();
+		await expect(runFreshAudit(ctx.session)).rejects.toThrow("no user request");
+		expect(mock.calls).toHaveLength(0);
+		noPublication();
+	});
+
+	it.each([
+		{ mode: "steer", inputRewritten: false },
+		{ mode: "steer", inputRewritten: true },
+		{ mode: "followUp", inputRewritten: false },
+		{ mode: "followUp", inputRewritten: true },
+	] as const)("keeps skill provenance on compaction's first prompt fallback %j", async ({ mode, inputRewritten }) => {
+		const args = "Render the chart after compaction";
+		const text = `${skillCommand} ${args}`;
+		const showError = vi.fn();
+		const recordLocalSubmission = vi.fn(() => () => {});
+		const tui = {
+			session: ctx.session,
+			compactionQueuedMessages: [],
+			editor: { addToHistory: vi.fn(), setText: vi.fn() },
+			// The session knows this skill even though the TUI cannot classify it as a command.
+			skillCommands: new Map(),
+			fileSlashCommands: new Set(),
+			recordLocalSubmission,
+			updatePendingMessagesDisplay: vi.fn(),
+			showStatus: vi.fn(),
+			showError,
+		} as unknown as InteractiveModeContext;
+		expect(ctx.session.skills).toContainEqual(expect.objectContaining({ name: skillName }));
+		const helpers = new UiHelpers(tui);
+		const prompt = vi.spyOn(ctx.session, "prompt");
+		helpers.queueCompactionMessage(text, mode, {
+			ownsComposer: true,
+			editor: tui.editor,
+			...(inputRewritten ? { inputRewritten: true } : {}),
+		});
+		await helpers.flushCompactionQueue({ willRetry: false });
+		// Flush launches the first prompt without awaiting it. Observe the real call's promise.
+		expect(recordLocalSubmission).toHaveBeenCalledWith(text);
+		expect(prompt).toHaveBeenCalledTimes(1);
+		await prompt.mock.results[0]!.value;
+		expect(showError).not.toHaveBeenCalled();
+		expect(tui.compactionQueuedMessages).toEqual([]);
+		expect(JSON.stringify(mock.calls[0]?.context.messages)).toContain(skillBody);
+
+		const persisted = lastSkillPrompt();
+		expect(persisted).toMatchObject({ details: { name: skillName, args } });
+		if (inputRewritten) {
+			expect(persisted).not.toHaveProperty("skillInvocation");
+		} else {
+			expect(persisted).toHaveProperty("skillInvocation", "explicit-user-v1");
+		}
+	});
+
+	it("does not stamp an inline skill rewritten before the session resolves it", async () => {
+		const draft = "ordinary input";
+		inputRewrite = { from: draft, to: `Fix renderer ${skillCommand}` };
+		const tui = {
+			editor: { getText: () => draft, addToHistory: vi.fn(), setText: vi.fn() },
+			hasActiveBtw: () => false,
+			pendingImages: [],
+			session: ctx.session,
+			sessionManager: ctx.sessionManager,
+			settings: ctx.session.settings,
+			skillCommands: new Map(),
+			withLocalSubmission: (_text: string, send: () => Promise<void>) => send(),
+		} as unknown as InteractiveModeContext;
+		await new InputController(tui).handleFollowUp();
+		expect(lastSkillPrompt()).toMatchObject({ details: { name: skillName } });
+		expect(lastSkillPrompt()).not.toHaveProperty("skillInvocation");
+		await expect(runFreshAudit(ctx.session)).rejects.toThrow("no user request");
+	});
+
+	it("keeps skill image labels through both hook rewrites without claiming user intent", async () => {
+		const from = `${skillCommand} original [image 2]`;
+		inputRewrite = { from, to: `${skillCommand} changed [image 2]` };
+		beforeAgentStartRewrite = { prompt: rewrittenSkillPrompt };
+		await submitTui(from, [IMAGE, IMAGE]);
+		const wire = JSON.stringify(mock.calls[0]?.context.messages);
+		expect(wire).toContain(rewrittenSkillPrompt);
+		expect(wire).toContain("[image 2]");
+		expect(lastSkillPrompt()).not.toHaveProperty("skillInvocation");
+		mock.reset();
+		await expect(runFreshAudit(ctx.session)).rejects.toThrow("no user request");
+		expect(mock.calls).toHaveLength(0);
+		noPublication();
+	});
+
+	it.each([
+		"input result",
+		"input mutation",
+		"follow-up",
+		"before_agent_start",
+		"before-start mutation",
+		"before-start removal",
+	] as const)("runs a %s image-only skill rewrite without treating it as a user request", async rewrite => {
+		const args = "Review [image 1]";
+		const originalData = Buffer.from("original-skill-image").toString("base64");
+		const original: ImageContent = { type: "image", mimeType: "image/png", data: originalData };
+		const replacement = { ...original, data: Buffer.from("changed-skill-image").toString("base64") };
+		if (rewrite === "input result" || rewrite === "follow-up") {
+			inputImageRewrite = () => ({ images: [replacement] });
+		} else if (rewrite === "input mutation") {
+			inputImageRewrite = images => {
+				images[0]!.data = replacement.data;
+				return undefined;
+			};
+		} else if (rewrite === "before-start mutation") {
+			beforeStartImageData = replacement.data;
+		} else {
+			beforeAgentStartRewrite = { images: rewrite === "before-start removal" ? [] : [replacement] };
+		}
+
+		await submitTui(`${skillCommand} ${args}`, [original], rewrite === "follow-up");
+		expect(original.data).toBe(originalData);
+		expect(JSON.stringify(mock.calls[0]?.context.messages)).toContain(skillBody);
+		expect(firstWireContent()?.filter(block => block.type === "image")).toEqual(
+			rewrite === "before-start removal" ? [] : [replacement],
+		);
+		const persisted = lastSkillPrompt();
+		expect(persisted).toMatchObject({ details: { name: skillName, args } });
+		expect(persisted).not.toHaveProperty("skillInvocation");
+		expect(JSON.stringify(ctx.sessionManager.getBranchForFidelity())).not.toContain(originalData);
+
+		mock.reset();
+		await expect(runFreshAudit(ctx.session)).rejects.toThrow("no user request");
+		expect(mock.calls).toHaveLength(0);
+		noPublication();
+	});
+
+	it("audits an explicit TUI skill when the input hook clones its image without changing the bytes", async () => {
+		const cloneImages = vi.fn((images: ImageContent[]) => ({ images: images.map(image => ({ ...image })) }));
+		inputImageRewrite = cloneImages;
+		const args = "Review [image 1]";
+		const image = { ...IMAGE };
+		await submitSkill(args, [image]);
+		expect(cloneImages).toHaveBeenCalledTimes(1);
+		const { record } = await runFreshAudit(ctx.session);
+		expect(record.bundle.userRequests.entries).toMatchObject([{ index: 1, text: `${skillCommand} ${args}` }]);
+		expect(firstWireContent()?.filter(block => block.type === "image")).toEqual([image]);
+	});
+
+	it("audits an explicit SDK skill invocation without its generated body", async () => {
+		const args = "Fix the renderer from the SDK";
+		await ctx.session.invokeSkill(skillName, args, {
+			sdkRunCapability: createSdkRunCapability("fresh-audit-sdk-skill-fixture"),
+		});
+		expectExplicitSkillPrompt(args);
+		mock.reset();
+		const { record } = await runFreshAudit(ctx.session);
+		expect(record.bundle.userRequests.entries).toEqual([{ index: 1, text: `${skillCommand} ${args}` }]);
+		expect(JSON.stringify(mock.calls[0]?.context.messages)).not.toContain(skillBody);
+	});
+
+	it.each([false, true])("does not turn a model skill chain into a user request (user goal: %s)", async withUser => {
+		const args = "MODEL_AUTHORED_ALTERNATE_GOAL";
+		mock.push({ content: [{ type: "toolCall", name: "skill", arguments: { name: skillName, args } }] });
+		if (withUser) await ctx.session.prompt(request);
+		else await ctx.session.prompt("Start background work", { synthetic: true });
+		await ctx.session.waitForIdle();
+
+		// The mocked model must have reached SkillTool.execute, and the real bridge must have persisted the chain.
+		const persisted = lastSkillPrompt();
+		expect(persisted).toMatchObject({ details: { name: skillName, args } });
+		expect(persisted).not.toHaveProperty("skillInvocation");
+		expect(JSON.stringify(persisted)).toContain(skillBody);
+		mock.reset();
+		if (!withUser) {
+			await expect(runFreshAudit(ctx.session)).rejects.toThrow("no user request");
+			expect(mock.calls).toHaveLength(0);
+			noPublication();
+			return;
+		}
+
+		const { record } = await runFreshAudit(ctx.session);
+		expect(record.bundle.userRequests.entries).toEqual([{ index: 1, text: request }]);
+		expect(record.bundle.trace.entries).toContainEqual(
+			expect.objectContaining({
+				kind: "tool_call",
+				tool: "skill",
+				arguments: expect.objectContaining({ name: skillName, args }),
+				result: expect.objectContaining({ isError: false }),
+			}),
+		);
+		expect(JSON.stringify(mock.calls[0]?.context.messages)).not.toContain(skillBody);
+	});
+
+	it("does not trust a skill provenance marker from a before_agent_start hook", async () => {
+		forgeHookSkillPrompt = true;
+		await ctx.session.prompt("Start background work", { synthetic: true });
+		const persisted = lastSkillPrompt();
+		expect(persisted).toMatchObject({ content: hookSkillBody });
+		expect(persisted).not.toHaveProperty("skillInvocation");
+		mock.reset();
+		await expect(runFreshAudit(ctx.session)).rejects.toThrow("no user request");
+		expect(mock.calls).toHaveLength(0);
+		noPublication();
+	});
+
+	it("does not treat user-attributed skill details in a reopened base transcript as a request", async () => {
+		const forgedArgs = "BASE_HOOK_AUTHORED_ALTERNATE_GOAL";
+		const details = {
+			name: skillName,
+			args: forgedArgs,
+			invocationOrigin: "user",
+			skillInvocation: "explicit-user-v1",
+		};
+		const timestamp = new Date(0).toISOString();
+		const sessionId = "base-hook-skill";
+		const sessionFile = path.join(ctx.tempDir, `${timestamp.replace(/[:.]/g, "-")}_${sessionId}.jsonl`);
+		// Write the base version's JSONL directly: its custom-message details had no provenance boundary.
+		const records = [
+			{ type: "session", version: 5, starredPatchVersion: 1, id: sessionId, timestamp, cwd: ctx.tempDir },
+			{
+				type: "custom_message",
+				id: "base-hook",
+				parentId: null,
+				timestamp,
+				customType: SKILL_PROMPT_MESSAGE_TYPE,
+				attribution: "user",
+				display: true,
+				content: hookSkillBody,
+				details,
+			},
+		];
+		fs.writeFileSync(sessionFile, `${records.map(record => JSON.stringify(record)).join("\n")}\n`, { mode: 0o600 });
+		if (process.platform !== "win32") expect(fs.statSync(sessionFile).mode & 0o777).toBe(0o600);
+		expect(await ctx.session.switchSession(sessionFile)).toBe(true);
+		expect(lastSkillPrompt()).toMatchObject({ attribution: "user", content: hookSkillBody, details });
+		await expect(runFreshAudit(ctx.session)).rejects.toThrow("no user request");
+		expect(mock.calls).toHaveLength(0);
+		noPublication();
+
+		await submit();
+		const { artifact } = await runFreshAudit(ctx.session);
+		const record = await loadFreshAuditRecord(ctx.session, artifact);
+		expect(record.bundle.userRequests.entries).toEqual([{ index: 1, text: request }]);
+		const wire = JSON.stringify(mock.calls[0]?.context.messages);
+		expect(wire).toContain(request);
+		for (const payload of [wire, await readArtifact(ctx.session, artifact)]) {
+			expect(payload).not.toContain(forgedArgs);
+			expect(payload).not.toContain(hookSkillBody);
+		}
+	});
+
+	it.each([
+		false,
+		true,
+	])("audits only the original TUI skill image references and applies both image refusals (hook rewrites prompt: %s)", async rewrite => {
+		beforeAgentStartRewrite = rewrite ? { prompt: rewrittenSkillPrompt } : undefined;
+		const args = "Compare [image 2] with [image 1] and revisit [image 2]";
+		const second = { ...IMAGE, data: Buffer.from("other-mockup-png").toString("base64") };
+		const unused = { ...IMAGE, data: Buffer.from("unused-mockup-png").toString("base64") };
+		await submitSkill(args, [IMAGE, second, unused], rewrite ? rewrittenSkillPrompt : skillBody);
+
+		ctx.session.settings.set("images.blockImages", true);
+		await expect(runFreshAudit(ctx.session)).rejects.toThrow("images.blockImages");
+		ctx.session.settings.set("images.blockImages", false);
+		const obfuscator = createSecretObfuscator([{ type: "plain", content: "[image 2]" }]);
+		const original = ctx.session.secretObfuscator;
+		Object.defineProperty(ctx.session, "secretObfuscator", { get: () => obfuscator, configurable: true });
+		await expect(runFreshAudit(ctx.session)).rejects.toThrow("configured secrets are masked");
+		expect(mock.calls).toHaveLength(0);
+		noPublication();
+		Object.defineProperty(ctx.session, "secretObfuscator", { get: () => original, configurable: true });
+
+		const { artifact } = await runFreshAudit(ctx.session);
+		const record = await loadFreshAuditRecord(ctx.session, artifact);
+		expect(record.bundle.userRequests.entries).toMatchObject([{ index: 1, text: `${skillCommand} ${args}` }]);
+		const refs = record.bundle.userRequests.entries[0]?.images ?? [];
+		expect(refs).toHaveLength(2);
+		expect(await Promise.all(refs.map(ref => readArtifact(ctx.session, ref.artifact)))).toEqual([
+			second.data,
+			IMAGE.data,
+		]);
+		expect(firstWireContent()?.filter(block => block.type === "image")).toEqual([second, IMAGE]);
+		const wire = JSON.stringify(mock.calls[0]?.context.messages);
+		expect(wire).not.toContain(skillBody);
+		expect(wire).not.toContain(rewrittenSkillPrompt);
+	});
+
+	it("does not audit legacy, malformed, or non-user skill entries as the session goal", async () => {
+		ctx.sessionManager.appendCustomMessageEntry(
+			SKILL_PROMPT_MESSAGE_TYPE,
+			"User: GENERATED_ARG_NOT_USER_TEXT",
+			true,
+			{ name: skillName, args: { goal: "not a string" } },
+			"user",
+		);
+		ctx.sessionManager.appendCustomMessageEntry(SKILL_PROMPT_MESSAGE_TYPE, "AGENT_SKILL_CONTENT", true, {
+			name: skillName,
+			args: "agent chose this",
+		});
+		ctx.sessionManager.appendCustomMessageEntry(
+			"handoff",
+			"UNRELATED_CUSTOM_CONTENT",
+			true,
+			{ name: skillName, args: "looks like a skill" },
+			"user",
+		);
+		ctx.sessionManager.appendCustomMessageEntry(
+			SKILL_PROMPT_MESSAGE_TYPE,
+			[{ type: "text", text: "GENERATED_LEGACY_SKILL_PROMPT" }, { type: "text", text: "[image 1]" }, IMAGE],
+			true,
+			{ name: skillName, args: "Review [image 1]" },
+			"user",
+		);
+		await expect(runFreshAudit(ctx.session)).rejects.toThrow("no user request");
+		expect(mock.calls).toHaveLength(0);
+		noPublication();
+
+		await ctx.session.prompt("continue");
+		mock.reset();
+		const { record } = await runFreshAudit(ctx.session);
+		expect(record.bundle.userRequests.entries).toEqual([{ index: 1, text: "continue" }]);
+		expect(firstWireContent()?.filter(block => block.type === "image")).toEqual([]);
+		const wire = JSON.stringify(mock.calls[0]?.context.messages);
+		for (const content of [
+			"GENERATED_ARG_NOT_USER_TEXT",
+			"AGENT_SKILL_CONTENT",
+			"UNRELATED_CUSTOM_CONTENT",
+			"GENERATED_LEGACY_SKILL_PROMPT",
+		]) {
+			expect(wire).not.toContain(content);
+		}
+	});
 
 	it("audits a request that compaction moved to cold storage by its original text", async () => {
 		const goal = `keep original goal ${"x".repeat(2048)}`;
