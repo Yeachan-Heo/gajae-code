@@ -12,6 +12,7 @@ import {
 	executeReadQuery,
 	parseSqlitePathCandidates,
 	parseSqliteSelector,
+	renderRow,
 	renderTable,
 } from "../../src/tools/sqlite-reader";
 import { WriteTool } from "../../src/tools/write";
@@ -578,18 +579,67 @@ describe("SQLite tool support", () => {
 		).rejects.toThrow(/not found/i);
 	});
 
-	it("truncates wide rows to the configured table width", () => {
-		const rendered = renderTable(["id", "payload"], [{ id: 1, payload: "x".repeat(320) }], {
-			totalCount: 1,
-			offset: 0,
-			limit: 20,
-			table: "wide_rows",
-			dbPath: sqlitePath,
-		});
+	it("truncates wide rows to the configured table width and says how to see full values", () => {
+		const meta = { totalCount: 2, offset: 0, limit: 20, table: "wide_rows", dbPath: sqlitePath };
+		const rendered = renderTable(
+			["id", "payload"],
+			[
+				{ id: 1, payload: "x".repeat(320) },
+				{ id: 2, payload: "y".repeat(320) },
+			],
+			meta,
+		);
 
 		for (const line of rendered.split("\n")) {
 			expect(Bun.stringWidth(line)).toBeLessThanOrEqual(120);
 		}
+		expect(rendered.split("\n").at(-1)).toMatch(/^\[Some cells were truncated .* to see full values\]$/);
+
+		const fitting = renderTable(
+			["id", "payload"],
+			[
+				{ id: 1, payload: "short" },
+				{ id: 2, payload: "also short" },
+			],
+			meta,
+		);
+		expect(fitting).not.toContain("truncated");
+	});
+
+	it("shows a single row whose cells do not fit as a record with full values", async () => {
+		const result = await readTool.execute("sqlite-raw-single-wide-row", {
+			path: `${sqlitePath}?q=SELECT id, payload FROM wide_rows WHERE id = 1`,
+		});
+
+		expect(getText(result)).toBe(`id: 1\npayload: ${"x".repeat(320)}`);
+	});
+
+	it("keeps multi-line wide text intact in a single-row result", () => {
+		const body = `[결제 완료]\n예약번호: 1470\n${"예약 구분 상세 안내 ".repeat(20)}끝`;
+		const rendered = renderTable(["message_id", "body"], [{ message_id: 7, body }], {
+			totalCount: 1,
+			offset: 0,
+			limit: 1,
+			table: "query",
+			dbPath: sqlitePath,
+		});
+
+		expect(rendered).toBe(`message_id: 7\nbody: ${body}`);
+	});
+
+	it("returns full column values for a row lookup", async () => {
+		const result = await readTool.execute("sqlite-row-wide", { path: `${sqlitePath}:wide_rows:1` });
+
+		expect(getText(result)).toBe(`id: 1\npayload: ${"x".repeat(320)}`);
+	});
+
+	it("bounds a single-row record to the read output budget", () => {
+		const rendered = renderRow({ id: 1, payload: "가".repeat(30_000) });
+		const [, notice] = rendered.split("…\n");
+
+		expect(rendered.startsWith("id: 1\npayload: 가가가")).toBe(true);
+		expect(notice).toMatch(/^\[Row output truncated at .* select fewer columns or read long values in parts/);
+		expect(Buffer.byteLength(rendered, "utf-8")).toBeLessThanOrEqual(50 * 1024 + Buffer.byteLength(`…\n${notice}`));
 	});
 
 	it("inserts rows through the write tool with JSON5 content", async () => {
