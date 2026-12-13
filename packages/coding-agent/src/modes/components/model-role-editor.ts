@@ -1,4 +1,4 @@
-import { isDeepStrictEqual } from "node:util";
+import * as util from "node:util";
 import { ThinkingLevel } from "@gajae-code/agent-core";
 import type { Model } from "@gajae-code/ai/core";
 import { matchesKey, truncateToWidth } from "@gajae-code/tui";
@@ -254,7 +254,7 @@ export class ModelRoleEditor {
 			await this.settings.commitAtomicBatchWithCurrent(current => {
 				const patches: SettingsAtomicPatch[] = [];
 				for (const path of ["modelRoles", "task.agentModelOverrides"] as const) {
-					const changed = this.#roles.filter(r => r.path === path && !isDeepStrictEqual(r.chain, r.original));
+					const changed = this.#roles.filter(r => r.path === path && !util.isDeepStrictEqual(r.chain, r.original));
 					if (!changed.length) continue;
 					const raw =
 						path === "modelRoles"
@@ -264,15 +264,15 @@ export class ModelRoleEditor {
 						throw new Error("invalid role config");
 					const next: Record<string, ModelSelectorValue> = { ...(raw as Record<string, ModelSelectorValue>) };
 					for (const role of changed) {
-						if (!isDeepStrictEqual(normalizeModelSelectorValue(next[role.name]), role.original))
+						if (!util.isDeepStrictEqual(normalizeModelSelectorValue(next[role.name]), role.original))
 							throw new Error("conflict");
 						if (role.chain.length) next[role.name] = role.chain.length === 1 ? role.chain[0] : role.chain;
 						else delete next[role.name];
 					}
 					patches.push({ path, op: "set", value: next });
 				}
-				if (!isDeepStrictEqual(this.#cycle, this.#originalCycle ?? ["default"])) {
-					if (!isDeepStrictEqual(current.cycleOrder, this.#originalCycle)) throw new Error("conflict");
+				if (!util.isDeepStrictEqual(this.#cycle, this.#originalCycle ?? ["default"])) {
+					if (!util.isDeepStrictEqual(current.cycleOrder, this.#originalCycle)) throw new Error("conflict");
 					patches.push({ path: "cycleOrder", op: "set", value: this.#cycle });
 				}
 				if (this.#limit !== (this.#originalLimit ?? -1)) {
