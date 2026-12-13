@@ -454,6 +454,30 @@ for (const name of PROJECT_DENIED_ENV_NAMES) {
 if (hindsightSpawnBaseline !== undefined) installHindsightDefaultSpawnEnv(hindsightSpawnBaseline);
 const projectDeniedKeys = new Set<string>(PROJECT_DENIED_ENV_NAMES.map(canonicalEnvKey));
 
+/** The user's own files, highest precedence first. */
+const userEnvFiles = [agentEnv, piEnv, homeEnv, homeShellEnv];
+
+// A project `.env` wins over the user's files, but must not lift a restriction set there.
+// Drop its looser value, whether Bun loaded it or the loop below would. A value that only
+// the shell can have set still wins, and a project may restrict more.
+for (const key of RESTRICTIVE_SETTINGS.keys()) {
+	const declared = projectEnv[key];
+	const dynamic = projectSnapshot.dynamic.has(key);
+	if (declared === undefined && !dynamic) continue;
+	const own = userEnvFiles.map(file => resolveFileEnvValue(file, key)).find(value => value !== undefined);
+	if (restrictiveSetting(key, own) === undefined) continue;
+	const runtime = Bun.env[key];
+	if (runtime === undefined) {
+		if (restrictiveSetting(key, declared) === undefined) projectDeniedKeys.add(key);
+	} else if (
+		restrictiveSetting(key, runtime) === undefined &&
+		(dynamic || runtime === declared || runtime.trim() === declared)
+	) {
+		delete Bun.env[key];
+		projectDeniedKeys.add(key);
+	}
+}
+
 /**
  * Per-launch managed-owner context. Only a launcher or the managed-owner supervisor
  * sets these, for one exact child; a dotenv file in any layer is not a launch. The
@@ -481,7 +505,7 @@ const launcherOnlyKeys = new Set<string>(LAUNCHER_ONLY_ENV_NAMES.map(canonicalEn
 /** What the loop below fills from the user's own files, by canonical name. */
 const userFileEnv = new Map<string, string>();
 
-for (const file of [projectSnapshot.loadedValues, agentEnv, piEnv, homeEnv, homeShellEnv]) {
+for (const file of [projectSnapshot.loadedValues, ...userEnvFiles]) {
 	for (const key in file) {
 		if (file === projectSnapshot.loadedValues && projectDeniedKeys.has(key)) continue;
 		if (launcherOnlyKeys.has(canonicalEnvKey(key))) continue;

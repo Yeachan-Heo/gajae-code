@@ -226,7 +226,7 @@ export function gjcChildInheritedEnv(
 	env: Record<string, string | undefined> = process.env,
 	childAgentDir: string = getAgentDir(),
 ): Record<string, string | undefined> {
-	const inherited = withoutUserFileEnv(withoutProjectEnv(env), childAgentDir);
+	const inherited = withoutProjectEnv(withoutUserFileEnv(env, childAgentDir));
 	for (const name of ["GJC_CODING_AGENT_DIR", "PI_CODING_AGENT_DIR"]) {
 		const directory = inherited[name];
 		if (directory && !path.isAbsolute(directory)) inherited[name] = path.resolve(childAgentDir);

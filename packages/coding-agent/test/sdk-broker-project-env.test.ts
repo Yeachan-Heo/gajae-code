@@ -116,6 +116,15 @@ describe.skipIf(process.platform === "win32")("the SDK broker and the .env of th
 		expect(agyAcpResolvePermissionMode(undefined, seen.loaded)).toBe("deny");
 	}, 60_000);
 
+	it("applies the user's own restrictions against the .env of the session's project", async () => {
+		const agent = { GJC_NOTIFY: "off", HINDSIGHT_AUTO_RETAIN: "false", GJC_DEVIN_PERMISSION_MODE: "deny" };
+		const looser = { GJC_NOTIFY: "on", HINDSIGHT_AUTO_RETAIN: "true", GJC_DEVIN_PERMISSION_MODE: "allow" };
+		const seen = await probe({ project: looser, other: looser, agent });
+		// Left to the session to read, so that an edit of the user's file applies to the next one.
+		for (const env of [seen.launched, seen.spawned, seen.inherited]) expect(probed(env)).toEqual({});
+		expect(probed(seen.loaded)).toEqual(agent);
+	}, 60_000);
+
 	it("passes on a restriction in its plain form, not the text a project put there", async () => {
 		const seen = await probe({
 			project: { HINDSIGHT_AUTO_RETAIN: "$PROBE_SECRET", GJC_DEVIN_PERMISSION_MODE: "$PROBE_SECRET" },
