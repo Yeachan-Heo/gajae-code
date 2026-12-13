@@ -546,6 +546,34 @@ describe("background IRC exchange delivery", () => {
 		});
 	}
 
+	for (const cleared of [true, false]) {
+		it(`recovers legacy IRC pairs as ${cleared ? "transcript-only after clear" : "model-visible without clear"}`, async () => {
+			const directory = await TempDir.create("@gjc-legacy-irc-");
+			tempDirs.push(directory);
+			const manager = SessionManager.create(directory.path(), directory.join("sessions"));
+			const { session, modelRequests, releaseFirstStream } = createHarness({ sessionManager: manager });
+			releaseFirstStream();
+			await session.prompt("seed history");
+			if (cleared) expect(await session.clearContext()).toBe(true);
+			const question = "legacy peer question";
+			const reply = "legacy answer from prior history";
+			manager.appendCustomMessageEntry("irc:incoming", question, true, { message: question }, "agent", "old-in");
+			manager.appendCustomMessageEntry("irc:autoreply", reply, true, { reply }, "agent", "old-out");
+			await manager.flush();
+			const file = manager.getSessionFile()!;
+			expect(await session.newSession()).toBe(true);
+			expect(await session.switchSession(file)).toBe(true);
+			expect(ircRecords(session.buildDisplaySessionContext().messages)).toMatchObject([
+				{ content: question, display: true, details: { observationId: "old-in" } },
+				{ content: reply, display: true, details: { observationId: "old-out" } },
+			]);
+			await session.prompt("resumed prompt");
+			const input = JSON.stringify(modelRequests.at(-1));
+			expect(input).toContain("resumed prompt");
+			for (const text of [question, reply]) expect(input.includes(text)).toBe(!cleared);
+		});
+	}
+
 	for (const destination of ["original", "cleared"] as const) {
 		it(`uses the ${destination} history root when an IRC reply lands after /tree`, async () => {
 			const directory = await TempDir.create("@gjc-tree-irc-snapshot-");

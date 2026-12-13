@@ -276,6 +276,7 @@ import {
 	type FileMentionMessage,
 	type HookMessage,
 	type PythonExecutionMessage,
+	readIrcExchangeDetails,
 	readIrcExchangeObservationId,
 	sanitizeRehydratedOpenAIResponsesAssistantMessage,
 	stripInternalDetailsFields,
@@ -3421,6 +3422,8 @@ export function buildSessionContext(
 	path.reverse();
 
 	// Extract settings and find compaction
+	const root = path[0];
+	const clearRootId = root?.type === "custom" && root.customType === "context_clear" ? root.id : null;
 	let thinkingLevel: string | undefined = "off";
 	let serviceTier: ServiceTier | undefined;
 	const models: Record<string, string> = {};
@@ -3544,11 +3547,14 @@ export function buildSessionContext(
 			associateSessionMessageEntryId(message, entry.id);
 			messages.push(message);
 		} else if (entry.type === "custom_message") {
+			// Legacy observation IDs identify deliveries, not the history used to generate them.
+			// Only project the exclusion onto the recovered message, never the stored row.
+			const irc = clearRootId === null ? undefined : readIrcExchangeDetails(entry);
 			const message = createCustomMessage(
 				entry.customType,
 				entry.content,
 				entry.display,
-				entry.details,
+				irc && irc.snapshotClearRootId !== clearRootId ? { ...irc, excludeFromContext: true } : entry.details,
 				entry.timestamp,
 				entry.attribution,
 			);

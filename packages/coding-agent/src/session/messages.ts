@@ -295,10 +295,11 @@ export interface CustomMessage<T = unknown> {
 
 export interface IrcExchangeDetails {
 	observationId: string;
+	snapshotClearRootId?: string | null;
 	excludeFromContext?: true;
 }
 
-function readIrcExchangeDetails(
+export function readIrcExchangeDetails(
 	message: Pick<CustomMessage, "customType" | "details">,
 ): IrcExchangeDetails | undefined {
 	if (message.customType !== "irc:incoming" && message.customType !== "irc:autoreply") return undefined;

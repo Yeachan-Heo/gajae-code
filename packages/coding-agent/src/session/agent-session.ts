@@ -34056,6 +34056,7 @@ export class AgentSession {
 		if (exchange.snapshotClearRootId !== undefined) {
 			const crossesClear = exchange.snapshotClearRootId !== this.sessionManager.getContextClearRootId();
 			for (const record of exchange.messages) {
+				record.details.snapshotClearRootId = exchange.snapshotClearRootId;
 				if (crossesClear) record.details.excludeFromContext = true;
 				else delete record.details.excludeFromContext;
 			}
