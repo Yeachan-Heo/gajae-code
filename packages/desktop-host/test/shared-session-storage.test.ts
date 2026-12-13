@@ -339,7 +339,8 @@ test("exact old, revised and continued views survive fresh host and SDK owners w
 	expect(row.sessionId).toBe(oldView.sessionId);
 	expect((await Bun.file(transcript).text()).startsWith(bytes)).toBe(true);
 	expect(h.snapshot().sessions.map(item => item.id)).toEqual([sessionId]);
-});
+	// The file's first test: it also pays the SDK's first-use loading, on top of five turns and three restarts.
+}, 30_000);
 
 test("a busy continuation cannot overwrite the saved selection and its settled ACK advances it", async () => {
 	let block = false;
