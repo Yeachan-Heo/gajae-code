@@ -2620,6 +2620,16 @@ export const SESSION_OVERSIZED_RECOVERY_MESSAGE =
  * Enforce's write gate refused a write before it wrote anything (another process holds the session,
  * or its claim failed): not a persistence failure, and nothing to keep in memory.
  */
+/**
+ * A compaction refused only because the pre-eviction transcript is over the per-file cap. It is
+ * the one write that makes the transcript fit: refusing it would roll it back before its caller
+ * evicts the compacted history, so no compaction could ever shrink the transcript. It stays
+ * resident with the rewrite owed, and the post-compaction rewrite (or close) persists it.
+ */
+function isOverCapCompaction(entry: SessionEntry, error: unknown): boolean {
+	return entry.type === "compaction" && error instanceof SessionNearLimitRewriteError;
+}
+
 function isOwnershipWriteRefusal(error: unknown): error is SessionHeldError | SessionOwnershipError {
 	return error instanceof SessionHeldError || error instanceof SessionOwnershipError;
 }
@@ -18183,7 +18193,13 @@ export class SessionManager {
 			await this.flush();
 		} catch (error) {
 			if (error === undefined || error !== this.getAppendIdentityMismatch()) throw error;
+			return;
 		}
+		// A refused near-limit rewrite leaves entries resident with the rewrite owed and nothing
+		// latched. The caller replaces resident state next, so pay the debt now, as close() does,
+		// and let a still-refused rewrite fail the leave instead of dropping those entries.
+		if (this.persist && this.#sessionFile && this.#needsFullRewriteOnNextPersist && !this.#readOnlyResume)
+			await this.#rewriteFile();
 	}
 
 	#releaseClosedSessionState(): void {
@@ -20259,6 +20275,7 @@ export class SessionManager {
 				this.#readOnlyResume = false;
 			} catch (err) {
 				this.#recordPersistError(err);
+				if (isOverCapCompaction(entry, err)) return;
 				throw this.#persistError ?? toError(err);
 			}
 			return;
@@ -20352,6 +20369,7 @@ export class SessionManager {
 					err instanceof SessionNearLimitRewriteError ? err.transcriptBytes : this.getTranscriptFileBytes();
 				if (err instanceof SessionNearLimitRewriteError) {
 					this.#needsFullRewriteOnNextPersist = true;
+					if (isOverCapCompaction(entry, err)) return;
 					throw nearLimit(liveBytesBefore);
 				}
 				try {
@@ -20363,6 +20381,7 @@ export class SessionManager {
 					// the typed near-limit outcome instead of an unclassified abort.
 					if (rewriteError instanceof SessionNearLimitRewriteError) {
 						this.#needsFullRewriteOnNextPersist = true;
+						if (isOverCapCompaction(entry, rewriteError)) return;
 						throw nearLimit(liveBytesBefore);
 					}
 					throw rewriteError;
@@ -20482,6 +20501,10 @@ export class SessionManager {
 		if (entry.type === "label") this.#labelRevision++;
 		try {
 			this._persist(residentEntry);
+			// An over-cap compaction returns with its rewrite still owed: nothing reached the
+			// transcript, so sidecars must not index it until the owed rewrite lands.
+			if (this.#needsFullRewriteOnNextPersist && residentEntry.type === "compaction")
+				transcriptDurableForSidecar = false;
 		} catch (error) {
 			if (error instanceof ManagedCommittedMutationError) {
 				if (sidecarAppendCharge > 0) activeRuntime?.accountant.release(sidecarAppendCharge);

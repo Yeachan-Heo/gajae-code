@@ -272,6 +272,78 @@ describe("SessionManager managed append overflow recovery", () => {
 		expect(fs.readFileSync(sessionFile, "utf8")).toContain("never-written");
 	});
 
+	it("fails a leave flush while a refused rewrite still owes the resident entries", async () => {
+		const root = makeTempDir();
+		const cwd = path.join(root, "workspace");
+		fs.mkdirSync(cwd, { recursive: true });
+		const destination = SessionManager.managedDestination(cwd, path.join(root, "agent"));
+		if (destination.kind !== "managed") throw new Error("Expected managed destination");
+
+		const manager = SessionManager.create(cwd, destination);
+		manager.appendMessage({ role: "user", content: "resident-only", timestamp: 1 });
+		const refuse = () => {
+			throw new Error("content_too_large");
+		};
+		const replaceSpy = vi.spyOn(ManagedSessionDescendantStore.prototype, "replaceSync").mockImplementation(refuse);
+		const replaceExpectedSpy = vi
+			.spyOn(ManagedSessionDescendantStore.prototype, "replaceExpectedIdentitySync")
+			.mockImplementation(refuse);
+		await expect(manager.ensureOnDisk()).rejects.toBeInstanceOf(SessionNearLimitRewriteError);
+
+		// /new, /resume and /fork flush before replacing resident state. With nothing latched,
+		// a successful flush would let them drop the only copy of "resident-only".
+		await expect(manager.flushBeforeLeaving()).rejects.toBeInstanceOf(SessionNearLimitRewriteError);
+
+		replaceSpy.mockRestore();
+		replaceExpectedSpy.mockRestore();
+		await manager.flushBeforeLeaving();
+		const sessionFile = manager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected managed session file");
+		expect(fs.readFileSync(sessionFile, "utf8")).toContain("resident-only");
+		await manager.close();
+	});
+
+	it("admits an over-cap compaction so evicting the compacted history can make the transcript fit", async () => {
+		const root = makeTempDir();
+		const cwd = path.join(root, "workspace");
+		fs.mkdirSync(cwd, { recursive: true });
+		const destination = SessionManager.managedDestination(cwd, path.join(root, "agent"));
+		if (destination.kind !== "managed") throw new Error("Expected managed destination");
+
+		const manager = SessionManager.create(cwd, destination);
+		manager.appendMessage({ role: "user", content: "compacted-away", timestamp: 1 });
+		await manager.ensureOnDisk();
+		const firstKeptEntryId = manager.appendMessage({ role: "user", content: "kept", timestamp: 2 });
+		// The transcript is over the cap until compaction evicts its history.
+		const refuse = () => {
+			throw new Error("content_too_large");
+		};
+		const appendSpy = vi
+			.spyOn(ManagedSessionDescendantStore.prototype, "appendExpectedSync")
+			.mockImplementation(refuse);
+		const replaceSpy = vi
+			.spyOn(ManagedSessionDescendantStore.prototype, "replaceExpectedIdentitySync")
+			.mockImplementation(refuse);
+		expect(() => manager.appendMessage({ role: "user", content: "over-cap", timestamp: 3 })).toThrow(
+			SessionNearLimitAppendError,
+		);
+
+		// A second compaction must not be rolled back before its caller can evict.
+		const compactionId = manager.appendCompaction("summary", "short", firstKeptEntryId, 123);
+		expect(manager.getEntry(compactionId)?.type).toBe("compaction");
+		expect(manager.getLatchedPersistenceFailure()).toBeUndefined();
+
+		// Eviction shrinks the transcript; the post-compaction rewrite then persists it.
+		appendSpy.mockRestore();
+		replaceSpy.mockRestore();
+		manager.evictCompactedContent(firstKeptEntryId, compactionId);
+		await manager.rewriteEntries();
+		const sessionFile = manager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected managed session file");
+		expect(fs.readFileSync(sessionFile, "utf8")).toContain(compactionId);
+		await manager.close();
+	});
+
 	it("still latches a real I/O failure of the same rewrite", async () => {
 		const root = makeTempDir();
 		const cwd = path.join(root, "workspace");
