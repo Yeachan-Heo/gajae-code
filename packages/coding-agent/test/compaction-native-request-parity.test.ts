@@ -26,6 +26,7 @@ import * as path from "node:path";
 import { gunzipSync } from "node:zlib";
 import type { AgentMessage } from "@gajae-code/agent-core/types";
 import { Effort, type Model } from "@gajae-code/ai";
+import { isThinkingPrefixInvalidated } from "@gajae-code/ai/core";
 import { getBundledModel } from "@gajae-code/ai/models";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
@@ -999,6 +1000,29 @@ describe("native compaction request equals the ordinary turn of the same session
 		});
 
 		const localReply = () => sse([start, ...text(0, "## Goal\nLocal summary."), ...stop("end_turn")]);
+
+		it("uses a local summary when reopening invalidates a retained thinking signature", async () => {
+			const session = await openSession();
+			queue.push(turnResponses(false).tool, turnResponses(true).second, compactionReply);
+			await session.prompt("Read notes.txt");
+			await session.waitForIdle();
+			await session.compact();
+			const reopened = session.sessionManager.buildSessionContext().messages;
+			expect(reopened.some(message => message.role === "assistant" && isThinkingPrefixInvalidated(message))).toBe(
+				true,
+			);
+			session.agent.replaceMessages(reopened);
+
+			setSystemTime(new Date(Date.now() + 10 * 60_000));
+			queue.push(turnResponses(false).third);
+			await session.prompt("What is the second line?");
+			await session.waitForIdle();
+			const before = calls.length;
+			queue.push(localReply, localReply, localReply);
+			const result = await session.compact();
+			expect(calls.slice(before).every(call => call.kind === "turn")).toBe(true);
+			expect(result.summary).toContain("Local summary.");
+		});
 
 		it("falls back to the local summary when the live summary is not the one the compaction updates", async () => {
 			const session = await openSession();

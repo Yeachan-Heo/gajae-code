@@ -131,6 +131,7 @@ import {
 	isContextOverflow,
 	isFastModeEffectiveForProvider,
 	isImageOnlyModel,
+	isThinkingPrefixInvalidated,
 	isUsageLimitError,
 	modelSupportsMaintenanceCalls,
 	modelSupportsServiceTier,
@@ -18579,6 +18580,10 @@ export class AgentSession {
 			const sameRole = live.role === persisted.role;
 			if (!sameRole || live.timestamp !== persisted.timestamp) {
 				throw new Error("Native compaction history does not line up with the live conversation");
+			}
+			// Only the live copy carries the invalidation mark; cloning the stored turn would lose it.
+			if (live.role === "assistant" && isThinkingPrefixInvalidated(live) && hasSignedThinking(persisted)) {
+				throw new Error("A previous compaction invalidated the retained thinking signature");
 			}
 			// The previous summary is the live message itself (timestamp, token count, short summary,
 			// payload), the one a turn sends; the persisted copy only proves it is the same summary.
