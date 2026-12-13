@@ -3,8 +3,9 @@
  *
  * The bundle is assembled mechanically from the session transcript, without
  * asking the orchestrator model to summarize it. Assistant prose and every
- * thinking/reasoning block are dropped. Only verbatim user requests, tool calls
- * with bounded outcomes, and referenced non-code artifact paths survive.
+ * thinking/reasoning block are dropped. Only user requests (including explicit
+ * skill invocations), tool calls with bounded outcomes, and referenced non-code
+ * artifact paths survive.
  */
 import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
@@ -13,8 +14,10 @@ import * as path from "node:path";
 import { type AgentMessage, INTENT_FIELD } from "@gajae-code/agent-core";
 import type { ImageContent, TextContent } from "@gajae-code/ai/core";
 import { canonicalJson } from "../sdk/broker/canonical-json";
-import type { SessionEntry } from "../session/session-manager";
+import { SKILL_PROMPT_MESSAGE_TYPE, type SkillPromptDetails } from "../session/messages";
+import type { CustomMessageEntry, SessionEntry } from "../session/session-manager";
 import { expandTilde } from "../tools/path-utils";
+import { imageReferenceNumbers } from "../utils/pasted-image-path";
 import { workspacePhysicalPath } from "./workspace-guard";
 
 export const FRESH_AUDIT_BUNDLE_SCHEMA = "gjc.fresh_audit.evidence.v1";
@@ -278,6 +281,15 @@ function truncateHeadTail(text: string, max: number): { text: string; truncatedC
 	};
 }
 
+/**
+ * Copy one property of an arbitrary string-keyed object (tool arguments) as an
+ * own data property. Plain assignment of `__proto__` would set the prototype
+ * and drop the value.
+ */
+function setOwn(target: Record<string, unknown>, key: string, value: unknown): void {
+	Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
+}
+
 function boundValue(value: unknown, depth = 0): unknown {
 	if (typeof value === "string") {
 		if (value.length <= MAX_ARGUMENT_STRING_CHARS) return value;
@@ -289,7 +301,7 @@ function boundValue(value: unknown, depth = 0): unknown {
 	if (value && typeof value === "object") {
 		const bounded: Record<string, unknown> = {};
 		for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-			bounded[key] = boundValue(item, depth + 1);
+			setOwn(bounded, key, boundValue(item, depth + 1));
 		}
 		return bounded;
 	}
@@ -320,12 +332,15 @@ function boundArguments(args: unknown): { arguments: unknown; argumentsTruncated
 	};
 }
 
-function splitContent(content: string | (TextContent | ImageContent)[]): { text: string; images: ImageContent[] } {
-	if (typeof content === "string") return { text: content, images: [] };
+function splitContent(
+	content: string | (TextContent | ImageContent)[],
+	redact?: FreshAuditRedactor,
+): { text: string; images: ImageContent[] } {
+	if (typeof content === "string") return { text: redact ? redact(content) : content, images: [] };
 	const images: ImageContent[] = [];
 	const parts: string[] = [];
 	for (const block of content) {
-		if (block.type === "text") parts.push(block.text);
+		if (block.type === "text") parts.push(redact ? redact(block.text) : block.text);
 		else if (block.type === "image") images.push(block);
 	}
 	return { text: parts.join("\n"), images };
@@ -358,7 +373,7 @@ export function redactStrings<T>(value: T, redact: FreshAuditRedactor, keepBinar
 		let name = masked;
 		for (let n = 2; Object.hasOwn(copy, name); n++) name = `${masked}#${n}`;
 		const modelWritten = record.type === "toolCall" && key === "arguments";
-		copy[name] = redactStrings(item, redact, keepBinary && !modelWritten);
+		setOwn(copy, name, redactStrings(item, redact, keepBinary && !modelWritten));
 	}
 	return copy as T;
 }
@@ -382,29 +397,84 @@ function messages(entries: readonly SessionEntry[]): AgentMessage[] {
 
 const IMAGE_BLOCK_KEYS: readonly string[] = ["type", "data", "mimeType"];
 
-function hasOnlyKeys(record: Record<string, unknown>, keys: readonly string[]): boolean {
+function hasOnlyKeys(record: object, keys: readonly string[]): boolean {
 	return Object.keys(record).every(key => keys.includes(key));
 }
 
+function isSkillRequestImage(block: TextContent | ImageContent | undefined): block is ImageContent {
+	return (
+		block?.type === "image" &&
+		hasOnlyKeys(block, IMAGE_BLOCK_KEYS) &&
+		typeof block.mimeType === "string" &&
+		/^image\/[a-z0-9.+-]+$/i.test(block.mimeType) &&
+		typeof block.data === "string" &&
+		block.data.length % 4 !== 1 &&
+		(!block.data.endsWith("=") || block.data.length % 4 === 0) &&
+		/^[A-Za-z0-9+/]+={0,2}$/.test(block.data)
+	);
+}
+
+function skillRequest(
+	entry: CustomMessageEntry,
+	redact?: FreshAuditRedactor,
+): { text: string; images: ImageContent[] } | undefined {
+	if (entry.customType !== SKILL_PROMPT_MESSAGE_TYPE || entry.attribution !== "user") return;
+	// Legacy hooks could write arbitrary details, but not fields on the entry envelope.
+	if (!Object.hasOwn(entry, "skillInvocation") || entry.skillInvocation !== "explicit-user-v1") return;
+	const details = entry.details as Partial<SkillPromptDetails> | undefined;
+	if (!details || typeof details !== "object" || Array.isArray(details)) return;
+	const { name, args } = details;
+	if (typeof name !== "string" || !/^\S+$/.test(name) || (args !== undefined && typeof args !== "string")) return;
+
+	const images: ImageContent[] = [];
+	// InputController persists the generated prompt first, then a label before
+	// each selected image. Only args are user text; never interpret the prompt.
+	const content = entry.content;
+	if (args && Array.isArray(content) && content[0]?.type === "text" && typeof content[0].text === "string") {
+		const byLabel = new Map<string, ImageContent | undefined>();
+		for (const number of imageReferenceNumbers(args)) {
+			if (Number.isSafeInteger(number)) byLabel.set(`[image ${number}]`, undefined);
+		}
+		for (let index = 1; index + 1 < content.length; index++) {
+			const label = content[index];
+			if (label?.type !== "text" || !byLabel.has(label.text) || byLabel.get(label.text)) continue;
+			const image = content[index + 1];
+			if (isSkillRequestImage(image)) byLabel.set(label.text, image);
+		}
+		for (const image of byLabel.values()) if (image) images.push(image);
+	}
+	// Mask the user-supplied fields before adding the command prefix, so a
+	// configured pattern anchored to the arguments can still match.
+	const maskedArgs = args && redact ? redact(args) : args;
+	const text = `/skill:${redact ? redact(name) : name}${maskedArgs ? ` ${maskedArgs}` : ""}`;
+	return { text: redact ? redact(text) : text, images };
+}
+
 /**
- * Extract verbatim, non-synthetic user requests. Developer, custom (including
- * handoff documents), compaction, and branch summaries are model- or
- * system-authored and never count as user requests.
+ * Extract non-synthetic user requests and explicitly invoked user skills.
+ * Other custom messages, compaction, and branch summaries never count.
  */
-export function extractUserRequests(entries: readonly SessionEntry[]): ExtractedUserRequests {
+export function extractUserRequests(
+	entries: readonly SessionEntry[],
+	redact?: FreshAuditRedactor,
+): ExtractedUserRequests {
 	const all: FreshAuditUserRequestDraft[] = [];
 	for (const entry of entries) {
-		if (entry.type !== "message") continue;
-		const message = entry.message;
-		if (message.role !== "user" || message.synthetic) continue;
-		const { text, images } = splitContent(message.content);
+		const request =
+			entry.type === "custom_message"
+				? skillRequest(entry, redact)
+				: entry.type === "message" && entry.message.role === "user" && !entry.message.synthetic
+					? splitContent(entry.message.content, redact)
+					: undefined;
+		if (!request) continue;
+		const { text, images } = request;
 		if (!text.trim() && images.length === 0) continue;
 		const bounded = truncateChars(text, MAX_USER_REQUEST_CHARS);
 		all.push({
 			index: all.length + 1,
 			text: bounded.text,
 			...(bounded.truncatedChars ? { truncatedChars: bounded.truncatedChars } : {}),
-			...(images.length > 0 ? { pendingImages: images } : {}),
+			...(images.length > 0 ? { pendingImages: redact ? redactStrings(images, redact) : images } : {}),
 		});
 	}
 	let total = all.reduce((sum, request) => sum + request.text.length, 0);
@@ -837,7 +907,9 @@ export async function collectEvidenceBundle(options: {
 	);
 	options.signal?.throwIfAborted();
 	const { userRequests, attachments } = await resolveUserRequestImages(
-		extractUserRequests(entries),
+		// Select by original labels and provenance, so a masked image reference
+		// cannot lose its attachment and bypass the critic's masking refusal.
+		extractUserRequests(options.entries, redact),
 		options.images,
 		options.knownImages,
 	);

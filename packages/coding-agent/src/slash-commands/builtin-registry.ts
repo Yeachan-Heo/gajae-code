@@ -1165,7 +1165,7 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		],
 		inlineHint: "[objective]",
 		allowArgs: true,
-		handleTui: async (command, runtime) => {
+		handleTui: async (command, runtime: BuiltinSlashCommandRuntime) => {
 			// The goal command always consumes the typed input: it either submits
 			// the bare objective (never the literal `/goal …` text the user typed)
 			// or shows a warning, so the normal submission path never records it in
@@ -1173,7 +1173,12 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 			// — including the first-time `/goal set <objective>` case where goal
 			// mode was not yet active. A previous `wasGoalModeEnabled` guard dropped
 			// that first-time case from history (up/down-arrow recall).
-			await runtime.ctx.goalModeController.handleCommand(command.args || undefined);
+			const args = command.args || undefined;
+			if (runtime.composer?.inputRewritten) {
+				await runtime.ctx.goalModeController.handleCommand(args, true);
+			} else {
+				await runtime.ctx.goalModeController.handleCommand(args);
+			}
 			if (command.args) {
 				runtime.ctx.editor.addToHistory(command.text);
 			}
