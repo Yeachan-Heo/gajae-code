@@ -20,6 +20,7 @@ import {
 	type AuthCredential,
 	type AuthCredentialStore,
 	AuthStorage,
+	credentialMatchesOrigin,
 	SqliteAuthCredentialStore,
 	type StoredAuthCredential,
 } from "../src/auth-storage";
@@ -178,6 +179,8 @@ it.each([
 		["https://api.githubcopilot.com", undefined],
 		["https://api.example.org", "example.org"],
 		["https://api.github.com", "example.org"],
+		["https://api.githubcopilot.com.example.org", undefined],
+		["https://api.githubcopilot.com", "example.org"],
 	].map(([origin, enterpriseUrl], index) => {
 		const row = oauthRow(index + 1, `user${index}@example.org`);
 		row.provider = "github-copilot";
@@ -193,12 +196,16 @@ it.each([
 			await storage.fetchUsageReports({ provider: "github-copilot" });
 		} else {
 			const results = await storage.checkCredentials({ provider: "github-copilot" });
-			expect(results.filter(row => row.reason?.includes("origin")).map(row => row.id)).toEqual([2, 4]);
+			expect(results.filter(row => row.reason?.includes("origin")).map(row => row.id)).toEqual([4, 5, 6]);
 		}
 		expect(probe.mock.calls.map(([request]) => [request.credential.accessToken, request.baseUrl]).sort()).toEqual([
 			["oat-1", "https://api.github.com"],
+			["oat-2", "https://api.github.com"],
 			["oat-3", "https://api.example.org"],
 		]);
+		const publicOAuth = rows[1]!.credential;
+		expect(credentialMatchesOrigin(publicOAuth, "https://api.githubcopilot.com")).toBe(true);
+		expect(credentialMatchesOrigin(publicOAuth, "https://api.github.com")).toBe(false);
 	} finally {
 		probe.mockRestore();
 		storage.close();
