@@ -416,7 +416,9 @@ and the default used for inheritance; an image provider is chosen separately.
   **f** appends a retry, **t** cycles supported thinking levels on a concrete model,
   **[** / **]** moves a retry, and **x** removes one retry or clears the whole
   role on the primary row. Saving a chain uses the native selector array;
-  retry conditions and per-model attempt budgets are unchanged.
+  retry conditions and per-model attempt budgets are unchanged. For **image**,
+  **f** adds an alternative, not a retry. Resolution skips unavailable models,
+  but a failed generation request does not advance to the next model.
 - In the picker, type to search, **Tab** to focus All, Recent or a provider,
   **Ctrl+V** for image input, **Ctrl+R** for reasoning and **Ctrl+P** to pin
   a comparison. Prices are catalog dollars per million tokens, not invoices.

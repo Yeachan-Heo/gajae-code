@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
 import { ThinkingLevel } from "@gajae-code/agent-core";
 import { getBundledModel } from "@gajae-code/ai";
+import { getKeybindings, setKeybindings } from "@gajae-code/tui";
 import { TempDir } from "@gajae-code/utils";
+import { KeybindingsManager } from "../src/config/keybindings";
 import { Settings } from "../src/config/settings";
 import { ModelRoleEditor } from "../src/modes/components/model-role-editor";
 import { setThemeInstance } from "../src/modes/theme/theme";
@@ -37,6 +39,36 @@ function open(settings: Settings) {
 			.join("\n");
 	return { keys, view, closed: done.promise };
 }
+test("image alternatives are labeled as availability-only", async () => {
+	setThemeInstance(await loadTestTheme());
+	const settings = Settings.isolated();
+	settings.setGlobalModelRole("image", ["openai/gpt-image-1", "openai/gpt-image-1-mini"]);
+	const { keys, view } = open(settings);
+	keys("\t");
+	expect(view()).toContain("alt 1");
+	expect(view()).toContain("f add alternative");
+	expect(view()).toContain("no retry on request failure");
+});
+
+test("remapped cancel backs out before picker search, name entry or save", async () => {
+	setThemeInstance(await loadTestTheme());
+	const previous = getKeybindings();
+	try {
+		setKeybindings(KeybindingsManager.inMemory({ "tui.select.cancel": "s" }));
+		const settings = Settings.isolated();
+		const { keys, view, closed } = open(settings);
+		keys("\r", "s");
+		expect(view()).toContain("Roles · All");
+		keys("n", "a", "s");
+		expect(view()).not.toContain("New role:");
+		keys("\r", "\r", "s");
+		expect(await closed).toBe(false);
+		expect(settings.getModelRole("default")).toBeUndefined();
+	} finally {
+		setKeybindings(previous);
+	}
+});
+
 test("role draft reorders retries, cancels and clears back to auto", async () => {
 	setThemeInstance(await loadTestTheme());
 	const settings = Settings.isolated();

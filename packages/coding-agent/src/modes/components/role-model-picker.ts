@@ -1,5 +1,5 @@
 import type { Model } from "@gajae-code/ai/core";
-import { Input, matchesKey, truncateToWidth, visibleWidth } from "@gajae-code/tui";
+import { getKeybindings, Input, matchesKey, truncateToWidth, visibleWidth } from "@gajae-code/tui";
 import { sanitizeDisplayLine } from "@gajae-code/utils";
 import { theme } from "../theme/theme";
 
@@ -62,7 +62,7 @@ export class RoleModelPicker {
 	}
 
 	handleInput(data: string): Model | "cancel" | undefined {
-		if (matchesKey(data, "escape")) return "cancel";
+		if (matchesKey(data, "escape") || getKeybindings().matches(data, "tui.select.cancel")) return "cancel";
 		if (matchesKey(data, "tab") || matchesKey(data, "shift+tab")) {
 			this.#sidebar = !this.#sidebar;
 			return;

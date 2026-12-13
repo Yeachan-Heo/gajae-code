@@ -1,7 +1,7 @@
 import * as util from "node:util";
 import { ThinkingLevel } from "@gajae-code/agent-core";
 import type { Model } from "@gajae-code/ai/core";
-import { matchesKey, truncateToWidth } from "@gajae-code/tui";
+import { getKeybindings, matchesKey, truncateToWidth } from "@gajae-code/tui";
 import { sanitizeDisplayLine } from "@gajae-code/utils";
 import {
 	GJC_MODEL_ASSIGNMENT_TARGET_IDS,
@@ -161,9 +161,13 @@ export class ModelRoleEditor {
 			this.#focus(role, target);
 			return;
 		}
+		if (matchesKey(key, "escape") || getKeybindings().matches(key, "tui.select.cancel")) {
+			if (this.#newName !== undefined) this.#newName = undefined;
+			else this.close(false);
+			return;
+		}
 		if (this.#newName !== undefined) {
-			if (matchesKey(key, "escape")) this.#newName = undefined;
-			else if (matchesKey(key, "backspace")) this.#newName = this.#newName.slice(0, -1);
+			if (matchesKey(key, "backspace")) this.#newName = this.#newName.slice(0, -1);
 			else if (matchesKey(key, "enter")) {
 				const name = this.#newName;
 				if (
@@ -180,10 +184,6 @@ export class ModelRoleEditor {
 				this.#focus(role, 0);
 				this.#pick({ role, index: 0 }, false);
 			} else if (/^[a-z0-9_-]$/.test(key) && this.#newName.length < 32) this.#newName += key;
-			return;
-		}
-		if (matchesKey(key, "escape")) {
-			this.close(false);
 			return;
 		}
 		if (key === "s") {
@@ -308,7 +308,9 @@ export class ModelRoleEditor {
 		for (const [i, { role, index }] of rows.slice(start, start + 9).entries()) {
 			const selected = i + start === this.#cursor;
 			const { base, effort } = split(role.chain[index] ?? "", models);
-			const label = index ? `  retry ${index}` : truncateToWidth(clean(role.name), 10);
+			const label = index
+				? `  ${role.name === "image" ? "alt" : "retry"} ${index}`
+				: truncateToWidth(clean(role.name), 10);
 			const line = column(
 				`${selected ? ">" : " "} ${label}${" ".repeat(Math.max(1, 11 - Bun.stringWidth(label)))}${base || `Auto: ${this.#preview(role)}`}`,
 				effort ?? "auto",
@@ -322,9 +324,11 @@ export class ModelRoleEditor {
 		);
 		if (this.#newName !== undefined) lines.push(`New role: ${this.#newName}_`, "Enter pick · Esc cancel");
 		if (this.#saving || this.#notice) lines.push(this.#saving ? "Saving…" : theme.fg("warning", this.#notice));
+		const image = rows[this.#cursor]?.role.name === "image";
+		if (image) lines.push("Image: skip unavailable models only; no retry on request failure");
 		if (this.#newName === undefined)
 			for (const group of [
-				["Enter pick", "f add retry", "x clear", "t thinking", "[ ] reorder"],
+				["Enter pick", image ? "f add alternative" : "f add retry", "x clear", "t thinking", "[ ] reorder"],
 				["Tab filter", "c cycle", "n new role", "l limit", "s save", "Esc cancel"],
 			]) {
 				let line = "";
