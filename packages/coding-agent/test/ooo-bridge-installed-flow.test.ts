@@ -24,6 +24,17 @@ function result(text: string, meta: Record<string, unknown>): MCPToolCallResult 
 	};
 }
 
+function createEditor(): InteractiveModeContext["editor"] {
+	let editorText = "";
+	return {
+		getText: () => editorText,
+		setText: (text: string) => {
+			editorText = text;
+		},
+		addToHistory: vi.fn(),
+	} as unknown as InteractiveModeContext["editor"];
+}
+
 describe("installed ooo bridge flow", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
@@ -63,7 +74,7 @@ describe("installed ooo bridge flow", () => {
 			{} as never,
 		);
 		const visibleMessages: AgentMessage[] = [];
-		const editor = {} as InteractiveModeContext["editor"];
+		const editor = createEditor();
 		const ctx = {
 			session: {
 				extensionRunner: runner,
@@ -136,7 +147,7 @@ describe("installed ooo bridge flow", () => {
 			{} as never,
 			{} as never,
 		);
-		const editor = {} as InteractiveModeContext["editor"];
+		const editor = createEditor();
 		const onInputCallback = vi.fn();
 		const ctx = {
 			session: { extensionRunner: runner, isStreaming: false, isCompacting: false, queuedMessageCount: 0 },
@@ -236,7 +247,7 @@ describe("installed ooo bridge flow", () => {
 			extensionRunner: runner,
 		});
 		try {
-			const editor = { setText: vi.fn(), addToHistory: vi.fn() } as unknown as InteractiveModeContext["editor"];
+			const editor = createEditor();
 			const onInputCallback = vi.fn();
 			const ctx = {
 				session,
@@ -354,14 +365,7 @@ describe("installed ooo bridge flow", () => {
 			modelRegistry: new ModelRegistry(authStorage),
 			extensionRunner: runner,
 		});
-		let editorText = "";
-		const editor = {
-			getText: () => editorText,
-			setText: (text: string) => {
-				editorText = text;
-			},
-			addToHistory: vi.fn(),
-		} as unknown as InteractiveModeContext["editor"];
+		const editor = createEditor();
 		// Prompt delivery is observed, not run: the session under test only clears.
 		const prompt = vi.fn(async () => {});
 		const ctx = {
@@ -403,9 +407,7 @@ describe("installed ooo bridge flow", () => {
 			connection,
 			callSpy,
 			disconnectSpy,
-			setDraft: (text: string) => {
-				editorText = text;
-			},
+			setDraft: (text: string) => editor.setText(text),
 			dispose: async () => {
 				await session.dispose();
 				authStorage.close();
