@@ -5,8 +5,8 @@
  * config consumed by {@link buildAnthropicSearchHeaders} / {@link buildAnthropicUrl}.
  *
  * Credential storage and refresh live in `AuthStorage` — call
- * `authStorage.getApiKey("anthropic", sessionId)` first, then pass the result
- * through {@link buildAnthropicAuthConfig} for header/URL shaping.
+ * {@link resolveAnthropicBaseUrl} first and use the same base URL for
+ * credential selection and {@link buildAnthropicAuthConfig}.
  */
 import { assertEndpointConfiguration, type EndpointConfiguration, readEndpointConfiguration } from "@gajae-code/utils";
 import {
@@ -54,6 +54,11 @@ export function resolveAnthropicBaseUrlFromEnv(endpointConfiguration?: EndpointC
 	return anthropicBaseUrl || undefined;
 }
 
+export function resolveAnthropicBaseUrl(baseUrl?: string, endpointConfiguration?: EndpointConfiguration): string {
+	assertEndpointConfiguration(endpointConfiguration);
+	return normalizeBaseUrl(baseUrl) ?? resolveAnthropicBaseUrlFromEnv(endpointConfiguration) ?? DEFAULT_BASE_URL;
+}
+
 /**
  * Checks if a token is an OAuth token by looking for sk-ant-oat prefix.
  */
@@ -65,7 +70,7 @@ export function isOAuthToken(apiKey: string): boolean {
  * Build an {@link AnthropicAuthConfig} from an already-resolved API key.
  *
  * `apiKey` is whatever the caller chose for `Authorization`/`x-api-key` —
- * usually `authStorage.getApiKey("anthropic")`. `baseUrl` overrides the
+ * usually `authStorage.getApiKey("anthropic", sessionId, { baseUrl })`. `baseUrl` overrides the
  * env-derived base; pass `undefined` to fall back to FOUNDRY/ANTHROPIC env
  * resolution and finally `DEFAULT_BASE_URL`.
  *
@@ -77,10 +82,9 @@ export function buildAnthropicAuthConfig(
 	baseUrl?: string,
 	endpointConfiguration?: EndpointConfiguration,
 ): AnthropicAuthConfig {
-	assertEndpointConfiguration(endpointConfiguration);
 	return {
 		apiKey,
-		baseUrl: normalizeBaseUrl(baseUrl) ?? resolveAnthropicBaseUrlFromEnv(endpointConfiguration) ?? DEFAULT_BASE_URL,
+		baseUrl: resolveAnthropicBaseUrl(baseUrl, endpointConfiguration),
 		isOAuth: isOAuthToken(apiKey),
 	};
 }
