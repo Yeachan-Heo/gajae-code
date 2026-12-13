@@ -581,9 +581,12 @@ import {
 	type CompactionSummaryMessage,
 	type CustomMessage,
 	convertToLlm,
+	createExplicitUserSkillPrompt,
 	createPreAdmissionArtifactSpillPreview,
 	type FileMentionMessage,
+	isExplicitUserSkillPrompt,
 	type PythonExecutionMessage,
+	prepareSkillPromptDetailsForPersistence,
 	readPendingDisplayTag,
 	SILENT_ABORT_MARKER,
 	SKILL_PROMPT_MESSAGE_TYPE,
@@ -4643,6 +4646,8 @@ export class AgentSession {
 	#deepInterviewTurnOwnerEpoch = 0;
 	#deepInterviewGenuineUserMessageEpochs = new WeakMap<object, number>();
 	#deepInterviewPreclaimedCustomInputEpochs = new WeakMap<object, number>();
+	#userPromptSkillInvocations = new WeakSet<SkillInvocationOptions>();
+	#explicitUserSkillMessages = new WeakSet<object>();
 	#userTurnFallbackResetMessages = new WeakSet<object>();
 	#deepInterviewAssistantIdentities = new WeakMap<object, string>();
 	#nextDeepInterviewAssistantFallbackId = 0;
@@ -8926,6 +8931,7 @@ export class AgentSession {
 					message.details,
 					message.attribution ?? "agent",
 					getSessionMessageObservationId(message),
+					this.#explicitUserSkillMessages.has(message),
 				);
 			} catch (writeError) {
 				persistenceFailure = truncateHeadBytes(operatorErrorMessage(writeError), 1024).text;
@@ -10117,6 +10123,7 @@ export class AgentSession {
 							event.message.details,
 							event.message.attribution ?? "agent",
 							getSessionMessageObservationId(event.message),
+							this.#explicitUserSkillMessages.has(event.message),
 						);
 					} catch (error) {
 						this.#abortRunForPublicationFailure("custom message append", error);
@@ -17524,11 +17531,19 @@ export class AgentSession {
 	): Promise<{ name: string; path: string; args?: string; lineCount?: number }> {
 		// A skill always starts a turn; refuse before claiming its epoch or running preflight.
 		this.#assertTranscriptAcceptsTurn();
-		const { promptAdmissionFence, promptPrelude } = options ?? {};
+		const { promptAdmissionFence, promptPrelude, sdkRunCapability } = options ?? {};
 		const promptOptions = {
 			...options,
-			sdkRunToken: readSdkRunCapability(options?.sdkRunCapability),
+			sdkRunToken:
+				sdkRunCapability && typeof sdkRunCapability === "object"
+					? readSdkRunCapability({ ...sdkRunCapability })
+					: undefined,
 		};
+		// Extension contexts expose this method too. Only SDK ingress or a core
+		// reroute from a real user prompt can attest that the invocation was explicit.
+		const explicitUserSkill =
+			promptOptions.sdkRunToken !== undefined ||
+			(options !== undefined && this.#userPromptSkillInvocations.has(options));
 		const assertPromptAdmission = (): void => {
 			refreshPredecessorFence();
 			if (promptAdmissionFence) this.#assertPromptAdmissionFence(promptAdmissionFence);
@@ -17598,13 +17613,15 @@ export class AgentSession {
 		// Register a display entry for queued skill messages so the queue system can properly
 		// clean up when the message is removed or its admission fails (review P2).
 		let pendingDisplayTag: string | undefined;
-		const skillPromptMessage = {
-			customType: SKILL_PROMPT_MESSAGE_TYPE,
-			content: built.message,
-			display: true,
-			details: built.details,
-			attribution: "user" as const,
-		};
+		const skillPromptMessage = explicitUserSkill
+			? createExplicitUserSkillPrompt(built.message, built.details)
+			: {
+					customType: SKILL_PROMPT_MESSAGE_TYPE,
+					content: built.message,
+					display: true,
+					details: built.details,
+					attribution: "user" as const,
+				};
 		this.#deepInterviewPreclaimedCustomInputEpochs.set(skillPromptMessage, deepInterviewUserIntentEpoch);
 		if (promptOptions.preflightSignal?.aborted) throw promptPreflightCancelledError();
 		promptOptions.onSkillPrepared?.({
@@ -18535,13 +18552,16 @@ export class AgentSession {
 		details?: T,
 		attribution: MessageAttribution = "agent",
 		observationId?: string,
+		explicitUserSkill = false,
 	): Promise<string | undefined> {
 		if (this.#isEphemeralCustomMessageType(customType)) return undefined;
 		return this.sessionManager.appendCustomMessageEntry(
 			customType,
 			content,
 			display,
-			details,
+			customType === SKILL_PROMPT_MESSAGE_TYPE
+				? prepareSkillPromptDetailsForPersistence(details, explicitUserSkill && attribution === "user")
+				: details,
 			attribution,
 			observationId,
 		);
@@ -18917,6 +18937,7 @@ export class AgentSession {
 						...(workflowIntentDiff ? { workflowIntentDiff } : {}),
 					},
 				};
+				this.#userPromptSkillInvocations.add(skillOptions);
 				await this.invokeSkill(invocation.skill.name, invocation.args, skillOptions);
 				// Preserve plan-mode enforcement for inline skill invocations (review P2 #7321).
 				// A queued (followUp/steer) skill has not run yet; the last assistant message belongs to the
@@ -19347,6 +19368,7 @@ export class AgentSession {
 					attribution: message.attribution ?? "agent",
 					timestamp: Date.now(),
 				};
+				if (isExplicitUserSkillPrompt(message)) this.#explicitUserSkillMessages.add(customMessage);
 				if (deepInterviewUserIntentEpoch !== undefined)
 					this.#deepInterviewGenuineUserMessageEpochs.set(customMessage, deepInterviewUserIntentEpoch);
 
@@ -19632,10 +19654,12 @@ export class AgentSession {
 								promptMessage.role === "developer" ||
 								promptMessage.role === "custom"
 							) {
+								const explicitUserSkill = this.#explicitUserSkillMessages.has(promptMessage);
 								promptMessage = {
 									...promptMessage,
 									content: [{ type: "text", text: effectivePrompt }, ...(effectiveImages ?? [])],
 								};
+								if (explicitUserSkill) this.#explicitUserSkillMessages.add(promptMessage);
 							}
 						}
 						if (result?.systemPrompt !== undefined) {
@@ -21059,6 +21083,7 @@ export class AgentSession {
 			attribution: message.attribution ?? "agent",
 			timestamp: Date.now(),
 		};
+		if (isExplicitUserSkillPrompt(message)) this.#explicitUserSkillMessages.add(appMessage);
 		const preclaimedUserIntentEpoch = this.#deepInterviewPreclaimedCustomInputEpochs.get(message);
 		this.#deepInterviewPreclaimedCustomInputEpochs.delete(message);
 		if (appMessage.attribution === "user") {
@@ -21225,6 +21250,7 @@ export class AgentSession {
 				message.details,
 				message.attribution ?? "agent",
 				getSessionMessageObservationId(appMessage),
+				this.#explicitUserSkillMessages.has(appMessage),
 			);
 
 			return;
@@ -21283,6 +21309,7 @@ export class AgentSession {
 			message.details,
 			message.attribution ?? "agent",
 			getSessionMessageObservationId(appMessage),
+			this.#explicitUserSkillMessages.has(appMessage),
 		);
 	}
 

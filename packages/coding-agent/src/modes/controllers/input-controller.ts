@@ -21,7 +21,7 @@ import {
 } from "../../modes/types";
 import type { AgentSession, AgentSessionEvent, QueuedMessageEditEntry } from "../../session/agent-session";
 import { isUnsentTurnRefusal } from "../../session/internal/prompt-ingress-refusal";
-import { SKILL_PROMPT_MESSAGE_TYPE, type SkillPromptDetails } from "../../session/messages";
+import { createExplicitUserSkillPrompt } from "../../session/messages";
 import { operatorErrorMessage } from "../../session/operator-error-message";
 import { getUserMessageViewportAnchorIds } from "../../session/session-manager";
 import { executeBuiltinSlashCommand, isSessionResetSlashCommand } from "../../slash-commands/builtin-registry";
@@ -1932,7 +1932,7 @@ export class InputController {
 					this.#refuseAfterBranchChange(draftText ?? text, pendingImages, options);
 					return true;
 				}
-				const details: SkillPromptDetails = built.details;
+				const details = built.details;
 				const displayText = `/${invocation.commandName}${activationResult.cleanedArgs ? ` ${activationResult.cleanedArgs}` : ""}`;
 				// When the agent is streaming, register a compact slash-form text as
 				// the pending-display twin BEFORE dispatching the CustomMessage. The
@@ -1956,25 +1956,14 @@ export class InputController {
 							]),
 						]
 					: built.message;
+				const skillPrompt = createExplicitUserSkillPrompt(content, details);
 				if (!this.ctx.session.isStreaming && !isLast) {
-					await this.ctx.session.sendCustomMessage({
-						customType: SKILL_PROMPT_MESSAGE_TYPE,
-						content,
-						display: true,
-						details,
-						attribution: "user",
-					});
+					await this.ctx.session.sendCustomMessage(skillPrompt);
 					dispatched += 1;
 					continue;
 				}
 				await this.ctx.session.promptCustomMessage(
-					{
-						customType: SKILL_PROMPT_MESSAGE_TYPE,
-						content,
-						display: true,
-						details,
-						attribution: "user",
-					},
+					skillPrompt,
 					streamingBehavior === "followUp"
 						? { streamingBehavior, followUpQueuePolicy: "sequential" }
 						: { streamingBehavior, steerQueuePolicy: "sequential" },

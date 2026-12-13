@@ -421,6 +421,8 @@ function skillRequest(
 	if (entry.customType !== SKILL_PROMPT_MESSAGE_TYPE || entry.attribution !== "user") return;
 	const details = entry.details as Partial<SkillPromptDetails> | undefined;
 	if (!details || typeof details !== "object" || Array.isArray(details)) return;
+	// Older entries lack provenance and cannot distinguish a user from a tool.
+	if (!Object.hasOwn(details, "invocationOrigin") || details.invocationOrigin !== "user") return;
 	const { name, args } = details;
 	if (typeof name !== "string" || !/^\S+$/.test(name) || (args !== undefined && typeof args !== "string")) return;
 
@@ -449,7 +451,7 @@ function skillRequest(
 }
 
 /**
- * Extract non-synthetic user requests and user-attributed skill invocations.
+ * Extract non-synthetic user requests and explicitly invoked user skills.
  * Other custom messages, compaction, and branch summaries never count.
  */
 export function extractUserRequests(

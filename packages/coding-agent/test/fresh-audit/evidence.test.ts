@@ -192,20 +192,24 @@ describe("fresh-audit evidence bundle", () => {
 		]);
 	});
 
-	it("recovers only user-attributed skill metadata and images with matching argument labels", () => {
+	it("recovers only proven user skill invocations and images with matching argument labels", () => {
 		const text = (text: string) => ({ type: "text" as const, text });
 		const first = { type: "image" as const, data: PNG_A.replace(/=+$/, ""), mimeType: "image/png" };
 		const second = { ...first, data: PNG_B };
 		const args = 'match [image 8], then [image 2], [image 8], source="notes/[image 3]" [image 4] [image 5] [image 6]';
-		const invocation = { name: "demo", args };
+		const invocation = { name: "demo", args, invocationOrigin: "user" };
 		const requests = extractUserRequests([
+			skillEntry({ name: "legacy", args }),
+			skillEntry({ __proto__: { invocationOrigin: "user" }, name: "inherited", args }),
+			skillEntry({ ...invocation, invocationOrigin: "agent" }),
+			skillEntry({ ...invocation, invocationOrigin: true }),
 			skillEntry(invocation, { attribution: "agent" }),
 			skillEntry(invocation, { attribution: undefined }),
 			skillEntry(invocation, { customType: "handoff" }),
 			skillEntry(null),
-			skillEntry({ args: "missing name" }),
-			skillEntry({ name: "not a command", args }),
-			skillEntry({ name: "demo", args: { goal: "not an argument string" } }),
+			skillEntry({ args: "missing name", invocationOrigin: "user" }),
+			skillEntry({ ...invocation, name: "not a command" }),
+			skillEntry({ ...invocation, args: { goal: "not an argument string" } }),
 			skillEntry(invocation, {
 				content: [
 					text("[image 6]"), // The first block is generated text, never an image label.
@@ -224,7 +228,7 @@ describe("fresh-audit evidence bundle", () => {
 					{ ...first, mimeType: "text/plain" },
 				],
 			}),
-			skillEntry({ name: "bare" }),
+			skillEntry({ name: "bare", invocationOrigin: "user" }),
 			entry(user("continue")),
 		]);
 		expect(requests).toEqual({
@@ -240,7 +244,10 @@ describe("fresh-audit evidence bundle", () => {
 	it("masks and bounds skill arguments without losing image selection or stable request hashes", async () => {
 		const secret = 'private"skill\\argument';
 		const obfuscator = createSecretObfuscator([{ type: "plain", content: secret }]);
-		const redact = (text: string) => obfuscator.obfuscate(text.replace(/^\[image 2\]/, "[masked image label]"));
+		const redact = (text: string) => {
+			if (text === "user") return "[masked provenance]";
+			return obfuscator.obfuscate(text.replace(/^\[image 2\]/, "[masked image label]"));
+		};
 		const prefix = `[image 2] ${"x".repeat(15_940)}`;
 		const args = `${prefix}${secret}${"y".repeat(64)}`;
 		const image = { type: "image" as const, data: PNG_A, mimeType: "image/png" };
@@ -249,7 +256,7 @@ describe("fresh-audit evidence bundle", () => {
 			cwd: "/work",
 			entries: [
 				skillEntry(
-					{ name: "demo", args },
+					{ name: "demo", args, invocationOrigin: "user" },
 					{
 						content: [{ type: "text", text: "GENERATED_SKILL_BODY" }, { type: "text", text: "[image 2]" }, image],
 					},

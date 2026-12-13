@@ -31,6 +31,7 @@ import {
 import { BTW_HANDOFF_MESSAGE_TYPE, type BtwHandoffDetails } from "../../session/btw-contract";
 import {
 	type CustomMessage,
+	createExplicitUserSkillPrompt,
 	isSilentAbort,
 	SKILL_PROMPT_MESSAGE_TYPE,
 	type SkillPromptDetails,
@@ -1193,7 +1194,7 @@ export class UiHelpers {
 				cwd: this.ctx.sessionManager.getCwd(),
 				sessionId: this.ctx.session.sessionId,
 			});
-			const details: SkillPromptDetails = built.details;
+			const details = built.details;
 			const displayText = `/${invocation.commandName}${activationResult.cleanedArgs ? ` ${activationResult.cleanedArgs}` : ""}`;
 
 			if (this.ctx.session.isStreaming) {
@@ -1202,14 +1203,9 @@ export class UiHelpers {
 			}
 
 			const isLast = index === invocations.length - 1;
+			const skillPrompt = createExplicitUserSkillPrompt(built.message, details);
 			if (!this.ctx.session.isStreaming && !isLast) {
-				await this.ctx.session.sendCustomMessage({
-					customType: SKILL_PROMPT_MESSAGE_TYPE,
-					content: built.message,
-					display: true,
-					details,
-					attribution: "user",
-				});
+				await this.ctx.session.sendCustomMessage(skillPrompt);
 				continue;
 			}
 
@@ -1223,16 +1219,7 @@ export class UiHelpers {
 							streamingBehavior: message.mode,
 							steerQueuePolicy: this.#compactionSteerQueuePolicy(message),
 						};
-			await this.ctx.session.promptCustomMessage(
-				{
-					customType: SKILL_PROMPT_MESSAGE_TYPE,
-					content: built.message,
-					display: true,
-					details,
-					attribution: "user",
-				},
-				promptOptions,
-			);
+			await this.ctx.session.promptCustomMessage(skillPrompt, promptOptions);
 		}
 
 		if (this.ctx.session.isStreaming) {

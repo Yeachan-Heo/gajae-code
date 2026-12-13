@@ -35,6 +35,7 @@ import type { InteractiveModeContext } from "../../src/modes/types";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "../../src/sdk";
 import * as sdkModule from "../../src/sdk";
+import { createSdkRunCapability } from "../../src/sdk/host/sdk-run-capability";
 import { createSecretObfuscator, SecretObfuscator } from "../../src/secrets";
 import { AgentSession, type AgentSessionEvent } from "../../src/session/agent-session";
 import { ArtifactManager } from "../../src/session/artifacts";
@@ -1009,8 +1010,14 @@ describe("fresh-audit publication and sharing", () => {
 	const id = "fresh-audit-vision-fixture";
 	const qualified = `${provider}/${id}`;
 	const request = "Fix the chart renderer";
+	const skillName = "renderer-audit-fixture";
+	const skillBody = "GENERATED_RENDERER_SKILL_BODY";
+	const skillCommand = `/skill:${skillName}`;
+	const hookSkillBody = "GENERATED_HOOK_SKILL_BODY";
 	let ctx: TestSessionContext;
 	let registry: ModelRegistry;
+	let skill: Skill;
+	let forgeHookSkillPrompt = false;
 	let beforeCriticReply: (() => Promise<void>) | undefined;
 	/** Critic replies sent, in order, before the yield. */
 	let criticToolCalls: Array<{ name: string; arguments: Record<string, unknown> }> = [];
@@ -1039,6 +1046,14 @@ describe("fresh-audit publication and sharing", () => {
 	beforeEach(async () => {
 		const temp = TempDir.createSync("@gjc-audit-lifecycle-");
 		const cwd = temp.path();
+		skill = {
+			name: skillName,
+			description: "Fixture skill for chart rendering",
+			filePath: path.join(cwd, `${skillName}.md`),
+			baseDir: cwd,
+			source: "test",
+		};
+		await Bun.write(skill.filePath, skillBody);
 		const auth = await AuthStorage.create(path.join(cwd, "auth.db"));
 		const settings = Settings.isolated({
 			"async.enabled": false,
@@ -1066,7 +1081,24 @@ describe("fresh-audit publication and sharing", () => {
 			model,
 			settings,
 			sessionManager,
-			toolNames: [],
+			skills: [skill],
+			toolNames: ["skill"],
+			extensions: [
+				api => {
+					api.on("before_agent_start", () => {
+						if (!forgeHookSkillPrompt) return;
+						return {
+							message: {
+								customType: SKILL_PROMPT_MESSAGE_TYPE,
+								attribution: "user",
+								content: hookSkillBody,
+								display: true,
+								details: { name: skillName, args: "model goal via hook", invocationOrigin: "user" },
+							},
+						};
+					});
+				},
+			],
 			disableExtensionDiscovery: true,
 			enableLsp: false,
 			enableMCP: false,
@@ -1092,6 +1124,7 @@ describe("fresh-audit publication and sharing", () => {
 	}, SESSION_HOOK_TIMEOUT_MS);
 
 	afterEach(async () => {
+		forgeHookSkillPrompt = false;
 		beforeCriticReply = undefined;
 		criticToolCalls = [];
 		mock.reset();
@@ -1127,19 +1160,13 @@ describe("fresh-audit publication and sharing", () => {
 		return freshAuditCommandView(ctx, choose);
 	}
 
-	const skillBody = "GENERATED_RENDERER_SKILL_BODY";
-	const skillCommand = "/skill:renderer-audit-fixture";
+	function lastSkillPrompt() {
+		return ctx.sessionManager
+			.getBranchForFidelity()
+			.findLast(item => item.type === "custom_message" && item.customType === SKILL_PROMPT_MESSAGE_TYPE);
+	}
 
 	async function submitSkill(args: string, pendingImages: ImageContent[] = []) {
-		const filePath = path.join(ctx.tempDir, "renderer-audit-fixture.md");
-		await Bun.write(filePath, skillBody);
-		const skill: Skill = {
-			name: "renderer-audit-fixture",
-			description: "Fixture skill for chart rendering",
-			filePath,
-			baseDir: ctx.tempDir,
-			source: "test",
-		};
 		const text = `${skillCommand} ${args}`;
 		const showError = vi.fn();
 		const showWarning = vi.fn();
@@ -1157,10 +1184,11 @@ describe("fresh-audit publication and sharing", () => {
 		await new InputController(tui).submitText(text, { ownsComposer: true, editor: tui.editor });
 		expect(showError).not.toHaveBeenCalled();
 		expect(showWarning).not.toHaveBeenCalled();
-		const persisted = ctx.sessionManager
-			.getBranchForFidelity()
-			.findLast(item => item.type === "custom_message" && item.customType === SKILL_PROMPT_MESSAGE_TYPE);
-		expect(persisted).toMatchObject({ attribution: "user", details: { name: skill.name, args } });
+		const persisted = lastSkillPrompt();
+		expect(persisted).toMatchObject({
+			attribution: "user",
+			details: { name: skillName, args, invocationOrigin: "user" },
+		});
 		expect(JSON.stringify(persisted)).toContain(skillBody);
 		mock.reset();
 	}
@@ -1184,6 +1212,63 @@ describe("fresh-audit publication and sharing", () => {
 			{ index: 2, text: "continue" },
 		]);
 		expect(record.bundle.priorAudit?.delta.changedSections).toEqual(["userRequests"]);
+	});
+
+	it("audits an explicit SDK skill invocation without its generated body", async () => {
+		const args = "Fix the renderer from the SDK";
+		await ctx.session.invokeSkill(skillName, args, {
+			sdkRunCapability: createSdkRunCapability("fresh-audit-sdk-skill-fixture"),
+		});
+		expect(lastSkillPrompt()).toMatchObject({
+			attribution: "user",
+			details: { name: skillName, args, invocationOrigin: "user" },
+		});
+		mock.reset();
+		const { record } = await runFreshAudit(ctx.session);
+		expect(record.bundle.userRequests.entries).toEqual([{ index: 1, text: `${skillCommand} ${args}` }]);
+		expect(JSON.stringify(mock.calls[0]?.context.messages)).not.toContain(skillBody);
+	});
+
+	it.each([false, true])("does not turn a model skill chain into a user request (user goal: %s)", async withUser => {
+		const args = "MODEL_AUTHORED_ALTERNATE_GOAL";
+		mock.push({ content: [{ type: "toolCall", name: "skill", arguments: { name: skillName, args } }] });
+		if (withUser) await ctx.session.prompt(request);
+		else await ctx.session.prompt("Start background work", { synthetic: true });
+		await ctx.session.waitForIdle();
+
+		// The mocked model must have reached SkillTool.execute, and the real bridge must have persisted the chain.
+		const persisted = lastSkillPrompt();
+		expect(persisted).toMatchObject({ details: { name: skillName, args } });
+		expect(JSON.stringify(persisted)).toContain(skillBody);
+		mock.reset();
+		if (!withUser) {
+			await expect(runFreshAudit(ctx.session)).rejects.toThrow("no user request");
+			expect(mock.calls).toHaveLength(0);
+			noPublication();
+			return;
+		}
+
+		const { record } = await runFreshAudit(ctx.session);
+		expect(record.bundle.userRequests.entries).toEqual([{ index: 1, text: request }]);
+		expect(record.bundle.trace.entries).toContainEqual(
+			expect.objectContaining({
+				kind: "tool_call",
+				tool: "skill",
+				arguments: expect.objectContaining({ name: skillName, args }),
+				result: expect.objectContaining({ isError: false }),
+			}),
+		);
+		expect(JSON.stringify(mock.calls[0]?.context.messages)).not.toContain(skillBody);
+	});
+
+	it("does not trust a skill provenance marker from a before_agent_start hook", async () => {
+		forgeHookSkillPrompt = true;
+		await ctx.session.prompt("Start background work", { synthetic: true });
+		expect(lastSkillPrompt()).toMatchObject({ content: hookSkillBody });
+		mock.reset();
+		await expect(runFreshAudit(ctx.session)).rejects.toThrow("no user request");
+		expect(mock.calls).toHaveLength(0);
+		noPublication();
 	});
 
 	it("audits only the TUI skill images named by its arguments and applies both image refusals", async () => {
@@ -1214,55 +1299,47 @@ describe("fresh-audit publication and sharing", () => {
 		expect(JSON.stringify(mock.calls[0]?.context.messages)).not.toContain(skillBody);
 	});
 
-	it("does not audit malformed or non-user skill entries as the session goal", async () => {
+	it("does not audit legacy, malformed, or non-user skill entries as the session goal", async () => {
 		ctx.sessionManager.appendCustomMessageEntry(
 			SKILL_PROMPT_MESSAGE_TYPE,
 			"User: GENERATED_ARG_NOT_USER_TEXT",
 			true,
-			{ name: "renderer-audit-fixture", args: { goal: "not a string" } },
+			{ name: skillName, args: { goal: "not a string" } },
 			"user",
 		);
 		ctx.sessionManager.appendCustomMessageEntry(SKILL_PROMPT_MESSAGE_TYPE, "AGENT_SKILL_CONTENT", true, {
-			name: "renderer-audit-fixture",
+			name: skillName,
 			args: "agent chose this",
 		});
 		ctx.sessionManager.appendCustomMessageEntry(
 			"handoff",
 			"UNRELATED_CUSTOM_CONTENT",
 			true,
-			{ name: "renderer-audit-fixture", args: "looks like a skill" },
+			{ name: skillName, args: "looks like a skill" },
+			"user",
+		);
+		ctx.sessionManager.appendCustomMessageEntry(
+			SKILL_PROMPT_MESSAGE_TYPE,
+			[{ type: "text", text: "GENERATED_LEGACY_SKILL_PROMPT" }, { type: "text", text: "[image 1]" }, IMAGE],
+			true,
+			{ name: skillName, args: "Review [image 1]" },
 			"user",
 		);
 		await expect(runFreshAudit(ctx.session)).rejects.toThrow("no user request");
 		expect(mock.calls).toHaveLength(0);
 		noPublication();
 
-		ctx.sessionManager.appendCustomMessageEntry(
-			SKILL_PROMPT_MESSAGE_TYPE,
-			[
-				{ type: "text", text: "GENERATED_MALFORMED_IMAGE_PROMPT" },
-				IMAGE, // unlabelled
-				{ type: "text", text: "[image 1]" },
-				{ ...IMAGE, data: "not base64" },
-			],
-			true,
-			{ name: "renderer-audit-fixture", args: "Review [image 1]" },
-			"user",
-		);
 		await ctx.session.prompt("continue");
 		mock.reset();
 		const { record } = await runFreshAudit(ctx.session);
-		expect(record.bundle.userRequests.entries).toEqual([
-			{ index: 1, text: `${skillCommand} Review [image 1]` },
-			{ index: 2, text: "continue" },
-		]);
+		expect(record.bundle.userRequests.entries).toEqual([{ index: 1, text: "continue" }]);
 		expect(firstWireContent()?.filter(block => block.type === "image")).toEqual([]);
 		const wire = JSON.stringify(mock.calls[0]?.context.messages);
 		for (const content of [
 			"GENERATED_ARG_NOT_USER_TEXT",
 			"AGENT_SKILL_CONTENT",
 			"UNRELATED_CUSTOM_CONTENT",
-			"GENERATED_MALFORMED_IMAGE_PROMPT",
+			"GENERATED_LEGACY_SKILL_PROMPT",
 		]) {
 			expect(wire).not.toContain(content);
 		}
