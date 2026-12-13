@@ -546,6 +546,27 @@ describe("background IRC exchange delivery", () => {
 		});
 	}
 
+	it("keeps a no-reply IRC message delivered after clear in model input on resume", async () => {
+		const directory = await TempDir.create("@gjc-no-reply-irc-");
+		tempDirs.push(directory);
+		const manager = SessionManager.create(directory.path(), directory.join("sessions"));
+		const { session, modelRequests, releaseFirstStream } = createHarness({ sessionManager: manager });
+		releaseFirstStream();
+		await session.prompt("seed history");
+		expect(await session.clearContext()).toBe(true);
+		const message = "fresh broadcast after clear";
+		await session.respondAsBackground({ from: "0-Main", message, awaitReply: false });
+		await manager.flush();
+		const file = manager.getSessionFile()!;
+		expect(await session.newSession()).toBe(true);
+		expect(await session.switchSession(file)).toBe(true);
+		await session.prompt("resumed prompt");
+		const input = JSON.stringify(modelRequests.at(-1));
+		expect(input).toContain("resumed prompt");
+		expect(input).toContain(message);
+		expect(input).not.toContain("seed history");
+	});
+
 	for (const cleared of [true, false]) {
 		it(`recovers legacy IRC pairs as ${cleared ? "transcript-only after clear" : "model-visible without clear"}`, async () => {
 			const directory = await TempDir.create("@gjc-legacy-irc-");
