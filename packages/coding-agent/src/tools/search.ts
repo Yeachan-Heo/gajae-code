@@ -17,7 +17,7 @@ import {
 	openArchive,
 	parseArchivePathCandidates,
 } from "./archive-reader";
-import { confinedGrep, confinedWalkAvailable } from "./confine-walk";
+import { confinedGrep } from "./confine-walk";
 import { wrapUntrustedContent } from "./fetch";
 import { createFileRecorder, formatResultPath } from "./file-recorder";
 import { formatGroupedFiles } from "./grouped-file-output";
@@ -383,8 +383,7 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 				// A confined walk runs in a worker sandboxed to the root, so a target swapped
 				// for an outside symlink after the check above cannot be followed.
 				const confinedRoot = getActiveWorkspaceConfinement()?.root;
-				const grep =
-					this.options.grep ?? (confinedRoot && confinedWalkAvailable() ? confinedGrep(confinedRoot) : nativeGrep);
+				const grep = confinedRoot ? confinedGrep(confinedRoot) : (this.options.grep ?? nativeGrep);
 				const effectiveOutputMode = GrepOutputMode.Content;
 				// Multi-scope = more than one file may match. We fetch up to
 				// INTERNAL_TOTAL_CAP matches from native grep, then in JS group by

@@ -21,7 +21,7 @@ import findDescription from "../prompts/tools/find.md" with { type: "text" };
 import { type TruncationResult, truncateHead } from "../session/streaming-output";
 import { Ellipsis, fileHyperlink, renderFileList, renderStatusLine, renderTreeList, truncateToWidth } from "../tui";
 import type { ToolSession } from ".";
-import { confinedGlob, confinedWalkAvailable } from "./confine-walk";
+import { confinedGlob } from "./confine-walk";
 import { applyListLimit } from "./list-limit";
 import { formatFullOutputReference, type OutputMeta } from "./output-meta";
 import {
@@ -384,10 +384,9 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 			// A confined walk runs in a worker sandboxed to the root, so a directory swapped
 			// for an outside symlink after the check above cannot be walked.
 			const confinedRoot = getActiveWorkspaceConfinement()?.root;
-			const glob: typeof nativeBindings.glob =
-				confinedRoot && confinedWalkAvailable()
-					? (options, callback) => confinedGlob(confinedRoot, options, callback ?? undefined)
-					: nativeBindings.glob;
+			const glob: typeof nativeBindings.glob = confinedRoot
+				? (options, callback) => confinedGlob(confinedRoot, options, callback ?? undefined)
+				: nativeBindings.glob;
 			// With a type filter the native glob classifies each symlink by its target's metadata.
 			// Unfiltered, every entry keeps its own type; files are picked here, after the full walk,
 			// so directories cannot use up the limit.

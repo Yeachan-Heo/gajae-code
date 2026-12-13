@@ -39,20 +39,17 @@ function abortError(signal: AbortSignal): Error {
 	return error;
 }
 
-/**
- * Whether a confined walk can run in the sandboxed worker. Directory reads fail
- * closed when this is unavailable rather than using an in-process pathname walk.
- */
-export function confinedWalkAvailable(): boolean {
-	return sandboxExecAvailable();
-}
-
 async function runWalk(
 	request: ConfineWalkRequest,
 	signal: AbortSignal | undefined,
 	onMatch?: (match: ConfineWalkMatch) => void,
 ): Promise<ConfineWalkResult> {
 	if (signal?.aborted) throw abortError(signal);
+	// A concurrent writer can swap a checked path even when the session has no shell.
+	if (!sandboxExecAvailable()) {
+		const operation = request.op === "directory" ? "directory listing" : request.op;
+		throw new Error(`Confined ${operation} is unavailable on this platform: a process sandbox is required`);
+	}
 	const proc = Bun.spawn(workerArgv(), {
 		stdin: new Blob([JSON.stringify(request)]),
 		stdout: "pipe",
@@ -135,9 +132,6 @@ export async function confinedDirectoryTree(
 	options: BuildDirectoryTreeOptions,
 	signal?: AbortSignal,
 ): Promise<DirectoryTree> {
-	if (!confinedWalkAvailable()) {
-		throw new Error("Confined directory listing is unavailable on this platform");
-	}
 	return (await runWalk({ op: "directory", root, directory, options }, signal)) as DirectoryTree;
 }
 

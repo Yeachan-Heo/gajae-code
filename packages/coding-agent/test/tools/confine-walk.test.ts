@@ -47,6 +47,31 @@ describe("--confine search/find walk worker", () => {
 		for (const dir of cleanup.splice(0)) await fs.rm(dir, { recursive: true, force: true });
 	});
 
+	it.skipIf(process.platform === "darwin")(
+		"refuses native walks even for valid in-root targets without a sandbox",
+		async () => {
+			const { parent, root } = await fixture();
+			cleanup.push(parent);
+			const file = path.join(root, "code.ts");
+			const original = "legacyWrap(inside, token)\n";
+			await Bun.write(file, original);
+			const tools = session(root);
+			const paths = ["code.ts"];
+			const pat = "legacyWrap($A, $B)";
+			await pathUtils.runWithWorkspaceConfine(WorkspaceConfinement.forRoot(root), async () => {
+				for (const execute of [
+					() => new SearchTool(tools).execute("search", { pattern: "legacyWrap", paths }),
+					() => new FindTool(tools).execute("find", { paths: ["**/*.ts"] }),
+					() => new AstGrepTool(tools).execute("grep", { pat, paths }),
+					() => new AstEditTool(tools).execute("edit", { ops: [{ pat, out: "modernWrap($A, $B)" }], paths }),
+				]) {
+					expect(await execute().then(text, error => String(error))).toContain("a process sandbox is required");
+				}
+			});
+			expect(await Bun.file(file).text()).toBe(original);
+		},
+	);
+
 	it("search does not read a file swapped for an outside symlink after its path check", async () => {
 		if (process.platform !== "darwin") return;
 		const { parent, root, inside, outside } = await fixture();

@@ -10,7 +10,7 @@ import type { Theme } from "../modes/theme/theme";
 import astGrepDescription from "../prompts/tools/ast-grep.md" with { type: "text" };
 import { Ellipsis, renderStatusLine, truncateToWidth } from "../tui";
 import type { ToolSession } from ".";
-import { confinedAstGrep, confinedWalkAvailable } from "./confine-walk";
+import { confinedAstGrep } from "./confine-walk";
 import { wrapUntrustedContent } from "./fetch";
 import { createFileRecorder, formatResultPath } from "./file-recorder";
 import { formatGroupedFiles } from "./grouped-file-output";
@@ -44,7 +44,7 @@ async function astGrepNative(): Promise<AstGrepNativeFn> {
 	// A confined session walks in the sandboxed worker, so a path a shell swaps for an
 	// outside symlink after the scope check cannot be read.
 	const confinedRoot = getActiveWorkspaceConfinement()?.root;
-	if (confinedRoot && confinedWalkAvailable()) return options => confinedAstGrep(confinedRoot, options);
+	if (confinedRoot) return options => confinedAstGrep(confinedRoot, options);
 	astGrepLoad ??= Promise.resolve((require("@gajae-code/natives") as { astGrep: AstGrepNativeFn }).astGrep);
 	return await astGrepLoad;
 }

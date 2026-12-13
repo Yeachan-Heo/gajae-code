@@ -18,7 +18,7 @@ import {
 	resolveAstEditPreviewWritePaths,
 } from "./ast-edit-write-path";
 import { assertEditableFile } from "./auto-generated-guard";
-import { confinedAstEdit, confinedWalkAvailable } from "./confine-walk";
+import { confinedAstEdit } from "./confine-walk";
 import { createFileRecorder, formatResultPath } from "./file-recorder";
 import { formatGroupedFiles } from "./grouped-file-output";
 import { renderGroupedFileTree } from "./grouped-file-tree";
@@ -52,7 +52,7 @@ async function astEditNative(): Promise<AstEditNativeFn> {
 	// A confined session previews and applies in the sandboxed worker: native astEdit
 	// reopens and rewrites files by path, and the kernel keeps both beneath the root.
 	const confinedRoot = getActiveWorkspaceConfinement()?.root;
-	if (confinedRoot && confinedWalkAvailable()) return options => confinedAstEdit(confinedRoot, options);
+	if (confinedRoot) return options => confinedAstEdit(confinedRoot, options);
 	astEditLoad ??= Promise.resolve((require("@gajae-code/natives") as { astEdit: AstEditNativeFn }).astEdit);
 	return await astEditLoad;
 }
