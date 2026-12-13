@@ -661,6 +661,48 @@ describe("background IRC exchange delivery", () => {
 		});
 	}
 
+	for (const cleared of [true, false]) {
+		it(`recovers IRC from a cold sidecar ${cleared ? "after a partial clear" : "without clear"}`, async () => {
+			const directory = await TempDir.create("@gjc-cold-irc-");
+			tempDirs.push(directory);
+			const manager = SessionManager.create(directory.path(), directory.join("sessions"));
+			const file = manager.getSessionFile()!;
+			const legacy = "legacy reply without provenance";
+			const fresh = "reply with matching provenance";
+			try {
+				manager.appendMessage({ role: "user", content: "earlier history", timestamp: Date.now() });
+				// Persist exactly what remains when the clear root lands but its settings append fails.
+				const snapshotClearRootId = cleared ? manager.appendContextClearEntry() : null;
+				await manager.ensureOnDisk();
+				await manager.flush();
+				// Later settings survive compaction as synthetic provider state before the kept IRC rows.
+				manager.appendThinkingLevelChange("high");
+				const kept = manager.appendCustomMessageEntry("irc:autoreply", legacy, true);
+				manager.appendCustomMessageEntry("irc:autoreply", fresh, true, { snapshotClearRootId }, "agent", "fresh");
+				manager.appendCompaction("summary", undefined, kept, 100);
+				await manager.flush();
+			} finally {
+				await manager.close();
+			}
+
+			const resumed = await SessionManager.open(file, undefined, undefined, "copy-retain", "enabled");
+			try {
+				const context = resumed.buildSessionContext();
+				expect(resumed.getSessionMemoryStats().coldRetirementActive).toBe(true);
+				expect(context.thinkingLevel).toBe("high");
+				expect(ircRecords(context.messages)).toMatchObject([
+					{ content: legacy, display: true },
+					{ content: fresh, display: true },
+				]);
+				const input = JSON.stringify(convertToLlm(context.messages));
+				expect(input.includes(legacy)).toBe(!cleared);
+				expect(input).toContain(fresh);
+			} finally {
+				await resumed.close();
+			}
+		});
+	}
+
 	for (const destination of ["original", "cleared"] as const) {
 		it(`uses the ${destination} history root when an IRC reply lands after /tree`, async () => {
 			const directory = await TempDir.create("@gjc-tree-irc-snapshot-");

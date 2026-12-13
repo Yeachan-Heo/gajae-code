@@ -3373,6 +3373,16 @@ export function buildSessionContext(
 	byId?: Map<string, SessionEntry>,
 	sessionIdentityNamespace = "legacy-session",
 ): SessionContext {
+	return buildSessionContextFromEntries(entries, leafId, byId, sessionIdentityNamespace);
+}
+
+function buildSessionContextFromEntries(
+	entries: SessionEntry[],
+	leafId: string | null | undefined,
+	byId: Map<string, SessionEntry> | undefined,
+	sessionIdentityNamespace: string,
+	resolveClearRoot?: () => string | null,
+): SessionContext {
 	// Build uuid index if not available
 	if (!byId) {
 		byId = new Map<string, SessionEntry>();
@@ -3442,7 +3452,10 @@ export function buildSessionContext(
 
 	// Extract settings and find compaction
 	const root = path[0];
-	const clearRootId = root?.type === "custom" && root.customType === "context_clear" ? root.id : null;
+	// Sidecars can truncate the transcript at compaction and prepend synthetic settings.
+	// Only walk the original branch when an IRC row actually needs provenance.
+	const getClearRootId =
+		resolveClearRoot ?? (() => (root?.type === "custom" && root.customType === "context_clear" ? root.id : null));
 	let thinkingLevel: string | undefined = "off";
 	let serviceTier: ServiceTier | undefined;
 	const models: Record<string, string> = {};
@@ -3575,8 +3588,8 @@ export function buildSessionContext(
 					? details.observationId
 					: `session:${sessionIdentityNamespace}:entry:${entry.id}`;
 			// A recovered delivery ID identifies the row. Only a recorded root proves its origin.
-			const transcriptOnly =
-				clearRootId !== null && isIrcExchangeType(entry.customType) && details?.snapshotClearRootId !== clearRootId;
+			const clearRootId = isIrcExchangeType(entry.customType) ? getClearRootId() : null;
+			const transcriptOnly = clearRootId !== null && details?.snapshotClearRootId !== clearRootId;
 			const message = createCustomMessage(
 				entry.customType,
 				entry.content,
@@ -14615,11 +14628,12 @@ export class SessionManager {
 				syntheticParentId = entry.id;
 			}
 			if (providerEntries[0] && syntheticParentId) providerEntries[0].parentId = syntheticParentId;
-			sidecarContext = buildSessionContext(
+			sidecarContext = buildSessionContextFromEntries(
 				[...providerStateEntries, ...providerEntries],
 				this.#leafId,
 				undefined,
 				this.#sessionId,
+				() => this.getContextClearRootId(),
 			);
 		}
 		runtime.shadowParityCheckCount++;
@@ -22471,7 +22485,13 @@ export class SessionManager {
 			}
 			detachedEntries = [...providerStateEntries, ...providerEntries];
 		}
-		const builtContext = buildSessionContext(detachedEntries, this.#leafId, undefined, this.#sessionId);
+		const builtContext = buildSessionContextFromEntries(
+			detachedEntries,
+			this.#leafId,
+			undefined,
+			this.#sessionId,
+			this.#coldSidecarActive() ? () => this.getContextClearRootId() : undefined,
+		);
 		const oversized = jsonLikeValueExceedsCacheLimit(builtContext, materializedCacheMaxBytes());
 		if (oversized) {
 			this.#holdMaterializedCachesWeakly();
