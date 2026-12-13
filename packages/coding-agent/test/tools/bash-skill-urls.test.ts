@@ -2600,6 +2600,28 @@ describe("rule:// emitted command keeps its operand under a second parse", () =>
 		return { authorized, rulePath, canonical: await realpath(rulePath), sibling };
 	}
 
+	it.skipIf(!symlinkSupported)("refuses a glob introduced by canonicalization in a rule env value", async () => {
+		const parent = await mkdtemp(path.join(tmpdir(), "bash-rule-env-glob-"));
+		try {
+			const fixture = await writeFixture(parent, "proj[e]po");
+			const cwd = path.join(parent, "current");
+			await symlink(fixture.authorized, cwd);
+			const sourcePath = path.join(cwd, ".agent", "rules", "deploy.md");
+			const options = {
+				skills: [],
+				internalRouter: createInternalRouter({ "rule://deploy": { sourcePath } }),
+				sessionCwd: cwd,
+				sessionAgentDir: path.join(parent, "agent"),
+			};
+			await expect(expandInternalUrls("rule://deploy", { ...options, context: "data" })).rejects.toThrow(
+				/glob metacharacter.*env value/,
+			);
+			expect(await expandInternalUrls("cat rule://deploy", options)).toBe(`cat '${fixture.canonical}'`);
+		} finally {
+			await rm(parent, { recursive: true, force: true });
+		}
+	});
+
 	it("refuses every second-parse form, in every special root", async () => {
 		let cases = 0;
 		for (const rootName of SPECIAL_ROOTS) {

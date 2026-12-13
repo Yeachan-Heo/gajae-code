@@ -1172,10 +1172,8 @@ function assertPathFitsDataValue(resolvedPath: string): void {
  * separators, redirection targets, and the documented option forms, not the
  * whole shell grammar, so an invocation it cannot locate is outside this
  * refusal rather than proven safe.
- * Passing `context: "data"` expands a value the shell never parses (an env
- * value) instead of command text: the same authorization applies, but the
- * quoting and nested-expansion guards, which only describe shell reading, do
- * not.
+ * Passing `context: "data"` expands raw env data rather than command text.
+ * Rule paths must not introduce glob patterns into an unquoted variable expansion.
  */
 export async function expandInternalUrls(command: string, options: InternalUrlExpansionOptions): Promise<string> {
 	if (!command.includes("://") && !command.includes("local:/")) return command;
@@ -1248,6 +1246,13 @@ export async function expandInternalUrls(command: string, options: InternalUrlEx
 			// A data value carries no shell spelling, so a Windows path uses `/`,
 			// which names the same file and needs no escaping inside quotes.
 			replacement = windowsDataValueSpelling(resolvedPath);
+			// Shell quoting here would become literal data. A symlink's physical
+			// path can introduce a pattern even when the original path had none.
+			if (scheme === "rule" && /[*?[]/.test(replacement)) {
+				throw new ToolError(
+					`rule:// URL resolved to a path containing a glob metacharacter and cannot be expanded in an env value. ${RULE_READ_ALTERNATIVE}`,
+				);
+			}
 			// A value that is only a bare URL carries whatever the path holds; a value
 			// that wraps the URL in its own quotes is structured text, and once the URL
 			// sits inside text the caller wrote, only a path that needs no escaping by
