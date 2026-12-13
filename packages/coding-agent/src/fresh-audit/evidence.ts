@@ -1666,7 +1666,7 @@ async function checkNestedGit(
 
 /** Line that replaces the body of a hunk withheld by {@link redactUnifiedDiff}. */
 export const WITHHELD_HUNK_LINE = "[hunk body withheld: it holds a configured secret that spans lines]";
-const WITHHELD_REGEX_DIFF = "[Git diff withheld: a configured regex may span lines beyond a hunk]";
+const WITHHELD_REGEX_DIFF = "[Git diff withheld: a configured secret may span lines beyond a hunk]";
 
 const HUNK_HEADER = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/;
 
@@ -1687,7 +1687,8 @@ function maskGitMetadata(line: string): string {
  * differs from masking its lines one by one holds a secret across lines (or
  * ending in a line break), and that hunk's body is withheld (its header is
  * kept). A hunk whose body does not parse is withheld too. Everything else is
- * masked line by line.
+ * masked line by line. This low-level helper needs a Git-aware redactor
+ * that masks clipped fragments or sets `withholdDiff` for uncertain matches.
  */
 export function redactUnifiedDiff(diff: string, redact: FreshAuditRedactor): string {
 	if (redact.withholdDiff) return WITHHELD_REGEX_DIFF;
@@ -1758,7 +1759,8 @@ function workspaceGitError(error: unknown, redact: FreshAuditRedactor): FreshAud
  * Capture the git working tree (status + diff against HEAD, including staged
  * changes). Outside a repository this degrades to `not_git` instead of failing.
  * The evidence commands do not update the index, run configured helpers, or
- * lazily fetch objects. `redact` masks secrets before truncation.
+ * lazily fetch objects. As with `redactUnifiedDiff`, this low-level API needs
+ * a Git-aware redactor. Use `collectEvidenceBundle` for generic callbacks.
  */
 export async function collectWorkspaceState(
 	cwd: string,
@@ -1992,7 +1994,7 @@ export async function collectEvidenceBundle(options: {
 	userFocus?: string;
 	/** Masks configured secrets in session text, the workspace state, and the focus before bounding. */
 	redact?: FreshAuditRedactor;
-	/** Also mask individual lines from multiline credentials in partial Git hunks. */
+	/** Git-aware masking for clipped hunks. With only `redact`, the diff is omitted. */
 	redactGit?: FreshAuditRedactor;
 	signal?: AbortSignal;
 }): Promise<{
@@ -2002,9 +2004,11 @@ export async function collectEvidenceBundle(options: {
 	attachments: ImageContent[];
 }> {
 	const { redact } = options;
+	const gitRedactor =
+		options.redactGit ?? (redact && Object.assign((text: string) => redact(text), { withholdDiff: true }));
 	const entries = redact ? redactSessionEntries(options.entries, redact) : options.entries;
 	const [workspace, artifactPaths] = await Promise.all([
-		collectWorkspaceState(options.cwd, options.signal, options.redactGit ?? redact),
+		collectWorkspaceState(options.cwd, options.signal, gitRedactor),
 		// Paths are taken from the masked text; existence is checked on the paths they were masked from.
 		annotateArtifactPathExistence(
 			extractArtifactPaths(entries),

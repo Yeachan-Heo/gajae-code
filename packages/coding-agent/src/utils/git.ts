@@ -212,12 +212,13 @@ function inertGitExecutable(): { binary: string; searchPath: string } {
 	if (pinnedGit) return pinnedGit;
 	const snapshot = startupProjectEnvSnapshot();
 	const inherited = "incomplete" in snapshot && snapshot.incomplete ? undefined : $inheritedEnv("PATH");
+	const windows = path.sep === "\\";
 	const dirs = (inherited ?? "")
 		.split(path.delimiter)
-		.filter(dir => (process.platform === "win32" ? /^[a-z]:[\\/]/i.test(dir) : path.isAbsolute(dir)));
+		.filter(dir => (windows ? /^[a-z]:[\\/]/i.test(dir) : path.isAbsolute(dir)));
 	for (const dir of dirs) {
 		// Preserve the PATH entry verbatim: normalizing link/.. can select a different directory.
-		const binary = `${dir}${dir.endsWith(path.sep) ? "" : path.sep}${process.platform === "win32" ? "git.exe" : "git"}`;
+		const binary = `${dir}${dir.endsWith(path.sep) ? "" : path.sep}${windows ? "git.exe" : "git"}`;
 		try {
 			if (!fs.statSync(binary).isFile()) continue;
 			fs.accessSync(binary, fs.constants.X_OK);

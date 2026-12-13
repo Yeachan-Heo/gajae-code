@@ -1254,6 +1254,28 @@ describe("fresh-audit evidence bundle", () => {
 		}
 	});
 
+	itInertGit("omits partial credentials when the SDK receives only a transcript redactor", async () => {
+		const cwd = repo();
+		const file = path.join(cwd, "sample.txt");
+		const secret = "start\nfirst\nprivate-fragment\nlast\nend";
+		await Bun.write(file, `${secret}\nold\n`);
+		gitIn(cwd, "add", "sample.txt");
+		gitIn(cwd, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-qm", "initial");
+		await Bun.write(file, `${secret}\nnew\n`);
+		const raw = Bun.spawnSync(["git", "diff", "HEAD"], { cwd }).stdout.toString();
+		expect(raw).toContain("private-fragment");
+		expect(raw).not.toContain(" start\n");
+		const { bundle } = await collectEvidenceBundle({
+			sessionId: "sdk",
+			cwd,
+			entries: [],
+			images: { save: async () => "unused", load: async () => undefined },
+			redact: text => text.replaceAll(secret, "[masked]"),
+		});
+		expect(JSON.stringify(bundle)).not.toContain("private-fragment");
+		expect(bundle.workspace).toMatchObject({ kind: "git", diff: expect.stringContaining("Git diff withheld") });
+	});
+
 	it("withholds a hunk whose body ends before its line counts", () => {
 		const diff = ["@@ -1,3 +1,3 @@", " one", "+two", "diff --git a/b b/b", ""].join("\n");
 		expect(redactUnifiedDiff(diff, text => text)).toBe(
