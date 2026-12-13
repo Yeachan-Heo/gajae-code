@@ -51,6 +51,7 @@ import { AskTool } from "../../tools/ask";
 import { closePendingAsks, openPendingAsk } from "../../tools/pending-asks";
 import { Broker } from "../broker/broker";
 import type { BrokerDiscovery } from "../broker/discovery";
+import { endpointIncarnation } from "../broker/endpoint-authority";
 import { SessionIndex, type SessionIndexEvent } from "../broker/session-index";
 import { createKindAwareReconciliation } from "../bus/kind-aware-reconciliation";
 import { createPromptReconciliation } from "../bus/prompt-reconciliation";
@@ -70,7 +71,11 @@ import { ProviderSetupError } from "../provider-setup-controls";
 import { getSecureLocalAuthority, tryGetSecureLocalAuthority } from "../secure-local-authority";
 import { SECURE_LOCAL_PROOF_FIELD, signSecureLocalFrame } from "../secure-local-controls";
 import { abortAndPromptSteerClientRef } from "./control";
-import { BROKER_RUNTIME_ABORT_CAPABILITY_FIELD, setBrokerRuntimeAbortCapabilityForTest } from "./control/runtime-gate";
+import {
+	BROKER_RUNTIME_ABORT_CAPABILITY_FIELD,
+	BROKER_RUNTIME_CLOSE_CAPABILITY_FIELD,
+	setBrokerRuntimeAbortCapabilityForTest,
+} from "./control/runtime-gate";
 import { SESSION_HOST_OBSERVER_CAPABILITY, TOOL_ACTIVITY_CAPABILITY, TURN_STREAM_CAPABILITY } from "./host";
 import { getPromptImageProcessBudgetSnapshot, PromptImageUploadStore } from "./prompt-image-upload";
 import { CursorRegistry, QueryHandlers, type QueryResponse, RevisionStore } from "./query";
@@ -1997,6 +2002,75 @@ describe("SessionSdkSessionRuntime", () => {
 		expect(source).not.toContain("../bus");
 		expect(source).not.toContain("@gajae-code/natives");
 		expect(source).not.toContain("NotificationServer");
+	});
+
+	test("idle release never falls back to the generic control handler", async () => {
+		const transport = memoryTransport();
+		const calls: unknown[] = [];
+		const runtime = new SessionSdkSessionRuntime({ transport, control: (_, frame) => calls.push(frame.operation) });
+		await runtime.start();
+		try {
+			transport.feed("broker", { type: "control_request", id: "release", operation: "session.release_idle" });
+			await Bun.sleep(0);
+			expect(transport.sent.at(-1)).toMatchObject({
+				id: "release",
+				ok: false,
+				error: { code: "operation_prohibited" },
+			});
+			expect(calls).toEqual([]);
+		} finally {
+			await runtime.stop();
+		}
+	});
+
+	test("idle release excludes prior dispatch and fences prompt admission through acknowledgement", async () => {
+		const transport = memoryTransport();
+		const prompt = Promise.withResolvers<void>();
+		const checkpoint = Promise.withResolvers<void>();
+		const calls: unknown[] = [];
+		const runtime = new SessionSdkSessionRuntime({
+			transport,
+			control: async (_, frame) => {
+				calls.push(frame.id);
+				await prompt.promise;
+				return { id: frame.id, ok: true };
+			},
+			releaseIdle: async frame => {
+				calls.push(frame.id);
+				await checkpoint.promise;
+				return {
+					id: frame.id,
+					ok: true,
+					result: { outcome: "accepted", operationId: "op", endpointIncarnation: "endpoint" },
+				};
+			},
+		});
+		const send = (id: string, operation: string) =>
+			transport.feed("client", { type: "control_request", id, operation });
+		await runtime.start();
+		try {
+			send("prior", "turn.prompt");
+			send("blocked", "session.release_idle");
+			await Bun.sleep(0);
+			expect(transport.sent.at(-1)).toMatchObject({ id: "blocked", ok: false, error: { code: "busy" } });
+			prompt.resolve();
+			await Bun.sleep(0);
+			send("release", "session.release_idle");
+			send("race", "turn.prompt");
+			await Bun.sleep(0);
+			expect(transport.sent.at(-1)).toMatchObject({ id: "race", ok: false, error: { code: "busy" } });
+			checkpoint.resolve();
+			await Bun.sleep(0);
+			expect(transport.sent.at(-1)).toMatchObject({ id: "release", ok: true, result: { outcome: "accepted" } });
+			send("late", "turn.prompt");
+			await Bun.sleep(0);
+			expect(transport.sent.at(-1)).toMatchObject({ id: "late", ok: false, error: { code: "busy" } });
+			expect(calls).toEqual(["prior", "release"]);
+		} finally {
+			prompt.resolve();
+			checkpoint.resolve();
+			await runtime.stop();
+		}
 	});
 
 	test("hosts control, replay, and reverse frames with notifications disabled", async () => {
@@ -5258,6 +5332,8 @@ async function brokerRegistrationHarness(
 	>,
 ) {
 	const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-sdk-registration-"));
+	let receive: ((connectionId: string, frame: SdkFrame) => void) | undefined;
+	const replies = new Map<string, (frame: SdkFrame) => void>();
 	const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<void> | void>();
 	const broadcasts: SdkFrame[] = [];
 	let stops = 0;
@@ -5284,8 +5360,13 @@ async function brokerRegistrationHarness(
 			sessionId,
 			stateRoot,
 			token,
-			onFrame: () => undefined,
-			sendFrame: () => {},
+			onFrame: handler => {
+				receive = handler;
+				return () => {
+					receive = undefined;
+				};
+			},
+			sendFrame: (_, frame) => replies.get(String(frame.id))?.(frame),
 			broadcastFrame: frame => {
 				broadcasts.push(frame);
 			},
@@ -5314,6 +5395,16 @@ async function brokerRegistrationHarness(
 	return {
 		context,
 		emit,
+		async release(input: Record<string, unknown>) {
+			if (!receive) throw new Error("Host is not listening");
+			const id = String(replies.size);
+			const response = Promise.withResolvers<SdkFrame>();
+			replies.set(id, response.resolve);
+			receive("broker", { type: "control_request", operation: "session.release_idle", id, input });
+			const frame = await response.promise;
+			await Bun.sleep(0);
+			return frame;
+		},
 		recover: () => recovery?.(),
 		recoveryActive: () => recoveryActive,
 		stops: () => stops,
@@ -5326,6 +5417,64 @@ async function brokerRegistrationHarness(
 		},
 	};
 }
+
+test("registered idle release checks identity, delivery and explicit checkpoint proof before shutdown", async () => {
+	const marker = "required-registration-marker";
+	const harness = await brokerRegistrationHarness({ brokerRegistrationRequired: true, lifecycleRequestId: marker });
+	let queued = 1;
+	let released = false;
+	let shutdown = false;
+	const operations: string[] = [];
+	Object.assign(harness.context, {
+		isIdle: () => true,
+		hasPendingMessages: () => false,
+		getPendingMessageCounts: () => ({ steering: 0, followUp: 0, nextTurn: 0 }),
+		getJobs: () => ({ running: [], delivery: { queued, delivering: false, deadLettered: 0, pendingJobIds: [] } }),
+		sdkControl: (operation: string) => {
+			operations.push(operation);
+			return { released };
+		},
+		shutdown: () => {
+			shutdown = true;
+		},
+	});
+	try {
+		await harness.emit("session_start");
+		const index = await new SessionIndex(path.join(harness.context.cwd, "agent")).open();
+		const row = index.listSessions().sessions.find(item => item.sessionId === "broker-registration");
+		if (!row) throw new Error("Missing registration");
+		const input = {
+			sessionId: row.sessionId,
+			endpointGeneration: row.endpointGeneration,
+			hostIncarnation: row.hostIncarnation,
+			endpointIncarnation: endpointIncarnation(row, row.sessionId),
+			operationId: "op",
+			[BROKER_RUNTIME_CLOSE_CAPABILITY_FIELD]: marker,
+		};
+		expect(await harness.release({ ...input, hostIncarnation: "stale" })).toMatchObject({
+			ok: false,
+			error: { code: "operation_prohibited" },
+		});
+		expect(await harness.release(input)).toMatchObject({ ok: false, error: { code: "busy" } });
+		expect(operations).toEqual([]);
+		queued = 0;
+		expect(await harness.release(input)).toMatchObject({ ok: false });
+		expect(shutdown).toBe(false);
+		released = true;
+		expect(await harness.release(input)).toMatchObject({
+			ok: true,
+			result: {
+				outcome: "accepted",
+				operationId: "op",
+				endpointIncarnation: input.endpointIncarnation,
+			},
+		});
+		expect(operations).toEqual(["session.release_idle", "session.release_idle"]);
+		expect(shutdown).toBe(true);
+	} finally {
+		await harness.dispose();
+	}
+});
 
 interface PreflightHooks {
 	onDispatchDisposition?: (promotion: { startsOwnRun: boolean }) => void;

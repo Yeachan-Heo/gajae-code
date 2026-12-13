@@ -4879,17 +4879,6 @@
 		}
 	},
 	{
-		"sourceId": "agent_session:forceDropGoal",
-		"sourceFile": "packages/coding-agent/src/session/agent-session.ts",
-		"sourceKind": "agent_session",
-		"decision": "exclude",
-		"rationale": "internal human-stop service available only after trusted local interactive confirmation; not an SDK operation",
-		"exclusionMetadata": {
-			"adapterMappings": "not_applicable",
-			"testIds": "not_applicable"
-		}
-	},
-	{
 		"sourceId": "agent_session:operateGoal",
 		"sourceFile": "packages/coding-agent/src/session/agent-session.ts",
 		"sourceKind": "agent_session",

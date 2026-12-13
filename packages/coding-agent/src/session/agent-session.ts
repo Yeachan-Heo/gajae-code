@@ -427,6 +427,7 @@ import {
 	type WorkflowRecoveryProjection,
 	type WorkflowRecoveryZeroProgressMemory,
 } from "../gjc-runtime/workflow-recovery-projection";
+import { bindInteractiveGoalStop } from "../goals/interactive-stop";
 import { GoalRuntime } from "../goals/runtime";
 import { type Goal, type GoalModeState, normalizeGoal } from "../goals/state";
 import type { HindsightSessionState } from "../hindsight/state";
@@ -652,6 +653,9 @@ import {
 import { ToolChoiceQueue } from "./tool-choice-queue";
 import { pruneSupersededMaintenanceReminders, pruneSupersededVolatileProjectContext } from "./volatile-context-pruning";
 import { TerminalIdleAdmissionError, YieldQueue } from "./yield-queue";
+
+/** Internal lifecycle capability; not a public session control. */
+export const prepareIdleRelease = Symbol("prepareIdleRelease");
 
 /**
  * Message shapes this session persists through the manager. `appendMessage` also accepts hook
@@ -4487,7 +4491,10 @@ export class AgentSession {
 	#goalRuntime: GoalRuntime;
 	#humanGoalStopAbort: ((key: string) => Promise<unknown>) | undefined;
 	#humanGoalStopGeneration = 0;
-	#humanStoppedGoalSessions = new Map<string, { eventId: string; cancelledAt: string; audited: boolean }>();
+	#humanStoppedGoalSessions = new Map<
+		string,
+		{ cwd: string; eventId: string; cancelledAt: string; audited: boolean }
+	>();
 	#committingGoalStops = new Set<string>();
 	#lastInjectedGoalContextSig: string | undefined = undefined;
 	#lastInjectedPlanContextSig: string | undefined = undefined;
@@ -5406,9 +5413,76 @@ export class AgentSession {
 	/** Atomically refuse busy retirement or fence every prompt admission until disposal. */
 	prepareCloseIfIdle(): void {
 		this.#assertSessionAdmissionOpen();
+		this.#assertIdleForRetirement();
+		this.#sessionAdmissionClosing = true;
+	}
+
+	async [prepareIdleRelease](sessionId: string): Promise<{ released: true }> {
+		this.#assertSessionAdmissionOpen();
+		const transcript = this.sessionManager;
+		const file = transcript.getSessionFile();
+		if (!file || !transcript.isPersisted() || transcript.getSessionId() !== sessionId)
+			throw new Error("Idle release requires the current durable session.");
+		const leaf = transcript.getLeafId();
+		const manager = this.#ownedAsyncJobManager ?? AsyncJobManager.instance();
+		this.#assertIdleForRetirement(true);
+		// Neither fence may yield before both are held. Successful release retains
+		// both through host teardown; a refused release must leave a usable host.
+		const jobs = manager?.beginIdleRelease();
+		if (manager && !jobs) throw Object.assign(new AgentBusyError("Session jobs are not idle."), { code: "busy" });
+		this.#sessionAdmissionClosing = true;
+		try {
+			transcript.assertTranscriptUnchanged();
+			await transcript.ensureOnDisk();
+			await transcript.flush();
+			transcript.assertTranscriptUnchanged();
+			this.#assertIdleForRetirement(true);
+			if (
+				this.#isDisposed ||
+				this.#sessionAdmissionClosed ||
+				this.sessionManager !== transcript ||
+				transcript.getSessionId() !== sessionId ||
+				transcript.getSessionFile() !== file ||
+				transcript.getLeafId() !== leaf ||
+				transcript.getTranscriptFileBytes() <= 0 ||
+				transcript.getLatchedPersistenceFailure() ||
+				(this.#ownedAsyncJobManager ?? AsyncJobManager.instance()) !== manager ||
+				(jobs && !jobs.stillIdle())
+			)
+				throw new Error("Session changed during idle release checkpoint.");
+			return { released: true };
+		} catch (error) {
+			jobs?.rollback();
+			if (!this.#isDisposed && !this.#sessionAdmissionClosed) this.#sessionAdmissionClosing = false;
+			throw error;
+		}
+	}
+
+	#assertIdleForRetirement(release = false): void {
 		const manager = this.#ownedAsyncJobManager ?? AsyncJobManager.instance();
 		const ownerFilter = this.#agentId ? { ownerId: this.#agentId } : undefined;
 		if (
+			(release &&
+				(this.isCompacting ||
+					this.#isSessionSettlementPending() ||
+					this.#pendingSdkAgentEnds.size > 0 ||
+					this.#activeSdkRunToken !== undefined ||
+					this.#activeLogicalRunId !== undefined ||
+					this.#autoSessionTitleInFlight !== undefined ||
+					this.isGeneratingHandoff ||
+					this.isRetrying ||
+					this.hasPendingBashMessages ||
+					this.hasPendingPythonMessages ||
+					this.#startupTurnBarrierPending ||
+					this.#abortUnwind !== undefined ||
+					this.#postPromptTasks.size > 0 ||
+					this.#activeFollowUpReservationEpochs.size > 0 ||
+					this.#trackedQueuedInputs.size > 0 ||
+					this.#trackedQueuedInputsAwaitingOwnRun.size > 0 ||
+					this.#steeringMessages.length > 0 ||
+					this.#followUpMessages.length > 0 ||
+					!this.#canonicalMessageAdmissionTail.released ||
+					this.yieldQueue.has())) ||
 			this.isStreaming ||
 			this.#btwTurns.size > 0 ||
 			this.isBashRunning ||
@@ -5431,9 +5505,6 @@ export class AgentSession {
 		) {
 			throw Object.assign(new AgentBusyError("Session is not idle."), { code: "busy" });
 		}
-		// No await may separate the idle read from this fence. Existing ingress and
-		// continuation admissions recheck it before starting any agent work.
-		this.#sessionAdmissionClosing = true;
 	}
 
 	/**
@@ -6910,6 +6981,7 @@ export class AgentSession {
 	}
 
 	constructor(config: AgentSessionConfig) {
+		bindInteractiveGoalStop(this, () => this.#captureGoalStop());
 		this.agent = config.agent;
 		this.agent.setProvisionalAssistantMessageEventInterceptor((message, assistantMessageEvent) => {
 			const contentIndex = assistantMessageEvent.contentIndex ?? 0;
@@ -11096,6 +11168,7 @@ export class AgentSession {
 	}
 
 	#scheduleAgentContinue(options?: {
+		humanStopGeneration?: number;
 		delayMs?: number;
 		generation?: number;
 		skipCompactionCheck?: boolean;
@@ -11134,7 +11207,7 @@ export class AgentSession {
 		disableManagedFallback?: boolean;
 	}): Promise<void> {
 		this.#agentContinueScheduleCount++;
-		const humanStopGeneration = this.#humanGoalStopGeneration;
+		const humanStopGeneration = options?.humanStopGeneration ?? this.#humanGoalStopGeneration;
 		const continuationAdmission = this.#captureScheduledContinuationAdmission();
 		const scheduledSdkOwnership = options?.sdkOwnership;
 		const selectionFenceGeneration =
@@ -11156,6 +11229,7 @@ export class AgentSession {
 					this.#scheduleAgentContinue({
 						...options,
 						generation: deferredPromptGeneration,
+						humanStopGeneration,
 						selectionFenceGeneration,
 						deferredPredecessorAgentEnd,
 						sdkOwnership: scheduledSdkOwnership,
@@ -17644,16 +17718,52 @@ export class AgentSession {
 		return { turn, ownedWork: turn === "stopped" && settled && complete ? "stopped" : "uncertain" };
 	}
 
-	/** Human host/control channel only. Never exposed on the model tool or ExtensionContext. */
-	async forceDropGoal(idempotencyKey: string = crypto.randomUUID()): Promise<unknown> {
+	#captureGoalStop() {
 		const sessionId = this.sessionManager.getSessionId();
 		const cwd = this.sessionManager.getCwd();
-		const provenance = this.#goalModeState?.goal?.provenance;
+		const goalId = this.#goalModeState?.goal.id;
+		const provenance = this.#goalModeState?.goal.provenance;
+		const runId = provenance?.source === "ultragoal" ? provenance.runId : sessionId;
+		const generation = this.#promptGeneration;
+		const stopGeneration = this.#humanGoalStopGeneration;
+		const current = () => {
+			const goal = this.#goalModeState?.goal;
+			return (
+				this.sessionManager.getSessionId() === sessionId &&
+				this.sessionManager.getCwd() === cwd &&
+				goal?.id === goalId &&
+				goal?.provenance?.source === provenance?.source &&
+				(goal?.provenance?.source !== "ultragoal" || goal.provenance.runId === runId)
+			);
+		};
+		return async (onValidated?: () => void) => {
+			const retry = this.#humanStoppedGoalSessions.get(sessionId);
+			if (
+				!current() ||
+				runId !== sessionId ||
+				(retry && retry.cwd !== cwd) ||
+				generation !== this.#promptGeneration ||
+				stopGeneration !== this.#humanGoalStopGeneration
+			) {
+				throw new Error("Goal stop scope changed. Confirm again in the original workspace.");
+			}
+			onValidated?.();
+			return this.#stopConfirmedGoal(sessionId, cwd, provenance?.source === "ultragoal", current);
+		};
+	}
+
+	async #stopConfirmedGoal(
+		sessionId: string,
+		cwd: string,
+		durable: boolean,
+		current: () => boolean,
+	): Promise<unknown> {
 		// Revoke admission synchronously, before filesystem work or abort settlement.
 		const retry = this.#humanStoppedGoalSessions.get(sessionId);
 		if (this.#committingGoalStops.has(sessionId)) throw new Error("A goal stop is already in progress.");
 		this.#committingGoalStops.add(sessionId);
 		const confirmation = retry ?? {
+			cwd,
 			eventId: crypto.randomUUID(),
 			cancelledAt: new Date().toISOString(),
 			audited: false,
@@ -17664,14 +17774,13 @@ export class AgentSession {
 		const generation = this.#promptGeneration;
 		const abortOriginalTurn = async () => {
 			// The plan lock may have outlived the original turn or even this session.
-			if (this.sessionManager.getSessionId() !== sessionId || generation !== this.#promptGeneration)
+			if (!current() || generation !== this.#promptGeneration)
 				return { turn: "uncertain", ownedWork: "uncertain", reason: "active_turn_changed" };
-			return abortOwned ? abortOwned(`goal-stop:${idempotencyKey}`) : this.#abortLocalGoalTurn();
+			return abortOwned ? abortOwned(`goal-stop:${confirmation.eventId}`) : this.#abortLocalGoalTurn();
 		};
 		// Commit the restart fence before abort can terminate this process. A failed
 		// cancellation write must not dispatch terminal abort or report a durable stop.
 		const failures: unknown[] = [];
-		let durable = provenance?.source === "ultragoal" && provenance.runId === sessionId;
 		let abortResult: Promise<unknown> | undefined;
 		const onCommit = () => {
 			this.#humanStoppedGoalSessions.set(sessionId, confirmation);
@@ -17680,7 +17789,7 @@ export class AgentSession {
 				turn: "uncertain",
 				reason: error instanceof Error ? error.message : String(error),
 			}));
-			if (this.sessionManager.getSessionId() === sessionId) {
+			if (current()) {
 				void this.#emitSessionEvent({ type: "goal_updated", goal: null }).catch(error => {
 					logger.warn("Failed to publish human goal stop", { error: String(error) });
 				});
@@ -17712,7 +17821,7 @@ export class AgentSession {
 			failures.push(error);
 		}
 		try {
-			if (this.sessionManager.getSessionId() === sessionId) await this.#goalRuntime.dropGoal();
+			if (current()) await this.#goalRuntime.dropGoal();
 		} catch (error) {
 			failures.push(error);
 		}

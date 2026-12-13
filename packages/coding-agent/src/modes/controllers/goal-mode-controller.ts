@@ -7,6 +7,7 @@ import {
 	toResultText,
 	turnTimeoutFingerprint,
 } from "../../goals/continuation-timeout-guard";
+import { confirmInteractiveGoalStop } from "../../goals/interactive-stop";
 import { type Goal, type GoalModeState, normalizeGoal } from "../../goals/state";
 import type { AgentSession, AgentSessionEvent } from "../../session/agent-session";
 import type { SessionContext, SessionManager } from "../../session/session-manager";
@@ -606,17 +607,17 @@ export class GoalModeController {
 
 	async #drop(force = false): Promise<void> {
 		if (force) {
-			if (
-				!(await this.ctx.showHookConfirm(
-					"Stop and drop this goal?",
-					"Stop the current turn and its exact owned background work, disable automatic continuation, and abandon any associated Ultragoal run? The plan and ledger are retained; unfinished work is not marked complete.",
-				))
-			)
-				return;
-			this.cancelContinuation();
-			const result = (await this.ctx.session.forceDropGoal()) as {
-				execution?: { turn?: string; ownedWork?: string };
-			};
+			const session = this.ctx.session;
+			const result = (await confirmInteractiveGoalStop(
+				() => this.ctx.session,
+				() =>
+					this.ctx.showHookConfirm(
+						"Stop and drop this goal?",
+						"Stop the current turn and its exact owned background work, disable automatic continuation, and abandon any associated Ultragoal run? The plan and ledger are retained; unfinished work is not marked complete.",
+					),
+				() => this.cancelContinuation(),
+			)) as { execution?: { turn?: string; ownedWork?: string } } | undefined;
+			if (!result || this.ctx.session !== session) return;
 			await this.exit({ reason: "dropped", silent: true });
 			if (result.execution?.turn === "stopped" && result.execution?.ownedWork === "stopped") {
 				this.ctx.showStatus("Goal dropped. Execution and its exact owned work stopped.");

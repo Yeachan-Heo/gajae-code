@@ -69,12 +69,7 @@ export interface ControlSurface {
 		holdAwaitedJobs?: boolean,
 	): Promise<ControlValue> | ControlValue;
 	setPlanMode(on: boolean): Promise<ControlValue> | ControlValue;
-	operateGoal(
-		op: string,
-		objective?: string,
-		force?: boolean,
-		idempotencyKey?: string,
-	): Promise<ControlValue> | ControlValue;
+	operateGoal(op: string, objective?: string): Promise<ControlValue> | ControlValue;
 	replaceTodo(items: ControlValue): Promise<ControlValue> | ControlValue;
 	sideControl?(
 		operation: Exclude<SideConversationOperation, "btw.read">,

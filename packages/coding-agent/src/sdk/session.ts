@@ -4438,10 +4438,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 									if (!session) throw new Error("Human stop session is not initialized.");
 									session.registerHumanGoalStopAbort(abort);
 								},
-								forceDropGoal: key => {
-									if (!session) throw new Error("Human stop session is not initialized.");
-									return session.forceDropGoal(key);
-								},
 								getTerminalRunOwnerForEvent: event => {
 									if (!session) throw new Error("Terminal owner session is not initialized.");
 									return session.getTerminalRunOwnerForEvent(event);
@@ -4534,10 +4530,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 								registerHumanGoalStopAbort: abort => {
 									if (!session) throw new Error("Human stop session is not initialized.");
 									session.registerHumanGoalStopAbort(abort);
-								},
-								forceDropGoal: key => {
-									if (!session) throw new Error("Human stop session is not initialized.");
-									return session.forceDropGoal(key);
 								},
 								getReconciliationStore: () => {
 									const sessionId = sessionManager.getSessionId();

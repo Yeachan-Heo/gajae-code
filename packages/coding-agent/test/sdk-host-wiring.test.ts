@@ -887,7 +887,7 @@ test("a blocked Telegram ownership race preserves the canonical endpoint and wit
 		expect.objectContaining({
 			sessionId,
 			locator: { cwd: path.resolve(cwd), worktreeRoot: null, stateRoot },
-			endpointMtimeMs: fs.statSync(defaultEndpoint).mtimeMs,
+			endpointMtimeMs: Number(fs.statSync(defaultEndpoint, { bigint: true }).mtimeNs) / 1_000_000,
 			lifecycleRequestId,
 		}),
 	);
