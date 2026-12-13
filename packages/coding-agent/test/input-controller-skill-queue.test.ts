@@ -281,10 +281,16 @@ describe("InputController #invokeSkillCommand (E1-E3)", () => {
 		expect(ctx.compactionQueuedMessages).toEqual([]);
 	});
 
-	it.each([false, true])("preserves input provenance across compaction replay (rewrite: %s)", async rewrite => {
+	it.each([
+		{ enter: false, rewrite: false },
+		{ enter: false, rewrite: true },
+		{ enter: true, rewrite: false },
+		{ enter: true, rewrite: true },
+	])("preserves input provenance across compaction replay %j", async ({ enter, rewrite }) => {
 		const { ctx, promptCustomMessage } = createStubInputControllerContext({ skillCommands, isStreaming: false });
 		const ui = new UiHelpers(ctx);
 		Object.assign(ctx, { showStatus: vi.fn(), queueCompactionMessage: ui.queueCompactionMessage.bind(ui) });
+		Object.assign(ctx.sessionManager, { getSessionName: () => "existing title" });
 		Object.assign(ctx.session, {
 			isCompacting: true,
 			extensionRunner: {
@@ -292,8 +298,19 @@ describe("InputController #invokeSkillCommand (E1-E3)", () => {
 				emitInput: async (text: string) => ({ text: rewrite ? "/skill:test-skill changed" : text }),
 			},
 		});
-		ctx.editor.setText("/skill:test-skill original");
-		await new InputController(ctx).handleFollowUp();
+		const draft = enter && rewrite ? "ordinary draft" : "/skill:test-skill original";
+		ctx.editor.setText(draft);
+		const controller = new InputController(ctx);
+		if (enter) {
+			// Enter dispatches known skills immediately, but plugin refresh may register one before replay.
+			Object.assign(ctx, { skillCommands: new Map() });
+			await controller.submitText(draft, { ownsComposer: true, editor: ctx.editor });
+			Object.assign(ctx, { skillCommands });
+		} else {
+			await controller.handleFollowUp();
+		}
+		expect(promptCustomMessage).not.toHaveBeenCalled();
+		expect(ctx.compactionQueuedMessages).toHaveLength(1);
 		Object.assign(ctx.session, { isCompacting: false });
 		await ui.flushCompactionQueue();
 		expect(promptCustomMessage).toHaveBeenCalledTimes(1);

@@ -1352,7 +1352,12 @@ export class InputController {
 				);
 				return;
 			}
-			this.ctx.queueCompactionMessage(text, "steer", composer);
+			// A skill unknown at submission can become available before the queue is flushed.
+			this.ctx.queueCompactionMessage(
+				text,
+				"steer",
+				text === draftText ? composer : { ...composer, inputRewritten: true },
+			);
 			this.#titleQueuedCompactionText(text);
 			return;
 		}
