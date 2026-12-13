@@ -271,12 +271,14 @@ import {
 import {
 	type BashExecutionMessage,
 	type CustomMessage,
+	consumeExplicitSkillAppend,
 	createBranchSummaryMessage,
 	createCompactionSummaryMessage,
 	createCustomMessage,
 	type FileMentionMessage,
 	type HookMessage,
 	type PythonExecutionMessage,
+	SKILL_PROMPT_MESSAGE_TYPE,
 	sanitizeRehydratedOpenAIResponsesAssistantMessage,
 	stripInternalDetailsFields,
 } from "./messages";
@@ -1101,6 +1103,8 @@ export interface CustomMessageEntry<T = unknown> extends SessionEntryBase {
 	display: boolean;
 	/** Who initiated this message for billing/attribution semantics. */
 	attribution?: MessageAttribution;
+	/** Writer-owned provenance. Legacy extension-controlled details cannot supply this field. */
+	skillInvocation?: "explicit-user-v1";
 	/** Cold-spill marker for custom-message content evicted after compaction. */
 	evictedContent?: EvictedContentMarker;
 }
@@ -21454,6 +21458,9 @@ export class SessionManager {
 				: details;
 		const entry: CustomMessageEntry<T> = {
 			type: "custom_message",
+			...(customType === SKILL_PROMPT_MESSAGE_TYPE && attribution === "user" && consumeExplicitSkillAppend(details)
+				? { skillInvocation: "explicit-user-v1" as const }
+				: {}),
 			customType,
 			content,
 			display,

@@ -583,11 +583,16 @@ import {
 	type CustomMessage,
 	convertToLlm,
 	createPreAdmissionArtifactSpillPreview,
+	createSkillPromptEnvelope,
 	type FileMentionMessage,
+	hasSkillImageLabels,
+	isExplicitUserSkillPrompt,
 	type PythonExecutionMessage,
+	prepareSkillPromptDetailsForPersistence,
 	readPendingDisplayTag,
 	SILENT_ABORT_MARKER,
 	SKILL_PROMPT_MESSAGE_TYPE,
+	sameInputImages,
 	ttsrPromptFields,
 	wrapUntrustedContent,
 } from "./messages";
@@ -939,6 +944,7 @@ export type AgentSessionEvent =
 			action: "context-full" | "handoff";
 			result: CompactionResult | undefined;
 			aborted: boolean;
+			abortSource?: "signal" | "hook";
 			willRetry: boolean;
 			errorMessage?: string;
 			/** True when compaction was skipped for a benign reason (no model, no candidates, nothing to compact). */
@@ -1318,6 +1324,8 @@ type PreSubmitBuilder = {
 
 /** Options for AgentSession.prompt() */
 export interface PromptOptions {
+	/** @internal A TUI rewrite may resolve as a skill here after a registry refresh. */
+	inputRewritten?: true;
 	/** Refresh the existing queue UI when a selection-fenced local submission changes ownership. */
 	onPendingSubmissionChange?: () => void;
 	/** Internal single-shot host policy: keep this invocation open across dependency waits. */
@@ -3685,6 +3693,8 @@ export class AgentSession {
 	readonly #queuedRunStartFailureHooks = new WeakMap<AgentMessage, (failure: QueuedRunStartFailure) => void>();
 	/** Deferred follow-ups held outside Agent's live queue until the active run ends. */
 	#deferredSdkFollowUps: AgentMessage[] = [];
+	/** Exact inputs returned to the editor must not be replayed from a maintenance snapshot. */
+	readonly #editorHandbackMessages = new WeakSet<AgentMessage>();
 	/** Per-message delivery policy for deferred follow-ups; WeakSet metadata survives array snapshots. */
 	#deferredFollowUpForceOneAtATime = new WeakSet<AgentMessage>();
 	/** Atomic all-mode cohorts that must be released together from the deferred queue. */
@@ -4692,6 +4702,8 @@ export class AgentSession {
 	#deepInterviewTurnOwnerEpoch = 0;
 	#deepInterviewGenuineUserMessageEpochs = new WeakMap<object, number>();
 	#deepInterviewPreclaimedCustomInputEpochs = new WeakMap<object, number>();
+	#userPromptSkillInvocations = new WeakSet<SkillInvocationOptions>();
+	#explicitUserSkillMessages = new WeakSet<object>();
 	#userTurnFallbackResetMessages = new WeakSet<object>();
 	#deepInterviewAssistantIdentities = new WeakMap<object, string>();
 	#nextDeepInterviewAssistantFallbackId = 0;
@@ -9022,6 +9034,7 @@ export class AgentSession {
 					message.details,
 					message.attribution ?? "agent",
 					getSessionMessageObservationId(message),
+					this.#explicitUserSkillMessages.has(message),
 				);
 			} catch (writeError) {
 				persistenceFailure = truncateHeadBytes(operatorErrorMessage(writeError), 1024).text;
@@ -10213,6 +10226,7 @@ export class AgentSession {
 							event.message.details,
 							event.message.attribution ?? "agent",
 							getSessionMessageObservationId(event.message),
+							this.#explicitUserSkillMessages.has(event.message),
 						);
 					} catch (error) {
 						this.#abortRunForPublicationFailure("custom message append", error);
@@ -10841,10 +10855,11 @@ export class AgentSession {
 							},
 						}
 					: undefined;
+			let compactionAborted = false;
 			const compactionTask = this.#schedulePostPromptTask(
 				async () => {
 					if (this.#isDisposed || this.#sessionAdmissionClosing) return;
-					await this.#checkCompaction(
+					const compactionResult = await this.#checkCompaction(
 						msg,
 						true,
 						undefined,
@@ -10853,10 +10868,15 @@ export class AgentSession {
 						terminalSdkOwnership,
 						terminalRemoteInput,
 					);
+					compactionAborted = compactionResult === "aborted";
 				},
 				{ resourceRunId: activePromptHandle },
 			);
 			await compactionTask;
+			if (compactionAborted || agentEndGeneration !== this.#promptGeneration) {
+				this.#terminalRecapContext = undefined;
+				return;
+			}
 			// Check for incomplete todos only after a final assistant stop, not intermediate tool-use turns.
 			const hasToolCalls = msg.content.some(content => content.type === "toolCall");
 			if (hasToolCalls) {
@@ -11573,7 +11593,8 @@ export class AgentSession {
 										throw error;
 									}
 								} catch (error) {
-									fail(error);
+									if (isPromptPreflightCancelledError(error)) skip("aborted_signal");
+									else fail(error);
 								} finally {
 									settleLease();
 								}
@@ -13752,6 +13773,7 @@ export class AgentSession {
 						action: event.action,
 						result: event.result,
 						aborted: event.aborted,
+						abortSource: event.abortSource,
 						willRetry: event.willRetry,
 						errorMessage: event.errorMessage,
 						skipped: event.skipped,
@@ -17671,11 +17693,19 @@ export class AgentSession {
 	): Promise<{ name: string; path: string; args?: string; lineCount?: number }> {
 		// A skill always starts a turn; refuse before claiming its epoch or running preflight.
 		this.#assertTranscriptAcceptsTurn();
-		const { promptAdmissionFence, promptPrelude } = options ?? {};
+		const { promptAdmissionFence, promptPrelude, sdkRunCapability } = options ?? {};
 		const promptOptions = {
 			...options,
-			sdkRunToken: readSdkRunCapability(options?.sdkRunCapability),
+			sdkRunToken:
+				sdkRunCapability && typeof sdkRunCapability === "object"
+					? readSdkRunCapability({ ...sdkRunCapability })
+					: undefined,
 		};
+		// Extension contexts expose this method too. Only SDK ingress or a core
+		// reroute from a real user prompt can attest that the invocation was explicit.
+		const explicitUserSkill =
+			promptOptions.sdkRunToken !== undefined ||
+			(options !== undefined && this.#userPromptSkillInvocations.has(options));
 		const assertPromptAdmission = (): void => {
 			refreshPredecessorFence();
 			if (promptAdmissionFence) this.#assertPromptAdmissionFence(promptAdmissionFence);
@@ -17745,13 +17775,7 @@ export class AgentSession {
 		// Register a display entry for queued skill messages so the queue system can properly
 		// clean up when the message is removed or its admission fails (review P2).
 		let pendingDisplayTag: string | undefined;
-		const skillPromptMessage = {
-			customType: SKILL_PROMPT_MESSAGE_TYPE,
-			content: built.message,
-			display: true,
-			details: built.details,
-			attribution: "user" as const,
-		};
+		const skillPromptMessage = createSkillPromptEnvelope(built.message, built.details, explicitUserSkill);
 		this.#deepInterviewPreclaimedCustomInputEpochs.set(skillPromptMessage, deepInterviewUserIntentEpoch);
 		if (promptOptions.preflightSignal?.aborted) throw promptPreflightCancelledError();
 		promptOptions.onSkillPrepared?.({
@@ -18682,13 +18706,16 @@ export class AgentSession {
 		details?: T,
 		attribution: MessageAttribution = "agent",
 		observationId?: string,
+		explicitUserSkill = false,
 	): Promise<string | undefined> {
 		if (this.#isEphemeralCustomMessageType(customType)) return undefined;
 		return this.sessionManager.appendCustomMessageEntry(
 			customType,
 			content,
 			display,
-			details,
+			customType === SKILL_PROMPT_MESSAGE_TYPE
+				? prepareSkillPromptDetailsForPersistence(details, explicitUserSkill && attribution === "user")
+				: details,
 			attribution,
 			observationId,
 		);
@@ -19113,6 +19140,7 @@ export class AgentSession {
 						...(workflowIntentDiff ? { workflowIntentDiff } : {}),
 					},
 				};
+				if (!options?.inputRewritten) this.#userPromptSkillInvocations.add(skillOptions);
 				await this.invokeSkill(invocation.skill.name, invocation.args, skillOptions);
 				// Preserve plan-mode enforcement for inline skill invocations (review P2 #7321).
 				// A queued (followUp/steer) skill has not run yet; the last assistant message belongs to the
@@ -19624,6 +19652,7 @@ export class AgentSession {
 					attribution: message.attribution ?? "agent",
 					timestamp: Date.now(),
 				};
+				if (isExplicitUserSkillPrompt(message)) this.#explicitUserSkillMessages.add(customMessage);
 				if (deepInterviewUserIntentEpoch !== undefined)
 					this.#deepInterviewGenuineUserMessageEpochs.set(customMessage, deepInterviewUserIntentEpoch);
 
@@ -19828,7 +19857,9 @@ export class AgentSession {
 			// Check if we need to compact before sending (catches aborted responses)
 			const lastAssistant = this.#findLastAssistantMessage();
 			if (lastAssistant && !options?.skipCompactionCheck) {
-				await this.#checkCompaction(lastAssistant, false);
+				if ((await this.#checkCompaction(lastAssistant, false)) === "aborted") {
+					throw promptPreflightCancelledError();
+				}
 			}
 			if (!options?.skipCompactionCheck) {
 				await this.#checkEstimatedContextBeforePrompt([
@@ -19890,6 +19921,8 @@ export class AgentSession {
 					// prompt cancellation so a wedged hook cannot retain SDK prompt authority.
 					if (this.#extensionRunner?.hasHandlers("before_agent_start")) this.#markRetryReplayUnsafe();
 					if (this.#extensionRunner) {
+						const explicitSkill = this.#explicitUserSkillMessages.has(promptMessage);
+						const imagesBefore = explicitSkill ? effectiveImages?.map(image => ({ ...image })) : undefined;
 						const result = await this.#awaitPromptPreflight(
 							generation,
 							preflightSignal,
@@ -19903,16 +19936,30 @@ export class AgentSession {
 						if (result?.messages) beforeAgentStartResultMessages = [...result.messages];
 						if (result?.prompt !== undefined) effectivePrompt = result.prompt;
 						if (result && Object.hasOwn(result, "images")) effectiveImages = result.images;
+						// A hook can mutate an image in place without returning a replacement event.
+						if (explicitSkill && !sameInputImages(imagesBefore, effectiveImages)) {
+							this.#explicitUserSkillMessages.delete(promptMessage);
+						}
 						if (result?.prompt !== undefined || (result && Object.hasOwn(result, "images"))) {
 							if (
 								promptMessage.role === "user" ||
 								promptMessage.role === "developer" ||
 								promptMessage.role === "custom"
 							) {
+								const explicitUserSkill = this.#explicitUserSkillMessages.has(promptMessage);
+								// TUI skills store the generated prompt first, then label/image pairs.
+								// Keep those pairs only when the hook leaves the user's images intact.
+								const attachments =
+									!Object.hasOwn(result, "images") &&
+									Array.isArray(promptMessage.content) &&
+									hasSkillImageLabels(promptMessage.content)
+										? promptMessage.content.slice(1)
+										: (effectiveImages ?? []);
 								promptMessage = {
 									...promptMessage,
-									content: [{ type: "text", text: effectivePrompt }, ...(effectiveImages ?? [])],
+									content: [{ type: "text", text: effectivePrompt }, ...attachments],
 								};
+								if (explicitUserSkill) this.#explicitUserSkillMessages.add(promptMessage);
 							}
 						}
 						if (result?.systemPrompt !== undefined) {
@@ -21329,6 +21376,7 @@ export class AgentSession {
 			attribution: message.attribution ?? "agent",
 			timestamp: Date.now(),
 		};
+		if (isExplicitUserSkillPrompt(message)) this.#explicitUserSkillMessages.add(appMessage);
 		const preclaimedUserIntentEpoch = this.#deepInterviewPreclaimedCustomInputEpochs.get(message);
 		this.#deepInterviewPreclaimedCustomInputEpochs.delete(message);
 		if (appMessage.attribution === "user") {
@@ -21510,6 +21558,7 @@ export class AgentSession {
 				message.details,
 				message.attribution ?? "agent",
 				getSessionMessageObservationId(appMessage),
+				this.#explicitUserSkillMessages.has(appMessage),
 			);
 
 			return;
@@ -21568,6 +21617,7 @@ export class AgentSession {
 			message.details,
 			message.attribution ?? "agent",
 			getSessionMessageObservationId(appMessage),
+			this.#explicitUserSkillMessages.has(appMessage),
 		);
 	}
 
@@ -21994,6 +22044,21 @@ export class AgentSession {
 		// them too or their accepted submissions stay non-terminal forever when the
 		// queue is cleared (exact-head review HIGH).
 		const deferredQueued = [...this.#deferredSdkFollowUps];
+		for (const message of [...steeringQueued, ...followUpQueued, ...deferredQueued]) {
+			this.#editorHandbackMessages.add(message);
+		}
+		// The initial compaction abort may already have emptied the agent queues,
+		// while their display entries still identify the inputs being handed back.
+		for (const mode of ["steer", "followUp"] as const) {
+			const entries = mode === "steer" ? this.#steeringMessages : this.#followUpMessages;
+			for (const [index, { message }] of entries.entries()) {
+				if (!message) continue;
+				this.#editorHandbackMessages.add(message);
+				if (!onPendingRemoved || !("content" in message) || !Array.isArray(message.content)) continue;
+				const images = message.content.filter((block): block is ImageContent => block.type === "image");
+				if (images.length) onPendingRemoved(mode, index, images);
+			}
+		}
 		this.#steeringMessages = [];
 		this.#followUpMessages = [];
 		this.#deferredSdkFollowUps = [];
@@ -27941,6 +28006,7 @@ export class AgentSession {
 					);
 					const restorableSteering: AgentMessage[] = [];
 					for (const message of missingSteering) {
+						if (this.#editorHandbackMessages.has(message)) continue;
 						const trackedState = trackedSteersBeforeCompaction.get(message);
 						if (trackedState && (trackedState.terminalSettled || trackedState.cancelRequested)) continue;
 						restorableSteering.push(message);
@@ -27951,6 +28017,7 @@ export class AgentSession {
 					const missingFollowUp = followUpBeforeCompaction.filter(message => !followUpAfterAbort.has(message));
 					const restorableFollowUp: AgentMessage[] = [];
 					for (const message of missingFollowUp) {
+						if (this.#editorHandbackMessages.has(message)) continue;
 						const trackedState = trackedFollowUpsBeforeCompaction.get(message);
 						if (trackedState) {
 							const state = trackedState;
@@ -28025,7 +28092,10 @@ export class AgentSession {
 					})) as SessionBeforeCompactResult | undefined;
 
 					if (result?.cancel) {
-						throw new CompactionCancelledError();
+						throw new CompactionCancelledError(
+							"Compaction cancelled",
+							compactionAbortController.signal.aborted ? "signal" : "hook",
+						);
 					}
 
 					if (result?.compaction) {
@@ -28641,7 +28711,7 @@ export class AgentSession {
 		sdkOwnership?: SdkContinuationOwnership,
 		/** The ended run carries remote input; a continuation keeps it, with or without an SDK token. */
 		remoteInput = false,
-	): Promise<boolean> {
+	): Promise<boolean | "aborted"> {
 		// Safety stops are terminal and must not trigger context maintenance.
 		if (
 			assistantMessage.errorKind === "provider_safety_stop" ||
@@ -28738,6 +28808,7 @@ export class AgentSession {
 					sdkOwnership,
 					remoteInput,
 				});
+				if (status.kind === "aborted" && status.source !== "hook") return "aborted";
 				return "continuationScheduled" in status && status.continuationScheduled === true;
 			}
 			return await this.#scheduleOverflowRetryContinuation(generation, resourceRunId, sdkOwnership, remoteInput);
@@ -28791,12 +28862,13 @@ export class AgentSession {
 			const promoted = await this.#tryContextPromotion(assistantMessage, ownershipSignal);
 			if (ownershipSignal?.aborted) return false;
 			if (!promoted) {
-				await this.#runAutoCompaction("threshold", false, false, {
+				const status = await this.#runAutoCompaction("threshold", false, false, {
 					resourceRunId,
 					signal: ownershipSignal,
 					sdkOwnership,
 					remoteInput,
 				});
+				if (status.kind === "aborted" && status.source !== "hook") return "aborted";
 			}
 		}
 		return true;
@@ -29088,11 +29160,12 @@ export class AgentSession {
 		const emergencyReason = emergencyCompactionReason(this.#resourceSampler());
 		if (emergencyReason) {
 			logger.warn("Emergency compaction triggered (resource floor exceeded)", { reason: emergencyReason });
-			await this.#runAutoCompaction("overflow", false, false, {
+			const status = await this.#runAutoCompaction("overflow", false, false, {
 				continueAfterMaintenance: false,
 				deferHandoffMaintenance: false,
 				force: true,
 			});
+			if (status.kind === "aborted" && status.source !== "hook") throw promptPreflightCancelledError();
 			return;
 		}
 		const compactionSettings = this.settings.getGroup("compaction");
@@ -29128,10 +29201,11 @@ export class AgentSession {
 		}
 		const prunedCompactionSettings = this.#compactionSettingsWithAdaptiveState(compactionSettings);
 		if (shouldCompact(contextTokens, contextWindow, prunedCompactionSettings, autoCompactionOutputReserveTokens)) {
-			await this.#runAutoCompaction("threshold", false, false, {
+			const status = await this.#runAutoCompaction("threshold", false, false, {
 				continueAfterMaintenance: false,
 				deferHandoffMaintenance: false,
 			});
+			if (status.kind === "aborted" && status.source !== "hook") throw promptPreflightCancelledError();
 		}
 	}
 
@@ -30880,6 +30954,7 @@ export class AgentSession {
 						action,
 						result: undefined,
 						aborted: true,
+						abortSource: "hook",
 						willRetry: false,
 					});
 					return { kind: "aborted", source: "hook" };
@@ -32111,6 +32186,10 @@ export class AgentSession {
 							continuationSdkOwnership,
 							outcomeRemoteInput || this.#scopeRemoteInput(ownership.handle.scope),
 						);
+						if (successorScheduled === "aborted") {
+							this.agent.requestRunTerminal(ownership.handle.logicalRunId, { stopReason: "cancelled" });
+							return;
+						}
 						if (
 							terminalized ||
 							successorScheduled ||
