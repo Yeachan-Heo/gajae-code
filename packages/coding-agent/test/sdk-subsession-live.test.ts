@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { once } from "node:events";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AuthStorage } from "@gajae-code/ai";
@@ -11,17 +12,33 @@ import { type StartedFixtureBroker, startFixtureBrokerWithLeaseForTest } from ".
 import { SessionIndex } from "../src/sdk/broker/session-index";
 import { discoverAuthStorage } from "../src/sdk/session";
 import { sessionSubsessions } from "../src/sdk/subsession-bootstrap";
+import type { SubsessionReceipt } from "../src/sdk/subsession-service";
 import { resolveStartupAuthConfig } from "../src/session/startup-auth-config";
 
-test("an opted-in unsaved CLI parent observes a hosted child turn and closes the host on disposal", async () => {
+test(
+	"an opted-in unsaved CLI parent observes a hosted child turn and closes the host on disposal",
+	() => runFixture("complete"),
+	90_000,
+);
+
+test(
+	"F11: disposing during a hosted turn fences its completion from the next CLI parent",
+	() => runFixture("dispose-in-flight"),
+	90_000,
+);
+
+async function runFixture(scenario: "complete" | "dispose-in-flight") {
 	const root = await fs.mkdtemp(path.join(process.env.TMPDIR ?? "/tmp", "gjc-subsession-live-"));
 	const agentDir = path.join(root, "agent");
-	const prompt = `hosted seed ${crypto.randomUUID()}`;
-	const answer = `hosted answer ${crypto.randomUUID()}`;
-	let seedRequests = 0;
-	// Same offline OpenAI stream as sdk-broker-lifecycle-e2e. Keep the seed in flight
-	// until the parent has observed the child and started its exact-turn wait.
-	const release = Promise.withResolvers<void>();
+	const turn = () => ({
+		prompt: `hosted seed ${crypto.randomUUID()}`,
+		answer: `hosted answer ${crypto.randomUUID()}`,
+		requests: 0,
+		entered: Promise.withResolvers<AbortSignal>(),
+		release: Promise.withResolvers<void>(),
+	});
+	const first = turn();
+	const successor = turn();
 	const provider = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
@@ -33,10 +50,12 @@ test("an opted-in unsaved CLI parent observes a hosted child turn and closes the
 			if (request.method !== "POST" || pathname !== "/v1/chat/completions")
 				return new Response("Not found", { status: 404 });
 			const body = (await request.json()) as { model: string; messages: unknown[] };
-			if (body.model !== "fixture-model" || !JSON.stringify(body.messages).includes(prompt))
-				return new Response("Unexpected prompt", { status: 400 });
-			seedRequests++;
-			await release.promise;
+			const messages = JSON.stringify(body.messages);
+			const seed = [first, successor].find(candidate => messages.includes(candidate.prompt));
+			if (body.model !== "fixture-model" || !seed) return new Response("Unexpected prompt", { status: 400 });
+			seed.requests++;
+			seed.entered.resolve(request.signal);
+			await seed.release.promise;
 			const chunk = (delta: Record<string, unknown>, finishReason: string | null) =>
 				`data: ${JSON.stringify({
 					id: "fixture-completion",
@@ -46,7 +65,7 @@ test("an opted-in unsaved CLI parent observes a hosted child turn and closes the
 					choices: [{ index: 0, delta, finish_reason: finishReason }],
 				})}\n\n`;
 			return new Response(
-				`${chunk({ role: "assistant", content: answer }, null)}${chunk({}, "stop")}data: [DONE]\n\n`,
+				`${chunk({ role: "assistant", content: seed.answer }, null)}${chunk({}, "stop")}data: [DONE]\n\n`,
 				{ headers: { "content-type": "text/event-stream" } },
 			);
 		},
@@ -92,80 +111,125 @@ test("an opted-in unsaved CLI parent observes a hosted child turn and closes the
 				.listSessionIdentities()
 				.some(row => row.sessionId === id && row.live && row.endpointGeneration > 0);
 		const stop = new Error("end interactive fixture");
-		let childId: string | undefined;
+		let retired: SubsessionReceipt | undefined;
 		// Only replace the terminal paint/input loop. The CLI must establish the exact
 		// interactive options, registration extension and persisted store pair itself.
-		const parent = runRootCommand(
-			{
-				messages: [],
-				fileArgs: [],
-				unknownFlags: new Map(),
-				cwd: root,
-				noSession: true,
-				allowPersistedChildren: true,
-				model: "fixture/fixture-model",
-				noSkills: true,
-				noRules: true,
-				noLsp: true,
-			},
-			["--no-session", "--allow-persisted-children", "--model", "fixture/fixture-model"],
-			{
-				settings: await Settings.loadForScope({ agentDir, cwd: root }),
-				resolveStartupAuthConfig,
-				discoverAuthStorage: async () => auth,
-				stdinIsTTY: true,
-				suppressProcessExit: true,
-				startupUpdate: { check: async () => undefined },
-				readPipedInput: async () => undefined,
-				runStartupCredentialAutoImportIfNeeded: async () => undefined,
-				getChangelogForDisplay: async () => undefined,
-				createInteractiveMode: ({ session }) =>
-					({
-						async init() {
-							await initializeExtensions(session, {
-								reportSendError: (_, error) => {
-									throw error;
-								},
-								reportRuntimeError: error => {
-									throw error;
-								},
-							});
-							expect(session.sessionManager.getSessionFile()).toBeUndefined();
-							const service = sessionSubsessions(session);
-							if (!service) throw new Error("Interactive parent did not bind the subsession service");
-							const child = await service.spawn({ requestKey: "live-seed", prompt });
-							childId = child.sessionId;
-							expect(childId).not.toBe(session.sessionManager.getSessionId());
-							expect(await live(childId)).toBe(true);
-							expect(service.list().children).toEqual([child]);
-							const terminal = service.wait(child.handle, child.initialTurn, 30_000);
-							release.resolve();
-							expect(await terminal).toMatchObject({
-								status: "terminal",
-								result: { ...child.initialTurn, status: "terminal_ok", content: { text: answer } },
-							});
-							expect(seedRequests).toBe(1);
-							expect((await service.read(child.handle)).entries.some(entry => entry.text.includes(answer))).toBe(
-								true,
-							);
-							await session.dispose();
-							expect(sessionSubsessions(session)).toBeUndefined();
-							expect(service.list().children[0]?.hostState).toBe("closed");
-							throw stop;
-						},
-					}) as unknown as InteractiveMode,
-			},
-		);
-		try {
-			await parent;
-			throw new Error("Interactive fixture exited before verifying disposal");
-		} catch (error) {
-			if (error !== stop) throw error;
+		const runParent = async (seed: typeof first, parentAuth: AuthStorage) =>
+			runRootCommand(
+				{
+					messages: [],
+					fileArgs: [],
+					unknownFlags: new Map(),
+					cwd: root,
+					noSession: true,
+					allowPersistedChildren: true,
+					model: "fixture/fixture-model",
+					noSkills: true,
+					noRules: true,
+					noLsp: true,
+				},
+				["--no-session", "--allow-persisted-children", "--model", "fixture/fixture-model"],
+				{
+					settings: await Settings.loadForScope({ agentDir, cwd: root }),
+					resolveStartupAuthConfig,
+					discoverAuthStorage: async () => parentAuth,
+					stdinIsTTY: true,
+					suppressProcessExit: true,
+					startupUpdate: { check: async () => undefined },
+					readPipedInput: async () => undefined,
+					runStartupCredentialAutoImportIfNeeded: async () => undefined,
+					getChangelogForDisplay: async () => undefined,
+					createInteractiveMode: ({ session }) =>
+						({
+							async init() {
+								await initializeExtensions(session, {
+									reportSendError: (_, error) => {
+										throw error;
+									},
+									reportRuntimeError: error => {
+										throw error;
+									},
+								});
+								expect(session.sessionManager.getSessionFile()).toBeUndefined();
+								const service = sessionSubsessions(session);
+								if (!service) throw new Error("Interactive parent did not bind the subsession service");
+								expect(service.list().children).toEqual([]);
+								const child = await service.spawn({ requestKey: "live-seed", prompt: seed.prompt });
+								const childId = child.sessionId;
+								expect(childId).not.toBe(session.sessionManager.getSessionId());
+								expect(await live(childId)).toBe(true);
+								expect(service.list().children).toEqual([child]);
+								if (scenario === "dispose-in-flight" && seed === first) {
+									const signal = await first.entered.promise;
+									expect(signal.aborted).toBe(false);
+									await session.dispose();
+									expect(sessionSubsessions(session)).toBeUndefined();
+									const state = service.list().children[0]?.hostState;
+									if (state === "closed") {
+										// A closed roster alone is not proof the provider was disconnected.
+										if (!signal.aborted) {
+											await once(signal, "abort", { signal: AbortSignal.timeout(10_000) });
+										}
+										expect(signal.aborted).toBe(true);
+										expect(await live(childId)).toBe(false);
+									} else {
+										expect(state).toBe("uncertain");
+									}
+									retired = child;
+									throw stop;
+								}
+								if (seed === successor) {
+									if (!retired) throw new Error("No disposed child receipt");
+									await successor.entered.promise;
+									expect(childId).not.toBe(retired.sessionId);
+									for (const handle of [retired.handle, child.handle]) {
+										await expect(service.result(handle, retired.initialTurn)).rejects.toMatchObject({
+											code: "not_owned",
+										});
+									}
+								}
+								const terminal = service.wait(child.handle, child.initialTurn, 30_000);
+								// Let the old response go only once the successor is waiting on its own turn.
+								first.release.resolve();
+								if (seed === successor) {
+									const pending = await service.result(child.handle, child.initialTurn);
+									expect(["accepted", "in_flight"]).toContain(pending.status);
+									successor.release.resolve();
+								}
+								expect(await terminal).toMatchObject({
+									status: "terminal",
+									result: { ...child.initialTurn, status: "terminal_ok", content: { text: seed.answer } },
+								});
+								expect(seed.requests).toBe(1);
+								const { entries } = await service.read(child.handle);
+								expect(entries.some(entry => entry.text.includes(seed.answer))).toBe(true);
+								if (seed === successor)
+									expect(entries.some(entry => entry.text.includes(first.answer))).toBe(false);
+								await session.dispose();
+								expect(sessionSubsessions(session)).toBeUndefined();
+								expect(service.list().children[0]?.hostState).toBe("closed");
+								expect(await live(childId)).toBe(false);
+								throw stop;
+							},
+						}) as unknown as InteractiveMode,
+				},
+			);
+		for (const seed of scenario === "complete" ? [first] : [first, successor]) {
+			if (seed === successor) {
+				storage.close();
+				storage = await discoverAuthStorage(agentDir, await resolveStartupAuthConfig(agentDir));
+			}
+			try {
+				await runParent(seed, storage);
+				throw new Error("Interactive fixture exited before verifying disposal");
+			} catch (error) {
+				if (error !== stop) throw error;
+			}
 		}
-		if (!childId) throw new Error("No child was admitted");
-		expect(await live(childId)).toBe(false);
+		expect(first.requests).toBe(1);
 	} finally {
-		release.resolve();
+		first.release.resolve();
+		successor.release.resolve();
 		try {
 			await fixture?.lease.close();
 		} finally {
@@ -179,4 +243,4 @@ test("an opted-in unsaved CLI parent observes a hosted child turn and closes the
 			await fs.rm(root, { recursive: true, force: true });
 		}
 	}
-}, 90_000);
+}
