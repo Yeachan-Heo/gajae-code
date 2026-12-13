@@ -120,6 +120,10 @@ describe("issue #986 compaction auth fallback", () => {
 		// Only the session's own model gets the reasoning level of the turns; a fallback model
 		// shares no conversation cache with them and keeps the maintenance level.
 		expect(turnReasoning).toEqual([{ level: Effort.Medium }, undefined]);
+		const fallbackOptions = compactSpy.mock.calls[1][5];
+		expect(fallbackOptions?.systemPrompt).toBeUndefined();
+		expect(fallbackOptions?.tools).toBeUndefined();
+		expect(fallbackOptions?.requestConvertToLlm).toBeUndefined();
 		expect(compactSpy.mock.calls.map(([, model]) => `${model.provider}/${model.id}`)).toEqual([
 			`${currentModel.provider}/${currentModel.id}`,
 			`${fallbackModel.provider}/${fallbackModel.id}`,

@@ -30136,9 +30136,10 @@ export class AgentSession {
 		candidate: Model,
 	): Pick<SummaryOptions, "systemPrompt" | "tools" | "intentTracing" | "requestConvertToLlm" | "turnReasoning"> {
 		const live = this.agent.state.model;
-		const sameModel = live !== undefined && modelsAreEqual(candidate, live);
+		// Credential fallbacks may receive the summary transcript, not private reasoning or live turn context.
+		if (!live || !modelsAreEqual(candidate, live)) return {};
 		return {
-			turnReasoning: sameModel ? { level: this.agent.state.thinkingLevel } : undefined,
+			turnReasoning: { level: this.agent.state.thinkingLevel },
 			systemPrompt: this.agent.state.systemPrompt,
 			tools: this.agent.state.tools,
 			intentTracing: this.agent.intentTracing,
