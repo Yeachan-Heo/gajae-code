@@ -675,6 +675,7 @@ function brokerStartupExitStatus(
 
 export function isBrokerGenerationCompatible(discovery: BrokerDiscovery | null): boolean {
 	if (!discovery) return false;
+	if (discovery.filtersSessionEnv !== 1) return false;
 	return discovery.packageGeneration === resolveExpectedBrokerGeneration();
 }
 
