@@ -141,6 +141,10 @@ export class GoalModeController {
 
 	scheduleContinuation(): void {
 		this.cancelContinuation();
+		if (this.ctx.session.isAwaitingJobs) {
+			this.#continuationTurnInFlight = false;
+			return;
+		}
 		if (!this.ctx.inputCallback) return;
 		if (!this.ctx.session.settings.get("goal.continuationModes").includes("interactive")) return;
 		if (this.ctx.planModeActive || !this.#enabled || this.#paused || this.#suppressNextContinuation) return;
@@ -151,6 +155,7 @@ export class GoalModeController {
 		if (!prompt) return;
 		this.#continuationTimer = setTimeout(() => {
 			this.#continuationTimer = undefined;
+			if (this.ctx.session.isAwaitingJobs) return;
 			if (!this.ctx.inputCallback || !this.#enabled || this.#paused) return;
 			if (this.ctx.hasPendingSubmission || this.ctx.editorText.trim() || this.ctx.hasPendingImages) return;
 			if (this.ctx.session.isStreaming || this.ctx.session.isCompacting) {
@@ -248,6 +253,11 @@ export class GoalModeController {
 		const lastAssistant = event.messages.findLast(message => message.role === "assistant");
 		if (event.stopReason === "cancelled" || lastAssistant?.stopReason === "aborted") {
 			this.onUserInterrupt();
+			return;
+		}
+		if (this.ctx.session.isAwaitingJobs) {
+			this.#continuationTurnInFlight = false;
+			this.cancelContinuation();
 			return;
 		}
 		if (this.#continuationTurnInFlight) {
