@@ -1351,6 +1351,8 @@ describe("fresh-audit publication and sharing", () => {
 			settings: ctx.session.settings,
 			skillCommands: new Map(),
 			withLocalSubmission: (_text: string, send: () => Promise<void>) => send(),
+			updatePendingMessagesDisplay: vi.fn(),
+			ui: { requestRender: vi.fn() },
 		} as unknown as InteractiveModeContext;
 		await new InputController(tui).handleFollowUp();
 		expect(lastSkillPrompt()).toMatchObject({ details: { name: skillName } });
