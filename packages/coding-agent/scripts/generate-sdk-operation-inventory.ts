@@ -50,6 +50,7 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 	"slash_command:copy": "visual/local-only command, not a user-facing SDK control seam",
 	"slash_command:changelog": "visual/local-only command, not a user-facing SDK control seam",
 	"slash_command:help": "visual/local-only command, not a user-facing SDK control seam",
+	"slash_command:hub": "local Agent Hub navigation only; opening a tab does not dispatch an SDK operation",
 	"slash_command:hotkeys": "visual/local-only command, not a user-facing SDK control seam",
 	"slash_command:agents": "visual/local-only command, not a user-facing SDK control seam",
 	"slash_command:monitors": "visual/local-only command, not a user-facing SDK control seam",
