@@ -19,6 +19,7 @@ import { SessionManager, type SessionMessageEntry } from "@gajae-code/coding-age
 import { EventBus } from "@gajae-code/coding-agent/utils/event-bus";
 import { TempDir } from "@gajae-code/utils";
 import { MAX_IMAGE_INPUT_BYTES, MAX_STAGED_PROMPT_IMAGES } from "../src/utils/image-limits";
+import { awaitedJobSession } from "./helpers/awaited-job-session";
 
 function lastUser(session: AgentSession): SessionMessageEntry {
 	const entry = session.sessionManager
@@ -723,4 +724,89 @@ describe("SDK same-session native prompt revision", () => {
 		expect(navigation).toHaveBeenCalledTimes(1);
 		expect(model.calls).toHaveLength(1);
 	});
+});
+
+it("applies a revision whose turn stops to wait for a background job it launched with await", async () => {
+	const h = await awaitedJobSession([{ content: ["ordinary provider answer"] }]);
+	// This fixture hands its tool to the agent directly, so the branch change's tool refresh drops it.
+	const tools = h.session.agent.state.tools;
+	const navigate = h.session.navigateTree.bind(h.session);
+	const navigation = spyOn(h.session, "navigateTree").mockImplementation(async (...args) => {
+		const result = await navigate(...args);
+		h.session.agent.setTools(tools);
+		return result;
+	});
+	try {
+		await h.session.prompt("original user text");
+		await h.session.waitForIdle();
+		await h.session.awaitSessionSettlement();
+		const original = lastUser(h.session);
+
+		const result = await reviseSession(h.session, {
+			sessionId: h.session.sessionId,
+			entryId: original.id,
+			body: "launch it instead",
+		});
+
+		// The turn ended at its dependency checkpoint: the edit is in place and the job still runs.
+		// The assistant entry is the tool call, and the branch ends at that call's result.
+		const branch = h.session.sessionManager.getBranch();
+		const toolCall = branch.findLast(entry => entry.type === "message" && entry.message.role === "assistant");
+		if (toolCall?.type !== "message" || toolCall.message.role !== "assistant")
+			throw new Error("Expected the assistant's tool call on the branch");
+		expect(toolCall.message.stopReason).toBe("toolUse");
+		expect(result).toEqual({
+			sessionId: h.session.sessionId,
+			revised: true,
+			entryId: original.id,
+			replacementEntryId: lastUser(h.session).id,
+			assistantEntryId: toolCall.id,
+			status: "completed",
+		});
+		const leaf = branch.at(-1);
+		expect(leaf?.type === "message" && leaf.message.role).toBe("toolResult");
+		expect(h.events.findLast(event => event.type === "agent_end")).toMatchObject({
+			stopReason: "paused",
+			pauseReason: "awaited_jobs",
+		});
+		expect(h.session.sessionManager.getBranch().map(entry => entry.id)).not.toContain(original.id);
+		expect(h.job().status).toBe("running");
+		expect(h.session.isAwaitingJobs).toBe(true);
+
+		// The job's result still continues the revised branch.
+		h.complete();
+		await h.continued;
+		h.finish();
+		await h.session.waitForIdle();
+		const continuation = JSON.stringify(h.mock.calls.at(-1)?.context.messages);
+		expect(continuation.match(/EXACT-ONCE-OUTCOME/g)).toHaveLength(1);
+		expect(continuation).toContain("launch it instead");
+		expect(continuation).not.toContain("original user text");
+	} finally {
+		navigation.mockRestore();
+		await h.dispose();
+	}
+});
+
+it("does not count a turn paused for any other reason as an applied revision", async () => {
+	const h = await awaitedJobSession([{ content: ["ordinary provider answer"] }, { content: ["revised answer"] }]);
+	try {
+		await h.session.prompt("original user text");
+		await h.session.waitForIdle();
+		await h.session.awaitSessionSettlement();
+		const original = lastUser(h.session);
+		h.session.agent.setShouldPause(() => true);
+
+		const revision = reviseSession(h.session, {
+			sessionId: h.session.sessionId,
+			entryId: original.id,
+			body: "replacement user text",
+		});
+
+		await expect(revision).rejects.toMatchObject({ code: "revision_not_applied" });
+		expect(h.events.findLast(event => event.type === "agent_end")).toMatchObject({ stopReason: "paused" });
+		expect(h.events.findLast(event => event.type === "agent_end")).not.toHaveProperty("pauseReason");
+	} finally {
+		await h.dispose();
+	}
 });
