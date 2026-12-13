@@ -395,6 +395,25 @@ export function imageReferenceNumbers(text: string): number[] {
 	return Array.from(imageReferenceSpans(text), reference => reference.imageIndex);
 }
 
+/** Restore markers against the dense image array, independent of post-hook reference order. */
+export function restoreSubmittedImageReferences(text: string, imageSlots?: readonly number[]): string {
+	if (!imageSlots?.length) return text;
+	const slots = new Map(imageSlots.map((number, index) => [number, index + 1] as const));
+	return remapImageReferences(text, number => slots.get(number) ?? number);
+}
+
+export function remapImageReferences(text: string, remap: (number: number) => number): string {
+	let result = "";
+	let cursor = 0;
+	for (const { imageIndex, start, end } of imageReferenceSpans(text)) {
+		const replacement = remap(imageIndex);
+		if (replacement === imageIndex) continue;
+		result += `${text.slice(cursor, start)}[image ${replacement}]`;
+		cursor = end;
+	}
+	return result + text.slice(cursor);
+}
+
 /** Placeholder-only spans in text order, with absolute offsets excluding any source suffix. */
 export function* imageReferenceSpans(text: string): Generator<{ imageIndex: number; start: number; end: number }> {
 	let lineStart = 0;

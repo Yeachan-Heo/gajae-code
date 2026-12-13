@@ -406,9 +406,8 @@ export async function submitInteractiveInput(
 		| "waitForAgentEnd"
 	> &
 		Partial<Pick<InteractiveMode, "handleRefusedSessionTurn">>,
-	session: Pick<AgentSession, "prompt" | "promptCustomMessage"> & {
-		continuePersistedHistory?: AgentSession["continuePersistedHistory"];
-	},
+	session: Pick<AgentSession, "prompt" | "promptCustomMessage"> &
+		Partial<Pick<AgentSession, "sessionManager" | "continuePersistedHistory">>,
 	input: SubmittedUserInput,
 ): Promise<void> {
 	if (input.cancelled) {
@@ -417,8 +416,21 @@ export async function submitInteractiveInput(
 	// A turn enforce refused (another process holds the session, or gjc could not check), or one
 	// refused at prompt ingress (a session transition or busy admission), restores the draft; a held
 	// session gets the held warning.
+	// /new invalidates the branch before aborting the predecessor, while its id is still current.
+	const manager = session.sessionManager;
+	const sessionId = manager?.getSessionId();
+	const branch = manager?.getBranchGeneration();
+	let accepted = false;
 	const reportFailure = (error: unknown): void => {
-		const refused = isUnsentTurnRefusal(error);
+		const cancelled = !accepted && error instanceof Error && error.name === "PromptPreflightCancelledError";
+		if (
+			cancelled &&
+			(session.sessionManager !== manager ||
+				manager?.getSessionId() !== sessionId ||
+				manager?.getBranchGeneration() !== branch)
+		)
+			return;
+		const refused = isUnsentTurnRefusal(error) || cancelled;
 		if (refused && mode.handleRefusedSessionTurn) mode.handleRefusedSessionTurn(error, input);
 		else mode.showError(operatorErrorMessage(error));
 	};
@@ -445,6 +457,11 @@ export async function submitInteractiveInput(
 				: session.prompt(input.text, {
 						images: input.images,
 						...(input.inputRewritten ? { inputRewritten: true } : {}),
+						// Opt into rejection before admission, rather than the legacy silent
+						// cancellation, so the retained submission can be handed back intact.
+						onPreflightAccepted: () => {
+							accepted = true;
+						},
 					});
 			const promptResult = prompt.then(
 				() => ({ type: "prompt" as const }),
