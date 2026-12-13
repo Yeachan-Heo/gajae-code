@@ -1106,8 +1106,16 @@ export class Agent {
 			}
 		}
 
+		const hasCanonicalProcessor = this.#canonicalEventProcessor !== undefined;
 		const completion = this.#emit(event);
-		if (options) return completion ?? Promise.reject(new Error("The session transcript processor is unavailable"));
+		if (options) {
+			return (
+				completion ??
+				(hasCanonicalProcessor
+					? Promise.resolve()
+					: Promise.reject(new Error("The session transcript processor is unavailable")))
+			);
+		}
 	}
 
 	createExternalEventEmitterForCurrentRun(): ((event: AgentEvent) => void) | undefined {
