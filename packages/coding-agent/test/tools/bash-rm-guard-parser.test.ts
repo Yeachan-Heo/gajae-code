@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { checkRecursiveDeletion } from "@gajae-code/coding-agent/tools/bash-rm-guard";
 
@@ -7,6 +8,40 @@ const sessionRoot = `${home}/work/repo`;
 const options = { home, sessionRoot, cwd: "/tmp", env: { HOME: home }, platform: "linux" as const };
 
 describe("recursive deletion preflight (parser only)", () => {
+	it.each([
+		`TMPDIR=/ bash -c 'rm -rf --no-preserve-root "$TMPDIR"'`,
+		`env X=1 'TMPDIR=/' sh -c 'rm -rf "$TMPDIR"'`,
+		`TMPDIR=/ env X=1 bash -c 'rm -rf "$TMPDIR"'`,
+		`env TMPDIR="$UNKNOWN" bash -c 'rm -rf "$TMPDIR"'`,
+		`env HOME=/tmp X=1 rm -rf "$HOME"`,
+		`sudo X=1 find "$HOME" -delete`,
+		`HOME=/tmp rm -rf "$HOME"`,
+		`HOME=/tmp echo ok; rm -rf "$HOME"`,
+		`shopt -s expand_aliases; alias wipe='rm -rf "$HOME"'\nwipe`,
+	])("rejects unsafe command-local resolution: %s", command => {
+		expect(checkRecursiveDeletion(command, { ...options, env: { HOME: home, TMPDIR: "/tmp" } }).block).toBe(true);
+	});
+
+	it("does not use the non-PTY prefix when checking a raw PTY command", () => {
+		const command = "rm -rf ../repo";
+		const raw = { ...options, cwd: "/tmp/build/deep" };
+		expect(checkRecursiveDeletion(command, raw).block).toBe(false);
+		expect(checkRecursiveDeletion(command, { ...raw, prefix: `cd ${sessionRoot} &&` }).block).toBe(true);
+	});
+
+	it.skipIf(process.platform === "darwin")("protects case variants on simulated Darwin", () => {
+		const mac = { ...options, home: "/Users/Alice", platform: "darwin" as const };
+		expect(checkRecursiveDeletion("rm -rf /USERS/ALICE", mac).block).toBe(true);
+	});
+
+	it.skipIf(process.platform !== "darwin" || !fs.existsSync("/uSeRs"))(
+		"recognizes an existing directory on a case-insensitive Darwin volume",
+		() => {
+			const mac = { ...options, home: "/Users", platform: "darwin" as const };
+			expect(checkRecursiveDeletion("rm -rf /uSeRs", mac).block).toBe(true);
+		},
+	);
+
 	it.each([
 		// biome-ignore lint/suspicious/noTemplateCurlyInString: shell syntax under test
 		'echo "${UNSET:-$(rm -rf /home/agent)}"',
@@ -94,6 +129,8 @@ describe("recursive deletion preflight (parser only)", () => {
 
 	it.each([
 		"rm -- -r /home/agent",
+		`TMPDIR=/tmp/build sh -c 'rm -rf "$TMPDIR"'`,
+		`env TMPDIR=/tmp/build bash -c 'rm -rf "$TMPDIR"'`,
 		"find -O3 build -delete",
 		"rm -rf /tmp/h/*.log",
 		'tmp=$(mktemp -d); rm -rf "$tmp"',

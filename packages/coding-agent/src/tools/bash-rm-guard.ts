@@ -99,6 +99,7 @@ interface Context {
 	targets: Map<string, string>;
 	pathApi: typeof path.posix;
 	windows: boolean;
+	darwin: boolean;
 	realpath: boolean;
 	/** Shared even across subshells: they can change the same filesystem. */
 	linksMayChange: boolean;
@@ -725,7 +726,17 @@ function toHostPath(target: string, ctx: Context): string {
 }
 
 function keyOf(target: string, ctx: Context): string {
-	return ctx.windows ? target.replace(/\\/gu, "/").toLowerCase() : target;
+	if (ctx.windows) return target.replace(/\\/gu, "/").toLowerCase();
+	return ctx.darwin && !ctx.realpath ? target.toLowerCase() : target;
+}
+
+function directoryId(target: string): string | undefined {
+	try {
+		const stat = fs.lstatSync(target, { bigint: true });
+		return stat.isDirectory() ? `${stat.dev}:${stat.ino}` : undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 function canonical(target: string, ctx: Context): string[] {
@@ -791,6 +802,15 @@ function protectedHit(target: string, ctx: Context): string | undefined {
 	for (const form of new Set([resolved, ...forms])) {
 		const label = ctx.targets.get(keyOf(form, ctx));
 		if (label) return `it would delete ${label} (${form})`;
+	}
+	// Darwin volumes may differ in case sensitivity. lstat never follows a final link.
+	if (ctx.darwin && ctx.realpath) {
+		const id = directoryId(resolved);
+		if (id) {
+			for (const [dir, label] of ctx.targets) {
+				if (directoryId(dir) === id) return `it would delete ${label} (${resolved})`;
+			}
+		}
 	}
 	return undefined;
 }
@@ -1009,27 +1029,42 @@ function stdinScripts(simple: Simple, state: State, ctx: Context): string[] | un
 	return undefined;
 }
 
-/** Drops leading assignments, keywords and wrapper commands. */
+/** Keep command-local assignments separate from the shell expanding argv. */
 function unwrapWords(
 	words: Word[],
 	state: State,
 	ctx: Context,
-): { words: Word[]; chdirs: (string | undefined)[]; splitString?: { script: string; rest: Word[] } } {
+): { words: Word[]; chdirs: (string | undefined)[]; child: State; splitString?: { script: string; rest: Word[] } } {
 	const chdirs: (string | undefined)[] = [];
+	let child = state;
+	let wrapped = false;
 	let index = 0;
 	while (index < words.length) {
 		const word = words[index]!;
-		if (assignmentOf(word)) {
+		const assignment = assignmentOf(word);
+		const text = textOf(word, state, ctx);
+		if (!wrapped && assignment) {
+			if (child === state) child = cloneState(state);
+			assign(assignment, child, ctx);
 			index += 1;
 			continue;
 		}
-		const text = textOf(word, state, ctx);
+		// env and sudo receive already-expanded arguments, including quoted
+		// assignments. Earlier operands do not affect expansion of later ones.
+		if (wrapped && (assignment || text?.includes("="))) {
+			if (child === state) child = cloneState(state);
+			const key = text?.split("=", 1)[0] ?? assignment!.name;
+			child.vars.set(key, [text === undefined ? unknown() : literal(text.slice(key.length + 1))]);
+			index += 1;
+			continue;
+		}
 		if (text !== undefined && KEYWORDS.has(text)) {
 			index += 1;
 			continue;
 		}
 		const name = text === undefined ? undefined : executable(text, ctx);
 		if (name === undefined || !WRAPPERS.has(name)) break;
+		wrapped = true;
 		index += 1;
 		const withArgument = OPTIONS_WITH_ARGUMENT[name];
 		while (index < words.length) {
@@ -1058,14 +1093,14 @@ function unwrapWords(
 						: undefined;
 				const script =
 					inline ?? (index < words.length ? expandWord(words[index++]!, state, ctx)[0]?.script : undefined);
-				return { words: [], chdirs, splitString: { script: script ?? UNKNOWN, rest: words.slice(index) } };
+				return { words: [], chdirs, child, splitString: { script: script ?? UNKNOWN, rest: words.slice(index) } };
 			}
 			if (withArgument?.has(option)) index += 1;
 		}
 		// `timeout DURATION command ...`
 		if (name === "timeout") index += 1;
 	}
-	return { words: words.slice(index), chdirs };
+	return { words: words.slice(index), chdirs, child };
 }
 
 /** Joins words into the script `eval` or `env -S` would run, once per expansion. */
@@ -1114,12 +1149,13 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 			if (!dir || /[*?[]/u.test(dir)) state.cwdUnknown = true;
 			else state.cwds = state.cwds.flatMap(cwd => canonical(ctx.pathApi.resolve(cwd, toHostPath(dir, ctx)), ctx));
 		}
+		unwrapped.child = { ...unwrapped.child, cwds: state.cwds, cwdUnknown: state.cwdUnknown };
 	}
 	if (unwrapped.splitString) {
 		const { script, rest } = unwrapped.splitString;
 		return checkNested(
 			scriptsOf(rest, state, ctx).map(tail => script + tail),
-			state,
+			unwrapped.child,
 			ctx,
 			depth,
 		);
@@ -1130,6 +1166,7 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 	// Field splitting can supply the entire argv, not just the executable.
 	if (program === undefined || program === "") return refusal("the expanded command cannot be checked");
 	const base = executable(program, ctx);
+	if (base === "alias" && args.length) return refusal("alias definitions cannot be checked");
 
 	// Prior shell variables, options and cwd are not part of preflight's input.
 	if (
@@ -1151,7 +1188,7 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 		) {
 			return undefined;
 		}
-		return checkNested(scriptsOf(args, state, ctx), state, ctx, depth);
+		return checkNested(scriptsOf(args, state, ctx), unwrapped.child, ctx, depth);
 	}
 	if (base === "trap") {
 		const handler = args[0] ? expandWord(args[0], state, ctx).map(expansion => expansion.script) : [];
@@ -1180,7 +1217,7 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 				return refusal("the shell pipeline input cannot be checked");
 			}
 		}
-		return checkNested(scripts ?? [], state, ctx, depth);
+		return checkNested(scripts ?? [], unwrapped.child, ctx, depth);
 	}
 	if (base === "xargs") {
 		let index = 0;
@@ -1402,6 +1439,7 @@ export function checkRecursiveDeletion(
 		targets: new Map(),
 		pathApi,
 		windows,
+		darwin: platform === "darwin",
 		realpath: platform === process.platform,
 		linksMayChange: false,
 		requiresFreshShell: false,

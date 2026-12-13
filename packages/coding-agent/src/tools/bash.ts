@@ -1179,7 +1179,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 								headBytes,
 								oneShot: true,
 								ignoreShellPrefix: this.#isolateRestrictedShell(),
-								disableShellSnapshot: this.#isolateRestrictedShell(),
+								disableShellSnapshot: true,
 								onChunk: chunk => {
 									tailBuffer.append(chunk);
 									latestText = tailBuffer.text();
@@ -1368,6 +1368,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	async #prepareBashExecution(
 		input: { command: string; env?: Record<string, string>; timeout?: number; cwd?: string },
 		ctx?: AgentToolContext,
+		interactive = false,
 	): Promise<{
 		command: string;
 		commandCwd: string;
@@ -1592,7 +1593,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		for (const name of unsetEnv) delete guardEnv[name];
 		Object.assign(guardEnv, NON_INTERACTIVE_ENV, resolvedEnv);
 		const recursiveDeletion = checkRecursiveDeletion(command, {
-			prefix: this.#isolateRestrictedShell() || directMasterSpawn ? undefined : shellConfig.prefix,
+			prefix: interactive || this.#isolateRestrictedShell() || directMasterSpawn ? undefined : shellConfig.prefix,
 			cwd: commandCwd,
 			sessionRoot: this.session.cwd,
 			home: getTrustedHomeDir(),
@@ -1837,7 +1838,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						headBytes,
 						oneShot: true,
 						ignoreShellPrefix: this.#isolateRestrictedShell() || prepared.directMasterSpawn,
-						disableShellSnapshot: this.#isolateRestrictedShell() || prepared.directMasterSpawn,
+						disableShellSnapshot: true,
 						onChunk: chunk => {
 							tailBuffer.append(chunk);
 							void reportProgress(tailBuffer.text(), {
@@ -1909,9 +1910,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		}
 
 		const artifactPublication = this.session.captureArtifactPublication?.();
+		const ptyUi = !asyncRequested && canUseInteractiveBashPty(pty, ctx) ? ctx?.ui : undefined;
 		const prepared = await this.#prepareBashExecution(
 			{ command: rawCommand, env: rawEnv, timeout: rawTimeout, cwd },
 			ctx,
+			Boolean(ptyUi),
 		);
 		const {
 			command,
@@ -2775,12 +2778,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 
 		const artifactPublisher = createBashArtifactPublisher(artifactPublication);
 
-		const interactiveUi =
-			this.session.bashRestrictionProfile === "read-only" || directMasterSpawn
-				? undefined
-				: canUseInteractiveBashPty(pty, ctx)
-					? ctx?.ui
-					: undefined;
+		const interactiveUi = directMasterSpawn ? undefined : ptyUi;
 		const ptyAdmission = interactiveUi && ownedManager ? ownedManager.reserveCapacity() : undefined;
 		// A PTY command is foldable too: the runner owns the session, so the fold
 		// registers a job that delivers the run's real outcome after the foreground
@@ -2980,7 +2978,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					onRawChunk: chunk => awaitingInput.push(chunk),
 					onMinimizedSave: async originalText => saveBashOriginalArtifact(artifactPublication, originalText),
 					ignoreShellPrefix: this.#isolateRestrictedShell() || directMasterSpawn,
-					disableShellSnapshot: this.#isolateRestrictedShell() || directMasterSpawn,
+					// Even an ordinary command name could be a destructive snapshot alias.
+					disableShellSnapshot: true,
 				}).finally(() => awaitingInput.dispose());
 		ptyFoldUnregister?.();
 		// Folded: the foreground was settled by the fold, so return the background
