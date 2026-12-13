@@ -8976,10 +8976,12 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		active = runtimeOwner;
 		try {
 			publishedEndpointUrl = (await runtime.start()).url;
-			// Required lifecycle hosts remain fail-closed; optional hosts publish locally
-			// and recover broker availability outside the extension watchdog.
+			// Parent enrollment reads the broker index immediately after session_start.
+			// Join its initial publication without imposing lifecycle request requirements.
+			// Other optional hosts register outside the extension watchdog.
+			const awaitRegistration = options.brokerRegistrationRequired || options.parentCapabilityVerify !== undefined;
 			const registration = registerBroker();
-			if (options.brokerRegistrationRequired) await registration;
+			if (awaitRegistration) await registration;
 			// Await the startup runtime image capture before arming recovery.
 			// This ensures replacement detection works correctly on the first recovery check.
 			await startupImageCapture;
@@ -8989,7 +8991,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 				if (brokerRecoveryStopped) return;
 				startBrokerRecovery();
 			};
-			if (options.brokerRegistrationRequired) armBrokerRecovery();
+			if (awaitRegistration) armBrokerRecovery();
 			else void registration.then(armBrokerRecovery);
 		} catch (error) {
 			runtimeOwner.quiesceInput();

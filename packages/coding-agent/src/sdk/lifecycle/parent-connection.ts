@@ -1,7 +1,7 @@
 import { isRecord } from "@gajae-code/utils";
 import { ensureBroker } from "../broker/ensure";
 import type { ParentCapabilityGrant } from "../broker/parent-capability";
-import { SdkClient } from "../client/client";
+import { SdkClient, SdkClientError } from "../client/client";
 import { readSdkBrokerDiscovery } from "../client/discovery";
 
 export interface SubsessionParentConnection {
@@ -43,10 +43,13 @@ export class PersistentParentBrokerConnection implements SubsessionParentConnect
 	}
 
 	async #open(): Promise<void> {
+		let stage: "ensure" | "discovery" | "socket" | "request" | "broker-rejection" | "confirmation" = "ensure";
 		try {
 			await ensureBroker({ agentDir: this.#agentDir });
+			stage = "discovery";
 			const discovery = await readSdkBrokerDiscovery(this.#agentDir);
 			if (!discovery || this.#closed) throw new Error("Parent broker is unavailable.");
+			stage = "socket";
 			const client = new SdkClient(discovery.url, discovery.token, { reconnectAttempts: 0 });
 			this.#client = client;
 			client.onDisconnect(() => {
@@ -58,6 +61,7 @@ export class PersistentParentBrokerConnection implements SubsessionParentConnect
 			});
 			await client.connect();
 			if (this.#closed) throw new Error("Parent connection has been revoked.");
+			stage = "request";
 			const reply = await client.global(
 				"subsession.enroll",
 				{
@@ -68,16 +72,21 @@ export class PersistentParentBrokerConnection implements SubsessionParentConnect
 				},
 				{ connectedOnly: true },
 			);
+			stage = isRecord(reply) && reply.ok === false ? "broker-rejection" : "confirmation";
 			if (this.#closed) throw new Error("Parent connection has been revoked.");
 			if (!isRecord(reply) || reply.ok !== true || !isRecord(reply.result) || reply.result.enrolled !== true) {
 				throw new Error("Parent broker did not confirm enrollment.");
 			}
 			this.#enrolled = true;
-		} catch {
+		} catch (error) {
+			// A dropped socket after send is not evidence that the broker rejected enrollment.
+			if (stage === "request" && error instanceof SdkClientError) {
+				stage = error.transport || error.code === "uncertain_after_send" ? "socket" : "broker-rejection";
+			}
 			this.#closed = true;
 			this.#grant.revoke();
-			await this.#client?.close();
-			throw new Error("Parent broker connection enrollment failed.");
+			await this.#client?.close().catch(() => undefined);
+			throw new Error(`Parent broker connection enrollment failed (${stage}).`);
 		}
 	}
 

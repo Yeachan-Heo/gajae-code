@@ -3,10 +3,12 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Broker } from "../src/sdk/broker/broker";
+import * as ensure from "../src/sdk/broker/ensure";
 import { createParentCapabilityGrant, type ParentCapabilityChallenge } from "../src/sdk/broker/parent-capability";
 import type { BrokerConnectionIdentity, ParentConnectionLease } from "../src/sdk/broker/parent-connections";
 import type { IndexedSession } from "../src/sdk/broker/session-index";
-import { SdkClient } from "../src/sdk/client/client";
+import { SdkClient, SdkClientError } from "../src/sdk/client/client";
+import * as discovery from "../src/sdk/client/discovery";
 import { PersistentParentBrokerConnection } from "../src/sdk/lifecycle/parent-connection";
 import { type SubsessionChild, SubsessionService } from "../src/sdk/subsession-service";
 import { trackTempDirs } from "./helpers/tracked-temp-dirs";
@@ -199,6 +201,58 @@ describe("persistent parent Broker connection", () => {
 		}
 	});
 
+	for (const [scenario, stage, fail] of [
+		[
+			"startup failure",
+			"ensure",
+			() => spyOn(ensure, "ensureBroker").mockRejectedValueOnce(new Error("private path")),
+		],
+		["missing record", "discovery", () => spyOn(discovery, "readSdkBrokerDiscovery").mockResolvedValueOnce(null)],
+		[
+			"connect failure",
+			"socket",
+			() => spyOn(SdkClient.prototype, "connect").mockRejectedValueOnce(new Error("private URL")),
+		],
+		[
+			"request failure",
+			"request",
+			() => spyOn(SdkClient.prototype, "global").mockRejectedValueOnce(new Error("private payload")),
+		],
+		[
+			"disconnect after send",
+			"socket",
+			() =>
+				spyOn(SdkClient.prototype, "global").mockRejectedValueOnce(
+					new SdkClientError("uncertain_after_send", "private request"),
+				),
+		],
+		[
+			"denied enrollment",
+			"broker-rejection",
+			() =>
+				spyOn(SdkClient.prototype, "global").mockRejectedValueOnce(
+					new SdkClientError("not_owned", "private message", { token: "private token" }),
+				),
+		],
+	] as const) {
+		it(`reports only the enrollment stage (${stage}) on ${scenario}`, async () => {
+			const f = await fixture();
+			const connection = new PersistentParentBrokerConnection(f.root, "parent", f.cwd, f.grant);
+			const failure = fail();
+			try {
+				await expect(connection.connect()).rejects.toMatchObject({
+					message: `Parent broker connection enrollment failed (${stage}).`,
+				});
+				expect(() => f.grant.capability).toThrow("revoked");
+				await expect(connection.connect()).rejects.toThrow("revoked");
+			} finally {
+				failure.mockRestore();
+				await connection.close();
+				await f.dispose();
+			}
+		});
+	}
+
 	for (const reply of [
 		null,
 		{ ok: false, error: { code: "not_owned" } },
@@ -212,7 +266,10 @@ describe("persistent parent Broker connection", () => {
 			const connection = new PersistentParentBrokerConnection(f.root, "parent", f.cwd, f.grant);
 			const request = spyOn(SdkClient.prototype, "global").mockResolvedValueOnce(reply);
 			try {
-				await expect(connection.connect()).rejects.toThrow("enrollment failed");
+				const stage = reply?.ok === false ? "broker-rejection" : "confirmation";
+				await expect(connection.connect()).rejects.toMatchObject({
+					message: `Parent broker connection enrollment failed (${stage}).`,
+				});
 				expect(() => connection.assertCurrent()).toThrow("revoked");
 				expect(() => f.grant.capability).toThrow("revoked");
 				await expect(connection.connect()).rejects.toThrow("revoked");

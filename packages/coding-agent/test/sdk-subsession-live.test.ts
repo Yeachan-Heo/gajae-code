@@ -187,6 +187,9 @@ async function runFixture(scenario: "complete" | "dispose-in-flight") {
 								const service = sessionSubsessions(session);
 								if (!service) throw new Error("Interactive parent did not bind the subsession service");
 								expect(service.list().children).toEqual([]);
+								const parentId = session.sessionManager.getSessionId();
+								if (!(await live(parentId)))
+									throw new Error("CLI parent registration is not live before spawn.");
 								const child = await service.spawn({ requestKey: "live-seed", prompt: seed.prompt });
 								const childId = child.sessionId;
 								expect(childId).not.toBe(session.sessionManager.getSessionId());
