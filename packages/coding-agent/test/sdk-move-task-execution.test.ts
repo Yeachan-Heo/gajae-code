@@ -231,7 +231,7 @@ function recordFor(manager: AsyncJobManager, label: TaskLabel) {
 
 describe("public SDK Task execution retains its admitted workspace across move", () => {
 	for (const movePath of ["manager", "move_session"] as const) {
-		it(`keeps active and queued A tasks in A after ${movePath} while new work runs from B`, async () => {
+		it(`keeps active and queued A tasks in A after ${movePath} while new work admitted from B runs in B`, async () => {
 			const errors: string[] = [];
 			const originalError = logger.error.bind(logger);
 			const errorSpy = vi.spyOn(logger, "error").mockImplementation((message, ...args) => {
@@ -276,6 +276,10 @@ describe("public SDK Task execution retains its admitted workspace across move",
 				}
 				expect(harness.session.sessionManager.getCwd()).toBe(harness.cwdB);
 				const bJob = await admit(harness, "admit-b-new", [task("B-new")]);
+				// task.maxConcurrency is session-wide: B-new waits behind the permit A-first holds.
+				expect(counts.get("B-new") ?? 0).toBe(0);
+
+				releaseFirst.resolve();
 				await harness.manager.getJob(bJob)?.promise;
 				if (!(await Bun.file(path.join(harness.cwdB, "B-new.out")).exists())) {
 					throw new Error(
@@ -285,7 +289,6 @@ describe("public SDK Task execution retains its admitted workspace across move",
 				expect(await Bun.file(path.join(harness.cwdB, "B-new.out")).text()).toBe("sentinel-B\n");
 				expect(await Bun.file(path.join(harness.cwdB, "B-new.cwd")).text()).toBe(`${harness.cwdB}\n`);
 
-				releaseFirst.resolve();
 				await harness.manager.waitForAll();
 				expect(harness.session.sessionManager.getSessionId()).toBe(sessionId);
 				for (const label of ["A-first", "A-queued"] as const) {

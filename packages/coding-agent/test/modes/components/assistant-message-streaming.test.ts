@@ -8,7 +8,10 @@ import {
 	Markdown,
 } from "@gajae-code/tui/components/markdown";
 import { resetSettingsForTest, Settings, settings } from "../../../src/config/settings.js";
-import { AssistantMessageComponent } from "../../../src/modes/components/assistant-message.js";
+import {
+	__assistantMessagePerfCounters,
+	AssistantMessageComponent,
+} from "../../../src/modes/components/assistant-message.js";
 import { initTheme } from "../../../src/modes/theme/theme.js";
 
 let now = 1_000_000;
@@ -575,5 +578,123 @@ describe("AssistantMessageComponent streaming markdown", () => {
 		expect(visibleMutations).toBe(1);
 		component.setToolResultImages("read-1", images);
 		expect(visibleMutations).toBe(1);
+	});
+
+	it("skips redundant thinking repetition elision across unchanged thinking blocks during streaming", () => {
+		__assistantMessagePerfCounters.reset();
+		const thinkingText = "First step of reasoning.\nSecond step analyzing invariants.";
+		const thinkingBlock = { type: "thinking" as const, thinking: thinkingText };
+		const textBlock = { type: "text" as const, text: "" };
+		let mutations = 0;
+		const component = new AssistantMessageComponent(
+			message([thinkingBlock, textBlock]),
+			false,
+			undefined,
+			undefined,
+			() => {
+				mutations += 1;
+			},
+		);
+		// Initial render + snapshot share one elision pass (not two).
+		expect(__assistantMessagePerfCounters.elideThinkingCalls).toBe(1);
+
+		// 100 text deltas with unchanged thinking (including cloned block objects) run 0 elisions.
+		for (let i = 1; i <= 100; i += 1) {
+			textBlock.text += `word_${i} `;
+			const payload =
+				i % 2 === 0
+					? message([
+							{ type: "thinking", thinking: thinkingText },
+							{ type: "text", text: textBlock.text },
+						])
+					: message([thinkingBlock, textBlock]);
+			component.updateContent(payload, { streaming: true });
+		}
+		expect(__assistantMessagePerfCounters.elideThinkingCalls).toBe(1);
+		expect(mutations).toBe(100);
+
+		// Mutating thinking runs exactly one elision pass shared between render and snapshot.
+		thinkingBlock.thinking = `${thinkingText}\nThird step.`;
+		component.updateContent(message([thinkingBlock, textBlock]), { streaming: true });
+		expect(__assistantMessagePerfCounters.elideThinkingCalls).toBe(2);
+		expect(mutations).toBe(101);
+
+		// Hidden thinking never runs elision.
+		__assistantMessagePerfCounters.reset();
+		const hidden = new AssistantMessageComponent(
+			message([{ type: "thinking", thinking: "hidden thinking text" }]),
+			true,
+		);
+		hidden.updateContent(message([{ type: "thinking", thinking: "hidden thinking updated" }]), { streaming: true });
+		expect(__assistantMessagePerfCounters.elideThinkingCalls).toBe(0);
+
+		component.dispose();
+		hidden.dispose();
+	});
+
+	it("preserves exact visible-mutation notifications for whitespace, elision, hide-thinking, and usage", () => {
+		let mutations = 0;
+		const textBlock = { type: "text" as const, text: "hello" };
+		const thinkingBlock = { type: "thinking" as const, thinking: "repeat ".repeat(30) };
+		const component = new AssistantMessageComponent(
+			message([thinkingBlock, textBlock]),
+			false,
+			undefined,
+			undefined,
+			() => {
+				mutations += 1;
+			},
+		);
+		component.updateContent(message([thinkingBlock, textBlock]), { streaming: true });
+		mutations = 0;
+
+		// Trailing whitespace-only change does not alter trimmed visible text.
+		textBlock.text = "hello   \n";
+		component.updateContent(message([thinkingBlock, textBlock]), { streaming: true });
+		expect(mutations).toBe(0);
+
+		// Visible text change notifies once.
+		textBlock.text = "hello world";
+		component.updateContent(message([thinkingBlock, textBlock]), { streaming: true });
+		expect(mutations).toBe(1);
+
+		// Runaway thinking loop elision count change (30 -> 31) notifies once.
+		thinkingBlock.thinking = "repeat ".repeat(31);
+		component.updateContent(message([thinkingBlock, textBlock]), { streaming: true });
+		expect(mutations).toBe(2);
+
+		// Toggling hideThinkingBlock notifies when a thinking block is present.
+		component.setHideThinkingBlock(true);
+		expect(mutations).toBe(3);
+		component.setHideThinkingBlock(false);
+		expect(mutations).toBe(4);
+
+		// Usage change notifies only when display.showTokenUsage is enabled.
+		const prevShowUsage = settings.get("display.showTokenUsage");
+		try {
+			settings.set("display.showTokenUsage", true);
+			component.setUsageInfo({
+				input: 10,
+				output: 20,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 30,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			});
+			expect(mutations).toBe(5);
+			// Identical usage update does not double-notify.
+			component.setUsageInfo({
+				input: 10,
+				output: 20,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 30,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			});
+			expect(mutations).toBe(5);
+		} finally {
+			settings.set("display.showTokenUsage", prevShowUsage);
+			component.dispose();
+		}
 	});
 });

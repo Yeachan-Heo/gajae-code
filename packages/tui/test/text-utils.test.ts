@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { type Component, renderMetrics, Text, TUI } from "@gajae-code/tui";
 import {
 	__textHelperPerfCounters,
@@ -9,6 +9,7 @@ import {
 	truncateLinesToWidth,
 	truncateToWidth,
 	visibleWidth,
+	visibleWidthRaw,
 	visibleWidths,
 } from "@gajae-code/tui/utils";
 import { getDefaultTabWidth, setDefaultTabWidth } from "@gajae-code/utils";
@@ -134,5 +135,28 @@ describe("text utils", () => {
 		expect(__textHelperPerfCounters.truncateLinesToWidthCalls).toBe(1);
 		expect(__textHelperPerfCounters.truncateToWidthCalls).toBe(0);
 		tui.stop();
+	});
+
+	it("skips NFC normalization in visibleWidthRaw for ASCII strings with ANSI/control codes while preserving non-ASCII NFC width", () => {
+		const normalizeSpy = spyOn(String.prototype, "normalize");
+		try {
+			const asciiWithControls = [
+				"\x1b[38;2;120;180;240mstyled ascii\x1b[0m",
+				"\x1b]8;;https://example.test/path\x07hyperlink\x1b]8;;\x07",
+				"\x1b_AGJC_COPY:nonce:src:payload\x1b\\visible",
+				"\x1b[31mhi\tthere\x1b[0m",
+				"ctrl\x00del\x7fend",
+			];
+			const expectedAsciiWidths = [12, 9, 7, 10, 10];
+			expect(asciiWithControls.map(line => visibleWidthRaw(line))).toEqual(expectedAsciiWidths);
+			expect(normalizeSpy).not.toHaveBeenCalled();
+
+			// Decomposed non-ASCII combining marks and Hangul jamo must still normalize to NFC.
+			expect(visibleWidthRaw("e\u0301")).toBe(1);
+			expect(visibleWidthRaw("\x1b[32m각\x1b[0m")).toBe(2);
+			expect(normalizeSpy).toHaveBeenCalledTimes(2);
+		} finally {
+			normalizeSpy.mockRestore();
+		}
 	});
 });

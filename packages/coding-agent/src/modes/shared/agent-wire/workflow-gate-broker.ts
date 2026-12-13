@@ -121,9 +121,9 @@ export interface WorkflowGateEmitter {
 	): Promise<WorkflowGateResolution>;
 	registerGateTerminalController?(controller: WorkflowGateTerminalController): () => void;
 	/** Records the exact terminalization proof established by direct control preparation. */
-	prepareTerminalization?(gateId: string, proof: WorkflowGateTerminalProof): boolean;
+	prepareTerminalization?(gateId: string, proof: WorkflowGateTerminalProof, owner?: object): boolean;
 	/** Discards a prepared proof when the gate remains pending after a rejected direct response. */
-	clearPreparedTerminalization?(gateId: string): void;
+	clearPreparedTerminalization?(gateId: string, owner?: object): void;
 	listPendingGates?(): WorkflowGate[];
 	listGateDiagnostics?(): WorkflowGateDiagnostic[];
 	listWorkflowGateQueryRecords?(): WorkflowGateQueryRecord[];
@@ -263,11 +263,11 @@ export class BrokerWorkflowGateEmitter implements WorkflowGateEmitter {
 		return this.#broker.lookupCompletedResolution(response);
 	}
 
-	prepareTerminalization(gateId: string, proof: WorkflowGateTerminalProof): boolean {
-		return this.#broker.prepareTerminalization(gateId, proof);
+	prepareTerminalization(gateId: string, proof: WorkflowGateTerminalProof, owner?: object): boolean {
+		return this.#broker.prepareTerminalization(gateId, proof, owner);
 	}
-	clearPreparedTerminalization(gateId: string): void {
-		this.#broker.clearPreparedTerminalization(gateId);
+	clearPreparedTerminalization(gateId: string, owner?: object): void {
+		this.#broker.clearPreparedTerminalization(gateId, owner);
 	}
 
 	listPendingGates(): WorkflowGate[] {
@@ -1288,7 +1288,10 @@ export class WorkflowGateBroker {
 	private readonly recovering = new Set<string>();
 	private readonly gateLocks = new Map<string, Promise<void>>();
 	private readonly continuations = new Map<string, GateContinuation>();
-	readonly #terminalProofs = new Map<string, WorkflowGateTerminalProof>();
+	readonly #terminalProofs = new Map<
+		string,
+		{ unowned?: WorkflowGateTerminalProof; owned: Map<object, WorkflowGateTerminalProof> }
+	>();
 	/**
 	 * Gates whose `completeAccepted` hook threw after `advanced:true` was already
 	 * committed, so the durable record claims completion the continuation never
@@ -1393,7 +1396,12 @@ export class WorkflowGateBroker {
 	}
 
 	async #terminalize(record: PersistedGate): Promise<void> {
-		const proof = this.#terminalProofs.get(record.gate.gate_id) ?? (await this.hooks.terminalizeAccepted?.(record));
+		const preparedEntry = this.#terminalProofs.get(record.gate.gate_id);
+		let preparedProof = preparedEntry?.unowned;
+		if (preparedEntry && preparedEntry.owned.size > 0) {
+			for (const candidate of preparedEntry.owned.values()) preparedProof = candidate;
+		}
+		const proof = preparedProof ?? (await this.hooks.terminalizeAccepted?.(record));
 		this.#terminalProofs.delete(record.gate.gate_id);
 		if (proof !== "retired" && proof !== "already_terminal" && proof !== "not_published")
 			throw new Error(`workflow gate ${record.gate.gate_id} has no terminalization proof`);
@@ -1436,7 +1444,7 @@ export class WorkflowGateBroker {
 					this.hasLiveContinuation(record.gate.gate_id),
 			);
 	}
-	prepareTerminalization(gateId: string, proof: WorkflowGateTerminalProof): boolean {
+	prepareTerminalization(gateId: string, proof: WorkflowGateTerminalProof, owner?: object): boolean {
 		const record = this.store.get(gateId);
 		if (
 			record?.status !== "pending" ||
@@ -1444,11 +1452,25 @@ export class WorkflowGateBroker {
 			!this.hasLiveContinuation(gateId)
 		)
 			return false;
-		this.#terminalProofs.set(gateId, proof);
+		let entry = this.#terminalProofs.get(gateId);
+		if (!entry) {
+			entry = { owned: new Map() };
+			this.#terminalProofs.set(gateId, entry);
+		}
+		if (owner !== undefined) {
+			entry.owned.delete(owner);
+			entry.owned.set(owner, proof);
+		} else {
+			entry.unowned = proof;
+		}
 		return true;
 	}
-	clearPreparedTerminalization(gateId: string): void {
-		this.#terminalProofs.delete(gateId);
+	clearPreparedTerminalization(gateId: string, owner?: object): void {
+		const entry = this.#terminalProofs.get(gateId);
+		if (!entry) return;
+		if (owner !== undefined) entry.owned.delete(owner);
+		else entry.unowned = undefined;
+		if (entry.unowned === undefined && entry.owned.size === 0) this.#terminalProofs.delete(gateId);
 	}
 
 	/**
@@ -1615,7 +1637,8 @@ export class WorkflowGateBroker {
 		}
 		this.store.put({ gate, status: "pending", ownerInstanceId: this.instanceId, advanced: false });
 		continuation.activate(gate);
-		if (continuation.terminalProof === "not_published") this.#terminalProofs.set(gateId, "not_published");
+		if (continuation.terminalProof === "not_published")
+			this.#terminalProofs.set(gateId, { unowned: "not_published", owned: new Map() });
 		this.continuations.set(gateId, continuation);
 		if (input.supersedesGateId) {
 			const superseded = this.store.get(input.supersedesGateId);

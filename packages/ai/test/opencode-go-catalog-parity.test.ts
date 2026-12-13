@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { Effort, getSupportedEfforts } from "../src/model-thinking";
+import { applyGeneratedModelPolicies, Effort, getSupportedEfforts } from "../src/model-thinking";
 import { getBundledModel } from "../src/models";
 import models from "../src/models.json" with { type: "json" };
 import {
@@ -10,12 +10,15 @@ import {
 
 const LIVE_OPENCODE_GO_MODEL_IDS = [
 	"minimax-m3",
+	"minimax-m3.1-flash",
 	"minimax-m2.7",
 	"minimax-m2.5",
 	"kimi-k3",
+	"kimi-k3.1-pro",
 	"kimi-k2.7-code",
 	"kimi-k2.6",
 	"longcat-2.0",
+	"longcat-2.5",
 	"longcat-2.5-preview-free",
 	"kimi-k2.5",
 	"glm-5.2",
@@ -29,6 +32,7 @@ const LIVE_OPENCODE_GO_MODEL_IDS = [
 	"deepseek-v4-flash-vision-exp",
 	"qwen3.7-max",
 	"qwen3.8-max",
+	"qwen4-max",
 	"qwen3.8-flash",
 	"qwen3.7-plus",
 	"qwen3.6-plus",
@@ -39,6 +43,8 @@ const LIVE_OPENCODE_GO_MODEL_IDS = [
 	"mimo-v2.5",
 	"mimo-v2.6-flash",
 	"mimo-v2.6-pro",
+	"hy4",
+	"hy4-flash",
 	"hy4-preview",
 	"hy3",
 	"hy3-preview",
@@ -47,6 +53,8 @@ const LIVE_OPENCODE_GO_MODEL_IDS = [
 	"grok-4.5",
 	"grok-4.6",
 	"grok-4.7",
+	"gemini-4-argon",
+	"step-5",
 	"muse-spark-1.2-contributor",
 	"muse-spark-1.3-contributor",
 	"space-bunny-free",
@@ -56,6 +64,22 @@ const LIVE_OPENCODE_GO_MODEL_IDS = [
 const catalog = models["opencode-go"];
 
 describe("OpenCode Go catalog parity", () => {
+	test("Kimi K3.1 Pro exposes only documented discrete efforts after regeneration", () => {
+		const model = getBundledModel("opencode-go", "kimi-k3.1-pro");
+		expect(getSupportedEfforts(model)).toEqual([Effort.Low, Effort.High, Effort.Max]);
+		const regenerated = [structuredClone(model)];
+		applyGeneratedModelPolicies(regenerated);
+		expect(getSupportedEfforts(regenerated[0]!)).toEqual([Effort.Low, Effort.High, Effort.Max]);
+	});
+
+	test("Gemini Argon uses the documented Google Go base after regeneration", () => {
+		const model = getBundledModel("opencode-go", "gemini-4-argon");
+		expect(model.baseUrl).toBe("https://opencode.ai/inference/go/google/v1beta");
+		const regenerated = [{ ...model, baseUrl: "https://opencode.ai/zen/go/v1" }];
+		applyGeneratedModelPolicies(regenerated);
+		expect(regenerated[0]?.baseUrl).toBe("https://opencode.ai/inference/go/google/v1beta");
+	});
+
 	test("bundles the provisional Muse 1.3 contract without advertising unsupported modalities", () => {
 		const model = getBundledModel("opencode-go", "muse-spark-1.3-contributor");
 		expect(model).toMatchObject({

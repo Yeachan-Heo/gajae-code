@@ -198,7 +198,7 @@ import {
 	heldSessionWarningDialog,
 	SESSION_HOST_WAITING_MESSAGE,
 } from "../components/session-held-warning";
-import { SessionObserverOverlayComponent } from "../components/session-observer-overlay";
+import { SessionObserverOverlayComponent, steerFocusedSubagent } from "../components/session-observer-overlay";
 import { SessionSelectorComponent } from "../components/session-selector";
 import { dashboardSessions, SessionsDashboardComponent } from "../components/sessions-dashboard";
 import { SettingsSelectorComponent } from "../components/settings-selector";
@@ -1443,6 +1443,12 @@ export class SelectorController {
 			}
 			case "clearOnShrink":
 				this.ctx.ui.setClearOnShrink(value as boolean);
+				break;
+
+			case "compaction.idleEnabled":
+			case "compaction.idleThresholdTokens":
+			case "compaction.idleTimeoutSeconds":
+				this.ctx.eventController.refreshIdleCompactionTimer();
 				break;
 
 			case "autocompleteMaxVisible":
@@ -3085,7 +3091,9 @@ export class SelectorController {
 				this.ctx.showError("Logout failed: account inventory changed; no credentials were removed. Retry /logout.");
 				return;
 			}
-			await clearPersistentPinForRemovedRows(this.ctx.settings, providerId, inventory, result.ids);
+			await clearPersistentPinForRemovedRows(this.ctx.settings, providerId, inventory, result.ids, {
+				activeStoreIdentity: this.ctx.session.credentialStoreIdentity,
+			});
 			await this.ctx.session.modelRegistry.refresh("online-if-uncached", this.ctx.session.credentialSessionId);
 			this.ctx.showStatus(
 				`Successfully removed ${result.ids.length} stored credential${result.ids.length === 1 ? "" : "s"} from ${providerId}.`,
@@ -3409,10 +3417,15 @@ export class SelectorController {
 		const done = () => {
 			cleanup?.();
 			overlayHandle?.hide();
+			this.ctx.ui.setFocus(this.ctx.editor);
 			this.ctx.ui.requestRender();
 		};
 
-		const selector = new SessionObserverOverlayComponent(registry, done, observeKeys);
+		const selector = new SessionObserverOverlayComponent(registry, done, observeKeys, {
+			requestRender: () => this.ctx.ui.requestRender(),
+			intervene: (id, text) =>
+				steerFocusedSubagent(this.ctx.session.getAsyncJobManager(), this.ctx.session.getAgentId(), id, text),
+		});
 
 		cleanup = registry.onChange(() => {
 			selector.refreshFromRegistry();

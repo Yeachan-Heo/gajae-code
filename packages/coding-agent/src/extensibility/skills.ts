@@ -431,86 +431,9 @@ export interface ResolvedSkillSlashCommand {
 	skill: Skill;
 }
 
-export interface ParsedSkillInvocation {
-	commandName: string;
-	args: string;
-	skill: Skill;
-}
-
-interface SkillTokenMatch {
-	index: number;
-	end: number;
-	commandName: string;
-	skill: Skill;
-}
-
-function buildInlineSkillInvocationArgs(text: string, matches: readonly SkillTokenMatch[]): string {
-	const pieces: string[] = [];
-	let cursor = 0;
-	for (const match of matches) {
-		pieces.push(text.slice(cursor, match.index));
-		cursor = match.end;
-	}
-	pieces.push(text.slice(cursor));
-	return pieces
-		.join("")
-		.replace(/[ \t]{2,}/g, " ")
-		.replace(/[ \t]+\n/g, "\n")
-		.replace(/\n[ \t]+/g, "\n")
-		.trim();
-}
-
-export function parseSkillInvocations(
-	text: string,
-	skillsByCommandName: ReadonlyMap<string, Skill>,
-): ParsedSkillInvocation[] {
-	const trimmedText = text.trim();
-	if (!trimmedText) return [];
-	const normalizedSkillsByCommandName = new Map<string, Skill>();
-	for (const [commandName, skill] of skillsByCommandName) {
-		const normalizedCommandName = commandName.toLowerCase();
-		if (!normalizedSkillsByCommandName.has(normalizedCommandName)) {
-			normalizedSkillsByCommandName.set(normalizedCommandName, skill);
-		}
-	}
-	const canonicalSkillCommandPattern = /(^|\s)\/(skill:[^\s]+)/gi;
-	const matches: SkillTokenMatch[] = [];
-	for (const match of trimmedText.matchAll(canonicalSkillCommandPattern)) {
-		const commandName = match[2];
-		if (!commandName) continue;
-		const skill = normalizedSkillsByCommandName.get(commandName.toLowerCase());
-		if (!skill) continue;
-		const leading = match[1] ?? "";
-		const index = (match.index ?? 0) + leading.length;
-		matches.push({
-			index,
-			end: index + commandName.length + 1,
-			commandName,
-			skill,
-		});
-	}
-	if (matches.length === 0) return [];
-	if (matches[0]?.index !== 0) {
-		// Preserve leading slash-command semantics: `/skill:unknown /skill:alpha`
-		// should remain plain text rather than silently skipping the unknown
-		// leading command and invoking the later known one.
-		if (trimmedText.startsWith("/")) return [];
-		const args = buildInlineSkillInvocationArgs(trimmedText, matches);
-		return matches.map(match => ({
-			commandName: match.commandName,
-			args,
-			skill: match.skill,
-		}));
-	}
-	return matches.map((match, index) => {
-		const next = matches[index + 1];
-		return {
-			commandName: match.commandName,
-			args: trimmedText.slice(match.end, next?.index).trim(),
-			skill: match.skill,
-		};
-	});
-}
+export { parseSkillInvocations } from "./skill-invocations";
+export type ParsedSkillInvocation<TSkill extends Pick<Skill, "name"> = Skill> =
+	import("./skill-invocations").ParsedSkillInvocation<TSkill>;
 
 export function resolveSkillSlashCommands(
 	skills: readonly Skill[],

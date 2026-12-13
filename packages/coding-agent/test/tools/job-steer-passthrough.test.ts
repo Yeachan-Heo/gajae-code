@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { AsyncJobManager } from "../../src/async";
+import { AwaitedJobs } from "../../src/async/awaited-jobs";
 import type { FoldAdapter } from "../../src/session/fold-coordinator";
 import type { ToolSession } from "../../src/tools";
 import { JobTool } from "../../src/tools/job";
@@ -30,8 +31,39 @@ describe("job await steer passthrough", () => {
 		return { gate, id, job };
 	}
 
-	// The await must not hold the steer for a grace window: a message typed right
-	// after the poll starts is handled at once, exactly like `subagent await`.
+	for (const mode of ["steer", "queue"] as const) {
+		it(`an inspection interrupted by user input preserves the launch-time barrier (${mode})`, async () => {
+			harness.setBusyPromptMode(mode);
+			const barrier = new AwaitedJobs();
+			const unbind = harness.manager.bindAwaitedJobs(undefined, barrier, () => true);
+			const done = Promise.withResolvers<string>();
+			const started = Promise.withResolvers<void>();
+			try {
+				const id = harness.manager.register("bash", "dependency", () => done.promise, { await: true });
+				const pending = new JobTool(harness.session).execute("inspect-await", { poll: [id] }, undefined, () =>
+					started.resolve(),
+				);
+				await started.promise;
+				if (mode === "queue") harness.queueFollowUp("user request");
+				else harness.steer();
+				expect(textOf(await pending)).toContain(INTERRUPTED);
+				expect(barrier.holding).toBe(true);
+				expect(harness.manager.getJob(id)?.status).toBe("running");
+				done.resolve("OUTCOME");
+				await harness.manager.getJob(id)!.promise;
+				const delivered: string[] = [];
+				await barrier.deliver(async jobs => {
+					delivered.push(...jobs.map(job => job.id));
+				});
+				expect(delivered).toEqual([id]);
+			} finally {
+				done.resolve("cleanup");
+				unbind();
+			}
+		});
+	}
+
+	// A message typed right after poll starts is handled at once, with no grace window.
 	it("ends the await immediately on a steer, with no grace window, and folds nothing", async () => {
 		const first = registerHeldJob("first await");
 		const second = registerHeldJob("second await");

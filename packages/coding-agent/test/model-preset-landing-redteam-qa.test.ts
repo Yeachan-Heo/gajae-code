@@ -544,7 +544,7 @@ describe("preset landing adversarial QA", () => {
 		expect(text).toContain("DEFAULT: openai-codex/gpt-6.2-sol");
 		expect(text).toContain("EXECUTOR: opencode-go/deepseek-v4-pro");
 		expect(text).toContain("PLANNER: opencode-go/kimi-k3");
-		expect(text).toContain("CRITIC: opencode-go/mimo-v2.5-pro");
+		expect(text).toContain("CRITIC: opencode-go/mimo-v2.6-pro");
 		expect(text).toContain("ARCHITECT: openai-codex/gpt-6.2-sol");
 	});
 

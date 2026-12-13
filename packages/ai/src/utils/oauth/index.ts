@@ -296,7 +296,27 @@ const builtInOAuthProviders: OAuthProviderInfo[] = [
 		name: "Kiro (Amazon Q Developer / CodeWhisperer)",
 		available: true,
 	},
+	{
+		id: "google-ai-ultra",
+		name: "Google AI Ultra (Gemini, Ultra plan only)",
+		available: true,
+	},
 ];
+
+const googleAiUltraProvider: OAuthProviderInterface & { description: string } = {
+	id: "google-ai-ultra",
+	name: "Google AI Ultra (Gemini, Ultra plan only)",
+	description: "Ultra subscription required. An app-owned approved Google Desktop OAuth client is required.",
+	async login(callbacks) {
+		const { loginGoogleAiUltra } = await import("./google-ai-ultra");
+		return loginGoogleAiUltra(callbacks);
+	},
+	async refreshToken(credentials) {
+		const { refreshGoogleAiUltraToken } = await import("./google-ai-ultra");
+		return refreshGoogleAiUltraToken(credentials);
+	},
+	getApiKey: credentials => credentials.access,
+};
 
 const customOAuthProviders = new Map<string, OAuthProviderInterface>();
 
@@ -311,7 +331,7 @@ export function registerOAuthProvider(provider: OAuthProviderInterface): void {
  * Get a custom OAuth provider by ID.
  */
 export function getOAuthProvider(id: OAuthProviderId): OAuthProviderInterface | undefined {
-	return customOAuthProviders.get(id);
+	return customOAuthProviders.get(id) ?? (id === "google-ai-ultra" ? googleAiUltraProvider : undefined);
 }
 
 /**
@@ -384,6 +404,11 @@ export async function refreshOAuthToken(
 		case "kiro": {
 			const { refreshKiroToken } = await import("./kiro");
 			newCredentials = await refreshKiroToken(credentials);
+			break;
+		}
+		case "google-ai-ultra": {
+			const { refreshGoogleAiUltraToken } = await import("./google-ai-ultra");
+			newCredentials = await refreshGoogleAiUltraToken(credentials);
 			break;
 		}
 		case "kilo":

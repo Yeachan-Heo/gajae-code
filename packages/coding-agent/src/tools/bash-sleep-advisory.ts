@@ -109,7 +109,8 @@ export function longSleepAdvisory(command: string, timeoutSec?: number): string 
 
 	parts.push(
 		"Long blocking sleeps are not how to wait for subagents or background jobs.",
-		"Prefer `subagent await` (which emits periodic liveness) or `job poll` to wait observably.",
+		"For new dependencies, launch async bash, monitors, or task items with await:true and end the turn instead of polling.",
+		"For already-running work, use `subagent await` (which emits periodic liveness) or `job poll` for bounded observation.",
 	);
 	return parts.join(" ");
 }

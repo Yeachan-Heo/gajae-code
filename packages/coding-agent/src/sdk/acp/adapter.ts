@@ -467,7 +467,7 @@ export class AcpSdkAdapter {
 		return await this.#requestSession({
 			type: "control_request",
 			operation: "turn.prompt",
-			input: { ...(typeof params === "object" ? params : {}), text },
+			input: { ...(typeof params === "object" ? params : {}), text, holdAwaitedJobs: true },
 		});
 	}
 	/**

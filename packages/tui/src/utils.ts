@@ -522,18 +522,20 @@ export function visibleWidthRaw(str: string): number {
 
 	let tabCount = 0;
 	let isPureAscii = true;
+	let hasNonAscii = false;
 	for (let i = 0; i < str.length; i++) {
 		const code = str.charCodeAt(i);
 		if (code === 9) {
 			tabCount += 1;
 		} else if (code < 0x20 || code > 0x7e) {
 			isPureAscii = false;
+			if (code > 0x7f) hasNonAscii = true;
 		}
 	}
 	if (isPureAscii) {
 		return str.length + tabCount * (getCachedTabWidth() - 1);
 	}
-	const normalized = normalizeForWidth(str);
+	const normalized = hasNonAscii ? normalizeForWidth(str) : str;
 	const text = tabCount === 0 ? normalized : normalized.replaceAll("\t", " ".repeat(getCachedTabWidth()));
 	return nativeTuiUtils().visibleWidth(text, getCachedTabWidth());
 }
