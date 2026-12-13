@@ -237,6 +237,8 @@ describe("desktop authorization through the public SDK", () => {
 		// A local server needs no credential; a headless-only sign-in is not offered at all.
 		expect(providers.find(provider => provider.id === "ollama")?.methods?.keyless).toBe(true);
 		expect(providers.some(provider => provider.id === "openai-codex-device")).toBe(false);
+		// Its sign-in needs an OAuth client the app does not have, so the catalog keeps it out of the app.
+		expect(providers.some(provider => provider.id === "google-ai-ultra")).toBe(false);
 		// Catalog providers with neither a sign-in nor a stored key are still offered: local servers
 		// that need no credential (with their address form) and a provider set up outside the app.
 		for (const id of ["llama.cpp", "omlx", "rapid-mlx"]) {
@@ -480,7 +482,11 @@ describe("desktop authorization through the public SDK", () => {
 			errorCode: "credential_rebind_required",
 		});
 		// Nothing was written: the provider still uses the first key at the first address.
-		expect(h.owner.session.modelRegistry.authStorage.get("design-gateway")).toEqual({ type: "api_key", key: first });
+		expect(h.owner.session.modelRegistry.authStorage.get("design-gateway")).toEqual({
+			type: "api_key",
+			key: first,
+			origin: "https://gateway.example.invalid",
+		});
 		// The way out the app offers: the same add, confirmed.
 		expect(
 			await h.call<DesktopProviderSetupResult>("provider.custom.add", { ...moved, keepStoredKey: true }),
@@ -491,6 +497,7 @@ describe("desktop authorization through the public SDK", () => {
 		expect(h.owner.session.modelRegistry.authStorage.get("design-gateway")).toEqual({
 			type: "api_key",
 			key: second,
+			origin: "https://other-gateway.example.invalid",
 		});
 		const frames = JSON.stringify(h.frames);
 		expect(frames).not.toContain(first);
@@ -521,7 +528,11 @@ describe("desktop authorization through the public SDK", () => {
 		expect(
 			await h.call<DesktopProviderSetupResult>("provider.preset.add", { ...input, keepStoredKey: true }),
 		).toMatchObject({ provider: "litellm", credential: "stored" });
-		expect(registry.authStorage.get("litellm")).toEqual({ type: "api_key", key: input.apiKey });
+		expect(registry.authStorage.get("litellm")).toEqual({
+			type: "api_key",
+			key: input.apiKey,
+			origin: "https://litellm.example.invalid",
+		});
 		expect(await h.call<DesktopProviderEndpoint>("provider.endpoint.get", { provider: "litellm" })).toMatchObject({
 			values: { baseUrl: "https://litellm.example.invalid/v1" },
 			source: { baseUrl: "models.yml" },
@@ -610,6 +621,7 @@ describe("desktop authorization through the public SDK", () => {
 		expect(h.owner.session.modelRegistry.authStorage.get("design-dummy-key")).toEqual({
 			type: "api_key",
 			key: "Invalid",
+			origin: "http://127.0.0.1:9",
 		});
 		const unredacted = (response: DesktopFrame) =>
 			response.type === "response" && !response.ok ? response.error : "expected a refusal";
@@ -852,7 +864,11 @@ describe("desktop authorization through the public SDK", () => {
 			input: { flowId: admitted.id, promptId: prompt, value: key },
 		});
 		expect(complete).toEqual({ id: admitted.id, provider: "minimax-code", status: "complete" });
-		expect(h.owner.session.modelRegistry.authStorage.get("minimax-code")).toEqual({ type: "api_key", key });
+		expect(h.owner.session.modelRegistry.authStorage.get("minimax-code")).toEqual({
+			type: "api_key",
+			key,
+			origin: "https://api.minimax.io",
+		});
 		await expect(h.call("auth.cancel", { flowId: admitted.id })).rejects.toThrow();
 		const replacementFrameIndex = h.frames.length;
 		const next = await h.call<DesktopAuthState>("auth.login", { provider: "minimax-code" });
@@ -905,7 +921,11 @@ describe("desktop authorization through the public SDK", () => {
 		expect(h.frames).toContainEqual({ type: "auth", auth: failed });
 		expect(failed.url).toBeUndefined();
 		expect(failed.prompt).toBeUndefined();
-		expect(h.owner.session.modelRegistry.authStorage.get("minimax-code")).toEqual({ type: "api_key", key });
+		expect(h.owner.session.modelRegistry.authStorage.get("minimax-code")).toEqual({
+			type: "api_key",
+			key,
+			origin: "https://api.minimax.io",
+		});
 		expect(JSON.stringify(h.frames)).not.toContain(key);
 		expect(JSON.stringify(h.frames)).not.toContain("private-owner");
 	});
@@ -919,7 +939,11 @@ describe("desktop authorization through the public SDK", () => {
 			operation: "auth.apiKey.store",
 			input: { provider: "minimax-code", key },
 		});
-		expect(h.owner.session.modelRegistry.authStorage.get("minimax-code")).toEqual({ type: "api_key", key });
+		expect(h.owner.session.modelRegistry.authStorage.get("minimax-code")).toEqual({
+			type: "api_key",
+			key,
+			origin: "https://api.minimax.io",
+		});
 		const providers = await h.call<DesktopAuthProvider[]>("auth.providers");
 		expect(providers.find(provider => provider.id === "minimax-code")).toMatchObject({
 			configured: true,
@@ -945,6 +969,7 @@ describe("desktop authorization through the public SDK", () => {
 		expect(h.owner.session.modelRegistry.authStorage.get("minimax-code")).toEqual({
 			type: "api_key",
 			key: replacement,
+			origin: "https://api.minimax.io",
 		});
 		await expect(h.call("auth.setKey", { provider: "unknown-provider", key })).rejects.toThrow();
 		for (const secret of [key, replacement, "private-catalog-detail"])
@@ -985,7 +1010,11 @@ describe("desktop authorization through the public SDK", () => {
 			error: "The provider rejected the API key",
 			errorCode: "invalid_key",
 		});
-		expect(h.owner.session.modelRegistry.authStorage.get("minimax-code")).toEqual({ type: "api_key", key });
+		expect(h.owner.session.modelRegistry.authStorage.get("minimax-code")).toEqual({
+			type: "api_key",
+			key,
+			origin: "https://api.minimax.io",
+		});
 		for (const frame of h.frames)
 			if (frame.type === "auth") {
 				expect(frame.auth).not.toHaveProperty("stored");
