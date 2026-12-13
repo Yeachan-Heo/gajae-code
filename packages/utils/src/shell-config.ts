@@ -213,13 +213,19 @@ export function withoutProjectEnv(
 /**
  * What a gjc process that serves every directory (the SDK broker, a notification daemon)
  * or a session host inherits: only what the launching shell exported. It loads the
- * `.env` files that apply to it, so they keep their usual precedence there.
+ * `.env` files that apply to it, so they keep their usual precedence there. Such a
+ * process runs outside the project, so a relative agent directory is made absolute.
  */
 export function gjcChildInheritedEnv(
 	env: Record<string, string | undefined> = process.env,
 	childAgentDir: string = getAgentDir(),
 ): Record<string, string | undefined> {
-	return withoutUserFileEnv(withoutProjectEnv(env), childAgentDir);
+	const inherited = withoutUserFileEnv(withoutProjectEnv(env), childAgentDir);
+	for (const name of ["GJC_CODING_AGENT_DIR", "PI_CODING_AGENT_DIR"]) {
+		const directory = inherited[name];
+		if (directory && !path.isAbsolute(directory)) inherited[name] = path.resolve(childAgentDir);
+	}
+	return inherited;
 }
 
 /**

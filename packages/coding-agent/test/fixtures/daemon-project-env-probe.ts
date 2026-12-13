@@ -1,7 +1,7 @@
 /**
- * Runs in a directory with a project `.env`, moves to another directory as `/move` does, and
- * starts a Telegram and a Discord daemon there. The stand-in daemon is the executable named by
- * the first argument; it writes its environment to `<executable>.<telegram|discord>`.
+ * Runs in a directory with a project `.env` and starts a Telegram and a Discord daemon from the
+ * directory named by the second argument, the same one or another as after `/move`. The stand-in
+ * daemon is the executable named by the first argument; it reports to `<executable>.<telegram|discord>`.
  */
 import * as fs from "node:fs";
 import "@gajae-code/utils/env";

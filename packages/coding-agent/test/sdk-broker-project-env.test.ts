@@ -15,6 +15,7 @@ type Seen = Record<"launched" | "spawned" | "inherited" | "loaded", Env>;
 const PROBE = path.join(import.meta.dir, "fixtures", "broker-project-env-probe.ts");
 const HOST = path.join(import.meta.dir, "fixtures", "broker-project-env-host.ts");
 const DAEMON_PROBE = path.join(import.meta.dir, "fixtures", "daemon-project-env-probe.ts");
+const DAEMON_STANDIN = path.join(import.meta.dir, "fixtures", "daemon-project-env-standin.ts");
 const NAMES = /^(?:OPENAI_|PROBE_|NODE_OPTIONS$)/;
 const tempDirs: string[] = [];
 
@@ -117,37 +118,49 @@ describe.skipIf(process.platform === "win32")("the SDK broker and the .env of th
 	}, 60_000);
 });
 
-it.skipIf(process.platform === "win32")(
-	"gives a notification daemon started after a move only what the shell exported",
-	async () => {
-		const home = tempDir();
-		const agentDir = path.join(home, "agent");
-		const daemon = path.join(home, "daemon");
-		const cwd = tempDir();
-		fs.mkdirSync(agentDir);
-		fs.writeFileSync(path.join(cwd, ".env"), dotenv({ OPENAI_API_KEY: "project", PROBE_DIFFERENT: "project" }));
-		fs.writeFileSync(path.join(agentDir, ".env"), dotenv({ PROBE_USER: "user" }));
-		fs.writeFileSync(
-			daemon,
-			'#!/bin/sh\ncase "$*" in *discord*) kind=discord ;; *) kind=telegram ;; esac\nenv > "$0.tmp.$kind" && mv "$0.tmp.$kind" "$0.$kind"\n',
-			{ mode: 0o755 },
-		);
-		const env: Env = {};
-		for (const [key, value] of Object.entries(process.env)) {
-			if (value !== undefined && !NAMES.test(key)) env[key] = value;
-		}
-		Object.assign(env, { HOME: home, GJC_CODING_AGENT_DIR: agentDir, PROBE_DIFFERENT: "shell" });
-		const argv = [process.execPath, DAEMON_PROBE, daemon, tempDir(), agentDir];
-		const proc = Bun.spawn(argv, { cwd, env, stdout: "ignore", stderr: "pipe" });
-		const stderr = await new Response(proc.stderr).text();
-		if ((await proc.exited) !== 0) throw new Error(`probe failed: ${stderr}`);
-		for (const kind of ["telegram", "discord"]) {
-			const lines = fs.readFileSync(`${daemon}.${kind}`, "utf8").split("\n");
-			const seen = lines.map(line => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]);
-			expect(probed(Object.fromEntries(seen)), kind).toEqual({ PROBE_DIFFERENT: "shell" });
+describe.skipIf(process.platform === "win32")(
+	"the notification daemons and the .env of the project that starts them",
+	() => {
+		const AGENT_DIR = path.join("..", "home", "agent");
+		for (const [label, moved, exportedAgentDir] of [
+			["in that project", false, "absolute"],
+			["in that project with a relative agent directory", false, "relative"],
+			["after a move to another directory", true, "absolute"],
+		] as const) {
+			it(`start without it ${label}`, async () => {
+				const root = tempDir();
+				const cwd = path.join(root, "project");
+				const agentDir = path.join(root, "home", "agent");
+				const daemon = path.join(root, "daemon");
+				fs.mkdirSync(cwd);
+				fs.mkdirSync(agentDir, { recursive: true });
+				fs.writeFileSync(path.join(cwd, ".env"), dotenv({ OPENAI_API_KEY: "project", PROBE_DIFFERENT: "project" }));
+				fs.writeFileSync(path.join(agentDir, ".env"), dotenv({ PROBE_USER: "user" }));
+				fs.writeFileSync(daemon, `#!/bin/sh\nexec '${process.execPath}' '${DAEMON_STANDIN}' "$0" "$@"\n`, {
+					mode: 0o755,
+				});
+				const env: Env = {};
+				for (const [key, value] of Object.entries(process.env)) {
+					if (value !== undefined && !NAMES.test(key)) env[key] = value;
+				}
+				const named = exportedAgentDir === "relative" ? AGENT_DIR : agentDir;
+				Object.assign(env, {
+					HOME: path.join(root, "home"),
+					GJC_CODING_AGENT_DIR: named,
+					PROBE_DIFFERENT: "shell",
+				});
+				const argv = [process.execPath, DAEMON_PROBE, daemon, moved ? tempDir() : cwd, named];
+				const proc = Bun.spawn(argv, { cwd, env, stdout: "ignore", stderr: "pipe" });
+				const stderr = await new Response(proc.stderr).text();
+				if ((await proc.exited) !== 0) throw new Error(`probe failed: ${stderr}`);
+				for (const kind of ["telegram", "discord"]) {
+					const seen = JSON.parse(fs.readFileSync(`${daemon}.${kind}`, "utf8")) as { agentDir: string; env: Env };
+					expect(probed(seen.env), kind).toEqual({ PROBE_DIFFERENT: "shell", PROBE_USER: "user" });
+					expect(seen.agentDir, kind).toBe(agentDir);
+				}
+			}, 60_000);
 		}
 	},
-	60_000,
 );
 
 it("runs a compiled broker in the agent directory, away from the launching project", () => {

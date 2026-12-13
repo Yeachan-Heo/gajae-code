@@ -3116,7 +3116,13 @@ function defaultDaemonSpawn(
 			// Fall back to ignoring output if the log file cannot be opened.
 		}
 	}
-	const child = childProcessSpawn(command, args, { detached: opts.detached, stdio, env: gjcChildInheritedEnv() });
+	const child = childProcessSpawn(command, args, {
+		detached: opts.detached,
+		stdio,
+		// Every repository shares the daemon. In the starting project's directory it would load that `.env` itself.
+		...(opts.logPath ? { cwd: path.dirname(opts.logPath) } : {}),
+		env: gjcChildInheritedEnv(),
+	});
 	// Best-effort autostart: a spawn failure must never crash the host session.
 	child.on("error", () => undefined);
 	return { pid: child.pid, unref: () => child.unref() };
@@ -3241,7 +3247,7 @@ export async function spawnTelegramDaemonOwner(
 	const { command, args, runtime } = buildTelegramDaemonSpawnArgs({
 		execPath,
 		ownerId: provisionalAcquisition.ownerId,
-		agentDir,
+		agentDir: path.resolve(agentDir),
 		validationTestSupergroupChatId: input.validationTestSupergroupChatId,
 	});
 	const spawnImpl = deps.spawn ?? defaultDaemonSpawn;
