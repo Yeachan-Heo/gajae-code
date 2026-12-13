@@ -4,7 +4,7 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type Process, verifyOwnerOnlyPathSecurity } from "@gajae-code/natives";
-import { isRestrictiveSetting, startupProjectEnvSnapshot } from "@gajae-code/utils/env";
+import { restrictiveSetting, startupProjectEnvSnapshot } from "@gajae-code/utils/env";
 import { canonicalEnvKey, type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { nativeProcessBindings } from "@gajae-code/utils/native-process";
 import { hasMacOSMallocEnv, macOSMallocEnvUnsetArgs } from "../cli/malloc-env-guard";
@@ -813,11 +813,11 @@ const TMUX_EXPORTED_NAME = /(?<!\\)(?:\\\\)*"; export ([^\s=;]+);$/gm;
 /** A whole entry with a plain value. Its unescaped quotes cannot occur inside another value. */
 const TMUX_EXPORTED_PLAIN_VALUE = /^([^\s=;"]+)="([^"\\\n]*)"; export \1;$/gm;
 
-/** Names with a value that restricts, see `isRestrictiveSetting()`. */
+/** Names with a value that restricts, see `restrictiveSetting()`. */
 function tmuxRestrictiveNames(output: string): ReadonlySet<string> {
 	const names = new Set<string>();
 	for (const [, name, value] of output.matchAll(TMUX_EXPORTED_PLAIN_VALUE)) {
-		if (name && isRestrictiveSetting(name, value)) names.add(name);
+		if (name && restrictiveSetting(name, value) !== undefined) names.add(name);
 	}
 	return names;
 }
@@ -916,11 +916,12 @@ export function createGjcTmuxSession(
 				}
 			: {}),
 	};
-	// A running server does not take this launch's environment. Name its restrictions, none of
-	// which is secret, so that they also apply in the pane.
+	// A running server does not take this launch's environment, so assign its restrictions in
+	// the pane. `restrictiveSetting()` returns fixed words: the original could be a secret.
 	const restrictions: Record<string, string> = {};
 	for (const [name, value] of launch ? Object.entries(env) : []) {
-		if (value !== undefined && isRestrictiveSetting(name, value)) restrictions[name] = value;
+		const restriction = restrictiveSetting(name, value);
+		if (restriction !== undefined) restrictions[name] = restriction;
 	}
 	const childEnvironment: Record<string, string> = {
 		...restrictions,

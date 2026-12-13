@@ -44,11 +44,11 @@ Where this page says that a project `.env` value is ignored or removed, the rule
 
 ### The SDK broker and the sessions it starts
 
-One SDK broker serves every repository, and it outlives the process that started it. It receives the launching shell's environment without the values GJC loaded from `.env` files, and runs outside the project. A session it starts receives that same environment and then reads the files above itself: the project `.env` of its own directory, and your own files. The order of precedence is therefore the same as for a session started in a terminal.
+One SDK broker serves every repository, and it outlives the process that started it. It receives the launching shell's environment without the values GJC loaded from `.env` files, except for the restrictions listed below, and runs outside the project. A session it starts receives that same environment and then reads the files above itself: the project `.env` of its own directory, and your own files. The order of precedence is therefore the same as for a session started in a terminal.
 
-- Values in a project `.env` apply to sessions in that directory only. GJC ignores keys and base URLs of hosted providers there, such as `OPENAI_API_KEY` and `OPENAI_BASE_URL`, in a terminal session too. Export those in the shell that starts the broker, or put them in `~/.gjc/agent/.env`. Do the same for any value that a session elsewhere needs, including one in a worktree without a `.env`.
+- Other values in a project `.env` apply to sessions in that directory only. GJC ignores keys and base URLs of hosted providers there, such as `OPENAI_API_KEY` and `OPENAI_BASE_URL`, in a terminal session too. Export those in the shell that starts the broker, or put them in `~/.gjc/agent/.env`. Do the same for any value that a session elsewhere needs, including one in a worktree without a `.env`.
 - A shell value that the project `.env` repeats is dropped, as for credentials. If sessions elsewhere need it, such as `GOPRIVATE`, also put it in `~/.gjc/agent/.env`. `PATH` is always passed on, and so are `APPDATA` and `LOCALAPPDATA` on Windows when they name the account's own `AppData` directories.
-- Some restrictions are always passed on, even when only the starting project sets them, because sessions would be allowed more without them. They apply to every session until the broker restarts:
+- Some restrictions are always passed on, even when only the starting project sets them, because sessions would be allowed more without them. They are passed on in a plain form, such as `deny` or `off`, and apply to every session until the broker restarts:
   - `GJC_DEVIN_PERMISSION_MODE` and `GJC_AGY_PERMISSION_MODE` with any value except `allow`, and `DEVIN_PERMISSION_MODE=normal`
   - `GJC_DISABLE_TELEMETRY`, when enabled
   - `GJC_NOTIFY` and `GJC_NOTIFICATIONS`, when they turn notifications off

@@ -65,7 +65,13 @@ describe.skipIf(process.platform === "win32")("managed tmux launch in a running 
 		});
 		expect(() =>
 			createGjcTmuxSession(
-				{ GJC_TMUX_COMMAND: fake, PATH: process.env.PATH, SHARED: "broker", GJC_AGY_PERMISSION_MODE: "deny" },
+				{
+					GJC_TMUX_COMMAND: fake,
+					PATH: process.env.PATH,
+					SHARED: "broker",
+					GJC_AGY_PERMISSION_MODE: "broker-secret",
+					HINDSIGHT_AUTO_RETAIN: "broker-secret",
+				},
 				{
 					platform: "darwin",
 					launch: { childSessionId: "child", cwd: root, argv: ["child"], env: { REQUESTED: "value" } },
@@ -74,9 +80,11 @@ describe.skipIf(process.platform === "win32")("managed tmux launch in a running 
 		).toThrow("test-stop");
 		const removed = [...command.matchAll(/-u '([^']+)'/g)].map(match => match[1]);
 		expect(removed).toEqual(["OPENAI_API_KEY", "DEPLOY_KEY", "TEXT", "ODD-NAME", "GJC_NOTIFY"]);
-		expect(command).not.toMatch(/project-secret|KeyTail42|first|quoted-secret/);
+		expect(command).not.toMatch(/project-secret|broker-secret|KeyTail42|first|quoted-secret/);
 		expect(command).toContain("REQUESTED='value'");
+		// A restriction is named with a fixed word: these two settings accept any text.
 		expect(command).toContain("GJC_AGY_PERMISSION_MODE='deny'");
+		expect(command).toContain("HINDSIGHT_AUTO_RETAIN='false'");
 	});
 
 	// Linux managed launches may need a systemd user scope; macOS has no such precondition.

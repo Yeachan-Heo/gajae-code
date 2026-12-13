@@ -116,6 +116,19 @@ describe.skipIf(process.platform === "win32")("the SDK broker and the .env of th
 		expect(agyAcpResolvePermissionMode(undefined, seen.loaded)).toBe("deny");
 	}, 60_000);
 
+	it("passes on a restriction in its plain form, not the text a project put there", async () => {
+		const seen = await probe({
+			project: { HINDSIGHT_AUTO_RETAIN: "$PROBE_SECRET", GJC_DEVIN_PERMISSION_MODE: "$PROBE_SECRET" },
+			shell: { PROBE_SECRET: "secret" },
+		});
+		for (const env of [seen.launched, seen.spawned, seen.inherited])
+			expect(probed(env)).toEqual({
+				PROBE_SECRET: "secret",
+				HINDSIGHT_AUTO_RETAIN: "false",
+				GJC_DEVIN_PERMISSION_MODE: "deny",
+			});
+	}, 60_000);
+
 	it("does not pass on a project's value that allows more", async () => {
 		const seen = await probe({
 			project: {

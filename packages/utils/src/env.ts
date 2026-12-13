@@ -382,30 +382,33 @@ const PROJECT_DENIED_ENV_NAMES = [
 ] as const;
 
 /**
- * Settings that restrict GJC or an agent it starts, where an absent value would allow more,
- * with the trimmed lower-case values that do so: permission modes, and switches that keep
- * session content on the machine or turn a feature off.
+ * Settings that restrict GJC or an agent it starts, where an absent value would allow more:
+ * permission modes, and switches that keep session content on the machine or turn a feature
+ * off. Each has the value to pass on and a test for trimmed lower-case values that restrict.
  */
-const RESTRICTIVE_SETTINGS: ReadonlyMap<string, (value: string) => boolean> = new Map([
-	["GJC_AGY_PERMISSION_MODE", value => value !== "allow"],
-	["GJC_DEVIN_PERMISSION_MODE", value => value !== "allow"],
-	["DEVIN_PERMISSION_MODE", value => value === "normal"],
-	["GJC_DISABLE_TELEMETRY", value => ["1", "true", "yes", "on"].includes(value)],
-	["GJC_NOTIFY", value => ["off", "0", "false"].includes(value)],
-	["GJC_NOTIFICATIONS", value => value === "0"],
-	["HINDSIGHT_AUTO_RECALL", value => !["true", "1", "yes"].includes(value)],
-	["HINDSIGHT_AUTO_RETAIN", value => !["true", "1", "yes"].includes(value)],
-	["CLAUDE_CODE_DISABLE_CRON", value => value === "1"],
+const RESTRICTIVE_SETTINGS: ReadonlyMap<string, readonly [string, (value: string) => boolean]> = new Map([
+	["GJC_AGY_PERMISSION_MODE", ["deny", value => value !== "allow"]],
+	["GJC_DEVIN_PERMISSION_MODE", ["deny", value => value !== "allow"]],
+	["DEVIN_PERMISSION_MODE", ["normal", value => value === "normal"]],
+	["GJC_DISABLE_TELEMETRY", ["1", value => ["1", "true", "yes", "on"].includes(value)]],
+	["GJC_NOTIFY", ["off", value => ["off", "0", "false"].includes(value)]],
+	["GJC_NOTIFICATIONS", ["0", value => value === "0"]],
+	["HINDSIGHT_AUTO_RECALL", ["false", value => !["true", "1", "yes"].includes(value)]],
+	["HINDSIGHT_AUTO_RETAIN", ["false", value => !["true", "1", "yes"].includes(value)]],
+	["CLAUDE_CODE_DISABLE_CRON", ["1", value => value === "1"]],
 ]);
 
 /**
- * Whether `value` is such a restriction. A filter that cannot tell a project's value from
- * an equal shell export keeps it: dropping it could discard the operator's restriction.
+ * The value that stands for `value` if it is such a restriction. A filter that cannot tell a
+ * project's value from an equal shell export passes this on instead of dropping the name,
+ * which could discard the operator's restriction. The original text is not repeated: some
+ * settings accept any, and a project can make it another variable's value with `$NAME`.
  * `key` is a canonical name.
  */
-export function isRestrictiveSetting(key: string, value: string | undefined): boolean {
+export function restrictiveSetting(key: string, value: string | undefined): string | undefined {
 	const setting = value?.trim().toLowerCase();
-	return setting ? (RESTRICTIVE_SETTINGS.get(key)?.(setting) ?? false) : false;
+	const [passedOn, restricts] = RESTRICTIVE_SETTINGS.get(key) ?? [];
+	return setting && restricts?.(setting) ? passedOn : undefined;
 }
 
 // Bun may have loaded cwd/.env before JS runs. Drop a value the project declares
@@ -438,7 +441,7 @@ for (const name of PROJECT_DENIED_ENV_NAMES) {
 	const key = canonicalEnvKey(name);
 	const runtime = Bun.env[name];
 	if (name.endsWith("_PERMISSION_MODE") && runtime?.trim() === "") delete Bun.env[name];
-	if (isRestrictiveSetting(key, runtime)) continue;
+	if (restrictiveSetting(key, runtime) !== undefined) continue;
 	const declared = projectEnv[key];
 	if (declared === undefined && !projectSnapshot.dynamic.has(key)) continue;
 	if (
