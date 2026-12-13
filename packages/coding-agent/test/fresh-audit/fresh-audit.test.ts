@@ -2,9 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout, vi } fr
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { CompactionCancelledError, type CompactionResult } from "@gajae-code/agent-core/compaction";
 import { registerCustomApi, unregisterCustomApis } from "@gajae-code/ai";
 import type { AssistantMessage, ImageContent } from "@gajae-code/ai/core";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
+import { Container, Spacer } from "@gajae-code/tui";
 import { TempDir } from "@gajae-code/utils";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
@@ -41,7 +43,10 @@ import { createSecretObfuscator, SecretObfuscator } from "../../src/secrets";
 import { AgentSession, type AgentSessionEvent } from "../../src/session/agent-session";
 import { ArtifactManager } from "../../src/session/artifacts";
 import { AuthStorage } from "../../src/session/auth-storage";
-import { ManagedSessionDescendantStore } from "../../src/session/internal/managed-session-storage";
+import {
+	ManagedCommittedMutationError,
+	ManagedSessionDescendantStore,
+} from "../../src/session/internal/managed-session-storage";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "../../src/session/messages";
 import { SessionManager } from "../../src/session/session-manager";
 import {
@@ -756,20 +761,22 @@ function freshAuditCommandView(
 	ctx: Pick<TestSessionContext, "session" | "sessionManager">,
 	choose: (options: string[]) => string | undefined | Promise<string | undefined>,
 ) {
-	const container = () => ({ addChild: vi.fn(), clear: vi.fn() });
 	const showHookSelector = vi.fn(async (_title: string, options: string[]) => choose(options));
 	const ctxView = {
 		session: ctx.session,
 		sessionManager: ctx.sessionManager,
 		ui: { requestRender: vi.fn(), resetViewportAnchorIntent: vi.fn() },
 		editor: { onEscape: vi.fn() },
-		statusContainer: container(),
-		chatContainer: container(),
+		statusContainer: new Container(),
+		chatContainer: { addChild: vi.fn() },
+		statusLine: { invalidate: vi.fn() },
 		showError: vi.fn(),
 		showStatus: vi.fn(),
 		showWarning: vi.fn(),
 		showHookSelector,
 		rebuildChatFromMessages: vi.fn(),
+		updateEditorTopBorder: vi.fn(),
+		flushCompactionQueue: vi.fn(async () => {}),
 	};
 	return { ...ctxView, command: new CommandController(ctxView as unknown as InteractiveModeContext) };
 }
@@ -1344,6 +1351,8 @@ describe("fresh-audit publication and sharing", () => {
 			settings: ctx.session.settings,
 			skillCommands: new Map(),
 			withLocalSubmission: (_text: string, send: () => Promise<void>) => send(),
+			updatePendingMessagesDisplay: vi.fn(),
+			ui: { requestRender: vi.fn() },
 		} as unknown as InteractiveModeContext;
 		await new InputController(tui).handleFollowUp();
 		expect(lastSkillPrompt()).toMatchObject({ details: { name: skillName } });
@@ -1937,6 +1946,174 @@ describe("fresh-audit publication and sharing", () => {
 		expect(mock.calls).toHaveLength(2);
 	});
 
+	it("routes global Escape to the newer audit before cancelling manual compaction", async () => {
+		await submit();
+		setThemeInstance(await loadTestTheme());
+		const tui = view(options => options[1]);
+		const listeners: ((key: string) => { consume?: boolean } | undefined)[] = [];
+		Object.assign(tui.ui, {
+			addInputListener: (listener: (typeof listeners)[number]) => {
+				listeners.push(listener);
+				return () => listeners.splice(listeners.indexOf(listener), 1);
+			},
+		});
+		Object.assign(tui.editor, {
+			setActionKeys: vi.fn(),
+			clearCustomKeyHandlers: vi.fn(),
+			setCustomKeyHandler: vi.fn(),
+		});
+		Object.assign(tui, {
+			hasActiveBtw: () => false,
+			keybindings: {
+				getKeys: (name: string) => (name === "app.interrupt" ? ["escape"] : []),
+				formatKeyHint: () => "",
+			},
+		});
+		new InputController(tui as unknown as InteractiveModeContext).setupKeyHandlers();
+		const refresh = vi.fn();
+		Object.assign(tui, { locallySubmittedUserSignatures: new Set(), updatePendingMessagesDisplay: refresh });
+		const pressEscape = () => {
+			expect(listeners.some(listener => listener("\x1b")?.consume)).toBe(true);
+		};
+		const pending = Promise.withResolvers<CompactionResult>();
+		const entered = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<void>();
+		beforeCriticReply = async () => {
+			entered.resolve();
+			await resume.promise;
+		};
+		const compact = vi.spyOn(ctx.session, "compact").mockImplementation(() => pending.promise);
+		const abort = vi.spyOn(ctx.session, "abort").mockImplementation(async () => {
+			pending.reject(new CompactionCancelledError());
+		});
+		const abortCompaction = vi.spyOn(ctx.session, "abortCompaction");
+		const running = tui.command.handleCompactCommand();
+		expect(compact).toHaveBeenCalledTimes(1);
+		Object.defineProperty(ctx.session, "isCompacting", { value: true, configurable: true });
+		const audit = tui.command.handleFreshAuditCommand("");
+		try {
+			await Promise.race([entered.promise, audit]);
+			pressEscape();
+			expect(abort).not.toHaveBeenCalled();
+			expect(abortCompaction).not.toHaveBeenCalled();
+			expect(refresh).not.toHaveBeenCalled();
+			resume.resolve();
+			await audit;
+			expect(tui.showError).toHaveBeenCalledWith("Fresh audit cancelled");
+			noPublication();
+			pressEscape();
+			expect(abort).toHaveBeenCalledTimes(1);
+			expect(abort).toHaveBeenCalledWith(expect.objectContaining({ cause: "user_interrupt" }));
+			expect(refresh).toHaveBeenCalledTimes(1);
+			await expect(running).resolves.toBe("cancelled");
+		} finally {
+			Reflect.deleteProperty(ctx.session, "isCompacting");
+			resume.resolve();
+			pending.reject(new CompactionCancelledError());
+			await Promise.allSettled([audit, running]);
+		}
+	});
+
+	it.each([
+		["audit", "audit"],
+		["audit", "compact"],
+		["compact", "audit"],
+		["compact", "compact"],
+	] as const)("keeps the surviving command's loader and Escape (%s starts first, %s finishes first)", async (startsFirst, finishesFirst) => {
+		await submit();
+		setThemeInstance(await loadTestTheme());
+		const entered = { audit: Promise.withResolvers<void>(), compact: Promise.withResolvers<void>() };
+		const resumeAudit = Promise.withResolvers<void>();
+		beforeCriticReply = async () => {
+			entered.audit.resolve();
+			await resumeAudit.promise;
+		};
+		const compactResult = Promise.withResolvers<CompactionResult>();
+		const summary = {
+			summary: "Compacted history",
+			firstKeptEntryId: ctx.sessionManager.getLeafId()!,
+			tokensBefore: 10,
+		};
+		vi.spyOn(ctx.session, "compact").mockImplementation(() => {
+			entered.compact.resolve();
+			return compactResult.promise;
+		});
+		const abortCompaction = vi.spyOn(ctx.session, "abortCompaction").mockImplementation(() => {
+			compactResult.reject(new CompactionCancelledError());
+		});
+		const tui = view(options => options[1]);
+		const originalEscape = tui.editor.onEscape;
+		originalEscape.mockImplementation(() => ctx.session.abortCompaction());
+		const unrelatedStatus = new Spacer(1);
+		tui.statusContainer.addChild(unrelatedStatus);
+		const start = {
+			audit: () => tui.command.handleFreshAuditCommand(""),
+			compact: () => tui.command.handleCompactCommand(),
+		};
+		const startsSecond = startsFirst === "audit" ? "compact" : "audit";
+		const first = start[startsFirst]();
+		let second: Promise<unknown> | undefined;
+		try {
+			await Promise.race([entered[startsFirst].promise, first]);
+			const firstEscape = tui.editor.onEscape;
+			const firstLoader = tui.statusContainer.children[1];
+			expect(firstEscape).not.toBe(originalEscape);
+			expect(firstLoader).toBeDefined();
+
+			second = start[startsSecond]();
+			await Promise.race([entered[startsSecond].promise, second]);
+			const secondEscape = tui.editor.onEscape;
+			const secondLoader = tui.statusContainer.children[2];
+			expect(secondEscape).not.toBe(firstEscape);
+			expect(secondLoader).toBeDefined();
+			expect(tui.statusContainer.children).toEqual([unrelatedStatus, firstLoader, secondLoader]);
+
+			const finishesInStartOrder = startsFirst === finishesFirst;
+			const completed = finishesInStartOrder ? first : second;
+			const surviving = finishesInStartOrder ? second : first;
+			if (finishesFirst === "audit") {
+				resumeAudit.resolve();
+				await completed;
+				expect(tui.showStatus).toHaveBeenCalledWith(expect.stringContaining("Fresh audit saved"));
+			} else if (finishesInStartOrder) {
+				compactResult.reject(new Error("compaction fixture failed"));
+				await expect(completed).resolves.toBe("failed");
+				expect(tui.showError).toHaveBeenCalledWith(expect.stringContaining("compaction fixture failed"));
+			} else {
+				compactResult.resolve(summary);
+				await expect(completed).resolves.toBe("ok");
+			}
+			expect(tui.statusContainer.children).toEqual([
+				unrelatedStatus,
+				finishesInStartOrder ? secondLoader : firstLoader,
+			]);
+			expect(tui.editor.onEscape).toBe(finishesInStartOrder ? secondEscape : firstEscape);
+
+			tui.editor.onEscape();
+			if (finishesFirst === "audit") {
+				await expect(surviving).resolves.toBe("cancelled");
+				expect(abortCompaction).toHaveBeenCalledTimes(1);
+				expect(tui.showError).toHaveBeenCalledWith("Compaction cancelled");
+			} else {
+				resumeAudit.resolve();
+				await surviving;
+				expect(abortCompaction).not.toHaveBeenCalled();
+				expect(tui.showError).toHaveBeenCalledWith("Fresh audit cancelled");
+				expect(tui.showHookSelector).not.toHaveBeenCalled();
+				noPublication();
+			}
+			expect(tui.statusContainer.children).toEqual([unrelatedStatus]);
+			expect(tui.editor.onEscape).toBe(originalEscape);
+			originalEscape.mockReset();
+			tui.editor.onEscape();
+			expect(originalEscape).toHaveBeenCalledTimes(1);
+		} finally {
+			resumeAudit.resolve();
+			compactResult.resolve(summary);
+			await Promise.allSettled([first, second]);
+		}
+	});
+
 	it("refuses a blocked request image before dispatch but delivers it when the policy permits", async () => {
 		await submit(true);
 		ctx.session.settings.set("images.blockImages", true);
@@ -2103,15 +2280,22 @@ describe("fresh-audit publication and sharing", () => {
 		expect(JSON.stringify(mock.calls.at(-1)?.context.messages)).not.toContain(VERDICT.premise_assessment);
 	});
 
-	it("reports a share the transcript failed to persist as not shared", async () => {
+	it.each([
+		["before writing", false],
+		["after committing", true],
+	] as const)("reports blocked turns and unconfirmed share persistence when the append fails %s", async (_phase, committed) => {
 		await submit();
 		setThemeInstance(await loadTestTheme());
-		const failure = new Error("uncertain write");
+		const failure = committed
+			? new ManagedCommittedMutationError("append", new Error("identity_changed_after_write"))
+			: new Error("uncertain write");
+		const appendExpected = ManagedSessionDescendantStore.prototype.appendExpectedIdentitySync;
 		let append: { mockRestore(): void } | undefined;
 		const tui = view(options => {
 			append = vi
 				.spyOn(ManagedSessionDescendantStore.prototype, "appendExpectedIdentitySync")
-				.mockImplementation(() => {
+				.mockImplementationOnce(function (this: ManagedSessionDescendantStore, ...args) {
+					if (committed) appendExpected.apply(this, args);
 					throw failure;
 				});
 			return options[0];
@@ -2123,19 +2307,34 @@ describe("fresh-audit publication and sharing", () => {
 		}
 		const [audit] = auditEntries(ctx.session);
 		expect(ctx.sessionManager.getLatchedPersistenceFailure()).toBe(failure);
-		expect(tui.showError).toHaveBeenCalledWith(expect.stringMatching(/^Could not share .*now refuses new turns/));
-		expect(tui.showError.mock.calls.flat().join("\n")).toContain(audit.artifact);
-		// What the report says matches what the next turn does: it is refused.
+		expect(tui.showError).toHaveBeenCalledWith(
+			expect.stringContaining(
+				`New turns are blocked. Persistence of the share for ${audit.artifact} is unconfirmed`,
+			),
+		);
+		const callsBefore = mock.calls.length;
 		await expect(ctx.session.prompt("Apply the suggested fix")).rejects.toBe(failure);
-		expect(JSON.stringify(mock.calls.at(-1)?.context.messages ?? [])).not.toContain(VERDICT.premise_assessment);
-		// The reloaded transcript holds no share, and the audit stays loadable.
+		expect(mock.calls).toHaveLength(callsBefore);
+		const transcript = ctx.sessionManager.getSessionFile();
+		if (!transcript) throw new Error("Missing transcript for the audit share");
+		const shareOnDisk = (await Bun.file(transcript).text()).includes(
+			`"customType":"${FRESH_AUDIT_SHARED_MESSAGE_TYPE}"`,
+		);
+		expect(shareOnDisk).toBe(committed);
+		// Recover by reloading the actual transcript, not by inspecting the already-updated agent context.
 		await ctx.sessionManager.recoverPersistenceFailure();
 		expect(ctx.sessionManager.getLatchedPersistenceFailure()).toBeUndefined();
-		expect(
-			ctx.sessionManager
-				.getBranch()
-				.some(entry => entry.type === "custom_message" && entry.customType === FRESH_AUDIT_SHARED_MESSAGE_TYPE),
-		).toBe(false);
+		const shares = ctx.sessionManager
+			.getBranch()
+			.filter(entry => entry.type === "custom_message" && entry.customType === FRESH_AUDIT_SHARED_MESSAGE_TYPE);
+		expect(shares).toHaveLength(committed ? 1 : 0);
+		if (committed) {
+			expect(shares[0]).toMatchObject({
+				content: expect.stringContaining(audit.artifact),
+				display: true,
+				attribution: "user",
+			});
+		}
 		expect((await loadFreshAuditRecord(ctx.session, audit.artifact)).bundleHash).toBe(audit.bundleHash);
 	});
 
