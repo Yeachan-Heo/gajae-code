@@ -1668,6 +1668,7 @@ export class SessionRouter {
 		if (listing.warnings.some(warning => warningAffectsSession(warning, indexed.sessionId))) return null;
 		const current = listing.sessions.find(session => session.sessionId === indexed.sessionId);
 		if (!current || !sameIndexedAuthority(indexed, current)) return null;
+		if (this.#excludeNotificationsOptOut && current.notificationsOptOut !== false) return null;
 		return { endpoint, identity: provenIdentity };
 	}
 
@@ -2494,6 +2495,26 @@ export class SessionRouter {
 		);
 	}
 
+	// Consent can change without replacing the SDK endpoint. Check after any
+	// publication/queue wait, before either provider hook sees the frame.
+	async #checkNotificationConsent(attached: AttachedSession): Promise<boolean> {
+		try {
+			await this.#index.refreshIfChanged();
+			const { sessions, warnings } = this.#index.listSessions(undefined, new Set([attached.sessionId]));
+			const current = sessions.find(session => session.sessionId === attached.sessionId);
+			if (
+				current?.notificationsOptOut === false &&
+				sameIndexedAuthority(attached.indexed, current) &&
+				!warnings.some(warning => warningAffectsSession(warning, attached.sessionId))
+			)
+				return this.#attachmentLive(attached);
+		} catch (error) {
+			logger.warn(`SDK notification consent check failed: ${String(error)}`);
+		}
+		if (this.#attachmentLive(attached)) await this.#retireAttachment(attached);
+		return false;
+	}
+
 	async #deliverOutOfBandFrame(attached: AttachedSession, frame: Record<string, unknown>): Promise<void> {
 		if (!this.#attachmentLive(attached)) return;
 		if (!attached.published) {
@@ -2503,6 +2524,7 @@ export class SessionRouter {
 		const correlated = this.#correlateFrame(frame);
 		if (!correlated) return;
 		if (correlated.sessionId !== undefined && correlated.sessionId !== attached.sessionId) return;
+		if (this.#excludeNotificationsOptOut && !(await this.#checkNotificationConsent(attached))) return;
 		const notificationFrame = coordinateFreeRouterFrame(correlated);
 		this.#dispatchNotificationFrame(attached, notificationFrame);
 		void Promise.resolve(this.#deps.onFrame?.(attached.capability, notificationFrame)).catch(error =>
@@ -2546,6 +2568,7 @@ export class SessionRouter {
 						return;
 					}
 				}
+				if (this.#excludeNotificationsOptOut && !(await this.#checkNotificationConsent(attached))) return;
 				const publicationId =
 					seq !== undefined && outerGeneration !== undefined
 						? `${attached.sessionId}:${outerGeneration}:${seq}`

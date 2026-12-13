@@ -196,8 +196,7 @@ describe("notification opt-out suppression (#8383)", () => {
 		const regOptedOut = reopened.findHostRegistration("sess-opted-out", 1, process.pid);
 		const regNormal = reopened.findHostRegistration("sess-normal", 1, process.pid);
 		expect(regOptedOut?.notificationsOptOut).toBe(true);
-		// A detached pre-filter daemon accepts only v1/v4 events.
-		expect(registration.version).toBeGreaterThan(4);
+		expect(registration.version).toBe(4);
 		expect(regNormal?.notificationsOptOut).toBe(false);
 	});
 
@@ -269,6 +268,54 @@ describe("notification opt-out suppression (#8383)", () => {
 		} finally {
 			await notificationRouter.stop();
 			await defaultRouter.stop();
+		}
+	});
+
+	test("revocation blocks activity on an existing attachment before the next reconciliation", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-optout-revoke-"));
+		tempDirs.push(root);
+		const agentDir = path.join(root, ".gjc", "agent");
+		const sessionId = "sess-revoke";
+		const index = await new SessionIndex(agentDir).open();
+		const registration = {
+			type: "host_registered" as const,
+			sessionId,
+			locator: await resolveSessionLocator(root, path.join(root, ".gjc", "state")),
+			endpointGeneration: 1,
+			pid: process.pid,
+			...(await seedEndpoint(root, sessionId)),
+		};
+		await index.append({ ...registration, notificationsOptOut: false });
+		const client = createFakeRouterClient(sessionId);
+		const deliveries: string[] = [];
+		let removed = false;
+		const router = new SessionRouter({
+			agentDir,
+			observer: true,
+			excludeNotificationsOptOut: true,
+			deps: {
+				createClient: async () => client,
+				onFrame: (_, frame) => {
+					if (frame.body.type === "activity") deliveries.push("provider");
+				},
+				onNotificationFrame: (_, frame) => {
+					if (frame.body.type === "activity") deliveries.push("notification");
+				},
+				onSessionRemoved: () => {
+					removed = true;
+				},
+			},
+		});
+		try {
+			await router.start();
+			client.send({});
+			await waitFor(() => deliveries.length === 2, 1000, "eligible activity");
+			await index.append({ ...registration, notificationsOptOut: true });
+			client.send({});
+			await waitFor(() => removed, 1000, "revoked attachment retirement");
+			expect(deliveries.sort()).toEqual(["notification", "provider"]);
+		} finally {
+			await router.stop();
 		}
 	});
 
