@@ -18065,6 +18065,14 @@ export class SessionManager {
 			writeTerminalBreadcrumb(this.cwd, this.#sessionFile);
 			this.#readOnlyResume = false;
 		}
+		// Selection rebuilds the resident index, but its metadata extends the current branch.
+		// Advance the leaf as an append so the store swap doesn't invalidate waiting submissions.
+		let appendLeaf = this.#leafId;
+		for (const entry of stage.appendEntries) {
+			if (entry.parentId !== appendLeaf) break;
+			appendLeaf = entry.id;
+		}
+		if (appendLeaf === transition.index.leafId) this.#leafId = appendLeaf;
 		if (!stage.boundedCold) {
 			this.#commitResidentTextStoreTransition(transition);
 			return { kind: "promoted" };
