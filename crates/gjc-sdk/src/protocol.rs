@@ -1232,6 +1232,10 @@ pub mod capabilities {
 	/// Live + finalized turn streaming, including turns owned by another
 	/// submission or typed in the host's terminal.
 	pub const TURN_STREAM: &str = "turn_stream";
+	/// Opt-in delta-only streaming updates (`message_update` omits cumulative
+	/// `message.content` and `assistantMessageEvent.partial` snapshots while
+	/// keeping deltas, terminal `done`/`error`, and `message_end` intact).
+	pub const TURN_STREAM_COMPACT_V1: &str = "turn_stream_compact_v1";
 	/// Non-demanding observer: the connection does not keep a detached host
 	/// alive. Content delivery is gated on `TURN_STREAM` alone.
 	pub const SESSION_HOST_OBSERVER_V1: &str = "session_host_observer_v1";
@@ -1245,6 +1249,8 @@ pub mod capabilities {
 	pub const INBOUND_ACK: &str = "inbound_ack";
 	/// Application-level client ping/server pong.
 	pub const CLIENT_PING_PONG: &str = "client_ping_pong";
+	/// Host supports fenced idle release without signal escalation.
+	pub const SESSION_RELEASE_IDLE_V1: &str = "session.release_idle.v1";
 	/// Daemon-owned session lifecycle control (create/close/resume ingress).
 	pub const SESSION_LIFECYCLE: &str = "session_lifecycle";
 	/// Replayable readiness signal for late-connecting clients.
@@ -1269,6 +1275,12 @@ pub mod capabilities {
 	pub const AWAITING_INPUT_V1: &str = "awaiting_input_v1";
 	/// Ephemeral side-turn request, cancellation, and terminal result frames.
 	pub const EPHEMERAL_TURN_V1: &str = "ephemeral_turn_v1";
+	/// Transport support for private parent enrollment verification, not
+	/// authority. Advertised only with a live raw frame consumer.
+	pub const PARENT_CAPABILITY_VERIFY_V1: &str = "parent_capability_verify_v1";
+	/// Private, credential-free inherited context installation on the owning
+	/// connection. Advertised only with a live raw frame consumer.
+	pub const INHERITED_CONTEXT_INSTALL_V1: &str = "inherited_context_install_v1";
 }
 
 #[cfg(test)]

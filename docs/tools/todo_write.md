@@ -9,7 +9,7 @@
   - `packages/coding-agent/src/tools/descriptors.ts` — registers the tool and gates availability on `todo.enabled`.
   - `packages/coding-agent/src/modes/controllers/event-controller.ts` — updates the visible todo UI on tool completion.
   - `packages/coding-agent/src/session/agent-session.ts` — stores cached phases, auto-clears done/dropped tasks, emits failure reminders.
-  - `packages/coding-agent/src/modes/controllers/todo-command-controller.ts` — `/todo` command path, custom-entry persistence, transcript reminder injection.
+  - `packages/coding-agent/src/modes/controllers/todo-command-controller.ts` — handler for a `/todo` command that is no longer registered (dropped from `builtin-registry.ts` in #35; nothing calls `handleTodoCommand()`), so its custom-entry persistence and reminder injection never run.
   - `packages/coding-agent/src/tools/render-utils.ts` — collapsed-preview cap for renderer trees.
 
 ## Inputs
@@ -103,7 +103,7 @@ Normalization then re-applies the single-active-task rule after the full op batc
 - `init` discards previous phases entirely.
 
 ### Markdown round-trip helpers
-The same file also exposes non-tool helpers used by `/todo`:
+The same file also exposes non-tool helpers. Only the unreachable `/todo` handlers call them:
 - `phasesToMarkdown(...)` serializes phases as headings plus checklist items (`[ ]`, `[/]`, `[x]`, `[-]`) with blockquote note bodies.
 - `markdownToPhases(...)` parses that format, defaults orphan tasks into a `Todos` phase, accepts `>` as an `in_progress` marker and `~` as `abandoned`, and runs the same normalization step.
 
@@ -158,7 +158,7 @@ The same file also exposes non-tool helpers used by `/todo`:
 - `storage: "session"` means the session has a session-file backing; it does not mean this tool wrote a durable custom entry.
 - Reload persistence differs by path:
   - plain `todo_write` calls survive in transcript tool-result details;
-  - `/todo` command edits additionally append `customType: "user_todo_edit"` entries and inject a visible-to-model `<system-reminder>` developer message describing the manual edit.
-- On session resume, `AgentSession.#syncTodoPhasesFromBranch()` strips `completed` and `abandoned` tasks before restoring the cached list. The `/todo` command works around that by reading the latest transcript/custom-entry state so historical done/dropped tasks still appear to the user.
+  - `customType: "user_todo_edit"` entries are still read back when the todo state is rebuilt from a transcript, but nothing writes them now: only the unreachable `/todo` handlers appended them (with a visible-to-model `<system-reminder>` describing the manual edit).
+- On session resume, `AgentSession.#syncTodoPhasesFromBranch()` strips `completed` and `abandoned` tasks before restoring the cached list. The unreachable `/todo` handler worked around that by reading the latest transcript/custom-entry state so historical done/dropped tasks still appeared to the user.
 - Tool availability is gated by `todo.enabled`, and the registry excludes it when `includeYield` is enabled (`packages/coding-agent/src/tools/descriptors.ts`).
 - Subagents do not inherit `todo_write`; `packages/coding-agent/src/task/executor.ts` filters it out as a parent-owned tool.

@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.22.5] - 2026-12-07
+
+### Changed
+
+- `pruneFileLock` answers `in_use` with the new code `proc_hides_processes` for a `/proc` mounted with `hidepid=`/`subset=pid`, which it previously reported as `process_list_unreadable`. `process_list_unreadable` now means only that the process list could not be read.
+
+### Removed
+
+- Removed hashline-related test fixtures and native binding declarations for hashline edit mode.
+
 ## [0.22.4] - 2026-12-04
 
 ### Added

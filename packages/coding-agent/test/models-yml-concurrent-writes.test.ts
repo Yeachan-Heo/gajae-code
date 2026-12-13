@@ -57,18 +57,19 @@ describe("concurrent models.yml writers", () => {
 	});
 
 	it("keeps a profile saved while provider setup is committing", async () => {
-		// Pause provider setup at its atomic rename, inside the models.yml lock and after its read.
+		// Pause provider setup at its temporary file, inside the models.yml lock and after its read.
 		const entered = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		const rename = fs.rename;
-		const renameSpy = spyOn(fs, "rename").mockImplementation(async (from, to) => {
-			if (to === modelsPath) {
+		const open = fs.open;
+		const openSpy = spyOn(fs, "open").mockImplementation(async (file, flags, mode) => {
+			const name = path.basename(String(file));
+			if (name.startsWith(".models.yml.") && name.endsWith(".tmp")) {
 				entered.resolve();
 				await release.promise;
 			}
-			return rename(from, to);
+			return open(file, flags, mode);
 		});
-		restore.push(() => renameSpy.mockRestore());
+		restore.push(() => openSpy.mockRestore());
 		const adding = addProvider();
 		await entered.promise;
 		const saving = registry.saveCustomModelProfile("during-setup", profile);
@@ -155,6 +156,58 @@ describe("concurrent models.yml writers", () => {
 		expect(failure).toBeInstanceOf(Error);
 		expect((failure as Error).message).toBe("Model settings are being saved; try again in a moment.");
 		expect((failure as Error).message).not.toContain(dir);
+	});
+
+	it("distinguishes persistent models.yml lock failures from contention without leaking paths", async () => {
+		const persistentCases = [
+			(filePath: string) =>
+				new fileLock.FileLockAcquireError(
+					filePath,
+					`${filePath}.lock`,
+					50,
+					`orphan transition retained at ${filePath}.lock.removing`,
+					"orphan_transition",
+					`${filePath}.lock.removing`,
+				),
+			(filePath: string) =>
+				new fileLock.FileLockAcquireError(
+					filePath,
+					`${filePath}.lock`,
+					50,
+					"dead owner",
+					"acquire_timeout",
+					undefined,
+					{
+						outcome: "cleanup_failed",
+						message: "refused by host",
+						manualCleanupCommand: `rm -rf -- '${filePath}.lock'`,
+					},
+				),
+		];
+		for (const makeError of persistentCases) {
+			const lock = spyOn(fileLock, "withFileLock").mockImplementationOnce(async filePath => {
+				throw makeError(filePath);
+			});
+			restore.push(() => lock.mockRestore());
+			const failure = await registry.saveCustomModelProfile("stuck", profile).catch((error: unknown) => error);
+			expect(failure).toBeInstanceOf(Error);
+			const message = (failure as Error).message;
+			expect(message).toBe(
+				"Model settings are locked by a process that didn't finish; retrying won't help until that lock is cleaned up.",
+			);
+			for (const leaked of [dir, ".lock", "orphan_transition", "refused by host", "rm -rf"]) {
+				expect(message).not.toContain(leaked);
+			}
+		}
+
+		// Ordinary contention still produces the retryable message.
+		const contentionLock = spyOn(fileLock, "withFileLock").mockImplementationOnce(async filePath => {
+			throw new fileLock.FileLockAcquireError(filePath, `${filePath}.lock`, 50, "peer");
+		});
+		restore.push(() => contentionLock.mockRestore());
+		const contention = await registry.saveCustomModelProfile("contended", profile).catch((error: unknown) => error);
+		expect(contention).toBeInstanceOf(Error);
+		expect((contention as Error).message).toBe("Model settings are being saved; try again in a moment.");
 	});
 
 	describe("relative models path", () => {

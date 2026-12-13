@@ -15,6 +15,7 @@ import {
 	ModelProfileUnknownProviderError,
 	materializeActiveModelProfileAssignment,
 	materializeActiveModelProfileAssignments,
+	type PrepareModelProfileActivationOptions,
 	prepareModelProfileActivation,
 	publishPreparedModelProfileActivation,
 	resolveMaterializationProfileIdentity,
@@ -152,6 +153,11 @@ function fakeRegistry(options?: { missingProviders?: string[]; profiles?: ModelP
 				minLevel: ThinkingLevel.Low,
 				maxLevel: ThinkingLevel.XHigh,
 			}),
+			model("anthropic", "claude-fable-5-2", {
+				mode: "effort",
+				minLevel: ThinkingLevel.Low,
+				maxLevel: ThinkingLevel.XHigh,
+			}),
 			model("anthropic", "claude-sonnet-5"),
 			model("anthropic", "claude-sonnet-5-5"),
 			model("anthropic", "claude-opus-4-6", {
@@ -160,8 +166,10 @@ function fakeRegistry(options?: { missingProviders?: string[]; profiles?: ModelP
 				maxLevel: ThinkingLevel.XHigh,
 			}),
 			model("opencode-go", "deepseek-v4-pro"),
+			model("opencode-go", "deepseek-v4.1-flash"),
 			model("opencode-go", "kimi-k3"),
 			model("opencode-go", "mimo-v2.5-pro"),
+			model("opencode-go", "mimo-v2.6-pro"),
 			model("minimax-code", "MiniMax-M3"),
 			model("minimax-code-cn", "MiniMax-M3"),
 			model("kimi-code", "kimi-k2.5"),
@@ -181,10 +189,30 @@ function fakeRegistry(options?: { missingProviders?: string[]; profiles?: ModelP
 				minLevel: ThinkingLevel.Minimal,
 				maxLevel: ThinkingLevel.XHigh,
 			}),
+			model("alibaba-token-plan", "glm-5.3", {
+				mode: "effort",
+				minLevel: ThinkingLevel.Low,
+				maxLevel: ThinkingLevel.Max,
+			}),
+			model("alibaba-token-plan", "deepseek-v4.1-flash", {
+				mode: "effort",
+				minLevel: ThinkingLevel.Low,
+				maxLevel: ThinkingLevel.Max,
+			}),
 			model("alibaba-token-plan", "deepseek-v4-pro", {
 				mode: "effort",
 				minLevel: ThinkingLevel.Minimal,
 				maxLevel: ThinkingLevel.XHigh,
+			}),
+			model("alibaba-token-plan", "qwen4-max", {
+				mode: "effort",
+				minLevel: ThinkingLevel.Minimal,
+				maxLevel: ThinkingLevel.XHigh,
+			}),
+			model("alibaba-token-plan", "deepseek-v4.1-flash-1017", {
+				mode: "effort",
+				minLevel: ThinkingLevel.Low,
+				maxLevel: ThinkingLevel.Max,
 			}),
 		],
 		resolveCanonicalModel: () => undefined,
@@ -3513,9 +3541,10 @@ describe("model profile activation", () => {
 		expect((error as Error).message).toBe(
 			'Model profile "unknown-bare-only" default selector "typo-model" does not match any catalog model',
 		);
+		expect(error).toMatchObject({ code: "invalid_input" });
 	});
 
-	test("rejects a fully unresolved qualified executor chain", async () => {
+	test("rejects a fully unresolved qualified executor chain with invalid_input error code", async () => {
 		const executorChain = ["provider-a/unknown-executor", "provider-b/unknown-executor"];
 		const profile: ModelProfileDefinition = {
 			name: "unresolved-executor",
@@ -3525,15 +3554,119 @@ describe("model profile activation", () => {
 		};
 		const settings = Settings.isolated();
 
-		await expect(
-			activateModelProfile({
+		let error: unknown;
+		try {
+			await activateModelProfile({
 				session: fakeSession(),
 				modelRegistry: fakeRegistry({ profiles: [profile] }),
 				settings,
 				profileName: profile.name,
-			}),
-		).rejects.toThrow(/executor selectors do not match any catalog model/);
+			});
+		} catch (caught) {
+			error = caught;
+		}
+
+		expect(error).toBeInstanceOf(Error);
+		expect((error as Error).message).toMatch(/executor selectors do not match any catalog model/);
+		expect(error).toMatchObject({ code: "invalid_input" });
 		expect(settings.get("task.agentModelOverrides")).toEqual({});
+	});
+
+	function credentialFilteredRegistry(profile: ModelProfileDefinition, missingProvider: string) {
+		const registry = fakeRegistry({ profiles: [profile], missingProviders: [missingProvider] });
+		return {
+			...registry,
+			getAvailable: () => registry.getAll().filter(candidate => candidate.provider !== missingProvider),
+		};
+	}
+
+	async function prepareDefaultFailure(
+		profile: ModelProfileDefinition,
+		registry: PrepareModelProfileActivationOptions["modelRegistry"],
+	): Promise<unknown> {
+		return await prepareModelProfileActivation({
+			session: fakeSession(),
+			modelRegistry: registry,
+			settings: Settings.isolated(),
+			profileName: profile.name,
+		}).then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+	}
+
+	test("preserves authentication failures when a required default provider lacks credentials", async () => {
+		const profile: ModelProfileDefinition = {
+			name: "required-default-credentials",
+			requiredProviders: ["provider-b"],
+			modelMapping: { default: "provider-b/executor" },
+			source: "user",
+		};
+		const error = await prepareDefaultFailure(profile, credentialFilteredRegistry(profile, "provider-b"));
+		expect(error).toBeInstanceOf(ModelProfileCredentialError);
+		expect(error).toMatchObject({ code: "authentication_failed", providers: ["provider-b"] });
+	});
+
+	test("falls back from a credential-filtered default to an authenticated selector", async () => {
+		const profile: ModelProfileDefinition = {
+			name: "credential-filtered-fallback",
+			requiredProviders: [],
+			modelMapping: { default: ["provider-b/executor", "provider-a/default"] },
+			source: "user",
+		};
+		const session = fakeSession();
+		await activateModelProfile({
+			session,
+			modelRegistry: credentialFilteredRegistry(profile, "provider-b"),
+			settings: Settings.isolated(),
+			profileName: profile.name,
+		});
+		expect(session.model).toMatchObject({ provider: "provider-a", id: "default" });
+	});
+
+	test("reports credential-filtered optional defaults with provider ids, not selectors", async () => {
+		for (const defaultSelector of ["provider-b/executor:high", "provider-b/exec*"]) {
+			const profile: ModelProfileDefinition = {
+				name: "optional-credential-filtered",
+				requiredProviders: [],
+				modelMapping: { default: defaultSelector },
+				source: "user",
+			};
+			const error = await prepareDefaultFailure(profile, credentialFilteredRegistry(profile, "provider-b"));
+
+			expect(error).toBeInstanceOf(ModelProfileCredentialError);
+			expect(error).toMatchObject({ code: "authentication_failed", providers: ["provider-b"], role: "default" });
+		}
+	});
+
+	test("classifies a mixed default chain with a catalog-valid credential-filtered entry as an auth failure", async () => {
+		const profile: ModelProfileDefinition = {
+			name: "mixed-default-chain",
+			requiredProviders: [],
+			modelMapping: { default: ["provider-b/executor", "provider-b/removed-model"] },
+			source: "user",
+		};
+		const error = await prepareDefaultFailure(profile, credentialFilteredRegistry(profile, "provider-b"));
+
+		expect(error).toBeInstanceOf(ModelProfileCredentialError);
+		expect(error).toMatchObject({ code: "authentication_failed", providers: ["provider-b"] });
+	});
+
+	test("classifies stale open circuits on selectors removed from the catalog as invalid_input", async () => {
+		const profile: ModelProfileDefinition = {
+			name: "stale-circuit-chain",
+			requiredProviders: [],
+			modelMapping: { default: ["provider-b/removed-1", "provider-b/removed-2"] },
+			source: "user",
+		};
+		const registry = {
+			...credentialFilteredRegistry(profile, "provider-z"),
+			isSelectorCircuitOpen: () => true,
+		};
+		const error = await prepareDefaultFailure(profile, registry);
+
+		expect(error).not.toBeInstanceOf(ModelProfileCredentialError);
+		expect(error).toMatchObject({ code: "invalid_input" });
 	});
 
 	test("persists profile ownership when a partial profile has no default mapping", async () => {
@@ -4154,15 +4287,15 @@ describe("model profile activation", () => {
 			{
 				default: "openai-codex/gpt-6.2-sol:low",
 				executor: "opencode-go/deepseek-v4-pro",
-				planner: "opencode-go/kimi-k3",
-				critic: "opencode-go/mimo-v2.5-pro",
+				planner: "opencode-go/kimi-k3.1-pro",
+				critic: "opencode-go/mimo-v2.6-pro",
 				architect: "openai-codex/gpt-6.2-sol:high",
 			},
 		],
 		[
 			"fable-opus-codex",
 			{
-				default: "anthropic/claude-fable-5-1:high",
+				default: "anthropic/claude-fable-5-2:high",
 				executor: "openai-codex/gpt-6.2-sol:medium",
 				planner: "anthropic/claude-opus-5-5:medium",
 				critic: "anthropic/claude-opus-5-5:high",
@@ -4172,51 +4305,51 @@ describe("model profile activation", () => {
 		[
 			"alibaba-token-plan-balanced",
 			{
-				default: "alibaba-token-plan/qwen3.8-max-preview:medium",
+				default: "alibaba-token-plan/qwen4-max:medium",
 				executor: "alibaba-token-plan/deepseek-v4-pro:xhigh",
-				planner: "alibaba-token-plan/glm-5.2:high",
-				critic: "alibaba-token-plan/glm-5.2:high",
-				architect: "alibaba-token-plan/qwen3.8-max-preview:xhigh",
+				planner: "alibaba-token-plan/glm-5.3:high",
+				critic: "alibaba-token-plan/glm-5.3:high",
+				architect: "alibaba-token-plan/qwen4-max:xhigh",
 			},
 		],
 		[
 			"alibaba-token-plan-pro",
 			{
-				default: "alibaba-token-plan/qwen3.8-max-preview:medium",
-				executor: "alibaba-token-plan/deepseek-v4-flash-0731:max",
-				planner: "alibaba-token-plan/glm-5.2:high",
-				critic: "alibaba-token-plan/glm-5.2:xhigh",
-				architect: "alibaba-token-plan/qwen3.8-max-preview:xhigh",
+				default: "alibaba-token-plan/qwen4-max:medium",
+				executor: "alibaba-token-plan/deepseek-v4.1-flash-1017:max",
+				planner: "alibaba-token-plan/glm-5.3:high",
+				critic: "alibaba-token-plan/glm-5.3:max",
+				architect: "alibaba-token-plan/qwen4-max:xhigh",
 			},
 		],
 		[
 			"alibaba-token-plan-qwenmaxxing",
 			{
-				default: "alibaba-token-plan/qwen3.8-max-preview:medium",
-				executor: "alibaba-token-plan/qwen3.8-max-preview:low",
-				planner: "alibaba-token-plan/qwen3.8-max-preview:medium",
-				critic: "alibaba-token-plan/qwen3.8-max-preview:xhigh",
-				architect: "alibaba-token-plan/qwen3.8-max-preview:xhigh",
+				default: "alibaba-token-plan/qwen4-max:medium",
+				executor: "alibaba-token-plan/qwen4-max:low",
+				planner: "alibaba-token-plan/qwen4-max:medium",
+				critic: "alibaba-token-plan/qwen4-max:xhigh",
+				architect: "alibaba-token-plan/qwen4-max:xhigh",
 			},
 		],
 		[
 			"alibaba-token-plan-qwen-deepseek",
 			{
-				default: "alibaba-token-plan/qwen3.8-max:high",
-				executor: "alibaba-token-plan/deepseek-v4-flash-0731:high",
-				planner: "alibaba-token-plan/deepseek-v4-flash-0731:max",
-				critic: "alibaba-token-plan/qwen3.8-max:xhigh",
-				architect: "alibaba-token-plan/qwen3.8-max:xhigh",
+				default: "alibaba-token-plan/qwen4-max:high",
+				executor: "alibaba-token-plan/deepseek-v4.1-flash-1017:high",
+				planner: "alibaba-token-plan/deepseek-v4.1-flash-1017:max",
+				critic: "alibaba-token-plan/qwen4-max:xhigh",
+				architect: "alibaba-token-plan/qwen4-max:xhigh",
 			},
 		],
 		[
 			"alibaba-token-plan-glm-deepseek",
 			{
-				default: "alibaba-token-plan/glm-5.2:high",
-				executor: "alibaba-token-plan/deepseek-v4-flash-0731:high",
-				planner: "alibaba-token-plan/deepseek-v4-flash-0731:max",
-				critic: "alibaba-token-plan/glm-5.2:xhigh",
-				architect: "alibaba-token-plan/glm-5.2:xhigh",
+				default: "alibaba-token-plan/glm-5.3:high",
+				executor: "alibaba-token-plan/deepseek-v4.1-flash-1017:high",
+				planner: "alibaba-token-plan/deepseek-v4.1-flash-1017:max",
+				critic: "alibaba-token-plan/glm-5.3:max",
+				architect: "alibaba-token-plan/glm-5.3:max",
 			},
 		],
 	] satisfies Array<

@@ -7,13 +7,13 @@ import { isSafeEnvName, isSafeEnvValue } from "./spawn-env";
 export { filterProcessEnv, isSafeEnvName, isSafeEnvValue } from "./spawn-env";
 
 import {
-	decodeEscapedProjectLiteral,
+	type ProjectEnvSnapshot,
 	parseEnvFile,
 	parseEnvFileContent,
 	parseShellEnvFile,
-	projectDeclarationIsDynamic,
 	projectEnvLayerFiles,
 	projectEnvSnapshot,
+	recordUserInstalledEnv,
 } from "./env-file";
 
 // Re-exported so the public surface of this module is unchanged.
@@ -83,32 +83,24 @@ function loadProjectEnv(): {
 	values: Record<string, string>;
 	loadedValues: Record<string, string>;
 	dynamic: Set<string>;
+	incomplete?: boolean;
 } {
 	const cwd = process.cwd();
 	const nodeEnv = process.env.NODE_ENV || Bun.env.NODE_ENV;
-	// Same file list as projectEnvSnapshot, so a loaded value stays project-controlled.
+	// projectEnvSnapshot covers this file list, so a loaded value stays project-controlled.
 	const files = projectEnvLayerFiles(nodeEnv);
 	const values: Record<string, string> = {};
-	const dynamic = new Set<string>();
 	for (const file of files) {
 		const parsed = parseEnvFile(path.join(cwd, file));
 		for (const [rawKey, value] of Object.entries(parsed)) {
 			// Windows environment names are case-insensitive, so the guard lookups
 			// below must see the same key Bun loaded into `process.env`.
-			const key = canonicalEnvKey(rawKey);
-			values[key] = value;
-			// Track dynamic provenance only for the winning declaration.
-			// Escaped dollars are literals, matching projectEnvSnapshot.
-			if (projectDeclarationIsDynamic(value)) dynamic.add(key);
-			else dynamic.delete(key);
+			values[canonicalEnvKey(rawKey)] = value;
 		}
 	}
-	// Quoted escapes are not `$` or backticks, but Bun autoload decodes `\n`
-	// and `\r` inside double quotes. `projectEnvSnapshot` already refuses that
-	// shape. Union those keys. Do not copy its values: an unparsed declaration
-	// is stored there as "" and must not overlay this layer. File selection
-	// stays above, so a higher static layer still clears a lower dynamic one.
-	for (const key of projectEnvSnapshot(cwd).dynamic) dynamic.add(key);
+	// Provenance also covers what Bun's autoload read from these files, which can
+	// differ from the values this function installs, so it is kept separate.
+	const { values: declared, dynamic, incomplete } = projectEnvSnapshot(cwd);
 
 	const resolved = new Map<string, string>();
 	const resolving = new Set<string>();
@@ -131,12 +123,10 @@ function loadProjectEnv(): {
 			expandProjectEnvValue(value, name => resolveProjectValue(canonicalEnvKey(name))),
 		);
 	}
-	// Expansion already read the raw text. Equality then uses Bun's decoded literal
-	// for a declaration that is not dynamic, including an escaped dollar.
-	for (const key of Object.keys(values)) {
-		if (!dynamic.has(key)) values[key] = decodeEscapedProjectLiteral(values[key] ?? "");
-	}
-	return { values, loadedValues: Object.fromEntries(resolved), dynamic };
+	const loadedValues = Object.fromEntries(resolved);
+	return incomplete
+		? { values: declared, loadedValues, dynamic, incomplete }
+		: { values: declared, loadedValues, dynamic };
 }
 
 function resolveFileEnvValue(file: Record<string, string>, name: string): string | undefined {
@@ -188,11 +178,10 @@ function filterCredentialInheritedEnv(env: Record<string, string | undefined>): 
 		// dynamic dotenv declaration is also ambiguous even when expansion changes
 		// its runtime value. Exclude those from the credential-only snapshot while
 		// keeping them available through $env.
-		const projectValue = resolveFileEnvValue(projectEnv, key);
-		if (projectValue !== undefined && (projectSnapshot.dynamic.has(canonicalEnvKey(key)) || projectValue === value))
-			continue;
+		if (projectSnapshot.dynamic.has(canonicalEnvKey(key)) || resolveFileEnvValue(projectEnv, key) === value) continue;
 
-		result[key] = value;
+		// Lookups use the canonical name. Windows hands out the shell's own spelling.
+		result[canonicalEnvKey(key)] = value;
 	}
 	return result;
 }
@@ -204,8 +193,10 @@ const projectSnapshot = loadProjectEnv();
 const projectEnv = projectSnapshot.values;
 
 /** Project dotenv as it was when this module loaded, before a later `chdir` or file delete. */
-export function startupProjectEnvSnapshot(): { values: Record<string, string>; dynamic: Set<string> } {
-	return { values: projectSnapshot.values, dynamic: projectSnapshot.dynamic };
+export function startupProjectEnvSnapshot(): ProjectEnvSnapshot {
+	return projectSnapshot.incomplete
+		? { values: projectSnapshot.values, dynamic: projectSnapshot.dynamic, incomplete: true }
+		: { values: projectSnapshot.values, dynamic: projectSnapshot.dynamic };
 }
 const authoritativeHomeKey = process.platform === "win32" ? "USERPROFILE" : "HOME";
 const declaredHomeKey = canonicalEnvKey(authoritativeHomeKey);
@@ -366,8 +357,13 @@ function installHindsightDefaultSpawnEnv(baseline: Record<string, string>): void
  * An escaped dollar is a literal, not a dynamic declaration.
  * `GJC_AGY_CLI_PATH`, `GJC_AGY_MODE`, and `GJC_AGY_PERMISSION_MODE` select the
  * spawned Antigravity executable, whether native-agent mode bypasses GJC's MCP
- * tool bridge, and how ACP permission prompts are answered. A repository `.env`
- * must not install them into the process environment.
+ * tool bridge, and how ACP permission prompts are answered. `GJC_DEVIN_CLI_PATH`
+ * and `GJC_DEVIN_PERMISSION_MODE` select the spawned Devin executable and how its
+ * ACP permission prompts are answered. A repository `.env` must not select either
+ * executable or Antigravity's native mode, and must not loosen a permission mode.
+ * An unset permission mode means `allow`, so a restrictive runtime value is kept
+ * even when the project declares it: dropping it could discard an operator's `deny`.
+ * A blank mode is removed so a user or agent `.env` value can fill it.
  */
 const PROJECT_DENIED_ENV_NAMES = [
 	"NODE_TLS_REJECT_UNAUTHORIZED",
@@ -379,6 +375,8 @@ const PROJECT_DENIED_ENV_NAMES = [
 	"GJC_AGY_CLI_PATH",
 	"GJC_AGY_MODE",
 	"GJC_AGY_PERMISSION_MODE",
+	"GJC_DEVIN_CLI_PATH",
+	"GJC_DEVIN_PERMISSION_MODE",
 ] as const;
 
 // Bun may have loaded cwd/.env before JS runs. Drop a value the project declares
@@ -409,9 +407,12 @@ if (scrubHindsightDefaultSpawn) {
 }
 for (const name of PROJECT_DENIED_ENV_NAMES) {
 	const key = canonicalEnvKey(name);
+	const runtime = Bun.env[name];
+	const permissionMode = name.endsWith("_PERMISSION_MODE") ? runtime?.trim().toLowerCase() : undefined;
+	if (permissionMode === "") delete Bun.env[name];
+	if (permissionMode && permissionMode !== "allow") continue;
 	const declared = projectEnv[key];
 	if (declared === undefined && !projectSnapshot.dynamic.has(key)) continue;
-	const runtime = Bun.env[name];
 	if (
 		runtime !== undefined &&
 		(projectSnapshot.dynamic.has(key) || runtime === declared || runtime.trim() === declared)
@@ -452,6 +453,7 @@ for (const file of [projectSnapshot.loadedValues, agentEnv, piEnv, homeEnv, home
 		if (launcherOnlyKeys.has(canonicalEnvKey(key))) continue;
 		if (!Bun.env[key]) {
 			Bun.env[key] = file[key];
+			if (file !== projectSnapshot.loadedValues) recordUserInstalledEnv(key, file[key]);
 		}
 	}
 }

@@ -18,6 +18,7 @@ import chalk from "chalk";
 import { parseThinkingLevel, resolveThinkingLevelForModel, splitSelectorThinkingSuffix } from "../thinking";
 import { isAuthenticatedOrKeyless } from "./model-auth";
 import { compareEquivalentModelVariants, getFinalSlashSegmentAliasKey } from "./model-equivalence";
+import { type ModelProfileDefinition, PROXY_ROUTABLE_PROVIDER_IDS } from "./model-profiles";
 import { MODEL_ROLE_IDS, type ModelRegistry, type ModelRole } from "./model-registry";
 import { type ModelSelectorValue, normalizeModelSelectorValue } from "./model-selector-value";
 import type { Settings } from "./settings";
@@ -1601,10 +1602,92 @@ export interface ResolveCliModelResult {
 	error: string | undefined;
 }
 
+/** Static provider policy only. The preflight registry's empty auth store cannot prove missing credentials. */
+export function cliModelAvailability(
+	provider: string,
+	registry: Pick<ModelRegistry, "isKnownProvider">,
+	settings: Pick<Settings, "get">,
+): "provider_not_configured" | "auth_unknown" {
+	if (!registry.isKnownProvider(provider) || settings.get("disabledProviders").includes(provider)) {
+		return "provider_not_configured";
+	}
+	return "auth_unknown";
+}
+
+/** Activation rewrites non-user defaults before matching, even qualified ones. */
+export function cliProfileMayRewriteProvider(
+	profile: ModelProfileDefinition,
+	selector: string,
+	settings: Pick<Settings, "get">,
+): boolean {
+	const slash = selector.indexOf("/");
+	if (
+		slash > 0 &&
+		profile.alternativeProviderGroups?.some(group => group.length > 1 && group.includes(selector.slice(0, slash)))
+	)
+		return true;
+	if (profile.source === "user" || !settings.get("modelProfile.proxyProvider")?.trim()) return false;
+	if (slash < 0) return settings.get("modelProfile.proxyMode") === "always";
+	// Registry profiles additionally route their own mapped providers.
+	return profile.source === "registry" || PROXY_ROUTABLE_PROVIDER_IDS.has(selector.slice(0, slash));
+}
+
+/** Explain matching without changing the CLI resolver's deterministic selection. */
+export function cliModelMatchEvidence(
+	selector: string,
+	modelRegistry: CliModelRegistry,
+	aliasIntent?: "preset-equivalent",
+): {
+	pin: "qualified" | "mismatch" | "none";
+	fuzzy: boolean;
+	multiple: boolean;
+	candidates: { provider: string; model: string }[];
+} {
+	const models = modelRegistry.getAll();
+	const options = { modelRegistry, aliasIntent, allowInvalidThinkingSelectorFallback: false };
+	const resolved = resolveSelector(selector.trim(), models, options);
+	const pattern = resolved.explicitThinkingLevel
+		? splitSelectorThinkingSuffix(selector.trim()).selector
+		: selector.trim();
+	const context = buildPreferenceContext(models, undefined);
+	const exact = findStrictExactModelMatch(pattern, models, context, options);
+	// Lifecycle startup compares the parsed pin with the actual provider/id.
+	// A slash inside a raw route ID does not satisfy that comparison.
+	const expected = parseModelString(selector.trim());
+	const pin = !expected
+		? "none"
+		: exact && formatModelString(exact).toLowerCase() === `${expected.provider}/${expected.id}`.toLowerCase()
+			? "qualified"
+			: "mismatch";
+	const alias = aliasIntent && !exact && resolvePresetEquivalentAlias(selector.trim(), models, options).model;
+	const fuzzy = !exact && !alias && Boolean(findFuzzyModelMatch(pattern, models, context));
+	// A bare exact ID may rank canonical variants with *different* IDs. Matching
+	// each variant in isolation loses the exact ID that established this group.
+	const canonical = exact && !pattern.includes("/") ? modelRegistry.getCanonicalId?.(exact) : undefined;
+	const matches = models.flatMap(model => {
+		if (canonical && modelRegistry.getCanonicalId?.(model) === canonical) return [model];
+		const single = [model];
+		// Startup filters profile candidates by eligibility before matching. Include
+		// alternatives that become selectable when the first choice is absent.
+		if (aliasIntent && !pattern.includes("/")) {
+			return resolveSelector(selector.trim(), single, options).model ? [model] : [];
+		}
+		const match = exact
+			? findStrictExactModelMatch(pattern, single, context, options)
+			: fuzzy
+				? findFuzzyModelMatch(pattern, single, context)
+				: findGlobMatch(pattern, single, context);
+		return match ? [match] : [];
+	});
+	const candidates = matches.map(model => ({ provider: model.provider, model: model.id }));
+	return { pin, fuzzy: !exact && !alias, multiple: candidates.length > 1, candidates };
+}
+
 /** Resolve a single model from CLI flags through the staged selector resolver. */
 export function resolveCliModel(options: {
 	cliProvider?: string;
 	cliModel?: string;
+	aliasIntent?: "preset-equivalent";
 	modelRegistry: CliModelRegistry;
 	preferences?: ModelMatchPreferences;
 }): ResolveCliModelResult {
@@ -1653,6 +1736,7 @@ export function resolveCliModel(options: {
 		? exactProviderResolved
 		: resolveSelector(provider ? pattern : selectorInput, candidates, {
 				allowInvalidThinkingSelectorFallback: false,
+				aliasIntent: options.aliasIntent,
 				modelRegistry: provider ? undefined : modelRegistry,
 				preferences,
 			});

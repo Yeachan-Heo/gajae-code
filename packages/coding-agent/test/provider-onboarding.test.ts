@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -224,7 +225,7 @@ describe("provider onboarding setup core", () => {
 		expect(result.compatibility).toBe("openai");
 		expect(result.preset).toBe("alibaba-token-plan");
 		expect(result.presetName).toBe("Alibaba Token Plan");
-		expect(result.modelIds).toEqual(["qwen3.8-max-preview", "qwen3.8-max", "glm-5.2", "deepseek-v4-pro"]);
+		expect(result.modelIds).toEqual(["qwen4-max", "glm-5.3", "deepseek-v4.1-flash-1017", "deepseek-v4-pro"]);
 		expect(result.credentialSource).toBe("env");
 
 		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as { providers?: Record<string, unknown> };
@@ -235,9 +236,9 @@ describe("provider onboarding setup core", () => {
 			apiKeyEnv: "ALIBABA_TOKEN_PLAN_API_KEY",
 			compat: { supportsDeveloperRole: false },
 			models: [
-				{ id: "qwen3.8-max-preview", api: "openai-responses" },
-				{ id: "qwen3.8-max", api: "openai-responses" },
-				{ id: "glm-5.2", api: "openai-completions" },
+				{ id: "qwen4-max", api: "openai-responses" },
+				{ id: "glm-5.3", api: "openai-completions" },
+				{ id: "deepseek-v4.1-flash-1017", api: "openai-completions" },
 				{ id: "deepseek-v4-pro", api: "openai-completions" },
 			],
 		});
@@ -482,6 +483,37 @@ describe("provider onboarding setup core", () => {
 		expect(findProviderPreset("teamo-router")?.id).toBe("teamorouter");
 	});
 
+	it("adds Atlara with automatic discovery", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({ preset: "atlara", modelsPath });
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as {
+			providers?: Record<
+				string,
+				{
+					baseUrl?: string;
+					api?: string;
+					apiKeyEnv?: string;
+					discovery?: unknown;
+					models?: Array<{ id: string }>;
+				}
+			>;
+		};
+		const provider = parsed.providers?.atlara;
+
+		expect(result.providerId).toBe("atlara");
+		expect(result.presetName).toBe("Atlara");
+		expect(provider).toMatchObject({
+			baseUrl: "https://api.atlara.ai/v1",
+			api: "openai-completions",
+			apiKeyEnv: "ATLARA_API_KEY",
+			discovery: { type: "openai-models-list" },
+		});
+		expect(result.modelIds).toEqual([]);
+		expect(formatProviderSetupResult(result)).toContain("Models: discovered automatically");
+		expect(provider?.models).toBeUndefined();
+		expect(findProviderPreset("atlara-ai")?.id).toBe("atlara");
+	});
+
 	it("adds Standard Compute with automatic discovery", async () => {
 		const modelsPath = await tempModelsPath();
 		const result = await addApiCompatibleProvider({ preset: "standardcompute", modelsPath });
@@ -696,18 +728,18 @@ describe("provider onboarding setup core", () => {
 					"alibaba-token-plan-balanced",
 					{
 						executor: "alibaba-token-plan/deepseek-v4-pro:xhigh",
-						planner: "alibaba-token-plan/glm-5.2:high",
-						architect: "alibaba-token-plan/qwen3.8-max-preview:xhigh",
-						critic: "alibaba-token-plan/glm-5.2:high",
+						planner: "alibaba-token-plan/glm-5.3:high",
+						architect: "alibaba-token-plan/qwen4-max:xhigh",
+						critic: "alibaba-token-plan/glm-5.3:high",
 					},
 				],
 				[
 					"alibaba-token-plan-qwenmaxxing",
 					{
-						executor: "alibaba-token-plan/qwen3.8-max-preview:low",
-						planner: "alibaba-token-plan/qwen3.8-max-preview:medium",
-						architect: "alibaba-token-plan/qwen3.8-max-preview:xhigh",
-						critic: "alibaba-token-plan/qwen3.8-max-preview:xhigh",
+						executor: "alibaba-token-plan/qwen4-max:low",
+						planner: "alibaba-token-plan/qwen4-max:medium",
+						architect: "alibaba-token-plan/qwen4-max:xhigh",
+						critic: "alibaba-token-plan/qwen4-max:xhigh",
 					},
 				],
 			] as const) {
@@ -719,7 +751,7 @@ describe("provider onboarding setup core", () => {
 				});
 				expect(
 					`${prepared.defaultModel?.provider}/${prepared.defaultModel?.id}:${prepared.defaultThinkingLevel}`,
-				).toBe("alibaba-token-plan/qwen3.8-max-preview:medium");
+				).toBe("alibaba-token-plan/qwen4-max:medium");
 				expect(prepared.agentModelOverrides).toEqual(agentModelOverrides);
 			}
 		} finally {
@@ -811,7 +843,7 @@ describe("provider onboarding setup core", () => {
 		await addApiCompatibleProvider({
 			compatibility: "openai",
 			providerId: "literal-key-provider",
-			baseUrl: "https://api.example.com/v1",
+			baseUrl: "https://API.example.com:443/v1",
 			apiKey: "literal-secret",
 			models: ["example-model"],
 			modelsPath,
@@ -823,6 +855,7 @@ describe("provider onboarding setup core", () => {
 			expect(store.listAuthCredentials("literal-key-provider")[0]?.credential).toEqual({
 				type: "api_key",
 				key: "literal-secret",
+				origin: "https://api.example.com",
 			});
 		} finally {
 			store.close();
@@ -847,6 +880,7 @@ describe("provider onboarding setup core", () => {
 			expect(store.listAuthCredentials("custom-path-provider")[0]?.credential).toEqual({
 				type: "api_key",
 				key: "custom-path-secret",
+				origin: "https://api.example.com",
 			});
 		} finally {
 			store.close();
@@ -1195,7 +1229,7 @@ describe("provider onboarding precommit cancellation", () => {
 				}
 				return handle;
 			});
-			const renameSpy = vi.spyOn(fs, "rename");
+			const renameSpy = vi.spyOn(fsSync, "renameSync");
 			try {
 				await expect(
 					addApiCompatibleProvider({
@@ -1233,9 +1267,9 @@ describe("provider onboarding precommit cancellation", () => {
 		const modelsPath = await tempModelsPath();
 		const controller = new AbortController();
 		const authStorage = await AuthStorage.create(getAgentDbPath());
-		const rename = fs.rename;
-		const renameSpy = vi.spyOn(fs, "rename").mockImplementation(async (...args: Parameters<typeof fs.rename>) => {
-			await rename(...args);
+		const rename = fsSync.renameSync;
+		const renameSpy = vi.spyOn(fsSync, "renameSync").mockImplementation((...args: Parameters<typeof rename>) => {
+			rename(...args);
 			controller.abort();
 		});
 		try {
@@ -1255,7 +1289,7 @@ describe("provider onboarding precommit cancellation", () => {
 				(YAML.parse(await Bun.file(modelsPath).text()) as { providers: Record<string, unknown> }).providers
 					.committed,
 			).toBeDefined();
-			expect(await authStorage.peekApiKey("committed")).toBe("sk-committed");
+			expect(await authStorage.peekApiKey("committed", { baseUrl: "https://example.com/v1" })).toBe("sk-committed");
 		} finally {
 			renameSpy.mockRestore();
 			authStorage.close();
@@ -1273,14 +1307,22 @@ describe("provider onboarding precommit cancellation", () => {
 					id: 7,
 					provider: "unrestorable",
 					identityKey: null,
-					credential: { type: "oauth", access: "sk-oauth-secret", refresh: "__remote__", expires: 1 },
+					credential: {
+						type: "oauth",
+						access: "sk-oauth-secret",
+						refresh: "__remote__",
+						expires: 1,
+						origin: "https://example.com",
+					},
 				},
 			],
 		});
 		const setSpy = vi.spyOn(authStorage, "set");
 		const removeSpy = vi.spyOn(authStorage, "remove");
 		const originalCause = new Error("rename failed sk-new-secret");
-		const renameSpy = vi.spyOn(fs, "rename").mockRejectedValue(originalCause);
+		const renameSpy = vi.spyOn(fsSync, "renameSync").mockImplementation(() => {
+			throw originalCause;
+		});
 		const logSpy = vi.spyOn(logger, "error").mockImplementation(() => undefined);
 		try {
 			const failure = await addApiCompatibleProvider({
@@ -1312,6 +1354,91 @@ describe("provider onboarding precommit cancellation", () => {
 			authStorage.close();
 		}
 	});
+	it("refuses an orphaned legacy key before discovery and config publication", async () => {
+		const modelsPath = await tempModelsPath();
+		const providerId = "orphaned-provider";
+		const baseUrl = "https://new.example.com/v1";
+		const setup = { compatibility: "openai" as const, providerId, baseUrl, modelsPath, apiKeyEnv: "NEW_KEY" };
+		const authStorage = await AuthStorage.create(getAgentDbPath());
+		try {
+			await authStorage.set(providerId, { type: "api_key", key: "sk-legacy-key" });
+			const probeDiscovery = vi.fn(async () => ({ models: ["new-model"], endpoint: baseUrl }));
+			await expect(addApiCompatibleProvider({ ...setup, discover: true, probeDiscovery })).rejects.toThrow(
+				"Cannot verify the destination",
+			);
+			expect(probeDiscovery).not.toHaveBeenCalled();
+			await expect(
+				addApiCompatibleProvider({ ...setup, authStorage, force: true, models: ["new-model"] }),
+			).rejects.toThrow("Cannot verify the destination");
+			expect(await Bun.file(modelsPath).exists()).toBe(false);
+			expect(await authStorage.peekApiKey(providerId)).toBe("sk-legacy-key");
+		} finally {
+			authStorage.close();
+		}
+	});
+	it("refuses a stored credential move before discovery or replacement, but permits same-origin rotation", async () => {
+		const modelsPath = await tempModelsPath();
+		const providerId = "protected-provider";
+		const setup = { compatibility: "openai" as const, providerId, modelsPath, models: ["old-model"] };
+		await addApiCompatibleProvider({ ...setup, baseUrl: "https://old.example.com/v1", apiKeyEnv: "OLD_KEY" });
+		const original = await Bun.file(modelsPath).text();
+		const authStorage = await AuthStorage.create(getAgentDbPath());
+		try {
+			await authStorage.set(providerId, { type: "api_key", key: "sk-old-secret" });
+			const move = { ...setup, baseUrl: "https://new.example.com/v1", force: true };
+			const probeDiscovery = vi.fn(async () => ({ models: ["new-model"], endpoint: move.baseUrl }));
+			await expect(
+				addApiCompatibleProvider({ ...move, models: [], discover: true, apiKeyEnv: "NEW_KEY", probeDiscovery }),
+			).rejects.toThrow("across origins");
+			expect(probeDiscovery).not.toHaveBeenCalled();
+			await expect(addApiCompatibleProvider({ ...move, authStorage, apiKey: "sk-new-secret" })).rejects.toThrow(
+				"across origins",
+			);
+			expect(await Bun.file(modelsPath).text()).toBe(original);
+			expect(await authStorage.peekApiKey(providerId)).toBe("sk-old-secret");
+			await addApiCompatibleProvider({
+				...move,
+				authStorage,
+				baseUrl: "https://OLD.example.com:443/v2",
+				apiKey: "sk-new-secret",
+			});
+			expect(await authStorage.peekApiKey(providerId, { baseUrl: "https://old.example.com/v2" })).toBe(
+				"sk-new-secret",
+			);
+			expect(await authStorage.peekApiKey(providerId, { baseUrl: move.baseUrl })).toBeUndefined();
+		} finally {
+			authStorage.close();
+		}
+	});
+
+	it("rechecks credentials inside the write lock immediately before renaming a moved provider", async () => {
+		const modelsPath = await tempModelsPath();
+		const providerId = "late-key";
+		const setup = { compatibility: "openai" as const, providerId, modelsPath, models: ["model"] };
+		await addApiCompatibleProvider({ ...setup, baseUrl: "https://old.example.com/v1", apiKeyEnv: "OLD_KEY" });
+		const original = await Bun.file(modelsPath).text();
+		const authStorage = await AuthStorage.create(getAgentDbPath());
+		try {
+			const lock = authStorage.underCredentialWriteLock.bind(authStorage);
+			vi.spyOn(authStorage, "underCredentialWriteLock").mockImplementation(<T>(fn: () => T): T => {
+				authStorage.setRuntimeApiKey(providerId, "late-secret");
+				return lock(fn);
+			});
+			await expect(
+				addApiCompatibleProvider({
+					...setup,
+					baseUrl: "https://old.example.com:8443/v1",
+					apiKey: "replacement",
+					force: true,
+					authStorage,
+				}),
+			).rejects.toThrow("across origins");
+			expect(await Bun.file(modelsPath).text()).toBe(original);
+		} finally {
+			authStorage.close();
+		}
+	});
+
 	it("restores config without rolling back credentials after a publish failure", async () => {
 		const modelsPath = await tempModelsPath();
 		const authStorage = await AuthStorage.create(getAgentDbPath());
@@ -1338,7 +1465,7 @@ describe("provider onboarding precommit cancellation", () => {
 				addApiCompatibleProvider({
 					compatibility: "openai",
 					providerId: "publish-failure",
-					baseUrl: "https://new.example.com/v1",
+					baseUrl: "https://old.example.com/v2",
 					apiKey: "sk-new-secret",
 					models: ["new-model"],
 					modelsPath,
@@ -1347,7 +1474,9 @@ describe("provider onboarding precommit cancellation", () => {
 				}),
 			).rejects.toThrow("could not publish credentials");
 			expect(YAML.parse(await Bun.file(modelsPath).text())).toEqual(YAML.parse(original));
-			expect(await authStorage.peekApiKey("publish-failure")).toBe("sk-new-secret");
+			expect(await authStorage.peekApiKey("publish-failure", { baseUrl: "https://old.example.com/v2" })).toBe(
+				"sk-new-secret",
+			);
 			expect(setSpy).toHaveBeenCalledTimes(1);
 		} finally {
 			setSpy.mockRestore();
@@ -1375,7 +1504,7 @@ describe("provider onboarding precommit cancellation", () => {
 				addApiCompatibleProvider({
 					compatibility: "openai",
 					providerId: "publish-rejected",
-					baseUrl: "https://new.example.com/v1",
+					baseUrl: "https://old.example.com/v2",
 					apiKey: "sk-new-secret",
 					models: ["new-model"],
 					modelsPath,

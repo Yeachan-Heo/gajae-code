@@ -2161,8 +2161,35 @@ export async function executionApprovalLineage(
 	let interview = current.value;
 	if (stage === "ralplan") {
 		const upstream = current.value.handoff_from;
-		if (upstream && upstream !== "deep-interview")
+		if (upstream && upstream !== "deep-interview" && upstream !== "ultragoal")
 			throw new StateCommandError(2, "execution approval has unsupported upstream lineage");
+		// Backward handoff from ultragoal: validate ultragoal state and return ordinary lineage
+		if (upstream === "ultragoal") {
+			const ultragoalPath = modeStateFile(cwd, "ultragoal", sessionId);
+			const ultragoalRead = await readExistingStateForMutation(ultragoalPath);
+			if (ultragoalRead.kind !== "valid")
+				throw new StateCommandError(2, "execution approval cannot authenticate Ultragoal approval lineage");
+			assertNoFutureWorkflowEnvelope(ultragoalRead.value, "ultragoal", "execution approval upstream");
+			if (await warnAndAuditOutOfBandIfNeeded(cwd, sessionId, ultragoalPath, "ultragoal"))
+				throw new StateCommandError(2, "execution approval refuses tampered upstream state");
+			// For Ultragoal return validation, authenticate against the DIRECT ultragoal handoff_at,
+			// not a stale ancestor upstream_handoff_at preserved from earlier in the lineage chain
+			// (e.g., from DI->RP->UG->RP flow, use UG->RP handoff_at, not DI->RP upstream_handoff_at)
+			const expectedHandoffAt = current.value.handoff_at;
+
+			const matchesReturn =
+				ultragoalRead.value.active === false &&
+				ultragoalRead.value.current_phase === "handoff" &&
+				ultragoalRead.value.handoff_to === stage &&
+				ultragoalRead.value.handoff_at === expectedHandoffAt;
+			if (
+				typeof expectedHandoffAt !== "string" ||
+				!expectedHandoffAt.trim() ||
+				(!matchesReturn && !(await isPendingRalplanReentry(cwd, sessionId, current.value, ultragoalRead.value)))
+			)
+				throw new StateCommandError(2, "execution approval cannot authenticate Ultragoal approval lineage");
+			return "ordinary";
+		}
 		if (!(await hasCurrentDeepInterviewHandoff(cwd, sessionId, "ralplan", current.value))) return "ordinary";
 		const read = await readExistingStateForMutation(modeStateFile(cwd, "deep-interview", sessionId));
 		if (read.kind !== "valid") throw new StateCommandError(2, "execution approval upstream state is unavailable");
@@ -2227,14 +2254,26 @@ export function nonCrystalExecutionApprovalRecordPath(
 	return path.join(sessionStateDir(cwd, sessionId), `${stage}-ordinary-execution-approval.json`);
 }
 
-async function nonCrystalApprovalPublication(cwd: string, sessionId: string, stage: ExecutionApprovalStage) {
+async function nonCrystalApprovalPublication(
+	cwd: string,
+	sessionId: string,
+	stage: ExecutionApprovalStage,
+	retryMutationId?: string,
+) {
 	if ((await executionApprovalLineage(cwd, sessionId, stage)) !== "ordinary")
 		throw new StateCommandError(2, "ordinary execution approval cannot authorize Crystal lineage");
 	const statePath = modeStateFile(cwd, stage, sessionId);
 	const read = await readExistingStateForMutation(statePath);
 	if (read.kind !== "valid") throw new StateCommandError(2, "execution approval state is unavailable");
 	const state = read.value;
-	if (state.active !== true || !["final", "handoff"].includes(String(state.current_phase)))
+	const recoveringHandoff =
+		stage === "ralplan" &&
+		retryMutationId !== undefined &&
+		state.active === false &&
+		state.current_phase === "handoff" &&
+		state.handoff_to === "ultragoal" &&
+		persistedWorkflowReceipt(state.receipt, stage)?.mutation_id === retryMutationId;
+	if (!recoveringHandoff && (state.active !== true || !["final", "handoff"].includes(String(state.current_phase))))
 		throw new StateCommandError(2, "execution approval requires an active final publication");
 	if (stage === "ralplan") {
 		const final = await verifiedRalplanFinalEvidence(cwd, sessionId, state);
@@ -2503,11 +2542,17 @@ async function assertNonCrystalApprovalCurrent(
 	sessionId: string,
 	stage: ExecutionApprovalStage,
 	status: "pending" | "consumed",
+	retryMutationId?: string,
 ) {
 	const record = await readNonCrystalApproval(cwd, sessionId, stage);
 	if (!record || record.status !== status || (status === "pending" && Date.parse(record.expires_at) <= Date.now()))
 		throw new StateCommandError(2, "ordinary execution approval is missing, expired or consumed");
-	const publication = await nonCrystalApprovalPublication(cwd, sessionId, stage);
+	const publication = await nonCrystalApprovalPublication(
+		cwd,
+		sessionId,
+		stage,
+		status === "consumed" ? retryMutationId : undefined,
+	);
 	// Alias-era records persisted absolute state and artifact paths under the
 	// invocation's symlink spelling. Authenticate both by physical identity.
 	if (
@@ -2519,7 +2564,7 @@ async function assertNonCrystalApprovalCurrent(
 	for (const key of ["artifact_sha256", "run_id"] as const)
 		if (record[key] !== publication[key])
 			throw new StateCommandError(2, "ordinary execution approval publication is stale");
-	if (record.state_revision !== publication.state_revision) {
+	if (retryMutationId !== undefined || record.state_revision !== publication.state_revision) {
 		const current = await readExistingStateForMutation(publication.state_path);
 		const sanctionedPhaseTransition =
 			stage === "ralplan" &&
@@ -3991,6 +4036,35 @@ async function assertDeepInterviewExecutionLineage(
 		const upstreamState = migrateWorkflowState(upstreamRead.value, upstream).state;
 		if (upstreamState.version !== WORKFLOW_STATE_VERSION)
 			throw new StateCommandError(2, "execution handoff requires current upstream workflow state version");
+		if (caller === "ralplan" && currentSkill === caller && upstream === "ultragoal") {
+			if (await isPendingRalplanReentry(cwd, sessionId, existingCaller, upstreamRead.value)) return;
+			// A completed return can retain the earlier RP→UG edge. Only the authenticated
+			// direct return belongs to the active plan; do not follow its historical reverse edge.
+			if (upstreamState.handoff_from === caller) {
+				const at = existingCaller.handoff_at;
+				if (
+					existingCaller.active !== true ||
+					existingCaller.handoff_from !== upstream ||
+					typeof at !== "string" ||
+					!at.trim() ||
+					upstreamState.active !== false ||
+					upstreamState.current_phase !== "handoff" ||
+					upstreamState.handoff_to !== caller ||
+					upstreamState.handoff_at !== at ||
+					!(await handoffReceiptMatches(
+						upstreamState.receipt,
+						upstream,
+						upstreamPath,
+						activeStateFile(cwd, sessionId),
+						`${upstream}:handoff:${caller}:${at}`,
+						at,
+					)) ||
+					(await warnAndAuditOutOfBandIfNeeded(cwd, sessionId, upstreamPath, upstream))
+				)
+					throw new StateCommandError(2, "execution handoff cannot authenticate Ultragoal return lineage");
+				return;
+			}
+		}
 		if (upstream === "ralplan" && !(await verifiedRalplanFinalEvidence(cwd, sessionId, upstreamState)))
 			throw new StateCommandError(2, "execution handoff cannot traverse a stuck or unverifiable Ralplan final");
 		if (upstream === "deep-interview") {
@@ -4104,6 +4178,52 @@ async function handoffJournalPathsMatch(
 	return new Set(recorded).size === 3 && expected.every(value => recorded.includes(value));
 }
 
+/**
+ * Normalize UG→RP backward handoff lineage by clearing the reverse edge.
+ * When Ultragoal returns to Ralplan, we must clear the previous handoff_from and
+ * upstream_handoff_at edges to prevent cycle detection errors on re-entry.
+ * This normalization applies at all three completion paths: exactRecovery,
+ * pending-callee recovery, and normal handoff.
+ */
+function normalizeUltragoalRalplanReturnLineage(state: Record<string, unknown>): Record<string, unknown> {
+	const normalized = { ...state };
+	delete normalized.handoff_from;
+	delete normalized.upstream_handoff_at;
+	return normalized;
+}
+
+// Ralplan still carries the return timestamp. Only the new Ultragoal receipt
+// identifies the interrupted forward transition, exactly as in recovery.
+async function isPendingRalplanReentry(
+	cwd: string,
+	sessionId: string,
+	ralplan: Record<string, unknown>,
+	ultragoal: Record<string, unknown>,
+): Promise<boolean> {
+	if (ralplan.active !== true || ralplan.handoff_from !== "ultragoal" || ultragoal.active !== true) return false;
+	const calleePath = modeStateFile(cwd, "ultragoal", sessionId);
+	const activePath = activeStateFile(cwd, sessionId);
+	const pending = await findPendingHandoffRecovery({
+		cwd,
+		sessionId,
+		caller: "ralplan",
+		callee: "ultragoal",
+		callerPath: modeStateFile(cwd, "ralplan", sessionId),
+		calleePath,
+		activePath,
+		calleeState: ultragoal,
+	});
+	if (!pending) return false;
+	return handoffReceiptMatches(
+		ultragoal.receipt,
+		"ultragoal",
+		calleePath,
+		activePath,
+		pending.mutationId,
+		pending.handoffAt,
+	);
+}
+
 async function findPendingHandoffRecovery(options: {
 	cwd: string;
 	sessionId: string;
@@ -4126,7 +4246,7 @@ async function findPendingHandoffRecovery(options: {
 		const journalPath = path.join(transactionsDir, name);
 		let parsed: unknown;
 		try {
-			parsed = JSON.parse(await fs.readFile(journalPath, "utf-8"));
+			parsed = JSON.parse(await Bun.file(journalPath).text());
 		} catch (error) {
 			throw new StateCommandError(
 				2,
@@ -4359,8 +4479,8 @@ async function handleHandoffUnlocked(
 		!(existingCaller.current_phase === "handoff" && existingCaller.handoff_to === callee)
 	)
 		throw new StateCommandError(2, `gjc state ${caller} handoff: caller is not active`);
+	const exactRecovery = existingCaller.active === false && existingCaller.handoff_to === callee;
 	if (caller === "deep-interview" && callee === "ultragoal") {
-		const exactRecovery = existingCaller.active === false && existingCaller.handoff_to === callee;
 		if ((!exactRecovery && existingCaller.active !== true) || existingCaller.current_phase !== "handoff")
 			throw new StateCommandError(2, "deep-interview execution handoff requires active handoff phase");
 		if (existingCaller.version !== WORKFLOW_STATE_VERSION)
@@ -4384,14 +4504,15 @@ async function handleHandoffUnlocked(
 	if (caller === "ralplan" && (await hasDurableRalplanPlanningStuck(cwd, sessionId, existingCaller)))
 		throw new StateCommandError(2, "planning-stuck Ralplan is terminal and cannot hand off");
 	let ralplanExecutionFinal: VerifiedRalplanFinalEvidence | undefined;
+	let requiresOrdinaryApproval = false;
 	if (caller === "ralplan" && callee === "ultragoal") {
 		ralplanExecutionFinal = await verifiedRalplanFinalEvidence(cwd, sessionId, existingCaller);
 		if (!ralplanExecutionFinal)
 			throw new StateCommandError(2, "Ralplan execution handoff requires non-stuck verified final plan evidence");
-		if (
+		requiresOrdinaryApproval =
 			(await executionApprovalLineage(cwd, sessionId, "ralplan")) === "ordinary" &&
-			!(await hasSanctionedRalplanFinalAdmission(cwd, sessionId, existingCaller))
-		)
+			!(await hasSanctionedRalplanFinalAdmission(cwd, sessionId, existingCaller));
+		if (requiresOrdinaryApproval && !exactRecovery)
 			await assertNonCrystalApprovalCurrent(cwd, sessionId, "ralplan", "consumed");
 	}
 	if (callee === "ultragoal" && caller !== "deep-interview")
@@ -4523,7 +4644,6 @@ async function handleHandoffUnlocked(
 	const calleeRead = await readExistingStateForMutation(calleePath);
 	if (calleeRead.kind === "valid")
 		assertNoFutureWorkflowEnvelope(calleeRead.value, workflowCallee, `handoff to ${workflowCallee}`);
-	const exactRecovery = existingCaller.active === false && existingCaller.handoff_to === callee;
 	const callerReceiptForRetry = isPlainObject(existingCaller.receipt) ? existingCaller.receipt : undefined;
 	const retryMutationId =
 		callerReceiptForRetry && typeof callerReceiptForRetry.mutation_id === "string"
@@ -4631,6 +4751,31 @@ async function handleHandoffUnlocked(
 				throw new StateCommandError(2, "handoff recovery journal identity mismatch");
 		}
 		const retryCalleeState = calleeRead.value;
+		// Only the matching persisted pair may validate consumed consent against an inactive final.
+		if (requiresOrdinaryApproval) {
+			if (
+				retryCalleeState.active !== true ||
+				!(await handoffReceiptMatches(
+					retryCalleeState.receipt,
+					workflowCallee,
+					calleePath,
+					activePath,
+					retryMutationId,
+					retryAt,
+				))
+			)
+				throw new StateCommandError(2, "handoff retry cannot authenticate the persisted callee receipt");
+			await assertNonCrystalApprovalCurrent(cwd, sessionId, "ralplan", "consumed", retryMutationId);
+		}
+		// Apply return cleanup for backward handoff (UG->RP) to clear reverse edge,
+		// matching the main path logic to prevent cycle detection errors on re-entry.
+		const needsReturnCleanup =
+			caller === "ultragoal" &&
+			workflowCallee === "ralplan" &&
+			(Object.hasOwn(existingCaller, "handoff_from") || Object.hasOwn(existingCaller, "upstream_handoff_at"));
+		const normalizedExistingCaller = needsReturnCleanup
+			? normalizeUltragoalRalplanReturnLineage(existingCaller)
+			: existingCaller;
 		await syncHandoffRetryProjection({
 			cwd,
 			sessionId,
@@ -4638,12 +4783,50 @@ async function handleHandoffUnlocked(
 			callee: workflowCallee,
 			callerPath,
 			calleePath,
-			callerState: existingCaller,
+			callerState: normalizedExistingCaller,
 			calleeState: retryCalleeState,
 			threadId,
 			turnId,
 			handoffAt: retryAt,
 		});
+		// A canonical write advances the revision and appends an audit entry even on an exact retry.
+		if (needsReturnCleanup) {
+			const callerReceiptForWrite = isPlainObject(normalizedExistingCaller.receipt)
+				? normalizedExistingCaller.receipt
+				: undefined;
+			const mergedNormalizedCaller: Record<string, unknown> = {
+				...normalizedExistingCaller,
+				skill: caller,
+				version: WORKFLOW_STATE_VERSION,
+				active: normalizedExistingCaller.active,
+				current_phase: normalizedExistingCaller.current_phase,
+				handoff_to: normalizedExistingCaller.handoff_to,
+				handoff_at: retryAt,
+				updated_at: retryAt,
+				...(callerReceiptForWrite ? { receipt: callerReceiptForWrite } : {}),
+			};
+			await writeJsonAtomic(cwd, callerPath, mergedNormalizedCaller, "handoff", {
+				sessionId,
+				skill: caller,
+				mutationId: retryMutationId,
+				force: callerReceiptForRetry?.forced === true,
+				fromPhase: typeof existingCaller.current_phase === "string" ? existingCaller.current_phase : undefined,
+				toPhase:
+					typeof normalizedExistingCaller.current_phase === "string"
+						? normalizedExistingCaller.current_phase
+						: undefined,
+				lockHeld: options.callerLockHeld,
+			});
+			if (retryJournal && retryJournal.status === "pending") {
+				const journalSteps = new Set(
+					(retryJournal.steps ?? []).filter((step): step is string => typeof step === "string"),
+				);
+				if (!journalSteps.has("caller-mode-state")) {
+					journalSteps.add("caller-mode-state");
+					await updateWorkflowTransactionJournal(cwd, sessionId, retryMutationId, { steps: [...journalSteps] });
+				}
+			}
+		}
 		if (retryJournal?.status === "pending") {
 			const steps = new Set((retryJournal.steps ?? []).filter((step): step is string => typeof step === "string"));
 			steps.add("callee-mode-state");
@@ -4747,6 +4930,14 @@ async function handleHandoffUnlocked(
 			updated_at: handoffAt,
 			receipt: callerReceipt,
 		};
+		// Match the normal handoff's reverse-edge cleanup in both directions.
+		if (
+			(caller === "ultragoal" && workflowCallee === "ralplan") ||
+			(caller === "ralplan" && workflowCallee === "ultragoal" && recoveryCallerState.handoff_from === "ultragoal")
+		) {
+			delete recoveryCallerState.handoff_from;
+			delete recoveryCallerState.upstream_handoff_at;
+		}
 		const callerWrite = await writeJsonAtomic(cwd, callerPath, recoveryCallerState, "handoff", {
 			sessionId,
 			skill: caller,
@@ -4840,6 +5031,9 @@ async function handleHandoffUnlocked(
 					unknown
 				>)
 			: migrateWorkflowState(existingCallee, workflowCallee).state;
+	// When a workflow that was previously a caller (had handoff_from) is handed off to again,
+	// clear the old reverse edge so cycle detection works for re-entry. This handles both
+	// backward handoff and same-run re-entry scenarios (e.g., RP->UG->RP->UG).
 	const mergedCalleeState: Record<string, unknown> = {
 		...normalizedCallee,
 		skill: workflowCallee,
@@ -4851,6 +5045,9 @@ async function handleHandoffUnlocked(
 		updated_at: handoffAt,
 		receipt: calleeReceipt,
 	};
+	// Explicitly clear handoff_from and upstream_handoff_at from previous caller state
+	// to prevent cycle detection errors on same-run re-entry
+	delete mergedCalleeState.upstream_handoff_at;
 	if (sessionId && typeof mergedCalleeState.session_id !== "string") {
 		mergedCalleeState.session_id = sessionId;
 	}
@@ -4880,6 +5077,24 @@ async function handleHandoffUnlocked(
 		updated_at: handoffAt,
 		receipt: callerReceipt,
 	};
+	// Clear reverse edge for backward handoff (ultragoal->ralplan) to prevent cycle detection.
+	// For forward handoffs (e.g., DI->RP->UG), preserve lineage UNLESS the caller previously
+	// returned from a handoff (has stale handoff_from). Same-run re-entry after return
+	// (e.g., RP->UG->RP->UG) must clear the stale return edge to avoid cycle validation errors.
+	if (caller === "ultragoal" && workflowCallee === "ralplan") {
+		delete mergedCallerState.handoff_from;
+		delete mergedCallerState.upstream_handoff_at;
+	} else if (
+		caller === "ralplan" &&
+		workflowCallee === "ultragoal" &&
+		mergedCallerState.handoff_from === "ultragoal"
+	) {
+		// When RP handoffs to UG after returning from UG, clear the stale return edge.
+		// This prevents cycle detection during same-run re-entry scenarios.
+		// Only clear if the reverse edge is specifically from ultragoal (not from DI or other sources).
+		delete mergedCallerState.handoff_from;
+		delete mergedCallerState.upstream_handoff_at;
+	}
 
 	await beginWorkflowTransactionJournal({
 		cwd,

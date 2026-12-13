@@ -306,7 +306,7 @@ describe("model profile activation red-team", () => {
 
 		await expect(
 			activateModelProfile({ session, modelRegistry: registry, settings, profileName: "live-oauth" }),
-		).rejects.toThrow('Model profile "live-oauth" default selector did not resolve: provider-a/default');
+		).rejects.toMatchObject({ code: "authentication_failed", providers: ["provider-a"], role: "default" });
 		expect(attemptedProviders).toContain("provider-a");
 		expect(session.model?.id).toBe("initial");
 		expect(settings.get("modelProfile.default")).toBe("old-profile");

@@ -19,7 +19,11 @@ import { mapAgentWireEventPayloadToAcpSessionUpdates } from "../src/modes/acp/ac
 import { initializeExtensions } from "../src/modes/runtime-init";
 import { toAgentWireEventPayload } from "../src/modes/shared/agent-wire/event-envelope";
 import { createReconciliationStore, type ReconciliationStore } from "../src/sdk/bus/reconciliation-store";
-import { SESSION_HOST_OBSERVER_CAPABILITY, TURN_STREAM_CAPABILITY } from "../src/sdk/host/host";
+import {
+	SESSION_HOST_OBSERVER_CAPABILITY,
+	TURN_STREAM_CAPABILITY,
+	TURN_STREAM_COMPACT_CAPABILITY,
+} from "../src/sdk/host/host";
 import { createSdkSessionRuntimeExtension } from "../src/sdk/host/session-runtime";
 import type { SdkFrame } from "../src/sdk/host/types";
 import { AgentSession, type AgentSessionEvent } from "../src/session/agent-session";
@@ -1215,6 +1219,76 @@ describe("SDK host turn streaming", () => {
 
 			expect(harness.sent).toHaveLength(0);
 			expect(harness.broadcasts).toHaveLength(0);
+		} finally {
+			await harness.stop();
+			await rm(cwd, { recursive: true, force: true });
+		}
+	});
+
+	test("delivers compact message_update payloads only to turn_stream_compact_v1 owners and observers", async () => {
+		const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-sdk-stream-compact-"));
+		const harness = await createHostHarness(SESSION_ID, cwd);
+		try {
+			harness.setCapabilities("owner-compact", [TURN_STREAM_CAPABILITY, TURN_STREAM_COMPACT_CAPABILITY]);
+			harness.setCapabilities("observer-compact", [
+				SESSION_HOST_OBSERVER_CAPABILITY,
+				TURN_STREAM_CAPABILITY,
+				TURN_STREAM_COMPACT_CAPABILITY,
+			]);
+			harness.setCapabilities("observer-legacy", [SESSION_HOST_OBSERVER_CAPABILITY, TURN_STREAM_CAPABILITY]);
+			harness.setCapabilities("compact-no-stream", [TURN_STREAM_COMPACT_CAPABILITY]);
+
+			const accepted = await harness.control("turn.prompt", { text: "compact stream" }, "owner-compact");
+			expect(accepted.ok).toBe(true);
+			await harness.emit("agent_start");
+			await waitForStartOnWire(harness);
+			harness.clearFrames();
+
+			const fullMsg = {
+				id: "msg-rt-1",
+				role: "assistant",
+				content: [{ type: "text", text: "accumulated body ".repeat(200) }],
+				timestamp: 1_700_000_000_001,
+			};
+			await harness.emit("message_update", {
+				type: "message_update",
+				message: fullMsg,
+				assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "delta-1", partial: fullMsg },
+			} as unknown as AgentSessionEvent);
+			await harness.emit("message_end", { type: "message_end", message: fullMsg } as unknown as AgentSessionEvent);
+
+			const updatesByConn = (connId: string) =>
+				harness.sent.filter(entry => entry.connectionId === connId && entry.frame.kind === "message_update");
+			const endsByConn = (connId: string) =>
+				harness.sent.filter(entry => entry.connectionId === connId && entry.frame.kind === "message_end");
+
+			for (const connId of ["owner-compact", "observer-compact"]) {
+				expect(updatesByConn(connId)).toHaveLength(1);
+				const ev = (updatesByConn(connId)[0]!.frame.payload as { event: Record<string, unknown> }).event;
+				expect(ev.message).toEqual({
+					role: "assistant",
+					id: "msg-rt-1",
+					timestamp: 1_700_000_000_001,
+					content: [],
+				});
+				expect(ev.assistantMessageEvent).toEqual({ type: "text_delta", contentIndex: 0, delta: "delta-1" });
+				expect(endsByConn(connId)).toHaveLength(1);
+				expect(
+					(endsByConn(connId)[0]!.frame.payload as { event: { message: { content: unknown[] } } }).event.message
+						.content,
+				).toHaveLength(1);
+			}
+
+			// Legacy observer keeps the full accumulated message on message_update.
+			expect(updatesByConn("observer-legacy")).toHaveLength(1);
+			const legacyEv = (
+				updatesByConn("observer-legacy")[0]!.frame.payload as { event: { message: { content: unknown[] } } }
+			).event;
+			expect(legacyEv.message.content).toHaveLength(1);
+
+			// Connection without turn_stream receives nothing for another owner's turn.
+			expect(updatesByConn("compact-no-stream")).toHaveLength(0);
+			expect(endsByConn("compact-no-stream")).toHaveLength(0);
 		} finally {
 			await harness.stop();
 			await rm(cwd, { recursive: true, force: true });

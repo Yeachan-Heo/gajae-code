@@ -87,6 +87,67 @@ export interface SkillPromptDetails {
 	__pendingDisplayTag?: string;
 }
 
+/** @internal Compare selected images in reference order, not by mutable object identity. */
+export function sameInputImages(
+	before: readonly ImageContent[] | undefined,
+	after: readonly ImageContent[] | undefined,
+): boolean {
+	if (!before?.length) return !after?.length;
+	return (
+		before.length === after?.length &&
+		before.every((image, index) => {
+			const current = after[index];
+			return current?.type === image.type && current.mimeType === image.mimeType && current.data === image.data;
+		})
+	);
+}
+
+// Neither identity is serializable. Only the entry writer records provenance.
+const explicitUserSkillPrompts = new WeakSet<object>();
+const labeledSkillContents = new WeakSet<object>();
+const explicitSkillAppends = new WeakSet<object>();
+
+/** @internal Input rewrites affect provenance, not the TUI's label/image layout. */
+export function hasSkillImageLabels(content: object): boolean {
+	return labeledSkillContents.has(content);
+}
+
+/** @internal Dispatch attribution does not establish whether the input came directly from the user. */
+export function createSkillPromptEnvelope(
+	content: CustomMessage["content"],
+	details: SkillPromptDetails,
+	explicitUserSkill: boolean,
+) {
+	const message = {
+		customType: SKILL_PROMPT_MESSAGE_TYPE,
+		content,
+		display: true,
+		details,
+		attribution: "user" as const,
+	};
+	if (Array.isArray(content)) labeledSkillContents.add(content);
+	if (explicitUserSkill) explicitUserSkillPrompts.add(message);
+	return message;
+}
+
+/** @internal The generic custom-message payload cannot assert this provenance. */
+export function isExplicitUserSkillPrompt(message: object): boolean {
+	return explicitUserSkillPrompts.has(message);
+}
+
+/** @internal Snapshot skill details and hand provenance to SessionManager for this append only. */
+export function prepareSkillPromptDetailsForPersistence(details: unknown, explicitUserSkill: boolean): unknown {
+	if (!explicitUserSkill || !details || typeof details !== "object" || Array.isArray(details)) return details;
+	const prepared = { ...details };
+	explicitSkillAppends.add(prepared);
+	return prepared;
+}
+
+/** @internal Consume the authorization before the writer copies or sanitizes details. */
+export function consumeExplicitSkillAppend(details: unknown): boolean {
+	return typeof details === "object" && details !== null && explicitSkillAppends.delete(details);
+}
+
 /** Sentinel value for `AssistantMessage.errorMessage` indicating that the abort
  *  was an *expected internal transition* (plan-mode → execution compaction)
  *  and must NOT surface as a red "Operation aborted" line. Distinct from
@@ -124,22 +185,12 @@ export function readPendingDisplayTag(details: unknown): string | undefined {
  *  change — unrelated future payload fields are never silently dropped. */
 export const INTERNAL_DETAILS_FIELDS = ["__pendingDisplayTag", "ownedCompletions"] as const;
 
-/** Return a `details` copy with every key in `INTERNAL_DETAILS_FIELDS`
- *  removed. Returns the input unchanged when there is nothing to strip
- *  (null/non-object, or no listed fields present) so callers don't pay a
- *  clone cost on the common path. */
+/** Remove transient fields without changing extension-defined metadata. */
 export function stripInternalDetailsFields<T>(details: T | undefined): T | undefined {
 	if (details == null || typeof details !== "object") return details;
 	const obj = details as Record<string, unknown>;
-	let hit = false;
-	for (const key of INTERNAL_DETAILS_FIELDS) {
-		if (key in obj) {
-			hit = true;
-			break;
-		}
-	}
-	if (!hit) return details;
-	const cleaned: Record<string, unknown> = { ...obj };
+	if (!INTERNAL_DETAILS_FIELDS.some(key => key in obj)) return details;
+	const cleaned = { ...obj };
 	for (const key of INTERNAL_DETAILS_FIELDS) {
 		delete cleaned[key];
 	}
