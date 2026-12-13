@@ -1312,7 +1312,17 @@ function pinUsageDestination(
 ): boolean {
 	if (credential.origin === undefined) return true;
 	const destination = provider.resolveUsageBaseUrl ? provider.resolveUsageBaseUrl(request) : request.baseUrl;
-	if (!credentialMatchesOrigin(credential, destination)) return false;
+	// Public Copilot OAuth uses GitHub's API for usage, never as an inference authority.
+	if (
+		request.provider === "github-copilot" &&
+		provider.id === "github-copilot" &&
+		credential.type === "oauth" &&
+		credential.origin === "https://api.githubcopilot.com" &&
+		!credential.enterpriseUrl
+	) {
+		if (request.baseUrl !== undefined && !credentialMatchesOrigin(credential, request.baseUrl)) return false;
+		if (destination !== "https://api.github.com") return false;
+	} else if (!credentialMatchesOrigin(credential, destination)) return false;
 	request.baseUrl = destination;
 	return true;
 }

@@ -137,6 +137,36 @@ describe("stored credentials respect the saved destination", () => {
 		expect(store.getApiKey(provider, origin)).toBe(key.key);
 	});
 
+	test("public Copilot OAuth pins GitHub usage without changing inference authority", async () => {
+		const copilot = "github-copilot";
+		const inference = "https://api.githubcopilot.com";
+		const urls: string[] = [];
+		const auth = new AuthStorage(store, {
+			usageFetch: (async (input: string | Request | URL) => {
+				urls.push(input instanceof Request ? input.url : String(input));
+				return Response.json({ copilot_plan: "individual", quota_snapshots: {} });
+			}) as typeof fetch,
+		});
+		const oauth = {
+			type: "oauth" as const,
+			access: "fixture",
+			refresh: "fixture",
+			accountId: "example",
+			expires: Date.now() + 3600_000,
+		};
+		await auth.set(copilot, bindCredentialToOrigin(oauth, inference));
+		for (const url of [other, `${inference}.example`, `${inference}:8443`, "http://api.githubcopilot.com"]) {
+			await auth.fetchUsageReports({ provider: copilot, baseUrlResolver: () => url });
+		}
+		expect(urls).toEqual([]);
+		await auth.fetchUsageReports({ provider: copilot, baseUrlResolver: () => `${inference}/v1` });
+		expect(urls).toEqual(["https://api.github.com/copilot_internal/user"]);
+		expect(store.listAuthCredentials(copilot)[0]?.credential.origin).toBe(inference);
+		expect(credentialMatchesOrigin(store.listAuthCredentials(copilot)[0]!.credential, "https://api.github.com")).toBe(
+			false,
+		);
+	});
+
 	test("OAuth mismatch cannot refresh; a matching refresh retains authority", async () => {
 		await withEnv({ ANTHROPIC_API_KEY: undefined, ANTHROPIC_OAUTH_TOKEN: undefined }, async () => {
 			const refresh = vi.fn(async () => ({ access: "rotated", refresh: "next", expires: Date.now() + 3600_000 }));
