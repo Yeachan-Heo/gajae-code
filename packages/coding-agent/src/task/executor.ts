@@ -17,6 +17,7 @@ import { recordHandoff, resolveTelemetry } from "@gajae-code/agent-core";
 import { estimateMessageTokensHeuristic } from "@gajae-code/agent-core/compaction";
 import {
 	type AssistantMessage,
+	type ImageContent,
 	isFastModeEffectiveForProvider,
 	type Message,
 	type Model,
@@ -46,6 +47,7 @@ import { Settings } from "../config/settings";
 import { SETTINGS_SCHEMA, type SettingPath } from "../config/settings-schema";
 import { runExtensionCompact, runExtensionSetModel } from "../extensibility/extensions/compact-handler";
 import { getSessionSlashCommands } from "../extensibility/extensions/get-commands-handler";
+import type { ExtensionFactory } from "../extensibility/extensions/types";
 import { buildAgentSubskillInjection, renderAgentPromptAdditions } from "../extensibility/gjc-plugins";
 import { buildSkillPromptMessage, type Skill } from "../extensibility/skills";
 import { sessionRoot } from "../gjc-runtime/session-layout";
@@ -339,6 +341,8 @@ export interface ExecutorOptions {
 	index: number;
 	id: string;
 	modelOverride?: string | string[];
+	/** Require the resolved child to use this exact provider/model before sending its prompt. */
+	requiredModel?: string;
 	runMode?: "initial" | "resume" | "message";
 	resumeMessage?: string;
 	subagentId?: string;
@@ -446,6 +450,22 @@ export interface ExecutorOptions {
 	/** Skills to autoload via sendCustomMessage before the first prompt */
 	autoloadSkills?: Skill[];
 	forkContextSeed?: ForkContextSeed;
+	/** Inline extensions registered on the child session (e.g. caller-owned `tool_call` guards). */
+	extensions?: ExtensionFactory[];
+	/** The child's `find` leaves symlinks out of its results instead of classifying them by their targets' metadata. */
+	findSkipsSymlinks?: boolean;
+	/** The child's tools read no ignore file; see `ToolSession.skipIgnoreFiles`. */
+	skipIgnoreFiles?: boolean;
+	/** Images attached to the initial task prompt. Ignored for resume and message runs. */
+	taskImages?: ImageContent[];
+	/** Replace every image the child would send its model, including tool-returned ones, with a text placeholder. */
+	blockImages?: boolean;
+	/**
+	 * Use the trusted role prompt and literal assignment without discovered or inherited
+	 * prompt context. Keep only the role's tool list and caller-owned inline extensions;
+	 * disable URL reads and memory.
+	 */
+	trustedPromptOnly?: boolean;
 	/**
 	 * W6b: the parent's scope-held MCP facade, forwarded so the subagent inherits
 	 * always-on MCP tools without the removed process-global singleton.
@@ -1211,6 +1231,26 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 
 	const settings = options.settings ?? Settings.isolated();
 	const subagentSettings = createSubagentSettings(settings, options.inheritedServiceTier);
+	if (options.trustedPromptOnly) {
+		// A trusted-prompt child reads only local evidence: no URL reads through `read`.
+		subagentSettings.set("fetch.enabled", false);
+		// Its context is the trusted prompt alone: no memory backend starts or injects prior-session memory.
+		subagentSettings.set("memory.backend", "off");
+		subagentSettings.set("memories.enabled", false);
+	}
+	if (options.blockImages) {
+		subagentSettings.set("images.blockImages", true);
+		// Summaries convert the transcript without the image filter. This turns off ordinary compaction;
+		// a forced (emergency or overflow-recovery) one still runs, so it must stay local and text-only:
+		// remote compaction sends tool-result images.
+		subagentSettings.set("compaction.enabled", false);
+		subagentSettings.set("compaction.remoteEnabled", false);
+	}
+	if (options.requiredModel) {
+		// Context promotion and compaction can send evidence outside the configured model chain.
+		subagentSettings.set("contextPromotion.enabled", false);
+		subagentSettings.set("compaction.enabled", false);
+	}
 	const configuredSubagentServiceTier = subagentSettings.get("serviceTier");
 	const subagentServiceTier = configuredSubagentServiceTier === "none" ? undefined : configuredSubagentServiceTier;
 	const isFastForModel = (candidate: Model | undefined): boolean =>
@@ -1256,7 +1296,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 
 	const lspEnabled = enableLsp ?? true;
 	const agentRegistry = options.agentRegistry ?? AgentRegistry.global();
-	const ircEnabled = options.ircAvailable === true;
+	const ircEnabled = !options.trustedPromptOnly && options.ircAvailable === true;
 	const contextFileForPrompt = ircEnabled ? undefined : options.contextFile;
 	const skipPythonPreflight = Array.isArray(toolNames) && !toolNames.includes("eval");
 
@@ -1954,6 +1994,11 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 				parentFallbackSelector,
 				skips,
 			} = resolution;
+			if (options.requiredModel && model && formatModelString(model) !== options.requiredModel) {
+				throw new Error(
+					`Requested model ${options.requiredModel} is no longer available; refusing to substitute it.`,
+				);
+			}
 			if (!model && isExplicitProviderModelOverride(modelPatterns)) {
 				const skipReasons = [...new Set(skips.map(skip => skip.reason))];
 				if ((options.preflightProbe || options.preflightDurable) && skipReasons.includes("unauthenticated")) {
@@ -2024,9 +2069,10 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 			if (model?.contextWindow && model.contextWindow > 0) {
 				progress.contextWindow = model.contextWindow;
 			}
-			const forkContextSeed = options.forkContextSeed
-				? trimForkContextSeedForModel(options.forkContextSeed, model)
-				: undefined;
+			const forkContextSeed =
+				!options.trustedPromptOnly && options.forkContextSeed
+					? trimForkContextSeedForModel(options.forkContextSeed, model)
+					: undefined;
 			const effectiveThinkingLevel = explicitThinkingLevel
 				? resolvedThinkingLevel
 				: (thinkingLevel ?? resolvedThinkingLevel);
@@ -2150,17 +2196,21 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 					? `This subagent was started with a forked snapshot of the parent conversation. Included ${forkContextSeed.metadata.includedMessages} message(s), skipped ${forkContextSeed.metadata.skippedMessages}, approximately ${forkContextSeed.metadata.approximateTokens} tokens. The snapshot is not live.${ircEnabled ? " Use IRC for live coordination." : " Rely on the explicit assignment and supplied context for coordination."}`
 					: "";
 
-			const agentSubskillBlock = await buildAgentSubskillInjection({
-				cwd,
-				sessionId: options.parentSessionId,
-				agentName: agent.name,
-			});
+			const agentSubskillBlock = options.trustedPromptOnly
+				? ""
+				: await buildAgentSubskillInjection({
+						cwd,
+						sessionId: options.parentSessionId,
+						agentName: agent.name,
+					});
 
 			let agentPromptAdditions = { appendix: "", advertisement: "" };
-			try {
-				agentPromptAdditions = await renderAgentPromptAdditions({ cwd, agentName: agent.name });
-			} catch (error) {
-				logger.warn("Failed to render GJC plugin agent prompt additions", { error });
+			if (!options.trustedPromptOnly) {
+				try {
+					agentPromptAdditions = await renderAgentPromptAdditions({ cwd, agentName: agent.name });
+				} catch (error) {
+					logger.warn("Failed to render GJC plugin agent prompt additions", { error });
+				}
 			}
 
 			if (options.preflightProbe || options.preflightDurable) preflightOperation = "tool_bootstrap";
@@ -2191,11 +2241,17 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 					alwaysActiveToolNames: ircEnabled ? ["irc"] : undefined,
 					outputSchema,
 					requireYieldTool: true,
+					trustedPromptOnly: options.trustedPromptOnly,
 					contextFiles: options.contextFiles,
 					skills: options.skills,
 					promptTemplates: options.promptTemplates,
 					workspaceTree: options.workspaceTree,
 					systemPrompt: defaultPrompt => {
+						if (options.trustedPromptOnly) {
+							if (defaultPrompt.length !== 0)
+								throw new Error("An audit child cannot inherit a default system prompt.");
+							return [agent.systemPrompt.trim()];
+						}
 						const renderedRole = prompt.render(agent.systemPrompt, {
 							// Typed executionMode wins; assignment text is compatibility-only (#2698 / #2456).
 							ultragoalRedTeam: resolveUltragoalRedTeamActivation({
@@ -2228,12 +2284,15 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 					spawns: spawnsEnv,
 					taskDepth: childDepth,
 					currentAgentType: agent.name,
-					gjcSubskillToolContext: {
-						cwd,
-						sessionId: options.parentSessionId,
-						parent: agent.name,
-						phase: "prompt",
-					},
+					// A trusted-prompt child loads no workspace sub-skill tools.
+					gjcSubskillToolContext: options.trustedPromptOnly
+						? undefined
+						: {
+								cwd,
+								sessionId: options.parentSessionId,
+								parent: agent.name,
+								phase: "prompt",
+							},
 					parentHindsightSessionState: options.parentHindsightSessionState,
 					parentTaskPrefix: id,
 					inheritedAsyncJobManager: options.asyncJobManager,
@@ -2250,12 +2309,22 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 					telemetry: subagentTelemetry,
 					forkContextSeed,
 					agentRegistry,
+					...(options.extensions ? { extensions: options.extensions } : {}),
+					...(options.findSkipsSymlinks ? { findSkipsSymlinks: true } : {}),
+					...(options.skipIgnoreFiles ? { skipIgnoreFiles: true } : {}),
+					...(options.trustedPromptOnly
+						? { rules: [], disableExtensionDiscovery: true, loadGjcPlugins: false }
+						: {}),
 					parentTaskPool: options.parentTaskPool,
 					shouldPause: () => pauseRequested,
 				}),
 			);
 
 			activeSession = session;
+			if (options.trustedPromptOnly && toolNames) {
+				// Plugin, sub-skill, and extension tools are always added on top of `toolNames`.
+				await session.setActiveToolsByName(toolNames, { persistMCPSelection: false });
+			}
 			// Plan mode is session state, not a tool-list filter. Copy it before the
 			// first prompt so product writes hit the same read-only guard as the parent.
 			if (options.planModeState?.enabled) {
@@ -2541,7 +2610,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 
 			checkAbort();
 			// Autoload skills via sendCustomMessage (same mechanic as /skill:<name>)
-			if (options.autoloadSkills?.length) {
+			if (!options.trustedPromptOnly && options.autoloadSkills?.length) {
 				for (const skill of options.autoloadSkills) {
 					if (!projectAgentMayPreloadSkill(options.agent.source, skill.name)) continue;
 					const { message } = await buildSkillPromptMessage(skill, "");
@@ -2594,7 +2663,16 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 				})();
 				return postFencePublication;
 			};
+			const assertRequiredModel = () => {
+				if (
+					options.requiredModel &&
+					(!session.model || formatModelString(session.model) !== options.requiredModel)
+				) {
+					throw new Error(`Requested model ${options.requiredModel} changed before dispatch.`);
+				}
+			};
 			const markLlmRequestStarted = async () => {
+				assertRequiredModel();
 				if (options.preflightProbe) throw new AutoroutingProbeAcceptedError();
 				if (options.preflightDurable) await publishPostFence();
 				llmRequestStarted = true;
@@ -2615,7 +2693,18 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 				await awaitAbortable(session.prompt("Continue from the paused subagent session state.", promptOptions));
 				await awaitAbortable(session.waitForIdle());
 			} else {
-				await awaitAbortable(session.prompt(task, promptOptions));
+				if (options.taskImages?.length && !session.model?.input.includes("image")) {
+					// Providers drop images a model cannot read; the task would run without evidence it names.
+					throw new Error(
+						`${session.model ? formatModelString(session.model) : "The resolved model"} does not accept image input, so the ${options.taskImages.length} attached image(s) cannot be read; choose a vision-capable model.`,
+					);
+				}
+				await awaitAbortable(
+					session.prompt(
+						task,
+						options.taskImages?.length ? { ...promptOptions, images: options.taskImages } : promptOptions,
+					),
+				);
 				await awaitAbortable(session.waitForIdle());
 			}
 
@@ -2640,6 +2729,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 					await awaitAbortable(
 						session.prompt(reminder, {
 							attribution: "agent",
+							...(options.requiredModel ? { onPreflightAcceptCommit: assertRequiredModel } : {}),
 							...(isFinalRetry && reminderToolChoiceResult.exactNamed && reminderToolChoiceResult.choice
 								? { toolChoice: reminderToolChoiceResult.choice }
 								: {}),
@@ -2951,6 +3041,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 		routing: routingEvidence,
 		contextWindow: progress.contextWindow,
 		modelOverride,
+		effectiveModel: lastAssistantModelString ?? activeProviderModelString ?? resolvedModelString,
 		modelSubstitutionWarning,
 		fastMode: progress.fastMode,
 		error: exitCode !== 0 && stderr ? stderr : undefined,
