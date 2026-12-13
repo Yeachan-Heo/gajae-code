@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Report idle local Orca OMP ACP sessions. Never signals unless --apply is explicit."""
+"""Report idle local Orca OMP ACP sessions (Python 3.8+). Never signals unless --apply is explicit."""
 from __future__ import annotations
 
 import argparse
@@ -79,7 +79,10 @@ def rpc(orca, *args):
 
 
 def sid(value):
-    value = value.removeprefix('orca_session_id:') if isinstance(value, str) else ''
+    prefix = 'orca_session_id:'
+    require(isinstance(value, str), 'session_identity_unverified')
+    if value.startswith(prefix):
+        value = value[len(prefix):]
     require(UUID.fullmatch(value), 'session_identity_unverified')
     return value
 
@@ -157,7 +160,7 @@ def inventory(call):
                 identity = row['resource']['endpointIncarnation']
                 require(isinstance(identity, str) and identity, 'worker_identity_unverified')
                 if identity.startswith('structured:'):
-                    workers.add(sid(identity.removeprefix('structured:')))
+                    workers.add(sid(identity[len('structured:'):]))
             cursor = page['nextCursor']
             if page['hasMore'] is False and cursor is None and count == total:
                 break

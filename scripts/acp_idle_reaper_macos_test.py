@@ -5,6 +5,7 @@ import re
 import tempfile
 import time
 import unittest
+from contextlib import ExitStack
 from dataclasses import replace
 from unittest.mock import Mock, patch
 
@@ -60,9 +61,19 @@ def inventory():
 
 class SafetyTests(unittest.TestCase):
     def setUp(self):
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
         self.command = reaper.command
-        self.enterContext(patch.object(reaper, 'select', Mock()))
-        self.enterContext(patch.object(reaper, 'command', side_effect=AssertionError('unexpected command')))
+        self.stack.enter_context(patch.object(reaper, 'select', Mock()))
+        self.stack.enter_context(patch.object(reaper, 'command', side_effect=AssertionError('unexpected command')))
+
+    def test_session_id_accepts_only_one_optional_prefix(self):
+        prefix = 'orca_session_id:'
+        self.assertEqual(reaper.sid(SESSION), SESSION)
+        self.assertEqual(reaper.sid(prefix + SESSION), SESSION)
+        for value in (None, prefix, prefix + prefix + SESSION, 'other:' + SESSION):
+            with self.subTest(value=value), self.assertRaisesRegex(reaper.Unverified, 'session_identity_unverified'):
+                reaper.sid(value)
 
     def test_helper_timeout_bounds_cleanup(self):
         expired = reaper.subprocess.TimeoutExpired('helper', 2)
@@ -221,12 +232,12 @@ class SafetyTests(unittest.TestCase):
 
     def mock_fence(self, events):
         paths = [reaper.STATE / f'{kind}-admission.lock' for kind in ('settlement', 'chat')]
-        self.enterContext(patch.object(os, 'open', side_effect=lambda path, _: 123 + paths.index(path)))
-        self.enterContext(patch.object(os, 'fstat', return_value=Mock(
+        self.stack.enter_context(patch.object(os, 'open', side_effect=lambda path, _: 123 + paths.index(path)))
+        self.stack.enter_context(patch.object(os, 'fstat', return_value=Mock(
             st_mode=reaper.stat.S_IFREG, st_uid=os.getuid(), st_nlink=1)))
-        self.enterContext(patch.object(os, 'close', side_effect=lambda fd: events.append(('release', fd))))
-        return self.enterContext(patch.object(reaper.fcntl, 'flock',
-                                              side_effect=lambda fd, _: events.append(('lock', fd))))
+        self.stack.enter_context(patch.object(os, 'close', side_effect=lambda fd: events.append(('release', fd))))
+        return self.stack.enter_context(patch.object(reaper.fcntl, 'flock',
+                                                     side_effect=lambda fd, _: events.append(('lock', fd))))
 
     def test_final_live_check_after_settlement_and_inspection(self):
         baseline = reaper.Proof(b'original', (), ('inode',), (1000, 1000), 1)
