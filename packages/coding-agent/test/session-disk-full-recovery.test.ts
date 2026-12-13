@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
+import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { ManagedSessionDescendantStore } from "../src/session/internal/managed-session-storage";
 import { SessionManager } from "../src/session/session-manager";
@@ -8,26 +9,26 @@ const tempDirs: string[] = [];
 
 afterEach(async () => {
 	vi.restoreAllMocks();
-	for (const dir of tempDirs.splice(0)) await fs.promises.rm(dir, { recursive: true, force: true });
+	for (const dir of tempDirs.splice(0)) await fsp.rm(dir, { recursive: true, force: true });
 });
 
-function tempRoot(): string {
-	const root = fs.mkdtempSync(path.join(import.meta.dirname, ".tmp-disk-full-recovery-"));
+async function tempRoot(): Promise<string> {
+	const root = await fsp.mkdtemp(path.join(import.meta.dirname, ".tmp-disk-full-recovery-"));
 	tempDirs.push(root);
 	return root;
 }
 
-function managedSession(): SessionManager {
-	const root = tempRoot();
+async function managedSession(): Promise<SessionManager> {
+	const root = await tempRoot();
 	const cwd = path.join(root, "workspace");
-	fs.mkdirSync(cwd, { recursive: true });
+	await fsp.mkdir(cwd, { recursive: true });
 	const destination = SessionManager.managedDestination(cwd, path.join(root, "agent"));
 	if (destination.kind !== "managed") throw new Error("Expected managed destination");
 	return SessionManager.create(cwd, destination);
 }
 
-function fileSession(): SessionManager {
-	const root = tempRoot();
+async function fileSession(): Promise<SessionManager> {
+	const root = await tempRoot();
 	return SessionManager.create(root, path.join(root, "sessions"));
 }
 
@@ -45,19 +46,37 @@ async function onDisk(manager: SessionManager): Promise<string> {
 	return sessionFile;
 }
 
-function persistedContents(sessionFile: string): string[] {
-	return fs
-		.readFileSync(sessionFile, "utf8")
-		.split("\n")
-		.filter(line => line.length > 0)
-		.map(line => JSON.parse(line) as { message?: { content?: unknown } })
-		.flatMap(record => (typeof record.message?.content === "string" ? [record.message.content] : []));
+/** Message contents of the transcript, or `torn` when its last line is incomplete. */
+async function persistedContents(sessionFile: string): Promise<string[] | "torn"> {
+	const parsed = Bun.JSONL.parseChunk(await Bun.file(sessionFile).text());
+	if (!parsed.done || parsed.error) return "torn";
+	return (parsed.values as Array<{ message?: { content?: unknown } }>).flatMap(record =>
+		typeof record.message?.content === "string" ? [record.message.content] : [],
+	);
+}
+
+/** Fail the plain writer's line containing `marker` after the kernel took its first bytes. */
+function tearLineOnFullDisk(marker: string): { mockRestore(): void } {
+	const realWriteSync = fs.writeSync;
+	return vi.spyOn(fs, "writeSync").mockImplementation(((
+		fd: number,
+		buffer: string | NodeJS.ArrayBufferView,
+		...rest: unknown[]
+	) => {
+		const bytes =
+			typeof buffer === "string"
+				? Buffer.from(buffer)
+				: Buffer.from(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+		if (!bytes.includes(marker)) return (realWriteSync as (...args: unknown[]) => number)(fd, buffer, ...rest);
+		realWriteSync(fd, bytes.subarray(0, 7));
+		throw diskFullError("ENOSPC");
+	}) as typeof fs.writeSync);
 }
 
 describe("SessionManager disk-full recovery", () => {
 	for (const code of ["ENOSPC", "EDQUOT"] as const) {
 		it(`persists again on a managed transcript once ${code} clears`, async () => {
-			const manager = managedSession();
+			const manager = await managedSession();
 			try {
 				const sessionFile = await onDisk(manager);
 				const appendSpy = vi
@@ -73,7 +92,7 @@ describe("SessionManager disk-full recovery", () => {
 				appendSpy.mockRestore();
 				manager.appendMessage({ role: "user", content: "after-free", timestamp: 3 });
 				await manager.flush();
-				expect(persistedContents(sessionFile)).toEqual(["before", "after-free"]);
+				expect(await persistedContents(sessionFile)).toEqual(["before", "after-free"]);
 			} finally {
 				await manager.close();
 			}
@@ -81,35 +100,42 @@ describe("SessionManager disk-full recovery", () => {
 	}
 
 	it("rewrites a line a full disk tore, once space clears", async () => {
-		const manager = fileSession();
+		const manager = await fileSession();
 		try {
 			const sessionFile = await onDisk(manager);
-			const realWriteSync = fs.writeSync;
-			const writeSpy = vi.spyOn(fs, "writeSync").mockImplementation(((
-				fd: number,
-				buffer: string | NodeJS.ArrayBufferView,
-				...rest: unknown[]
-			) => {
-				const bytes =
-					typeof buffer === "string"
-						? Buffer.from(buffer)
-						: Buffer.from(buffer.buffer, buffer.byteOffset, buffer.byteLength);
-				if (!bytes.includes("while-full"))
-					return (realWriteSync as (...args: unknown[]) => number)(fd, buffer, ...rest);
-				// The kernel accepts part of the line, then the device fills up.
-				realWriteSync(fd, bytes.subarray(0, 7));
-				throw diskFullError("ENOSPC");
-			}) as typeof fs.writeSync);
+			const writeSpy = tearLineOnFullDisk("while-full");
 			expect(() => manager.appendMessage({ role: "user", content: "while-full", timestamp: 2 })).toThrow("ENOSPC");
 			writeSpy.mockRestore();
-			expect(() => persistedContents(sessionFile)).toThrow();
+			expect(await persistedContents(sessionFile)).toBe("torn");
 
 			manager.appendMessage({ role: "user", content: "after-free", timestamp: 3 });
 			await manager.flush();
-			// Every line parses again: the owed full rewrite replaced the torn tail.
-			expect(persistedContents(sessionFile)).toEqual(["before", "after-free"]);
+			// The owed full rewrite replaced the torn tail.
+			expect(await persistedContents(sessionFile)).toEqual(["before", "after-free"]);
 		} finally {
 			await manager.close();
 		}
+	});
+
+	it("does not let a strictly resumed session close over a torn tail", async () => {
+		const created = await fileSession();
+		const sessionFile = await onDisk(created);
+		await created.close();
+		const inspection = await SessionManager.inspectSessionTailReadOnly(sessionFile);
+		if (inspection.kind === "error") throw new Error(`Expected resumable session, got ${inspection.reason}`);
+		const opened = await SessionManager.openExistingStrict(inspection.identity, path.dirname(sessionFile));
+		if (opened.kind !== "opened") throw new Error(`Expected strict open, got ${opened.kind}`);
+		const manager = opened.manager;
+
+		const writeSpy = tearLineOnFullDisk("while-full");
+		expect(() => manager.appendMessage({ role: "user", content: "while-full", timestamp: 2 })).toThrow("ENOSPC");
+		writeSpy.mockRestore();
+
+		// The repair is still owed, so closing without another append must not report success.
+		expect((await manager.closeStrict()).kind).toBe("close_failed_retryable");
+		// The retried close publishes it: the transcript resumes again.
+		expect((await manager.closeStrict()).kind).toBe("closed");
+		expect(await persistedContents(sessionFile)).toEqual(["before"]);
+		expect((await SessionManager.inspectSessionTailReadOnly(sessionFile)).kind).not.toBe("error");
 	});
 });

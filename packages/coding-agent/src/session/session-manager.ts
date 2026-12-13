@@ -13553,6 +13553,9 @@ export class SessionManager {
 		// a partial write tore is rewritten whole, and close() retries it.
 		if (isDiskFull(normalized)) {
 			this.#needsFullRewriteOnNextPersist = true;
+			// A strictly resumed session skips ordinary rewrite debt at close; mark the repair as
+			// a pending mutation so closeStrict() publishes it or reports the failure.
+			if (this.#readOnlyResume) this.#strictResumeMutationPending = true;
 			logger.warn("Session transcript write failed: the disk is full.", {
 				sessionFile: this.#sessionFile,
 				error: normalized.message,
