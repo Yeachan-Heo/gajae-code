@@ -406,9 +406,8 @@ export async function submitInteractiveInput(
 		| "waitForAgentEnd"
 	> &
 		Partial<Pick<InteractiveMode, "handleRefusedSessionTurn">>,
-	session: Pick<AgentSession, "prompt" | "promptCustomMessage"> & {
-		continuePersistedHistory?: AgentSession["continuePersistedHistory"];
-	},
+	session: Pick<AgentSession, "prompt" | "promptCustomMessage"> &
+		Partial<Pick<AgentSession, "sessionManager" | "continuePersistedHistory">>,
 	input: SubmittedUserInput,
 ): Promise<void> {
 	if (input.cancelled) {
@@ -417,8 +416,21 @@ export async function submitInteractiveInput(
 	// A turn enforce refused (another process holds the session, or gjc could not check), or one
 	// refused at prompt ingress (a session transition or busy admission), restores the draft; a held
 	// session gets the held warning.
+	// /new invalidates the branch before aborting the predecessor, while its id is still current.
+	const manager = session.sessionManager;
+	const sessionId = manager?.getSessionId();
+	const branch = manager?.getBranchGeneration();
+	let accepted = false;
 	const reportFailure = (error: unknown): void => {
-		const refused = isUnsentTurnRefusal(error);
+		const cancelled = !accepted && error instanceof Error && error.name === "PromptPreflightCancelledError";
+		if (
+			cancelled &&
+			(session.sessionManager !== manager ||
+				manager?.getSessionId() !== sessionId ||
+				manager?.getBranchGeneration() !== branch)
+		)
+			return;
+		const refused = isUnsentTurnRefusal(error) || cancelled;
 		if (refused && mode.handleRefusedSessionTurn) mode.handleRefusedSessionTurn(error, input);
 		else mode.showError(operatorErrorMessage(error));
 	};
@@ -442,7 +454,14 @@ export async function submitInteractiveInput(
 						display: input.display ?? false,
 						attribution: "agent",
 					})
-				: session.prompt(input.text, { images: input.images });
+				: session.prompt(input.text, {
+						images: input.images,
+						// Opt into rejection before admission, rather than the legacy silent
+						// cancellation, so the retained submission can be handed back intact.
+						onPreflightAccepted: () => {
+							accepted = true;
+						},
+					});
 			const promptResult = prompt.then(
 				() => ({ type: "prompt" as const }),
 				(error: unknown) => ({ type: "error" as const, error }),
@@ -1161,8 +1180,9 @@ export async function runInteractiveMode(
 	}
 	logger.time("interactive:firstPaint", () => mode.renderInitialMessages(undefined, { preserveExistingChat: true }));
 	if (options?.stopAfterFirstPaint) {
-		// GJC_TIMING=x probe: the cold-start measurement ends here, so tear the UI
-		// down with the same shutdown/stop order the interactive exit path uses.
+		// GJC_TIMING=x ends at first paint. Report before shutdown, which can
+		// exit the process through postmortem.quit before control returns to main.
+		logger.printTimings();
 		await mode.shutdown();
 		mode.stop();
 		return;
@@ -3225,10 +3245,8 @@ export async function runRootCommand(
 					);
 				} catch (error) {
 					logger.warn("Timing probe interactive boot failed", { error: String(error) });
+					logger.printTimings();
 				}
-				// Report before teardown so Total ends at first paint, not at the end
-				// of session persistence and resource cleanup.
-				logger.printTimings();
 				await session.dispose();
 				process.exit(0);
 			}

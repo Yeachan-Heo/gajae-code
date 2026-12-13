@@ -318,6 +318,49 @@ describe("queued promotion run identity (#4668)", () => {
 		await promptDone;
 	});
 
+	it("rolls back owned deferred input without losing unrelated work or duplicating a retry", async () => {
+		const fixture = buildAbortableTrackedTransitionFixture();
+		session = fixture.session;
+		const promptDone = session.prompt("first task");
+		await fixture.firstToolStarted.promise;
+		try {
+			await session.sendUserMessage("older deferred input", {
+				deliverAs: "followUp",
+				sdkRunCapability: createSdkRunCapability("rollback-older"),
+			} as never);
+			const owned = new Set<AgentMessage>();
+			const removals: boolean[] = [];
+			await session.collectQueuedMessages(owned, () =>
+				fixture.session.sendUserMessage("restored batch", {
+					deliverAs: "followUp",
+					onQueuedPromoted: (promotion: { removed?: boolean }) => removals.push(promotion.removed === true),
+				} as never),
+			);
+			expect(session.agent.snapshotFollowUp()).toHaveLength(0);
+			session.dropQueuedUserInput(owned);
+			expect(session.getQueuedMessages().followUp).toEqual(["older deferred input"]);
+			expect(removals).toEqual([true]);
+			fixture.firstGate.resolve();
+			fixture.secondGate.resolve();
+			await promptDone;
+			await session.waitForIdle();
+			await session.prompt("restored batch");
+			const userTexts = session.agent.state.messages
+				.filter(message => message.role === "user")
+				.flatMap(message =>
+					typeof message.content === "string"
+						? [message.content]
+						: message.content.filter(part => part.type === "text").map(part => part.text),
+				);
+			expect(userTexts.filter(text => text === "restored batch")).toHaveLength(1);
+			expect(userTexts.filter(text => text === "older deferred input")).toHaveLength(1);
+		} finally {
+			fixture.firstGate.resolve();
+			fixture.secondGate.resolve();
+			await promptDone;
+		}
+	});
+
 	it("clearQueue fires removal dispositions for deferred SDK follow-ups (#4668)", async () => {
 		// Exact-head review HIGH: clearQueue dropped #deferredSdkFollowUps without
 		// firing their promotion hooks, leaving callbacks and reconciliation rows

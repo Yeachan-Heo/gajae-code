@@ -319,14 +319,21 @@ describe("AgentSession IRC roster delivery", () => {
 		});
 		addPeer(harness.registry);
 
-		const stalePrompt = prompt(harness, "stale");
+		const outcome = prompt(harness, "stale").then(
+			() => undefined,
+			(error: unknown) => error,
+		);
 		await claimAcquired.promise;
-		await harness.session.newSession();
+		const transitioned = await harness.session.newSession();
 		apiKey.resolve("test-key");
-		await stalePrompt;
+		expect(transitioned).toBe(true);
+		expect(await outcome).toMatchObject({ name: "PromptPreflightCancelledError", code: "busy" });
 
 		expect(deliveredRosters(harness)).toHaveLength(0);
 		await prompt(harness, "fresh");
+		expect(deliveredRosters(harness)).toHaveLength(1);
+		expect(deliveredRosters(harness)[0]).toContain("1-Worker (1-Worker label)");
+		await prompt(harness, "unchanged");
 		expect(deliveredRosters(harness)).toHaveLength(1);
 	});
 

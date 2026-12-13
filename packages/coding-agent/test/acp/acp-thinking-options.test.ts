@@ -1,10 +1,11 @@
 import { expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { AgentSideConnection, SessionNotification } from "@agentclientprotocol/sdk";
+import type { SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import { TempDir } from "@gajae-code/utils";
 import packageJson from "../../package.json" with { type: "json" };
 import { AcpAgent, acpSessionStateFromConfig } from "../../src/modes/acp/acp-agent";
+import type { AcpClientPeer } from "../../src/modes/acp/acp-connection";
 import { writeBrokerDiscovery } from "../../src/sdk/broker/discovery";
 import { SessionIndex } from "../../src/sdk/broker/session-index";
 
@@ -38,6 +39,7 @@ type ThinkingFixture = {
 	agent: AcpAgent;
 	sessionId: string;
 	controlOperations: string[];
+	controlRequests: Array<{ operation: string; input: unknown }>;
 	queryOperations: string[];
 	updates: SessionNotification[];
 	dispose(): void;
@@ -49,6 +51,7 @@ async function createThinkingFixture(
 	options?: {
 		model?: string;
 		modelPreset?: string;
+		profiles?: Array<{ id: string; displayName?: string; available?: boolean }>;
 		onThinkingSet?: (setModelState: (model: string, modelPreset?: string) => void) => void;
 	},
 ): Promise<ThinkingFixture> {
@@ -58,7 +61,12 @@ async function createThinkingFixture(
 	const token = "acp-thinking-options-token";
 	const sessionId = "thinking-options-session";
 	const controlOperations: string[] = [];
+	const controlRequests: Array<{ operation: string; input: unknown }> = [];
 	const queryOperations: string[] = [];
+	const profiles = options?.profiles ?? [
+		{ id: "codex-medium", displayName: "Codex Medium", available: true },
+		{ id: "claude-opus", displayName: "Claude Opus", available: true },
+	];
 	let currentThinking = "off";
 	let currentModel = options?.model ?? "test/reasoning-model";
 	let currentPreset = options?.modelPreset;
@@ -140,10 +148,7 @@ async function createThinkingFixture(
 								: query === "providers.list/active"
 									? [{ provider: "test", connectionKind: "credential" }]
 									: query === "models.profiles.list"
-										? [
-												{ id: "codex-medium", displayName: "Codex Medium", available: true },
-												{ id: "claude-opus", displayName: "Claude Opus", available: true },
-											]
+										? profiles
 										: [];
 					const result =
 						query === "runtime.capabilities"
@@ -155,7 +160,10 @@ async function createThinkingFixture(
 					return;
 				}
 				if (frame.type !== "control_request") return;
-				if (typeof frame.operation === "string") controlOperations.push(frame.operation);
+				if (typeof frame.operation === "string") {
+					controlOperations.push(frame.operation);
+					controlRequests.push({ operation: frame.operation, input: frame.input });
+				}
 				if (frame.operation === "thinking.set" && applyThinking) {
 					currentThinking = String((frame.input as { level?: unknown })?.level ?? "off");
 					options?.onThinkingSet?.((model, modelPreset) => {
@@ -191,7 +199,7 @@ async function createThinkingFixture(
 			},
 			signal: abort.signal,
 			closed: Promise.withResolvers<void>().promise,
-		} as unknown as AgentSideConnection,
+		} as unknown as AcpClientPeer,
 		{ agentDir },
 	);
 	const created = await agent.newSession({ cwd, mcpServers: [] });
@@ -199,6 +207,7 @@ async function createThinkingFixture(
 		agent,
 		sessionId: created.sessionId,
 		controlOperations,
+		controlRequests,
 		queryOperations,
 		updates,
 		dispose: () => {
@@ -353,6 +362,55 @@ test("refetches the preset catalog when thinking.set overlaps with a model-to-pr
 		expect(modelOption.options).toEqual([
 			{ value: "codex-medium", name: "Codex Medium" },
 			{ value: "claude-opus", name: "Claude Opus" },
+		]);
+	} finally {
+		fixture.dispose();
+	}
+});
+
+test("routes concrete provider/id values to model.set while preserving bare and slash-bearing profile ids on model.profile.set", async () => {
+	const fixture = await createThinkingFixture(["off"], true, {
+		model: "gajae-code/codex-medium",
+		modelPreset: "codex-medium",
+		profiles: [
+			{ id: "codex-medium", displayName: "Codex Medium", available: true },
+			{ id: "claude-opus", displayName: "Claude Opus", available: true },
+			{ id: "team/custom-profile", displayName: "Team Custom", available: true },
+			{ id: "team/unavailable-profile", displayName: "Team Unavailable", available: false },
+		],
+	});
+	try {
+		fixture.controlRequests.length = 0;
+		await fixture.agent.setSessionConfigOption({
+			sessionId: fixture.sessionId,
+			configId: "model",
+			value: "__custom__",
+		});
+		await fixture.agent.setSessionConfigOption({
+			sessionId: fixture.sessionId,
+			configId: "model",
+			value: "test/other-model",
+		});
+		await fixture.agent.setSessionConfigOption({
+			sessionId: fixture.sessionId,
+			configId: "model",
+			value: "claude-opus",
+		});
+		await fixture.agent.setSessionConfigOption({
+			sessionId: fixture.sessionId,
+			configId: "model",
+			value: "team/custom-profile",
+		});
+		await fixture.agent.setSessionConfigOption({
+			sessionId: fixture.sessionId,
+			configId: "model",
+			value: "team/unavailable-profile",
+		});
+		expect(fixture.controlRequests).toEqual([
+			{ operation: "model.set", input: { id: "test/other-model" } },
+			{ operation: "model.profile.set", input: { id: "claude-opus" } },
+			{ operation: "model.profile.set", input: { id: "team/custom-profile" } },
+			{ operation: "model.profile.set", input: { id: "team/unavailable-profile" } },
 		]);
 	} finally {
 		fixture.dispose();

@@ -1,4 +1,5 @@
 import {
+	credentialMatchesOrigin,
 	getBundledProviders,
 	getEnvApiKey,
 	getOAuthProviders,
@@ -7,8 +8,10 @@ import {
 	type ProviderEndpointField,
 	resolveOAuthStorageProvider,
 } from "@gajae-code/ai/core";
+import { resolveLoopbackOpenAIBaseUrl } from "@gajae-code/ai/utils/discovery/openai-compatible";
 import { isDirectLoopbackHost, isLoopbackHost } from "@gajae-code/ai/utils/loopback-transport";
 import { $pickCredentialEnv, $rotatingCredentialEnv } from "@gajae-code/utils/env";
+import { FileLockAcquireError, isPersistentLockFailure } from "../config/file-lock";
 import type { ProviderDiscoveryStatus } from "../config/model-discovery-manager";
 import { resolveApiKeyConfig } from "../config/model-registry";
 import type { AgentSession } from "../session/agent-session";
@@ -25,6 +28,7 @@ import {
 	type ProviderDiscoveryProbeResult,
 	type ProviderSetupApi,
 	type ProviderSetupInput,
+	type ProviderSetupResult,
 	ProviderSignedInError,
 	probeOpenAIModelsList,
 	readModelsConfigProviders,
@@ -56,6 +60,12 @@ export interface ProviderPresetSummary {
 	provider: string;
 	/** models.yml already has this provider; adding again needs `replace: true`. */
 	configured: boolean;
+	/**
+	 * The address models.yml holds for the provider, without userinfo, query or fragment (as
+	 * `provider.endpoint.get` returns it), so a client can prefill a preset that takes `baseUrl`.
+	 * Null when the provider is not configured or its entry has no usable address.
+	 */
+	configuredBaseUrl: string | null;
 }
 
 export type ProviderEndpointSource = "models.yml" | "env" | "default";
@@ -76,7 +86,8 @@ export interface ProviderSetupSaved {
 	saved: true;
 	/**
 	 * Where the provider's key resolves from after an add; absent for endpoint changes. "unverified":
-	 * the env reference was written but the credential store could not be read, so a stored key may outrank it.
+	 * the env reference was written but the credential store could not be read or a stored key's
+	 * resolution is unknown, so a stored key may outrank it.
 	 */
 	credential?: "stored" | "environment" | "unverified";
 	/** The saved endpoint does not apply: an environment endpoint takes precedence (Azure). */
@@ -237,10 +248,15 @@ function baseUrlSpec(
 	defaultBaseUrl: string | undefined,
 	extra: Partial<EndpointSpec> = {},
 ): EndpointSpec {
+	const rule = extra.rule ?? "https-or-loopback";
 	return {
 		defaultBaseUrl,
-		env: () => $pickCredentialEnv(envVar),
-		rule: "https-or-loopback",
+		env: () => {
+			const url = $pickCredentialEnv(envVar);
+			// The runtime ignores non-loopback env overrides for loopback-only providers and uses the default.
+			return rule === "loopback" ? resolveLoopbackOpenAIBaseUrl(url, "") || undefined : url;
+		},
+		rule,
 		compose: values => values.baseUrl ?? invalid("Enter the address."),
 		decompose: baseUrl => ({ baseUrl }),
 		...extra,
@@ -406,6 +422,15 @@ export class ProviderSetupControls {
 			// A write the retirement signal stopped (at the lock or before the rename) is not a setup failure.
 			if (!this.#current())
 				throw new ProviderSetupError("resource_gone", "Provider setup is no longer active for this session.");
+			if (error instanceof FileLockAcquireError) {
+				if (isPersistentLockFailure(error)) {
+					throw new ProviderSetupError(
+						"unavailable",
+						"Model settings are locked by a process that didn't finish; retrying won't help until that lock is cleaned up.",
+					);
+				}
+				throw new ProviderSetupError("busy", "Model settings are being saved; try again in a moment.");
+			}
 			throw new ProviderSetupError(
 				"provider_setup_failed",
 				"Provider setup failed; the provider settings were not confirmed.",
@@ -438,11 +463,11 @@ export class ProviderSetupControls {
 	 * fails or prints nothing counts as no key. Runs every unresolved command row once; never call
 	 * this while holding the models.yml lock (use {@link #storedKeyResolvedBeforeLock} there).
 	 */
-	async #storedKeyResolves(provider: string): Promise<boolean> {
+	async #storedKeyResolves(provider: string, baseUrl: string): Promise<boolean> {
 		if (this.#storedKeyRows(provider).length === 0) return false;
-		if (this.#storedKeyResolvedBeforeLock(provider)) return true;
-		await this.#session.modelRegistry.authStorage.resolveStoredApiKeys(provider);
-		return this.#storedKeyResolvedBeforeLock(provider);
+		if (this.#storedKeyResolvedBeforeLock(provider, baseUrl)) return true;
+		await this.#session.modelRegistry.authStorage.resolveStoredApiKeys(provider, baseUrl);
+		return this.#storedKeyResolvedBeforeLock(provider, baseUrl);
 	}
 
 	/**
@@ -450,9 +475,18 @@ export class ProviderSetupControls {
 	 * resolution done before the lock) to yield a key. Runs no command. A row changed or added
 	 * since then has no known result and counts as no key, so the decision errs toward refusing.
 	 */
-	#storedKeyResolvedBeforeLock(provider: string): boolean {
+	#storedKeyResolvedBeforeLock(provider: string, baseUrl: string): boolean {
 		const auth = this.#session.modelRegistry.authStorage;
-		return this.#storedKeyRows(provider).some(id => auth.getStoredApiKeyUsability(provider, id) === true);
+		const storageProvider = resolveOAuthStorageProvider(provider);
+		return auth
+			.exportSnapshot()
+			.credentials.some(
+				row =>
+					row.provider === storageProvider &&
+					row.credential.type === "api_key" &&
+					credentialMatchesOrigin(row.credential, baseUrl) &&
+					auth.getStoredApiKeyUsability(provider, row.id) === true,
+			);
 	}
 
 	/**
@@ -488,13 +522,13 @@ export class ProviderSetupControls {
 		return !pastedKey && (savedSends || this.#ambientKey(provider));
 	}
 
-	/** The refusal of an unconfirmed move; the caller confirms with `keepStoredKey: true`. */
+	/** Confirming a move does not change a stored key's origin binding. */
 	#moveRefusal(): ProviderSetupError {
 		return new ProviderSetupError(
 			"credential_rebind_required",
 			this.#brokerStore()
 				? "Keys from a credential broker can't be checked when a provider's address changes. Confirm that any key it has should also be used with the new address."
-				: "This provider has a key for its current address. Confirm that the key should also be used with the new address.",
+				: "This provider has a key for its current address. Confirm the address change. If the key is bound to the old address, save a key for the new address.",
 		);
 	}
 
@@ -521,15 +555,14 @@ export class ProviderSetupControls {
 
 	/**
 	 * Commit a models.yml write: under the credential store's write lock, so no key from any process
-	 * commits between the final rebind check and the rename, re-assert the move decision, take the
-	 * registry reload's place in its queue, then rename. A broker store has no such lock; there every
-	 * origin change already needs confirmation.
+	 * commits between the final validation and the rename. Recheck the credential decisions, take
+	 * the registry reload's place in its queue, then rename. A broker store has no such lock.
 	 */
-	#commitUnderCredentialLock(refuseMove: () => void, commit: CommitReload): ModelsConfigCommit {
+	#commitUnderCredentialLock(validate: () => void, commit: CommitReload): ModelsConfigCommit {
 		return rename => {
 			try {
 				this.#session.modelRegistry.authStorage.underCredentialWriteLock(() => {
-					refuseMove();
+					validate();
 					commit.hold();
 					rename();
 				});
@@ -571,6 +604,9 @@ export class ProviderSetupControls {
 				keyStored,
 				provider: preset.providerId,
 				configured: Object.hasOwn(configured, preset.providerId),
+				configuredBaseUrl: Object.hasOwn(configured, preset.providerId)
+					? (displayUrl(configured[preset.providerId]?.baseUrl) ?? null)
+					: null,
 			};
 		});
 	}
@@ -639,15 +675,23 @@ export class ProviderSetupControls {
 		}
 		if (!this.#current()) return { catalogRefreshed: false, catalogStatus: "unreachable" };
 		if (registry.getError()?.id === "models") return { catalogRefreshed: false, catalogStatus: "config_error" };
-		// A fetch failure is recorded as discovery state, not thrown. Providers discovered through
-		// their bundled descriptor keep no state; for them a listed model is the evidence.
+		// A fetch failure is recorded as discovery state, not thrown. Providers discovered through their
+		// bundled descriptor keep no state: only a fetch from the configured endpoint is a refresh, as
+		// bundled entries or a stale cached catalog would list models after a failed one too.
 		const state = registry.getProviderDiscoveryState(provider);
-		const catalogStatus = state
-			? DISCOVERY_CATALOG_STATUS[state.status]
-			: registry.getAll(this.#credentialSessionId).some(model => model.provider === provider)
-				? undefined
-				: "empty";
+		const catalogStatus = state ? DISCOVERY_CATALOG_STATUS[state.status] : this.#descriptorCatalogStatus(provider);
 		return catalogStatus ? { catalogRefreshed: false, catalogStatus } : { catalogRefreshed: true };
+	}
+
+	#descriptorCatalogStatus(provider: string): ProviderCatalogStatus | undefined {
+		const registry = this.#session.modelRegistry;
+		const listed = registry.getAll(this.#credentialSessionId).some(model => model.provider === provider);
+		const discovery = registry.getDescriptorDiscoveryResult(provider);
+		// No descriptor: nothing is fetched, and the provider's own models are its catalog.
+		if (!discovery) return listed ? undefined : "empty";
+		// `empty` only after a response that listed no usable model.
+		if (discovery.fetched) return discovery.modelCount > 0 && listed ? undefined : "empty";
+		return listed ? "stale" : "unreachable";
 	}
 
 	/**
@@ -675,6 +719,33 @@ export class ProviderSetupControls {
 	#refuseExtensionProvider(provider: string): void {
 		if (this.#session.modelRegistry.isRuntimeRegisteredProvider(provider))
 			invalid("An extension provides this provider; change it in the extension.");
+	}
+
+	/**
+	 * Report where an add's key resolves from, without running key commands. A literal or kept-stored
+	 * add uses the store; an env-backed add checks stored rows against the pre-lock resolution so a
+	 * `!command` that yields nothing reports `"environment"`, while an unreadable store or an
+	 * unresolved row reports `"unverified"`.
+	 */
+	#reportedCredential(
+		provider: string,
+		result: Pick<
+			ProviderSetupResult,
+			"credentialSource" | "storedCredentialShadow" | "storedCredentialShadowUnverified"
+		>,
+	): "stored" | "environment" | "unverified" {
+		if (result.credentialSource === "literal") return "stored";
+		if (result.storedCredentialShadowUnverified) return "unverified";
+		if (!result.storedCredentialShadow) return "environment";
+		const auth = this.#session.modelRegistry.authStorage;
+		const rows = this.#storedKeyRows(provider);
+		if (rows.some(id => auth.getStoredApiKeyUsability(provider, id) === true)) return "stored";
+		if (
+			rows.length < result.storedCredentialShadow.storedApiKeys ||
+			rows.some(id => auth.getStoredApiKeyUsability(provider, id) === undefined)
+		)
+			return "unverified";
+		return "environment";
 	}
 
 	async #add(
@@ -731,7 +802,7 @@ export class ProviderSetupControls {
 				await this.#session.modelRegistry.authStorage.reloadFresh();
 				// The kept key is checked against persisted state here, not the pre-lock read.
 				// Resolved before the lock; here only re-check, never run a key command under the lock.
-				if (setup.keepStoredKey && !this.#storedKeyResolvedBeforeLock(provider))
+				if (setup.keepStoredKey && !this.#storedKeyResolvedBeforeLock(provider, baseUrl))
 					invalid("This preset needs an API key.");
 				const replaced = current.providers?.[provider];
 				// A keyless preset saves its env reference, which then sends that variable's key.
@@ -761,13 +832,7 @@ export class ProviderSetupControls {
 		return {
 			provider: result.providerId,
 			saved: true,
-			// A stored key outranks the env reference, so report where the key actually resolves; when the
-			// store could not be read that is unknown.
-			credential: result.storedCredentialShadowUnverified
-				? "unverified"
-				: result.credentialSource === "literal" || result.storedCredentialShadow
-					? "stored"
-					: "environment",
+			credential: this.#reportedCredential(result.providerId, result),
 			...catalog,
 		};
 	}
@@ -783,13 +848,14 @@ export class ProviderSetupControls {
 		if (preset.parameterized && !baseUrl) invalid("This preset needs your server's address.");
 		if (!preset.parameterized && baseUrl) invalid("This preset uses a fixed address.");
 		// Without a new key, keys already stored for the provider keep being used, untouched.
-		const keepStoredKey = !apiKey && (await this.#storedKeyResolves(preset.providerId));
+		const effectiveBaseUrl = baseUrl ?? preset.baseUrl ?? invalid("This preset needs your server's address.");
+		const keepStoredKey = !apiKey && (await this.#storedKeyResolves(preset.providerId, effectiveBaseUrl));
 		if (!apiKey && !keepStoredKey && !$rotatingCredentialEnv(preset.apiKeyEnv)?.trim())
 			invalid("This preset needs an API key.");
 		return this.#add(
 			preset.providerId,
 			optionalBoolean(input.replace),
-			baseUrl ?? preset.baseUrl ?? "",
+			effectiveBaseUrl,
 			{ preset: preset.id, apiKey, keepStoredKey, baseUrl },
 			optionalBoolean(input.keepStoredKey),
 		);
@@ -856,23 +922,28 @@ export class ProviderSetupControls {
 			if (field.required && values[field.id] === undefined) invalid(`${field.label} is required.`);
 		const baseUrl = endpointUrl(spec.compose(values), spec.rule);
 		const registry = this.#session.modelRegistry;
+		const auth = registry.authStorage;
+		const storageProvider = resolveOAuthStorageProvider(provider);
 		const remote = !isDirectLoopbackHost(new URL(baseUrl).hostname);
 		const keepStoredKey = optionalBoolean(input.keepStoredKey);
 		// Resolve every stored key command before taking the lock; inside it nothing runs and a row
 		// added or changed since then counts as no key.
-		if (spec.keyless) await this.#storedKeyResolves(provider);
+		if (spec.keyless) await this.#storedKeyResolves(provider, baseUrl);
 		this.#assertCurrent();
 		let refuseMove: (() => void) | undefined;
+		let recheckKeyless: (() => void) | undefined;
 		const commit = this.#reloadAtCommit();
 		// The service signal aborts on retirement: nothing is written once the lock is held after that.
 		await updateModelsConfigProvider(
 			this.#modelsPath(),
 			provider,
 			async current => {
+				// Capture persisted row revisions before loading the credentials used for the auth decision.
+				const credentialRows = spec.keyless ? auth.listCredentialRemovalTargets(storageProvider) : undefined;
 				// Persisted credential state, re-read inside this write's models.yml lock: a stale cache
 				// must not write `auth: none` over a key another process already stored.
 				// A broker store answers from a fresh snapshot, so a key another client already stored is seen.
-				await registry.authStorage.reloadFresh();
+				await auth.reloadFresh();
 				this.#assertCurrent();
 				// A saved address with a query is never overwritten. An env address with one is shown by
 				// endpoint.get without it, so only writing that redacted value back is refused (it would
@@ -906,16 +977,16 @@ export class ProviderSetupControls {
 					// here. Other credentials (env, sign-ins) still count; the runtime passes over a stored key
 					// that yields nothing to a runtime key, the config override or the provider's env key,
 					// unless a credential pin holds it.
-					const resolves =
+					const keyResolves = () =>
 						literalKeyResolves(next.apiKey) ||
 						Boolean(next.apiKeyEnv && $rotatingCredentialEnv(next.apiKeyEnv)?.trim()) ||
 						(this.#hasStoredKey(provider)
-							? this.#storedKeyResolvedBeforeLock(provider) ||
-								(!registry.authStorage.hasAnyCredentialPin(provider) && this.#ambientKey(provider))
-							: registry.authStorage.hasAuth(provider, this.#credentialSessionId, {
+							? this.#storedKeyResolvedBeforeLock(provider, baseUrl) ||
+								(!auth.hasAnyCredentialPin(provider) && this.#ambientKey(provider))
+							: auth.hasAuth(provider, this.#credentialSessionId, {
 									owner: registry.getAuthStorageOwner(),
 								}));
-					if (resolves) {
+					if (keyResolves()) {
 						if (next.auth === "none") delete next.auth;
 					} else if (next.apiKeyEnv || next.credential) {
 						// `auth: none` cannot sit beside a declaration, and without it no models load.
@@ -929,13 +1000,26 @@ export class ProviderSetupControls {
 							"This address isn't on this computer, so the provider needs an API key. Save one first.",
 						);
 					} else next.auth ??= "none";
+					if (next.auth === "none") {
+						recheckKeyless = () => {
+							if (
+								!Bun.deepEquals(credentialRows, auth.listCredentialRemovalTargets(storageProvider)) ||
+								keyResolves()
+							)
+								throw new ProviderSetupError(
+									"busy",
+									"This provider's credentials changed while saving. Try again.",
+								);
+						};
+					}
 				}
 				return next;
 			},
 			this.#abort.signal,
-			// Again at the rename, under the credential store's write lock (its rows are read directly), so
-			// no key stored after the decision above can move with the provider.
-			this.#commitUnderCredentialLock(() => refuseMove?.(), commit),
+			this.#commitUnderCredentialLock(() => {
+				refuseMove?.();
+				recheckKeyless?.();
+			}, commit),
 		)
 			.catch((error: unknown) => {
 				throw settingsChangedAsBusy(error);

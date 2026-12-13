@@ -422,7 +422,12 @@ export class EventController {
 		this.#visibleTranscriptChanged = false;
 		this.#handlingEvent = true;
 		try {
-			this.ctx.statusLine.invalidate();
+			// Streaming deltas cannot switch git branches; preserve StatusLine's 1s TTL
+			// branch cache across message_update / tool_execution_update deltas while
+			// invalidating on lifecycle and tool-completion boundaries.
+			if (event.type !== "message_update" && event.type !== "tool_execution_update") {
+				this.ctx.statusLine.invalidate();
+			}
 			this.ctx.updateEditorTopBorder();
 			const run = this.#handlers[event.type] as (e: AgentSessionEvent) => Promise<void>;
 			await run(event);
@@ -1109,9 +1114,7 @@ export class EventController {
 		this.#cancelIdleCompaction();
 		this.ctx.updateEditorBorderColor();
 		this.ctx.autoCompactionEscapeHandler = this.ctx.editor.onEscape;
-		this.ctx.editor.onEscape = () => {
-			this.ctx.session.abortCompaction();
-		};
+		// Keep InputController's full user-interrupt handler during maintenance.
 		clearInteractiveActivityIndicator(this.ctx);
 		const reasonText =
 			event.reason === "overflow" ? "Context overflow detected, " : event.reason === "idle" ? "Idle " : "";
@@ -1181,6 +1184,8 @@ export class EventController {
 		} else {
 			this.ctx.showWarning("Auto context-full maintenance failed; continuing without maintenance");
 		}
+		// Esc replaces the restored batch. Submissions accepted during cancellation
+		// belong to the replacement and still need a drain when maintenance ends.
 		await this.ctx.flushCompactionQueue({ willRetry: event.willRetry });
 		if (this.ctx.isStopped?.()) return;
 		syncInteractiveActivityIndicator(this.ctx);
@@ -1315,6 +1320,15 @@ export class EventController {
 			void this.ctx.session.runIdleCompaction();
 		}, timeoutMs);
 		this.#idleCompactionTimer.unref?.();
+	}
+
+	/** Rearm idle compaction after a live idle setting changes. */
+	refreshIdleCompactionTimer(): void {
+		if (this.ctx.session.isStreaming) {
+			this.#cancelIdleCompaction();
+			return;
+		}
+		this.#scheduleIdleCompaction();
 	}
 
 	#currentContextTokens(): number {

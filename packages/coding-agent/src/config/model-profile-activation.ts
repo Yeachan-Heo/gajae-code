@@ -1,6 +1,6 @@
 import * as util from "node:util";
 import { ThinkingLevel } from "@gajae-code/agent-core";
-import { type Api, isKnownProvider, type Model } from "@gajae-code/ai/core";
+import type { Api, Model } from "@gajae-code/ai/core";
 import { logger } from "@gajae-code/utils";
 import type {
 	AgentSession,
@@ -11,6 +11,7 @@ import type {
 } from "../session/agent-session";
 import { clampExplicitThinkingLevelForModel, formatClampedModelSelector } from "../thinking";
 import { resolveModelProfileName, validateModelProfileName } from "./model-profile-contract";
+import { unknownProfileProviders } from "./model-profile-prerequisites";
 import {
 	aggregateModelProfileRequiredProviders,
 	deriveModelProfileMappedProviders,
@@ -1118,25 +1119,8 @@ export async function resolveModelProfileDefaultChain(options: {
 	const requiredProviderSet = new Set(requiredProviders);
 	const authenticatedProviders = new Set<string>();
 	const missingProviders: string[] = [];
-	const configuredProviderIds = options.modelRegistry.getConfiguredProviderIds?.();
-	if (configuredProviderIds !== undefined || options.modelRegistry.isKnownProvider !== undefined) {
-		const isProviderKnown = (provider: string): boolean =>
-			(options.modelRegistry.isKnownProvider?.(provider) ?? false) ||
-			isKnownProvider(provider) ||
-			configuredProviderIds?.includes(provider) === true;
-		const unknownProviderIds = new Set<string>();
-		for (const provider of requiredProviders) {
-			if (!alternativeSet.has(provider) && !isProviderKnown(provider)) unknownProviderIds.add(provider);
-		}
-		for (const group of alternativeGroups) {
-			if (group.some(isProviderKnown)) continue;
-			for (const provider of group) {
-				if (!isProviderKnown(provider)) unknownProviderIds.add(provider);
-			}
-		}
-		const unknownProviders = [...unknownProviderIds].sort();
-		if (unknownProviders.length > 0) throw new ModelProfileUnknownProviderError(profileLabel, unknownProviders);
-	}
+	const unknownProviders = unknownProfileProviders(profile, options.modelRegistry, requiredProviders);
+	if (unknownProviders.length > 0) throw new ModelProfileUnknownProviderError(profileLabel, unknownProviders);
 	for (const provider of new Set([
 		...requiredProviders,
 		...alternativeSet,
@@ -1186,7 +1170,11 @@ export async function resolveModelProfileDefaultChain(options: {
 		isStagedProviderAuthAvailable(options.modelRegistry, proxyProvider, options.credentialSessionId);
 	if (
 		proxyProvider !== undefined &&
-		!isModelProfileProxyConfigured(proxyProvider, configuredProviderIds, proxyApiKey === kNoAuth)
+		!isModelProfileProxyConfigured(
+			proxyProvider,
+			options.modelRegistry.getConfiguredProviderIds?.(),
+			proxyApiKey === kNoAuth,
+		)
 	) {
 		throw new Error(
 			`modelProfile.proxyProvider "${proxyProvider}" is not configured. Configure it with \`gjc setup provider\` before activating a preset.`,
@@ -1513,8 +1501,11 @@ async function resolveAndClampSelectorValue(
 					options.modelRegistry.lookupAliasExists?.(bareSelector.toLowerCase()) ?? providers.length > 0;
 				if (selectors.length === 1) {
 					if (!aliasKnown) {
-						throw new Error(
-							`Model profile "${profileLabel}" ${role} selector "${bareSelector}" does not match any catalog model`,
+						throw Object.assign(
+							new Error(
+								`Model profile "${profileLabel}" ${role} selector "${bareSelector}" does not match any catalog model`,
+							),
+							{ code: "invalid_input" },
 						);
 					}
 					throw new ModelProfileCredentialError(
@@ -1544,8 +1535,13 @@ async function resolveAndClampSelectorValue(
 		throw new ModelProfileCredentialError(profileLabel, [...unresolvedKnownBareProviders].sort(), role);
 	}
 	if (options.requireQualifiedResolution && !resolvedAny && unresolvedQualifiedSelectors.length > 0) {
-		throw new Error(
-			`Model profile "${profileLabel}" ${role} selectors do not match any catalog model: ${unresolvedQualifiedSelectors.join(", ")}`,
+		throw Object.assign(
+			new Error(
+				`Model profile "${profileLabel}" ${role} selectors do not match any catalog model: ${unresolvedQualifiedSelectors.join(", ")}`,
+			),
+			{
+				code: "invalid_input",
+			},
 		);
 	}
 	return clamped.length === 1 && typeof selectorValue === "string" ? clamped[0] : clamped;
@@ -1728,27 +1724,8 @@ export async function prepareModelProfileActivation(
 		// example a models.yml profile authored on a newer or custom build). A
 		// registry without provider visibility keeps the legacy
 		// credential diagnosis.
-		const configuredProviderIds = options.modelRegistry.getConfiguredProviderIds?.();
-		if (configuredProviderIds !== undefined || options.modelRegistry.isKnownProvider !== undefined) {
-			const isProviderKnown = (provider: string): boolean =>
-				(options.modelRegistry.isKnownProvider?.(provider) ?? false) ||
-				isKnownProvider(provider) ||
-				configuredProviderIds?.includes(provider) === true;
-			const unknownRequiredProviders = new Set<string>();
-			for (const provider of requiredProviders) {
-				if (!alternativeSet.has(provider) && !isProviderKnown(provider)) unknownRequiredProviders.add(provider);
-			}
-			for (const group of alternativeGroups) {
-				if (group.some(isProviderKnown)) continue;
-				for (const provider of group) {
-					if (!isProviderKnown(provider)) unknownRequiredProviders.add(provider);
-				}
-			}
-			const unknownProviderIds = [...unknownRequiredProviders].sort();
-			if (unknownProviderIds.length > 0) {
-				throw new ModelProfileUnknownProviderError(profileLabel, unknownProviderIds);
-			}
-		}
+		const unknownProviderIds = unknownProfileProviders(profile, options.modelRegistry, requiredProviders);
+		if (unknownProviderIds.length > 0) throw new ModelProfileUnknownProviderError(profileLabel, unknownProviderIds);
 
 		const missingProviders: string[] = [];
 		const authenticatedProviders: string[] = [];
@@ -1909,12 +1886,45 @@ export async function prepareModelProfileActivation(
 		const defaultResolutionSkips = defaultResolution.skips;
 		if (bindings.defaultSelector && !defaultModel) {
 			const configuredDefaults = normalizeModelSelectorValue(bindings.defaultSelector);
+			// A default chain is an authentication failure only when some configured
+			// selector resolves against the full catalog (credential-filtered); a chain
+			// whose selectors are all absent from the catalog is invalid input, whatever
+			// skip reason (including a stale open circuit) the resolver recorded.
+			const fullCatalog = options.modelRegistry.getAll(credentialSessionId);
+			const credentialErrorProviders = [
+				...new Set(
+					configuredDefaults.flatMap(selector => {
+						const resolved = resolveModelRoleValue(selector, fullCatalog, {
+							settings: options.settings as Settings,
+							modelRegistry: options.modelRegistry as ModelRegistry,
+							sessionId: options.session.sessionId,
+							credentialSessionId,
+							aliasIntent: "preset-equivalent",
+						}).model;
+						return resolved ? [resolved.provider] : [];
+					}),
+				),
+			].sort();
+			const errorCode = credentialErrorProviders.length > 0 ? "authentication_failed" : "invalid_input";
 			if (configuredDefaults.length === 1) {
-				throw new Error(
-					`Model profile "${profileLabel}" default selector did not resolve: ${configuredDefaults[0]}`,
+				if (errorCode === "authentication_failed") {
+					// Preserve credential errors through proper class rather than a typed plain Error
+					throw new ModelProfileCredentialError(profileLabel, credentialErrorProviders, "default");
+				}
+				throw Object.assign(
+					new Error(`Model profile "${profileLabel}" default selector did not resolve: ${configuredDefaults[0]}`),
+					{ code: "invalid_input" },
 				);
 			}
-			throw new Error(`Model profile "${profileLabel}" default selectors did not resolve to an authenticated model`);
+			if (errorCode === "authentication_failed") {
+				throw new ModelProfileCredentialError(profileLabel, credentialErrorProviders, "default");
+			}
+			throw Object.assign(
+				new Error(`Model profile "${profileLabel}" default selectors did not resolve to an authenticated model`),
+				{
+					code: "invalid_input",
+				},
+			);
 		}
 
 		const { modelRoles, agentModelOverrides } = await preflightModelProfileRoleBindings({

@@ -985,4 +985,37 @@ describe("SelectorController model batch assignments", () => {
 		expect(setModelCalls).toHaveLength(1);
 		expect(ctx.showError).not.toHaveBeenCalled();
 	});
+
+	test("a multi-role pick including DEFAULT during a running turn closes the selector before the turn ends", async () => {
+		const { ctx, session } = createControllerContext();
+		const turnEnded = Promise.withResolvers<void>();
+		const originalSetModel = session.setModel.bind(session);
+		session.isAwaitingIdle = true;
+		session.setModel = async (nextModel, role, options) => {
+			await turnEnded.promise;
+			await originalSetModel(nextModel, role, options);
+		};
+		const controller = new SelectorController(ctx as never);
+		controller.showModelSelector();
+		await settleSelectorInput();
+		const selector = ctx.editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent;
+		// Select "all targets" (index 7 in the menu) which includes default
+		selectMenuAction(selector, 7);
+		await settleSelectorInput();
+
+		expect(ctx.restoreComposer).toHaveBeenCalledTimes(1);
+		expect(ctx.showStatus).toHaveBeenCalledWith("Default model change queued until the agent is idle.");
+
+		session.isAwaitingIdle = false;
+		turnEnded.resolve();
+		await settleSelectorInput();
+		await settleSelectorInput();
+
+		expect(session.model).toBe(selectedModel);
+		// After completion, should show the final status with all roles
+		expect(ctx.showStatus).toHaveBeenCalledWith(
+			"All model targets set to provider-a/selected for DEFAULT, EXECUTOR, ARCHITECT, PLANNER, CRITIC, IMAGE.",
+		);
+		expect(ctx.restoreComposer).toHaveBeenCalledTimes(1);
+	});
 });

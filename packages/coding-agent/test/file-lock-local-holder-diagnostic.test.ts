@@ -6,6 +6,7 @@ import {
 	FileLockAcquireError,
 	type FileLockOptions,
 	FileLockTestHooks,
+	isPersistentLockFailure,
 	processStartTime,
 	withFileLock,
 } from "@gajae-code/coding-agent/config/file-lock";
@@ -210,4 +211,61 @@ test("keeps a host-qualified holder opaque to an acquirer carrying no host ident
 	expect(holder).toBe(
 		`held by pid ${process.pid} on host publisher-host (${FOREIGN_PHRASE}) since ${new Date(timestamp).toISOString()}`,
 	);
+});
+
+test("isPersistentLockFailure separates persistent lock blocks from ordinary contention", () => {
+	const file = "/tmp/models.yml";
+	const lock = `${file}.lock`;
+	// Ordinary contention and sharing_violation publication retries are transient.
+	expect(isPersistentLockFailure(new FileLockAcquireError(file, lock, 50, "peer"))).toBe(false);
+	expect(
+		isPersistentLockFailure(
+			new FileLockAcquireError(file, lock, 50, "peer", "acquire_timeout", undefined, undefined, "sharing_violation"),
+		),
+	).toBe(false);
+	expect(
+		isPersistentLockFailure(
+			new FileLockAcquireError(
+				file,
+				lock,
+				2,
+				"live holder",
+				"acquire_timeout",
+				undefined,
+				undefined,
+				"access_denied",
+				true,
+			),
+		),
+	).toBe(false);
+
+	// Orphaned removal transitions, unremovable dead locks, and access_denied without a live holder are persistent.
+	expect(
+		isPersistentLockFailure(
+			new FileLockAcquireError(file, lock, 50, "orphan transition", "orphan_transition", `${lock}.removing`),
+		),
+	).toBe(true);
+	expect(
+		isPersistentLockFailure(
+			new FileLockAcquireError(file, lock, 50, "dead holder", "acquire_timeout", undefined, {
+				outcome: "cleanup_failed",
+				message: "refused",
+			}),
+		),
+	).toBe(true);
+	expect(
+		isPersistentLockFailure(
+			new FileLockAcquireError(
+				file,
+				lock,
+				2,
+				"unknown",
+				"acquire_timeout",
+				undefined,
+				undefined,
+				"access_denied",
+				false,
+			),
+		),
+	).toBe(true);
 });
