@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, mock, spyOn, test } from "bun:test";
 import { runAuthBrokerCommand } from "../src/cli/auth-broker-cli";
 import { SelectorController } from "../src/modes/controllers/selector-controller";
 
@@ -7,7 +7,10 @@ test("OpenCodex login reports proxy status without an origin or credential write
 	const messages: string[] = [];
 	const controller = new SelectorController({
 		session: {
-			modelRegistry: { authStorage: { listCredentialInventory: () => [], listCredentialRemovalTargets: () => [] } },
+			modelRegistry: {
+				authStorage: { listCredentialInventory: () => [], listCredentialRemovalTargets: () => [] },
+				refresh: async () => {},
+			},
 		},
 		showStatus: (message: string) => messages.push(message),
 		showError: (message: string) => {
@@ -22,4 +25,54 @@ test("OpenCodex login reports proxy status without an origin or credential write
 	const text = output.mock.calls.map(call => call[0]).join("");
 	expect(text).toContain("OpenCodex is unavailable");
 	expect(text).not.toContain("Credentials saved");
+});
+
+test("OpenCodex URL-only login awaits model refresh after successful proxy status without writing credentials", async () => {
+	const healthy = async (input: string | URL | Request) => {
+		const url = new URL(String(input));
+		return Response.json({ ok: true, version: "opencodex", port: Number(url.port) });
+	};
+	using _fetch = spyOn(globalThis, "fetch").mockImplementation(
+		Object.assign(healthy, { preconnect: fetch.preconnect }),
+	);
+	const messages: string[] = [];
+	const refreshStarted = Promise.withResolvers<void>();
+	const refreshFinished = Promise.withResolvers<void>();
+	const login = mock(async () => {});
+	const getCredentialBaseUrl = mock(() => "http://127.0.0.1:8080/v1");
+	const refresh = mock(async (_strategy: string, _sessionId: string) => {
+		expect(messages.at(-1)).toContain("OpenCodex is available at http://");
+		refreshStarted.resolve();
+		await refreshFinished.promise;
+	});
+	const controller = new SelectorController({
+		session: {
+			credentialSessionId: "opencodex-url-only-session",
+			modelRegistry: {
+				authStorage: { listCredentialInventory: () => [], listCredentialRemovalTargets: () => [], login },
+				getCredentialBaseUrl,
+				refresh,
+			},
+		},
+		showStatus: (message: string) => messages.push(message),
+		showError: (message: string) => {
+			throw new Error(message);
+		},
+	} as unknown as ConstructorParameters<typeof SelectorController>[0]);
+	let completed = false;
+	const pendingLogin = controller.showOAuthSelector("login", "opencodex").then(() => {
+		completed = true;
+	});
+	await refreshStarted.promise;
+	try {
+		await Bun.sleep(0);
+		expect(completed).toBe(false);
+		expect(refresh.mock.calls).toEqual([["online-if-uncached", "opencodex-url-only-session"]]);
+	} finally {
+		refreshFinished.resolve();
+		await pendingLogin;
+	}
+	expect(completed).toBe(true);
+	expect(getCredentialBaseUrl).not.toHaveBeenCalled();
+	expect(login).not.toHaveBeenCalled();
 });
