@@ -247,7 +247,8 @@ const GO_LOOKUP_NEUTRAL_VALUES = new Map([
 
 /** Whether `gopls` may ask a public host about a private module once this project value is dropped. */
 function droppingExposesLookups(key: string, value: string | undefined): boolean {
-	return GO_MODULE_LOOKUP_ENV.has(key) && !GO_LOOKUP_NEUTRAL_VALUES.get(key)?.includes(value ?? "");
+	if (!value) return false; // Go reads an empty value as unset.
+	return GO_MODULE_LOOKUP_ENV.has(key) && !GO_LOOKUP_NEUTRAL_VALUES.get(key)?.includes(value);
 }
 
 /**
@@ -279,9 +280,11 @@ export function projectSafeGoplsEnv(platform: NodeJS.Platform = process.platform
 		const trusted = $credentialEnv(name);
 		if (trusted !== undefined) env[name] = trusted;
 		else if (env[name] !== GOPLS_ENV_OFF_VALUES.get(key)) {
-			if (droppingExposesLookups(key, env[name])) lookupsOff = true;
+			// The user's own `GOMODCACHE` says where modules are, whatever the `GOPATH`.
+			if (droppingExposesLookups(key, env[name]) && !(key === "GOPATH" && $credentialEnv("GOMODCACHE")))
+				lookupsOff = true;
+			if (env[name]) dropped.add(key);
 			delete env[name];
-			dropped.add(key);
 		}
 	}
 	if (platform === "win32") {

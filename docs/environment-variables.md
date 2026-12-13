@@ -570,11 +570,11 @@ Bash tool commands still receive all of them. Values from the launching shell or
 
 This also covers a `gopls` that you start through a wrapper: the `gopls` entry in your LSP config, whatever its command, and any entry where the command or one whole argument is `gopls`, with or without a path or version, such as `go run golang.org/x/tools/gopls@latest`. For any other wrapper, use the `gopls` entry. Other Go-based servers keep the project's settings.
 
-**Module lookups.** These project settings may be what keeps private module paths away from Go's public servers:
+**Module lookups.** These project settings, unless they are empty, may be what keeps private module paths away from Go's public servers:
 
 - `GOPRIVATE`, `GONOPROXY`, `GONOSUMDB`, `GOPROXY`, `GOSUMDB`, or a `GOENV` file, which name the hosts to ask, and `GOAUTH`, which signs in to them. On Windows also `APPDATA`, the directory where Go looks for its settings file, unless you have set `GOENV` yourself.
 - `GOROOT` or `GOTOOLCHAIN`, which pick a Go installation that can bring such settings in its own `go.env`.
-- `GOMODCACHE`, `GOPATH` or `GOPACKAGESDRIVER`, which take modules from somewhere else.
+- `GOMODCACHE`, `GOPATH` (unless you have set `GOMODCACHE` yourself) or `GOPACKAGESDRIVER`, which take modules from somewhere else.
 - `GOFLAGS`, which can do the same (`-mod=vendor`, `-modfile`, `-overlay`) or leave out the files that import a private module (`-tags`), and `GOFIPS140` with any value other than `off` or `latest`, which also sets a build tag.
 
 When GJC drops one of them and neither the launching shell nor a user-owned `.env` sets the same name, it gives `gopls` `GOPROXY=off` and a `GOSUMDB` that cannot be reached, also in place of your own. `gopls` then works with the modules and Go toolchains in your own module cache, and reports imports from other modules with `could not import`. A `gopls` started with `go run golang.org/x/tools/gopls@…` does not start, because `go run` looks its module up each time; install `gopls` instead. To continue, do one of these:

@@ -298,6 +298,15 @@ describe.skipIf(process.platform === "win32")("gopls and project .env Go setting
 		60_000,
 	);
 
+	it("leaves module lookups on for a project value that Go would not use", async () => {
+		const shell = { GOPROXY: "https://proxy.example" };
+		const empty = Object.fromEntries(Object.keys(LOOKUP_SETTINGS).map(name => [name, ""]));
+		expect((await probeGopls(false, empty, { shell })).gopls).toEqual(shell);
+		// The modules are in the user's own cache, whatever the project's GOPATH.
+		const ownCache = { ...shell, GOMODCACHE: "/operator/cache" };
+		expect((await probeGopls(false, { GOPATH: "/project/path" }, { shell: ownCache })).gopls).toEqual(ownCache);
+	}, 30_000);
+
 	it("leaves module lookups on for a project GOFIPS140 that sets no build tag", async () => {
 		for (const value of ["off", "latest"]) {
 			expect((await probeGopls(false, { GOFIPS140: value })).gopls).toEqual({});
