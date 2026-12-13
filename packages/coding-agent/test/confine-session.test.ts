@@ -40,6 +40,66 @@ async function readHeader(file: string): Promise<Record<string, unknown>> {
 	return JSON.parse((await fs.readFile(file, "utf8")).split(/\r?\n/, 1)[0]!) as Record<string, unknown>;
 }
 
+describe("--confine CLI launch", () => {
+	it.each([
+		{ worktreeArgs: ["--worktree"] },
+		{ worktreeArgs: ["--worktree", "confined"] },
+		{ worktreeArgs: ["-wconfined"] },
+	])("rejects worktree arguments %j before creation on every platform", async ({ worktreeArgs }) => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "confine-worktree-"));
+		const cwd = path.join(root, "workspace");
+		const home = path.join(root, "home");
+		const agentDir = path.join(root, "agent");
+		try {
+			await fs.mkdir(cwd);
+			await fs.mkdir(home);
+			await fs.mkdir(agentDir);
+			// An empty non-repository makes any attempt to plan/create a worktree fail
+			// differently; the incompatible flags must be rejected before that step.
+			const proc = Bun.spawn(
+				[process.execPath, path.resolve(import.meta.dir, "../src/cli.ts"), "--confine", ...worktreeArgs],
+				{
+					cwd,
+					stdin: "ignore",
+					stdout: "pipe",
+					stderr: "pipe",
+					env: {
+						...process.env,
+						HOME: home,
+						USERPROFILE: home,
+						XDG_CONFIG_HOME: path.join(root, "xdg"),
+						XDG_DATA_HOME: path.join(root, "xdg"),
+						PI_CODING_AGENT_DIR: agentDir,
+						PI_NO_TITLE: "1",
+						NO_COLOR: "1",
+						ANTHROPIC_API_KEY: "",
+						ANTHROPIC_OAUTH_TOKEN: "",
+						OPENAI_API_KEY: "",
+						GEMINI_API_KEY: "",
+						GITHUB_TOKEN: "",
+						HTTP_PROXY: "http://127.0.0.1:1",
+						HTTPS_PROXY: "http://127.0.0.1:1",
+					},
+				},
+			);
+			const [stdout, stderr, exitCode] = await Promise.all([
+				new Response(proc.stdout).text(),
+				new Response(proc.stderr).text(),
+				proc.exited,
+			]);
+			expect(exitCode, `${stdout}\n${stderr}`).toBe(1);
+			expect(stderr).toContain("--confine cannot be combined with --worktree");
+			expect(stderr).toContain("external Git metadata outside the confined directory");
+			expect(stderr).toContain("Omit --worktree");
+			expect(stderr).toContain("omit --confine");
+			expect(await fs.readdir(cwd)).toEqual([]);
+			expect(fsSync.existsSync(path.join(agentDir, "sessions"))).toBe(false);
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+});
+
 describe("--confine session format version", () => {
 	it("writes confined transcripts as v6, beyond what a v5-only reader accepts, and ordinary ones as v5", async () => {
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-version-"));

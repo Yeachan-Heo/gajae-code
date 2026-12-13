@@ -156,7 +156,11 @@ export default class Index extends Command {
 		if (parsed.mode !== "acp") assertLocalLaunchArgs(parsed);
 		assertMasterLaunchArgs(parsed);
 		// Let the root command report unsupported confinement before reserving a worktree.
-		if (parsed.help || parsed.version || (parsed.confine && process.platform === "win32")) {
+		if (
+			parsed.help ||
+			parsed.version ||
+			(parsed.confine && (process.platform === "win32" || parseLaunchWorktreeMode(args).mode.enabled))
+		) {
 			await runRootCommand(parsed, args);
 			return;
 		}

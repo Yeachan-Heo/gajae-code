@@ -56,6 +56,7 @@ import { initializeWithSettings } from "./discovery";
 import { findExactMCPConfigPathSymlink, formatExactMCPConfigSymlinkWarning } from "./discovery/mcp-json";
 import { exportFromFile } from "./export/html";
 import type { ExtensionUIContext } from "./extensibility/extensions/types";
+import { parseLaunchWorktreeMode } from "./gjc-runtime/launch-worktree";
 import { releaseLaunchWorktreeReservationAfterRegistration } from "./gjc-runtime/launch-worktree-reservation";
 import { persistCoordinatorRuntimeInputReady } from "./gjc-runtime/session-state-sidecar";
 import { assertMasterLaunchArgs, assertMasterLaunchDisposition, createMasterModeContext } from "./master-mode/context";
@@ -950,6 +951,8 @@ export const BARE_RESUME_CONFLICT_ERROR =
 export const BARE_RESUME_INTERACTIVE_ERROR = "--resume requires an interactive terminal; use --resume <id>.";
 export const CONFINE_UNSUPPORTED_PLATFORM_ERROR =
 	"--confine is not supported on Windows: confined file access needs descriptor-pinned Unix file operations.";
+export const CONFINE_WORKTREE_ERROR =
+	"--confine cannot be combined with --worktree: linked worktrees use external Git metadata outside the confined directory. Omit --worktree and use a standalone checkout for confinement, or omit --confine.";
 
 /** Resolves only the managed agent root needed for pre-consent picker inventory. */
 export function resolveManagedAgentDirForScope(_cwd: string): string {
@@ -2382,6 +2385,11 @@ export async function runRootCommand(
 	dropProjectSuppliedSessionOwnershipOverride(process.env, startupProjectEnvSnapshot());
 	const parsedArgs = parsed;
 	assertMasterLaunchArgs(parsedArgs);
+	if (parsedArgs.confine && parseLaunchWorktreeMode(rawArgs).mode.enabled) {
+		process.stderr.write(`${CONFINE_WORKTREE_ERROR}\n`);
+		if (!deps.suppressProcessExit) process.exitCode = 1;
+		return;
+	}
 	// Refuse before any session exists: every confined file tool would fail on this platform.
 	if (parsedArgs.confine && process.platform === "win32") {
 		process.stderr.write(`${CONFINE_UNSUPPORTED_PLATFORM_ERROR}\n`);
