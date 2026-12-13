@@ -11,8 +11,9 @@ import {
 	getProviderAuthDescriptor,
 	resolveOAuthStorageProvider,
 } from "@gajae-code/ai/core";
+import { logger } from "@gajae-code/utils";
 import type { Settings } from "../config/settings";
-import { clearPersistentPinForRemovedRows } from "../session/account-inventory";
+import { persistentPinRemovalPatches } from "../session/account-inventory";
 import { EXTERNAL_PROVIDER_LABELS, type ImportableCredential } from "../setup/credential-import";
 
 export interface AuthorizationAccount {
@@ -126,9 +127,26 @@ export async function removeAccount(
 	// Listed but not locally removable: the store is a broker's (the TUI's /logout rule).
 	const target = auth.listCredentialRemovalTargets(storageProvider).find(candidate => candidate.id === id);
 	if (!target) throw new AuthorizationBrokerManagedError();
-	await clearPersistentPinForRemovedRows(settings, storageProvider, inventory, [id], { activeStoreIdentity });
-	const result = auth.removeAuthCredentialsHard(storageProvider, [target]);
-	if (result.kind !== "removed") throw new Error("Account inventory changed");
+	const ids = new Set([id]);
+	let removed = false;
+	try {
+		while (!removed) {
+			await settings.commitAtomicBatchWithCurrent(current => {
+				const patches = persistentPinRemovalPatches(current, storageProvider, inventory, ids, activeStoreIdentity);
+				// A matching pin must be durably cleared first. Re-enter the writer lock
+				// to catch any re-pin and delete only in a batch with no YAML write left.
+				if (patches.length > 0) return patches;
+				const result = auth.removeAuthCredentialsHard(storageProvider, [target]);
+				if (result.kind !== "removed") throw new Error("Account inventory changed");
+				removed = true;
+				return [];
+			});
+		}
+	} catch (error) {
+		if (!removed) throw error;
+		// A failed lock release cannot undo the deletion. Let the caller refresh its catalog.
+		logger.warn("SDK account removed but settings cleanup failed");
+	}
 }
 
 export function importCandidate(id: string, credential: ImportableCredential): AuthorizationImportCandidate {
