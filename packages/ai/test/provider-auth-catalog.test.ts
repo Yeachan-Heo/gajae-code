@@ -38,6 +38,8 @@ describe("provider auth catalog", () => {
 			expect(getProviderAuthDescriptor(id).methods.apiKey).toBeUndefined();
 		}
 		expect(getProviderAuthDescriptor("amazon-bedrock").methods.external?.hint).toContain("AWS_REGION");
+		expect(getProviderAuthDescriptor("agy").methods.external?.hint).toContain("agy login");
+		expect(getProviderAuthDescriptor("agy").methods.external?.hint).toContain("agy login --no-browser");
 		expect(getProviderAuthDescriptor("openai-codex-device").desktopHidden).toBe(true);
 	});
 
