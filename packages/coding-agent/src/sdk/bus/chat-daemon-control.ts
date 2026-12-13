@@ -143,10 +143,13 @@ export type ChatDaemonAction = "stop" | "reload";
  * Discord generation 87 rejects inbound commands and actions whose author is
  * not in the configured actor allowlist, so a pre-upgrade owner cannot keep
  * accepting every non-bot guild member.
+ * Discord generation 95 / Slack generation 102 start the daemon without the project
+ * `.env` of the session that starts it, so a pre-upgrade owner cannot keep passing
+ * those values to the SDK broker it starts.
  */
 export const CHAT_DAEMON_GENERATIONS: Readonly<Record<ChatDaemonKind, number>> = {
-	discord: 94,
-	slack: 101,
+	discord: 95,
+	slack: 102,
 };
 
 export function chatDaemonGeneration(kind: ChatDaemonKind): number {
