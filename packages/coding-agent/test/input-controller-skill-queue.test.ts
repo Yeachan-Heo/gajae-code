@@ -273,7 +273,11 @@ describe("InputController #invokeSkillCommand (E1-E3)", () => {
 		const messageArg = firstCall[0];
 		expect(messageArg.content).toContain("Do the thing.");
 		expect(messageArg.content).toContain("User: from compaction");
-		expect(firstCall[1]).toEqual({ streamingBehavior: "followUp", followUpQueuePolicy: "sequential" });
+		expect(firstCall[1]).toEqual({
+			streamingBehavior: "followUp",
+			followUpQueuePolicy: "sequential",
+			onPreflightAccepted: expect.any(Function),
+		});
 		expect(ctx.compactionQueuedMessages).toEqual([]);
 	});
 
@@ -318,6 +322,7 @@ describe("InputController #invokeSkillCommand (E1-E3)", () => {
 		expect(promptCustomMessage.mock.calls[0]?.[1]).toEqual({
 			streamingBehavior: "steer",
 			steerQueuePolicy: "sequential",
+			onPreflightAccepted: expect.any(Function),
 		});
 		expect(ctx.compactionQueuedMessages).toEqual([]);
 	});

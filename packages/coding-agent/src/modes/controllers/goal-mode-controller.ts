@@ -184,6 +184,12 @@ export class GoalModeController {
 		this.#resetContinuationSuppression();
 	}
 
+	onUserInterrupt(): void {
+		this.cancelContinuation();
+		this.#suppressNextContinuation = true;
+		this.#continuationTurnInFlight = false;
+	}
+
 	async handleSessionEvent(event: AgentSessionEvent): Promise<void> {
 		if (event.type === "agent_start") {
 			this.#turnHadToolCalls = false;
@@ -244,6 +250,11 @@ export class GoalModeController {
 			return;
 		}
 		if (event.type !== "agent_end") return;
+		const lastAssistant = event.messages.findLast(message => message.role === "assistant");
+		if (event.stopReason === "cancelled" || lastAssistant?.stopReason === "aborted") {
+			this.onUserInterrupt();
+			return;
+		}
 		if (this.ctx.session.isAwaitingJobs) {
 			this.#continuationTurnInFlight = false;
 			this.cancelContinuation();
