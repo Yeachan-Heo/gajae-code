@@ -14580,6 +14580,14 @@ export class AgentSession {
 		return this.agent.state.isStreaming || this.#livePromptsInFlight() > 0;
 	}
 
+	/** A predecessor can hold or await prompt admission before streaming starts. */
+	get hasPromptAdmission(): boolean {
+		return (
+			this.#activeSessionAdmission?.kind === "prompt" ||
+			this.#sessionAdmissionQueue.some(entry => entry.kind === "prompt")
+		);
+	}
+
 	/**
 	 * Whether the run in progress carries a remote client's message, received through this
 	 * session's SDK endpoint: a run started by one (true from its `agent_start`), a run continuing
@@ -17786,10 +17794,7 @@ export class AgentSession {
 		});
 		assertPromptAdmission();
 		// Check if the message will be queued: if streaming or admission is already active.
-		const willBeQueued =
-			this.isStreaming ||
-			this.#activeSessionAdmission?.kind === "prompt" ||
-			this.#sessionAdmissionQueue.some(e => e.kind === "prompt");
+		const willBeQueued = this.isStreaming || this.hasPromptAdmission;
 		if (willBeQueued) {
 			pendingDisplayTag = this.enqueueCustomMessageDisplay(
 				`/skill:${skill.name}${activation.cleanedArgs ? ` ${activation.cleanedArgs}` : ""}`,
@@ -19104,10 +19109,7 @@ export class AgentSession {
 					};
 				}
 				this.#assertPromptAdmissionFence(promptAdmissionFence);
-				const promptAdmissionContended =
-					options?.streamingBehavior !== undefined &&
-					(this.#activeSessionAdmission?.kind === "prompt" ||
-						this.#sessionAdmissionQueue.some(entry => entry.kind === "prompt"));
+				const promptAdmissionContended = options?.streamingBehavior !== undefined && this.hasPromptAdmission;
 				if (promptAdmissionContended)
 					promptAdmissionFence.predecessorCancellationGeneration = this.#promptPreflightCancellationGeneration;
 				const busySubmission = this.#isLiveTurnBusy() || promptAdmissionContended;
@@ -19297,10 +19299,7 @@ export class AgentSession {
 		// or awaits session admission (agent idle, session not yet live) is queued
 		// as well: entering admission behind that prompt would only get this
 		// message cancelled by the predecessor's preflight reset and lost.
-		const promptAdmissionContended =
-			options?.streamingBehavior !== undefined &&
-			(this.#activeSessionAdmission?.kind === "prompt" ||
-				this.#sessionAdmissionQueue.some(entry => entry.kind === "prompt"));
+		const promptAdmissionContended = options?.streamingBehavior !== undefined && this.hasPromptAdmission;
 		if ((this.#isLiveTurnBusy() || promptAdmissionContended) && !waitedForAbortUnwind) {
 			if (this.#eagerDelegationDirty) throw new Error("Session delegation is not ready");
 			if (!options?.streamingBehavior) {
@@ -19592,12 +19591,13 @@ export class AgentSession {
 		const claimsGenuineUserIntent = message.attribution === "user";
 		const preclaimedUserIntentEpoch = this.#deepInterviewPreclaimedCustomInputEpochs.get(message);
 		this.#deepInterviewPreclaimedCustomInputEpochs.delete(message);
+		const queueSubmission = this.isStreaming || (options?.streamingBehavior !== undefined && this.hasPromptAdmission);
 		const deepInterviewUserIntentEpoch =
-			claimsGenuineUserIntent && !this.isStreaming
+			claimsGenuineUserIntent && !queueSubmission
 				? (preclaimedUserIntentEpoch ?? this.#claimDeepInterviewUserIntent())
 				: preclaimedUserIntentEpoch;
 
-		if (this.isStreaming) {
+		if (queueSubmission) {
 			if (this.#eagerDelegationDirty) throw new Error("Session delegation is not ready");
 			if (!options?.streamingBehavior) {
 				throw new AgentBusyError();
@@ -21485,10 +21485,7 @@ export class AgentSession {
 			}
 			return;
 		}
-		const followUpAdmissionContended =
-			options?.deliverAs === "followUp" &&
-			(this.#activeSessionAdmission?.kind === "prompt" ||
-				this.#sessionAdmissionQueue.some(entry => entry.kind === "prompt"));
+		const followUpAdmissionContended = options?.deliverAs === "followUp" && this.hasPromptAdmission;
 		if (this.isStreaming || followUpAdmissionContended) {
 			// A handoff transition owns the session; a background/custom trigger (cron,
 			// monitor, skill) must not steer/follow-up/queue against the outgoing turn

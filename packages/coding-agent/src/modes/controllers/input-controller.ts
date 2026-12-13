@@ -2103,7 +2103,8 @@ export class InputController {
 				// returned tag is embedded in details so AgentSession.#handleAgentEvent
 				// can remove the matching display entry when the agent consumes this
 				// message (mirrors the user-message dequeue path).
-				if (this.ctx.session.isStreaming) {
+				const queueSkill = this.ctx.session.isStreaming || this.ctx.session.hasPromptAdmission;
+				if (queueSkill) {
 					const tag = this.ctx.session.enqueueCustomMessageDisplay(
 						displayText,
 						forcing ? "steer" : streamingBehavior,
@@ -2130,7 +2131,7 @@ export class InputController {
 					details,
 					text === draftText && !extensionResult.imagesRewritten,
 				);
-				if (!this.ctx.session.isStreaming && !isLast) {
+				if (!queueSkill && !isLast) {
 					await this.ctx.session.sendCustomMessage(skillPrompt);
 					dispatched += 1;
 					continue;
@@ -2154,7 +2155,7 @@ export class InputController {
 				dispatched += 1;
 			}
 			if (clearsComposer && this.ctx.pendingImages === pendingImages) this.ctx.pendingImages = [];
-			if (this.ctx.session.isStreaming) {
+			if (this.ctx.session.isStreaming || this.ctx.session.hasPromptAdmission) {
 				this.ctx.updatePendingMessagesDisplay();
 				this.ctx.ui.requestRender();
 			}

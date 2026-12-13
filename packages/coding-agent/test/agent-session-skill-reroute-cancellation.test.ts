@@ -1035,10 +1035,11 @@ test.serial(
 	},
 );
 
-for (const cancel of [false, true]) {
+for (const scenario of ["before streaming", "during streaming", "cancelled"] as const) {
 	test.serial(
-		`inline skill preparation survives predecessor admission but respects cancellation: ${cancel}`,
+		`inline skill follow-up survives predecessor admission unless explicitly cancelled: ${scenario}`,
 		async () => {
+			const cancel = scenario === "cancelled";
 			tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-skill-contention-"));
 			const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 			authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
@@ -1097,8 +1098,12 @@ for (const cancel of [false, true]) {
 			);
 			try {
 				await loadEntered.promise;
-				refreshRelease.resolve();
-				await turnEntered.promise;
+				if (scenario === "before streaming") {
+					expect(session.isStreaming).toBe(false);
+				} else {
+					refreshRelease.resolve();
+					await turnEntered.promise;
+				}
 				if (cancel) session.cancelPendingPreflightForTerminalAbort();
 				loadRelease.resolve();
 				if (cancel) {
