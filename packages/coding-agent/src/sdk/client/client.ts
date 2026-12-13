@@ -185,6 +185,7 @@ type Cycle = {
 	rejectBackoff?: (error: Error) => void;
 };
 type Incarnation = {
+	idleReleaseV1?: boolean;
 	readonly generation: number;
 	readonly cycle: Cycle;
 	readonly socket: WebSocket;
@@ -426,6 +427,12 @@ export class SdkClient {
 		}
 	}
 
+	/** Only the current socket can attest to the atomic idle-release contract. */
+	get supportsIdleRelease(): boolean {
+		const current = this.#currentSocketRecord;
+		return current?.idleReleaseV1 === true && this.#isActive(current);
+	}
+
 	async control(
 		operation: string,
 		input: Record<string, unknown> = {},
@@ -452,6 +459,19 @@ export class SdkClient {
 			{ type: "query_request", query, input, ...(cursor === undefined ? {} : { cursor }) },
 			options,
 		);
+	}
+
+	/**
+	 * Fence caller-owned deliveries before calling. A v1 released host is stopped, not deleted:
+	 * resume the same session, never create a replacement. Busy/refusal is final for this key;
+	 * reconcile terminal_uncertain or lost replies with the same target and key before acting.
+	 * Never downgrade unknown_operation to session.close (which can signal the host).
+	 */
+	async releaseIdleHost(
+		target: { sessionId: string; endpointGeneration: number; endpointIncarnation: string },
+		options: SdkRequestOptions & { idempotencyKey: string },
+	): Promise<unknown> {
+		return this.global("session.release_idle", target, options);
 	}
 
 	async global(
@@ -1107,6 +1127,8 @@ export class SdkClient {
 			typeof frame.connectionId === "string" && frame.connectionId.length > 0 ? frame.connectionId : undefined;
 		const reconnecting = this.connectionId !== undefined && this.connectionId !== connectionId;
 		incarnation.connectionId = connectionId;
+		incarnation.idleReleaseV1 =
+			Array.isArray(frame.capabilities) && frame.capabilities.includes("session.release_idle.v1");
 		this.connectionId = connectionId;
 		incarnation.phase = "active";
 		this.#currentSocketRecord = incarnation;

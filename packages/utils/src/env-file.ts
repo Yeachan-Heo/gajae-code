@@ -7,6 +7,7 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { parseEnv } from "node:util";
 import { isSafeEnvValue } from "./spawn-env";
 
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -110,10 +111,9 @@ export function parseShellEnvFile(filePath: string): Record<string, string> {
  * Allows values to be quoted with single or double quotes.
  * Returns an object of key-value pairs.
  *
- * The trust guards (`trustedAgentDirOverrideFor`, `trustedConfigDirName`,
- * `filterCredentialInheritedEnv`) decide provenance by comparing
- * `process.env` against this parse, so the accepted syntax must be a superset
- * of what Bun's own dotenv loader honors in `cwd/.env`: `export KEY=value`,
+ * This is the parse GJC installs values from, so the trust guards cover it. What
+ * Bun's own loader reads from the same file can differ and is covered separately
+ * by `bunDeclarations`. Accepted here: `export KEY=value`,
  * whitespace around `=` or `:`, and `#` comments after unquoted values, including
  * a backslash before `#` (quotes keep their `#`). Values that Bun would expand
  * (`$VAR`, `${VAR}`, backticks,
@@ -158,10 +158,11 @@ export function parseEnvFileContent(content: string): Record<string, string> {
 /**
  * What the caller's checkout declares through its dotenv files.
  *
- * `values` is the merged declaration set, later layers winning. `dynamic` holds
- * the keys whose surviving declaration is one Bun expands at load time, or whose
- * raw text is quoted in a way this line parser does not decode. Provenance
- * refuses those keys instead of comparing a value Bun may have loaded differently.
+ * `values` is the merged declaration set, later layers winning. Bun's autoload and
+ * GJC can read different values for a key; `values` then holds the one that is
+ * live. `dynamic` holds the keys whose surviving declaration is one Bun expands at
+ * load time, or that cannot be compared by text. Provenance refuses those keys.
+ * Their text in `values` is empty when the readings spell it differently.
  */
 export interface ProjectEnvSnapshot {
 	values: Record<string, string>;
@@ -195,23 +196,6 @@ export function canonicalEnvKey(name: string): string {
  * store the way Bun loaded it. Other backslashes stay in the compared text.
  * The bytes inside the quotes are not decoded.
  */
-/**
- * Keys Bun's dotenv loader accepts that are not shell identifiers. Bun loads
- * names containing `-` or `.` (e.g. `npm_config_node-options`, which npm reads as
- * `node-options`), but the line parser keeps only identifiers, so provenance
- * would never see them. They are refused as dynamic, like a dropped quoted key.
- */
-function nonIdentifierDeclarationKeys(content: string): Set<string> {
-	const keys = new Set<string>();
-	for (const line of content.split("\n")) {
-		const trimmed = line.trim();
-		if (!trimmed || trimmed.startsWith("#")) continue;
-		const key = /^(?:export\s+)?([A-Za-z0-9_.-]+)\s*(?:=|:)/.exec(trimmed)?.[1];
-		if (key && !isValidEnvName(key)) keys.add(canonicalEnvKey(key));
-	}
-	return keys;
-}
-
 function quotedDeclarationKeys(content: string): Set<string> {
 	const quoted = new Set<string>();
 	for (const line of content.split("\n")) {
@@ -282,14 +266,14 @@ function rawValueDisagreesWithLineParser(raw: string): boolean {
  * reader (only `cwd/.env`, its own regex, its own dynamic test) is how a
  * `GJC_LOG_DIR` declared in `.env.local` / `.env.$NODE_ENV` came to be honored
  * by the preload and then rejected in production, silently routing test log
- * records to the operator's canonical sink. This module imports only `node:fs`,
- * `node:path` and the import-free `./spawn-env`, so importing it has no side
+ * records to the operator's canonical sink. This module imports only Node
+ * built-ins and the import-free `./spawn-env`, so importing it has no side
  * effects and cannot freeze resolver state the way importing `dirs.ts` would.
  *
  * `.env.local` is deliberately skipped when `NODE_ENV === "test"`, matching the
  * convention that a local override file is not part of a test run.
  */
-/** Files Bun overlays for a cwd. Unset NODE_ENV selects the development layer. */
+/** Files GJC loads for a cwd. Unset NODE_ENV selects the development layer. Bun may choose others, see `bunDotenvMode`. */
 export function projectEnvLayerFiles(nodeEnv: string | undefined): string[] {
 	const validNodeEnv = nodeEnv && /^[A-Za-z0-9_-]+$/.test(nodeEnv) ? nodeEnv : undefined;
 	const layer = validNodeEnv ?? (nodeEnv ? undefined : "development");
@@ -343,7 +327,7 @@ function readEnvFile(filePath: string, maxFileBytes?: number): { content?: strin
  * A backslash before `$` is a literal dollar, the same rule as project-value
  * expansion. Any other `$`, and any backtick, is still an expansion.
  */
-export function projectDeclarationIsDynamic(value: string): boolean {
+function projectDeclarationIsDynamic(value: string): boolean {
 	for (let index = 0; index < value.length; index++) {
 		const char = value[index];
 		if (char === "\\" && value[index + 1] === "$") {
@@ -356,7 +340,7 @@ export function projectDeclarationIsDynamic(value: string): boolean {
 }
 
 /** Bun drops a backslash before `$`. Equality uses that decoded literal. */
-export function decodeEscapedProjectLiteral(value: string): string {
+function decodeEscapedProjectLiteral(value: string): string {
 	let result = "";
 	for (let index = 0; index < value.length; index++) {
 		if (value[index] === "\\" && value[index + 1] === "$") {
@@ -369,6 +353,146 @@ export function decodeEscapedProjectLiteral(value: string): string {
 	return result;
 }
 
+/** `dynamic`: the live value may differ from `value`, so it must be refused, not compared. */
+interface ProjectDeclaration {
+	value: string;
+	dynamic: boolean;
+}
+
+/**
+ * Declarations as Bun's autoload reads them. Bun's `parseEnv` is the same scan
+ * without `$` expansion, so it follows whichever Bun is running. Edge whitespace
+ * and line breaks do not survive a consumer's trim.
+ */
+function bunDeclarations(content: string): Map<string, ProjectDeclaration> {
+	const declared = new Map<string, ProjectDeclaration>();
+	for (const [name, raw = ""] of Object.entries(parseEnv(content))) {
+		const expands = projectDeclarationIsDynamic(raw);
+		const value = expands ? raw : decodeEscapedProjectLiteral(raw);
+		declared.set(canonicalEnvKey(name), {
+			value,
+			dynamic: expands || !isValidEnvName(name) || value !== value.trim() || /[\r\n]/.test(value),
+		});
+	}
+	return declared;
+}
+
+/** Declarations as `env.ts` reads them when it installs a project dotenv value itself. */
+function lineDeclarations(content: string): Map<string, ProjectDeclaration> {
+	const declared = new Map<string, ProjectDeclaration>();
+	const quoted = quotedDeclarationKeys(content);
+	for (const [rawKey, raw] of Object.entries(parseEnvFileContent(content))) {
+		const key = canonicalEnvKey(rawKey);
+		// A quoted declaration Bun may decode differently is refused, same as `$`.
+		// An escaped dollar is a literal, stored decoded so equality still sees it.
+		const dynamic = projectDeclarationIsDynamic(raw) || quoted.has(key);
+		declared.set(key, { value: dynamic ? raw : decodeEscapedProjectLiteral(raw), dynamic });
+	}
+	// The line parser drops a key when `.` cannot cross a carriage return.
+	for (const key of quoted) if (!declared.has(key)) declared.set(key, { value: "", dynamic: true });
+	return declared;
+}
+
+/** Bun loads only these three modes. `BUN_ENV` wins even when empty; any other name is development. */
+function bunDotenvMode(bunEnv: string | undefined, nodeEnv: string | undefined): "development" | "production" | "test" {
+	const mode = bunEnv ?? nodeEnv;
+	return mode === "production" || mode === "test" ? mode : "development";
+}
+
+interface DotenvLayers {
+	declared: Map<string, ProjectDeclaration>;
+	incomplete: boolean;
+}
+
+// Taken before `env.ts` installs dotenv values, any of which can assign these names afterward.
+// Through `Bun.env`: `bun build --compile` replaces `process.env.BUN_ENV` with a constant.
+const startupBunEnv = Bun.env.BUN_ENV;
+const startupNodeEnv = process.env.NODE_ENV;
+
+/** Mode values `env.ts` installed from a user or agent dotenv, after every project layer was chosen. */
+const userInstalledModes = new Map<string, string>();
+
+/**
+ * Records that `env.ts` filled an unset variable from a user or agent dotenv.
+ * Project values are installed first, so a value recorded here did not come from
+ * the project, and it cannot have selected the project layers.
+ */
+export function recordUserInstalledEnv(name: string, value: string): void {
+	const key = canonicalEnvKey(name);
+	if (key === "BUN_ENV" || key === "NODE_ENV") userInstalledModes.set(key, value);
+}
+
+/** The live mode variable, or its startup value while the live one is only a user or agent install. */
+function selectingMode(name: "BUN_ENV" | "NODE_ENV", live: string | undefined): string | undefined {
+	if (live === undefined || userInstalledModes.get(name) !== live) return live;
+	return name === "BUN_ENV" ? startupBunEnv : startupNodeEnv;
+}
+
+/**
+ * Every declaration set that may be the source of a project value in this process.
+ *
+ * A value can arrive through Bun's autoload or through `env.ts`, which read the
+ * same text and choose the mode layers differently. Both choose before a project
+ * layer has assigned `NODE_ENV` or `BUN_ENV`, so a mode variable the project
+ * itself declares may have been unset at that point. A mode that only a user or
+ * agent dotenv installed came too late to choose any. The first entry is what
+ * `env.ts` loads for the current `NODE_ENV`.
+ */
+function projectDotenvSources(cwd: string, maxFileBytes?: number): DotenvLayers[] {
+	const files = new Map<string, Record<"bun" | "line", DotenvLayers>>();
+	const readFile = (file: string): Record<"bun" | "line", DotenvLayers> => {
+		let parsed = files.get(file);
+		if (!parsed) {
+			const { content = "", incomplete } = readEnvFile(path.join(cwd, file), maxFileBytes);
+			parsed = {
+				bun: { declared: bunDeclarations(content), incomplete },
+				line: { declared: lineDeclarations(content), incomplete },
+			};
+			files.set(file, parsed);
+		}
+		return parsed;
+	};
+	const load = (reader: "bun" | "line", nodeEnv: string | undefined): DotenvLayers => {
+		const layers = projectEnvLayerFiles(nodeEnv).map(file => readFile(file)[reader]);
+		return {
+			declared: new Map(layers.flatMap(layer => [...layer.declared])),
+			incomplete: layers.some(layer => layer.incomplete),
+		};
+	};
+	const liveBunEnv = selectingMode("BUN_ENV", Bun.env.BUN_ENV);
+	const liveNodeEnv = selectingMode("NODE_ENV", process.env.NODE_ENV);
+	/** Values the mode variable may have had before `source` was loaded. */
+	const origins = (
+		source: DotenvLayers,
+		name: "BUN_ENV" | "NODE_ENV",
+		startup: string | undefined,
+	): Set<string | undefined> => {
+		const live = selectingMode(name, process.env[name]);
+		const declaration = source.declared.get(canonicalEnvKey(name));
+		const supplied =
+			source.incomplete ||
+			(declaration !== undefined &&
+				(declaration.dynamic || declaration.value === live || declaration.value === startup));
+		return new Set(supplied ? [live, startup, undefined] : [live, startup]);
+	};
+
+	const sources = [load("line", liveNodeEnv)];
+	for (const nodeEnv of new Set([startupNodeEnv, undefined])) {
+		if (nodeEnv === liveNodeEnv) continue;
+		const source = load("line", nodeEnv);
+		if (origins(source, "NODE_ENV", startupNodeEnv).has(nodeEnv)) sources.push(source);
+	}
+	const modes = (bunEnvs: Iterable<string | undefined>, nodeEnvs: Iterable<string | undefined>): Set<string> =>
+		new Set([...bunEnvs].flatMap(bunEnv => [...nodeEnvs].map(nodeEnv => bunDotenvMode(bunEnv, nodeEnv))));
+	// Read a mode's files only when some origin could select it.
+	for (const mode of modes([liveBunEnv, startupBunEnv, undefined], [liveNodeEnv, startupNodeEnv, undefined])) {
+		const source = load("bun", mode);
+		const selected = modes(origins(source, "BUN_ENV", startupBunEnv), origins(source, "NODE_ENV", startupNodeEnv));
+		if (selected.has(mode)) sources.push(source);
+	}
+	return sources;
+}
+
 export function projectEnvSnapshot(cwd = process.cwd(), options: ProjectEnvSnapshotOptions = {}): ProjectEnvSnapshot {
 	if (
 		options.maxFileBytes !== undefined &&
@@ -376,43 +500,25 @@ export function projectEnvSnapshot(cwd = process.cwd(), options: ProjectEnvSnaps
 	) {
 		throw new RangeError("maxFileBytes must be a non-negative safe integer");
 	}
-	const files = projectEnvLayerFiles(process.env.NODE_ENV);
 	const values: Record<string, string> = {};
 	const dynamic = new Set<string>();
-	let incomplete = false;
-	for (const file of files) {
-		const filePath = path.join(cwd, file);
-		const read = readEnvFile(filePath, options.maxFileBytes);
-		if (read.incomplete) {
-			incomplete = true;
-			continue;
-		}
-		if (read.content === undefined) continue;
-		const content = read.content;
-		const quoted = quotedDeclarationKeys(content);
-		const seen = new Set<string>();
-		for (const [rawKey, value] of Object.entries(parseEnvFileContent(content))) {
-			const key = canonicalEnvKey(rawKey);
-			seen.add(key);
-			// A quoted declaration Bun may decode differently is refused, same as `$`.
-			// Unquoted values, and one plain pair of quotes, still compare by text.
-			// An escaped dollar is a literal. Store Bun's decoded text so equality
-			// still sees the project value. A real `$` or backtick stays dynamic.
-			const expands = projectDeclarationIsDynamic(value);
-			values[key] = expands || quoted.has(key) ? value : decodeEscapedProjectLiteral(value);
-			if (quoted.has(key) || expands) dynamic.add(key);
-			else dynamic.delete(key);
-		}
-		// The line parser drops a key when `.` cannot cross a carriage return, or
-		// when Bun accepts a non-identifier name. Keep that key in the snapshot so
-		// the value Bun loaded is not an override.
-		for (const key of [...quoted, ...nonIdentifierDeclarationKeys(content)]) {
-			if (seen.has(key)) continue;
-			values[key] = "";
-			dynamic.add(key);
+	const sources = projectDotenvSources(cwd, options.maxFileBytes);
+	for (const { declared } of sources) {
+		for (const [key, declaration] of declared) {
+			if (declaration.dynamic) dynamic.add(key);
+			// Sources may disagree. Report the value that is live, so that equality
+			// refuses it whichever source supplied it and keeps any other live value.
+			// `env.ts` fills an empty live value, so that one counts as unset.
+			const live = process.env[key];
+			const isLive = live && (declaration.value === live || declaration.value === live.trim());
+			if (isLive || !Object.hasOwn(values, key)) values[key] = declaration.value;
 		}
 	}
-	return incomplete ? { values, dynamic, incomplete: true } : { values, dynamic };
+	// Several texts for one expanded key: none can be named as the source.
+	for (const key of dynamic) {
+		if (new Set(sources.flatMap(source => source.declared.get(key)?.value ?? [])).size > 1) values[key] = "";
+	}
+	return sources.some(source => source.incomplete) ? { values, dynamic, incomplete: true } : { values, dynamic };
 }
 
 /** Bytes read from one dotenv layer for Python tool-bridge provenance. */
@@ -432,143 +538,21 @@ export interface ProjectToolBridgeProvenance {
 	incomplete: boolean;
 }
 
-function bridgeKeyValue(parsed: Record<string, string>, key: string): string | undefined {
-	if (Object.hasOwn(parsed, key)) return parsed[key];
-	for (const [raw, value] of Object.entries(parsed)) {
-		if (canonicalEnvKey(raw) === key) return value;
-	}
-	return undefined;
-}
-
-function isBridgeEnvKey(key: string): boolean {
-	return (PROJECT_TOOL_BRIDGE_ENV_NAMES as readonly string[]).includes(key);
-}
-
-function unclosedQuote(value: string): '"' | "'" | undefined {
-	const trimmed = value.trim();
-	const opener = trimmed[0];
-	if (opener !== '"' && opener !== "'") return undefined;
-	return indexOfUnescapedCloser(trimmed, opener) === -1 ? opener : undefined;
-}
-
-function quoteClosesOnLine(line: string, opener: '"' | "'"): boolean {
-	return indexOfUnescapedCloser(opener + line, opener) !== -1;
-}
-
-/** For each line, whether a later line closes `opener`. One backward pass keeps the scan linear. */
-function laterQuoteCloser(lines: readonly string[], opener: '"' | "'"): boolean[] {
-	const later = new Array<boolean>(lines.length);
-	let seen = false;
-	for (let index = lines.length - 1; index >= 0; index--) {
-		later[index] = seen;
-		if (quoteClosesOnLine(lines[index] ?? "", opener)) seen = true;
-	}
-	return later;
-}
-
-function absorbBridgeLayer(content: string, literals: Record<string, string[]>, ambiguous: Set<string>): void {
-	const lines = content.split("\n");
-	const closesLater: Record<'"' | "'", boolean[]> = {
-		'"': laterQuoteCloser(lines, '"'),
-		"'": laterQuoteCloser(lines, "'"),
-	};
-	let open: '"' | "'" | undefined;
-	for (let index = 0; index < lines.length; index++) {
-		const rawLine = lines[index] ?? "";
-		if (open) {
-			// A physical line inside a quoted value is not its own declaration.
-			if (quoteClosesOnLine(rawLine, open)) open = undefined;
-			continue;
-		}
-		const trimmed = rawLine.trim();
-		if (!trimmed || trimmed.startsWith("#")) continue;
-		const match = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|:)\s*([\s\S]*)$/.exec(trimmed);
-		if (!match?.[1]) continue;
-		const key = canonicalEnvKey(match[1]);
-		const comparable = stripInlineDotenvComment(match[2] ?? "");
-		const continued = unclosedQuote(comparable);
-		if (continued) {
-			if (isBridgeEnvKey(key)) ambiguous.add(key);
-			// Bun leaves an unclosed quote on this line and loads the next declaration.
-			// A quoted value continues across lines only when a closer exists later.
-			if (closesLater[continued][index]) open = continued;
-			continue;
-		}
-		if (!isBridgeEnvKey(key) || ambiguous.has(key)) continue;
-		if (rawValueDisagreesWithLineParser(comparable)) {
-			ambiguous.add(key);
-			continue;
-		}
-		const raw = bridgeKeyValue(parseEnvFileContent(`${match[1]}=${comparable}`), key);
-		if (raw !== undefined && projectDeclarationIsDynamic(raw)) {
-			ambiguous.add(key);
-			continue;
-		}
-		if (raw === undefined) continue;
-		const decoded = decodeEscapedProjectLiteral(raw);
-		const list = literals[key] ?? [];
-		if (!list.includes(decoded)) list.push(decoded);
-		literals[key] = list;
-	}
-}
-
-function nodeEnvDeclaration(content: string): { value?: string; ambiguous: boolean } {
-	const key = canonicalEnvKey("NODE_ENV");
-	if (quotedDeclarationKeys(content).has(key)) return { ambiguous: true };
-	const raw = bridgeKeyValue(parseEnvFileContent(content), key);
-	if (raw === undefined) return { ambiguous: false };
-	if (projectDeclarationIsDynamic(raw)) return { ambiguous: true };
-	return { value: decodeEscapedProjectLiteral(raw), ambiguous: false };
-}
-
-// Files Bun loads when the shell leaves NODE_ENV unset, any of which can assign it afterward.
-const BRIDGE_NODE_ENV_HINTS = [".env", ".env.local", ".env.development", ".env.development.local"] as const;
-
-function bridgeNodeEnvHint(
-	cwd: string,
-	dotenv: { content?: string; incomplete: boolean },
-): "development" | "live" | "incomplete" {
-	const live = process.env.NODE_ENV;
-	const normalized = live && /^[A-Za-z0-9_-]+$/.test(live) ? live : undefined;
-	let development = false;
-	for (const file of BRIDGE_NODE_ENV_HINTS) {
-		const read = file === ".env" ? dotenv : readEnvFile(path.join(cwd, file), PROJECT_TOOL_BRIDGE_LAYER_MAX_BYTES);
-		if (read.incomplete) return "incomplete";
-		if (read.content === undefined) continue;
-		const declared = nodeEnvDeclaration(read.content);
-		if (declared.ambiguous) development = true;
-		if (declared.value !== undefined && normalized !== undefined && declared.value === normalized) development = true;
-	}
-	return development ? "development" : "live";
-}
-
 function emptyBridgeProvenance(incomplete: boolean): ProjectToolBridgeProvenance {
 	return { literals: {}, ambiguous: new Set(PROJECT_TOOL_BRIDGE_ENV_NAMES), incomplete };
 }
 
 function collectProjectToolBridgeProvenance(cwd: string): ProjectToolBridgeProvenance {
-	const dotenvPath = path.join(cwd, ".env");
-	const dotenv = readEnvFile(dotenvPath, PROJECT_TOOL_BRIDGE_LAYER_MAX_BYTES);
-	if (dotenv.incomplete) return emptyBridgeProvenance(true);
-	const hint = bridgeNodeEnvHint(cwd, dotenv);
-	if (hint === "incomplete") return emptyBridgeProvenance(true);
-	const files = new Set(projectEnvLayerFiles(process.env.NODE_ENV));
-	if (hint === "development") {
-		for (const file of projectEnvLayerFiles(undefined)) files.add(file);
-	}
-	const literals: Record<string, string[]> = {};
+	const sources = projectDotenvSources(cwd, PROJECT_TOOL_BRIDGE_LAYER_MAX_BYTES);
+	if (sources.some(source => source.incomplete)) return emptyBridgeProvenance(true);
+	const literals: Record<string, readonly string[]> = {};
 	const ambiguous = new Set<string>();
-	for (const file of files) {
-		const filePath = path.join(cwd, file);
-		const read = filePath === dotenvPath ? dotenv : readEnvFile(filePath, PROJECT_TOOL_BRIDGE_LAYER_MAX_BYTES);
-		if (read.incomplete) return emptyBridgeProvenance(true);
-		if (read.content !== undefined) absorbBridgeLayer(read.content, literals, ambiguous);
+	for (const key of PROJECT_TOOL_BRIDGE_ENV_NAMES) {
+		const declarations = sources.flatMap(source => source.declared.get(key) ?? []);
+		if (declarations.some(declaration => declaration.dynamic)) ambiguous.add(key);
+		else if (declarations.length > 0) literals[key] = [...new Set(declarations.map(({ value }) => value))];
 	}
-	const frozen: Record<string, readonly string[]> = {};
-	for (const [key, values] of Object.entries(literals)) {
-		if (!ambiguous.has(key)) frozen[key] = values;
-	}
-	return { literals: frozen, ambiguous, incomplete: false };
+	return { literals, ambiguous, incomplete: false };
 }
 
 const toolBridgeStartupCwd = process.cwd();

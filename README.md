@@ -168,7 +168,7 @@ API-key providers, local runtimes (Ollama, LM Studio, vLLM), and gateways (Cloud
 
 After you configure notifications (off by default), the agent can ping you on Telegram when it needs a decision — and you answer from anywhere:
 
-- **Coordinator/lifecycle session forum topics** with live/finalized output, context updates, image attachments, inline buttons, free-text replies, and typing indicators.
+- **Per-session forum topics** with live/finalized output, context updates, image attachments, inline buttons, free-text replies, and typing indicators.
 - **Configure once** from `/settings` → Notifications in a running session, or headless via `gjc notify setup|status|health|test|recovery`. Tokens are masked on entry and never displayed again.
 - **`gjc daemon`** lets sessions sharing a local agent directory and bot/chat configuration reuse a long-poll owner. Other GJC profiles, hosts, or applications polling the same token can still cause Telegram 409 conflicts.
 - Discord and Slack delivery ship alongside; the generic `action_needed`/`reply` protocol lets any bot or mobile app route answers back without terminal scraping.
