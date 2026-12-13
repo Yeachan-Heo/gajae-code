@@ -114,6 +114,34 @@ test("picker, effort, retries, cycle and limit survive reopening config", async 
 	}
 });
 
+test("saved global chain supersedes only its retained tail after project removal", async () => {
+	setThemeInstance(await loadTestTheme());
+	const dir = TempDir.createSync("@role-editor-");
+	try {
+		const options = { agentDir: dir.path(), cwd: dir.path() };
+		const project = Bun.file(`${dir.path()}/.cursor/settings.json`);
+		await Bun.write(project, JSON.stringify({ modelRoles: { default: ids[1], fast: ids[1] } }));
+		await Bun.write(
+			`${dir.path()}/config.yml`,
+			Bun.YAML.stringify({
+				modelRoles: { default: ids[0], fast: ids[0] },
+				retry: { fallbackChains: { default: [ids[2]], fast: [ids[2]] } },
+			}),
+		);
+		const settings = await Settings.loadForScope(options);
+		expect(settings.getModelRole("default")).toEqual([ids[1], ids[2]]);
+		const { keys, closed } = open(settings);
+		keys("f", "\x1b[B", "\r", "s");
+		expect(await closed).toBe(true);
+		await project.delete();
+		const loaded = await Settings.loadForScope(options);
+		expect(loaded.getModelRole("default")).toEqual(ids.slice(0, 2));
+		expect(loaded.getModelRole("fast")).toEqual([ids[0], ids[2]]);
+	} finally {
+		dir.removeSync();
+	}
+});
+
 test("agent override uses a separate path; conflicting draft stays open", async () => {
 	setThemeInstance(await loadTestTheme());
 	const settings = Settings.isolated();
