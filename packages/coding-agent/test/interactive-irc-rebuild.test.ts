@@ -10,22 +10,26 @@ import { Container } from "@gajae-code/tui";
 beforeAll(() => initTheme());
 afterEach(() => vi.useRealTimers());
 
-function makeContext() {
+function makeContext(branchEntryIds: string[] = []) {
 	const chatContainer = new Container();
 	const ledger = new IrcObservationLedger();
+	const mockSessionManager = {
+		getBranch: () => branchEntryIds.map(id => ({ id }) as any),
+	};
 	const ctx = {
 		chatContainer,
 		pendingTools: new Map(),
 		ircLedger: ledger,
 		ui: { requestRender: vi.fn() },
 		session: {},
+		sessionManager: mockSessionManager,
 	} as unknown as InteractiveModeContext;
 	const helpers = new UiHelpers(ctx);
 	ctx.removeRenderedIrcInlineComponents = observationId => helpers.removeRenderedIrcInlineComponents(observationId);
 	ctx.resetRenderedIrcInlineComponents = () => helpers.resetRenderedIrcInlineComponents();
 	ctx.addMessageToChat = message => helpers.addMessageToChat(message);
 	ctx.getUserMessageText = message => helpers.getUserMessageText(message);
-	return { ctx, ledger, helpers, chatContainer };
+	return { ctx, ledger, helpers, chatContainer, mockSessionManager };
 }
 
 const emptyContext = { messages: [] } as unknown as SessionContext;
@@ -285,5 +289,97 @@ describe("IRC rebuild projection", () => {
 			expect(helpers.getRenderedIrcInlineComponents().size).toBe(1);
 			expect(chatContainer.children).toHaveLength(4);
 		}
+	});
+
+	it("excludes off-branch persistent IRC observations on branch navigation", () => {
+		// Regression test for fix/tree-irc-flood:
+		// When switching branches, persistent observations from other branches
+		// should not appear in the new branch's transcript.
+		// Runtime-only persistent relay observations should not appear on other branches.
+		const branchAEntryId = "entry-branch-a";
+		const branchBEntryId = "entry-branch-b";
+		const { ledger, helpers, chatContainer, mockSessionManager } = makeContext([branchAEntryId]);
+
+		// Simulate branch A with a persistent IRC observation (relay observed while panel was closed)
+		const branchAObservation = {
+			observationId: "branch-a-relay",
+			kind: "relay" as const,
+			from: "alice",
+			to: "charlie",
+			text: "relay from branch A",
+			timestamp: 0,
+		};
+		ledger.observe(branchAObservation, false, branchAEntryId); // persistent, anchored to branch A
+
+		// Render branch A's context (relay not in history, so it appears only in tail)
+		helpers.renderSessionContext({ messages: [] } as unknown as SessionContext);
+		let transcript = Bun.stripANSI(chatContainer.render(100).join("\n"));
+		expect(transcript).toContain("relay from branch A");
+		expect(helpers.getRenderedIrcInlineComponents().has("branch-a-relay")).toBe(true);
+
+		// Switch to branch B by updating the session manager's branch
+		chatContainer.clear();
+		helpers.resetRenderedIrcInlineComponents();
+		mockSessionManager.getBranch = () => [{ id: branchBEntryId } as any];
+
+		// Add a runtime-only persistent relay observation anchored to branch B
+		const branchBObservation = {
+			observationId: "branch-b-relay",
+			kind: "relay" as const,
+			from: "bob",
+			to: "charlie",
+			text: "relay from branch B",
+			timestamp: 1000,
+		};
+		ledger.observe(branchBObservation, false, branchBEntryId); // persistent, anchored to branch B
+
+		// Render branch B's context (empty messages, no IRC entries)
+		helpers.renderSessionContext({ messages: [] } as unknown as SessionContext);
+
+		// Verify branch B's transcript:
+		// - Should NOT contain branch A's relay (anchored to branch A entry, which is not on branch B)
+		// - Should contain branch B's relay (anchored to branch B entry)
+		transcript = Bun.stripANSI(chatContainer.render(100).join("\n"));
+		expect(transcript).not.toContain("relay from branch A");
+		expect(transcript).toContain("relay from branch B");
+		expect(helpers.getRenderedIrcInlineComponents().has("branch-a-relay")).toBe(false);
+		expect(helpers.getRenderedIrcInlineComponents().has("branch-b-relay")).toBe(true);
+	});
+
+	it("retains runtime-only persistent observations after same-branch rebuild", () => {
+		// When rendering the same branch multiple times (e.g., reconcile-same-transcript),
+		// runtime-only persistent observations anchored to that branch should persist.
+		const branchAEntryId = "entry-branch-a";
+		const { ledger, helpers, chatContainer, mockSessionManager } = makeContext([branchAEntryId]);
+
+		// Observe a persistent relay on branch A
+		const relayObservation = {
+			observationId: "persistent-relay",
+			kind: "relay" as const,
+			from: "alice",
+			to: "bob",
+			text: "persistent message",
+			timestamp: 0,
+		};
+		ledger.observe(relayObservation, false, branchAEntryId);
+
+		// First render of branch A
+		helpers.renderSessionContext({ messages: [] } as unknown as SessionContext);
+		let transcript = Bun.stripANSI(chatContainer.render(100).join("\n"));
+		expect(transcript).toContain("persistent message");
+
+		// Same-branch rebuild (simulating reconcile-same-transcript)
+		chatContainer.clear();
+		helpers.resetRenderedIrcInlineComponents();
+		// Branch is still A
+		mockSessionManager.getBranch = () => [{ id: branchAEntryId } as any];
+
+		// Re-render the same branch
+		helpers.renderSessionContext({ messages: [] } as unknown as SessionContext);
+
+		// The observation should still appear
+		transcript = Bun.stripANSI(chatContainer.render(100).join("\n"));
+		expect(transcript).toContain("persistent message");
+		expect(helpers.getRenderedIrcInlineComponents().has("persistent-relay")).toBe(true);
 	});
 });

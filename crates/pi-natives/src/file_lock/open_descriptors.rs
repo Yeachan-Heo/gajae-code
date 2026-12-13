@@ -32,6 +32,10 @@ pub mod reason {
 	pub const NESTED_PID_NAMESPACE: &str = "nested_pid_namespace";
 	/// The list of processes could not be read.
 	pub const PROCESS_LIST_UNREADABLE: &str = "process_list_unreadable";
+	/// `/proc` is mounted to hide processes (`hidepid=` other than `0`/`off`, or
+	/// `subset=pid`), so a file server run by another user could be hidden. A
+	/// mount option, unlike a failed listing, does not change while gjc runs.
+	pub const PROC_HIDES_PROCESSES: &str = "proc_hides_processes";
 	/// A process of this user, or its list of descriptors, could not be read.
 	pub const PROCESS_UNREADABLE: &str = "process_unreadable";
 	/// One descriptor of a process of this user could not be followed.
@@ -101,7 +105,9 @@ fn file_server_name(comm: &str) -> bool {
 }
 
 /// Why this host may serve its files to another (`file_server_running`), or
-/// cannot tell (`process_list_unreadable`); `None` when it runs no file server.
+/// cannot tell: `/proc` hides processes (`proc_hides_processes`) or the process
+/// list cannot be read (`process_list_unreadable`). `None` when it runs no file
+/// server.
 pub fn file_server() -> Option<&'static str> {
 	#[cfg(test)]
 	if let Some(running) = ASSUME_FILE_SERVER.with(std::cell::Cell::get) {
@@ -109,7 +115,7 @@ pub fn file_server() -> Option<&'static str> {
 	}
 	// A `/proc` that hides other users' processes would hide a root file server.
 	if platform::proc_hides_processes() != Some(false) {
-		return Some(reason::PROCESS_LIST_UNREADABLE);
+		return Some(reason::PROC_HIDES_PROCESSES);
 	}
 	if platform::nfs_server_threads() {
 		return Some(reason::FILE_SERVER_RUNNING);

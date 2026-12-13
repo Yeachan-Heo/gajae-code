@@ -2,6 +2,7 @@ import { fetchWithRetry } from "@gajae-code/utils";
 import type { ModelManagerOptions } from "../model-manager";
 import { Effort } from "../model-thinking";
 import type { ThinkingConfig } from "../types";
+import { fetchDiscovery } from "../utils/loopback-transport";
 import { createBundledReferenceMap, createReferenceResolver } from "./bundled-references";
 
 export interface OllamaCloudModelManagerConfig {
@@ -77,7 +78,7 @@ async function fetchShowMetadata(
 	apiKey: string,
 	model: string,
 ): Promise<OllamaShowResponse | undefined> {
-	const response = await fetch(`${baseUrl}/api/show`, {
+	const response = await fetchDiscovery(`${baseUrl}/api/show`, {
 		method: "POST",
 		headers: {
 			...createCloudHeaders(apiKey),
@@ -107,6 +108,7 @@ export function ollamaCloudModelManagerOptions(
 				method: "GET",
 				headers: createCloudHeaders(apiKey),
 				defaultDelayMs: OLLAMA_RETRY_DELAYS_MS,
+				fetch: fetchDiscovery,
 			});
 			if (!response.ok) {
 				throw new Error(`HTTP ${response.status} from ${baseUrl}/api/tags`);

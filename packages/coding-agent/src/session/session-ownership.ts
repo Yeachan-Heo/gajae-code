@@ -103,7 +103,13 @@ const PRUNE_MARK_GRACE_MS = 24 * 60 * 60 * 1000;
  * (a network home, or one it does not know), or this host runs a file server, whose remote openers
  * it cannot see.
  */
-const PRUNE_BLIND = new Set<string>(["nested_pid_namespace", "non_local_filesystem", "file_server_running"]);
+const PRUNE_BLIND = new Set<string>([
+	"nested_pid_namespace",
+	"non_local_filesystem",
+	// A `/proc` mount option. A failed listing (`process_list_unreadable`) and a running file server
+	// (`file_server_running`, matched by process name) can pass, so the next scheduled sweep asks again.
+	"proc_hides_processes",
+]);
 /** Sidecars one sweep prunes together. */
 const PRUNE_BATCH = 16;
 /** A claiming process first prunes this long after its first claim, then daily (design §2.8). */
@@ -1093,8 +1099,9 @@ function writeSidecarTranscript(sidecar: string, transcript: string): void {
  * the mark still holds that descriptor, so the removal also waits while any other process of this
  * user holds the sidecar open (`in_use`). `marked`, `recent` and `in_use` answers are progress, not
  * failures, except an `in_use` code in {@link PRUNE_BLIND}: a prune that cannot see every process (a
- * Linux container), whose sidecars are not on a trusted local filesystem (a network home), or on a
- * host that runs a file server neither marks nor removes, and this process stops pruning for good.
+ * Linux container), whose sidecars are not on a trusted local filesystem (a network home), or under
+ * a `/proc` that hides processes neither marks nor removes, and this process stops pruning for good.
+ * A running file server and a process list that failed to read refuse only that sweep.
  * A claiming process runs this on its own ({@link schedulePrune}).
  */
 export async function pruneSessionOwnerSidecars(

@@ -26,6 +26,34 @@
 | `pty` | `boolean` | No | Request PTY mode. Default `false`. PTY is used only when `pty: true`, `GJC_NO_PTY !== "1"`, and the tool context has a UI. |
 | `activity` | `{ kind: "browser"; provider: "aside"; mode: "repl" \| "exec" }` | No | Declares browser activity for the aside browser backend. Carried into result details as `details.activity`. |
 | `async` | `boolean` | No | Background execution request. Present only when `async.enabled` is true for the session. Returns immediately with a job id instead of waiting. |
+| `await` | `boolean` | No | Requires `async:true`. Default false. Opts this newly created job into the session/owner wait barrier; end the launching turn instead of polling. |
+
+Awaited jobs keep their existing execution deadlines. All enrolled jobs must settle
+(success, failure, timeout or cancellation) before one result-driven wake delivers
+their outcomes. Goal/todo reminders, interactive goal timers and recovery
+continuations stay parked without spending reminder budgets. Explicit user input
+still runs; the hold reapplies afterward. Omitted/false preserves existing behavior.
+ACP v1 holds the originating `session/prompt` open at the dependency checkpoint,
+delivers all results and continues inside the same turn before responding. Prompt
+inactivity and active-runtime deadlines do not run while that explicit wait is held.
+`session/cancel` releases the wait and settles the prompt as `cancelled`; default
+`turn` scope leaves the jobs running. A new prompt settles the held prompt first,
+without a conflict. Late results remain queued for a subsequent prompt, exactly
+once, rather than starting an unrepresentable ACP v1 turn after cancellation.
+Print and JSON hosts also remain alive through result delivery and continuation.
+Only hosts with no result-continuation owner reject `await:true`. Existing jobs
+cannot be enrolled retroactively. This is an in-memory, session-lifetime contract,
+not cross-process exactly-once recovery. A wait started by a non-ACP attachment in
+a shared session retains its existing behavior pending a separate presentation
+decision; the hold policy applies to the originating ACP prompt, not every attachment.
+
+Result admission gets at most one immediate retry, not a timer/poll loop. A second
+refusal retains the outcomes in session context (and the transcript when writable),
+reports the job IDs and refusal reason, and releases the barrier. A later user turn
+sees the retained outcomes once. Artifact-formatting failures deliver bounded
+original outcomes with a diagnostic instead of repeatedly retrying. Existing owned
+abort and session-replacement fences still prevent predecessor results from waking
+a stopped or replacement owner.
 
 ## Outputs
 The tool returns a single `text` content block plus optional `details`.
@@ -116,6 +144,14 @@ Direct SDK `AgentSession.executeBash()` also captures its minimized-original pub
 - Background work / cancellation
   - Async and auto-background jobs continue after the initial tool return.
   - Cancellation aborts the native run; Escape and `job cancel` kill a PTY, while overlay disposal alone is non-owning for folded work.
+  - Processes a non-PTY command leaves running when its shell closes, on POSIX hosts where `createShell()` runs it in an `IsolatedShell` (`packages/coding-agent/src/exec/bash-shell-guardian.ts`). PTY mode (`PtySession`) and Windows do not have this release step.
+    - After a command completes normally, `IsolatedShell` sends a `release` record. The guardian pins every live process the shell owns at that moment (pid and incarnation) and forwards the same set to the supervisor (`packages/coding-agent/src/exec/bash-shell-release.ts`).
+    - When the shell closes, guardian cleanup and the supervisor's Linux subreaper reap spare every process in a session, other than the shell's, that a pinned process is still alive in. For example, `git gc --auto` with `gc.autoDetach` keeps running. Whether a process is spared is read from its session at that moment, so a child that called `setsid()` after its command completed is spared too. When anything is spared, the other processes are signalled one at a time instead of with a tree kill, so killing a parent never reaches a spared child.
+    - A process still in the shell's session when it closes is killed, including background jobs (`cmd &`, `nohup cmd &`) and a child that would only call `setsid()` later.
+    - A session id is trusted only while a pinned process is alive in it. If every pinned member of a session has exited, its remaining members are killed: the id could have been reused by a later run.
+    - On a persistent shell the release covers every process the shell owns at that moment, not just the command that completed: a background job from an earlier command that detaches later is released at the next normal completion.
+    - A cancelled, timed-out, or signal-killed command releases nothing, so everything it started is killed, including detached sessions. On macOS the published shared SDK broker is the one exception.
+    - A process that a released process starts after the release and that moves into yet another new session is not released.
 
 ## Limits & Caps
 - Default timeout: `300s` (`TOOL_TIMEOUTS.bash.default` in `packages/coding-agent/src/tools/tool-timeouts.ts`).

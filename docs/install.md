@@ -103,18 +103,18 @@ This can occur when `%LOCALAPPDATA%` has been granted access to a sandbox bounda
 
 To fix this:
 
-1. **Disable inheritance** on `%LOCALAPPDATA%\gjc` (the directory, not the file):
-   ```powershell
-   icacls "$env:LOCALAPPDATA\gjc" /inheritance:d
-   ```
+1. **Remove the unsafe permissions** from `%LOCALAPPDATA%\gjc` (the directory, not the file). The error names only the first unsafe ACE, and `icacls /remove` cannot name a SID that does not resolve to an account (it processes 0 files and exits 1332), so use the remedy printed in the error. It removes every write grant held by anyone other than SYSTEM, Administrators and you, whether the grant is set on the directory or inherited from `AppData`, and keeps every other permission. It turns inheritance off on that directory, keeping the inherited permissions as explicit ones, and the files inside pick up the result. It refuses to run on a volume root such as `C:\`. If gjc is installed directly in a volume root, reinstall it into a dedicated directory with `GJC_INSTALL_DIR`.
 
-2. **Remove the offending principal** using the account name or SID shown in the error:
+2. **Remove an explicit ACE** on the file named in the error, if the error says the ACE is explicitly set. For a named principal, use `icacls`. `CodexSandboxUsers` is a local group on your machine, not a `BUILTIN` alias:
    ```powershell
-   # For a named principal (e.g., "CodexSandboxUsers")
-   icacls "$env:LOCALAPPDATA\gjc" /remove "BUILTIN\CodexSandboxUsers"
-   
-   # Or use the numeric SID if the account cannot be resolved; replace the example with the SID from the error and keep the leading *
-   icacls "$env:LOCALAPPDATA\gjc" /remove "*S-1-5-21-..."
+   icacls "$env:LOCALAPPDATA\gjc\gjc.exe" /remove "$env:COMPUTERNAME\CodexSandboxUsers"
+   ```
+   For a SID (`S-1-...`), use the .NET ACL API, which works for SIDs that `icacls` cannot resolve. Replace the example with the SID from the error:
+   ```powershell
+   $f = "$env:LOCALAPPDATA\gjc\gjc.exe"
+   $acl = [Security.AccessControl.FileSecurity]::new($f, 'Access')
+   $acl.PurgeAccessRules([Security.Principal.SecurityIdentifier]'S-1-5-21-...')
+   if ($PSVersionTable.PSVersion.Major -ge 6) { [IO.FileSystemAclExtensions]::SetAccessControl([IO.FileInfo]$f, $acl) } else { [IO.File]::SetAccessControl($f, $acl) }
    ```
 
 3. **Re-run the update**:

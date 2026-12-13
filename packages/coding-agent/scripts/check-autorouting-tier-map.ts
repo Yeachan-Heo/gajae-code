@@ -6,9 +6,11 @@ import { RETIRED_MODEL_KEYS } from "../../ai/src/model-retirements";
 import { isValidAutoroutingSelector } from "../src/config/autorouting-contract";
 import {
 	CURATED_TIER_LABELS,
+	CURATED_TIER_MAP,
 	type CuratedTierLabels,
 	TIER_MAP_SKIP_LIST,
 	type TierMapSkipList,
+	validateTierMap,
 } from "../src/config/autorouting-tier-map";
 
 export const BASELINE_SKIP_RATIONALE = "pre-feature baseline; not yet curated";
@@ -171,6 +173,7 @@ function printFailure(report: AutoroutingTierMapGateReport): void {
 }
 
 if (import.meta.main) {
+	validateTierMap(CURATED_TIER_MAP);
 	const result = await runAutoroutingTierMapGate();
 	if (!result.ok) {
 		printFailure(result.report);

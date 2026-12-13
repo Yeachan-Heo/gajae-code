@@ -16,7 +16,7 @@ import {
 	getProxyRoutableProviders,
 	inspectProxyProviderId,
 	isModelProfileProxyConfigured,
-	requiresQualifiedModelProfileRoleResolution,
+	preflightModelProfileRoleBindings,
 	resolveProxyMode,
 	rewriteSelectorForProxy,
 	tryResolveProxyProviderId,
@@ -28,7 +28,7 @@ import {
 	resolveProfileBindings,
 } from "../../config/model-profiles";
 import { isAuthenticated, kNoAuth } from "../../config/model-registry";
-import { resolveModelChainWithAuth, splitSelectorThinkingSuffix } from "../../config/model-resolver";
+import { resolveModelChainWithAuth } from "../../config/model-resolver";
 import { type ModelSelectorValue, normalizeModelSelectorValue } from "../../config/model-selector-value";
 import {
 	resolveSdkPromptDeadlineMs,
@@ -40,7 +40,7 @@ import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "..
 import { tagSdkLifecycleObserver } from "../../extensibility/extensions/function-hooks-internal";
 import type { AgentEndEvent } from "../../extensibility/shared-events";
 import { normalizeGoal } from "../../goals/state";
-import { toAgentWireEventPayload } from "../../modes/shared/agent-wire/event-envelope";
+import { toAgentWireEventPayload, toCompactTurnStreamEventPayload } from "../../modes/shared/agent-wire/event-envelope";
 import type { AgentSessionEvent, QueuedRunStartFailure } from "../../session/agent-session";
 import type { SdkRunCapability } from "../../session/sdk-run-capability";
 import {
@@ -51,7 +51,7 @@ import {
 } from "../../session/terminal-abort";
 import { parseThinkingLevel } from "../../thinking";
 import { answerPendingAsk, closePendingAsks, listPendingAsks } from "../../tools/pending-asks";
-import { readEndpointFile } from "../broker/endpoint-authority";
+import { endpointIncarnation, readEndpointFile } from "../broker/endpoint-authority";
 import { ensureBroker } from "../broker/ensure";
 import { processIncarnation } from "../broker/process-incarnation";
 import { RecoveryBackoffTracker } from "../broker/recovery-backoff";
@@ -112,6 +112,7 @@ import {
 	createKindAwareReconciliation,
 	createReconciliationStore,
 	type KindAwareReconciliation,
+	type ReconciliationStore,
 	type ReconciliationStoreInstrumentationEvent,
 	resolveReconciliationSessionFile,
 } from "../reconciliation-extensions";
@@ -138,7 +139,12 @@ import {
 	hasBrokerRuntimeAbortCapability,
 } from "./control/runtime-gate";
 import { ExternalPermissionRuntime } from "./external-permissions";
-import { SessionSdkHost, type SessionSdkHostOptions, TURN_STREAM_CAPABILITY } from "./host";
+import {
+	SessionSdkHost,
+	type SessionSdkHostOptions,
+	TURN_STREAM_CAPABILITY,
+	TURN_STREAM_COMPACT_CAPABILITY,
+} from "./host";
 import { clearAutoroutingInactive, isAutoroutingInactive, markAutoroutingInactive } from "./internal-autorouting-state";
 import { PromptImageUploadStore, retirePromptImageReservation } from "./prompt-image-upload";
 import { CursorRegistry, QueryHandlers, RevisionStore, type SessionSurface } from "./query";
@@ -368,7 +374,7 @@ export interface SessionSdkTransport {
 	sendSerializedFrame?(connectionId: string, serialized: string): void;
 	onFrame(handler: (connectionId: string, frame: SdkFrame) => void): undefined | (() => void);
 	onMalformedFrame?(handler: (connectionId: string, message: string) => void): undefined | (() => void);
-	start(): Promise<{ url: string }>;
+	start(supportsIdleRelease?: boolean): Promise<{ url: string }>;
 	stop(): Promise<void>;
 	broadcastFrame?(frame: SdkFrame): void;
 	onConnectionClose?(handler: (connectionId: string) => void): undefined | (() => void);
@@ -457,6 +463,9 @@ export interface SdkOnlyEvictedTerminalKeyEntry {
 
 export interface SdkOnlyReconciliationStore {
 	readonly path: string | null;
+	readonly sessionId?: string;
+	snapshot?: ReconciliationStore["snapshot"];
+	drain?: ReconciliationStore["drain"];
 	load(): Promise<unknown[]>;
 	transact(mutator: (records: SdkOnlyInvocationRecord[]) => SdkOnlyInvocationRecord[]): Promise<void>;
 	snapshotTerminalScopes(): SdkOnlyTerminalScopeRecord[];
@@ -691,6 +700,11 @@ export class SessionSdkSessionRuntime {
 		}
 	}
 
+	/** Whether a connection negotiated a specific capability. */
+	hasConnectionCapability(connectionId: string, capability: string): boolean {
+		return this.#connectionCapabilitiesProvider(connectionId)?.has(capability) === true;
+	}
+
 	/** Snapshot connections that negotiated every capability in the requirement set. */
 	connectionIdsWithCapabilities(required: readonly string[]): string[] {
 		return [...this.#connectionIds].flatMap(connectionId => {
@@ -700,15 +714,9 @@ export class SessionSdkSessionRuntime {
 				: [];
 		});
 	}
-	/** Deliver a non-replayable frame to connections with an explicit capability intersection. */
-	sendFrameToCapabilities(
-		required: readonly string[],
-		frame: SdkFrame,
-		excluding: ReadonlySet<string> = new Set(),
-	): void {
-		const recipients = this.connectionIdsWithCapabilities(required).filter(
-			connectionId => !excluding.has(connectionId),
-		);
+
+	/** Deliver a non-replayable frame to specific connections, serializing once across 2+ recipients. */
+	sendFrameToConnections(recipients: readonly string[], frame: SdkFrame): void {
 		if (recipients.length < 2 || !this.transport.sendSerializedFrame) {
 			for (const connectionId of recipients) this.sendFrameTo(connectionId, frame);
 			return;
@@ -729,6 +737,18 @@ export class SessionSdkSessionRuntime {
 		}
 	}
 
+	/** Deliver a non-replayable frame to connections with an explicit capability intersection. */
+	sendFrameToCapabilities(
+		required: readonly string[],
+		frame: SdkFrame,
+		excluding: ReadonlySet<string> = new Set(),
+	): void {
+		const recipients = this.connectionIdsWithCapabilities(required).filter(
+			connectionId => !excluding.has(connectionId),
+		);
+		this.sendFrameToConnections(recipients, frame);
+	}
+
 	publish(frame: SdkFrame): void {
 		this.emitEvent(frame);
 	}
@@ -742,7 +762,7 @@ export class SessionSdkSessionRuntime {
 		if (this.#transportStartPromise) return await this.#transportStartPromise;
 		const startPromise = (async () => {
 			try {
-				const endpoint = await this.transport.start();
+				const endpoint = await this.transport.start(this.host.supportsIdleRelease);
 				this.#transportStarted = true;
 				return endpoint;
 			} catch (error) {
@@ -1028,6 +1048,7 @@ interface InvocationRecord extends InvocationCorrelation {
 	providerDiagnostic?: ProviderDiagnostic;
 }
 export interface InvocationReconciliation {
+	readyForIdleRelease(): Promise<boolean>;
 	/** Shared v2 reconciliation owner; present for durable terminal admission. */
 	readonly store?: SdkOnlyReconciliationStore;
 	/**
@@ -1209,6 +1230,7 @@ export function createInvocationReconciliation(
 			? path.join(options.stateRoot, ".sdk-reconciliation", `${options.sessionId}.json`)
 			: undefined;
 	let persistenceChain: Promise<void> = Promise.resolve();
+	let persistenceFailed = false;
 	let mutationRevision = 0;
 	const pendingFinalizations = new Map<
 		string,
@@ -1344,7 +1366,9 @@ export function createInvocationReconciliation(
 		const pending = persistenceChain.then(run, run);
 		persistenceChain = pending.then(
 			() => undefined,
-			() => undefined,
+			() => {
+				persistenceFailed = true;
+			},
 		);
 		try {
 			await pending;
@@ -1453,6 +1477,23 @@ export function createInvocationReconciliation(
 	};
 	return {
 		store,
+		async readyForIdleRelease() {
+			const tail = persistenceChain;
+			await tail;
+			return (
+				tail === persistenceChain &&
+				!persistenceFailed &&
+				pendingFinalizations.size === 0 &&
+				pendingTerminalVisibility.size === 0 &&
+				[...reservationCounts.values()].every(count => count === 0) &&
+				[...records.values()].every(
+					record =>
+						record.terminalAt !== undefined &&
+						(record.status === "terminal_ok" || record.status === "failed") &&
+						!record.deadlineRecoveryPending,
+				)
+			);
+		},
 		admit(kind, clientRef, correlation) {
 			cleanup();
 			const active = [...records.values()].filter(
@@ -2422,7 +2463,9 @@ function createQuerySurface(
 	const resolveProfileAvailability = async (
 		profile: ModelProfileDefinition,
 		authenticatedProviders: ReadonlySet<string>,
-	): Promise<{ available: boolean; defaultModel?: Model<Api> }> => {
+	): Promise<{ available: boolean; defaultModel?: Model<Api>; indeterminate?: boolean }> => {
+		// A credential lookup that throws says nothing about whether credentials exist.
+		let credentialLookupFailed = false;
 		if (profile.source !== "user" && inspectProxyProviderId(profileSettings).status === "invalid")
 			return { available: false };
 		const proxyProvider = profile.source === "user" ? undefined : tryResolveProxyProviderId(profileSettings);
@@ -2457,18 +2500,36 @@ function createQuerySurface(
 				if (proxyProvider === undefined || !proxyAuthenticated) return { available: false };
 			}
 			const bindings = resolveProfileBindings(profile);
-			const assignments: Array<{ value: ModelSelectorValue; isDefault: boolean }> = [];
-			if (bindings.defaultSelector !== undefined) {
-				assignments.push({ value: bindings.defaultSelector, isDefault: true });
-			}
-			for (const value of Object.values(bindings.modelRoles)) assignments.push({ value, isDefault: false });
-			for (const value of Object.values(bindings.agentModelOverrides)) assignments.push({ value, isDefault: false });
 			const availableModels = getProfileAvailableModels();
+			// Role preflight reads credentials through the registry itself; a lookup that throws there
+			// is as unknown as one that throws in the default chain.
+			const trackCredentialLookups = (registry: typeof ctx.modelRegistry): typeof ctx.modelRegistry =>
+				new Proxy(registry, {
+					get(target, property) {
+						const member = Reflect.get(target, property, target);
+						if (typeof member !== "function") return member;
+						if (property !== "getApiKeyForProvider") return member.bind(target);
+						return async (...args: unknown[]) => {
+							try {
+								return await member.apply(target, args);
+							} catch (error) {
+								credentialLookupFailed = true;
+								throw error;
+							}
+						};
+					},
+				});
 			const resolutionRegistry = {
 				...ctx.modelRegistry,
 				getAvailable: () => availableModels,
-				getApiKey: (model: Model<Api>, sessionId?: string) =>
-					ctx.modelRegistry.getApiKeyForProvider(model.provider, sessionId, model.baseUrl),
+				getApiKey: async (model: Model<Api>, sessionId?: string) => {
+					try {
+						return await ctx.modelRegistry.getApiKeyForProvider(model.provider, sessionId, model.baseUrl);
+					} catch (error) {
+						credentialLookupFailed = true;
+						throw error;
+					}
+				},
 				resolveCanonicalModel: ctx.modelRegistry.resolveCanonicalModel?.bind(ctx.modelRegistry),
 				getCanonicalVariants: ctx.modelRegistry.getCanonicalVariants?.bind(ctx.modelRegistry),
 				getCanonicalId: ctx.modelRegistry.getCanonicalId?.bind(ctx.modelRegistry),
@@ -2478,30 +2539,26 @@ function createQuerySurface(
 				isSelectorCircuitOpen: (selector: string, probeOwner?: string) =>
 					ctx.modelRegistry.isSelectorCircuitOpen?.call(ctx.modelRegistry, selector, probeOwner) ?? false,
 			};
+			const rewriteSelectors = (value: ModelSelectorValue): string[] => {
+				const selectors = normalizeModelSelectorValue(value).map(rewriteSelectorProvider);
+				if (proxyProvider === undefined || !proxyAuthenticated || profile.source === "user") return selectors;
+				return selectors.map(selector =>
+					rewriteSelectorForProxy(
+						selector,
+						proxyProvider,
+						proxyMode,
+						availableModels,
+						new Set(authenticatedProviders),
+						getProxyRoutableProviders(profile),
+					),
+				);
+			};
+			const rewriteBindings = (values: Record<string, ModelSelectorValue>): Record<string, ModelSelectorValue> =>
+				Object.fromEntries(Object.entries(values).map(([key, value]) => [key, rewriteSelectors(value)]));
 			let defaultModel: Model<Api> | undefined;
-			for (const assignment of assignments) {
-				let selectors = normalizeModelSelectorValue(assignment.value).map(rewriteSelectorProvider);
-				if (proxyProvider !== undefined && proxyAuthenticated && profile.source !== "user") {
-					selectors = selectors.map(selector =>
-						rewriteSelectorForProxy(
-							selector,
-							proxyProvider,
-							proxyMode,
-							availableModels,
-							new Set(authenticatedProviders),
-							getProxyRoutableProviders(profile),
-						),
-					);
-				}
-				const hasBareSelector = selectors.some(selector => {
-					const suffix = splitSelectorThinkingSuffix(selector);
-					const identity = suffix.thinkingLevel ? suffix.selector : selector;
-					return !identity.includes("/");
-				});
-				if (!assignment.isDefault && !requiresQualifiedModelProfileRoleResolution(profile) && !hasBareSelector)
-					continue;
+			if (bindings.defaultSelector !== undefined) {
 				const resolution = await resolveModelChainWithAuth(
-					selectors,
+					rewriteSelectors(bindings.defaultSelector),
 					resolutionRegistry,
 					options.settings,
 					getProfileCredentialSessionId(),
@@ -2513,16 +2570,33 @@ function createQuerySurface(
 					},
 				);
 				if (!resolution.model) return { available: false };
-				if (assignment.isDefault) defaultModel = resolution.model;
+				defaultModel = resolution.model;
+			}
+			// Non-default roles go through the resolution profile activation runs, so a role
+			// that activation accepts is not reported as unavailable here: qualified role
+			// selectors only have to exist in the catalog, bare ones need credentials.
+			const modelRoles = rewriteBindings(bindings.modelRoles);
+			const agentModelOverrides = rewriteBindings(bindings.agentModelOverrides);
+			if (Object.keys(modelRoles).length > 0 || Object.keys(agentModelOverrides).length > 0) {
+				await preflightModelProfileRoleBindings({
+					profile,
+					bindings: { ...bindings, modelRoles, agentModelOverrides },
+					roleCatalogModels: ctx.modelRegistry.getAll(getProfileCredentialSessionId()),
+					settings: options.settings as Settings,
+					modelRegistry: trackCredentialLookups(ctx.modelRegistry),
+					sessionId: "",
+					credentialSessionId: getProfileCredentialSessionId(),
+					profileLabel: profile.displayName ?? profile.name,
+				});
 			}
 			return { available: true, defaultModel };
 		} catch {
-			return { available: false };
+			return credentialLookupFailed ? { available: false, indeterminate: true } : { available: false };
 		}
 	};
 	const collectProfileAuthentication = async (
 		profiles: ReadonlyMap<string, ModelProfileDefinition>,
-	): Promise<Set<string>> => {
+	): Promise<{ authenticated: Set<string>; unreadable: Set<string> }> => {
 		const providers = new Set<string>();
 		for (const profile of profiles.values()) {
 			for (const provider of profile.requiredProviders) providers.add(provider);
@@ -2532,13 +2606,16 @@ function createQuerySurface(
 			for (const provider of deriveModelProfileMappedProviders(profile)) providers.add(provider);
 		}
 		const authenticated = new Set<string>();
+		const unreadable = new Set<string>();
 		await Promise.all(
 			[...providers].map(async provider => {
 				try {
 					const apiKey = await ctx.modelRegistry.getApiKeyForProvider(provider, getProfileCredentialSessionId());
 					if (apiKey === kNoAuth || isAuthenticated(apiKey)) authenticated.add(provider);
 				} catch {
-					// A provider whose credential state cannot be read is not currently configurable.
+					// A provider whose credential state cannot be read is not currently configurable,
+					// but that is not proof it has no credentials.
+					unreadable.add(provider);
 				}
 			}),
 		);
@@ -2555,9 +2632,10 @@ function createQuerySurface(
 			} catch {
 				// Passive availability must degrade to unavailable when proxy credential
 				// refresh/storage fails; explicit activation retains its diagnostics.
+				unreadable.add(proxyProvider);
 			}
 		}
-		return authenticated;
+		return { authenticated, unreadable };
 	};
 	const getDiff = async () => {
 		try {
@@ -2682,7 +2760,7 @@ function createQuerySurface(
 			if (collision) return degraded();
 			let authenticatedProviders: ReadonlySet<string>;
 			try {
-				authenticatedProviders = await collectProfileAuthentication(profiles);
+				authenticatedProviders = (await collectProfileAuthentication(profiles)).authenticated;
 			} catch {
 				// Availability join failed: degrade only the synthetic facade,
 				// retain concrete rows and the active marker readback.
@@ -2752,6 +2830,8 @@ function createQuerySurface(
 			ctx.sdkControl ? ctx.sdkControl(operation, input) : unavailable(operation)(),
 		getAuthorization: (operation, input) =>
 			ctx.sdkControl ? ctx.sdkControl(operation, input) : unavailable(operation)(),
+		getProviderSetup: (operation, input) =>
+			ctx.sdkControl ? ctx.sdkControl(operation, input) : unavailable(operation)(),
 		readActivity: (operation, input) =>
 			ctx.sdkControl ? ctx.sdkControl(operation, input) : unavailable(operation)(),
 		readDiff: (operation, input) => (ctx.sdkControl ? ctx.sdkControl(operation, input) : unavailable(operation)()),
@@ -2820,7 +2900,7 @@ function createQuerySurface(
 			(options.steerStatusLookup ?? (value => reconciliation.lookup("steer", value)))(selector),
 		getModelProfiles: async () => {
 			const profiles = ctx.modelRegistry.getModelProfiles();
-			const authenticatedProviders = await collectProfileAuthentication(profiles);
+			const { authenticated: authenticatedProviders, unreadable } = await collectProfileAuthentication(profiles);
 			return (await Promise.all(
 				projectModelProfileCatalog(profiles, ctx.modelRegistry.getError()).map(async item => {
 					const profile = profiles.get(item.id)!;
@@ -2828,9 +2908,19 @@ function createQuerySurface(
 					const proxyProvider = profile.source === "user" ? undefined : tryResolveProxyProviderId(profileSettings);
 					if (proxyProvider !== undefined && profileAuthenticated.has(proxyProvider))
 						for (const provider of getProxyRoutableProviders(profile)) profileAuthenticated.add(provider);
-					const available =
-						isModelProfileProviderAvailable(profile, profileAuthenticated) &&
-						(await resolveProfileAvailability(profile, authenticatedProviders)).available;
+					const resolved = await resolveProfileAvailability(profile, authenticatedProviders);
+					const available = isModelProfileProviderAvailable(profile, profileAuthenticated) && resolved.available;
+					// A credential state that could not be read is unknown, not absent: omit the field so
+					// clients that reject only on `available === false` do not report missing credentials.
+					const needsUnreadable =
+						unreadable.size > 0 &&
+						[
+							...profile.requiredProviders,
+							...(profile.alternativeProviderGroups ?? []).flat(),
+							...deriveModelProfileMappedProviders(profile),
+							...(proxyProvider === undefined ? [] : [proxyProvider]),
+						].some(provider => unreadable.has(provider));
+					if (!available && (resolved.indeterminate || needsUnreadable)) return item;
 					return { ...item, available };
 				}),
 			)) as unknown[];
@@ -2882,6 +2972,35 @@ export function createSdkSurfaceFactory(
 	};
 }
 
+const workflowGateTransactions = new WeakMap<object, Map<string, Promise<void>>>();
+
+async function withWorkflowGateTransaction<T>(
+	workflowGate: object,
+	gateId: string,
+	work: () => Promise<T>,
+): Promise<T> {
+	let chains = workflowGateTransactions.get(workflowGate);
+	if (!chains) {
+		chains = new Map();
+		workflowGateTransactions.set(workflowGate, chains);
+	}
+	const previous = chains.get(gateId) ?? Promise.resolve();
+	const run = previous.then(work, work);
+	const tail = run.then(
+		() => undefined,
+		() => undefined,
+	);
+	chains.set(gateId, tail);
+	try {
+		return await run;
+	} finally {
+		if (chains.get(gateId) === tail) {
+			chains.delete(gateId);
+			if (chains.size === 0) workflowGateTransactions.delete(workflowGate);
+		}
+	}
+}
+
 async function resolveSdkWorkflowGate(
 	ctx: ExtensionContext,
 	operation: "workflow.gate_answer" | "workflow.plan_approve",
@@ -2897,57 +3016,71 @@ async function resolveSdkWorkflowGate(
 		throw Object.assign(new Error("Workflow gate session does not match this endpoint."), { code: "resource_gone" });
 	if (expectedSessionId === undefined) logger.warn("workflow_control_missing_expected_session_id", { operation });
 	const workflowGate = ctx.workflowGate;
+	const resolveGate = workflowGate?.resolveGate;
+	const recoverAcceptedGates = workflowGate?.recoverAcceptedGates;
+	const lookupCompletedResolution = workflowGate?.lookupCompletedResolution;
+	const prepareTerminalization = workflowGate?.prepareTerminalization;
+	const clearPreparedTerminalization = workflowGate?.clearPreparedTerminalization;
 	if (
-		typeof workflowGate?.resolveGate !== "function" ||
-		typeof workflowGate.recoverAcceptedGates !== "function" ||
-		typeof workflowGate.lookupCompletedResolution !== "function" ||
-		typeof workflowGate.prepareTerminalization !== "function" ||
-		typeof workflowGate.clearPreparedTerminalization !== "function"
+		!workflowGate ||
+		typeof resolveGate !== "function" ||
+		typeof recoverAcceptedGates !== "function" ||
+		typeof lookupCompletedResolution !== "function" ||
+		typeof prepareTerminalization !== "function" ||
+		typeof clearPreparedTerminalization !== "function"
 	)
 		throw Object.assign(new Error("Workflow gates are unavailable for this session."), { code: "resource_gone" });
 	const response = { gate_id: id, answer, idempotency_key: idempotencyKey };
-	const completed = workflowGate.lookupCompletedResolution(response);
-	if (completed.kind === "completed") return completed.resolution;
-	if (completed.kind === "accepted_incomplete") {
-		try {
-			await workflowGate.recoverAcceptedGates();
-		} catch {
-			throw Object.assign(new Error("Workflow gate resolution outcome is uncertain."), {
-				code: "terminal_uncertain",
-			});
-		}
-		const recovered = workflowGate.lookupCompletedResolution(response);
-		if (recovered.kind === "completed") return recovered.resolution;
-		throw Object.assign(new Error("Workflow gate resolution outcome is uncertain."), { code: "terminal_uncertain" });
-	}
-	if (!workflowGate.prepareTerminalization(id, "not_published"))
-		throw Object.assign(new Error("Workflow gate is no longer answerable."), { code: "resource_gone" });
-	try {
-		const resolution = await workflowGate.resolveGate(response);
-		if ((resolution as { status?: unknown }).status === "rejected") workflowGate.clearPreparedTerminalization(id);
-		return resolution;
-	} catch (error) {
-		const completedAfterFailure = workflowGate.lookupCompletedResolution(response);
-		if (completedAfterFailure.kind === "completed") return completedAfterFailure.resolution;
-		if (completedAfterFailure.kind === "accepted_incomplete") {
+	return await withWorkflowGateTransaction(workflowGate, id, async () => {
+		if (!canResolve())
+			throw Object.assign(new Error("Workflow gate is no longer answerable."), { code: "resource_gone" });
+		const completed = lookupCompletedResolution.call(workflowGate, response);
+		if (completed.kind === "completed") return completed.resolution;
+		if (completed.kind === "accepted_incomplete") {
 			try {
-				await workflowGate.recoverAcceptedGates();
+				await recoverAcceptedGates.call(workflowGate);
 			} catch {
 				throw Object.assign(new Error("Workflow gate resolution outcome is uncertain."), {
 					code: "terminal_uncertain",
 				});
 			}
-			const recovered = workflowGate.lookupCompletedResolution(response);
+			const recovered = lookupCompletedResolution.call(workflowGate, response);
 			if (recovered.kind === "completed") return recovered.resolution;
 			throw Object.assign(new Error("Workflow gate resolution outcome is uncertain."), {
 				code: "terminal_uncertain",
 			});
 		}
-		const stillPending = workflowGate.listPendingGates?.().some(gate => gate.gate_id === id) === true;
-		if (stillPending) workflowGate.clearPreparedTerminalization(id);
-		else workflowGate.quarantineGate?.(id);
-		throw error;
-	}
+		const proofOwner = {};
+		if (!prepareTerminalization.call(workflowGate, id, "not_published", proofOwner))
+			throw Object.assign(new Error("Workflow gate is no longer answerable."), { code: "resource_gone" });
+		try {
+			const resolution = await resolveGate.call(workflowGate, response);
+			if ((resolution as { status?: unknown }).status === "rejected")
+				clearPreparedTerminalization.call(workflowGate, id, proofOwner);
+			return resolution;
+		} catch (error) {
+			const completedAfterFailure = lookupCompletedResolution.call(workflowGate, response);
+			if (completedAfterFailure.kind === "completed") return completedAfterFailure.resolution;
+			if (completedAfterFailure.kind === "accepted_incomplete") {
+				try {
+					await recoverAcceptedGates.call(workflowGate);
+				} catch {
+					throw Object.assign(new Error("Workflow gate resolution outcome is uncertain."), {
+						code: "terminal_uncertain",
+					});
+				}
+				const recovered = lookupCompletedResolution.call(workflowGate, response);
+				if (recovered.kind === "completed") return recovered.resolution;
+				throw Object.assign(new Error("Workflow gate resolution outcome is uncertain."), {
+					code: "terminal_uncertain",
+				});
+			}
+			const stillPending = workflowGate.listPendingGates?.().some(gate => gate.gate_id === id) === true;
+			if (stillPending) clearPreparedTerminalization.call(workflowGate, id, proofOwner);
+			else workflowGate.quarantineGate?.(id);
+			throw error;
+		}
+	});
 }
 
 /** Compound failure-plus-terminal recovery intent for a rejected submission:
@@ -3245,6 +3378,7 @@ function createControlSurface(
 		return normalized;
 	};
 	type InternalSendOptions = NonNullable<Parameters<ExtensionAPI["sendUserMessage"]>[1]> & {
+		holdAwaitedJobs?: boolean;
 		sdkRunCapability?: SdkRunCapability;
 		expectedSdkRunToken?: string;
 		/** undefined: unbounded; string: exact captured run; null: no active run, reject. */
@@ -4902,7 +5036,7 @@ function createControlSurface(
 		}
 	};
 	return {
-		prompt: async (text, images, clientRef, stagedImages) => {
+		prompt: async (text, images, clientRef, stagedImages, holdAwaitedJobs) => {
 			const invalid = validateRequiredPromptText("turn.prompt", { text, images, stagedImages });
 			if (invalid) throw Object.assign(new Error(invalid.message), { code: invalid.code });
 			if (stagedImages !== undefined && images !== undefined)
@@ -4929,7 +5063,12 @@ function createControlSurface(
 										{ type: "text"; text: string },
 										...ImageContent[],
 									]),
-							{ ...options, sdkRunCapability, ...(queuedAtDispatch ? { queuedAtDispatch: true } : {}) },
+							{
+								...options,
+								sdkRunCapability,
+								holdAwaitedJobs,
+								...(queuedAtDispatch ? { queuedAtDispatch: true } : {}),
+							},
 						);
 					},
 					undefined,
@@ -5060,7 +5199,7 @@ function createControlSurface(
 			await trackGateResolution(
 				resolveSdkWorkflowGate(ctx, "workflow.plan_approve", id, choice, expectedSessionId, id, canResolveGate),
 			),
-		invokeSkill: async (name, args, clientRef) => {
+		invokeSkill: async (name, args, clientRef, holdAwaitedJobs) => {
 			if (!ctx.invokeSkill) return unavailable("skill.invoke")();
 			if (args !== undefined && typeof args !== "string")
 				throw Object.assign(new Error("skill.invoke args must be a string."), { code: "invalid_input" });
@@ -5071,6 +5210,7 @@ function createControlSurface(
 				({ sdkRunCapability, ...options }) =>
 					ctx.invokeSkill!(name, args, {
 						...options,
+						...(holdAwaitedJobs ? { holdAwaitedJobs: true } : {}),
 						sdkRunCapability,
 						onSkillPrepared: meta => {
 							prepared = meta;
@@ -5092,6 +5232,7 @@ function createControlSurface(
 		preferenceControl: (operation, input) => typed(operation, input),
 
 		authorizationControl: (operation, input) => typed(operation, input),
+		providerSetupControl: (operation, input) => typed(operation, input),
 		operatorControl: (operation, input) => typed(operation, input),
 		activityControl: (operation, input) => typed(operation, input),
 		sideControl: (operation, input) => typed(operation, input),
@@ -5380,6 +5521,182 @@ function quiescingFrame(frame: Record<string, unknown>): Record<string, unknown>
 	if (frame.type === "provider_heartbeat" || frame.type === "lease_release")
 		return { type: "transport_error", code: "session_quiescing", message: error.message };
 	return undefined;
+}
+
+/** Both transports must prove the same lifecycle, endpoint and receipt authority.
+ * Registration happens after hello is installed, so pin the live owner per request. */
+export function createIdleReleaseHandler(options: {
+	ctx: ExtensionContext;
+	sessionId: string;
+	sessionFile: string | null | undefined;
+	stateRoot: string;
+	token: string;
+	brokerRegistrationRequired?: boolean;
+	lifecycleRequestId?: string;
+	ephemeral?: boolean;
+	registration(): SessionIndexEvent | undefined;
+	endpointUrl(): string | undefined;
+	store: Pick<
+		SdkOnlyReconciliationStore,
+		"path" | "sessionId" | "snapshot" | "snapshotTerminalScopes" | "drain"
+	> | null;
+	captureOwner(): { idle(): boolean; fence(): void } | undefined;
+	ready(): Promise<boolean>;
+}): SessionSdkHostOptions["releaseIdle"] {
+	const { ctx, sessionId, sessionFile, stateRoot, token, store, lifecycleRequestId } = options;
+	if (
+		!options.brokerRegistrationRequired ||
+		!lifecycleRequestId ||
+		options.ephemeral ||
+		typeof ctx.sdkControl !== "function" ||
+		typeof ctx.shutdown !== "function" ||
+		typeof ctx.getJobs !== "function" ||
+		typeof ctx.isIdle !== "function" ||
+		typeof ctx.hasPendingMessages !== "function" ||
+		typeof ctx.getPendingMessageCounts !== "function" ||
+		!sessionFile ||
+		!path.isAbsolute(sessionFile) ||
+		ctx.sessionManager.getSessionFile?.() !== sessionFile ||
+		!store?.path ||
+		typeof store.snapshot !== "function" ||
+		typeof store.snapshotTerminalScopes !== "function" ||
+		typeof store.drain !== "function" ||
+		store.sessionId !== sessionId
+	)
+		return undefined;
+	let receiptDrainFailed = false;
+	return async frame => {
+		const id = frame.id;
+		const refuse = (code = "operation_prohibited") => ({
+			id,
+			ok: false,
+			error: { code, message: "Durable idle release could not be established." },
+		});
+		const registration = options.registration();
+		const url = options.endpointUrl();
+		const input = frame.input as Record<string, unknown> | undefined;
+		if (
+			!registration?.endpointFileId ||
+			!registration.hostIncarnation ||
+			!url ||
+			registration.lifecycleRequestId !== lifecycleRequestId ||
+			registration.pid !== process.pid ||
+			!input ||
+			input[BROKER_RUNTIME_CLOSE_CAPABILITY_FIELD] !== lifecycleRequestId ||
+			input.sessionId !== sessionId ||
+			input.hostIncarnation !== registration.hostIncarnation ||
+			input.endpointGeneration !== registration.endpointGeneration ||
+			typeof input.endpointIncarnation !== "string" ||
+			input.endpointIncarnation !== endpointIncarnation(registration, sessionId) ||
+			typeof input.operationId !== "string" ||
+			!input.operationId.trim() ||
+			!ctx.sdkControl ||
+			receiptDrainFailed ||
+			!store.snapshot ||
+			!store.drain
+		)
+			return refuse();
+		const owner = options.captureOwner();
+		if (!owner) return refuse();
+		const idle = () => {
+			const jobs = ctx.getJobs() as {
+				running?: unknown;
+				delivery?: {
+					queued: number;
+					delivering: boolean;
+					pendingJobIds: string[];
+					deadLettered: number;
+					nextRetryAt?: number;
+				};
+			} | null;
+			return (
+				owner.idle() &&
+				options.registration() === registration &&
+				options.endpointUrl() === url &&
+				ctx.sessionManager.getSessionId() === sessionId &&
+				ctx.sessionManager.getSessionFile?.() === sessionFile &&
+				ctx.isIdle() === true &&
+				ctx.hasPendingMessages() === false &&
+				ctx.getPendingMessageCounts().nextTurn === 0 &&
+				ctx.getPendingMessageCounts().steering === 0 &&
+				ctx.getPendingMessageCounts().followUp === 0 &&
+				Array.isArray(jobs?.running) &&
+				jobs.running.length === 0 &&
+				jobs.delivery?.queued === 0 &&
+				jobs.delivery.delivering === false &&
+				jobs.delivery.deadLettered === 0 &&
+				jobs.delivery.nextRetryAt === undefined &&
+				Array.isArray(jobs.delivery.pendingJobIds) &&
+				!jobs.delivery.pendingJobIds.length &&
+				!listPendingAsks(sessionId).length
+			);
+		};
+		if (!idle()) return refuse("busy");
+		try {
+			if (!(await options.ready())) return refuse("busy");
+			await store.drain();
+		} catch {
+			// Draining consumes write-failure evidence. Never let a retry erase it.
+			receiptDrainFailed = true;
+			return refuse();
+		}
+		const file = await readEndpointFile(path.join(stateRoot, "sdk", `${sessionId}.json`));
+		if (
+			!file ||
+			`${file.dev}:${file.ino}` !== registration.endpointFileId ||
+			file.mtimeMs !== registration.endpointMtimeMs
+		)
+			return refuse();
+		const endpoint = JSON.parse(file.source);
+		if (
+			endpoint.sessionId !== sessionId ||
+			endpoint.token !== token ||
+			endpoint.pid !== process.pid ||
+			endpoint.url !== url
+		)
+			return refuse();
+		if (
+			!idle() ||
+			store
+				.snapshot()
+				.some(row =>
+					row.kind === "steer"
+						? !row.settledAt || (row.status !== "accepted" && row.status !== "rejected")
+						: !row.terminalAt ||
+							(row.status !== "terminal_ok" && row.status !== "failed") ||
+							row.pendingOutcome ||
+							row.pendingReceiptState ||
+							row.deadlineRecoveryPending,
+				) ||
+			store
+				.snapshotTerminalScopes()
+				.some(
+					scope =>
+						scope.responseState !== "delivered" ||
+						(scope.turnDisposition !== "stopped" && scope.turnDisposition !== "no_effect"),
+				)
+		)
+			return refuse("busy");
+		try {
+			// AgentSession owns the synchronous non-SDK prompt/job fence and checkpoint.
+			const result = await ctx.sdkControl("session.release_idle", input);
+			if (!result || typeof result !== "object" || !("released" in result) || result.released !== true)
+				return refuse();
+		} catch (error) {
+			const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+			return refuse(code === "busy" || code === "operation_prohibited" ? code : "terminal_uncertain");
+		}
+		owner.fence();
+		return {
+			id,
+			ok: true,
+			result: {
+				outcome: "accepted",
+				operationId: input.operationId,
+				endpointIncarnation: input.endpointIncarnation,
+			},
+		};
+	};
 }
 
 /** Install a complete SDK host for a session when notifications are inactive. */
@@ -5944,15 +6261,28 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		invocations: ReadonlyArray<{ correlation: InvocationCorrelation; connectionId: string | undefined }>,
 	): void => {
 		try {
-			const payload = toAgentWireEventPayload(event);
+			const isMessageUpdate = event.type === "message_update";
+			let fullPayload: ReturnType<typeof toAgentWireEventPayload> | undefined;
+			let compactPayload: ReturnType<typeof toCompactTurnStreamEventPayload> | undefined;
+			const getFullPayload = (): ReturnType<typeof toAgentWireEventPayload> => {
+				if (fullPayload === undefined) fullPayload = toAgentWireEventPayload(event);
+				return fullPayload;
+			};
+			const getCompactPayload = (): ReturnType<typeof toCompactTurnStreamEventPayload> => {
+				if (compactPayload === undefined) compactPayload = toCompactTurnStreamEventPayload(event);
+				return compactPayload;
+			};
 			const delivered = new Set<string>();
 			for (const invocation of invocations) {
 				if (invocation.connectionId === undefined) continue;
 				delivered.add(invocation.connectionId);
+				const wantsCompact =
+					isMessageUpdate &&
+					current.runtime.hasConnectionCapability(invocation.connectionId, TURN_STREAM_COMPACT_CAPABILITY);
 				current.runtime.sendFrameTo(invocation.connectionId, {
 					type: "event",
 					kind: event.type,
-					payload,
+					payload: wantsCompact ? getCompactPayload() : getFullPayload(),
 					...invocation.correlation,
 				});
 			}
@@ -5961,11 +6291,41 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			// so give it the same live content frames without inventing a submitter
 			// correlation. Whether it also counts as demand is the observer capability's
 			// concern, not delivery's.
-			current.runtime.sendFrameToCapabilities(
-				[TURN_STREAM_CAPABILITY],
-				{ type: "event", kind: event.type, payload },
-				delivered,
-			);
+			const observers = current.runtime
+				.connectionIdsWithCapabilities([TURN_STREAM_CAPABILITY])
+				.filter(connectionId => !delivered.has(connectionId));
+			if (observers.length === 0) return;
+			if (!isMessageUpdate) {
+				current.runtime.sendFrameToConnections(observers, {
+					type: "event",
+					kind: event.type,
+					payload: getFullPayload(),
+				});
+				return;
+			}
+			const compactObservers: string[] = [];
+			const legacyObservers: string[] = [];
+			for (const connectionId of observers) {
+				if (current.runtime.hasConnectionCapability(connectionId, TURN_STREAM_COMPACT_CAPABILITY)) {
+					compactObservers.push(connectionId);
+				} else {
+					legacyObservers.push(connectionId);
+				}
+			}
+			if (compactObservers.length > 0) {
+				current.runtime.sendFrameToConnections(compactObservers, {
+					type: "event",
+					kind: event.type,
+					payload: getCompactPayload(),
+				});
+			}
+			if (legacyObservers.length > 0) {
+				current.runtime.sendFrameToConnections(legacyObservers, {
+					type: "event",
+					kind: event.type,
+					payload: getFullPayload(),
+				});
+			}
 		} catch {
 			// Streamed content is best-effort; the turn producing it is authoritative.
 		}
@@ -6998,6 +7358,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 	 * capability-map lookup.
 	 */
 	const STREAMED_TURN_EVENT_TYPES: ReadonlySet<string> = new Set([
+		"notice",
 		"message_update",
 		"message_end",
 		"tool_execution_start",
@@ -7026,6 +7387,16 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		if (invocations.length === 0 && streamConnections.length === 0) return;
 		// Content bypasses the lifecycle replay ring and must never interrupt its producer.
 		if (!event || typeof event.type !== "string" || !STREAMED_TURN_EVENT_TYPES.has(event.type)) return;
+		if (event.type === "notice") {
+			if (event.source !== "awaited-jobs-wait" && event.source !== "awaited-jobs-resume") return;
+			for (const invocation of invocations) {
+				if (invocation.kind === "prompt")
+					current.deadlineManager.setAwaitedJobsWaiting(
+						invocation.correlation,
+						event.source === "awaited-jobs-wait",
+					);
+			}
+		}
 		// emitLifecycle("agent_start") awaits durable persistence before it
 		// publishes the correlated start frame, while this subscription is
 		// synchronous. Hold content until that start is on the wire so no consumer
@@ -8045,6 +8416,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			provider => ctx.setSdkPermissionProvider?.(provider),
 			() => Boolean(runtime.host.reverse.getLease("permission")),
 		);
+		let releaseRegistration: SessionIndexEvent | undefined;
 		runtime = new SessionSdkSessionRuntime({
 			secureLocalAuthority,
 			transport,
@@ -8065,6 +8437,47 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 				}),
 			onFrameAdmission: (_connectionId, frame) =>
 				inputGate.quiescing ? quiescingFrame(frame as Record<string, unknown>) : undefined,
+			releaseIdle: createIdleReleaseHandler({
+				ctx,
+				sessionId,
+				sessionFile,
+				stateRoot,
+				token: transport.token,
+				brokerRegistrationRequired: options.brokerRegistrationRequired,
+				lifecycleRequestId: options.lifecycleRequestId,
+				ephemeral: options.ephemeral,
+				registration: () => releaseRegistration,
+				endpointUrl: () => publishedEndpointUrl,
+				store: reconciliationStore,
+				ready: () => reconciliation.readyForIdleRelease(),
+				captureOwner() {
+					const owner = lifecycleOwnerHolder.state;
+					if (!owner) return undefined;
+					return {
+						idle: () =>
+							owner === active &&
+							!inputGate.quiescing &&
+							brokerRegistered &&
+							!brokerRecoveryStopped &&
+							!brokerRegistrationInFlight &&
+							!owner.lifecycleActive &&
+							!owner.activeInvocation &&
+							!owner.pending.length &&
+							!owner.openLifecycleBatches.length &&
+							!owner.attachedInvocations?.length &&
+							!owner.drainedInvocations?.length &&
+							!owner.lifecycleTasks.size &&
+							!hasQueuedTerminalRecovery(owner) &&
+							!skillRecoveryTasks.size &&
+							!inFlightGateResolutions.size &&
+							!ambiguousLifecycleIdentities.has(sessionIdentity),
+						fence() {
+							owner.quiesceInput();
+							owner.fenceGateResolutions();
+						},
+					};
+				},
+			}),
 			control: async (connectionId, frame, signal) => {
 				options.onFrameAdmitted?.();
 				const request = controlRequestFromFrame(frame as Record<string, unknown>);
@@ -8181,7 +8594,11 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			installProviderDefinitions,
 			onProviderDefinitionsRemoved: removeProviderDefinitions,
 			afterControlResponse: async (_connectionId, request, response) => {
-				if (request.operation === "session.close" && response.ok === true) ctx.shutdown();
+				if (
+					(request.operation === "session.close" || request.operation === "session.release_idle") &&
+					response.ok === true
+				)
+					ctx.shutdown();
 			},
 		});
 		if (isAutoroutingInactive(api)) markAutoroutingInactive(runtime.host);
@@ -8334,6 +8751,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 								...(masterRole ? { masterRole } : {}),
 							});
 							brokerRegistrationEvent = published;
+							releaseRegistration = published;
 							if (brokerRecoveryStopped) {
 								// Teardown may have run before append returned its ownership proof.
 								await index.unregisterIfCurrent(published);

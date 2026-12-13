@@ -41,9 +41,9 @@ afterEach(async () => {
 
 describe("SDK operation inventory", () => {
 	it("has complete typed operation and adapter coverage", () => {
-		expect(OPERATIONS.filter(operation => operation.kind === "control")).toHaveLength(86);
+		expect(OPERATIONS.filter(operation => operation.kind === "control")).toHaveLength(89);
 		expect(OPERATIONS.filter(operation => operation.kind === "global")).toHaveLength(11);
-		expect(OPERATIONS.filter(operation => operation.kind === "query")).toHaveLength(49);
+		expect(OPERATIONS.filter(operation => operation.kind === "query")).toHaveLength(51);
 		expect(OPERATIONS.filter(operation => operation.kind === "reverse")).toHaveLength(6);
 		expect(findOperation("query", "ask.requests.list")).toMatchObject({
 			id: "Q34",
@@ -194,6 +194,9 @@ describe("SDK operation inventory", () => {
 			C85: "control:auth.accounts.remove",
 			C86: "control:auth.import.discover",
 			C87: "control:auth.import.apply",
+			C90: "control:provider.preset.add",
+			C91: "control:provider.custom.add",
+			C92: "control:provider.endpoint.set",
 			G01: "global:session.list",
 			G02: "global:session.get_endpoint",
 			G03: "global:session.create",
@@ -250,6 +253,8 @@ describe("SDK operation inventory", () => {
 			Q48: "query:diff.summary",
 			Q49: "query:diff.file",
 			Q50: "query:auth.accounts.list",
+			Q55: "query:provider.presets.list",
+			Q56: "query:provider.endpoint.get",
 			Q35: "query:model.roles.get",
 			R01: "reverse:terminal.create/output/release/wait",
 			R02: "reverse:filesystem.read/write",

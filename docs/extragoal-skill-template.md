@@ -74,7 +74,7 @@ Send full code — never compressed or comment-stripped input; body elision make
 
 **Secret scan (mandatory).** Before Stage 2, scan the assembled bundle for secret material — env-style tokens, key/credential patterns, anything sourced from secret stores or ignored env files that was committed by mistake. A positive hit blocks the gate until the material is removed from history or the user explicitly waives it. This is a hard gate on every lane, and non-negotiable on any lane where the bundle leaves the machine (see the custom reviewer lane below).
 
-**Oversized bundles.** If the bundle approaches the reviewer's single-message limit (~400k tokens for a single message on `anthropic`/`google-antigravity`), do not truncate or compress. Switch to paths mode — send the diff stat plus file paths and let the tool-restricted, read-only reviewer read the repo itself — or split into per-directory review passes with one final integrative pass. A retry after an oversized failure must change the payload shape, never replay the same payload.
+**Oversized bundles.** If the bundle approaches the reviewer's single-message limit (~400k tokens for a single message on `anthropic`), do not truncate or compress. Switch to paths mode — send the diff stat plus file paths and let the tool-restricted, read-only reviewer read the repo itself — or split into per-directory review passes with one final integrative pass. A retry after an oversized failure must change the payload shape, never replay the same payload.
 
 ### Stage 2 — External review
 

@@ -36,7 +36,6 @@ import type { InteractiveModeContext } from "../../modes/types";
 import { isActivityControlOperation } from "../../sdk/activity-controls";
 import { isAuthorizationControlOperation } from "../../sdk/authorization-controls";
 import { isSdkComposerObservationOperation } from "../../sdk/composer-observation";
-
 import { isSdkDiffObservationOperation } from "../../sdk/diff-observation";
 import {
 	BROKER_LIFECYCLE_OPERATIONS,
@@ -52,8 +51,8 @@ import {
 	syntheticNamespaceCollision,
 } from "../../sdk/model-profile-model";
 import { isSdkOperatorOperation } from "../../sdk/operator-controls";
-
 import { isSdkPreferenceOperation } from "../../sdk/preference-controls";
+import { isProviderSetupOperation } from "../../sdk/provider-setup-controls";
 import { reviseSession } from "../../sdk/revision-controls";
 import { getSdkClientControlOperations, getSessionClientControls } from "../../sdk/session-client-controls";
 import { isSideConversationOperation } from "../../sdk/side-conversation";
@@ -219,6 +218,8 @@ export class ExtensionUiController {
 			return getSessionClientControls(session).authorization.execute(operation, input);
 		if (operation === "auth.login")
 			return getSessionClientControls(session).authorization.execute("auth.start", input);
+		if (isProviderSetupOperation(operation))
+			return getSessionClientControls(session).providerSetup.execute(operation, input);
 		if (isSdkOperatorOperation(operation))
 			return getSessionClientControls(session).operator.dispatch(operation, input);
 		if (isActivityControlOperation(operation)) {

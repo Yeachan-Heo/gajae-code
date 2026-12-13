@@ -1,7 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import {
 	adaptSchemaForStrict,
-	normalizeSchemaForCCA,
 	normalizeSchemaForGoogle,
 	type SchemaCompatibilityProvider,
 	type SchemaCompatibilityResult,
@@ -110,15 +109,6 @@ describe("builtin tool schemas provider compatibility", () => {
 				}
 			} catch (error) {
 				failures.push(`${name} (google): normalizeSchemaForGoogle threw: ${String(error)}`);
-			}
-
-			const cloudCodeAssistSchema = normalizeSchemaForCCA(schema);
-			const cloudCodeAssistCompatibility = validateSchemaCompatibility(
-				cloudCodeAssistSchema,
-				"cloud-code-assist-claude",
-			);
-			if (!cloudCodeAssistCompatibility.compatible) {
-				failures.push(formatCompatibilityIssues(name, "cloud-code-assist-claude", cloudCodeAssistCompatibility));
 			}
 		}
 

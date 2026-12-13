@@ -108,6 +108,7 @@ import {
 	flagTruncatedToolCalls,
 	mapOpenAIResponsesStopReason,
 	populateResponsesUsageFromResponse,
+	repairOrphanResponsesToolOutputs,
 } from "./openai-responses-shared";
 import { transformMessages } from "./transform-messages";
 
@@ -3969,7 +3970,7 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 	}
 	flushPendingToolResults();
 
-	return messages;
+	return repairOrphanResponsesToolOutputs(messages);
 }
 
 function normalizeInputMessageContent(

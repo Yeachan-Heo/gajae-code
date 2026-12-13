@@ -908,9 +908,27 @@ export class Settings implements NotificationSettingsReader {
 	 *
 	 * Used by `gjc customize doctor` to honor the read-only product contract.
 	 */
-	static loadReadonly(options: { cwd?: string; agentDir?: string }): Promise<Settings> {
+	static async loadReadonly(options: {
+		cwd?: string;
+		agentDir?: string;
+		readLegacyDisabledProviders?: () => Promise<string[]>;
+	}): Promise<Settings> {
 		const instance = new Settings({ ...options, readonly: true });
-		return instance.#load();
+		await instance.#load();
+		// Mirror the absent-only database merge beneath project settings. An
+		// explicit empty array in config.yml also supersedes the legacy row.
+		if (
+			options.readLegacyDisabledProviders &&
+			!instance.#futureSchemaVersion &&
+			!Object.hasOwn(instance.#global, "disabledProviders")
+		) {
+			const providers = await options.readLegacyDisabledProviders();
+			if (providers.length) {
+				instance.#global.disabledProviders = providers;
+				instance.#rebuildMerged();
+			}
+		}
+		return instance;
 	}
 
 	/**
@@ -2060,7 +2078,7 @@ export class Settings implements NotificationSettingsReader {
 
 	/**
 	 * Get the edit variant for a specific model.
-	 * Returns "patch", "replace", "hashline", "vim", "apply_patch", or null (use global default).
+	 * Returns "patch", "replace", "vim", "apply_patch", or null (use global default).
 	 * Skips invalid values; prefer `matchEditVariantForModel` when invalid
 	 * matches must fail closed instead of falling through.
 	 */
@@ -2504,7 +2522,9 @@ export class Settings implements NotificationSettingsReader {
 				}
 				merged = this.#deepMerge(merged, settings);
 			}
-			return this.#migrateRawSettings(merged);
+			const migrated = this.#migrateRawSettings(merged);
+			const reconciled = reconcileSettingsSchema(migrated);
+			return reconciled.settings;
 		} catch (error) {
 			// A malformed project file is tolerated (its layer is skipped), but a
 			// marker-read failure (EACCES/EISDIR/transient I/O - an fs error with
@@ -6431,24 +6451,24 @@ export class Settings implements NotificationSettingsReader {
 			raw.task = taskObj;
 		}
 
-		// edit.mode: removed "atom" variant is now "hashline"
+		// edit.mode: removed "atom" variant is now "replace"
 		const editObj = rawSettingsRecord(raw.edit);
 		if (editObj) {
 			if (editObj.mode === "atom") {
-				editObj.mode = "hashline";
+				editObj.mode = "replace";
 			}
 			const modelVariants = rawSettingsRecord(editObj.modelVariants);
 			if (modelVariants) {
 				for (const [pattern, variant] of Object.entries(modelVariants)) {
 					if (variant === "atom") {
-						modelVariants[pattern] = "hashline";
+						modelVariants[pattern] = "replace";
 					}
 				}
 			}
 			raw.edit = editObj;
 		}
 		if (raw["edit.mode"] === "atom") {
-			raw["edit.mode"] = "hashline";
+			raw["edit.mode"] = "replace";
 		}
 
 		// statusLine: rename "plan_mode" segment to "mode"

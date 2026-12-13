@@ -10,8 +10,8 @@ import {
 	parseOwnershipRecord,
 	retainOwnedProcess,
 	sdkBrokerAgentDirFromArgs,
-	signalOwnedProcessAlone,
 } from "../src/exec/bash-shell-guardian";
+import { signalOwnedProcessAlone } from "../src/exec/bash-shell-release";
 
 type ProcessDouble = { pid: number; incarnation: string; children: () => NativeProcess[] };
 

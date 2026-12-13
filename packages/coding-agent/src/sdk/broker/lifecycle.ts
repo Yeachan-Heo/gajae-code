@@ -1271,7 +1271,7 @@ const fail = (
 	code: string,
 	message: string,
 	cleanup?: CleanupEvidence,
-	details?: ModelProfileErrorDetails,
+	details?: Record<string, unknown>,
 ): BrokerResponse => ({
 	ok: false,
 	error: { code: code as never, message, ...(details ? { details } : {}), ...(cleanup ? { cleanup } : {}) },
@@ -1293,7 +1293,8 @@ export function validateBrokerModelPresetSync(agentDir: string, requestedProfile
 			accepted.error ?? (loaded.status === "error" ? loaded.error : undefined),
 		);
 	} catch (error) {
-		if (isModelProfileError(error)) return fail(error.code, error.message, undefined, error.details);
+		if (isModelProfileError(error))
+			return fail(error.code, error.message, undefined, error.details as unknown as Record<string, unknown>);
 		throw error;
 	}
 }
@@ -1311,7 +1312,8 @@ async function validateBrokerModelPreset(agentDir: string, requestedProfile: str
 			accepted.error ?? (loaded.status === "error" ? loaded.error : undefined),
 		);
 	} catch (error) {
-		if (isModelProfileError(error)) return fail(error.code, error.message, undefined, error.details);
+		if (isModelProfileError(error))
+			return fail(error.code, error.message, undefined, error.details as unknown as Record<string, unknown>);
 		throw error;
 	}
 }
@@ -6066,6 +6068,7 @@ async function waitForClose(
 	record: CloseRecord,
 	timeoutMs: number,
 	processExitObserver?: StableProcessExitObserver,
+	mode: "observe_only" | "retire_dead" = "retire_dead",
 ): Promise<boolean> {
 	const timing = lifecycleTiming(broker);
 	const deadline = timing.now() + timeoutMs;
@@ -6099,7 +6102,11 @@ async function waitForClose(
 		// That is exactly the evidence the dead-registration sweep retires records
 		// on, so retire it here too instead of escalating signals at a pid that no
 		// longer exists and then reporting the teardown as unfinished.
-		if (registration && observedProcessExited(record.pid, record.processIncarnation, processExitObserver)) {
+		if (
+			mode === "retire_dead" &&
+			registration &&
+			observedProcessExited(record.pid, record.processIncarnation, processExitObserver)
+		) {
 			const expected =
 				typeof record.lifecycleRequestId === "string" && typeof record.processIncarnation === "string"
 					? {
@@ -7266,6 +7273,114 @@ function closeEndpoint(endpoint: unknown): { url: string; token: string } | unde
 		: undefined;
 }
 
+/**
+ * Distinct on both wires: neither an older broker nor an older host may interpret release as
+ * administrative close. V1 requires the host to atomically stop admission iff all activity,
+ * jobs and unresolved output are clear and persist checkpoint and receipts before acknowledging.
+ * The broker only observes teardown; it never signals, retires or cleans up the host.
+ */
+async function releaseIdleHost(
+	broker: Broker,
+	record: IndexedSession,
+	input: Input,
+	identity: string,
+): Promise<BrokerResponse> {
+	const requested = requestedCloseAuthority(input);
+	if ("error" in requested) return requested.error;
+	const authority = requested.authority;
+	if (!authority) return fail("invalid_input", "Idle release requires endpoint authority.");
+	const sessionId = record.sessionId;
+	const target = { sessionId, ...authority };
+	const receipt = { ...target, operationId: identity };
+	const refused = (message: string) => fail("close_refused", message, undefined, { ...receipt, outcome: "refused" });
+	const uncertain = () =>
+		fail("terminal_uncertain", "Idle release could not be confirmed; reconcile before retrying.", undefined, {
+			...receipt,
+			outcome: "uncertain",
+		});
+	const check = (current: IndexedSession | undefined): BrokerResponse | undefined => {
+		if (
+			!current ||
+			!current.live ||
+			current.terminal ||
+			current.terminalUncertain ||
+			current.ephemeral ||
+			!current.endpointFileId ||
+			!isSessionAuthorityEligible(current) ||
+			!sameCloseAuthority(authority, current, sessionId) ||
+			!sameCloseStoredProcessIdentity(record, current) ||
+			!current.hostIncarnation ||
+			current.hostIncarnation !== record.hostIncarnation ||
+			observeProcess(current.pid, current.processIncarnation, pid => processIncarnationForBroker(broker, pid)) !==
+				"alive"
+		)
+			return refused("Live durable host identity could not be proven.");
+		if (current.activity?.state !== "idle")
+			return fail("busy", "Host has not reported idle.", undefined, { ...receipt, outcome: "busy" });
+		return undefined;
+	};
+	const initial = check(record);
+	if (initial) return initial;
+	let client: SdkClient | undefined;
+	let dispatched = false;
+	try {
+		const first = await broker.handleRequest("session.get_endpoint", target);
+		const endpoint = first.ok && closeEndpoint(first.result);
+		if (!endpoint) return refused("Session endpoint is unavailable.");
+		client = await SdkClient.connect(endpoint.url, endpoint.token, { timeoutMs: 2_000, reconnectAttempts: 0 });
+		if (!client.supportsIdleRelease) return refused("Host does not support atomic idle release v1.");
+		await broker.ledger.transition(identity, "effect_started", {
+			intendedSessionId: sessionId,
+			effectMarker: randomUUID(),
+		});
+		const second = await broker.handleRequest("session.get_endpoint", target);
+		const refreshed = second.ok && closeEndpoint(second.result);
+		if (!refreshed || refreshed.url !== endpoint.url || refreshed.token !== endpoint.token)
+			return refused("Session endpoint changed before release.");
+		await broker.index.refresh();
+		const stale = check(broker.index.listSessions().sessions.find(row => row.sessionId === sessionId));
+		if (stale) return stale;
+		const observer = stableProcessExitObserver(record);
+		const response = (await client.control(
+			"session.release_idle",
+			{
+				...receipt,
+				hostIncarnation: record.hostIncarnation,
+				[BROKER_RUNTIME_CLOSE_CAPABILITY_FIELD]: record.lifecycleRequestId,
+			},
+			{
+				connectedOnly: true,
+				onDispatch: () => {
+					dispatched = true;
+				},
+			},
+		)) as {
+			ok?: boolean;
+			result?: { outcome?: string; operationId?: string; endpointIncarnation?: string };
+		};
+		if (
+			response?.ok !== true ||
+			response.result?.outcome !== "accepted" ||
+			response.result.operationId !== identity ||
+			response.result.endpointIncarnation !== authority.endpointIncarnation
+		)
+			return uncertain();
+		if (!(await waitForClose(broker, sessionId, record, CLOSE_TIMEOUT_MS, observer, "observe_only")))
+			return uncertain();
+		return { ok: true, result: { ...receipt, outcome: "released" } };
+	} catch (error) {
+		if (error instanceof SdkClientError && !error.transport) {
+			if (error.code === "busy")
+				return fail("busy", "Host refused idle release.", undefined, { ...receipt, outcome: "busy" });
+			if (error.code === "operation_prohibited" || error.code === "unknown_operation")
+				return refused("Host rejected idle release.");
+		}
+		return dispatched ? uncertain() : refused("Could not dispatch idle release.");
+	} finally {
+		await client?.close().catch(() => undefined);
+	}
+}
+
 /** Executes broker-owned global lifecycle effects. */
 async function executeLifecycleResponse(
 	broker: Broker,
@@ -7911,7 +8026,7 @@ async function executeLifecycleResponse(
 							`${sanitizeSdkStartupMessage(readiness.failure.message, knownSecrets)} ${diagnostic ?? "stage=startup waiting_for=startup completion child=uncertain exit=not_observed signal=not_observed stderr=none"}`,
 							undefined,
 							// Only a model-profile failure carries details here; a held one returned above.
-							readiness.failure.details as ModelProfileErrorDetails | undefined,
+							readiness.failure.details as unknown as Record<string, unknown> | undefined,
 						)
 					: readiness.kind === "ready_then_exited"
 						? readyThenExitedResponse(launch.id, child)
@@ -8037,6 +8152,8 @@ async function executeLifecycleResponse(
 		return await executeStaleSessionRetirement(broker, input);
 	await broker.index.refresh();
 	let record = broker.index.listSessions().sessions.find(session => session.sessionId === id);
+	if (operation === "session.release_idle")
+		return record ? releaseIdleHost(broker, record, input, identity) : fail("not_found", "session is not indexed");
 	if (operation === "session.close") {
 		if (input.ifIdle !== undefined && typeof input.ifIdle !== "boolean")
 			return fail("invalid_input", "ifIdle must be a boolean.");
@@ -8077,6 +8194,9 @@ async function executeLifecycleResponse(
 		let processExitObserver = stableProcessExitObserver(record);
 
 		let usedSignalFallback = false;
+		// Set immediately before the endpoint `session.close` dispatch: a refusal raised while this is
+		// still false provably sent nothing, so its public outcome is definite (#8207).
+		let closeDispatched = false;
 		let note: string | undefined;
 		let endpointResult = await broker.handleRequest("session.get_endpoint", {
 			sessionId: id,
@@ -8119,7 +8239,8 @@ async function executeLifecycleResponse(
 			usedSignalFallback = true;
 		} else {
 			const endpoint = closeEndpoint(endpointResult.result);
-			if (!endpoint) return fail("close_refused", "Session endpoint is malformed.");
+			if (!endpoint)
+				return fail("close_refused", "Session endpoint is malformed.", undefined, { closeDispatched: false });
 			let client: SdkClient | undefined;
 			try {
 				client = await SdkClient.connect(endpoint.url, endpoint.token, {
@@ -8171,6 +8292,7 @@ async function executeLifecycleResponse(
 					usedSignalFallback = true;
 				} else {
 					processExitObserver ??= stableProcessExitObserver(record);
+					closeDispatched = true;
 					const response = await client.control("session.close", {
 						[BROKER_RUNTIME_CLOSE_CAPABILITY_FIELD]: closeAuthority,
 						...(input.ifIdle === true ? { ifIdle: true } : {}),
@@ -8179,13 +8301,16 @@ async function executeLifecycleResponse(
 						const closeError = (response as { error?: { code?: unknown } }).error;
 						if (closeError?.code === "busy") return fail("busy", "Session is not idle.");
 						if (closeError?.code === "operation_prohibited") usedSignalFallback = true;
-						else return fail("close_refused", "Session endpoint rejected session.close.");
+						else
+							return fail("close_refused", "Session endpoint rejected session.close.", undefined, {
+								closeDispatched: true,
+							});
 					}
 				}
 			} catch (error) {
 				if (isTransportFailure(error)) usedSignalFallback = true;
 				else if (error instanceof SdkClientError && error.code === "operation_prohibited" && input.ifIdle === true)
-					return fail("close_refused", error.message);
+					return fail("close_refused", error.message, undefined, { closeDispatched });
 				else if (error instanceof SdkClientError && error.code === "operation_prohibited")
 					usedSignalFallback = true;
 				else if (error instanceof SdkClientError) return fail(error.code, error.message);
@@ -8193,6 +8318,8 @@ async function executeLifecycleResponse(
 					return fail(
 						"close_refused",
 						`Session endpoint close failed: ${error instanceof Error ? error.message : String(error)}`,
+						undefined,
+						{ closeDispatched },
 					);
 			} finally {
 				await client
@@ -8208,10 +8335,17 @@ async function executeLifecycleResponse(
 		// The process of a session its owner closes in place serves other sessions too: it is never
 		// signalled, so a close its endpoint cannot take is refused.
 		if (usedSignalFallback && ownerClosesInPlace(record))
-			return fail("close_refused", "The session's owner could not take the close; its process is never signalled.");
+			return fail(
+				"close_refused",
+				"The session's owner could not take the close; its process is never signalled.",
+				undefined,
+				{ closeDispatched },
+			);
 		if (usedSignalFallback) {
 			if (input.ifIdle === true)
-				return fail("close_refused", "Session endpoint could not accept an idle-fenced close.");
+				return fail("close_refused", "Session endpoint could not accept an idle-fenced close.", undefined, {
+					closeDispatched,
+				});
 			const stale = await revalidateCloseGeneration(broker, id, record, requestedAuthority.authority);
 			if (stale) return stale;
 			processExitObserver ??= stableProcessExitObserver(record);
@@ -8225,6 +8359,8 @@ async function executeLifecycleResponse(
 					return fail(
 						"close_refused",
 						"Session endpoint is unavailable and its durable process identity could not be verified.",
+						undefined,
+						{ closeDispatched },
 					);
 				note = "Endpoint close was unreachable; sent SIGTERM to the durably identified session process.";
 			}
@@ -9575,6 +9711,8 @@ export async function executeLifecycle(
 	const response = await executeLifecycleResponse(broker, operation, input, identity, cleanup, record => {
 		idleHostExited = record;
 	});
+	// Release never owns launch artifacts, including after an ambiguous acknowledgement.
+	if (operation === "session.release_idle") return { response };
 	const entry = broker.ledger.get(identity);
 	if (!proofBudget) proofBudget = lifecycleProofBudgetFromEffectIntent(broker, entry?.effectIntent);
 	const priorDurableEffects = entry?.durableEffects;

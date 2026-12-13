@@ -33,12 +33,12 @@ import {
 	syntheticNamespaceCollision,
 } from "../sdk/model-profile-model";
 import { isSdkOperatorOperation } from "../sdk/operator-controls";
-
 import { isSdkPreferenceOperation } from "../sdk/preference-controls";
+import { isProviderSetupOperation } from "../sdk/provider-setup-controls";
 import { reviseSession } from "../sdk/revision-controls";
 import { getSdkClientControlOperations, getSessionClientControls } from "../sdk/session-client-controls";
 import { isSideConversationOperation } from "../sdk/side-conversation";
-import type { AgentSession } from "../session/agent-session";
+import { type AgentSession, prepareIdleRelease } from "../session/agent-session";
 import { bashBackgroundControlError } from "../session/fold-coordinator";
 import { parseThinkingLevel } from "../thinking";
 import type { TodoPhase } from "../tools/todo-write";
@@ -230,6 +230,8 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 					return getSessionClientControls(session).authorization.execute(operation, input);
 				if (operation === "auth.login")
 					return getSessionClientControls(session).authorization.execute("auth.start", input);
+				if (isProviderSetupOperation(operation))
+					return getSessionClientControls(session).providerSetup.execute(operation, input);
 				if (isSdkOperatorOperation(operation))
 					return getSessionClientControls(session).operator.dispatch(operation, input);
 				if (isActivityControlOperation(operation)) {
@@ -253,6 +255,10 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 						const { [BROKER_RUNTIME_REVISE_CAPABILITY_FIELD]: _authority, ...request } = input;
 						return reviseSession(session, request);
 					}
+					case "session.release_idle":
+						if (!hasBrokerLifecycleCloseCapability(input) || typeof input.sessionId !== "string")
+							return prohibitBrokerLifecycleOperation(operation);
+						return session[prepareIdleRelease](input.sessionId);
 					case "session.close":
 						if (onSessionClose && hasBrokerRuntimeCloseCapability(input)) {
 							await onSessionClose({ ifIdle: input.ifIdle === true });

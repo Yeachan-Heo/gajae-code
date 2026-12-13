@@ -40,7 +40,8 @@ test("convertToLlm keeps a plain compaction summary", () => {
 	expect(text).toContain(PLAIN);
 	expect(text).toContain("<summary>");
 	expect(text).toContain("</summary>");
-	expect(text).toContain("Another language model started");
+	expect(text).toContain("compacted into the summary below");
+	expect(text).not.toMatch(/language model|thinking process/i);
 });
 
 test("convertToLlm keeps a plain branch summary", () => {

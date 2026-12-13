@@ -10,6 +10,29 @@ import type {
 	UserMessage,
 } from "../types";
 
+/**
+ * Assistant messages whose native thinking was signed over a conversation prefix
+ * that no longer exists, for example the turns kept after a client-written
+ * compaction summary replaced the messages those blocks followed. The provider
+ * rejects such blocks, so a request that replays them natively drops them up
+ * front instead of paying for the rejection. Identity based, never persisted:
+ * the transcript keeps the blocks as they were.
+ */
+const thinkingPrefixInvalidated = new WeakSet<object>();
+
+export function markThinkingPrefixInvalidated(message: AssistantMessage): void {
+	thinkingPrefixInvalidated.add(message);
+}
+
+export function isThinkingPrefixInvalidated(message: AssistantMessage): boolean {
+	return thinkingPrefixInvalidated.has(message);
+}
+
+/** Carry the mark to a copy of the same message. */
+export function carryThinkingPrefixInvalidated(source: object, target: object): void {
+	if (thinkingPrefixInvalidated.has(source)) thinkingPrefixInvalidated.add(target);
+}
+
 const enum ToolCallStatus {
 	/** Tool call has received a result (real or synthetic for orphan) */
 	Resolved = 1,
@@ -170,7 +193,12 @@ export function transformMessages<TApi extends Api>(
 	messages: Message[],
 	model: Model<TApi>,
 	normalizeToolCallId?: (id: string, model: Model<TApi>, source: AssistantMessage) => string,
-	options?: { repairLatestAssistantThinking?: boolean; repairAllAssistantThinking?: boolean },
+	options?: {
+		repairLatestAssistantThinking?: boolean;
+		repairAllAssistantThinking?: boolean;
+		/** Drop native thinking from messages marked with {@link markThinkingPrefixInvalidated}. */
+		dropPrefixInvalidatedThinking?: boolean;
+	},
 ): Message[] {
 	// Build a map of original tool call IDs to normalized IDs
 	const toolCallIdMap = new Map<string, string>();
@@ -221,7 +249,8 @@ export function transformMessages<TApi extends Api>(
 			// are dropped; cross-model reasoning degrades to text and is preserved.
 			const dropAssistantThinkingForRepair =
 				(options?.repairAllAssistantThinking === true ||
-					(options?.repairLatestAssistantThinking === true && index === latestAssistantIndex)) &&
+					(options?.repairLatestAssistantThinking === true && index === latestAssistantIndex) ||
+					(options?.dropPrefixInvalidatedThinking === true && thinkingPrefixInvalidated.has(assistantMsg))) &&
 				model.api === "anthropic-messages" &&
 				assistantMsg.api === "anthropic-messages";
 

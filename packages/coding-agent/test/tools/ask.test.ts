@@ -1959,6 +1959,35 @@ describe("AskTool remote semantic settlements", () => {
 		expect(settlements).toEqual([{ kind: "resolve_without_commit", reason: "empty_navigation" }, { kind: "commit" }]);
 	});
 });
+describe("AskTool multi-select inside a multi-question ask", () => {
+	it("offers Done selecting so Enter advances past a multi-select question", async () => {
+		const prompts: string[][] = [];
+		let call = 0;
+		const select = vi.fn(async (_prompt: string, options: string[]) => {
+			prompts.push(options);
+			call++;
+			if (call === 1) return options.find(option => option.endsWith(" alpha"));
+			if (call === 2) return options.find(option => option.includes("Done selecting"));
+			return "yes";
+		});
+		const result = await new AskTool(createSession()).execute(
+			"multi-then-single",
+			{
+				questions: [
+					{ id: "first", question: "Choose", multi: true, options: [{ label: "alpha" }, { label: "beta" }] },
+					{ id: "second", question: "Proceed?", options: [{ label: "yes" }, { label: "no" }] },
+				],
+			},
+			undefined,
+			undefined,
+			createContext({ select }),
+		);
+		expect(select).toHaveBeenCalledTimes(3);
+		expect(prompts[1]?.some(option => option.includes("Done selecting"))).toBe(true);
+		expect(result.details?.results?.map(r => r.selectedOptions)).toEqual([["alpha"], ["yes"]]);
+	});
+});
+
 describe("AskTool custom input", () => {
 	it("routes custom input through editor and preserves raw multiline strings", async () => {
 		const tool = new AskTool(createSession());

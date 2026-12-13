@@ -125,7 +125,7 @@ describe("native web-search provider resolution", () => {
 	it("uses the owner-bound Gemini context for a canonical provider on a custom endpoint", async () => {
 		let resolverCalls = 0;
 		const ctx: ActiveSearchModelContext = {
-			provider: "google-gemini-cli",
+			provider: "google",
 			modelId: "gemini-proxy",
 			api: "google-generative-ai",
 			baseUrl: "https://proxy.example",
@@ -137,7 +137,7 @@ describe("native web-search provider resolution", () => {
 
 		expect(inferNativeProviderFromModel(ctx)).toBeUndefined();
 		expect(activeContextNativeId(ctx)).toBe("gemini");
-		await expect(ids(ctx, { auth: ["google-gemini-cli"] })).resolves.toEqual(["gemini", "duckduckgo"]);
+		await expect(ids(ctx, { auth: ["google"] })).resolves.toEqual(["gemini", "duckduckgo"]);
 		expect(resolverCalls).toBeGreaterThan(0);
 	});
 
@@ -238,7 +238,7 @@ describe("native web-search provider resolution", () => {
 					api: "google-generative-ai",
 					baseUrl: "https://proxy.example",
 				},
-				{ auth: ["google-gemini-cli"] },
+				{ auth: ["google"] },
 			),
 		).resolves.toEqual(["duckduckgo"]);
 		await expect(

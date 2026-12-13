@@ -2,6 +2,7 @@ import { UNK_CONTEXT_WINDOW, UNK_MAX_TOKENS } from "@gajae-code/ai";
 import * as z from "zod/v4";
 import { getBundledModels } from "../../models";
 import type { Model } from "../../types";
+import { fetchDiscovery } from "../loopback-transport";
 
 const GOOGLE_GENERATIVE_AI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
 const DEFAULT_PAGE_SIZE = 100;
@@ -68,7 +69,7 @@ export async function fetchGeminiModels(
 		return null;
 	}
 
-	const fetchImpl = options.fetch ?? fetch;
+	const fetchImpl = options.fetch ?? fetchDiscovery;
 	const baseUrl = normalizeBaseUrl(options.baseUrl);
 	const pageSize = normalizePositiveInt(options.pageSize, DEFAULT_PAGE_SIZE);
 	const maxPages = normalizePositiveInt(options.maxPages, DEFAULT_MAX_PAGES);

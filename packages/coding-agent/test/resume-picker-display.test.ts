@@ -115,3 +115,34 @@ describe("resume picker display", () => {
 		);
 	});
 });
+
+describe("resume picker search", () => {
+	function select(sessions: SessionInfo[], query: string): string | undefined {
+		let selected: string | undefined;
+		const selector = new SessionSelectorComponent(
+			sessions,
+			session => {
+				selected = session;
+			},
+			() => {},
+			() => {},
+			async () => true,
+		);
+		for (const char of query) selector.handleInput(char);
+		selector.handleInput("\r");
+		return selected;
+	}
+
+	it("keeps non-contiguous fuzzy matches selectable", () => {
+		const target = info("a1", "resume flow", "pick up where we left off");
+		const other = info("b2", "unrelated", "nothing here");
+		// "rsm" is an ordered subsequence of "resume", never a contiguous substring.
+		expect(select([other, target], "rsm")).toBe(target.path);
+	});
+
+	it("keeps token matches whose tokens are not adjacent in the search text", () => {
+		const target = info("a1", "deploy notes", "fix the staging rollout");
+		const other = info("b2", "unrelated", "nothing here");
+		expect(select([other, target], "rollout deploy")).toBe(target.path);
+	});
+});

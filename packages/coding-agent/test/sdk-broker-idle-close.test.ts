@@ -8,6 +8,7 @@ import { processIncarnation } from "../src/sdk/broker/process-incarnation";
 import { SpawnAuthorityStore } from "../src/sdk/broker/spawn-authority";
 import { createSpawnSubstrateProvider } from "../src/sdk/broker/spawn-substrate";
 import { SdkClient } from "../src/sdk/client";
+import { SdkClientError } from "../src/sdk/client/client";
 
 interface FixtureState {
 	turnEntered: boolean;
@@ -378,12 +379,46 @@ test("a missing endpoint refuses idle close without signalling the still-running
 	const kill = spyOn(process, "kill");
 	try {
 		await host.idle();
-		expect(await host.close()).toMatchObject({ ok: false, error: { code: "close_refused" } });
+		// Nothing reached the endpoint, so the refusal carries the not-dispatched marker (#8207).
+		expect(await host.close()).toMatchObject({
+			ok: false,
+			error: { code: "close_refused", details: { closeDispatched: false } },
+		});
 		expect(terminatingSignals(kill)).toEqual([]);
 		expect(await host.client.query("context.get")).toMatchObject({ ok: true });
 	} finally {
 		kill.mockRestore();
 		requestSpy.mockRestore();
+		await host.cleanup();
+	}
+}, 30_000);
+
+test("an idle-fenced close whose dispatch itself failed in transport is not marked as unsent", async () => {
+	const host = await fixture();
+	const control = SdkClient.prototype.control;
+	const controlSpy = spyOn(SdkClient.prototype, "control").mockImplementation(async function (
+		this: SdkClient,
+		operation: string,
+		...rest: unknown[]
+	) {
+		if (operation === "session.close")
+			throw new SdkClientError("connection_closed", "socket closed mid-request", undefined, undefined, {
+				transport: true,
+			});
+		return await (control as (...args: unknown[]) => Promise<unknown>).call(this, operation, ...rest);
+	} as typeof control);
+	const kill = spyOn(process, "kill");
+	try {
+		await host.idle();
+		// The request may have reached the host before the socket dropped: no definite proof.
+		expect(await host.close()).toMatchObject({
+			ok: false,
+			error: { code: "close_refused", details: { closeDispatched: true } },
+		});
+		expect(terminatingSignals(kill)).toEqual([]);
+	} finally {
+		kill.mockRestore();
+		controlSpy.mockRestore();
 		await host.cleanup();
 	}
 }, 30_000);

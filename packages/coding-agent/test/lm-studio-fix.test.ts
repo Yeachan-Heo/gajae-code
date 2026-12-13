@@ -5,6 +5,9 @@ import * as path from "node:path";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { hookFetch, Snowflake } from "@gajae-code/utils";
+import { routeDiscoveryThroughGlobalFetch } from "./helpers/discovery-through-fetch";
+
+routeDiscoveryThroughGlobalFetch();
 
 describe("ModelRegistry LM Studio Fixes", () => {
 	let tempDir: string;

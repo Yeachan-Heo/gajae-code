@@ -35,6 +35,7 @@ function makeContext(arrival: IrcArrivalSnapshot) {
 	const recordVisibleTranscriptMutation = vi.fn();
 	const captureIrcArrivalSnapshot = vi.fn(() => arrival);
 	const ctx = {
+		sessionManager: { getLeafId: () => null, getBranch: () => [] },
 		isInitialized: true,
 		statusLine: { invalidate: vi.fn() },
 		updateEditorTopBorder: vi.fn(),
@@ -101,6 +102,7 @@ function integratedSidebarStage(historyRows: number) {
 		resolvedToggleKey: "Ctrl+I",
 	};
 	const ctx = {
+		sessionManager: { getLeafId: () => null, getBranch: () => [] },
 		isInitialized: true,
 		statusLine: { invalidate: vi.fn() },
 		updateEditorTopBorder: vi.fn(),

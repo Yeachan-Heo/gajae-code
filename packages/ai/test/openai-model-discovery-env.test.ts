@@ -1,12 +1,19 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { lmStudioModelManagerOptions } from "../src/provider-models/openai-compat";
+import * as loopbackTransport from "../src/utils/loopback-transport";
 
 const tempDirs: string[] = [];
 const originalFetch = globalThis.fetch;
+
+// The stubs answer through the global fetch; the direct loopback socket that discovery
+// dials in production is covered by the child-process proxy tests.
+beforeEach(() => {
+	spyOn(loopbackTransport, "fetchDiscovery").mockImplementation((input, init) => globalThis.fetch(input, init));
+});
 
 afterEach(() => {
 	globalThis.fetch = originalFetch;

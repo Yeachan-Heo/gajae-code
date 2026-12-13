@@ -11,6 +11,12 @@ import { isCompiledBinary } from "@gajae-code/utils/env";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { parseLinuxProcParentPid, parseLinuxProcStartTime, parseLinuxProcState } from "../gjc-runtime/linux-proc";
 import { processIncarnation } from "../sdk/broker/process-incarnation";
+import {
+	openSessionIdReader,
+	type ReleasedProcess,
+	selectReleasedPids,
+	signalOwnedProcessAlone,
+} from "./bash-shell-release";
 import { fatalCatchableSignals, signalExitCode } from "./bash-shell-signals";
 import {
 	BASH_SHELL_RUNTIME_ARG,
@@ -60,15 +66,49 @@ function enableLinuxChildSubreaper(): void {
 	} catch {}
 }
 
-async function reapLinuxSubreaperChildren(): Promise<void> {
+/** Every live descendant of `root`, root first. */
+function processSubtree(root: NativeProcess): NativeProcess[] {
+	const tree = [root];
+	for (let index = 0; index < tree.length; index++) tree.push(...tree[index]!.children());
+	return tree;
+}
+
+async function reapLinuxSubreaperChildren(released: readonly ReleasedProcess[]): Promise<void> {
 	if (process.platform !== "linux") return;
+	const { Process } = require("@gajae-code/natives") as NativeProcessBindings;
+	const incarnationOf = (pid: number): string | undefined => Process.fromPid(pid)?.incarnation;
+	// Without a session reader a released session cannot be recognized, so every
+	// adopted child is reaped (fail closed).
+	const sessionReader = released.length > 0 ? openSessionIdReader() : undefined;
+	const shellSessionId = sessionReader?.sessionIdOf(process.pid) ?? -1;
+	const reap = (root: NativeProcess): void => {
+		if (!sessionReader || shellSessionId <= 0) {
+			root.killTree(9);
+			return;
+		}
+		const tree = processSubtree(root);
+		const spared = selectReleasedPids(tree, released, shellSessionId, {
+			sessionIdOf: pid => sessionReader.sessionIdOf(pid),
+			incarnationOf,
+		});
+		if (spared.size === 0) {
+			root.killTree(9);
+			return;
+		}
+		// killTree would cross into the spared sessions below this root; signal every
+		// other member of the subtree alone instead.
+		for (const node of tree) {
+			if (spared.has(node.pid)) continue;
+			signalOwnedProcessAlone(node, { incarnationOf, killPid: (pid, signal) => process.kill(pid, signal) });
+		}
+	};
 	for (let wave = 0; wave < 3; wave++) {
 		await Bun.sleep(wave === 0 ? 5 : 25);
 		let entries: string[];
 		try {
 			entries = await fs.readdir("/proc");
 		} catch {
-			return;
+			break;
 		}
 		for (const entry of entries) {
 			if (!/^\d+$/.test(entry)) continue;
@@ -86,12 +126,12 @@ async function reapLinuxSubreaperChildren(): Promise<void> {
 				const current = await Bun.file(`/proc/${pid}/stat`).text();
 				if (parseLinuxProcStartTime(current) !== startTime || parseLinuxProcParentPid(current) !== process.pid)
 					continue;
-				const { Process } = require("@gajae-code/natives") as NativeProcessBindings;
 				const owned = Process.fromPid(pid);
-				if (owned?.incarnation === `linux:${startTime}`) owned.killTree(9);
+				if (owned?.incarnation === `linux:${startTime}`) reap(owned);
 			} catch {}
 		}
 	}
+	sessionReader?.close();
 }
 
 async function reapLinuxAdoptedZombies(excludedPid: number | undefined): Promise<void> {
@@ -277,6 +317,7 @@ export async function runBashShellSupervisor(): Promise<void> {
 	let terminating = false;
 	let protocolToken: string | undefined;
 	let ownershipLedgerPath: string | undefined;
+	let releasedProcesses: ReleasedProcess[] = [];
 
 	const terminateRuntime = (): void => {
 		if (terminating) return;
@@ -294,6 +335,11 @@ export async function runBashShellSupervisor(): Promise<void> {
 			if (!request.token || request.token !== protocolToken) return;
 			if (request.type === "run") pendingRuns.push(request.id);
 		} catch {
+			return;
+		}
+		if (request.type === "release") {
+			// The guardian resolved these sessions; the runtime has no part in release.
+			releasedProcesses = request.processes ?? [];
 			return;
 		}
 		if (request.type === "init" && request.ownershipLedger && worker.pid) {
@@ -379,7 +425,7 @@ export async function runBashShellSupervisor(): Promise<void> {
 		stopZombieReaper();
 		const resultSignal = signalFromExit(code, signal);
 		if (code === 0 && resultSignal === null) {
-			await reapLinuxSubreaperChildren();
+			await reapLinuxSubreaperChildren(releasedProcesses);
 			// The runtime has already flushed its final protocol response and its
 			// reparented descendants have been reaped. Let the live guardian retire
 			// the remaining owned process group without any stale post-exit PGID use.
@@ -412,7 +458,7 @@ export async function runBashShellSupervisor(): Promise<void> {
 			message: `Shell runtime exited with ${resultSignal ?? `code ${code ?? "unknown"}`}.`,
 		} satisfies BashShellWorkerResponse;
 		process.stdout.write(`${JSON.stringify(retiring)}\n`);
-		await reapLinuxSubreaperChildren();
+		await reapLinuxSubreaperChildren(releasedProcesses);
 		process.exit(1);
 	});
 

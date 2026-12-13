@@ -48,7 +48,6 @@ afterEach(() => {
 type FakeEditor = {
 	onEscape?: () => void;
 	onSubmit?: (text: string) => Promise<void>;
-	shouldBypassAutocompleteOnEscape?: () => boolean;
 	onClear?: () => void;
 	onExit?: () => void;
 	onSuspend?: () => void;
@@ -355,7 +354,6 @@ describe("InputController escape behavior", () => {
 		expect(spies.startPendingSubmission.mock.calls[0]?.[0]).toEqual({ text: "hello", images: undefined });
 		expect(spies.startPendingSubmission.mock.calls[0]?.[1]).toEqual({ ownsComposer: true, editor: ctx.editor });
 		expect(spies.onInputCallback).toHaveBeenCalledWith(submission);
-		expect(editor.shouldBypassAutocompleteOnEscape?.()).toBe(true);
 
 		editor.onEscape?.();
 		expect(spies.cancelPendingSubmission).toHaveBeenCalledTimes(1);
@@ -514,7 +512,6 @@ describe("InputController escape behavior", () => {
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		expect(editor.shouldBypassAutocompleteOnEscape?.()).toBe(true);
 		editor.onEscape?.();
 
 		expect(spies.handleBtwEscape).toHaveBeenCalledTimes(1);
@@ -528,7 +525,6 @@ describe("InputController escape behavior", () => {
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		expect(editor.shouldBypassAutocompleteOnEscape?.()).toBe(true);
 		editor.onEscape?.();
 
 		expect(spies.handleBtwEscape).toHaveBeenCalledTimes(1);
@@ -544,7 +540,6 @@ describe("InputController escape behavior", () => {
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
-		expect(editor.shouldBypassAutocompleteOnEscape?.()).toBe(true);
 		editor.onEscape?.();
 
 		expect(spies.handleBtwEscape).toHaveBeenCalledTimes(1);
@@ -1182,7 +1177,6 @@ describe("InputController escape behavior", () => {
 		expect(spies.abort.mock.calls[1]?.[0]?.silent).toBeUndefined();
 		expect(spies.clearQueue).toHaveBeenCalledTimes(1);
 		expect(editor.getText()).toBe("stop after this");
-		expect(editor.shouldBypassAutocompleteOnEscape?.()).toBe(false);
 	});
 
 	it("treats Esc as a fresh steer consume once the continuation has started", () => {
@@ -1465,13 +1459,15 @@ describe("InputController escape behavior", () => {
 		expect(spies.showStatus).toHaveBeenCalledTimes(2);
 	});
 	it("disarms draft clearing when autocomplete consumes Esc", () => {
-		const { ctx, editor, spies } = createContext();
+		const { ctx, editor, spies, inputListeners } = createContext();
 		const controller = new InputController(ctx);
 		controller.setupKeyHandlers();
 
 		editor.setText("draft");
 		editor.onEscape?.();
-		expect(editor.shouldBypassAutocompleteOnEscape?.()).toBe(false);
+		ctx.ui.getFocusedComponent = () => ctx.editor;
+		Object.assign(editor, { handleInput: () => {}, isShowingAutocomplete: () => true });
+		for (const listener of inputListeners) listener("\x1b");
 		editor.onEscape?.();
 
 		expect(spies.clearEditor).not.toHaveBeenCalled();

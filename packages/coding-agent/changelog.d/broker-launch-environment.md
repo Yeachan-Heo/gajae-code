@@ -1,2 +1,0 @@
-### Added
-- `setBrokerLaunchEnvironment(env)` names the environment a broker this process launches starts from, for an embedding that sanitizes its own `process.env`. The broker, and the hosts it later launches for other sessions, then see the user's environment (provider keys, `PATH`) as a terminal-launched broker's hosts do. The usual scrubbing of session identity and `BUN_OPTIONS` still applies.

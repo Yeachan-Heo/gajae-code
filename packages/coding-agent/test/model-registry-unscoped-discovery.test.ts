@@ -1,14 +1,13 @@
-import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { extractGoogleOAuthProjectId, ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
+import { extractGoogleOAuthProjectId } from "@gajae-code/coding-agent/config/model-registry";
 import { resetSettingsForTest } from "@gajae-code/coding-agent/config/settings";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
-import { hookFetch, Snowflake } from "@gajae-code/utils";
+import { Snowflake } from "@gajae-code/utils";
 
 let tempDir: string;
-let modelsJsonPath: string;
 let authStorage: AuthStorage;
 let previousPresetRegistryDisabled: string | undefined;
 
@@ -18,7 +17,6 @@ beforeEach(async () => {
 	Bun.env.GJC_MODEL_PRESET_REGISTRY_DISABLED = "true";
 	tempDir = path.join(os.tmpdir(), `pi-test-unscoped-discovery-${Snowflake.next()}`);
 	fs.mkdirSync(tempDir, { recursive: true });
-	modelsJsonPath = path.join(tempDir, "models.json");
 	authStorage = await AuthStorage.create(path.join(tempDir, "testauth.db"));
 });
 
@@ -28,76 +26,6 @@ afterEach(() => {
 	if (previousPresetRegistryDisabled === undefined) delete Bun.env.GJC_MODEL_PRESET_REGISTRY_DISABLED;
 	else Bun.env.GJC_MODEL_PRESET_REGISTRY_DISABLED = previousPresetRegistryDisabled;
 	fs.rmSync(tempDir, { recursive: true, force: true });
-});
-
-describe("unscoped Google discovery", () => {
-	test("a discovery refresh without a credential session remains visible to unscoped readers", async () => {
-		await authStorage.set("google-antigravity", [
-			{
-				type: "oauth",
-				access: "unscoped-access",
-				refresh: "unscoped-refresh",
-				expires: Date.now() + 60 * 60_000,
-				projectId: "unscoped-project",
-			},
-		]);
-		using _hook = hookFetch((input, init) => {
-			if (!String(input).endsWith("/v1internal:fetchAvailableModels")) {
-				throw new Error(`Unexpected URL: ${String(input)}`);
-			}
-			const body = JSON.parse(String(init?.body ?? "{}")) as { project?: string };
-			expect(body.project).toBe("unscoped-project");
-			return new Response(
-				JSON.stringify({ models: { "unscoped-discovered-model": { displayName: "Unscoped Discovered" } } }),
-				{ status: 200, headers: { "Content-Type": "application/json" } },
-			);
-		});
-		const registry = new ModelRegistry(authStorage, modelsJsonPath);
-		try {
-			// `--list-models` refreshes and reads without a credential session.
-			await registry.refreshProvider("google-antigravity", "online");
-			const ids = registry
-				.getAvailable()
-				.filter(model => model.provider === "google-antigravity")
-				.map(model => model.id);
-			expect(ids).toContain("unscoped-discovered-model");
-		} finally {
-			await registry.dispose();
-		}
-	});
-
-	test("background refreshes coalesce per credential context instead of dropping later sessions", async () => {
-		const registry = new ModelRegistry(authStorage, modelsJsonPath);
-		const contextA = Promise.withResolvers<void>();
-		const contextB = Promise.withResolvers<void>();
-		const calls: Array<string | undefined> = [];
-		const refresh = vi.spyOn(registry, "refresh").mockImplementation(async (_strategy, sessionId) => {
-			calls.push(sessionId);
-			if (sessionId === "session-a") await contextA.promise;
-			else await contextB.promise;
-		});
-		try {
-			registry.refreshInBackground("online-if-uncached", "session-a");
-			registry.refreshInBackground("online-if-uncached", "session-b");
-			// An equivalent context still coalesces behind its own pending refresh.
-			registry.refreshInBackground("online-if-uncached", "session-a");
-			expect(calls).toEqual(["session-a", "session-b"]);
-
-			contextA.resolve();
-			contextB.resolve();
-			await Bun.sleep(0);
-			await Bun.sleep(0);
-			expect(refresh).toHaveBeenCalledTimes(2);
-
-			// Both contexts are settled and may refresh again.
-			registry.refreshInBackground("online-if-uncached", "session-a");
-			expect(calls).toEqual(["session-a", "session-b", "session-a"]);
-			contextA.resolve();
-		} finally {
-			refresh.mockRestore();
-			await registry.dispose();
-		}
-	});
 });
 
 describe("extractGoogleOAuthProjectId properties", () => {

@@ -3,6 +3,7 @@ import type { ProjectProgressSnapshot } from "../../../progress/progress-contrac
 import { PROMPT_CLIENT_REF_MAX_LENGTH } from "../../prompt-status.js";
 import type {
 	ActivityControlQueryOperation,
+	ProviderSetupQueryOperation,
 	SdkComposerObservationOperation,
 	SdkDiffObservationOperation,
 } from "../../protocol/client-control-contracts";
@@ -32,6 +33,10 @@ export interface SessionSurface {
 
 	getAuthorization?(
 		operation: "auth.providers.status" | "auth.status" | "auth.read" | "auth.accounts.list",
+		input: Record<string, unknown>,
+	): unknown | Promise<unknown>;
+	getProviderSetup?(
+		operation: ProviderSetupQueryOperation,
 		input: Record<string, unknown>,
 	): unknown | Promise<unknown>;
 	readOperator?(input: Record<string, unknown>): unknown | Promise<unknown>;
@@ -325,6 +330,14 @@ export class QueryHandlers {
 								: "auth.accounts.list";
 				return this.#clientResult(request, await this.surface.getAuthorization(operation, request.input ?? {}));
 			}
+			if (query === "Q55" || query === "Q56") {
+				if (request.cursor !== undefined)
+					return this.#error(request, "invalid_input", false, "Provider setup queries do not accept cursors.");
+				if (!this.surface.getProviderSetup)
+					return this.#error(request, "unavailable", false, "Provider setup observation is unavailable.");
+				const operation = query === "Q55" ? "provider.presets.list" : "provider.endpoint.get";
+				return this.#clientResult(request, await this.surface.getProviderSetup(operation, request.input ?? {}));
+			}
 			if (query === "Q39") {
 				if (request.cursor !== undefined)
 					return this.#error(request, "invalid_input", false, "Use the operator output cursor in input.");
@@ -560,7 +573,7 @@ export class QueryHandlers {
 				request,
 				"invalid_request",
 				false,
-				"session.checkpoint does not accept a cursor; issue a fresh checkpoint on reconnect.",
+				"session.checkpoint does not accept a cursor; pass the saved token in input.checkpointToken on reconnect.",
 			);
 		const input = request.input ?? {};
 		const inputKeys = Object.keys(input);

@@ -318,6 +318,7 @@ describe("/provider preset CLI surface", () => {
 			"alibaba-token-plan",
 			"minimax",
 			"minimax-cn",
+			"atlara",
 			"cheaper-inference",
 			"cloudgpu",
 			"ionet",
@@ -327,7 +328,9 @@ describe("/provider preset CLI surface", () => {
 			"requesty",
 			"runcrate",
 			"standardcompute",
+			"teamorouter",
 			"uberllm",
+			"worldrouter",
 		]);
 	});
 });

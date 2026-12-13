@@ -34,15 +34,7 @@ describe("provider auth catalog", () => {
 	});
 
 	it("gives no stored-key method to providers whose stored key is never used or has the wrong shape", () => {
-		for (const id of [
-			"openai-codex",
-			"openai-codex-device",
-			"google-gemini-cli",
-			"google-antigravity",
-			"amazon-bedrock",
-			"opencodex",
-			"perplexity",
-		]) {
+		for (const id of ["openai-codex", "openai-codex-device", "amazon-bedrock", "opencodex", "perplexity"]) {
 			expect(getProviderAuthDescriptor(id).methods.apiKey).toBeUndefined();
 		}
 		expect(getProviderAuthDescriptor("amazon-bedrock").methods.external?.hint).toContain("AWS_REGION");
@@ -62,8 +54,6 @@ describe("provider auth catalog", () => {
 		]) {
 			expect(getProviderAuthDescriptor(id).methods.apiKey?.replacesSignIn).toBe(true);
 		}
-		// glm-zcode redirects to zcode://, so its pasted code is the only path, not a fallback.
-		expect(getProviderAuthDescriptor("glm-zcode").methods.signIn).toEqual({ kind: "browser" });
 		for (const id of ["deepseek", "openrouter", "ollama", "openai", "opencode-go"]) {
 			expect(getProviderAuthDescriptor(id).methods.apiKey?.replacesSignIn).toBeUndefined();
 		}
@@ -84,6 +74,10 @@ describe("provider auth catalog", () => {
 				expect(methods.endpoint?.fields.some(field => field.id === "baseUrl")).toBe(true);
 			}
 			if (methods.signIn?.manualCodeFallback) expect(methods.signIn.kind).toBe("browser");
+			if (methods.signIn?.manualCodeOnly) {
+				expect(methods.signIn.kind).toBe("browser");
+				expect(methods.signIn.manualCodeFallback).toBeUndefined();
+			}
 			if (methods.apiKey) expect(methods.apiKey.envVars).toEqual([...listEnvApiKeyNames(descriptor.id)]);
 		}
 		expect(
@@ -91,6 +85,16 @@ describe("provider auth catalog", () => {
 				.filter(descriptor => descriptor.methods.keyless)
 				.map(descriptor => descriptor.id),
 		).toEqual(["llama.cpp", "lm-studio", "ollama", "omlx", "rapid-mlx"]);
+	});
+
+	// glm-zcode redirects to zcode://, so its pasted code is the only path, not a fallback.
+	it("describes a sign-in that finishes only with a pasted code", () => {
+		expect(getProviderAuthDescriptor("glm-zcode").methods.signIn).toEqual({ kind: "browser", manualCodeOnly: true });
+		expect(
+			listProviderAuthDescriptors()
+				.filter(descriptor => descriptor.methods.signIn?.manualCodeOnly)
+				.map(descriptor => descriptor.id),
+		).toEqual(["glm-zcode"]);
 	});
 
 	it("derives key environment variables from the runtime env-key map", () => {
@@ -167,6 +171,33 @@ describe("provider auth catalog", () => {
 		await expect(validateProviderApiKey("openai", "sk-x", { fetch: fetchImpl })).rejects.toThrow("no API key check");
 	});
 
+	it.each([
+		["NUL", "\0"],
+		["CR", "\r"],
+		["LF", "\n"],
+		["tab", "\t"],
+		["DEL", "\x7f"],
+		["C1 control", "\x85"],
+		["non-ByteString", "한"],
+		["unpaired surrogate", "\ud800"],
+	])("rejects a locally invalid %s key without reporting network failure", async (_label, character) => {
+		let requests = 0;
+		const fetchImpl = (async (_input: string | URL | Request, init?: RequestInit) => {
+			// Match fetch's local header conversion before any simulated request is sent.
+			new Headers(init?.headers);
+			requests++;
+			return Response.json({ data: [{ id: "fixture-model" }] });
+		}) as typeof globalThis.fetch;
+		const error = await validateProviderApiKey("deepseek", `fixture-${character}-key`, { fetch: fetchImpl }).then(
+			() => undefined,
+			(caught: unknown) => caught,
+		);
+		expect(requests).toBe(0);
+		expect(error).toBeInstanceOf(Error);
+		expect(error).not.toBeInstanceOf(ProviderApiKeyCheckError);
+		expect((error as Error).message).toBe("API key contains unsupported header characters");
+	});
+
 	it("reports a failed key check as a typed reason and status without the provider's response text", async () => {
 		type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 		const failures: [string, FetchLike, ProviderApiKeyCheckFailure, number | undefined][] = [
@@ -179,6 +210,14 @@ describe("provider auth catalog", () => {
 				"refused",
 				async () => {
 					throw new Error("connect ECONNREFUSED secret-body");
+				},
+				"unreachable",
+				undefined,
+			],
+			[
+				"fetch TypeError",
+				async () => {
+					throw new TypeError("fetch failed secret-body");
 				},
 				"unreachable",
 				undefined,
@@ -214,5 +253,29 @@ describe("provider auth catalog", () => {
 				signal: controller.signal,
 			}),
 		).rejects.toThrow("caller stopped");
+	});
+
+	it("preserves the caller's abort reason after a request starts", async () => {
+		const controller = new AbortController();
+		const reason = new Error("caller stopped in flight");
+		const fetchImpl = (async (_input: string | URL | Request, init?: RequestInit) => {
+			const { promise, reject } = Promise.withResolvers<Response>();
+			init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+			controller.abort(reason);
+			return promise;
+		}) as typeof globalThis.fetch;
+		await expect(
+			validateProviderApiKey("deepseek", "fixture-key", { fetch: fetchImpl, signal: controller.signal }),
+		).rejects.toBe(reason);
+	});
+
+	it("keeps the deadline active while reading a successful response body", async () => {
+		const fetchImpl: typeof globalThis.fetch = Object.assign(
+			async () => new Response(new ReadableStream(), { status: 200 }),
+			{ preconnect: globalThis.fetch.preconnect },
+		);
+		await expect(
+			validateProviderApiKey("deepseek", "fixture-key", { fetch: fetchImpl, timeoutMs: 20 }),
+		).rejects.toMatchObject({ reason: "timeout", status: 200 });
 	});
 });

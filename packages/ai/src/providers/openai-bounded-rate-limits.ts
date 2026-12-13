@@ -14,7 +14,7 @@ const OPENAI_RETRY_DELAY_CAP_MS = 60_000;
 //
 // Shared by every adapter that drives a raw OpenAI SDK client — openai-completions,
 // openai-responses, and azure-openai-responses. Adapters that route through
-// `fetchWithRetry` (codex, bedrock, ollama, gemini-cli) already bound 429 retries
+// `fetchWithRetry` (codex, bedrock, ollama) already bound 429 retries
 // themselves and do not need this wrapper.
 export function isOpenAIUsageExhaustionResponse(
 	bodyText: string,

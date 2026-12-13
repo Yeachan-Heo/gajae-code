@@ -908,7 +908,7 @@ test("a superseded endpoint generation disposes the old attachment instead of re
 }, 20_000);
 
 test("a live frame delivered before the resume replay answers is published in sequence, once", async () => {
-	await withAttachedSessionRuntime(async ({ runtime, provider, reconcile }) => {
+	await withAttachedSessionRuntime(async ({ runtime, provider, reconcile, awaitFrameSettlement }) => {
 		await withSerializedFakeTransport(async () => {
 			const host = new FakeSessionHost();
 			const starting = runtime.start();
@@ -917,6 +917,7 @@ test("a live frame delivered before the resume replay answers is published in se
 
 			host.emit("one");
 			await awaitCompletedPosts(provider, 1);
+			await awaitFrameSettlement(GENERATION, 1);
 
 			host.drop();
 			host.emit("two");

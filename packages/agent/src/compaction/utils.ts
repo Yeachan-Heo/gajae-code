@@ -2,7 +2,7 @@
  * Shared utilities for compaction and branch summarization.
  */
 
-import type { Message } from "@gajae-code/ai";
+import type { AssistantMessage, Message, ThinkingContent } from "@gajae-code/ai";
 import { prompt } from "@gajae-code/utils";
 import type { AgentMessage } from "../types";
 import fileOperationsTemplate from "./prompts/file-operations.md" with { type: "text" };
@@ -119,6 +119,36 @@ function truncateForSummary(text: string, maxChars: number): string {
 }
 
 /**
+ * APIs that speak the OpenAI Responses protocol. Their reasoning items carry a
+ * `summary` array that the protocol defines as provider-displayable text, kept
+ * apart from raw reasoning (`content` / `encrypted_content`); the adapters
+ * record that split as `provenance` plus `summaryText` / `rawText`.
+ */
+const RESPONSES_PROTOCOL_APIS: ReadonlySet<AssistantMessage["api"]> = new Set([
+	"openai-responses",
+	"openai-codex-responses",
+	"azure-openai-responses",
+]);
+
+/**
+ * The provider-published reasoning summary of a thinking block, or undefined.
+ *
+ * Only a Responses-protocol summary qualifies: a block from a Responses API that
+ * is explicitly marked `provenance: "summary" | "mixed"`, and then only its
+ * `summaryText`. Raw (`rawText`), unmarked, and redacted reasoning never
+ * qualify. Anthropic thinking does not qualify either, even when it carries
+ * `provenance: "summary"` from `display: "summarized"`: that text is Claude's
+ * own reasoning, and pasting it back as text is the request shape refused as
+ * "Refusal (reasoning_extraction)" (issue #8204).
+ */
+function providerReasoningSummary(block: ThinkingContent, api: AssistantMessage["api"]): string | undefined {
+	if (!RESPONSES_PROTOCOL_APIS.has(api)) return undefined;
+	if (block.provenance !== "summary" && block.provenance !== "mixed") return undefined;
+	const summary = block.summaryText;
+	return summary?.trim() ? summary : undefined;
+}
+
+/**
  * Serialize LLM messages to text for summarization.
  * This prevents the model from treating it as a conversation to continue.
  * Call convertToLlm() first to handle custom message types.
@@ -137,15 +167,29 @@ export function serializeConversation(messages: Message[]): string {
 							.join("");
 			if (content) parts.push(`[User]: ${content}`);
 		} else if (msg.role === "assistant") {
+			const reasoningSummaryParts: string[] = [];
 			const textParts: string[] = [];
-			const thinkingParts: string[] = [];
 			const toolCalls: string[] = [];
 
+			// Thinking content never enters the summarization transcript. Sending a
+			// model's reasoning back as plain text is the pattern Anthropic's
+			// reasoning_extraction classifier refuses with "Refusal
+			// (reasoning_extraction)" (issue #8204), and the summary does not need
+			// it: assistant text and tool calls carry the work. Redacted (opaque)
+			// payloads stay out too. The one exception is a provider-published
+			// Responses reasoning summary, which can be the only rationale next to
+			// a tool call; see providerReasoningSummary.
 			for (const block of msg.content) {
+				if (block.type === "thinking") {
+					const summary = providerReasoningSummary(block, msg.api);
+					if (summary) reasoningSummaryParts.push(summary);
+					continue;
+				}
+				if (block.type === "redactedThinking") {
+					continue;
+				}
 				if (block.type === "text") {
 					textParts.push(block.text);
-				} else if (block.type === "thinking") {
-					thinkingParts.push(block.thinking);
 				} else if (block.type === "toolCall") {
 					// `arguments` is typed non-null, but persisted history can carry a
 					// null/non-object payload from an aborted or malformed tool call.
@@ -159,8 +203,8 @@ export function serializeConversation(messages: Message[]): string {
 				}
 			}
 
-			if (thinkingParts.length > 0) {
-				parts.push(`[Assistant thinking]: ${thinkingParts.join("\n")}`);
+			if (reasoningSummaryParts.length > 0) {
+				parts.push(`[Assistant reasoning summary]: ${reasoningSummaryParts.join("\n")}`);
 			}
 			if (textParts.length > 0) {
 				parts.push(`[Assistant]: ${textParts.join("\n")}`);
@@ -180,6 +224,42 @@ export function serializeConversation(messages: Message[]): string {
 	}
 
 	return parts.join("\n\n");
+}
+
+/** The label the serializer put in front of assistant thinking before issue #8204. */
+const LEGACY_THINKING_PART_LABEL = "[Assistant thinking]:";
+
+/**
+ * Drop the thinking a summary stored before issue #8204 copied from the old
+ * transcript, for an outbound copy of that summary.
+ *
+ * The old serializer sent each assistant thinking block to the summarizer as a
+ * part starting with `[Assistant thinking]:` at the start of a line, with the
+ * raw thinking text after it, and the returned summary was stored as is. A
+ * stored summary is re-sent on every later turn and as the previous summary of
+ * the next compaction, so a copied part would keep putting reasoning text into
+ * requests after the serializer stopped producing it.
+ *
+ * Nothing in such a summary marks where the copied reasoning ends: it can hold
+ * blank lines, list items, headings and separators of its own. So the label
+ * line and everything after it, to the end of this one summary string, are
+ * removed; a blank line, list item, template heading, separator or file block
+ * does not end the removal. The cost is that notes the model wrote after the
+ * pasted thinking go too. Text before the label stays. A summary without the
+ * label at the start of a line, such as one that only discusses the serializer,
+ * is returned unchanged, and the stored summary itself is not rewritten.
+ *
+ * The end of a summary is the end of the string passed in: the previous summary
+ * of a compaction, or the summary of one compaction or branch summary message
+ * when its context is rendered. Each message is rendered on its own, so removal
+ * never reaches another summary.
+ */
+export function stripLegacyThinkingParts(summary: string): string {
+	if (!summary.includes(LEGACY_THINKING_PART_LABEL)) return summary;
+	const lines = summary.split("\n");
+	const labelIndex = lines.findIndex(line => line.startsWith(LEGACY_THINKING_PART_LABEL));
+	if (labelIndex < 0) return summary;
+	return lines.slice(0, labelIndex).join("\n");
 }
 
 // ============================================================================

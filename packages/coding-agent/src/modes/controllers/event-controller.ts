@@ -422,7 +422,12 @@ export class EventController {
 		this.#visibleTranscriptChanged = false;
 		this.#handlingEvent = true;
 		try {
-			this.ctx.statusLine.invalidate();
+			// Streaming deltas cannot switch git branches; preserve StatusLine's 1s TTL
+			// branch cache across message_update / tool_execution_update deltas while
+			// invalidating on lifecycle and tool-completion boundaries.
+			if (event.type !== "message_update" && event.type !== "tool_execution_update") {
+				this.ctx.statusLine.invalidate();
+			}
 			this.ctx.updateEditorTopBorder();
 			const run = this.#handlers[event.type] as (e: AgentSessionEvent) => Promise<void>;
 			await run(event);
@@ -466,7 +471,8 @@ export class EventController {
 			? computeIrcSplitWidths(this.ctx.ui.terminal?.columns ?? 0).rightWidth
 			: 0;
 		const beforeToken = rightWidth > 0 ? getIrcSidebarSemanticToken(this.ctx.ircLedger, rightWidth) : "";
-		const record = this.ctx.ircLedger.observe(parsed, arrival.panelVisible);
+		const anchorEntryId = this.ctx.sessionManager.getLeafId() ?? undefined;
+		const record = this.ctx.ircLedger.observe(parsed, arrival.panelVisible, anchorEntryId);
 		const evictedInlineRemoved = this.#cleanupIrcObservationIds(this.ctx.ircLedger.drainEvictedObservationIds());
 		if (!record) return;
 		const signature = `irc:${record.observationId}`;
@@ -812,7 +818,6 @@ export class EventController {
 							showImages: settings.get("terminal.showImages"),
 							editFuzzyThreshold: settings.get("edit.fuzzyThreshold"),
 							editAllowFuzzy: settings.get("edit.fuzzyMatch"),
-							hashlineAutoDropPureInsertDuplicates: settings.get("edit.hashlineAutoDropPureInsertDuplicates"),
 							onVisibleTranscriptMutation: () => this.#observeVisibleTranscriptMutation(),
 						},
 						tool,
@@ -935,7 +940,6 @@ export class EventController {
 					showImages: settings.get("terminal.showImages"),
 					editFuzzyThreshold: settings.get("edit.fuzzyThreshold"),
 					editAllowFuzzy: settings.get("edit.fuzzyMatch"),
-					hashlineAutoDropPureInsertDuplicates: settings.get("edit.hashlineAutoDropPureInsertDuplicates"),
 					onVisibleTranscriptMutation: () => this.#observeVisibleTranscriptMutation(),
 				},
 				tool,
@@ -1311,6 +1315,15 @@ export class EventController {
 			void this.ctx.session.runIdleCompaction();
 		}, timeoutMs);
 		this.#idleCompactionTimer.unref?.();
+	}
+
+	/** Rearm idle compaction after a live idle setting changes. */
+	refreshIdleCompactionTimer(): void {
+		if (this.ctx.session.isStreaming) {
+			this.#cancelIdleCompaction();
+			return;
+		}
+		this.#scheduleIdleCompaction();
 	}
 
 	#currentContextTokens(): number {
