@@ -351,7 +351,7 @@ async function runScenario(
 			const working = activity.promise;
 			const running = session.prompt("live stream");
 			expect(await working).toBe("working");
-			await session.prompt("untracked UI input", { streamingBehavior: options.handbackMode });
+			await session.prompt("untracked UI input [image 3]", { streamingBehavior: options.handbackMode, images });
 			expect(session.getQueuedMessageEntries()).toHaveLength(1);
 			const abortEntered = Promise.withResolvers<void>();
 			const abortRelease = Promise.withResolvers<void>();
@@ -366,11 +366,16 @@ async function runScenario(
 			try {
 				const compact = new CommandController(ctx).handleCompactCommand();
 				await abortEntered.promise;
+				const newer = { ...images[0], data: "bmV3ZXI=" };
+				ctx.pendingImages = [newer];
+				editor.setText("newer [image 1]");
 				press();
-				expect(text).toBe("untracked UI input");
+				expect(text).toBe("untracked UI input [image 2]\n\nnewer [image 1]");
 				abortRelease.resolve();
 				await compact;
 				await running;
+				expect(ctx.pendingImages).toEqual([newer, ...images]);
+				expect(text).toBe("untracked UI input [image 2]\n\nnewer [image 1]");
 				expect(session.getQueuedMessageEntries()).toEqual([]);
 				expect(agent.hasQueuedMessages()).toBe(false);
 				expect(calls).toBe(1);

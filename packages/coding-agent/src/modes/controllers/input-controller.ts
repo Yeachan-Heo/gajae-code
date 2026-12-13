@@ -1,6 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type AgentMessage, ThinkingLevel } from "@gajae-code/agent-core";
+import type { ImageContent } from "@gajae-code/ai/core";
 import type { ClipboardImage } from "@gajae-code/natives";
 import { type AutocompleteProvider, getKeybindings, matchesKey, type SlashCommand } from "@gajae-code/tui";
 import { $pickenv, logger, sanitizeText } from "@gajae-code/utils";
@@ -56,6 +57,7 @@ import { type QueuedMessageMoveDirection, QueuedMessageSelectorComponent } from 
 import { focusedUiOwnsInterrupt } from "../utils/interrupt-ownership";
 import { matchesAppInterrupt } from "../utils/keybinding-matchers";
 import { createUnforwardedOptionChordWarner } from "../utils/macos-option-forwarding";
+import { mergeSubmittedInput } from "../utils/merge-submitted-input";
 
 const QUEUE_SELECTOR_NAVIGATION_ACTIONS = [
 	"tui.select.up",
@@ -2302,7 +2304,11 @@ export class InputController {
 
 	restoreQueuedMessagesToEditor(options?: { abort?: boolean; currentText?: string }): number {
 		this.ctx.locallySubmittedUserSignatures.clear();
-		const { steering, followUp } = this.ctx.session.clearQueue();
+		// Keep attachments keyed by queue position: two rows can have identical text.
+		const attachments: Record<"steer" | "followUp", (readonly ImageContent[])[]> = { steer: [], followUp: [] };
+		const { steering, followUp } = this.ctx.session.clearQueue((mode, index, images) => {
+			attachments[mode][index] = images;
+		});
 		const compactionQueued = (this.ctx.compactionQueuedMessages ?? []).map(entry => entry.originalText ?? entry.text);
 		this.ctx.compactionQueuedMessages = [];
 		const allQueued = [...steering, ...followUp, ...compactionQueued];
@@ -2313,9 +2319,27 @@ export class InputController {
 			}
 			return 0;
 		}
-		const queuedText = allQueued.join("\n\n");
-		this.#invalidateImagesForRestoredText(queuedText);
 		const currentText = options?.currentText ?? this.ctx.editor.getText();
+		const hasPending = attachments.steer.length > 0 || attachments.followUp.length > 0;
+		if (hasPending) {
+			const reservedSlots = new Set(imageReferenceNumbers(currentText));
+			let images = this.ctx.pendingImages;
+			for (const [index, text] of allQueued.entries()) {
+				const row =
+					index < steering.length ? attachments.steer[index] : attachments.followUp[index - steering.length];
+				// Reserve empty slots for missing references so they cannot bind to another row or draft.
+				const slots = [...(row ?? [])];
+				const count = new Set(imageReferenceNumbers(text)).size;
+				if (count > slots.length) slots.length = count;
+				if (!slots.length) continue;
+				const merged = mergeSubmittedInput({ text, images: slots }, { text: "", images, reservedSlots });
+				images = merged.images;
+				allQueued[index] = merged.text;
+			}
+			this.ctx.pendingImages = images;
+		}
+		const queuedText = allQueued.join("\n\n");
+		if (!hasPending) this.#invalidateImagesForRestoredText(queuedText);
 		const combinedText = [queuedText, currentText].filter(t => t.trim()).join("\n\n");
 		this.ctx.editor.setText(combinedText);
 		this.ctx.updatePendingMessagesDisplay();

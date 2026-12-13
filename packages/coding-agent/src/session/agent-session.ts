@@ -21613,7 +21613,9 @@ export class AgentSession {
 	 * Clear queued messages and return them.
 	 * Useful for restoring to editor when user aborts.
 	 */
-	clearQueue(): { steering: string[]; followUp: string[] } {
+	clearQueue(
+		onPendingRemoved?: (mode: "steer" | "followUp", index: number, images: readonly ImageContent[]) => void,
+	): { steering: string[]; followUp: string[] } {
 		const steering = this.#steeringMessages.map(e => e.text);
 		const followUp = this.#followUpMessages.map(e => e.text);
 		const steeringQueued = this.agent.snapshotSteering();
@@ -21627,8 +21629,15 @@ export class AgentSession {
 		}
 		// The initial compaction abort may already have emptied the agent queues,
 		// while their display entries still identify the inputs being handed back.
-		for (const entry of [...this.#steeringMessages, ...this.#followUpMessages]) {
-			if (entry.message) this.#editorHandbackMessages.add(entry.message);
+		for (const mode of ["steer", "followUp"] as const) {
+			const entries = mode === "steer" ? this.#steeringMessages : this.#followUpMessages;
+			for (const [index, { message }] of entries.entries()) {
+				if (!message) continue;
+				this.#editorHandbackMessages.add(message);
+				if (!onPendingRemoved || !("content" in message) || !Array.isArray(message.content)) continue;
+				const images = message.content.filter((block): block is ImageContent => block.type === "image");
+				if (images.length) onPendingRemoved(mode, index, images);
+			}
 		}
 		this.#steeringMessages = [];
 		this.#followUpMessages = [];

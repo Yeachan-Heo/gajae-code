@@ -604,6 +604,30 @@ describe("InputController escape behavior", () => {
 		expect(editor.getText()).toBe("");
 	});
 
+	it("keeps duplicate queued rows and repeated image references distinct on maintenance Escape", () => {
+		const { ctx, editor, spies } = createContext();
+		(ctx.session as { isCompacting: boolean }).isCompacting = true;
+		const image = (data: string) => ({ type: "image" as const, mimeType: "image/png", data });
+		const newer = image("bmV3");
+		ctx.pendingImages = [newer];
+		editor.setText("draft [image 1]");
+		const row = "inspect [image 5] [image 2] [image 5]";
+		const first = [image("YQ=="), image("Yg==")];
+		const second = [image("Yw=="), image("ZA==")];
+		spies.clearQueue.mockImplementation((removed: NonNullable<Parameters<typeof ctx.session.clearQueue>[0]>) => {
+			removed("steer", 1, first);
+			removed("followUp", 0, second);
+			return { steering: ["plain", row], followUp: [row] };
+		});
+		new InputController(ctx).setupKeyHandlers();
+		editor.onEscape?.();
+		expect(editor.getText()).toBe(
+			"plain\n\ninspect [image 2] [image 3] [image 2]\n\ninspect [image 4] [image 5] [image 4]\n\ndraft [image 1]",
+		);
+		expect(ctx.pendingImages).toEqual([newer, ...first, ...second]);
+		expect(spies.clearQueue).toHaveBeenCalledTimes(1);
+	});
+
 	it("still restores queued work behind a loader after the turn ended (#4741)", () => {
 		const { ctx, editor, spies } = createContext();
 		ctx.loadingAnimation = {} as InteractiveModeContext["loadingAnimation"];
