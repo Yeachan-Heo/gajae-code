@@ -1240,6 +1240,8 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 	}
 	if (options.blockImages) {
 		subagentSettings.set("images.blockImages", true);
+		// Overflow promotion runs before compaction and could forward masked evidence outside the critic chain.
+		subagentSettings.set("contextPromotion.enabled", false);
 		// Summaries convert the transcript without the image filter. This turns off ordinary compaction;
 		// a forced (emergency or overflow-recovery) one still runs, so it must stay local and text-only:
 		// remote compaction sends tool-result images.
