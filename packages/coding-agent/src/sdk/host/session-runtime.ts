@@ -3378,6 +3378,7 @@ function createControlSurface(
 		return normalized;
 	};
 	type InternalSendOptions = NonNullable<Parameters<ExtensionAPI["sendUserMessage"]>[1]> & {
+		holdAwaitedJobs?: boolean;
 		sdkRunCapability?: SdkRunCapability;
 		expectedSdkRunToken?: string;
 		/** undefined: unbounded; string: exact captured run; null: no active run, reject. */
@@ -5035,7 +5036,7 @@ function createControlSurface(
 		}
 	};
 	return {
-		prompt: async (text, images, clientRef, stagedImages) => {
+		prompt: async (text, images, clientRef, stagedImages, holdAwaitedJobs) => {
 			const invalid = validateRequiredPromptText("turn.prompt", { text, images, stagedImages });
 			if (invalid) throw Object.assign(new Error(invalid.message), { code: invalid.code });
 			if (stagedImages !== undefined && images !== undefined)
@@ -5062,7 +5063,12 @@ function createControlSurface(
 										{ type: "text"; text: string },
 										...ImageContent[],
 									]),
-							{ ...options, sdkRunCapability, ...(queuedAtDispatch ? { queuedAtDispatch: true } : {}) },
+							{
+								...options,
+								sdkRunCapability,
+								holdAwaitedJobs,
+								...(queuedAtDispatch ? { queuedAtDispatch: true } : {}),
+							},
 						);
 					},
 					undefined,
@@ -5193,7 +5199,7 @@ function createControlSurface(
 			await trackGateResolution(
 				resolveSdkWorkflowGate(ctx, "workflow.plan_approve", id, choice, expectedSessionId, id, canResolveGate),
 			),
-		invokeSkill: async (name, args, clientRef) => {
+		invokeSkill: async (name, args, clientRef, holdAwaitedJobs) => {
 			if (!ctx.invokeSkill) return unavailable("skill.invoke")();
 			if (args !== undefined && typeof args !== "string")
 				throw Object.assign(new Error("skill.invoke args must be a string."), { code: "invalid_input" });
@@ -5204,6 +5210,7 @@ function createControlSurface(
 				({ sdkRunCapability, ...options }) =>
 					ctx.invokeSkill!(name, args, {
 						...options,
+						...(holdAwaitedJobs ? { holdAwaitedJobs: true } : {}),
 						sdkRunCapability,
 						onSkillPrepared: meta => {
 							prepared = meta;
@@ -7351,6 +7358,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 	 * capability-map lookup.
 	 */
 	const STREAMED_TURN_EVENT_TYPES: ReadonlySet<string> = new Set([
+		"notice",
 		"message_update",
 		"message_end",
 		"tool_execution_start",
@@ -7379,6 +7387,16 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		if (invocations.length === 0 && streamConnections.length === 0) return;
 		// Content bypasses the lifecycle replay ring and must never interrupt its producer.
 		if (!event || typeof event.type !== "string" || !STREAMED_TURN_EVENT_TYPES.has(event.type)) return;
+		if (event.type === "notice") {
+			if (event.source !== "awaited-jobs-wait" && event.source !== "awaited-jobs-resume") return;
+			for (const invocation of invocations) {
+				if (invocation.kind === "prompt")
+					current.deadlineManager.setAwaitedJobsWaiting(
+						invocation.correlation,
+						event.source === "awaited-jobs-wait",
+					);
+			}
+		}
 		// emitLifecycle("agent_start") awaits durable persistence before it
 		// publishes the correlated start frame, while this subscription is
 		// synchronous. Hold content until that start is on the wire so no consumer
