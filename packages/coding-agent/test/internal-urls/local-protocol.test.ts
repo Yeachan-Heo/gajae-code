@@ -1077,6 +1077,17 @@ it.skipIf(process.platform === "win32")(
 				await expect(fs.lstat(path.join(agentDir, "local", ".gjc-local-tmpdir-record"))).rejects.toMatchObject({
 					code: "ENOENT",
 				});
+				const restored = vi.spyOn(os, "tmpdir").mockReturnValue("/tmp");
+				try {
+					await initializeLocalRoot(options);
+					expect(await Bun.file(resolveLocalUrlToPath("local://legacy-data.json", options)).json()).toEqual({
+						legacy: true,
+					});
+					const marker = await Bun.file(path.join(localRoot, ".gjc-local-legacy-migrated-v1")).text();
+					expect(["verified\n", "cleanup_pending\n"]).toContain(marker);
+				} finally {
+					restored.mockRestore();
+				}
 			} finally {
 				// Cleanup
 				await fs.rm(tmpManagedRoot, { recursive: true, force: true });

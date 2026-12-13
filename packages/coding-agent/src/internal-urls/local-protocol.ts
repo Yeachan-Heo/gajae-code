@@ -297,7 +297,7 @@ const MAX_LEGACY_LOCAL_BYTES = 64 * 1024 * 1024;
 const LEGACY_MIGRATION_STAGING_SOURCES = ["temporary", "artifacts"] as const;
 type LegacyMigrationStagingSource = (typeof LEGACY_MIGRATION_STAGING_SOURCES)[number];
 
-type LegacyMigrationState = "complete" | "cleanup_pending";
+type LegacyMigrationState = "complete" | "cleanup_pending" | "absent";
 
 /**
  * Marker values that mean legacy migration has settled for this root and the
@@ -1046,7 +1046,8 @@ async function readMigrationMarker(marker: string): Promise<LegacyMigrationState
 		if (snapshot.size > 32n || snapshot.bytes === undefined) throw new Error("Unsafe local:// migration marker");
 		const value = snapshot.bytes.toString("utf8");
 		if (value === "cleanup_pending\n") return "cleanup_pending";
-		if (value === "verified\n" || value === "absent\n") return "complete";
+		if (value === "verified\n") return "complete";
+		if (value === "absent\n") return "absent";
 		throw new Error("Unsafe local:// migration marker");
 	} catch (error) {
 		if (isEnoent(error)) return null;
@@ -1060,10 +1061,17 @@ async function migrateLegacyLocal(
 	scratchParent: string,
 ): Promise<void> {
 	const marker = path.join(localRoot, LEGACY_MIGRATION_MARKER);
-	if (await readMigrationMarker(marker)) return;
+	const settled = await readMigrationMarker(marker);
+	if (settled && settled !== "absent") return;
+	const previousSource = previousManagedLocalMigrationSource(options);
+	if (settled === "absent") {
+		// Absence only described the TMPDIR selected at initialization. Reopen
+		// migration under the lock if the currently selected source has returned.
+		if (!previousSource?.hasLegacySourceSync()) return;
+		await fs.unlink(marker);
+	}
 	let foundSource = false;
 	let cleanupPending = false;
-	const previousSource = previousManagedLocalMigrationSource(options);
 	if (previousSource) {
 		const state = await migrateManagedLegacyLocal(previousSource, localRoot, scratchParent, "temporary");
 		if (state) foundSource = true;
@@ -1322,8 +1330,11 @@ function initializeLocalRootSyncWhenLegacyAbsent(options: LocalProtocolOptions, 
 		// and only retirement of the legacy source is outstanding, so resolution is
 		// safe; rejecting it here made the sync resolver fail closed on a root the
 		// async gate had already completed.
-		if (!isSettledMigrationMarkerValue(fsSync.readFileSync(marker, "utf8")))
-			throw new Error("Unsafe local:// migration marker");
+		const value = fsSync.readFileSync(marker, "utf8");
+		if (!isSettledMigrationMarkerValue(value)) throw new Error("Unsafe local:// migration marker");
+		if (value === "absent\n" && previousManagedLocalMigrationSource(options)?.hasLegacySourceSync()) {
+			throw new Error("local:// legacy migration must complete before path resolution");
+		}
 		rememberManagedRoot(localRoot, managedRootIdentity(rootStat));
 		return;
 	} catch (error) {
