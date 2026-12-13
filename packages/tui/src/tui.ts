@@ -1155,6 +1155,7 @@ export class TUI extends Container {
 	#tabWidthRepairPending = false;
 	#forcedRenderQueued = false;
 	#restartViewportRepaintPending = false;
+	#handoffHeight = 0;
 	#lastObservedWidth = 0;
 	// Preserve the last committed grid before requestRender(true) invalidates diff dimensions.
 	#forcedRenderPreviousWidth = 0;
@@ -3064,11 +3065,13 @@ export class TUI extends Container {
 			this.#manualViewportTop === undefined &&
 			(this.#previousLines.length > 0 || this.#maxLinesRendered > 0);
 		if (this.#restartViewportRepaintPending) {
+			this.#handoffHeight = this.terminal.rows;
 			this.#restartDurableLineCount = this.#durableLineCount;
 			this.#restartDurableRenderedLines = this.#durableRenderedLines.slice();
 			this.#restartDurableRawLines = this.#durableRawLines.slice();
 			this.#restartDurableWidth = this.#previousWidth;
 		} else {
+			this.#handoffHeight = 0;
 			this.#restartDurableLineCount = 0;
 			this.#restartDurableRenderedLines = [];
 			this.#restartDurableRawLines = [];
@@ -4983,7 +4986,12 @@ export class TUI extends Container {
 		// Growth can expose shell rows above the old frame. Before homing, extend
 		// from its cursor-relative bottom: LF consumes space below it or scrolls
 		// the exposed rows back into history, without guessing which host we have.
-		if (this.#previousHeight > 0 && height > this.#previousHeight && height > this.#ownedTerminalRows) {
+		if (this.#handoffHeight > 0 && height > this.#handoffHeight) {
+			// The shell controls the cursor during handoff. Move down relative to
+			// its position (clamped by the terminal), not the reset TUI cursor.
+			if (this.#handoffHeight > 1) buffer += `\x1b[${this.#handoffHeight - 1}B`;
+			buffer += "\n".repeat(height - this.#handoffHeight);
+		} else if (this.#previousHeight > 0 && height > this.#previousHeight && height > this.#ownedTerminalRows) {
 			const cursorScreenRow = this.#hardwareCursorRow - this.#viewportTopRow;
 			const down = Math.min(this.#previousHeight, this.#ownedTerminalRows) - 1 - cursorScreenRow;
 			if (down > 0) buffer += `\x1b[${down}B`;
@@ -6014,6 +6022,7 @@ export class TUI extends Container {
 				this.#restartDurableRenderedLines = [];
 				this.#restartDurableRawLines = [];
 				this.#restartDurableWidth = 0;
+				this.#handoffHeight = 0;
 				this.#restartViewportRepaintPending = false;
 			}
 			return;
