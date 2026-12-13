@@ -1275,6 +1275,87 @@ describe("fresh-audit evidence bundle", () => {
 		},
 	);
 
+	function repo(): string {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitmeta-"));
+		tempDirs.push(dir);
+		expect(Bun.spawnSync(["git", "init", "-q"], { cwd: dir }).exitCode).toBe(0);
+		return dir;
+	}
+
+	function commit(dir: string): void {
+		fs.writeFileSync(path.join(dir, "a.txt"), "hello\n");
+		for (const args of [
+			["add", "a.txt"],
+			["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"],
+		]) {
+			expect(Bun.spawnSync(["git", ...args], { cwd: dir }).exitCode).toBe(0);
+		}
+	}
+
+	function gitIn(dir: string, ...args: string[]): string {
+		const result = Bun.spawnSync(["git", "-c", "user.email=t@example.com", "-c", "user.name=t", ...args], {
+			cwd: dir,
+		});
+		if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+		return result.stdout.toString();
+	}
+
+	function addWorktree(main: string): { worktree: string; gitDir: string } {
+		const worktree = `${main}-wt`;
+		tempDirs.push(worktree);
+		gitIn(main, "worktree", "add", "-q", worktree);
+		return { worktree, gitDir: gitIn(worktree, "rev-parse", "--absolute-git-dir").trim() };
+	}
+
+	function tempDirSupportsCaseAliases(): boolean {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-case-"));
+		try {
+			fs.mkdirSync(path.join(dir, "Worktree"));
+			return fs.existsSync(path.join(dir, "worktree"));
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	}
+
+	const caseAliases = !skipInertGit && tempDirSupportsCaseAliases();
+	it.skipIf(!caseAliases)("collects linked worktree evidence with alternate-case cwd or backlink paths", async () => {
+		const main = repo();
+		commit(main);
+		const { worktree, gitDir } = addWorktree(main);
+		const alternate = path.join(path.dirname(worktree), path.basename(worktree).toUpperCase());
+		await Bun.write(path.join(worktree, "a.txt"), "worktree change\n");
+		const dirty = {
+			kind: "git",
+			status: expect.stringContaining(" M a.txt"),
+			diff: expect.stringContaining("+worktree change"),
+		};
+		// Keep Git's original backlink when opening the worktree through its alternate casing.
+		expect(await collectWorkspaceState(alternate)).toMatchObject(dirty);
+		// Conversely, keep the original cwd spelling and vary only the backlink.
+		await Bun.write(path.join(gitDir, "gitdir"), `${path.join(alternate, ".git")}\n`);
+		expect(await collectWorkspaceState(worktree)).toMatchObject(dirty);
+	});
+
+	itInertGit("refuses a linked worktree backlink to a different .git file", async () => {
+		const main = repo();
+		commit(main);
+		const { worktree, gitDir } = addWorktree(main);
+		expect(await collectWorkspaceState(worktree)).toMatchObject({ kind: "git" });
+		// On case-sensitive filesystems, even paths that differ only in case can name different files.
+		const sibling = caseAliases
+			? `${worktree}-other`
+			: path.join(path.dirname(worktree), path.basename(worktree).toUpperCase());
+		const otherDotGit = path.join(sibling, ".git");
+		tempDirs.push(sibling);
+		await fsPromises.mkdir(sibling);
+		await fsPromises.copyFile(path.join(worktree, ".git"), otherDotGit);
+		await Bun.write(path.join(gitDir, "gitdir"), `${otherDotGit}\n`);
+		expect(await collectWorkspaceState(worktree)).toEqual({
+			kind: "git_error",
+			message: expect.stringContaining("does not have a linked worktree back-reference"),
+		});
+	});
+
 	// These fixtures use POSIX symlinks, including literal //host paths.
 	describe.skipIf(process.platform === "win32")("git metadata preflight", () => {
 		/** Each case must fail closed before the repository is resolved, without touching any share. */
@@ -1296,12 +1377,6 @@ describe("fresh-audit evidence bundle", () => {
 				vi.restoreAllMocks();
 			}
 		}
-		function repo(): string {
-			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitmeta-"));
-			tempDirs.push(dir);
-			expect(Bun.spawnSync(["git", "init", "-q"], { cwd: dir }).exitCode).toBe(0);
-			return dir;
-		}
 		/** A nested `.git` git would probe: refused after the repository resolves, before git reads the working tree. */
 		async function refusedBeforeGitRuns(dir: string, reason = "network or device path"): Promise<void> {
 			const lstat = vi.spyOn(fsPromises, "lstat");
@@ -1320,16 +1395,6 @@ describe("fresh-audit evidence bundle", () => {
 				vi.restoreAllMocks();
 			}
 		}
-		function commit(dir: string): void {
-			fs.writeFileSync(path.join(dir, "a.txt"), "hello\n");
-			for (const args of [
-				["add", "a.txt"],
-				["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"],
-			]) {
-				expect(Bun.spawnSync(["git", ...args], { cwd: dir }).exitCode).toBe(0);
-			}
-		}
-
 		it("refuses a .git symlink to a share", async () => {
 			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-gitmeta-"));
 			tempDirs.push(dir);
@@ -1772,13 +1837,6 @@ describe("fresh-audit evidence bundle", () => {
 			await refused(app);
 		});
 
-		function addWorktree(main: string): { worktree: string; gitDir: string } {
-			const worktree = `${main}-wt`;
-			tempDirs.push(worktree);
-			gitIn(main, "worktree", "add", "-q", worktree);
-			return { worktree, gitDir: gitIn(worktree, "rev-parse", "--absolute-git-dir").trim() };
-		}
-
 		itInertGit("reads a worktree of a .bare repository discovered through the project's .git file", async () => {
 			const source = repo();
 			commit(source);
@@ -2003,14 +2061,6 @@ describe("fresh-audit evidence bundle", () => {
 				diff: expect.stringContaining("+moved change"),
 			});
 		});
-
-		function gitIn(dir: string, ...args: string[]): string {
-			const result = Bun.spawnSync(["git", "-c", "user.email=t@example.com", "-c", "user.name=t", ...args], {
-				cwd: dir,
-			});
-			if (result.exitCode !== 0) throw new Error(result.stderr.toString());
-			return result.stdout.toString();
-		}
 
 		it("refuses repository config that includes another file, from config or config.worktree", async () => {
 			const included = repo();

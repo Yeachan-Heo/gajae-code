@@ -841,6 +841,17 @@ async function localGitPath(volume: string, target: string, what: string): Promi
 	return current;
 }
 
+/** Compare only paths already checked by localGitPath. Do not fold case on case-sensitive volumes. */
+async function sameCheckedPath(left: string, right: string): Promise<boolean> {
+	if (left === right) return true;
+	try {
+		return (await fs.realpath(left)) === (await fs.realpath(right));
+	} catch (error) {
+		if (isMissing(error)) return false;
+		throw error;
+	}
+}
+
 /** Kind of what `target` resolves to after {@link localGitPath}; undefined when it does not exist. */
 async function localGitEntry(
 	volume: string,
@@ -889,7 +900,7 @@ async function assertResolverReadsSameDir(
 	physical: string,
 	what: string,
 ): Promise<void> {
-	if ((await localGitPath(volume, logical, what)) !== physical) {
+	if (!(await sameCheckedPath(await localGitPath(volume, logical, what), physical))) {
 		throw refuseRedirect(`${what} names another directory for the repository resolver than for git`);
 	}
 }
@@ -1086,7 +1097,7 @@ async function assertConfigStaysLocal(
 			if (!value) throw refuseRedirect(`${file} sets core.worktree without a path`);
 			for (const base of context.bases) {
 				const target = await localStoredPath(context.volume, value, base, `core.worktree in ${file}`);
-				if (checkWorktree && context.worktree !== undefined && target !== context.worktree) {
+				if (checkWorktree && context.worktree !== undefined && !(await sameCheckedPath(target, context.worktree))) {
 					throw refuseRedirect(`core.worktree in ${file} moves the working tree away from ${context.worktree}`);
 				}
 			}
@@ -1121,9 +1132,14 @@ const IN_PLACE_GIT_FILES = [
 /** Git writes `<common>/worktrees/<name>/gitdir` as the path back to this worktree's `.git`. */
 async function assertLinkedWorktree(gitDir: string, commonDir: string, context: GitDirContext): Promise<void> {
 	const backFile = path.join(gitDir, "gitdir");
-	if (context.dotGitFile && path.dirname(gitDir) === path.join(commonDir, "worktrees")) {
+	const parent = path.dirname(await fs.realpath(gitDir));
+	if (context.dotGitFile && parent === path.join(await fs.realpath(commonDir), "worktrees")) {
 		const stored = (await readGitMetadataFile(context.volume, backFile, backFile))?.replace(/[\r\n]+$/, "");
-		if (stored && (await localStoredPath(context.volume, stored, gitDir, backFile)) === context.dotGitFile) return;
+		if (
+			stored &&
+			(await sameCheckedPath(await localStoredPath(context.volume, stored, gitDir, backFile), context.dotGitFile))
+		)
+			return;
 	}
 	throw refuseRedirect(`${gitDir} does not have a linked worktree back-reference to this .git file`);
 }
@@ -1140,7 +1156,10 @@ async function isSubmoduleGitDir(gitDir: string, worktree: string, volume: strin
 				const pointer = gitWrittenDirPointer(await fs.readFile(candidate, "utf8"));
 				if (pointer) superGitDir = await localStoredPath(volume, pointer, dir, candidate);
 			}
-			if (superGitDir && gitDir.startsWith(`${path.join(superGitDir, "modules")}${path.sep}`)) return true;
+			if (superGitDir && (await localGitEntry(volume, superGitDir, candidate))?.kind === "directory") {
+				const modules = path.join(await fs.realpath(superGitDir), "modules");
+				if (gitDir.startsWith(`${modules}${path.sep}`)) return true;
+			}
 		}
 		if (dir === path.dirname(dir)) return false;
 	}
@@ -1187,11 +1206,11 @@ async function assertLocalGitDir(
 	const dotGitFile = context.dotGitFile;
 	let submodule = false;
 	if (followCommonDir && commonDir === undefined && dotGitFile !== undefined && context.worktree !== undefined) {
-		const relative = path.relative(context.worktree, gitDir);
-		const inCheckout =
-			relative !== "" && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+		const checkout = await fs.realpath(context.worktree);
+		const physicalGitDir = await fs.realpath(gitDir);
+		const inCheckout = physicalGitDir !== checkout && containsCanonicalPath(checkout, physicalGitDir);
 		if (!inCheckout) {
-			if (!(await isSubmoduleGitDir(gitDir, context.worktree, context.volume))) {
+			if (!(await isSubmoduleGitDir(physicalGitDir, checkout, context.volume))) {
 				throw refuseRedirect(
 					`${dotGitFile} names a gitdir outside this checkout that is not a submodule or linked worktree`,
 				);
@@ -1509,7 +1528,7 @@ export function redactUnifiedDiff(diff: string, redact: FreshAuditRedactor): str
 		const line = lines[index++];
 		const header = HUNK_HEADER.exec(line);
 		// Git may truncate the function context after @@ in the middle of a credential.
-		out.push(redact === unmaskedGitText ? line : (header?.[0] ?? maskGitMetadata(line)));
+		out.push(redact === unmaskedGitText ? line : redact(header?.[0] ?? maskGitMetadata(line)));
 		if (!header) continue;
 		let oldLeft = header[1] === undefined ? 1 : Number(header[1]);
 		let newLeft = header[2] === undefined ? 1 : Number(header[2]);
@@ -1541,10 +1560,14 @@ export function redactUnifiedDiff(diff: string, redact: FreshAuditRedactor): str
 		if (!parsed || spansLines(oldSide) || spansLines(newSide)) {
 			out.push(WITHHELD_HUNK_LINE);
 		} else {
-			for (let body = start; body < index; body++) out.push(lines[body]);
+			// Match anchored patterns against file content, not the Git marker.
+			for (let body = start; body < index; body++) {
+				const entry = lines[body];
+				out.push(entry.slice(0, 1) + redact(entry.slice(1)));
+			}
 		}
 	}
-	return out.map(line => redact(line)).join("\n");
+	return out.join("\n");
 }
 
 function workspaceGitError(error: unknown, redact: FreshAuditRedactor): FreshAuditWorkspaceState {

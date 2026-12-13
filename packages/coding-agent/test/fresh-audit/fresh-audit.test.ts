@@ -43,7 +43,7 @@ import { AgentRegistry } from "../../src/registry/agent-registry";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "../../src/sdk";
 import * as sdkModule from "../../src/sdk";
 import { createSdkRunCapability } from "../../src/sdk/host/sdk-run-capability";
-import { createSecretObfuscator, SecretObfuscator } from "../../src/secrets";
+import { createSecretObfuscator, loadSecrets, SecretObfuscator } from "../../src/secrets";
 import { AgentSession, type AgentSessionEvent } from "../../src/session/agent-session";
 import { ArtifactManager } from "../../src/session/artifacts";
 import { AuthStorage } from "../../src/session/auth-storage";
@@ -655,6 +655,49 @@ describe("/fresh-audit runtime", () => {
 			delta: { evidenceChanged: true, changedSections: ["workspace"], newTraceEntries: 0 },
 		});
 		expect(renderFreshAuditMarkdown(second)).toContain("evidence changed in workspace");
+	});
+
+	it("redacts multiline-anchored regex matches in Git changes and context without withholding the hunk", async () => {
+		const cwd = ctx.sessionManager.getCwd();
+		using profile = TempDir.createSync("@gjc-audit-secrets-profile-");
+		// Replace mode does not cache regex discoveries as literal matches for later redaction calls.
+		await Bun.write(
+			path.join(profile.path(), "secrets.yml"),
+			'- type: regex\n  content: "^secret-value$"\n  flags: m\n  mode: replace\n  replacement: "[regex redacted]"\n',
+		);
+		const obfuscator = createSecretObfuscator(await loadSecrets(cwd, profile.path()));
+		Object.defineProperty(ctx.session, "secretObfuscator", { get: () => obfuscator });
+
+		runTestGit(cwd, "init", "-q", "--template=");
+		await Bun.write(path.join(cwd, ".git", "info", "exclude"), "/*\n!/chart.txt\n");
+		const chart = path.join(cwd, "chart.txt");
+		await Bun.write(chart, "secret-value\npublic separator\nsecret-value\npublic context\npublic before\n");
+		runTestGit(cwd, "add", "chart.txt");
+		runTestGit(cwd, "-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "-qm", "initial chart");
+		await Bun.write(chart, "public separator\nsecret-value\npublic context\npublic after\nsecret-value\n");
+
+		const rawDiffLines = runTestGit(cwd, "diff", "HEAD", "--", "chart.txt").split("\n");
+		const markers = ["-", "+", " "];
+		for (const marker of markers) expect(rawDiffLines).toContain(`${marker}secret-value`);
+
+		const { calls, runner } = recordingRunner();
+		const audit = await runFreshAudit(ctx.session, { runCritic: runner });
+		const stored = await loadFreshAuditRecord(ctx.session, audit.artifact);
+		if (!gitVersionAtLeastInertRead(runTestGit(cwd, "--version"))) {
+			expect(stored.bundle.workspace).toMatchObject({
+				kind: "git_error",
+				message: expect.stringContaining("git 2.38"),
+			});
+			return;
+		}
+		expect(stored.bundle.workspace?.kind).toBe("git");
+		for (const text of [calls[0].task, JSON.stringify(stored)]) {
+			expect(text).not.toContain("secret-value");
+			for (const marker of markers) expect(text).toContain(`${marker}[regex redacted]`);
+			expect(text).toContain(" public context");
+			expect(text).toContain("-public before");
+			expect(text).toContain("+public after");
+		}
 	});
 
 	it("keeps partial multiline secrets in Git context and hunk headers out of the task and stored record", async () => {
