@@ -410,9 +410,14 @@ describe("bash spawn env tool configuration programs", () => {
 			.join("");
 		const unset = { APPDATA: "", LOCALAPPDATA: "", XDG_CACHE_HOME: "", GOPROXY: "" };
 		for (const autoload of [true, false]) {
-			const { GOPLS } = await probeIn(projectDir(declared), autoload, unset);
-			// On Windows the project's settings file may have kept private modules off public hosts.
-			expect(GOPLS.win32).toEqual({ GOPROXY: "off" });
+			const { GOPLS, TRUSTED_HOME } = await probeIn(projectDir(declared), autoload, unset);
+			if (TRUSTED_HOME === null) throw new Error("the probe found no account home");
+			// On Windows the project's settings file may have kept private modules off public hosts,
+			// and Go loads no package without a directory for its build cache.
+			expect(GOPLS.win32).toEqual({
+				GOPROXY: "off",
+				LOCALAPPDATA: path.win32.join(TRUSTED_HOME, "AppData", "Local"),
+			});
 			expect(GOPLS.linux).toEqual({ GOPROXY: "" });
 		}
 		const exported = { APPDATA: "/user/appdata", LOCALAPPDATA: "/user/localappdata", XDG_CACHE_HOME: "/user/cache" };
