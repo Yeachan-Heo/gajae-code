@@ -155,7 +155,8 @@ export default class Index extends Command {
 		const parsed = parseArgs([...args], "deferred");
 		if (parsed.mode !== "acp") assertLocalLaunchArgs(parsed);
 		assertMasterLaunchArgs(parsed);
-		if (parsed.help || parsed.version) {
+		// Let the root command report unsupported confinement before reserving a worktree.
+		if (parsed.help || parsed.version || (parsed.confine && process.platform === "win32")) {
 			await runRootCommand(parsed, args);
 			return;
 		}

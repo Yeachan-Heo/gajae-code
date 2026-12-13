@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { confinedMkdirAll, confinedOpenRead, confinedUnlink, confinedWriteFileAtomic } from "@gajae-code/natives";
 import fc from "fast-check";
 import { writethroughNoop } from "../src/lsp";
+import { getOrCreateClient } from "../src/lsp/client";
 import { applyTextEdits } from "../src/lsp/edits";
 import { readLocationContext, resolveSymbolColumn } from "../src/lsp/utils";
 import {
@@ -21,6 +22,13 @@ async function rootIdentity(dir: string): Promise<string> {
 }
 
 describe("--confine path boundary", () => {
+	it("refuses language server acquisition in a confined session", async () => {
+		const root = process.cwd();
+		await runWithWorkspaceConfine(WorkspaceConfinement.forRoot(root), async () => {
+			const config = { command: "unused-test-lsp", fileTypes: ["ts"], rootMarkers: [] };
+			await expect(getOrCreateClient(config, root)).rejects.toThrow("Language servers are disabled");
+		});
+	});
 	it("accepts the root and a descendant, and rejects a parent", () => {
 		const root = path.join(os.tmpdir(), "confine-root");
 		expect(pathEscapesWorkspace(root, root)).toBe(false);

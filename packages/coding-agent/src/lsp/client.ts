@@ -2,7 +2,7 @@ import { isEnoent, isKnownSinkPeerClosedError, logger, postmortem, untilAborted 
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { formatCrashDiagnosticNotice, writeCrashReport } from "../debug/crash-diagnostics";
 import { registerResourceOwner, spawnOwnedProcess } from "../runtime/process-lifecycle";
-import { readFileTextInsideActiveWorkspace } from "../tools/path-utils";
+import { getActiveWorkspaceConfinement, readFileTextInsideActiveWorkspace } from "../tools/path-utils";
 import { ToolAbortError, throwIfAborted } from "../tools/tool-errors";
 import { applyWorkspaceEdit } from "./edits";
 import { getLspmuxCommand, isLspmuxSupported } from "./lspmux";
@@ -507,6 +507,7 @@ const PROJECT_LOAD_TIMEOUT_MS = 15_000;
  * @param initTimeoutMs - Optional timeout for the initialize request (defaults to 30s)
  */
 export async function getOrCreateClient(config: ServerConfig, cwd: string, initTimeoutMs?: number): Promise<LspClient> {
+	if (getActiveWorkspaceConfinement()) throw new Error("Language servers are disabled in confined sessions.");
 	const key = `${config.command}:${cwd}`;
 
 	// Check if client already exists

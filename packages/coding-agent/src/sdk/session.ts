@@ -1978,7 +1978,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		localProtocolOverrideReleased = true;
 		disposeLocalProtocolOverride?.();
 	};
-	const enableLsp = options.enableLsp ?? true;
 	let authStorageClosed = false;
 	let credentialScopeId: string | undefined;
 	let credentialScopeLeased = false;
@@ -2130,9 +2129,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// Independent discoveries that depend only on cwd/agentDir — kicked off in parallel and awaited
 		// at their respective consumer sites. Their work can overlap with model resolution, secret loading,
 		// session-context build, tool creation, MCP discovery, and extension discovery.
+		// Explicit content is caller-owned; automatic providers are not pinned to
+		// the confinement root and must not run for confined sessions.
 		const contextFilesResultPromise = options.contextFiles
 			? Promise.resolve({ contextFiles: options.contextFiles, warnings: [] })
-			: logger.time("discoverContextFiles", loadContextFilesResultInternal, { cwd, agentDir, profileAuthority });
+			: suppliedSessionManager?.isFilesystemConfined()
+				? Promise.resolve({ contextFiles: [], warnings: [] })
+				: logger.time("discoverContextFiles", loadContextFilesResultInternal, { cwd, agentDir, profileAuthority });
 		contextFilesResultPromise.catch(() => {});
 		const promptTemplatesPromise = options.promptTemplates
 			? Promise.resolve(options.promptTemplates)
@@ -2167,6 +2170,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				});
 			}));
 		liveSessionManager = sessionManager;
+		// Project plugins run with the language server's authority, outside the shell sandbox.
+		const enableLsp = !sessionManager.isFilesystemConfined() && (options.enableLsp ?? true);
 		// The claim gate for the manager created here (a supplied one was checked on entry): `create`
 		// claims its fresh id in the background, and enforce refuses a failed claim now, before any
 		// write. The manager is ours, so it is closed; `create` wrote nothing.
@@ -3217,7 +3222,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		 */
 		const applyRescopedReadState = async (to: string): Promise<void> => {
 			try {
-				const rediscovered = await loadContextFilesResultInternal({ cwd: to, agentDir, profileAuthority });
+				// Automatic discovery walks ancestors and user providers without pinned
+				// confinement-root handles. Disable it rather than trust pathname checks.
+				const rediscovered = sessionManager.isFilesystemConfined()
+					? { contextFiles: [] }
+					: await loadContextFilesResultInternal({ cwd: to, agentDir, profileAuthority });
 				contextFiles = rediscovered.contextFiles;
 			} catch (error) {
 				logger.warn("Failed to re-discover context files after session rescope", {

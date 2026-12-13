@@ -10,7 +10,8 @@
 - Confined `--continue` no longer stops at a newer, oversized opposite-scope transcript before reaching an older matching one.
 - The welcome screen's recent sessions skip a v6 transcript whose header lacks the confined scope, as listing and resume already do.
 - Resolving a write conflict in a confined session, one at a time or all at once with `conflict://*`, re-checks and reads the target through the confined path.
-- Confined LSP document opens, symbol lookups, location previews, and text edits no longer follow an in-root symlink to an outside file.
+- Confined sessions disable automatic project context discovery and language servers, including project plugins.
+- Confined directory reads use the sandboxed walk worker and are unavailable on platforms without that worker.
 - `--confine --resume <id>` keeps the session confined when session memory is enabled or auto.
 - A rejected opposite-scope `--resume <path>` no longer rewrites the transcript before it is refused.
 - Autorouted task children of a confined session start instead of failing on the confinement guard.
@@ -23,7 +24,7 @@
 - Confined `ast_grep` and `ast_edit` on macOS run in the same sandboxed worker, so they neither read nor rewrite a file outside the session root through an in-root symlink.
 - Confined `read` of images, converted documents, archives, and `:conflicts`, `vim` buffer loads, archive rewrites through `write`, `generate_image` input images, and `telegram_send` read and write through the pinned walk instead of reopening the checked path by name.
 - SQLite reads and writes are refused in a confined session, because SQLite reopens the database by path outside the sandbox; `sqlite3` in the confined shell still works.
-- `--confine` is refused on Windows at launch instead of failing at the first shell command.
+- `--confine` is refused on Windows before launch creates a worktree.
 - A confined transcript whose long cwd pushes its scope past the session-list prefix is still listed as confined, so confined `--continue` and `--resume` find it.
 - Confined `search` streams matches from the sandboxed worker as they are found instead of after the walk ends.
 - Shell container directories a killed gjc process left in the temp directory are removed when the next process creates its own.
