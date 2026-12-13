@@ -1946,6 +1946,41 @@ describe("InputController command palette", () => {
 		await expect(new InputController(ctx).handleFollowUp()).rejects.toBe(error);
 		expect(editor.getText()).toBe("");
 	});
+	for (const [replacement, suffix] of [
+		["same draft", ""],
+		["new text", "\n\nnew [image 1]"],
+		["new image", "\n\ninspect [image 2]"],
+	] as const) {
+		it(`restores a cancelled follow-up once after an input hook edit: ${replacement}`, async () => {
+			const { ctx, editor, spies } = createContext();
+			ctx.withLocalSubmission = async (_text, submit) => submit();
+			const original = { type: "image" as const, data: "b2xk", mimeType: "image/png" };
+			const newer = { ...original, data: "bmV3" };
+			const draft = "inspect [image 1]";
+			editor.setText(draft);
+			ctx.pendingImages = [original];
+			Object.assign(ctx.session, {
+				isStreaming: true,
+				extensionRunner: {
+					hasHandlers: () => true,
+					getShortcuts: () => [],
+					emitInput: async () => {
+						Object.assign(ctx.session, { isStreaming: false });
+						if (replacement === "new text") editor.setText("new [image 1]");
+						ctx.pendingImages = [replacement === "new image" ? newer : original];
+						return { text: `prefix: ${draft}` };
+					},
+				},
+			});
+			spies.prompt.mockImplementation(async () => {
+				throw Object.assign(new Error("cancelled"), { name: "PromptPreflightCancelledError" });
+			});
+			await new InputController(ctx).handleFollowUp();
+			expect(spies.prompt).toHaveBeenCalledTimes(1);
+			expect(editor.getText()).toBe(draft + suffix);
+			expect(ctx.pendingImages).toEqual(replacement === "new image" ? [original, newer] : [original]);
+		});
+	}
 	it("hands back a follow-up when its hook outlasts the stream and fresh preflight is cancelled", async () => {
 		const { ctx, editor, spies } = createContext();
 		ctx.withLocalSubmission = async (_text, submit) => submit();

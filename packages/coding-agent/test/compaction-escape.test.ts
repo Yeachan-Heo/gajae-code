@@ -29,6 +29,7 @@ import { TempDir } from "@gajae-code/utils";
 const noop = () => {};
 const hookGlobal = globalThis as typeof globalThis & {
 	__reproCompactHook?: (event: SessionBeforeCompactEvent) => Promise<unknown>;
+	__replaceFollowUp?: () => void;
 };
 function abortGate(signal?: AbortSignal): Promise<void> {
 	if (signal?.aborted) return Promise.resolve();
@@ -81,6 +82,7 @@ async function runScenario(
 		extensionPath,
 		`export default function(pi) {
 			pi.on("session_before_compact", event => globalThis.__reproCompactHook(event));
+			if (${!!options.freshFollowUp && !!options.newerDraft}) pi.on("input", () => globalThis.__replaceFollowUp?.());
 			if (${!!options.stripNewerImage}) pi.on("input", event => {
 				if (event.text.startsWith("newer draft")) return { text: "newer draft", images: [] };
 			});
@@ -375,9 +377,14 @@ async function runScenario(
 				abortSpy.mockRestore();
 			}
 		}
+		function attachOriginal(active: InteractiveMode) {
+			active.pendingImages = options.newerDraft ? [{ ...images[0], data: "b2xk" }, ...images] : [...images];
+		}
+		const newerDraft = 'newer draft [image 1] source="/tmp/[image 1].png"';
+		const newerImage = { ...images[0], data: "bmV3ZXI=" };
 		async function prepareActive(active: InteractiveMode) {
 			const controller = new InputController(active);
-			active.pendingImages = options.newerDraft ? [{ ...images[0], data: "b2xk" }, ...images] : [...images];
+			attachOriginal(active);
 			await controller.submitText(original, { ownsComposer: true, editor: active.editor });
 			const submission = controller.takeDeferredSubmission();
 			if (!submission) throw new Error("Missing deferred submission");
@@ -390,7 +397,14 @@ async function runScenario(
 				return prepareActive(active).then(submission => submitInteractiveInput(active, session, submission));
 			}
 			active.editor.setText(original);
-			active.pendingImages = [...images];
+			attachOriginal(active);
+			if (options.newerDraft) {
+				hookGlobal.__replaceFollowUp = () => {
+					delete hookGlobal.__replaceFollowUp;
+					active.editor.setText(newerDraft);
+					active.pendingImages = [newerImage];
+				};
+			}
 			return new InputController(active).handleFollowUp();
 		}
 		const prompt = options.manual
@@ -400,9 +414,9 @@ async function runScenario(
 				: session.prompt("perform the task");
 		await compactEntered.promise;
 		expect(session.isCompacting).toBe(true);
-		if (mode && options.newerDraft) {
-			const draft = 'newer draft [image 1] source="/tmp/[image 1].png"';
-			mode.pendingImages = [{ ...images[0], data: "bmV3ZXI=" }];
+		if (mode && options.newerDraft && !options.freshFollowUp) {
+			const draft = newerDraft;
+			mode.pendingImages = [newerImage];
 			if (options.stripNewerImage) {
 				// Enter empties the editor before the input hook runs.
 				const attachments = mode.pendingImages;
@@ -538,6 +552,7 @@ async function runScenario(
 		if (options.goal) expect(session.getGoalModeState()?.goal.status).toBe("active");
 		return { presses, calls, sequence };
 	} finally {
+		delete hookGlobal.__replaceFollowUp;
 		mode?.stop();
 		compactRelease.resolve();
 		events.dispose();
@@ -628,6 +643,15 @@ test("preflight Esc keeps both drafts when a hook strips the newer image during 
 
 test("preflight Esc restores original attachments and retry applies the prefix and image swap once", async () => {
 	await runScenario("swapped-markers", { preflight: true, activeSubmission: true, swapMarkers: true });
+}, 20000);
+
+test("fresh follow-up preflight Esc keeps the draft and image replaced during the input hook", async () => {
+	await runScenario("fresh-follow-up-replaced", {
+		preflight: true,
+		activeSubmission: true,
+		freshFollowUp: true,
+		newerDraft: true,
+	});
 }, 20000);
 
 test("fresh follow-up preflight Esc restores the original attachments ahead of queued text", async () => {

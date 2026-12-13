@@ -2214,7 +2214,7 @@ export class InputController {
 		// The input hook can outlast the stream. Like Enter, opt into rejection if
 		// Esc cancels the fresh prompt before admission, without rerunning the hook.
 		this.ctx.editor.addToHistory(text);
-		const cleared = this.#clearFollowUpComposer(draft, pendingImages);
+		this.#clearFollowUpComposer(draft, pendingImages);
 		let accepted = false;
 		try {
 			await this.ctx.withLocalSubmission(
@@ -2230,9 +2230,22 @@ export class InputController {
 			);
 		} catch (error) {
 			if (!accepted && error instanceof Error && error.name === "PromptPreflightCancelledError") {
-				if (cleared && this.ctx.sessionManager.getSessionId() === submittedSessionId) {
+				if (this.ctx.sessionManager.getSessionId() === submittedSessionId) {
 					const { originalDraft, imageSlots } = extensionResult;
-					restorePreflightDraft(this.ctx, { text, images, originalDraft, imageSlots });
+					// Alt+Enter leaves the draft editable during the hook. A replacement may
+					// still share the original slots, even after the attachment array changed.
+					const current = this.ctx.editor.getText();
+					const originals = originalDraft ? originalDraft.images : images;
+					const missingImage = originals?.some((image, index) => {
+						const slot = imageSlots?.[index] ?? index + 1;
+						const live = this.ctx.pendingImages[slot - 1];
+						return live?.data !== image.data || live?.mimeType !== image.mimeType;
+					});
+					if (missingImage) {
+						restorePreflightDraft(this.ctx, { text, images, originalDraft, imageSlots });
+					} else if (current.trim() !== draft) {
+						this.ctx.editor.setText([draft, current].filter(Boolean).join("\n\n"));
+					}
 					this.ctx.updateEditorBorderColor();
 					this.ctx.ui.requestRender();
 				}
@@ -2553,11 +2566,10 @@ export class InputController {
 	 * extension can take a while, and the user may type a new draft or attach another image in
 	 * the meantime; that newer state must survive.
 	 */
-	#clearFollowUpComposer(draft: string, pendingImages: InteractiveModeContext["pendingImages"]): boolean {
-		if (!this.#composerStillHolds(draft, pendingImages)) return false;
+	#clearFollowUpComposer(draft: string, pendingImages: InteractiveModeContext["pendingImages"]): void {
+		if (!this.#composerStillHolds(draft, pendingImages)) return;
 		this.ctx.editor.setText("");
 		this.ctx.pendingImages = [];
-		return true;
 	}
 
 	/**
