@@ -2368,6 +2368,7 @@ export class InputController {
 
 		// The input hook can outlast the stream. Like Enter, opt into rejection if
 		// Esc cancels the fresh prompt before admission, without rerunning the hook.
+		// Another prompt may not be streaming yet: stay a follow-up, so this one queues behind it.
 		this.ctx.editor.addToHistory(text);
 		this.#clearFollowUpComposer(draft, pendingImages);
 		let accepted = false;
@@ -2376,14 +2377,18 @@ export class InputController {
 				text,
 				() =>
 					this.ctx.session.prompt(text, {
+						streamingBehavior: "followUp",
 						images,
+						followUpQueuePolicy: "sequential",
 						...(rewrittenSkillCandidate ? { inputRewritten: true } : {}),
+						onPendingSubmissionChange: () => this.#refreshPendingSubmissions(),
 						onPreflightAccepted: () => {
 							accepted = true;
 						},
 					}),
 				{ imageCount: images?.length ?? 0 },
 			);
+			this.#refreshPendingSubmissions();
 		} catch (error) {
 			if (!accepted && error instanceof Error && error.name === "PromptPreflightCancelledError") {
 				if (
