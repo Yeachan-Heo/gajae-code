@@ -131,13 +131,9 @@ async function runFixture(scenario: "complete" | "dispose-in-flight") {
 		await auth.set("fixture", { type: "api_key", key: "fixture-key" });
 		await fs.mkdir(path.join(root, "tmp"), { mode: 0o700 });
 		const env = createFixtureBrokerEnvironment(root, agentDir);
-		// Linux service runners need the user bus to establish the isolated tmux scope.
-		if (process.platform === "linux") {
-			for (const name of ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] as const) {
-				const value = process.env[name];
-				if (value !== undefined) env[name] = value;
-			}
-		}
+		// Exercise a real headless child independently of the runner's tmux and
+		// systemd installation. Managed launches have separate effect-marker tests.
+		env.GJC_TMUX_COMMAND = path.join(root, "missing-tmux");
 		fixture = await startFixtureBrokerWithLeaseForTest({ agentDir, env });
 		const live = async (id: string) =>
 			(await new SessionIndex(agentDir).open())
