@@ -11,6 +11,8 @@ const inventoryPath = process.env.GJC_SDK_OPERATION_INVENTORY
 
 /** Reviewed seams deliberately excluded from the public SDK operation surface. */
 const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
+	"agent_session:waitForModelSelection": "internal selection barrier, not an independent SDK operation",
+	"agent_session:beginSkillSelectionWait": "interactive skill draft ownership during selection, not an SDK operation",
 	"agent_session:prepareCloseIfIdle":
 		"internal Broker-authorized idle close admission fence; not an independent public SDK operation",
 	"agent_session:getSdkPermissionProvider":
@@ -62,6 +64,8 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 	"slash_command:drop": "visual/local-only command, not a user-facing SDK control seam",
 	"slash_command:contribute-pr": "visual/local-only command, not a user-facing SDK control seam",
 	"slash_command:btw": "visual/local-only command, not a user-facing SDK control seam",
+	"slash_command:fresh-audit":
+		"explicit user-invoked audit command; SDK hosts reuse the exported fresh-audit runtime helpers, no SDK control operation in this slice",
 	"slash_command:btw-handoff":
 		"hands the local TUI /btw panel to the main session; the panel exists only in interactive mode, not a user-facing SDK control seam",
 	"slash_command:debug": "visual/local-only command, not a user-facing SDK control seam",
@@ -155,6 +159,10 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 	"agent_session:getDeepInterviewAskStage":
 		"internal AskTool schema-selection accessor, not a user-facing SDK control seam",
 	"agent_session:peekQueueInvoker": "internal accessor/plumbing, not a user-facing control seam",
+	"agent_session:collectQueuedMessages":
+		"internal TUI compaction-flush queue ownership tracking, not a user-facing SDK control seam",
+	"agent_session:dropQueuedUserInput":
+		"internal TUI compaction-flush queue rollback, not a user-facing SDK control seam",
 	"agent_session:peekStandingResolveHandler": "internal accessor/plumbing, not a user-facing control seam",
 	"agent_session:setStandingResolveHandler": "internal accessor/plumbing, not a user-facing control seam",
 	"agent_session:buildForkContextSeed": "internal accessor/plumbing, not a user-facing control seam",

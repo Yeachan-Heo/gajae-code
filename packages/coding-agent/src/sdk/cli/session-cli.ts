@@ -1842,10 +1842,19 @@ async function runLiveTail(
 	// evidence.
 	const seenTranscript = new Set<string>();
 	const seenEvents = new Set<string>();
+	// Older hosts omit revision. Match those frames before either path stamps
+	// them: attachment and saved-cursor replay can observe different checkpoints.
+	const seenRevisionless = new Set<string>();
+	const firstDelivery = (item: SdkTailItemV1): boolean => {
+		if (item.revision !== undefined || typeof classifyTailPosition(item) !== "object") return true;
+		const key = `${item.kind}\u0000${item.generation}\u0000${item.seq}`;
+		if (seenRevisionless.has(key)) return false;
+		seenRevisionless.add(key);
+		return true;
+	};
 	const liveRevisionBuffer = new TailRevisionBuffer();
 	let checkpoint: SdkCheckpointRecordV1 | undefined;
 	let transcriptCheckpoint: SdkCheckpointRecordV1 | undefined;
-	let eventReplayCheckpoint: SdkCheckpointRecordV1 | undefined;
 	let gap: SdkRetentionGapV1 | undefined;
 	let liveReason: TailExitReason | undefined;
 	let resolveLive: ((reason: TailExitReason) => void) | undefined;
@@ -1927,7 +1936,7 @@ async function runLiveTail(
 		if (!acceptingLiveFrames) return;
 		if (attachment.sessionId !== sessionId) return;
 		const item = tailItemFromRouterFrame(frame);
-		if (!item) return;
+		if (!item || !firstDelivery(item)) return;
 		try {
 			applyLifecycle(mergeEventTailItems(eventItems, seenEvents, liveRevisionBuffer.push(item), include));
 		} catch (error) {
@@ -1961,7 +1970,6 @@ async function runLiveTail(
 			const extraction = extractCheckpoint(checkpointResponse);
 			checkpoint = extraction.record;
 			transcriptCheckpoint = checkpoint;
-			eventReplayCheckpoint = checkpoint;
 			gap = extraction.gap;
 			if (checkpoint !== undefined)
 				applyLifecycle(
@@ -1984,7 +1992,7 @@ async function runLiveTail(
 			// rows that carry tool calls and interim assistant text.
 			let cursor = extraction.cursor;
 			if (args.cursor !== undefined) {
-				if (cursor === undefined)
+				if (cursor === undefined || checkpoint === undefined)
 					throw new SdkSessionCliError(
 						"unavailable",
 						"The host did not return the exchanged checkpoint needed to resume this tail.",
@@ -2040,7 +2048,6 @@ async function runLiveTail(
 					}
 					cursor = pagingCursor;
 					transcriptCheckpoint = pagingCheckpoint;
-					eventReplayCheckpoint = pagingCheckpoint;
 					applyLifecycle(
 						mergeEventTailItems(
 							eventItems,
@@ -2052,7 +2059,6 @@ async function runLiveTail(
 				} else {
 					cursor = exchangedCursor;
 					transcriptCheckpoint = checkpoint;
-					eventReplayCheckpoint = checkpoint;
 				}
 			}
 			const transcriptStart = transcriptItems.length;
@@ -2097,9 +2103,10 @@ async function runLiveTail(
 				sessionId,
 				{
 					type: "event_replay",
-					...(eventReplayCheckpoint === undefined
+					// A fresh transcript snapshot does not acknowledge any events for the caller.
+					...(checkpoint === undefined
 						? {}
-						: { sinceGeneration: eventReplayCheckpoint.generation, sinceSeq: eventReplayCheckpoint.seq }),
+						: { sinceGeneration: checkpoint.generation, sinceSeq: checkpoint.seq }),
 				},
 				attachment.generation,
 				attachment,
@@ -2107,7 +2114,7 @@ async function runLiveTail(
 			);
 			throwResponseFailure(replayResponse);
 			const replay = object(replayResponse) ?? {};
-			const replayGap = eventGapToRetentionGap(replay.gap, replay, eventReplayCheckpoint);
+			const replayGap = eventGapToRetentionGap(replay.gap, replay, transcriptCheckpoint);
 			if (replayGap !== undefined) {
 				gap = replayGap;
 				if (args.strict === true)
@@ -2132,23 +2139,25 @@ async function runLiveTail(
 					raw.seq,
 				);
 			}
-			const replayItems = rawEvents.map(event => {
+			const replayItems: SdkTailItemV1[] = [];
+			for (const event of rawEvents) {
 				const it = toTailItemV1(event, { kind: "event" });
-				if (it.revision === undefined && eventReplayCheckpoint?.revision !== undefined)
-					it.revision = eventReplayCheckpoint.revision;
-				return it;
-			});
+				if (!firstDelivery(it)) continue;
+				if (it.revision === undefined && transcriptCheckpoint?.revision !== undefined)
+					it.revision = transcriptCheckpoint.revision;
+				replayItems.push(it);
+			}
 			applyLifecycle(mergeEventTailItems(eventItems, seenEvents, replayItems, include));
 			if (malformed !== undefined) throw malformed;
-			if (eventReplayCheckpoint !== undefined) {
+			if (transcriptCheckpoint !== undefined) {
 				const checkpointKey = {
-					revision: eventReplayCheckpoint.revision,
-					generation: eventReplayCheckpoint.generation,
-					seq: eventReplayCheckpoint.seq,
+					revision: transcriptCheckpoint.revision,
+					generation: transcriptCheckpoint.generation,
+					seq: transcriptCheckpoint.seq,
 				};
 				if (turnStateKey === undefined || compareTailSeqKeys(checkpointKey, turnStateKey) >= 0) {
 					turnStateKey = checkpointKey;
-					turnIdle = eventReplayCheckpoint.idle;
+					turnIdle = transcriptCheckpoint.idle;
 				}
 			}
 			if (liveReason === undefined && args.untilIdle === true && turnIdle) liveReason = "idle";

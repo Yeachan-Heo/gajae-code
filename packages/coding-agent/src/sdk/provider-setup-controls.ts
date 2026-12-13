@@ -1,4 +1,5 @@
 import {
+	credentialMatchesOrigin,
 	getBundledProviders,
 	getEnvApiKey,
 	getOAuthProviders,
@@ -59,6 +60,12 @@ export interface ProviderPresetSummary {
 	provider: string;
 	/** models.yml already has this provider; adding again needs `replace: true`. */
 	configured: boolean;
+	/**
+	 * The address models.yml holds for the provider, without userinfo, query or fragment (as
+	 * `provider.endpoint.get` returns it), so a client can prefill a preset that takes `baseUrl`.
+	 * Null when the provider is not configured or its entry has no usable address.
+	 */
+	configuredBaseUrl: string | null;
 }
 
 export type ProviderEndpointSource = "models.yml" | "env" | "default";
@@ -456,11 +463,11 @@ export class ProviderSetupControls {
 	 * fails or prints nothing counts as no key. Runs every unresolved command row once; never call
 	 * this while holding the models.yml lock (use {@link #storedKeyResolvedBeforeLock} there).
 	 */
-	async #storedKeyResolves(provider: string): Promise<boolean> {
+	async #storedKeyResolves(provider: string, baseUrl: string): Promise<boolean> {
 		if (this.#storedKeyRows(provider).length === 0) return false;
-		if (this.#storedKeyResolvedBeforeLock(provider)) return true;
-		await this.#session.modelRegistry.authStorage.resolveStoredApiKeys(provider);
-		return this.#storedKeyResolvedBeforeLock(provider);
+		if (this.#storedKeyResolvedBeforeLock(provider, baseUrl)) return true;
+		await this.#session.modelRegistry.authStorage.resolveStoredApiKeys(provider, baseUrl);
+		return this.#storedKeyResolvedBeforeLock(provider, baseUrl);
 	}
 
 	/**
@@ -468,9 +475,18 @@ export class ProviderSetupControls {
 	 * resolution done before the lock) to yield a key. Runs no command. A row changed or added
 	 * since then has no known result and counts as no key, so the decision errs toward refusing.
 	 */
-	#storedKeyResolvedBeforeLock(provider: string): boolean {
+	#storedKeyResolvedBeforeLock(provider: string, baseUrl: string): boolean {
 		const auth = this.#session.modelRegistry.authStorage;
-		return this.#storedKeyRows(provider).some(id => auth.getStoredApiKeyUsability(provider, id) === true);
+		const storageProvider = resolveOAuthStorageProvider(provider);
+		return auth
+			.exportSnapshot()
+			.credentials.some(
+				row =>
+					row.provider === storageProvider &&
+					row.credential.type === "api_key" &&
+					credentialMatchesOrigin(row.credential, baseUrl) &&
+					auth.getStoredApiKeyUsability(provider, row.id) === true,
+			);
 	}
 
 	/**
@@ -506,13 +522,13 @@ export class ProviderSetupControls {
 		return !pastedKey && (savedSends || this.#ambientKey(provider));
 	}
 
-	/** The refusal of an unconfirmed move; the caller confirms with `keepStoredKey: true`. */
+	/** Confirming a move does not change a stored key's origin binding. */
 	#moveRefusal(): ProviderSetupError {
 		return new ProviderSetupError(
 			"credential_rebind_required",
 			this.#brokerStore()
 				? "Keys from a credential broker can't be checked when a provider's address changes. Confirm that any key it has should also be used with the new address."
-				: "This provider has a key for its current address. Confirm that the key should also be used with the new address.",
+				: "This provider has a key for its current address. Confirm the address change. If the key is bound to the old address, save a key for the new address.",
 		);
 	}
 
@@ -588,6 +604,9 @@ export class ProviderSetupControls {
 				keyStored,
 				provider: preset.providerId,
 				configured: Object.hasOwn(configured, preset.providerId),
+				configuredBaseUrl: Object.hasOwn(configured, preset.providerId)
+					? (displayUrl(configured[preset.providerId]?.baseUrl) ?? null)
+					: null,
 			};
 		});
 	}
@@ -656,15 +675,23 @@ export class ProviderSetupControls {
 		}
 		if (!this.#current()) return { catalogRefreshed: false, catalogStatus: "unreachable" };
 		if (registry.getError()?.id === "models") return { catalogRefreshed: false, catalogStatus: "config_error" };
-		// A fetch failure is recorded as discovery state, not thrown. Providers discovered through
-		// their bundled descriptor keep no state; for them a listed model is the evidence.
+		// A fetch failure is recorded as discovery state, not thrown. Providers discovered through their
+		// bundled descriptor keep no state: only a fetch from the configured endpoint is a refresh, as
+		// bundled entries or a stale cached catalog would list models after a failed one too.
 		const state = registry.getProviderDiscoveryState(provider);
-		const catalogStatus = state
-			? DISCOVERY_CATALOG_STATUS[state.status]
-			: registry.getAll(this.#credentialSessionId).some(model => model.provider === provider)
-				? undefined
-				: "empty";
+		const catalogStatus = state ? DISCOVERY_CATALOG_STATUS[state.status] : this.#descriptorCatalogStatus(provider);
 		return catalogStatus ? { catalogRefreshed: false, catalogStatus } : { catalogRefreshed: true };
+	}
+
+	#descriptorCatalogStatus(provider: string): ProviderCatalogStatus | undefined {
+		const registry = this.#session.modelRegistry;
+		const listed = registry.getAll(this.#credentialSessionId).some(model => model.provider === provider);
+		const discovery = registry.getDescriptorDiscoveryResult(provider);
+		// No descriptor: nothing is fetched, and the provider's own models are its catalog.
+		if (!discovery) return listed ? undefined : "empty";
+		// `empty` only after a response that listed no usable model.
+		if (discovery.fetched) return discovery.modelCount > 0 && listed ? undefined : "empty";
+		return listed ? "stale" : "unreachable";
 	}
 
 	/**
@@ -775,7 +802,7 @@ export class ProviderSetupControls {
 				await this.#session.modelRegistry.authStorage.reloadFresh();
 				// The kept key is checked against persisted state here, not the pre-lock read.
 				// Resolved before the lock; here only re-check, never run a key command under the lock.
-				if (setup.keepStoredKey && !this.#storedKeyResolvedBeforeLock(provider))
+				if (setup.keepStoredKey && !this.#storedKeyResolvedBeforeLock(provider, baseUrl))
 					invalid("This preset needs an API key.");
 				const replaced = current.providers?.[provider];
 				// A keyless preset saves its env reference, which then sends that variable's key.
@@ -821,13 +848,14 @@ export class ProviderSetupControls {
 		if (preset.parameterized && !baseUrl) invalid("This preset needs your server's address.");
 		if (!preset.parameterized && baseUrl) invalid("This preset uses a fixed address.");
 		// Without a new key, keys already stored for the provider keep being used, untouched.
-		const keepStoredKey = !apiKey && (await this.#storedKeyResolves(preset.providerId));
+		const effectiveBaseUrl = baseUrl ?? preset.baseUrl ?? invalid("This preset needs your server's address.");
+		const keepStoredKey = !apiKey && (await this.#storedKeyResolves(preset.providerId, effectiveBaseUrl));
 		if (!apiKey && !keepStoredKey && !$rotatingCredentialEnv(preset.apiKeyEnv)?.trim())
 			invalid("This preset needs an API key.");
 		return this.#add(
 			preset.providerId,
 			optionalBoolean(input.replace),
-			baseUrl ?? preset.baseUrl ?? "",
+			effectiveBaseUrl,
 			{ preset: preset.id, apiKey, keepStoredKey, baseUrl },
 			optionalBoolean(input.keepStoredKey),
 		);
@@ -900,7 +928,7 @@ export class ProviderSetupControls {
 		const keepStoredKey = optionalBoolean(input.keepStoredKey);
 		// Resolve every stored key command before taking the lock; inside it nothing runs and a row
 		// added or changed since then counts as no key.
-		if (spec.keyless) await this.#storedKeyResolves(provider);
+		if (spec.keyless) await this.#storedKeyResolves(provider, baseUrl);
 		this.#assertCurrent();
 		let refuseMove: (() => void) | undefined;
 		let recheckKeyless: (() => void) | undefined;
@@ -953,7 +981,7 @@ export class ProviderSetupControls {
 						literalKeyResolves(next.apiKey) ||
 						Boolean(next.apiKeyEnv && $rotatingCredentialEnv(next.apiKeyEnv)?.trim()) ||
 						(this.#hasStoredKey(provider)
-							? this.#storedKeyResolvedBeforeLock(provider) ||
+							? this.#storedKeyResolvedBeforeLock(provider, baseUrl) ||
 								(!auth.hasAnyCredentialPin(provider) && this.#ambientKey(provider))
 							: auth.hasAuth(provider, this.#credentialSessionId, {
 									owner: registry.getAuthStorageOwner(),

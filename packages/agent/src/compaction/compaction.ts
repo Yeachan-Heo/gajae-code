@@ -1697,6 +1697,8 @@ export async function compact(
 	);
 
 	if (isSplitTurn && turnPrefixMessages.length > 0) {
+		// With no new history to summarize, the previous summary is still the history: it
+		// carries earlier goals and the recorded user language the prefix cannot see.
 		const runHistorySummary = () =>
 			messagesToSummarize.length > 0
 				? generateSummary(
@@ -1709,7 +1711,7 @@ export async function compact(
 						previousSummary,
 						summaryOptions,
 					)
-				: Promise.resolve("No prior history.");
+				: Promise.resolve(previousSummary ?? "No prior history.");
 		const runTurnPrefixSummary = () =>
 			generateTurnPrefixSummary(turnPrefixMessages, model, settings.reserveTokens, apiKey, signal, summaryOptions);
 

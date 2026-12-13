@@ -33,6 +33,7 @@ type PromptOpts =
 	| {
 			streamingBehavior?: "steer" | "followUp";
 			followUpQueuePolicy?: "respect-mode" | "sequential";
+			onPreflightAccepted?: () => void;
 	  }
 	| undefined;
 type FollowUpOpts = { followUpQueuePolicy?: "respect-mode" | "sequential" } | undefined;
@@ -156,8 +157,16 @@ describe("issue #825: steer preview stuck after compaction", () => {
 		fake.session.isBashRunning = false;
 		await Bun.sleep(150);
 		expect(ctx.compactionQueuedMessages).toEqual([]);
+		// The first replayed prompt opts into rejection if its preflight is cancelled.
 		expect(fake.promptCalls).toEqual([
-			{ text: "after bash", opts: { streamingBehavior: "followUp", followUpQueuePolicy: "sequential" } },
+			{
+				text: "after bash",
+				opts: {
+					streamingBehavior: "followUp",
+					followUpQueuePolicy: "sequential",
+					onPreflightAccepted: expect.any(Function),
+				},
+			},
 		]);
 	});
 	test("AgentBusyError on flush leaves the steer message in the session queue (submittable on next turn)", async () => {
@@ -231,7 +240,11 @@ describe("issue #825: steer preview stuck after compaction", () => {
 		expect(fake.promptCalls).toEqual([
 			{
 				text: "first explicit queue",
-				opts: { streamingBehavior: "followUp", followUpQueuePolicy: "sequential" },
+				opts: {
+					streamingBehavior: "followUp",
+					followUpQueuePolicy: "sequential",
+					onPreflightAccepted: expect.any(Function),
+				},
 			},
 		]);
 		expect(fake.followUpCalls).toEqual([

@@ -908,9 +908,27 @@ export class Settings implements NotificationSettingsReader {
 	 *
 	 * Used by `gjc customize doctor` to honor the read-only product contract.
 	 */
-	static loadReadonly(options: { cwd?: string; agentDir?: string }): Promise<Settings> {
+	static async loadReadonly(options: {
+		cwd?: string;
+		agentDir?: string;
+		readLegacyDisabledProviders?: () => Promise<string[]>;
+	}): Promise<Settings> {
 		const instance = new Settings({ ...options, readonly: true });
-		return instance.#load();
+		await instance.#load();
+		// Mirror the absent-only database merge beneath project settings. An
+		// explicit empty array in config.yml also supersedes the legacy row.
+		if (
+			options.readLegacyDisabledProviders &&
+			!instance.#futureSchemaVersion &&
+			!Object.hasOwn(instance.#global, "disabledProviders")
+		) {
+			const providers = await options.readLegacyDisabledProviders();
+			if (providers.length) {
+				instance.#global.disabledProviders = providers;
+				instance.#rebuildMerged();
+			}
+		}
+		return instance;
 	}
 
 	/**
