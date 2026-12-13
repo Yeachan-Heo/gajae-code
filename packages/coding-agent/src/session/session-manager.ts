@@ -3372,6 +3372,7 @@ export function buildSessionContext(
 	leafId?: string | null,
 	byId?: Map<string, SessionEntry>,
 	sessionIdentityNamespace = "legacy-session",
+	resolveClearRoot?: () => string | null,
 ): SessionContext {
 	// Build uuid index if not available
 	if (!byId) {
@@ -3442,6 +3443,8 @@ export function buildSessionContext(
 
 	// Extract settings and find compaction
 	const root = path[0];
+	// Cold paths can start with synthetic settings or at a compaction boundary.
+	// Resolve the real branch root only when an IRC row needs provenance.
 	const clearRootId = root?.type === "custom" && root.customType === "context_clear" ? root.id : null;
 	let thinkingLevel: string | undefined = "off";
 	let serviceTier: ServiceTier | undefined;
@@ -3575,8 +3578,11 @@ export function buildSessionContext(
 					? details.observationId
 					: `session:${sessionIdentityNamespace}:entry:${entry.id}`;
 			// A recovered delivery ID identifies the row. Only a recorded root proves its origin.
-			const transcriptOnly =
-				clearRootId !== null && isIrcExchangeType(entry.customType) && details?.snapshotClearRootId !== clearRootId;
+			let transcriptOnly = false;
+			if (isIrcExchangeType(entry.customType)) {
+				const activeRootId = resolveClearRoot ? resolveClearRoot() : clearRootId;
+				transcriptOnly = activeRootId !== null && details?.snapshotClearRootId !== activeRootId;
+			}
 			const message = createCustomMessage(
 				entry.customType,
 				entry.content,
@@ -14620,6 +14626,7 @@ export class SessionManager {
 				this.#leafId,
 				undefined,
 				this.#sessionId,
+				() => this.getContextClearRootId(),
 			);
 		}
 		runtime.shadowParityCheckCount++;
@@ -22471,7 +22478,9 @@ export class SessionManager {
 			}
 			detachedEntries = [...providerStateEntries, ...providerEntries];
 		}
-		const builtContext = buildSessionContext(detachedEntries, this.#leafId, undefined, this.#sessionId);
+		const builtContext = buildSessionContext(detachedEntries, this.#leafId, undefined, this.#sessionId, () =>
+			this.getContextClearRootId(),
+		);
 		const oversized = jsonLikeValueExceedsCacheLimit(builtContext, materializedCacheMaxBytes());
 		if (oversized) {
 			this.#holdMaterializedCachesWeakly();
