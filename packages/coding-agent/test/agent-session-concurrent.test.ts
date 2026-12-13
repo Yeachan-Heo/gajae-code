@@ -18,7 +18,8 @@ import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { TtsrManager } from "@gajae-code/coding-agent/export/ttsr";
 import type { ExtensionRunner } from "@gajae-code/coding-agent/extensibility/extensions/runner";
 import { submitInteractiveInput } from "@gajae-code/coding-agent/main";
-import type { SubmittedUserInput } from "@gajae-code/coding-agent/modes/types";
+import { InputController } from "@gajae-code/coding-agent/modes/controllers/input-controller";
+import type { InteractiveModeContext, SubmittedUserInput } from "@gajae-code/coding-agent/modes/types";
 import type { QueuedInputSubmission } from "@gajae-code/coding-agent/sdk";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
@@ -341,6 +342,49 @@ describe("AgentSession concurrent prompt guard", () => {
 		// Cleanup
 		await session.abort();
 		await firstPrompt.catch(() => {}); // Ignore abort error
+	});
+
+	it("queues a follow-up submitted before the previous prompt is streaming", async () => {
+		await createSession(stream =>
+			stream.push({ type: "done", reason: "stop", message: createAssistantMessage("ok") }),
+		);
+		let draft = "second";
+		const ctx = {
+			session,
+			sessionManager: {
+				getSessionName: () => "named",
+				getSessionId: () => session.sessionManager.getSessionId(),
+				getBranchGeneration: () => 0,
+			},
+			editor: {
+				getText: () => draft,
+				setText: (text: string) => {
+					draft = text;
+				},
+				addToHistory: vi.fn(),
+			},
+			hasActiveBtw: () => false,
+			ui: { requestRender: vi.fn() },
+			pendingImages: [],
+			withLocalSubmission: async (_text: string, submit: () => Promise<void>) => submit(),
+			updatePendingMessagesDisplay: vi.fn(),
+			updateEditorBorderColor: vi.fn(),
+			showStatus: vi.fn(),
+			showError: vi.fn(),
+		} as unknown as InteractiveModeContext;
+
+		const first = session.prompt("first");
+		expect(session.isStreaming).toBe(false);
+		await new InputController(ctx).handleFollowUp();
+		await first;
+		await session.waitForIdle();
+
+		expect(draft).toBe("");
+		const sent = session.agent.state.messages.filter(message => message.role === "user");
+		expect(sent.map(message => JSON.stringify(message.content))).toEqual([
+			expect.stringContaining("first"),
+			expect.stringContaining("second"),
+		]);
 	});
 
 	it("aborts stalled API-key preflight, returns the submission for retry, and accepts the next prompt", async () => {

@@ -32,6 +32,7 @@ import { getMarkdownTheme, getSymbolTheme, theme } from "../../modes/theme/theme
 import {
 	clearInteractiveActivityLoaders,
 	type InteractiveModeContext,
+	manualCommandEscapeHandlers,
 	stopInteractiveActivityIndicator,
 	suspendInteractiveActivityIndicator,
 } from "../../modes/types";
@@ -380,6 +381,8 @@ function ghShareChildEnv(trustedPath: string, env: NodeJS.ProcessEnv = process.e
 }
 
 export class CommandController {
+	#commandEscapeScopes = new Set<{ onEscape: () => void; previous: InteractiveModeContext["editor"]["onEscape"] }>();
+
 	constructor(private readonly ctx: InteractiveModeContext) {}
 
 	openInBrowser(urlOrPath: string): void {
@@ -1580,22 +1583,13 @@ export class CommandController {
 		customInstructionsOrOptions?: string | CompactOptions,
 		isAuto = false,
 	): Promise<CompactionOutcome> {
-		const releaseActivityIndicator = suspendInteractiveActivityIndicator(this.ctx);
-
-		const originalOnEscape = this.ctx.editor.onEscape;
-		// InputController owns queue restoration and the full user-interrupt fence.
-
+		const session = this.ctx.session;
 		this.ctx.chatContainer.addChild(new Spacer(1));
 		const label = isAuto ? "Auto-compacting context... (esc to cancel)" : "Compacting context... (esc to cancel)";
-		const compactingLoader = new Loader(
-			this.ctx.ui,
-			spinner => theme.fg("accent", spinner),
-			text => theme.fg("muted", text),
-			label,
-			getSymbolTheme().spinnerFrames,
-		);
-		this.ctx.statusContainer.addChild(compactingLoader);
-		this.ctx.ui.requestRender();
+		// Bypass older command scopes, not the editor's queue restoration and interrupt fence.
+		const oldest = this.#commandEscapeScopes.values().next().value;
+		const interrupt = oldest ? oldest.previous : this.ctx.editor.onEscape;
+		const releaseLoader = this.#showCancelableCommandLoader(label, () => interrupt?.());
 
 		let outcome: CompactionOutcome = "ok";
 		try {
@@ -1604,7 +1598,7 @@ export class CommandController {
 				customInstructionsOrOptions && typeof customInstructionsOrOptions === "object"
 					? customInstructionsOrOptions
 					: undefined;
-			await this.ctx.session.compact(instructions, options);
+			await session.compact(instructions, options);
 			if (this.ctx.isStopped?.()) return outcome;
 
 			this.ctx.rebuildChatFromMessages("reconcile-same-transcript");
@@ -1620,15 +1614,44 @@ export class CommandController {
 				this.ctx.showError(`Compaction failed: ${operatorErrorMessage(error, String(error))}`);
 			}
 		} finally {
-			compactingLoader.stop();
-			if (!this.ctx.isStopped?.()) {
-				this.ctx.statusContainer.clear();
-				this.ctx.editor.onEscape = originalOnEscape;
-			}
-			releaseActivityIndicator();
+			releaseLoader();
 		}
 		await this.ctx.flushCompactionQueue({ willRetry: false });
 		return outcome;
+	}
+
+	#showCancelableCommandLoader(label: string, onEscape: () => void): () => void {
+		const { editor, statusContainer, ui } = this.ctx;
+		const loader = new Loader(
+			ui,
+			spinner => theme.fg("accent", spinner),
+			text => theme.fg("muted", text),
+			label,
+			getSymbolTheme().spinnerFrames,
+		);
+		const releaseActivityIndicator = suspendInteractiveActivityIndicator(this.ctx);
+		const scope = { onEscape, previous: editor.onEscape };
+		this.#commandEscapeScopes.add(scope);
+		editor.onEscape = onEscape;
+		statusContainer.addChild(loader);
+		ui.requestRender();
+
+		return () => {
+			loader.stop();
+			this.#commandEscapeScopes.delete(scope);
+			manualCommandEscapeHandlers.delete(onEscape);
+			// A newer command may still own Escape. Let it restore this scope's predecessor, not a stale callback.
+			for (const remaining of this.#commandEscapeScopes) {
+				if (remaining.previous === onEscape) remaining.previous = scope.previous;
+			}
+			const stopped = this.ctx.isStopped?.();
+			if (!stopped) {
+				if (editor.onEscape === onEscape) editor.onEscape = scope.previous;
+				statusContainer.removeChild(loader);
+			}
+			releaseActivityIndicator();
+			if (!stopped) ui.requestRender();
+		};
 	}
 
 	async handleHandoffCommand(customInstructions?: string): Promise<void> {
@@ -1733,21 +1756,14 @@ export class CommandController {
 			return;
 		}
 
-		const releaseActivityIndicator = suspendInteractiveActivityIndicator(this.ctx);
 		const abortController = new AbortController();
-		const originalOnEscape = this.ctx.editor.onEscape;
-		this.ctx.editor.onEscape = () => {
-			abortController.abort();
-		};
-		const auditLoader = new Loader(
-			this.ctx.ui,
-			spinner => theme.fg("accent", spinner),
-			text => theme.fg("muted", text),
+		// Compaction must still go through InputController's queue restoration and interrupt fence.
+		const cancelAudit = () => abortController.abort();
+		manualCommandEscapeHandlers.add(cancelAudit);
+		const releaseLoader = this.#showCancelableCommandLoader(
 			"Running fresh audit with an isolated critic… (esc to cancel)",
-			getSymbolTheme().spinnerFrames,
+			cancelAudit,
 		);
-		this.ctx.statusContainer.addChild(auditLoader);
-		this.ctx.ui.requestRender();
 
 		let audit: FreshAuditResult;
 		try {
@@ -1766,12 +1782,7 @@ export class CommandController {
 			}
 			return;
 		} finally {
-			auditLoader.stop();
-			if (!this.ctx.isStopped?.()) {
-				this.ctx.statusContainer.clear();
-				this.ctx.editor.onEscape = originalOnEscape;
-			}
-			releaseActivityIndicator();
+			releaseLoader();
 		}
 		if (this.ctx.isStopped?.()) return;
 
@@ -1799,8 +1810,8 @@ export class CommandController {
 				return;
 			}
 			// The message reaches the agent's context before it is written to the transcript, so a
-			// failed send is reported as not shared only when the context did not gain it. A write
-			// failure the transcript latched refuses every later turn, so that share is not delivered.
+			// failed send is reported as not shared only when the context did not gain it. A latched
+			// write failure blocks turns, but the append may already be on disk.
 			const isShared = (message: (typeof session.messages)[number]) =>
 				message.role === "custom" &&
 				message.customType === FRESH_AUDIT_SHARED_MESSAGE_TYPE &&
@@ -1824,7 +1835,7 @@ export class CommandController {
 					this.ctx.showError(`Could not share ${audit.artifact}: ${reason}`);
 				} else if (session.sessionManager.getLatchedPersistenceFailure()) {
 					this.ctx.showError(
-						`Could not share ${audit.artifact}: the transcript failed to save it and now refuses new turns (${reason}). The audit stays at ${audit.artifact}.`,
+						`New turns are blocked. Persistence of the share for ${audit.artifact} is unconfirmed (${reason}). Check the transcript after reopening the session.`,
 					);
 				} else {
 					this.ctx.showError(
