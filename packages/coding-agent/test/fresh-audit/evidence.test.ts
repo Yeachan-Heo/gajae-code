@@ -1357,6 +1357,36 @@ describe("fresh-audit evidence bundle", () => {
 		return result.stdout.toString();
 	}
 
+	itInertGit(
+		"keeps small workspace evidence when ordinary index records exceed the stream budget",
+		async () => {
+			const dir = repo();
+			commit(dir);
+			const oid = gitIn(dir, "rev-parse", "HEAD").trim();
+			const blob = gitIn(dir, "rev-parse", "HEAD:a.txt").trim();
+			const rows = Array.from({ length: 10000 }, (_, i) => `100644 ${blob}\tgroup/${"x".repeat(170)}${i}\n`);
+			rows.push(`160000 ${oid}\tz-sub\n`);
+			const stdin = rows.join("");
+			expect(stdin.length).toBeGreaterThan(2 * 1024 * 1024);
+			const update = Bun.spawnSync(["git", "update-index", "--index-info"], { cwd: dir, stdin: Buffer.from(stdin) });
+			expect(update.exitCode, update.stderr.toString()).toBe(0);
+			gitIn(dir, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-qm", "large index");
+			const paths = rows.map(row => row.split("\t")[1]).join("");
+			const skip = Bun.spawnSync(["git", "update-index", "--skip-worktree", "--stdin"], {
+				cwd: dir,
+				stdin: Buffer.from(paths),
+			});
+			expect(skip.exitCode, skip.stderr.toString()).toBe(0);
+			expect(await collectWorkspaceState(dir)).toMatchObject({
+				kind: "git",
+				diff: "",
+				status: "",
+				excludedSubmodules: ["z-sub"],
+			});
+		},
+		30000,
+	);
+
 	itInertGit("refuses oversized Git diff stdout without capping non-inert reads", async () => {
 		const dir = repo();
 		commit(dir);

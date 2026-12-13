@@ -191,6 +191,8 @@ interface CommandOptions {
 	 * Disable trace output and prevent Git from replacing the child's stdio handles.
 	 */
 	readonly inertEnv?: boolean;
+	/** Filter NUL-delimited ls-files --stage output before counting retained bytes. */
+	readonly gitlinksOnly?: boolean;
 	readonly readOnly?: boolean;
 	readonly signal?: AbortSignal;
 	readonly stdin?: string | Uint8Array | ArrayBuffer | SharedArrayBuffer;
@@ -258,6 +260,35 @@ function formatCommandFailure(
 
 type GitPipeReader = import("node:stream/web").ReadableStreamDefaultReader<Uint8Array>;
 
+async function readGitlinkOutput(reader: GitPipeReader): Promise<string> {
+	// A clean checkout can have a multi-megabyte index listing. Retain only
+	// gitlinks, bounding both partial records and the combined result.
+	const decoder = new TextDecoder();
+	let pending = "";
+	let result = "";
+	let retained = 0;
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) {
+			if (pending || decoder.decode()) throw new Error("Incomplete Git index record.");
+			return result;
+		}
+		const text = pending + decoder.decode(value, { stream: true });
+		let start = 0;
+		for (let end = text.indexOf("\0"); end !== -1; end = text.indexOf("\0", start)) {
+			if (text.startsWith("160000 ", start)) {
+				const entry = text.slice(start, end + 1);
+				retained += Buffer.byteLength(entry);
+				if (retained > INERT_GIT_OUTPUT_LIMIT) throw new GitOutputLimitError();
+				result += entry;
+			}
+			start = end + 1;
+		}
+		pending = text.slice(start);
+		if (pending.length > INERT_GIT_OUTPUT_LIMIT) throw new GitOutputLimitError();
+	}
+}
+
 async function readInertGitOutput(reader: GitPipeReader): Promise<string> {
 	const decoder = new TextDecoder();
 	let bytes = 0;
@@ -312,7 +343,11 @@ async function runCommand(
 			if (!child.stdout || !child.stderr) throw new Error("Failed to capture git command output.");
 			stdoutReader = child.stdout.getReader();
 			stderrReader = child.stderr.getReader();
-			const output = Promise.all([readInertGitOutput(stdoutReader), readInertGitOutput(stderrReader), child.exited]);
+			const output = Promise.all([
+				options.gitlinksOnly ? readGitlinkOutput(stdoutReader) : readInertGitOutput(stdoutReader),
+				readInertGitOutput(stderrReader),
+				child.exited,
+			]);
 			signal?.addEventListener("abort", onAbort, { once: true });
 			if (signal?.aborted) onAbort();
 			const [stdout, stderr, exitCode] = await Promise.race([output, aborted.promise]);
@@ -1749,7 +1784,7 @@ export const ls = {
 	async inertGitlinks(cwd: string, pathspecs: readonly string[], signal?: AbortSignal): Promise<string[]> {
 		const options = await inertWorktreeOptions(cwd, { signal });
 		const args = ["ls-files", "--stage", "-z", "--full-name", "--no-recurse-submodules", "--", ...pathspecs];
-		const output = await runText(cwd, args, options);
+		const output = await runText(cwd, args, { ...options, gitlinksOnly: true });
 		const paths = new Set<string>();
 		for (const entry of output.split("\0")) {
 			const tab = entry.indexOf("\t");
