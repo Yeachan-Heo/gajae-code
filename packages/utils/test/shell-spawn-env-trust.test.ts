@@ -95,6 +95,8 @@ async function probeIn(cwd: string, autoload: boolean, inherited: Record<string,
 		if (value !== undefined) env[key] = value;
 	}
 	for (const key of HOOK_KEYS) delete env[key];
+	// A developer may export it, and an exported value wins over the project's.
+	delete env.GOCACHE;
 	// Keep user-owned env files (agent `.env`, `~/.env`, shell rc) out of the result.
 	env.HOME = tempDir();
 	env.GJC_CODING_AGENT_DIR = tempDir();
