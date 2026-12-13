@@ -8,6 +8,7 @@ import * as sandbox from "../../src/tools/confine-sandbox";
 import { runWithWorkspaceConfine } from "../../src/tools/path-utils";
 import { ReadTool } from "../../src/tools/read";
 import { WorkspaceConfinement } from "../../src/tools/workspace-confine";
+import { swapAfterCheck } from "../helpers/confine-swap";
 
 function text(result: { content: Array<{ type: string; text?: string }> }): string {
 	return result.content.map(part => (part.type === "text" ? (part.text ?? "") : "")).join("\n");
@@ -76,6 +77,23 @@ describe("confined directory read", () => {
 				read.execute("empty-directory", { path: "empty" }),
 			);
 			expect(text(empty)).toContain("(empty directory)");
+		},
+	);
+
+	it.skipIf(process.platform !== "darwin")(
+		"does not list an outside tree when the directory is swapped for a symlink after its path check",
+		async () => {
+			const { root, read } = await fixture();
+			const outside = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-directory-outside-")));
+			cleanup.push(outside);
+			await Bun.write(path.join(outside, "outside-secret.txt"), "secret\n");
+			const nested = path.join(root, "nested");
+			swapAfterCheck(nested, outside);
+			const output = await runWithWorkspaceConfine(WorkspaceConfinement.forRoot(root), () =>
+				read.execute("swapped-directory", { path: "nested" }),
+			).then(text, error => String(error));
+			expect(await fs.readlink(nested)).toBe(outside);
+			expect(output).not.toContain("outside-secret");
 		},
 	);
 });
