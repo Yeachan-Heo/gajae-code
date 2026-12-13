@@ -568,7 +568,7 @@ When GJC starts `gopls`, it drops the Go and cgo settings that the project `.env
 
 Bash tool commands still receive all of them. Values from the launching shell or a user-owned `.env` file still reach `gopls`, and so do settings saved with `go env -w`; as above, an exported value that the project `.env` repeats is dropped.
 
-This also covers a `gopls` that you start through a wrapper: the `gopls` entry in your LSP config, whatever its command, and any entry whose command or arguments name `gopls`, such as `go run golang.org/x/tools/gopls@latest`. Other Go-based servers keep the project's settings.
+This also covers a `gopls` that you start through a wrapper: the `gopls` entry in your LSP config, whatever its command, and any entry where the command or one whole argument is `gopls`, with or without a path or version, such as `go run golang.org/x/tools/gopls@latest`. For any other wrapper, use the `gopls` entry. Other Go-based servers keep the project's settings.
 
 **Module lookups.** These project settings may be what keeps private module paths away from Go's public servers:
 
