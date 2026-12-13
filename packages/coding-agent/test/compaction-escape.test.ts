@@ -261,7 +261,7 @@ async function runScenario(
 		lastEscapeTime: 0,
 		lastComposerClearEscapeTime: 0,
 		locallySubmittedUserSignatures: new Set(),
-		statusContainer: { addChild: noop, clear: noop },
+		statusContainer: { addChild: noop, removeChild: noop, clear: noop },
 		chatContainer: { addChild: noop },
 		statusLine: { invalidate: noop },
 		hasActiveBtw: () => false,
