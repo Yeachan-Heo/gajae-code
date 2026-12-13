@@ -1426,9 +1426,9 @@ type PromptAdmissionFence = {
 };
 type EagerTodoPrelude = { message: AgentMessage; toolChoice?: ToolChoice };
 type SkillPromptPrelude = {
+	enforcePlanModeDecision: boolean;
 	eagerTodoPrelude?: EagerTodoPrelude;
 	workflowIntentDiff?: WorkflowIntentDiff;
-	onQueued?: () => void;
 };
 type SkillInvocationOptions = Pick<
 	PromptOptions,
@@ -19116,7 +19116,6 @@ export class AgentSession {
 				const eagerTodoPrelude =
 					!busySubmission && !hasPendingUserDirective ? this.#createEagerTodoPrelude(text) : undefined;
 				const workflowIntentDiff = buildWorkflowIntentDiff(text) ?? undefined;
-				let skillQueued = false;
 				const skillOptions: SkillInvocationOptions = {
 					holdAwaitedJobs: options?.holdAwaitedJobs,
 					...(options?.onPreflightAccepted ? { onPreflightAccepted: options.onPreflightAccepted } : {}),
@@ -19137,22 +19136,13 @@ export class AgentSession {
 						: {}),
 					promptAdmissionFence,
 					promptPrelude: {
+						enforcePlanModeDecision: !options?.synthetic,
 						...(eagerTodoPrelude ? { eagerTodoPrelude } : {}),
 						...(workflowIntentDiff ? { workflowIntentDiff } : {}),
-						onQueued: () => {
-							skillQueued = true;
-						},
 					},
 				};
 				if (!options?.inputRewritten) this.#userPromptSkillInvocations.add(skillOptions);
 				await this.invokeSkill(invocation.skill.name, invocation.args, skillOptions);
-				// Preserve plan-mode enforcement for inline skill invocations (review P2 #7321).
-				// A queued (followUp/steer) skill has not run yet; the last assistant message belongs to the
-				// active predecessor turn, so enforcing here would judge the wrong turn. A follow-up sent
-				// while idle runs at once and is enforced like any other prompt.
-				if (!options?.synthetic && !skillQueued) {
-					await this.#enforcePlanModeToolDecision();
-				}
 				return;
 			}
 		}
@@ -19632,7 +19622,6 @@ export class AgentSession {
 						WORKFLOW_INTENT_DIFF_CUSTOM_TYPE,
 						options.promptPrelude.workflowIntentDiff,
 					);
-				options.promptPrelude?.onQueued?.();
 			} catch (error) {
 				queuedOwner?.cancel();
 				throw error;
@@ -19664,6 +19653,7 @@ export class AgentSession {
 				let activationSeed: WorkflowSkillActivationSeed | undefined;
 				let preflightCancelled = false;
 				let durableAcceptanceCompleted = false;
+				let skillTurnCompleted = false;
 				const commitAcceptance = async () => {
 					activationSeed = await this.#seedSkillPromptActiveStateSafely(customMessage);
 					await this.#syncSkillPromptActiveStateSafely(customMessage, true, activationSeed?.seeded !== true);
@@ -19699,8 +19689,15 @@ export class AgentSession {
 						resetRetryReplaySafety: true,
 						skipCompactionCheck: options?.skipCompactionCheck,
 					});
+					skillTurnCompleted = true;
+					// Run acceptance released admission. Start the reminder before yielding
+					// to skill cleanup, where a successor could replace the last assistant turn.
+					if (options?.promptPrelude?.enforcePlanModeDecision ?? isExplicitUserSkillPrompt(message)) {
+						this.#throwLatchedAppendRejection(undefined);
+						await this.#enforcePlanModeToolDecision();
+					}
 				} catch (error) {
-					if (isPromptPreflightCancelledError(error) || !durableAcceptanceCompleted) {
+					if (!skillTurnCompleted && (isPromptPreflightCancelledError(error) || !durableAcceptanceCompleted)) {
 						preflightCancelled = true;
 						await activationSeed?.rollback();
 					}
