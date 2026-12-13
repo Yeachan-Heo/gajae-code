@@ -194,4 +194,31 @@ describe("generateSummary request stays within the context window", () => {
 		expect(promptText).not.toContain("elided");
 		expect(maxTokens).toBe((16_384 - 4_096) / 2);
 	});
+
+	it("keeps the recorded user language when the previous summary is cut", async () => {
+		const captured = spyCompleteSimple();
+		// The language line sits in the middle, where a head-and-tail cut drops it.
+		const summary = [
+			"## Goal\nShip the fix",
+			"p".repeat(30_000),
+			"## Constraints & Preferences\n- User language: Korean",
+			"q".repeat(30_000),
+			"## Progress\n- Latest step",
+		].join("\n\n");
+		const messages: AgentMessage[] = [
+			{ role: "user", content: "u".repeat(30_000), timestamp: Date.now() },
+			makeAssistantMessage("a".repeat(30_000)),
+		];
+
+		await generateSummary(messages, MODEL, 2_000, "test-key", undefined, undefined, summary);
+
+		const promptText = (captured[0].messages[0].content as Array<{ type: "text"; text: string }>)[0].text;
+		const previous = promptText.slice(promptText.indexOf("<previous-summary>"));
+		expect(previous).toContain("characters of the previous summary elided");
+		expect(previous).toContain("- User language: Korean");
+		expect(previous).toContain("## Goal\nShip the fix");
+		expect(previous).toContain("- Latest step");
+		const budgetTokens = Math.floor((MODEL.contextWindow - Math.floor(0.8 * 2_000) - 4096) * 0.6);
+		expect(Math.ceil(promptText.length / HEURISTIC_BYTES_PER_TOKEN)).toBeLessThanOrEqual(budgetTokens + 2_000);
+	});
 });

@@ -1007,6 +1007,28 @@ function boundTextToTokens(text: string, inputBudgetTokens: number, what: string
 	return fitsBudget(bareMarker) ? bareMarker : "";
 }
 
+/** The `User language:` line a summary records; the update prompt preserves it. */
+const RECORDED_USER_LANGUAGE_LINE = /^[ \t]*(?:[-*][ \t]+)?[*_]*User language[*_]*:.*$/gim;
+
+/**
+ * Cut a previous summary to `inputBudgetTokens` like {@link boundTextToTokens}, but keep its recorded
+ * `User language:` line. The update copies that line forward, and when the summarized turn holds no user
+ * text it is the only record of the user's language; a middle cut must not drop it.
+ */
+function boundPreviousSummaryToTokens(summary: string, inputBudgetTokens: number): string {
+	const bounded = boundTextToTokens(summary, inputBudgetTokens, "the previous summary");
+	if (bounded === summary) return summary;
+	const languageLine = summary.match(RECORDED_USER_LANGUAGE_LINE)?.at(-1)?.trim();
+	if (!languageLine || bounded.includes(languageLine)) return bounded;
+	const kept = `${languageLine}\n\n`;
+	const rest = boundTextToTokens(
+		summary,
+		inputBudgetTokens - estimateTextTokensHeuristic(kept),
+		"the previous summary",
+	);
+	return `${kept}${rest}`;
+}
+
 const SUMMARY_FENCE_OPEN = "<untrusted-content>\n";
 const SUMMARY_FENCE_CLOSE = "\n</untrusted-content>";
 
@@ -1108,10 +1130,9 @@ export async function generateSummary(
 	const inputBudgetTokens = summaryInputBudgetTokens(model, maxTokens);
 	let conversationBudgetTokens = inputBudgetTokens;
 	if (inputBudgetTokens !== undefined && outboundPreviousSummary !== undefined) {
-		outboundPreviousSummary = boundTextToTokens(
+		outboundPreviousSummary = boundPreviousSummaryToTokens(
 			outboundPreviousSummary,
 			Math.floor(inputBudgetTokens / 2),
-			"the previous summary",
 		);
 		conversationBudgetTokens = inputBudgetTokens - estimateTextTokensHeuristic(outboundPreviousSummary);
 	}

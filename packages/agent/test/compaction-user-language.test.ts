@@ -179,6 +179,40 @@ describe("compaction summaries record the user's language", () => {
 		expect(result.summary).toBe(folded);
 	});
 
+	it("keeps the recorded user language through a split-turn update on a small window", async () => {
+		const captured = spyCompleteSimple("## Goal\nFix the build\n- User language: Korean");
+		// A stacked summary far over the update's share of a 16k window, with the language mid-way.
+		const previousSummary = [
+			"## Goal\nFix the build",
+			"p".repeat(40_000),
+			"## Constraints & Preferences\n- User language: Korean",
+			"q".repeat(40_000),
+		].join("\n\n");
+		await compact(
+			{
+				firstKeptEntryId: "kept-1",
+				messagesToSummarize: [],
+				// No user text in the prefix: the summary is the only record of the language.
+				turnPrefixMessages: [makeAssistantMessage("Running the test suite now.")],
+				recentMessages: [],
+				isSplitTurn: true,
+				tokensBefore: 10,
+				previousSummary,
+				fileOps: createFileOps(),
+				settings: { ...DEFAULT_COMPACTION_SETTINGS, remoteEnabled: false },
+				tokenCorrection: { ratio: 1, keepRecentTokensCorrected: 1 },
+			},
+			{ ...MODEL, contextWindow: 16_384 },
+			"test-key",
+		);
+
+		expect(captured).toHaveLength(1);
+		const prompt = promptText(captured[0]);
+		expect(prompt).toContain("characters of the previous summary elided");
+		expect(prompt).toContain("- User language: Korean");
+		expect(prompt).toContain("[Assistant]: Running the test suite now.");
+	});
+
 	it("keeps one bounded summary when every turn after a compaction is split again", async () => {
 		const timestamp = "2026-06-12T00:00:00.000Z";
 		const messageEntry = (id: string, message: AgentMessage): SessionMessageEntry =>
