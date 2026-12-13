@@ -7547,7 +7547,7 @@ export class AgentSession {
 		// original tool call id and must retain the same owned-completion origin.
 		// They are superseded by a rebind on the same id or by bounded eviction.
 		this.agent.beforeToolCall = (ctx, signal) => {
-			this.#inheritedContext?.assertTool(ctx.toolCall.name);
+			this.#assertInheritedTool(ctx.toolCall.name);
 			const lineageIdHash = this.#turnLineageIdHash;
 			if (lineageIdHash) {
 				bindToolLineage(ctx.toolCall.id, {
@@ -15919,6 +15919,14 @@ export class AgentSession {
 		].join("|");
 	}
 
+	#assertInheritedTool(name: string): void {
+		if (!this.#inheritedContext) return;
+		this.#inheritedContext.assertTool(name);
+		// TaskTool selects a fresh tool set from the agent definition. Its SDK session
+		// cannot reuse this host's credential-bound gate, so refuse before dispatch.
+		if (name === "task") throw new ToolError("Task delegation cannot preserve inherited tool restrictions.");
+	}
+
 	#prepareToolForExecution<T extends AgentTool>(tool: T): T {
 		const cacheKey = this.#guardedToolWrapperCacheKey();
 		let wrappersByVersion = this.#guardedToolWrapperCache.get(tool);
@@ -15946,7 +15954,7 @@ export class AgentSession {
 					get: (target, prop) => {
 						if (prop !== "execute") return Reflect.get(target, prop, target);
 						return (...args: Parameters<AgentTool["execute"]>) => {
-							this.#inheritedContext!.assertTool(target.name);
+							this.#assertInheritedTool(target.name);
 							return target.execute(...args);
 						};
 					},

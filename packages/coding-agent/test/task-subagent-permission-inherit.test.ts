@@ -16,6 +16,7 @@ import { Settings } from "../src/config/settings";
 import type { CreateAgentSessionResult } from "../src/sdk";
 import * as sdkModule from "../src/sdk";
 import { ExternalPermissionRuntime } from "../src/sdk/host/external-permissions";
+import type { InheritedContextGate } from "../src/sdk/inherited-context";
 import { AgentSession, type AgentSessionEvent, type PromptOptions } from "../src/session/agent-session";
 import type { ClientBridge, ClientBridgePermissionOutcome } from "../src/session/client-bridge";
 import { convertToLlm } from "../src/session/messages";
@@ -51,7 +52,11 @@ function makeBashTool(): AgentTool & { executeCalls: number } {
 	return tool;
 }
 
-async function createGateSession(root: string, bashTool: AgentTool): Promise<AgentSession> {
+async function createGateSession(
+	root: string,
+	tool: AgentTool,
+	inheritedContext?: InheritedContextGate,
+): Promise<AgentSession> {
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 	if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
 	const agent = new Agent({
@@ -59,7 +64,7 @@ async function createGateSession(root: string, bashTool: AgentTool): Promise<Age
 		initialState: {
 			model,
 			systemPrompt: ["Test"],
-			tools: [bashTool],
+			tools: [tool],
 			messages: [],
 		},
 		convertToLlm,
@@ -67,12 +72,13 @@ async function createGateSession(root: string, bashTool: AgentTool): Promise<Age
 	});
 	const session = new AgentSession({
 		agent,
+		inheritedContext,
 		sessionManager: SessionManager.inMemory(root),
 		settings: Settings.isolated({ "compaction.enabled": false }),
 		modelRegistry: {
 			withConsumerLease: async <T>(body: () => T | Promise<T>): Promise<T> => await body(),
 		} as never,
-		toolRegistry: new Map([[bashTool.name, bashTool]]),
+		toolRegistry: new Map([[tool.name, tool]]),
 	});
 	gates.push(session);
 	return session;
@@ -271,6 +277,28 @@ async function runDelegated(
 }
 
 describe("task subagent approval inheritance", () => {
+	test("hosted children cannot delegate even when task itself is allowed", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "task-inherited-"));
+		roots.push(root);
+		const execute = vi.fn(async () => ({ content: [{ type: "text" as const, text: "ok" }] }));
+		const task = { ...makeBashTool(), name: "task", execute };
+		const assertTool = vi.fn((name: string) => {
+			if (name !== "task") throw new Error("Not allowed");
+		});
+		const hosted = await createGateSession(root, task, { assertTool } as unknown as InheritedContextGate);
+		const before = hosted.agent.beforeToolCall!;
+		const refusal = "Task delegation cannot preserve inherited tool restrictions";
+		expect(() => before({ toolCall: { name: "task" } } as never, new AbortController().signal)).toThrow(refusal);
+		const dispatch = async (session: AgentSession) =>
+			session.getToolForExecution("task")!.execute("call-1", {}, undefined, undefined as never, undefined as never);
+		await expect(dispatch(hosted)).rejects.toThrow(refusal);
+		expect(assertTool).toHaveBeenCalledTimes(2);
+		expect(execute).not.toHaveBeenCalled();
+
+		await dispatch(await createGateSession(root, task));
+		expect(execute).toHaveBeenCalledTimes(1);
+	});
+
 	test.each([
 		"allow",
 		"reject",
