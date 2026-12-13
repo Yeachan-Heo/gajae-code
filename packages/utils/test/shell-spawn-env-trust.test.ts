@@ -419,6 +419,7 @@ describe("bash spawn env tool configuration programs", () => {
 			// and Go loads no package without a directory for its build cache.
 			expect(GOPLS.win32).toEqual({
 				GOPROXY: "off",
+				APPDATA: path.win32.join(TRUSTED_HOME, "AppData", "Roaming"),
 				LOCALAPPDATA: path.win32.join(TRUSTED_HOME, "AppData", "Local"),
 			});
 			expect(GOPLS.linux).toEqual({ GOPROXY: "" });
@@ -436,6 +437,20 @@ describe("bash spawn env tool configuration programs", () => {
 		}
 		expect(await goproxy("APPDATA=./appdata\n", { GOENV: "" })).toBe("off");
 		expect(await goproxy("APPDATA=./appdata\nGOENV=off\n", {})).toBe("off");
+	});
+
+	it("gives gopls on Windows the account's settings directory when a project APPDATA is dropped", async () => {
+		const unset = { APPDATA: "", LOCALAPPDATA: "", XDG_CACHE_HOME: "", GOPROXY: "", HOME: tempDir() };
+		const { TRUSTED_HOME } = await probeIn(projectDir(""), true, unset);
+		if (TRUSTED_HOME === null) throw new Error("the probe found no account home");
+		const own = path.win32.join(TRUSTED_HOME, "AppData", "Roaming");
+		// The same directory, as the launching shell exports it: no setting is lost.
+		for (const exported of [unset, { ...unset, APPDATA: own }]) {
+			const { GOPLS } = await probeIn(projectDir(`APPDATA='${own}'\n`), true, exported);
+			expect(GOPLS.win32).toMatchObject({ APPDATA: own, GOPROXY: "" });
+		}
+		const other = await probeIn(projectDir("APPDATA=./appdata\n"), true, unset);
+		expect(other.GOPLS.win32).toMatchObject({ APPDATA: own, GOPROXY: "off" });
 	});
 
 	it("gives gopls on Windows the account's build cache when a project GOCACHE is dropped", async () => {

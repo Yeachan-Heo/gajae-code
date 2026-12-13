@@ -560,7 +560,7 @@ LSP project configuration may control declarative matching, activation, and capa
 
 ### Go settings for `gopls`
 
-When GJC starts `gopls`, it drops the Go and cgo settings that the project `.env` declares: every name starting with `GO` or `CGO_`, and `CC`, `CXX`, `FC`, `AR`, `GCCGO` and `PKG_CONFIG`. It also drops the directories that Go takes its settings file and build cache from: `XDG_CACHE_HOME`, and on Windows `APPDATA` and `LOCALAPPDATA`. Go on Windows loads no package without a build cache, so when a project `GOCACHE` or `LOCALAPPDATA` is dropped there and you have not set `LOCALAPPDATA` yourself, `gopls` gets `AppData\Local` in your home directory. These project values still apply:
+When GJC starts `gopls`, it drops the Go and cgo settings that the project `.env` declares: every name starting with `GO` or `CGO_`, and `CC`, `CXX`, `FC`, `AR`, `GCCGO` and `PKG_CONFIG`. It also drops the directories that Go takes its settings file and build cache from: `XDG_CACHE_HOME`, and on Windows `APPDATA` and `LOCALAPPDATA`. Go on Windows loads no package without a build cache, so when a project `GOCACHE` or `LOCALAPPDATA` is dropped there and you have not set `LOCALAPPDATA` yourself, `gopls` gets `AppData\Local` in your home directory. A dropped `APPDATA` is replaced by `AppData\Roaming` there, where `go env -w` saves your settings. These project values still apply:
 
 - The build target: `GOOS`, `GOARCH`, `GO386`, `GOAMD64`, `GOARM`, `GOARM64`, `GOMIPS`, `GOMIPS64`, `GOPPC64`, `GORISCV64`, `GOWASM`, `CGO_ENABLED` and `GOEXPERIMENT`.
 - The workspace mode: `GO111MODULE` and `GOWORK`.
@@ -572,7 +572,7 @@ This also covers a `gopls` that you start through a wrapper: the `gopls` entry i
 
 **Module lookups.** These project settings, unless they are empty, may be what keeps private module paths away from Go's public servers:
 
-- `GOPRIVATE`, `GONOPROXY`, `GONOSUMDB`, `GOPROXY`, `GOSUMDB`, or a `GOENV` file, which name the hosts to ask, and `GOAUTH`, which signs in to them. On Windows also `APPDATA`, the directory where Go looks for its settings file, unless you have set `GOENV` yourself.
+- `GOPRIVATE`, `GONOPROXY`, `GONOSUMDB`, `GOPROXY`, `GOSUMDB`, or a `GOENV` file, which name the hosts to ask, and `GOAUTH`, which signs in to them. On Windows also `APPDATA`, the directory where Go looks for its settings file, unless it names your own `AppData\Roaming` or you have set `GOENV` yourself.
 - `GOROOT` or `GOTOOLCHAIN`, which pick a Go installation that can bring such settings in its own `go.env`.
 - `GOMODCACHE`, `GOPATH` (unless you have set `GOMODCACHE` yourself) or `GOPACKAGESDRIVER`, which take modules from somewhere else.
 - `GOFLAGS`, which can do the same (`-mod=vendor`, `-modfile`, `-overlay`) or leave out the files that import a private module (`-tags`), and `GOFIPS140` with any value other than `off` or `latest`, which also sets a build tag.

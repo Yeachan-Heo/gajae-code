@@ -266,15 +266,16 @@ const GO_MODULE_LOOKUPS_OFF = {
  * `projectSafeSpawnEnv()` for a `gopls` that GJC starts, without the project's Go
  * settings other than the ones above. A value from a user-owned `.env` replaces
  * the project's. When a setting that may have kept lookups private is dropped and
- * the user has none, `gopls` looks no module up. Go on Windows loads no package
- * without a build cache, so dropping its directory there brings in the account's own.
+ * the user has none, `gopls` looks no module up. On Windows the account's own
+ * directories replace dropped ones: Go finds the user's `go env -w` settings through
+ * `APPDATA`, and it loads no package without a build cache.
  */
 export function projectSafeGoplsEnv(platform: NodeJS.Platform = process.platform): Record<string, string> {
 	const env = projectSafeSpawnEnv();
 	const denies = (key: string) =>
 		GO_DIRECTORY_ENV.has(key) || (GO_TOOLCHAIN_ENV.test(key) && !PROJECT_ALLOWED_GOPLS_ENV.has(key));
 	let lookupsOff = false;
-	const dropped = new Set<string>();
+	const dropped = new Map<string, string>();
 	for (const name of projectDeclaredNames(env, denies)) {
 		const key = canonicalEnvKey(name);
 		const trusted = $credentialEnv(name);
@@ -283,19 +284,25 @@ export function projectSafeGoplsEnv(platform: NodeJS.Platform = process.platform
 			// The user's own `GOMODCACHE` says where modules are, whatever the `GOPATH`.
 			if (droppingExposesLookups(key, env[name]) && !(key === "GOPATH" && $credentialEnv("GOMODCACHE")))
 				lookupsOff = true;
-			if (env[name]) dropped.add(key);
+			if (env[name]) dropped.set(key, env[name]);
 			delete env[name];
 		}
 	}
 	if (platform === "win32") {
 		const nameOf = (key: string) => Object.keys(env).find(name => canonicalEnvKey(name) === key) ?? key;
-		// It holds the settings file, as a `GOENV` file does, unless the user's own `GOENV` says otherwise.
-		if (dropped.has("APPDATA") && !env[nameOf("GOENV")]) lookupsOff = true;
-		const cache = nameOf("LOCALAPPDATA");
-		if ((dropped.has("GOCACHE") || dropped.has("LOCALAPPDATA")) && !env[cache]) {
-			const home = trustedHome();
-			if (home !== undefined) env[cache] = path.win32.join(home, "AppData", "Local");
+		const home = trustedHome();
+		const accountDir = (name: string) => home && path.win32.join(home, "AppData", name);
+		const settings = dropped.get("APPDATA");
+		if (settings !== undefined) {
+			const own = accountDir("Roaming");
+			if (own) env[nameOf("APPDATA")] = own;
+			// Another directory may have held a settings file, as `GOENV` does, unless the user's own `GOENV` decides.
+			const same = own && path.win32.isAbsolute(settings) && path.win32.relative(own, settings) === "";
+			if (!same && !env[nameOf("GOENV")]) lookupsOff = true;
 		}
+		const cache = nameOf("LOCALAPPDATA");
+		const ownCache = accountDir("Local");
+		if ((dropped.has("GOCACHE") || dropped.has("LOCALAPPDATA")) && !env[cache] && ownCache) env[cache] = ownCache;
 	}
 	if (lookupsOff) {
 		for (const name of Object.keys(env)) {
