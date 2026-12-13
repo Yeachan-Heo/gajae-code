@@ -4,6 +4,7 @@ import { prompt } from "@gajae-code/utils";
 import * as z from "zod/v4";
 import subsessionDescription from "../prompts/tools/subsession.md" with { type: "text" };
 import { SubsessionError, type SubsessionService } from "../sdk/subsession-service";
+import { wrapUntrustedContent } from "../session/messages";
 
 const referenceSchema = z
 	.string()
@@ -75,8 +76,17 @@ function requestKey(toolCallId: string): string {
 }
 
 function receipt(details: Receipt, isError = false): AgentToolResult<Receipt> {
+	// Transcript entries and turn content share the text field. Frame only the
+	// model view, leaving exact references, status and SDK details intact.
+	const text = JSON.stringify(details, (key, value: unknown) => {
+		if (key === "text" && typeof value === "string") return wrapUntrustedContent(value);
+		// Only top-level tool errors are fixed local messages.
+		if (!isError && (key === "error" || key === "outcome") && value !== undefined)
+			return wrapUntrustedContent(JSON.stringify(value));
+		return value;
+	});
 	return {
-		content: [{ type: "text", text: JSON.stringify(details) }],
+		content: [{ type: "text", text }],
 		details,
 		...(isError ? { isError: true } : {}),
 	};
