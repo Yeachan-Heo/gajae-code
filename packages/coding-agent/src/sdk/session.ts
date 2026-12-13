@@ -1665,6 +1665,9 @@ function nativeProjectMcpAutoload(settings: Settings): {
 }
 
 export async function createAgentSession(options: CreateAgentSessionOptions = {}): Promise<CreateAgentSessionResult> {
+	// The later parent challenge must report the policy used at discovery, not mutable caller options.
+	const enableMcpAutoload =
+		options.enableMcpAutoload !== false && options.inheritedContext?.enableMcpAutoload !== false;
 	const inheritedModel =
 		options.inheritedContext && options.modelPattern ? parseModelString(options.modelPattern) : undefined;
 	if (options.inheritedContext && (!inheritedModel?.provider || options.authStorage || options.modelRegistry))
@@ -4118,7 +4121,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			const projectMcp = nativeProjectMcpAutoload(settings);
 			let conventionalConfigs: Record<string, MCPServerConfig> = {};
 			let conventionalSources: Record<string, SourceMeta> = {};
-			if (options.enableMcpAutoload !== false) {
+			if (enableMcpAutoload) {
 				try {
 					const loaded = await loadAllMCPConfigs(cwd, {
 						// User scope is this session's agent directory, the same file
@@ -4173,7 +4176,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				const grant =
 					isIssuedSessionMcpControlGrant(options.sessionMcpControlGrant) &&
 					options.deferMcpConfigStartup === true &&
-					options.enableMcpAutoload !== false &&
+					enableMcpAutoload &&
 					options.mcpManager === undefined &&
 					explicitMcpConfigPath === undefined &&
 					!isCanonicalSubSession &&
@@ -4475,6 +4478,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						agentDir,
 						auth: "persisted",
 						authStore: credentialStoreFingerprint(session.credentialStoreIdentity),
+						enableMcpAutoload,
 						modelId: `${session.model.provider}/${session.model.id}`,
 						tools: session
 							.getActiveToolNames()

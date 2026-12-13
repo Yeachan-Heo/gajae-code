@@ -1282,6 +1282,8 @@ export async function runSessionHost(
 				sessionManagerTransferred = true;
 				const sessionOptions: Parameters<typeof createLifecycleSession>[0] = {
 					inheritedContext,
+					// The full context arrives after registration, too late to prevent MCP connections.
+					...(inheritedContext ? { enableMcpAutoload: inheritedContext.enableMcpAutoload } : {}),
 					cwd,
 					agentDir,
 					ephemeral: request.ephemeral,

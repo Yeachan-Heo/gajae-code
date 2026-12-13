@@ -7,6 +7,7 @@ export interface InheritedContext {
 	agentDir: string;
 	auth: "persisted";
 	authStore: string;
+	enableMcpAutoload: boolean;
 	modelId: string;
 	tools: string[];
 	readOnly: boolean;
@@ -19,15 +20,36 @@ export interface InheritedContextBinding {
 	grantEpoch: string;
 }
 
+export interface InheritedLaunchBinding extends InheritedContextBinding {
+	enableMcpAutoload: boolean;
+}
+
+export function isInheritedLaunchBinding(value: unknown): value is InheritedLaunchBinding {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+	const { enableMcpAutoload, ...binding } = value as Record<string, unknown>;
+	return typeof enableMcpAutoload === "boolean" && isInheritedContextBinding(binding);
+}
+
 export function isInheritedContext(value: unknown): value is InheritedContext {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
 	const item = value as Record<string, unknown>;
 	return (
 		Object.keys(item).every(key =>
-			["version", "agentDir", "auth", "authStore", "modelId", "tools", "readOnly", "plan"].includes(key),
+			[
+				"version",
+				"agentDir",
+				"auth",
+				"authStore",
+				"enableMcpAutoload",
+				"modelId",
+				"tools",
+				"readOnly",
+				"plan",
+			].includes(key),
 		) &&
 		item.version === 1 &&
 		item.auth === "persisted" &&
+		typeof item.enableMcpAutoload === "boolean" &&
 		typeof item.authStore === "string" &&
 		/^[a-f0-9]{64}$/.test(item.authStore) &&
 		typeof item.modelId === "string" &&
@@ -66,6 +88,7 @@ function signature(key: string, binding: InheritedContextBinding, context: Inher
 				context.agentDir,
 				context.auth,
 				context.authStore,
+				context.enableMcpAutoload,
 				context.modelId,
 				context.tools,
 				context.readOnly,
@@ -120,7 +143,7 @@ export function scopedSeedAbortInput(
 
 /** Constructed before the host is reachable; no control can make installation optional. */
 export class InheritedContextGate {
-	readonly #binding: InheritedContextBinding;
+	readonly #binding: InheritedLaunchBinding;
 	readonly #key: string;
 	readonly #agentDir: string;
 	readonly #modelId: string;
@@ -129,7 +152,11 @@ export class InheritedContextGate {
 	#expired = false;
 	#authStore: string | undefined;
 
-	constructor(key: string, binding: InheritedContextBinding, agentDir: string, modelId: string) {
+	get enableMcpAutoload(): boolean {
+		return this.#binding.enableMcpAutoload;
+	}
+
+	constructor(key: string, binding: InheritedLaunchBinding, agentDir: string, modelId: string) {
 		this.#key = key;
 		this.#binding = Object.freeze({ ...binding });
 		this.#agentDir = agentDir;
@@ -187,6 +214,7 @@ export class InheritedContextGate {
 			binding.grantEpoch !== this.#binding.grantEpoch ||
 			frame.context.agentDir !== this.#agentDir ||
 			frame.context.authStore !== this.#authStore ||
+			frame.context.enableMcpAutoload !== this.enableMcpAutoload ||
 			frame.context.modelId !== this.#modelId ||
 			typeof frame.signature !== "string" ||
 			!/^[a-f0-9]{64}$/.test(frame.signature)

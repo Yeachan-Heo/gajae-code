@@ -4,7 +4,7 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { NativeExactFileIdentity, NativeExactUnlinkResult } from "@gajae-code/natives";
-import { type InheritedContextBinding, isInheritedContextBinding } from "../inherited-context";
+import { type InheritedLaunchBinding, isInheritedLaunchBinding } from "../inherited-context";
 
 let nativeLifecycleBindings: typeof import("@gajae-code/natives") | undefined;
 
@@ -723,8 +723,8 @@ export interface SessionLifecycleTranscriptIdentity {
  */
 export type SessionLifecycleReadiness = "immediate" | "deferred";
 export interface SessionLifecycleLaunchRequestBase {
-	/** Private binding only; credentials and execution context never enter launch environment. */
-	inheritedContext?: InheritedContextBinding;
+	/** Private binding and pre-discovery policy only; no credentials or tool list. */
+	inheritedContext?: InheritedLaunchBinding;
 	operation: "session.create" | "session.fork" | "session.resume";
 	sessionId: string;
 	cwd: string;
@@ -919,7 +919,7 @@ export function readSessionLifecycleLaunchRequest(
 	const request = parsed as Partial<SessionLifecycleLaunchRequest>;
 	if (
 		request.inheritedContext !== undefined &&
-		(!isInheritedContextBinding(request.inheritedContext) ||
+		(!isInheritedLaunchBinding(request.inheritedContext) ||
 			request.inheritedContext.childId !== request.sessionId ||
 			request.operation !== "session.create" ||
 			typeof request.modelId !== "string")
@@ -1923,7 +1923,7 @@ export function prepareSpawnChildHostLaunch(
 	broker: Broker,
 	input: {
 		cwd: string;
-		inheritedContext?: Omit<InheritedContextBinding, "childId">;
+		inheritedContext?: Omit<InheritedLaunchBinding, "childId">;
 		modelId?: string;
 		modelPreset?: string;
 		childId?: string;

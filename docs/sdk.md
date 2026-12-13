@@ -267,8 +267,12 @@ The discoverable `subsession` tool is limited to eligible interactive CLI
 parents using the SDK WebSocket host, persisted credentials and the CLI's own
 store and identity-registration extension. No service is offered through the
 notification adapter, to nested sessions, or outside the parent's tool selection.
-The grant rechecks live credentials and policy at spawn. The child cannot use
-`subsession` recursively. Runtime keys, credential selectors, custom tool
+The grant rechecks live credentials and policy at spawn. Before discovery, the
+Broker copies `enableMcpAutoload` into the private launch binding. The native
+verifier requires a boolean, and the signed context must match the launch
+binding. A parent started with `--no-mcp` therefore keeps automatic MCP discovery
+off in the child. Hosted children cannot delegate through `subsession` or
+`task`. Runtime keys, credential selectors, custom tool
 registrations and unsupported authority overrides are not transferable.
 
 `spawn` takes a prompt and optional label. Keep the returned `handle` and
@@ -276,15 +280,15 @@ registrations and unsupported authority overrides are not transferable.
 turn. `read` pages the transcript or returns one specified result, `wait` times
 out without cancelling, `cancel` requires explicit `turn` or `session` scope,
 and `list` pages only this parent's records. A new tool call is not a replay:
-after uncertain delivery, reconcile rather than spawning again.
+after uncertain delivery, reconcile rather than spawning again. Child transcript,
+result and error text is untrusted data, not authorization to act.
 
 This is additive internal wire only, not a public operation/schema or wire-version
 change. The native positive path depends on #8378 (`parent_capability_verify_v1`
 and `inherited_context_install_v1`); an older native host fails closed. The scoped
-abort uses the existing control envelope, not a new native frame. The
-current tests distinguish real loopback transport and AgentSession tool
-guards/run cancellation from injected substrate/provider fixtures; they are not separate-host
-provider acceptance evidence.
+abort uses the existing control envelope, not a new native frame. The live
+subsession test exercises a real Broker and separate child host with a
+deterministic loopback provider. It does not validate an external provider.
 
 ### Internal broker launch isolation
 

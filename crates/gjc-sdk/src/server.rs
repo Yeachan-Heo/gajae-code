@@ -2884,6 +2884,7 @@ fn valid_inherited_context(value: &serde_json::Value) -> bool {
 		"agentDir",
 		"auth",
 		"authStore",
+		"enableMcpAutoload",
 		"modelId",
 		"tools",
 		"readOnly",
@@ -2891,6 +2892,9 @@ fn valid_inherited_context(value: &serde_json::Value) -> bool {
 	]) && value.get("version").and_then(serde_json::Value::as_u64) == Some(1)
 		&& value.get("auth").and_then(serde_json::Value::as_str) == Some("persisted")
 		&& value.get("authStore").is_some_and(hex_locator)
+		&& value
+			.get("enableMcpAutoload")
+			.is_some_and(serde_json::Value::is_boolean)
 		&& value
 			.get("agentDir")
 			.and_then(serde_json::Value::as_str)
@@ -3932,7 +3936,7 @@ mod tests {
 		serde_json::json!({
 			"type": "inherited_context_install", "id": "child-01234567890",
 			"binding": { "childId": "child-01234567890", "leaseId": "lease-01234567890", "grantEpoch": "epoch-01234567890" },
-			"context": { "version": 1, "agentDir": "/tmp/agent", "auth": "persisted", "authStore": "a".repeat(64), "modelId": "provider/model", "tools": ["read", "custom:tool-name"], "readOnly": true, "plan": false },
+			"context": { "version": 1, "agentDir": "/tmp/agent", "auth": "persisted", "authStore": "a".repeat(64), "enableMcpAutoload": false, "modelId": "provider/model", "tools": ["read", "custom:tool-name"], "readOnly": true, "plan": false },
 			"signature": "b".repeat(64)
 		})
 	}
@@ -3985,6 +3989,7 @@ mod tests {
 		for (pointer, invalid) in [
 			("/context/auth", serde_json::json!("apiKey")),
 			("/context/version", serde_json::json!(2)),
+			("/context/enableMcpAutoload", serde_json::json!("false")),
 			("/context/readOnly", serde_json::json!("true")),
 			("/context/plan", serde_json::json!(null)),
 			("/context/tools", serde_json::json!(["read", {"token": "secret"}])),

@@ -3304,6 +3304,7 @@ export class Broker {
 								inheritedContext: {
 									leaseId: admission.parent.lease.id,
 									grantEpoch: admission.parent.lease.epoch,
+									enableMcpAutoload: admission.parent.context.enableMcpAutoload,
 								},
 							}
 						: {}),

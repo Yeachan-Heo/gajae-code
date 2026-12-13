@@ -49,6 +49,7 @@ async function fixture(
 		agentDir: root,
 		auth: "persisted",
 		authStore: credentialStoreFingerprint("test-store"),
+		enableMcpAutoload: true,
 		modelId: "fixture/child",
 		tools: ["read", "write", "bash"],
 		readOnly: false,
@@ -969,6 +970,7 @@ describe("connection-owned parent spawn admission", () => {
 				"persisted-fixture-key",
 				"private-endpoint-token",
 				"authStore",
+				"enableMcpAutoload",
 				"leaseId",
 				"grantEpoch",
 				"signature",
@@ -1177,6 +1179,20 @@ describe("connection-owned parent spawn admission", () => {
 			await f.dispose();
 		}
 	});
+
+	for (const enableMcpAutoload of [false, true]) {
+		it(`binds the parent MCP autoload policy (${enableMcpAutoload}) before child installation`, async () => {
+			const f = await fixture();
+			try {
+				f.context.enableMcpAutoload = enableMcpAutoload;
+				await f.spawn();
+				expect(f.gate.enableMcpAutoload).toBe(enableMcpAutoload);
+				expect(f.counts.seeds).toBe(1);
+			} finally {
+				await f.dispose();
+			}
+		});
+	}
 
 	for (const restriction of ["readOnly", "plan"] as const) {
 		it(`installs the live parent's ${restriction} restriction before the seed`, async () => {

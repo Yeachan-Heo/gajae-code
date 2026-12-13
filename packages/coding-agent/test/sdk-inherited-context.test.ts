@@ -14,6 +14,8 @@ import {
 	type InheritedContextBinding,
 	InheritedContextGate,
 	inheritedContextFrame,
+	isInheritedContext,
+	isInheritedLaunchBinding,
 	scopedSeedAbortInput,
 } from "../src/sdk/inherited-context";
 import { AgentSession } from "../src/session/agent-session";
@@ -34,18 +36,35 @@ const context: InheritedContext = {
 	agentDir: "/test/agent",
 	auth: "persisted",
 	authStore: credentialStoreFingerprint("persisted-store"),
+	enableMcpAutoload: true,
 	modelId: "anthropic/claude-sonnet-4-5",
 	tools: ["read", "write", "bash"],
 	readOnly: false,
 	plan: false,
 };
-function gate() {
-	const value = new InheritedContextGate(key, binding, context.agentDir, context.modelId);
+function gate(enableMcpAutoload = true) {
+	const value = new InheritedContextGate(key, { ...binding, enableMcpAutoload }, context.agentDir, context.modelId);
 	value.bindCredentialStore("persisted-store");
 	return value;
 }
 
 describe("private inherited context", () => {
+	it("rejects missing or malformed MCP policy before launch and installation", () => {
+		for (const enableMcpAutoload of [undefined, null, "false", 0]) {
+			expect(isInheritedLaunchBinding({ ...binding, enableMcpAutoload })).toBe(false);
+			expect(isInheritedContext({ ...context, enableMcpAutoload })).toBe(false);
+		}
+	});
+
+	it("pins the launch policy and authenticates it independently in the installed context", () => {
+		const disabled = { ...context, enableMcpAutoload: false };
+		const child = gate(false);
+		const enabledFrame = inheritedContextFrame(key, binding, context);
+		expect(child.install(enabledFrame)).toBe(false);
+		expect(child.install({ ...enabledFrame, context: disabled })).toBe(false);
+		expect(child.install(inheritedContextFrame(key, binding, disabled))).toBe(true);
+	});
+
 	it("authenticates seed abort to the installed child, lease, epoch and exact token", () => {
 		const child = gate();
 		const token = "command-seed:turn-seed";
