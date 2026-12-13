@@ -308,6 +308,33 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect(await readUltragoalPlan(h.root.path(), providerSessionId)).toBeNull();
 	});
 
+	test("a failed pending-only hold preserves the logical request for a durable retry", async () => {
+		const h = await harness("steer", false, true, { goal: "none", providerSessionId: crypto.randomUUID() });
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		const requestPath = path.join(sessionStateDir(cwd, sessionId), "goal-mode-request.json");
+		await writePendingGoalModeRequest({ cwd, sessionId, objective: "Await plan publication" });
+		const original = await Bun.file(requestPath).text();
+		const hold = humanCancellationPath(cwd, sessionId);
+		const write = stateWriter.writeJsonAtomic;
+		const spy = vi.spyOn(stateWriter, "writeJsonAtomic").mockImplementation(async (...args) => {
+			if (args[0] === hold) throw new Error("hold write failed");
+			return write(...args);
+		});
+		try {
+			await expect(h.stop()).rejects.toThrow("hold write failed");
+		} finally {
+			spy.mockRestore();
+		}
+		expect(h.aborts()).toBe(0);
+		expect(await Bun.file(hold).exists()).toBe(false);
+		expect(await Bun.file(requestPath).text()).toBe(original);
+		await h.stop();
+		expect(h.aborts()).toBe(1);
+		expect((await getUltragoalStatus(cwd, sessionId)).status).toBe("held");
+		expect(await Bun.file(requestPath).exists()).toBe(false);
+	});
+
 	test("an unconsumed logical request fences late publication without an inline goal", async () => {
 		const h = await harness("steer", false, true, { goal: "none", providerSessionId: crypto.randomUUID() });
 		const cwd = h.root.path();

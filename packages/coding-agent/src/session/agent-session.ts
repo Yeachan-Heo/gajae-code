@@ -386,6 +386,7 @@ import {
 	buildGjcRuntimeSessionEnv,
 	clearPendingGoalModeRequest,
 	consumePendingGoalModeRequest,
+	peekPendingGoalModeRequest,
 } from "../gjc-runtime/goal-mode-request";
 import {
 	isMemoryGuardClaimsLease,
@@ -17819,7 +17820,7 @@ export class AgentSession {
 				!!retry ||
 				isUltragoalRunHeld(cwd, sessionId) ||
 				!!(await readUltragoalPlan(cwd, sessionId)) ||
-				!!(await consumePendingGoalModeRequest(cwd, sessionId));
+				!!(await peekPendingGoalModeRequest(cwd, sessionId));
 			if (durable) {
 				await cancelUltragoalRun(cwd, sessionId, confirmation, retry ? undefined : onCommit);
 			} else {

@@ -256,8 +256,17 @@ export async function consumePendingGoalModeRequest(
 	const session = currentSessionId?.trim()
 		? { gjcSessionId: currentSessionId.trim() }
 		: await resolveGjcSessionForRead(cwd, { envSessionId: process.env.GJC_SESSION_ID });
-	const filePath = requestPath(cwd, session.gjcSessionId);
-	if (isUltragoalRunHeld(cwd, session.gjcSessionId)) return null;
+	const request = await peekPendingGoalModeRequest(cwd, session.gjcSessionId);
+	if (request) await clearPendingGoalModeRequest(cwd, session.gjcSessionId);
+	return request;
+}
+
+export async function peekPendingGoalModeRequest(
+	cwd: string,
+	sessionId: string,
+): Promise<PendingGoalModeRequest | null> {
+	const filePath = requestPath(cwd, sessionId);
+	if (isUltragoalRunHeld(cwd, sessionId)) return null;
 	let raw: unknown;
 	try {
 		raw = await Bun.file(filePath).json();
@@ -280,15 +289,9 @@ export async function consumePendingGoalModeRequest(
 	// (do not delete it) so its rightful owner can still pick it up. Legacy/unscoped
 	// requests (no sessionId) remain consumable by any session in this cwd.
 	const ownerSessionId = typeof candidate.sessionId === "string" ? candidate.sessionId.trim() : "";
-	if (ownerSessionId && ownerSessionId !== session.gjcSessionId) {
+	if (ownerSessionId && ownerSessionId !== sessionId) {
 		return null;
 	}
-	await removeFileAudited(filePath, {
-		cwd,
-		audit: { category: "prune", verb: "remove", owner: "gjc-runtime", sessionId: session.gjcSessionId },
-	}).catch(error => {
-		if (!isEnoent(error)) throw error;
-	});
 	return { ...candidate, objective: candidate.objective.trim() } as PendingGoalModeRequest;
 }
 
