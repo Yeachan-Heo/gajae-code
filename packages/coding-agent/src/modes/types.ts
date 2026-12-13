@@ -36,6 +36,7 @@ import type { HookInputComponent } from "./components/hook-input";
 import type { HookSelectorComponent } from "./components/hook-selector";
 import type { ToolExecutionHandle } from "./components/tool-execution";
 import type { StatusLineComponent } from "./components/tool-status-header";
+import type { EventController } from "./controllers/event-controller";
 import type { IrcObservationLedger } from "./irc-observation-ledger";
 import type { OAuthManualInputManager } from "./oauth-manual-input";
 import type { PromptSuggestionController } from "./prompt-suggestion-controller";
@@ -213,6 +214,7 @@ export interface InteractiveModeContext {
 	settings: Settings;
 	keybindings: KeybindingsManager;
 	agent: AgentSession["agent"];
+	eventController: EventController;
 	historyStorage?: HistoryStorage;
 	mcpManager?: MCPManager;
 	lspServers?: LspStartupServerInfo[];
@@ -413,6 +415,7 @@ export interface InteractiveModeContext {
 	handleSSHCommand(text: string): Promise<void>;
 	handleCompactCommand(customInstructions?: string): Promise<CompactionOutcome>;
 	handleHandoffCommand(customInstructions?: string): Promise<void>;
+	handleFreshAuditCommand(args: string): Promise<void>;
 	handleContributionPrepCommand(customInstructions?: string): Promise<void>;
 	handleMoveCommand(targetPath: string): Promise<void>;
 	handleRenameCommand(title?: string): Promise<void>;

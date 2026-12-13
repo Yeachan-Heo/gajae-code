@@ -37,6 +37,7 @@ const ENV_NAMES = [
 	"RAPID_MLX_BASE_URL",
 	"STRAY_ENV_BASE_URL",
 	"LITELLM_API_KEY",
+	"CLOUDFLARE_AI_GATEWAY_API_KEY",
 ];
 
 /** A local server answering the OpenAI, Ollama and llama.cpp model listings. */
@@ -154,11 +155,42 @@ describe("SDK secure-local provider setup controls", () => {
 			keyStored: false,
 			provider: "minimax-code",
 			configured: false,
+			configuredBaseUrl: null,
 		});
-		expect(presets.find(preset => preset.id === "litellm")).toMatchObject({ baseUrl: null, requiresBaseUrl: true });
+		expect(presets.find(preset => preset.id === "litellm")).toMatchObject({
+			baseUrl: null,
+			requiresBaseUrl: true,
+			configuredBaseUrl: null,
+		});
 		process.env.MINIMAX_CODE_API_KEY = "env-key";
 		const withEnv = (await controls.execute("provider.presets.list", {})) as ProviderPresetSummary[];
 		expect(withEnv.find(preset => preset.id === "minimax")?.needsKey).toBe(false);
+	});
+
+	// A preset that takes the user's address: after a reload the client can only prefill it from here.
+	it("lists the address a configured preset was saved with, without credentials or query", async () => {
+		const listed = async () =>
+			((await controls.execute("provider.presets.list", {})) as ProviderPresetSummary[]).find(
+				preset => preset.id === "litellm",
+			);
+		await controls.execute("provider.preset.add", {
+			presetId: "litellm",
+			baseUrl: "https://gateway.example.test/litellm/v1",
+			apiKey: "sk-lite",
+		});
+		expect(await listed()).toMatchObject({
+			configured: true,
+			configuredBaseUrl: "https://gateway.example.test/litellm/v1",
+		});
+		// Written outside gjc with userinfo and a query: only origin and path are returned.
+		const document = YAML.parse(await Bun.file(modelsPath).text()) as {
+			providers: Record<string, Record<string, unknown>>;
+		};
+		document.providers.litellm!.baseUrl = "https://user:secret@gateway.example.test/litellm/v1?key=secret";
+		await Bun.write(modelsPath, YAML.stringify(document));
+		const entry = await listed();
+		expect(entry?.configuredBaseUrl).toBe("https://gateway.example.test/litellm/v1");
+		expect(JSON.stringify(entry)).not.toContain("secret");
 	});
 
 	it("adds a preset with a pasted key as a stored credential", async () => {
@@ -953,8 +985,30 @@ describe("SDK secure-local provider setup controls", () => {
 				expect(await controls.execute("provider.endpoint.set", { provider, values: { baseUrl } })).toMatchObject({
 					saved: true,
 					catalogRefreshed: false,
-					catalogStatus: provider === "lm-studio" ? "empty" : "unreachable",
+					catalogStatus: "unreachable",
 				});
+		});
+
+		// A descriptor-discovered provider keeps no discovery state: only a fetch from the address it is
+		// configured with counts, not a cached list shown after a failed one.
+		it("reports a descriptor provider's catalog from the fetch, not from models it already lists", async () => {
+			useRealRefresh();
+			const live = modelsServer(["studio-a"]);
+			const empty = modelsServer([]);
+			const set = (baseUrl: string) =>
+				controls.execute("provider.endpoint.set", { provider: "lm-studio", values: { baseUrl } });
+			try {
+				expect(await set(live.baseUrl)).toMatchObject({ catalogRefreshed: true });
+				expect(await set(empty.baseUrl)).toMatchObject({ catalogRefreshed: false, catalogStatus: "empty" });
+				expect(await set(live.baseUrl)).toMatchObject({ catalogRefreshed: true });
+				// The same address stops answering: its cached list stays, but nothing was fetched.
+				live.server.stop(true);
+				expect(await set(live.baseUrl)).toMatchObject({ catalogRefreshed: false, catalogStatus: "stale" });
+				expect(ids("lm-studio")).toEqual(["studio-a"]);
+			} finally {
+				live.server.stop(true);
+				empty.server.stop(true);
+			}
 		});
 
 		it("custom.add with discovery", async () => {
@@ -996,6 +1050,39 @@ describe("SDK secure-local provider setup controls", () => {
 			} finally {
 				server.server.stop(true);
 			}
+		});
+
+		// Cloudflare AI Gateway has a bundled catalog and no discovery state: only what this gateway
+		// answered counts, never the bundled rows merged into the provider's list.
+		it("reports a bundled-catalog provider's refresh from the gateway's own answer", async () => {
+			useRealRefresh();
+			process.env.CLOUDFLARE_AI_GATEWAY_API_KEY = "sk-cf";
+			let answer: "live" | "empty" | "down" = "live";
+			const seen: string[] = [];
+			const gateway = hookFetch((input, init, original) => {
+				const url = new URL(input instanceof Request ? input.url : String(input));
+				if (url.hostname !== "gateway.ai.cloudflare.com") return original(input, init);
+				seen.push(url.pathname);
+				if (answer === "down") return new Response("down", { status: 503 });
+				const data = answer === "live" ? [{ id: "claude-gateway-live", type: "model" }] : [];
+				return Response.json({ data, has_more: false });
+			});
+			restore.push(() => gateway[Symbol.dispose]());
+			const set = () =>
+				controls.execute("provider.endpoint.set", {
+					provider: "cloudflare-ai-gateway",
+					values: { accountId: "acct_1", gatewayId: "gw-1" },
+				});
+			// A custom address the bundled rows do not carry: the request's address is the evidence.
+			expect(await set()).toMatchObject({ catalogRefreshed: true });
+			expect(seen.at(-1)).toBe("/v1/acct_1/gw-1/anthropic/v1/models");
+			// A successful empty answer is empty, though the bundled rows are still listed.
+			answer = "empty";
+			expect(await set()).toMatchObject({ catalogRefreshed: false, catalogStatus: "empty" });
+			expect(ids("cloudflare-ai-gateway").length).toBeGreaterThan(0);
+			// The same address stops answering: models are still listed, but nothing was fetched.
+			answer = "down";
+			expect(await set()).toMatchObject({ catalogRefreshed: false, catalogStatus: "stale" });
 		});
 
 		it("preset.add for LiteLLM fetches the gateway, not only the bundled list", async () => {

@@ -32,6 +32,7 @@ const ASYNC_STATUS: Record<AsyncJob["status"], TaskStatus> = {
 };
 const SESSION_STATUS: Record<ObservableSession["status"], TaskStatus> = {
 	active: "running",
+	paused: "waiting",
 	completed: "done",
 	failed: "failed",
 	aborted: "cancelled",

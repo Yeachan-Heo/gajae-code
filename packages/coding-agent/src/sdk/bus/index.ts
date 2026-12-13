@@ -20,12 +20,10 @@
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
-import { execFile } from "node:child_process";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { promisify } from "node:util";
 import {
 	type AgentTerminalOwnerContext,
 	isNonDispatchedToolEvent,
@@ -67,7 +65,7 @@ import {
 } from "../../config/settings";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "../../extensibility/extensions";
 import { INTERACTIVE_SELECTOR_RESUME_ORIGIN } from "../../extensibility/shared-events";
-import { toAgentWireEventPayload } from "../../modes/shared/agent-wire/event-envelope";
+import { toAgentWireEventPayload, toCompactTurnStreamEventPayload } from "../../modes/shared/agent-wire/event-envelope";
 import {
 	NotificationGatePolicyChangedError,
 	type WorkflowGateEmitter,
@@ -128,6 +126,7 @@ import {
 	SessionSdkSessionRuntime,
 	shouldHostSdk,
 	TURN_STREAM_CAPABILITY,
+	TURN_STREAM_COMPACT_CAPABILITY,
 	verifyMasterCapabilityFrame,
 } from "../host";
 import {
@@ -148,6 +147,7 @@ import { isAutoroutingInactive, markAutoroutingInactive } from "../host/internal
 import { PromptImageUploadStore, retirePromptImageReservation } from "../host/prompt-image-upload";
 import { CursorRegistry, QueryHandlers, RevisionStore, type SessionSurface } from "../host/query";
 import { RESPONSE_CEILING_BYTES } from "../host/query/handlers";
+import { createIdleReleaseHandler } from "../host/session-runtime";
 import type { SdkFrame } from "../host/types";
 import {
 	parseSyntheticModelId,
@@ -192,6 +192,7 @@ import type { TurnResultContent } from "../turn-result";
 import { registerTelegramFileSink } from "./attachment-registry";
 import { ensureDiscordDaemon, ensureSlackDaemon } from "./chat-daemon-control";
 import {
+	completionNotifyDisabledByEnv,
 	getCurrentTelegramActivationMarker,
 	getNotificationConfig,
 	isProviderEffectivelyEnabled,
@@ -214,6 +215,7 @@ import {
 	EXISTING_THREAD_BIND_ENV,
 	isExistingThreadBindingRequested,
 } from "./existing-thread-readiness";
+import { readGitDiffStat } from "./git-diff-stat";
 import {
 	imageAttachmentsFromMessage,
 	messageContinuesToolLoop,
@@ -594,22 +596,6 @@ function compactCwd(cwd: string): string | undefined {
 	if (resolved === home) return "~";
 	const base = path.basename(resolved);
 	return base || path.parse(resolved).root || undefined;
-}
-
-const execFileAsync = promisify(execFile);
-
-/** Best-effort working-tree diff stat for the context update (no throw). */
-async function readGitDiffStat(cwd: string): Promise<string | undefined> {
-	try {
-		const { stdout } = await execFileAsync("git", ["-C", cwd, "diff", "--stat", "--no-color"], {
-			timeout: 3000,
-			maxBuffer: 256 * 1024,
-		});
-		const trimmed = stdout.trim();
-		return trimmed ? trimmed.slice(0, 1500) : undefined;
-	} catch {
-		return undefined;
-	}
 }
 
 interface PendingInteractiveAsk {
@@ -4679,7 +4665,7 @@ export function createNotificationsExtension(
 	const controller =
 		options.controller ??
 		new NotificationSessionController({
-			eligible: true,
+			eligible: !completionNotifyDisabledByEnv(process.env),
 			getConfig: () => resolveSettings(options.settings).cfg,
 			spawnedByGjc: options.spawnedByGjc,
 		});
@@ -5162,7 +5148,10 @@ export function createNotificationsExtension(
 	async function startSession(ctx: ExtensionContext): Promise<SessionStartResult> {
 		const id = sessionId(ctx);
 		const { settings, cfg, settingsAvailable } = resolveSettings(options.settings);
-		const notificationsEnabledForSession = controller.query(ctx).genericSessionEnabled;
+		const notificationStatus = controller.query(ctx);
+		let identityFile = ctx.sessionManager.getSessionFile?.();
+		const ownsIdentity = () => identityFile === ctx.sessionManager.getSessionFile?.();
+		const notificationsEnabledForSession = notificationStatus.genericSessionEnabled;
 		const sdkEnabledForSession =
 			(options.sdkHostModeSupported ?? true) && shouldHostSdk(settings, isNotificationEligibleContext(ctx));
 		const lifecycleRequired = lifecycleStartupCapability !== undefined;
@@ -5274,6 +5263,73 @@ export function createNotificationsExtension(
 		// build information and required capability while lifecycle startup can settle
 		// a structured failure instead of leaving the lifecycle caller pending.
 		const token = resolveToken();
+		const persistedSessionFile =
+			typeof ctx.sessionManager?.getSessionFile === "function" ? ctx.sessionManager.getSessionFile() : null;
+		const reconciliationSessionId =
+			typeof ctx.sessionManager?.getSessionId === "function" ? ctx.sessionManager.getSessionId() : "";
+		const sessionFile = reconciliationSessionId
+			? resolveReconciliationSessionFile(persistedSessionFile, stateRoot, String(reconciliationSessionId))
+			: null;
+		const durableStore =
+			sessionFile && reconciliationSessionId
+				? createReconciliationStore({ sessionFile, sessionId: String(reconciliationSessionId) })
+				: null;
+		let registration: SessionIndexEvent | undefined;
+		let publishedEndpointUrl: string | undefined;
+		let inboundWork = 0;
+		// Native hello is fixed at construction. Opt in only for the exact handler
+		// installed below, never for an ambient lifecycle request environment variable.
+		const releaseIdle = createIdleReleaseHandler({
+			ctx,
+			sessionId: id,
+			sessionFile,
+			stateRoot: endpointStateRoot,
+			token,
+			brokerRegistrationRequired: lifecycleRequired,
+			lifecycleRequestId,
+			ephemeral: options.ephemeral,
+			registration: () => registration,
+			endpointUrl: () => publishedEndpointUrl,
+			store: durableStore,
+			async ready() {
+				await reconciliationReady;
+				await kindReconciliation.drain();
+				return reconciliationProducers.size === 0;
+			},
+			captureOwner() {
+				const owner = runtime;
+				if (!owner) return undefined;
+				return {
+					idle: () =>
+						runtimes.get(id) === owner &&
+						!extensionShuttingDown &&
+						!lifecycleStartupCapability?.cancelled &&
+						!owner.stopping &&
+						!owner.inboundFenced &&
+						!owner.busy &&
+						!owner.activePromptCorrelation &&
+						!owner.pendingInbound.size &&
+						!owner.deferredInboundControls.length &&
+						!owner.inFlightTools.size &&
+						!inboundWork &&
+						!identityControlInFlight &&
+						!pendingInteractive.size &&
+						!pendingPromptCorrelations.length &&
+						!pendingPromptCorrelationsBySdkRunToken.size &&
+						!inFlightGateResolutions.size &&
+						!reconciliationProducers.size &&
+						!queuedRemovalTerminals.size &&
+						!sessionLifecycleTasks.size &&
+						!branchStartupTasks.size &&
+						[...promptSubmissions.values()].every(
+							submission => submission.terminal && submission.phase === "delivered",
+						),
+					fence() {
+						owner.inboundFenced = true;
+					},
+				};
+			},
+		});
 		let server: NotificationServer;
 		try {
 			const { NotificationServer, nativeBuildInfo } = sdkBusNatives();
@@ -5282,7 +5338,7 @@ export function createNotificationsExtension(
 				nativeVersion: nativeBuildInfo().version,
 				notificationServer: NotificationServer.prototype,
 			});
-			server = new NotificationServer(id, token, endpointStateRoot, true);
+			server = new NotificationServer(id, token, endpointStateRoot, true, releaseIdle !== undefined);
 		} catch (error) {
 			if (lifecycleRequired) return failLifecycleStartup("failed", error);
 			throw error;
@@ -5776,17 +5832,6 @@ export function createNotificationsExtension(
 		// (contract documented in ./prompt-reconciliation and ../prompt-status).
 		// Active records never age into terminal; documented TTL/capacity
 		// eviction is the only removal, after which lookups report `unknown`.
-		const persistedSessionFile =
-			typeof ctx.sessionManager?.getSessionFile === "function" ? ctx.sessionManager.getSessionFile() : null;
-		const reconciliationSessionId =
-			typeof ctx.sessionManager?.getSessionId === "function" ? ctx.sessionManager.getSessionId() : "";
-		const sessionFile = reconciliationSessionId
-			? resolveReconciliationSessionFile(persistedSessionFile, stateRoot, String(reconciliationSessionId))
-			: null;
-		const durableStore =
-			sessionFile && reconciliationSessionId
-				? createReconciliationStore({ sessionFile, sessionId: String(reconciliationSessionId) })
-				: null;
 		const kindReconciliation = createKindAwareReconciliation({ store: durableStore });
 		// #4743: reconciliation publications and the executions that produce them
 		// are fire-and-forget at their call sites; without joining the PRODUCERS a
@@ -6373,7 +6418,9 @@ export function createNotificationsExtension(
 			)
 				correlations.unshift(root);
 			const owners = new Set<string>();
+			const isMessageUpdate = event.type === "message_update";
 			let payload: ReturnType<typeof toAgentWireEventPayload> | undefined;
+			let compactPayload: ReturnType<typeof toCompactTurnStreamEventPayload> | undefined;
 			for (const correlation of correlations) {
 				// Renewal is attributed exactly like the correlated delivery below.
 				renewPromptDeadline(correlation, event);
@@ -6381,11 +6428,23 @@ export function createNotificationsExtension(
 				const submission = promptSubmissions.get(promptSubmissionKey(correlation));
 				if (!submission || submission.abandoned) continue;
 				owners.add(submission.connectionId);
-				payload ??= toAgentWireEventPayload(event);
+				const wantsCompact =
+					isMessageUpdate &&
+					sdkRuntime?.hasConnectionCapability(submission.connectionId, TURN_STREAM_COMPACT_CAPABILITY) === true;
+				let framePayload:
+					| ReturnType<typeof toAgentWireEventPayload>
+					| ReturnType<typeof toCompactTurnStreamEventPayload>;
+				if (wantsCompact) {
+					compactPayload ??= toCompactTurnStreamEventPayload(event);
+					framePayload = compactPayload;
+				} else {
+					payload ??= toAgentWireEventPayload(event);
+					framePayload = payload;
+				}
 				const frame = {
 					type: "event",
 					kind: event.type,
-					payload,
+					payload: framePayload,
 					...correlation,
 				};
 				if (!submission.acknowledged) {
@@ -6400,20 +6459,44 @@ export function createNotificationsExtension(
 			// intact, and off the durable lifecycle replay ring, like owner content.
 			if (sdkRuntime) {
 				try {
-					const hasObserver = sdkRuntime
+					const observers = sdkRuntime
 						.connectionIdsWithCapabilities([TURN_STREAM_CAPABILITY])
-						.some(connectionId => !owners.has(connectionId));
-					if (hasObserver) {
-						payload ??= toAgentWireEventPayload(event);
-						sdkRuntime.sendFrameToCapabilities(
-							[TURN_STREAM_CAPABILITY],
-							{
+						.filter(connectionId => !owners.has(connectionId));
+					if (observers.length > 0) {
+						if (!isMessageUpdate) {
+							payload ??= toAgentWireEventPayload(event);
+							sdkRuntime.sendFrameToConnections(observers, {
 								type: "event",
 								kind: event.type,
 								payload,
-							},
-							owners,
-						);
+							});
+						} else {
+							const compactObservers: string[] = [];
+							const legacyObservers: string[] = [];
+							for (const connectionId of observers) {
+								if (sdkRuntime.hasConnectionCapability(connectionId, TURN_STREAM_COMPACT_CAPABILITY)) {
+									compactObservers.push(connectionId);
+								} else {
+									legacyObservers.push(connectionId);
+								}
+							}
+							if (compactObservers.length > 0) {
+								compactPayload ??= toCompactTurnStreamEventPayload(event);
+								sdkRuntime.sendFrameToConnections(compactObservers, {
+									type: "event",
+									kind: event.type,
+									payload: compactPayload,
+								});
+							}
+							if (legacyObservers.length > 0) {
+								payload ??= toAgentWireEventPayload(event);
+								sdkRuntime.sendFrameToConnections(legacyObservers, {
+									type: "event",
+									kind: event.type,
+									payload,
+								});
+							}
+						}
 					}
 				} catch {
 					// Content delivery is best-effort and must not interrupt execution.
@@ -7370,7 +7453,7 @@ export function createNotificationsExtension(
 			discardPromptAcceptance,
 			onPromptDiverted,
 			onPromptPromoted,
-			() => runtime?.stopping !== true,
+			() => runtime?.stopping !== true && !runtime?.inboundFenced && !host?.releasingIdle,
 			trackGateResolution,
 			admitPromptSubmission,
 			releasePromptAdmission,
@@ -8648,6 +8731,7 @@ export function createNotificationsExtension(
 		}
 
 		sdkRuntime = new SessionSdkSessionRuntime({
+			releaseIdle,
 			secureLocalAuthority,
 			masterOwnerSessionId: options.masterOwnerSessionId,
 			onBrokerRegistered: options.onBrokerRegistered,
@@ -8889,7 +8973,11 @@ export function createNotificationsExtension(
 						acknowledgePrompt(connectionId, { commandId: result.commandId, turnId: result.turnId });
 				}
 
-				if (request.operation === "session.close" && response.ok === true) ctx.shutdown();
+				if (
+					(request.operation === "session.close" || request.operation === "session.release_idle") &&
+					response.ok === true
+				)
+					ctx.shutdown();
 			},
 			control: async (connectionId, frame, signal) => {
 				const request = frame as {
@@ -9172,7 +9260,15 @@ export function createNotificationsExtension(
 			if (!options.runBtwTurn) throw new Error("Ephemeral turns are unavailable.");
 			const generation = initializedRuntime.policyGeneration;
 			if (initializedRuntime.policySuspended) throw new Error("Notification policy is provisional.");
-			const result = await options.runBtwTurn(question, signal);
+			if (initializedRuntime.host.releasingIdle || initializedRuntime.inboundFenced)
+				throw new Error("Session is releasing.");
+			inboundWork++;
+			let result: Awaited<ReturnType<typeof options.runBtwTurn>>;
+			try {
+				result = await options.runBtwTurn(question, signal);
+			} finally {
+				inboundWork--;
+			}
 			if (
 				initializedRuntime.policySuspended ||
 				initializedRuntime.policyGeneration !== generation ||
@@ -9342,6 +9438,7 @@ export function createNotificationsExtension(
 			server.onReply((err, reply) => {
 				if (err || !reply) return;
 				if (
+					initializedRuntime.host.releasingIdle ||
 					runtime?.inboundFenced ||
 					runtime?.stopping ||
 					runtime?.policySuspended ||
@@ -9590,7 +9687,7 @@ export function createNotificationsExtension(
 				if (err || !inbound) return;
 				const notificationOrigin = liveHostCapabilities(inbound.connectionId)?.has(ASK_SELECTED_ACK_CAPABILITY);
 				const admission = notificationInboundAdmission({
-					inboundFenced: initializedRuntime.inboundFenced,
+					inboundFenced: initializedRuntime.inboundFenced || initializedRuntime.host.releasingIdle,
 					policySuspended: runtime?.policySuspended ?? false,
 					notificationOrigin: notificationOrigin ?? false,
 					controlCommand: inbound.kind === "control_command",
@@ -9711,6 +9808,7 @@ export function createNotificationsExtension(
 						// acceptance is signalled by the preflight-acceptance callback instead
 						// of after the await; a rejection (preflight, admission, or later)
 						// still reaches the catch and maps to a rejected ack.
+						inboundWork++;
 						await api.sendUserMessage(content, {
 							...(deliverAsSteer ? { deliverAs: "steer" as const } : {}),
 							onPreflightAcceptCommit: acceptAdmission,
@@ -9728,6 +9826,8 @@ export function createNotificationsExtension(
 							"injection_failed",
 						);
 						logger.warn(`notifications: sendUserMessage failed: ${String(e)}`);
+					} finally {
+						inboundWork--;
 					}
 					return;
 				}
@@ -9778,12 +9878,14 @@ export function createNotificationsExtension(
 						});
 						return;
 					}
-					void executeNotificationControlCommand(
-						parseControlCommandPayload(inbound.commandJson),
-						ctx,
-						api,
-						inbound.sessionId,
-					).then(result => {
+					inboundWork++;
+					try {
+						const result = await executeNotificationControlCommand(
+							parseControlCommandPayload(inbound.commandJson),
+							ctx,
+							api,
+							inbound.sessionId,
+						);
 						if (runtime !== activeRuntime) return;
 						pushSessionFrame(activeRuntime, {
 							type: "control_command_result",
@@ -9794,7 +9896,9 @@ export function createNotificationsExtension(
 							message: result.message,
 							modelChoices: result.modelChoices,
 						});
-					});
+					} finally {
+						inboundWork--;
+					}
 				}
 			});
 
@@ -9819,8 +9923,17 @@ export function createNotificationsExtension(
 				sessionId: id,
 				...buildIdentity(ctx.cwd, ctx.sessionManager.getSessionName(), telegramTopicsEnabled()),
 			};
-			emitSessionEvent(initializedRuntime, identityHeader);
+			// Broker-created/resumed sessions owe SDK clients identity even without
+			// managed delivery. Only the internal capability proves lifecycle ownership;
+			// an ambient request ID must not unmute an ordinary dormant command.
+			let identityPublished =
+				lifecycleRequired ||
+				(ownsIdentity() &&
+					notificationStatus.eligible &&
+					notificationStatus.genericEligibilitySource !== "hard_opt_out");
+			if (identityPublished) emitSessionEvent(initializedRuntime, identityHeader);
 			const endpoint = await sdkRuntime.startTransport();
+			publishedEndpointUrl = endpoint.url;
 			initializedRuntime.notificationOwnerState = "ready";
 			if (notificationsEnabledForSession && settingsAvailable && settings) {
 				// Daemon ownership is acquired AFTER the core SDK endpoint is
@@ -9875,36 +9988,31 @@ export function createNotificationsExtension(
 				return { status: "failed" };
 			}
 
-			server.pushFrame(JSON.stringify(identityHeader));
+			if (identityPublished && (lifecycleRequired || ownsIdentity()))
+				server.pushFrame(JSON.stringify(identityHeader));
 			let publishedSessionName = identityHeader.title;
-			const sessionNameObserver = setInterval(() => {
+			const publishCurrentIdentity = () => {
 				if (runtime?.stopping || runtimes.get(id) !== runtime) return;
 				if (ctx.sessionManager.getSessionId() !== id) return;
+				if (!lifecycleRequired && !ownsIdentity()) return;
 				const sessionName = ctx.sessionManager.getSessionName();
-				if (!sessionName || sessionName === publishedSessionName) return;
-				publishedSessionName = sessionName;
+				if (identityPublished && (!sessionName || sessionName === publishedSessionName)) return;
 				const identity = {
 					type: "identity_header",
 					sessionId: id,
 					...buildIdentity(ctx.cwd, sessionName, telegramTopicsEnabled()),
 				};
+				publishedSessionName = identity.title;
+				identityPublished = true;
 				const positionedRecipients = emitSessionEvent(initializedRuntime, identity);
 				server.pushFrame(JSON.stringify(identity), positionedRecipients);
+			};
+			const sessionNameObserver = setInterval(() => {
+				if (identityPublished) publishCurrentIdentity();
 			}, 250);
 			sessionNameObserver.unref?.();
 			runtime.stopSessionNameObserver = () => clearInterval(sessionNameObserver);
-			const sessionNameAfterStartup =
-				ctx.sessionManager.getSessionId() === id ? ctx.sessionManager.getSessionName() : undefined;
-			if (sessionNameAfterStartup && sessionNameAfterStartup !== publishedSessionName) {
-				publishedSessionName = sessionNameAfterStartup;
-				const identity = {
-					type: "identity_header",
-					sessionId: id,
-					...buildIdentity(ctx.cwd, sessionNameAfterStartup, telegramTopicsEnabled()),
-				};
-				const positionedRecipients = emitSessionEvent(initializedRuntime, identity);
-				server.pushFrame(JSON.stringify(identity), positionedRecipients);
-			}
+			if (identityPublished) publishCurrentIdentity();
 			const agentDir = brokerAgentDir;
 			if (lifecycleRequired && !agentDir) throw new Error("Lifecycle SDK host requires an agent directory.");
 			if (lifecycleRequired && !lifecycleRequestId)
@@ -9918,8 +10026,8 @@ export function createNotificationsExtension(
 					throwIfLifecycleStopped();
 					const locator = await resolveSessionLocator(ctx.cwd, endpointStateRoot);
 					const endpointPath = path.join(endpointStateRoot, "sdk", `${id}.json`);
-					const endpointMtimeMs = fs.statSync(endpointPath).mtimeMs;
 					const endpointIdentity = fs.statSync(endpointPath, { bigint: true });
+					const endpointMtimeMs = Number(endpointIdentity.mtimeNs) / 1_000_000;
 					const endpointFileId = `${endpointIdentity.dev}:${endpointIdentity.ino}`;
 					const hostProcessIncarnation = processIncarnation(process.pid);
 					const direct = await reattestMasterSessionIdentity({
@@ -9934,7 +10042,6 @@ export function createNotificationsExtension(
 						processIncarnation: hostProcessIncarnation,
 					});
 					throwIfLifecycleStopped();
-					let registration: SessionIndexEvent | undefined;
 					await host.registerWithBroker({
 						// The endpoint is written before registration. Its exact mtime
 						// binds this index generation to that discovery record.
@@ -10018,6 +10125,9 @@ export function createNotificationsExtension(
 			initializedRuntime.enableNotifications = () => {
 				const runtime = startedRuntime;
 				if (runtime.notificationsActive) return;
+				// Only a fresh activation transfers ordinary title publication to a copy.
+				identityFile = ctx.sessionManager.getSessionFile?.();
+				publishCurrentIdentity();
 				ephemeralTurns.enable();
 				runtime.notificationsActive = true;
 				runtime.disposeAnswerSource = registerInteractiveAnswerSource(
@@ -10214,6 +10324,21 @@ export function createNotificationsExtension(
 		}
 	}
 
+	function suspendNotificationPolicy(runtime: SessionRuntime): void {
+		runtime.policyGeneration++;
+		runtime.policySuspended = true;
+		runtime.gatePresentations?.setPublicationSuspended(true);
+		runtime.redact = true;
+		runtime.verbosity = "lean";
+		runtime.stream = false;
+		for (const [toolCallId, tool] of runtime.inFlightTools) {
+			runtime.inFlightTools.set(toolCallId, {
+				toolName: tool.toolName,
+				...(tool.pendingPhase ? { pendingPhase: tool.pendingPhase } : {}),
+			});
+		}
+	}
+
 	const sessionRuntime: NotificationSessionRuntime<ExtensionContext> = {
 		isRunning: binding => {
 			const runtime = runtimes.get(binding.sessionId);
@@ -10273,21 +10398,7 @@ export function createNotificationsExtension(
 		refreshPolicy: (binding, policy) => {
 			const runtime = runtimes.get(binding.sessionId);
 			if (!runtime) return;
-			if (policy.mode === "provisional") {
-				runtime.policyGeneration++;
-				runtime.policySuspended = true;
-				runtime.gatePresentations?.setPublicationSuspended(true);
-				runtime.redact = true;
-				runtime.verbosity = "lean";
-				runtime.stream = false;
-				for (const [toolCallId, tool] of runtime.inFlightTools) {
-					runtime.inFlightTools.set(toolCallId, {
-						toolName: tool.toolName,
-						...(tool.pendingPhase ? { pendingPhase: tool.pendingPhase } : {}),
-					});
-				}
-				return;
-			}
+			if (policy.mode === "provisional") return suspendNotificationPolicy(runtime);
 			const wasPolicySuspended = runtime.policySuspended;
 			const redactionEnabled = policy.redact && !runtime.committedRedact;
 			runtime.policyGeneration++;
@@ -10305,6 +10416,8 @@ export function createNotificationsExtension(
 		activate: binding => {
 			const runtime = runtimes.get(binding.sessionId);
 			if (!runtime || runtime.stopping) return;
+			// A queued reconciliation can outlive a same-ID transcript switch.
+			if ((binding.context.sessionManager.getSessionFile?.() ?? undefined) !== binding.sessionFile) return;
 			// Activation is only valid after the controller commits a stable policy;
 			// never expose deferred presentations while provisional policy is held.
 			if (runtime.policySuspended) return;
@@ -10569,6 +10682,14 @@ export function createNotificationsExtension(
 		const newId = sessionId(ctx);
 		const prevId = activeRuntimeId ?? sessionIdFromFile(event.previousSessionFile);
 		if (prevId === newId) {
+			// Keep the SDK lifecycle owner, but detach delivery before awaiting
+			// startup or reconciling a different transcript with the same header.
+			const current = runtimes.get(newId);
+			if (current && event.previousSessionFile !== ctx.sessionManager.getSessionFile?.()) {
+				// Inbound authority may already exist even without active local adapters.
+				suspendNotificationPolicy(current);
+				if (current.notificationsActive) await stopSession(newId, "notifications", current);
+			}
 			const pendingStartup = sessionStartPromises.get(newId);
 			if (pendingStartup) {
 				if (awaitStartup) {

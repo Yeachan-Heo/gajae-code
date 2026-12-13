@@ -3,8 +3,13 @@
  * environment a broker it launches starts from.
  */
 import { afterEach, expect, test } from "bun:test";
+import * as path from "node:path";
 import { brokerSpawnEnvironmentForTest, setBrokerLaunchEnvironment } from "../src/sdk/broker/ensure";
-import type { SdkInternalSpawnCommand } from "../src/sdk/broker/runtime";
+import {
+	resolveSdkInternalSpawnCommandForTest,
+	type SdkInternalRuntimeDescriptorTestOptions,
+	type SdkInternalSpawnCommand,
+} from "../src/sdk/broker/runtime";
 
 const command: SdkInternalSpawnCommand = {
 	kind: "compiled",
@@ -45,6 +50,7 @@ const sourceCommand: SdkInternalSpawnCommand = { kind: "bun-source", file: "bun"
 const mixedCase = {
 	PROVIDER_API_KEY: "k",
 	bun_options: "--inspect",
+	Bun_Inspect_Preload: "inert",
 	Bun_Options: "--inspect",
 	Gjc_Compiled: "1",
 	pi_compiled: "1",
@@ -64,4 +70,21 @@ test("on Windows, Bun flags and compiled markers are scrubbed whatever their cas
 test("on POSIX, where names are case-sensitive, only the exact names are Bun's flags and markers", () => {
 	setBrokerLaunchEnvironment({ ...mixedCase, BUN_OPTIONS: "--inspect", GJC_COMPILED: "1" });
 	expect(onPlatform("linux", () => brokerSpawnEnvironmentForTest(sourceCommand))).toEqual(mixedCase);
+});
+
+test("the launch environment of an SDK child follows the same rule", () => {
+	const markerPath = "/$bunfs/root/internal-source-marker-2178-abcd.txt";
+	const compiled: SdkInternalRuntimeDescriptorTestOptions = {
+		markerPath,
+		embeddedFiles: [{ name: path.basename(markerPath) }],
+	};
+	const launchEnvironment = (platform: NodeJS.Platform, options: SdkInternalRuntimeDescriptorTestOptions = {}) =>
+		onPlatform(
+			platform,
+			() =>
+				resolveSdkInternalSpawnCommandForTest("session-host-internal", { ...options, environment: mixedCase }).env,
+		);
+	expect(launchEnvironment("win32")).toEqual({ PROVIDER_API_KEY: "k" });
+	expect(launchEnvironment("win32", compiled)).toEqual({ PROVIDER_API_KEY: "k", Gjc_Compiled: "1", pi_compiled: "1" });
+	expect(launchEnvironment("linux")).toEqual(mixedCase);
 });
