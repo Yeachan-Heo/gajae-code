@@ -835,8 +835,23 @@ fn visible_width_u16_up_to(data: &[u16], limit: usize, tab_width: usize) -> (usi
 		if data[i] <= 0x7f {
 			i += 1;
 		}
-		while i < len && data[i] > 0x7f {
-			i += 1;
+		loop {
+			while i < len && data[i] > 0x7f {
+				i += 1;
+			}
+			// Under UAX #29 GB9b (`Prepend × [^ Control CR LF]`), a non-ASCII Prepend
+			// code point joins with a following printable ASCII base (`0x20..=0x7E`),
+			// which can itself be followed by non-ASCII Extend/ZWJ/SpacingMark code
+			// points (e.g. `\u{0600}#\u{FE0F}\u{20E3}`). Keep that single printable
+			// ASCII unit — and any immediately following non-ASCII run — inside the
+			// same grapheme scan segment.
+			if i < len && (0x20..=0x7e).contains(&data[i]) {
+				i += 1;
+				if i < len && data[i] > 0x7f {
+					continue;
+				}
+			}
+			break;
 		}
 		let ok = for_each_grapheme_u16_slow(&data[non_ascii_start..i], tab_width, |_, w| {
 			width = width.saturating_add(w);
@@ -2866,6 +2881,14 @@ mod tests {
 			to_u16("abcd\u{0301}efgh"),
 			to_u16("a\u{fe20}b\u{093e}c\u{094d}d"),
 			to_u16("abcd\u{e0100}efgh"),
+			to_u16("\u{0600}#\u{fe0f}\u{20e3}"),
+			to_u16("\u{0600}#\u{fe0f}\u{20e3} x"),
+			to_u16("abcd\u{0600}#\u{fe0f}\u{20e3} x"),
+			to_u16("\u{0600}\u{0601}1\u{fe0f}\u{20e3}"),
+			to_u16("\u{110bd}#\u{fe0f}\u{20e3}"),
+			to_u16("\u{0600}a\u{0301}"),
+			to_u16("\u{0600}\t#\u{fe0f}\u{20e3}"),
+			to_u16("\u{0600}\x1b[31m#\u{fe0f}\u{20e3}\x1b[0m"),
 			to_u16("\t\u{0301}x"),
 			to_u16("한\r\n글\t끝"),
 			to_u16("a\0b\0c\0\0"),
@@ -2882,6 +2905,113 @@ mod tests {
 					reference_visible_width_u16_up_to(case, limit, DEFAULT_TAB_WIDTH),
 					"parity mismatch at limit={limit} case={case:?}"
 				);
+			}
+		}
+
+		// Exact UAX #29 GB9b regression: Prepend + ASCII keycap stays one cluster
+		// (width 2), so appending " x" fits on one 4-cell wrapped row.
+		let prepend_keycap = to_u16("\u{0600}#\u{fe0f}\u{20e3}");
+		assert_eq!(visible_width_u16(&prepend_keycap, DEFAULT_TAB_WIDTH), 2);
+		assert_eq!(visible_widths_u16(&[prepend_keycap.as_slice()], DEFAULT_TAB_WIDTH), vec![2]);
+		let prepend_wrapped =
+			wrap_text_with_ansi_impl(&to_u16("\u{0600}#\u{fe0f}\u{20e3} x"), 4, DEFAULT_TAB_WIDTH);
+		assert_eq!(prepend_wrapped.as_slice(), &[to_u16("\u{0600}#\u{fe0f}\u{20e3} x")]);
+
+		// Exhaustive Unicode Prepend × ASCII suffix parity across limits.
+		let prepend_chars: &[char] = &[
+			'\u{0600}',
+			'\u{0601}',
+			'\u{0602}',
+			'\u{0603}',
+			'\u{0604}',
+			'\u{0605}',
+			'\u{06dd}',
+			'\u{070f}',
+			'\u{0890}',
+			'\u{0891}',
+			'\u{08e2}',
+			'\u{0d4e}',
+			'\u{110bd}',
+			'\u{110cd}',
+			'\u{111c2}',
+			'\u{111c3}',
+			'\u{1193f}',
+			'\u{11941}',
+			'\u{11a3a}',
+			'\u{11a84}',
+			'\u{11a85}',
+			'\u{11a86}',
+			'\u{11a87}',
+			'\u{11a88}',
+			'\u{11a89}',
+			'\u{11d46}',
+			'\u{11f02}',
+		];
+		let suffixes =
+			["#", "#\u{fe0f}\u{20e3}", "1\u{fe0f}\u{20e3}", "a", "a\u{0301}", "\t", "\x7f"];
+		for &p in prepend_chars {
+			for suffix in suffixes {
+				for prefix in ["", "abcd"] {
+					let text = format!("{prefix}{p}{suffix} x");
+					let utf16 = to_u16(&text);
+					for limit in [0usize, 1, 2, 3, 4, 6, usize::MAX] {
+						assert_eq!(
+							visible_width_u16_up_to(&utf16, limit, DEFAULT_TAB_WIDTH),
+							reference_visible_width_u16_up_to(&utf16, limit, DEFAULT_TAB_WIDTH),
+							"GB9b parity mismatch for U+{:04X} prefix={prefix:?} suffix={suffix:?} \
+							 limit={limit}",
+							p as u32
+						);
+					}
+				}
+			}
+		}
+
+		// SWAR ASCII loop sweep: lengths 0..=64, alignment offsets 0..4, tabs, C0
+		// controls, DEL, ANSI escapes, and non-ASCII/Prepend transitions across
+		// limits and tab widths.
+		for len in 0usize..=64 {
+			let ascii: Vec<u16> = (0..len)
+				.map(|idx| (b'a' + (idx % 26) as u8) as u16)
+				.collect();
+			for limit in [0usize, 1, 3, 4, 5, 7, 8, 16, 32, 64, usize::MAX] {
+				assert_eq!(
+					visible_width_u16_up_to(&ascii, limit, DEFAULT_TAB_WIDTH),
+					reference_visible_width_u16_up_to(&ascii, limit, DEFAULT_TAB_WIDTH),
+					"SWAR ASCII length mismatch at len={len} limit={limit}"
+				);
+			}
+		}
+		let injections = [
+			"\t",
+			"\0",
+			"\r",
+			"\n",
+			"\x1f",
+			"\x7f",
+			"\x1b[31m",
+			"─",
+			"한",
+			"\u{0600}#\u{fe0f}\u{20e3}",
+		];
+		for offset in 0usize..4 {
+			let lead = "x".repeat(offset);
+			for tail_len in [0usize, 1, 3, 4, 5, 11, 16] {
+				let tail = "y".repeat(tail_len);
+				for &inj in &injections {
+					let text = format!("{lead}{inj}{tail}");
+					let utf16 = to_u16(&text);
+					for tab_width in [1usize, 3, 4, 8] {
+						for limit in [0usize, 1, 2, 3, 4, 5, 8, 16, usize::MAX] {
+							assert_eq!(
+								visible_width_u16_up_to(&utf16, limit, tab_width),
+								reference_visible_width_u16_up_to(&utf16, limit, tab_width),
+								"SWAR offset={offset} tail_len={tail_len} inj={inj:?} tab={tab_width} \
+								 limit={limit}"
+							);
+						}
+					}
+				}
 			}
 		}
 	}
