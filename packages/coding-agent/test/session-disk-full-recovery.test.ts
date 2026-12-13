@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
+import * as native from "@gajae-code/natives";
 import { ManagedSessionDescendantStore } from "../src/session/internal/managed-session-storage";
 import { SessionManager } from "../src/session/session-manager";
 
@@ -99,6 +100,30 @@ describe("SessionManager disk-full recovery", () => {
 		});
 	}
 
+	// Linux routes managed appends through the native store, which reports a full disk as the
+	// result code `no_space` rather than an errno; the wrapper must carry it to recovery.
+	it.skipIf(process.platform !== "linux")("recovers from the native store's no_space result", async () => {
+		const manager = await managedSession();
+		try {
+			const sessionFile = await onDisk(manager);
+			const appendSpy = vi
+				.spyOn(native.RecoveryFsRoot.prototype, "appendManaged")
+				.mockImplementation(
+					() => ({ ok: false, code: "no_space" }) as ReturnType<native.RecoveryFsRoot["appendManaged"]>,
+				);
+			expect(() => manager.appendMessage({ role: "user", content: "while-full", timestamp: 2 })).toThrow("no_space");
+
+			appendSpy.mockRestore();
+			manager.appendMessage({ role: "user", content: "after-free", timestamp: 3 });
+			await manager.flush();
+			const contents = await persistedContents(sessionFile);
+			expect(contents).not.toBe("torn");
+			expect(contents).toContain("after-free");
+		} finally {
+			await manager.close();
+		}
+	});
+
 	it("rewrites a line a full disk tore, once space clears", async () => {
 		const manager = await fileSession();
 		try {
@@ -135,6 +160,27 @@ describe("SessionManager disk-full recovery", () => {
 		expect((await manager.closeStrict()).kind).toBe("close_failed_retryable");
 		// The retried close publishes it: the transcript resumes again.
 		expect((await manager.closeStrict()).kind).toBe("closed");
+		expect(await persistedContents(sessionFile)).toEqual(["before"]);
+		expect((await SessionManager.inspectSessionTailReadOnly(sessionFile)).kind).not.toBe("error");
+	});
+
+	it("repairs a strictly resumed torn tail on an ordinary close retry", async () => {
+		const created = await fileSession();
+		const sessionFile = await onDisk(created);
+		await created.close();
+		const inspection = await SessionManager.inspectSessionTailReadOnly(sessionFile);
+		if (inspection.kind === "error") throw new Error(`Expected resumable session, got ${inspection.reason}`);
+		const opened = await SessionManager.openExistingStrict(inspection.identity, path.dirname(sessionFile));
+		if (opened.kind !== "opened") throw new Error(`Expected strict open, got ${opened.kind}`);
+		const manager = opened.manager;
+
+		const writeSpy = tearLineOnFullDisk("while-full");
+		expect(() => manager.appendMessage({ role: "user", content: "while-full", timestamp: 2 })).toThrow("ENOSPC");
+		writeSpy.mockRestore();
+
+		// The first close reports the writer's stored error; the retry must repair before releasing.
+		await expect(manager.close()).rejects.toThrow("ENOSPC");
+		await manager.close();
 		expect(await persistedContents(sessionFile)).toEqual(["before"]);
 		expect((await SessionManager.inspectSessionTailReadOnly(sessionFile)).kind).not.toBe("error");
 	});

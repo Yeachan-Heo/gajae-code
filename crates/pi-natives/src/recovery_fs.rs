@@ -2762,8 +2762,12 @@ fn create(
 	// exactly once to `File`.
 	let mut file = unsafe { File::from_raw_fd(fd) };
 	crate::path_identity::platform::secure_created_owner_only_file(&file)?;
-	file.write_all(data).map_err(|_| "io_error")?;
-	file.sync_all().map_err(|_| "fsync_failed")?;
+	file
+		.write_all(data)
+		.map_err(|error| io_error_code(&error, "io_error"))?;
+	file
+		.sync_all()
+		.map_err(|error| io_error_code(&error, "fsync_failed"))?;
 	crate::path_identity::platform::verify_created_owner_only_file(&file)?;
 	let identity = regular_identity(&file)?;
 	// SAFETY: `libc::stat` may be zero-initialized before `fstatat` fills its
@@ -4218,6 +4222,18 @@ fn remove_managed(
 	))
 }
 
+/// The result code for a failed managed write or sync. A full device or quota
+/// is `no_space`, so the session layer can tell it apart from an uncertain
+/// write and retry once space is freed; every other failure keeps its generic
+/// `fallback`.
+#[cfg(target_os = "linux")]
+fn io_error_code(error: &std::io::Error, fallback: &'static str) -> &'static str {
+	match error.raw_os_error() {
+		Some(libc::ENOSPC) | Some(libc::EDQUOT) => "no_space",
+		_ => fallback,
+	}
+}
+
 #[cfg(target_os = "linux")]
 fn append_managed(
 	root: &File,
@@ -4278,8 +4294,12 @@ fn append_managed(
 	if named.st_dev.to_string() != expected_dev || named.st_ino.to_string() != expected_ino {
 		return Err("identity_mismatch");
 	}
-	file.write_all(data).map_err(|_| "io_error")?;
-	file.sync_all().map_err(|_| "fsync_failed")?;
+	file
+		.write_all(data)
+		.map_err(|error| io_error_code(&error, "io_error"))?;
+	file
+		.sync_all()
+		.map_err(|error| io_error_code(&error, "fsync_failed"))?;
 	crate::path_identity::platform::verify_created_owner_only_file(&file)?;
 	// From here the bytes are written: a changed file is not a refusal before the
 	// write, so it gets its own code.
@@ -5228,6 +5248,18 @@ fn remove_managed_tree(
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn managed_write_failures_keep_a_full_disk_distinct() {
+		for errno in [libc::ENOSPC, libc::EDQUOT] {
+			let error = std::io::Error::from_raw_os_error(errno);
+			assert_eq!(io_error_code(&error, "io_error"), "no_space");
+			assert_eq!(io_error_code(&error, "fsync_failed"), "no_space");
+		}
+		let uncertain = std::io::Error::from_raw_os_error(libc::EIO);
+		assert_eq!(io_error_code(&uncertain, "io_error"), "io_error");
+		assert_eq!(io_error_code(&uncertain, "fsync_failed"), "fsync_failed");
+	}
 
 	fn failures(result: Result<(), RetainedPublishError>) -> Vec<RecoveryFsPublishSyncFailure> {
 		match result {
