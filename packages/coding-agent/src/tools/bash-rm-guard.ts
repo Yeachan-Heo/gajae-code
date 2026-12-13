@@ -39,6 +39,8 @@ export interface RecursiveDeleteGuardOptions {
 	env?: Record<string, string | undefined>;
 	/** Platform whose path rules apply. Defaults to `process.platform`. */
 	platform?: NodeJS.Platform;
+	/** Non-following directory identity for a supplied filesystem. */
+	directoryId?: (target: string) => string | undefined;
 }
 
 export interface RecursiveDeleteGuardResult {
@@ -104,6 +106,7 @@ interface Context {
 	windows: boolean;
 	darwin: boolean;
 	realpath: boolean;
+	directoryId?: (target: string) => string | undefined;
 	/** Shared even across subshells: they can change the same filesystem. */
 	linksMayChange: boolean;
 	unmodeledScope?: string;
@@ -575,7 +578,7 @@ function unknown(): Expansion {
 }
 
 /** Expands `{a,b}` in unquoted text; returns undefined for forms it does not model (`{1..9}`). */
-function expandBraces(text: string): string[] | undefined {
+function expandBraces(text: string, budget = MAX_EXPANSIONS): string[] | undefined {
 	let depth = 0;
 	let open = -1;
 	for (let index = 0; index < text.length; index += 1) {
@@ -590,6 +593,7 @@ function expandBraces(text: string): string[] | undefined {
 				if (inner[at] === "{") level += 1;
 				else if (inner[at] === "}") level -= 1;
 				else if (inner[at] === "," && level === 0) {
+					if (options.length + 1 >= budget) return undefined;
 					options.push(inner.slice(from, at));
 					from = at + 1;
 				}
@@ -600,8 +604,10 @@ function expandBraces(text: string): string[] | undefined {
 				continue;
 			}
 			const results: string[] = [];
-			for (const option of options) {
-				const expanded = expandBraces(text.slice(0, open) + option + text.slice(index + 1));
+			for (const [at, option] of options.entries()) {
+				// Reserve one result per remaining sibling, bounding recursion depth too.
+				const available = budget - results.length - (options.length - at - 1);
+				const expanded = expandBraces(text.slice(0, open) + option + text.slice(index + 1), available);
 				if (expanded === undefined) return undefined;
 				results.push(...expanded);
 			}
@@ -676,6 +682,7 @@ function expandWord(word: Word, state: State, ctx: Context): Expansion[] {
 	const whole = word.parts.length === 1;
 	for (const part of word.parts) {
 		const options = expandPart(part, whole, state, ctx);
+		if (results.length * options.length > MAX_EXPANSIONS) return [unknown()];
 		const combined: Expansion[] = [];
 		for (const base of results) {
 			for (const option of options) {
@@ -688,7 +695,6 @@ function expandWord(word: Word, state: State, ctx: Context): Expansion[] {
 				});
 			}
 		}
-		if (combined.length > MAX_EXPANSIONS) return [unknown()];
 		results = combined;
 	}
 	return results;
@@ -733,14 +739,17 @@ function toHostPath(target: string, ctx: Context): string {
 }
 
 function keyOf(target: string, ctx: Context): string {
-	if (ctx.windows) return target.replace(/\\/gu, "/").toLowerCase();
+	if (ctx.windows) {
+		const normalized = target.replace(/\\/gu, "/").replace(/^[A-Z]:/u, drive => drive.toLowerCase());
+		return ctx.directoryId ? normalized : normalized.toLowerCase();
+	}
 	return ctx.darwin && !ctx.realpath ? target.toLowerCase() : target;
 }
 
 function directoryId(target: string): string | undefined {
 	try {
 		const stat = fs.lstatSync(target, { bigint: true });
-		return stat.isDirectory() ? `${stat.dev}:${stat.ino}` : undefined;
+		return stat.isDirectory() && stat.ino !== 0n ? `${stat.dev}:${stat.ino}` : undefined;
 	} catch {
 		return undefined;
 	}
@@ -810,12 +819,16 @@ function protectedHit(target: string, ctx: Context): string | undefined {
 		const label = ctx.targets.get(keyOf(form, ctx));
 		if (label) return `it would delete ${label} (${form})`;
 	}
-	// Darwin volumes may differ in case sensitivity. lstat never follows a final link.
-	if (ctx.darwin && ctx.realpath) {
-		const id = directoryId(resolved);
-		if (id) {
-			for (const [dir, label] of ctx.targets) {
-				if (directoryId(dir) === id) return `it would delete ${label} (${resolved})`;
+	// Bind mounts and case-insensitive aliases can survive realpath. Never follow a final link.
+	if (ctx.directoryId) {
+		const id = ctx.directoryId(resolved);
+		const folded = ctx.windows ? keyOf(resolved, ctx).toLowerCase() : undefined;
+		for (const [dir, label] of ctx.targets) {
+			const sameSpelling = folded !== undefined && folded === dir.toLowerCase();
+			if (!id && !sameSpelling) continue;
+			const protectedId = ctx.directoryId(dir);
+			if (id && protectedId ? id === protectedId : sameSpelling) {
+				return `it would delete ${label} (${resolved})`;
 			}
 		}
 	}
@@ -930,6 +943,8 @@ function recursiveRmOperands(args: Word[], state: State, ctx: Context): Expansio
 /** Check fixed action operands as well as the traversal supplying `{}`. */
 function findDeleteOperands(args: Word[], state: State, ctx: Context): Expansion[] | undefined {
 	const texts = args.map(arg => textOf(arg, state, ctx));
+	// Unknown argv can introduce an action or change the traversal roots.
+	if (texts.includes(undefined)) return [unknown()];
 	let deletes = texts.includes("-delete");
 	const fixed: Expansion[] = [];
 	for (let index = 0; index < texts.length; index += 1) {
@@ -1073,6 +1088,12 @@ function unwrapWords(
 		}
 		const name = text === undefined ? undefined : executable(text, ctx);
 		if (name === undefined || !WRAPPERS.has(name)) break;
+		// sudo -H, login mode or site policy can replace HOME for the child.
+		// The invoking shell still expands sudo's own argv against its original HOME.
+		if (name === "sudo") {
+			if (child === state) child = cloneState(state);
+			child.vars.set("HOME", [unknown()]);
+		}
 		wrapped = true;
 		index += 1;
 		const withArgument = OPTIONS_WITH_ARGUMENT[name];
@@ -1117,8 +1138,8 @@ function scriptsOf(words: Word[], state: State, ctx: Context): string[] {
 	let scripts = [""];
 	for (const word of words) {
 		const expansions = expandWord(word, state, ctx);
+		if (scripts.length * expansions.length > MAX_EXPANSIONS) return [UNKNOWN];
 		scripts = scripts.flatMap(prefix => expansions.map(expansion => `${prefix} ${expansion.script}`));
-		if (scripts.length > MAX_EXPANSIONS) return [UNKNOWN];
 	}
 	return scripts;
 }
@@ -1302,7 +1323,9 @@ function changeDirectory(simple: Simple, program: string, args: Word[], state: S
 	}
 	// The shell expands argv before applying assignments local to the builtin.
 	const operand = args[index];
-	const targets = operand ? expandWord(operand, state, ctx) : [literal(homeText(child, ctx))];
+	const targets = operand
+		? expandWord(operand, state, ctx)
+		: (child.vars.get("HOME") ?? [literal(homeText(child, ctx))]);
 	if (program === "popd" || args.length > index + 1 || (!operand && program === "pushd")) {
 		state.cwdUnknown = true;
 		return;
@@ -1478,6 +1501,7 @@ export function checkRecursiveDeletion(
 		windows,
 		darwin: platform === "darwin",
 		realpath: platform === process.platform,
+		directoryId: options.directoryId ?? (platform === process.platform ? directoryId : undefined),
 		linksMayChange: false,
 		requiresFreshShell: false,
 	};

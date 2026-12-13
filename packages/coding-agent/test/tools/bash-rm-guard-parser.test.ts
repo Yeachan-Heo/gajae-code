@@ -9,6 +9,42 @@ const sessionRoot = `${home}/work/repo`;
 const options = { home, sessionRoot, cwd: "/tmp", env: { HOME: home }, platform: "linux" as const };
 
 describe("recursive deletion preflight (parser only)", () => {
+	it("does not trust caller HOME inside sudo shells", () => {
+		const local = { ...options, env: { HOME: "/scratch" } };
+		expect(checkRecursiveDeletion(`sudo -n -H -u agent sh -c 'rm -rf "$HOME"'`, local).block).toBe(true);
+		expect(checkRecursiveDeletion(`sudo --set-home sh -c 'rm -rf ~'`, local).block).toBe(true);
+		expect(checkRecursiveDeletion(`sudo -H rm -rf "$HOME"`, local).block).toBe(false);
+	});
+
+	it("bounds brace products before materializing them", () => {
+		const check = (count: number) => checkRecursiveDeletion(`rm -rf /scratch/${"{a,b}".repeat(count)}`, options);
+		expect(check(6).block).toBe(false);
+		expect(check(40).block).toBe(true);
+	});
+
+	it("refuses unknown find actions but permits literal searches", () => {
+		expect(checkRecursiveDeletion(`find "$HOME" "$(printf '%s' -delete)"`, options).block).toBe(true);
+		expect(checkRecursiveDeletion(`find "$HOME" -name '*.ts' -print`, options).block).toBe(false);
+	});
+
+	it("recognizes a Linux directory exposed under another mount path", () => {
+		const directoryId = (dir: string) => (dir === home || dir === "/alias" ? "1:2" : undefined);
+		expect(checkRecursiveDeletion("rm -rf /alias", { ...options, directoryId }).block).toBe(true);
+		expect(checkRecursiveDeletion("rm -rf /other", { ...options, directoryId }).block).toBe(false);
+	});
+
+	it("distinguishes Windows case siblings only with distinct directory identities", () => {
+		const local = { platform: "win32" as const, cwd: "C:/work", home: "C:/Users/agent", sessionRoot: "C:/work/repo" };
+		const check = (id?: string) =>
+			checkRecursiveDeletion("rm -rf C:/work/Repo", {
+				...local,
+				directoryId: dir => (dir.endsWith("Repo") ? id : dir.endsWith("repo") ? "1:2" : undefined),
+			});
+		expect(check("1:3").block).toBe(false);
+		expect(check("1:2").block).toBe(true);
+		expect(check().block).toBe(true);
+	});
+
 	it.each([
 		"mv -Tf /tmp/home-link /tmp/alias && rm -rf /tmp/alias/agent",
 		"find /tmp -maxdepth 0 -exec sh -c 'rm -rf /home/agent' \\;",

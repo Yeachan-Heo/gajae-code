@@ -4,3 +4,4 @@
 - Guarded Bash tool calls skip shell snapshots, including custom aliases, functions and options, so a restored alias cannot change the command after preflight.
 - The deletion guard follows `cd --` and refuses relative recursive deletion when `CDPATH` could redirect the directory change.
 - Bash deletion preflight checks partial globs through directory links, distinguishes unset from empty variables, and refuses unsafe shell nesting, function scope, unsupported dialects and path changes.
+- Preflight bounds brace expansion, accounts for `sudo` home resets and dynamic `find` actions, and checks directory identity for bind mounts and case-sensitive Windows paths.

@@ -102,6 +102,8 @@ Ordinary foreground Bash tool calls remain eligible for reuse. Commands involvin
 
 Deletion preflight refuses recursive removal after `mv`, `ln`, or shell function definitions, and when the configured shell uses an unsupported dialect such as Fish. It also refuses shell actions under `find` and `xargs`, even for non-deleting scripts, because their arguments can change at execution time. Use a separate call with explicit paths for cleanup.
 
+Preflight treats `HOME` inside a `sudo` child as unknown because policy can reset it. It refuses `find` arguments whose expansion is unknown and limits brace expansion to 64 results per word. Directory identity checks also protect aliases such as bind mounts without following a final symlink.
+
 ## Shell config and snapshot behavior
 
 At each call, executor loads settings shell config (`shell`, `env`, optional `prefix`).
