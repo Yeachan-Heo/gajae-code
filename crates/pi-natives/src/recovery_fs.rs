@@ -4229,7 +4229,7 @@ fn remove_managed(
 #[cfg(target_os = "linux")]
 fn io_error_code(error: &std::io::Error, fallback: &'static str) -> &'static str {
 	match error.raw_os_error() {
-		Some(libc::ENOSPC) | Some(libc::EDQUOT) => "no_space",
+		Some(libc::ENOSPC | libc::EDQUOT) => "no_space",
 		_ => fallback,
 	}
 }

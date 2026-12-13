@@ -111,7 +111,16 @@ describe("SessionManager disk-full recovery", () => {
 				.mockImplementation(
 					() => ({ ok: false, code: "no_space" }) as ReturnType<native.RecoveryFsRoot["appendManaged"]>,
 				);
-			expect(() => manager.appendMessage({ role: "user", content: "while-full", timestamp: 2 })).toThrow("no_space");
+			// The wrappers report an uncertain committed append and keep the native code in the cause chain.
+			let failure: unknown;
+			try {
+				manager.appendMessage({ role: "user", content: "while-full", timestamp: 2 });
+			} catch (error) {
+				failure = error;
+			}
+			const messages: string[] = [];
+			for (let current = failure; current instanceof Error; current = current.cause) messages.push(current.message);
+			expect(messages).toContain("no_space");
 
 			appendSpy.mockRestore();
 			manager.appendMessage({ role: "user", content: "after-free", timestamp: 3 });
