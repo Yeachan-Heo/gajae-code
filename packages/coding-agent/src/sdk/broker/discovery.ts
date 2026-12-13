@@ -630,9 +630,11 @@ export async function readBrokerRestartIntent(agentDir: string): Promise<BrokerR
 		);
 		const before = await handle.stat({ bigint: true });
 		const parent = await fs.lstat(path.dirname(file), { bigint: true });
+		// No links left means the file was unlinked after the open. The path check below tells
+		// a cleared intent (absent) from a replaced one (changed).
 		if (
 			!before.isFile() ||
-			before.nlink !== 1n ||
+			before.nlink > 1n ||
 			before.size > 4096n ||
 			!parent.isDirectory() ||
 			parent.isSymbolicLink()

@@ -70,6 +70,34 @@ describe("doctor broker restart protocol", () => {
 		}
 	});
 
+	it("reads an intent unlinked right after it is opened as absent when cleared, and refuses it when replaced", async () => {
+		const dir = await trackedTemp.mkdtemp(path.join(process.env.TMPDIR ?? "/tmp", "gjc-doctor-intent-"));
+		await fs.mkdir(path.join(dir, "sdk"), { recursive: true });
+		const file = brokerRestartIntentPath(dir);
+		await fs.writeFile(
+			file,
+			JSON.stringify({ requestId: "cleared", lease: "lease", expiresAt: Date.now() + 60_000, phase: "committed" }),
+		);
+		const replacement = `${file}.next`;
+		await fs.copyFile(file, replacement);
+		let unlink = () => fs.rename(replacement, file);
+		const realOpen = fs.open;
+		const open = spyOn(fs, "open").mockImplementation((async (...args: Parameters<typeof fs.open>) => {
+			const handle = await realOpen(...args);
+			if (args[0] === file) await unlink();
+			return handle;
+		}) as typeof fs.open);
+		try {
+			await expect(readBrokerRestartIntent(dir)).rejects.toThrow(
+				"Broker restart intent changed during observation.",
+			);
+			unlink = () => fs.unlink(file);
+			expect(await readBrokerRestartIntent(dir)).toBeNull();
+		} finally {
+			open.mockRestore();
+		}
+	});
+
 	it("prepares and commits an idle owner with exact identity, and the durable intent survives lock removal", async () => {
 		const { dir, broker, discovery } = await fixture();
 		const requestId = "doctor-idle";

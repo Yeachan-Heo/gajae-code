@@ -68,6 +68,32 @@ describe("preset catalog model entries", () => {
 		}
 	});
 
+	test("bundles GPT-6.3 Astra only on verified base-model routes with low through max effort", () => {
+		for (const [provider, id] of [
+			["openai", "gpt-6.3-astra"],
+			["openai-codex", "gpt-6.3-astra"],
+			["opencode-zen", "gpt-6.3-astra"],
+			["openrouter", "openai/gpt-6.3-astra"],
+			["kilo", "openai/gpt-6.3-astra"],
+			["vercel-ai-gateway", "openai/gpt-6.3-astra"],
+			["cloudflare-ai-gateway", "openai/gpt-6.3-astra"],
+		] as const) {
+			const model = getBundledModel(provider, id);
+			expect(model).toMatchObject({
+				reasoning: true,
+				input: ["text", "image"],
+				contextWindow: 1_050_000,
+				maxTokens: 128_000,
+			});
+			expect(getSupportedEfforts(model)).toEqual([Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max]);
+			expect(model.compat).not.toHaveProperty("supportsUltrafastTier", true);
+		}
+		for (const models of Object.values(modelsJson)) {
+			const ids = Object.keys(models).filter(id => id.includes("gpt-6.3"));
+			expect(ids.every(id => id === "gpt-6.3-astra" || id === "openai/gpt-6.3-astra")).toBe(true);
+		}
+	});
+
 	test("bundles Claude Fable 5.2 as a first-party Anthropic model with published pricing", () => {
 		const fable = getBundledModel("anthropic", "claude-fable-5-2");
 		expect(fable).toMatchObject({

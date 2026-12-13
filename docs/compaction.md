@@ -211,6 +211,10 @@ Prompt selection:
 - short UI summary: `compaction-short-summary.md`
 - handoff document: `handoff-document.md` (used by `generateHandoff(...)`, not serialized compaction)
 
+The first-compaction, iterative, split-turn and handoff formats each record the user's language: a `User language:` line under `Constraints & Preferences`, or a `User Language` section in the split-turn prefix summary. A summary replaces the user's own messages, so this line is what the system prompt's `<response-language>` rule reads once no user message is left in context. It sits below `## Goal` because the display summary is the first paragraph of the stored summary.
+
+A split turn with no new history before it keeps the previous summary as its history section, so the recorded language survives when the turn prefix has no user-written message. Summaries written before this line existed record no language; the system prompt then falls back to the user's words the summary quotes, or the agent's earlier replies in view.
+
 Remote summarization modes:
 
 - If `compaction.remoteEndpoint` is set and remote compaction is enabled, local summary generation POSTs:

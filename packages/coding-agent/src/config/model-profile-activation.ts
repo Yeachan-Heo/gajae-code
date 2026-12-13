@@ -1,6 +1,6 @@
 import * as util from "node:util";
 import { ThinkingLevel } from "@gajae-code/agent-core";
-import { type Api, isKnownProvider, type Model } from "@gajae-code/ai/core";
+import type { Api, Model } from "@gajae-code/ai/core";
 import { logger } from "@gajae-code/utils";
 import type {
 	AgentSession,
@@ -11,6 +11,7 @@ import type {
 } from "../session/agent-session";
 import { clampExplicitThinkingLevelForModel, formatClampedModelSelector } from "../thinking";
 import { resolveModelProfileName, validateModelProfileName } from "./model-profile-contract";
+import { unknownProfileProviders } from "./model-profile-prerequisites";
 import {
 	aggregateModelProfileRequiredProviders,
 	deriveModelProfileMappedProviders,
@@ -1118,25 +1119,8 @@ export async function resolveModelProfileDefaultChain(options: {
 	const requiredProviderSet = new Set(requiredProviders);
 	const authenticatedProviders = new Set<string>();
 	const missingProviders: string[] = [];
-	const configuredProviderIds = options.modelRegistry.getConfiguredProviderIds?.();
-	if (configuredProviderIds !== undefined || options.modelRegistry.isKnownProvider !== undefined) {
-		const isProviderKnown = (provider: string): boolean =>
-			(options.modelRegistry.isKnownProvider?.(provider) ?? false) ||
-			isKnownProvider(provider) ||
-			configuredProviderIds?.includes(provider) === true;
-		const unknownProviderIds = new Set<string>();
-		for (const provider of requiredProviders) {
-			if (!alternativeSet.has(provider) && !isProviderKnown(provider)) unknownProviderIds.add(provider);
-		}
-		for (const group of alternativeGroups) {
-			if (group.some(isProviderKnown)) continue;
-			for (const provider of group) {
-				if (!isProviderKnown(provider)) unknownProviderIds.add(provider);
-			}
-		}
-		const unknownProviders = [...unknownProviderIds].sort();
-		if (unknownProviders.length > 0) throw new ModelProfileUnknownProviderError(profileLabel, unknownProviders);
-	}
+	const unknownProviders = unknownProfileProviders(profile, options.modelRegistry, requiredProviders);
+	if (unknownProviders.length > 0) throw new ModelProfileUnknownProviderError(profileLabel, unknownProviders);
 	for (const provider of new Set([
 		...requiredProviders,
 		...alternativeSet,
@@ -1186,7 +1170,11 @@ export async function resolveModelProfileDefaultChain(options: {
 		isStagedProviderAuthAvailable(options.modelRegistry, proxyProvider, options.credentialSessionId);
 	if (
 		proxyProvider !== undefined &&
-		!isModelProfileProxyConfigured(proxyProvider, configuredProviderIds, proxyApiKey === kNoAuth)
+		!isModelProfileProxyConfigured(
+			proxyProvider,
+			options.modelRegistry.getConfiguredProviderIds?.(),
+			proxyApiKey === kNoAuth,
+		)
 	) {
 		throw new Error(
 			`modelProfile.proxyProvider "${proxyProvider}" is not configured. Configure it with \`gjc setup provider\` before activating a preset.`,
@@ -1736,27 +1724,8 @@ export async function prepareModelProfileActivation(
 		// example a models.yml profile authored on a newer or custom build). A
 		// registry without provider visibility keeps the legacy
 		// credential diagnosis.
-		const configuredProviderIds = options.modelRegistry.getConfiguredProviderIds?.();
-		if (configuredProviderIds !== undefined || options.modelRegistry.isKnownProvider !== undefined) {
-			const isProviderKnown = (provider: string): boolean =>
-				(options.modelRegistry.isKnownProvider?.(provider) ?? false) ||
-				isKnownProvider(provider) ||
-				configuredProviderIds?.includes(provider) === true;
-			const unknownRequiredProviders = new Set<string>();
-			for (const provider of requiredProviders) {
-				if (!alternativeSet.has(provider) && !isProviderKnown(provider)) unknownRequiredProviders.add(provider);
-			}
-			for (const group of alternativeGroups) {
-				if (group.some(isProviderKnown)) continue;
-				for (const provider of group) {
-					if (!isProviderKnown(provider)) unknownRequiredProviders.add(provider);
-				}
-			}
-			const unknownProviderIds = [...unknownRequiredProviders].sort();
-			if (unknownProviderIds.length > 0) {
-				throw new ModelProfileUnknownProviderError(profileLabel, unknownProviderIds);
-			}
-		}
+		const unknownProviderIds = unknownProfileProviders(profile, options.modelRegistry, requiredProviders);
+		if (unknownProviderIds.length > 0) throw new ModelProfileUnknownProviderError(profileLabel, unknownProviderIds);
 
 		const missingProviders: string[] = [];
 		const authenticatedProviders: string[] = [];

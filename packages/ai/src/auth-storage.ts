@@ -12,6 +12,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getAgentDbPath, logger } from "@gajae-code/utils";
+import { credentialSecrets, exposesCredential } from "./credential-exposure";
 import { checkOpenCodexStatus } from "./providers/openai-opencodex-responses";
 import { getEnvApiKey } from "./stream";
 import type { Provider } from "./types";
@@ -1728,6 +1729,8 @@ export class AuthStorage {
 	#providerRoundRobinIndex: Map<string, number> = new Map();
 	/** Tracks the last used credential per provider for a session (used for rate-limit switching). */
 	#sessionLastCredential: Map<string, Map<string, { type: AuthCredential["type"]; index: number }>> = new Map();
+	/** Explicit soft switches, independent of automatic routing and token rotation. */
+	#sessionCredentialSwitchGenerations = new Map<string, Map<string, number>>();
 	/** Maps provider:type -> credentialIndex -> blockedUntilMs for temporary backoff. */
 	#credentialBackoff: Map<string, Map<number, CredentialBackoffEntry[]>> = new Map();
 	#usageProviderResolver?: (provider: Provider) => UsageProvider | undefined;
@@ -1866,6 +1869,7 @@ export class AuthStorage {
 		this.#sessionCredentialAutoMasks.clear();
 		this.#sessionCredentialUnavailable.clear();
 		this.#sessionLastCredential.clear();
+		this.#sessionCredentialSwitchGenerations.clear();
 		this.#store.close();
 	}
 
@@ -2245,6 +2249,7 @@ export class AuthStorage {
 		this.#sessionCredentialSelectors.delete(scope);
 		this.#sessionCredentialAutoMasks.delete(scope);
 		this.#sessionCredentialUnavailable.delete(scope);
+		this.#sessionCredentialSwitchGenerations.delete(scope);
 		for (const [provider, sessions] of this.#sessionLastCredential) {
 			if (!sessions.delete(scope)) continue;
 			if (sessions.size === 0) this.#sessionLastCredential.delete(provider);
@@ -2459,6 +2464,20 @@ export class AuthStorage {
 		return this.#store.listCredentialInventory?.(provider) ?? [];
 	}
 
+	/**
+	 * Whether `value` (an inventory row's email or organization) carries a secret of stored row
+	 * `rowId`: its API key, or its OAuth access or refresh token. Checked against the credential held
+	 * here, not {@link exportSnapshot}, which replaces every refresh token with
+	 * {@link REMOTE_REFRESH_SENTINEL}. A refresh token this process never holds (a broker-backed
+	 * store) cannot be checked, so only what is held counts.
+	 */
+	credentialRowExposedBy(provider: string, rowId: number, value: string): boolean {
+		const stored = this.#getStoredCredentials(provider).find(entry => entry.id === rowId);
+		if (!stored) return false;
+		const secrets = credentialSecrets(stored.credential).filter(secret => secret !== REMOTE_REFRESH_SENTINEL);
+		return exposesCredential(value, secrets);
+	}
+
 	/** Return local credential hard-removal action targets, including disabled rows. */
 	listCredentialRemovalTargets(provider?: string): CredentialRemovalTarget[] {
 		return this.#store.listCredentialRemovalTargets?.(provider) ?? [];
@@ -2653,6 +2672,13 @@ export class AuthStorage {
 		return this.#getStoredCredentials(storageProvider)[session.index]?.id;
 	}
 
+	/** Fence asynchronous work against explicit soft account switches, including switch-away-and-back. */
+	getSessionCredentialSwitchGeneration(provider: string, sessionId?: string): number {
+		return sessionId
+			? (this.#sessionCredentialSwitchGenerations.get(sessionId)?.get(resolveOAuthStorageProvider(provider)) ?? 0)
+			: 0;
+	}
+
 	/** Return the stored OAuth row pinned by a credential selector without resolving tokens. */
 	getSelectedOAuthCredentialRowId(
 		provider: string,
@@ -2812,6 +2838,9 @@ export class AuthStorage {
 			);
 		}
 		this.#recordSessionCredential(storageProvider, sessionId, "oauth", matched.index);
+		const generations = this.#sessionCredentialSwitchGenerations.get(sessionId) ?? new Map<string, number>();
+		generations.set(storageProvider, this.getSessionCredentialSwitchGeneration(storageProvider, sessionId) + 1);
+		this.#sessionCredentialSwitchGenerations.set(sessionId, generations);
 		this.#bumpGeneration("switch-session-credential");
 	}
 
@@ -6679,6 +6708,7 @@ export class AuthStorage {
 		options?: AuthApiKeyOptions,
 		reloadsUsed = 0,
 	): Promise<OAuthResolutionResult | undefined> {
+		const switchGeneration = this.getSessionCredentialSwitchGeneration(provider, sessionId);
 		const unavailableSelector =
 			sessionId && !options?.credentialSelector
 				? this.#sessionCredentialUnavailable.get(sessionId)?.get(resolveOAuthStorageProvider(provider))
@@ -6837,6 +6867,7 @@ export class AuthStorage {
 					prefetchedUsage: candidate.usage,
 					usagePrechecked: candidate.usageChecked,
 				},
+				switchGeneration,
 				reloadsUsed,
 				sessionSelector,
 			);
@@ -6856,6 +6887,7 @@ export class AuthStorage {
 					prefetchedUsage: fallback.usage,
 					usagePrechecked: fallback.usageChecked,
 				},
+				switchGeneration,
 				reloadsUsed,
 				sessionSelector,
 			);
@@ -7237,6 +7269,7 @@ export class AuthStorage {
 			prefetchedUsage?: UsageReport | null;
 			usagePrechecked?: boolean;
 		},
+		switchGeneration: number,
 		reloadsUsed = 0,
 		sessionSelector?: AuthCredentialSelector,
 	): Promise<OAuthResolutionResult | undefined> {
@@ -7388,7 +7421,11 @@ export class AuthStorage {
 					return undefined;
 				}
 			}
-			this.#recordSessionCredential(provider, sessionId, "oauth", selection.index);
+			// A refresh may finish after /credential selected another account. Persist the
+			// refreshed token, but never restore the old session selection over that choice.
+			if (this.getSessionCredentialSwitchGeneration(provider, sessionId) === switchGeneration) {
+				this.#recordSessionCredential(provider, sessionId, "oauth", selection.index);
+			}
 			return { apiKey, credential: updated, credentialRowId: selection.id };
 		} catch (error) {
 			if (options?.signal?.aborted) throw error;

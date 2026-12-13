@@ -31,12 +31,13 @@ describe("OpenAI Codex defaults", () => {
 		}
 	});
 
-	it("bundles GPT-6 and GPT-6.2 Astra with reviewed Codex and UNK limits to inherit from models.dev", () => {
+	it("bundles GPT-6, GPT-6.2 and GPT-6.3 Astra with reviewed Codex and UNK limits to inherit from models.dev", () => {
 		// Verify models.dev inheritance for UNK-initiated models.
 		// The contextWindow and maxTokens come from models.dev discovery for each Astra.
 		for (const [id, name] of [
 			["gpt-6-astra", "GPT-6 Astra"],
 			["gpt-6.2-astra", "GPT-6.2 Astra"],
+			["gpt-6.3-astra", "GPT-6.3 Astra"],
 		] as const) {
 			expect(getBundledModel("openai-codex", id)).toMatchObject({
 				name,
@@ -50,7 +51,8 @@ describe("OpenAI Codex defaults", () => {
 			});
 		}
 		// Only the current flagship leads the Codex model list.
-		expect(getBundledModel("openai-codex", "gpt-6.2-astra").priority).toBe(1);
+		expect(getBundledModel("openai-codex", "gpt-6.3-astra").priority).toBe(1);
+		expect(getBundledModel("openai-codex", "gpt-6.2-astra").priority).toBeUndefined();
 		expect(getBundledModel("openai-codex", "gpt-6-astra").priority).toBeUndefined();
 	});
 });
