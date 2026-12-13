@@ -10,6 +10,7 @@ import { Settings } from "../src/config/settings";
 import { consumePendingGoalModeRequest, writePendingGoalModeRequest } from "../src/gjc-runtime/goal-mode-request";
 import { auditPath, modeStatePath, sessionStateDir } from "../src/gjc-runtime/session-layout";
 import { runNativeStateCommand } from "../src/gjc-runtime/state-runtime";
+import * as stateWriter from "../src/gjc-runtime/state-writer";
 import { humanCancellationPath } from "../src/gjc-runtime/ultragoal-cancellation";
 import { formatUltragoalNudgeMessage, isUltragoalPauseBlocked } from "../src/gjc-runtime/ultragoal-guard";
 import {
@@ -324,6 +325,71 @@ describe("human-authoritative Ultragoal stop", () => {
 			expect(h.requests()).toBe(1);
 			expect(h.submissions).toEqual([]);
 		});
+
+	test("a pending or failed hold write fences continuation without publishing a clear", async () => {
+		const h = await harness();
+		const hold = humanCancellationPath(h.root.path(), h.manager.getSessionId());
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const write = stateWriter.writeJsonAtomic;
+		vi.spyOn(stateWriter, "writeJsonAtomic").mockImplementation(async (...args) => {
+			if (args[0] !== hold) return write(...args);
+			entered.resolve();
+			await release.promise;
+			throw new Error("hold write failed");
+		});
+		let clears = 0;
+		h.session.subscribe(event => {
+			if (event.type === "goal_updated" && event.goal === null) clears++;
+		});
+		const stop = h.session.forceDropGoal();
+		try {
+			await entered.promise;
+			expect(h.session.goalRuntime.buildContinuationPrompt()).toBeUndefined();
+			expect(await h.session.isGoalRunCancelled({ confirmedOnly: true })).toBe(false);
+			expect(h.session.getGoalModeState()?.goal.status).toBe("active");
+			expect(clears).toBe(0);
+		} finally {
+			release.resolve();
+			await expect(stop).rejects.toThrow("hold write failed");
+		}
+		expect(h.session.goalRuntime.buildContinuationPrompt()).toBeDefined();
+		expect(clears).toBe(0);
+		expect(h.aborts()).toBe(0);
+	});
+
+	test("publication dispatches abort and clears the goal while audit is blocked", async () => {
+		const h = await harness();
+		const hold = humanCancellationPath(h.root.path(), h.manager.getSessionId());
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const audit = stateWriter.appendAuditEntry;
+		let abortsAtAudit = 0;
+		vi.spyOn(stateWriter, "appendAuditEntry").mockImplementation(async (...args) => {
+			if (Array.isArray(args[2]?.paths) && args[2].paths.includes(hold)) {
+				abortsAtAudit = h.aborts();
+				entered.resolve();
+				await release.promise;
+			}
+			return audit(...args);
+		});
+		let clears = 0;
+		h.session.subscribe(event => {
+			if (event.type === "goal_updated" && event.goal === null) clears++;
+		});
+		const stop = h.session.forceDropGoal();
+		try {
+			await entered.promise;
+			expect(abortsAtAudit).toBe(1);
+			expect(await Bun.file(hold).json()).toEqual({ held: true });
+			expect(h.session.getGoalModeState()).toBeUndefined();
+			expect(clears).toBe(1);
+		} finally {
+			release.resolve();
+			await stop;
+		}
+		expect(h.aborts()).toBe(1);
+	});
 
 	for (const target of ["audit", "ledger"] as const) {
 		test(`${target} failure after hold publication aborts once and retries missing accounting`, async () => {

@@ -1259,7 +1259,8 @@ export async function cancelUltragoalRun(
 		const holdPath = humanCancellationPath(cwd, sessionId);
 		const { eventId, cancelledAt } = confirmation;
 		if (onCommit) {
-			// The atomic rename commits the hold. Audit and ledger are retryable cleanup.
+			// Dispatch owned abort at publication, before any retryable accounting or reconciliation.
+			// The callback starts settlement; it must not wait for it under this lock.
 			await writeJsonAtomic(holdPath, { held: true }, { cwd });
 			onCommit();
 		}

@@ -17611,7 +17611,9 @@ export class AgentSession {
 	#goalContinuationHeld(): boolean {
 		const sessionId = this.sessionManager.getSessionId();
 		return (
-			this.#humanStoppedGoalSessions.has(sessionId) || isUltragoalRunHeld(this.sessionManager.getCwd(), sessionId)
+			this.#committingGoalStops.has(sessionId) ||
+			this.#humanStoppedGoalSessions.has(sessionId) ||
+			isUltragoalRunHeld(this.sessionManager.getCwd(), sessionId)
 		);
 	}
 
@@ -17656,19 +17658,34 @@ export class AgentSession {
 			cancelledAt: new Date().toISOString(),
 			audited: false,
 		};
-		this.#humanStoppedGoalSessions.set(sessionId, confirmation);
 		this.#humanGoalStopGeneration++;
 		this.#deferredAutoContinueDuringTransition = undefined;
-		void this.#emitSessionEvent({ type: "goal_updated", goal: null }).catch(error => {
-			logger.warn("Failed to publish human goal stop", { error: String(error) });
-		});
 		const abortOwned = this.#humanGoalStopAbort;
 		const generation = this.#promptGeneration;
+		const abortOriginalTurn = async () => {
+			// The plan lock may have outlived the original turn or even this session.
+			if (this.sessionManager.getSessionId() !== sessionId || generation !== this.#promptGeneration)
+				return { turn: "uncertain", ownedWork: "uncertain", reason: "active_turn_changed" };
+			return abortOwned ? abortOwned(`goal-stop:${idempotencyKey}`) : this.#abortLocalGoalTurn();
+		};
 		// Commit the restart fence before abort can terminate this process. A failed
 		// cancellation write must not dispatch terminal abort or report a durable stop.
 		const failures: unknown[] = [];
 		let durable = provenance?.source === "ultragoal" && provenance.runId === sessionId;
-		let originalStop = false;
+		let abortResult: Promise<unknown> | undefined;
+		const onCommit = () => {
+			this.#humanStoppedGoalSessions.set(sessionId, confirmation);
+			// Dispatch synchronously, but never await terminal settlement under the plan lock.
+			abortResult = abortOriginalTurn().catch(error => ({
+				turn: "uncertain",
+				reason: error instanceof Error ? error.message : String(error),
+			}));
+			if (this.sessionManager.getSessionId() === sessionId) {
+				void this.#emitSessionEvent({ type: "goal_updated", goal: null }).catch(error => {
+					logger.warn("Failed to publish human goal stop", { error: String(error) });
+				});
+			}
+		};
 		try {
 			durable ||=
 				!!retry ||
@@ -17676,42 +17693,19 @@ export class AgentSession {
 				!!(await readUltragoalPlan(cwd, sessionId)) ||
 				!!(await consumePendingGoalModeRequest(cwd, sessionId));
 			if (durable) {
-				await cancelUltragoalRun(
-					cwd,
-					sessionId,
-					confirmation,
-					retry
-						? undefined
-						: () => {
-								originalStop = true;
-							},
-				);
+				await cancelUltragoalRun(cwd, sessionId, confirmation, retry ? undefined : onCommit);
 			} else {
-				originalStop = true;
+				onCommit();
 			}
 		} catch (error) {
 			// Only our successful commit can authorize teardown, never a pre-existing file.
-			if (!originalStop && !retry) {
+			if (!abortResult && !retry) {
 				this.#committingGoalStops.delete(sessionId);
-				this.#humanStoppedGoalSessions.delete(sessionId);
 				throw error;
 			}
 			durable = true;
 			failures.push(error);
 		}
-		const abort = Promise.resolve().then(() => {
-			// A recorded stop authorizes cleanup only, never targeting the current turn anew.
-			if (!originalStop) return { turn: "uncertain", ownedWork: "uncertain", reason: "already_cancelled" };
-			// The plan lock may have outlived the original turn or even this session.
-			if (this.sessionManager.getSessionId() !== sessionId || generation !== this.#promptGeneration)
-				return { turn: "uncertain", ownedWork: "uncertain", reason: "active_turn_changed" };
-			return abortOwned ? abortOwned(`goal-stop:${idempotencyKey}`) : this.#abortLocalGoalTurn();
-		});
-		// Observe rejection immediately while the remaining goal state is cleared.
-		const abortResult = abort.catch(error => ({
-			turn: "uncertain",
-			reason: error instanceof Error ? error.message : String(error),
-		}));
 		try {
 			if (durable) await clearPendingGoalModeRequest(cwd, sessionId);
 		} catch (error) {
@@ -17722,7 +17716,9 @@ export class AgentSession {
 		} catch (error) {
 			failures.push(error);
 		}
-		const execution = await abortResult;
+		const execution = abortResult
+			? await abortResult
+			: { turn: "uncertain", ownedWork: "uncertain", reason: "already_cancelled" };
 		this.#committingGoalStops.delete(sessionId);
 		if (!durable) {
 			this.#humanStoppedGoalSessions.delete(sessionId);
