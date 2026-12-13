@@ -1,0 +1,234 @@
+/** Real SDK sessions whose turn launches a background job with `await` and stops to wait for it. */
+import { afterEach, beforeEach, expect, test, vi } from "bun:test";
+import * as crypto from "node:crypto";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { registerCustomApi, unregisterCustomApis, z } from "@gajae-code/ai";
+import { createMockModel } from "@gajae-code/ai/providers/mock";
+import { AsyncJobManager } from "@gajae-code/coding-agent/async/job-manager";
+import { setModelPresetRegistryDisabled } from "@gajae-code/coding-agent/config/model-preset-registry";
+import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
+import { MAIN_AGENT_ID } from "@gajae-code/coding-agent/registry/agent-registry";
+import {
+	type CreateAgentSessionOptions,
+	type CreateAgentSessionResult,
+	createAgentSession,
+} from "@gajae-code/coding-agent/sdk";
+import { getAgentDir, setAgentDir } from "@gajae-code/utils";
+import { DesktopHost } from "../src/host";
+import {
+	type DesktopFrame,
+	type DesktopProject,
+	type DesktopRequest,
+	type DesktopSession,
+	parseRequest,
+} from "../src/protocol";
+
+let environment: NodeJS.ProcessEnv;
+let previousAgentDir: string;
+const cleanups: Array<() => Promise<void>> = [];
+
+beforeEach(() => {
+	environment = { ...process.env };
+	previousAgentDir = getAgentDir();
+	process.env.GJC_DESKTOP_ISOLATED = "1";
+	process.env.GJC_NO_TITLE = "1";
+	vi.spyOn(ModelRegistry.prototype, "refresh").mockResolvedValue(undefined);
+});
+
+afterEach(async () => {
+	try {
+		while (cleanups.length) await cleanups.pop()?.();
+	} finally {
+		vi.restoreAllMocks();
+		for (const key of Object.keys(process.env)) if (!(key in environment)) delete process.env[key];
+		Object.assign(process.env, environment);
+		setAgentDir(previousAgentDir);
+	}
+});
+
+async function until(predicate: () => boolean, label: string): Promise<void> {
+	const deadline = Date.now() + 8_000;
+	while (!predicate()) {
+		if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${label}`);
+		await Bun.sleep(5);
+	}
+}
+
+/**
+ * A Host over the real `createAgentSession`. The model's call number `launchAt` calls a tool that
+ * registers a job with `await` on the session's own manager; every other call answers in text. The
+ * first call can be held open, so an input can be queued behind it.
+ */
+async function fixture(options: { launchAt: number; holdFirstCall?: boolean }) {
+	const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-desktop-awaited-")));
+	const dataDir = path.join(directory, "app");
+	const agentDir = path.join(dataDir, "agent");
+	const projectDir = path.join(directory, "project");
+	await fs.mkdir(projectDir);
+	await fs.mkdir(agentDir, { recursive: true, mode: 0o700 });
+	process.env.GJC_CODING_AGENT_DIR = agentDir;
+	setAgentDir(agentDir);
+	await setModelPresetRegistryDisabled({ agentDir, disabled: true });
+
+	const job = Promise.withResolvers<string>();
+	const firstCall = Promise.withResolvers<void>();
+	/** What each model call was sent, as one string. */
+	const calls: string[] = [];
+	const api = `desktop-awaited-${crypto.randomUUID()}`;
+	const model = createMockModel({
+		provider: "desktop-awaited-fixture",
+		handler: async context => {
+			calls.push(JSON.stringify(context.messages));
+			if (calls.length === 1 && options.holdFirstCall) await firstCall.promise;
+			if (calls.length === options.launchAt)
+				return { content: [{ type: "toolCall", name: "launch", arguments: {} }] };
+			return { content: [`answer ${calls.length}`] };
+		},
+	});
+	Object.defineProperty(model, "api", { value: api });
+	registerCustomApi(api, model.stream, api);
+	cleanups.push(async () => unregisterCustomApis(api));
+
+	const frames: DesktopFrame[] = [];
+	const created: CreateAgentSessionResult[] = [];
+	/** Every run's ending, as the SDK session reported it. */
+	const endings: string[] = [];
+	const createSession = async (input: CreateAgentSessionOptions) => {
+		const result = await createAgentSession({
+			...input,
+			extensions: [],
+			model,
+			systemPrompt: ["Test"],
+			toolNames: ["launch"],
+			customTools: [
+				{
+					name: "launch",
+					label: "Launch",
+					description: "Launch a background job this turn waits for",
+					parameters: z.object({}),
+					execute: async () => {
+						const manager = AsyncJobManager.instance();
+						if (!manager) throw new Error("The SDK session owns no background job manager");
+						const id = manager.register("bash", "awaited build", () => job.promise, {
+							await: true,
+							ownerId: MAIN_AGENT_ID,
+						});
+						return { content: [{ type: "text" as const, text: `Started ${id}` }] };
+					},
+				},
+			],
+			skills: [],
+			rules: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			enableMcpAutoload: false,
+			enableLsp: false,
+			skipPythonPreflight: true,
+			deferOptionalModelRefresh: true,
+		});
+		result.session.modelRegistry.authStorage.setRuntimeApiKey(model.provider, "fixture-only");
+		result.session.settings.set("compaction.enabled", false);
+		result.session.settings.set("retry.enabled", false);
+		result.session.subscribe(event => {
+			if (event.type === "agent_end") endings.push(`${event.stopReason}:${event.pauseReason ?? "-"}`);
+		});
+		created.push(result);
+		return result;
+	};
+	const host = new DesktopHost({ dataDir, emit: frame => frames.push(frame), createSession });
+	await host.initialize();
+	cleanups.push(async () => {
+		job.resolve("cleanup");
+		firstCall.resolve();
+		await host.close();
+		await Promise.all(created.map(result => result.session.awaitDisposeCompletion()));
+		await fs.rm(directory, { recursive: true, force: true });
+	});
+	const call = async <T>(
+		method: DesktopRequest["method"],
+		params: Record<string, unknown> = {},
+		id: string = crypto.randomUUID(),
+	): Promise<T> => {
+		await host.handle(parseRequest(JSON.stringify({ id, method, params })));
+		const frame = frames.findLast(item => item.type === "response" && item.id === id);
+		if (frame?.type !== "response") throw new Error(`Missing response for ${method}`);
+		if (!frame.ok) throw new Error(frame.error);
+		return frame.result as T;
+	};
+	const project = await call<DesktopProject>("project.open", { path: projectDir });
+	const session = await call<DesktopSession>("session.create", { projectId: project.id });
+	const sdk = () => {
+		const current = created.at(-1)?.session;
+		if (!current) throw new Error("Missing real SDK session");
+		return current;
+	};
+	return {
+		call,
+		calls,
+		endings,
+		session,
+		sdk,
+		releaseFirstCall: () => firstCall.resolve(),
+		finishJob: (outcome: string) => job.resolve(outcome),
+		/** A request's receipts, in order. */
+		receipts: (id: string) =>
+			frames.flatMap(frame => (frame.type === "delivery" && frame.receipt.id === id ? [frame.receipt] : [])),
+		completions: () => frames.filter(frame => frame.type === "task-completed"),
+	};
+}
+
+test("a prompt whose turn waits for a background job is delivered, and the job's result continues it", async () => {
+	const h = await fixture({ launchAt: 1 });
+	await h.call("prompt", { sessionId: h.session.id, text: "build it" }, "waits");
+
+	// The turn stopped to wait: not a failure, and not a finished task either.
+	expect(h.endings).toEqual(["paused:awaited_jobs"]);
+	expect(h.receipts("waits").map(receipt => receipt.disposition)).toEqual(["pending", "accepted", "completed"]);
+	expect(h.receipts("waits").at(-1)?.error).toBeUndefined();
+	expect(h.completions()).toEqual([]);
+	expect(h.sdk().isStreaming).toBe(false);
+	expect(h.sdk().isAwaitingJobs).toBe(true);
+
+	// The conversation stays usable while the job runs.
+	await h.call("prompt", { sessionId: h.session.id, text: "still there?" }, "during");
+	expect(h.receipts("during").at(-1)?.disposition).toBe("completed");
+	expect(h.completions()).toHaveLength(1);
+	expect(h.sdk().isAwaitingJobs).toBe(true);
+
+	// The result arrives in a turn of its own, which no request of the app's owns.
+	h.finishJob("EXACT-ONCE-OUTCOME");
+	await until(() => h.calls.length === 3, "the turn the job's result starts");
+	await until(() => h.endings.length === 3, "that turn's end");
+	await h.sdk().waitForIdle();
+	expect(h.endings).toEqual(["paused:awaited_jobs", "completed:-", "completed:-"]);
+	expect(h.calls[2]?.match(/EXACT-ONCE-OUTCOME/g)).toHaveLength(1);
+	expect(h.sdk().isAwaitingJobs).toBe(false);
+	expect(h.receipts("waits").at(-1)?.disposition).toBe("completed");
+	expect(h.completions()).toHaveLength(1);
+}, 30_000);
+
+test("a queued input whose turn waits for a background job is delivered with the prompt it followed", async () => {
+	const h = await fixture({ launchAt: 2, holdFirstCall: true });
+	const first = h.call("prompt", { sessionId: h.session.id, text: "first" }, "first");
+	await until(() => h.calls.length === 1, "the held model call");
+	await h.call("prompt", { sessionId: h.session.id, text: "then build it" }, "queued");
+	expect(h.receipts("queued").at(-1)?.disposition).toBe("queued");
+	h.releaseFirstCall();
+	await first;
+	// Its last receipt before a terminal one is the second `accepted`, written when the run takes it.
+	await until(
+		() => !["pending", "accepted", "queued"].includes(h.receipts("queued").at(-1)?.disposition ?? "pending"),
+		"the queued input's terminal receipt",
+	);
+
+	// One run answered the prompt, took the queued input and stopped to wait for its job.
+	expect(h.endings).toEqual(["paused:awaited_jobs"]);
+	expect(h.receipts("first").at(-1)).toMatchObject({ disposition: "completed" });
+	expect(h.receipts("queued").at(-1)).toMatchObject({ disposition: "completed" });
+	expect(h.receipts("queued").at(-1)?.error).toBeUndefined();
+	expect(h.completions()).toEqual([]);
+	expect(h.sdk().isAwaitingJobs).toBe(true);
+}, 30_000);

@@ -484,6 +484,20 @@ function latchedText(latched: LatchedCopy, replacement?: StaleReplacement): stri
 		return replacement ? `${UNCERTAIN_WRITE} ${UNCERTAIN_OUTCOME[replacement]}` : UNCERTAIN_WRITE;
 	return replacement ? `${STALE_TRANSCRIPT} ${STALE_OUTCOME[replacement]}` : STALE_TRANSCRIPT;
 }
+/** How one run ended: the run's stop reason, why it paused, and its last assistant message's own. */
+interface RunTerminal {
+	reason: string | undefined;
+	pause: string | undefined;
+	assistant: string | undefined;
+}
+/**
+ * A run that ended at its final answer, or that stopped to wait for background jobs it launched
+ * with `await`. The second is no failure: the input was taken and answered as far as it can be,
+ * the session is idle, and the jobs' results start a turn of their own when they arrive.
+ */
+function ranToRest(terminal: RunTerminal | undefined): boolean {
+	return terminal?.reason === "completed" || (terminal?.reason === "paused" && terminal.pause === "awaited_jobs");
+}
 /** The copy's lasting write refusal, if any: it must be replaced before the conversation is written again. */
 function latchedCopy(session: AgentSession): LatchedCopy | undefined {
 	if (isEmbeddedAppendRefused(session)) return "stale";
@@ -3097,7 +3111,7 @@ export class DesktopHost {
 		text = input.text;
 		images = input.images;
 		const run: { started?: AttemptRunHandle } = {};
-		const terminals = new Map<string, { reason: string | undefined; assistant: string | undefined }>();
+		const terminals = new Map<string, RunTerminal>();
 		// This prompt's own user message is the first one its first accepted run appends.
 		let promptScope: string | undefined;
 		let promptMessage: AgentMessage | undefined;
@@ -3113,7 +3127,11 @@ export class DesktopHost {
 			}
 			if (event.type !== "agent_end" || !event.scope) return;
 			const assistant = event.messages.filter(message => message.role === "assistant").at(-1);
-			terminals.set(scopeKey(event.scope), { reason: event.stopReason, assistant: assistant?.stopReason });
+			terminals.set(scopeKey(event.scope), {
+				reason: event.stopReason,
+				pause: event.pauseReason,
+				assistant: assistant?.stopReason,
+			});
 		});
 		let journalFailed = false;
 		const options: {
@@ -3218,7 +3236,7 @@ export class DesktopHost {
 		}
 		await this.#delivery(id, {
 			disposition:
-				accepted && owned?.reason === "completed" && owned.assistant && latchedCopy(live.sdk) !== "uncertain"
+				accepted && ranToRest(owned) && owned?.assistant && latchedCopy(live.sdk) !== "uncertain"
 					? "completed"
 					: "unknown",
 		});
@@ -4859,7 +4877,7 @@ export class DesktopHost {
 						this.#startAutoTitle(live, text);
 					},
 				};
-				const terminalEvents = new Map<string, { reason: string | undefined; assistant: string | undefined }>();
+				const terminalEvents = new Map<string, RunTerminal>();
 				// The terminal's attempt scope can name a different attempt of the same logical run, so
 				// this input's own user turn is found by its text among those appended after admission.
 				const claimant: UserTurnClaimant = { text, turns: [] };
@@ -4869,6 +4887,7 @@ export class DesktopHost {
 					const assistant = event.messages.filter(message => message.role === "assistant").at(-1);
 					terminalEvents.set(scopeKey(event.scope), {
 						reason: event.stopReason,
+						pause: event.pauseReason,
 						assistant: assistant?.stopReason,
 					});
 				});
@@ -4989,7 +5008,7 @@ export class DesktopHost {
 										latchedCopy(live.sdk) === "uncertain"
 										? "unknown"
 										: "failed"
-									: terminal?.reason === "completed" && terminal.assistant && terminal.assistant !== "aborted"
+									: ranToRest(terminal) && terminal?.assistant && terminal.assistant !== "aborted"
 										? // A run Stop ended after its final answer still completes, but an input
 											// it took and handed back unsent is not part of that answer.
 											stoppedRun && !inTranscript
@@ -5004,10 +5023,12 @@ export class DesktopHost {
 							disposition,
 							...(disposition === "failed" ? { error: "Prompt failed" } : {}),
 						});
+						// A run waiting for its background jobs has not finished its task.
 						if (
 							accepted &&
 							disposition === "completed" &&
-							terminal?.assistant === "stop" &&
+							terminal?.reason === "completed" &&
+							terminal.assistant === "stop" &&
 							outcome.disposition === "completed"
 						)
 							completeTask(outcome.attemptScope);
