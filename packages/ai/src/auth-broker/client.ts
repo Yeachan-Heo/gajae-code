@@ -28,6 +28,7 @@ import {
 	credentialIfAbsentUploadResponseSchema,
 	credentialMetadataResponseSchema,
 	credentialRefreshResponseSchema,
+	credentialReplaceResponseSchema,
 	credentialUploadResponseSchema,
 	healthzResponseSchema,
 	snapshotResponseSchema,
@@ -362,11 +363,22 @@ export class AuthBrokerClient {
 		}) as Promise<CredentialIfAbsentUploadResponse>;
 	}
 
+	async replaceCredentials(provider: string, credentials: AuthCredential[], signal?: AbortSignal): Promise<void> {
+		await this.#request("POST", "/v1/credential/replace", {
+			body: { provider, credentials },
+			schema: credentialReplaceResponseSchema,
+			// A lost acknowledgement must not replay a replacement over a newer login.
+			maxRetries: 0,
+			signal,
+		});
+	}
+
 	async #request<TSchema extends ZodType>(
 		method: "GET" | "POST",
 		path: string,
 		opts: {
 			schema: TSchema;
+			maxRetries?: number;
 			auth?: boolean;
 			body?: unknown;
 			signal?: AbortSignal;
@@ -407,6 +419,7 @@ export class AuthBrokerClient {
 			signal?: AbortSignal;
 			headers?: Record<string, string>;
 			timeoutMs?: number;
+			maxRetries?: number;
 		},
 	): Promise<Response> {
 		const auth = opts.auth ?? true;
@@ -426,7 +439,8 @@ export class AuthBrokerClient {
 		}
 
 		let lastError: unknown;
-		for (let attempt = 0; attempt <= this.#maxRetries; attempt += 1) {
+		const maxRetries = opts.maxRetries ?? this.#maxRetries;
+		for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
 			const timeoutSignal = AbortSignal.timeout(opts.timeoutMs ?? this.#timeoutMs);
 			const signal = opts.signal ? AbortSignal.any([opts.signal, timeoutSignal]) : timeoutSignal;
 			try {
@@ -455,10 +469,10 @@ export class AuthBrokerClient {
 					// HTTP errors (4xx/5xx) don't retry — caller knows what to do.
 					throw error;
 				}
-				if (attempt >= this.#maxRetries) break;
+				if (attempt >= maxRetries) break;
 			}
 		}
-		throw new AuthBrokerError(`Auth broker request failed after ${this.#maxRetries + 1} attempt(s)`, {
+		throw new AuthBrokerError(`Auth broker request failed after ${maxRetries + 1} attempt(s)`, {
 			cause: lastError,
 		});
 	}
