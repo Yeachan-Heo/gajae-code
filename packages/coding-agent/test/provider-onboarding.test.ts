@@ -520,7 +520,23 @@ describe("provider onboarding setup core", () => {
 		expect(result.providerId).toBe("airub");
 		expect(result.api).toBe("openai-completions");
 		expect(result.presetName).toBe("airub");
-		expect(result.modelIds).toEqual(["gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.6-terra", "gpt-5.6-sol", "gpt-6-sol", "gpt-6.2-sol", "gpt-6.2-astra", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2", "claude-opus-5", "claude-sonnet-5", "grok-4.7"]);
+		expect(result.modelIds).toEqual([
+			"gpt-5.5",
+			"gpt-5.4",
+			"gpt-5.4-mini",
+			"gpt-5.6-terra",
+			"gpt-5.6-sol",
+			"gpt-6-sol",
+			"gpt-6.2-sol",
+			"gpt-6.2-astra",
+			"claude-opus-5-5",
+			"claude-sonnet-5-5",
+			"claude-haiku-5-5",
+			"claude-fable-5-2",
+			"claude-opus-5",
+			"claude-sonnet-5",
+			"grok-4.7",
+		]);
 
 		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as { providers?: Record<string, unknown> };
 		expect(parsed.providers?.airub).toEqual({
