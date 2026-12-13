@@ -1950,6 +1950,7 @@ describe("InputController command palette", () => {
 				expect(spies.prompt).toHaveBeenCalledTimes(1);
 			} else {
 				expect(queueCompactionMessage).toHaveBeenCalledWith("transformed prompt", "steer", {
+					inputRewritten: true,
 					ownsComposer: false,
 					editor,
 				});
