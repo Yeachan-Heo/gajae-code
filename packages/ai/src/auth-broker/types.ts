@@ -70,7 +70,10 @@ export interface CredentialRefreshResponse {
 }
 
 /** Optional MCP metadata and client snapshot revision for conditional refresh. */
-export type CredentialRefreshRequest = MCPOAuthRefreshClient & { expectedRevision?: number };
+export type CredentialRefreshRequest = MCPOAuthRefreshClient & {
+	expectedRevision?: number;
+	rejectedAccessToken?: string;
+};
 
 /** POST /v1/credential/:id/disable request body. */
 export interface CredentialDisableRequest {
