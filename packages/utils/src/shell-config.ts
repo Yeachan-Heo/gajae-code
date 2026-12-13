@@ -252,12 +252,15 @@ function droppingExposesLookups(key: string, value: string | undefined): boolean
 }
 
 /**
- * Keeps Go to the modules it already has. `GOPROXY=off` alone still asks the
- * checksum database about a cached module that `go.sum` does not list. The
- * database therefore gets a local address that does not exist: such a module is
- * refused, where `GOSUMDB=off` would accept it unverified.
+ * Keeps Go to the modules it already has. `GOPROXY=off` alone still goes straight
+ * to the origin of a module that the user's `GOPRIVATE` or `GONOPROXY` matches, so
+ * `GONOPROXY` matches none. It also still asks the checksum database about a cached
+ * module that `go.sum` does not list. The database therefore gets a local address
+ * that does not exist: such a module is refused, where `GOSUMDB=off` would accept it
+ * unverified.
  */
 const GO_MODULE_LOOKUPS_OFF = {
+	GONOPROXY: "none",
 	GOPROXY: "off",
 	GOSUMDB: "sum.golang.org file:///gjc-checksum-lookup-disabled",
 };

@@ -99,7 +99,11 @@ describe.skipIf(process.platform === "win32")("gopls and project .env Go setting
 		CC: `/${label}/cc`,
 		CGO_CFLAGS: `-I/${label}`,
 	});
-	const LOOKUPS_OFF: Env = { GOPROXY: "off", GOSUMDB: "sum.golang.org file:///gjc-checksum-lookup-disabled" };
+	const LOOKUPS_OFF: Env = {
+		GOPROXY: "off",
+		GONOPROXY: "none",
+		GOSUMDB: "sum.golang.org file:///gjc-checksum-lookup-disabled",
+	};
 	const KEPT: Env = { GOOS: "linux", GOARCH: "arm64", CGO_ENABLED: "0", GOWORK: "off" };
 	const dotenv = (env: Env) =>
 		Object.entries(env)
@@ -239,7 +243,7 @@ describe.skipIf(process.platform === "win32")("gopls and project .env Go setting
 
 	// Runs the real `go` with the settings `gopls` received, behind a proxy that records every host it asks for.
 	it.skipIf(!Bun.which("go"))(
-		"asks no public host about a module the project marks private",
+		"asks no host about a module the project or the user marks private",
 		async () => {
 			const MODULE = "private.example.com/secret";
 			const files = tempDir();
@@ -288,6 +292,11 @@ describe.skipIf(process.platform === "win32")("gopls and project .env Go setting
 
 			expect(await hosts({})).toEqual(["proxy.golang.org:443"]);
 			expect(await hosts(gopls)).toEqual([]);
+			// The user's own GOPRIVATE sends Go straight to the origin, even with GOPROXY=off.
+			const shell = { GOPRIVATE: "private.example.com" };
+			const own = await probeGopls(false, { GOFLAGS: "-mod=vendor" }, { shell });
+			expect(await hosts({ ...shell, GOPROXY: "off" })).toEqual(["private.example.com:443"]);
+			expect(await hosts(own.gopls)).toEqual([]);
 			// Put the module into the cache: now only the checksum database is left to ask.
 			expect(await hosts({ GOPROXY: `file://${path.join(files, "release")}`, GOSUMDB: "off" })).toEqual([]);
 			fs.rmSync(path.join(files, "go.sum"), { force: true });
