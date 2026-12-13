@@ -1175,39 +1175,65 @@ export class UiHelpers {
 		return message.steerQueuePolicy ?? "sequential";
 	}
 
-	async #deliverQueuedSkillMessage(message: CompactionQueuedMessage): Promise<boolean> {
+	async #deliverQueuedMessage(
+		message: CompactionQueuedMessage,
+		canDispatch: () => boolean,
+		cancelLoading: (remaining: string) => void,
+	): Promise<void> {
 		const invocations = parseSkillInvocations(message.text, this.ctx.skillCommands ?? new Map());
 		if (invocations.length === 0) {
-			return false;
+			return this.#deliverQueuedNonSkillMessage(message);
 		}
 
+		const session = this.ctx.session;
 		for (let index = 0; index < invocations.length; index += 1) {
+			if (!canDispatch()) return;
 			const invocation = invocations[index];
 			if (!invocation) continue;
 
+			// Abort advances the prompt generation synchronously. Scope this check to
+			// loading: dispatch itself can legitimately start a new prompt generation.
+			const generation = session.transcriptPromptGeneration;
+			const stillLoading = () => {
+				if (!canDispatch()) return false;
+				if (session.transcriptPromptGeneration === generation) return true;
+				const remaining =
+					index === 0
+						? (message.originalText ?? message.text)
+						: invocations
+								.slice(index)
+								.map(item => `/${item.commandName} ${item.args}`.trimEnd())
+								.join("\n");
+				cancelLoading(remaining);
+				return false;
+			};
+			const handleLoadFailure = (error: unknown) => {
+				if (stillLoading()) throw error;
+			};
+			const origin = { cwd: this.ctx.sessionManager.getCwd(), sessionId: session.sessionId };
 			const activationResult = await resolveSubskillActivationForSkillInvocation({
-				cwd: this.ctx.sessionManager.getCwd(),
-				sessionId: this.ctx.session.sessionId,
+				...origin,
 				skillName: invocation.skill.name,
 				args: invocation.args,
-			});
+			}).catch(handleLoadFailure);
+			if (!activationResult || !stillLoading()) return;
 			const built = await buildSkillPromptMessage(invocation.skill, activationResult.cleanedArgs, {
 				subskillActivation: activationResult.activation,
 				subskillActivationSet: activationResult.activeSubskillsToPersist,
-				cwd: this.ctx.sessionManager.getCwd(),
-				sessionId: this.ctx.session.sessionId,
-			});
+				...origin,
+			}).catch(handleLoadFailure);
+			if (!built || !stillLoading()) return;
 			const details: SkillPromptDetails = built.details;
 			const displayText = `/${invocation.commandName}${activationResult.cleanedArgs ? ` ${activationResult.cleanedArgs}` : ""}`;
 
-			if (this.ctx.session.isStreaming) {
-				const tag = this.ctx.session.enqueueCustomMessageDisplay(displayText, message.mode);
+			if (session.isStreaming) {
+				const tag = session.enqueueCustomMessageDisplay(displayText, message.mode);
 				details.__pendingDisplayTag = tag;
 			}
 
 			const isLast = index === invocations.length - 1;
-			if (!this.ctx.session.isStreaming && !isLast) {
-				await this.ctx.session.sendCustomMessage({
+			if (!session.isStreaming && !isLast) {
+				await session.sendCustomMessage({
 					customType: SKILL_PROMPT_MESSAGE_TYPE,
 					content: built.message,
 					display: true,
@@ -1227,7 +1253,7 @@ export class UiHelpers {
 							streamingBehavior: message.mode,
 							steerQueuePolicy: this.#compactionSteerQueuePolicy(message),
 						};
-			await this.ctx.session.promptCustomMessage(
+			await session.promptCustomMessage(
 				{
 					customType: SKILL_PROMPT_MESSAGE_TYPE,
 					content: built.message,
@@ -1239,17 +1265,13 @@ export class UiHelpers {
 			);
 		}
 
-		if (this.ctx.session.isStreaming) {
+		if (canDispatch() && session.isStreaming) {
 			this.ctx.updatePendingMessagesDisplay();
 			this.ctx.ui.requestRender();
 		}
-
-		return true;
 	}
-	async #deliverQueuedMessage(message: CompactionQueuedMessage): Promise<void> {
-		if (await this.#deliverQueuedSkillMessage(message)) {
-			return;
-		}
+
+	async #deliverQueuedNonSkillMessage(message: CompactionQueuedMessage): Promise<void> {
 		if (this.isKnownSlashCommand(message.text)) {
 			await this.ctx.session.prompt(message.text);
 			return;
@@ -1321,18 +1343,42 @@ export class UiHelpers {
 		// these tracked entries are removed; independent submissions (from other threads, extensions, or
 		// code paths not in the flush pipeline) are preserved via AsyncLocalStorage ownership semantics.
 		const ownedByFlush = new Set<AgentMessage>();
-		const deliver = (message: CompactionQueuedMessage): Promise<void> =>
-			this.ctx.session.collectQueuedMessages(ownedByFlush, () => this.#deliverQueuedMessage(message));
+		const session = this.ctx.session;
+		const submittedSessionId = this.ctx.sessionManager?.getSessionId();
+		const submittedBranch = this.ctx.sessionManager?.getBranchGeneration();
+		const ownsSession = () =>
+			this.ctx.session === session &&
+			this.ctx.sessionManager?.getSessionId() === submittedSessionId &&
+			this.ctx.sessionManager?.getBranchGeneration() === submittedBranch;
 		let restored = false;
+		const canDispatch = () => !restored && ownsSession();
+		const returnUnsent = (unsent: CompactionQueuedMessage[]) => {
+			if (!canDispatch()) return;
+			restored = true;
+			restorePreflightDraft(this.ctx, {
+				text: unsent.map(message => message.originalText ?? message.text).join("\n\n"),
+			});
+			this.ctx.updateEditorBorderColor();
+			this.ctx.ui.requestRender();
+		};
+		const deliver = async (message: CompactionQueuedMessage): Promise<void> => {
+			if (!canDispatch()) return;
+			await session.collectQueuedMessages(ownedByFlush, () =>
+				this.#deliverQueuedMessage(message, canDispatch, remaining => {
+					const tail = queuedMessages.slice(queuedMessages.indexOf(message) + 1);
+					returnUnsent([{ ...message, originalText: remaining }, ...tail]);
+				}),
+			);
+		};
 
 		const restoreQueue = (error: unknown) => {
 			// A `rest` delivery and the fire-and-forget first prompt can both fail; restore once to avoid
 			// duplicate removals or stale state mutations. The owned set captures all messages admitted
 			// during collectQueuedMessages contexts, including those admitted after synchronous return but
 			// within the same async call chain (e.g., a steer admitted during prompt resolution).
-			if (restored) return;
+			if (!canDispatch()) return;
 			restored = true;
-			this.ctx.session.dropQueuedUserInput(ownedByFlush);
+			session.dropQueuedUserInput(ownedByFlush);
 			this.ctx.compactionQueuedMessages = queuedMessages;
 			this.ctx.updatePendingMessagesDisplay();
 			this.ctx.showError(
@@ -1371,11 +1417,12 @@ export class UiHelpers {
 			const rest = queuedMessages.slice(firstPromptIndex + 1);
 
 			for (const message of preCommands) {
-				// preCommands are all slash commands; #deliverQueuedMessage handles
+				// preCommands are all slash commands; #deliverQueuedNonSkillMessage handles
 				// that branch (no local-submission marking needed since slash
 				// commands don't generate a matching user message_start).
 				await deliver(message);
 			}
+			if (!canDispatch()) return;
 
 			// Pass streamingBehavior so that if the session is still streaming when
 			// compaction-end fires (race window between isStreaming flipping false and
@@ -1407,8 +1454,6 @@ export class UiHelpers {
 				rest.length > 0 &&
 				(!this.ctx.session.isStreaming || rest.some(message => this.#hasSkillInvocations(message.text)));
 			const admission = needsAdmission ? Promise.withResolvers<void>() : undefined;
-			const submittedSessionId = this.ctx.sessionManager?.getSessionId();
-			const submittedBranch = this.ctx.sessionManager?.getBranchGeneration();
 			let accepted = false;
 			const promptPromise = this.ctx.session
 				.collectQueuedMessages(ownedByFlush, () =>
@@ -1423,19 +1468,7 @@ export class UiHelpers {
 				.catch((error: unknown) => {
 					disposeFirstPrompt();
 					if (error instanceof Error && error.name === "PromptPreflightCancelledError") {
-						if (accepted || restored) return;
-						restored = true;
-						if (
-							this.ctx.sessionManager?.getSessionId() === submittedSessionId &&
-							this.ctx.sessionManager?.getBranchGeneration() === submittedBranch
-						) {
-							const unsent = admission ? [firstPrompt, ...rest] : [firstPrompt];
-							restorePreflightDraft(this.ctx, {
-								text: unsent.map(message => message.originalText ?? message.text).join("\n\n"),
-							});
-							this.ctx.updateEditorBorderColor();
-							this.ctx.ui.requestRender();
-						}
+						if (!accepted) returnUnsent(admission ? [firstPrompt, ...rest] : [firstPrompt]);
 						return;
 					}
 					restoreQueue(error);
@@ -1443,7 +1476,7 @@ export class UiHelpers {
 
 			if (admission) {
 				await Promise.race([admission.promise, promptPromise]);
-				if (restored) return;
+				if (!canDispatch()) return;
 			}
 			for (const message of rest) {
 				await deliver(message);
@@ -1452,8 +1485,10 @@ export class UiHelpers {
 				// ownedByFlush contains entries from preCommands, the first prompt (including any steer), and any
 				// rest messages delivered so far. Independent submissions queued outside of collectQueuedMessages
 				// contexts are not in the set and are preserved on the queue.
-				if (restored) {
-					this.ctx.session.dropQueuedUserInput(ownedByFlush);
+				if (!canDispatch()) {
+					if (ownsSession() && this.ctx.compactionQueuedMessages === queuedMessages) {
+						session.dropQueuedUserInput(ownedByFlush);
+					}
 					return;
 				}
 			}

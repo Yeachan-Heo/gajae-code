@@ -89,6 +89,73 @@ describe("flushCompactionQueue failure", () => {
 		expect(ctx.compactionQueuedMessages).toEqual([]);
 	});
 
+	for (const action of ["Esc", "/new", "branch change"] as const) {
+		it(`fences a skill still loading after admission on ${action}`, async () => {
+			const { live, running } = await startStreamingSession();
+			const loading = Promise.withResolvers<void>();
+			const content = Promise.withResolvers<string>();
+			const prompt = vi.spyOn(live, "prompt").mockImplementation(async (_text, options) => {
+				options?.onPreflightAccepted?.();
+			});
+			const custom = vi.spyOn(live, "promptCustomMessage").mockResolvedValue(undefined);
+			const showError = vi.fn();
+			const ctx = flushContext(
+				live,
+				[
+					{ text: "accepted", mode: "steer" },
+					{ text: "/skill:inspect expanded", originalText: "/skill:inspect raw", mode: "followUp" },
+					{ text: "prefix: tail", originalText: "tail", mode: "steer" },
+				],
+				showError,
+			);
+			let branch = 0;
+			let sessionId = live.sessionId;
+			Object.assign(ctx, {
+				sessionManager: {
+					getSessionId: () => sessionId,
+					getBranchGeneration: () => branch,
+					getCwd: () => tempDir.path(),
+				},
+				pendingImages: [],
+				ui: { requestRender: vi.fn() },
+				updateEditorBorderColor: vi.fn(),
+			});
+			ctx.skillCommands.set("skill:inspect", {
+				name: "inspect",
+				description: "Inspect",
+				filePath: tempDir.join("SKILL.md"),
+				baseDir: tempDir.path(),
+				source: "test",
+				loadContent: () => {
+					loading.resolve();
+					return content.promise;
+				},
+			});
+			const setText = vi.spyOn(ctx.editor, "setText");
+			const helper = new UiHelpers(ctx);
+			const flush = helper.flushCompactionQueue();
+			await loading.promise;
+			ctx.editor.getText = () => "newer";
+			if (action === "/new") sessionId = "successor";
+			if (action === "branch change") branch++;
+			await live.abort();
+			await running.catch(() => {});
+			content.resolve("loaded");
+			await flush;
+			await helper.flushCompactionQueue();
+			expect(prompt).toHaveBeenCalledTimes(1);
+			expect(custom).not.toHaveBeenCalled();
+			expect(showError).not.toHaveBeenCalled();
+			expect(ctx.compactionQueuedMessages).toEqual([]);
+			if (action === "Esc") {
+				expect(setText).toHaveBeenCalledTimes(1);
+				expect(setText).toHaveBeenCalledWith("/skill:inspect raw\n\ntail\n\nnewer");
+			} else {
+				expect(setText).not.toHaveBeenCalled();
+			}
+		});
+	}
+
 	it("does not replay a first prompt cancelled after acceptance", async () => {
 		const prompt = vi.fn(async (_text: string, options: { onPreflightAccepted: () => void }) => {
 			options.onPreflightAccepted();
