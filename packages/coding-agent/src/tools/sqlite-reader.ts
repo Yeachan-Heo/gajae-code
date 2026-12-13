@@ -801,13 +801,52 @@ function renderRecord(entries: Array<[string, unknown]>): string {
 		return "(no columns)";
 	}
 
-	const text = replaceTabs(entries.map(([column, value]) => `${column}: ${stringifySqliteValue(value)}`).join("\n"));
-	const totalBytes = Buffer.byteLength(text, "utf-8");
-	if (totalBytes <= MAX_RECORD_BYTES) {
+	// Apply the byte budget piece by piece so a row of several large cells never
+	// becomes one joined row-sized string: only up to MAX_RECORD_BYTES is copied,
+	// and pieces past the budget are only measured for the notice.
+	const parts: string[] = [];
+	let usedBytes = 0;
+	let totalBytes = 0;
+	let truncated = false;
+	for (const [index, [column, value]] of entries.entries()) {
+		for (const piece of [`${index === 0 ? "" : "\n"}${column}: `, stringifySqliteValue(value)]) {
+			const pieceBytes = recordPieceBytes(piece);
+			totalBytes += pieceBytes;
+			if (truncated) continue;
+			if (usedBytes + pieceBytes <= MAX_RECORD_BYTES) {
+				parts.push(replaceTabs(piece));
+				usedBytes += pieceBytes;
+				continue;
+			}
+			const head = fitRecordPiece(piece, MAX_RECORD_BYTES - usedBytes);
+			parts.push(head.text);
+			usedBytes += head.bytes;
+			truncated = true;
+		}
+	}
+
+	const text = parts.join("");
+	if (!truncated) {
 		return text;
 	}
-	const head = truncateHeadBytes(text, MAX_RECORD_BYTES);
-	return `${head.text}…\n[Row output truncated at ${formatBytes(head.bytes)} of ${formatBytes(totalBytes)}; select fewer columns or read long values in parts with ?q=SELECT substr(<column>, <start>, <length>) ...]`;
+	return `${text}…\n[Row output truncated at ${formatBytes(usedBytes)} of ${formatBytes(totalBytes)}; select fewer columns or read long values in parts with ?q=SELECT substr(<column>, <start>, <length>) ...]`;
+}
+
+const TAB_EXPANSION_BYTES = Buffer.byteLength(replaceTabs("\t"), "utf-8") - 1;
+
+/** UTF-8 bytes of `piece` after `replaceTabs`, measured without building the replaced copy. */
+function recordPieceBytes(piece: string): number {
+	let tabs = 0;
+	for (let index = piece.indexOf("\t"); index !== -1; index = piece.indexOf("\t", index + 1)) tabs++;
+	return Buffer.byteLength(piece, "utf-8") + tabs * TAB_EXPANSION_BYTES;
+}
+
+/** Tab-replaced head of `piece` within `maxBytes`, cut on a UTF-8 boundary; copies at most `maxBytes` of input. */
+function fitRecordPiece(piece: string, maxBytes: number): { text: string; bytes: number } {
+	if (maxBytes <= 0) return { text: "", bytes: 0 };
+	const expanded = replaceTabs(truncateHeadBytes(piece, maxBytes).text);
+	const head = truncateHeadBytes(expanded, maxBytes);
+	return { text: head.text, bytes: head.bytes };
 }
 
 export function renderRow(row: Record<string, unknown>): string {

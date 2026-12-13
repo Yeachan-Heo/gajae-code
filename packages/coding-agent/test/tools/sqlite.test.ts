@@ -7,6 +7,7 @@ import "../../src/tools/renderers";
 import * as Utils from "@gajae-code/utils";
 import { Settings } from "../../src/config/settings";
 import { ReadTool } from "../../src/tools/read";
+import { formatBytes, replaceTabs } from "../../src/tools/render-utils";
 import {
 	enforceSqliteQueryOnly,
 	executeReadQuery,
@@ -640,6 +641,26 @@ describe("SQLite tool support", () => {
 		expect(rendered.startsWith("id: 1\npayload: 가가가")).toBe(true);
 		expect(notice).toMatch(/^\[Row output truncated at .* select fewer columns or read long values in parts/);
 		expect(Buffer.byteLength(rendered, "utf-8")).toBeLessThanOrEqual(50 * 1024 + Buffer.byteLength(`…\n${notice}`));
+	});
+
+	it("bounds a record of several large cells while reporting the full row size", () => {
+		const row = { a: "a".repeat(40_000), b: "b\t".repeat(20_000), c: "가".repeat(40_000) };
+		const rendered = renderRow(row);
+		const [head, notice] = rendered.split("…\n");
+		const fullBytes = Buffer.byteLength(
+			Object.entries(row)
+				.map(([column, value]) => `${column}: ${replaceTabs(value)}`)
+				.join("\n"),
+			"utf-8",
+		);
+
+		expect(head).toBe(
+			Buffer.from(`a: ${row.a}\nb: ${replaceTabs(row.b)}`)
+				.subarray(0, 50 * 1024)
+				.toString("utf-8"),
+		);
+		expect(notice).toContain(`truncated at ${formatBytes(50 * 1024)} of ${formatBytes(fullBytes)};`);
+		expect(rendered).not.toContain("\nc: ");
 	});
 
 	it("inserts rows through the write tool with JSON5 content", async () => {
