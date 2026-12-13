@@ -217,6 +217,8 @@ describe("InteractiveMode IRC sidebar startup/reset lifecycle", () => {
 			"agent",
 			"archived-reply",
 		);
+		manager.appendCustomMessageEntry("irc:incoming", "legacy question", true);
+		manager.appendCustomMessageEntry("irc:autoreply", [{ type: "text", text: "legacy reply" }], true);
 		await manager.ensureOnDisk();
 		expect(await session.newSession()).toBe(true);
 		expect(await session.switchSession(file)).toBe(true);
@@ -226,6 +228,8 @@ describe("InteractiveMode IRC sidebar startup/reset lifecycle", () => {
 		const rendered = Bun.stripANSI(mode.chatContainer.render(100).join("\n"));
 		expect(rendered.match(/stored question/g) ?? []).toHaveLength(1);
 		expect(rendered.match(/stored reply/g) ?? []).toHaveLength(1);
+		expect(rendered.match(/legacy question/g) ?? []).toHaveLength(1);
+		expect(rendered.match(/legacy reply/g) ?? []).toHaveLength(1);
 		expect(mode.ircLedger.getRecord("archived-question")).toBeUndefined();
 		expect(mode.ircLedger.getRecord("archived-reply")).toBeUndefined();
 	});

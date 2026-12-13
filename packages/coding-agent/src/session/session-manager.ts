@@ -277,8 +277,8 @@ import {
 	createCustomMessage,
 	type FileMentionMessage,
 	type HookMessage,
+	isIrcExchangeType,
 	type PythonExecutionMessage,
-	readIrcExchangeDetails,
 	readIrcExchangeObservationId,
 	SKILL_PROMPT_MESSAGE_TYPE,
 	sanitizeRehydratedOpenAIResponsesAssistantMessage,
@@ -3566,28 +3566,27 @@ export function buildSessionContext(
 			associateSessionMessageEntryId(message, entry.id);
 			messages.push(message);
 		} else if (entry.type === "custom_message") {
-			// Legacy observation IDs identify deliveries, not the history used to generate them.
-			// Only project the exclusion onto the recovered message, never the stored row.
-			const irc = clearRootId === null ? undefined : readIrcExchangeDetails(entry);
+			const details =
+				entry.details && typeof entry.details === "object" && !Array.isArray(entry.details)
+					? (entry.details as Record<string, unknown>)
+					: undefined;
+			const observationId =
+				typeof details?.observationId === "string"
+					? details.observationId
+					: `session:${sessionIdentityNamespace}:entry:${entry.id}`;
+			// A recovered delivery ID identifies the row. Only a recorded root proves its origin.
+			const transcriptOnly =
+				clearRootId !== null && isIrcExchangeType(entry.customType) && details?.snapshotClearRootId !== clearRootId;
 			const message = createCustomMessage(
 				entry.customType,
 				entry.content,
 				entry.display,
-				irc && irc.snapshotClearRootId !== clearRootId ? { ...irc, excludeFromContext: true } : entry.details,
+				transcriptOnly ? { ...details, observationId, excludeFromContext: true } : entry.details,
 				entry.timestamp,
 				entry.attribution,
 			);
 			associateSessionMessageEntryId(message, entry.id);
-			const persistedObservationId =
-				entry.details && typeof entry.details === "object" && !Array.isArray(entry.details)
-					? (entry.details as Record<string, unknown>).observationId
-					: undefined;
-			associateSessionMessageObservationId(
-				message,
-				typeof persistedObservationId === "string"
-					? persistedObservationId
-					: `session:${sessionIdentityNamespace}:entry:${entry.id}`,
-			);
+			associateSessionMessageObservationId(message, observationId);
 			messages.push(message);
 		} else if (entry.type === "branch_summary" && entry.summary) {
 			messages.push(createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp));

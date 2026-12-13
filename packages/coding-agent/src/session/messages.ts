@@ -350,10 +350,14 @@ export interface IrcExchangeDetails {
 	excludeFromContext?: true;
 }
 
-export function readIrcExchangeDetails(
+export function isIrcExchangeType(customType: string): boolean {
+	return customType === "irc:incoming" || customType === "irc:autoreply";
+}
+
+function readIrcExchangeDetails(
 	message: Pick<CustomMessage, "customType" | "details">,
 ): IrcExchangeDetails | undefined {
-	if (message.customType !== "irc:incoming" && message.customType !== "irc:autoreply") return undefined;
+	if (!isIrcExchangeType(message.customType)) return undefined;
 	const { details } = message;
 	if (
 		details &&
