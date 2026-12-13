@@ -4,7 +4,7 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type Process, verifyOwnerOnlyPathSecurity } from "@gajae-code/natives";
-import { startupProjectEnvSnapshot } from "@gajae-code/utils/env";
+import { isRestrictiveSetting, startupProjectEnvSnapshot } from "@gajae-code/utils/env";
 import { canonicalEnvKey, type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { nativeProcessBindings } from "@gajae-code/utils/native-process";
 import { hasMacOSMallocEnv, macOSMallocEnvUnsetArgs } from "../cli/malloc-env-guard";
@@ -810,12 +810,25 @@ const TMUX_PANE_OWNED_ENV =
  */
 const TMUX_EXPORTED_NAME = /(?<!\\)(?:\\\\)*"; export ([^\s=;]+);$/gm;
 
+/** A whole entry with a plain value. Its unescaped quotes cannot occur inside another value. */
+const TMUX_EXPORTED_PLAIN_VALUE = /^([^\s=;"]+)="([^"\\\n]*)"; export \1;$/gm;
+
+/** Names with a value that restricts, see `isRestrictiveSetting()`. */
+function tmuxRestrictiveNames(output: string): ReadonlySet<string> {
+	const names = new Set<string>();
+	for (const [, name, value] of output.matchAll(TMUX_EXPORTED_PLAIN_VALUE)) {
+		if (name && isRestrictiveSetting(name, value)) names.add(name);
+	}
+	return names;
+}
+
 /**
  * Names a running tmux server would add to a pane although `childNames` lacks them.
  * A server keeps the environment of the process that started it, which can be a
  * gjc in another repository, with the values of that project's `.env`. Only names
  * are used, so no value reaches a command line. Without a server there is nothing
- * to remove: the new one starts with the environment of this launch.
+ * to remove: the new one starts with the environment of this launch. A restriction is
+ * left in place, because the pane would allow more without it.
  */
 function tmuxServerOnlyEnvNames(
 	tmuxCommand: string,
@@ -836,9 +849,11 @@ function tmuxServerOnlyEnvNames(
 		// tmux cannot run; creating the session reports that.
 		return [];
 	}
+	const restrictive = tmuxRestrictiveNames(output);
 	const names = new Set<string>();
 	for (const [, name] of output.matchAll(TMUX_EXPORTED_NAME)) {
-		if (name && !childNames.has(name) && !TMUX_PANE_OWNED_ENV.test(name)) names.add(name);
+		if (!name || childNames.has(name) || restrictive.has(name) || TMUX_PANE_OWNED_ENV.test(name)) continue;
+		names.add(name);
 	}
 	return [...names];
 }
@@ -901,7 +916,17 @@ export function createGjcTmuxSession(
 				}
 			: {}),
 	};
-	const childEnvironment: Record<string, string> = { ...(launch?.env ?? {}), ...managedEnvironment };
+	// A running server does not take this launch's environment. Name its restrictions, none of
+	// which is secret, so that they also apply in the pane.
+	const restrictions: Record<string, string> = {};
+	for (const [name, value] of launch ? Object.entries(env) : []) {
+		if (value !== undefined && isRestrictiveSetting(name, value)) restrictions[name] = value;
+	}
+	const childEnvironment: Record<string, string> = {
+		...restrictions,
+		...(launch?.env ?? {}),
+		...managedEnvironment,
+	};
 	const executionEnv = { ...identityEnv, ...managedEnvironment };
 	const shellQuote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
 	const supervisorArgv = options.supervisorArgvForTest ?? managedOwnerSupervisorArgv(platform);

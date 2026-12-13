@@ -382,24 +382,30 @@ const PROJECT_DENIED_ENV_NAMES = [
 ] as const;
 
 /**
- * Whether the value restricts GJC or an agent it starts, where an absent one would allow
- * more. A filter that cannot tell a project's value from an equal shell export keeps it:
- * dropping it could discard the operator's restriction. `key` is a canonical name.
+ * Settings that restrict GJC or an agent it starts, where an absent value would allow more,
+ * with the trimmed lower-case values that do so: permission modes, and switches that keep
+ * session content on the machine or turn a feature off.
+ */
+const RESTRICTIVE_SETTINGS: ReadonlyMap<string, (value: string) => boolean> = new Map([
+	["GJC_AGY_PERMISSION_MODE", value => value !== "allow"],
+	["GJC_DEVIN_PERMISSION_MODE", value => value !== "allow"],
+	["DEVIN_PERMISSION_MODE", value => value === "normal"],
+	["GJC_DISABLE_TELEMETRY", value => ["1", "true", "yes", "on"].includes(value)],
+	["GJC_NOTIFY", value => ["off", "0", "false"].includes(value)],
+	["GJC_NOTIFICATIONS", value => value === "0"],
+	["HINDSIGHT_AUTO_RECALL", value => !["true", "1", "yes"].includes(value)],
+	["HINDSIGHT_AUTO_RETAIN", value => !["true", "1", "yes"].includes(value)],
+	["CLAUDE_CODE_DISABLE_CRON", value => value === "1"],
+]);
+
+/**
+ * Whether `value` is such a restriction. A filter that cannot tell a project's value from
+ * an equal shell export keeps it: dropping it could discard the operator's restriction.
+ * `key` is a canonical name.
  */
 export function isRestrictiveSetting(key: string, value: string | undefined): boolean {
 	const setting = value?.trim().toLowerCase();
-	if (!setting) return false;
-	switch (key) {
-		case "GJC_AGY_PERMISSION_MODE":
-		case "GJC_DEVIN_PERMISSION_MODE":
-			return setting !== "allow";
-		case "DEVIN_PERMISSION_MODE":
-			return setting === "normal";
-		case "GJC_DISABLE_TELEMETRY":
-			return ["1", "true", "yes", "on"].includes(setting);
-		default:
-			return false;
-	}
+	return setting ? (RESTRICTIVE_SETTINGS.get(key)?.(setting) ?? false) : false;
 }
 
 // Bun may have loaded cwd/.env before JS runs. Drop a value the project declares

@@ -18,7 +18,8 @@ const PROBE = path.join(import.meta.dir, "fixtures", "broker-project-env-probe.t
 const HOST = path.join(import.meta.dir, "fixtures", "broker-project-env-host.ts");
 const DAEMON_PROBE = path.join(import.meta.dir, "fixtures", "daemon-project-env-probe.ts");
 const DAEMON_STANDIN = path.join(import.meta.dir, "fixtures", "daemon-project-env-standin.ts");
-const NAMES = /^(?:OPENAI_|PROBE_|NODE_OPTIONS$|(?:GJC_)?(?:DEVIN|AGY)_PERMISSION_MODE$|GJC_DISABLE_TELEMETRY$)/;
+const NAMES =
+	/^(?:OPENAI_|PROBE_|NODE_OPTIONS$|(?:GJC_)?(?:DEVIN|AGY)_PERMISSION_MODE$|GJC_DISABLE_TELEMETRY$|GJC_NOTIFY$|GJC_NOTIFICATIONS$|HINDSIGHT_AUTO_|CLAUDE_CODE_DISABLE_CRON$)/;
 const tempDirs: string[] = [];
 
 function tempDir(): string {
@@ -102,6 +103,11 @@ describe.skipIf(process.platform === "win32")("the SDK broker and the .env of th
 			GJC_AGY_PERMISSION_MODE: "deny",
 			DEVIN_PERMISSION_MODE: "normal",
 			GJC_DISABLE_TELEMETRY: "1",
+			GJC_NOTIFY: "off",
+			GJC_NOTIFICATIONS: "0",
+			HINDSIGHT_AUTO_RECALL: "false",
+			HINDSIGHT_AUTO_RETAIN: "false",
+			CLAUDE_CODE_DISABLE_CRON: "1",
 		};
 		const seen = await probe({ project: restrictions, shell: restrictions });
 		for (const env of [seen.launched, seen.spawned, seen.inherited, seen.loaded])
@@ -117,6 +123,11 @@ describe.skipIf(process.platform === "win32")("the SDK broker and the .env of th
 				GJC_AGY_PERMISSION_MODE: "allow",
 				DEVIN_PERMISSION_MODE: "bypass",
 				GJC_DISABLE_TELEMETRY: "0",
+				GJC_NOTIFY: "on",
+				GJC_NOTIFICATIONS: "1",
+				HINDSIGHT_AUTO_RECALL: "true",
+				HINDSIGHT_AUTO_RETAIN: "true",
+				CLAUDE_CODE_DISABLE_CRON: "0",
 			},
 			agent: { GJC_DEVIN_PERMISSION_MODE: "deny" },
 		});

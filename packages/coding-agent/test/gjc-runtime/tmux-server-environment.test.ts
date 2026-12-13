@@ -46,6 +46,8 @@ describe.skipIf(process.platform === "win32")("managed tmux launch in a running 
 			'PATH="/server"; export PATH;',
 			'SHARED="server"; export SHARED;',
 			'ODD-NAME="x"; export ODD-NAME;',
+			'GJC_DEVIN_PERMISSION_MODE="deny"; export GJC_DEVIN_PERMISSION_MODE;',
+			'GJC_NOTIFY="on"; export GJC_NOTIFY;',
 		].join("\n");
 		fs.writeFileSync(
 			fake,
@@ -63,7 +65,7 @@ describe.skipIf(process.platform === "win32")("managed tmux launch in a running 
 		});
 		expect(() =>
 			createGjcTmuxSession(
-				{ GJC_TMUX_COMMAND: fake, PATH: process.env.PATH, SHARED: "broker" },
+				{ GJC_TMUX_COMMAND: fake, PATH: process.env.PATH, SHARED: "broker", GJC_AGY_PERMISSION_MODE: "deny" },
 				{
 					platform: "darwin",
 					launch: { childSessionId: "child", cwd: root, argv: ["child"], env: { REQUESTED: "value" } },
@@ -71,9 +73,10 @@ describe.skipIf(process.platform === "win32")("managed tmux launch in a running 
 			),
 		).toThrow("test-stop");
 		const removed = [...command.matchAll(/-u '([^']+)'/g)].map(match => match[1]);
-		expect(removed).toEqual(["OPENAI_API_KEY", "DEPLOY_KEY", "TEXT", "ODD-NAME"]);
+		expect(removed).toEqual(["OPENAI_API_KEY", "DEPLOY_KEY", "TEXT", "ODD-NAME", "GJC_NOTIFY"]);
 		expect(command).not.toMatch(/project-secret|KeyTail42|first|quoted-secret/);
 		expect(command).toContain("REQUESTED='value'");
+		expect(command).toContain("GJC_AGY_PERMISSION_MODE='deny'");
 	});
 
 	// Linux managed launches may need a systemd user scope; macOS has no such precondition.
@@ -90,6 +93,8 @@ describe.skipIf(process.platform === "win32")("managed tmux launch in a running 
 					NODE_OPTIONS: "--title=project",
 					DEPLOY_KEY: "BEGIN\nKeyTail42==\nEND",
 					SHARED: "shell",
+					GJC_DEVIN_PERMISSION_MODE: "deny",
+					GJC_AGY_PERMISSION_MODE: "allow",
 				},
 			});
 			expect(started.exitCode).toBe(0);
@@ -104,7 +109,7 @@ describe.skipIf(process.platform === "win32")("managed tmux launch in a running 
 						cwd: root,
 						argv: ["/bin/sh", "-c", `env > ${seen}.tmp && mv ${seen}.tmp ${seen}; exec sleep 30`],
 					},
-					{ ...env, SHARED: "shell" },
+					{ ...env, SHARED: "shell", GJC_AGY_PERMISSION_MODE: "deny", GJC_NOTIFY: "off" },
 					{ platform: process.platform },
 				);
 			} finally {
@@ -121,6 +126,10 @@ describe.skipIf(process.platform === "win32")("managed tmux launch in a running 
 			expect(panes.stdout.toString()).not.toContain("KeyTail42");
 			expect(names).toEqual(expect.arrayContaining(["TMUX", "TERM", "PATH", "HOME"]));
 			expect(lines).toContain("SHARED=shell");
+			// Restrictions of the server and of the launch both apply.
+			expect(lines).toContain("GJC_DEVIN_PERMISSION_MODE=deny");
+			expect(lines).toContain("GJC_AGY_PERMISSION_MODE=deny");
+			expect(lines).toContain("GJC_NOTIFY=off");
 		},
 		30_000,
 	);
