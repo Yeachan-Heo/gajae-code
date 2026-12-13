@@ -13536,6 +13536,17 @@ export class SessionManager {
 		if (isOwnershipWriteRefusal(normalized)) return normalized;
 		// So is a bounded wait for another writer that ran out: nothing was written.
 		if (isTranscriptBusy(normalized)) return normalized;
+		// A rewrite refused at the per-file cap wrote nothing and keeps every entry resident.
+		// Latching it would refuse every later write, so the compaction its message points to
+		// could never persist. The caller still receives the typed error.
+		if (normalized instanceof SessionNearLimitRewriteError) {
+			logger.warn("Session transcript exceeds the managed per-file limit.", {
+				sessionFile: this.#sessionFile,
+				transcriptBytes: normalized.transcriptBytes,
+				capBytes: normalized.capBytes,
+			});
+			return normalized;
+		}
 		if (!this.#persistError) this.#persistError = normalized;
 		if (!this.#persistErrorReported) {
 			this.#persistErrorReported = true;

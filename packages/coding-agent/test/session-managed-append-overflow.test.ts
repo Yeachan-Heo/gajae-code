@@ -183,6 +183,48 @@ describe("SessionManager managed append overflow recovery", () => {
 		}
 	});
 
+	it("does not latch a rejected near-limit rewrite, so later writes persist once the transcript fits", async () => {
+		const root = makeTempDir();
+		const cwd = path.join(root, "workspace");
+		const agentDir = path.join(root, "agent");
+		fs.mkdirSync(cwd, { recursive: true });
+		const destination = SessionManager.managedDestination(cwd, agentDir);
+		if (destination.kind !== "managed") throw new Error("Expected managed destination");
+
+		const manager = SessionManager.create(cwd, destination);
+		try {
+			manager.appendMessage({ role: "user", content: "original", timestamp: 1 });
+			await manager.ensureOnDisk();
+			const sessionFile = manager.getSessionFile();
+			if (!sessionFile) throw new Error("Expected managed session file");
+
+			const replaceSpy = vi
+				.spyOn(ManagedSessionDescendantStore.prototype, "replaceExpectedIdentitySync")
+				.mockImplementation(() => {
+					throw new Error("content_too_large");
+				});
+			let rewriteError: unknown;
+			try {
+				await manager.rewriteEntries();
+			} catch (err) {
+				rewriteError = err;
+			}
+			expect(rewriteError).toBeInstanceOf(SessionNearLimitRewriteError);
+
+			// The rewrite wrote nothing, so it must not poison the session: a latched error
+			// refuses every later write (the compaction the error message points to included)
+			// and is rethrown, with its original stack, from unrelated async paths, where an
+			// unobserved rejection kills the process. Once the transcript fits again the next
+			// write retries the full rewrite and persists.
+			replaceSpy.mockRestore();
+			manager.appendMessage({ role: "user", content: "after-compaction", timestamp: 2 });
+			await manager.flush();
+			expect(fs.readFileSync(sessionFile, "utf8")).toContain("after-compaction");
+		} finally {
+			await manager.close();
+		}
+	});
+
 	it("keeps the append near-limit contract when the recovery rewrite also overflows", async () => {
 		const root = makeTempDir();
 		const cwd = path.join(root, "workspace");
