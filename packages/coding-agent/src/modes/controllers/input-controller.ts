@@ -2085,7 +2085,8 @@ export class InputController {
 							{ type: "text" as const, text: built.message },
 							...images.flatMap(({ number, image }) => [
 								{ type: "text" as const, text: `[image ${number}]` },
-								image,
+								// A later hook must not mutate a draft restored on cancellation.
+								{ ...image },
 							]),
 						]
 					: built.message;
@@ -2779,7 +2780,6 @@ export class InputController {
 			if (result?.images !== undefined) inputImages = result.images;
 			imagesRewritten = !sameInputImages(imagesBefore, inputImages);
 			if (inputImages !== undefined && imagesRewritten) {
-				inputImages = inputImages.map(image => image && { ...image });
 				effectiveImages = this.#alignReplacedImages(text, pendingImages, inputImages);
 			}
 		}

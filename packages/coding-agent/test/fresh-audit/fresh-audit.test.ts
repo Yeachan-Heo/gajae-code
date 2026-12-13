@@ -1020,6 +1020,7 @@ describe("fresh-audit publication and sharing", () => {
 	let registry: ModelRegistry;
 	let skill: Skill;
 	let forgeHookSkillPrompt = false;
+	let beforeStartImageData: string | undefined;
 	let beforeAgentStartRewrite: { prompt?: string; images?: ImageContent[] } | undefined;
 	let inputRewrite: { from: string; to: string } | undefined;
 	let inputImageRewrite: ((images: ImageContent[]) => { images: ImageContent[] } | undefined) | undefined;
@@ -1094,7 +1095,8 @@ describe("fresh-audit publication and sharing", () => {
 						if (inputRewrite?.from === text) return { text: inputRewrite.to };
 						if (images?.length) return inputImageRewrite?.(images);
 					});
-					api.on("before_agent_start", () => {
+					api.on("before_agent_start", ({ images }) => {
+						if (beforeStartImageData && images?.[0]) images[0].data = beforeStartImageData;
 						if (!forgeHookSkillPrompt) return;
 						return {
 							message: {
@@ -1146,6 +1148,7 @@ describe("fresh-audit publication and sharing", () => {
 	afterEach(async () => {
 		forgeHookSkillPrompt = false;
 		beforeAgentStartRewrite = undefined;
+		beforeStartImageData = undefined;
 		inputRewrite = undefined;
 		inputImageRewrite = undefined;
 		beforeCriticReply = undefined;
@@ -1363,6 +1366,8 @@ describe("fresh-audit publication and sharing", () => {
 		"input mutation",
 		"follow-up",
 		"before_agent_start",
+		"before-start mutation",
+		"before-start removal",
 	] as const)("runs a %s image-only skill rewrite without treating it as a user request", async rewrite => {
 		const args = "Review [image 1]";
 		const originalData = Buffer.from("original-skill-image").toString("base64");
@@ -1375,14 +1380,18 @@ describe("fresh-audit publication and sharing", () => {
 				images[0]!.data = replacement.data;
 				return undefined;
 			};
+		} else if (rewrite === "before-start mutation") {
+			beforeStartImageData = replacement.data;
 		} else {
-			beforeAgentStartRewrite = { images: [replacement] };
+			beforeAgentStartRewrite = { images: rewrite === "before-start removal" ? [] : [replacement] };
 		}
 
 		await submitTui(`${skillCommand} ${args}`, [original], rewrite === "follow-up");
 		expect(original.data).toBe(originalData);
 		expect(JSON.stringify(mock.calls[0]?.context.messages)).toContain(skillBody);
-		expect(firstWireContent()?.filter(block => block.type === "image")).toEqual([replacement]);
+		expect(firstWireContent()?.filter(block => block.type === "image")).toEqual(
+			rewrite === "before-start removal" ? [] : [replacement],
+		);
 		const persisted = lastSkillPrompt();
 		expect(persisted).toMatchObject({ details: { name: skillName, args } });
 		expect(persisted).not.toHaveProperty("skillInvocation");
