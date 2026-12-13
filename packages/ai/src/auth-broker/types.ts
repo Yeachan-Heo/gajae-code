@@ -15,6 +15,10 @@ import type {
 } from "../auth-storage";
 import type { UsageReport } from "../usage";
 
+/** Minimum rejected-token refresh capability, advertised by GET /v1/healthz. */
+export const AUTH_BROKER_REJECTED_TOKEN_REFRESH_HEADER = "X-GJC-Auth-Broker-Rejected-Token-Refresh";
+export const AUTH_BROKER_REJECTED_TOKEN_REFRESH_VERSION = "1";
+
 /** A single credential metadata projection; secret-bearing fields are intentionally absent. */
 export interface CredentialMetadataRecord {
 	id: number;

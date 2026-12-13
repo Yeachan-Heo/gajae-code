@@ -14,6 +14,10 @@ import {
 	SqliteAuthCredentialStore,
 	startAuthBroker,
 } from "../src";
+import {
+	AUTH_BROKER_REJECTED_TOKEN_REFRESH_HEADER,
+	AUTH_BROKER_REJECTED_TOKEN_REFRESH_VERSION,
+} from "../src/auth-broker/types";
 import type { UsageReport } from "../src/usage";
 import { claudeUsageProvider } from "../src/usage/claude";
 import * as oauthUtils from "../src/utils/oauth";
@@ -40,6 +44,105 @@ async function waitUntil(predicate: () => boolean, timeoutMs = 2_000): Promise<v
 	}
 	if (!predicate()) throw new Error("waitUntil timeout");
 }
+
+describe("AuthBrokerClient rejected-token capability (offline)", () => {
+	function fixture(capability?: string, failure?: "disconnect" | "strict") {
+		const requests: { method: string; path: string; body: unknown }[] = [];
+		const entry = {
+			id: 1,
+			provider: "anthropic",
+			identityKey: null,
+			revision: 2,
+			credential: { ...mintOAuthCredential("rotated", Date.now() + 3_600_000), refresh: REMOTE_REFRESH_SENTINEL },
+		};
+		const state = { capability };
+		const client = new AuthBrokerClient({
+			url: "https://offline-broker.invalid",
+			token: "fixture-bearer",
+			maxRetries: 3,
+			fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+				const pathname = new URL(String(input)).pathname;
+				const method = init?.method ?? "GET";
+				const body: unknown = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+				requests.push({ method, path: pathname, body });
+				if (method === "GET" && pathname === "/v1/healthz") {
+					return Response.json(
+						{ ok: true },
+						{
+							headers:
+								state.capability === undefined
+									? {}
+									: { [AUTH_BROKER_REJECTED_TOKEN_REFRESH_HEADER]: state.capability },
+						},
+					);
+				}
+				if (method === "POST" && pathname === "/v1/credential/1/refresh") {
+					if (failure === "disconnect") throw new TypeError("connection lost after refresh");
+					// Model the old strict request schema, not a permissive fake broker.
+					if (
+						(state.capability === undefined || failure === "strict") &&
+						typeof body === "object" &&
+						body !== null &&
+						"rejectedAccessToken" in body
+					) {
+						return Response.json({ error: "Unrecognized key: rejectedAccessToken" }, { status: 400 });
+					}
+					return Response.json({ entry });
+				}
+				throw new Error(`Unexpected fixture request: ${method} ${pathname}`);
+			}) as typeof fetch,
+		});
+		return { client, requests, entry, state };
+	}
+
+	for (const capability of [undefined, "0", "2"]) {
+		test(`requires capability v1 before either rejected refresh RPC (advertised: ${capability})`, async () => {
+			const { client, requests } = fixture(capability);
+			await expect(client.refreshCredential(1, undefined, 1, "rejected-secret")).rejects.toThrow(
+				"Upgrade and restart the remote gjc auth-broker",
+			);
+			await expect(
+				client.refreshMCPCredential(1, { expectedRevision: 1, rejectedAccessToken: "rejected-secret" }),
+			).rejects.toThrow("No refresh was attempted");
+			expect(requests).toEqual([
+				{ method: "GET", path: "/v1/healthz", body: undefined },
+				{ method: "GET", path: "/v1/healthz", body: undefined },
+			]);
+		});
+	}
+
+	test("ordinary expiry refresh still works against the old strict broker without a probe", async () => {
+		const { client, requests, entry } = fixture();
+		await expect(client.refreshCredential(1, undefined, 1)).resolves.toEqual({ entry });
+		expect(requests).toEqual([{ method: "POST", path: "/v1/credential/1/refresh", body: { expectedRevision: 1 } }]);
+	});
+
+	test("preserves the rejected token and revision, then reprobes after a broker downgrade", async () => {
+		const { client, requests, entry, state } = fixture(AUTH_BROKER_REJECTED_TOKEN_REFRESH_VERSION);
+		await expect(client.refreshCredential(1, undefined, 1, "rejected-secret")).resolves.toEqual({ entry });
+		expect(requests[1]).toEqual({
+			method: "POST",
+			path: "/v1/credential/1/refresh",
+			body: { expectedRevision: 1, rejectedAccessToken: "rejected-secret" },
+		});
+		state.capability = undefined;
+		await expect(client.refreshCredential(1, undefined, 2, "access-rotated")).rejects.toThrow(
+			"No refresh was attempted",
+		);
+		expect(requests.map(request => request.method)).toEqual(["GET", "POST", "GET"]);
+	});
+
+	for (const failure of ["disconnect", "strict"] as const) {
+		test(`never retries a rejected refresh or drops its condition after ${failure}`, async () => {
+			const { client, requests } = fixture(AUTH_BROKER_REJECTED_TOKEN_REFRESH_VERSION, failure);
+			await expect(client.refreshCredential(1, undefined, 1, "rejected-secret")).rejects.toThrow(
+				failure === "disconnect" ? "failed after 1 attempt(s)" : "400",
+			);
+			expect(requests.map(request => request.method)).toEqual(["GET", "POST"]);
+			expect(requests[1]?.body).toEqual({ expectedRevision: 1, rejectedAccessToken: "rejected-secret" });
+		});
+	}
+});
 
 describe("RemoteAuthCredentialStore SSE integration", () => {
 	let tempDir = "";
