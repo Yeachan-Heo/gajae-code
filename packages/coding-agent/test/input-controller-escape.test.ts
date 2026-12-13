@@ -34,6 +34,7 @@ import { Container, type SlashCommand } from "@gajae-code/tui";
 import { TempDir } from "@gajae-code/utils";
 import { ExtensionRuntime } from "../src/extensibility/extensions/loader";
 import { ExtensionRunner } from "../src/extensibility/extensions/runner";
+import { convertToLlm, SKILL_PROMPT_MESSAGE_TYPE } from "../src/session/messages";
 import { SessionHeldError } from "../src/session/session-owner-holder";
 
 beforeAll(async () => {
@@ -388,6 +389,8 @@ describe("pending model switch submissions (#8340)", () => {
 		});
 		const agent = new Agent({
 			getApiKey: () => "test-key",
+			// Agent's default converter drops custom messages, including skill steers.
+			convertToLlm,
 			initialState: {
 				model,
 				systemPrompt: ["Test"],
@@ -485,6 +488,7 @@ describe("pending model switch submissions (#8340)", () => {
 			live,
 			registry,
 			runner,
+			mock,
 			agent,
 			model,
 			target,
@@ -586,6 +590,7 @@ describe("pending model switch submissions (#8340)", () => {
 
 		it(`send-now steers a ${mode} skill with its image before selection settles`, async () => {
 			const { h, entered, dispatch } = await startSkill();
+			let payload: (typeof dispatch.mock.calls)[number][0];
 			const image = { type: "image" as const, data: "skill-image", mimeType: "image/png" };
 			h.ctx.pendingImages = [image];
 			const sending = h.submit(`/skill:fenced ${sentinel} [image 1]`);
@@ -596,15 +601,33 @@ describe("pending model switch submissions (#8340)", () => {
 				expect(h.live.isModelSelectionPending).toBe(true);
 				expect(h.live.activePromptHandle).toBe(run);
 				expect(h.agent.snapshotFollowUp()).toHaveLength(0);
-				expect(h.agent.snapshotSteering()).toMatchObject([
-					{ role: "custom", attribution: "user", content: [expect.anything(), { text: "[image 1]" }, image] },
+				payload = structuredClone(dispatch.mock.calls[0]![0]);
+				expect(structuredClone(h.agent.snapshotSteering())).toMatchObject([
+					{
+						role: "custom",
+						customType: SKILL_PROMPT_MESSAGE_TYPE,
+						attribution: "user",
+						content: [
+							{ type: "text", text: expect.stringContaining(`User: ${sentinel} [image 1]`) },
+							{ type: "text", text: "[image 1]" },
+							image,
+						],
+					},
 				]);
-				expect(JSON.stringify(h.agent.snapshotSteering())).toContain(sentinel);
 			} finally {
 				h.releaseTool.resolve();
 				await Promise.all([sending, h.first, h.selection]);
 			}
 			expect(dispatch).toHaveBeenCalledTimes(1);
+			expect(h.live.getQueuedMessageEntries()).toEqual([]);
+			expect(JSON.stringify(payload.content)).toContain("Follow these instructions.");
+			const committed = h.agent.state.messages.filter(
+				m => m.role === "custom" && m.customType === SKILL_PROMPT_MESSAGE_TYPE,
+			);
+			expect(committed).toEqual([expect.objectContaining({ ...payload, role: "custom" })]);
+			expect(h.mock.calls).toHaveLength(2);
+			const delivered = h.mock.calls[1]!.context.messages.filter(m => JSON.stringify(m.content).includes(sentinel));
+			expect(delivered).toEqual([expect.objectContaining({ role: "user", content: payload.content })]);
 		});
 
 		it(`fences ${mode} skill Enter until selection and delivers the custom message once`, async () => {

@@ -205,6 +205,80 @@ describe("AgentSession concurrent prompt guard", () => {
 		expect(session.agent.state.messages).toHaveLength(0);
 	});
 
+	for (const streamingBehavior of ["steer", "followUp"] as const) {
+		it(`keeps a ${streamingBehavior} sibling queued across predecessor preflight reset`, async () => {
+			const started = Promise.withResolvers<void>();
+			await createSession(() => started.resolve());
+			const release = Promise.withResolvers<void>();
+			const selection = session.setDefaultModelSelection(session.model!, undefined, {
+				onBeforeMutationAdmissionForTests: () => release.promise,
+			});
+			const first = session.prompt("first", { streamingBehavior });
+			const second = session.prompt("second", { streamingBehavior });
+			release.resolve();
+			try {
+				await Promise.all([selection, started.promise, second]);
+				expect(session.getQueuedMessageEntries()).toMatchObject([{ text: "second", mode: streamingBehavior }]);
+				const queued =
+					streamingBehavior === "steer" ? session.agent.snapshotSteering() : session.agent.snapshotFollowUp();
+				expect(queued).toHaveLength(1);
+				expect(JSON.stringify(queued)).toContain("second");
+				expect(session.removeQueuedMessageForEditing(session.getQueuedMessageEntries()[0]!.id)).toBe("second");
+			} finally {
+				await session.abort();
+				await first;
+			}
+		});
+	}
+
+	it("recovers only the original forced skill draft and image when the run fails before polling", async () => {
+		const started = Promise.withResolvers<AssistantMessageEventStream>();
+		await createSession(started.resolve);
+		const first = session.prompt("first");
+		const stream = await started.promise;
+		const selection = session.setDefaultModelSelection(session.model!, undefined);
+		const text = "/skill:test original [image 1]";
+		const image = { type: "image" as const, data: "skill-image", mimeType: "image/png" };
+		const skill = session.beginSkillSelectionWait(text, "followUp", [image], () => {});
+		const [row] = session.getQueuedMessageEntries();
+		try {
+			const forced = session.cancelAndSubmit(text, { queuedEntryId: row!.id });
+			await skill.wait();
+			expect(skill.close()).toBe("ready");
+			const tag = session.enqueueCustomMessageDisplay("/skill:test cleaned", "steer");
+			await session.promptCustomMessage(
+				{
+					customType: "skill-prompt",
+					content: [{ type: "text", text: "expanded instructions" }, image],
+					display: true,
+					details: { __pendingDisplayTag: tag },
+					attribution: "user",
+				},
+				{ streamingBehavior: "steer", expectedPromptHandle: skill.forcedRun, skillWait: skill },
+			);
+			skill.settle(true);
+			expect(await forced).toEqual({ kind: "submitted" });
+			expect(session.agent.snapshotSteering()).toHaveLength(1);
+		} finally {
+			stream.push({
+				type: "error",
+				reason: "error",
+				error: { ...createAssistantMessage(""), stopReason: "error", errorMessage: "invalid request" },
+			});
+			await Promise.all([first.catch(() => {}), selection]);
+		}
+		expect(session.agent.snapshotSteering()).toEqual([]);
+		expect(session.agent.snapshotFollowUp()).toEqual([]);
+		expect(session.getQueuedMessageEntries()).toMatchObject([
+			{ id: row!.id, text, mode: "followUp", label: "Not sent — edit to retry" },
+		]);
+		const restore = vi.fn();
+		expect(session.removeQueuedMessageForEditing(row!.id, restore)).toBe(text);
+		expect(restore).toHaveBeenCalledTimes(1);
+		expect(restore).toHaveBeenCalledWith([image]);
+		expect(session.getQueuedMessageEntries()).toEqual([]);
+	});
+
 	it("restores an admitted send-now row for editing if the provider fails before polling", async () => {
 		const started = Promise.withResolvers<AssistantMessageEventStream>();
 		await createSession(started.resolve);

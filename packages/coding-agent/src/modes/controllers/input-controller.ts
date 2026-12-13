@@ -20,7 +20,12 @@ import {
 	type SubmittedUserInput,
 	stopInteractiveActivityIndicator,
 } from "../../modes/types";
-import type { AgentSession, AgentSessionEvent, QueuedMessageEditEntry } from "../../session/agent-session";
+import type {
+	AgentSession,
+	AgentSessionEvent,
+	QueuedMessageEditEntry,
+	SkillSelectionWait,
+} from "../../session/agent-session";
 import { isUnsentTurnRefusal, PromptPreflightCancelledError } from "../../session/internal/prompt-ingress-refusal";
 import { SKILL_PROMPT_MESSAGE_TYPE, type SkillPromptDetails } from "../../session/messages";
 import { operatorErrorMessage } from "../../session/operator-error-message";
@@ -1952,7 +1957,7 @@ export class InputController {
 		if (ownsComposer) this.ctx.editor.addToHistory(text);
 		if (clearsComposer) this.ctx.editor.setText("");
 		let dispatched = 0;
-		let waiter: ReturnType<AgentSession["beginSkillSelectionWait"]> | undefined;
+		let waiter: SkillSelectionWait | undefined;
 		let forcing: typeof waiter;
 		let remaining = draftText ?? text;
 		const reserve = () => {
@@ -2064,6 +2069,7 @@ export class InputController {
 								streamingBehavior: "steer",
 								steerQueuePolicy: "sequential",
 								expectedPromptHandle: forcing.forcedRun,
+								skillWait: forcing,
 							}
 						: streamingBehavior === "followUp"
 							? { streamingBehavior, followUpQueuePolicy: "sequential" }
