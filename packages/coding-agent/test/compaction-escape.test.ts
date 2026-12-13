@@ -71,7 +71,7 @@ async function runScenario(
 		freshFollowUp?: boolean;
 		drainedPreflight?: boolean;
 		hookVeto?: boolean;
-		unwindBatch?: "beforeFlush" | "afterFlush";
+		unwindBatch?: "beforeFlush" | "afterFlush" | "replaceAfterFlush";
 		handbackMode?: "steer" | "followUp";
 	} = {},
 ) {
@@ -298,6 +298,16 @@ async function runScenario(
 	ctx.flushCompactionQueue = value => {
 		flushedBatches.push(ctx.compactionQueuedMessages);
 		const flushing = uiHelpers.flushCompactionQueue(value);
+		if (options.unwindBatch === "replaceAfterFlush" && flushedBatches.length === 1) {
+			expect(session.isCompacting).toBe(true);
+			// Repeat the Esc handback while the end hook is still on the stack.
+			input.restoreQueuedMessagesToEditor();
+			expect(ctx.compactionQueuedMessages).not.toBe(flushedBatches[0]);
+			uiHelpers.queueCompactionMessage("submitted during cancellation", "followUp", {
+				ownsComposer: false,
+				editor: ctx.editor,
+			});
+		}
 		if (options.unwindBatch === "afterFlush" && flushedBatches.length === 1) {
 			// Simulate an input extension completing after the empty end-event
 			// flush, but before the session clears its compaction flag.
@@ -767,6 +777,10 @@ for (const manual of [false, true]) {
 
 test("a late submission drains after an empty auto-compaction end flush", async () => {
 	await runScenario("late-batch", { queue: "followUp", unwindBatch: "afterFlush" });
+}, 20000);
+
+test("a batch replaced during the end hook drains without a second end event", async () => {
+	await runScenario("end-hook-replacement", { queue: "followUp", unwindBatch: "replaceAfterFlush" });
 }, 20000);
 
 for (const handbackMode of ["steer", "followUp"] as const) {

@@ -616,6 +616,7 @@ export class InputController {
 			// Idle maintenance can overlap a standalone command. A full session
 			// interrupt would also terminate that command, which owns a separate Esc.
 			if (this.ctx.session.isBashRunning || this.ctx.session.isEvalRunning) {
+				this.ctx.goalModeController?.onUserInterrupt();
 				this.restoreQueuedMessagesToEditor();
 				this.ctx.session.abortCompaction();
 			} else {

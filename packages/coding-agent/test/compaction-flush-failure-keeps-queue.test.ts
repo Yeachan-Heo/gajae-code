@@ -260,6 +260,42 @@ describe("flushCompactionQueue failure", () => {
 		expect(ctx.compactionQueuedMessages).toEqual([]);
 	});
 
+	it("arms a fresh watcher for input arriving after an empty replacement and a polling tick", async () => {
+		const tick = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const sleep = vi
+			.spyOn(Bun, "sleep")
+			.mockImplementation(() => release.promise)
+			.mockImplementationOnce(() => tick.promise);
+		const prompt = vi.fn(async () => {});
+		const live = {
+			isCompacting: true,
+			collectQueuedMessages: (_owned: unknown, deliver: () => Promise<void>) => deliver(),
+			prompt,
+		};
+		const ctx = flushContext(live as unknown as AgentSession, [{ text: "cancelled", mode: "steer" }], vi.fn());
+		const helper = new UiHelpers(ctx);
+		try {
+			await helper.flushCompactionQueue({ willRetry: true });
+			ctx.compactionQueuedMessages = [];
+			tick.resolve();
+			await tick.promise;
+			helper.queueCompactionMessage("replacement", "followUp");
+			expect(prompt).not.toHaveBeenCalled();
+			live.isCompacting = false;
+			release.resolve();
+			await release.promise;
+			expect(prompt).toHaveBeenCalledTimes(1);
+			expect(prompt).toHaveBeenCalledWith("replacement", expect.objectContaining({ streamingBehavior: "followUp" }));
+			expect(ctx.compactionQueuedMessages).toHaveLength(0);
+		} finally {
+			live.isCompacting = false;
+			tick.resolve();
+			release.resolve();
+			sleep.mockRestore();
+		}
+	});
+
 	it("does not let a delayed flush replay a cancelled or replacement batch", async () => {
 		const release = Promise.withResolvers<void>();
 		const sleep = vi.spyOn(Bun, "sleep").mockImplementation(() => release.promise);

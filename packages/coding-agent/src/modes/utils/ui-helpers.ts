@@ -1145,6 +1145,11 @@ export class UiHelpers {
 			entry.followUpQueuePolicy = "sequential";
 		}
 		this.ctx.compactionQueuedMessages.push(entry);
+		// Esc may have replaced the batch after the end event. Give the new
+		// input its own watcher, without inheriting the cancelled turn's retry.
+		if (this.#compactionFlushRetryBatch && this.#compactionFlushRetryBatch !== this.ctx.compactionQueuedMessages) {
+			void this.flushCompactionQueue();
+		}
 		if (canApplyComposerSubmission(options, this.ctx.editor)) {
 			this.ctx.editor.addToHistory(text);
 			this.ctx.editor.setText("");
@@ -1334,7 +1339,9 @@ export class UiHelpers {
 				this.#compactionFlushRetryBatch = queuedBatch;
 				void (async () => {
 					while (
-						this.ctx.compactionQueuedMessages === queuedBatch &&
+						// Keep the end-event marker through an empty replacement until
+						// maintenance clears or a new submission takes ownership.
+						this.#compactionFlushRetryBatch === queuedBatch &&
 						(this.ctx.session.isCompacting || this.ctx.session.isBashRunning || this.ctx.session.isEvalRunning)
 					) {
 						await Bun.sleep(50);

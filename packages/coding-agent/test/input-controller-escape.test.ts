@@ -1696,11 +1696,14 @@ describe("InputController escape behavior", () => {
 		it(`returns queued input without interrupting a standalone command (${processFlag})`, () => {
 			const { ctx, editor, spies } = createContext();
 			Object.assign(ctx.session, { isCompacting: true, [processFlag]: true });
+			const onUserInterrupt = vi.fn();
+			Object.assign(ctx, { goalModeController: { onUserInterrupt } });
 			ctx.compactionQueuedMessages = [{ text: "queued", mode: "followUp" }];
 			new InputController(ctx).setupKeyHandlers();
 			editor.setText("draft");
 			editor.onEscape?.();
 
+			expect(onUserInterrupt).toHaveBeenCalledTimes(1);
 			expect(spies.abortCompaction).toHaveBeenCalledTimes(1);
 			expect(spies.abort).not.toHaveBeenCalled();
 			expect(spies.abortBash).not.toHaveBeenCalled();
