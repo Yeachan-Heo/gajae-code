@@ -512,7 +512,7 @@ describe("pending model switch submissions (#8340)", () => {
 	});
 
 	for (const mode of ["queue", "steer"] as const) {
-		async function startSkill() {
+		async function startSkill(holdDispatch?: Promise<void>) {
 			const h = await start(mode);
 			const baseDir = h.ctx.sessionManager.getCwd();
 			const filePath = path.join(baseDir, "SKILL.md");
@@ -528,7 +528,7 @@ describe("pending model switch submissions (#8340)", () => {
 			const wait = h.live.waitForModelSelection.bind(h.live);
 			vi.spyOn(h.live, "waitForModelSelection").mockImplementation(() => {
 				entered.resolve();
-				return wait();
+				return holdDispatch ? wait().then(() => holdDispatch) : wait();
 			});
 			const dispatch = vi.spyOn(h.live, "promptCustomMessage");
 			return { h, entered, dispatch };
@@ -561,6 +561,51 @@ describe("pending model switch submissions (#8340)", () => {
 				expect(dispatch).not.toHaveBeenCalled();
 			});
 		}
+
+		for (const navigate of [false, true]) {
+			it(`${mode} skill survives a sibling root but respects navigation (navigate=${navigate})`, async () => {
+				const release = Promise.withResolvers<void>();
+				const { h, entered, dispatch } = await startSkill(release.promise);
+				const sending = h.submit(`/skill:fenced ${sentinel}`);
+				try {
+					await Promise.race([entered.promise, sending]);
+					const plain = h.live.prompt("plain sibling", { streamingBehavior: "followUp" });
+					h.releaseTool.resolve();
+					await Promise.all([h.first, h.selection, plain]);
+					expect(JSON.stringify(h.agent.state.messages)).toContain("plain sibling");
+					if (navigate) h.ctx.sessionManager.resetLeaf();
+				} finally {
+					h.releaseTool.resolve();
+					release.resolve();
+					await Promise.all([sending, h.first, h.selection]);
+				}
+				expect(dispatch).toHaveBeenCalledTimes(navigate ? 0 : 1);
+				expect(h.live.getQueuedMessageEntries()).toHaveLength(0);
+			});
+		}
+
+		it(`send-now steers a ${mode} skill with its image before selection settles`, async () => {
+			const { h, entered, dispatch } = await startSkill();
+			const image = { type: "image" as const, data: "skill-image", mimeType: "image/png" };
+			h.ctx.pendingImages = [image];
+			const sending = h.submit(`/skill:fenced ${sentinel} [image 1]`);
+			try {
+				await Promise.race([entered.promise, sending]);
+				const run = h.live.activePromptHandle;
+				await h.controller.sendNow();
+				expect(h.live.isModelSelectionPending).toBe(true);
+				expect(h.live.activePromptHandle).toBe(run);
+				expect(h.agent.snapshotFollowUp()).toHaveLength(0);
+				expect(h.agent.snapshotSteering()).toMatchObject([
+					{ role: "custom", attribution: "user", content: [expect.anything(), { text: "[image 1]" }, image] },
+				]);
+				expect(JSON.stringify(h.agent.snapshotSteering())).toContain(sentinel);
+			} finally {
+				h.releaseTool.resolve();
+				await Promise.all([sending, h.first, h.selection]);
+			}
+			expect(dispatch).toHaveBeenCalledTimes(1);
+		});
 
 		it(`fences ${mode} skill Enter until selection and delivers the custom message once`, async () => {
 			const { h, entered, dispatch } = await startSkill();

@@ -1953,6 +1953,7 @@ export class InputController {
 		if (clearsComposer) this.ctx.editor.setText("");
 		let dispatched = 0;
 		let waiter: ReturnType<AgentSession["beginSkillSelectionWait"]> | undefined;
+		let forcing: typeof waiter;
 		let remaining = draftText ?? text;
 		const reserve = () => {
 			if (waiter || !this.ctx.session.isModelSelectionPending) return;
@@ -1994,7 +1995,15 @@ export class InputController {
 				// Skills bypass prompt(). Fence before choosing idle vs streaming delivery
 				// or registering a display twin, including for each skill in a chain.
 				reserve();
-				while (waiter && !waiter.signal.aborted && this.ctx.session.isModelSelectionPending) await waiter.wait();
+				while (
+					waiter &&
+					!waiter.signal.aborted &&
+					waiter.forcedRun === undefined &&
+					this.ctx.session.isModelSelectionPending
+				) {
+					await waiter.wait();
+				}
+				forcing = waiter?.forcedRun !== undefined ? waiter : undefined;
 				if (revoked()) return true;
 				// Activation and prompt building await. New Session can finish meanwhile, and this
 				// AgentSession accepts the dispatch afterwards, so images would reach the successor.
@@ -2012,7 +2021,10 @@ export class InputController {
 				// can remove the matching display entry when the agent consumes this
 				// message (mirrors the user-message dequeue path).
 				if (this.ctx.session.isStreaming) {
-					const tag = this.ctx.session.enqueueCustomMessageDisplay(displayText, streamingBehavior);
+					const tag = this.ctx.session.enqueueCustomMessageDisplay(
+						displayText,
+						forcing ? "steer" : streamingBehavior,
+					);
 					details.__pendingDisplayTag = tag;
 				}
 				const isLast = index === invocations.length - 1;
@@ -2047,10 +2059,18 @@ export class InputController {
 						details,
 						attribution: "user",
 					},
-					streamingBehavior === "followUp"
-						? { streamingBehavior, followUpQueuePolicy: "sequential" }
-						: { streamingBehavior, steerQueuePolicy: "sequential" },
+					forcing
+						? {
+								streamingBehavior: "steer",
+								steerQueuePolicy: "sequential",
+								expectedPromptHandle: forcing.forcedRun,
+							}
+						: streamingBehavior === "followUp"
+							? { streamingBehavior, followUpQueuePolicy: "sequential" }
+							: { streamingBehavior, steerQueuePolicy: "sequential" },
 				);
+				forcing?.settle(true);
+				forcing = undefined;
 				dispatched += 1;
 			}
 			if (clearsComposer && this.ctx.pendingImages === pendingImages) this.ctx.pendingImages = [];
@@ -2059,6 +2079,7 @@ export class InputController {
 				this.ctx.ui.requestRender();
 			}
 		} catch (err) {
+			waiter?.settle(false);
 			if (revoked()) return true;
 			// Refused at prompt ingress or by session ownership before any skill message was sent, so nothing was recorded. Once one
 			// went out the draft stays consumed: resending it would run that skill a second time.
@@ -2066,6 +2087,7 @@ export class InputController {
 				this.#handBackDraft(draftText ?? text, pendingImages, options);
 			this.ctx.showError(`Failed to load skill: ${operatorErrorMessage(err, String(err))}`);
 		} finally {
+			forcing?.settle(false);
 			if (dispatched > 0) (options?.editor ?? this.ctx.editor).consumeHistoryDraft?.(pendingImages);
 		}
 		return true;

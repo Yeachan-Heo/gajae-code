@@ -136,6 +136,27 @@ describe("AgentSession concurrent prompt guard", () => {
 	const waitFor = (predicate: () => boolean, timeoutMs = 500): Promise<void> =>
 		waitForCondition(predicate, timeoutMs, { intervalMs: 10 });
 
+	it("keeps a building skill alive when a plain prompt leaves selection and starts a root", async () => {
+		const started = Promise.withResolvers<void>();
+		await createSession(() => started.resolve());
+		const release = Promise.withResolvers<void>();
+		const selection = session.setDefaultModelSelection(session.model!, undefined, {
+			onBeforeMutationAdmissionForTests: () => release.promise,
+		});
+		const plain = session.prompt("plain", { streamingBehavior: "followUp" });
+		const skill = session.beginSkillSelectionWait("/skill:test", "steer", [], () => {});
+		release.resolve();
+		try {
+			await selection;
+			await started.promise;
+			expect(skill.signal.aborted).toBe(false);
+			expect(skill.close()).toBe("ready");
+		} finally {
+			await session.abort();
+			await plain;
+		}
+	});
+
 	it("withdraws a custom skill without waiting for selection or admitting slash text", async () => {
 		await createSession();
 		const release = Promise.withResolvers<void>();
