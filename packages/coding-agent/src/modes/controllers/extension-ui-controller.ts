@@ -443,9 +443,14 @@ export class ExtensionUiController {
 			}
 			case "queue.message.update": {
 				const id = String(input.id);
-				const old = session.removeQueuedMessageForEditing(id);
 				const patch = input.patch as { text?: unknown };
-				if (old === undefined || typeof patch?.text !== "string")
+				// Pre-admission rows can own images that a text-only replacement would discard.
+				const entry = session.getQueuedMessageEntries().find(row => row.id === id);
+				if (entry?.moveDisabledReason)
+					throw Object.assign(new Error("Cannot edit a submission before queue admission."), {
+						code: "invalid_message",
+					});
+				if (typeof patch?.text !== "string" || session.removeQueuedMessageForEditing(id) === undefined)
 					throw Object.assign(new Error("Queued message update is invalid."), { code: "invalid_message" });
 				await session.sendUserMessage(patch.text, { deliverAs: id.startsWith("steer:") ? "steer" : "followUp" });
 				return { updated: true };

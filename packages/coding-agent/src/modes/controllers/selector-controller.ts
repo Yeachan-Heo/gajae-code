@@ -459,6 +459,7 @@ export class SelectorController {
 					await this.ctx.session.modelRegistry.getApiKeyForProvider(
 						provider.id,
 						this.ctx.session.credentialSessionId,
+						this.ctx.session.modelRegistry.getCredentialBaseUrl(provider.id),
 					);
 				} catch (error) {
 					if (isSqliteError(error)) throw error;
@@ -2946,6 +2947,8 @@ export class SelectorController {
 			this.ctx.showStatus("Checking the local OpenCodex proxy…");
 		}
 		try {
+			const baseUrl = this.ctx.session.modelRegistry.getCredentialBaseUrl(providerId);
+			if (!baseUrl) throw new Error("Login requires a single known provider origin");
 			await this.ctx.session.modelRegistry.authStorage.login(
 				providerId as OAuthProvider,
 				{
@@ -3001,7 +3004,7 @@ export class SelectorController {
 					},
 					onManualCodeInput: useManualInput ? () => manualInput.waitForInput(providerId) : undefined,
 				},
-				{ manualCode },
+				{ manualCode, baseUrl },
 			);
 			await this.ctx.session.modelRegistry.refresh("online-if-uncached", this.ctx.session.credentialSessionId);
 
@@ -3360,6 +3363,7 @@ export class SelectorController {
 							const apiKey = await this.ctx.session.modelRegistry.getApiKeyForProvider(
 								selectedProviderId,
 								this.ctx.session.credentialSessionId,
+								this.ctx.session.modelRegistry.getCredentialBaseUrl(selectedProviderId),
 							);
 							return !!apiKey;
 						},

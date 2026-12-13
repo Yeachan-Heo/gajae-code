@@ -84,7 +84,13 @@ function createHarness(options: { isStreaming: boolean }): Harness {
 				evalChunkSink = onChunk;
 				return evalGate.promise;
 			},
-			getQueuedMessages: () => ({ steering: [], followUp: queuedFollowUps }),
+			getQueuedMessageEntries: () =>
+				queuedFollowUps.map((text, index) => ({
+					id: `followUp:${index}`,
+					text,
+					mode: "followUp",
+					label: "Queued",
+				})),
 			isCompacting: false,
 			newSession: async () => true,
 			clearContext: async () => true,
