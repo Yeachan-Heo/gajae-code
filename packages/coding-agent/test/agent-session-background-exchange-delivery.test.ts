@@ -631,6 +631,19 @@ describe("background IRC exchange delivery", () => {
 			const reply = "legacy answer from prior history";
 			manager.appendCustomMessageEntry("irc:incoming", question, true, { message: question }, "agent", "old-in");
 			manager.appendCustomMessageEntry("irc:autoreply", reply, true, { reply }, "agent", "old-out");
+			// Without object details the generic writer cannot backfill an observation ID.
+			const incoming = "incoming without details";
+			const autoreply = "autoreply without details";
+			const incomingId = manager.appendCustomMessageEntry("irc:incoming", incoming, true);
+			const autoreplyId = manager.appendCustomMessageEntry("irc:autoreply", autoreply, true);
+			const sessionId = manager.getSessionId();
+			const recovered = (content: string, id: string) => ({
+				content,
+				display: true,
+				...(cleared && {
+					details: { observationId: `session:${sessionId}:entry:${id}`, excludeFromContext: true },
+				}),
+			});
 			await manager.flush();
 			const file = manager.getSessionFile()!;
 			expect(await session.newSession()).toBe(true);
@@ -638,11 +651,13 @@ describe("background IRC exchange delivery", () => {
 			expect(ircRecords(session.buildDisplaySessionContext().messages)).toMatchObject([
 				{ content: question, display: true, details: { observationId: "old-in" } },
 				{ content: reply, display: true, details: { observationId: "old-out" } },
+				recovered(incoming, incomingId),
+				recovered(autoreply, autoreplyId),
 			]);
 			await session.prompt("resumed prompt");
 			const input = JSON.stringify(modelRequests.at(-1));
 			expect(input).toContain("resumed prompt");
-			for (const text of [question, reply]) expect(input.includes(text)).toBe(!cleared);
+			for (const text of [question, reply, incoming, autoreply]) expect(input.includes(text)).toBe(!cleared);
 		});
 	}
 
