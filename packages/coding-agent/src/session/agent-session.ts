@@ -2048,6 +2048,9 @@ interface EphemeralTurnResult {
 	snapshotClearRootId?: string | null;
 }
 
+/** The clear took effect, but publishing one or more held IRC exchanges failed. */
+export class ContextClearDeliveryError extends AggregateError {}
+
 /** Cancellation alone cannot prove that the provider iterator has closed. */
 class BtwTurnCleanupError extends Error {
 	readonly code = "unknown_effect";
@@ -24271,7 +24274,10 @@ export class AgentSession {
 			const reason = safeErrorDescription(deliveryFailures[0]);
 			if (!clearFailure) {
 				const label = deliveryFailures.length === 1 ? "IRC exchange" : "IRC exchanges";
-				throw new AggregateError(deliveryFailures, `Could not save ${deliveryFailures.length} ${label}. ${reason}`);
+				throw new ContextClearDeliveryError(
+					deliveryFailures,
+					`Could not save ${deliveryFailures.length} ${label}. ${reason}`,
+				);
 			}
 			this.#reportBackgroundRefusal("held IRC exchanges", reason);
 		}

@@ -114,7 +114,7 @@ describe("InteractiveMode IRC sidebar startup/reset lifecycle", () => {
 		expect(split.visible).toBe(true);
 	});
 
-	it("keeps the live IRC pair once in the closed-sidebar chat after /clear", async () => {
+	it.each(["saved", "refused", "rollback"])("shows the active IRC transcript after /clear: %s", async outcome => {
 		await session.agent.emitExternalEvent(
 			{ type: "message_end", message: { role: "user", content: "old chat before clear", timestamp: Date.now() } },
 			{ awaitCanonical: true },
@@ -140,7 +140,13 @@ describe("InteractiveMode IRC sidebar startup/reset lifecycle", () => {
 		using _flush = vi.spyOn(session.sessionManager, "flush").mockImplementationOnce(async () => {
 			flushStarted.resolve();
 			await releaseFlush.promise;
+			if (outcome === "rollback") throw new AggregateError([], "clear refused before root");
 			await flush();
+		});
+		const append = session.sessionManager.appendCustomMessageEntry.bind(session.sessionManager);
+		using _append = vi.spyOn(session.sessionManager, "appendCustomMessageEntry").mockImplementation((...args) => {
+			if (outcome === "refused" && args[0] === "irc:autoreply") throw new Error("transcript_busy");
+			return append(...args);
 		});
 		using dispatch = vi.spyOn(EventController.prototype, "handleEvent");
 		const liveReplyPainted = Promise.withResolvers<void>();
@@ -163,14 +169,17 @@ describe("InteractiveMode IRC sidebar startup/reset lifecycle", () => {
 			expect(transcript()).toContain("retained question");
 			expect(transcript()).toContain("retained reply");
 			releaseFlush.resolve();
-			await clear;
+			if (outcome === "refused") await expect(clear).rejects.toThrow("Could not save 1 IRC exchange");
+			else if (outcome === "rollback") await expect(clear).rejects.toThrow("clear refused before root");
+			else await clear;
 			await session.awaitSessionSettlement();
 			await Promise.all(dispatch.mock.results.map(result => result.value));
 
 			const rendered = transcript();
 			expect(rendered.match(/retained question/g) ?? []).toHaveLength(1);
-			expect(rendered.match(/retained reply/g) ?? []).toHaveLength(1);
-			expect(rendered).not.toContain("old chat before clear");
+			expect(rendered.match(/retained reply/g) ?? []).toHaveLength(outcome === "refused" ? 0 : 1);
+			expect(rendered.includes("old chat before clear")).toBe(outcome === "rollback");
+			expect(rendered.includes("Context cleared")).toBe(outcome === "saved");
 		} finally {
 			releaseReply.resolve();
 			releaseFlush.resolve();
