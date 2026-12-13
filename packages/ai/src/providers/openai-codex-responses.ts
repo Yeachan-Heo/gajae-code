@@ -1524,9 +1524,9 @@ async function flushCodexEventsCooperatively(
 	runtime.eventsReleased = true;
 }
 
-function discardCodexEvents(runtime: CodexStreamRuntime, resumeBuffering = false): void {
+function discardCodexEvents(runtime: CodexStreamRuntime): void {
+	// Discarding unpublished events neither commits nor retracts output.
 	runtime.bufferedEvents.length = 0;
-	runtime.eventsReleased = !resumeBuffering;
 }
 
 function isCodexControlPlaneEvent(event: AssistantMessageEvent): boolean {
@@ -2889,7 +2889,7 @@ async function tryReplayWebsocketFailureOverSse(
 		runtime.toolArgumentCorrelationFailed = false;
 		// Discard unpublished websocket output; the new SSE attempt remains
 		// replayable until it commits or becomes unreplayable.
-		discardCodexEvents(runtime, true);
+		discardCodexEvents(runtime);
 		resetOutputState(context.output);
 		context.firstTokenTime = undefined;
 	}
@@ -2949,7 +2949,7 @@ async function tryRetryCodexProviderError(
 	runtime.nativeOutputItemOutputIndexes.length = 0;
 	runtime.finalizedToolCallIds.clear();
 	runtime.toolArgumentCorrelationFailed = false;
-	if (canRetryWithOutput) discardCodexEvents(runtime, true);
+	if (canRetryWithOutput) discardCodexEvents(runtime);
 	resetOutputState(context.output);
 	context.firstTokenTime = undefined;
 	await scheduler.wait(CODEX_RETRY_DELAY_MS * runtime.providerRetryAttempt, {

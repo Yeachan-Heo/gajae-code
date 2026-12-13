@@ -2547,6 +2547,49 @@ describe("openai-codex streaming", () => {
 		expect(result.stopReason).toBe(fallbackManaged ? "error" : "stop");
 	});
 
+	it("retries an empty SSE timeout after discarding a buffered websocket tool start", async () => {
+		let websocketRequests = 0;
+		class ConnectionLimitWebSocket extends MockWebSocket {
+			constructor(url: string, options?: { headers?: WsHeaders }) {
+				super(url, options);
+				this.scheduleOpen();
+			}
+			send(): void {
+				websocketRequests += 1;
+				this.sendJson({
+					type: "response.output_item.added",
+					item: { type: "function_call", id: "fc_ws", call_id: "call_ws", name: "test", arguments: "" },
+				});
+				this.sendJson({ type: "error", code: "websocket_connection_limit_reached", message: "connection limit" });
+			}
+		}
+		global.WebSocket = ConnectionLimitWebSocket as unknown as typeof WebSocket;
+		const timeout = createCodexErrorSse([
+			{ type: "error", code: "request_timeout", message: "stream closed before response.completed" },
+		]);
+		let sseRequests = 0;
+		global.fetch = vi.fn(async () => {
+			const body = ++sseRequests === 1 ? timeout : createCompletedCodexSse("recovered");
+			return new Response(body, { headers: { "content-type": "text/event-stream" } });
+		}) as unknown as typeof fetch;
+		const stream = streamOpenAICodexResponses(
+			{ ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: true },
+			createCodexTestContext(),
+			{
+				apiKey: createCodexTestToken(),
+				sessionId: "connection-limit-sse-retry",
+				preferWebsockets: true,
+				providerSessionState: new Map<string, ProviderSessionState>(),
+			},
+		);
+		const events = [];
+		for await (const event of stream) events.push(event.type);
+		expect(websocketRequests).toBe(1);
+		expect(sseRequests).toBe(2);
+		expect(events).not.toContain("toolcall_start");
+		expect((await stream.result()).stopReason).toBe("stop");
+	});
+
 	it("does not replay a managed websocket failure over SSE", async () => {
 		const tempDir = trackedTempDir("@pi-codex-stream-");
 		setAgentDir(tempDir.path());
