@@ -4,6 +4,7 @@ import { TempDir } from "@gajae-code/utils";
 import { generateModels } from "../scripts/generate-models";
 import { type Catalog, parseModelSelection, renderSelection } from "../scripts/selected-models";
 import models from "../src/models.json" with { type: "json" };
+import * as descriptors from "../src/provider-models/descriptors";
 import { UNK_MAX_TOKENS } from "../src/provider-models/openai-compat";
 import type { Model } from "../src/types";
 import { withEnv } from "./helpers";
@@ -180,6 +181,19 @@ describe("generate-models --only", () => {
 		expect(await Bun.file(lock).exists()).toBe(false);
 	});
 
+	it("keeps a pending selection safe from a full refresh", async () => {
+		await using dir = await TempDir.create();
+		const file = dir.join("models.json");
+		const lock = `${file}.lock`;
+		await Bun.write(file, "{}");
+		await Bun.write(lock, seed);
+		vi.spyOn(descriptors, "isCatalogDescriptor").mockReturnValue(false);
+		vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json({}));
+		await expect(generateModels([], file)).rejects.toThrow(/Catalog write in progress/);
+		expect(await Bun.file(file).text()).toBe("{}");
+		expect(await Bun.file(lock).text()).toBe(seed);
+	});
+
 	it("treats Object.prototype names as exact model IDs", async () => {
 		await using dir = await TempDir.create();
 		const file = dir.join("models.json");
@@ -232,6 +246,27 @@ describe("generate-models --only", () => {
 		const catalog: Catalog = await Bun.file(file).json();
 		expect(catalog.openrouter["vendor/new"].cost).toMatchObject({ input: 0, output: 0 });
 		expect(catalog.openai.good.id).toBe("good");
+	});
+
+	it("reports explicit free endpoint rates without changing an existing paid row", async () => {
+		await using dir = await TempDir.create();
+		const file = dir.join("models.json");
+		const paid = Object.values(models.openrouter as Record<string, Model>).find(
+			model => model.cost.input > 0 && model.cost.output > 0,
+		)!;
+		const { id } = paid;
+		const original = JSON.stringify({ openrouter: { [id]: paid } });
+		await Bun.write(file, original);
+		const free = { ...routerEntry, id, pricing: { prompt: "0", completion: 0 } };
+		vi.spyOn(globalThis, "fetch")
+			.mockResolvedValueOnce(Response.json({}))
+			.mockResolvedValueOnce(Response.json({ data: [free] }));
+		const log = vi.spyOn(console, "log").mockImplementation(() => {});
+		await generateModels(["--only", `openrouter/${id}`], file);
+		const report = log.mock.calls.flat().find(line => String(line).includes(`Kept openrouter/${id}`));
+		expect(report).toContain(`cost.input ${paid.cost.input} -> 0`);
+		expect(report).toContain(`cost.output ${paid.cost.output} -> 0`);
+		expect(await Bun.file(file).text()).toBe(original);
 	});
 
 	it("rejects two eligible endpoint rows before ID deduplication in either order", async () => {

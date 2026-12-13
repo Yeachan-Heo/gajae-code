@@ -42,8 +42,9 @@ import { fetchCodexModels } from "../src/utils/discovery/codex";
 import type { OAuthProvider } from "../src/utils/oauth/types";
 import {
 	type Catalog,
-	commitSelection,
+	commitCatalog,
 	type EndpointRow,
+	keyOf,
 	parseModelSelection,
 	renderSelection,
 	selectionDescriptors,
@@ -984,7 +985,7 @@ export async function generateModels(args: string[], catalogPath = path.join(pac
 	// In selected mode, never look up credentials for unrelated providers or for keys already supplied by models.dev.
 	const pending = new Set(only);
 	if (only) {
-		for (const model of modelsDevModels) pending.delete(`${model.provider}/${model.id}`);
+		for (const model of modelsDevModels) pending.delete(keyOf(model));
 	}
 	const providersToFetch = new Set([...pending].map(key => key.slice(0, key.indexOf("/"))));
 	const needsDiscovery = (provider: string) => !only || providersToFetch.has(provider);
@@ -1025,7 +1026,7 @@ export async function generateModels(args: string[], catalogPath = path.join(pac
 	// Skip Codex gpt-6 models: they will be re-injected with UNK limits to inherit from models.dev.
 	const discoveryOnlyProviders = new Set(["ollama", "sglang", "vllm"]);
 	const codexGpt6Ids = CODEX_GPT6_IDS;
-	const fetchedKeys = new Set(allModels.map(model => `${model.provider}/${model.id}`));
+	const fetchedKeys = new Set(allModels.map(keyOf));
 
 	// Preserve known limits from seed models that will be excluded, in case discovery fails
 	const seedLimits = preserveSeedLimits(prevModelsJson, codexGpt6Ids);
@@ -1079,12 +1080,20 @@ export async function generateModels(args: string[], catalogPath = path.join(pac
 	}
 
 	if (only) {
-		const output = renderSelection(text, providers, only);
+		// An endpoint may also list a key already supplied by the higher-priority models.dev source.
+		const endpointKeys = new Set(catalogProviderModels.map(keyOf));
+		for (const model of modelsDevModels) endpointKeys.delete(keyOf(model));
+		const output = renderSelection(
+			text,
+			providers,
+			only,
+			endpointRows.filter(row => endpointKeys.has(row.key)),
+		);
 		if (output === text) {
 			console.log("No new models selected.");
 			return;
 		}
-		await commitSelection(catalogPath, text, output);
+		await commitCatalog(catalogPath, text, output);
 		console.log("Added selected models to src/models.json");
 		return;
 	}
@@ -1104,7 +1113,7 @@ export async function generateModels(args: string[], catalogPath = path.join(pac
 	}
 
 	// Generate JSON file
-	await Bun.write(catalogPath, JSON.stringify(MODELS, null, "	"));
+	await commitCatalog(catalogPath, text, JSON.stringify(MODELS, null, "\t"));
 	console.log("Generated src/models.json");
 
 	// Print statistics

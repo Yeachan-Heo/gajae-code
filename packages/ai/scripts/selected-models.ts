@@ -17,7 +17,7 @@ import { isSafeCatalogModelId } from "../src/utils/discovery/openai-compatible";
 export type Catalog = Record<string, Record<string, Model>>;
 export type EndpointRow = CatalogRow & { key: string };
 
-function keyOf(model: Model): string {
+export function keyOf(model: Model): string {
 	return `${model.provider}/${model.id}`;
 }
 
@@ -94,11 +94,21 @@ export function validateSelection(
 	}
 }
 
-function reportChanges(seed: Catalog, generated: Catalog): void {
+function reportChanges(seed: Catalog, generated: Catalog, endpointRows: EndpointRow[]): void {
+	const sources = Map.groupBy(endpointRows, row => row.key);
 	for (const [provider, models] of Object.entries(seed)) {
 		for (const [id, before] of Object.entries(models)) {
-			const after = generated[provider]?.[id];
+			let after = generated[provider]?.[id];
 			if (!after) continue;
+			// Runtime discovery can keep a bundled price when a provider explicitly reports zero.
+			// Compare against that zero without changing the generated row or runtime policy.
+			const rows = sources.get(`${provider}/${id}`);
+			if (rows?.length === 1) {
+				const cost = { ...after.cost };
+				if (toNumber(rows[0].input) === 0) cost.input = 0;
+				if (toNumber(rows[0].output) === 0) cost.output = 0;
+				after = { ...after, cost };
+			}
 			const fields = Object.keys({ ...before, ...after }) as (keyof Model)[];
 			const changes = fields.flatMap(field => {
 				if (Bun.deepEquals(before[field], after[field])) return [];
@@ -119,7 +129,12 @@ function insertMembers(node: Node, members: object, prefix: string, indent: stri
 	return { offset: node.offset + 1, length: 0, content: rows + (node.children?.length ? "," : eol + prefix) };
 }
 
-export function renderSelection(text: string, generated: Catalog, keys: Set<string>): string {
+export function renderSelection(
+	text: string,
+	generated: Catalog,
+	keys: Set<string>,
+	endpointRows: EndpointRow[] = [],
+): string {
 	const seed: Catalog = JSON.parse(text);
 	const additions = new Map<string, Record<string, Model>>();
 	for (const key of [...keys].sort()) {
@@ -144,7 +159,7 @@ export function renderSelection(text: string, generated: Catalog, keys: Set<stri
 		additions.set(provider, rows);
 	}
 
-	reportChanges(seed, generated);
+	reportChanges(seed, generated, endpointRows);
 	if (!additions.size) return text;
 	const root = parseTree(text);
 	if (root?.type !== "object") throw new Error("Expected a catalog object");
@@ -164,7 +179,7 @@ export function renderSelection(text: string, generated: Catalog, keys: Set<stri
 
 // Reserve the destination only during publication. Renaming the staged file releases
 // the reservation and publishes the complete catalog in the same operation.
-export async function commitSelection(catalogPath: string, seed: string, output: string): Promise<void> {
+export async function commitCatalog(catalogPath: string, seed: string, output: string): Promise<void> {
 	const pending = `${catalogPath}.lock`;
 	const file = await fs.open(pending, "wx").catch(error => {
 		if (!isEexist(error)) throw error;

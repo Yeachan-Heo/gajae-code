@@ -678,7 +678,7 @@ The generator checks models.dev first, then tries endpoint discovery for selecte
 
 If a requested key is unavailable, matches multiple eligible source rows, lacks explicit prices or limits, or needs an unselected new promotion target, the whole selection fails before writing. Existing rows keep their original text and order. The command reports field changes for review.
 
-If two `--only` runs overlap, retry the one that reports a conflict. An interrupted write can leave a `models.json.lock` file beside the catalog. Remove it only after confirming that no generator is still writing.
+Full refreshes and `--only` runs share the same write lock. If two runs overlap, retry the one that reports a conflict. An interrupted write can leave a `models.json.lock` file beside the catalog. Remove it only after confirming that no generator is still writing.
 
 Run the usual pricing and autorouting checks for additions. Running `bun run generate-models` without arguments still refreshes the entire catalog.
 
