@@ -87,6 +87,21 @@ export interface SkillPromptDetails {
 	__pendingDisplayTag?: string;
 }
 
+/** @internal Compare selected images in reference order, not by mutable object identity. */
+export function sameInputImages(
+	before: readonly ImageContent[] | undefined,
+	after: readonly ImageContent[] | undefined,
+): boolean {
+	if (!before?.length) return !after?.length;
+	return (
+		before.length === after?.length &&
+		before.every((image, index) => {
+			const current = after[index];
+			return current?.type === image.type && current.mimeType === image.mimeType && current.data === image.data;
+		})
+	);
+}
+
 // Neither identity is serializable. Only the entry writer records provenance.
 const explicitUserSkillPrompts = new WeakSet<object>();
 const labeledSkillContents = new WeakSet<object>();

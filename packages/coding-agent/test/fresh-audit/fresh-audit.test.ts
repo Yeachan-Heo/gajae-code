@@ -1020,8 +1020,9 @@ describe("fresh-audit publication and sharing", () => {
 	let registry: ModelRegistry;
 	let skill: Skill;
 	let forgeHookSkillPrompt = false;
-	let rewriteSkillImagePrompt = false;
+	let beforeAgentStartRewrite: { prompt?: string; images?: ImageContent[] } | undefined;
 	let inputRewrite: { from: string; to: string } | undefined;
+	let inputImageRewrite: ((images: ImageContent[]) => { images: ImageContent[] } | undefined) | undefined;
 	let beforeCriticReply: (() => Promise<void>) | undefined;
 	/** Critic replies sent, in order, before the yield. */
 	let criticToolCalls: Array<{ name: string; arguments: Record<string, unknown> }> = [];
@@ -1089,8 +1090,9 @@ describe("fresh-audit publication and sharing", () => {
 			toolNames: ["skill"],
 			extensions: [
 				api => {
-					api.on("input", ({ text }) => {
+					api.on("input", ({ text, images }) => {
 						if (inputRewrite?.from === text) return { text: inputRewrite.to };
+						if (images?.length) return inputImageRewrite?.(images);
 					});
 					api.on("before_agent_start", () => {
 						if (!forgeHookSkillPrompt) return;
@@ -1108,10 +1110,10 @@ describe("fresh-audit publication and sharing", () => {
 					api.registerFunctionHook(
 						"before_agent_start",
 						({ payload }) => {
-							if (!rewriteSkillImagePrompt || !payload.images?.length || !payload.prompt.includes(skillBody)) {
+							if (!beforeAgentStartRewrite || !payload.images?.length || !payload.prompt.includes(skillBody)) {
 								return { action: "continue" };
 							}
-							return { action: "continue", event: { ...payload, prompt: rewrittenSkillPrompt } };
+							return { action: "continue", event: { ...payload, ...beforeAgentStartRewrite } };
 						},
 						{ capabilities: ["ui.transform"] },
 					);
@@ -1143,8 +1145,9 @@ describe("fresh-audit publication and sharing", () => {
 
 	afterEach(async () => {
 		forgeHookSkillPrompt = false;
-		rewriteSkillImagePrompt = false;
+		beforeAgentStartRewrite = undefined;
 		inputRewrite = undefined;
+		inputImageRewrite = undefined;
 		beforeCriticReply = undefined;
 		criticToolCalls = [];
 		mock.reset();
@@ -1198,7 +1201,7 @@ describe("fresh-audit publication and sharing", () => {
 		expect(JSON.stringify(persisted)).toContain(expectedPromptBody);
 	}
 
-	async function submitTui(text: string, pendingImages: ImageContent[] = []) {
+	async function submitTui(text: string, pendingImages: ImageContent[] = [], followUp = false) {
 		const showError = vi.fn();
 		const showWarning = vi.fn();
 		const tui = {
@@ -1212,7 +1215,9 @@ describe("fresh-audit publication and sharing", () => {
 			showWarning,
 			skillCommands: new Map([[`skill:${skill.name}`, skill]]),
 		} as unknown as InteractiveModeContext;
-		await new InputController(tui).submitText(text, { ownsComposer: true, editor: tui.editor });
+		const controller = new InputController(tui);
+		if (followUp) await controller.handleFollowUp();
+		else await controller.submitText(text, { ownsComposer: true, editor: tui.editor });
 		expect(showError).not.toHaveBeenCalled();
 		expect(showWarning).not.toHaveBeenCalled();
 	}
@@ -1341,7 +1346,7 @@ describe("fresh-audit publication and sharing", () => {
 	it("keeps skill image labels through both hook rewrites without claiming user intent", async () => {
 		const from = `${skillCommand} original [image 2]`;
 		inputRewrite = { from, to: `${skillCommand} changed [image 2]` };
-		rewriteSkillImagePrompt = true;
+		beforeAgentStartRewrite = { prompt: rewrittenSkillPrompt };
 		await submitTui(from, [IMAGE, IMAGE]);
 		const wire = JSON.stringify(mock.calls[0]?.context.messages);
 		expect(wire).toContain(rewrittenSkillPrompt);
@@ -1351,6 +1356,54 @@ describe("fresh-audit publication and sharing", () => {
 		await expect(runFreshAudit(ctx.session)).rejects.toThrow("no user request");
 		expect(mock.calls).toHaveLength(0);
 		noPublication();
+	});
+
+	it.each([
+		"input result",
+		"input mutation",
+		"follow-up",
+		"before_agent_start",
+	] as const)("runs a %s image-only skill rewrite without treating it as a user request", async rewrite => {
+		const args = "Review [image 1]";
+		const originalData = Buffer.from("original-skill-image").toString("base64");
+		const original: ImageContent = { type: "image", mimeType: "image/png", data: originalData };
+		const replacement = { ...original, data: Buffer.from("changed-skill-image").toString("base64") };
+		if (rewrite === "input result" || rewrite === "follow-up") {
+			inputImageRewrite = () => ({ images: [replacement] });
+		} else if (rewrite === "input mutation") {
+			inputImageRewrite = images => {
+				images[0]!.data = replacement.data;
+				return undefined;
+			};
+		} else {
+			beforeAgentStartRewrite = { images: [replacement] };
+		}
+
+		await submitTui(`${skillCommand} ${args}`, [original], rewrite === "follow-up");
+		expect(original.data).toBe(originalData);
+		expect(JSON.stringify(mock.calls[0]?.context.messages)).toContain(skillBody);
+		expect(firstWireContent()?.filter(block => block.type === "image")).toEqual([replacement]);
+		const persisted = lastSkillPrompt();
+		expect(persisted).toMatchObject({ details: { name: skillName, args } });
+		expect(persisted).not.toHaveProperty("skillInvocation");
+		expect(JSON.stringify(ctx.sessionManager.getBranchForFidelity())).not.toContain(originalData);
+
+		mock.reset();
+		await expect(runFreshAudit(ctx.session)).rejects.toThrow("no user request");
+		expect(mock.calls).toHaveLength(0);
+		noPublication();
+	});
+
+	it("audits an explicit TUI skill when the input hook clones its image without changing the bytes", async () => {
+		const cloneImages = vi.fn((images: ImageContent[]) => ({ images: images.map(image => ({ ...image })) }));
+		inputImageRewrite = cloneImages;
+		const args = "Review [image 1]";
+		const image = { ...IMAGE };
+		await submitSkill(args, [image]);
+		expect(cloneImages).toHaveBeenCalledTimes(1);
+		const { record } = await runFreshAudit(ctx.session);
+		expect(record.bundle.userRequests.entries).toMatchObject([{ index: 1, text: `${skillCommand} ${args}` }]);
+		expect(firstWireContent()?.filter(block => block.type === "image")).toEqual([image]);
 	});
 
 	it("audits an explicit SDK skill invocation without its generated body", async () => {
@@ -1460,7 +1513,7 @@ describe("fresh-audit publication and sharing", () => {
 		false,
 		true,
 	])("audits only the original TUI skill image references and applies both image refusals (hook rewrites prompt: %s)", async rewrite => {
-		rewriteSkillImagePrompt = rewrite;
+		beforeAgentStartRewrite = rewrite ? { prompt: rewrittenSkillPrompt } : undefined;
 		const args = "Compare [image 2] with [image 1] and revisit [image 2]";
 		const second = { ...IMAGE, data: Buffer.from("other-mockup-png").toString("base64") };
 		const unused = { ...IMAGE, data: Buffer.from("unused-mockup-png").toString("base64") };

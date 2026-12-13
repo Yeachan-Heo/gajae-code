@@ -27,7 +27,7 @@ import type {
 	SkillSelectionWait,
 } from "../../session/agent-session";
 import { isUnsentTurnRefusal, PromptPreflightCancelledError } from "../../session/internal/prompt-ingress-refusal";
-import { createSkillPromptEnvelope } from "../../session/messages";
+import { createSkillPromptEnvelope, sameInputImages } from "../../session/messages";
 import { operatorErrorMessage } from "../../session/operator-error-message";
 import { getUserMessageViewportAnchorIds } from "../../session/session-manager";
 import { executeBuiltinSlashCommand, isSessionResetSlashCommand } from "../../slash-commands/builtin-registry";
@@ -123,6 +123,7 @@ type InputExtensionResult =
 	| {
 			handled: false;
 			text: string;
+			imagesRewritten: boolean;
 			inputImages: InteractiveModeContext["pendingImages"] | undefined;
 			effectiveImages: InteractiveModeContext["pendingImages"];
 	  };
@@ -1239,7 +1240,7 @@ export class InputController {
 			return;
 		}
 		text = extensionResult.text;
-		const { inputImages, effectiveImages } = extensionResult;
+		const { inputImages, effectiveImages, imagesRewritten } = extensionResult;
 
 		if (!text) return;
 
@@ -1247,7 +1248,7 @@ export class InputController {
 		const slashResult = await executeBuiltinSlashCommand(text, {
 			ctx: this.ctx,
 			handleBackgroundCommand: () => this.handleBackgroundCommand(),
-			composer: text === draftText ? composer : { ...composer, inputRewritten: true },
+			composer: text === draftText && !imagesRewritten ? composer : { ...composer, inputRewritten: true },
 		});
 		if (slashResult === true) {
 			return;
@@ -1285,6 +1286,7 @@ export class InputController {
 				pendingImages,
 				effectiveImages,
 				draftText,
+				imagesRewritten,
 			)
 		) {
 			return;
@@ -1349,7 +1351,7 @@ export class InputController {
 		}
 
 		// The session may resolve an inline skill before the TUI skill map catches up.
-		const rewrittenSkillCandidate = text !== draftText;
+		const rewrittenSkillCandidate = text !== draftText || imagesRewritten;
 		// Queue input during compaction
 		if (this.ctx.session.isCompacting) {
 			invalidateSessionTitleGeneration(this.ctx.sessionManager);
@@ -1375,7 +1377,7 @@ export class InputController {
 			this.ctx.queueCompactionMessage(
 				text,
 				"steer",
-				text === draftText ? composer : { ...composer, inputRewritten: true },
+				rewrittenSkillCandidate ? { ...composer, inputRewritten: true } : composer,
 			);
 			this.#titleQueuedCompactionText(text);
 			return;
@@ -1978,6 +1980,7 @@ export class InputController {
 		pendingImages: InteractiveModeContext["pendingImages"] = this.ctx.pendingImages,
 		effectiveImages: InteractiveModeContext["pendingImages"] = pendingImages,
 		draftText?: string,
+		imagesRewritten = false,
 	): Promise<boolean> {
 		const invocations = parseSkillInvocations(text, this.ctx.skillCommands ?? new Map());
 		if (invocations.length === 0) return false;
@@ -2087,7 +2090,7 @@ export class InputController {
 						]
 					: built.message;
 				// Dispatch the transformed command, but never attribute a rewrite to the user.
-				const skillPrompt = createSkillPromptEnvelope(content, details, text === draftText);
+				const skillPrompt = createSkillPromptEnvelope(content, details, text === draftText && !imagesRewritten);
 				if (!this.ctx.session.isStreaming && !isLast) {
 					await this.ctx.session.sendCustomMessage(skillPrompt);
 					dispatched += 1;
@@ -2224,7 +2227,7 @@ export class InputController {
 		}
 		const text = extensionResult.text;
 		if (!text) return;
-		const rewrittenSkillCandidate = text !== draft;
+		const rewrittenSkillCandidate = text !== draft || extensionResult.imagesRewritten;
 		if (this.#rejectUnattachedImageReferences(text, extensionResult.effectiveImages)) return;
 		if (this.ctx.session.isCompacting) {
 			// Compaction may have started during the extension await, after the pre-await image
@@ -2237,7 +2240,7 @@ export class InputController {
 			this.ctx.queueCompactionMessage(text, "followUp", {
 				ownsComposer: this.#composerStillHolds(draft, pendingImages),
 				editor: this.ctx.editor,
-				...(text !== draft ? { inputRewritten: true } : {}),
+				...(rewrittenSkillCandidate ? { inputRewritten: true } : {}),
 			});
 			this.#titleQueuedCompactionText(text);
 			return;
@@ -2285,6 +2288,7 @@ export class InputController {
 				pendingImages,
 				extensionResult.effectiveImages,
 				draft,
+				extensionResult.imagesRewritten,
 			)
 		) {
 			return;
@@ -2762,32 +2766,24 @@ export class InputController {
 		// text cannot pull in another pending attachment.
 		let effectiveImages = this.#selectedImagesByNumber(text, pendingImages);
 		let resultText = text;
+		let imagesRewritten = false;
 		if (runner?.hasHandlers("input")) {
-			// `InputEvent.images` is mutable and the runner reports no change when the handler
-			// returns the same array, so compare against a copy taken before the call.
-			const imagesBefore = inputImages ? [...inputImages] : undefined;
+			// Isolate mutable hook objects without copying their immutable data strings.
+			const imagesBefore = inputImages;
+			inputImages = inputImages?.map(image => ({ ...image }));
 			const result = await runner.emitInput(text, inputImages, "interactive");
 			if (result?.handled) {
 				return { handled: true, handledText: result.text === undefined ? "" : sanitizeText(result.text).trim() };
 			}
 			if (result?.text !== undefined) resultText = result.text.trim();
 			if (result?.images !== undefined) inputImages = result.images;
-			if (inputImages !== undefined && !this.#sameImages(imagesBefore, inputImages)) {
+			imagesRewritten = !sameInputImages(imagesBefore, inputImages);
+			if (inputImages !== undefined && imagesRewritten) {
+				inputImages = inputImages.map(image => image && { ...image });
 				effectiveImages = this.#alignReplacedImages(text, pendingImages, inputImages);
 			}
 		}
-		return { handled: false, text: resultText, inputImages, effectiveImages };
-	}
-
-	#sameImages(
-		before: InteractiveModeContext["pendingImages"] | undefined,
-		after: InteractiveModeContext["pendingImages"],
-	): boolean {
-		return (
-			before !== undefined &&
-			before.length === after.length &&
-			before.every((image, index) => image === after[index])
-		);
+		return { handled: false, text: resultText, inputImages, effectiveImages, imagesRewritten };
 	}
 
 	#nextImagePlaceholder(): string {
