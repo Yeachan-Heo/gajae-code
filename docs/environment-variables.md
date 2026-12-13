@@ -52,6 +52,7 @@ One SDK broker serves every repository, and it outlives the process that started
 - Export `NODE_EXTRA_CA_CERTS` in that shell if connections in general need it. The runtime reads it when a process starts, so in a `.env` file it only applies to [Foundry mode](#anthropic-foundry-gateway-azure--enterprise-proxy), as in a terminal session.
 - A broker you run yourself with `gjc sdk broker run` follows the same rules for its sessions.
 - A session that the broker starts in a running tmux server does not receive variables that only that server has. Where both have a name, the pane keeps the tmux server's value, as in any tmux window.
+- The Telegram, Discord and Slack daemons are started with the shell's environment in the same way.
 
 Keys are used exactly as written. A `PI_`-prefixed key in a `.env` file is not mirrored to its `GJC_` counterpart, or the reverse — where both spellings are accepted it is because the reading code asks for both names.
 

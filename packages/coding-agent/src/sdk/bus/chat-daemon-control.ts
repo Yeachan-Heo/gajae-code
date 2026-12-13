@@ -15,6 +15,7 @@ function nativeChatDaemon(): NativeChatDaemonBindings {
 }
 
 import { isEnoent } from "@gajae-code/utils/fs-error";
+import { gjcChildInheritedEnv } from "@gajae-code/utils/shell-config";
 import type { Settings } from "../../config/settings";
 import type {
 	BuiltInDaemonController,
@@ -979,7 +980,10 @@ export class ChatDaemonController implements BuiltInDaemonController {
 			execPath: this.deps.execPath,
 		});
 		if (!this.effectivelyEnabled() || this.identity() !== identity) return false;
-		(this.deps.spawn ?? ((command, args, opts) => childProcessSpawn(command, args, opts)))(command, args, {
+		(
+			this.deps.spawn ??
+			((command, args, opts) => childProcessSpawn(command, args, { ...opts, env: gjcChildInheritedEnv() }))
+		)(command, args, {
 			detached: true,
 			stdio: "ignore",
 		}).unref?.();
