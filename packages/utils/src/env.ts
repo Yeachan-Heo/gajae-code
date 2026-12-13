@@ -13,6 +13,7 @@ import {
 	parseShellEnvFile,
 	projectEnvLayerFiles,
 	projectEnvSnapshot,
+	recordUserInstalledEnv,
 } from "./env-file";
 
 // Re-exported so the public surface of this module is unchanged.
@@ -179,7 +180,8 @@ function filterCredentialInheritedEnv(env: Record<string, string | undefined>): 
 		// keeping them available through $env.
 		if (projectSnapshot.dynamic.has(canonicalEnvKey(key)) || resolveFileEnvValue(projectEnv, key) === value) continue;
 
-		result[key] = value;
+		// Lookups use the canonical name. Windows hands out the shell's own spelling.
+		result[canonicalEnvKey(key)] = value;
 	}
 	return result;
 }
@@ -451,6 +453,7 @@ for (const file of [projectSnapshot.loadedValues, agentEnv, piEnv, homeEnv, home
 		if (launcherOnlyKeys.has(canonicalEnvKey(key))) continue;
 		if (!Bun.env[key]) {
 			Bun.env[key] = file[key];
+			if (file !== projectSnapshot.loadedValues) recordUserInstalledEnv(key, file[key]);
 		}
 	}
 }

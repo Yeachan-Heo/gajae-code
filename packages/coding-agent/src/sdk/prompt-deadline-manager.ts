@@ -95,6 +95,7 @@ function leaseKey(correlation: InvocationCorrelation): string {
 
 export class PromptDeadlineManager {
 	readonly #leases = new Map<string, PromptDeadlineLease>();
+	readonly #awaitedJobsWaiting = new Map<string, number>();
 	readonly #correlations = new Map<string, InvocationCorrelation>();
 	readonly #timers = new Map<string, ReturnType<typeof setTimeout>>();
 	readonly #reconciliation: DeadlineReconciliation;
@@ -237,6 +238,7 @@ export class PromptDeadlineManager {
 		const lease = this.#leases.get(key);
 		if (!lease) return;
 		this.#clearTimer(key);
+		if (this.#awaitedJobsWaiting.has(key)) return;
 		const deadlineAt = promptDeadlineAt(lease);
 		const dueDelayMs = Math.max(0, deadlineAt - this.#now());
 		const delayMs = this.#terminalPublicationPending.has(key)
@@ -275,6 +277,7 @@ export class PromptDeadlineManager {
 	}
 
 	async #expire(key: string): Promise<void> {
+		if (this.#awaitedJobsWaiting.has(key)) return;
 		const correlation = this.#correlations.get(key);
 		const lease = this.#leases.get(key);
 		if (!correlation || !lease) return;
@@ -572,7 +575,12 @@ export class PromptDeadlineManager {
 	 */
 	#backOffIfSuperseded(key: string, lease: PromptDeadlineLease, generation: number): boolean {
 		const current = this.#leases.get(key);
-		if (current !== lease || current.generation !== generation || this.#now() < promptDeadlineAt(current)) {
+		if (
+			current !== lease ||
+			current.generation !== generation ||
+			this.#awaitedJobsWaiting.has(key) ||
+			this.#now() < promptDeadlineAt(current)
+		) {
 			this.#expiring.delete(key);
 			this.#expiryRetries.delete(key);
 			if (current) this.#schedule(key);
@@ -802,6 +810,30 @@ export class PromptDeadlineManager {
 		this.#schedule(key);
 	}
 
+	/** Explicit dependency waits do not spend either the inactivity or active-runtime budget. */
+	setAwaitedJobsWaiting(correlation: InvocationCorrelation, waiting: boolean): void {
+		const key = leaseKey(correlation);
+		const lease = this.#leases.get(key);
+		if (!lease) return;
+		const startedAt = this.#awaitedJobsWaiting.get(key);
+		if (waiting) {
+			if (startedAt !== undefined) return;
+			this.#awaitedJobsWaiting.set(key, this.#now());
+			lease.generation++;
+			this.#clearTimer(key);
+		} else if (startedAt !== undefined) {
+			this.#awaitedJobsWaiting.delete(key);
+			const elapsed = Math.max(0, this.#now() - startedAt);
+			this.#leases.set(key, {
+				...lease,
+				acceptedAt: lease.acceptedAt + elapsed,
+				lastProgressAt: this.#now(),
+				generation: lease.generation + 1,
+			});
+			this.#schedule(key);
+		}
+	}
+
 	onProgress(correlation: InvocationCorrelation, now = this.#now()): void {
 		const key = leaseKey(correlation);
 		const lease = this.#leases.get(key);
@@ -851,6 +883,7 @@ export class PromptDeadlineManager {
 
 	clear(correlation: InvocationCorrelation): void {
 		const key = leaseKey(correlation);
+		this.#awaitedJobsWaiting.delete(key);
 		this.#clearTimer(key);
 		const removeDeadlineObservation = this.#deadlineStartCleanup.get(key);
 		this.#deadlineStartCleanup.delete(key);
@@ -873,6 +906,7 @@ export class PromptDeadlineManager {
 	}
 
 	clearAll(): void {
+		this.#awaitedJobsWaiting.clear();
 		for (const key of [...this.#timers.keys()]) this.#clearTimer(key);
 		for (const cleanup of this.#deadlineStartCleanup.values()) {
 			try {
