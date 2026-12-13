@@ -300,7 +300,7 @@ function providerSetupUsage(): string {
 	return [
 		"Provider onboarding",
 		"Presets: /provider add --preset <id> [--force]",
-		"Aliases include minimax, zai, alibaba, cline, command-code, goat, ionet, runcrate, cheaper-inference, standardcompute, uberllm, requesty, llmtr, worldrouter, teamorouter, and impact-relay.",
+		"Aliases include minimax, zai, alibaba, cline, command-code, goat, ionet, runcrate, cheaper-inference, standardcompute, uberllm, requesty, llmtr, worldrouter, teamorouter, atlara, and impact-relay.",
 		`API providers: ${MODEL_ONBOARDING_API_PROVIDER_COMMAND} [--force]`,
 		`Available presets:\n${formatProviderPresetList()}`,
 		"Credential status: /provider status",
@@ -2415,6 +2415,32 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		},
 	},
 	{
+		name: "fresh-audit",
+		priority: 70,
+		description: "Audit this session's premise with an isolated critic",
+		inlineHint: "[--model <pattern>] [focus]",
+		allowArgs: true,
+		acp: false,
+		handle: async (command, runtime) => {
+			// Lazy: the audit runtime pulls in the task executor, which imports this registry.
+			const { parseFreshAuditArgs, renderFreshAuditMarkdown, runFreshAudit } = await import("../fresh-audit/audit");
+			const parsed = parseFreshAuditArgs(command.args);
+			if (parsed.kind === "error") return usage(parsed.message, runtime);
+			let audit: Awaited<ReturnType<typeof runFreshAudit>>;
+			try {
+				audit = await runFreshAudit(runtime.session, { model: parsed.model, focus: parsed.focus });
+			} catch (err) {
+				return usage(`Fresh audit failed: ${errorMessage(err)}`, runtime);
+			}
+			await runtime.output(renderFreshAuditMarkdown(audit));
+			return commandConsumed();
+		},
+		handleTui: async (command, runtime) => {
+			runtime.ctx.editor.setText("");
+			await runtime.ctx.handleFreshAuditCommand(command.args);
+		},
+	},
+	{
 		name: "contribute-pr",
 		aliases: ["contribution-prep"],
 		description: "Dump redacted session context and write a worker prompt for a separate terminal",
@@ -2465,15 +2491,6 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		description: "Resume a previous session",
 		handleTui: (_command, runtime) => {
 			runtime.ctx.showSessionSelector();
-			runtime.ctx.editor.setText("");
-		},
-	},
-	{
-		name: "sessions",
-		priority: 91,
-		description: "Show all persisted sessions (read-only)",
-		handleTui: (_command, runtime) => {
-			runtime.ctx.showSessionsDashboard();
 			runtime.ctx.editor.setText("");
 		},
 	},
@@ -2789,7 +2806,7 @@ const SESSION_RESET_COMMAND_NAMES: ReadonlySet<string> = new Set(["clear", "new"
 export function isSessionResetSlashCommand(text: string): boolean {
 	const parsed = parseSlashCommand(text);
 	if (!parsed) return false;
-	const command = BUILTIN_SLASH_COMMAND_LOOKUP.get(parsed.name);
+	const command = lookupBuiltinSlashCommand(parsed.name);
 	if (!command || !SESSION_RESET_COMMAND_NAMES.has(command.name)) return false;
 	return parsed.args.length === 0 || command.allowArgs === true;
 }

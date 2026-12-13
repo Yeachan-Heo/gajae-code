@@ -102,7 +102,7 @@ export function dropProjectSuppliedSessionOwnershipOverride(
 	snapshot: ProjectEnvSnapshot,
 ): void {
 	if (env[SESSION_OWNERSHIP_ENV] === undefined) return;
-	if (trustedCoordinatorEnv(SESSION_OWNERSHIP_ENV, env, snapshot) === undefined) delete env[SESSION_OWNERSHIP_ENV];
+	if (trustedSessionOwnershipOverride(env, snapshot) === undefined) delete env[SESSION_OWNERSHIP_ENV];
 }
 
 /**
@@ -128,8 +128,9 @@ function readOverride(): OverrideRead {
 	if (raw === undefined || raw.trim() === "") return { value: undefined };
 	if (LAUNCH_CWD === undefined) return { value: undefined, ignored: "unreadable" };
 	try {
-		const value = trustedSessionOwnershipOverride(process.env, projectEnvSnapshot(LAUNCH_CWD));
-		return value === undefined ? { value, ignored: "project_env" } : { value };
+		const snapshot = projectEnvSnapshot(LAUNCH_CWD);
+		const value = trustedSessionOwnershipOverride(process.env, snapshot);
+		return value === undefined ? { value, ignored: snapshot.incomplete ? "unreadable" : "project_env" } : { value };
 	} catch {
 		return { value: undefined, ignored: "unreadable" };
 	}

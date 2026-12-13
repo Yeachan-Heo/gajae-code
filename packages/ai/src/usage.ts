@@ -6,6 +6,7 @@
  */
 import * as z from "zod/v4";
 import type { Provider } from "./types";
+import type { EcPrivateJwk } from "./utils/oauth/google-ai-ultra";
 export type UsageUnit = "percent" | "tokens" | "requests" | "usd" | "minutes" | "bytes" | "unknown";
 
 export type UsageStatus = "ok" | "warning" | "exhausted" | "unknown";
@@ -183,6 +184,9 @@ export interface UsageCredential {
 	organizationId?: string;
 	organizationName?: string;
 	mcpBinding?: UsageMCPOAuthBinding;
+	/** DPoP key and nonce of a DPoP-bound OAuth login (Google AI Ultra); needed to refresh it. */
+	dpopKey?: EcPrivateJwk;
+	dpopNonce?: string;
 	metadata?: Record<string, unknown>;
 }
 

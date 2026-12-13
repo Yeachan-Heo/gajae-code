@@ -28,8 +28,8 @@ export interface ProviderEndpointField {
 export interface ProviderSignInMethod {
 	/**
 	 * browser: an authorization page in the browser, completed by a loopback callback, by
-	 *   polling the provider (cursor), or by pasting the code it shows (glm-zcode, which has
-	 *   no loopback; see `manualCodeFallback`);
+	 *   polling the provider (cursor), or only by pasting the code it shows (glm-zcode, which
+	 *   has no loopback; see `manualCodeOnly`);
 	 * device: a device code the user enters on the provider's page;
 	 * key-page: a page that issues a key, then a key prompt;
 	 * email-code: an email address, then a one-time code sent to it.
@@ -37,6 +37,12 @@ export interface ProviderSignInMethod {
 	kind: "browser" | "device" | "key-page" | "email-code";
 	/** A pasted authorization code can stand in for the loopback callback. */
 	manualCodeFallback?: boolean;
+	/**
+	 * No loopback callback or polling: the sign-in finishes only once the user pastes the code
+	 * (or callback URL) the provider shows, at the prompt the flow raises. A client should say so
+	 * rather than that the sign-in finishes on its own. Never set with `manualCodeFallback`.
+	 */
+	manualCodeOnly?: true;
 }
 
 export interface ProviderApiKeyMethod {
@@ -145,7 +151,11 @@ const SPECS: Readonly<Record<string, ProviderAuthSpec>> = {
 	},
 	cursor: { name: "Cursor", category: "subscription", signIn: { kind: "browser" } },
 	// The redirect is a zcode:// address, so there is no loopback callback: pasting is the only path.
-	"glm-zcode": { name: "GLM ZCode (unofficial)", category: "subscription", signIn: { kind: "browser" } },
+	"glm-zcode": {
+		name: "GLM ZCode (unofficial)",
+		category: "subscription",
+		signIn: { kind: "browser", manualCodeOnly: true },
+	},
 	firepass: { name: "Fire Pass", category: "subscription", signIn: keyPage },
 	"alibaba-token-plan": { name: "Alibaba Token Plan", category: "subscription", signIn: keyPage },
 	"xiaomi-token-plan-sgp": { name: "Xiaomi Token Plan (Singapore)", category: "subscription", signIn: keyPage },
@@ -196,6 +206,7 @@ const SPECS: Readonly<Record<string, ProviderAuthSpec>> = {
 	// API keys
 	openai: { name: "OpenAI API", category: "api-key", docsUrl: "https://platform.openai.com/api-keys" },
 	google: { name: "Google Gemini API", category: "api-key", docsUrl: "https://aistudio.google.com/apikey" },
+	"google-ai-ultra": { name: "Google AI Ultra", category: "subscription", signIn: browser, key: "none" },
 	groq: { name: "Groq", category: "api-key", docsUrl: "https://console.groq.com/keys" },
 	mistral: { name: "Mistral", category: "api-key", docsUrl: "https://console.mistral.ai/api-keys" },
 	minimax: { name: "MiniMax API", category: "api-key" },

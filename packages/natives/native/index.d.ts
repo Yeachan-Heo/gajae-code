@@ -51,6 +51,7 @@ export declare class ComputerController {
   keypress(expectedEpoch: number | undefined | null, keys: Array<string>): void
   wait(expectedEpoch: number | undefined | null, ms: number): void
 }
+
 /**
  * Incrementally ingests old/new text and computes an exact line diff on a
  * worker thread once both sides finish.
@@ -206,7 +207,7 @@ export declare class NotificationServer {
    * `state_root` (when given) is where the endpoint discovery file is written
    * (e.g. `<repo>/.gjc/state`). `resolver_available` defaults to `true`.
    */
-  constructor(sessionId: string, token: string, stateRoot?: string | undefined | null, resolverAvailable?: boolean | undefined | null)
+  constructor(sessionId: string, token: string, stateRoot?: string | undefined | null, resolverAvailable?: boolean | undefined | null, idleReleaseV1?: boolean | undefined | null)
   /** Register the reply callback. Must be called before [`Self::start`]. */
   onReply(callback: (err: null | Error, reply: ReplyEvent) => void): void
   /**
@@ -699,7 +700,7 @@ export declare function __piNativesPublishOutcomeV1(): void
  * `packages/natives/native/index.js` (which derives the name from
  * `package.json#version`).
  */
-export declare function __piNativesV0_22_4(): void
+export declare function __piNativesV0_22_5(): void
 
 /**
  * Apply conservative pre-execution rewrites to a bash command.

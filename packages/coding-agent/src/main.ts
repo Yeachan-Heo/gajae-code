@@ -1161,8 +1161,9 @@ export async function runInteractiveMode(
 	}
 	logger.time("interactive:firstPaint", () => mode.renderInitialMessages(undefined, { preserveExistingChat: true }));
 	if (options?.stopAfterFirstPaint) {
-		// GJC_TIMING=x probe: the cold-start measurement ends here, so tear the UI
-		// down with the same shutdown/stop order the interactive exit path uses.
+		// GJC_TIMING=x ends at first paint. Report before shutdown, which can
+		// exit the process through postmortem.quit before control returns to main.
+		logger.printTimings();
 		await mode.shutdown();
 		mode.stop();
 		return;
@@ -3225,10 +3226,8 @@ export async function runRootCommand(
 					);
 				} catch (error) {
 					logger.warn("Timing probe interactive boot failed", { error: String(error) });
+					logger.printTimings();
 				}
-				// Report before teardown so Total ends at first paint, not at the end
-				// of session persistence and resource cleanup.
-				logger.printTimings();
 				await session.dispose();
 				process.exit(0);
 			}

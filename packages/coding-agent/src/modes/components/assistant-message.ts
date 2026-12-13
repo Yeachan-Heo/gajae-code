@@ -31,6 +31,70 @@ const THINKING_REPETITION_ELIDE_MIN_RUN = 24;
 const THINKING_REPETITION_VISIBLE_TOKENS = 3;
 const THINKING_REPETITION_TOKEN_PATTERN = /[\p{L}\p{N}_'-]{1,32}/gu;
 
+/** @internal Performance counters exposed for streaming regression tests. */
+export const __assistantMessagePerfCounters = {
+	elideThinkingCalls: 0,
+	reset(): void {
+		this.elideThinkingCalls = 0;
+	},
+};
+
+function trimIfNeeded(text: string): string {
+	const len = text.length;
+	if (len === 0) return "";
+	const first = text.charCodeAt(0);
+	const last = text.charCodeAt(len - 1);
+	if (first > 0x20 && first < 0x7f && last > 0x20 && last < 0x7f) return text;
+	return text.trim();
+}
+
+interface VisibleBlockEntry {
+	readonly kind: "text" | "thinking" | "thinking-hidden";
+	readonly raw: string;
+	readonly display: string;
+}
+
+interface VisibleContentSnapshot {
+	readonly streamingMode: "none" | "streaming" | "final";
+	readonly blocks: readonly VisibleBlockEntry[];
+	readonly statusKind: "none" | "aborted" | "error" | "message-error";
+	readonly statusMessage: string;
+	readonly safetyHint: string | undefined;
+	readonly hasUsage: boolean;
+	readonly usageInput: number;
+	readonly usageCacheWrite: number;
+	readonly usageOutput: number;
+	readonly usageCacheRead: number;
+	readonly toolImagesRevision: number;
+	readonly convertedToolImagesRevision: number;
+}
+
+function sameVisibleSnapshot(a: VisibleContentSnapshot, b: VisibleContentSnapshot): boolean {
+	if (
+		a.streamingMode !== b.streamingMode ||
+		a.statusKind !== b.statusKind ||
+		a.statusMessage !== b.statusMessage ||
+		a.safetyHint !== b.safetyHint ||
+		a.hasUsage !== b.hasUsage ||
+		a.usageInput !== b.usageInput ||
+		a.usageCacheWrite !== b.usageCacheWrite ||
+		a.usageOutput !== b.usageOutput ||
+		a.usageCacheRead !== b.usageCacheRead ||
+		a.toolImagesRevision !== b.toolImagesRevision ||
+		a.convertedToolImagesRevision !== b.convertedToolImagesRevision ||
+		a.blocks.length !== b.blocks.length
+	) {
+		return false;
+	}
+	for (let i = 0; i < a.blocks.length; i += 1) {
+		const ab = a.blocks[i]!;
+		const bb = b.blocks[i]!;
+		if (ab.kind !== bb.kind) return false;
+		if (ab.raw !== bb.raw && ab.display !== bb.display) return false;
+	}
+	return true;
+}
+
 let assistantMarkdownThemeBase: MarkdownTheme | undefined;
 let cachedAssistantMarkdownTheme: MarkdownTheme | undefined;
 
@@ -77,6 +141,7 @@ interface ThinkingRepetitionToken {
 }
 
 function elideRunawayThinkingRepetition(text: string): string {
+	__assistantMessagePerfCounters.elideThinkingCalls += 1;
 	const tokens: ThinkingRepetitionToken[] = [];
 	for (const match of text.matchAll(THINKING_REPETITION_TOKEN_PATTERN)) {
 		if (match.index === undefined) continue;
@@ -138,13 +203,14 @@ export class AssistantMessageComponent extends Container {
 
 	#responseHeader = new Text(theme.bold(theme.fg("statusLineModel", "gajae")), 1, 0);
 	#contentBlocksCache = new WeakMap<object, { source: string; component: Component }>();
+	#processedThinkingCache = new WeakMap<object, { raw: string; display: string }>();
 	#lastStreaming = false;
 	#childComponents = new Map<string, Component>();
 	#contentBlockKeys = new WeakMap<object, string>();
 	#nextContentBlockKey = 0;
 	#reusableChildren = new WeakSet<Component>();
 	#viewportAnchorId?: string;
-	#visibleSignature = "";
+	#visibleSnapshot?: VisibleContentSnapshot;
 	#visibleSignatureInitialized = false;
 	#toolImagesRevision = 0;
 	#convertedToolImagesRevision = 0;
@@ -173,8 +239,9 @@ export class AssistantMessageComponent extends Container {
 
 		if (message) {
 			this.updateContent(message);
+		} else {
+			this.#visibleSnapshot = this.#buildVisibleSnapshot();
 		}
-		this.#visibleSignature = this.#visibleContentSignature();
 		this.#visibleSignatureInitialized = true;
 		this.#unsubscribeSettings = settings.onChanged(path => {
 			if (path !== "terminal.showImages") return;
@@ -187,55 +254,124 @@ export class AssistantMessageComponent extends Container {
 		});
 	}
 
-	#visibleContentSignature(): string {
-		const message = this.#lastMessage;
-		const content: string[] = [];
-		let hasMarkdownContent = false;
-		for (const block of message?.content ?? []) {
-			if (block.type === "text" && block.text.trim()) {
-				content.push(`text:${block.text.trim()}`);
-				hasMarkdownContent = true;
-			} else if (block.type === "thinking" && block.thinking.trim()) {
-				content.push(
-					this.hideThinkingBlock
-						? "thinking"
-						: `thinking:${elideRunawayThinkingRepetition(block.thinking.trim())}`,
-				);
-				if (!this.hideThinkingBlock) hasMarkdownContent = true;
+	#displayThinking(block: { thinking: string }, prevBlock?: VisibleBlockEntry): string {
+		const raw = block.thinking;
+		if (prevBlock && prevBlock.kind === "thinking" && prevBlock.raw === raw) {
+			return prevBlock.display;
+		}
+		const cached = this.#processedThinkingCache.get(block);
+		if (cached?.raw === raw) {
+			return cached.display;
+		}
+		const prevBlocks = this.#visibleSnapshot?.blocks;
+		if (prevBlocks) {
+			for (let i = 0; i < prevBlocks.length; i += 1) {
+				const entry = prevBlocks[i]!;
+				if (entry.kind === "thinking" && entry.raw === raw) {
+					this.#processedThinkingCache.set(block, { raw, display: entry.display });
+					return entry.display;
+				}
 			}
 		}
-		if (hasMarkdownContent) {
-			content.unshift(this.#lastStreaming ? "streaming" : "final");
+		const trimmed = trimIfNeeded(raw);
+		const display = trimmed ? elideRunawayThinkingRepetition(trimmed) : "";
+		this.#processedThinkingCache.set(block, { raw, display });
+		return display;
+	}
+
+	#buildVisibleSnapshot(): VisibleContentSnapshot {
+		const message = this.#lastMessage;
+		const prevBlocks = this.#visibleSnapshot?.blocks;
+		const blocks: VisibleBlockEntry[] = [];
+		let hasMarkdownContent = false;
+		let hasToolCalls = false;
+
+		for (const block of message?.content ?? []) {
+			if (block.type === "toolCall") {
+				hasToolCalls = true;
+			} else if (block.type === "text") {
+				const raw = block.text;
+				const prevBlock = prevBlocks?.[blocks.length];
+				const display =
+					prevBlock && prevBlock.kind === "text" && prevBlock.raw === raw ? prevBlock.display : trimIfNeeded(raw);
+				if (display) {
+					blocks.push({ kind: "text", raw, display });
+					hasMarkdownContent = true;
+				}
+			} else if (block.type === "thinking") {
+				const raw = block.thinking;
+				const prevBlock = prevBlocks?.[blocks.length];
+				if (this.hideThinkingBlock) {
+					const hasText =
+						prevBlock && prevBlock.kind === "thinking-hidden" && prevBlock.raw === raw
+							? true
+							: trimIfNeeded(raw).length > 0;
+					if (hasText) {
+						blocks.push({ kind: "thinking-hidden", raw, display: "" });
+					}
+				} else {
+					const display = this.#displayThinking(block, prevBlock);
+					if (display) {
+						blocks.push({ kind: "thinking", raw, display });
+						hasMarkdownContent = true;
+					}
+				}
+			}
 		}
-		const hasToolCalls = message?.content.some(block => block.type === "toolCall") ?? false;
+
+		const streamingMode: VisibleContentSnapshot["streamingMode"] = hasMarkdownContent
+			? this.#lastStreaming
+				? "streaming"
+				: "final"
+			: "none";
+
+		let statusKind: VisibleContentSnapshot["statusKind"] = "none";
+		let statusMessage = "";
 		if (!hasToolCalls && message?.stopReason === "aborted" && !isSilentAbort(message.errorMessage)) {
-			content.push(`aborted:${message.errorMessage ?? ""}`);
+			statusKind = "aborted";
+			statusMessage = message.errorMessage ?? "";
 		} else if (!hasToolCalls && message?.stopReason === "error") {
-			content.push(`error:${message.errorMessage ?? ""}`);
+			statusKind = "error";
+			statusMessage = message.errorMessage ?? "";
 		} else if (
 			message?.errorMessage &&
 			!isSilentAbort(message.errorMessage) &&
 			message.stopReason !== "aborted" &&
 			message.stopReason !== "error"
 		) {
-			content.push(`message-error:${message.errorMessage}`);
+			statusKind = "message-error";
+			statusMessage = message.errorMessage;
 		}
-		if (message && !hasToolCalls && isProviderSafetyStop(message)) {
-			content.push(`safety-hint:${resolveProviderSafetyStopHint(message, this.hintSession) ?? ""}`);
-		}
-		if (settings.get("display.showTokenUsage") && this.#usageInfo) {
-			const usage = this.#usageInfo;
-			content.push(`usage:${usage.input}:${usage.cacheWrite}:${usage.output}:${usage.cacheRead}`);
-		}
-		content.push(`images:${this.#toolImagesRevision}:${this.#convertedToolImagesRevision}`);
-		return content.join("\u0000");
+
+		const safetyHint =
+			message && !hasToolCalls && isProviderSafetyStop(message)
+				? (resolveProviderSafetyStopHint(message, this.hintSession) ?? "")
+				: undefined;
+
+		const showUsage = Boolean(settings.get("display.showTokenUsage") && this.#usageInfo);
+		const usage = showUsage ? this.#usageInfo : undefined;
+
+		return {
+			streamingMode,
+			blocks,
+			statusKind,
+			statusMessage,
+			safetyHint,
+			hasUsage: showUsage,
+			usageInput: usage?.input ?? 0,
+			usageCacheWrite: usage?.cacheWrite ?? 0,
+			usageOutput: usage?.output ?? 0,
+			usageCacheRead: usage?.cacheRead ?? 0,
+			toolImagesRevision: this.#toolImagesRevision,
+			convertedToolImagesRevision: this.#convertedToolImagesRevision,
+		};
 	}
 
 	#notifyVisibleMutation(): void {
 		if (this.#disposed) return;
-		const after = this.#visibleContentSignature();
-		if (after === this.#visibleSignature) return;
-		this.#visibleSignature = after;
+		const after = this.#buildVisibleSnapshot();
+		if (this.#visibleSnapshot && sameVisibleSnapshot(this.#visibleSnapshot, after)) return;
+		this.#visibleSnapshot = after;
 		if (this.#visibleSignatureInitialized) this.onVisibleMutation?.();
 	}
 
@@ -380,7 +516,7 @@ export class AssistantMessageComponent extends Container {
 			}
 			return cached.component;
 		}
-		const trimmed = content.text.trim();
+		const trimmed = trimIfNeeded(content.text);
 		const deepInterview = renderDeepInterviewAssistantText(trimmed, theme);
 		// Reuse the same Markdown instance across streaming chunks (update text in place)
 		// instead of constructing a new one each chunk; combined with the markdown
@@ -410,7 +546,7 @@ export class AssistantMessageComponent extends Container {
 			}
 			return cached.component as Markdown;
 		}
-		const trimmed = elideRunawayThinkingRepetition(content.thinking.trim());
+		const trimmed = this.#displayThinking(content);
 		if (cached?.component instanceof Markdown) {
 			cached.component.setOnStaleThrottle(this.#requestRepaint);
 			cached.component.setText(trimmed, { streaming });
@@ -513,8 +649,8 @@ export class AssistantMessageComponent extends Container {
 			visibleContentAfter[i] = hasVisibleContentAfter;
 			const content = message.content[i];
 			const isVisible =
-				(content.type === "text" && Boolean(content.text.trim())) ||
-				(content.type === "thinking" && Boolean(content.thinking.trim()));
+				(content.type === "text" && trimIfNeeded(content.text).length > 0) ||
+				(content.type === "thinking" && trimIfNeeded(content.thinking).length > 0);
 			if (isVisible) {
 				hasVisibleContent = true;
 				hasVisibleContentAfter = true;
@@ -538,13 +674,13 @@ export class AssistantMessageComponent extends Container {
 		for (let i = 0; i < message.content.length; i++) {
 			const content = message.content[i];
 			const blockKey = this.#contentBlockKey(content);
-			if (content.type === "text" && content.text.trim()) {
+			if (content.type === "text" && trimIfNeeded(content.text).length > 0) {
 				descriptors.push({
 					key: `${blockKey}:text`,
 					component: this.#renderTextBlock(content, streaming && i === activeContentIndex),
 					anchorSource: this.#contentAnchorSource(i, "text"),
 				});
-			} else if (content.type === "thinking" && content.thinking.trim()) {
+			} else if (content.type === "thinking" && trimIfNeeded(content.thinking).length > 0) {
 				// Add spacing only when another visible assistant content block follows.
 				// This avoids a superfluous blank line before separately-rendered tool execution blocks.
 				if (this.hideThinkingBlock) {

@@ -72,7 +72,7 @@ The generated config uses these environment variables:
 | `GJC_COORDINATOR_MCP_STATE_ROOT` | Optional coordination state root; defaults under `.gjc/state/coordinator-mcp`. |
 | `GJC_COORDINATOR_MCP_ARTIFACT_BYTE_CAP` | Maximum bytes returned by artifact reads. |
 
-Mutating calls require both startup opt-in, per-call `allow_mutation: true`, and the required caller-provided `idempotency_key`. Missing any one fails closed.
+Mutating calls require both startup opt-in, per-call `allow_mutation: true`, and the required caller-provided `idempotency_key`. Missing any one fails closed. The coordinator does not take the startup opt-in or the allowed roots from the `.env` of the project it starts in; set them in the MCP host's `env` block, the launching shell, or a user or agent `.env`, and do not repeat them in the project `.env`, because a value declared in both is ignored.
 
 ## Generic smoke strategy
 
