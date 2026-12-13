@@ -1010,7 +1010,9 @@ describe("SDK secure-local authorization controls", () => {
 		);
 		const provider = "anthropic";
 		expect(providerStatus(await controls.execute("auth.status", { provider })).provider).toBe(provider);
-		await expect(controls.execute("auth.start", { provider })).rejects.toThrow("Authorization operation failed");
+		await expect(controls.execute("auth.start", { provider })).rejects.toMatchObject({
+			code: "credential_origin_required",
+		});
 		expect(login).not.toHaveBeenCalled();
 	});
 

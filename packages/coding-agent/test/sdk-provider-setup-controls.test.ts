@@ -31,6 +31,10 @@ const ENV_NAMES = [
 	"OLLAMA_BASE_URL",
 	"AZURE_OPENAI_BASE_URL",
 	"AZURE_OPENAI_RESOURCE_NAME",
+	"AZURE_OPENAI_API_KEY",
+	"SGLANG_API_KEY",
+	"SGLANG_BASE_URL",
+	"LLAMA_CPP_BASE_URL",
 	"VLLM_API_KEY",
 	"VLLM_BASE_URL",
 	"VLLM_REMOTE_KEY",
@@ -141,6 +145,67 @@ describe("SDK secure-local provider setup controls", () => {
 			const state = (await controls.execute("provider.endpoint.get", { provider })) as ProviderEndpointState;
 			expect(state.fields).toEqual(getProviderAuthDescriptor(provider).methods.endpoint!.fields);
 		}
+	});
+
+	describe("SDK credential origins", () => {
+		let authorization: AuthorizationControls;
+		beforeEach(() => {
+			useRealRefresh();
+			authorization = new AuthorizationControls(session);
+		});
+		afterEach(async () => {
+			await authorization.close();
+		});
+
+		it.each(["vllm", "sglang"])("binds a key after saving a remote %s endpoint", async provider => {
+			const origin = `https://${provider}.example.test`;
+			const values = { baseUrl: `${origin}/v1` };
+			await controls.execute("provider.endpoint.set", { provider, values });
+			expect((await models())[provider].auth).toBeUndefined();
+			await authorization.execute("auth.apiKey.store", { provider, key: "test-key" });
+			expect(auth.get(provider)).toMatchObject({ origin });
+			expect(await registry.getApiKeyForProvider(provider)).toBe("test-key");
+		});
+
+		it("distinguishes stored from configured after a confirmed move", async () => {
+			const provider = "azure-openai";
+			await controls.execute("provider.endpoint.set", { provider, values: { resourceName: "res-a" } });
+			await authorization.execute("auth.apiKey.store", { provider, key: "test-key" });
+			expect(await authorization.execute("auth.status", { provider })).toMatchObject({ configured: true });
+			const move = { provider, values: { resourceName: "res-b" } };
+			await expect(controls.execute("provider.endpoint.set", move)).rejects.toMatchObject({
+				code: "credential_rebind_required",
+			});
+			await controls.execute("provider.endpoint.set", { ...move, keepStoredKey: true });
+			expect(await registry.getApiKeyForProvider(provider)).toBeUndefined();
+			expect(await authorization.execute("auth.status", { provider })).toMatchObject({
+				configured: false,
+				stored: true,
+			});
+		});
+
+		it("requires a destination for key storage", async () => {
+			const provider = "azure-openai";
+			const error = { code: "credential_origin_required" };
+			await expect(authorization.execute("auth.apiKey.store", { provider, key: "test-key" })).rejects.toMatchObject(
+				error,
+			);
+			expect(auth.get(provider)).toBeUndefined();
+		});
+
+		it.each([
+			"llama.cpp",
+			"vllm",
+			"sglang",
+			"omlx",
+			"rapid-mlx",
+		])("binds to the advertised %s default", async provider => {
+			const state = (await controls.execute("provider.endpoint.get", { provider })) as ProviderEndpointState;
+			expect(state.source.baseUrl).toBe("default");
+			await authorization.execute("auth.apiKey.store", { provider, key: "test-key" });
+			expect(auth.get(provider)).toMatchObject({ origin: new URL(state.values.baseUrl!).origin });
+			expect(await registry.getApiKeyForProvider(provider)).toBe("test-key");
+		});
 	});
 
 	it("lists presets with endpoint, key and configuration state", async () => {
