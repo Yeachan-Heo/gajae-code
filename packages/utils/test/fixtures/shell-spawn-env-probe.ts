@@ -17,8 +17,8 @@ try {
 	// A missing independently verifiable account home leaves HOME unset.
 }
 const goDirectories = (platform: NodeJS.Platform) => {
-	const { APPDATA, LOCALAPPDATA, XDG_CACHE_HOME, GOPROXY } = projectSafeGoplsEnv(platform);
-	return { APPDATA, LOCALAPPDATA, XDG_CACHE_HOME, GOPROXY };
+	const { APPDATA, LOCALAPPDATA, XDG_CACHE_HOME, GOCACHE, GOPROXY } = projectSafeGoplsEnv(platform);
+	return { APPDATA, LOCALAPPDATA, XDG_CACHE_HOME, GOCACHE, GOPROXY };
 };
 const keys = [
 	"BASH_ENV",

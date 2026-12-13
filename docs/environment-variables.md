@@ -560,7 +560,7 @@ LSP project configuration may control declarative matching, activation, and capa
 
 ### Go settings for `gopls`
 
-When GJC starts `gopls`, it drops the Go and cgo settings that the project `.env` declares: every name starting with `GO` or `CGO_`, and `CC`, `CXX`, `FC`, `AR`, `GCCGO` and `PKG_CONFIG`. It also drops the directories that Go takes its settings file and build cache from: `XDG_CACHE_HOME`, and on Windows `APPDATA` and `LOCALAPPDATA`. `LOCALAPPDATA` then becomes `AppData\Local` in your home directory, because Go on Windows loads no package without a build cache. These project values still apply:
+When GJC starts `gopls`, it drops the Go and cgo settings that the project `.env` declares: every name starting with `GO` or `CGO_`, and `CC`, `CXX`, `FC`, `AR`, `GCCGO` and `PKG_CONFIG`. It also drops the directories that Go takes its settings file and build cache from: `XDG_CACHE_HOME`, and on Windows `APPDATA` and `LOCALAPPDATA`. Go on Windows loads no package without a build cache, so when a project `GOCACHE` or `LOCALAPPDATA` is dropped there and you have not set `LOCALAPPDATA` yourself, `gopls` gets `AppData\Local` in your home directory. These project values still apply:
 
 - The build target: `GOOS`, `GOARCH`, `GO386`, `GOAMD64`, `GOARM`, `GOARM64`, `GOMIPS`, `GOMIPS64`, `GOPPC64`, `GORISCV64`, `GOWASM`, `CGO_ENABLED` and `GOEXPERIMENT`.
 - The workspace mode: `GO111MODULE` and `GOWORK`.

@@ -425,6 +425,17 @@ describe("bash spawn env tool configuration programs", () => {
 		expect(GOPLS.win32).toEqual({ ...exported, GOPROXY: "" });
 	});
 
+	it("gives gopls on Windows the account's build cache when a project GOCACHE is dropped", async () => {
+		const cwd = projectDir("GOCACHE=./gocache\n");
+		const unset = { APPDATA: "", XDG_CACHE_HOME: "", GOPROXY: "" };
+		const { GOPLS, TRUSTED_HOME } = await probeIn(cwd, true, { ...unset, LOCALAPPDATA: "" });
+		if (TRUSTED_HOME === null) throw new Error("the probe found no account home");
+		expect(GOPLS.win32).toEqual({ ...unset, LOCALAPPDATA: path.win32.join(TRUSTED_HOME, "AppData", "Local") });
+		expect(GOPLS.linux).toEqual({ ...unset, LOCALAPPDATA: "" });
+		const own = await probeIn(cwd, true, { ...unset, LOCALAPPDATA: "/user/localappdata" });
+		expect(own.GOPLS.win32).toEqual({ ...unset, LOCALAPPDATA: "/user/localappdata" });
+	});
+
 	// npm reads `npm_config_*` in any case and treats `-` like `_`, so every
 	// spelling a dotenv file can declare must be dropped, not just the two
 	// canonical ones.

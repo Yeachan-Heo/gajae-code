@@ -268,13 +268,14 @@ const GO_MODULE_LOOKUPS_OFF = {
  * settings other than the ones above. A value from a user-owned `.env` replaces
  * the project's. When a setting that may have kept lookups private is dropped and
  * the user has none, `gopls` looks no module up. Go on Windows loads no package
- * without a build cache, so a dropped `LOCALAPPDATA` becomes the account's own.
+ * without a build cache, so dropping its directory there brings in the account's own.
  */
 export function projectSafeGoplsEnv(platform: NodeJS.Platform = process.platform): Record<string, string> {
 	const env = projectSafeSpawnEnv();
 	const denies = (key: string) =>
 		GO_DIRECTORY_ENV.has(key) || (GO_TOOLCHAIN_ENV.test(key) && !PROJECT_ALLOWED_GOPLS_ENV.has(key));
 	let lookupsOff = false;
+	let cacheDropped = false;
 	for (const name of projectDeclaredNames(env, denies)) {
 		const key = canonicalEnvKey(name);
 		const trusted = $credentialEnv(name);
@@ -282,11 +283,13 @@ export function projectSafeGoplsEnv(platform: NodeJS.Platform = process.platform
 		else if (env[name] !== GOPLS_ENV_OFF_VALUES.get(key)) {
 			if (droppingExposesLookups(key, env[name], platform)) lookupsOff = true;
 			delete env[name];
-			if (key === "LOCALAPPDATA" && platform === "win32") {
-				const home = trustedHome();
-				if (home !== undefined) env[name] = path.win32.join(home, "AppData", "Local");
-			}
+			if (key === "GOCACHE" || key === "LOCALAPPDATA") cacheDropped = true;
 		}
+	}
+	if (cacheDropped && platform === "win32") {
+		const name = Object.keys(env).find(key => canonicalEnvKey(key) === "LOCALAPPDATA") ?? "LOCALAPPDATA";
+		const home = env[name] ? undefined : trustedHome();
+		if (home !== undefined) env[name] = path.win32.join(home, "AppData", "Local");
 	}
 	if (lookupsOff) {
 		for (const name of Object.keys(env)) {
