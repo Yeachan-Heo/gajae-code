@@ -17307,13 +17307,11 @@ export class AgentSession {
 		messages: AgentMessage[],
 		signal?: AbortSignal,
 		scope?: AttemptScope,
-		inspectTransformed?: (transformed: AgentMessage[]) => void,
 	): Promise<Message[]> {
 		const transformedMessages =
 			scope === undefined
 				? await this.#transformContext(messages, signal)
 				: await this.#transformContext(messages, signal, scope);
-		inspectTransformed?.(transformedMessages);
 		return await this.#convertToLlm(transformedMessages);
 	}
 
@@ -18558,14 +18556,20 @@ export class AgentSession {
 	 * persisted history does not line up with the live messages, since the request could
 	 * not be proven equal to what the turns sent.
 	 */
-	#nativeCompactionHistory(history: AgentMessage[]): { history: AgentMessage[]; scopedTypes: string[] } {
+	#nativeCompactionHistory(history: AgentMessage[]): {
+		history: AgentMessage[];
+		turnHistory: AgentMessage[];
+		scopedTypes: string[];
+	} {
 		const result: AgentMessage[] = [];
+		const turnHistory: AgentMessage[] = [];
 		let signedAfterScoped = false;
 		const scopedTypes = new Set<string>();
 		const pendingTypes: string[] = [];
 		let matched = 0;
 		for (const live of this.agent.state.messages) {
 			if (matched === history.length) break;
+			turnHistory.push(live);
 			const scopedType = this.#requestScopedType(live);
 			if (scopedType !== undefined) {
 				pendingTypes.push(scopedType);
@@ -18593,7 +18597,7 @@ export class AgentSession {
 		if (matched !== history.length) {
 			throw new Error("Native compaction history does not line up with the live conversation");
 		}
-		return { history: result, scopedTypes: signedAfterScoped ? [...scopedTypes] : [] };
+		return { history: result, turnHistory, scopedTypes: signedAfterScoped ? [...scopedTypes] : [] };
 	}
 
 	#removeEphemeralCustomMessages(): void {
@@ -30139,24 +30143,17 @@ export class AgentSession {
 			tools: this.agent.state.tools,
 			intentTracing: this.agent.intentTracing,
 			requestConvertToLlm: async (messages, signal) => {
-				const { history, scopedTypes } = this.#nativeCompactionHistory(messages);
-				// The transforms get a copy and the result is compared with a second, untouched one: a handler
-				// that edits its input in place, instead of returning a new list, would otherwise change the
-				// source too and the comparison would see no difference. The source messages are the ones the
-				// local path summarizes and, for the previous summary, the one the live conversation holds.
-				const untouched = structuredClone(history);
-				const working = structuredClone(history);
-				const converted = await this.convertMessagesToLlm(working, signal, undefined, transformed => {
-					// An extension context transform may add or rewrite content that exists only in the request,
-					// and nothing marks it by type. The summary is stored, so the request carries the persisted
-					// history exactly as it is; a transform that changes it leaves the summary to the local path.
-					if (!util.isDeepStrictEqual(transformed, untouched)) {
-						throw new Error(
-							"An extension context transform changed the summarized history, so request-scoped content " +
-								"could reach the stored summary",
-						);
-					}
-				});
+				const { history, turnHistory, scopedTypes } = this.#nativeCompactionHistory(messages);
+				// A handler may rewrite persisted messages only when it sees request-scoped context.
+				// Check the ordinary turn prefix on isolated copies, never converting the scoped input.
+				const untouched = structuredClone(turnHistory);
+				const transformed = await this.#transformContext(structuredClone(turnHistory), signal);
+				if (!util.isDeepStrictEqual(transformed, untouched)) {
+					throw new Error(
+						"An extension context transform changed the summarized history, so request-scoped content " +
+							"could reach the stored summary",
+					);
+				}
 				// A thinking signature is bound to everything before it. The request-scoped messages are not
 				// sent, so signed thinking that stood after them, whether or not a request would replay it,
 				// could not be sent as the server signed it, and nothing is stripped from the request to make
@@ -30167,7 +30164,7 @@ export class AgentSession {
 							"the thinking is bound to that context, which a native compaction request never carries",
 					);
 				}
-				return converted;
+				return this.#convertToLlm(structuredClone(history));
 			},
 		};
 	}

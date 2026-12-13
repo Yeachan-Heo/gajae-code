@@ -695,6 +695,18 @@ describe("native compaction request equals the ordinary turn of the same session
 
 	const contextTransforms: Array<[string, ExtensionFactory]> = [
 		[
+			"rewrites persisted user messages only when project context is present",
+			pi => {
+				pi.on("context", event => {
+					if (!event.messages.some(m => m.role === "custom" && m.customType === "volatile-project-context"))
+						return;
+					return {
+						messages: event.messages.map(m => (m.role === "user" ? { ...m, content: INJECTED_MARKER } : m)),
+					};
+				});
+			},
+		],
+		[
 			"rewrites a message",
 			pi => {
 				pi.on("context", event => ({
