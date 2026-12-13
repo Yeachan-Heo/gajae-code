@@ -577,6 +577,8 @@ describe("RemoteAuthCredentialStore SSE integration", () => {
 		storage!.upsertCredential("anthropic", teamCredential);
 		storage!.upsertCredential("anthropic", personalCredential);
 		await remote.refreshSnapshot();
+		// Let startup metadata reconciliation finish any cache-invalidating snapshot refresh.
+		await remote.waitForReady();
 
 		const teamEntry = remote.snapshot.credentials.find(
 			entry => entry.credential.type === "oauth" && entry.credential.organizationId === "org-team",
