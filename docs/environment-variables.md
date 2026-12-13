@@ -575,7 +575,7 @@ This also covers a `gopls` that you start through a wrapper: the `gopls` entry i
 - `GOPRIVATE`, `GONOPROXY`, `GONOSUMDB`, `GOPROXY`, `GOSUMDB`, or a `GOENV` file, which name the hosts to ask, and `GOAUTH`, which signs in to them.
 - `GOROOT` or `GOTOOLCHAIN`, which pick a Go installation that can bring such settings in its own `go.env`.
 - `GOMODCACHE`, `GOPATH` or `GOPACKAGESDRIVER`, which take modules from somewhere else.
-- `GOFLAGS`, which can do the same (`-mod=vendor`, `-modfile`, `-overlay`) or leave out the files that import a private module (`-tags`), and `GOFIPS140` with a module version, which also sets a build tag.
+- `GOFLAGS`, which can do the same (`-mod=vendor`, `-modfile`, `-overlay`) or leave out the files that import a private module (`-tags`), and `GOFIPS140` with any value other than `off` or `latest`, which also sets a build tag.
 
 When GJC drops one of them and neither the launching shell nor a user-owned `.env` sets the same name, it gives `gopls` `GOPROXY=off` and a `GOSUMDB` that cannot be reached, also in place of your own. `gopls` then works with the modules and Go toolchains in your own module cache, and reports imports from other modules with `could not import`. A `gopls` started with `go run golang.org/x/tools/gopls@…` does not start, because `go run` looks its module up each time; install `gopls` instead. To continue, do one of these:
 
