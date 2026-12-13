@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { registerCustomApi, unregisterCustomApis } from "@gajae-code/ai";
 import { createMockModel, type MockModel } from "@gajae-code/ai/providers/mock";
-import { TempDir } from "@gajae-code/utils";
+import { hookFetch, TempDir } from "@gajae-code/utils";
 import { ModelRegistry } from "../../src/config/model-registry";
 import {
 	FRESH_AUDIT_OUTPUT_SCHEMA,
@@ -31,6 +31,7 @@ const MENTION_MARKER = "ISOLATION_MENTION_FILE_MARKER";
 const PLAN_MARKER = "isolation-parent-plan.md";
 const PRIMARY_SUMMARY = "PRIMARY_COMPACTION_SUMMARY";
 const FALLBACK_SUMMARY = "FALLBACK_COMPACTION_SUMMARY";
+const REMOTE_SUMMARY = "REMOTE_COMPACTION_SUMMARY";
 const WORKFLOW_SKILLS = ["deep-interview", "ralplan", "autoresearch", "ultragoal"];
 const VERDICT = {
 	verdict: "OKAY",
@@ -69,7 +70,7 @@ function registerFixtureModel(registry: ModelRegistry, mock: MockModel, sourcePa
 async function runChild(
 	trustedPromptOnly: boolean,
 	partial = false,
-	forcedCompaction?: { pinned: boolean; failPrimary: boolean },
+	forcedCompaction?: { pinned: boolean; failPrimary: boolean; remoteEndpoint?: string },
 ) {
 	using temp = TempDir.createSync("@gjc-critic-isolation-");
 	const cwd = path.join(temp.path(), "workspace");
@@ -113,11 +114,14 @@ async function runChild(
 		...(fallback
 			? {
 					"compaction.enabled": false,
-					// Keep the latest reminder and reply, so compaction summarizes one unsplit turn.
+					// Keep a short suffix of the current turn.
 					"compaction.keepRecentTokens": 64,
 					"retry.enabled": false,
 					modelRoles: { default: `${fallback.provider}/${fallback.id}` },
 				}
+			: {}),
+		...(forcedCompaction?.remoteEndpoint
+			? { "compaction.remoteEnabled": true, "compaction.remoteEndpoint": forcedCompaction.remoteEndpoint }
 			: {}),
 	});
 	const auth = await AuthStorage.create(path.join(agentDir, "auth.db"));
@@ -144,7 +148,14 @@ async function runChild(
 	const promptSpy = forcedCompaction
 		? vi.spyOn(AgentSession.prototype, "prompt").mockImplementation(function (this: AgentSession, ...args) {
 				if (this.sessionManager.getCwd() === cwd) {
-					// Only the resource observation is synthetic. The prompt, compaction and provider calls are real.
+					// The remote endpoint handles history, not a split turn's prefix.
+					if (forcedCompaction.remoteEndpoint && mock.calls.length === 0) {
+						this.sessionManager.appendMessage({
+							role: "user",
+							content: "Verify the export",
+							timestamp: Date.now(),
+						});
+					}
 					this.setResourceSampler(() => ({
 						heapUsedBytes: 0,
 						providerBytes: 0,
@@ -287,11 +298,38 @@ describe("critic provider prompt isolation", () => {
 		expect(JSON.stringify(primaryCalls[3].context.messages)).toContain("Verify the export");
 	}, 30_000);
 
-	it("completes forced compaction on the pinned critic model when it can summarize", async () => {
-		const { primaryCalls, fallbackCalls } = await runChild(true, false, { pinned: true, failPrimary: false });
-		expect(primaryCalls.map(call => call.options?.maintenanceCall === true)).toEqual([false, false, true, false]);
-		expect(fallbackCalls).toHaveLength(0);
-		expect(JSON.stringify(primaryCalls[3].context.messages)).toContain(PRIMARY_SUMMARY);
+	it("keeps forced compaction local for a pinned critic even with a remote endpoint configured", async () => {
+		const remoteEndpoint = "https://critic-compaction-fixture.invalid/compact";
+		const remoteRequests: Array<{ method: string | undefined; body: string }> = [];
+		using _hook = hookFetch((input, init, next) => {
+			const url = input instanceof Request ? input.url : String(input);
+			if (url !== remoteEndpoint) return next(input, init);
+			remoteRequests.push({ method: init?.method, body: String(init?.body) });
+			return Response.json({ summary: REMOTE_SUMMARY });
+		});
+
+		const pinned = await runChild(true, false, { pinned: true, failPrimary: false, remoteEndpoint });
+		expect(remoteRequests).toHaveLength(0);
+		expect(pinned.primaryCalls.map(call => call.options?.maintenanceCall === true)).toEqual([
+			false,
+			false,
+			true,
+			true,
+			false,
+		]);
+		expect(pinned.fallbackCalls).toHaveLength(0);
+		expect(JSON.stringify(pinned.primaryCalls[4].context.messages)).toContain(PRIMARY_SUMMARY);
+
+		const unpinned = await runChild(true, false, { pinned: false, failPrimary: false, remoteEndpoint });
+		expect(remoteRequests).toEqual([{ method: "POST", body: expect.stringContaining("Verify the export") }]);
+		expect(unpinned.primaryCalls.map(call => call.options?.maintenanceCall === true)).toEqual([
+			false,
+			false,
+			true,
+			false,
+		]);
+		expect(unpinned.fallbackCalls).toHaveLength(0);
+		expect(JSON.stringify(unpinned.primaryCalls[3].context.messages)).toContain(REMOTE_SUMMARY);
 	}, 30_000);
 
 	it("falls back to the configured role model when forced compaction fails without a pin", async () => {
