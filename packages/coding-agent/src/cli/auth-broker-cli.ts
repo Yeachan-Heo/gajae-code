@@ -224,6 +224,7 @@ async function runLocalLogin(provider: OAuthProvider): Promise<void> {
 		} finally {
 			await registry.dispose();
 		}
+		if (!baseUrl) throw new Error("Login requires a single known provider origin");
 		const callbacks: Parameters<AuthStorage["login"]>[1] = {
 			onAuth(info) {
 				const { url, instructions } = info;

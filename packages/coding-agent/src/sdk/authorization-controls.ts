@@ -600,6 +600,8 @@ export class AuthorizationControls {
 	#start(provider: string, manualCode: boolean): AuthorizationFlowState {
 		if (this.#active || this.#mutation) throw new AuthorizationBusyError();
 		if (!this.#status(provider).canEnroll) throw new Error("Provider enrollment is unavailable");
+		const baseUrl = this.#session.modelRegistry.getCredentialBaseUrl(provider);
+		if (!baseUrl) throw new Error("Login requires a single known provider origin");
 		const flow: AuthorizationFlow = {
 			state: { id: crypto.randomUUID(), provider, status: "authorizing", stored: this.#status(provider).stored },
 			abort: new AbortController(),
@@ -624,7 +626,6 @@ export class AuthorizationControls {
 					void this.#requireWarningConfirmation(flow, event);
 				});
 				flow.warningUnsubscribe = warningUnsubscribe;
-				const baseUrl = this.#session.modelRegistry.getCredentialBaseUrl(provider);
 				await this.#session.modelRegistry.authStorage.login(
 					provider,
 					{
@@ -671,7 +672,7 @@ export class AuthorizationControls {
 								}
 							: {}),
 					},
-					baseUrl == null ? { manualCode } : { manualCode, baseUrl },
+					{ manualCode, baseUrl },
 				);
 				flow.state.stored = this.#status(provider).stored;
 				if (!this.#live(flow)) return;

@@ -56,18 +56,20 @@ describe("stored credentials respect the saved destination", () => {
 		const auth = new AuthStorage(store);
 		const options = { baseUrl };
 		const ctrl = { onAuth: vi.fn(), onPrompt: async () => key.key };
+		// @ts-expect-error Exercise untyped callers that omit the required destination.
+		const loginWithoutDestination = () => auth.login(provider, ctrl);
 		const oauth = { access: "access", refresh: "refresh", email: "user@example.com", expires: Date.now() + 3600_000 };
 		const login = vi.fn(async () => {
 			options.baseUrl = other;
 			return key.key;
 		});
 		registerOAuthProvider({ id: provider, name: provider, sourceId: provider, login });
-		await expect(auth.login(provider, ctrl)).rejects.toThrow("approved API base URL");
+		await expect(loginWithoutDestination()).rejects.toThrow("approved API base URL");
 		await expect(auth.login(provider, ctrl, { baseUrl: "invalid" })).rejects.toThrow("base URL");
 		expect(login).not.toHaveBeenCalled();
 		expect(store.listAuthCredentials(provider)).toEqual([]);
 		await auth.login(provider, ctrl, options);
-		await expect(auth.login(provider, ctrl)).rejects.toThrow("approved API base URL");
+		await expect(loginWithoutDestination()).rejects.toThrow("approved API base URL");
 		expect(login).toHaveBeenCalledTimes(1);
 		expect(store.getApiKey(provider, other)).toBeNull();
 		expect(store.listAuthCredentials(provider)[0]?.credential).toEqual({ ...key, origin });
@@ -78,19 +80,42 @@ describe("stored credentials respect the saved destination", () => {
 			return { ...oauth, origin: other };
 		});
 		registerOAuthProvider({ id: provider, name: provider, sourceId: provider, login: oauthLogin });
-		await expect(auth.login(provider, ctrl)).rejects.toThrow("approved API base URL");
+		await expect(loginWithoutDestination()).rejects.toThrow("approved API base URL");
 		expect(oauthLogin).not.toHaveBeenCalled();
 		expect(store.listAuthCredentials(provider)).toEqual([]);
 		await auth.set(provider, { type: "oauth", ...oauth });
 		options.baseUrl = baseUrl;
 		await auth.login(provider, ctrl, options);
-		await expect(auth.login(provider, ctrl)).rejects.toThrow("approved API base URL");
+		await expect(loginWithoutDestination()).rejects.toThrow("approved API base URL");
 		expect(oauthLogin).toHaveBeenCalledTimes(1);
 		expect(store.getOAuth(provider, other)).toBeNull();
 		expect(store.listAuthCredentials(provider).map(row => row.credential)).toEqual([
 			{ type: "oauth", ...oauth, origin },
 		]);
 	});
+
+	for (const previous of [undefined, origin]) {
+		test(`refresh started at ${previous ?? "legacy"} cannot undo a concurrent rebind`, async () => {
+			const auth = new AuthStorage(store);
+			const oauth = {
+				type: "oauth" as const,
+				access: "initial",
+				refresh: "same-refresh",
+				email: "user@example.com",
+				expires: Date.now() + 3600_000,
+			};
+			await auth.set(provider, previous ? { ...oauth, origin: previous } : oauth);
+			const { id } = store.listAuthCredentials(provider)[0]!;
+			const claim = store.claimOAuthRefreshLease(id, oauth.refresh, true, "fixture", Date.now(), 60_000);
+			if (claim.kind !== "claimed") throw new Error("Expected a refresh lease");
+			const rebound = { ...oauth, origin: other, access: "new-login" };
+			await auth.set(provider, rebound);
+			expect(store.listAuthCredentials(provider)[0]?.id).toBe(id);
+			expect(store.completeOAuthRefreshLease(claim.lease, { ...claim.credential, access: "stale" })).toBe(false);
+			expect(store.getOAuth(provider, origin)).toBeNull();
+			expect(store.listAuthCredentials(provider).map(row => row.credential)).toEqual([rebound]);
+		});
+	}
 
 	test("duplicate imports cannot strip or redirect a saved binding", async () => {
 		const auth = new AuthStorage(store);

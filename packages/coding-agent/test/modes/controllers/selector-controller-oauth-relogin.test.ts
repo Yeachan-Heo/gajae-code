@@ -27,10 +27,7 @@ describe("SelectorController OAuth re-login", () => {
 			} as unknown as ConstructorParameters<typeof SelectorController>[0]);
 			await controller.showOAuthSelector("login", "anthropic", { manualCode: true });
 		}
-		expect(calls).toStrictEqual([
-			{ provider: "anthropic", options: { manualCode: true, baseUrl } },
-			{ provider: "anthropic", options: { manualCode: true } },
-		]);
+		expect(calls).toStrictEqual([{ provider: "anthropic", options: { manualCode: true, baseUrl } }]);
 	});
 
 	it("should handle already-purged disabled credential as successful cleanup", async () => {

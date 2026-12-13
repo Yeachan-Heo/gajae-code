@@ -4679,7 +4679,7 @@ export class AuthStorage {
 			/** onPrompt is required for some providers (github-copilot, OpenAI code provider) */
 			onPrompt: (prompt: OAuthPrompt) => Promise<string>;
 		},
-		options: OAuthLoginOptions & { baseUrl?: string } = {},
+		options: OAuthLoginOptions & { baseUrl: string },
 	): Promise<void> {
 		// This is only a status check; it never saves credentials.
 		if (provider === "opencodex") {
@@ -4687,7 +4687,7 @@ export class AuthStorage {
 			return;
 		}
 		// Capture the approved API destination before any provider callback runs.
-		const { baseUrl } = options;
+		const baseUrl = options?.baseUrl;
 		if (typeof baseUrl !== "string") throw new Error("Sign-in requires an approved API base URL");
 		const binding = { origin: requireCredentialOrigin(baseUrl) };
 		let credentials: OAuthCredentials;
@@ -9230,14 +9230,6 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	completeOAuthRefreshLease(lease: OAuthRefreshLease, credential: OAuthCredential): boolean {
-		const serialized = serializeCredential(
-			this.#withStatement(
-				"SELECT provider FROM auth_credentials WHERE id = ?",
-				statement => statement.get(lease.credentialId) as { provider?: string } | undefined,
-			)?.provider ?? "",
-			credential,
-		);
-		if (!serialized) return false;
 		const complete = this.#db.transaction(() => {
 			const leaseRow = this.#withStatement(
 				"SELECT owner, token_fingerprint FROM oauth_refresh_leases WHERE credential_id = ?",
@@ -9246,17 +9238,17 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			);
 			if (leaseRow?.owner !== lease.owner || leaseRow.token_fingerprint !== lease.tokenFingerprint) return false;
 			const row = this.#withStatement(
-				"SELECT data FROM auth_credentials WHERE id = ? AND disabled_cause IS NULL",
-				statement => statement.get(lease.credentialId) as { data?: string } | undefined,
+				"SELECT id, provider, credential_type, data, disabled_cause, identity_key, revision FROM auth_credentials WHERE id = ? AND disabled_cause IS NULL",
+				statement => statement.get(lease.credentialId) as AuthRow | undefined,
 			);
-			if (
-				!row ||
-				crypto
-					.createHash("sha256")
-					.update((JSON.parse(row.data ?? "{}") as { refresh?: string }).refresh ?? "")
-					.digest("hex") !== lease.tokenFingerprint
-			)
-				return false;
+			if (!row) return false;
+			// Re-signing in can change the approved destination without rotating the refresh token.
+			const current = deserializeCredential(row);
+			if (current?.type !== "oauth" || current.origin !== credential.origin) return false;
+			if (typeof current.refresh !== "string") return false;
+			if (crypto.createHash("sha256").update(current.refresh).digest("hex") !== lease.tokenFingerprint) return false;
+			const serialized = serializeCredential(row.provider, credential);
+			if (!serialized) return false;
 			this.#updateStmt.run(serialized.credentialType, serialized.data, serialized.identityKey, lease.credentialId);
 			this.#withStatement("DELETE FROM oauth_refresh_leases WHERE credential_id = ? AND owner = ?", statement => {
 				statement.run(lease.credentialId, lease.owner);

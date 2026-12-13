@@ -972,6 +972,19 @@ describe("SDK secure-local authorization controls", () => {
 		expect(device.methods.apiKey).toBeUndefined();
 	});
 
+	it("keeps status available but rejects sign-in without a known destination", async () => {
+		const destination = spyOn(session.modelRegistry, "getCredentialBaseUrl").mockReturnValue(undefined);
+		const login = spyOn(auth, "login").mockResolvedValue(undefined);
+		restore.push(
+			() => destination.mockRestore(),
+			() => login.mockRestore(),
+		);
+		const provider = "anthropic";
+		expect(providerStatus(await controls.execute("auth.status", { provider })).provider).toBe(provider);
+		await expect(controls.execute("auth.start", { provider })).rejects.toThrow("Authorization operation failed");
+		expect(login).not.toHaveBeenCalled();
+	});
+
 	it("passes built-in prompt metadata and progress, labels extension prompts, and marks the code fallback", async () => {
 		registerOAuthProvider({
 			id: "sdk-auth-extension",
@@ -1010,9 +1023,12 @@ describe("SDK secure-local authorization controls", () => {
 		await controls.execute("auth.cancel", { flowId: manual.id });
 		await settled("anthropic");
 
+		const baseUrl = "https://extension.example/v1";
+		const destination = spyOn(session.modelRegistry, "getCredentialBaseUrl").mockReturnValue(baseUrl);
+		restore.push(() => destination.mockRestore());
 		const extension = flow(await controls.execute("auth.start", { provider: "sdk-auth-extension" }));
 		const extensionPrompt = await observe(controls, extension.id, state => state.status === "waiting");
-		expect(login.mock.calls[2]?.[2]).not.toHaveProperty("baseUrl");
+		expect(login.mock.calls[2]?.[2]).toEqual({ manualCode: false, baseUrl });
 		expect(extensionPrompt.prompt).toEqual({
 			id: promptId(extensionPrompt),
 			message: "Enter the authorization answer supplied by the provider",
