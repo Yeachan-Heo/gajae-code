@@ -3220,8 +3220,12 @@ type SessionAdmissionEntry = {
 	continuationCapability?: symbol;
 };
 
+// Identity fences coordinator writes and input admission. Only holders of an old
+// generation retain its refusal reason; the session keeps no transition history.
+type CoordinatorPersistGeneration = { invalidatedByAutoCompaction: boolean };
+
 type SuccessorSessionAdmission = {
-	generation: number;
+	generation: CoordinatorPersistGeneration;
 	sessionId: string | undefined;
 	capability: symbol;
 	active: boolean;
@@ -5586,7 +5590,11 @@ export class AgentSession {
 	 * is checked by the caller and is intentionally narrower than the general
 	 * successor-hook context.
 	 */
-	#assertExternalSessionIngress(options?: { allowTrackedSuccessor?: boolean; allowCancelAndSubmit?: boolean }): void {
+	#assertExternalSessionIngress(options?: {
+		allowTrackedSuccessor?: boolean;
+		allowCancelAndSubmit?: boolean;
+		submissionGeneration?: CoordinatorPersistGeneration;
+	}): void {
 		this.#assertSessionAdmissionOpen();
 		if (this.#cancelAndSubmitInProgress && options?.allowCancelAndSubmit !== true) {
 			throw Object.assign(new AgentBusyError("Cannot submit work while cancel-and-submit is in progress."), {
@@ -5599,18 +5607,19 @@ export class AgentSession {
 		) {
 			throw this.#transitionBusyError(
 				`Cannot submit work while ${this.#sessionTransitionKind ?? "a handoff"} is in progress.`,
+				options?.submissionGeneration,
 			);
 		}
 	}
 
-	#transitionBusyError(message: string, submissionGeneration?: number): AgentBusyError {
-		// An entire compaction can fit inside an async acceptance callback. Attribute a
-		// stale submission only to the exact generation invalidated by that transition.
-		const invalidatedByCompaction =
-			submissionGeneration !== undefined &&
-			submissionGeneration === this.#autoCompactionInvalidatedGeneration &&
-			this.#coordinatorPersistGeneration === submissionGeneration + 1;
-		return this.isAutoCompactionBlockingInput || invalidatedByCompaction
+	#transitionBusyError(message: string, submissionGeneration?: CoordinatorPersistGeneration): AgentBusyError {
+		// A handoff and its fallback can both finish during one preflight. The first
+		// invalidation owns the refusal even if another transition is already active.
+		const automatic =
+			submissionGeneration && submissionGeneration !== this.#coordinatorPersistGeneration
+				? submissionGeneration.invalidatedByAutoCompaction
+				: this.isAutoCompactionBlockingInput;
+		return automatic
 			? new AutoCompactionBusyError(message)
 			: Object.assign(new AgentBusyError(message), { code: "busy" });
 	}
@@ -5646,7 +5655,7 @@ export class AgentSession {
 	 * exposes an unowned history rewrite.
 	 */
 	#sessionTransitionKind: string | undefined;
-	#autoCompactionInvalidatedGeneration: number | undefined;
+	#automaticMaintenanceActive = false;
 	/** Counts context clears, so a row holds back only for the clear it arrived during. */
 	#contextClearGeneration = 0;
 	/** Holds new deliveries while a clear settles on a history and reconnects the persisting event processor. */
@@ -5675,7 +5684,7 @@ export class AgentSession {
 	#resolveSessionTransitionCompletion: (() => void) | undefined;
 	#queuedDeliveryPendingWhileTransition = false;
 	#deferredAutoContinueDuringTransition: (() => void) | undefined;
-	#coordinatorPersistGeneration = 0;
+	#coordinatorPersistGeneration: CoordinatorPersistGeneration = { invalidatedByAutoCompaction: false };
 	#coordinatorRescopeBarrier: Promise<void> | undefined;
 	#releaseCoordinatorRescopeBarrier: (() => void) | undefined;
 	#coordinatorRescopeMoveId: string | undefined;
@@ -5738,6 +5747,11 @@ export class AgentSession {
 		this.#coordinatorRescopeBarrier = undefined;
 	}
 
+	#advanceCoordinatorPersistGeneration(automatic = false): void {
+		this.#coordinatorPersistGeneration.invalidatedByAutoCompaction = automatic;
+		this.#coordinatorPersistGeneration = { invalidatedByAutoCompaction: false };
+	}
+
 	#beginSessionTransition(kind: string, autoTriggered = false): void {
 		if (this.#cancelAndSubmitInProgress) {
 			throw Object.assign(new AgentBusyError(`Cannot start ${kind} during cancel-and-submit.`), { code: "busy" });
@@ -5768,10 +5782,7 @@ export class AgentSession {
 			this.#btwPrefixScopes = new WeakMap();
 			this.#sessionTransitionCommitted = false;
 			this.#sessionTransitionKind = kind;
-			this.#autoCompactionInvalidatedGeneration =
-				kind === "auto-compaction" || (kind === "handoff" && autoTriggered)
-					? this.#coordinatorPersistGeneration
-					: undefined;
+			this.#automaticMaintenanceActive = kind === "auto-compaction" || (kind === "handoff" && autoTriggered);
 			this.#sessionClaimTransition = claimTransition;
 			// Refusals after this point (the transition's own abort included) bound its settle.
 			this.#transitionRefusalFloor = this.#deferredRefusalSequence;
@@ -5786,7 +5797,7 @@ export class AgentSession {
 				this.#btwAbortController.abort(new Error("The /btw session was retired."));
 				this.#btwAbortController = new AbortController();
 			}
-			this.#coordinatorPersistGeneration += 1;
+			this.#advanceCoordinatorPersistGeneration(this.#automaticMaintenanceActive);
 			this.#wakeFollowUpReservationTransitionWaiters();
 		} catch (error) {
 			// A throw past the claim-set transition must not leave its count open: an open count keeps
@@ -5936,6 +5947,7 @@ export class AgentSession {
 			logger.warn("Session claim settle failed at transition end", { error: String(error) });
 		}
 		this.#sessionTransitionKind = undefined;
+		this.#automaticMaintenanceActive = false;
 		this.#sessionTransitionCommitted = false;
 		const resolveCompletion = this.#resolveSessionTransitionCompletion;
 		this.#resolveSessionTransitionCompletion = undefined;
@@ -6206,12 +6218,11 @@ export class AgentSession {
 							this.#activeSessionAdmission !== entry ||
 							this.#sessionAdmissionClosing ||
 							this.#sessionAdmissionClosed ||
-							this.#sessionTransitionKind !== undefined ||
-							this.#handoffTransitionActive ||
 							this.#isDisposed
 						) {
 							throw this.#sessionAdmissionBusyError();
 						}
+						this.#assertPromptTransitionOpen();
 					}
 					return await body({ release });
 				});
@@ -7115,7 +7126,7 @@ export class AgentSession {
 			]);
 			this.#bindPendingAgentEndToRescopeBarrier();
 			await this.#drainUnbarrieredCoordinatorPersists();
-			this.#coordinatorPersistGeneration += 1;
+			this.#advanceCoordinatorPersistGeneration();
 			const moveId = crypto.randomUUID();
 			this.#coordinatorRescopeMoveId = moveId;
 			await prepareCoordinatorRuntimeStateRescope({
@@ -9374,7 +9385,12 @@ export class AgentSession {
 	#coordinatorToolObservations = new WeakMap<object, CoordinatorToolObservation>();
 	#agentEventAdmission = new WeakMap<
 		object,
-		{ scope?: AttemptScope; sdkRunToken?: string; persistGeneration: number; persistBarrier?: Promise<void> }
+		{
+			scope?: AttemptScope;
+			sdkRunToken?: string;
+			persistGeneration: CoordinatorPersistGeneration;
+			persistBarrier?: Promise<void>;
+		}
 	>();
 	/** Extension handlers cannot mutate or replace the Agent-claimed run owner. */
 	#terminalOwnerByExtensionEvent = new WeakMap<object, AgentTerminalOwnerContext>();
@@ -14096,7 +14112,7 @@ export class AgentSession {
 			this.#sdkTerminalPublications.clear();
 			// Invalidate every coordinator event admitted before disposal. Handlers may
 			// still unwind, but their captured generation can no longer enqueue a write.
-			this.#coordinatorPersistGeneration += 1;
+			this.#advanceCoordinatorPersistGeneration();
 			this.#wakeFollowUpReservationTransitionWaiters();
 			this.#resetSessionRecapTurn();
 			this.#disposeAbortController.abort();
@@ -17161,7 +17177,7 @@ export class AgentSession {
 
 	/** Only automatic maintenance owns this fence, never manual compaction or handoff. */
 	get isAutoCompactionBlockingInput(): boolean {
-		return this.#sessionTransitionKind !== undefined && this.#autoCompactionInvalidatedGeneration !== undefined;
+		return this.#automaticMaintenanceActive;
 	}
 
 	/** Whether manual or automatic compaction is currently running. */
@@ -21852,7 +21868,10 @@ export class AgentSession {
 				await awaitPromptInvocationPreflight(this.#selectionFenceTail, admissionSignal);
 			}
 			const assertPreflightStillOpen = () => {
-				this.#assertExternalSessionIngress({ allowTrackedSuccessor: trackedSuccessorAdmission });
+				this.#assertExternalSessionIngress({
+					allowTrackedSuccessor: trackedSuccessorAdmission,
+					submissionGeneration: submissionTransitionGeneration,
+				});
 				if (
 					(this.#sessionTransitionKind !== undefined ||
 						this.#coordinatorPersistGeneration !== submissionTransitionGeneration) &&

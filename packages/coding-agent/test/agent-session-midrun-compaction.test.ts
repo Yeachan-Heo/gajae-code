@@ -8,6 +8,7 @@ import {
 	type StreamFn,
 	setAgentTerminalOwnerContext,
 } from "@gajae-code/agent-core";
+import * as compactionModule from "@gajae-code/agent-core/compaction";
 
 import type { AssistantMessage, Model, StopReason } from "@gajae-code/ai";
 
@@ -639,6 +640,76 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 		expect(addToHistory).not.toHaveBeenCalled();
 		expect(updatePendingMessagesDisplay).not.toHaveBeenCalled();
 		expect(session.queuedMessageCount).toBe(0);
+	});
+
+	for (const automatic of [true, false]) {
+		it(`preserves the first ${automatic ? "automatic" : "manual"} handoff refusal across compaction in SDK preflight`, async () => {
+			await preseed();
+			const { actions, showError, addToHistory, updatePendingMessagesDisplay } = captureTerminal();
+			// Exercise both real transitions, replacing only the handoff model call.
+			const generate = vi.spyOn(compactionModule, "generateHandoff").mockResolvedValue("");
+			try {
+				if (automatic) session.settings.set("compaction.strategy", "handoff");
+				const options = {
+					deliverAs: "steer" as const,
+					sdkRunCapability: createSdkRunCapability("steer"),
+					onPreflightAcceptCommit: async () => {
+						if (!automatic) await session.handoff();
+						await session.runIdleCompaction();
+					},
+				};
+				const message = "Cannot submit queued input while a session state transition is in progress.";
+				await expect(Promise.resolve(actions.sendUserMessage("remote", options))).rejects.toMatchObject({
+					code: "busy",
+					message,
+				});
+				expect(generate).toHaveBeenCalledTimes(1);
+				expect(events.find(event => event.type === "auto_compaction_end")).toMatchObject({
+					action: "context-full",
+					aborted: false,
+				});
+				if (automatic) expect(showError).not.toHaveBeenCalled();
+				else expect(showError).toHaveBeenCalledWith(`Extension sendUserMessage failed: ${message}`);
+				expect(addToHistory).not.toHaveBeenCalled();
+				expect(updatePendingMessagesDisplay).not.toHaveBeenCalled();
+				expect(session.queuedMessageCount).toBe(0);
+			} finally {
+				generate.mockRestore();
+			}
+		});
+	}
+
+	it("keeps an SDK refusal silent when idle compaction overtakes delegation recovery", async () => {
+		await preseed();
+		const { actions, showError, addToHistory, addMessageToChat } = captureTerminal();
+		const recovering = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const refresh = vi
+			.spyOn(session, "refreshBaseSystemPrompt")
+			.mockRejectedValueOnce(new Error("initial sync failed"))
+			.mockImplementationOnce(() => {
+				recovering.resolve();
+				return release.promise;
+			});
+		try {
+			await expect(session.syncEagerDelegation()).rejects.toThrow("initial sync failed");
+			const options = { sdkRunCapability: createSdkRunCapability("prompt"), onPreflightAccepted: vi.fn() };
+			const send = Promise.resolve(actions.sendUserMessage("remote", options)).catch(error => error);
+			await recovering.promise;
+			const maintenance = session.runIdleCompaction();
+			release.resolve();
+			const [refusal] = await Promise.all([send, maintenance]);
+			expect(refusal).toMatchObject({ code: "busy" });
+			expect(compactionReasons()).toEqual(["idle"]);
+			expect(showError).not.toHaveBeenCalled();
+			expect(options.onPreflightAccepted).not.toHaveBeenCalled();
+			expect(addToHistory).not.toHaveBeenCalled();
+			expect(addMessageToChat).not.toHaveBeenCalled();
+			expect(streamCallCount).toBe(0);
+		} finally {
+			release.resolve();
+			refresh.mockRestore();
+		}
 	});
 
 	for (const autoTriggered of [true, false]) {
