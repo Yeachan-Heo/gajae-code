@@ -14,6 +14,7 @@ import {
 	type CreateAgentSessionOptions,
 	type CreateAgentSessionResult,
 	createAgentSession,
+	getSessionMessageEntryId,
 } from "@gajae-code/coding-agent/sdk";
 import { getAgentDir, setAgentDir } from "@gajae-code/utils";
 import { DesktopHost } from "../src/host";
@@ -231,4 +232,29 @@ test("a queued input whose turn waits for a background job is delivered with the
 	expect(h.receipts("queued").at(-1)?.error).toBeUndefined();
 	expect(h.completions()).toEqual([]);
 	expect(h.sdk().isAwaitingJobs).toBe(true);
+}, 30_000);
+
+test("an edited prompt whose turn waits for a background job is delivered", async () => {
+	const h = await fixture({ launchAt: 2 });
+	await h.call("prompt", { sessionId: h.session.id, text: "first" }, "first");
+	const message = h.sdk().messages.findLast(item => item.role === "user");
+	const entryId = message && getSessionMessageEntryId(message);
+	if (!entryId) throw new Error("Missing persisted prompt entry");
+
+	await h.call("prompt", { sessionId: h.session.id, editEntryId: entryId, text: "build it instead" }, "edit");
+
+	expect(h.endings).toEqual(["completed:-", "paused:awaited_jobs"]);
+	expect(h.receipts("edit").map(receipt => receipt.disposition)).toEqual(["pending", "accepted", "completed"]);
+	expect(h.receipts("edit").at(-1)?.error).toBeUndefined();
+	// Only the first prompt's own answer was a finished task.
+	expect(h.completions()).toHaveLength(1);
+	expect(h.sdk().isAwaitingJobs).toBe(true);
+
+	h.finishJob("EXACT-ONCE-OUTCOME");
+	await until(() => h.calls.length === 3, "the turn the job's result starts");
+	await until(() => h.endings.length === 3, "that turn's end");
+	await h.sdk().waitForIdle();
+	expect(h.calls[2]?.match(/EXACT-ONCE-OUTCOME/g)).toHaveLength(1);
+	expect(h.calls[2]).toContain("build it instead");
+	expect(h.completions()).toHaveLength(1);
 }, 30_000);
