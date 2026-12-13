@@ -147,6 +147,10 @@ export function clearInteractiveActivityLoaders(
 	ctx.retryEscapePrimed = false;
 }
 
+// The global interrupt listener runs before editor dispatch. Only the installed
+// callback of a still-mounted manual command can override maintenance cancellation.
+export const manualCommandEscapeHandlers = new WeakSet<() => void>();
+
 export function suspendInteractiveActivityIndicator(ctx: {
 	loadingAnimation?: Loader;
 	statusContainer?: PartialActivityStatusContainer;

@@ -19143,6 +19143,7 @@ export class AgentSession {
 				const eagerTodoPrelude =
 					!busySubmission && !hasPendingUserDirective ? this.#createEagerTodoPrelude(text) : undefined;
 				const workflowIntentDiff = buildWorkflowIntentDiff(text) ?? undefined;
+				let skillQueued = false;
 				const skillOptions: SkillInvocationOptions = {
 					holdAwaitedJobs: options?.holdAwaitedJobs,
 					...(options?.onPreflightAccepted ? { onPreflightAccepted: options.onPreflightAccepted } : {}),
@@ -19165,14 +19166,18 @@ export class AgentSession {
 					promptPrelude: {
 						...(eagerTodoPrelude ? { eagerTodoPrelude } : {}),
 						...(workflowIntentDiff ? { workflowIntentDiff } : {}),
+						onQueued: () => {
+							skillQueued = true;
+						},
 					},
 				};
 				if (!options?.inputRewritten) this.#userPromptSkillInvocations.add(skillOptions);
 				await this.invokeSkill(invocation.skill.name, invocation.args, skillOptions);
 				// Preserve plan-mode enforcement for inline skill invocations (review P2 #7321).
 				// A queued (followUp/steer) skill has not run yet; the last assistant message belongs to the
-				// active predecessor turn, so enforcing here would judge the wrong turn.
-				if (!options?.synthetic && !options?.streamingBehavior) {
+				// active predecessor turn, so enforcing here would judge the wrong turn. A follow-up sent
+				// while idle runs at once and is enforced like any other prompt.
+				if (!options?.synthetic && !skillQueued) {
 					await this.#enforcePlanModeToolDecision();
 				}
 				return;

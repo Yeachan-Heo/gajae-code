@@ -17,6 +17,7 @@ import {
 	type ComposerSubmissionOptions,
 	canApplyComposerSubmission,
 	type InteractiveModeContext,
+	manualCommandEscapeHandlers,
 	type SubmittedUserInput,
 	stopInteractiveActivityIndicator,
 } from "../../modes/types";
@@ -716,6 +717,12 @@ export class InputController {
 				// into a full workflow/session abort while the agent is streaming.
 				this.#resetEscapeGestures();
 				return undefined;
+			}
+			const commandEscape = this.ctx.editor.onEscape;
+			if (commandEscape && manualCommandEscapeHandlers.has(commandEscape)) {
+				this.#resetEscapeGestures();
+				commandEscape();
+				return { consume: true };
 			}
 			if (
 				this.#handleCancellableWorkEscape({
@@ -2366,6 +2373,7 @@ export class InputController {
 
 		// The input hook can outlast the stream. Like Enter, opt into rejection if
 		// Esc cancels the fresh prompt before admission, without rerunning the hook.
+		// Another prompt may not be streaming yet: stay a follow-up, so this one queues behind it.
 		this.ctx.editor.addToHistory(text);
 		this.#clearFollowUpComposer(draft, pendingImages);
 		let accepted = false;
@@ -2374,14 +2382,18 @@ export class InputController {
 				text,
 				() =>
 					this.ctx.session.prompt(text, {
+						streamingBehavior: "followUp",
 						images,
+						followUpQueuePolicy: "sequential",
 						...(rewrittenSkillCandidate ? { inputRewritten: true } : {}),
+						onPendingSubmissionChange: () => this.#refreshPendingSubmissions(),
 						onPreflightAccepted: () => {
 							accepted = true;
 						},
 					}),
 				{ imageCount: images?.length ?? 0 },
 			);
+			this.#refreshPendingSubmissions();
 		} catch (error) {
 			if (!accepted && error instanceof Error && error.name === "PromptPreflightCancelledError") {
 				if (

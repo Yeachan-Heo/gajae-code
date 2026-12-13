@@ -1313,10 +1313,17 @@ describe("InputController keybinding setup", () => {
 		await controller.handleFollowUp();
 
 		expect(ctx.locallySubmittedUserSignatures.has("plain idle submit\u00000")).toBe(true);
+		// Opted into rejection like Enter, if its preflight is cancelled. The queue options apply
+		// when another prompt is on its way but not streaming yet.
 		expect(spies.prompt).toHaveBeenCalledWith("plain idle submit", {
+			streamingBehavior: "followUp",
 			images: undefined,
+			followUpQueuePolicy: "sequential",
+			onPendingSubmissionChange: expect.any(Function),
 			onPreflightAccepted: expect.any(Function),
 		});
+		// It may have been queued, so the pending list is drawn again.
+		expect(spies.updatePendingMessagesDisplay).toHaveBeenCalledTimes(1);
 	});
 
 	it("removes the signature when an idle follow-up submission rejects", async () => {
