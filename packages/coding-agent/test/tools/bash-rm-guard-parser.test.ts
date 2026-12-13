@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -9,6 +9,45 @@ const sessionRoot = `${home}/work/repo`;
 const options = { home, sessionRoot, cwd: "/tmp", env: { HOME: home }, platform: "linux" as const };
 
 describe("recursive deletion preflight (parser only)", () => {
+	it("bounds both brace recursion and products across quoted parts", () => {
+		const six = "{a,b}".repeat(6);
+		expect(checkRecursiveDeletion(`rm -r build/${six}`, options).block).toBe(false);
+		expect(checkRecursiveDeletion(`rm -r build/${six}{c,d}`, options).block).toBe(true);
+		expect(checkRecursiveDeletion(`rm -r build/${six}'-'{c,d}`, options).block).toBe(true);
+	});
+
+	it("refuses an indeterminate find action but permits a known read-only action", () => {
+		expect(checkRecursiveDeletion('find "$HOME" "$(printf %s -print)"', options).block).toBe(true);
+		expect(checkRecursiveDeletion('find "$HOME" -print', options).block).toBe(false);
+	});
+
+	it.each(["-H", "--set-home", "-nH -u example"])("invalidates only the child HOME for sudo %s", flags => {
+		const local = { ...options, env: { HOME: "/tmp/build" } };
+		expect(checkRecursiveDeletion(`sudo ${flags} sh -c 'rm -r "$HOME"'`, local).block).toBe(true);
+		expect(checkRecursiveDeletion(`sudo ${flags} true; rm -r "$HOME"`, local).block).toBe(false);
+	});
+
+	it("matches directory aliases by device and inode but retains distinct case siblings", () => {
+		const cwd = process.platform === "win32" ? "C:/guard-fixture" : "/guard-fixture";
+		const local = { cwd, home: path.join(cwd, "Agent"), env: {} };
+		const ids = new Map([
+			[local.home, 10n],
+			[path.join(cwd, "alias"), 10n],
+			[path.join(cwd, "agent"), 11n],
+		]);
+		const stat = spyOn(fs, "lstatSync").mockImplementation(((file: fs.PathLike) => ({
+			dev: 1n,
+			ino: ids.get(String(file)) ?? 0n,
+			isDirectory: () => true,
+		})) as typeof fs.lstatSync);
+		try {
+			expect(checkRecursiveDeletion("rm -r alias", local).block).toBe(true);
+			expect(checkRecursiveDeletion("rm -r agent", local).block).toBe(false);
+		} finally {
+			stat.mockRestore();
+		}
+	});
+
 	it.each([
 		"mv -Tf /tmp/home-link /tmp/alias && rm -rf /tmp/alias/agent",
 		"find /tmp -maxdepth 0 -exec sh -c 'rm -rf /home/agent' \\;",
