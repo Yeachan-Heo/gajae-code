@@ -2622,6 +2622,24 @@ describe("rule:// emitted command keeps its operand under a second parse", () =>
 		}
 	});
 
+	it.skipIf(!symlinkSupported)("refuses braces in a canonical rule env path before Bash execution", async () => {
+		const parent = await mkdtemp(path.join(tmpdir(), "bash-rule-env-braces-"));
+		try {
+			const fixture = await writeFixture(parent, "proj{a,b}");
+			const cwd = path.join(parent, "current");
+			await symlink(fixture.authorized, cwd);
+			setActiveRules([ruleFor("deploy", path.join(cwd, ".agent", "rules", "deploy.md"))]);
+			const tool = createAgentDirBashTool(cwd, path.join(parent, "agent"), path.join(parent, "settings-agent"));
+			await expect(
+				tool.execute("rule-env-braces", { command: 'eval printf "%s" "$RULE"', env: { RULE: "rule://deploy" } }),
+			).rejects.toThrow(/brace.*env value/);
+		} finally {
+			resetActiveRulesForTests();
+			await disposeAllShellSessions();
+			await rm(parent, { recursive: true, force: true });
+		}
+	});
+
 	it("refuses every second-parse form, in every special root", async () => {
 		let cases = 0;
 		for (const rootName of SPECIAL_ROOTS) {

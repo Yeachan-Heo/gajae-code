@@ -1247,10 +1247,10 @@ export async function expandInternalUrls(command: string, options: InternalUrlEx
 			// which names the same file and needs no escaping inside quotes.
 			replacement = windowsDataValueSpelling(resolvedPath);
 			// Shell quoting here would become literal data. A symlink's physical
-			// path can introduce a pattern even when the original path had none.
-			if (scheme === "rule" && /[*?[]/.test(replacement)) {
+			// path can introduce a glob or braces that eval would expand on reparse.
+			if (scheme === "rule" && /[*?[{}]/.test(replacement)) {
 				throw new ToolError(
-					`rule:// URL resolved to a path containing a glob metacharacter and cannot be expanded in an env value. ${RULE_READ_ALTERNATIVE}`,
+					`rule:// URL resolved to a path containing a glob metacharacter or brace and cannot be expanded in an env value. ${RULE_READ_ALTERNATIVE}`,
 				);
 			}
 			// A value that is only a bare URL carries whatever the path holds; a value
