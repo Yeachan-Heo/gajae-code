@@ -76,8 +76,6 @@ export interface SkillPromptDetails {
 	path: string;
 	args?: string;
 	lineCount: number;
-	/** Persisted only for an explicit user invocation, not for tool or hook messages. */
-	invocationOrigin?: "user";
 	subskillActivation?: LoadedSubskillActivation;
 	subskillActivationSet?: LoadedSubskillActivation[];
 	/** Internal: tag used by AgentSession to remove the pending-display chip
@@ -89,11 +87,9 @@ export interface SkillPromptDetails {
 	__pendingDisplayTag?: string;
 }
 
-// The input envelope is never persisted. Separately, the append token survives
-// SessionManager adding an observation ID by spreading the details object.
+// Neither identity is serializable. Only the entry writer records provenance.
 const explicitUserSkillPrompts = new WeakSet<object>();
-const skillInvocationPersistenceKey = Symbol("skill invocation persistence");
-const skillInvocationPersistenceToken = {};
+const explicitSkillAppends = new WeakSet<object>();
 
 /** @internal Build the envelope for an explicit TUI or SDK skill dispatch. */
 export function createExplicitUserSkillPrompt(content: CustomMessage["content"], details: SkillPromptDetails) {
@@ -115,13 +111,15 @@ export function isExplicitUserSkillPrompt(message: object): boolean {
 
 /** @internal Snapshot skill details and hand provenance to SessionManager for this append only. */
 export function prepareSkillPromptDetailsForPersistence(details: unknown, explicitUserSkill: boolean): unknown {
-	if (!details || typeof details !== "object") return details;
-	if (Array.isArray(details)) return [...details];
-	const prepared: Record<PropertyKey, unknown> = { ...details };
-	// A custom serializer must not recreate the reserved field after it is stripped.
-	delete prepared.toJSON;
-	if (explicitUserSkill) prepared[skillInvocationPersistenceKey] = skillInvocationPersistenceToken;
+	if (!explicitUserSkill || !details || typeof details !== "object" || Array.isArray(details)) return details;
+	const prepared = { ...details };
+	explicitSkillAppends.add(prepared);
 	return prepared;
+}
+
+/** @internal Consume the authorization before the writer copies or sanitizes details. */
+export function consumeExplicitSkillAppend(details: unknown): boolean {
+	return typeof details === "object" && details !== null && explicitSkillAppends.delete(details);
 }
 
 /** Sentinel value for `AssistantMessage.errorMessage` indicating that the abort
@@ -161,19 +159,15 @@ export function readPendingDisplayTag(details: unknown): string | undefined {
  *  change — unrelated future payload fields are never silently dropped. */
 export const INTERNAL_DETAILS_FIELDS = ["__pendingDisplayTag", "ownedCompletions"] as const;
 
-/** Remove transient fields and persist only runtime-authorized skill provenance. */
+/** Remove transient fields without changing extension-defined metadata. */
 export function stripInternalDetailsFields<T>(details: T | undefined): T | undefined {
 	if (details == null || typeof details !== "object") return details;
-	const obj = details as Record<PropertyKey, unknown>;
-	const authorized = obj[skillInvocationPersistenceKey] === skillInvocationPersistenceToken;
-	if (!authorized && !("invocationOrigin" in obj) && !INTERNAL_DETAILS_FIELDS.some(key => key in obj)) return details;
+	const obj = details as Record<string, unknown>;
+	if (!INTERNAL_DETAILS_FIELDS.some(key => key in obj)) return details;
 	const cleaned = { ...obj };
 	for (const key of INTERNAL_DETAILS_FIELDS) {
 		delete cleaned[key];
 	}
-	delete cleaned[skillInvocationPersistenceKey];
-	if (authorized) cleaned.invocationOrigin = "user";
-	else delete cleaned.invocationOrigin;
 	return cleaned as T;
 }
 

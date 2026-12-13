@@ -197,20 +197,22 @@ describe("fresh-audit evidence bundle", () => {
 		const first = { type: "image" as const, data: PNG_A.replace(/=+$/, ""), mimeType: "image/png" };
 		const second = { ...first, data: PNG_B };
 		const args = 'match [image 8], then [image 2], [image 8], source="notes/[image 3]" [image 4] [image 5] [image 6]';
-		const invocation = { name: "demo", args, invocationOrigin: "user" };
+		const invocation = { name: "demo", args };
+		const stamp = { skillInvocation: "explicit-user-v1" } as const;
 		const requests = extractUserRequests([
 			skillEntry({ name: "legacy", args }),
-			skillEntry({ __proto__: { invocationOrigin: "user" }, name: "inherited", args }),
-			skillEntry({ ...invocation, invocationOrigin: "agent" }),
-			skillEntry({ ...invocation, invocationOrigin: true }),
-			skillEntry(invocation, { attribution: "agent" }),
-			skillEntry(invocation, { attribution: undefined }),
-			skillEntry(invocation, { customType: "handoff" }),
-			skillEntry(null),
-			skillEntry({ args: "missing name", invocationOrigin: "user" }),
-			skillEntry({ ...invocation, name: "not a command" }),
-			skillEntry({ ...invocation, args: { goal: "not an argument string" } }),
+			skillEntry({ ...invocation, ...stamp, invocationOrigin: "user" }),
+			Object.setPrototypeOf(skillEntry(invocation), stamp),
+			{ ...skillEntry(invocation), skillInvocation: "user" } as unknown as CustomMessageEntry,
+			skillEntry(invocation, { ...stamp, attribution: "agent" }),
+			skillEntry(invocation, { ...stamp, attribution: undefined }),
+			skillEntry(invocation, { ...stamp, customType: "handoff" }),
+			skillEntry(null, stamp),
+			skillEntry({ args: "missing name" }, stamp),
+			skillEntry({ ...invocation, name: "not a command" }, stamp),
+			skillEntry({ ...invocation, args: { goal: "not an argument string" } }, stamp),
 			skillEntry(invocation, {
+				...stamp,
 				content: [
 					text("[image 6]"), // The first block is generated text, never an image label.
 					first,
@@ -228,7 +230,7 @@ describe("fresh-audit evidence bundle", () => {
 					{ ...first, mimeType: "text/plain" },
 				],
 			}),
-			skillEntry({ name: "bare", invocationOrigin: "user" }),
+			skillEntry({ name: "bare" }, stamp),
 			entry(user("continue")),
 		]);
 		expect(requests).toEqual({
@@ -256,8 +258,9 @@ describe("fresh-audit evidence bundle", () => {
 			cwd: "/work",
 			entries: [
 				skillEntry(
-					{ name: "demo", args, invocationOrigin: "user" },
+					{ name: "demo", args },
 					{
+						skillInvocation: "explicit-user-v1",
 						content: [{ type: "text", text: "GENERATED_SKILL_BODY" }, { type: "text", text: "[image 2]" }, image],
 					},
 				),

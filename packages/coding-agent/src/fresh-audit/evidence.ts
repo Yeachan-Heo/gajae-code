@@ -419,10 +419,10 @@ function skillRequest(
 	redact?: FreshAuditRedactor,
 ): { text: string; images: ImageContent[] } | undefined {
 	if (entry.customType !== SKILL_PROMPT_MESSAGE_TYPE || entry.attribution !== "user") return;
+	// Legacy hooks could write arbitrary details, but not fields on the entry envelope.
+	if (!Object.hasOwn(entry, "skillInvocation") || entry.skillInvocation !== "explicit-user-v1") return;
 	const details = entry.details as Partial<SkillPromptDetails> | undefined;
 	if (!details || typeof details !== "object" || Array.isArray(details)) return;
-	// Older entries lack provenance and cannot distinguish a user from a tool.
-	if (!Object.hasOwn(details, "invocationOrigin") || details.invocationOrigin !== "user") return;
 	const { name, args } = details;
 	if (typeof name !== "string" || !/^\S+$/.test(name) || (args !== undefined && typeof args !== "string")) return;
 
