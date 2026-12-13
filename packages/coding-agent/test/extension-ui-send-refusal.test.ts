@@ -4,6 +4,7 @@ import type { ExtensionActions, ExtensionUIContext } from "../src/extensibility/
 import { ExtensionUiController } from "../src/modes/controllers/extension-ui-controller";
 import type { InteractiveModeContext } from "../src/modes/types";
 import { createSdkRunCapability } from "../src/sdk/host/sdk-run-capability";
+import { AutoCompactionBusyError } from "../src/session/auto-compaction-busy-error";
 import { ManagedAppendIdentityMismatchError } from "../src/session/internal/managed-session-storage";
 
 /** Initialize the real interactive extension seam against a session that refuses every send. */
@@ -47,15 +48,15 @@ function captureActions(
 
 describe("extension sends on a stuck session", () => {
 	it("keeps ordinary extension refusals visible during compaction", async () => {
-		const busy = new AgentBusyError("Cannot submit work while auto-compaction is in progress.");
+		const busy = new AutoCompactionBusyError("Cannot submit work while auto-compaction is in progress.");
 		const { actions, showError } = captureActions(busy, true);
 		await expect(Promise.resolve(actions.sendUserMessage("go"))).rejects.toBe(busy);
 		expect(showError).toHaveBeenCalledWith(`Extension sendUserMessage failed: ${busy.message}`);
 	});
 
-	it("keeps SDK busy errors visible outside auto-compaction", async () => {
-		const busy = new AgentBusyError("Cannot submit work while a handoff is in progress.");
-		const { actions, showError } = captureActions(busy);
+	it("keeps unrelated SDK busy errors visible even during auto-compaction", async () => {
+		const busy = new AgentBusyError("Agent session admission is busy due to same-session reentrancy.");
+		const { actions, showError } = captureActions(busy, true);
 		const options = { deliverAs: "steer" as const, sdkRunCapability: createSdkRunCapability("remote") };
 		await expect(Promise.resolve(actions.sendUserMessage("go", options))).rejects.toBe(busy);
 		expect(showError).toHaveBeenCalledWith(`Extension sendUserMessage failed: ${busy.message}`);

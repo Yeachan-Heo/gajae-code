@@ -1,3 +1,3 @@
 ### Fixed
 
-- The receiving terminal no longer shows duplicate extension errors for SDK messages refused during automatic compaction. Refused input stays out of prompt history, and the sender still receives the busy response.
+- SDK messages refused by automatic compaction or automatic handoff no longer appear in the receiving terminal's chat or prompt history, even when maintenance starts while the message is waiting. Only the sender sees the busy response.

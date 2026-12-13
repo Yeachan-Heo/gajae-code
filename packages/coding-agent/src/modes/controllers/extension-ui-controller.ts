@@ -1,4 +1,4 @@
-import { AgentBusyError, ThinkingLevel } from "@gajae-code/agent-core";
+import { ThinkingLevel } from "@gajae-code/agent-core";
 import {
 	type Component,
 	Container,
@@ -57,6 +57,7 @@ import { reviseSession } from "../../sdk/revision-controls";
 import { getSdkClientControlOperations, getSessionClientControls } from "../../sdk/session-client-controls";
 import { isSideConversationOperation } from "../../sdk/side-conversation";
 
+import { AutoCompactionBusyError } from "../../session/auto-compaction-busy-error";
 import { bashBackgroundControlError } from "../../session/fold-coordinator";
 import { operatorErrorMessage } from "../../session/operator-error-message";
 import { readSdkRunCapability } from "../../session/sdk-run-capability";
@@ -1624,23 +1625,30 @@ export class ExtensionUiController {
 		if (invalidContentError) return Promise.reject(invalidContentError);
 		// Compute queued BEFORE send: prompt() may flip session.isStreaming synchronously.
 		const queued = Boolean(options?.deliverAs) || this.ctx.session.isStreaming;
-		// Ingress checks this fence synchronously. It may already be gone when catch runs.
-		const blocked = this.ctx.session.isAutoCompactionBlockingInput;
 		const remote =
-			blocked &&
-			options &&
-			"sdkRunCapability" in options &&
-			readSdkRunCapability(options.sdkRunCapability) !== undefined;
-		// Call send first so the busy/queued path finds the session queue populated
-		// (queueSteer/queueFollowUp push synchronously) before refreshing pending display.
-		const send = this.ctx.session.sendUserMessage(content, options);
-		if (!blocked) applyInjectedUserSubmission(this.ctx, { content, queued });
-		void send.catch((err: unknown) => {
-			if (this.#isStopped()) return;
-			// The SDK reports busy to the sender. Ordinary extensions may be fire-and-forget.
-			if (remote && err instanceof AgentBusyError) return;
-			this.ctx.showError(`Extension sendUserMessage failed: ${operatorErrorMessage(err, String(err))}`);
-		});
+			options && "sdkRunCapability" in options && readSdkRunCapability(options.sdkRunCapability) !== undefined;
+		// Maintenance can overtake SDK preflight. Render a fresh prompt before message_start,
+		// not at turn completion. Queued sends resolve at admission instead. Replacement
+		// runs of the same prompt must not add another history entry.
+		let displayed = false;
+		const display = (asQueued: boolean) => {
+			if (displayed || this.#isStopped()) return;
+			displayed = true;
+			applyInjectedUserSubmission(this.ctx, { content, queued: asQueued });
+		};
+		const send = this.ctx.session.sendUserMessage(
+			content,
+			remote ? { ...options, onPromptRunAccepted: () => display(false) } : options,
+		);
+		if (!remote && !this.ctx.session.isAutoCompactionBlockingInput) display(queued);
+		void send
+			.then(remote ? () => display(true) : undefined, (err: unknown) => {
+				if (this.#isStopped()) return;
+				// The SDK reports busy to the sender. Ordinary extensions may be fire-and-forget.
+				if (remote && err instanceof AutoCompactionBusyError) return;
+				this.ctx.showError(`Extension sendUserMessage failed: ${operatorErrorMessage(err, String(err))}`);
+			})
+			.catch(error => logger.warn("Failed to display extension submission feedback", { error: String(error) }));
 		return send;
 	};
 
