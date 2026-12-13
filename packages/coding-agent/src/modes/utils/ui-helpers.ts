@@ -1178,13 +1178,26 @@ export class UiHelpers {
 	async #deliverQueuedMessage(
 		message: CompactionQueuedMessage,
 		canDispatch: () => boolean,
-		cancelLoading: (remaining: string) => void,
+		cancelSkill: (remaining: string | undefined) => void,
 	): Promise<void> {
 		const invocations = parseSkillInvocations(message.text, this.ctx.skillCommands ?? new Map());
 		if (invocations.length === 0) {
 			return this.#deliverQueuedNonSkillMessage(message);
 		}
 
+		const cancelFrom = (index: number) => {
+			if (!canDispatch()) return;
+			if (index === 0) return cancelSkill(message.originalText ?? message.text);
+			if (index === invocations.length) return cancelSkill(undefined);
+			const original = message.originalText && parseSkillInvocations(message.originalText, this.ctx.skillCommands);
+			const source = original && original.length === invocations.length ? original : invocations;
+			cancelSkill(
+				source
+					.slice(index)
+					.map(item => `/${item.commandName} ${item.args}`.trimEnd())
+					.join("\n"),
+			);
+		};
 		const session = this.ctx.session;
 		for (let index = 0; index < invocations.length; index += 1) {
 			if (!canDispatch()) return;
@@ -1197,14 +1210,7 @@ export class UiHelpers {
 			const stillLoading = () => {
 				if (!canDispatch()) return false;
 				if (session.transcriptPromptGeneration === generation) return true;
-				const remaining =
-					index === 0
-						? (message.originalText ?? message.text)
-						: invocations
-								.slice(index)
-								.map(item => `/${item.commandName} ${item.args}`.trimEnd())
-								.join("\n");
-				cancelLoading(remaining);
+				cancelFrom(index);
 				return false;
 			};
 			const handleLoadFailure = (error: unknown) => {
@@ -1253,16 +1259,29 @@ export class UiHelpers {
 							streamingBehavior: message.mode,
 							steerQueuePolicy: this.#compactionSteerQueuePolicy(message),
 						};
-			await session.promptCustomMessage(
-				{
-					customType: SKILL_PROMPT_MESSAGE_TYPE,
-					content: built.message,
-					display: true,
-					details,
-					attribution: "user",
-				},
-				promptOptions,
-			);
+			// An idle skill starts its own preflight. Only its acceptance transfers ownership.
+			let accepted = false;
+			try {
+				await session.promptCustomMessage(
+					{
+						customType: SKILL_PROMPT_MESSAGE_TYPE,
+						content: built.message,
+						display: true,
+						details,
+						attribution: "user",
+					},
+					{
+						...promptOptions,
+						onPreflightAccepted: () => {
+							accepted = true;
+						},
+					},
+				);
+			} catch (error) {
+				if (!(error instanceof Error && error.name === "PromptPreflightCancelledError")) throw error;
+				cancelFrom(accepted ? index + 1 : index);
+				return;
+			}
 		}
 
 		if (canDispatch() && session.isStreaming) {
@@ -1355,6 +1374,7 @@ export class UiHelpers {
 		const returnUnsent = (unsent: CompactionQueuedMessage[]) => {
 			if (!canDispatch()) return;
 			restored = true;
+			if (!unsent.length) return;
 			restorePreflightDraft(this.ctx, {
 				text: unsent.map(message => message.originalText ?? message.text).join("\n\n"),
 			});
@@ -1366,7 +1386,7 @@ export class UiHelpers {
 			await session.collectQueuedMessages(ownedByFlush, () =>
 				this.#deliverQueuedMessage(message, canDispatch, remaining => {
 					const tail = queuedMessages.slice(queuedMessages.indexOf(message) + 1);
-					returnUnsent([{ ...message, originalText: remaining }, ...tail]);
+					returnUnsent(remaining === undefined ? tail : [{ ...message, originalText: remaining }, ...tail]);
 				}),
 			);
 		};

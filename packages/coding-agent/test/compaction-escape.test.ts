@@ -255,6 +255,7 @@ async function runScenario(
 		},
 		isInitialized: true,
 		pendingImages: [],
+		skillCommands: new Map(),
 		compactionQueuedMessages: [],
 		lastEscapeTime: 0,
 		lastComposerClearEscapeTime: 0,
@@ -416,10 +417,11 @@ async function runScenario(
 			}
 			return new InputController(active).handleFollowUp();
 		}
-		if (mode && options.skill) {
+		if (options.skill) {
 			const filePath = temp.join("SKILL.md");
 			await Bun.write(filePath, "---\nname: inspect\ndescription: Inspect\n---\nInspect the attachment.");
-			mode.skillCommands.set("skill:inspect", {
+			const commands = mode?.skillCommands ?? ctx.skillCommands;
+			commands.set("skill:inspect", {
 				name: "inspect",
 				description: "Inspect",
 				filePath,
@@ -451,6 +453,13 @@ async function runScenario(
 			}
 		}
 		if (options.queue) {
+			if (options.drainedPreflight && options.skill) {
+				ctx.compactionQueuedMessages.push({
+					text: "/skill:inspect expanded",
+					originalText: "/skill:inspect raw",
+					mode: options.queue,
+				});
+			}
 			ctx.compactionQueuedMessages.push({
 				text: "prefix: queued during compaction",
 				originalText: "queued during compaction",
@@ -461,14 +470,16 @@ async function runScenario(
 		if (options.drainedPreflight) {
 			// Veto manual compaction so the unchanged history forces fresh preflight.
 			compactRelease.resolve();
-			await prompt;
 			expect(await next).toBe("compaction");
 			expect(ctx.compactionQueuedMessages).toHaveLength(0);
 			press();
+			await prompt;
 			await handback.promise;
 			await session.waitForIdle();
 			await uiHelpers.flushCompactionQueue();
-			expect(text).toBe("queued during compaction");
+			expect(text).toBe(
+				options.skill ? "/skill:inspect raw\n\nqueued during compaction" : "queued during compaction",
+			);
 			expect(session.getQueuedMessageEntries()).toEqual([]);
 			expect(ctx.compactionQueuedMessages).toHaveLength(0);
 			expect(calls).toBe(0);
@@ -722,6 +733,16 @@ test("a post-turn hook veto does not suppress goal continuation", async () => {
 
 test("Esc during fresh preflight restores the first drained original draft once", async () => {
 	await runScenario("drained-preflight", { manual: true, preflight: true, queue: "followUp", drainedPreflight: true });
+}, 20000);
+
+test("Esc during a drained skill's fresh preflight restores the command and tail without replay", async () => {
+	await runScenario("drained-skill", {
+		manual: true,
+		preflight: true,
+		queue: "followUp",
+		drainedPreflight: true,
+		skill: true,
+	});
 }, 20000);
 
 test("a manual compaction hook veto delivers queued input", async () => {

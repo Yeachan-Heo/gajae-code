@@ -156,6 +156,89 @@ describe("flushCompactionQueue failure", () => {
 		});
 	}
 
+	for (const outcome of [
+		"cancelled",
+		"accepted",
+		"session replacement",
+		"session id change",
+		"branch change",
+	] as const) {
+		it(`returns only the owned unsent suffix after skill preflight: ${outcome}`, async () => {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const live = {
+				collectQueuedMessages: (_owned: unknown, deliver: () => Promise<void>) => deliver(),
+				dropQueuedUserInput: vi.fn(),
+				sendCustomMessage: vi.fn(async () => {}),
+				promptCustomMessage: vi.fn(async (_message: unknown, options: { onPreflightAccepted: () => void }) => {
+					if (outcome === "accepted") options.onPreflightAccepted();
+					entered.resolve();
+					await release.promise;
+					throw Object.assign(new Error("cancelled"), { name: "PromptPreflightCancelledError" });
+				}),
+				prompt: vi.fn(async () => {}),
+			};
+			const showError = vi.fn();
+			const ctx = flushContext(
+				live as unknown as AgentSession,
+				[
+					{
+						text: "/skill:inspect sent /skill:inspect expanded",
+						originalText: "/skill:inspect sent /skill:inspect raw",
+						mode: "steer",
+					},
+					{ text: "prefix: tail", originalText: "tail", mode: "followUp" },
+				],
+				showError,
+			);
+			let sessionId = "initial";
+			let branch = 0;
+			Object.assign(ctx, {
+				sessionManager: {
+					getSessionId: () => sessionId,
+					getBranchGeneration: () => branch,
+					getCwd: () => tempDir.path(),
+				},
+				pendingImages: [],
+				ui: { requestRender: vi.fn() },
+				updateEditorBorderColor: vi.fn(),
+			});
+			ctx.skillCommands.set("skill:inspect", {
+				name: "inspect",
+				description: "Inspect",
+				filePath: tempDir.join("SKILL.md"),
+				baseDir: tempDir.path(),
+				source: "test",
+				loadContent: async () => "loaded",
+			});
+			const setText = vi.spyOn(ctx.editor, "setText");
+			const helper = new UiHelpers(ctx);
+			const flushing = helper.flushCompactionQueue();
+			await entered.promise;
+			ctx.editor.getText = () => "newer";
+			if (outcome === "session replacement") Object.assign(ctx, { session: { ...live } });
+			if (outcome === "session id change") sessionId = "successor";
+			if (outcome === "branch change") branch++;
+			release.resolve();
+			await flushing;
+			await helper.flushCompactionQueue();
+			expect(live.sendCustomMessage).toHaveBeenCalledTimes(1);
+			expect(live.promptCustomMessage).toHaveBeenCalledTimes(1);
+			expect(live.prompt).not.toHaveBeenCalled();
+			expect(live.dropQueuedUserInput).not.toHaveBeenCalled();
+			expect(showError).not.toHaveBeenCalled();
+			expect(ctx.compactionQueuedMessages).toEqual([]);
+			if (outcome === "cancelled" || outcome === "accepted") {
+				expect(setText).toHaveBeenCalledTimes(1);
+				expect(setText).toHaveBeenCalledWith(
+					outcome === "accepted" ? "tail\n\nnewer" : "/skill:inspect raw\n\ntail\n\nnewer",
+				);
+			} else {
+				expect(setText).not.toHaveBeenCalled();
+			}
+		});
+	}
+
 	it("does not replay a first prompt cancelled after acceptance", async () => {
 		const prompt = vi.fn(async (_text: string, options: { onPreflightAccepted: () => void }) => {
 			options.onPreflightAccepted();
