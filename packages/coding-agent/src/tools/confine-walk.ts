@@ -13,6 +13,7 @@ import type {
 } from "@gajae-code/natives";
 import { isCompiledBinary } from "@gajae-code/utils/env";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
+import type { BuildDirectoryTreeOptions, DirectoryTree } from "../workspace-tree";
 import { sandboxExecAvailable } from "./confine-sandbox";
 import {
 	CONFINE_WALK_WORKER_ARG,
@@ -39,9 +40,8 @@ function abortError(signal: AbortSignal): Error {
 }
 
 /**
- * Whether `search`/`find`/`ast_grep`/`ast_edit` of a confined session walk in the
- * sandboxed worker. Only macOS has the process sandbox; elsewhere a confined session has
- * no shell that could race the walk, and the walk runs in process after the path check.
+ * Whether a confined walk can run in the sandboxed worker. Directory reads fail
+ * closed when this is unavailable rather than using an in-process pathname walk.
  */
 export function confinedWalkAvailable(): boolean {
 	return sandboxExecAvailable();
@@ -126,6 +126,19 @@ export async function confinedGlob(
 	return (await runWalk({ op: "glob", root, options: rest }, signal as AbortSignal | undefined, match =>
 		onMatch?.(null, match as GlobMatch),
 	)) as GlobResult;
+}
+
+/** Directory receipts must never fall back to an unsandboxed pathname walk. */
+export async function confinedDirectoryTree(
+	root: string,
+	directory: string,
+	options: BuildDirectoryTreeOptions,
+	signal?: AbortSignal,
+): Promise<DirectoryTree> {
+	if (!confinedWalkAvailable()) {
+		throw new Error("Confined directory listing is unavailable on this platform");
+	}
+	return (await runWalk({ op: "directory", root, directory, options }, signal)) as DirectoryTree;
 }
 
 /** Native `astGrep` in the sandboxed worker: reads beneath `root` only. */

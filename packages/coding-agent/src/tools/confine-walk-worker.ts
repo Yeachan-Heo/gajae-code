@@ -1,4 +1,5 @@
 import { CString, dlopen, FFIType, type Pointer, ptr } from "bun:ffi";
+import { buildDirectoryTree } from "../workspace-tree";
 import { confineWalkProfile } from "./confine-sandbox";
 import type { ConfineWalkMatch, ConfineWalkRequest, ConfineWalkResponse } from "./confine-walk-protocol";
 
@@ -48,6 +49,9 @@ export async function runConfineWalkWorker(): Promise<void> {
 			if (!error && match) write({ type: "match", match });
 		};
 		switch (request.op) {
+			case "directory":
+				write({ type: "result", result: await buildDirectoryTree(request.directory, request.options) });
+				break;
 			case "grep":
 				write({
 					type: "result",

@@ -44,6 +44,7 @@ import { ImageInputTooLargeError, loadImageInput } from "../utils/image-loading"
 import { convertBufferWithMarkit, convertFileWithMarkit } from "../utils/markit";
 import { buildDirectoryTree, type DirectoryTree } from "../workspace-tree";
 import { type ArchiveReader, openArchive, parseArchivePathCandidates } from "./archive-reader";
+import { confinedDirectoryTree } from "./confine-walk";
 import {
 	type ConflictEntry,
 	type ConflictScope,
@@ -3490,12 +3491,16 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		throwIfAborted(signal);
 		let tree: DirectoryTree;
 		try {
-			tree = await buildDirectoryTree(absolutePath, {
+			const confinement = getActiveWorkspaceConfinement();
+			const options = {
 				maxDepth: READ_DIRECTORY_MAX_DEPTH,
 				perDirLimit: READ_DIRECTORY_CHILD_LIMIT,
 				rootLimit: null,
 				lineCap: limit ?? null,
-			});
+			};
+			tree = confinement
+				? await confinedDirectoryTree(confinement.root, absolutePath, options, signal)
+				: await buildDirectoryTree(absolutePath, options);
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
 			throw new ToolError(`Cannot read directory: ${message}`);

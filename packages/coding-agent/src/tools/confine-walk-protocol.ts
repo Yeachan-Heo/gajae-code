@@ -10,6 +10,7 @@ import type {
 	GrepOptions,
 	GrepResult,
 } from "@gajae-code/natives";
+import type { BuildDirectoryTreeOptions, DirectoryTree } from "../workspace-tree";
 
 /** argv[1] of a compiled gjc binary started as the confined walk worker. */
 export const CONFINE_WALK_WORKER_ARG = "--internal-confine-walk-worker";
@@ -19,12 +20,13 @@ export const CONFINE_WALK_WORKER_ARG = "--internal-confine-walk-worker";
  * worker. `stream` asks `grep` to send each match as it is found.
  */
 export type ConfineWalkRequest =
+	| { op: "directory"; root: string; directory: string; options: BuildDirectoryTreeOptions }
 	| { op: "grep"; root: string; stream: boolean; options: Omit<GrepOptions, "signal"> }
 	| { op: "glob"; root: string; options: Omit<GlobOptions, "signal"> }
 	| { op: "astGrep"; root: string; options: Omit<AstFindOptions, "signal"> }
 	| { op: "astEdit"; root: string; options: Omit<AstReplaceOptions, "signal"> };
 
-export type ConfineWalkResult = GrepResult | GlobResult | AstFindResult | AstReplaceResult;
+export type ConfineWalkResult = DirectoryTree | GrepResult | GlobResult | AstFindResult | AstReplaceResult;
 
 export type ConfineWalkMatch = GlobMatch | GrepMatch;
 
