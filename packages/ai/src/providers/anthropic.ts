@@ -230,8 +230,8 @@ type InjectedClientDefaultHeaders = Headers | readonly unknown[][] | Record<stri
  * Reads the injected client's own default `anthropic-beta` value. The SDK has
  * no public accessor for client defaults; it keeps the constructor options bag
  * in the protected `_options` field, so the read goes through a cast.
- * The last match wins: the SDK replaces same-name headers between header
- * sources instead of merging them.
+ * The SDK appends repeated array rows within a source, but replaces same-name
+ * headers between sources (and between object keys).
  */
 function injectedClientDefaultBetaHeader(client: Anthropic): string | undefined {
 	const defaultHeaders = (client as unknown as { _options?: { defaultHeaders?: InjectedClientDefaultHeaders } })
@@ -240,6 +240,7 @@ function injectedClientDefaultBetaHeader(client: Anthropic): string | undefined 
 	if (defaultHeaders instanceof Headers) return defaultHeaders.get("anthropic-beta") ?? undefined;
 	let value: string | undefined;
 	if (Array.isArray(defaultHeaders)) {
+		const values: string[] = [];
 		for (const entry of defaultHeaders) {
 			const [name, headerValue] = entry as readonly [string, unknown];
 			if (typeof name !== "string" || name.toLowerCase() !== "anthropic-beta") continue;
@@ -249,9 +250,9 @@ function injectedClientDefaultBetaHeader(client: Anthropic): string | undefined 
 				.map(candidate => candidate.trim())
 				.filter(Boolean)
 				.join(",");
-			if (joined) value = joined;
+			if (joined) values.push(joined);
 		}
-		return value;
+		return values.length ? values.join(",") : undefined;
 	}
 	for (const [name, headerValue] of Object.entries(defaultHeaders)) {
 		if (name.toLowerCase() !== "anthropic-beta") continue;

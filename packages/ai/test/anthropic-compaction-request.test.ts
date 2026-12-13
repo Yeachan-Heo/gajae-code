@@ -417,6 +417,42 @@ describe("Anthropic on-demand compaction request", () => {
 		expect(betas.filter(value => value === ANTHROPIC_COMPACTION_BETA)).toHaveLength(1);
 	});
 
+	it("preserves all repeated case-insensitive default beta array rows when adding compaction", async () => {
+		const { fetch, calls } = capturingFetchByCall((_call, index) =>
+			index === 0 ? textResponse("plain") : compactionResponse("Array-row summary."),
+		);
+		const defaultHeaders = [
+			["anthropic-beta", "context-management-2025-06-27"],
+			["X-Unrelated", "not-a-beta"],
+			["Anthropic-Beta", "interleaved-thinking-2025-05-14"],
+			["ANTHROPIC-BETA", "context-management-2025-06-27"],
+		];
+		const client = new Anthropic({ apiKey: "test-key", baseURL: model.baseUrl, fetch, defaultHeaders });
+
+		// Exercise the pinned SDK's actual merge: repeated array rows append
+		// within defaults, but a request-level value replaces that entire header.
+		await streamAnthropic(model, context, { client }).result();
+		const message = await streamAnthropic(model, context, {
+			client,
+			compaction: { type: "summarize" },
+		}).result();
+
+		expect(calls).toHaveLength(2);
+		expect(calls[0].beta.split(",").map(value => value.trim())).toEqual([
+			"context-management-2025-06-27",
+			"interleaved-thinking-2025-05-14",
+			"context-management-2025-06-27",
+		]);
+		const betas = calls[1].beta.split(",").map(value => value.trim());
+		expect(betas).toHaveLength(3);
+		expect(new Set(betas)).toEqual(
+			new Set(["context-management-2025-06-27", "interleaved-thinking-2025-05-14", ANTHROPIC_COMPACTION_BETA]),
+		);
+		expect(calls[1].body.compaction).toEqual({ type: "summarize" });
+		expect(message.stopReason).toBe("stop");
+		expect(message.compaction).toBe(true);
+	});
+
 	it("does not double the compaction beta already present in the client defaults", async () => {
 		const { fetch, calls } = capturingFetch(() => compactionResponse("Default-carried summary."));
 		const client = new Anthropic({
