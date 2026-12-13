@@ -544,6 +544,7 @@ describe("provider onboarding setup core", () => {
 			api: "openai-completions",
 			auth: "apiKey",
 			apiKeyEnv: "AIRUB_API_KEY",
+			compat: { supportsReasoningEffort: true },
 			models: [
 				{ id: "gpt-5.5", api: "openai-completions" },
 				{ id: "gpt-5.4", api: "openai-responses" },
