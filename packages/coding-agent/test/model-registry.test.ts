@@ -115,6 +115,11 @@ test("Command Code fresh descriptor routes Claude through Anthropic and others t
 			api: "anthropic-messages",
 			baseUrl: "https://api.commandcode.ai/provider",
 		});
+		expect(models.find(model => model.id === "zai-org/GLM-5.3")).toMatchObject({
+			api: "openai-completions",
+			baseUrl: "https://api.commandcode.ai/provider/v1",
+		});
+		expect(registry.getDescriptorDiscoveryResult("commandcode-goat")).toEqual({ fetched: true, modelCount: 2 });
 	} finally {
 		globalThis.fetch = previousFetch;
 		auth.close();

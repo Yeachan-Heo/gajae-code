@@ -71,11 +71,15 @@ export function getCredentialBaseUrl(loginProvider: OAuthProvider): string | und
 	const configured = $pickCredentialEnv(key);
 	if (configured) return configured;
 
-	// Command Code discovers its models only after the first key is saved.
+	// Discovery-only providers may have no models at first sign-in.
 	const urls = getBundledModels(provider as GeneratedProvider).map(model =>
 		model.api === "openai-codex-responses" && model.baseUrl === "" ? CODEX_BASE_URL : model.baseUrl,
 	);
-	if (provider === "commandcode-goat" && urls.length === 0) return "https://api.commandcode.ai/provider/v1";
+	if (urls.length === 0) {
+		if (provider === "commandcode-goat") return "https://api.commandcode.ai/provider/v1";
+		if (provider === "lm-studio") return "http://127.0.0.1:1234/v1";
+		if (provider === "ollama") return "http://127.0.0.1:11434";
+	}
 	const baseUrl = urls[0];
 	if (!baseUrl) return undefined;
 	const url = URL.parse(baseUrl);

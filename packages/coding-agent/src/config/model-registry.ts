@@ -5930,7 +5930,11 @@ export class ModelRegistry {
 					fresh: result.fetched,
 					modelIds: new Set(models.map(model => model.id)),
 					authGeneration,
-					endpoint: this.#normalizeDiscoveryEvidenceEndpoint(models[0]?.baseUrl ?? endpoint),
+					// Command Code lists models at /v1 even when Claude's inference route omits it.
+					endpoint:
+						options.providerId === "commandcode-goat"
+							? endpoint
+							: this.#normalizeDiscoveryEvidenceEndpoint(models[0]?.baseUrl ?? endpoint),
 					projectId,
 				});
 			}
@@ -6658,8 +6662,13 @@ export class ModelRegistry {
 			this.#runtimeProviderOverrides.get(provider)?.baseUrl ??
 			this.#providerOverrides.get(provider)?.baseUrl ??
 			resolveProviderBaseUrlFromEnv(provider) ??
-			this.getProviderBaseUrl(provider) ??
-			(provider === "commandcode-goat" ? providerPresets.find(preset => preset.id === provider)?.baseUrl : undefined)
+			(provider === "commandcode-goat"
+				? providerPresets.find(preset => preset.id === provider)?.baseUrl
+				: undefined) ??
+			(provider === "lm-studio" || provider === "ollama"
+				? this.#discoveryManager.providers.find(config => config.provider === provider)?.baseUrl
+				: undefined) ??
+			this.getProviderBaseUrl(provider)
 		);
 	}
 

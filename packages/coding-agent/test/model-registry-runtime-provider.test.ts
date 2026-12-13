@@ -160,6 +160,41 @@ describe("ModelRegistry runtime provider registration", () => {
 		}
 	});
 
+	for (const [provider, variable, local] of [
+		["lm-studio", "LM_STUDIO_BASE_URL", "http://127.0.0.1:1234/v1"],
+		["ollama", "OLLAMA_BASE_URL", "http://127.0.0.1:11434"],
+	] as const) {
+		test(`${provider} binds first sign-in to the discovery destination without a cached model`, async () => {
+			const { getCredentialBaseUrl } = await import("@gajae-code/ai/cli");
+			const previous = Bun.env[variable];
+			try {
+				delete Bun.env[variable];
+				for (const destination of [local, "https://discovery.example.test/v1"]) {
+					if (destination !== local) Bun.env[variable] = destination;
+					const registry = new ModelRegistry(authStorage, modelsJsonPath);
+					try {
+						expect(registry.getCredentialBaseUrl(provider)).toBe(destination);
+						expect(getCredentialBaseUrl(provider)).toBe(destination);
+						if (destination === local) {
+							await authStorage.set(
+								provider,
+								bindCredentialToOrigin({ type: "api_key", key: "local-fixture" }, local),
+							);
+							expect(await registry.getApiKeyForProvider(provider)).toBe("local-fixture");
+						} else {
+							expect(await registry.getApiKeyForProvider(provider)).toBeUndefined();
+						}
+					} finally {
+						registry.dispose();
+					}
+				}
+			} finally {
+				if (previous === undefined) delete Bun.env[variable];
+				else Bun.env[variable] = previous;
+			}
+		});
+	}
+
 	test("Command Code sign-in and lookup agree before first model discovery", async () => {
 		const { getCredentialBaseUrl } = await import("@gajae-code/ai/cli");
 		const provider = "commandcode-goat";
