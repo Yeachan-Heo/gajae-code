@@ -124,7 +124,7 @@ prepare session authority → bind the existing root through the live daemon →
 The opt-in is per session and explicit: only the exact value `1` prepares a
 session, and a session without it keeps the stock immediate-ready root. The
 existing global (`notifications.enabled`, `GJC_NOTIFICATIONS=0`) and per-session
-opt-outs are unchanged and still authoritative.
+opt-outs are unchanged.
 
 Preparation has exactly two authorities and they never overlap. A manually
 started session uses the environment opt-in above. A broker lifecycle-managed

@@ -1444,6 +1444,12 @@ export class SelectorController {
 				this.ctx.ui.setClearOnShrink(value as boolean);
 				break;
 
+			case "compaction.idleEnabled":
+			case "compaction.idleThresholdTokens":
+			case "compaction.idleTimeoutSeconds":
+				this.ctx.eventController.refreshIdleCompactionTimer();
+				break;
+
 			case "autocompleteMaxVisible":
 				this.ctx.editor.setAutocompleteMaxVisible(typeof value === "number" ? value : Number(value));
 				break;
@@ -3082,7 +3088,9 @@ export class SelectorController {
 				this.ctx.showError("Logout failed: account inventory changed; no credentials were removed. Retry /logout.");
 				return;
 			}
-			await clearPersistentPinForRemovedRows(this.ctx.settings, providerId, inventory, result.ids);
+			await clearPersistentPinForRemovedRows(this.ctx.settings, providerId, inventory, result.ids, {
+				activeStoreIdentity: this.ctx.session.credentialStoreIdentity,
+			});
 			await this.ctx.session.modelRegistry.refresh("online-if-uncached", this.ctx.session.credentialSessionId);
 			this.ctx.showStatus(
 				`Successfully removed ${result.ids.length} stored credential${result.ids.length === 1 ? "" : "s"} from ${providerId}.`,

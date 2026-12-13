@@ -577,6 +577,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#goalModeController;
 	}
 
+	get eventController(): EventController {
+		return this.#eventController;
+	}
+
 	#jobsObserver?: JobsObserver;
 	#tasksAggregator?: TasksAggregator;
 	#foregroundActivity = false;
@@ -2702,6 +2706,10 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	handleHandoffCommand(customInstructions?: string): Promise<void> {
 		return this.#commandController.handleHandoffCommand(customInstructions);
+	}
+
+	handleFreshAuditCommand(args: string): Promise<void> {
+		return this.#commandController.handleFreshAuditCommand(args);
 	}
 
 	handleContributionPrepCommand(customInstructions?: string): Promise<void> {

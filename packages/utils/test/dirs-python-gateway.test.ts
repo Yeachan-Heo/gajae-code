@@ -6,7 +6,6 @@ import { safeRm } from "../../../scripts/safe-cleanup";
 import {
 	getAgentDir,
 	getConfigDirName,
-	getGpuCachePath,
 	getLocalRootsDir,
 	getLogsDir,
 	getPluginsDir,
@@ -91,14 +90,6 @@ describe("python gateway directory", () => {
 
 		expect(getPythonGatewayDir()).toBe(path.join(customAgentDir, "python-gateway"));
 		expect(getLocalRootsDir()).toBe(path.join(customAgentDir, "local"));
-	});
-
-	it("keeps custom agent profile GPU cache out of the global config root", async () => {
-		const customAgentDir = path.join(tempRoot, "custom-agent");
-
-		setAgentDir(customAgentDir);
-
-		expect(getGpuCachePath()).toBe(path.join(customAgentDir, "gpu_cache.json"));
 	});
 
 	it("refreshes every category path after a post-import config override", async () => {

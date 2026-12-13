@@ -47,6 +47,7 @@ import {
 	readSessionLifecycleLaunchRequest,
 	type SessionLifecycleLaunchRequest,
 	setLifecycleCommandResolverForTest,
+	setLifecycleTimingForTest,
 	terminalUncertainStartupMessage,
 	waitForChildSpawn,
 } from "../src/sdk/broker/lifecycle";
@@ -178,6 +179,7 @@ it("isolates source SDK children and preserves compiled self-spawn", () => {
 	const sourceEnvironment = {
 		...process.env,
 		BUN_OPTIONS: "--inspect",
+		BUN_INSPECT_PRELOAD: "/preload.ts",
 		PI_COMPILED: "1",
 		GJC_COMPILED: "1",
 	};
@@ -192,6 +194,7 @@ it("isolates source SDK children and preserves compiled self-spawn", () => {
 		"broker-internal",
 	]);
 	expect(source.env.BUN_OPTIONS).toBeUndefined();
+	expect(source.env.BUN_INSPECT_PRELOAD).toBeUndefined();
 	expect(source.env.PI_COMPILED).toBeUndefined();
 	expect(source.env.GJC_COMPILED).toBeUndefined();
 	expect(source.cwd).toBe(path.resolve(import.meta.dir, "../src/sdk/broker"));
@@ -200,7 +203,12 @@ it("isolates source SDK children and preserves compiled self-spawn", () => {
 		file: process.execPath,
 	});
 
-	const environment = { PATH: process.env.PATH, BUN_OPTIONS: "--inspect", PI_COMPILED: "spoofed" };
+	const environment = {
+		PATH: process.env.PATH,
+		BUN_OPTIONS: "--inspect",
+		BUN_INSPECT_PRELOAD: "/preload.ts",
+		PI_COMPILED: "spoofed",
+	};
 	const markerPath = "/$bunfs/root/internal-source-marker-2178-abcd.txt";
 	const compiled = resolveSdkInternalSpawnCommandForTest("session-host-internal", {
 		execPath: process.execPath,
@@ -252,6 +260,7 @@ it("treats explicit broker env as a complete allowlist and still scrubs runtime 
 		PATH: process.env.PATH,
 		OWNED_SENTINEL: "kept",
 		BUN_OPTIONS: "--inspect",
+		BUN_INSPECT_PRELOAD: "/preload.ts",
 		PI_COMPILED: "spoofed",
 		GJC_COMPILED: "spoofed",
 	});
@@ -3354,6 +3363,7 @@ describe("SDK broker identity and discovery", () => {
 				root: string,
 				sessionId: string,
 				frames: Array<Record<string, unknown>>,
+				release?: "unsupported" | "busy" | "accepted" | "disconnect",
 			): Promise<{ stop: () => void }> => {
 				const stateRoot = path.join(root, ".gjc", "state");
 				const endpointPath = path.join(stateRoot, "sdk", `${sessionId}.json`);
@@ -3366,12 +3376,26 @@ describe("SDK broker identity and discovery", () => {
 					},
 					websocket: {
 						open(ws) {
-							ws.send(JSON.stringify({ type: "hello" }));
+							const capabilities = release && release !== "unsupported" ? ["session.release_idle.v1"] : [];
+							ws.send(JSON.stringify({ type: "hello", capabilities }));
 						},
 						message(ws, message) {
 							const frame = JSON.parse(String(message)) as Record<string, unknown>;
 							if (typeof frame.id !== "string") return;
 							frames.push(frame);
+							if (release === "disconnect") return ws.close();
+							if (release === "busy") {
+								ws.send(
+									JSON.stringify({ id: frame.id, ok: false, error: { code: "busy", message: "queued" } }),
+								);
+								return;
+							}
+							if (release === "accepted") {
+								const { operationId, endpointIncarnation } = frame.input as Record<string, unknown>;
+								const result = { outcome: "accepted", operationId, endpointIncarnation };
+								ws.send(JSON.stringify({ id: frame.id, ok: true, result }));
+								return;
+							}
 							// A typed host refusal proves the close was admitted and dispatched to
 							// the live host without letting the fixture process exit.
 							ws.send(
@@ -3395,6 +3419,7 @@ describe("SDK broker identity and discovery", () => {
 					}),
 				);
 				const locator = { cwd: root, worktreeRoot: null, stateRoot };
+				const endpointStat = await fs.stat(endpointPath, { bigint: true });
 				await broker.index.append({
 					type: "host_registered",
 					sessionId,
@@ -3403,9 +3428,16 @@ describe("SDK broker identity and discovery", () => {
 					pid: process.pid,
 					endpointMtimeMs: (await fs.stat(endpointPath)).mtimeMs,
 					lifecycleRequestId: `${sessionId}-capability`,
+					...(release
+						? {
+								processIncarnation: processIncarnation.processIncarnation(process.pid),
+								endpointFileId: `${endpointStat.dev}:${endpointStat.ino}`,
+							}
+						: {}),
 				});
 				await broker.index.append({
 					type: "host_heartbeat",
+					...(release ? { activity: { state: "idle" as const, at: Date.now() } } : {}),
 					sessionId,
 					locator,
 					endpointGeneration: 1,
@@ -3413,6 +3445,67 @@ describe("SDK broker identity and discovery", () => {
 				});
 				return { stop: () => server.stop(true) };
 			};
+
+			for (const mode of ["unsupported", "busy", "accepted", "disconnect"] as const) {
+				it(`idle release: ${mode} never falls back to administrative close`, async () => {
+					await withLegacyLedger(seedPreEffectCreateFailures, async (broker, root) => {
+						const sessionId = `release-${mode}`;
+						const frames: Array<Record<string, unknown>> = [];
+						const host = await registerLiveHost(broker, root, sessionId, frames, mode);
+						let now = Date.now();
+						const sleep = vi.fn(async () => {
+							now += 60_000;
+						});
+						setLifecycleTimingForTest(broker, { now: () => now, sleep });
+						try {
+							const record = broker.index.listSessions().sessions.find(row => row.sessionId === sessionId)!;
+							const target = {
+								sessionId,
+								endpointGeneration: 1,
+								endpointIncarnation: endpointIncarnation(record, sessionId),
+							};
+							const request = () => broker.handleRequest("session.release_idle", target, "release-key");
+							const response = await request();
+							const expected =
+								mode === "unsupported" ? "close_refused" : mode === "busy" ? "busy" : "terminal_uncertain";
+							expect(response).toMatchObject({
+								ok: false,
+								error: { code: expected, details: { ...target, operationId: expect.any(String) } },
+							});
+							expect(await request()).toEqual(response);
+							expect(frames.map(frame => frame.operation)).toEqual(
+								mode === "unsupported" ? [] : ["session.release_idle"],
+							);
+							if (mode === "accepted") expect(sleep).toHaveBeenCalledTimes(1);
+						} finally {
+							setLifecycleTimingForTest(broker, undefined);
+							host.stop();
+						}
+					});
+				});
+			}
+
+			it("rejects idle release without matching endpoint authority before host control", async () => {
+				await withLegacyLedger(seedPreEffectCreateFailures, async (broker, root) => {
+					const frames: Array<Record<string, unknown>> = [];
+					const sessionId = "release-stale";
+					const host = await registerLiveHost(broker, root, sessionId, frames, "accepted");
+					try {
+						const release = (fields: Record<string, unknown>) =>
+							broker.handleRequest("session.release_idle", { sessionId, ...fields }, "release-stale");
+						const stale = { endpointGeneration: 1, endpointIncarnation: "a".repeat(64) };
+						expect(await release({})).toMatchObject({ ok: false, error: { code: "invalid_input" } });
+						expect(await release({ ...stale, forceRetireStale: true })).toMatchObject({
+							ok: false,
+							error: { code: "invalid_input" },
+						});
+						expect(await release(stale)).toMatchObject({ ok: false, error: { code: "close_refused" } });
+						expect(frames).toEqual([]);
+					} finally {
+						host.stop();
+					}
+				});
+			});
 
 			it("admits close of an unrelated live session", async () => {
 				await withLegacyLedger(seedPreEffectCreateFailures, async (broker, root) => {

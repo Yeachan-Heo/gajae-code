@@ -41,9 +41,11 @@ function makeSkill(name: string): Skill {
 describe("parseSkillInvocations", () => {
 	const alpha = makeSkill("alpha");
 	const beta = makeSkill("beta");
+	const gamma = makeSkill("gamma");
 	const skillsByCommandName = new Map([
 		["skill:alpha", alpha],
 		["skill:beta", beta],
+		["skill:gamma", gamma],
 		["alpha", alpha],
 	]);
 
@@ -76,6 +78,20 @@ describe("parseSkillInvocations", () => {
 		]);
 	});
 
+	it("preserves code indentation and repeated spaces outside the removed inline token", () => {
+		const text = 'Explain /skill:alpha\n    run("a  b")';
+		expect(parseSkillInvocations(text, skillsByCommandName)).toEqual([
+			{ commandName: "skill:alpha", args: 'Explain \n    run("a  b")', skill: alpha },
+		]);
+	});
+
+	it("preserves leading and trailing whitespace outside the removed inline token", () => {
+		const text = "  Keep exactly /skill:alpha these spaces  \n";
+		expect(parseSkillInvocations(text, skillsByCommandName)).toEqual([
+			{ commandName: "skill:alpha", args: "  Keep exactly these spaces  \n", skill: alpha },
+		]);
+	});
+
 	it("matches canonical skill invocations case-insensitively", () => {
 		expect(parseSkillInvocations("/Skill:alpha first /SKILL:beta second", skillsByCommandName)).toEqual([
 			{ commandName: "Skill:alpha", args: "first", skill: alpha },
@@ -104,6 +120,215 @@ describe("parseSkillInvocations", () => {
 	it("does not treat aliases or unknown leading skill commands as invocations", () => {
 		expect(parseSkillInvocations("/alpha autocomplete alias is not invocation", skillsByCommandName)).toEqual([]);
 		expect(parseSkillInvocations("/skill:unknown /skill:alpha later", skillsByCommandName)).toEqual([]);
+		expect(parseSkillInvocations("keep /skill:unknown in the prompt", skillsByCommandName)).toEqual([]);
+		expect(parseSkillInvocations("path/skill:alpha is just a path", skillsByCommandName)).toEqual([]);
+		expect(parseSkillInvocations("https://example.test/skill:alpha is a URL", skillsByCommandName)).toEqual([]);
+	});
+
+	it("does not invoke skill commands inside inline code spans (issue #7314)", () => {
+		// Skill command inside backticks should not be invoked
+		expect(parseSkillInvocations("Run this command: `/skill:alpha code`", skillsByCommandName)).toEqual([]);
+		expect(parseSkillInvocations("Example: `just /skill:alpha run it`", skillsByCommandName)).toEqual([]);
+
+		// Multiple backtick pairs; only matches outside backticks should be invoked
+		expect(parseSkillInvocations("Run `/skill:alpha` or use /skill:beta instead", skillsByCommandName)).toEqual([
+			{ commandName: "skill:beta", args: "Run `/skill:alpha` or use instead", skill: beta },
+		]);
+
+		// Escaped backticks should not affect matching
+		expect(parseSkillInvocations("Escaped \\`backtick\\` and /skill:alpha should work", skillsByCommandName)).toEqual(
+			[{ commandName: "skill:alpha", args: "Escaped \\`backtick\\` and should work", skill: alpha }],
+		);
+
+		// Multi-backtick inline code spans should not invoke skills
+		expect(parseSkillInvocations("Use ``/skill:alpha`` as literal", skillsByCommandName)).toEqual([]);
+		expect(parseSkillInvocations("Example: ```/skill:alpha``` with three backticks", skillsByCommandName)).toEqual(
+			[],
+		);
+
+		// Multi-backtick code spans with text outside should only invoke outside skills
+		expect(parseSkillInvocations("Example ``/skill:alpha`` and /skill:beta works", skillsByCommandName)).toEqual([
+			{ commandName: "skill:beta", args: "Example ``/skill:alpha`` and works", skill: beta },
+		]);
+
+		// Fenced code blocks should not invoke skills
+		expect(
+			parseSkillInvocations("Example:\n```\n/skill:alpha do it\n```\nplease explain", skillsByCommandName),
+		).toEqual([]);
+
+		// Fenced block with skill before and after
+		const fencedBlockTest = parseSkillInvocations(
+			"/skill:alpha start\n```\n/skill:beta\n```\n/skill:gamma done",
+			skillsByCommandName,
+		);
+		// Should find /skill:alpha and /skill:gamma, but not /skill:beta (inside fenced block)
+		expect(fencedBlockTest.length).toBe(2);
+		expect(fencedBlockTest[0]?.commandName).toBe("skill:alpha");
+		expect(fencedBlockTest[1]?.commandName).toBe("skill:gamma");
+	});
+
+	for (const literal of ["ordinary prose\n\n    /skill:alpha", "Explain this literal: ` /skill:alpha \\`"]) {
+		it(`does not invoke Markdown code: ${JSON.stringify(literal)}`, () => {
+			expect(parseSkillInvocations(literal, skillsByCommandName)).toEqual([]);
+		});
+	}
+
+	for (const code of [
+		"- example\n\n      /skill:alpha",
+		"- example\n\n  ~~~\n  /skill:alpha\n  ~~~",
+		"- example\n\n  ```\n  /skill:alpha\n  ```",
+		"> example\n>\n>     /skill:alpha",
+		"- [ ] example\n\n\t\t/skill:alpha",
+	]) {
+		it(`keeps container code literal without shifting later references: ${JSON.stringify(code)}`, () => {
+			const prefix = `${code}\n\nordinary `;
+			expect(parseSkillInvocations(`${prefix}/skill:alpha task`, skillsByCommandName)).toEqual([
+				{ commandName: "skill:alpha", args: `${prefix}task`, skill: alpha },
+			]);
+		});
+	}
+
+	it("does not reinterpret the suffix of an unmatched backtick run as an opener", () => {
+		const text = "literal `` /skill:alpha then `";
+		expect(parseSkillInvocations(text, skillsByCommandName)).toEqual([
+			{ commandName: "skill:alpha", args: "literal `` then `", skill: alpha },
+		]);
+	});
+
+	it("recognizes CRLF fence closers", () => {
+		for (const fence of ["```", "~~~"]) {
+			const prefix = `Review\r\n${fence}\r\n/skill:gamma\r\n${fence}\r\n`;
+			expect(parseSkillInvocations(`${prefix}/skill:alpha task`, skillsByCommandName)).toEqual([
+				{ commandName: "skill:alpha", args: `${prefix} task`, skill: alpha },
+			]);
+		}
+	});
+
+	it("preserves prompt-leading indentation when classifying fences", () => {
+		const prefix = "    ```\n    literal code\n    ```\n";
+		expect(parseSkillInvocations(`${prefix}/skill:alpha task`, skillsByCommandName)).toEqual([
+			{ commandName: "skill:alpha", args: `${prefix} task`, skill: alpha },
+		]);
+	});
+
+	it("keeps unclosed fenced code literal through EOF", () => {
+		for (const fence of ["```", "~~~", "   ````"]) {
+			expect(parseSkillInvocations(`Example:\n${fence}\n/skill:alpha code`, skillsByCommandName)).toEqual([]);
+		}
+	});
+
+	it("keeps line-boundary inline spans literal", () => {
+		for (const delimiter of ["`", "``"]) {
+			expect(
+				parseSkillInvocations(`Example:\n${delimiter} /skill:alpha code${delimiter}`, skillsByCommandName),
+			).toEqual([]);
+		}
+	});
+
+	it("does not treat tab-indented tildes as fences", () => {
+		expect(parseSkillInvocations("Example:\n\t~~~\n/skill:alpha run\n\t~~~", skillsByCommandName)).toEqual([
+			{ commandName: "skill:alpha", args: "Example:\n\t~~~\n run\n\t~~~", skill: alpha },
+		]);
+	});
+
+	it("parses delimiter-dense lines without repeated prefix scans", () => {
+		const prefix = "~ ".repeat(150_000);
+		expect(parseSkillInvocations(`${prefix}/skill:alpha run`, skillsByCommandName)).toEqual([
+			{ commandName: "skill:alpha", args: `${prefix}run`, skill: alpha },
+		]);
+	});
+
+	it("regression: indented fences and tilde fences are recognized (issue #7321)", () => {
+		// Indented backtick fence (1-3 leading spaces is valid per CommonMark)
+		// Skills inside indented fences are not invoked
+		expect(parseSkillInvocations("Example:\n  ```\n  /skill:alpha\n  ```", skillsByCommandName)).toEqual([]);
+		// Skill after indented fence is invoked, with everything before it in args
+		expect(
+			parseSkillInvocations(
+				"Text\n   ```\n   /skill:beta inside\n   ```\n/skill:alpha outside",
+				skillsByCommandName,
+			),
+		).toEqual([
+			{ commandName: "skill:alpha", args: "Text\n   ```\n   /skill:beta inside\n   ```\n outside", skill: alpha },
+		]);
+
+		// Tilde fences (also valid per CommonMark) - skills inside are not invoked
+		expect(parseSkillInvocations("Code:\n~~~\n/skill:alpha\n~~~\ntext", skillsByCommandName)).toEqual([]);
+		// Skills before and after tilde fence are both invoked
+		const tiledFenceTest = parseSkillInvocations(
+			"/skill:alpha before\n~~~\n/skill:beta inside\n~~~\n/skill:gamma after",
+			skillsByCommandName,
+		);
+		expect(tiledFenceTest.length).toBe(2);
+		expect(tiledFenceTest[0]?.commandName).toBe("skill:alpha");
+		expect(tiledFenceTest[1]?.commandName).toBe("skill:gamma");
+
+		// Indented tilde fences
+		expect(parseSkillInvocations("Example:\n  ~~~\n  /skill:alpha\n  ~~~", skillsByCommandName)).toEqual([]);
+		expect(parseSkillInvocations("A\n ~~~\n /skill:alpha\n ~~~\nB /skill:beta", skillsByCommandName)).toEqual([
+			{ commandName: "skill:beta", args: "A\n ~~~\n /skill:alpha\n ~~~\nB ", skill: beta },
+		]);
+	});
+
+	it("regression: unmatched backtick does not suppress later skill invocation (issue #7321)", () => {
+		// An unmatched opening backtick should NOT suppress a later /skill: invocation
+		// In CommonMark, an unmatched backtick is literal text
+		expect(parseSkillInvocations("Some `unclosed backtick and /skill:alpha later", skillsByCommandName)).toEqual([
+			{ commandName: "skill:alpha", args: "Some `unclosed backtick and later", skill: alpha },
+		]);
+
+		// Mixed: unmatched backtick followed by matched pair with skill outside
+		expect(parseSkillInvocations("Text `unmatched and `matched code` then /skill:beta", skillsByCommandName)).toEqual(
+			[{ commandName: "skill:beta", args: "Text `unmatched and `matched code` then ", skill: beta }],
+		);
+
+		// Multiple unmatched backticks don't prevent later skills
+		expect(parseSkillInvocations("Unmatched: ` and another ` with /skill:gamma here", skillsByCommandName)).toEqual([
+			{ commandName: "skill:gamma", args: "Unmatched: ` and another ` with here", skill: gamma },
+		]);
+
+		// Skill inside unmatched backtick span should still be invoked (literal backtick)
+		expect(parseSkillInvocations("Use /skill:alpha with unclosed `backtick", skillsByCommandName)).toEqual([
+			{ commandName: "skill:alpha", args: "Use with unclosed `backtick", skill: alpha },
+		]);
+	});
+
+	it("CommonMark span permutations: single backticks at line start and elsewhere", () => {
+		// Single backtick at line start should be treated as inline code span opener
+		expect(parseSkillInvocations("Notes:\n`npm test` is the cmd", skillsByCommandName)).toEqual([]);
+		expect(parseSkillInvocations("`example` use /skill:alpha now", skillsByCommandName)).toEqual([
+			{ commandName: "skill:alpha", args: "`example` use now", skill: alpha },
+		]);
+
+		// Mixed fences and inline spans
+		const fencedTest = parseSkillInvocations(
+			"`inline` /skill:alpha\n```\n/skill:beta\n```\n/skill:gamma",
+			skillsByCommandName,
+		);
+		expect(fencedTest.length).toBe(2);
+		expect(fencedTest[0]?.commandName).toBe("skill:alpha");
+		expect(fencedTest[1]?.commandName).toBe("skill:gamma");
+
+		// Two backticks at line start are inline code, not a fence
+		expect(parseSkillInvocations("Start\n``code`` with /skill:alpha", skillsByCommandName)).toEqual([
+			{ commandName: "skill:alpha", args: "Start\n``code`` with ", skill: alpha },
+		]);
+
+		// Longer closing fence closes the code block
+		const longerFenceTest = parseSkillInvocations(
+			"Example:\n```\n/skill:alpha\n````\n/skill:beta after",
+			skillsByCommandName,
+		);
+		expect(longerFenceTest.length).toBe(1);
+		expect(longerFenceTest[0]?.commandName).toBe("skill:beta");
+
+		// Equal length fence closes
+		const equalFenceTest = parseSkillInvocations(
+			"Example:\n```\n/skill:alpha\n```\n/skill:beta after",
+			skillsByCommandName,
+		);
+		expect(equalFenceTest.length).toBe(1);
+		expect(equalFenceTest[0]?.commandName).toBe("skill:beta");
 	});
 });
 
