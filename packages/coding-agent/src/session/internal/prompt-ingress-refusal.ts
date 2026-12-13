@@ -2,6 +2,14 @@ import { AgentBusyError } from "@gajae-code/agent-core";
 import { SessionHeldError } from "../session-owner-holder";
 import { SessionOwnershipError } from "../session-ownership";
 
+export class PromptPreflightCancelledError extends Error {
+	readonly code = "busy";
+	constructor() {
+		super("Prompt preflight was cancelled before execution.");
+		this.name = "PromptPreflightCancelledError";
+	}
+}
+
 /**
  * A prompt refused at session admission: a transition or handoff owns the session, or admission is
  * busy. Such a refusal leaves nothing recorded. Admission refuses before the turn writes anything,
@@ -19,5 +27,10 @@ export function isPromptIngressRefusal(error: unknown): boolean {
  * which refuses at turn start, before the turn writes.
  */
 export function isUnsentTurnRefusal(error: unknown): boolean {
-	return isPromptIngressRefusal(error) || error instanceof SessionHeldError || error instanceof SessionOwnershipError;
+	return (
+		isPromptIngressRefusal(error) ||
+		error instanceof PromptPreflightCancelledError ||
+		error instanceof SessionHeldError ||
+		error instanceof SessionOwnershipError
+	);
 }

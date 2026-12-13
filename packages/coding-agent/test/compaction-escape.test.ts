@@ -25,6 +25,7 @@ import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { TempDir } from "@gajae-code/utils";
+import { PromptPreflightCancelledError } from "../src/session/internal/prompt-ingress-refusal";
 
 const noop = () => {};
 const hookGlobal = globalThis as typeof globalThis & {
@@ -505,6 +506,10 @@ async function runScenario(
 			next = activity.promise;
 			press();
 		}
+		const completion =
+			options.preflight && !options.manual && !mode && !options.hookVeto && !options.allowCompaction
+				? Promise.resolve(expect(prompt).rejects.toBeInstanceOf(PromptPreflightCancelledError))
+				: prompt;
 		let injectedSteer = false;
 		for (;;) {
 			// UiHelpers may defer its real queue flush until compaction unwinds. Session
@@ -513,7 +518,7 @@ async function runScenario(
 				next,
 				...(ctx.compactionQueuedMessages.length
 					? []
-					: [prompt.then(() => session.waitForIdle()).then(() => "idle" as const)]),
+					: [completion.then(() => session.waitForIdle()).then(() => "idle" as const)]),
 			]);
 			sequence.push(`after-Esc:${outcome}`);
 			if (outcome === "idle") break;
@@ -526,7 +531,7 @@ async function runScenario(
 			if (options.hookVeto && outcome === "compaction") continue;
 			press();
 		}
-		await prompt;
+		await completion;
 		await session.waitForIdle();
 		sequence.push(
 			`idle:streaming=${session.isStreaming}:compacting=${session.isCompacting}:queued=${session.queuedMessageCount}:uiQueued=${ctx.compactionQueuedMessages.length}`,

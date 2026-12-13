@@ -392,9 +392,7 @@ function findSourceValueSpans(line: string): Array<{ start: number; end: number 
  * images its text already names.
  */
 export function imageReferenceNumbers(text: string): number[] {
-	const numbers: number[] = [];
-	visitImageReferences(text, number => numbers.push(number));
-	return numbers;
+	return Array.from(imageReferenceSpans(text), reference => reference.imageIndex);
 }
 
 /** Restore markers against the dense image array, independent of post-hook reference order. */
@@ -407,17 +405,18 @@ export function restoreSubmittedImageReferences(text: string, imageSlots?: reado
 export function remapImageReferences(text: string, remap: (number: number) => number): string {
 	let result = "";
 	let cursor = 0;
-	visitImageReferences(text, (number, start, end) => {
-		const replacement = remap(number);
-		if (replacement === number) return;
+	for (const { imageIndex, start, end } of imageReferenceSpans(text)) {
+		const replacement = remap(imageIndex);
+		if (replacement === imageIndex) continue;
 		result += `${text.slice(cursor, start)}[image ${replacement}]`;
 		cursor = end;
-	});
+	}
 	return result + text.slice(cursor);
 }
 
-function visitImageReferences(text: string, visit: (number: number, start: number, end: number) => void): void {
-	let offset = 0;
+/** Placeholder-only spans in text order, with absolute offsets excluding any source suffix. */
+export function* imageReferenceSpans(text: string): Generator<{ imageIndex: number; start: number; end: number }> {
+	let lineStart = 0;
 	for (const line of text.split("\n")) {
 		// Spans are disjoint and in order, and matchAll yields placeholders in order, so one
 		// forward sweep classifies every placeholder in linear time.
@@ -430,10 +429,10 @@ function visitImageReferences(text: string, visit: (number: number, start: numbe
 			// A placeholder-looking token inside a validated `source="…"` path is part of the path.
 			const span = sourceValueSpans[spanIndex];
 			if (span && match.index >= span.start && match.index < span.end) continue;
-			const start = offset + match.index;
-			visit(Number.parseInt(match[1] ?? "", 10), start, start + match[0].length);
+			const start = lineStart + match.index;
+			yield { imageIndex: Number.parseInt(match[1] ?? "", 10), start, end: start + match[0].length };
 		}
-		offset += line.length + 1;
+		lineStart += line.length + 1;
 	}
 }
 
