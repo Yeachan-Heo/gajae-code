@@ -585,6 +585,13 @@ export interface CreateAgentSessionOptions {
 	hookPaths?: string[];
 	/** Disable extension discovery (explicit paths still load). */
 	disableExtensionDiscovery?: boolean;
+	/** Use only the supplied system prompt and literal turns, without discovered prompt context. Internal audit session mode. */
+	trustedPromptOnly?: boolean;
+	/**
+	 * Load always-on GJC plugin bundle surfaces (tools, constrained hooks, and
+	 * system appendices) for this session. Default: true
+	 */
+	loadGjcPlugins?: boolean;
 	/**
 	 * Pre-loaded extensions (skips file discovery). A COMPLETE result is required:
 	 * the session reuses its live `runtime`, so a partial result dereferences a
@@ -684,6 +691,14 @@ export interface CreateAgentSessionOptions {
 	bashAllowedPrefixes?: string[];
 	/** Restriction policy paired with bashAllowedPrefixes. */
 	bashRestrictionProfile?: BashRestrictionProfile;
+	/** `find` leaves symlinks out of its results instead of classifying them by their targets' metadata. */
+	findSkipsSymlinks?: boolean;
+	/**
+	 * Tools read no ignore file; see `ToolSession.skipIgnoreFiles`. The
+	 * workspace tree is not scanned either, at startup or later, since a scan
+	 * opens them: the session keeps `workspaceTree`, or an empty tree.
+	 */
+	skipIgnoreFiles?: boolean;
 	/** Optional per-session restriction for goal tool operations. */
 	goalToolAllowedOps?: readonly ("create" | "get" | "complete" | "resume" | "drop" | "pause")[];
 	/** Optional per-session allowlist for tools exposed through search_tool_bm25. */
@@ -1671,6 +1686,30 @@ function nativeProjectMcpAutoload(settings: Settings): {
 }
 
 export async function createAgentSession(options: CreateAgentSessionOptions = {}): Promise<CreateAgentSessionResult> {
+	const trustedPromptOnly = options.trustedPromptOnly === true;
+	const trustedSystemPrompt = trustedPromptOnly ? options.systemPrompt : undefined;
+	if (trustedPromptOnly) {
+		if (trustedSystemPrompt === undefined) throw new Error("Trusted-prompt sessions require a system prompt.");
+		// Keep caller-owned inline extensions (the audit tool guard), not discovered code or parent context.
+		options = {
+			...options,
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			rules: [],
+			disableExtensionDiscovery: true,
+			additionalExtensionPaths: [],
+			preloadedExtensions: undefined,
+			loadGjcPlugins: false,
+			gjcSubskillToolContext: undefined,
+			enableMcpAutoload: false,
+			mcpConfigPath: undefined,
+			mcpManager: undefined,
+			inheritedMcpManager: undefined,
+			forkContextSeed: undefined,
+			masterModeContext: undefined,
+		};
+	}
 	// The later parent challenge must report the policy used at discovery, not mutable caller options.
 	const enableMcpAutoload =
 		options.enableMcpAutoload !== false && options.inheritedContext?.enableMcpAutoload !== false;
@@ -2100,9 +2139,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			totalLines: 0,
 			agentsMdFiles: [],
 		};
+		// With no ignore file read, no scan either; see `skipIgnoreFiles`.
+		const noWorkspaceScan = trustedPromptOnly || options.skipIgnoreFiles === true;
 		let workspaceTreePromise: Promise<WorkspaceTree> = options.workspaceTree
 			? Promise.resolve(options.workspaceTree)
-			: workspaceTreeMode === "lazy"
+			: workspaceTreeMode === "lazy" || noWorkspaceScan
 				? Promise.resolve(emptyWorkspaceTree)
 				: logger.time("buildWorkspaceTree", () =>
 						runtimeServices.workspaceTree.get("legacy-startup").then(runtime => runtime.snapshot),
@@ -2717,7 +2758,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 		let skills: Skill[];
 		let skillWarnings: SkillWarning[];
-		if (options.skills !== undefined) {
+		if (trustedPromptOnly) {
+			skills = [];
+			skillWarnings = [];
+		} else if (options.skills !== undefined) {
 			// The four public GJC workflow skills are a product invariant, not
 			// ordinary filesystem-discovered skills. Keep them available even for
 			// explicit SDK skill lists so startup and command routing survive
@@ -3022,26 +3066,28 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			const nextCwdCapturing: string[] = [];
 			const nextPluginToolNames: string[] = [];
 			const nextCustomTools: CustomTool[] = [];
-			try {
-				const declarations = await getGjcPluginToolDeclarations(to);
-				const pluginToolResult = await loadAlwaysOnPluginTools({
-					cwd: to,
-					// A captured name is free only while the outgoing cwd still owns its registry entry:
-					// its MCP tool or the exact plugin object. Any other owner keeps the name reserved.
-					reservedToolNames: session.getAllToolNames().filter(name => {
-						if (!previousCwdCapturing.includes(name)) return true;
-						const tool = session?.getToolByName(name);
-						return tool !== undefined && !isMCPBridgeTool(tool) && cwdPluginToolEntries.get(name) !== tool;
-					}),
-					declarations,
-				});
-				nextCustomTools.push(...pluginToolResult.tools);
-				nextCwdCapturing.push(...pluginToolResult.tools.map(tool => tool.name));
-				nextPluginToolNames.push(...pluginToolResult.tools.map(tool => tool.name));
-			} catch (error) {
-				logger.warn("Failed to reload always-on plugin tools after session rescope", {
-					error: error instanceof Error ? error.message : String(error),
-				});
+			if (options.loadGjcPlugins !== false) {
+				try {
+					const declarations = await getGjcPluginToolDeclarations(to);
+					const pluginToolResult = await loadAlwaysOnPluginTools({
+						cwd: to,
+						// A captured name is free only while the outgoing cwd still owns its registry entry:
+						// its MCP tool or the exact plugin object. Any other owner keeps the name reserved.
+						reservedToolNames: session.getAllToolNames().filter(name => {
+							if (!previousCwdCapturing.includes(name)) return true;
+							const tool = session?.getToolByName(name);
+							return tool !== undefined && !isMCPBridgeTool(tool) && cwdPluginToolEntries.get(name) !== tool;
+						}),
+						declarations,
+					});
+					nextCustomTools.push(...pluginToolResult.tools);
+					nextCwdCapturing.push(...pluginToolResult.tools.map(tool => tool.name));
+					nextPluginToolNames.push(...pluginToolResult.tools.map(tool => tool.name));
+				} catch (error) {
+					logger.warn("Failed to reload always-on plugin tools after session rescope", {
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
 			}
 			if (!options.mcpManager && explicitMcpConfigPath === undefined) {
 				const previousManager = mcpManager;
@@ -3617,6 +3663,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			getAgentId: () => resolvedAgentId,
 			bashAllowedPrefixes: options.bashAllowedPrefixes,
 			bashRestrictionProfile: options.bashRestrictionProfile,
+			findSkipsSymlinks: options.findSkipsSymlinks,
+			skipIgnoreFiles: options.skipIgnoreFiles,
 			goalToolAllowedOps: options.goalToolAllowedOps,
 			discoverableToolAllowedNames: options.discoverableToolAllowedNames,
 			getToolByName: name => session?.getToolByName(name),
@@ -3808,7 +3856,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// Registry load performs v1-to-v2 metadata migration without importing
 		// plugin implementations. Keep this declaration phase before any subskill
 		// tool activation so an entry cannot be live on both paths.
-		const gjcToolDeclarations = await getGjcPluginToolDeclarations(cwd);
+		const gjcToolDeclarations = trustedPromptOnly ? undefined : await getGjcPluginToolDeclarations(cwd);
 
 		const gjcSubskillToolContext = options.gjcSubskillToolContext;
 		if (gjcSubskillToolContext?.parent.trim() && gjcSubskillToolContext.phase.trim()) {
@@ -3846,47 +3894,51 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// findings into this caller-owned accumulator and never publish; exactly one
 		// complete snapshot is published once every producer has run.
 		const gjcRuntimeStore = new GjcRuntimeSnapshotStore();
-		let gjcProducersComplete = true;
+		let gjcProducersComplete = !trustedPromptOnly;
 		let gjcActivationGeneration = 0;
-		try {
-			gjcActivationGeneration = gjcActivationGenerationFor(await currentActivationFingerprint({ cwd }));
-		} catch (error) {
-			// Without a readable activation generation no snapshot can be proven
-			// current, so publish nothing rather than a snapshot consumers cannot
-			// validate against.
-			gjcProducersComplete = false;
-			logger.warn("Failed to derive GJC bundle activation generation", { error: safeErrorForLog(error) });
+		if (!trustedPromptOnly) {
+			try {
+				gjcActivationGeneration = gjcActivationGenerationFor(await currentActivationFingerprint({ cwd }));
+			} catch (error) {
+				// Without a readable activation generation no snapshot can be proven
+				// current, so publish nothing rather than a snapshot consumers cannot
+				// validate against.
+				gjcProducersComplete = false;
+				logger.warn("Failed to derive GJC bundle activation generation", { error: safeErrorForLog(error) });
+			}
 		}
 		const gjcFindings = new GjcRuntimeFindingAccumulator(gjcActivationGeneration);
 
 		// Always-on GJC plugin bundle tools (validated registry surfaces). This is
 		// additive and a no-op when no plugins are installed for the cwd. Surfaces
 		// are hash-verified and collision-checked; declared names are authoritative.
-		try {
-			const pluginToolResult = await loadAlwaysOnPluginTools({
-				cwd,
-				reservedToolNames: [...getReservedSubskillToolNames(), ...customTools.map(tool => tool.name)],
-				declarations: gjcToolDeclarations,
-			});
-			if (pluginToolResult.tools.length > 0) {
-				customTools.push(...pluginToolResult.tools);
-				cwdCapturingToolNames.push(...pluginToolResult.tools.map(tool => tool.name));
-				cwdPluginToolNames.push(...pluginToolResult.tools.map(tool => tool.name));
-			}
-			for (const q of pluginToolResult.quarantine) {
-				gjcFindings.add({
-					identity: q.identity,
-					surfaceId: q.surfaceId,
-					code: q.code,
-					message: q.message,
-					decision: "quarantined",
-					provenance: { source: "plugin-bundle", plugin: q.plugin },
+		if (options.loadGjcPlugins !== false) {
+			try {
+				const pluginToolResult = await loadAlwaysOnPluginTools({
+					cwd,
+					reservedToolNames: [...getReservedSubskillToolNames(), ...customTools.map(tool => tool.name)],
+					declarations: gjcToolDeclarations,
 				});
-				logger.warn("Quarantined GJC plugin surface", { plugin: q.plugin, surface: q.surfaceId, code: q.code });
+				if (pluginToolResult.tools.length > 0) {
+					customTools.push(...pluginToolResult.tools);
+					cwdCapturingToolNames.push(...pluginToolResult.tools.map(tool => tool.name));
+					cwdPluginToolNames.push(...pluginToolResult.tools.map(tool => tool.name));
+				}
+				for (const q of pluginToolResult.quarantine) {
+					gjcFindings.add({
+						identity: q.identity,
+						surfaceId: q.surfaceId,
+						code: q.code,
+						message: q.message,
+						decision: "quarantined",
+						provenance: { source: "plugin-bundle", plugin: q.plugin },
+					});
+					logger.warn("Quarantined GJC plugin surface", { plugin: q.plugin, surface: q.surfaceId, code: q.code });
+				}
+			} catch (error) {
+				gjcProducersComplete = false;
+				logger.warn("Failed to load always-on GJC plugin tools", { error: safeErrorForLog(error) });
 			}
-		} catch (error) {
-			gjcProducersComplete = false;
-			logger.warn("Failed to load always-on GJC plugin tools", { error: safeErrorForLog(error) });
 		}
 
 		const preExactCustomToolNames = customTools.map(tool => tool.name);
@@ -4343,28 +4395,30 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 		// Always-on constrained plugin hooks (validated registry surfaces). Additive
 		// and a no-op without installed plugins; the loader denies all dangerous APIs.
-		try {
-			const pluginHookResult = await loadConstrainedPluginHooks({
-				cwd,
-				activationGeneration: gjcActivationGeneration,
-			});
-			if (pluginHookResult.hooks.length > 0) {
-				inlineExtensions.push(createPluginHooksExtension(pluginHookResult.hooks));
-			}
-			for (const q of pluginHookResult.quarantine) {
-				gjcFindings.add({
-					identity: q.identity,
-					surfaceId: q.surfaceId,
-					code: q.code,
-					message: q.message,
-					decision: "quarantined",
-					provenance: { source: "plugin-bundle", plugin: q.plugin },
+		if (options.loadGjcPlugins !== false) {
+			try {
+				const pluginHookResult = await loadConstrainedPluginHooks({
+					cwd,
+					activationGeneration: gjcActivationGeneration,
 				});
-				logger.warn("Quarantined GJC plugin hook", { plugin: q.plugin, surface: q.surfaceId, code: q.code });
+				if (pluginHookResult.hooks.length > 0) {
+					inlineExtensions.push(createPluginHooksExtension(pluginHookResult.hooks));
+				}
+				for (const q of pluginHookResult.quarantine) {
+					gjcFindings.add({
+						identity: q.identity,
+						surfaceId: q.surfaceId,
+						code: q.code,
+						message: q.message,
+						decision: "quarantined",
+						provenance: { source: "plugin-bundle", plugin: q.plugin },
+					});
+					logger.warn("Quarantined GJC plugin hook", { plugin: q.plugin, surface: q.surfaceId, code: q.code });
+				}
+			} catch (error) {
+				gjcProducersComplete = false;
+				logger.warn("Failed to load constrained GJC plugin hooks", { error: safeErrorForLog(error) });
 			}
-		} catch (error) {
-			gjcProducersComplete = false;
-			logger.warn("Failed to load constrained GJC plugin hooks", { error: safeErrorForLog(error) });
 		}
 
 		let notificationCfg: NotificationConfig | undefined;
@@ -4857,17 +4911,19 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// Process provider registrations queued during extension loading.
 		// This must happen before the runner is created so that models registered by
 		// extensions are available for model selection on session resume / fallback.
-		const activeExtensionSources = extensionsResult.extensions.map(extension => extension.path);
-		modelRegistry.syncExtensionSources(activeExtensionSources);
-		for (const sourceId of new Set(activeExtensionSources)) {
-			modelRegistry.clearSourceRegistrations(sourceId);
-		}
-		if (extensionsResult.runtime.pendingProviderRegistrations.length > 0) {
+		// An audit has no extension providers of its own and must not prune the
+		// parent's live registrations from the shared model registry.
+		if (!trustedPromptOnly) {
+			const activeExtensionSources = extensionsResult.extensions.map(extension => extension.path);
+			modelRegistry.syncExtensionSources(activeExtensionSources);
+			for (const sourceId of new Set(activeExtensionSources)) {
+				modelRegistry.clearSourceRegistrations(sourceId);
+			}
 			for (const { name, config, sourceId } of extensionsResult.runtime.pendingProviderRegistrations) {
 				modelRegistry.registerProvider(name, config, sourceId);
 			}
-			extensionsResult.runtime.pendingProviderRegistrations = [];
 		}
+		extensionsResult.runtime.pendingProviderRegistrations = [];
 
 		// A startup extension can register the saved model after the initial
 		// recovery lookup. Reconsider the saved chain against that completed
@@ -5379,6 +5435,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			tools: Map<string, AgentTool>,
 			candidateModel?: Model,
 		): Promise<BuildSystemPromptResult> => {
+			if (trustedSystemPrompt !== undefined) {
+				return {
+					systemPrompt: typeof trustedSystemPrompt === "function" ? trustedSystemPrompt([]) : trustedSystemPrompt,
+					warnings: [],
+				};
+			}
 			// This callback is reused for later prompt/tool/model rebuilds. Retire
 			// the previous generation's evidence up front: from here until a
 			// complete pass republishes, consumers must read `unavailable` rather
@@ -5422,11 +5484,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			const appendPrompt =
 				[memoryInstructions, browserBackend.developerInstructions].filter(Boolean).join("\n\n") || undefined;
 			let pluginSystemAppendices = "";
-			try {
-				pluginSystemAppendices = await renderAlwaysOnSystemAppendices({ cwd: getLiveCwd() });
-			} catch (error) {
-				gjcProducersComplete = false;
-				logger.warn("Failed to render GJC plugin system appendices", { error: safeErrorForLog(error) });
+			if (options.loadGjcPlugins !== false) {
+				try {
+					pluginSystemAppendices = await renderAlwaysOnSystemAppendices({ cwd: getLiveCwd() });
+				} catch (error) {
+					gjcProducersComplete = false;
+					logger.warn("Failed to render GJC plugin system appendices", { error: safeErrorForLog(error) });
+				}
 			}
 
 			// Publication point for GJC bundle runtime evidence. Appendix rendering
@@ -5745,13 +5809,16 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// session-owned barrier makes any pre-admission artifact transformation
 			// visible before this provider context is normalized.
 			await session?.awaitPendingContextTransformations();
-			return extensionRunner ? await extensionRunner.emitContext(messages, scope, signal) : messages;
+			return !trustedPromptOnly && extensionRunner
+				? await extensionRunner.emitContext(messages, scope, signal)
+				: messages;
 		};
-		const onPayload = extensionRunner
-			? async (payload: unknown, _model?: Model, scope?: AttemptScopeRef, signal?: AbortSignal) => {
-					return await extensionRunner.emitBeforeProviderRequest(payload, scope, signal);
-				}
-			: undefined;
+		const onPayload =
+			!trustedPromptOnly && extensionRunner
+				? async (payload: unknown, _model?: Model, scope?: AttemptScopeRef, signal?: AbortSignal) => {
+						return await extensionRunner.emitBeforeProviderRequest(payload, scope, signal);
+					}
+				: undefined;
 		const onResponse: SimpleStreamOptions["onResponse"] | undefined = extensionRunner
 			? async (response, model, scope, signal) => {
 					await extensionRunner.emitAfterProviderResponse(response, model, scope, signal);
@@ -6208,6 +6275,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			thinkingLevel,
 			sessionManager,
 			settings,
+			trustedPromptOnly,
 			// The session's REQUESTED agent directory when the caller explicitly
 			// supplied it, independent of the reused global Settings singleton
 			// (which may belong to an earlier session). When the option is
@@ -6237,7 +6305,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			skills,
 			skillWarnings,
 			reloadSkills:
-				options.skills === undefined
+				!trustedPromptOnly && options.skills === undefined
 					? async reloadCwd => {
 							if (!settings.get("skills.enabled")) {
 								return { skills: getEmbeddedDefaultGjcSkills(), warnings: [] };
@@ -6278,8 +6346,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			rebuildSystemPrompt,
 			getMcpServerInstructions:
 				explicitMcpConfigPath === undefined ? () => mcpManager?.getServerInstructions() : undefined,
-			workspaceTree: options.workspaceTree ?? (workspaceTreeMode === "eager" ? resolvedWorkspaceTree : undefined),
-			workspaceTreeService: options.workspaceTree ? undefined : runtimeServices.workspaceTree,
+			workspaceTree:
+				options.workspaceTree ??
+				(workspaceTreeMode === "eager" || noWorkspaceScan ? resolvedWorkspaceTree : undefined),
+			skipIgnoreFiles: options.skipIgnoreFiles,
+			workspaceTreeService: options.workspaceTree || noWorkspaceScan ? undefined : runtimeServices.workspaceTree,
 			networkPrewarmService: runtimeServices.networkPrewarm,
 			onWorkspaceTreeReady: async tree => {
 				workspaceTreePromise = Promise.resolve(tree);
@@ -6559,7 +6630,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		};
 		// The non-deferred path must JOIN the task so a startup failure rejects
 		// createAgentSession rather than surfacing as an unhandled rejection.
-		if (!options.deferMemoryBackendStartup) await startMemoryBackend();
+		if (!trustedPromptOnly && !options.deferMemoryBackendStartup) await startMemoryBackend();
 
 		// Wire late catalog publications from every owned manager into the live
 		// session. Plugin-only managers also change after startup through
@@ -7060,7 +7131,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				return ownsMcpManager && mcpManager?.isToolsOnly() ? undefined : mcpManager;
 			},
 			startDeferredMcpConfig,
-			startDeferredMemoryBackend: options.deferMemoryBackendStartup ? startMemoryBackend : undefined,
+			startDeferredMemoryBackend:
+				!trustedPromptOnly && options.deferMemoryBackendStartup ? startMemoryBackend : undefined,
 			modelFallbackMessage,
 			lspServers,
 			eventBus,
