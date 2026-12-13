@@ -1401,9 +1401,14 @@ export class UiHelpers {
 							streamingBehavior: "steer" as const,
 							steerQueuePolicy: this.#compactionSteerQueuePolicy(firstPrompt),
 						};
-			// An idle drain can start another preflight. Esc drains the other queues,
-			// but only this closure still owns the first draft until admission.
+			// An idle drain can start another preflight. Keep the remainder unsent until
+			// admission: Esc cannot drain this local snapshot or interrupt skill building.
+			const needsAdmission =
+				rest.length > 0 &&
+				(!this.ctx.session.isStreaming || rest.some(message => this.#hasSkillInvocations(message.text)));
+			const admission = needsAdmission ? Promise.withResolvers<void>() : undefined;
 			const submittedSessionId = this.ctx.sessionManager?.getSessionId();
+			const submittedBranch = this.ctx.sessionManager?.getBranchGeneration();
 			let accepted = false;
 			const promptPromise = this.ctx.session
 				.collectQueuedMessages(ownedByFlush, () =>
@@ -1411,14 +1416,23 @@ export class UiHelpers {
 						...firstPromptOptions,
 						onPreflightAccepted: () => {
 							accepted = true;
+							admission?.resolve();
 						},
 					}),
 				)
 				.catch((error: unknown) => {
 					disposeFirstPrompt();
 					if (error instanceof Error && error.name === "PromptPreflightCancelledError") {
-						if (!accepted && !restored && this.ctx.sessionManager?.getSessionId() === submittedSessionId) {
-							restorePreflightDraft(this.ctx, { text: firstPrompt.originalText ?? firstPrompt.text });
+						if (accepted || restored) return;
+						restored = true;
+						if (
+							this.ctx.sessionManager?.getSessionId() === submittedSessionId &&
+							this.ctx.sessionManager?.getBranchGeneration() === submittedBranch
+						) {
+							const unsent = admission ? [firstPrompt, ...rest] : [firstPrompt];
+							restorePreflightDraft(this.ctx, {
+								text: unsent.map(message => message.originalText ?? message.text).join("\n\n"),
+							});
 							this.ctx.updateEditorBorderColor();
 							this.ctx.ui.requestRender();
 						}
@@ -1427,6 +1441,10 @@ export class UiHelpers {
 					restoreQueue(error);
 				});
 
+			if (admission) {
+				await Promise.race([admission.promise, promptPromise]);
+				if (restored) return;
+			}
 			for (const message of rest) {
 				await deliver(message);
 				// The first prompt failed while the rest was still being delivered: the whole batch is

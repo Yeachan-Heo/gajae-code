@@ -49,6 +49,46 @@ describe("flushCompactionQueue failure", () => {
 		}
 	});
 
+	it("returns the entire detached batch before newer input without dispatching the remainder", async () => {
+		const preflight = Promise.withResolvers<void>();
+		const prompt = vi.fn(() => preflight.promise);
+		const live = {
+			collectQueuedMessages: (_owned: unknown, deliver: () => Promise<void>) => deliver(),
+			prompt,
+			promptCustomMessage: vi.fn(),
+			customCommands: [],
+		};
+		const ctx = flushContext(
+			live as unknown as AgentSession,
+			[
+				{ text: "prefix: first", originalText: "first", mode: "steer" },
+				{ text: "prefix: second", originalText: "second", mode: "steer" },
+				{ text: "/skill:inspect", mode: "followUp" },
+			],
+			vi.fn(),
+		);
+		Object.assign(ctx, { pendingImages: [], ui: { requestRender: vi.fn() }, updateEditorBorderColor: vi.fn() });
+		ctx.skillCommands.set("skill:inspect", {
+			name: "inspect",
+			description: "Inspect",
+			filePath: "/unused/SKILL.md",
+			baseDir: "/unused",
+			source: "test",
+		});
+		const setText = vi.spyOn(ctx.editor, "setText");
+		const helper = new UiHelpers(ctx);
+		const flush = helper.flushCompactionQueue();
+		ctx.editor.getText = () => "newer";
+		preflight.reject(Object.assign(new Error("cancelled"), { name: "PromptPreflightCancelledError" }));
+		await flush;
+		await helper.flushCompactionQueue();
+		expect(prompt).toHaveBeenCalledTimes(1);
+		expect(live.promptCustomMessage).not.toHaveBeenCalled();
+		expect(setText).toHaveBeenCalledTimes(1);
+		expect(setText).toHaveBeenCalledWith("first\n\nsecond\n\n/skill:inspect\n\nnewer");
+		expect(ctx.compactionQueuedMessages).toEqual([]);
+	});
+
 	it("does not replay a first prompt cancelled after acceptance", async () => {
 		const prompt = vi.fn(async (_text: string, options: { onPreflightAccepted: () => void }) => {
 			options.onPreflightAccepted();

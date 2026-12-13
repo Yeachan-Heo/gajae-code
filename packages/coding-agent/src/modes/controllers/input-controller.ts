@@ -1293,7 +1293,7 @@ export class InputController {
 				this.#busyStreamingBehavior(),
 				composer,
 				pendingImages,
-				effectiveImages,
+				extensionResult,
 				draftText,
 			)
 		) {
@@ -1913,10 +1913,10 @@ export class InputController {
 		text: string,
 		origin: { sessionId: string; branchGeneration: number },
 		streamingBehavior: "steer" | "followUp",
-		options?: ComposerSubmissionOptions,
-		pendingImages: InteractiveModeContext["pendingImages"] = this.ctx.pendingImages,
-		effectiveImages: InteractiveModeContext["pendingImages"] = pendingImages,
-		draftText?: string,
+		options: ComposerSubmissionOptions | undefined,
+		pendingImages: InteractiveModeContext["pendingImages"],
+		extensionResult: Extract<InputExtensionResult, { handled: false }>,
+		draftText: string,
 	): Promise<boolean> {
 		const invocations = parseSkillInvocations(text, this.ctx.skillCommands ?? new Map());
 		if (invocations.length === 0) return false;
@@ -1925,7 +1925,7 @@ export class InputController {
 		// before its first await: clearing the editor makes onChange("") schedule a
 		// microtask that empties `ctx.pendingImages`, so reading it here finds nothing.
 		const imagesByInvocation = invocations.map(invocation => {
-			const referenced = this.#referencedImagesForText(invocation.args, effectiveImages);
+			const referenced = this.#referencedImagesForText(invocation.args, extensionResult.effectiveImages);
 			return referenced.length > 0 ? referenced : undefined;
 		});
 		const ownsComposer = !options || this.#canModifyComposer(options);
@@ -1933,10 +1933,14 @@ export class InputController {
 		// extensions first: the user may have typed or re-attached something newer meanwhile, so
 		// it only clears a composer that still holds this submission's draft and attachments.
 		const clearsComposer =
-			ownsComposer && (options !== undefined || this.#composerStillHolds(draftText ?? text, pendingImages));
+			ownsComposer && (options !== undefined || this.#composerStillHolds(draftText, pendingImages));
 		if (ownsComposer) this.ctx.editor.addToHistory(text);
 		if (clearsComposer) this.ctx.editor.setText("");
 		let dispatched = 0;
+		let accepted = false;
+		const onPreflightAccepted = () => {
+			accepted = true;
+		};
 		try {
 			for (let index = 0; index < invocations.length; index += 1) {
 				const invocation = invocations[index];
@@ -1958,7 +1962,7 @@ export class InputController {
 				if (this.ctx.sessionManager.getSessionId() !== origin.sessionId) return true;
 				if (!this.#branchUnchanged(origin.branchGeneration)) {
 					// The composer was cleared before the awaits, so hand the text back for resubmission.
-					this.#refuseAfterBranchChange(draftText ?? text, pendingImages, options);
+					this.#refuseAfterBranchChange(draftText, pendingImages, options);
 					return true;
 				}
 				const details: SkillPromptDetails = built.details;
@@ -2005,8 +2009,8 @@ export class InputController {
 						attribution: "user",
 					},
 					streamingBehavior === "followUp"
-						? { streamingBehavior, followUpQueuePolicy: "sequential" }
-						: { streamingBehavior, steerQueuePolicy: "sequential" },
+						? { streamingBehavior, followUpQueuePolicy: "sequential", onPreflightAccepted }
+						: { streamingBehavior, steerQueuePolicy: "sequential", onPreflightAccepted },
 				);
 				dispatched += 1;
 			}
@@ -2018,8 +2022,20 @@ export class InputController {
 		} catch (err) {
 			// Refused at prompt ingress or by session ownership before any skill message was sent, so nothing was recorded. Once one
 			// went out the draft stays consumed: resending it would run that skill a second time.
-			if (dispatched === 0 && isUnsentTurnRefusal(err))
-				this.#handBackDraft(draftText ?? text, pendingImages, options);
+			if (err instanceof Error && err.name === "PromptPreflightCancelledError") {
+				if (
+					!accepted &&
+					dispatched === 0 &&
+					ownsComposer &&
+					this.ctx.sessionManager.getSessionId() === origin.sessionId &&
+					this.#branchUnchanged(origin.branchGeneration)
+				) {
+					this.#restoreCancelledDraft(draftText, extensionResult);
+				}
+				return true;
+			}
+			if (!accepted && dispatched === 0 && isUnsentTurnRefusal(err))
+				this.#handBackDraft(draftText, pendingImages, options);
 			this.ctx.showError(`Failed to load skill: ${operatorErrorMessage(err, String(err))}`);
 		} finally {
 			if (dispatched > 0) (options?.editor ?? this.ctx.editor).consumeHistoryDraft?.(pendingImages);
@@ -2183,7 +2199,7 @@ export class InputController {
 				"followUp",
 				undefined,
 				pendingImages,
-				extensionResult.effectiveImages,
+				extensionResult,
 				draft,
 			)
 		) {
@@ -2230,30 +2246,37 @@ export class InputController {
 			);
 		} catch (error) {
 			if (!accepted && error instanceof Error && error.name === "PromptPreflightCancelledError") {
-				if (this.ctx.sessionManager.getSessionId() === submittedSessionId) {
-					const { originalDraft, imageSlots } = extensionResult;
-					// Alt+Enter leaves the draft editable during the hook. A replacement may
-					// still share the original slots, even after the attachment array changed.
-					const current = this.ctx.editor.getText();
-					const originals = originalDraft ? originalDraft.images : images;
-					const missingImage = originals?.some((image, index) => {
-						const slot = imageSlots?.[index] ?? index + 1;
-						const live = this.ctx.pendingImages[slot - 1];
-						return live?.data !== image.data || live?.mimeType !== image.mimeType;
-					});
-					if (missingImage) {
-						restorePreflightDraft(this.ctx, { text, images, originalDraft, imageSlots });
-					} else if (current.trim() !== draft) {
-						this.ctx.editor.setText([draft, current].filter(Boolean).join("\n\n"));
-					}
-					this.ctx.updateEditorBorderColor();
-					this.ctx.ui.requestRender();
+				if (
+					this.ctx.sessionManager.getSessionId() === submittedSessionId &&
+					this.#branchUnchanged(submittedBranch)
+				) {
+					this.#restoreCancelledDraft(draft, extensionResult);
 				}
 				return;
 			}
 			if (!accepted && isUnsentTurnRefusal(error)) this.#handBackDraft(draft, pendingImages);
 			throw error;
 		}
+	}
+
+	#restoreCancelledDraft(draft: string, result: Extract<InputExtensionResult, { handled: false }>): void {
+		const { originalDraft, imageSlots, inputImages: images } = result;
+		// Alt+Enter leaves the draft editable during the hook. A replacement may
+		// still share the original slots, even after the attachment array changed.
+		const current = this.ctx.editor.getText();
+		const originals = originalDraft ? originalDraft.images : images;
+		const missingImage = originals?.some((image, index) => {
+			const slot = imageSlots?.[index] ?? index + 1;
+			const live = this.ctx.pendingImages[slot - 1];
+			return live?.data !== image.data || live?.mimeType !== image.mimeType;
+		});
+		if (missingImage) {
+			restorePreflightDraft(this.ctx, { text: draft, images, originalDraft, imageSlots });
+		} else if (current.trim() !== draft) {
+			this.ctx.editor.setText([draft, current].filter(Boolean).join("\n\n"));
+		}
+		this.ctx.updateEditorBorderColor();
+		this.ctx.ui.requestRender();
 	}
 
 	/** Send editor text explicitly as a queued next-turn message. */

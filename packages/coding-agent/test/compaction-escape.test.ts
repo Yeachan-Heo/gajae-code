@@ -62,6 +62,8 @@ async function runScenario(
 		manual?: boolean;
 		maintenanceOnly?: boolean;
 		activeSubmission?: boolean;
+		retireBranch?: boolean;
+		skill?: boolean;
 		newerDraft?: boolean;
 		stripNewerImage?: boolean;
 		swapMarkers?: boolean;
@@ -393,6 +395,13 @@ async function runScenario(
 			return submission;
 		}
 		function submitActive(active: InteractiveMode) {
+			if (options.skill) {
+				attachOriginal(active);
+				return new InputController(active).submitText(`/skill:inspect ${original}`, {
+					ownsComposer: true,
+					editor: active.editor,
+				});
+			}
 			if (!options.freshFollowUp) {
 				return prepareActive(active).then(submission => submitInteractiveInput(active, session, submission));
 			}
@@ -407,6 +416,17 @@ async function runScenario(
 			}
 			return new InputController(active).handleFollowUp();
 		}
+		if (mode && options.skill) {
+			const filePath = temp.join("SKILL.md");
+			await Bun.write(filePath, "---\nname: inspect\ndescription: Inspect\n---\nInspect the attachment.");
+			mode.skillCommands.set("skill:inspect", {
+				name: "inspect",
+				description: "Inspect",
+				filePath,
+				baseDir: temp.path(),
+				source: "test",
+			});
+		}
 		const prompt = options.manual
 			? new CommandController(ctx).executeCompaction()
 			: mode
@@ -414,6 +434,8 @@ async function runScenario(
 				: session.prompt("perform the task");
 		await compactEntered.promise;
 		expect(session.isCompacting).toBe(true);
+		// /new fences the old branch before aborting, before the session id changes.
+		if (options.retireBranch) manager.invalidateBranchGeneration();
 		if (mode && options.newerDraft && !options.freshFollowUp) {
 			const draft = newerDraft;
 			mode.pendingImages = [newerImage];
@@ -518,6 +540,16 @@ async function runScenario(
 							: 1,
 		);
 		expect(text).toBe(options.queue && !options.hookVeto && !mode ? "queued during compaction" : "");
+		if (mode && (options.retireBranch || options.skill)) {
+			expect(mode.editor.getText()).toBe(
+				options.skill
+					? '/skill:inspect inspect [image 1] source="/tmp/[image 2].png" again [image 1]\n\nnewer draft [image 2] source="/tmp/[image 1].png"'
+					: newerDraft,
+			);
+			expect(mode.pendingImages).toEqual(options.skill ? [...images, newerImage] : [newerImage]);
+			expect(mode.hasPendingSubmission()).toBe(false);
+			return { presses, calls, sequence };
+		}
 		if (mode) {
 			expect(mode.editor.getText()).toBe(
 				options.newerDraft
@@ -618,6 +650,14 @@ test("an aborted usage-based preflight does not start another context check or r
 
 test("an aborted post-turn result alone skips goal completion", async () => {
 	await runScenario("post-turn-maintenance-result", { goal: true, maintenanceOnly: true });
+}, 20000);
+
+test("a retired Enter preflight cannot hand attachments back to the successor", async () => {
+	await runScenario("retired", { preflight: true, activeSubmission: true, newerDraft: true, retireBranch: true });
+}, 20000);
+
+test("skill preflight Esc restores the original command and sparse attachment ahead of newer input", async () => {
+	await runScenario("skill", { preflight: true, activeSubmission: true, newerDraft: true, skill: true });
 }, 20000);
 
 test("preflight Esc restores the active multimodal submission and reconciles its optimistic entry", async () => {
