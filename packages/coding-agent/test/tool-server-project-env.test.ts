@@ -262,6 +262,12 @@ describe.skipIf(process.platform === "win32")("gopls and project .env Go setting
 		60_000,
 	);
 
+	it("leaves module lookups on for a project GOFIPS140 that sets no build tag", async () => {
+		for (const value of ["off", "latest"]) {
+			expect((await probeGopls(false, { GOFIPS140: value })).gopls).toEqual({});
+		}
+	}, 30_000);
+
 	it("does not let a project GOENV=off discard the settings a user saved with go env -w", async () => {
 		expect((await probeGopls(false, { GOENV: "off" })).gopls).toEqual({});
 	}, 30_000);

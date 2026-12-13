@@ -211,8 +211,8 @@ const GOPLS_ENV_OFF_VALUES = new Map([
  * the next proxy when one answers "not found"), by naming where the modules
  * already are, or by changing which imports there are to resolve. `GOENV` names a
  * file that can hold the others, and so can the `go.env` of the Go installation
- * that `GOROOT` or `GOTOOLCHAIN` picks. Match names only: `GOFLAGS` alone does this
- * through `-mod`, `-modfile`, `-overlay` and `-tags`, and `GOFIPS140` sets a build tag.
+ * that `GOROOT` or `GOTOOLCHAIN` picks. Do not match `GOFLAGS` by its text: `-mod`,
+ * `-modfile`, `-overlay` and `-tags` all do this. `GOFIPS140` can set a build tag.
  */
 const GO_MODULE_LOOKUP_ENV = new Set([
 	"GOPRIVATE",
@@ -231,10 +231,15 @@ const GO_MODULE_LOOKUP_ENV = new Set([
 	"GOTOOLCHAIN",
 ]);
 
+/** Values of those settings that keep nothing private: no `GOENV` file, and no `GOFIPS140` build tag. */
+const GO_LOOKUP_NEUTRAL_VALUES = new Map([
+	["GOENV", ["off"]],
+	["GOFIPS140", ["off", "latest"]],
+]);
+
 /** Whether `gopls` may ask a public host about a private module once this project value is dropped. */
 function droppingExposesLookups(key: string, value: string | undefined): boolean {
-	// `GOENV=off` names no file, so dropping it loses no lookup setting.
-	return GO_MODULE_LOOKUP_ENV.has(key) && !(key === "GOENV" && value === "off");
+	return GO_MODULE_LOOKUP_ENV.has(key) && !GO_LOOKUP_NEUTRAL_VALUES.get(key)?.includes(value ?? "");
 }
 
 /**
