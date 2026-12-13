@@ -13536,8 +13536,13 @@ export class SessionManager {
 		if (isOwnershipWriteRefusal(normalized)) return normalized;
 		// So is a bounded wait for another writer that ran out: nothing was written.
 		if (isTranscriptBusy(normalized)) return normalized;
-		// The store rejected the replacement before writing. Compaction must still be able to retry.
-		if (normalized instanceof SessionNearLimitRewriteError) return normalized;
+		// The store rejected the replacement before writing. Keep publication debt
+		// even for a first write, without poisoning a later compaction retry.
+		if (normalized instanceof SessionNearLimitRewriteError) {
+			this.#needsFullRewriteOnNextPersist = true;
+			this.#flushed = false;
+			return normalized;
+		}
 		if (!this.#persistError) this.#persistError = normalized;
 		if (!this.#persistErrorReported) {
 			this.#persistErrorReported = true;
@@ -18146,6 +18151,10 @@ export class SessionManager {
 	/** Flush pending writes to disk. Call before switching sessions or on shutdown. */
 	async flush(): Promise<void> {
 		await this.#queuePersistTask(async () => {
+			// Neither a deferred first message nor a pending migration alone requires publication.
+			if (this.#needsFullRewriteOnNextPersist && !this.#flushed && !this.#readOnlyResume) {
+				await this.#rewriteFileContents();
+			}
 			if (this.#persistWriter) {
 				await this.#persistWriter.flush();
 				await this.#persistWriter.fsync();
@@ -20340,7 +20349,7 @@ export class SessionManager {
 				const liveBytesBefore =
 					err instanceof SessionNearLimitRewriteError ? err.transcriptBytes : this.getTranscriptFileBytes();
 				if (err instanceof SessionNearLimitRewriteError) {
-					this.#needsFullRewriteOnNextPersist = true;
+					this.#recordPersistError(err);
 					throw nearLimit(liveBytesBefore);
 				}
 				try {
@@ -20351,7 +20360,7 @@ export class SessionManager {
 					// edit, is not lost), but the receipt is not durable yet: report
 					// the typed near-limit outcome instead of an unclassified abort.
 					if (rewriteError instanceof SessionNearLimitRewriteError) {
-						this.#needsFullRewriteOnNextPersist = true;
+						this.#recordPersistError(rewriteError);
 						throw nearLimit(liveBytesBefore);
 					}
 					throw rewriteError;

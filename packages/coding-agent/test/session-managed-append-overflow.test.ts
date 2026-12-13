@@ -133,6 +133,29 @@ describe("SessionManager managed append overflow recovery", () => {
 			} catch {}
 		}
 	});
+	it("retains a refused first publication through flush and close until retry succeeds", async () => {
+		const root = makeTempDir();
+		const cwd = path.join(root, "workspace");
+		await fs.promises.mkdir(cwd);
+		const manager = SessionManager.create(cwd, SessionManager.managedDestination(cwd, path.join(root, "agent")));
+		manager.appendMessage({ role: "user", content: "resident only", timestamp: 1 });
+		const sessionFile = manager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected managed session file");
+		const replace = vi.spyOn(ManagedSessionDescendantStore.prototype, "replaceSync").mockImplementation(() => {
+			throw new Error("content_too_large");
+		});
+		try {
+			await expect(manager.ensureOnDisk()).rejects.toBeInstanceOf(SessionNearLimitRewriteError);
+			await expect(manager.flush()).rejects.toBeInstanceOf(SessionNearLimitRewriteError);
+			await expect(manager.close()).rejects.toBeInstanceOf(SessionNearLimitRewriteError);
+			expect(await Bun.file(sessionFile).exists()).toBe(false);
+		} finally {
+			replace.mockRestore();
+			await manager.close();
+		}
+		expect(await Bun.file(sessionFile).text()).toContain("resident only");
+	});
+
 	it("surfaces SessionNearLimitRewriteError without blocking subsequent writes", async () => {
 		const root = makeTempDir();
 		const cwd = path.join(root, "workspace");
@@ -174,6 +197,7 @@ describe("SessionManager managed append overflow recovery", () => {
 			expect(rejectedBytes).toBeGreaterThan(0);
 			expect(rewriteError.transcriptBytes).toBe(rejectedBytes);
 			expect(rewriteError.capBytes).toBe(MANAGED_ARTIFACT_MAX_FILE_BYTES);
+			await expect(manager.flush()).rejects.toBeInstanceOf(SessionNearLimitRewriteError);
 
 			vi.restoreAllMocks();
 			manager.appendMessage({ role: "user", content: "after rejection", timestamp: 2 });
@@ -231,6 +255,12 @@ describe("SessionManager managed append overflow recovery", () => {
 			expect(appendError.entryBytes).toBe(appendedBytes);
 			expect(appendError.entryBytes).toBeLessThan(appendError.capBytes);
 			expect(appendError.capBytes).toBe(MANAGED_ARTIFACT_MAX_FILE_BYTES);
+			await expect(manager.flush()).rejects.toBeInstanceOf(SessionNearLimitRewriteError);
+			vi.restoreAllMocks();
+			await manager.flush();
+			const file = manager.getSessionFile();
+			if (!file) throw new Error("Expected managed session file");
+			expect(await Bun.file(file).text()).toContain("after-overflow");
 		} finally {
 			try {
 				await manager.close();
