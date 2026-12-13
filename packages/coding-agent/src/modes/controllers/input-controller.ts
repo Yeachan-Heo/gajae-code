@@ -17,6 +17,7 @@ import {
 	type ComposerSubmissionOptions,
 	canApplyComposerSubmission,
 	type InteractiveModeContext,
+	manualCommandEscapeHandlers,
 	type SubmittedUserInput,
 	stopInteractiveActivityIndicator,
 } from "../../modes/types";
@@ -717,6 +718,12 @@ export class InputController {
 				// into a full workflow/session abort while the agent is streaming.
 				this.#resetEscapeGestures();
 				return undefined;
+			}
+			const commandEscape = this.ctx.editor.onEscape;
+			if (commandEscape && manualCommandEscapeHandlers.has(commandEscape)) {
+				this.#resetEscapeGestures();
+				commandEscape();
+				return { consume: true };
 			}
 			if (
 				this.#handleCancellableWorkEscape({
