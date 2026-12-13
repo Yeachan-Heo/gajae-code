@@ -3190,6 +3190,50 @@ describe("TUI terminal-state regressions", () => {
 				tui.stop();
 			}
 		});
+		it("preserves shell history on height growth after restart", async () => {
+			const term = new VirtualTerminal(40, 6, { isProcessTerminal: true });
+			const tui = new TUI(term);
+			tui.setClearOnShrink(true);
+			const transcriptRows = rows("transcript-", 14);
+			const transcript = new MutableLinesComponent([...transcriptRows, ...rows("working-", 2)]);
+			const status = new MutableLinesComponent(["PINNED_STATUS"]);
+			tui.addChild(transcript);
+			tui.addChild(status);
+			tui.setBottomPinnedComponent(status);
+
+			try {
+				tui.start();
+				await settle(term);
+
+				transcript.setLines(transcriptRows);
+				tui.requestRender();
+				await settle(term);
+
+				tui.suspend();
+				for (const row of rows("shell-output-", 10)) {
+					term.write(`${row}\r\n`);
+				}
+				tui.start();
+				await settle(term);
+
+				const shellRows = rows("shell-output-", 5);
+				const restartedScrollback = term.getScrollBuffer().map(line => line.trim());
+				for (const row of shellRows) {
+					expect(restartedScrollback).toContain(row);
+				}
+
+				term.resize(40, 8);
+				await settle(term);
+
+				const resizedScrollback = term.getScrollBuffer().map(line => line.trim());
+				for (const row of shellRows) {
+					expect(resizedScrollback).toContain(row);
+				}
+				expect(visible(term).at(-1)?.trim()).toBe("PINNED_STATUS");
+			} finally {
+				tui.stop();
+			}
+		});
 		it("admits append-only rows produced while temporarily stopped before repainting", async () => {
 			const term = new VirtualTerminal(32, 5, { isProcessTerminal: true });
 			const tui = new TUI(term);
