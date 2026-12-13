@@ -155,7 +155,7 @@ export interface AuthorizationProviderStatus {
 	category: ProviderCategory;
 	/** Registration methods from the provider auth catalog. */
 	methods: ProviderAuthMethods;
-	/** Headless-only flows the desktop app does not offer. */
+	/** Not offered by the desktop app: a headless-only flow, or a sign-in the app has no client for. */
 	desktopHidden?: true;
 	/** Enrollment calls the real AuthStorage provider login implementation. */
 	canEnroll: boolean;
