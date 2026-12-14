@@ -722,6 +722,7 @@ function ProviderDetail(
 						<AccountsSection
 							state={accounts}
 							locked={locked || !!otherFlow}
+							unused={!row.configured}
 							onRetry={() => props.onRetryAccounts?.(row.id)}
 							onRemove={account => props.onRemoveAccount?.(row.id, account)}
 						/>

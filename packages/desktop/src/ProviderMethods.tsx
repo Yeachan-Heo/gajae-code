@@ -266,11 +266,14 @@ export function KeyMethod({
 export function AccountsSection({
 	state,
 	locked,
+	unused,
 	onRetry,
 	onRemove,
 }: {
 	state: ProviderAccountsState;
 	locked: boolean;
+	/** No stored credential is in effect for the provider, so none is marked as in use. */
+	unused?: boolean;
 	onRetry(): void;
 	onRemove(account: DesktopAuthAccount): void;
 }) {
@@ -323,7 +326,9 @@ export function AccountsSection({
 									{account.kind === "oauth" && (
 										<span className="model-role-tag">{t("providers.accountKindOAuth")}</span>
 									)}
-									{account.active && <span className="model-role-tag">{t("providers.accountActive")}</span>}
+									{account.active && !unused && (
+										<span className="model-role-tag">{t("providers.accountActive")}</span>
+									)}
 								</span>
 							</span>
 							{state.removing === account.id ? (

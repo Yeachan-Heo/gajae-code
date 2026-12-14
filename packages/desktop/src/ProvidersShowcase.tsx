@@ -202,6 +202,8 @@ interface FixtureState {
 	label: MessageKey;
 	group: "list" | "detail" | "flow" | "setup";
 	selected?: string;
+	/** What the selected fixture provider reports in this state, over its listed values. */
+	patch?: Partial<DesktopAuthProvider>;
 	tool?: ProviderTool;
 	query?: string;
 	loaded?: boolean;
@@ -341,6 +343,43 @@ function fixtureStates(): FixtureState[] {
 		},
 		{ label: "providers.showcaseStateExternal", group: "detail", selected: "design-local-gateway" },
 		{ label: "providers.showcaseStateExternalModels", group: "detail", selected: "design-configured-outside" },
+		// A key saved for another address: in the store, listed under Accounts, not in effect here.
+		{
+			label: "providers.showcaseStateStoredUnused",
+			group: "detail",
+			selected: "design-cloud-gateway",
+			patch: { stored: true, credentialKinds: ["api_key"] },
+			accounts: {
+				provider: "design-cloud-gateway",
+				status: "ready",
+				accounts: [
+					{ id: "DESIGN-ONLY-key", kind: "api_key", label: "API key …9f3a", active: true, removable: true },
+				],
+			},
+		},
+		{
+			label: "providers.showcaseStatePasteOnlyHint",
+			group: "detail",
+			selected: "design-browser-sign-in",
+			patch: { methods: { signIn: { kind: "browser", manualCodeOnly: true } } },
+		},
+		// A local server set up to send no key while its stored key is in effect for the address.
+		{
+			label: "providers.showcaseStateKeylessWithKey",
+			group: "detail",
+			selected: "design-local-server",
+			patch: { configured: true, stored: true, credentialKinds: ["api_key"] },
+			endpoint: {
+				provider: "design-local-server",
+				status: "ready",
+				endpoint: {
+					provider: "design-local-server",
+					values: { baseUrl: "http://127.0.0.1:11434" },
+					source: { baseUrl: "models.yml" },
+					keyless: true,
+				},
+			},
+		},
 		{ label: "providers.showcaseStateStarting", group: "flow", selected: korean, flow: flow(korean, "authorizing") },
 		{
 			label: "providers.showcaseStateBrowser",
@@ -579,6 +618,36 @@ function fixtureStates(): FixtureState[] {
 			},
 		},
 		{
+			label: "providers.showcaseStateKeyNeedsAddress",
+			group: "flow",
+			selected: "design-cloud-gateway",
+			keyState: {
+				provider: "design-cloud-gateway",
+				status: "error",
+				error: providerErrorText("credential_origin_required", t("providers.showcaseNameEndpoint")),
+				code: "credential_origin_required",
+			},
+		},
+		{
+			label: "providers.showcaseStateEndpointKeyRequired",
+			group: "flow",
+			selected: "design-cloud-gateway",
+			endpoint: {
+				provider: "design-cloud-gateway",
+				status: "saved",
+				catalogRefreshed: false,
+				catalogStatus: "key_required",
+			},
+		},
+		// A confirmed change while another credential is still in effect at the new address.
+		{
+			label: "providers.showcaseStateEndpointRebound",
+			group: "flow",
+			selected: "design-cloud-gateway",
+			patch: { configured: true, stored: true, credentialKinds: ["api_key"] },
+			endpoint: { provider: "design-cloud-gateway", status: "saved", catalogRefreshed: true, rebound: true },
+		},
+		{
 			label: "providers.showcaseStateEndpointRebind",
 			group: "flow",
 			selected: "design-cloud-gateway",
@@ -749,7 +818,16 @@ function FixturePanel({ state, onLocal, onDone }: { state: FixtureState; onLocal
 	const shown = visibleFlow(state.flow ?? null, owned);
 	return (
 		<ProvidersPanel
-			groups={projectProviders(state.loaded === false ? [] : fixtureProviders(), fixtureModels, shown, owned)}
+			groups={projectProviders(
+				state.loaded === false
+					? []
+					: fixtureProviders().map(provider =>
+							state.patch && provider.id === state.selected ? { ...provider, ...state.patch } : provider,
+						),
+				fixtureModels,
+				shown,
+				owned,
+			)}
 			totalModels={fixtureModels.length}
 			loaded={state.loaded !== false}
 			loadError={state.loadError ? t("providers.loadFailed") : undefined}
