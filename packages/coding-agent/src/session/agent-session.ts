@@ -5000,6 +5000,7 @@ export class AgentSession {
 	readonly #deferredOwnerShutdownFinalizations = new Set<Promise<void>>();
 	#newSessionTransition: Promise<boolean> | undefined;
 	#assertCommittedAuditSeed?: () => void;
+	#assertAdoptedAuditSession?: () => void;
 	#pendingExtensionNewSessionSetups = 0;
 	// Extension system
 	#extensionRunner: ExtensionRunner | undefined = undefined;
@@ -23954,6 +23955,9 @@ export class AgentSession {
 		const transition = this.#runNewSessionTransition(options).finally(async () => {
 			try {
 				if (!this.#isDisposed) this.#reconnectToAgent();
+				const adopted = this.#assertAdoptedAuditSession;
+				this.#assertAdoptedAuditSession = undefined;
+				if (adopted && !this.#isDisposed) await this.#notifyCommittedSwitchListeners(adopted);
 				if (this.sessionId !== previousSessionId) await this.notifySessionIdentityChanged();
 			} finally {
 				const verify = this.#assertCommittedAuditSeed;
@@ -23991,6 +23995,7 @@ export class AgentSession {
 				}
 			};
 			try {
+				this.#assertAdoptedAuditSession = assertCurrent;
 				audit.onAdopted();
 			} finally {
 				this.#commitSessionTransition();
@@ -24229,6 +24234,17 @@ export class AgentSession {
 				manager.finishOwnerSubagentShutdown(lease, "release", { drainResumeQueue: !this.#isDisposed });
 			}
 			throw error;
+		}
+	}
+
+	async #notifyCommittedSwitchListeners(assertCurrent?: () => void): Promise<void> {
+		for (const listener of [...this.#committedSessionSwitchListeners]) {
+			assertCurrent?.();
+			try {
+				await listener();
+			} catch (error) {
+				logger.warn("Committed session switch listener failed", { error: String(error) });
+			}
 		}
 	}
 
@@ -36635,16 +36651,7 @@ export class AgentSession {
 				// same-file reload that replaced the logical identity still publishes the new
 				// identity, but #rebindSwitchedSessionMode does not run for it, so the
 				// listeners would detach the live mode. Pair them with that rebind.
-				const committedSwitchListeners = differentSessionCommitted
-					? [...this.#committedSessionSwitchListeners]
-					: [];
-				for (const listener of committedSwitchListeners) {
-					try {
-						await listener();
-					} catch (error) {
-						logger.warn("Committed session switch listener failed", { error: String(error) });
-					}
-				}
+				if (differentSessionCommitted) await this.#notifyCommittedSwitchListeners();
 				await this.notifySessionIdentityChanged();
 			}
 		}

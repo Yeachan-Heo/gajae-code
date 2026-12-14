@@ -229,6 +229,8 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 			const showError = vi.spyOn(auditMode, "showError");
 			auditMode.ui.start();
 			await auditMode.initHooksAndCustomTools();
+			await auditMode.planModeController.enter();
+			expect(auditMode.planModeController.enabled).toBe(true);
 			const widgets = () => auditMode.hookWidgetContainerAbove.render(80).join("\n");
 			expect(widgets()).toContain("Source-only widget");
 			terminal.sendInput("a");
@@ -246,6 +248,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				expect.arrayContaining(["Restart from audit (new clean session)"]),
 			);
 			expect(beforeSwitch).toHaveBeenCalledTimes(1);
+			expect(auditMode.planModeController.enabled).toBe(outcome === "veto");
 			terminal.sendInput("b");
 			if (outcome === "veto") {
 				expect(manager.getSessionId()).toBe(sourceId);
@@ -260,6 +263,8 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 			if (outcome === "success") {
 				expect(newInput).toHaveBeenCalledWith("b");
 				expect(widgets()).toContain("Successor shared widget");
+				await auditMode.goalModeController.enter({ objective: "successor objective", silent: true });
+				expect(auditMode.goalModeController.enabled).toBe(true);
 			} else {
 				expect(newInput).not.toHaveBeenCalled();
 			}
