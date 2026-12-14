@@ -209,7 +209,8 @@ export function withoutProjectEnv(
 		if (restriction !== undefined) kept[name] = restriction;
 		else delete kept[name];
 	}
-	if (!kept.HOME && removed.some(name => PROJECT_HOME_SPAWN_ENV.has(canonicalEnvKey(name)))) {
+	const hasHome = Object.entries(kept).some(([name, value]) => canonicalEnvKey(name) === "HOME" && value);
+	if (!hasHome && removed.some(name => PROJECT_HOME_SPAWN_ENV.has(canonicalEnvKey(name)))) {
 		const home = trustedHome();
 		if (home !== undefined) kept.HOME = home;
 	}
@@ -226,12 +227,24 @@ export function gjcChildInheritedEnv(
 	env: Record<string, string | undefined> = process.env,
 	childAgentDir: string = getAgentDir(),
 ): Record<string, string | undefined> {
-	const inherited = withoutProjectEnv(withoutUserFileEnv(env, childAgentDir));
-	for (const name of ["GJC_CODING_AGENT_DIR", "PI_CODING_AGENT_DIR"]) {
-		const directory = inherited[name];
-		if (directory && !path.isAbsolute(directory)) inherited[name] = path.resolve(childAgentDir);
+	return withAbsoluteAgentDir(withoutProjectEnv(withoutUserFileEnv(env, childAgentDir)), childAgentDir);
+}
+
+/**
+ * A copy of `env` for a child in another directory: a relative agent directory becomes
+ * `agentDir`, or by default the directory it names from here.
+ */
+export function withAbsoluteAgentDir(
+	env: Record<string, string | undefined>,
+	agentDir?: string,
+): Record<string, string | undefined> {
+	const result = { ...env };
+	for (const [name, value] of Object.entries(result)) {
+		const key = canonicalEnvKey(name);
+		if (key !== "GJC_CODING_AGENT_DIR" && key !== "PI_CODING_AGENT_DIR") continue;
+		if (value && !path.isAbsolute(value)) result[name] = path.resolve(agentDir ?? value);
 	}
-	return inherited;
+	return result;
 }
 
 /**
