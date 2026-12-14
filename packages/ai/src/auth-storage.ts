@@ -1061,6 +1061,14 @@ const DEFAULT_USAGE_PROVIDER_DESCRIPTORS: readonly UsageProviderDescriptor[] = [
 			return module.grokCliUsageProvider;
 		}),
 	},
+	{
+		id: "agy",
+		supports: supportsProvider("agy"),
+		load: memoizeUsageProvider(() => {
+			const module = require("./usage/agy") as { agyUsageProvider: UsageProvider };
+			return module.agyUsageProvider;
+		}),
+	},
 ];
 
 const DEFAULT_USAGE_PROVIDER_DESCRIPTOR_BY_ID = new Map<Provider, UsageProviderDescriptor>(
@@ -1432,6 +1440,7 @@ function isAbortSignalOption(
 
 const HEALTH_CACHE_PREFIX = "account_health:v1:local:row:";
 const SOURCE_HEALTH_CACHE_PREFIX = "account_health:v1:source:";
+const SOURCE_USAGE_CACHE_PREFIX = "account_usage:v1:source:";
 const PRESENTATION_RETENTION_MS = 24 * 60 * 60_000;
 
 function safeUsageReport(report: UsageReport): SafeUsageReport {
@@ -5605,6 +5614,13 @@ export class AuthStorage {
 			}
 
 			if (entries.length === 0) {
+				if (providerId === "agy" && options?.provider === "agy") {
+					const request = this.#buildUsageRequest(provider, { type: "api_key", apiKey: "" }, baseUrl);
+					if (!providerImpl.supports || providerImpl.supports(request)) {
+						requests.push(request);
+					}
+					continue;
+				}
 				const runtimeKey = this.#runtimeOverrides.get(providerId);
 				const envKey = getEnvApiKey(providerId);
 				const apiKey = runtimeKey ?? envKey;
@@ -6190,6 +6206,82 @@ export class AuthStorage {
 			JSON.stringify(payload),
 			Math.floor(retainUntil / 1000),
 		);
+	}
+
+	peekCachedUsageForSource(provider: string, source: "env" | "config" | "runtime"): CachedUsageReport | undefined {
+		const raw = this.#store.getCache(`${SOURCE_USAGE_CACHE_PREFIX}${provider}:${source}`);
+		if (!raw) return undefined;
+		try {
+			const parsed = JSON.parse(raw) as {
+				report?: UsageReport;
+				fetchedAt?: number;
+				freshUntil?: number;
+				retainUntil?: number;
+			};
+			const now = Date.now();
+			if (!parsed.report || !parsed.retainUntil || parsed.retainUntil <= now) return undefined;
+			const freshUntil = parsed.freshUntil ?? 0;
+			return {
+				report: parsed.report,
+				fetchedAt: parsed.fetchedAt ?? parsed.report.fetchedAt ?? 0,
+				freshUntil,
+				retainUntil: parsed.retainUntil,
+				freshness: freshUntil > now ? "fresh" : "stale-last-good",
+			};
+		} catch {
+			return undefined;
+		}
+	}
+
+	recordUsageForSource(provider: string, source: "env" | "config" | "runtime", report: UsageReport): void {
+		const now = Date.now();
+		const freshUntil = now + 15 * 60_000;
+		const retainUntil = now + 24 * 60 * 60_000;
+		const storedReport: UsageReport = {
+			provider: report.provider,
+			fetchedAt: report.fetchedAt ?? now,
+			limits: report.limits,
+			...(report.metadata ? { metadata: report.metadata } : {}),
+		};
+		this.#store.setCache(
+			`${SOURCE_USAGE_CACHE_PREFIX}${resolveOAuthStorageProvider(provider)}:${source}`,
+			JSON.stringify({ report: storedReport, fetchedAt: storedReport.fetchedAt, freshUntil, retainUntil }),
+			Math.floor(retainUntil / 1000),
+		);
+	}
+
+	/** Explicit usage probe for external credentialless CLI providers such as `agy`. */
+	async checkExternalCliProviderUsage(
+		provider: Provider,
+		signal?: AbortSignal,
+	): Promise<{ provider: string; ok: boolean | null; reason?: string; report?: UsageReport }> {
+		const providerImpl = this.#usageProviderResolver?.(provider);
+		if (!providerImpl) {
+			return { provider, ok: null, reason: "External CLI usage provider is unavailable" };
+		}
+		try {
+			const report = await providerImpl.fetchUsage(
+				{ provider, credential: { type: "api_key", apiKey: "" }, signal },
+				{ fetch: globalThis.fetch, logger: this.#usageLogger },
+			);
+			if (!report) {
+				return { provider, ok: null, reason: "CLI usage unavailable" };
+			}
+			const sanitized: UsageReport = {
+				provider: report.provider,
+				fetchedAt: report.fetchedAt,
+				limits: report.limits,
+				...(report.metadata ? { metadata: report.metadata } : {}),
+			};
+			this.recordUsageForSource(provider, "runtime", sanitized);
+			return { provider, ok: true, report: sanitized };
+		} catch (error) {
+			return {
+				provider,
+				ok: false,
+				reason: scrubHealthReason(error instanceof Error ? error.message : String(error)),
+			};
+		}
 	}
 
 	#recordCredentialHealth(provider: Provider, credentialId: number, health: CachedCredentialHealth): void {
