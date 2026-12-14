@@ -4777,6 +4777,7 @@ export class AgentSession {
 				...identity,
 				sessionFile: this.sessionManager.getSessionFile(),
 				stateFile: this.#runtimeStateMarkerFile(identity),
+				filesystemConfined: this.sessionManager.isFilesystemConfined(),
 			};
 		};
 		this.#unregisterRuntimeStateFinalizer = registerCoordinatorRuntimeStateFinalizer(

@@ -73,6 +73,22 @@ export class WorkspaceConfinement {
 		return confinement;
 	}
 
+	/**
+	 * The root of a confined session in this process that contains `directory`.
+	 * Roots stay listed for the life of the process: once a model could write under a
+	 * root, its git config and attributes stay untrusted after the session ends.
+	 */
+	static rootContaining(directory: string): string | undefined {
+		if (WorkspaceConfinement.#byRoot.size === 0) return undefined;
+		const candidates = equivalentPaths(directory);
+		for (const root of WorkspaceConfinement.#byRoot.keys()) {
+			for (const rootPath of equivalentPaths(root)) {
+				if (candidates.some(candidate => candidate === rootPath || pathIsWithin(rootPath, candidate))) return root;
+			}
+		}
+		return undefined;
+	}
+
 	readonly root: string;
 	#pinned: Promise<PinnedRoot> | undefined;
 
@@ -219,6 +235,29 @@ export class WorkspaceConfinement {
  */
 export function isGjcControlPath(relative: string): boolean {
 	return relative.split(path.sep).some(component => component.toLowerCase() === GJC_DIR);
+}
+
+/**
+ * Why the host must not run git in `directory`, or `undefined` when it may. A model in a
+ * confined session can rewrite `.git/config` under its root (clean filters, fsmonitor,
+ * hooks), and host git would run those commands outside the sandbox.
+ */
+export function hostGitRefusal(directory: string): string | undefined {
+	const root = WorkspaceConfinement.rootContaining(directory);
+	return root === undefined
+		? undefined
+		: `gjc does not run git outside the sandbox in a confined session root (${root}): ${directory}`;
+}
+
+/** The lexical path and, when it exists, its canonical path. */
+function equivalentPaths(candidate: string): string[] {
+	const resolved = path.resolve(candidate);
+	try {
+		const real = fsSync.realpathSync(resolved);
+		return real === resolved ? [resolved] : [resolved, real];
+	} catch {
+		return [resolved];
+	}
 }
 
 /** For callers that hold only a root path, e.g. a task child validating its cwd against the parent's root. */

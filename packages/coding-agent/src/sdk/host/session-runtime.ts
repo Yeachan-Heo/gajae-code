@@ -7793,7 +7793,11 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			onDeadlineExceeded: async (_correlation, signal, isCurrent) => {
 				// Project `.gjc` files are not an opt-in. The shared helper reads the
 				// user/global layer and runtime overrides only (#5583).
-				await autosaveWorktreeOnPromptDeadline(ctx.cwd, options.settings, { isCurrent, signal });
+				await autosaveWorktreeOnPromptDeadline(ctx.cwd, options.settings, {
+					isCurrent,
+					signal,
+					confined: ctx.sessionManager.isFilesystemConfined(),
+				});
 			},
 			onExpired: correlation => {
 				// The manager invokes retirement only after confirmed settlement and

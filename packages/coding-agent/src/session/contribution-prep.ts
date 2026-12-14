@@ -6,6 +6,7 @@ import type { AssistantMessage, ToolResultMessage, UserMessage } from "@gajae-co
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { resolveGjcCommand } from "../task/gjc-command";
 import { shortenPath } from "../tools/render-utils";
+import { hostGitRefusal } from "../tools/workspace-confine";
 
 export const CONTRIBUTION_PREP_SCHEMA_VERSION = 1;
 
@@ -313,6 +314,7 @@ async function gitOutput(
 	state: RedactionState,
 	maxChars = MAX_GIT_OUTPUT_CHARS,
 ): Promise<string> {
+	if (hostGitRefusal(cwd)) return "";
 	try {
 		const proc = Bun.spawn(["git", ...args], {
 			env: projectSafeSpawnEnv(),

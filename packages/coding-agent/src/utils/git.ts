@@ -11,6 +11,7 @@ import {
 } from "../commit/git/diff";
 import type { FileDiff, FileHunks, NumstatEntry } from "../commit/types";
 import { ToolAbortError, ToolError, throwIfAborted } from "../tools/tool-errors";
+import { hostGitRefusal } from "../tools/workspace-confine";
 import { ghSpawnEnv } from "./gh";
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -197,6 +198,8 @@ async function runCommand(
 	args: readonly string[],
 	options: CommandOptions = {},
 ): Promise<GitCommandResult> {
+	const refusal = hostGitRefusal(cwd);
+	if (refusal) return { exitCode: 128, stdout: "", stderr: refusal };
 	const commandArgs = withShortLivedGitConfig(options.readOnly ? withNoOptionalLocks(args) : [...args]);
 	const child = Bun.spawn(["git", ...commandArgs], {
 		cwd,

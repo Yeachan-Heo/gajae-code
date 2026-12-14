@@ -3083,6 +3083,7 @@ export interface ReadonlySessionManager {
 	getEntries(): SessionEntry[];
 	getTree(): SessionTreeNode[];
 	getUsageStatistics(): UsageStatistics;
+	isFilesystemConfined(): boolean;
 }
 
 function cloneAndFreezeSnapshot<T>(value: T): T {
@@ -3132,6 +3133,7 @@ export function createReadonlySessionManager(manager: SessionManager): ReadonlyS
 		getEntries: () => cloneAndFreezeSnapshot(manager.getEntries()),
 		getTree: () => cloneAndFreezeSnapshot(manager.getTree()),
 		getUsageStatistics: () => cloneAndFreezeSnapshot(manager.getUsageStatistics()),
+		isFilesystemConfined: () => manager.isFilesystemConfined(),
 	});
 	readonlySessionArtifactCapabilities.set(facade, sessionArtifactCapability(manager)!);
 	return facade;

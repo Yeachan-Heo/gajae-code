@@ -1240,12 +1240,16 @@ export class StatusLineComponent implements Component {
 			effectiveSettings.hasGit || effectiveSettings.hasPr || effectiveSettings.hasPath ? getProjectDir() : undefined;
 		const branch =
 			effectiveSettings.hasGit || effectiveSettings.hasPr ? this.#getCurrentBranch(now, projectDir) : null;
-		const gitStatus = effectiveSettings.hasGit ? this.#getGitStatus(now, projectDir) : null;
-		const pr = effectiveSettings.hasPr
-			? previewOnly
-				? (this.#cachedPr ?? null)
-				: this.#lookupPr(now, projectDir)
-			: null;
+		// A confined root controls its git config (filters, fsmonitor), so host git/gh must not run there;
+		// the branch name above comes from a filesystem HEAD read.
+		const confined = this.session.sessionManager?.isFilesystemConfined?.() === true;
+		const gitStatus = effectiveSettings.hasGit && !confined ? this.#getGitStatus(now, projectDir) : null;
+		const pr =
+			effectiveSettings.hasPr && !confined
+				? previewOnly
+					? (this.#cachedPr ?? null)
+					: this.#lookupPr(now, projectDir)
+				: null;
 
 		const aggregateUsageStats = effectiveSettings.needsUsageStats
 			? (this.session.sessionManager?.getUsageStatistics() ?? EMPTY_USAGE_STATISTICS)

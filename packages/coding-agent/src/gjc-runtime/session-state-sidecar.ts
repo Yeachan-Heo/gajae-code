@@ -21,6 +21,7 @@ import {
 } from "../coordinator-mcp/durability";
 import { reduceTerminalReceiptState } from "../sdk/receipt-state";
 import { TOOL_CATALOG } from "../tools/tool-catalog.generated";
+import { hostGitRefusal } from "../tools/workspace-confine";
 import { sessionRoot, sessionRuntimeDir, sessionRuntimeStatePath } from "./session-layout";
 import { SessionStateLockUnavailableError, withSessionStateFileLock } from "./session-state-lock";
 import { trustedCoordinatorEnv } from "./sidecar-bootstrap-env";
@@ -687,6 +688,11 @@ export interface RuntimeStateContext {
 	 * payload against its old identity. Absent outside a move.
 	 */
 	previousSessionFile?: string | null;
+	/**
+	 * Read live from the owning session manager, never from the model-writable marker.
+	 * A confined root controls its git config, so the postmortem never runs git in it.
+	 */
+	filesystemConfined?: boolean;
 }
 
 interface RuntimeStateIdentity {
@@ -1695,7 +1701,7 @@ function worktreeBaselineDirtyFromEnvOrMarker(): boolean | null {
 }
 
 function observedRecoverableWorktreeChanges(cwd: string): boolean {
-	if (!cwd.trim()) return false;
+	if (!cwd.trim() || hostGitRefusal(cwd)) return false;
 	try {
 		const proc = Bun.spawnSync(["git", "status", "--porcelain"], {
 			env: projectSafeSpawnEnv(),
@@ -1727,6 +1733,7 @@ function postmortemExitDetails(
 	reason: postmortem.Reason,
 	previous: RuntimeStateSidecarPayload,
 	cwd: string,
+	filesystemConfined: boolean,
 ): {
 	state: RuntimeState;
 	reason: string;
@@ -1741,7 +1748,8 @@ function postmortemExitDetails(
 	worktreeChangedSinceBaseline: boolean;
 } {
 	const promptAccepted = promptAcceptedFromEnv();
-	const observedChanges = observedRecoverableWorktreeChanges(typeof previous.cwd === "string" ? previous.cwd : cwd);
+	const observedChanges =
+		!filesystemConfined && observedRecoverableWorktreeChanges(typeof previous.cwd === "string" ? previous.cwd : cwd);
 	const worktreeBaselineDirty = worktreeBaselineDirtyFromEnvOrMarker();
 	const worktreeChangedSinceBaseline = worktreeBaselineDirty === false && observedChanges;
 	const previousStateIsTerminal = previous.state === "completed" || previous.state === "errored";
@@ -3152,7 +3160,12 @@ export async function persistCoordinatorRuntimeStateFromPostmortem(
 								? { ...(previous as RuntimeStateSidecarPayload), state: "running" }
 								: (previous as RuntimeStateSidecarPayload);
 						const now = new Date().toISOString();
-						const details = postmortemExitDetails(reason, previousForDetails, identity.cwd);
+						const details = postmortemExitDetails(
+							reason,
+							previousForDetails,
+							identity.cwd,
+							context.filesystemConfined === true,
+						);
 						const payload = {
 							...basePayload({
 								context,

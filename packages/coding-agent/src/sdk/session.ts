@@ -91,6 +91,7 @@ import { describeFoldReceipt } from "../session/fold-coordinator";
 import type { BashRestrictionProfile } from "../tools/bash-allowed-prefixes";
 import { wrapUntrustedContent } from "../tools/fetch";
 import { SearchTool } from "../tools/search";
+import { WorkspaceConfinement } from "../tools/workspace-confine";
 import { escapeXmlAttribute } from "../utils/xml-escape";
 import "../discovery";
 import { resolveConfigValue } from "../config/resolve-config-value";
@@ -2170,6 +2171,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				});
 			}));
 		liveSessionManager = sessionManager;
+		// List the root before anything runs host git: a resumed root may already hold
+		// git config that an earlier confined session wrote.
+		if (sessionManager.isFilesystemConfined()) WorkspaceConfinement.forRoot(sessionManager.getCwd());
 		// Project plugins run with the language server's authority, outside the shell sandbox.
 		const enableLsp = !sessionManager.isFilesystemConfined() && (options.enableLsp ?? true);
 		// The claim gate for the manager created here (a supplied one was checked on entry): `create`
