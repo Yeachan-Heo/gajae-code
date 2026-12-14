@@ -36371,6 +36371,7 @@ export class AgentSession {
 				} else {
 					await conventionalRetirement?.abort();
 				}
+				let cleanupFailure: { error: unknown } | undefined;
 				if (switchingToDifferentSession) {
 					assertStagedAuditSource();
 					const predecessorEndpointId = this.#asyncJobEndpointId(
@@ -36443,21 +36444,35 @@ export class AgentSession {
 					// Different files may intentionally carry the same copied session id; pathname transition is the commit signal.
 					ownerShutdownTransitionCommitted = true;
 					this.#commitSessionTransition();
-					if (ownerShutdownSettled) {
-						// Every predecessor job/delivery has settled. Only now can its
-						// tuple evidence be retired; doing this immediately after rekey
-						// made rollback restore live jobs without their owned tuples.
-						retireOwnedRegistrationsForEndpoint(predecessorEndpointId);
-						this.sessionManager.retireEphemeralArtifactsAfterTransition();
-						await this.#runToolSessionTransitionCleanups();
+					try {
+						if (ownerShutdownSettled) {
+							// Every predecessor job/delivery has settled. Only now can its
+							// tuple evidence be retired; doing this immediately after rekey
+							// made rollback restore live jobs without their owned tuples.
+							retireOwnedRegistrationsForEndpoint(predecessorEndpointId);
+							this.sessionManager.retireEphemeralArtifactsAfterTransition();
+							await this.#runToolSessionTransitionCleanups();
+						}
+					} catch (error) {
+						cleanupFailure = { error };
 					}
 				}
-				this.#reconnectToAgent();
-				// Fence predecessor continuations before session_switch starts SDK runtime
-				// teardown. The previous runtime waits for those continuations to settle;
-				// waiting to transfer authority until after hooks creates a circular wait.
-				if (suspendedWorkflowGateEmitter)
-					this.#bindWorkflowGateEmitter(previousSessionState.sessionId, suspendedWorkflowGateEmitter);
+				// The committed identity remains active even if predecessor cleanup fails.
+				try {
+					if (!this.#isDisposed) {
+						this.#reconnectToAgent();
+						// Fence predecessor continuations before SDK teardown waits for them.
+						if (suspendedWorkflowGateEmitter)
+							this.#bindWorkflowGateEmitter(previousSessionState.sessionId, suspendedWorkflowGateEmitter);
+					}
+				} catch (error) {
+					if (!cleanupFailure) throw error;
+					throw new AggregateError(
+						[cleanupFailure.error, error],
+						"Post-commit cleanup and reconnection both failed",
+					);
+				}
+				if (cleanupFailure) throw cleanupFailure.error;
 				// session_switch is the post-commit identity signal. SDK authority and
 				// other identity-bound integrations must not observe the successor until
 				// messages, model state, MCP selections, the agent subscription, and

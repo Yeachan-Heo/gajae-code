@@ -2,6 +2,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
+import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { resetSettingsForTest, Settings } from "@gajae-code/coding-agent/config/settings";
 import { resolveLocalUrlToPath } from "@gajae-code/coding-agent/internal-urls";
 import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
@@ -178,7 +179,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 			modelRegistry: session.modelRegistry,
 			model: session.model,
 			sessionManager: manager,
-			settings: session.settings,
+			settings: Settings.isolated({ "startup.networkPrewarm": false }),
 			disableExtensionDiscovery: true,
 			enableLsp: false,
 			enableMCP: false,
@@ -398,6 +399,48 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 					expect(newInput).toHaveBeenCalledWith("b");
 					expect(widgets()).toContain("Successor shared widget");
 				}
+
+				const followUp = "Continue editing the chart";
+				const reply = "The chart labels are still visible.";
+				const mock = createMockModel({ handler: { content: [reply] } });
+				created.session.agent.streamFn = mock.stream;
+				const completedRoles: string[] = [];
+				const unsubscribe = created.session.subscribe(event => {
+					if (
+						event.type === "message_end" &&
+						(event.message.role === "user" || event.message.role === "assistant")
+					)
+						completedRoles.push(event.message.role);
+				});
+				try {
+					await created.session.prompt(followUp);
+					await created.session.awaitSessionSettlement();
+				} finally {
+					unsubscribe();
+				}
+				expect(mock.calls.some(call => JSON.stringify(call.context.messages).includes(followUp))).toBe(true);
+				const reopened = await SessionManager.open(sourceFile, SessionManager.managedDestination(cwd, cwd));
+				try {
+					expect(reopened.getSessionId()).toBe(sourceId);
+					const messages = reopened.getBranchForFidelity().flatMap(entry => {
+						if (entry.type !== "message" || (entry.message.role !== "user" && entry.message.role !== "assistant"))
+							return [];
+						const { role, content } = entry.message;
+						return [{ role, content }];
+					});
+					// Plan mode may run a reminder turn after the follow-up response.
+					expect({ completedRoles: completedRoles.slice(0, 2), messages: messages.slice(0, 3) }).toEqual({
+						completedRoles: ["user", "assistant"],
+						messages: [
+							{ role: "user", content: request },
+							{ role: "user", content: [{ type: "text", text: followUp }] },
+							{ role: "assistant", content: [{ type: "text", text: reply }] },
+						],
+					});
+				} finally {
+					await reopened.close();
+				}
+				expect(created.session.getWorkflowGateEmitter()).toBeDefined();
 				return;
 			}
 			expect(beforeSwitch).toHaveBeenCalledTimes(1);
