@@ -84,6 +84,7 @@ import {
 	type RemoteCompactionFallbackHealthEvent,
 	type RemoteCompactionFallbackHealthHooks,
 	resolveThresholdTokens,
+	SummarizationProviderError,
 	type SummaryOptions,
 	shouldCompact,
 } from "@gajae-code/agent-core/compaction";
@@ -110,6 +111,7 @@ import type {
 	Message,
 	MessageAttribution,
 	Model,
+	ProviderDiagnosticCategory,
 	ProviderDispatch,
 	ProviderSessionState,
 	ResolvedApiKey,
@@ -3505,6 +3507,37 @@ interface SendCustomMessageOptions {
 	 *  session transition). Not called when the message starts a turn directly,
 	 *  is admitted as a live steer, or is held as hidden next-turn context. */
 	onQueuedPromoted?: (promotion: { startsOwnRun?: boolean; removed?: boolean }) => void;
+}
+
+type CompactionCandidateFailureCategory =
+	| "auth"
+	| "auth_unavailable"
+	| "context_overflow"
+	| "usage_limit"
+	| "timeout"
+	| "transient"
+	| "retry_delay_exceeded"
+	| "provider_error";
+
+/**
+ * Allowlisted diagnostics for a failed compaction candidate, read only from
+ * structured provider facts: the reported HTTP status and the closed-vocabulary
+ * provider diagnostic. Provider message text is free-form and may carry
+ * sensitive content, so it is never read or logged here.
+ */
+function compactionFailureDiagnostics(error: unknown): {
+	status?: number;
+	providerCategory?: ProviderDiagnosticCategory;
+	providerCode?: string;
+} {
+	if (!(error instanceof SummarizationProviderError)) return {};
+	const diagnostic = error.providerDiagnostic;
+	const status = diagnostic?.httpStatus ?? error.errorStatus;
+	return {
+		...(status !== undefined ? { status } : {}),
+		...(diagnostic !== undefined ? { providerCategory: diagnostic.category } : {}),
+		...(diagnostic?.code !== undefined ? { providerCode: diagnostic.code } : {}),
+	};
 }
 
 export class AgentSession {
@@ -31161,6 +31194,26 @@ export class AgentSession {
 				// failure visible, and retain candidate-specific diagnostics for explicit
 				// role fallbacks instead of collapsing the chain to its final error.
 				const candidateFailures: CompactionCandidateFailure[] = [];
+				// The user-facing aggregate is scrubbed and may collapse a reason to a
+				// placeholder, so every candidate failure is also logged; otherwise a
+				// failed chain leaves nothing in the log to recover the cause from. The
+				// logger can forward to stdout collectors, so only allowlisted
+				// diagnostics are logged, never free-form provider text.
+				const recordCandidateFailure = (
+					candidate: Model,
+					message: string,
+					error: unknown,
+					category: CompactionCandidateFailureCategory,
+					credentials?: readonly string[],
+				): void => {
+					const model = `${candidate.provider}/${candidate.id}`;
+					candidateFailures.push({ model, message, credentials });
+					logger.warn("Auto-compaction candidate failed", {
+						model,
+						category,
+						...compactionFailureDiagnostics(error),
+					});
+				};
 				let previousCandidate: Model | undefined;
 				let previousFailure: unknown;
 
@@ -31176,10 +31229,7 @@ export class AgentSession {
 						lastError = resolved.authError;
 						previousCandidate = candidate;
 						previousFailure = resolved.authError;
-						candidateFailures.push({
-							model: `${candidate.provider}/${candidate.id}`,
-							message: resolved.authError.message,
-						});
+						recordCandidateFailure(candidate, resolved.authError.message, undefined, "auth_unavailable");
 						continue;
 					}
 					let apiKey = resolved.apiKey;
@@ -31222,11 +31272,7 @@ export class AgentSession {
 								lastError = authError;
 								previousCandidate = candidate;
 								previousFailure = authError;
-								candidateFailures.push({
-									model: `${candidate.provider}/${candidate.id}`,
-									message: authError.message,
-									credentials: triedApiKeys,
-								});
+								recordCandidateFailure(candidate, authError.message, error, "auth", triedApiKeys);
 								break;
 							}
 							const retryAfterMs = this.#parseRetryAfterMsFromError(message);
@@ -31262,11 +31308,13 @@ export class AgentSession {
 								lastError = error;
 								previousCandidate = candidate;
 								previousFailure = error;
-								candidateFailures.push({
-									model: `${candidate.provider}/${candidate.id}`,
+								recordCandidateFailure(
+									candidate,
 									message,
-									credentials: triedApiKeys,
-								});
+									error,
+									this.#classifyCompactionCandidateFailure(candidate, message),
+									triedApiKeys,
+								);
 								break;
 							}
 
@@ -31293,11 +31341,7 @@ export class AgentSession {
 									lastError = error;
 									previousCandidate = candidate;
 									previousFailure = error;
-									candidateFailures.push({
-										model: `${candidate.provider}/${candidate.id}`,
-										message,
-										credentials: triedApiKeys,
-									});
+									recordCandidateFailure(candidate, message, error, "retry_delay_exceeded", triedApiKeys);
 									break; // Exit retry loop, continue to next candidate
 								}
 								// No more candidates - we have to wait
@@ -31709,6 +31753,14 @@ export class AgentSession {
 			classification === "local_snapshot" ||
 			classification === "local_buffer_overflow"
 		);
+	}
+
+	#classifyCompactionCandidateFailure(candidate: Model, message: string): CompactionCandidateFailureCategory {
+		if (this.#isOversizedMaintenanceError(message)) return "context_overflow";
+		if (isUsageLimitError(message)) return "usage_limit";
+		if (this.#isTerminalProviderCompactionTimeout(candidate, message)) return "timeout";
+		if (this.#isTransientErrorMessage(message)) return "transient";
+		return "provider_error";
 	}
 
 	#isTransientErrorMessage(errorMessage: string): boolean {
