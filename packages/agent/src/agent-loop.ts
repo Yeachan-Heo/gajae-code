@@ -47,6 +47,7 @@ import { markDesignedError } from "@gajae-code/utils/error-classification";
 import * as logger from "@gajae-code/utils/logger";
 import { revokeProviderSafetyStop } from "../../ai/src/adapter-internals/provider-safety-stop";
 import type { AttemptScope } from "./attempt-scope";
+import { defaultConvertToLlm } from "./default-converter";
 import {
 	createHarmonyAuditEvent,
 	detectHarmonyLeakInAssistantMessage,
@@ -2830,6 +2831,7 @@ class ManagedAttemptTransaction {
 		private readonly model: AgentLoopConfig["model"],
 		readonly scope?: AttemptScope,
 		readonly snapshotMode: "managed" | "lossless" = "managed",
+		private readonly hasAssistantMessageEventConsumer?: AgentLoopConfig["hasAssistantMessageEventConsumer"],
 	) {}
 
 	push(event: AgentEvent): void {
@@ -2857,20 +2859,25 @@ class ManagedAttemptTransaction {
 		this.stream.end(messages);
 	}
 
+	#publishCommittedCallback(message: AssistantMessage, event: AssistantMessageEvent): void {
+		// Only committed lossless callbacks have no staging or managed accounting obligations.
+		if (
+			this.snapshotMode === "lossless" &&
+			(!this.onAssistantMessageEvent || this.hasAssistantMessageEventConsumer?.() === false)
+		)
+			return;
+		// The detached callback message must also be the event's partial.
+		const partial = this.#assistantSnapshot(message);
+		this.onAssistantMessageEvent?.(partial, this.#assistantEventSnapshot(event, partial));
+	}
+
 	stageAssistantMessageEvent(message: AssistantMessage, event: AssistantMessageEvent): void {
 		if (!this.#committed && !this.#discarded && managedMessageHasProviderResolvedToolCall(message)) {
 			this.#providerExecuted = true;
 			this.flush();
 		}
 		if (this.#committed) {
-			// Already published: nothing is retained, so the live pair can go
-			// straight to the consumer without a staging measurement. One
-			// snapshot serves as BOTH the callback message and the event's
-			// `partial`, preserving the paired-snapshot identity the direct
-			// callbacks were built on and avoiding a second full clone of the
-			// growing message.
-			const committedPartial = this.#assistantSnapshot(message);
-			this.onAssistantMessageEvent?.(committedPartial, this.#assistantEventSnapshot(event, committedPartial));
+			this.#publishCommittedCallback(message, event);
 			return;
 		}
 		// Every retained batch item must be charged against the caps BEFORE it
@@ -2896,11 +2903,7 @@ class ManagedAttemptTransaction {
 			if (managedSnapshotExceedsBytes([message, event], this.#maxStagedBytes - this.#stagedBytes) === "over") {
 				if (this.snapshotMode === "lossless") {
 					this.flush();
-					// One snapshot for the whole callback pair (see the committed
-					// branch above): the callback message and `event.partial`
-					// must be the same object.
-					const flushedPartial = this.#assistantSnapshot(message);
-					this.onAssistantMessageEvent?.(flushedPartial, this.#assistantEventSnapshot(event, flushedPartial));
+					this.#publishCommittedCallback(message, event);
 					return;
 				}
 				// Report the POST-compaction remaining budget + 1 (a valid lower
@@ -3843,6 +3846,11 @@ async function convertAndNormalizeMessages(
 	context: AgentContext,
 	config: AgentLoopConfig,
 ): Promise<Context["messages"]> {
+	// Filtering roles costs less than fingerprinting the entire transcript. Only
+	// custom converters can benefit from reusing a prior conversion here.
+	if (config.convertToLlm === defaultConvertToLlm) {
+		return normalizeMessagesForProvider(defaultConvertToLlm(messages), config.model);
+	}
 	const keys = buildConvertedContextCacheKeys(messages, context, config);
 	if (!keys) {
 		return normalizeMessagesForProvider(await config.convertToLlm(messages), config.model);
@@ -4139,7 +4147,14 @@ async function runLoopBody(
 					: undefined);
 			const escapedToolTransaction = config.fallbackManaged
 				? undefined
-				: new ManagedAttemptTransaction(stream, config.onAssistantMessageEvent, config.model, scope, "lossless");
+				: new ManagedAttemptTransaction(
+						stream,
+						config.onAssistantMessageEvent,
+						config.model,
+						scope,
+						"lossless",
+						config.hasAssistantMessageEventConsumer,
+					);
 			const transaction = managedTransaction ?? escapedToolTransaction;
 			initialTransaction = undefined;
 			const attemptScope = transaction?.scope ?? scope;

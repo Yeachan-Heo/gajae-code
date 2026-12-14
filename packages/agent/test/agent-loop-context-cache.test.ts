@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import { agentLoopContinue } from "@gajae-code/agent-core/agent-loop";
+import { Agent } from "@gajae-code/agent-core";
+import { agentLoopContinue, TOOL_IMAGE_UNTRUSTED_NOTICE } from "@gajae-code/agent-core/agent-loop";
 import { AppendOnlyContextManager } from "@gajae-code/agent-core/append-only-context";
 import type { AgentContext, AgentLoopConfig, AgentMessage, AgentTool, StreamFn } from "@gajae-code/agent-core/types";
 import type { Context, Message } from "@gajae-code/ai";
@@ -65,6 +66,35 @@ function makeCacheProbe(input: Message) {
 }
 
 describe("agent loop converted context cache", () => {
+	it("reflects nested tool result edits and normalizes images across turns with Agent's default converter", async () => {
+		const mock = createMockModel({ responses: [{ content: ["ok"] }, { content: ["done"] }] });
+		const image = { type: "image" as const, data: "aW1hZ2U=", mimeType: "image/png" };
+		const result = {
+			role: "toolResult" as const,
+			toolCallId: "call-1",
+			toolName: "read",
+			content: [{ type: "text" as const, text: "before" }, image],
+			isError: false,
+			timestamp: 1,
+		};
+		const call = createAssistantMessage([{ type: "toolCall", id: "call-1", name: "read", arguments: {} }], "toolUse");
+		const agent = new Agent({
+			initialState: { model: mock, messages: [createUserMessage("read"), call, result] },
+			streamFn: mock.stream,
+		});
+		const notice = { type: "text" as const, text: TOOL_IMAGE_UNTRUSTED_NOTICE };
+
+		await agent.continue();
+		expect(mock.calls[0].context.messages[2].content).toEqual([notice, { type: "text", text: "before" }, image]);
+
+		// Replace the block in place: a cached normalized array would still hold the old block.
+		result.content[0] = { type: "text", text: "after" };
+		await agent.prompt("check again");
+		expect(mock.calls).toHaveLength(2);
+		expect(mock.calls[1].context.messages[2].content).toEqual([notice, { type: "text", text: "after" }, image]);
+		expect(result.content).toEqual([{ type: "text", text: "after" }, image]);
+	});
+
 	it("reuses a single user text block but distinguishes edits, plain text and added properties", async () => {
 		const block = { type: "text" as const, text: "start" };
 		const input = createUserMessage(block.text);

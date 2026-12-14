@@ -524,6 +524,8 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * Callers may abort synchronously to stop consuming buffered provider events.
 	 */
 	onAssistantMessageEvent?: (message: AssistantMessage, event: AssistantMessageEvent) => void;
+	/** Live check for forwarding callbacks. Without it, a registered callback is a consumer. */
+	hasAssistantMessageEventConsumer?: () => boolean;
 	/** Observe unmanaged provisional assistant deltas before public publication. Return false to reject the turn. */
 	onProvisionalAssistantMessageEvent?: (
 		message: AssistantMessage,

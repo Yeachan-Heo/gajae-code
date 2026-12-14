@@ -13,6 +13,56 @@ import { logger } from "@gajae-code/utils";
 import { createAssistantMessage } from "./helpers";
 
 describe("Agent", () => {
+	it("publishes committed updates without cloning the callback pair for an empty interceptor", async () => {
+		const mock = createMockModel({ responses: [{ content: ["visible"] }] });
+		const agent = new Agent({ initialState: { model: mock }, streamFn: mock.stream });
+		const updates: string[] = [];
+		agent.subscribe(event => {
+			if (event.type === "message_update") updates.push(event.assistantMessageEvent.type);
+		});
+		const clone = spyOn(globalThis, "structuredClone");
+		try {
+			let deltaPair: unknown[] = [];
+			let firstCall = 0;
+			let pairClones: number | undefined;
+			agent.setProvisionalAssistantMessageEventInterceptor((message, event) => {
+				if (event.type === "text_delta") {
+					deltaPair = [message, event];
+					firstCall = clone.mock.calls.length;
+				} else if (event.type === "text_end") {
+					pairClones = clone.mock.calls.slice(firstCall).filter(([value]) => deltaPair.includes(value)).length;
+				}
+				return true;
+			});
+			await agent.prompt("hello");
+			expect(updates).toEqual(["text_start", "text_delta", "text_end"]);
+			expect(pairClones).toBe(0);
+		} finally {
+			clone.mockRestore();
+		}
+	});
+
+	it("honors live interceptor installation and removal after the first update commits", async () => {
+		const mock = createMockModel({ responses: [{ content: ["visible"] }] });
+		const agent = new Agent({ initialState: { model: mock }, streamFn: mock.stream });
+		const callbacks: string[] = [];
+		let detachedPair = false;
+		agent.setProvisionalAssistantMessageEventInterceptor((live, update) => {
+			if (update.type === "text_delta") {
+				agent.setAssistantMessageEventInterceptor((message, event) => {
+					callbacks.push(event.type);
+					detachedPair =
+						event.type === "text_delta" && event.partial === message && message !== live && event !== update;
+					agent.setAssistantMessageEventInterceptor(undefined);
+				});
+			}
+			return true;
+		});
+		await agent.prompt("hello");
+		expect(callbacks).toEqual(["text_delta"]);
+		expect(detachedPair).toBe(true);
+	});
+
 	it("preserves a real missing-model refusal when the start-decision observer throws", async () => {
 		const observerError = new Error("start observer failed");
 		const decisions: AgentQueuedRunStartDecision[] = [];

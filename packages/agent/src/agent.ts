@@ -32,6 +32,7 @@ import { agentLoop, agentLoopContinue, managedLocalErrorDiagnostic } from "./age
 import type { AppendOnlyContextManager } from "./append-only-context";
 import type { AttemptRunHandle, AttemptScope } from "./attempt-scope";
 import { createAttemptScopeAuthority } from "./attempt-scope";
+import { defaultConvertToLlm } from "./default-converter";
 import type { HarmonyAuditEvent } from "./harmony-leak";
 import { assertImagePlaceholdersHavePayload } from "./image-placeholder-guard";
 import { MessageQueue } from "./message-queue";
@@ -238,13 +239,6 @@ function isSuccessfulCursorNativeRepositoryToolResult(message: ToolResultMessage
 export function canContinuePersistedHistory(messages: readonly AgentMessage[]): boolean {
 	const lastMessage = messages.at(-1);
 	return lastMessage !== undefined && lastMessage.role !== "assistant";
-}
-
-/**
- * Default convertToLlm: Keep only LLM-compatible messages, convert attachments.
- */
-function defaultConvertToLlm(messages: AgentMessage[]): Message[] {
-	return messages.filter((m): m is Message => m.role === "user" || m.role === "assistant" || m.role === "toolResult");
 }
 
 function refreshToolChoiceForActiveTools(
@@ -524,17 +518,7 @@ export type AgentQueueSnapshot = {
 export type SteerAdmission = { admitted: true; runId: number } | { admitted: false; reason: "idle" | "aborting" };
 
 export class Agent {
-	#state: AgentState = {
-		systemPrompt: [],
-		model: getBundledModel("google", "gemini-2.5-flash-lite-preview-06-17"),
-		thinkingLevel: undefined,
-		tools: [],
-		messages: [],
-		isStreaming: false,
-		streamMessage: null,
-		pendingToolCalls: new Set<string>(),
-		error: undefined,
-	};
+	#state: AgentState;
 	#contextRevision = 0;
 	#historyRevision = 0;
 	#attemptAuthority = createAttemptScopeAuthority();
@@ -675,7 +659,22 @@ export class Agent {
 	onMessageQueued?: (message: AgentMessage) => void;
 
 	constructor(opts: AgentOptions = {}) {
-		this.#state = { ...this.#state, ...opts.initialState };
+		const initial = opts.initialState;
+		this.#state = {
+			systemPrompt: [],
+			model:
+				initial && Object.prototype.propertyIsEnumerable.call(initial, "model")
+					? undefined
+					: getBundledModel("google", "gemini-2.5-flash-lite-preview-06-17"),
+			thinkingLevel: undefined,
+			tools: [],
+			messages: [],
+			isStreaming: false,
+			streamMessage: null,
+			pendingToolCalls: new Set<string>(),
+			error: undefined,
+			...initial,
+		};
 		this.#convertToLlm = opts.convertToLlm || defaultConvertToLlm;
 		this.#transformContext = opts.transformContext;
 		this.#steeringMode = opts.steeringMode || "one-at-a-time";
@@ -2322,6 +2321,8 @@ export class Agent {
 				if (this.#activeRunId !== runId) return;
 				this.#onAssistantMessageEvent?.(message, event);
 			},
+			hasAssistantMessageEventConsumer: () =>
+				this.#activeRunId === runId && this.#onAssistantMessageEvent !== undefined,
 			onProvisionalAssistantMessageEvent: (message, event) => {
 				if (this.#activeRunId !== runId) return false;
 				this.#state.streamMessage = message;
