@@ -357,6 +357,30 @@ test("a slow interrupted publication settles before TTSR resumes the SDK turn", 
 	expect(h.executed).toEqual([]);
 }, 15_000);
 
+for (const delay of [0, 100]) {
+	test(`terminal abort ${delay}ms after the interrupted message does not leak a reminder into the next turn`, async () => {
+		const h = await createHarness([blocked, { text: "Clean" }], [rule()], true);
+		const ids = await h.submit("run the probe");
+		await h.waitFor(() => h.assistantStops().length === 1, "aborted message");
+		if (delay) await Bun.sleep(delay);
+		expect(h.session.isTtsrAbortPending).toBe(true);
+		const handle = h.session.activePromptHandle;
+		if (!handle) throw new Error("Expected an interrupted prompt");
+		await h.session.abortPromptAndWait(handle, { graceMs: 3000, terminal: { scope: "turn" } });
+		await h.settleAgent();
+		await h.settledStatus(ids);
+		expect(h.correlated("agent_end", ids)).toHaveLength(1);
+		await expectCompleted(h, await h.submit("benign"), "Clean");
+		expect(h.streamCalls()).toBe(2);
+		expect(h.session.agent.state.messages.some(m => m.role === "custom" && m.customType === "ttsr-injection")).toBe(
+			false,
+		);
+		expect(
+			h.sessionManager.getEntries().some(e => e.type === "custom_message" && e.customType === "ttsr-injection"),
+		).toBe(false);
+	}, 30_000);
+}
+
 test("a non-interrupting TTSR rule keeps settling the SDK turn completed", async () => {
 	const h = await createHarness([blocked, { text: "All done." }], [rule({ interruptMode: "never" })]);
 	const ids = await h.submit("run the probe");
