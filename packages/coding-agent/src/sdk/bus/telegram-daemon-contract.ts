@@ -323,8 +323,10 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * Generation 229 tracks native ownership-descent completeness (#7765).
  * Generation 230 composes that ownership policy with retained replay and
  * SDK notification-authority bindings.
+ * Generation 242 starts the daemon outside the project and without the `.env` of
+ * the session that starts it.
  */
-export const DAEMON_GENERATION = 241;
+export const DAEMON_GENERATION = 242;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7

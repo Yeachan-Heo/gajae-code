@@ -14,6 +14,7 @@ function nativeLifecycle(): typeof import("@gajae-code/natives") {
 }
 
 import { $credentialEnv, getSessionsDir, logger, resolveEquivalentPath } from "@gajae-code/utils";
+import { gjcChildInheritedEnv } from "@gajae-code/utils/shell-config";
 import {
 	loadAcceptedModelPresetRegistry,
 	loadAcceptedModelPresetRegistryAsync,
@@ -1866,6 +1867,15 @@ function command(broker: Broker, ephemeral = false): LifecycleCommand {
 	return override?.() ?? resolveSdkInternalSpawnCommand("session-host-internal");
 }
 
+/**
+ * What a session host inherits from this broker: not the `.env` files the broker loaded. A
+ * host reads the user's own files again, and the project `.env` of its own directory. Only a
+ * broker run in the foreground has a project `.env`, that of the directory it was started in.
+ */
+function sessionHostInheritedEnv(broker: Broker, cmd: LifecycleCommand): Record<string, string | undefined> {
+	return gjcChildInheritedEnv("kind" in cmd ? cmd.env : process.env, broker.settings.agentDir);
+}
+
 /** The authenticated status capability and launch admission share this authority. */
 export function supportsEphemeralSessions(broker: Broker): boolean {
 	try {
@@ -1936,7 +1946,7 @@ export function prepareSpawnChildHostLaunch(
 		...(input.modelPreset === undefined ? {} : { modelPreset: input.modelPreset }),
 	};
 	const cmd = command(broker, input.ephemeral === true);
-	const inherited = "kind" in cmd ? cmd.env : process.env;
+	const inherited = sessionHostInheritedEnv(broker, cmd);
 	const inheritedEnv = Object.fromEntries(
 		Object.entries(inherited).filter(
 			(entry): entry is [string, string] => entry[0] !== "GJC_MASTER_CAPABILITY" && typeof entry[1] === "string",
@@ -7843,7 +7853,7 @@ async function executeLifecycleResponse(
 						// Master capability is process-local to direct Bash children and must
 						// never cross a broker lifecycle launch boundary. Per-session env
 						// (#6735) is layered here, below the broker-issued GJC_* keys.
-						...lifecycleSessionHostBaseEnv("kind" in cmd ? cmd.env : process.env, launch),
+						...lifecycleSessionHostBaseEnv(sessionHostInheritedEnv(broker, cmd), launch),
 						GJC_AGENT_DIR: broker.settings.agentDir,
 						GJC_CODING_AGENT_DIR: broker.settings.agentDir,
 						GJC_SESSION_ID: launch.id,
