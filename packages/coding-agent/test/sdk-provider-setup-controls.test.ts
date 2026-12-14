@@ -2461,6 +2461,22 @@ describe("SDK secure-local provider setup controls", () => {
 		}
 	});
 
+	it("resolves an opaque JSON key that static custom setup saved, even with an empty token field", async () => {
+		const apiKey = JSON.stringify({ token: "", tenant: "acme" });
+		expect(
+			await controls.execute("provider.custom.add", {
+				id: "custom-opaque-json",
+				compatibility: "openai",
+				baseUrl: "https://example.test/v1",
+				apiKey,
+				models: ["m"],
+			}),
+		).toMatchObject({ provider: "custom-opaque-json", saved: true, credential: "stored" });
+		const destination = { baseUrl: "https://example.test/v1" };
+		expect(await auth.peekApiKey("custom-opaque-json", destination)).toBe(apiKey);
+		expect(await auth.getApiKey("custom-opaque-json", undefined, destination)).toBe(apiKey);
+	});
+
 	it("refuses environment-name references that resolve to header-incompatible or malformed keys", async () => {
 		const live = modelsServer(["local-model"]);
 		const badEnvName = "GJC_TEST_BAD_HEADER_API_KEY";

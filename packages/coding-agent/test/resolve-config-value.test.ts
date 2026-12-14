@@ -81,6 +81,11 @@ test("structured API keys resolve by their bearer token, while setup checks the 
 	const badToken = JSON.stringify({ token: "kiro-\u200b-token" });
 	await expect(resolveApiKeyConfigValue(badToken)).resolves.toBeUndefined();
 	await expect(resolveApiKeyConfigValue(JSON.stringify({ token: "" }, null, 2))).resolves.toBeUndefined();
+	// A value that fits the header as given is never discarded for its `token` field: a custom
+	// provider may use an opaque JSON key, and setup accepts it as written.
+	const opaque = JSON.stringify({ token: "", tenant: "acme" });
+	expect(isHeaderCompatibleApiKey(opaque)).toBe(true);
+	await expect(resolveApiKeyConfigValue(opaque)).resolves.toBe(opaque);
 
 	// JSON without a string token is an ordinary literal and keeps the literal rule.
 	await expect(resolveApiKeyConfigValue('{\n"key": "x"}')).resolves.toBeUndefined();

@@ -51,12 +51,16 @@ export function isHeaderCompatibleApiKey(key: string): boolean {
 }
 
 /**
- * Header compatibility for a stored credential of any provider. A structured key — a JSON
- * object with a string `token`, as Kiro and GitHub Copilot store it — is sent as that token,
- * so the token is what must fit the header; the JSON wrapper may be formatted across lines.
+ * Header compatibility for a stored credential of any provider. Most providers send the whole
+ * value, so a value that fits the header as given is always usable: whatever setup accepted
+ * still resolves, including an opaque JSON key whose `token` field is empty. Kiro and GitHub
+ * Copilot store `{ token, ... }` and send only `token`, so a JSON wrapper formatted across
+ * lines is also usable when its token fits the header.
  */
 function isHeaderCompatibleStoredCredential(key: string): boolean {
-	return isHeaderCompatibleApiKey(structuredApiKeyToken(key) ?? key);
+	if (isHeaderCompatibleApiKey(key)) return true;
+	const token = structuredApiKeyToken(key);
+	return token !== undefined && isHeaderCompatibleApiKey(token);
 }
 
 function structuredApiKeyToken(key: string): string | undefined {
