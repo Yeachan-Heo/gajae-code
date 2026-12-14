@@ -34,18 +34,23 @@ describe("the TMUX value of a pane's process", () => {
 	it("is read from /proc/<pid>/environ", () => {
 		const environ = (...entries: string[]) => `${entries.join("\0")}\0`;
 		const decoys = ["GJC_TMUX=/run/a,1,0", "NOTE=x TMUX=/run/b,2,0", "TMUX_PANE=%3"];
-		expect(parsePaneTmux(environ(...decoys, "TMUX=/run/my dir,x/default,700,0", "Z=1"), "linux")).toBe(
+		expect(parsePaneTmux(environ(...decoys, "TMUX=/run/my dir,x/default,700,0", "Z=1"), "linux")).toEqual([
 			"/run/my dir,x/default,700,0",
-		);
-		expect(parsePaneTmux(environ(...decoys), "linux")).toBeUndefined();
+		]);
+		expect(parsePaneTmux(environ(...decoys), "linux")).toEqual([]);
 	});
 
 	it("is read from the output of ps -E", () => {
 		const line = "/opt/bun cli.ts --internal GJC_TMUX=/run/a,1,0 TMUX_PANE=%3";
-		expect(parsePaneTmux(`${line} TMUX=/private/tmp/my dir/default,700,12 Z=1`, "darwin")).toBe(
+		expect(parsePaneTmux(`${line} TMUX=/private/tmp/my dir/default,700,12 Z=1`, "darwin")).toEqual([
 			"/private/tmp/my dir/default,700,12",
-		);
-		expect(parsePaneTmux(line, "darwin")).toBeUndefined();
+		]);
+		expect(parsePaneTmux(line, "darwin")).toEqual([]);
+		// A space does not prove that the value ends there.
+		expect(parsePaneTmux(`${line} TMUX=/private/tmp/a,1,2 dir/default,700,0 Z=1`, "darwin")).toEqual([
+			"/private/tmp/a,1,2",
+			"/private/tmp/a,1,2 dir/default,700,0",
+		]);
 	});
 });
 
@@ -55,6 +60,7 @@ describe("the socket path in TMUX", () => {
 		expect(tmuxSocketFlags({ TMUX: "/run/a,1,2/default,700,0" })).toEqual(["-S", "/run/a,1,2/default"]);
 		expect(tmuxSocketPath({ TMUX: "/run/a/default,700,0" })).toBe("/run/a/default");
 		expect(tmuxSocketFlags({ TMUX: "/run/a/default,700,0" })).toEqual([]);
+		expect(tmuxSocketFlags({ TMUX: "/run/a, /s ,700,0" })).toEqual(["-S", "/run/a, /s "]);
 		expect(tmuxSocketFlags({})).toEqual([]);
 	});
 });
@@ -76,6 +82,7 @@ describe.skipIf(!tmux || process.platform !== "darwin")("a tmux session and a br
 		["", "gjc-ts-", false],
 		[" and through another tmux command", "gjc-ts-", true],
 		[" when its socket path has a comma", "gjc,ts-", false],
+		[" when its socket path reads like the end of TMUX", "a,1,2 ts-", false],
 	] as const;
 	it.each(commands)(
 		"finds and closes it on the server it runs in%s",

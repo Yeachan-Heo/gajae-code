@@ -414,7 +414,7 @@ describe("Broker spawn substrate provider", () => {
 
 	it("finds a session on the tmux server it runs in when the settings name another one", async () => {
 		let alive = true;
-		let own: string | undefined = "/run/first/default,700,0";
+		let own = ["/run/first", "/run/first/default,700,0"];
 		const closedOn: Array<string | undefined> = [];
 		const provider = createSpawnSubstrateProvider(
 			managedDependencies({
@@ -437,7 +437,7 @@ describe("Broker spawn substrate provider", () => {
 
 		// Without that server, a live process still shows that the session has not ended.
 		alive = true;
-		own = undefined;
+		own = [];
 		expect(await provider.verify(substrateProof())).toBe("mismatch");
 		expect(await provider.close(substrateProof())).toEqual({ ok: false, code: "substrate_mismatch" });
 	});

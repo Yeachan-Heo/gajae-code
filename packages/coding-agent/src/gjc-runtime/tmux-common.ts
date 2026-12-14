@@ -57,7 +57,7 @@ export function tmuxClientFlags(isPsmux: boolean, env?: NodeJS.ProcessEnv): stri
 /** The socket path in `$TMUX` (`<socket path>,<server PID>,<session number>`); the path can contain commas. */
 export function tmuxSocketPath(env: NodeJS.ProcessEnv): string | undefined {
 	const value = env.TMUX;
-	return (value && (/^(.*),\d+,\d+$/s.exec(value)?.[1] ?? value.split(",")[0])?.trim()) || undefined;
+	return (value && (/^(.*),\d+,\d+$/s.exec(value)?.[1] ?? value.split(",")[0])) || undefined;
 }
 
 /**
