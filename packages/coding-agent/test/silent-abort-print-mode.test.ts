@@ -184,6 +184,7 @@ function createPrintModeTrackingSession(
 	return {
 		session,
 		dispose,
+		emit,
 		prompt,
 		setSlashCommands,
 		lifecycle,
@@ -207,6 +208,24 @@ describe("Print mode", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
 		process.exitCode = 0;
+	});
+
+	it("reports JSON preflight cancellation after a previous prompt emitted a failure", async () => {
+		const stdout: string[] = [];
+		installImmediateStdoutMock(stdout);
+		const tracking = createPrintModeTrackingSession();
+		const failure = { type: "agent_failed", error: { code: "provider_error", message: "Provider failed" } };
+		const cancellation = new PromptPreflightCancelledError();
+		tracking.prompt.mockImplementationOnce(async () => tracking.emit(failure)).mockRejectedValueOnce(cancellation);
+
+		await runPrintMode(tracking.session, { mode: "json", initialMessage: "first", messages: ["second", "third"] });
+
+		expect(stdout.map(line => JSON.parse(line))).toEqual([
+			failure,
+			{ type: "agent_failed", error: { code: "prompt_cancelled", message: cancellation.message } },
+		]);
+		expect(tracking.prompt).toHaveBeenCalledTimes(2);
+		expect(process.exitCode).toBe(1);
 	});
 
 	for (const mode of ["text", "json"] as const) {
