@@ -23,6 +23,7 @@ import {
 	type SessionOwnerClaim,
 	sessionOwnerHolderMarker,
 } from "../../session/session-ownership";
+import { shortenPath } from "../../tools/render-utils";
 import { DynamicBorder } from "./dynamic-border";
 import { HookSelectorComponent } from "./hook-selector";
 import { createHeldSessionWarning, SESSION_HOST_WAITING_MESSAGE } from "./session-held-warning";
@@ -77,6 +78,7 @@ const SESSION_RECAP_LABEL = "[AI recap]";
 
 type SelectorState =
 	| { kind: "browsing" }
+	| { kind: "loading-scope" }
 	| { kind: "starring"; token: number }
 	| { kind: "checking"; session: SessionInfo; token: number }
 	| { kind: "confirming"; session: SessionInfo; token: number; identity: ResumeSessionIdentity }
@@ -99,15 +101,29 @@ class SessionList implements Component {
 	onDeleteRequest?: (session: SessionInfo) => void;
 	onToggleStarRequest?: (session: SessionInfo) => void;
 
-	constructor(
-		private readonly allSessions: SessionInfo[],
-		private readonly showCwd = false,
-	) {
+	onToggleScope?: () => void;
+	#currentPaths?: Set<string>;
+	#showAll = false;
+
+	constructor(private readonly allSessions: SessionInfo[]) {
 		this.#filteredSessions = prioritizeStarredSessions(allSessions);
 		this.#searchInput.onSubmit = () => {
 			const selected = this.#filteredSessions[this.#selectedIndex];
 			if (selected) this.onSelect?.(selected);
 		};
+	}
+
+	toggleScope(additional?: SessionInfo[]): void {
+		if (additional) {
+			this.#currentPaths = new Set(this.allSessions.map(session => session.path));
+			for (const session of additional) {
+				if (!this.#currentPaths.has(session.path)) this.allSessions.push(session);
+			}
+			this.allSessions.sort((a, b) => b.modified.getTime() - a.modified.getTime());
+		}
+		this.#showAll = !this.#showAll;
+		this.#selectedIndex = 0;
+		this.#filterSessions(this.#searchInput.getValue());
 	}
 
 	setInputFrozen(frozen: boolean): void {
@@ -150,12 +166,14 @@ class SessionList implements Component {
 
 	#filterSessions(query: string): void {
 		const tokens = query.trim().split(/\s+/).filter(Boolean);
+		const current = this.#showAll ? undefined : this.#currentPaths;
+		const scoped = current ? this.allSessions.filter(session => current.has(session.path)) : this.allSessions;
 		const candidates = tokens.length
-			? this.allSessions.filter(session => {
+			? scoped.filter(session => {
 					const text = this.#buildSessionSearchText(session);
 					return tokens.every(token => fuzzyMatches(token, text));
 				})
-			: this.allSessions;
+			: scoped;
 		// Broad queries retain every match in stable priority order, without alignment scoring.
 		this.#filteredSessions = prioritizeStarredSessions(
 			candidates.length > 1000
@@ -189,16 +207,13 @@ class SessionList implements Component {
 
 	render(width: number): string[] {
 		const lines = [...this.#searchInput.render(width), ""];
+		if (this.onToggleScope) {
+			const scope = this.#showAll ? "All directories" : "Current directory";
+			lines.push(theme.fg("muted", truncateToWidth(`  ${scope} [Tab to switch scope]`, width)));
+		}
 		if (this.#filteredSessions.length === 0) {
-			lines.push(
-				truncateToWidth(
-					theme.fg(
-						"muted",
-						this.showCwd ? "  No sessions found" : "  No sessions in current folder. Press Tab to view all.",
-					),
-					width,
-				),
-			);
+			const empty = this.#showAll ? "  No sessions found" : "  No sessions in current folder";
+			lines.push(truncateToWidth(theme.fg("muted", empty), width));
 			return lines;
 		}
 		const formatDate = (date: Date): string => {
@@ -232,6 +247,10 @@ class SessionList implements Component {
 			);
 			const row = prefix + star + (selected ? theme.bold(title) : title);
 			lines.push(held ? truncateToWidth(row + held, width) : row);
+			if (this.#showAll) {
+				const cwd = shortenPath(replaceTabs(sanitizeDisplayLine(session.cwd)));
+				lines.push(theme.fg("dim", truncateToWidth(`  ${cwd}`, width)));
+			}
 			if (session.recap) {
 				// A model-written recap replaces the first-message description and is labelled as such,
 				// so it is never mistaken for the user's own words.
@@ -279,7 +298,8 @@ class SessionList implements Component {
 			this.#selectedIndex += delta;
 			this.#clampSelectedIndex();
 		};
-		if (matchesKey(keyData, "ctrl+s")) {
+		if (matchesKey(keyData, "tab")) this.onToggleScope?.();
+		else if (matchesKey(keyData, "ctrl+s")) {
 			const selected = this.#filteredSessions[this.#selectedIndex];
 			if (selected) this.onToggleStarRequest?.(selected);
 		} else if (matchesKey(keyData, "delete")) {
@@ -344,6 +364,33 @@ export class SessionSelectorComponent extends Container {
 
 	setOnRequestRender(callback: () => void): void {
 		this.#onRequestRender = callback;
+	}
+
+	setAllSessionsLoader(load: () => Promise<SessionInfo[]>): void {
+		this.#sessionList.onToggleScope = () => void this.#loadAllSessions(load);
+	}
+
+	async #loadAllSessions(load: () => Promise<SessionInfo[]>): Promise<void> {
+		this.#state = { kind: "loading-scope" };
+		this.#sessionList.setInputFrozen(true);
+		this.#clearError();
+		this.#messageContainer.addChild(new Text(theme.fg("muted", "Loading all directories…"), 1, 0));
+		this.#requestRender();
+		try {
+			const sessions = await load();
+			if (this.#state.kind !== "loading-scope") return;
+			this.#clearError();
+			this.#sessionList.toggleScope(sessions);
+			this.#sessionList.onToggleScope = () => this.#sessionList.toggleScope();
+		} catch (error) {
+			if (this.#state.kind === "loading-scope") this.#showError(sanitizeDisplayLine(String(error)));
+		} finally {
+			if (this.#state.kind === "loading-scope") {
+				this.#state = { kind: "browsing" };
+				this.#sessionList.setInputFrozen(false);
+				this.#requestRender();
+			}
+		}
 	}
 
 	/**

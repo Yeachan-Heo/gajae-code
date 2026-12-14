@@ -41,6 +41,30 @@ function picker(sessions: SessionInfo[], save: (session: SessionInfo, starred: b
 }
 
 describe("session picker fuzzy matching", () => {
+	it("keeps the search across Tab scopes and loads other directories only once", async () => {
+		const local = session("local", "Alpha");
+		const remote = { ...session("remote", "Beta"), cwd: "/work/elsewhere" };
+		const { component, selected, render } = picker([local], async () => {});
+		const load = vi.fn(async () => [local, remote]);
+		expect(render()).not.toContain("Tab");
+		component.setAllSessionsLoader(load);
+		component.handleInput("elsewhere");
+		expect(render()).toContain("Current directory");
+		expect(render()).not.toContain("Beta");
+		expect(load).not.toHaveBeenCalled();
+		component.handleInput("\t");
+		await Promise.resolve();
+		expect(render()).toContain("All directories");
+		expect(render()).toContain(remote.cwd);
+		expect(render()).not.toContain("Alpha");
+		component.handleInput("\t");
+		expect(render()).not.toContain("Beta");
+		component.handleInput("\t");
+		component.handleInput("\r");
+		expect(selected).toHaveBeenCalledWith(remote.path);
+		expect(load).toHaveBeenCalledTimes(1);
+	});
+
 	it("bounds retained search text even when no sessions match and searches uncached sessions", () => {
 		const sessions = Array.from({ length: 80 }, (_, i) => session(`s${i}`, "x".repeat(20_000)));
 		const { component, selected } = picker(sessions, async () => {});
