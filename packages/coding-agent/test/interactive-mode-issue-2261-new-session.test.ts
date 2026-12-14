@@ -1,4 +1,5 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
 import { resetSettingsForTest, Settings } from "@gajae-code/coding-agent/config/settings";
@@ -153,6 +154,8 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		"rollback source cleanup fails",
 		"rollback restoration fails",
 		"rollback veto",
+		"rollback source missing",
+		"rollback source replaced",
 		"provenance failure",
 	] as const)("retires only predecessor extension UI on /fresh-audit restart: %s", async outcome => {
 		const cwd = tempDir.path();
@@ -162,7 +165,9 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		const sharedInput = vi.fn(() => undefined);
 		const lateInput = vi.fn(() => undefined);
 		const beforeSwitch = vi.fn(() => (outcome === "veto" ? { cancel: true as const } : undefined));
-		if (outcome === "rollback" || outcome === "rollback source cleanup fails") {
+		const sourceChanged = outcome === "rollback source missing" || outcome === "rollback source replaced";
+		let mutateRollbackSource: (() => Promise<void>) | undefined;
+		if (sourceChanged || outcome === "rollback" || outcome === "rollback source cleanup fails") {
 			authStorage.setRuntimeApiKey("anthropic", "fixture-only");
 		}
 		const created = await createAgentSession({
@@ -186,11 +191,12 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 						ctx.ui.setWidget("source-only", ["Source-only widget"]);
 						ctx.ui.setWidget("shared", ["Source shared widget"]);
 					});
-					api.on("session_before_switch", (event, ctx) => {
+					api.on("session_before_switch", async (event, ctx) => {
 						ctx.ui.onTerminalInput(lateInput);
 						if (event.reason === "resume") {
 							ctx.ui.setWidget("before-resume", ["Successor before-resume widget"]);
 							if (outcome === "rollback veto") return { cancel: true };
+							await mutateRollbackSource?.();
 						}
 						return beforeSwitch();
 					});
@@ -211,6 +217,23 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 			await manager.ensureOnDisk();
 			const sourceId = manager.getSessionId();
 			const sourceFile = manager.getSessionFile();
+			if (!sourceFile) throw new Error("Fixture did not save the audit source");
+			const originalSourceFile = `${sourceFile}.original`;
+			let originalTranscript: string | undefined;
+			let replacementTranscript: string | undefined;
+			if (sourceChanged) {
+				// Change the real on-disk candidate after resume admission, but before load.
+				mutateRollbackSource = async () => {
+					originalTranscript = await Bun.file(sourceFile).text();
+					await fs.rename(sourceFile, originalSourceFile);
+					if (outcome === "rollback source replaced") {
+						replacementTranscript = originalTranscript
+							.replace(sourceId, Bun.randomUUIDv7())
+							.replace(request, "An unrelated session request");
+						await Bun.write(sourceFile, replacementTranscript);
+					}
+				};
+			}
 			let failedSuccessor: { id: string; file: string | undefined; generation: number } | undefined;
 			if (outcome.startsWith("rollback")) {
 				const allocate = ArtifactManager.prototype.allocatePath;
@@ -286,6 +309,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				.mockResolvedValue("Restart from audit (new clean session)");
 			const showError = vi.spyOn(auditMode, "showError");
 			const warning = vi.spyOn(auditMode, "showWarning");
+			const rebuild = vi.spyOn(auditMode, "rebuildChatFromMessages");
 			auditMode.ui.start();
 			await auditMode.initHooksAndCustomTools();
 			await auditMode.planModeController.enter();
@@ -308,6 +332,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				expect.arrayContaining(["Restart from audit (new clean session)"]),
 			);
 			if (
+				sourceChanged ||
 				outcome === "rollback restores successor" ||
 				outcome === "rollback restoration fails" ||
 				outcome === "rollback veto"
@@ -316,7 +341,22 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				expect(created.session.sessionManager).toBe(manager);
 				expect(manager.getSessionId()).toBe(failedSuccessor.id);
 				expect(manager.getSessionFile()).toBe(failedSuccessor.file);
-				if (outcome === "rollback veto") {
+				if (sourceChanged) {
+					expect(manager.getSessionIdentityGeneration()).toBe(failedSuccessor.generation);
+					if (originalTranscript === undefined) throw new Error("Fixture did not move the audit source");
+					expect(originalTranscript).toContain(request);
+					expect(await Bun.file(originalSourceFile).text()).toBe(originalTranscript);
+					if (outcome === "rollback source replaced") {
+						if (replacementTranscript === undefined) throw new Error("Fixture did not replace the audit source");
+						expect(replacementTranscript).toContain("An unrelated session request");
+						expect(replacementTranscript).not.toContain(`"id":"${sourceId}"`);
+						expect(await Bun.file(sourceFile).text()).toBe(replacementTranscript);
+					} else {
+						expect(await Bun.file(sourceFile).exists()).toBe(false);
+					}
+					expect(rebuild).toHaveBeenCalledWith("replace-identity");
+					expect(showError).toHaveBeenCalledWith(expect.stringContaining("the new session was restored"));
+				} else if (outcome === "rollback veto") {
 					expect(showError).toHaveBeenCalledWith(
 						expect.stringContaining("Returning to the previous session was cancelled"),
 					);
@@ -341,6 +381,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				expect(warning).toHaveBeenCalledWith(expect.stringContaining("Returned to the previous session"));
 				expect(created.session.sessionManager.getSessionId()).toBe(sourceId);
 				expect(created.session.sessionManager.getSessionFile()).toBe(sourceFile);
+				expect(await Bun.file(sourceFile).text()).toContain(request);
 				terminal.sendInput("b");
 				expect(lateInput).not.toHaveBeenCalled();
 				expect(oldInput).not.toHaveBeenCalled();

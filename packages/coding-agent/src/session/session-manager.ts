@@ -4245,6 +4245,11 @@ function sameResumeIdentity(left: ResumeSessionIdentity, right: ResumeSessionIde
 	);
 }
 
+function assertExpectedSwitchSessionId(expected: string | undefined, actual: string | undefined): void {
+	if (expected !== undefined && expected !== actual)
+		throw new Error("Could not switch session: the expected existing transcript is missing or has changed.");
+}
+
 function sameResumeStat(left: SessionStorageStat, right: SessionStorageStat): boolean {
 	return (
 		left.isFile &&
@@ -9713,7 +9718,11 @@ export class SessionManager {
 		);
 	}
 
-	async #tryInitSessionFileFromSidecar(sessionFile: string, stagedCandidate = false): Promise<boolean> {
+	async #tryInitSessionFileFromSidecar(
+		sessionFile: string,
+		stagedCandidate = false,
+		expectedSessionId?: string,
+	): Promise<boolean> {
 		SessionManagerTestHooks.lastSidecarInitError = undefined;
 		if (
 			(this.#sessionMemoryMode !== "enabled" && this.#sessionMemoryMode !== "auto") ||
@@ -9853,6 +9862,7 @@ export class SessionManager {
 			if (headerEnd < 0) return false;
 			const header = JSON.parse(Buffer.from(headerWindow.subarray(0, headerEnd)).toString("utf8")) as SessionHeader;
 			if (header.type !== "session" || header.version !== CURRENT_SESSION_VERSION) return false;
+			if (expectedSessionId !== undefined && header.id !== expectedSessionId) return false;
 			this.#adoptCommittedDictionary(commit.dictionary, header.id);
 			this.#adoptCommittedParentArtifact(commit.parentIndex);
 			const hotEntries: SessionEntry[] = [];
@@ -10000,7 +10010,7 @@ export class SessionManager {
 		return undefined;
 	}
 
-	async #tryBoundedFirstOpen(sessionFile: string): Promise<boolean> {
+	async #tryBoundedFirstOpen(sessionFile: string, expectedSessionId?: string): Promise<boolean> {
 		if (
 			(this.#sessionMemoryMode !== "enabled" && this.#sessionMemoryMode !== "auto") ||
 			(this.destination.kind === "managed" && process.platform === "win32") ||
@@ -10024,7 +10034,7 @@ export class SessionManager {
 		telemetry.pressureBaselineBytes = residentProcessBytes();
 		this.#firstOpenTelemetry = telemetry;
 		const buildLock = await this.#acquireBoundedFirstOpenLock(sessionFile);
-		if (buildLock === "published") return this.#tryInitSessionFileFromSidecar(sessionFile);
+		if (buildLock === "published") return this.#tryInitSessionFileFromSidecar(sessionFile, false, expectedSessionId);
 		if (!buildLock) {
 			this.#lazyReopenFallbackReason = "bounded_first_open_lock_unavailable";
 			this.#boundedFirstOpenBuildSuppressed = true;
@@ -10060,7 +10070,7 @@ export class SessionManager {
 				return false;
 			}
 			const semanticStarted = startFirstOpenPhase();
-			const discovery = this.#scanBoundedTranscriptForFirstOpen(sessionFile, before);
+			const discovery = this.#scanBoundedTranscriptForFirstOpen(sessionFile, before, expectedSessionId);
 			recordFirstOpenPhase(telemetry, "semanticScan", semanticStarted);
 			if (!discovery) return false;
 			// The semantic pass's fixed duplicate table is no longer needed. Collect it
@@ -10165,6 +10175,7 @@ export class SessionManager {
 	#scanBoundedTranscriptForFirstOpen(
 		sessionFile: string,
 		descriptor: DescriptorSnapshot,
+		expectedSessionId?: string,
 	): BoundedFirstOpenDiscovery | undefined {
 		const telemetry = this.#firstOpenTelemetry;
 		const seenIds = new BoundedDictionaryIdSet();
@@ -10248,6 +10259,8 @@ export class SessionManager {
 							typeof record.cwd !== "string"
 						)
 							return fail("bounded_scan_unsupported");
+						if (expectedSessionId !== undefined && record.id !== expectedSessionId)
+							return fail("bounded_first_open_descriptor_changed");
 						header = record as unknown as SessionHeader;
 						return;
 					}
@@ -10798,10 +10811,11 @@ export class SessionManager {
 		sessionFile: string,
 		initializeMissing = false,
 		strictResume?: { inspection: ResumeInspectionSnapshot; storage: SessionStorage; reuseEntries?: boolean },
-		requireExisting = false,
+		requireExisting: boolean | { sessionId: string } = false,
 		deferPersistenceUntilAccepted = false,
 		stagedRollbackCandidate = false,
 	): Promise<void> {
+		const expectedSessionId = typeof requireExisting === "object" ? requireExisting.sessionId : undefined;
 		let strictManagedFallbackEntries: FileEntry[] | undefined;
 		let strictManagedFallbackMigrationApplied = false;
 		let inspectedDigest = strictResume?.inspection.identity.sha256;
@@ -10830,7 +10844,7 @@ export class SessionManager {
 			this.#storage.existsSync(`${sidecarRoot}/.session-memory.spill.commit`);
 		if (
 			boundedTranscriptAdmitted &&
-			(await this.#tryInitSessionFileFromSidecar(resolvedSessionFile, stagedRollbackCandidate))
+			(await this.#tryInitSessionFileFromSidecar(resolvedSessionFile, stagedRollbackCandidate, expectedSessionId))
 		) {
 			if (this.#ownershipClaims.claiming) await this.#ownershipClaims.claim(this.#sessionId);
 			if (!stagedRollbackCandidate) this.#writeTerminalBreadcrumb(resolvedSessionFile);
@@ -10841,7 +10855,7 @@ export class SessionManager {
 		if (
 			!stagedRollbackCandidate &&
 			boundedTranscriptAdmitted &&
-			(await this.#tryBoundedFirstOpen(resolvedSessionFile))
+			(await this.#tryBoundedFirstOpen(resolvedSessionFile, expectedSessionId))
 		) {
 			if (this.#ownershipClaims.claiming) await this.#ownershipClaims.claim(this.#sessionId);
 			if (publishedSidecarWasPresent && this.#lazyReopenAttempted && !this.#lazyReopenSucceeded) {
@@ -10866,9 +10880,10 @@ export class SessionManager {
 		if (strictResume?.reuseEntries !== false) strictManagedFallbackEntries = strictResume?.inspection.entries;
 		if (
 			!strictResume &&
-			this.destination.kind === "managed" &&
-			this.#sessionMemoryMode === "enabled" &&
-			process.platform !== "win32"
+			(expectedSessionId !== undefined ||
+				(this.destination.kind === "managed" &&
+					this.#sessionMemoryMode === "enabled" &&
+					process.platform !== "win32"))
 		) {
 			const inspected = inspectResumeSessionFile(resolvedSessionFile, this.#storage);
 			if ("kind" in inspected) throw new Error(`Could not open session: ${inspected.reason}`);
@@ -10880,12 +10895,13 @@ export class SessionManager {
 		if (eagerStat.size > EAGER_RESUME_TRANSCRIPT_MAX_BYTES) throw new SessionTranscriptOversizedError(eagerStat.size);
 		const entries = strictManagedFallbackEntries ?? (await loadEntriesFromFile(resolvedSessionFile, this.#storage));
 		revalidateStrictResume();
+		const header = entries.find(entry => entry.type === "session") as SessionHeader | undefined;
+		assertExpectedSwitchSessionId(expectedSessionId, header?.id);
 		if (entries.length === 0) {
 			if (stagedRollbackCandidate) throw new Error("Could not open session: unstable");
 			await this.#initializeFreshTranscriptAt(resolvedSessionFile);
 			return;
 		}
-		const header = entries.find(entry => entry.type === "session") as SessionHeader | undefined;
 		const sessionId = header?.id ?? createSessionId();
 		const migrationApplied =
 			strictResume && strictResume.reuseEntries !== false
@@ -10998,14 +11014,22 @@ export class SessionManager {
 	/**
 	 * Switch to a different session file (used for resume and branching). Under enforce, a target
 	 * another process holds is refused with {@link SessionHeldError} before anything changes.
+	 * An expected ID makes this an existing-transcript switch with no fresh-file fallback.
 	 */
-	async setSessionFile(sessionFile: string, options?: { deferEphemeralArtifactRetirement?: boolean }): Promise<void> {
-		return this.withSwitchTargetAdmission(sessionFile, () => this.#setSessionFileAdmitted(sessionFile, options));
+	async setSessionFile(
+		sessionFile: string,
+		options?: { deferEphemeralArtifactRetirement?: boolean; expectedSessionId?: string },
+	): Promise<void> {
+		return this.withSwitchTargetAdmission(
+			sessionFile,
+			() => this.#setSessionFileAdmitted(sessionFile, options),
+			options?.expectedSessionId,
+		);
 	}
 
 	async #setSessionFileAdmitted(
 		sessionFile: string,
-		options?: { deferEphemeralArtifactRetirement?: boolean },
+		options?: { deferEphemeralArtifactRetirement?: boolean; expectedSessionId?: string },
 	): Promise<void> {
 		using _rotation = this.#ownershipClaims.transition();
 		this.#assertArtifactOpen();
@@ -11016,6 +11040,7 @@ export class SessionManager {
 		const predecessorFile = this.#sessionFile;
 		this.getSessionIdentityGeneration();
 		const strictAdoption = this.#pendingStrictAdoption;
+		const expectedSessionId = options?.expectedSessionId;
 		let managedTransition: ManagedDestinationTransition | undefined;
 		if (this.destination.kind === "managed") {
 			const candidateDirectory = path.resolve(path.dirname(resolvedSessionFile));
@@ -11047,11 +11072,19 @@ export class SessionManager {
 					targetSize <= BOUNDED_RESUME_TRANSCRIPT_MAX_BYTES &&
 					this.#effectiveSessionMemoryMode(targetSize) === "enabled";
 				if (boundedTarget) {
+					const expectedStat = this.#storage.statSync(resolvedSessionFile);
+					if (expectedSessionId !== undefined) {
+						const header = inspectTranscriptHeaderBounded(
+							resolvedSessionFile,
+							this.#storage,
+							BOUNDED_RESUME_TRANSCRIPT_MAX_BYTES,
+						);
+						assertExpectedSwitchSessionId(expectedSessionId, header.ok ? header.inspection.sessionId : undefined);
+					}
 					const expectedIdentity =
 						this.destination.kind === "managed"
 							? this.#captureManagedPersistIdentity(resolvedSessionFile, managedTransition?.store)
 							: undefined;
-					const expectedStat = this.#storage.statSync(resolvedSessionFile);
 					const previous = await this.captureRollbackState();
 					let installedGeneration: symbol | undefined;
 					let installedSessionId: string | undefined;
@@ -11077,7 +11110,13 @@ export class SessionManager {
 						)
 							throw new Error("Prepared session changed before adoption commit.");
 						managedTransition?.adopt();
-						await this.#initSessionFile(resolvedSessionFile, false, undefined, true, true);
+						await this.#initSessionFile(
+							resolvedSessionFile,
+							false,
+							undefined,
+							expectedSessionId === undefined ? true : { sessionId: expectedSessionId },
+							true,
+						);
 						if (this.#artifactLifecycle === lifecycle && this.#sessionFile === resolvedSessionFile) {
 							installedGeneration = this.#artifactLifecycle;
 							installedSessionId = this.#sessionId;
@@ -11153,7 +11192,7 @@ export class SessionManager {
 				entries = strictAdoption.inspection.entries;
 				candidateIdentity = strictAdoption.identity;
 				candidateMigrationApplied = strictAdoption.inspection.migrationApplied;
-			} else if (this.#storage.existsSync(resolvedSessionFile)) {
+			} else if (expectedSessionId !== undefined || this.#storage.existsSync(resolvedSessionFile)) {
 				const inspected = inspectResumeSessionFile(resolvedSessionFile, this.#storage);
 				if ("kind" in inspected) throw new Error(`Could not switch session: ${inspected.reason}`);
 				entries = inspected.entries;
@@ -11167,8 +11206,9 @@ export class SessionManager {
 				if ("kind" in inspected || !sameResumeIdentity(strictAdoption.identity, inspected.identity))
 					throw new Error("Prepared session changed during strict adoption.");
 			}
+			const header = entries.find(entry => entry.type === "session") as SessionHeader | undefined;
+			assertExpectedSwitchSessionId(expectedSessionId, header?.id);
 			if (entries.length > 0) {
-				const header = entries.find(entry => entry.type === "session") as SessionHeader | undefined;
 				const sessionId = header?.id ?? createSessionId();
 				// The switch target, claimed inside this rotation before its migration or sanitize persist.
 				if (this.#ownershipClaims.claiming) await this.#ownershipClaims.claim(sessionId);
@@ -11208,8 +11248,17 @@ export class SessionManager {
 						if ("kind" in inspected || !sameResumeIdentity(expected, inspected.identity))
 							throw new Error("Prepared session changed before adoption commit.");
 					}
-					if (this.destination.kind === "managed")
+					if (this.destination.kind === "managed") {
 						expectedIdentity = this.#captureManagedPersistIdentity(resolvedSessionFile, managedTransition?.store);
+						if (
+							expectedSessionId !== undefined &&
+							(!expected ||
+								expectedIdentity.dev !== expected.dev ||
+								expectedIdentity.ino !== expected.ino ||
+								expectedIdentity.sha256 !== expected.sha256)
+						)
+							throw new Error("Prepared session changed before adoption commit.");
+					}
 					writeTerminalBreadcrumb(this.cwd, resolvedSessionFile);
 				} catch (error) {
 					prepared.dispose();
@@ -11236,8 +11285,10 @@ export class SessionManager {
 				this.#pendingStrictAdoption = undefined;
 				this.#flushed = true;
 				this.#ensuredOnDisk = true;
+				// Automatic recovery leaves the source on disk unchanged.
+				if (expectedSessionId !== undefined) this.#sanitizeLoadedOpenAIResponsesReplayMetadata();
 				this.#noteCommittedIdentityChange(predecessorId, predecessorFile);
-				await this.#sanitizeLoadedOpenAIResponsesReplayMetadataAndPersist();
+				if (expectedSessionId === undefined) await this.#sanitizeLoadedOpenAIResponsesReplayMetadataAndPersist();
 				return;
 			}
 			const fresh = this.#freshSessionState(undefined, resolvedSessionFile);
@@ -24299,12 +24350,14 @@ export class SessionManager {
 		owner: ResolvedSessionOwnership,
 		filePath: string,
 		storage: SessionStorage,
+		expectedSessionId?: string,
 	): Promise<SessionOwnerClaim | undefined> {
 		if (owner === "exempt" || owner.mode !== "enforce" || !(storage instanceof FileSessionStorage)) return undefined;
 		// A holder appending to the transcript changes its size, never its header.
 		const header = inspectTranscriptHeaderBounded(filePath, storage, BOUNDED_RESUME_TRANSCRIPT_MAX_BYTES, {
 			growing: true,
 		});
+		assertExpectedSwitchSessionId(expectedSessionId, header.ok ? header.inspection.sessionId : undefined);
 		if (!header.ok) return undefined;
 		const sessionId = header.inspection.sessionId;
 		const attempt = await attemptSessionClaim(owner, sessionId, undefined, { admission: true });
@@ -24327,18 +24380,21 @@ export class SessionManager {
 	 * by then), which covers a switch that ends before it claims. `undefined`, with nothing awaited,
 	 * outside enforce, so other modes keep their ordering.
 	 */
-	switchTargetAdmission(sessionFile: string): Promise<SessionOwnerClaim | undefined> | undefined {
+	switchTargetAdmission(
+		sessionFile: string,
+		expectedSessionId?: string,
+	): Promise<SessionOwnerClaim | undefined> | undefined {
 		const owner = this.#ownershipClaims.ownership;
 		if (owner === "exempt" || owner.mode !== "enforce") return undefined;
-		return SessionManager.#admitExistingTranscript(owner, sessionFile, this.#storage);
+		return SessionManager.#admitExistingTranscript(owner, sessionFile, this.#storage, expectedSessionId);
 	}
 
 	/**
 	 * Run `run` under {@link switchTargetAdmission}'s claim of `sessionFile`, released once `run`
 	 * settles. Outside enforce `run` is called at once, with nothing awaited before it.
 	 */
-	withSwitchTargetAdmission<T>(sessionFile: string, run: () => Promise<T>): Promise<T> {
-		const admission = this.switchTargetAdmission(sessionFile);
+	withSwitchTargetAdmission<T>(sessionFile: string, run: () => Promise<T>, expectedSessionId?: string): Promise<T> {
+		const admission = this.switchTargetAdmission(sessionFile, expectedSessionId);
 		return admission ? SessionManager.#runAdmitted(admission, run) : run();
 	}
 

@@ -35879,8 +35879,10 @@ export class AgentSession {
 	 */
 	async switchSession(sessionPath: string, options?: AgentSwitchSessionOptions): Promise<boolean> {
 		// The admission claim covers the target until the rotation's own claim lands (design §1 row 9).
-		return this.sessionManager.withSwitchTargetAdmission(sessionPath, () =>
-			this.#switchSessionAdmitted(sessionPath, options),
+		return this.sessionManager.withSwitchTargetAdmission(
+			sessionPath,
+			() => this.#switchSessionAdmitted(sessionPath, options),
+			options?.[freshAuditRecoveryTransition]?.sourceSessionId,
 		);
 	}
 
@@ -35905,12 +35907,16 @@ export class AgentSession {
 		let ownerShutdownFinalizationDeferred = false;
 		let sessionIdentityCommitted = false;
 		let differentSessionCommitted = false;
+		if (auditRecovery && !isCurrentAuditIdentity(auditRecovery.successor))
+			throw new Error("The active session changed during restart recovery.");
 		this.#beginSessionTransition("switch-session");
 		try {
 			const previousSessionFile = this.sessionManager.getSessionFile();
 			let switchingToDifferentSession = previousSessionFile
 				? path.resolve(previousSessionFile) !== path.resolve(sessionPath)
 				: true;
+			if (auditRecovery && !switchingToDifferentSession)
+				throw new Error("Restart recovery requires the previous session file.");
 			// Emit session_before_switch event (can be cancelled)
 			if (this.#extensionRunner?.hasHandlers("session_before_switch")) {
 				const result = (await this.#extensionRunner.emit({
@@ -36049,6 +36055,10 @@ export class AgentSession {
 				throw new Error("The active session changed during restart recovery.");
 			}
 			let stagedAuditSource: FreshAuditTransitionIdentity | undefined;
+			const assertStagedAuditSource = () => {
+				if (auditRecovery && (!stagedAuditSource || !isCurrentAuditIdentity(stagedAuditSource)))
+					throw new Error("The staged source session changed during restart recovery.");
+			};
 			let suspendedWorkflowGateEmitter: WorkflowGateEmitter | undefined;
 			let unavailableDefaultChainMessage: string | undefined;
 			let recoveredDefaultChainMessage: string | undefined;
@@ -36074,8 +36084,12 @@ export class AgentSession {
 					throw new Error("Session MCP reset ownership changed before session switch load");
 				await this.sessionManager.setSessionFile(sessionPath, {
 					deferEphemeralArtifactRetirement: switchingToDifferentSession,
+					expectedSessionId: auditRecovery?.sourceSessionId,
 				});
-				if (auditRecovery) stagedAuditSource = captureAuditIdentity(auditRecovery.sourceSessionId, sessionPath);
+				if (auditRecovery) {
+					stagedAuditSource = captureAuditIdentity(auditRecovery.sourceSessionId, sessionPath);
+					assertStagedAuditSource();
+				}
 				if (preflightSessionId !== undefined && this.sessionManager.getSessionId() !== preflightSessionId)
 					throw new Error("Session MCP reload identity changed after preflight");
 				const loadedSessionFile = this.sessionManager.getSessionFile();
@@ -36327,6 +36341,7 @@ export class AgentSession {
 						: configuredServiceTier;
 				// Establish the successor's durable session identity only after every
 				// restored state facet is live. Identity-bound extension hooks run below.
+				assertStagedAuditSource();
 				await this.sessionManager.ensureOnDisk();
 				if (!switchingToDifferentSession) await this.#initializeLocalRootForLoadedSession();
 
@@ -36341,19 +36356,23 @@ export class AgentSession {
 				}
 
 				if (exactOwnershipChanged) {
+					assertStagedAuditSource();
 					if (!conventionalRetirement && getExactMcpControls(this)) {
 						exactRetirement = await this.#prepareExactMcpControlRetirement(previousSessionState.sessionId, true);
 						if (exactRetirement && !exactRetirement.canCommit())
 							throw new Error("Exact MCP control retirement changed before session switch commit");
+						assertStagedAuditSource();
 					}
 					// Conventional predecessor validity was checked before loading. Its
 					// commit checks manager/ledger/override ownership after adoption.
 					await exactRetirement?.commit();
+					assertStagedAuditSource();
 					revokeExactMcpControls(this);
 				} else {
 					await conventionalRetirement?.abort();
 				}
 				if (switchingToDifferentSession) {
+					assertStagedAuditSource();
 					const predecessorEndpointId = this.#asyncJobEndpointId(
 						previousSessionState.sessionId,
 						previousSessionState.sessionFile,
@@ -36362,7 +36381,7 @@ export class AgentSession {
 					sessionIdentityCommitted = true;
 					differentSessionCommitted = true;
 					// Report the adopted source even if post-commit cleanup fails.
-					if (stagedAuditSource && isCurrentAuditIdentity(stagedAuditSource)) {
+					if (stagedAuditSource) {
 						auditRecovery?.onOutcome("sourceCommitted", stagedAuditSource);
 					}
 					this.#retirePredecessorAwaitedWork();
@@ -36481,6 +36500,17 @@ export class AgentSession {
 				} catch (abortError) {
 					exactRetirementAbortError = abortError;
 				}
+				// Do not restore a rollback snapshot over a newer active identity.
+				// A failed load can partially mutate the manager without publishing a generation.
+				if (
+					auditRecovery &&
+					(stagedAuditSource
+						? !isCurrentAuditIdentity(stagedAuditSource)
+						: this.sessionManager !== auditRecovery.successor.manager ||
+							this.sessionManager.getSessionIdentityGeneration() !== auditRecovery.successor.generation)
+				) {
+					throw error;
+				}
 				// The switch never committed: rotate the manager's endpoint
 				// registration back to the predecessor before restoring it
 				// (review thread P1 — the map key must track the session id).
@@ -36518,10 +36548,9 @@ export class AgentSession {
 				}
 				let sessionRestoreError: unknown;
 				let restoredAuditSuccessor: FreshAuditTransitionIdentity | undefined;
-				const restoringAuditSource = stagedAuditSource && isCurrentAuditIdentity(stagedAuditSource);
 				try {
 					await this.sessionManager.restoreRollbackState(previousSessionState);
-					if (restoringAuditSource && auditRecovery) {
+					if (auditRecovery) {
 						const successor = auditRecovery.successor;
 						restoredAuditSuccessor = captureAuditIdentity(successor.sessionId, successor.sessionFile);
 					}
