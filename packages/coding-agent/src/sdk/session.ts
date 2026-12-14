@@ -144,6 +144,7 @@ import { loadActiveSubskillTools } from "../extensibility/gjc-plugins/tools";
 import { discoverAndLoadHookExtensions } from "../extensibility/hooks/loader";
 import { loadSkills, type Skill, type SkillWarning, setActiveSkills } from "../extensibility/skills";
 import type { FileSlashCommand } from "../extensibility/slash-commands";
+import { auditSdkHosts } from "../fresh-audit/seed-transition";
 import type { HindsightSessionState } from "../hindsight/state";
 import { normalizePluginHook } from "../hooks/normalize";
 import { initializeLocalRoot, LocalProtocolHandler, type LocalProtocolOptions } from "../internal-urls";
@@ -4475,6 +4476,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		});
 		if (notificationsExtensionEligible || sdkHostEligible) {
 			inlineExtensions.push(async api => {
+				const trackHost = () => {
+					auditSdkHosts.add(session);
+				};
+				api.on("session_start", trackHost);
+				api.on("session_switch", trackHost);
+				api.on("session_branch", trackHost);
+				api.on("session_shutdown", () => {
+					auditSdkHosts.delete(session);
+				});
 				try {
 					if (autoroutingInactive) markAutoroutingInactive(api);
 					if (lifecycleStartupCapability) attachLifecycleStartupCapability(api, lifecycleStartupCapability);

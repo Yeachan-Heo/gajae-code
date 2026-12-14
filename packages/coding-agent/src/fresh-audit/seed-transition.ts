@@ -1,5 +1,9 @@
 import type { ResumeSessionIdentity } from "../sdk/session-readonly/storage";
+import type { AgentSession } from "../session/agent-session";
 import type { SessionManager } from "../session/session-manager";
+
+/** Only hosts started by the SDK factory require its session_switch handshake. */
+export const auditSdkHosts = new WeakSet<AgentSession>();
 
 /** Module-private to the restart implementation and AgentSession; not a public newSession option. */
 export const freshAuditSeedTransition = Symbol("fresh-audit-seed-transition");

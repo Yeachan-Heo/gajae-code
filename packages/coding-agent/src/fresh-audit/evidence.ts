@@ -990,11 +990,15 @@ function collectArgumentPaths(value: unknown, sink: (candidate: string) => void,
  * tool arguments, tool results, and user `@file` mentions. Arguments are read
  * unbounded (paths can sit inside large payloads); results are scanned as text.
  */
-export function extractArtifactPaths(entries: readonly SessionEntry[]): FreshAuditArtifactPath[] {
+export function extractArtifactPaths(
+	entries: readonly SessionEntry[],
+	redact?: FreshAuditRedactor,
+): FreshAuditArtifactPath[] {
 	const found: FreshAuditArtifactPath[] = [];
 	const seen = new Set<string>();
 	const add = (candidate: string, source: FreshAuditArtifactPath["source"], tool?: string) => {
-		const trimmed = candidate.trim();
+		// A standalone derived path can match an anchor that the enclosing prose did not.
+		const trimmed = redact ? redact(candidate.trim()) : candidate.trim();
 		if (!trimmed || seen.has(trimmed) || found.length >= MAX_ARTIFACT_PATHS) return;
 		seen.add(trimmed);
 		found.push({ path: trimmed, source, ...(tool ? { tool } : {}) });
@@ -2487,7 +2491,7 @@ export async function collectEvidenceBundle(options: {
 		collectWorkspaceState(options.cwd, options.signal, gitRedactor),
 		// Paths are taken from the masked text; existence is checked on the paths they were masked from.
 		annotateArtifactPathExistence(
-			extractArtifactPaths(entries),
+			extractArtifactPaths(entries, redact),
 			options.cwd,
 			redact ? unmaskedArtifactPaths(options.entries, redact) : undefined,
 		),

@@ -388,6 +388,7 @@ import { FRESH_AUDIT_RESTART_MESSAGE_TYPE } from "../fresh-audit/evidence";
 import { isRestartSeedMessage } from "../fresh-audit/seed-provenance";
 import {
 	assertFreshAuditAdmission,
+	auditSdkHosts,
 	captureFreshAuditTransitionIdentity,
 	type FreshAuditRecoveryTransition,
 	type FreshAuditTransitionIdentity,
@@ -24623,7 +24624,9 @@ export class AgentSession {
 		auditSuccessor?.assertCurrent();
 		this.#reconnectToAgent();
 		this.#resetIrcRosterDeliveryState();
-		if (auditSuccessor) this.#auditRuntimeNeedsInitialization = false;
+		// A hosted successor cannot receive turns until its seed permits the
+		// session_switch event. A failed seed can still recover its source.
+		if (auditSuccessor && !auditSdkHosts.has(this)) this.#auditRuntimeNeedsInitialization = false;
 		const seed = auditSuccessor ? await this.#seedCommittedAuditSuccessor(auditSuccessor) : undefined;
 		const assertSeedCurrent = () => {
 			if (!auditSuccessor || !seed) return;
@@ -24639,6 +24642,7 @@ export class AgentSession {
 		};
 		if (seed) this.#assertCommittedAuditSeed = assertSeedCurrent;
 		assertSeedCurrent();
+		if (auditSuccessor) this.#auditRuntimeNeedsInitialization = false;
 		if (this.#extensionRunner) {
 			try {
 				await this.#runCommittedSuccessorHook(() =>

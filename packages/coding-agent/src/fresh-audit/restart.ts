@@ -740,16 +740,14 @@ async function restartFromAuditExclusive(
 				if (blocked) throw new Error(blocked, { cause: error });
 				throw error;
 			}
-			if (seeded)
-				throw new Error(
-					`The restart seed was saved in ${seeded.sessionId}, but session initialization failed. Inspect it before retrying. ${message}`,
-					{ cause: error },
-				);
-			if (submitted)
-				throw new Error(
-					`Restart seed delivery or provenance is unconfirmed; it may have persisted. Inspect the successor before retrying. ${message}`,
-					{ cause: error },
-				);
+			if (submitted || seeded) {
+				const reason = seeded
+					? `The restart seed was saved in ${seeded.sessionId}, but session initialization failed. Inspect it before retrying. ${message}`
+					: `Restart seed delivery or provenance is unconfirmed; it may have persisted. Inspect the successor before retrying. ${message}`;
+				const blocked = blockedRecoveryGuidance(session, previousSessionFile, reason);
+				if (blocked && ownsSuccessor()) session[quarantineFreshAuditAdmission]();
+				throw new Error(blocked ?? reason, { cause: error });
+			}
 			const where =
 				!ownsSuccessor() || session.isStreaming
 					? (blockedRecoveryGuidance(session, previousSessionFile) ?? "The current session was left open.")

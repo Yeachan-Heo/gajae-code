@@ -853,6 +853,43 @@ describe("/fresh-audit runtime", () => {
 		await expect(restartFromAuditArtifact(session, artifact)).rejects.toThrow(/masking/i);
 	});
 
+	it.each([true, false])("checks nested standalone artifact paths after extraction (matching: %s)", async matching => {
+		const { session, sessionManager } = ctx;
+		const prose = "wrote report1.pdf";
+		const msg = assistantWithTool();
+		msg.content = [{ type: "toolCall", id: "file-output", name: "write", arguments: {} }];
+		sessionManager.appendMessage(msg);
+		sessionManager.appendMessage({
+			role: "toolResult",
+			toolCallId: "file-output",
+			toolName: "write",
+			content: [{ type: "text", text: prose }],
+			isError: false,
+			timestamp: Date.now(),
+		});
+		Object.defineProperty(session, "secretObfuscator", {
+			value: new SecretObfuscator(
+				[
+					{
+						type: "regex",
+						content: matching ? "^report1[.]pdf$" : "^other[.]pdf$",
+						mode: "replace",
+						replacement: "[masked]",
+					},
+				],
+				randomBytes(32),
+			),
+			configurable: true,
+		});
+		const { runner, calls } = recordingRunner();
+		const { record, artifact } = await runFreshAudit(session, { runCritic: runner });
+		const expected = matching ? "[masked]" : "report1.pdf";
+		expect(record.bundle.artifactPaths[0]?.path).toBe(expected);
+		expect(calls[0].task).toContain(prose);
+		expect(calls[0].task).toContain(expected);
+		expect(await restartFromAuditArtifact(session, artifact)).toBeDefined();
+	});
+
 	it("checks nested SDK focus after trimming without changing substring semantics", async () => {
 		const { session } = ctx;
 		const secret = "PaddedFocusCanary8474";

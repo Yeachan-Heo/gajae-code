@@ -220,6 +220,8 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		"rollback restoration fails",
 		"rollback restoration rejected before adoption",
 		"rollback veto",
+		"rollback hosted veto",
+		"hosted provenance failure",
 		"rollback veto after initial cleanup fails",
 		"rollback manager rotates before resume",
 		"rollback manager rotates before resume and vetoes",
@@ -293,7 +295,8 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 			rotatesDuringSourceNotification;
 		const initialCleanupFails = outcome === "rollback veto after initial cleanup fails";
 		const sourceGateMalformed = outcome === "rollback source workflow gate store is malformed";
-		const vetoesResume = outcome === "rollback veto" || initialCleanupFails;
+		const hosted = outcome.includes("hosted");
+		const vetoesResume = outcome === "rollback veto" || outcome === "rollback hosted veto" || initialCleanupFails;
 		const rotatesBeforeResume =
 			outcome === "rollback manager rotates before resume" ||
 			outcome === "rollback manager rotates before resume and vetoes";
@@ -310,6 +313,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 			rotatesBeforeResume ||
 			rotatesBeforeNew ||
 			initialVeto ||
+			hosted ||
 			vetoesResume ||
 			explicit ||
 			outcome === "rollback restores successor" ||
@@ -319,52 +323,57 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		) {
 			authStorage.setRuntimeApiKey("anthropic", "fixture-only");
 		}
-		const created = await createAgentSession({
-			cwd,
-			agentDir: cwd,
-			profileAuthority: "custom",
-			authStorage,
-			modelRegistry: session.modelRegistry,
-			model: session.model,
-			sessionManager: manager,
-			settings: Settings.isolated({ "startup.networkPrewarm": false }),
-			disableExtensionDiscovery: true,
-			enableLsp: false,
-			enableMCP: false,
-			skipPythonPreflight: true,
-			extensions: [
-				api => {
-					api.on("session_start", (_event, ctx) => {
-						ctx.ui.onTerminalInput(oldInput);
-						ctx.ui.onTerminalInput(sharedInput);
-						ctx.ui.setWidget("source-only", ["Source-only widget"]);
-						ctx.ui.setWidget("shared", ["Source shared widget"]);
-					});
-					api.on("session_before_switch", async (event, ctx) => {
-						ctx.ui.onTerminalInput(lateInput);
-						if (event.reason === "resume") {
-							ctx.ui.setWidget("before-resume", ["Successor before-resume widget"]);
-							if (vetoesResume) return { cancel: true };
-							await mutateRollbackSource?.();
-							if (outcome === "rollback manager rotates before resume and vetoes") return { cancel: true };
-						} else if (event.reason === "new") {
-							if (appendBeforeNew) api.appendEntry("explicit-before-new-checkpoint", { saved: true });
-							await mutateBeforeNew?.();
-						}
-						return beforeSwitch();
-					});
-					api.on("session_switch", async (event, ctx) => {
-						if (event.reason === "resume" && outcome === "rollback") {
-							api.appendEntry("committed-recovery-hook", { published: true });
-						}
-						if (event.reason === "new") await mutateAfterNew?.();
-						ctx.ui.onTerminalInput(newInput);
-						ctx.ui.onTerminalInput(sharedInput);
-						ctx.ui.setWidget("shared", ["Successor shared widget"]);
-					});
-				},
-			],
-		});
+		const start = () =>
+			createAgentSession({
+				cwd,
+				agentDir: cwd,
+				profileAuthority: "custom",
+				authStorage,
+				modelRegistry: session.modelRegistry,
+				model: session.model,
+				sessionManager: manager,
+				sdkHostModeSupported:
+					hosted || outcome === "success" || outcome === "rollback" || outcome === "rollback source cleanup fails",
+				settings: Settings.isolated({ "startup.networkPrewarm": false }),
+				disableExtensionDiscovery: true,
+				enableLsp: false,
+				enableMCP: false,
+				skipPythonPreflight: true,
+				extensions: [
+					api => {
+						api.on("session_start", (_event, ctx) => {
+							ctx.ui.onTerminalInput(oldInput);
+							ctx.ui.onTerminalInput(sharedInput);
+							ctx.ui.setWidget("source-only", ["Source-only widget"]);
+							ctx.ui.setWidget("shared", ["Source shared widget"]);
+						});
+						api.on("session_before_switch", async (event, ctx) => {
+							ctx.ui.onTerminalInput(lateInput);
+							if (event.reason === "resume") {
+								ctx.ui.setWidget("before-resume", ["Successor before-resume widget"]);
+								if (vetoesResume) return { cancel: true };
+								await mutateRollbackSource?.();
+								if (outcome === "rollback manager rotates before resume and vetoes") return { cancel: true };
+							} else if (event.reason === "new") {
+								if (appendBeforeNew) api.appendEntry("explicit-before-new-checkpoint", { saved: true });
+								await mutateBeforeNew?.();
+							}
+							return beforeSwitch();
+						});
+						api.on("session_switch", async (event, ctx) => {
+							if (event.reason === "resume" && outcome === "rollback") {
+								api.appendEntry("committed-recovery-hook", { published: true });
+							}
+							if (event.reason === "new") await mutateAfterNew?.();
+							ctx.ui.onTerminalInput(newInput);
+							ctx.ui.onTerminalInput(sharedInput);
+							ctx.ui.setWidget("shared", ["Successor shared widget"]);
+						});
+					},
+				],
+			});
+		const { withFixtureBrokerEnvironment } = await import("./helpers/fixture-broker-cleanup");
+		const created = hosted ? await withFixtureBrokerEnvironment(start) : await start();
 		const auditMode = new InteractiveMode(created.session, "test", undefined, created.setToolUIContext);
 		const sourceEmitter = created.session.getWorkflowGateEmitter();
 		const terminal = new VirtualTerminal();
@@ -587,7 +596,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				tokens: 0,
 				effectiveModel: "anthropic/claude-sonnet-4-5",
 			}));
-			if (outcome === "provenance failure") {
+			if (outcome === "provenance failure" || outcome === "hosted provenance failure") {
 				const publish = ManagedSessionDescendantStore.prototype.publishNoReplaceSync;
 				vi.spyOn(ManagedSessionDescendantStore.prototype, "publishNoReplaceSync").mockImplementation(function (
 					this: ManagedSessionDescendantStore,
@@ -709,6 +718,17 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 			} finally {
 				releaseLookup.resolve();
 				expect(await restart).toBe(true);
+			}
+			if (hosted) {
+				expect(manager.getSessionId()).not.toBe(sourceId);
+				const mock = createMockModel({ handler: { content: ["Must not execute"] } });
+				created.session.agent.streamFn = mock.stream;
+				await expect(created.session.prompt("Follow-up without SDK ownership")).rejects.toMatchObject({
+					code: "busy",
+				});
+				expect(mock.calls).toHaveLength(0);
+				expect(showError).toHaveBeenCalledWith(expect.stringContaining("Start a new GJC process"));
+				return;
 			}
 			if (explicitCold) {
 				expect(runCritic).toHaveBeenCalledTimes(1);
