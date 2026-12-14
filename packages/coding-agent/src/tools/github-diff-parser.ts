@@ -656,10 +656,7 @@ function redactAccumulatedContentWithState(
 	// A partial hunk may omit a credential's key and opening delimiter entirely.
 	// Fail closed for indented opaque scalar values, not statements, short words, or numbers.
 	for (const info of result) {
-		if (
-			info.partialContext &&
-			/^[ \t]+(?=[A-Za-z0-9+/_=-]{20,},?$)(?=.*[A-Za-z])(?=.*[0-9+/_=-])[A-Za-z0-9+/_=-]+,?$/.test(info.content)
-		) {
+		if (info.partialContext && /^[ \t]+(?=.*[A-Za-z])(?=.*[0-9+/_=])[A-Za-z0-9+/_=-]{20,},?$/.test(info.content)) {
 			info.content = "«redacted»";
 		}
 	}

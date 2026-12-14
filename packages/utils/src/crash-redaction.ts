@@ -1088,21 +1088,21 @@ function redactFoldedHeaders(text: string, rules: CredentialRedactionRules): str
 	while (i < lines.length) {
 		const line = lines[i];
 
-		// Check if this line is a credential header with no value on the same line
-		// Pattern: optional whitespace + credential key + optional whitespace + colon + optional whitespace + end of line
-		// Or with leading diff marker: +/- + optional whitespace + credential key + colon + optional whitespace + end
 		// Trim once and inspect the terminal delimiter: overlapping whitespace
 		// regex groups backtrack quadratically on `x: <many spaces> z`.
 		const headerLine = line.trimEnd();
-		if (headerLine.endsWith(":")) {
+		if (headerLine.endsWith(":") || headerLine.endsWith("=")) {
 			const trimmedHeader = headerLine.slice(/^[+-]/.test(headerLine) ? 1 : 0, -1).trim();
+			const cookie = /cookies?$/i.test(trimmedHeader);
 
 			// Check if header content ends with a credential keyword
 			if (
-				isCredentialKeyWithRules(trimmedHeader, rules) ||
-				trimmedHeader.match(
-					/(?:auth|authorization|cookie|token|password|secret)(?:\s+(?:Bearer|Basic|Token))?\s*$/i,
-				)
+				cookie ||
+				(headerLine.endsWith(":") &&
+					(isCredentialKeyWithRules(trimmedHeader, rules) ||
+						/(?:auth|authorization|cookie|token|password|secret)(?:\s+(?:Bearer|Basic|Token))?$/i.test(
+							trimmedHeader,
+						)))
 			) {
 				// This is a credential header with no value on the same line
 				// Emit the header line as-is
@@ -1111,12 +1111,19 @@ function redactFoldedHeaders(text: string, rules: CredentialRedactionRules): str
 
 				// Redact all following indented lines until we hit a non-indented line
 				let sourceLabel = false;
+				let awaitingCookie = cookie;
 				while (i < lines.length) {
 					const continuationLine = lines[i];
+					if (awaitingCookie && /^[+-]?\s*$/.test(continuationLine)) {
+						output.push(continuationLine);
+						i += 1;
+						continue;
+					}
 
 					// Check if this line is indented or is an opening bracket (which starts a container)
-					const continuationMatch = continuationLine.match(/^([+-]?)(\s+)(.*)$/);
+					const continuationMatch = continuationLine.match(/^([+-]?)([ \t]+)(.*)\r?$/);
 					if (continuationMatch) {
+						awaitingCookie = false;
 						const [, diffPrefix, indent, content] = continuationMatch;
 						// A JavaScript/TypeScript label is not a serialized credential header.
 						// Preserve recognizable statements while retaining opaque folded values.
@@ -1177,12 +1184,16 @@ function redactFoldedHeaders(text: string, rules: CredentialRedactionRules): str
 						}
 					} else {
 						// Not indented: check if it's an unindented continuation value or a new header
-						const nonIndentedMatch = continuationLine.match(/^([+-]?)(.*)$/);
+						const nonIndentedMatch = continuationLine.match(/^([+-]?)(.*)\r?$/);
 						if (nonIndentedMatch) {
 							const [, diffPrefix, content] = nonIndentedMatch;
 							// Check if this looks like a header (contains ':' after some non-whitespace)
 							// or if it's empty. If not, it might be a continuation value - redact it.
-							if (content.trim() && !/^[A-Za-z0-9][A-Za-z0-9_-]*(?:\s|:)/.test(content)) {
+							const newHeader = awaitingCookie
+								? /^[A-Za-z0-9][A-Za-z0-9_-]*[ \t]*:/.test(content)
+								: /^[A-Za-z0-9][A-Za-z0-9_-]*(?:\s|:)/.test(content);
+							if (content.trim() && !newHeader) {
+								awaitingCookie = false;
 								// Looks like a continuation value, not a header: redact it
 								output.push(`${diffPrefix}«redacted»`);
 								i += 1;

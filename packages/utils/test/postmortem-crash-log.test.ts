@@ -1317,6 +1317,16 @@ after=keep`;
 		expect(result).toBeUndefined();
 	});
 
+	it("tracks empty Cookie assignments across blank lines and spaced pairs", () => {
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			for (const input of ["Cookie=\n sid=equalsCanary; theme=dark", "Cookie:\n\nid = spacedCanary"]) {
+				const output = redact(`${input}\nX-Other: safe`);
+				expect(output).not.toContain("Canary");
+				expect(output).toContain("X-Other: safe");
+			}
+		}
+	});
+
 	it("[REGRESSION Issue 3] physical unindented Cookie continuation values are redacted", () => {
 		// Issue 3: Cookie pattern should handle physical newlines after the delimiter.
 		// When Cookie header is followed by an unindented physical newline with a secret,

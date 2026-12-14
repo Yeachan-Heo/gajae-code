@@ -71,6 +71,32 @@ describe("unified diff scrubber", () => {
 		expect(isCredentialShapedPathComponent("abcdefabcdefabcdefabcdef.ts")).toBe(false);
 	});
 
+	it("preserves hyphenated YAML descriptions in partial hunks", () => {
+		const diff = [
+			...HEADER,
+			"@@ -20,2 +20,2 @@",
+			" description: >",
+			"-  staging-us-east-primary-region",
+			"+  production-us-east-primary-region",
+		].join("\n");
+		expect(scrubUnifiedDiff(diff)).toBe(diff);
+	});
+
+	it("scrubs folded Cookie assignments without losing blank diff lines", () => {
+		const diff = [
+			...HEADER,
+			"@@ -0,0 +1,4 @@",
+			"+Cookie=",
+			"+",
+			"+ sid=equalsCanary; theme=dark",
+			"+X-Other: safe",
+		].join("\n");
+		const output = scrubUnifiedDiff(diff);
+		expect(output).not.toContain("equalsCanary");
+		expect(output).toContain("\n+\n");
+		expect(output).toContain("+X-Other: safe");
+	});
+
 	it("redacts a plain Cookie header", () => {
 		const body = "Cookie: sid=plain-cookie-secret; theme=dark";
 		const scrubbed = scrubUnifiedDiff(body);
