@@ -11137,7 +11137,6 @@ export class AgentSession {
 	 * reminders bucketed onto tool calls whose results will not be delivered.
 	 */
 	#dropUndeliveredTtsrReminders(): void {
-		this.#pendingTtsrInjections = [];
 		this.#releasePerToolTtsrInjections();
 		const deferredTtsr = new Set(
 			this.#deferredSdkFollowUps.filter(
@@ -22820,6 +22819,8 @@ export class AgentSession {
 		this.#promptPreflightCancellationGeneration++;
 		this.#promptPreflightAbortController.abort();
 		this.#promptPreflightAbortController = new AbortController();
+		// This abort advanced the generation, so the old retry can no longer clear its rules.
+		this.#pendingTtsrInjections = [];
 		this.#dropUndeliveredTtsrReminders();
 		this.#scheduledHiddenNextTurnGeneration = undefined;
 		if (options?.preserveCompaction) this.#autoCompactionAbortController?.abort();

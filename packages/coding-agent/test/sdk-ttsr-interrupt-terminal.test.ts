@@ -357,6 +357,17 @@ test("a slow interrupted publication settles before TTSR resumes the SDK turn", 
 	expect(h.executed).toEqual([]);
 }, 15_000);
 
+test("cancelling a pending preflight preserves the active turn's TTSR reminder", async () => {
+	const h = await createHarness([blocked, { text: "Recovered" }], [rule()], true);
+	const ids = await h.submit("run the probe");
+	await h.waitFor(() => h.assistantStops().length === 1, "aborted message");
+	h.session.cancelPendingPreflightForTerminalAbort();
+	await expectCompleted(h, ids, "Recovered");
+	expect(
+		h.sessionManager.getEntries().filter(e => e.type === "custom_message" && e.customType === "ttsr-injection"),
+	).toHaveLength(1);
+}, 15_000);
+
 for (const delay of [0, 100]) {
 	test(`terminal abort ${delay}ms after the interrupted message does not leak a reminder into the next turn`, async () => {
 		const h = await createHarness([blocked, { text: "Clean" }], [rule()], true);
