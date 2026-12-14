@@ -5721,6 +5721,7 @@ export class AgentSession {
 	/** External publishers may not target a staged or unverified transcript. */
 	#assertRecoveryPublicationSafe(): void {
 		if (this.#recoveryPublicationBlocked()) throw this.#sessionAdmissionBusyError();
+		if (!this.#sessionTransitionCommitted) this.#assertExplicitAuditPublicationSource?.();
 	}
 
 	[assertFreshAuditAdmission](): void {
@@ -5757,20 +5758,7 @@ export class AgentSession {
 	): FreshAuditRecoveryTransition["sourceTranscript"] {
 		try {
 			this.#assertAuditRestartPredecessor(predecessor);
-			// A before-switch hook may persist bookkeeping. Capture compares every
-			// explicit entry with the live writer, not just the session header.
-			const current = predecessor.manager.captureAuditRecoveryTranscript();
-			if (
-				pinnedExplicitSource &&
-				(current.canonicalPath !== pinnedExplicitSource.canonicalPath ||
-					current.dev !== pinnedExplicitSource.dev ||
-					current.ino !== pinnedExplicitSource.ino ||
-					current.nlink !== pinnedExplicitSource.nlink ||
-					(current.size <= pinnedExplicitSource.size && current.sha256 !== pinnedExplicitSource.sha256))
-			) {
-				throw new Error("Could not switch session: the expected existing transcript is missing or has changed.");
-			}
-			return current;
+			return predecessor.manager.captureAuditRecoveryTranscript(pinnedExplicitSource);
 		} catch (error) {
 			if (!this.#sessionAdmissionClosed) this[quarantineFreshAuditAdmission]();
 			throw error;
@@ -5831,6 +5819,7 @@ export class AgentSession {
 	 * exposes an unowned history rewrite.
 	 */
 	#sessionTransitionKind: string | undefined;
+	#assertExplicitAuditPublicationSource: (() => void) | undefined;
 	#automaticMaintenanceActive = false;
 	/** Counts context clears, so a row holds back only for the clear it arrived during. */
 	#contextClearGeneration = 0;
@@ -24200,10 +24189,26 @@ export class AgentSession {
 		// (the dedup above returns the in-flight promise without re-acquiring).
 		const auditPredecessor = audit ? captureFreshAuditTransitionIdentity(this.sessionManager) : undefined;
 		this.#beginSessionTransition(audit ? "restart-from-audit" : "new-session");
+		const pinnedExplicitSource = audit?.pinnedExplicitSource;
+		let explicitPublicationRefusal: Error | undefined;
+		if (auditPredecessor && pinnedExplicitSource) {
+			// Bookkeeping still targets the predecessor until adoption. Check its authority
+			// before the write, not only when the hook returns (even if it vetoes).
+			this.#assertExplicitAuditPublicationSource = () => {
+				try {
+					this.#verifyAuditRestartPredecessor(auditPredecessor, pinnedExplicitSource);
+				} catch (error) {
+					explicitPublicationRefusal = error instanceof Error ? error : new Error(String(error));
+					throw Object.assign(this.#sessionAdmissionBusyError(), { cause: explicitPublicationRefusal });
+				}
+			};
+		}
 		const previousSessionId = this.sessionId;
 		const transition = this.#runNewSessionTransition(options, auditPredecessor).finally(async () => {
 			try {
 				this.#assertAdoptedAuditOwner();
+				// An extension can catch the publication refusal and return a normal veto.
+				if (explicitPublicationRefusal) throw explicitPublicationRefusal;
 				if (
 					auditPredecessor &&
 					!this.#sessionTransitionCommitted &&
@@ -24211,7 +24216,7 @@ export class AgentSession {
 					!this.#sessionAdmissionClosed
 				) {
 					// A veto or error must not release an active runtime over a displaced source.
-					this.#verifyAuditRestartPredecessor(auditPredecessor, audit?.pinnedExplicitSource);
+					this.#verifyAuditRestartPredecessor(auditPredecessor, pinnedExplicitSource);
 				}
 				if (!this.#isDisposed && !this.#sessionAdmissionClosed && !this.#auditRuntimeNeedsInitialization)
 					this.#reconnectToAgent();
@@ -24224,6 +24229,7 @@ export class AgentSession {
 					this.#assertAdoptedAuditOwner();
 					if (!this.#isDisposed) this.#assertCommittedAuditSeed?.();
 				} finally {
+					this.#assertExplicitAuditPublicationSource = undefined;
 					this.#assertCommittedAuditSeed = undefined;
 					this.#adoptedAuditIdentity = undefined;
 					this.#newSessionTransition = undefined;

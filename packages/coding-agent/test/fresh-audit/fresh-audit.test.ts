@@ -989,6 +989,82 @@ describe("/fresh-audit runtime", () => {
 		);
 	});
 
+	it.each(["direct", "copied", "intact", "evicted"])("checks nested subagent receipt clipping: %s", async kind => {
+		const { session, sessionManager } = ctx;
+		const { AsyncJobManager } = await import("../../src/async");
+		const { SubagentTool } = await import("../../src/tools/subagent");
+		const jobs = new AsyncJobManager({ onJobComplete: async () => {}, retentionMs: 10000 });
+		AsyncJobManager.setInstance(jobs);
+		const id = "0-Receipt";
+		const secret = "MaskedReceipt".repeat(10);
+		try {
+			const gate = Promise.withResolvers<string>();
+			const jobId = jobs.register("task", id, async () => gate.promise, {
+				id: "job-receipt",
+				ownerId: "0-Main",
+				metadata: { subagent: { id, agent: "executor", agentSource: "bundled" } },
+			});
+			jobs.registerSubagentRecord({
+				subagentId: id,
+				ownerId: "0-Main",
+				currentJobId: jobId,
+				historicalJobIds: [],
+				status: "running",
+				sessionFile: null,
+				resumable: false,
+			});
+			const tool = new SubagentTool({
+				cwd: sessionManager.getCwd(),
+				hasUI: false,
+				settings: session.settings,
+				getSessionFile: () => null,
+				getSessionSpawns: () => "*",
+				getAgentId: () => "0-Main",
+			} as import("../../src/tools").ToolSession);
+			gate.resolve(kind === "intact" ? "report1.pdf" : "report1.pdf " + "x".repeat(235) + secret);
+			await tool.execute("wait", { action: "await", ids: [id], timeout_ms: 2000 });
+			const result = await tool.execute("receipt", { action: "inspect", ids: [id] });
+			expect(Boolean(result.details?.subagents[0].truncated)).toBe(kind !== "intact");
+			if (kind !== "intact") expect(JSON.stringify(result.content)).toContain("MaskedReceipt");
+			const msg = assistantWithTool();
+			msg.content = [{ type: "toolCall", id: "receipt", name: "subagent", arguments: {} }];
+			sessionManager.appendMessage(msg);
+			sessionManager.appendMessage({
+				role: "toolResult",
+				toolCallId: "receipt",
+				toolName: "subagent",
+				content: result.content,
+				isError: false,
+				details: result.details,
+				timestamp: Date.now(),
+			});
+		} finally {
+			AsyncJobManager.resetForTests();
+		}
+		if (kind === "evicted") {
+			const later = assistantWithTool();
+			later.content = Array.from({ length: 200 }, (_, i) => ({
+				type: "toolCall" as const,
+				id: `next-${i}`,
+				name: "read",
+				arguments: {},
+			}));
+			sessionManager.appendMessage(later);
+		}
+		const { record, artifact } = await runFreshAudit(session, { runCritic: recordingRunner().runner });
+		expect(record.bundle.artifactPaths.some(entry => entry.path === "report1.pdf")).toBe(kind === "intact");
+		const target = kind === "copied" ? (await restartFromAuditArtifact(session, artifact))!.artifact : artifact;
+		Object.defineProperty(session, "secretObfuscator", {
+			value: createSecretObfuscator([{ type: "plain", content: secret }]),
+			configurable: true,
+		});
+		const before = sessionManager.getSessionId();
+		if (kind === "direct" || kind === "copied") {
+			await expect(restartFromAuditArtifact(session, target)).rejects.toThrow(/masking/i);
+			expect(sessionManager.getSessionId()).toBe(before);
+		} else expect(await restartFromAuditArtifact(session, target)).toBeDefined();
+	});
+
 	it("checks nested SDK focus after trimming without changing substring semantics", async () => {
 		const { session } = ctx;
 		const secret = "PaddedFocusCanary8474";

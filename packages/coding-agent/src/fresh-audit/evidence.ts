@@ -838,6 +838,10 @@ function toolOutputTruncated({ details, prunedAt }: ToolResultMessage<unknown>):
 	const meta = isRecord(details.meta) ? details.meta : undefined;
 	const limits = isRecord(meta?.limits) ? meta.limits : undefined;
 	return (
+		// Subagent receipts and retained job tails report clipping per item.
+		[details.subagents, details.output].some(
+			items => Array.isArray(items) && items.some(item => isRecord(item) && item.truncated === true),
+		) ||
 		isRecord(meta?.truncation) ||
 		isRecord(meta?.eviction) ||
 		isRecord(limits?.columnTruncated) ||

@@ -208,6 +208,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		"explicit veto",
 		"explicit cold source stays usable when restart is unavailable",
 		"explicit before-new append and veto",
+		"explicit before-new replace then append and veto",
 		"explicit before-new append and recover",
 		"managed manager rotates before new",
 		"managed manager rotates before new and vetoes",
@@ -249,14 +250,19 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		const notifications = scenario.startsWith("notifications ");
 		const outcome = scenario.replace(/^notifications /, "");
 		const cwd = tempDir.path();
-		const explicitReplaced = outcome === "rollback explicit source replaced before new";
+		const appendAfterReplacement = outcome === "explicit before-new replace then append and veto";
+		const explicitReplaced = outcome === "rollback explicit source replaced before new" || appendAfterReplacement;
 		const explicitReplacedInSelector = outcome === "rollback explicit source replaced in selector";
 		const explicitDisplaced = explicitReplaced || explicitReplacedInSelector;
 		const explicitControl = outcome === "rollback explicit source unchanged";
 		const explicitCold = outcome === "explicit cold source stays usable when restart is unavailable";
 		const appendBeforeNew = outcome.startsWith("explicit before-new append");
+		const appendTwiceBeforeNew = outcome === "explicit before-new append and recover";
 		const initialVeto =
-			outcome === "veto" || outcome === "explicit veto" || outcome === "explicit before-new append and veto";
+			outcome === "veto" ||
+			outcome === "explicit veto" ||
+			outcome === "explicit before-new append and veto" ||
+			appendAfterReplacement;
 		const rotatesBeforeNew = outcome.includes("manager rotates before new");
 		const explicit = explicitDisplaced || explicitControl || outcome.startsWith("explicit ");
 		const destination = explicit
@@ -310,6 +316,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		let mutateRollbackSource: (() => Promise<void>) | undefined;
 		let mutateBeforeNew: (() => Promise<void>) | undefined;
 		let mutateAfterNew: (() => Promise<void>) | undefined;
+		let displacedAppendError: unknown;
 		if (
 			sourceChanged ||
 			sameIdBeforeLoad ||
@@ -369,7 +376,17 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 								if (outcome === "rollback manager rotates before resume and vetoes") return { cancel: true };
 							} else if (event.reason === "new") {
 								if (appendBeforeNew) api.appendEntry("explicit-before-new-checkpoint", { saved: true });
+								if (appendTwiceBeforeNew) {
+									api.appendEntry("explicit-before-new-second-checkpoint", { saved: true });
+								}
 								await mutateBeforeNew?.();
+								if (appendAfterReplacement) {
+									try {
+										api.appendEntry("explicit-before-new-checkpoint", { saved: true });
+									} catch (error) {
+										displacedAppendError = error;
+									}
+								}
 							}
 							return beforeSwitch();
 						});
@@ -428,6 +445,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 			const sourceGeneration = manager.getSessionIdentityGeneration();
 			const sourceFile = manager.getSessionFile();
 			if (!sourceFile) throw new Error("Fixture did not save the audit source");
+			const prepareSuccessor = appendAfterReplacement ? vi.spyOn(manager, "prepareNewSession") : undefined;
 			const originalSourceFile = `${sourceFile}.original`;
 			let originalTranscript: string | undefined;
 			let replacementTranscript: string | undefined;
@@ -908,6 +926,11 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				expect(originalTranscript).toContain(request);
 				expect(replacementTranscript).toContain(`"id":"${sourceId}"`);
 				expect(replacementTranscript).toContain(newerRequest);
+				if (appendAfterReplacement) {
+					expect(await fs.readFile(sourceFile)).toEqual(Buffer.from(replacementTranscript));
+					expect(displacedAppendError).toMatchObject({ code: "busy" });
+					expect(prepareSuccessor).not.toHaveBeenCalled();
+				}
 				const mock = createMockModel({ handler: { content: ["Unexpected reply"] } });
 				created.session.agent.streamFn = mock.stream;
 				await expect(created.session.prompt("Continue after external replacement")).rejects.toMatchObject({
@@ -1183,13 +1206,17 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				try {
 					expect(reopened.getSessionId()).toBe(sourceId);
 					if (appendBeforeNew) {
-						expect(reopened.getBranch()).toContainEqual(
-							expect.objectContaining({
-								type: "custom",
-								customType: "explicit-before-new-checkpoint",
-								data: { saved: true },
-							}),
-						);
+						const checkpoints = reopened
+							.getBranch()
+							.flatMap(entry =>
+								entry.type === "custom" && entry.customType.startsWith("explicit-before-new-")
+									? [{ customType: entry.customType, data: entry.data }]
+									: [],
+							);
+						expect(checkpoints).toEqual([
+							{ customType: "explicit-before-new-checkpoint", data: { saved: true } },
+							{ customType: "explicit-before-new-second-checkpoint", data: { saved: true } },
+						]);
 					}
 					expect(
 						reopened

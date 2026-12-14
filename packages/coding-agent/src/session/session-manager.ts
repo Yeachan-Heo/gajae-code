@@ -18286,7 +18286,7 @@ export class SessionManager {
 	}
 
 	/** Pin exact flushed source bytes before adopting a restart successor. @internal */
-	captureAuditRecoveryTranscript(): ResumeSessionIdentity {
+	captureAuditRecoveryTranscript(pinnedExplicitSource?: ResumeSessionIdentity): ResumeSessionIdentity {
 		const file = this.#sessionFile;
 		if (!file) throw new Error("Restart recovery requires an existing source transcript.");
 		if (this.destination.kind !== "managed") {
@@ -18296,6 +18296,7 @@ export class SessionManager {
 			if (
 				"kind" in captured ||
 				captured.identity.sessionId !== this.#sessionId ||
+				(pinnedExplicitSource && !this.#matchesPinnedExplicitSource(captured, pinnedExplicitSource)) ||
 				!this.#matchesLoadedExplicitTranscript(captured.entries)
 			) {
 				throw new Error("Could not switch session: the expected existing transcript is missing or has changed.");
@@ -18321,6 +18322,24 @@ export class SessionManager {
 		)
 			throw new Error("Could not verify the existing transcript for restart recovery.");
 		return identity;
+	}
+
+	#matchesPinnedExplicitSource(captured: ResumeInspectionSnapshot, pinned: ResumeSessionIdentity): boolean {
+		const current = captured.identity;
+		if (
+			current.canonicalPath !== pinned.canonicalPath ||
+			current.dev !== pinned.dev ||
+			current.ino !== pinned.ino ||
+			current.nlink !== pinned.nlink ||
+			current.size < pinned.size
+		) {
+			return false;
+		}
+		if (current.size === pinned.size) return current.sha256 === pinned.sha256;
+		// Legitimate bookkeeping may extend the transcript, not change its pinned bytes.
+		return (
+			crypto.createHash("sha256").update(captured.content.subarray(0, pinned.size)).digest("hex") === pinned.sha256
+		);
 	}
 
 	#matchesLoadedExplicitTranscript(entries: readonly FileEntry[]): boolean {
