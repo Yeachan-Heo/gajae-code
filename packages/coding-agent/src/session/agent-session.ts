@@ -5641,8 +5641,9 @@ export class AgentSession {
 		}
 	}
 
-	/** Direct and already-admitted publishers must not interpose before a restart seed. */
+	/** Direct and already-admitted publishers must not write through a closed or unseeded runtime. */
 	#assertRestartAllowsPublication(): void {
+		if (this.#sessionAdmissionClosed) throw this.#sessionAdmissionBusyError();
 		if (this.#sessionTransitionKind === "restart-from-audit") this.#assertExternalSessionIngress();
 	}
 
@@ -5764,6 +5765,7 @@ export class AgentSession {
 	}
 
 	#beginSessionTransition(kind: string): void {
+		if (this.#sessionAdmissionClosed) throw this.#sessionAdmissionBusyError();
 		if (this.#cancelAndSubmitInProgress) {
 			throw Object.assign(new AgentBusyError(`Cannot start ${kind} during cancel-and-submit.`), { code: "busy" });
 		}
@@ -36055,6 +36057,22 @@ export class AgentSession {
 				throw new Error("The active session changed during restart recovery.");
 			}
 			let stagedAuditSource: FreshAuditTransitionIdentity | undefined;
+			const auditRecoveryDisplaced = () =>
+				auditRecovery !== undefined &&
+				(stagedAuditSource
+					? !matchesFreshAuditTransitionIdentity(this.sessionManager, stagedAuditSource)
+					: this.sessionManager !== auditRecovery.successor.manager ||
+						this.sessionManager.getSessionIdentityGeneration() !== auditRecovery.successor.generation);
+			const failClosedOnDisplacedRecovery = () => {
+				if (!auditRecoveryDisplaced()) return false;
+				// The newer manager owns the transcript, but no longer matches this runtime's history.
+				// Do not reconnect, admit work or restore a snapshot over that identity.
+				this.#sessionAdmissionClosing = true;
+				this.#sessionAdmissionClosed = true;
+				this.#disconnectFromAgent();
+				sessionIdentityCommitted = false;
+				return true;
+			};
 			const assertStagedAuditSource = () => {
 				if (auditRecovery && (!stagedAuditSource || !isCurrentAuditIdentity(stagedAuditSource)))
 					throw new Error("The staged source session changed during restart recovery.");
@@ -36116,6 +36134,7 @@ export class AgentSession {
 				// root. The manager-rotation window itself is tracked in #3138
 				// (#2797 / #2925).
 				if (switchingToDifferentSession) await this.#initializeLocalRootForLoadedSession();
+				assertStagedAuditSource();
 				this.#syncAgentSessionId();
 				this.#rekeyHindsightMemoryForCurrentSessionId();
 
@@ -36130,6 +36149,7 @@ export class AgentSession {
 						: undefined;
 				const previousEditMode = this.#resolveActiveEditMode();
 				await this.#restoreMCPSelectionsForSessionContext(sessionContext);
+				assertStagedAuditSource();
 
 				// The target session is loaded and MCP selections are restored: discard
 				// pre-switch delivery queues before completing the restored agent state.
@@ -36218,6 +36238,7 @@ export class AgentSession {
 							...(this.#persistedModelProfileAliasIntent("default") ?? {}),
 						},
 					);
+					assertStagedAuditSource();
 					let controller = this.#defaultFallbackChain();
 					this.seedDefaultFallbackResolution(resolution.activeIndex, resolution.skips);
 					let resolvedModel = resolution.model;
@@ -36233,6 +36254,7 @@ export class AgentSession {
 									credentialSessionId: this.credentialSessionId,
 									...(this.#persistedModelProfileAliasIntent("default") ?? {}),
 								});
+								assertStagedAuditSource();
 								if (recovery?.model) {
 									const installedProfileKeys =
 										this.#activeProfileInstalledRoles.size > 0 ||
@@ -36253,6 +36275,7 @@ export class AgentSession {
 											settings: this.settings,
 											profileName: recovery.profileName,
 										});
+										assertStagedAuditSource();
 										targetActiveModelProfile = recovery.profileName;
 										targetProfileRuntimeInstalled = true;
 									}
@@ -36280,6 +36303,7 @@ export class AgentSession {
 								durableDefaultRecoveryError = "durable default preset resolution failed";
 							}
 						}
+						assertStagedAuditSource();
 						if (!resolvedModel) {
 							unavailableDefaultChainMessage = this.#fallbackExhaustionError(controller);
 							if (durableDefaultRecoveryError)
@@ -36444,6 +36468,7 @@ export class AgentSession {
 					// Different files may intentionally carry the same copied session id; pathname transition is the commit signal.
 					ownerShutdownTransitionCommitted = true;
 					this.#commitSessionTransition();
+					assertStagedAuditSource();
 					try {
 						if (ownerShutdownSettled) {
 							// Every predecessor job/delivery has settled. Only now can its
@@ -36459,6 +36484,7 @@ export class AgentSession {
 				}
 				// The committed identity remains active even if predecessor cleanup fails.
 				try {
+					assertStagedAuditSource();
 					if (!this.#isDisposed) {
 						this.#reconnectToAgent();
 						// Fence predecessor continuations before SDK teardown waits for them.
@@ -36487,6 +36513,7 @@ export class AgentSession {
 						}),
 					);
 				}
+				assertStagedAuditSource();
 				this.#terminalizeQueuedSdkWorkForSessionTransition(
 					[
 						...previousAgentSteeringQueue,
@@ -36506,6 +36533,7 @@ export class AgentSession {
 				this.#commitSessionTransition();
 				return true;
 			} catch (error) {
+				const displacedBeforeAbort = failClosedOnDisplacedRecovery();
 				if (transitionCleanupCommitted) throw error;
 				this.#checkpointState = previousCheckpointState;
 				this.#pendingRewindReport = previousPendingRewindReport;
@@ -36517,15 +36545,8 @@ export class AgentSession {
 				}
 				// Do not restore a rollback snapshot over a newer active identity.
 				// A failed load can partially mutate the manager without publishing a generation.
-				if (
-					auditRecovery &&
-					(stagedAuditSource
-						? !isCurrentAuditIdentity(stagedAuditSource)
-						: this.sessionManager !== auditRecovery.successor.manager ||
-							this.sessionManager.getSessionIdentityGeneration() !== auditRecovery.successor.generation)
-				) {
+				if (displacedBeforeAbort || failClosedOnDisplacedRecovery() || (stagedAuditSource && this.#isDisposed))
 					throw error;
-				}
 				// The switch never committed: rotate the manager's endpoint
 				// registration back to the predecessor before restoring it
 				// (review thread P1 — the map key must track the session id).
@@ -36732,9 +36753,9 @@ export class AgentSession {
 					// A pre-mutation flush or snapshot failure can leave the predecessor
 					// live after the Agent event bridge was disconnected. Reconnect before
 					// releasing the lease, which may synchronously start queued resumes.
-					if (!this.#isDisposed) this.#reconnectToAgent();
+					if (!this.#isDisposed && !this.#sessionAdmissionClosed) this.#reconnectToAgent();
 					ownerShutdownManager.finishOwnerSubagentShutdown(ownerShutdownLease, "release", {
-						drainResumeQueue: ownerShutdownCanDrainResumes && !this.#isDisposed,
+						drainResumeQueue: ownerShutdownCanDrainResumes && !this.#isDisposed && !this.#sessionAdmissionClosed,
 					});
 				}
 			}

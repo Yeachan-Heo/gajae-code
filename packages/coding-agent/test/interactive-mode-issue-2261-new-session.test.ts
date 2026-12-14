@@ -157,6 +157,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		"rollback veto",
 		"rollback source missing",
 		"rollback source replaced",
+		"rollback manager rotates",
 		"provenance failure",
 	] as const)("retires only predecessor extension UI on /fresh-audit restart: %s", async outcome => {
 		const cwd = tempDir.path();
@@ -167,8 +168,9 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		const lateInput = vi.fn(() => undefined);
 		const beforeSwitch = vi.fn(() => (outcome === "veto" ? { cancel: true as const } : undefined));
 		const sourceChanged = outcome === "rollback source missing" || outcome === "rollback source replaced";
+		const managerRotates = outcome === "rollback manager rotates";
 		let mutateRollbackSource: (() => Promise<void>) | undefined;
-		if (sourceChanged || outcome === "rollback" || outcome === "rollback source cleanup fails") {
+		if (sourceChanged || managerRotates || outcome === "rollback" || outcome === "rollback source cleanup fails") {
 			authStorage.setRuntimeApiKey("anthropic", "fixture-only");
 		}
 		const created = await createAgentSession({
@@ -222,6 +224,10 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 			const originalSourceFile = `${sourceFile}.original`;
 			let originalTranscript: string | undefined;
 			let replacementTranscript: string | undefined;
+			let rotated:
+				| { id: string; file: string; generation: number; transcript: string; sourceWasLive: boolean }
+				| undefined;
+			const newerRequest = "An unrelated session request";
 			if (sourceChanged) {
 				// Change the real on-disk candidate after resume admission, but before load.
 				mutateRollbackSource = async () => {
@@ -252,6 +258,26 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 							const unregister = created.session.registerToolSessionTransitionCleanup(() => {
 								unregister();
 								throw new Error("fixture: post-commit source cleanup failed");
+							});
+						} else if (managerRotates) {
+							vi.spyOn(session.modelRegistry, "getApiKey").mockImplementation(async () => {
+								if (!rotated && manager.getSessionFile() === sourceFile) {
+									// Resume is awaiting model auth with the source history installed in the Agent.
+									const sourceWasLive = JSON.stringify(created.session.agent.state.messages).includes(request);
+									originalTranscript = await Bun.file(sourceFile).text();
+									const file = await manager.newSession();
+									if (!file) throw new Error("Fixture did not allocate a newer session");
+									manager.appendMessage({ role: "user", content: newerRequest, timestamp: Date.now() });
+									await manager.ensureOnDisk();
+									rotated = {
+										id: manager.getSessionId(),
+										file,
+										generation: manager.getSessionIdentityGeneration(),
+										transcript: await Bun.file(file).text(),
+										sourceWasLive,
+									};
+								}
+								return "fixture-only";
 							});
 						} else if (outcome === "rollback restores successor" || outcome === "rollback restoration fails") {
 							// Keep ambient credentials from turning the real resume into a successful switch.
@@ -332,6 +358,31 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				expect.stringContaining("OKAY"),
 				expect.arrayContaining(["Restart from audit (new clean session)"]),
 			);
+			if (managerRotates) {
+				if (!rotated) throw new Error("Fixture did not rotate the manager during resume model lookup");
+				expect(rotated.sourceWasLive).toBe(true);
+				expect(warning).toHaveBeenCalledWith(expect.stringContaining("The staged source session changed"));
+				expect(manager.getSessionId()).toBe(rotated.id);
+				expect(manager.getSessionFile()).toBe(rotated.file);
+				expect(manager.getSessionIdentityGeneration()).toBe(rotated.generation);
+				expect(rotated.transcript).toContain(newerRequest);
+				expect(rotated.transcript).not.toContain(request);
+				const mock = createMockModel({ handler: { content: ["Unexpected reply"] } });
+				created.session.agent.streamFn = mock.stream;
+				await expect(created.session.prompt("Continue editing the chart")).rejects.toMatchObject({ code: "busy" });
+				await expect(
+					created.session.appendMessageForSession({
+						role: "user",
+						content: "Direct write",
+						timestamp: Date.now(),
+					}),
+				).rejects.toMatchObject({ code: "busy" });
+				await created.session.awaitSessionSettlement();
+				expect(mock.calls).toEqual([]);
+				expect(await Bun.file(rotated.file).text()).toBe(rotated.transcript);
+				expect(await Bun.file(sourceFile).text()).toBe(originalTranscript);
+				return;
+			}
 			if (
 				sourceChanged ||
 				outcome === "rollback restores successor" ||
