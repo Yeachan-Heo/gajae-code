@@ -7,12 +7,14 @@ import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
 import { getProviderAuthDescriptor, listProviderAuthDescriptors } from "@gajae-code/ai/core";
 import { readModelCache } from "@gajae-code/ai/model-cache";
+import * as transport from "@gajae-code/ai/utils/loopback-transport";
 import type { ConfigFile } from "@gajae-code/coding-agent/config/config-file";
 import * as fileLock from "@gajae-code/coding-agent/config/file-lock";
 import { ModelRegistry, ModelsConfigFile } from "@gajae-code/coding-agent/config/model-registry";
 import type { ModelProfileConfig, ModelsConfig } from "@gajae-code/coding-agent/config/models-config-schema";
 import { resolveConfigValue } from "@gajae-code/coding-agent/config/resolve-config-value";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
+import { AuthorizationControls } from "@gajae-code/coding-agent/sdk/authorization-controls";
 import {
 	PROVIDER_ENDPOINT_PROVIDERS,
 	type ProviderEndpointState,
@@ -30,6 +32,10 @@ const ENV_NAMES = [
 	"OLLAMA_BASE_URL",
 	"AZURE_OPENAI_BASE_URL",
 	"AZURE_OPENAI_RESOURCE_NAME",
+	"AZURE_OPENAI_API_KEY",
+	"SGLANG_API_KEY",
+	"SGLANG_BASE_URL",
+	"LLAMA_CPP_BASE_URL",
 	"VLLM_API_KEY",
 	"VLLM_BASE_URL",
 	"VLLM_REMOTE_KEY",
@@ -142,6 +148,67 @@ describe("SDK secure-local provider setup controls", () => {
 		}
 	});
 
+	describe("SDK credential origins", () => {
+		let authorization: AuthorizationControls;
+		beforeEach(() => {
+			useRealRefresh();
+			authorization = new AuthorizationControls(session);
+		});
+		afterEach(async () => {
+			await authorization.close();
+		});
+
+		it.each(["vllm", "sglang"])("binds a key after saving a remote %s endpoint", async provider => {
+			const origin = `https://${provider}.example.test`;
+			const values = { baseUrl: `${origin}/v1` };
+			await controls.execute("provider.endpoint.set", { provider, values });
+			expect((await models())[provider].auth).toBeUndefined();
+			await authorization.execute("auth.apiKey.store", { provider, key: "test-key" });
+			expect(auth.get(provider)).toMatchObject({ origin });
+			expect(await registry.getApiKeyForProvider(provider)).toBe("test-key");
+		});
+
+		it("distinguishes stored from configured after a confirmed move", async () => {
+			const provider = "azure-openai";
+			await controls.execute("provider.endpoint.set", { provider, values: { resourceName: "res-a" } });
+			await authorization.execute("auth.apiKey.store", { provider, key: "test-key" });
+			expect(await authorization.execute("auth.status", { provider })).toMatchObject({ configured: true });
+			const move = { provider, values: { resourceName: "res-b" } };
+			await expect(controls.execute("provider.endpoint.set", move)).rejects.toMatchObject({
+				code: "credential_rebind_required",
+			});
+			await controls.execute("provider.endpoint.set", { ...move, keepStoredKey: true });
+			expect(await registry.getApiKeyForProvider(provider)).toBeUndefined();
+			expect(await authorization.execute("auth.status", { provider })).toMatchObject({
+				configured: false,
+				stored: true,
+			});
+		});
+
+		it("requires a destination for key storage", async () => {
+			const provider = "azure-openai";
+			const error = { code: "credential_origin_required" };
+			await expect(authorization.execute("auth.apiKey.store", { provider, key: "test-key" })).rejects.toMatchObject(
+				error,
+			);
+			expect(auth.get(provider)).toBeUndefined();
+		});
+
+		it.each([
+			"llama.cpp",
+			"vllm",
+			"sglang",
+			"omlx",
+			"rapid-mlx",
+		])("binds to the advertised %s default", async provider => {
+			const state = (await controls.execute("provider.endpoint.get", { provider })) as ProviderEndpointState;
+			expect(state.source.baseUrl).toBe("default");
+			await authorization.execute("auth.apiKey.store", { provider, key: "test-key" });
+			expect(auth.get(provider)).toMatchObject({ origin: new URL(state.values.baseUrl!).origin });
+			expect(await registry.getApiKeyForProvider(provider)).toBe("test-key");
+		});
+	});
+
 	it("lists presets with endpoint, key and configuration state", async () => {
 		const presets = (await controls.execute("provider.presets.list", {})) as ProviderPresetSummary[];
 		expect(presets.find(preset => preset.id === "minimax")).toEqual({
@@ -207,7 +274,7 @@ describe("SDK secure-local provider setup controls", () => {
 			models: [{ id: "MiniMax-M3" }],
 		});
 		expect(entry.apiKeyEnv).toBeUndefined();
-		expect(auth.get("minimax-code")).toEqual({ type: "api_key", key });
+		expect(auth.get("minimax-code")).toEqual({ type: "api_key", key, origin: "https://api.minimax.io" });
 		const presets = (await controls.execute("provider.presets.list", {})) as ProviderPresetSummary[];
 		expect(presets.find(preset => preset.id === "minimax")).toMatchObject({
 			configured: true,
@@ -222,7 +289,8 @@ describe("SDK secure-local provider setup controls", () => {
 		expect(
 			await controls.execute("provider.preset.add", { presetId: "minimax", apiKey: "sk-next", replace: true }),
 		).toMatchObject({ saved: true });
-		expect(auth.get("minimax-code")).toEqual({ type: "api_key", key: "sk-next" });
+		const replacement = { type: "api_key", key: "sk-next", origin: "https://api.minimax.io" } as const;
+		expect(auth.get("minimax-code")).toEqual(replacement);
 		// Replacing without a new key keeps the stored key, whatever the environment says.
 		process.env.MINIMAX_CODE_API_KEY = "env-key";
 		expect(await controls.execute("provider.preset.add", { presetId: "minimax", replace: true })).toMatchObject({
@@ -230,7 +298,7 @@ describe("SDK secure-local provider setup controls", () => {
 			credential: "stored",
 		});
 		expect((await models())["minimax-code"]).toMatchObject({ credential: "store" });
-		expect(auth.get("minimax-code")).toEqual({ type: "api_key", key: "sk-next" });
+		expect(auth.get("minimax-code")).toEqual(replacement);
 	});
 
 	it("leaves every stored key row untouched when a preset keeps them", async () => {
@@ -395,8 +463,16 @@ describe("SDK secure-local provider setup controls", () => {
 			credential: "store",
 		});
 		expect(providers["my-claude"]).toMatchObject({ api: "anthropic-messages", models: [{ id: "claude-x" }] });
-		expect(auth.get("my-gateway")).toEqual({ type: "api_key", key: "sk-openai-compat" });
-		expect(auth.get("my-claude")).toEqual({ type: "api_key", key: "sk-anthropic-compat" });
+		expect(auth.get("my-gateway")).toEqual({
+			type: "api_key",
+			key: "sk-openai-compat",
+			origin: "https://gateway.example.test",
+		});
+		expect(auth.get("my-claude")).toEqual({
+			type: "api_key",
+			key: "sk-anthropic-compat",
+			origin: "https://claude.example.test",
+		});
 	});
 
 	it("sends every loopback probe and catalog refresh bearer directly, never through an environment proxy", async () => {
@@ -1291,21 +1367,33 @@ describe("SDK secure-local provider setup controls", () => {
 		expect((await models())[provider]).toEqual({ baseUrl: defaultBaseUrl });
 	});
 
-	it("requires a key for a remote vLLM or SGLang endpoint and never writes auth: none there", async () => {
+	it("saves a remote vLLM or SGLang endpoint without a key as needing one, and never writes auth: none there", async () => {
 		for (const provider of ["vllm", "sglang"]) {
 			const values = { baseUrl: `https://${provider}.example.test/v1` };
-			await expect(controls.execute("provider.endpoint.set", { provider, values })).rejects.toMatchObject({
-				code: "credential_required",
-				message: "This address isn't on this computer, so the provider needs an API key. Save one first.",
+			expect(await controls.execute("provider.endpoint.set", { provider, values })).toMatchObject({ saved: true });
+			expect((await models())[provider]).toEqual({
+				api: "openai-completions",
+				discovery: { type: provider },
+				baseUrl: values.baseUrl,
 			});
-			expect(await Bun.file(modelsPath).exists()).toBe(false);
 		}
+		// An entry saved keyless on this computer loses `auth: none` when it moves away.
+		await controls.execute("provider.endpoint.set", {
+			provider: "sglang",
+			values: { baseUrl: "http://127.0.0.1:1/v1" },
+		});
+		expect((await models()).sglang?.auth).toBe("none");
+		await controls.execute("provider.endpoint.set", {
+			provider: "sglang",
+			values: { baseUrl: "https://sglang.example.test/v1" },
+		});
+		expect((await models()).sglang?.auth).toBeUndefined();
 		await auth.set("vllm", { type: "api_key", key: "vllm-remote-key" });
 		// Moving a stored key to another origin needs the caller's explicit consent.
 		await expect(
 			controls.execute("provider.endpoint.set", {
 				provider: "vllm",
-				values: { baseUrl: "https://vllm.example.test/v1" },
+				values: { baseUrl: "https://gpu.example.test/v1" },
 			}),
 		).rejects.toMatchObject({ code: "credential_rebind_required" });
 		// A first endpoint (no default, no models.yml entry) binds a stored key for the first time.
@@ -1318,14 +1406,110 @@ describe("SDK secure-local provider setup controls", () => {
 		}
 		await controls.execute("provider.endpoint.set", {
 			provider: "vllm",
-			values: { baseUrl: "https://vllm.example.test/v1" },
+			values: { baseUrl: "https://gpu.example.test/v1" },
 			keepStoredKey: true,
 		});
 		expect((await models()).vllm).toEqual({
 			api: "openai-completions",
 			discovery: { type: "vllm" },
-			baseUrl: "https://vllm.example.test/v1",
+			baseUrl: "https://gpu.example.test/v1",
 		});
+	});
+
+	it.each([
+		["vllm", "http://127.0.0.1:8000"],
+		["sglang", "http://127.0.0.1:30000"],
+	] as const)("uses the stored key for initial %s discovery at its default origin", async (provider, origin) => {
+		for (const cleanup of restore.splice(0).reverse()) cleanup();
+		const requests: string[] = [];
+		const discovery = spyOn(transport, "fetchDiscovery").mockImplementation(async (input, init) => {
+			const request = input instanceof Request ? input : undefined;
+			const sent = new Headers(request?.headers ?? init?.headers).get("authorization");
+			requests.push(`${request?.url ?? String(input)} ${sent ?? "-"}`);
+			return Response.json({ data: [] });
+		});
+		restore.push(() => discovery.mockRestore());
+		const key = `sk-${provider}-local`;
+		await new AuthorizationControls(session).execute("auth.apiKey.store", { provider, key });
+		expect(auth.get(provider)).toMatchObject({ origin });
+		await registry.refreshProvider(provider, "online");
+		expect(requests).toContain(`${origin}/v1/models Bearer ${key}`);
+	});
+
+	it("takes a remote vLLM address first and then binds a stored key to it", async () => {
+		for (const cleanup of restore.splice(0).reverse()) cleanup();
+		const remoteRequests: string[] = [];
+		const guard = hookFetch((input, init, original) => {
+			const request = input instanceof Request ? input : undefined;
+			const url = new URL(request ? request.url : String(input));
+			if (url.hostname === "127.0.0.1") return original(input, init);
+			const sent = new Headers(request?.headers ?? init?.headers).get("authorization");
+			remoteRequests.push(`${url.origin}${url.pathname} ${sent ?? "-"}`);
+			return new Response("offline", { status: 503 });
+		});
+		restore.push(() => guard[Symbol.dispose]());
+		const authorization = new AuthorizationControls(session);
+		const remote = "https://gpu.example.test/v1";
+		const key = "sk-vllm-remote-key";
+		const store = () => authorization.execute("auth.apiKey.store", { provider: "vllm", key });
+		expect(auth.get("vllm")).toBeUndefined();
+		expect(
+			await controls.execute("provider.endpoint.set", { provider: "vllm", values: { baseUrl: remote } }),
+		).toMatchObject({ saved: true });
+		expect((await models()).vllm).toEqual({
+			api: "openai-completions",
+			discovery: { type: "vllm" },
+			baseUrl: remote,
+		});
+		// Needing a key and having none, the entry asks the address for nothing.
+		expect(await registry.getApiKeyForProvider("vllm")).toBeUndefined();
+		expect(remoteRequests).toEqual([]);
+		expect(await store()).toMatchObject({ saved: true });
+		expect(auth.get("vllm")).toEqual({ type: "api_key", key, origin: "https://gpu.example.test" });
+		expect(await registry.getApiKeyForProvider("vllm")).toBe(key);
+		expect(remoteRequests).toEqual([`https://gpu.example.test/v1/models Bearer ${key}`]);
+	});
+
+	it("moves a vLLM server whose key is bound to this computer, and the new address needs its own key", async () => {
+		for (const cleanup of restore.splice(0).reverse()) cleanup();
+		const remoteRequests: string[] = [];
+		const guard = hookFetch((input, init, original) => {
+			const request = input instanceof Request ? input : undefined;
+			const url = new URL(request ? request.url : String(input));
+			if (url.hostname === "127.0.0.1") return original(input, init);
+			const sent = new Headers(request?.headers ?? init?.headers).get("authorization");
+			remoteRequests.push(`${url.origin}${url.pathname} ${sent ?? "-"}`);
+			return new Response("offline", { status: 503 });
+		});
+		restore.push(() => guard[Symbol.dispose]());
+		const server = modelsServer(["vllm-local"]);
+		try {
+			const authorization = new AuthorizationControls(session);
+			const remote = { provider: "vllm", values: { baseUrl: "https://gpu.example.test/v1" } };
+			await controls.execute("provider.endpoint.set", { provider: "vllm", values: { baseUrl: server.baseUrl } });
+			await authorization.execute("auth.apiKey.store", { provider: "vllm", key: "sk-vllm-local-key" });
+			expect(auth.get("vllm")).toMatchObject({ origin: server.origin });
+			await expect(controls.execute("provider.endpoint.set", remote)).rejects.toMatchObject({
+				code: "credential_rebind_required",
+			});
+			expect(await controls.execute("provider.endpoint.set", { ...remote, keepStoredKey: true })).toMatchObject({
+				saved: true,
+			});
+			expect((await models()).vllm?.auth).toBeUndefined();
+			// The key saved for this computer stays bound to it, and nothing was asked of the new address.
+			expect(await registry.getApiKeyForProvider("vllm")).toBeUndefined();
+			expect(remoteRequests).toEqual([]);
+			await authorization.execute("auth.apiKey.store", { provider: "vllm", key: "sk-vllm-remote-key" });
+			expect(auth.get("vllm")).toEqual({
+				type: "api_key",
+				key: "sk-vllm-remote-key",
+				origin: "https://gpu.example.test",
+			});
+			expect(await registry.getApiKeyForProvider("vllm")).toBe("sk-vllm-remote-key");
+			expect(remoteRequests).toEqual(["https://gpu.example.test/v1/models Bearer sk-vllm-remote-key"]);
+		} finally {
+			server.server.stop(true);
+		}
 	});
 
 	it("sees a key stored while the endpoint write waits for the models.yml lock", async () => {
@@ -1481,14 +1665,14 @@ describe("SDK secure-local provider setup controls", () => {
 			await expect(replace("https://new.example.test/v1", "sk-new")).rejects.toMatchObject({
 				code: "credential_rebind_required",
 				message:
-					"This provider has a key for its current address. Confirm that the key should also be used with the new address.",
+					"This provider has a key for its current address. Confirm the address change. If the key is bound to the old address, save a key for the new address.",
 			});
 			expect(await currentBaseUrl()).toBe("https://old.example.test/v1");
-			expect(auth.get("my-gw")).toEqual({ type: "api_key", key: "sk-old" });
+			expect(auth.get("my-gw")).toEqual({ type: "api_key", key: "sk-old", origin: "https://old.example.test" });
 			// Once the key is removed the move is a fresh binding.
 			await auth.remove("my-gw");
 			expect(await replace("https://new.example.test/v1", "sk-new")).toMatchObject({ saved: true });
-			expect(auth.get("my-gw")).toEqual({ type: "api_key", key: "sk-new" });
+			expect(auth.get("my-gw")).toEqual({ type: "api_key", key: "sk-new", origin: "https://new.example.test" });
 		});
 
 		it("sees a key another process stored, through a fresh reload", async () => {
@@ -1546,7 +1730,7 @@ describe("SDK secure-local provider setup controls", () => {
 		it("keeps a same-origin replacement a plain key replacement", async () => {
 			await replace("https://same.example.test/v1", "sk-old");
 			expect(await replace("https://same.example.test/v2", "sk-new")).toMatchObject({ saved: true });
-			expect(auth.get("my-gw")).toEqual({ type: "api_key", key: "sk-new" });
+			expect(auth.get("my-gw")).toEqual({ type: "api_key", key: "sk-new", origin: "https://same.example.test" });
 		});
 	});
 
@@ -1690,19 +1874,49 @@ describe("SDK secure-local provider setup controls", () => {
 		).rejects.toMatchObject({ code: "credential_rebind_required" });
 	});
 
-	it("does not count a stored key command that yields nothing for a remote vLLM endpoint", async () => {
+	it("does not count a stored key command that yields nothing for a vLLM endpoint", async () => {
+		const local = { provider: "vllm", values: { baseUrl: "http://127.0.0.1:8000/v1" }, keepStoredKey: true };
 		const remote = { provider: "vllm", values: { baseUrl: "https://gpu.example.test/v1" }, keepStoredKey: true };
 		for (const key of ["!true", "!exit 3"]) {
 			await auth.set("vllm", { type: "api_key", key });
-			await expect(controls.execute("provider.endpoint.set", remote)).rejects.toMatchObject({
-				code: "credential_required",
-			});
-			expect(await Bun.file(modelsPath).exists()).toBe(false);
+			// On this computer the entry is keyless: the command's empty answer is no key.
+			expect(await controls.execute("provider.endpoint.set", local)).toMatchObject({ saved: true });
+			expect((await models()).vllm?.auth).toBe("none");
+			// Elsewhere it is saved needing a key, never keyless.
+			expect(await controls.execute("provider.endpoint.set", remote)).toMatchObject({ saved: true });
+			expect((await models()).vllm?.auth).toBeUndefined();
 		}
 		await auth.set("vllm", { type: "api_key", key: "!printf sk-vllm-from-command" });
+		expect(await controls.execute("provider.endpoint.set", local)).toMatchObject({ saved: true });
+		expect((await models()).vllm?.auth).toBeUndefined();
 		expect(await controls.execute("provider.endpoint.set", remote)).toMatchObject({ saved: true });
 		expect((await models()).vllm).toMatchObject({ baseUrl: "https://gpu.example.test/v1" });
 		expect((await models()).vllm?.auth).toBeUndefined();
+	});
+
+	it("refuses a remote vLLM address for an entry that lists its own models and has no key", async () => {
+		const original = YAML.stringify({
+			providers: {
+				vllm: {
+					baseUrl: "http://127.0.0.1:1/v1",
+					api: "openai-completions",
+					auth: "none",
+					models: [{ id: "m1" }],
+				},
+			},
+		});
+		await Bun.write(modelsPath, original);
+		await expect(
+			controls.execute("provider.endpoint.set", {
+				provider: "vllm",
+				values: { baseUrl: "https://gpu.example.test/v1" },
+			}),
+		).rejects.toMatchObject({
+			code: "credential_required",
+			message:
+				"This provider's settings list their own models, which need a key at an address that isn't on this computer. Add a key to its settings, or remove the models from them.",
+		});
+		expect(await Bun.file(modelsPath).text()).toBe(original);
 	});
 
 	it("counts the provider's env key when a stored key command yields nothing, as the runtime does", async () => {
@@ -1799,6 +2013,18 @@ describe("SDK secure-local provider setup controls", () => {
 			saved: true,
 			credential: "stored",
 		});
+		expect(auth.get("litellm")).toEqual({ type: "api_key", key: pasted.apiKey, origin: new URL(b).origin });
+		delete process.env.LITELLM_API_KEY;
+		// A move confirmation is not a fresh save of the key bound to b.
+		await expect(
+			controls.execute("provider.preset.add", {
+				presetId: "litellm",
+				baseUrl: a,
+				replace: true,
+				keepStoredKey: true,
+			}),
+		).rejects.toMatchObject({ message: "This preset needs an API key." });
+		expect(auth.get("litellm")).toEqual({ type: "api_key", key: pasted.apiKey, origin: new URL(b).origin });
 	});
 
 	it("counts a runtime key where a stored key command yields nothing, and moves it only with confirmation", async () => {
@@ -1878,13 +2104,16 @@ describe("SDK secure-local provider setup controls", () => {
 			await reload();
 		});
 		restore.push(() => reloadSpy.mockRestore());
+		// The row added inside the lock counts as no key: the entry would be written keyless, and the
+		// changed credentials are then caught before the commit.
 		await expect(
 			controls.execute("provider.endpoint.set", {
 				provider: "vllm",
-				values: { baseUrl: "https://gpu.example.test/v1" },
+				values: { baseUrl: "http://127.0.0.1:8000/v1" },
 				keepStoredKey: true,
 			}),
-		).rejects.toMatchObject({ code: "credential_required" });
+		).rejects.toMatchObject({ code: "busy" });
+		expect(await Bun.file(modelsPath).exists()).toBe(false);
 		expect(resolvedUnderLock.length).toBeGreaterThan(0);
 		expect(resolvedUnderLock.every(held => !held)).toBe(true);
 	});

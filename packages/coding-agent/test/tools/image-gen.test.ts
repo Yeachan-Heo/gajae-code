@@ -293,7 +293,13 @@ describe("imageGenTool", () => {
 				getSessionId: () => "test-session",
 			} as unknown as ReadonlySessionManager,
 			modelRegistry: makeMockRegistry(
-				{ getApiKey: async () => `header.${jwtPayload}.signature`, getApiKeyForProvider: async () => undefined },
+				{
+					getApiKey: async target => {
+						expect(target.baseUrl).toBe(baseUrl || "https://chatgpt.com/backend-api");
+						return `header.${jwtPayload}.signature`;
+					},
+					getApiKeyForProvider: async () => undefined,
+				},
 				[model],
 			),
 			model,
@@ -498,10 +504,13 @@ describe("imageGenTool", () => {
 		expect(captured.fetchCalls).toBe(0);
 	});
 
+	// Bun.env alone does not isolate the trusted user .env and shell sources.
+	function mockOpenAIBaseUrl(baseUrl?: string) {
+		vi.spyOn(piUtils, "$credentialEnv").mockImplementation(key => (key === "OPENAI_BASE_URL" ? baseUrl : undefined));
+	}
+
 	it("e2e writes OpenAI Responses image_generation WebP output to a temp file", async () => {
-		delete Bun.env.OPENAI_BASE_URL;
-		// Settings/registry fixtures do not isolate the trusted user .env and shell sources.
-		vi.spyOn(piUtils, "$credentialEnv").mockReturnValue(undefined);
+		mockOpenAIBaseUrl();
 		let requestUrl: string | undefined;
 		let requestBody: unknown;
 
@@ -567,7 +576,7 @@ describe("imageGenTool", () => {
 	});
 
 	it("uses OPENAI_BASE_URL for OpenAI image generation when active model still has the default OpenAI URL", async () => {
-		Bun.env.OPENAI_BASE_URL = "https://openai-proxy.example.com/v1";
+		mockOpenAIBaseUrl("https://openai-proxy.example.com/v1");
 		let requestUrl: string | undefined;
 
 		const fetchMock: typeof fetch = (async (input: string | URL | Request) => {
@@ -614,7 +623,7 @@ describe("imageGenTool", () => {
 	});
 
 	it("keeps OAuth OpenAI image generation on the default API base URL when OPENAI_BASE_URL is set", async () => {
-		Bun.env.OPENAI_BASE_URL = "https://openai-proxy.example.com/v1";
+		mockOpenAIBaseUrl("https://openai-proxy.example.com/v1");
 		let requestUrl: string | undefined;
 
 		const fetchMock: typeof fetch = (async (input: string | URL | Request) => {
@@ -663,7 +672,7 @@ describe("imageGenTool", () => {
 		expect(requestUrl).toBe("https://api.openai.com/v1/responses");
 	});
 	it("posts bundled OpenAI GPT Image 2.6 models to the Images API", async () => {
-		delete Bun.env.OPENAI_BASE_URL;
+		mockOpenAIBaseUrl();
 		for (const id of ["gpt-image-2.6-sunburst", "gpt-image-2.6-flare"] as const) {
 			let requestUrl: string | undefined;
 			let requestBody: unknown;
@@ -737,7 +746,7 @@ describe("imageGenTool", () => {
 	}
 
 	function setupOpenAIImages(id: string, respond: () => Response) {
-		delete Bun.env.OPENAI_BASE_URL;
+		mockOpenAIBaseUrl();
 		const captured: { requestUrl?: string; requestBody?: unknown } = {};
 		const model = {
 			api: "openai-responses",
@@ -900,7 +909,7 @@ describe("imageGenTool", () => {
 	});
 
 	it("posts bundled OpenAI GPT Image 2.6 edits to /v1/images/edits", async () => {
-		delete Bun.env.OPENAI_BASE_URL;
+		mockOpenAIBaseUrl();
 		const first = Buffer.from("image-bytes");
 		const second = Buffer.from("second-image");
 		let fetchCalls = 0;
@@ -969,7 +978,7 @@ describe("imageGenTool", () => {
 	});
 
 	it("preserves query parameters from OPENAI_BASE_URL in image generation routes", async () => {
-		Bun.env.OPENAI_BASE_URL = "https://proxy.example.com/v1?api-version=2024-10-21";
+		mockOpenAIBaseUrl("https://proxy.example.com/v1?api-version=2024-10-21");
 		let requestUrl: string | undefined;
 		const model = {
 			api: "openai-responses",
@@ -1010,7 +1019,7 @@ describe("imageGenTool", () => {
 	});
 
 	it("preserves query parameters from OPENAI_BASE_URL in image edit routes", async () => {
-		Bun.env.OPENAI_BASE_URL = "https://proxy.example.com/v1?api-version=2024-10-21";
+		mockOpenAIBaseUrl("https://proxy.example.com/v1?api-version=2024-10-21");
 		const imageBytes = Buffer.from("image-bytes");
 		let requestUrl: string | undefined;
 		const model = {

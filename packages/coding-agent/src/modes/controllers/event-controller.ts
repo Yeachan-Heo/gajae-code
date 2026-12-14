@@ -644,7 +644,10 @@ export class EventController {
 		}
 	}
 
-	reconcileIrcExpiryTimers(componentsByObservationId: Map<string, readonly Component[]>): void {
+	reconcileIrcExpiryTimers(
+		componentsByObservationId: Map<string, readonly Component[]>,
+		transcriptOnlyObservationIds: Iterable<string> = [],
+	): void {
 		this.clearIrcExpiryTimers();
 		this.#renderedIrcComponents.clear();
 		const now = Date.now();
@@ -672,6 +675,8 @@ export class EventController {
 				componentsByObservationId.delete(record.observationId);
 			}
 		}
+		for (const observationId of transcriptOnlyObservationIds)
+			this.#renderedCustomMessages.add(`irc:${observationId}`);
 	}
 
 	/**
@@ -1109,9 +1114,7 @@ export class EventController {
 		this.#cancelIdleCompaction();
 		this.ctx.updateEditorBorderColor();
 		this.ctx.autoCompactionEscapeHandler = this.ctx.editor.onEscape;
-		this.ctx.editor.onEscape = () => {
-			this.ctx.session.abortCompaction();
-		};
+		// Keep InputController's full user-interrupt handler during maintenance.
 		clearInteractiveActivityIndicator(this.ctx);
 		const reasonText =
 			event.reason === "overflow" ? "Context overflow detected, " : event.reason === "idle" ? "Idle " : "";
@@ -1181,6 +1184,8 @@ export class EventController {
 		} else {
 			this.ctx.showWarning("Auto context-full maintenance failed; continuing without maintenance");
 		}
+		// Esc replaces the restored batch. Submissions accepted during cancellation
+		// belong to the replacement and still need a drain when maintenance ends.
 		await this.ctx.flushCompactionQueue({ willRetry: event.willRetry });
 		if (this.ctx.isStopped?.()) return;
 		syncInteractiveActivityIndicator(this.ctx);

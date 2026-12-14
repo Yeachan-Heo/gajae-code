@@ -23,6 +23,7 @@ import type { AgentMessage, AgentTool } from "../types";
 import type { AdaptiveCompactionDecisionState, AdaptiveCompactionOptions } from "./adaptive";
 import { requestAnthropicNativeCompaction, shouldUseAnthropicNativeCompaction } from "./anthropic";
 import type { CompactionEntry, SessionEntry } from "./entries";
+import { SummarizationProviderError } from "./errors";
 import {
 	type CompactionSummaryMessage,
 	type ConvertToLlm,
@@ -1186,7 +1187,7 @@ export async function generateSummary(
 	);
 
 	if (response.stopReason === "error") {
-		throw new Error(`Summarization failed: ${response.errorMessage || "Unknown error"}`);
+		throw new SummarizationProviderError("Summarization", response);
 	}
 
 	const textContent = response.content
@@ -1323,7 +1324,7 @@ export async function generateHandoff(
 	);
 
 	if (response.stopReason === "error") {
-		throw new Error(`Handoff generation failed: ${response.errorMessage || "Unknown error"}`);
+		throw new SummarizationProviderError("Handoff generation", response);
 	}
 
 	return response.content
@@ -2004,7 +2005,7 @@ async function generateTurnPrefixSummary(
 	);
 
 	if (response.stopReason === "error") {
-		throw new Error(`Turn prefix summarization failed: ${response.errorMessage || "Unknown error"}`);
+		throw new SummarizationProviderError("Turn prefix summarization", response);
 	}
 
 	return response.content
