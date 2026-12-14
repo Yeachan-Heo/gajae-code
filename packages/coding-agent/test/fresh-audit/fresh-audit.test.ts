@@ -66,7 +66,7 @@ import {
 	ManagedSessionDescendantStore,
 } from "../../src/session/internal/managed-session-storage";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "../../src/session/messages";
-import { type CustomMessageEntry, SessionManager } from "../../src/session/session-manager";
+import { type CustomMessageEntry, SessionManager, SessionManagerTestHooks } from "../../src/session/session-manager";
 import { listActiveSkills, readVisibleSkillActiveState } from "../../src/skill-state/active-state";
 import {
 	BUILTIN_SLASH_COMMAND_DEFS,
@@ -3503,6 +3503,39 @@ describe("fresh-audit publication and sharing", () => {
 		const next = await runFreshAudit(session);
 		expect(next.record.bundle.userRequests.entries[0]).toMatchObject({ carried: true, images: [{ bytes: size }] });
 		expect(JSON.stringify(session.sessionManager.getBranchForFidelity())).toContain(image.data);
+	});
+
+	it("continues a seed-only bounded session in an explicit directory", async () => {
+		await submit();
+		const { session, sessionManager } = ctx;
+		const cwd = sessionManager.getCwd();
+		const profile = session.getSessionAgentDir();
+		const audit = await runFreshAudit(session);
+		const successor = await sdkModule.restartFromAuditArtifact(session, audit.artifact);
+		const file = session.sessionFile;
+		if (!successor || !file) throw new Error("missing saved successor");
+		await session.dispose();
+		const previous = SessionManagerTestHooks.eagerHydrationMaxBytesOverride;
+		SessionManagerTestHooks.eagerHydrationMaxBytesOverride = 1;
+		try {
+			const manager = await SessionManager.continueRecent(
+				cwd,
+				SessionManager.explicitDestination(path.dirname(file)),
+				undefined,
+				"copy-retain",
+				"enabled",
+				undefined,
+				profile,
+			);
+			try {
+				expect(manager.getSessionId()).toBe(successor.sessionId);
+				expect(JSON.stringify(manager.buildSessionContext().messages)).toContain(request);
+			} finally {
+				await manager.close();
+			}
+		} finally {
+			SessionManagerTestHooks.eagerHydrationMaxBytesOverride = previous;
+		}
 	});
 
 	it("seeds a clean session durably before successor hooks and carries the same request after moving and reopening", async () => {
