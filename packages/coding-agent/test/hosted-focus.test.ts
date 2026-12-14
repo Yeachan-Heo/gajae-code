@@ -197,3 +197,51 @@ test("late snapshot and stale event cannot replace selected child", async () => 
 	expect(f.view()).toContain("alpha line 23");
 	expect(f.view()).not.toContain("wrong");
 });
+
+test("hosted focus continues beyond 32 pages and follows newly completed output", async () => {
+	const f = await fixture();
+	let pages = 41;
+	const cursors: (string | undefined)[] = [];
+	f.children.get("alpha")!.read = async ({ cursor }) => {
+		cursors.push(cursor);
+		const index = cursor === undefined ? 0 : Number(cursor);
+		return {
+			entries: [{ id: `page-${index}`, text: JSON.stringify({ role: "assistant", body: `tail page ${index}` }) }],
+			...(index + 1 < pages ? { cursor: String(index + 1) } : {}),
+			truncated: index + 1 < pages,
+			retentionGap: false,
+		};
+	};
+	f.listeners.get("alpha")?.({ type: "agent_end", messages: [] });
+	await flush();
+	expect(f.view()).toContain("tail page 40");
+	expect(cursors).toEqual(Array.from({ length: 41 }, (_, i) => (i === 0 ? undefined : String(i))));
+	pages = 42;
+	f.listeners.get("alpha")?.({ type: "agent_end", messages: [] });
+	await flush();
+	f.keys("G");
+	expect(f.view()).toContain("tail page 41");
+	expect(f.view()).not.toContain("partial transcript");
+	expect(f.listeners.has("alpha")).toBe(true);
+	f.overlay.dispose();
+	await f.service.dispose();
+});
+
+test("bounded transcript previews remain readable without losing the subscription", async () => {
+	const f = await fixture();
+	f.children.get("alpha")!.read = async () => ({
+		entries: [
+			{ id: "preview", text: JSON.stringify({ role: "assistant", body: "Readable preview", preview: true }) },
+		],
+		truncated: true,
+		retentionGap: false,
+	});
+	f.listeners.get("alpha")?.({ type: "agent_end", messages: [] });
+	await flush();
+	expect(f.view()).toContain("Readable preview");
+	expect(f.view()).toContain("partial transcript");
+	expect(f.view()).not.toContain("attachment or run unavailable");
+	expect(f.listeners.has("alpha")).toBe(true);
+	f.overlay.dispose();
+	await f.service.dispose();
+});

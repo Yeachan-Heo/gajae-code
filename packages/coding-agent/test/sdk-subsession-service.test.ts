@@ -116,6 +116,89 @@ class SubsessionService extends Service {
 
 describe("hosted tool registration and control", () => {
 	test.each([
+		"x".repeat(17_000),
+		'한😀"\\'.repeat(9_000),
+	])("oversized transcript entries return bounded previews and advance", async body => {
+		const pin = {
+			sessionId: "large",
+			endpointGeneration: 1,
+			pid: 123,
+			processIncarnation: "incarnation",
+			cwd: "/workspace",
+			stateRoot: "/state",
+		};
+		const initialTurn = { clientRef: "seed", commandId: "command", turnId: "turn" };
+		const forbidden = async (): Promise<never> => {
+			throw new Error("Unexpected transport operation");
+		};
+		const parent = {
+			assertCurrent() {},
+			async spawn() {
+				return { ok: true, result: { sessionId: pin.sessionId, seed: initialTurn } };
+			},
+			async childAuthority() {
+				return { ok: true, result: { pin } };
+			},
+			prepareTurn: forbidden,
+			abortTurn: forbidden,
+			abortSeed: forbidden,
+			async closeChild() {
+				return { ok: true, result: { status: "closed" } };
+			},
+		};
+		const router = new SessionRouter({ agentDir: "/unused-offline" });
+		const reconcile = spyOn(router, "reconcile").mockResolvedValue(undefined);
+		const attachment = spyOn(router, "pinnedAttachment").mockReturnValue({
+			sessionId: pin.sessionId,
+			connectionId: "connection",
+			generation: 1,
+			isCurrent: () => true,
+			send() {},
+		});
+		const request = spyOn(router, "request").mockImplementation(async (_, frame) => ({
+			ok: true,
+			page:
+				frame.cursor === "remote-tail"
+					? { items: [{ id: "tail", role: "assistant", body: "newest output" }] }
+					: {
+							items: [
+								{ id: "large-entry", role: "assistant", body, content: [{ type: "text", text: body }] },
+								{ id: "following", role: "assistant", body: "following output" },
+							],
+							continuationCursor: "remote-tail",
+						},
+		}));
+		const service = new SubsessionService(new RouterSubsessionParentAuthority(parent, router, "/workspace"));
+		try {
+			const receipt = await service.spawn(seed);
+			const page = await service.read(receipt.handle);
+			expect(new TextEncoder().encode(JSON.stringify(page.entries)).length).toBeLessThanOrEqual(32_768);
+			expect(page.entries).toHaveLength(1);
+			expect(page.entries[0]!.id).toBe("large-entry");
+			const preview = JSON.parse(page.entries[0]!.text);
+			expect(preview.body).toStartWith(body.slice(0, 100));
+			expect(preview.body).toEndWith("[Transcript entry truncated]");
+			expect(preview.body).not.toContain("�");
+			expect(preview.preview).toBe(true);
+			expect(page.truncated).toBe(true);
+			expect(page.cursor).toBeDefined();
+			const following = await service.read(receipt.handle, { cursor: page.cursor });
+			expect(following.entries.map(entry => entry.id)).toEqual(["following"]);
+			expect(following.cursor).toBeDefined();
+			const tail = await service.read(receipt.handle, { cursor: following.cursor });
+			expect(tail.entries.map(entry => entry.id)).toEqual(["tail"]);
+			expect(tail.cursor).toBeUndefined();
+			expect(tail.truncated).toBe(false);
+			expect(request).toHaveBeenCalledTimes(2);
+		} finally {
+			await service.dispose();
+			request.mockRestore();
+			attachment.mockRestore();
+			reconcile.mockRestore();
+		}
+	});
+
+	test.each([
 		"pin",
 		"mismatch",
 		"admission",

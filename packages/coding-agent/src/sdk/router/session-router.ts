@@ -658,7 +658,7 @@ export class SessionRouter {
 	readonly #correlateFrame: SessionRouterFrameCorrelator;
 	readonly #index: SessionIndex;
 	readonly #sessions = new Map<string, AttachedSession>();
-	readonly #attachmentListeners = new WeakMap<SessionAttachment, Set<(frame: SessionRouterFrame) => void>>();
+	readonly #attachmentListeners = new WeakMap<SessionAttachment, Set<(frame?: SessionRouterFrame) => void>>();
 	readonly #adopted = new Map<string, AdoptedSession>();
 	readonly #retirements = new Map<string, Promise<void>>();
 	readonly #retirementVersions = new Map<string, number>();
@@ -960,10 +960,10 @@ export class SessionRouter {
 		return this.attachment(pin.sessionId, pin.endpointGeneration);
 	}
 
-	/** Correlated notifications carry no authority; only exact attachment readers receive them. */
-	subscribeAttachment(attachment: SessionAttachment, listener: (frame: SessionRouterFrame) => void): () => void {
+	/** Exact attachment notifications carry no authority. A final undefined frame signals retirement. */
+	subscribeAttachment(attachment: SessionAttachment, listener: (frame?: SessionRouterFrame) => void): () => void {
 		if (!attachment.isCurrent()) throw new SessionRouterError("pre_send", "SDK session attachment is stale.");
-		const listeners = this.#attachmentListeners.get(attachment) ?? new Set<(frame: SessionRouterFrame) => void>();
+		const listeners = this.#attachmentListeners.get(attachment) ?? new Set<(frame?: SessionRouterFrame) => void>();
 		listeners.add(listener);
 		this.#attachmentListeners.set(attachment, listeners);
 		return () => {
@@ -971,7 +971,7 @@ export class SessionRouter {
 		};
 	}
 
-	#notifyAttachment(attachment: SessionAttachment, frame: SessionRouterFrame): void {
+	#notifyAttachment(attachment: SessionAttachment, frame?: SessionRouterFrame): void {
 		for (const listener of this.#attachmentListeners.get(attachment) ?? []) {
 			try {
 				listener(frame);
@@ -2051,6 +2051,8 @@ export class SessionRouter {
 				disposeFrames();
 				disposeReconnect?.();
 				barrier.detached = true;
+				this.#notifyAttachment(capability);
+				this.#attachmentListeners.delete(capability);
 				if (!attached?.published)
 					publication.reject(
 						new SessionRouterError("pre_send", "SDK session publication was detached before completion."),

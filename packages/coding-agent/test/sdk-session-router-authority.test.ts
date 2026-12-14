@@ -1616,6 +1616,10 @@ describe("SessionRouter dispatch authority", () => {
 	test("revokes an attachment when the endpoint pid disagrees with the indexed process", async () => {
 		const fixture = await routerFixture();
 		const attachment = fixture.attachments[0]!;
+		const retirementStates: boolean[] = [];
+		fixture.router.subscribeAttachment(attachment, frame => {
+			if (!frame) retirementStates.push(attachment.isCurrent());
+		});
 		fs.writeFileSync(
 			fixture.endpointFile,
 			JSON.stringify({ sessionId: fixture.sessionId, url: "ws://router.test", token: "secret", pid: 43 }),
@@ -1625,6 +1629,7 @@ describe("SessionRouter dispatch authority", () => {
 			SessionRouterError,
 		);
 		expect(attachment.isCurrent()).toBe(false);
+		expect(retirementStates).toEqual([false]);
 		expect(fixture.router.attachment(fixture.sessionId)).toBeNull();
 		await fixture.router.stop();
 	});

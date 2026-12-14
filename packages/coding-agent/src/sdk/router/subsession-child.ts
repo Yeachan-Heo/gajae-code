@@ -147,6 +147,32 @@ interface ReadCursor {
 	truncated: boolean;
 }
 
+function transcriptPreview(entry: { id: string; text: string }, maxBytes: number): { id: string; text: string } {
+	const row = record(JSON.parse(entry.text));
+	const body = typeof row.body === "string" ? row.body : entry.text;
+	const characters = Array.from(body);
+	const preview = (length: number) => ({
+		id: entry.id,
+		text: JSON.stringify({
+			role: typeof row.role === "string" ? row.role.slice(0, 64) : "assistant",
+			ts: typeof row.ts === "string" ? row.ts.slice(0, 64) : "",
+			body: `${characters.slice(0, length).join("")}\n[Transcript entry truncated]`,
+			preview: true,
+		}),
+	});
+	const fits = (length: number) => new TextEncoder().encode(JSON.stringify([preview(length)])).length <= maxBytes;
+	if (!fits(0))
+		throw new SubsessionError("unavailable", "Transcript entry identity exceeds the requested byte bound.");
+	let low = 0;
+	let high = characters.length;
+	while (low < high) {
+		const middle = Math.ceil((low + high) / 2);
+		if (fits(middle)) low = middle;
+		else high = middle - 1;
+	}
+	return preview(low);
+}
+
 /** Attachment grants transport only. Every operation is fenced by the persistent owner's Broker lease. */
 class RouterSubsessionChild implements SubsessionChild {
 	readonly sessionId: string;
@@ -298,8 +324,11 @@ class RouterSubsessionChild implements SubsessionChild {
 			entries.push(entry);
 			offset++;
 		}
-		if (entries.length === 0 && pending.entries.length > 0)
-			throw new SubsessionError("unavailable", "Transcript entry exceeds the requested byte bound.");
+		if (entries.length === 0 && pending.entries.length > 0) {
+			entries.push(transcriptPreview(pending.entries[0]!, input.maxBytes));
+			offset = 1;
+			pending.truncated = true;
+		}
 		const more = offset < pending.entries.length || pending.remote !== undefined;
 		let cursor: string | undefined;
 		if (more) {
@@ -316,6 +345,7 @@ class RouterSubsessionChild implements SubsessionChild {
 	subscribe(listener: (event?: AgentEvent) => void): () => void {
 		this.#assertAttachment();
 		return this.router.subscribeAttachment(this.attachment, frame => {
+			if (!frame) return listener();
 			this.#assertAttachment();
 			const event = frame.body.event as AgentEvent | undefined;
 			listener(event?.type === frame.name ? event : undefined);

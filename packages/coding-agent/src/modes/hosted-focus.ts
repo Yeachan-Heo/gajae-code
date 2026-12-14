@@ -18,6 +18,7 @@ export class HostedFocus {
 	#disposed = false;
 	#reading = false;
 	#dirty = false;
+	#continuation?: { cursor: string; partial: boolean };
 	async steer(text: string) {
 		const { service, target } = this;
 		const pending = unconfirmed.get(service) ?? new Map<string, { text: string; key: string }>();
@@ -90,15 +91,16 @@ export class HostedFocus {
 		this.#reading = true;
 		const { handle, turn } = this.target;
 		try {
-			const messages: SessionMessageEntry[] = [];
-			let cursor: string | undefined;
-			let partial = false;
+			const messages: SessionMessageEntry[] = this.#continuation ? [...this.messages] : [];
+			let cursor = this.#continuation?.cursor;
+			let partial = this.#continuation?.partial ?? false;
 			for (let pageIndex = 0; pageIndex < 32; pageIndex++) {
 				const page = await this.service.read(handle, { cursor, limit: 100 });
 				if (this.#disposed) return;
 				this.service.assertFocus(this.target);
 				for (const entry of page.entries) {
 					const row = JSON.parse(entry.text);
+					partial ||= row.preview === true;
 					if (typeof row.body !== "string") {
 						partial = true;
 						continue;
@@ -125,7 +127,9 @@ export class HostedFocus {
 			this.status = `${this.running ? "Running" : `${result.status} · steer unavailable`}${partial || cursor ? " · partial transcript" : ""}`;
 			const output = this.messages.at(-1)?.id !== messages.at(-1)?.id;
 			this.messages = messages;
+			this.#continuation = cursor ? { cursor, partial } : undefined;
 			this.changed(output);
+			if (cursor) this.#dirty = true;
 		} catch {
 			if (!this.#disposed) this.#lost();
 		} finally {
