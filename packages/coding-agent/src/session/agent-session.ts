@@ -19504,9 +19504,12 @@ export class AgentSession {
 			}
 		}
 		// In-memory tracking keeps `getActiveSkillState` accurate for the chain guard.
-		const preserveDurableIdentity =
-			active && !canonicalWorkflowSkill && this.#durableWorkflowSkillState?.sessionId === sessionId;
-		if (!preserveDurableIdentity) this.#durableWorkflowSkillState = undefined;
+		// agent_end and the prompt's finally can both retire the same marker. Keep
+		// the last confirmed identity visible to continuations until the fenced
+		// refresh below replaces or clears it.
+		if (active && (canonicalWorkflowSkill || this.#durableWorkflowSkillState?.sessionId !== sessionId)) {
+			this.#durableWorkflowSkillState = undefined;
+		}
 		this.#activeSkillState = active ? { skill, sessionId } : undefined;
 		if (active) {
 			if (!canonicalWorkflowSkill) await this.#attachAskToolIfWorkflowActive();

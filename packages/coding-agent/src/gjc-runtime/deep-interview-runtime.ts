@@ -2147,11 +2147,34 @@ async function seedDeepInterviewStateUnlocked(cwd: string, resolved: ResolvedDee
 	const statePath = deepInterviewStatePath(cwd, resolved.sessionId);
 	assertDeepInterviewInputWithinLimit(resolved.idea, MAX_INITIAL_CONTEXT_LENGTH, "initial_idea");
 	const existingRead = await readExistingStateForMutation(statePath);
+	if (existingRead.kind === "corrupt")
+		throw new DeepInterviewCommandError(
+			2,
+			`existing deep-interview state is corrupt or tampered (${existingRead.error})`,
+		);
 	if (existingRead.kind === "valid") {
 		assertNoFutureDeepInterviewEnvelope(existingRead.value, "seed state");
 		const existingInner = isRecord(existingRead.value.state) ? existingRead.value.state : undefined;
 		if (existingInner?.crystal !== undefined)
 			throw new DeepInterviewCommandError(2, "deep-interview seed cannot replace canonical Crystal state");
+		if (existingRead.value.active === false)
+			throw new DeepInterviewCommandError(2, "deep-interview seed cannot reactivate inactive state");
+		const phase = existingRead.value.current_phase;
+		if (phase !== undefined && phase !== "interviewing")
+			throw new DeepInterviewCommandError(2, "deep-interview seed cannot reset the workflow phase");
+		// Activation may have created an empty shell. Never replace recorded
+		// answers, including flattened transcripts from older sessions.
+		for (const data of [existingRead.value, existingInner]) {
+			if (!data) continue;
+			const hasTranscript = [data.rounds, data.established_facts].some(
+				value => value !== undefined && (!Array.isArray(value) || value.length > 0),
+			);
+			if (hasTranscript || data.intent_contract !== undefined || data.execution_approval !== undefined)
+				throw new DeepInterviewCommandError(
+					2,
+					"deep-interview seed cannot replace interview progress; resume the existing interview",
+				);
+		}
 	}
 	const now = new Date().toISOString();
 	const payload: Record<string, unknown> = {
