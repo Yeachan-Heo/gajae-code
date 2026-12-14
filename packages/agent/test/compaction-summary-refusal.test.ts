@@ -117,16 +117,16 @@ describe("generateSummary classifies provider refusals (#8204)", () => {
 		expect(error.message).toContain("Summarization failed");
 	});
 
-	it("keeps a plain error for ordinary provider failures", async () => {
+	it("keeps a provider error for ordinary provider failures", async () => {
 		mockResponse(refusalResponse("Upstream provider error"));
 
 		const error = await caught(generateSummary([userMessage("hello")], MODEL, 4096, "k"));
 
-		expect(error.name).toBe("Error");
+		expect(error.name).toBe("SummarizationProviderError");
 		expect(error.message).toBe("Summarization failed: Upstream provider error");
 	});
 
-	it("keeps a plain error when the message only begins with a refusal label prefix", async () => {
+	it("keeps a provider error when the message only begins with a refusal label prefix", async () => {
 		// Same incidental boundaries the session retry layer treats as ordinary
 		// failures: a truncated transport error that starts with "Refusal (" is
 		// not the stable refusal label.
@@ -134,16 +134,16 @@ describe("generateSummary classifies provider refusals (#8204)", () => {
 
 		const error = await caught(generateSummary([userMessage("hello")], MODEL, 4096, "k"));
 
-		expect(error.name).toBe("Error");
+		expect(error.name).toBe("SummarizationProviderError");
 		expect(error.message).toBe("Summarization failed: Refusal (unterminated transient transport error");
 	});
 
-	it("keeps a plain error when the safety-flag label has trailing characters", async () => {
+	it("keeps a provider error when the safety-flag label has trailing characters", async () => {
 		mockResponse(refusalResponse("Content flagged by safety filtersXYZ"));
 
 		const error = await caught(generateSummary([userMessage("hello")], MODEL, 4096, "k"));
 
-		expect(error.name).toBe("Error");
+		expect(error.name).toBe("SummarizationProviderError");
 		expect(error.message).toBe("Summarization failed: Content flagged by safety filtersXYZ");
 	});
 });

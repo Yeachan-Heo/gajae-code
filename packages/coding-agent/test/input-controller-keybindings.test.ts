@@ -103,6 +103,8 @@ async function createContext(options?: {
 			input: {
 				text: string;
 				images?: InteractiveModeContext["pendingImages"];
+				imageSlots?: readonly number[];
+				originalDraft?: { text: string; images?: InteractiveModeContext["pendingImages"] };
 				customType?: string;
 				display?: boolean;
 			},
@@ -575,7 +577,9 @@ describe("InputController keybinding setup", () => {
 		expect(ctx.locallySubmittedUserSignatures.has("queue after current response\u00000")).toBe(true);
 		expect(spies.prompt).toHaveBeenCalledWith("queue after current response", {
 			streamingBehavior: "followUp",
+			images: undefined,
 			followUpQueuePolicy: "sequential",
+			onPendingSubmissionChange: expect.any(Function),
 		});
 		expect(spies.updatePendingMessagesDisplay).toHaveBeenCalledTimes(1);
 	});
@@ -621,7 +625,9 @@ describe("InputController keybinding setup", () => {
 		await Bun.sleep(0);
 		expect(spies.prompt).toHaveBeenCalledWith("follow up from shortcut", {
 			streamingBehavior: "followUp",
+			images: undefined,
 			followUpQueuePolicy: "sequential",
+			onPendingSubmissionChange: expect.any(Function),
 		});
 	});
 
@@ -749,7 +755,7 @@ describe("InputController keybinding setup", () => {
 		expect(editor.getText()).toBe("single session queue");
 		expect(queues.sessionQueuedMessages).toEqual([]);
 		expect(spies.clearQueue).not.toHaveBeenCalled();
-		expect(spies.removeQueuedMessageForEditing).toHaveBeenCalledWith("followUp:0");
+		expect(spies.removeQueuedMessageForEditing).toHaveBeenCalledWith("followUp:0", expect.any(Function));
 		expect(spies.updatePendingMessagesDisplay).toHaveBeenCalledTimes(1);
 	});
 
@@ -777,7 +783,7 @@ describe("InputController keybinding setup", () => {
 
 		expect(editor.getText()).toBe("older session queue");
 		expect(queues.sessionQueuedMessages).toEqual(["newest session queue"]);
-		expect(spies.removeQueuedMessageForEditing).toHaveBeenCalledWith("followUp:0");
+		expect(spies.removeQueuedMessageForEditing).toHaveBeenCalledWith("followUp:0", expect.any(Function));
 		expect(spies.updatePendingMessagesDisplay).toHaveBeenCalledTimes(1);
 	});
 
@@ -841,7 +847,7 @@ describe("InputController keybinding setup", () => {
 
 		expect(editor.getText()).toBe("current draft");
 		expect(queues.sessionQueuedMessages).toEqual(["older session queue"]);
-		expect(spies.removeQueuedMessageForEditing).toHaveBeenCalledWith("followUp:1");
+		expect(spies.removeQueuedMessageForEditing).toHaveBeenCalledWith("followUp:1", undefined);
 		expect(spies.updatePendingMessagesDisplay).toHaveBeenCalledTimes(1);
 		expect(spies.showStatus).toHaveBeenCalledWith("Deleted queued message");
 		expect(queues.editorContainerChildren[0]).toBeInstanceOf(QueuedMessageSelectorComponent);
@@ -880,7 +886,7 @@ describe("InputController keybinding setup", () => {
 		selector.getSelectList().handleInput("\n");
 
 		expect(editor.getText()).toBe("newer steer");
-		expect(spies.removeQueuedMessageForEditing).toHaveBeenCalledWith("steer:2");
+		expect(spies.removeQueuedMessageForEditing).toHaveBeenCalledWith("steer:2", expect.any(Function));
 		expect(spies.updatePendingMessagesDisplay).toHaveBeenCalledTimes(1);
 	});
 
@@ -944,6 +950,7 @@ describe("InputController keybinding setup", () => {
 			streamingBehavior: "steer",
 			images: undefined,
 			steerQueuePolicy: "sequential",
+			onPendingSubmissionChange: expect.any(Function),
 		});
 		expect(spies.updatePendingMessagesDisplay).toHaveBeenCalledTimes(1);
 	});
@@ -963,6 +970,7 @@ describe("InputController keybinding setup", () => {
 			streamingBehavior: "steer",
 			images: undefined,
 			steerQueuePolicy: "sequential",
+			onPendingSubmissionChange: expect.any(Function),
 		});
 		expect(spies.updatePendingMessagesDisplay).toHaveBeenCalledTimes(1);
 	});
@@ -1013,6 +1021,7 @@ describe("InputController keybinding setup", () => {
 		expect(spies.startPendingSubmission.mock.calls[0]?.[0]).toEqual({
 			text: "describe [image 1]",
 			images: [image],
+			imageSlots: [1],
 		});
 	});
 	it("restores an attachment after undoing an intervening edit and the placeholder deletion", async () => {
@@ -1132,11 +1141,13 @@ describe("InputController keybinding setup", () => {
 		expect(spies.startPendingSubmission.mock.calls[0]?.[0]).toEqual({
 			text: "describe only [image 2]",
 			images: [secondImage],
+			imageSlots: [2],
 		});
 		expect(spies.startPendingSubmission.mock.calls[0]?.[1]).toEqual({ ownsComposer: true, editor: ctx.editor });
 		expect(spies.onInputCallback).toHaveBeenCalledWith({
 			text: "describe only [image 2]",
 			images: [secondImage],
+			imageSlots: [2],
 			cancelled: false,
 			started: true,
 		});
@@ -1162,11 +1173,13 @@ describe("InputController keybinding setup", () => {
 		expect(spies.startPendingSubmission.mock.calls[0]?.[0]).toEqual({
 			text: "describe [image 1]",
 			images: [image],
+			imageSlots: [1],
 		});
 		expect(spies.startPendingSubmission.mock.calls[0]?.[1]).toEqual({ ownsComposer: true, editor: ctx.editor });
 		expect(spies.onInputCallback).toHaveBeenCalledWith({
 			text: "describe [image 1]",
 			images: [image],
+			imageSlots: [1],
 			cancelled: false,
 			started: true,
 		});
@@ -1212,9 +1225,12 @@ describe("InputController keybinding setup", () => {
 
 		extension.resolve();
 		await firstSubmit;
+		// An input hook ran, so each submission also carries the pre-hook draft a retry restores.
 		expect(spies.startPendingSubmission.mock.calls[0]?.[0]).toEqual({
 			text: "describe [image 1]",
 			images: [firstImage],
+			imageSlots: [1],
+			originalDraft: { text: "describe [image 1]", images: [firstImage] },
 		});
 		expect(spies.startPendingSubmission.mock.calls[0]?.[1]).toEqual({ ownsComposer: true, editor: ctx.editor });
 		expect(ctx.pendingImages).toEqual([firstImage, secondImage]);
@@ -1223,6 +1239,8 @@ describe("InputController keybinding setup", () => {
 		expect(spies.startPendingSubmission.mock.calls[1]?.[0]).toEqual({
 			text: "follow up [image 2]",
 			images: [secondImage],
+			imageSlots: [2],
+			originalDraft: { text: "follow up [image 2]", images: [secondImage] },
 		});
 		expect(spies.startPendingSubmission.mock.calls[1]?.[1]).toEqual({ ownsComposer: true, editor: ctx.editor });
 		expect(ctx.pendingImages).toEqual([]);
@@ -1260,7 +1278,9 @@ describe("InputController keybinding setup", () => {
 		expect(ctx.locallySubmittedUserSignatures.has("follow up after current response\u00000")).toBe(true);
 		expect(spies.prompt).toHaveBeenCalledWith("follow up after current response", {
 			streamingBehavior: "followUp",
+			images: undefined,
 			followUpQueuePolicy: "sequential",
+			onPendingSubmissionChange: expect.any(Function),
 		});
 		expect(spies.updatePendingMessagesDisplay).toHaveBeenCalledTimes(1);
 	});
@@ -1274,8 +1294,17 @@ describe("InputController keybinding setup", () => {
 		await controller.handleFollowUp();
 
 		expect(ctx.locallySubmittedUserSignatures.has("plain idle submit\u00000")).toBe(true);
-		// Idle submit calls prompt() with no streamingBehavior.
-		expect(spies.prompt).toHaveBeenCalledWith("plain idle submit");
+		// Opted into rejection like Enter, if its preflight is cancelled. The queue options apply
+		// when another prompt is on its way but not streaming yet.
+		expect(spies.prompt).toHaveBeenCalledWith("plain idle submit", {
+			streamingBehavior: "followUp",
+			images: undefined,
+			followUpQueuePolicy: "sequential",
+			onPendingSubmissionChange: expect.any(Function),
+			onPreflightAccepted: expect.any(Function),
+		});
+		// It may have been queued, so the pending list is drawn again.
+		expect(spies.updatePendingMessagesDisplay).toHaveBeenCalledTimes(1);
 	});
 
 	it("removes the signature when an idle follow-up submission rejects", async () => {

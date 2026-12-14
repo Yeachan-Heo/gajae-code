@@ -1,4 +1,5 @@
 import type * as childProcess from "node:child_process";
+import { gjcChildInheritedEnv } from "@gajae-code/utils/shell-config";
 import { FileLockAcquireError } from "../../config/file-lock";
 import {
 	type BrokerDiscovery,
@@ -10,6 +11,7 @@ import {
 import {
 	type BrokerLaunchHandoff,
 	type BrokerLaunchResult,
+	brokerWorkingDirectory,
 	launchBrokerViaHop,
 	launchBrokerViaPosixTrampoline,
 	reapFailedBrokerLaunch,
@@ -190,10 +192,11 @@ export async function launchAuthorizedBrokerSuccessor(
 					const command = resolveSdkInternalSpawnCommand("broker-internal");
 					try {
 						const env = {
-							...command.env,
+							...gjcChildInheritedEnv(command.env),
 							GJC_BROKER_RESTART_REQUEST: options.requestId,
 							GJC_BROKER_RESTART_DEADLINE: String(intent.expiresAt),
 						};
+						const cwd = brokerWorkingDirectory(command, options.agentDir);
 						const launchMode = resolveBrokerLaunchMode(process.platform, "discovery");
 						if (launchMode === "direct") throw new Error("Broker successor launch cannot use a fixture child.");
 						const timeoutMs = Math.max(0, Math.min(deadline, successorDeadlineAt) - Date.now());
@@ -205,17 +208,17 @@ export async function launchAuthorizedBrokerSuccessor(
 												file: command.file,
 												args: [...command.args, "--agent-dir", options.agentDir],
 											},
-											...(command.kind === "bun-source" ? { cwd: command.cwd } : {}),
+											cwd,
 										},
 										{
 											env,
-											cwd: command.kind === "bun-source" ? command.cwd : undefined,
+											cwd,
 											timeoutMs,
 										},
 									)
 								: await launchBrokerViaPosixTrampoline(options.agentDir, {
 										env,
-										...(command.kind === "bun-source" ? { cwd: command.cwd } : {}),
+										cwd,
 										timeoutMs,
 										retainChildUntilPublication: launchMode === "darwin-trampoline",
 									});
