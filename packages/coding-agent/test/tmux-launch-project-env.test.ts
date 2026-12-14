@@ -182,6 +182,26 @@ describe.skipIf(!tmux || !tmuxCanStart)("the tmux server that a terminal gjc sta
 		60_000,
 	);
 
+	// The panes that start with `--no-env-file` must not miss a file that Bun loads elsewhere.
+	const launches = [...commands, ["gjc --tmux --worktree", ["launch", "--tmux", "--worktree", "feat"]]] as const;
+	it.each(launches)(
+		"gives the pane the files of a BUN_ENV that the shell sets (%s)",
+		async (_label, args) => {
+			const { project, server, start } = await setup({ BUN_ENV: "production" });
+			const cwd = await project("a", { PROBE_PROJECT: "a" });
+			await fs.writeFile(
+				path.join(cwd, ".env.production"),
+				dotenv({ PROBE_PROJECT: "production", PROBE_MODE: "production", OPENAI_API_KEY: "project-key" }),
+			);
+			const seen = await start(cwd, [...args]);
+			expect(seen.loaded).toMatchObject({ PROBE_PROJECT: "production", PROBE_MODE: "production" });
+			expect(seen.credential).toBeNull();
+			expect(probed(seen.passedOn)).toEqual({});
+			expect(probed(server())).toEqual({});
+		},
+		60_000,
+	);
+
 	it("keeps a restriction, and finds a server that only the project's .env selects", async () => {
 		const { env, project, root, server, start } = await setup({ TMUX_TMPDIR: "" });
 		const socketDir = path.join(root, "own");

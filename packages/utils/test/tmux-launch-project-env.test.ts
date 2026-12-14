@@ -150,7 +150,10 @@ describe("a project mode in a tmux worktree session", () => {
 	const cases: [string, Files, Files, Files, string][] = [
 		["the worktree", { ".env.development": key("a") }, { ".env": "NODE_ENV=test\n" }, {}, "a"],
 		["the checkout", { ".env": "NODE_ENV=production\n" }, { ".env.development": key("b") }, {}, "b"],
-		["the shell", { ".env.development": key("a") }, { ".env": key("b") }, { NODE_ENV: "staging" }, "b"],
+		["the shell", { ".env.staging": key("a") }, { ".env": key("b") }, { NODE_ENV: "staging" }, "a"],
+		["the shell, for Bun", { ".env.development": key("a") }, { ".env": key("b") }, { NODE_ENV: "staging" }, "a"],
+		["BUN_ENV", { ".env.production": key("a") }, { ".env": key("b") }, { BUN_ENV: "production" }, "a"],
+		["nothing", { ".env.production": key("a") }, { ".env": key("b") }, {}, "b"],
 	];
 	it.each(cases)("leaves every value the project's when %s sets it", (_label, checkout, worktree, shell, value) => {
 		const seen = { key: value, credential: null, passedOn: false };

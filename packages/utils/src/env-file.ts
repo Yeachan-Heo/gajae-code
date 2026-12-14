@@ -169,20 +169,28 @@ function mergeReadings<T>(line: Map<string, T>, bun: Map<string, T>, text: (entr
  * What GJC installs from the project dotenv `files` in `dir`, later files winning. The values are
  * those of Bun's own loader, so that they are the same in a process that Bun does not load the
  * files for (`--no-env-file`, a compiled binary). That includes `\n` in double quotes and values
- * that span lines. `$` is left for the caller to expand.
+ * that span lines. `$` is left for the caller to expand. With `--no-env-file`, the files that
+ * Bun would have loaded come on top, as they can be others than `files`.
  */
 export function readProjectEnv(dir: string, files: string[]): Map<string, string> {
-	const line = new Map<string, string>();
-	const bun = new Map<string, string>();
-	for (const file of files) {
-		const { content } = readEnvFile(path.join(dir, file));
-		if (content === undefined) continue;
-		for (const [name, value] of Object.entries(parseEnvFileContent(content))) line.set(canonicalEnvKey(name), value);
-		for (const [name, value = ""] of Object.entries(parseEnv(content))) {
-			if (isValidEnvName(name) && isSafeEnvValue(value)) bun.set(canonicalEnvKey(name), value);
+	const read = (names: string[]) => {
+		const line = new Map<string, string>();
+		const bun = new Map<string, string>();
+		for (const file of names) {
+			const { content } = readEnvFile(path.join(dir, file));
+			if (content === undefined) continue;
+			for (const [name, value] of Object.entries(parseEnvFileContent(content)))
+				line.set(canonicalEnvKey(name), value);
+			for (const [name, value = ""] of Object.entries(parseEnv(content))) {
+				if (isValidEnvName(name) && isSafeEnvValue(value)) bun.set(canonicalEnvKey(name), value);
+			}
 		}
-	}
-	return mergeReadings(line, bun, value => value);
+		return { line, bun };
+	};
+	const { line, bun } = read(files);
+	const merged = mergeReadings(line, bun, value => value);
+	if (skippedAutoloadMode === undefined) return merged;
+	return mergeReadings(merged, read(projectEnvLayerFiles(skippedAutoloadMode)).bun, value => value);
 }
 
 /**
@@ -439,6 +447,14 @@ interface DotenvLayers {
 const startupBunEnv = Bun.env.BUN_ENV;
 const startupNodeEnv = process.env.NODE_ENV;
 
+/**
+ * The mode whose files Bun left out in a process started with `--no-env-file`, as in some tmux
+ * panes. GJC installs them there. A compiled GJC has no autoload to stand in for.
+ */
+const skippedAutoloadMode = process.execArgv.includes("--no-env-file")
+	? bunDotenvMode(startupBunEnv, startupNodeEnv)
+	: undefined;
+
 /** Mode values `env.ts` installed from a user or agent dotenv, after every project layer was chosen. */
 const userInstalledModes = new Map<string, string>();
 
@@ -563,7 +579,12 @@ function directoryDotenvSources(cwd: string, maxFileBytes?: number, modeMayDiffe
 	const loadInstalled = (nodeEnv: string | undefined): DotenvLayers => {
 		const line = load("line", nodeEnv);
 		const declared = mergeReadings(line.declared, load("bun", nodeEnv).declared, ({ value }) => value);
-		return { declared, incomplete: line.incomplete };
+		if (skippedAutoloadMode === undefined) return { declared, incomplete: line.incomplete };
+		const skipped = load("bun", skippedAutoloadMode);
+		return {
+			declared: mergeReadings(declared, skipped.declared, ({ value }) => value),
+			incomplete: line.incomplete || skipped.incomplete,
+		};
 	};
 	const liveBunEnv = selectingMode("BUN_ENV", Bun.env.BUN_ENV);
 	const liveNodeEnv = selectingMode("NODE_ENV", process.env.NODE_ENV);

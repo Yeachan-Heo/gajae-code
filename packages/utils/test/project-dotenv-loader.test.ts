@@ -86,6 +86,33 @@ describe("project dotenv values that GJC installs itself", () => {
 		expect(autoload).toEqual(noEnvFile);
 	});
 
+	// Bun knows three modes and prefers `BUN_ENV`. GJC adds the files that `NODE_ENV` names.
+	const modes: [string, Record<string, string>, Record<string, string>][] = [
+		["BUN_ENV alone", { BUN_ENV: "production" }, { P_A: "production", P_PROD: "1", P_DEV: "1" }],
+		[
+			"BUN_ENV over NODE_ENV",
+			{ BUN_ENV: "production", NODE_ENV: "test" },
+			{ P_A: "production", P_PROD: "1", P_TEST: "1" },
+		],
+		["an empty BUN_ENV", { BUN_ENV: "", NODE_ENV: "production" }, { P_A: "development", P_DEV: "1", P_PROD: "1" }],
+		["NODE_ENV alone", { NODE_ENV: "production" }, { P_A: "production", P_PROD: "1" }],
+		["another name", { NODE_ENV: "staging" }, { P_A: "development", P_DEV: "1", P_STAGING: "1" }],
+	];
+	it.each(modes)("come from the files that Bun selects too: %s", (_label, shell, env) => {
+		const { autoload, noEnvFile } = load(
+			{
+				".env": "P_A=1\nP_BLANK=1\n",
+				".env.development": "P_A=development\nP_DEV=1\nP_BLANK=\n",
+				".env.production": "P_A=production\nP_PROD=1\nP_BLANK=\n",
+				".env.test": "P_A=test\nP_TEST=1\n",
+				".env.staging": "P_A=staging\nP_STAGING=1\n",
+			},
+			shell,
+		);
+		expect(noEnvFile).toMatchObject({ env, credentials: [], passedOn: {} });
+		expect(autoload).toEqual(noEnvFile);
+	});
+
 	it("do not stop GJC when the file declares __proto__", () => {
 		const { autoload, noEnvFile } = load({ ".env": "__proto__=x\nP_A=1\n" });
 		expect(autoload.env.P_A).toBe("1");
