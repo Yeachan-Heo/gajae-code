@@ -271,12 +271,16 @@ import {
 import {
 	type BashExecutionMessage,
 	type CustomMessage,
+	consumeExplicitSkillAppend,
 	createBranchSummaryMessage,
 	createCompactionSummaryMessage,
 	createCustomMessage,
 	type FileMentionMessage,
 	type HookMessage,
+	isIrcExchangeType,
 	type PythonExecutionMessage,
+	readIrcExchangeObservationId,
+	SKILL_PROMPT_MESSAGE_TYPE,
 	sanitizeRehydratedOpenAIResponsesAssistantMessage,
 	stripInternalDetailsFields,
 } from "./messages";
@@ -1101,6 +1105,8 @@ export interface CustomMessageEntry<T = unknown> extends SessionEntryBase {
 	display: boolean;
 	/** Who initiated this message for billing/attribution semantics. */
 	attribution?: MessageAttribution;
+	/** Writer-owned provenance. Legacy extension-controlled details cannot supply this field. */
+	skillInvocation?: "explicit-user-v1";
 	/** Cold-spill marker for custom-message content evicted after compaction. */
 	evictedContent?: EvictedContentMarker;
 }
@@ -2073,6 +2079,7 @@ export interface CommittedTranscriptSnapshot {
 	readonly leafId: string | null;
 	readonly digest: string;
 	readonly size: number;
+	readonly ircObservationEntryId?: string;
 }
 
 /**
@@ -3365,6 +3372,7 @@ export function buildSessionContext(
 	leafId?: string | null,
 	byId?: Map<string, SessionEntry>,
 	sessionIdentityNamespace = "legacy-session",
+	resolveClearRoot?: () => string | null,
 ): SessionContext {
 	// Build uuid index if not available
 	if (!byId) {
@@ -3434,6 +3442,10 @@ export function buildSessionContext(
 	path.reverse();
 
 	// Extract settings and find compaction
+	const root = path[0];
+	// Cold paths can start with synthetic settings or at a compaction boundary.
+	// Resolve the real branch root only when an IRC row needs provenance.
+	const clearRootId = root?.type === "custom" && root.customType === "context_clear" ? root.id : null;
 	let thinkingLevel: string | undefined = "off";
 	let serviceTier: ServiceTier | undefined;
 	const models: Record<string, string> = {};
@@ -3557,25 +3569,30 @@ export function buildSessionContext(
 			associateSessionMessageEntryId(message, entry.id);
 			messages.push(message);
 		} else if (entry.type === "custom_message") {
+			const details =
+				entry.details && typeof entry.details === "object" && !Array.isArray(entry.details)
+					? (entry.details as Record<string, unknown>)
+					: undefined;
+			const observationId =
+				typeof details?.observationId === "string"
+					? details.observationId
+					: `session:${sessionIdentityNamespace}:entry:${entry.id}`;
+			// A recovered delivery ID identifies the row. Only a recorded root proves its origin.
+			let transcriptOnly = false;
+			if (isIrcExchangeType(entry.customType)) {
+				const activeRootId = resolveClearRoot ? resolveClearRoot() : clearRootId;
+				transcriptOnly = activeRootId !== null && details?.snapshotClearRootId !== activeRootId;
+			}
 			const message = createCustomMessage(
 				entry.customType,
 				entry.content,
 				entry.display,
-				entry.details,
+				transcriptOnly ? { ...details, observationId, excludeFromContext: true } : entry.details,
 				entry.timestamp,
 				entry.attribution,
 			);
 			associateSessionMessageEntryId(message, entry.id);
-			const persistedObservationId =
-				entry.details && typeof entry.details === "object" && !Array.isArray(entry.details)
-					? (entry.details as Record<string, unknown>).observationId
-					: undefined;
-			associateSessionMessageObservationId(
-				message,
-				typeof persistedObservationId === "string"
-					? persistedObservationId
-					: `session:${sessionIdentityNamespace}:entry:${entry.id}`,
-			);
+			associateSessionMessageObservationId(message, observationId);
 			messages.push(message);
 		} else if (entry.type === "branch_summary" && entry.summary) {
 			messages.push(createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp));
@@ -8554,6 +8571,7 @@ export class SessionManager {
 	#leafRevision = 0;
 	/** See {@link getBranchGeneration}. */
 	#branchGeneration = 0;
+	#contextClearRootCache: { branchGeneration: number; rootId: string | null } | undefined;
 	/** Export/header cache invalidation contract; consumers may arrive after the revision field. */
 	#headerExportRevision = 0;
 	/** Label-view cache invalidation contract; consumers may arrive after the revision field. */
@@ -14608,6 +14626,7 @@ export class SessionManager {
 				this.#leafId,
 				undefined,
 				this.#sessionId,
+				() => this.getContextClearRootId(),
 			);
 		}
 		runtime.shadowParityCheckCount++;
@@ -20732,7 +20751,7 @@ export class SessionManager {
 	 * transcript follows its parent's artifact root after a move. It changes no cursor,
 	 * entry, or resident-store state.
 	 */
-	async captureCommittedSnapshot(): Promise<CommittedTranscriptRead> {
+	async captureCommittedSnapshot(ircObservationId?: string): Promise<CommittedTranscriptRead> {
 		// A child transcript follows its parent's artifact root after a move, so the path
 		// has to be re-rooted before reading; otherwise this returns a snapshot of a file
 		// the next publish will not write against.
@@ -20758,7 +20777,11 @@ export class SessionManager {
 		}
 		let entries: ReturnType<typeof parseSessionEntries>;
 		try {
-			entries = parseSessionEntries(text);
+			// A skipped or torn line cannot establish that an observation is absent.
+			entries =
+				ircObservationId === undefined
+					? parseSessionEntries(text)
+					: buildStoredSessionEntries<FileEntry>(Bun.JSONL.parse(text) as Array<FileEntry | SessionPatchRecord>);
 		} catch (error) {
 			return { kind: "unsupported", reason: error instanceof Error ? error.message : String(error) };
 		}
@@ -20770,6 +20793,12 @@ export class SessionManager {
 		const entryIds = entries
 			.slice(1)
 			.flatMap(entry => ("id" in entry && typeof entry.id === "string" ? [entry.id] : []));
+		const ircEntry =
+			ircObservationId === undefined
+				? undefined
+				: entries.find(
+						entry => entry.type === "custom_message" && readIrcExchangeObservationId(entry) === ircObservationId,
+					);
 		return {
 			kind: "snapshot",
 			snapshot: {
@@ -20779,6 +20808,7 @@ export class SessionManager {
 				leafId: entryIds.at(-1) ?? null,
 				digest: crypto.createHash("sha256").update(snapshot.bytes).digest("hex"),
 				size: snapshot.bytes.byteLength,
+				...(ircEntry && { ircObservationEntryId: ircEntry.id }),
 			},
 		};
 	}
@@ -21221,7 +21251,7 @@ export class SessionManager {
 	 * happen in one synchronous step, so no turn can interleave.
 	 */
 	appendSessionRecap(input: SessionRecapInput): SessionRecapAppendResult {
-		const plan = planSessionRecapAppend(this.#walkActiveBranchNewestFirst(), input);
+		const plan = planSessionRecapAppend(this.#walkActiveBranchNewestFirst(toRecapLineageEntry), input);
 		if (!plan.ok) return { status: "rejected", reason: plan.reason };
 		return { status: "appended", entryId: this.appendCustomEntry(SESSION_RECAP_ENTRY, plan.data) };
 	}
@@ -21233,17 +21263,16 @@ export class SessionManager {
 	 * falls back to an older recap and never generates one.
 	 */
 	getSessionRecap(): SessionRecapRecord | undefined {
-		return findCurrentSessionRecap(this.#walkActiveBranchNewestFirst());
+		return findCurrentSessionRecap(this.#walkActiveBranchNewestFirst(toRecapLineageEntry));
 	}
 
-	/** Leaf-to-root walk reduced to the facts recap freshness depends on; yields fresh objects. */
-	*#walkActiveBranchNewestFirst(): Generator<RecapLineageEntry, void, undefined> {
+	*#walkActiveBranchNewestFirst<T>(project: (entry: SessionEntry) => T): Generator<T, void, undefined> {
 		const visited = new Set<string>();
 		let current = this.#leafId ? this.#resolveEntry(this.#leafId) : undefined;
 		while (current) {
 			if (visited.has(current.id)) return;
 			visited.add(current.id);
-			yield toRecapLineageEntry(current);
+			yield project(current);
 			current = current.parentId ? this.#resolveEntry(current.parentId) : undefined;
 		}
 	}
@@ -21437,6 +21466,53 @@ export class SessionManager {
 		);
 	}
 
+	/** Save an IRC observation, retrying only after a refusal or confirmed absence. */
+	async appendIrcObservationDurably(message: CustomMessage, observationId: string): Promise<string> {
+		const parentId = this.#leafId;
+		const generation = this.#branchGeneration;
+		const sessionId = this.#sessionId;
+		// /tree moves the append parent without moving the physical end of the transcript.
+		const tail = this.#fileEntries.at(-1);
+		const physicalTailId = tail && tail.type !== "session" ? tail.id : null;
+		for (let attempt = 0; ; attempt++) {
+			try {
+				const entryId = this.appendCustomMessageEntry(
+					message.customType,
+					message.content,
+					message.display,
+					message.details,
+					message.attribution,
+					observationId,
+				);
+				if (this.persist) {
+					await this.ensureOnDisk();
+					await this.flush();
+				}
+				return entryId;
+			} catch (error) {
+				const read = this.persist
+					? await this.captureCommittedSnapshot(observationId)
+					: { kind: "absent" as const };
+				if (this.#sessionId !== sessionId) throw error;
+				const snapshot =
+					read.kind === "snapshot" && read.snapshot.sessionId === sessionId ? read.snapshot : undefined;
+				const committedId = snapshot?.ircObservationEntryId;
+				if (committedId && this.#resolveEntry(committedId)) return committedId;
+
+				const refusedBeforeWrite = isTranscriptBusy(error) || classifyAppendFailure(error).kind === "not_committed";
+				// Only a known refusal can retry behind a newer physical tail. An uncertain
+				// append still needs the committed transcript to end at its parent.
+				const expectedTailId = refusedBeforeWrite ? physicalTailId : parentId;
+				const confirmedMissing =
+					!committedId &&
+					this.#branchGeneration === generation &&
+					this.#leafId === parentId &&
+					(snapshot ? snapshot.leafId === expectedTailId : read.kind === "absent" && refusedBeforeWrite);
+				if (!confirmedMissing || attempt > 0) throw error;
+			}
+		}
+	}
+
 	#appendCustomMessageEntryWithId<T>(
 		customType: string,
 		content: string | (TextContent | ImageContent)[],
@@ -21454,6 +21530,9 @@ export class SessionManager {
 				: details;
 		const entry: CustomMessageEntry<T> = {
 			type: "custom_message",
+			...(customType === SKILL_PROMPT_MESSAGE_TYPE && attribution === "user" && consumeExplicitSkillAppend(details)
+				? { skillInvocation: "explicit-user-v1" as const }
+				: {}),
 			customType,
 			content,
 			display,
@@ -21573,6 +21652,23 @@ export class SessionManager {
 
 	getLeafId(): string | null {
 		return this.#leafId;
+	}
+
+	/** The active `/clear` root ID, or null for history without a clear root. */
+	getContextClearRootId(): string | null {
+		const branchGeneration = this.#branchGeneration;
+		if (this.#contextClearRootCache?.branchGeneration === branchGeneration) {
+			return this.#contextClearRootCache.rootId;
+		}
+		let rootId: string | null = null;
+		for (const entry of this.#walkActiveBranchNewestFirst(entry => entry)) {
+			if (entry.parentId === null && entry.type === "custom" && entry.customType === "context_clear") {
+				rootId = entry.id;
+				break;
+			}
+		}
+		this.#contextClearRootCache = { branchGeneration, rootId };
+		return rootId;
 	}
 
 	/**
@@ -22382,7 +22478,9 @@ export class SessionManager {
 			}
 			detachedEntries = [...providerStateEntries, ...providerEntries];
 		}
-		const builtContext = buildSessionContext(detachedEntries, this.#leafId, undefined, this.#sessionId);
+		const builtContext = buildSessionContext(detachedEntries, this.#leafId, undefined, this.#sessionId, () =>
+			this.getContextClearRootId(),
+		);
 		const oversized = jsonLikeValueExceedsCacheLimit(builtContext, materializedCacheMaxBytes());
 		if (oversized) {
 			this.#holdMaterializedCachesWeakly();

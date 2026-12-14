@@ -27,6 +27,7 @@ import {
 	isCodexGpt56Tier,
 	isKnownProvider,
 	isStoredApiKeyCredentialForProvider,
+	localInferenceDefaultBaseUrl,
 	type Model,
 	type ModelManagerOptions,
 	type ModelMaxTokensSource,
@@ -5971,6 +5972,8 @@ export class ModelRegistry {
 			}
 			const preservesExistingDescriptorEvidence =
 				(result.dynamicModelIds === undefined && !result.fetched && !result.stale) ||
+				// A provenance-matched cache hit can return dynamic IDs without a new probe.
+				(!result.fetched && !result.stale && !discoveryContextChanged && evidence?.fresh === true) ||
 				(result.stale && result.cacheFresh && result.cacheAuthoritative && evidence?.fresh === true) ||
 				(strategy === "offline" && result.dynamicModelIds === undefined && !discoveryContextChanged);
 			if (
@@ -6722,10 +6725,15 @@ export class ModelRegistry {
 			(provider === "commandcode-goat"
 				? providerPresets.find(preset => preset.id === provider)?.baseUrl
 				: undefined) ??
-			(provider === "lm-studio" || provider === "ollama"
+			(provider === "lm-studio" ||
+			provider === "ollama" ||
+			provider === "llama.cpp" ||
+			provider === "omlx" ||
+			provider === "rapid-mlx"
 				? this.#discoveryManager.providers.find(config => config.provider === provider)?.baseUrl
 				: undefined) ??
-			this.getProviderBaseUrl(provider)
+			this.getProviderBaseUrl(provider) ??
+			localInferenceDefaultBaseUrl(provider)
 		);
 	}
 

@@ -103,6 +103,8 @@ async function createContext(options?: {
 			input: {
 				text: string;
 				images?: InteractiveModeContext["pendingImages"];
+				imageSlots?: readonly number[];
+				originalDraft?: { text: string; images?: InteractiveModeContext["pendingImages"] };
 				customType?: string;
 				display?: boolean;
 			},
@@ -1019,6 +1021,7 @@ describe("InputController keybinding setup", () => {
 		expect(spies.startPendingSubmission.mock.calls[0]?.[0]).toEqual({
 			text: "describe [image 1]",
 			images: [image],
+			imageSlots: [1],
 		});
 	});
 	it("restores an attachment after undoing an intervening edit and the placeholder deletion", async () => {
@@ -1138,11 +1141,13 @@ describe("InputController keybinding setup", () => {
 		expect(spies.startPendingSubmission.mock.calls[0]?.[0]).toEqual({
 			text: "describe only [image 2]",
 			images: [secondImage],
+			imageSlots: [2],
 		});
 		expect(spies.startPendingSubmission.mock.calls[0]?.[1]).toEqual({ ownsComposer: true, editor: ctx.editor });
 		expect(spies.onInputCallback).toHaveBeenCalledWith({
 			text: "describe only [image 2]",
 			images: [secondImage],
+			imageSlots: [2],
 			cancelled: false,
 			started: true,
 		});
@@ -1168,11 +1173,13 @@ describe("InputController keybinding setup", () => {
 		expect(spies.startPendingSubmission.mock.calls[0]?.[0]).toEqual({
 			text: "describe [image 1]",
 			images: [image],
+			imageSlots: [1],
 		});
 		expect(spies.startPendingSubmission.mock.calls[0]?.[1]).toEqual({ ownsComposer: true, editor: ctx.editor });
 		expect(spies.onInputCallback).toHaveBeenCalledWith({
 			text: "describe [image 1]",
 			images: [image],
+			imageSlots: [1],
 			cancelled: false,
 			started: true,
 		});
@@ -1218,9 +1225,12 @@ describe("InputController keybinding setup", () => {
 
 		extension.resolve();
 		await firstSubmit;
+		// An input hook ran, so each submission also carries the pre-hook draft a retry restores.
 		expect(spies.startPendingSubmission.mock.calls[0]?.[0]).toEqual({
 			text: "describe [image 1]",
 			images: [firstImage],
+			imageSlots: [1],
+			originalDraft: { text: "describe [image 1]", images: [firstImage] },
 		});
 		expect(spies.startPendingSubmission.mock.calls[0]?.[1]).toEqual({ ownsComposer: true, editor: ctx.editor });
 		expect(ctx.pendingImages).toEqual([firstImage, secondImage]);
@@ -1229,6 +1239,8 @@ describe("InputController keybinding setup", () => {
 		expect(spies.startPendingSubmission.mock.calls[1]?.[0]).toEqual({
 			text: "follow up [image 2]",
 			images: [secondImage],
+			imageSlots: [2],
+			originalDraft: { text: "follow up [image 2]", images: [secondImage] },
 		});
 		expect(spies.startPendingSubmission.mock.calls[1]?.[1]).toEqual({ ownsComposer: true, editor: ctx.editor });
 		expect(ctx.pendingImages).toEqual([]);
@@ -1282,13 +1294,17 @@ describe("InputController keybinding setup", () => {
 		await controller.handleFollowUp();
 
 		expect(ctx.locallySubmittedUserSignatures.has("plain idle submit\u00000")).toBe(true);
-		// Idle dispatch retains ownership if a selection fence remains after the stream.
+		// Opted into rejection like Enter, if its preflight is cancelled. The queue options apply
+		// when another prompt is on its way but not streaming yet.
 		expect(spies.prompt).toHaveBeenCalledWith("plain idle submit", {
 			streamingBehavior: "followUp",
 			images: undefined,
 			followUpQueuePolicy: "sequential",
 			onPendingSubmissionChange: expect.any(Function),
+			onPreflightAccepted: expect.any(Function),
 		});
+		// It may have been queued, so the pending list is drawn again.
+		expect(spies.updatePendingMessagesDisplay).toHaveBeenCalledTimes(1);
 	});
 
 	it("removes the signature when an idle follow-up submission rejects", async () => {

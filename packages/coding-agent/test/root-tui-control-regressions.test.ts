@@ -478,6 +478,7 @@ describe("#7823/#7824 interactive TUI command path after a canonical message", (
 			pendingTools: new Map(),
 			compactionQueuedMessages: [],
 			resetAssistantTextPresentation() {},
+			rebuildChatFromMessages() {},
 			reloadTodos: async () => {},
 			refreshSlashCommandState: async () => {},
 			notifyConfigChanged: async () => {},

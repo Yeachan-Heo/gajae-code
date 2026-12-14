@@ -4443,10 +4443,22 @@ export class AuthStorage {
 	 * Check if any form of auth is configured for a provider.
 	 * Unlike getApiKey(), this doesn't refresh OAuth tokens.
 	 */
-	#hasConfiguredAuth(storageProvider: string, owner?: object): boolean {
+	#hasConfiguredAuth(
+		storageProvider: string,
+		options?: Pick<AuthApiKeyOptions, "owner" | "baseUrl">,
+		selected?: AuthCredential,
+	): boolean {
+		const owner = options?.owner;
 		if (this.hasRuntimeApiKey(storageProvider)) return true;
 		if (this.#hasConfigOverride(storageProvider, owner)) return true;
-		if (this.#getCredentialsForProvider(storageProvider).length > 0) return true;
+		// Omitted means inventory; an explicitly unknown destination cannot use bound rows.
+		if (options && "baseUrl" in options) {
+			if (selected) return credentialMatchesOrigin(selected, options.baseUrl);
+			if (
+				this.#getCredentialsForProvider(storageProvider).some(row => credentialMatchesOrigin(row, options.baseUrl))
+			)
+				return true;
+		} else if (this.#getCredentialsForProvider(storageProvider).length > 0) return true;
 		if (getEnvApiKey(storageProvider)) return true;
 		if (this.#resolveFallback(storageProvider, owner)) return true;
 		return false;
@@ -4470,18 +4482,19 @@ export class AuthStorage {
 		return false;
 	}
 
-	hasAuth(provider: string, sessionId?: string, options?: Pick<AuthApiKeyOptions, "owner">): boolean {
+	hasAuth(provider: string, sessionId?: string, options?: Pick<AuthApiKeyOptions, "owner" | "baseUrl">): boolean {
 		const storageProvider = resolveOAuthStorageProvider(provider);
+		let selected: AuthCredential | undefined;
 		try {
-			this.#resolveSelectedStoredCredential(
+			selected = this.#resolveSelectedStoredCredential(
 				storageProvider,
 				options?.owner ? { owner: options.owner } : undefined,
 				sessionId,
-			);
+			)?.credential;
 		} catch {
 			return false;
 		}
-		return this.#hasConfiguredAuth(storageProvider, options?.owner);
+		return this.#hasConfiguredAuth(storageProvider, options, selected);
 	}
 
 	/**
@@ -8840,7 +8853,14 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			// Ignore chmod failures (e.g., Windows)
 		}
 
-		return new SqliteAuthCredentialStore(db);
+		try {
+			return new SqliteAuthCredentialStore(db);
+		} catch (error) {
+			// Schema setup failed (e.g. a read-only database): release the handle so the
+			// file is not left open for the rest of the process.
+			db.close();
+			throw error;
+		}
 	}
 
 	#initializeSchema(): void {

@@ -14,6 +14,7 @@ does the work.
 ```sh
 # 1. Install Google Antigravity CLI and sign in (credentials stay with agy).
 agy --version
+agy login                  # or: agy login --no-browser (over SSH / headless)
 
 # 2. Confirm ACP server starts cleanly on your machine.
 agy acp --help
@@ -127,8 +128,9 @@ only `agy`'s request to call the GJC tool server; GJC's own permission checks th
 
 - **`ENOENT` or `not found`, followed by `Install Antigravity CLI`**: Install `agy` and put it on
   `PATH`, or export `GJC_AGY_CLI_PATH=/path/to/agy`.
-- **`Antigravity CLI is not authenticated`**: Run `agy` or `agy acp --login`, or set
-  `GEMINI_API_KEY`. Then retry `/model agy/...` or `gjc models agy`.
+- **`Antigravity CLI is not authenticated`**: Run `agy login` (or `agy login --no-browser` over
+  SSH / headless) or `agy acp --login`, or set `GEMINI_API_KEY`. Then retry `/model agy/...` or
+  `gjc models agy`.
 - **`Antigravity ACP process exited with code …`**: The CLI crashed; the stderr tail is included in
   the message.
 - **Stale or missing models**: Re-run `/model agy/gemini-4-neon` or select the `AGY` tab in `/model`

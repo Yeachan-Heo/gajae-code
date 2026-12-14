@@ -32,7 +32,9 @@ import {
 import { BTW_HANDOFF_MESSAGE_TYPE, type BtwHandoffDetails } from "../../session/btw-contract";
 import {
 	type CustomMessage,
+	createSkillPromptEnvelope,
 	isSilentAbort,
+	isTranscriptOnlyIrcMessage,
 	SKILL_PROMPT_MESSAGE_TYPE,
 	type SkillPromptDetails,
 } from "../../session/messages";
@@ -752,7 +754,7 @@ export class UiHelpers {
 	renderSessionContext(
 		sessionContext: SessionContext,
 		options: { updateFooter?: boolean; populateHistory?: boolean } = {},
-	): void {
+	): Set<string> {
 		// Preserved: message_start handler owns this lifecycle (see #783)
 		this.ctx.pendingTools.clear();
 
@@ -766,6 +768,7 @@ export class UiHelpers {
 		const readToolCallAssistantComponents = new Map<string, AssistantMessageComponent>();
 		const deferredMessages: AgentMessage[] = [];
 		const persistedIrcObservationIds = new Set<string>();
+		const transcriptOnlyIrcObservationIds = new Set<string>();
 		const now = Date.now();
 		this.#resetViewportAnchorOccurrencePass();
 		this.#renderedIrcInlineComponents.clear();
@@ -777,8 +780,13 @@ export class UiHelpers {
 			}
 			if (message.role === "custom" && isIrcCustomType(message.customType)) {
 				const parsed = parseIrcMessage(message);
-				if (parsed) {
+				if (parsed && !persistedIrcObservationIds.has(parsed.observationId)) {
 					persistedIrcObservationIds.add(parsed.observationId);
+					if (message.display && isTranscriptOnlyIrcMessage(message)) {
+						this.addRebuiltIrcObservationToChat(parsed);
+						transcriptOnlyIrcObservationIds.add(parsed.observationId);
+						continue;
+					}
 					const record = this.ctx.ircLedger.getRecord(parsed.observationId);
 					if (
 						record &&
@@ -962,6 +970,7 @@ export class UiHelpers {
 
 		this.ctx.pendingTools.clear();
 		this.ctx.ui.requestRender();
+		return transcriptOnlyIrcObservationIds;
 	}
 
 	renderInitialMessages(prebuiltContext?: SessionContext, options: RenderInitialMessagesOptions = {}): void {
@@ -1133,6 +1142,7 @@ export class UiHelpers {
 
 	queueCompactionMessage(text: string, mode: "steer" | "followUp", options?: CompactionQueueOptions): void {
 		const entry: CompactionQueuedMessage = { text, mode };
+		if (options?.inputRewritten) entry.inputRewritten = true;
 		if (options?.originalText !== undefined && options.originalText !== text) {
 			entry.originalText = options.originalText;
 		}
@@ -1229,7 +1239,7 @@ export class UiHelpers {
 				...origin,
 			}).catch(handleLoadFailure);
 			if (!built || !stillLoading()) return;
-			const details: SkillPromptDetails = built.details;
+			const details = built.details;
 			const displayText = `/${invocation.commandName}${activationResult.cleanedArgs ? ` ${activationResult.cleanedArgs}` : ""}`;
 
 			if (session.isStreaming) {
@@ -1238,14 +1248,9 @@ export class UiHelpers {
 			}
 
 			const isLast = index === invocations.length - 1;
+			const skillPrompt = createSkillPromptEnvelope(built.message, details, !message.inputRewritten);
 			if (!session.isStreaming && !isLast) {
-				await session.sendCustomMessage({
-					customType: SKILL_PROMPT_MESSAGE_TYPE,
-					content: built.message,
-					display: true,
-					details,
-					attribution: "user",
-				});
+				await session.sendCustomMessage(skillPrompt);
 				continue;
 			}
 
@@ -1262,21 +1267,12 @@ export class UiHelpers {
 			// An idle skill starts its own preflight. Only its acceptance transfers ownership.
 			let accepted = false;
 			try {
-				await session.promptCustomMessage(
-					{
-						customType: SKILL_PROMPT_MESSAGE_TYPE,
-						content: built.message,
-						display: true,
-						details,
-						attribution: "user",
+				await session.promptCustomMessage(skillPrompt, {
+					...promptOptions,
+					onPreflightAccepted: () => {
+						accepted = true;
 					},
-					{
-						...promptOptions,
-						onPreflightAccepted: () => {
-							accepted = true;
-						},
-					},
-				);
+				});
 			} catch (error) {
 				if (!(error instanceof Error && error.name === "PromptPreflightCancelledError")) throw error;
 				cancelFrom(accepted ? index + 1 : index);
@@ -1292,7 +1288,8 @@ export class UiHelpers {
 
 	async #deliverQueuedNonSkillMessage(message: CompactionQueuedMessage): Promise<void> {
 		if (this.isKnownSlashCommand(message.text)) {
-			await this.ctx.session.prompt(message.text);
+			if (message.inputRewritten) await this.ctx.session.prompt(message.text, { inputRewritten: true });
+			else await this.ctx.session.prompt(message.text);
 			return;
 		}
 		await this.ctx.withLocalSubmission(message.text, () =>
@@ -1301,6 +1298,7 @@ export class UiHelpers {
 						followUpQueuePolicy: this.#compactionFollowUpQueuePolicy(message),
 					})
 				: this.ctx.session.prompt(message.text, {
+						...(message.inputRewritten ? { inputRewritten: true } : {}),
 						streamingBehavior: "steer",
 						onPendingSubmissionChange: () => {
 							this.ctx.updatePendingMessagesDisplay();
@@ -1485,6 +1483,7 @@ export class UiHelpers {
 				.collectQueuedMessages(ownedByFlush, () =>
 					this.ctx.session.prompt(firstPrompt.text, {
 						...firstPromptOptions,
+						...(firstPrompt.inputRewritten ? { inputRewritten: true } : {}),
 						onPreflightAccepted: () => {
 							accepted = true;
 							admission?.resolve();
