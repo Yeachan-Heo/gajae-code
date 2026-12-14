@@ -849,7 +849,8 @@ describe("/fresh-audit runtime", () => {
 			{ result: { text: "report1.pdf", isError: true, outputTruncated: true } },
 			{ result: { text: "report2.pdf", isError: false } },
 		]);
-		expect(record.bundle.artifactPaths.find(p => p.path === "report1.pdf")?.tool).toBe("tool1");
+		expect(record.bundle.artifactPaths.some(p => p.path === "report1.pdf")).toBe(false);
+		expect(record.bundle.artifactPaths.find(p => p.path === "report2.pdf")?.tool).toBe("tool2");
 		await expect(restartFromAuditArtifact(session, artifact)).rejects.toThrow(/masking/i);
 	});
 
