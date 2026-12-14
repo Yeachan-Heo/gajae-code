@@ -56,10 +56,10 @@ One SDK broker serves every repository, and it outlives the process that started
   - `GJC_NOTIFY` and `GJC_NOTIFICATIONS`, when they turn notifications off
   - `HINDSIGHT_AUTO_RECALL` and `HINDSIGHT_AUTO_RETAIN`, when they turn the feature off. Any value except `true`, `1` and `yes` does, also an empty one such as `HINDSIGHT_AUTO_RETAIN=`
   - `CLAUDE_CODE_DISABLE_CRON=1`
-- Edits to your own `.env` files apply to the next session. An exported value applies after you stop the broker and start it again from that shell.
+- Edits to your own `.env` files apply to the next session, except for the tmux settings described below. An exported value applies after you stop the broker and start it again from that shell.
 - Export `NODE_EXTRA_CA_CERTS` in that shell if connections in general need it. The runtime reads it when a process starts, so in your own `.env` file it only applies to [Foundry mode](#anthropic-foundry-gateway-azure--enterprise-proxy), as in a terminal session.
 - A broker you run yourself with `gjc sdk broker run` follows the same rules for its sessions.
-- A session started in tmux also inherits the tmux settings from your own files, such as `GJC_TMUX_COMMAND` and `TMUX_TMPDIR`, because the tmux command needs them.
+- A session started in tmux also inherits the tmux settings from your own files, such as `GJC_TMUX_COMMAND` and `TMUX_TMPDIR`, because the tmux command needs them. The broker reads these when it starts, so an edit to them applies after you stop it and the next one starts.
 - A session that the broker starts in a tmux server that is already running gets that server's environment, as any tmux window does.
 - The Telegram, Discord and Slack daemons are started in the same way: with the shell's environment, in a directory below the agent directory. They read your own `.env` files and no project's. The restrictions listed above reach them too.
 
