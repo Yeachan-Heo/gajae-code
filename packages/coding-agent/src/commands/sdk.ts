@@ -14,6 +14,7 @@ import { getAgentDir, logger, postmortem } from "@gajae-code/utils";
 import { CliParseError, Command } from "@gajae-code/utils/cli";
 import { startupProjectEnvSnapshot } from "@gajae-code/utils/env";
 import { type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
+import { gjcChildInheritedEnv } from "@gajae-code/utils/shell-config";
 import { discoverAppendSystemPromptFile, readAppendSystemPromptFile } from "../cli/append-system-prompt";
 import type { Args as ParsedArgs } from "../cli/args";
 import { isSafeSdkInternalAgentDir, scanPublicCommand } from "../cli/public-command-entry";
@@ -1945,7 +1946,7 @@ async function runSdkInternal(internal: SdkInternalArgv, publicBrokerRun = false
 		if (process.platform === "win32") throw new CliParseError("Broker trampoline is unavailable on Windows.");
 		const retainChildUntilPublication = process.env.GJC_BROKER_TRAMPOLINE_RETAIN_UNTIL_PUBLICATION === "1";
 		const command = resolveSdkInternalSpawnCommand("broker-internal");
-		const brokerEnvironment = { ...command.env };
+		const brokerEnvironment = gjcChildInheritedEnv(command.env);
 		delete brokerEnvironment.GJC_BROKER_TRAMPOLINE_RETAIN_UNTIL_PUBLICATION;
 		dropUntrustedSdkCwdEqualitySeams(brokerEnvironment, sdkCwdEqualitySnapshots(process.cwd()));
 		let child: ChildProcess;

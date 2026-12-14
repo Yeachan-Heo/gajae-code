@@ -142,7 +142,12 @@ interface PresentationSidecarFile {
 	version: 1;
 	authorities: Record<string, Record<string, PersistedPresentation>>;
 	sourceHealth?: Record<string, Record<string, CacheEntry>>;
+	sourceUsage?: Record<string, Record<string, CacheEntry>>;
 }
+
+const SOURCE_HEALTH_CACHE_PREFIX = "account_health:v1:source:";
+/** Credentialless source usage (for example the `agy` CLI); AuthStorage writes it already redacted. */
+const SOURCE_USAGE_CACHE_PREFIX = "account_usage:v1:source:";
 
 function presentationRecordKey(provider: string, identityDigest: string): string {
 	return `${provider}\u0000${identityDigest}`;
@@ -202,6 +207,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	#persistedPresentations = new Map<string, PersistedPresentation>();
 	#sidecarAuthorities: Record<string, Record<string, PersistedPresentation>> = {};
 	#persistedSourceHealth: Record<string, Record<string, CacheEntry>> = {};
+	#persistedSourceUsage: Record<string, Record<string, CacheEntry>> = {};
 	#presentationReady: Promise<void>;
 	#presentationWriteChain: Promise<void> = Promise.resolve();
 	#closed = false;
@@ -267,8 +273,11 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			if (parsed.version !== PRESENTATION_SIDECAR_VERSION || !parsed.authorities) return;
 			this.#sidecarAuthorities = parsed.authorities;
 			this.#persistedSourceHealth = parsed.sourceHealth ?? {};
-			for (const [key, entry] of Object.entries(this.#persistedSourceHealth[this.#presentationAuthority] ?? {})) {
-				if (entry.expiresAtSec * 1000 > Date.now()) this.#cache.set(key, entry);
+			this.#persistedSourceUsage = parsed.sourceUsage ?? {};
+			for (const persisted of [this.#persistedSourceHealth, this.#persistedSourceUsage]) {
+				for (const [key, entry] of Object.entries(persisted[this.#presentationAuthority] ?? {})) {
+					if (entry.expiresAtSec * 1000 > Date.now()) this.#cache.set(key, entry);
+				}
 			}
 			const records = this.#sidecarAuthorities[this.#presentationAuthority];
 			if (!records || typeof records !== "object") return;
@@ -349,6 +358,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 						[this.#presentationAuthority]: Object.fromEntries(this.#persistedPresentations),
 					},
 					sourceHealth: this.#persistedSourceHealth,
+					sourceUsage: this.#persistedSourceUsage,
 				};
 				this.#sidecarAuthorities = parsed.authorities;
 				const directory = path.dirname(this.#presentationPath);
@@ -1067,7 +1077,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 
 	setCache(key: string, value: string, expiresAtSec: number): void {
 		let persistedValue = value;
-		if (key.startsWith("account_health:v1:source:")) {
+		if (key.startsWith(SOURCE_HEALTH_CACHE_PREFIX)) {
 			try {
 				const parsed = JSON.parse(value) as { reason?: unknown } & Record<string, unknown>;
 				persistedValue = JSON.stringify({ ...parsed, reason: safePresentationReason(parsed.reason) });
@@ -1077,9 +1087,14 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		}
 		const entry = { value: persistedValue, expiresAtSec };
 		this.#cache.set(key, entry);
-		if (key.startsWith("account_health:v1:source:")) {
-			this.#persistedSourceHealth[this.#presentationAuthority] = {
-				...(this.#persistedSourceHealth[this.#presentationAuthority] ?? {}),
+		const persisted = key.startsWith(SOURCE_HEALTH_CACHE_PREFIX)
+			? this.#persistedSourceHealth
+			: key.startsWith(SOURCE_USAGE_CACHE_PREFIX)
+				? this.#persistedSourceUsage
+				: undefined;
+		if (persisted) {
+			persisted[this.#presentationAuthority] = {
+				...(persisted[this.#presentationAuthority] ?? {}),
 				[key]: entry,
 			};
 			this.#queuePresentationWrite();

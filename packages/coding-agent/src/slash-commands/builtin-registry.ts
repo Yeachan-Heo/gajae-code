@@ -43,6 +43,7 @@ import { PROGRESS_COMMAND_ACP_DESCRIPTION } from "../progress/render-progress";
 import type { NotificationProvider } from "../sdk/bus/config";
 import type { AgentSession, ExactMcpStatusSnapshot, SessionMcpControlAction } from "../session/agent-session";
 import { computeCacheMissCostSummary, formatCacheMissSummaryLines } from "../session/cache-economics";
+import { clearContextForCommand } from "../session/context-clear";
 import { findOperatorMessage } from "../session/operator-error-message";
 import { formatProviderSessionImportSummary, runSessionImportCommand } from "../session-import";
 import {
@@ -2323,8 +2324,9 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		acpDescription: "Clear context while preserving this session ID",
 		handle: async (_command, runtime) => {
 			const beforeSessionId = runtime.session.sessionId;
-			await runtime.session.clearContext();
+			const { warning } = await clearContextForCommand(runtime.session);
 			await runtime.output(`Context cleared. Session preserved: ${beforeSessionId}`);
+			if (warning) await runtime.output(`Warning: ${warning}`);
 			return commandConsumed();
 		},
 		handleTui: async (_command, runtime) => {

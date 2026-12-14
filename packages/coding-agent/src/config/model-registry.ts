@@ -27,6 +27,7 @@ import {
 	isCodexGpt56Tier,
 	isKnownProvider,
 	isStoredApiKeyCredentialForProvider,
+	localInferenceDefaultBaseUrl,
 	type Model,
 	type ModelManagerOptions,
 	type ModelMaxTokensSource,
@@ -5968,6 +5969,8 @@ export class ModelRegistry {
 			}
 			const preservesExistingDescriptorEvidence =
 				(result.dynamicModelIds === undefined && !result.fetched && !result.stale) ||
+				// A provenance-matched cache hit can return dynamic IDs without a new probe.
+				(!result.fetched && !result.stale && !discoveryContextChanged && evidence?.fresh === true) ||
 				(result.stale && result.cacheFresh && result.cacheAuthoritative && evidence?.fresh === true) ||
 				(strategy === "offline" && result.dynamicModelIds === undefined && !discoveryContextChanged);
 			if (
@@ -6719,10 +6722,15 @@ export class ModelRegistry {
 			(provider === "commandcode-goat"
 				? providerPresets.find(preset => preset.id === provider)?.baseUrl
 				: undefined) ??
-			(provider === "lm-studio" || provider === "ollama"
+			(provider === "lm-studio" ||
+			provider === "ollama" ||
+			provider === "llama.cpp" ||
+			provider === "omlx" ||
+			provider === "rapid-mlx"
 				? this.#discoveryManager.providers.find(config => config.provider === provider)?.baseUrl
 				: undefined) ??
-			this.getProviderBaseUrl(provider)
+			this.getProviderBaseUrl(provider) ??
+			localInferenceDefaultBaseUrl(provider)
 		);
 	}
 
@@ -8493,17 +8501,54 @@ export class ModelRegistry {
 			return;
 		}
 		this.#runtimeProvidersBySource.delete(sourceId);
+		const clearedProviders = new Set<string>();
 		for (const providerName of sourceProviders) {
 			if (this.#runtimeProviderSourceByName.get(providerName) !== sourceId) {
 				continue;
 			}
 			this.#runtimeProviderSourceByName.delete(providerName);
 			this.#clearRuntimeProviderState(providerName);
+			clearedProviders.add(providerName);
 		}
-		this.#lastStaticLoadMtime = null;
-		this.#staticModelsLoaded = false;
-		this.#reloadStaticModels();
+		if ([...clearedProviders].some(providerName => this.#hasStaticProviderSource(providerName))) {
+			// The registration may have replaced or rebound catalog models; reload restores them.
+			this.#lastStaticLoadMtime = null;
+			this.#staticModelsLoaded = false;
+			this.#reloadStaticModels();
+		} else {
+			// A purely runtime provider owns every model it contributed. Dropping just those
+			// models keeps other providers' discovered models and discovery evidence, which a
+			// full static reload would reset. `createAgentSession` clears every active source,
+			// so a reload here dropped on-demand discoveries such as `agy` from the registry a
+			// subagent shares with its parent.
+			for (const providerName of clearedProviders) {
+				this.#customProviderApiKeys.delete(providerName);
+				this.#customProviderApiKeyEnvNames.delete(providerName);
+				this.#customProviderAuthHeaders.delete(providerName);
+				this.#providerWebSearchModes.delete(providerName);
+				this.#keylessProviders.delete(providerName);
+				this.#optionalAuthProviders.delete(providerName);
+				this.#credentiallessAuthFallbackProviders.delete(providerName);
+			}
+			this.#models = this.#models.filter(model => !clearedProviders.has(model.provider));
+			this.#rebuildProviderActivity();
+		}
 		this.#invalidateCanonicalIndex();
+	}
+
+	/**
+	 * Whether a provider (or the storage provider its credentials alias to) has catalog
+	 * models or config outside runtime registrations: bundled, models.yml, or discovery.
+	 */
+	#hasStaticProviderSource(provider: string): boolean {
+		const bundledProviders = new Set<string>(getBundledProviders());
+		return [provider, resolveOAuthStorageProvider(provider)].some(
+			candidate =>
+				isKnownProvider(candidate) ||
+				bundledProviders.has(candidate) ||
+				this.#configuredProviderIds.has(candidate) ||
+				this.#discoveryManager.providerIds().has(candidate),
+		);
 	}
 
 	/**

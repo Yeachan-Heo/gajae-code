@@ -1796,6 +1796,7 @@ export async function createSessionManager(
 				migrationPolicy,
 				sessionMemoryMode,
 				ownership,
+				activeSettings.getAgentDir(),
 				parsed.confine === true,
 			);
 		} catch (error) {

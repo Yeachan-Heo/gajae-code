@@ -436,6 +436,7 @@ describe("--confine session selection", () => {
 				"copy-retain",
 				"shadow",
 				undefined,
+				undefined,
 				true,
 			);
 			try {
@@ -515,6 +516,7 @@ describe("--confine session selection", () => {
 				undefined,
 				"copy-retain",
 				"off",
+				undefined,
 				undefined,
 				true,
 			);

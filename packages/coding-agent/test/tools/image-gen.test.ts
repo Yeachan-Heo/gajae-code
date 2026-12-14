@@ -67,7 +67,7 @@ afterEach(async () => {
 const MAX_IMAGE_BYTES = 35 * 1024 * 1024;
 
 /** Create a mock Settings that returns the given selector for modelRoles.image */
-function makeMockSettings(imageRoleSelector: string | undefined): Settings {
+function makeMockSettings(imageRoleSelector: string | string[] | undefined): Settings {
 	return {
 		getModelRole: (role: string) => (role === "image" ? imageRoleSelector : undefined),
 		get: (() => undefined) as unknown as Settings["get"],
@@ -1426,6 +1426,32 @@ describe("imageGenTool image transport capability enforcement", () => {
 });
 
 describe("imageGenTool modelRoles.image resolution", () => {
+	it("surfaces HTTP 503 from the first available image role model without trying the second", async () => {
+		const getApiKey = vi.fn(async (_model: Model) => "test-image-key");
+		const getApiKeyForProvider = vi.fn(async () => "test-image-key");
+		const requests: Array<{ url: string; model: string }> = [];
+		const fetchMock: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			requests.push({ url: input.toString(), model: JSON.parse(String(init?.body)).model });
+			return new Response(JSON.stringify({ error: { message: "Image provider unavailable" } }), {
+				status: 503,
+				headers: { "content-type": "application/json" },
+			});
+		}) as unknown as typeof fetch;
+		fetchMock.preconnect = originalFetch.preconnect;
+		global.fetch = fetchMock;
+		const ctx = makeOpenRouterCtx();
+		ctx.modelRegistry = makeMockRegistry({ getApiKey, getApiKeyForProvider }, [OPENROUTER_MODEL, OPENAI_MODEL]);
+		ctx.settings = makeMockSettings(["openrouter/google/gemini-3-pro-image-preview", "openai/gpt-5.5"]);
+
+		await expect(imageGenTool.execute("call-1", { subject: "a cat" }, undefined, ctx)).rejects.toThrow(
+			"OpenRouter image request failed (503): Image provider unavailable",
+		);
+		expect(requests).toEqual([{ url: "https://openrouter.ai/api/v1/chat/completions", model: OPENROUTER_MODEL.id }]);
+		expect(getApiKey).toHaveBeenCalledTimes(1);
+		expect(getApiKey.mock.calls[0]?.[0]).toBe(OPENROUTER_MODEL);
+		expect(getApiKeyForProvider).not.toHaveBeenCalled();
+	});
+
 	it("fails closed when the tool context has no session settings", async () => {
 		const ctx: CustomToolContext = {
 			sessionManager: {
