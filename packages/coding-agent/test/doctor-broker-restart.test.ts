@@ -3,7 +3,7 @@ import * as childProcess from "node:child_process";
 import * as fs from "node:fs/promises";
 import path from "node:path";
 import { FILE_LOCK_ORPHAN_TRANSITION_ADOPTION_AGE_MS, FileLockAcquireError } from "../src/config/file-lock";
-import { Broker } from "../src/sdk/broker/broker";
+import { Broker, clearStartupRestartIntent } from "../src/sdk/broker/broker";
 import { readBrokerExitRecord, readBrokerStartupExitRecord } from "../src/sdk/broker/broker-exit";
 import { launchAuthorizedBrokerSuccessor, oldOwnerConfirmedExited } from "../src/sdk/broker/daemon-entry";
 import type { BrokerDiscovery, BrokerRestartIntentWithIdentity } from "../src/sdk/broker/discovery";
@@ -46,6 +46,74 @@ describe("doctor broker restart protocol", () => {
 		await fs.mkdir(path.join(dir, "sdk"), { recursive: true });
 		await fs.writeFile(brokerRestartIntentPath(dir), "{");
 		await expect(readBrokerRestartIntent(dir)).rejects.toThrow("Malformed broker restart intent.");
+	});
+
+	it("proven startup owner clears only expired prepared intents or its exact committed request by file identity", async () => {
+		const dir = await trackedTemp.mkdtemp(path.join(process.env.TMPDIR ?? "/tmp", "gjc-doctor-stale-prepare-"));
+		const now = Date.now();
+		await fs.mkdir(path.join(dir, "sdk", "broker.lock"), { recursive: true });
+		await Bun.write(path.join(dir, "sdk", "broker.lock", "owner.json"), JSON.stringify({ ownerId: "fixture" }));
+		// Retain file authority without starting a broker, socket, or heartbeat timer.
+		const publication = await publishBrokerDiscovery(dir, {
+			version: 1,
+			protocolVersion: 3,
+			packageGeneration: "test",
+			ownerId: "fixture",
+			pid: process.pid,
+			host: "127.0.0.1",
+			port: 1,
+			url: "ws://127.0.0.1:1",
+			token: "fixture-token",
+			startedAt: now,
+			heartbeatAt: now,
+		});
+		const file = brokerRestartIntentPath(dir);
+		try {
+			for (const scenario of [
+				{ phase: "prepared", expiresAt: now - 1, restartRequestId: undefined, cleared: true },
+				{ phase: "prepared", expiresAt: now + 60_000, restartRequestId: "request", cleared: false },
+				{ phase: "committed", expiresAt: now - 1, restartRequestId: undefined, cleared: false },
+				{ phase: "committed", expiresAt: now + 60_000, restartRequestId: "other", cleared: false },
+				{ phase: "committed", expiresAt: now + 60_000, restartRequestId: "request", cleared: true },
+			]) {
+				await Bun.write(file, JSON.stringify({ requestId: "request", lease: "lease", ...scenario }));
+				await clearStartupRestartIntent(dir, publication, scenario.restartRequestId);
+				expect((await readBrokerRestartIntent(dir)) === null).toBe(scenario.cleared);
+			}
+
+			await Bun.write(
+				file,
+				JSON.stringify({ requestId: "stale", lease: "lease", phase: "prepared", expiresAt: now - 1 }),
+			);
+			const original = await readBrokerRestartIntent(dir);
+			expect(original).not.toBeNull();
+			let refused = false;
+			let observedIdentity: BrokerRestartIntentWithIdentity["identity"] | undefined;
+			await clearStartupRestartIntent(dir, {
+				async clearForeignRestartIntent(identity) {
+					observedIdentity = identity;
+					const replacement = `${file}.next`;
+					await Bun.write(
+						replacement,
+						JSON.stringify({
+							requestId: "replacement",
+							lease: "lease",
+							phase: "prepared",
+							expiresAt: now + 60_000,
+						}),
+					);
+					await fs.rename(replacement, file);
+					const cleared = await publication.clearForeignRestartIntent(identity);
+					refused = !cleared;
+					return cleared;
+				},
+			});
+			expect(observedIdentity).toEqual(original?.identity);
+			expect(refused).toBe(true);
+			expect((await readBrokerRestartIntent(dir))?.requestId).toBe("replacement");
+		} finally {
+			publication.close();
+		}
 	});
 
 	it("reads an intent cleared while it is being observed as absent", async () => {

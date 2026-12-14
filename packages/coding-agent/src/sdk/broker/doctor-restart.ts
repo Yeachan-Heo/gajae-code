@@ -9,7 +9,7 @@ import type {
 } from "./broker";
 import { launchAuthorizedBrokerSuccessor, oldOwnerConfirmedExited } from "./daemon-entry";
 import { type BrokerDiscovery, readBrokerDiscovery } from "./discovery";
-import { isBrokerAttachOnly } from "./ensure";
+import { isBrokerAttachOnly, withBrokerStartupLock } from "./ensure";
 
 export interface DoctorBrokerRestartOptions {
 	agentDir: string;
@@ -113,7 +113,20 @@ export async function prepareDoctorBrokerRestart(
 		deadlineAt: Date.now() + (options.deadlineMs ?? 30_000),
 		drain: options.drain,
 	};
-	return await restartRequest(client, "broker.prepare_restart", { ...input });
+	// Fence the drain even for an older owner. Once prepare replies, its durable
+	// reservation protects the commit without holding the fence across exit.
+	return withBrokerStartupLock(
+		options.agentDir,
+		async () => {
+			if (Date.now() >= input.deadlineAt)
+				return {
+					ok: false,
+					error: { code: "restart_expired", message: "restart deadline elapsed before prepare" },
+				};
+			return restartRequest(client, "broker.prepare_restart", { ...input });
+		},
+		{ deadlineAt: input.deadlineAt },
+	);
 }
 
 export async function commitDoctorBrokerRestart(
