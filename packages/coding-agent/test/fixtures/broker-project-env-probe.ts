@@ -1,0 +1,43 @@
+/**
+ * Runs in a directory with a project `.env`, like a gjc process there. Prints the environment it
+ * gives a broker it launches, and, after running a broker in this process (`gjc sdk broker run`),
+ * what that broker gives a session in the directory named by the first argument. The stand-in
+ * session host loads `@gajae-code/utils/env` as gjc does, and reports its environment before
+ * and after.
+ */
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import { getAgentDir } from "@gajae-code/utils/dirs";
+import "@gajae-code/utils/env";
+import { Broker } from "../../src/sdk/broker/broker";
+import { brokerSpawnEnvironmentForTest } from "../../src/sdk/broker/ensure";
+import { prepareSpawnChildHostLaunch, setLifecycleCommandResolverForTest } from "../../src/sdk/broker/lifecycle";
+import { resolveSdkInternalSpawnCommand } from "../../src/sdk/broker/runtime";
+import { createSpawnSubstrateProvider } from "../../src/sdk/broker/spawn-substrate";
+
+const [sessionCwd, host, output, brokerAgentDir = getAgentDir()] = process.argv.slice(2);
+if (!sessionCwd || !host || !output) throw new Error("usage: broker-project-env-probe <cwd> <host> <output>");
+const launched = brokerSpawnEnvironmentForTest(resolveSdkInternalSpawnCommand("broker-internal"));
+
+const broker = new Broker({ agentDir: brokerAgentDir });
+const spawned = prepareSpawnChildHostLaunch(broker, { cwd: sessionCwd }).inheritedEnv;
+// What the tmux command gets when this broker starts a session in tmux.
+let multiplexer: NodeJS.ProcessEnv = {};
+await createSpawnSubstrateProvider({
+	platform: "linux",
+	selectMultiplexer: () => "tmux",
+	launchManaged: (_spec, env) => {
+		multiplexer = env;
+		throw new Error("env probe done");
+	},
+}).launch({ childSessionId: "probe", cwd: path.resolve(sessionCwd), argv: ["probe"], inheritedEnv: spawned });
+setLifecycleCommandResolverForTest(broker, () => ({ file: process.execPath, args: ["--no-env-file", host, output] }));
+await broker.start();
+try {
+	await broker.handleRequest("session.create", { cwd: path.resolve(sessionCwd), readinessTimeoutMs: 10_000 }, "probe");
+} finally {
+	await broker.stop();
+}
+const session = JSON.parse(await fs.readFile(output, "utf8"));
+console.log(JSON.stringify({ launched, spawned, multiplexer, ...session }));
+process.exit(0);

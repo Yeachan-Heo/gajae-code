@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
+import { userFileEnvValue } from "@gajae-code/utils/env";
 import { canonicalEnvKey, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 
@@ -315,7 +316,8 @@ const startupTmuxCommandSnapshot = projectEnvSnapshot();
  * Operator override only. Bun has already copied the project dotenv into the
  * environment, so a value that matches `projectEnvSnapshot` — a static hit or
  * a dynamic declaration — must not select the binary. An operator value the
- * project does not declare is kept.
+ * project does not declare is kept, and so is one from the operator's own files,
+ * whatever the project declares.
  */
 function trustedTmuxCommand(env: NodeJS.ProcessEnv): string | undefined {
 	const raw = env[GJC_TMUX_COMMAND_ENV];
@@ -325,7 +327,7 @@ function trustedTmuxCommand(env: NodeJS.ProcessEnv): string | undefined {
 	const declared = snapshot.values[key];
 	const trimmed = raw.trim();
 	if (declared !== undefined && (snapshot.dynamic.has(key) || declared === raw || declared === trimmed)) {
-		return undefined;
+		if (trimmed !== userFileEnvValue(GJC_TMUX_COMMAND_ENV)?.trim()) return undefined;
 	}
 	return trimmed.length > 0 ? trimmed : undefined;
 }

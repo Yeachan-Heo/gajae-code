@@ -7,6 +7,7 @@ import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
 import { getProviderAuthDescriptor, listProviderAuthDescriptors } from "@gajae-code/ai/core";
 import { readModelCache } from "@gajae-code/ai/model-cache";
+import * as transport from "@gajae-code/ai/utils/loopback-transport";
 import type { ConfigFile } from "@gajae-code/coding-agent/config/config-file";
 import * as fileLock from "@gajae-code/coding-agent/config/file-lock";
 import { ModelRegistry, ModelsConfigFile } from "@gajae-code/coding-agent/config/model-registry";
@@ -31,6 +32,10 @@ const ENV_NAMES = [
 	"OLLAMA_BASE_URL",
 	"AZURE_OPENAI_BASE_URL",
 	"AZURE_OPENAI_RESOURCE_NAME",
+	"AZURE_OPENAI_API_KEY",
+	"SGLANG_API_KEY",
+	"SGLANG_BASE_URL",
+	"LLAMA_CPP_BASE_URL",
 	"VLLM_API_KEY",
 	"VLLM_BASE_URL",
 	"VLLM_REMOTE_KEY",
@@ -141,6 +146,67 @@ describe("SDK secure-local provider setup controls", () => {
 			const state = (await controls.execute("provider.endpoint.get", { provider })) as ProviderEndpointState;
 			expect(state.fields).toEqual(getProviderAuthDescriptor(provider).methods.endpoint!.fields);
 		}
+	});
+
+	describe("SDK credential origins", () => {
+		let authorization: AuthorizationControls;
+		beforeEach(() => {
+			useRealRefresh();
+			authorization = new AuthorizationControls(session);
+		});
+		afterEach(async () => {
+			await authorization.close();
+		});
+
+		it.each(["vllm", "sglang"])("binds a key after saving a remote %s endpoint", async provider => {
+			const origin = `https://${provider}.example.test`;
+			const values = { baseUrl: `${origin}/v1` };
+			await controls.execute("provider.endpoint.set", { provider, values });
+			expect((await models())[provider].auth).toBeUndefined();
+			await authorization.execute("auth.apiKey.store", { provider, key: "test-key" });
+			expect(auth.get(provider)).toMatchObject({ origin });
+			expect(await registry.getApiKeyForProvider(provider)).toBe("test-key");
+		});
+
+		it("distinguishes stored from configured after a confirmed move", async () => {
+			const provider = "azure-openai";
+			await controls.execute("provider.endpoint.set", { provider, values: { resourceName: "res-a" } });
+			await authorization.execute("auth.apiKey.store", { provider, key: "test-key" });
+			expect(await authorization.execute("auth.status", { provider })).toMatchObject({ configured: true });
+			const move = { provider, values: { resourceName: "res-b" } };
+			await expect(controls.execute("provider.endpoint.set", move)).rejects.toMatchObject({
+				code: "credential_rebind_required",
+			});
+			await controls.execute("provider.endpoint.set", { ...move, keepStoredKey: true });
+			expect(await registry.getApiKeyForProvider(provider)).toBeUndefined();
+			expect(await authorization.execute("auth.status", { provider })).toMatchObject({
+				configured: false,
+				stored: true,
+			});
+		});
+
+		it("requires a destination for key storage", async () => {
+			const provider = "azure-openai";
+			const error = { code: "credential_origin_required" };
+			await expect(authorization.execute("auth.apiKey.store", { provider, key: "test-key" })).rejects.toMatchObject(
+				error,
+			);
+			expect(auth.get(provider)).toBeUndefined();
+		});
+
+		it.each([
+			"llama.cpp",
+			"vllm",
+			"sglang",
+			"omlx",
+			"rapid-mlx",
+		])("binds to the advertised %s default", async provider => {
+			const state = (await controls.execute("provider.endpoint.get", { provider })) as ProviderEndpointState;
+			expect(state.source.baseUrl).toBe("default");
+			await authorization.execute("auth.apiKey.store", { provider, key: "test-key" });
+			expect(auth.get(provider)).toMatchObject({ origin: new URL(state.values.baseUrl!).origin });
+			expect(await registry.getApiKeyForProvider(provider)).toBe("test-key");
+		});
 	});
 
 	it("lists presets with endpoint, key and configuration state", async () => {
@@ -1350,6 +1416,26 @@ describe("SDK secure-local provider setup controls", () => {
 		});
 	});
 
+	it.each([
+		["vllm", "http://127.0.0.1:8000"],
+		["sglang", "http://127.0.0.1:30000"],
+	] as const)("uses the stored key for initial %s discovery at its default origin", async (provider, origin) => {
+		for (const cleanup of restore.splice(0).reverse()) cleanup();
+		const requests: string[] = [];
+		const discovery = spyOn(transport, "fetchDiscovery").mockImplementation(async (input, init) => {
+			const request = input instanceof Request ? input : undefined;
+			const sent = new Headers(request?.headers ?? init?.headers).get("authorization");
+			requests.push(`${request?.url ?? String(input)} ${sent ?? "-"}`);
+			return Response.json({ data: [] });
+		});
+		restore.push(() => discovery.mockRestore());
+		const key = `sk-${provider}-local`;
+		await new AuthorizationControls(session).execute("auth.apiKey.store", { provider, key });
+		expect(auth.get(provider)).toMatchObject({ origin });
+		await registry.refreshProvider(provider, "online");
+		expect(requests).toContain(`${origin}/v1/models Bearer ${key}`);
+	});
+
 	it("takes a remote vLLM address first and then binds a stored key to it", async () => {
 		for (const cleanup of restore.splice(0).reverse()) cleanup();
 		const remoteRequests: string[] = [];
@@ -1366,8 +1452,7 @@ describe("SDK secure-local provider setup controls", () => {
 		const remote = "https://gpu.example.test/v1";
 		const key = "sk-vllm-remote-key";
 		const store = () => authorization.execute("auth.apiKey.store", { provider: "vllm", key });
-		// A key is stored for the address in effect, and there is none yet.
-		await expect(store()).rejects.toThrow("Authorization operation failed");
+		expect(auth.get("vllm")).toBeUndefined();
 		expect(
 			await controls.execute("provider.endpoint.set", { provider: "vllm", values: { baseUrl: remote } }),
 		).toMatchObject({ saved: true });
