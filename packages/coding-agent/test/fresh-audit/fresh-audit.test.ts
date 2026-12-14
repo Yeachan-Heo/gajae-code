@@ -67,7 +67,7 @@ import {
 	ManagedSessionDescendantStore,
 } from "../../src/session/internal/managed-session-storage";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "../../src/session/messages";
-import { type CustomMessageEntry, SessionManager } from "../../src/session/session-manager";
+import { type CustomMessageEntry, SessionManager, SessionManagerTestHooks } from "../../src/session/session-manager";
 import { listActiveSkills, readVisibleSkillActiveState } from "../../src/skill-state/active-state";
 import {
 	BUILTIN_SLASH_COMMAND_DEFS,
@@ -4174,9 +4174,16 @@ describe("fresh-audit publication and sharing", () => {
 		expect(sessionManager.getSessionId()).toBe(source);
 	});
 
-	it.each([true, false])("checks JSON-escaped secrets in saved tool arguments (clipped: %s)", async clipped => {
+	it.each(["plain", "serialized", "field", "nested"])("checks saved tool arguments: %s", async scenario => {
 		const { session, sessionManager } = ctx;
 		const secret = 'TraceOnly"Canary-8Q1';
+		const clipped = scenario === "serialized";
+		const value =
+			scenario === "field"
+				? "x".repeat(590) + secret
+				: scenario === "nested"
+					? JSON.stringify({ data: JSON.stringify(secret) })
+					: secret;
 		await submit();
 		const msg = assistantWithTool();
 		msg.content = [
@@ -4184,7 +4191,7 @@ describe("fresh-audit publication and sharing", () => {
 				type: "toolCall",
 				id: "probe-find",
 				name: "find",
-				arguments: { paths: [secret, ...(clipped ? Array(4).fill("x".repeat(560)) : [])] },
+				arguments: { paths: [value, ...(clipped ? Array(4).fill("x".repeat(560)) : [])] },
 			},
 		];
 		sessionManager.appendMessage(msg);
@@ -4192,6 +4199,7 @@ describe("fresh-audit publication and sharing", () => {
 		const call = audit.record.bundle.trace.entries.find(entry => entry.kind === "tool_call" && entry.tool === "find");
 		if (call?.kind !== "tool_call") throw new Error("missing find trace");
 		expect(typeof call.arguments).toBe(clipped ? "string" : "object");
+		expect(Boolean(call.argumentsTruncated)).toBe(clipped || scenario === "field");
 		if (clipped) expect(call.arguments).toContain(JSON.stringify(secret));
 		Object.defineProperty(session, "secretObfuscator", {
 			value: new SecretObfuscator([{ type: "plain", content: secret }], randomBytes(32)),
@@ -4615,6 +4623,39 @@ describe("fresh-audit publication and sharing", () => {
 		expect(wire).toContain("Check the next clean session");
 		expect(wire).not.toContain(request);
 		expect(wire).not.toContain("Original user request(s), verbatim");
+	});
+
+	it("continues a seed-only bounded session in an explicit directory", async () => {
+		await submit();
+		const { session, sessionManager } = ctx;
+		const cwd = sessionManager.getCwd();
+		const profile = session.getSessionAgentDir();
+		const audit = await runFreshAudit(session);
+		const successor = await sdkModule.restartFromAuditArtifact(session, audit.artifact);
+		const file = session.sessionFile;
+		if (!successor || !file) throw new Error("missing saved successor");
+		await session.dispose();
+		const previous = SessionManagerTestHooks.eagerHydrationMaxBytesOverride;
+		SessionManagerTestHooks.eagerHydrationMaxBytesOverride = 1;
+		try {
+			const manager = await SessionManager.continueRecent(
+				cwd,
+				SessionManager.explicitDestination(path.dirname(file)),
+				undefined,
+				"copy-retain",
+				"enabled",
+				undefined,
+				profile,
+			);
+			try {
+				expect(manager.getSessionId()).toBe(successor.sessionId);
+				expect(JSON.stringify(manager.buildSessionContext().messages)).toContain(request);
+			} finally {
+				await manager.close();
+			}
+		} finally {
+			SessionManagerTestHooks.eagerHydrationMaxBytesOverride = previous;
+		}
 	});
 
 	it("seeds a clean session durably before successor hooks and carries the same request after moving and reopening", async () => {

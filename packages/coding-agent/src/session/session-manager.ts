@@ -26333,6 +26333,7 @@ export class SessionManager {
 	 * when the session it would continue is open for writing in another process.
 	 * @param cwd Working directory
 	 * @param sessionDir Optional session directory. If omitted, uses default (~/.gjc/agent/sessions/<encoded-cwd>/).
+	 * @param explicitProfileAgentDir Profile agent directory for restart seed validation with an explicit destination.
 	 */
 	static async continueRecent(
 		cwd: string,
@@ -26341,12 +26342,13 @@ export class SessionManager {
 		migrationPolicy: SessionDirectoryMigrationPolicy = "copy-retain",
 		sessionMemoryMode: SessionMemoryMode = "shadow",
 		ownership?: SessionOwnershipDecision,
+		explicitProfileAgentDir?: string,
 	): Promise<SessionManager> {
 		const owner = resolveSessionOwnership(ownership);
 		const destination = destinationFor(cwd, destinationInput, storage);
 		const dir = destination.directory;
 		const restartSeedAgentDir =
-			destination.kind === "managed" ? destination.securityContext.profileAgentDir : undefined;
+			destination.kind === "managed" ? destination.securityContext.profileAgentDir : explicitProfileAgentDir;
 		const boundedCandidate = (selectedSize: number | undefined): boolean =>
 			selectedSize !== undefined &&
 			selectedSize > eagerHydrationMaxBytes() &&

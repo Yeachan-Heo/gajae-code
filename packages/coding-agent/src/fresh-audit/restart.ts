@@ -450,18 +450,19 @@ function assertCopySafe(session: AgentSession, record: FreshAuditRecord): void {
 		const last = text.slice(start);
 		if (transcript(last) !== last) refuse();
 	}
-	function check(value: unknown, redact: (text: string) => string): void {
+	function check(value: unknown, redact: (text: string) => string, depth = 0): void {
+		if (depth > 64) refuse();
 		if (typeof value === "string") {
 			if (redact(value) !== value) refuse();
 			return;
 		}
 		if (!value || typeof value !== "object") return;
 		for (const [key, item] of Object.entries(value)) {
-			check(key, redact);
+			check(key, redact, depth + 1);
 			if (value === record.bundle && (key === "workspace" || key === "cwd")) {
 				// The stricter Git rules are for decorated repository data, not transcript text.
-				if (!bounded.withholdWorkspace) check(item, bounded);
-			} else check(item, redact);
+				if (!bounded.withholdWorkspace) check(item, bounded, depth + 1);
+			} else check(item, redact, depth + 1);
 		}
 	}
 	check(record, transcript);
