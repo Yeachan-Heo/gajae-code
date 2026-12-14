@@ -36,7 +36,7 @@ import {
 } from "../../src/fresh-audit/evidence";
 import { restartFromAudit, restartFromAuditArtifact } from "../../src/fresh-audit/restart";
 import { runNativeRalplanCommand } from "../../src/gjc-runtime/ralplan-runtime";
-import { modeStatePath } from "../../src/gjc-runtime/session-layout";
+import { activeSnapshotPath, modeStatePath } from "../../src/gjc-runtime/session-layout";
 import {
 	createUltragoalPlan,
 	getUltragoalStatus,
@@ -1884,7 +1884,10 @@ describe("fresh-audit publication and sharing", () => {
 	}
 
 	function view(choose: (options: string[]) => string | undefined | Promise<string | undefined>) {
-		return freshAuditCommandView(ctx, choose);
+		const tui = freshAuditCommandView(ctx, choose);
+		const pendingMessages = new Container();
+		tui.pendingMessagesContainer.clear.mockImplementation(() => pendingMessages.clear());
+		return { ...tui, pendingMessages };
 	}
 
 	function lastSkillPrompt() {
@@ -3132,6 +3135,149 @@ describe("fresh-audit publication and sharing", () => {
 		expect(JSON.stringify(mock.calls.at(-1)?.context.messages)).not.toContain(VERDICT.premise_assessment);
 	});
 
+	it.each(["throw", "replace"])("does not seed an unrelated identity after committed cleanup: %s", async scenario => {
+		await submit();
+		const { session, sessionManager } = ctx;
+		const sourceId = sessionManager.getSessionId();
+		await runFreshAudit(session);
+		let otherId: string | undefined;
+		const unregister = session.registerToolSessionTransitionCleanup(async () => {
+			unregister();
+			if (scenario === "throw") throw new Error("fixture: committed cleanup failed");
+			await sessionManager.newSession();
+			otherId = sessionManager.getSessionId();
+		});
+		await expect(sdkModule.restartFromAuditArtifact(session)).rejects.toThrow();
+		expect(restartSeeds(session)).toHaveLength(0);
+		if (scenario === "throw") expect(sessionManager.getSessionId()).toBe(sourceId);
+		else {
+			if (!otherId) throw new Error("replacement did not run");
+			expect(sessionManager.getSessionId()).toBe(otherId);
+			expect(JSON.stringify(session.messages)).not.toContain(request);
+		}
+	});
+
+	it("refuses an unstamped potentially live workflow but ignores an obsolete derived row", async () => {
+		await submit();
+		const { session, sessionManager } = ctx;
+		await runFreshAudit(session);
+		const id = sessionManager.getSessionId();
+		const file = activeSnapshotPath(sessionManager.getCwd(), id);
+		const snapshot = {
+			version: 1,
+			active: true,
+			skill: "ralplan",
+			phase: "critic",
+			session_id: id,
+			active_skills: [{ skill: "ralplan", phase: "critic", active: true, session_id: id }],
+		};
+		await Bun.write(file, JSON.stringify(snapshot));
+		await expect(sdkModule.restartFromAuditArtifact(session)).rejects.toThrow(/verify active workflows/);
+		expect(sessionManager.getSessionId()).toBe(id);
+		await Bun.write(file, JSON.stringify({ ...snapshot, state_revision: 1 }));
+		expect((await sdkModule.restartFromAuditArtifact(session))?.previousSessionId).toBe(id);
+	});
+
+	it.each([true, false])("binds the audited words across source reopen (edited: %s)", async edited => {
+		await submit();
+		const { session, sessionManager } = ctx;
+		const audit = await runFreshAudit(session);
+		await session.prompt("A later request does not replace the audited request");
+		const file = session.sessionFile;
+		if (!file) throw new Error("missing source");
+		const cwd = sessionManager.getCwd();
+		const settings = session.settings;
+		const id = sessionManager.getSessionId();
+		await session.dispose();
+		if (edited) {
+			const before = await sessionFileText(file);
+			const after = before
+				.split("\n")
+				.map(line =>
+					line && JSON.parse(line).message?.role === "user"
+						? line.replaceAll(request, "A substituted objective")
+						: line,
+				)
+				.join("\n");
+			expect(after).not.toBe(before);
+			await Bun.write(file, after);
+		}
+		const manager = await SessionManager.open(file, SessionManager.managedDestination(cwd, ctx.tempDir));
+		const { session: reopened } = await createLifecycleSession(cwd, settings, manager, ctx.tempDir);
+		try {
+			if (edited) expect(JSON.stringify(manager.getBranchForFidelity())).toContain("A substituted objective");
+			const restart = sdkModule.restartFromAuditArtifact(reopened, audit.artifact);
+			if (edited) {
+				await expect(restart).rejects.toThrow(/no longer matches/);
+				expect(manager.getSessionId()).toBe(id);
+			} else {
+				expect((await restart)?.previousSessionId).toBe(id);
+				expect(JSON.stringify(restartSeeds(reopened))).not.toContain("A later request");
+			}
+		} finally {
+			await reopened.dispose();
+		}
+	});
+
+	it("does not expand a masked seed past the transcript clipping boundary after key rotation", async () => {
+		const secret = `TOKEN-${"z".repeat(1018)}`;
+		const { session, sessionManager } = ctx;
+		const rotate = () =>
+			Object.defineProperty(session, "secretObfuscator", {
+				value: new SecretObfuscator([{ type: "plain", content: secret }], randomBytes(32)),
+				configurable: true,
+			});
+		rotate();
+		for (let i = 0; i < 2; i++) sessionManager.appendMessage(userMsg(secret.repeat(250)));
+		const audit = await runFreshAudit(session);
+		rotate();
+		const result = await sdkModule.restartFromAuditArtifact(session, audit.artifact);
+		if (!result) throw new Error("missing restart");
+		const file = session.sessionFile;
+		if (!file) throw new Error("missing successor");
+		await session.switchSession(file);
+		const seed = restartSeeds(session)[0];
+		expect(seed?.content).toContain(`Fresh-audit record: ${result.artifact}`);
+		expect(JSON.stringify(seed)).not.toContain("TOKEN-");
+		expect(JSON.stringify(seed)).not.toContain("z".repeat(64));
+	});
+
+	it.each(["skill", "user", "plain"])("keeps %s secrets masked in a reopened seed and its next audit", async kind => {
+		const secret = "CanarySkill123";
+		if (kind === "skill") await submitSkill(secret);
+		else await ctx.session.prompt(secret);
+		const { session, sessionManager } = ctx;
+		const makeMask = () =>
+			createSecretObfuscator([
+				kind === "plain"
+					? { type: "plain", content: secret }
+					: { type: "regex", content: `^${secret}$`, mode: "obfuscate" },
+			]);
+		Object.defineProperty(session, "secretObfuscator", { value: makeMask(), configurable: true });
+		const audit = await runFreshAudit(session);
+		expect(JSON.stringify(audit.record.bundle.userRequests)).not.toContain(secret);
+		await sdkModule.restartFromAuditArtifact(session, audit.artifact);
+		const file = session.sessionFile;
+		if (!file) throw new Error("missing successor");
+		const cwd = sessionManager.getCwd();
+		const settings = session.settings;
+		await session.dispose();
+		const manager = await SessionManager.open(file, SessionManager.managedDestination(cwd, ctx.tempDir));
+		const { session: reopened } = await createLifecycleSession(cwd, settings, manager, ctx.tempDir);
+		try {
+			Object.defineProperty(reopened, "secretObfuscator", { value: makeMask(), configurable: true });
+			mock.reset();
+			await reopened.prompt("Verify the result");
+			const next = await runFreshAudit(reopened);
+			expect(next.record.bundle.userRequests.entries[0]?.carried).toBe(true);
+			expect(JSON.stringify(mock.calls.map(call => call.context.messages))).not.toContain(secret);
+			expect(JSON.stringify(next.record)).not.toContain(secret);
+			expect(await sessionFileText(file)).not.toContain(secret);
+		} finally {
+			await reopened.dispose();
+		}
+	});
+
 	it("seeds a clean session durably before successor hooks and carries the same request after moving and reopening", async () => {
 		await submit(true);
 		const { session, sessionManager } = ctx;
@@ -3465,6 +3611,110 @@ describe("fresh-audit publication and sharing", () => {
 		expect(next.record.bundle.userRequests.entries).toEqual([
 			{ index: 1, text: "Only this new request is verifiable" },
 		]);
+	});
+
+	it("preserves the unrelated session's pending draft and tool when an audit restart is refused", async () => {
+		await submit();
+		setThemeInstance(await loadTestTheme());
+		const { session, sessionManager } = ctx;
+		const sourceId = sessionManager.getSessionId();
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const getPath = sessionManager.getArtifactPath.bind(sessionManager);
+		const tui = view(() => {
+			vi.spyOn(sessionManager, "getArtifactPath").mockImplementation(async id => {
+				const file = await getPath(id);
+				entered.resolve();
+				await release.promise;
+				return file;
+			});
+			return RESTART_CHOICE;
+		});
+		const command = tui.command.handleFreshAuditCommand("");
+		try {
+			expect(await Promise.race([entered.promise.then(() => true), command.then(() => false)])).toBe(true);
+			expect(await session.newSession()).toBe(true);
+			const otherId = sessionManager.getSessionId();
+			expect(otherId).not.toBe(sourceId);
+			const draft = "Draft queued in the unrelated session";
+			await sessionManager.saveDraft(draft);
+			tui.pendingMessages.addChild({ render: () => [draft], invalidate: () => {} });
+			const tool = new Spacer(1);
+			tui.pendingTools.set("unrelated-tool", tool);
+			release.resolve();
+			await command;
+
+			expect(tui.showWarning).toHaveBeenCalledWith(expect.stringMatching(/Restart from audit failed:.*session/i));
+			expect(tui.showError).not.toHaveBeenCalled();
+			expect(tui.chatContainer.clear).not.toHaveBeenCalled();
+			expect(tui.rebuildChatFromMessages).not.toHaveBeenCalled();
+			expect(tui.pendingMessages.render(80)).toEqual([draft]);
+			expect(tui.pendingTools.get("unrelated-tool")).toBe(tool);
+			expect(sessionManager.getSessionId()).toBe(otherId);
+			expect(await sessionManager.consumeDraft()).toBe(draft);
+			expect(restartSeeds(session)).toEqual([]);
+		} finally {
+			release.resolve();
+			await command;
+		}
+	});
+
+	it.each([
+		false,
+		true,
+	])("rebuilds an owned failed restart only while still current (switch during reload: %s)", async switchDuringReload => {
+		await submit();
+		setThemeInstance(await loadTestTheme());
+		const { session, sessionManager } = ctx;
+		const sourceId = sessionManager.getSessionId();
+		const publish = ManagedSessionDescendantStore.prototype.publishNoReplaceSync;
+		vi.spyOn(ManagedSessionDescendantStore.prototype, "publishNoReplaceSync").mockImplementation(function (
+			this: ManagedSessionDescendantStore,
+			...args
+		) {
+			if (/^[0-9a-f-]{36}\.json$/.test(args[0])) throw new Error("fixture: provenance write failed");
+			return publish.apply(this, args);
+		});
+		const tui = view(() => RESTART_CHOICE);
+		const reloading = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		tui.reloadTodos.mockImplementation(async () => {
+			reloading.resolve();
+			await release.promise;
+		});
+		const command = tui.command.handleFreshAuditCommand("");
+		try {
+			expect(await Promise.race([reloading.promise.then(() => true), command.then(() => false)])).toBe(true);
+			const successorId = sessionManager.getSessionId();
+			expect(successorId).not.toBe(sourceId);
+			expect(restartSeeds(session)).toHaveLength(1);
+			expect(tui.chatContainer.clear).toHaveBeenCalledTimes(1);
+			if (switchDuringReload) {
+				expect(await session.newSession()).toBe(true);
+				expect(sessionManager.getSessionId()).not.toBe(successorId);
+			}
+			const rendersBeforeRelease = tui.ui.requestRender.mock.calls.length;
+			release.resolve();
+			await command;
+
+			const message = expect.stringMatching(/Restart from audit failed:.*provenance write failed/);
+			if (switchDuringReload) {
+				expect(tui.ui.requestRender).toHaveBeenCalledTimes(rendersBeforeRelease);
+				expect(tui.rebuildChatFromMessages).not.toHaveBeenCalled();
+				expect(tui.showError).not.toHaveBeenCalled();
+				expect(tui.showWarning).toHaveBeenCalledWith(message);
+			} else {
+				expect(tui.rebuildChatFromMessages).toHaveBeenCalledWith("replace-identity");
+				expect(tui.showError).toHaveBeenCalledWith(message);
+				expect(tui.rebuildChatFromMessages.mock.invocationCallOrder[0]).toBeLessThan(
+					tui.showError.mock.invocationCallOrder[0],
+				);
+				expect(tui.showWarning).not.toHaveBeenCalled();
+			}
+		} finally {
+			release.resolve();
+			await command;
+		}
 	});
 
 	it.each(["REJECT", "OKAY"] as const)("only switches and rebuilds after choosing restart for %s", async verdict => {

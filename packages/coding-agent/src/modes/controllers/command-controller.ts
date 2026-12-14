@@ -23,7 +23,7 @@ import {
 	runFreshAudit,
 } from "../../fresh-audit/audit";
 import { FRESH_AUDIT_ENTRY_TYPE, type FreshAuditEntryData } from "../../fresh-audit/evidence";
-import { type RestartFromAuditResult, renderRestartReport, restartFromAudit } from "../../fresh-audit/restart";
+import { type RestartFromAuditResult, renderRestartReport, restartFromAuditWithOwner } from "../../fresh-audit/restart";
 import type { HindsightApi, HindsightSessionState } from "../../hindsight";
 import { BashExecutionComponent } from "../../modes/components/bash-execution";
 import { BorderedLoader } from "../../modes/components/bordered-loader";
@@ -1259,9 +1259,10 @@ export class CommandController {
 		options?: NewSessionOptions,
 		label: string | null = "New session started",
 		start: () => Promise<boolean> = () => this.ctx.session.newSession(options),
+		ownsView?: () => boolean,
 	): Promise<boolean> {
 		if (!(await start())) return false;
-		if (this.ctx.isStopped?.()) return false;
+		if (this.ctx.isStopped?.() || ownsView?.() === false) return false;
 		clearInteractiveActivityLoaders(this.ctx);
 
 		stopInteractiveActivityIndicator(this.ctx, { foregroundSettled: true });
@@ -1288,7 +1289,7 @@ export class CommandController {
 			this.ctx.chatContainer.addChild(new Text(`${theme.fg("accent", `${theme.status.success} ${label}`)}`, 1, 0));
 		}
 		await this.ctx.reloadTodos();
-		if (this.ctx.isStopped?.()) return false;
+		if (this.ctx.isStopped?.() || ownsView?.() === false) return false;
 		this.ctx.ui.requestRender();
 		return true;
 	}
@@ -1879,39 +1880,60 @@ export class CommandController {
 	}
 
 	async #restartFromAudit(session: InteractiveModeContext["session"], audit: FreshAuditResult): Promise<void> {
-		const isCurrent = (sessionId: string) =>
-			this.ctx.session === session && session.sessionManager.getSessionId() === sessionId;
+		const manager = session.sessionManager;
+		const isCurrent = (sessionId: string, generation: number) =>
+			this.ctx.session === session &&
+			session.sessionManager === manager &&
+			manager.getSessionId() === sessionId &&
+			manager.getSessionIdentityGeneration() === generation;
 		const previousSessionId = audit.record.sourceSessionId;
-		if (!isCurrent(previousSessionId)) {
-			this.ctx.showError("Restart from audit failed: the audited session is no longer active.");
+		const sourceGeneration = manager.getSessionIdentityGeneration();
+		const isCurrentSource = () => isCurrent(previousSessionId, sourceGeneration);
+		if (!isCurrentSource()) {
+			this.ctx.showWarning("Restart from audit failed: the audited session is no longer active.");
 			return;
 		}
+		let successor: { id: string; generation: number } | undefined;
+		const ownsSuccessor = () => successor !== undefined && isCurrent(successor.id, successor.generation);
 		let result: RestartFromAuditResult | undefined;
-		let failure: { message: string; sessionId: string } | undefined;
-		const switched = await this.#runNewSessionFlow(undefined, null, async () => {
-			try {
-				result = await restartFromAudit(session, audit.record, audit.artifact);
-			} catch (error) {
-				const message = error instanceof Error ? error.message : String(error);
-				const sessionId = session.sessionManager.getSessionId();
-				failure = { message: operatorErrorMessage(error, message), sessionId };
-				// An error after switching must not leave the old transcript on screen.
-				return this.ctx.session === session && sessionId !== previousSessionId;
-			}
-			return result !== undefined && isCurrent(result.sessionId);
-		});
+		let failure: string | undefined;
+		const switched = await this.#runNewSessionFlow(
+			undefined,
+			null,
+			async () => {
+				try {
+					result = await restartFromAuditWithOwner(session, audit.record, audit.artifact, id => {
+						successor = { id, generation: manager.getSessionIdentityGeneration() };
+					});
+					return result !== undefined;
+				} catch (error) {
+					const message = error instanceof Error ? error.message : String(error);
+					failure = `Restart from audit failed: ${operatorErrorMessage(error, message)}`;
+					// An error after our switch must not leave the old transcript on screen.
+					return ownsSuccessor();
+				}
+			},
+			ownsSuccessor,
+		);
 		if (this.ctx.isStopped?.()) return;
 		if (failure) {
+			const onSuccessor = ownsSuccessor();
 			// Report the error after rebuilding, since rebuilding clears the chat.
-			if (switched && isCurrent(failure.sessionId)) this.ctx.rebuildChatFromMessages("replace-identity");
-			this.ctx.showError(`Restart from audit failed: ${failure.message}`);
+			if (switched && onSuccessor) this.ctx.rebuildChatFromMessages("replace-identity");
+			// showError resets pending input, which may now belong to another session.
+			if (onSuccessor || isCurrentSource()) this.ctx.showError(failure);
+			else this.ctx.showWarning(failure);
 			return;
 		}
 		if (!result) {
-			this.ctx.showStatus("Restart from audit cancelled; current session is unchanged.");
+			this.ctx.showStatus(
+				isCurrentSource()
+					? "Restart from audit cancelled; current session is unchanged."
+					: "Restart from audit cancelled.",
+			);
 			return;
 		}
-		if (!isCurrent(result.sessionId)) {
+		if (!ownsSuccessor()) {
 			this.ctx.showStatus(`Restarted from audit in session ${result.sessionId}.`);
 			return;
 		}

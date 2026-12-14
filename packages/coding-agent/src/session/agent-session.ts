@@ -3229,10 +3229,17 @@ type SuccessorSessionAdmission = {
 type NewSessionAuditSeed = Pick<CustomMessage, "content" | "details">;
 type AuditSeedEntry = { id: string; parentId: string | null; timestamp: string };
 type SeedNewSessionFromAudit = (sendSeed: (seed: NewSessionAuditSeed) => Promise<AuditSeedEntry>) => Promise<void>;
+type AdoptedAuditSuccessor = {
+	manager: SessionManager;
+	assertCurrent: () => void;
+	seedFromAudit: SeedNewSessionFromAudit;
+};
 type AgentNewSessionOptions = NewSessionOptions & {
 	[freshAuditSeedTransition]?: {
 		/** Checks the source after the veto hook and again before adopting the prepared successor. */
 		beforeAuditSwitch?: () => Promise<void>;
+		/** Pins the adopted identity synchronously, before any post-adoption work can fail. */
+		onAdopted: () => void;
 		/** Seeds the committed successor before its switch hook can submit a turn. */
 		seedFromAudit: SeedNewSessionFromAudit;
 	};
@@ -23959,6 +23966,32 @@ export class AgentSession {
 
 	async #runNewSessionTransition(options?: AgentNewSessionOptions): Promise<boolean> {
 		const audit = options?.[freshAuditSeedTransition];
+		const adoptSuccessor = (
+			transcript: SessionManager,
+			prepared: PreparedNewSession,
+		): AdoptedAuditSuccessor | undefined => {
+			this.#commitPreparedSessionWithExactMcpBoundary(prepared);
+			if (!audit) {
+				this.#commitSessionTransition();
+				return undefined;
+			}
+			const generation = transcript.getSessionIdentityGeneration();
+			const assertCurrent = () => {
+				this.#assertSessionAdmissionOpen();
+				this.#assertRecoveryHydrationPromoted();
+				if (transcript !== this.sessionManager || generation !== transcript.getSessionIdentityGeneration()) {
+					throw new Error("The new session changed before restart from audit could finish seeding it.");
+				}
+			};
+			try {
+				audit.onAdopted();
+			} finally {
+				this.#commitSessionTransition();
+				this.#resetAdoptedAuditConversation();
+			}
+			assertCurrent();
+			return { manager: transcript, assertCurrent, seedFromAudit: audit.seedFromAudit };
+		};
 		const previousSessionFile = this.sessionFile;
 		const previousWorkflowGateSessionId = this.sessionId;
 		const selectionOnlyDiscoveredBuiltinToolNames = new Set(
@@ -24017,9 +24050,11 @@ export class AgentSession {
 			this.#rebindProviderSessionState(new Map());
 			this.#resetActiveSdkRunOwnership();
 			if (!options?.drop) await this.sessionManager.flushBeforeLeaving();
-			const noLeasePreviousSessionIdentity = this.sessionManager.getSessionId();
-			const noLeasePreviousSessionFile = this.sessionManager.getSessionFile();
-			const prepared = await this.sessionManager.prepareNewSession(options);
+			const transcript = this.sessionManager;
+			const noLeasePreviousSessionIdentity = transcript.getSessionId();
+			const noLeasePreviousSessionFile = transcript.getSessionFile();
+			const prepared = await transcript.prepareNewSession(options);
+			let auditSuccessor: AdoptedAuditSuccessor | undefined;
 			let exactRetirement: PreparedExactMcpRetirement | undefined;
 			try {
 				// Last fallible gate while public getters still show the predecessor (#3138).
@@ -24032,25 +24067,28 @@ export class AgentSession {
 				}
 				if (exactRetirement && !exactRetirement.canCommit())
 					throw new Error("Exact MCP control retirement changed before session adoption");
-				this.#commitPreparedSessionWithExactMcpBoundary(prepared);
-				this.#commitSessionTransition();
+				auditSuccessor = adoptSuccessor(transcript, prepared);
 				// The predecessor's queued work is settled and dropped only now: a /new refused before this
 				// point keeps the predecessor, its todos and its executable queues, and a retry carries them
 				// (#3138). Nothing is reported removed that may still run.
-				this.#dropQueuedWorkForSessionTransition();
+				if (!auditSuccessor) this.#dropQueuedWorkForSessionTransition();
 				await exactRetirement?.commit();
+				auditSuccessor?.assertCurrent();
 				// Endpoint identity committed to the successor: re-register the
 				// manager so post-transition lineage bindings resolve and owned
 				// aborts classify in the successor session (review thread P1).
 				this.#rekeyJobManagerForSessionIdentity(noLeasePreviousSessionIdentity, noLeasePreviousSessionFile);
 				await this.#runToolSessionTransitionCleanups();
+				auditSuccessor?.assertCurrent();
 			} catch (error) {
 				await exactRetirement?.abort();
-				throw await discardPreparedNewSessionAfterFailure(this.sessionManager, prepared, error);
+				throw await discardPreparedNewSessionAfterFailure(transcript, prepared, error);
 			}
-			this.agent.reset();
-			this.setTodoPhases([]);
-			this.#syncAgentSessionId();
+			if (!auditSuccessor) {
+				this.agent.reset();
+				this.setTodoPhases([]);
+				this.#syncAgentSessionId();
+			}
 			this.#bindWorkflowGateEmitter(previousWorkflowGateSessionId);
 			this.#rekeyHindsightMemoryForCurrentSessionId();
 			this.#resetHindsightConversationTrackingIfHindsight();
@@ -24062,7 +24100,7 @@ export class AgentSession {
 			await this.#initializeNewSessionState(
 				nextDiscoverySessionNonMCPToolNames,
 				previousSessionFile,
-				audit?.seedFromAudit,
+				auditSuccessor,
 			);
 			if (options?.drop && previousSessionFile) {
 				try {
@@ -24117,7 +24155,9 @@ export class AgentSession {
 			if (!(await manager.cancelAndSettleOwnerJobs(ownerId))) {
 				throw new Error("Owned async jobs did not settle before session replacement.");
 			}
-			const prepared = await this.sessionManager.prepareNewSession(options);
+			const transcript = this.sessionManager;
+			const prepared = await transcript.prepareNewSession(options);
+			let auditSuccessor: AdoptedAuditSuccessor | undefined;
 			let exactRetirement: PreparedExactMcpRetirement | undefined;
 			try {
 				// Last fallible gate while public getters still show the predecessor (#3138).
@@ -24130,26 +24170,29 @@ export class AgentSession {
 				}
 				if (exactRetirement && !exactRetirement.canCommit())
 					throw new Error("Exact MCP control retirement changed before session adoption");
-				this.#commitPreparedSessionWithExactMcpBoundary(prepared);
-				this.#commitSessionTransition();
+				auditSuccessor = adoptSuccessor(transcript, prepared);
 				await exactRetirement?.commit();
+				auditSuccessor?.assertCurrent();
 				// Endpoint identity committed to the successor: re-register the
 				// manager so post-transition lineage bindings resolve and owned
 				// aborts classify in the successor session (review thread P1).
 				this.#rekeyJobManagerForSessionIdentity(previousSessionIdentity, previousSessionIdentityFile);
 				await this.#runToolSessionTransitionCleanups();
+				auditSuccessor?.assertCurrent();
 			} catch (error) {
 				await exactRetirement?.abort();
-				throw await discardPreparedNewSessionAfterFailure(this.sessionManager, prepared, error);
+				throw await discardPreparedNewSessionAfterFailure(transcript, prepared, error);
 			}
-			this.#disconnectFromAgent();
-			this.#closeAllProviderSessions("new session");
-			this.#rebindProviderSessionState(new Map());
-			this.#dropQueuedWorkForSessionTransition();
-			this.#resetActiveSdkRunOwnership();
-			this.agent.reset();
-			this.setTodoPhases([]);
-			this.#syncAgentSessionId();
+			if (!auditSuccessor) {
+				this.#disconnectFromAgent();
+				this.#closeAllProviderSessions("new session");
+				this.#rebindProviderSessionState(new Map());
+				this.#dropQueuedWorkForSessionTransition();
+				this.#resetActiveSdkRunOwnership();
+				this.agent.reset();
+				this.setTodoPhases([]);
+				this.#syncAgentSessionId();
+			}
 			this.#bindWorkflowGateEmitter(previousWorkflowGateSessionId);
 			this.#rekeyHindsightMemoryForCurrentSessionId();
 			this.#resetHindsightConversationTrackingIfHindsight();
@@ -24161,7 +24204,7 @@ export class AgentSession {
 			await this.#initializeNewSessionState(
 				nextDiscoverySessionNonMCPToolNames,
 				previousSessionFile,
-				audit?.seedFromAudit,
+				auditSuccessor,
 			);
 			if (options?.drop && previousSessionFile) {
 				try {
@@ -24182,10 +24225,34 @@ export class AgentSession {
 		}
 	}
 
+	#resetAdoptedAuditConversation(): void {
+		// Identity has moved. Never leave predecessor messages or executable work in the live successor,
+		// even when a later cleanup rejects and the caller cannot restore the predecessor.
+		const queued = this.#queuedMessagesForSessionTransition();
+		this.agent.reset();
+		this.#steeringMessages = [];
+		this.#followUpMessages = [];
+		this.#pendingNextTurnMessages = [];
+		this.#deferredSdkFollowUps = [];
+		this.#pendingBackgroundExchanges = [];
+		this.#admittedBackgroundExchanges = [];
+		this.#scheduledHiddenNextTurnGeneration = undefined;
+		this.#deferredAutoContinueDuringTransition = undefined;
+		this.#terminalizeQueuedSdkWorkForSessionTransition(queued);
+		this.#disconnectFromAgent();
+		this.#closeAllProviderSessions("restart from audit");
+		this.#rebindProviderSessionState(new Map());
+		this.#resetActiveSdkRunOwnership();
+		this.#retirePredecessorAwaitedWork();
+		this.#dropUnsavedDeferredResultsAtCommit();
+		this.setTodoPhases([]);
+		this.#syncAgentSessionId();
+	}
+
 	async #initializeNewSessionState(
 		nextDiscoverySessionNonMCPToolNames: string[] | undefined,
 		previousSessionFile: string | undefined,
-		seedFromAudit: SeedNewSessionFromAudit | undefined,
+		auditSuccessor: AdoptedAuditSuccessor | undefined,
 	): Promise<void> {
 		// The successor session must not inherit the predecessor's profile marker
 		// or its runtime role overrides; a durable `modelProfile.default` is
@@ -24247,6 +24314,7 @@ export class AgentSession {
 					persistMCPSelection: false,
 					nextSelectedDiscoveredBuiltinToolNames: [],
 				});
+				auditSuccessor?.assertCurrent();
 			} else {
 			}
 		}
@@ -24254,9 +24322,13 @@ export class AgentSession {
 		this.#planReferenceSent = false;
 		this.#planReferencePath = "local://PLAN.md";
 		await this.#syncCommittedSuccessorDelegation();
+		auditSuccessor?.assertCurrent();
 		this.#reconnectToAgent();
 		this.#resetIrcRosterDeliveryState();
-		if (seedFromAudit) await this.#seedCommittedAuditSuccessor(seedFromAudit);
+		if (auditSuccessor) {
+			await this.#seedCommittedAuditSuccessor(auditSuccessor);
+			auditSuccessor.assertCurrent();
+		}
 		if (this.#extensionRunner) {
 			await this.#runCommittedSuccessorHook(() =>
 				this.#extensionRunner!.emit({
@@ -24269,22 +24341,14 @@ export class AgentSession {
 		}
 	}
 
-	async #seedCommittedAuditSuccessor(seedFromAudit: SeedNewSessionFromAudit): Promise<void> {
-		const manager = this.sessionManager;
-		const generation = manager.getSessionIdentityGeneration();
+	async #seedCommittedAuditSuccessor({ manager, assertCurrent, seedFromAudit }: AdoptedAuditSuccessor): Promise<void> {
+		assertCurrent();
 		if (!manager.getSessionFile()) throw new Error("Restart from audit requires a persisted successor session.");
-		const assertSuccessor = () => {
-			this.#assertSessionAdmissionOpen();
-			this.#assertRecoveryHydrationPromoted();
-			if (manager !== this.sessionManager || generation !== manager.getSessionIdentityGeneration()) {
-				throw new Error("The new session changed before restart from audit could finish seeding it.");
-			}
-		};
 		let available = true;
 		let pendingSeed: Promise<AuditSeedEntry> | undefined;
 		let message: CustomMessage | undefined;
 		const persistSeed = async ({ content, details }: NewSessionAuditSeed): Promise<AuditSeedEntry> => {
-			assertSuccessor();
+			assertCurrent();
 			const cleanLiveContext = !this.isStreaming && this.agent.state.messages.length === 0;
 			if (!cleanLiveContext || manager.buildSessionContext().messages.length !== 0) {
 				throw new Error("Restart from audit must seed the new session before any conversation messages.");
@@ -24293,8 +24357,9 @@ export class AgentSession {
 			const entry = manager.getEntry(id);
 			if (entry?.type !== "custom_message") throw new Error("The restart from audit seed was not appended.");
 			await manager.ensureOnDisk();
+			assertCurrent();
 			await manager.flush();
-			assertSuccessor();
+			assertCurrent();
 			message = {
 				role: "custom",
 				customType: entry.customType,
@@ -24326,7 +24391,7 @@ export class AgentSession {
 		}
 		await pendingSeed;
 		if (!message) throw new Error("The new session did not receive its audit seed.");
-		assertSuccessor();
+		assertCurrent();
 		// The callback can bind durable provenance before the seed or hook reaches the model.
 		this.agent.appendMessage(message);
 	}

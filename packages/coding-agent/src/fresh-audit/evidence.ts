@@ -616,8 +616,8 @@ export function extractEveryUserRequest(
  */
 export function extractUserRequests(
 	entries: readonly SessionEntry[],
-	recordedSeeds?: ReadonlySet<string>,
 	redact?: FreshAuditRedactor,
+	recordedSeeds?: ReadonlySet<string>,
 ): ExtractedUserRequests {
 	const extracted = collectUserRequests(entries, recordedSeeds, redact);
 	const all = extracted.entries;
@@ -2107,6 +2107,13 @@ function sectionHashInput(value: unknown): string {
 	return canonicalJson(value).replace(SECRET_PLACEHOLDER, "#GJC1_secret#");
 }
 
+/** Compare masked request text across process keys. Only the saved masked text may be carried. */
+export function sameMaskedRequestText(saved: string, current: string): boolean {
+	return (
+		saved === current || (saved.length === current.length && sectionHashInput(saved) === sectionHashInput(current))
+	);
+}
+
 export function hashWorkspaceState(workspace: FreshAuditWorkspaceState): string {
 	return sha256Hex(sectionHashInput(workspace));
 }
@@ -2204,7 +2211,7 @@ export async function collectEvidenceBundle(options: {
 	const { userRequests, attachments } = await resolveUserRequestImages(
 		// Select by original labels and provenance, so a masked image reference
 		// cannot lose its attachment and bypass the critic's masking refusal.
-		extractUserRequests(options.entries, options.recordedSeeds, redact),
+		extractUserRequests(options.entries, redact, options.recordedSeeds),
 		options.images,
 		options.knownImages,
 	);

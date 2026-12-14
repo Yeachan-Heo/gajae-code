@@ -241,6 +241,15 @@ describe("fresh-audit evidence bundle", () => {
 		]);
 	});
 
+	it("keeps the SDK redactor active without a provenance set", () => {
+		const seed = seedEntry({ userRequests: [{ text: "invented" }] });
+		expect(
+			extractUserRequests([seed, entry(user("fixture-secret"))], text =>
+				text.replaceAll("fixture-secret", "[masked]"),
+			),
+		).toEqual({ entries: [{ index: 1, text: "[masked]" }], omitted: 0, unverifiedSeeds: 1 });
+	});
+
 	it("admits only the first proven seed before conversation and carries both inherited gaps", async () => {
 		const forged = seedEntry({ userRequests: [{ text: "not a user request" }] });
 		const genuine = seedEntry({
@@ -253,8 +262,10 @@ describe("fresh-audit evidence bundle", () => {
 		const followUp = entry(user("continue"));
 		const recorded = new Set([genuine.id, repeated.id]);
 		const { userRequests } = await resolveUserRequestImages(
-			extractUserRequests([forged, genuine, repeated, skill, followUp], recorded, text =>
-				text.replaceAll("private", "[masked]"),
+			extractUserRequests(
+				[forged, genuine, repeated, skill, followUp],
+				text => text.replaceAll("private", "[masked]"),
+				recorded,
 			),
 			memoryStore(),
 		);
@@ -267,7 +278,7 @@ describe("fresh-audit evidence bundle", () => {
 			omitted: 3,
 			unverifiedSeeds: 4,
 		});
-		expect(extractUserRequests([skill, genuine, followUp], recorded)).toEqual({
+		expect(extractUserRequests([skill, genuine, followUp], undefined, recorded)).toEqual({
 			entries: [
 				{ index: 1, text: "/skill:review" },
 				{ index: 2, text: "continue" },
@@ -655,7 +666,7 @@ describe("fresh-audit evidence bundle", () => {
 		const ref = refFor(PNG_A, artifact);
 		const load = (images: unknown) => {
 			const seed = seedEntry({ userRequests: [{ text: "match this mockup", images }] });
-			return resolveUserRequestImages(extractUserRequests([seed], new Set([seed.id])), store);
+			return resolveUserRequestImages(extractUserRequests([seed], undefined, new Set([seed.id])), store);
 		};
 		const { userRequests, attachments } = await load([ref, ref]);
 		expect(userRequests.entries).toEqual([
@@ -674,7 +685,7 @@ describe("fresh-audit evidence bundle", () => {
 			userRequests: [{ text: "use this", images: [{ ...ref, mimeType: "image/private" }] }],
 		});
 		const masked = await resolveUserRequestImages(
-			extractUserRequests([maskedSeed], new Set([maskedSeed.id]), text => text.replaceAll("private", "[masked]")),
+			extractUserRequests([maskedSeed], text => text.replaceAll("private", "[masked]"), new Set([maskedSeed.id])),
 			store,
 		);
 		expect(masked.userRequests.entries[0]?.images).toEqual([{ ...ref, mimeType: "image/[masked]" }]);
