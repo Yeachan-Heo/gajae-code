@@ -3,6 +3,31 @@ import { MockModel } from "@gajae-code/ai/providers/mock";
 import { Agent } from "../src/agent";
 import { AppendOnlyContextManager } from "../src/append-only-context";
 
+// bun packages/agent/bench/runtime-turns.ts --check
+// Fresh processes keep the parent runner's heap and warmup out of each sample.
+if (process.argv.includes("--check")) {
+	for (const mixed of [false, true]) {
+		const times: number[] = [];
+		const rss: number[] = [];
+		for (let i = 0; i < 5; i++) {
+			const child = Bun.spawnSync([process.execPath, import.meta.path, ...(mixed ? ["--mixed"] : [])]);
+			if (child.exitCode !== 0) throw new Error(`Benchmark failed: ${child.stderr.toString()}`);
+			const row = JSON.parse(child.stdout.toString());
+			if (row.mixed !== mixed || row.turns !== 100 || row.history !== 2200 || row.log !== 2199 ||
+				!Number.isFinite(row.elapsedMs) || row.elapsedMs <= 0 || !Number.isSafeInteger(row.after.rss) || row.after.rss <= 0) {
+				throw new Error("Invalid runtime sample");
+			}
+			times.push(row.elapsedMs);
+			rss.push(row.after.rss);
+		}
+		const elapsedMs = times.sort((a,b)=>a-b)[2]!;
+		const rssBytes = rss.sort((a,b)=>a-b)[2]!;
+		console.log(JSON.stringify({mixed, runs: times.length, medianMs: elapsedMs, medianRssBytes: rssBytes}));
+		if (!mixed && (elapsedMs > 65 || rssBytes > 150_000_000)) process.exitCode = 1;
+	}
+	process.exit(process.exitCode || 0);
+}
+
 // Measure a seeded child session without network waits or accumulating mock call records.
 const mixed = process.argv.includes("--mixed");
 const seed = Array.from({length:2000},(_,timestamp):Message=>{
