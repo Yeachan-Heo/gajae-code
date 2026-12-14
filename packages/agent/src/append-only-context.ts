@@ -17,6 +17,7 @@
 import type { Context, Message, Tool } from "@gajae-code/ai";
 import { carryThinkingPrefixInvalidated } from "@gajae-code/ai/core";
 import { normalizeTools } from "./agent-loop";
+import { seedDigest, snapshotSeedMessage } from "./seed-snapshot";
 import type { AgentContext } from "./types";
 
 // ---------------------------------------------------------------------------
@@ -265,15 +266,18 @@ export class AppendOnlyContextManager {
 	 */
 	syncMessages(normalizedMessages: any[]): void {
 		const seededPrefixLength = this.#seededPrefixCount;
-		const includesSeedPrefix =
-			seededPrefixLength > 0 &&
-			normalizedMessages.length >= seededPrefixLength &&
-			this.#rangeHashesEqual(normalizedMessages, this.log.entries(), seededPrefixLength);
-		const messagesToSync =
-			seededPrefixLength > 0 && !includesSeedPrefix
-				? [...this.log.entries().slice(0, seededPrefixLength), ...normalizedMessages]
-				: normalizedMessages;
-		const hashes = this.#hashRange(messagesToSync, 0, messagesToSync.length);
+		// Recheck mutable inputs on every sync. Only owned immutable snapshots
+		// can reuse digests across turns, including when a fork inherits a fork.
+		let messagesToSync = normalizedMessages;
+		let hashes = this.#hashRange(normalizedMessages, 0, normalizedMessages.length);
+		if (seededPrefixLength > 0) {
+			const entries = this.log.entries();
+			const seedHashes = this.#hashRange(entries, 0, seededPrefixLength);
+			if (seedHashes.some((hash, index) => hashes[index] !== hash)) {
+				messagesToSync = entries.slice(0, seededPrefixLength).concat(normalizedMessages);
+				hashes = seedHashes.concat(hashes);
+			}
+		}
 
 		// Detect in-place rewrites of already-synced messages via per-message content
 		// hashes (no retained full serialized-history string; F5).
@@ -306,20 +310,20 @@ export class AppendOnlyContextManager {
 			this.#syncedHashes = [];
 		}
 
-		const newMsgs = messagesToSync.slice(this.#lastSyncCount);
-		for (const msg of newMsgs) {
-			this.log.append(cloneMessage(msg));
+		for (let index = this.#lastSyncCount; index < messagesToSync.length; index++) {
+			this.log.append(cloneMessage(messagesToSync[index]));
 		}
 
 		this.#lastSyncCount = messagesToSync.length;
 		this.#syncedHashes = hashes;
 	}
 
+	/** Detach mutable inputs; inherited seed entries are deeply immutable and shareable. */
 	seedNormalizedMessages(messages: readonly Message[], options?: { reset?: boolean }): void {
 		if (this.log.length > 0 && options?.reset !== true) {
 			throw new Error("AppendOnlyContextManager.seedNormalizedMessages() cannot seed a non-empty log without reset");
 		}
-		const clonedMessages = messages.map(message => cloneMessage(message));
+		const clonedMessages = messages.map(snapshotSeedMessage);
 		this.log.clear();
 		this.log.extend(clonedMessages);
 		this.#lastSyncCount = clonedMessages.length;
@@ -377,21 +381,13 @@ export class AppendOnlyContextManager {
 	}
 
 	#hashMessage(message: unknown): number | bigint {
-		return hashSource(JSON.stringify(message) ?? "null");
+		return seedDigest(message as Message)?.sync ?? hashSource(JSON.stringify(message) ?? "null");
 	}
 
 	#hashRange(messages: readonly unknown[], start: number, end: number): (number | bigint)[] {
 		const out: (number | bigint)[] = [];
 		for (let i = start; i < end; i++) out.push(this.#hashMessage(messages[i]));
 		return out;
-	}
-
-	/** True when the first `count` messages of `a` and `b` are content-equal by per-message hash. */
-	#rangeHashesEqual(a: readonly unknown[], b: readonly unknown[], count: number): boolean {
-		for (let i = 0; i < count; i++) {
-			if (this.#hashMessage(a[i]) !== this.#hashMessage(b[i])) return false;
-		}
-		return true;
 	}
 
 	/** True when any of the first `count` already-synced messages changed content (in-place rewrite). */
@@ -406,7 +402,11 @@ export class AppendOnlyContextManager {
 	/** F9: reset the log to a new provider-visible baseline after seeded compaction/rebase. */
 	#rebaseToBaseline(messages: readonly unknown[], hashes: (number | bigint)[], seededPrefixCount: number): void {
 		this.log.clear();
-		this.log.extend(messages.map(message => cloneMessage(message)));
+		this.log.extend(
+			messages.map((message, index) =>
+				index < seededPrefixCount ? snapshotSeedMessage(message as Message) : cloneMessage(message),
+			),
+		);
 		this.#lastSyncCount = messages.length;
 		this.#seededPrefixCount = seededPrefixCount;
 		this.#syncedHashes = hashes;

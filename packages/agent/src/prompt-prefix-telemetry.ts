@@ -9,6 +9,7 @@
  */
 
 import type { Context, Message, Model, PromptPrefixChange, PromptPrefixTelemetry } from "@gajae-code/ai";
+import { seedDigest } from "./seed-snapshot";
 
 /**
  * Per-call request options that provider adapters use when serializing the
@@ -26,7 +27,7 @@ interface PromptPrefixObservation {
 	optionsHash: bigint;
 	systemHash: bigint;
 	toolsHash: bigint;
-	messageHashes: bigint[];
+	messageHashes: BigUint64Array;
 	messageRoles: Message["role"][];
 }
 
@@ -75,9 +76,15 @@ export class PromptPrefixTracker {
 			optionsHash: hashJson([options.toolChoice ?? null, options.reasoning ?? null, options.serviceTier ?? null]),
 			systemHash: hashJson(context.systemPrompt ?? []),
 			toolsHash: hashJson(context.tools ?? []),
-			messageHashes: context.messages.map(hashJson),
-			messageRoles: context.messages.map(message => message.role),
+			// xxHash64 is unsigned; retain eight bytes per digest rather than boxed bigints.
+			messageHashes: new BigUint64Array(context.messages.length),
+			messageRoles: new Array<Message["role"]>(context.messages.length),
 		};
+		for (let index = 0; index < current.messageHashes.length; index++) {
+			const message = context.messages[index];
+			current.messageHashes[index] = seedDigest(message)?.telemetry ?? hashJson(message);
+			current.messageRoles[index] = message.role;
+		}
 		const previous = this.#previous;
 		this.#previous = current;
 

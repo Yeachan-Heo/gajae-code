@@ -9,10 +9,60 @@ function makeContext(): AgentContext {
 	return { systemPrompt: ["sys"], messages: [], tools: [] };
 }
 const msg = (content: string, role: Message["role"] = "user"): Message => ({ role, content }) as Message;
+const blocks = (text: string) => [{ type: "text" as const, text }];
+const nestedMsg = (text: string) => ({ role: "user" as const, content: blocks(text), timestamp: 1 });
 const contents = (mgr: AppendOnlyContextManager): unknown[] =>
 	mgr.build(makeContext(), BUILD_OPTS).messages.map(m => m.content);
 
 describe("AppendOnlyContextManager seeded-fork rebase (W4 / F9)", () => {
+	it("shares immutable snapshots between generations without freezing caller data", () => {
+		const source = nestedMsg("inherited");
+		const parent = AppendOnlyContextManager.forkFromSeed({ messages: [source], options: BUILD_OPTS });
+		const child = AppendOnlyContextManager.forkFromSeed({ messages: parent.log.entries(), options: BUILD_OPTS });
+		const inherited = child.log.entries()[0]!;
+		expect(inherited).toBe(parent.log.entries()[0]);
+		expect(Object.isFrozen(inherited)).toBe(true);
+		expect(Object.isFrozen(inherited.content)).toBe(true);
+		expect(Object.isFrozen(inherited.content[0])).toBe(true);
+		source.content[0]!.text = "changed";
+		expect(contents(child)).toEqual([blocks("inherited")]);
+	});
+
+	it("preserves both forks' inherited messages when the shared seed is edited after forking", () => {
+		const source = nestedMsg("original");
+		const seed = { messages: [source], options: BUILD_OPTS };
+		const left = AppendOnlyContextManager.forkFromSeed(seed);
+		const right = AppendOnlyContextManager.forkFromSeed(seed);
+
+		source.content[0]!.text = "edited at source";
+		left.syncMessages([nestedMsg("original"), msg("left")]);
+		right.syncMessages([msg("right")]);
+		expect(contents(left)).toEqual([blocks("original"), "left"]);
+		expect(contents(right)).toEqual([blocks("original"), "right"]);
+	});
+
+	it("applies in-place child edits only to the fork that resyncs the same message object", () => {
+		const seed = { messages: [nestedMsg("seed")], options: BUILD_OPTS };
+		const left = AppendOnlyContextManager.forkFromSeed(seed);
+		const right = AppendOnlyContextManager.forkFromSeed(seed);
+		const child = nestedMsg("draft");
+		const history = [child];
+		left.syncMessages(history);
+		right.syncMessages(history);
+
+		child.content[0]!.text = "revision";
+		expect(contents(left)).toEqual([blocks("seed"), blocks("draft")]);
+		left.syncMessages(history);
+		expect(contents(left)).toEqual([blocks("seed"), blocks("revision")]);
+
+		child.content[0]!.text = "final";
+		expect(contents(left)).toEqual([blocks("seed"), blocks("revision")]);
+		expect(contents(right)).toEqual([blocks("seed"), blocks("draft")]);
+		right.syncMessages(history);
+		expect(contents(right)).toEqual([blocks("seed"), blocks("final")]);
+		expect(contents(left)).toEqual([blocks("seed"), blocks("revision")]);
+	});
+
 	it("rebases (not throws) when a seeded fork's provider context shrinks below the last sync", () => {
 		const seed = [msg("s1"), msg("s2", "assistant")];
 		const mgr = AppendOnlyContextManager.forkFromSeed({ messages: seed, options: BUILD_OPTS });
