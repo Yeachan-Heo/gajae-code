@@ -1,11 +1,13 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { mkdirSync } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
 import { type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { nativeProcessBindings } from "@gajae-code/utils/native-process";
+import { gjcChildInheritedEnv, withAbsoluteAgentDir } from "@gajae-code/utils/shell-config";
 import packageJson from "../../../package.json" with { type: "json" };
 import {
 	acquireFileLock,
@@ -673,6 +675,7 @@ function brokerStartupExitStatus(
 
 export function isBrokerGenerationCompatible(discovery: BrokerDiscovery | null): boolean {
 	if (!discovery) return false;
+	if (discovery.filtersSessionEnv !== 1) return false;
 	return discovery.packageGeneration === resolveExpectedBrokerGeneration();
 }
 
@@ -1372,9 +1375,26 @@ export async function brokerSupportsOwnerSessionClose(agentDir: string): Promise
 	return (await ensureBroker({ agentDir })).ownerSessionClose === 1;
 }
 
+/**
+ * Where a broker runs. A compiled runtime names no directory of its own, and in the
+ * launcher's the broker would load that project's `.env` again. It would also stay there
+ * for as long as it lives.
+ */
+export function brokerWorkingDirectory(command: SdkInternalSpawnCommand, agentDir: string): string {
+	if (command.kind === "bun-source") return command.cwd;
+	const directory = path.join(agentDir, "sdk");
+	mkdirSync(directory, { recursive: true, mode: 0o700 });
+	return directory;
+}
+
+/**
+ * An environment the caller names is the user's already, so only the usual scrubbing applies
+ * to it. A relative agent directory in it starts from this process's directory.
+ */
 function brokerSpawnEnvironment(command: SdkInternalSpawnCommand, override?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	const named = override ?? defaultBrokerLaunchEnvironment;
 	const environment = sdkInternalEnvironment(
-		override ?? defaultBrokerLaunchEnvironment ?? command.env,
+		named ? withAbsoluteAgentDir(named) : gjcChildInheritedEnv(command.env),
 		command.kind === "bun-source",
 	);
 	// Master capability and owner-session markers are matched by the normalized
@@ -1676,6 +1696,7 @@ async function ensureBrokerOnce(
 		const spawnAttemptNonce = (await import("node:crypto")).randomUUID();
 		const brokerArgs = [...command.args, "--agent-dir", settings.agentDir];
 		const env = brokerSpawnEnvironment(command, settings.env);
+		const cwd = brokerWorkingDirectory(command, settings.agentDir);
 		env[BROKER_SPAWN_ATTEMPT_NONCE_ENV] = spawnAttemptNonce;
 		let spawnResult: BrokerSpawnResult;
 		let spawnError: Error | undefined;
@@ -1684,12 +1705,12 @@ async function ensureBrokerOnce(
 			const launched = await launchBrokerViaHop(
 				{
 					command: { file: command.file, args: brokerArgs },
-					...(command.kind === "bun-source" ? { cwd: command.cwd } : {}),
+					cwd,
 					...(spawnLog ? { stderrLogPath: spawnLog.path } : {}),
 				},
 				{
 					env,
-					cwd: command.kind === "bun-source" ? command.cwd : undefined,
+					cwd,
 					timeoutMs: Math.max(0, deadline - ensureBrokerTiming.now()),
 				},
 			);
@@ -1702,7 +1723,7 @@ async function ensureBrokerOnce(
 		} else if (launchMode === "posix-trampoline" || launchMode === "darwin-trampoline") {
 			const launched = await launchBrokerViaPosixTrampoline(settings.agentDir, {
 				env,
-				...(command.kind === "bun-source" ? { cwd: command.cwd } : {}),
+				cwd,
 				...(spawnLog ? { stderrFd: spawnLog.handle.fd } : {}),
 				timeoutMs: Math.max(0, deadline - ensureBrokerTiming.now()),
 				retainChildUntilPublication: launchMode === "darwin-trampoline",
@@ -1718,7 +1739,7 @@ async function ensureBrokerOnce(
 			spawnResult = spawnBrokerDirect(command.file, brokerArgs, {
 				stdioFd: spawnLog?.handle.fd,
 				env,
-				cwd: command.kind === "bun-source" ? command.cwd : undefined,
+				cwd,
 				detached: process.platform !== "win32",
 			});
 			spawnResult.process.once("error", error => {
