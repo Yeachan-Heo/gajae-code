@@ -156,6 +156,14 @@ function assertScopedWorkflowEnvelope(
 	if (!isPlainObject(value)) return;
 	if (skill === "deep-interview" && !matchesDeepInterviewIdentity(value, sessionId))
 		throw new StateCommandError(2, `${surface}: deep-interview state identity mismatch`);
+	assertSupportedWorkflowVersion(value, skill, surface);
+}
+
+function assertSupportedWorkflowVersion(
+	value: Record<string, unknown>,
+	skill: CanonicalGjcWorkflowSkill,
+	surface: string,
+): void {
 	try {
 		assertNotFutureWorkflowState(value, skill, surface);
 	} catch (error) {
@@ -1781,9 +1789,14 @@ async function handleClear(args: readonly string[], cwd: string): Promise<StateC
 					`existing state for ${mode} is corrupt or tampered (${existingRead.error}); use --force to overwrite`,
 				);
 			}
-			if (existingRead.kind === "valid")
-				assertScopedWorkflowEnvelope(existingRead.value, mode, sessionId, `clear ${mode}`);
-			const existing = existingRead.kind === "valid" ? existingRead.value : {};
+			let existing = existingRead.kind === "valid" ? existingRead.value : {};
+			if (forced && mode === "deep-interview" && !matchesDeepInterviewIdentity(existing, sessionId)) {
+				// Clear writes an inactive envelope. Never carry foreign interview data into it.
+				assertSupportedWorkflowVersion(existing, mode, `clear ${mode}`);
+				existing = { session_id: sessionId };
+			} else {
+				assertScopedWorkflowEnvelope(existing, mode, sessionId, `clear ${mode}`);
+			}
 			const staleReason = await describeStaleClearState(cwd, sessionId, mode, existing);
 			if (staleReason && !forced) {
 				throw new StateCommandError(

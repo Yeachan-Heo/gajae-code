@@ -2585,6 +2585,33 @@ describe("gjc state handoff", () => {
 		});
 	});
 
+	it("only force-clears a mismatched interview and discards the foreign envelope", async () => {
+		await withTempCwd(async cwd => {
+			const statePath = modeStatePath(cwd, TEST_SESSION_ID, "deep-interview");
+			const foreign = { session_id: "other-session", active: true, state: { transcript: "foreign" } };
+			await writeJson(statePath, foreign);
+			const scope = ["--mode", "deep-interview", "--session-id", TEST_SESSION_ID, "--json"];
+			for (const args of [["clear"], ["write", "--force", "--input", '{"active":true}']]) {
+				const refused = await runNativeStateCommand([...args, ...scope], cwd);
+				expect(refused.status).toBe(2);
+				expect(refused.stderr).toContain("identity mismatch");
+				expect(await readJson(statePath)).toEqual(foreign);
+			}
+			const result = await runNativeStateCommand(["clear", "--force", ...scope], cwd);
+			expect(result.status, result.stderr).toBe(0);
+			const cleared = await readJson(statePath);
+			expect(cleared).toMatchObject({ session_id: TEST_SESSION_ID, active: false, current_phase: "complete" });
+			expect(cleared).not.toHaveProperty("state");
+
+			const future = { ...foreign, version: WORKFLOW_STATE_VERSION + 1 };
+			await writeJson(statePath, future);
+			const rejected = await runNativeStateCommand(["clear", "--force", ...scope], cwd);
+			expect(rejected.status).toBe(2);
+			expect(rejected.stderr).toContain("unsupported future version");
+			expect(await readJson(statePath)).toEqual(future);
+		});
+	});
+
 	it("rejects clearing a future workflow envelope without downgrading it", async () => {
 		await withTempCwd(async cwd => {
 			const statePath = modeStatePath(cwd, TEST_SESSION_ID, "ralplan");
