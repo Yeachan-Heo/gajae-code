@@ -2410,14 +2410,15 @@ export async function runRootCommand(
 	dropProjectSuppliedSessionOwnershipOverride(process.env, startupProjectEnvSnapshot());
 	const parsedArgs = parsed;
 	assertMasterLaunchArgs(parsedArgs);
-	if (parsedArgs.confine && parseLaunchWorktreeMode(rawArgs).mode.enabled) {
-		process.stderr.write(`${CONFINE_WORKTREE_ERROR}\n`);
+	// Refuse before any session exists: every confined file tool would fail on this platform.
+	// Checked first, so Windows is not told to drop --worktree for a mode it cannot run at all.
+	if (parsedArgs.confine && process.platform === "win32") {
+		process.stderr.write(`${CONFINE_UNSUPPORTED_PLATFORM_ERROR}\n`);
 		if (!deps.suppressProcessExit) process.exitCode = 1;
 		return;
 	}
-	// Refuse before any session exists: every confined file tool would fail on this platform.
-	if (parsedArgs.confine && process.platform === "win32") {
-		process.stderr.write(`${CONFINE_UNSUPPORTED_PLATFORM_ERROR}\n`);
+	if (parsedArgs.confine && parseLaunchWorktreeMode(rawArgs).mode.enabled) {
+		process.stderr.write(`${CONFINE_WORKTREE_ERROR}\n`);
 		if (!deps.suppressProcessExit) process.exitCode = 1;
 		return;
 	}
