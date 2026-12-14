@@ -5784,7 +5784,7 @@ export class AgentSession {
 		throw new Error("The active session changed before restart from audit could adopt its successor.");
 	}
 
-	/** Conversation publishers also must not interpose before a restart seed. */
+	/** Direct and already-admitted publishers must not interpose before a restart seed. */
 	#assertRestartAllowsPublication(): void {
 		this.#assertPublicationAdmissionOpen();
 		if (this.#sessionTransitionKind === "restart-from-audit") this.#assertExternalSessionIngress();
