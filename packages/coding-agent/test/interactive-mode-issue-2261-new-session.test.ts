@@ -360,6 +360,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 			);
 			if (managerRotates) {
 				if (!rotated) throw new Error("Fixture did not rotate the manager during resume model lookup");
+				if (!originalTranscript) throw new Error("Missing source transcript before manager rotation");
 				expect(rotated.sourceWasLive).toBe(true);
 				expect(warning).toHaveBeenCalledWith(expect.stringContaining("The staged source session changed"));
 				expect(manager.getSessionId()).toBe(rotated.id);
