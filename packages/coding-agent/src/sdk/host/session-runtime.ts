@@ -39,6 +39,7 @@ import type { AgentEndEvent } from "../../extensibility/shared-events";
 import { normalizeGoal } from "../../goals/state";
 import { toAgentWireEventPayload, toCompactTurnStreamEventPayload } from "../../modes/shared/agent-wire/event-envelope";
 import type { AgentSessionEvent, QueuedRunStartFailure } from "../../session/agent-session";
+import { clearContextForCommand } from "../../session/context-clear";
 import type { SdkRunCapability } from "../../session/sdk-run-capability";
 import {
 	boundTerminalRetentionState,
@@ -5179,7 +5180,7 @@ function createControlSurface(
 		clearContext: async confirm => {
 			if (!confirm)
 				throw Object.assign(new Error("context.clear requires confirmation."), { code: "confirmation_required" });
-			return { cleared: await ctx.clearContext() };
+			return clearContextForCommand(ctx);
 		},
 		deleteSession: (id, confirm) => {
 			if (!confirm)
