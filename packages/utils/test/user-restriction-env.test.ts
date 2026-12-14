@@ -78,6 +78,11 @@ describe.each([
 		expect(await load({ autoload, project, agent: dotenv(own) })).toEqual(own);
 	});
 
+	it("is not lifted by the same word written so that its reader ignores it", async () => {
+		const padded = Object.fromEntries(SETTINGS.map(([name, value]) => [name, `" ${value} "`]));
+		expect(await load({ autoload, project: dotenv(padded), agent: dotenv(restricted) })).toEqual(restricted);
+	});
+
 	it("is not lifted when it is an empty Hindsight value, which turns the feature off", async () => {
 		const project = "HINDSIGHT_AUTO_RECALL=true\nHINDSIGHT_AUTO_RETAIN=true\nGJC_NOTIFY=on\n";
 		const agent = "HINDSIGHT_AUTO_RECALL=\nHINDSIGHT_AUTO_RETAIN=\nGJC_NOTIFY=\n";

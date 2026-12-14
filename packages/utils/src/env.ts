@@ -384,22 +384,20 @@ const PROJECT_DENIED_ENV_NAMES = [
 /**
  * Settings that restrict GJC or an agent it starts, where an absent value would allow more:
  * permission modes, and switches that keep session content on the machine or turn a feature
- * off. Each has the value to pass on and a test for lower-case values that restrict, given
- * trimmed and as written.
+ * off. Each has the value to pass on and the test its reader applies, so that a value the
+ * reader does not recognise, such as `GJC_DISABLE_TELEMETRY=" 1 "`, is no restriction here.
  */
-const RESTRICTIVE_SETTINGS: ReadonlyMap<string, readonly [string, (value: string, written: string) => boolean]> =
-	new Map<string, readonly [string, (value: string, written: string) => boolean]>([
-		["GJC_AGY_PERMISSION_MODE", ["deny", value => value !== "" && value !== "allow"]],
-		["GJC_DEVIN_PERMISSION_MODE", ["deny", value => value !== "" && value !== "allow"]],
-		["DEVIN_PERMISSION_MODE", ["normal", value => value === "normal"]],
-		["GJC_DISABLE_TELEMETRY", ["1", value => ["1", "true", "yes", "on"].includes(value)]],
-		["GJC_NOTIFY", ["off", value => ["off", "0", "false"].includes(value)]],
-		["GJC_NOTIFICATIONS", ["0", value => value === "0"]],
-		// Hindsight takes anything else as off, also an empty or padded value.
-		["HINDSIGHT_AUTO_RECALL", ["false", (_value, written) => !["true", "1", "yes"].includes(written)]],
-		["HINDSIGHT_AUTO_RETAIN", ["false", (_value, written) => !["true", "1", "yes"].includes(written)]],
-		["CLAUDE_CODE_DISABLE_CRON", ["1", value => value === "1"]],
-	]);
+const RESTRICTIVE_SETTINGS: ReadonlyMap<string, readonly [string, (value: string) => boolean]> = new Map([
+	["GJC_AGY_PERMISSION_MODE", ["deny", value => !["", "allow"].includes(value.trim().toLowerCase())]],
+	["GJC_DEVIN_PERMISSION_MODE", ["deny", value => !["", "allow"].includes(value.trim().toLowerCase())]],
+	["DEVIN_PERMISSION_MODE", ["normal", value => value.trim().toLowerCase() === "normal"]],
+	["GJC_DISABLE_TELEMETRY", ["1", value => ["1", "true", "yes", "on"].includes(value)]],
+	["GJC_NOTIFY", ["off", value => ["off", "0", "false"].includes(value.trim().toLowerCase())]],
+	["GJC_NOTIFICATIONS", ["0", value => value === "0"]],
+	["HINDSIGHT_AUTO_RECALL", ["false", value => !["true", "1", "yes"].includes(value.toLowerCase())]],
+	["HINDSIGHT_AUTO_RETAIN", ["false", value => !["true", "1", "yes"].includes(value.toLowerCase())]],
+	["CLAUDE_CODE_DISABLE_CRON", ["1", value => value === "1"]],
+]);
 
 /**
  * The value that stands for `value` if it is such a restriction. A filter that cannot tell a
@@ -410,9 +408,8 @@ const RESTRICTIVE_SETTINGS: ReadonlyMap<string, readonly [string, (value: string
  */
 export function restrictiveSetting(key: string, value: string | undefined): string | undefined {
 	if (value === undefined) return undefined;
-	const written = value.toLowerCase();
 	const [passedOn, restricts] = RESTRICTIVE_SETTINGS.get(key) ?? [];
-	return restricts?.(written.trim(), written) ? passedOn : undefined;
+	return restricts?.(value) ? passedOn : undefined;
 }
 
 // Bun may have loaded cwd/.env before JS runs. Drop a value the project declares
@@ -462,8 +459,8 @@ const projectDeniedKeys = new Set<string>(PROJECT_DENIED_ENV_NAMES.map(canonical
 const userEnvFiles = [agentEnv, piEnv, homeEnv, homeShellEnv];
 
 // A project `.env` wins over the user's files, but must not lift a restriction set there.
-// Drop its looser value, whether Bun loaded it or the loop below would. A value that only
-// the shell can have set still wins, and a project may restrict more.
+// Drop its value, whether Bun loaded it or the loop below would: the user's is as strict as
+// the setting gets. A value that only the shell can have set still wins.
 for (const key of RESTRICTIVE_SETTINGS.keys()) {
 	const declared = projectEnv[key];
 	const dynamic = projectSnapshot.dynamic.has(key);
@@ -475,16 +472,10 @@ for (const key of RESTRICTIVE_SETTINGS.keys()) {
 		.map(([, value]) => value);
 	if (restrictiveSetting(key, own.find(Boolean) ?? own[0]) === undefined) continue;
 	const runtime = Bun.env[key];
-	// The loop below fills an empty name too. It uses the expanded value, not the declared text.
-	if (!runtime) {
-		if (restrictiveSetting(key, projectSnapshot.loadedValues[key]) === undefined) projectDeniedKeys.add(key);
-	} else if (
-		restrictiveSetting(key, runtime) === undefined &&
-		(dynamic || runtime === declared || runtime.trim() === declared)
-	) {
-		delete Bun.env[key];
-		projectDeniedKeys.add(key);
-	}
+	// The loop below fills an empty name too.
+	if (runtime && !dynamic && runtime !== declared && runtime.trim() !== declared) continue;
+	delete Bun.env[key];
+	projectDeniedKeys.add(key);
 }
 
 /**
