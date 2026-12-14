@@ -407,6 +407,9 @@ describe("desktop authorization through the public SDK", () => {
 	test("an endpoint move with a stored key needs keepStoredKey, and the SDK's endpoint refusals keep their codes", async () => {
 		delete process.env.LITELLM_BASE_URL;
 		delete process.env.VLLM_BASE_URL;
+		delete process.env.SGLANG_BASE_URL;
+		delete process.env.VLLM_API_KEY;
+		delete process.env.SGLANG_API_KEY;
 		const h = await launch();
 		const auth = h.owner.session.modelRegistry.authStorage;
 		await auth.set("litellm", { type: "api_key", key: "sk-litellm-stored-key-0123456789" });
@@ -436,16 +439,50 @@ describe("desktop authorization through the public SDK", () => {
 		});
 		expect(query).toMatchObject({ ok: false, error: "Remove the ? part from the address." });
 		expect(query.ok === false && query.errorCode).toBeFalsy();
-		// A remote vLLM server without any key cannot be saved keyless.
+		// A local vLLM address is saved keyless. A remote one without any key is saved needing one,
+		// and the key saved next is bound to that address. The registry must read the saved entry
+		// to know that address; offline keeps the reload local.
+		const registry = h.owner.session.modelRegistry;
+		const reload = Object.getPrototypeOf(registry).refresh as typeof registry.refresh;
+		const offline = vi
+			.spyOn(registry, "refresh")
+			.mockImplementation((_mode, ...rest) => reload.call(registry, "offline", ...rest));
+		restores.push(() => offline.mockRestore());
+		const local = { baseUrl: "http://127.0.0.1:8001/v1" };
+		await h.call<DesktopProviderSetupResult>("provider.endpoint.set", { provider: "vllm", values: local });
+		expect(await h.call<DesktopProviderEndpoint>("provider.endpoint.get", { provider: "vllm" })).toMatchObject({
+			values: local,
+			keyless: true,
+		});
+		const remote = { baseUrl: "https://vllm.example.invalid/v1" };
+		expect(
+			await h.call<DesktopProviderSetupResult>("provider.endpoint.set", { provider: "vllm", values: remote }),
+		).toMatchObject({ provider: "vllm" });
+		const saved = await h.call<DesktopProviderEndpoint>("provider.endpoint.get", { provider: "vllm" });
+		expect(saved).toMatchObject({ values: remote, source: { baseUrl: "models.yml" } });
+		expect(saved.keyless).toBeFalsy();
+		const remoteKey = "sk-vllm-remote-key-0123456789";
+		await h.call<DesktopCredentialSaveResult>("auth.setKey", { provider: "vllm", key: remoteKey });
+		expect(auth.get("vllm")).toEqual({ type: "api_key", key: remoteKey, origin: "https://vllm.example.invalid" });
+		// Settings that name a key nobody has cannot be saved keyless either: refused with its code.
+		const modelsPath = registry.getModelsConfigPath();
+		if (!modelsPath) throw new Error("Expected a models.yml path");
+		delete process.env.GJC_DESKTOP_TEST_ABSENT_KEY;
+		await Bun.write(
+			modelsPath,
+			"providers:\n  sglang:\n    baseUrl: http://127.0.0.1:30000/v1\n    apiKeyEnv: GJC_DESKTOP_TEST_ABSENT_KEY\n",
+		);
 		expect(
 			await respondTo(h, "provider.endpoint.set", {
-				provider: "vllm",
-				values: { baseUrl: "https://vllm.example.invalid/v1" },
+				provider: "sglang",
+				values: { baseUrl: "https://sglang.example.invalid/v1" },
 			}),
-		).toMatchObject({ ok: false, errorCode: "credential_required" });
+		).toMatchObject({
+			ok: false,
+			errorCode: "credential_required",
+			error: "This provider's settings name a key that isn't available. Save the key, or remove it from the provider's settings.",
+		});
 		// An address saved with a query outside the app is left for models.yml.
-		const modelsPath = h.owner.session.modelRegistry.getModelsConfigPath();
-		if (!modelsPath) throw new Error("Expected a models.yml path");
 		await Bun.write(modelsPath, "providers:\n  lm-studio:\n    baseUrl: http://127.0.0.1:1234/v1?tenant=a\n");
 		expect(
 			await respondTo(h, "provider.endpoint.set", {
@@ -453,7 +490,9 @@ describe("desktop authorization through the public SDK", () => {
 				values: { baseUrl: "http://127.0.0.1:1235/v1" },
 			}),
 		).toMatchObject({ ok: false, errorCode: "unsupported_endpoint" });
-		expect(JSON.stringify(h.frames)).not.toContain("sk-litellm-stored-key");
+		const frames = JSON.stringify(h.frames);
+		expect(frames).not.toContain("sk-litellm-stored-key");
+		expect(frames).not.toContain(remoteKey);
 	});
 
 	test("an add that would move a stored key is refused until it is confirmed, then succeeds", async () => {
