@@ -208,6 +208,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		"rollback",
 		"rollback restores successor",
 		"rollback source cleanup fails",
+		"rollback source workflow gate store is malformed",
 		"rollback restoration fails",
 		"rollback restoration rejected before adoption",
 		"rollback veto",
@@ -256,6 +257,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 			sameIdDuringLookup;
 		const managerRotates = outcome === "rollback manager rotates";
 		const initialCleanupFails = outcome === "rollback veto after initial cleanup fails";
+		const sourceGateMalformed = outcome === "rollback source workflow gate store is malformed";
 		const vetoesResume = outcome === "rollback veto" || initialCleanupFails;
 		const rotatesBeforeResume =
 			outcome === "rollback manager rotates before resume" ||
@@ -273,6 +275,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 			explicit ||
 			outcome === "rollback restores successor" ||
 			outcome === "rollback" ||
+			sourceGateMalformed ||
 			outcome === "rollback source cleanup fails"
 		) {
 			authStorage.setRuntimeApiKey("anthropic", "fixture-only");
@@ -377,6 +380,14 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 			// Change the real on-disk candidate after resume admission, but before load.
 			if (sourceChanged || sameIdBeforeLoad) mutateRollbackSource = moveSource;
 			if (explicitReplaced) mutateBeforeNew = moveSource;
+			const sourceGateFile = path.join(sessionStateDir(cwd, sourceId), "workflow-gates.json");
+			const malformedGateContents = "{malformed-workflow-state";
+			if (sourceGateMalformed) {
+				mutateRollbackSource = async () => {
+					await fs.mkdir(path.dirname(sourceGateFile), { recursive: true });
+					await Bun.write(sourceGateFile, malformedGateContents);
+				};
+			}
 			let failedSuccessor: { id: string; file: string | undefined; generation: number } | undefined;
 			let predecessorMemory: HindsightSessionState | undefined;
 			if (initialCleanupFails) {
@@ -704,6 +715,36 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				expect(replacementTranscript).toContain(newerRequest);
 				expect(await Bun.file(originalSourceFile).text()).toBe(originalTranscript);
 				expect(await Bun.file(sourceFile).text()).toBe(replacementTranscript);
+				return;
+			}
+			if (sourceGateMalformed) {
+				if (!failedSuccessor?.file)
+					throw new Error("Fixture did not attempt recovery after the allocation failure");
+				expect(manager.getSessionId()).toBe(sourceId);
+				expect(manager.getSessionFile()).toBe(sourceFile);
+				expect(created.session.getWorkflowGateEmitter()).toBeUndefined();
+				const sourceBefore = await Bun.file(sourceFile).text();
+				const successor = Bun.file(failedSuccessor.file);
+				const successorBefore = (await successor.exists()) ? await successor.text() : undefined;
+				const mock = createMockModel({ handler: { content: ["Unexpected reply"] } });
+				created.session.agent.streamFn = mock.stream;
+				await expect(created.session.prompt("Continue with a malformed gate store")).rejects.toMatchObject({
+					code: "busy",
+				});
+				await expectBlockedRecoveryPublications(created.session);
+				await created.session.awaitSessionSettlement();
+				expect(mock.calls).toEqual([]);
+				expect(await Bun.file(sourceFile).text()).toBe(sourceBefore);
+				expect((await successor.exists()) ? await successor.text() : undefined).toBe(successorBefore);
+				const quarantinedGate = (await fs.readdir(path.dirname(sourceGateFile))).find(name =>
+					name.startsWith("workflow-gates.json.corrupt-"),
+				);
+				if (!quarantinedGate) throw new Error("Malformed gate store was not quarantined");
+				expect(await Bun.file(path.join(path.dirname(sourceGateFile), quarantinedGate)).text()).toBe(
+					malformedGateContents,
+				);
+				expect(warning).toHaveBeenCalledWith(expect.stringContaining("corrupt gate store"));
+				expect(warning).toHaveBeenCalledWith(expect.stringContaining("Start a new GJC process"));
 				return;
 			}
 			if (sourceChangesDuringLookup || sameIdBeforeLoad) {

@@ -690,6 +690,46 @@ describe("/fresh-audit runtime", () => {
 		}
 	});
 
+	it.each([
+		"user",
+		"tool",
+		"single",
+		"unrelated",
+	])("checks nested joined fields before dispatch (%s)", async scenario => {
+		const { session, sessionManager } = ctx;
+		const parts = ["JoinedLeft8474", "JoinedRight8474"];
+		const secret = parts.join("\n");
+		Object.defineProperty(session, "secretObfuscator", {
+			value: createSecretObfuscator([
+				{ type: "plain", content: scenario === "unrelated" ? "something else" : secret },
+			]),
+			configurable: true,
+		});
+		const content = (scenario === "single" ? [secret] : parts).map(text => ({ type: "text" as const, text }));
+		if (scenario === "tool") {
+			sessionManager.appendMessage(assistantWithTool());
+			sessionManager.appendMessage({
+				role: "toolResult",
+				toolCallId: "call-1",
+				toolName: "bash",
+				content,
+				isError: false,
+				timestamp: Date.now(),
+			});
+		} else sessionManager.appendMessage({ role: "user", content, timestamp: Date.now() });
+		const dispatch = vi.fn(recordingRunner().runner);
+		const audit = runFreshAudit(session, { runCritic: dispatch });
+		if (scenario === "single" || scenario === "unrelated") {
+			const { record } = await audit;
+			expect(JSON.stringify(record).includes(parts[0])).toBe(scenario === "unrelated");
+			expect(dispatch).toHaveBeenCalledTimes(1);
+		} else {
+			await expect(audit).rejects.toThrow(/masking/i);
+			expect(dispatch).not.toHaveBeenCalled();
+			expect(auditEntries(session)).toHaveLength(0);
+		}
+	});
+
 	it("checks nested SDK focus after trimming without changing substring semantics", async () => {
 		const { session } = ctx;
 		const secret = "PaddedFocusCanary8474";

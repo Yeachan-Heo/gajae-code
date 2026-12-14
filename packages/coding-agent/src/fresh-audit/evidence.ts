@@ -471,8 +471,12 @@ function splitContent(
 		if (block.type === "text") parts.push(redact ? redact(block.text) : block.text);
 		else if (block.type === "image") images.push(block);
 	}
+	const text = parts.join("\n");
+	if (parts.length > 1 && redact && redact(text) !== text) {
+		throw new Error("Secret masking cannot preserve the original text block boundaries.");
+	}
 	return {
-		text: parts.join("\n"),
+		text,
 		images,
 		...(includeFieldSpans ? { fieldSpans: parts.length > 1 ? requestFieldSpans(parts, 0) : [] } : {}),
 	};
@@ -528,7 +532,12 @@ function redactSessionEntries(entries: readonly SessionEntry[], redact: FreshAud
 		if (entry.type === "custom_message" && entry.customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE) {
 			return { ...entry, content: "", details: undefined };
 		}
-		return redactStrings(entry, redact);
+		const masked = redactStrings(entry, redact);
+		if (masked.type === "message" && masked.message.role === "toolResult" && masked.message.content.length > 1) {
+			const joined = splitContent(masked.message.content).text;
+			if (redact(joined) !== joined) throw new Error("Secret masking cannot preserve tool result boundaries.");
+		}
+		return masked;
 	});
 }
 

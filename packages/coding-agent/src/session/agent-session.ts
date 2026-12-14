@@ -5019,7 +5019,7 @@ export class AgentSession {
 	#newSessionTransition: Promise<boolean> | undefined;
 	#assertCommittedAuditSeed?: () => void;
 	#assertAdoptedAuditSession?: () => void;
-	#auditSuccessorNeedsInitialization = false;
+	#auditRuntimeNeedsInitialization = false;
 	#pendingExtensionNewSessionSetups = 0;
 	// Extension system
 	#extensionRunner: ExtensionRunner | undefined = undefined;
@@ -5523,7 +5523,7 @@ export class AgentSession {
 			this.#sessionAdmissionClosing ||
 			this.#sessionAdmissionClosed ||
 			this.#isDisposed ||
-			this.#uninitializedAuditSuccessor()
+			this.#uninitializedAuditRuntime()
 		) {
 			throw this.#sessionAdmissionBusyError();
 		}
@@ -5659,15 +5659,15 @@ export class AgentSession {
 		this.#assertRecoveryPublicationSafe();
 	}
 
-	#uninitializedAuditSuccessor(): boolean {
+	#uninitializedAuditRuntime(): boolean {
 		// The restart transition itself still owns initialization until it releases its lease.
-		return this.#auditSuccessorNeedsInitialization && this.#sessionTransitionKind !== "restart-from-audit";
+		return this.#auditRuntimeNeedsInitialization && this.#sessionTransitionKind !== "restart-from-audit";
 	}
 
 	#recoveryPublicationBlocked(): boolean {
 		return (
 			this.#sessionAdmissionClosed === "recovery" ||
-			this.#uninitializedAuditSuccessor() ||
+			this.#uninitializedAuditRuntime() ||
 			(this.#sessionTransitionKind === "fresh-audit-recovery" && !this.#sessionTransitionCommitted)
 		);
 	}
@@ -5805,7 +5805,7 @@ export class AgentSession {
 	}
 
 	#beginSessionTransition(kind: string): void {
-		if (this.#sessionAdmissionClosed || (this.#uninitializedAuditSuccessor() && kind !== "fresh-audit-recovery"))
+		if (this.#sessionAdmissionClosed || (this.#uninitializedAuditRuntime() && kind !== "fresh-audit-recovery"))
 			throw this.#sessionAdmissionBusyError();
 		if (this.#cancelAndSubmitInProgress) {
 			throw Object.assign(new AgentBusyError(`Cannot start ${kind} during cancel-and-submit.`), { code: "busy" });
@@ -6221,7 +6221,7 @@ export class AgentSession {
 			options?.closedSelectionTransaction !== undefined &&
 			options.closedSelectionTransaction === this.#authorizedClosedSelectionTransaction;
 		if (
-			this.#uninitializedAuditSuccessor() ||
+			this.#uninitializedAuditRuntime() ||
 			(this.#sessionAdmissionClosed && !closedSelectionAuthorized()) ||
 			((this.#sessionAdmissionClosing || this.#isDisposed) && options?.allowDuringClosing !== true)
 		)
@@ -6273,7 +6273,7 @@ export class AgentSession {
 			await options?.onAfterReadyForTests?.();
 			if (
 				entry.released ||
-				this.#uninitializedAuditSuccessor() ||
+				this.#uninitializedAuditRuntime() ||
 				(this.#sessionAdmissionClosed && !closedSelectionAuthorized()) ||
 				((this.#sessionAdmissionClosing || this.#isDisposed) && options?.allowDuringClosing !== true)
 			) {
@@ -24084,7 +24084,7 @@ export class AgentSession {
 		const previousSessionId = this.sessionId;
 		const transition = this.#runNewSessionTransition(options).finally(async () => {
 			try {
-				if (!this.#isDisposed && !this.#auditSuccessorNeedsInitialization) this.#reconnectToAgent();
+				if (!this.#isDisposed && !this.#auditRuntimeNeedsInitialization) this.#reconnectToAgent();
 				const adopted = this.#assertAdoptedAuditSession;
 				this.#assertAdoptedAuditSession = undefined;
 				if (adopted && !this.#isDisposed) await this.#notifyCommittedSwitchListeners(adopted);
@@ -24118,7 +24118,17 @@ export class AgentSession {
 			const pinnedExplicitSource = audit?.pinnedExplicitSource;
 			if (pinnedExplicitSource) transcript.assertAuditRecoveryTranscript(pinnedExplicitSource);
 			const auditSource = pinnedExplicitSource ?? (audit && transcript.captureAuditRecoveryTranscript());
-			this.#commitPreparedSessionWithExactMcpBoundary(prepared);
+			try {
+				this.#commitPreparedSessionWithExactMcpBoundary(prepared);
+			} finally {
+				// The manager can adopt before its post-commit work throws.
+				if (
+					auditSource &&
+					(transcript.getSessionId() !== auditSource.sessionId || this.sessionFile !== previousSessionFile)
+				) {
+					this.#auditRuntimeNeedsInitialization = true;
+				}
+			}
 			if (!audit || !auditSource) {
 				this.#commitSessionTransition();
 				// The previous transcript, including any receipt-bound seed, cannot
@@ -24136,7 +24146,6 @@ export class AgentSession {
 				this.#publishWorkflowGateEmitter(workflowGateEmitter, previousWorkflowGateSessionId);
 				return undefined;
 			}
-			this.#auditSuccessorNeedsInitialization = true;
 			const generation = transcript.getSessionIdentityGeneration();
 			const assertCurrent = () => {
 				this.#assertSessionAdmissionOpen();
@@ -24486,7 +24495,7 @@ export class AgentSession {
 		auditSuccessor?.assertCurrent();
 		this.#reconnectToAgent();
 		this.#resetIrcRosterDeliveryState();
-		if (auditSuccessor) this.#auditSuccessorNeedsInitialization = false;
+		if (auditSuccessor) this.#auditRuntimeNeedsInitialization = false;
 		const seed = auditSuccessor ? await this.#seedCommittedAuditSuccessor(auditSuccessor) : undefined;
 		const assertSeedCurrent = () => {
 			if (!auditSuccessor || !seed) return;
@@ -24765,7 +24774,7 @@ export class AgentSession {
 			this.#isDisposed ||
 			this.#sessionAdmissionClosing ||
 			this.#sessionAdmissionClosed ||
-			this.#uninitializedAuditSuccessor() ||
+			this.#uninitializedAuditRuntime() ||
 			this.#sessionTransitionKind !== undefined ||
 			this.#handoffTransitionActive ||
 			this.#sessionTransitionGeneration !== generation ||
@@ -36596,7 +36605,7 @@ export class AgentSession {
 					differentSessionCommitted = true;
 					// Report the adopted source even if post-commit cleanup fails.
 					if (stagedAuditSource) {
-						this.#auditSuccessorNeedsInitialization = false;
+						this.#auditRuntimeNeedsInitialization = true;
 						auditRecovery?.onOutcome("sourceCommitted", stagedAuditSource);
 					}
 					assertStagedAuditSource();
@@ -36673,14 +36682,18 @@ export class AgentSession {
 						cleanupFailure = { error };
 					}
 				}
-				// The committed identity remains active even if predecessor cleanup fails.
+				// Cleanup failure alone does not invalidate a committed, fully rebound runtime.
 				try {
 					assertStagedAuditSource();
 					if (!this.#isDisposed) {
 						this.#reconnectToAgent();
 						// Fence predecessor continuations before SDK teardown waits for them.
-						if (suspendedWorkflowGateEmitter)
+						if (stagedAuditSource || suspendedWorkflowGateEmitter)
 							this.#bindWorkflowGateEmitter(previousSessionState.sessionId, suspendedWorkflowGateEmitter);
+						if (stagedAuditSource) {
+							assertStagedAuditSource();
+							this.#auditRuntimeNeedsInitialization = false;
+						}
 					}
 				} catch (error) {
 					if (!cleanupFailure) throw error;
@@ -36934,7 +36947,7 @@ export class AgentSession {
 					throw new AggregateError([error, rollbackErrors[0]], "Session switch rollback failed");
 				}
 				// A matching transcript is not enough: runtime rollback must also succeed.
-				if (restoredAuditSuccessor && !this.#auditSuccessorNeedsInitialization) {
+				if (restoredAuditSuccessor && !this.#auditRuntimeNeedsInitialization) {
 					this.#restoreWorkflowGateEmitter(suspendedWorkflowGateEmitter);
 					assertAuditRollbackIdentity();
 					this.#reconnectToAgent();
@@ -36956,7 +36969,7 @@ export class AgentSession {
 			if (
 				auditRollbackIncomplete ||
 				auditRecoveryDisplaced() ||
-				(auditRecovery && this.#auditSuccessorNeedsInitialization)
+				(auditRecovery && this.#auditRuntimeNeedsInitialization)
 			) {
 				closeAuditRecoveryAdmission();
 				revokeExactMcpControls(this);
