@@ -154,6 +154,7 @@ export function projectPresets(value: unknown): DesktopProviderPreset[] {
 		keyStored: preset.keyStored,
 		provider: preset.provider,
 		configured: preset.configured,
+		configuredBaseUrl: preset.configuredBaseUrl,
 	}));
 }
 

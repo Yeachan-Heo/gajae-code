@@ -51,6 +51,8 @@ export const providers = {
 	"providers.signInHeading": "Sign in",
 	"providers.signInHintBrowser":
 		"Opens {name}'s sign-in page in your browser. The app finishes on its own when you're done.",
+	"providers.signInHintManualCode":
+		"Opens {name}'s sign-in page in your browser. The app can't finish this sign-in on its own: the next step says what to copy from the browser and paste here.",
 	"providers.signInHintFallback":
 		"If the browser can't come back to the app, you can paste the code it shows instead.",
 	"providers.signInHintDevice": "Shows a short code to enter on {name}'s website.",

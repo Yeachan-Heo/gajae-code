@@ -203,7 +203,8 @@ function PresetCard({
 	const keyId = useId();
 	const urlId = useId();
 	const [key, setKey] = useState("");
-	const [baseUrl, setBaseUrl] = useState("");
+	// Replacing a preset that takes an address starts from the one it is saved with.
+	const [baseUrl, setBaseUrl] = useState((preset.requiresBaseUrl && preset.configuredBaseUrl) || "");
 	const [urlError, setUrlError] = useState("");
 	const action = preset.configured
 		? t("providers.presetReplace", { name: preset.name })

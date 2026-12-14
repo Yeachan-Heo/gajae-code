@@ -267,6 +267,7 @@ function fixturePresets(): DesktopProviderPreset[] {
 			keyStored: false,
 			provider: "design-preset-gateway",
 			configured: false,
+			configuredBaseUrl: null,
 		},
 		{
 			id: "design-preset-proxy",
@@ -279,6 +280,7 @@ function fixturePresets(): DesktopProviderPreset[] {
 			keyStored: false,
 			provider: "design-preset-proxy",
 			configured: false,
+			configuredBaseUrl: null,
 		},
 		{
 			id: "design-preset-local",
@@ -291,6 +293,7 @@ function fixturePresets(): DesktopProviderPreset[] {
 			keyStored: false,
 			provider: "design-preset-local",
 			configured: true,
+			configuredBaseUrl: null,
 		},
 		{
 			id: "design-preset-saved-key",
@@ -303,6 +306,7 @@ function fixturePresets(): DesktopProviderPreset[] {
 			keyStored: true,
 			provider: "design-preset-saved-key",
 			configured: true,
+			configuredBaseUrl: null,
 		},
 	];
 }

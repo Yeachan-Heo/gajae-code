@@ -730,7 +730,12 @@ function ProviderDetail(
 						<section className="provider-method" aria-labelledby={`${headingId}-sign-in`}>
 							<h4 id={`${headingId}-sign-in`}>{t("providers.signInHeading")}</h4>
 							<p className="provider-hint">
-								{t(signInHints[signIn.kind], { name: row.name })}
+								{t(
+									signIn.kind === "browser" && signIn.manualCodeOnly
+										? "providers.signInHintManualCode"
+										: signInHints[signIn.kind],
+									{ name: row.name },
+								)}
 								{signIn.kind === "browser" && signIn.manualCodeFallback && (
 									<> {t("providers.signInHintFallback")}</>
 								)}

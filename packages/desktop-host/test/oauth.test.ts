@@ -219,6 +219,11 @@ describe("desktop authorization through the public SDK", () => {
 		expect(minimax?.category).toBeDefined();
 		expect(minimax?.methods?.signIn).toBeDefined();
 		expect(minimax?.methods?.apiKey).toBeDefined();
+		// A sign-in that only finishes by pasting the code says so, for the hint the app shows.
+		expect(providers.find(provider => provider.id === "glm-zcode")?.methods?.signIn).toEqual({
+			kind: "browser",
+			manualCodeOnly: true,
+		});
 		// A key beside a sign-in that stores accounts says it replaces them.
 		expect(providers.find(provider => provider.id === "anthropic")?.methods?.apiKey?.replacesSignIn).toBe(true);
 		// A catalog-only provider admits only an API key, under its catalog name.
@@ -582,6 +587,9 @@ describe("desktop authorization through the public SDK", () => {
 			apiKey: "sk-private-litellm-pasted-0123456789",
 			baseUrl: "https://litellm.example.invalid/v1",
 		};
+		const litellm = async () =>
+			(await h.call<DesktopProviderPreset[]>("provider.presets.list")).find(preset => preset.id === "litellm");
+		expect(await litellm()).toMatchObject({ requiresBaseUrl: true, configured: false, configuredBaseUrl: null });
 		expect(await respondTo(h, "provider.preset.add", input)).toMatchObject({
 			ok: false,
 			errorCode: "credential_rebind_required",
@@ -599,6 +607,8 @@ describe("desktop authorization through the public SDK", () => {
 			values: { baseUrl: "https://litellm.example.invalid/v1" },
 			source: { baseUrl: "models.yml" },
 		});
+		// The saved address comes back with the preset, so replacing it starts from that address.
+		expect(await litellm()).toMatchObject({ configured: true, configuredBaseUrl: input.baseUrl });
 		const frames = JSON.stringify(h.frames);
 		expect(frames).not.toContain("sk-private-litellm-pasted");
 		expect(frames).not.toContain(stored);

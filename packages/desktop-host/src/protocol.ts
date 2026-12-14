@@ -416,7 +416,12 @@ export interface DesktopProviderEndpointField {
 }
 /** The ways a provider can be set up. A method that is absent is not offered. */
 export interface DesktopProviderAuthMethods {
-	signIn?: { kind: "browser" | "device" | "key-page" | "email-code"; manualCodeFallback?: boolean };
+	signIn?: {
+		kind: "browser" | "device" | "key-page" | "email-code";
+		manualCodeFallback?: boolean;
+		/** The sign-in finishes only once the code the provider's page shows is pasted here. */
+		manualCodeOnly?: true;
+	};
 	apiKey?: {
 		required: boolean;
 		/** The key is checked with the provider before it is stored. */
@@ -581,6 +586,8 @@ export interface DesktopProviderPreset {
 	provider: string;
 	/** Already added: adding it again replaces it (`replace: true`). */
 	configured: boolean;
+	/** The address it is saved with now, for a preset that takes one; null when it has none. */
+	configuredBaseUrl: string | null;
 }
 /** `provider.preset.add` parameters. */
 export interface DesktopPresetAddInput {
