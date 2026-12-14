@@ -134,7 +134,7 @@ afterEach(async () => {
 	for (const cleanup of cleanups.splice(0)) await cleanup();
 });
 
-async function createHarness(turns: Scripted[], rules: Rule[]) {
+async function createHarness(turns: Scripted[], rules: Rule[], slowPublication = false) {
 	const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-sdk-ttsr-"));
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 	if (!model) throw new Error("Expected bundled Anthropic test model");
@@ -161,6 +161,21 @@ async function createHarness(turns: Scripted[], rules: Rule[]) {
 			return "call" in scripted ? toolCallStream(m, scripted.call, scripted.deltas) : textStream(m, scripted.text);
 		}) satisfies AgentOptions["streamFn"],
 	});
+	if (slowPublication) {
+		const subscribe = agent.subscribeCanonicalEvents.bind(agent);
+		spyOn(agent, "subscribeCanonicalEvents").mockImplementation(processor =>
+			subscribe(async event => {
+				await processor(event);
+				if (
+					event.type === "message_end" &&
+					event.message.role === "assistant" &&
+					event.message.stopReason === "aborted"
+				) {
+					await Bun.sleep(250);
+				}
+			}),
+		);
+	}
 	const settings = Settings.isolated({ "compaction.enabled": false, "todo.reminders": false });
 	settings.setModelRole("default", `${model.provider}/${model.id}`);
 	const ttsrManager = new TtsrManager({ interruptMode: "always", contextMode: "keep" });
@@ -332,6 +347,15 @@ test("an SDK turn interrupted once by a tool-only TTSR rule settles completed wi
 	// The interrupted call never ran.
 	expect(h.executed).not.toContainEqual({ command: "run --danger now" });
 }, 30_000);
+
+test("a slow interrupted publication settles before TTSR resumes the SDK turn", async () => {
+	const h = await createHarness([blocked, { text: "Recovered" }], [rule()], true);
+	const ids = await h.submit("run the probe");
+	await expectCompleted(h, ids, "Recovered");
+	expect(h.streamCalls()).toBe(2);
+	expect(h.assistantStops()).toEqual(["aborted", "stop"]);
+	expect(h.executed).toEqual([]);
+}, 15_000);
 
 test("a non-interrupting TTSR rule keeps settling the SDK turn completed", async () => {
 	const h = await createHarness([blocked, { text: "All done." }], [rule({ interruptMode: "never" })]);
