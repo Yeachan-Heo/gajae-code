@@ -10,6 +10,7 @@ import { TempDir } from "@gajae-code/utils";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal";
 import { ModelRegistry } from "../src/config/model-registry";
 import type { ExtensionCommandContextActions } from "../src/extensibility/extensions";
+import { runFreshAudit } from "../src/fresh-audit/audit";
 import { sessionStateDir } from "../src/gjc-runtime/session-layout";
 import { planSnapshotHash } from "../src/modes/components/plan-preview-overlay";
 import { BtwController } from "../src/modes/controllers/btw-controller";
@@ -237,6 +238,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 			managerRotates ||
 			rotatesBeforeResume ||
 			vetoesResume ||
+			outcome === "rollback restores successor" ||
 			outcome === "rollback" ||
 			outcome === "rollback source cleanup fails"
 		) {
@@ -273,7 +275,10 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 						}
 						return beforeSwitch();
 					});
-					api.on("session_switch", (_event, ctx) => {
+					api.on("session_switch", (event, ctx) => {
+						if (event.reason === "resume" && outcome === "rollback") {
+							api.appendEntry("committed-recovery-hook", { published: true });
+						}
 						ctx.ui.onTerminalInput(newInput);
 						ctx.ui.onTerminalInput(sharedInput);
 						ctx.ui.setWidget("shared", ["Successor shared widget"]);
@@ -342,6 +347,9 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 			}
 			let rejectedRestore: { source: string; successor: string | undefined } | undefined;
 			let restoreCredentials: (() => void) | undefined;
+			const pauseLookup = outcome === "rollback restores successor";
+			const lookupEntered = Promise.withResolvers<void>();
+			const releaseLookup = Promise.withResolvers<void>();
 			if (outcome.startsWith("rollback")) {
 				const allocate = ArtifactManager.prototype.allocatePath;
 				vi.spyOn(ArtifactManager.prototype, "allocatePath").mockImplementation(async function (
@@ -371,7 +379,15 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 							restoreRejected
 						) {
 							// Keep ambient credentials from turning the real resume into a successful switch.
-							const unavailable = vi.spyOn(authStorage, "getApiKey").mockResolvedValue(undefined);
+							const unavailable = pauseLookup
+								? vi.spyOn(session.modelRegistry, "getApiKey").mockImplementation(async () => {
+										if (manager.getSessionFile() === sourceFile) {
+											lookupEntered.resolve();
+											await releaseLookup.promise;
+										}
+										return undefined;
+									})
+								: vi.spyOn(authStorage, "getApiKey").mockResolvedValue(undefined);
 							restoreCredentials = () => unavailable.mockRestore();
 						}
 						throw new Error("fixture: successor artifact allocation failed");
@@ -485,12 +501,59 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 			oldInput.mockClear();
 			sharedInput.mockClear();
 
-			expect(
-				await executeBuiltinSlashCommand("/fresh-audit", {
-					ctx: auditMode as never,
-					handleBackgroundCommand: () => {},
-				}),
-			).toBe(true);
+			const restart = executeBuiltinSlashCommand("/fresh-audit", {
+				ctx: auditMode as never,
+				handleBackgroundCommand: () => {},
+			});
+			let stagedSourceBytes: string | undefined;
+			try {
+				if (pauseLookup) {
+					const paused = await Promise.race([lookupEntered.promise.then(() => true), restart.then(() => false)]);
+					if (!paused) throw new Error("Fixture did not pause source model lookup");
+					expect(manager.getSessionId()).toBe(sourceId);
+					expect(JSON.stringify(created.session.agent.state.messages)).toContain(request);
+					stagedSourceBytes = await Bun.file(sourceFile).text();
+					const active = created.session;
+					const leaf = manager.getLeafId();
+					const thinking = active.thinkingLevel;
+					const tier = active.serviceTier;
+					if (!leaf || thinking === undefined) throw new Error("Missing staged source state");
+					const writes = {
+						...recoveryPublications(active, leaf, "unavailable-turn"),
+						message: () =>
+							active.appendMessageForSession({ role: "user", content: "Staged write", timestamp: Date.now() }),
+						background: () =>
+							active.appendMessageInBackground({
+								role: "user",
+								content: "Staged background write",
+								timestamp: Date.now(),
+							}),
+						thinking: () => active.setThinkingLevelForControl(thinking, false),
+						tier: () => active.setServiceTier("priority"),
+						audit: () => runFreshAudit(active),
+					};
+					const refusals = await Promise.all(
+						Object.entries(writes).map(async ([name, write]) => {
+							try {
+								await write();
+								return [name, "fulfilled"];
+							} catch (error) {
+								return [name, (error as { code?: string }).code];
+							}
+						}),
+					);
+					expect(Object.fromEntries(refusals)).toEqual(
+						Object.fromEntries(Object.keys(writes).map(name => [name, "busy"])),
+					);
+					expect(manager.getLeafId()).toBe(leaf);
+					expect(active.thinkingLevel).toBe(thinking);
+					expect(active.serviceTier).toBe(tier);
+					expect(runCritic).toHaveBeenCalledTimes(1);
+				}
+			} finally {
+				releaseLookup.resolve();
+				expect(await restart).toBe(true);
+			}
 			expect(selector).toHaveBeenCalledWith(
 				expect.stringContaining("OKAY"),
 				expect.arrayContaining(["Restart from audit (new clean session)"]),
@@ -645,6 +708,8 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 					expect(showError).toHaveBeenCalledWith(expect.stringContaining("the new session was restored"));
 					if (!failedSuccessor.file) throw new Error("Fixture did not allocate the restored successor");
 					const sourceBeforeTurn = await Bun.file(sourceFile).text();
+					if (!stagedSourceBytes) throw new Error("Missing staged source snapshot");
+					expect(sourceBeforeTurn).toBe(stagedSourceBytes);
 					authStorage.setRuntimeApiKey("anthropic", "fixture-only");
 					restoreCredentials?.();
 					const followUp = "Continue in the restored successor";
@@ -734,6 +799,11 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				const reopened = await SessionManager.open(sourceFile, SessionManager.managedDestination(cwd, cwd));
 				try {
 					expect(reopened.getSessionId()).toBe(sourceId);
+					expect(
+						reopened
+							.getBranch()
+							.some(entry => entry.type === "custom" && entry.customType === "committed-recovery-hook"),
+					).toBe(outcome === "rollback");
 					const messages = reopened.getBranchForFidelity().flatMap(entry => {
 						if (entry.type !== "message" || (entry.message.role !== "user" && entry.message.role !== "assistant"))
 							return [];

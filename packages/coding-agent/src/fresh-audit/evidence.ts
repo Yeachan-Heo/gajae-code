@@ -404,20 +404,20 @@ function assertNestedJsonMasked(text: string, redact: (text: string) => string):
 	}
 }
 
+function isCompleteJsonDocument(text: string): boolean {
+	if (!/^\s*["[{]/.test(text)) return false;
+	try {
+		JSON.parse(text);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 // Check individual strings as well as the enclosing text for anchored rules.
 function checkJsonTokens(text: string, redact: (text: string) => string): void {
 	if (!text.includes('"')) return;
-	// Only a complete JSON document establishes unambiguous token boundaries.
-	// In prose, a backslash before an opening quote may belong to the prefix.
-	let structured = false;
-	if (/^\s*["[{]/.test(text)) {
-		try {
-			JSON.parse(text);
-			structured = true;
-		} catch {
-			// Keep checking escaped openings in mixed or incomplete text.
-		}
-	}
+	const structured = isCompleteJsonDocument(text);
 	let budget = 16 * text.length;
 	for (let start = text.indexOf('"'); start >= 0; start = text.indexOf('"', start + 1)) {
 		let end = start + 1;
@@ -436,8 +436,9 @@ function checkJsonTokens(text: string, redact: (text: string) => string): void {
 		if (redact(decoded) !== decoded) {
 			throw new Error("Secret masking could not verify nested JSON in the fresh audit.");
 		}
-		// Encoded strings in a document are checked again after decoding.
-		if (structured) start = end;
+		// A complete encoded document retains its boundaries inside a prose
+		// wrapper. Its interior is inspected on the next decode pass.
+		if (structured || isCompleteJsonDocument(decoded)) start = end;
 	}
 }
 

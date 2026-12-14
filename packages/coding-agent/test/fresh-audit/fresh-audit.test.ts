@@ -3331,6 +3331,41 @@ describe("fresh-audit publication and sharing", () => {
 		expect(sessionManager.getSessionId()).toBe(source);
 	});
 
+	it.each([false, true])("rechecks nested encoded arrays inside a restart wrapper (matching: %s)", async matching => {
+		using profile = TempDir.createSync("@gjc-audit-array-seed-");
+		const agentDir = profile.path();
+		const cwd = ctx.tempDir;
+		const settings = ctx.session.settings.snapshot();
+		settings.set("secrets.enabled", true);
+		const secret = "LongArrayCanary8474";
+		await Bun.write(
+			path.join(agentDir, "secrets.yml"),
+			JSON.stringify([{ type: "regex", content: `^${secret}$`, mode: "replace", replacement: "[masked]" }]),
+		);
+		const { session } = await createLifecycleSession(cwd, settings, undefined, agentDir);
+		try {
+			const values = Array<string>(256).fill("x");
+			if (matching) values[255] = secret;
+			const goal = JSON.stringify(JSON.stringify(values));
+			await session.prompt(goal);
+			if (matching) {
+				await expect(runFreshAudit(session)).rejects.toThrow(/masking/i);
+				return;
+			}
+			const audit = await runFreshAudit(session);
+			await restartFromAuditArtifact(session, audit.artifact);
+			const file = session.sessionFile;
+			if (!file) throw new Error("No successor");
+			expect(await session.switchSession(file)).toBe(true);
+			mock.reset();
+			await session.prompt("Continue");
+			expect(JSON.stringify(mock.calls[0].context.messages)).toContain("Original user request(s), verbatim");
+			expect((await runFreshAudit(session)).record.bundle.userRequests.entries[0]?.text).toBe(goal);
+		} finally {
+			await session.dispose();
+		}
+	});
+
 	it("can still restart a nested clipped carried request with masking disabled", async () => {
 		const { session } = ctx;
 		await session.prompt("x".repeat(17000));

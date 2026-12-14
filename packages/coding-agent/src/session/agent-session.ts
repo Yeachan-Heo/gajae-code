@@ -3467,6 +3467,7 @@ const SAMPLING_SETTING_PATHS = ["temperature", "topP", "topK", "minP", "presence
 const RECAP_INVALIDATING_TRANSITIONS: readonly string[] = [
 	"new-session",
 	"restart-from-audit",
+	"fresh-audit-recovery",
 	"switch-session",
 	"clear-context",
 	"fork",
@@ -5645,11 +5646,19 @@ export class AgentSession {
 	/** Closed admission invalidates publication without blocking normal transition bookkeeping. */
 	#assertPublicationAdmissionOpen(): void {
 		if (this.#sessionAdmissionClosed) throw this.#sessionAdmissionBusyError();
+		this.#assertRecoveryPublicationSafe();
 	}
 
-	/** Disposal may finish admitted work; an unverified recovery may not publish at all. */
+	#recoveryPublicationBlocked(): boolean {
+		return (
+			this.#sessionAdmissionClosed === "recovery" ||
+			(this.#sessionTransitionKind === "fresh-audit-recovery" && !this.#sessionTransitionCommitted)
+		);
+	}
+
+	/** External publishers may not target a staged or unverified transcript. */
 	#assertRecoveryPublicationSafe(): void {
-		if (this.#sessionAdmissionClosed === "recovery") throw this.#sessionAdmissionBusyError();
+		if (this.#recoveryPublicationBlocked()) throw this.#sessionAdmissionBusyError();
 	}
 
 	[assertFreshAuditAdmission](): void {
@@ -5797,6 +5806,7 @@ export class AgentSession {
 		try {
 			if (
 				kind === "restart-from-audit" ||
+				kind === "fresh-audit-recovery" ||
 				["new-session", "switch-session", "clear-context", "fork", "branch", "navigate-tree"].includes(kind)
 			) {
 				for (const controller of this.#configurationReloadControllers) controller.abort();
@@ -7138,7 +7148,7 @@ export class AgentSession {
 		this.sessionManager.setRestartSeedProjectionPolicy(this.getSessionAgentDir(), config.obfuscator);
 		this.sessionManager.setSessionMemoryMode(this.settings.get("sessionMemory.mode"));
 		this.#unregisterSessionMemorySettings = this.settings.onChanged(settingPath => {
-			if (settingPath === "sessionMemory.mode" && this.#sessionAdmissionClosed !== "recovery") {
+			if (settingPath === "sessionMemory.mode" && !this.#recoveryPublicationBlocked()) {
 				this.sessionManager.setSessionMemoryMode(this.settings.get("sessionMemory.mode"));
 			}
 		});
@@ -16608,6 +16618,7 @@ export class AgentSession {
 		const activeToolSelectionRevision = this.#activeToolSelectionRevision;
 		const selectionIsCurrent = () =>
 			this.#sessionAdmissionClosed !== "recovery" &&
+			(options?.persistMCPSelection === false || !this.#recoveryPublicationBlocked()) &&
 			(options?.fence?.isCurrent() ?? true) &&
 			(options?.expectedActiveToolSelectionRevision === undefined ||
 				(options.expectedActiveToolSelectionRevision === activeToolSelectionRevision &&
@@ -18936,7 +18947,8 @@ export class AgentSession {
 	 */
 	async #persistExecutionMessage(label: string, message: SessionPersistedMessage): Promise<void> {
 		try {
-			this.#assertRecoveryPublicationSafe();
+			// Recovery drains already-admitted command results before staging the source.
+			if (this.#sessionAdmissionClosed === "recovery") throw this.#sessionAdmissionBusyError();
 			this.sessionManager.appendMessage(message);
 		} catch (error) {
 			this.#reportBackgroundRefusal(label, error instanceof Error ? error.message : String(error));
@@ -24773,7 +24785,7 @@ export class AgentSession {
 	async setSessionName(name: string, source: "auto" | "user" = "auto"): Promise<boolean> {
 		this.#assertRecoveryPublicationSafe();
 		return this.sessionManager.setSessionName(name, source, {
-			isCurrent: () => this.#sessionAdmissionClosed !== "recovery",
+			isCurrent: () => !this.#recoveryPublicationBlocked(),
 		});
 	}
 
@@ -32358,7 +32370,7 @@ export class AgentSession {
 			configuredChain?.origin === "legacy_session" &&
 			configuredChain.entries.length === 1 &&
 			settingsEntries.length > 1;
-		if (materializeSettingsChain && materializeLegacyChain && this.#sessionAdmissionClosed !== "recovery") {
+		if (materializeSettingsChain && materializeLegacyChain && !this.#recoveryPublicationBlocked()) {
 			this.setConfiguredModelChain("default", settingsEntries, "modelRoles");
 		}
 		const chain: ConfiguredFallbackChain = materializeSettingsChain
@@ -36007,7 +36019,7 @@ export class AgentSession {
 			sessionIdentityCommitted = false;
 		};
 		assertAuditIdentity();
-		this.#beginSessionTransition("switch-session");
+		this.#beginSessionTransition(auditRecovery ? "fresh-audit-recovery" : "switch-session");
 		try {
 			const previousSessionFile = this.sessionManager.getSessionFile();
 			let switchingToDifferentSession = previousSessionFile
