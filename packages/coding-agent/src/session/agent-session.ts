@@ -19455,7 +19455,7 @@ export class AgentSession {
 					this.#toolChoiceQueue.removeByLabel("eager-todo");
 				}
 				if (!options?.synthetic) {
-					await this.#enforcePlanModeToolDecision();
+					await this.#enforcePlanModeToolDecision(this.#findLastAssistantMessage());
 				}
 			},
 			options?.preflightSignal,
@@ -19718,6 +19718,10 @@ export class AgentSession {
 				let preflightCancelled = false;
 				let durableAcceptanceCompleted = false;
 				let skillTurnCompleted = false;
+				const enforceDecision =
+					options?.promptPrelude?.enforcePlanModeDecision ?? hasDispatchedSkillIdentity(message);
+				let skillAssistant: AssistantMessage | undefined;
+				let unsubscribe: (() => void) | undefined;
 				const commitAcceptance = async () => {
 					activationSeed = await this.#seedSkillPromptActiveStateSafely(customMessage);
 					await this.#syncSkillPromptActiveStateSafely(customMessage, true, activationSeed?.seeded !== true);
@@ -19743,6 +19747,20 @@ export class AgentSession {
 					}
 					await this.#promptWithMessage(customMessage, textContent, {
 						...internalOptions,
+						onRunAccepted: handle => {
+							if (!enforceDecision) return;
+							// Recovery can drain a deferred SDK run before this prompt returns.
+							// Follow retries of the accepted skill, never the successor.
+							unsubscribe = this.agent.subscribe(event => {
+								if (
+									event.type === "message_end" &&
+									event.message.role === "assistant" &&
+									this.#activeLogicalRunId === handle.logicalRunId
+								) {
+									skillAssistant = event.message;
+								}
+							});
+						},
 						prependMessages: options?.promptPrelude?.eagerTodoPrelude
 							? [options.promptPrelude.eagerTodoPrelude.message]
 							: undefined,
@@ -19754,11 +19772,9 @@ export class AgentSession {
 						skipCompactionCheck: options?.skipCompactionCheck,
 					});
 					skillTurnCompleted = true;
-					// Run acceptance released admission. Start the reminder before yielding
-					// to skill cleanup, where a successor could replace the last assistant turn.
-					if (options?.promptPrelude?.enforcePlanModeDecision ?? hasDispatchedSkillIdentity(message)) {
+					if (enforceDecision) {
 						this.#throwLatchedAppendRejection(undefined);
-						await this.#enforcePlanModeToolDecision();
+						await this.#enforcePlanModeToolDecision(skillAssistant);
 					}
 				} catch (error) {
 					if (!skillTurnCompleted && (isPromptPreflightCancelledError(error) || !durableAcceptanceCompleted)) {
@@ -19767,6 +19783,7 @@ export class AgentSession {
 					}
 					throw error;
 				} finally {
+					unsubscribe?.();
 					this.#toolChoiceQueue.removeByLabel("eager-todo");
 					if (!preflightCancelled) await this.#syncSkillPromptActiveStateSafely(customMessage, false);
 				}
@@ -29451,11 +29468,10 @@ export class AgentSession {
 		this.#checkpointState = undefined;
 		this.#pendingRewindReport = undefined;
 	}
-	async #enforcePlanModeToolDecision(): Promise<void> {
+	async #enforcePlanModeToolDecision(assistantMessage: AssistantMessage | undefined): Promise<void> {
 		if (!this.#planModeState?.enabled) {
 			return;
 		}
-		const assistantMessage = this.#findLastAssistantMessage();
 		if (!assistantMessage) {
 			return;
 		}

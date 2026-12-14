@@ -421,7 +421,15 @@ function tuiSkillPrompt(rewritten = false) {
 	);
 }
 
-for (const route of ["inline", "inlineFollowUp", "synthetic", "steer", "followUp", "rewritten"] as const) {
+for (const route of [
+	"inline",
+	"inlineFollowUp",
+	"synthetic",
+	"steer",
+	"followUp",
+	"rewritten",
+	"deferredSdk",
+] as const) {
 	test.serial(`checks plan-mode decisions only for idle user skill turns: ${route}`, async () => {
 		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-skill-plan-mode-reroute-"));
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
@@ -431,7 +439,11 @@ for (const route of ["inline", "inlineFollowUp", "synthetic", "steer", "followUp
 		const askTool = makeTool("ask");
 		const resolveTool = makeTool("resolve");
 		const mock = createMockModel({
-			responses: [{ content: ["skill complete"] }, { content: ["plan reminder complete"] }],
+			responses: [
+				{ content: ["skill complete"] },
+				...(route === "deferredSdk" ? [{ content: ["successor failed"], stopReason: "error" as const }] : []),
+				{ content: ["plan reminder complete"] },
+			],
 		});
 		const agent = new Agent({
 			getApiKey: () => "test-key",
@@ -461,7 +473,24 @@ for (const route of ["inline", "inlineFollowUp", "synthetic", "steer", "followUp
 		session.setPlanModeState({ enabled: true, planFilePath: path.join(tempDir, "plan.md") });
 		const resetFallbackBudget = vi.spyOn(FallbackChainController.prototype, "resetAttemptBudget");
 		const prompt = vi.spyOn(session, "prompt");
-		if (route === "rewritten") {
+		if (route === "deferredSdk") {
+			const blocker: AgentMessage = { role: "user", content: "blocker", timestamp: Date.now() };
+			agent.followUp(blocker);
+			await session.sendUserMessage("SDK successor", {
+				deliverAs: "followUp",
+				preflightSignal: new AbortController().signal,
+				sdkRunCapability: createSdkRunCapability("skill-successor"),
+				onPreflightAcceptCommit: () => {},
+			} as never);
+			agent.removeQueuedMessages(candidate => candidate === blocker);
+			await session.promptCustomMessage(tuiSkillPrompt(), { streamingBehavior: "steer" });
+			expect(agent.state.messages.filter(m => m.role === "assistant").map(m => m.stopReason)).toEqual([
+				"stop",
+				"error",
+				"stop",
+			]);
+			expect(prompt).toHaveBeenCalledTimes(1);
+		} else if (route === "rewritten") {
 			const envelope = tuiSkillPrompt(true);
 			expect(isExplicitUserSkillPrompt(envelope)).toBe(false);
 			await session.promptCustomMessage(envelope, { streamingBehavior: "steer" });
