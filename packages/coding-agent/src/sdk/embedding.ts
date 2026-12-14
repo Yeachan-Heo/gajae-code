@@ -10,7 +10,6 @@ import { Settings } from "../config/settings";
 import { validateSettingPatch } from "../config/settings-schema";
 import { loadSlashCommands } from "../extensibility/slash-commands";
 import { initializeLocalRoot } from "../internal-urls";
-import { usePostmortemSignalExitAuthority } from "../lsp/client";
 import { type InitializeExtensionsOptions, initializeExtensions } from "../modes/runtime-init";
 import { AgentRegistry } from "../registry/agent-registry";
 import { ManagedCommittedMutationError } from "../session/internal/managed-session-storage";
@@ -739,8 +738,7 @@ export async function deleteEmbeddedSession(
 	await new FileSessionStorage().deleteSessionWithArtifacts(file);
 }
 
-/** Process-entrypoint cleanup keeps the SDK's signal-exit authority intact. */
+/** Process-entrypoint cleanup, run by the shared postmortem handler that owns signal exit status. */
 export function registerEmbeddedProcessCleanup(name: string, cleanup: () => Promise<void>): () => void {
-	usePostmortemSignalExitAuthority();
 	return postmortem.register(name, cleanup);
 }
