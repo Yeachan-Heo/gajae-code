@@ -1544,7 +1544,9 @@ export class ExtensionUiController {
 	 */
 	addExtensionTerminalInputListener(handler: TerminalInputHandler): () => void {
 		if (this.#isStopped()) return () => {};
-		const unsubscribe = this.ctx.ui.addInputListener(handler);
+		// The TUI keys listeners by function identity. A resumed extension may
+		// register the same callback before its predecessor is unsubscribed.
+		const unsubscribe = this.ctx.ui.addInputListener(data => handler(data));
 		this.#extensionTerminalInputUnsubscribers.add(unsubscribe);
 		return () => {
 			unsubscribe();

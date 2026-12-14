@@ -1900,7 +1900,7 @@ export class CommandController {
 			this.ctx.showWarning("Restart from audit failed: the audited session is no longer active.");
 			return;
 		}
-		const cleanupPreviousSessionUi = captureSessionSwitchCleanup?.();
+		let cleanupPreviousSessionUi: ((kind: "successor" | "rollback") => void) | undefined;
 		let owned: { kind: "successor" | "rollback"; id: string; generation: number } | undefined;
 		const ownsSuccessor = () => owned?.kind === "successor" && isCurrent(owned.id, owned.generation);
 		let result: RestartFromAuditResult | undefined;
@@ -1912,6 +1912,8 @@ export class CommandController {
 				try {
 					result = await restartFromAuditWithOwner(session, audit.record, audit.artifact, (kind, id) => {
 						owned = { kind, id, generation: manager.getSessionIdentityGeneration() };
+						// Include registrations from before-switch hooks, but never the resumed UI.
+						if (kind === "successor") cleanupPreviousSessionUi = captureSessionSwitchCleanup?.();
 					});
 				} catch (error) {
 					const message = error instanceof Error ? error.message : String(error);

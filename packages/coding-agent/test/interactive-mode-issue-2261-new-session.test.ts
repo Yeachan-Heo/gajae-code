@@ -155,6 +155,8 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		const manager = SessionManager.create(cwd, SessionManager.managedDestination(cwd, cwd));
 		const oldInput = vi.fn(() => undefined);
 		const newInput = vi.fn(() => undefined);
+		const sharedInput = vi.fn(() => undefined);
+		const lateInput = vi.fn(() => undefined);
 		const beforeSwitch = vi.fn(() => (outcome === "veto" ? { cancel: true as const } : undefined));
 		if (outcome === "rollback") authStorage.setRuntimeApiKey("anthropic", "fixture-only");
 		const created = await createAgentSession({
@@ -174,12 +176,17 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				api => {
 					api.on("session_start", (_event, ctx) => {
 						ctx.ui.onTerminalInput(oldInput);
+						ctx.ui.onTerminalInput(sharedInput);
 						ctx.ui.setWidget("source-only", ["Source-only widget"]);
 						ctx.ui.setWidget("shared", ["Source shared widget"]);
 					});
-					api.on("session_before_switch", beforeSwitch);
+					api.on("session_before_switch", (event, ctx) => {
+						if (event.reason === "new") ctx.ui.onTerminalInput(lateInput);
+						return beforeSwitch();
+					});
 					api.on("session_switch", (_event, ctx) => {
 						ctx.ui.onTerminalInput(newInput);
+						ctx.ui.onTerminalInput(sharedInput);
 						ctx.ui.setWidget("shared", ["Successor shared widget"]);
 					});
 				},
@@ -252,6 +259,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 			terminal.sendInput("a");
 			expect(oldInput).toHaveBeenCalledWith("a");
 			oldInput.mockClear();
+			sharedInput.mockClear();
 
 			expect(
 				await executeBuiltinSlashCommand("/fresh-audit", {
@@ -269,6 +277,8 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				expect(created.session.sessionManager.getSessionFile()).toBe(sourceFile);
 				terminal.sendInput("b");
 				expect(newInput).toHaveBeenCalledTimes(1);
+				expect(sharedInput).toHaveBeenCalledTimes(1);
+				expect(lateInput).not.toHaveBeenCalled();
 				expect(newInput).toHaveBeenCalledWith("b");
 				expect(oldInput).not.toHaveBeenCalled();
 				expect(widgets()).not.toContain("Source-only widget");
@@ -278,6 +288,8 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 			expect(beforeSwitch).toHaveBeenCalledTimes(1);
 			expect(auditMode.planModeController.enabled).toBe(outcome === "veto");
 			terminal.sendInput("b");
+			expect(sharedInput).toHaveBeenCalledTimes(outcome === "provenance failure" ? 0 : 1);
+			expect(lateInput).toHaveBeenCalledTimes(outcome === "veto" ? 1 : 0);
 			if (outcome === "veto") {
 				expect(manager.getSessionId()).toBe(sourceId);
 				expect(oldInput).toHaveBeenCalledWith("b");
