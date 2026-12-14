@@ -44,6 +44,7 @@ import {
 	truncateToWidth,
 } from "../../tools/render-utils";
 import { toolRenderers } from "../../tools/renderers";
+import { safeSubsessionError } from "../../tools/subsession";
 import { renderStatusLine } from "../../tui";
 import {
 	containsSixelSequence,
@@ -1071,11 +1072,14 @@ export class ToolExecutionComponent extends Container {
 				typeof receipt.hostState === "string" &&
 				["open", "closing", "closed", "uncertain"].includes(receipt.hostState);
 			const started = valid && receipt.hostState === "open" && !this.#isPartial && !this.#result?.isError;
-			const status = started
-				? "started"
-				: !this.#result || this.#isPartial
-					? "admission pending"
-					: "admission unconfirmed";
+			const failed = !this.#isPartial && this.#result?.isError;
+			const status = failed
+				? "admission failed"
+				: started
+					? "started"
+					: !this.#result || this.#isPartial
+						? "admission pending"
+						: "admission unconfirmed";
 			const lines = [
 				renderStatusLine(
 					{
@@ -1085,7 +1089,10 @@ export class ToolExecutionComponent extends Container {
 					theme,
 				),
 			];
-			if (valid) {
+			if (failed) {
+				const error = safeSubsessionError(recordValue(receipt?.error)?.code);
+				lines.push(`${error.code}: ${receiptText(error.message)}`);
+			} else if (valid) {
 				lines.push(`${receiptText(receipt.label)} [GJC] · ${handle}`);
 				lines.push(
 					`cwd: ${receiptText(shortenPath(receipt.cwd as string))} · parent: ${receiptText(this.#parentAgentId ?? "unavailable")} · turn: ${turnRef}`,
@@ -1095,7 +1102,7 @@ export class ToolExecutionComponent extends Container {
 			} else {
 				lines.push("[GJC] · awaiting a validated spawn receipt");
 			}
-			lines.push(this.#hubHint(valid ? handle : undefined));
+			if (!failed) lines.push(this.#hubHint(valid ? handle : undefined));
 			const bg = (text: string) =>
 				theme.bg(started ? "toolSuccessBg" : this.#result?.isError ? "toolErrorBg" : "toolPendingBg", text);
 			if (this.#usesContentBox) {

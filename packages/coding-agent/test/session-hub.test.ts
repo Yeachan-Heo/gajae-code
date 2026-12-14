@@ -1,16 +1,19 @@
 import { beforeAll, expect, test } from "bun:test";
-import { visibleWidth } from "@gajae-code/tui";
+import { type TUI, visibleWidth } from "@gajae-code/tui";
 import { BUILTIN_SLASH_COMMANDS } from "../src/extensibility/slash-commands";
 import { SessionHub } from "../src/modes/components/session-hub";
 import { SessionObserverOverlayComponent } from "../src/modes/components/session-observer-overlay";
+import { ToolExecutionComponent } from "../src/modes/components/tool-execution";
 import { SelectorController } from "../src/modes/controllers/selector-controller";
 import { IrcObservationLedger } from "../src/modes/irc-observation-ledger";
 import { EMPTY_JOBS_SNAPSHOT } from "../src/modes/jobs-observer";
 import { SessionObserverRegistry } from "../src/modes/session-observer-registry";
 import { initTheme } from "../src/modes/theme/theme";
 import type { InteractiveModeContext } from "../src/modes/types";
+import { SubsessionError } from "../src/sdk/subsession-service";
 import { type BuiltinSlashCommandRuntime, executeBuiltinSlashCommand } from "../src/slash-commands/builtin-registry";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../src/task/types";
+import { SubsessionTool } from "../src/tools/subsession";
 import { EventBus } from "../src/utils/event-bus";
 
 beforeAll(() => initTheme());
@@ -245,4 +248,62 @@ test("IRC counts only unseen retained observations and scrolls back without losi
 	ledger.reset();
 	expect(view()).toContain("No IRC");
 	expect(ledger.unreadCount).toBe(0);
+});
+
+test("failed subsession cards show local admission reasons without backend output or a Hub target", async () => {
+	for (const [code, message] of [
+		["capacity", "Subsession capacity has been reached."],
+		["invalid_input", "Invalid subsession arguments. Supply only the fields documented for this action."],
+		["closed", "The parent or child is closed for this operation."],
+	] as const) {
+		const tool = new SubsessionTool(() => {
+			throw new SubsessionError(code, "private-backend-secret\x1b]52;c;private-clipboard\x07");
+		});
+		const result = await tool.execute("spawn-error", { action: "spawn", prompt: "private-prompt" });
+		expect(result.details).toEqual({ error: { code, message } });
+		expect(result.isError).toBe(true);
+		const component = new ToolExecutionComponent(
+			"subsession",
+			{ action: "spawn", prompt: "private-prompt" },
+			{ showImages: false },
+			undefined,
+			{ requestRender() {} } as unknown as TUI,
+		);
+		try {
+			component.updateResult(result, true);
+			expect(Bun.stripANSI(component.render(160).join("\n"))).toContain("admission pending");
+			component.updateResult(result);
+			for (const expanded of [false, true]) {
+				component.setExpanded(expanded);
+				const output = Bun.stripANSI(component.render(160).join("\n"));
+				expect(output).toContain("Subsession admission failed");
+				expect(output).toContain(`${code}: ${message}`);
+				expect(output).not.toContain("private-");
+				expect(output).not.toContain("awaiting a validated");
+				expect(output).not.toContain("/hub");
+			}
+			for (const details of [
+				{ error: { code, message: "private-forged-message" } },
+				{ error: { code: "private-unknown-code", message: "private-forged-message" } },
+				{ error: { code: "__proto__" } },
+				null,
+			]) {
+				component.updateResult({
+					content: [{ type: "text", text: "private-raw-output" }],
+					details,
+					isError: true,
+				});
+				for (const expanded of [false, true]) {
+					component.setExpanded(expanded);
+					const output = Bun.stripANSI(component.render(160).join("\n"));
+					expect(output).toContain(details?.error.code === code ? `${code}: ${message}` : "unavailable:");
+					expect(output).not.toContain("private-");
+					expect(output).not.toContain("/hub");
+				}
+				for (const row of component.render(40)) expect(visibleWidth(row)).toBeLessThanOrEqual(40);
+			}
+		} finally {
+			component.dispose();
+		}
+	}
 });

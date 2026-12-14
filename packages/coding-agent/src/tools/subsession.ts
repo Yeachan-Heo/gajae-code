@@ -63,6 +63,15 @@ const errorMessages = {
 	unavailable: "The subsession service or operation is unavailable; completion is not confirmed.",
 } as const;
 
+/** Reconstruct local errors without trusting backend or persisted receipt messages. */
+export function safeSubsessionError(code: unknown): { code: keyof typeof errorMessages; message: string } {
+	const safeCode =
+		typeof code === "string" && Object.hasOwn(errorMessages, code)
+			? (code as keyof typeof errorMessages)
+			: "unavailable";
+	return { code: safeCode, message: errorMessages[safeCode] };
+}
+
 function required<T>(value: T | undefined): T {
 	if (value === undefined) throw new SubsessionError("invalid_input", errorMessages.invalid_input);
 	return value;
@@ -197,9 +206,10 @@ export class SubsessionTool implements AgentTool<typeof subsessionSchema, Receip
 			}
 		} catch (error) {
 			// Backend messages, causes, stacks, and validation inputs can contain credentials.
-			const code =
-				error instanceof SubsessionError && Object.hasOwn(errorMessages, error.code) ? error.code : "unavailable";
-			return receipt({ error: { code, message: errorMessages[code] } }, true);
+			return receipt(
+				{ error: safeSubsessionError(error instanceof SubsessionError ? error.code : undefined) },
+				true,
+			);
 		}
 	}
 }
