@@ -736,7 +736,7 @@ describe("fresh-audit evidence bundle", () => {
 		await expect(load([ref, { ...ref, artifact: nonBase64 }])).rejects.toThrow("recorded sha256 or byte count");
 
 		const maskedSeed = seedEntry({
-			userRequests: [{ text: "use this", images: [{ ...ref, mimeType: "image/private" }] }],
+			userRequests: [{ text: "use this", fieldSpans: [], images: [{ ...ref, mimeType: "image/private" }] }],
 		});
 		const masked = await resolveUserRequestImages(
 			extractUserRequests([maskedSeed], text => text.replaceAll("private", "[masked]"), new Set([maskedSeed.id])),
