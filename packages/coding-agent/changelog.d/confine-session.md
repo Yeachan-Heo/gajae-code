@@ -29,3 +29,9 @@
 - Confined `search` streams matches from the sandboxed worker as they are found instead of after the walk ends.
 - Shell container directories a killed gjc process left in the temp directory are removed when the next process creates its own.
 - A rejected sandbox profile in the confined walk worker reports the reason `sandbox_init` gave.
+- A confined session offers only audited built-in tools. `bisect`, `browser`, `computer`, `debug`, `eval`, `github`, `irc`, `lsp`, `python`, `recipe`, `skill`, `skill_discovery`, `ssh`, and future tools are withheld, because they run host processes or reach state outside the root.
+- `memory://`, `issue://`, and `pr://` are refused in a confined session.
+- A confined session can no longer write, delete, or create anything under `.gjc` at any depth, through file tools or the shell, so it cannot plant a symlink that redirects gjc's own state writes or forge project configuration.
+- A confined launch ignores the project settings layer, project and ancestor rules, skills, prompt templates, and slash commands, and removes values the project `.env` supplied; it is refused when the project `.env` cannot be read in full.
+- gjc no longer runs host git inside a confined root, where the model can change `.git/config`: the status line skips git status and the pull request lookup, isolated tasks are refused, the exit postmortem and prompt-deadline autosave skip git, and gjc's git helpers refuse any directory beneath a confined root.
+- A confined `bash` call with an outside working directory is refused before gjc checks whether that directory exists, and the tmux self-injection guard no longer runs host `tmux` for it.
