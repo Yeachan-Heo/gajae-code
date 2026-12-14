@@ -5,8 +5,19 @@ import * as path from "node:path";
 import { logger } from "@gajae-code/utils";
 import { nativeProcessBindings } from "@gajae-code/utils/native-process";
 import { withoutProjectEnv } from "@gajae-code/utils/shell-config";
-import { resolveGjcTmuxBinary } from "../../gjc-runtime/psmux-detect";
+import {
+	GJC_PSMUX_COMMAND_ENV,
+	GJC_PSMUX_DETECTION_ENV,
+	GJC_PSMUX_FORCE_DETECT_ENV,
+	resolveGjcTmuxBinary,
+} from "../../gjc-runtime/psmux-detect";
 import { sessionRuntimeDir } from "../../gjc-runtime/session-layout";
+import {
+	GJC_PSMUX_PROFILE_FORCE_ENV,
+	GJC_TMUX_COMMAND_ENV,
+	GJC_TMUX_MOUSE_ENV,
+	GJC_TMUX_PROFILE_ENV,
+} from "../../gjc-runtime/tmux-common";
 import { resolveGjcTmuxProviderContext } from "../../gjc-runtime/tmux-provider-context";
 import {
 	createManagedGjcTmuxSession,
@@ -172,6 +183,28 @@ function filterInheritedEnvironment(environment: NodeJS.ProcessEnv | Readonly<Re
 		else dropped.push(name);
 	}
 	return { environment: filtered, dropped };
+}
+
+/** Settings of the multiplexer command itself, which choose the program, the server and the profile. */
+const MULTIPLEXER_SETTINGS = [
+	GJC_TMUX_COMMAND_ENV,
+	GJC_TMUX_PROFILE_ENV,
+	GJC_TMUX_MOUSE_ENV,
+	GJC_PSMUX_COMMAND_ENV,
+	GJC_PSMUX_DETECTION_ENV,
+	GJC_PSMUX_FORCE_DETECT_ENV,
+	GJC_PSMUX_PROFILE_FORCE_ENV,
+	"TMUX_TMPDIR",
+] as const;
+
+/** The multiplexer settings in `environment`, for a launch that must reach the server later commands look on. */
+function multiplexerSettings(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	const settings: NodeJS.ProcessEnv = {};
+	for (const name of MULTIPLEXER_SETTINGS) {
+		const value = environment[name];
+		if (value !== undefined) settings[name] = value;
+	}
+	return settings;
 }
 
 function isHeadlessState(value: unknown): value is HeadlessState {
@@ -477,9 +510,12 @@ export function createSpawnSubstrateProvider(
 			if (selected === "proof_failed")
 				return { ok: false, code: "substrate_proof_failed", message: messageFor("substrate_proof_failed") };
 			if (selected === "tmux") {
+				// The session reads the user's own `.env` files itself, so it does not inherit them. The
+				// multiplexer command does need the settings there, as `verify` and close use them.
+				const multiplexerEnv: NodeJS.ProcessEnv = { ...launchEnv, ...multiplexerSettings(env) };
 				let managed: ManagedTmuxLaunchProof;
 				try {
-					managed = launchManaged(spec, launchEnv, platform);
+					managed = launchManaged(spec, multiplexerEnv, platform);
 				} catch (error) {
 					const failure = launchFailureMessage(selected, error);
 					if (!cleanupWasVerifiedAfterManagedLaunchFailure(error))
@@ -509,11 +545,11 @@ export function createSpawnSubstrateProvider(
 					}
 				}
 				const incarnation = readIncarnation(managed.pid);
-				if (!incarnation || verifyManaged(managed, launchEnv) !== "verified") {
+				if (!incarnation || verifyManaged(managed, multiplexerEnv) !== "verified") {
 					let cleanupVerified = false;
 					let cleanupError: unknown;
 					try {
-						await closeManaged(managed, launchEnv);
+						await closeManaged(managed, multiplexerEnv);
 						cleanupVerified = true;
 					} catch (error) {
 						cleanupError = error;
