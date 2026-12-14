@@ -3445,6 +3445,30 @@ describe("fresh-audit publication and sharing", () => {
 		else await expect(result).rejects.toThrow(/masking/i);
 	});
 
+	it.each([
+		false,
+		true,
+	])("verifies a long nested JSON array without overlapping rescans (matching: %s)", async matching => {
+		const { session } = ctx;
+		await submit();
+		const secret = "LateQuotedValue8474";
+		const values = Array<string>(64).fill("x");
+		if (matching) values[63] = secret;
+		const focus = JSON.stringify(JSON.stringify(values));
+		Object.defineProperty(session, "secretObfuscator", {
+			value: new SecretObfuscator([{ type: "regex", content: `^${secret}$` }], randomBytes(32)),
+			configurable: true,
+		});
+		if (matching) {
+			await expect(runFreshAudit(session, { focus })).rejects.toThrow(/masking/i);
+			noPublication();
+		} else {
+			const audit = await runFreshAudit(session, { focus });
+			expect(audit.record.bundle.userFocus).toBe(focus);
+			expect(await restartFromAuditArtifact(session, audit.artifact)).toBeDefined();
+		}
+	});
+
 	it("restarts with nested verification under an unchanged anchored transcript policy", async () => {
 		const { session, sessionManager } = ctx;
 		const goal = "Keep Requests visible in the public chart";

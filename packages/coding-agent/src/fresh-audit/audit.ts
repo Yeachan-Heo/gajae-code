@@ -705,7 +705,7 @@ function assertNestedJsonMasked(text: string, redact: (text: string) => string):
 function checkJsonTokens(text: string, redact: (text: string) => string): void {
 	if (!text.includes('"')) return;
 	// A backslash in surrounding prose need not belong to the quoted value.
-	// Try each opening quote before decoding the whole layer, with linear work.
+	// Bound retries for malformed prose. Valid strings consume their interior.
 	let budget = 16 * text.length;
 	for (let start = text.indexOf('"'); start >= 0; start = text.indexOf('"', start + 1)) {
 		let end = start + 1;
@@ -724,6 +724,9 @@ function checkJsonTokens(text: string, redact: (text: string) => string): void {
 		if (redact(decoded) !== decoded) {
 			throw new Error("Secret masking could not verify nested JSON in the fresh audit.");
 		}
+		// Escaped quotes belong to the next layer. Reuse only the closing quote
+		// as a possible opener, since surrounding prose may have a stray quote.
+		start = end - 1;
 	}
 }
 
