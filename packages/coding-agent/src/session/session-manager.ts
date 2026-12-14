@@ -4638,10 +4638,8 @@ function inspectTranscriptBounded(
 	filePath: string,
 	storage: SessionStorage,
 	maxBytes = RESUME_TRANSCRIPT_MAX_BYTES,
-	storageBoundPath = false,
 ): { ok: true; inspection: BoundedTranscriptInspection } | { ok: false; error: ResumeTailError } {
-	// A bound managed store must inspect the admitted name, not a replacement symlink's target.
-	const canonicalPath = storageBoundPath ? filePath : resolveEquivalentPath(path.resolve(filePath));
+	const canonicalPath = resolveEquivalentPath(path.resolve(filePath));
 	let before: SessionStorageStat;
 	try {
 		before = storage.statSync(canonicalPath);
@@ -18268,15 +18266,23 @@ export class SessionManager {
 	captureAuditRecoveryTranscript(): ResumeSessionIdentity {
 		const file = this.#sessionFile;
 		if (!file) throw new Error("Restart recovery requires an existing source transcript.");
-		const captured = inspectTranscriptBounded(
-			file,
-			this.#boundedReadStorage(),
-			BOUNDED_RESUME_TRANSCRIPT_MAX_BYTES,
-			this.destination.kind === "managed",
-		);
-		if (!captured.ok || captured.inspection.identity.sessionId !== this.#sessionId)
-			throw new Error("Could not verify the existing transcript for restart recovery.");
-		const identity = captured.inspection.identity;
+		if (this.destination.kind !== "managed") {
+			const captured = inspectTranscriptBounded(file, this.#storage, BOUNDED_RESUME_TRANSCRIPT_MAX_BYTES);
+			if (!captured.ok || captured.inspection.identity.sessionId !== this.#sessionId)
+				throw new Error("Could not verify the existing transcript for restart recovery.");
+			return captured.inspection.identity;
+		}
+		// A bounded replay reader can still refer to the pre-append generation.
+		// Pin the managed writer's current descriptor and streaming digest instead.
+		const current = this.#captureManagedPersistIdentity(file);
+		if (!current.sha256) throw new Error("Missing managed transcript digest.");
+		const identity: ResumeSessionIdentity = {
+			...current,
+			canonicalPath: file,
+			sessionId: this.#sessionId,
+			mtimeMs: Number(current.mtimeNs) / 1_000_000,
+			sha256: current.sha256,
+		};
 		const bound = this.#managedPersistExpectedIdentity;
 		if (
 			bound &&
