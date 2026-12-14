@@ -47,7 +47,7 @@ async function command(
 	]);
 	clearTimeout(timer);
 	// Actionable phase evidence: each rollback build stage logs its duration so a slow or
-	// hanging stage (baseRef fetch vs offline install vs native build vs bun compile vs run)
+	// hanging stage (baseRef fetch vs frozen install vs native build vs bun compile vs run)
 	// is attributable in CI instead of the whole proof opaquely hitting the outer timeout.
 	console.error(
 		`[rollback-stage] ${label} exit=${exitCode} ms=${Date.now() - started}${timedOut ? ` TIMED_OUT>${timeoutMs}ms` : ""}`,
@@ -209,7 +209,8 @@ test("v1 SDK state transforms to a rollback directory and is executable by the p
 		shutdownCommand: string[];
 		runtimeEnvironment: { BUN_OPTIONS: string };
 	};
-	expect(manifest.strategy).toBe("isolated-worktree-offline-install-compile");
+	expect(manifest.strategy).toBe("isolated-worktree-frozen-install-compile");
+	expect(manifest.toolchain.dependencyInstall).toEqual(["bun", "install", "--frozen-lockfile"]);
 	expect(manifest.baseRef).toMatch(/^[0-9a-f]{40}$/);
 	expect(manifest.sourceEntrypoints).toEqual([
 		"packages/coding-agent/src/cli.ts",
