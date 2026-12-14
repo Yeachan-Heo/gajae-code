@@ -3380,15 +3380,13 @@ describe("fresh-audit publication and sharing", () => {
 		}
 	});
 
-	it.each([
-		"producer",
-		"restart",
-		"unrelated",
-	])("checks nested adjacent quoted fields against anchors at %s", async phase => {
+	it.each(
+		["producer", "restart", "unrelated"].flatMap(phase => ["", '"public" '].map(prefix => [phase, prefix] as const)),
+	)("checks nested adjacent quoted fields against anchors at %s with prefix %s", async (phase, prefix) => {
 		const { session } = ctx;
 		await submit();
 		const secret = 'Anchor"Canary8474';
-		const goal = `prefix\\${JSON.stringify(secret)}`;
+		const goal = `${prefix}prefix\\${JSON.stringify(secret)}`;
 		const enable = () =>
 			Object.defineProperty(session, "secretObfuscator", {
 				value: new SecretObfuscator(
@@ -3943,6 +3941,116 @@ describe("fresh-audit publication and sharing", () => {
 			await reopened.dispose();
 		}
 	});
+
+	for (const restore of ["SDK reopen", "switchSession"] as const) {
+		it.each([
+			"matched",
+			"unrelated",
+			"clipped",
+			"missing field spans",
+		] as const)(`checks nested carried request masking in ordinary turns and summaries via ${restore}: %s`, async scenario => {
+			const cwd = ctx.tempDir;
+			// Regex rules are trusted only from a profile outside the workspace.
+			using profile = TempDir.createSync("@gjc-audit-restored-secrets-");
+			const agentDir = profile.path();
+			const settings = ctx.session.settings.snapshot();
+			settings.set("secrets.enabled", false);
+			const secret = "RestoredStandaloneCanary4V7";
+			const goal = scenario === "clipped" ? secret + "x".repeat(16_500) : secret;
+			const { session: source } = await createLifecycleSession(cwd, settings, undefined, agentDir);
+			const { successor, file, seed, parentId } = await (async () => {
+				try {
+					await source.prompt(goal);
+					const audit = await runFreshAudit(source);
+					const successor = await sdkModule.restartFromAuditArtifact(source, audit.artifact);
+					const file = source.sessionFile;
+					const [seed] = restartSeeds(source);
+					const parentId = seed?.parentId;
+					if (!successor || !file || !seed || !parentId) throw new Error("missing saved successor seed");
+					expect(JSON.stringify(seed.content)).toContain(secret);
+					expect(audit.record.bundle.userRequests.entries[0]?.truncatedChars !== undefined).toBe(
+						scenario === "clipped",
+					);
+					return { successor, file, seed, parentId };
+				} finally {
+					await source.dispose();
+				}
+			})();
+
+			const { newRestartSeedId, recordedRestartSeeds, recordRestartSeedProvenance } = await import(
+				"../../src/fresh-audit/seed-provenance"
+			);
+			if (scenario === "missing field spans") {
+				// Emulate an incomplete seed from a trusted writer, not tampering with an existing receipt.
+				const details = seed.details as import("../../src/fresh-audit/restart").FreshAuditRestartDetails;
+				const incomplete = {
+					...details,
+					seedId: newRestartSeedId(),
+					userRequests: details.userRequests.map(({ fieldSpans: _fieldSpans, ...carried }) => carried),
+				};
+				const transcript = (await sessionFileText(file))
+					.split("\n")
+					.map(line => {
+						if (!line) return line;
+						const entry = JSON.parse(line);
+						return entry.id === seed.id ? JSON.stringify({ ...entry, details: incomplete }) : line;
+					})
+					.join("\n");
+				await Bun.write(file, transcript);
+				await recordRestartSeedProvenance(agentDir, incomplete, successor.sessionId, seed, seed.content);
+			}
+
+			const configured = scenario === "matched" ? secret : "UnrelatedRestoredCanary8Q1";
+			const rule = { type: "regex", content: `^${configured}$`, mode: "replace", replacement: "[masked]" } as const;
+			await Bun.write(path.join(agentDir, "secrets.yml"), JSON.stringify([rule]));
+			expect(await loadSecrets(cwd, agentDir)).toContainEqual(rule);
+			settings.set("secrets.enabled", true);
+			const manager =
+				restore === "SDK reopen"
+					? await SessionManager.open(file, SessionManager.managedDestination(cwd, cwd))
+					: undefined;
+			const { session: restored } = await createLifecycleSession(cwd, settings, manager, agentDir);
+			try {
+				if (restore === "switchSession") expect(await restored.switchSession(file)).toBe(true);
+				expect(restored.sessionManager.getSessionId()).toBe(successor.sessionId);
+				expect(restored.secretObfuscator?.hasSecrets()).toBe(true);
+				const branch = restored.sessionManager.getBranchForFidelity();
+				expect(recordedRestartSeeds(restored, branch)).toEqual(new Set([seed.id]));
+				const followUp = "Check the public chart on the next turn";
+				const checkWire = () => {
+					expect(mock.calls).toHaveLength(1);
+					const wire = JSON.stringify(mock.calls[0].context.messages);
+					expect(wire).toContain(followUp);
+					expect(wire.includes(secret)).toBe(scenario === "unrelated");
+					expect(wire.includes("Original user request(s), verbatim")).toBe(scenario === "unrelated");
+				};
+
+				mock.reset();
+				await restored.prompt(followUp);
+				checkWire();
+
+				mock.reset();
+				if (scenario === "unrelated") {
+					const next = await runFreshAudit(restored);
+					expect(next.record.bundle.userRequests.entries[0]).toMatchObject({
+						carried: true,
+						text: expect.stringContaining(secret),
+					});
+					expect(next.record.bundle.userRequests.unverifiedSeeds).toBeUndefined();
+				} else {
+					await expect(runFreshAudit(restored)).rejects.toThrow(/masking/i);
+					expect(mock.calls).toHaveLength(0);
+				}
+
+				mock.reset();
+				const navigated = await restored.navigateTree(parentId, { summarize: true });
+				expect(navigated.summaryEntry).toBeDefined();
+				checkWire();
+			} finally {
+				await restored.dispose();
+			}
+		});
+	}
 
 	it.each(["session", "branch"])("does not retain a seed after the successor hook changes the %s", async kind => {
 		await submit();

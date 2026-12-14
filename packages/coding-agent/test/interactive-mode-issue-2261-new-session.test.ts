@@ -207,6 +207,8 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		"rollback restoration fails",
 		"rollback restoration rejected before adoption",
 		"rollback veto",
+		"rollback manager rotates before resume",
+		"rollback manager rotates before resume and vetoes",
 		"rollback source missing",
 		"rollback source replaced",
 		"rollback manager rotates",
@@ -221,9 +223,19 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		const beforeSwitch = vi.fn(() => (outcome === "veto" ? { cancel: true as const } : undefined));
 		const sourceChanged = outcome === "rollback source missing" || outcome === "rollback source replaced";
 		const managerRotates = outcome === "rollback manager rotates";
+		const rotatesBeforeResume =
+			outcome === "rollback manager rotates before resume" ||
+			outcome === "rollback manager rotates before resume and vetoes";
 		const restoreRejected = outcome === "rollback restoration rejected before adoption";
 		let mutateRollbackSource: (() => Promise<void>) | undefined;
-		if (sourceChanged || managerRotates || outcome === "rollback" || outcome === "rollback source cleanup fails") {
+		if (
+			sourceChanged ||
+			managerRotates ||
+			rotatesBeforeResume ||
+			outcome === "rollback veto" ||
+			outcome === "rollback" ||
+			outcome === "rollback source cleanup fails"
+		) {
 			authStorage.setRuntimeApiKey("anthropic", "fixture-only");
 		}
 		const created = await createAgentSession({
@@ -253,6 +265,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 							ctx.ui.setWidget("before-resume", ["Successor before-resume widget"]);
 							if (outcome === "rollback veto") return { cancel: true };
 							await mutateRollbackSource?.();
+							if (outcome === "rollback manager rotates before resume and vetoes") return { cancel: true };
 						}
 						return beforeSwitch();
 					});
@@ -281,6 +294,22 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				| { id: string; file: string; generation: number; transcript: string; sourceWasLive: boolean }
 				| undefined;
 			const newerRequest = "An unrelated session request";
+			const rotateManager = async () => {
+				const sourceWasLive = JSON.stringify(created.session.agent.state.messages).includes(request);
+				originalTranscript = await Bun.file(sourceFile).text();
+				const file = await manager.newSession();
+				if (!file) throw new Error("Fixture did not allocate a newer session");
+				manager.appendMessage({ role: "user", content: newerRequest, timestamp: Date.now() });
+				await manager.ensureOnDisk();
+				rotated = {
+					id: manager.getSessionId(),
+					file,
+					generation: manager.getSessionIdentityGeneration(),
+					transcript: await Bun.file(file).text(),
+					sourceWasLive,
+				};
+			};
+			if (rotatesBeforeResume) mutateRollbackSource = rotateManager;
 			if (sourceChanged) {
 				// Change the real on-disk candidate after resume admission, but before load.
 				mutateRollbackSource = async () => {
@@ -316,22 +345,8 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 							});
 						} else if (managerRotates) {
 							vi.spyOn(session.modelRegistry, "getApiKey").mockImplementation(async () => {
-								if (!rotated && manager.getSessionFile() === sourceFile) {
-									// Resume is awaiting model auth with the source history installed in the Agent.
-									const sourceWasLive = JSON.stringify(created.session.agent.state.messages).includes(request);
-									originalTranscript = await Bun.file(sourceFile).text();
-									const file = await manager.newSession();
-									if (!file) throw new Error("Fixture did not allocate a newer session");
-									manager.appendMessage({ role: "user", content: newerRequest, timestamp: Date.now() });
-									await manager.ensureOnDisk();
-									rotated = {
-										id: manager.getSessionId(),
-										file,
-										generation: manager.getSessionIdentityGeneration(),
-										transcript: await Bun.file(file).text(),
-										sourceWasLive,
-									};
-								}
+								// Resume is awaiting model auth with the source history installed in the Agent.
+								if (!rotated && manager.getSessionFile() === sourceFile) await rotateManager();
 								return "fixture-only";
 							});
 						} else if (
@@ -457,11 +472,15 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				expect((await successor.exists()) ? await successor.text() : undefined).toBe(rejectedRestore.successor);
 				return;
 			}
-			if (managerRotates) {
-				if (!rotated) throw new Error("Fixture did not rotate the manager during resume model lookup");
+			if (managerRotates || rotatesBeforeResume) {
+				if (!rotated) throw new Error("Fixture did not rotate the manager during recovery");
 				if (!originalTranscript) throw new Error("Missing source transcript before manager rotation");
-				expect(rotated.sourceWasLive).toBe(true);
-				expect(warning).toHaveBeenCalledWith(expect.stringContaining("The staged source session changed"));
+				expect(rotated.sourceWasLive).toBe(managerRotates);
+				expect(warning).toHaveBeenCalledWith(
+					expect.stringContaining(
+						managerRotates ? "The staged source session changed" : "The active session changed",
+					),
+				);
 				expect(manager.getSessionId()).toBe(rotated.id);
 				expect(manager.getSessionFile()).toBe(rotated.file);
 				expect(manager.getSessionIdentityGeneration()).toBe(rotated.generation);
@@ -476,6 +495,15 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 						content: "Direct write",
 						timestamp: Date.now(),
 					}),
+				).rejects.toMatchObject({ code: "busy" });
+				await expect(
+					Promise.resolve().then(() =>
+						created.session.appendMessageInBackground({
+							role: "user",
+							content: "Background write",
+							timestamp: Date.now(),
+						}),
+					),
 				).rejects.toMatchObject({ code: "busy" });
 				await expectBlockedRecoveryPublications(created.session);
 				await created.session.awaitSessionSettlement();
@@ -525,6 +553,22 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				expect(widgets()).not.toContain("Source-only widget");
 				if (outcome === "rollback restoration fails") {
 					expect(warning).toHaveBeenCalledWith(expect.stringContaining("Session switch rollback failed"));
+				} else if (outcome === "rollback veto") {
+					if (!failedSuccessor.file) throw new Error("Fixture did not allocate the vetoed successor");
+					const sourceBeforeTurn = await Bun.file(sourceFile).text();
+					const followUp = "Continue after the resume veto";
+					const reply = "Reply after the resume veto";
+					const mock = createMockModel({ handler: { content: [reply] } });
+					created.session.agent.streamFn = mock.stream;
+					await created.session.prompt(followUp);
+					await created.session.awaitSessionSettlement();
+					const wire = JSON.stringify(mock.calls.map(call => call.context.messages));
+					expect(wire).toContain(followUp);
+					expect(wire).not.toContain(request);
+					const transcript = await Bun.file(failedSuccessor.file).text();
+					expect(transcript).toContain(followUp);
+					expect(transcript).toContain(reply);
+					expect(await Bun.file(sourceFile).text()).toBe(sourceBeforeTurn);
 				} else if (outcome === "rollback restores successor") {
 					expect(showError).toHaveBeenCalledWith(expect.stringContaining("the new session was restored"));
 					if (!failedSuccessor.file) throw new Error("Fixture did not allocate the restored successor");

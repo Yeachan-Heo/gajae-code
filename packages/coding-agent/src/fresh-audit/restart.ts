@@ -11,7 +11,6 @@ import { listActiveSkills, readVisibleSkillActiveStateWithStatus } from "../skil
 import {
 	assertFreshAuditSessionIdentity,
 	captureFreshAuditSessionIdentity,
-	checkedRedactor,
 	durableSessionId,
 	type FreshAuditRecord,
 	freshAuditImageStore,
@@ -20,6 +19,7 @@ import {
 } from "./audit";
 import {
 	assertCarriedRequestMasking,
+	checkedRedactor,
 	extractEveryUserRequest,
 	FRESH_AUDIT_ENTRY_TYPE,
 	FRESH_AUDIT_RESTART_MESSAGE_TYPE,

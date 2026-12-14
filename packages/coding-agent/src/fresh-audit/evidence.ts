@@ -379,6 +379,68 @@ function boundArguments(args: unknown): { arguments: unknown; argumentsTruncated
 	};
 }
 
+export function checkedRedactor<T extends (text: string) => string>(redact: T) {
+	// Preserve the Git redactor's withholding flags and bounded matching policy.
+	return Object.assign((text: string) => {
+		const masked = redact(text);
+		assertNestedJsonMasked(masked, redact);
+		return masked;
+	}, redact);
+}
+
+/** Decode for inspection only. A clipped field or an escaped fragment in prose
+ * can contain a complete secret without either of its JSON delimiters. */
+function assertNestedJsonMasked(text: string, redact: (text: string) => string): void {
+	const jsonEscape = /\\(?:["\\/bfnrt]|u[\da-fA-F]{4})/g;
+	for (let depth = 0; ; depth++) {
+		checkJsonTokens(text, redact);
+		if (!text.includes("\\")) return;
+		const decoded = text.replace(jsonEscape, sequence => JSON.parse(`"${sequence}"`));
+		if (decoded === text) return;
+		if (depth >= 8 || redact(decoded) !== decoded) {
+			throw new Error("Secret masking could not verify nested JSON in the fresh audit.");
+		}
+		text = decoded;
+	}
+}
+
+// Check individual strings as well as the enclosing text for anchored rules.
+function checkJsonTokens(text: string, redact: (text: string) => string): void {
+	if (!text.includes('"')) return;
+	// Only a complete JSON document establishes unambiguous token boundaries.
+	// In prose, a backslash before an opening quote may belong to the prefix.
+	let structured = false;
+	if (/^\s*["[{]/.test(text)) {
+		try {
+			JSON.parse(text);
+			structured = true;
+		} catch {
+			// Keep checking escaped openings in mixed or incomplete text.
+		}
+	}
+	let budget = 16 * text.length;
+	for (let start = text.indexOf('"'); start >= 0; start = text.indexOf('"', start + 1)) {
+		let end = start + 1;
+		while (end < text.length && text[end] !== '"') {
+			if (--budget < 0) throw new Error("Secret masking cannot verify overlapping JSON strings.");
+			end += text[end] === "\\" ? 2 : 1;
+		}
+		if (end >= text.length) break;
+		const token = text.slice(start, end + 1);
+		let decoded: string;
+		try {
+			decoded = JSON.parse(token);
+		} catch {
+			continue; // Ordinary quoted prose need not be valid JSON.
+		}
+		if (redact(decoded) !== decoded) {
+			throw new Error("Secret masking could not verify nested JSON in the fresh audit.");
+		}
+		// Encoded strings in a document are checked again after decoding.
+		if (structured) start = end;
+	}
+}
+
 function requestFieldSpans(parts: readonly string[], offset: number): FreshAuditRequestFieldSpans {
 	return parts.map(part => {
 		const start = offset;

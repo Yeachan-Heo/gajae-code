@@ -6,6 +6,7 @@
 
 ### Changed
 
+- When the SDK reopens or switches sessions, it omits restart seeds that are incompatible with the current masking policy from direct model context and branch summaries. Raw entries and receipts remain available for verification.
 - Restart seeds bind `fieldSpans` for skill names, arguments and separate user text blocks. Under masking, carried requests with unverifiable boundaries or fields that would now need masking cannot be reused. The audit artifact does not store these offsets.
 - Multiline tool results record `blockJoins` so restart can check each original text block against anchored masks. Under masking, older multiline results without those boundaries cannot be copied.
 - Bash and Python command evidence records `outputComplete` separately from audit clipping. Masked restart refuses output already truncated by the command runner or lacking this confirmation in a historical record.

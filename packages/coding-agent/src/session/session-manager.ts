@@ -76,7 +76,7 @@ import {
 import { EDIT_SNAPSHOT_EXTERNALIZED_NOTICE, editSnapshotReceipt } from "../edit/renderer";
 import type { TtsrInjectionRecord } from "../export/ttsr";
 import { FRESH_AUDIT_RESTART_MESSAGE_TYPE } from "../fresh-audit/evidence";
-import { isRestartSeedMessage, verifyRestartSeeds } from "../fresh-audit/seed-provenance";
+import { isRestartSeedMessage, projectableRestartSeeds } from "../fresh-audit/seed-provenance";
 import { assertSafePathComponent } from "../gjc-runtime/session-layout";
 import { writeTextAtomic } from "../gjc-runtime/state-writer";
 import type { ManagedLegacyLocalMigrationSource } from "../internal-urls/local-protocol";
@@ -124,6 +124,7 @@ import {
 	type SessionStorageStat,
 } from "../sdk/session-readonly/storage";
 import type { SessionRecapRecord } from "../sdk/session-recap";
+import type { SecretObfuscator } from "../secrets/obfuscator";
 import * as git from "../utils/git";
 import { invalidateSessionTitleGeneration } from "../utils/session-title-generation";
 import { ArtifactManager } from "./artifacts";
@@ -3370,12 +3371,12 @@ function assertSessionContextWithinBudget(context: SessionContext): SessionConte
 	return context;
 }
 
-function isUnverifiedRestartSeed(
+function isUnprojectableRestartSeed(
 	entry: SessionEntry,
-	resolveRecordedSeeds?: () => ReadonlySet<string> | undefined,
+	resolveProjectableSeeds?: () => ReadonlySet<string> | undefined,
 ): boolean {
 	if (entry.type === "custom_message" && entry.customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE) {
-		return !resolveRecordedSeeds?.()?.has(entry.id);
+		return !resolveProjectableSeeds?.()?.has(entry.id);
 	}
 	// A transcript cannot bypass the receipt by wrapping the reserved type as an ordinary message.
 	return entry.type === "message" && isRestartSeedMessage(entry.message);
@@ -3397,7 +3398,7 @@ function projectSessionContext(
 	byId: Map<string, SessionEntry> | undefined,
 	sessionIdentityNamespace: string,
 	resolveClearRoot: (() => string | null) | undefined,
-	resolveRecordedSeeds?: () => ReadonlySet<string> | undefined,
+	resolveProjectableSeeds?: () => ReadonlySet<string> | undefined,
 ): SessionContext {
 	// Build uuid index if not available
 	if (!byId) {
@@ -3589,7 +3590,7 @@ function projectSessionContext(
 	const messages: AgentMessage[] = [];
 
 	const appendMessage = (entry: SessionEntry, keptAfterCompaction = false) => {
-		if (isUnverifiedRestartSeed(entry, resolveRecordedSeeds)) return;
+		if (isUnprojectableRestartSeed(entry, resolveProjectableSeeds)) return;
 		if (entry.type === "message") {
 			const message = keptAfterCompaction ? markKeptTurnThinking(entry.message) : entry.message;
 			associateSessionMessageEntryId(message, entry.id);
@@ -8599,6 +8600,7 @@ export class SessionManager {
 	#residentImageBlobStore: BlobStore;
 	#memoryGuardCheckpointBlobs: Map<string, Buffer> | undefined;
 	#restartSeedAgentDir: string | undefined;
+	#restartSeedMask: SecretObfuscator | undefined;
 	#entryRevision = 0;
 	#leafRevision = 0;
 	/** See {@link getBranchGeneration}. */
@@ -14688,7 +14690,7 @@ export class SessionManager {
 			undefined,
 			this.#sessionId,
 			undefined,
-			() => this.#recordedRestartSeeds(eagerEntries),
+			() => this.#projectableRestartSeeds(eagerEntries),
 		);
 		const resolvedProviderState = this.#resolvedProviderStateEntries();
 		let sidecarContext: SessionContext | undefined;
@@ -14710,7 +14712,7 @@ export class SessionManager {
 				undefined,
 				this.#sessionId,
 				() => this.getContextClearRootId(),
-				() => this.#recordedRestartSeeds(providerEntries),
+				() => this.#projectableRestartSeeds(providerEntries),
 			);
 		}
 		runtime.shadowParityCheckCount++;
@@ -22434,28 +22436,35 @@ export class SessionManager {
 		return path;
 	}
 
-	/** The SDK/runtime profile owns restart receipts; a transcript path cannot select that profile. @internal */
-	setRestartSeedAgentDir(agentDir: string): void {
+	/** The runtime profile owns the receipts and masking policy, not the transcript path. @internal */
+	setRestartSeedProjectionPolicy(agentDir: string, mask?: SecretObfuscator): void {
 		const resolved = path.resolve(agentDir);
-		if (resolved === this.#restartSeedAgentDir) return;
+		if (resolved === this.#restartSeedAgentDir && mask === this.#restartSeedMask) return;
 		this.#restartSeedAgentDir = resolved;
+		this.#restartSeedMask = mask;
 		this.#resetMaterializedCaches();
 	}
 
-	#recordedRestartSeeds(entries: readonly SessionEntry[]): Set<string> | undefined {
+	#projectableRestartSeeds(entries: readonly SessionEntry[]): Set<string> | undefined {
 		// Model-bound entries must already contain image bytes. Reading a separate copy here
 		// would not prove the exact projection that reaches the provider.
 		return this.#restartSeedAgentDir === undefined
 			? undefined
-			: verifyRestartSeeds(this.#restartSeedAgentDir, this.#sessionId, entries, () => undefined);
+			: projectableRestartSeeds(
+					this.#restartSeedAgentDir,
+					this.#sessionId,
+					entries,
+					this.#restartSeedMask,
+					() => undefined,
+				);
 	}
 
 	/** Filter already materialized summary input without changing the transcript tree. @internal */
-	filterUnverifiedRestartSeeds(entries: SessionEntry[]): SessionEntry[] {
-		if (!entries.some(entry => isUnverifiedRestartSeed(entry))) return entries;
-		const recorded = this.#recordedRestartSeeds(entries);
-		const resolveRecorded = () => recorded;
-		return entries.filter(entry => !isUnverifiedRestartSeed(entry, resolveRecorded));
+	filterUnprojectableRestartSeeds(entries: SessionEntry[]): SessionEntry[] {
+		if (!entries.some(entry => isUnprojectableRestartSeed(entry))) return entries;
+		const projectable = this.#projectableRestartSeeds(entries);
+		const resolveProjectable = () => projectable;
+		return entries.filter(entry => !isUnprojectableRestartSeed(entry, resolveProjectable));
 	}
 
 	/**
@@ -22568,7 +22577,7 @@ export class SessionManager {
 		}
 		const providerEntries = this.#getActivePathEntriesForProviderContext();
 		let checkedRestartSeeds = false;
-		let recordedSeeds: ReadonlySet<string> | undefined;
+		let projectableSeeds: ReadonlySet<string> | undefined;
 		let detachedEntries: SessionEntry[];
 		if (resolvedProviderState.length === 0) {
 			detachedEntries = providerEntries;
@@ -22596,9 +22605,9 @@ export class SessionManager {
 			() => {
 				if (!checkedRestartSeeds) {
 					checkedRestartSeeds = true;
-					recordedSeeds = this.#recordedRestartSeeds(providerEntries);
+					projectableSeeds = this.#projectableRestartSeeds(providerEntries);
 				}
-				return recordedSeeds;
+				return projectableSeeds;
 			},
 		);
 		const oversized = jsonLikeValueExceedsCacheLimit(builtContext, materializedCacheMaxBytes());
@@ -26266,7 +26275,7 @@ export class SessionManager {
 				let snapshot: SessionManager | undefined;
 				try {
 					snapshot = await SessionManager.openReadOnlySnapshot(selectedPath, storage);
-					if (restartSeedAgentDir !== undefined) snapshot.setRestartSeedAgentDir(restartSeedAgentDir);
+					if (restartSeedAgentDir !== undefined) snapshot.setRestartSeedProjectionPolicy(restartSeedAgentDir);
 					return canContinuePersistedHistory(snapshot.buildSessionContext().messages);
 				} catch {
 					// Unreadable as a snapshot: count it as chosen, so the search still ends at it.
@@ -26325,7 +26334,7 @@ export class SessionManager {
 					sessionMemoryMode,
 					owner,
 				);
-				if (restartSeedAgentDir !== undefined) manager.setRestartSeedAgentDir(restartSeedAgentDir);
+				if (restartSeedAgentDir !== undefined) manager.setRestartSeedProjectionPolicy(restartSeedAgentDir);
 				if (canContinuePersistedHistory(manager.buildSessionContext().messages)) return manager;
 				await manager.close();
 				return undefined;

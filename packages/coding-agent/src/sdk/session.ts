@@ -2292,8 +2292,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		}
 		const secretsEnabled = obfuscator?.hasSecrets() === true;
 
-		// Bind the runtime profile before projecting persisted messages into the agent.
-		sessionManager.setRestartSeedAgentDir(options.agentDir || settings.getAgentDir());
+		// Bind the runtime profile and active mask before projecting persisted messages into the agent.
+		sessionManager.setRestartSeedProjectionPolicy(options.agentDir || settings.getAgentDir(), obfuscator);
 		const existingSession = logger.time("loadSessionContext", () =>
 			deobfuscateSessionContextFn
 				? deobfuscateSessionContextFn(sessionManager.buildSessionContext(), obfuscator)

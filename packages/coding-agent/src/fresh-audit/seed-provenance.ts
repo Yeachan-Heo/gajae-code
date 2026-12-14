@@ -4,11 +4,12 @@ import * as path from "node:path";
 import type { ImageContent, TextContent } from "@gajae-code/ai/core";
 import { getBlobsDir } from "@gajae-code/utils";
 import { canonicalJson } from "../sdk/broker/canonical-json";
+import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { AgentSession } from "../session/agent-session";
 import { BlobStore, parseBlobRef } from "../session/blob-store";
 import { ManagedSessionDescendantStore, managedDirectoryRoot } from "../session/internal/managed-session-storage";
 import type { SessionEntry } from "../session/session-manager";
-import { FRESH_AUDIT_RESTART_MESSAGE_TYPE } from "./evidence";
+import { checkedRedactor, extractEveryUserRequest, FRESH_AUDIT_RESTART_MESSAGE_TYPE } from "./evidence";
 
 const SEED_DIR = "fresh-audit-restart-seeds";
 const SEED_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -232,4 +233,33 @@ export function verifyRestartSeeds(
 		store.close();
 	}
 	return trusted;
+}
+
+/** Receipt integrity is necessary but not sufficient for model or summary history. */
+export function projectableRestartSeeds(
+	agentDir: string,
+	sessionId: string,
+	entries: readonly SessionEntry[],
+	mask: SecretObfuscator | undefined,
+	readBlob: ReadSeedBlob,
+): Set<string> {
+	const projectable = verifyRestartSeeds(agentDir, sessionId, entries, readBlob);
+	if (projectable.size === 0 || !mask?.hasSecrets()) return projectable;
+	const redact = checkedRedactor(text => mask.obfuscate(text));
+	for (const entry of entries) {
+		if (entry.type !== "custom_message" || !projectable.has(entry.id)) continue;
+		const requests = (entry.details as { userRequests?: unknown }).userRequests;
+		try {
+			// The writer uses structured content for attachments, whose bytes a text policy cannot verify.
+			// Check original request fields as well as the actual wrapper, without rewriting either.
+			if (typeof entry.content === "string" && Array.isArray(requests) && redact(entry.content) === entry.content) {
+				const carried = extractEveryUserRequest([entry], projectable, redact);
+				if (carried.length === requests.length && !carried.some(request => request.pendingImages?.length)) continue;
+			}
+		} catch {
+			// Clipped or missing original fields and nested masking failures are not safe to project.
+		}
+		projectable.delete(entry.id);
+	}
+	return projectable;
 }

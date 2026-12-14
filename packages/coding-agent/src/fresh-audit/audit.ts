@@ -30,6 +30,7 @@ import { getBundledAgent } from "../task/agents";
 import { type ExecutorOptions, runSubprocess } from "../task/executor";
 import type { AgentDefinition, ModelSubstitutionWarning, SingleResult } from "../task/types";
 import {
+	checkedRedactor,
 	collectEvidenceBundle,
 	evidenceHashFromSections,
 	FRESH_AUDIT_ENTRY_TYPE,
@@ -674,60 +675,6 @@ async function runAdmittedFreshAudit(session: AgentSession, options: RunFreshAud
 	};
 	const artifact = await publishFreshAuditRecord(record, stage);
 	return { artifact, record };
-}
-
-export function checkedRedactor<T extends (text: string) => string>(redact: T) {
-	// Preserve the Git redactor's withholding flags and bounded matching policy.
-	return Object.assign((text: string) => {
-		const masked = redact(text);
-		assertNestedJsonMasked(masked, redact);
-		return masked;
-	}, redact);
-}
-
-/** Decode for inspection only. A clipped field or an escaped fragment in prose
- * can contain a complete secret without either of its JSON delimiters. */
-function assertNestedJsonMasked(text: string, redact: (text: string) => string): void {
-	const jsonEscape = /\\(?:["\\/bfnrt]|u[\da-fA-F]{4})/g;
-	for (let depth = 0; ; depth++) {
-		checkJsonTokens(text, redact);
-		if (!text.includes("\\")) return;
-		const decoded = text.replace(jsonEscape, sequence => JSON.parse(`"${sequence}"`));
-		if (decoded === text) return;
-		if (depth >= 8 || redact(decoded) !== decoded) {
-			throw new Error("Secret masking could not verify nested JSON in the fresh audit.");
-		}
-		text = decoded;
-	}
-}
-
-// Check individual strings as well as the enclosing text for anchored rules.
-function checkJsonTokens(text: string, redact: (text: string) => string): void {
-	if (!text.includes('"')) return;
-	// A backslash in surrounding prose need not belong to the quoted value.
-	// Bound retries for malformed prose. Valid strings consume their interior.
-	let budget = 16 * text.length;
-	for (let start = text.indexOf('"'); start >= 0; start = text.indexOf('"', start + 1)) {
-		let end = start + 1;
-		while (end < text.length && text[end] !== '"') {
-			if (--budget < 0) throw new Error("Secret masking cannot verify overlapping JSON strings.");
-			end += text[end] === "\\" ? 2 : 1;
-		}
-		if (end >= text.length) break;
-		const token = text.slice(start, end + 1);
-		let decoded: string;
-		try {
-			decoded = JSON.parse(token);
-		} catch {
-			continue; // Ordinary quoted prose need not be valid JSON.
-		}
-		if (redact(decoded) !== decoded) {
-			throw new Error("Secret masking could not verify nested JSON in the fresh audit.");
-		}
-		// Escaped quotes belong to the next layer. Reuse only the closing quote
-		// as a possible opener, since surrounding prose may have a stray quote.
-		start = end - 1;
-	}
 }
 
 function serializeFreshAuditRecord(record: FreshAuditRecord): string {
