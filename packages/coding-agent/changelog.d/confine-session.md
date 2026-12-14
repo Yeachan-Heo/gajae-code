@@ -30,11 +30,15 @@
 - Shell container directories a killed gjc process left in the temp directory are removed when the next process creates its own.
 - A rejected sandbox profile in the confined walk worker reports the reason `sandbox_init` gave.
 - A confined session offers only audited built-in tools. `bisect`, `browser`, `computer`, `debug`, `eval`, `github`, `irc`, `lsp`, `python`, `recipe`, `skill`, `skill_discovery`, `ssh`, and future tools are withheld, because they run host processes or reach state outside the root.
-- `memory://`, `'/private/var/folders/4b/489hl1z10sg5hmsgrgm3qfjc0000gn/T/gjc-local/01a26e23-f29e-7621-a0da-d6be25dbf93e'`, `issue://`, and `pr://` are refused in a confined session, and `rule://` serves only rules that a session confined to the same root loaded.
+- `memory://`, `local://`, `issue://`, and `pr://` are refused in a confined session, and `rule://` serves only rules that a session confined to the same root loaded.
 - A confined session can no longer write, delete, or create anything under `.gjc` at any depth, through file tools or the shell, so it cannot plant a symlink that redirects gjc's own state writes or forge project configuration.
 - A confined launch ignores the project settings layer, project and ancestor rules, skills, prompt templates, slash commands, and task agents, and removes values the project `.env` supplied; it is refused when the project `.env` cannot be read in full.
 - gjc no longer runs host git inside a confined root, where the model can change `.git/config`: the status line skips git status and the pull request lookup, isolated tasks are refused, the exit postmortem and prompt-deadline autosave skip git, and gjc's git helpers refuse any directory beneath a confined root. gjc also parses no `.git`, `HEAD`, or ref file there, so the status line shows no branch and a task's repository binding names only the root.
 - A confined `bash` call with an outside working directory is refused before gjc checks whether that directory exists, and the tmux self-injection guard no longer runs host `tmux` for it.
 - A git ref name read from `HEAD` or passed to gjc's ref lookups must be a `refs/` path without `..`, so a crafted `HEAD` cannot make gjc read a file outside the git directory.
 - A confined session no longer scans the workspace tree or inlines `@file` mentions on the host, and its `read` and `write` no longer go through a client fs bridge, all of which opened paths by name outside the sandbox.
-- A confined `move_session` checks its target against the root before looking at it and refuses every outside target with the same message.
+- A confined `move_session` checks its target against the root before looking at it and refuses every outside target with the same message. Every failure after that check reports one message that names no resolved path, so a target swapped after the check reveals nothing about where it points.
+- While a confined `edit` call streams in, the host no longer runs the generated-file pre-check, read-ahead, or early abort, which opened the model's path by name; the TUI edit preview reads through the pinned walk.
+- A confined edit's existence, size, and generated-file checks and its patch reads go through the pinned walk, and confined edits no longer create cross-process `<path>.lock` files by name on the host.
+- `/fresh-audit` is refused in a confined session, because its critic runs outside the confinement.
+- A session host (SDK or ACP) refuses to resume or fork a confined transcript; resume it with `gjc --confine --resume`.
