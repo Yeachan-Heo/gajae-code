@@ -35,6 +35,7 @@ import {
 	runNativeStateCommand,
 } from "../gjc-runtime/state-runtime";
 import { getSkillManifest } from "../gjc-runtime/workflow-manifest";
+import cleanupWarning from "../prompts/tools/autoresearch-cleanup-warning.md" with { type: "text" };
 import skillDescription from "../prompts/tools/skill.md" with { type: "text" };
 import { SKILL_PROMPT_MESSAGE_TYPE } from "../session/messages";
 import { isCanonicalGjcWorkflowSkill } from "../skill-state/active-state";
@@ -306,8 +307,7 @@ export class SkillTool implements AgentTool<typeof skillSchema, SkillToolDetails
 				...(autoresearchMissionRetirementFailed
 					? {
 							autoresearchMissionRetirementFailed: true,
-							warning:
-								"The handoff was dispatched, but autoresearch mission cleanup failed. Do not retry the handoff; run `gjc autoresearch clear` before starting another autoresearch mission.",
+							warning: cleanupWarning.trim(),
 						}
 					: {}),
 			});
