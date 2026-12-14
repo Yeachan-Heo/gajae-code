@@ -1,9 +1,16 @@
+import type { Message } from "@gajae-code/ai";
 import { MockModel } from "@gajae-code/ai/providers/mock";
 import { Agent } from "../src/agent";
 import { AppendOnlyContextManager } from "../src/append-only-context";
 
 // Measure a seeded child session without network waits or accumulating mock call records.
-const seed = Array.from({length:2000},(_,timestamp)=>({role:"user" as const, content:`${timestamp}:${"context ".repeat(64)}`,timestamp}));
+const mixed = process.argv.includes("--mixed");
+const seed = Array.from({length:2000},(_,timestamp):Message=>{
+ const text = `${timestamp}:${"context ".repeat(64)}`;
+ if(mixed && timestamp%4===1) return {role:"toolResult",toolCallId:`tool-${timestamp}`,toolName:"read",content:[{type:"text",text:text.repeat(4)}],isError:false,timestamp};
+ if(mixed && timestamp%4===2) return {role:"user",content:[{type:"text",text}],timestamp};
+ return {role:"user", content:text,timestamp};
+});
 const manager = new AppendOnlyContextManager();
 manager.seedNormalizedMessages(seed);
 const model = new MockModel({handler:{content:["ok"]}});
@@ -19,4 +26,4 @@ for(let i=0;i<turns;i++) {
 }
 const elapsedMs = performance.now()-start;
 Bun.gc(true);
-console.log({turns,elapsedMs,before,after:process.memoryUsage(),maxRSS:process.resourceUsage().maxRSS,history:agent.state.messages.length,log:manager.log.length});
+console.log(JSON.stringify({mixed,turns,elapsedMs,before,after:process.memoryUsage(),maxRSS:process.resourceUsage().maxRSS,history:agent.state.messages.length,log:manager.log.length}));

@@ -3652,31 +3652,39 @@ export function normalizeMessagesForProvider(
 	model: AgentLoopConfig["model"],
 ): Context["messages"] {
 	const stripCerebrasThinking = model.provider === "cerebras";
-	let changed = false;
-	const normalized = messages.map(message => {
+	let normalized: Context["messages"] | undefined;
+	for (let index = 0; index < messages.length; index++) {
+		const message = messages[index];
 		let next = message;
 		if (message.role === "toolResult" && Array.isArray(message.content)) {
 			const content = annotateUntrustedToolImageContent(message.content);
 			if (content !== message.content) {
-				changed = true;
 				next = { ...message, content };
 			}
 		}
-		if (!stripCerebrasThinking || next.role !== "assistant" || !Array.isArray(next.content)) {
-			return next;
+		if (
+			stripCerebrasThinking &&
+			next.role === "assistant" &&
+			Array.isArray(next.content) &&
+			next.content.some(block => block.type === "thinking")
+		) {
+			next = { ...next, content: next.content.filter(block => block.type !== "thinking") };
 		}
-		const filtered = next.content.filter(block => block.type !== "thinking");
-		if (filtered.length === next.content.length) return next;
-		changed = true;
-		return { ...next, content: filtered };
-	});
-
-	return changed ? normalized : messages;
+		if (next !== message) {
+			normalized ??= messages.slice();
+			normalized[index] = next;
+		}
+	}
+	return normalized ?? messages;
 }
 
 interface TextMessageKey {
 	content: string;
 	timestamp: number;
+	block?: boolean;
+	toolCallId?: string;
+	toolName?: string;
+	isError?: boolean;
 }
 type ConversionKey = string | TextMessageKey;
 
@@ -3713,6 +3721,30 @@ function stableCacheString(value: unknown): string | undefined {
  * convertToLlm + normalize on stable contexts, which dominates for
  * image-heavy histories.
  */
+function singleText(value: unknown): string | undefined {
+	if (nodeUtilTypes.isProxy(value) || !Array.isArray(value) || value.length !== 1 || "toJSON" in value)
+		return undefined;
+	const block: unknown = Object.getOwnPropertyDescriptor(value, "0")?.value;
+	if (
+		!block ||
+		typeof block !== "object" ||
+		nodeUtilTypes.isProxy(block) ||
+		Object.getPrototypeOf(block) !== Object.prototype ||
+		"toJSON" in block
+	)
+		return undefined;
+	const keys = Object.keys(block);
+	if (
+		keys.length !== 2 ||
+		keys[0] !== "type" ||
+		keys[1] !== "text" ||
+		Object.getOwnPropertyDescriptor(block, "type")?.value !== "text"
+	)
+		return undefined;
+	const text: unknown = Object.getOwnPropertyDescriptor(block, "text")?.value;
+	return typeof text === "string" ? text : undefined;
+}
+
 function hashMessageContent(message: AgentMessage): ConversionKey | undefined {
 	if (
 		!nodeUtilTypes.isProxy(message) &&
@@ -3731,6 +3763,33 @@ function hashMessageContent(message: AgentMessage): ConversionKey | undefined {
 			const timestamp: unknown = Object.getOwnPropertyDescriptor(message, "timestamp")?.value;
 			if (typeof content === "string" && typeof timestamp === "number" && Number.isFinite(timestamp))
 				return { content, timestamp };
+			const text = singleText(content);
+			if (text !== undefined && typeof timestamp === "number" && Number.isFinite(timestamp))
+				return { content: text, timestamp, block: true };
+		} else if (
+			keys.length === 6 &&
+			keys[0] === "role" &&
+			keys[1] === "toolCallId" &&
+			keys[2] === "toolName" &&
+			keys[3] === "content" &&
+			keys[4] === "isError" &&
+			keys[5] === "timestamp" &&
+			Object.getOwnPropertyDescriptor(message, "role")?.value === "toolResult"
+		) {
+			const content = singleText(Object.getOwnPropertyDescriptor(message, "content")?.value);
+			const toolCallId: unknown = Object.getOwnPropertyDescriptor(message, "toolCallId")?.value;
+			const toolName: unknown = Object.getOwnPropertyDescriptor(message, "toolName")?.value;
+			const isError: unknown = Object.getOwnPropertyDescriptor(message, "isError")?.value;
+			const timestamp: unknown = Object.getOwnPropertyDescriptor(message, "timestamp")?.value;
+			if (
+				content !== undefined &&
+				typeof toolCallId === "string" &&
+				typeof toolName === "string" &&
+				typeof isError === "boolean" &&
+				typeof timestamp === "number" &&
+				Number.isFinite(timestamp)
+			)
+				return { content, timestamp, toolCallId, toolName, isError };
 		}
 	}
 	return stableCacheString(message);
@@ -3764,7 +3823,14 @@ function findStablePrefixLength(previous: ConversionKey[], next: ConversionKey[]
 		const b = next[index];
 		if (
 			a !== b &&
-			(typeof a === "string" || typeof b === "string" || a.timestamp !== b.timestamp || a.content !== b.content)
+			(typeof a === "string" ||
+				typeof b === "string" ||
+				a.timestamp !== b.timestamp ||
+				a.content !== b.content ||
+				a.block !== b.block ||
+				a.toolCallId !== b.toolCallId ||
+				a.toolName !== b.toolName ||
+				a.isError !== b.isError)
 		)
 			break;
 		index++;

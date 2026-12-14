@@ -45,7 +45,78 @@ async function runOnce(context: AgentContext, config: AgentLoopConfig, captured:
 	}
 }
 
+function makeCacheProbe(input: Message) {
+	const context = makeContext([input]);
+	const captured: Context[] = [];
+	let conversions = 0;
+	const config: AgentLoopConfig = {
+		model: createMockModel(),
+		convertToLlm: () => {
+			conversions++;
+			// Snapshot nested blocks so later mutations cannot hide stale cache hits.
+			return [structuredClone(input)];
+		},
+	};
+	return async (expectedConversions: number) => {
+		await runOnce(context, config, captured);
+		expect(conversions).toBe(expectedConversions);
+		expect(captured.at(-1)?.messages).toEqual([input]);
+	};
+}
+
 describe("agent loop converted context cache", () => {
+	it("reuses a single user text block but distinguishes edits, plain text and added properties", async () => {
+		const block = { type: "text" as const, text: "start" };
+		const input = createUserMessage(block.text);
+		input.content = [block];
+		const check = makeCacheProbe(input);
+
+		await check(1);
+		await check(1);
+		block.text = "updated";
+		await check(2);
+		input.timestamp++;
+		await check(3);
+		input.content = block.text;
+		await check(4);
+		input.content = [block];
+		await check(5);
+		Object.assign(block, { extra: true });
+		await check(6);
+		input.content = [{ type: "text", text: block.text }];
+		await check(7);
+		Object.assign(input, { extra: true });
+		await check(8);
+	});
+
+	it("reuses a single tool result text block until text or tool metadata changes", async () => {
+		const block = { type: "text" as const, text: "start" };
+		const input = {
+			role: "toolResult" as const,
+			toolCallId: "call-1",
+			toolName: "read",
+			content: [block],
+			isError: false,
+			timestamp: 1,
+		};
+		const check = makeCacheProbe(input);
+
+		await check(1);
+		await check(1);
+		block.text = "updated";
+		await check(2);
+		input.toolCallId = "call-2";
+		await check(3);
+		input.toolName = "search";
+		await check(4);
+		input.isError = true;
+		await check(5);
+		input.timestamp++;
+		await check(6);
+		Object.assign(input, { details: { count: 1 } });
+		await check(7);
+	});
+
 	it("invalidates mutable plain text keys on timestamp, content and metadata changes", async () => {
 		const input = { role: "user" as const, content: "start", timestamp: 1 };
 		const context = makeContext([input]);
