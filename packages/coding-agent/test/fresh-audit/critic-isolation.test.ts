@@ -255,6 +255,11 @@ describe("critic provider prompt isolation", () => {
 		for (const rule of [
 			"TASK_*.md",
 			"not user intent",
+			"decision and its source together",
+			"unless the user revises its scope",
+			"keeping, changing or removing",
+			"not permission to act or restart",
+			"advice for continuing without a pivot",
 			"Do not abstain just because",
 			"measurable improvement",
 			"reversible_comparison",
