@@ -2338,7 +2338,7 @@ export class Agent {
 				if (this.#activeRunId !== runId) return;
 				this.#onAssistantMessageEvent?.(message, event);
 			},
-			hasAssistantMessageEventConsumer: () =>
+			isAssistantMessageEventConsumerActive: () =>
 				this.#activeRunId === runId && this.#onAssistantMessageEvent !== undefined,
 			onProvisionalAssistantMessageEvent: (message, event) => {
 				if (this.#activeRunId !== runId) return false;

@@ -7332,6 +7332,9 @@ async function releaseIdleHost(
 		await broker.ledger.transition(identity, "effect_started", {
 			intendedSessionId: sessionId,
 			effectMarker: randomUUID(),
+			// Restart promotes this marker to terminal_uncertain. Preserve the original
+			// endpoint now, before dispatch can retire it or a resume can replace it.
+			response: uncertain(),
 		});
 		const second = await broker.handleRequest("session.get_endpoint", target);
 		const refreshed = second.ok && closeEndpoint(second.result);
