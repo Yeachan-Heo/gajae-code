@@ -33,10 +33,10 @@ function reply(): AssistantMessage {
 
 describe("createAgentSession with skipIgnoreFiles", () => {
 	/**
-	 * Workspace tree scans of a session started with `skipIgnoreFiles` that then
-	 * runs turns, each past the tree refresh interval.
+	 * Workspace tree scans of a session started with `skipIgnoreFiles` (or confined)
+	 * that then runs turns, each past the tree refresh interval.
 	 */
-	async function scansOver(skipIgnoreFiles: boolean, turns: number): Promise<number> {
+	async function scansOver(skipIgnoreFiles: boolean, turns: number, confined = false): Promise<number> {
 		const temp = TempDir.createSync("@gjc-sdk-skip-ignore-");
 		fs.writeFileSync(path.join(temp.path(), "a.txt"), "a\n");
 		const scans = spyOn(workspaceTreeModule, "buildWorkspaceTree");
@@ -51,6 +51,8 @@ describe("createAgentSession with skipIgnoreFiles", () => {
 		try {
 			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 			if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
+			const sessionManager = SessionManager.inMemory(temp.path());
+			if (confined) sessionManager.confineToCwd();
 			const result = await createAgentSession({
 				cwd: temp.path(),
 				agentDir: temp.path(),
@@ -59,7 +61,7 @@ describe("createAgentSession with skipIgnoreFiles", () => {
 				model,
 				settings: Settings.isolated({ "workspaceTree.mode": "eager", "compaction.enabled": false }),
 				agentRegistry: new AgentRegistry(),
-				sessionManager: SessionManager.inMemory(temp.path()),
+				sessionManager,
 				disableExtensionDiscovery: true,
 				toolNames: [],
 				skills: [],
@@ -105,5 +107,9 @@ describe("createAgentSession with skipIgnoreFiles", () => {
 		expect(startupScans).toBeGreaterThan(0);
 		expect(await scansOver(false, 3)).toBeGreaterThan(startupScans);
 		expect(await scansOver(true, 3)).toBe(0);
+	}, 30_000);
+
+	it("never scans a confined session's workspace tree on the host, at startup or on later turns", async () => {
+		expect(await scansOver(false, 3, true)).toBe(0);
 	}, 30_000);
 });

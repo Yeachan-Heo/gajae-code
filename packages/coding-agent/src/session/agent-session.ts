@@ -18733,6 +18733,9 @@ export class AgentSession {
 			includeTree = this.#cachedWorkspaceTree;
 		} else if (
 			!this.#skipIgnoreFiles &&
+			// The host walker opens a confined root by pathname, so a swapped directory could
+			// list outside it; a confined session gets no workspace tree.
+			!this.sessionManager.isFilesystemConfined() &&
 			(this.#pendingWorkspaceTreeRescope || Date.now() - this.#cachedWorkspaceTreeAt >= VOLATILE_TREE_TTL_MS)
 		) {
 			// A rescope retires the cached tree regardless of TTL, and must re-scan
@@ -19688,7 +19691,11 @@ export class AgentSession {
 							this.agent.setSystemPrompt(withOverlay);
 						}
 					}
-					const fileMentions = extractFileMentions(effectivePrompt);
+					// Mentions are read by pathname on the host after a realpath check; in a confined
+					// session the model reads mentioned files with its tools instead.
+					const fileMentions = this.sessionManager.isFilesystemConfined()
+						? []
+						: extractFileMentions(effectivePrompt);
 					if (fileMentions.length > 0) {
 						const cwd = this.sessionManager.getCwd();
 						// Collect resolved paths already shown (read or mentioned) in the

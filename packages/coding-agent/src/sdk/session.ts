@@ -2133,8 +2133,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			totalLines: 0,
 			agentsMdFiles: [],
 		};
-		// With no ignore file read, no scan either; see `skipIgnoreFiles`.
-		const noWorkspaceScan = trustedPromptOnly || options.skipIgnoreFiles === true;
+		// With no ignore file read, no scan either; see `skipIgnoreFiles`. A confined root is
+		// not scanned either: the host walker opens directories and ignore files by pathname,
+		// so a directory swapped for an outside symlink would list outside the root.
+		const noWorkspaceScan =
+			trustedPromptOnly ||
+			options.skipIgnoreFiles === true ||
+			suppliedSessionManager?.isFilesystemConfined() === true;
 		let workspaceTreePromise: Promise<WorkspaceTree> = options.workspaceTree
 			? Promise.resolve(options.workspaceTree)
 			: workspaceTreeMode === "lazy" || noWorkspaceScan
