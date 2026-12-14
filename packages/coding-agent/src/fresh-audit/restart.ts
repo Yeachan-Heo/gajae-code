@@ -584,6 +584,9 @@ async function restartFromAuditExclusive(
 	assertStillSource();
 	await session.sessionManager.flush();
 	assertStillSource();
+	// Managed adoption can compare against the writer's bound identity. Explicit
+	// storage must pin the flushed bytes before the new-session hook can change them.
+	const pinnedExplicitSource = source.isManagedDestination() ? undefined : source.captureAuditRecoveryTranscript();
 
 	const checkBeforeSwitch = async () => {
 		assertStillSource();
@@ -603,6 +606,7 @@ async function restartFromAuditExclusive(
 		.newSession({
 			parentSession: previousSessionFile,
 			[freshAuditSeedTransition]: {
+				pinnedExplicitSource,
 				beforeAuditSwitch: checkBeforeSwitch,
 				onAdopted: predecessor => {
 					sourceTranscript = predecessor;

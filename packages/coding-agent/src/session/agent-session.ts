@@ -3246,6 +3246,8 @@ type AdoptedAuditSuccessor = {
 };
 type AgentNewSessionOptions = NewSessionOptions & {
 	[freshAuditSeedTransition]?: {
+		/** Explicit storage pin captured after flushing, before the new-session hook. */
+		pinnedExplicitSource?: FreshAuditRecoveryTransition["sourceTranscript"];
 		/** Checks the source after the veto hook and again before adopting the prepared successor. */
 		beforeAuditSwitch?: () => Promise<void>;
 		/** Pins the adopted identity and the previous transcript before post-adoption work can fail. */
@@ -24113,10 +24115,23 @@ export class AgentSession {
 			// Construct before adoption: opening the durable gate store may fail. Publish only
 			// after the identity moves, before any fallible teardown can strand the old emitter.
 			const workflowGateEmitter = this.#constructWorkflowGateEmitter(prepared.sessionId);
-			const auditSource = audit && transcript.captureAuditRecoveryTranscript();
+			const pinnedExplicitSource = audit?.pinnedExplicitSource;
+			if (pinnedExplicitSource) transcript.assertAuditRecoveryTranscript(pinnedExplicitSource);
+			const auditSource = pinnedExplicitSource ?? (audit && transcript.captureAuditRecoveryTranscript());
 			this.#commitPreparedSessionWithExactMcpBoundary(prepared);
 			if (!audit || !auditSource) {
 				this.#commitSessionTransition();
+				// The previous transcript, including any receipt-bound seed, cannot
+				// remain live under the new identity if subsequent teardown rejects.
+				if (lease) {
+					this.#disconnectFromAgent();
+					this.#closeAllProviderSessions("new session");
+					this.#rebindProviderSessionState(new Map());
+					this.#resetActiveSdkRunOwnership();
+				}
+				this.#dropQueuedWorkForSessionTransition();
+				this.agent.reset();
+				this.setTodoPhases([]);
 				this.#syncAgentSessionId();
 				this.#publishWorkflowGateEmitter(workflowGateEmitter, previousWorkflowGateSessionId);
 				return undefined;
@@ -24219,10 +24234,6 @@ export class AgentSession {
 				if (exactRetirement && !exactRetirement.canCommit())
 					throw new Error("Exact MCP control retirement changed before session adoption");
 				auditSuccessor = adoptSuccessor(transcript, prepared);
-				// The predecessor's queued work is settled and dropped only now: a /new refused before this
-				// point keeps the predecessor, its todos and its executable queues, and a retry carries them
-				// (#3138). Nothing is reported removed that may still run.
-				if (!auditSuccessor) this.#dropQueuedWorkForSessionTransition();
 				await exactRetirement?.commit();
 				auditSuccessor?.assertCurrent();
 				// Endpoint identity committed to the successor: re-register the
@@ -24234,11 +24245,6 @@ export class AgentSession {
 			} catch (error) {
 				await exactRetirement?.abort();
 				throw await discardPreparedNewSessionAfterFailure(transcript, prepared, error);
-			}
-			if (!auditSuccessor) {
-				this.agent.reset();
-				this.setTodoPhases([]);
-				this.#syncAgentSessionId();
 			}
 			this.#rekeyHindsightMemoryForCurrentSessionId();
 			this.#resetHindsightConversationTrackingIfHindsight();
@@ -24332,16 +24338,6 @@ export class AgentSession {
 			} catch (error) {
 				await exactRetirement?.abort();
 				throw await discardPreparedNewSessionAfterFailure(transcript, prepared, error);
-			}
-			if (!auditSuccessor) {
-				this.#disconnectFromAgent();
-				this.#closeAllProviderSessions("new session");
-				this.#rebindProviderSessionState(new Map());
-				this.#dropQueuedWorkForSessionTransition();
-				this.#resetActiveSdkRunOwnership();
-				this.agent.reset();
-				this.setTodoPhases([]);
-				this.#syncAgentSessionId();
 			}
 			this.#rekeyHindsightMemoryForCurrentSessionId();
 			this.#resetHindsightConversationTrackingIfHindsight();

@@ -4507,6 +4507,31 @@ describe("fresh-audit publication and sharing", () => {
 		expect(JSON.stringify(session.sessionManager.getBranchForFidelity())).toContain(image.data);
 	});
 
+	it.each([true, false])("drops nested predecessor seed on ordinary newSession (cleanup throws: %s)", async fails => {
+		const { session, sessionManager } = ctx;
+		await submit();
+		const audit = await runFreshAudit(session);
+		const seeded = await sdkModule.restartFromAuditArtifact(session, audit.artifact);
+		if (!seeded) throw new Error("missing seed");
+		expect(JSON.stringify(session.messages)).toContain(request);
+		const unregister = session.registerToolSessionTransitionCleanup(() => {
+			if (fails) throw new Error("fixture cleanup failure");
+		});
+		try {
+			if (fails) await expect(session.newSession()).rejects.toThrow(/cleanup/i);
+			else expect(await session.newSession()).toBe(true);
+		} finally {
+			unregister();
+		}
+		expect(sessionManager.getSessionId()).not.toBe(seeded.sessionId);
+		mock.reset();
+		await session.prompt("Check the next clean session");
+		const wire = JSON.stringify(mock.calls[0].context.messages);
+		expect(wire).toContain("Check the next clean session");
+		expect(wire).not.toContain(request);
+		expect(wire).not.toContain("Original user request(s), verbatim");
+	});
+
 	it("seeds a clean session durably before successor hooks and carries the same request after moving and reopening", async () => {
 		await submit(true);
 		const { session, sessionManager } = ctx;
