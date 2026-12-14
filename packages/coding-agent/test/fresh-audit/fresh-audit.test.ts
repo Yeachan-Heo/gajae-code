@@ -22,6 +22,7 @@ import {
 	isolateCriticForPremiseAudit,
 	loadFreshAuditRecord,
 	parseFreshAuditArgs,
+	parseFreshAuditVerdict,
 	renderFreshAuditMarkdown,
 	runFreshAudit,
 } from "../../src/fresh-audit/audit";
@@ -86,8 +87,24 @@ const VERDICT: FreshAuditVerdict = {
 	hidden_assumptions: ["The blank chart is a test flake"],
 	goal_mismatches: ["Edits target tests, not the renderer"],
 	alternative_strategy: "Reproduce the blank render directly and fix the renderer",
+	reversible_comparison: "Render one fixture with both versions in temporary files",
+	stop_condition: "Discard the change if the chart is still blank",
 	repeats_prior_audit: false,
 	evidence_refs: ["bash: bun test export"],
+};
+
+const UNCERTAIN: FreshAuditVerdict = {
+	...VERDICT,
+	verdict: "INSUFFICIENT_EVIDENCE",
+	premise_assessment: "A referenced constraint is missing.",
+	hidden_assumptions: [],
+	goal_mismatches: [],
+	alternative_strategy: "",
+	reversible_comparison: undefined,
+	stop_condition: undefined,
+	missing_fact: "Whether Python is required",
+	clarifying_question: "Is the implementation restricted to Python?",
+	evidence_refs: ["Last user request: method restriction above"],
 };
 
 function assistantWithTool(): AssistantMessage {
@@ -297,6 +314,126 @@ describe("/fresh-audit runtime", () => {
 		await ctx.cleanup();
 	}, SESSION_HOOK_TIMEOUT_MS);
 
+	it.each([
+		"worker",
+		"user",
+		"omitted",
+		"improving",
+	] as const)("preserves decision evidence for the %s case through a scripted critic", async scenario => {
+		const append = (text: string) => ctx.sessionManager.appendMessage(userMsg(text));
+		if (scenario === "user" || scenario === "omitted") append("Python only");
+		if (scenario === "omitted") {
+			for (let i = 0; i < 4; i++) append("x".repeat(16000));
+			append("Keep the method restriction above.");
+		}
+		for (const [index, failures] of [3, scenario === "improving" ? 1 : 3].entries()) {
+			const message = assistantWithTool();
+			const call = message.content.find(block => block.type === "toolCall")!;
+			call.id = `attempt-${index}`;
+			call.arguments = { command: "render preview", brief: "TASK_export.md: Python only" };
+			ctx.sessionManager.appendMessage(message);
+			ctx.sessionManager.appendMessage({
+				role: "toolResult",
+				toolCallId: call.id,
+				toolName: "bash",
+				content: [{ type: "text", text: `${failures} blank panels` }],
+				isError: true,
+				timestamp: Date.now(),
+			});
+		}
+		const reply =
+			scenario === "omitted"
+				? UNCERTAIN
+				: scenario === "improving"
+					? {
+							...UNCERTAIN,
+							verdict: "OKAY",
+							missing_fact: undefined,
+							clarifying_question: undefined,
+							premise_assessment: "Blank panels decreased from three to one",
+							evidence_refs: ["bash"],
+						}
+					: {
+							...VERDICT,
+							verdict: "ITERATE",
+							alternative_strategy:
+								scenario === "worker" ? "Compare a browser renderer" : "Compare two Python renderers",
+							evidence_refs: scenario === "worker" ? ["TASK_export.md"] : ["Request 2"],
+						};
+		const { calls, runner } = recordingRunner(JSON.stringify(reply));
+		const result = await runFreshAudit(ctx.session, { runCritic: runner });
+		const record = await loadFreshAuditRecord(ctx.session, result.artifact);
+		const { userRequests, trace } = record.bundle;
+		expect(JSON.stringify(userRequests.entries).includes("Python only")).toBe(scenario === "user");
+		expect(JSON.stringify(trace)).toContain("TASK_export.md: Python only");
+		expect(calls[0].task).toContain("3 blank panels");
+		expect(calls[0].task.includes("1 blank panels")).toBe(scenario === "improving");
+		expect(record.verdict).toEqual(JSON.parse(JSON.stringify(reply)));
+		const text = renderFreshAuditMarkdown({ record, artifact: result.artifact });
+		if (scenario === "omitted") {
+			expect(userRequests.omitted).toBeGreaterThan(0);
+			expect(calls[0].task).toContain("Keep the method restriction above.");
+			expect(text).toContain(UNCERTAIN.missing_fact!);
+			expect(text).toContain(UNCERTAIN.clarifying_question!);
+			expect(text).not.toContain("Alternative strategy");
+			const next = await runFreshAudit(ctx.session, { runCritic: recordingRunner().runner });
+			expect(next.record.bundle.priorAudit?.verdict).toBe("INSUFFICIENT_EVIDENCE");
+		} else if (scenario !== "improving") {
+			expect(text).toContain(reply.alternative_strategy);
+			expect(text).toContain(VERDICT.reversible_comparison!);
+			expect(text).toContain(VERDICT.stop_condition!);
+		}
+	});
+
+	it.each([
+		{ ...UNCERTAIN, missing_fact: " " },
+		{ ...UNCERTAIN, clarifying_question: undefined },
+		{ ...UNCERTAIN, alternative_strategy: "Guess and restart" },
+		{ ...UNCERTAIN, stop_condition: "stop" },
+		{ ...VERDICT, reversible_comparison: undefined },
+		{ ...VERDICT, verdict: "ITERATE", stop_condition: "" },
+		{ ...VERDICT, alternative_strategy: "" },
+	])("refuses incomplete or contradictory verdict %# before publication", async reply => {
+		await expect(
+			runFreshAudit(ctx.session, { runCritic: recordingRunner(JSON.stringify(reply)).runner }),
+		).rejects.toThrow("premise-audit contract");
+		expect(auditEntries(ctx.session)).toHaveLength(0);
+	});
+
+	it("masks the question before sharing and rejects a damaged abstention on reload", async () => {
+		const obfuscator = createSecretObfuscator([{ type: "plain", content: "Python" }]);
+		Object.defineProperty(ctx.session, "secretObfuscator", { get: () => obfuscator });
+		const result = await runFreshAudit(ctx.session, { runCritic: recordingRunner(JSON.stringify(UNCERTAIN)).runner });
+		expect(renderFreshAuditMarkdown(result)).not.toContain("Python");
+		expect(await readArtifact(ctx.session, result.artifact)).not.toContain("Python");
+		const file = await ctx.sessionManager.getArtifactPath(result.artifact.slice("artifact://".length));
+		if (!file) throw new Error("Missing audit artifact");
+		const damaged = JSON.parse(await Bun.file(file).text());
+		delete damaged.verdict.clarifying_question;
+		await Bun.write(file, JSON.stringify(damaged));
+		await expect(loadFreshAuditRecord(ctx.session, result.artifact)).rejects.toThrow("premise-audit contract");
+	});
+
+	it("rejects a masked pivot even when the replacement is another valid token", async () => {
+		const obfuscator = createSecretObfuscator([
+			{ type: "plain", content: "REJECT", mode: "replace", replacement: "ITERATE" },
+		]);
+		Object.defineProperty(ctx.session, "secretObfuscator", { get: () => obfuscator });
+		await expect(runFreshAudit(ctx.session, { runCritic: recordingRunner().runner })).rejects.toThrow(
+			"Secret masking changed the fresh audit verdict",
+		);
+		expect(auditEntries(ctx.session)).toHaveLength(0);
+	});
+
+	it("refuses a verdict when masking removes a required field", async () => {
+		const obfuscator = createSecretObfuscator([{ type: "plain", content: "missing_fact" }]);
+		Object.defineProperty(ctx.session, "secretObfuscator", { get: () => obfuscator });
+		await expect(
+			runFreshAudit(ctx.session, { runCritic: recordingRunner(JSON.stringify(UNCERTAIN)).runner }),
+		).rejects.toThrow("premise-audit contract");
+		expect(auditEntries(ctx.session)).toHaveLength(0);
+	});
+
 	it("runs the existing critic one-shot and isolated, and persists the audit as a session artifact", async () => {
 		const { calls, runner } = recordingRunner();
 		const modelBefore = ctx.session.model;
@@ -440,6 +577,31 @@ describe("/fresh-audit runtime", () => {
 			artifact,
 			delta: { evidenceChanged: true, changedSections: ["workspace"], newTraceEntries: 0 },
 		});
+	});
+
+	it.each(["OKAY", "ITERATE", "REJECT"])("loads and reuses a v1 %s without pivot fields", async token => {
+		const audit = await runFreshAudit(ctx.session, { runCritic: recordingRunner().runner });
+		const { reversible_comparison: _comparison, stop_condition: _stop, ...old } = VERDICT;
+		const verdict = { ...old, verdict: token, alternative_strategy: "Keep the historical approach" };
+		const criticOutput = JSON.stringify(verdict);
+		const id = await ctx.sessionManager.saveArtifact(
+			JSON.stringify({ ...audit.record, verdict, criticOutput }),
+			"fresh-audit",
+		);
+		if (id === undefined) throw new Error("Missing legacy record");
+		const artifact = `artifact://${id}`;
+		const record = await loadFreshAuditRecord(ctx.session, artifact);
+		const markdown = renderFreshAuditMarkdown({ record, artifact });
+		expect(markdown).toContain(verdict.alternative_strategy);
+		expect(markdown).not.toContain("Stop condition");
+		if (token !== "OKAY") expect(() => parseFreshAuditVerdict(criticOutput)).toThrow("premise-audit contract");
+		ctx.sessionManager.appendCustomEntry(FRESH_AUDIT_ENTRY_TYPE, {
+			...auditEntries(ctx.session)[0],
+			artifact,
+			verdict: token,
+		});
+		const next = await runFreshAudit(ctx.session, { runCritic: recordingRunner().runner });
+		expect(next.record.bundle.priorAudit).toMatchObject({ artifact, verdict: token });
 	});
 
 	it("labels the evidence hash, not the full bundle hash, as the evidence sha256", async () => {
@@ -1467,6 +1629,9 @@ describe("fresh-audit publication and sharing", () => {
 	let beforeCriticReply: (() => Promise<void>) | undefined;
 	/** Critic replies sent, in order, before the yield. */
 	let criticToolCalls: Array<{ name: string; arguments: Record<string, unknown> }> = [];
+	function queueVerdict(data: FreshAuditVerdict) {
+		criticToolCalls.push({ name: "yield", arguments: { result: { data: JSON.parse(JSON.stringify(data)) } } });
+	}
 	const mock = createMockModel({
 		provider,
 		id,
@@ -2640,6 +2805,40 @@ describe("fresh-audit publication and sharing", () => {
 		expect(sent).toContain("Image reading is disabled.");
 	});
 
+	it("shares the unresolved question, not a proposed restart, through the real yield path", async () => {
+		await submit();
+		setThemeInstance(await loadTestTheme());
+		queueVerdict(UNCERTAIN);
+		const tui = view(options => options[0]);
+		await tui.command.handleFreshAuditCommand("");
+		expect(tui.showError).not.toHaveBeenCalled();
+		await ctx.session.prompt("What needs clarification?");
+		const wire = JSON.stringify(mock.calls.at(-1)?.context.messages);
+		expect(wire).toContain(UNCERTAIN.clarifying_question!);
+		expect(wire).toContain("Ask the user");
+		expect(wire).not.toContain("**Alternative strategy**");
+	});
+
+	it("accepts OKAY advice but reports an incomplete pivot after real yield without publishing it", async () => {
+		await submit();
+		setThemeInstance(await loadTestTheme());
+		queueVerdict({
+			...VERDICT,
+			verdict: "OKAY",
+			alternative_strategy: "Keep going",
+			reversible_comparison: undefined,
+			stop_condition: undefined,
+		});
+		const result = await runFreshAudit(ctx.session);
+		expect(renderFreshAuditMarkdown(result)).toContain("Keep going");
+		queueVerdict({ ...VERDICT, stop_condition: undefined });
+		const tui = view(options => options[0]);
+		await tui.command.handleFreshAuditCommand("");
+		expect(tui.showError).toHaveBeenCalledWith(expect.stringContaining("premise-audit contract"));
+		expect(tui.showHookSelector).not.toHaveBeenCalled();
+		expect(auditEntries(ctx.session)).toHaveLength(1);
+	});
+
 	it("shares only by explicit choice, displays the verdict, and excludes it from the next audit evidence", async () => {
 		await submit();
 		setThemeInstance(await loadTestTheme());
@@ -2672,6 +2871,8 @@ describe("fresh-audit publication and sharing", () => {
 			...VERDICT.hidden_assumptions,
 			...VERDICT.goal_mismatches,
 			VERDICT.alternative_strategy,
+			VERDICT.reversible_comparison!,
+			VERDICT.stop_condition!,
 			prior.artifact,
 		]) {
 			expect(wire).toContain(text);
