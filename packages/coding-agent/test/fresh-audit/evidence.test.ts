@@ -265,17 +265,19 @@ describe("fresh-audit evidence bundle", () => {
 		const skill = skillEntry({ name: "review" }, { skillInvocation: "explicit-user-v1" });
 		const followUp = entry(user("continue"));
 		const recorded = new Set([genuine.id, repeated.id]);
+		const redact = (text: string) => text.replaceAll("private", "[masked]");
+		expect(() => extractUserRequests([genuine], redact, recorded)).toThrow(/truncated carried request/);
+		const intact = seedEntry({ userRequests: [{ text: "original private goal" }] });
+		expect(extractUserRequests([intact], redact, new Set([intact.id])).entries).toEqual([
+			{ index: 1, text: "original [masked] goal", carried: true },
+		]);
 		const { userRequests } = await resolveUserRequestImages(
-			extractUserRequests(
-				[forged, genuine, repeated, skill, followUp],
-				text => text.replaceAll("private", "[masked]"),
-				recorded,
-			),
+			extractUserRequests([forged, genuine, repeated, skill, followUp], undefined, recorded),
 			memoryStore(),
 		);
 		expect(userRequests).toEqual({
 			entries: [
-				{ index: 1, text: "original [masked] goal", truncatedChars: 7, carried: true },
+				{ index: 1, text: "original private goal", truncatedChars: 7, carried: true },
 				{ index: 2, text: "/skill:review" },
 				{ index: 3, text: "continue" },
 			],
