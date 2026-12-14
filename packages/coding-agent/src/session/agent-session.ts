@@ -382,6 +382,7 @@ import {
 } from "../extensibility/skills";
 import { expandSlashCommand, type FileSlashCommand } from "../extensibility/slash-commands";
 import { FRESH_AUDIT_RESTART_MESSAGE_TYPE } from "../fresh-audit/evidence";
+import { isRestartSeedMessage } from "../fresh-audit/seed-provenance";
 import { freshAuditSeedTransition } from "../fresh-audit/seed-transition";
 import { assertDeepInterviewIntentManifest } from "../gjc-runtime/deep-interview-state";
 import { buildGjcRuntimeSessionEnv, consumePendingGoalModeRequest } from "../gjc-runtime/goal-mode-request";
@@ -18718,10 +18719,8 @@ export class AgentSession {
 	/** A copied conversation never inherits the source session's restart receipts. */
 	#dropCopiedRestartSeedMessages(): void {
 		const messages = this.agent.state.messages;
-		const isRestartSeed = (message: AgentMessage) =>
-			message.role === "custom" && message.customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE;
-		if (!messages.some(isRestartSeed)) return;
-		const retained = messages.filter(message => !isRestartSeed(message));
+		if (!messages.some(isRestartSeedMessage)) return;
+		const retained = messages.filter(message => !isRestartSeedMessage(message));
 		this.agent.replaceMessages(retained, {
 			historyRewrite: { reason: "session-branch", preserveSeededPrefix: true },
 		});
@@ -18809,14 +18808,14 @@ export class AgentSession {
 
 	/** Publish a message from a synchronous call site. */
 	appendMessageInBackground(message: SessionPersistedMessage): Promise<BackgroundPublicationResult> {
-		if (message.role === "custom") this.#assertUnreservedCustomMessageType(message.customType);
+		if (isRestartSeedMessage(message)) this.#assertUnreservedCustomMessageType(FRESH_AUDIT_RESTART_MESSAGE_TYPE);
 		this.#assertRestartAllowsPublication();
 		return this.#publishMessageInBackground(message);
 	}
 
 	/** Append a message to this session. */
 	async appendMessageForSession(message: SessionPersistedMessage): Promise<string> {
-		if (message.role === "custom") this.#assertUnreservedCustomMessageType(message.customType);
+		if (isRestartSeedMessage(message)) this.#assertUnreservedCustomMessageType(FRESH_AUDIT_RESTART_MESSAGE_TYPE);
 		this.#assertRestartAllowsPublication();
 		return this.sessionManager.appendMessage(message);
 	}

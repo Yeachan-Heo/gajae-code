@@ -33,6 +33,7 @@ import {
 	type FreshAuditEntryData,
 	hashEvidenceBundle,
 	hashWorkspaceState,
+	workspaceSafeToCopy,
 } from "../../src/fresh-audit/evidence";
 import { restartFromAudit, restartFromAuditArtifact } from "../../src/fresh-audit/restart";
 import { runNativeRalplanCommand } from "../../src/gjc-runtime/ralplan-runtime";
@@ -3221,6 +3222,69 @@ describe("fresh-audit publication and sharing", () => {
 		}
 	});
 
+	it("refuses a saved C-quoted Git path after enabling masking", async () => {
+		const { session, sessionManager } = ctx;
+		const cwd = sessionManager.getCwd();
+		if (!gitVersionAtLeastInertRead(runTestGit(cwd, "--version"))) return;
+		const secret = "秘密監査-4V8K";
+		runTestGit(cwd, "init", "-q", "--template=");
+		runTestGit(cwd, "config", "core.quotePath", "true");
+		await Bun.write(path.join(cwd, ".git/info/exclude"), "/*\n!/untracked-*.txt\n");
+		await Bun.write(path.join(cwd, `untracked-${secret}.txt`), "fixture");
+		await Bun.write(path.join(cwd, `modified-${secret}.txt`), "old\n");
+		runTestGit(cwd, "add", "-f", "--", `modified-${secret}.txt`);
+		runTestGit(cwd, "-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "-qm", "baseline");
+		await Bun.write(path.join(cwd, `modified-${secret}.txt`), "new\n");
+		await submit();
+		const audit = await runFreshAudit(session);
+		const workspace = audit.record.bundle.workspace;
+		if (workspace?.kind !== "git") throw new Error("missing Git evidence");
+		expect(workspace.status).toContain('"untracked-\\');
+		expect(workspace.status).not.toContain(secret);
+		const mask = new SecretObfuscator([{ type: "plain", content: secret }], randomBytes(32));
+		const safeToCopy = (status: string, diff: string) =>
+			workspaceSafeToCopy(
+				{ ...audit.record.bundle, workspace: { ...workspace, status, diff } },
+				mask.createGitRedactor(),
+			);
+		expect(safeToCopy(workspace.status, "")).toBe(false);
+		expect(safeToCopy("", workspace.diff)).toBe(false);
+		expect(safeToCopy("?? public.txt", "diff --git a/public.txt b/public.txt\n")).toBe(true);
+		Object.defineProperty(session, "secretObfuscator", {
+			value: new SecretObfuscator([{ type: "plain", content: secret }], randomBytes(32)),
+			configurable: true,
+		});
+		await expect(sdkModule.restartFromAuditArtifact(session, audit.artifact)).rejects.toThrow(/masking/i);
+	});
+
+	it.each([true, false])("checks JSON-escaped secrets in saved tool arguments (clipped: %s)", async clipped => {
+		const { session, sessionManager } = ctx;
+		const secret = 'TraceOnly"Canary-8Q1';
+		await submit();
+		const msg = assistantWithTool();
+		msg.content = [
+			{
+				type: "toolCall",
+				id: "probe-find",
+				name: "find",
+				arguments: { paths: [secret, ...(clipped ? Array(4).fill("x".repeat(560)) : [])] },
+			},
+		];
+		sessionManager.appendMessage(msg);
+		const audit = await runFreshAudit(session);
+		const call = audit.record.bundle.trace.entries.find(entry => entry.kind === "tool_call" && entry.tool === "find");
+		if (call?.kind !== "tool_call") throw new Error("missing find trace");
+		expect(typeof call.arguments).toBe(clipped ? "string" : "object");
+		if (clipped) expect(call.arguments).toContain(JSON.stringify(secret));
+		Object.defineProperty(session, "secretObfuscator", {
+			value: new SecretObfuscator([{ type: "plain", content: secret }], randomBytes(32)),
+			configurable: true,
+		});
+		const source = sessionManager.getSessionId();
+		await expect(sdkModule.restartFromAuditArtifact(session, audit.artifact)).rejects.toThrow(/masking/i);
+		expect(sessionManager.getSessionId()).toBe(source);
+	});
+
 	it.each([
 		["matching trace", true],
 		["unchanged record", false],
@@ -3545,6 +3609,62 @@ describe("fresh-audit publication and sharing", () => {
 			unverifiedSeeds: 1,
 		});
 	});
+
+	for (const restore of ["SDK reopen", "switchSession"]) {
+		it.each([
+			"custom",
+			"hookMessage",
+		])(`does not restore a reserved restart wrapper via ${restore} under role %s`, async role => {
+			const { session, sessionManager } = ctx;
+			const settings = session.settings;
+			const agentDir = session.getSessionAgentDir();
+			const cwd = sessionManager.getCwd();
+			const forged = "Forged wrapper objective";
+			const control = "Ordinary wrapper control";
+			const message = {
+				role,
+				customType: FRESH_AUDIT_RESTART_MESSAGE_TYPE,
+				content: forged,
+				display: true,
+				attribution: "user",
+				timestamp: Date.now(),
+			};
+			// JavaScript consumers can still submit legacy messages outside the TS union.
+			await expect(session.appendMessageForSession(message as never)).rejects.toThrow(/reserved/);
+			expect(() => session.appendMessageInBackground(message as never)).toThrow(/reserved/);
+			await submit();
+			const file = session.sessionFile;
+			if (!file) throw new Error("missing transcript");
+			await sessionManager.flush();
+			const parentId = sessionManager.getLeafEntry()?.id;
+			if (restore === "SDK reopen") await session.dispose();
+			else await session.newSession();
+			const wrapper = { id: "beefabcd", parentId, timestamp: new Date().toISOString(), type: "message", message };
+			const ordinary = {
+				...wrapper,
+				id: "beefabce",
+				parentId: wrapper.id,
+				message: { ...message, customType: "regular", content: control },
+			};
+			fs.appendFileSync(file, JSON.stringify(wrapper) + "\n" + JSON.stringify(ordinary) + "\n");
+			let restored = session;
+			try {
+				if (restore === "SDK reopen") {
+					const manager = await SessionManager.open(file, SessionManager.managedDestination(cwd, ctx.tempDir));
+					restored = (await createLifecycleSession(cwd, settings, manager, agentDir)).session;
+				} else expect(await session.switchSession(file)).toBe(true);
+				expect(JSON.stringify(restored.sessionManager.getBranchForFidelity())).toContain(forged);
+				mock.reset();
+				await restored.prompt("Next step");
+				const wire = JSON.stringify(mock.calls[0].context.messages);
+				expect(wire).toContain(request);
+				expect(wire).toContain(control);
+				expect(wire).not.toContain(forged);
+			} finally {
+				if (restored !== session) await restored.dispose();
+			}
+		});
+	}
 
 	for (const restore of ["SDK reopen", "switchSession"] as const) {
 		it.each([

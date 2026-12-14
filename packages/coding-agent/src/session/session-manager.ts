@@ -76,7 +76,7 @@ import {
 import { EDIT_SNAPSHOT_EXTERNALIZED_NOTICE, editSnapshotReceipt } from "../edit/renderer";
 import type { TtsrInjectionRecord } from "../export/ttsr";
 import { FRESH_AUDIT_RESTART_MESSAGE_TYPE } from "../fresh-audit/evidence";
-import { verifyRestartSeeds } from "../fresh-audit/seed-provenance";
+import { isRestartSeedMessage, verifyRestartSeeds } from "../fresh-audit/seed-provenance";
 import { assertSafePathComponent } from "../gjc-runtime/session-layout";
 import { writeTextAtomic } from "../gjc-runtime/state-writer";
 import type { ManagedLegacyLocalMigrationSource } from "../internal-urls/local-protocol";
@@ -3378,11 +3378,7 @@ function isUnverifiedRestartSeed(
 		return !resolveRecordedSeeds?.()?.has(entry.id);
 	}
 	// A transcript cannot bypass the receipt by wrapping the reserved type as an ordinary message.
-	return (
-		entry.type === "message" &&
-		entry.message.role === "custom" &&
-		entry.message.customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE
-	);
+	return entry.type === "message" && isRestartSeedMessage(entry.message);
 }
 
 export function buildSessionContext(

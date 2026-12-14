@@ -31,6 +31,14 @@ interface RestartSeedProvenance extends RestartSeedIdentity {
 	contentSha256: string;
 }
 
+/** Both persisted forms are projected as user-visible custom context. */
+export function isRestartSeedMessage(message: { role: string; customType?: unknown }): boolean {
+	return (
+		(message.role === "custom" || message.role === "hookMessage") &&
+		message.customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE
+	);
+}
+
 export function newRestartSeedId(): string {
 	return randomUUID();
 }

@@ -1898,14 +1898,25 @@ const WITHHELD_GIT_MESSAGE =
 	"Git evidence withheld: the configured redactor cannot guarantee bounded masking of repository data.";
 const WITHHELD_CWD = "[workspace withheld]";
 
-export function isWithheldWorkspace(bundle: FreshAuditEvidenceBundle): boolean {
+export function workspaceSafeToCopy(bundle: FreshAuditEvidenceBundle, redact: FreshAuditRedactor): boolean {
 	const workspace = bundle.workspace;
+	if (!redact.withholdWorkspace) {
+		if (workspace?.kind !== "git") return true;
+		return (
+			redactStatus(workspace.status, redact) === workspace.status &&
+			redactUnifiedDiff(workspace.diff, redact) === workspace.diff
+		);
+	}
 	return (
 		bundle.cwd === WITHHELD_CWD &&
 		workspace?.kind === "git_error" &&
 		workspace.message === WITHHELD_GIT_MESSAGE &&
 		Object.keys(workspace).length === 2
 	);
+}
+
+function redactStatus(status: string, redact: FreshAuditRedactor): string {
+	return redact(redact === unmaskedGitText ? status : status.split("\n").map(maskGitMetadata).join("\n"));
 }
 
 /**
@@ -1942,10 +1953,7 @@ export async function collectWorkspaceState(
 			untrackedFiles: "all",
 			pathspecs: scope,
 		});
-		const status = truncateChars(
-			redact(redact === unmaskedGitText ? rawStatus : rawStatus.split("\n").map(maskGitMetadata).join("\n")),
-			MAX_GIT_STATUS_CHARS,
-		);
+		const status = truncateChars(redactStatus(rawStatus, redact), MAX_GIT_STATUS_CHARS);
 		const head = await git.head.sha(checkedCwd, signal, inert);
 		// Without a HEAD commit there is nothing to diff against; report staged and unstaged changes.
 		const diffText = redact.withholdDiff

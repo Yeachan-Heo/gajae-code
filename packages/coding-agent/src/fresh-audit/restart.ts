@@ -26,9 +26,9 @@ import {
 	type FreshAuditUserRequest,
 	type FreshAuditUserRequestDraft,
 	findPriorAuditEntry,
-	isWithheldWorkspace,
 	sameMaskedRequestText,
 	verifyImagePayload,
+	workspaceSafeToCopy,
 } from "./evidence";
 import {
 	newRestartSeedId,
@@ -335,7 +335,15 @@ function assertCopySafe(session: AgentSession, record: FreshAuditRecord): void {
 	const bounded = mask.createGitRedactor();
 	// Never run unbounded user regexes on an old Git snapshot. Fresh audits
 	// with such rules withhold both the workspace and its directory.
-	if (bounded.withholdWorkspace && !isWithheldWorkspace(record.bundle)) refuse();
+	if (!workspaceSafeToCopy(record.bundle, bounded)) refuse();
+	// boundArguments may emit only a prefix of a JSON object. Escaped strings
+	// in that prefix cannot be checked as the original structured arguments.
+	if (
+		record.bundle.trace.entries.some(
+			entry => entry.kind === "tool_call" && entry.argumentsTruncated && typeof entry.arguments === "string",
+		)
+	)
+		refuse();
 	if (record.bundle.userRequests.entries.some(request => request.images?.length)) refuse();
 	const redact = bounded.withholdWorkspace ? (text: string) => mask.obfuscate(text) : bounded;
 	function check(value: unknown): void {
