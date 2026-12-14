@@ -7,6 +7,7 @@ import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
 import { getProviderAuthDescriptor, listProviderAuthDescriptors } from "@gajae-code/ai/core";
 import { readModelCache } from "@gajae-code/ai/model-cache";
+import * as transport from "@gajae-code/ai/utils/loopback-transport";
 import type { ConfigFile } from "@gajae-code/coding-agent/config/config-file";
 import * as fileLock from "@gajae-code/coding-agent/config/file-lock";
 import { ModelRegistry, ModelsConfigFile } from "@gajae-code/coding-agent/config/model-registry";
@@ -1415,6 +1416,26 @@ describe("SDK secure-local provider setup controls", () => {
 		});
 	});
 
+	it.each([
+		["vllm", "http://127.0.0.1:8000"],
+		["sglang", "http://127.0.0.1:30000"],
+	] as const)("uses the stored key for initial %s discovery at its default origin", async (provider, origin) => {
+		for (const cleanup of restore.splice(0).reverse()) cleanup();
+		const requests: string[] = [];
+		const discovery = spyOn(transport, "fetchDiscovery").mockImplementation(async (input, init) => {
+			const request = input instanceof Request ? input : undefined;
+			const sent = new Headers(request?.headers ?? init?.headers).get("authorization");
+			requests.push(`${request?.url ?? String(input)} ${sent ?? "-"}`);
+			return Response.json({ data: [] });
+		});
+		restore.push(() => discovery.mockRestore());
+		const key = `sk-${provider}-local`;
+		await new AuthorizationControls(session).execute("auth.apiKey.store", { provider, key });
+		expect(auth.get(provider)).toMatchObject({ origin });
+		await registry.refreshProvider(provider, "online");
+		expect(requests).toContain(`${origin}/v1/models Bearer ${key}`);
+	});
+
 	it("takes a remote vLLM address first and then binds a stored key to it", async () => {
 		for (const cleanup of restore.splice(0).reverse()) cleanup();
 		const remoteRequests: string[] = [];
@@ -1431,8 +1452,7 @@ describe("SDK secure-local provider setup controls", () => {
 		const remote = "https://gpu.example.test/v1";
 		const key = "sk-vllm-remote-key";
 		const store = () => authorization.execute("auth.apiKey.store", { provider: "vllm", key });
-		// A key is stored for the address in effect, and there is none yet.
-		await expect(store()).rejects.toThrow("Authorization operation failed");
+		expect(auth.get("vllm")).toBeUndefined();
 		expect(
 			await controls.execute("provider.endpoint.set", { provider: "vllm", values: { baseUrl: remote } }),
 		).toMatchObject({ saved: true });

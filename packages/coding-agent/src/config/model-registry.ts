@@ -6727,7 +6727,8 @@ export class ModelRegistry {
 			provider === "rapid-mlx"
 				? this.#discoveryManager.providers.find(config => config.provider === provider)?.baseUrl
 				: undefined) ??
-			this.getProviderBaseUrl(provider)
+			this.getProviderBaseUrl(provider) ??
+			localInferenceDefaultBaseUrl(provider)
 		);
 	}
 
@@ -7978,8 +7979,7 @@ export class ModelRegistry {
 		if (storageProvider === "parallel") return "https://api.parallel.ai";
 		if (storageProvider === "perplexity") return "https://www.perplexity.ai";
 		if (storageProvider === "tavily") return "https://api.tavily.com";
-		let baseUrl =
-			this.#getProviderBaseUrlForDiscovery(storageProvider) ?? localInferenceDefaultBaseUrl(storageProvider);
+		let baseUrl = this.#getProviderBaseUrlForDiscovery(storageProvider);
 		if (baseUrl === undefined && storageProvider === "openai") {
 			const model = this.#models.find(model => model.provider === storageProvider);
 			if (model) baseUrl = modelCredentialBaseUrl(model);
