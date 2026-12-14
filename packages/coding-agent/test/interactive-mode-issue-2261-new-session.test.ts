@@ -87,6 +87,37 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		});
 	}
 
+	function recoveryPublications(active: AgentSession, requestEntryId: string, sourceEntryId: string) {
+		return {
+			custom: () => active.appendCustomEntryForSession("recovery-custom", { marker: "custom publication" }),
+			backgroundCustom: () =>
+				active.appendCustomEntryInBackground("recovery-background", { marker: "background publication" }),
+			mode: () => active.appendModeChangeInBackground("none", { marker: "mode publication" }),
+			label: () => active.appendLabelChangeInBackground(requestEntryId, "label publication"),
+			recap: () =>
+				active.appendSessionRecapForSession({
+					text: "recap publication",
+					requestEntryId,
+					sourceEntryId,
+					model: { provider: "mock", id: "mock-model" },
+					generatedAt: new Date().toISOString(),
+				}),
+		};
+	}
+
+	async function expectBlockedRecoveryPublications(active: AgentSession): Promise<void> {
+		const manager = active.sessionManager;
+		const leaf = manager.getLeafId();
+		if (!leaf) throw new Error("Expected a leaf in the quarantined transcript");
+		const outcomes = await Promise.allSettled(
+			Object.values(recoveryPublications(active, leaf, "unavailable-turn")).map(async publish => publish()),
+		);
+		expect(outcomes).toEqual(
+			Array.from({ length: 5 }, () => ({ status: "rejected", reason: expect.objectContaining({ code: "busy" }) })),
+		);
+		expect(manager.getLeafId()).toBe(leaf);
+	}
+
 	it("removes /mcp metadata after a new session retires exact controls", async () => {
 		attachExactMcpControls(session, {
 			grantSource: "root-interactive-exact-config",
@@ -398,6 +429,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 						timestamp: Date.now(),
 					}),
 				).rejects.toMatchObject({ code: "busy" });
+				await expectBlockedRecoveryPublications(created.session);
 				await created.session.awaitSessionSettlement();
 				expect(mock.calls).toEqual([]);
 				expect(await Bun.file(sourceFile).text()).toBe(rejectedRestore.source);
@@ -425,6 +457,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 						timestamp: Date.now(),
 					}),
 				).rejects.toMatchObject({ code: "busy" });
+				await expectBlockedRecoveryPublications(created.session);
 				await created.session.awaitSessionSettlement();
 				expect(mock.calls).toEqual([]);
 				expect(await Bun.file(rotated.file).text()).toBe(rotated.transcript);
@@ -484,12 +517,28 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 					created.session.agent.streamFn = mock.stream;
 					await created.session.prompt(followUp);
 					await created.session.awaitSessionSettlement();
+					const branch = manager.getBranchForFidelity();
+					const userEntry = branch.find(entry => entry.type === "message" && entry.message.role === "user");
+					const assistantEntry = branch.findLast(
+						entry => entry.type === "message" && entry.message.role === "assistant",
+					);
+					if (!userEntry || !assistantEntry)
+						throw new Error("Fixture did not complete the restored successor turn");
+					const publications = recoveryPublications(created.session, userEntry.id, assistantEntry.id);
+					await publications.custom();
+					await publications.backgroundCustom();
+					await publications.mode();
+					await publications.label();
+					expect(await publications.recap()).toMatchObject({ status: "appended" });
+					await manager.flush();
 					const wire = JSON.stringify(mock.calls.map(call => call.context.messages));
 					expect(wire).toContain(followUp);
 					expect(wire).not.toContain(request);
 					const successorTranscript = await Bun.file(failedSuccessor.file).text();
 					expect(successorTranscript).toContain(followUp);
 					expect(successorTranscript).toContain(reply);
+					for (const marker of ["custom", "background", "mode", "label", "recap"])
+						expect(successorTranscript).toContain(`"${marker} publication"`);
 					expect(await Bun.file(sourceFile).text()).toBe(sourceBeforeTurn);
 				}
 				return;

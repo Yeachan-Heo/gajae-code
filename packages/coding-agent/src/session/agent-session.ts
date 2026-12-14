@@ -5641,9 +5641,14 @@ export class AgentSession {
 		}
 	}
 
-	/** Direct and already-admitted publishers must not write through a closed or unseeded runtime. */
-	#assertRestartAllowsPublication(): void {
+	/** Closed admission invalidates publication without blocking normal transition bookkeeping. */
+	#assertPublicationAdmissionOpen(): void {
 		if (this.#sessionAdmissionClosed) throw this.#sessionAdmissionBusyError();
+	}
+
+	/** Conversation publishers also must not interpose before a restart seed. */
+	#assertRestartAllowsPublication(): void {
+		this.#assertPublicationAdmissionOpen();
 		if (this.#sessionTransitionKind === "restart-from-audit") this.#assertExternalSessionIngress();
 	}
 
@@ -18810,12 +18815,14 @@ export class AgentSession {
 	/** Append an additive custom entry to this session; throws inline when the append is refused. */
 	async appendCustomEntryForSession<T = unknown>(customType: string, data?: T): Promise<string | undefined> {
 		this.#assertUnreservedCustomMessageType(customType);
+		this.#assertPublicationAdmissionOpen();
 		return this.sessionManager.appendCustomEntry(customType, data);
 	}
 
 	/** Append a custom entry from a synchronous call site; throws inline when the append is refused. */
 	appendCustomEntryInBackground<T = unknown>(customType: string, data?: T): Promise<BackgroundPublicationResult> {
 		this.#assertUnreservedCustomMessageType(customType);
+		this.#assertPublicationAdmissionOpen();
 		this.sessionManager.appendCustomEntry(customType, data);
 		return Promise.resolve({ committed: true });
 	}
@@ -18836,17 +18843,20 @@ export class AgentSession {
 
 	/** Append a session recap to this session. */
 	async appendSessionRecapForSession(input: SessionRecapInput): Promise<SessionRecapAppendResult> {
+		this.#assertPublicationAdmissionOpen();
 		return this.sessionManager.appendSessionRecap(input);
 	}
 
 	/** Append a label change from a synchronous call site. */
 	appendLabelChangeInBackground(targetId: string, label: string | undefined): Promise<BackgroundPublicationResult> {
+		this.#assertPublicationAdmissionOpen();
 		this.sessionManager.appendLabelChange(targetId, label);
 		return Promise.resolve({ committed: true });
 	}
 
 	/** Append a mode change from a synchronous call site. */
 	appendModeChangeInBackground(mode: string, data?: Record<string, unknown>): Promise<BackgroundPublicationResult> {
+		this.#assertPublicationAdmissionOpen();
 		this.sessionManager.appendModeChange(mode, data);
 		return Promise.resolve({ committed: true });
 	}
