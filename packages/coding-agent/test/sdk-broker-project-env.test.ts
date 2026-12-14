@@ -46,6 +46,8 @@ async function probe(input: {
 	other?: Env;
 	shell?: Env;
 	agent?: Env;
+	otherAgent?: Env;
+	home?: Env;
 	noEnvFile?: boolean;
 	otherAgentDir?: boolean;
 }): Promise<Seen> {
@@ -57,6 +59,7 @@ async function probe(input: {
 	fs.writeFileSync(path.join(cwd, ".env"), dotenv(input.project));
 	fs.writeFileSync(path.join(sessionCwd, ".env"), dotenv(input.other ?? {}));
 	fs.writeFileSync(path.join(agentDir, ".env"), dotenv(input.agent ?? {}));
+	fs.writeFileSync(path.join(home, ".env"), dotenv(input.home ?? {}));
 	const env: Env = {};
 	for (const [key, value] of Object.entries(process.env)) {
 		if (value !== undefined && !NAMES.test(key)) env[key] = value;
@@ -64,7 +67,12 @@ async function probe(input: {
 	Object.assign(env, { HOME: home, GJC_CODING_AGENT_DIR: agentDir }, input.shell);
 	const argv = [process.execPath, ...(input.noEnvFile ? ["--no-env-file"] : []), PROBE, sessionCwd, HOST];
 	argv.push(path.join(home, "seen.json"));
-	if (input.otherAgentDir) argv.push(path.join(home, "other-agent"));
+	if (input.otherAgentDir) {
+		const otherAgentDir = path.join(home, "other-agent");
+		fs.mkdirSync(otherAgentDir);
+		fs.writeFileSync(path.join(otherAgentDir, ".env"), dotenv(input.otherAgent ?? {}));
+		argv.push(otherAgentDir);
+	}
 	const proc = Bun.spawn(argv, { cwd, env, stdout: "pipe", stderr: "pipe" });
 	const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
 	if ((await proc.exited) !== 0) throw new Error(`probe failed: ${stderr}`);
@@ -184,6 +192,29 @@ describe.skipIf(process.platform === "win32")("the SDK broker and the .env of th
 		const seen = await probe({ project: {}, agent: { PROBE_USER: "user" }, otherAgentDir: true });
 		expect(probed(seen.inherited)).toEqual({ PROBE_USER: "user" });
 	}, 60_000);
+
+	it("does not pass on one that the session's own agent .env sets too", async () => {
+		const seen = await probe({
+			project: {},
+			agent: { PROBE_USER: "user", PROBE_BOTH: "user" },
+			otherAgent: { PROBE_BOTH: "other" },
+			otherAgentDir: true,
+		});
+		expect(probed(seen.inherited)).toEqual({ PROBE_USER: "user" });
+	}, 60_000);
+
+	for (const otherAgentDir of [false, true]) {
+		it(`leaves the user's shared .env to the session, below its project's (${otherAgentDir ? "another" : "the same"} agent directory)`, async () => {
+			const seen = await probe({
+				project: {},
+				home: { PROBE_HOME: "home", PROBE_BOTH: "home" },
+				other: { PROBE_BOTH: "other" },
+				otherAgentDir,
+			});
+			expect(probed(seen.inherited)).toEqual({});
+			expect(probed(seen.loaded)).toEqual({ PROBE_HOME: "home", PROBE_BOTH: "other" });
+		}, 60_000);
+	}
 
 	it("keeps the exported PATH and HOME when the project declares them", async () => {
 		const seen = await probe({ project: { PATH: "$PATH:./bin", HOME: "/project/home" } });
