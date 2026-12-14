@@ -896,6 +896,29 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect((await getUltragoalStatus(cwd, sessionId)).status).toBe("held");
 	});
 
+	test("retry preserves interrupted tails when a fresh host reopens a held run", async () => {
+		const h = await harness();
+		await h.drop();
+		const user = { role: "user", content: "Continue the objective", timestamp: Date.now() } as const;
+		const aborted = { ...createAssistantMessage("cancelled"), stopReason: "aborted" } as const;
+		const agent = new Agent({ initialState: { tools: [], messages: [user, aborted] } });
+		const reloaded = new AgentSession({
+			agent,
+			sessionManager: h.manager,
+			settings: h.settings,
+			modelRegistry: h.registry,
+		});
+		try {
+			expect(await reloaded.retry()).toBe(false);
+			expect(agent.state.messages).toEqual([user, aborted]);
+			agent.replaceMessages([user]);
+			expect(await reloaded.retry()).toBe(false);
+			expect(agent.state.messages).toEqual([user]);
+		} finally {
+			await reloaded.dispose();
+		}
+	});
+
 	test("reloading stale inline state preserves the goal without repairing a human row or continuing", async () => {
 		const h = await harness();
 		const saved = h.session.getGoalModeState()!;

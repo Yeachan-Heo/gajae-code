@@ -34133,13 +34133,16 @@ export class AgentSession {
 	 * was persisted but before the agent emitted a terminal assistant response.
 	 * Removes failed/aborted/unresolved tool-use assistant tails before
 	 * re-attempting with a fresh retry budget.
-	 * @returns true if retry/resume was initiated, false if no retryable tail exists or agent is busy
+	 * @returns true if retry/resume was initiated, false if held, busy, or no retryable tail exists
 	 */
 	async retry(): Promise<boolean> {
 		if (this.isStreaming || this.isCompacting || this.isRetrying) return false;
 		// A handoff transition owns the session; retrying would mutate the tail and
 		// schedule a continuation against the session being handed off.
 		if (this.isGeneratingHandoff || this.#handoffTransitionActive) return false;
+		// A reopened session has no live abort lineage. Check the durable hold
+		// before rewriting history or scheduling either kind of interrupted tail.
+		if (this.#goalContinuationHeld()) return false;
 
 		const messages = this.agent.state.messages;
 		const lastMsg = messages[messages.length - 1];
