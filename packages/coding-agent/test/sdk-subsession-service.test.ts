@@ -2,6 +2,7 @@ import { describe, expect, spyOn, test } from "bun:test";
 import { TempDir } from "@gajae-code/utils";
 import { AsyncJobManager } from "../src/async/job-manager";
 import { parseArgs } from "../src/cli/args";
+import { SdkClientError } from "../src/sdk/client/client";
 import { SessionRouter } from "../src/sdk/router/session-router";
 import { RouterSubsessionParentAuthority } from "../src/sdk/router/subsession-child";
 import type { CreateAgentSessionOptions } from "../src/sdk/session";
@@ -458,6 +459,26 @@ describe("hosted tool registration and control", () => {
 		expect(invalid.isError).toBe(true);
 		expect(invalid.content).toEqual([{ type: "text", text: JSON.stringify(invalid.details) }]);
 		await service.dispose();
+	});
+
+	test("spawn exposes only allowlisted SDK rejection codes and local messages", async () => {
+		for (const [code, expected] of [
+			["capacity", "capacity"],
+			["unknown_backend_code", "unavailable"],
+		]) {
+			const service = new SubsessionService({
+				spawn: async () => {
+					throw new SdkClientError(code, "private backend message", { secret: "private details" });
+				},
+			});
+			const tool = new SubsessionTool(() => service);
+			const result = await tool.execute("seed", { action: "spawn", prompt: "start" });
+			expect(result.isError).toBe(true);
+			expect(result.details?.error).toMatchObject({ code: expected });
+			expect(JSON.stringify(result)).not.toContain("private");
+			expect(result.content).toEqual([{ type: "text", text: JSON.stringify(result.details) }]);
+			await service.dispose();
+		}
 	});
 
 	test("exact receipts, retries, timeout and scoped cancellation use only the current parent", async () => {

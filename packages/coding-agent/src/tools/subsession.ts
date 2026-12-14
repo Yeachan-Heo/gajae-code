@@ -3,6 +3,7 @@ import type { AgentTool, AgentToolResult } from "@gajae-code/agent-core";
 import { prompt } from "@gajae-code/utils";
 import * as z from "zod/v4";
 import subsessionDescription from "../prompts/tools/subsession.md" with { type: "text" };
+import { SdkClientError } from "../sdk/client/client";
 import { SubsessionError, type SubsessionService } from "../sdk/subsession-service";
 import { wrapUntrustedContent } from "../session/messages";
 
@@ -206,10 +207,8 @@ export class SubsessionTool implements AgentTool<typeof subsessionSchema, Receip
 			}
 		} catch (error) {
 			// Backend messages, causes, stacks, and validation inputs can contain credentials.
-			return receipt(
-				{ error: safeSubsessionError(error instanceof SubsessionError ? error.code : undefined) },
-				true,
-			);
+			const code = error instanceof SubsessionError || error instanceof SdkClientError ? error.code : undefined;
+			return receipt({ error: safeSubsessionError(code) }, true);
 		}
 	}
 }
