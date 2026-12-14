@@ -84,6 +84,7 @@ import {
 	type RemoteCompactionFallbackHealthEvent,
 	type RemoteCompactionFallbackHealthHooks,
 	resolveThresholdTokens,
+	SummarizationProviderError,
 	type SummaryOptions,
 	shouldCompact,
 } from "@gajae-code/agent-core/compaction";
@@ -110,6 +111,7 @@ import type {
 	Message,
 	MessageAttribution,
 	Model,
+	ProviderDiagnosticCategory,
 	ProviderDispatch,
 	ProviderSessionState,
 	ResolvedApiKey,
@@ -262,6 +264,7 @@ import {
 	finishPreparedModelProfileActivation,
 	getModelAssignmentPatches,
 	getModelProfileAssignmentMaterializationPatches,
+	ModelProfileCredentialError,
 	materializeActiveModelProfileAssignment,
 	type PreparedModelProfileActivation,
 	prepareModelProfileActivation,
@@ -381,7 +384,21 @@ import {
 	type SkillWarning,
 } from "../extensibility/skills";
 import { expandSlashCommand, type FileSlashCommand } from "../extensibility/slash-commands";
-import { assertDeepInterviewIntentManifest } from "../gjc-runtime/deep-interview-state";
+import { FRESH_AUDIT_RESTART_MESSAGE_TYPE } from "../fresh-audit/evidence";
+import { isRestartSeedMessage } from "../fresh-audit/seed-provenance";
+import {
+	assertFreshAuditAdmission,
+	auditHostMatches,
+	auditSdkHosts,
+	captureFreshAuditTransitionIdentity,
+	type FreshAuditRecoveryTransition,
+	type FreshAuditTransitionIdentity,
+	freshAuditRecoveryTransition,
+	freshAuditSeedTransition,
+	matchesFreshAuditTransitionIdentity,
+	quarantineFreshAuditAdmission,
+} from "../fresh-audit/seed-transition";
+import { assertDeepInterviewIntentManifest, matchesDeepInterviewIdentity } from "../gjc-runtime/deep-interview-state";
 import { buildGjcRuntimeSessionEnv, consumePendingGoalModeRequest } from "../gjc-runtime/goal-mode-request";
 import {
 	isMemoryGuardClaimsLease,
@@ -532,6 +549,7 @@ import {
 } from "../workflow/workflow-intent-diff";
 import { buildWorkspaceTree, type WorkspaceTree } from "../workspace-tree";
 import type { AuthStorage } from "./auth-storage";
+import { AutoCompactionBusyError } from "./auto-compaction-busy-error";
 import {
 	DefaultModelSelectionRecoveryError,
 	type DefaultModelSelectionResult,
@@ -552,6 +570,7 @@ import {
 } from "./fallback-chain-controller";
 import { PromptPreflightCancelledError } from "./internal/prompt-ingress-refusal";
 
+export { ContextClearDeliveryError } from "./context-clear";
 export { DefaultModelSelectionRecoveryError } from "./default-model-selection";
 
 import type {
@@ -560,6 +579,7 @@ import type {
 	ClientBridgePermissionOutcome,
 	ClientBridgePermissionToolCall,
 } from "./client-bridge";
+import { ContextClearDeliveryError } from "./context-clear";
 import { computeNonMessageTokens } from "./context-estimation";
 import {
 	type ContributionPrepOptions,
@@ -1385,6 +1405,8 @@ export interface SendUserMessageOptions {
 	queuedAtDispatch?: boolean;
 	/** Delivery ordering for a tracked or SDK-queued submission. */
 	queuePolicy?: QueuedInputQueuePolicy;
+	/** Internal terminal observer for a prompt that starts its own run, before message_start. */
+	onPromptRunAccepted?: () => void;
 	onPreflightAccepted?: () => void;
 	onPreflightAcceptCommit?: () => void | Promise<void>;
 	/** Internal SDK ownership callback. */
@@ -2047,9 +2069,6 @@ interface EphemeralTurnResult {
 	assistantMessage: AssistantMessage;
 	snapshotClearRootId?: string | null;
 }
-
-/** The clear took effect, but publishing one or more held IRC exchanges failed. */
-export class ContextClearDeliveryError extends AggregateError {}
 
 /** Cancellation alone cannot prove that the provider iterator has closed. */
 class BtwTurnCleanupError extends Error {
@@ -3217,11 +3236,41 @@ type SessionAdmissionEntry = {
 	continuationCapability?: symbol;
 };
 
+// Identity fences coordinator writes and input admission. Only holders of an old
+// generation retain its refusal reason; the session keeps no transition history.
+type CoordinatorPersistGeneration = { invalidatedByAutoCompaction: boolean };
+
 type SuccessorSessionAdmission = {
-	generation: number;
+	generation: CoordinatorPersistGeneration;
 	sessionId: string | undefined;
 	capability: symbol;
 	active: boolean;
+};
+
+type NewSessionAuditSeed = Pick<CustomMessage, "content" | "details">;
+type AuditSeedEntry = { id: string; parentId: string | null; timestamp: string };
+type SeedNewSessionFromAudit = (sendSeed: (seed: NewSessionAuditSeed) => Promise<AuditSeedEntry>) => Promise<void>;
+type AdoptedAuditSuccessor = {
+	manager: SessionManager;
+	assertCurrent: () => void;
+	seedFromAudit: SeedNewSessionFromAudit;
+};
+type AgentNewSessionOptions = NewSessionOptions & {
+	[freshAuditSeedTransition]?: {
+		/** Explicit storage pin captured after flushing, before the new-session hook. */
+		pinnedExplicitSource?: FreshAuditRecoveryTransition["sourceTranscript"];
+		/** Checks the source after the veto hook and again before adopting the prepared successor. */
+		beforeAuditSwitch?: () => Promise<void>;
+		/** Pins the adopted identity and the previous transcript before post-adoption work can fail. */
+		onAdopted: (sourceTranscript: FreshAuditRecoveryTransition["sourceTranscript"]) => void;
+		/** Seeds the committed successor before its switch hook can submit a turn. */
+		seedFromAudit: SeedNewSessionFromAudit;
+	};
+};
+type AgentSwitchSessionOptions = {
+	transition?: SessionSwitchEvent["transition"];
+	onTransitionMutationStarted?: () => void;
+	[freshAuditRecoveryTransition]?: FreshAuditRecoveryTransition;
 };
 
 type SessionAdmissionLease = {
@@ -3431,6 +3480,8 @@ const SAMPLING_SETTING_PATHS = ["temperature", "topP", "topK", "minP", "presence
  */
 const RECAP_INVALIDATING_TRANSITIONS: readonly string[] = [
 	"new-session",
+	"restart-from-audit",
+	"fresh-audit-recovery",
 	"switch-session",
 	"clear-context",
 	"fork",
@@ -3506,6 +3557,37 @@ interface SendCustomMessageOptions {
 	onQueuedPromoted?: (promotion: { startsOwnRun?: boolean; removed?: boolean }) => void;
 }
 
+type CompactionCandidateFailureCategory =
+	| "auth"
+	| "auth_unavailable"
+	| "context_overflow"
+	| "usage_limit"
+	| "timeout"
+	| "transient"
+	| "retry_delay_exceeded"
+	| "provider_error";
+
+/**
+ * Allowlisted diagnostics for a failed compaction candidate, read only from
+ * structured provider facts: the reported HTTP status and the closed-vocabulary
+ * provider diagnostic. Provider message text is free-form and may carry
+ * sensitive content, so it is never read or logged here.
+ */
+function compactionFailureDiagnostics(error: unknown): {
+	status?: number;
+	providerCategory?: ProviderDiagnosticCategory;
+	providerCode?: string;
+} {
+	if (!(error instanceof SummarizationProviderError)) return {};
+	const diagnostic = error.providerDiagnostic;
+	const status = diagnostic?.httpStatus ?? error.errorStatus;
+	return {
+		...(status !== undefined ? { status } : {}),
+		...(diagnostic !== undefined ? { providerCategory: diagnostic.category } : {}),
+		...(diagnostic?.code !== undefined ? { providerCode: diagnostic.code } : {}),
+	};
+}
+
 export class AgentSession {
 	#provisionalStreamingToolCallIds = new Set<string>();
 	readonly agent: Agent;
@@ -3578,7 +3660,7 @@ export class AgentSession {
 	#activeSessionAdmission: SessionAdmissionEntry | undefined;
 	#startupPromptWaiters = new Set<Promise<void>>();
 	#sessionAdmissionClosing = false;
-	#sessionAdmissionClosed = false;
+	#sessionAdmissionClosed: false | "dispose" | "recovery" = false;
 	#sessionAdmissionContext = new AsyncLocalStorage<SessionAdmissionEntry>();
 	/** Collects the queue entries a {@link collectQueuedMessages} caller adds, by async context. */
 	#queuedMessageOwner = new AsyncLocalStorage<Set<AgentMessage>>();
@@ -4977,6 +5059,10 @@ export class AgentSession {
 	readonly #toolSessionTransitionCleanups = new Set<() => Promise<void> | void>();
 	readonly #deferredOwnerShutdownFinalizations = new Set<Promise<void>>();
 	#newSessionTransition: Promise<boolean> | undefined;
+	#assertCommittedAuditSeed?: () => void;
+	#adoptedAuditIdentity?: FreshAuditTransitionIdentity;
+	#auditRuntimeNeedsInitialization = false;
+	#pendingExtensionNewSessionSetups = 0;
 	// Extension system
 	#extensionRunner: ExtensionRunner | undefined = undefined;
 	/** SDK follow-up ownership by queued message and the attempt that dequeues it. */
@@ -5359,6 +5445,7 @@ export class AgentSession {
 	#terminalLineageSecret = crypto.randomUUID();
 	#promptGeneration = 0;
 	#promptPreflightAbortController = new AbortController();
+	#skillWaitAbortController = new AbortController();
 	#promptPreflightCancellationGeneration = 0;
 
 	#providerSessionState = new Map<string, ProviderSessionState>();
@@ -5474,7 +5561,13 @@ export class AgentSession {
 	}
 
 	#assertSessionAdmissionOpen(): void {
-		if (this.#sessionAdmissionClosing || this.#sessionAdmissionClosed || this.#isDisposed) {
+		if (
+			this.#sessionAdmissionClosing ||
+			this.#sessionAdmissionClosed ||
+			this.#isDisposed ||
+			this.#adoptedAuditIdentityDisplaced() ||
+			this.#uninitializedAuditRuntime()
+		) {
 			throw this.#sessionAdmissionBusyError();
 		}
 	}
@@ -5583,7 +5676,11 @@ export class AgentSession {
 	 * is checked by the caller and is intentionally narrower than the general
 	 * successor-hook context.
 	 */
-	#assertExternalSessionIngress(options?: { allowTrackedSuccessor?: boolean; allowCancelAndSubmit?: boolean }): void {
+	#assertExternalSessionIngress(options?: {
+		allowTrackedSuccessor?: boolean;
+		allowCancelAndSubmit?: boolean;
+		submissionGeneration?: CoordinatorPersistGeneration;
+	}): void {
 		this.#assertSessionAdmissionOpen();
 		if (this.#cancelAndSubmitInProgress && options?.allowCancelAndSubmit !== true) {
 			throw Object.assign(new AgentBusyError("Cannot submit work while cancel-and-submit is in progress."), {
@@ -5594,15 +5691,110 @@ export class AgentSession {
 			(this.#sessionTransitionKind !== undefined || this.#handoffTransitionActive) &&
 			!(options?.allowTrackedSuccessor && this.#hasCommittedSuccessorAdmission())
 		) {
-			throw Object.assign(
-				new AgentBusyError(
-					`Cannot submit work while ${this.#sessionTransitionKind ?? "a handoff"} is in progress.`,
-				),
-				{ code: "busy" },
+			throw this.#transitionBusyError(
+				`Cannot submit work while ${this.#sessionTransitionKind ?? "a handoff"} is in progress.`,
+				options?.submissionGeneration,
 			);
 		}
 	}
 
+	/** Closed admission invalidates publication without blocking normal transition bookkeeping. */
+	#assertPublicationAdmissionOpen(): void {
+		if (this.#sessionAdmissionClosed) throw this.#sessionAdmissionBusyError();
+		this.#assertRecoveryPublicationSafe();
+	}
+
+	#uninitializedAuditRuntime(): boolean {
+		// The restart transition itself still owns initialization until it releases its lease.
+		return this.#auditRuntimeNeedsInitialization && this.#sessionTransitionKind !== "restart-from-audit";
+	}
+
+	#recoveryPublicationBlocked(): boolean {
+		return (
+			this.#sessionAdmissionClosed === "recovery" ||
+			this.#adoptedAuditIdentityDisplaced() ||
+			this.#uninitializedAuditRuntime() ||
+			(this.#sessionTransitionKind === "fresh-audit-recovery" && !this.#sessionTransitionCommitted)
+		);
+	}
+
+	/** External publishers may not target a staged or unverified transcript. */
+	#assertRecoveryPublicationSafe(): void {
+		if (this.#recoveryPublicationBlocked()) throw this.#sessionAdmissionBusyError();
+		if (!this.#sessionTransitionCommitted) this.#assertExplicitAuditPublicationSource?.();
+	}
+
+	[assertFreshAuditAdmission](): void {
+		this.#assertRecoveryPublicationSafe();
+	}
+
+	[quarantineFreshAuditAdmission](): void {
+		// Do not reconnect or admit writes when runtime and transcript ownership disagree.
+		this.#sessionAdmissionClosing = true;
+		this.#sessionAdmissionClosed = "recovery";
+		this.#releaseQueuedSessionAdmissions();
+		this.#disconnectFromAgent();
+		revokeExactMcpControls(this);
+	}
+
+	#adoptedAuditIdentityDisplaced(): boolean {
+		return (
+			this.#adoptedAuditIdentity !== undefined &&
+			!matchesFreshAuditTransitionIdentity(this.sessionManager, this.#adoptedAuditIdentity)
+		);
+	}
+
+	#assertAdoptedAuditOwner(): void {
+		if (!this.#adoptedAuditIdentityDisplaced()) return;
+		if (!this.#sessionAdmissionClosed) this[quarantineFreshAuditAdmission]();
+		// Do not retain the stale seed or hydrate someone else's transcript.
+		if (this.agent.state.messages.length > 0) this.agent.replaceMessages([]);
+		throw new Error("The active session changed after restart from audit adopted its transcript.");
+	}
+
+	#verifyAuditRestartPredecessor(
+		predecessor: FreshAuditTransitionIdentity,
+		pinnedExplicitSource: FreshAuditRecoveryTransition["sourceTranscript"] | undefined,
+	): FreshAuditRecoveryTransition["sourceTranscript"] {
+		try {
+			this.#assertAuditRestartPredecessor(predecessor);
+			return predecessor.manager.captureAuditRecoveryTranscript(pinnedExplicitSource);
+		} catch (error) {
+			if (!this.#sessionAdmissionClosed) this[quarantineFreshAuditAdmission]();
+			throw error;
+		}
+	}
+
+	#assertAuditRestartPredecessor(predecessor: FreshAuditTransitionIdentity): void {
+		if (matchesFreshAuditTransitionIdentity(this.sessionManager, predecessor)) return;
+		this[quarantineFreshAuditAdmission]();
+		throw new Error("The active session changed before restart from audit could adopt its successor.");
+	}
+
+	/** Direct and already-admitted publishers must not interpose before a restart seed. */
+	#assertRestartAllowsPublication(): void {
+		this.#assertPublicationAdmissionOpen();
+		if (this.#sessionTransitionKind === "restart-from-audit") this.#assertExternalSessionIngress();
+	}
+
+	#transitionBusyError(message: string, submissionGeneration?: CoordinatorPersistGeneration): AgentBusyError {
+		// A handoff and its fallback can both finish during one preflight. The first
+		// invalidation owns the refusal even if another transition is already active.
+		const automatic =
+			submissionGeneration && submissionGeneration !== this.#coordinatorPersistGeneration
+				? submissionGeneration.invalidatedByAutoCompaction
+				: this.isAutoCompactionBlockingInput;
+		return automatic
+			? new AutoCompactionBusyError(message)
+			: Object.assign(new AgentBusyError(message), { code: "busy" });
+	}
+
+	#assertPromptTransitionOpen(): void {
+		this.#assertNoHandoffTransition();
+		if (this.#sessionTransitionKind !== undefined) {
+			throw this.#transitionBusyError(`Cannot start a turn while ${this.#sessionTransitionKind} is in progress.`);
+		}
+	}
 	/**
 	 * Reject a turn start while a handoff transition owns the session. Handoff never
 	 * routes its own generation/injection through these turn-start chokepoints, and
@@ -5612,9 +5804,7 @@ export class AgentSession {
 	 */
 	#assertNoHandoffTransition(): void {
 		if (this.#handoffTransitionActive) {
-			throw Object.assign(new AgentBusyError("Cannot start a turn while a handoff is in progress."), {
-				code: "busy",
-			});
+			throw this.#transitionBusyError("Cannot start a turn while a handoff is in progress.");
 		}
 	}
 
@@ -5629,6 +5819,8 @@ export class AgentSession {
 	 * exposes an unowned history rewrite.
 	 */
 	#sessionTransitionKind: string | undefined;
+	#assertExplicitAuditPublicationSource: (() => void) | undefined;
+	#automaticMaintenanceActive = false;
 	/** Counts context clears, so a row holds back only for the clear it arrived during. */
 	#contextClearGeneration = 0;
 	/** Holds new deliveries while a clear settles on a history and reconnects the persisting event processor. */
@@ -5657,7 +5849,7 @@ export class AgentSession {
 	#resolveSessionTransitionCompletion: (() => void) | undefined;
 	#queuedDeliveryPendingWhileTransition = false;
 	#deferredAutoContinueDuringTransition: (() => void) | undefined;
-	#coordinatorPersistGeneration = 0;
+	#coordinatorPersistGeneration: CoordinatorPersistGeneration = { invalidatedByAutoCompaction: false };
 	#coordinatorRescopeBarrier: Promise<void> | undefined;
 	#releaseCoordinatorRescopeBarrier: (() => void) | undefined;
 	#coordinatorRescopeMoveId: string | undefined;
@@ -5720,7 +5912,14 @@ export class AgentSession {
 		this.#coordinatorRescopeBarrier = undefined;
 	}
 
-	#beginSessionTransition(kind: string): void {
+	#advanceCoordinatorPersistGeneration(automatic = false): void {
+		this.#coordinatorPersistGeneration.invalidatedByAutoCompaction = automatic;
+		this.#coordinatorPersistGeneration = { invalidatedByAutoCompaction: false };
+	}
+
+	#beginSessionTransition(kind: string, autoTriggered = false): void {
+		if (this.#sessionAdmissionClosed || (this.#uninitializedAuditRuntime() && kind !== "fresh-audit-recovery"))
+			throw this.#sessionAdmissionBusyError();
 		if (this.#cancelAndSubmitInProgress) {
 			throw Object.assign(new AgentBusyError(`Cannot start ${kind} during cancel-and-submit.`), { code: "busy" });
 		}
@@ -5735,7 +5934,11 @@ export class AgentSession {
 		// First fallible step, before any side effect: a throw here leaves no transition half begun.
 		const claimTransition = sessionClaimSetOf(this.sessionManager).transition();
 		try {
-			if (["new-session", "switch-session", "clear-context", "fork", "branch", "navigate-tree"].includes(kind)) {
+			if (
+				kind === "restart-from-audit" ||
+				kind === "fresh-audit-recovery" ||
+				["new-session", "switch-session", "clear-context", "fork", "branch", "navigate-tree"].includes(kind)
+			) {
 				for (const controller of this.#configurationReloadControllers) controller.abort();
 			}
 			if (RECAP_INVALIDATING_TRANSITIONS.includes(kind)) {
@@ -5750,6 +5953,7 @@ export class AgentSession {
 			this.#btwPrefixScopes = new WeakMap();
 			this.#sessionTransitionCommitted = false;
 			this.#sessionTransitionKind = kind;
+			this.#automaticMaintenanceActive = kind === "auto-compaction" || (kind === "handoff" && autoTriggered);
 			this.#sessionClaimTransition = claimTransition;
 			// Refusals after this point (the transition's own abort included) bound its settle.
 			this.#transitionRefusalFloor = this.#deferredRefusalSequence;
@@ -5764,7 +5968,7 @@ export class AgentSession {
 				this.#btwAbortController.abort(new Error("The /btw session was retired."));
 				this.#btwAbortController = new AbortController();
 			}
-			this.#coordinatorPersistGeneration += 1;
+			this.#advanceCoordinatorPersistGeneration(this.#automaticMaintenanceActive);
 			this.#wakeFollowUpReservationTransitionWaiters();
 		} catch (error) {
 			// A throw past the claim-set transition must not leave its count open: an open count keeps
@@ -5787,8 +5991,8 @@ export class AgentSession {
 	 * identity: its deferred command results, then its /btw turns. Call only after the
 	 * main-agent abort. `/clear` keeps its own background-publication join.
 	 */
-	async #settlePredecessorForSessionTransition(): Promise<void> {
-		await this.#settlePredecessorPublicationsForTransition();
+	async #settlePredecessorForSessionTransition(assertCurrent?: () => void): Promise<void> {
+		await this.#settlePredecessorPublicationsForTransition(assertCurrent);
 		await this.#settleBtwForSessionTransition();
 	}
 
@@ -5810,8 +6014,9 @@ export class AgentSession {
 	 * bounds the settle at one budget per kind. Every other row left unsaved is dropped
 	 * with a notice of its own.
 	 */
-	async #settlePredecessorPublicationsForTransition(): Promise<void> {
+	async #settlePredecessorPublicationsForTransition(assertCurrent?: () => void): Promise<void> {
 		await this.#joinBackgroundPublications();
+		assertCurrent?.();
 		const blocked = "an earlier command result could not be saved";
 		const keepUnrefused = <T extends { refusedAt?: number }>(queue: T[]): void => {
 			const refusedSinceTransition = queue.some(pending => (pending.refusedAt ?? 0) > this.#transitionRefusalFloor);
@@ -5886,6 +6091,11 @@ export class AgentSession {
 		// This ensures that skill invocations queued during the old tree cannot
 		// run on the new tree after navigation (issue #7314).
 		if (this.#livePromptsInFlight() === 0 && !this.agent.state.isStreaming) {
+			// The interrupted run can be idle while its retry still owns unpublished rules.
+			if (this.#ttsrAbortPending) {
+				this.#pendingTtsrInjections = [];
+				this.#releasePerToolTtsrInjections();
+			}
 			this.#promptGeneration++;
 			this.#cancelSkillWaits();
 			this.#promptPreflightCancellationGeneration++;
@@ -5914,6 +6124,7 @@ export class AgentSession {
 			logger.warn("Session claim settle failed at transition end", { error: String(error) });
 		}
 		this.#sessionTransitionKind = undefined;
+		this.#automaticMaintenanceActive = false;
 		this.#sessionTransitionCommitted = false;
 		const resolveCompletion = this.#resolveSessionTransitionCompletion;
 		this.#resolveSessionTransitionCompletion = undefined;
@@ -5961,6 +6172,7 @@ export class AgentSession {
 	#activateNextSessionAdmission(): void {
 		if (this.#activeSessionAdmission) return;
 		let next: SessionAdmissionEntry | undefined;
+		if (this.#sessionAdmissionClosed === "recovery") return;
 		if (this.#sessionAdmissionClosed) {
 			const index = this.#sessionAdmissionQueue.findIndex(
 				entry => entry.selectionTransaction === this.#authorizedClosedSelectionTransaction,
@@ -6120,9 +6332,11 @@ export class AgentSession {
 			await awaitPromptInvocationPreflight(this.#selectionFenceTail, signal);
 		}
 		const closedSelectionAuthorized = (): boolean =>
+			this.#sessionAdmissionClosed === "dispose" &&
 			options?.closedSelectionTransaction !== undefined &&
 			options.closedSelectionTransaction === this.#authorizedClosedSelectionTransaction;
 		if (
+			this.#uninitializedAuditRuntime() ||
 			(this.#sessionAdmissionClosed && !closedSelectionAuthorized()) ||
 			((this.#sessionAdmissionClosing || this.#isDisposed) && options?.allowDuringClosing !== true)
 		)
@@ -6132,17 +6346,7 @@ export class AgentSession {
 		// injects via appendCustomMessageEntry), so this fences external entrants —
 		// prompt/sendUserMessage/steer/follow-up/triggerTurn all funnel here — without
 		// blocking the handoff's own work or the exempt auto-maintenance owner.
-		if (kind === "prompt" && this.#handoffTransitionActive) {
-			throw Object.assign(new AgentBusyError("Cannot start a turn while a handoff is in progress."), {
-				code: "busy",
-			});
-		}
-		if (kind === "prompt" && this.#sessionTransitionKind !== undefined) {
-			throw Object.assign(
-				new AgentBusyError(`Cannot start a turn while ${this.#sessionTransitionKind} is in progress.`),
-				{ code: "busy" },
-			);
-		}
+		if (kind === "prompt") this.#assertPromptTransitionOpen();
 
 		const entry: SessionAdmissionEntry = {
 			kind,
@@ -6174,6 +6378,7 @@ export class AgentSession {
 			await options?.onAfterReadyForTests?.();
 			if (
 				entry.released ||
+				this.#uninitializedAuditRuntime() ||
 				(this.#sessionAdmissionClosed && !closedSelectionAuthorized()) ||
 				((this.#sessionAdmissionClosing || this.#isDisposed) && options?.allowDuringClosing !== true)
 			) {
@@ -6181,17 +6386,7 @@ export class AgentSession {
 			}
 			// Re-check the handoff fence after activation: a prompt queued before the
 			// transition began must not start once the fence is up.
-			if (kind === "prompt" && this.#handoffTransitionActive) {
-				throw Object.assign(new AgentBusyError("Cannot start a turn while a handoff is in progress."), {
-					code: "busy",
-				});
-			}
-			if (kind === "prompt" && this.#sessionTransitionKind !== undefined) {
-				throw Object.assign(
-					new AgentBusyError(`Cannot start a turn while ${this.#sessionTransitionKind} is in progress.`),
-					{ code: "busy" },
-				);
-			}
+			if (kind === "prompt") this.#assertPromptTransitionOpen();
 			const release = () => {
 				releaseEntry();
 			};
@@ -6204,12 +6399,11 @@ export class AgentSession {
 							this.#activeSessionAdmission !== entry ||
 							this.#sessionAdmissionClosing ||
 							this.#sessionAdmissionClosed ||
-							this.#sessionTransitionKind !== undefined ||
-							this.#handoffTransitionActive ||
 							this.#isDisposed
 						) {
 							throw this.#sessionAdmissionBusyError();
 						}
+						this.#assertPromptTransitionOpen();
 					}
 					return await body({ release });
 				});
@@ -6218,6 +6412,14 @@ export class AgentSession {
 				: this.#modelRegistry.withConsumerLease(admittedBody, signal));
 		} finally {
 			releaseEntry();
+		}
+	}
+
+	#releaseQueuedSessionAdmissions(): void {
+		for (const entry of this.#sessionAdmissionQueue.splice(0)) {
+			entry.released = true;
+			entry.ready.resolve();
+			entry.settled.resolve();
 		}
 	}
 
@@ -6235,13 +6437,8 @@ export class AgentSession {
 				active?.kind === "prompt"
 					? undefined
 					: (active?.selectionTransaction ?? this.#selectionAwaitingMutationTransaction);
-			this.#sessionAdmissionClosed = true;
-			const queued = this.#sessionAdmissionQueue.splice(0);
-			for (const entry of queued) {
-				entry.released = true;
-				entry.ready.resolve();
-				entry.settled.resolve();
-			}
+			this.#sessionAdmissionClosed ||= "dispose";
+			this.#releaseQueuedSessionAdmissions();
 			// Selection and MCP control admissions must settle before teardown closes
 			// their resources, including while waiting for a model registry lease.
 			if (active?.kind === "selection" || active?.kind === "mcp-control") await active.settled.promise;
@@ -6254,13 +6451,8 @@ export class AgentSession {
 		}
 		if (active) await active.settled.promise;
 		await this.#selectionFenceTail;
-		this.#sessionAdmissionClosed = true;
-		const queued = this.#sessionAdmissionQueue.splice(0);
-		for (const entry of queued) {
-			entry.released = true;
-			entry.ready.resolve();
-			entry.settled.resolve();
-		}
+		this.#sessionAdmissionClosed ||= "dispose";
+		this.#releaseQueuedSessionAdmissions();
 	}
 
 	#beginInFlight(): symbol {
@@ -6578,11 +6770,9 @@ export class AgentSession {
 		while ([...this.#activeFollowUpReservationEpochs].some(epoch => epoch < ownEpoch)) {
 			if (requesterSignal?.aborted || admissionSignal?.aborted) throw promptPreflightCancelledError();
 			if (this.#coordinatorPersistGeneration !== transitionGeneration) {
-				throw Object.assign(
-					new AgentBusyError("Cannot submit queued input while a session state transition is in progress."),
-					{
-						code: "busy",
-					},
+				throw this.#transitionBusyError(
+					"Cannot submit queued input while a session state transition is in progress.",
+					transitionGeneration,
 				);
 			}
 			const drained = Promise.withResolvers<void>();
@@ -6602,9 +6792,9 @@ export class AgentSession {
 				await Promise.race([drained.promise, abort.promise, transition.promise]);
 				if (requesterSignal?.aborted || admissionSignal?.aborted) throw promptPreflightCancelledError();
 				if (this.#coordinatorPersistGeneration !== transitionGeneration) {
-					throw Object.assign(
-						new AgentBusyError("Cannot submit queued input while a session state transition is in progress."),
-						{ code: "busy" },
+					throw this.#transitionBusyError(
+						"Cannot submit queued input while a session state transition is in progress.",
+						transitionGeneration,
 					);
 				}
 			} finally {
@@ -7066,9 +7256,10 @@ export class AgentSession {
 		this.sessionManager = config.sessionManager;
 		this.settings = config.settings;
 		this.#requestedAgentDir = config.agentDir ? path.resolve(config.agentDir) : undefined;
+		this.sessionManager.setRestartSeedProjectionPolicy(this.getSessionAgentDir(), config.obfuscator);
 		this.sessionManager.setSessionMemoryMode(this.settings.get("sessionMemory.mode"));
 		this.#unregisterSessionMemorySettings = this.settings.onChanged(settingPath => {
-			if (settingPath === "sessionMemory.mode") {
+			if (settingPath === "sessionMemory.mode" && !this.#recoveryPublicationBlocked()) {
 				this.sessionManager.setSessionMemoryMode(this.settings.get("sessionMemory.mode"));
 			}
 		});
@@ -7115,7 +7306,7 @@ export class AgentSession {
 			]);
 			this.#bindPendingAgentEndToRescopeBarrier();
 			await this.#drainUnbarrieredCoordinatorPersists();
-			this.#coordinatorPersistGeneration += 1;
+			this.#advanceCoordinatorPersistGeneration();
 			const moveId = crypto.randomUUID();
 			this.#coordinatorRescopeMoveId = moveId;
 			await prepareCoordinatorRuntimeStateRescope({
@@ -8341,7 +8532,12 @@ export class AgentSession {
 			};
 			// A persisted final spec moves to handoff. Its next-workflow/approval
 			// asks are not interview rounds and must not require recorder metadata.
-			if (parsed.active === false || parsed.current_phase !== "interviewing") return undefined;
+			if (
+				!matchesDeepInterviewIdentity(parsed, currentSessionId) ||
+				parsed.active === false ||
+				parsed.current_phase !== "interviewing"
+			)
+				return undefined;
 			const intentContract = parsed.state?.intent_contract;
 			if (intentContract === undefined) return "topology";
 			assertDeepInterviewIntentManifest(intentContract);
@@ -9105,6 +9301,18 @@ export class AgentSession {
 		if (failures.length > 0) throw new AggregateError(failures, message);
 	}
 
+	getBackgroundActivity() {
+		// A startup extension may have installed another session's global manager.
+		const manager = this.#ownedAsyncJobManager;
+		if (!manager) return undefined;
+		return {
+			// Monitors run indefinitely and should not keep the pane working.
+			running: () =>
+				manager.getRunningJobs({ ownerId: this.getAgentId() }).filter(job => !job.metadata?.monitor).length,
+			onChange: (listener: () => void) => manager.onChange(listener),
+		};
+	}
+
 	getAsyncJobSnapshot(options?: { recentLimit?: number }): AsyncJobSnapshot | null {
 		// The session's OWNED manager first: /jobs, the status header, and the
 		// active-background count must reflect THIS session's jobs — with
@@ -9213,7 +9421,7 @@ export class AgentSession {
 					if (!(await manager.waitForOwnerInFlightDeliveries(ownerId)))
 						throw new Error("owner_delivery_settlement_timeout");
 					if (!(await manager.cancelAndSettleOwnerJobs(ownerId))) throw new Error("owner_job_settlement_timeout");
-					if (this.#isDisposed) {
+					if (this.#isDisposed || this.#sessionAdmissionClosed === "recovery") {
 						retireOwnedRegistrationsForEndpoint(predecessorEndpointId);
 						break;
 					}
@@ -9279,12 +9487,14 @@ export class AgentSession {
 
 	/** Notify UI projections after a committed session-identity transition. */
 	async notifySessionIdentityChanged(): Promise<void> {
+		this.#assertAdoptedAuditOwner();
 		const registry = this.#agentRegistry;
 		const agentId = this.#agentId;
 		if (registry && agentId !== undefined && registry.get(agentId)?.session === this) {
 			registry.attachSession(agentId, this, this.sessionManager.getSessionFile() ?? null);
 		}
 		for (const listener of [...this.#sessionIdentityChangeListeners]) {
+			this.#assertAdoptedAuditOwner();
 			try {
 				await listener();
 			} catch (error) {
@@ -9374,7 +9584,12 @@ export class AgentSession {
 	#coordinatorToolObservations = new WeakMap<object, CoordinatorToolObservation>();
 	#agentEventAdmission = new WeakMap<
 		object,
-		{ scope?: AttemptScope; sdkRunToken?: string; persistGeneration: number; persistBarrier?: Promise<void> }
+		{
+			scope?: AttemptScope;
+			sdkRunToken?: string;
+			persistGeneration: CoordinatorPersistGeneration;
+			persistBarrier?: Promise<void>;
+		}
 	>();
 	/** Extension handlers cannot mutate or replace the Agent-claimed run owner. */
 	#terminalOwnerByExtensionEvent = new WeakMap<object, AgentTerminalOwnerContext>();
@@ -9923,6 +10138,7 @@ export class AgentSession {
 		if (thresholdTokens <= 0 || estimateTextTokensHeuristic(fullText) <= thresholdTokens) return;
 
 		try {
+			this.#assertRecoveryPublicationSafe();
 			const artifactId = await this.sessionManager.saveArtifact(fullText, "tool-result");
 			if (!artifactId) return;
 			const digest = crypto.createHash("sha256").update(fullText).digest("hex");
@@ -10206,6 +10422,7 @@ export class AgentSession {
 			if (canonicalAdmission && !canonicalAdmission.predecessor.released) {
 				await canonicalAdmission.predecessor.promise;
 			}
+			this.#assertRecoveryPublicationSafe();
 			if (
 				(event.message.role === "hookMessage" || event.message.role === "custom") &&
 				!(event.message.role === "custom" && event.message.customType === "hindsight-recall")
@@ -10322,6 +10539,7 @@ export class AgentSession {
 					this.agent.touchContext();
 					let recovered = false;
 					try {
+						this.#assertRecoveryPublicationSafe();
 						await this.sessionManager.recoverPersistenceFailure();
 						recovered = true;
 					} catch (recoveryError) {
@@ -10330,6 +10548,7 @@ export class AgentSession {
 						});
 					}
 					if (recovered) {
+						this.#assertRecoveryPublicationSafe();
 						const durableTodoResult = this.sessionManager
 							.getBranch()
 							.find(
@@ -12231,6 +12450,7 @@ export class AgentSession {
 			// write must not abort canonical handling of the published result. The
 			// reminder was delivered, so the claim stays consumed in memory.
 			try {
+				this.#assertRecoveryPublicationSafe();
 				this.sessionManager.appendTtsrInjection(ruleNames, records, ttsrMessageCount);
 			} catch (error) {
 				logger.warn("TTSR injection record could not be persisted", {
@@ -12328,6 +12548,7 @@ export class AgentSession {
 		if (uniqueRuleNames.length === 0) {
 			return;
 		}
+		if (persistMarker) this.#assertRecoveryPublicationSafe();
 		if (atMessageCount === undefined) this.#ttsrManager?.markInjectedByNames(uniqueRuleNames);
 		else this.#ttsrManager?.markInjectedByNamesAt(uniqueRuleNames, atMessageCount);
 		if (!persistMarker) return;
@@ -12592,6 +12813,8 @@ export class AgentSession {
 		// The resume continues the interrupted run, and so its remote input. A run with no SDK token has
 		// no held ownership to carry it; read it before the abort ends the attempt.
 		const interruptedRemoteInput = this.#runInProgressRemote();
+		// Capture only the interrupted run. Session idle would also wait for this retry.
+		const interruptedRun = this.agent.waitForIdle();
 		this.agent.abort();
 		this.#emitSessionEvent({ type: "ttsr_triggered", rules: matches }).catch(() => {});
 		const retryToken = ++this.#ttsrRetryToken;
@@ -12599,6 +12822,17 @@ export class AgentSession {
 		// The resume continues this request. Captured by identity so that whichever way the resume ends, a
 		// late cleanup can only end the request it was scheduled for, never a newer admission's.
 		const recapRequest = this.#recapRequest;
+		const cancelUnpublishedRetry = () => {
+			if (this.#ttsrRetryToken !== retryToken) return;
+			if (this.#promptGeneration === generation) {
+				this.#pendingTtsrInjections = [];
+				this.#releasePerToolTtsrInjections();
+			}
+			this.#ttsrAbortPending = false;
+			this.#releaseTtsrResumeAgentEndHold();
+			this.#resolveTtsrResume();
+			this.#endSessionRecapRequestIf(recapRequest);
+		};
 		// A throw before the continuation takes over (for example a failed injection marker append)
 		// must not strand the held SDK terminal or leave the interrupt pending.
 		const releaseOnThrow =
@@ -12618,18 +12852,21 @@ export class AgentSession {
 			};
 		this.#schedulePostPromptTask(
 			releaseOnThrow(async signal => {
+				// Abort requests cancellation, but message publication can still be in flight.
+				try {
+					await awaitPromptInvocationPreflight(interruptedRun, signal);
+				} catch (error) {
+					if (!signal.aborted) throw error;
+					cancelUnpublishedRetry();
+					return;
+				}
 				if (this.#ttsrRetryToken !== retryToken) {
 					// A newer interrupt owns the resume (and the same request); leave the request to it.
 					this.#resolveTtsrResume();
 					return;
 				}
-				if (!this.#ttsrAbortPending || this.#promptGeneration !== generation) {
-					this.#ttsrAbortPending = false;
-					this.#pendingTtsrInjections = [];
-					this.#releasePerToolTtsrInjections();
-					this.#releaseTtsrResumeAgentEndHold();
-					this.#resolveTtsrResume();
-					this.#endSessionRecapRequestIf(recapRequest);
+				if (signal.aborted || !this.#ttsrAbortPending || this.#promptGeneration !== generation) {
+					cancelUnpublishedRetry();
 					return;
 				}
 				// Reminders bucketed onto tool calls that never produced a delivered
@@ -12891,13 +13128,7 @@ export class AgentSession {
 				resourceRunId: activePromptHandle,
 				// Cancelled or rejected before the task body ran: clean up only while this interrupt still
 				// owns the resume. A newer interrupt (token changed) may have inherited the same request.
-				onSkip: () => {
-					if (this.#ttsrRetryToken !== retryToken) return;
-					this.#ttsrAbortPending = false;
-					this.#releaseTtsrResumeAgentEndHold();
-					this.#resolveTtsrResume();
-					this.#endSessionRecapRequestIf(recapRequest);
-				},
+				onSkip: cancelUnpublishedRetry,
 			},
 		);
 		return true;
@@ -14096,7 +14327,7 @@ export class AgentSession {
 			this.#sdkTerminalPublications.clear();
 			// Invalidate every coordinator event admitted before disposal. Handlers may
 			// still unwind, but their captured generation can no longer enqueue a write.
-			this.#coordinatorPersistGeneration += 1;
+			this.#advanceCoordinatorPersistGeneration();
 			this.#wakeFollowUpReservationTransitionWaiters();
 			this.#resetSessionRecapTurn();
 			this.#disposeAbortController.abort();
@@ -14588,6 +14819,14 @@ export class AgentSession {
 		return this.agent.state.isStreaming || this.#livePromptsInFlight() > 0;
 	}
 
+	/** A predecessor can hold or await prompt admission before streaming starts. */
+	get hasPromptAdmission(): boolean {
+		return (
+			this.#activeSessionAdmission?.kind === "prompt" ||
+			this.#sessionAdmissionQueue.some(entry => entry.kind === "prompt")
+		);
+	}
+
 	/**
 	 * Whether the run in progress carries a remote client's message, received through this
 	 * session's SDK endpoint: a run started by one (true from its `agent_start`), a run continuing
@@ -14638,7 +14877,7 @@ export class AgentSession {
 			this.#pendingSelectionFences > 0 ||
 			this.#cancelAndSubmitInProgress ||
 			this.#sessionAdmissionClosing ||
-			this.#sessionAdmissionClosed ||
+			this.#sessionAdmissionClosed !== false ||
 			this.#deferredSdkFollowUps.length > 0 ||
 			this.#pendingBackgroundExchanges.length > 0 ||
 			this.#admittedBackgroundExchanges.length > 0 ||
@@ -16521,6 +16760,8 @@ export class AgentSession {
 	): Promise<number | undefined> {
 		const activeToolSelectionRevision = this.#activeToolSelectionRevision;
 		const selectionIsCurrent = () =>
+			this.#sessionAdmissionClosed !== "recovery" &&
+			(options?.persistMCPSelection === false || !this.#recoveryPublicationBlocked()) &&
 			(options?.fence?.isCurrent() ?? true) &&
 			(options?.expectedActiveToolSelectionRevision === undefined ||
 				(options.expectedActiveToolSelectionRevision === activeToolSelectionRevision &&
@@ -17159,7 +17400,12 @@ export class AgentSession {
 		);
 	}
 
-	/** Whether auto-compaction is currently running */
+	/** Only automatic maintenance owns this fence, never manual compaction or handoff. */
+	get isAutoCompactionBlockingInput(): boolean {
+		return this.#automaticMaintenanceActive;
+	}
+
+	/** Whether manual or automatic compaction is currently running. */
 	get isCompacting(): boolean {
 		return this.#autoCompactionAbortController !== undefined || this.#compactionAbortController !== undefined;
 	}
@@ -17190,6 +17436,9 @@ export class AgentSession {
 	}
 
 	#cancelSkillWaits(): void {
+		const previous = this.#skillWaitAbortController;
+		this.#skillWaitAbortController = new AbortController();
+		previous.abort();
 		for (const pending of this.#pendingSelectionSubmissions.values()) {
 			if (pending.customSkill) pending.controller.abort();
 		}
@@ -17276,6 +17525,10 @@ export class AgentSession {
 			await staged.cleanup();
 			return { kind: "blocked", reason: "claim-mismatch" };
 		}
+		staged.manager.setRestartSeedProjectionPolicy(
+			config.agentDir || config.settings.getAgentDir(),
+			config.obfuscator,
+		);
 		const checkpointMessages = staged.manager.buildSessionContext().messages;
 		if (!util.isDeepStrictEqual(config.agent.state.messages, checkpointMessages)) {
 			await staged.cleanup();
@@ -17306,6 +17559,7 @@ export class AgentSession {
 
 	/** Enables normal session mutations after the owner has published its durable fence and writer lease. */
 	async promoteRecoveryHydrationAfterOwnershipReadyFence(fence: AgentMemoryGuardPromotionFence): Promise<void> {
+		this.#assertRecoveryPublicationSafe();
 		const context = this.#recoveryHydrationContext;
 		if (!context) throw new Error("Agent session is not awaiting recovery hydration promotion.");
 		if (!isMemoryGuardClaimsLease(fence.claimsLease)) {
@@ -17794,10 +18048,7 @@ export class AgentSession {
 		});
 		assertPromptAdmission();
 		// Check if the message will be queued: if streaming or admission is already active.
-		const willBeQueued =
-			this.isStreaming ||
-			this.#activeSessionAdmission?.kind === "prompt" ||
-			this.#sessionAdmissionQueue.some(e => e.kind === "prompt");
+		const willBeQueued = this.isStreaming || this.hasPromptAdmission;
 		if (willBeQueued) {
 			pendingDisplayTag = this.enqueueCustomMessageDisplay(
 				`/skill:${skill.name}${activation.cleanedArgs ? ` ${activation.cleanedArgs}` : ""}`,
@@ -17805,10 +18056,16 @@ export class AgentSession {
 			);
 			skillPromptMessage.details.__pendingDisplayTag = pendingDisplayTag;
 		}
+		// A predecessor starting normally rotates the turn signal, not the skill wait signal.
+		let preflightSignal = promptOptions.preflightSignal;
+		if (promptAdmissionFence && willBeQueued) {
+			const signal = this.isStreaming ? promptAdmissionFence.signal : this.#skillWaitAbortController.signal;
+			preflightSignal = preflightSignal ? AbortSignal.any([signal, preflightSignal]) : signal;
+		}
 		try {
 			await this.promptCustomMessage(skillPromptMessage, {
 				...internalOptions,
-				...(promptAdmissionFence && this.isStreaming ? { preflightSignal: promptAdmissionFence.signal } : {}),
+				preflightSignal,
 				...(promptAdmissionFence ? { promptPreflightGuard: assertPromptAdmission } : {}),
 				...(promptPrelude ? { promptPrelude } : {}),
 			} as InternalCustomMessageOptions);
@@ -18665,6 +18922,16 @@ export class AgentSession {
 		);
 	}
 
+	/** A copied conversation never inherits the source session's restart receipts. */
+	#dropCopiedRestartSeedMessages(): void {
+		const messages = this.agent.state.messages;
+		if (!messages.some(isRestartSeedMessage)) return;
+		const retained = messages.filter(message => !isRestartSeedMessage(message));
+		this.agent.replaceMessages(retained, {
+			historyRewrite: { reason: "session-branch", preserveSeededPrefix: true },
+		});
+	}
+
 	#withoutEphemeralCustomMessageEntries(entries: SessionEntry[]): SessionEntry[] {
 		return entries.filter(
 			entry => !(entry.type === "custom_message" && this.#isEphemeralCustomMessageType(entry.customType)),
@@ -18674,15 +18941,17 @@ export class AgentSession {
 	#getCompactionBranch(): SessionEntry[] {
 		const entries = this.#withoutEphemeralCustomMessageEntries(this.sessionManager.getBranch());
 		const reExpansionIndex = getRemoteCompactionToReExpand(entries, this.model);
-		if (reExpansionIndex < 0) return entries;
+		if (reExpansionIndex < 0) return this.sessionManager.filterUnprojectableRestartSeeds(entries);
 		// Only the suffix after the preceding compaction is eligible for re-expansion.
 		// Do not hydrate older cold-spilled bodies that prepareCompaction discards.
 		let boundaryStart = reExpansionIndex;
 		while (boundaryStart > 0 && entries[boundaryStart - 1].type !== "compaction") boundaryStart--;
-		return entries.map((entry, index) =>
-			index >= boundaryStart && (entry.type === "message" || entry.type === "custom_message")
-				? (this.sessionManager.getEntryForFidelity(entry.id) ?? entry)
-				: entry,
+		return this.sessionManager.filterUnprojectableRestartSeeds(
+			entries.map((entry, index) =>
+				index >= boundaryStart && (entry.type === "message" || entry.type === "custom_message")
+					? (this.sessionManager.getEntryForFidelity(entry.id) ?? entry)
+					: entry,
+			),
 		);
 	}
 
@@ -18716,7 +18985,9 @@ export class AgentSession {
 		observationId?: string,
 		explicitUserSkill = false,
 	): Promise<string | undefined> {
+		this.#assertUnreservedCustomMessageType(customType);
 		if (this.#isEphemeralCustomMessageType(customType)) return undefined;
+		this.#assertRecoveryPublicationSafe();
 		return this.sessionManager.appendCustomMessageEntry(
 			customType,
 			content,
@@ -18731,38 +19002,49 @@ export class AgentSession {
 
 	/** Append an additive custom entry to this session; throws inline when the append is refused. */
 	async appendCustomEntryForSession<T = unknown>(customType: string, data?: T): Promise<string | undefined> {
+		this.#assertUnreservedCustomMessageType(customType);
+		this.#assertPublicationAdmissionOpen();
 		return this.sessionManager.appendCustomEntry(customType, data);
 	}
 
 	/** Append a custom entry from a synchronous call site; throws inline when the append is refused. */
 	appendCustomEntryInBackground<T = unknown>(customType: string, data?: T): Promise<BackgroundPublicationResult> {
+		this.#assertUnreservedCustomMessageType(customType);
+		this.#assertPublicationAdmissionOpen();
 		this.sessionManager.appendCustomEntry(customType, data);
 		return Promise.resolve({ committed: true });
 	}
 
 	/** Publish a message from a synchronous call site. */
 	appendMessageInBackground(message: SessionPersistedMessage): Promise<BackgroundPublicationResult> {
+		if (isRestartSeedMessage(message)) this.#assertUnreservedCustomMessageType(FRESH_AUDIT_RESTART_MESSAGE_TYPE);
+		this.#assertRestartAllowsPublication();
 		return this.#publishMessageInBackground(message);
 	}
 
 	/** Append a message to this session. */
 	async appendMessageForSession(message: SessionPersistedMessage): Promise<string> {
+		if (isRestartSeedMessage(message)) this.#assertUnreservedCustomMessageType(FRESH_AUDIT_RESTART_MESSAGE_TYPE);
+		this.#assertRestartAllowsPublication();
 		return this.sessionManager.appendMessage(message);
 	}
 
 	/** Append a session recap to this session. */
 	async appendSessionRecapForSession(input: SessionRecapInput): Promise<SessionRecapAppendResult> {
+		this.#assertPublicationAdmissionOpen();
 		return this.sessionManager.appendSessionRecap(input);
 	}
 
 	/** Append a label change from a synchronous call site. */
 	appendLabelChangeInBackground(targetId: string, label: string | undefined): Promise<BackgroundPublicationResult> {
+		this.#assertPublicationAdmissionOpen();
 		this.sessionManager.appendLabelChange(targetId, label);
 		return Promise.resolve({ committed: true });
 	}
 
 	/** Append a mode change from a synchronous call site. */
 	appendModeChangeInBackground(mode: string, data?: Record<string, unknown>): Promise<BackgroundPublicationResult> {
+		this.#assertPublicationAdmissionOpen();
 		this.sessionManager.appendModeChange(mode, data);
 		return Promise.resolve({ committed: true });
 	}
@@ -18819,6 +19101,8 @@ export class AgentSession {
 	 */
 	async #persistExecutionMessage(label: string, message: SessionPersistedMessage): Promise<void> {
 		try {
+			// Recovery drains already-admitted command results before staging the source.
+			if (this.#sessionAdmissionClosed === "recovery") throw this.#sessionAdmissionBusyError();
 			this.sessionManager.appendMessage(message);
 		} catch (error) {
 			this.#reportBackgroundRefusal(label, error instanceof Error ? error.message : String(error));
@@ -19112,10 +19396,7 @@ export class AgentSession {
 					};
 				}
 				this.#assertPromptAdmissionFence(promptAdmissionFence);
-				const promptAdmissionContended =
-					options?.streamingBehavior !== undefined &&
-					(this.#activeSessionAdmission?.kind === "prompt" ||
-						this.#sessionAdmissionQueue.some(entry => entry.kind === "prompt"));
+				const promptAdmissionContended = options?.streamingBehavior !== undefined && this.hasPromptAdmission;
 				if (promptAdmissionContended)
 					promptAdmissionFence.predecessorCancellationGeneration = this.#promptPreflightCancellationGeneration;
 				const busySubmission = this.#isLiveTurnBusy() || promptAdmissionContended;
@@ -19305,10 +19586,7 @@ export class AgentSession {
 		// or awaits session admission (agent idle, session not yet live) is queued
 		// as well: entering admission behind that prompt would only get this
 		// message cancelled by the predecessor's preflight reset and lost.
-		const promptAdmissionContended =
-			options?.streamingBehavior !== undefined &&
-			(this.#activeSessionAdmission?.kind === "prompt" ||
-				this.#sessionAdmissionQueue.some(entry => entry.kind === "prompt"));
+		const promptAdmissionContended = options?.streamingBehavior !== undefined && this.hasPromptAdmission;
 		if ((this.#isLiveTurnBusy() || promptAdmissionContended) && !waitedForAbortUnwind) {
 			if (this.#eagerDelegationDirty) throw new Error("Session delegation is not ready");
 			if (!options?.streamingBehavior) {
@@ -19458,14 +19736,20 @@ export class AgentSession {
 		// initial mode-state + active row only when the skill is not already
 		// active, so the mutation guard and Stop hook engage immediately instead
 		// of relying on the skill prompt to run its own state-init steps.
+		let confirmedInterview = false;
 		if (active && persistActiveState) {
-			await ensureWorkflowSkillActivationState({
+			const activation = await ensureWorkflowSkillActivationState({
 				cwd: this.sessionManager.getCwd(),
 				skill,
 				sessionId,
 				args: skillPromptArgs(details),
 				agentDir: this.getSessionAgentDir(),
 			});
+			confirmedInterview =
+				skill === "deep-interview" &&
+				activation?.active_skills?.some(
+					entry => entry.skill === skill && entry.session_id === sessionId && entry.active !== false,
+				) === true;
 			const subskillDetails = details as {
 				subskillActivation?: LoadedSubskillActivation;
 				subskillActivationSet?: LoadedSubskillActivation[];
@@ -19489,9 +19773,14 @@ export class AgentSession {
 			}
 		}
 		// In-memory tracking keeps `getActiveSkillState` accurate for the chain guard.
-		const preserveDurableIdentity =
-			active && !canonicalWorkflowSkill && this.#durableWorkflowSkillState?.sessionId === sessionId;
-		if (!preserveDurableIdentity) this.#durableWorkflowSkillState = undefined;
+		// agent_end and the prompt's finally can both retire the same marker. Keep
+		// the last confirmed identity visible to continuations until the fenced
+		// refresh below replaces or clears it.
+		if (confirmedInterview) {
+			this.#durableWorkflowSkillState = { skill, sessionId };
+		} else if (active && (canonicalWorkflowSkill || this.#durableWorkflowSkillState?.sessionId !== sessionId)) {
+			this.#durableWorkflowSkillState = undefined;
+		}
 		this.#activeSkillState = active ? { skill, sessionId } : undefined;
 		if (active) {
 			if (!canonicalWorkflowSkill) await this.#attachAskToolIfWorkflowActive();
@@ -19600,12 +19889,13 @@ export class AgentSession {
 		const claimsGenuineUserIntent = message.attribution === "user";
 		const preclaimedUserIntentEpoch = this.#deepInterviewPreclaimedCustomInputEpochs.get(message);
 		this.#deepInterviewPreclaimedCustomInputEpochs.delete(message);
+		const queueSubmission = this.isStreaming || (options?.streamingBehavior !== undefined && this.hasPromptAdmission);
 		const deepInterviewUserIntentEpoch =
-			claimsGenuineUserIntent && !this.isStreaming
+			claimsGenuineUserIntent && !queueSubmission
 				? (preclaimedUserIntentEpoch ?? this.#claimDeepInterviewUserIntent())
 				: preclaimedUserIntentEpoch;
 
-		if (this.isStreaming) {
+		if (queueSubmission) {
 			if (this.#eagerDelegationDirty) throw new Error("Session delegation is not ready");
 			if (!options?.streamingBehavior) {
 				throw new AgentBusyError();
@@ -20244,6 +20534,7 @@ export class AgentSession {
 					this.#assertExternalSessionIngress({ allowCancelAndSubmit: true });
 				},
 				onAccepted: () => {
+					this.#assertRecoveryPublicationSafe();
 					// A new root prompt alone decides which request, if any, its turn's recap summarizes.
 					if (options?.resetRetryReplaySafety) this.#admitSessionRecapRequest(promptMessage);
 					if (options?.workflowIntentDiff)
@@ -20411,18 +20702,22 @@ export class AgentSession {
 			getContextUsage: () => this.getContextUsage(),
 			waitForIdle: () => this.waitForIdle(),
 			newSession: async options => {
-				const success = await this.newSession({ parentSession: options?.parentSession });
-				if (!success) {
-					return { cancelled: true };
-				}
-				if (options?.setup) {
-					try {
-						await options.setup(this.sessionManager);
-					} finally {
-						await this.notifySessionIdentityChanged();
+				const setup = options?.setup;
+				if (setup) this.#pendingExtensionNewSessionSetups++;
+				try {
+					const success = await this.newSession({ parentSession: options?.parentSession });
+					if (!success) return { cancelled: true };
+					if (setup) {
+						try {
+							await setup(this.sessionManager);
+						} finally {
+							await this.notifySessionIdentityChanged();
+						}
 					}
+					return { cancelled: false };
+				} finally {
+					if (setup) this.#pendingExtensionNewSessionSetups--;
 				}
-				return { cancelled: false };
 			},
 			branch: async entryId => {
 				const result = await this.branch(entryId);
@@ -21084,6 +21379,7 @@ export class AgentSession {
 		origin: "turn" | "external" = "external",
 		allowCancelAndSubmit = false,
 	): void {
+		this.#assertUnreservedCustomMessageType(message.customType);
 		// A hidden next-turn message queued during a handoff transition would be
 		// dropped when the successor clears predecessor queues; reject it as busy so
 		// the caller can retry against the settled session.
@@ -21373,10 +21669,18 @@ export class AgentSession {
 		this.#followUpMessages = this.#followUpMessages.filter(entry => !unbound(entry));
 	}
 
+	#assertUnreservedCustomMessageType(customType: string): void {
+		// A restart seed is a trusted record of the user's earlier requests, not general custom context.
+		if (customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE) {
+			throw new Error(`Custom message type ${customType} is reserved for restart from audit.`);
+		}
+	}
+
 	async #dispatchCustomMessage<T>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
 		options?: SendCustomMessageOptions,
 	): Promise<void> {
+		this.#assertUnreservedCustomMessageType(message.customType);
 		this.#assertRecoveryHydrationPromoted();
 		this.#assertExternalSessionIngress();
 		if (options?.preflightSignal?.aborted) throw promptPreflightCancelledError();
@@ -21493,10 +21797,7 @@ export class AgentSession {
 			}
 			return;
 		}
-		const followUpAdmissionContended =
-			options?.deliverAs === "followUp" &&
-			(this.#activeSessionAdmission?.kind === "prompt" ||
-				this.#sessionAdmissionQueue.some(entry => entry.kind === "prompt"));
+		const followUpAdmissionContended = options?.deliverAs === "followUp" && this.hasPromptAdmission;
 		if (this.isStreaming || followUpAdmissionContended) {
 			// A handoff transition owns the session; a background/custom trigger (cron,
 			// monitor, skill) must not steer/follow-up/queue against the outgoing turn
@@ -21847,17 +22148,18 @@ export class AgentSession {
 				await awaitPromptInvocationPreflight(this.#selectionFenceTail, admissionSignal);
 			}
 			const assertPreflightStillOpen = () => {
-				this.#assertExternalSessionIngress({ allowTrackedSuccessor: trackedSuccessorAdmission });
+				this.#assertExternalSessionIngress({
+					allowTrackedSuccessor: trackedSuccessorAdmission,
+					submissionGeneration: submissionTransitionGeneration,
+				});
 				if (
 					(this.#sessionTransitionKind !== undefined ||
 						this.#coordinatorPersistGeneration !== submissionTransitionGeneration) &&
 					!this.#hasCommittedSuccessorTrackedAdmission(options)
 				) {
-					throw Object.assign(
-						new AgentBusyError(
-							`Cannot submit queued input while ${this.#sessionTransitionKind ?? "a session state transition"} is in progress.`,
-						),
-						{ code: "busy" },
+					throw this.#transitionBusyError(
+						`Cannot submit queued input while ${this.#sessionTransitionKind ?? "a session state transition"} is in progress.`,
+						submissionTransitionGeneration,
 					);
 				}
 				if (
@@ -22003,6 +22305,8 @@ export class AgentSession {
 				sdkRunToken: internalOptions?.sdkRunToken,
 				// This token was read from the caller's run capability: a remote client's message.
 				sdkRunRemote: internalOptions?.sdkRunToken !== undefined,
+				onRunAccepted:
+					sdkRunToken && options?.onPromptRunAccepted ? () => options.onPromptRunAccepted?.() : undefined,
 				onPreflightAccepted: () => {
 					options?.onPreflightAccepted?.();
 					fireQueuedPromotion();
@@ -22695,6 +22999,7 @@ export class AgentSession {
 		firstKeptEntryId: string,
 		fromExtension?: boolean,
 	): Promise<CompactionEntry | undefined> {
+		this.#assertRecoveryPublicationSafe();
 		const eviction = this.sessionManager.evictCompactedContent(firstKeptEntryId, compactionEntryId);
 		if (eviction.evictedEntries > 0) await this.sessionManager.rewriteEntries();
 		const sessionContext = this.buildDisplaySessionContext();
@@ -22809,6 +23114,8 @@ export class AgentSession {
 		this.#promptPreflightCancellationGeneration++;
 		this.#promptPreflightAbortController.abort();
 		this.#promptPreflightAbortController = new AbortController();
+		// This abort advanced the generation, so the old retry can no longer clear its rules.
+		this.#pendingTtsrInjections = [];
 		this.#dropUndeliveredTtsrReminders();
 		this.#scheduledHiddenNextTurnGeneration = undefined;
 		if (options?.preserveCompaction) this.#autoCompactionAbortController?.abort();
@@ -23839,8 +24146,33 @@ export class AgentSession {
 	 * @param options - Optional initial messages and parent session path
 	 * @returns true if completed, false if cancelled by hook
 	 */
-	newSession(options?: NewSessionOptions): Promise<boolean> {
-		if (this.#newSessionTransition) return this.#newSessionTransition;
+	newSession(options?: AgentNewSessionOptions): Promise<boolean> {
+		const audit = options?.[freshAuditSeedTransition];
+		if (this.#newSessionTransition) {
+			if (audit || this.#sessionTransitionKind === "restart-from-audit") {
+				const operation = audit ? "restart from audit" : "start a new session";
+				return Promise.reject(
+					Object.assign(
+						new AgentBusyError(`Cannot ${operation} while ${this.#sessionTransitionKind} is in progress.`),
+						{ code: "busy" },
+					),
+				);
+			}
+			return this.#newSessionTransition;
+		}
+		if (audit && options?.drop) {
+			return Promise.reject(new Error("Restart from audit must preserve the source session."));
+		}
+		if (audit && !this.sessionFile) {
+			return Promise.reject(new Error("Restart from audit requires a persisted source session."));
+		}
+		if (audit && this.#pendingExtensionNewSessionSetups > 0) {
+			return Promise.reject(
+				Object.assign(new AgentBusyError("Cannot restart from audit while an extension is setting up a session."), {
+					code: "busy",
+				}),
+			);
+		}
 		// /drop deletes the predecessor after the successor is live. A transcript another
 		// process changed is not this opener's to delete: refuse before switching instead
 		// of switching and then reporting a drop that never happened.
@@ -23855,25 +24187,131 @@ export class AgentSession {
 		}
 		// Acquire the shared session-transition lease only when starting a fresh transition
 		// (the dedup above returns the in-flight promise without re-acquiring).
-		this.#beginSessionTransition("new-session");
+		const auditPredecessor = audit ? captureFreshAuditTransitionIdentity(this.sessionManager) : undefined;
+		this.#beginSessionTransition(audit ? "restart-from-audit" : "new-session");
+		const pinnedExplicitSource = audit?.pinnedExplicitSource;
+		let explicitPublicationRefusal: Error | undefined;
+		if (auditPredecessor && pinnedExplicitSource) {
+			// Bookkeeping still targets the predecessor until adoption. Check its authority
+			// before the write, not only when the hook returns (even if it vetoes).
+			this.#assertExplicitAuditPublicationSource = () => {
+				try {
+					this.#verifyAuditRestartPredecessor(auditPredecessor, pinnedExplicitSource);
+				} catch (error) {
+					explicitPublicationRefusal = error instanceof Error ? error : new Error(String(error));
+					throw Object.assign(this.#sessionAdmissionBusyError(), { cause: explicitPublicationRefusal });
+				}
+			};
+		}
 		const previousSessionId = this.sessionId;
-		const transition = this.#runNewSessionTransition(options).finally(async () => {
-			if (!this.#isDisposed) this.#reconnectToAgent();
-			if (this.sessionId !== previousSessionId) await this.notifySessionIdentityChanged();
+		const transition = this.#runNewSessionTransition(options, auditPredecessor).finally(async () => {
+			try {
+				this.#assertAdoptedAuditOwner();
+				// An extension can catch the publication refusal and return a normal veto.
+				if (explicitPublicationRefusal) throw explicitPublicationRefusal;
+				if (
+					auditPredecessor &&
+					!this.#sessionTransitionCommitted &&
+					!this.#isDisposed &&
+					!this.#sessionAdmissionClosed
+				) {
+					// A veto or error must not release an active runtime over a displaced source.
+					this.#verifyAuditRestartPredecessor(auditPredecessor, pinnedExplicitSource);
+				}
+				if (!this.#isDisposed && !this.#sessionAdmissionClosed && !this.#auditRuntimeNeedsInitialization)
+					this.#reconnectToAgent();
+				if (this.#adoptedAuditIdentity && !this.#isDisposed)
+					await this.#notifyCommittedSwitchListeners(() => this.#assertAdoptedAuditOwner());
+				this.#assertAdoptedAuditOwner();
+				if (this.sessionId !== previousSessionId) await this.notifySessionIdentityChanged();
+			} finally {
+				try {
+					this.#assertAdoptedAuditOwner();
+					if (!this.#isDisposed) this.#assertCommittedAuditSeed?.();
+				} finally {
+					this.#assertExplicitAuditPublicationSource = undefined;
+					this.#assertCommittedAuditSeed = undefined;
+					this.#adoptedAuditIdentity = undefined;
+					this.#newSessionTransition = undefined;
+					this.#endSessionTransition();
+				}
+			}
 		});
 		this.#newSessionTransition = transition;
-		void transition
-			.finally(() => {
-				if (this.#newSessionTransition === transition) this.#newSessionTransition = undefined;
-				this.#endSessionTransition();
-			})
-			.catch(() => {});
+		void transition.catch(() => {});
 		return transition;
 	}
 
-	async #runNewSessionTransition(options?: NewSessionOptions): Promise<boolean> {
-		const previousSessionFile = this.sessionFile;
+	async #runNewSessionTransition(
+		options: AgentNewSessionOptions | undefined,
+		auditPredecessor: FreshAuditTransitionIdentity | undefined,
+	): Promise<boolean> {
+		const audit = options?.[freshAuditSeedTransition];
+		const assertPredecessor = auditPredecessor
+			? () => this.#assertAuditRestartPredecessor(auditPredecessor)
+			: undefined;
 		const previousWorkflowGateSessionId = this.sessionId;
+		const adoptSuccessor = (
+			transcript: SessionManager,
+			prepared: PreparedNewSession,
+		): AdoptedAuditSuccessor | undefined => {
+			// Construct before adoption: opening the durable gate store may fail. Publish only
+			// after the identity moves, before any fallible teardown can strand the old emitter.
+			const workflowGateEmitter = this.#constructWorkflowGateEmitter(prepared.sessionId);
+			const auditSource =
+				auditPredecessor && this.#verifyAuditRestartPredecessor(auditPredecessor, audit?.pinnedExplicitSource);
+			try {
+				this.#commitPreparedSessionWithExactMcpBoundary(prepared);
+			} finally {
+				// Only this transition's prepared successor counts as its own adoption,
+				// including when the manager adopts and then throws during retirement.
+				if (
+					auditSource &&
+					this.sessionManager === transcript &&
+					transcript.getSessionId() === prepared.sessionId &&
+					transcript.getSessionFile() === prepared.sessionFile
+				) {
+					this.#adoptedAuditIdentity = captureFreshAuditTransitionIdentity(transcript);
+					this.#auditRuntimeNeedsInitialization = true;
+					this.#commitSessionTransition();
+				}
+			}
+			if (!audit || !auditSource) {
+				this.#commitSessionTransition();
+				// The previous transcript, including any receipt-bound seed, cannot
+				// remain live under the new identity if subsequent teardown rejects.
+				if (lease) {
+					this.#disconnectFromAgent();
+					this.#closeAllProviderSessions("new session");
+					this.#rebindProviderSessionState(new Map());
+					this.#resetActiveSdkRunOwnership();
+				}
+				this.#dropQueuedWorkForSessionTransition();
+				this.agent.reset();
+				this.setTodoPhases([]);
+				this.#syncAgentSessionId();
+				this.#publishWorkflowGateEmitter(workflowGateEmitter, previousWorkflowGateSessionId);
+				return undefined;
+			}
+			const assertCurrent = () => {
+				this.#assertAdoptedAuditOwner();
+				this.#assertSessionAdmissionOpen();
+				this.#assertRecoveryHydrationPromoted();
+			};
+			try {
+				audit.onAdopted(auditSource);
+			} finally {
+				this.#assertAdoptedAuditOwner();
+				try {
+					this.#resetAdoptedAuditConversation();
+				} finally {
+					this.#publishWorkflowGateEmitter(workflowGateEmitter, previousWorkflowGateSessionId);
+				}
+			}
+			assertCurrent();
+			return { manager: transcript, assertCurrent, seedFromAudit: audit.seedFromAudit };
+		};
+		const previousSessionFile = this.sessionFile;
 		const selectionOnlyDiscoveredBuiltinToolNames = new Set(
 			this.#getSelectedDiscoveredBuiltinToolNames().filter(
 				name => !this.#baselineDiscoveredBuiltinToolNames.has(name),
@@ -23892,9 +24330,15 @@ export class AgentSession {
 				reason: "new",
 			})) as SessionBeforeSwitchResult | undefined;
 
+			assertPredecessor?.();
 			if (result?.cancel) {
 				return false;
 			}
+		}
+		if (audit) {
+			await audit.beforeAuditSwitch?.();
+			assertPredecessor?.();
+			this.#assertSessionAdmissionOpen();
 		}
 
 		const manager = this.#ownedAsyncJobManager ?? AsyncJobManager.instance();
@@ -23919,44 +24363,45 @@ export class AgentSession {
 					await Bun.sleep(10);
 				}
 			}
-			await this.#settlePredecessorForSessionTransition();
+			await this.#settlePredecessorForSessionTransition(assertPredecessor);
+			assertPredecessor?.();
 			this.#settleSteeringDisownedWhileDisconnected(steeringBeforeAbort);
 			this.#cancelOwnAsyncJobs();
 			this.#closeAllProviderSessions("new session");
 			this.#rebindProviderSessionState(new Map());
 			this.#resetActiveSdkRunOwnership();
 			if (!options?.drop) await this.sessionManager.flushBeforeLeaving();
-			const noLeasePreviousSessionIdentity = this.sessionManager.getSessionId();
-			const noLeasePreviousSessionFile = this.sessionManager.getSessionFile();
-			const prepared = await this.sessionManager.prepareNewSession(options);
+			assertPredecessor?.();
+			const transcript = this.sessionManager;
+			const noLeasePreviousSessionIdentity = transcript.getSessionId();
+			const noLeasePreviousSessionFile = transcript.getSessionFile();
+			const prepared = await transcript.prepareNewSession(options);
+			let auditSuccessor: AdoptedAuditSuccessor | undefined;
 			let exactRetirement: PreparedExactMcpRetirement | undefined;
 			try {
 				// Last fallible gate while public getters still show the predecessor (#3138).
 				await initializeLocalRoot(this.#localProtocolOptions(prepared));
 				this.#assertJobManagerEndpointAdmission(prepared.sessionId, prepared.sessionFile);
 				exactRetirement = await this.#prepareExactMcpControlRetirement();
+				if (audit) {
+					await audit.beforeAuditSwitch?.();
+					this.#assertSessionAdmissionOpen();
+				}
 				if (exactRetirement && !exactRetirement.canCommit())
 					throw new Error("Exact MCP control retirement changed before session adoption");
-				this.#commitPreparedSessionWithExactMcpBoundary(prepared);
-				this.#commitSessionTransition();
-				// The predecessor's queued work is settled and dropped only now: a /new refused before this
-				// point keeps the predecessor, its todos and its executable queues, and a retry carries them
-				// (#3138). Nothing is reported removed that may still run.
-				this.#dropQueuedWorkForSessionTransition();
+				auditSuccessor = adoptSuccessor(transcript, prepared);
 				await exactRetirement?.commit();
+				auditSuccessor?.assertCurrent();
 				// Endpoint identity committed to the successor: re-register the
 				// manager so post-transition lineage bindings resolve and owned
 				// aborts classify in the successor session (review thread P1).
 				this.#rekeyJobManagerForSessionIdentity(noLeasePreviousSessionIdentity, noLeasePreviousSessionFile);
 				await this.#runToolSessionTransitionCleanups();
+				auditSuccessor?.assertCurrent();
 			} catch (error) {
 				await exactRetirement?.abort();
-				throw await discardPreparedNewSessionAfterFailure(this.sessionManager, prepared, error);
+				throw await discardPreparedNewSessionAfterFailure(transcript, prepared, error);
 			}
-			this.agent.reset();
-			this.setTodoPhases([]);
-			this.#syncAgentSessionId();
-			this.#bindWorkflowGateEmitter(previousWorkflowGateSessionId);
 			this.#rekeyHindsightMemoryForCurrentSessionId();
 			this.#resetHindsightConversationTrackingIfHindsight();
 			this.#steeringMessages = [];
@@ -23964,7 +24409,11 @@ export class AgentSession {
 			this.#pendingNextTurnMessages = [];
 			this.#dropUnsavedDeferredResultsAtCommit();
 			this.#scheduledHiddenNextTurnGeneration = undefined;
-			await this.#initializeNewSessionState(nextDiscoverySessionNonMCPToolNames, previousSessionFile);
+			await this.#initializeNewSessionState(
+				nextDiscoverySessionNonMCPToolNames,
+				previousSessionFile,
+				auditSuccessor,
+			);
 			if (options?.drop && previousSessionFile) {
 				try {
 					await this.sessionManager.dropSession(previousSessionFile);
@@ -23979,6 +24428,7 @@ export class AgentSession {
 		if (!ownerId) throw new Error("Owner subagent shutdown owner became unavailable.");
 		const previousSessionIdentity = this.sessionManager.getSessionId();
 		const previousSessionIdentityFile = this.sessionManager.getSessionFile();
+		let ownerShutdownCommitted = false;
 		try {
 			try {
 				manager.runOwnerProducerCleanupsStrict({ ownerId });
@@ -23996,7 +24446,6 @@ export class AgentSession {
 						"Unable to confirm owned subagent cleanup; session was not replaced. Wait for or inspect remaining subagents, then retry /new.",
 						"new-session-subagent-cleanup",
 					);
-					manager.finishOwnerSubagentShutdown(lease, "release", { drainResumeQueue: !this.#isDisposed });
 					return false;
 				}
 			} catch {
@@ -24005,49 +24454,48 @@ export class AgentSession {
 					"Unable to confirm owned subagent cleanup; session was not replaced. Wait for or inspect remaining subagents, then retry /new.",
 					"new-session-subagent-cleanup",
 				);
-				manager.finishOwnerSubagentShutdown(lease, "release", { drainResumeQueue: !this.#isDisposed });
 				return false;
 			}
 
-			await this.#settlePredecessorForSessionTransition();
+			await this.#settlePredecessorForSessionTransition(assertPredecessor);
 			if (!(await manager.waitForOwnerInFlightDeliveries(ownerId))) {
 				throw new Error("Owned async deliveries did not settle before session replacement.");
 			}
+			assertPredecessor?.();
 			if (!options?.drop) await this.sessionManager.flushBeforeLeaving();
 
 			if (!(await manager.cancelAndSettleOwnerJobs(ownerId))) {
 				throw new Error("Owned async jobs did not settle before session replacement.");
 			}
-			const prepared = await this.sessionManager.prepareNewSession(options);
+			assertPredecessor?.();
+			const transcript = this.sessionManager;
+			const prepared = await transcript.prepareNewSession(options);
+			let auditSuccessor: AdoptedAuditSuccessor | undefined;
 			let exactRetirement: PreparedExactMcpRetirement | undefined;
 			try {
 				// Last fallible gate while public getters still show the predecessor (#3138).
 				await initializeLocalRoot(this.#localProtocolOptions(prepared));
 				this.#assertJobManagerEndpointAdmission(prepared.sessionId, prepared.sessionFile);
 				exactRetirement = await this.#prepareExactMcpControlRetirement();
+				if (audit) {
+					await audit.beforeAuditSwitch?.();
+					this.#assertSessionAdmissionOpen();
+				}
 				if (exactRetirement && !exactRetirement.canCommit())
 					throw new Error("Exact MCP control retirement changed before session adoption");
-				this.#commitPreparedSessionWithExactMcpBoundary(prepared);
-				this.#commitSessionTransition();
+				auditSuccessor = adoptSuccessor(transcript, prepared);
 				await exactRetirement?.commit();
+				auditSuccessor?.assertCurrent();
 				// Endpoint identity committed to the successor: re-register the
 				// manager so post-transition lineage bindings resolve and owned
 				// aborts classify in the successor session (review thread P1).
 				this.#rekeyJobManagerForSessionIdentity(previousSessionIdentity, previousSessionIdentityFile);
 				await this.#runToolSessionTransitionCleanups();
+				auditSuccessor?.assertCurrent();
 			} catch (error) {
 				await exactRetirement?.abort();
-				throw await discardPreparedNewSessionAfterFailure(this.sessionManager, prepared, error);
+				throw await discardPreparedNewSessionAfterFailure(transcript, prepared, error);
 			}
-			this.#disconnectFromAgent();
-			this.#closeAllProviderSessions("new session");
-			this.#rebindProviderSessionState(new Map());
-			this.#dropQueuedWorkForSessionTransition();
-			this.#resetActiveSdkRunOwnership();
-			this.agent.reset();
-			this.setTodoPhases([]);
-			this.#syncAgentSessionId();
-			this.#bindWorkflowGateEmitter(previousWorkflowGateSessionId);
 			this.#rekeyHindsightMemoryForCurrentSessionId();
 			this.#resetHindsightConversationTrackingIfHindsight();
 			this.#steeringMessages = [];
@@ -24055,7 +24503,11 @@ export class AgentSession {
 			this.#pendingNextTurnMessages = [];
 			this.#dropUnsavedDeferredResultsAtCommit();
 			this.#scheduledHiddenNextTurnGeneration = undefined;
-			await this.#initializeNewSessionState(nextDiscoverySessionNonMCPToolNames, previousSessionFile);
+			await this.#initializeNewSessionState(
+				nextDiscoverySessionNonMCPToolNames,
+				previousSessionFile,
+				auditSuccessor,
+			);
 			if (options?.drop && previousSessionFile) {
 				try {
 					await this.sessionManager.dropSession(previousSessionFile);
@@ -24063,21 +24515,72 @@ export class AgentSession {
 					logger.error("Failed to delete session during /drop", { err });
 				}
 			}
-			manager.finishOwnerSubagentShutdown(lease, "commit");
+			ownerShutdownCommitted = true;
 			return true;
 		} catch (error) {
-			if (this.sessionManager.getSessionId() !== previousSessionIdentity) {
+			ownerShutdownCommitted = auditPredecessor
+				? this.#sessionTransitionCommitted
+				: this.sessionManager.getSessionId() !== previousSessionIdentity;
+			throw error;
+		} finally {
+			if (ownerShutdownCommitted) {
 				manager.finishOwnerSubagentShutdown(lease, "commit");
 			} else {
-				manager.finishOwnerSubagentShutdown(lease, "release", { drainResumeQueue: !this.#isDisposed });
+				try {
+					if (!this.#isDisposed && !this.#sessionAdmissionClosed) assertPredecessor?.();
+				} finally {
+					manager.finishOwnerSubagentShutdown(lease, "release", {
+						drainResumeQueue: !this.#isDisposed && !this.#sessionAdmissionClosed,
+					});
+				}
 			}
-			throw error;
 		}
+	}
+
+	async #notifyCommittedSwitchListeners(assertCurrent?: () => void): Promise<void> {
+		for (const listener of [...this.#committedSessionSwitchListeners]) {
+			assertCurrent?.();
+			try {
+				await listener();
+			} catch (error) {
+				logger.warn("Committed session switch listener failed", { error: String(error) });
+			}
+		}
+	}
+
+	#resetAdoptedAuditConversation(): void {
+		// Identity has moved. Never leave predecessor messages or executable work in the live successor,
+		// even when a later cleanup rejects and the caller cannot restore the predecessor.
+		const queued = this.#queuedMessagesForSessionTransition();
+		this.agent.reset();
+		this.#steeringMessages = [];
+		this.#followUpMessages = [];
+		this.#pendingNextTurnMessages = [];
+		this.#deferredSdkFollowUps = [];
+		this.#pendingBackgroundExchanges = [];
+		this.#admittedBackgroundExchanges = [];
+		this.#scheduledHiddenNextTurnGeneration = undefined;
+		this.#deferredAutoContinueDuringTransition = undefined;
+		this.#terminalizeQueuedSdkWorkForSessionTransition(queued);
+		this.#disconnectFromAgent();
+		this.#closeAllProviderSessions("restart from audit");
+		this.#rebindProviderSessionState(new Map());
+		this.#resetActiveSdkRunOwnership();
+		this.#retirePredecessorAwaitedWork();
+		this.yieldQueue.clearKind("async-result");
+		this.#rebindSwitchedSessionMode(this.sessionManager.buildSessionContext());
+		this.#checkpointState = undefined;
+		this.#pendingRewindReport = undefined;
+		this.#releasePredecessorResolveDispatch();
+		this.#dropUnsavedDeferredResultsAtCommit();
+		this.setTodoPhases([]);
+		this.#syncAgentSessionId();
 	}
 
 	async #initializeNewSessionState(
 		nextDiscoverySessionNonMCPToolNames: string[] | undefined,
 		previousSessionFile: string | undefined,
+		auditSuccessor: AdoptedAuditSuccessor | undefined,
 	): Promise<void> {
 		// The successor session must not inherit the predecessor's profile marker
 		// or its runtime role overrides; a durable `modelProfile.default` is
@@ -24139,6 +24642,7 @@ export class AgentSession {
 					persistMCPSelection: false,
 					nextSelectedDiscoveredBuiltinToolNames: [],
 				});
+				auditSuccessor?.assertCurrent();
 			} else {
 			}
 		}
@@ -24146,18 +24650,102 @@ export class AgentSession {
 		this.#planReferenceSent = false;
 		this.#planReferencePath = "local://PLAN.md";
 		await this.#syncCommittedSuccessorDelegation();
+		auditSuccessor?.assertCurrent();
 		this.#reconnectToAgent();
 		this.#resetIrcRosterDeliveryState();
+		// A hosted successor cannot receive turns until its seed permits the
+		// session_switch event. A failed seed can still recover its source.
+		if (auditSuccessor && !auditSdkHosts.has(this)) this.#auditRuntimeNeedsInitialization = false;
+		const seed = auditSuccessor ? await this.#seedCommittedAuditSuccessor(auditSuccessor) : undefined;
+		const assertSeedCurrent = () => {
+			if (!auditSuccessor || !seed) return;
+			auditSuccessor.assertCurrent();
+			if (!auditSuccessor.manager.getBranch().some(entry => entry.id === seed.id)) {
+				// A same-session branch change removes the projected seed, but does not displace ownership.
+				this.#assertCommittedAuditSeed = undefined;
+				this.agent.reset();
+				this.#syncAgentSessionId();
+				this.agent.replaceMessages(this.buildDisplaySessionContext().messages);
+				throw new Error("The restart seed is no longer on the current branch.");
+			}
+		};
+		if (seed) this.#assertCommittedAuditSeed = assertSeedCurrent;
+		assertSeedCurrent();
+		if (auditSuccessor) this.#auditRuntimeNeedsInitialization = false;
 		if (this.#extensionRunner) {
-			await this.#runCommittedSuccessorHook(() =>
-				this.#extensionRunner!.emit({
-					type: "session_switch",
-					reason: "new",
-					previousSessionFile,
-				}),
-			);
-		} else {
+			try {
+				await this.#runCommittedSuccessorHook(() =>
+					this.#extensionRunner!.emit({
+						type: "session_switch",
+						reason: "new",
+						previousSessionFile,
+					}),
+				);
+			} finally {
+				if (auditSuccessor && !auditHostMatches(this)) this[quarantineFreshAuditAdmission]();
+				assertSeedCurrent();
+			}
+			if (auditSuccessor && !auditHostMatches(this))
+				throw new Error("SDK host did not confirm the new session. Start a new GJC process before resuming.");
 		}
+	}
+
+	async #seedCommittedAuditSuccessor({
+		manager,
+		assertCurrent,
+		seedFromAudit,
+	}: AdoptedAuditSuccessor): Promise<AuditSeedEntry> {
+		assertCurrent();
+		if (!manager.getSessionFile()) throw new Error("Restart from audit requires a persisted successor session.");
+		let available = true;
+		let pendingSeed: Promise<AuditSeedEntry> | undefined;
+		const persistSeed = async ({ content, details }: NewSessionAuditSeed): Promise<AuditSeedEntry> => {
+			assertCurrent();
+			const cleanLiveContext = !this.isStreaming && this.agent.state.messages.length === 0;
+			if (!cleanLiveContext || manager.buildSessionContext().messages.length !== 0) {
+				throw new Error("Restart from audit must seed the new session before any conversation messages.");
+			}
+			const id = manager.appendCustomMessageEntry(FRESH_AUDIT_RESTART_MESSAGE_TYPE, content, true, details, "user");
+			const entry = manager.getEntry(id);
+			if (entry?.type !== "custom_message") throw new Error("The restart from audit seed was not appended.");
+			await manager.ensureOnDisk();
+			assertCurrent();
+			await manager.flush();
+			assertCurrent();
+			return { id, parentId: entry.parentId, timestamp: entry.timestamp };
+		};
+		try {
+			await seedFromAudit(seed => {
+				if (!available) return Promise.reject(new Error("The new session's audit seed is no longer available."));
+				available = false;
+				pendingSeed = persistSeed(seed);
+				// Even if the callback drops the promise, the transition joins it before opening ingress.
+				void pendingSeed.catch(() => {});
+				return pendingSeed;
+			});
+		} catch (error) {
+			available = false;
+			// Keep the original callback failure if the seed append failed as well.
+			await pendingSeed?.catch(() => {});
+			throw error;
+		} finally {
+			available = false;
+		}
+		const entry = await pendingSeed;
+		if (!entry) throw new Error("The new session did not receive its audit seed.");
+		assertCurrent();
+		// Demand the same proof as a reopened session before publishing the live seed.
+		const message = manager
+			.buildSessionContext()
+			.messages.find(
+				candidate =>
+					candidate.role === "custom" &&
+					candidate.customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE &&
+					getSessionMessageEntryId(candidate) === entry.id,
+			);
+		if (!message) throw new Error("The new session's audit seed could not be verified.");
+		this.agent.appendMessage(message);
+		return entry;
 	}
 
 	/**
@@ -24347,6 +24935,7 @@ export class AgentSession {
 			this.#isDisposed ||
 			this.#sessionAdmissionClosing ||
 			this.#sessionAdmissionClosed ||
+			this.#uninitializedAuditRuntime() ||
 			this.#sessionTransitionKind !== undefined ||
 			this.#handoffTransitionActive ||
 			this.#sessionTransitionGeneration !== generation ||
@@ -24415,7 +25004,10 @@ export class AgentSession {
 	 * Set a display name for the current session.
 	 */
 	async setSessionName(name: string, source: "auto" | "user" = "auto"): Promise<boolean> {
-		return this.sessionManager.setSessionName(name, source);
+		this.#assertRecoveryPublicationSafe();
+		return this.sessionManager.setSessionName(name, source, {
+			isCurrent: () => !this.#recoveryPublicationBlocked(),
+		});
 	}
 
 	/**
@@ -24476,6 +25068,7 @@ export class AgentSession {
 					"copy-retain",
 					this.settings.get("sessionMemory.mode"),
 				);
+				forkedManager.setRestartSeedProjectionPolicy(this.getSessionAgentDir(), this.#obfuscator);
 				let exactRetirement: PreparedExactMcpRetirement | undefined;
 				let adopted = false;
 				try {
@@ -24497,6 +25090,7 @@ export class AgentSession {
 					revokeExactMcpControls(this);
 					this.retireSessionAgentModelOverrides();
 					this.#commitSessionTransition();
+					this.#dropCopiedRestartSeedMessages();
 				} catch (error) {
 					try {
 						await exactRetirement?.abort();
@@ -24560,6 +25154,7 @@ export class AgentSession {
 						throw new Error("Exact MCP control retirement changed before session adoption");
 					this.#commitPreparedSessionWithExactMcpBoundary(prepared);
 					this.#commitSessionTransition();
+					this.#dropCopiedRestartSeedMessages();
 					await exactRetirement?.commit();
 					// Fork commits a successor endpoint identity; re-register the
 					// manager under it (review thread P1).
@@ -24626,6 +25221,7 @@ export class AgentSession {
 			recordUsage?: boolean;
 		},
 	): Promise<void> {
+		this.#assertRecoveryPublicationSafe();
 		// A default user selection is admitted by setDefaultModelSelection, which publishes
 		// through the shared protocol when the session requires it.
 		if (role === "default" && (options?.cause ?? "user-selection") === "user-selection") {
@@ -24669,6 +25265,7 @@ export class AgentSession {
 		}
 		const previousEditMode = this.#resolveActiveEditMode();
 		const apiKey = await this.#modelRegistry.getApiKey(model, this.credentialSessionId);
+		this.#assertRecoveryPublicationSafe();
 		if (!apiKey) {
 			throw new Error(`No API key for ${model.provider}/${model.id}`);
 		}
@@ -25724,7 +26321,21 @@ export class AgentSession {
 	 * Session-scoped only: does not persist `modelProfile.default`.
 	 */
 	async activateModelProfileForControl(profileName: string): Promise<boolean> {
-		return (await this.setDefaultModelProfileForControl(profileName)).changed;
+		try {
+			return (await this.setDefaultModelProfileForControl(profileName)).changed;
+		} catch (error) {
+			// C53 is generic-safe: neither the code nor the message may reveal
+			// whether a disabled provider has credentials, even at preflight.
+			if (error instanceof ModelProfileCredentialError && error.hasDisabledCandidate) {
+				throw Object.assign(
+					new Error("Model profile unavailable. Check provider settings or choose another profile."),
+					{
+						code: "invalid_input",
+					},
+				);
+			}
+			throw error;
+		}
 	}
 
 	/**
@@ -26066,6 +26677,7 @@ export class AgentSession {
 		identity?: string,
 		explicitHead = true,
 	): void {
+		this.#assertRecoveryPublicationSafe();
 		this.sessionManager.appendConfiguredModelChain({
 			role,
 			entries: [...entries],
@@ -26186,6 +26798,7 @@ export class AgentSession {
 	 * Never writes global settings.
 	 */
 	recordResumeDefaultModel(selector: string | undefined): void {
+		this.#assertRecoveryPublicationSafe();
 		if (selector === undefined) {
 			this.sessionManager.clearModelRole("default");
 			return;
@@ -26221,6 +26834,7 @@ export class AgentSession {
 		},
 		// biome-ignore lint/suspicious/noConfusingVoidType: Existing session adapters return Promise<void>; a scope is optional.
 	): Promise<TemporaryProviderSessionScope | void> {
+		this.#assertRecoveryPublicationSafe();
 		if (options?.signal?.aborted) return;
 		this.#btwPrefixLedger.clear();
 		const suppliedScope = options?.providerSessionScope;
@@ -26232,6 +26846,7 @@ export class AgentSession {
 		const expectedMutationRevision = this.#defaultModelSelectionMutationRevision;
 		let committedOwnership: DurableModelProfileOwnership | undefined;
 		const apiKey = await this.#modelRegistry.getApiKey(model, this.credentialSessionId);
+		this.#assertRecoveryPublicationSafe();
 		if (options?.signal?.aborted) return;
 		if (this.sessionId !== expectedSessionId) {
 			throw new Error("Session changed while selecting model");
@@ -26242,6 +26857,7 @@ export class AgentSession {
 		if (suppliedScope && this.#temporaryProviderSessionScopes.at(-1)?.token !== suppliedScope) return;
 		if (options?.shouldMutate && !options.shouldMutate()) return;
 		const assertCurrent = () => {
+			this.#assertRecoveryPublicationSafe();
 			options?.signal?.throwIfAborted();
 			if (
 				this.sessionId !== expectedSessionId ||
@@ -26297,6 +26913,7 @@ export class AgentSession {
 		if (replaceAutoScope && currentAutoScope) {
 			await this.#restoreTopTemporaryProviderSessionScope();
 		}
+		this.#assertRecoveryPublicationSafe();
 		const scope = isTemporaryOperation
 			? (suppliedScope ??
 				(replaceAutoScope && this.model && modelsAreEqual(this.model, model)
@@ -26423,6 +27040,7 @@ export class AgentSession {
 	}
 
 	#assertPreparedProfileModelSelectionCurrent(prepared: PreparedProfileModelSelection): void {
+		this.#assertRecoveryPublicationSafe();
 		prepared.signal?.throwIfAborted();
 		if (
 			this.sessionId !== prepared.sessionId ||
@@ -26476,6 +27094,7 @@ export class AgentSession {
 		thinkingLevel: ThinkingLevel | undefined,
 		durable?: ModelSelectionRollbackDurableState,
 	): Promise<void> {
+		this.#assertRecoveryPublicationSafe();
 		if (durable?.defaultChain) {
 			const chain = durable.defaultChain.state;
 			this.setConfiguredModelChain(
@@ -26779,6 +27398,7 @@ export class AgentSession {
 						materializedRolesPatch?.op === "set"
 							? (materializedRolesPatch.value as Record<string, ModelSelectorValue>)
 							: undefined;
+					this.#assertRecoveryPublicationSafe();
 					const selectionEntries: DefaultModelSelectionEntriesOptions = {
 						appendThinkingLevel: true,
 						appendTemporaryModelChange:
@@ -27143,6 +27763,7 @@ export class AgentSession {
 		operatorIntent: boolean,
 		onApplied?: (mutationRevision: number) => void,
 	): void {
+		this.#assertRecoveryPublicationSafe();
 		this.#btwPrefixLedger.clear();
 		if (persist) this.#assertDurableSettingsWritable();
 		this.#thinkingLevelMutationRevision++;
@@ -27181,6 +27802,7 @@ export class AgentSession {
 	}
 
 	async #setThinkingLevelForControl(level: ThinkingLevel, persist: boolean): Promise<void> {
+		this.#assertRecoveryPublicationSafe();
 		const previousThinkingLevel = this.thinkingLevel;
 		if (!persist) {
 			this.#applyThinkingLevel(
@@ -27208,6 +27830,7 @@ export class AgentSession {
 		try {
 			await this.settings.commitAtomicBatch([{ path: "defaultThinkingLevel", op: "set", value: persistedLevel }]);
 		} catch {
+			this.#assertRecoveryPublicationSafe();
 			if (
 				mutationRevision === this.#thinkingLevelMutationRevision &&
 				this.#reasoningControlContextGeneration === expectedContextGeneration &&
@@ -27238,6 +27861,7 @@ export class AgentSession {
 			}
 			throw new Error("Unable to persist reasoning settings.");
 		}
+		this.#assertRecoveryPublicationSafe();
 
 		if (
 			mutationRevision === this.#thinkingLevelMutationRevision &&
@@ -27536,6 +28160,7 @@ export class AgentSession {
 	}
 
 	#applyLegacyServiceTier(serviceTier: ServiceTier | undefined): void {
+		this.#assertRecoveryPublicationSafe();
 		const rearm = serviceTier === "priority" || serviceTier === "claude-only";
 		if (this.serviceTier === serviceTier && !rearm) return;
 		this.#btwPrefixLedger.clear();
@@ -27546,6 +28171,7 @@ export class AgentSession {
 	}
 
 	async setFastMode(enabled: boolean): Promise<void> {
+		this.#assertRecoveryPublicationSafe();
 		if (enabled && this.isFastModeEnabled()) {
 			this.#rearmFastMode();
 			return;
@@ -27755,6 +28381,7 @@ export class AgentSession {
 		const rollbackAgentMessages = this.agent.state.messages.slice();
 
 		const restoreCanonicalEntries = async (): Promise<void> => {
+			this.#assertRecoveryPublicationSafe();
 			const messages = rollbackEntries.filter(
 				(entry): entry is Extract<SessionEntry, { type: "message" }> => entry.type === "message",
 			);
@@ -27850,6 +28477,7 @@ export class AgentSession {
 
 			// getBranch() returns materialized copies for blob-externalized entries, so the
 			// pruning mutations must be written back into the canonical store by id.
+			this.#assertRecoveryPublicationSafe();
 			const committedToolEntries = branchEntries.filter(
 				(entry): entry is Extract<SessionEntry, { type: "message" }> =>
 					entry.type === "message" && committedIds.has(entry.id),
@@ -28403,7 +29031,7 @@ export class AgentSession {
 		// handoff still runs while auto-compaction owns its abort controller, but the
 		// maintenance orchestrator does not hold this lease, so acquiring it here does
 		// not self-deadlock. Released in the outer finally below.
-		this.#beginSessionTransition("handoff");
+		this.#beginSessionTransition("handoff", options?.autoTriggered);
 
 		this.#skipPostTurnMaintenanceAssistantTimestamp = undefined;
 		// Fence background async-job delivery for the whole transition (generation
@@ -29352,6 +29980,7 @@ export class AgentSession {
 	}
 
 	async #applyRewind(report: string): Promise<void> {
+		this.#assertRecoveryPublicationSafe();
 		const checkpointState = this.#checkpointState;
 		if (!checkpointState) {
 			return;
@@ -29576,8 +30205,17 @@ export class AgentSession {
 		budget.reserved++;
 		let committed = false;
 		try {
+			// A Stop decision alone does not guarantee a recordable Ask. Retry a
+			// failed restore once, before spending the budget or appending a reminder.
+			const sessionId = this.sessionManager.getSessionId();
+			const canAsk = () =>
+				this.sessionManager.getSessionId() === sessionId &&
+				this.#workflowHydrationRetrySessionId !== sessionId &&
+				this.getDeepInterviewAskStage() !== undefined;
+			if (!canAsk()) await this.#attachAskToolIfWorkflowActive();
 			if (
 				this.#isDisposed ||
+				!canAsk() ||
 				agentEndGeneration !== this.#promptGeneration ||
 				ownerEpoch !== this.#deepInterviewUserIntentEpoch
 			) {
@@ -29605,7 +30243,7 @@ export class AgentSession {
 			this.#scheduleAgentContinue({
 				generation: agentEndGeneration,
 				skipCompactionCheck: true,
-				shouldContinue: () => ownerEpoch === this.#deepInterviewUserIntentEpoch,
+				shouldContinue: () => ownerEpoch === this.#deepInterviewUserIntentEpoch && canAsk(),
 			});
 			return "continued";
 		} finally {
@@ -31085,6 +31723,26 @@ export class AgentSession {
 				// failure visible, and retain candidate-specific diagnostics for explicit
 				// role fallbacks instead of collapsing the chain to its final error.
 				const candidateFailures: CompactionCandidateFailure[] = [];
+				// The user-facing aggregate is scrubbed and may collapse a reason to a
+				// placeholder, so every candidate failure is also logged; otherwise a
+				// failed chain leaves nothing in the log to recover the cause from. The
+				// logger can forward to stdout collectors, so only allowlisted
+				// diagnostics are logged, never free-form provider text.
+				const recordCandidateFailure = (
+					candidate: Model,
+					message: string,
+					error: unknown,
+					category: CompactionCandidateFailureCategory,
+					credentials?: readonly string[],
+				): void => {
+					const model = `${candidate.provider}/${candidate.id}`;
+					candidateFailures.push({ model, message, credentials });
+					logger.warn("Auto-compaction candidate failed", {
+						model,
+						category,
+						...compactionFailureDiagnostics(error),
+					});
+				};
 				let previousCandidate: Model | undefined;
 				let previousFailure: unknown;
 
@@ -31100,10 +31758,7 @@ export class AgentSession {
 						lastError = resolved.authError;
 						previousCandidate = candidate;
 						previousFailure = resolved.authError;
-						candidateFailures.push({
-							model: `${candidate.provider}/${candidate.id}`,
-							message: resolved.authError.message,
-						});
+						recordCandidateFailure(candidate, resolved.authError.message, undefined, "auth_unavailable");
 						continue;
 					}
 					let apiKey = resolved.apiKey;
@@ -31146,11 +31801,7 @@ export class AgentSession {
 								lastError = authError;
 								previousCandidate = candidate;
 								previousFailure = authError;
-								candidateFailures.push({
-									model: `${candidate.provider}/${candidate.id}`,
-									message: authError.message,
-									credentials: triedApiKeys,
-								});
+								recordCandidateFailure(candidate, authError.message, error, "auth", triedApiKeys);
 								break;
 							}
 							const retryAfterMs = this.#parseRetryAfterMsFromError(message);
@@ -31186,11 +31837,13 @@ export class AgentSession {
 								lastError = error;
 								previousCandidate = candidate;
 								previousFailure = error;
-								candidateFailures.push({
-									model: `${candidate.provider}/${candidate.id}`,
+								recordCandidateFailure(
+									candidate,
 									message,
-									credentials: triedApiKeys,
-								});
+									error,
+									this.#classifyCompactionCandidateFailure(candidate, message),
+									triedApiKeys,
+								);
 								break;
 							}
 
@@ -31217,11 +31870,7 @@ export class AgentSession {
 									lastError = error;
 									previousCandidate = candidate;
 									previousFailure = error;
-									candidateFailures.push({
-										model: `${candidate.provider}/${candidate.id}`,
-										message,
-										credentials: triedApiKeys,
-									});
+									recordCandidateFailure(candidate, message, error, "retry_delay_exceeded", triedApiKeys);
 									break; // Exit retry loop, continue to next candidate
 								}
 								// No more candidates - we have to wait
@@ -31635,6 +32284,14 @@ export class AgentSession {
 		);
 	}
 
+	#classifyCompactionCandidateFailure(candidate: Model, message: string): CompactionCandidateFailureCategory {
+		if (this.#isOversizedMaintenanceError(message)) return "context_overflow";
+		if (isUsageLimitError(message)) return "usage_limit";
+		if (this.#isTerminalProviderCompactionTimeout(candidate, message)) return "timeout";
+		if (this.#isTransientErrorMessage(message)) return "transient";
+		return "provider_error";
+	}
+
 	#isTransientErrorMessage(errorMessage: string): boolean {
 		return (
 			this.#isTransientEnvelopeErrorMessage(errorMessage) || this.#isTransientTransportErrorMessage(errorMessage)
@@ -31976,7 +32633,7 @@ export class AgentSession {
 			configuredChain?.origin === "legacy_session" &&
 			configuredChain.entries.length === 1 &&
 			settingsEntries.length > 1;
-		if (materializeSettingsChain && materializeLegacyChain) {
+		if (materializeSettingsChain && materializeLegacyChain && !this.#recoveryPublicationBlocked()) {
 			this.setConfiguredModelChain("default", settingsEntries, "modelRoles");
 		}
 		const chain: ConfiguredFallbackChain = materializeSettingsChain
@@ -33776,6 +34433,7 @@ export class AgentSession {
 	#controlSessionFence(operation: string): () => void {
 		const manager = this.sessionManager;
 		const assertSessionCurrent = () => {
+			this.#assertRecoveryPublicationSafe();
 			if (this.sessionManager !== manager) throw new SessionControlReplacedError(operation);
 		};
 		assertSessionCurrent();
@@ -33986,6 +34644,7 @@ export class AgentSession {
 		onChunk?: (chunk: string) => void,
 		options?: { excludeFromContext?: boolean; onPersisted?: () => void; signal?: AbortSignal },
 	): Promise<BashResult> {
+		this.#assertRecoveryPublicationSafe();
 		const manager = this.sessionManager;
 		const sessionId = this.sessionId;
 		const managerId = manager.getSessionId();
@@ -34079,6 +34738,7 @@ export class AgentSession {
 		result: BashResult,
 		options?: { excludeFromContext?: boolean; onPersisted?: () => void },
 	): void {
+		this.#assertRestartAllowsPublication();
 		const meta = outputMeta().truncationFromSummary(result, { direction: "tail" }).get();
 		const bashMessage: BashExecutionMessage = {
 			role: "bashExecution",
@@ -34164,6 +34824,7 @@ export class AgentSession {
 		onChunk?: (chunk: string) => void,
 		options?: { excludeFromContext?: boolean; onPersisted?: () => void; signal?: AbortSignal },
 	): Promise<PythonResult> {
+		this.#assertRecoveryPublicationSafe();
 		const manager = this.sessionManager;
 		const sessionId = this.sessionId;
 		const managerId = manager.getSessionId();
@@ -34286,6 +34947,7 @@ export class AgentSession {
 		result: PythonResult,
 		options?: { excludeFromContext?: boolean; onPersisted?: () => void },
 	): void {
+		this.#assertRestartAllowsPublication();
 		const meta = outputMeta().truncationFromSummary(result, { direction: "tail" }).get();
 		const pythonMessage: PythonExecutionMessage = {
 			role: "pythonExecution",
@@ -34433,6 +35095,12 @@ export class AgentSession {
 		let persistenceBlocked = false;
 		let agentAppendBlocked = false;
 		for (const pending of pendingMessages) {
+			if (this.#sessionAdmissionClosed === "recovery") {
+				if (!persistenceBlocked) errors.push(this.#sessionAdmissionBusyError());
+				persistenceBlocked = true;
+				remaining.push(pending);
+				continue;
+			}
 			if (!pending.appendedToAgent) {
 				// Checked at each row, not once: a context clear can begin while this drain awaits a save.
 				// A row recorded during the clear now running waits, with every row behind it, for that
@@ -35421,6 +36089,7 @@ export class AgentSession {
 
 	#queueBackgroundExchangeInjection(exchange: BackgroundIrcExchange, options?: { deferFlush?: boolean }): void {
 		this.#assertSessionAdmissionOpen();
+		this.#assertRestartAllowsPublication();
 		this.#pendingBackgroundExchanges.push(exchange);
 		if (!options?.deferFlush) this.#flushOrSchedulePendingBackgroundExchanges();
 	}
@@ -35560,26 +36229,41 @@ export class AgentSession {
 	 * @returns true if switch completed, false if cancelled by hook
 	 * @throws SessionHeldError under enforce, before any event, for a target another process holds
 	 */
-	async switchSession(
-		sessionPath: string,
-		options?: {
-			transition?: SessionSwitchEvent["transition"];
-			onTransitionMutationStarted?: () => void;
-		},
-	): Promise<boolean> {
+	async switchSession(sessionPath: string, options?: AgentSwitchSessionOptions): Promise<boolean> {
 		// The admission claim covers the target until the rotation's own claim lands (design §1 row 9).
-		return this.sessionManager.withSwitchTargetAdmission(sessionPath, () =>
-			this.#switchSessionAdmitted(sessionPath, options),
+		return this.sessionManager.withSwitchTargetAdmission(
+			sessionPath,
+			() => this.#switchSessionAdmitted(sessionPath, options),
+			options?.[freshAuditRecoveryTransition]?.sourceTranscript.sessionId,
 		);
 	}
 
-	async #switchSessionAdmitted(
-		sessionPath: string,
-		options?: {
-			transition?: SessionSwitchEvent["transition"];
-			onTransitionMutationStarted?: () => void;
-		},
-	): Promise<boolean> {
+	async #switchSessionAdmitted(sessionPath: string, options?: AgentSwitchSessionOptions): Promise<boolean> {
+		const auditRecovery = options?.[freshAuditRecoveryTransition];
+		// Only successful adoption or restoration may advance the rollback's ownership pin.
+		let auditIdentity = auditRecovery?.successor;
+		const auditRecoveryDisplaced = () =>
+			auditIdentity !== undefined && !matchesFreshAuditTransitionIdentity(this.sessionManager, auditIdentity);
+		const isCurrentAuditIdentity = (identity: FreshAuditTransitionIdentity) =>
+			!this.#isDisposed && matchesFreshAuditTransitionIdentity(this.sessionManager, identity);
+		const assertAuditIdentity = () => {
+			if (auditIdentity && !isCurrentAuditIdentity(auditIdentity))
+				throw new Error("The active session changed during restart recovery.");
+		};
+		const switchManager = () => auditRecovery?.successor.manager ?? this.sessionManager;
+		const captureAuditIdentity = (sessionId: string, sessionFile: string | undefined) => {
+			const manager = this.sessionManager;
+			if (
+				auditIdentity &&
+				manager === auditIdentity.manager &&
+				manager.getSessionId() === sessionId &&
+				manager.getSessionFile() === sessionFile
+			) {
+				const changed = sessionId !== auditIdentity.sessionId || sessionFile !== auditIdentity.sessionFile;
+				const captured = captureFreshAuditTransitionIdentity(manager);
+				if (captured.generation === auditIdentity.generation + (changed ? 1 : 0)) return captured;
+			}
+		};
 		let ownerShutdownManager: AsyncJobManager | undefined;
 		let ownerShutdownLease: OwnerSubagentShutdownLease | undefined;
 		let ownerShutdownTransitionCommitted = false;
@@ -35587,12 +36271,21 @@ export class AgentSession {
 		let ownerShutdownFinalizationDeferred = false;
 		let sessionIdentityCommitted = false;
 		let differentSessionCommitted = false;
-		this.#beginSessionTransition("switch-session");
+		let auditRollbackIncomplete = false;
+		let restoredAuditSuccessor: FreshAuditTransitionIdentity | undefined;
+		const closeAuditRecoveryAdmission = () => {
+			this[quarantineFreshAuditAdmission]();
+			sessionIdentityCommitted = false;
+		};
+		assertAuditIdentity();
+		this.#beginSessionTransition(auditRecovery ? "fresh-audit-recovery" : "switch-session");
 		try {
 			const previousSessionFile = this.sessionManager.getSessionFile();
 			let switchingToDifferentSession = previousSessionFile
 				? path.resolve(previousSessionFile) !== path.resolve(sessionPath)
 				: true;
+			if (auditRecovery && !switchingToDifferentSession)
+				throw new Error("Restart recovery requires the previous session file.");
 			// Emit session_before_switch event (can be cancelled)
 			if (this.#extensionRunner?.hasHandlers("session_before_switch")) {
 				const result = (await this.#extensionRunner.emit({
@@ -35601,11 +36294,13 @@ export class AgentSession {
 					targetSessionFile: sessionPath,
 				})) as SessionBeforeSwitchResult | undefined;
 
+				assertAuditIdentity();
 				if (result?.cancel) {
 					return false;
 				}
 			}
 			options?.onTransitionMutationStarted?.();
+			assertAuditIdentity();
 
 			// A conventional same-path reload can replace the logical identity.
 			// Discover that before admitting owner shutdown and keep the expected
@@ -35654,10 +36349,14 @@ export class AgentSession {
 				while (this.isCompacting) await Bun.sleep(10);
 			}
 
-			await this.#settlePredecessorForSessionTransition();
+			assertAuditIdentity();
+			await this.#settlePredecessorForSessionTransition(auditRecovery ? assertAuditIdentity : undefined);
+			assertAuditIdentity();
 			// Flush pending writes before switching so restore snapshots reflect committed state.
-			await this.sessionManager.flushBeforeLeaving();
-			const previousSessionState = await this.sessionManager.captureRollbackState();
+			await switchManager().flushBeforeLeaving();
+			assertAuditIdentity();
+			const previousSessionState = await switchManager().captureRollbackState();
+			assertAuditIdentity();
 			const previousSessionAgentModelOverrides = this.getSessionAgentModelOverrideState();
 			let stagedSessionAgentModelRevision: number | undefined;
 			const previousSessionContext = this.buildDisplaySessionContext();
@@ -35726,6 +36425,24 @@ export class AgentSession {
 			) {
 				conventionalRetirement = await this.#prepareSessionMcpReset();
 			}
+			if (auditRecoveryDisplaced() || (auditRecovery && this.#isDisposed)) {
+				await conventionalRetirement?.abort();
+				throw new Error("The active session changed during restart recovery.");
+			}
+			let stagedAuditSource: FreshAuditTransitionIdentity | undefined;
+			const failClosedOnDisplacedRecovery = () => {
+				if (!auditRecoveryDisplaced()) return false;
+				closeAuditRecoveryAdmission();
+				return true;
+			};
+			const assertStagedAuditSource = () => {
+				if (auditRecovery && (!stagedAuditSource || !isCurrentAuditIdentity(stagedAuditSource)))
+					throw new Error("The staged source session changed during restart recovery.");
+			};
+			const assertStagedAuditTranscript = () => {
+				assertStagedAuditSource();
+				if (auditRecovery) switchManager().assertAuditRecoveryTranscript(auditRecovery.sourceTranscript);
+			};
 			let suspendedWorkflowGateEmitter: WorkflowGateEmitter | undefined;
 			let unavailableDefaultChainMessage: string | undefined;
 			let recoveredDefaultChainMessage: string | undefined;
@@ -35749,9 +36466,16 @@ export class AgentSession {
 					: undefined;
 				if (conventionalRetirement && !conventionalRetirement.canCommit())
 					throw new Error("Session MCP reset ownership changed before session switch load");
-				await this.sessionManager.setSessionFile(sessionPath, {
+				assertAuditIdentity();
+				await switchManager().setSessionFile(sessionPath, {
 					deferEphemeralArtifactRetirement: switchingToDifferentSession,
+					expectedTranscript: auditRecovery?.sourceTranscript,
 				});
+				if (auditRecovery) {
+					stagedAuditSource = captureAuditIdentity(auditRecovery.sourceTranscript.sessionId, sessionPath);
+					assertStagedAuditSource();
+					auditIdentity = stagedAuditSource;
+				}
 				if (preflightSessionId !== undefined && this.sessionManager.getSessionId() !== preflightSessionId)
 					throw new Error("Session MCP reload identity changed after preflight");
 				const loadedSessionFile = this.sessionManager.getSessionFile();
@@ -35778,6 +36502,7 @@ export class AgentSession {
 				// root. The manager-rotation window itself is tracked in #3138
 				// (#2797 / #2925).
 				if (switchingToDifferentSession) await this.#initializeLocalRootForLoadedSession();
+				assertStagedAuditSource();
 				this.#syncAgentSessionId();
 				this.#rekeyHindsightMemoryForCurrentSessionId();
 
@@ -35792,6 +36517,7 @@ export class AgentSession {
 						: undefined;
 				const previousEditMode = this.#resolveActiveEditMode();
 				await this.#restoreMCPSelectionsForSessionContext(sessionContext);
+				assertStagedAuditSource();
 
 				// The target session is loaded and MCP selections are restored: discard
 				// pre-switch delivery queues before completing the restored agent state.
@@ -35880,6 +36606,7 @@ export class AgentSession {
 							...(this.#persistedModelProfileAliasIntent("default") ?? {}),
 						},
 					);
+					assertStagedAuditSource();
 					let controller = this.#defaultFallbackChain();
 					this.seedDefaultFallbackResolution(resolution.activeIndex, resolution.skips);
 					let resolvedModel = resolution.model;
@@ -35895,6 +36622,7 @@ export class AgentSession {
 									credentialSessionId: this.credentialSessionId,
 									...(this.#persistedModelProfileAliasIntent("default") ?? {}),
 								});
+								assertStagedAuditSource();
 								if (recovery?.model) {
 									const installedProfileKeys =
 										this.#activeProfileInstalledRoles.size > 0 ||
@@ -35915,6 +36643,7 @@ export class AgentSession {
 											settings: this.settings,
 											profileName: recovery.profileName,
 										});
+										assertStagedAuditSource();
 										targetActiveModelProfile = recovery.profileName;
 										targetProfileRuntimeInstalled = true;
 									}
@@ -35942,6 +36671,7 @@ export class AgentSession {
 								durableDefaultRecoveryError = "durable default preset resolution failed";
 							}
 						}
+						assertStagedAuditSource();
 						if (!resolvedModel) {
 							unavailableDefaultChainMessage = this.#fallbackExhaustionError(controller);
 							if (durableDefaultRecoveryError)
@@ -36003,13 +36733,17 @@ export class AgentSession {
 						: configuredServiceTier;
 				// Establish the successor's durable session identity only after every
 				// restored state facet is live. Identity-bound extension hooks run below.
-				await this.sessionManager.ensureOnDisk();
+				assertStagedAuditSource();
+				// Recovery only adopts an existing transcript; never recreate or rewrite it here.
+				if (!auditRecovery) await switchManager().ensureOnDisk();
+				assertStagedAuditSource();
 				if (!switchingToDifferentSession) await this.#initializeLocalRootForLoadedSession();
 
 				if (exactOwnershipChanged) {
 					// Profile cleanup changed the active role layer; refresh eager task
 					// delegation and its base prompt before reconnecting the successor.
 					await this.syncEagerDelegation();
+					assertStagedAuditSource();
 					// The local:// migration gate for this successor already ran above,
 					// before the identity was published (#2797 / #2925).
 					this.#resetHindsightConversationTrackingIfHindsight();
@@ -36017,19 +36751,27 @@ export class AgentSession {
 				}
 
 				if (exactOwnershipChanged) {
+					assertStagedAuditSource();
 					if (!conventionalRetirement && getExactMcpControls(this)) {
 						exactRetirement = await this.#prepareExactMcpControlRetirement(previousSessionState.sessionId, true);
 						if (exactRetirement && !exactRetirement.canCommit())
 							throw new Error("Exact MCP control retirement changed before session switch commit");
+						assertStagedAuditSource();
 					}
 					// Conventional predecessor validity was checked before loading. Its
 					// commit checks manager/ledger/override ownership after adoption.
-					await exactRetirement?.commit();
+					if (exactRetirement) {
+						assertStagedAuditTranscript();
+						await exactRetirement.commit();
+					}
+					assertStagedAuditSource();
 					revokeExactMcpControls(this);
 				} else {
 					await conventionalRetirement?.abort();
 				}
+				let cleanupFailure: { error: unknown } | undefined;
 				if (switchingToDifferentSession) {
+					assertStagedAuditTranscript();
 					const predecessorEndpointId = this.#asyncJobEndpointId(
 						previousSessionState.sessionId,
 						previousSessionState.sessionFile,
@@ -36037,6 +36779,13 @@ export class AgentSession {
 					transitionCleanupCommitted = true;
 					sessionIdentityCommitted = true;
 					differentSessionCommitted = true;
+					// Report the adopted source even if post-commit cleanup fails.
+					if (stagedAuditSource) {
+						this.#adoptedAuditIdentity = stagedAuditSource;
+						this.#auditRuntimeNeedsInitialization = true;
+						auditRecovery?.onOutcome("sourceCommitted", stagedAuditSource);
+					}
+					assertStagedAuditSource();
 					this.#retirePredecessorAwaitedWork();
 					this.yieldQueue.clearKind("async-result");
 					// Bind plan before post-commit cleanup. A cleanup failure leaves this
@@ -36096,21 +36845,46 @@ export class AgentSession {
 					// Different files may intentionally carry the same copied session id; pathname transition is the commit signal.
 					ownerShutdownTransitionCommitted = true;
 					this.#commitSessionTransition();
-					if (ownerShutdownSettled) {
-						// Every predecessor job/delivery has settled. Only now can its
-						// tuple evidence be retired; doing this immediately after rekey
-						// made rollback restore live jobs without their owned tuples.
-						retireOwnedRegistrationsForEndpoint(predecessorEndpointId);
-						this.sessionManager.retireEphemeralArtifactsAfterTransition();
-						await this.#runToolSessionTransitionCleanups();
+					assertStagedAuditSource();
+					try {
+						if (ownerShutdownSettled) {
+							// Every predecessor job/delivery has settled. Only now can its
+							// tuple evidence be retired; doing this immediately after rekey
+							// made rollback restore live jobs without their owned tuples.
+							retireOwnedRegistrationsForEndpoint(predecessorEndpointId);
+							this.sessionManager.retireEphemeralArtifactsAfterTransition();
+							await this.#runToolSessionTransitionCleanups();
+						}
+					} catch (error) {
+						cleanupFailure = { error };
 					}
 				}
-				this.#reconnectToAgent();
-				// Fence predecessor continuations before session_switch starts SDK runtime
-				// teardown. The previous runtime waits for those continuations to settle;
-				// waiting to transfer authority until after hooks creates a circular wait.
-				if (suspendedWorkflowGateEmitter)
-					this.#bindWorkflowGateEmitter(previousSessionState.sessionId, suspendedWorkflowGateEmitter);
+				// Cleanup failure alone does not invalidate a committed, fully rebound runtime.
+				try {
+					assertStagedAuditSource();
+					if (!this.#isDisposed) {
+						this.#reconnectToAgent();
+						// Fence predecessor continuations before SDK teardown waits for them.
+						if (stagedAuditSource || suspendedWorkflowGateEmitter)
+							this.#bindWorkflowGateEmitter(previousSessionState.sessionId, suspendedWorkflowGateEmitter);
+						if (stagedAuditSource) {
+							assertStagedAuditSource();
+							this.#auditRuntimeNeedsInitialization = false;
+						}
+					}
+				} catch (error) {
+					if (!cleanupFailure) throw error;
+					throw new AggregateError(
+						[cleanupFailure.error, error],
+						"Post-commit cleanup and reconnection both failed",
+					);
+				}
+				if (cleanupFailure) {
+					// The host is still on its previous endpoint. Only a return to that
+					// exact source can remain writable without a switch notification.
+					if (!auditHostMatches(this)) this[quarantineFreshAuditAdmission]();
+					throw cleanupFailure.error;
+				}
 				// session_switch is the post-commit identity signal. SDK authority and
 				// other identity-bound integrations must not observe the successor until
 				// messages, model state, MCP selections, the agent subscription, and
@@ -36123,6 +36897,13 @@ export class AgentSession {
 							previousSessionFile,
 							...(options?.transition ? { transition: options.transition } : {}),
 						}),
+					);
+				}
+				assertStagedAuditSource();
+				if (stagedAuditSource && !auditHostMatches(this)) {
+					closeAuditRecoveryAdmission();
+					throw new Error(
+						"SDK host did not confirm the restored session. Start a new GJC process before resuming.",
 					);
 				}
 				this.#terminalizeQueuedSdkWorkForSessionTransition(
@@ -36144,7 +36925,16 @@ export class AgentSession {
 				this.#commitSessionTransition();
 				return true;
 			} catch (error) {
+				const displacedBeforeAbort = failClosedOnDisplacedRecovery();
 				if (transitionCleanupCommitted) throw error;
+				auditRollbackIncomplete = auditRecovery !== undefined;
+				const assertAuditRollbackIdentity = () => {
+					if (!auditRecovery || (restoredAuditSuccessor && isCurrentAuditIdentity(restoredAuditSuccessor))) return;
+					throw new AggregateError(
+						[error, new Error("The restored restart successor could not be verified.")],
+						"Session switch rollback failed",
+					);
+				};
 				this.#checkpointState = previousCheckpointState;
 				this.#pendingRewindReport = previousPendingRewindReport;
 				let exactRetirementAbortError: unknown;
@@ -36153,6 +36943,10 @@ export class AgentSession {
 				} catch (abortError) {
 					exactRetirementAbortError = abortError;
 				}
+				// Do not restore a rollback snapshot over a newer active identity.
+				// A failed load can partially mutate the manager without publishing a generation.
+				if (displacedBeforeAbort || failClosedOnDisplacedRecovery() || (stagedAuditSource && this.#isDisposed))
+					throw error;
 				// The switch never committed: rotate the manager's endpoint
 				// registration back to the predecessor before restoring it
 				// (review thread P1 — the map key must track the session id).
@@ -36190,10 +36984,17 @@ export class AgentSession {
 				}
 				let sessionRestoreError: unknown;
 				try {
-					await this.sessionManager.restoreRollbackState(previousSessionState);
+					await switchManager().restoreRollbackState(previousSessionState);
+					if (auditRecovery) {
+						const successor = auditRecovery.successor;
+						restoredAuditSuccessor = captureAuditIdentity(successor.sessionId, successor.sessionFile);
+						if (restoredAuditSuccessor) auditIdentity = restoredAuditSuccessor;
+					}
 				} catch (restoreError) {
+					if (auditRecovery) throw new AggregateError([error, restoreError], "Session switch rollback failed");
 					sessionRestoreError = restoreError;
 				}
+				assertAuditRollbackIdentity();
 				if (
 					sessionRestoreError ||
 					this.sessionManager.getSessionId() !== previousSessionState.sessionId ||
@@ -36232,7 +37033,7 @@ export class AgentSession {
 				);
 				this.#preProfileModel = previousPreProfileModel;
 				this.#activeModelProfile = previousActiveModelProfile;
-				this.#restoreWorkflowGateEmitter(suspendedWorkflowGateEmitter);
+				if (!auditRecovery) this.#restoreWorkflowGateEmitter(suspendedWorkflowGateEmitter);
 				this.#rekeyHindsightMemoryForCurrentSessionId();
 				let restoreMcpError: unknown;
 				try {
@@ -36245,6 +37046,7 @@ export class AgentSession {
 						error: String(mcpError),
 					});
 				}
+				assertAuditRollbackIdentity();
 				this.#hasExplicitActiveToolSelectionForContext = previousHasExplicitActiveToolSelectionForContext;
 				this.#explicitMCPToolSelectionForContext = previousExplicitMCPToolSelectionForContext;
 				this.#explicitMCPToolSelectionPersistsForContext = previousExplicitMCPToolSelectionPersistsForContext;
@@ -36315,7 +37117,8 @@ export class AgentSession {
 						reconcileMcpError = reconcileError;
 					}
 				}
-				if (!this.#isDisposed) this.#reconnectToAgent();
+				assertAuditRollbackIdentity();
+				if (!auditRecovery && !this.#isDisposed) this.#reconnectToAgent();
 				const rollbackErrors = [
 					exactRetirementAbortError,
 					sessionRestoreError,
@@ -36331,6 +37134,15 @@ export class AgentSession {
 					}
 					throw new AggregateError([error, rollbackErrors[0]], "Session switch rollback failed");
 				}
+				// A matching transcript is not enough: runtime rollback must also succeed.
+				if (restoredAuditSuccessor && !this.#auditRuntimeNeedsInitialization) {
+					this.#adoptedAuditIdentity = restoredAuditSuccessor;
+					this.#restoreWorkflowGateEmitter(suspendedWorkflowGateEmitter);
+					assertAuditRollbackIdentity();
+					this.#reconnectToAgent();
+					auditRecovery?.onOutcome("successorRestored", restoredAuditSuccessor);
+				}
+				auditRollbackIncomplete = false;
 				ownerShutdownCanDrainResumes = true;
 				if (unavailableDefaultChainMessage) {
 					this.emitNotice(
@@ -36343,36 +37155,51 @@ export class AgentSession {
 				throw error;
 			}
 		} finally {
-			if (ownerShutdownManager && ownerShutdownLease && !ownerShutdownFinalizationDeferred) {
-				if (ownerShutdownTransitionCommitted) {
-					ownerShutdownManager.finishOwnerSubagentShutdown(ownerShutdownLease, "commit");
-				} else {
-					// A pre-mutation flush or snapshot failure can leave the predecessor
-					// live after the Agent event bridge was disconnected. Reconnect before
-					// releasing the lease, which may synchronously start queued resumes.
-					if (!this.#isDisposed) this.#reconnectToAgent();
-					ownerShutdownManager.finishOwnerSubagentShutdown(ownerShutdownLease, "release", {
-						drainResumeQueue: ownerShutdownCanDrainResumes && !this.#isDisposed,
-					});
+			try {
+				if (
+					auditRollbackIncomplete ||
+					auditRecoveryDisplaced() ||
+					(auditRecovery && this.#auditRuntimeNeedsInitialization)
+				) {
+					closeAuditRecoveryAdmission();
 				}
-			}
-			this.#endSessionTransition();
-			if (sessionIdentityCommitted) {
+				if (ownerShutdownManager && ownerShutdownLease && !ownerShutdownFinalizationDeferred) {
+					if (ownerShutdownTransitionCommitted) {
+						ownerShutdownManager.finishOwnerSubagentShutdown(ownerShutdownLease, "commit");
+					} else {
+						// Reconnect before releasing the lease, which may start queued resumes.
+						if (!this.#isDisposed && !this.#sessionAdmissionClosed) this.#reconnectToAgent();
+						ownerShutdownManager.finishOwnerSubagentShutdown(ownerShutdownLease, "release", {
+							drainResumeQueue:
+								ownerShutdownCanDrainResumes && !this.#isDisposed && !this.#sessionAdmissionClosed,
+						});
+					}
+				}
+				// Audit recovery must retain ownership until its last notification returns.
+				if (!auditRecovery) this.#endSessionTransition();
 				// Committed-switch listeners rebind controllers from the successor file. A
 				// same-file reload that replaced the logical identity still publishes the new
 				// identity, but #rebindSwitchedSessionMode does not run for it, so the
 				// listeners would detach the live mode. Pair them with that rebind.
-				const committedSwitchListeners = differentSessionCommitted
-					? [...this.#committedSessionSwitchListeners]
-					: [];
-				for (const listener of committedSwitchListeners) {
+				if (sessionIdentityCommitted) {
+					this.#assertAdoptedAuditOwner();
+					if (differentSessionCommitted) {
+						await this.#notifyCommittedSwitchListeners(
+							auditRecovery ? () => this.#assertAdoptedAuditOwner() : undefined,
+						);
+					}
+					this.#assertAdoptedAuditOwner();
+					await this.notifySessionIdentityChanged();
+				}
+			} finally {
+				if (auditRecovery) {
 					try {
-						await listener();
-					} catch (error) {
-						logger.warn("Committed session switch listener failed", { error: String(error) });
+						this.#assertAdoptedAuditOwner();
+					} finally {
+						this.#adoptedAuditIdentity = undefined;
+						this.#endSessionTransition();
 					}
 				}
-				await this.notifySessionIdentityChanged();
 			}
 		}
 	}
@@ -36447,6 +37274,7 @@ export class AgentSession {
 					throw new Error("Exact MCP control retirement changed before session adoption");
 				this.#commitPreparedSessionWithExactMcpBoundary(prepared);
 				this.#commitSessionTransition();
+				this.#dropCopiedRestartSeedMessages();
 				this.#retirePredecessorAwaitedWork();
 				await exactRetirement?.commit();
 			} catch (error) {
@@ -36798,7 +37626,15 @@ export class AgentSession {
 				oldLeafId,
 				targetId,
 			);
-			const entriesToSummarize = this.#withoutEphemeralCustomMessageEntries(collectedEntriesToSummarize);
+			const entriesToSummarize = this.sessionManager.filterUnprojectableRestartSeeds(
+				this.#withoutEphemeralCustomMessageEntries(collectedEntriesToSummarize).map(entry =>
+					entry.type === "custom_message" &&
+					entry.customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE &&
+					entry.evictedContent !== undefined
+						? (this.sessionManager.getEntryForFidelity(entry.id) ?? entry)
+						: entry,
+				),
+			);
 
 			// Prepare event data
 			const preparation: TreePreparation = {
@@ -37685,6 +38521,12 @@ export class AgentSession {
 		messageRole: string,
 	): void {
 		for (const msg of returned) {
+			if (msg.customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE) {
+				logger.warn("Dropped a before_agent_start message of a type reserved for restart from audit", {
+					customType: msg.customType,
+				});
+				continue;
+			}
 			target.push({
 				role: "custom",
 				customType: msg.customType,

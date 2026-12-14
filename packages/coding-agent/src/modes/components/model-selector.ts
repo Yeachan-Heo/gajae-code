@@ -57,6 +57,7 @@ import {
 	requiresExplicitThinkingChoice,
 } from "../../config/model-registry";
 import {
+	findInitialModel,
 	formatModelSelectorValue,
 	resolveConfiguredModelPatterns,
 	resolveModelChainWithAuth,
@@ -79,6 +80,7 @@ import {
 } from "../../thinking";
 import { getTabBarTheme } from "../shared";
 import { DynamicBorder } from "./dynamic-border";
+import { ModelRoleEditor } from "./model-role-editor";
 import type { SmartRoutingIntent } from "./smart-routing-panel";
 import { SmartRoutingPanelComponent } from "./smart-routing-panel";
 
@@ -585,6 +587,8 @@ export class ModelSelectorComponent extends Container {
 	// Preset landing state
 	#viewMode: ModelSelectorViewMode = "presets";
 	#presetCursor: number = 0;
+	#roleEditor?: ModelRoleEditor;
+	#roleRate: (model: Model) => number | null;
 	#expandedPresetProviderId?: string;
 	#previewProfileName?: string;
 	#presetScopeMenuOpen: boolean = false;
@@ -624,6 +628,7 @@ export class ModelSelectorComponent extends Container {
 			/** Use layout only when mounted outside the viewport-anchor transcript subtree. */
 			renderScope?: "full" | "layout";
 			temporaryOnly?: boolean;
+			roleRate?: (model: Model) => number | null;
 			initialSearchInput?: string;
 			sessionId?: string;
 			isFastForProvider?: (provider?: string, supportsServiceTier?: boolean) => boolean;
@@ -653,6 +658,7 @@ export class ModelSelectorComponent extends Container {
 		this.#onSelectCallback = onSelect;
 		this.#onCancelCallback = onCancel;
 		this.#temporaryOnly = options?.temporaryOnly ?? false;
+		this.#roleRate = options?.roleRate ?? (() => null);
 		this.#authSessionId = options?.sessionId;
 		this.#smartRoutingPreviewBuilder = options?.smartRoutingPreview;
 		this.#smartRoutingDiscardPreview = options?.smartRoutingDiscardPreview;
@@ -2158,7 +2164,7 @@ export class ModelSelectorComponent extends Container {
 		this.#headerContainer.clear();
 		this.#tabBar = null;
 		this.#listContainer.clear();
-		this.#headerContainer.addChild(new Text(theme.fg("accent", "Model presets"), 0, 0));
+		this.#headerContainer.addChild(new Text(theme.fg("accent", "Model presets · R Roles & retries"), 0, 0));
 		for (const line of this.#formatCurrentSessionLines()) {
 			this.#headerContainer.addChild(new Text(line, 0, 0));
 		}
@@ -2602,6 +2608,7 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	render(width: number): string[] {
+		if (this.#roleEditor) return this.#roleEditor.render(width);
 		// The service does not notify the TUI: observe shared invalidation on the next render.
 		if (this.#viewMode === "presets" && this.#smartRoutingUnknown() && !this.#smartRoutingStateUnknown) {
 			this.#smartRoutingStateUnknown = true;
@@ -2611,6 +2618,11 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	handleInput(keyData: string): void {
+		if (this.#roleEditor) {
+			this.#roleEditor.handleInput(keyData);
+			this.#requestRender();
+			return;
+		}
 		if (this.#viewMode === "smart-routing") {
 			if (this.#smartRoutingPanel) {
 				this.#smartRoutingPanel.handleInput(keyData);
@@ -2691,7 +2703,55 @@ export class ModelSelectorComponent extends Container {
 		this.#filterModels(this.#searchInput.getValue());
 	}
 
+	#openRoles(): void {
+		const available = () => {
+			try {
+				const models = this.#modelRegistry.getAvailable(this.#authSessionId);
+				return this.#scopedModels.length
+					? this.#scopedModels
+							.map(item => item.model)
+							.filter(model => models.some(candidate => modelsAreEqual(candidate, model)))
+					: models;
+			} catch {
+				return [];
+			}
+		};
+		const editor = new ModelRoleEditor(
+			this.#settings,
+			available,
+			undefined,
+			getSelectableThinkingLevels,
+			this.#roleRate,
+			saved => {
+				if (this.#disposed) return;
+				this.#roleEditor = undefined;
+				if (saved) this.#rebuildRoleModels();
+				this.#renderPresetLanding();
+				this.#requestRender();
+			},
+			() => this.#requestRender(),
+		);
+		this.#roleEditor = editor;
+		this.#requestRender();
+		const textModels = available().filter(model => !model.output || model.output.includes("text"));
+		void findInitialModel({
+			modelRegistry: { getAvailable: () => textModels },
+			scopedModels: this.#scopedModels.length
+				? textModels.map(model => ({ model, explicitThinkingLevel: false }))
+				: [],
+			isContinuing: false,
+		}).then(result => {
+			if (this.#roleEditor !== editor || this.#disposed) return;
+			editor.setAuto(result.model);
+			this.#requestRender();
+		});
+	}
+
 	#handlePresetLandingInput(keyData: string): void {
+		if (keyData === "R" && !this.#previewProfileName && !this.#temporaryOnly) {
+			this.#openRoles();
+			return;
+		}
 		if (keyData === "d" || keyData === "D") {
 			if (this.#previewProfileName) {
 				this.#presetScopeMenuOpen = true;

@@ -8,6 +8,7 @@ import {
 	type StreamFn,
 	setAgentTerminalOwnerContext,
 } from "@gajae-code/agent-core";
+import * as compactionModule from "@gajae-code/agent-core/compaction";
 
 import type { AssistantMessage, Model, StopReason } from "@gajae-code/ai";
 
@@ -18,6 +19,9 @@ import { Settings } from "@gajae-code/coding-agent/config/settings";
 import * as pythonExecutor from "@gajae-code/coding-agent/eval/py/executor";
 import { loadExtensions } from "@gajae-code/coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@gajae-code/coding-agent/extensibility/extensions/runner";
+import type { ExtensionUIContext } from "@gajae-code/coding-agent/extensibility/extensions/types";
+import { ExtensionUiController } from "@gajae-code/coding-agent/modes/controllers/extension-ui-controller";
+import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/types";
 import { createSdkOperatorControls } from "@gajae-code/coding-agent/sdk/operator-controls";
 import type { AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-session";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
@@ -26,6 +30,7 @@ import { convertToLlm } from "@gajae-code/coding-agent/session/messages";
 import { getLatestCompactionEntry, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { getProjectAgentDir, hookFetch, TempDir } from "@gajae-code/utils";
 import * as z from "zod/v4";
+import { createSdkRunCapability } from "../src/sdk/host/sdk-run-capability";
 
 /**
  * Reproduction for issue #2035: threshold auto-compaction used to run only at
@@ -515,6 +520,256 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 			backend.mockRestore();
 			compaction.mockRestore();
 		}
+	});
+
+	function captureTerminal() {
+		const showError = vi.fn();
+		const addToHistory = vi.fn();
+		const addMessageToChat = vi.fn();
+		const updatePendingMessagesDisplay = vi.fn();
+		const optimisticInjectedSignatures = new Map<string, number>();
+		const controller = new ExtensionUiController({
+			session,
+			showError,
+			editor: { addToHistory },
+			addMessageToChat,
+			optimisticInjectedSignatures,
+			updatePendingMessagesDisplay,
+			ui: { requestRender: () => {} },
+		} as unknown as InteractiveModeContext);
+		const initialize = vi.spyOn(session.extensionRunner!, "initialize");
+		controller.initializeHookRunner({} as ExtensionUIContext, false);
+		const [actions] = initialize.mock.calls[0];
+		initialize.mockRestore();
+		return {
+			actions,
+			showError,
+			addToHistory,
+			addMessageToChat,
+			optimisticInjectedSignatures,
+			updatePendingMessagesDisplay,
+		};
+	}
+
+	it("renders an accepted SDK prompt before message_start and only refreshes pending input for a steer", async () => {
+		const { actions, showError, addToHistory, addMessageToChat, updatePendingMessagesDisplay } = captureTerminal();
+		let chatCountAtStart: number | undefined;
+		session.subscribe(event => {
+			if (event.type === "message_start" && event.message.role === "user")
+				chatCountAtStart ??= addMessageToChat.mock.calls.length;
+		});
+		const gate = Promise.withResolvers<void>();
+		toolExecutionGate = gate.promise;
+		let started = false;
+		onToolExecutionStart = () => {
+			started = true;
+		};
+		responder = call =>
+			call === 1
+				? toolCallTurn(5_000)
+				: assistant({
+						content: [{ type: "text", text: "done" }],
+						totalTokens: 5_000,
+						stopReason: "stop",
+					});
+		const options = {
+			sdkRunCapability: createSdkRunCapability("prompt"),
+			onPreflightAcceptCommit: vi.fn(async () => {}),
+		};
+		const run = actions.sendUserMessage("prompt", options);
+		try {
+			await waitFor(() => started);
+			expect(chatCountAtStart).toBe(1);
+			expect(options.onPreflightAcceptCommit).toHaveBeenCalledTimes(1);
+			const steer = { sdkRunCapability: createSdkRunCapability("steer"), deliverAs: "steer" as const };
+			await actions.sendUserMessage("steer", steer);
+			expect(updatePendingMessagesDisplay).toHaveBeenCalledTimes(1);
+		} finally {
+			gate.resolve();
+			await run;
+		}
+		expect(addToHistory.mock.calls).toEqual([["prompt"], ["steer"]]);
+		expect(addMessageToChat).toHaveBeenCalledTimes(1);
+		expect(showError).not.toHaveBeenCalled();
+	});
+
+	it("does not echo an SDK prompt overtaken by idle compaction while awaiting model selection", async () => {
+		await preseed();
+		const { actions, showError, addToHistory, addMessageToChat, optimisticInjectedSignatures } = captureTerminal();
+		const waiting = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const selection = session
+			.setDefaultModelSelection(model, undefined, {
+				onBeforeMutationAdmissionForTests: async () => {
+					waiting.resolve();
+					await release.promise;
+					throw new Error("stop selection before mutation");
+				},
+			})
+			.catch(error => error);
+		await waiting.promise;
+		const options = { sdkRunCapability: createSdkRunCapability("remote"), onPreflightAccepted: vi.fn() };
+		const sent = Promise.resolve(actions.sendUserMessage("remote", options)).catch(error => error);
+		const maintenance = session.runIdleCompaction();
+		release.resolve();
+		const [result, selectionError] = await Promise.all([sent, selection, maintenance]);
+		expect(selectionError.message).toBe("stop selection before mutation");
+		expect(result).toMatchObject({
+			code: "busy",
+			message: "Cannot submit work while auto-compaction is in progress.",
+		});
+		expect(options.onPreflightAccepted).not.toHaveBeenCalled();
+		expect(showError).not.toHaveBeenCalled();
+		expect(addToHistory).not.toHaveBeenCalled();
+		expect(addMessageToChat).not.toHaveBeenCalled();
+		expect(optimisticInjectedSignatures.size).toBe(0);
+		expect(session.queuedMessageCount).toBe(0);
+	});
+
+	it("keeps the refusal silent when idle compaction finishes inside SDK steer preflight", async () => {
+		await preseed();
+		const { actions, showError, addToHistory, updatePendingMessagesDisplay } = captureTerminal();
+		const options = {
+			deliverAs: "steer" as const,
+			sdkRunCapability: createSdkRunCapability("steer"),
+			onPreflightAcceptCommit: () => session.runIdleCompaction(),
+		};
+		await expect(Promise.resolve(actions.sendUserMessage("remote", options))).rejects.toMatchObject({ code: "busy" });
+		expect(compactionReasons()).toEqual(["idle"]);
+		expect(showError).not.toHaveBeenCalled();
+		expect(addToHistory).not.toHaveBeenCalled();
+		expect(updatePendingMessagesDisplay).not.toHaveBeenCalled();
+		expect(session.queuedMessageCount).toBe(0);
+	});
+
+	for (const automatic of [true, false]) {
+		it(`preserves the first ${automatic ? "automatic" : "manual"} handoff refusal across compaction in SDK preflight`, async () => {
+			await preseed();
+			const { actions, showError, addToHistory, updatePendingMessagesDisplay } = captureTerminal();
+			// Exercise both real transitions, replacing only the handoff model call.
+			const generate = vi.spyOn(compactionModule, "generateHandoff").mockResolvedValue("");
+			try {
+				if (automatic) session.settings.set("compaction.strategy", "handoff");
+				const options = {
+					deliverAs: "steer" as const,
+					sdkRunCapability: createSdkRunCapability("steer"),
+					onPreflightAcceptCommit: async () => {
+						if (!automatic) await session.handoff();
+						await session.runIdleCompaction();
+					},
+				};
+				const message = "Cannot submit queued input while a session state transition is in progress.";
+				await expect(Promise.resolve(actions.sendUserMessage("remote", options))).rejects.toMatchObject({
+					code: "busy",
+					message,
+				});
+				expect(generate).toHaveBeenCalledTimes(1);
+				expect(events.find(event => event.type === "auto_compaction_end")).toMatchObject({
+					action: "context-full",
+					aborted: false,
+				});
+				if (automatic) expect(showError).not.toHaveBeenCalled();
+				else expect(showError).toHaveBeenCalledWith(`Extension sendUserMessage failed: ${message}`);
+				expect(addToHistory).not.toHaveBeenCalled();
+				expect(updatePendingMessagesDisplay).not.toHaveBeenCalled();
+				expect(session.queuedMessageCount).toBe(0);
+			} finally {
+				generate.mockRestore();
+			}
+		});
+	}
+
+	it("keeps an SDK refusal silent when idle compaction overtakes delegation recovery", async () => {
+		await preseed();
+		const { actions, showError, addToHistory, addMessageToChat } = captureTerminal();
+		const recovering = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const refresh = vi
+			.spyOn(session, "refreshBaseSystemPrompt")
+			.mockRejectedValueOnce(new Error("initial sync failed"))
+			.mockImplementationOnce(() => {
+				recovering.resolve();
+				return release.promise;
+			});
+		try {
+			await expect(session.syncEagerDelegation()).rejects.toThrow("initial sync failed");
+			const options = { sdkRunCapability: createSdkRunCapability("prompt"), onPreflightAccepted: vi.fn() };
+			const send = Promise.resolve(actions.sendUserMessage("remote", options)).catch(error => error);
+			await recovering.promise;
+			const maintenance = session.runIdleCompaction();
+			release.resolve();
+			const [refusal] = await Promise.all([send, maintenance]);
+			expect(refusal).toMatchObject({ code: "busy" });
+			expect(compactionReasons()).toEqual(["idle"]);
+			expect(showError).not.toHaveBeenCalled();
+			expect(options.onPreflightAccepted).not.toHaveBeenCalled();
+			expect(addToHistory).not.toHaveBeenCalled();
+			expect(addMessageToChat).not.toHaveBeenCalled();
+			expect(streamCallCount).toBe(0);
+		} finally {
+			release.resolve();
+			refresh.mockRestore();
+		}
+	});
+
+	for (const autoTriggered of [true, false]) {
+		it(`keeps SDK handoff refusals ${autoTriggered ? "silent for automatic" : "visible for manual"} handoff`, async () => {
+			await preseed();
+			const { actions, showError, addToHistory, addMessageToChat } = captureTerminal();
+			const key = Promise.withResolvers<string | undefined>();
+			const probe = vi.spyOn(modelRegistry, "getApiKey").mockImplementationOnce(() => key.promise);
+			const handoff = session.handoff(undefined, { autoTriggered });
+			try {
+				const options = { sdkRunCapability: createSdkRunCapability("remote"), onPreflightAccepted: vi.fn() };
+				const message = "Cannot submit work while handoff is in progress.";
+				await expect(Promise.resolve(actions.sendUserMessage("remote", options))).rejects.toMatchObject({
+					code: "busy",
+					message,
+				});
+				if (autoTriggered) {
+					expect(showError).not.toHaveBeenCalled();
+					expect(addToHistory).not.toHaveBeenCalled();
+					expect(addMessageToChat).not.toHaveBeenCalled();
+				} else {
+					expect(showError).toHaveBeenCalledWith(`Extension sendUserMessage failed: ${message}`);
+				}
+				expect(session.queuedMessageCount).toBe(0);
+			} finally {
+				key.resolve(undefined);
+				probe.mockRestore();
+				await expect(handoff).rejects.toThrow("No API key");
+			}
+		});
+	}
+
+	it("returns auto-compaction refusals to SDK senders without echoing them into the receiving terminal", async () => {
+		await preseed();
+		const { actions, showError, addToHistory } = captureTerminal();
+		const results: Promise<unknown>[] = [];
+		session.subscribe(event => {
+			if (event.type !== "auto_compaction_start") return;
+			for (const deliverAs of ["steer", "followUp", undefined] as const) {
+				const options = { deliverAs, sdkRunCapability: createSdkRunCapability(`remote:${deliverAs}`) };
+				results.push(Promise.resolve(actions.sendUserMessage("remote", options)).catch(error => error));
+			}
+		});
+		responder = call =>
+			call === 1
+				? toolCallTurn(THRESHOLD + 80_000)
+				: assistant({ content: [{ type: "text", text: "done" }], totalTokens: 5_000, stopReason: "stop" });
+		await session.prompt("go");
+		await session.waitForIdle();
+		expect(results).toHaveLength(3);
+		for (const result of await Promise.all(results)) {
+			expect(result).toMatchObject({
+				code: "busy",
+				message: "Cannot submit work while auto-compaction is in progress.",
+			});
+		}
+		expect(showError).not.toHaveBeenCalled();
+		expect(addToHistory).not.toHaveBeenCalled();
+		expect(session.queuedMessageCount).toBe(0);
+		expect(streamCallCount).toBe(2);
 	});
 
 	it("runs threshold maintenance mid-loop and resumes without a provider overflow", async () => {
