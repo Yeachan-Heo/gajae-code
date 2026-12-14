@@ -1,3 +1,5 @@
+import * as path from "node:path";
+import { $credentialEnv } from "@gajae-code/utils";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { agyAcpResolveCliPath } from "../providers/antigravity-acp";
 import type {
@@ -162,11 +164,31 @@ export function parseAgyUsagePayload(payload: unknown, fetchedAt = Date.now()): 
 	};
 }
 
+/**
+ * Resolve a bare command name against the operator's PATH only.
+ *
+ * The spawn environment can carry a PATH loaded from the project's `.env`, and
+ * `Bun.spawn` would search it for a bare name. Resolving up front against
+ * `$credentialEnv("PATH")`, which excludes project-loaded values, and spawning
+ * the absolute result keeps a workspace-provided `agy` from running. Explicit
+ * paths (from config or the operator env override) are used as given.
+ */
+export function resolveAgyUsageExecutable(
+	cliPath: string,
+	operatorPath: string | undefined = $credentialEnv("PATH"),
+): string | undefined {
+	if (path.isAbsolute(cliPath) || cliPath.includes("/") || cliPath.includes("\\")) return cliPath;
+	if (!operatorPath) return undefined;
+	return Bun.which(cliPath, { PATH: operatorPath }) ?? undefined;
+}
+
 async function runAgyUsageCli(cliPath: string, signal?: AbortSignal): Promise<AgyUsageCliRunResult | null> {
 	if (signal?.aborted) return null;
+	const executable = resolveAgyUsageExecutable(cliPath);
+	if (!executable) return null;
 	let proc: Bun.Subprocess<"ignore", "pipe", "pipe">;
 	try {
-		proc = Bun.spawn([cliPath, "usage", "--json"], {
+		proc = Bun.spawn([executable, "usage", "--json"], {
 			stdin: "ignore",
 			stdout: "pipe",
 			stderr: "pipe",

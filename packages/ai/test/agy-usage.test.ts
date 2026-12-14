@@ -1,6 +1,15 @@
 import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { TempDir } from "@gajae-code/utils";
 import { usageLimitSchema, usageReportSchema } from "../src/usage";
-import { type AgyUsageCliRunner, agyUsageProvider, fetchAgyUsage, parseAgyUsagePayload } from "../src/usage/agy";
+import {
+	type AgyUsageCliRunner,
+	agyUsageProvider,
+	fetchAgyUsage,
+	parseAgyUsagePayload,
+	resolveAgyUsageExecutable,
+} from "../src/usage/agy";
 
 const NOW = 1_797_200_000_000;
 
@@ -135,5 +144,26 @@ describe("agy CLI usage provider", () => {
 
 		expect(agyUsageProvider.supports?.(params)).toBe(true);
 		expect(agyUsageProvider.supports?.({ ...params, provider: "openai" })).toBe(false);
+	});
+
+	it("resolves a bare agy command only on the operator PATH", () => {
+		const operatorDir = TempDir.createSync("@agy-usage-operator-");
+		const projectDir = TempDir.createSync("@agy-usage-project-");
+		try {
+			const operatorAgy = path.join(operatorDir.path(), "agy");
+			fs.writeFileSync(operatorAgy, "#!/bin/sh\n", { mode: 0o755 });
+			fs.writeFileSync(path.join(projectDir.path(), "agy"), "#!/bin/sh\n", { mode: 0o755 });
+
+			expect(resolveAgyUsageExecutable("agy", operatorDir.path())).toBe(operatorAgy);
+			// A binary that exists only on a project-loaded PATH is never selected.
+			expect(resolveAgyUsageExecutable("agy", path.join(operatorDir.path(), "missing"))).toBeUndefined();
+			expect(resolveAgyUsageExecutable("agy", "")).toBeUndefined();
+			// Explicit paths from config or the operator override pass through unchanged.
+			const explicit = path.join(projectDir.path(), "agy");
+			expect(resolveAgyUsageExecutable(explicit, operatorDir.path())).toBe(explicit);
+		} finally {
+			operatorDir.removeSync();
+			projectDir.removeSync();
+		}
 	});
 });

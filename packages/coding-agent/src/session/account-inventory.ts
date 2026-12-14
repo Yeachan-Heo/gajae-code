@@ -511,32 +511,37 @@ function addSyntheticRows(
 		// External credentialless CLI provider (`agy`): surface a cache-only row
 		// whenever `agy` models are available, without probing during snapshot builds.
 		if (provider === "agy" && !runtime && !config && !env && !rows.some(row => row.provider === "agy")) {
-			const safeUsage = redactUsageCache(sourceUsage(authStorage, "agy", "runtime"));
-			rows.push({
-				id: sourceId("agy", "runtime"),
-				provider: "agy",
-				credentialKind: "oauth",
-				source: "runtime",
-				sourceLabel: "external CLI",
-				identityLabel: null,
-				disabled: false,
-				disabledCause: null,
-				health: sourceHealth(authStorage, "agy", "runtime"),
-				...(safeUsage ? { usage: safeUsage } : {}),
-				capabilities: {
-					canCheck: true,
-					canPin: false,
-					canRemove: false,
-					hasCachedUsage: safeUsage !== undefined,
-				},
-				routing: {
-					active: false,
-					selected: true,
-					marker: "selected",
-				},
-			});
+			rows.push(agyExternalCliRow(authStorage));
 		}
 	}
+}
+
+/** Cache-only row for the `agy` CLI, which signs in outside GJC and has no stored credential. */
+function agyExternalCliRow(authStorage: AuthStorage): AccountInventoryRow {
+	const safeUsage = redactUsageCache(sourceUsage(authStorage, "agy", "runtime"));
+	return {
+		id: sourceId("agy", "runtime"),
+		provider: "agy",
+		credentialKind: "oauth",
+		source: "runtime",
+		sourceLabel: "external CLI",
+		identityLabel: null,
+		disabled: false,
+		disabledCause: null,
+		health: sourceHealth(authStorage, "agy", "runtime"),
+		...(safeUsage ? { usage: safeUsage } : {}),
+		capabilities: {
+			canCheck: true,
+			canPin: false,
+			canRemove: false,
+			hasCachedUsage: safeUsage !== undefined,
+		},
+		routing: {
+			active: false,
+			selected: true,
+			marker: "selected",
+		},
+	};
 }
 
 /** Build a redacted, cache-only account snapshot. This function never probes. */
@@ -599,6 +604,12 @@ export async function checkAccountInventory(input: AccountInventoryInput): Promi
 	const rows = input.provider ? fullSnapshot.rows.filter(row => row.provider === input.provider) : fullSnapshot.rows;
 	const snapshot: AccountInventorySnapshot = { ...fullSnapshot, rows };
 	const authStorage = input.authStorage;
+	// The snapshot lists `agy` only once its models are discovered. An explicit
+	// `agy` check must still reach the CLI, which is how a signed-in user with an
+	// empty model cache confirms the account works.
+	if (input.provider === "agy" && !rows.some(row => row.provider === "agy")) {
+		rows.push(agyExternalCliRow(authStorage));
+	}
 	const authStorageOwner = input.modelRegistry?.getAuthStorageOwner?.();
 	applyStoredCheck(
 		rows,
