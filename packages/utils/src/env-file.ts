@@ -429,6 +429,76 @@ function selectingMode(name: "BUN_ENV" | "NODE_ENV", live: string | undefined): 
 }
 
 /**
+ * Names the checkout that `gjc --tmux --worktree` was launched from, for the gjc in the pane. That
+ * one starts in the worktree, which usually has no `.env`, and the tmux server does not carry the
+ * values. Only a path is passed, so no value appears on a command line or in the server.
+ */
+export const TMUX_LAUNCH_PROJECT_ENV = "GJC_TMUX_LAUNCH_PROJECT";
+
+/** The variable that tells a gjc started in `worktree` to read the `.env` of `launchDir` too. */
+export function tmuxLaunchProjectEnv(worktree: string, launchDir: string): Record<string, string> {
+	return { [TMUX_LAUNCH_PROJECT_ENV]: JSON.stringify([worktree, launchDir]) };
+}
+
+/** The worktree and the checkout it was launched from, if this process was started for that pair. */
+const launchProject = readLaunchProject();
+
+function readLaunchProject(): { worktree: string; launchDir: string } | undefined {
+	const raw = process.env[TMUX_LAUNCH_PROJECT_ENV];
+	if (raw === undefined) return undefined;
+	// A process started from here serves its own directory.
+	delete process.env[TMUX_LAUNCH_PROJECT_ENV];
+	try {
+		const cwd = process.cwd();
+		const [worktree, launchDir]: unknown[] = JSON.parse(raw);
+		if (typeof worktree !== "string" || typeof launchDir !== "string" || !path.isAbsolute(launchDir))
+			return undefined;
+		// Inherited past the pane, for example by a command that changes directory.
+		if (fs.realpathSync(worktree) !== fs.realpathSync(cwd)) return undefined;
+		if (anyDotenvDeclares(cwd, TMUX_LAUNCH_PROJECT_ENV)) return undefined;
+		return { worktree: cwd, launchDir };
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Whether a `.env` file of any mode in `dir` declares `name`. Only the launcher may set the variable.
+ * The supervisor in the pane and its child can differ in `NODE_ENV` and must get the same answer, or
+ * the child would take the values that the supervisor installed for exported ones.
+ */
+function anyDotenvDeclares(dir: string, name: string): boolean {
+	const key = canonicalEnvKey(name);
+	return fs
+		.readdirSync(dir)
+		.filter(file => /^\.env(\.|$)/i.test(file))
+		.some(file => {
+			// What cannot be read here was not loaded by Bun either.
+			const { content = "" } = readEnvFile(path.join(dir, file));
+			return bunDeclarations(content).has(key) || lineDeclarations(content).has(key);
+		});
+}
+
+/** The checkout whose `.env` applies to this process besides the one in its own directory. */
+export function launchProjectDir(): string | undefined {
+	return launchProject?.launchDir;
+}
+
+/** The directories whose `.env` files apply to `cwd`, lowest precedence first. */
+export function projectEnvDirs(cwd: string): string[] {
+	return launchProject && cwd === launchProject.worktree ? [cwd, launchProject.launchDir] : [cwd];
+}
+
+/** The sources of every directory that applies to `cwd`. What `env.ts` installs comes first, as it decides a tie. */
+function projectDotenvSources(cwd: string, maxFileBytes?: number): DotenvLayers[] {
+	const dirs = projectEnvDirs(cwd).reverse();
+	// One directory's `NODE_ENV` also selected the files of the other, in this process or in the
+	// supervisor that started it, so a directory's own declarations do not tell which modes applied.
+	const sources = dirs.map(dir => directoryDotenvSources(dir, maxFileBytes, dirs.length > 1));
+	return [...sources.flatMap(([installed]) => installed ?? []), ...sources.flatMap(([, ...others]) => others)];
+}
+
+/**
  * Every declaration set that may be the source of a project value in this process.
  *
  * A value can arrive through Bun's autoload or through `env.ts`, which read the
@@ -436,9 +506,10 @@ function selectingMode(name: "BUN_ENV" | "NODE_ENV", live: string | undefined): 
  * layer has assigned `NODE_ENV` or `BUN_ENV`, so a mode variable the project
  * itself declares may have been unset at that point. A mode that only a user or
  * agent dotenv installed came too late to choose any. The first entry is what
- * `env.ts` loads for the current `NODE_ENV`.
+ * `env.ts` loads for the current `NODE_ENV`. `modeMayDiffer` counts the unset mode as
+ * possible also where `cwd` declares no mode variable.
  */
-function projectDotenvSources(cwd: string, maxFileBytes?: number): DotenvLayers[] {
+function directoryDotenvSources(cwd: string, maxFileBytes?: number, modeMayDiffer = false): DotenvLayers[] {
 	const files = new Map<string, Record<"bun" | "line", DotenvLayers>>();
 	const readFile = (file: string): Record<"bun" | "line", DotenvLayers> => {
 		let parsed = files.get(file);
@@ -470,6 +541,7 @@ function projectDotenvSources(cwd: string, maxFileBytes?: number): DotenvLayers[
 		const live = selectingMode(name, process.env[name]);
 		const declaration = source.declared.get(canonicalEnvKey(name));
 		const supplied =
+			modeMayDiffer ||
 			source.incomplete ||
 			(declaration !== undefined &&
 				(declaration.dynamic || declaration.value === live || declaration.value === startup));

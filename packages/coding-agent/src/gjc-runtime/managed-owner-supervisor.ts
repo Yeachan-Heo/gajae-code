@@ -2,6 +2,7 @@ import * as crypto from "node:crypto";
 import * as os from "node:os";
 import * as path from "node:path";
 import { verifyOwnerOnlyPathSecurity } from "@gajae-code/natives";
+import { launchProjectDir, tmuxLaunchProjectEnv } from "@gajae-code/utils/env-file";
 import { nativeProcessBindings } from "@gajae-code/utils/native-process";
 import { MACOS_MALLOC_ENV_VARS } from "../cli/malloc-env-guard";
 import {
@@ -213,7 +214,13 @@ async function superviseManagedOwner(command: string[]): Promise<void> {
 		};
 		await writeDurableExclusive(lifecyclePaths(stateDir, sessionId, generation).supervisorIndexFile, index);
 	}
-	const childEnvironment: NodeJS.ProcessEnv = { ...process.env, [MANAGED_OWNER_CHILD_TOKEN_ENV]: childToken };
+	const launchDir = launchProjectDir();
+	const childEnvironment: NodeJS.ProcessEnv = {
+		...process.env,
+		// Loading the `.env` files consumed it. Without it, the child would take the values for exported ones.
+		...(launchDir ? tmuxLaunchProjectEnv(process.cwd(), launchDir) : {}),
+		[MANAGED_OWNER_CHILD_TOKEN_ENV]: childToken,
+	};
 	delete childEnvironment[MANAGED_OWNER_REDACT_COMMAND_ENV];
 	// The pane started this supervisor without the malloc variables, but the
 	// environment module re-applies a project `.env` to `process.env`. The child

@@ -11,9 +11,11 @@ import {
 	parseEnvFile,
 	parseEnvFileContent,
 	parseShellEnvFile,
+	projectEnvDirs,
 	projectEnvLayerFiles,
 	projectEnvSnapshot,
 	recordUserInstalledEnv,
+	TMUX_LAUNCH_PROJECT_ENV,
 } from "./env-file";
 
 // Re-exported so the public surface of this module is unchanged.
@@ -90,8 +92,8 @@ function loadProjectEnv(): {
 	// projectEnvSnapshot covers this file list, so a loaded value stays project-controlled.
 	const files = projectEnvLayerFiles(nodeEnv);
 	const values: Record<string, string> = {};
-	for (const file of files) {
-		const parsed = parseEnvFile(path.join(cwd, file));
+	for (const file of projectEnvDirs(cwd).flatMap(dir => files.map(name => path.join(dir, name)))) {
+		const parsed = parseEnvFile(file);
 		for (const [rawKey, value] of Object.entries(parsed)) {
 			// Windows environment names are case-insensitive, so the guard lookups
 			// below must see the same key Bun loaded into `process.env`.
@@ -499,6 +501,7 @@ const LAUNCHER_ONLY_ENV_NAMES = [
 	"GJC_TMUX_OWNER_GENERATION",
 	"GJC_TMUX_OWNER_SERVER_KEY",
 	"GJC_TMUX_LAUNCHED",
+	TMUX_LAUNCH_PROJECT_ENV,
 ] as const;
 const launcherOnlyKeys = new Set<string>(LAUNCHER_ONLY_ENV_NAMES.map(canonicalEnvKey));
 
