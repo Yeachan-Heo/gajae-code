@@ -560,6 +560,7 @@ import type {
 	ClientBridgePermissionOutcome,
 	ClientBridgePermissionToolCall,
 } from "./client-bridge";
+import { ContextClearDeliveryError } from "./context-clear";
 import { computeNonMessageTokens } from "./context-estimation";
 import {
 	type ContributionPrepOptions,
@@ -2047,9 +2048,6 @@ interface EphemeralTurnResult {
 	assistantMessage: AssistantMessage;
 	snapshotClearRootId?: string | null;
 }
-
-/** The clear took effect, but publishing one or more held IRC exchanges failed. */
-export class ContextClearDeliveryError extends AggregateError {}
 
 /** Cancellation alone cannot prove that the provider iterator has closed. */
 class BtwTurnCleanupError extends Error {

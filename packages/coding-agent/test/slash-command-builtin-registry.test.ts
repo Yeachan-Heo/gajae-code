@@ -23,6 +23,7 @@ import {
 } from "@gajae-code/coding-agent/slash-commands/builtin-registry";
 import { buildAutoroutingStatusReport } from "@gajae-code/coding-agent/slash-commands/helpers/autorouting-status";
 import { ImageProtocol, TERMINAL } from "@gajae-code/tui";
+import { ContextClearDeliveryError } from "../src/session/context-clear";
 import { SessionHeldError } from "../src/session/session-owner-holder";
 
 const model = (provider: string, id: string): Model =>
@@ -524,6 +525,41 @@ describe("builtin /changelog slash command", () => {
 });
 
 describe("builtin /clear slash command", () => {
+	it("reports a preserved session before a count-only delivery warning in text mode", async () => {
+		const detail = "private IRC exchange body and storage path /private/session.jsonl";
+		const clearContext = vi.fn(async () => {
+			throw new ContextClearDeliveryError([new Error(detail)], `Could not save 1 IRC exchange. ${detail}`);
+		});
+		const output = vi.fn();
+		const runtime = {
+			session: { sessionId: "preserved-session-id", clearContext },
+			output,
+		} as unknown as AcpBuiltinCommandRuntime;
+
+		expect(await executeAcpBuiltinSlashCommand("/clear", runtime)).toEqual({ consumed: true });
+		expect(clearContext).toHaveBeenCalledTimes(1);
+		expect(output.mock.calls).toEqual([
+			["Context cleared. Session preserved: preserved-session-id"],
+			["Warning: Could not save 1 IRC exchange."],
+		]);
+	});
+
+	it("propagates unrelated clear failures without claiming success in text mode", async () => {
+		const failure = new Error("context clear failed before committing");
+		const clearContext = vi.fn(async () => {
+			throw failure;
+		});
+		const output = vi.fn();
+		const runtime = {
+			session: { sessionId: "preserved-session-id", clearContext },
+			output,
+		} as unknown as AcpBuiltinCommandRuntime;
+
+		await expect(executeAcpBuiltinSlashCommand("/clear", runtime)).rejects.toBe(failure);
+		expect(clearContext).toHaveBeenCalledTimes(1);
+		expect(output).not.toHaveBeenCalled();
+	});
+
 	it("dispatches to context clear without starting the /new flow", async () => {
 		const { runtime, handleContextClearCommand, setText } = createClearTuiRuntime();
 
