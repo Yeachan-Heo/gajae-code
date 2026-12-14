@@ -22,6 +22,7 @@ import {
 	isolateCriticForPremiseAudit,
 	loadFreshAuditRecord,
 	parseFreshAuditArgs,
+	parseFreshAuditVerdict,
 	renderFreshAuditMarkdown,
 	runFreshAudit,
 } from "../../src/fresh-audit/audit";
@@ -576,6 +577,31 @@ describe("/fresh-audit runtime", () => {
 			artifact,
 			delta: { evidenceChanged: true, changedSections: ["workspace"], newTraceEntries: 0 },
 		});
+	});
+
+	it.each(["OKAY", "ITERATE", "REJECT"])("loads and reuses a v1 %s without pivot fields", async token => {
+		const audit = await runFreshAudit(ctx.session, { runCritic: recordingRunner().runner });
+		const { reversible_comparison: _comparison, stop_condition: _stop, ...old } = VERDICT;
+		const verdict = { ...old, verdict: token, alternative_strategy: "Keep the historical approach" };
+		const criticOutput = JSON.stringify(verdict);
+		const id = await ctx.sessionManager.saveArtifact(
+			JSON.stringify({ ...audit.record, verdict, criticOutput }),
+			"fresh-audit",
+		);
+		if (id === undefined) throw new Error("Missing legacy record");
+		const artifact = `artifact://${id}`;
+		const record = await loadFreshAuditRecord(ctx.session, artifact);
+		const markdown = renderFreshAuditMarkdown({ record, artifact });
+		expect(markdown).toContain(verdict.alternative_strategy);
+		expect(markdown).not.toContain("Stop condition");
+		if (token !== "OKAY") expect(() => parseFreshAuditVerdict(criticOutput)).toThrow("premise-audit contract");
+		ctx.sessionManager.appendCustomEntry(FRESH_AUDIT_ENTRY_TYPE, {
+			...auditEntries(ctx.session)[0],
+			artifact,
+			verdict: token,
+		});
+		const next = await runFreshAudit(ctx.session, { runCritic: recordingRunner().runner });
+		expect(next.record.bundle.priorAudit).toMatchObject({ artifact, verdict: token });
 	});
 
 	it("labels the evidence hash, not the full bundle hash, as the evidence sha256", async () => {
@@ -1603,6 +1629,9 @@ describe("fresh-audit publication and sharing", () => {
 	let beforeCriticReply: (() => Promise<void>) | undefined;
 	/** Critic replies sent, in order, before the yield. */
 	let criticToolCalls: Array<{ name: string; arguments: Record<string, unknown> }> = [];
+	function queueVerdict(data: FreshAuditVerdict) {
+		criticToolCalls.push({ name: "yield", arguments: { result: { data: JSON.parse(JSON.stringify(data)) } } });
+	}
 	const mock = createMockModel({
 		provider,
 		id,
@@ -2774,6 +2803,40 @@ describe("fresh-audit publication and sharing", () => {
 		expect(sent).not.toContain(png);
 		expect(sent).not.toContain('"type":"image"');
 		expect(sent).toContain("Image reading is disabled.");
+	});
+
+	it("shares the unresolved question, not a proposed restart, through the real yield path", async () => {
+		await submit();
+		setThemeInstance(await loadTestTheme());
+		queueVerdict(UNCERTAIN);
+		const tui = view(options => options[0]);
+		await tui.command.handleFreshAuditCommand("");
+		expect(tui.showError).not.toHaveBeenCalled();
+		await ctx.session.prompt("What needs clarification?");
+		const wire = JSON.stringify(mock.calls.at(-1)?.context.messages);
+		expect(wire).toContain(UNCERTAIN.clarifying_question!);
+		expect(wire).toContain("Ask the user");
+		expect(wire).not.toContain("**Alternative strategy**");
+	});
+
+	it("accepts OKAY advice but reports an incomplete pivot after real yield without publishing it", async () => {
+		await submit();
+		setThemeInstance(await loadTestTheme());
+		queueVerdict({
+			...VERDICT,
+			verdict: "OKAY",
+			alternative_strategy: "Keep going",
+			reversible_comparison: undefined,
+			stop_condition: undefined,
+		});
+		const result = await runFreshAudit(ctx.session);
+		expect(renderFreshAuditMarkdown(result)).toContain("Keep going");
+		queueVerdict({ ...VERDICT, stop_condition: undefined });
+		const tui = view(options => options[0]);
+		await tui.command.handleFreshAuditCommand("");
+		expect(tui.showError).toHaveBeenCalledWith(expect.stringContaining("premise-audit contract"));
+		expect(tui.showHookSelector).not.toHaveBeenCalled();
+		expect(auditEntries(ctx.session)).toHaveLength(1);
 	});
 
 	it("shares only by explicit choice, displays the verdict, and excludes it from the next audit evidence", async () => {

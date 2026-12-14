@@ -227,8 +227,8 @@ export function parseFreshAuditVerdict(output: string): FreshAuditVerdict {
 	) {
 		throw new Error("Fresh audit critic output does not match the premise-audit contract.");
 	}
-	// JTD optional properties cannot express requirements conditional on a token.
-	// Enforce them for new yields only; historical v1 artifacts predate these fields.
+	// Keep a flat yield schema across providers. Check decision-specific content
+	// after yield, before publication; OKAY may include advice without a pivot.
 	const uncertain = value.verdict === "INSUFFICIENT_EVIDENCE";
 	const pivot = value.verdict === "ITERATE" || value.verdict === "REJECT";
 	const fits = (field: unknown, required: boolean) =>
@@ -238,7 +238,7 @@ export function parseFreshAuditVerdict(output: string): FreshAuditVerdict {
 		!fits(value.clarifying_question, uncertain) ||
 		!fits(value.reversible_comparison, pivot) ||
 		!fits(value.stop_condition, pivot) ||
-		!fits(value.alternative_strategy, pivot)
+		(value.verdict !== "OKAY" && !fits(value.alternative_strategy, pivot))
 	) {
 		throw new Error("Fresh audit critic output does not match the premise-audit contract.");
 	}
@@ -792,7 +792,7 @@ export function renderFreshAuditMarkdown(result: FreshAuditResult): string {
 			"**Clarifying question**",
 			verdict.clarifying_question!,
 			"",
-			"Resolve this question before changing strategy or restarting from this audit.",
+			"Ask the user before changing strategy or restarting from this audit. Do not infer the answer.",
 		);
 	} else {
 		lines.push("**Alternative strategy**", verdict.alternative_strategy || "None");
