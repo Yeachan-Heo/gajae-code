@@ -5346,6 +5346,7 @@ export class AgentSession {
 	#terminalLineageSecret = crypto.randomUUID();
 	#promptGeneration = 0;
 	#promptPreflightAbortController = new AbortController();
+	#skillWaitAbortController = new AbortController();
 	#promptPreflightCancellationGeneration = 0;
 
 	#providerSessionState = new Map<string, ProviderSessionState>();
@@ -17190,6 +17191,9 @@ export class AgentSession {
 	}
 
 	#cancelSkillWaits(): void {
+		const previous = this.#skillWaitAbortController;
+		this.#skillWaitAbortController = new AbortController();
+		previous.abort();
 		for (const pending of this.#pendingSelectionSubmissions.values()) {
 			if (pending.customSkill) pending.controller.abort();
 		}
@@ -17802,10 +17806,16 @@ export class AgentSession {
 			);
 			skillPromptMessage.details.__pendingDisplayTag = pendingDisplayTag;
 		}
+		// A predecessor starting normally rotates the turn signal, not the skill wait signal.
+		let preflightSignal = promptOptions.preflightSignal;
+		if (promptAdmissionFence && willBeQueued) {
+			const signal = this.isStreaming ? promptAdmissionFence.signal : this.#skillWaitAbortController.signal;
+			preflightSignal = preflightSignal ? AbortSignal.any([signal, preflightSignal]) : signal;
+		}
 		try {
 			await this.promptCustomMessage(skillPromptMessage, {
 				...internalOptions,
-				...(promptAdmissionFence && this.isStreaming ? { preflightSignal: promptAdmissionFence.signal } : {}),
+				preflightSignal,
 				...(promptAdmissionFence ? { promptPreflightGuard: assertPromptAdmission } : {}),
 				...(promptPrelude ? { promptPrelude } : {}),
 			} as InternalCustomMessageOptions);
