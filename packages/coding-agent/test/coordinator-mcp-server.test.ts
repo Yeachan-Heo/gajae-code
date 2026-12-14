@@ -206,6 +206,7 @@ type SdkControlServerOptions = {
 	promptAckTimeoutMs?: number;
 	mutations?: string;
 	controlOptions?: Array<{ idempotencyKey?: string; timeoutMs?: number }>;
+	attachmentCapabilities?: Array<readonly string[]>;
 	/** Per-query transport options, in dispatch order, parallel to the recorded query names. */
 	queryOptions?: Array<{ timeoutMs?: number } | undefined>;
 	/** Deterministic barrier after the accepted prompt receipt is durable and before turn finalization. */
@@ -586,6 +587,7 @@ async function createSdkControlServer(
 			routerDeps: {
 				createIndex: () => routerIndex,
 				createClient: async endpoint => {
+					serverOptions.attachmentCapabilities?.push(endpoint.capabilities ?? []);
 					const client: SessionRouterClient = {
 						onFrame: _handler => () => {},
 						request: async (frame, requestOptions) => {
@@ -13322,7 +13324,23 @@ describe("Coordinator MCP deep-audit regressions", () => {
 		});
 	});
 
-	it("coordinator client negotiates gate responder capability", async () => {
+	it("negotiates gate responses on session attachments", async () => {
+		const root = await tempRoot();
+		const attachmentCapabilities: Array<readonly string[]> = [];
+		const server = await createSdkControlServer(root, [], [], undefined, undefined, undefined, undefined, {
+			attachmentCapabilities,
+		});
+		await registerSdkSession(server, root);
+		await server.callTool("gjc_coordinator_send_prompt", {
+			session_id: "visible-session",
+			prompt: "request clarification",
+			idempotency_key: "gate-responder",
+			allow_mutation: true,
+		});
+		expect(attachmentCapabilities).toContainEqual(["gate_responder_v1"]);
+	});
+
+	it("does not advertise gate responses on short-lived broker connections", async () => {
 		const root = await tempRoot();
 		const discovery = testBrokerDiscovery();
 		const connect = vi.spyOn(SdkClient, "connect").mockRejectedValue(new Error("connection probe"));
@@ -13339,9 +13357,7 @@ describe("Coordinator MCP deep-audit regressions", () => {
 				},
 			});
 			await server.callTool("gjc_coordinator_list_sessions", {});
-			expect(connect).toHaveBeenCalledWith(discovery.url, discovery.token, {
-				capabilities: ["gate_responder_v1"],
-			});
+			expect(connect).toHaveBeenCalledWith(discovery.url, discovery.token);
 		} finally {
 			connect.mockRestore();
 		}

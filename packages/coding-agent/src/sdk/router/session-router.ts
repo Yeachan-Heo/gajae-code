@@ -27,6 +27,7 @@ import {
 	type SdkSessionEndpoint,
 } from "../client/discovery";
 import {
+	GATE_RESPONDER_CAPABILITY,
 	POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY,
 	SESSION_HOST_OBSERVER_CAPABILITY,
 	TURN_STREAM_CAPABILITY,
@@ -241,6 +242,7 @@ export type SessionRouterFrameCorrelator = (frame: Record<string, unknown>) => S
 
 export interface SessionRouterDeps {
 	createClient?: (authority: {
+		readonly capabilities?: readonly string[];
 		readonly sessionId: string;
 		readonly generation: number;
 		readonly pid: number;
@@ -303,6 +305,8 @@ export interface SessionRouterOptions {
 	attachFilter?: (sessionId: string) => boolean;
 	/** Marks default SDK clients as notification-only observers; demanding by default. */
 	observer?: boolean;
+	/** Advertise only when the attachment can answer workflow gates. */
+	gateResponder?: boolean;
 	/**
 	 * Negotiates `turn_stream` on default SDK clients, so they receive turns owned by
 	 * other invocations while still counting as demand. `observer` implies it.
@@ -646,6 +650,7 @@ export class SessionRouter {
 	readonly #sessionIds: ReadonlySet<string> | undefined;
 	readonly #attachFilter: ((sessionId: string) => boolean) | undefined;
 	readonly #observer: boolean;
+	readonly #gateResponder: boolean;
 	readonly #turnStream: boolean;
 	readonly #compactTurnStream: boolean;
 	readonly #positionedNotificationEffects: boolean;
@@ -696,6 +701,7 @@ export class SessionRouter {
 		this.#sessionIds = options.sessionIds === undefined ? undefined : new Set(options.sessionIds);
 		this.#attachFilter = options.attachFilter;
 		this.#observer = options.observer === true;
+		this.#gateResponder = options.gateResponder === true;
 		this.#turnStream = options.turnStream === true;
 		this.#compactTurnStream = options.compactTurnStream === true;
 		this.#positionedNotificationEffects = options.positionedNotificationEffects === true;
@@ -1680,26 +1686,30 @@ export class SessionRouter {
 		const createClient = this.#deps.createClient;
 		let transport: SdkClient | undefined;
 		let connection: Promise<SessionRouterClient>;
+		// Replay uses the host's negotiated connection capabilities, just like live delivery.
+		const capabilities = [
+			...(this.#observer
+				? [SESSION_HOST_OBSERVER_CAPABILITY, TURN_STREAM_CAPABILITY]
+				: this.#turnStream
+					? [TURN_STREAM_CAPABILITY]
+					: []),
+			...(this.#compactTurnStream ? [TURN_STREAM_COMPACT_CAPABILITY] : []),
+			...(this.#positionedNotificationEffects ? [POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY] : []),
+			...(this.#gateResponder ? [GATE_RESPONDER_CAPABILITY] : []),
+		];
+		const negotiation = capabilities.length > 0 ? { capabilities } : {};
 		if (createClient) {
 			connection = createClient({
+				...negotiation,
 				sessionId: indexed.sessionId,
 				generation: indexed.endpointGeneration,
 				pid: indexed.pid,
 				endpointMtimeMs,
 			});
 		} else {
-			const capabilities = [
-				...(this.#observer
-					? [SESSION_HOST_OBSERVER_CAPABILITY, TURN_STREAM_CAPABILITY]
-					: this.#turnStream
-						? [TURN_STREAM_CAPABILITY]
-						: []),
-				...(this.#compactTurnStream ? [TURN_STREAM_COMPACT_CAPABILITY] : []),
-				...(this.#positionedNotificationEffects ? [POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY] : []),
-			];
 			const defaultClient = new SdkClient(endpoint.url, endpoint.token, {
 				...ACP_SESSION_RECONNECT,
-				...(capabilities.length > 0 ? { capabilities } : {}),
+				...negotiation,
 			});
 			transport = defaultClient;
 			connection = defaultClient.connect().then(() => defaultClient);
