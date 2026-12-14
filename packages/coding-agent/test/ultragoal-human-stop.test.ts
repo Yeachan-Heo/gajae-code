@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
-import { existsSync } from "node:fs";
-import { mkdir, rename, rmdir } from "node:fs/promises";
+import * as fsSync from "node:fs";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
 import { getBundledModel } from "@gajae-code/ai/models";
@@ -247,13 +247,13 @@ describe("human-authoritative Ultragoal stop", () => {
 			const cwd = h.manager.getCwd();
 			const sessionId = h.manager.getSessionId();
 			const target = path.join(cwd, "subdir");
-			await mkdir(target);
+			await fs.mkdir(target);
 			if (source === "request") await writePendingGoalModeRequest({ cwd, sessionId, objective: "Await plan" });
 			await expect(h.manager.moveTo(target)).rejects.toThrow("unfinished Ultragoal");
 			expect(h.manager.getCwd()).toBe(cwd);
 			await h.stop();
 			expect((await getUltragoalStatus(cwd, sessionId)).status).toBe("held");
-			expect(existsSync(humanCancellationPath(target, sessionId))).toBe(false);
+			expect(fsSync.existsSync(humanCancellationPath(target, sessionId))).toBe(false);
 		});
 	}
 
@@ -300,7 +300,7 @@ describe("human-authoritative Ultragoal stop", () => {
 		const marker = inlineGoalCancellationPath(h.manager.getCwd(), h.manager.getSessionId(), saved.goal.id);
 		let fencedAtAbort = false;
 		h.session.registerHumanGoalStopAbort(async () => {
-			fencedAtAbort = existsSync(marker);
+			fencedAtAbort = fsSync.existsSync(marker);
 			return { turn: "no_active_turn" };
 		});
 		await h.stop();
@@ -339,7 +339,7 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect((await getUltragoalStatus(cwd, sessionId)).status).toBe("complete");
 		expect(await Bun.file(paths.goalsPath).text()).toBe(completed);
 		expect(await Bun.file(paths.ledgerPath).text()).toBe(ledger);
-		expect(existsSync(humanCancellationPath(cwd, sessionId))).toBe(false);
+		expect(fsSync.existsSync(humanCancellationPath(cwd, sessionId))).toBe(false);
 		await h.session.goalRuntime.createGoal({ objective: "Start fresh" });
 	});
 
@@ -496,7 +496,7 @@ describe("human-authoritative Ultragoal stop", () => {
 			const cwd = h.root.path();
 			const sessionId = h.manager.getSessionId();
 			const request = path.join(sessionStateDir(cwd, sessionId), "goal-mode-request.json");
-			if (damaged === undefined) await mkdir(request, { recursive: true });
+			if (damaged === undefined) await fs.mkdir(request, { recursive: true });
 			else await Bun.write(request, damaged);
 			await expect(h.stop()).rejects.toThrow("cleanup failed");
 			expect(await Bun.file(humanCancellationPath(cwd, sessionId)).json()).toEqual({ held: true });
@@ -504,7 +504,7 @@ describe("human-authoritative Ultragoal stop", () => {
 			expect(await consumePendingGoalModeRequest(cwd, sessionId)).toBeNull();
 			await expect(h.stop()).rejects.toThrow("cleanup failed");
 			expect(h.aborts()).toBe(1);
-			if (damaged === undefined) await rmdir(request);
+			if (damaged === undefined) await fs.rmdir(request);
 			else expect(await Bun.file(request).text()).toBe(damaged);
 		});
 	}
@@ -670,8 +670,8 @@ describe("human-authoritative Ultragoal stop", () => {
 			const file = target === "audit" ? auditPath(cwd, sessionId) : paths.ledgerPath;
 			const prompt = h.session.prompt("Execute the durable plan");
 			await h.started.promise;
-			await rename(file, `${file}.saved`);
-			await mkdir(file);
+			await fs.rename(file, `${file}.saved`);
+			await fs.mkdir(file);
 			await expect(h.stop()).rejects.toMatchObject({
 				cancelled: true,
 				execution: { turn: "stopped", ownedWork: "stopped" },
@@ -679,8 +679,8 @@ describe("human-authoritative Ultragoal stop", () => {
 			expect(h.aborts()).toBe(1);
 			await prompt;
 			expect((await readUltragoalPlan(cwd, sessionId))?.stopHeld).toBe(true);
-			await rmdir(file);
-			await rename(`${file}.saved`, file);
+			await fs.rmdir(file);
+			await fs.rename(`${file}.saved`, file);
 			const rows = async () =>
 				(await readUltragoalLedger(cwd, sessionId)).filter(row => row.event === "human_cancelled");
 			expect(await rows()).toEqual([]);

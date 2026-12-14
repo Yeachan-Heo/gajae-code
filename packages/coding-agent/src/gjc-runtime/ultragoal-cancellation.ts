@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
-import { lstatSync } from "node:fs";
+import * as crypto from "node:crypto";
+import * as fsSync from "node:fs";
 import * as path from "node:path";
 import { sessionUltragoalDir } from "./session-layout";
 
@@ -8,7 +8,7 @@ export function humanCancellationPath(cwd: string, sessionId: string): string {
 }
 
 export function inlineGoalCancellationPath(cwd: string, sessionId: string, goalId: string): string {
-	const key = createHash("sha256").update(goalId).digest("hex");
+	const key = crypto.createHash("sha256").update(goalId).digest("hex");
 	return path.join(sessionUltragoalDir(cwd, sessionId), `inline-cancellation-${key}.json`);
 }
 
@@ -19,7 +19,7 @@ export function isUltragoalRunHeld(cwd: string, sessionId: string): boolean {
 
 export function cancellationEvidenceExists(file: string): boolean {
 	try {
-		return lstatSync(file, { throwIfNoEntry: false }) !== undefined;
+		return fsSync.lstatSync(file, { throwIfNoEntry: false }) !== undefined;
 	} catch {
 		// An unreadable state directory cannot establish that it is safe to continue.
 		return true;

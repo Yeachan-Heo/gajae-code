@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as crypto from "node:crypto";
-import { lstatSync } from "node:fs";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { logger } from "@gajae-code/utils";
@@ -721,7 +721,7 @@ function publicationPath(cwd: string, sessionId: string): string {
 
 function publicationGeneration(cwd: string, sessionId: string): string {
 	const file = publicationPath(cwd, sessionId);
-	const stat = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+	const stat = fsSync.lstatSync(file, { bigint: true, throwIfNoEntry: false });
 	return `${file}:${stat?.ino}:${stat?.ctimeNs}`;
 }
 
@@ -1275,7 +1275,7 @@ export async function hasUnfinishedUltragoalState(cwd: string, sessionId: string
 	if (pendingGoalModeRequestExists(cwd, sessionId)) return true;
 	const file = getUltragoalPaths(cwd, sessionId).goalsPath;
 	try {
-		const stat = lstatSync(file, { throwIfNoEntry: false });
+		const stat = fsSync.lstatSync(file, { throwIfNoEntry: false });
 		if (!stat) return false;
 		return !stat.isFile() || !isCompletePlan(normalizePlan(await Bun.file(file).json()));
 	} catch {
