@@ -479,8 +479,17 @@ function controlErrors(id: string): string[] {
 		C21: ["invalid_request", "busy", "live_session"],
 		C36: ["revision_conflict", "secret_input_forbidden"],
 		C38: ["authentication_failed", "provider_required"],
+		C65: ["invalid_request", "busy", "credential_origin_required"],
 		// A key the provider check rejects, or a check that could not run, is reported by fixed code.
-		C68: ["invalid_request", "busy", "invalid_key", "network", "timeout", "provider_unavailable"],
+		C68: [
+			"invalid_request",
+			"busy",
+			"invalid_key",
+			"network",
+			"timeout",
+			"provider_unavailable",
+			"credential_origin_required",
+		],
 		// An account in an auth broker's store is removed on the broker host, not through this control.
 		C85: ["invalid_request", "busy", "broker_managed"],
 		C39: ["provider_required", "registration_failed"],

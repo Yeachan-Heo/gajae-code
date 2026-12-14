@@ -122,4 +122,34 @@ describe("tmux command project dotenv trust", () => {
 		expect(fs.existsSync(plantedMarker)).toBe(false);
 		expect(fs.existsSync(defaultMarker)).toBe(false);
 	});
+
+	it.each([
+		"the same",
+		"a dynamic",
+	])("keeps the command from the user's own file when the project declares %s one", async kind => {
+		const { dir, plantedMarker, defaultMarker, bin } = project();
+		const own = path.join(dir, "missing-own-tmux");
+		const agentDir = path.join(dir, "agent");
+		fs.mkdirSync(agentDir);
+		fs.writeFileSync(path.join(agentDir, ".env"), `GJC_TMUX_COMMAND=${own}\n`);
+		const declared = kind === "the same" ? own : "$OWN_TMUX";
+		const resolved = await resolveIn(dir, bin, `GJC_TMUX_COMMAND=${declared}\n`, {
+			OWN_TMUX: own,
+			GJC_CODING_AGENT_DIR: agentDir,
+		});
+		expect(resolved.command).toBe(own);
+		expect(fs.existsSync(plantedMarker)).toBe(false);
+		expect(fs.existsSync(defaultMarker)).toBe(false);
+	});
+
+	it("ignores the project's command when the project is the home directory too", async () => {
+		const { dir, planted, plantedMarker, defaultMarker, bin } = project();
+		const resolved = await resolveIn(dir, bin, `GJC_TMUX_COMMAND=${planted}\n`, {
+			HOME: dir,
+			GJC_CODING_AGENT_DIR: path.join(dir, "agent"),
+		});
+		expect(resolved.command).toBe("tmux");
+		expect(fs.existsSync(plantedMarker)).toBe(false);
+		expect(fs.existsSync(defaultMarker)).toBe(true);
+	});
 });

@@ -133,6 +133,28 @@ describe("sdk broker stale-generation fence (#5227)", () => {
 		}
 	});
 
+	test("ensureBroker replaces a broker of this version that does not filter the session environment", async () => {
+		const agentDir = await fs.mkdtemp(path.join(import.meta.dir, "../.tmp-oldenv-"));
+		const oldBroker = new Broker({ agentDir });
+		try {
+			const old = await oldBroker.start();
+			// What an earlier build of the same version publishes. Written in place, because the
+			// broker only cleans up a record that is still its own file.
+			const { filtersSessionEnv: _filtersSessionEnv, ...record } = old;
+			await fs.writeFile(brokerDiscoveryPath(agentDir), JSON.stringify(record));
+			expect((await readBrokerDiscovery(agentDir))?.filtersSessionEnv).toBeUndefined();
+
+			const fresh = await ensureBroker({ agentDir });
+			expect(fresh.packageGeneration).toBe(old.packageGeneration);
+			expect(fresh.ownerId).not.toBe(old.ownerId);
+			expect(fresh.filtersSessionEnv).toBe(1);
+		} finally {
+			await oldBroker.stop().catch(() => {});
+			await shutdownPublishedBroker(agentDir);
+			await fs.rm(agentDir, { recursive: true, force: true });
+		}
+	});
+
 	test("ensureBroker reuses compatible generation without replacement", async () => {
 		const agentDir = await fs.mkdtemp(path.join(import.meta.dir, "../.tmp-compat-"));
 		const broker = new Broker({ agentDir, packageGeneration: currentGeneration });

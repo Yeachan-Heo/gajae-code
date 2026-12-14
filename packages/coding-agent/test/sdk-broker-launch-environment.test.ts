@@ -4,6 +4,7 @@
  */
 import { afterEach, expect, test } from "bun:test";
 import * as path from "node:path";
+import { getAgentDir } from "@gajae-code/utils";
 import { brokerSpawnEnvironmentForTest, setBrokerLaunchEnvironment } from "../src/sdk/broker/ensure";
 import {
 	resolveSdkInternalSpawnCommandForTest,
@@ -35,6 +36,17 @@ test("a broker launched without an explicit environment starts from the one the 
 	expect(brokerSpawnEnvironmentForTest(command, { EXPLICIT: "1" })).toEqual({ EXPLICIT: "1" });
 });
 
+test("a relative agent directory in a named environment keeps its meaning, since the broker runs elsewhere", () => {
+	const absolute = path.resolve("absolute");
+	const expected = { GJC_CODING_AGENT_DIR: path.resolve("profile"), PI_CODING_AGENT_DIR: absolute };
+	const named = { GJC_CODING_AGENT_DIR: "./profile", PI_CODING_AGENT_DIR: absolute };
+	expect(brokerSpawnEnvironmentForTest(command, named)).toEqual(expected);
+	setBrokerLaunchEnvironment(named);
+	expect(brokerSpawnEnvironmentForTest(command)).toEqual(expected);
+	// The caller's object is left as it was.
+	expect(named.GJC_CODING_AGENT_DIR).toBe("./profile");
+});
+
 /** Runs `body` as if on `platform`, restoring the real one after. */
 function onPlatform<T>(platform: NodeJS.Platform, body: () => T): T {
 	const original = process.platform;
@@ -55,6 +67,17 @@ const mixedCase = {
 	Gjc_Compiled: "1",
 	pi_compiled: "1",
 };
+
+test("on Windows, a relative agent directory is made absolute whatever the case of its name", () => {
+	const env = { Gjc_Coding_Agent_Dir: "./profile", pi_coding_agent_dir: "profile" };
+	const launched = (override?: NodeJS.ProcessEnv) =>
+		onPlatform("win32", () => brokerSpawnEnvironmentForTest({ ...command, env }, override));
+	// Inherited: what this process resolved the name to. Named by the caller: from this directory.
+	const own = path.resolve(getAgentDir());
+	expect(launched()).toEqual({ Gjc_Coding_Agent_Dir: own, pi_coding_agent_dir: own });
+	const profile = path.resolve("profile");
+	expect(launched(env)).toEqual({ Gjc_Coding_Agent_Dir: profile, pi_coding_agent_dir: profile });
+});
 
 test("on Windows, Bun flags and compiled markers are scrubbed whatever their case", () => {
 	setBrokerLaunchEnvironment(mixedCase);
