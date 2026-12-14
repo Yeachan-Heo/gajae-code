@@ -5,7 +5,7 @@ import type { FileHandle } from "node:fs/promises";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
-import { type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
+import { canonicalEnvKey, type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { nativeProcessBindings } from "@gajae-code/utils/native-process";
 import { gjcChildInheritedEnv } from "@gajae-code/utils/shell-config";
 import packageJson from "../../../package.json" with { type: "json" };
@@ -1387,10 +1387,25 @@ export function brokerWorkingDirectory(command: SdkInternalSpawnCommand, agentDi
 	return directory;
 }
 
-/** An environment the caller names is the user's already, so only the usual scrubbing applies to it. */
+/** `environment` with a relative agent directory made absolute, for a child in another directory. */
+function withAbsoluteAgentDir(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	const result = { ...environment };
+	for (const [name, value] of Object.entries(result)) {
+		const key = canonicalEnvKey(name);
+		if (value && (key === "GJC_CODING_AGENT_DIR" || key === "PI_CODING_AGENT_DIR"))
+			result[name] = path.resolve(value);
+	}
+	return result;
+}
+
+/**
+ * An environment the caller names is the user's already, so only the usual scrubbing applies
+ * to it. A relative agent directory in it starts from this process's directory.
+ */
 function brokerSpawnEnvironment(command: SdkInternalSpawnCommand, override?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	const named = override ?? defaultBrokerLaunchEnvironment;
 	const environment = sdkInternalEnvironment(
-		override ?? defaultBrokerLaunchEnvironment ?? gjcChildInheritedEnv(command.env),
+		named ? withAbsoluteAgentDir(named) : gjcChildInheritedEnv(command.env),
 		command.kind === "bun-source",
 	);
 	// Master capability and owner-session markers are matched by the normalized

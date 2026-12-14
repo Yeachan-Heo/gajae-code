@@ -35,6 +35,17 @@ test("a broker launched without an explicit environment starts from the one the 
 	expect(brokerSpawnEnvironmentForTest(command, { EXPLICIT: "1" })).toEqual({ EXPLICIT: "1" });
 });
 
+test("a relative agent directory in a named environment keeps its meaning, since the broker runs elsewhere", () => {
+	const absolute = path.resolve("absolute");
+	const expected = { GJC_CODING_AGENT_DIR: path.resolve("profile"), PI_CODING_AGENT_DIR: absolute };
+	const named = { GJC_CODING_AGENT_DIR: "./profile", PI_CODING_AGENT_DIR: absolute };
+	expect(brokerSpawnEnvironmentForTest(command, named)).toEqual(expected);
+	setBrokerLaunchEnvironment(named);
+	expect(brokerSpawnEnvironmentForTest(command)).toEqual(expected);
+	// The caller's object is left as it was.
+	expect(named.GJC_CODING_AGENT_DIR).toBe("./profile");
+});
+
 /** Runs `body` as if on `platform`, restoring the real one after. */
 function onPlatform<T>(platform: NodeJS.Platform, body: () => T): T {
 	const original = process.platform;
