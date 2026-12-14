@@ -29,10 +29,19 @@ import {
 import {
 	evidenceHashFromSections,
 	FRESH_AUDIT_ENTRY_TYPE,
+	FRESH_AUDIT_RESTART_MESSAGE_TYPE,
 	type FreshAuditEntryData,
 	hashEvidenceBundle,
 	hashWorkspaceState,
 } from "../../src/fresh-audit/evidence";
+import { restartFromAudit, restartFromAuditArtifact } from "../../src/fresh-audit/restart";
+import { runNativeRalplanCommand } from "../../src/gjc-runtime/ralplan-runtime";
+import { modeStatePath } from "../../src/gjc-runtime/session-layout";
+import {
+	createUltragoalPlan,
+	getUltragoalStatus,
+	runNativeUltragoalCommand,
+} from "../../src/gjc-runtime/ultragoal-runtime";
 import { ArtifactProtocolHandler } from "../../src/internal-urls/artifact-protocol";
 import type { InternalUrl } from "../../src/internal-urls/types";
 import { buildMemoryToolDeveloperInstructions, getMemoryRoot } from "../../src/memories";
@@ -55,7 +64,8 @@ import {
 	ManagedSessionDescendantStore,
 } from "../../src/session/internal/managed-session-storage";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "../../src/session/messages";
-import { SessionManager } from "../../src/session/session-manager";
+import { type CustomMessageEntry, SessionManager } from "../../src/session/session-manager";
+import { listActiveSkills, readVisibleSkillActiveState } from "../../src/skill-state/active-state";
 import {
 	BUILTIN_SLASH_COMMAND_DEFS,
 	lookupBuiltinSlashCommand,
@@ -75,6 +85,10 @@ import { createTestSession, type TestSessionContext, userMsg } from "../utilitie
 // the hooks that build and dispose those sessions.
 const SESSION_HOOK_TIMEOUT_MS = 30_000;
 setDefaultTimeout(SESSION_HOOK_TIMEOUT_MS);
+
+const RESTART_CHOICE = "Restart from audit (new clean session)";
+const SHARE_CHOICE = "Share the audit with the agent";
+const CONTINUE_CHOICE = "Continue without sharing";
 
 const PREMISE_AUDIT_SYSTEM_PROMPT = await Bun.file(
 	new URL("../../src/prompts/system/fresh-audit-premise-audit-system.md", import.meta.url),
@@ -195,6 +209,15 @@ function auditEntries(session: TestSessionContext["session"]): FreshAuditEntryDa
 		.getBranch()
 		.filter(entry => entry.type === "custom" && entry.customType === FRESH_AUDIT_ENTRY_TYPE)
 		.map(entry => (entry as { data: FreshAuditEntryData }).data);
+}
+
+function restartSeeds(session: AgentSession) {
+	return session.sessionManager
+		.getBranchForFidelity()
+		.filter(
+			(entry): entry is CustomMessageEntry =>
+				entry.type === "custom_message" && entry.customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE,
+		);
 }
 
 const IMAGE: ImageContent = {
@@ -1408,14 +1431,21 @@ function freshAuditCommandView(
 		ui: { requestRender: vi.fn(), resetViewportAnchorIntent: vi.fn() },
 		editor: { onEscape: vi.fn() },
 		statusContainer: new Container(),
-		chatContainer: { addChild: vi.fn() },
-		statusLine: { invalidate: vi.fn() },
+		chatContainer: { addChild: vi.fn(), clear: vi.fn() },
+		pendingMessagesContainer: { clear: vi.fn() },
+		pendingTools: new Map(),
+		statusLine: { invalidate: vi.fn(), setSessionStartTime: vi.fn() },
 		showError: vi.fn(),
 		showStatus: vi.fn(),
 		showWarning: vi.fn(),
 		showHookSelector,
 		rebuildChatFromMessages: vi.fn(),
+		resetIrcSidebarSession: vi.fn(),
+		resetObserverRegistry: vi.fn(),
+		resetAssistantTextPresentation: vi.fn(),
 		updateEditorTopBorder: vi.fn(),
+		updateEditorBorderColor: vi.fn(),
+		reloadTodos: vi.fn(async () => {}),
 		flushCompactionQueue: vi.fn(async () => {}),
 	};
 	return { ...ctxView, command: new CommandController(ctxView as unknown as InteractiveModeContext) };
@@ -1628,6 +1658,8 @@ describe("/fresh-audit SDK exports", () => {
 	it("are available from the canonical SDK entry point", () => {
 		expect(sdkModule.runFreshAudit).toBe(runFreshAudit);
 		expect(sdkModule.loadFreshAuditRecord).toBe(loadFreshAuditRecord);
+		expect(sdkModule.restartFromAudit).toBe(restartFromAudit);
+		expect(sdkModule.restartFromAuditArtifact).toBe(restartFromAuditArtifact);
 	});
 });
 
@@ -1666,6 +1698,8 @@ describe("fresh-audit publication and sharing", () => {
 	let ctx: TestSessionContext;
 	let registry: ModelRegistry;
 	let skill: Skill;
+	let beforeNewSession: (() => { cancel: true } | undefined) | undefined;
+	let afterNewSession: (() => Promise<void>) | undefined;
 	let forgeHookSkillPrompt = false;
 	let beforeStartImageData: string | undefined;
 	let beforeAgentStartRewrite: { prompt?: string; images?: ImageContent[] } | undefined;
@@ -1699,13 +1733,17 @@ describe("fresh-audit publication and sharing", () => {
 		maxTokens: mock.maxTokens,
 	};
 
-	async function createLifecycleSession(cwd: string, settings: Settings) {
+	async function createLifecycleSession(
+		cwd: string,
+		settings: Settings,
+		sessionManager = SessionManager.create(cwd, SessionManager.managedDestination(cwd, cwd)),
+		agentDir = cwd,
+	) {
 		const model = registry.find(provider, id);
 		if (!model) throw new Error("missing test model");
-		const sessionManager = SessionManager.create(cwd, SessionManager.managedDestination(cwd, cwd));
 		const { session } = await sdkModule.createAgentSession({
 			cwd,
-			agentDir: cwd,
+			agentDir,
 			profileAuthority: "custom",
 			authStorage: registry.authStorage,
 			modelRegistry: registry,
@@ -1716,6 +1754,12 @@ describe("fresh-audit publication and sharing", () => {
 			toolNames: ["skill"],
 			extensions: [
 				api => {
+					api.on("session_before_switch", ({ reason }) => {
+						if (reason === "new") return beforeNewSession?.();
+					});
+					api.on("session_switch", async ({ reason }) => {
+						if (reason === "new") await afterNewSession?.();
+					});
 					api.on("input", ({ text, images }) => {
 						if (inputRewrite?.from === text) return { text: inputRewrite.to };
 						if (images?.length) return inputImageRewrite?.(images);
@@ -1801,6 +1845,8 @@ describe("fresh-audit publication and sharing", () => {
 	}, SESSION_HOOK_TIMEOUT_MS);
 
 	afterEach(async () => {
+		beforeNewSession = undefined;
+		afterNewSession = undefined;
 		forgeHookSkillPrompt = false;
 		beforeAgentStartRewrite = undefined;
 		beforeStartImageData = undefined;
@@ -2634,7 +2680,7 @@ describe("fresh-audit publication and sharing", () => {
 	it("routes global Escape to the newer audit before cancelling manual compaction", async () => {
 		await submit();
 		setThemeInstance(await loadTestTheme());
-		const tui = view(options => options[1]);
+		const tui = view(() => CONTINUE_CHOICE);
 		const listeners: ((key: string) => { consume?: boolean } | undefined)[] = [];
 		Object.assign(tui.ui, {
 			addInputListener: (listener: (typeof listeners)[number]) => {
@@ -2726,7 +2772,7 @@ describe("fresh-audit publication and sharing", () => {
 		const abortCompaction = vi.spyOn(ctx.session, "abortCompaction").mockImplementation(() => {
 			compactResult.reject(new CompactionCancelledError());
 		});
-		const tui = view(options => options[1]);
+		const tui = view(() => CONTINUE_CHOICE);
 		const originalEscape = tui.editor.onEscape;
 		originalEscape.mockImplementation(() => ctx.session.abortCompaction());
 		const unrelatedStatus = new Spacer(1);
@@ -2855,8 +2901,15 @@ describe("fresh-audit publication and sharing", () => {
 		setThemeInstance(await loadTestTheme());
 		queueVerdict(UNCERTAIN);
 		const tui = view(options => options[0]);
+		const sourceId = ctx.sessionManager.getSessionId();
 		await tui.command.handleFreshAuditCommand("");
 		expect(tui.showError).not.toHaveBeenCalled();
+		expect(tui.showHookSelector).toHaveBeenCalledWith(expect.stringContaining("INSUFFICIENT_EVIDENCE"), [
+			SHARE_CHOICE,
+			CONTINUE_CHOICE,
+		]);
+		expect(ctx.sessionManager.getSessionId()).toBe(sourceId);
+		expect(restartSeeds(ctx.session)).toEqual([]);
 		await ctx.session.prompt("What needs clarification?");
 		const wire = JSON.stringify(mock.calls.at(-1)?.context.messages);
 		expect(wire).toContain(UNCERTAIN.clarifying_question!);
@@ -2891,8 +2944,9 @@ describe("fresh-audit publication and sharing", () => {
 		await tui.command.handleFreshAuditCommand("");
 		expect(tui.showError).not.toHaveBeenCalled();
 		expect(tui.showHookSelector).toHaveBeenCalledWith(expect.stringContaining("REJECT"), [
-			"Share the audit with the agent",
-			"Continue without sharing",
+			SHARE_CHOICE,
+			RESTART_CHOICE,
+			CONTINUE_CHOICE,
 		]);
 		const [prior] = auditEntries(ctx.session);
 		const shared = ctx.sessionManager
@@ -2933,11 +2987,14 @@ describe("fresh-audit publication and sharing", () => {
 	it("leaves the next model turn untouched when continuing without sharing", async () => {
 		await submit();
 		setThemeInstance(await loadTestTheme());
-		const tui = view(options => options[1]);
+		const tui = view(() => CONTINUE_CHOICE);
+		const sourceId = ctx.sessionManager.getSessionId();
 		const messages = [...ctx.session.messages];
 		await tui.command.handleFreshAuditCommand("");
 		expect(tui.showError).not.toHaveBeenCalled();
 		expect(auditEntries(ctx.session)).toHaveLength(1);
+		expect(ctx.sessionManager.getSessionId()).toBe(sourceId);
+		expect(restartSeeds(ctx.session)).toEqual([]);
 		expect(ctx.session.messages).toEqual(messages);
 		await ctx.session.prompt("Continue normally");
 		expect(JSON.stringify(mock.calls.at(-1)?.context.messages)).not.toContain(VERDICT.premise_assessment);
@@ -3073,5 +3130,410 @@ describe("fresh-audit publication and sharing", () => {
 		expect(files()).toHaveLength(1);
 		await ctx.session.prompt("Continue here");
 		expect(JSON.stringify(mock.calls.at(-1)?.context.messages)).not.toContain(VERDICT.premise_assessment);
+	});
+
+	it("seeds a clean session durably before successor hooks and carries the same request after moving and reopening", async () => {
+		await submit(true);
+		const { session, sessionManager } = ctx;
+		const sourceId = sessionManager.getSessionId();
+		const sourceFile = session.sessionFile;
+		const audit = await runFreshAudit(session);
+		const sourceBytes = await readArtifact(session, audit.artifact);
+		const image = audit.record.bundle.userRequests.entries[0]?.images?.[0];
+		if (!image) throw new Error("the original audit did not record the request image");
+		const hookTranscripts: string[] = [];
+		afterNewSession = async () => {
+			hookTranscripts.push(await sessionFileText(session.sessionFile));
+		};
+
+		const first = await sdkModule.restartFromAuditArtifact(session);
+		if (!first || !session.sessionFile) throw new Error("restart did not leave a saved successor");
+		expect(first).toMatchObject({
+			previousSessionId: sourceId,
+			previousSessionFile: sourceFile,
+			sessionId: sessionManager.getSessionId(),
+		});
+		expect(first.sessionId).not.toBe(sourceId);
+		expect(hookTranscripts).toHaveLength(1);
+		expect(hookTranscripts[0]).toContain(FRESH_AUDIT_RESTART_MESSAGE_TYPE);
+		expect(await sessionFileText(sourceFile)).not.toContain(FRESH_AUDIT_RESTART_MESSAGE_TYPE);
+		expect(session.messages).toEqual([
+			expect.objectContaining({
+				role: "custom",
+				customType: FRESH_AUDIT_RESTART_MESSAGE_TYPE,
+				content: [expect.objectContaining({ type: "text", text: expect.stringContaining(request) }), IMAGE],
+			}),
+		]);
+		expect(await readArtifact(session, first.artifact)).toBe(sourceBytes);
+		expect(auditEntries(session)).toEqual([
+			expect.objectContaining({
+				artifact: first.artifact,
+				copiedFrom: { sessionId: sourceId, artifact: audit.artifact },
+			}),
+		]);
+
+		const successorFile = session.sessionFile;
+		const target = path.join(ctx.tempDir, "moved");
+		fs.mkdirSync(target);
+		const movedCwd = fs.realpathSync(target);
+		await sessionManager.moveTo(movedCwd);
+		const movedFile = session.sessionFile;
+		if (!movedFile) throw new Error("moved successor file missing");
+		expect(movedFile).not.toBe(successorFile);
+		expect(sessionManager.getCwd()).toBe(movedCwd);
+		expect(sessionManager.getSessionId()).toBe(first.sessionId);
+		const settings = session.settings;
+		afterNewSession = undefined;
+		await session.dispose();
+
+		const movedManager = await SessionManager.open(
+			movedFile,
+			SessionManager.managedDestination(movedCwd, ctx.tempDir),
+		);
+		const { session: reopened } = await createLifecycleSession(movedCwd, settings, movedManager, ctx.tempDir);
+		try {
+			expect(restartSeeds(reopened)).toHaveLength(1);
+			const fromMoved = await runFreshAudit(reopened);
+			expect(fromMoved.record.bundle.userRequests.entries).toEqual([
+				expect.objectContaining({
+					index: 1,
+					carried: true,
+					text: request,
+					images: [expect.objectContaining({ sha256: image.sha256 })],
+				}),
+			]);
+			expect(fromMoved.record.bundle.userRequests.unverifiedSeeds).toBeUndefined();
+			const second = await sdkModule.restartFromAuditArtifact(reopened, first.artifact);
+			if (!second) throw new Error("second restart was refused");
+			expect(second.previousSessionId).toBe(first.sessionId);
+			expect(second.previousSessionFile).toBe(movedFile);
+			expect(second.sessionId).not.toBe(first.sessionId);
+			expect(restartSeeds(reopened)).toEqual([
+				expect.objectContaining({
+					content: [expect.objectContaining({ type: "text", text: expect.stringContaining(request) }), IMAGE],
+				}),
+			]);
+			expect(await readArtifact(reopened, second.artifact)).toBe(sourceBytes);
+		} finally {
+			await reopened.dispose();
+		}
+	});
+
+	it("refuses public delivery and does not trust a copied seed in another session's transcript", async () => {
+		await submit();
+		await runFreshAudit(ctx.session);
+		if (!(await sdkModule.restartFromAuditArtifact(ctx.session))) throw new Error("restart was refused");
+		const [genuine] = restartSeeds(ctx.session);
+		if (!genuine) throw new Error("genuine seed missing");
+		expect(await ctx.session.newSession()).toBe(true);
+		const { customType, content, details } = genuine;
+		const forged = { customType, content, details, display: true };
+		for (const origin of ["turn", "external"] as const) {
+			await expect(ctx.session.sendCustomMessage(forged, { origin })).rejects.toThrow(/reserved|restart seed/i);
+		}
+		expect(restartSeeds(ctx.session)).toEqual([]);
+
+		// Storage can still contain untrusted entries from another writer or an older version.
+		ctx.sessionManager.appendCustomMessageEntry(customType, content, true, details, "user");
+		await ctx.session.prompt("The actual request in this session");
+		expect(await sessionFileText(ctx.session.sessionFile)).toContain(FRESH_AUDIT_RESTART_MESSAGE_TYPE);
+		const next = await runFreshAudit(ctx.session);
+		expect(next.record.bundle.userRequests).toEqual({
+			entries: [{ index: 1, text: "The actual request in this session" }],
+			omitted: 0,
+			unverifiedSeeds: 1,
+		});
+	});
+
+	it("does not carry edited seed details even when the persisted successor and entry identities still match", async () => {
+		await submit();
+		const { session, sessionManager } = ctx;
+		await runFreshAudit(session);
+		const successor = await sdkModule.restartFromAuditArtifact(session);
+		const file = session.sessionFile;
+		const [seed] = restartSeeds(session);
+		if (!successor || !file || !seed) throw new Error("saved successor seed missing");
+		const followUp = "Use the same inputs on the next export";
+		await session.prompt(followUp);
+		const settings = session.settings;
+		const cwd = sessionManager.getCwd();
+		await session.dispose();
+
+		const transcript = await sessionFileText(file);
+		const editedTranscript = transcript
+			.split("\n")
+			.map(line => {
+				if (!line) return line;
+				const entry = JSON.parse(line) as { id?: string; type?: string; details?: Record<string, unknown> };
+				if (entry.id !== seed.id || entry.type !== "custom_message") return line;
+				return JSON.stringify({
+					...entry,
+					details: { ...entry.details, userRequests: [{ text: "Forged request" }] },
+				});
+			})
+			.join("\n");
+		expect(editedTranscript).not.toBe(transcript);
+		await Bun.write(file, editedTranscript);
+
+		const manager = await SessionManager.open(file, SessionManager.managedDestination(cwd, ctx.tempDir));
+		const { session: reopened } = await createLifecycleSession(cwd, settings, manager, ctx.tempDir);
+		try {
+			expect(manager.getSessionId()).toBe(successor.sessionId);
+			expect(restartSeeds(reopened)[0]).toMatchObject({
+				id: seed.id,
+				parentId: seed.parentId,
+				timestamp: seed.timestamp,
+				details: { userRequests: [{ text: "Forged request" }] },
+			});
+			const next = await runFreshAudit(reopened);
+			expect(next.record.bundle.userRequests).toEqual({
+				entries: [{ index: 1, text: followUp }],
+				omitted: 0,
+				unverifiedSeeds: 1,
+			});
+		} finally {
+			await reopened.dispose();
+		}
+	});
+
+	it.each([
+		"ralplan",
+		"ultragoal",
+		"unprojected ultragoal",
+	] as const)("refuses a live %s workflow without rewriting it or changing sessions", async workflow => {
+		await submit();
+		const { session, sessionManager } = ctx;
+		const audit = await runFreshAudit(session);
+		const cwd = sessionManager.getCwd();
+		const sourceId = sessionManager.getSessionId();
+		const sourceFile = session.sessionFile;
+		const skill = workflow === "ralplan" ? "ralplan" : "ultragoal";
+		const watchedFiles = [modeStatePath(cwd, sourceId, skill)];
+		const previous = process.env.GJC_SESSION_ID;
+		try {
+			process.env.GJC_SESSION_ID = sourceId;
+			if (workflow === "unprojected ultragoal") {
+				await createUltragoalPlan({ cwd, sessionId: sourceId, brief: "Verify the chart export" });
+				expect(fs.existsSync(watchedFiles[0])).toBe(false);
+			} else {
+				const started =
+					workflow === "ralplan"
+						? await runNativeRalplanCommand(["--session-id", sourceId, "Plan the chart export"], cwd)
+						: await runNativeUltragoalCommand(["create-goals", "--brief", "Verify the chart export"], cwd);
+				expect(started.status, started.stderr).toBe(0);
+			}
+			if (skill === "ultragoal") {
+				const { status, paths } = await getUltragoalStatus(cwd, sourceId);
+				expect(status).toBe("pending");
+				watchedFiles.push(paths.goalsPath, paths.ledgerPath);
+			}
+			const projectedSkills = async () =>
+				listActiveSkills(await readVisibleSkillActiveState(cwd, sourceId, { bypassCache: true })).map(
+					entry => entry.skill,
+				);
+			const expectedSkills = workflow === "unprojected ultragoal" ? [] : [skill];
+			expect(await projectedSkills()).toEqual(expectedSkills);
+			const workflowFiles = () =>
+				Promise.all(
+					watchedFiles.map(async file => ((await Bun.file(file).exists()) ? Bun.file(file).text() : null)),
+				);
+			const before = await workflowFiles();
+			const transcript = await sessionFileText(sourceFile);
+			await expect(sdkModule.restartFromAuditArtifact(session, audit.artifact)).rejects.toThrow(skill);
+			expect(sessionManager.getSessionId()).toBe(sourceId);
+			expect(session.sessionFile).toBe(sourceFile);
+			expect(await sessionFileText(sourceFile)).toBe(transcript);
+			expect(await workflowFiles()).toEqual(before);
+			expect(await projectedSkills()).toEqual(expectedSkills);
+		} finally {
+			if (previous === undefined) delete process.env.GJC_SESSION_ID;
+			else process.env.GJC_SESSION_ID = previous;
+		}
+	});
+
+	it("refuses insufficient evidence even when a caller supplies a different verdict for the saved audit", async () => {
+		await submit();
+		queueVerdict(UNCERTAIN);
+		const { session, sessionManager } = ctx;
+		const sourceId = sessionManager.getSessionId();
+		const audit = await runFreshAudit(session);
+		const before = await sessionFileText(session.sessionFile);
+		await expect(sdkModule.restartFromAuditArtifact(session, audit.artifact)).rejects.toThrow(
+			"INSUFFICIENT_EVIDENCE",
+		);
+		await expect(sdkModule.restartFromAudit(session, audit.record, audit.artifact)).rejects.toThrow(
+			"INSUFFICIENT_EVIDENCE",
+		);
+		await expect(
+			sdkModule.restartFromAudit(session, { ...audit.record, verdict: VERDICT }, audit.artifact),
+		).rejects.toThrow(/saved artifact|INSUFFICIENT_EVIDENCE/i);
+		expect(sessionManager.getSessionId()).toBe(sourceId);
+		expect(restartSeeds(session)).toEqual([]);
+		expect(await sessionFileText(session.sessionFile)).toBe(before);
+	});
+
+	it("refuses restart when the source branch changes during audit artifact lookup", async () => {
+		await submit();
+		const { session, sessionManager } = ctx;
+		const sourceId = sessionManager.getSessionId();
+		const sourceLeaf = sessionManager.getLeafId();
+		if (!sourceLeaf) throw new Error("source leaf missing");
+		const audit = await runFreshAudit(session);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const getPath = sessionManager.getArtifactPath.bind(sessionManager);
+		vi.spyOn(sessionManager, "getArtifactPath").mockImplementation(async id => {
+			const file = await getPath(id);
+			if (`artifact://${id}` === audit.artifact) {
+				entered.resolve();
+				await release.promise;
+			}
+			return file;
+		});
+		const restart = sdkModule.restartFromAuditArtifact(session, audit.artifact);
+		try {
+			await Promise.race([entered.promise, restart]);
+			sessionManager.branch(sourceLeaf);
+			release.resolve();
+			await expect(restart).rejects.toThrow(/session|branch/i);
+			expect(sessionManager.getSessionId()).toBe(sourceId);
+			expect(sessionManager.getLeafId()).toBe(sourceLeaf);
+			expect(auditEntries(session)).toEqual([]);
+			expect(restartSeeds(session)).toEqual([]);
+		} finally {
+			release.resolve();
+			await Promise.allSettled([restart]);
+		}
+	});
+
+	it("returns to the saved predecessor when the successor audit artifact cannot be allocated", async () => {
+		await submit();
+		const { session, sessionManager } = ctx;
+		const audit = await runFreshAudit(session);
+		const sourceId = sessionManager.getSessionId();
+		const sourceFile = session.sessionFile;
+		const before = await sessionFileText(sourceFile);
+		const sourceBytes = await readArtifact(session, audit.artifact);
+		const allocate = ArtifactManager.prototype.allocatePath;
+		const allocation = vi.spyOn(ArtifactManager.prototype, "allocatePath").mockImplementation(async function (
+			this: ArtifactManager,
+			type,
+		) {
+			if (type === "fresh-audit" && session.sessionManager.getSessionId() !== sourceId) {
+				throw new Error("fixture: successor artifact allocation failed");
+			}
+			return await allocate.call(this, type);
+		});
+		try {
+			await expect(sdkModule.restartFromAuditArtifact(session, audit.artifact)).rejects.toThrow(/could not seed/i);
+		} finally {
+			allocation.mockRestore();
+		}
+		expect(session.sessionManager.getSessionId()).toBe(sourceId);
+		expect(session.sessionFile).toBe(sourceFile);
+		expect(await sessionFileText(sourceFile)).toBe(before);
+		expect(await readArtifact(session, audit.artifact)).toBe(sourceBytes);
+		expect(restartSeeds(session)).toEqual([]);
+		await session.prompt("Continue from the restored session");
+		expect(JSON.stringify(mock.calls.at(-1)?.context.messages)).toContain(request);
+	});
+
+	it("does not retry a persisted seed if its provenance publication fails", async () => {
+		await submit();
+		const { session } = ctx;
+		const audit = await runFreshAudit(session);
+		const publish = ManagedSessionDescendantStore.prototype.publishNoReplaceSync;
+		const spy = vi
+			.spyOn(ManagedSessionDescendantStore.prototype, "publishNoReplaceSync")
+			.mockImplementation(function (this: ManagedSessionDescendantStore, ...args) {
+				if (/^[0-9a-f-]{36}\.json$/.test(args[0])) throw new Error("fixture: provenance write failed");
+				return publish.apply(this, args);
+			});
+		try {
+			await expect(sdkModule.restartFromAuditArtifact(session, audit.artifact)).rejects.toThrow(
+				/unconfirmed.*provenance write failed/,
+			);
+		} finally {
+			spy.mockRestore();
+		}
+		expect(restartSeeds(session)).toHaveLength(1);
+		expect(await sessionFileText(session.sessionFile)).toContain("fresh-audit-restart");
+		await expect(runFreshAudit(session)).rejects.toThrow("Nothing to audit yet");
+		await session.prompt("Only this new request is verifiable");
+		const next = await runFreshAudit(session);
+		expect(next.record.bundle.userRequests.unverifiedSeeds).toBe(1);
+		expect(next.record.bundle.userRequests.entries).toEqual([
+			{ index: 1, text: "Only this new request is verifiable" },
+		]);
+	});
+
+	it.each(["REJECT", "OKAY"] as const)("only switches and rebuilds after choosing restart for %s", async verdict => {
+		await submit();
+		setThemeInstance(await loadTestTheme());
+		queueVerdict(
+			verdict === "OKAY"
+				? {
+						...VERDICT,
+						verdict,
+						alternative_strategy: "",
+						reversible_comparison: undefined,
+						stop_condition: undefined,
+					}
+				: VERDICT,
+		);
+		const sourceId = ctx.sessionManager.getSessionId();
+		const sourceFile = ctx.session.sessionFile;
+		const entered = Promise.withResolvers<void>();
+		const choose = Promise.withResolvers<string>();
+		const tui = view(() => {
+			entered.resolve();
+			return choose.promise;
+		});
+		const command = tui.command.handleFreshAuditCommand("");
+		try {
+			await Promise.race([entered.promise, command]);
+			expect(tui.showHookSelector).toHaveBeenCalledWith(expect.stringContaining(verdict), [
+				SHARE_CHOICE,
+				RESTART_CHOICE,
+				CONTINUE_CHOICE,
+			]);
+			expect(ctx.sessionManager.getSessionId()).toBe(sourceId);
+			expect(restartSeeds(ctx.session)).toEqual([]);
+			choose.resolve(RESTART_CHOICE);
+			await command;
+			expect(tui.showError).not.toHaveBeenCalled();
+			expect(ctx.sessionManager.getSessionId()).not.toBe(sourceId);
+			expect(tui.rebuildChatFromMessages).toHaveBeenCalledWith("replace-identity");
+			expect(restartSeeds(ctx.session)).toHaveLength(1);
+			expect(await sessionFileText(sourceFile)).not.toContain(FRESH_AUDIT_SHARED_MESSAGE_TYPE);
+			expect(mock.calls).toHaveLength(1);
+		} finally {
+			choose.resolve(CONTINUE_CHOICE);
+			await command;
+		}
+	});
+
+	it("keeps the audited session open and the view unchanged when its switch hook vetoes restart", async () => {
+		await submit();
+		setThemeInstance(await loadTestTheme());
+		const sourceId = ctx.sessionManager.getSessionId();
+		const sourceFile = ctx.session.sessionFile;
+		const veto = vi.fn(() => ({ cancel: true as const }));
+		beforeNewSession = veto;
+		let transcript: string | undefined;
+		const tui = view(async () => {
+			transcript = await sessionFileText(sourceFile);
+			return RESTART_CHOICE;
+		});
+		await tui.command.handleFreshAuditCommand("");
+		expect(veto).toHaveBeenCalledTimes(1);
+		expect(tui.showStatus).toHaveBeenCalledWith(expect.stringContaining("current session is unchanged"));
+		expect(tui.showError).not.toHaveBeenCalled();
+		expect(tui.rebuildChatFromMessages).not.toHaveBeenCalled();
+		expect(ctx.sessionManager.getSessionId()).toBe(sourceId);
+		expect(ctx.session.sessionFile).toBe(sourceFile);
+		if (transcript === undefined) throw new Error("restart choice did not capture the audited transcript");
+		expect(await sessionFileText(sourceFile)).toBe(transcript);
+		expect(restartSeeds(ctx.session)).toEqual([]);
 	});
 });

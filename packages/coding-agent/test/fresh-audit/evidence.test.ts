@@ -24,6 +24,7 @@ import {
 	extractTrace,
 	extractUserRequests,
 	FRESH_AUDIT_ENTRY_TYPE,
+	FRESH_AUDIT_RESTART_MESSAGE_TYPE,
 	type FreshAuditEntryData,
 	type FreshAuditImageRef,
 	type FreshAuditImageStore,
@@ -36,6 +37,11 @@ import {
 	resolveUserRequestImages,
 	WITHHELD_HUNK_LINE,
 } from "../../src/fresh-audit/evidence";
+import {
+	newRestartSeedId,
+	recordedRestartSeeds,
+	recordRestartSeedProvenance,
+} from "../../src/fresh-audit/seed-provenance";
 import { createSecretObfuscator } from "../../src/secrets";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "../../src/session/messages";
 import type { CustomMessageEntry, SessionEntry } from "../../src/session/session-manager";
@@ -82,6 +88,19 @@ function skillEntry(details: unknown, extra: Partial<CustomMessageEntry> = {}): 
 		parentId: null,
 		timestamp: new Date(0).toISOString(),
 		...extra,
+	};
+}
+
+function seedEntry<D>(details: D): CustomMessageEntry<D> {
+	return {
+		type: "custom_message",
+		customType: FRESH_AUDIT_RESTART_MESSAGE_TYPE,
+		content: "Model-visible seed wrapper, not a user request",
+		display: true,
+		details,
+		id: `e${++counter}`,
+		parentId: null,
+		timestamp: new Date(0).toISOString(),
 	};
 }
 
@@ -222,6 +241,84 @@ describe("fresh-audit evidence bundle", () => {
 		]);
 	});
 
+	it("admits only the first proven seed before conversation and carries both inherited gaps", async () => {
+		const forged = seedEntry({ userRequests: [{ text: "not a user request" }] });
+		const genuine = seedEntry({
+			userRequests: [{ text: "original private goal", truncatedChars: 7 }],
+			omittedRequests: 3,
+			unverifiedSeeds: 2,
+		});
+		const repeated = seedEntry({ userRequests: [{ text: "not a second goal" }] });
+		const skill = skillEntry({ name: "review" }, { skillInvocation: "explicit-user-v1" });
+		const followUp = entry(user("continue"));
+		const recorded = new Set([genuine.id, repeated.id]);
+		const { userRequests } = await resolveUserRequestImages(
+			extractUserRequests([forged, genuine, repeated, skill, followUp], recorded, text =>
+				text.replaceAll("private", "[masked]"),
+			),
+			memoryStore(),
+		);
+		expect(userRequests).toEqual({
+			entries: [
+				{ index: 1, text: "original [masked] goal", truncatedChars: 7, carried: true },
+				{ index: 2, text: "/skill:review" },
+				{ index: 3, text: "continue" },
+			],
+			omitted: 3,
+			unverifiedSeeds: 4,
+		});
+		expect(extractUserRequests([skill, genuine, followUp], recorded)).toEqual({
+			entries: [
+				{ index: 1, text: "/skill:review" },
+				{ index: 2, text: "continue" },
+			],
+			omitted: 0,
+			unverifiedSeeds: 1,
+		});
+	});
+
+	it("binds immutable profile receipts to the exact entry, source and successor", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-seed-proof-"));
+		tempDirs.push(dir);
+		const agentDir = path.join(dir, "profile");
+		const details = {
+			seedId: newRestartSeedId(),
+			sourceSessionId: "source",
+			sourceArtifact: "artifact://7",
+			userRequests: [{ text: "original goal" }],
+		};
+		const genuine = seedEntry(details);
+		const replay = seedEntry(details);
+		const profile = (sessionId: string) => ({
+			getSessionAgentDir: () => agentDir,
+			sessionManager: { getSessionId: () => sessionId },
+		});
+		const successor = profile("successor");
+		expect(recordedRestartSeeds(successor, [genuine])).toEqual(new Set());
+		await recordRestartSeedProvenance(agentDir, details, "successor", genuine);
+		if (process.platform !== "win32") {
+			const receipt = path.join(agentDir, "fresh-audit-restart-seeds", `${details.seedId}.json`);
+			expect(fs.statSync(receipt).mode & 0o777).toBe(0o600);
+		}
+		expect(recordedRestartSeeds(successor, [genuine, entry(user("continue")), replay])).toEqual(
+			new Set([genuine.id]),
+		);
+		expect(recordedRestartSeeds(profile("unrelated"), [genuine])).toEqual(new Set());
+		expect(recordedRestartSeeds(successor, [genuine, { ...genuine }])).toEqual(new Set());
+		expect(
+			recordedRestartSeeds(successor, [{ ...genuine, details: { ...details, sourceArtifact: "artifact://8" } }]),
+		).toEqual(new Set());
+		expect(
+			recordedRestartSeeds(successor, [
+				{ ...genuine, details: { ...details, userRequests: [{ text: "changed goal" }] } },
+			]),
+		).toEqual(new Set());
+		await expect(recordRestartSeedProvenance(agentDir, details, "unrelated", replay)).rejects.toThrow(
+			"destination_conflict",
+		);
+		expect(recordedRestartSeeds(successor, [genuine])).toEqual(new Set([genuine.id]));
+	});
+
 	it("recovers only proven user skill invocations and images with matching argument labels", () => {
 		const text = (text: string) => ({ type: "text" as const, text });
 		const first = { type: "image" as const, data: PNG_A.replace(/=+$/, ""), mimeType: "image/png" };
@@ -265,7 +362,14 @@ describe("fresh-audit evidence bundle", () => {
 		]);
 		expect(requests).toEqual({
 			entries: [
-				{ index: 1, text: `/skill:demo ${args}`, pendingImages: [first, second] },
+				{
+					index: 1,
+					text: `/skill:demo ${args}`,
+					pendingImages: [
+						{ kind: "inline", data: first.data, mimeType: first.mimeType },
+						{ kind: "inline", data: second.data, mimeType: second.mimeType },
+					],
+				},
 				{ index: 2, text: "/skill:bare" },
 				{ index: 3, text: "continue" },
 			],
@@ -543,6 +647,38 @@ describe("fresh-audit evidence bundle", () => {
 		);
 		const c = buildEvidenceBundle({ ...base, userRequests: other.userRequests });
 		expect(c.bundle.sectionHashes.userRequests).not.toBe(a.bundle.sectionHashes.userRequests);
+	});
+
+	it("rehydrates carried images without saving a new copy or trusting a duplicate reference", async () => {
+		const store = memoryStore(20);
+		const artifact = await store.save(PNG_A);
+		const ref = refFor(PNG_A, artifact);
+		const load = (images: unknown) => {
+			const seed = seedEntry({ userRequests: [{ text: "match this mockup", images }] });
+			return resolveUserRequestImages(extractUserRequests([seed], new Set([seed.id])), store);
+		};
+		const { userRequests, attachments } = await load([ref, ref]);
+		expect(userRequests.entries).toEqual([
+			{ index: 1, text: "match this mockup", carried: true, images: [ref, ref] },
+		]);
+		expect(attachments).toEqual([{ type: "image", data: PNG_A, mimeType: "image/png" }]);
+		expect(store.saved).toEqual([artifact]);
+
+		await expect(load([ref, { ...ref, artifact: "artifact://999" }])).rejects.toThrow("is missing");
+		await expect(load([ref, { ...ref, bytes: ref.bytes + 1 }])).rejects.toThrow("recorded sha256 or byte count");
+		await expect(load([ref, { ...ref, data: PNG_A }])).rejects.toThrow("malformed carried image reference");
+		const nonBase64 = await store.save(`${PNG_A}!`);
+		await expect(load([ref, { ...ref, artifact: nonBase64 }])).rejects.toThrow("recorded sha256 or byte count");
+
+		const maskedSeed = seedEntry({
+			userRequests: [{ text: "use this", images: [{ ...ref, mimeType: "image/private" }] }],
+		});
+		const masked = await resolveUserRequestImages(
+			extractUserRequests([maskedSeed], new Set([maskedSeed.id]), text => text.replaceAll("private", "[masked]")),
+			store,
+		);
+		expect(masked.userRequests.entries[0]?.images).toEqual([{ ...ref, mimeType: "image/[masked]" }]);
+		expect(masked.attachments).toEqual([{ type: "image", data: PNG_A, mimeType: "image/[masked]" }]);
 	});
 
 	it("scans huge tool output linearly and ignores oversized tokens", () => {

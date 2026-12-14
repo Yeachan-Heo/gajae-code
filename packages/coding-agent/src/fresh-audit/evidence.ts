@@ -26,6 +26,8 @@ import { workspacePhysicalPath } from "./workspace-guard";
 export const FRESH_AUDIT_BUNDLE_SCHEMA = "gjc.fresh_audit.evidence.v1";
 /** Session custom-entry type recording each persisted audit (never sent to the model). */
 export const FRESH_AUDIT_ENTRY_TYPE = "fresh-audit";
+/** Reserved custom message type for a restart seed. The label alone confers no provenance. */
+export const FRESH_AUDIT_RESTART_MESSAGE_TYPE = "fresh-audit-restart";
 
 const MAX_USER_REQUEST_CHARS = 16_000;
 const MAX_USER_REQUESTS_TOTAL_CHARS = 64_000;
@@ -122,6 +124,8 @@ export interface FreshAuditImageRef {
 export interface FreshAuditUserRequest {
 	/** 1-based ordinal among user requests in the session branch. */
 	index: number;
+	/** The request came from a verified restart seed rather than the live transcript. */
+	carried?: true;
 	text: string;
 	/** Characters omitted from the end of an oversized request. */
 	truncatedChars?: number;
@@ -130,8 +134,12 @@ export interface FreshAuditUserRequest {
 }
 
 /** A user request as read from the transcript; its images are resolved by {@link resolveUserRequestImages}. */
-interface FreshAuditUserRequestDraft extends Omit<FreshAuditUserRequest, "images"> {
-	pendingImages?: ImageContent[];
+export interface FreshAuditUserRequestDraft extends Omit<FreshAuditUserRequest, "images"> {
+	pendingImages?: (
+		| { kind: "inline"; data: string; mimeType: string }
+		| { kind: "carried"; ref: FreshAuditImageRef; maskedMimeType?: string }
+		| { kind: "malformed" }
+	)[];
 }
 
 /** Session artifact access used to stage or re-read request images. */
@@ -209,6 +217,8 @@ export interface FreshAuditEntryData {
 	createdAt: string;
 	sectionHashes: FreshAuditSectionHashes;
 	traceTotal: number;
+	/** Present when the audit artifact was copied into a restarted session. */
+	copiedFrom?: { sessionId: string; artifact: string };
 }
 
 export interface FreshAuditPriorAudit {
@@ -232,8 +242,10 @@ export interface FreshAuditEvidenceBundle {
 	userFocusTruncatedChars?: number;
 	userRequests: {
 		entries: FreshAuditUserRequest[];
-		/** Middle requests left out for size. */
+		/** Middle requests left out for size, including gaps inherited through a verified seed. */
 		omitted: number;
+		/** Seeds with missing provenance or outside the seed window, including inherited gaps. */
+		unverifiedSeeds?: number;
 	};
 	trace: { entries: FreshAuditTraceEntry[]; total: number; omitted: number };
 	/** Absent from evidence that did not collect the workspace. */
@@ -479,16 +491,86 @@ function skillRequest(
 	return { text: redact ? redact(text) : text, images };
 }
 
-/**
- * Extract non-synthetic user requests and explicitly invoked user skills.
- * Other custom messages, compaction, and branch summaries never count.
- */
-export function extractUserRequests(
+const IMAGE_REF_KEYS = ["artifact", "mimeType", "bytes", "sha256"];
+
+function isImageRef(value: unknown): value is FreshAuditImageRef {
+	if (!value || typeof value !== "object" || Array.isArray(value) || !hasOnlyKeys(value, IMAGE_REF_KEYS)) return false;
+	if (!IMAGE_REF_KEYS.every(key => Object.hasOwn(value, key))) return false;
+	const { artifact, mimeType, bytes, sha256 } = value as Record<string, unknown>;
+	return (
+		typeof artifact === "string" &&
+		/^artifact:\/\/\d+$/.test(artifact) &&
+		typeof mimeType === "string" &&
+		/^image\/[a-z0-9.+-]+$/i.test(mimeType) &&
+		typeof bytes === "number" &&
+		Number.isSafeInteger(bytes) &&
+		bytes > 0 &&
+		typeof sha256 === "string" &&
+		/^[0-9a-f]{64}$/.test(sha256)
+	);
+}
+
+function carriedCount(value: unknown): number {
+	return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : 0;
+}
+
+interface ExtractedUserRequests {
+	entries: FreshAuditUserRequestDraft[];
+	omitted: number;
+	unverifiedSeeds?: number;
+}
+
+function collectUserRequests(
 	entries: readonly SessionEntry[],
+	recordedSeeds: ReadonlySet<string> | undefined,
 	redact?: FreshAuditRedactor,
 ): ExtractedUserRequests {
 	const all: FreshAuditUserRequestDraft[] = [];
+	let seedAllowed = true;
+	let omitted = 0;
+	let unverifiedSeeds = 0;
 	for (const entry of entries) {
+		if (entry.type === "custom_message" && entry.customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE) {
+			if (!seedAllowed || !recordedSeeds?.has(entry.id)) {
+				unverifiedSeeds++;
+				continue;
+			}
+			seedAllowed = false;
+			const details = entry.details as {
+				userRequests?: unknown;
+				omittedRequests?: unknown;
+				unverifiedSeeds?: unknown;
+			};
+			unverifiedSeeds += carriedCount(details.unverifiedSeeds);
+			omitted += carriedCount(details.omittedRequests);
+			if (!Array.isArray(details.userRequests)) continue;
+			for (const raw of details.userRequests) {
+				if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+				const { text, images, truncatedChars } = raw as Record<string, unknown>;
+				if (typeof text !== "string") continue;
+				const pendingImages: FreshAuditUserRequestDraft["pendingImages"] =
+					images === undefined
+						? undefined
+						: Array.isArray(images)
+							? images.map(ref =>
+									isImageRef(ref)
+										? { kind: "carried", ref, ...(redact ? { maskedMimeType: redact(ref.mimeType) } : {}) }
+										: { kind: "malformed" },
+								)
+							: [{ kind: "malformed" }];
+				const bounded = truncateChars(redact ? redact(text) : text, MAX_USER_REQUEST_CHARS);
+				const truncated = carriedCount(truncatedChars) + (bounded.truncatedChars ?? 0);
+				all.push({
+					index: all.length + 1,
+					carried: true,
+					text: bounded.text,
+					...(truncated > 0 ? { truncatedChars: truncated } : {}),
+					...(pendingImages?.length ? { pendingImages } : {}),
+				});
+			}
+			continue;
+		}
+		if (entry.type === "message") seedAllowed = false;
 		const request =
 			entry.type === "custom_message"
 				? skillRequest(entry, redact)
@@ -496,6 +578,7 @@ export function extractUserRequests(
 					? splitContent(entry.message.content, redact)
 					: undefined;
 		if (!request) continue;
+		seedAllowed = false;
 		const { text, images } = request;
 		if (!text.trim() && images.length === 0) continue;
 		const bounded = truncateChars(text, MAX_USER_REQUEST_CHARS);
@@ -503,23 +586,49 @@ export function extractUserRequests(
 			index: all.length + 1,
 			text: bounded.text,
 			...(bounded.truncatedChars ? { truncatedChars: bounded.truncatedChars } : {}),
-			...(images.length > 0 ? { pendingImages: redact ? redactStrings(images, redact) : images } : {}),
+			...(images.length > 0
+				? {
+						pendingImages: images.map(({ data, mimeType }) => ({
+							kind: "inline",
+							data,
+							mimeType: redact ? redact(mimeType) : mimeType,
+						})),
+					}
+				: {}),
 		});
 	}
+	return { entries: all, omitted, ...(unverifiedSeeds > 0 ? { unverifiedSeeds } : {}) };
+}
+
+/** All bounded requests before dropping middle requests, with stable indices. */
+export function extractEveryUserRequest(
+	entries: readonly SessionEntry[],
+	recordedSeeds?: ReadonlySet<string>,
+	redact?: FreshAuditRedactor,
+): FreshAuditUserRequestDraft[] {
+	return collectUserRequests(entries, recordedSeeds, redact).entries;
+}
+
+/**
+ * Extract verbatim user requests, explicit user skills and the first verified
+ * seed before conversation starts. Unverified or later seed labels only count
+ * as missing evidence; their contents are not extracted.
+ */
+export function extractUserRequests(
+	entries: readonly SessionEntry[],
+	recordedSeeds?: ReadonlySet<string>,
+	redact?: FreshAuditRedactor,
+): ExtractedUserRequests {
+	const extracted = collectUserRequests(entries, recordedSeeds, redact);
+	const all = extracted.entries;
 	let total = all.reduce((sum, request) => sum + request.text.length, 0);
 	// Keep the original request and the most recent ones; drop from the middle.
-	let omitted = 0;
 	while (total > MAX_USER_REQUESTS_TOTAL_CHARS && all.length > 2) {
 		const [removed] = all.splice(1, 1);
 		total -= removed.text.length;
-		omitted++;
+		extracted.omitted++;
 	}
-	return { entries: all, omitted };
-}
-
-interface ExtractedUserRequests {
-	entries: FreshAuditUserRequestDraft[];
-	omitted: number;
+	return extracted;
 }
 
 /**
@@ -1879,8 +1988,20 @@ function describeImagePayload(data: string): { bytes: number; sha256: string } {
 	return { bytes: decoded.byteLength, sha256: createHash("sha256").update(decoded).digest("hex") };
 }
 
+/** Verify both the reference shape and the exact bytes, rejecting permissive base64 decoding. */
+export function verifyImagePayload(ref: unknown, data: string): boolean {
+	if (!isImageRef(ref)) return false;
+	const decoded = Buffer.from(data, "base64");
+	if (decoded.byteLength !== ref.bytes) return false;
+	const canonical = decoded.toString("base64");
+	return (
+		(data === canonical || data === canonical.replace(/=+$/, "")) &&
+		createHash("sha256").update(decoded).digest("hex") === ref.sha256
+	);
+}
+
 /**
- * Persist the inline images of the extracted requests as session artifacts.
+ * Persist inline images and verify images carried by a restart seed.
  * Returns the bundle's request section plus the image payloads, in reference
  * order and deduplicated by content. An image that cannot be persisted fails
  * the audit instead of being dropped. An inline image that one of `knownImages`
@@ -1892,9 +2013,10 @@ export async function resolveUserRequestImages(
 	knownImages: readonly FreshAuditImageRef[] = [],
 ): Promise<{ userRequests: FreshAuditEvidenceBundle["userRequests"]; attachments: ImageContent[] }> {
 	const attachments: ImageContent[] = [];
-	const bySha = new Map<string, FreshAuditImageRef>();
+	const byContent = new Map<string, FreshAuditImageRef>();
 	const storedCopy = async (mimeType: string, payload: { bytes: number; sha256: string }, data: string) => {
 		for (const known of knownImages) {
+			if (!isImageRef(known)) continue;
 			if (known.sha256 !== payload.sha256 || known.bytes !== payload.bytes || known.mimeType !== mimeType) continue;
 			if ((await store.load(known.artifact)) === data) return known;
 		}
@@ -1904,23 +2026,46 @@ export async function resolveUserRequestImages(
 	for (const draft of extracted.entries) {
 		const { pendingImages, ...request } = draft;
 		const images: FreshAuditImageRef[] = [];
-		for (const { data, mimeType } of pendingImages ?? []) {
-			const payload = describeImagePayload(data);
-			const ref = bySha.get(payload.sha256) ??
-				(await storedCopy(mimeType, payload, data)) ?? {
-					artifact: await store.save(data),
-					mimeType,
-					...payload,
-				};
-			if (!bySha.has(ref.sha256)) {
-				bySha.set(ref.sha256, ref);
+		for (const [position, pending] of (pendingImages ?? []).entries()) {
+			const label = `Image ${position + 1} of user request ${draft.index}`;
+			let ref: FreshAuditImageRef;
+			let data: string;
+			if (pending.kind === "malformed") {
+				throw new Error(`${label} has a malformed carried image reference; the restart seed is corrupt.`);
+			}
+			if (pending.kind === "inline") {
+				const { mimeType } = pending;
+				data = pending.data;
+				const payload = describeImagePayload(data);
+				ref = byContent.get(`${payload.sha256}:${mimeType}`) ??
+					(await storedCopy(mimeType, payload, data)) ?? {
+						artifact: await store.save(data),
+						mimeType,
+						...payload,
+					};
+			} else {
+				ref = pending.ref;
+				const loaded = await store.load(ref.artifact);
+				if (loaded === undefined) {
+					throw new Error(`${label} (${ref.artifact}) is missing from this session's artifacts.`);
+				}
+				if (!verifyImagePayload(ref, loaded)) {
+					throw new Error(`${label} (${ref.artifact}) does not match its recorded sha256 or byte count.`);
+				}
+				if (pending.maskedMimeType !== undefined) ref = { ...ref, mimeType: pending.maskedMimeType };
+				data = loaded;
+			}
+			const key = `${ref.sha256}:${ref.mimeType}`;
+			if (!byContent.has(key)) {
+				byContent.set(key, ref);
 				attachments.push({ type: "image", data, mimeType: ref.mimeType });
 			}
 			images.push(ref);
 		}
 		entries.push({ ...request, ...(images.length > 0 ? { images } : {}) });
 	}
-	return { userRequests: { entries, omitted: extracted.omitted }, attachments };
+	const { omitted, unverifiedSeeds } = extracted;
+	return { userRequests: { entries, omitted, ...(unverifiedSeeds ? { unverifiedSeeds } : {}) }, attachments };
 }
 
 /**
@@ -1930,6 +2075,7 @@ export async function resolveUserRequestImages(
 function userRequestsHashView(userRequests: FreshAuditEvidenceBundle["userRequests"]): unknown {
 	return {
 		omitted: userRequests.omitted,
+		...(userRequests.unverifiedSeeds ? { unverifiedSeeds: userRequests.unverifiedSeeds } : {}),
 		entries: userRequests.entries.map(request =>
 			request.images
 				? {
@@ -2027,6 +2173,8 @@ export async function collectEvidenceBundle(options: {
 	images: FreshAuditImageStore;
 	/** Image refs of a prior audit, reused when their artifact still holds the same payload. */
 	knownImages?: readonly FreshAuditImageRef[];
+	/** Entry identities resolved from runtime provenance before masking. */
+	recordedSeeds?: ReadonlySet<string>;
 	userFocus?: string;
 	/** Masks configured secrets in session text, the workspace state, and the focus before bounding. */
 	redact?: FreshAuditRedactor;
@@ -2056,7 +2204,7 @@ export async function collectEvidenceBundle(options: {
 	const { userRequests, attachments } = await resolveUserRequestImages(
 		// Select by original labels and provenance, so a masked image reference
 		// cannot lose its attachment and bypass the critic's masking refusal.
-		extractUserRequests(options.entries, redact),
+		extractUserRequests(options.entries, options.recordedSeeds, redact),
 		options.images,
 		options.knownImages,
 	);

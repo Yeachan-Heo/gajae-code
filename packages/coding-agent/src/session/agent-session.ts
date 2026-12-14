@@ -381,6 +381,8 @@ import {
 	type SkillWarning,
 } from "../extensibility/skills";
 import { expandSlashCommand, type FileSlashCommand } from "../extensibility/slash-commands";
+import { FRESH_AUDIT_RESTART_MESSAGE_TYPE } from "../fresh-audit/evidence";
+import { freshAuditSeedTransition } from "../fresh-audit/seed-transition";
 import { assertDeepInterviewIntentManifest } from "../gjc-runtime/deep-interview-state";
 import { buildGjcRuntimeSessionEnv, consumePendingGoalModeRequest } from "../gjc-runtime/goal-mode-request";
 import {
@@ -3224,6 +3226,18 @@ type SuccessorSessionAdmission = {
 	active: boolean;
 };
 
+type NewSessionAuditSeed = Pick<CustomMessage, "content" | "details">;
+type AuditSeedEntry = { id: string; parentId: string | null; timestamp: string };
+type SeedNewSessionFromAudit = (sendSeed: (seed: NewSessionAuditSeed) => Promise<AuditSeedEntry>) => Promise<void>;
+type AgentNewSessionOptions = NewSessionOptions & {
+	[freshAuditSeedTransition]?: {
+		/** Checks the source after the veto hook and again before adopting the prepared successor. */
+		beforeAuditSwitch?: () => Promise<void>;
+		/** Seeds the committed successor before its switch hook can submit a turn. */
+		seedFromAudit: SeedNewSessionFromAudit;
+	};
+};
+
 type SessionAdmissionLease = {
 	release(): void;
 };
@@ -3431,6 +3445,7 @@ const SAMPLING_SETTING_PATHS = ["temperature", "topP", "topK", "minP", "presence
  */
 const RECAP_INVALIDATING_TRANSITIONS: readonly string[] = [
 	"new-session",
+	"restart-from-audit",
 	"switch-session",
 	"clear-context",
 	"fork",
@@ -4977,6 +4992,7 @@ export class AgentSession {
 	readonly #toolSessionTransitionCleanups = new Set<() => Promise<void> | void>();
 	readonly #deferredOwnerShutdownFinalizations = new Set<Promise<void>>();
 	#newSessionTransition: Promise<boolean> | undefined;
+	#pendingExtensionNewSessionSetups = 0;
 	// Extension system
 	#extensionRunner: ExtensionRunner | undefined = undefined;
 	/** SDK follow-up ownership by queued message and the attempt that dequeues it. */
@@ -5603,6 +5619,11 @@ export class AgentSession {
 		}
 	}
 
+	/** Direct and already-admitted publishers must not interpose before a restart seed. */
+	#assertRestartAllowsPublication(): void {
+		if (this.#sessionTransitionKind === "restart-from-audit") this.#assertExternalSessionIngress();
+	}
+
 	/**
 	 * Reject a turn start while a handoff transition owns the session. Handoff never
 	 * routes its own generation/injection through these turn-start chokepoints, and
@@ -5735,7 +5756,10 @@ export class AgentSession {
 		// First fallible step, before any side effect: a throw here leaves no transition half begun.
 		const claimTransition = sessionClaimSetOf(this.sessionManager).transition();
 		try {
-			if (["new-session", "switch-session", "clear-context", "fork", "branch", "navigate-tree"].includes(kind)) {
+			if (
+				kind === "restart-from-audit" ||
+				["new-session", "switch-session", "clear-context", "fork", "branch", "navigate-tree"].includes(kind)
+			) {
 				for (const controller of this.#configurationReloadControllers) controller.abort();
 			}
 			if (RECAP_INVALIDATING_TRANSITIONS.includes(kind)) {
@@ -18731,6 +18755,7 @@ export class AgentSession {
 		observationId?: string,
 		explicitUserSkill = false,
 	): Promise<string | undefined> {
+		this.#assertUnreservedCustomMessageType(customType);
 		if (this.#isEphemeralCustomMessageType(customType)) return undefined;
 		return this.sessionManager.appendCustomMessageEntry(
 			customType,
@@ -18746,22 +18771,28 @@ export class AgentSession {
 
 	/** Append an additive custom entry to this session; throws inline when the append is refused. */
 	async appendCustomEntryForSession<T = unknown>(customType: string, data?: T): Promise<string | undefined> {
+		this.#assertUnreservedCustomMessageType(customType);
 		return this.sessionManager.appendCustomEntry(customType, data);
 	}
 
 	/** Append a custom entry from a synchronous call site; throws inline when the append is refused. */
 	appendCustomEntryInBackground<T = unknown>(customType: string, data?: T): Promise<BackgroundPublicationResult> {
+		this.#assertUnreservedCustomMessageType(customType);
 		this.sessionManager.appendCustomEntry(customType, data);
 		return Promise.resolve({ committed: true });
 	}
 
 	/** Publish a message from a synchronous call site. */
 	appendMessageInBackground(message: SessionPersistedMessage): Promise<BackgroundPublicationResult> {
+		if (message.role === "custom") this.#assertUnreservedCustomMessageType(message.customType);
+		this.#assertRestartAllowsPublication();
 		return this.#publishMessageInBackground(message);
 	}
 
 	/** Append a message to this session. */
 	async appendMessageForSession(message: SessionPersistedMessage): Promise<string> {
+		if (message.role === "custom") this.#assertUnreservedCustomMessageType(message.customType);
+		this.#assertRestartAllowsPublication();
 		return this.sessionManager.appendMessage(message);
 	}
 
@@ -20426,18 +20457,22 @@ export class AgentSession {
 			getContextUsage: () => this.getContextUsage(),
 			waitForIdle: () => this.waitForIdle(),
 			newSession: async options => {
-				const success = await this.newSession({ parentSession: options?.parentSession });
-				if (!success) {
-					return { cancelled: true };
-				}
-				if (options?.setup) {
-					try {
-						await options.setup(this.sessionManager);
-					} finally {
-						await this.notifySessionIdentityChanged();
+				const setup = options?.setup;
+				if (setup) this.#pendingExtensionNewSessionSetups++;
+				try {
+					const success = await this.newSession({ parentSession: options?.parentSession });
+					if (!success) return { cancelled: true };
+					if (setup) {
+						try {
+							await setup(this.sessionManager);
+						} finally {
+							await this.notifySessionIdentityChanged();
+						}
 					}
+					return { cancelled: false };
+				} finally {
+					if (setup) this.#pendingExtensionNewSessionSetups--;
 				}
-				return { cancelled: false };
 			},
 			branch: async entryId => {
 				const result = await this.branch(entryId);
@@ -21099,6 +21134,7 @@ export class AgentSession {
 		origin: "turn" | "external" = "external",
 		allowCancelAndSubmit = false,
 	): void {
+		this.#assertUnreservedCustomMessageType(message.customType);
 		// A hidden next-turn message queued during a handoff transition would be
 		// dropped when the successor clears predecessor queues; reject it as busy so
 		// the caller can retry against the settled session.
@@ -21388,10 +21424,18 @@ export class AgentSession {
 		this.#followUpMessages = this.#followUpMessages.filter(entry => !unbound(entry));
 	}
 
+	#assertUnreservedCustomMessageType(customType: string): void {
+		// A restart seed is a trusted record of the user's earlier requests, not general custom context.
+		if (customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE) {
+			throw new Error(`Custom message type ${customType} is reserved for restart from audit.`);
+		}
+	}
+
 	async #dispatchCustomMessage<T>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
 		options?: SendCustomMessageOptions,
 	): Promise<void> {
+		this.#assertUnreservedCustomMessageType(message.customType);
 		this.#assertRecoveryHydrationPromoted();
 		this.#assertExternalSessionIngress();
 		if (options?.preflightSignal?.aborted) throw promptPreflightCancelledError();
@@ -23856,8 +23900,33 @@ export class AgentSession {
 	 * @param options - Optional initial messages and parent session path
 	 * @returns true if completed, false if cancelled by hook
 	 */
-	newSession(options?: NewSessionOptions): Promise<boolean> {
-		if (this.#newSessionTransition) return this.#newSessionTransition;
+	newSession(options?: AgentNewSessionOptions): Promise<boolean> {
+		const audit = options?.[freshAuditSeedTransition];
+		if (this.#newSessionTransition) {
+			if (audit || this.#sessionTransitionKind === "restart-from-audit") {
+				const operation = audit ? "restart from audit" : "start a new session";
+				return Promise.reject(
+					Object.assign(
+						new AgentBusyError(`Cannot ${operation} while ${this.#sessionTransitionKind} is in progress.`),
+						{ code: "busy" },
+					),
+				);
+			}
+			return this.#newSessionTransition;
+		}
+		if (audit && options?.drop) {
+			return Promise.reject(new Error("Restart from audit must preserve the source session."));
+		}
+		if (audit && !this.sessionFile) {
+			return Promise.reject(new Error("Restart from audit requires a persisted source session."));
+		}
+		if (audit && this.#pendingExtensionNewSessionSetups > 0) {
+			return Promise.reject(
+				Object.assign(new AgentBusyError("Cannot restart from audit while an extension is setting up a session."), {
+					code: "busy",
+				}),
+			);
+		}
 		// /drop deletes the predecessor after the successor is live. A transcript another
 		// process changed is not this opener's to delete: refuse before switching instead
 		// of switching and then reporting a drop that never happened.
@@ -23872,7 +23941,7 @@ export class AgentSession {
 		}
 		// Acquire the shared session-transition lease only when starting a fresh transition
 		// (the dedup above returns the in-flight promise without re-acquiring).
-		this.#beginSessionTransition("new-session");
+		this.#beginSessionTransition(audit ? "restart-from-audit" : "new-session");
 		const previousSessionId = this.sessionId;
 		const transition = this.#runNewSessionTransition(options).finally(async () => {
 			if (!this.#isDisposed) this.#reconnectToAgent();
@@ -23888,7 +23957,8 @@ export class AgentSession {
 		return transition;
 	}
 
-	async #runNewSessionTransition(options?: NewSessionOptions): Promise<boolean> {
+	async #runNewSessionTransition(options?: AgentNewSessionOptions): Promise<boolean> {
+		const audit = options?.[freshAuditSeedTransition];
 		const previousSessionFile = this.sessionFile;
 		const previousWorkflowGateSessionId = this.sessionId;
 		const selectionOnlyDiscoveredBuiltinToolNames = new Set(
@@ -23912,6 +23982,10 @@ export class AgentSession {
 			if (result?.cancel) {
 				return false;
 			}
+		}
+		if (audit) {
+			await audit.beforeAuditSwitch?.();
+			this.#assertSessionAdmissionOpen();
 		}
 
 		const manager = this.#ownedAsyncJobManager ?? AsyncJobManager.instance();
@@ -23952,6 +24026,10 @@ export class AgentSession {
 				await initializeLocalRoot(this.#localProtocolOptions(prepared));
 				this.#assertJobManagerEndpointAdmission(prepared.sessionId, prepared.sessionFile);
 				exactRetirement = await this.#prepareExactMcpControlRetirement();
+				if (audit) {
+					await audit.beforeAuditSwitch?.();
+					this.#assertSessionAdmissionOpen();
+				}
 				if (exactRetirement && !exactRetirement.canCommit())
 					throw new Error("Exact MCP control retirement changed before session adoption");
 				this.#commitPreparedSessionWithExactMcpBoundary(prepared);
@@ -23981,7 +24059,11 @@ export class AgentSession {
 			this.#pendingNextTurnMessages = [];
 			this.#dropUnsavedDeferredResultsAtCommit();
 			this.#scheduledHiddenNextTurnGeneration = undefined;
-			await this.#initializeNewSessionState(nextDiscoverySessionNonMCPToolNames, previousSessionFile);
+			await this.#initializeNewSessionState(
+				nextDiscoverySessionNonMCPToolNames,
+				previousSessionFile,
+				audit?.seedFromAudit,
+			);
 			if (options?.drop && previousSessionFile) {
 				try {
 					await this.sessionManager.dropSession(previousSessionFile);
@@ -24042,6 +24124,10 @@ export class AgentSession {
 				await initializeLocalRoot(this.#localProtocolOptions(prepared));
 				this.#assertJobManagerEndpointAdmission(prepared.sessionId, prepared.sessionFile);
 				exactRetirement = await this.#prepareExactMcpControlRetirement();
+				if (audit) {
+					await audit.beforeAuditSwitch?.();
+					this.#assertSessionAdmissionOpen();
+				}
 				if (exactRetirement && !exactRetirement.canCommit())
 					throw new Error("Exact MCP control retirement changed before session adoption");
 				this.#commitPreparedSessionWithExactMcpBoundary(prepared);
@@ -24072,7 +24158,11 @@ export class AgentSession {
 			this.#pendingNextTurnMessages = [];
 			this.#dropUnsavedDeferredResultsAtCommit();
 			this.#scheduledHiddenNextTurnGeneration = undefined;
-			await this.#initializeNewSessionState(nextDiscoverySessionNonMCPToolNames, previousSessionFile);
+			await this.#initializeNewSessionState(
+				nextDiscoverySessionNonMCPToolNames,
+				previousSessionFile,
+				audit?.seedFromAudit,
+			);
 			if (options?.drop && previousSessionFile) {
 				try {
 					await this.sessionManager.dropSession(previousSessionFile);
@@ -24095,6 +24185,7 @@ export class AgentSession {
 	async #initializeNewSessionState(
 		nextDiscoverySessionNonMCPToolNames: string[] | undefined,
 		previousSessionFile: string | undefined,
+		seedFromAudit: SeedNewSessionFromAudit | undefined,
 	): Promise<void> {
 		// The successor session must not inherit the predecessor's profile marker
 		// or its runtime role overrides; a durable `modelProfile.default` is
@@ -24165,6 +24256,7 @@ export class AgentSession {
 		await this.#syncCommittedSuccessorDelegation();
 		this.#reconnectToAgent();
 		this.#resetIrcRosterDeliveryState();
+		if (seedFromAudit) await this.#seedCommittedAuditSuccessor(seedFromAudit);
 		if (this.#extensionRunner) {
 			await this.#runCommittedSuccessorHook(() =>
 				this.#extensionRunner!.emit({
@@ -24175,6 +24267,68 @@ export class AgentSession {
 			);
 		} else {
 		}
+	}
+
+	async #seedCommittedAuditSuccessor(seedFromAudit: SeedNewSessionFromAudit): Promise<void> {
+		const manager = this.sessionManager;
+		const generation = manager.getSessionIdentityGeneration();
+		if (!manager.getSessionFile()) throw new Error("Restart from audit requires a persisted successor session.");
+		const assertSuccessor = () => {
+			this.#assertSessionAdmissionOpen();
+			this.#assertRecoveryHydrationPromoted();
+			if (manager !== this.sessionManager || generation !== manager.getSessionIdentityGeneration()) {
+				throw new Error("The new session changed before restart from audit could finish seeding it.");
+			}
+		};
+		let available = true;
+		let pendingSeed: Promise<AuditSeedEntry> | undefined;
+		let message: CustomMessage | undefined;
+		const persistSeed = async ({ content, details }: NewSessionAuditSeed): Promise<AuditSeedEntry> => {
+			assertSuccessor();
+			const cleanLiveContext = !this.isStreaming && this.agent.state.messages.length === 0;
+			if (!cleanLiveContext || manager.buildSessionContext().messages.length !== 0) {
+				throw new Error("Restart from audit must seed the new session before any conversation messages.");
+			}
+			const id = manager.appendCustomMessageEntry(FRESH_AUDIT_RESTART_MESSAGE_TYPE, content, true, details, "user");
+			const entry = manager.getEntry(id);
+			if (entry?.type !== "custom_message") throw new Error("The restart from audit seed was not appended.");
+			await manager.ensureOnDisk();
+			await manager.flush();
+			assertSuccessor();
+			message = {
+				role: "custom",
+				customType: entry.customType,
+				content: entry.content,
+				display: entry.display,
+				details: entry.details,
+				attribution: "user",
+				timestamp: Date.parse(entry.timestamp),
+			};
+			associateSessionMessageEntryId(message, id);
+			return { id, parentId: entry.parentId, timestamp: entry.timestamp };
+		};
+		try {
+			await seedFromAudit(seed => {
+				if (!available) return Promise.reject(new Error("The new session's audit seed is no longer available."));
+				available = false;
+				pendingSeed = persistSeed(seed);
+				// Even if the callback drops the promise, the transition joins it before opening ingress.
+				void pendingSeed.catch(() => {});
+				return pendingSeed;
+			});
+		} catch (error) {
+			available = false;
+			// Keep the original callback failure if the seed append failed as well.
+			await pendingSeed?.catch(() => {});
+			throw error;
+		} finally {
+			available = false;
+		}
+		await pendingSeed;
+		if (!message) throw new Error("The new session did not receive its audit seed.");
+		assertSuccessor();
+		// The callback can bind durable provenance before the seed or hook reaches the model.
+		this.agent.appendMessage(message);
 	}
 
 	/**
@@ -34096,6 +34250,7 @@ export class AgentSession {
 		result: BashResult,
 		options?: { excludeFromContext?: boolean; onPersisted?: () => void },
 	): void {
+		this.#assertRestartAllowsPublication();
 		const meta = outputMeta().truncationFromSummary(result, { direction: "tail" }).get();
 		const bashMessage: BashExecutionMessage = {
 			role: "bashExecution",
@@ -34303,6 +34458,7 @@ export class AgentSession {
 		result: PythonResult,
 		options?: { excludeFromContext?: boolean; onPersisted?: () => void },
 	): void {
+		this.#assertRestartAllowsPublication();
 		const meta = outputMeta().truncationFromSummary(result, { direction: "tail" }).get();
 		const pythonMessage: PythonExecutionMessage = {
 			role: "pythonExecution",
@@ -35438,6 +35594,7 @@ export class AgentSession {
 
 	#queueBackgroundExchangeInjection(exchange: BackgroundIrcExchange, options?: { deferFlush?: boolean }): void {
 		this.#assertSessionAdmissionOpen();
+		this.#assertRestartAllowsPublication();
 		this.#pendingBackgroundExchanges.push(exchange);
 		if (!options?.deferFlush) this.#flushOrSchedulePendingBackgroundExchanges();
 	}
@@ -37702,6 +37859,12 @@ export class AgentSession {
 		messageRole: string,
 	): void {
 		for (const msg of returned) {
+			if (msg.customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE) {
+				logger.warn("Dropped a before_agent_start message of a type reserved for restart from audit", {
+					customType: msg.customType,
+				});
+				continue;
+			}
 			target.push({
 				role: "custom",
 				customType: msg.customType,
