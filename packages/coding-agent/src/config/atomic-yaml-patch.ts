@@ -203,18 +203,21 @@ function canonicalConfigPath(configPath: string): string {
 	// absent, and this operation would then read, lock and compare a path that is
 	// about to be deleted and fail as retargeted. An answer is therefore taken only
 	// once it names the file the path leads to; until then the question is repeated.
-	// A spent budget returns the answer unchecked, which is what a bare realpath gives.
-	for (let attempt = 0; ; attempt++) {
+	// Never admit an unconfirmed temporary name as the queue or lock key.
+	for (let attempt = 0; attempt < REALPATH_CONFIRMATION_BUDGET; attempt++) {
 		let answer: string;
 		try {
 			answer = fsSync.realpathSync(resolved);
 		} catch (error) {
 			const absentNow = (error as NodeJS.ErrnoException).code === "ENOENT";
-			if (absentNow && attempt < REALPATH_CONFIRMATION_BUDGET && fsSync.existsSync(resolved)) continue;
+			if (absentNow && fsSync.existsSync(resolved)) continue;
 			return resolveDanglingSymlink(resolved);
 		}
-		if (attempt >= REALPATH_CONFIRMATION_BUDGET || realpathAnswerIsConfirmed(resolved, answer)) return answer;
+		if (realpathAnswerIsConfirmed(resolved, answer)) return answer;
 	}
+	throw Object.assign(new Error(`Cannot confirm atomic YAML target for ${resolved}; retry the operation.`), {
+		code: "EAGAIN",
+	});
 }
 
 /**
@@ -1435,8 +1438,9 @@ export function enqueueAtomicYamlOperation<T>(
 	configPath: string,
 	operation: (canonicalConfigPath: string, lexicalConfigPath: string) => Promise<T>,
 ): Promise<T> {
-	const canonicalPath = canonicalConfigPath(configPath);
+	let canonicalPath: string;
 	try {
+		canonicalPath = canonicalConfigPath(configPath);
 		assertNoActiveCanonicalYamlOperation(canonicalPath);
 	} catch (error) {
 		return Promise.reject(error);

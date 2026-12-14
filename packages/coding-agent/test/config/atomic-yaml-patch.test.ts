@@ -1624,6 +1624,35 @@ describe("atomic YAML patches", () => {
 		});
 	}
 
+	test("rejects before enqueue when a replacement outlasts realpath confirmation", async () => {
+		const lexicalPath = await configPathForTest();
+		const configPath = path.join(await fs.realpath(path.dirname(lexicalPath)), path.basename(lexicalPath));
+		await Bun.write(configPath, "feature: old\n");
+		const linkPath = path.join(path.dirname(configPath), "link.yml");
+		await fs.symlink(configPath, linkPath);
+		const temporary = `${configPath}.source-cleanup`;
+		const realpathSync = fsSync.realpathSync;
+		let asked = 0;
+		const operation = vi.fn(async (canonicalPath: string) => canonicalPath);
+		const spy = vi.spyOn(fsSync, "realpathSync").mockImplementation(((target: fsSync.PathLike, options?: never) => {
+			if (String(target) !== linkPath) return realpathSync(target, options);
+			if (asked++ > 0) return temporary;
+			// A second name appears after the first correct lookup but before confirmation.
+			const answer = realpathSync(target, options);
+			fsSync.linkSync(configPath, temporary);
+			return answer;
+		}) as typeof fsSync.realpathSync);
+		try {
+			await expect(enqueueAtomicYamlOperation(linkPath, operation)).rejects.toMatchObject({ code: "EAGAIN" });
+			expect(operation).not.toHaveBeenCalled();
+			expect(asked).toBe(128);
+		} finally {
+			spy.mockRestore();
+			await fs.rm(temporary, { force: true });
+		}
+		expect(await enqueueAtomicYamlOperation(linkPath, operation)).toBe(configPath);
+	});
+
 	test("resolves a symlinked config with one realpath of it when nothing else is saving", async () => {
 		const lexicalPath = await configPathForTest();
 		const configPath = path.join(await fs.realpath(path.dirname(lexicalPath)), path.basename(lexicalPath));
