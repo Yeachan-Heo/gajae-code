@@ -3613,7 +3613,7 @@ export class AgentSession {
 	#activeSessionAdmission: SessionAdmissionEntry | undefined;
 	#startupPromptWaiters = new Set<Promise<void>>();
 	#sessionAdmissionClosing = false;
-	#sessionAdmissionClosed = false;
+	#sessionAdmissionClosed: false | "dispose" | "recovery" = false;
 	#sessionAdmissionContext = new AsyncLocalStorage<SessionAdmissionEntry>();
 	/** Collects the queue entries a {@link collectQueuedMessages} caller adds, by async context. */
 	#queuedMessageOwner = new AsyncLocalStorage<Set<AgentMessage>>();
@@ -5646,6 +5646,11 @@ export class AgentSession {
 		if (this.#sessionAdmissionClosed) throw this.#sessionAdmissionBusyError();
 	}
 
+	/** Disposal may finish admitted work; an unverified recovery may not publish at all. */
+	#assertRecoveryPublicationSafe(): void {
+		if (this.#sessionAdmissionClosed === "recovery") throw this.#sessionAdmissionBusyError();
+	}
+
 	/** Conversation publishers also must not interpose before a restart seed. */
 	#assertRestartAllowsPublication(): void {
 		this.#assertPublicationAdmissionOpen();
@@ -6019,6 +6024,7 @@ export class AgentSession {
 	#activateNextSessionAdmission(): void {
 		if (this.#activeSessionAdmission) return;
 		let next: SessionAdmissionEntry | undefined;
+		if (this.#sessionAdmissionClosed === "recovery") return;
 		if (this.#sessionAdmissionClosed) {
 			const index = this.#sessionAdmissionQueue.findIndex(
 				entry => entry.selectionTransaction === this.#authorizedClosedSelectionTransaction,
@@ -6178,6 +6184,7 @@ export class AgentSession {
 			await awaitPromptInvocationPreflight(this.#selectionFenceTail, signal);
 		}
 		const closedSelectionAuthorized = (): boolean =>
+			this.#sessionAdmissionClosed === "dispose" &&
 			options?.closedSelectionTransaction !== undefined &&
 			options.closedSelectionTransaction === this.#authorizedClosedSelectionTransaction;
 		if (
@@ -6279,6 +6286,14 @@ export class AgentSession {
 		}
 	}
 
+	#releaseQueuedSessionAdmissions(): void {
+		for (const entry of this.#sessionAdmissionQueue.splice(0)) {
+			entry.released = true;
+			entry.ready.resolve();
+			entry.settled.resolve();
+		}
+	}
+
 	async #closeSessionAdmission(options?: { waitForActive?: boolean }): Promise<void> {
 		this.#sessionAdmissionClosing = true;
 		const active = this.#activeSessionAdmission;
@@ -6293,13 +6308,8 @@ export class AgentSession {
 				active?.kind === "prompt"
 					? undefined
 					: (active?.selectionTransaction ?? this.#selectionAwaitingMutationTransaction);
-			this.#sessionAdmissionClosed = true;
-			const queued = this.#sessionAdmissionQueue.splice(0);
-			for (const entry of queued) {
-				entry.released = true;
-				entry.ready.resolve();
-				entry.settled.resolve();
-			}
+			this.#sessionAdmissionClosed ||= "dispose";
+			this.#releaseQueuedSessionAdmissions();
 			// Selection and MCP control admissions must settle before teardown closes
 			// their resources, including while waiting for a model registry lease.
 			if (active?.kind === "selection" || active?.kind === "mcp-control") await active.settled.promise;
@@ -6312,13 +6322,8 @@ export class AgentSession {
 		}
 		if (active) await active.settled.promise;
 		await this.#selectionFenceTail;
-		this.#sessionAdmissionClosed = true;
-		const queued = this.#sessionAdmissionQueue.splice(0);
-		for (const entry of queued) {
-			entry.released = true;
-			entry.ready.resolve();
-			entry.settled.resolve();
-		}
+		this.#sessionAdmissionClosed ||= "dispose";
+		this.#releaseQueuedSessionAdmissions();
 	}
 
 	#beginInFlight(): symbol {
@@ -7127,7 +7132,7 @@ export class AgentSession {
 		this.sessionManager.setRestartSeedAgentDir(this.getSessionAgentDir());
 		this.sessionManager.setSessionMemoryMode(this.settings.get("sessionMemory.mode"));
 		this.#unregisterSessionMemorySettings = this.settings.onChanged(settingPath => {
-			if (settingPath === "sessionMemory.mode") {
+			if (settingPath === "sessionMemory.mode" && this.#sessionAdmissionClosed !== "recovery") {
 				this.sessionManager.setSessionMemoryMode(this.settings.get("sessionMemory.mode"));
 			}
 		});
@@ -9272,7 +9277,7 @@ export class AgentSession {
 					if (!(await manager.waitForOwnerInFlightDeliveries(ownerId)))
 						throw new Error("owner_delivery_settlement_timeout");
 					if (!(await manager.cancelAndSettleOwnerJobs(ownerId))) throw new Error("owner_job_settlement_timeout");
-					if (this.#isDisposed) {
+					if (this.#isDisposed || this.#sessionAdmissionClosed === "recovery") {
 						retireOwnedRegistrationsForEndpoint(predecessorEndpointId);
 						break;
 					}
@@ -9982,6 +9987,7 @@ export class AgentSession {
 		if (thresholdTokens <= 0 || estimateTextTokensHeuristic(fullText) <= thresholdTokens) return;
 
 		try {
+			this.#assertRecoveryPublicationSafe();
 			const artifactId = await this.sessionManager.saveArtifact(fullText, "tool-result");
 			if (!artifactId) return;
 			const digest = crypto.createHash("sha256").update(fullText).digest("hex");
@@ -10265,6 +10271,7 @@ export class AgentSession {
 			if (canonicalAdmission && !canonicalAdmission.predecessor.released) {
 				await canonicalAdmission.predecessor.promise;
 			}
+			this.#assertRecoveryPublicationSafe();
 			if (
 				(event.message.role === "hookMessage" || event.message.role === "custom") &&
 				!(event.message.role === "custom" && event.message.customType === "hindsight-recall")
@@ -10381,6 +10388,7 @@ export class AgentSession {
 					this.agent.touchContext();
 					let recovered = false;
 					try {
+						this.#assertRecoveryPublicationSafe();
 						await this.sessionManager.recoverPersistenceFailure();
 						recovered = true;
 					} catch (recoveryError) {
@@ -10389,6 +10397,7 @@ export class AgentSession {
 						});
 					}
 					if (recovered) {
+						this.#assertRecoveryPublicationSafe();
 						const durableTodoResult = this.sessionManager
 							.getBranch()
 							.find(
@@ -12290,6 +12299,7 @@ export class AgentSession {
 			// write must not abort canonical handling of the published result. The
 			// reminder was delivered, so the claim stays consumed in memory.
 			try {
+				this.#assertRecoveryPublicationSafe();
 				this.sessionManager.appendTtsrInjection(ruleNames, records, ttsrMessageCount);
 			} catch (error) {
 				logger.warn("TTSR injection record could not be persisted", {
@@ -12387,6 +12397,7 @@ export class AgentSession {
 		if (uniqueRuleNames.length === 0) {
 			return;
 		}
+		if (persistMarker) this.#assertRecoveryPublicationSafe();
 		if (atMessageCount === undefined) this.#ttsrManager?.markInjectedByNames(uniqueRuleNames);
 		else this.#ttsrManager?.markInjectedByNamesAt(uniqueRuleNames, atMessageCount);
 		if (!persistMarker) return;
@@ -14707,7 +14718,7 @@ export class AgentSession {
 			this.#pendingSelectionFences > 0 ||
 			this.#cancelAndSubmitInProgress ||
 			this.#sessionAdmissionClosing ||
-			this.#sessionAdmissionClosed ||
+			this.#sessionAdmissionClosed !== false ||
 			this.#deferredSdkFollowUps.length > 0 ||
 			this.#pendingBackgroundExchanges.length > 0 ||
 			this.#admittedBackgroundExchanges.length > 0 ||
@@ -16590,6 +16601,7 @@ export class AgentSession {
 	): Promise<number | undefined> {
 		const activeToolSelectionRevision = this.#activeToolSelectionRevision;
 		const selectionIsCurrent = () =>
+			this.#sessionAdmissionClosed !== "recovery" &&
 			(options?.fence?.isCurrent() ?? true) &&
 			(options?.expectedActiveToolSelectionRevision === undefined ||
 				(options.expectedActiveToolSelectionRevision === activeToolSelectionRevision &&
@@ -17376,6 +17388,7 @@ export class AgentSession {
 
 	/** Enables normal session mutations after the owner has published its durable fence and writer lease. */
 	async promoteRecoveryHydrationAfterOwnershipReadyFence(fence: AgentMemoryGuardPromotionFence): Promise<void> {
+		this.#assertRecoveryPublicationSafe();
 		const context = this.#recoveryHydrationContext;
 		if (!context) throw new Error("Agent session is not awaiting recovery hydration promotion.");
 		if (!isMemoryGuardClaimsLease(fence.claimsLease)) {
@@ -18800,6 +18813,7 @@ export class AgentSession {
 	): Promise<string | undefined> {
 		this.#assertUnreservedCustomMessageType(customType);
 		if (this.#isEphemeralCustomMessageType(customType)) return undefined;
+		this.#assertRecoveryPublicationSafe();
 		return this.sessionManager.appendCustomMessageEntry(
 			customType,
 			content,
@@ -18913,6 +18927,7 @@ export class AgentSession {
 	 */
 	async #persistExecutionMessage(label: string, message: SessionPersistedMessage): Promise<void> {
 		try {
+			this.#assertRecoveryPublicationSafe();
 			this.sessionManager.appendMessage(message);
 		} catch (error) {
 			this.#reportBackgroundRefusal(label, error instanceof Error ? error.message : String(error));
@@ -20338,6 +20353,7 @@ export class AgentSession {
 					this.#assertExternalSessionIngress({ allowCancelAndSubmit: true });
 				},
 				onAccepted: () => {
+					this.#assertRecoveryPublicationSafe();
 					// A new root prompt alone decides which request, if any, its turn's recap summarizes.
 					if (options?.resetRetryReplaySafety) this.#admitSessionRecapRequest(promptMessage);
 					if (options?.workflowIntentDiff)
@@ -22802,6 +22818,7 @@ export class AgentSession {
 		firstKeptEntryId: string,
 		fromExtension?: boolean,
 	): Promise<CompactionEntry | undefined> {
+		this.#assertRecoveryPublicationSafe();
 		const eviction = this.sessionManager.evictCompactedContent(firstKeptEntryId, compactionEntryId);
 		if (eviction.evictedEntries > 0) await this.sessionManager.rewriteEntries();
 		const sessionContext = this.buildDisplaySessionContext();
@@ -24738,7 +24755,10 @@ export class AgentSession {
 	 * Set a display name for the current session.
 	 */
 	async setSessionName(name: string, source: "auto" | "user" = "auto"): Promise<boolean> {
-		return this.sessionManager.setSessionName(name, source);
+		this.#assertRecoveryPublicationSafe();
+		return this.sessionManager.setSessionName(name, source, {
+			isCurrent: () => this.#sessionAdmissionClosed !== "recovery",
+		});
 	}
 
 	/**
@@ -24952,6 +24972,7 @@ export class AgentSession {
 			recordUsage?: boolean;
 		},
 	): Promise<void> {
+		this.#assertRecoveryPublicationSafe();
 		// A default user selection is admitted by setDefaultModelSelection, which publishes
 		// through the shared protocol when the session requires it.
 		if (role === "default" && (options?.cause ?? "user-selection") === "user-selection") {
@@ -24995,6 +25016,7 @@ export class AgentSession {
 		}
 		const previousEditMode = this.#resolveActiveEditMode();
 		const apiKey = await this.#modelRegistry.getApiKey(model, this.credentialSessionId);
+		this.#assertRecoveryPublicationSafe();
 		if (!apiKey) {
 			throw new Error(`No API key for ${model.provider}/${model.id}`);
 		}
@@ -26392,6 +26414,7 @@ export class AgentSession {
 		identity?: string,
 		explicitHead = true,
 	): void {
+		this.#assertRecoveryPublicationSafe();
 		this.sessionManager.appendConfiguredModelChain({
 			role,
 			entries: [...entries],
@@ -26512,6 +26535,7 @@ export class AgentSession {
 	 * Never writes global settings.
 	 */
 	recordResumeDefaultModel(selector: string | undefined): void {
+		this.#assertRecoveryPublicationSafe();
 		if (selector === undefined) {
 			this.sessionManager.clearModelRole("default");
 			return;
@@ -26547,6 +26571,7 @@ export class AgentSession {
 		},
 		// biome-ignore lint/suspicious/noConfusingVoidType: Existing session adapters return Promise<void>; a scope is optional.
 	): Promise<TemporaryProviderSessionScope | void> {
+		this.#assertRecoveryPublicationSafe();
 		if (options?.signal?.aborted) return;
 		this.#btwPrefixLedger.clear();
 		const suppliedScope = options?.providerSessionScope;
@@ -26558,6 +26583,7 @@ export class AgentSession {
 		const expectedMutationRevision = this.#defaultModelSelectionMutationRevision;
 		let committedOwnership: DurableModelProfileOwnership | undefined;
 		const apiKey = await this.#modelRegistry.getApiKey(model, this.credentialSessionId);
+		this.#assertRecoveryPublicationSafe();
 		if (options?.signal?.aborted) return;
 		if (this.sessionId !== expectedSessionId) {
 			throw new Error("Session changed while selecting model");
@@ -26568,6 +26594,7 @@ export class AgentSession {
 		if (suppliedScope && this.#temporaryProviderSessionScopes.at(-1)?.token !== suppliedScope) return;
 		if (options?.shouldMutate && !options.shouldMutate()) return;
 		const assertCurrent = () => {
+			this.#assertRecoveryPublicationSafe();
 			options?.signal?.throwIfAborted();
 			if (
 				this.sessionId !== expectedSessionId ||
@@ -26623,6 +26650,7 @@ export class AgentSession {
 		if (replaceAutoScope && currentAutoScope) {
 			await this.#restoreTopTemporaryProviderSessionScope();
 		}
+		this.#assertRecoveryPublicationSafe();
 		const scope = isTemporaryOperation
 			? (suppliedScope ??
 				(replaceAutoScope && this.model && modelsAreEqual(this.model, model)
@@ -26749,6 +26777,7 @@ export class AgentSession {
 	}
 
 	#assertPreparedProfileModelSelectionCurrent(prepared: PreparedProfileModelSelection): void {
+		this.#assertRecoveryPublicationSafe();
 		prepared.signal?.throwIfAborted();
 		if (
 			this.sessionId !== prepared.sessionId ||
@@ -26802,6 +26831,7 @@ export class AgentSession {
 		thinkingLevel: ThinkingLevel | undefined,
 		durable?: ModelSelectionRollbackDurableState,
 	): Promise<void> {
+		this.#assertRecoveryPublicationSafe();
 		if (durable?.defaultChain) {
 			const chain = durable.defaultChain.state;
 			this.setConfiguredModelChain(
@@ -27105,6 +27135,7 @@ export class AgentSession {
 						materializedRolesPatch?.op === "set"
 							? (materializedRolesPatch.value as Record<string, ModelSelectorValue>)
 							: undefined;
+					this.#assertRecoveryPublicationSafe();
 					const selectionEntries: DefaultModelSelectionEntriesOptions = {
 						appendThinkingLevel: true,
 						appendTemporaryModelChange:
@@ -27469,6 +27500,7 @@ export class AgentSession {
 		operatorIntent: boolean,
 		onApplied?: (mutationRevision: number) => void,
 	): void {
+		this.#assertRecoveryPublicationSafe();
 		this.#btwPrefixLedger.clear();
 		if (persist) this.#assertDurableSettingsWritable();
 		this.#thinkingLevelMutationRevision++;
@@ -27507,6 +27539,7 @@ export class AgentSession {
 	}
 
 	async #setThinkingLevelForControl(level: ThinkingLevel, persist: boolean): Promise<void> {
+		this.#assertRecoveryPublicationSafe();
 		const previousThinkingLevel = this.thinkingLevel;
 		if (!persist) {
 			this.#applyThinkingLevel(
@@ -27534,6 +27567,7 @@ export class AgentSession {
 		try {
 			await this.settings.commitAtomicBatch([{ path: "defaultThinkingLevel", op: "set", value: persistedLevel }]);
 		} catch {
+			this.#assertRecoveryPublicationSafe();
 			if (
 				mutationRevision === this.#thinkingLevelMutationRevision &&
 				this.#reasoningControlContextGeneration === expectedContextGeneration &&
@@ -27564,6 +27598,7 @@ export class AgentSession {
 			}
 			throw new Error("Unable to persist reasoning settings.");
 		}
+		this.#assertRecoveryPublicationSafe();
 
 		if (
 			mutationRevision === this.#thinkingLevelMutationRevision &&
@@ -27862,6 +27897,7 @@ export class AgentSession {
 	}
 
 	#applyLegacyServiceTier(serviceTier: ServiceTier | undefined): void {
+		this.#assertRecoveryPublicationSafe();
 		const rearm = serviceTier === "priority" || serviceTier === "claude-only";
 		if (this.serviceTier === serviceTier && !rearm) return;
 		this.#btwPrefixLedger.clear();
@@ -27872,6 +27908,7 @@ export class AgentSession {
 	}
 
 	async setFastMode(enabled: boolean): Promise<void> {
+		this.#assertRecoveryPublicationSafe();
 		if (enabled && this.isFastModeEnabled()) {
 			this.#rearmFastMode();
 			return;
@@ -28081,6 +28118,7 @@ export class AgentSession {
 		const rollbackAgentMessages = this.agent.state.messages.slice();
 
 		const restoreCanonicalEntries = async (): Promise<void> => {
+			this.#assertRecoveryPublicationSafe();
 			const messages = rollbackEntries.filter(
 				(entry): entry is Extract<SessionEntry, { type: "message" }> => entry.type === "message",
 			);
@@ -28176,6 +28214,7 @@ export class AgentSession {
 
 			// getBranch() returns materialized copies for blob-externalized entries, so the
 			// pruning mutations must be written back into the canonical store by id.
+			this.#assertRecoveryPublicationSafe();
 			const committedToolEntries = branchEntries.filter(
 				(entry): entry is Extract<SessionEntry, { type: "message" }> =>
 					entry.type === "message" && committedIds.has(entry.id),
@@ -29678,6 +29717,7 @@ export class AgentSession {
 	}
 
 	async #applyRewind(report: string): Promise<void> {
+		this.#assertRecoveryPublicationSafe();
 		const checkpointState = this.#checkpointState;
 		if (!checkpointState) {
 			return;
@@ -32302,7 +32342,7 @@ export class AgentSession {
 			configuredChain?.origin === "legacy_session" &&
 			configuredChain.entries.length === 1 &&
 			settingsEntries.length > 1;
-		if (materializeSettingsChain && materializeLegacyChain) {
+		if (materializeSettingsChain && materializeLegacyChain && this.#sessionAdmissionClosed !== "recovery") {
 			this.setConfiguredModelChain("default", settingsEntries, "modelRoles");
 		}
 		const chain: ConfiguredFallbackChain = materializeSettingsChain
@@ -34102,6 +34142,7 @@ export class AgentSession {
 	#controlSessionFence(operation: string): () => void {
 		const manager = this.sessionManager;
 		const assertSessionCurrent = () => {
+			this.#assertRecoveryPublicationSafe();
 			if (this.sessionManager !== manager) throw new SessionControlReplacedError(operation);
 		};
 		assertSessionCurrent();
@@ -34312,6 +34353,7 @@ export class AgentSession {
 		onChunk?: (chunk: string) => void,
 		options?: { excludeFromContext?: boolean; onPersisted?: () => void; signal?: AbortSignal },
 	): Promise<BashResult> {
+		this.#assertRecoveryPublicationSafe();
 		const manager = this.sessionManager;
 		const sessionId = this.sessionId;
 		const managerId = manager.getSessionId();
@@ -34491,6 +34533,7 @@ export class AgentSession {
 		onChunk?: (chunk: string) => void,
 		options?: { excludeFromContext?: boolean; onPersisted?: () => void; signal?: AbortSignal },
 	): Promise<PythonResult> {
+		this.#assertRecoveryPublicationSafe();
 		const manager = this.sessionManager;
 		const sessionId = this.sessionId;
 		const managerId = manager.getSessionId();
@@ -34761,6 +34804,12 @@ export class AgentSession {
 		let persistenceBlocked = false;
 		let agentAppendBlocked = false;
 		for (const pending of pendingMessages) {
+			if (this.#sessionAdmissionClosed === "recovery") {
+				if (!persistenceBlocked) errors.push(this.#sessionAdmissionBusyError());
+				persistenceBlocked = true;
+				remaining.push(pending);
+				continue;
+			}
 			if (!pending.appendedToAgent) {
 				// Checked at each row, not once: a context clear can begin while this drain awaits a save.
 				// A row recorded during the clear now running waits, with every row behind it, for that
@@ -35924,7 +35973,8 @@ export class AgentSession {
 		const closeAuditRecoveryAdmission = () => {
 			// Do not reconnect or admit writes when runtime and transcript ownership disagree.
 			this.#sessionAdmissionClosing = true;
-			this.#sessionAdmissionClosed = true;
+			this.#sessionAdmissionClosed = "recovery";
+			this.#releaseQueuedSessionAdmissions();
 			this.#disconnectFromAgent();
 			sessionIdentityCommitted = false;
 		};

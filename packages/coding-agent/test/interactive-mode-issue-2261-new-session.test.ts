@@ -109,12 +109,32 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		const manager = active.sessionManager;
 		const leaf = manager.getLeafId();
 		if (!leaf) throw new Error("Expected a leaf in the quarantined transcript");
-		const outcomes = await Promise.allSettled(
-			Object.values(recoveryPublications(active, leaf, "unavailable-turn")).map(async publish => publish()),
+		const thinking = active.thinkingLevel;
+		if (thinking === undefined) throw new Error("Fixture did not initialize a thinking level");
+		const tier = active.serviceTier;
+		const changedTier = tier === "priority" ? undefined : "priority";
+		const writes = {
+			...recoveryPublications(active, leaf, "unavailable-turn"),
+			thinkingControl: () => active.setThinkingLevelForControl(thinking, false),
+			thinkingLegacy: () => active.setThinkingLevel(undefined),
+			thinkingSession: () => active.setThinkingLevelForSession(undefined),
+			serviceTier: () => active.setServiceTier(changedTier),
+			fastMode: () => active.setFastMode(true),
+			toggleFastMode: () => active.toggleFastMode(),
+			rename: () => active.setSessionName("Quarantined session", "user"),
+			modelChain: () => active.setConfiguredModelChain("default", [], "test"),
+			resumeModel: () => active.recordResumeDefaultModel(undefined),
+			credentialAuto: () => active.setCredentialAuto("anthropic"),
+			activeTools: () => active.setActiveToolsByName([]),
+			modelRollback: () => active.restoreModelSelectionForRollback(active.model, thinking),
+		};
+		const outcomes = await Promise.allSettled(Object.values(writes).map(async publish => publish()));
+		const codes = outcomes.map(outcome => (outcome.status === "rejected" ? outcome.reason?.code : "fulfilled"));
+		expect(Object.fromEntries(Object.keys(writes).map((name, index) => [name, codes[index]]))).toEqual(
+			Object.fromEntries(Object.keys(writes).map(name => [name, "busy"])),
 		);
-		expect(outcomes).toEqual(
-			Array.from({ length: 5 }, () => ({ status: "rejected", reason: expect.objectContaining({ code: "busy" }) })),
-		);
+		expect(active.thinkingLevel).toBe(thinking);
+		expect(active.serviceTier).toBe(tier);
 		expect(manager.getLeafId()).toBe(leaf);
 	}
 
@@ -530,11 +550,21 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 					await publications.mode();
 					await publications.label();
 					expect(await publications.recap()).toMatchObject({ status: "appended" });
+					const thinking = created.session.thinkingLevel;
+					if (thinking === undefined) throw new Error("Fixture did not restore a thinking level");
+					await created.session.setThinkingLevelForControl(thinking, false);
+					expect(manager.getLeafEntry()).toMatchObject({ type: "thinking_level_change", thinkingLevel: thinking });
+					await created.session.setServiceTier("priority");
+					expect(manager.getLeafEntry()).toMatchObject({ type: "service_tier_change", serviceTier: "priority" });
+					await created.session.setFastMode(false);
+					expect(created.session.serviceTier).toBeUndefined();
+					expect(await created.session.setSessionName("Restored successor", "user")).toBe(true);
 					await manager.flush();
 					const wire = JSON.stringify(mock.calls.map(call => call.context.messages));
 					expect(wire).toContain(followUp);
 					expect(wire).not.toContain(request);
 					const successorTranscript = await Bun.file(failedSuccessor.file).text();
+					expect(successorTranscript).toContain('"title":"Restored successor"');
 					expect(successorTranscript).toContain(followUp);
 					expect(successorTranscript).toContain(reply);
 					for (const marker of ["custom", "background", "mode", "label", "recap"])
