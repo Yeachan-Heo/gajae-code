@@ -400,7 +400,7 @@ function assertCopySafe(
 		record.bundle.trace.entries.some(entry =>
 			entry.kind === "tool_call"
 				? entry.argumentsTruncated || entry.result?.truncatedChars
-				: entry.commandTruncatedChars || entry.truncatedChars,
+				: entry.commandTruncatedChars || entry.truncatedChars || entry.outputComplete !== true,
 		)
 	) {
 		throw new Error(

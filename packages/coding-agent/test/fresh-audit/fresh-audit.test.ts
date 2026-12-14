@@ -3380,6 +3380,71 @@ describe("fresh-audit publication and sharing", () => {
 		}
 	});
 
+	it.each([
+		"producer",
+		"restart",
+		"unrelated",
+	])("checks nested adjacent quoted fields against anchors at %s", async phase => {
+		const { session } = ctx;
+		await submit();
+		const secret = 'Anchor"Canary8474';
+		const goal = `prefix\\${JSON.stringify(secret)}`;
+		const enable = () =>
+			Object.defineProperty(session, "secretObfuscator", {
+				value: new SecretObfuscator(
+					[{ type: "regex", content: phase === "unrelated" ? '^Other"Canary8474$' : `^${secret}$` }],
+					randomBytes(32),
+				),
+				configurable: true,
+			});
+		// Keep Git withheld in the original audit too, so the copy check reaches the verdict.
+		Object.defineProperty(session, "secretObfuscator", {
+			value: new SecretObfuscator([{ type: "regex", content: '^Original"Unrelated$' }], randomBytes(32)),
+			configurable: true,
+		});
+		queueVerdict({ ...VERDICT, goal });
+		if (phase === "producer") {
+			enable();
+			await expect(runFreshAudit(session)).rejects.toThrow(/masking/i);
+			noPublication();
+			return;
+		}
+		const audit = await runFreshAudit(session);
+		enable();
+		const result = restartFromAuditArtifact(session, audit.artifact);
+		if (phase === "unrelated") expect(await result).toBeDefined();
+		else await expect(result).rejects.toThrow(/masking/i);
+	});
+
+	it.each(
+		["bash", "python"].flatMap(kind => ["direct", "copied", "intact"].map(mode => [kind, mode] as const)),
+	)("checks nested upstream truncation in %s (%s)", async (kind, mode) => {
+		const { session, sessionManager } = ctx;
+		await submit();
+		const common = {
+			output: "PartialCanary",
+			truncated: mode !== "intact",
+			cancelled: false,
+			exitCode: 0,
+			timestamp: Date.now(),
+		};
+		sessionManager.appendMessage(
+			kind === "bash"
+				? { ...common, role: "bashExecution", command: "echo example" }
+				: { ...common, role: "pythonExecution", code: "print('example')" },
+		);
+		const audit = await runFreshAudit(session);
+		const selected = mode === "copied" ? await restartFromAuditArtifact(session, audit.artifact) : audit;
+		if (!selected) throw new Error("missing saved successor");
+		Object.defineProperty(session, "secretObfuscator", {
+			value: new SecretObfuscator([{ type: "plain", content: "PartialCanarySuffix" }], randomBytes(32)),
+			configurable: true,
+		});
+		const result = restartFromAuditArtifact(session, selected.artifact);
+		if (mode === "intact") expect(await result).toBeDefined();
+		else await expect(result).rejects.toThrow(/masking/i);
+	});
+
 	it("restarts with nested verification under an unchanged anchored transcript policy", async () => {
 		const { session, sessionManager } = ctx;
 		const goal = "Keep Requests visible in the public chart";

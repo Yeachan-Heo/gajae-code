@@ -528,7 +528,7 @@ describe("fresh-audit evidence bundle", () => {
 				arguments: { command: "bun test export" },
 				result: { isError: true, text: "1 fail: wrote output to out/report.pdf" },
 			},
-			{ kind: "user_bash", command: "ls out", exitCode: 0, output: "report.pdf" },
+			{ kind: "user_bash", command: "ls out", exitCode: 0, output: "report.pdf", outputComplete: true },
 		]);
 	});
 
@@ -550,7 +550,7 @@ describe("fresh-audit evidence bundle", () => {
 			excluded("pythonExecution", "print(open('.env').read())"),
 		]);
 		expect(trace.entries.filter(item => item.kind !== "tool_call")).toEqual([
-			{ kind: "user_bash", command: "ls out", exitCode: 0, output: "report.pdf" },
+			{ kind: "user_bash", command: "ls out", exitCode: 0, output: "report.pdf", outputComplete: true },
 		]);
 		expect(trace.total).toBe(3);
 		expect(JSON.stringify(trace)).not.toContain("PRIVATE_OUTPUT");

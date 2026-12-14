@@ -704,19 +704,17 @@ function assertNestedJsonMasked(text: string, redact: (text: string) => string):
 // Check individual strings as well as the enclosing text for anchored rules.
 function checkJsonTokens(text: string, redact: (text: string) => string): void {
 	if (!text.includes('"')) return;
-	// A stray quote in the surrounding prose must not shift token alignment.
-	// Each unescaped quote can end one candidate and start the next.
-	let start = -1;
-	for (let i = 0; i < text.length; i++) {
-		if (text[i] === "\\") {
-			i++;
-			continue;
+	// A backslash in surrounding prose need not belong to the quoted value.
+	// Try each opening quote before decoding the whole layer, with linear work.
+	let budget = 16 * text.length;
+	for (let start = text.indexOf('"'); start >= 0; start = text.indexOf('"', start + 1)) {
+		let end = start + 1;
+		while (end < text.length && text[end] !== '"') {
+			if (--budget < 0) throw new Error("Secret masking cannot verify overlapping JSON strings.");
+			end += text[end] === "\\" ? 2 : 1;
 		}
-		if (text[i] !== '"') continue;
-		const previous = start;
-		start = i;
-		if (previous < 0) continue;
-		const token = text.slice(previous, i + 1);
+		if (end >= text.length) break;
+		const token = text.slice(start, end + 1);
 		let decoded: string;
 		try {
 			decoded = JSON.parse(token);

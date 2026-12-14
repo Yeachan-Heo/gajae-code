@@ -180,6 +180,8 @@ export interface FreshAuditUserCommandEntry {
 	commandTruncatedChars?: number;
 	exitCode: number | null;
 	output: string;
+	/** True only if the execution producer retained its complete output. */
+	outputComplete?: boolean;
 	truncatedChars?: number;
 }
 
@@ -760,6 +762,7 @@ export function extractTrace(entries: readonly SessionEntry[]): FreshAuditEviden
 				...(command.truncatedChars ? { commandTruncatedChars: command.truncatedChars } : {}),
 				exitCode: message.exitCode ?? null,
 				output: bounded.text,
+				outputComplete: message.truncated === false,
 				...(bounded.truncatedChars ? { truncatedChars: bounded.truncatedChars } : {}),
 			});
 		}
