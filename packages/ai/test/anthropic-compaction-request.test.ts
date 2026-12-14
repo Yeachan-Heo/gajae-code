@@ -209,6 +209,33 @@ const unreplayableFinalContext: Context = {
 };
 
 describe("Anthropic on-demand compaction request", () => {
+	for (const separator of ["", " "]) {
+		it(`rejects signed thinking collapsed during ${separator ? "wire conversion" : "history normalization"}`, async () => {
+			const { fetch, calls } = capturingFetch(() => compactionResponse("Incomplete summary."));
+			const turn: AssistantMessage = {
+				...assistantTextTurn,
+				content: [
+					{ type: "thinking", thinking: "First decision", thinkingSignature: "sig-first" },
+					...(separator ? [{ type: "text" as const, text: separator }] : []),
+					...assistantTextTurn.content,
+				],
+			};
+			const result = await streamAnthropic(
+				model,
+				{ ...context, messages: [...context.messages, turn] },
+				{
+					apiKey: "test-key",
+					fetch,
+					compaction: { type: "summarize" },
+				},
+			).result();
+
+			expect(result.stopReason).toBe("error");
+			expect(result.errorMessage).toContain("dropped signed thinking");
+			expect(calls).toHaveLength(0);
+		});
+	}
+
 	it("sends the compaction parameter and beta header with the native history unchanged", async () => {
 		const { fetch, calls } = capturingFetch(() => compactionResponse("Summary text."));
 

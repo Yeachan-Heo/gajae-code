@@ -4435,6 +4435,27 @@ function buildParams(
 		});
 	}
 
+	// Both history normalization and final wire conversion can collapse adjacent
+	// thinking. A valid response to that shorter history would hide the loss.
+	if (options?.compaction) {
+		let missing = 0;
+		for (const message of context.messages) {
+			if (message.role !== "assistant") continue;
+			for (const block of message.content) {
+				if (block.type === "thinking" && block.thinkingSignature?.trim()) missing++;
+				if (block.type === "redactedThinking" && block.data.trim()) missing++;
+			}
+		}
+		for (const message of params.messages) {
+			if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
+			for (const block of message.content) {
+				if (block.type === "thinking" && block.signature.trim()) missing--;
+				if (block.type === "redacted_thinking") missing--;
+			}
+		}
+		if (missing > 0) throw new Error("Anthropic native compaction conversion dropped signed thinking blocks");
+	}
+
 	// Anthropic compares the latest assistant message against the turn it actually
 	// produced, and rejects it when a `thinking`/`redacted_thinking` block that was
 	// in that response is missing. A block Anthropic streamed as a start/stop pair
