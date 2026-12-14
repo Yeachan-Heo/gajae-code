@@ -151,6 +151,21 @@ export class StablePrefix {
  */
 export class AppendOnlyLog {
 	#entries: Message[] = [];
+	#immutablePrefixLength = 0;
+
+	get immutablePrefixLength(): number {
+		return this.#immutablePrefixLength;
+	}
+
+	/** Install an immutable fork prefix before appending child-local entries. */
+	seed(messages: readonly Message[]): void {
+		this.#entries = messages.map(snapshotSeedMessage);
+		this.#immutablePrefixLength = this.#entries.length;
+	}
+
+	resetToSeed(): void {
+		this.#entries.length = this.#immutablePrefixLength;
+	}
 
 	get length(): number {
 		return this.#entries.length;
@@ -167,7 +182,9 @@ export class AppendOnlyLog {
 	/** Replace the last entry — only legal for compaction. */
 	replaceTail(replacement: any): void {
 		const idx = this.#entries.length - 1;
-		if (idx >= 0) this.#entries[idx] = replacement;
+		if (idx < 0) return;
+		this.#entries[idx] = replacement;
+		this.#immutablePrefixLength = Math.min(this.#immutablePrefixLength, idx);
 	}
 
 	/** Returns a shallow copy of all entries. */
@@ -182,6 +199,7 @@ export class AppendOnlyLog {
 
 	clear(): void {
 		this.#entries = [];
+		this.#immutablePrefixLength = 0;
 	}
 }
 
@@ -270,7 +288,15 @@ export class AppendOnlyContextManager {
 		// can reuse digests across turns, including when a fork inherits a fork.
 		let messagesToSync = normalizedMessages;
 		let hashes = this.#hashRange(normalizedMessages, 0, normalizedMessages.length);
-		if (seededPrefixLength > 0) {
+		// Child-only histories need neither a synthetic concatenation nor a scan
+		// of the immutable prefix. An explicit prefix is possible only if it fits.
+		if (seededPrefixLength > 0 && this.log.immutablePrefixLength === seededPrefixLength) {
+			const includesSeed = hashes.length >= seededPrefixLength && !this.#prefixChanged(hashes, seededPrefixLength);
+			if (!includesSeed) {
+				this.#syncChild(normalizedMessages, hashes, seededPrefixLength);
+				return;
+			}
+		} else if (seededPrefixLength > 0) {
 			const entries = this.log.entries();
 			const seedHashes = this.#hashRange(entries, 0, seededPrefixLength);
 			if (seedHashes.some((hash, index) => hashes[index] !== hash)) {
@@ -323,12 +349,10 @@ export class AppendOnlyContextManager {
 		if (this.log.length > 0 && options?.reset !== true) {
 			throw new Error("AppendOnlyContextManager.seedNormalizedMessages() cannot seed a non-empty log without reset");
 		}
-		const clonedMessages = messages.map(snapshotSeedMessage);
-		this.log.clear();
-		this.log.extend(clonedMessages);
-		this.#lastSyncCount = clonedMessages.length;
-		this.#syncedHashes = this.#hashRange(clonedMessages, 0, clonedMessages.length);
-		this.#seededPrefixCount = clonedMessages.length;
+		this.log.seed(messages);
+		this.#lastSyncCount = this.log.length;
+		this.#syncedHashes = this.#hashRange(this.log.entries(), 0, this.log.length);
+		this.#seededPrefixCount = this.log.length;
 	}
 
 	/** Reset prefix + log for a model/provider switch while mode stays active. */
@@ -360,8 +384,7 @@ export class AppendOnlyContextManager {
 	releaseAfterHistoryRewrite(options: { preserveSeededPrefix?: boolean } = {}): void {
 		const seeded = options.preserveSeededPrefix === true ? this.#seededPrefixCount : 0;
 		const prefix = seeded > 0 ? this.log.entries().slice(0, seeded) : [];
-		this.log.clear();
-		if (prefix.length > 0) this.log.extend(prefix);
+		this.log.seed(prefix);
 		this.#lastSyncCount = prefix.length;
 		this.#seededPrefixCount = prefix.length;
 		this.#syncedHashes = this.#hashRange(prefix, 0, prefix.length);
@@ -384,6 +407,20 @@ export class AppendOnlyContextManager {
 		return seedDigest(message as Message)?.sync ?? hashSource(JSON.stringify(message) ?? "null");
 	}
 
+	#syncChild(messages: readonly Message[], hashes: (number | bigint)[], offset: number): void {
+		let synced = this.#lastSyncCount - offset;
+		if (synced > messages.length || hashes.some((hash, i) => i < synced && hash !== this.#syncedHashes[offset + i])) {
+			this.log.resetToSeed();
+			this.#syncedHashes.length = offset;
+			synced = 0;
+		}
+		for (let i = synced; i < messages.length; i++) {
+			this.log.append(cloneMessage(messages[i]));
+			this.#syncedHashes.push(hashes[i]);
+		}
+		this.#lastSyncCount = offset + messages.length;
+	}
+
 	#hashRange(messages: readonly unknown[], start: number, end: number): (number | bigint)[] {
 		const out: (number | bigint)[] = [];
 		for (let i = start; i < end; i++) out.push(this.#hashMessage(messages[i]));
@@ -402,11 +439,10 @@ export class AppendOnlyContextManager {
 	/** F9: reset the log to a new provider-visible baseline after seeded compaction/rebase. */
 	#rebaseToBaseline(messages: readonly unknown[], hashes: (number | bigint)[], seededPrefixCount: number): void {
 		this.log.clear();
-		this.log.extend(
-			messages.map((message, index) =>
-				index < seededPrefixCount ? snapshotSeedMessage(message as Message) : cloneMessage(message),
-			),
-		);
+		this.log.seed(messages.slice(0, seededPrefixCount) as Message[]);
+		for (let index = seededPrefixCount; index < messages.length; index++) {
+			this.log.append(cloneMessage(messages[index]));
+		}
 		this.#lastSyncCount = messages.length;
 		this.#seededPrefixCount = seededPrefixCount;
 		this.#syncedHashes = hashes;

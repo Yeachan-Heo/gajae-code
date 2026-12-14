@@ -131,6 +131,22 @@ describe("AppendOnlyContextManager seeded-fork rebase (W4 / F9)", () => {
 		expect(contents(mgr)).toEqual(["s1", "s2", "child-summary"]);
 	});
 
+	it("alternates explicit and implicit prefixes across edits, truncation and release", () => {
+		const seed = [msg("a"), msg("b")];
+		const mgr = AppendOnlyContextManager.forkFromSeed({ messages: seed, options: BUILD_OPTS });
+		mgr.syncMessages([msg("c"), msg("d")]);
+		mgr.syncMessages([...seed, msg("c"), msg("d"), msg("e")]);
+		expect(contents(mgr)).toEqual(["a", "b", "c", "d", "e"]);
+		mgr.syncMessages([]);
+		expect(contents(mgr)).toEqual(["a", "b"]);
+		mgr.replaceTailMessage(msg("replacement"));
+		mgr.syncMessages([msg("child")]);
+		expect(contents(mgr)).toEqual(["a", "replacement", "child"]);
+		mgr.releaseAfterHistoryRewrite({ preserveSeededPrefix: true });
+		mgr.syncMessages([msg("updated")]);
+		expect(contents(mgr)).toEqual(["a", "replacement", "updated"]);
+	});
+
 	it("keeps ordinary no-seed compaction behavior unchanged", () => {
 		const mgr = new AppendOnlyContextManager();
 		mgr.syncMessages([msg("a"), msg("b", "assistant"), msg("c")]);
