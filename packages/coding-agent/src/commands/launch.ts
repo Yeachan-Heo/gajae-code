@@ -6,6 +6,7 @@ import { APP_NAME, getAgentDir, setProjectDir } from "@gajae-code/utils";
 import { Args, Command } from "@gajae-code/utils/cli";
 import { assertLocalLaunchArgs, parseArgs } from "../cli/args";
 import { ROOT_LAUNCH_FLAGS } from "../cli/root-flags";
+import { asConfigDirectoryError, ConfigDirectoryError } from "../config/machine-identity";
 import { writeCoordinatorAtomic } from "../coordinator-mcp/durability";
 import { launchDefaultTmuxIfNeeded } from "../gjc-runtime/launch-tmux";
 import {
@@ -76,7 +77,9 @@ function worktreeInUseError(worktreePath: string, occupant?: string): LaunchWork
 }
 
 async function reserveLaunchWorktreeOrFail(agentDir: string, worktreePath: string): Promise<LaunchWorktreeReservation> {
-	const reservation = await reserveLaunchWorktree(agentDir, worktreePath);
+	const reservation = await reserveLaunchWorktree(agentDir, worktreePath).catch(error => {
+		throw asConfigDirectoryError(error, agentDir) ?? error;
+	});
 	if (!reservation) throw worktreeInUseError(worktreePath);
 	return reservation;
 }
@@ -166,6 +169,12 @@ export default class Index extends Command {
 			launch = prepareLaunchWorktree(process.cwd(), args);
 		} catch (error) {
 			await reservation?.release();
+			if (error instanceof ConfigDirectoryError) {
+				process.stderr.write(`${error.operatorMessage}\n`);
+				process.exitCode = 1;
+				await persistCoordinatorLaunchFailure(error.operatorMessage, process.cwd());
+				return;
+			}
 			await persistCoordinatorLaunchFailure(error, process.cwd());
 			if (!(error instanceof LaunchWorktreeRefusal)) throw error;
 			process.stderr.write(`${error.message}\n`);

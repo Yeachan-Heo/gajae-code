@@ -622,6 +622,11 @@ describe("contribution prep", () => {
 		expect(prompt).toContain("Manifest: manifest.json");
 		expect(prompt).not.toContain("/tmp/context");
 		expect(prompt).toContain("file pointers");
+		expect(prompt).toContain("unstaged tracked changes");
+		expect(prompt).toContain("failure on base");
+		expect(prompt).toContain("independent fresh-context AI review");
+		expect(prompt).toContain("original request, complete diff");
+		expect(prompt).toContain("mark review pending");
 		expect(prompt).toContain("Do not create GitHub issues");
 	});
 

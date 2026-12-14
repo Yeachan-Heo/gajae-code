@@ -724,8 +724,12 @@ paths, endpoint replies and exception text are not included.
   saved with `auth.apiKey.store` binds to that address. A key is stored for the
   address in effect, so the address is saved first. An entry that lists its own
   `models` is the exception: it is refused with `credential_required`, because
-  it cannot load without a credential source. A key counts only when it
-  resolves: a non-empty
+  it cannot load without a credential source.
+  `auth.start` and `auth.apiKey.store` return `credential_origin_required`
+  when there is no single known destination. Local servers can use their
+  advertised default. After an origin change, a key bound to the old origin
+  still counts as `stored`, but not `configured`, in `auth.status`.
+  A key counts only when it resolves: a non-empty
   `apiKey` (the runtime reads it as an env var name if one is set, otherwise as
   the literal key; a `!command` is not run at save time), an
   `apiKeyEnv` variable that is set, a stored key that yields one (a `!command`

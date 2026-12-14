@@ -262,6 +262,7 @@ import {
 	finishPreparedModelProfileActivation,
 	getModelAssignmentPatches,
 	getModelProfileAssignmentMaterializationPatches,
+	ModelProfileCredentialError,
 	materializeActiveModelProfileAssignment,
 	type PreparedModelProfileActivation,
 	prepareModelProfileActivation,
@@ -381,7 +382,7 @@ import {
 	type SkillWarning,
 } from "../extensibility/skills";
 import { expandSlashCommand, type FileSlashCommand } from "../extensibility/slash-commands";
-import { assertDeepInterviewIntentManifest } from "../gjc-runtime/deep-interview-state";
+import { assertDeepInterviewIntentManifest, matchesDeepInterviewIdentity } from "../gjc-runtime/deep-interview-state";
 import { buildGjcRuntimeSessionEnv, consumePendingGoalModeRequest } from "../gjc-runtime/goal-mode-request";
 import {
 	isMemoryGuardClaimsLease,
@@ -5359,6 +5360,7 @@ export class AgentSession {
 	#terminalLineageSecret = crypto.randomUUID();
 	#promptGeneration = 0;
 	#promptPreflightAbortController = new AbortController();
+	#skillWaitAbortController = new AbortController();
 	#promptPreflightCancellationGeneration = 0;
 
 	#providerSessionState = new Map<string, ProviderSessionState>();
@@ -5886,6 +5888,11 @@ export class AgentSession {
 		// This ensures that skill invocations queued during the old tree cannot
 		// run on the new tree after navigation (issue #7314).
 		if (this.#livePromptsInFlight() === 0 && !this.agent.state.isStreaming) {
+			// The interrupted run can be idle while its retry still owns unpublished rules.
+			if (this.#ttsrAbortPending) {
+				this.#pendingTtsrInjections = [];
+				this.#releasePerToolTtsrInjections();
+			}
 			this.#promptGeneration++;
 			this.#cancelSkillWaits();
 			this.#promptPreflightCancellationGeneration++;
@@ -8341,7 +8348,12 @@ export class AgentSession {
 			};
 			// A persisted final spec moves to handoff. Its next-workflow/approval
 			// asks are not interview rounds and must not require recorder metadata.
-			if (parsed.active === false || parsed.current_phase !== "interviewing") return undefined;
+			if (
+				!matchesDeepInterviewIdentity(parsed, currentSessionId) ||
+				parsed.active === false ||
+				parsed.current_phase !== "interviewing"
+			)
+				return undefined;
 			const intentContract = parsed.state?.intent_contract;
 			if (intentContract === undefined) return "topology";
 			assertDeepInterviewIntentManifest(intentContract);
@@ -9103,6 +9115,18 @@ export class AgentSession {
 		const results = await Promise.allSettled(cleanups.map(async cleanup => await cleanup()));
 		const failures = results.flatMap(result => (result.status === "rejected" ? [result.reason] : []));
 		if (failures.length > 0) throw new AggregateError(failures, message);
+	}
+
+	getBackgroundActivity() {
+		// A startup extension may have installed another session's global manager.
+		const manager = this.#ownedAsyncJobManager;
+		if (!manager) return undefined;
+		return {
+			// Monitors run indefinitely and should not keep the pane working.
+			running: () =>
+				manager.getRunningJobs({ ownerId: this.getAgentId() }).filter(job => !job.metadata?.monitor).length,
+			onChange: (listener: () => void) => manager.onChange(listener),
+		};
 	}
 
 	getAsyncJobSnapshot(options?: { recentLimit?: number }): AsyncJobSnapshot | null {
@@ -12592,6 +12616,8 @@ export class AgentSession {
 		// The resume continues the interrupted run, and so its remote input. A run with no SDK token has
 		// no held ownership to carry it; read it before the abort ends the attempt.
 		const interruptedRemoteInput = this.#runInProgressRemote();
+		// Capture only the interrupted run. Session idle would also wait for this retry.
+		const interruptedRun = this.agent.waitForIdle();
 		this.agent.abort();
 		this.#emitSessionEvent({ type: "ttsr_triggered", rules: matches }).catch(() => {});
 		const retryToken = ++this.#ttsrRetryToken;
@@ -12599,6 +12625,17 @@ export class AgentSession {
 		// The resume continues this request. Captured by identity so that whichever way the resume ends, a
 		// late cleanup can only end the request it was scheduled for, never a newer admission's.
 		const recapRequest = this.#recapRequest;
+		const cancelUnpublishedRetry = () => {
+			if (this.#ttsrRetryToken !== retryToken) return;
+			if (this.#promptGeneration === generation) {
+				this.#pendingTtsrInjections = [];
+				this.#releasePerToolTtsrInjections();
+			}
+			this.#ttsrAbortPending = false;
+			this.#releaseTtsrResumeAgentEndHold();
+			this.#resolveTtsrResume();
+			this.#endSessionRecapRequestIf(recapRequest);
+		};
 		// A throw before the continuation takes over (for example a failed injection marker append)
 		// must not strand the held SDK terminal or leave the interrupt pending.
 		const releaseOnThrow =
@@ -12618,18 +12655,21 @@ export class AgentSession {
 			};
 		this.#schedulePostPromptTask(
 			releaseOnThrow(async signal => {
+				// Abort requests cancellation, but message publication can still be in flight.
+				try {
+					await awaitPromptInvocationPreflight(interruptedRun, signal);
+				} catch (error) {
+					if (!signal.aborted) throw error;
+					cancelUnpublishedRetry();
+					return;
+				}
 				if (this.#ttsrRetryToken !== retryToken) {
 					// A newer interrupt owns the resume (and the same request); leave the request to it.
 					this.#resolveTtsrResume();
 					return;
 				}
-				if (!this.#ttsrAbortPending || this.#promptGeneration !== generation) {
-					this.#ttsrAbortPending = false;
-					this.#pendingTtsrInjections = [];
-					this.#releasePerToolTtsrInjections();
-					this.#releaseTtsrResumeAgentEndHold();
-					this.#resolveTtsrResume();
-					this.#endSessionRecapRequestIf(recapRequest);
+				if (signal.aborted || !this.#ttsrAbortPending || this.#promptGeneration !== generation) {
+					cancelUnpublishedRetry();
 					return;
 				}
 				// Reminders bucketed onto tool calls that never produced a delivered
@@ -12891,13 +12931,7 @@ export class AgentSession {
 				resourceRunId: activePromptHandle,
 				// Cancelled or rejected before the task body ran: clean up only while this interrupt still
 				// owns the resume. A newer interrupt (token changed) may have inherited the same request.
-				onSkip: () => {
-					if (this.#ttsrRetryToken !== retryToken) return;
-					this.#ttsrAbortPending = false;
-					this.#releaseTtsrResumeAgentEndHold();
-					this.#resolveTtsrResume();
-					this.#endSessionRecapRequestIf(recapRequest);
-				},
+				onSkip: cancelUnpublishedRetry,
 			},
 		);
 		return true;
@@ -14586,6 +14620,14 @@ export class AgentSession {
 	/** Whether agent is currently streaming a response */
 	get isStreaming(): boolean {
 		return this.agent.state.isStreaming || this.#livePromptsInFlight() > 0;
+	}
+
+	/** A predecessor can hold or await prompt admission before streaming starts. */
+	get hasPromptAdmission(): boolean {
+		return (
+			this.#activeSessionAdmission?.kind === "prompt" ||
+			this.#sessionAdmissionQueue.some(entry => entry.kind === "prompt")
+		);
 	}
 
 	/**
@@ -17190,6 +17232,9 @@ export class AgentSession {
 	}
 
 	#cancelSkillWaits(): void {
+		const previous = this.#skillWaitAbortController;
+		this.#skillWaitAbortController = new AbortController();
+		previous.abort();
 		for (const pending of this.#pendingSelectionSubmissions.values()) {
 			if (pending.customSkill) pending.controller.abort();
 		}
@@ -17794,10 +17839,7 @@ export class AgentSession {
 		});
 		assertPromptAdmission();
 		// Check if the message will be queued: if streaming or admission is already active.
-		const willBeQueued =
-			this.isStreaming ||
-			this.#activeSessionAdmission?.kind === "prompt" ||
-			this.#sessionAdmissionQueue.some(e => e.kind === "prompt");
+		const willBeQueued = this.isStreaming || this.hasPromptAdmission;
 		if (willBeQueued) {
 			pendingDisplayTag = this.enqueueCustomMessageDisplay(
 				`/skill:${skill.name}${activation.cleanedArgs ? ` ${activation.cleanedArgs}` : ""}`,
@@ -17805,10 +17847,16 @@ export class AgentSession {
 			);
 			skillPromptMessage.details.__pendingDisplayTag = pendingDisplayTag;
 		}
+		// A predecessor starting normally rotates the turn signal, not the skill wait signal.
+		let preflightSignal = promptOptions.preflightSignal;
+		if (promptAdmissionFence && willBeQueued) {
+			const signal = this.isStreaming ? promptAdmissionFence.signal : this.#skillWaitAbortController.signal;
+			preflightSignal = preflightSignal ? AbortSignal.any([signal, preflightSignal]) : signal;
+		}
 		try {
 			await this.promptCustomMessage(skillPromptMessage, {
 				...internalOptions,
-				...(promptAdmissionFence && this.isStreaming ? { preflightSignal: promptAdmissionFence.signal } : {}),
+				preflightSignal,
 				...(promptAdmissionFence ? { promptPreflightGuard: assertPromptAdmission } : {}),
 				...(promptPrelude ? { promptPrelude } : {}),
 			} as InternalCustomMessageOptions);
@@ -19112,10 +19160,7 @@ export class AgentSession {
 					};
 				}
 				this.#assertPromptAdmissionFence(promptAdmissionFence);
-				const promptAdmissionContended =
-					options?.streamingBehavior !== undefined &&
-					(this.#activeSessionAdmission?.kind === "prompt" ||
-						this.#sessionAdmissionQueue.some(entry => entry.kind === "prompt"));
+				const promptAdmissionContended = options?.streamingBehavior !== undefined && this.hasPromptAdmission;
 				if (promptAdmissionContended)
 					promptAdmissionFence.predecessorCancellationGeneration = this.#promptPreflightCancellationGeneration;
 				const busySubmission = this.#isLiveTurnBusy() || promptAdmissionContended;
@@ -19305,10 +19350,7 @@ export class AgentSession {
 		// or awaits session admission (agent idle, session not yet live) is queued
 		// as well: entering admission behind that prompt would only get this
 		// message cancelled by the predecessor's preflight reset and lost.
-		const promptAdmissionContended =
-			options?.streamingBehavior !== undefined &&
-			(this.#activeSessionAdmission?.kind === "prompt" ||
-				this.#sessionAdmissionQueue.some(entry => entry.kind === "prompt"));
+		const promptAdmissionContended = options?.streamingBehavior !== undefined && this.hasPromptAdmission;
 		if ((this.#isLiveTurnBusy() || promptAdmissionContended) && !waitedForAbortUnwind) {
 			if (this.#eagerDelegationDirty) throw new Error("Session delegation is not ready");
 			if (!options?.streamingBehavior) {
@@ -19458,14 +19500,20 @@ export class AgentSession {
 		// initial mode-state + active row only when the skill is not already
 		// active, so the mutation guard and Stop hook engage immediately instead
 		// of relying on the skill prompt to run its own state-init steps.
+		let confirmedInterview = false;
 		if (active && persistActiveState) {
-			await ensureWorkflowSkillActivationState({
+			const activation = await ensureWorkflowSkillActivationState({
 				cwd: this.sessionManager.getCwd(),
 				skill,
 				sessionId,
 				args: skillPromptArgs(details),
 				agentDir: this.getSessionAgentDir(),
 			});
+			confirmedInterview =
+				skill === "deep-interview" &&
+				activation?.active_skills?.some(
+					entry => entry.skill === skill && entry.session_id === sessionId && entry.active !== false,
+				) === true;
 			const subskillDetails = details as {
 				subskillActivation?: LoadedSubskillActivation;
 				subskillActivationSet?: LoadedSubskillActivation[];
@@ -19489,9 +19537,14 @@ export class AgentSession {
 			}
 		}
 		// In-memory tracking keeps `getActiveSkillState` accurate for the chain guard.
-		const preserveDurableIdentity =
-			active && !canonicalWorkflowSkill && this.#durableWorkflowSkillState?.sessionId === sessionId;
-		if (!preserveDurableIdentity) this.#durableWorkflowSkillState = undefined;
+		// agent_end and the prompt's finally can both retire the same marker. Keep
+		// the last confirmed identity visible to continuations until the fenced
+		// refresh below replaces or clears it.
+		if (confirmedInterview) {
+			this.#durableWorkflowSkillState = { skill, sessionId };
+		} else if (active && (canonicalWorkflowSkill || this.#durableWorkflowSkillState?.sessionId !== sessionId)) {
+			this.#durableWorkflowSkillState = undefined;
+		}
 		this.#activeSkillState = active ? { skill, sessionId } : undefined;
 		if (active) {
 			if (!canonicalWorkflowSkill) await this.#attachAskToolIfWorkflowActive();
@@ -19600,12 +19653,13 @@ export class AgentSession {
 		const claimsGenuineUserIntent = message.attribution === "user";
 		const preclaimedUserIntentEpoch = this.#deepInterviewPreclaimedCustomInputEpochs.get(message);
 		this.#deepInterviewPreclaimedCustomInputEpochs.delete(message);
+		const queueSubmission = this.isStreaming || (options?.streamingBehavior !== undefined && this.hasPromptAdmission);
 		const deepInterviewUserIntentEpoch =
-			claimsGenuineUserIntent && !this.isStreaming
+			claimsGenuineUserIntent && !queueSubmission
 				? (preclaimedUserIntentEpoch ?? this.#claimDeepInterviewUserIntent())
 				: preclaimedUserIntentEpoch;
 
-		if (this.isStreaming) {
+		if (queueSubmission) {
 			if (this.#eagerDelegationDirty) throw new Error("Session delegation is not ready");
 			if (!options?.streamingBehavior) {
 				throw new AgentBusyError();
@@ -21493,10 +21547,7 @@ export class AgentSession {
 			}
 			return;
 		}
-		const followUpAdmissionContended =
-			options?.deliverAs === "followUp" &&
-			(this.#activeSessionAdmission?.kind === "prompt" ||
-				this.#sessionAdmissionQueue.some(entry => entry.kind === "prompt"));
+		const followUpAdmissionContended = options?.deliverAs === "followUp" && this.hasPromptAdmission;
 		if (this.isStreaming || followUpAdmissionContended) {
 			// A handoff transition owns the session; a background/custom trigger (cron,
 			// monitor, skill) must not steer/follow-up/queue against the outgoing turn
@@ -22809,6 +22860,8 @@ export class AgentSession {
 		this.#promptPreflightCancellationGeneration++;
 		this.#promptPreflightAbortController.abort();
 		this.#promptPreflightAbortController = new AbortController();
+		// This abort advanced the generation, so the old retry can no longer clear its rules.
+		this.#pendingTtsrInjections = [];
 		this.#dropUndeliveredTtsrReminders();
 		this.#scheduledHiddenNextTurnGeneration = undefined;
 		if (options?.preserveCompaction) this.#autoCompactionAbortController?.abort();
@@ -25724,7 +25777,21 @@ export class AgentSession {
 	 * Session-scoped only: does not persist `modelProfile.default`.
 	 */
 	async activateModelProfileForControl(profileName: string): Promise<boolean> {
-		return (await this.setDefaultModelProfileForControl(profileName)).changed;
+		try {
+			return (await this.setDefaultModelProfileForControl(profileName)).changed;
+		} catch (error) {
+			// C53 is generic-safe: neither the code nor the message may reveal
+			// whether a disabled provider has credentials, even at preflight.
+			if (error instanceof ModelProfileCredentialError && error.hasDisabledCandidate) {
+				throw Object.assign(
+					new Error("Model profile unavailable. Check provider settings or choose another profile."),
+					{
+						code: "invalid_input",
+					},
+				);
+			}
+			throw error;
+		}
 	}
 
 	/**
@@ -29576,8 +29643,17 @@ export class AgentSession {
 		budget.reserved++;
 		let committed = false;
 		try {
+			// A Stop decision alone does not guarantee a recordable Ask. Retry a
+			// failed restore once, before spending the budget or appending a reminder.
+			const sessionId = this.sessionManager.getSessionId();
+			const canAsk = () =>
+				this.sessionManager.getSessionId() === sessionId &&
+				this.#workflowHydrationRetrySessionId !== sessionId &&
+				this.getDeepInterviewAskStage() !== undefined;
+			if (!canAsk()) await this.#attachAskToolIfWorkflowActive();
 			if (
 				this.#isDisposed ||
+				!canAsk() ||
 				agentEndGeneration !== this.#promptGeneration ||
 				ownerEpoch !== this.#deepInterviewUserIntentEpoch
 			) {
@@ -29605,7 +29681,7 @@ export class AgentSession {
 			this.#scheduleAgentContinue({
 				generation: agentEndGeneration,
 				skipCompactionCheck: true,
-				shouldContinue: () => ownerEpoch === this.#deepInterviewUserIntentEpoch,
+				shouldContinue: () => ownerEpoch === this.#deepInterviewUserIntentEpoch && canAsk(),
 			});
 			return "continued";
 		} finally {
