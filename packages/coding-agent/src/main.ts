@@ -14,13 +14,14 @@ import {
 	$pickenv,
 	getAgentDir,
 	getProjectDir,
+	isEnoent,
 	logger,
 	normalizePathForComparison,
 	postmortem,
 	setProjectDir,
 	VERSION,
 } from "@gajae-code/utils";
-import { startupProjectEnvSnapshot } from "@gajae-code/utils/env";
+import { isEmbeddedCompiledModule, startupProjectEnvSnapshot } from "@gajae-code/utils/env";
 import { canonicalEnvKey, type ProjectEnvSnapshot } from "@gajae-code/utils/env-file";
 import chalk from "chalk";
 import { discoverAppendSystemPromptFile } from "./cli/append-system-prompt";
@@ -143,6 +144,7 @@ import { parseSlashCommand } from "./slash-commands/helpers/parse";
 import { resolvePromptInput } from "./system-prompt";
 import { persistTaskTokenLog, resolveTaskTokenLogDir, taskTokenLogFromUsage } from "./task/token-log";
 import type { LspStartupServerInfo } from "./tools";
+import { BUN_CONFIG_FILE } from "./tools/workspace-confine";
 import { getDisplayChangelogEntries, getInstalledVersionChangelogEntry, getNewEntries } from "./utils/changelog";
 import type { EventBus } from "./utils/event-bus";
 import { installHerdrCoreStatusReporter } from "./utils/herdr-core-status";
@@ -953,6 +955,25 @@ export const CONFINE_UNSUPPORTED_PLATFORM_ERROR =
 	"--confine is not supported on Windows: confined file access needs descriptor-pinned Unix file operations.";
 export const CONFINE_ACP_ERROR =
 	"--confine cannot be combined with --mode acp: an ACP client opens sessions in directories it chooses, and its file and terminal bridge runs outside the sandbox.";
+/**
+ * A source-run gjc is a Bun program, and Bun loads `bunfig.toml` from its working
+ * directory, running any code it preloads, before gjc starts; the compiled binary is
+ * built not to. The confined model can change every file such a configuration names, so
+ * a later source-run launch from the root would run model-written code on the host. The
+ * model cannot create the file itself (`isBunConfigPath`).
+ */
+export async function confineBunConfigRefusal(
+	root: string,
+	compiled = isEmbeddedCompiledModule(),
+): Promise<string | undefined> {
+	if (compiled) return undefined;
+	try {
+		await fs.lstat(path.join(root, BUN_CONFIG_FILE));
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+	}
+	return `--confine refused: ${root} has a ${BUN_CONFIG_FILE}, which Bun loads, including any code it preloads, before a source-run gjc starts, and a confined model could change that code. Run the prebuilt gjc binary, which does not read ${BUN_CONFIG_FILE}, or omit --confine.`;
+}
 export const CONFINE_WORKTREE_ERROR =
 	"--confine cannot be combined with --worktree: linked worktrees use external Git metadata outside the confined directory. Omit --worktree and use a standalone checkout for confinement, or omit --confine.";
 
@@ -2901,6 +2922,18 @@ export async function runRootCommand(
 		process.stderr.write(
 			`${parsedArgs.confine === true ? "The opened session is not confined; --confine cannot use it." : "The opened session is confined; resume it with --confine."}\n`,
 		);
+		if (!deps.suppressProcessExit) process.exitCode = 1;
+		authStorage.close();
+		stopThemeWatcher();
+		await postmortem.cleanup();
+		return;
+	}
+	const bunConfigRefusal = sessionManager?.isFilesystemConfined()
+		? await confineBunConfigRefusal(sessionManager.getCwd())
+		: undefined;
+	if (sessionManager && bunConfigRefusal) {
+		await sessionManager.close().catch(() => undefined);
+		process.stderr.write(`${bunConfigRefusal}\n`);
 		if (!deps.suppressProcessExit) process.exitCode = 1;
 		authStorage.close();
 		stopThemeWatcher();

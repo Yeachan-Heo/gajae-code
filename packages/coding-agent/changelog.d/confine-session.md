@@ -42,3 +42,4 @@
 - A confined edit's existence, size, and generated-file checks and its patch reads go through the pinned walk, and confined edits no longer create cross-process `<path>.lock` files by name on the host.
 - `/fresh-audit` is refused in a confined session, because its critic runs outside the confinement.
 - A session host (SDK or ACP) refuses to resume or fork a confined transcript; resume it with `gjc --confine --resume`.
+- A confined session can no longer create or change `bunfig.toml` at any depth, through file tools or the shell, and a source-run `--confine` launch is refused in a root that has one, because Bun runs the code it preloads on the host before a source-run gjc starts.

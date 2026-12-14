@@ -159,6 +159,7 @@ export function confineSandboxProfile(root: string, container: ConfinedShellCont
 		'(allow file-read* (subpath "/private/var/db/timezone"))',
 		...writable.map(dir => `(allow file-read* file-write* (subpath ${quote(dir)}))`),
 		GJC_CONTROL_WRITE_DENY,
+		BUN_CONFIG_WRITE_DENY,
 		// git and realpath(3) stat every ancestor of the working directory. Metadata
 		// only: listing or reading an ancestor stays denied.
 		...[...new Set(writable.flatMap(ancestorsOf))].map(dir => `(allow file-read-metadata (literal ${quote(dir)}))`),
@@ -180,6 +181,13 @@ export function confineSandboxProfile(root: string, container: ConfinedShellCont
  * Later rules win, so this follows the rules that open the root for writing.
  */
 const GJC_CONTROL_WRITE_DENY = '(deny file-write* (regex #"/[.][Gg][Jj][Cc](/|$)"))';
+
+/**
+ * Bun loads `bunfig.toml` from the directory a source-run gjc starts in, and runs the
+ * code it preloads in the unsandboxed host before gjc does anything. Sandboxed code may
+ * not create, change, or replace one at any depth; matched without case, as above.
+ */
+const BUN_CONFIG_WRITE_DENY = '(deny file-write* (regex #"/[Bb][Uu][Nn][Ff][Ii][Gg][.][Tt][Oo][Mm][Ll](/|$)"))';
 
 /** Ignore files a walker reads above its start directory; only these names are opened there. */
 const ANCESTOR_IGNORE_FILES = [".gitignore", ".ignore", ".rgignore", ".git", ".git/info/exclude"] as const;
@@ -208,7 +216,9 @@ export function confineWalkProfile(root: string, writable = false): string {
 			ANCESTOR_IGNORE_FILES.map(name => `(allow file-read* (literal ${quote(path.join(dir, name))}))`),
 		),
 		'(allow file-read* file-write* (literal "/dev/null"))',
-		...(writable ? [`(allow file-write* (subpath ${quote(confinedRoot)}))`, GJC_CONTROL_WRITE_DENY] : []),
+		...(writable
+			? [`(allow file-write* (subpath ${quote(confinedRoot)}))`, GJC_CONTROL_WRITE_DENY, BUN_CONFIG_WRITE_DENY]
+			: []),
 	].join("\n");
 }
 

@@ -6,7 +6,7 @@ import * as path from "node:path";
 import { parseArgs } from "../src/cli/args";
 import type { Settings } from "../src/config/settings";
 import type { SettingPath } from "../src/config/settings-schema";
-import { createSessionManager, SessionNotFoundError } from "../src/main";
+import { confineBunConfigRefusal, createSessionManager, SessionNotFoundError } from "../src/main";
 import {
 	buildStoredSessionEntries,
 	CONFINED_SESSION_VERSION,
@@ -47,6 +47,7 @@ describe("--confine CLI launch", () => {
 	 */
 	async function launchConfined(
 		args: readonly string[],
+		files: Record<string, string> = {},
 	): Promise<{ stdout: string; stderr: string; exitCode: number; cwdEntries: string[]; sessionsCreated: boolean }> {
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "confine-launch-"));
 		const cwd = path.join(root, "workspace");
@@ -56,6 +57,7 @@ describe("--confine CLI launch", () => {
 			await fs.mkdir(cwd);
 			await fs.mkdir(home);
 			await fs.mkdir(agentDir);
+			for (const [name, content] of Object.entries(files)) await fs.writeFile(path.join(cwd, name), content);
 			const proc = Bun.spawn(
 				[process.execPath, path.resolve(import.meta.dir, "../src/cli.ts"), "--confine", ...args],
 				{
@@ -129,6 +131,34 @@ describe("--confine CLI launch", () => {
 		},
 		30_000,
 	);
+
+	it.skipIf(process.platform === "win32")(
+		"refuses a source-run launch in a root with a bunfig.toml before the session starts",
+		async () => {
+			const { stdout, stderr, exitCode, cwdEntries, sessionsCreated } = await launchConfined(["-p", "hello"], {
+				"bunfig.toml": 'logLevel = "error"\n',
+			});
+			expect(exitCode, `${stdout}\n${stderr}`).toBe(1);
+			expect(stderr).toContain("has a bunfig.toml, which Bun loads");
+			expect(stderr).toContain("Run the prebuilt gjc binary");
+			expect(stdout).toBe("");
+			expect(cwdEntries).toEqual(["bunfig.toml"]);
+			expect(sessionsCreated).toBe(false);
+		},
+		30_000,
+	);
+
+	it("refuses a bunfig.toml root only under the Bun source runtime", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "confine-bunfig-"));
+		try {
+			expect(await confineBunConfigRefusal(root, false)).toBeUndefined();
+			await fs.writeFile(path.join(root, "bunfig.toml"), "");
+			expect(await confineBunConfigRefusal(root, false)).toContain(`${root} has a bunfig.toml`);
+			expect(await confineBunConfigRefusal(root, true)).toBeUndefined();
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
 });
 
 describe("--confine session format version", () => {

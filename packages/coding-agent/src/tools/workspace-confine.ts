@@ -192,13 +192,20 @@ export class WorkspaceConfinement {
 
 	/**
 	 * gjc keeps per-session state and project configuration in `.gjc` and writes there
-	 * from the host by pathname, so the model may read `.gjc` but not change it.
+	 * from the host by pathname, so the model may read `.gjc` but not change it. Bun
+	 * loads `bunfig.toml` (and any code it preloads) from the directory a source-run gjc
+	 * starts in, so the model may not create or change that either.
 	 */
 	async #requireWritable(candidate: string, followFinal: boolean): Promise<ConfinedTarget> {
 		const target = await this.#require(candidate, followFinal);
 		if (isGjcControlPath(target.relative)) {
 			throw new Error(
 				`A confined session cannot modify ${GJC_DIR}, where gjc keeps its session state and configuration: ${candidate}`,
+			);
+		}
+		if (isBunConfigPath(target.relative)) {
+			throw new Error(
+				`A confined session cannot modify ${BUN_CONFIG_FILE}, which Bun loads before a source-run gjc starts: ${candidate}`,
 			);
 		}
 		return target;
@@ -235,6 +242,14 @@ export class WorkspaceConfinement {
  */
 export function isGjcControlPath(relative: string): boolean {
 	return relative.split(path.sep).some(component => component.toLowerCase() === GJC_DIR);
+}
+
+/** The Bun configuration file Bun reads from its working directory at startup. */
+export const BUN_CONFIG_FILE = "bunfig.toml";
+
+/** True when a root-relative path has a `bunfig.toml` component, compared without case as {@link isGjcControlPath}. */
+export function isBunConfigPath(relative: string): boolean {
+	return relative.split(path.sep).some(component => component.toLowerCase() === BUN_CONFIG_FILE);
 }
 
 /**
