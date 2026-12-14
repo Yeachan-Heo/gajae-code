@@ -436,21 +436,35 @@ function findFirstTag(text: string, tags: readonly string[]): { index: number; t
 interface MarkdownQuoteState {
 	/** Inside a ``` fence. */
 	fence: boolean;
-	/** Inside a single-backtick code span. It may cross a line break; a blank line ends it. */
+	/** Inside a single-backtick code span. */
 	inline: boolean;
+	/**
+	 * The open span crosses line breaks. Only a span whose opening backticks end their line does:
+	 * a stray backtick mid-line must not quote a leak on the next line. A blank line or a line
+	 * that starts a block ends it.
+	 */
+	carries: boolean;
+	/** Only whitespace has followed the backticks that opened the span on this line. */
+	openerEndsLine: boolean;
 	/** Length of a backtick run that may continue in the next chunk. */
 	ticks: number;
 	/** Only whitespace precedes the pending backtick run or next character on this line. */
 	lineStart: boolean;
 }
 
+/** First characters of a line that start a block (heading, quote, list, fence, break) and so end a paragraph. */
+const MARKDOWN_BLOCK_START_CHARS = new Set(["#", ">", "-", "*", "+", "~", "=", "_"]);
+
+const CLOSED_SPAN = { inline: false, carries: false, openerEndsLine: false } as const;
+
 function closeBacktickRun(state: MarkdownQuoteState): MarkdownQuoteState {
 	if (state.ticks === 0) return state;
 	// A line-leading fence interrupts the paragraph even with an unmatched inline backtick.
 	if (state.ticks >= 3 && (state.lineStart || !state.inline)) {
-		return { fence: !state.fence, inline: false, ticks: 0, lineStart: false };
+		return { ...CLOSED_SPAN, fence: !state.fence, ticks: 0, lineStart: false };
 	}
-	return { fence: state.fence, inline: !state.fence && !state.inline, ticks: 0, lineStart: false };
+	if (state.fence || state.inline) return { ...CLOSED_SPAN, fence: state.fence, ticks: 0, lineStart: false };
+	return { fence: false, inline: true, carries: false, openerEndsLine: true, ticks: 0, lineStart: false };
 }
 
 function advanceMarkdownQuoteState(state: MarkdownQuoteState, text: string): MarkdownQuoteState {
@@ -462,10 +476,16 @@ function advanceMarkdownQuoteState(state: MarkdownQuoteState, text: string): Mar
 		}
 		next = closeBacktickRun(next);
 		if (char === "\n") {
-			// A blank line ends the paragraph, and an unclosed code span with it.
-			if (next.lineStart && next.inline) next = { ...next, inline: false };
+			if (next.inline) {
+				// A blank line ends the paragraph and the span with it; a span opened mid-line ends here.
+				const carries = !next.lineStart && (next.carries || next.openerEndsLine);
+				next = carries ? { ...next, carries: true, openerEndsLine: false } : { ...next, ...CLOSED_SPAN };
+			}
 			next = { ...next, lineStart: true };
-		} else if (char !== " " && char !== "\t" && char !== "\r") next = { ...next, lineStart: false };
+		} else if (char !== " " && char !== "\t" && char !== "\r") {
+			if (next.lineStart && next.carries && MARKDOWN_BLOCK_START_CHARS.has(char)) next = { ...next, ...CLOSED_SPAN };
+			next = { ...next, lineStart: false, openerEndsLine: false };
+		}
 	}
 	return next;
 }
@@ -1129,7 +1149,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 			let malformedVeniceCall = false;
 			// Markdown quote state of the text already emitted, so a marker inside a
 			// code span or fence is treated as a quoted example rather than a leak.
-			let veniceQuote: MarkdownQuoteState = { fence: false, inline: false, ticks: 0, lineStart: true };
+			let veniceQuote: MarkdownQuoteState = { fence: false, ...CLOSED_SPAN, ticks: 0, lineStart: true };
 			const emitVenice = (output: string): string => {
 				veniceQuote = advanceMarkdownQuoteState(veniceQuote, output);
 				return output;

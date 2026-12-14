@@ -226,6 +226,54 @@ describe("DeepSeek DSML provider streaming", () => {
 		expect(text(result)).toBe(prefix + rest);
 	});
 
+	const multiParameterPayload =
+		'<｜DSML｜ invoke name="_i" string="true">probe</｜DSML｜ parameter><｜DSML｜ parameter name="path" string="true">x</｜DSML｜ parameter>';
+
+	/** Streams `body` split into two chunks at every index. */
+	async function everyTwoChunkSplit(body: string): Promise<AssistantMessage[]> {
+		const results: AssistantMessage[] = [];
+		for (let at = 1; at < body.length; at++) {
+			results.push(
+				await response([{ content: body.slice(0, at) }, { content: body.slice(at) }], {}, offeredTools, "venice"),
+			);
+		}
+		return results;
+	}
+
+	// An unmatched backtick mid-line, and one ending its line (the only span that crosses a line break).
+	const unmatchedOpeners = [
+		["mid-line", "An unmatched ` backtick.\n"],
+		["ending its line", "An unmatched backtick: `\n"],
+	] as const;
+
+	for (const [opener, lead] of unmatchedOpeners) {
+		for (const [label, body] of [
+			["a blockquote", `${lead}> \`\`\`xml\n> ${multiParameterPayload}\n> \`\`\`\nDone.`],
+			["a list item", `${lead}- \`\`\`xml\n  ${multiParameterPayload}\n  \`\`\`\nDone.`],
+		] as const) {
+			it(`preserves a fenced example in ${label} after a backtick ${opener} at every split`, async () => {
+				for (const result of await everyTwoChunkSplit(body)) {
+					expect(result.stopReason).toBe("stop");
+					expect(text(result)).toBe(body);
+				}
+			});
+		}
+
+		for (const [label, between] of [
+			["a heading", "# Tools\n"],
+			["a blank line", "\n"],
+			["the line break", ""],
+		] as const) {
+			if (opener === "ending its line" && label === "the line break") continue;
+			it(`reports a leak after ${label} following a backtick ${opener} at every split`, async () => {
+				for (const result of await everyTwoChunkSplit(lead + between + multiParameterPayload)) {
+					expect(result.stopReason).toBe("error");
+					expect(text(result)).not.toContain("DSML");
+				}
+			});
+		}
+	}
+
 	it("preserves a multi-parameter example inside a fenced block", async () => {
 		const example =
 			'Example:\n```\n<｜DSML｜ invoke name="_i" string="true">probe</｜DSML｜ parameter><｜DSML｜ parameter name="path" string="true">x</｜DSML｜ parameter>\n```\nDone.';
