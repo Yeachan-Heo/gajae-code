@@ -206,6 +206,8 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		"success",
 		"veto",
 		"explicit veto",
+		"explicit before-new append and veto",
+		"explicit before-new append and recover",
 		"managed manager rotates before new",
 		"managed manager rotates before new and vetoes",
 		"explicit manager rotates before new",
@@ -237,7 +239,9 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		const explicitReplacedInSelector = outcome === "rollback explicit source replaced in selector";
 		const explicitDisplaced = explicitReplaced || explicitReplacedInSelector;
 		const explicitControl = outcome === "rollback explicit source unchanged";
-		const initialVeto = outcome === "veto" || outcome === "explicit veto";
+		const appendBeforeNew = outcome.startsWith("explicit before-new append");
+		const initialVeto =
+			outcome === "veto" || outcome === "explicit veto" || outcome === "explicit before-new append and veto";
 		const rotatesBeforeNew = outcome.includes("manager rotates before new");
 		const explicit = explicitDisplaced || explicitControl || outcome.startsWith("explicit ");
 		const destination = explicit
@@ -323,6 +327,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 							await mutateRollbackSource?.();
 							if (outcome === "rollback manager rotates before resume and vetoes") return { cancel: true };
 						} else if (event.reason === "new") {
+							if (appendBeforeNew) api.appendEntry("explicit-before-new-checkpoint", { saved: true });
 							await mutateBeforeNew?.();
 						}
 						return beforeSwitch();
@@ -438,7 +443,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				outcome === "rollback restores successor" || sourceChangesDuringLookup || outcome === "rollback";
 			const lookupEntered = Promise.withResolvers<void>();
 			const releaseLookup = Promise.withResolvers<void>();
-			if (outcome.startsWith("rollback")) {
+			if (outcome.startsWith("rollback") || (appendBeforeNew && !initialVeto)) {
 				const allocate = ArtifactManager.prototype.allocatePath;
 				vi.spyOn(ArtifactManager.prototype, "allocatePath").mockImplementation(async function (
 					this: ArtifactManager,
@@ -962,7 +967,12 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				}
 				return;
 			}
-			if (outcome === "rollback" || outcome === "rollback source cleanup fails" || explicitControl) {
+			if (
+				outcome === "rollback" ||
+				outcome === "rollback source cleanup fails" ||
+				explicitControl ||
+				(appendBeforeNew && !initialVeto)
+			) {
 				restoreCredentials?.();
 				expect(warning).toHaveBeenCalledWith(expect.stringContaining("Returned to the previous session"));
 				expect(created.session.sessionManager.getSessionId()).toBe(sourceId);
@@ -1008,6 +1018,15 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				const reopened = await SessionManager.open(sourceFile, destination);
 				try {
 					expect(reopened.getSessionId()).toBe(sourceId);
+					if (appendBeforeNew) {
+						expect(reopened.getBranch()).toContainEqual(
+							expect.objectContaining({
+								type: "custom",
+								customType: "explicit-before-new-checkpoint",
+								data: { saved: true },
+							}),
+						);
+					}
 					expect(
 						reopened
 							.getBranch()
@@ -1053,6 +1072,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				await created.session.awaitSessionSettlement();
 				expect(mock.calls.some(call => JSON.stringify(call.context.messages).includes(followUp))).toBe(true);
 				const transcript = await Bun.file(sourceFile).text();
+				if (appendBeforeNew) expect(transcript).toContain('"customType":"explicit-before-new-checkpoint"');
 				expect(transcript).toContain(request);
 				expect(transcript).toContain(followUp);
 				expect(transcript).toContain(reply);

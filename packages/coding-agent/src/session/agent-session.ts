@@ -5697,11 +5697,20 @@ export class AgentSession {
 	): FreshAuditRecoveryTransition["sourceTranscript"] {
 		try {
 			this.#assertAuditRestartPredecessor(predecessor);
-			if (pinnedExplicitSource) {
-				predecessor.manager.assertAuditRecoveryTranscript(pinnedExplicitSource);
-				return pinnedExplicitSource;
+			// A before-switch hook may persist bookkeeping. Capture compares every
+			// explicit entry with the live writer, not just the session header.
+			const current = predecessor.manager.captureAuditRecoveryTranscript();
+			if (
+				pinnedExplicitSource &&
+				(current.canonicalPath !== pinnedExplicitSource.canonicalPath ||
+					current.dev !== pinnedExplicitSource.dev ||
+					current.ino !== pinnedExplicitSource.ino ||
+					current.nlink !== pinnedExplicitSource.nlink ||
+					(current.size <= pinnedExplicitSource.size && current.sha256 !== pinnedExplicitSource.sha256))
+			) {
+				throw new Error("Could not switch session: the expected existing transcript is missing or has changed.");
 			}
-			return predecessor.manager.captureAuditRecoveryTranscript();
+			return current;
 		} catch (error) {
 			if (!this.#sessionAdmissionClosed) this[quarantineFreshAuditAdmission]();
 			throw error;
