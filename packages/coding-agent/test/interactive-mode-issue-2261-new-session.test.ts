@@ -233,6 +233,11 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		"rollback explicit source replaced in selector",
 		"rollback explicit source unchanged",
 		"rollback manager rotates",
+		"manager rotates during successor seed allocation",
+		"manager rotates during committed new hook",
+		"manager rotates during committed switch listener",
+		"manager rotates during successor identity notification",
+		"rollback manager rotates during source identity notification",
 		"provenance failure",
 	] as const)("retires only predecessor extension UI on /fresh-audit restart: %s", async outcome => {
 		const cwd = tempDir.path();
@@ -274,6 +279,18 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 			outcome === "rollback source is replaced during lookup" ||
 			sameIdDuringLookup;
 		const managerRotates = outcome === "rollback manager rotates";
+		const rotatesDuringSeedAllocation = outcome === "manager rotates during successor seed allocation";
+		const rotatesDuringNewHook = outcome === "manager rotates during committed new hook";
+		const rotatesDuringSwitchListener = outcome === "manager rotates during committed switch listener";
+		const rotatesDuringSuccessorNotification = outcome === "manager rotates during successor identity notification";
+		const rotatesDuringSourceNotification =
+			outcome === "rollback manager rotates during source identity notification";
+		const rotatesAfterAdoption =
+			rotatesDuringSeedAllocation ||
+			rotatesDuringNewHook ||
+			rotatesDuringSwitchListener ||
+			rotatesDuringSuccessorNotification ||
+			rotatesDuringSourceNotification;
 		const initialCleanupFails = outcome === "rollback veto after initial cleanup fails";
 		const sourceGateMalformed = outcome === "rollback source workflow gate store is malformed";
 		const vetoesResume = outcome === "rollback veto" || initialCleanupFails;
@@ -283,11 +300,13 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		const restoreRejected = outcome === "rollback restoration rejected before adoption";
 		let mutateRollbackSource: (() => Promise<void>) | undefined;
 		let mutateBeforeNew: (() => Promise<void>) | undefined;
+		let mutateAfterNew: (() => Promise<void>) | undefined;
 		if (
 			sourceChanged ||
 			sameIdBeforeLoad ||
 			sourceChangesDuringLookup ||
 			managerRotates ||
+			rotatesAfterAdoption ||
 			rotatesBeforeResume ||
 			rotatesBeforeNew ||
 			initialVeto ||
@@ -334,10 +353,11 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 						}
 						return beforeSwitch();
 					});
-					api.on("session_switch", (event, ctx) => {
+					api.on("session_switch", async (event, ctx) => {
 						if (event.reason === "resume" && outcome === "rollback") {
 							api.appendEntry("committed-recovery-hook", { published: true });
 						}
+						if (event.reason === "new") await mutateAfterNew?.();
 						ctx.ui.onTerminalInput(newInput);
 						ctx.ui.onTerminalInput(sharedInput);
 						ctx.ui.setWidget("shared", ["Successor shared widget"]);
@@ -397,6 +417,21 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 			};
 			if (rotatesBeforeResume) mutateRollbackSource = rotateManager;
 			if (rotatesBeforeNew) mutateBeforeNew = rotateManager;
+			if (rotatesDuringNewHook) mutateAfterNew = rotateManager;
+			if (rotatesDuringSwitchListener) {
+				created.session.subscribeCommittedSessionSwitch(async () => {
+					if (!rotated) await rotateManager();
+				});
+			}
+			const laterIdentityListener = vi.fn();
+			if (rotatesDuringSuccessorNotification || rotatesDuringSourceNotification) {
+				created.session.subscribeSessionIdentityChanges(async () => {
+					if (!rotated && (manager.getSessionId() === sourceId) === rotatesDuringSourceNotification) {
+						await rotateManager();
+					}
+				});
+				created.session.subscribeSessionIdentityChanges(() => laterIdentityListener(manager.getSessionId()));
+			}
 			const moveSource = async () => {
 				originalTranscript = await Bun.file(sourceFile).text();
 				if (sameIdDuringLookup || explicitDisplaced) await Bun.write(originalSourceFile, originalTranscript);
@@ -461,7 +496,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				outcome === "rollback restores successor" || sourceChangesDuringLookup || outcome === "rollback";
 			const lookupEntered = Promise.withResolvers<void>();
 			const releaseLookup = Promise.withResolvers<void>();
-			if (outcome.startsWith("rollback") || (appendBeforeNew && !initialVeto)) {
+			if (outcome.startsWith("rollback") || rotatesDuringSeedAllocation || (appendBeforeNew && !initialVeto)) {
 				const allocate = ArtifactManager.prototype.allocatePath;
 				vi.spyOn(ArtifactManager.prototype, "allocatePath").mockImplementation(async function (
 					this: ArtifactManager,
@@ -473,6 +508,10 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 							file: manager.getSessionFile(),
 							generation: manager.getSessionIdentityGeneration(),
 						};
+						if (rotatesDuringSeedAllocation) {
+							await rotateManager();
+							return allocate.call(this, type);
+						}
 						if (outcome === "rollback source cleanup fails") {
 							const unregister = created.session.registerToolSessionTransitionCleanup(() => {
 								unregister();
@@ -737,10 +776,10 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				expect((await successor.exists()) ? await successor.text() : undefined).toBe(rejectedRestore.successor);
 				return;
 			}
-			if (managerRotates || rotatesBeforeResume || rotatesBeforeNew) {
+			if (managerRotates || rotatesBeforeResume || rotatesBeforeNew || rotatesAfterAdoption) {
 				if (!rotated) throw new Error("Fixture did not rotate the manager during recovery");
 				if (!originalTranscript) throw new Error("Missing source transcript before manager rotation");
-				expect(rotated.sourceWasLive).toBe(managerRotates);
+				if (!rotatesAfterAdoption) expect(rotated.sourceWasLive).toBe(managerRotates);
 				expect(manager.getSessionId()).toBe(rotated.id);
 				expect(manager.getSessionFile()).toBe(rotated.file);
 				expect(manager.getSessionIdentityGeneration()).toBe(rotated.generation);
@@ -748,6 +787,12 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				expect(rotated.transcript).not.toContain(request);
 				const mock = createMockModel({ handler: { content: ["Unexpected reply"] } });
 				created.session.agent.streamFn = mock.stream;
+				if (rotatesAfterAdoption) {
+					expect(laterIdentityListener).not.toHaveBeenCalledWith(rotated.id);
+					await expect(created.session.appendCustomEntryForSession("stale-runtime-write")).rejects.toMatchObject({
+						code: "busy",
+					});
+				}
 				await expect(created.session.prompt("Continue editing the chart")).rejects.toMatchObject({ code: "busy" });
 				await expect(
 					created.session.appendMessageForSession({
@@ -772,7 +817,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				if (rotatesBeforeNew) {
 					expect(beforeSwitch).toHaveBeenCalledTimes(1);
 					expect(warning).toHaveBeenCalledWith(expect.stringContaining("Start a new GJC process"));
-				} else {
+				} else if (!rotatesAfterAdoption) {
 					expect(warning).toHaveBeenCalledWith(
 						expect.stringContaining(
 							managerRotates ? "The staged source session changed" : "The active session changed",

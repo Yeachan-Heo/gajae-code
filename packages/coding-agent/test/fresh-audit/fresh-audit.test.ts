@@ -805,6 +805,54 @@ describe("/fresh-audit runtime", () => {
 		}
 	});
 
+	it.each([true, false])("checks nested tool evidence joins before masking IDs (collision: %s)", async collision => {
+		const { session, sessionManager } = ctx;
+		for (const n of [1, 2]) {
+			const id = `tracejoin-${n}`;
+			const msg = assistantWithTool();
+			msg.content = [{ type: "toolCall", id, name: `tool${n}`, arguments: {} }];
+			sessionManager.appendMessage(msg);
+			sessionManager.appendMessage({
+				role: "toolResult",
+				toolCallId: id,
+				toolName: `tool${n}`,
+				content: [{ type: "text", text: `report${n}.pdf` }],
+				isError: n === 1,
+				details: { truncated: n === 1 },
+				timestamp: Date.now(),
+			});
+		}
+		Object.defineProperty(session, "secretObfuscator", {
+			value: new SecretObfuscator(
+				[
+					{
+						type: "regex",
+						content: collision ? "^tracejoin-[12]$" : "^tracejoin-1$",
+						mode: "replace",
+						replacement: "[masked]",
+					},
+				],
+				randomBytes(32),
+			),
+			configurable: true,
+		});
+		const runCritic = vi.fn(recordingRunner().runner);
+		const audit = runFreshAudit(session, { runCritic });
+		if (collision) {
+			await expect(audit).rejects.toThrow(/masking/i);
+			expect(runCritic).not.toHaveBeenCalled();
+			return;
+		}
+		const { record, artifact } = await audit;
+		expect(JSON.stringify(record)).not.toContain("tracejoin-1");
+		expect(record.bundle.trace.entries.slice(-2)).toMatchObject([
+			{ result: { text: "report1.pdf", isError: true, outputTruncated: true } },
+			{ result: { text: "report2.pdf", isError: false } },
+		]);
+		expect(record.bundle.artifactPaths.find(p => p.path === "report1.pdf")?.tool).toBe("tool1");
+		await expect(restartFromAuditArtifact(session, artifact)).rejects.toThrow(/masking/i);
+	});
+
 	it("checks nested SDK focus after trimming without changing substring semantics", async () => {
 		const { session } = ctx;
 		const secret = "PaddedFocusCanary8474";

@@ -5052,7 +5052,7 @@ export class AgentSession {
 	readonly #deferredOwnerShutdownFinalizations = new Set<Promise<void>>();
 	#newSessionTransition: Promise<boolean> | undefined;
 	#assertCommittedAuditSeed?: () => void;
-	#assertAdoptedAuditSession?: () => void;
+	#adoptedAuditIdentity?: FreshAuditTransitionIdentity;
 	#auditRuntimeNeedsInitialization = false;
 	#pendingExtensionNewSessionSetups = 0;
 	// Extension system
@@ -5557,6 +5557,7 @@ export class AgentSession {
 			this.#sessionAdmissionClosing ||
 			this.#sessionAdmissionClosed ||
 			this.#isDisposed ||
+			this.#adoptedAuditIdentityDisplaced() ||
 			this.#uninitializedAuditRuntime()
 		) {
 			throw this.#sessionAdmissionBusyError();
@@ -5701,6 +5702,7 @@ export class AgentSession {
 	#recoveryPublicationBlocked(): boolean {
 		return (
 			this.#sessionAdmissionClosed === "recovery" ||
+			this.#adoptedAuditIdentityDisplaced() ||
 			this.#uninitializedAuditRuntime() ||
 			(this.#sessionTransitionKind === "fresh-audit-recovery" && !this.#sessionTransitionCommitted)
 		);
@@ -5722,6 +5724,21 @@ export class AgentSession {
 		this.#releaseQueuedSessionAdmissions();
 		this.#disconnectFromAgent();
 		revokeExactMcpControls(this);
+	}
+
+	#adoptedAuditIdentityDisplaced(): boolean {
+		return (
+			this.#adoptedAuditIdentity !== undefined &&
+			!matchesFreshAuditTransitionIdentity(this.sessionManager, this.#adoptedAuditIdentity)
+		);
+	}
+
+	#assertAdoptedAuditOwner(): void {
+		if (!this.#adoptedAuditIdentityDisplaced()) return;
+		if (!this.#sessionAdmissionClosed) this[quarantineFreshAuditAdmission]();
+		// Do not retain the stale seed or hydrate someone else's transcript.
+		if (this.agent.state.messages.length > 0) this.agent.replaceMessages([]);
+		throw new Error("The active session changed after restart from audit adopted its transcript.");
 	}
 
 	#verifyAuditRestartPredecessor(
@@ -9470,12 +9487,14 @@ export class AgentSession {
 
 	/** Notify UI projections after a committed session-identity transition. */
 	async notifySessionIdentityChanged(): Promise<void> {
+		this.#assertAdoptedAuditOwner();
 		const registry = this.#agentRegistry;
 		const agentId = this.#agentId;
 		if (registry && agentId !== undefined && registry.get(agentId)?.session === this) {
 			registry.attachSession(agentId, this, this.sessionManager.getSessionFile() ?? null);
 		}
 		for (const listener of [...this.#sessionIdentityChangeListeners]) {
+			this.#assertAdoptedAuditOwner();
 			try {
 				await listener();
 			} catch (error) {
@@ -24160,6 +24179,7 @@ export class AgentSession {
 		const previousSessionId = this.sessionId;
 		const transition = this.#runNewSessionTransition(options, auditPredecessor).finally(async () => {
 			try {
+				this.#assertAdoptedAuditOwner();
 				if (
 					auditPredecessor &&
 					!this.#sessionTransitionCommitted &&
@@ -24171,23 +24191,24 @@ export class AgentSession {
 				}
 				if (!this.#isDisposed && !this.#sessionAdmissionClosed && !this.#auditRuntimeNeedsInitialization)
 					this.#reconnectToAgent();
-				const adopted = this.#assertAdoptedAuditSession;
-				this.#assertAdoptedAuditSession = undefined;
-				if (adopted && !this.#isDisposed) await this.#notifyCommittedSwitchListeners(adopted);
+				if (this.#adoptedAuditIdentity && !this.#isDisposed)
+					await this.#notifyCommittedSwitchListeners(() => this.#assertAdoptedAuditOwner());
+				this.#assertAdoptedAuditOwner();
 				if (this.sessionId !== previousSessionId) await this.notifySessionIdentityChanged();
 			} finally {
-				const verify = this.#assertCommittedAuditSeed;
-				this.#assertCommittedAuditSeed = undefined;
-				if (!this.#isDisposed) verify?.();
+				try {
+					this.#assertAdoptedAuditOwner();
+					if (!this.#isDisposed) this.#assertCommittedAuditSeed?.();
+				} finally {
+					this.#assertCommittedAuditSeed = undefined;
+					this.#adoptedAuditIdentity = undefined;
+					this.#newSessionTransition = undefined;
+					this.#endSessionTransition();
+				}
 			}
 		});
 		this.#newSessionTransition = transition;
-		void transition
-			.finally(() => {
-				if (this.#newSessionTransition === transition) this.#newSessionTransition = undefined;
-				this.#endSessionTransition();
-			})
-			.catch(() => {});
+		void transition.catch(() => {});
 		return transition;
 	}
 
@@ -24220,6 +24241,7 @@ export class AgentSession {
 					transcript.getSessionId() === prepared.sessionId &&
 					transcript.getSessionFile() === prepared.sessionFile
 				) {
+					this.#adoptedAuditIdentity = captureFreshAuditTransitionIdentity(transcript);
 					this.#auditRuntimeNeedsInitialization = true;
 					this.#commitSessionTransition();
 				}
@@ -24241,18 +24263,15 @@ export class AgentSession {
 				this.#publishWorkflowGateEmitter(workflowGateEmitter, previousWorkflowGateSessionId);
 				return undefined;
 			}
-			const generation = transcript.getSessionIdentityGeneration();
 			const assertCurrent = () => {
+				this.#assertAdoptedAuditOwner();
 				this.#assertSessionAdmissionOpen();
 				this.#assertRecoveryHydrationPromoted();
-				if (transcript !== this.sessionManager || generation !== transcript.getSessionIdentityGeneration()) {
-					throw new Error("The new session changed before restart from audit could finish seeding it.");
-				}
 			};
 			try {
-				this.#assertAdoptedAuditSession = assertCurrent;
 				audit.onAdopted(auditSource);
 			} finally {
+				this.#assertAdoptedAuditOwner();
 				try {
 					this.#resetAdoptedAuditConversation();
 				} finally {
@@ -24608,17 +24627,14 @@ export class AgentSession {
 		const seed = auditSuccessor ? await this.#seedCommittedAuditSuccessor(auditSuccessor) : undefined;
 		const assertSeedCurrent = () => {
 			if (!auditSuccessor || !seed) return;
-			try {
-				auditSuccessor.assertCurrent();
-				if (!auditSuccessor.manager.getBranch().some(entry => entry.id === seed.id))
-					throw new Error("The restart seed is no longer on the current branch.");
-			} catch (error) {
-				// A hook may rotate the raw manager without updating the live agent.
+			auditSuccessor.assertCurrent();
+			if (!auditSuccessor.manager.getBranch().some(entry => entry.id === seed.id)) {
+				// A same-session branch change removes the projected seed, but does not displace ownership.
 				this.#assertCommittedAuditSeed = undefined;
 				this.agent.reset();
 				this.#syncAgentSessionId();
 				this.agent.replaceMessages(this.buildDisplaySessionContext().messages);
-				throw error;
+				throw new Error("The restart seed is no longer on the current branch.");
 			}
 		};
 		if (seed) this.#assertCommittedAuditSeed = assertSeedCurrent;
@@ -36729,6 +36745,7 @@ export class AgentSession {
 					differentSessionCommitted = true;
 					// Report the adopted source even if post-commit cleanup fails.
 					if (stagedAuditSource) {
+						this.#adoptedAuditIdentity = stagedAuditSource;
 						this.#auditRuntimeNeedsInitialization = true;
 						auditRecovery?.onOutcome("sourceCommitted", stagedAuditSource);
 					}
@@ -37072,6 +37089,7 @@ export class AgentSession {
 				}
 				// A matching transcript is not enough: runtime rollback must also succeed.
 				if (restoredAuditSuccessor && !this.#auditRuntimeNeedsInitialization) {
+					this.#adoptedAuditIdentity = restoredAuditSuccessor;
 					this.#restoreWorkflowGateEmitter(suspendedWorkflowGateEmitter);
 					assertAuditRollbackIdentity();
 					this.#reconnectToAgent();
@@ -37090,34 +37108,51 @@ export class AgentSession {
 				throw error;
 			}
 		} finally {
-			if (
-				auditRollbackIncomplete ||
-				auditRecoveryDisplaced() ||
-				(auditRecovery && this.#auditRuntimeNeedsInitialization)
-			) {
-				closeAuditRecoveryAdmission();
-			}
-			if (ownerShutdownManager && ownerShutdownLease && !ownerShutdownFinalizationDeferred) {
-				if (ownerShutdownTransitionCommitted) {
-					ownerShutdownManager.finishOwnerSubagentShutdown(ownerShutdownLease, "commit");
-				} else {
-					// A pre-mutation flush or snapshot failure can leave the predecessor
-					// live after the Agent event bridge was disconnected. Reconnect before
-					// releasing the lease, which may synchronously start queued resumes.
-					if (!this.#isDisposed && !this.#sessionAdmissionClosed) this.#reconnectToAgent();
-					ownerShutdownManager.finishOwnerSubagentShutdown(ownerShutdownLease, "release", {
-						drainResumeQueue: ownerShutdownCanDrainResumes && !this.#isDisposed && !this.#sessionAdmissionClosed,
-					});
+			try {
+				if (
+					auditRollbackIncomplete ||
+					auditRecoveryDisplaced() ||
+					(auditRecovery && this.#auditRuntimeNeedsInitialization)
+				) {
+					closeAuditRecoveryAdmission();
 				}
-			}
-			this.#endSessionTransition();
-			if (sessionIdentityCommitted) {
+				if (ownerShutdownManager && ownerShutdownLease && !ownerShutdownFinalizationDeferred) {
+					if (ownerShutdownTransitionCommitted) {
+						ownerShutdownManager.finishOwnerSubagentShutdown(ownerShutdownLease, "commit");
+					} else {
+						// Reconnect before releasing the lease, which may start queued resumes.
+						if (!this.#isDisposed && !this.#sessionAdmissionClosed) this.#reconnectToAgent();
+						ownerShutdownManager.finishOwnerSubagentShutdown(ownerShutdownLease, "release", {
+							drainResumeQueue:
+								ownerShutdownCanDrainResumes && !this.#isDisposed && !this.#sessionAdmissionClosed,
+						});
+					}
+				}
+				// Audit recovery must retain ownership until its last notification returns.
+				if (!auditRecovery) this.#endSessionTransition();
 				// Committed-switch listeners rebind controllers from the successor file. A
 				// same-file reload that replaced the logical identity still publishes the new
 				// identity, but #rebindSwitchedSessionMode does not run for it, so the
 				// listeners would detach the live mode. Pair them with that rebind.
-				if (differentSessionCommitted) await this.#notifyCommittedSwitchListeners();
-				await this.notifySessionIdentityChanged();
+				if (sessionIdentityCommitted) {
+					this.#assertAdoptedAuditOwner();
+					if (differentSessionCommitted) {
+						await this.#notifyCommittedSwitchListeners(
+							auditRecovery ? () => this.#assertAdoptedAuditOwner() : undefined,
+						);
+					}
+					this.#assertAdoptedAuditOwner();
+					await this.notifySessionIdentityChanged();
+				}
+			} finally {
+				if (auditRecovery) {
+					try {
+						this.#assertAdoptedAuditOwner();
+					} finally {
+						this.#adoptedAuditIdentity = undefined;
+						this.#endSessionTransition();
+					}
+				}
 			}
 		}
 	}

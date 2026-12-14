@@ -525,6 +525,15 @@ export function redactStrings<T>(value: T, redact: FreshAuditRedactor, keepBinar
  * `fresh-audit` entries hold only hashes and references and stay untouched.
  */
 function redactSessionEntries(entries: readonly SessionEntry[], redact: FreshAuditRedactor): SessionEntry[] {
+	// Both trace and artifact-path projections join calls to results by ID.
+	const originalByMaskedId = new Map<string, string>();
+	const maskId = (id: string) => {
+		const masked = redact(id);
+		const previous = originalByMaskedId.get(masked);
+		if (previous !== undefined && previous !== id) throw new Error("Secret masking made tool call IDs ambiguous.");
+		originalByMaskedId.set(masked, id);
+		return masked;
+	};
 	return entries.map(entry => {
 		if (entry.type !== "message") return entry;
 		const message = entry.message;
@@ -533,7 +542,7 @@ function redactSessionEntries(entries: readonly SessionEntry[], redact: FreshAud
 				.filter(block => block.type === "toolCall")
 				.map(call => ({
 					...call,
-					id: redact(call.id),
+					id: maskId(call.id),
 					name: redact(call.name),
 					arguments: redactStrings(stripIntent(call.arguments), redact, false),
 				}));
@@ -557,7 +566,7 @@ function redactSessionEntries(entries: readonly SessionEntry[], redact: FreshAud
 				...entry,
 				message: {
 					...message,
-					toolCallId: redact(message.toolCallId),
+					toolCallId: maskId(message.toolCallId),
 					toolName: redact(message.toolName),
 					content,
 				},
