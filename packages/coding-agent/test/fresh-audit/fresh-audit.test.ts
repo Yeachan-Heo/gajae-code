@@ -33,6 +33,7 @@ import {
 	type FreshAuditEntryData,
 	hashEvidenceBundle,
 	hashWorkspaceState,
+	WITHHELD_HUNK_LINE,
 	workspaceSafeToCopy,
 } from "../../src/fresh-audit/evidence";
 import { restartFromAudit, restartFromAuditArtifact } from "../../src/fresh-audit/restart";
@@ -3342,6 +3343,41 @@ describe("fresh-audit publication and sharing", () => {
 				configurable: true,
 			});
 		expect(await sdkModule.restartFromAuditArtifact(session, selected.artifact)).toBeDefined();
+	});
+
+	it.each([false, true])("checks nested Git evidence after a withheld hunk (new mask: %s)", async changed => {
+		const { session, sessionManager } = ctx;
+		const cwd = sessionManager.getCwd();
+		if (!gitVersionAtLeastInertRead(runTestGit(cwd, "--version"))) return;
+		runTestGit(cwd, "init", "-q", "--template=");
+		const secret = "MaskedAlpha8474\nMaskedBravo8474";
+		await Bun.write(path.join(cwd, "a.txt"), `${secret}\n`);
+		await Bun.write(path.join(cwd, "b.txt"), "LaterValue8474\n");
+		runTestGit(cwd, "add", "-f", "--", "a.txt", "b.txt");
+		await submit();
+		const enable = (values: string[]) =>
+			Object.defineProperty(session, "secretObfuscator", {
+				configurable: true,
+				value: new SecretObfuscator(
+					values.map(content => ({ type: "plain" as const, content })),
+					randomBytes(32),
+				),
+			});
+		enable([secret]);
+		const audit = await runFreshAudit(session);
+		const workspace = audit.record.bundle.workspace;
+		if (workspace?.kind !== "git") throw new Error("missing Git snapshot");
+		expect(workspace.diff.split(WITHHELD_HUNK_LINE)).toHaveLength(2);
+		expect(workspace.diff).toContain("+LaterValue8474");
+		const bytes = await readArtifact(session, audit.artifact);
+		if (changed) enable([secret, "LaterValue8474"]);
+		const restarted = restartFromAuditArtifact(session, audit.artifact);
+		if (changed) await expect(restarted).rejects.toThrow(/masking/i);
+		else {
+			const result = await restarted;
+			if (!result) throw new Error("missing restart");
+			expect(await readArtifact(session, result.artifact)).toBe(bytes);
+		}
 	});
 
 	it("restarts with nested verification under an unchanged anchored transcript policy", async () => {

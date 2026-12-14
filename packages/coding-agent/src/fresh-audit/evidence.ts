@@ -1923,7 +1923,9 @@ export function redactUnifiedDiff(diff: string, redact: FreshAuditRedactor): str
 		const header = HUNK_HEADER.exec(line);
 		// Git may truncate the function context after @@ in the middle of a credential.
 		out.push(redact === unmaskedGitText ? line : redact(header?.[0] ?? maskGitMetadata(line)));
-		if (!header) continue;
+		// A saved withheld hunk has no body to reconstruct. Process the marker
+		// as metadata on the next iteration and keep checking subsequent hunks.
+		if (!header || lines[index] === WITHHELD_HUNK_LINE) continue;
 		let oldLeft = header[1] === undefined ? 1 : Number(header[1]);
 		let newLeft = header[2] === undefined ? 1 : Number(header[2]);
 		const start = index;
