@@ -4,6 +4,7 @@ import * as path from "node:path";
 import type { AgentMessage } from "@gajae-code/agent-core";
 import type { AssistantMessage, ToolResultMessage, UserMessage } from "@gajae-code/ai/core";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
+import workerPrompt from "../prompts/contribution-prep.md" with { type: "text" };
 import { resolveGjcCommand } from "../task/gjc-command";
 import { shortenPath } from "../tools/render-utils";
 
@@ -369,14 +370,7 @@ async function writeArtifact(
 }
 
 export function buildContributionPrepWorkerPrompt(manifestPath: string): string {
-	const manifestName = path.basename(manifestPath);
-	return [
-		"Prepare a maintainer-friendly contribution draft from the redacted context dump.",
-		"Read the manifest beside this worker prompt and its relative artifact file pointers. Do not assume transcript context was inlined here.",
-		`Manifest: ${manifestName}`,
-		"Produce structured markdown with: title, problem summary, reproduction/context, proposed fix or implementation plan, affected files, tests to run, and uncertainty/remaining risks.",
-		"Do not create GitHub issues, open PRs, push branches, or perform remote writes unless the user explicitly confirms that action in this fresh session.",
-	].join("\n");
+	return workerPrompt.trimEnd().replace("{{manifest}}", () => path.basename(manifestPath));
 }
 
 function safeWorkspaceLabel(cwd: string): string {

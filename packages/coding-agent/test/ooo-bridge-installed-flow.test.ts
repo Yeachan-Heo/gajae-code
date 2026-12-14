@@ -393,6 +393,7 @@ describe("installed ooo bridge flow", () => {
 			},
 			showStatus: vi.fn(),
 			showWarning: vi.fn(),
+			updatePendingMessagesDisplay: vi.fn(),
 			ui: { requestRender: vi.fn() },
 		} as unknown as InteractiveModeContext;
 		const controller = new InputController(ctx);

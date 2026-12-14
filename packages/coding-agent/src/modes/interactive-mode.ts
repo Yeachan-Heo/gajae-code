@@ -2388,8 +2388,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		sessionContext: SessionContext,
 		options?: { updateFooter?: boolean; populateHistory?: boolean },
 	): void {
-		this.#uiHelpers.renderSessionContext(sessionContext, options);
-		this.#eventController.reconcileIrcExpiryTimers(this.#uiHelpers.getRenderedIrcInlineComponents());
+		const transcriptOnlyIrcObservationIds = this.#uiHelpers.renderSessionContext(sessionContext, options);
+		this.#eventController.reconcileIrcExpiryTimers(
+			this.#uiHelpers.getRenderedIrcInlineComponents(),
+			transcriptOnlyIrcObservationIds,
+		);
 	}
 
 	rebuildInitialMessages(

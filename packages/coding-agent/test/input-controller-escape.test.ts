@@ -2924,8 +2924,11 @@ describe("InputController command palette", () => {
 		await pending;
 		expect(emitInput).toHaveBeenCalledTimes(1);
 		expect(spies.prompt).toHaveBeenCalledWith("prefix: inspect [image 2]", {
+			streamingBehavior: "followUp",
 			images: [original],
+			followUpQueuePolicy: "sequential",
 			inputRewritten: true,
+			onPendingSubmissionChange: expect.any(Function),
 			onPreflightAccepted: expect.any(Function),
 		});
 		expect(editor.getText()).toBe("inspect [image 1]\n\nnew [image 2]");

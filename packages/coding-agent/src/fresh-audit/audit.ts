@@ -6,7 +6,7 @@
  * critic is the bundled role with a trusted premise-audit system prompt, run
  * as a fresh, non-resumed subagent with no forked parent context, no context
  * files, no IRC, no network tools, no shell, and file tools confined to the
- * workspace. The bundle does not include working-tree state.
+ * workspace. Only the runtime collects Git evidence, not the critic.
  */
 import * as path from "node:path";
 import { prompt, Snowflake } from "@gajae-code/utils";
@@ -39,6 +39,7 @@ import {
 	type FreshAuditImageStore,
 	findPriorAuditEntry,
 	hashEvidenceBundle,
+	hashWorkspaceState,
 	redactStrings,
 } from "./evidence";
 import { freshAuditWorkspaceGuard } from "./workspace-guard";
@@ -183,6 +184,7 @@ export function renderPremiseAuditAssignment(
 		userFocus: userFocus ? encodeForTaggedBlock(userFocus) : "",
 		imageCount,
 		omittedRequests: bundle.userRequests.omitted,
+		excludedSubmodules: bundle.workspace?.kind === "git" && !!bundle.workspace.excludedSubmodules?.length,
 	});
 }
 
@@ -505,7 +507,7 @@ async function runAdmittedFreshAudit(session: AgentSession, options: RunFreshAud
 		images: requestImageStore(session, stage),
 		knownImages: await priorAuditImages(session, entries),
 		userFocus: options.focus,
-		...(redact ? { redact } : {}),
+		...(redact && obfuscator ? { redact, redactGit: obfuscator.createGitRedactor() } : {}),
 		signal: options.signal,
 	});
 	if (bundle.userRequests.entries.length === 0) {
@@ -646,6 +648,37 @@ async function publishFreshAuditRecord(record: FreshAuditRecord, stage: FreshAud
 	return artifact;
 }
 
+/** Early v1 records have neither the workspace section nor its digest. */
+function workspaceMatchesDigest(bundle: FreshAuditEvidenceBundle): boolean {
+	const { workspace, sectionHashes } = bundle;
+	if (!sectionHashes) return false;
+	if (workspace === undefined) return sectionHashes.workspace === undefined;
+	if (!workspace || typeof sectionHashes.workspace !== "string") return false;
+	if (workspace.kind === "git") {
+		for (const count of [
+			workspace.statusTruncatedChars,
+			workspace.diffTruncatedChars,
+			workspace.excludedSubmodulesOmitted,
+		]) {
+			if (count !== undefined && (!Number.isSafeInteger(count) || count < 0)) return false;
+		}
+		if (
+			typeof workspace.root !== "string" ||
+			(workspace.head !== null && typeof workspace.head !== "string") ||
+			typeof workspace.status !== "string" ||
+			typeof workspace.diff !== "string" ||
+			(workspace.excludedSubmodules !== undefined && !isStringArray(workspace.excludedSubmodules))
+		)
+			return false;
+	} else if (
+		workspace.kind !== "not_git" &&
+		!(workspace.kind === "git_error" && typeof workspace.message === "string")
+	) {
+		return false;
+	}
+	return hashWorkspaceState(workspace) === sectionHashes.workspace;
+}
+
 /**
  * Load and verify a persisted audit record from the current session's
  * artifact store. The recomputed bundle hash must match the stored one.
@@ -666,6 +699,7 @@ export async function loadFreshAuditRecord(session: AgentSession, artifact: stri
 	}
 	if (
 		hashEvidenceBundle(record.bundle) !== record.bundleHash ||
+		!workspaceMatchesDigest(record.bundle) ||
 		evidenceHashFromSections(record.bundle.sectionHashes) !== record.evidenceHash
 	) {
 		throw new Error(`${artifact} failed its evidence hash check.`);
@@ -687,6 +721,14 @@ export function renderFreshAuditMarkdown(result: FreshAuditResult): string {
 			? `Model: ${model}${record.model.substitution ? ` (substituted for ${record.model.substitution.requested})` : ""}`
 			: `Model chain: ${record.model.requested.join(" > ")}`,
 	];
+	const workspace = record.bundle.workspace;
+	if (workspace?.kind === "git_error") lines.push(`No git evidence: ${workspace.message}`);
+	if (workspace?.kind === "git" && workspace.excludedSubmodules?.length) {
+		const count = workspace.excludedSubmodules.length + (workspace.excludedSubmodulesOmitted ?? 0);
+		lines.push(
+			`Incomplete git evidence: uncommitted changes inside ${count} submodule working ${count === 1 ? "tree" : "trees"} are not included. See the audit artifact for paths.`,
+		);
+	}
 	const omitted = record.bundle.userRequests.omitted;
 	if (omitted > 0) {
 		lines.push(`Omitted: ${omitted} middle user request(s) were left out for size.`);
