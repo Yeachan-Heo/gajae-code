@@ -30693,7 +30693,23 @@ export class AgentSession {
 				candidate,
 				previousCandidate,
 				previousFailure,
-			);
+			).catch((error: unknown) => {
+				// A lost hard pin rejects lookup rather than returning a missing key.
+				// Skip this candidate without trying another credential for it.
+				if (
+					previousFailure instanceof SummarizationRefusedError &&
+					error instanceof Error &&
+					this.#modelRegistry.authStorage.hasSessionCredentialUnavailable(
+						candidate.provider,
+						this.credentialSessionId,
+					) &&
+					error.message.startsWith("Selected credential for ") &&
+					error.message.endsWith(" is unavailable")
+				) {
+					return { apiKey: undefined, authError: error };
+				}
+				throw error;
+			});
 			if (apiKey === undefined) {
 				previousCandidate = candidate;
 				previousFailure = this.#mergeCompactionCandidateFailure(previousFailure, candidate, authError);

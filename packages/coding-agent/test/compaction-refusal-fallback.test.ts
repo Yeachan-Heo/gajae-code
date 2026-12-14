@@ -217,13 +217,13 @@ describe("compaction candidate chain advances on provider refusal (#8204)", () =
 			// The turn-prefix request of the refused candidate is still streaming
 			// when the history request is refused; it winds down one timer tick
 			// after its request signal aborts.
-			return (await new Promise<AssistantMessage>(resolve => {
-				sibling.settle = () => {
-					sibling.settled = true;
-					resolve({ ...refusalResponse(model), stopReason: "aborted", errorMessage: undefined });
-				};
-				options?.signal?.addEventListener("abort", () => setTimeout(() => sibling.settle(), 5), { once: true });
-			})) as never;
+			const { promise, resolve } = Promise.withResolvers<AssistantMessage>();
+			sibling.settle = () => {
+				sibling.settled = true;
+				resolve({ ...refusalResponse(model), stopReason: "aborted", errorMessage: undefined });
+			};
+			options?.signal?.addEventListener("abort", () => setTimeout(() => sibling.settle(), 5), { once: true });
+			return (await promise) as never;
 		});
 
 		try {
@@ -237,6 +237,28 @@ describe("compaction candidate chain advances on provider refusal (#8204)", () =
 		} finally {
 			sibling.settle();
 		}
+	});
+
+	it("preserves the refusal when the fallback pin becomes unavailable during compaction", async () => {
+		const { currentModel, fallbackModel } = await createSession();
+		authStorage.removeRuntimeApiKey(fallbackModel.provider);
+		await authStorage.set(fallbackModel.provider, { type: "api_key", key: "anthropic-token" });
+		const completeSpy = vi.spyOn(ai, "completeSimple").mockImplementation(async model => {
+			authStorage.markSessionCredentialUnavailable(session.credentialSessionId, fallbackModel.provider, {
+				kind: "id",
+				value: "999",
+			});
+			return refusalResponse(model) as never;
+		});
+
+		const error = await session.compact().catch(err => err);
+		expect(error.name).toBe("SummarizationRefusedError");
+		expect(error.message).toStartWith(`Summarization failed: ${REFUSAL_MESSAGE}`);
+		expect(error.message).toContain(`Selected credential for ${fallbackModel.provider}`);
+		expect(completeSpy.mock.calls.map(([model]) => model.provider)).toEqual([currentModel.provider]);
+		expect(authStorage.hasSessionCredentialUnavailable(fallbackModel.provider, session.credentialSessionId)).toBe(
+			true,
+		);
 	});
 
 	it("keeps the surfaced refusal when a fallback candidate cannot resolve credentials", async () => {
