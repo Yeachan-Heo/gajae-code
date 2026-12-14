@@ -970,6 +970,15 @@ export async function discoverPromptTemplates(cwd?: string, agentDir?: string): 
 }
 
 /**
+ * Skill-discovery overrides for a confined session. The root and its ancestors are
+ * model-writable or outside the confinement, and custom directories can point
+ * anywhere, so only user-scope and bundled skills load.
+ */
+function confinedSkillScope(manager: SessionManager): Pick<SkillsSettings, "trustProjectSkills" | "customDirectories"> {
+	return manager.isFilesystemConfined() ? { trustProjectSkills: false, customDirectories: [] } : {};
+}
+
+/**
  * Discover file-based slash commands from commands/ directories.
  */
 export async function discoverSlashCommands(_cwd?: string): Promise<FileSlashCommand[]> {
@@ -2148,7 +2157,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		contextFilesResultPromise.catch(() => {});
 		const promptTemplatesPromise = options.promptTemplates
 			? Promise.resolve(options.promptTemplates)
-			: logger.time("discoverPromptTemplates", discoverPromptTemplates, cwd, agentDir);
+			: logger.time("discoverPromptTemplates", loadPromptTemplatesInternal, {
+					cwd,
+					agentDir,
+					includeProject: !suppliedSessionManager?.isFilesystemConfined(),
+				});
 		promptTemplatesPromise.catch(() => {});
 		const slashCommandsPromise = options.slashCommands ? Promise.resolve(options.slashCommands) : Promise.resolve([]);
 		slashCommandsPromise.catch(() => {});
@@ -2766,6 +2779,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		} else if (settings.get("skills.enabled")) {
 			const skillsResult = await logger.time("discoverSkills", loadSkills, {
 				...settings.getGroup("skills"),
+				...confinedSkillScope(sessionManager),
 				agentDir,
 				profileAuthority,
 				cwd,
@@ -2793,7 +2807,14 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			const rulesResult =
 				options.rules !== undefined
 					? { items: options.rules, warnings: undefined }
-					: await loadCapability<Rule>(ruleCapability.id, { cwd, agentDir, profileAuthority, settings });
+					: await loadCapability<Rule>(ruleCapability.id, {
+							cwd,
+							agentDir,
+							profileAuthority,
+							settings,
+							// A confined root and its ancestors must not inject rules.
+							excludeProjectLevel: sessionManager.isFilesystemConfined(),
+						});
 			const rulebookRules: Rule[] = [];
 			const alwaysApplyRules: Rule[] = [];
 			for (const rule of rulesResult.items) {
@@ -6202,6 +6223,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							} else {
 								const reloaded = await loadSkills({
 									...settings.getGroup("skills"),
+									...confinedSkillScope(sessionManager),
 									agentDir,
 									profileAuthority,
 									cwd: reloadCwd,

@@ -230,6 +230,8 @@ function parseCommandTemplate(
 export interface LoadSlashCommandsOptions {
 	/** Working directory for project-local commands. Default: getProjectDir() */
 	cwd?: string;
+	/** Load project-level commands from `cwd` and its ancestors. Default: true */
+	includeProject?: boolean;
 }
 
 /**
@@ -237,7 +239,10 @@ export interface LoadSlashCommandsOptions {
  * Loads from all registered providers (builtin, user, project).
  */
 export async function loadSlashCommands(options: LoadSlashCommandsOptions = {}): Promise<FileSlashCommand[]> {
-	const result = await loadCapability<SlashCommand>(slashCommandCapability.id, { cwd: options.cwd });
+	const result = await loadCapability<SlashCommand>(slashCommandCapability.id, {
+		cwd: options.cwd,
+		excludeProjectLevel: options.includeProject === false,
+	});
 
 	const fileCommands: FileSlashCommand[] = [];
 	for (const cmd of result.items) {
