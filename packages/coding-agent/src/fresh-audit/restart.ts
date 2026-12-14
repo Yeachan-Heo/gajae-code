@@ -290,9 +290,9 @@ async function copyRequestImages(
 	return { userRequests, attachments };
 }
 
-/** Return to the previous session after a failed seed; the description says where the user is left. */
-type RestartOwner = (kind: "successor" | "rollback", id: string) => void;
+type RestartOwner = (kind: "successor" | "beforeRollback" | "rollback", id: string) => void;
 
+/** Return to the previous session after a failed seed; the description says where the user is left. */
 async function returnToPreviousSession(
 	session: AgentSession,
 	previousSessionFile: string,
@@ -300,7 +300,10 @@ async function returnToPreviousSession(
 	onOwner?: RestartOwner,
 ): Promise<string> {
 	try {
-		if (await session.switchSession(previousSessionFile)) {
+		const returned = await session.switchSession(previousSessionFile, {
+			onTransitionMutationStarted: () => onOwner?.("beforeRollback", previousSessionId),
+		});
+		if (returned) {
 			if (session.sessionManager.getSessionId() !== previousSessionId || session.sessionFile !== previousSessionFile)
 				return "The active session changed during recovery.";
 			onOwner?.("rollback", previousSessionId);

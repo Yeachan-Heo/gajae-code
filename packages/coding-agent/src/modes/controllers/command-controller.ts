@@ -1901,6 +1901,7 @@ export class CommandController {
 			return;
 		}
 		let cleanupPreviousSessionUi: ((kind: "successor" | "rollback") => void) | undefined;
+		let cleanupBeforeResume: typeof cleanupPreviousSessionUi;
 		let owned: { kind: "successor" | "rollback"; id: string; generation: number } | undefined;
 		const ownsSuccessor = () => owned?.kind === "successor" && isCurrent(owned.id, owned.generation);
 		let result: RestartFromAuditResult | undefined;
@@ -1911,6 +1912,12 @@ export class CommandController {
 			async () => {
 				try {
 					result = await restartFromAuditWithOwner(session, audit.record, audit.artifact, (kind, id) => {
+						// The failed successor can register more UI during before-resume.
+						// Use that wider snapshot only if the rollback actually commits.
+						if (kind === "beforeRollback") {
+							if (ownsSuccessor()) cleanupBeforeResume = captureSessionSwitchCleanup?.();
+							return;
+						}
 						owned = { kind, id, generation: manager.getSessionIdentityGeneration() };
 						// Include registrations from before-switch hooks, but never the resumed UI.
 						if (kind === "successor") cleanupPreviousSessionUi = captureSessionSwitchCleanup?.();
@@ -1922,7 +1929,8 @@ export class CommandController {
 				// Retire the captured UI and rebuild even after a failed seed if our successor stayed open.
 				if (this.ctx.isStopped?.() || !owned || !isCurrent(owned.id, owned.generation)) return false;
 				try {
-					cleanupPreviousSessionUi?.(owned.kind);
+					const cleanup = owned.kind === "rollback" ? cleanupBeforeResume : cleanupPreviousSessionUi;
+					cleanup?.(owned.kind);
 				} catch (error) {
 					const message = error instanceof Error ? error.message : String(error);
 					const reason = operatorErrorMessage(error, message);

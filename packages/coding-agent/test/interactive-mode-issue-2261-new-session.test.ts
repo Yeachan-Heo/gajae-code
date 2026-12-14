@@ -149,6 +149,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		"success",
 		"veto",
 		"rollback",
+		"rollback veto",
 		"provenance failure",
 	] as const)("retires only predecessor extension UI on /fresh-audit restart: %s", async outcome => {
 		const cwd = tempDir.path();
@@ -181,7 +182,8 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 						ctx.ui.setWidget("shared", ["Source shared widget"]);
 					});
 					api.on("session_before_switch", (event, ctx) => {
-						if (event.reason === "new") ctx.ui.onTerminalInput(lateInput);
+						ctx.ui.onTerminalInput(lateInput);
+						if (event.reason === "resume" && outcome === "rollback veto") return { cancel: true };
 						return beforeSwitch();
 					});
 					api.on("session_switch", (_event, ctx) => {
@@ -201,7 +203,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 			await manager.ensureOnDisk();
 			const sourceId = manager.getSessionId();
 			const sourceFile = manager.getSessionFile();
-			if (outcome === "rollback") {
+			if (outcome === "rollback" || outcome === "rollback veto") {
 				const allocate = ArtifactManager.prototype.allocatePath;
 				vi.spyOn(ArtifactManager.prototype, "allocatePath").mockImplementation(async function (
 					this: ArtifactManager,
@@ -271,6 +273,17 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				expect.stringContaining("OKAY"),
 				expect.arrayContaining(["Restart from audit (new clean session)"]),
 			);
+			if (outcome === "rollback veto") {
+				expect(showError).toHaveBeenCalledWith(
+					expect.stringContaining("Returning to the previous session was cancelled"),
+				);
+				expect(manager.getSessionId()).not.toBe(sourceId);
+				terminal.sendInput("b");
+				expect(lateInput).toHaveBeenCalledTimes(1);
+				expect(oldInput).not.toHaveBeenCalled();
+				expect(newInput).not.toHaveBeenCalled();
+				return;
+			}
 			if (outcome === "rollback") {
 				expect(warning).toHaveBeenCalledWith(expect.stringContaining("Returned to the previous session"));
 				expect(created.session.sessionManager.getSessionId()).toBe(sourceId);
