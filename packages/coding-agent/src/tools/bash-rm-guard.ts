@@ -14,8 +14,7 @@
  * Covered: `rm` with `-r`, `-R` or `--recursive`, and `find <start> ...` with
  * `-delete` or `-exec rm -r`. When an operand of such a command cannot be
  * worked out before the command runs, the command is refused rather than
- * guessed; the one exception is a variable assigned from `$(mktemp ...)` in
- * the same command. This is best-effort static analysis, not a sandbox:
+ * guessed. This is best-effort static analysis, not a sandbox:
  * scripts, shell functions and interpreter one-liners are out of its reach.
  */
 import * as fs from "node:fs";
@@ -81,8 +80,6 @@ interface Expansion {
 	glob: string;
 	/** An unquoted glob character appears. */
 	globbed: boolean;
-	/** The word is a variable assigned from `$(mktemp ...)`. */
-	temp: boolean;
 	/** Text to parse again as shell input, with unknown pieces replaced by a marker. */
 	script: string;
 }
@@ -232,6 +229,9 @@ class Parser {
 				let end = this.#index + 1;
 				while (end < src.length && !/[\s'"\\$`;&|()<>#~\uE000]/u.test(src[end]!)) end += 1;
 				this.#pushText(src.slice(this.#index, end), false);
+				// Mark the operand before '(' splits the command. Startup options
+				// can enable extglob even without a visible shopt invocation.
+				if (src[end] === "(" && "!@+*?".includes(src[end - 1]!)) this.#push({ kind: "opaque" });
 				this.#index = end;
 			}
 		}
@@ -570,11 +570,11 @@ function readAnsiC(src: string, start: number): [string, number] {
 const GLOB_CHARS = /[*?[\]\\]/gu;
 
 function literal(text: string): Expansion {
-	return { text, glob: text.replace(GLOB_CHARS, "\\$&"), globbed: false, temp: false, script: text };
+	return { text, glob: text.replace(GLOB_CHARS, "\\$&"), globbed: false, script: text };
 }
 
 function unknown(): Expansion {
-	return { text: undefined, glob: "", globbed: false, temp: false, script: UNKNOWN };
+	return { text: undefined, glob: "", globbed: false, script: UNKNOWN };
 }
 
 /** Expands `{a,b}` in unquoted text; returns undefined for forms it does not model (`{1..9}`). */
@@ -642,9 +642,11 @@ function expandPart(part: Part, whole: boolean, state: State, ctx: Context): Exp
 	switch (part.kind) {
 		case "text": {
 			if (part.quoted) return [literal(part.text)];
+			// Zsh EXTENDED_GLOB negation is not a literal filename.
+			if (part.text.includes("^")) return [unknown()];
 			const variants = expandBraces(part.text);
 			if (variants === undefined) return [unknown()];
-			return variants.map(text => ({ text, glob: text, globbed: /[*?[]/u.test(text), temp: false, script: text }));
+			return variants.map(text => ({ text, glob: text, globbed: /[*?[]/u.test(text), script: text }));
 		}
 		case "tilde":
 			if (state.vars.get("HOME")) return lookupVariable("HOME", state);
@@ -658,7 +660,7 @@ function expandPart(part: Part, whole: boolean, state: State, ctx: Context): Exp
 				options = empty ? [literal(part.fallback)] : values;
 			}
 			return options.map(option => {
-				if (!whole && (option.temp || option.globbed)) return unknown();
+				if (!whole && option.globbed) return unknown();
 				const { text } = option;
 				if (part.quoted || text === undefined) return option;
 				// Field splitting precedes pathname expansion. Do not guess word boundaries.
@@ -678,7 +680,7 @@ function expandPart(part: Part, whole: boolean, state: State, ctx: Context): Exp
 }
 
 function expandWord(word: Word, state: State, ctx: Context): Expansion[] {
-	let results: Expansion[] = [{ text: "", glob: "", globbed: false, temp: false, script: "" }];
+	let results: Expansion[] = [literal("")];
 	const whole = word.parts.length === 1;
 	for (const part of word.parts) {
 		const options = expandPart(part, whole, state, ctx);
@@ -690,7 +692,6 @@ function expandWord(word: Word, state: State, ctx: Context): Expansion[] {
 					text: base.text === undefined || option.text === undefined ? undefined : base.text + option.text,
 					glob: base.glob + option.glob,
 					globbed: base.globbed || option.globbed,
-					temp: whole && option.temp,
 					script: base.script + option.script,
 				});
 			}
@@ -718,10 +719,6 @@ function assignmentOf(word: Word): { name: string; append: boolean; value: Word 
 }
 
 function assignedValue(value: Word, state: State, ctx: Context): Expansion[] {
-	const [single] = value.parts;
-	if (value.parts.length === 1 && single?.kind === "sub" && /^mktemp(?:[ \t]+-d)?$/u.test(single.body.trim())) {
-		return [{ ...unknown(), temp: true }];
-	}
 	if (value.parts.length === 0) return [literal("")];
 	// An assignment value is neither split nor globbed.
 	return expandWord(value, state, ctx).map(option => (option.text === undefined ? unknown() : literal(option.text)));
@@ -888,7 +885,6 @@ function checkGlob(operand: Expansion, cwd: string, ctx: Context): string | unde
 
 function checkOperand(operand: Expansion, state: State, ctx: Context): string | undefined {
 	if (ctx.linksMayChange) return "a preceding link operation may redirect the deletion";
-	if (operand.temp) return undefined;
 	if (operand.text === undefined) return "its target cannot be worked out before the command runs";
 	const text = toHostPath(operand.text, ctx);
 	if (ctx.windows && /^\/(?!\/)/u.test(text)) return "the shell's POSIX root cannot be mapped to a Windows drive";
@@ -928,7 +924,7 @@ function recursiveRmOperands(args: Word[], state: State, ctx: Context): Expansio
 	for (const arg of args) {
 		for (const expansion of expandWord(arg, state, ctx)) {
 			const text = expansion.text;
-			if (!optionsEnded && text === undefined && !expansion.temp) return [unknown()];
+			if (!optionsEnded && text === undefined) return [unknown()];
 			if (!optionsEnded && text === "--") optionsEnded = true;
 			else if (!optionsEnded && text?.startsWith("--") && text.length > 2) {
 				if ("--recursive".startsWith(text)) recursive = true;
@@ -1058,7 +1054,13 @@ function unwrapWords(
 	words: Word[],
 	state: State,
 	ctx: Context,
-): { words: Word[]; chdirs: (string | undefined)[]; child: State; splitString?: { script: string; rest: Word[] } } {
+): {
+	words: Word[];
+	chdirs: (string | undefined)[];
+	child: State;
+	error?: string;
+	splitString?: { script: string; rest: Word[] };
+} {
 	const chdirs: (string | undefined)[] = [];
 	let child = state;
 	let wrapped = false;
@@ -1102,6 +1104,17 @@ function unwrapWords(
 			if (option === undefined || !option.startsWith("-") || option === "-") break;
 			index += 1;
 			if (option === "--") break;
+			if (name === "time") {
+				if (/^(?:-[apqvV]*[fo]|--format|--output)$/u.test(option)) index += 1;
+				else if (
+					!/^(?:-[apqvV]+|-[apqvV]*[fo].+|--(?:format|output)=.*|--(?:append|portability|quiet|verbose|version|help))$/u.test(
+						option,
+					)
+				) {
+					return { words: [], chdirs, child, error: "time options cannot be checked" };
+				}
+				continue;
+			}
 			const shortDir = name === "sudo" ? "-D" : "-C";
 			if (
 				(name === "env" || name === "sudo") &&
@@ -1174,6 +1187,7 @@ function checkOperands(operands: Expansion[] | undefined, state: State, ctx: Con
 
 function checkSimple(simple: Simple, state: State, ctx: Context, depth: number): string | undefined {
 	const unwrapped = unwrapWords(simple.command.words, state, ctx);
+	if (unwrapped.error) return refusal(unwrapped.error);
 	if (unwrapped.chdirs.length) {
 		state = cloneState(state);
 		for (const dir of unwrapped.chdirs) {
@@ -1235,10 +1249,23 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 				index += 1;
 				break;
 			}
+			if (text === undefined && !inline && base === "bash") return refusal("bash arguments cannot be checked");
 			if (text === undefined || !/^[-+]./u.test(text)) break;
+			if (base === "bash" && text.startsWith("--")) {
+				if (text === "--rcfile" || text === "--init-file") index += 1;
+				else if (
+					!/^--(?:debugger|dump-po-strings|dump-strings|help|login|noediting|noprofile|norc|posix|pretty-print|restricted|verbose|version)$/u.test(
+						text,
+					)
+				)
+					return refusal("bash options cannot be checked");
+				continue;
+			}
+			if (base === "bash" && (!/^[-+][a-zA-Z]+$/u.test(text) || /[oO]./u.test(text)))
+				return refusal("bash options cannot be checked");
 			if (/^-[A-Za-z]*c/u.test(text)) inline = true;
 			if (/^-[A-Za-z]*s/u.test(text)) stdin = true;
-			if (["-o", "+o", "-O", "+O"].includes(text)) index += 1;
+			if (/^[-+][A-Za-z]*[oO]$/u.test(text)) index += 1;
 		}
 		let scripts: string[] | undefined;
 		if (inline) scripts = args[index] ? expandWord(args[index]!, state, ctx).map(e => e.script) : undefined;
@@ -1262,6 +1289,7 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 			if (OPTIONS_WITH_ARGUMENT.xargs!.has(text)) index += 1;
 		}
 		const innerCommand = unwrapWords(args.slice(index), state, ctx);
+		if (innerCommand.error) return refusal(innerCommand.error);
 		const [innerName, ...innerArgs] = innerCommand.words;
 		const inner = textOf(innerName, state, ctx);
 		const innerBase = inner === undefined ? undefined : executable(inner, ctx);
@@ -1511,7 +1539,7 @@ export function checkRecursiveDeletion(
 	const sessionRoot = options.sessionRoot === undefined ? undefined : pathApi.resolve(options.sessionRoot);
 	const homes = new Set([ctx.accountHome]);
 	if (options.inheritedHome && pathApi.isAbsolute(options.inheritedHome)) {
-		homes.add(pathApi.resolve(options.inheritedHome));
+		homes.add(pathApi.resolve(toHostPath(options.inheritedHome, ctx)));
 	}
 	ctx.targets = protectedTargets(cwd, homes, sessionRoot, ctx);
 	const env = { ...(options.env ?? process.env), PWD: undefined };

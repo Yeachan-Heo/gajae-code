@@ -103,7 +103,7 @@ describe("checkRecursiveDeletion", () => {
 	it.each([
 		["a subdirectory of home", "rm -rf ~/.cache/tool"],
 		["a build directory", "rm -rf dist node_modules"],
-		["a temporary directory", 'tmp=$(mktemp -d); rm -rf "$tmp"'],
+		["a known temporary directory", 'tmp=/tmp/build-output; rm -rf "$tmp"'],
 		["a path under an environment variable", 'rm -rf "$TMPDIR/build"'],
 		// biome-ignore lint/suspicious/noTemplateCurlyInString: shell syntax under test
 		["a default for an unset variable", 'rm -rf "${OUT:-dist}"'],

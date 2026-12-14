@@ -9,6 +9,34 @@ const sessionRoot = `${home}/work/repo`;
 const options = { home, sessionRoot, cwd: "/tmp", env: { HOME: home }, platform: "linux" as const };
 
 describe("recursive deletion preflight (parser only)", () => {
+	it.each([
+		"/usr/bin/time -f '%E' /bin/rm -rf /home/agent",
+		"time --output /tmp/log --format '%E' rm -rf /home/agent",
+		"time --unknown value rm -rf /home/agent",
+		"bash --rcfile /dev/null -c 'rm -rf /home/agent'",
+		"bash --init-file /dev/null -O extglob -c 'rm -rf /home/agent'",
+		"shopt -s extglob dotglob\nrm -rf !(no-such-entry)",
+		"rm -rf /home/agent/work/@(repo|other)",
+		'rm -rf "$HOME"/^keep',
+		'tmp=$(mktemp -d); rm -rf "$tmp"',
+		'PATH=/custom/bin:/usr/bin:/bin; tmp=$(mktemp -d); rm -rf "$tmp"',
+	])("refuses protected or indeterminate targets in %s", command => {
+		expect(checkRecursiveDeletion(command, { ...options, cwd: `${home}/work` }).block).toBe(true);
+	});
+
+	it.each(["/d", "/cygdrive/d", "/mnt/d"])("protects inherited HOME on %s", mount => {
+		const inheritedHome = `${mount}/agent-home`;
+		const windows = {
+			platform: "win32" as const,
+			home: "C:/Users/Alice",
+			cwd: "C:/work",
+			inheritedHome,
+			env: { HOME: inheritedHome },
+		};
+		expect(checkRecursiveDeletion('rm -rf "$HOME"', windows).block).toBe(true);
+		expect(checkRecursiveDeletion("rm -rf D:/agent-home/build", windows).block).toBe(false);
+	});
+
 	it("does not trust caller HOME inside sudo shells", () => {
 		const local = { ...options, env: { HOME: "/scratch" } };
 		expect(checkRecursiveDeletion(`sudo -n -H -u agent sh -c 'rm -rf "$HOME"'`, local).block).toBe(true);
@@ -225,7 +253,9 @@ describe("recursive deletion preflight (parser only)", () => {
 		`env TMPDIR=/tmp/build bash -c 'rm -rf "$TMPDIR"'`,
 		"find -O3 build -delete",
 		"rm -rf /tmp/h/*.log",
-		'tmp=$(mktemp -d); rm -rf "$tmp"',
+		"time -f '%E' rm -rf build",
+		"bash --rcfile /dev/null -c 'rm -rf build'",
+		"rm -rf '^keep' '!(keep)'",
 		"echo '/tmp/one /tmp/two' | xargs rm -rf",
 		"find -P build -delete",
 		"env -C /tmp rm -rf build",
