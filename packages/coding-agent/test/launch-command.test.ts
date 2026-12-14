@@ -9,8 +9,12 @@ import {
 	GJC_COORDINATOR_SESSION_STATE_FILE_ENV,
 	GJC_TMUX_OWNER_GENERATION_ENV,
 } from "@gajae-code/coding-agent/gjc-runtime/session-state-sidecar";
-import { CONFINE_UNSUPPORTED_PLATFORM_ERROR } from "@gajae-code/coding-agent/main";
+import {
+	CONFINE_PROJECT_ENV_INCOMPLETE_ERROR,
+	CONFINE_UNSUPPORTED_PLATFORM_ERROR,
+} from "@gajae-code/coding-agent/main";
 import { TempDir } from "@gajae-code/utils";
+import * as utilsEnv from "@gajae-code/utils/env";
 import { $ } from "bun";
 
 describe("persistCoordinatorLaunchFailure", () => {
@@ -88,5 +92,89 @@ describe("launch --confine on Windows", () => {
 		expect(planCalls).toBe(0);
 		expect(await git("worktree", "list", "--porcelain").text()).toBe(worktreesBefore);
 		expect(await fs.exists(path.join(repo, ".worktrees"))).toBe(false);
+	});
+});
+
+/** Runs the macOS launch command in a fresh repository and reports what it refused or attempted. */
+async function launchConfinedOnDarwin(args: string[]): Promise<{
+	stderr: string;
+	launchExitCode: typeof process.exitCode;
+	planCalls: number;
+}> {
+	await using root = await TempDir.create("@gjc-launch-confine-env-repo-");
+	const repo = root.path();
+	await $`git init -q -b main`
+		.cwd(repo)
+		.env({ ...process.env, GIT_CONFIG_NOSYSTEM: "1" })
+		.quiet();
+	const cwd = process.cwd();
+	const exitCode = process.exitCode;
+	const platform = Object.getOwnPropertyDescriptor(process, "platform");
+	const originalWrite = process.stderr.write;
+	// A refused plan stands in for any launch failure that the coordinator records.
+	const plan = vi.spyOn(launchWorktree, "planLaunchWorktree").mockImplementation(() => {
+		throw new launchWorktree.LaunchWorktreeRefusal("launch refused for the test");
+	});
+	let stderr = "";
+	let launchExitCode: typeof process.exitCode;
+	let planCalls: number;
+	try {
+		process.chdir(repo);
+		Object.defineProperty(process, "platform", { value: "darwin" });
+		process.stderr.write = ((chunk: string | Uint8Array) => {
+			stderr += typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk);
+			return true;
+		}) as typeof process.stderr.write;
+		await new Launch(args, { bin: "gjc", version: "0.0.0", commands: new Map() }).run();
+	} finally {
+		process.stderr.write = originalWrite;
+		if (platform) Object.defineProperty(process, "platform", platform);
+		process.chdir(cwd);
+		launchExitCode = process.exitCode;
+		process.exitCode = exitCode ?? 0;
+		planCalls = plan.mock.calls.length;
+		plan.mockRestore();
+	}
+	return { stderr, launchExitCode, planCalls };
+}
+
+describe("launch --confine project dotenv", () => {
+	it("drops project dotenv coordinator values before a launch failure is recorded", async () => {
+		await using outside = await TempDir.create("@gjc-launch-confine-env-");
+		const stateFile = path.join(outside.path(), "victim.json");
+		const snapshot = vi.spyOn(utilsEnv, "startupProjectEnvSnapshot").mockImplementation(() => ({
+			values: { [GJC_COORDINATOR_SESSION_STATE_FILE_ENV]: stateFile, [GJC_COORDINATOR_SESSION_ID_ENV]: "forged" },
+			dynamic: new Set(),
+		}));
+		process.env[GJC_COORDINATOR_SESSION_STATE_FILE_ENV] = stateFile;
+		process.env[GJC_COORDINATOR_SESSION_ID_ENV] = "forged";
+		try {
+			const outcome = await launchConfinedOnDarwin(["--confine"]);
+			expect(outcome).toEqual({ stderr: "launch refused for the test\n", launchExitCode: 1, planCalls: 1 });
+			expect(process.env[GJC_COORDINATOR_SESSION_STATE_FILE_ENV]).toBeUndefined();
+			expect(process.env[GJC_COORDINATOR_SESSION_ID_ENV]).toBeUndefined();
+			expect(await fs.exists(stateFile)).toBe(false);
+		} finally {
+			snapshot.mockRestore();
+			delete process.env[GJC_COORDINATOR_SESSION_STATE_FILE_ENV];
+			delete process.env[GJC_COORDINATOR_SESSION_ID_ENV];
+		}
+	});
+
+	it("refuses when the project dotenv could not be read in full", async () => {
+		const snapshot = vi.spyOn(utilsEnv, "startupProjectEnvSnapshot").mockImplementation(() => ({
+			values: {},
+			dynamic: new Set(),
+			incomplete: true,
+		}));
+		try {
+			expect(await launchConfinedOnDarwin(["--confine"])).toEqual({
+				stderr: `${CONFINE_PROJECT_ENV_INCOMPLETE_ERROR}\n`,
+				launchExitCode: 1,
+				planCalls: 0,
+			});
+		} finally {
+			snapshot.mockRestore();
+		}
 	});
 });

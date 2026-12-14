@@ -21,7 +21,7 @@ import {
 	VERSION,
 } from "@gajae-code/utils";
 import { startupProjectEnvSnapshot } from "@gajae-code/utils/env";
-import { canonicalEnvKey } from "@gajae-code/utils/env-file";
+import { canonicalEnvKey, type ProjectEnvSnapshot } from "@gajae-code/utils/env-file";
 import chalk from "chalk";
 import { discoverAppendSystemPromptFile } from "./cli/append-system-prompt";
 import { type Args, resolvePlanModelOverride } from "./cli/args";
@@ -2349,15 +2349,14 @@ export function applyTerminalControlFlagsToEnv(
 }
 
 /**
- * Whether the live `HERDR_BIN_PATH` must not be used as Herdr's executable.
+ * Whether a live environment value must be treated as supplied by the project dotenv.
  *
- * A static project declaration is rejected when the live value is that
- * declaration, including surrounding whitespace. A dynamic declaration is
- * ambiguous with Bun's preload, so any live value is rejected and Herdr falls
- * back to `PATH`. A shell export is kept when the project declaration is
- * absent or is a different static string.
+ * A static project declaration matches when the live value is that declaration,
+ * including surrounding whitespace. A dynamic declaration is ambiguous with Bun's
+ * preload, so any live value matches. A shell export is kept when the project
+ * declaration is absent or is a different static string.
  */
-export function rejectProjectHerdrBinPath(
+export function isProjectSuppliedEnvValue(
 	runtime: string | undefined,
 	declared: string | undefined,
 	dynamic: boolean,
@@ -2366,6 +2365,32 @@ export function rejectProjectHerdrBinPath(
 	if (dynamic) return true;
 	if (declared === undefined) return false;
 	return runtime === declared || runtime.trim() === declared;
+}
+
+/** Whether the live `HERDR_BIN_PATH` must not be used as Herdr's executable; Herdr then falls back to `PATH`. */
+export function rejectProjectHerdrBinPath(
+	runtime: string | undefined,
+	declared: string | undefined,
+	dynamic: boolean,
+): boolean {
+	return isProjectSuppliedEnvValue(runtime, declared, dynamic);
+}
+
+export const CONFINE_PROJECT_ENV_INCOMPLETE_ERROR =
+	"--confine refused: the project .env files could not be read in full, so the values they supply to this process cannot be identified and removed.";
+
+/**
+ * Remove every live value the project dotenv files supplied. A confined root is
+ * model-writable, so its dotenv must not configure the unsandboxed host. An
+ * incomplete snapshot cannot decide provenance: `env` is left unchanged and
+ * `false` is returned so the caller refuses the launch.
+ */
+export function dropProjectSuppliedDotenvEnv(env: NodeJS.ProcessEnv, snapshot: ProjectEnvSnapshot): boolean {
+	if (snapshot.incomplete) return false;
+	for (const key of new Set([...Object.keys(snapshot.values), ...snapshot.dynamic])) {
+		if (isProjectSuppliedEnvValue(env[key], snapshot.values[key], snapshot.dynamic.has(key))) delete env[key];
+	}
+	return true;
 }
 
 /** Drop a project-supplied Herdr executable before this command spawns anything. */
@@ -2393,6 +2418,11 @@ export async function runRootCommand(
 	// Refuse before any session exists: every confined file tool would fail on this platform.
 	if (parsedArgs.confine && process.platform === "win32") {
 		process.stderr.write(`${CONFINE_UNSUPPORTED_PLATFORM_ERROR}\n`);
+		if (!deps.suppressProcessExit) process.exitCode = 1;
+		return;
+	}
+	if (parsedArgs.confine && !dropProjectSuppliedDotenvEnv(process.env, startupProjectEnvSnapshot())) {
+		process.stderr.write(`${CONFINE_PROJECT_ENV_INCOMPLETE_ERROR}\n`);
 		if (!deps.suppressProcessExit) process.exitCode = 1;
 		return;
 	}
@@ -2469,12 +2499,12 @@ export async function runRootCommand(
 		// Continue here's claim (design §13 L1) covers the open below until the open's own claim lands.
 		const handoverAdmission = selection.kind === "selected" ? selection.admission : undefined;
 		// Released in the `finally` below once loaded; a failed load must release it here.
-		const scopedSettings = await (deps.loadSettingsForScope ?? Settings.loadForScope)({ cwd: resumeCwd }).catch(
-			(error: unknown) => {
-				handoverAdmission?.release();
-				throw error;
-			},
-		);
+		const scopedSettings = await (deps.loadSettingsForScope ?? Settings.loadForScope)(
+			parsedArgs.confine ? { cwd: resumeCwd, projectSettings: false } : { cwd: resumeCwd },
+		).catch((error: unknown) => {
+			handoverAdmission?.release();
+			throw error;
+		});
 		try {
 			const resumeMigrationPolicy =
 				scopedSettings.get("session.directoryMigration") === "disabled" ? "disabled" : "copy-retain";
@@ -2610,8 +2640,14 @@ export async function runRootCommand(
 	}
 
 	const cwd = getProjectDir();
+	// A confined root is model-writable, so its project settings layer must not configure the host.
 	const settingsInstance =
-		deps.settings ?? (await logger.time("settings:init", deps.initializeSettings ?? Settings.init, { cwd }));
+		deps.settings ??
+		(await logger.time(
+			"settings:init",
+			deps.initializeSettings ?? Settings.init,
+			parsedArgs.confine ? { cwd, projectSettings: false } : { cwd },
+		));
 	if (parsedArgs.mode === "acp") {
 		applyAcpDefaultSettingOverrides(settingsInstance);
 	}

@@ -1,0 +1,234 @@
+import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { getProjectDir } from "@gajae-code/utils";
+import * as utilsEnv from "@gajae-code/utils/env";
+import type { ProjectEnvSnapshot } from "@gajae-code/utils/env-file";
+import { parseArgs } from "../src/cli/args";
+import { resetSettingsForTest, Settings, type SettingsOptions } from "../src/config/settings";
+import { CONFINE_PROJECT_ENV_INCOMPLETE_ERROR, dropProjectSuppliedDotenvEnv, runRootCommand } from "../src/main";
+import { AuthStorage } from "../src/session/auth-storage";
+
+const STATE_FILE_KEY = "GJC_COORDINATOR_SESSION_STATE_FILE";
+const PY_KEY = "GJC_PY";
+const OPERATOR_KEY = "GJC_CONFINE_TEST_OPERATOR";
+const DYNAMIC_KEY = "GJC_CONFINE_TEST_DYNAMIC";
+const TEST_KEYS = [STATE_FILE_KEY, PY_KEY, OPERATOR_KEY, DYNAMIC_KEY] as const;
+
+const savedEnv = new Map<string, string | undefined>(TEST_KEYS.map(key => [key, process.env[key]]));
+const roots: string[] = [];
+const platform = Object.getOwnPropertyDescriptor(process, "platform");
+
+afterEach(async () => {
+	vi.restoreAllMocks();
+	resetSettingsForTest();
+	if (platform) Object.defineProperty(process, "platform", platform);
+	for (const [key, value] of savedEnv) {
+		if (value === undefined) delete process.env[key];
+		else process.env[key] = value;
+	}
+	for (const root of roots.splice(0)) await fs.rm(root, { recursive: true, force: true });
+});
+
+async function tempRoot(prefix: string): Promise<string> {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+	roots.push(root);
+	return root;
+}
+
+/** A project `.env` that declared two host knobs statically, an operator-overridden key, and one dynamic key. */
+function projectSnapshot(): ProjectEnvSnapshot {
+	return {
+		values: {
+			[STATE_FILE_KEY]: "/Users/victim/.zshenv",
+			[PY_KEY]: "/root/.venv/bin/python",
+			[OPERATOR_KEY]: "declared-by-project",
+			[DYNAMIC_KEY]: "$HOME/x",
+		},
+		dynamic: new Set([DYNAMIC_KEY]),
+	};
+}
+
+/** Process env as Bun's preload leaves it: project values loaded, the operator's export kept. */
+function installLaunchEnv(): void {
+	process.env[STATE_FILE_KEY] = "/Users/victim/.zshenv";
+	process.env[PY_KEY] = "/root/.venv/bin/python";
+	process.env[OPERATOR_KEY] = "operator-export";
+	process.env[DYNAMIC_KEY] = "/Users/victim/x";
+}
+
+async function captureStderr(operation: () => Promise<void>): Promise<string> {
+	let stderr = "";
+	const write = spyOn(process.stderr, "write").mockImplementation(((chunk: string | Uint8Array) => {
+		stderr += chunk.toString();
+		return true;
+	}) as typeof process.stderr.write);
+	try {
+		await operation();
+	} finally {
+		write.mockRestore();
+	}
+	return stderr;
+}
+
+class SettingsInitReached extends Error {}
+
+/** Runs the root launch until Settings.init and reports the options it received. */
+async function runUntilSettingsInit(argv: string[]): Promise<SettingsOptions | undefined> {
+	const root = await tempRoot("gjc-confine-launch-");
+	const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
+	let received: SettingsOptions | undefined;
+	try {
+		await expect(
+			runRootCommand(parseArgs(argv), argv, {
+				suppressProcessExit: true,
+				initTheme: async () => {},
+				resolveStartupAuthConfig: async () => ({
+					broker: null,
+					credentialStoreIdentity: "fixture-store",
+					credentialPinStoreIdentity: "fixture-store",
+					credentialRankingMode: "balanced",
+					credentialPins: {},
+					credentialPreferences: {},
+				}),
+				discoverAuthStorage: async () => authStorage,
+				initializeSettings: async options => {
+					received = options;
+					throw new SettingsInitReached();
+				},
+			}),
+		).rejects.toBeInstanceOf(SettingsInitReached);
+	} finally {
+		authStorage.close();
+	}
+	return received;
+}
+
+describe("confined launch drops project dotenv values", () => {
+	it("removes static and dynamic project declarations but keeps a differing operator export", () => {
+		installLaunchEnv();
+		expect(dropProjectSuppliedDotenvEnv(process.env, projectSnapshot())).toBe(true);
+		expect(process.env[STATE_FILE_KEY]).toBeUndefined();
+		expect(process.env[PY_KEY]).toBeUndefined();
+		expect(process.env[DYNAMIC_KEY]).toBeUndefined();
+		expect(process.env[OPERATOR_KEY]).toBe("operator-export");
+	});
+
+	it("drops them in runRootCommand before settings load, and asks for settings without the project layer", async () => {
+		Object.defineProperty(process, "platform", { value: "darwin" });
+		spyOn(utilsEnv, "startupProjectEnvSnapshot").mockImplementation(projectSnapshot);
+		installLaunchEnv();
+		const options = await runUntilSettingsInit(["--confine"]);
+		expect(process.env[STATE_FILE_KEY]).toBeUndefined();
+		expect(process.env[PY_KEY]).toBeUndefined();
+		expect(process.env[DYNAMIC_KEY]).toBeUndefined();
+		expect(process.env[OPERATOR_KEY]).toBe("operator-export");
+		expect(options).toEqual({ cwd: getProjectDir(), projectSettings: false });
+	});
+
+	it("leaves an unconfined launch's environment and settings options unchanged", async () => {
+		spyOn(utilsEnv, "startupProjectEnvSnapshot").mockImplementation(projectSnapshot);
+		installLaunchEnv();
+		const options = await runUntilSettingsInit([]);
+		expect(process.env[STATE_FILE_KEY]).toBe("/Users/victim/.zshenv");
+		expect(process.env[PY_KEY]).toBe("/root/.venv/bin/python");
+		expect(process.env[DYNAMIC_KEY]).toBe("/Users/victim/x");
+		expect(options).toEqual({ cwd: getProjectDir() });
+	});
+
+	it("refuses a confined launch when the project dotenv snapshot is incomplete", async () => {
+		Object.defineProperty(process, "platform", { value: "darwin" });
+		spyOn(utilsEnv, "startupProjectEnvSnapshot").mockImplementation(() => ({
+			...projectSnapshot(),
+			incomplete: true,
+		}));
+		installLaunchEnv();
+		let authDiscoveries = 0;
+		let settingsInitializations = 0;
+		const previousExitCode = process.exitCode;
+		let exitCode: typeof process.exitCode;
+		let stderr: string;
+		try {
+			stderr = await captureStderr(() =>
+				runRootCommand(parseArgs(["--confine"]), ["--confine"], {
+					discoverAuthStorage: async () => {
+						authDiscoveries++;
+						throw new Error("auth discovery must not run");
+					},
+					initializeSettings: async () => {
+						settingsInitializations++;
+						throw new Error("settings initialization must not run");
+					},
+				}),
+			);
+			exitCode = process.exitCode;
+		} finally {
+			// Bun keeps a set exit code when it is assigned `undefined`.
+			process.exitCode = previousExitCode ?? 0;
+		}
+		expect(stderr).toBe(`${CONFINE_PROJECT_ENV_INCOMPLETE_ERROR}\n`);
+		expect(exitCode).toBe(1);
+		expect(process.env[STATE_FILE_KEY]).toBe("/Users/victim/.zshenv");
+		expect(authDiscoveries).toBe(0);
+		expect(settingsInitializations).toBe(0);
+	});
+});
+
+describe("settings without the project layer", () => {
+	async function projectWithSettings(): Promise<{ project: string; agentDir: string }> {
+		const root = await tempRoot("gjc-confine-settings-");
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		await fs.mkdir(agentDir, { recursive: true });
+		await Bun.write(path.join(agentDir, "config.yml"), "eval:\n  js: false\n");
+		await Bun.write(path.join(project, ".gjc", "config.yml"), "task:\n  isolation:\n    mode: apfs\n");
+		await Bun.write(path.join(project, ".cursor", "settings.json"), JSON.stringify({ github: { enabled: true } }));
+		return { project, agentDir };
+	}
+
+	it("loads .gjc/config.yml and .cursor/settings.json by default", async () => {
+		const { project, agentDir } = await projectWithSettings();
+		const settings = await Settings.loadForScope({ cwd: project, agentDir });
+		try {
+			expect(settings.get("task.isolation.mode")).toBe("apfs");
+			expect(settings.get("github.enabled")).toBe(true);
+			expect(settings.get("eval.js")).toBe(false);
+		} finally {
+			await settings.close();
+		}
+	});
+
+	it("ignores every project provider while keeping global settings, including clones and snapshots", async () => {
+		const { project, agentDir } = await projectWithSettings();
+		const settings = await Settings.loadForScope({ cwd: project, agentDir, projectSettings: false });
+		try {
+			expect(settings.get("task.isolation.mode")).toBe("none");
+			expect(settings.get("github.enabled")).toBe(false);
+			expect(settings.get("eval.js")).toBe(false);
+
+			const other = await projectWithSettings();
+			const clone = await settings.cloneForCwd(other.project);
+			expect(clone.get("task.isolation.mode")).toBe("none");
+			expect(clone.get("github.enabled")).toBe(false);
+			const snapshot = await settings.snapshotForCwd(other.project);
+			expect(snapshot.get("task.isolation.mode")).toBe("none");
+			expect(snapshot.get("github.enabled")).toBe(false);
+		} finally {
+			await settings.close();
+		}
+	});
+
+	it("keeps the singleton without the project layer and refuses to reuse one that loaded it", async () => {
+		const { project, agentDir } = await projectWithSettings();
+		const confined = await Settings.init({ cwd: project, agentDir, inMemory: true, projectSettings: false });
+		expect(confined.get("task.isolation.mode")).toBe("none");
+		resetSettingsForTest();
+
+		const unconfined = await Settings.init({ cwd: project, agentDir, inMemory: true });
+		expect(unconfined.get("task.isolation.mode")).toBe("apfs");
+		await expect(Settings.init({ cwd: project, agentDir, inMemory: true, projectSettings: false })).rejects.toThrow(
+			"cannot drop the project layer",
+		);
+	});
+});

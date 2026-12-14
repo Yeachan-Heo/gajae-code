@@ -4,6 +4,7 @@
 
 import { APP_NAME, getAgentDir, setProjectDir } from "@gajae-code/utils";
 import { Args, Command } from "@gajae-code/utils/cli";
+import { startupProjectEnvSnapshot } from "@gajae-code/utils/env";
 import { assertLocalLaunchArgs, parseArgs } from "../cli/args";
 import { ROOT_LAUNCH_FLAGS } from "../cli/root-flags";
 import { writeCoordinatorAtomic } from "../coordinator-mcp/durability";
@@ -22,7 +23,7 @@ import {
 	GJC_COORDINATOR_SESSION_STATE_FILE_ENV,
 	GJC_TMUX_OWNER_GENERATION_ENV,
 } from "../gjc-runtime/session-state-sidecar";
-import { runRootCommand } from "../main";
+import { CONFINE_PROJECT_ENV_INCOMPLETE_ERROR, dropProjectSuppliedDotenvEnv, runRootCommand } from "../main";
 import { assertMasterLaunchArgs } from "../master-mode/context";
 import { prepareAcpTerminalAuthArgs } from "../modes/acp/terminal-auth";
 import { type IndexedSession, SessionIndex } from "../sdk/broker/session-index";
@@ -162,6 +163,13 @@ export default class Index extends Command {
 			(parsed.confine && (process.platform === "win32" || parseLaunchWorktreeMode(args).mode.enabled))
 		) {
 			await runRootCommand(parsed, args);
+			return;
+		}
+		// The launch failure record and the tmux launch below read GJC_* coordinator and
+		// tmux values, which a confined root's dotenv must not supply.
+		if (parsed.confine && !dropProjectSuppliedDotenvEnv(process.env, startupProjectEnvSnapshot())) {
+			process.stderr.write(`${CONFINE_PROJECT_ENV_INCOMPLETE_ERROR}\n`);
+			process.exitCode = 1;
 			return;
 		}
 

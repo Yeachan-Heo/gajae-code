@@ -731,7 +731,10 @@ export interface CreateAgentSessionOptions {
 	/** Override local:// protocol options for subagent local:// sharing. Default: uses the session's own artifacts dir and session ID. */
 	localProtocolOptions?: LocalProtocolOptions;
 
-	/** Settings instance. Default: a scope-local Settings.loadForScope({ cwd, agentDir }). */
+	/**
+	 * Settings instance. Default: a scope-local Settings.loadForScope({ cwd, agentDir }),
+	 * without the project layer when the supplied session manager is filesystem-confined.
+	 */
 	settings?: Settings;
 	/** Internal/advanced runtime-service injection. Omitted services use session defaults. */
 	runtimeServices?: OptionalRuntimeServicesOverrides;
@@ -1779,7 +1782,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	}
 	const settingsPromise =
 		options.settings === undefined
-			? logger.time("settings", Settings.loadForScope, { cwd, agentDir })
+			? logger.time("settings", Settings.loadForScope, {
+					cwd,
+					agentDir,
+					// A confined root is model-writable, so its settings layer must not configure the host.
+					projectSettings: suppliedSessionManager?.isFilesystemConfined() !== true,
+				})
 			: Promise.resolve(options.settings);
 	type StartupValue<T> = { ok: true; value: T } | { ok: false; error: unknown };
 	const captureStartupValue = <T>(pending: Promise<T>): Promise<StartupValue<T>> =>
