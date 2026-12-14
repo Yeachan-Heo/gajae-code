@@ -262,6 +262,7 @@ import {
 	finishPreparedModelProfileActivation,
 	getModelAssignmentPatches,
 	getModelProfileAssignmentMaterializationPatches,
+	ModelProfileCredentialError,
 	materializeActiveModelProfileAssignment,
 	type PreparedModelProfileActivation,
 	prepareModelProfileActivation,
@@ -381,7 +382,7 @@ import {
 	type SkillWarning,
 } from "../extensibility/skills";
 import { expandSlashCommand, type FileSlashCommand } from "../extensibility/slash-commands";
-import { assertDeepInterviewIntentManifest } from "../gjc-runtime/deep-interview-state";
+import { assertDeepInterviewIntentManifest, matchesDeepInterviewIdentity } from "../gjc-runtime/deep-interview-state";
 import { buildGjcRuntimeSessionEnv, consumePendingGoalModeRequest } from "../gjc-runtime/goal-mode-request";
 import {
 	isMemoryGuardClaimsLease,
@@ -587,9 +588,12 @@ import {
 	type FileMentionMessage,
 	hasDispatchedSkillIdentity,
 	hasSkillImageLabels,
+	type IrcExchangeDetails,
 	isExplicitUserSkillPrompt,
+	isTranscriptOnlyIrcMessage,
 	type PythonExecutionMessage,
 	prepareSkillPromptDetailsForPersistence,
+	readIrcExchangeObservationId,
 	readPendingDisplayTag,
 	SILENT_ABORT_MARKER,
 	SKILL_PROMPT_MESSAGE_TYPE,
@@ -620,6 +624,7 @@ import type {
 	SessionMemoryStats,
 } from "./session-manager";
 import {
+	associateSessionMessageEntryId,
 	createReadonlySessionManager,
 	GraphSuccessorUnavailableError,
 	getLatestCompactionEntry,
@@ -2042,7 +2047,11 @@ export type EphemeralTurnArgs =
 interface EphemeralTurnResult {
 	replyText: string;
 	assistantMessage: AssistantMessage;
+	snapshotClearRootId?: string | null;
 }
+
+/** The clear took effect, but publishing one or more held IRC exchanges failed. */
+export class ContextClearDeliveryError extends AggregateError {}
 
 /** Cancellation alone cannot prove that the provider iterator has closed. */
 class BtwTurnCleanupError extends Error {
@@ -2653,6 +2662,11 @@ interface PendingSelectionSubmission {
 /** Authority follows the exact delegated callable, including through task option plumbing. */
 const inheritedPermissionEpochs = new WeakMap<NonNullable<ClientBridge["requestPermission"]>, AbortSignal>();
 type IrcRosterClaim = { token: symbol; signature: string; epoch: number; message: CustomMessage };
+
+interface BackgroundIrcExchange {
+	readonly messages: Array<CustomMessage & { details: IrcExchangeDetails }>;
+	readonly snapshotClearRootId?: string | null;
+}
 type QueuedFollowUpOwner = { cancel(): boolean };
 type QueueFollowUpOptions = {
 	forceOneAtATime?: boolean;
@@ -4919,13 +4933,13 @@ export class AgentSession {
 	// Background-channel IRC exchanges queued while the recipient was streaming.
 	// Drained into history (via emitExternalEvent) once the recipient becomes idle,
 	// or steered into the live run at its next tool boundary.
-	#pendingBackgroundExchanges: CustomMessage[][] = [];
+	#pendingBackgroundExchanges: BackgroundIrcExchange[] = [];
 	// Exchanges a live run accepted but has not committed yet. Admission is not
 	// persistence: a session switch aborts the outgoing turn with the internal
 	// cause, whose disposition drops unconsumed steering, so a batch only leaves
 	// this list once its records are actually in history. Until then the abort-time
 	// flush can still append them to the outgoing session's transcript.
-	#admittedBackgroundExchanges: CustomMessage[][] = [];
+	#admittedBackgroundExchanges: BackgroundIrcExchange[] = [];
 	// Agent identity + registry for IRC relay forwarding to the main session UI.
 	#agentId: string | undefined;
 	#agentRegistry: AgentRegistry | undefined;
@@ -5347,6 +5361,7 @@ export class AgentSession {
 	#terminalLineageSecret = crypto.randomUUID();
 	#promptGeneration = 0;
 	#promptPreflightAbortController = new AbortController();
+	#skillWaitAbortController = new AbortController();
 	#promptPreflightCancellationGeneration = 0;
 
 	#providerSessionState = new Map<string, ProviderSessionState>();
@@ -5617,22 +5632,10 @@ export class AgentSession {
 	 * exposes an unowned history rewrite.
 	 */
 	#sessionTransitionKind: string | undefined;
-	/**
-	 * Whether history deliveries are held: during a context clear, from before it disconnects the
-	 * persisting event processor until its transition ends. A background exchange flushed then, or a
-	 * command result recorded then, would reach the agent outside the history the clear settles on, so it
-	 * stays queued and {@link #endSessionTransition} delivers it, persisted, into whichever history the
-	 * clear left. Command results recorded before the clear still drain to the branch they were typed on.
-	 */
-	#holdsHistoryDeliveries(): boolean {
-		return this.#sessionTransitionKind === "clear-context";
-	}
 	/** Counts context clears, so a row holds back only for the clear it arrived during. */
 	#contextClearGeneration = 0;
-	/** The current clear's generation while it holds deliveries, for a row recorded now. */
-	#heldForClearMark(): number | undefined {
-		return this.#holdsHistoryDeliveries() ? this.#contextClearGeneration : undefined;
-	}
+	/** Holds new deliveries while a clear settles on a history and reconnects the persisting event processor. */
+	#historyDeliveryHoldGeneration: number | undefined;
 	// Detects transitions that commit while an async preflight is staging.
 	#sessionTransitionGeneration = 0;
 	readonly #btwScopes = new WeakMap<BtwConversationScope, { generation: number; sessionId: string }>();
@@ -5886,6 +5889,11 @@ export class AgentSession {
 		// This ensures that skill invocations queued during the old tree cannot
 		// run on the new tree after navigation (issue #7314).
 		if (this.#livePromptsInFlight() === 0 && !this.agent.state.isStreaming) {
+			// The interrupted run can be idle while its retry still owns unpublished rules.
+			if (this.#ttsrAbortPending) {
+				this.#pendingTtsrInjections = [];
+				this.#releasePerToolTtsrInjections();
+			}
 			this.#promptGeneration++;
 			this.#cancelSkillWaits();
 			this.#promptPreflightCancellationGeneration++;
@@ -5905,7 +5913,6 @@ export class AgentSession {
 	}
 
 	#endSessionTransition(): void {
-		const releasesHeldDeliveries = this.#holdsHistoryDeliveries();
 		const claimTransition = this.#sessionClaimTransition;
 		this.#sessionClaimTransition = undefined;
 		try {
@@ -5928,12 +5935,6 @@ export class AgentSession {
 			if (!this.#isDisposed && !this.#sessionAdmissionClosing && !this.#cancelAndSubmitInProgress) {
 				this.#scheduleQueuedDelivery();
 			}
-		}
-		if (releasesHeldDeliveries && !this.#isDisposed && !this.#sessionAdmissionClosing) {
-			// The normal drain persists each held row through the reconnected processor, in queue order.
-			void this.#flushPendingPromptMessages().catch(error => {
-				logger.warn("Failed to deliver history held during a context clear", { error: String(error) });
-			});
 		}
 	}
 
@@ -8348,7 +8349,12 @@ export class AgentSession {
 			};
 			// A persisted final spec moves to handoff. Its next-workflow/approval
 			// asks are not interview rounds and must not require recorder metadata.
-			if (parsed.active === false || parsed.current_phase !== "interviewing") return undefined;
+			if (
+				!matchesDeepInterviewIdentity(parsed, currentSessionId) ||
+				parsed.active === false ||
+				parsed.current_phase !== "interviewing"
+			)
+				return undefined;
 			const intentContract = parsed.state?.intent_contract;
 			if (intentContract === undefined) return "topology";
 			assertDeepInterviewIntentManifest(intentContract);
@@ -9110,6 +9116,18 @@ export class AgentSession {
 		const results = await Promise.allSettled(cleanups.map(async cleanup => await cleanup()));
 		const failures = results.flatMap(result => (result.status === "rejected" ? [result.reason] : []));
 		if (failures.length > 0) throw new AggregateError(failures, message);
+	}
+
+	getBackgroundActivity() {
+		// A startup extension may have installed another session's global manager.
+		const manager = this.#ownedAsyncJobManager;
+		if (!manager) return undefined;
+		return {
+			// Monitors run indefinitely and should not keep the pane working.
+			running: () =>
+				manager.getRunningJobs({ ownerId: this.getAgentId() }).filter(job => !job.metadata?.monitor).length,
+			onChange: (listener: () => void) => manager.onChange(listener),
+		};
 	}
 
 	getAsyncJobSnapshot(options?: { recentLimit?: number }): AsyncJobSnapshot | null {
@@ -10220,15 +10238,29 @@ export class AgentSession {
 				const isRosterReminder = event.message.role === "custom" && event.message.customType === "irc-peer-roster";
 				if (!isRosterReminder) {
 					try {
-						await this.#appendCustomMessageEntry(
-							event.message.customType,
-							event.message.content,
-							event.message.display,
-							event.message.details,
-							event.message.attribution ?? "agent",
-							getSessionMessageObservationId(event.message),
-							this.#explicitUserSkillMessages.has(event.message),
-						);
+						const ircObservationId =
+							event.message.role === "custom" ? readIrcExchangeObservationId(event.message) : undefined;
+						if (
+							event.message.role === "custom" &&
+							ircObservationId &&
+							(this.#sessionTransitionKind === "clear-context" || isTranscriptOnlyIrcMessage(event.message))
+						) {
+							const entryId = await this.sessionManager.appendIrcObservationDurably(
+								event.message,
+								ircObservationId,
+							);
+							associateSessionMessageEntryId(event.message, entryId);
+						} else {
+							await this.#appendCustomMessageEntry(
+								event.message.customType,
+								event.message.content,
+								event.message.display,
+								event.message.details,
+								event.message.attribution ?? "agent",
+								ircObservationId ?? getSessionMessageObservationId(event.message),
+								this.#explicitUserSkillMessages.has(event.message),
+							);
+						}
 					} catch (error) {
 						this.#abortRunForPublicationFailure("custom message append", error);
 					}
@@ -12585,6 +12617,8 @@ export class AgentSession {
 		// The resume continues the interrupted run, and so its remote input. A run with no SDK token has
 		// no held ownership to carry it; read it before the abort ends the attempt.
 		const interruptedRemoteInput = this.#runInProgressRemote();
+		// Capture only the interrupted run. Session idle would also wait for this retry.
+		const interruptedRun = this.agent.waitForIdle();
 		this.agent.abort();
 		this.#emitSessionEvent({ type: "ttsr_triggered", rules: matches }).catch(() => {});
 		const retryToken = ++this.#ttsrRetryToken;
@@ -12592,6 +12626,17 @@ export class AgentSession {
 		// The resume continues this request. Captured by identity so that whichever way the resume ends, a
 		// late cleanup can only end the request it was scheduled for, never a newer admission's.
 		const recapRequest = this.#recapRequest;
+		const cancelUnpublishedRetry = () => {
+			if (this.#ttsrRetryToken !== retryToken) return;
+			if (this.#promptGeneration === generation) {
+				this.#pendingTtsrInjections = [];
+				this.#releasePerToolTtsrInjections();
+			}
+			this.#ttsrAbortPending = false;
+			this.#releaseTtsrResumeAgentEndHold();
+			this.#resolveTtsrResume();
+			this.#endSessionRecapRequestIf(recapRequest);
+		};
 		// A throw before the continuation takes over (for example a failed injection marker append)
 		// must not strand the held SDK terminal or leave the interrupt pending.
 		const releaseOnThrow =
@@ -12611,18 +12656,21 @@ export class AgentSession {
 			};
 		this.#schedulePostPromptTask(
 			releaseOnThrow(async signal => {
+				// Abort requests cancellation, but message publication can still be in flight.
+				try {
+					await awaitPromptInvocationPreflight(interruptedRun, signal);
+				} catch (error) {
+					if (!signal.aborted) throw error;
+					cancelUnpublishedRetry();
+					return;
+				}
 				if (this.#ttsrRetryToken !== retryToken) {
 					// A newer interrupt owns the resume (and the same request); leave the request to it.
 					this.#resolveTtsrResume();
 					return;
 				}
-				if (!this.#ttsrAbortPending || this.#promptGeneration !== generation) {
-					this.#ttsrAbortPending = false;
-					this.#pendingTtsrInjections = [];
-					this.#releasePerToolTtsrInjections();
-					this.#releaseTtsrResumeAgentEndHold();
-					this.#resolveTtsrResume();
-					this.#endSessionRecapRequestIf(recapRequest);
+				if (signal.aborted || !this.#ttsrAbortPending || this.#promptGeneration !== generation) {
+					cancelUnpublishedRetry();
 					return;
 				}
 				// Reminders bucketed onto tool calls that never produced a delivered
@@ -12884,13 +12932,7 @@ export class AgentSession {
 				resourceRunId: activePromptHandle,
 				// Cancelled or rejected before the task body ran: clean up only while this interrupt still
 				// owns the resume. A newer interrupt (token changed) may have inherited the same request.
-				onSkip: () => {
-					if (this.#ttsrRetryToken !== retryToken) return;
-					this.#ttsrAbortPending = false;
-					this.#releaseTtsrResumeAgentEndHold();
-					this.#resolveTtsrResume();
-					this.#endSessionRecapRequestIf(recapRequest);
-				},
+				onSkip: cancelUnpublishedRetry,
 			},
 		);
 		return true;
@@ -14579,6 +14621,14 @@ export class AgentSession {
 	/** Whether agent is currently streaming a response */
 	get isStreaming(): boolean {
 		return this.agent.state.isStreaming || this.#livePromptsInFlight() > 0;
+	}
+
+	/** A predecessor can hold or await prompt admission before streaming starts. */
+	get hasPromptAdmission(): boolean {
+		return (
+			this.#activeSessionAdmission?.kind === "prompt" ||
+			this.#sessionAdmissionQueue.some(entry => entry.kind === "prompt")
+		);
 	}
 
 	/**
@@ -17183,6 +17233,9 @@ export class AgentSession {
 	}
 
 	#cancelSkillWaits(): void {
+		const previous = this.#skillWaitAbortController;
+		this.#skillWaitAbortController = new AbortController();
+		previous.abort();
 		for (const pending of this.#pendingSelectionSubmissions.values()) {
 			if (pending.customSkill) pending.controller.abort();
 		}
@@ -17787,10 +17840,7 @@ export class AgentSession {
 		});
 		assertPromptAdmission();
 		// Check if the message will be queued: if streaming or admission is already active.
-		const willBeQueued =
-			this.isStreaming ||
-			this.#activeSessionAdmission?.kind === "prompt" ||
-			this.#sessionAdmissionQueue.some(e => e.kind === "prompt");
+		const willBeQueued = this.isStreaming || this.hasPromptAdmission;
 		if (willBeQueued) {
 			pendingDisplayTag = this.enqueueCustomMessageDisplay(
 				`/skill:${skill.name}${activation.cleanedArgs ? ` ${activation.cleanedArgs}` : ""}`,
@@ -17798,10 +17848,16 @@ export class AgentSession {
 			);
 			skillPromptMessage.details.__pendingDisplayTag = pendingDisplayTag;
 		}
+		// A predecessor starting normally rotates the turn signal, not the skill wait signal.
+		let preflightSignal = promptOptions.preflightSignal;
+		if (promptAdmissionFence && willBeQueued) {
+			const signal = this.isStreaming ? promptAdmissionFence.signal : this.#skillWaitAbortController.signal;
+			preflightSignal = preflightSignal ? AbortSignal.any([signal, preflightSignal]) : signal;
+		}
 		try {
 			await this.promptCustomMessage(skillPromptMessage, {
 				...internalOptions,
-				...(promptAdmissionFence && this.isStreaming ? { preflightSignal: promptAdmissionFence.signal } : {}),
+				preflightSignal,
 				...(promptAdmissionFence ? { promptPreflightGuard: assertPromptAdmission } : {}),
 				// Programmatic invocations without a prompt prelude only enforce for SDK ingress.
 				promptPrelude: promptPrelude ?? { enforcePlanModeDecision: promptOptions.sdkRunToken !== undefined },
@@ -19106,10 +19162,7 @@ export class AgentSession {
 					};
 				}
 				this.#assertPromptAdmissionFence(promptAdmissionFence);
-				const promptAdmissionContended =
-					options?.streamingBehavior !== undefined &&
-					(this.#activeSessionAdmission?.kind === "prompt" ||
-						this.#sessionAdmissionQueue.some(entry => entry.kind === "prompt"));
+				const promptAdmissionContended = options?.streamingBehavior !== undefined && this.hasPromptAdmission;
 				if (promptAdmissionContended)
 					promptAdmissionFence.predecessorCancellationGeneration = this.#promptPreflightCancellationGeneration;
 				const busySubmission = this.#isLiveTurnBusy() || promptAdmissionContended;
@@ -19289,10 +19342,7 @@ export class AgentSession {
 		// or awaits session admission (agent idle, session not yet live) is queued
 		// as well: entering admission behind that prompt would only get this
 		// message cancelled by the predecessor's preflight reset and lost.
-		const promptAdmissionContended =
-			options?.streamingBehavior !== undefined &&
-			(this.#activeSessionAdmission?.kind === "prompt" ||
-				this.#sessionAdmissionQueue.some(entry => entry.kind === "prompt"));
+		const promptAdmissionContended = options?.streamingBehavior !== undefined && this.hasPromptAdmission;
 		if ((this.#isLiveTurnBusy() || promptAdmissionContended) && !waitedForAbortUnwind) {
 			if (this.#eagerDelegationDirty) throw new Error("Session delegation is not ready");
 			if (!options?.streamingBehavior) {
@@ -19442,14 +19492,20 @@ export class AgentSession {
 		// initial mode-state + active row only when the skill is not already
 		// active, so the mutation guard and Stop hook engage immediately instead
 		// of relying on the skill prompt to run its own state-init steps.
+		let confirmedInterview = false;
 		if (active && persistActiveState) {
-			await ensureWorkflowSkillActivationState({
+			const activation = await ensureWorkflowSkillActivationState({
 				cwd: this.sessionManager.getCwd(),
 				skill,
 				sessionId,
 				args: skillPromptArgs(details),
 				agentDir: this.getSessionAgentDir(),
 			});
+			confirmedInterview =
+				skill === "deep-interview" &&
+				activation?.active_skills?.some(
+					entry => entry.skill === skill && entry.session_id === sessionId && entry.active !== false,
+				) === true;
 			const subskillDetails = details as {
 				subskillActivation?: LoadedSubskillActivation;
 				subskillActivationSet?: LoadedSubskillActivation[];
@@ -19473,9 +19529,14 @@ export class AgentSession {
 			}
 		}
 		// In-memory tracking keeps `getActiveSkillState` accurate for the chain guard.
-		const preserveDurableIdentity =
-			active && !canonicalWorkflowSkill && this.#durableWorkflowSkillState?.sessionId === sessionId;
-		if (!preserveDurableIdentity) this.#durableWorkflowSkillState = undefined;
+		// agent_end and the prompt's finally can both retire the same marker. Keep
+		// the last confirmed identity visible to continuations until the fenced
+		// refresh below replaces or clears it.
+		if (confirmedInterview) {
+			this.#durableWorkflowSkillState = { skill, sessionId };
+		} else if (active && (canonicalWorkflowSkill || this.#durableWorkflowSkillState?.sessionId !== sessionId)) {
+			this.#durableWorkflowSkillState = undefined;
+		}
 		this.#activeSkillState = active ? { skill, sessionId } : undefined;
 		if (active) {
 			if (!canonicalWorkflowSkill) await this.#attachAskToolIfWorkflowActive();
@@ -19584,12 +19645,13 @@ export class AgentSession {
 		const claimsGenuineUserIntent = message.attribution === "user";
 		const preclaimedUserIntentEpoch = this.#deepInterviewPreclaimedCustomInputEpochs.get(message);
 		this.#deepInterviewPreclaimedCustomInputEpochs.delete(message);
+		const queueSubmission = this.isStreaming || (options?.streamingBehavior !== undefined && this.hasPromptAdmission);
 		const deepInterviewUserIntentEpoch =
-			claimsGenuineUserIntent && !this.isStreaming
+			claimsGenuineUserIntent && !queueSubmission
 				? (preclaimedUserIntentEpoch ?? this.#claimDeepInterviewUserIntent())
 				: preclaimedUserIntentEpoch;
 
-		if (this.isStreaming) {
+		if (queueSubmission) {
 			if (this.#eagerDelegationDirty) throw new Error("Session delegation is not ready");
 			if (!options?.streamingBehavior) {
 				throw new AgentBusyError();
@@ -21484,10 +21546,7 @@ export class AgentSession {
 			}
 			return;
 		}
-		const followUpAdmissionContended =
-			options?.deliverAs === "followUp" &&
-			(this.#activeSessionAdmission?.kind === "prompt" ||
-				this.#sessionAdmissionQueue.some(entry => entry.kind === "prompt"));
+		const followUpAdmissionContended = options?.deliverAs === "followUp" && this.hasPromptAdmission;
 		if (this.isStreaming || followUpAdmissionContended) {
 			// A handoff transition owns the session; a background/custom trigger (cron,
 			// monitor, skill) must not steer/follow-up/queue against the outgoing turn
@@ -22800,6 +22859,8 @@ export class AgentSession {
 		this.#promptPreflightCancellationGeneration++;
 		this.#promptPreflightAbortController.abort();
 		this.#promptPreflightAbortController = new AbortController();
+		// This abort advanced the generation, so the old retry can no longer clear its rules.
+		this.#pendingTtsrInjections = [];
 		this.#dropUndeliveredTtsrReminders();
 		this.#scheduledHiddenNextTurnGeneration = undefined;
 		if (options?.preserveCompaction) this.#autoCompactionAbortController?.abort();
@@ -24165,8 +24226,11 @@ export class AgentSession {
 		const operation = "clear context";
 		const assertSessionCurrent = this.#controlSessionFence(operation);
 		this.#beginSessionTransition("clear-context");
-		this.#contextClearGeneration++;
+		this.#historyDeliveryHoldGeneration = ++this.#contextClearGeneration;
+		const pendingExchangesBeforeClear = this.#pendingBackgroundExchanges.length;
 		let rootLanded = false;
+		let clearFailure: { error: unknown } | undefined;
+		const deliveryFailures: unknown[] = [];
 		// The live history as the persisting event processor last left it, before it is disconnected, and
 		// the transcript leaf it matches.
 		const messagesBeforeClear = this.agent.state.messages.slice();
@@ -24179,7 +24243,8 @@ export class AgentSession {
 			this.#cancelOwnAsyncJobs();
 			this.#suppressOwnAsyncJobDeliveries();
 			this.yieldQueue.clear();
-			this.#pendingBackgroundExchanges = [];
+			// The delivery hold queues new exchanges behind the ones this clear discards.
+			this.#pendingBackgroundExchanges = this.#pendingBackgroundExchanges.slice(pendingExchangesBeforeClear);
 			this.#admittedBackgroundExchanges = [];
 			this.#closeAllProviderSessions("context clear");
 			this.#dropQueuedWorkForSessionTransition();
@@ -24226,8 +24291,8 @@ export class AgentSession {
 				throw error;
 			}
 			await this.#emitContextCleared(sessionId);
-			return true;
 		} catch (error) {
+			clearFailure = { error };
 			// A clear that did not take effect leaves the predecessor in place, live history included. The
 			// abort above ran with the event processor disconnected. As the run stopped, the agent loop
 			// committed what it held without the session persisting it: an exchange already steered into
@@ -24235,11 +24300,46 @@ export class AgentSession {
 			// not reach the agent.) The turn-end drain, by contrast, saved command results typed before the
 			// clear to this branch. Follow the transcript: keep what it gained, drop what it never saw.
 			if (!rootLanded) this.#restoreAgentHistory(messagesBeforeClear, leafBeforeClearStarted);
-			throw error;
 		} finally {
-			if (!this.#isDisposed) this.#reconnectToAgent();
-			this.#endSessionTransition();
+			this.#historyDeliveryHoldGeneration = undefined;
+			try {
+				if (!this.#isDisposed) this.#reconnectToAgent();
+				if (!this.#isDisposed && !this.#sessionAdmissionClosing) {
+					await this.#flushPendingPromptMessages().catch(error => {
+						logger.warn("Failed to deliver history held during a context clear", { error: String(error) });
+					});
+					// The clear owns arrivals until the queue is empty and the transition can end.
+					for (
+						let batches = this.#takePendingBackgroundExchanges();
+						batches.length;
+						batches = this.#takePendingBackgroundExchanges()
+					) {
+						for (const batch of batches) {
+							try {
+								await this.#publishHeldIrcExchange(batch);
+							} catch (error) {
+								deliveryFailures.push(error);
+							}
+						}
+					}
+				}
+			} finally {
+				this.#endSessionTransition();
+			}
 		}
+		if (deliveryFailures.length > 0) {
+			const reason = safeErrorDescription(deliveryFailures[0]);
+			if (!clearFailure) {
+				const label = deliveryFailures.length === 1 ? "IRC exchange" : "IRC exchanges";
+				throw new ContextClearDeliveryError(
+					deliveryFailures,
+					`Could not save ${deliveryFailures.length} ${label}. ${reason}`,
+				);
+			}
+			this.#reportBackgroundRefusal("held IRC exchanges", reason);
+		}
+		if (clearFailure) throw clearFailure.error;
+		return true;
 	}
 
 	/**
@@ -25676,7 +25776,21 @@ export class AgentSession {
 	 * Session-scoped only: does not persist `modelProfile.default`.
 	 */
 	async activateModelProfileForControl(profileName: string): Promise<boolean> {
-		return (await this.setDefaultModelProfileForControl(profileName)).changed;
+		try {
+			return (await this.setDefaultModelProfileForControl(profileName)).changed;
+		} catch (error) {
+			// C53 is generic-safe: neither the code nor the message may reveal
+			// whether a disabled provider has credentials, even at preflight.
+			if (error instanceof ModelProfileCredentialError && error.hasDisabledCandidate) {
+				throw Object.assign(
+					new Error("Model profile unavailable. Check provider settings or choose another profile."),
+					{
+						code: "invalid_input",
+					},
+				);
+			}
+			throw error;
+		}
 	}
 
 	/**
@@ -29528,8 +29642,17 @@ export class AgentSession {
 		budget.reserved++;
 		let committed = false;
 		try {
+			// A Stop decision alone does not guarantee a recordable Ask. Retry a
+			// failed restore once, before spending the budget or appending a reminder.
+			const sessionId = this.sessionManager.getSessionId();
+			const canAsk = () =>
+				this.sessionManager.getSessionId() === sessionId &&
+				this.#workflowHydrationRetrySessionId !== sessionId &&
+				this.getDeepInterviewAskStage() !== undefined;
+			if (!canAsk()) await this.#attachAskToolIfWorkflowActive();
 			if (
 				this.#isDisposed ||
+				!canAsk() ||
 				agentEndGeneration !== this.#promptGeneration ||
 				ownerEpoch !== this.#deepInterviewUserIntentEpoch
 			) {
@@ -29557,7 +29680,7 @@ export class AgentSession {
 			this.#scheduleAgentContinue({
 				generation: agentEndGeneration,
 				skipCompactionCheck: true,
-				shouldContinue: () => ownerEpoch === this.#deepInterviewUserIntentEpoch,
+				shouldContinue: () => ownerEpoch === this.#deepInterviewUserIntentEpoch && canAsk(),
 			});
 			return "continued";
 		} finally {
@@ -34047,7 +34170,7 @@ export class AgentSession {
 
 		// If agent is streaming, defer adding to avoid breaking tool_use/tool_result ordering; a
 		// context clear holds it until the clear's history is settled.
-		const heldForClear = this.#heldForClearMark();
+		const heldForClear = this.#historyDeliveryHoldGeneration;
 		if (this.isStreaming || heldForClear !== undefined) {
 			// Queue for later - will be flushed on agent_end
 			this.#pendingBashMessages.push({
@@ -34253,7 +34376,7 @@ export class AgentSession {
 
 		// If agent is streaming, defer adding to avoid breaking tool_use/tool_result ordering; a
 		// context clear holds it until the clear's history is settled.
-		const heldForClear = this.#heldForClearMark();
+		const heldForClear = this.#historyDeliveryHoldGeneration;
 		if (this.isStreaming || heldForClear !== undefined) {
 			this.#pendingPythonMessages.push({
 				message: pythonMessage,
@@ -34393,7 +34516,7 @@ export class AgentSession {
 				if (
 					!agentAppendBlocked &&
 					pending.heldForClear !== undefined &&
-					pending.heldForClear === this.#heldForClearMark()
+					pending.heldForClear === this.#historyDeliveryHoldGeneration
 				)
 					agentAppendBlocked = true;
 				if (agentAppendBlocked) {
@@ -34485,7 +34608,7 @@ export class AgentSession {
 		const awaitReply = args.awaitReply !== false;
 		const incomingTimestamp = Date.now();
 		const incomingObservationId = crypto.randomUUID();
-		const incomingRecord: CustomMessage = {
+		const incomingRecord = {
 			role: "custom",
 			customType: "irc:incoming",
 			content: frameUntrustedIrcInbound(args.from, args.message),
@@ -34493,7 +34616,7 @@ export class AgentSession {
 			details: { observationId: incomingObservationId, from: args.from, message: args.message },
 			attribution: "agent",
 			timestamp: incomingTimestamp,
-		};
+		} satisfies CustomMessage;
 		const announceIncoming = () => {
 			this.#emitIrcObservation(incomingRecord);
 			this.#forwardIrcRelayToMain({
@@ -34510,7 +34633,10 @@ export class AgentSession {
 			args.signal?.throwIfAborted();
 			// Volatile session acceptance happens before any recipient or main-UI
 			// observation, and before this delivery reports success to its sender.
-			this.#queueBackgroundExchangeInjection([incomingRecord]);
+			this.#queueBackgroundExchangeInjection({
+				messages: [incomingRecord],
+				snapshotClearRootId: this.sessionManager.getContextClearRootId(),
+			});
 			announceIncoming();
 			return { replyText: null };
 		}
@@ -34529,7 +34655,7 @@ export class AgentSession {
 				rosterClaim && this.#isCurrentIrcRosterClaim(rosterClaim.token, rosterClaim.epoch)
 					? rosterClaim.message
 					: undefined;
-			const { replyText: generatedReplyText } = await this.runEphemeralTurn({
+			const { replyText: generatedReplyText, snapshotClearRootId } = await this.runEphemeralTurn({
 				promptText: incomingPrompt,
 				signal: args.signal,
 				prependMessages: rosterMessage ? [rosterMessage] : undefined,
@@ -34540,7 +34666,7 @@ export class AgentSession {
 			});
 			const replyText = dedupeIrcReply(generatedReplyText);
 			const replyObservationId = crypto.randomUUID();
-			const replyRecord: CustomMessage = {
+			const replyRecord = {
 				role: "custom",
 				customType: "irc:autoreply",
 				content: `[IRC you → \`${args.from}\` (auto)]\n\n${replyText}`,
@@ -34548,11 +34674,14 @@ export class AgentSession {
 				details: { observationId: replyObservationId, to: args.from, reply: replyText },
 				attribution: "agent",
 				timestamp: Date.now(),
-			};
+			} satisfies CustomMessage;
 			// Accept the ordered pair as one volatile batch before committing its
 			// roster claim, notifying either UI, or resolving the sender delivery.
 			args.signal?.throwIfAborted();
-			this.#queueBackgroundExchangeInjection([incomingRecord, replyRecord], { deferFlush: true });
+			this.#queueBackgroundExchangeInjection(
+				{ messages: [incomingRecord, replyRecord], snapshotClearRootId },
+				{ deferFlush: true },
+			);
 			if (rosterClaim) this.#commitIrcRosterClaim(rosterClaim.token, rosterClaim.epoch);
 			this.#flushOrSchedulePendingBackgroundExchanges();
 			announceIncoming();
@@ -34910,13 +35039,13 @@ export class AgentSession {
 				? [...(rosterMessage ? [rosterMessage] : []), ...(args.prependMessages ?? [])]
 				: undefined;
 			let snapshot = this.#buildEphemeralSnapshot(args.promptText, prependMessages);
-			let llmMessages = await this.convertMessagesToLlm(snapshot, args.signal, sideScope);
+			let llmMessages = await this.convertMessagesToLlm(snapshot.messages, args.signal, sideScope);
 			// An abort releases the roster claim, so the revalidation below would
 			// otherwise rebuild the request for a call that has already settled.
 			args.signal?.throwIfAborted();
 			if (prependMessages && !prependMessagesValid()) {
 				snapshot = this.#buildEphemeralSnapshot(args.promptText);
-				llmMessages = await this.convertMessagesToLlm(snapshot, args.signal, sideScope);
+				llmMessages = await this.convertMessagesToLlm(snapshot.messages, args.signal, sideScope);
 			}
 			const context: Context = {
 				systemPrompt: this.systemPrompt,
@@ -34972,7 +35101,7 @@ export class AgentSession {
 			) {
 				this.#commitIrcRosterClaim(rosterClaim.token, rosterClaim.epoch);
 			}
-			return { replyText: replyText.trim(), assistantMessage };
+			return { replyText: replyText.trim(), assistantMessage, snapshotClearRootId: snapshot.clearRootId };
 		} finally {
 			if (sideAttempt) {
 				sideAttempt.dispose();
@@ -35324,7 +35453,10 @@ export class AgentSession {
 	}
 
 	/** Build a background snapshot with in-flight assistant and optional context. */
-	#buildEphemeralSnapshot(promptText: string, prependMessages?: AgentMessage[]): AgentMessage[] {
+	#buildEphemeralSnapshot(
+		promptText: string,
+		prependMessages?: AgentMessage[],
+	): { messages: AgentMessage[]; clearRootId: string | null } {
 		// Side requests run in a fresh provider session with no prefix to preserve.
 		const messages = this.#withoutEphemeralCustomMessages(this.messages);
 		const streaming = this.agent.state.streamMessage;
@@ -35347,7 +35479,10 @@ export class AgentSession {
 		}
 		if (prependMessages) messages.push(...prependMessages);
 		messages.push(this.#buildEphemeralPromptMessage(promptText));
-		return cloneJsonValueForForkSeed(messages);
+		return {
+			messages: cloneJsonValueForForkSeed(messages),
+			clearRootId: this.sessionManager.getContextClearRootId(),
+		};
 	}
 
 	#buildEphemeralPromptMessage(promptText: string): AgentMessage {
@@ -35359,10 +35494,22 @@ export class AgentSession {
 		};
 	}
 
-	#queueBackgroundExchangeInjection(messages: CustomMessage[], options?: { deferFlush?: boolean }): void {
+	#queueBackgroundExchangeInjection(exchange: BackgroundIrcExchange, options?: { deferFlush?: boolean }): void {
 		this.#assertSessionAdmissionOpen();
-		this.#pendingBackgroundExchanges.push(messages);
+		this.#pendingBackgroundExchanges.push(exchange);
 		if (!options?.deferFlush) this.#flushOrSchedulePendingBackgroundExchanges();
+	}
+
+	#backgroundExchangeMessages(exchange: BackgroundIrcExchange): CustomMessage[] {
+		if (exchange.snapshotClearRootId !== undefined) {
+			const crossesClear = exchange.snapshotClearRootId !== this.sessionManager.getContextClearRootId();
+			for (const record of exchange.messages) {
+				record.details.snapshotClearRootId = exchange.snapshotClearRootId;
+				if (crossesClear) record.details.excludeFromContext = true;
+				else delete record.details.excludeFromContext;
+			}
+		}
+		return exchange.messages;
 	}
 
 	/**
@@ -35375,7 +35522,7 @@ export class AgentSession {
 		if (this.#admittedBackgroundExchanges.length === 0) return;
 		const committed = new Set<AgentMessage>(this.agent.state.messages);
 		this.#admittedBackgroundExchanges = this.#admittedBackgroundExchanges.filter(
-			batch => !batch.every(record => committed.has(record)),
+			batch => !batch.messages.every(record => committed.has(record)),
 		);
 	}
 
@@ -35384,7 +35531,7 @@ export class AgentSession {
 		if (this.#admittedBackgroundExchanges.length === 0) return;
 		const released = new Set(messages);
 		this.#admittedBackgroundExchanges = this.#admittedBackgroundExchanges.filter(
-			batch => !batch.some(record => released.has(record)),
+			batch => !batch.messages.some(record => released.has(record)),
 		);
 	}
 
@@ -35401,7 +35548,7 @@ export class AgentSession {
 	 */
 	#flushOrSchedulePendingBackgroundExchanges(): void {
 		if (this.#isDisposed || this.#sessionAdmissionClosing || this.#sessionAdmissionClosed) return;
-		if (this.#holdsHistoryDeliveries()) return;
+		if (this.#sessionTransitionKind === "clear-context") return;
 		this.#settleDeliveredBackgroundExchanges();
 		if (this.#pendingBackgroundExchanges.length === 0 && this.#admittedBackgroundExchanges.length === 0) return;
 		if (!this.isStreaming) {
@@ -35410,33 +35557,58 @@ export class AgentSession {
 		}
 		// A cohort is admitted only into a live, non-aborted run whose stream is open;
 		// outside that window the batch keeps waiting for the next agent event.
-		const remaining: CustomMessage[][] = [];
+		const remaining: BackgroundIrcExchange[] = [];
 		for (const batch of this.#pendingBackgroundExchanges) {
 			// The exchange travels as one steering cohort: the incoming question and
 			// the reply this session already sent on the model's behalf must reach the
 			// same model step, or the model acts on an answered question.
-			if (this.agent.steerCohort(batch).admitted) this.#admittedBackgroundExchanges.push(batch);
+			if (this.agent.steerCohort(this.#backgroundExchangeMessages(batch)).admitted)
+				this.#admittedBackgroundExchanges.push(batch);
 			else remaining.push(batch);
 		}
 		this.#pendingBackgroundExchanges = remaining;
 	}
 
-	#flushPendingBackgroundExchanges(): void {
-		if (this.#isDisposed || this.#sessionAdmissionClosing || this.#sessionAdmissionClosed) return;
-		if (this.#holdsHistoryDeliveries()) return;
+	#takePendingBackgroundExchanges(): CustomMessage[][] {
+		if (this.#isDisposed || this.#sessionAdmissionClosing || this.#sessionAdmissionClosed) return [];
 		this.#settleDeliveredBackgroundExchanges();
-		if (this.#pendingBackgroundExchanges.length === 0 && this.#admittedBackgroundExchanges.length === 0) return;
+		if (this.#pendingBackgroundExchanges.length === 0 && this.#admittedBackgroundExchanges.length === 0) return [];
 		const batches = [...this.#pendingBackgroundExchanges, ...this.#admittedBackgroundExchanges];
 		this.#pendingBackgroundExchanges = [];
 		this.#admittedBackgroundExchanges = [];
-		for (const batch of batches) {
+		return batches.map(batch => this.#backgroundExchangeMessages(batch));
+	}
+
+	#flushPendingBackgroundExchanges(): void {
+		if (this.#sessionTransitionKind === "clear-context") return;
+		for (const batch of this.#takePendingBackgroundExchanges()) {
 			for (const msg of batch) {
+				if (isTranscriptOnlyIrcMessage(msg)) {
+					void this.#trackBackgroundPublication(this.#publishDurableIrcMessage(msg)).catch(error => {
+						this.#reportBackgroundRefusal("IRC message", safeErrorDescription(error));
+					});
+					continue;
+				}
 				// emitExternalEvent on message_end appends to agent state and dispatches
 				// to all session listeners, which in turn handle TUI rendering and
 				// sessionManager persistence via #handleAgentEvent.
 				this.agent.emitExternalEvent({ type: "message_start", message: msg });
 				this.agent.emitExternalEvent({ type: "message_end", message: msg });
 			}
+		}
+	}
+
+	async #publishHeldIrcExchange(batch: readonly CustomMessage[]): Promise<void> {
+		for (const message of batch) await this.#publishDurableIrcMessage(message);
+	}
+
+	async #publishDurableIrcMessage(message: CustomMessage): Promise<void> {
+		this.agent.emitExternalEvent({ type: "message_start", message });
+		try {
+			await this.agent.emitExternalEvent({ type: "message_end", message }, { awaitCanonical: true });
+		} catch (error) {
+			this.agent.replaceMessages(this.agent.state.messages.filter(candidate => candidate !== message));
+			throw error;
 		}
 	}
 
@@ -36842,13 +37014,12 @@ export class AgentSession {
 			this.#steeringMessages = [];
 			this.#followUpMessages = [];
 
-			// Update agent state through the canonical filtered display context so legacy
-			// request-scoped entries cannot re-enter live history after tree navigation.
+			// Switch the live snapshot with its history root before restoring tools can yield.
 			const displayContext = this.buildDisplaySessionContext();
-			await this.#restoreMCPSelectionsForSessionContext(displayContext);
 			this.agent.replaceMessages(displayContext.messages, {
 				historyRewrite: { reason: "tree-navigation", preserveSeededPrefix: true },
 			});
+			await this.#restoreMCPSelectionsForSessionContext(displayContext);
 			this.#resetInjectedContextSignatures();
 			this.#syncTodoPhasesFromBranch();
 			this.#closeCodexProviderSessionsForHistoryRewrite();

@@ -1086,10 +1086,11 @@ test.serial("a queued TUI skill does not enforce plan mode on its predecessor", 
 	}
 });
 
-for (const cancel of [false, true]) {
+for (const scenario of ["before streaming", "during streaming", "cancelled"] as const) {
 	test.serial(
-		`inline skill preparation survives predecessor admission but respects cancellation: ${cancel}`,
+		`inline skill follow-up survives predecessor admission unless explicitly cancelled: ${scenario}`,
 		async () => {
+			const cancel = scenario === "cancelled";
 			tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-skill-contention-"));
 			const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 			authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
@@ -1148,8 +1149,12 @@ for (const cancel of [false, true]) {
 			);
 			try {
 				await loadEntered.promise;
-				refreshRelease.resolve();
-				await turnEntered.promise;
+				if (scenario === "before streaming") {
+					expect(session.isStreaming).toBe(false);
+				} else {
+					refreshRelease.resolve();
+					await turnEntered.promise;
+				}
 				if (cancel) session.cancelPendingPreflightForTerminalAbort();
 				loadRelease.resolve();
 				if (cancel) {
@@ -1190,10 +1195,11 @@ test.serial("refusing a busy skill leaves no pending display", async () => {
 	}
 });
 
-for (const externalSignal of [true, false]) {
+for (const scenario of ["external", "terminal", "terminal before streaming"]) {
 	test.serial(
-		`cancellation during an earlier reservation rejects the queued skill without acceptance (external=${externalSignal})`,
+		`cancellation during an earlier reservation rejects the queued skill without acceptance: ${scenario}`,
 		async () => {
+			const externalSignal = scenario === "external";
 			const active = await startActiveTurnWithFixtureSkill({ planMode: false });
 			const entered = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
@@ -1213,6 +1219,13 @@ for (const externalSignal of [true, false]) {
 				(error: unknown) => error,
 			);
 			await entered.promise;
+			if (scenario === "terminal before streaming") {
+				// Keep the real reservation held while presenting the pre-stream admission state.
+				Object.defineProperties(active.session, {
+					isStreaming: { configurable: true, value: false },
+					hasPromptAdmission: { configurable: true, value: true },
+				});
+			}
 			const dispatchEntered = Promise.withResolvers<void>();
 			const original = active.session.promptCustomMessage.bind(active.session);
 			vi.spyOn(active.session, "promptCustomMessage").mockImplementation(async (...args) => {
@@ -1233,13 +1246,17 @@ for (const externalSignal of [true, false]) {
 				await dispatchEntered.promise;
 				if (externalSignal) controller.abort();
 				else active.session.cancelPendingPreflightForTerminalAbort();
+				expect(await Promise.race([outcome, Bun.sleep(1000)])).toMatchObject({ code: "busy" });
 				release.resolve();
 				if (externalSignal) expect(await earlierOutcome).toBe("accepted");
 				else expect(await earlierOutcome).toMatchObject({ code: "busy" });
-				expect(await outcome).toMatchObject({ code: "busy" });
 				expect(accepted).not.toHaveBeenCalled();
 				expect(active.session.getQueuedMessages().followUp).not.toContain("/skill:fixture-skill Please continue");
 			} finally {
+				if (scenario === "terminal before streaming") {
+					Reflect.deleteProperty(active.session, "isStreaming");
+					Reflect.deleteProperty(active.session, "hasPromptAdmission");
+				}
 				release.resolve();
 				await earlierOutcome;
 				await outcome;

@@ -1726,6 +1726,28 @@ describe("terminal abort registers a turn scope so left-running owned work class
 		}
 	}, 20_000);
 
+	it("Herdr counts and observes only the reporting session's manager after another session starts", async () => {
+		const foreign = trackExtraManager(new AsyncJobManager({ maxRunningJobs: 2, onJobComplete: () => {} }));
+		AsyncJobManager.setInstance(foreign);
+		const activity = session.getBackgroundActivity()!;
+		const counts: number[] = [];
+		const unsubscribe = activity.onChange(() => counts.push(activity.running()));
+		const release = Promise.withResolvers<string>();
+		try {
+			const options = { ownerId: session.getAgentId() };
+			foreign.register("bash", "foreign", () => release.promise, options);
+			expect(activity.running()).toBe(0);
+			expect(counts).toEqual([]);
+			manager.register("bash", "owned", () => release.promise, options);
+			expect(activity.running()).toBe(1);
+			expect(counts).toContain(1);
+		} finally {
+			unsubscribe();
+			release.resolve("done");
+			AsyncJobManager.setInstance(manager);
+		}
+	});
+
 	it("getAsyncJobSnapshot reads the session-owned manager, never the process-global instance", async () => {
 		// Reproduction of the review-thread P2 scenario: /jobs, the status
 		// header, and the active-background count must reflect THIS session's

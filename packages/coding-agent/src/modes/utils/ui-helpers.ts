@@ -34,6 +34,7 @@ import {
 	type CustomMessage,
 	createSkillPromptEnvelope,
 	isSilentAbort,
+	isTranscriptOnlyIrcMessage,
 	SKILL_PROMPT_MESSAGE_TYPE,
 	type SkillPromptDetails,
 } from "../../session/messages";
@@ -753,7 +754,7 @@ export class UiHelpers {
 	renderSessionContext(
 		sessionContext: SessionContext,
 		options: { updateFooter?: boolean; populateHistory?: boolean } = {},
-	): void {
+	): Set<string> {
 		// Preserved: message_start handler owns this lifecycle (see #783)
 		this.ctx.pendingTools.clear();
 
@@ -767,6 +768,7 @@ export class UiHelpers {
 		const readToolCallAssistantComponents = new Map<string, AssistantMessageComponent>();
 		const deferredMessages: AgentMessage[] = [];
 		const persistedIrcObservationIds = new Set<string>();
+		const transcriptOnlyIrcObservationIds = new Set<string>();
 		const now = Date.now();
 		this.#resetViewportAnchorOccurrencePass();
 		this.#renderedIrcInlineComponents.clear();
@@ -778,8 +780,13 @@ export class UiHelpers {
 			}
 			if (message.role === "custom" && isIrcCustomType(message.customType)) {
 				const parsed = parseIrcMessage(message);
-				if (parsed) {
+				if (parsed && !persistedIrcObservationIds.has(parsed.observationId)) {
 					persistedIrcObservationIds.add(parsed.observationId);
+					if (message.display && isTranscriptOnlyIrcMessage(message)) {
+						this.addRebuiltIrcObservationToChat(parsed);
+						transcriptOnlyIrcObservationIds.add(parsed.observationId);
+						continue;
+					}
 					const record = this.ctx.ircLedger.getRecord(parsed.observationId);
 					if (
 						record &&
@@ -963,6 +970,7 @@ export class UiHelpers {
 
 		this.ctx.pendingTools.clear();
 		this.ctx.ui.requestRender();
+		return transcriptOnlyIrcObservationIds;
 	}
 
 	renderInitialMessages(prebuiltContext?: SessionContext, options: RenderInitialMessagesOptions = {}): void {
