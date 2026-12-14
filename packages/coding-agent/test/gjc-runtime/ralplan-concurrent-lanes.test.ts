@@ -1,4 +1,7 @@
-import { describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import {
 	RALPLAN_DEFAULT_MAX_ITERATIONS,
 	RALPLAN_DEFAULT_MAX_REVIEW_PASSES_PER_LANE,
@@ -61,14 +64,22 @@ describe("ralplan concurrent review lanes (issue #7317)", () => {
 	});
 
 	describe("iteration and lane budget caps remain enforced", () => {
+		let tempRoot: string;
+		beforeAll(async () => {
+			tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "ralplan-lanes-"));
+		});
+		afterAll(async () => {
+			await fs.rm(tempRoot, { recursive: true, force: true });
+		});
+
 		it("should respect maxIterations (default 5)", async () => {
-			const result = await resolveRalplanMaxIterations(tempRoot);
+			const result = await resolveRalplanMaxIterations(tempRoot, tempRoot);
 			expect(result.maxIterations).toBe(RALPLAN_DEFAULT_MAX_ITERATIONS);
 			expect(result.maxIterations).toBeLessThanOrEqual(20);
 		});
 
 		it("should respect maxReviewPassesPerLane (default 1)", async () => {
-			const result = await resolveRalplanMaxReviewPassesPerLane(tempRoot);
+			const result = await resolveRalplanMaxReviewPassesPerLane(tempRoot, tempRoot);
 			expect(result.maxReviewPassesPerLane).toBe(RALPLAN_DEFAULT_MAX_REVIEW_PASSES_PER_LANE);
 			expect(result.maxReviewPassesPerLane).toBeLessThanOrEqual(10);
 		});
