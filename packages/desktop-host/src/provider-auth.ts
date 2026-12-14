@@ -170,16 +170,18 @@ export function projectEndpoint(value: ProviderEndpointState): DesktopProviderEn
 
 /**
  * The SDK requests nothing from a server that takes a key only off this computer (vLLM, SGLang)
- * until a key resolves for the saved address, and reports that save as `unreachable`. Such a save
- * is `key_required` instead: the endpoint is read back as not keyless (`keyless: false`) and no
- * credential is in effect for it. Any other `unreachable` stands.
+ * until a key resolves for the saved address. It reports that save as `unreachable`, or as
+ * `unauthenticated` where it names the missing key itself. Either is `key_required` here: the
+ * endpoint is read back as not keyless (`keyless: false`) and no credential is in effect for it, so
+ * no server was asked and no key was refused. With a credential in effect both statuses stand.
  */
-export function keyRequiredInsteadOfUnreachable(
+export function keyRequiredBeforeAnyRequest(
 	saved: DesktopProviderSetupResult,
 	endpoint: ProviderEndpointState,
 	status: AuthorizationProviderStatus | undefined,
 ): DesktopProviderSetupResult {
-	return saved.catalogStatus === "unreachable" && endpoint.keyless === false && status?.configured === false
+	const unasked = saved.catalogStatus === "unreachable" || saved.catalogStatus === "unauthenticated";
+	return unasked && endpoint.keyless === false && status?.configured === false
 		? { ...saved, catalogStatus: "key_required" }
 		: saved;
 }

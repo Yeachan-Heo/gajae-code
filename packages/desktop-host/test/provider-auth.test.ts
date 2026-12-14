@@ -2,11 +2,13 @@ import { describe, expect, test } from "bun:test";
 import {
 	AuthorizationBrokerManagedError,
 	AuthorizationKeyRejectedError,
+	type AuthorizationProviderStatus,
+	type ProviderEndpointState,
 	ProviderSetupError,
 	type ProviderSetupErrorCode,
 } from "@gajae-code/coding-agent/sdk";
-import type { DesktopAuthErrorCode } from "../src/protocol";
-import { ProviderRequestFailure, providerRequestFailure } from "../src/provider-auth";
+import type { DesktopAuthErrorCode, DesktopCatalogStatus } from "../src/protocol";
+import { keyRequiredBeforeAnyRequest, ProviderRequestFailure, providerRequestFailure } from "../src/provider-auth";
 
 /** The code the renderer receives, or `undefined` for a plain error whose sentence is shown. */
 function projected(error: unknown): { code?: DesktopAuthErrorCode; message: string } {
@@ -57,5 +59,39 @@ describe("providerRequestFailure", () => {
 		expect(projected(Object.assign(new Error("Authorization is busy"), { code: "busy" })).code).toBe("busy");
 		const other = new Error("Authorization operation failed or is no longer available");
 		expect(providerRequestFailure(other)).toBe(other);
+	});
+});
+
+describe("keyRequiredBeforeAnyRequest", () => {
+	const after = (catalogStatus: DesktopCatalogStatus, keyless: boolean | undefined, configured: boolean | undefined) =>
+		keyRequiredBeforeAnyRequest(
+			{ provider: "vllm", catalogRefreshed: false, catalogStatus },
+			{
+				provider: "vllm",
+				fields: [],
+				values: {},
+				source: {},
+				...(keyless === undefined ? {} : { keyless }),
+			} as ProviderEndpointState,
+			(configured === undefined ? undefined : { provider: "vllm", configured }) as
+				| AuthorizationProviderStatus
+				| undefined,
+		).catalogStatus;
+
+	test("a save that asked no server because no key is in effect needs a key, under either SDK status", () => {
+		expect(after("unreachable", false, false)).toBe("key_required");
+		expect(after("unauthenticated", false, false)).toBe("key_required");
+	});
+
+	test("a status that came from a real request stands", () => {
+		// A key is in effect, so the server was asked: it refused the key, or did not answer.
+		expect(after("unauthenticated", false, true)).toBe("unauthenticated");
+		expect(after("unreachable", false, true)).toBe("unreachable");
+		// Asked without a key (a local address), or a provider with no keyless rule at all.
+		expect(after("unauthenticated", true, false)).toBe("unauthenticated");
+		expect(after("unreachable", undefined, false)).toBe("unreachable");
+		// The provider list could not be read: nothing is known about its credential.
+		expect(after("unauthenticated", false, undefined)).toBe("unauthenticated");
+		expect(after("empty", false, false)).toBe("empty");
 	});
 });
