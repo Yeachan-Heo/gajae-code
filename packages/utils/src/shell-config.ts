@@ -120,14 +120,21 @@ export function projectDeclaredSpawnHookNames(env: Record<string, string | undef
 }
 
 /** Names `denies` accepts whose live value came from the project `.env`. */
-function projectDeclaredNames(env: Record<string, string | undefined>, denies: (key: string) => boolean): string[] {
+function projectDeclaredNames(
+	env: Record<string, string | undefined>,
+	denies: (key: string) => boolean,
+	source: "live" | "startup" = "live",
+): string[] {
 	const snapshot = startupProjectEnvSnapshot();
 	const names: string[] = [];
 	for (const name of Object.keys(env)) {
 		const key = canonicalEnvKey(name);
 		const dynamic = snapshot.dynamic.has(key);
 		if (!denies(key) || (snapshot.values[key] === undefined && !dynamic)) continue;
-		if (env[name] === undefined || (!dynamic && $inheritedEnv(name) !== undefined)) continue;
+		if (env[name] === undefined) continue;
+		// A saved startup environment may predate the application's deletion of live keys.
+		if (!dynamic && (source === "startup" ? env[name] !== snapshot.values[key] : $inheritedEnv(name) !== undefined))
+			continue;
 		names.push(name);
 	}
 	return names;
@@ -200,9 +207,10 @@ export function projectSafeSpawnEnv(): Record<string, string> {
 export function withoutProjectEnv(
 	env: Record<string, string | undefined>,
 	platform: NodeJS.Platform = process.platform,
+	source: "live" | "startup" = "live",
 ): Record<string, string | undefined> {
 	const kept = { ...env };
-	const removed = projectDeclaredNames(kept, key => key !== "PATH");
+	const removed = projectDeclaredNames(kept, key => key !== "PATH", source);
 	for (const name of removed) {
 		const key = canonicalEnvKey(name);
 		if (platform === "win32" && isWindowsAccountDirectory(key, kept[name] ?? "")) continue;

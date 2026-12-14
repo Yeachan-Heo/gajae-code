@@ -3,6 +3,8 @@
  * environment a broker it launches starts from.
  */
 import { afterEach, expect, test } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { getAgentDir } from "@gajae-code/utils";
 import { brokerSpawnEnvironmentForTest, setBrokerLaunchEnvironment } from "../src/sdk/broker/ensure";
@@ -21,6 +23,30 @@ const command: SdkInternalSpawnCommand = {
 
 afterEach(() => {
 	setBrokerLaunchEnvironment(undefined);
+});
+
+test("an embedding application's startup snapshot excludes Bun-loaded project values", async () => {
+	const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "broker-embedding-"));
+	try {
+		await Bun.write(path.join(cwd, ".env"), "PROBE_LOCAL=local\nPROBE_KEY=project\n");
+		const ensure = import.meta.resolve("../src/sdk/broker/ensure");
+		const script = `
+			import { brokerSpawnEnvironmentForTest, setBrokerLaunchEnvironment } from ${JSON.stringify(ensure)};
+			const snapshot = { ...process.env };
+			delete process.env.PROBE_KEY;
+			setBrokerLaunchEnvironment(snapshot);
+			const broker = brokerSpawnEnvironmentForTest(${JSON.stringify(command)});
+			process.stdout.write(JSON.stringify([snapshot.PROBE_LOCAL, broker.PROBE_LOCAL, broker.PROBE_KEY]));
+		`;
+		const result = Bun.spawnSync([process.execPath, "-e", script], {
+			cwd,
+			env: { HOME: cwd, PATH: process.env.PATH, PROBE_KEY: "shell" },
+		});
+		expect(result.exitCode, result.stderr.toString()).toBe(0);
+		expect(JSON.parse(result.stdout.toString())).toEqual(["local", null, "shell"]);
+	} finally {
+		await fs.rm(cwd, { recursive: true, force: true });
+	}
 });
 
 test("a broker launched without an explicit environment starts from the one the process names, scrubbed as usual", () => {

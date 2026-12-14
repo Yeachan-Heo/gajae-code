@@ -7,7 +7,7 @@ import * as os from "node:os";
 import path from "node:path";
 import { type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { nativeProcessBindings } from "@gajae-code/utils/native-process";
-import { gjcChildInheritedEnv, withAbsoluteAgentDir } from "@gajae-code/utils/shell-config";
+import { gjcChildInheritedEnv, withAbsoluteAgentDir, withoutProjectEnv } from "@gajae-code/utils/shell-config";
 import packageJson from "../../../package.json" with { type: "json" };
 import {
 	acquireFileLock,
@@ -1359,11 +1359,13 @@ let defaultBrokerLaunchEnvironment: NodeJS.ProcessEnv | undefined;
  * Sets the environment a broker this process launches starts from, for a process whose own
  * `process.env` is not the user's: an application that sanitizes its environment for itself. The
  * broker outlives that process and launches hosts for other sessions, which must see the user's
- * environment (provider keys, PATH) as a terminal-launched broker's hosts do. The usual broker
+ * environment (provider keys, PATH) as a terminal-launched broker's hosts do. Filter project
+ * dotenv values from the snapshot before the application can change directories. The usual broker
  * scrubbing (session identity, `BUN_OPTIONS`, `BUN_INSPECT_PRELOAD`) still applies.
  */
 export function setBrokerLaunchEnvironment(environment: NodeJS.ProcessEnv | undefined): void {
-	defaultBrokerLaunchEnvironment = environment === undefined ? undefined : { ...environment };
+	defaultBrokerLaunchEnvironment =
+		environment === undefined ? undefined : withoutProjectEnv(environment, process.platform, "startup");
 }
 
 /**
@@ -1388,8 +1390,8 @@ export function brokerWorkingDirectory(command: SdkInternalSpawnCommand, agentDi
 }
 
 /**
- * An environment the caller names is the user's already, so only the usual scrubbing applies
- * to it. A relative agent directory in it starts from this process's directory.
+ * The application snapshot is already filtered. An explicit per-launch override is trusted.
+ * A relative agent directory in either starts from this process's directory.
  */
 function brokerSpawnEnvironment(command: SdkInternalSpawnCommand, override?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 	const named = override ?? defaultBrokerLaunchEnvironment;
