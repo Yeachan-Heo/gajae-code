@@ -2159,17 +2159,30 @@ async function seedDeepInterviewStateUnlocked(cwd: string, resolved: ResolvedDee
 			throw new DeepInterviewCommandError(2, "deep-interview seed cannot replace canonical Crystal state");
 		if (existingRead.value.active === false)
 			throw new DeepInterviewCommandError(2, "deep-interview seed cannot reactivate inactive state");
-		const phase = existingRead.value.current_phase;
-		if (phase !== undefined && phase !== "interviewing")
-			throw new DeepInterviewCommandError(2, "deep-interview seed cannot reset the workflow phase");
+		const existing = existingRead.value;
+		if (existing.state !== undefined && !existingInner)
+			throw new DeepInterviewCommandError(2, "deep-interview seed cannot replace malformed state");
 		// Activation may have created an empty shell. Never replace recorded
 		// answers, including flattened transcripts from older sessions.
-		for (const data of [existingRead.value, existingInner]) {
+		for (const data of [existing, existingInner]) {
 			if (!data) continue;
+			if (
+				(data.active !== undefined && data.active !== true) ||
+				(data.session_id !== undefined && data.session_id !== resolved.sessionId) ||
+				(data.skill !== undefined && data.skill !== "deep-interview") ||
+				[data.phase, data.current_phase].some(phase => phase !== undefined && phase !== "interviewing")
+			)
+				throw new DeepInterviewCommandError(2, "deep-interview seed cannot reset workflow identity or phase");
 			const hasTranscript = [data.rounds, data.established_facts].some(
 				value => value !== undefined && (!Array.isArray(value) || value.length > 0),
 			);
-			if (hasTranscript || data.intent_contract !== undefined || data.execution_approval !== undefined)
+			const hasEvidence = Object.keys(data).some(
+				key =>
+					/^(?:topology|crystal|intent_contract|intent_review|spec|handoff|execution_approval|approval|pending_spec|final_spec)(?:_|$)/.test(
+						key,
+					) && key !== "intent_contract_required",
+			);
+			if (hasTranscript || hasEvidence)
 				throw new DeepInterviewCommandError(
 					2,
 					"deep-interview seed cannot replace interview progress; resume the existing interview",

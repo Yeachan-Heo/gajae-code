@@ -380,7 +380,7 @@ async function readCurrentState(cwd: string, sessionId: string): Promise<Current
 		throw new DeepInterviewStageError(
 			"DI_STAGE_STATE_CORRUPT",
 			`deep-interview state is corrupt or tampered: ${read.error}`,
-			'repair or clear it with `gjc state clear --force --mode deep-interview`, then re-seed with `gjc deep-interview "<idea>"`',
+			"repair the current state or start a new interview in a fresh session; clearing does not permit same-session reseeding",
 		);
 	}
 	if (read.kind === "absent")

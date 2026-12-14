@@ -917,7 +917,20 @@ describe("AgentSession deep-interview continuation", () => {
 		const statePath = modeStatePath(tempDir.path(), sessionId, "deep-interview");
 		const seed = () => runNativeDeepInterviewCommand(["sample", "--session-id", sessionId], tempDir.path());
 		expect((await seed()).status).toBe(0);
+		expect((await seed()).status).toBe(0);
+		const run = (...args: string[]) =>
+			runNativeDeepInterviewCommand([...args, "--session-id", sessionId], tempDir.path());
+		const write = await run("write", "--input", JSON.stringify({ state: { topology: { confirmed: true } } }));
+		expect(write.status, write.stderr).toBe(0);
+		const recorded = await Bun.file(statePath).text();
+		expect(JSON.parse(recorded).state.topology).toEqual({ confirmed: true });
+		expect((await seed()).status).toBe(2);
+		expect(await Bun.file(statePath).text()).toBe(recorded);
 		for (const original of [
+			JSON.stringify({ state: [] }),
+			JSON.stringify({ phase: "handoff" }),
+			JSON.stringify({ session_id: "other" }),
+			JSON.stringify({ state: { execution_approval: "approved" } }),
 			JSON.stringify({ active: true, rounds: [{ round: 1, user_response: "Timeline" }] }),
 			JSON.stringify({ active: true, current_phase: "handoff" }),
 			'{"state":',
@@ -926,6 +939,15 @@ describe("AgentSession deep-interview continuation", () => {
 			expect((await seed()).status).toBe(2);
 			expect(await Bun.file(statePath).text()).toBe(original);
 		}
+		expect((await run("read", "--json")).status).not.toBe(0);
+		const clear = await run("clear", "--force");
+		expect(clear.status, clear.stderr).toBe(0);
+		const inactive = await Bun.file(statePath).text();
+		expect(JSON.parse(inactive).active).toBe(false);
+		expect((await seed()).status).toBe(2);
+		expect(await Bun.file(statePath).text()).toBe(inactive);
+		const fresh = await runNativeDeepInterviewCommand(["sample", "--session-id", "fresh-session"], tempDir.path());
+		expect(fresh.status, fresh.stderr).toBe(0);
 	});
 	it("persists a real Ask answer before the later ordinary terminal stop and canonically appends its reminder", async () => {
 		await activateWorkflow("deep-interview");
