@@ -4934,6 +4934,10 @@ export class AgentSession {
 	#deferHeldAwaitedResults = false;
 	#awaitedResultPending = false;
 	#awaitedResultGeneration = 0;
+	/** Awaited result batches taken out of the queue and not yet accepted or refused: a queue drop cannot reach them. */
+	#awaitedDeliveriesInFlight = 0;
+	/** Counts queue drops, so a delivery can tell that one happened while it was in flight. */
+	#yieldDropEpoch = 0;
 	/** Idle yield injection is serialized by the session admission lock. */
 	#idleYieldAccepted = false;
 	#awaitedIngressSequence = 0;
@@ -7496,6 +7500,8 @@ export class AgentSession {
 						: message.role === "user"
 							? this.#getUserMessageText(message)
 							: "";
+				const dropEpoch = this.#yieldDropEpoch;
+				if (batch.awaited) this.#awaitedDeliveriesInFlight++;
 				const admission = this.#queueFollowUpAfterReservation(message, displayText, {
 					createDisplayEntry: false,
 					trackExternalFollowUp: false,
@@ -7520,6 +7526,9 @@ export class AgentSession {
 							this.#settleDeliveredOwnedRegistrations([message]);
 						}
 						logger.warn("Owned streaming follow-up was rejected", { error: String(error) });
+					})
+					.finally(() => {
+						if (batch.awaited) this.#endAwaitedDelivery(dropEpoch);
 					});
 				// A held request must not publish its terminal before its result follow-up is admitted.
 				if (this.#activeHeldAwaitedTurn) return admission;
@@ -7556,6 +7565,16 @@ export class AgentSession {
 					this.#settleDeliveredOwnedRegistrations(survivors);
 					return true;
 				};
+				// From here the batch is out of the queue, so an abort's queue drop cannot reach it. It
+				// stays the pending awaited result until its run is accepted or the attempt ends.
+				const dropEpoch = this.#yieldDropEpoch;
+				let inFlight = awaitedBatch;
+				if (inFlight) this.#awaitedDeliveriesInFlight++;
+				const endFlight = () => {
+					if (!inFlight) return;
+					inFlight = false;
+					this.#endAwaitedDelivery(dropEpoch);
+				};
 				try {
 					if (settleIfDisposing()) return;
 					if (this.isStreaming) {
@@ -7586,6 +7605,7 @@ export class AgentSession {
 							onRunAccepted: (handle: AttemptRunHandle) => {
 								this.#idleYieldAccepted = true;
 								if (this.#awaitedResultGeneration === awaitedGeneration) this.#awaitedResultPending = false;
+								endFlight();
 								if (handle) this.#acceptSdkAttemptRun(handle, sdkRunToken, undefined, undefined, sdkRunRemote);
 							},
 						});
@@ -7595,6 +7615,7 @@ export class AgentSession {
 							onRunAccepted: (handle: AttemptRunHandle) => {
 								this.#idleYieldAccepted = true;
 								if (this.#awaitedResultGeneration === awaitedGeneration) this.#awaitedResultPending = false;
+								endFlight();
 								if (handle) this.#acceptSdkAttemptRun(handle, sdkRunToken, undefined, undefined, sdkRunRemote);
 							},
 						});
@@ -7608,7 +7629,11 @@ export class AgentSession {
 					// failure, otherwise repeated failed idle resumptions leak
 					// terminal tuples into the global registries until capacity
 					// is exhausted (review thread P2).
-					if (this.#idleYieldAccepted || !awaitedBatch || this.#isDisposed)
+					// The flight ends first, so nothing after it can leave the count raised.
+					endFlight();
+					// A queue drop during the attempt also ends the queue's ownership: it neither retries nor
+					// takes the batch back, so an unaccepted batch is settled here like a delivered one.
+					if (this.#idleYieldAccepted || !awaitedBatch || this.#isDisposed || dropEpoch !== this.#yieldDropEpoch)
 						this.#settleDeliveredOwnedRegistrations(survivors);
 				}
 			},
@@ -21402,11 +21427,30 @@ export class AgentSession {
 	 * An abort drops the queue the same way. An awaited result still queued for
 	 * the turn it would start goes with it, so no result is pending afterwards:
 	 * leaving the flag set would report a wait that nothing can end until the
-	 * next prompt. A job still running keeps its own wait (`#awaitedJobs`).
+	 * next prompt. A job still running keeps its own wait (`#awaitedJobs`), and
+	 * a batch already taken out of the queue for delivery is out of the drop's
+	 * reach: it stays pending until its delivery ends (`#endAwaitedDelivery`).
 	 */
 	#drainTerminalOwnedYieldEntries(): void {
 		this.yieldQueue.clear((kind, entries) => this.#releaseDroppedYieldEntries(kind, entries));
-		this.#awaitedResultPending = false;
+		this.#yieldDropEpoch++;
+		if (this.#awaitedDeliveriesInFlight === 0) this.#awaitedResultPending = false;
+	}
+
+	/**
+	 * Ends one in-flight awaited delivery. Without a queue drop its own outcome
+	 * settles the flag (accepted, or taken back by the queue for a retry). After
+	 * a drop the queue neither retries nor takes the batch back, so once the last
+	 * such delivery has ended with no result queued, none is pending.
+	 */
+	#endAwaitedDelivery(dropEpoch: number): void {
+		this.#awaitedDeliveriesInFlight--;
+		if (
+			dropEpoch !== this.#yieldDropEpoch &&
+			this.#awaitedDeliveriesInFlight === 0 &&
+			!this.yieldQueue.has("async-result")
+		)
+			this.#awaitedResultPending = false;
 	}
 
 	#releaseDroppedYieldEntries(kind: string, entries: readonly unknown[]): void {
