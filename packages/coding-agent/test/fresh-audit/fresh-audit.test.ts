@@ -3257,7 +3257,11 @@ describe("fresh-audit publication and sharing", () => {
 		await expect(sdkModule.restartFromAuditArtifact(session, audit.artifact)).rejects.toThrow(/masking/i);
 	});
 
-	it.each(["producer", "restart", "unrelated"] as const)("checks nested JSON secrets at %s", async phase => {
+	it.each(
+		["nested", "fragment", "adjacent", "unicode"].flatMap(form =>
+			["producer", "restart", "unrelated"].map(phase => [form, phase] as const),
+		),
+	)("checks nested JSON secrets in %s at %s", async (form, phase) => {
 		const { session, sessionManager } = ctx;
 		const secret = 'Nested"Line-4V7\nPath\\Canary-8Q1';
 		const enable = () =>
@@ -3270,7 +3274,15 @@ describe("fresh-audit publication and sharing", () => {
 			});
 		await submit();
 		const source = sessionManager.getSessionId();
-		const goal = JSON.stringify({ detail: JSON.stringify({ value: secret }) });
+		const json = JSON.stringify({ value: secret });
+		const goal =
+			form === "fragment"
+				? JSON.stringify(json).slice(1, -1)
+				: form === "adjacent"
+					? "prefix\\" + JSON.stringify(secret)
+					: form === "unicode"
+						? json.replace("Nested", String.raw`\u004eested`)
+						: JSON.stringify({ detail: json });
 		queueVerdict({ ...VERDICT, goal });
 		if (phase === "producer") {
 			enable();
@@ -3289,6 +3301,58 @@ describe("fresh-audit publication and sharing", () => {
 			await expect(restart).rejects.toThrow(/masking/i);
 			expect(sessionManager.getSessionId()).toBe(source);
 		}
+	});
+
+	it("checks nested JSON before clipping the original request on restart", async () => {
+		const { session, sessionManager } = ctx;
+		const secret = 'Boundary"EncodedWith\\Escapes';
+		await session.prompt("x".repeat(15980) + JSON.stringify(secret));
+		const audit = await runFreshAudit(session);
+		const saved = audit.record.bundle.userRequests.entries[0]!.text;
+		expect(saved).toContain("Boundary");
+		expect(saved).not.toContain("Escapes");
+		Object.defineProperty(session, "secretObfuscator", {
+			value: new SecretObfuscator([{ type: "plain", content: secret }], randomBytes(32)),
+			configurable: true,
+		});
+		const source = sessionManager.getSessionId();
+		await expect(sdkModule.restartFromAuditArtifact(session, audit.artifact)).rejects.toThrow(/masking/i);
+		expect(sessionManager.getSessionId()).toBe(source);
+	});
+
+	it("checks nested JSON inside a masked Git patch", async () => {
+		const { session } = ctx;
+		const cwd = session.sessionManager.getCwd();
+		if (!gitVersionAtLeastInertRead(runTestGit(cwd, "--version"))) return;
+		runTestGit(cwd, "init", "-q", "--template=");
+		const secret = 'Git"Quote\\Canary8474';
+		await Bun.write(path.join(cwd, "encoded.json"), JSON.stringify({ value: secret }));
+		runTestGit(cwd, "add", "-f", "--", "encoded.json");
+		await submit();
+		Object.defineProperty(session, "secretObfuscator", {
+			value: new SecretObfuscator([{ type: "plain", content: secret }], randomBytes(32)),
+			configurable: true,
+		});
+		const audit = await runFreshAudit(session);
+		expect(audit.record.bundle.workspace?.kind).toBe("git_error");
+		expect(JSON.stringify(audit.record)).not.toContain("Canary8474");
+	});
+
+	it("checks nested JSON secrets in an unterminated saved request", async () => {
+		const { session, sessionManager } = ctx;
+		const secret = 'Clipped"Line\nWith\\Escapes';
+		await session.prompt(JSON.stringify({ value: secret + "x".repeat(17000) }));
+		const audit = await runFreshAudit(session);
+		const saved = audit.record.bundle.userRequests.entries[0]!.text;
+		expect(saved).toContain(JSON.stringify(secret).slice(1, -1));
+		expect(() => JSON.parse(saved)).toThrow();
+		Object.defineProperty(session, "secretObfuscator", {
+			value: new SecretObfuscator([{ type: "plain", content: secret }], randomBytes(32)),
+			configurable: true,
+		});
+		const source = sessionManager.getSessionId();
+		await expect(sdkModule.restartFromAuditArtifact(session, audit.artifact)).rejects.toThrow(/masking/i);
+		expect(sessionManager.getSessionId()).toBe(source);
 	});
 
 	it("checks nested JSON keys in user evidence before critic dispatch", async () => {

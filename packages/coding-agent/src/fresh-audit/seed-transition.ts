@@ -1,2 +1,43 @@
+import type { SessionManager } from "../session/session-manager";
+
 /** Module-private to the restart implementation and AgentSession; not a public newSession option. */
 export const freshAuditSeedTransition = Symbol("fresh-audit-seed-transition");
+
+/** Internal receipt from the admitted recovery switch, not a public switchSession option. */
+export const freshAuditRecoveryTransition = Symbol("fresh-audit-recovery-transition");
+
+export interface FreshAuditTransitionIdentity {
+	manager: SessionManager;
+	sessionId: string;
+	sessionFile: string | undefined;
+	generation: number;
+}
+
+export function captureFreshAuditTransitionIdentity(manager: SessionManager): FreshAuditTransitionIdentity {
+	return {
+		manager,
+		sessionId: manager.getSessionId(),
+		sessionFile: manager.getSessionFile(),
+		generation: manager.getSessionIdentityGeneration(),
+	};
+}
+
+export function matchesFreshAuditTransitionIdentity(
+	manager: SessionManager,
+	identity: FreshAuditTransitionIdentity,
+): boolean {
+	return (
+		manager === identity.manager &&
+		manager.getSessionId() === identity.sessionId &&
+		manager.getSessionFile() === identity.sessionFile &&
+		manager.getSessionIdentityGeneration() === identity.generation
+	);
+}
+
+export type FreshAuditRecoveryOutcome = "sourceCommitted" | "successorRestored";
+
+export interface FreshAuditRecoveryTransition {
+	successor: FreshAuditTransitionIdentity;
+	sourceSessionId: string;
+	onOutcome: (kind: FreshAuditRecoveryOutcome, identity: FreshAuditTransitionIdentity) => void;
+}

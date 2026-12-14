@@ -149,6 +149,9 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		"success",
 		"veto",
 		"rollback",
+		"rollback restores successor",
+		"rollback source cleanup fails",
+		"rollback restoration fails",
 		"rollback veto",
 		"provenance failure",
 	] as const)("retires only predecessor extension UI on /fresh-audit restart: %s", async outcome => {
@@ -159,7 +162,9 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		const sharedInput = vi.fn(() => undefined);
 		const lateInput = vi.fn(() => undefined);
 		const beforeSwitch = vi.fn(() => (outcome === "veto" ? { cancel: true as const } : undefined));
-		if (outcome === "rollback") authStorage.setRuntimeApiKey("anthropic", "fixture-only");
+		if (outcome === "rollback" || outcome === "rollback source cleanup fails") {
+			authStorage.setRuntimeApiKey("anthropic", "fixture-only");
+		}
 		const created = await createAgentSession({
 			cwd,
 			agentDir: cwd,
@@ -183,7 +188,10 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 					});
 					api.on("session_before_switch", (event, ctx) => {
 						ctx.ui.onTerminalInput(lateInput);
-						if (event.reason === "resume" && outcome === "rollback veto") return { cancel: true };
+						if (event.reason === "resume") {
+							ctx.ui.setWidget("before-resume", ["Successor before-resume widget"]);
+							if (outcome === "rollback veto") return { cancel: true };
+						}
 						return beforeSwitch();
 					});
 					api.on("session_switch", (_event, ctx) => {
@@ -203,15 +211,41 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 			await manager.ensureOnDisk();
 			const sourceId = manager.getSessionId();
 			const sourceFile = manager.getSessionFile();
-			if (outcome === "rollback" || outcome === "rollback veto") {
+			let failedSuccessor: { id: string; file: string | undefined; generation: number } | undefined;
+			if (outcome.startsWith("rollback")) {
 				const allocate = ArtifactManager.prototype.allocatePath;
 				vi.spyOn(ArtifactManager.prototype, "allocatePath").mockImplementation(async function (
 					this: ArtifactManager,
 					type,
 				) {
-					if (type === "fresh-audit" && manager.getSessionId() !== sourceId)
+					if (type === "fresh-audit" && manager.getSessionId() !== sourceId) {
+						failedSuccessor = {
+							id: manager.getSessionId(),
+							file: manager.getSessionFile(),
+							generation: manager.getSessionIdentityGeneration(),
+						};
+						if (outcome === "rollback source cleanup fails") {
+							const unregister = created.session.registerToolSessionTransitionCleanup(() => {
+								unregister();
+								throw new Error("fixture: post-commit source cleanup failed");
+							});
+						} else if (outcome === "rollback restores successor" || outcome === "rollback restoration fails") {
+							// Keep ambient credentials from turning the real resume into a successful switch.
+							vi.spyOn(authStorage, "getApiKey").mockResolvedValue(undefined);
+						}
 						throw new Error("fixture: successor artifact allocation failed");
+					}
 					return allocate.call(this, type);
+				});
+			}
+			if (outcome === "rollback restoration fails") {
+				const restore = manager.restoreRollbackState;
+				vi.spyOn(manager, "restoreRollbackState").mockImplementationOnce(async function (
+					this: SessionManager,
+					...args
+				) {
+					await restore.apply(this, args);
+					throw new Error("fixture: restored manager did not finish restoration");
 				});
 			}
 			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => ({
@@ -273,29 +307,56 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				expect.stringContaining("OKAY"),
 				expect.arrayContaining(["Restart from audit (new clean session)"]),
 			);
-			if (outcome === "rollback veto") {
-				expect(showError).toHaveBeenCalledWith(
-					expect.stringContaining("Returning to the previous session was cancelled"),
-				);
-				expect(manager.getSessionId()).not.toBe(sourceId);
+			if (
+				outcome === "rollback restores successor" ||
+				outcome === "rollback restoration fails" ||
+				outcome === "rollback veto"
+			) {
+				if (!failedSuccessor) throw new Error("Fixture did not fail successor artifact allocation");
+				expect(created.session.sessionManager).toBe(manager);
+				expect(manager.getSessionId()).toBe(failedSuccessor.id);
+				expect(manager.getSessionFile()).toBe(failedSuccessor.file);
+				if (outcome === "rollback veto") {
+					expect(showError).toHaveBeenCalledWith(
+						expect.stringContaining("Returning to the previous session was cancelled"),
+					);
+					expect(manager.getSessionIdentityGeneration()).toBe(failedSuccessor.generation);
+				} else {
+					expect(manager.getSessionIdentityGeneration()).toBeGreaterThan(failedSuccessor.generation);
+				}
 				terminal.sendInput("b");
-				expect(lateInput).toHaveBeenCalledTimes(1);
-				expect(oldInput).not.toHaveBeenCalled();
 				expect(newInput).not.toHaveBeenCalled();
+				expect(widgets()).toContain("Successor before-resume widget");
+				expect(oldInput).not.toHaveBeenCalled();
+				expect(lateInput).toHaveBeenCalledTimes(1);
+				expect(widgets()).not.toContain("Source-only widget");
+				if (outcome === "rollback restoration fails") {
+					expect(warning).toHaveBeenCalledWith(expect.stringContaining("Session switch rollback failed"));
+				} else if (outcome === "rollback restores successor") {
+					expect(showError).toHaveBeenCalledWith(expect.stringContaining("the new session was restored"));
+				}
 				return;
 			}
-			if (outcome === "rollback") {
+			if (outcome === "rollback" || outcome === "rollback source cleanup fails") {
 				expect(warning).toHaveBeenCalledWith(expect.stringContaining("Returned to the previous session"));
 				expect(created.session.sessionManager.getSessionId()).toBe(sourceId);
 				expect(created.session.sessionManager.getSessionFile()).toBe(sourceFile);
 				terminal.sendInput("b");
-				expect(newInput).toHaveBeenCalledTimes(1);
-				expect(sharedInput).toHaveBeenCalledTimes(1);
 				expect(lateInput).not.toHaveBeenCalled();
-				expect(newInput).toHaveBeenCalledWith("b");
 				expect(oldInput).not.toHaveBeenCalled();
 				expect(widgets()).not.toContain("Source-only widget");
-				expect(widgets()).toContain("Successor shared widget");
+				expect(widgets()).not.toContain("Successor before-resume widget");
+				if (outcome === "rollback source cleanup fails") {
+					expect(warning).toHaveBeenCalledWith(expect.stringContaining("Tool session transition cleanup failed"));
+					expect(newInput).not.toHaveBeenCalled();
+					expect(sharedInput).not.toHaveBeenCalled();
+					expect(widgets()).not.toContain("Source shared widget");
+				} else {
+					expect(newInput).toHaveBeenCalledTimes(1);
+					expect(sharedInput).toHaveBeenCalledTimes(1);
+					expect(newInput).toHaveBeenCalledWith("b");
+					expect(widgets()).toContain("Successor shared widget");
+				}
 				return;
 			}
 			expect(beforeSwitch).toHaveBeenCalledTimes(1);

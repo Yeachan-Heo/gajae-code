@@ -12,6 +12,7 @@ import {
 	assertFreshAuditSessionIdentity,
 	assertNestedJsonMasked,
 	captureFreshAuditSessionIdentity,
+	checkedRedactor,
 	durableSessionId,
 	type FreshAuditRecord,
 	freshAuditImageStore,
@@ -37,7 +38,14 @@ import {
 	recordRestartSeedProvenance,
 	sameRestartSeedContent,
 } from "./seed-provenance";
-import { freshAuditSeedTransition } from "./seed-transition";
+import {
+	captureFreshAuditTransitionIdentity,
+	type FreshAuditRecoveryOutcome,
+	type FreshAuditTransitionIdentity,
+	freshAuditRecoveryTransition,
+	freshAuditSeedTransition,
+	matchesFreshAuditTransitionIdentity,
+} from "./seed-transition";
 
 export interface RestartFromAuditResult {
 	previousSessionId: string;
@@ -238,7 +246,7 @@ function verifySourceRequests(
 	} else if (record.sourceSessionId !== durableSessionId(session))
 		throw new Error("Audit belongs to another session.");
 	const mask = session.secretObfuscator;
-	const redact = mask?.hasSecrets() ? (text: string) => mask.obfuscate(text) : undefined;
+	const redact = mask?.hasSecrets() ? checkedRedactor(text => mask.obfuscate(text)) : undefined;
 	const requests = extractEveryUserRequest(branch, recordedSeeds, redact);
 	const carried = requests.filter(request => request.carried);
 	for (const [position, request] of record.bundle.userRequests.entries.entries()) {
@@ -291,29 +299,52 @@ async function copyRequestImages(
 	return { userRequests, attachments };
 }
 
-type RestartOwner = (kind: "successor" | "beforeRollback" | "rollback", id: string) => void;
+type RestartOwner = (
+	kind: "successor" | "beforeRollback" | FreshAuditRecoveryOutcome,
+	identity: FreshAuditTransitionIdentity,
+) => void;
 
 /** Return to the previous session after a failed seed; the description says where the user is left. */
 async function returnToPreviousSession(
 	session: AgentSession,
 	previousSessionFile: string,
 	previousSessionId: string,
+	successor: FreshAuditTransitionIdentity,
 	onOwner?: RestartOwner,
 ): Promise<string> {
+	let outcome: { kind: FreshAuditRecoveryOutcome; identity: FreshAuditTransitionIdentity } | undefined;
+	let returned = false;
+	let failure: string | undefined;
 	try {
-		const returned = await session.switchSession(previousSessionFile, {
-			onTransitionMutationStarted: () => onOwner?.("beforeRollback", previousSessionId),
+		returned = await session.switchSession(previousSessionFile, {
+			onTransitionMutationStarted: () => onOwner?.("beforeRollback", successor),
+			[freshAuditRecoveryTransition]: {
+				successor,
+				sourceSessionId: previousSessionId,
+				onOutcome: (kind, identity) => {
+					outcome = { kind, identity };
+					onOwner?.(kind, identity);
+				},
+			},
 		});
-		if (returned) {
-			if (session.sessionManager.getSessionId() !== previousSessionId || session.sessionFile !== previousSessionFile)
-				return "The active session changed during recovery.";
-			onOwner?.("rollback", previousSessionId);
-			return "Returned to the previous session; it is unchanged.";
-		}
-		return `Returning to the previous session was cancelled; reopen ${previousSessionFile} with /resume.`;
 	} catch (error) {
-		return `Could not return to the previous session (${error instanceof Error ? error.message : String(error)}); reopen ${previousSessionFile} with /resume.`;
+		failure = error instanceof Error ? error.message : String(error);
 	}
+	if (outcome) {
+		if (!matchesFreshAuditTransitionIdentity(session.sessionManager, outcome.identity))
+			return "The active session changed during recovery.";
+		if (outcome.kind === "sourceCommitted") {
+			return failure === undefined
+				? "Returned to the previous session; it is unchanged."
+				: `Returned to the previous session, but session initialization failed (${failure}).`;
+		}
+		const reason = failure === undefined ? "" : ` (${failure})`;
+		return `Could not return to the previous session${reason}; the new session was restored. Reopen ${previousSessionFile} with /resume.`;
+	}
+	if (failure !== undefined)
+		return `Could not return to the previous session (${failure}); reopen ${previousSessionFile} with /resume.`;
+	if (returned) return "The active session changed during recovery.";
+	return `Returning to the previous session was cancelled; reopen ${previousSessionFile} with /resume.`;
 }
 
 async function assertNoLiveWorkflows(cwd: string, sessionId: string): Promise<void> {
@@ -490,7 +521,9 @@ async function restartFromAuditExclusive(
 	};
 	await checkWorkflows();
 	let seeded: RestartFromAuditResult | undefined;
-	let ownsSuccessor: (() => boolean) | undefined;
+	let successorOwner: FreshAuditTransitionIdentity | undefined;
+	const ownsSuccessor = () =>
+		successorOwner !== undefined && matchesFreshAuditTransitionIdentity(session.sessionManager, successorOwner);
 	let submitted = false;
 	const switched = await session
 		.newSession({
@@ -498,20 +531,13 @@ async function restartFromAuditExclusive(
 			[freshAuditSeedTransition]: {
 				beforeAuditSwitch: checkWorkflows,
 				onAdopted: () => {
-					const successor = captureFreshAuditSessionIdentity(session);
-					const manager = session.sessionManager;
-					const generation = manager.getSessionIdentityGeneration();
-					ownsSuccessor = () =>
-						session.sessionManager === manager &&
-						manager.getSessionId() === successor.sessionId &&
-						manager.getSessionFile() === successor.sessionFile &&
-						manager.getSessionIdentityGeneration() === generation;
-					onOwner?.("successor", successor.sessionId);
+					successorOwner = captureFreshAuditTransitionIdentity(session.sessionManager);
+					onOwner?.("successor", successorOwner);
 				},
 				seedFromAudit: async sendSeed => {
 					const successor = captureFreshAuditSessionIdentity(session);
 					const assertStillSuccessor = () => {
-						if (!ownsSuccessor?.()) {
+						if (!ownsSuccessor()) {
 							throw new Error(
 								`The session changed while restarting from audit (successor ${successor.sessionId}).`,
 							);
@@ -597,7 +623,7 @@ async function restartFromAuditExclusive(
 			},
 		})
 		.catch(async error => {
-			if (!ownsSuccessor) throw error;
+			if (!successorOwner) throw error;
 			const message = error instanceof Error ? error.message : String(error);
 			if (seeded)
 				throw new Error(
@@ -612,12 +638,18 @@ async function restartFromAuditExclusive(
 			const where =
 				!ownsSuccessor() || session.isStreaming
 					? "The current session was left open."
-					: await returnToPreviousSession(session, previousSessionFile, previousSessionId, onOwner);
+					: await returnToPreviousSession(
+							session,
+							previousSessionFile,
+							previousSessionId,
+							successorOwner,
+							onOwner,
+						);
 			throw new Error(`Restart from audit could not seed the new session (${message}). ${where}`, { cause: error });
 		});
 	if (!switched) return undefined;
 	if (!seeded) throw new Error("The new session did not seed the restart from audit.");
-	if (!ownsSuccessor?.()) throw new Error(`The session changed after seeding session ${seeded.sessionId}.`);
+	if (!ownsSuccessor()) throw new Error(`The session changed after seeding session ${seeded.sessionId}.`);
 	return seeded;
 }
 

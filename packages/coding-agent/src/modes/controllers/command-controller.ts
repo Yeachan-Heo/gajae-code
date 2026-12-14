@@ -24,6 +24,11 @@ import {
 } from "../../fresh-audit/audit";
 import { FRESH_AUDIT_ENTRY_TYPE, type FreshAuditEntryData } from "../../fresh-audit/evidence";
 import { type RestartFromAuditResult, renderRestartReport, restartFromAuditWithOwner } from "../../fresh-audit/restart";
+import {
+	captureFreshAuditTransitionIdentity,
+	type FreshAuditTransitionIdentity,
+	matchesFreshAuditTransitionIdentity,
+} from "../../fresh-audit/seed-transition";
 import type { HindsightApi, HindsightSessionState } from "../../hindsight";
 import { BashExecutionComponent } from "../../modes/components/bash-execution";
 import { BorderedLoader } from "../../modes/components/bordered-loader";
@@ -1888,22 +1893,24 @@ export class CommandController {
 		captureSessionSwitchCleanup?: () => (kind: "successor" | "rollback") => void,
 	): Promise<void> {
 		const manager = session.sessionManager;
-		const isCurrent = (sessionId: string, generation: number) =>
+		const isCurrent = (identity: FreshAuditTransitionIdentity) =>
 			this.ctx.session === session &&
 			session.sessionManager === manager &&
-			manager.getSessionId() === sessionId &&
-			manager.getSessionIdentityGeneration() === generation;
-		const previousSessionId = audit.record.sourceSessionId;
-		const sourceGeneration = manager.getSessionIdentityGeneration();
-		const isCurrentSource = () => isCurrent(previousSessionId, sourceGeneration);
+			matchesFreshAuditTransitionIdentity(manager, identity);
+		const sourceIdentity = {
+			...captureFreshAuditTransitionIdentity(manager),
+			sessionId: audit.record.sourceSessionId,
+		};
+		const isCurrentSource = () => isCurrent(sourceIdentity);
 		if (!isCurrentSource()) {
 			this.ctx.showWarning("Restart from audit failed: the audited session is no longer active.");
 			return;
 		}
 		let cleanupPreviousSessionUi: ((kind: "successor" | "rollback") => void) | undefined;
 		let cleanupBeforeResume: typeof cleanupPreviousSessionUi;
-		let owned: { kind: "successor" | "rollback"; id: string; generation: number } | undefined;
-		const ownsSuccessor = () => owned?.kind === "successor" && isCurrent(owned.id, owned.generation);
+		let cleanupFailure: string | undefined;
+		let owned: { kind: "successor" | "rollback"; identity: FreshAuditTransitionIdentity } | undefined;
+		const ownsSuccessor = () => owned?.kind === "successor" && isCurrent(owned.identity);
 		let result: RestartFromAuditResult | undefined;
 		let failure: string | undefined;
 		const switched = await this.#runNewSessionFlow(
@@ -1911,23 +1918,33 @@ export class CommandController {
 			null,
 			async () => {
 				try {
-					result = await restartFromAuditWithOwner(session, audit.record, audit.artifact, (kind, id) => {
+					result = await restartFromAuditWithOwner(session, audit.record, audit.artifact, (kind, identity) => {
+						if (!isCurrent(identity)) return;
 						// The failed successor can register more UI during before-resume.
 						// Use that wider snapshot only if the rollback actually commits.
 						if (kind === "beforeRollback") {
-							if (ownsSuccessor()) cleanupBeforeResume = captureSessionSwitchCleanup?.();
+							if (!ownsSuccessor() || this.ctx.isStopped?.()) return;
+							cleanupBeforeResume = captureSessionSwitchCleanup?.();
+							// The predecessor is already retired. Drop only its captured UI now,
+							// while ownership is certain, even if restoring either session fails.
+							try {
+								cleanupPreviousSessionUi?.("rollback");
+							} catch (error) {
+								cleanupFailure = operatorErrorMessage(error, "Previous session UI cleanup failed.");
+							}
 							return;
 						}
-						owned = { kind, id, generation: manager.getSessionIdentityGeneration() };
+						owned = { kind: kind === "sourceCommitted" ? "rollback" : "successor", identity };
 						// Include registrations from before-switch hooks, but never the resumed UI.
 						if (kind === "successor") cleanupPreviousSessionUi = captureSessionSwitchCleanup?.();
 					});
 				} catch (error) {
 					const message = error instanceof Error ? error.message : String(error);
 					failure = `Restart from audit failed: ${operatorErrorMessage(error, message)}`;
+					if (cleanupFailure) failure += ` Previous session UI cleanup also failed: ${cleanupFailure}`;
 				}
 				// Retire the captured UI and rebuild even after a failed seed if our successor stayed open.
-				if (this.ctx.isStopped?.() || !owned || !isCurrent(owned.id, owned.generation)) return false;
+				if (this.ctx.isStopped?.() || !owned || !isCurrent(owned.identity)) return false;
 				try {
 					const cleanup = owned.kind === "rollback" ? cleanupBeforeResume : cleanupPreviousSessionUi;
 					cleanup?.(owned.kind);

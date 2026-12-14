@@ -545,13 +545,7 @@ async function runAdmittedFreshAudit(session: AgentSession, options: RunFreshAud
 	// Mask configured secrets before the evidence is bounded or JSON-encoded; the model-boundary
 	// obfuscation only matches literal values, so it misses a secret once it is escaped or cut.
 	const obfuscator = session.secretObfuscator;
-	const redact = obfuscator?.hasSecrets()
-		? (text: string) => {
-				const masked = obfuscator.obfuscate(text);
-				assertNestedJsonMasked(masked, value => obfuscator.obfuscate(value));
-				return masked;
-			}
-		: undefined;
+	const redact = obfuscator?.hasSecrets() ? checkedRedactor(text => obfuscator.obfuscate(text)) : undefined;
 	const { bundle, bundleHash, evidenceHash, attachments } = await collectEvidenceBundle({
 		sessionId,
 		cwd,
@@ -560,7 +554,7 @@ async function runAdmittedFreshAudit(session: AgentSession, options: RunFreshAud
 		knownImages: await priorAuditImages(session, entries),
 		recordedSeeds: recordedRestartSeeds(session, entries),
 		userFocus: options.focus,
-		...(redact && obfuscator ? { redact, redactGit: obfuscator.createGitRedactor() } : {}),
+		...(redact && obfuscator ? { redact, redactGit: checkedRedactor(obfuscator.createGitRedactor()) } : {}),
 		signal: options.signal,
 	});
 	if (bundle.userRequests.entries.length === 0) {
@@ -682,9 +676,33 @@ async function runAdmittedFreshAudit(session: AgentSession, options: RunFreshAud
 	return { artifact, record };
 }
 
-/** Check quoted JSON tokens individually, including keys, repeated keys and JSON
- * embedded in prose. Never rewrite serialized evidence or recurse without a bound. */
-export function assertNestedJsonMasked(text: string, redact: (text: string) => string, depth = 0): void {
+export function checkedRedactor<T extends (text: string) => string>(redact: T) {
+	// Preserve the Git redactor's withholding flags and bounded matching policy.
+	return Object.assign((text: string) => {
+		const masked = redact(text);
+		assertNestedJsonMasked(masked, redact);
+		return masked;
+	}, redact);
+}
+
+/** Decode for inspection only. A clipped field or an escaped fragment in prose
+ * can contain a complete secret without either of its JSON delimiters. */
+export function assertNestedJsonMasked(text: string, redact: (text: string) => string): void {
+	const jsonEscape = /\\(?:["\\/bfnrt]|u[\da-fA-F]{4})/g;
+	for (let depth = 0; ; depth++) {
+		checkJsonTokens(text, redact);
+		if (!text.includes("\\")) return;
+		const decoded = text.replace(jsonEscape, sequence => JSON.parse(`"${sequence}"`));
+		if (decoded === text) return;
+		if (depth >= 8 || redact(decoded) !== decoded) {
+			throw new Error("Secret masking could not verify nested JSON in the fresh audit.");
+		}
+		text = decoded;
+	}
+}
+
+// Check individual strings as well as the enclosing text for anchored rules.
+function checkJsonTokens(text: string, redact: (text: string) => string): void {
 	if (!text.includes('"')) return;
 	// A stray quote in the surrounding prose must not shift token alignment.
 	// Each unescaped quote can end one candidate and start the next.
@@ -705,10 +723,9 @@ export function assertNestedJsonMasked(text: string, redact: (text: string) => s
 		} catch {
 			continue; // Ordinary quoted prose need not be valid JSON.
 		}
-		if (depth >= 8 || redact(decoded) !== decoded) {
+		if (redact(decoded) !== decoded) {
 			throw new Error("Secret masking could not verify nested JSON in the fresh audit.");
 		}
-		assertNestedJsonMasked(decoded, redact, depth + 1);
 	}
 }
 

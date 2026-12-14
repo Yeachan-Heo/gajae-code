@@ -383,7 +383,14 @@ import {
 import { expandSlashCommand, type FileSlashCommand } from "../extensibility/slash-commands";
 import { FRESH_AUDIT_RESTART_MESSAGE_TYPE } from "../fresh-audit/evidence";
 import { isRestartSeedMessage } from "../fresh-audit/seed-provenance";
-import { freshAuditSeedTransition } from "../fresh-audit/seed-transition";
+import {
+	captureFreshAuditTransitionIdentity,
+	type FreshAuditRecoveryTransition,
+	type FreshAuditTransitionIdentity,
+	freshAuditRecoveryTransition,
+	freshAuditSeedTransition,
+	matchesFreshAuditTransitionIdentity,
+} from "../fresh-audit/seed-transition";
 import { assertDeepInterviewIntentManifest } from "../gjc-runtime/deep-interview-state";
 import { buildGjcRuntimeSessionEnv, consumePendingGoalModeRequest } from "../gjc-runtime/goal-mode-request";
 import {
@@ -3244,6 +3251,11 @@ type AgentNewSessionOptions = NewSessionOptions & {
 		/** Seeds the committed successor before its switch hook can submit a turn. */
 		seedFromAudit: SeedNewSessionFromAudit;
 	};
+};
+type AgentSwitchSessionOptions = {
+	transition?: SessionSwitchEvent["transition"];
+	onTransitionMutationStarted?: () => void;
+	[freshAuditRecoveryTransition]?: FreshAuditRecoveryTransition;
 };
 
 type SessionAdmissionLease = {
@@ -35865,26 +35877,27 @@ export class AgentSession {
 	 * @returns true if switch completed, false if cancelled by hook
 	 * @throws SessionHeldError under enforce, before any event, for a target another process holds
 	 */
-	async switchSession(
-		sessionPath: string,
-		options?: {
-			transition?: SessionSwitchEvent["transition"];
-			onTransitionMutationStarted?: () => void;
-		},
-	): Promise<boolean> {
+	async switchSession(sessionPath: string, options?: AgentSwitchSessionOptions): Promise<boolean> {
 		// The admission claim covers the target until the rotation's own claim lands (design §1 row 9).
 		return this.sessionManager.withSwitchTargetAdmission(sessionPath, () =>
 			this.#switchSessionAdmitted(sessionPath, options),
 		);
 	}
 
-	async #switchSessionAdmitted(
-		sessionPath: string,
-		options?: {
-			transition?: SessionSwitchEvent["transition"];
-			onTransitionMutationStarted?: () => void;
-		},
-	): Promise<boolean> {
+	async #switchSessionAdmitted(sessionPath: string, options?: AgentSwitchSessionOptions): Promise<boolean> {
+		const auditRecovery = options?.[freshAuditRecoveryTransition];
+		const isCurrentAuditIdentity = (identity: FreshAuditTransitionIdentity) =>
+			!this.#isDisposed && matchesFreshAuditTransitionIdentity(this.sessionManager, identity);
+		const captureAuditIdentity = (sessionId: string, sessionFile: string | undefined) => {
+			const manager = this.sessionManager;
+			if (
+				manager === auditRecovery?.successor.manager &&
+				manager.getSessionId() === sessionId &&
+				manager.getSessionFile() === sessionFile
+			) {
+				return captureFreshAuditTransitionIdentity(manager);
+			}
+		};
 		let ownerShutdownManager: AsyncJobManager | undefined;
 		let ownerShutdownLease: OwnerSubagentShutdownLease | undefined;
 		let ownerShutdownTransitionCommitted = false;
@@ -36031,6 +36044,11 @@ export class AgentSession {
 			) {
 				conventionalRetirement = await this.#prepareSessionMcpReset();
 			}
+			if (auditRecovery && !isCurrentAuditIdentity(auditRecovery.successor)) {
+				await conventionalRetirement?.abort();
+				throw new Error("The active session changed during restart recovery.");
+			}
+			let stagedAuditSource: FreshAuditTransitionIdentity | undefined;
 			let suspendedWorkflowGateEmitter: WorkflowGateEmitter | undefined;
 			let unavailableDefaultChainMessage: string | undefined;
 			let recoveredDefaultChainMessage: string | undefined;
@@ -36057,6 +36075,7 @@ export class AgentSession {
 				await this.sessionManager.setSessionFile(sessionPath, {
 					deferEphemeralArtifactRetirement: switchingToDifferentSession,
 				});
+				if (auditRecovery) stagedAuditSource = captureAuditIdentity(auditRecovery.sourceSessionId, sessionPath);
 				if (preflightSessionId !== undefined && this.sessionManager.getSessionId() !== preflightSessionId)
 					throw new Error("Session MCP reload identity changed after preflight");
 				const loadedSessionFile = this.sessionManager.getSessionFile();
@@ -36342,6 +36361,10 @@ export class AgentSession {
 					transitionCleanupCommitted = true;
 					sessionIdentityCommitted = true;
 					differentSessionCommitted = true;
+					// Report the adopted source even if post-commit cleanup fails.
+					if (stagedAuditSource && isCurrentAuditIdentity(stagedAuditSource)) {
+						auditRecovery?.onOutcome("sourceCommitted", stagedAuditSource);
+					}
 					this.#retirePredecessorAwaitedWork();
 					this.yieldQueue.clearKind("async-result");
 					// Bind plan before post-commit cleanup. A cleanup failure leaves this
@@ -36494,8 +36517,14 @@ export class AgentSession {
 					);
 				}
 				let sessionRestoreError: unknown;
+				let restoredAuditSuccessor: FreshAuditTransitionIdentity | undefined;
+				const restoringAuditSource = stagedAuditSource && isCurrentAuditIdentity(stagedAuditSource);
 				try {
 					await this.sessionManager.restoreRollbackState(previousSessionState);
+					if (restoringAuditSource && auditRecovery) {
+						const successor = auditRecovery.successor;
+						restoredAuditSuccessor = captureAuditIdentity(successor.sessionId, successor.sessionFile);
+					}
 				} catch (restoreError) {
 					sessionRestoreError = restoreError;
 				}
@@ -36635,6 +36664,10 @@ export class AgentSession {
 						);
 					}
 					throw new AggregateError([error, rollbackErrors[0]], "Session switch rollback failed");
+				}
+				// A matching transcript is not enough: runtime rollback must also succeed.
+				if (restoredAuditSuccessor && isCurrentAuditIdentity(restoredAuditSuccessor)) {
+					auditRecovery?.onOutcome("successorRestored", restoredAuditSuccessor);
 				}
 				ownerShutdownCanDrainResumes = true;
 				if (unavailableDefaultChainMessage) {
