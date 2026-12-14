@@ -35,6 +35,7 @@ export class JobsSelectorComponent extends Container {
 }
 
 export interface JobsOverlayController {
+	onChange?(listener: () => void): () => void;
 	acknowledgeFailures(): void;
 	getSnapshot(): JobsSnapshot;
 	getMonitorOutput(id: string): string;
@@ -94,8 +95,15 @@ export class JobsOverlayComponent extends Container {
 
 	resume(): void {
 		this.#controller.acknowledgeFailures();
-		if (this.#view === "list") this.#renderList();
-		else this.#renderDetail();
+		this.refresh();
+	}
+
+	/** Rebuild the current view without changing its navigation or selected row. */
+	refresh(): void {
+		const selected = this.#selectList?.getSelectedItem();
+		if (this.#view === "confirm" && this.#action) this.#renderConfirm(this.#action, selected?.value);
+		else if (this.#view === "list") this.#renderList();
+		else this.#renderDetail(this.#ref, selected ?? undefined);
 	}
 
 	handleInput(data: string): void {
@@ -139,7 +147,16 @@ export class JobsOverlayComponent extends Container {
 		this.#action = undefined;
 		const snapshot = this.#controller.getSnapshot();
 		const built = buildJobsListItems(snapshot);
-		const items = built.length > 0 ? built : [{ value: "close", label: "No active monitor or cron jobs" }];
+		const items = built.length > 0 ? built : [{ value: "close", label: "No running or recent jobs" }];
+		if (this.#listSelection && !items.some(item => item.value === this.#listSelection)) {
+			const previous = parseJobRef(this.#listSelection);
+			if (previous?.generation) {
+				this.#listSelection = items.find(item => {
+					const ref = parseJobRef(item.value);
+					return ref?.id === previous.id && ref.generation === previous.generation;
+				})?.value;
+			}
+		}
 		this.#replaceList(
 			items,
 			item => {
@@ -154,7 +171,7 @@ export class JobsOverlayComponent extends Container {
 		);
 	}
 
-	#renderDetail(ref = this.#ref): void {
+	#renderDetail(ref = this.#ref, selected?: SelectItem): void {
 		if (!ref) {
 			this.#renderList();
 			return;
@@ -174,9 +191,11 @@ export class JobsOverlayComponent extends Container {
 			},
 			() => this.#callbacks.close(),
 		);
+		const selectedIndex = items.findIndex(item => item.value === selected?.value && item.label === selected?.label);
+		if (selectedIndex >= 0) this.#selectList?.setSelectedIndex(selectedIndex);
 	}
 
-	#renderConfirm(action: JobsOverlayAction): void {
+	#renderConfirm(action: JobsOverlayAction, selectedValue?: string): void {
 		if (!this.#supportsAction(action)) {
 			this.#renderDetail();
 			return;
@@ -192,6 +211,7 @@ export class JobsOverlayComponent extends Container {
 			},
 			() => this.#renderDetail(),
 			4,
+			selectedValue,
 		);
 	}
 

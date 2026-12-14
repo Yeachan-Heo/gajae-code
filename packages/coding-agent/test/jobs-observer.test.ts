@@ -1,10 +1,19 @@
-import { afterEach, describe, expect, test, vi } from "bun:test";
+import { afterEach, beforeAll, describe, expect, test, vi } from "bun:test";
 import { AsyncJobManager } from "../src/async/job-manager";
+import { JobsOverlayComponent } from "../src/modes/components/jobs-overlay";
+import { buildJobDetailItems, buildJobsListItems, parseJobRef } from "../src/modes/components/jobs-overlay-model";
+import { SessionHub } from "../src/modes/components/session-hub";
+import { SessionObserverOverlayComponent } from "../src/modes/components/session-observer-overlay";
+import { IrcObservationLedger } from "../src/modes/irc-observation-ledger";
 import { JobsObserver } from "../src/modes/jobs-observer";
+import { SessionObserverRegistry } from "../src/modes/session-observer-registry";
+import { initTheme } from "../src/modes/theme/theme";
 import { CronTool, calculateCronFireTimeMs, resetCronRegistryForTests } from "../src/tools/cron";
 import type { ToolSession } from "../src/tools/index";
 
 const OWNER = "0-Main";
+
+beforeAll(() => initTheme());
 
 function makeManager(): AsyncJobManager {
 	return new AsyncJobManager({ onJobComplete: async () => {} });
@@ -45,21 +54,141 @@ afterEach(() => {
 });
 
 describe("JobsObserver", () => {
-	test("AC6 counts active monitor jobs only; ignores plain bash + task jobs", async () => {
+	test("counts active monitors separately while retaining ordinary owner-scoped jobs", async () => {
 		const manager = makeManager();
 		const observer = new JobsObserver(manager, OWNER);
 
 		registerMonitor(manager, "tail log");
 		manager.register("bash", "plain", async ({ signal }) => abortable(signal), { ownerId: OWNER });
 		manager.register("task", "agent", async ({ signal }) => abortable(signal), { ownerId: OWNER });
+		manager.register("bash", "foreign", async ({ signal }) => abortable(signal), { ownerId: "other" });
 
 		const snapshot = observer.getSnapshot();
 		expect(snapshot.activeMonitorCount).toBe(1);
 		expect(snapshot.monitors.map(m => m.label)).toEqual(["tail log"]);
 		expect(snapshot.worstState).toBe("running");
+		expect(buildJobsListItems(snapshot).map(item => item.label)).toEqual([
+			"monitor · tail log",
+			"bash · plain",
+			"task · agent",
+		]);
 
 		observer.dispose();
 		await manager.dispose();
+	});
+
+	test("ordinary running jobs stay inspectable after successful delivery", async () => {
+		const manager = makeManager();
+		const observer = new JobsObserver(manager, OWNER);
+		const completion = Promise.withResolvers<string>();
+		const id = manager.register("bash", "ordinary", () => completion.promise, { ownerId: OWNER });
+		try {
+			expect(observer.getSnapshot().worstState).toBe("running");
+			const running = buildJobsListItems(observer.getSnapshot());
+			expect(running).toHaveLength(1);
+			const ref = parseJobRef(running[0].value);
+			if (!ref) throw new Error("Expected job reference");
+			expect(ref.id).toBe(id);
+			completion.resolve("done");
+			await flush();
+			const snapshot = observer.getSnapshot();
+			expect(buildJobsListItems(snapshot)[0].value).toBe(running[0].value);
+			expect(buildJobsListItems(snapshot)[0].description).toBe("completed · delivered");
+			expect(buildJobDetailItems(snapshot, ref)).toEqual(
+				expect.arrayContaining([
+					expect.objectContaining({ label: "Status", description: "completed" }),
+					expect.objectContaining({ label: "Delivery", description: "delivered" }),
+				]),
+			);
+			expect(buildJobDetailItems(snapshot, ref).some(item => item.value.startsWith("action:"))).toBe(false);
+			expect(snapshot.worstState).toBe("none");
+		} finally {
+			completion.resolve("done");
+			observer.dispose();
+			await manager.dispose();
+		}
+	});
+
+	test("refresh preserves list and detail selection and valid confirmation, but retires stale actions", async () => {
+		const manager = makeManager();
+		const observer = new JobsObserver(manager, OWNER);
+		const id = registerMonitor(manager, "selected");
+		const overlay = new JobsOverlayComponent(observer, { close: () => {}, requestRender: () => {} });
+		const off = observer.onChange(() => overlay.refresh());
+		try {
+			registerMonitor(manager, "new monitor");
+			await flush();
+			expect(overlay.getFocus().getSelectedItem()?.value).toBe(`monitor:${id}`);
+			overlay.handleInput("\r");
+			overlay.getFocus().setSelectedIndex(3);
+			manager.appendOutput(id, "fresh output\n");
+			await flush();
+			expect(overlay.getFocus().getSelectedItem()).toEqual(
+				expect.objectContaining({
+					label: "Output",
+					description: "fresh output",
+				}),
+			);
+			overlay.getFocus().setSelectedIndex(4);
+			overlay.handleInput("\r");
+			overlay.handleInput("j");
+			registerMonitor(manager, "unrelated");
+			await flush();
+			expect(overlay.confirming).toBe(true);
+			expect(overlay.getFocus().getSelectedItem()?.value).toBe("yes");
+			expect(manager.getJob(id)?.status).toBe("running");
+			manager.cancel(id);
+			await flush();
+			expect(overlay.confirming).toBe(false);
+			expect(overlay.inDetail).toBe(true);
+			expect(overlay.render(100).join("\n")).not.toContain("Cancel this monitor");
+		} finally {
+			off();
+			overlay.dispose();
+			observer.dispose();
+			await manager.dispose();
+		}
+	});
+
+	test("open Hub Jobs refreshes output and terminal rows and unsubscribes on disposal", async () => {
+		const manager = makeManager();
+		const observer = new JobsObserver(manager, OWNER);
+		const sessions = new SessionObserverOverlayComponent(new SessionObserverRegistry(), () => {}, []);
+		let renders = 0;
+		const hub = new SessionHub(
+			sessions,
+			new IrcObservationLedger(),
+			observer,
+			[],
+			{
+				close: () => {},
+				requestRender: () => {
+					renders++;
+				},
+			},
+			"Jobs",
+		);
+		try {
+			const id = registerMonitor(manager, "live monitor");
+			await flush();
+			expect(hub.render(100).join("\n")).toContain("live monitor");
+			hub.handleInput("\r");
+			manager.appendOutput(id, "live output\n");
+			await flush();
+			expect(hub.render(100).join("\n")).toContain("live output");
+			manager.cancel(id);
+			await flush();
+			expect(hub.render(100).join("\n")).toContain("cancelled");
+			hub.dispose();
+			const before = renders;
+			registerMonitor(manager, "after close");
+			await flush();
+			expect(renders).toBe(before);
+		} finally {
+			hub.dispose();
+			observer.dispose();
+			await manager.dispose();
+		}
 	});
 
 	test("does not count a backgrounded monitor that is also surfaced as folded work", async () => {

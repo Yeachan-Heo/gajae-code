@@ -125,7 +125,7 @@ describe("jobs overlay model", () => {
 		const list = buildJobsListItems(snap);
 		expect(list[0]?.disabled).not.toBe(true);
 		const detail = buildJobDetailItems(snap, { kind: "folded", id: "bg_1", generation: "job:1" });
-		expect(detail.map(item => item.label)).toEqual(["Status", "Kind", "Label", "Generation", "Back"]);
+		expect(detail.map(item => item.label)).toEqual(["Status", "Delivery", "Kind", "Label", "Generation", "Back"]);
 		expect(detail.some(item => item.value.startsWith("action:"))).toBe(false);
 	});
 

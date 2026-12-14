@@ -18,6 +18,7 @@ export class SessionHub extends Container {
 	#ircHeight = 1;
 	#help = false;
 	#missing = false;
+	#unsubscribeJobs?: () => void;
 	constructor(
 		readonly sessions: SessionObserverOverlayComponent,
 		readonly ledger: IrcObservationLedger,
@@ -30,6 +31,17 @@ export class SessionHub extends Container {
 		super();
 		this.#activate(initial);
 		if (id) this.#missing = !(initial === "Sessions" ? sessions.focusChild(id) : this.#jobs?.focusJob(id));
+		this.#unsubscribeJobs = observer?.onChange?.(() => {
+			this.#jobs?.refresh();
+			this.callbacks.requestRender();
+		});
+	}
+	override dispose(): void {
+		this.#unsubscribeJobs?.();
+		this.#unsubscribeJobs = undefined;
+		this.#jobs?.dispose();
+		this.sessions.dispose();
+		super.dispose();
 	}
 	#activate(tab: HubTab) {
 		this.#tab = tab;

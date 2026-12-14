@@ -3435,7 +3435,7 @@ export class SelectorController {
 		const offTask = registry.onChange(refresh);
 		const offHosted = service?.onRosterChange(refresh);
 		cleanup = () => {
-			selector.dispose();
+			hub.dispose();
 			offTask();
 			offHosted?.();
 		};
