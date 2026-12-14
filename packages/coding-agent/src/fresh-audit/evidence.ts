@@ -158,6 +158,8 @@ export interface FreshAuditImageStore {
 export interface FreshAuditToolOutcome {
 	isError: boolean;
 	text: string;
+	/** Inserted newline offsets, distinct from newlines inside a single block. */
+	blockJoins?: number[];
 	truncatedChars?: number;
 	images?: number;
 }
@@ -712,9 +714,20 @@ export function extractTrace(entries: readonly SessionEntry[]): FreshAuditEviden
 		if (message.role !== "toolResult") continue;
 		const { text, images } = splitContent(message.content);
 		const bounded = truncateHeadTail(text, MAX_RESULT_CHARS);
+		let blockJoins: number[] | undefined;
+		if (!bounded.truncatedChars && text.includes("\n")) {
+			blockJoins = [];
+			let end = -1;
+			for (const block of message.content) {
+				if (block.type !== "text") continue;
+				if (end >= 0) blockJoins.push(end);
+				end += 1 + block.text.length;
+			}
+		}
 		results.set(message.toolCallId, {
 			isError: message.isError,
 			text: bounded.text,
+			...(blockJoins ? { blockJoins } : {}),
 			...(bounded.truncatedChars ? { truncatedChars: bounded.truncatedChars } : {}),
 			...(images.length > 0 ? { images: images.length } : {}),
 		});

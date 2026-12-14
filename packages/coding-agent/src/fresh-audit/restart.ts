@@ -409,6 +409,22 @@ function assertCopySafe(
 	}
 	if (record.bundle.userRequests.entries.some(request => request.images?.length)) refuse();
 	const transcript = checkedRedactor((text: string) => mask.obfuscate(text));
+	// Tool results were masked per text block before joining. Legacy multiline
+	// results cannot distinguish a block separator from an ordinary newline.
+	for (const entry of record.bundle.trace.entries) {
+		if (entry.kind !== "tool_call" || !entry.result?.text.includes("\n")) continue;
+		const { text, blockJoins } = entry.result;
+		if (!Array.isArray(blockJoins)) throw new Error("Secret masking cannot verify tool result boundaries.");
+		let start = 0;
+		for (const end of blockJoins) {
+			if (!Number.isSafeInteger(end) || end < start || text[end] !== "\n") refuse();
+			const field = text.slice(start, end);
+			if (transcript(field) !== field) refuse();
+			start = end + 1;
+		}
+		const last = text.slice(start);
+		if (transcript(last) !== last) refuse();
+	}
 	// Successor settings may differ from those used to verify the source branch.
 	for (const [position, source] of (sourceRequests ?? []).entries()) {
 		if (!source.carried && !source.fieldSpans?.length) continue;

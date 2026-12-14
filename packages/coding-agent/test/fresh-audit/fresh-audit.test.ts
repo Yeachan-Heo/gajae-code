@@ -3422,6 +3422,41 @@ describe("fresh-audit publication and sharing", () => {
 	});
 
 	it.each([
+		"direct",
+		"copied",
+		"single block",
+	])("checks nested tool result field boundaries under changed masks (%s)", async scenario => {
+		const { session, sessionManager } = ctx;
+		await submit();
+		const secret = "StandaloneToolCanary4V7";
+		const parts = scenario === "single block" ? [`Public summary\n${secret}`] : ["Public summary", secret];
+		sessionManager.appendMessage(assistantWithTool());
+		sessionManager.appendMessage({
+			role: "toolResult",
+			toolCallId: "call-1",
+			toolName: "bash",
+			content: parts.map(text => ({ type: "text" as const, text })),
+			isError: false,
+			timestamp: Date.now(),
+		});
+		const audit = await runFreshAudit(session);
+		const selected =
+			scenario === "copied" ? await sdkModule.restartFromAuditArtifact(session, audit.artifact) : audit;
+		if (!selected) throw new Error("missing saved successor");
+		const source = sessionManager.getSessionId();
+		Object.defineProperty(session, "secretObfuscator", {
+			value: new SecretObfuscator([{ type: "regex", content: `^${secret}$` }], randomBytes(32)),
+			configurable: true,
+		});
+		const restart = sdkModule.restartFromAuditArtifact(session, selected.artifact);
+		if (scenario === "single block") expect((await restart)?.previousSessionId).toBe(source);
+		else {
+			await expect(restart).rejects.toThrow(/masking/i);
+			expect(sessionManager.getSessionId()).toBe(source);
+		}
+	});
+
+	it.each([
 		"focus",
 		"tool result",
 		"command",
