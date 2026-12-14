@@ -38,6 +38,7 @@ async function captureOptions(dir: string, flags: string[]): Promise<CreateAgent
 					return {
 						session: {
 							sessionId: "consent-startup",
+							getBackgroundActivity: () => undefined,
 							model,
 							dispose: async () => {},
 							subscribe: () => () => {},
