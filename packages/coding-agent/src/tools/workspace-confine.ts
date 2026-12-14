@@ -2,14 +2,30 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import path from "node:path";
 import { confinedMkdirAll, confinedOpenRead, confinedUnlink, confinedWriteFileAtomic } from "@gajae-code/natives";
-import { pathIsWithin } from "@gajae-code/utils";
+import { pathIsWithin, relativePathEscapesRoot, standardizeMacOSPath } from "@gajae-code/utils";
 import { GJC_DIR } from "../gjc-runtime/session-layout";
 
-/** Lexical containment: true when `candidate` is neither `root` nor beneath it. No filesystem access. */
+/**
+ * Lexical containment: true when `candidate` is neither `root` nor beneath it. The
+ * candidate is compared as written and never touched on disk: resolving it would follow
+ * a symlink the model made and report on its target. Only the root is resolved, so
+ * either spelling of a root under a symlinked directory (macOS `/tmp`) is accepted.
+ */
 export function pathEscapesWorkspace(root: string, candidate: string): boolean {
-	const resolvedRoot = path.resolve(root);
 	const resolvedCandidate = path.resolve(candidate);
-	return resolvedCandidate !== resolvedRoot && !pathIsWithin(resolvedRoot, resolvedCandidate);
+	return rootSpellings(root).every(spelling => relativePathEscapesRoot(path.relative(spelling, resolvedCandidate)));
+}
+
+/** `root` as written, canonical, and with the macOS `/private` prefix dropped. */
+function rootSpellings(root: string): string[] {
+	const resolved = path.resolve(root);
+	let real: string;
+	try {
+		real = fsSync.realpathSync(resolved);
+	} catch {
+		return [resolved];
+	}
+	return [...new Set([resolved, real, standardizeMacOSPath(real)])];
 }
 
 /** `root` as the native helpers see it: its canonical path and the directory identity pinned for it. */
@@ -106,6 +122,22 @@ export class WorkspaceConfinement {
 		return (await this.#resolve(candidate, true)) === undefined;
 	}
 
+	/**
+	 * Synchronous probe for choosing between spellings of a path the model named: true
+	 * when `candidate` exists and resolves beneath the root. A path that resolves
+	 * outside reads as absent, so the choice says nothing about outside targets. It
+	 * admits nothing; the chosen path still goes through the pinned walk.
+	 */
+	existsBeneathRootSync(candidate: string): boolean {
+		let real: string;
+		try {
+			real = fsSync.realpathSync(candidate);
+		} catch {
+			return false;
+		}
+		return !pathEscapesWorkspace(this.root, real);
+	}
+
 	/** Open an existing regular file for reading through the pinned walk. */
 	async openFile(candidate: string): Promise<fs.FileHandle> {
 		const target = await this.#require(candidate, true);
@@ -174,13 +206,19 @@ export class WorkspaceConfinement {
 			return relative === "" || relative.startsWith("..") ? undefined : { root: parent.root, relative };
 		}
 		const [root, existing] = await Promise.all([this.#pin(), nearestExistingPath(absolute)]);
-		const isLink = (await fs.lstat(existing)).isSymbolicLink();
-		// A dangling symlink has no real target to admit.
-		const realExisting = isLink ? await fs.realpath(existing).catch(() => undefined) : await fs.realpath(existing);
-		if (!realExisting) return undefined;
+		if (existing === undefined) return undefined;
+		let realExisting: string;
+		try {
+			realExisting = await fs.realpath(existing);
+		} catch {
+			// A dangling or looping symlink, or an ancestor gjc cannot search: nothing to
+			// admit, and the error would describe a target that may lie outside the root.
+			return undefined;
+		}
 		const missingSuffix = path.relative(existing, absolute);
 		const resolved = missingSuffix ? path.resolve(realExisting, missingSuffix) : realExisting;
-		if (resolved !== root.realPath && !pathIsWithin(root.realPath, resolved)) return undefined;
+		// Both sides are canonical already; compare them without touching the disk again.
+		if (relativePathEscapesRoot(path.relative(root.realPath, resolved))) return undefined;
 		return { root, relative: path.relative(root.realPath, resolved) };
 	}
 
@@ -280,16 +318,23 @@ export function directoryEscapesWorkspace(root: string, candidate: string): Prom
 	return WorkspaceConfinement.forRoot(root).realpathEscapes(candidate);
 }
 
-async function nearestExistingPath(candidate: string): Promise<string> {
+/**
+ * `candidate` or its nearest ancestor that exists, or `undefined` when a component
+ * cannot be inspected. ENOTDIR counts as missing, like ENOENT: either way nothing of
+ * that name exists beneath the ancestor. Any other error (EACCES, ELOOP, ...) is
+ * dropped rather than surfaced, because through an outside symlink its code would
+ * report on outside paths the sandbox hides from the model.
+ */
+async function nearestExistingPath(candidate: string): Promise<string | undefined> {
 	let current = path.resolve(candidate);
 	for (;;) {
 		try {
 			await fs.lstat(current);
 			return current;
 		} catch (error) {
-			const missing = (error as NodeJS.ErrnoException).code === "ENOENT";
+			const code = (error as NodeJS.ErrnoException).code;
 			const parent = path.dirname(current);
-			if (!missing || parent === current) throw error;
+			if ((code !== "ENOENT" && code !== "ENOTDIR") || parent === current) return undefined;
 			current = parent;
 		}
 	}

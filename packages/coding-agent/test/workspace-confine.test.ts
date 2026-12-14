@@ -116,6 +116,59 @@ describe("--confine path boundary", () => {
 		);
 		await fs.rm(parent, { recursive: true, force: true });
 	});
+	it("checks containment lexically without following the candidate's symlinks", async () => {
+		const parent = await fs.mkdtemp(path.join(os.tmpdir(), "confine-lexical-"));
+		const root = path.join(parent, "repo");
+		const outside = path.join(parent, "outside");
+		await fs.mkdir(root);
+		await fs.mkdir(outside);
+		await fs.writeFile(path.join(outside, "id_rsa"), "hidden");
+		await fs.symlink(outside, path.join(root, "link"));
+		try {
+			// Whether the outside target exists, the in-root spelling is admitted lexically
+			// and left to the realpath stage, which refuses both the same way.
+			expect(pathEscapesWorkspace(root, path.join(root, "link", "id_rsa"))).toBe(false);
+			expect(pathEscapesWorkspace(root, path.join(root, "link", "missing"))).toBe(false);
+			expect(pathEscapesWorkspace(root, outside)).toBe(true);
+			// The root's canonical spelling (macOS /private/var for /var) is still inside.
+			const realRoot = await fs.realpath(root);
+			expect(pathEscapesWorkspace(root, path.join(realRoot, "file.txt"))).toBe(false);
+			expect(pathEscapesWorkspace(realRoot, path.join(root, "file.txt"))).toBe(false);
+		} finally {
+			await fs.rm(parent, { recursive: true, force: true });
+		}
+	});
+	it("gives one escape error through an outside symlink whatever lies behind it", async () => {
+		if (process.platform === "win32") return;
+		const parent = await fs.mkdtemp(path.join(os.tmpdir(), "confine-oracle-"));
+		const root = path.join(parent, "repo");
+		const outside = path.join(parent, "outside");
+		await fs.mkdir(root);
+		await fs.mkdir(path.join(outside, "locked"), { recursive: true });
+		await fs.writeFile(path.join(outside, "id_rsa"), "hidden");
+		await fs.chmod(path.join(outside, "locked"), 0o000);
+		await fs.symlink(outside, path.join(root, "link"));
+		const confinement = WorkspaceConfinement.forRoot(root);
+		try {
+			for (const probe of ["id_rsa/x", "missing/x", "locked/x"]) {
+				const candidate = path.join(root, "link", probe);
+				const message = await confinement.readFile(candidate).then(
+					() => "read",
+					error => String((error as Error).message),
+				);
+				expect(message).toBe(`Path resolves outside the confined session root (${root}): ${candidate}`);
+				await expect(confinement.realpathEscapes(candidate)).resolves.toBe(true);
+			}
+			// Beneath the root, a file used as a directory still reports ENOTDIR from the pinned walk.
+			await fs.writeFile(path.join(root, "file.txt"), "x");
+			await expect(confinement.readFile(path.join(root, "file.txt", "x"))).rejects.toMatchObject({
+				code: "ENOTDIR",
+			});
+		} finally {
+			await fs.chmod(path.join(outside, "locked"), 0o755);
+			await fs.rm(parent, { recursive: true, force: true });
+		}
+	});
 	it("opens a file inside the root and rejects a swapped in-root symlink", async () => {
 		const parent = await fs.mkdtemp(path.join(os.tmpdir(), "confine-open-"));
 		const root = path.join(parent, "repo");

@@ -11,6 +11,7 @@ import { CONFINED_SESSION_TOOL_NAMES, createTools, type Tool, type ToolSession }
 import { BashTool } from "../../src/tools/bash";
 import { runWithWorkspaceConfine } from "../../src/tools/path-utils";
 import * as tmuxGuard from "../../src/tools/tmux-self-injection-guard";
+import * as workspaceConfine from "../../src/tools/workspace-confine";
 import { WorkspaceConfinement } from "../../src/tools/workspace-confine";
 import { createSteerHarness } from "../helpers/steer-fold-harness";
 
@@ -193,6 +194,40 @@ describe("--confine bash preparation", () => {
 				// A missing outside directory reports the same refusal as an existing one,
 				// so the error is not an existence probe for host paths.
 				expect(outcome).toContain("escapes the confined session root");
+			}
+		} finally {
+			await harness.manager.dispose();
+			AsyncJobManager.resetForTests();
+		}
+	});
+
+	it("reports every in-root cwd failure the same way, including a cwd swapped after its check", async () => {
+		const { parent, root } = await tempRoot();
+		await fs.writeFile(path.join(root, "file.txt"), "x");
+		await fs.mkdir(path.join(parent, "outside"));
+		const realCheck = workspaceConfine.directoryEscapesWorkspace;
+		// Pass the containment check on a real in-root directory, then swap it for an
+		// outside symlink, as a sandboxed background job racing the call would.
+		vi.spyOn(workspaceConfine, "directoryEscapesWorkspace").mockImplementation(async (confinedRoot, candidate) => {
+			const escapes = await realCheck(confinedRoot, candidate);
+			if (path.basename(candidate) === "swapped") {
+				await fs.rm(candidate, { recursive: true, force: true });
+				await fs.symlink(path.join(parent, "outside"), candidate);
+			}
+			return escapes;
+		});
+		const harness = createSteerHarness(root);
+		try {
+			const tool = new BashTool({ ...harness.session, filesystemRoot: root });
+			await fs.mkdir(path.join(root, "swapped"));
+			for (const cwd of ["missing", "file.txt", "swapped"]) {
+				const outcome = await tool.execute(`cwd-${cwd}`, { command: "true", cwd }).then(
+					() => "ran",
+					error => String(error),
+				);
+				expect(outcome).toContain(
+					`Working directory is not an existing directory beneath the confined session root: ${path.join(root, cwd)}.`,
+				);
 			}
 		} finally {
 			await harness.manager.dispose();

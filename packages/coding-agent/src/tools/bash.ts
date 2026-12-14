@@ -86,14 +86,14 @@ import {
 	resolveBashOutputSinkTailBytes,
 	stripOutputNotice,
 } from "./output-meta";
-import { resolveToCwd } from "./path-utils";
+import { pathKindInsideActiveWorkspace, resolveToCwd, runWithWorkspaceConfine } from "./path-utils";
 import { formatToolWorkingDirectory, replaceTabs } from "./render-utils";
 import { assertCwdInsideWorkspace } from "./restricted-cwd";
 import { steerFoldReasonLine, watchSteerForFold } from "./steer-fold";
 import { checkTmuxSelfInjection } from "./tmux-self-injection-guard";
 import { ToolAbortError, ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
-import { directoryEscapesWorkspace } from "./workspace-confine";
+import { directoryEscapesWorkspace, WorkspaceConfinement } from "./workspace-confine";
 
 export { STEER_FOLD_GRACE_MS, steerFoldReasonLine } from "./steer-fold";
 
@@ -1580,19 +1580,34 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				);
 			}
 		}
-		let cwdStat: fs.Stats;
-		try {
-			cwdStat = await fs.promises.stat(commandCwd);
-		} catch (err) {
-			if (isEnoent(err)) {
+		if (this.session.filesystemRoot) {
+			// Looked up through the pinned walk, with one message for every failure, so a
+			// cwd swapped for an outside symlink after the check above reports nothing
+			// about what it now points at.
+			const confinement = WorkspaceConfinement.forRoot(this.session.filesystemRoot);
+			const kind = await runWithWorkspaceConfine(confinement, () => pathKindInsideActiveWorkspace(commandCwd)).catch(
+				() => undefined,
+			);
+			if (kind !== "directory") {
 				throw new ToolError(
-					`Working directory does not exist: ${commandCwd}. Pass an existing directory as \`cwd\` (relative paths resolve against ${this.session.cwd}); the command was not run.`,
+					`Working directory is not an existing directory beneath the confined session root: ${commandCwd}. Pass an existing directory as \`cwd\`; the command was not run.`,
 				);
 			}
-			throw err;
-		}
-		if (!cwdStat.isDirectory()) {
-			throw new ToolError(`Working directory is not a directory: ${commandCwd}`);
+		} else {
+			let cwdStat: fs.Stats;
+			try {
+				cwdStat = await fs.promises.stat(commandCwd);
+			} catch (err) {
+				if (isEnoent(err)) {
+					throw new ToolError(
+						`Working directory does not exist: ${commandCwd}. Pass an existing directory as \`cwd\` (relative paths resolve against ${this.session.cwd}); the command was not run.`,
+					);
+				}
+				throw err;
+			}
+			if (!cwdStat.isDirectory()) {
+				throw new ToolError(`Working directory is not a directory: ${commandCwd}`);
+			}
 		}
 		if (this.session.bashRestrictionProfile === "read-only" || (allowedPrefixes?.length ?? 0) > 0) {
 			await assertCwdInsideWorkspace(this.session.cwd, commandCwd);

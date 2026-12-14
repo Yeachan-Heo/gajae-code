@@ -29,6 +29,7 @@ import { outputMeta } from "../../tools/output-meta";
 import {
 	assertRealpathInsideActiveWorkspace,
 	existsInsideActiveWorkspace,
+	getActiveWorkspaceConfinement,
 	mkdirInsideActiveWorkspace,
 	readFileBytesInsideActiveWorkspace,
 	resolveToCwd,
@@ -179,6 +180,10 @@ async function resolvePatchDeletePath(
 	signal?: AbortSignal,
 ): Promise<string> {
 	signal?.throwIfAborted();
+	// A confined delete goes through WorkspaceConfinement.unlink, which resolves the
+	// parent and removes a final symlink itself through the pinned walk. Resolving it
+	// here by name would only report on a path swapped after the check.
+	if (getActiveWorkspaceConfinement()) return absolutePath;
 	let realRoot: string;
 	try {
 		realRoot = await fs.promises.realpath(root);
@@ -215,6 +220,9 @@ async function resolvePatchMkdirPath(
 	signal?: AbortSignal,
 ): Promise<string> {
 	signal?.throwIfAborted();
+	// A confined mkdir goes through WorkspaceConfinement.mkdir, which admits the path and
+	// creates it through the pinned walk; see resolvePatchDeletePath.
+	if (getActiveWorkspaceConfinement()) return parentDir;
 	const boundary = path.resolve(boundaryForPatchDelete(cwd, absolutePath, localRoot));
 	const lexicalParent = path.resolve(parentDir);
 	if (!pathIsWithin(lexicalParent, boundary)) return parentDir;

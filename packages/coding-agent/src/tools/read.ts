@@ -87,6 +87,7 @@ import {
 	resolveReadPath,
 	splitInternalUrlSel,
 	splitPathAndSel,
+	statInsideActiveWorkspace,
 } from "./path-utils";
 import {
 	configuredReadBudget,
@@ -1495,8 +1496,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			let suffixResolution: { from: string; to: string } | undefined;
 
 			try {
-				const stat = await Bun.file(absolutePath).stat();
-				if (stat.isDirectory()) continue;
+				const stat = await statInsideActiveWorkspace(absolutePath);
+				if (stat.isDirectory) continue;
 				return {
 					absolutePath,
 					archiveSubPath: candidate.archivePath === readPath ? "" : candidate.subPath,
@@ -1509,11 +1510,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				if (!suffixMatch) continue;
 
 				try {
-					const retryStat = await Bun.file(suffixMatch.absolutePath).stat();
-					if (retryStat.isDirectory()) continue;
+					await assertRealpathInsideActiveWorkspace(suffixMatch.absolutePath);
+					const retryStat = await statInsideActiveWorkspace(suffixMatch.absolutePath);
+					if (retryStat.isDirectory) continue;
 
 					absolutePath = suffixMatch.absolutePath;
-					await assertRealpathInsideActiveWorkspace(absolutePath);
 					suffixResolution = { from: candidate.archivePath, to: suffixMatch.displayPath };
 					return {
 						absolutePath,
@@ -1539,8 +1540,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			let suffixResolution: { from: string; to: string } | undefined;
 
 			try {
-				const stat = await Bun.file(absolutePath).stat();
-				if (stat.isDirectory()) continue;
+				const stat = await statInsideActiveWorkspace(absolutePath);
+				if (stat.isDirectory) continue;
 				if (!(await isSqliteFile(absolutePath))) continue;
 
 				return {
@@ -1556,12 +1557,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				if (!suffixMatch) continue;
 
 				try {
-					const retryStat = await Bun.file(suffixMatch.absolutePath).stat();
-					if (retryStat.isDirectory()) continue;
+					await assertRealpathInsideActiveWorkspace(suffixMatch.absolutePath);
+					const retryStat = await statInsideActiveWorkspace(suffixMatch.absolutePath);
+					if (retryStat.isDirectory) continue;
 					if (!(await isSqliteFile(suffixMatch.absolutePath))) continue;
 
 					absolutePath = suffixMatch.absolutePath;
-					await assertRealpathInsideActiveWorkspace(absolutePath);
 					suffixResolution = { from: candidate.sqlitePath, to: suffixMatch.displayPath };
 					return {
 						absolutePath,
@@ -2707,9 +2708,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		let isDirectory = false;
 		let fileSize = 0;
 		try {
-			const stat = await Bun.file(absolutePath).stat();
+			const stat = await statInsideActiveWorkspace(absolutePath);
 			fileSize = stat.size;
-			isDirectory = stat.isDirectory();
+			isDirectory = stat.isDirectory;
 		} catch (error) {
 			if (isNotFoundError(error)) {
 				const bridged = await this.#readMissingPathThroughBridge(
@@ -2725,11 +2726,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					const suffixMatch = await this.#findUniqueSuffixMatch(localReadPath, signal);
 					if (suffixMatch) {
 						try {
-							const retryStat = await Bun.file(suffixMatch.absolutePath).stat();
+							await assertRealpathInsideActiveWorkspace(suffixMatch.absolutePath);
+							const retryStat = await statInsideActiveWorkspace(suffixMatch.absolutePath);
 							absolutePath = suffixMatch.absolutePath;
-							await assertRealpathInsideActiveWorkspace(absolutePath);
 							fileSize = retryStat.size;
-							isDirectory = retryStat.isDirectory();
+							isDirectory = retryStat.isDirectory;
 							suffixResolution = { from: localReadPath, to: suffixMatch.displayPath };
 						} catch {
 							// Suffix match candidate no longer stats — fall through to error path

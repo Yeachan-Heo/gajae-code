@@ -1,10 +1,12 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as fileLock from "@gajae-code/coding-agent/config/file-lock";
 import { resetSettingsForTest, Settings } from "@gajae-code/coding-agent/config/settings";
+import { applyPatch } from "@gajae-code/coding-agent/edit/modes/patch";
 import { withEditPathMutation } from "@gajae-code/coding-agent/edit/path-mutation-lock";
 import { MAX_EDIT_FILE_BYTES, readEditFileText } from "@gajae-code/coding-agent/edit/read-file";
 import { ToolExecutionComponent } from "@gajae-code/coding-agent/modes/components/tool-execution";
@@ -12,7 +14,11 @@ import * as themeModule from "@gajae-code/coding-agent/modes/theme/theme";
 import { createTools, type ToolSession } from "@gajae-code/coding-agent/tools";
 import {
 	existsInsideActiveWorkspace,
+	parseSearchPath,
+	partitionExistingPaths,
 	pathKindInsideActiveWorkspace,
+	resolveReadPath,
+	resolveToolSearchScope,
 	runWithWorkspaceConfine,
 } from "@gajae-code/coding-agent/tools/path-utils";
 import { VimTool } from "@gajae-code/coding-agent/tools/vim";
@@ -100,7 +106,8 @@ describe("--confine specialized file routes read and write through the pinned wa
 		const output = await confined(root, () => read.execute("r", { path: "bundle.tar.gz:note.txt" }));
 		expect(await fs.readlink(inside)).toBe(secret);
 		expect(output).not.toContain("secret-archive");
-		expect(output).toContain("outside the confined session root");
+		// The pinned lookup refuses the swapped symlink, so the archive candidate is dropped.
+		expect(output).toContain("Path 'bundle.tar.gz:note.txt' not found");
 	});
 
 	it("read does not load an image swapped for an outside symlink after its path check", async () => {
@@ -227,6 +234,82 @@ describe("--confine specialized file routes read and write through the pinned wa
 		expect(await existsInsideActiveWorkspace(path.join(root, "link.txt"), unconfinedExists)).toBe(true);
 		expect(unconfinedExists).toHaveBeenCalledTimes(1);
 		expect(await pathKindInsideActiveWorkspace(path.join(root, "link.txt"))).toBe("file");
+	});
+
+	it("refuses an outside search base before looking at it, whether or not its target exists", async () => {
+		await fixture();
+		await fs.mkdir(path.join(outside, ".ssh"));
+		await fs.writeFile(path.join(outside, ".ssh", "id_rsa"), "key\n");
+		await fs.symlink(outside, path.join(root, "link"));
+		await fs.writeFile(path.join(root, "file.txt"), "inside\n");
+		const stat = vi.spyOn(fsSync.promises, "stat");
+		try {
+			const outcome = (run: () => Promise<unknown>) =>
+				runWithWorkspaceConfine(WorkspaceConfinement.forRoot(root), run).then(
+					() => "ok",
+					error => String(error),
+				);
+			for (const target of ["link/.ssh/id_rsa", "link/.ssh/missing"]) {
+				const refusal = `resolves outside the confined session root (${root}): ${path.join(root, target)}`;
+				expect(await outcome(() => partitionExistingPaths([target, "."], root, parseSearchPath))).toContain(
+					refusal,
+				);
+				expect(
+					await outcome(() =>
+						resolveToolSearchScope({ rawPaths: [target], cwd: root, internalUrlAction: "search" }),
+					),
+				).toContain(refusal);
+			}
+			const partition = await runWithWorkspaceConfine(WorkspaceConfinement.forRoot(root), () =>
+				partitionExistingPaths(["file.txt", "gone/x", "."], root, parseSearchPath),
+			);
+			expect(partition).toEqual({ valid: ["file.txt", "."], missing: ["gone/x"] });
+			// Every confined lookup went through the pinned walk, none by name.
+			expect(stat).not.toHaveBeenCalled();
+		} finally {
+			stat.mockRestore();
+		}
+	});
+
+	it("picks a read path spelling only from files beneath the root", async () => {
+		await fixture();
+		await fs.writeFile(path.join(outside, "my file.txt"), "secret\n");
+		await fs.writeFile(path.join(root, "our file.txt"), "inside\n");
+		await fs.symlink(outside, path.join(root, "link"));
+		const resolve = (input: string) =>
+			runWithWorkspaceConfine(WorkspaceConfinement.forRoot(root), () => resolveReadPath(input, root));
+		// The shell-escaped spelling of an outside file is not chosen, so the later
+		// refusal names the path as written whether or not the outside file exists.
+		expect(resolve("link/my\\ file.txt")).toBe(path.join(root, "link", "my\\ file.txt"));
+		expect(resolve("our\\ file.txt")).toBe(path.join(root, "our file.txt"));
+		// An ordinary session still picks the existing spelling.
+		expect(resolveReadPath("link/my\\ file.txt", root)).toBe(path.join(root, "link", "my file.txt"));
+	});
+
+	it("deletes and creates patch targets through the pinned walk without resolving them by name", async () => {
+		await fixture();
+		await fs.writeFile(path.join(root, "old.txt"), "old\n");
+		await fs.writeFile(path.join(outside, "secret.txt"), "secret\n");
+		await fs.symlink(outside, path.join(root, "link"));
+		const realpath = vi.spyOn(fsSync.promises, "realpath");
+		const confinement = WorkspaceConfinement.forRoot(root);
+		const patch = (input: Parameters<typeof applyPatch>[0]) =>
+			runWithWorkspaceConfine(confinement, () => applyPatch(input, { cwd: root })).then(
+				() => "ok",
+				error => String(error),
+			);
+		expect(await patch({ path: "old.txt", op: "delete" })).toBe("ok");
+		expect(await patch({ path: "nested/new.txt", op: "create", diff: "new" })).toBe("ok");
+		expect(realpath).not.toHaveBeenCalled();
+		// Through an outside symlink, a delete and a create are refused by the walk itself.
+		expect(await patch({ path: "link/secret.txt", op: "delete" })).toContain("outside the confined session root");
+		expect(await patch({ path: "link/new/x.txt", op: "create", diff: "x" })).toContain(
+			"outside the confined session root",
+		);
+		expect(await fs.exists(path.join(root, "old.txt"))).toBe(false);
+		expect(await fs.readFile(path.join(root, "nested", "new.txt"), "utf8")).toBe("new\n");
+		expect(await fs.readFile(path.join(outside, "secret.txt"), "utf8")).toBe("secret\n");
+		expect(await fs.exists(path.join(outside, "new"))).toBe(false);
 	});
 
 	it("sizes an edit target from the descriptor it reads, not the swapped path", async () => {

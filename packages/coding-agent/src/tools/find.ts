@@ -1,4 +1,3 @@
-import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@gajae-code/agent-core";
 import type * as natives from "@gajae-code/natives";
@@ -12,7 +11,7 @@ async function findNatives(): Promise<typeof import("@gajae-code/natives")> {
 
 import type { Component } from "@gajae-code/tui";
 import { Text } from "@gajae-code/tui";
-import { isEnoent, prompt, untilAborted } from "@gajae-code/utils";
+import { prompt, untilAborted } from "@gajae-code/utils";
 import * as z from "zod/v4";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
 import { InternalUrlRouter } from "../internal-urls";
@@ -34,6 +33,7 @@ import {
 	partitionExistingPaths,
 	resolveExplicitFindPatterns,
 	resolveToCwd,
+	statSearchBase,
 } from "./path-utils";
 import {
 	createCachedComponent,
@@ -322,20 +322,15 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 				return buildResult(relativized);
 			}
 
-			let searchStat: fs.Stats;
-			try {
-				searchStat = await fs.promises.stat(searchPath);
-			} catch (err) {
-				if (isEnoent(err)) {
-					throw new ToolError(`Path not found: ${scopePath}`);
-				}
-				throw err;
+			const searchStat = await statSearchBase(searchPath);
+			if (!searchStat) {
+				throw new ToolError(`Path not found: ${scopePath}`);
 			}
 
-			if (!hasGlob && searchStat.isFile()) {
+			if (!hasGlob && searchStat.isFile) {
 				return buildResult([scopePath]);
 			}
-			if (!searchStat.isDirectory()) {
+			if (!searchStat.isDirectory) {
 				throw new ToolError(`Path is not a directory: ${searchPath}`);
 			}
 

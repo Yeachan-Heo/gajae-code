@@ -110,6 +110,59 @@ export async function pathKindInsideActiveWorkspace(absolutePath: string): Promi
 }
 
 /**
+ * Kind and size of a read target; throws the lookup error (ENOENT, ENOTDIR, ...) when
+ * there is none. A confined session looks through the pinned walk, so a target swapped
+ * for an outside symlink after its check is not described.
+ */
+export async function statInsideActiveWorkspace(absolutePath: string): Promise<{ isDirectory: boolean; size: number }> {
+	const confinement = activeConfinement.getStore();
+	if (!confinement) {
+		const stat = await Bun.file(absolutePath).stat();
+		return { isDirectory: stat.isDirectory(), size: stat.size };
+	}
+	let handle: fs.promises.FileHandle;
+	try {
+		handle = await confinement.openFile(absolutePath);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "EISDIR") return { isDirectory: true, size: 0 };
+		throw error;
+	}
+	try {
+		return { isDirectory: false, size: (await handle.stat()).size };
+	} finally {
+		await handle.close();
+	}
+}
+
+/** What a search or find base path names. */
+export interface SearchBaseKind {
+	isFile: boolean;
+	isDirectory: boolean;
+}
+
+/**
+ * Look up a search or find base path, or `undefined` when nothing is there (ENOENT; a
+ * confined lookup also counts ENOTDIR). A confined session admits the path before
+ * looking and looks through the pinned walk: a by-name stat would follow a component
+ * that is, or was swapped for, an outside symlink and report whether its target exists.
+ */
+export async function statSearchBase(absolutePath: string): Promise<SearchBaseKind | undefined> {
+	const confinement = activeConfinement.getStore();
+	if (!confinement) {
+		try {
+			const stat = await fs.promises.stat(absolutePath);
+			return { isFile: stat.isFile(), isDirectory: stat.isDirectory() };
+		} catch (error) {
+			if (isEnoent(error)) return undefined;
+			throw error;
+		}
+	}
+	await assertRealpathInsideActiveWorkspace(absolutePath);
+	const kind = await confinedPathKind(confinement, absolutePath);
+	return kind === "missing" ? undefined : { isFile: kind === "file", isDirectory: kind === "directory" };
+}
+
+/**
  * Whether a path exists. A confined session looks it up through the pinned walk (a
  * directory counts as existing); an ordinary session keeps the caller's own check.
  */
@@ -236,7 +289,7 @@ function tryShellEscapedPath(filePath: string): string {
 	return filePath.replace(/\\([ \t"'(){}[\]])/g, "$1");
 }
 
-function fileExists(filePath: string): boolean {
+function pathExists(filePath: string): boolean {
 	try {
 		fs.accessSync(filePath, fs.constants.F_OK);
 		return true;
@@ -672,12 +725,13 @@ async function resolveSearchPathItems(
 		pathItems.map(async item => {
 			const parsedPath = parseSearchPath(item);
 			const absoluteBasePath = resolveToCwd(parsedPath.basePath, cwd);
-			const stat = await fs.promises.stat(absoluteBasePath);
+			const stat = await statSearchBase(absoluteBasePath);
+			if (!stat) throw new ToolError(`Path not found: ${item}`);
 			return { raw: item, parsedPath, absoluteBasePath, stat };
 		}),
 	);
 
-	const allExactFiles = !suffixGlob && parsedItems.every(item => !item.parsedPath.glob && item.stat.isFile());
+	const allExactFiles = !suffixGlob && parsedItems.every(item => !item.parsedPath.glob && item.stat.isFile);
 	const commonBasePath = findCommonBasePath(parsedItems.map(item => item.absoluteBasePath));
 	const combinedPatterns = parsedItems.map(item => {
 		const relativeBasePath = normalizePosixPath(path.relative(commonBasePath, item.absoluteBasePath)) || ".";
@@ -689,7 +743,7 @@ async function resolveSearchPathItems(
 			const pathPrefix = relativeBasePath === "." ? undefined : relativeBasePath;
 			return combineSearchGlobs(pathPrefix, suffixGlob) ?? suffixGlob;
 		}
-		if (item.stat.isDirectory()) {
+		if (item.stat.isDirectory) {
 			return joinRelativeGlob(relativeBasePath, "**/*");
 		}
 		return relativeBasePath === "." ? path.basename(item.absoluteBasePath) : relativeBasePath;
@@ -732,7 +786,8 @@ async function resolveFindPatternItems(
 		patternItems.map(async item => {
 			const parsedPattern = parseFindPattern(item);
 			const absoluteBasePath = resolveToCwd(parsedPattern.basePath, cwd);
-			const stat = await fs.promises.stat(absoluteBasePath);
+			const stat = await statSearchBase(absoluteBasePath);
+			if (!stat) throw new ToolError(`Path not found: ${item}`);
 			return { raw: item, parsedPattern, absoluteBasePath, stat };
 		}),
 	);
@@ -743,7 +798,7 @@ async function resolveFindPatternItems(
 		if (item.parsedPattern.hasGlob) {
 			return joinRelativeGlob(relativeBasePath, item.parsedPattern.globPattern);
 		}
-		if (item.stat.isDirectory()) {
+		if (item.stat.isDirectory) {
 			return joinRelativeGlob(relativeBasePath, "**/*");
 		}
 		return relativeBasePath === "." ? path.basename(item.absoluteBasePath) : relativeBasePath;
@@ -783,9 +838,11 @@ export interface PartitionedPaths {
  *
  * `splitter` is expected to be {@link parseFindPattern} or
  * {@link parseSearchPath}: both return a `basePath` field that this helper
- * resolves against `cwd` and stats. ENOENT is the only swallowed error — every
- * other stat failure (permission, IO, etc.) propagates so callers do not silently
- * skip paths that exist but are unreadable.
+ * resolves against `cwd` and looks up with {@link statSearchBase}. ENOENT is the
+ * only swallowed error — every other stat failure (permission, IO, etc.) propagates
+ * so callers do not silently skip paths that exist but are unreadable. A confined
+ * session rejects an outside entry before looking, so a missing outside target is
+ * never reported as skipped.
  *
  * Order of `valid` and `missing` follows the input order, so callers can rely
  * on `valid[0]` matching the first surviving user-supplied entry.
@@ -798,14 +855,8 @@ export async function partitionExistingPaths(
 	const settled = await Promise.all(
 		items.map(async item => {
 			const { basePath } = splitter(item);
-			const absoluteBasePath = resolveToCwd(basePath, cwd);
-			try {
-				await fs.promises.stat(absoluteBasePath);
-				return { item, exists: true } as const;
-			} catch (err) {
-				if (isEnoent(err)) return { item, exists: false } as const;
-				throw err;
-			}
+			const exists = (await statSearchBase(resolveToCwd(basePath, cwd))) !== undefined;
+			return { item, exists } as const;
 		}),
 	);
 	const valid: string[] = [];
@@ -819,6 +870,10 @@ export async function partitionExistingPaths(
 
 export function resolveReadPath(filePath: string, cwd: string): string {
 	const resolved = resolveToCwd(filePath, cwd);
+	// A confined session probes spellings only beneath its root: through an outside
+	// symlink, which spelling exists would describe outside files.
+	const confinement = activeConfinement.getStore();
+	const fileExists = confinement ? (candidate: string) => confinement.existsBeneathRootSync(candidate) : pathExists;
 	const shellEscapedVariant = tryShellEscapedPath(resolved);
 	const baseCandidates = shellEscapedVariant !== resolved ? [resolved, shellEscapedVariant] : [resolved];
 
@@ -972,21 +1027,24 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 		scopePath = multiSearchPath.scopePath;
 	}
 
-	let isDirectory: boolean;
-	try {
-		const stat = await Bun.file(searchPath).stat();
-		isDirectory = stat.isDirectory();
-	} catch {
-		const hint = opts.multipathStatHint && rawPaths.length > 1 ? opts.multipathStatHint : "";
-		throw new ToolError(`Path not found: ${scopePath}${hint}`);
-	}
-
+	// Admitted before the lookup below, so an outside target is refused the same way
+	// whether or not it exists.
 	const confinedTargets = [
 		searchPath,
 		...(exactFilePaths ?? []),
 		...(multiTargets?.map(target => target.basePath) ?? []),
 	];
 	for (const target of confinedTargets) await assertRealpathInsideActiveWorkspace(target);
+
+	let isDirectory: boolean;
+	try {
+		const stat = await statSearchBase(searchPath);
+		if (!stat) throw new Error("missing");
+		isDirectory = stat.isDirectory;
+	} catch {
+		const hint = opts.multipathStatHint && rawPaths.length > 1 ? opts.multipathStatHint : "";
+		throw new ToolError(`Path not found: ${scopePath}${hint}`);
+	}
 	return {
 		searchPath,
 		scopePath,
