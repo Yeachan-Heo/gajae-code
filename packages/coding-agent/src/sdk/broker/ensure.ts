@@ -1532,6 +1532,11 @@ async function retireUnusableBroker(
 	await waitForBrokerIdentityGone(stale, deadline);
 }
 
+async function assertNoActiveRestart(agentDir: string): Promise<void> {
+	const intent = await readBrokerRestartIntent(agentDir);
+	if (intent && intent.expiresAt > ensureBrokerTiming.now()) throw new Error("broker_restart_in_progress");
+}
+
 /** Caller holds the startup fence, shared with doctor through durable prepare. */
 export async function reconcileBrokerGenerationForStartup(
 	settings: EnsureBrokerSettings,
@@ -1540,9 +1545,11 @@ export async function reconcileBrokerGenerationForStartup(
 	const current = await readBrokerDiscoveryBeforeDeadline(settings.agentDir, settings.heartbeatTtlMs, deadline);
 	if (!current) return undefined;
 	if (await isBrokerReusable(current)) return current;
-	const intent = await readBrokerRestartIntent(settings.agentDir);
-	if (intent && intent.expiresAt > ensureBrokerTiming.now()) throw new Error("broker_restart_in_progress");
+	await assertNoActiveRestart(settings.agentDir);
 	await retireUnusableBroker(current, settings, deadline);
+	// Legacy doctors can publish during shutdown without taking this fence.
+	// Leave a live lease intact; after expiry ordinary startup can reclaim it.
+	await assertNoActiveRestart(settings.agentDir);
 	await emitBrokerStartupTestSignal("retirement-finished");
 	const replacement = await readBrokerDiscoveryBeforeDeadline(settings.agentDir, settings.heartbeatTtlMs, deadline);
 	return replacement && (await isBrokerReusable(replacement)) ? replacement : undefined;

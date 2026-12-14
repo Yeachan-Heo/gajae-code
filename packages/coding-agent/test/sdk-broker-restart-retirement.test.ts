@@ -39,6 +39,30 @@ it("refuses stale retirement when prepare publishes after the spawn-lock check",
 	}
 });
 
+for (const phase of ["prepared", "committed"] as const) {
+	it(`blocks replacement when a legacy doctor publishes a ${phase} lease during retirement`, async () => {
+		const agentDir = await temp.mkdtemp(path.join(process.env.TMPDIR ?? "/tmp", "restart-legacy-"));
+		const read = spyOn(discovery, "readBrokerDiscovery")
+			.mockResolvedValueOnce(stale)
+			.mockImplementationOnce(async () => {
+				await Bun.write(
+					discovery.brokerRestartIntentPath(agentDir),
+					JSON.stringify({ phase, requestId: "legacy", lease: "fixture", expiresAt: Date.now() + 30_000 }),
+				);
+				return null;
+			})
+			.mockResolvedValue(null);
+		try {
+			await expect(
+				withBrokerStartupLock(agentDir, deadline => reconcileBrokerGenerationForStartup({ agentDir }, deadline)),
+			).rejects.toThrow("broker_restart_in_progress");
+			expect((await discovery.readBrokerRestartIntent(agentDir))?.phase).toBe(phase);
+		} finally {
+			read.mockRestore();
+		}
+	});
+}
+
 it("keeps retirement outside the doctor drain before the intent exists", async () => {
 	const agentDir = await temp.mkdtemp(path.join(process.env.TMPDIR ?? "/tmp", "restart-drain-"));
 	const order: string[] = [];

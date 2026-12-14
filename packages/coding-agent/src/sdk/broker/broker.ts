@@ -2056,7 +2056,7 @@ export async function clearStartupRestartIntent(
 		const intent = await readBrokerRestartIntent(agentDir);
 		if (
 			intent &&
-			((intent.phase === "prepared" && intent.expiresAt <= Date.now()) ||
+			(intent.expiresAt <= Date.now() ||
 				(intent.phase === "committed" && restartRequestId !== undefined && intent.requestId === restartRequestId))
 		)
 			await publication.clearForeignRestartIntent(intent.identity);
@@ -4985,8 +4985,9 @@ export class Broker {
 				cadenceMs,
 			);
 			if (this.#startupPostPublicationDelayMs > 0) await Bun.sleep(this.#startupPostPublicationDelayMs);
-			// Only the proven root owner may remove an expired prepare left by a
-			// predecessor. Committed reservations still require the exact launch request.
+			// Only the proven root owner may reclaim expired leases, including a
+			// committed handoff whose doctor timed out waiting for predecessor exit.
+			// A live commit still requires the exact launch request.
 			if (this.#publication)
 				await clearStartupRestartIntent(this.settings.agentDir, this.#publication, this.settings.restartRequestId);
 			return this.discovery;
@@ -5125,7 +5126,8 @@ export class Broker {
 			options.generation !== identity.generation ||
 			options.pid !== identity.pid ||
 			options.incarnation !== identity.incarnation ||
-			Date.now() >= current.expiresAt ||
+			!Number.isSafeInteger(options.deadlineAt) ||
+			Date.now() >= Math.min(current.expiresAt, options.deadlineAt) ||
 			this.#restartBusy()
 		)
 			return { ok: false, error: { code: "restart_commit_refused", message: "restart commit proof is invalid" } };
