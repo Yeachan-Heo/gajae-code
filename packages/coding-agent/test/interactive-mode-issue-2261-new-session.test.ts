@@ -154,6 +154,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		"rollback restores successor",
 		"rollback source cleanup fails",
 		"rollback restoration fails",
+		"rollback restoration rejected before adoption",
 		"rollback veto",
 		"rollback source missing",
 		"rollback source replaced",
@@ -169,6 +170,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		const beforeSwitch = vi.fn(() => (outcome === "veto" ? { cancel: true as const } : undefined));
 		const sourceChanged = outcome === "rollback source missing" || outcome === "rollback source replaced";
 		const managerRotates = outcome === "rollback manager rotates";
+		const restoreRejected = outcome === "rollback restoration rejected before adoption";
 		let mutateRollbackSource: (() => Promise<void>) | undefined;
 		if (sourceChanged || managerRotates || outcome === "rollback" || outcome === "rollback source cleanup fails") {
 			authStorage.setRuntimeApiKey("anthropic", "fixture-only");
@@ -242,6 +244,8 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				};
 			}
 			let failedSuccessor: { id: string; file: string | undefined; generation: number } | undefined;
+			let rejectedRestore: { source: string; successor: string | undefined } | undefined;
+			let restoreCredentials: (() => void) | undefined;
 			if (outcome.startsWith("rollback")) {
 				const allocate = ArtifactManager.prototype.allocatePath;
 				vi.spyOn(ArtifactManager.prototype, "allocatePath").mockImplementation(async function (
@@ -279,9 +283,14 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 								}
 								return "fixture-only";
 							});
-						} else if (outcome === "rollback restores successor" || outcome === "rollback restoration fails") {
+						} else if (
+							outcome === "rollback restores successor" ||
+							outcome === "rollback restoration fails" ||
+							restoreRejected
+						) {
 							// Keep ambient credentials from turning the real resume into a successful switch.
-							vi.spyOn(authStorage, "getApiKey").mockResolvedValue(undefined);
+							const unavailable = vi.spyOn(authStorage, "getApiKey").mockResolvedValue(undefined);
+							restoreCredentials = () => unavailable.mockRestore();
 						}
 						throw new Error("fixture: successor artifact allocation failed");
 					}
@@ -296,6 +305,19 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				) {
 					await restore.apply(this, args);
 					throw new Error("fixture: restored manager did not finish restoration");
+				});
+			} else if (restoreRejected) {
+				vi.spyOn(manager, "restoreRollbackState").mockImplementationOnce(async () => {
+					if (manager.getSessionId() !== sourceId || manager.getSessionFile() !== sourceFile)
+						throw new Error("Fixture did not stage the source before rejecting restoration");
+					const successorFile = failedSuccessor?.file;
+					if (!successorFile) throw new Error("Fixture did not allocate the failed successor");
+					const successor = Bun.file(successorFile);
+					rejectedRestore = {
+						source: await Bun.file(sourceFile).text(),
+						successor: (await successor.exists()) ? await successor.text() : undefined,
+					};
+					throw new Error("fixture: restore refused before adopting the successor");
 				});
 			}
 			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => ({
@@ -358,6 +380,31 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				expect.stringContaining("OKAY"),
 				expect.arrayContaining(["Restart from audit (new clean session)"]),
 			);
+			if (restoreRejected) {
+				if (!rejectedRestore || !failedSuccessor?.file)
+					throw new Error("Fixture did not reject the staged restore");
+				expect(warning).toHaveBeenCalledWith(expect.stringContaining("Session switch rollback failed"));
+				expect(manager.getSessionId()).toBe(sourceId);
+				expect(manager.getSessionFile()).toBe(sourceFile);
+				authStorage.setRuntimeApiKey("anthropic", "fixture-only");
+				restoreCredentials?.();
+				const mock = createMockModel({ handler: { content: ["Unexpected reply"] } });
+				created.session.agent.streamFn = mock.stream;
+				await expect(created.session.prompt("Continue editing the chart")).rejects.toMatchObject({ code: "busy" });
+				await expect(
+					created.session.appendMessageForSession({
+						role: "user",
+						content: "Direct write",
+						timestamp: Date.now(),
+					}),
+				).rejects.toMatchObject({ code: "busy" });
+				await created.session.awaitSessionSettlement();
+				expect(mock.calls).toEqual([]);
+				expect(await Bun.file(sourceFile).text()).toBe(rejectedRestore.source);
+				const successor = Bun.file(failedSuccessor.file);
+				expect((await successor.exists()) ? await successor.text() : undefined).toBe(rejectedRestore.successor);
+				return;
+			}
 			if (managerRotates) {
 				if (!rotated) throw new Error("Fixture did not rotate the manager during resume model lookup");
 				if (!originalTranscript) throw new Error("Missing source transcript before manager rotation");
@@ -427,6 +474,23 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 					expect(warning).toHaveBeenCalledWith(expect.stringContaining("Session switch rollback failed"));
 				} else if (outcome === "rollback restores successor") {
 					expect(showError).toHaveBeenCalledWith(expect.stringContaining("the new session was restored"));
+					if (!failedSuccessor.file) throw new Error("Fixture did not allocate the restored successor");
+					const sourceBeforeTurn = await Bun.file(sourceFile).text();
+					authStorage.setRuntimeApiKey("anthropic", "fixture-only");
+					restoreCredentials?.();
+					const followUp = "Continue in the restored successor";
+					const reply = "Reply for the restored successor";
+					const mock = createMockModel({ handler: { content: [reply] } });
+					created.session.agent.streamFn = mock.stream;
+					await created.session.prompt(followUp);
+					await created.session.awaitSessionSettlement();
+					const wire = JSON.stringify(mock.calls.map(call => call.context.messages));
+					expect(wire).toContain(followUp);
+					expect(wire).not.toContain(request);
+					const successorTranscript = await Bun.file(failedSuccessor.file).text();
+					expect(successorTranscript).toContain(followUp);
+					expect(successorTranscript).toContain(reply);
+					expect(await Bun.file(sourceFile).text()).toBe(sourceBeforeTurn);
 				}
 				return;
 			}

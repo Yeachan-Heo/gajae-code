@@ -35909,6 +35909,15 @@ export class AgentSession {
 		let ownerShutdownFinalizationDeferred = false;
 		let sessionIdentityCommitted = false;
 		let differentSessionCommitted = false;
+		let auditRollbackIncomplete = false;
+		let restoredAuditSuccessor: FreshAuditTransitionIdentity | undefined;
+		const closeAuditRecoveryAdmission = () => {
+			// Do not reconnect or admit writes when runtime and transcript ownership disagree.
+			this.#sessionAdmissionClosing = true;
+			this.#sessionAdmissionClosed = true;
+			this.#disconnectFromAgent();
+			sessionIdentityCommitted = false;
+		};
 		if (auditRecovery && !isCurrentAuditIdentity(auditRecovery.successor))
 			throw new Error("The active session changed during restart recovery.");
 		this.#beginSessionTransition("switch-session");
@@ -36065,12 +36074,7 @@ export class AgentSession {
 						this.sessionManager.getSessionIdentityGeneration() !== auditRecovery.successor.generation);
 			const failClosedOnDisplacedRecovery = () => {
 				if (!auditRecoveryDisplaced()) return false;
-				// The newer manager owns the transcript, but no longer matches this runtime's history.
-				// Do not reconnect, admit work or restore a snapshot over that identity.
-				this.#sessionAdmissionClosing = true;
-				this.#sessionAdmissionClosed = true;
-				this.#disconnectFromAgent();
-				sessionIdentityCommitted = false;
+				closeAuditRecoveryAdmission();
 				return true;
 			};
 			const assertStagedAuditSource = () => {
@@ -36535,6 +36539,14 @@ export class AgentSession {
 			} catch (error) {
 				const displacedBeforeAbort = failClosedOnDisplacedRecovery();
 				if (transitionCleanupCommitted) throw error;
+				auditRollbackIncomplete = auditRecovery !== undefined;
+				const assertAuditRollbackIdentity = () => {
+					if (!auditRecovery || (restoredAuditSuccessor && isCurrentAuditIdentity(restoredAuditSuccessor))) return;
+					throw new AggregateError(
+						[error, new Error("The restored restart successor could not be verified.")],
+						"Session switch rollback failed",
+					);
+				};
 				this.#checkpointState = previousCheckpointState;
 				this.#pendingRewindReport = previousPendingRewindReport;
 				let exactRetirementAbortError: unknown;
@@ -36583,7 +36595,6 @@ export class AgentSession {
 					);
 				}
 				let sessionRestoreError: unknown;
-				let restoredAuditSuccessor: FreshAuditTransitionIdentity | undefined;
 				try {
 					await this.sessionManager.restoreRollbackState(previousSessionState);
 					if (auditRecovery) {
@@ -36591,8 +36602,10 @@ export class AgentSession {
 						restoredAuditSuccessor = captureAuditIdentity(successor.sessionId, successor.sessionFile);
 					}
 				} catch (restoreError) {
+					if (auditRecovery) throw new AggregateError([error, restoreError], "Session switch rollback failed");
 					sessionRestoreError = restoreError;
 				}
+				assertAuditRollbackIdentity();
 				if (
 					sessionRestoreError ||
 					this.sessionManager.getSessionId() !== previousSessionState.sessionId ||
@@ -36631,7 +36644,7 @@ export class AgentSession {
 				);
 				this.#preProfileModel = previousPreProfileModel;
 				this.#activeModelProfile = previousActiveModelProfile;
-				this.#restoreWorkflowGateEmitter(suspendedWorkflowGateEmitter);
+				if (!auditRecovery) this.#restoreWorkflowGateEmitter(suspendedWorkflowGateEmitter);
 				this.#rekeyHindsightMemoryForCurrentSessionId();
 				let restoreMcpError: unknown;
 				try {
@@ -36644,6 +36657,7 @@ export class AgentSession {
 						error: String(mcpError),
 					});
 				}
+				assertAuditRollbackIdentity();
 				this.#hasExplicitActiveToolSelectionForContext = previousHasExplicitActiveToolSelectionForContext;
 				this.#explicitMCPToolSelectionForContext = previousExplicitMCPToolSelectionForContext;
 				this.#explicitMCPToolSelectionPersistsForContext = previousExplicitMCPToolSelectionPersistsForContext;
@@ -36714,7 +36728,8 @@ export class AgentSession {
 						reconcileMcpError = reconcileError;
 					}
 				}
-				if (!this.#isDisposed) this.#reconnectToAgent();
+				assertAuditRollbackIdentity();
+				if (!auditRecovery && !this.#isDisposed) this.#reconnectToAgent();
 				const rollbackErrors = [
 					exactRetirementAbortError,
 					sessionRestoreError,
@@ -36731,9 +36746,13 @@ export class AgentSession {
 					throw new AggregateError([error, rollbackErrors[0]], "Session switch rollback failed");
 				}
 				// A matching transcript is not enough: runtime rollback must also succeed.
-				if (restoredAuditSuccessor && isCurrentAuditIdentity(restoredAuditSuccessor)) {
+				if (restoredAuditSuccessor) {
+					this.#restoreWorkflowGateEmitter(suspendedWorkflowGateEmitter);
+					assertAuditRollbackIdentity();
+					this.#reconnectToAgent();
 					auditRecovery?.onOutcome("successorRestored", restoredAuditSuccessor);
 				}
+				auditRollbackIncomplete = false;
 				ownerShutdownCanDrainResumes = true;
 				if (unavailableDefaultChainMessage) {
 					this.emitNotice(
@@ -36746,6 +36765,10 @@ export class AgentSession {
 				throw error;
 			}
 		} finally {
+			if (auditRollbackIncomplete || (restoredAuditSuccessor && !isCurrentAuditIdentity(restoredAuditSuccessor))) {
+				closeAuditRecoveryAdmission();
+				revokeExactMcpControls(this);
+			}
 			if (ownerShutdownManager && ownerShutdownLease && !ownerShutdownFinalizationDeferred) {
 				if (ownerShutdownTransitionCommitted) {
 					ownerShutdownManager.finishOwnerSubagentShutdown(ownerShutdownLease, "commit");
