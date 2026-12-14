@@ -20,6 +20,7 @@ it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
 			import { exportedEnvValue } from ${JSON.stringify(MODULE)};
 			process.env.PROBE_ASSIGNED = "assigned";
 			process.env.PROBE_SHELL = "assigned";
+			process.title = "gjc ".repeat(64);
 			const names = ["BOTH", "FILE", "BLANK", "ASSIGNED", "SHELL", "UNSET"].map(name => "PROBE_" + name);
 			console.log(JSON.stringify(names.map(name => [process.env[name] ?? "unset", exportedEnvValue(name) ?? "unset"])));`;
 		const result = Bun.spawnSync([process.execPath, "-e", script], {
