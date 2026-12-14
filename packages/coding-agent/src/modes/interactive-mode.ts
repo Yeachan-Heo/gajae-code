@@ -2723,7 +2723,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	handleFreshAuditCommand(args: string): Promise<void> {
 		return this.#commandController.handleFreshAuditCommand(args, () => {
 			const cleanupPreviousSessionUi = this.#extensionUiController.captureSessionUiCleanup();
-			return () => this.#prepareSessionSwitch(cleanupPreviousSessionUi);
+			return kind => {
+				if (kind === "rollback") cleanupPreviousSessionUi();
+				else this.#prepareSessionSwitch(cleanupPreviousSessionUi);
+			};
 		});
 	}
 

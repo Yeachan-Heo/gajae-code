@@ -18,6 +18,7 @@ import type { InteractiveModeContext } from "../src/modes/types";
 import { attachExactMcpControls } from "../src/runtime-mcp/redaction";
 import { createAgentSession } from "../src/sdk";
 import { AgentSession } from "../src/session/agent-session";
+import { ArtifactManager } from "../src/session/artifacts";
 import { AuthStorage } from "../src/session/auth-storage";
 import { ManagedSessionDescendantStore } from "../src/session/internal/managed-session-storage";
 import { SessionManager } from "../src/session/session-manager";
@@ -147,6 +148,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 	it.each([
 		"success",
 		"veto",
+		"rollback",
 		"provenance failure",
 	] as const)("retires only predecessor extension UI on /fresh-audit restart: %s", async outcome => {
 		const cwd = tempDir.path();
@@ -154,6 +156,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		const oldInput = vi.fn(() => undefined);
 		const newInput = vi.fn(() => undefined);
 		const beforeSwitch = vi.fn(() => (outcome === "veto" ? { cancel: true as const } : undefined));
+		if (outcome === "rollback") authStorage.setRuntimeApiKey("anthropic", "fixture-only");
 		const created = await createAgentSession({
 			cwd,
 			agentDir: cwd,
@@ -190,6 +193,18 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 			manager.appendMessage({ role: "user", content: request, timestamp: Date.now() });
 			await manager.ensureOnDisk();
 			const sourceId = manager.getSessionId();
+			const sourceFile = manager.getSessionFile();
+			if (outcome === "rollback") {
+				const allocate = ArtifactManager.prototype.allocatePath;
+				vi.spyOn(ArtifactManager.prototype, "allocatePath").mockImplementation(async function (
+					this: ArtifactManager,
+					type,
+				) {
+					if (type === "fresh-audit" && manager.getSessionId() !== sourceId)
+						throw new Error("fixture: successor artifact allocation failed");
+					return allocate.call(this, type);
+				});
+			}
 			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => ({
 				index: options.index,
 				id: options.id,
@@ -227,6 +242,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				.spyOn(auditMode, "showHookSelector")
 				.mockResolvedValue("Restart from audit (new clean session)");
 			const showError = vi.spyOn(auditMode, "showError");
+			const warning = vi.spyOn(auditMode, "showWarning");
 			auditMode.ui.start();
 			await auditMode.initHooksAndCustomTools();
 			await auditMode.planModeController.enter();
@@ -247,6 +263,18 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				expect.stringContaining("OKAY"),
 				expect.arrayContaining(["Restart from audit (new clean session)"]),
 			);
+			if (outcome === "rollback") {
+				expect(warning).toHaveBeenCalledWith(expect.stringContaining("Returned to the previous session"));
+				expect(created.session.sessionManager.getSessionId()).toBe(sourceId);
+				expect(created.session.sessionManager.getSessionFile()).toBe(sourceFile);
+				terminal.sendInput("b");
+				expect(newInput).toHaveBeenCalledTimes(1);
+				expect(newInput).toHaveBeenCalledWith("b");
+				expect(oldInput).not.toHaveBeenCalled();
+				expect(widgets()).not.toContain("Source-only widget");
+				expect(widgets()).toContain("Successor shared widget");
+				return;
+			}
 			expect(beforeSwitch).toHaveBeenCalledTimes(1);
 			expect(auditMode.planModeController.enabled).toBe(outcome === "veto");
 			terminal.sendInput("b");

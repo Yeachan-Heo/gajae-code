@@ -291,9 +291,21 @@ async function copyRequestImages(
 }
 
 /** Return to the previous session after a failed seed; the description says where the user is left. */
-async function returnToPreviousSession(session: AgentSession, previousSessionFile: string): Promise<string> {
+type RestartOwner = (kind: "successor" | "rollback", id: string) => void;
+
+async function returnToPreviousSession(
+	session: AgentSession,
+	previousSessionFile: string,
+	previousSessionId: string,
+	onOwner?: RestartOwner,
+): Promise<string> {
 	try {
-		if (await session.switchSession(previousSessionFile)) return "Returned to the previous session; it is unchanged.";
+		if (await session.switchSession(previousSessionFile)) {
+			if (session.sessionManager.getSessionId() !== previousSessionId || session.sessionFile !== previousSessionFile)
+				return "The active session changed during recovery.";
+			onOwner?.("rollback", previousSessionId);
+			return "Returned to the previous session; it is unchanged.";
+		}
 		return `Returning to the previous session was cancelled; reopen ${previousSessionFile} with /resume.`;
 	} catch (error) {
 		return `Could not return to the previous session (${error instanceof Error ? error.message : String(error)}); reopen ${previousSessionFile} with /resume.`;
@@ -386,23 +398,23 @@ export function restartFromAuditWithOwner(
 	session: AgentSession,
 	record: FreshAuditRecord,
 	artifact: string,
-	onSuccessor: (id: string) => void,
+	onOwner: RestartOwner,
 ) {
-	return requestRestart(session, artifact, record, onSuccessor);
+	return requestRestart(session, artifact, record, onOwner);
 }
 
 async function requestRestart(
 	session: AgentSession,
 	sourceArtifact: string,
 	expected?: FreshAuditRecord,
-	onSuccessor?: (id: string) => void,
+	onOwner?: RestartOwner,
 ): Promise<RestartFromAuditResult | undefined> {
 	if (restartsInFlight.has(session)) {
 		throw new Error("A restart from audit is already in progress for this session.");
 	}
 	restartsInFlight.add(session);
 	try {
-		return await restartFromAuditExclusive(session, sourceArtifact, expected, onSuccessor);
+		return await restartFromAuditExclusive(session, sourceArtifact, expected, onOwner);
 	} finally {
 		restartsInFlight.delete(session);
 	}
@@ -412,7 +424,7 @@ async function restartFromAuditExclusive(
 	session: AgentSession,
 	sourceArtifact: string,
 	expected?: FreshAuditRecord,
-	onSuccessor?: (id: string) => void,
+	onOwner?: RestartOwner,
 ): Promise<RestartFromAuditResult | undefined> {
 	const identity = captureFreshAuditSessionIdentity(session);
 	const source = session.sessionManager;
@@ -492,7 +504,7 @@ async function restartFromAuditExclusive(
 						manager.getSessionId() === successor.sessionId &&
 						manager.getSessionFile() === successor.sessionFile &&
 						manager.getSessionIdentityGeneration() === generation;
-					onSuccessor?.(successor.sessionId);
+					onOwner?.("successor", successor.sessionId);
 				},
 				seedFromAudit: async sendSeed => {
 					const successor = captureFreshAuditSessionIdentity(session);
@@ -598,7 +610,7 @@ async function restartFromAuditExclusive(
 			const where =
 				!ownsSuccessor() || session.isStreaming
 					? "The current session was left open."
-					: await returnToPreviousSession(session, previousSessionFile);
+					: await returnToPreviousSession(session, previousSessionFile, previousSessionId, onOwner);
 			throw new Error(`Restart from audit could not seed the new session (${message}). ${where}`, { cause: error });
 		});
 	if (!switched) return undefined;

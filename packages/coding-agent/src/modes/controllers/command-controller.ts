@@ -1754,7 +1754,10 @@ export class CommandController {
 		}
 	}
 
-	async handleFreshAuditCommand(args: string, captureSessionSwitchCleanup?: () => () => void): Promise<void> {
+	async handleFreshAuditCommand(
+		args: string,
+		captureSessionSwitchCleanup?: () => (kind: "successor" | "rollback") => void,
+	): Promise<void> {
 		const parsed = parseFreshAuditArgs(args);
 		if (parsed.kind === "error") {
 			this.ctx.showError(parsed.message);
@@ -1882,7 +1885,7 @@ export class CommandController {
 	async #restartFromAudit(
 		session: InteractiveModeContext["session"],
 		audit: FreshAuditResult,
-		captureSessionSwitchCleanup?: () => () => void,
+		captureSessionSwitchCleanup?: () => (kind: "successor" | "rollback") => void,
 	): Promise<void> {
 		const manager = session.sessionManager;
 		const isCurrent = (sessionId: string, generation: number) =>
@@ -1898,8 +1901,8 @@ export class CommandController {
 			return;
 		}
 		const cleanupPreviousSessionUi = captureSessionSwitchCleanup?.();
-		let successor: { id: string; generation: number } | undefined;
-		const ownsSuccessor = () => successor !== undefined && isCurrent(successor.id, successor.generation);
+		let owned: { kind: "successor" | "rollback"; id: string; generation: number } | undefined;
+		const ownsSuccessor = () => owned?.kind === "successor" && isCurrent(owned.id, owned.generation);
 		let result: RestartFromAuditResult | undefined;
 		let failure: string | undefined;
 		const switched = await this.#runNewSessionFlow(
@@ -1907,17 +1910,17 @@ export class CommandController {
 			null,
 			async () => {
 				try {
-					result = await restartFromAuditWithOwner(session, audit.record, audit.artifact, id => {
-						successor = { id, generation: manager.getSessionIdentityGeneration() };
+					result = await restartFromAuditWithOwner(session, audit.record, audit.artifact, (kind, id) => {
+						owned = { kind, id, generation: manager.getSessionIdentityGeneration() };
 					});
 				} catch (error) {
 					const message = error instanceof Error ? error.message : String(error);
 					failure = `Restart from audit failed: ${operatorErrorMessage(error, message)}`;
 				}
 				// Retire the captured UI and rebuild even after a failed seed if our successor stayed open.
-				if (this.ctx.isStopped?.() || !ownsSuccessor()) return false;
+				if (this.ctx.isStopped?.() || !owned || !isCurrent(owned.id, owned.generation)) return false;
 				try {
-					cleanupPreviousSessionUi?.();
+					cleanupPreviousSessionUi?.(owned.kind);
 				} catch (error) {
 					const message = error instanceof Error ? error.message : String(error);
 					const reason = operatorErrorMessage(error, message);
@@ -1925,7 +1928,8 @@ export class CommandController {
 						? `${failure} Previous session UI cleanup also failed: ${reason}`
 						: `Restarted from audit, but previous session UI cleanup failed: ${reason}`;
 				}
-				return true;
+				// A resumed source already owns its UI. Do not run the new-session reset.
+				return ownsSuccessor();
 			},
 			ownsSuccessor,
 		);
