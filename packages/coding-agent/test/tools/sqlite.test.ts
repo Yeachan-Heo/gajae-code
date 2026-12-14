@@ -594,7 +594,9 @@ describe("SQLite tool support", () => {
 		for (const line of rendered.split("\n")) {
 			expect(Bun.stringWidth(line)).toBeLessThanOrEqual(120);
 		}
-		expect(rendered.split("\n").at(-1)).toMatch(/^\[Some cells were truncated .* to see full values\]$/);
+		expect(rendered.split("\n").at(-1)).toBe(
+			"[Some cells were truncated; narrow the query to one row for full values (:table:key needs a one-column key or rowid)]",
+		);
 
 		const fitting = renderTable(
 			["id", "payload"],
@@ -661,6 +663,25 @@ describe("SQLite tool support", () => {
 		);
 		expect(notice).toContain(`truncated at ${formatBytes(50 * 1024)} of ${formatBytes(fullBytes)};`);
 		expect(rendered).not.toContain("\nc: ");
+	});
+
+	it("measures tabs with the tab width current at render time", () => {
+		const originalWidth = Utils.getDefaultTabWidth();
+		try {
+			Utils.setDefaultTabWidth(3);
+			renderRow({ id: 1, body: "\t" });
+			Utils.setDefaultTabWidth(16);
+
+			const rendered = renderRow({ id: 1, body: "\t".repeat(10_000) });
+			const [head, notice] = rendered.split("…\n");
+			const fullBytes = Buffer.byteLength(`id: 1\nbody: ${" ".repeat(16 * 10_000)}`, "utf-8");
+
+			expect(Buffer.byteLength(head!, "utf-8")).toBe(50 * 1024);
+			expect(head).toBe(`id: 1\nbody: ${" ".repeat(50 * 1024 - "id: 1\nbody: ".length)}`);
+			expect(notice).toContain(`truncated at ${formatBytes(50 * 1024)} of ${formatBytes(fullBytes)};`);
+		} finally {
+			Utils.setDefaultTabWidth(originalWidth);
+		}
 	});
 
 	it("inserts rows through the write tool with JSON5 content", async () => {
