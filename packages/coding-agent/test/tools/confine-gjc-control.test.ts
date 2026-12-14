@@ -1,0 +1,101 @@
+import { afterEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { confinedShellContainer, confineSandboxProfile } from "../../src/tools/confine-sandbox";
+import { confinedAstEdit } from "../../src/tools/confine-walk";
+import { WorkspaceConfinement } from "../../src/tools/workspace-confine";
+
+const cleanup: string[] = [];
+
+afterEach(async () => {
+	await Promise.all(cleanup.splice(0).map(dir => fs.rm(dir, { recursive: true, force: true })));
+});
+
+async function tempRoot(): Promise<{ root: string }> {
+	const parent = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-gjc-")));
+	cleanup.push(parent);
+	const root = path.join(parent, "repo");
+	await fs.mkdir(root);
+	return { root };
+}
+
+describe("--confine .gjc control directory", () => {
+	it("lets file tools read .gjc but not write, delete, or create beneath it", async () => {
+		const { root } = await tempRoot();
+		const state = path.join(root, ".gjc", "_session-x", "runtime-state.json");
+		await fs.mkdir(path.dirname(state), { recursive: true });
+		await fs.writeFile(state, "{}");
+		await fs.symlink(path.join(root, ".gjc", "_session-x"), path.join(root, "state-link"));
+		const confinement = WorkspaceConfinement.forRoot(root);
+
+		expect((await confinement.readFile(state)).toString()).toBe("{}");
+		const refused = [
+			confinement.writeFile(state, "forged"),
+			confinement.writeFile(path.join(root, "sub", ".GJC", "config.yml"), "x"),
+			confinement.writeFile(path.join(root, "state-link", "runtime-state.json"), "forged"),
+			confinement.unlink(state),
+			confinement.mkdir(path.join(root, ".gjc", "_session-y")),
+		];
+		for (const outcome of await Promise.allSettled(refused)) {
+			expect(outcome.status).toBe("rejected");
+			expect(String((outcome as PromiseRejectedResult).reason)).toContain("cannot modify .gjc");
+		}
+		expect(await fs.readFile(state, "utf8")).toBe("{}");
+		expect(await fs.exists(path.join(root, "sub"))).toBe(false);
+
+		await confinement.writeFile(path.join(root, ".gjcx", "ok.txt"), "ok");
+		expect(await fs.readFile(path.join(root, ".gjcx", "ok.txt"), "utf8")).toBe("ok");
+	});
+
+	it("denies the sandboxed shell any change to .gjc at any depth while it can still read it", async () => {
+		if (process.platform !== "darwin") return;
+		const { root } = await tempRoot();
+		await fs.mkdir(path.join(root, "pkg", ".gjc"), { recursive: true });
+		await fs.writeFile(path.join(root, "pkg", ".gjc", "state.json"), "{}");
+		const profile = confineSandboxProfile(root, confinedShellContainer(root));
+		const attempts = [
+			"mkdir .gjc",
+			"ln -s /tmp .gjc",
+			"ln -s /tmp .GJC",
+			"mkdir -p sub && ln -s /tmp sub/.Gjc",
+			"echo forged > pkg/.gjc/state.json",
+			"echo x > pkg/.gjc/new.json",
+			"ln -s /tmp pkg/.gjc/link",
+			"rm pkg/.gjc/state.json",
+			"mv pkg/.gjc pkg/moved",
+		];
+		const script = [
+			...attempts.map(command => `(${command}) 2>/dev/null && echo "allowed: ${command}"`),
+			"cat pkg/.gjc/state.json",
+			"echo ok > plain.txt && mkdir .gjcfoo && echo writes-ok",
+		].join("; ");
+		const proc = Bun.spawn(["/usr/bin/sandbox-exec", "-p", profile, "/bin/sh", "-c", script], {
+			cwd: root,
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [stdout] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+		expect(stdout).not.toContain("allowed:");
+		expect(stdout).toContain("{}");
+		expect(stdout).toContain("writes-ok");
+		expect(await fs.readFile(path.join(root, "pkg", ".gjc", "state.json"), "utf8")).toBe("{}");
+		expect((await fs.readdir(root)).sort()).toEqual([".gjcfoo", "pkg", "plain.txt", "sub"]);
+		expect(await fs.readdir(path.join(root, "pkg", ".gjc"))).toEqual(["state.json"]);
+	});
+
+	it("keeps an ast_edit apply in the walk worker out of .gjc", async () => {
+		if (process.platform !== "darwin") return;
+		const { root } = await tempRoot();
+		const file = path.join(root, ".gjc", "rules.ts");
+		await fs.mkdir(path.dirname(file), { recursive: true });
+		await fs.writeFile(file, "legacyWrap(x, y)\n");
+		await confinedAstEdit(root, {
+			rewrites: { "legacyWrap($A, $B)": "modernWrap($A, $B)" },
+			path: file,
+			literalPath: true,
+			dryRun: false,
+		}).catch(() => undefined);
+		expect(await fs.readFile(file, "utf8")).toBe("legacyWrap(x, y)\n");
+	});
+});

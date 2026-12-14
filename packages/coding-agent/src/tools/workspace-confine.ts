@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import path from "node:path";
 import { confinedMkdirAll, confinedOpenRead, confinedUnlink, confinedWriteFileAtomic } from "@gajae-code/natives";
 import { pathIsWithin } from "@gajae-code/utils";
+import { GJC_DIR } from "../gjc-runtime/session-layout";
 
 /** Lexical containment: true when `candidate` is neither `root` nor beneath it. No filesystem access. */
 export function pathEscapesWorkspace(root: string, candidate: string): boolean {
@@ -113,7 +114,7 @@ export class WorkspaceConfinement {
 
 	/** Atomically replace or create a file; missing parents are created through the same walk. */
 	async writeFile(candidate: string, content: string | Uint8Array): Promise<void> {
-		const target = await this.#require(candidate, true);
+		const target = await this.#requireWritable(candidate, true);
 		const bytes = typeof content === "string" ? Buffer.from(content, "utf8") : Buffer.from(content);
 		this.#native(candidate, () =>
 			confinedWriteFileAtomic(target.root.realPath, target.root.id, target.relative, bytes, true),
@@ -122,13 +123,13 @@ export class WorkspaceConfinement {
 
 	/** Remove a file. A final symlink is removed itself; its target is untouched. */
 	async unlink(candidate: string): Promise<void> {
-		const target = await this.#require(candidate, false);
+		const target = await this.#requireWritable(candidate, false);
 		this.#native(candidate, () => confinedUnlink(target.root.realPath, target.root.id, target.relative));
 	}
 
 	/** Create a directory and any missing ancestors. */
 	async mkdir(candidate: string): Promise<void> {
-		const target = await this.#require(candidate, true);
+		const target = await this.#requireWritable(candidate, true);
 		this.#native(candidate, () => confinedMkdirAll(target.root.realPath, target.root.id, target.relative));
 	}
 
@@ -173,6 +174,20 @@ export class WorkspaceConfinement {
 		return target;
 	}
 
+	/**
+	 * gjc keeps per-session state and project configuration in `.gjc` and writes there
+	 * from the host by pathname, so the model may read `.gjc` but not change it.
+	 */
+	async #requireWritable(candidate: string, followFinal: boolean): Promise<ConfinedTarget> {
+		const target = await this.#require(candidate, followFinal);
+		if (isGjcControlPath(target.relative)) {
+			throw new Error(
+				`A confined session cannot modify ${GJC_DIR}, where gjc keeps its session state and configuration: ${candidate}`,
+			);
+		}
+		return target;
+	}
+
 	/** Stage 2: run a native helper and map its `confine:<reason>` error onto an fs-style error. */
 	#native<T>(candidate: string, operation: () => T): T {
 		try {
@@ -196,6 +211,14 @@ export class WorkspaceConfinement {
 			cause === undefined ? undefined : { cause },
 		);
 	}
+}
+
+/**
+ * True when a root-relative path has a `.gjc` component. Compared without case, because
+ * the default macOS volume resolves `.GJC` to the same directory.
+ */
+export function isGjcControlPath(relative: string): boolean {
+	return relative.split(path.sep).some(component => component.toLowerCase() === GJC_DIR);
 }
 
 /** For callers that hold only a root path, e.g. a task child validating its cwd against the parent's root. */

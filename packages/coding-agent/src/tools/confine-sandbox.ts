@@ -158,6 +158,7 @@ export function confineSandboxProfile(root: string, container: ConfinedShellCont
 		'(allow file-read* (literal "/private/var/run/resolv.conf") (literal "/private/var/db/xcode_select_link"))',
 		'(allow file-read* (subpath "/private/var/db/timezone"))',
 		...writable.map(dir => `(allow file-read* file-write* (subpath ${quote(dir)}))`),
+		GJC_CONTROL_WRITE_DENY,
 		// git and realpath(3) stat every ancestor of the working directory. Metadata
 		// only: listing or reading an ancestor stays denied.
 		...[...new Set(writable.flatMap(ancestorsOf))].map(dir => `(allow file-read-metadata (literal ${quote(dir)}))`),
@@ -170,6 +171,15 @@ export function confineSandboxProfile(root: string, container: ConfinedShellCont
 		'(allow file-read* file-write* (regex #"^/private/var/folders/[^/]+/[^/]+/T/xcrun_db"))',
 	].join("\n");
 }
+
+/**
+ * gjc writes its session state and reads project configuration under `.gjc` from the
+ * unsandboxed host by pathname, so sandboxed code may read `.gjc` at any depth but not
+ * create, change, or replace it (a symlink there would redirect the host's writes).
+ * Matched without case: the default macOS volume resolves `.GJC` to the same directory.
+ * Later rules win, so this follows the rules that open the root for writing.
+ */
+const GJC_CONTROL_WRITE_DENY = '(deny file-write* (regex #"/[.][Gg][Jj][Cc](/|$)"))';
 
 /** Ignore files a walker reads above its start directory; only these names are opened there. */
 const ANCESTOR_IGNORE_FILES = [".gitignore", ".ignore", ".rgignore", ".git", ".git/info/exclude"] as const;
@@ -198,7 +208,7 @@ export function confineWalkProfile(root: string, writable = false): string {
 			ANCESTOR_IGNORE_FILES.map(name => `(allow file-read* (literal ${quote(path.join(dir, name))}))`),
 		),
 		'(allow file-read* file-write* (literal "/dev/null"))',
-		...(writable ? [`(allow file-write* (subpath ${quote(confinedRoot)}))`] : []),
+		...(writable ? [`(allow file-write* (subpath ${quote(confinedRoot)}))`, GJC_CONTROL_WRITE_DENY] : []),
 	].join("\n");
 }
 
