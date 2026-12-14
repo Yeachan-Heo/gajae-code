@@ -10,6 +10,9 @@ export const freshAuditRecoveryTransition = Symbol("fresh-audit-recovery-transit
 /** Internal admission check shared by audit dispatch and durable audit publication. */
 export const assertFreshAuditAdmission = Symbol("assert-fresh-audit-admission");
 
+/** A restart detected that the active transcript no longer matches the loaded runtime. */
+export const quarantineFreshAuditAdmission = Symbol("quarantine-fresh-audit-admission");
+
 export interface FreshAuditTransitionIdentity {
 	manager: SessionManager;
 	sessionId: string;

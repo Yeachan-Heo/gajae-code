@@ -532,6 +532,18 @@ function redactSessionEntries(entries: readonly SessionEntry[], redact: FreshAud
 		if (entry.type === "custom_message" && entry.customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE) {
 			return { ...entry, content: "", details: undefined };
 		}
+		// These keys control whether a command may be sent at all. They are
+		// protocol fields, not arbitrary tool arguments subject to key masking.
+		if (entry.type === "message") {
+			const message = entry.message;
+			if (message.role === "bashExecution" || message.role === "pythonExecution") {
+				const mask = (value: string) => (message.excludeFromContext ? "" : redact(value));
+				const output = mask(message.output);
+				return message.role === "bashExecution"
+					? { ...entry, message: { ...message, command: mask(message.command), output } }
+					: { ...entry, message: { ...message, code: mask(message.code), output } };
+			}
+		}
 		const masked = redactStrings(entry, redact);
 		if (masked.type === "message" && masked.message.role === "toolResult" && masked.message.content.length > 1) {
 			const joined = splitContent(masked.message.content).text;

@@ -392,6 +392,7 @@ import {
 	freshAuditRecoveryTransition,
 	freshAuditSeedTransition,
 	matchesFreshAuditTransitionIdentity,
+	quarantineFreshAuditAdmission,
 } from "../fresh-audit/seed-transition";
 import { assertDeepInterviewIntentManifest, matchesDeepInterviewIdentity } from "../gjc-runtime/deep-interview-state";
 import { buildGjcRuntimeSessionEnv, consumePendingGoalModeRequest } from "../gjc-runtime/goal-mode-request";
@@ -5679,6 +5680,27 @@ export class AgentSession {
 
 	[assertFreshAuditAdmission](): void {
 		this.#assertRecoveryPublicationSafe();
+	}
+
+	[quarantineFreshAuditAdmission](): void {
+		// Do not reconnect or admit writes when runtime and transcript ownership disagree.
+		this.#sessionAdmissionClosing = true;
+		this.#sessionAdmissionClosed = "recovery";
+		this.#releaseQueuedSessionAdmissions();
+		this.#disconnectFromAgent();
+		revokeExactMcpControls(this);
+	}
+
+	#assertPinnedExplicitAuditSource(
+		transcript: SessionManager,
+		pinned: FreshAuditRecoveryTransition["sourceTranscript"],
+	): void {
+		try {
+			transcript.assertAuditRecoveryTranscript(pinned);
+		} catch (error) {
+			this[quarantineFreshAuditAdmission]();
+			throw error;
+		}
 	}
 
 	/** Conversation publishers also must not interpose before a restart seed. */
@@ -24082,9 +24104,22 @@ export class AgentSession {
 		// (the dedup above returns the in-flight promise without re-acquiring).
 		this.#beginSessionTransition(audit ? "restart-from-audit" : "new-session");
 		const previousSessionId = this.sessionId;
+		const previousManager = this.sessionManager;
+		const previousGeneration = audit?.pinnedExplicitSource && previousManager.getSessionIdentityGeneration();
 		const transition = this.#runNewSessionTransition(options).finally(async () => {
 			try {
-				if (!this.#isDisposed && !this.#auditRuntimeNeedsInitialization) this.#reconnectToAgent();
+				if (
+					!this.#isDisposed &&
+					!this.#sessionAdmissionClosed &&
+					audit?.pinnedExplicitSource &&
+					this.sessionManager === previousManager &&
+					previousManager.getSessionIdentityGeneration() === previousGeneration
+				) {
+					// Vetoes and other pre-adoption exits must not reopen a displaced explicit file.
+					this.#assertPinnedExplicitAuditSource(previousManager, audit.pinnedExplicitSource);
+				}
+				if (!this.#isDisposed && !this.#sessionAdmissionClosed && !this.#auditRuntimeNeedsInitialization)
+					this.#reconnectToAgent();
 				const adopted = this.#assertAdoptedAuditSession;
 				this.#assertAdoptedAuditSession = undefined;
 				if (adopted && !this.#isDisposed) await this.#notifyCommittedSwitchListeners(adopted);
@@ -24116,7 +24151,7 @@ export class AgentSession {
 			// after the identity moves, before any fallible teardown can strand the old emitter.
 			const workflowGateEmitter = this.#constructWorkflowGateEmitter(prepared.sessionId);
 			const pinnedExplicitSource = audit?.pinnedExplicitSource;
-			if (pinnedExplicitSource) transcript.assertAuditRecoveryTranscript(pinnedExplicitSource);
+			if (pinnedExplicitSource) this.#assertPinnedExplicitAuditSource(transcript, pinnedExplicitSource);
 			const auditSource = pinnedExplicitSource ?? (audit && transcript.captureAuditRecoveryTranscript());
 			try {
 				this.#commitPreparedSessionWithExactMcpBoundary(prepared);
@@ -36094,11 +36129,7 @@ export class AgentSession {
 		let auditRollbackIncomplete = false;
 		let restoredAuditSuccessor: FreshAuditTransitionIdentity | undefined;
 		const closeAuditRecoveryAdmission = () => {
-			// Do not reconnect or admit writes when runtime and transcript ownership disagree.
-			this.#sessionAdmissionClosing = true;
-			this.#sessionAdmissionClosed = "recovery";
-			this.#releaseQueuedSessionAdmissions();
-			this.#disconnectFromAgent();
+			this[quarantineFreshAuditAdmission]();
 			sessionIdentityCommitted = false;
 		};
 		assertAuditIdentity();
@@ -36972,7 +37003,6 @@ export class AgentSession {
 				(auditRecovery && this.#auditRuntimeNeedsInitialization)
 			) {
 				closeAuditRecoveryAdmission();
-				revokeExactMcpControls(this);
 			}
 			if (ownerShutdownManager && ownerShutdownLease && !ownerShutdownFinalizationDeferred) {
 				if (ownerShutdownTransitionCommitted) {

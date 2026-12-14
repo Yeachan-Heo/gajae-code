@@ -47,6 +47,7 @@ import {
 	freshAuditRecoveryTransition,
 	freshAuditSeedTransition,
 	matchesFreshAuditTransitionIdentity,
+	quarantineFreshAuditAdmission,
 } from "./seed-transition";
 
 export interface RestartFromAuditResult {
@@ -520,6 +521,7 @@ async function restartFromAuditExclusive(
 	expected?: FreshAuditRecord,
 	onOwner?: RestartOwner,
 ): Promise<RestartFromAuditResult | undefined> {
+	session[assertFreshAuditAdmission]();
 	const identity = captureFreshAuditSessionIdentity(session);
 	const source = session.sessionManager;
 	const generation = source.getSessionIdentityGeneration();
@@ -579,14 +581,26 @@ async function restartFromAuditExclusive(
 	assertProspectiveSeed(prospectiveArtifact);
 	const payloads = await preloadRequestImages(session, record, recordedSeeds);
 	assertStillSource();
-	// The previous session must be reopenable if seeding the new one fails.
-	await session.sessionManager.ensureOnDisk();
-	assertStillSource();
-	await session.sessionManager.flush();
+	// Managed persistence is writer-bound. For explicit files do not rewrite
+	// the candidate before proving it matches the transcript already loaded.
+	if (source.isManagedDestination()) {
+		await source.ensureOnDisk();
+		assertStillSource();
+	}
+	await source.flush();
 	assertStillSource();
 	// Managed adoption can compare against the writer's bound identity. Explicit
 	// storage must pin the flushed bytes before the new-session hook can change them.
-	const pinnedExplicitSource = source.isManagedDestination() ? undefined : source.captureAuditRecoveryTranscript();
+	let pinnedExplicitSource: FreshAuditRecoveryTransition["sourceTranscript"] | undefined;
+	if (!source.isManagedDestination()) {
+		try {
+			pinnedExplicitSource = source.captureAuditRecoveryTranscript();
+		} catch (error) {
+			session[quarantineFreshAuditAdmission]();
+			const failure = error instanceof Error ? error.message : String(error);
+			throw new Error(blockedRecoveryGuidance(session, previousSessionFile, failure) ?? failure, { cause: error });
+		}
+	}
 
 	const checkBeforeSwitch = async () => {
 		assertStillSource();
@@ -710,8 +724,12 @@ async function restartFromAuditExclusive(
 			},
 		})
 		.catch(async error => {
-			if (!successorOwner || !sourceTranscript) throw error;
 			const message = error instanceof Error ? error.message : String(error);
+			if (!successorOwner || !sourceTranscript) {
+				const blocked = blockedRecoveryGuidance(session, previousSessionFile, message);
+				if (blocked) throw new Error(blocked, { cause: error });
+				throw error;
+			}
 			if (seeded)
 				throw new Error(
 					`The restart seed was saved in ${seeded.sessionId}, but session initialization failed. Inspect it before retrying. ${message}`,

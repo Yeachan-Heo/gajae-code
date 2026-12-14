@@ -730,6 +730,51 @@ describe("/fresh-audit runtime", () => {
 		}
 	});
 
+	it.each(
+		["bash", "python"].flatMap(kind => ["excluded", "intact", "direct", "copied"].map(mode => [kind, mode] as const)),
+	)("checks nested execution metadata before masking keys (%s %s)", async (kind, mode) => {
+		const { session, sessionManager } = ctx;
+		const excluded = mode === "excluded";
+		const common = {
+			output: "CommandCanary8474",
+			exitCode: 0,
+			cancelled: false,
+			truncated: !excluded && mode !== "intact",
+			excludeFromContext: excluded,
+			timestamp: Date.now(),
+		};
+		sessionManager.appendMessage(
+			kind === "bash"
+				? { ...common, role: "bashExecution", command: "echo public" }
+				: { ...common, role: "pythonExecution", code: "print('public')" },
+		);
+		const mask = new SecretObfuscator(
+			[
+				{
+					type: "regex",
+					content: excluded ? "^excludeFromContext$" : "^cancelled$",
+					mode: "replace",
+					replacement: excluded ? "hidden" : "truncated",
+				},
+			],
+			randomBytes(32),
+		);
+		const enable = () => Object.defineProperty(session, "secretObfuscator", { value: mask, configurable: true });
+		enable();
+		const runCritic = vi.fn(recordingRunner().runner);
+		const audit = await runFreshAudit(session, { runCritic });
+		expect(JSON.stringify(audit.record).includes(common.output)).toBe(!excluded);
+		if (excluded) expect(JSON.stringify(runCritic.mock.calls)).not.toContain(common.output);
+		if (mode === "copied")
+			Object.defineProperty(session, "secretObfuscator", { value: undefined, configurable: true });
+		const selected = mode === "copied" ? await restartFromAuditArtifact(session, audit.artifact) : audit;
+		if (!selected) throw new Error("missing saved audit");
+		enable();
+		const restarted = restartFromAuditArtifact(session, selected.artifact);
+		if (excluded || mode === "intact") expect(await restarted).toBeDefined();
+		else await expect(restarted).rejects.toThrow(/masking/i);
+	});
+
 	it("checks nested SDK focus after trimming without changing substring semantics", async () => {
 		const { session } = ctx;
 		const secret = "PaddedFocusCanary8474";

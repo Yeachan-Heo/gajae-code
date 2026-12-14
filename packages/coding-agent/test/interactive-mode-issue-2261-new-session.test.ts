@@ -222,14 +222,17 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		"rollback source is replaced during lookup",
 		"rollback source rewritten with same id during lookup",
 		"rollback explicit source replaced before new",
+		"rollback explicit source replaced in selector",
 		"rollback explicit source unchanged",
 		"rollback manager rotates",
 		"provenance failure",
 	] as const)("retires only predecessor extension UI on /fresh-audit restart: %s", async outcome => {
 		const cwd = tempDir.path();
 		const explicitReplaced = outcome === "rollback explicit source replaced before new";
+		const explicitReplacedInSelector = outcome === "rollback explicit source replaced in selector";
+		const explicitDisplaced = explicitReplaced || explicitReplacedInSelector;
 		const explicitControl = outcome === "rollback explicit source unchanged";
-		const explicit = explicitReplaced || explicitControl;
+		const explicit = explicitDisplaced || explicitControl;
 		const destination = explicit
 			? SessionManager.explicitDestination(path.join(cwd, "explicit-sessions"))
 			: SessionManager.managedDestination(cwd, cwd);
@@ -361,9 +364,9 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 			if (rotatesBeforeResume) mutateRollbackSource = rotateManager;
 			const moveSource = async () => {
 				originalTranscript = await Bun.file(sourceFile).text();
-				if (sameIdDuringLookup || explicitReplaced) await Bun.write(originalSourceFile, originalTranscript);
+				if (sameIdDuringLookup || explicitDisplaced) await Bun.write(originalSourceFile, originalTranscript);
 				else await fs.rename(sourceFile, originalSourceFile);
-				if (sameIdBeforeLoad || sameIdDuringLookup || explicitReplaced) {
+				if (sameIdBeforeLoad || sameIdDuringLookup || explicitDisplaced) {
 					replacementTranscript = originalTranscript.replace(request, newerRequest);
 					// Overwrites keep the header and inode, isolating content identity from writer teardown.
 					await fs.writeFile(sourceFile, replacementTranscript);
@@ -523,6 +526,12 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 			const selector = vi
 				.spyOn(auditMode, "showHookSelector")
 				.mockResolvedValue("Restart from audit (new clean session)");
+			if (explicitReplacedInSelector) {
+				selector.mockImplementationOnce(async () => {
+					await moveSource();
+					return "Restart from audit (new clean session)";
+				});
+			}
 			const showError = vi.spyOn(auditMode, "showError");
 			const warning = vi.spyOn(auditMode, "showWarning");
 			const rebuild = vi.spyOn(auditMode, "rebuildChatFromMessages");
@@ -702,9 +711,9 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				expect(await Bun.file(sourceFile).text()).toBe(originalTranscript);
 				return;
 			}
-			if (explicitReplaced) {
+			if (explicitDisplaced) {
 				if (!originalTranscript || !replacementTranscript) throw new Error("Missing explicit transcript snapshots");
-				expect(beforeSwitch).toHaveBeenCalledTimes(1);
+				expect(beforeSwitch).toHaveBeenCalledTimes(explicitReplaced ? 1 : 0);
 				expect(manager.getSessionId()).toBe(sourceId);
 				expect(manager.getSessionIdentityGeneration()).toBe(sourceGeneration);
 				expect(manager.getSessionFile()).toBe(sourceFile);
@@ -713,6 +722,15 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				expect(originalTranscript).toContain(request);
 				expect(replacementTranscript).toContain(`"id":"${sourceId}"`);
 				expect(replacementTranscript).toContain(newerRequest);
+				const mock = createMockModel({ handler: { content: ["Unexpected reply"] } });
+				created.session.agent.streamFn = mock.stream;
+				await expect(created.session.prompt("Continue after external replacement")).rejects.toMatchObject({
+					code: "busy",
+				});
+				await expectBlockedRecoveryPublications(created.session);
+				await created.session.awaitSessionSettlement();
+				expect(mock.calls).toEqual([]);
+				expect(showError).toHaveBeenCalledWith(expect.stringContaining("Start a new GJC process"));
 				expect(await Bun.file(originalSourceFile).text()).toBe(originalTranscript);
 				expect(await Bun.file(sourceFile).text()).toBe(replacementTranscript);
 				return;

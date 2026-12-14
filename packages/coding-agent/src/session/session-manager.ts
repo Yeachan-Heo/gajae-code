@@ -18267,10 +18267,17 @@ export class SessionManager {
 		const file = this.#sessionFile;
 		if (!file) throw new Error("Restart recovery requires an existing source transcript.");
 		if (this.destination.kind !== "managed") {
-			const captured = inspectTranscriptBounded(file, this.#storage, BOUNDED_RESUME_TRANSCRIPT_MAX_BYTES);
-			if (!captured.ok || captured.inspection.identity.sessionId !== this.#sessionId)
-				throw new Error("Could not verify the existing transcript for restart recovery.");
-			return captured.inspection.identity;
+			// Use the eager size limit rather than hydrating a cold transcript from a
+			// pathname whose contents we have not authenticated against the live entries.
+			const captured = inspectResumeSessionFile(file, this.#storage);
+			if (
+				"kind" in captured ||
+				captured.identity.sessionId !== this.#sessionId ||
+				!this.#matchesLoadedExplicitTranscript(captured.entries)
+			) {
+				throw new Error("Could not switch session: the expected existing transcript is missing or has changed.");
+			}
+			return captured.identity;
 		}
 		// A bounded replay reader can still refer to the pre-append generation.
 		// Pin the managed writer's current descriptor and streaming digest instead.
@@ -18291,6 +18298,22 @@ export class SessionManager {
 		)
 			throw new Error("Could not verify the existing transcript for restart recovery.");
 		return identity;
+	}
+
+	#matchesLoadedExplicitTranscript(entries: readonly FileEntry[]): boolean {
+		if (this.#coldSidecarActive() || entries.length !== this.#fileEntries.length) return false;
+		const stores = this.#residentBlobStores();
+		for (let index = 0; index < entries.length; index++) {
+			const disk = entries[index];
+			// Normalize disk blob references through the same reader as an explicit open.
+			// Compare JSON values to ignore unpersisted undefined properties and key order.
+			residentizePersistedBlobRefs(disk);
+			const liveValue = materializeResidentEntrySync(this.#fileEntries[index], stores, new Map());
+			const diskValue = materializeResidentEntrySync(disk, stores, new Map());
+			if (!util.isDeepStrictEqual(JSON.parse(JSON.stringify(liveValue)), JSON.parse(JSON.stringify(diskValue))))
+				return false;
+		}
+		return true;
 	}
 
 	/** Recheck source authority immediately before committing recovery. @internal */
