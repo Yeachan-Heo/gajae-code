@@ -1,3 +1,4 @@
 ### Fixed
 
-- Keep Deep Interview question metadata available during automatic continuation while prompt cleanup refreshes workflow state. Reject `gjc deep-interview` seeds that would erase recorded answers, reset a later phase, overwrite corrupt state, or reactivate an inactive interview.
+- Keep Deep Interview question metadata available during prompt cleanup. Retry a failed workflow lookup before automatic continuation and stop if the next question cannot be recorded.
+- Allow `gjc deep-interview` to initialize an empty activation or repeat an identical pristine seed. Preserve recorded answers, audit progress and inactive state; use a fresh session for a new interview.

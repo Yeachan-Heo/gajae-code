@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import type { Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import * as util from "node:util";
 import { isRecord } from "@gajae-code/utils";
 import { listManagedSessionCandidates, resolveManagedSessionScope } from "../sdk/session-directory";
 import {
@@ -2159,35 +2160,6 @@ async function seedDeepInterviewStateUnlocked(cwd: string, resolved: ResolvedDee
 			throw new DeepInterviewCommandError(2, "deep-interview seed cannot replace canonical Crystal state");
 		if (existingRead.value.active === false)
 			throw new DeepInterviewCommandError(2, "deep-interview seed cannot reactivate inactive state");
-		const existing = existingRead.value;
-		if (existing.state !== undefined && !existingInner)
-			throw new DeepInterviewCommandError(2, "deep-interview seed cannot replace malformed state");
-		// Activation may have created an empty shell. Never replace recorded
-		// answers, including flattened transcripts from older sessions.
-		for (const data of [existing, existingInner]) {
-			if (!data) continue;
-			if (
-				(data.active !== undefined && data.active !== true) ||
-				(data.session_id !== undefined && data.session_id !== resolved.sessionId) ||
-				(data.skill !== undefined && data.skill !== "deep-interview") ||
-				[data.phase, data.current_phase].some(phase => phase !== undefined && phase !== "interviewing")
-			)
-				throw new DeepInterviewCommandError(2, "deep-interview seed cannot reset workflow identity or phase");
-			const hasTranscript = [data.rounds, data.established_facts].some(
-				value => value !== undefined && (!Array.isArray(value) || value.length > 0),
-			);
-			const hasEvidence = Object.keys(data).some(
-				key =>
-					/^(?:topology|crystal|intent_contract|intent_review|spec|handoff|execution_approval|approval|pending_spec|final_spec)(?:_|$)/.test(
-						key,
-					) && key !== "intent_contract_required",
-			);
-			if (hasTranscript || hasEvidence)
-				throw new DeepInterviewCommandError(
-					2,
-					"deep-interview seed cannot replace interview progress; resume the existing interview",
-				);
-		}
 	}
 	const now = new Date().toISOString();
 	const payload: Record<string, unknown> = {
@@ -2225,6 +2197,48 @@ async function seedDeepInterviewStateUnlocked(cwd: string, resolved: ResolvedDee
 		(payload.state as Record<string, unknown>).language = resolved.language;
 	}
 	if (resolved.sessionId) payload.session_id = resolved.sessionId;
+	if (existingRead.kind === "valid") {
+		// Only the activation shell and an identical initial seed are disposable.
+		// Comparing the entire payload also protects flattened or future audit fields.
+		const { receipt, updated_at, ...stored } = existingRead.value;
+		const shell = {
+			active: true,
+			current_phase: "interviewing",
+			skill: "deep-interview",
+			version: WORKFLOW_STATE_VERSION,
+			cwd,
+			session_id: resolved.sessionId,
+			threshold: stored.threshold,
+			threshold_source: stored.threshold_source,
+			...(typeof stored.thread_id === "string" ? { thread_id: stored.thread_id } : {}),
+			...(typeof stored.turn_id === "string" ? { turn_id: stored.turn_id } : {}),
+			state_revision: 1,
+		};
+		const emptyActivation =
+			isRecord(receipt) &&
+			receipt.owner === "gjc-hook" &&
+			typeof stored.threshold === "number" &&
+			stored.threshold > 0 &&
+			stored.threshold <= 1 &&
+			typeof stored.threshold_source === "string" &&
+			stored.threshold_source.trim() !== "" &&
+			util.isDeepStrictEqual(stored, shell);
+		const identicalSeed =
+			isRecord(receipt) &&
+			receipt.owner === "gjc-runtime" &&
+			receipt.command === "gjc deep-interview seed" &&
+			util.isDeepStrictEqual({ ...stored, updated_at: now }, payload);
+		if (
+			typeof updated_at !== "string" ||
+			!Number.isFinite(Date.parse(updated_at)) ||
+			(!emptyActivation && !identicalSeed) ||
+			(await detectWorkflowEnvelopeIntegrityMismatch(statePath))
+		)
+			throw new DeepInterviewCommandError(
+				2,
+				"deep-interview seed cannot replace interview progress; resume the existing interview",
+			);
+	}
 	await writeWorkflowEnvelopeAtomic(statePath, payload, {
 		cwd,
 		lockHeld: true,
