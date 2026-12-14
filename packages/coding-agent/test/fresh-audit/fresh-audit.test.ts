@@ -3257,9 +3257,16 @@ describe("fresh-audit publication and sharing", () => {
 		await expect(sdkModule.restartFromAuditArtifact(session, audit.artifact)).rejects.toThrow(/masking/i);
 	});
 
-	it.each([true, false])("checks JSON-escaped secrets in saved tool arguments (clipped: %s)", async clipped => {
+	it.each(["plain", "serialized", "field", "nested"])("checks saved tool arguments: %s", async scenario => {
 		const { session, sessionManager } = ctx;
 		const secret = 'TraceOnly"Canary-8Q1';
+		const clipped = scenario === "serialized";
+		const value =
+			scenario === "field"
+				? "x".repeat(590) + secret
+				: scenario === "nested"
+					? JSON.stringify({ data: JSON.stringify(secret) })
+					: secret;
 		await submit();
 		const msg = assistantWithTool();
 		msg.content = [
@@ -3267,7 +3274,7 @@ describe("fresh-audit publication and sharing", () => {
 				type: "toolCall",
 				id: "probe-find",
 				name: "find",
-				arguments: { paths: [secret, ...(clipped ? Array(4).fill("x".repeat(560)) : [])] },
+				arguments: { paths: [value, ...(clipped ? Array(4).fill("x".repeat(560)) : [])] },
 			},
 		];
 		sessionManager.appendMessage(msg);
@@ -3275,6 +3282,7 @@ describe("fresh-audit publication and sharing", () => {
 		const call = audit.record.bundle.trace.entries.find(entry => entry.kind === "tool_call" && entry.tool === "find");
 		if (call?.kind !== "tool_call") throw new Error("missing find trace");
 		expect(typeof call.arguments).toBe(clipped ? "string" : "object");
+		expect(Boolean(call.argumentsTruncated)).toBe(clipped || scenario === "field");
 		if (clipped) expect(call.arguments).toContain(JSON.stringify(secret));
 		Object.defineProperty(session, "secretObfuscator", {
 			value: new SecretObfuscator([{ type: "plain", content: secret }], randomBytes(32)),

@@ -351,32 +351,40 @@ function assertCopySafe(session: AgentSession, record: FreshAuditRecord): void {
 	// Never run unbounded user regexes on an old Git snapshot. Fresh audits
 	// with such rules withhold both the workspace and its directory.
 	if (!workspaceSafeToCopy(record.bundle, bounded)) refuse();
-	// boundArguments may emit only a prefix of a JSON object. Escaped strings
-	// in that prefix cannot be checked as the original structured arguments.
-	if (
-		record.bundle.trace.entries.some(
-			entry => entry.kind === "tool_call" && entry.argumentsTruncated && typeof entry.arguments === "string",
-		)
-	)
-		refuse();
+	// Both the serialized object and individual string fields can lose the
+	// suffix needed to match a newly configured mask.
+	if (record.bundle.trace.entries.some(entry => entry.kind === "tool_call" && entry.argumentsTruncated)) refuse();
 	if (record.bundle.userRequests.entries.some(request => request.images?.length)) refuse();
 	const redact = bounded.withholdWorkspace ? (text: string) => mask.obfuscate(text) : bounded;
-	function check(value: unknown): void {
+	function check(value: unknown, depth = 0): void {
+		if (depth > 64) refuse();
 		if (typeof value === "string") {
 			if (redact(value) !== value) refuse();
+			// Verdict fields and tool arguments can themselves contain JSON.
+			if (/^\s*["[{]/.test(value)) {
+				let decoded: unknown;
+				try {
+					decoded = JSON.parse(value);
+				} catch {
+					return; // Ordinary prose, not a JSON document.
+				}
+				check(decoded, depth + 1);
+			}
 			return;
 		}
 		if (!value || typeof value !== "object") return;
 		for (const [key, item] of Object.entries(value)) {
-			check(key);
-			check(item);
+			check(key, depth + 1);
+			check(item, depth + 1);
 		}
 	}
-	check(record);
+	const { criticOutput, ...evidence } = record;
+	check(evidence);
 	// The original yield is itself a JSON string independent of the rendered verdict.
 	let output: unknown;
 	try {
-		output = JSON.parse(record.criticOutput);
+		if (redact(criticOutput) !== criticOutput) refuse();
+		output = JSON.parse(criticOutput);
 	} catch {
 		refuse();
 	}
