@@ -49,6 +49,8 @@ export class SessionTaskPool {
 	/** Rejects with the signal's reason when aborted before a permit is granted. */
 	async acquire(taskDepth: number, signal?: AbortSignal): Promise<TaskPoolSlot> {
 		this.#syncLimit();
+		// Don't allocate and retain a level for work that cannot be admitted.
+		if (signal?.aborted) throw signal.reason ?? new Error("Aborted");
 		const depth = Math.max(0, taskDepth);
 		await this.#level(depth).acquire(signal);
 		return { depth };
