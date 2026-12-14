@@ -186,6 +186,37 @@ describe("DeepSeek DSML provider streaming", () => {
 		expect(text(result)).toBe(example);
 	});
 
+	// A code span may cross a line break (CommonMark); only a blank line ends the paragraph.
+	it("preserves a multi-parameter example inside an inline code span that crosses a line break", async () => {
+		const example =
+			'For example: `\n<｜DSML｜ invoke name="_i" string="true">probe</｜DSML｜ parameter><｜DSML｜ parameter name="path" string="true">x</｜DSML｜ parameter>\n`. Keep this sentence.';
+		const result = await response(
+			[{ content: example.slice(0, 20) }, { content: example.slice(20) }],
+			{},
+			offeredTools,
+			"venice",
+		);
+		expect(result.stopReason).toBe("stop");
+		expect(text(result)).toBe(example);
+	});
+
+	it("treats a marker after a blank line as unquoted even when a backtick was left open", async () => {
+		const result = await response(
+			[
+				{ content: "An unmatched ` backtick.\n\n" },
+				{
+					content:
+						'<｜DSML｜ invoke name="_i" string="true">probe</｜DSML｜ parameter><｜DSML｜ parameter name="command" string="true">sample</｜DSML｜ parameter>',
+				},
+			],
+			{},
+			offeredTools,
+			"venice",
+		);
+		expect(result.stopReason).toBe("error");
+		expect(text(result)).not.toContain("DSML");
+	});
+
 	it("preserves a multi-parameter example inside a fenced block", async () => {
 		const example =
 			'Example:\n```\n<｜DSML｜ invoke name="_i" string="true">probe</｜DSML｜ parameter><｜DSML｜ parameter name="path" string="true">x</｜DSML｜ parameter>\n```\nDone.';

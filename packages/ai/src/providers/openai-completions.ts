@@ -436,28 +436,34 @@ function findFirstTag(text: string, tags: readonly string[]): { index: number; t
 interface MarkdownQuoteState {
 	/** Inside a ``` fence. */
 	fence: boolean;
-	/** Inside a single-backtick code span (ends at a newline). */
+	/** Inside a single-backtick code span. It may cross a line break; a blank line ends it. */
 	inline: boolean;
 	/** Length of a backtick run that may continue in the next chunk. */
 	ticks: number;
+	/** The last character was a newline with only spaces or tabs after it, so another newline is a blank line. */
+	lineStart: boolean;
 }
 
 function closeBacktickRun(state: MarkdownQuoteState): MarkdownQuoteState {
 	if (state.ticks === 0) return state;
-	if (state.ticks >= 3 && !state.inline) return { fence: !state.fence, inline: false, ticks: 0 };
+	if (state.ticks >= 3 && !state.inline) return { ...state, fence: !state.fence, inline: false, ticks: 0 };
 	if (state.fence) return { ...state, ticks: 0 };
-	return { fence: false, inline: !state.inline, ticks: 0 };
+	return { ...state, fence: false, inline: !state.inline, ticks: 0 };
 }
 
 function advanceMarkdownQuoteState(state: MarkdownQuoteState, text: string): MarkdownQuoteState {
 	let next = state;
 	for (const char of text) {
 		if (char === "`") {
-			next = { ...next, ticks: next.ticks + 1 };
+			next = { ...next, ticks: next.ticks + 1, lineStart: false };
 			continue;
 		}
 		next = closeBacktickRun(next);
-		if (char === "\n" && next.inline) next = { ...next, inline: false };
+		if (char === "\n") {
+			// A blank line ends the paragraph, and an unclosed code span with it.
+			if (next.lineStart && next.inline) next = { ...next, inline: false };
+			next = { ...next, lineStart: true };
+		} else if (char !== " " && char !== "\t" && char !== "\r") next = { ...next, lineStart: false };
 	}
 	return next;
 }
@@ -1121,7 +1127,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 			let malformedVeniceCall = false;
 			// Markdown quote state of the text already emitted, so a marker inside a
 			// code span or fence is treated as a quoted example rather than a leak.
-			let veniceQuote: MarkdownQuoteState = { fence: false, inline: false, ticks: 0 };
+			let veniceQuote: MarkdownQuoteState = { fence: false, inline: false, ticks: 0, lineStart: true };
 			const emitVenice = (output: string): string => {
 				veniceQuote = advanceMarkdownQuoteState(veniceQuote, output);
 				return output;
