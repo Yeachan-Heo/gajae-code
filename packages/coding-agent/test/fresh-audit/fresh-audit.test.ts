@@ -4788,6 +4788,31 @@ describe("fresh-audit publication and sharing", () => {
 		expect(wire).not.toContain("Original user request(s), verbatim");
 	});
 
+	it("keeps an unsaved explicit source usable after a nested restart refusal", async () => {
+		const cwd = ctx.sessionManager.getCwd();
+		const manager = SessionManager.create(cwd, SessionManager.explicitDestination(path.join(cwd, "explicit")));
+		const { session } = await createLifecycleSession(cwd, ctx.session.settings, manager);
+		try {
+			await session.appendMessageForSession({
+				role: "user",
+				content: "Request before first turn",
+				timestamp: Date.now(),
+			});
+			const audit = await runFreshAudit(session, { runCritic: recordingRunner().runner });
+			const file = manager.getSessionFile()!;
+			expect(await Bun.file(file).exists()).toBe(false);
+			const refusal = await restartFromAuditArtifact(session, audit.artifact).catch((error: Error) => error.message);
+			session.agent.streamFn = createMockModel({ handler: { content: ["First reply"] } }).stream;
+			await session.prompt("Next ordinary turn");
+			await session.awaitSessionSettlement();
+			expect(await Bun.file(file).text()).toContain("First reply");
+			expect(refusal).toMatch(/saved session/i);
+			expect(manager.getAuditRecoveryCaptureLimit()).toBeUndefined();
+		} finally {
+			await session.dispose();
+		}
+	});
+
 	it("continues a seed-only bounded session in an explicit directory", async () => {
 		await submit();
 		const { session, sessionManager } = ctx;

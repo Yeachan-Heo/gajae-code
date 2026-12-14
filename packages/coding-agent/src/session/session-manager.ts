@@ -18263,9 +18263,16 @@ export class SessionManager {
 	}
 
 	/** Identify explicit sources outside the bounded recovery comparison. @internal */
-	getAuditRecoveryCaptureLimit(): "cold" | "oversized" | undefined {
+	getAuditRecoveryCaptureLimit(): "unsaved" | "cold" | "oversized" | undefined {
 		const file = this.#sessionFile;
 		if (this.destination.kind === "managed" || !file) return undefined;
+		// A new explicit session has a pathname before its first persisted turn.
+		if (
+			!this.#ensuredOnDisk &&
+			!this.#flushed &&
+			!this.#fileEntries.some(e => e.type === "message" && e.message.role === "assistant")
+		)
+			return "unsaved";
 		try {
 			const stat = this.#storage.statSync(file);
 			if (!stat.isFile) return undefined;

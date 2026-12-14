@@ -530,6 +530,7 @@ async function restartFromAuditExclusive(
 	if (!previousSessionFile) throw new Error(RESTART_REQUIRES_SAVED_SESSION);
 	const assertRecoveryCaptureSupported = () => {
 		const limit = source.getAuditRecoveryCaptureLimit();
+		if (limit === "unsaved") throw new Error(RESTART_REQUIRES_SAVED_SESSION);
 		if (limit) {
 			const reason = limit === "cold" ? "its history is cold" : "it exceeds the recovery capture size limit";
 			throw new Error(`Restart from audit is unavailable for this explicit transcript because ${reason}.`);
