@@ -2540,7 +2540,7 @@ describe("SDK secure-local provider setup controls", () => {
 		expect(await Bun.file(modelsPath).exists()).toBe(false);
 	});
 
-	it("reports persistent models.yml lock failures as unavailable and contention as busy without leaking paths", async () => {
+	it("reports persistent models.yml lock failures as settings_locked and contention as busy without leaking paths", async () => {
 		const operations = [
 			["provider.endpoint.set", { provider: "lm-studio", values: { baseUrl: "http://127.0.0.1:1/v1" } }],
 			["provider.preset.add", { presetId: "minimax", apiKey: "test-key-lock-distinction" }],
@@ -2560,7 +2560,7 @@ describe("SDK secure-local provider setup controls", () => {
 			restore.push(() => orphanSpy.mockRestore());
 			const orphanFailure = await controls.execute(operation, input).catch((error: unknown) => error);
 			expect(orphanFailure).toMatchObject({
-				code: "unavailable",
+				code: "settings_locked",
 				message:
 					"Model settings are locked by a process that didn't finish; retrying won't help until that lock is cleaned up.",
 			});
@@ -2587,7 +2587,7 @@ describe("SDK secure-local provider setup controls", () => {
 			restore.push(() => removalSpy.mockRestore());
 			const removalFailure = await controls.execute(operation, input).catch((error: unknown) => error);
 			expect(removalFailure).toMatchObject({
-				code: "unavailable",
+				code: "settings_locked",
 				message:
 					"Model settings are locked by a process that didn't finish; retrying won't help until that lock is cleaned up.",
 			});
