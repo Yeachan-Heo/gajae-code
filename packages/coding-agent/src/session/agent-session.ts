@@ -587,6 +587,7 @@ import {
 	type FileMentionMessage,
 	hasSkillImageLabels,
 	isExplicitUserSkillPrompt,
+	isSkillPromptEnvelope,
 	type PythonExecutionMessage,
 	prepareSkillPromptDetailsForPersistence,
 	readPendingDisplayTag,
@@ -17802,7 +17803,8 @@ export class AgentSession {
 				...internalOptions,
 				...(promptAdmissionFence && this.isStreaming ? { preflightSignal: promptAdmissionFence.signal } : {}),
 				...(promptAdmissionFence ? { promptPreflightGuard: assertPromptAdmission } : {}),
-				...(promptPrelude ? { promptPrelude } : {}),
+				// Programmatic invocations without a prompt prelude only enforce for SDK ingress.
+				promptPrelude: promptPrelude ?? { enforcePlanModeDecision: promptOptions.sdkRunToken !== undefined },
 			} as InternalCustomMessageOptions);
 		} catch (error) {
 			if (pendingDisplayTag) {
@@ -19692,7 +19694,7 @@ export class AgentSession {
 					skillTurnCompleted = true;
 					// Run acceptance released admission. Start the reminder before yielding
 					// to skill cleanup, where a successor could replace the last assistant turn.
-					if (options?.promptPrelude?.enforcePlanModeDecision ?? isExplicitUserSkillPrompt(message)) {
+					if (options?.promptPrelude?.enforcePlanModeDecision ?? isSkillPromptEnvelope(message)) {
 						this.#throwLatchedAppendRejection(undefined);
 						await this.#enforcePlanModeToolDecision();
 					}

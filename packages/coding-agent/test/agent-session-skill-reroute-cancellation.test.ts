@@ -12,7 +12,7 @@ import { readVisibleSkillActiveState } from "@gajae-code/coding-agent/hooks/skil
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { FallbackChainController } from "@gajae-code/coding-agent/session/fallback-chain-controller";
-import { createSkillPromptEnvelope } from "@gajae-code/coding-agent/session/messages";
+import { createSkillPromptEnvelope, isExplicitUserSkillPrompt } from "@gajae-code/coding-agent/session/messages";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import * as z from "zod/v4";
 import { createSdkRunCapability } from "../src/sdk/host/sdk-run-capability";
@@ -413,15 +413,15 @@ test.serial("preserves follow-up delivery options when an inline skill reroutes 
 	expect(resetFallbackBudget).toHaveBeenCalled();
 });
 
-function tuiSkillPrompt() {
+function tuiSkillPrompt(rewritten = false) {
 	return createSkillPromptEnvelope(
-		"Fixture skill body",
+		rewritten ? "Fixture skill body\nRewritten arguments" : "Fixture skill body",
 		{ name: "fixture-skill", path: "/tmp/fixture-skill/SKILL.md", lineCount: 1 },
-		true,
+		!rewritten,
 	);
 }
 
-for (const route of ["inline", "inlineFollowUp", "synthetic", "steer", "followUp"] as const) {
+for (const route of ["inline", "inlineFollowUp", "synthetic", "steer", "followUp", "rewritten"] as const) {
 	test.serial(`checks plan-mode decisions only for idle user skill turns: ${route}`, async () => {
 		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-skill-plan-mode-reroute-"));
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
@@ -461,7 +461,12 @@ for (const route of ["inline", "inlineFollowUp", "synthetic", "steer", "followUp
 		session.setPlanModeState({ enabled: true, planFilePath: path.join(tempDir, "plan.md") });
 		const resetFallbackBudget = vi.spyOn(FallbackChainController.prototype, "resetAttemptBudget");
 		const prompt = vi.spyOn(session, "prompt");
-		if (route === "steer" || route === "followUp") {
+		if (route === "rewritten") {
+			const envelope = tuiSkillPrompt(true);
+			expect(isExplicitUserSkillPrompt(envelope)).toBe(false);
+			await session.promptCustomMessage(envelope, { streamingBehavior: "steer" });
+			expect(prompt).toHaveBeenCalledTimes(1);
+		} else if (route === "steer" || route === "followUp") {
 			const envelope = tuiSkillPrompt();
 			// Observe the first idle skill-state read after the assistant finishes.
 			// A successor can enter during the async cleanup that follows this read.
