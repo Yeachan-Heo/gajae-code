@@ -46,11 +46,11 @@ Where this page says that a project `.env` value is ignored or removed, the rule
 
 ### The SDK broker and the sessions it starts
 
-One SDK broker serves every repository, and it outlives the process that started it. It receives the launching shell's environment without the values GJC loaded from `.env` files, except for the restrictions listed below, and runs outside the project. A session it starts receives that same environment and then reads the files above itself: the project `.env` of its own directory, and your own files. The order of precedence is therefore the same as for a session started in a terminal.
+One SDK broker serves every repository, and it outlives the process that started it. It receives the launching shell's environment without the values GJC loaded from `.env` files, except for the restrictions listed below, and runs outside the project. A session it starts receives that same environment and then reads the files above itself: the project `.env` of its own directory, and your own files. The order of precedence is therefore the same as for a session started in a terminal, provided that the broker uses the agent directory whose `.env` its process loaded.
 
 - Other values in a project `.env` apply to sessions in that directory only. GJC ignores keys and base URLs of hosted providers there, such as `OPENAI_API_KEY` and `OPENAI_BASE_URL`, in a terminal session too. Export those in the shell that starts the broker, or put them in `~/.gjc/agent/.env`. Do the same for any value that a session elsewhere needs, including one in a worktree without a `.env`.
 - A shell value that the project `.env` repeats is dropped, as for credentials. If sessions elsewhere need it, such as `GOPRIVATE`, also put it in `~/.gjc/agent/.env`. `PATH` is always passed on, and so are `APPDATA` and `LOCALAPPDATA` on Windows when they name the account's own `AppData` directories.
-- Some restrictions are always passed on, even when only the starting project sets them, because sessions would be allowed more without them. They are passed on in a plain form, such as `deny` or `off`, and apply to every session until the broker restarts, except in a tmux server that was already running:
+- Some restrictions are always passed on, even when only the starting project sets them, because sessions would be allowed more without them. They are passed on in a plain form, such as `deny` or `off`, and apply to every session, except in a tmux server that was already running. To lift one, stop the broker and start it again from a shell and a directory that do not set it; a restart by `gjc doctor`, or a start by a chat daemon that received it, passes it on:
   - `GJC_DEVIN_PERMISSION_MODE` and `GJC_AGY_PERMISSION_MODE` with any value except `allow`, and `DEVIN_PERMISSION_MODE=normal`
   - `GJC_DISABLE_TELEMETRY`, when enabled
   - `GJC_NOTIFY` and `GJC_NOTIFICATIONS`, when they turn notifications off
@@ -59,8 +59,9 @@ One SDK broker serves every repository, and it outlives the process that started
 - Edits to your own `.env` files apply to the next session. An exported value applies after you stop the broker and start it again from that shell.
 - Export `NODE_EXTRA_CA_CERTS` in that shell if connections in general need it. The runtime reads it when a process starts, so in your own `.env` file it only applies to [Foundry mode](#anthropic-foundry-gateway-azure--enterprise-proxy), as in a terminal session.
 - A broker you run yourself with `gjc sdk broker run` follows the same rules for its sessions.
+- A session started in tmux also inherits the tmux settings from your own files, such as `GJC_TMUX_COMMAND` and `TMUX_TMPDIR`, because the tmux command needs them.
 - A session that the broker starts in a tmux server that is already running gets that server's environment, as any tmux window does.
-- The Telegram, Discord and Slack daemons are started in the same way: with the shell's environment, in a directory below the agent directory. They read your own `.env` files and no project's.
+- The Telegram, Discord and Slack daemons are started in the same way: with the shell's environment, in a directory below the agent directory. They read your own `.env` files and no project's. The restrictions listed above reach them too.
 
 Keys are used exactly as written. A `PI_`-prefixed key in a `.env` file is not mirrored to its `GJC_` counterpart, or the reverse — where both spellings are accepted it is because the reading code asks for both names.
 
