@@ -20,6 +20,7 @@ import {
 } from "../src/gjc-runtime/session-state-sidecar";
 import { syncSkillActiveState } from "../src/skill-state/active-state";
 import { moveSessionToolRenderer } from "../src/tools/move-session";
+import * as workspaceConfine from "../src/tools/workspace-confine";
 
 function textContent(result: { content?: Array<{ type: string; text?: string }> }): string {
 	return (
@@ -930,6 +931,71 @@ describe("move_session tool (agent-invokable session rescope)", () => {
 				expect(sessionManager.getCwd()).toBe(repoB);
 				expect(sessionManager.isFilesystemConfined()).toBe(true);
 			} finally {
+				await session.dispose();
+			}
+		},
+		{ timeout: 15_000 },
+	);
+
+	it(
+		"reports a confined target swapped after its containment check the same way wherever the swap points",
+		async () => {
+			const tempDir = fs.realpathSync(
+				fs.mkdtempSync(path.join(os.tmpdir(), `gjc-move-session-${Snowflake.next()}-`)),
+			);
+			tempDirs.push(tempDir);
+			const cwdA = path.join(tempDir, "root");
+			const outside = path.join(tempDir, "outside-dir");
+			fs.mkdirSync(outside, { recursive: true });
+			fs.mkdirSync(cwdA, { recursive: true });
+			const sessionManager = SessionManager.create(
+				cwdA,
+				SessionManager.managedDestination(cwdA, tempDir),
+				undefined,
+				undefined,
+				true,
+			);
+			const { session } = await makeSession(cwdA, sessionManager, { toolNames: ["move_session"] });
+			const realCheck = workspaceConfine.directoryEscapesWorkspace;
+			let swapTo: string | undefined;
+			// Pass the containment check on a real in-root directory, then swap it for a
+			// symlink, as a sandboxed background job racing the tool would.
+			const check = spyOn(workspaceConfine, "directoryEscapesWorkspace").mockImplementation(
+				async (root, candidate) => {
+					const escapes = await realCheck(root, candidate);
+					if (swapTo !== undefined) {
+						fs.rmSync(candidate, { recursive: true, force: true });
+						fs.symlinkSync(swapTo, candidate);
+						swapTo = undefined;
+					}
+					return escapes;
+				},
+			);
+			try {
+				const moveTool = session.getToolByName("move_session")!;
+				const messages: string[] = [];
+				for (const [name, target] of [
+					["to-outside", outside],
+					["to-missing", path.join(tempDir, "missing-dir")],
+				] as const) {
+					fs.mkdirSync(path.join(cwdA, "swapped"));
+					swapTo = target;
+					messages.push(
+						await moveTool.execute(`move-swap-${name}`, { path: "swapped" }).then(
+							() => "moved",
+							error => String((error as Error)?.message ?? error),
+						),
+					);
+					fs.rmSync(path.join(cwdA, "swapped"), { force: true });
+				}
+				expect(messages[0]).not.toContain(outside);
+				expect(messages[0]).toBe(messages[1]);
+				expect(messages[0]).toBe(
+					"Cannot rescope the confined session to swapped: it is not an accessible directory beneath the session root.",
+				);
+				expect(sessionManager.getCwd()).toBe(cwdA);
+			} finally {
+				check.mockRestore();
 				await session.dispose();
 			}
 		},
