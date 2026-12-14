@@ -186,18 +186,67 @@ function hasNewerDurableMutation(configPath: string, settingPath: string, revisi
 const WINDOWS_RENAME_BACKOFF_MS = [10, 25, 50, 100, 200] as const;
 const WINDOWS_SHARING_VIOLATION_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
 
+/** Asks that outlast the moment a save keeps a second name on the file it publishes. */
+const REALPATH_CONFIRMATION_BUDGET = 128;
+
 function canonicalConfigPath(configPath: string): string {
 	const resolved = path.normalize(path.resolve(configPath));
+	// Follow a symlinked config (e.g. `.gjc/config.yml` -> `../shared/config.yml`)
+	// so read, identity capture, and the native exact exchange all operate on the
+	// real target consistently: the native replacement opens the destination with
+	// no-follow semantics and would reject the symlink entry itself. An absent or
+	// dangling path falls back to the normalized path (first-time creation still
+	// publishes through the no-replace path).
+	//
+	// realpath answers through the opened file. While another save replaces the file
+	// it can answer one of that save's temporary names, or fail as if the file were
+	// absent, and this operation would then read, lock and compare a path that is
+	// about to be deleted and fail as retargeted. An answer is therefore taken only
+	// once it names the file the path leads to; until then the question is repeated.
+	// A spent budget returns the answer unchecked, which is what a bare realpath gives.
+	for (let attempt = 0; ; attempt++) {
+		let answer: string;
+		try {
+			answer = fsSync.realpathSync(resolved);
+		} catch (error) {
+			const absentNow = (error as NodeJS.ErrnoException).code === "ENOENT";
+			if (absentNow && attempt < REALPATH_CONFIRMATION_BUDGET && fsSync.existsSync(resolved)) continue;
+			return resolveDanglingSymlink(resolved);
+		}
+		if (attempt >= REALPATH_CONFIRMATION_BUDGET || realpathAnswerIsConfirmed(resolved, answer)) return answer;
+	}
+}
+
+/**
+ * Whether a realpath answer names the file `resolved` leads to and no other name
+ * does. The name asked, in its real directory, is that by definition. Any other
+ * answer must be the one link of the file the path reaches: a replaced file sits
+ * under a temporary name with another inode, and the replacing file keeps its
+ * staging name as a second link until the save has cleaned up.
+ */
+function realpathAnswerIsConfirmed(resolved: string, answer: string): boolean {
+	if (answer === resolved) return true;
 	try {
-		// Follow a symlinked config (e.g. `.gjc/config.yml` -> `../shared/config.yml`)
-		// so read, identity capture, and the native exact exchange all operate on the
-		// real target consistently: the native replacement opens the destination with
-		// no-follow semantics and would reject the symlink entry itself. An absent or
-		// dangling path falls back to the normalized path (first-time creation still
-		// publishes through the no-replace path).
-		return fsSync.realpathSync(resolved);
+		if (answer === path.join(fsSync.realpathSync(path.dirname(resolved)), path.basename(resolved))) return true;
 	} catch {
-		return resolveDanglingSymlink(resolved);
+		// A directory that cannot be opened still lets the file be compared below.
+	}
+	try {
+		// Read in turn, the answer first and last: a link that is being removed can
+		// still open for an instant after the file's link count has dropped to one.
+		const named = fsSync.lstatSync(answer, { bigint: true });
+		const reached = fsSync.statSync(resolved, { bigint: true });
+		const still = fsSync.lstatSync(answer, { bigint: true });
+		return (
+			named.nlink === 1n &&
+			still.nlink === 1n &&
+			named.dev === reached.dev &&
+			named.ino === reached.ino &&
+			still.dev === reached.dev &&
+			still.ino === reached.ino
+		);
+	} catch {
+		return false;
 	}
 }
 
