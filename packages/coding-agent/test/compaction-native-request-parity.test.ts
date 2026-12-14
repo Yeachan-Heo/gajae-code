@@ -20,10 +20,10 @@
  * the SDK wiring) and every request is read at the HTTP boundary.
  */
 import { afterEach, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
-import * as fs from "node:fs";
+import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { gunzipSync } from "node:zlib";
+import * as zlib from "node:zlib";
 import type { AgentMessage } from "@gajae-code/agent-core/types";
 import { Effort, type Model } from "@gajae-code/ai";
 import { isThinkingPrefixInvalidated } from "@gajae-code/ai/core";
@@ -149,7 +149,7 @@ function compactionReply(): Response {
 
 function decodeBody(raw: RequestInit["body"]): WireBody {
 	const bytes = typeof raw === "string" ? new TextEncoder().encode(raw) : (raw as Uint8Array);
-	const decoded = bytes[0] === 0x1f && bytes[1] === 0x8b ? gunzipSync(bytes) : bytes;
+	const decoded = bytes[0] === 0x1f && bytes[1] === 0x8b ? zlib.gunzipSync(bytes) : bytes;
 	return JSON.parse(new TextDecoder().decode(decoded)) as WireBody;
 }
 
@@ -185,8 +185,7 @@ describe("native compaction request equals the ordinary turn of the same session
 
 	beforeEach(async () => {
 		dir = path.join(os.tmpdir(), `native-parity-${Snowflake.next()}`);
-		fs.mkdirSync(dir, { recursive: true });
-		fs.writeFileSync(path.join(dir, "notes.txt"), "alpha\nbeta\n");
+		await Bun.write(path.join(dir, "notes.txt"), "alpha\nbeta\n");
 		authStorage = await AuthStorage.create(path.join(dir, "auth.db"));
 		await authStorage.set("anthropic", [{ type: "api_key", key: "sk-ant-api03-native-parity-test-key" }]);
 		modelRegistry = new ModelRegistry(authStorage, path.join(dir, "models.yml"));
@@ -210,7 +209,7 @@ describe("native compaction request equals the ordinary turn of the same session
 		vi.restoreAllMocks();
 		for (const session of sessions.splice(0)) await session.dispose();
 		authStorage.close();
-		fs.rmSync(dir, { recursive: true, force: true });
+		await fs.rm(dir, { recursive: true, force: true });
 	});
 
 	async function openSession(
