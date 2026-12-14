@@ -96,28 +96,50 @@ export function validateSelection(
 	}
 }
 
-function reportChanges(seed: Catalog, generated: Catalog, endpointRows: EndpointRow[]): void {
-	const sources = Map.groupBy(endpointRows, row => row.key);
+type SourceRates = Partial<Record<keyof ModelCost, unknown>>;
+
+// Match the catalog's first-source precedence before comparing normalized prices.
+export function selectionRates(
+	modelsDev: Model[],
+	raw: Map<Model, ModelsDevModel>,
+	discovered: Model[],
+	endpointRows: EndpointRow[],
+): Map<string, SourceRates> {
+	const rates = new Map<string, SourceRates>();
+	for (const model of modelsDev) {
+		const key = keyOf(model);
+		if (rates.has(key)) continue;
+		const source = raw.get(model);
+		const { input, output, cache_read: cacheRead, cache_write: cacheWrite } = source?.cost ?? {};
+		// Static appendModels entries already carry their own prices.
+		rates.set(key, source ? { input, output, cacheRead, cacheWrite } : model.cost);
+	}
+	const endpoints = Map.groupBy(endpointRows, row => row.key);
+	for (const model of discovered) {
+		const key = keyOf(model);
+		if (rates.has(key)) continue;
+		const rows = endpoints.get(key);
+		rates.set(key, rows?.length === 1 ? rows[0] : {});
+	}
+	return rates;
+}
+
+function reportChanges(seed: Catalog, generated: Catalog, rates: Map<string, SourceRates>): void {
 	for (const [provider, models] of Object.entries(seed)) {
 		for (const [id, before] of Object.entries(models)) {
-			let after = generated[provider]?.[id];
+			const after = generated[provider]?.[id];
 			if (!after) continue;
-			// Runtime discovery can keep a bundled price when a provider explicitly reports zero.
-			// Compare against that zero without changing the generated row or runtime policy.
-			const rows = sources.get(`${provider}/${id}`);
-			if (rows?.length === 1) {
-				const cost = { ...after.cost };
-				if (toNumber(rows[0].input) === 0) cost.input = 0;
-				if (toNumber(rows[0].output) === 0) cost.output = 0;
-				after = { ...after, cost };
-			}
+			const source = rates.get(`${provider}/${id}`) ?? after.cost;
 			const fields = Object.keys({ ...before, ...after }) as (keyof Model)[];
 			const changes = fields.flatMap(field => {
-				if (Bun.deepEquals(before[field], after[field])) return [];
-				if (field !== "cost") return [field];
-				return (Object.keys(after.cost) as (keyof ModelCost)[])
-					.filter(rate => before.cost[rate] !== after.cost[rate])
-					.map(rate => `cost.${rate} ${before.cost[rate]} -> ${after.cost[rate]}`);
+				if (field !== "cost") return Bun.deepEquals(before[field], after[field]) ? [] : [field];
+				return (Object.keys(after.cost) as (keyof ModelCost)[]).flatMap(rate => {
+					const price = toNumber(source[rate]);
+					if (!validPrice(price)) return [];
+					// Discovery may replace an explicit zero with the bundled price.
+					const next = price === 0 ? 0 : after.cost[rate];
+					return before.cost[rate] === next ? [] : [`cost.${rate} ${before.cost[rate]} -> ${next}`];
+				});
 			});
 			if (changes.length) console.log(`Kept ${provider}/${id} (would change: ${changes.join(", ")})`);
 		}
@@ -135,7 +157,7 @@ export function renderSelection(
 	text: string,
 	generated: Catalog,
 	keys: Set<string>,
-	endpointRows: EndpointRow[] = [],
+	rates: Map<string, SourceRates> = new Map(),
 ): string {
 	const seed: Catalog = JSON.parse(text);
 	const additions = new Map<string, Record<string, Model>>();
@@ -161,7 +183,7 @@ export function renderSelection(
 		additions.set(provider, rows);
 	}
 
-	reportChanges(seed, generated, endpointRows);
+	reportChanges(seed, generated, rates);
 	if (!additions.size) return text;
 	const root = parseTree(text);
 	if (root?.type !== "object") throw new Error("Expected a catalog object");

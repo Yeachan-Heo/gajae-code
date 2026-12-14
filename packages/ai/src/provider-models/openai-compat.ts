@@ -1077,6 +1077,8 @@ export function ollamaModelManagerOptions(config?: OllamaModelManagerConfig): Mo
 export interface CatalogRow {
 	input: unknown;
 	output: unknown;
+	cacheRead?: unknown;
+	cacheWrite?: unknown;
 	contextWindow: unknown;
 	maxTokens: unknown;
 }
@@ -1110,6 +1112,8 @@ export function openrouterModelManagerOptions(
 					config?.onCatalogRow?.(model.id, {
 						input: pricing?.prompt,
 						output: pricing?.completion,
+						cacheRead: pricing?.input_cache_read,
+						cacheWrite: pricing?.input_cache_write,
 						contextWindow: model.contextWindow,
 						maxTokens: model.maxTokens,
 					});
@@ -1222,16 +1226,16 @@ function getZenMuxPricingValue(pricings: Record<string, unknown> | undefined, ke
 	return undefined;
 }
 
-function getZenMuxCacheWritePrice(pricings: Record<string, unknown> | undefined): number {
-	const oneHour = getZenMuxPricingValue(pricings, "input_cache_write_1_h") ?? 0;
-	if (oneHour > 0) {
+function getZenMuxCacheWritePrice(pricings: Record<string, unknown> | undefined): number | undefined {
+	const oneHour = getZenMuxPricingValue(pricings, "input_cache_write_1_h");
+	if (oneHour !== undefined && oneHour > 0) {
 		return oneHour;
 	}
-	const fiveMinute = getZenMuxPricingValue(pricings, "input_cache_write_5_min") ?? 0;
-	if (fiveMinute > 0) {
+	const fiveMinute = getZenMuxPricingValue(pricings, "input_cache_write_5_min");
+	if (fiveMinute !== undefined && fiveMinute > 0) {
 		return fiveMinute;
 	}
-	return getZenMuxPricingValue(pricings, "input_cache_write") ?? 0;
+	return getZenMuxPricingValue(pricings, "input_cache_write") ?? (oneHour === 0 || fiveMinute === 0 ? 0 : undefined);
 }
 
 // ---------------------------------------------------------------------------
@@ -1262,7 +1266,16 @@ export function zenmuxModelManagerOptions(config?: ZenMuxModelManagerConfig): Mo
 						const output = getZenMuxPricingValue(pricings, "completion");
 						const contextWindow = toPositiveNumber(entry.context_length, defaults.contextWindow);
 						const maxTokens = toPositiveNumber(entry.max_completion_tokens, defaults.maxTokens);
-						config?.onCatalogRow?.(defaults.id, { input, output, contextWindow, maxTokens });
+						const cacheRead = getZenMuxPricingValue(pricings, "input_cache_read");
+						const cacheWrite = getZenMuxCacheWritePrice(pricings);
+						config?.onCatalogRow?.(defaults.id, {
+							input,
+							output,
+							cacheRead,
+							cacheWrite,
+							contextWindow,
+							maxTokens,
+						});
 						const capabilities = isRecord(entry.capabilities) ? entry.capabilities : undefined;
 						const isAnthropicModel = isZenMuxAnthropicModel(entry, defaults.id);
 						return {
@@ -1275,8 +1288,8 @@ export function zenmuxModelManagerOptions(config?: ZenMuxModelManagerConfig): Mo
 							cost: {
 								input: input ?? 0,
 								output: output ?? 0,
-								cacheRead: getZenMuxPricingValue(pricings, "input_cache_read") ?? 0,
-								cacheWrite: getZenMuxCacheWritePrice(pricings),
+								cacheRead: cacheRead ?? 0,
+								cacheWrite: cacheWrite ?? 0,
 							},
 							contextWindow,
 							maxTokens,
@@ -1452,6 +1465,8 @@ export function kiloModelManagerOptions(config?: KiloModelManagerConfig): ModelM
 					config?.onCatalogRow?.(defaults.id, {
 						input: pricing?.prompt,
 						output: pricing?.completion,
+						cacheRead: pricing?.input_cache_read,
+						cacheWrite: pricing?.input_cache_write,
 						contextWindow,
 						maxTokens,
 					});
@@ -1548,6 +1563,8 @@ export function vercelAiGatewayModelManagerOptions(
 					config?.onCatalogRow?.(model.id, {
 						input: pricing?.input,
 						output: pricing?.output,
+						cacheRead: pricing?.input_cache_read,
+						cacheWrite: pricing?.input_cache_write,
 						contextWindow: model.contextWindow,
 						maxTokens: model.maxTokens,
 					});

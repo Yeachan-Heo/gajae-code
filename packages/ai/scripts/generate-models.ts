@@ -48,6 +48,7 @@ import {
 	parseModelSelection,
 	renderSelection,
 	selectionDescriptors,
+	selectionRates,
 	validateSelection,
 } from "./selected-models";
 
@@ -979,9 +980,9 @@ export async function generateModels(args: string[], catalogPath = path.join(pac
 	const text = await Bun.file(catalogPath).text();
 	const prevModelsJson: Catalog = JSON.parse(text);
 	// Fetch models from dynamic sources
-	const raw = only ? new Map<Model, ModelsDevModel>() : undefined;
+	const raw = new Map<Model, ModelsDevModel>();
 	const endpointRows: EndpointRow[] = [];
-	const modelsDevModels = await loadModelsDevData(raw);
+	const modelsDevModels = await loadModelsDevData(only && raw);
 	// In selected mode, never look up credentials for unrelated providers or for keys already supplied by models.dev.
 	const pending = new Set(only);
 	if (only) {
@@ -1013,7 +1014,7 @@ export async function generateModels(args: string[], catalogPath = path.join(pac
 		console.log(`Added ${codexModels.length} models from OpenAI code discovery`);
 		allModels.push(...codexModels);
 	}
-	if (only && raw) {
+	if (only) {
 		validateSelection(only, raw, modelsDevModels, catalogProviderModels, endpointRows);
 	}
 
@@ -1080,15 +1081,8 @@ export async function generateModels(args: string[], catalogPath = path.join(pac
 	}
 
 	if (only) {
-		// An endpoint may also list a key already supplied by the higher-priority models.dev source.
-		const endpointKeys = new Set(catalogProviderModels.map(keyOf));
-		for (const model of modelsDevModels) endpointKeys.delete(keyOf(model));
-		const output = renderSelection(
-			text,
-			providers,
-			only,
-			endpointRows.filter(row => endpointKeys.has(row.key)),
-		);
+		const rates = selectionRates(modelsDevModels, raw, catalogProviderModels, endpointRows);
+		const output = renderSelection(text, providers, only, rates);
 		if (output === text) {
 			console.log("No new models selected.");
 			return;

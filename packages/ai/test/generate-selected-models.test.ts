@@ -265,6 +265,41 @@ describe("generate-models --only", () => {
 		expect(catalog.openai.good.id).toBe("good");
 	});
 
+	it("reports only supplied rates for unselected models.dev and endpoint rows", async () => {
+		await using dir = await TempDir.create();
+		const file = dir.join("models.json");
+		const paid = { ...row("groq", "old"), cost: { input: 2, output: 8, cacheRead: 1, cacheWrite: 3 } };
+		const original = JSON.stringify({
+			groq: { old: paid },
+			openrouter: { old: { ...paid, provider: "openrouter" }, "vendor/new": row("openrouter", "vendor/new") },
+		});
+		await Bun.write(file, original);
+		vi.spyOn(globalThis, "fetch")
+			.mockResolvedValueOnce(
+				Response.json({ groq: { models: { old: { ...entry, cost: { output: 0, cache_read: 0 } } } } }),
+			)
+			.mockResolvedValueOnce(
+				Response.json({
+					data: [
+						{ ...routerEntry, pricing: { prompt: "0", completion: "0" } },
+						{ ...routerEntry, id: "old", pricing: { prompt: "0", input_cache_write: "0.000005" } },
+					],
+				}),
+			);
+		const log = vi.spyOn(console, "log").mockImplementation(() => {});
+		await generateModels(["--only", "openrouter/vendor/new"], file);
+		const report = (key: string) => log.mock.calls.flat().find(line => String(line).startsWith(`Kept ${key} `));
+		const groq = report("groq/old");
+		expect(groq).toContain("cost.output 8 -> 0");
+		expect(groq).toContain("cost.cacheRead 1 -> 0");
+		expect(groq).not.toMatch(/cost\.(input|cacheWrite)/);
+		const router = report("openrouter/old");
+		expect(router).toContain("cost.input 2 -> 0");
+		expect(router).toContain("cost.cacheWrite 3 -> 5");
+		expect(router).not.toMatch(/cost\.(output|cacheRead)/);
+		expect(await Bun.file(file).text()).toBe(original);
+	});
+
 	it("reports explicit free endpoint rates without changing an existing paid row", async () => {
 		await using dir = await TempDir.create();
 		const file = dir.join("models.json");
