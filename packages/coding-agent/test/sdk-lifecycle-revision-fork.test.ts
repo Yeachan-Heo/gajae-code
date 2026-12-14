@@ -2,7 +2,7 @@ import { describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { TempDir } from "@gajae-code/utils";
-import { openLifecycleSessionManager } from "../src/commands/sdk";
+import { CONFINE_LIFECYCLE_HOST_ERROR, openLifecycleSessionManager } from "../src/commands/sdk";
 import {
 	Broker,
 	lifecycleTargetForTest,
@@ -41,9 +41,15 @@ type ForkFixture = {
 	snapshot: CapturedSessionTranscriptSnapshot;
 };
 
-async function forkFixture(cwd: string): Promise<ForkFixture> {
+async function forkFixture(cwd: string, confined = false): Promise<ForkFixture> {
 	const agentDir = path.join(cwd, "agent");
-	const source = SessionManager.create(cwd, SessionManager.managedDestination(cwd, agentDir));
+	const source = SessionManager.create(
+		cwd,
+		SessionManager.managedDestination(cwd, agentDir),
+		undefined,
+		undefined,
+		confined,
+	);
 	let rootId: string;
 	let selectedId: string;
 	let currentId: string;
@@ -668,6 +674,42 @@ describe("SDK lifecycle fork selection", () => {
 			expect(() => readSessionLifecycleLaunchRequest("null")).toThrow("GJC_SDK_LIFECYCLE_REQUEST is invalid.");
 			expect(await Bun.file(fixture.file).bytes()).toEqual(fixture.bytes);
 		} finally {
+			fixture.snapshot.close();
+		}
+	});
+
+	it("refuses to resume or fork a confined transcript before opening it", async () => {
+		using root = TempDir.createSync("gjc-sdk-confined-lifecycle-");
+		const fixture = await forkFixture(root.path(), true);
+		const fork = spyOn(SessionManager, "forkFromCaptured");
+		const open = spyOn(SessionManager, "openExistingStrict");
+		try {
+			const forkRequest = launchRequest(fixture, fixture.selectedId);
+			const identity = forkRequest.sourceSessionIdentity!;
+			const resumeRequest: SessionLifecycleLaunchRequest = {
+				operation: "session.resume",
+				sessionId: fixture.snapshot.identity.sessionId,
+				cwd: fixture.cwd,
+				stateRoot: forkRequest.stateRoot,
+				...deriveLifecycleDeadlines(Date.now(), 4_000),
+				sessionPath: fixture.file,
+				sessionIdentity: identity,
+			};
+			for (const request of [forkRequest, resumeRequest]) {
+				const parsed = readSessionLifecycleLaunchRequest(JSON.stringify(request));
+				await expect(openLifecycleSessionManager(parsed, fixture.cwd, fixture.agentDir)).rejects.toThrow(
+					CONFINE_LIFECYCLE_HOST_ERROR,
+				);
+			}
+			expect(fork).not.toHaveBeenCalled();
+			expect(open).not.toHaveBeenCalled();
+			expect((await fs.readdir(path.dirname(fixture.file))).filter(name => name.endsWith(".jsonl"))).toEqual([
+				path.basename(fixture.file),
+			]);
+			expect(await Bun.file(fixture.file).bytes()).toEqual(fixture.bytes);
+		} finally {
+			open.mockRestore();
+			fork.mockRestore();
 			fixture.snapshot.close();
 		}
 	});

@@ -25226,8 +25226,20 @@ export class SessionManager {
 		const captured = SessionManager.captureTranscriptStrict(filePath, storage);
 		if (captured.kind !== "captured") return undefined;
 		try {
+			return SessionManager.inspectCapturedTranscriptScope(captured.snapshot);
+		} finally {
+			captured.snapshot.close();
+		}
+	}
+
+	/**
+	 * Read the filesystem scope recorded in a captured transcript's header, decoding
+	 * only its first line. Returns `undefined` when the header is malformed.
+	 */
+	static inspectCapturedTranscriptScope(snapshot: TranscriptSnapshotHandle): { confined: boolean } | undefined {
+		try {
 			let header: unknown;
-			captured.snapshot.forEachLine(line => {
+			snapshot.forEachLine(line => {
 				header = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(line));
 				return false;
 			});
@@ -25235,8 +25247,6 @@ export class SessionManager {
 			return { confined: isConfinedScope(header) };
 		} catch {
 			return undefined;
-		} finally {
-			captured.snapshot.close();
 		}
 	}
 

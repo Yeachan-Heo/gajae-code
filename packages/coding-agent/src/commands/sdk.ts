@@ -484,6 +484,15 @@ type OwnedMcpConfigDirectory = {
 	snapshot?: NativeDirectoryTreeSnapshot;
 };
 
+/**
+ * A session host (the SDK broker's, which also serves `gjc acp`) refuses a confined
+ * transcript: it loads the root's project settings and `.env`, which the model can
+ * write, and its clients open paths by name outside the sandbox. Confined sessions
+ * resume only through `gjc --confine`.
+ */
+export const CONFINE_LIFECYCLE_HOST_ERROR =
+	"A confined session cannot be resumed or forked by a session host (SDK or ACP); resume it with `gjc --confine --resume`.";
+
 /** Opens lifecycle-authorized history; prompt edits use the live session.revise path. */
 export async function openLifecycleSessionManager(
 	request: SessionLifecycleLaunchRequest,
@@ -521,6 +530,9 @@ export async function openLifecycleSessionManager(
 			}
 		} else {
 			const snapshot = await captureLifecycleTranscript(request, cwd, agentDir, migrationPolicy);
+			// Refused before the open or fork claims, migrates, or copies the transcript.
+			if (SessionManager.inspectCapturedTranscriptScope(snapshot)?.confined)
+				throw new Error(CONFINE_LIFECYCLE_HOST_ERROR);
 			if (request.operation === "session.resume") {
 				const opened = await SessionManager.openExistingStrict(
 					snapshot.identity,
@@ -535,7 +547,6 @@ export async function openLifecycleSessionManager(
 				sessionManager = opened.manager;
 				await revalidateLifecycleTranscript(snapshot.identity);
 			} else {
-				// forkFromCaptured inherits the source's confinement from the captured header.
 				const forked = await SessionManager.forkFromCaptured(
 					snapshot,
 					cwd,
@@ -550,6 +561,8 @@ export async function openLifecycleSessionManager(
 				sessionManager = forked.manager;
 			}
 		}
+		// Backstop for the header check above: the opened manager is authoritative.
+		if (sessionManager?.isFilesystemConfined()) throw new Error(CONFINE_LIFECYCLE_HOST_ERROR);
 		result = { parsed, sessionManager };
 	} catch (error) {
 		operationError = error;
