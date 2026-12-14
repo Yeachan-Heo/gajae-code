@@ -255,7 +255,7 @@ test("accepts textless staged-image prompts and rejects empty, invalid, or mixed
 		input: { text: "  ", stagedImages },
 	});
 	expect(accepted).toEqual({ id: prompt.id, ok: true, result: "prompted" });
-	expect(calls).toEqual([["  ", undefined, undefined, stagedImages]]);
+	expect(calls).toEqual([["  ", undefined, undefined, stagedImages, false]]);
 
 	for (const invalidStagedImages of [
 		[],

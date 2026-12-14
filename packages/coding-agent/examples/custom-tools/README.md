@@ -1,36 +1,68 @@
 # Custom Tools Examples
 
-Example custom tools for gjc-coding-agent.
-
-## Examples
-
-Each example uses the `subdirectory/index.ts` structure required for tool discovery.
-
-### hello/
-
-Minimal example showing the basic structure of a custom tool.
+Copying a factory to `~/.gjc/agent/tools/` or `<project>/.gjc/tools/` does not
+register it in a new `gjc` or SDK session. The CLI's `--tools` flag selects
+built-in tools. To make a custom tool available in `gjc`, declare it in a
+[GJC plugin bundle](../../../../docs/gjc-plugins.md#manifest-gajae-pluginjson)
+and [install the bundle](../../../../docs/gjc-plugins.md#installation).
 
 ## Usage
 
-GJC discovers custom tools from `tools/<name>/index.ts` in its config directories. Copy the example folder into one of them:
+To call a tool directly from the SDK without a model, run
+`bun add @gajae-code/coding-agent` in an empty directory. Save this factory as
+`probe.ts`.
 
-```bash
-# All projects
-mkdir -p ~/.gjc/agent/tools && cp -r hello ~/.gjc/agent/tools/
+```typescript
+import type { CustomToolFactory } from "@gajae-code/coding-agent";
 
-# Current project only
-mkdir -p .gjc/tools && cp -r hello .gjc/tools/
+const probe: CustomToolFactory = pi => ({
+	name: "probe",
+	label: "Probe",
+	description: "Return a fixed reply",
+	parameters: pi.zod.object({}),
+	async execute() {
+		return { content: [{ type: "text", text: "ok-probe" }] };
+	},
+});
+
+export default probe;
 ```
 
-Then in gjc:
+`loadCustomTools` imports and runs the factories at the paths you supply, so
+only load files you trust. It returns records containing each tool and its
+source path. Pass the `.tool` values to `createAgentSession` to register them.
+Save this as `run.ts` next to `probe.ts`.
 
+```typescript
+import { BUILTIN_TOOLS, createAgentSession } from "@gajae-code/coding-agent";
+import { loadCustomTools } from "@gajae-code/coding-agent/extensibility/custom-tools";
+
+const cwd = process.cwd();
+const paths = [{ path: "./probe.ts" }];
+const { tools, errors } = await loadCustomTools(paths, cwd, Object.keys(BUILTIN_TOOLS));
+if (errors.length) throw new Error(errors.map(e => e.error).join("\n"));
+
+const { session } = await createAgentSession({ cwd, customTools: tools.map(t => t.tool) });
+try {
+	const probe = session.getToolForExecution("probe");
+	if (!probe || !session.getActiveToolNames().includes("probe")) {
+		throw new Error("Probe is unavailable");
+	}
+	const { content } = await probe.execute("probe-1", {});
+	if (content[0]?.type === "text") process.stdout.write(`${content[0].text}\n`);
+} finally {
+	await session.dispose();
+}
 ```
-> greet Alice with the hello tool
-```
+
+Run `bun run.ts` from that directory. It prints `ok-probe`. Only this session
+receives the tool.
 
 ## Writing Custom Tools
 
-See [docs/codegraph-custom-tool.md](../../../../docs/codegraph-custom-tool.md#2-add-the-custom-tool) for how tools are discovered and loaded.
+See [hello/index.ts](hello/index.ts) for a tool that takes a name, or the
+[CodeGraph guide](../../../../docs/codegraph-custom-tool.md#2-add-the-custom-tool)
+for a factory that calls a local CLI.
 
 ### Key Points
 

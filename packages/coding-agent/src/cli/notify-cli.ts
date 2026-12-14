@@ -983,7 +983,9 @@ ${chalk.bold("Examples:")}
   ${APP_NAME} notify activate-thread --session-id 01J...
 
 ${chalk.bold("Threaded Mode:")}
-  GJC uses Telegram private-chat topics for coordinator/lifecycle sessions only. Setup verifies the bot
+  With Threaded Mode enabled on the bot and Telegram notifications configured and active,
+  each session can have its own private-chat topic.
+  This includes ordinary interactive sessions. Setup verifies the bot
   capability via getMe.has_topics_enabled. Enable Threaded Mode in @BotFather > Bot Settings
   > Threads Settings; bots cannot toggle it through the Bot API. If Telegram refuses topic
   creation at runtime, GJC delivers flat to the paired private chat with outbound notifications

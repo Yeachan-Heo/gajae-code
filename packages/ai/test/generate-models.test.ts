@@ -31,6 +31,18 @@ describe("injectCodexGpt6Models", () => {
 
 		expect(models).toEqual([
 			expect.objectContaining({
+				id: "gpt-6.3-astra",
+				name: "GPT-6.3 Astra",
+				api: "openai-codex-responses",
+				provider: "openai-codex",
+				reasoning: true,
+				input: ["text", "image"],
+				contextWindow: UNK_CONTEXT_WINDOW,
+				maxTokens: UNK_MAX_TOKENS,
+				preferWebsockets: true,
+				priority: 1,
+			}),
+			expect.objectContaining({
 				id: "gpt-6.2-astra",
 				name: "GPT-6.2 Astra",
 				api: "openai-codex-responses",
@@ -40,7 +52,6 @@ describe("injectCodexGpt6Models", () => {
 				contextWindow: UNK_CONTEXT_WINDOW,
 				maxTokens: UNK_MAX_TOKENS,
 				preferWebsockets: true,
-				priority: 1,
 			}),
 			expect.objectContaining({
 				id: "gpt-6.2-sol",
@@ -110,6 +121,8 @@ describe("injectCodexGpt6Models", () => {
 			}),
 		]);
 		expect(models.filter(model => model.id === "gpt-6.2-astra")).toHaveLength(1);
+		expect(models.filter(model => model.id === "gpt-6.3-astra")).toHaveLength(1);
+		expect(models.find(model => model.id === "gpt-6.2-astra")).not.toHaveProperty("priority");
 		expect(models.filter(model => model.id === "gpt-6.2-sol")).toHaveLength(1);
 		expect(models.find(model => model.id === "gpt-6.2-sol")).not.toHaveProperty("priority");
 		expect(models.find(model => model.id === "gpt-6-astra")).not.toHaveProperty("priority");
@@ -169,6 +182,9 @@ describe("applyUltrafastTierModelPolicies", () => {
 			model("openai-codex", "gpt-6.2-sol"),
 			model("opencode-zen", "gpt-6.2-astra"),
 			model("openrouter", "openai/gpt-6.2-sol"),
+			model("openai", "gpt-6.3-astra"),
+			model("openai-codex", "gpt-6.3-astra"),
+			model("opencode-zen", "gpt-6.3-astra"),
 		];
 		models[2]!.compat = { ...models[2]!.compat, supportsServiceTier: true };
 		models[3]!.compat = { ...models[3]!.compat, supportsServiceTier: true };
@@ -185,6 +201,9 @@ describe("applyUltrafastTierModelPolicies", () => {
 		expect(models[6]?.compat).toEqual({ supportsReasoningEffort: true, supportsUltrafastTier: true });
 		expect(models[7]?.compat).toEqual({ supportsReasoningEffort: true, supportsUltrafastTier: true });
 		expect(models[8]?.compat).toEqual({ supportsReasoningEffort: true });
+		for (const astra63 of models.slice(9)) {
+			expect(astra63.compat).toEqual({ supportsReasoningEffort: true });
+		}
 	});
 
 	it("does not infer ultrafast support for GPT-5.6 models", () => {

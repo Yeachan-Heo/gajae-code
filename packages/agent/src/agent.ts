@@ -606,6 +606,7 @@ export class Agent {
 	#onBeforeYield?: () => Promise<void> | void;
 	#stepBoundaryMessageProvider?: () => AgentMessage[];
 	#shouldPause?: AgentLoopConfig["shouldPause"];
+	#holdAwaitedJobs?: AgentLoopConfig["holdAwaitedJobs"];
 	/** While set and returning true, the run does not DEQUEUE steering (admission is unaffected). */
 	#steeringAdmissionFence?: () => boolean;
 	#maintainContext?: AgentLoopConfig["maintainContext"];
@@ -1036,6 +1037,10 @@ export class Agent {
 		this.#shouldPause = fn;
 	}
 
+	setHoldAwaitedJobs(fn: AgentLoopConfig["holdAwaitedJobs"] | undefined): void {
+		this.#holdAwaitedJobs = fn;
+	}
+
 	/** The currently installed cooperative pause checkpoint, if any. */
 	get shouldPause(): AgentLoopConfig["shouldPause"] | undefined {
 		return this.#shouldPause;
@@ -1072,7 +1077,12 @@ export class Agent {
 	 * identity for replays and host bridges that never executed an AgentTool at all. An
 	 * unbound external event stays unbound; unproven provenance is `custom`.
 	 */
-	emitExternalEvent(event: AgentEvent) {
+	emitExternalEvent(
+		event: Extract<AgentEvent, { type: "message_end" }>,
+		options: { awaitCanonical: true },
+	): Promise<void>;
+	emitExternalEvent(event: AgentEvent): void;
+	emitExternalEvent(event: AgentEvent, options?: { awaitCanonical: true }): Promise<void> | undefined {
 		switch (event.type) {
 			case "message_start":
 			case "message_update":
@@ -1096,7 +1106,16 @@ export class Agent {
 			}
 		}
 
-		this.#emit(event);
+		const hasCanonicalProcessor = this.#canonicalEventProcessor !== undefined;
+		const completion = this.#emit(event);
+		if (options) {
+			return (
+				completion ??
+				(hasCanonicalProcessor
+					? Promise.resolve()
+					: Promise.reject(new Error("The session transcript processor is unavailable")))
+			);
+		}
 	}
 
 	createExternalEventEmitterForCurrentRun(): ((event: AgentEvent) => void) | undefined {
@@ -2345,6 +2364,8 @@ export class Agent {
 				if (this.#activeRunId !== runId) return;
 				this.#onAssistantMessageEvent?.(message, event);
 			},
+			isAssistantMessageEventConsumerActive: () =>
+				this.#activeRunId === runId && this.#onAssistantMessageEvent !== undefined,
 			onProvisionalAssistantMessageEvent: (message, event) => {
 				if (this.#activeRunId !== runId) return false;
 				this.#state.streamMessage = message;
@@ -2440,8 +2461,9 @@ export class Agent {
 			},
 			shouldPause: () => {
 				if (this.#activeRunId !== runId) return false;
-				return this.#shouldPause?.() === true;
+				return this.#shouldPause?.() ?? false;
 			},
+			holdAwaitedJobs: signal => this.#holdAwaitedJobs?.(signal) ?? Promise.resolve(undefined),
 			maintainContext: this.#maintainContext
 				? async (context, lifecycle) => {
 						if (this.#activeRunId !== runId) return "not-needed";

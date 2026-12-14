@@ -20,6 +20,8 @@ export class QueuedMessageSelectorComponent extends Container {
 	#onSelect: (entry: QueuedMessageEditEntry) => void;
 	#onCancel: () => void;
 	#entries: QueuedMessageEditEntry[];
+	#moveNotice = new Text("", 1, 0);
+	#refreshIfStale?: (entry: QueuedMessageEditEntry, index: number) => boolean;
 	#matchesSelectAction: (keyData: string, action: QueueSelectorAction) => boolean;
 	#resolveSelectNavigation: (keyData: string) => QueueSelectorNavigationAction | undefined;
 	constructor(
@@ -30,6 +32,7 @@ export class QueuedMessageSelectorComponent extends Container {
 		onCancel: () => void,
 		options?: {
 			selectedIndex?: number;
+			refreshIfStale?: (entry: QueuedMessageEditEntry, index: number) => boolean;
 			formatKeyHint?: (key: string) => string;
 			formatSelectAction?: (action: QueueSelectorAction) => string;
 			matchesSelectAction?: (keyData: string, action: QueueSelectorAction) => boolean;
@@ -39,6 +42,7 @@ export class QueuedMessageSelectorComponent extends Container {
 		super();
 
 		this.#onDelete = onDelete;
+		this.#refreshIfStale = options?.refreshIfStale;
 		this.#onMove = onMove;
 		this.#onSelect = onSelect;
 		this.#onCancel = onCancel;
@@ -61,12 +65,14 @@ export class QueuedMessageSelectorComponent extends Container {
 			? options.formatSelectAction("tui.select.cancel") || "Disabled"
 			: displayKey("escape");
 		const itemHint = `${editKey} edit · ${deleteKey} remove · ${moveKeys} move`;
-		const controlsHint = `${selectKeys} select · ${itemHint} · ${cancelKey} cancel`;
+		const controlsHint = `${selectKeys} select · ${editKey} edit · ${deleteKey} remove${entries.some(entry => entry.moveDisabledReason) ? "" : ` · ${moveKeys} move`} · ${cancelKey} cancel`;
 		const items: SelectItem[] = entries.map((entry, index) => ({
 			value: entry.id,
 			label: `${entry.label} ${index + 1}`,
 			description: entry.text,
-			hint: itemHint,
+			hint: entry.moveDisabledReason
+				? `${editKey} edit · ${deleteKey} remove · ${entry.moveDisabledReason}`
+				: itemHint,
 		}));
 
 		this.addChild(new Spacer(1));
@@ -90,6 +96,7 @@ export class QueuedMessageSelectorComponent extends Container {
 
 		this.addChild(this.#selectList);
 		this.addChild(new DynamicBorder());
+		this.addChild(this.#moveNotice);
 	}
 
 	handleInput(keyData: string): void {
@@ -113,6 +120,16 @@ export class QueuedMessageSelectorComponent extends Container {
 			this.#selectedEntry = this.#entries[this.#selectedIndex];
 			this.#selectList.setSelectedIndex(this.#selectedIndex);
 			return;
+		}
+		if (
+			this.#selectedEntry &&
+			(["ctrl+up", "ctrl+shift+up", "ctrl+down", "ctrl+shift+down"] as const).some(key => matchesKey(keyData, key))
+		) {
+			if (this.#refreshIfStale?.(this.#selectedEntry, this.#selectedIndex)) return;
+			if (this.#selectedEntry.moveDisabledReason) {
+				this.#moveNotice.setText(this.#selectedEntry.moveDisabledReason);
+				return;
+			}
 		}
 		if (matchesKey(keyData, "ctrl+up") || matchesKey(keyData, "ctrl+shift+up")) {
 			if (this.#selectedEntry) this.#onMove(this.#selectedEntry, this.#selectedIndex, "up");
