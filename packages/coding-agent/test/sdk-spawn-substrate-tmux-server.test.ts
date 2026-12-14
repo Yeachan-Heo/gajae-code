@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { tmuxSocketFlags, tmuxSocketPath } from "../src/gjc-runtime/tmux-common";
 import { verifyManagedGjcTmuxSession } from "../src/gjc-runtime/tmux-sessions";
 import { createSpawnSubstrateProvider, parsePaneTmux } from "../src/sdk/broker/spawn-substrate";
 
@@ -22,9 +23,9 @@ function isAlive(pid: number): boolean {
 	}
 }
 
-async function socketDirectory(): Promise<string> {
+async function socketDirectory(prefix = "gjc-ts-"): Promise<string> {
 	// Short, so that the socket path stays within the system's limit.
-	const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-ts-")));
+	const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), prefix)));
 	directories.push(directory);
 	return directory;
 }
@@ -48,6 +49,16 @@ describe("the TMUX value of a pane's process", () => {
 	});
 });
 
+describe("the socket path in TMUX", () => {
+	it("keeps its commas and is passed explicitly only then", () => {
+		expect(tmuxSocketPath({ TMUX: "/run/a,1,2/default,700,0" })).toBe("/run/a,1,2/default");
+		expect(tmuxSocketFlags({ TMUX: "/run/a,1,2/default,700,0" })).toEqual(["-S", "/run/a,1,2/default"]);
+		expect(tmuxSocketPath({ TMUX: "/run/a/default,700,0" })).toBe("/run/a/default");
+		expect(tmuxSocketFlags({ TMUX: "/run/a/default,700,0" })).toEqual([]);
+		expect(tmuxSocketFlags({})).toEqual([]);
+	});
+});
+
 // Linux launches first need a cgroup that is proven safe, which a test runner may not have.
 describe.skipIf(!tmux || process.platform !== "darwin")("a tmux session and a broker with other tmux settings", () => {
 	afterEach(async () => {
@@ -62,13 +73,14 @@ describe.skipIf(!tmux || process.platform !== "darwin")("a tmux session and a br
 	});
 
 	const commands = [
-		["", false],
-		[" and through another tmux command", true],
+		["", "gjc-ts-", false],
+		[" and through another tmux command", "gjc-ts-", true],
+		[" when its socket path has a comma", "gjc,ts-", false],
 	] as const;
 	it.each(commands)(
 		"finds and closes it on the server it runs in%s",
-		async (_label, otherCommand) => {
-			const first = await socketDirectory();
+		async (_label, prefix, otherCommand) => {
+			const first = await socketDirectory(prefix);
 			const second = await socketDirectory();
 			const cwd = path.join(first, "workspace");
 			await fs.mkdir(cwd);
@@ -90,7 +102,10 @@ describe.skipIf(!tmux || process.platform !== "darwin")("a tmux session and a br
 					closeManaged: async (proof, closeEnv) => {
 						// The real close starts with this check too.
 						if (verifyManagedGjcTmuxSession(proof, closeEnv) !== "verified") throw new Error("not proven");
-						const killed = Bun.spawnSync([tmux!, "kill-session", "-t", proof.nativeSessionId], { env: closeEnv });
+						const killed = Bun.spawnSync(
+							[tmux!, ...tmuxSocketFlags(closeEnv), "kill-session", "-t", proof.nativeSessionId],
+							{ env: closeEnv },
+						);
 						if (killed.exitCode !== 0) throw new Error(killed.stderr.toString());
 						for (let attempt = 0; attempt < 100 && isAlive(proof.pid); attempt++) await Bun.sleep(50);
 					},
