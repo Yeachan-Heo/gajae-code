@@ -21398,9 +21398,15 @@ export class AgentSession {
 	 * inside that window would otherwise survive disposal, its claim retained
 	 * on a shared manager and interfering with later delivery teardown (Codex
 	 * review P2 on #5088).
+	 *
+	 * An abort drops the queue the same way. An awaited result still queued for
+	 * the turn it would start goes with it, so no result is pending afterwards:
+	 * leaving the flag set would report a wait that nothing can end until the
+	 * next prompt. A job still running keeps its own wait (`#awaitedJobs`).
 	 */
 	#drainTerminalOwnedYieldEntries(): void {
 		this.yieldQueue.clear((kind, entries) => this.#releaseDroppedYieldEntries(kind, entries));
+		this.#awaitedResultPending = false;
 	}
 
 	#releaseDroppedYieldEntries(kind: string, entries: readonly unknown[]): void {

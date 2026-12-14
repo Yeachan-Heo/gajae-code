@@ -193,6 +193,37 @@ for (const mode of ["text", "json"] as const) {
 	});
 }
 
+test("an abort after the awaited job ended, before its result starts a turn, leaves nothing awaited", async () => {
+	const h = await awaitedJobSession();
+	try {
+		await h.session.prompt("launch");
+		expect(h.session.isAwaitingJobs).toBe(true);
+		h.complete();
+		await h.job().promise;
+		// The result waits in the queue for the turn it starts; nothing streams yet.
+		while (!h.session.yieldQueue.has("async-result")) await Bun.sleep(1);
+		expect(h.session.isStreaming).toBe(false);
+		expect(h.session.isAwaitingJobs).toBe(true);
+
+		await h.session.abort();
+		expect(h.session.yieldQueue.has("async-result")).toBe(false);
+		expect(h.session.isAwaitingJobs).toBe(false);
+
+		// No turn starts on its own afterwards, and the next prompt is an ordinary turn.
+		await Bun.sleep(1_000);
+		expect(h.mock.calls).toHaveLength(1);
+		const next = h.session.prompt("carry on");
+		await h.continued;
+		h.finish();
+		await next;
+		expect(h.mock.calls).toHaveLength(2);
+		expect(h.session.isAwaitingJobs).toBe(false);
+		expect(h.events.filter(e => e.type === "agent_end").map(e => e.stopReason)).toEqual(["paused", "completed"]);
+	} finally {
+		await h.dispose();
+	}
+}, 30_000);
+
 for (const route of ["prompt", "skill"] as const) {
 	test(`without hold opt-in a non-ACP ${route} still publishes the awaited pause`, async () => {
 		const h = await awaitedJobSession();
