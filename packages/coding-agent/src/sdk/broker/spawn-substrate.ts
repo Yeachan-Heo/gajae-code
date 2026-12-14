@@ -4,6 +4,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { logger } from "@gajae-code/utils";
+import { userFileEnvValue } from "@gajae-code/utils/env";
 import { nativeProcessBindings } from "@gajae-code/utils/native-process";
 import { withoutProjectEnv } from "@gajae-code/utils/shell-config";
 import {
@@ -211,6 +212,19 @@ function multiplexerSettings(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv 
 		if (value !== undefined) settings[name] = value;
 	}
 	return settings;
+}
+
+/**
+ * This process's environment without the `.env` of the project it was started in. The multiplexer
+ * settings of the user's own files stay, also where the project sets the same ones.
+ */
+function brokerEnvironment(): NodeJS.ProcessEnv {
+	const environment: NodeJS.ProcessEnv = withoutProjectEnv(process.env);
+	for (const name of MULTIPLEXER_SETTINGS) {
+		const own = environment[name] === undefined ? userFileEnvValue(name) : undefined;
+		if (own !== undefined) environment[name] = own;
+	}
+	return environment;
 }
 
 /**
@@ -476,7 +490,7 @@ export function createSpawnSubstrateProvider(
 	dependencies: SpawnSubstrateProviderDependencies = {},
 ): SpawnSubstrateProvider {
 	const platform = dependencies.platform ?? process.platform;
-	const env = dependencies.env ?? withoutProjectEnv(process.env);
+	const env = dependencies.env ?? brokerEnvironment();
 	const selectMultiplexer = dependencies.selectMultiplexer ?? (() => defaultMultiplexerSelection(platform, env));
 	const launchManaged =
 		dependencies.launchManaged ??

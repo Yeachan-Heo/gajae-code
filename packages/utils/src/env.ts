@@ -504,8 +504,6 @@ const launcherOnlyKeys = new Set<string>(LAUNCHER_ONLY_ENV_NAMES.map(canonicalEn
 
 /** What the loop below fills from the user's own files, by canonical name. */
 const userFileEnv = new Map<string, string>();
-/** Those among them that come from the agent `.env`, which only a child with that agent directory reads. */
-const agentFileKeys = new Set<string>();
 
 for (const file of [projectSnapshot.loadedValues, ...userEnvFiles]) {
 	for (const key in file) {
@@ -516,34 +514,50 @@ for (const file of [projectSnapshot.loadedValues, ...userEnvFiles]) {
 			if (file !== projectSnapshot.loadedValues) {
 				recordUserInstalledEnv(key, file[key]);
 				userFileEnv.set(canonicalEnvKey(key), file[key]);
-				if (file === agentEnv) agentFileKeys.add(canonicalEnvKey(key));
 			}
 		}
 	}
 }
 
 /**
+ * What the user's own files set `name` to, as the loop above reads them, also when the
+ * project `.env` sets it too and so hides their value.
+ */
+export function userFileEnvValue(name: string): string | undefined {
+	const key = canonicalEnvKey(name);
+	if (launcherOnlyKeys.has(key)) return undefined;
+	return userEnvFiles
+		.flatMap(file => Object.entries(file))
+		.find(([declared, value]) => value && canonicalEnvKey(declared) === key)?.[1];
+}
+
+/**
  * A copy of `env` without the values this process filled from the user's own `.env` and
  * shell startup files, for a gjc child that reads the same files. Passed on, they would
  * look like shell exports there and win over the `.env` of the child's own project.
- * A child with another agent directory does not read this process's agent `.env`. It keeps the
- * values from there, except those that its own agent `.env` sets too.
  */
-export function withoutUserFileEnv(
-	env: Record<string, string | undefined>,
-	childAgentDir: string,
-): Record<string, string | undefined> {
+export function withoutUserFileEnv(env: Record<string, string | undefined>): Record<string, string | undefined> {
 	const kept = { ...env };
-	const sameFiles = agentEnvDir !== undefined && path.resolve(agentEnvDir) === path.resolve(childAgentDir);
-	const childSets = sameFiles
-		? undefined
-		: new Set(Object.keys(parseEnvFile(path.join(childAgentDir, ".env"))).map(canonicalEnvKey));
 	for (const name of Object.keys(kept)) {
-		const key = canonicalEnvKey(name);
-		if (kept[name] === undefined || userFileEnv.get(key) !== kept[name]) continue;
-		if (childSets === undefined || childSets.has(key) || !agentFileKeys.has(key)) delete kept[name];
+		if (kept[name] !== undefined && userFileEnv.get(canonicalEnvKey(name)) === kept[name]) delete kept[name];
 	}
 	return kept;
+}
+
+/**
+ * The values of this process's agent `.env` that a child with another agent directory needs
+ * passed on, because it does not read that file: those that its own agent `.env` does not set.
+ * A blank one counts, as it turns some settings off.
+ */
+export function agentFileEnvForChild(childAgentDir: string): Record<string, string> {
+	if (agentEnvDir !== undefined && path.resolve(agentEnvDir) === path.resolve(childAgentDir)) return {};
+	const childSets = new Set(Object.keys(parseEnvFile(path.join(childAgentDir, ".env"))).map(canonicalEnvKey));
+	return Object.fromEntries(
+		Object.entries(agentEnv).filter(([name]) => {
+			const key = canonicalEnvKey(name);
+			return !launcherOnlyKeys.has(key) && !childSets.has(key);
+		}),
+	);
 }
 
 /**

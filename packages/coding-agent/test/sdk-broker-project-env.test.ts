@@ -14,14 +14,14 @@ import { loadHindsightConfig } from "../src/hindsight/config";
 import { brokerWorkingDirectory } from "../src/sdk/broker/ensure";
 
 type Env = Record<string, string>;
-type Seen = Record<"launched" | "spawned" | "inherited" | "loaded", Env>;
+type Seen = Record<"launched" | "spawned" | "multiplexer" | "inherited" | "loaded", Env>;
 
 const PROBE = path.join(import.meta.dir, "fixtures", "broker-project-env-probe.ts");
 const HOST = path.join(import.meta.dir, "fixtures", "broker-project-env-host.ts");
 const DAEMON_PROBE = path.join(import.meta.dir, "fixtures", "daemon-project-env-probe.ts");
 const DAEMON_STANDIN = path.join(import.meta.dir, "fixtures", "daemon-project-env-standin.ts");
 const NAMES =
-	/^(?:OPENAI_|PROBE_|NODE_OPTIONS$|(?:GJC_)?(?:DEVIN|AGY)_PERMISSION_MODE$|GJC_DISABLE_TELEMETRY$|GJC_NOTIFY$|GJC_NOTIFICATIONS$|HINDSIGHT_AUTO_|CLAUDE_CODE_DISABLE_CRON$)/;
+	/^(?:OPENAI_|PROBE_|NODE_OPTIONS$|(?:GJC_)?(?:DEVIN|AGY)_PERMISSION_MODE$|GJC_DISABLE_TELEMETRY$|GJC_NOTIFY$|GJC_NOTIFICATIONS$|HINDSIGHT_AUTO_|CLAUDE_CODE_DISABLE_CRON$|TMUX_TMPDIR$|GJC_TMUX_COMMAND$)/;
 const tempDirs: string[] = [];
 
 function tempDir(): string {
@@ -193,6 +193,28 @@ describe.skipIf(process.platform === "win32")("the SDK broker and the .env of th
 		expect(probed(seen.inherited)).toEqual({ PROBE_USER: "user" });
 	}, 60_000);
 
+	it("passes it on also where the starting project sets the same names", async () => {
+		const seen = await probe({
+			project: { PROBE_SAME: "user", PROBE_KEY: "project", PROBE_PROJECT: "project" },
+			agent: { PROBE_SAME: "user", PROBE_KEY: "user", PROBE_SHELL: "user" },
+			shell: { PROBE_SHELL: "shell" },
+			otherAgentDir: true,
+		});
+		expect(probed(seen.inherited)).toEqual({ PROBE_SAME: "user", PROBE_KEY: "user", PROBE_SHELL: "shell" });
+	}, 60_000);
+
+	it.each([
+		"nothing",
+		"true",
+	])("passes on a blank one, which turns a setting off (starting project: %s)", async auto => {
+		const seen = await probe({
+			project: auto === "nothing" ? {} : { HINDSIGHT_AUTO_RETAIN: auto },
+			agent: { HINDSIGHT_AUTO_RETAIN: "" },
+			otherAgentDir: true,
+		});
+		expect(loadHindsightConfig(Settings.isolated(), seen.inherited).autoRetain).toBe(false);
+	}, 60_000);
+
 	it("does not pass on one that the session's own agent .env sets too", async () => {
 		const seen = await probe({
 			project: {},
@@ -213,6 +235,20 @@ describe.skipIf(process.platform === "win32")("the SDK broker and the .env of th
 			});
 			expect(probed(seen.inherited)).toEqual({});
 			expect(probed(seen.loaded)).toEqual({ PROBE_HOME: "home", PROBE_BOTH: "other" });
+		}, 60_000);
+	}
+
+	for (const noEnvFile of [false, true]) {
+		it(`gives tmux the settings in the user's own files, also where the project has them too (${noEnvFile ? "--no-env-file" : "autoload"})`, async () => {
+			const seen = await probe({
+				project: { TMUX_TMPDIR: "/run/own", GJC_TMUX_COMMAND: "project-tmux", GJC_TMUX_PROFILE: "0" },
+				agent: { TMUX_TMPDIR: "/run/own" },
+				home: { TMUX_TMPDIR: "/run/home", GJC_TMUX_COMMAND: "own-tmux" },
+				noEnvFile,
+			});
+			expect(probed(seen.multiplexer)).toEqual({ TMUX_TMPDIR: "/run/own", GJC_TMUX_COMMAND: "own-tmux" });
+			expect(seen.multiplexer.GJC_TMUX_PROFILE).toBeUndefined();
+			expect(probed(seen.launched)).toEqual({});
 		}, 60_000);
 	}
 

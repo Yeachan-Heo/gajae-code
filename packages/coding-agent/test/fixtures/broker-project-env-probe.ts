@@ -13,6 +13,7 @@ import { Broker } from "../../src/sdk/broker/broker";
 import { brokerSpawnEnvironmentForTest } from "../../src/sdk/broker/ensure";
 import { prepareSpawnChildHostLaunch, setLifecycleCommandResolverForTest } from "../../src/sdk/broker/lifecycle";
 import { resolveSdkInternalSpawnCommand } from "../../src/sdk/broker/runtime";
+import { createSpawnSubstrateProvider } from "../../src/sdk/broker/spawn-substrate";
 
 const [sessionCwd, host, output, brokerAgentDir = getAgentDir()] = process.argv.slice(2);
 if (!sessionCwd || !host || !output) throw new Error("usage: broker-project-env-probe <cwd> <host> <output>");
@@ -20,6 +21,16 @@ const launched = brokerSpawnEnvironmentForTest(resolveSdkInternalSpawnCommand("b
 
 const broker = new Broker({ agentDir: brokerAgentDir });
 const spawned = prepareSpawnChildHostLaunch(broker, { cwd: sessionCwd }).inheritedEnv;
+// What the tmux command gets when this broker starts a session in tmux.
+let multiplexer: NodeJS.ProcessEnv = {};
+await createSpawnSubstrateProvider({
+	platform: "linux",
+	selectMultiplexer: () => "tmux",
+	launchManaged: (_spec, env) => {
+		multiplexer = env;
+		throw new Error("env probe done");
+	},
+}).launch({ childSessionId: "probe", cwd: path.resolve(sessionCwd), argv: ["probe"], inheritedEnv: spawned });
 setLifecycleCommandResolverForTest(broker, () => ({ file: process.execPath, args: ["--no-env-file", host, output] }));
 await broker.start();
 try {
@@ -28,5 +39,5 @@ try {
 	await broker.stop();
 }
 const session = JSON.parse(await fs.readFile(output, "utf8"));
-console.log(JSON.stringify({ launched, spawned, ...session }));
+console.log(JSON.stringify({ launched, spawned, multiplexer, ...session }));
 process.exit(0);

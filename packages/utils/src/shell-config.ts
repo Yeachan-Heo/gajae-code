@@ -6,6 +6,7 @@ import {
 	$inheritedEnv,
 	$pickCredentialEnv,
 	$pickflag,
+	agentFileEnvForChild,
 	filterProcessEnv,
 	restrictiveSetting,
 	startupProjectEnvSnapshot,
@@ -227,7 +228,21 @@ export function gjcChildInheritedEnv(
 	env: Record<string, string | undefined> = process.env,
 	childAgentDir: string = getAgentDir(),
 ): Record<string, string | undefined> {
-	return withAbsoluteAgentDir(withoutProjectEnv(withoutUserFileEnv(env, childAgentDir)), childAgentDir);
+	const inherited = withoutProjectEnv(withoutUserFileEnv(env));
+	const names = (values: Record<string, string | undefined>) =>
+		new Set(
+			Object.keys(values)
+				.filter(name => values[name] !== undefined)
+				.map(canonicalEnvKey),
+		);
+	// Only what `env` has too: a name that the caller left out stays out.
+	const given = names(env);
+	const exported = names(inherited);
+	for (const [name, value] of Object.entries(agentFileEnvForChild(childAgentDir))) {
+		const key = canonicalEnvKey(name);
+		if (given.has(key) && !exported.has(key)) inherited[name] = value;
+	}
+	return withAbsoluteAgentDir(inherited, childAgentDir);
 }
 
 /**
