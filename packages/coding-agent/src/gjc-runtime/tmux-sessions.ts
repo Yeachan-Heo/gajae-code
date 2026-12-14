@@ -123,6 +123,18 @@ function providerIdentity(
 	return JSON.stringify([provider.kind, provider.command, provider.namespace, provider.executableIdentity]);
 }
 
+const NATIVE_TMUX_IDENTITY = '["native-tmux",';
+
+/**
+ * Whether `provider` can stand for the one a session was started through. For native tmux the
+ * name of the command may differ: the server, the session and its owner are what the caller
+ * proves, and any tmux client reaches them.
+ */
+function matchesProviderIdentity(provider: Parameters<typeof providerIdentity>[0], expected: string): boolean {
+	if (provider.kind === "native-tmux" && expected.startsWith(NATIVE_TMUX_IDENTITY)) return true;
+	return providerIdentity(provider) === expected;
+}
+
 function managedOwnerSupervisorArgv(platform: NodeJS.Platform): string[] {
 	const entry = process.argv[1];
 	if (!entry || !/\.(?:[cm]?[jt]s)$/.test(entry) || /\.test\.[^.]+$/.test(entry)) return [process.execPath];
@@ -1234,7 +1246,7 @@ export function verifyManagedGjcTmuxSession(
 			identity.serverPid !== expected.serverPid ||
 			identity.serverStartTime !== expected.serverStartTime ||
 			identity.psmuxIncarnation !== expected.psmuxIncarnation ||
-			providerIdentity(currentProvider) !== expected.providerIdentity
+			!matchesProviderIdentity(currentProvider, expected.providerIdentity)
 		)
 			return "mismatch";
 		return "verified";

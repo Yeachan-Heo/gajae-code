@@ -412,6 +412,36 @@ describe("Broker spawn substrate provider", () => {
 		expect(seen.headless).toEqual({ EXPORTED: "kept", CHILD_SETTING: "enabled" });
 	});
 
+	it("finds a session on the tmux server it runs in when the settings name another one", async () => {
+		let alive = true;
+		let own: string | undefined = "/run/first/default,700,0";
+		const closedOn: Array<string | undefined> = [];
+		const provider = createSpawnSubstrateProvider(
+			managedDependencies({
+				env: { TMUX_TMPDIR: "/run/second" },
+				verifyManaged: (_proof, environment) =>
+					alive && environment.TMUX === "/run/first/default,700,0" ? "verified" : "gone",
+				closeManaged: async (_proof, environment) => {
+					closedOn.push(environment.TMUX);
+					alive = false;
+				},
+				processIncarnation: () => (alive ? "darwin:701" : undefined),
+				isProcessGone: () => !alive,
+				paneTmux: () => own,
+			}),
+		);
+		expect(await provider.verify(substrateProof())).toBe("verified");
+		expect(await provider.close(substrateProof())).toEqual({ ok: true });
+		expect(closedOn).toEqual(["/run/first/default,700,0"]);
+		expect(await provider.verify(substrateProof())).toBe("gone");
+
+		// Without that server, a live process still shows that the session has not ended.
+		alive = true;
+		own = undefined;
+		expect(await provider.verify(substrateProof())).toBe("mismatch");
+		expect(await provider.close(substrateProof())).toEqual({ ok: false, code: "substrate_mismatch" });
+	});
+
 	it("selects headless on Windows before any multiplexer probe or managed launch so the host stays resolvable", async () => {
 		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-spawn-windows-"));
 		temporaryDirectories.push(cwd);

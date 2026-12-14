@@ -1,4 +1,5 @@
 import * as crypto from "node:crypto";
+import { readFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -59,6 +60,8 @@ export interface SpawnSubstrateProviderDependencies {
 	verifyManaged?: (proof: ManagedTmuxLaunchProof, env: NodeJS.ProcessEnv) => "verified" | "mismatch" | "gone";
 	closeManaged?: (proof: ManagedTmuxLaunchProof, env: NodeJS.ProcessEnv) => Promise<void>;
 	processIncarnation?: (pid: number) => string | undefined;
+	/** @internal Test seam for the `TMUX` value that tmux gave a pane's process. */
+	paneTmux?: (pid: number) => string | undefined;
 	/** @internal Bounded lifecycle-owner observation seams. */
 	openLifecycleProcess?: (pid: number) => SpawnLifecycleProcess | null;
 	now?: () => number;
@@ -99,6 +102,7 @@ const HEADLESS_STATE_KEYS = new Set([
 const ENVIRONMENT_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const HEADLESS_CLOSE_GRACE_MS = 2_000;
 const HEADLESS_CLOSE_POLL_MS = 50;
+const PANE_TMUX_TIMEOUT_MS = 2_000;
 
 function messageFor(code: "substrate_unavailable" | "substrate_proof_failed"): string {
 	return code === "substrate_unavailable"
@@ -205,6 +209,35 @@ function multiplexerSettings(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv 
 		if (value !== undefined) settings[name] = value;
 	}
 	return settings;
+}
+
+/**
+ * `TMUX` as tmux sets it for a pane (socket path, server PID, session number), from
+ * `/proc/<pid>/environ` on Linux or the output of `ps -E` on macOS.
+ * @internal Exported for tests.
+ */
+export function parsePaneTmux(environment: string, platform: "linux" | "darwin"): string | undefined {
+	const pattern =
+		platform === "linux" ? /(?:^|\0)TMUX=(\/[^\0]*,\d+,\d+)(?=\0|$)/ : /(?:^| )TMUX=(\/.*?,\d+,\d+)(?= |$)/;
+	return pattern.exec(environment)?.[1];
+}
+
+/** The `TMUX` value in the environment `pid` was started with, which names the server its pane is in. */
+function readPaneTmux(pid: number, platform: NodeJS.Platform): string | undefined {
+	try {
+		if (platform === "linux") return parsePaneTmux(readFileSync(`/proc/${pid}/environ`, "utf8"), platform);
+		if (platform !== "darwin") return undefined;
+		const result = Bun.spawnSync(["/bin/ps", "-E", "-ww", "-o", "command=", "-p", String(pid)], {
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "ignore",
+			timeout: PANE_TMUX_TIMEOUT_MS,
+			killSignal: "SIGKILL",
+		});
+		return parsePaneTmux(result.stdout.toString().trim(), platform);
+	} catch {
+		return undefined;
+	}
 }
 
 function isHeadlessState(value: unknown): value is HeadlessState {
@@ -435,12 +468,31 @@ export function createSpawnSubstrateProvider(
 			await forceCloseManagedGjcTmuxSession(proof, closeEnv);
 		});
 	const readIncarnation = dependencies.processIncarnation ?? processIncarnation;
+	const paneTmux = dependencies.paneTmux ?? (pid => readPaneTmux(pid, platform));
 	const launchHeadless = dependencies.startHeadless ?? startHeadless;
 	const signalHeadless = dependencies.signalHeadless ?? signalExactHeadless;
 	const isGone = dependencies.isProcessGone ?? defaultIsProcessGone;
 	const sleep = dependencies.sleep ?? (milliseconds => Bun.sleep(milliseconds));
 	const now = dependencies.now ?? Date.now;
 	const openProcess = dependencies.openLifecycleProcess ?? (pid => nativeProcessBindings().Process.fromPid(pid));
+	/**
+	 * Verifies a managed session, with the environment that reaches its server. An earlier broker
+	 * can have started it with other tmux settings, so one not found under this broker's settings
+	 * is looked up on the server that its own live process names.
+	 */
+	const findManaged = (managed: ManagedTmuxLaunchProof, proof: SpawnSubstrateProof) => {
+		const verdict = verifyManaged(managed, env);
+		const { pid, processIncarnation: expected } = proof;
+		const live = () => pid !== undefined && expected !== undefined && readIncarnation(pid) === expected;
+		if (verdict === "verified" || !live()) return { verdict, env };
+		const tmux = proof.substrateKind === "tmux" && pid !== undefined ? paneTmux(pid) : undefined;
+		if (tmux !== undefined && live()) {
+			const paneEnv: NodeJS.ProcessEnv = { ...env, TMUX: tmux };
+			if (verifyManaged(managed, paneEnv) === "verified") return { verdict: "verified" as const, env: paneEnv };
+		}
+		// Its process still runs, so the session has not ended, whatever server was asked.
+		return { verdict: "mismatch" as const, env };
+	};
 	const launchHeadlessSubstrate = async (spec: SpawnSubstrateLaunchSpec, launchEnv: NodeJS.ProcessEnv) => {
 		let child: SpawnHeadlessProcess;
 		try {
@@ -586,7 +638,7 @@ export function createSpawnSubstrateProvider(
 		async verify(proof) {
 			const managed = managedProofFrom(proof);
 			if (managed) {
-				const verdict = verifyManaged(managed, env);
+				const { verdict } = findManaged(managed, proof);
 				if (verdict !== "verified") return verdict;
 				const incarnation = proof.pid === undefined ? undefined : readIncarnation(proof.pid);
 				if (!incarnation) return proof.pid !== undefined && isGone(proof.pid) ? "gone" : "mismatch";
@@ -685,7 +737,7 @@ export function createSpawnSubstrateProvider(
 			const managed = managedProofFrom(proof);
 			if (managed) {
 				try {
-					await closeManaged(managed, env);
+					await closeManaged(managed, findManaged(managed, proof).env);
 					return { ok: true };
 				} catch {
 					return { ok: false, code: "substrate_close_failed" };
