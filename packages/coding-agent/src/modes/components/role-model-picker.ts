@@ -62,7 +62,29 @@ export class RoleModelPicker {
 	}
 
 	handleInput(data: string): Model | "cancel" | undefined {
-		if (matchesKey(data, "escape") || getKeybindings().matches(data, "tui.select.cancel")) return "cancel";
+		const bindings = getKeybindings();
+		if (matchesKey(data, "escape") || bindings.matches(data, "tui.select.cancel")) return "cancel";
+		if (bindings.matches(data, "tui.select.confirm")) {
+			if (this.#sidebar && this.#group === this.#providers.length + 2) return "cancel";
+			if (this.#sidebar) this.#sidebar = false;
+			else return this.#filtered()[this.#selected];
+			return;
+		}
+		const direction = bindings.matches(data, "tui.select.up")
+			? -1
+			: bindings.matches(data, "tui.select.down")
+				? 1
+				: 0;
+		if (direction) {
+			if (this.#sidebar) {
+				this.#group = (this.#group + direction + this.#providers.length + 3) % (this.#providers.length + 3);
+				this.#selected = 0;
+			} else {
+				const count = this.#filtered().length;
+				if (count) this.#selected = (this.#selected + direction + count) % count;
+			}
+			return;
+		}
 		if (matchesKey(data, "tab") || matchesKey(data, "shift+tab")) {
 			this.#sidebar = !this.#sidebar;
 			return;
@@ -77,26 +99,9 @@ export class RoleModelPicker {
 			this.#selected = 0;
 			return;
 		}
-		const models = this.#filtered();
 		if (matchesKey(data, "ctrl+p")) {
-			const model = models[this.#selected];
+			const model = this.#filtered()[this.#selected];
 			if (model) this.#pinned = this.#pinned && key(this.#pinned) === key(model) ? undefined : model;
-			return;
-		}
-		if (matchesKey(data, "enter") || data === "\n") {
-			if (this.#sidebar && this.#group === this.#providers.length + 2) return "cancel";
-			if (this.#sidebar) this.#sidebar = false;
-			else return models[this.#selected];
-			return;
-		}
-		const direction = matchesKey(data, "up") ? -1 : matchesKey(data, "down") ? 1 : 0;
-		if (direction) {
-			if (this.#sidebar) {
-				this.#group = (this.#group + direction + this.#providers.length + 3) % (this.#providers.length + 3);
-				this.#selected = 0;
-			} else if (models.length) {
-				this.#selected = (this.#selected + direction + models.length) % models.length;
-			}
 			return;
 		}
 		const before = this.#search.getValue();

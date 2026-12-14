@@ -50,6 +50,26 @@ test("image alternatives are labeled as availability-only", async () => {
 	expect(view()).toContain("no retry on request failure");
 });
 
+test("remapped selection takes precedence over role shortcuts and picker search", async () => {
+	setThemeInstance(await loadTestTheme());
+	const previous = getKeybindings();
+	try {
+		setKeybindings(
+			KeybindingsManager.inMemory({ "tui.select.down": "j", "tui.select.up": "k", "tui.select.confirm": "f" }),
+		);
+		const settings = Settings.isolated();
+		settings.setGlobalModelRole("default", ids[0]);
+		const { keys, view, closed } = open(settings);
+		keys("j", "k", "f", "j", "j", "k", "f");
+		expect(view()).toContain("Roles · All");
+		keys("s");
+		expect(await closed).toBe(true);
+		expect(settings.getGlobal("modelRoles")?.default).toBe(ids[1]);
+	} finally {
+		setKeybindings(previous);
+	}
+});
+
 test("remapped cancel backs out before picker search, name entry or save", async () => {
 	setThemeInstance(await loadTestTheme());
 	const previous = getKeybindings();

@@ -161,14 +161,15 @@ export class ModelRoleEditor {
 			this.#focus(role, target);
 			return;
 		}
-		if (matchesKey(key, "escape") || getKeybindings().matches(key, "tui.select.cancel")) {
+		const bindings = getKeybindings();
+		if (matchesKey(key, "escape") || bindings.matches(key, "tui.select.cancel")) {
 			if (this.#newName !== undefined) this.#newName = undefined;
 			else this.close(false);
 			return;
 		}
 		if (this.#newName !== undefined) {
 			if (matchesKey(key, "backspace")) this.#newName = this.#newName.slice(0, -1);
-			else if (matchesKey(key, "enter")) {
+			else if (bindings.matches(key, "tui.select.confirm")) {
 				const name = this.#newName;
 				if (
 					!/^[a-z][a-z0-9_-]*$/.test(name) ||
@@ -184,6 +185,18 @@ export class ModelRoleEditor {
 				this.#focus(role, 0);
 				this.#pick({ role, index: 0 }, false);
 			} else if (/^[a-z0-9_-]$/.test(key) && this.#newName.length < 32) this.#newName += key;
+			return;
+		}
+		if (row && bindings.matches(key, "tui.select.down")) {
+			this.#cursor = (this.#cursor + 1) % rows.length;
+			return;
+		}
+		if (row && bindings.matches(key, "tui.select.up")) {
+			this.#cursor = (this.#cursor + rows.length - 1) % rows.length;
+			return;
+		}
+		if (row && bindings.matches(key, "tui.select.confirm")) {
+			this.#pick(row, false);
 			return;
 		}
 		if (key === "s") {
@@ -206,9 +219,7 @@ export class ModelRoleEditor {
 		if (!row) return;
 		const { role, index } = row;
 		const chain = role.chain;
-		if (matchesKey(key, "down")) this.#cursor = (this.#cursor + 1) % rows.length;
-		else if (matchesKey(key, "up")) this.#cursor = (this.#cursor + rows.length - 1) % rows.length;
-		else if (matchesKey(key, "enter") || key === "f") this.#pick(row, key === "f");
+		if (key === "f") this.#pick(row, true);
 		else if (key === "x") {
 			if (index === 0) chain.length = 0;
 			else chain.splice(index, 1);
