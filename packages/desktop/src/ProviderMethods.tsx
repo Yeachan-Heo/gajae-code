@@ -32,6 +32,7 @@ const errorWords: Record<DesktopAuthErrorCode, MessageKey> = {
 	broker_managed: "providers.errorBrokerManaged",
 	broker_key_unsupported: "providers.errorBrokerKey",
 	credential_required: "providers.errorCredentialRequired",
+	credential_origin_required: "providers.errorAddressFirst",
 	credential_rebind_required: "providers.errorCredentialRebind",
 	unsupported_endpoint: "providers.errorUnsupportedEndpoint",
 	resource_gone: "providers.errorResourceGone",
@@ -45,6 +46,7 @@ const catalogWords: Record<DesktopCatalogStatus, MessageKey> = {
 	empty: "providers.catalogEmpty",
 	stale: "providers.catalogStale",
 	config_error: "providers.catalogConfigError",
+	key_required: "providers.catalogKeyRequired",
 };
 
 /**
@@ -543,7 +545,8 @@ export function EndpointMethod({
 					{/* The save stands; this only says why its models aren't listed yet. */}
 					{state.catalogStatus && <p className="provider-hint">{catalogStatusText(state.catalogStatus)}</p>}
 					{/* Only a saved key can be tied to the old address; environment and settings keys follow. */}
-					{state.rebound && row.credentialKinds.includes("api_key") && (
+					{/* With nothing in effect here, the detail's note already says the saved key is unused. */}
+					{state.rebound && row.configured && row.credentialKinds.includes("api_key") && (
 						<p className="provider-field-note">{t("providers.endpointRebindSaved", { name: row.name })}</p>
 					)}
 					{state.shadowedBy === "env" && (

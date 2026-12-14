@@ -498,6 +498,11 @@ export type DesktopAuthErrorCode =
 	 */
 	| "credential_required"
 	/**
+	 * The provider has no single known address yet (Azure before its resource is saved), so a key
+	 * cannot be bound to one. Nothing was stored.
+	 */
+	| "credential_origin_required"
+	/**
 	 * The change saves the provider at another origin while it has a key for the current one (a stored
 	 * or environment key, a runtime key, or a key or header in its settings). Repeating the same request
 	 * with `keepStoredKey: true` confirms it; this applies to `provider.endpoint.set`,
@@ -618,9 +623,16 @@ export interface DesktopEndpointSetInput {
 /**
  * Why a saved provider's models could not be listed; the save itself stands. `unreachable`: its
  * address did not answer; `unauthenticated`: it refused the key; `empty`: it lists no models;
- * `stale`: the fetch failed and an earlier list is shown; `config_error`: the saved settings don't load.
+ * `stale`: the fetch failed and an earlier list is shown; `config_error`: the saved settings don't load;
+ * `key_required`: nothing was requested, because the address takes a key and none is in effect for it.
  */
-export type DesktopCatalogStatus = "unreachable" | "unauthenticated" | "empty" | "stale" | "config_error";
+export type DesktopCatalogStatus =
+	| "unreachable"
+	| "unauthenticated"
+	| "empty"
+	| "stale"
+	| "config_error"
+	| "key_required";
 export interface DesktopProviderSetupResult {
 	provider: string;
 	/**

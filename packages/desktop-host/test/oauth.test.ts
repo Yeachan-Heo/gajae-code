@@ -449,21 +449,43 @@ describe("desktop authorization through the public SDK", () => {
 			.mockImplementation((_mode, ...rest) => reload.call(registry, "offline", ...rest));
 		restores.push(() => offline.mockRestore());
 		const local = { baseUrl: "http://127.0.0.1:8001/v1" };
-		await h.call<DesktopProviderSetupResult>("provider.endpoint.set", { provider: "vllm", values: local });
+		// Nothing listens there in this fixture: a keyless address that lists nothing is unreachable.
+		expect(
+			await h.call<DesktopProviderSetupResult>("provider.endpoint.set", { provider: "vllm", values: local }),
+		).toMatchObject({ catalogRefreshed: false, catalogStatus: "unreachable" });
 		expect(await h.call<DesktopProviderEndpoint>("provider.endpoint.get", { provider: "vllm" })).toMatchObject({
 			values: local,
 			keyless: true,
 		});
+		// The SDK requests nothing from the remote address until a key resolves for it and calls
+		// that unreachable; the app is told a key is what's missing.
 		const remote = { baseUrl: "https://vllm.example.invalid/v1" };
 		expect(
 			await h.call<DesktopProviderSetupResult>("provider.endpoint.set", { provider: "vllm", values: remote }),
-		).toMatchObject({ provider: "vllm" });
+		).toMatchObject({ provider: "vllm", catalogRefreshed: false, catalogStatus: "key_required" });
 		const saved = await h.call<DesktopProviderEndpoint>("provider.endpoint.get", { provider: "vllm" });
 		expect(saved).toMatchObject({ values: remote, source: { baseUrl: "models.yml" } });
 		expect(saved.keyless).toBeFalsy();
 		const remoteKey = "sk-vllm-remote-key-0123456789";
 		await h.call<DesktopCredentialSaveResult>("auth.setKey", { provider: "vllm", key: remoteKey });
 		expect(auth.get("vllm")).toEqual({ type: "api_key", key: remoteKey, origin: "https://vllm.example.invalid" });
+		const vllm = async () =>
+			(await h.call<DesktopAuthProvider[]>("auth.providers")).find(provider => provider.id === "vllm");
+		expect(await vllm()).toMatchObject({ stored: true, configured: true });
+		// With a key in effect there, a list that still can't be read keeps the SDK's reason.
+		expect(
+			await h.call<DesktopProviderSetupResult>("provider.endpoint.set", { provider: "vllm", values: remote }),
+		).toMatchObject({ provider: "vllm", catalogRefreshed: false, catalogStatus: "unreachable" });
+		// A confirmed move leaves that key bound to the old address: still stored, not in effect at
+		// the new one, which needs a key again.
+		expect(
+			await h.call<DesktopProviderSetupResult>("provider.endpoint.set", {
+				provider: "vllm",
+				values: { baseUrl: "https://vllm-moved.example.invalid/v1" },
+				keepStoredKey: true,
+			}),
+		).toMatchObject({ provider: "vllm", catalogRefreshed: false, catalogStatus: "key_required" });
+		expect(await vllm()).toMatchObject({ stored: true, configured: false });
 		// Settings that name a key nobody has cannot be saved keyless either: refused with its code.
 		const modelsPath = registry.getModelsConfigPath();
 		if (!modelsPath) throw new Error("Expected a models.yml path");
@@ -732,6 +754,14 @@ describe("desktop authorization through the public SDK", () => {
 		delete process.env.AZURE_OPENAI_BASE_URL;
 		delete process.env.AZURE_OPENAI_RESOURCE_NAME;
 		const h = await launch();
+		// Before the resource is saved there is no address to bind a key to: refused with its code.
+		const early = "sk-azure-early-key-0123456789";
+		expect(await respondTo(h, "auth.setKey", { provider: "azure-openai", key: early })).toMatchObject({
+			ok: false,
+			errorCode: "credential_origin_required",
+		});
+		expect(h.owner.session.modelRegistry.authStorage.get("azure-openai")).toBeUndefined();
+		expect(JSON.stringify(h.frames)).not.toContain(early);
 		const saved = await h.call<DesktopProviderSetupResult>("provider.endpoint.set", {
 			provider: "azure-openai",
 			values: { resourceName: "design-example" },

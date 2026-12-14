@@ -673,6 +673,12 @@ function ProviderDetail(
 					<p>{t("providers.sharedCredentials")}</p>
 				</div>
 			)}
+			{/* A credential in the store that is not in effect here, as after a confirmed address change. */}
+			{row.stored && !row.configured && (
+				<div className="provider-detail-note">
+					<p>{t("providers.storedUnusedNote", { name: row.name })}</p>
+				</div>
+			)}
 			{props.error && <ErrorBanner>{props.error}</ErrorBanner>}
 			{ownFlow || keySaved ? (
 				<FlowCard

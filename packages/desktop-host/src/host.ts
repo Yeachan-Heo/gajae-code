@@ -141,6 +141,7 @@ import { MAX_FRAME_BYTES, PROTOCOL_VERSION } from "./protocol";
 import {
 	isAccountRemoved,
 	isProviderStatusList,
+	keyRequiredInsteadOfUnreachable,
 	listsProvider,
 	ProviderRequestFailure,
 	projectAccountRemoved,
@@ -1284,7 +1285,17 @@ export class DesktopHost {
 				case "provider.endpoint.set": {
 					const result = await setup.execute(method, { ...params });
 					if (Array.isArray(result) || !("saved" in result)) throw new Error("Invalid provider setup response");
-					return projectSetupSaved(result, await refreshed());
+					const saved = projectSetupSaved(result, await refreshed());
+					if (method !== "provider.endpoint.set" || saved.catalogStatus !== "unreachable") return saved;
+					// The save stands whatever these reads say: a failed one leaves the SDK's reason.
+					try {
+						const endpoint = await setup.execute("provider.endpoint.get", { provider: saved.provider });
+						if (Array.isArray(endpoint) || !("values" in endpoint)) return saved;
+						const status = (await this.#authorizationProviders()).find(item => item.provider === saved.provider);
+						return keyRequiredInsteadOfUnreachable(saved, endpoint, status);
+					} catch {
+						return saved;
+					}
 				}
 			}
 		} catch (error) {

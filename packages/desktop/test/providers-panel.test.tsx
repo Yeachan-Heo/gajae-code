@@ -318,6 +318,26 @@ suite("Providers panel interactions", () => {
 		}
 	}, 30000);
 
+	test("a provider whose saved credential isn't in effect says so in its detail", async () => {
+		const { context, page } = await fixture();
+		try {
+			// As after a confirmed address change: the key stays stored, bound to the old address.
+			const moved = provider("theta", "Theta Server", { stored: true, credentialKinds: ["api_key"] });
+			await set(page, { providers: [...providers, moved] });
+			await page.waitForSelector('.provider-row[data-provider-id="theta"]');
+			await select(page, "theta");
+			await waitText(page, "Theta Server has a saved key or sign-in that isn't used at its current address.");
+			// A provider whose credential is in effect has no such note.
+			await select(page, "alpha");
+			await waitText(page, "2 models available");
+			expect(await page.$eval(".provider-detail", node => node.textContent)).not.toContain(
+				"isn't used at its current address",
+			);
+		} finally {
+			await closeComponentFixture(context, page);
+		}
+	}, 30000);
+
 	test("a provider warning offers Continue only while the flow waits on it", async () => {
 		const { context, page } = await fixture();
 		try {

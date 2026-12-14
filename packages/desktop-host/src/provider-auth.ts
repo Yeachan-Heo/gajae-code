@@ -75,9 +75,11 @@ export function providerRequestFailure(error: unknown, pastedKeyOnBroker = false
 		}
 	}
 	// The authorization slot (a key store, account removal or import beside another change, a
-	// discovery still stopping) answers `busy` with a fixed text.
-	if (error instanceof Error && (error as Error & { code?: unknown }).code === "busy")
-		return new ProviderRequestFailure("busy", error.message);
+	// discovery still stopping) answers `busy` with a fixed text. A key for a provider with no
+	// single known address yet answers `credential_origin_required`; both carry only a code.
+	const code = error instanceof Error ? (error as Error & { code?: unknown }).code : undefined;
+	if (code === "busy" || code === "credential_origin_required")
+		return new ProviderRequestFailure(code, (error as Error).message);
 	return error;
 }
 
@@ -163,6 +165,22 @@ export function projectEndpoint(value: ProviderEndpointState): DesktopProviderEn
 		source: { ...value.source },
 		...(value.keyless !== undefined ? { keyless: value.keyless } : {}),
 	};
+}
+
+/**
+ * The SDK requests nothing from a server that takes a key only off this computer (vLLM, SGLang)
+ * until a key resolves for the saved address, and reports that save as `unreachable`. Such a save
+ * is `key_required` instead: the endpoint is read back as not keyless (`keyless: false`) and no
+ * credential is in effect for it. Any other `unreachable` stands.
+ */
+export function keyRequiredInsteadOfUnreachable(
+	saved: DesktopProviderSetupResult,
+	endpoint: ProviderEndpointState,
+	status: AuthorizationProviderStatus | undefined,
+): DesktopProviderSetupResult {
+	return saved.catalogStatus === "unreachable" && endpoint.keyless === false && status?.configured === false
+		? { ...saved, catalogStatus: "key_required" }
+		: saved;
 }
 
 export function projectSetupSaved(value: ProviderSetupSaved, catalogRefreshed: boolean): DesktopProviderSetupResult {
