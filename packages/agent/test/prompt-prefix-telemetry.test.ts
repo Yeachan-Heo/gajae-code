@@ -6,6 +6,7 @@ import type { AgentContext, AgentLoopConfig, AgentMessage, StreamFn } from "@gaj
 import type { AssistantMessage, Context, Message, Tool } from "@gajae-code/ai";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
+import { snapshotSeedMessage } from "../src/seed-snapshot";
 import { createAssistantMessage, createUserMessage } from "./helpers";
 
 const model = { provider: "anthropic", id: "claude" };
@@ -61,6 +62,49 @@ describe("PromptPrefixTracker", () => {
 		expect(observe()?.change).toBe("append");
 		expect(observe({}, { tools: [] })?.change).toBe("tools");
 		expect(observe({}, { tools: [], systemPrompt: [] })?.change).toBe("system");
+	});
+
+	it("checks every seed slot and mutable provider edit across buffer reuse and resizing", () => {
+		const tracker = new PromptPrefixTracker();
+		const seeds = Array.from({ length: 32 }, (_, i) => snapshotSeedMessage(createUserMessage(String(i)) as Message));
+		const block = { type: "text" as const, text: "original" };
+		const mutable = Object.freeze({ role: "user" as const, content: [block], timestamp: 1 });
+		const messages: Message[] = [...seeds, mutable];
+		const context = request(messages);
+		function observe() {
+			const result = tracker.observe(model, context);
+			expect(result?.hash).toBe(legacyHash(context, {}));
+			return result;
+		}
+
+		expect(observe()?.change).toBe("initial");
+		messages.push(reply);
+		expect(observe()?.reusedMessages).toBe(33);
+		block.text = "edited";
+		expect(observe()).toMatchObject({ change: "messages", reusedMessages: 32, divergedRole: "user" });
+		messages[7] = snapshotSeedMessage(reply);
+		expect(observe()).toMatchObject({ reusedMessages: 7, divergedRole: "user" });
+		messages[7] = seeds[7];
+		messages.push(...seeds);
+		expect(observe()).toMatchObject({ reusedMessages: 7, divergedRole: "assistant", previousMessages: 34 });
+		messages.length = 4;
+		expect(observe()).toMatchObject({ reusedMessages: 4, divergedRole: "user", previousMessages: 66 });
+		messages.push(seeds[4]);
+		expect(observe()).toMatchObject({ change: "append", reusedMessages: 4 });
+	});
+
+	it("discards partially overwritten digests after a message serialization failure", () => {
+		const tracker = new PromptPrefixTracker();
+		const context = request([first, reply]);
+		tracker.observe(model, context);
+		const cyclic = { ...reply, self: {} };
+		cyclic.self = cyclic;
+		expect(tracker.observe(model, request([second, cyclic]))).toBeUndefined();
+		expect(tracker.observe(model, context)).toMatchObject({
+			change: "initial",
+			previousMessages: 0,
+			hash: legacyHash(context, {}),
+		});
 	});
 
 	it("classifies a pure append as prefix-preserving and keeps a stable hash for identical requests", () => {
