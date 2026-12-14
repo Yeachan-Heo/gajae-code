@@ -160,7 +160,8 @@ export default class Index extends Command {
 		if (
 			parsed.help ||
 			parsed.version ||
-			(parsed.confine && (process.platform === "win32" || parseLaunchWorktreeMode(args).mode.enabled))
+			(parsed.confine &&
+				(process.platform === "win32" || parsed.mode === "acp" || parseLaunchWorktreeMode(args).mode.enabled))
 		) {
 			await runRootCommand(parsed, args);
 			return;

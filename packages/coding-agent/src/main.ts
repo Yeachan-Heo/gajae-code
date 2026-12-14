@@ -951,6 +951,8 @@ export const BARE_RESUME_CONFLICT_ERROR =
 export const BARE_RESUME_INTERACTIVE_ERROR = "--resume requires an interactive terminal; use --resume <id>.";
 export const CONFINE_UNSUPPORTED_PLATFORM_ERROR =
 	"--confine is not supported on Windows: confined file access needs descriptor-pinned Unix file operations.";
+export const CONFINE_ACP_ERROR =
+	"--confine cannot be combined with --mode acp: an ACP client opens sessions in directories it chooses, and its file and terminal bridge runs outside the sandbox.";
 export const CONFINE_WORKTREE_ERROR =
 	"--confine cannot be combined with --worktree: linked worktrees use external Git metadata outside the confined directory. Omit --worktree and use a standalone checkout for confinement, or omit --confine.";
 
@@ -2414,6 +2416,11 @@ export async function runRootCommand(
 	// Checked first, so Windows is not told to drop --worktree for a mode it cannot run at all.
 	if (parsedArgs.confine && process.platform === "win32") {
 		process.stderr.write(`${CONFINE_UNSUPPORTED_PLATFORM_ERROR}\n`);
+		if (!deps.suppressProcessExit) process.exitCode = 1;
+		return;
+	}
+	if (parsedArgs.confine && parsedArgs.mode === "acp") {
+		process.stderr.write(`${CONFINE_ACP_ERROR}\n`);
 		if (!deps.suppressProcessExit) process.exitCode = 1;
 		return;
 	}

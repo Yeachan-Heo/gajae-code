@@ -41,12 +41,14 @@ async function readHeader(file: string): Promise<Record<string, unknown>> {
 }
 
 describe("--confine CLI launch", () => {
-	it.each([
-		{ worktreeArgs: ["--worktree"] },
-		{ worktreeArgs: ["--worktree", "confined"] },
-		{ worktreeArgs: ["-wconfined"] },
-	])("rejects worktree arguments %j before creation on every platform", async ({ worktreeArgs }) => {
-		const root = await fs.mkdtemp(path.join(os.tmpdir(), "confine-worktree-"));
+	/**
+	 * Run the CLI with `--confine` and `args` in an empty non-repository directory under
+	 * an isolated home, and report whether anything was created there or in the agent dir.
+	 */
+	async function launchConfined(
+		args: readonly string[],
+	): Promise<{ stdout: string; stderr: string; exitCode: number; cwdEntries: string[]; sessionsCreated: boolean }> {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "confine-launch-"));
 		const cwd = path.join(root, "workspace");
 		const home = path.join(root, "home");
 		const agentDir = path.join(root, "agent");
@@ -54,10 +56,8 @@ describe("--confine CLI launch", () => {
 			await fs.mkdir(cwd);
 			await fs.mkdir(home);
 			await fs.mkdir(agentDir);
-			// An empty non-repository makes any attempt to plan/create a worktree fail
-			// differently; the incompatible flags must be rejected before that step.
 			const proc = Bun.spawn(
-				[process.execPath, path.resolve(import.meta.dir, "../src/cli.ts"), "--confine", ...worktreeArgs],
+				[process.execPath, path.resolve(import.meta.dir, "../src/cli.ts"), "--confine", ...args],
 				{
 					cwd,
 					stdin: "ignore",
@@ -87,17 +87,48 @@ describe("--confine CLI launch", () => {
 				new Response(proc.stderr).text(),
 				proc.exited,
 			]);
-			expect(exitCode, `${stdout}\n${stderr}`).toBe(1);
-			expect(stderr).toContain("--confine cannot be combined with --worktree");
-			expect(stderr).toContain("external Git metadata outside the confined directory");
-			expect(stderr).toContain("Omit --worktree");
-			expect(stderr).toContain("omit --confine");
-			expect(await fs.readdir(cwd)).toEqual([]);
-			expect(fsSync.existsSync(path.join(agentDir, "sessions"))).toBe(false);
+			return {
+				stdout,
+				stderr,
+				exitCode,
+				cwdEntries: await fs.readdir(cwd),
+				sessionsCreated: fsSync.existsSync(path.join(agentDir, "sessions")),
+			};
 		} finally {
 			await fs.rm(root, { recursive: true, force: true });
 		}
+	}
+
+	it.each([
+		{ worktreeArgs: ["--worktree"] },
+		{ worktreeArgs: ["--worktree", "confined"] },
+		{ worktreeArgs: ["-wconfined"] },
+	])("rejects worktree arguments %j before creation on every platform", async ({ worktreeArgs }) => {
+		// An empty non-repository makes any attempt to plan/create a worktree fail
+		// differently; the incompatible flags must be rejected before that step.
+		const { stdout, stderr, exitCode, cwdEntries, sessionsCreated } = await launchConfined(worktreeArgs);
+		expect(exitCode, `${stdout}\n${stderr}`).toBe(1);
+		expect(stderr).toContain("--confine cannot be combined with --worktree");
+		expect(stderr).toContain("external Git metadata outside the confined directory");
+		expect(stderr).toContain("Omit --worktree");
+		expect(stderr).toContain("omit --confine");
+		expect(cwdEntries).toEqual([]);
+		expect(sessionsCreated).toBe(false);
 	}, 30_000);
+
+	it.skipIf(process.platform === "win32")(
+		"rejects --mode acp before any session exists",
+		async () => {
+			const { stdout, stderr, exitCode, cwdEntries, sessionsCreated } = await launchConfined(["--mode", "acp"]);
+			expect(exitCode, `${stdout}\n${stderr}`).toBe(1);
+			expect(stderr).toContain("--confine cannot be combined with --mode acp");
+			expect(stderr).not.toContain("The opened session is not confined");
+			expect(stdout).toBe("");
+			expect(cwdEntries).toEqual([]);
+			expect(sessionsCreated).toBe(false);
+		},
+		30_000,
+	);
 });
 
 describe("--confine session format version", () => {
