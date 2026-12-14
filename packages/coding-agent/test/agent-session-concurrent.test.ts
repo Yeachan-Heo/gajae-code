@@ -206,6 +206,36 @@ describe("AgentSession concurrent prompt guard", () => {
 		expect(session.agent.state.messages).toHaveLength(0);
 	});
 
+	it("queues a skill follow-up before the admitted predecessor starts streaming", async () => {
+		const started = Promise.withResolvers<void>();
+		await createSession(() => started.resolve());
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const refresh = vi.spyOn(session, "refreshGjcSubskillTools").mockImplementationOnce(async () => {
+			entered.resolve();
+			await release.promise;
+		});
+		const first = session.prompt("first");
+		try {
+			await entered.promise;
+			expect(session.isStreaming).toBe(false);
+			const accepted = vi.fn();
+			const pending = session.promptCustomMessage(
+				{ customType: "skill-prompt", content: "expanded skill", display: true, attribution: "user" },
+				{ streamingBehavior: "followUp", followUpQueuePolicy: "sequential", onPreflightAccepted: accepted },
+			);
+			release.resolve();
+			await Promise.all([started.promise, pending]);
+			expect(accepted).toHaveBeenCalledTimes(1);
+			expect(session.agent.snapshotFollowUp()).toMatchObject([{ content: "expanded skill" }]);
+		} finally {
+			release.resolve();
+			refresh.mockRestore();
+			await session.abort();
+			await first;
+		}
+	});
+
 	for (const streamingBehavior of ["steer", "followUp"] as const) {
 		it(`keeps a ${streamingBehavior} sibling queued across predecessor preflight reset`, async () => {
 			const started = Promise.withResolvers<void>();

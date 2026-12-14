@@ -250,6 +250,14 @@ interface AuthorizationFlow {
 	warningConfirmed?: boolean;
 }
 
+class CredentialOriginRequiredError extends Error {
+	readonly code = "credential_origin_required";
+
+	constructor() {
+		super("Set a single provider address before signing in or saving an API key.");
+	}
+}
+
 class AuthorizationBusyError extends Error {
 	readonly code = "busy";
 
@@ -415,6 +423,7 @@ export class AuthorizationControls {
 			stored: credentialKinds.size > 0,
 			configured: auth.hasAuth(provider, this.#session.credentialSessionId, {
 				owner: this.#session.modelRegistry.getAuthStorageOwner(),
+				baseUrl: this.#session.modelRegistry.getCredentialBaseUrl(provider),
 			}),
 			credentialKinds: [...credentialKinds].sort(),
 		};
@@ -484,7 +493,8 @@ export class AuthorizationControls {
 					throw new Error("Unknown authorization operation");
 			}
 		} catch (error) {
-			// Reconstruct only our fixed contention error; never pass through dependency text or codes.
+			// Reconstruct only fixed errors; never pass through dependency text or codes.
+			if (error instanceof CredentialOriginRequiredError) throw new CredentialOriginRequiredError();
 			if (error instanceof AuthorizationBusyError) throw new AuthorizationBusyError();
 			if (error instanceof AuthorizationKeyRejectedError) throw new AuthorizationKeyRejectedError(error.code);
 			if (error instanceof AuthorizationBrokerManagedError) throw new AuthorizationBrokerManagedError();
@@ -601,7 +611,7 @@ export class AuthorizationControls {
 		if (this.#active || this.#mutation) throw new AuthorizationBusyError();
 		if (!this.#status(provider).canEnroll) throw new Error("Provider enrollment is unavailable");
 		const baseUrl = this.#session.modelRegistry.getCredentialBaseUrl(provider);
-		if (!baseUrl) throw new Error("Login requires a single known provider origin");
+		if (!baseUrl) throw new CredentialOriginRequiredError();
 		const flow: AuthorizationFlow = {
 			state: { id: crypto.randomUUID(), provider, status: "authorizing", stored: this.#status(provider).stored },
 			abort: new AbortController(),
@@ -845,7 +855,7 @@ export class AuthorizationControls {
 			throw new Error("API key storage is unavailable");
 		return this.#exclusive(async (): Promise<AuthorizationKeyStored> => {
 			const baseUrl = this.#session.modelRegistry.getCredentialBaseUrl(provider);
-			if (!baseUrl) throw new Error("API key storage requires a single known provider origin");
+			if (!baseUrl) throw new CredentialOriginRequiredError();
 			const credential = bindCredentialToOrigin({ type: "api_key", key }, baseUrl);
 			if (getProviderAuthDescriptor(provider).methods.apiKey?.validates) {
 				try {
