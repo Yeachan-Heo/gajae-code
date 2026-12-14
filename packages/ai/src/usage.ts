@@ -208,6 +208,8 @@ export interface UsageFetchContext {
 /** Provider implementation for fetching usage information. */
 export interface UsageProvider {
 	id: Provider;
+	/** Effective usage base after provider defaults, overrides and credential-specific routing. */
+	resolveUsageBaseUrl?(params: UsageFetchParams): string | undefined;
 	fetchUsage(params: UsageFetchParams, ctx: UsageFetchContext): Promise<UsageReport | null>;
 	supports?(params: UsageFetchParams): boolean;
 }

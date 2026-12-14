@@ -1,5 +1,6 @@
+import * as path from "node:path";
 import { isEnoent, isKnownSinkPeerClosedError, logger, postmortem, untilAborted } from "@gajae-code/utils";
-import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
+import { projectSafeGoplsEnv, projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { formatCrashDiagnosticNotice, writeCrashReport } from "../debug/crash-diagnostics";
 import { registerResourceOwner, spawnOwnedProcess } from "../runtime/process-lifecycle";
 import { getActiveWorkspaceConfinement, readFileTextInsideActiveWorkspace } from "../tools/path-utils";
@@ -500,6 +501,13 @@ export const WARMUP_TIMEOUT_MS = 5000;
 /** Max time to wait for the server to report project loading completion via $/progress */
 const PROJECT_LOAD_TIMEOUT_MS = 15_000;
 
+/** Whether this server is `gopls`: by its config entry, or because the command names it (`go run …/gopls@latest`). */
+function startsGopls(config: ServerConfig): boolean {
+	if (config.isGopls) return true;
+	const command = [config.resolvedCommand ?? config.command, ...(config.args ?? [])];
+	return command.some(word => /^gopls(?:\.exe|@.*)?$/i.test(path.basename(word)));
+}
+
 /**
  * Get or create an LSP client for the given server configuration and working directory.
  * @param config - Server configuration
@@ -558,7 +566,7 @@ export async function getOrCreateClient(config: ServerConfig, cwd: string, initT
 			const owner = spawnOwnedProcess([command, ...args], {
 				cwd,
 				stdin: "pipe",
-				env: { ...projectSafeSpawnEnv(), ...env },
+				env: { ...(startsGopls(config) ? projectSafeGoplsEnv() : projectSafeSpawnEnv()), ...env },
 				name: `lsp:${config.command}`,
 				preparePostmortemDispose: () => shutdownAll(),
 			});

@@ -343,7 +343,7 @@ export interface ExecutorOptions {
 	index: number;
 	id: string;
 	modelOverride?: string | string[];
-	/** Require the resolved child to use this exact provider/model before sending its prompt. */
+	/** Require this exact provider/model before prompt dispatch and for all maintenance calls. */
 	requiredModel?: string;
 	runMode?: "initial" | "resume" | "message";
 	resumeMessage?: string;
@@ -1248,6 +1248,8 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 	}
 	if (options.blockImages) {
 		subagentSettings.set("images.blockImages", true);
+		// Overflow promotion runs before compaction and could forward masked evidence outside the critic chain.
+		subagentSettings.set("contextPromotion.enabled", false);
 		// Summaries convert the transcript without the image filter. This turns off ordinary compaction;
 		// a forced (emergency or overflow-recovery) one still runs, so it must stay local and text-only:
 		// remote compaction sends tool-result images.
@@ -1255,8 +1257,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 		subagentSettings.set("compaction.remoteEnabled", false);
 	}
 	if (options.requiredModel) {
-		// Context promotion and compaction can send evidence outside the configured model chain.
-		subagentSettings.set("contextPromotion.enabled", false);
+		// Keep ordinary compaction off; forced compaction is restricted by the session's maintenance pin.
 		subagentSettings.set("compaction.enabled", false);
 	}
 	const configuredSubagentServiceTier = subagentSettings.get("serviceTier");
@@ -2259,6 +2260,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 					settings: subagentSettings,
 					providerSessionId: canonicalChildScope,
 					model,
+					requiredMaintenanceModel: options.requiredModel,
 					thinkingLevel: effectiveThinkingLevel,
 					activeModelProfile: options.parentActiveModelProfile,
 					modelProfileOwnershipMarker: options.parentModelProfileOwnershipMarker,
