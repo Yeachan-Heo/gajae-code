@@ -5691,16 +5691,27 @@ export class AgentSession {
 		revokeExactMcpControls(this);
 	}
 
-	#assertPinnedExplicitAuditSource(
-		transcript: SessionManager,
-		pinned: FreshAuditRecoveryTransition["sourceTranscript"],
-	): void {
+	#verifyAuditRestartPredecessor(
+		predecessor: FreshAuditTransitionIdentity,
+		pinnedExplicitSource: FreshAuditRecoveryTransition["sourceTranscript"] | undefined,
+	): FreshAuditRecoveryTransition["sourceTranscript"] {
 		try {
-			transcript.assertAuditRecoveryTranscript(pinned);
+			this.#assertAuditRestartPredecessor(predecessor);
+			if (pinnedExplicitSource) {
+				predecessor.manager.assertAuditRecoveryTranscript(pinnedExplicitSource);
+				return pinnedExplicitSource;
+			}
+			return predecessor.manager.captureAuditRecoveryTranscript();
 		} catch (error) {
-			this[quarantineFreshAuditAdmission]();
+			if (!this.#sessionAdmissionClosed) this[quarantineFreshAuditAdmission]();
 			throw error;
 		}
+	}
+
+	#assertAuditRestartPredecessor(predecessor: FreshAuditTransitionIdentity): void {
+		if (matchesFreshAuditTransitionIdentity(this.sessionManager, predecessor)) return;
+		this[quarantineFreshAuditAdmission]();
+		throw new Error("The active session changed before restart from audit could adopt its successor.");
 	}
 
 	/** Conversation publishers also must not interpose before a restart seed. */
@@ -24102,21 +24113,19 @@ export class AgentSession {
 		}
 		// Acquire the shared session-transition lease only when starting a fresh transition
 		// (the dedup above returns the in-flight promise without re-acquiring).
+		const auditPredecessor = audit ? captureFreshAuditTransitionIdentity(this.sessionManager) : undefined;
 		this.#beginSessionTransition(audit ? "restart-from-audit" : "new-session");
 		const previousSessionId = this.sessionId;
-		const previousManager = this.sessionManager;
-		const previousGeneration = audit?.pinnedExplicitSource && previousManager.getSessionIdentityGeneration();
-		const transition = this.#runNewSessionTransition(options).finally(async () => {
+		const transition = this.#runNewSessionTransition(options, auditPredecessor).finally(async () => {
 			try {
 				if (
+					auditPredecessor &&
+					!this.#sessionTransitionCommitted &&
 					!this.#isDisposed &&
-					!this.#sessionAdmissionClosed &&
-					audit?.pinnedExplicitSource &&
-					this.sessionManager === previousManager &&
-					previousManager.getSessionIdentityGeneration() === previousGeneration
+					!this.#sessionAdmissionClosed
 				) {
-					// Vetoes and other pre-adoption exits must not reopen a displaced explicit file.
-					this.#assertPinnedExplicitAuditSource(previousManager, audit.pinnedExplicitSource);
+					// A veto or error must not release an active runtime over a displaced source.
+					this.#verifyAuditRestartPredecessor(auditPredecessor, audit?.pinnedExplicitSource);
 				}
 				if (!this.#isDisposed && !this.#sessionAdmissionClosed && !this.#auditRuntimeNeedsInitialization)
 					this.#reconnectToAgent();
@@ -24140,8 +24149,14 @@ export class AgentSession {
 		return transition;
 	}
 
-	async #runNewSessionTransition(options?: AgentNewSessionOptions): Promise<boolean> {
+	async #runNewSessionTransition(
+		options: AgentNewSessionOptions | undefined,
+		auditPredecessor: FreshAuditTransitionIdentity | undefined,
+	): Promise<boolean> {
 		const audit = options?.[freshAuditSeedTransition];
+		const assertPredecessor = auditPredecessor
+			? () => this.#assertAuditRestartPredecessor(auditPredecessor)
+			: undefined;
 		const previousWorkflowGateSessionId = this.sessionId;
 		const adoptSuccessor = (
 			transcript: SessionManager,
@@ -24150,18 +24165,21 @@ export class AgentSession {
 			// Construct before adoption: opening the durable gate store may fail. Publish only
 			// after the identity moves, before any fallible teardown can strand the old emitter.
 			const workflowGateEmitter = this.#constructWorkflowGateEmitter(prepared.sessionId);
-			const pinnedExplicitSource = audit?.pinnedExplicitSource;
-			if (pinnedExplicitSource) this.#assertPinnedExplicitAuditSource(transcript, pinnedExplicitSource);
-			const auditSource = pinnedExplicitSource ?? (audit && transcript.captureAuditRecoveryTranscript());
+			const auditSource =
+				auditPredecessor && this.#verifyAuditRestartPredecessor(auditPredecessor, audit?.pinnedExplicitSource);
 			try {
 				this.#commitPreparedSessionWithExactMcpBoundary(prepared);
 			} finally {
-				// The manager can adopt before its post-commit work throws.
+				// Only this transition's prepared successor counts as its own adoption,
+				// including when the manager adopts and then throws during retirement.
 				if (
 					auditSource &&
-					(transcript.getSessionId() !== auditSource.sessionId || this.sessionFile !== previousSessionFile)
+					this.sessionManager === transcript &&
+					transcript.getSessionId() === prepared.sessionId &&
+					transcript.getSessionFile() === prepared.sessionFile
 				) {
 					this.#auditRuntimeNeedsInitialization = true;
+					this.#commitSessionTransition();
 				}
 			}
 			if (!audit || !auditSource) {
@@ -24193,7 +24211,6 @@ export class AgentSession {
 				this.#assertAdoptedAuditSession = assertCurrent;
 				audit.onAdopted(auditSource);
 			} finally {
-				this.#commitSessionTransition();
 				try {
 					this.#resetAdoptedAuditConversation();
 				} finally {
@@ -24222,12 +24239,14 @@ export class AgentSession {
 				reason: "new",
 			})) as SessionBeforeSwitchResult | undefined;
 
+			assertPredecessor?.();
 			if (result?.cancel) {
 				return false;
 			}
 		}
 		if (audit) {
 			await audit.beforeAuditSwitch?.();
+			assertPredecessor?.();
 			this.#assertSessionAdmissionOpen();
 		}
 
@@ -24253,13 +24272,15 @@ export class AgentSession {
 					await Bun.sleep(10);
 				}
 			}
-			await this.#settlePredecessorForSessionTransition();
+			await this.#settlePredecessorForSessionTransition(assertPredecessor);
+			assertPredecessor?.();
 			this.#settleSteeringDisownedWhileDisconnected(steeringBeforeAbort);
 			this.#cancelOwnAsyncJobs();
 			this.#closeAllProviderSessions("new session");
 			this.#rebindProviderSessionState(new Map());
 			this.#resetActiveSdkRunOwnership();
 			if (!options?.drop) await this.sessionManager.flushBeforeLeaving();
+			assertPredecessor?.();
 			const transcript = this.sessionManager;
 			const noLeasePreviousSessionIdentity = transcript.getSessionId();
 			const noLeasePreviousSessionFile = transcript.getSessionFile();
@@ -24316,6 +24337,7 @@ export class AgentSession {
 		if (!ownerId) throw new Error("Owner subagent shutdown owner became unavailable.");
 		const previousSessionIdentity = this.sessionManager.getSessionId();
 		const previousSessionIdentityFile = this.sessionManager.getSessionFile();
+		let ownerShutdownCommitted = false;
 		try {
 			try {
 				manager.runOwnerProducerCleanupsStrict({ ownerId });
@@ -24333,7 +24355,6 @@ export class AgentSession {
 						"Unable to confirm owned subagent cleanup; session was not replaced. Wait for or inspect remaining subagents, then retry /new.",
 						"new-session-subagent-cleanup",
 					);
-					manager.finishOwnerSubagentShutdown(lease, "release", { drainResumeQueue: !this.#isDisposed });
 					return false;
 				}
 			} catch {
@@ -24342,19 +24363,20 @@ export class AgentSession {
 					"Unable to confirm owned subagent cleanup; session was not replaced. Wait for or inspect remaining subagents, then retry /new.",
 					"new-session-subagent-cleanup",
 				);
-				manager.finishOwnerSubagentShutdown(lease, "release", { drainResumeQueue: !this.#isDisposed });
 				return false;
 			}
 
-			await this.#settlePredecessorForSessionTransition();
+			await this.#settlePredecessorForSessionTransition(assertPredecessor);
 			if (!(await manager.waitForOwnerInFlightDeliveries(ownerId))) {
 				throw new Error("Owned async deliveries did not settle before session replacement.");
 			}
+			assertPredecessor?.();
 			if (!options?.drop) await this.sessionManager.flushBeforeLeaving();
 
 			if (!(await manager.cancelAndSettleOwnerJobs(ownerId))) {
 				throw new Error("Owned async jobs did not settle before session replacement.");
 			}
+			assertPredecessor?.();
 			const transcript = this.sessionManager;
 			const prepared = await transcript.prepareNewSession(options);
 			let auditSuccessor: AdoptedAuditSuccessor | undefined;
@@ -24402,15 +24424,25 @@ export class AgentSession {
 					logger.error("Failed to delete session during /drop", { err });
 				}
 			}
-			manager.finishOwnerSubagentShutdown(lease, "commit");
+			ownerShutdownCommitted = true;
 			return true;
 		} catch (error) {
-			if (this.sessionManager.getSessionId() !== previousSessionIdentity) {
+			ownerShutdownCommitted = auditPredecessor
+				? this.#sessionTransitionCommitted
+				: this.sessionManager.getSessionId() !== previousSessionIdentity;
+			throw error;
+		} finally {
+			if (ownerShutdownCommitted) {
 				manager.finishOwnerSubagentShutdown(lease, "commit");
 			} else {
-				manager.finishOwnerSubagentShutdown(lease, "release", { drainResumeQueue: !this.#isDisposed });
+				try {
+					if (!this.#isDisposed && !this.#sessionAdmissionClosed) assertPredecessor?.();
+				} finally {
+					manager.finishOwnerSubagentShutdown(lease, "release", {
+						drainResumeQueue: !this.#isDisposed && !this.#sessionAdmissionClosed,
+					});
+				}
 			}
-			throw error;
 		}
 	}
 

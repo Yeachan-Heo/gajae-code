@@ -1787,6 +1787,7 @@ export class CommandController {
 			cancelAudit,
 		);
 
+		const sourceIdentity = captureFreshAuditTransitionIdentity(session.sessionManager);
 		let audit: FreshAuditResult;
 		try {
 			audit = await runFreshAudit(session, {
@@ -1819,8 +1820,15 @@ export class CommandController {
 			"Continue without sharing",
 		]);
 		if (this.ctx.isStopped?.()) return;
+		if (
+			(choice === restartOption || choice === shareOption) &&
+			(this.ctx.session !== session || !matchesFreshAuditTransitionIdentity(session.sessionManager, sourceIdentity))
+		) {
+			this.ctx.showWarning("The audited session is no longer active. The selection was not applied.");
+			return;
+		}
 		if (canRestart && choice === restartOption) {
-			await this.#restartFromAudit(session, audit, captureSessionSwitchCleanup);
+			await this.#restartFromAudit(session, audit, sourceIdentity, captureSessionSwitchCleanup);
 			return;
 		}
 		if (choice === shareOption) {
@@ -1890,6 +1898,7 @@ export class CommandController {
 	async #restartFromAudit(
 		session: InteractiveModeContext["session"],
 		audit: FreshAuditResult,
+		sourceIdentity: FreshAuditTransitionIdentity,
 		captureSessionSwitchCleanup?: () => (kind: "successor" | "rollback") => void,
 	): Promise<void> {
 		const manager = session.sessionManager;
@@ -1897,10 +1906,6 @@ export class CommandController {
 			this.ctx.session === session &&
 			session.sessionManager === manager &&
 			matchesFreshAuditTransitionIdentity(manager, identity);
-		const sourceIdentity = {
-			...captureFreshAuditTransitionIdentity(manager),
-			sessionId: audit.record.sourceSessionId,
-		};
 		const isCurrentSource = () => isCurrent(sourceIdentity);
 		if (!isCurrentSource()) {
 			this.ctx.showWarning("Restart from audit failed: the audited session is no longer active.");

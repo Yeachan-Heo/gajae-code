@@ -205,6 +205,11 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 	it.each([
 		"success",
 		"veto",
+		"explicit veto",
+		"managed manager rotates before new",
+		"managed manager rotates before new and vetoes",
+		"explicit manager rotates before new",
+		"explicit manager rotates before new and vetoes",
 		"rollback",
 		"rollback restores successor",
 		"rollback source cleanup fails",
@@ -232,7 +237,9 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		const explicitReplacedInSelector = outcome === "rollback explicit source replaced in selector";
 		const explicitDisplaced = explicitReplaced || explicitReplacedInSelector;
 		const explicitControl = outcome === "rollback explicit source unchanged";
-		const explicit = explicitDisplaced || explicitControl;
+		const initialVeto = outcome === "veto" || outcome === "explicit veto";
+		const rotatesBeforeNew = outcome.includes("manager rotates before new");
+		const explicit = explicitDisplaced || explicitControl || outcome.startsWith("explicit ");
 		const destination = explicit
 			? SessionManager.explicitDestination(path.join(cwd, "explicit-sessions"))
 			: SessionManager.managedDestination(cwd, cwd);
@@ -250,7 +257,9 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		const newInput = vi.fn(() => undefined);
 		const sharedInput = vi.fn(() => undefined);
 		const lateInput = vi.fn(() => undefined);
-		const beforeSwitch = vi.fn(() => (outcome === "veto" ? { cancel: true as const } : undefined));
+		const beforeSwitch = vi.fn(() =>
+			initialVeto || (rotatesBeforeNew && outcome.endsWith("and vetoes")) ? { cancel: true as const } : undefined,
+		);
 		const sourceChanged = outcome === "rollback source missing" || outcome === "rollback source replaced";
 		const sameIdBeforeLoad = outcome === "rollback source replaced with same id before load";
 		const sameIdDuringLookup = outcome === "rollback source rewritten with same id during lookup";
@@ -274,6 +283,8 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 			sourceChangesDuringLookup ||
 			managerRotates ||
 			rotatesBeforeResume ||
+			rotatesBeforeNew ||
+			initialVeto ||
 			vetoesResume ||
 			explicit ||
 			outcome === "rollback restores successor" ||
@@ -362,6 +373,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				};
 			};
 			if (rotatesBeforeResume) mutateRollbackSource = rotateManager;
+			if (rotatesBeforeNew) mutateBeforeNew = rotateManager;
 			const moveSource = async () => {
 				originalTranscript = await Bun.file(sourceFile).text();
 				if (sameIdDuringLookup || explicitDisplaced) await Bun.write(originalSourceFile, originalTranscript);
@@ -670,15 +682,10 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				expect((await successor.exists()) ? await successor.text() : undefined).toBe(rejectedRestore.successor);
 				return;
 			}
-			if (managerRotates || rotatesBeforeResume) {
+			if (managerRotates || rotatesBeforeResume || rotatesBeforeNew) {
 				if (!rotated) throw new Error("Fixture did not rotate the manager during recovery");
 				if (!originalTranscript) throw new Error("Missing source transcript before manager rotation");
 				expect(rotated.sourceWasLive).toBe(managerRotates);
-				expect(warning).toHaveBeenCalledWith(
-					expect.stringContaining(
-						managerRotates ? "The staged source session changed" : "The active session changed",
-					),
-				);
 				expect(manager.getSessionId()).toBe(rotated.id);
 				expect(manager.getSessionFile()).toBe(rotated.file);
 				expect(manager.getSessionIdentityGeneration()).toBe(rotated.generation);
@@ -707,6 +714,16 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				await auditAgain(1);
 				await created.session.awaitSessionSettlement();
 				expect(mock.calls).toEqual([]);
+				if (rotatesBeforeNew) {
+					expect(beforeSwitch).toHaveBeenCalledTimes(1);
+					expect(warning).toHaveBeenCalledWith(expect.stringContaining("Start a new GJC process"));
+				} else {
+					expect(warning).toHaveBeenCalledWith(
+						expect.stringContaining(
+							managerRotates ? "The staged source session changed" : "The active session changed",
+						),
+					);
+				}
 				expect(await Bun.file(rotated.file).text()).toBe(rotated.transcript);
 				expect(await Bun.file(sourceFile).text()).toBe(originalTranscript);
 				return;
@@ -1018,14 +1035,27 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				return;
 			}
 			expect(beforeSwitch).toHaveBeenCalledTimes(1);
-			expect(auditMode.planModeController.enabled).toBe(outcome === "veto");
+			expect(auditMode.planModeController.enabled).toBe(initialVeto);
 			terminal.sendInput("b");
 			expect(sharedInput).toHaveBeenCalledTimes(outcome === "provenance failure" ? 0 : 1);
-			expect(lateInput).toHaveBeenCalledTimes(outcome === "veto" ? 1 : 0);
-			if (outcome === "veto") {
+			expect(lateInput).toHaveBeenCalledTimes(initialVeto ? 1 : 0);
+			if (initialVeto) {
 				expect(manager.getSessionId()).toBe(sourceId);
+				expect(manager.getSessionFile()).toBe(sourceFile);
+				expect(manager.getSessionIdentityGeneration()).toBe(sourceGeneration);
 				expect(oldInput).toHaveBeenCalledWith("b");
 				expect(widgets()).toContain("Source-only widget");
+				const followUp = "Continue after the initial veto";
+				const reply = "Reply in the original session";
+				const mock = createMockModel({ handler: { content: [reply] } });
+				created.session.agent.streamFn = mock.stream;
+				await created.session.prompt(followUp);
+				await created.session.awaitSessionSettlement();
+				expect(mock.calls.some(call => JSON.stringify(call.context.messages).includes(followUp))).toBe(true);
+				const transcript = await Bun.file(sourceFile).text();
+				expect(transcript).toContain(request);
+				expect(transcript).toContain(followUp);
+				expect(transcript).toContain(reply);
 			} else {
 				expect(manager.getSessionId()).not.toBe(sourceId);
 				expect(oldInput).not.toHaveBeenCalled();

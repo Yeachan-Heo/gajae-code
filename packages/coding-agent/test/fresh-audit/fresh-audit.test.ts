@@ -5140,6 +5140,37 @@ describe("fresh-audit publication and sharing", () => {
 		]);
 	});
 
+	it.each([
+		RESTART_CHOICE,
+		"Share the audit with the agent",
+	])("preserves a draft across a nested same-ID selector switch: %s", async choice => {
+		await submit();
+		setThemeInstance(await loadTestTheme());
+		const { session, sessionManager } = ctx;
+		const file = session.sessionFile;
+		if (!file) throw new Error("missing saved session");
+		const copy = path.join(path.dirname(file), "selector-copy.jsonl");
+		const originalId = sessionManager.getSessionId();
+		const draft = "Pending input for another session file";
+		const tui = view(async () => {
+			await sessionManager.flush();
+			fs.copyFileSync(file, copy);
+			expect(await session.switchSession(copy)).toBe(true);
+			expect(sessionManager.getSessionId()).toBe(originalId);
+			await sessionManager.saveDraft(draft);
+			return choice;
+		});
+		await tui.command.handleFreshAuditCommand("");
+		expect(tui.showWarning).toHaveBeenCalledWith(expect.stringMatching(/session/i));
+		expect(tui.showError).not.toHaveBeenCalled();
+		expect(session.sessionFile).toBe(copy);
+		expect(await sessionManager.consumeDraft()).toBe(draft);
+		expect(restartSeeds(session)).toEqual([]);
+		expect(session.messages.some(m => m.role === "custom" && m.customType === FRESH_AUDIT_SHARED_MESSAGE_TYPE)).toBe(
+			false,
+		);
+	});
+
 	it("preserves the unrelated session's pending draft and tool when an audit restart is refused", async () => {
 		await submit();
 		setThemeInstance(await loadTestTheme());
