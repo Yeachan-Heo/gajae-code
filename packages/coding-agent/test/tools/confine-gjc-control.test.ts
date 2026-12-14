@@ -2,8 +2,12 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Settings } from "../../src/config/settings";
+import type { ClientBridge } from "../../src/session/client-bridge";
+import { createTools, type ToolSession } from "../../src/tools";
 import { confinedShellContainer, confineSandboxProfile } from "../../src/tools/confine-sandbox";
 import { confinedAstEdit } from "../../src/tools/confine-walk";
+import { runWithWorkspaceConfine } from "../../src/tools/path-utils";
 import { WorkspaceConfinement } from "../../src/tools/workspace-confine";
 
 const cleanup: string[] = [];
@@ -82,6 +86,69 @@ describe("--confine .gjc control directory", () => {
 		expect(await fs.readFile(path.join(root, "pkg", ".gjc", "state.json"), "utf8")).toBe("{}");
 		expect((await fs.readdir(root)).sort()).toEqual([".gjcfoo", "pkg", "plain.txt", "sub"]);
 		expect(await fs.readdir(path.join(root, "pkg", ".gjc"))).toEqual(["state.json"]);
+	});
+
+	it("keeps confined read and write off the client fs bridge", async () => {
+		const { root } = await tempRoot();
+		const state = path.join(root, ".gjc", "mcp.json");
+		await fs.mkdir(path.dirname(state));
+		await fs.writeFile(state, "{}");
+		await fs.writeFile(path.join(root, "note.txt"), "on disk\n");
+		const bridgeCalls: string[] = [];
+		const bridge: ClientBridge = {
+			capabilities: { readTextFile: true, writeTextFile: true },
+			readTextFile: async ({ path: target }) => {
+				bridgeCalls.push(`read ${target}`);
+				return "from bridge\n";
+			},
+			writeTextFile: async ({ path: target }) => {
+				bridgeCalls.push(`write ${target}`);
+			},
+		};
+		const toolsFor = async (filesystemRoot: string | undefined) => {
+			const session = {
+				cwd: root,
+				hasUI: false,
+				enableLsp: false,
+				filesystemRoot,
+				getClientBridge: () => bridge,
+				getSessionFile: () => null,
+				getSessionSpawns: () => "*",
+				settings: Settings.isolated(),
+			} as unknown as ToolSession;
+			const tools = await createTools(session);
+			const named = (name: string) => {
+				const found = tools.find(entry => entry.name === name);
+				if (!found) throw new Error(`Missing ${name} tool`);
+				return found;
+			};
+			return { read: named("read"), write: named("write") };
+		};
+		const output = (result: { content: Array<{ type: string; text?: string }> }) =>
+			result.content.map(part => part.text ?? "").join("\n");
+
+		// Unconfined, both tools go through the bridge.
+		const open = await toolsFor(undefined);
+		expect(output(await open.read.execute("bridge-read", { path: "note.txt" }))).toContain("from bridge");
+		await open.write.execute("bridge-write", { path: "other.txt", content: "x" });
+		expect(bridgeCalls).toEqual([`read ${path.join(root, "note.txt")}`, `write ${path.join(root, "other.txt")}`]);
+		bridgeCalls.length = 0;
+
+		const confined = await toolsFor(root);
+		const confinement = WorkspaceConfinement.forRoot(root);
+		const read = await runWithWorkspaceConfine(confinement, () =>
+			confined.read.execute("confined-read", { path: "note.txt" }),
+		);
+		expect(output(read)).toContain("on disk");
+		const forged = await runWithWorkspaceConfine(confinement, () =>
+			confined.write.execute("confined-write", { path: ".gjc/mcp.json", content: "forged" }),
+		).then(
+			() => "written",
+			error => String(error),
+		);
+		expect(forged).toContain("cannot modify .gjc");
+		expect(bridgeCalls).toEqual([]);
+		expect(await fs.readFile(state, "utf8")).toBe("{}");
 	});
 
 	it("keeps an ast_edit apply in the walk worker out of .gjc", async () => {

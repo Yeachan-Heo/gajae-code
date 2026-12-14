@@ -683,6 +683,9 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 	}
 
 	#routeWriteThroughBridge(absolutePath: string, content: string): Promise<void> | undefined {
+		// The bridge host is not sandboxed and would skip the pinned walk and the .gjc check;
+		// a confined write stays on WorkspaceConfinement.
+		if (this.session.filesystemRoot !== undefined) return undefined;
 		const bridge = this.session.getClientBridge?.();
 		if (!bridge?.capabilities.writeTextFile || !bridge.writeTextFile) return undefined;
 		return bridge.writeTextFile({ path: absolutePath, content });

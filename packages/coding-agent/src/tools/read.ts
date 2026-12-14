@@ -2337,6 +2337,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		absolutePath: string,
 		options?: { line?: number; limit?: number },
 	): Promise<string> | undefined {
+		// The bridge host is not sandboxed and opens the path by name; a confined read stays on the pinned walk.
+		if (this.session.filesystemRoot !== undefined) return undefined;
 		const bridge = this.session.getClientBridge?.();
 		if (!bridge?.capabilities.readTextFile || !bridge.readTextFile) return undefined;
 		return bridge.readTextFile({ path: absolutePath, ...options });
