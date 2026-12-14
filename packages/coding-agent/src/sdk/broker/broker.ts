@@ -5881,8 +5881,16 @@ export class Broker {
 		if (!entry) return error("not_found", "lifecycle operation was not found");
 		if (entry.fingerprint !== acceptedFingerprint)
 			return error("idempotency_conflict", "lifecycle request fingerprint differs");
-		if (entry.state === "terminal_uncertain")
+		if (entry.state === "terminal_uncertain") {
+			if (
+				requestedOperation === "session.release_idle" &&
+				isBrokerResponse(entry.response) &&
+				!entry.response.ok &&
+				entry.response.error.code === "terminal_uncertain"
+			)
+				return entry.response;
 			return error("terminal_uncertain", "lifecycle outcome is still uncertain");
+		}
 		if (entry.state !== "terminal_ok" && entry.state !== "terminal_error")
 			return error("lifecycle_pending", "lifecycle outcome is still pending");
 		return isBrokerResponse(entry.response)
