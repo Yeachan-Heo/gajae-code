@@ -19,6 +19,7 @@ import {
 	persistFreshAuditRecord,
 } from "./audit";
 import {
+	assertCarriedRequestMasking,
 	extractEveryUserRequest,
 	FRESH_AUDIT_ENTRY_TYPE,
 	FRESH_AUDIT_RESTART_MESSAGE_TYPE,
@@ -56,7 +57,8 @@ export interface RestartFromAuditResult {
 }
 
 /** A carried request as written into the seed; image references point at the new session's artifacts. */
-export type FreshAuditCarriedRequest = Pick<FreshAuditUserRequest, "text" | "images" | "truncatedChars">;
+export type FreshAuditCarriedRequest = Pick<FreshAuditUserRequest, "text" | "images" | "truncatedChars"> &
+	Pick<FreshAuditUserRequestDraft, "fieldSpans">;
 
 export interface FreshAuditRestartDetails {
 	/** Names this seed's provenance record (`recordRestartSeedProvenance`); a message without one is no seed. */
@@ -221,7 +223,7 @@ function verifySourceRequests(
 	artifact: string,
 	recorded: Partial<FreshAuditEntryData>,
 	recordedSeeds: ReadonlySet<string>,
-): void {
+): FreshAuditUserRequestDraft[] {
 	const branch = session.sessionManager.getBranchForFidelity();
 	const copy = recorded.copiedFrom;
 	if (record.sourceSessionId !== record.bundle.sessionId) throw new Error("Audit source identity mismatch.");
@@ -248,7 +250,7 @@ function verifySourceRequests(
 	const redact = mask?.hasSecrets() ? checkedRedactor(text => mask.obfuscate(text)) : undefined;
 	const requests = extractEveryUserRequest(branch, recordedSeeds, redact);
 	const carried = requests.filter(request => request.carried);
-	for (const [position, request] of record.bundle.userRequests.entries.entries()) {
+	return record.bundle.userRequests.entries.map((request, position) => {
 		const own = copy ? carried[position] : requests[request.index - 1];
 		if (
 			!own ||
@@ -259,13 +261,15 @@ function verifySourceRequests(
 			throw new Error(
 				`User request ${request.index} no longer matches this audit or its masking settings. Run /fresh-audit again before restarting.`,
 			);
-	}
+		return own;
+	});
 }
 
 /** Copy the preloaded request images into the current (new) session and remap their references. */
 async function copyRequestImages(
 	session: AgentSession,
 	record: FreshAuditRecord,
+	sourceRequests: readonly FreshAuditUserRequestDraft[],
 	payloads: ReadonlyMap<string, string>,
 	assertCanSeedSuccessor: () => void,
 ): Promise<{ userRequests: FreshAuditCarriedRequest[]; attachments: ImageContent[] }> {
@@ -273,7 +277,7 @@ async function copyRequestImages(
 	const copied = new Map<string, FreshAuditImageRef>();
 	const attachments: ImageContent[] = [];
 	const userRequests: FreshAuditCarriedRequest[] = [];
-	for (const request of record.bundle.userRequests.entries) {
+	for (const [position, request] of record.bundle.userRequests.entries.entries()) {
 		const images: FreshAuditImageRef[] = [];
 		for (const ref of request.images ?? []) {
 			const key = `${ref.sha256}:${ref.mimeType}`;
@@ -289,8 +293,11 @@ async function copyRequestImages(
 			images.push(target);
 		}
 		const { text, truncatedChars } = request;
+		// The live and saved masked texts have already been matched, including their length.
+		const { fieldSpans } = sourceRequests[position];
 		userRequests.push({
 			text,
+			...(fieldSpans ? { fieldSpans } : {}),
 			...(images.length > 0 ? { images } : {}),
 			...(truncatedChars ? { truncatedChars } : {}),
 		});
@@ -370,7 +377,11 @@ async function assertNoLiveWorkflows(cwd: string, sessionId: string): Promise<vo
 /** A previously valid hash says nothing about today's masking policy. Check decoded
  * strings and keys before JSON escaping can split a literal secret. Do not rewrite
  * the saved evidence under the original hashes. */
-function assertCopySafe(session: AgentSession, record: FreshAuditRecord): void {
+function assertCopySafe(
+	session: AgentSession,
+	record: FreshAuditRecord,
+	sourceRequests?: readonly FreshAuditUserRequestDraft[],
+): void {
 	const mask = session.secretObfuscator;
 	if (!mask?.hasSecrets()) return;
 	const refuse = (): never => {
@@ -398,6 +409,12 @@ function assertCopySafe(session: AgentSession, record: FreshAuditRecord): void {
 	}
 	if (record.bundle.userRequests.entries.some(request => request.images?.length)) refuse();
 	const transcript = checkedRedactor((text: string) => mask.obfuscate(text));
+	// Successor settings may differ from those used to verify the source branch.
+	for (const [position, source] of (sourceRequests ?? []).entries()) {
+		if (!source.carried && !source.fieldSpans?.length) continue;
+		const request = record.bundle.userRequests.entries[position];
+		assertCarriedRequestMasking(request.text, request.truncatedChars ?? 0, source.fieldSpans, transcript);
+	}
 	function check(value: unknown, redact: (text: string) => string): void {
 		if (typeof value === "string") {
 			if (redact(value) !== value) refuse();
@@ -515,7 +532,7 @@ async function restartFromAuditExclusive(
 	assertStillSource();
 	const recordedSeeds = recordedRestartSeeds(session, source.getBranchForFidelity());
 	assertStillSource();
-	verifySourceRequests(session, record, sourceArtifact, recorded, recordedSeeds);
+	const sourceRequests = verifySourceRequests(session, record, sourceArtifact, recorded, recordedSeeds);
 	const payloads = await preloadRequestImages(session, record, recordedSeeds);
 	assertStillSource();
 	// The previous session must be reopenable if seeding the new one fails.
@@ -560,7 +577,7 @@ async function restartFromAuditExclusive(
 						}
 					};
 					assertCanSeedSuccessor();
-					assertCopySafe(session, record);
+					assertCopySafe(session, record, sourceRequests);
 					const artifact = await persistFreshAuditRecord(session, record, {
 						identity: successor,
 						copiedFrom: { sessionId: previousSessionId, artifact: sourceArtifact },
@@ -570,6 +587,7 @@ async function restartFromAuditExclusive(
 					const { userRequests, attachments } = await copyRequestImages(
 						session,
 						record,
+						sourceRequests,
 						payloads,
 						assertCanSeedSuccessor,
 					);

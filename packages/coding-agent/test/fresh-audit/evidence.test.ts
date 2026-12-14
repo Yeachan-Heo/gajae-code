@@ -267,9 +267,13 @@ describe("fresh-audit evidence bundle", () => {
 		const recorded = new Set([genuine.id, repeated.id]);
 		const redact = (text: string) => text.replaceAll("private", "[masked]");
 		expect(() => extractUserRequests([genuine], redact, recorded)).toThrow(/truncated carried request/);
-		const intact = seedEntry({ userRequests: [{ text: "original private goal" }] });
-		expect(extractUserRequests([intact], redact, new Set([intact.id])).entries).toEqual([
-			{ index: 1, text: "original [masked] goal", carried: true },
+		const legacy = seedEntry({ userRequests: [{ text: "original private goal" }] });
+		const unrelated = (text: string) => text.replace(/^private$/, "[masked]");
+		expect(() => extractUserRequests([legacy], unrelated, new Set([legacy.id]))).toThrow(/masking/i);
+		const intact = seedEntry({ userRequests: [{ text: "original private goal", fieldSpans: [] }] });
+		expect(() => extractUserRequests([intact], redact, new Set([intact.id]))).toThrow(/masking/i);
+		expect(extractUserRequests([intact], unrelated, new Set([intact.id])).entries).toMatchObject([
+			{ index: 1, text: "original private goal", carried: true },
 		]);
 		const { userRequests } = await resolveUserRequestImages(
 			extractUserRequests([forged, genuine, repeated, skill, followUp], undefined, recorded),

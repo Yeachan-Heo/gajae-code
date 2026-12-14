@@ -133,8 +133,13 @@ export interface FreshAuditUserRequest {
 	images?: FreshAuditImageRef[];
 }
 
+/** UTF-16 offsets into the masked text. An empty list means only the whole request is a field. */
+export type FreshAuditRequestFieldSpans = readonly (readonly [start: number, end: number])[];
+
 /** A user request as read from the transcript; its images are resolved by {@link resolveUserRequestImages}. */
 export interface FreshAuditUserRequestDraft extends Omit<FreshAuditUserRequest, "images"> {
+	/** Internal restart metadata, not part of the evidence bundle. Absent when boundaries are unknown. */
+	fieldSpans?: FreshAuditRequestFieldSpans;
 	pendingImages?: (
 		| { kind: "inline"; data: string; mimeType: string }
 		| { kind: "carried"; ref: FreshAuditImageRef; maskedMimeType?: string }
@@ -370,18 +375,34 @@ function boundArguments(args: unknown): { arguments: unknown; argumentsTruncated
 	};
 }
 
+function requestFieldSpans(parts: readonly string[], offset: number): FreshAuditRequestFieldSpans {
+	return parts.map(part => {
+		const start = offset;
+		const end = start + part.length;
+		offset = end + 1;
+		return [start, end] as const;
+	});
+}
+
 function splitContent(
 	content: string | (TextContent | ImageContent)[],
 	redact?: FreshAuditRedactor,
-): { text: string; images: ImageContent[] } {
-	if (typeof content === "string") return { text: redact ? redact(content) : content, images: [] };
+	includeFieldSpans = false,
+): { text: string; images: ImageContent[]; fieldSpans?: FreshAuditRequestFieldSpans } {
+	if (typeof content === "string") {
+		return { text: redact ? redact(content) : content, images: [], ...(includeFieldSpans ? { fieldSpans: [] } : {}) };
+	}
 	const images: ImageContent[] = [];
 	const parts: string[] = [];
 	for (const block of content) {
 		if (block.type === "text") parts.push(redact ? redact(block.text) : block.text);
 		else if (block.type === "image") images.push(block);
 	}
-	return { text: parts.join("\n"), images };
+	return {
+		text: parts.join("\n"),
+		images,
+		...(includeFieldSpans ? { fieldSpans: parts.length > 1 ? requestFieldSpans(parts, 0) : [] } : {}),
+	};
 }
 
 /** Masks configured secrets in session text; see {@link redactSessionEntries}. */
@@ -458,7 +479,8 @@ function isSkillRequestImage(block: TextContent | ImageContent | undefined): blo
 function skillRequest(
 	entry: CustomMessageEntry,
 	redact?: FreshAuditRedactor,
-): { text: string; images: ImageContent[] } | undefined {
+	includeFieldSpans = false,
+): { text: string; images: ImageContent[]; fieldSpans?: FreshAuditRequestFieldSpans } | undefined {
 	if (entry.customType !== SKILL_PROMPT_MESSAGE_TYPE || entry.attribution !== "user") return;
 	// Legacy hooks could write arbitrary details, but not fields on the entry envelope.
 	if (!Object.hasOwn(entry, "skillInvocation") || entry.skillInvocation !== "explicit-user-v1") return;
@@ -487,8 +509,18 @@ function skillRequest(
 	// Mask the user-supplied fields before adding the command prefix, so a
 	// configured pattern anchored to the arguments can still match.
 	const maskedArgs = args && redact ? redact(args) : args;
-	const text = `/skill:${redact ? redact(name) : name}${maskedArgs ? ` ${maskedArgs}` : ""}`;
-	return { text: redact ? redact(text) : text, images };
+	const maskedName = redact ? redact(name) : name;
+	const prefix = "/skill:";
+	const composed = `${prefix}${maskedName}${maskedArgs ? ` ${maskedArgs}` : ""}`;
+	const text = redact ? redact(composed) : composed;
+	// A second masking pass across the whole invocation may obscure field boundaries.
+	return {
+		text,
+		images,
+		...(includeFieldSpans && text === composed
+			? { fieldSpans: requestFieldSpans(maskedArgs ? [maskedName, maskedArgs] : [maskedName], prefix.length) }
+			: {}),
+	};
 }
 
 const IMAGE_REF_KEYS = ["artifact", "mimeType", "bytes", "sha256"];
@@ -514,6 +546,38 @@ function carriedCount(value: unknown): number {
 	return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : 0;
 }
 
+function carriedFieldSpans(value: unknown, text: string): FreshAuditRequestFieldSpans | undefined {
+	if (!Array.isArray(value)) return;
+	let previousEnd = -1;
+	for (const span of value) {
+		if (!Array.isArray(span) || span.length !== 2) return;
+		const [start, end] = span;
+		if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start <= previousEnd || end < start) return;
+		previousEnd = end;
+	}
+	if (value.length > 0 && previousEnd !== text.length) return;
+	return value;
+}
+
+export function assertCarriedRequestMasking(
+	text: string,
+	truncatedChars: number,
+	fieldSpans: FreshAuditRequestFieldSpans | undefined,
+	redact: FreshAuditRedactor,
+): void {
+	// Unlike a direct request, a seed has no original suffix to recheck.
+	if (truncatedChars > 0) throw new Error("Secret masking cannot verify a previously truncated carried request.");
+	if (!fieldSpans) throw new Error("Secret masking cannot verify the original fields of a carried request.");
+	if (
+		redact(text) !== text ||
+		fieldSpans.some(([start, end]) => {
+			const field = text.slice(start, end);
+			return redact(field) !== field;
+		})
+	)
+		throw new Error("Secret masking changed a carried user request. The restart seed cannot be reused.");
+}
+
 interface ExtractedUserRequests {
 	entries: FreshAuditUserRequestDraft[];
 	omitted: number;
@@ -524,6 +588,7 @@ function collectUserRequests(
 	entries: readonly SessionEntry[],
 	recordedSeeds: ReadonlySet<string> | undefined,
 	redact?: FreshAuditRedactor,
+	includeFieldSpans = false,
 ): ExtractedUserRequests {
 	const all: FreshAuditUserRequestDraft[] = [];
 	let seedAllowed = true;
@@ -546,12 +611,12 @@ function collectUserRequests(
 			if (!Array.isArray(details.userRequests)) continue;
 			for (const raw of details.userRequests) {
 				if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
-				const { text, images, truncatedChars } = raw as Record<string, unknown>;
+				const { text, images, truncatedChars, fieldSpans: savedSpans } = raw as Record<string, unknown>;
 				if (typeof text !== "string") continue;
-				// Unlike a direct request, a seed has no original suffix to recheck.
-				if (redact && carriedCount(truncatedChars) > 0) {
-					throw new Error("Secret masking cannot verify a previously truncated carried request.");
-				}
+				const bounded = truncateChars(text, MAX_USER_REQUEST_CHARS);
+				const truncated = carriedCount(truncatedChars) + (bounded.truncatedChars ?? 0);
+				const fieldSpans = carriedFieldSpans(savedSpans, text);
+				if (redact) assertCarriedRequestMasking(text, truncated, fieldSpans, redact);
 				const pendingImages: FreshAuditUserRequestDraft["pendingImages"] =
 					images === undefined
 						? undefined
@@ -562,12 +627,11 @@ function collectUserRequests(
 										: { kind: "malformed" },
 								)
 							: [{ kind: "malformed" }];
-				const bounded = truncateChars(redact ? redact(text) : text, MAX_USER_REQUEST_CHARS);
-				const truncated = carriedCount(truncatedChars) + (bounded.truncatedChars ?? 0);
 				all.push({
 					index: all.length + 1,
 					carried: true,
 					text: bounded.text,
+					...(includeFieldSpans && !truncated && fieldSpans ? { fieldSpans } : {}),
 					...(truncated > 0 ? { truncatedChars: truncated } : {}),
 					...(pendingImages?.length ? { pendingImages } : {}),
 				});
@@ -577,18 +641,19 @@ function collectUserRequests(
 		if (entry.type === "message") seedAllowed = false;
 		const request =
 			entry.type === "custom_message"
-				? skillRequest(entry, redact)
+				? skillRequest(entry, redact, includeFieldSpans)
 				: entry.type === "message" && entry.message.role === "user" && !entry.message.synthetic
-					? splitContent(entry.message.content, redact)
+					? splitContent(entry.message.content, redact, includeFieldSpans)
 					: undefined;
 		if (!request) continue;
 		seedAllowed = false;
-		const { text, images } = request;
+		const { text, images, fieldSpans } = request;
 		if (!text.trim() && images.length === 0) continue;
 		const bounded = truncateChars(text, MAX_USER_REQUEST_CHARS);
 		all.push({
 			index: all.length + 1,
 			text: bounded.text,
+			...(!bounded.truncatedChars && fieldSpans ? { fieldSpans } : {}),
 			...(bounded.truncatedChars ? { truncatedChars: bounded.truncatedChars } : {}),
 			...(images.length > 0
 				? {
@@ -610,7 +675,7 @@ export function extractEveryUserRequest(
 	recordedSeeds?: ReadonlySet<string>,
 	redact?: FreshAuditRedactor,
 ): FreshAuditUserRequestDraft[] {
-	return collectUserRequests(entries, recordedSeeds, redact).entries;
+	return collectUserRequests(entries, recordedSeeds, redact, true).entries;
 }
 
 /**

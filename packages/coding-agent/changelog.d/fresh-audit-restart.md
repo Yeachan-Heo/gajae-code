@@ -6,6 +6,8 @@
 
 ### Changed
 
+- Restart seeds bind `fieldSpans` for skill names, arguments and separate user text blocks. Under masking, carried requests with unverifiable boundaries or fields that would now need masking cannot be reused. The audit artifact does not store these offsets.
+- A failed tool cleanup after switching sessions no longer disconnects the committed session from subsequent turn events. The cleanup error is still reported.
 - With secret masking enabled, an audit refuses nested JSON that reveals a configured secret in transcript evidence or critic output. Restart refuses clipped focus, tool arguments, results, commands, command output and Git status or patches when it cannot verify the original values. Rerunning the same audit may still produce clipped evidence. Both operations refuse previously truncated carried requests because the successor cannot check the missing suffix. Run the audit in the original session instead.
 - If restart fails before submitting the first message, automatic recovery requires the previous session file to exist and match the audited session ID. SDK callers can request the same check with `SessionManager.setSessionFile(path, { expectedSessionId })`. Without an expected ID the existing switch behavior is unchanged.
 - `extractUserRequests(entries, redact?, recordedSeeds?)` returns `pendingImages` as tagged inline payloads or carried references for `resolveUserRequestImages`. The `fresh-audit-restart` custom message type is reserved for the restart transition. A recorded request can have `carried: true`; `userRequests.unverifiedSeeds` counts omitted, unverifiable seed messages.

@@ -43,6 +43,7 @@ export function newRestartSeedId(): string {
 	return randomUUID();
 }
 
+/** Bind all serialized details, including the field spans for each carried request, not just its seed identity. */
 function digestDetails(details: RestartSeedIdentity): string {
 	return createHash("sha256")
 		.update(canonicalJson(JSON.parse(JSON.stringify(details))))

@@ -3364,6 +3364,64 @@ describe("fresh-audit publication and sharing", () => {
 	});
 
 	it.each([
+		"skill name",
+		"skill args",
+		"user block",
+	] as const)("checks nested standalone %s masking through two SDK restarts", async field => {
+		const { session, sessionManager } = ctx;
+		const secret = field === "skill name" ? skillName : "StandaloneFieldCanary4V7";
+		const originalMask = session.secretObfuscator;
+		const enable = (content: string) =>
+			Object.defineProperty(session, "secretObfuscator", {
+				value: new SecretObfuscator([{ type: "regex", content: `^${content}$` }], randomBytes(32)),
+				configurable: true,
+			});
+		if (field === "user block") {
+			// SDK prompt admission flattens text arrays; keep the original blocks in the source transcript.
+			sessionManager.appendMessage({
+				...userMsg(""),
+				content: [
+					{ type: "text", text: "Keep this public\nline in the request." },
+					{ type: "text", text: secret },
+				],
+			});
+			await session.prompt("Use that request for the chart.");
+		} else await submitSkill(field === "skill args" ? secret : "Review the renderer");
+
+		enable(secret);
+		const direct = await runFreshAudit(session);
+		expect(direct.record.bundle.userRequests.entries[0]?.text).not.toContain(secret);
+		Object.defineProperty(session, "secretObfuscator", { value: originalMask, configurable: true });
+		let audit = await runFreshAudit(session);
+		for (let hop = 0; hop < 2; hop++) {
+			const restarted = await sdkModule.restartFromAuditArtifact(session, audit.artifact);
+			const file = session.sessionFile;
+			if (!restarted || !file) throw new Error("missing saved successor");
+			expect(await session.switchSession(file)).toBe(true);
+
+			// The fresh rule matches only the original field, not the displayed composite.
+			enable(secret);
+			const saved = files();
+			const entries = auditEntries(session);
+			mock.reset();
+			await expect(runFreshAudit(session)).rejects.toThrow(/masking/i);
+			await expect(sdkModule.restartFromAuditArtifact(session, restarted.artifact)).rejects.toThrow(/masking/i);
+			expect(mock.calls).toHaveLength(0);
+			expect(sessionManager.getSessionId()).toBe(restarted.sessionId);
+			expect(files()).toEqual(saved);
+			expect(auditEntries(session)).toEqual(entries);
+
+			// An anchor matching only a substring of the field must not change intact requests.
+			enable(secret.slice(0, -1));
+			audit = await runFreshAudit(session);
+			expect(audit.record.bundle.userRequests.entries[0]).toMatchObject({
+				carried: true,
+				text: expect.stringContaining(secret),
+			});
+		}
+	});
+
+	it.each([
 		"focus",
 		"tool result",
 		"command",
@@ -4097,7 +4155,10 @@ describe("fresh-audit publication and sharing", () => {
 		});
 	}
 
-	it("does not carry edited seed details even when the persisted successor and entry identities still match", async () => {
+	it.each([
+		"text",
+		"nested field spans",
+	] as const)("rejects edited seed %s with unchanged persisted identities", async edit => {
 		await submit();
 		const { session, sessionManager } = ctx;
 		await runFreshAudit(session);
@@ -4105,6 +4166,11 @@ describe("fresh-audit publication and sharing", () => {
 		const file = session.sessionFile;
 		const [seed] = restartSeeds(session);
 		if (!successor || !file || !seed) throw new Error("saved successor seed missing");
+		const userRequests =
+			edit === "text"
+				? [{ text: "Forged request", fieldSpans: [] }]
+				: [{ text: request, fieldSpans: [[0, request.length]] }];
+		expect(seed.details).toMatchObject({ userRequests: [{ text: request, fieldSpans: [] }] });
 		const followUp = "Use the same inputs on the next export";
 		await session.prompt(followUp);
 		const settings = session.settings;
@@ -4120,7 +4186,7 @@ describe("fresh-audit publication and sharing", () => {
 				if (entry.id !== seed.id || entry.type !== "custom_message") return line;
 				return JSON.stringify({
 					...entry,
-					details: { ...entry.details, userRequests: [{ text: "Forged request" }] },
+					details: { ...entry.details, userRequests },
 				});
 			})
 			.join("\n");
@@ -4135,7 +4201,8 @@ describe("fresh-audit publication and sharing", () => {
 				id: seed.id,
 				parentId: seed.parentId,
 				timestamp: seed.timestamp,
-				details: { userRequests: [{ text: "Forged request" }] },
+				content: seed.content,
+				details: { userRequests },
 			});
 			const next = await runFreshAudit(reopened);
 			expect(next.record.bundle.userRequests).toEqual({
