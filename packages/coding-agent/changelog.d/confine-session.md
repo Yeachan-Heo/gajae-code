@@ -24,14 +24,17 @@
 - Confined `ast_grep` and `ast_edit` on macOS run in the same sandboxed worker, so they neither read nor rewrite a file outside the session root through an in-root symlink.
 - Confined `read` of images, converted documents, archives, and `:conflicts`, `vim` buffer loads, archive rewrites through `write`, `generate_image` input images, and `telegram_send` read and write through the pinned walk instead of reopening the checked path by name.
 - SQLite reads and writes are refused in a confined session, because SQLite reopens the database by path outside the sandbox; `sqlite3` in the confined shell still works.
-- `--confine` is refused on Windows and cannot be combined with `--worktree` on any platform. Launch rejects the combination before creating a worktree.
+- `--confine` is refused on Windows and cannot be combined with `--worktree` or `--mode acp` on any platform. Launch rejects these combinations before creating a worktree or a session.
 - A confined transcript whose long cwd pushes its scope past the session-list prefix is still listed as confined, so confined `--continue` and `--resume` find it.
 - Confined `search` streams matches from the sandboxed worker as they are found instead of after the walk ends.
 - Shell container directories a killed gjc process left in the temp directory are removed when the next process creates its own.
 - A rejected sandbox profile in the confined walk worker reports the reason `sandbox_init` gave.
 - A confined session offers only audited built-in tools. `bisect`, `browser`, `computer`, `debug`, `eval`, `github`, `irc`, `lsp`, `python`, `recipe`, `skill`, `skill_discovery`, `ssh`, and future tools are withheld, because they run host processes or reach state outside the root.
-- `memory://`, `issue://`, and `pr://` are refused in a confined session.
+- `memory://`, `'/private/var/folders/4b/489hl1z10sg5hmsgrgm3qfjc0000gn/T/gjc-local/01a26e23-f29e-7621-a0da-d6be25dbf93e'`, `issue://`, and `pr://` are refused in a confined session, and `rule://` serves only rules that a session confined to the same root loaded.
 - A confined session can no longer write, delete, or create anything under `.gjc` at any depth, through file tools or the shell, so it cannot plant a symlink that redirects gjc's own state writes or forge project configuration.
-- A confined launch ignores the project settings layer, project and ancestor rules, skills, prompt templates, and slash commands, and removes values the project `.env` supplied; it is refused when the project `.env` cannot be read in full.
-- gjc no longer runs host git inside a confined root, where the model can change `.git/config`: the status line skips git status and the pull request lookup, isolated tasks are refused, the exit postmortem and prompt-deadline autosave skip git, and gjc's git helpers refuse any directory beneath a confined root.
+- A confined launch ignores the project settings layer, project and ancestor rules, skills, prompt templates, slash commands, and task agents, and removes values the project `.env` supplied; it is refused when the project `.env` cannot be read in full.
+- gjc no longer runs host git inside a confined root, where the model can change `.git/config`: the status line skips git status and the pull request lookup, isolated tasks are refused, the exit postmortem and prompt-deadline autosave skip git, and gjc's git helpers refuse any directory beneath a confined root. gjc also parses no `.git`, `HEAD`, or ref file there, so the status line shows no branch and a task's repository binding names only the root.
 - A confined `bash` call with an outside working directory is refused before gjc checks whether that directory exists, and the tmux self-injection guard no longer runs host `tmux` for it.
+- A git ref name read from `HEAD` or passed to gjc's ref lookups must be a `refs/` path without `..`, so a crafted `HEAD` cannot make gjc read a file outside the git directory.
+- A confined session no longer scans the workspace tree or inlines `@file` mentions on the host, and its `read` and `write` no longer go through a client fs bridge, all of which opened paths by name outside the sandbox.
+- A confined `move_session` checks its target against the root before looking at it and refuses every outside target with the same message.
