@@ -552,6 +552,7 @@ import {
 } from "./fallback-chain-controller";
 import { PromptPreflightCancelledError } from "./internal/prompt-ingress-refusal";
 
+export { ContextClearDeliveryError } from "./context-clear";
 export { DefaultModelSelectionRecoveryError } from "./default-model-selection";
 
 import type {
