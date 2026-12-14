@@ -65,6 +65,7 @@ import {
 	resolveGjcTmuxBinary,
 	resolveGjcTmuxCommand,
 	resolveGjcTmuxProviderContext,
+	tmuxServerEnvironment,
 } from "./tmux-common";
 import {
 	captureOwnerGenerationBaselineSync,
@@ -1712,8 +1713,10 @@ export function launchDefaultTmuxIfNeeded(context: TmuxLaunchContext): boolean {
 	// sees the controlling TTY in an inconsistent state mid-spawn. Capturing
 	// both streams also gives the diagnostic writer the full error detail when
 	// new-session itself fails.
+	// This is also the command that starts a server, which keeps its environment.
 	const newSessionOptions: TmuxSpawnOptions = {
 		...options,
+		env: tmuxServerEnvironment(spawnEnv),
 		stdin: "pipe",
 		stdout: "pipe",
 		stderr: "pipe",

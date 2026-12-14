@@ -1,3 +1,4 @@
 ### Fixed
 
+- `gjc --tmux` and `gjc session create` no longer leave the project `.env` in the tmux server they start, except for restrictions such as `GJC_NOTIFY=off`, and `TMUX_TMPDIR`. The server passed such values on to the sessions of every other project, where they counted as exported by you. The gjc in each pane now reads the `.env` files that apply to it. Other programs in that server, such as a shell in a window you open there, no longer get values from a project's or your own `.env` files; export those that they need. A tmux server that is already running keeps its environment until it exits.
 - `gjc --tmux --worktree` now treats the `.env` of the directory it was launched from as a project's, as `gjc --worktree` does without tmux. Its values counted as exported by you, so a provider key in it was used as a credential. They now also reach the worktree session when the tmux server was already running.

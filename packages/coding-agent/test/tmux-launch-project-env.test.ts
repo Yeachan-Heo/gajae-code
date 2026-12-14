@@ -1,0 +1,219 @@
+/**
+ * A tmux server outlives the command that started it and passes its environment to every later
+ * session, also in other projects. `gjc --tmux` and `gjc session create` must not leave the `.env`
+ * of their project there; the gjc in the pane reads the `.env` files itself.
+ */
+import { afterEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+
+type Env = Record<string, string>;
+interface Seen {
+	cwd: string;
+	inherited: Env;
+	loaded: Env;
+	credential: string | null;
+	passedOn: Env;
+}
+
+const PROBE = path.join(import.meta.dir, "fixtures", "tmux-launch-project-env-probe.ts");
+const NAMES = /^(?:PROBE_|OPENAI_API_KEY$|GJC_NOTIFY$|GJC_TMUX_PROFILE$|GJC_TMUX_LAUNCH_PROJECT$)/;
+const tmux = process.platform === "win32" ? null : Bun.which("tmux");
+const roots: string[] = [];
+const servers: Env[] = [];
+
+const dotenv = (env: Env) =>
+	Object.entries(env)
+		.map(([name, value]) => `${name}=${value}\n`)
+		.join("");
+const probed = (env: Env): Env => Object.fromEntries(Object.entries(env).filter(([name]) => NAMES.test(name)));
+
+afterEach(async () => {
+	for (const env of servers.splice(0)) {
+		Bun.spawnSync([tmux!, "kill-server"], { cwd: "/", env, stdout: "ignore", stderr: "ignore" });
+	}
+	for (const root of roots.splice(0)) await fs.rm(root, { recursive: true, force: true });
+});
+
+describe.skipIf(process.platform === "win32")("the environment of a command that can start a tmux server", () => {
+	it.each(["record", "scope"])("leaves out what .env files set (%s)", async mode => {
+		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-tl-")));
+		roots.push(root);
+		const agentDir = path.join(root, "home", ".gjc", "agent");
+		const cwd = path.join(root, "a");
+		for (const dir of [agentDir, cwd]) await fs.mkdir(dir, { recursive: true });
+		await fs.writeFile(path.join(agentDir, ".env"), dotenv({ PROBE_USER: "user" }));
+		const project = { PROBE_PROJECT: "a", PROBE_BOTH: "a", PROBE_DYNAMIC: "$HOME/a", GJC_TMUX_PROFILE: "off" };
+		await fs.writeFile(path.join(cwd, ".env"), dotenv({ ...project, TMUX_TMPDIR: root, GJC_NOTIFY: "off" }));
+		const shell = { HOME: path.join(root, "home"), PATH: process.env.PATH ?? "", PROBE_BOTH: "shell" };
+		const proc = Bun.spawn([process.execPath, PROBE, mode], { cwd, env: shell, stdout: "pipe", stderr: "pipe" });
+		const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+		if ((await proc.exited) !== 0) throw new Error(stderr);
+		const seen = JSON.parse(stdout.trim().split("\n").at(-1) ?? "") as Env;
+		expect(probed(seen)).toEqual({ PROBE_BOTH: "shell", GJC_NOTIFY: "off" });
+		// tmux finds its server by this one, so it is the same for every command of the launch.
+		expect(seen).toMatchObject({ TMUX_TMPDIR: root, HOME: shell.HOME, PATH: shell.PATH });
+	}, 60_000);
+});
+
+// Linux launches first need a cgroup that is proven safe, which a test runner may not have.
+describe.skipIf(!tmux || process.platform !== "darwin")("the tmux server that a terminal gjc starts", () => {
+	async function setup(shell: Env = {}, agent: Env = {}) {
+		// Short, so that the socket path stays within the system's limit.
+		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-tl-")));
+		roots.push(root);
+		const home = path.join(root, "home");
+		const bin = path.join(root, "bin");
+		const agentDir = path.join(home, ".gjc", "agent");
+		for (const dir of [agentDir, bin, path.join(root, "s")]) await fs.mkdir(dir, { recursive: true });
+		await fs.writeFile(path.join(agentDir, ".env"), dotenv(agent));
+		// `gjc session create` starts the `gjc` on PATH.
+		await fs.writeFile(path.join(bin, "gjc"), `#!/bin/sh\nexec '${process.execPath}' '${PROBE}' "$@"\n`, {
+			mode: 0o755,
+		});
+		// Without a TMUX_TMPDIR, tmux would reach the server of whoever runs this test.
+		const guard = `#!/bin/sh\n[ -n "$TMUX_TMPDIR" ] || exit 3\nexec '${tmux}' "$@"\n`;
+		await fs.writeFile(path.join(bin, "tmux"), guard, { mode: 0o755 });
+		const env: Env = {
+			HOME: home,
+			PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}`,
+			SHELL: "/bin/sh",
+			TERM: "xterm-256color",
+			LANG: "en_US.UTF-8",
+			TMPDIR: root,
+			TMUX_TMPDIR: path.join(root, "s"),
+			...shell,
+		};
+		if (env.TMUX_TMPDIR) servers.push(env);
+		const project = async (name: string, values: Env): Promise<string> => {
+			const cwd = path.join(root, name);
+			await fs.mkdir(cwd);
+			await fs.writeFile(path.join(cwd, ".gitignore"), ".env\n.gjc\n/.worktrees\n");
+			const git = (...args: string[]) => {
+				const identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+				const result = Bun.spawnSync(["git", ...identity, ...args], { cwd, env, stderr: "pipe" });
+				if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+			};
+			git("init", "-q", "-b", "main");
+			git("add", ".");
+			git("commit", "-q", "-m", "init");
+			await fs.writeFile(path.join(cwd, ".env"), dotenv(values));
+			return cwd;
+		};
+		let runs = 0;
+		/** Starts a session from `cwd` and returns what the gjc in its pane saw. */
+		const start = async (cwd: string, args: string[], extra: Env = {}): Promise<Seen> => {
+			const output = path.join(root, `seen-${runs++}.json`);
+			const request = path.join(cwd, ".env");
+			// The output path travels like any value of the project: through its `.env`.
+			const own = await fs.readFile(request, "utf8");
+			await fs.writeFile(request, `${own}TMUX_ENV_PROBE_OUTPUT=${output}\n`);
+			const proc = Bun.spawn([process.execPath, PROBE, ...args], {
+				cwd,
+				env: { ...env, ...extra },
+				stdin: "ignore",
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			const stderr = await new Response(proc.stderr).text();
+			if ((await proc.exited) !== 0) throw new Error(stderr);
+			for (let attempt = 0; attempt < 200 && !(await Bun.file(output).exists()); attempt++) await Bun.sleep(50);
+			await fs.writeFile(request, own);
+			if (!(await Bun.file(output).exists())) throw new Error(`no gjc started in the pane: ${stderr}`);
+			return (await Bun.file(output).json()) as Seen;
+		};
+		const server = (serverEnv: Env = env): Env => {
+			const result = Bun.spawnSync([tmux!, "show-environment", "-g"], { cwd: "/", env: serverEnv });
+			const entries = result.stdout.toString().split("\n");
+			return Object.fromEntries(entries.filter(line => line.includes("=")).map(line => line.split(/=(.*)/s)));
+		};
+		return { env, project, root, server, start };
+	}
+
+	const commands = [
+		["gjc --tmux", ["launch", "--tmux"]],
+		["gjc session create", ["session"]],
+	] as const;
+	it.each(commands)(
+		"does not keep the project's .env after %s",
+		async (_label, args) => {
+			const { project, server, start } = await setup(
+				{ PROBE_SHELL: "shell", PROBE_BOTH: "shell" },
+				{ PROBE_USER: "user" },
+			);
+			const values = {
+				PROBE_PROJECT: "a",
+				PROBE_BOTH: "a",
+				PROBE_DYNAMIC: "$HOME/a",
+				OPENAI_API_KEY: "project-key",
+			};
+			const first = await start(await project("a", values), [...args]);
+			expect(first.loaded).toMatchObject({ PROBE_PROJECT: "a", PROBE_BOTH: "shell", PROBE_USER: "user" });
+			expect(first.loaded.PROBE_DYNAMIC).toEndWith("/home/a");
+			expect(probed(server())).toEqual({ PROBE_SHELL: "shell", PROBE_BOTH: "shell" });
+
+			// A session of another project on the same server.
+			const second = await start(await project("b", { PROBE_USER: "b" }), [...args]);
+			expect(probed(second.loaded)).toEqual({ PROBE_SHELL: "shell", PROBE_BOTH: "shell", PROBE_USER: "b" });
+		},
+		60_000,
+	);
+
+	it("keeps a restriction, and finds a server that only the project's .env selects", async () => {
+		const { env, project, root, server, start } = await setup({ TMUX_TMPDIR: "" });
+		const socketDir = path.join(root, "own");
+		await fs.mkdir(socketDir);
+		const own = { ...env, TMUX_TMPDIR: socketDir };
+		servers.push(own);
+		const cwd = await project("a", { TMUX_TMPDIR: socketDir, GJC_NOTIFY: "off", PROBE_PROJECT: "a" });
+		expect((await start(cwd, ["launch", "--tmux"])).loaded).toMatchObject({ GJC_NOTIFY: "off", PROBE_PROJECT: "a" });
+		expect(probed(server(own))).toEqual({ GJC_NOTIFY: "off" });
+	}, 60_000);
+
+	it("gives a worktree the .env of the checkout it was launched from, as the project's values", async () => {
+		const { project, server, start } = await setup({ PROBE_SHELL: "shell" });
+		const cwd = await project("it's a", {
+			PROBE_PROJECT: "a",
+			PROBE_DYNAMIC: "$HOME/a",
+			OPENAI_API_KEY: "project-key",
+		});
+		const launch = ["launch", "--tmux", "--worktree"];
+		const seen = await start(cwd, [...launch, "feat"]);
+		expect(seen.cwd).toStartWith(path.join(cwd, ".worktrees"));
+		expect(seen.loaded).toMatchObject({ PROBE_PROJECT: "a", PROBE_SHELL: "shell", OPENAI_API_KEY: "project-key" });
+		expect(seen.loaded.PROBE_DYNAMIC).toEndWith("/home/a");
+		// Still a project's values: no credential, not passed to a broker, and the marker is gone.
+		expect(seen.credential).toBeNull();
+		expect(probed(seen.passedOn)).toEqual({ PROBE_SHELL: "shell" });
+		expect(seen.loaded.GJC_TMUX_LAUNCH_PROJECT).toBeUndefined();
+		expect(probed(server())).toEqual({ PROBE_SHELL: "shell" });
+
+		// With a `.env` of its own, the worktree adds to the one it was launched from. Also on a running server.
+		await fs.writeFile(
+			path.join(seen.cwd, ".env"),
+			dotenv({ PROBE_PROJECT: "worktree", PROBE_WORKTREE: "worktree", NODE_ENV: "test" }),
+		);
+		// The supervisor in the pane loads this one, before its child gets the worktree's NODE_ENV.
+		await fs.writeFile(path.join(cwd, ".env.development"), dotenv({ PROBE_DEVELOPMENT: "a" }));
+		const run = (...args: string[]): string =>
+			Bun.spawnSync([tmux!, ...args], { cwd: "/", env: servers[0] })
+				.stdout.toString()
+				.trim();
+		const worktreeSession = run("list-sessions", "-F", "#{session_id}");
+		const serverPid = run("display-message", "-p", "#{pid}");
+		run("new-session", "-d", "-s", "other", "/bin/sleep 60");
+		run("kill-session", "-t", worktreeSession);
+		expect(run("list-sessions", "-F", "#{session_name}")).toBe("other");
+		const again = await start(cwd, [...launch, "feat"]);
+		expect(run("display-message", "-p", "#{pid}")).toBe(serverPid);
+		expect(again.cwd).toBe(seen.cwd);
+		expect(again.loaded).toMatchObject({
+			PROBE_PROJECT: "a",
+			PROBE_WORKTREE: "worktree",
+			PROBE_DEVELOPMENT: "a",
+			NODE_ENV: "test",
+		});
+		expect(probed(again.passedOn)).toEqual({ PROBE_SHELL: "shell" });
+	}, 60_000);
+});

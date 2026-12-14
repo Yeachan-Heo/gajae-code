@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { gjcChildInheritedEnv } from "@gajae-code/utils/shell-config";
 import type { ResolvedTmuxBinary } from "./psmux-detect";
 import { resolveGjcTmuxBinary } from "./psmux-detect";
 import { GJC_DIR } from "./session-layout";
@@ -67,6 +68,18 @@ export function tmuxSocketPath(env: NodeJS.ProcessEnv): string | undefined {
 export function tmuxSocketFlags(env: NodeJS.ProcessEnv | undefined): string[] {
 	const socket = env && tmuxSocketPath(env);
 	return socket?.includes(",") ? ["-S", socket] : [];
+}
+
+/**
+ * `env` as this terminal gjc gives it to a tmux command that can start the server. The server
+ * keeps it for every later session, also in other projects, so the values this process read from
+ * `.env` files are left out: the gjc in a pane reads the files that apply to it. The variables
+ * that choose the server stay, because every command of a launch must reach the same one.
+ */
+export function tmuxServerEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	const inherited: NodeJS.ProcessEnv = gjcChildInheritedEnv(env);
+	for (const name of ["TMUX", "TMUX_TMPDIR"]) if (env[name] !== undefined) inherited[name] = env[name];
+	return inherited;
 }
 
 export interface GjcTmuxProfileCommand {
