@@ -335,6 +335,8 @@ export class SdkPreferenceControls {
 	 * token and records no session credential choice, so it never changes which credential a later
 	 * request uses. And a credential state that could not be read lists as unavailable, where the
 	 * managed list leaves the field out. The read never refreshes the registry's catalogs either.
+	 * Like every catalog read, it does re-read the keys that settings take from environment
+	 * variables (`apiKeyEnv`).
 	 */
 	async readProfiles(): Promise<SdkProfileCatalogEntry[]> {
 		this.#assertIdentity();

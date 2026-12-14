@@ -8233,11 +8233,19 @@ export class ModelRegistry {
 		}
 	}
 
-	/** Check credential availability without resolving keys or refreshing OAuth tokens. */
-	hasUsableAuthForProvider(provider: string, sessionId?: string): boolean {
+	/**
+	 * Check credential availability without resolving keys or refreshing OAuth tokens. With
+	 * `destination`, a stored credential counts only when it applies to that address.
+	 */
+	hasUsableAuthForProvider(
+		provider: string,
+		sessionId?: string,
+		destination?: { baseUrl: string | undefined },
+	): boolean {
 		return this.authStorage.hasUsableAuth(provider, {
 			owner: this.#authStorageConfigOwner,
 			sessionId,
+			...(destination ? { baseUrl: destination.baseUrl } : {}),
 		});
 	}
 

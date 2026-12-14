@@ -58,22 +58,19 @@ export type ModelProfileCredentialLookup = (
 const PASSIVE_CREDENTIAL_PRESENT = "passive-credential-present";
 
 /**
- * A lookup that asks only whether a usable credential exists (`hasUsableAuthForProvider`, or a
- * provider that needs none) and applies to the address the resolving lookup would use: a stored
- * credential tied to another address does not count. It resolves no key, refreshes no OAuth token,
- * ranks no accounts and records no session credential choice, so reading availability never
- * changes which credential a later request uses. An expired OAuth login whose refresh would fail
- * still counts as present.
+ * A lookup that asks only whether a credential exists that is usable at the address the resolving
+ * lookup would use (`hasUsableAuthForProvider`, or a provider that needs none): a stored credential
+ * tied to another address does not count, and one row must be both usable and at that address. It
+ * resolves no key, refreshes no OAuth token, ranks no accounts and records no session credential
+ * choice, so reading availability never changes which credential a later request uses. An expired
+ * OAuth login whose refresh would fail still counts as present.
  */
 export function createPassiveModelProfileCredentials(registry: ModelRegistry): ModelProfileCredentialLookup {
 	return async (provider, sessionId, baseUrl) => {
 		if (registry.isCredentiallessProvider(provider)) return kNoAuth;
-		const present =
-			registry.hasUsableAuthForProvider(provider, sessionId) &&
-			registry.authStorage.hasAuth(provider, sessionId, {
-				owner: registry.getAuthStorageOwner(),
-				baseUrl: baseUrl ?? registry.getCredentialBaseUrl(provider),
-			});
+		const present = registry.hasUsableAuthForProvider(provider, sessionId, {
+			baseUrl: baseUrl ?? registry.getCredentialBaseUrl(provider),
+		});
 		return present ? PASSIVE_CREDENTIAL_PRESENT : undefined;
 	};
 }

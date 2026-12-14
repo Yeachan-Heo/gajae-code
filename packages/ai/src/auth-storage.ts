@@ -4536,17 +4536,24 @@ export class AuthStorage {
 		return undefined;
 	}
 
-	/** Check whether configured auth is usable without resolving credentials or refreshing OAuth. */
+	/**
+	 * Check whether configured auth is usable without resolving credentials or refreshing OAuth.
+	 * With `baseUrl` present in the options, even as undefined, a stored row counts only when it is
+	 * usable and applies to that address, as in `hasAuth`; omitted, every stored row counts.
+	 */
 	hasUsableAuth(
 		provider: string,
-		options?: Pick<AuthApiKeyOptions, "owner" | "credentialSelector"> & { sessionId?: string },
+		options?: Pick<AuthApiKeyOptions, "owner" | "credentialSelector" | "baseUrl"> & { sessionId?: string },
 	): boolean {
 		const storageProvider = resolveOAuthStorageProvider(provider);
+		const atOrigin = (credential: AuthCredential): boolean =>
+			!(options && "baseUrl" in options) || credentialMatchesOrigin(credential, options.baseUrl);
 		try {
 			const selectedCredential = this.#resolveSelectedStoredCredential(storageProvider, options, options?.sessionId);
 			if (this.hasRuntimeApiKey(storageProvider)) return true;
 			if (this.#hasConfigOverride(storageProvider, options?.owner)) return true;
 			if (selectedCredential) {
+				if (!atOrigin(selectedCredential.credential)) return false;
 				if (selectedCredential.credential.type === "api_key") {
 					return (
 						!this.#isCredentialBlocked(
@@ -4566,7 +4573,7 @@ export class AuthStorage {
 			let hasUnblockedApiKey = false;
 			let hasUsableApiKey = false;
 			for (const [index, credential] of credentials.entries()) {
-				if (credential.type !== "api_key") continue;
+				if (credential.type !== "api_key" || !atOrigin(credential)) continue;
 				hasStoredApiKey = true;
 				if (this.#isCredentialBlocked(this.#getProviderTypeKey(storageProvider, credential.type), index)) continue;
 				hasUnblockedApiKey = true;
@@ -4578,6 +4585,7 @@ export class AuthStorage {
 				this.#getCredentialsForProvider(storageProvider).some(
 					(credential, index) =>
 						credential.type === "oauth" &&
+						atOrigin(credential) &&
 						!this.#isCredentialBlocked(this.#getProviderTypeKey(storageProvider, credential.type), index),
 				)
 			) {

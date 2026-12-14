@@ -295,6 +295,14 @@ describe("SDK preference controls", () => {
 		// The resolving lookup the managed list uses refuses the same key.
 		expect(await f.registry.getApiKeyForProvider("fixture", sessionId)).toBeUndefined();
 
+		// One row must be both usable and at this address: a usable key elsewhere does not lend its
+		// usability to a command-backed key here that never resolved.
+		await f.auth.set("fixture", [
+			bindCredentialToOrigin(key, "https://elsewhere.example.invalid"),
+			bindCredentialToOrigin({ type: "api_key" as const, key: "!never-resolved" }, first.baseUrl),
+		]);
+		expect((await f.controls.readProfiles()).map(row => [row.id, row.available])).toEqual([["keyed", false]]);
+
 		await f.auth.set("fixture", [bindCredentialToOrigin(key, first.baseUrl)]);
 		expect((await f.controls.readProfiles()).map(row => [row.id, row.available])).toEqual([["keyed", true]]);
 		expect(await f.registry.getApiKeyForProvider("fixture", sessionId)).toBe("fixture-key");
