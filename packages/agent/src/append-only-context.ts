@@ -14,6 +14,7 @@
  *    message delta is a cache miss each turn.
  */
 
+import * as util from "node:util";
 import type { Context, Message, Tool } from "@gajae-code/ai";
 import { carryThinkingPrefixInvalidated } from "@gajae-code/ai/core";
 import { normalizeTools } from "./agent-loop";
@@ -150,56 +151,65 @@ export class StablePrefix {
  * Every other operation is append-only.
  */
 export class AppendOnlyLog {
-	#entries: Message[] = [];
-	#immutablePrefixLength = 0;
+	// Two segments: an immutable vector shared across generations and a
+	// transient append buffer. Materialize only at the provider array boundary.
+	static readonly #vectors = new WeakSet<readonly Message[]>();
+	#base: readonly Message[] = [];
+	#tail: Message[] = [];
 
 	get immutablePrefixLength(): number {
-		return this.#immutablePrefixLength;
+		return this.#base.length;
+	}
+
+	seedAt(index: number): Message | undefined {
+		return this.#base[index];
 	}
 
 	/** Install an immutable fork prefix before appending child-local entries. */
 	seed(messages: readonly Message[]): void {
-		this.#entries = messages.map(snapshotSeedMessage);
-		this.#immutablePrefixLength = this.#entries.length;
+		this.#base = AppendOnlyLog.#vectors.has(messages) ? messages : Object.freeze(messages.map(snapshotSeedMessage));
+		AppendOnlyLog.#vectors.add(this.#base);
+		this.#tail = [];
 	}
 
 	resetToSeed(): void {
-		this.#entries.length = this.#immutablePrefixLength;
+		this.#tail = [];
 	}
 
 	get length(): number {
-		return this.#entries.length;
+		return this.#base.length + this.#tail.length;
 	}
 
 	append(message: any): void {
-		this.#entries.push(message);
+		this.#tail.push(message);
 	}
 
 	extend(messages: any[]): void {
-		for (const m of messages) this.#entries.push(m);
+		for (const m of messages) this.#tail.push(m);
 	}
 
 	/** Replace the last entry — only legal for compaction. */
 	replaceTail(replacement: any): void {
-		const idx = this.#entries.length - 1;
-		if (idx < 0) return;
-		this.#entries[idx] = replacement;
-		this.#immutablePrefixLength = Math.min(this.#immutablePrefixLength, idx);
+		if (this.#tail.length) this.#tail[this.#tail.length - 1] = replacement;
+		else if (this.#base.length) {
+			this.#base = Object.freeze(this.#base.slice(0, -1));
+			this.#tail.push(replacement);
+		}
 	}
 
 	/** Returns a shallow copy of all entries. */
 	toMessages(): Message[] {
-		return this.#entries.slice();
+		return this.#base.length ? this.#base.concat(this.#tail) : this.#tail.slice();
 	}
 
-	/** Direct readonly access for in-place inspection. */
+	/** Pure seed vectors can be inherited without copying their index. */
 	entries(): readonly Message[] {
-		return this.#entries;
+		return this.#tail.length ? this.toMessages() : this.#base;
 	}
 
 	clear(): void {
-		this.#entries = [];
-		this.#immutablePrefixLength = 0;
+		this.#base = [];
+		this.#tail = [];
 	}
 }
 
@@ -287,7 +297,14 @@ export class AppendOnlyContextManager {
 		// Recheck mutable inputs on every sync. Only owned immutable snapshots
 		// can reuse digests across turns, including when a fork inherits a fork.
 		let messagesToSync = normalizedMessages;
-		let hashes = this.#hashRange(normalizedMessages, 0, normalizedMessages.length);
+		const compareSeed =
+			this.log.immutablePrefixLength === seededPrefixLength && normalizedMessages.length >= seededPrefixLength;
+		let hashes = this.#hashRange(
+			normalizedMessages,
+			0,
+			normalizedMessages.length,
+			compareSeed ? seededPrefixLength : 0,
+		);
 		// Child-only histories need neither a synthetic concatenation nor a scan
 		// of the immutable prefix. An explicit prefix is possible only if it fits.
 		if (seededPrefixLength > 0 && this.log.immutablePrefixLength === seededPrefixLength) {
@@ -421,9 +438,16 @@ export class AppendOnlyContextManager {
 		this.#lastSyncCount = offset + messages.length;
 	}
 
-	#hashRange(messages: readonly unknown[], start: number, end: number): (number | bigint)[] {
-		const out: (number | bigint)[] = [];
-		for (let i = start; i < end; i++) out.push(this.#hashMessage(messages[i]));
+	#hashRange(messages: readonly unknown[], start: number, end: number, compareSeed = 0): (number | bigint)[] {
+		const out = new Array<number | bigint>(end - start);
+		for (let i = start; i < end; i++) {
+			const message = messages[i];
+			const seed = i < compareSeed ? this.log.seedAt(i) : undefined;
+			out[i - start] =
+				seed && (seed === message || matchesTextSnapshot(message, seed))
+					? this.#syncedHashes[i]
+					: this.#hashMessage(message);
+		}
 		return out;
 	}
 
@@ -452,6 +476,36 @@ export class AppendOnlyContextManager {
 // ---------------------------------------------------------------------------
 // Snapshot helpers
 // ---------------------------------------------------------------------------
+
+// Compare mutable text fields against the detached seed without allocating
+// serialized content. Exotic objects and extra metadata retain full JSON checks.
+function matchesTextSnapshot(value: unknown, seed: Message): boolean {
+	if (
+		seed.role !== "user" ||
+		typeof seed.content !== "string" ||
+		typeof seed.timestamp !== "number" ||
+		!value ||
+		typeof value !== "object" ||
+		util.types.isProxy(value) ||
+		Object.getPrototypeOf(value) !== Object.prototype ||
+		"toJSON" in value
+	)
+		return false;
+	const keys = Object.keys(value);
+	if (keys.length !== 3) return false;
+	const original = Object.keys(seed);
+	if (original.length !== 3) return false;
+	for (let index = 0; index < 3; index++) {
+		const key = keys[index];
+		if (
+			key !== original[index] ||
+			(key !== "role" && key !== "content" && key !== "timestamp") ||
+			Object.getOwnPropertyDescriptor(value, key)?.value !== seed[key]
+		)
+			return false;
+	}
+	return true;
+}
 
 function hashSource(source: string): number | bigint {
 	return typeof Bun !== "undefined" ? Bun.hash(source) : hashString32(source);

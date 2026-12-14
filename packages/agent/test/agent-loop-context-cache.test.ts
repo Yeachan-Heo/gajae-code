@@ -46,6 +46,31 @@ async function runOnce(context: AgentContext, config: AgentLoopConfig, captured:
 }
 
 describe("agent loop converted context cache", () => {
+	it("invalidates mutable plain text keys on timestamp, content and metadata changes", async () => {
+		const input = { role: "user" as const, content: "start", timestamp: 1 };
+		const context = makeContext([input]);
+		const captured: Context[] = [];
+		let conversions = 0;
+		const config: AgentLoopConfig = {
+			model: createMockModel(),
+			convertToLlm: () => {
+				conversions++;
+				return [{ ...input }];
+			},
+		};
+		await runOnce(context, config, captured);
+		await runOnce(context, config, captured);
+		expect(conversions).toBe(1);
+		input.timestamp++;
+		await runOnce(context, config, captured);
+		input.content = "updated";
+		await runOnce(context, config, captured);
+		Object.assign(input, { extra: true });
+		await runOnce(context, config, captured);
+		expect(conversions).toBe(4);
+		expect(captured[4]?.messages[0]).toMatchObject({ content: "updated", timestamp: 2, extra: true });
+	});
+
 	it("reuses only a content-stable append-only converted prefix", async () => {
 		const mock = createMockModel();
 		const context = makeContext();

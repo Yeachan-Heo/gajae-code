@@ -15,6 +15,18 @@ const contents = (mgr: AppendOnlyContextManager): unknown[] =>
 	mgr.build(makeContext(), BUILD_OPTS).messages.map(m => m.content);
 
 describe("AppendOnlyContextManager seeded-fork rebase (W4 / F9)", () => {
+	it("shares the immutable vector and isolates subsequent tail changes", () => {
+		const parent = new AppendOnlyContextManager();
+		parent.seedNormalizedMessages([msg("one"), msg("two")]);
+		const base = parent.log.entries();
+		const child = AppendOnlyContextManager.forkFromSeed({ messages: base, options: BUILD_OPTS });
+		expect(child.log.entries()).toBe(base);
+		parent.replaceTailMessage(msg("changed"));
+		child.syncMessages([msg("child")]);
+		expect(contents(parent)).toEqual(["one", "changed"]);
+		expect(contents(child)).toEqual(["one", "two", "child"]);
+	});
+
 	it("shares immutable snapshots between generations without freezing caller data", () => {
 		const source = nestedMsg("inherited");
 		const parent = AppendOnlyContextManager.forkFromSeed({ messages: [source], options: BUILD_OPTS });

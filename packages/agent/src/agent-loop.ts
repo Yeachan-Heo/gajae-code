@@ -3674,8 +3674,14 @@ export function normalizeMessagesForProvider(
 	return changed ? normalized : messages;
 }
 
+interface TextMessageKey {
+	content: string;
+	timestamp: number;
+}
+type ConversionKey = string | TextMessageKey;
+
 interface ConvertedContextCacheEntry {
-	messageHashes: string[];
+	messageHashes: ConversionKey[];
 	modelKey: string;
 	toolKey: string;
 	intentTracing: boolean;
@@ -3698,7 +3704,7 @@ function stableCacheString(value: unknown): string | undefined {
 }
 
 /**
- * Hash a message by full content serialization.
+ * Snapshot plain text fields directly; serialize arbitrary metadata in full.
  *
  * Deliberately NOT memoized by object identity: callers mutate messages in
  * place (compaction rewrites, obfuscation, abort markers) and the cache's
@@ -3707,7 +3713,26 @@ function stableCacheString(value: unknown): string | undefined {
  * convertToLlm + normalize on stable contexts, which dominates for
  * image-heavy histories.
  */
-function hashMessageContent(message: AgentMessage): string | undefined {
+function hashMessageContent(message: AgentMessage): ConversionKey | undefined {
+	if (
+		!nodeUtilTypes.isProxy(message) &&
+		Object.getPrototypeOf(message) === Object.prototype &&
+		!("toJSON" in message)
+	) {
+		const keys = Object.keys(message);
+		if (
+			keys.length === 3 &&
+			keys[0] === "role" &&
+			keys[1] === "content" &&
+			keys[2] === "timestamp" &&
+			Object.getOwnPropertyDescriptor(message, "role")?.value === "user"
+		) {
+			const content: unknown = Object.getOwnPropertyDescriptor(message, "content")?.value;
+			const timestamp: unknown = Object.getOwnPropertyDescriptor(message, "timestamp")?.value;
+			if (typeof content === "string" && typeof timestamp === "number" && Number.isFinite(timestamp))
+				return { content, timestamp };
+		}
+	}
 	return stableCacheString(message);
 }
 
@@ -3724,17 +3749,26 @@ function buildConvertedContextCacheKeys(
 		return undefined;
 	}
 	return {
-		messageHashes: messageHashes as string[],
+		messageHashes: messageHashes as ConversionKey[],
 		modelKey,
 		toolKey,
 		intentTracing,
 	};
 }
 
-function findStablePrefixLength(previous: string[], next: string[]): number {
+function findStablePrefixLength(previous: ConversionKey[], next: ConversionKey[]): number {
 	const max = Math.min(previous.length, next.length);
 	let index = 0;
-	while (index < max && previous[index] === next[index]) index++;
+	while (index < max) {
+		const a = previous[index];
+		const b = next[index];
+		if (
+			a !== b &&
+			(typeof a === "string" || typeof b === "string" || a.timestamp !== b.timestamp || a.content !== b.content)
+		)
+			break;
+		index++;
+	}
 	return index;
 }
 
@@ -4694,6 +4728,7 @@ async function runLoopBody(
 					const executionResult = await executeToolCalls(
 						currentContext,
 						message,
+						toolCalls,
 						loopSignal,
 						stream,
 						config,
@@ -5514,11 +5549,12 @@ function isToolDiscoveryCallable(tools: ReadonlyArray<{ name: string; customWire
 }
 
 /**
- * Execute tool calls from an assistant message.
+ * Execute the local calls already selected by the loop, in message order.
  */
 async function executeToolCalls(
 	currentContext: AgentContext,
 	assistantMessage: AssistantMessage,
+	toolCalls: readonly Extract<AssistantMessage["content"][number], { type: "toolCall" }>[],
 	signal: AbortSignal | undefined,
 	stream: EventStream<AgentEvent, AgentMessage[]>,
 	config: AgentLoopConfig,
@@ -5540,13 +5576,9 @@ async function executeToolCalls(
 		beforeToolCall,
 		afterToolCall,
 	} = config;
-	type ToolCallContent = Extract<AssistantMessage["content"][number], { type: "toolCall" }>;
-	const toolCalls = assistantMessage.content.filter(
-		(c): c is ToolCallContent => c.type === "toolCall" && !isProviderResolvedToolCall(c),
-	);
 	const emittedToolResults: ToolResultMessage[] = [];
-	const toolCallInfos = toolCalls.map(call => ({ id: call.id, name: call.name }));
-	const batchId = `${assistantMessage.timestamp ?? Date.now()}_${toolCalls[0]?.id ?? "batch"}`;
+	const toolCallInfos = getToolContext ? toolCalls.map(call => ({ id: call.id, name: call.name })) : undefined;
+	const batchId = getToolContext ? `${assistantMessage.timestamp ?? Date.now()}_${toolCalls[0]?.id ?? "batch"}` : "";
 	const shouldInterruptImmediately = toolInterruptPolicy !== "finish_tools";
 	const steeringAbortController = new AbortController();
 	const toolSignals = [
@@ -5925,14 +5957,15 @@ async function executeToolCalls(
 				// Reflect post-hook args so emitted tool results / afterToolCall see what actually executed.
 				record.args = effectiveArgs;
 
-				const baseToolContext = getToolContext
-					? getToolContext({
-							batchId,
-							index,
-							total: toolCalls.length,
-							toolCalls: toolCallInfos,
-						})
-					: undefined;
+				const baseToolContext =
+					getToolContext && toolCallInfos
+						? getToolContext({
+								batchId,
+								index,
+								total: toolCalls.length,
+								toolCalls: toolCallInfos,
+							})
+						: undefined;
 				const toolContext = scope
 					? (Object.assign(baseToolContext ?? {}, { attemptScope: scope }) as AgentToolContext)
 					: baseToolContext;
@@ -6150,11 +6183,12 @@ async function executeToolCalls(
 		}
 	}
 
-	const malformedToolCallSignatures = records.flatMap(record =>
-		record.argumentValidationFailed && record.toolResultMessage?.isError
-			? [`${record.toolCall.name}:${JSON.stringify(record.toolCall.arguments)}`]
-			: [],
-	);
+	const malformedToolCallSignatures: string[] = [];
+	for (const record of records) {
+		if (record.argumentValidationFailed && record.toolResultMessage?.isError) {
+			malformedToolCallSignatures.push(`${record.toolCall.name}:${JSON.stringify(record.toolCall.arguments)}`);
+		}
+	}
 	return { toolResults: emittedToolResults, steeringMessages, malformedToolCallSignatures };
 }
 
