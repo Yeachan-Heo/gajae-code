@@ -662,6 +662,7 @@ describe("direct CLI session-index registration", () => {
 						model: { provider: "test", id: "test-model" },
 						sessionManager: startupManager,
 						credentialSessionId: "test-credential",
+						getBackgroundActivity: () => undefined,
 						subscribe: () => () => {},
 						dispose: async () => {},
 					};
