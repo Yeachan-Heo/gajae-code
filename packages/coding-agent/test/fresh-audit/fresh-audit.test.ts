@@ -890,6 +890,54 @@ describe("/fresh-audit runtime", () => {
 		expect(await restartFromAuditArtifact(session, artifact)).toBeDefined();
 	});
 
+	it.each(
+		["tool", "bash", "python"].flatMap(kind => ["plain", "encoded", "valid"].map(form => [kind, form] as const)),
+	)("validates nested trace scalars (%s %s)", async (kind, form) => {
+		const { session, sessionManager } = ctx;
+		const secret = 'TraceScalar"Canary8474';
+		const bad = form === "encoded" ? { value: JSON.stringify(secret) } : secret;
+		Object.defineProperty(session, "secretObfuscator", {
+			value: createSecretObfuscator([{ type: "plain", content: secret }]),
+			configurable: true,
+		});
+		const common = {
+			truncated: false,
+			output: "ok",
+			cancelled: false,
+			timestamp: Date.now(),
+			exitCode: form === "valid" ? (kind === "bash" ? 0 : undefined) : bad,
+		};
+		if (kind === "tool") {
+			const msg = assistantWithTool();
+			msg.content = [{ type: "toolCall", id: "scalar", name: "read", arguments: {} }];
+			sessionManager.appendMessage(msg);
+			sessionManager.appendMessage({
+				role: "toolResult",
+				toolCallId: "scalar",
+				toolName: "read",
+				content: [{ type: "text", text: "ok" }],
+				isError: form === "valid" ? false : bad,
+				timestamp: Date.now(),
+			} as never);
+		} else
+			sessionManager.appendMessage(
+				(kind === "bash"
+					? { ...common, role: "bashExecution", command: "echo ok" }
+					: { ...common, role: "pythonExecution", code: "print('ok')" }) as never,
+			);
+		const runCritic = vi.fn(recordingRunner().runner);
+		const audit = runFreshAudit(session, { runCritic });
+		if (form === "valid")
+			expect((await audit).record.bundle.trace.entries.at(-1)).toMatchObject(
+				kind === "tool" ? { result: { isError: false } } : { exitCode: kind === "bash" ? 0 : null },
+			);
+		else {
+			await expect(audit).rejects.toThrow(/invalid.*trace/i);
+			expect(runCritic).not.toHaveBeenCalled();
+			expect(auditEntries(session)).toHaveLength(0);
+		}
+	});
+
 	it("checks nested SDK focus after trimming without changing substring semantics", async () => {
 		const { session } = ctx;
 		const secret = "PaddedFocusCanary8474";

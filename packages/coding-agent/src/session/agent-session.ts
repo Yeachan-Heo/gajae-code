@@ -388,6 +388,7 @@ import { FRESH_AUDIT_RESTART_MESSAGE_TYPE } from "../fresh-audit/evidence";
 import { isRestartSeedMessage } from "../fresh-audit/seed-provenance";
 import {
 	assertFreshAuditAdmission,
+	auditHostMatches,
 	auditSdkHosts,
 	captureFreshAuditTransitionIdentity,
 	type FreshAuditRecoveryTransition,
@@ -24653,8 +24654,11 @@ export class AgentSession {
 					}),
 				);
 			} finally {
+				if (auditSuccessor && !auditHostMatches(this)) this[quarantineFreshAuditAdmission]();
 				assertSeedCurrent();
 			}
+			if (auditSuccessor && !auditHostMatches(this))
+				throw new Error("SDK host did not confirm the new session. Start a new GJC process before resuming.");
 		}
 	}
 
@@ -36847,7 +36851,12 @@ export class AgentSession {
 						"Post-commit cleanup and reconnection both failed",
 					);
 				}
-				if (cleanupFailure) throw cleanupFailure.error;
+				if (cleanupFailure) {
+					// The host is still on its previous endpoint. Only a return to that
+					// exact source can remain writable without a switch notification.
+					if (!auditHostMatches(this)) this[quarantineFreshAuditAdmission]();
+					throw cleanupFailure.error;
+				}
 				// session_switch is the post-commit identity signal. SDK authority and
 				// other identity-bound integrations must not observe the successor until
 				// messages, model state, MCP selections, the agent subscription, and

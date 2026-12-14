@@ -886,6 +886,7 @@ export function extractTrace(
 				end += 1 + block.text.length;
 			}
 		}
+		if (typeof message.isError !== "boolean") throw new Error("Invalid tool result in fresh audit trace.");
 		results.set(message.toolCallId, {
 			isError: message.isError,
 			text: bounded.text,
@@ -912,6 +913,8 @@ export function extractTrace(
 		} else if (message.role === "bashExecution" || message.role === "pythonExecution") {
 			// `!!` / `$$` commands are kept out of every model's context; the critic is no exception.
 			if (message.excludeFromContext) continue;
+			if (message.exitCode != null && !Number.isSafeInteger(message.exitCode))
+				throw new Error("Invalid command exit code in fresh audit trace.");
 			const bounded = truncateHeadTail(message.output, MAX_RESULT_CHARS);
 			const command = truncateHeadTail(
 				message.role === "bashExecution" ? message.command : message.code,

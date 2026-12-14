@@ -4476,12 +4476,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		});
 		if (notificationsExtensionEligible || sdkHostEligible) {
 			inlineExtensions.push(async api => {
-				const trackHost = () => {
-					auditSdkHosts.add(session);
+				const onRuntimeReady = (sessionId: string) => {
+					if (session.sessionId === sessionId)
+						auditSdkHosts.set(session, { sessionId, sessionFile: session.sessionFile });
 				};
-				api.on("session_start", trackHost);
-				api.on("session_switch", trackHost);
-				api.on("session_branch", trackHost);
 				api.on("session_shutdown", () => {
 					auditSdkHosts.delete(session);
 				});
@@ -4493,6 +4491,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					if (notificationsExtensionEligible) {
 						const createNotificationsExtension = await notificationAdapterService.get("session-extension");
 						createNotificationsExtension(api, {
+							onRuntimeReady,
 							ephemeral: options.ephemeral,
 							settings,
 							primaryControlSurface,
@@ -4579,6 +4578,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							| { sessionId: string; sessionFile: string | undefined; store: ReconciliationStore }
 							| undefined;
 						createSdkSessionRuntimeExtension(api, {
+							onRuntimeReady,
 							agentDir,
 							ephemeral: options.ephemeral,
 							brokerRegistrationRequired: lifecycleStartupCapability !== undefined,

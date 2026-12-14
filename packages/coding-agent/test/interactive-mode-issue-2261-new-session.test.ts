@@ -222,6 +222,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		"rollback veto",
 		"rollback hosted veto",
 		"hosted provenance failure",
+		"hosted missing switch",
 		"rollback veto after initial cleanup fails",
 		"rollback manager rotates before resume",
 		"rollback manager rotates before resume and vetoes",
@@ -314,6 +315,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 			rotatesBeforeNew ||
 			initialVeto ||
 			hosted ||
+			outcome === "success" ||
 			vetoesResume ||
 			explicit ||
 			outcome === "rollback restores successor" ||
@@ -373,7 +375,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				],
 			});
 		const { withFixtureBrokerEnvironment } = await import("./helpers/fixture-broker-cleanup");
-		const created = hosted ? await withFixtureBrokerEnvironment(start) : await start();
+		const created = hosted || outcome === "success" ? await withFixtureBrokerEnvironment(start) : await start();
 		const auditMode = new InteractiveMode(created.session, "test", undefined, created.setToolUIContext);
 		const sourceEmitter = created.session.getWorkflowGateEmitter();
 		const terminal = new VirtualTerminal();
@@ -617,6 +619,14 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				});
 			}
 			const showError = vi.spyOn(auditMode, "showError");
+			if (outcome === "hosted missing switch") {
+				const runner = created.session.extensionRunner;
+				if (!runner) throw new Error("No host runner");
+				const emit = runner.emit.bind(runner);
+				vi.spyOn(runner, "emit").mockImplementation((event, ...rest) =>
+					event.type === "session_switch" ? Promise.resolve(undefined as never) : emit(event, ...rest),
+				);
+			}
 			const warning = vi.spyOn(auditMode, "showWarning");
 			const rebuild = vi.spyOn(auditMode, "rebuildChatFromMessages");
 			const auditAgain = async (expectedCalls: number) => {
@@ -1202,6 +1212,20 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				expect(widgets()).toContain("Successor shared widget");
 				await auditMode.goalModeController.enter({ objective: "successor objective", silent: true });
 				expect(auditMode.goalModeController.enabled).toBe(true);
+				const { auditSdkHosts } = await import("../src/fresh-audit/seed-transition");
+				expect(auditSdkHosts.get(created.session)?.sessionId).toBe(manager.getSessionId());
+				const unregister = created.session.registerToolSessionTransitionCleanup(() => {
+					throw new Error("fixture cross-file cleanup");
+				});
+				try {
+					await expect(created.session.switchSession(sourceFile)).rejects.toThrow(/cleanup/i);
+					expect(manager.getSessionId()).toBe(sourceId);
+					await expect(created.session.prompt("No turn on a mismatched host")).rejects.toMatchObject({
+						code: "busy",
+					});
+				} finally {
+					unregister();
+				}
 			} else {
 				expect(newInput).not.toHaveBeenCalled();
 			}
