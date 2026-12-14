@@ -7958,7 +7958,7 @@ export class AgentSession {
 				if (operation === "create" ? this.#goalSessionHeld() : this.#goalContinuationHeld())
 					throw new Error("This run is held. Confirm /goal drop --force interactively to abandon it.");
 			},
-			isInlineGoalHeld: goalId => this.#inlineGoalHeld(goalId),
+
 			canContinue: () => !this.#goalContinuationHeld(),
 			getState: () => this.#goalModeState,
 			setState: state => this.#applyGoalModeState(state),

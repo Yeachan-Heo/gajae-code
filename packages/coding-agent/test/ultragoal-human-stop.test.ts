@@ -278,7 +278,23 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect(h.aborts()).toBe(1);
 	});
 
-	test("inline stop fences the saved goal before abort without holding its replacement", async () => {
+	test("an inline marker alone cannot authorize model creation over an active goal", async () => {
+		const h = await harness("steer", false, true, { goal: "user" });
+		const saved = h.session.getGoalModeState()!;
+		await Bun.write(inlineGoalCancellationPath(h.manager.getCwd(), h.manager.getSessionId(), saved.goal.id), "{}");
+		const tool = new GoalTool({
+			cwd: h.root.path(),
+			getGoalRuntime: () => h.session.goalRuntime,
+			getGoalModeState: () => h.session.getGoalModeState(),
+			getSessionId: () => h.manager.getSessionId(),
+		} as ToolSession);
+		await expect(tool.execute("create", { op: "create", objective: "Start fresh" })).rejects.toThrow(
+			"already has a goal",
+		);
+		expect(h.session.getGoalModeState()).toEqual(saved);
+	});
+
+	test("inline stop fences the saved goal before abort and prevents replacing a stale snapshot", async () => {
 		const h = await harness("steer", false, false, { goal: "user" });
 		const saved = h.session.getGoalModeState()!;
 		const marker = inlineGoalCancellationPath(h.manager.getCwd(), h.manager.getSessionId(), saved.goal.id);
@@ -300,9 +316,10 @@ describe("human-authoritative Ultragoal stop", () => {
 			expect(restarted.getGoalModeState()?.enabled).toBe(false);
 			expect(restarted.goalRuntime.buildContinuationPrompt()).toBeUndefined();
 			await expect(restarted.goalRuntime.resumeGoal()).rejects.toThrow("held");
-			await restarted.goalRuntime.createGoal({ objective: "Start fresh" });
-			expect(await restarted.isGoalRunCancelled()).toBe(false);
-			expect(restarted.goalRuntime.buildContinuationPrompt()).toBeDefined();
+			await expect(restarted.goalRuntime.createGoal({ objective: "Start fresh" })).rejects.toThrow(
+				"already has a goal",
+			);
+			expect(restarted.getGoalModeState()?.goal).toEqual(saved.goal);
 		} finally {
 			await restarted.dispose();
 		}

@@ -11,7 +11,6 @@ import {
 
 export interface GoalRuntimeHost {
 	assertCanActivate?(operation: "create" | "replace" | "resume"): Promise<void>;
-	isInlineGoalHeld?(goalId: string): boolean;
 	canContinue?(): boolean;
 	getState(): GoalModeState | undefined;
 	setState(state: GoalModeState | undefined): void;
@@ -340,12 +339,7 @@ export class GoalRuntime {
 		return await this.#withAccounting(async () => {
 			await this.#host.assertCanActivate?.("create");
 			const existing = this.#getStateClone();
-			if (
-				existing?.goal &&
-				existing.goal.status !== "dropped" &&
-				existing.goal.status !== "complete" &&
-				!this.#host.isInlineGoalHeld?.(existing.goal.id)
-			) {
+			if (existing?.goal && existing.goal.status !== "dropped" && existing.goal.status !== "complete") {
 				throw new Error("cannot create a new goal because this session already has a goal");
 			}
 			const state = this.#createGoalState({ objective, provenance: input.provenance ?? { source: "user" } });
