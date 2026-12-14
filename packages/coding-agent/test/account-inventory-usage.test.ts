@@ -188,4 +188,93 @@ describe("account inventory usage", () => {
 			{ key: "second-key", baseUrl: "https://second.example.com" },
 		]);
 	});
+
+	it("surfaces agy as cache-only in snapshots and probes via external CLI on check with disabled preserved", async () => {
+		let cliChecks = 0;
+		const agyReport = {
+			provider: "agy",
+			fetchedAt: NOW,
+			limits: [
+				{
+					id: "agy:3p-5h",
+					label: "Claude and GPT models",
+					scope: { provider: "agy", shared: true, windowId: "5h", tier: "Claude and GPT models" },
+					window: { id: "5h", label: "5 Hour" },
+					amount: { unit: "percent" as const },
+					status: "unknown" as const,
+					disabled: true,
+				},
+			],
+		};
+
+		let recordedUsage: unknown;
+		const authStorage = makeAuthStorage({
+			listCredentialInventory: () => [],
+			peekCachedUsageForSource: () => undefined,
+			recordUsageForSource: (_provider, _source, report) => {
+				recordedUsage = report;
+			},
+			checkExternalCliProviderUsage: async provider => {
+				cliChecks += 1;
+				expect(provider).toBe("agy");
+				return { provider: "agy", ok: true, report: agyReport };
+			},
+		} as Partial<AuthStorage>);
+
+		const agyRegistry = {
+			getAvailable: () => [{ provider: "agy" }],
+			getProviderBaseUrl: () => undefined,
+		};
+
+		// Plain snapshot must NEVER invoke external CLI probe.
+		const snap = buildAccountInventorySnapshot({ authStorage, modelRegistry: agyRegistry, nowMs: NOW });
+		expect(cliChecks).toBe(0);
+		const snapRow = snap.rows.find(row => row.provider === "agy");
+		expect(snapRow?.sourceLabel).toBe("external CLI");
+		expect(snapRow?.usage).toBeUndefined();
+
+		// Explicit check invokes CLI usage probe and preserves disabled: true through redaction.
+		const checked = await checkAccountInventory({ authStorage, modelRegistry: agyRegistry, nowMs: NOW });
+		expect(cliChecks).toBe(1);
+		expect(recordedUsage).toBeDefined();
+		const checkedRow = checked.rows.find(row => row.provider === "agy");
+		expect(checkedRow?.health.status).toBe("ok");
+		expect(checkedRow?.usage?.report.limits[0]?.disabled).toBe(true);
+		expect(checkedRow?.usage?.report.limits[0]?.amount.remainingFraction).toBeUndefined();
+	});
+
+	it("probes agy on an explicit agy check even when no agy model is discovered", async () => {
+		let cliChecks = 0;
+		const authStorage = makeAuthStorage({
+			listCredentialInventory: () => [],
+			peekCachedUsageForSource: () => undefined,
+			recordUsageForSource: () => undefined,
+			checkExternalCliProviderUsage: async () => {
+				cliChecks += 1;
+				return { provider: "agy", ok: true };
+			},
+		} as Partial<AuthStorage>);
+		const emptyRegistry = { getAvailable: () => [], getProviderBaseUrl: () => undefined };
+
+		// Without discovered models the cache-only snapshot and an unscoped check leave agy alone.
+		expect(
+			buildAccountInventorySnapshot({ authStorage, modelRegistry: emptyRegistry, nowMs: NOW }).rows.some(
+				row => row.provider === "agy",
+			),
+		).toBe(false);
+		const unscoped = await checkAccountInventory({ authStorage, modelRegistry: emptyRegistry, nowMs: NOW });
+		expect(cliChecks).toBe(0);
+		expect(unscoped.rows.some(row => row.provider === "agy")).toBe(false);
+
+		const checked = await checkAccountInventory({
+			authStorage,
+			modelRegistry: emptyRegistry,
+			provider: "agy",
+			nowMs: NOW,
+		});
+		expect(cliChecks).toBe(1);
+		expect(checked.rows).toHaveLength(1);
+		expect(checked.rows[0]?.sourceLabel).toBe("external CLI");
+		expect(checked.rows[0]?.health.status).toBe("ok");
+	});
 });
