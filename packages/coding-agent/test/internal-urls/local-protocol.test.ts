@@ -347,7 +347,10 @@ it("recovers temporary staging before migrating artifacts after temporary-root c
 		};
 		const localRoot = resolveLocalRoot(options);
 		const stagingIdentity = createHash("sha256").update(path.resolve(localRoot)).digest("hex").slice(0, 20);
-		const interruptedStaging = path.join(path.dirname(localRoot), `.gjc-local-migration-${stagingIdentity}`);
+		const interruptedStaging = path.join(
+			path.dirname(localRoot),
+			`.gjc-local-migration-${stagingIdentity}-temporary.ready`,
+		);
 		await fs.mkdir(path.dirname(localRoot), { recursive: true, mode: 0o700 });
 		await fs.chmod(path.dirname(localRoot), 0o700);
 		await fs.mkdir(previousRoot, { recursive: true, mode: 0o700 });
@@ -560,15 +563,24 @@ it("recovers validated migration staging after the legacy temporary root disappe
 		await fs.chmod(scratchParent, 0o700);
 		await fs.mkdir(localRoot, { mode: 0o700 });
 		const stagingName = createHash("sha256").update(path.resolve(localRoot)).digest("hex").slice(0, 20);
-		const staging = path.join(scratchParent, `.gjc-local-migration-${stagingName}`);
+		const staging = path.join(scratchParent, `.gjc-local-migration-${stagingName}-temporary`);
 		await fs.mkdir(staging, { mode: 0o700 });
 		await fs.writeFile(path.join(localRoot, "01-installed"), "already published", { mode: 0o600 });
 		await fs.writeFile(path.join(staging, "01-installed"), "already published", { mode: 0o600 });
 		await fs.mkdir(path.join(staging, "nested"), { mode: 0o700 });
-		await fs.writeFile(path.join(staging, "nested", "02-pending"), "still recoverable", { mode: 0o600 });
+		const pending = path.join(staging, "nested", "02-pending");
+		await fs.writeFile(pending, "still", { mode: 0o600 });
 
 		const temporaryDirectory = vi.spyOn(os, "tmpdir").mockReturnValue(temporaryRoot);
 		try {
+			await expect(initializeLocalRoot(options)).rejects.toThrow("Incomplete local:// migration staging");
+			expect(await fs.readFile(pending, "utf8")).toBe("still");
+			await expect(fs.lstat(path.join(localRoot, "nested"))).rejects.toMatchObject({ code: "ENOENT" });
+			await expect(fs.lstat(path.join(localRoot, ".gjc-local-legacy-migrated-v1"))).rejects.toMatchObject({
+				code: "ENOENT",
+			});
+			await fs.writeFile(pending, "still recoverable");
+			await fs.rename(staging, `${staging}.ready`);
 			await initializeLocalRoot(options);
 		} finally {
 			temporaryDirectory.mockRestore();
@@ -577,7 +589,7 @@ it("recovers validated migration staging after the legacy temporary root disappe
 		expect(await fs.readFile(path.join(localRoot, "01-installed"), "utf8")).toBe("already published");
 		expect(await fs.readFile(path.join(localRoot, "nested", "02-pending"), "utf8")).toBe("still recoverable");
 		expect(await fs.readFile(path.join(localRoot, ".gjc-local-legacy-migrated-v1"), "utf8")).toBe("verified\n");
-		await expect(fs.lstat(staging)).rejects.toMatchObject({ code: "ENOENT" });
+		await expect(fs.lstat(`${staging}.ready`)).rejects.toMatchObject({ code: "ENOENT" });
 	});
 });
 
@@ -598,7 +610,7 @@ it("leaves conflicting source-absent migration staging untouched", async () => {
 		await fs.chmod(scratchParent, 0o700);
 		await fs.mkdir(localRoot, { mode: 0o700 });
 		const stagingName = createHash("sha256").update(path.resolve(localRoot)).digest("hex").slice(0, 20);
-		const staging = path.join(scratchParent, `.gjc-local-migration-${stagingName}`);
+		const staging = path.join(scratchParent, `.gjc-local-migration-${stagingName}-artifacts.ready`);
 		await fs.mkdir(staging, { mode: 0o700 });
 		await fs.writeFile(path.join(localRoot, "handoff.json"), "current destination", { mode: 0o600 });
 		await fs.writeFile(path.join(staging, "handoff.json"), "recoverable staged data", { mode: 0o600 });
@@ -864,7 +876,7 @@ it("resumes an interrupted managed migration from its retained source", async ()
 		await expect(fs.lstat(path.join(localRoot, "02-second"))).rejects.toMatchObject({ code: "ENOENT" });
 		expect(retired).toBe(0);
 		const stagingName = createHash("sha256").update(path.resolve(localRoot)).digest("hex").slice(0, 20);
-		const interruptedStaging = path.join(path.dirname(localRoot), `.gjc-local-migration-${stagingName}`);
+		const interruptedStaging = path.join(path.dirname(localRoot), `.gjc-local-migration-${stagingName}-artifacts`);
 		await fs.mkdir(interruptedStaging, { mode: 0o700 });
 		await fs.writeFile(path.join(interruptedStaging, "02-second"), "second", { mode: 0o600 });
 

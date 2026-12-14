@@ -711,23 +711,6 @@ async function clearMigrationStaging(staging: string): Promise<void> {
 	}
 }
 
-async function removeEmptyMigrationStaging(localRoot: string, scratchParent: string): Promise<void> {
-	const stagingPaths = [
-		migrationStagingPath(localRoot, scratchParent),
-		...LEGACY_MIGRATION_STAGING_SOURCES.map(source => migrationStagingPath(localRoot, scratchParent, source)),
-	];
-	for (const staging of stagingPaths) {
-		try {
-			const stat = await fs.lstat(staging);
-			assertAdoptedManagedRoot(stat);
-			if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error("Unsafe local:// migration staging");
-			await fs.rmdir(staging);
-		} catch (error) {
-			if (!isEnoent(error)) throw error;
-		}
-	}
-}
-
 function validatedMigrationStagingManifest(entries: readonly MigrationStagingEntry[]): MigrationContentEntry[] {
 	const root = entries.find(entry => entry.relativePath === "");
 	if (root?.kind !== "directory") throw new Error("Unsafe local:// migration staging");
@@ -763,14 +746,23 @@ function validatedMigrationStagingManifest(entries: readonly MigrationStagingEnt
 	return manifest;
 }
 
-/** Recover every isolated source stage, including the legacy destination-keyed stage. */
+// Rename only fully copied trees. A snapshot of interrupted writes cannot
+// establish the original payload once the source disappears.
+async function completeMigrationStaging(staging: string): Promise<string> {
+	const ready = `${staging}.ready`;
+	await fs.rename(staging, ready);
+	return ready;
+}
+
 async function recoverMigrationStaging(localRoot: string, scratchParent: string): Promise<boolean> {
 	const stagingPaths = [
 		migrationStagingPath(localRoot, scratchParent),
 		...LEGACY_MIGRATION_STAGING_SOURCES.map(source => migrationStagingPath(localRoot, scratchParent, source)),
 	];
 	let recovered = false;
-	for (const staging of stagingPaths) {
+	for (const pending of stagingPaths) {
+		if (lstatIfPresentSync(pending)) throw new Error("Incomplete local:// migration staging");
+		const staging = `${pending}.ready`;
 		let stagingStat: fsSync.Stats;
 		try {
 			stagingStat = await fs.lstat(staging);
@@ -802,6 +794,7 @@ async function recoverMigrationStaging(localRoot: string, scratchParent: string)
 			await fs.rm(stagedTop, { recursive: true, force: true });
 			recovered = true;
 		}
+		await fs.rmdir(staging);
 	}
 	return recovered;
 }
@@ -992,8 +985,9 @@ async function migrateManagedLegacyLocal(
 				throw new Error("Legacy local:// migration exceeds the safe size limit");
 		}
 	}
-	const staging = migrationStagingPath(localRoot, scratchParent, stagingSource);
+	let staging = migrationStagingPath(localRoot, scratchParent, stagingSource);
 	await clearMigrationStaging(staging);
+	await clearMigrationStaging(`${staging}.ready`);
 	try {
 		await fs.mkdir(staging, { mode: 0o700 });
 		for (const entry of captured.entries) {
@@ -1010,6 +1004,7 @@ async function migrateManagedLegacyLocal(
 					throw new Error("Legacy local:// migration destination verification failed");
 			}
 		}
+		staging = await completeMigrationStaging(staging);
 		for (const entry of topLevelMigrationNames(captured.entries.map(value => value.relativePath))) {
 			await publishMigrationEntryNoReplace(
 				path.join(staging, entry),
@@ -1091,7 +1086,6 @@ async function migrateLegacyLocal(
 		}
 	}
 	if (await recoverMigrationStaging(localRoot, scratchParent)) foundSource = true;
-	await removeEmptyMigrationStaging(localRoot, scratchParent);
 	const value = cleanupPending ? "cleanup_pending\n" : foundSource ? "verified\n" : "absent\n";
 	await writeMigrationMarker(marker, value);
 }
@@ -1110,13 +1104,15 @@ async function migrateArtifactsLegacyLocal(
 		if (isEnoent(error)) return null;
 		throw error;
 	}
-	const staging = migrationStagingPath(localRoot, scratchParent, "artifacts");
+	let staging = migrationStagingPath(localRoot, scratchParent, "artifacts");
 	await clearMigrationStaging(staging);
+	await clearMigrationStaging(`${staging}.ready`);
 	try {
 		await copyLegacyManifest(legacySource.root, staging, manifest);
 		const verifiedManifest = await captureLegacyManifest(legacySource.root, legacySource.identity);
 		if (!manifestsMatch(verifiedManifest, manifest))
 			throw new Error("Legacy local:// migration source changed during capture");
+		staging = await completeMigrationStaging(staging);
 		for (const entry of topLevelMigrationNames(manifest.map(value => value.relativePath))) {
 			await publishMigrationEntryNoReplace(
 				path.join(staging, entry),
