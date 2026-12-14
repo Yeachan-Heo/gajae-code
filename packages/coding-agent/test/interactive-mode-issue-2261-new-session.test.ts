@@ -224,6 +224,8 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		"rollback hosted replacement failure",
 		"hosted provenance failure",
 		"hosted missing switch",
+		"notifications success",
+		"notifications hosted missing switch",
 		"rollback veto after initial cleanup fails",
 		"rollback manager rotates before resume",
 		"rollback manager rotates before resume and vetoes",
@@ -243,7 +245,9 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		"manager rotates during successor identity notification",
 		"rollback manager rotates during source identity notification",
 		"provenance failure",
-	] as const)("retires only predecessor extension UI on /fresh-audit restart: %s", async outcome => {
+	] as const)("retires only predecessor extension UI on /fresh-audit restart: %s", async scenario => {
+		const notifications = scenario.startsWith("notifications ");
+		const outcome = scenario.replace(/^notifications /, "");
 		const cwd = tempDir.path();
 		const explicitReplaced = outcome === "rollback explicit source replaced before new";
 		const explicitReplacedInSelector = outcome === "rollback explicit source replaced in selector";
@@ -326,6 +330,9 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		) {
 			authStorage.setRuntimeApiKey("anthropic", "fixture-only");
 		}
+		const hostFactory = notifications
+			? vi.spyOn(await import("../src/sdk/bus"), "createNotificationsExtension")
+			: vi.spyOn(await import("../src/sdk/host/session-runtime"), "createSdkSessionRuntimeExtension");
 		const start = () =>
 			createAgentSession({
 				cwd,
@@ -337,6 +344,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				sessionManager: manager,
 				providerSessionId:
 					outcome === "hosted missing switch" || outcome === "success" ? "distinct-provider-cache" : undefined,
+				notificationHostModeSupported: notifications,
 				sdkHostModeSupported:
 					hosted || outcome === "success" || outcome === "rollback" || outcome === "rollback source cleanup fails",
 				settings: Settings.isolated({ "startup.networkPrewarm": false }),
@@ -381,10 +389,9 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		const created =
 			hosted || outcome === "success"
 				? await withFixtureBrokerEnvironment(async () => {
-						if (outcome !== "rollback hosted replacement failure") return start();
 						const prior = process.env.GJC_NOTIFICATIONS;
 						try {
-							process.env.GJC_NOTIFICATIONS = "0";
+							process.env.GJC_NOTIFICATIONS = notifications ? "1" : "0";
 							return await start();
 						} finally {
 							if (prior === undefined) delete process.env.GJC_NOTIFICATIONS;
@@ -398,6 +405,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		auditMode.ui.terminal = terminal;
 		try {
 			const request = "Keep the chart labels visible";
+			if (hosted || outcome === "success") expect(hostFactory).toHaveBeenCalledTimes(1);
 			if (explicitCold) {
 				const payload = "x".repeat(512);
 				for (let index = 0; index < 2_000; index++)
@@ -1244,7 +1252,10 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				await auditMode.goalModeController.enter({ objective: "successor objective", silent: true });
 				expect(auditMode.goalModeController.enabled).toBe(true);
 				const { auditSdkHosts } = await import("../src/fresh-audit/seed-transition");
-				expect(auditSdkHosts.get(created.session)?.sessionId).toBe(manager.getSessionId());
+				const host = auditSdkHosts.get(created.session);
+				expect(host?.sessionId).toBe(manager.getSessionId());
+				expect(host?.sessionFile).toBe(manager.getSessionFile());
+				expect(host?.isActive()).toBe(true);
 				const unregister = created.session.registerToolSessionTransitionCleanup(() => {
 					throw new Error("fixture cross-file cleanup");
 				});

@@ -938,6 +938,43 @@ describe("/fresh-audit runtime", () => {
 		}
 	});
 
+	it.each(["direct", "copied", "intact"])("checks nested path evidence after trace eviction: %s", async kind => {
+		const { session, sessionManager } = ctx;
+		const msg = assistantWithTool();
+		msg.content = [{ type: "toolCall", id: "evicted", name: "read", arguments: {} }];
+		sessionManager.appendMessage(msg);
+		sessionManager.appendMessage({
+			role: "toolResult",
+			toolCallId: "evicted",
+			toolName: "read",
+			content: [{ type: "text", text: "report1.pdf" }],
+			isError: false,
+			details: { truncated: kind !== "intact" },
+			timestamp: Date.now(),
+		});
+		const later = assistantWithTool();
+		later.content = Array.from({ length: 200 }, (_, i) => ({
+			type: "toolCall" as const,
+			id: `next-${i}`,
+			name: "read",
+			arguments: {},
+		}));
+		sessionManager.appendMessage(later);
+		const { record, artifact } = await runFreshAudit(session, { runCritic: recordingRunner().runner });
+		expect(JSON.stringify(record.bundle.trace)).not.toContain("report1.pdf");
+		expect(record.bundle.artifactPaths.some(entry => entry.path === "report1.pdf")).toBe(kind === "intact");
+		const target = kind === "copied" ? (await restartFromAuditArtifact(session, artifact))!.artifact : artifact;
+		Object.defineProperty(session, "secretObfuscator", {
+			value: createSecretObfuscator([{ type: "plain", content: "report1.pdf-private" }]),
+			configurable: true,
+		});
+		const next = await restartFromAuditArtifact(session, target);
+		expect(next).toBeDefined();
+		expect(JSON.stringify(await loadFreshAuditRecord(session, next!.artifact)).includes("report1.pdf")).toBe(
+			kind === "intact",
+		);
+	});
+
 	it("checks nested SDK focus after trimming without changing substring semantics", async () => {
 		const { session } = ctx;
 		const secret = "PaddedFocusCanary8474";

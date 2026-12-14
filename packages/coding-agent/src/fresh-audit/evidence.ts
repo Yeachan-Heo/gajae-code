@@ -1023,6 +1023,9 @@ export function extractArtifactPaths(
 				);
 			}
 		} else if (message.role === "toolResult") {
+			// Paths outlive the bounded trace. Do not retain a partial token once
+			// its producer's truncation marker can no longer travel with it.
+			if (toolOutputTruncated(message)) continue;
 			const { text } = splitContent(message.content);
 			for (const candidate of pathTokens(text)) {
 				add(candidate, "tool_result", toolNames.get(message.toolCallId) ?? message.toolName);
