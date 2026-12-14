@@ -499,16 +499,21 @@ describe("Anthropic native compaction request (wire)", () => {
 
 	it("lets the prompt override replace the update prompt on the native path", async () => {
 		using wire = hookAnthropic(() => compactionResponse("Native summary."));
+		const promptOverride =
+			"Hook override prompt.  \nKeep this hard break.\n\n| Field | Value |\n| --- | --- |\n| retry | 5 |";
+		const customInstructions =
+			"focus on retries  \nKeep this break too.\n\n| Scope | Detail |\n| --- | --- |\n| loader | alpha.cfg |";
 
-		await compact(preparationAfterCompaction(), OPUS, "sk-ant-api-test", "focus on retries", undefined, {
+		await compact(preparationAfterCompaction(), OPUS, "sk-ant-api-test", customInstructions, undefined, {
 			systemPrompt: SYSTEM_PROMPT,
 			tools: TOOLS,
-			promptOverride: "Hook override prompt.",
+			promptOverride,
 		});
 
 		const instructions = (wire.calls[0].body.compaction as { instructions: string }).instructions;
-		expect(instructions).toContain("Hook override prompt.");
-		expect(instructions).toContain("Additional focus: focus on retries");
+		expect(wire.calls).toHaveLength(1);
+		expect(instructions).toContain(promptOverride);
+		expect(instructions).toContain(`Additional focus: ${customInstructions}`);
 		expect(instructions).not.toContain("MUST preserve all information from previous summary");
 		expect(instructions).not.toContain("structured context checkpoint");
 	});

@@ -1890,13 +1890,14 @@ async function tryAnthropicNativeSummary(
 	nativeMessages.push(...messagesToSummarize, ...turnPrefixMessages);
 
 	const basePrompt = baseSummaryPrompt(previousSummary, options.promptOverride, customInstructions);
-	const instructions = prompt.render(compactionNativeInstructionsPrompt, {
+	const wrapper = prompt.render(compactionNativeInstructionsPrompt, {
 		system: SUMMARIZATION_SYSTEM_PROMPT,
 		splitTurn: isSplitTurn && turnPrefixMessages.length > 0,
 		previousSummary: Boolean(previousSummary),
 		additionalContext: formatAdditionalContext(options.extraContext),
-		instructions: basePrompt,
 	});
+	// Format only the wrapper so caller overrides and focus retain hard breaks and table spacing.
+	const instructions = `${wrapper}\n\n${basePrompt}`;
 
 	try {
 		// An update prompt without the summary it updates would let the reply overwrite it.
