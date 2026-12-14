@@ -4999,6 +4999,7 @@ export class AgentSession {
 	readonly #toolSessionTransitionCleanups = new Set<() => Promise<void> | void>();
 	readonly #deferredOwnerShutdownFinalizations = new Set<Promise<void>>();
 	#newSessionTransition: Promise<boolean> | undefined;
+	#assertCommittedAuditSeed?: () => void;
 	#pendingExtensionNewSessionSetups = 0;
 	// Extension system
 	#extensionRunner: ExtensionRunner | undefined = undefined;
@@ -23951,8 +23952,14 @@ export class AgentSession {
 		this.#beginSessionTransition(audit ? "restart-from-audit" : "new-session");
 		const previousSessionId = this.sessionId;
 		const transition = this.#runNewSessionTransition(options).finally(async () => {
-			if (!this.#isDisposed) this.#reconnectToAgent();
-			if (this.sessionId !== previousSessionId) await this.notifySessionIdentityChanged();
+			try {
+				if (!this.#isDisposed) this.#reconnectToAgent();
+				if (this.sessionId !== previousSessionId) await this.notifySessionIdentityChanged();
+			} finally {
+				const verify = this.#assertCommittedAuditSeed;
+				this.#assertCommittedAuditSeed = undefined;
+				if (!this.#isDisposed) verify?.();
+			}
 		});
 		this.#newSessionTransition = transition;
 		void transition
@@ -24244,6 +24251,11 @@ export class AgentSession {
 		this.#rebindProviderSessionState(new Map());
 		this.#resetActiveSdkRunOwnership();
 		this.#retirePredecessorAwaitedWork();
+		this.yieldQueue.clearKind("async-result");
+		this.#rebindSwitchedSessionMode(this.sessionManager.buildSessionContext());
+		this.#checkpointState = undefined;
+		this.#pendingRewindReport = undefined;
+		this.#releasePredecessorResolveDispatch();
 		this.#dropUnsavedDeferredResultsAtCommit();
 		this.setTodoPhases([]);
 		this.#syncAgentSessionId();
@@ -24325,23 +24337,44 @@ export class AgentSession {
 		auditSuccessor?.assertCurrent();
 		this.#reconnectToAgent();
 		this.#resetIrcRosterDeliveryState();
-		if (auditSuccessor) {
-			await this.#seedCommittedAuditSuccessor(auditSuccessor);
-			auditSuccessor.assertCurrent();
-		}
+		const seed = auditSuccessor ? await this.#seedCommittedAuditSuccessor(auditSuccessor) : undefined;
+		const assertSeedCurrent = () => {
+			if (!auditSuccessor || !seed) return;
+			try {
+				auditSuccessor.assertCurrent();
+				if (!auditSuccessor.manager.getBranch().some(entry => entry.id === seed.id))
+					throw new Error("The restart seed is no longer on the current branch.");
+			} catch (error) {
+				// A hook may rotate the raw manager without updating the live agent.
+				this.#assertCommittedAuditSeed = undefined;
+				this.agent.reset();
+				this.#syncAgentSessionId();
+				this.agent.replaceMessages(this.buildDisplaySessionContext().messages);
+				throw error;
+			}
+		};
+		if (seed) this.#assertCommittedAuditSeed = assertSeedCurrent;
+		assertSeedCurrent();
 		if (this.#extensionRunner) {
-			await this.#runCommittedSuccessorHook(() =>
-				this.#extensionRunner!.emit({
-					type: "session_switch",
-					reason: "new",
-					previousSessionFile,
-				}),
-			);
-		} else {
+			try {
+				await this.#runCommittedSuccessorHook(() =>
+					this.#extensionRunner!.emit({
+						type: "session_switch",
+						reason: "new",
+						previousSessionFile,
+					}),
+				);
+			} finally {
+				assertSeedCurrent();
+			}
 		}
 	}
 
-	async #seedCommittedAuditSuccessor({ manager, assertCurrent, seedFromAudit }: AdoptedAuditSuccessor): Promise<void> {
+	async #seedCommittedAuditSuccessor({
+		manager,
+		assertCurrent,
+		seedFromAudit,
+	}: AdoptedAuditSuccessor): Promise<AuditSeedEntry> {
 		assertCurrent();
 		if (!manager.getSessionFile()) throw new Error("Restart from audit requires a persisted successor session.");
 		let available = true;
@@ -24389,11 +24422,12 @@ export class AgentSession {
 		} finally {
 			available = false;
 		}
-		await pendingSeed;
-		if (!message) throw new Error("The new session did not receive its audit seed.");
+		const entry = await pendingSeed;
+		if (!message || !entry) throw new Error("The new session did not receive its audit seed.");
 		assertCurrent();
 		// The callback can bind durable provenance before the seed or hook reaches the model.
 		this.agent.appendMessage(message);
+		return entry;
 	}
 
 	/**

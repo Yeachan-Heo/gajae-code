@@ -5,6 +5,7 @@ import { resetSettingsForTest, Settings } from "@gajae-code/coding-agent/config/
 import { resolveLocalUrlToPath } from "@gajae-code/coding-agent/internal-urls";
 import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
 import { TempDir } from "@gajae-code/utils";
+import { VirtualTerminal } from "../../tui/test/virtual-terminal";
 import { ModelRegistry } from "../src/config/model-registry";
 import type { ExtensionCommandContextActions } from "../src/extensibility/extensions";
 import { planSnapshotHash } from "../src/modes/components/plan-preview-overlay";
@@ -15,10 +16,13 @@ import { SelectorController } from "../src/modes/controllers/selector-controller
 import { InteractiveMode } from "../src/modes/interactive-mode";
 import type { InteractiveModeContext } from "../src/modes/types";
 import { attachExactMcpControls } from "../src/runtime-mcp/redaction";
+import { createAgentSession } from "../src/sdk";
 import { AgentSession } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
+import { ManagedSessionDescendantStore } from "../src/session/internal/managed-session-storage";
 import { SessionManager } from "../src/session/session-manager";
 import { executeBuiltinSlashCommand } from "../src/slash-commands/builtin-registry";
+import * as executorModule from "../src/task/executor";
 
 describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 	let tempDir: TempDir;
@@ -139,6 +143,136 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 			expect(cleanupPreviousSessionUi).toHaveBeenCalledTimes(1);
 		});
 	}
+
+	it.each([
+		"success",
+		"veto",
+		"provenance failure",
+	] as const)("retires only predecessor extension UI on /fresh-audit restart: %s", async outcome => {
+		const cwd = tempDir.path();
+		const manager = SessionManager.create(cwd, SessionManager.managedDestination(cwd, cwd));
+		const oldInput = vi.fn(() => undefined);
+		const newInput = vi.fn(() => undefined);
+		const beforeSwitch = vi.fn(() => (outcome === "veto" ? { cancel: true as const } : undefined));
+		const created = await createAgentSession({
+			cwd,
+			agentDir: cwd,
+			profileAuthority: "custom",
+			authStorage,
+			modelRegistry: session.modelRegistry,
+			model: session.model,
+			sessionManager: manager,
+			settings: session.settings,
+			disableExtensionDiscovery: true,
+			enableLsp: false,
+			enableMCP: false,
+			skipPythonPreflight: true,
+			extensions: [
+				api => {
+					api.on("session_start", (_event, ctx) => {
+						ctx.ui.onTerminalInput(oldInput);
+						ctx.ui.setWidget("source-only", ["Source-only widget"]);
+						ctx.ui.setWidget("shared", ["Source shared widget"]);
+					});
+					api.on("session_before_switch", beforeSwitch);
+					api.on("session_switch", (_event, ctx) => {
+						ctx.ui.onTerminalInput(newInput);
+						ctx.ui.setWidget("shared", ["Successor shared widget"]);
+					});
+				},
+			],
+		});
+		const auditMode = new InteractiveMode(created.session, "test", undefined, created.setToolUIContext);
+		const terminal = new VirtualTerminal();
+		auditMode.ui.terminal = terminal;
+		try {
+			const request = "Keep the chart labels visible";
+			manager.appendMessage({ role: "user", content: request, timestamp: Date.now() });
+			await manager.ensureOnDisk();
+			const sourceId = manager.getSessionId();
+			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => ({
+				index: options.index,
+				id: options.id,
+				agent: options.agent.name,
+				agentSource: options.agent.source,
+				task: options.task,
+				exitCode: 0,
+				output: JSON.stringify({
+					verdict: "OKAY",
+					goal: request,
+					premise_assessment: "The request is clear.",
+					hidden_assumptions: [],
+					goal_mismatches: [],
+					alternative_strategy: "",
+					repeats_prior_audit: false,
+					evidence_refs: [request],
+				}),
+				stderr: "",
+				truncated: false,
+				durationMs: 1,
+				tokens: 0,
+				effectiveModel: "anthropic/claude-sonnet-4-5",
+			}));
+			if (outcome === "provenance failure") {
+				const publish = ManagedSessionDescendantStore.prototype.publishNoReplaceSync;
+				vi.spyOn(ManagedSessionDescendantStore.prototype, "publishNoReplaceSync").mockImplementation(function (
+					this: ManagedSessionDescendantStore,
+					...args
+				) {
+					if (/^[0-9a-f-]{36}\.json$/.test(args[0])) throw new Error("fixture: provenance write failed");
+					return publish.apply(this, args);
+				});
+			}
+			const selector = vi
+				.spyOn(auditMode, "showHookSelector")
+				.mockResolvedValue("Restart from audit (new clean session)");
+			const showError = vi.spyOn(auditMode, "showError");
+			auditMode.ui.start();
+			await auditMode.initHooksAndCustomTools();
+			const widgets = () => auditMode.hookWidgetContainerAbove.render(80).join("\n");
+			expect(widgets()).toContain("Source-only widget");
+			terminal.sendInput("a");
+			expect(oldInput).toHaveBeenCalledWith("a");
+			oldInput.mockClear();
+
+			expect(
+				await executeBuiltinSlashCommand("/fresh-audit", {
+					ctx: auditMode as never,
+					handleBackgroundCommand: () => {},
+				}),
+			).toBe(true);
+			expect(selector).toHaveBeenCalledWith(
+				expect.stringContaining("OKAY"),
+				expect.arrayContaining(["Restart from audit (new clean session)"]),
+			);
+			expect(beforeSwitch).toHaveBeenCalledTimes(1);
+			terminal.sendInput("b");
+			if (outcome === "veto") {
+				expect(manager.getSessionId()).toBe(sourceId);
+				expect(oldInput).toHaveBeenCalledWith("b");
+				expect(widgets()).toContain("Source-only widget");
+			} else {
+				expect(manager.getSessionId()).not.toBe(sourceId);
+				expect(oldInput).not.toHaveBeenCalled();
+				expect(widgets()).not.toContain("Source-only widget");
+				expect(widgets()).not.toContain("Source shared widget");
+			}
+			if (outcome === "success") {
+				expect(newInput).toHaveBeenCalledWith("b");
+				expect(widgets()).toContain("Successor shared widget");
+			} else {
+				expect(newInput).not.toHaveBeenCalled();
+			}
+			if (outcome === "provenance failure") {
+				expect(showError).toHaveBeenCalledWith(expect.stringContaining("fixture: provenance write failed"));
+			} else {
+				expect(showError).not.toHaveBeenCalled();
+			}
+		} finally {
+			auditMode.stop();
+			await created.session.dispose();
+		}
+	}, 30_000);
 
 	it("keeps /context clear eagerly prepared on its separate session contract", async () => {
 		const contextClear = vi

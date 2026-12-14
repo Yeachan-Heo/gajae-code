@@ -3278,6 +3278,85 @@ describe("fresh-audit publication and sharing", () => {
 		}
 	});
 
+	it.each(["session", "branch"])("does not retain a seed after the successor hook changes the %s", async kind => {
+		await submit();
+		const { session, sessionManager } = ctx;
+		await runFreshAudit(session);
+		afterNewSession = async () => {
+			if (kind === "session") await sessionManager.newSession();
+			else {
+				const seed = restartSeeds(session)[0];
+				if (!seed?.parentId) throw new Error("missing seed parent");
+				sessionManager.branch(seed.parentId);
+				sessionManager.appendCustomEntry("other", {});
+			}
+		};
+		await expect(sdkModule.restartFromAuditArtifact(session)).rejects.toThrow();
+		expect(restartSeeds(session)).toHaveLength(0);
+		expect(JSON.stringify(session.messages)).not.toContain(request);
+	});
+
+	it("checks seed ownership after the final session notification", async () => {
+		await submit();
+		const { session, sessionManager } = ctx;
+		await runFreshAudit(session);
+		const notify = vi.spyOn(session, "notifySessionIdentityChanged").mockImplementationOnce(async () => {
+			await sessionManager.newSession();
+		});
+		try {
+			await expect(sdkModule.restartFromAuditArtifact(session)).rejects.toThrow(/saved in/);
+		} finally {
+			notify.mockRestore();
+		}
+		expect(JSON.stringify(session.messages)).not.toContain(request);
+		expect(restartSeeds(session)).toHaveLength(0);
+	});
+
+	it("leaves the predecessor plan, goal and checkpoint out of the successor prompt", async () => {
+		await submit();
+		const { session } = ctx;
+		session.setPlanModeState({ enabled: true, planFilePath: "pred-plan.md" });
+		session.setGoalModeState({
+			enabled: true,
+			mode: "active",
+			goal: {
+				id: "pred",
+				objective: "PRED-ONLY",
+				status: "active",
+				tokensUsed: 0,
+				timeUsedSeconds: 0,
+				createdAt: 1,
+				updatedAt: 1,
+			},
+		});
+		session.setCheckpointState({
+			checkpointMessageCount: 1,
+			checkpointEntryId: "pred",
+			startedAt: new Date().toISOString(),
+		});
+		await runFreshAudit(session);
+		await sdkModule.restartFromAuditArtifact(session);
+		expect(session.getCheckpointState()).toBeUndefined();
+		await session.prompt("hello");
+		expect(JSON.stringify(mock.calls.at(-1)?.context.messages)).not.toContain("PRED-ONLY");
+		expect(JSON.stringify(mock.calls.at(-1)?.context.messages)).not.toContain("pred-plan.md");
+		expect(session.getPlanModeState()?.enabled).not.toBe(true);
+	});
+
+	it.each([765, 768])("confirms a %i byte seed image on both sides of blob externalization", async size => {
+		const { session } = ctx;
+		const image = { ...IMAGE, data: Buffer.alloc(size, 65).toString("base64") };
+		await session.prompt(request, { images: [image] });
+		await runFreshAudit(session);
+		const result = await sdkModule.restartFromAuditArtifact(session);
+		const file = session.sessionFile;
+		if (!result || !file) throw new Error("missing successor");
+		expect(await session.switchSession(file)).toBe(true);
+		const next = await runFreshAudit(session);
+		expect(next.record.bundle.userRequests.entries[0]).toMatchObject({ carried: true, images: [{ bytes: size }] });
+		expect(JSON.stringify(session.sessionManager.getBranchForFidelity())).toContain(image.data);
+	});
+
 	it("seeds a clean session durably before successor hooks and carries the same request after moving and reopening", async () => {
 		await submit(true);
 		const { session, sessionManager } = ctx;

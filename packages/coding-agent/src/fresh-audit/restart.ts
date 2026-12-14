@@ -1,10 +1,13 @@
 /** An explicit restart carries requests and a local audit reference, never the old conversation. */
 
+import { createHash } from "node:crypto";
 import type { ImageContent } from "@gajae-code/ai/core";
+import { getBlobsDir } from "@gajae-code/utils";
 import { modeStatePath } from "../gjc-runtime/session-layout";
 import { readExistingStateForMutation } from "../gjc-runtime/state-writer";
 import { getUltragoalRunCompletionState, readUltragoalPlan } from "../gjc-runtime/ultragoal-runtime";
 import type { AgentSession } from "../session/agent-session";
+import { BlobStore, parseBlobRef } from "../session/blob-store";
 import { loadEntriesFromFile } from "../session/session-manager";
 import { listActiveSkills, readVisibleSkillActiveStateWithStatus } from "../skill-state/active-state";
 
@@ -315,6 +318,31 @@ async function assertNoLiveWorkflows(cwd: string, sessionId: string): Promise<vo
 		throw new Error("Resolve the unfinished ultragoal plan before restarting from audit.");
 }
 
+/** JSONL can contain a content-addressed blob instead of inline image data. */
+async function confirmedContent(saved: unknown, text: string, attachments: readonly ImageContent[]): Promise<boolean> {
+	if (!attachments.length) return saved === text;
+	if (
+		!Array.isArray(saved) ||
+		saved.length !== attachments.length + 1 ||
+		saved[0]?.type !== "text" ||
+		saved[0].text !== text
+	)
+		return false;
+	let store: BlobStore | undefined;
+	for (const [i, expected] of attachments.entries()) {
+		const actual = saved[i + 1];
+		if (actual?.type !== "image" || actual.mimeType !== expected.mimeType || typeof actual.data !== "string")
+			return false;
+		if (actual.data === expected.data) continue;
+		const hash = parseBlobRef(actual.data);
+		const bytes = Buffer.from(expected.data, "base64");
+		if (!hash || createHash("sha256").update(bytes).digest("hex") !== hash) return false;
+		store ??= new BlobStore(getBlobsDir());
+		if (!(await store.get(hash))?.equals(bytes)) return false;
+	}
+	return true;
+}
+
 /** Sessions with a restart in flight: a second call would join the same switch and seed it twice. */
 const restartsInFlight = new WeakSet<AgentSession>();
 const RESTART_REQUIRES_SAVED_SESSION = "Restart from audit needs a saved session; this session is not persisted.";
@@ -385,11 +413,19 @@ async function restartFromAuditExclusive(
 			throw new Error("A response started streaming while the restart was being prepared; nothing was changed.");
 		}
 		assertFreshAuditSessionIdentity(session, identity);
+		// Draining a predecessor may persist mode bookkeeping on the same branch.
+		const branch = source.getBranch();
+		const added = branch.slice(branch.findIndex(entry => entry.id === identity.leafId) + 1);
 		if (
 			session.sessionManager !== source ||
 			source.getSessionIdentityGeneration() !== generation ||
 			source.getCwd() !== cwd ||
-			source.getLeafEntry()?.id !== identity.leafId
+			added.some(
+				entry =>
+					entry.type === "message" ||
+					entry.type === "custom_message" ||
+					(entry.type === "custom" && entry.customType === FRESH_AUDIT_ENTRY_TYPE),
+			)
 		)
 			throw new Error("The session or branch changed during restart preparation.");
 		assertAuditRecordedHere(session, record, sourceArtifact);
@@ -487,19 +523,16 @@ async function restartFromAuditExclusive(
 					if (!successor.sessionFile) throw new Error("No saved successor session");
 					const entries = await loadEntriesFromFile(successor.sessionFile);
 					const header = entries[0];
+					const item = entries.find(row => row.type !== "session" && row.id === entry.id);
 					if (
 						header?.type !== "session" ||
 						header.id !== successor.sessionId ||
-						!entries.some(
-							item =>
-								item.type === "custom_message" &&
-								item.customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE &&
-								item.id === entry.id &&
-								item.timestamp === entry.timestamp &&
-								item.parentId === entry.parentId &&
-								JSON.stringify(item.content) === JSON.stringify(content) &&
-								JSON.stringify(item.details) === JSON.stringify(details),
-						)
+						item?.type !== "custom_message" ||
+						item.customType !== FRESH_AUDIT_RESTART_MESSAGE_TYPE ||
+						item.timestamp !== entry.timestamp ||
+						item.parentId !== entry.parentId ||
+						JSON.stringify(item.details) !== JSON.stringify(details) ||
+						!(await confirmedContent(item.content, text, attachments))
 					)
 						throw new Error("Restart seed not confirmed on disk.");
 					assertStillSuccessor();

@@ -1754,7 +1754,7 @@ export class CommandController {
 		}
 	}
 
-	async handleFreshAuditCommand(args: string): Promise<void> {
+	async handleFreshAuditCommand(args: string, captureSessionSwitchCleanup?: () => () => void): Promise<void> {
 		const parsed = parseFreshAuditArgs(args);
 		if (parsed.kind === "error") {
 			this.ctx.showError(parsed.message);
@@ -1812,7 +1812,7 @@ export class CommandController {
 		]);
 		if (this.ctx.isStopped?.()) return;
 		if (canRestart && choice === restartOption) {
-			await this.#restartFromAudit(session, audit);
+			await this.#restartFromAudit(session, audit, captureSessionSwitchCleanup);
 			return;
 		}
 		if (choice === shareOption) {
@@ -1879,7 +1879,11 @@ export class CommandController {
 		this.ctx.showStatus(`Fresh audit saved to ${audit.artifact}.`);
 	}
 
-	async #restartFromAudit(session: InteractiveModeContext["session"], audit: FreshAuditResult): Promise<void> {
+	async #restartFromAudit(
+		session: InteractiveModeContext["session"],
+		audit: FreshAuditResult,
+		captureSessionSwitchCleanup?: () => () => void,
+	): Promise<void> {
 		const manager = session.sessionManager;
 		const isCurrent = (sessionId: string, generation: number) =>
 			this.ctx.session === session &&
@@ -1893,6 +1897,7 @@ export class CommandController {
 			this.ctx.showWarning("Restart from audit failed: the audited session is no longer active.");
 			return;
 		}
+		const cleanupPreviousSessionUi = captureSessionSwitchCleanup?.();
 		let successor: { id: string; generation: number } | undefined;
 		const ownsSuccessor = () => successor !== undefined && isCurrent(successor.id, successor.generation);
 		let result: RestartFromAuditResult | undefined;
@@ -1905,13 +1910,22 @@ export class CommandController {
 					result = await restartFromAuditWithOwner(session, audit.record, audit.artifact, id => {
 						successor = { id, generation: manager.getSessionIdentityGeneration() };
 					});
-					return result !== undefined;
 				} catch (error) {
 					const message = error instanceof Error ? error.message : String(error);
 					failure = `Restart from audit failed: ${operatorErrorMessage(error, message)}`;
-					// An error after our switch must not leave the old transcript on screen.
-					return ownsSuccessor();
 				}
+				// Retire the captured UI and rebuild even after a failed seed if our successor stayed open.
+				if (this.ctx.isStopped?.() || !ownsSuccessor()) return false;
+				try {
+					cleanupPreviousSessionUi?.();
+				} catch (error) {
+					const message = error instanceof Error ? error.message : String(error);
+					const reason = operatorErrorMessage(error, message);
+					failure = failure
+						? `${failure} Previous session UI cleanup also failed: ${reason}`
+						: `Restarted from audit, but previous session UI cleanup failed: ${reason}`;
+				}
+				return true;
 			},
 			ownsSuccessor,
 		);
