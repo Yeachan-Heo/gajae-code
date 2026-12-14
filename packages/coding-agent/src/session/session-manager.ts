@@ -4592,12 +4592,11 @@ function inspectTranscriptHeaderBounded(
 	filePath: string,
 	storage: SessionStorage,
 	maxBytes: number,
-	options: { readonly growing?: boolean; readonly storageBoundPath?: boolean } = {},
+	options: { readonly growing?: boolean } = {},
 ): { ok: true; inspection: { cwd: string | undefined; sessionId: string } } | { ok: false; error: ResumeTailError } {
 	const stable = (left: SessionStorageStat, right: SessionStorageStat) =>
 		options.growing === true || sameResumeStat(left, right);
-	// A bound managed store must inspect the admitted name, not a replacement symlink's target.
-	const canonicalPath = options.storageBoundPath ? filePath : resolveEquivalentPath(path.resolve(filePath));
+	const canonicalPath = resolveEquivalentPath(path.resolve(filePath));
 	let before: SessionStorageStat;
 	try {
 		before = storage.statSync(canonicalPath);
@@ -4639,8 +4638,10 @@ function inspectTranscriptBounded(
 	filePath: string,
 	storage: SessionStorage,
 	maxBytes = RESUME_TRANSCRIPT_MAX_BYTES,
+	storageBoundPath = false,
 ): { ok: true; inspection: BoundedTranscriptInspection } | { ok: false; error: ResumeTailError } {
-	const canonicalPath = resolveEquivalentPath(path.resolve(filePath));
+	// A bound managed store must inspect the admitted name, not a replacement symlink's target.
+	const canonicalPath = storageBoundPath ? filePath : resolveEquivalentPath(path.resolve(filePath));
 	let before: SessionStorageStat;
 	try {
 		before = storage.statSync(canonicalPath);
@@ -11021,18 +11022,18 @@ export class SessionManager {
 	 */
 	async setSessionFile(
 		sessionFile: string,
-		options?: { deferEphemeralArtifactRetirement?: boolean; expectedSessionId?: string },
+		options?: { deferEphemeralArtifactRetirement?: boolean; expectedTranscript?: ResumeSessionIdentity },
 	): Promise<void> {
 		return this.withSwitchTargetAdmission(
 			sessionFile,
 			() => this.#setSessionFileAdmitted(sessionFile, options),
-			options?.expectedSessionId,
+			options?.expectedTranscript?.sessionId,
 		);
 	}
 
 	async #setSessionFileAdmitted(
 		sessionFile: string,
-		options?: { deferEphemeralArtifactRetirement?: boolean; expectedSessionId?: string },
+		options?: { deferEphemeralArtifactRetirement?: boolean; expectedTranscript?: ResumeSessionIdentity },
 	): Promise<void> {
 		using _rotation = this.#ownershipClaims.transition();
 		this.#assertArtifactOpen();
@@ -11043,7 +11044,8 @@ export class SessionManager {
 		const predecessorFile = this.#sessionFile;
 		this.getSessionIdentityGeneration();
 		const strictAdoption = this.#pendingStrictAdoption;
-		const expectedSessionId = options?.expectedSessionId;
+		const expectedTranscript = options?.expectedTranscript;
+		const expectedSessionId = expectedTranscript?.sessionId;
 		let managedTransition: ManagedDestinationTransition | undefined;
 		if (this.destination.kind === "managed") {
 			const candidateDirectory = path.resolve(path.dirname(resolvedSessionFile));
@@ -11056,6 +11058,8 @@ export class SessionManager {
 			}
 		}
 		try {
+			if (expectedTranscript)
+				this.#assertRecoveryTranscript(resolvedSessionFile, expectedTranscript, managedTransition?.store);
 			if (strictAdoption && resolvedSessionFile === strictAdoption.canonicalPath) {
 				const inspected = inspectResumeSessionFile(resolvedSessionFile, this.#storage);
 				if ("kind" in inspected || !sameResumeIdentity(strictAdoption.identity, inspected.identity))
@@ -11112,6 +11116,8 @@ export class SessionManager {
 							)
 						)
 							throw new Error("Prepared session changed before adoption commit.");
+						if (expectedTranscript)
+							this.#assertRecoveryTranscript(resolvedSessionFile, expectedTranscript, managedTransition?.store);
 						managedTransition?.adopt();
 						await this.#initSessionFile(
 							resolvedSessionFile,
@@ -11139,6 +11145,7 @@ export class SessionManager {
 						} else if (!util.isDeepStrictEqual(expectedStat, this.#storage.statSync(resolvedSessionFile))) {
 							throw new Error("Prepared session changed before adoption commit.");
 						}
+						if (expectedTranscript) this.#assertRecoveryTranscript(resolvedSessionFile, expectedTranscript);
 						this.#artifactManager = null;
 						this.#artifactManagerSessionFile = null;
 						this.#clearManagedTranscriptRelocationResolver();
@@ -11211,6 +11218,8 @@ export class SessionManager {
 			}
 			const header = entries.find(entry => entry.type === "session") as SessionHeader | undefined;
 			assertExpectedSwitchSessionId(expectedSessionId, header?.id);
+			if (expectedTranscript && candidateIdentity?.sha256 !== expectedTranscript.sha256)
+				throw new Error("Could not switch session: the expected existing transcript is missing or has changed.");
 			if (entries.length > 0) {
 				const sessionId = header?.id ?? createSessionId();
 				// The switch target, claimed inside this rotation before its migration or sanitize persist.
@@ -18255,20 +18264,57 @@ export class SessionManager {
 		this.#ownershipClaims.recordTranscript();
 	}
 
-	/** Verify the loaded session still names an existing transcript before audit recovery commits. @internal */
-	assertExistingTranscriptSessionId(expectedSessionId: string): void {
+	/** Pin exact flushed source bytes before adopting a restart successor. @internal */
+	captureAuditRecoveryTranscript(): ResumeSessionIdentity {
 		const file = this.#sessionFile;
-		if (!file)
-			throw new Error("Could not switch session: the expected existing transcript is missing or has changed.");
-		const header = inspectTranscriptHeaderBounded(
+		if (!file) throw new Error("Restart recovery requires an existing source transcript.");
+		const captured = inspectTranscriptBounded(
 			file,
 			this.#boundedReadStorage(),
 			BOUNDED_RESUME_TRANSCRIPT_MAX_BYTES,
-			{
-				storageBoundPath: this.destination.kind === "managed",
-			},
+			this.destination.kind === "managed",
 		);
-		assertExpectedSwitchSessionId(expectedSessionId, header.ok ? header.inspection.sessionId : undefined);
+		if (!captured.ok || captured.inspection.identity.sessionId !== this.#sessionId)
+			throw new Error("Could not verify the existing transcript for restart recovery.");
+		const identity = captured.inspection.identity;
+		const bound = this.#managedPersistExpectedIdentity;
+		if (
+			bound &&
+			(!resumeIdentityMatchesDescriptor(identity, bound) ||
+				(bound.sha256 !== undefined && bound.sha256 !== identity.sha256))
+		)
+			throw new Error("Could not verify the existing transcript for restart recovery.");
+		return identity;
+	}
+
+	/** Recheck source authority immediately before committing recovery. @internal */
+	assertAuditRecoveryTranscript(expected: ResumeSessionIdentity): void {
+		if (!this.#sessionFile || this.#sessionId !== expected.sessionId)
+			throw new Error("Could not switch session: the expected existing transcript is missing or has changed.");
+		this.#assertRecoveryTranscript(this.#sessionFile, expected);
+	}
+
+	#assertRecoveryTranscript(
+		file: string,
+		expected: ResumeSessionIdentity,
+		candidateStore?: ManagedSessionDescendantStore,
+	): void {
+		if (this.destination.kind === "managed") {
+			if (file === expected.canonicalPath) {
+				const store = candidateStore ?? this.#managedTranscriptStore(file);
+				const descriptor = store.descriptorExpected(path.basename(file));
+				if (descriptor && resumeIdentityMatchesDescriptor(expected, descriptor)) {
+					const current = this.#captureManagedPersistIdentity(file, store);
+					if (resumeIdentityMatchesDescriptor(expected, current) && current.sha256 === expected.sha256) return;
+				}
+			}
+		} else if (
+			resolveEquivalentPath(path.resolve(file)) === expected.canonicalPath &&
+			revalidateTranscriptIdentityBounded(file, this.#storage, expected).kind === "valid"
+		) {
+			return;
+		}
+		throw new Error("Could not switch session: the expected existing transcript is missing or has changed.");
 	}
 
 	/** Flush pending writes to disk. Call before switching sessions or on shutdown. */

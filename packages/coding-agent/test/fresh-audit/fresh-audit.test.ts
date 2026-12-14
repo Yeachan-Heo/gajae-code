@@ -3408,7 +3408,9 @@ describe("fresh-audit publication and sharing", () => {
 		expect(sessionManager.getSessionId()).toBe(source);
 	});
 
-	it.each([false, true])("rechecks nested encoded arrays inside a restart wrapper (matching: %s)", async matching => {
+	it.each(
+		[false, true].flatMap(matching => ["", "values: "].map(prefix => [matching, prefix] as const)),
+	)("rechecks nested encoded arrays inside a restart wrapper (matching: %s, prefix: %s)", async (matching, prefix) => {
 		using profile = TempDir.createSync("@gjc-audit-array-seed-");
 		const agentDir = profile.path();
 		const cwd = ctx.tempDir;
@@ -3423,7 +3425,7 @@ describe("fresh-audit publication and sharing", () => {
 		try {
 			const values = Array<string>(256).fill("x");
 			if (matching) values[255] = secret;
-			const goal = JSON.stringify(JSON.stringify(values));
+			const goal = JSON.stringify(prefix + JSON.stringify(values));
 			await session.prompt(goal);
 			if (matching) {
 				await expect(runFreshAudit(session)).rejects.toThrow(/masking/i);

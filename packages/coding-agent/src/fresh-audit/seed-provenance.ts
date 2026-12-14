@@ -246,7 +246,9 @@ export function assertRestartSeedMasking(
 	const requests = (details as { userRequests?: unknown } | undefined)?.userRequests;
 	const redact = checkedRedactor(text => mask.obfuscate(text));
 	// The writer uses structured content for attachments, whose bytes a text policy cannot verify.
-	if (typeof content !== "string" || !Array.isArray(requests) || redact(content) !== content) {
+	// The generated wrapper is not JSON. Inspect its rendered text literally;
+	// nested JSON is checked on each original request below without wrapper prose.
+	if (typeof content !== "string" || !Array.isArray(requests) || mask.obfuscate(content) !== content) {
 		throw new Error("Secret masking cannot verify the restart seed wrapper or its attachments.");
 	}
 	// Check a single already authorized (or not yet written) seed as carried evidence.

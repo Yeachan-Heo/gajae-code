@@ -3248,8 +3248,8 @@ type AgentNewSessionOptions = NewSessionOptions & {
 	[freshAuditSeedTransition]?: {
 		/** Checks the source after the veto hook and again before adopting the prepared successor. */
 		beforeAuditSwitch?: () => Promise<void>;
-		/** Pins the adopted identity synchronously, before any post-adoption work can fail. */
-		onAdopted: () => void;
+		/** Pins the adopted identity and the previous transcript before post-adoption work can fail. */
+		onAdopted: (sourceTranscript: FreshAuditRecoveryTransition["sourceTranscript"]) => void;
 		/** Seeds the committed successor before its switch hook can submit a turn. */
 		seedFromAudit: SeedNewSessionFromAudit;
 	};
@@ -24113,8 +24113,9 @@ export class AgentSession {
 			// Construct before adoption: opening the durable gate store may fail. Publish only
 			// after the identity moves, before any fallible teardown can strand the old emitter.
 			const workflowGateEmitter = this.#constructWorkflowGateEmitter(prepared.sessionId);
+			const auditSource = audit && transcript.captureAuditRecoveryTranscript();
 			this.#commitPreparedSessionWithExactMcpBoundary(prepared);
-			if (!audit) {
+			if (!audit || !auditSource) {
 				this.#commitSessionTransition();
 				this.#syncAgentSessionId();
 				this.#publishWorkflowGateEmitter(workflowGateEmitter, previousWorkflowGateSessionId);
@@ -24131,7 +24132,7 @@ export class AgentSession {
 			};
 			try {
 				this.#assertAdoptedAuditSession = assertCurrent;
-				audit.onAdopted();
+				audit.onAdopted(auditSource);
 			} finally {
 				this.#commitSessionTransition();
 				try {
@@ -36048,7 +36049,7 @@ export class AgentSession {
 		return this.sessionManager.withSwitchTargetAdmission(
 			sessionPath,
 			() => this.#switchSessionAdmitted(sessionPath, options),
-			options?.[freshAuditRecoveryTransition]?.sourceSessionId,
+			options?.[freshAuditRecoveryTransition]?.sourceTranscript.sessionId,
 		);
 	}
 
@@ -36259,7 +36260,7 @@ export class AgentSession {
 			};
 			const assertStagedAuditTranscript = () => {
 				assertStagedAuditSource();
-				if (stagedAuditSource) switchManager().assertExistingTranscriptSessionId(stagedAuditSource.sessionId);
+				if (auditRecovery) switchManager().assertAuditRecoveryTranscript(auditRecovery.sourceTranscript);
 			};
 			let suspendedWorkflowGateEmitter: WorkflowGateEmitter | undefined;
 			let unavailableDefaultChainMessage: string | undefined;
@@ -36287,10 +36288,10 @@ export class AgentSession {
 				assertAuditIdentity();
 				await switchManager().setSessionFile(sessionPath, {
 					deferEphemeralArtifactRetirement: switchingToDifferentSession,
-					expectedSessionId: auditRecovery?.sourceSessionId,
+					expectedTranscript: auditRecovery?.sourceTranscript,
 				});
 				if (auditRecovery) {
-					stagedAuditSource = captureAuditIdentity(auditRecovery.sourceSessionId, sessionPath);
+					stagedAuditSource = captureAuditIdentity(auditRecovery.sourceTranscript.sessionId, sessionPath);
 					assertStagedAuditSource();
 					auditIdentity = stagedAuditSource;
 				}

@@ -216,8 +216,10 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		"rollback manager rotates before resume and vetoes",
 		"rollback source missing",
 		"rollback source replaced",
+		"rollback source replaced with same id before load",
 		"rollback source disappears during lookup",
 		"rollback source is replaced during lookup",
+		"rollback source rewritten with same id during lookup",
 		"rollback manager rotates",
 		"provenance failure",
 	] as const)("retires only predecessor extension UI on /fresh-audit restart: %s", async outcome => {
@@ -229,9 +231,12 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		const lateInput = vi.fn(() => undefined);
 		const beforeSwitch = vi.fn(() => (outcome === "veto" ? { cancel: true as const } : undefined));
 		const sourceChanged = outcome === "rollback source missing" || outcome === "rollback source replaced";
+		const sameIdBeforeLoad = outcome === "rollback source replaced with same id before load";
+		const sameIdDuringLookup = outcome === "rollback source rewritten with same id during lookup";
 		const sourceChangesDuringLookup =
 			outcome === "rollback source disappears during lookup" ||
-			outcome === "rollback source is replaced during lookup";
+			outcome === "rollback source is replaced during lookup" ||
+			sameIdDuringLookup;
 		const managerRotates = outcome === "rollback manager rotates";
 		const initialCleanupFails = outcome === "rollback veto after initial cleanup fails";
 		const vetoesResume = outcome === "rollback veto" || initialCleanupFails;
@@ -242,6 +247,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		let mutateRollbackSource: (() => Promise<void>) | undefined;
 		if (
 			sourceChanged ||
+			sameIdBeforeLoad ||
 			sourceChangesDuringLookup ||
 			managerRotates ||
 			rotatesBeforeResume ||
@@ -330,8 +336,16 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 			if (rotatesBeforeResume) mutateRollbackSource = rotateManager;
 			const moveSource = async () => {
 				originalTranscript = await Bun.file(sourceFile).text();
-				await fs.rename(sourceFile, originalSourceFile);
-				if (outcome === "rollback source replaced" || outcome === "rollback source is replaced during lookup") {
+				if (sameIdDuringLookup) await Bun.write(originalSourceFile, originalTranscript);
+				else await fs.rename(sourceFile, originalSourceFile);
+				if (sameIdBeforeLoad || sameIdDuringLookup) {
+					replacementTranscript = originalTranscript.replace(request, newerRequest);
+					// Late mutation is in place, with the same header and inode.
+					await fs.writeFile(sourceFile, replacementTranscript);
+				} else if (
+					outcome === "rollback source replaced" ||
+					outcome === "rollback source is replaced during lookup"
+				) {
 					replacementTranscript = originalTranscript
 						.replace(sourceId, Bun.randomUUIDv7())
 						.replace(request, newerRequest);
@@ -339,7 +353,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				}
 			};
 			// Change the real on-disk candidate after resume admission, but before load.
-			if (sourceChanged) mutateRollbackSource = moveSource;
+			if (sourceChanged || sameIdBeforeLoad) mutateRollbackSource = moveSource;
 			let failedSuccessor: { id: string; file: string | undefined; generation: number } | undefined;
 			let predecessorMemory: HindsightSessionState | undefined;
 			if (initialCleanupFails) {
@@ -654,11 +668,16 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				expect(await Bun.file(sourceFile).text()).toBe(originalTranscript);
 				return;
 			}
-			if (sourceChangesDuringLookup) {
-				if (!failedSuccessor?.file || !originalTranscript) throw new Error("Missing late replacement fixture");
+			if (sourceChangesDuringLookup || sameIdBeforeLoad) {
+				if (!failedSuccessor?.file || !originalTranscript) throw new Error("Missing source replacement fixture");
 				expect(showError).toHaveBeenCalledWith(expect.stringContaining("the new session was restored"));
 				expect(manager.getSessionId()).toBe(failedSuccessor.id);
 				expect(manager.getSessionFile()).toBe(failedSuccessor.file);
+				if (sameIdBeforeLoad) expect(manager.getSessionIdentityGeneration()).toBe(failedSuccessor.generation);
+				if (sameIdBeforeLoad || sameIdDuringLookup) {
+					expect(replacementTranscript).toContain(`"id":"${sourceId}"`);
+					expect(replacementTranscript).toContain(newerRequest);
+				}
 				restoreCredentials?.();
 				const followUp = "Continue in the successor after the source moved";
 				const reply = "Reply after the source moved";

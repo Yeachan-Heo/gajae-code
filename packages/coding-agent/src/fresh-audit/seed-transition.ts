@@ -1,3 +1,4 @@
+import type { ResumeSessionIdentity } from "../sdk/session-readonly/storage";
 import type { SessionManager } from "../session/session-manager";
 
 /** Module-private to the restart implementation and AgentSession; not a public newSession option. */
@@ -41,6 +42,6 @@ export type FreshAuditRecoveryOutcome = "sourceCommitted" | "successorRestored";
 
 export interface FreshAuditRecoveryTransition {
 	successor: FreshAuditTransitionIdentity;
-	sourceSessionId: string;
+	sourceTranscript: ResumeSessionIdentity;
 	onOutcome: (kind: FreshAuditRecoveryOutcome, identity: FreshAuditTransitionIdentity) => void;
 }

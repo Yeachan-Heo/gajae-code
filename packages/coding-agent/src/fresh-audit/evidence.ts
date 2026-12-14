@@ -521,9 +521,15 @@ export function redactStrings<T>(value: T, redact: FreshAuditRedactor, keepBinar
  * `fresh-audit` entries hold only hashes and references and stay untouched.
  */
 function redactSessionEntries(entries: readonly SessionEntry[], redact: FreshAuditRedactor): SessionEntry[] {
-	return entries.map(entry =>
-		entry.type === "custom" && entry.customType === FRESH_AUDIT_ENTRY_TYPE ? entry : redactStrings(entry, redact),
-	);
+	return entries.map(entry => {
+		if (entry.type === "custom" && entry.customType === FRESH_AUDIT_ENTRY_TYPE) return entry;
+		// Only verified request fields, never rendered seed wrappers, are audit
+		// inputs. They are extracted and masked from the originals separately.
+		if (entry.type === "custom_message" && entry.customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE) {
+			return { ...entry, content: "", details: undefined };
+		}
+		return redactStrings(entry, redact);
+	});
 }
 
 function messages(entries: readonly SessionEntry[]): AgentMessage[] {
