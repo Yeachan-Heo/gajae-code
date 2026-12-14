@@ -13034,6 +13034,9 @@ export class AgentSession {
 	}
 
 	#preCacheStreamingEditFile(event: AgentEvent): void {
+		// These streaming pre-checks open the model's path by name on the host, before the
+		// tool call and outside its confinement; a confined edit is checked by the tool itself.
+		if (this.sessionManager.isFilesystemConfined()) return;
 		if (this.#streamingEditAbortTriggered) return;
 		if (event.type !== "message_update") return;
 
@@ -13214,6 +13217,7 @@ export class AgentSession {
 	}
 
 	#maybeAbortStreamingEdit(event: AgentEvent, generation: number): void {
+		if (this.sessionManager.isFilesystemConfined()) return;
 		if (!this.settings.get("edit.streamingAbort")) return;
 		if (this.#streamingEditAbortTriggered) return;
 		if (event.type !== "message_update") return;
