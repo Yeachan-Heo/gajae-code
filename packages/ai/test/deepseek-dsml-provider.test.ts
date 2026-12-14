@@ -186,7 +186,7 @@ describe("DeepSeek DSML provider streaming", () => {
 		expect(text(result)).toBe(example);
 	});
 
-	// A code span may cross a line break (CommonMark); only a blank line ends the paragraph.
+	// A code span may cross a line break within a paragraph (CommonMark).
 	it("preserves a multi-parameter example inside an inline code span that crosses a line break", async () => {
 		const example =
 			'For example: `\n<｜DSML｜ invoke name="_i" string="true">probe</｜DSML｜ parameter><｜DSML｜ parameter name="path" string="true">x</｜DSML｜ parameter>\n`. Keep this sentence.';
@@ -215,6 +215,15 @@ describe("DeepSeek DSML provider streaming", () => {
 		);
 		expect(result.stopReason).toBe("error");
 		expect(text(result)).not.toContain("DSML");
+	});
+
+	it("lets a split opening fence interrupt prose with an unmatched backtick", async () => {
+		const prefix = "An unmatched ` backtick.\n  ``";
+		const rest =
+			'`xml\n<｜DSML｜ invoke name="_i" string="true">probe</｜DSML｜ parameter><｜DSML｜ parameter name="path" string="true">x</｜DSML｜ parameter>\n```\nDone.';
+		const result = await response([{ content: prefix }, { content: rest }], {}, offeredTools, "venice");
+		expect(result.stopReason).toBe("stop");
+		expect(text(result)).toBe(prefix + rest);
 	});
 
 	it("preserves a multi-parameter example inside a fenced block", async () => {

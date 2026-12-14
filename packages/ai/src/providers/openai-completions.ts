@@ -440,22 +440,24 @@ interface MarkdownQuoteState {
 	inline: boolean;
 	/** Length of a backtick run that may continue in the next chunk. */
 	ticks: number;
-	/** The last character was a newline with only spaces or tabs after it, so another newline is a blank line. */
+	/** Only whitespace precedes the pending backtick run or next character on this line. */
 	lineStart: boolean;
 }
 
 function closeBacktickRun(state: MarkdownQuoteState): MarkdownQuoteState {
 	if (state.ticks === 0) return state;
-	if (state.ticks >= 3 && !state.inline) return { ...state, fence: !state.fence, inline: false, ticks: 0 };
-	if (state.fence) return { ...state, ticks: 0 };
-	return { ...state, fence: false, inline: !state.inline, ticks: 0 };
+	// A line-leading fence interrupts the paragraph even with an unmatched inline backtick.
+	if (state.ticks >= 3 && (state.lineStart || !state.inline)) {
+		return { fence: !state.fence, inline: false, ticks: 0, lineStart: false };
+	}
+	return { fence: state.fence, inline: !state.fence && !state.inline, ticks: 0, lineStart: false };
 }
 
 function advanceMarkdownQuoteState(state: MarkdownQuoteState, text: string): MarkdownQuoteState {
 	let next = state;
 	for (const char of text) {
 		if (char === "`") {
-			next = { ...next, ticks: next.ticks + 1, lineStart: false };
+			next = { ...next, ticks: next.ticks + 1 };
 			continue;
 		}
 		next = closeBacktickRun(next);
