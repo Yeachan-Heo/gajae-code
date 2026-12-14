@@ -3921,7 +3921,7 @@ export class Broker {
 					})
 				).claim;
 				inFlight.phase = current.state;
-				await this.#closeSpawnSubstrate(lifecycleIdentity);
+				await this.#closeSpawnAuthority(lifecycleIdentity);
 				return error("spawn_failed", "session.spawn seed delivery was rejected before handoff");
 			}
 			current = (
@@ -4071,20 +4071,6 @@ export class Broker {
 		}
 	}
 
-	/** Best-effort exact-close of a rejected claim's substrate; never name/PID-only. */
-	async #closeSpawnSubstrate(lifecycleIdentity: string): Promise<void> {
-		try {
-			const authorityRecord = this.#spawnAuthority?.authority(lifecycleIdentity);
-			if (authorityRecord?.closeState !== "active") return;
-			const provider = this.#spawnSubstrateProvider();
-			const proof = spawnProofFromAuthority(authorityRecord);
-			if ((await provider.verify(proof)) !== "verified") return;
-			await provider.close(proof);
-		} catch {
-			// Close is reconciled again by the reaper path; failure retains authority.
-		}
-	}
-
 	/**
 	 * Resolves a joined non-owner claim from stored facts only. dispatching+
 	 * replays exclusively through the stored opaque Q26 clientRef; unknown
@@ -4189,6 +4175,10 @@ export class Broker {
 					continue;
 				}
 				if (claim.state === "substrate_starting") {
+					if (claim.parentRootSessionId !== undefined && claim.substrateProof) {
+						await this.#closeSpawnAuthority(claim.lifecycleIdentity);
+						continue;
+					}
 					await store.persistTransition(claim.lifecycleIdentity, {
 						claimId: claim.claimId,
 						from: "substrate_starting",
@@ -4870,6 +4860,12 @@ export class Broker {
 			let rows: readonly IndexedSession[] | undefined;
 			for (const claim of store.claims()) {
 				const authority = store.authority(claim.lifecycleIdentity);
+				// The durable rejection itself requests cleanup, even if verification
+				// failed before close_requested or recorded an uncertain identity.
+				if (claim.state === "pre_send_rejected" && authority && authority.closeState !== "closed") {
+					await this.#closeSpawnAuthority(claim.lifecycleIdentity);
+					continue;
+				}
 				if (!authority || (authority.closeState !== "active" && authority.closeState !== "close_requested"))
 					continue;
 				if (authority.closeState === "close_requested") {

@@ -34,6 +34,7 @@ async function fixture(
 	mode: "supported" | "unsupported" | "missing" = "supported",
 	persistent: boolean | "bootstrap" = false,
 	existingRoot?: string,
+	recoveredChildAlive = false,
 ) {
 	const root = existingRoot ?? (await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-admission-")));
 	const cwd = path.join(root, "workspace");
@@ -81,7 +82,8 @@ async function fixture(
 	let launchCount = 0;
 	let seedCount = 0;
 	let closeCount = 0;
-	let childAlive = false;
+	let childAlive = recoveredChildAlive;
+	let rejectSeed = false;
 	let closeReleases = true;
 	let beforeClose: (() => Promise<void>) | undefined;
 	let activeSeedToken: string | undefined;
@@ -275,6 +277,7 @@ async function fixture(
 				seedCount++;
 				activeSeedToken = "seed-command:seed-turn";
 				await beforeSeedResult?.();
+				if (rejectSeed) return { kind: "pre_send_rejected" };
 				if (seedUncertain) return { kind: "uncertain" };
 				return { kind: "accepted", commandId: "seed-command", turnId: "seed-turn", acceptedAt: Date.now() };
 			},
@@ -346,6 +349,9 @@ async function fixture(
 		},
 		setSeedUncertain() {
 			seedUncertain = true;
+		},
+		rejectSeed() {
+			rejectSeed = true;
 		},
 		setCloseReleases(value: boolean) {
 			closeReleases = value;
@@ -924,6 +930,59 @@ describe("connection-owned parent spawn admission", () => {
 			expect(resumed.counts).toEqual({ launches: 0, seeds: 0, closes: 0 });
 		} finally {
 			await resumed.dispose();
+		}
+	});
+
+	it("retries rejected seed cleanup with a live parent until absence is confirmed", async () => {
+		const f = await fixture();
+		try {
+			f.rejectSeed();
+			f.setCloseReleases(false);
+			await expect(f.spawn()).rejects.toMatchObject({ code: "spawn_failed" });
+			const store = await f.store();
+			expect(store.listAuthorities()[0]?.closeState).toBe("close_requested");
+			expect(store.claims()[0]?.state).toBe("pre_send_rejected");
+			f.setCloseReleases(true);
+			await f.broker.reapSpawnOrphansOnce();
+			const reopened = await f.store();
+			expect(reopened.listAuthorities()[0]?.closeState).toBe("closed");
+			expect(reopened.claims()[0]?.state).toBe("closed");
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("closes a proof-backed parent launch before admitting new children after restart", async () => {
+		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-proof-"));
+		const store = new SpawnAuthorityStore(root, await getBrokerIdentityKey(root));
+		await store.open();
+		const mac = "a".repeat(64);
+		await store.claimOrJoin("interrupted", mac, mac, "parent-session");
+		const claimId = store.claim("interrupted")!.claimId;
+		await store.persistTransition("interrupted", {
+			claimId,
+			from: "prepared",
+			to: "substrate_starting",
+			childId: "launched",
+		});
+		await store.persistTransition("interrupted", {
+			claimId,
+			from: "substrate_starting",
+			to: "substrate_starting",
+			childId: "launched",
+			substrateProof: {
+				substrateKind: "headless",
+				providerIdentity: "fixture-parent-child",
+				pid: 4321,
+				processIncarnation: "fixture-incarnation",
+			},
+		});
+		const f = await fixture("supported", false, root, true);
+		try {
+			expect((await f.store()).claims()[0]?.state).toBe("closed");
+			expect(f.counts).toEqual({ launches: 0, seeds: 0, closes: 1 });
+		} finally {
+			await f.dispose();
 		}
 	});
 
