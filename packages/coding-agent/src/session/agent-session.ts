@@ -5168,6 +5168,7 @@ export class AgentSession {
 	// TTSR manager for time-traveling stream rules
 	#ttsrManager: TtsrManager | undefined = undefined;
 	#responseLanguageReminders = false;
+	#responseLanguageReminded = false;
 	#delegationHint: DelegationHintController;
 	#pendingTtsrInjections: Rule[] = [];
 	/**
@@ -5866,6 +5867,7 @@ export class AgentSession {
 
 	#commitSessionTransition(): void {
 		if (!this.#sessionTransitionCommitted) {
+			this.#responseLanguageReminded = false;
 			this.#sessionTransitionCommitted = true;
 			this.#sessionTransitionGeneration += 1;
 			this.#discoveredToolActivationChain = Promise.resolve();
@@ -9480,6 +9482,16 @@ export class AgentSession {
 		}
 		// A new run means the conversation is moving on: no pending recap may commit.
 		if (event.type === "agent_start") this.#cancelPendingSessionRecap();
+		// Remember delivery independently of the ephemeral message: mid-run
+		// compaction drops it without starting a new user turn.
+		if (event.type === "message_start") {
+			const { message } = event;
+			if (message.role === "user" && !message.synthetic && message.attribution !== "agent") {
+				this.#responseLanguageReminded = false;
+			} else if (message.role === "custom" && message.customType === RESPONSE_LANGUAGE_REMINDER_TYPE) {
+				this.#responseLanguageReminded = true;
+			}
+		}
 		if (event.type === "message_start" && event.message.role === "assistant") this.#assistantStreamSequence++;
 		else if (event.type === "message_update") this.#assistantStreamByUpdate.set(event, this.#assistantStreamSequence);
 		this.#agentEventAdmission.set(event, {
@@ -12150,36 +12162,27 @@ export class AgentSession {
 		if (claims?.size === 0) this.#perToolTtsrClaims.delete(toolCallId);
 	}
 
-	/**
-	 * Step-boundary reminder to write in the user's language, when the assistant message whose tool calls
-	 * just ran was in Latin script although the user writes in Korean, Japanese or Chinese. The language is
-	 * read from the context the model sees, so a resumed, switched or handed-off transcript is judged by
-	 * what it holds. At most one reminder per user message: a model that keeps English after it is not
-	 * reminded again until the user writes again.
-	 */
-	#responseLanguageReminder(): CustomMessage | undefined {
-		if (!this.#responseLanguageReminders) return undefined;
-		const messages = this.agent.state.messages;
-		let reply: AssistantMessage | undefined;
-		let reminded = false;
+	#userLanguage(): string | undefined {
 		const evidence: LanguageEvidence[] = [];
-		for (const message of messages) {
-			if (message.role === "assistant") {
-				reply = message;
-			} else if (message.role === "user") {
+		for (const message of this.agent.state.messages) {
+			if (message.role === "user") {
 				if (message.synthetic === true || message.attribution === "agent") continue;
 				evidence.push({ kind: "user", text: this.#extractUserMessageText(message.content) });
-				reminded = false;
 			} else if (message.role === "compactionSummary" || message.role === "branchSummary") {
 				evidence.push({ kind: "summary", text: message.summary });
 			} else if (message.role === "custom" && message.customType === "handoff") {
 				evidence.push({ kind: "summary", text: this.#extractUserMessageText(message.content) });
-			} else if (message.role === "custom" && message.customType === RESPONSE_LANGUAGE_REMINDER_TYPE) {
-				reminded = true;
 			}
 		}
-		if (reminded || !reply?.content.some(content => content.type === "toolCall")) return undefined;
-		const language = userLanguageOf(evidence);
+		return userLanguageOf(evidence);
+	}
+
+	/** Remind once per user turn when the last tool-calling reply drifted into Latin script. */
+	#responseLanguageReminder(): CustomMessage | undefined {
+		if (!this.#responseLanguageReminders || this.#responseLanguageReminded) return undefined;
+		const reply = this.agent.state.messages.findLast(message => message.role === "assistant");
+		if (!reply?.content.some(content => content.type === "toolCall")) return undefined;
+		const language = this.#userLanguage();
 		if (!language) return undefined;
 		// What the user reads of this message: its text and the intents shown for its tool calls.
 		const shown = [
@@ -36971,6 +36974,12 @@ export class AgentSession {
 			// Summary is attached at the navigation target position (newLeafId), not the old branch
 			let summaryEntry: BranchSummaryEntry | undefined;
 			if (summaryText) {
+				// The common ancestor may be the only language-bearing message.
+				// It is neither sent to the summarizer nor retained on a root rewind.
+				const language = this.#userLanguage();
+				if (language && userLanguageOf([{ kind: "summary", text: summaryText }]) !== language) {
+					summaryText += `\n\n- User language: ${language}`;
+				}
 				// Create summary at target position (can be null for root)
 				const summaryId = this.sessionManager.branchWithSummary(
 					newLeafId,

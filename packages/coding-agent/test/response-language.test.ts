@@ -8,11 +8,14 @@ import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import { z } from "zod";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
+import { ExtensionRuntime, loadExtensionFromFactory } from "../src/extensibility/extensions/loader";
+import { ExtensionRunner } from "../src/extensibility/extensions/runner";
 import { AgentSession } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
 import { convertToLlm } from "../src/session/messages";
 import { isLatinReply, type LanguageEvidence, userLanguageOf } from "../src/session/response-language";
 import { SessionManager } from "../src/session/session-manager";
+import { EventBus } from "../src/utils/event-bus";
 
 // Each session test runs a full AgentSession; under a loaded suite that exceeds the 5 s default.
 setDefaultTimeout(60_000);
@@ -131,7 +134,12 @@ describe("AgentSession response-language reminder", () => {
 	/** Scripted turns: each entry is the text of one assistant message and the tools it calls. */
 	function createSession(
 		turns: Array<{ text: string; tools?: string[]; intent?: string }>,
-		options: { guard?: boolean; tools?: string[]; history?: AgentMessage[] } = {},
+		options: {
+			guard?: boolean;
+			tools?: string[];
+			history?: AgentMessage[];
+			runner?: (manager: SessionManager, registry: ModelRegistry) => ExtensionRunner;
+		} = {},
 	) {
 		const tools = (options.tools ?? ["probe"]).map(echoTool);
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
@@ -177,11 +185,14 @@ describe("AgentSession response-language reminder", () => {
 				return stream;
 			},
 		});
+		const sessionManager = SessionManager.inMemory(tempDir);
+		const modelRegistry = new ModelRegistry(authStorage);
 		session = new AgentSession({
 			agent,
-			sessionManager: SessionManager.inMemory(tempDir),
+			sessionManager,
 			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: new ModelRegistry(authStorage),
+			modelRegistry,
+			extensionRunner: options.runner?.(sessionManager, modelRegistry),
 			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
 			responseLanguageReminders: options.guard !== false,
 		});
@@ -278,6 +289,52 @@ describe("AgentSession response-language reminder", () => {
 			{ history },
 		);
 		await session.agent.continue();
+		expect(remindedRequests(modelMessages)).toBe(1);
+	});
+
+	it("records language on a root rewind even when the branch summary omits the ancestor", async () => {
+		const runtime = new ExtensionRuntime();
+		const extension = await loadExtensionFromFactory(
+			api => {
+				api.on("session_before_tree", () => ({ summary: { summary: "Checked the build." } }));
+			},
+			tempDir,
+			new EventBus(),
+			runtime,
+			"branch-summary",
+		);
+		const { session, modelMessages } = createSession(
+			[{ text: "확인했습니다." }, { text: ENGLISH_NOTE, tools: ["probe"] }, { text: "끝" }],
+			{ runner: (manager, registry) => new ExtensionRunner([extension], runtime, tempDir, manager, registry) },
+		);
+		await session.prompt("고쳐줘");
+		const root = session.sessionManager
+			.getEntries()
+			.find(entry => entry.type === "message" && entry.message.role === "user")!;
+		await session.navigateTree(root.id, { summarize: true });
+		await session.prompt("ok");
+		expect(textOf(modelMessages.at(-1)!.at(-1)!)).toContain(`${REMINDER} Korean`);
+	});
+
+	it("checks a restored tool result before the first request and keeps the cap across compaction", async () => {
+		const prior = createSession([{ text: ENGLISH_NOTE, tools: ["probe"] }, { text: "끝" }]);
+		await prior.session.prompt("고쳐줘");
+		const history = prior.session.sessionManager.buildSessionContext().messages.slice(0, -1);
+		expect(history.at(-1)?.role).toBe("toolResult");
+		await prior.session.dispose();
+		const { session, modelMessages } = createSession(
+			[{ text: "끝" }, { text: ENGLISH_NOTE, tools: ["probe"] }, { text: "끝" }],
+			{ history: [...history] },
+		);
+		await session.agent.continue();
+		expect(textOf(modelMessages[0].at(-1)!)).toContain(`${REMINDER} Korean`);
+		// Replace the prefix, including the ephemeral reminder, without a new user turn.
+		session.agent.replaceMessages([
+			{ role: "compactionSummary", summary: "- User language: Korean", tokensBefore: 100, timestamp: 1 },
+			...history.slice(-2),
+		]);
+		await session.agent.continue();
+		expect(modelMessages).toHaveLength(3);
 		expect(remindedRequests(modelMessages)).toBe(1);
 	});
 
