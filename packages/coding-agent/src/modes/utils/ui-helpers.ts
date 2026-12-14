@@ -34,6 +34,7 @@ import {
 	type CustomMessage,
 	createSkillPromptEnvelope,
 	isSilentAbort,
+	isTranscriptOnlyIrcMessage,
 	SKILL_PROMPT_MESSAGE_TYPE,
 	type SkillPromptDetails,
 } from "../../session/messages";
@@ -724,8 +725,12 @@ export class UiHelpers {
 			}
 			if (message.role === "custom" && isIrcCustomType(message.customType)) {
 				const parsed = parseIrcMessage(message);
-				if (parsed) {
+				if (parsed && !persistedIrcObservationIds.has(parsed.observationId)) {
 					persistedIrcObservationIds.add(parsed.observationId);
+					if (message.display && isTranscriptOnlyIrcMessage(message)) {
+						this.addRebuiltIrcObservationToChat(parsed);
+						continue;
+					}
 					const record = this.ctx.ircLedger.getRecord(parsed.observationId);
 					if (record && !this.#renderedIrcInlineComponents.has(record.observationId)) {
 						this.#renderedIrcInlineComponents.set(

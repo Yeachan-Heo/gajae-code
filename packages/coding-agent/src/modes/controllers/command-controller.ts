@@ -38,6 +38,7 @@ import {
 import { computeContextBreakdown, renderContextUsage } from "../../modes/utils/context-usage";
 import { buildHotkeysMarkdown, formatHotkeyMarkdownCode } from "../../modes/utils/hotkeys-markdown";
 import { buildToolsMarkdown } from "../../modes/utils/tools-markdown";
+import { ContextClearDeliveryError } from "../../session/agent-session";
 import type { AuthStorage } from "../../session/auth-storage";
 import { computeCacheMissCostSummary, formatCacheMissSummaryLines } from "../../session/cache-economics";
 import { operatorErrorMessage } from "../../session/operator-error-message";
@@ -1271,8 +1272,23 @@ export class CommandController {
 			}
 		}
 		if (this.ctx.isStopped?.()) return;
-		if (!(await this.ctx.session.clearContext())) return;
+		try {
+			if (!(await this.ctx.session.clearContext())) return;
+		} catch (error) {
+			if (error instanceof ContextClearDeliveryError && !this.ctx.isStopped?.()) this.#rebuildClearedContext();
+			throw error;
+		}
 		if (this.ctx.isStopped?.()) return;
+		this.#rebuildClearedContext();
+		this.ctx.chatContainer.addChild(
+			new Text(`${theme.fg("accent", `${theme.status.success} Context cleared`)}`, 1, 0),
+		);
+		await this.ctx.reloadTodos();
+		if (this.ctx.isStopped?.()) return;
+		this.ctx.ui.requestRender();
+	}
+
+	#rebuildClearedContext(): void {
 		setSessionTerminalTitle(this.ctx.sessionManager.getSessionName(), this.ctx.sessionManager.getCwd());
 
 		this.ctx.statusLine.invalidate();
@@ -1281,21 +1297,12 @@ export class CommandController {
 		this.ctx.updateEditorBorderColor();
 		this.ctx.ui.requestRender();
 
-		prepareTranscriptRebuild(this.ctx.ui, "replace-identity");
-		this.ctx.resetAssistantTextPresentation();
-		this.ctx.chatContainer.clear();
 		this.ctx.pendingMessagesContainer.clear();
 		this.ctx.compactionQueuedMessages = [];
 		this.ctx.streamingComponent = undefined;
 		this.ctx.streamingMessage = undefined;
 		this.ctx.pendingTools.clear();
-
-		this.ctx.chatContainer.addChild(
-			new Text(`${theme.fg("accent", `${theme.status.success} Context cleared`)}`, 1, 0),
-		);
-		await this.ctx.reloadTodos();
-		if (this.ctx.isStopped?.()) return;
-		this.ctx.ui.requestRender();
+		this.ctx.rebuildChatFromMessages("replace-identity");
 	}
 
 	async handleDropCommand(): Promise<boolean> {
