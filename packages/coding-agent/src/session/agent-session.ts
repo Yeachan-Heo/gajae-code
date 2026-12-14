@@ -381,7 +381,7 @@ import {
 	type SkillWarning,
 } from "../extensibility/skills";
 import { expandSlashCommand, type FileSlashCommand } from "../extensibility/slash-commands";
-import { assertDeepInterviewIntentManifest } from "../gjc-runtime/deep-interview-state";
+import { assertDeepInterviewIntentManifest, matchesDeepInterviewIdentity } from "../gjc-runtime/deep-interview-state";
 import { buildGjcRuntimeSessionEnv, consumePendingGoalModeRequest } from "../gjc-runtime/goal-mode-request";
 import {
 	isMemoryGuardClaimsLease,
@@ -8346,7 +8346,12 @@ export class AgentSession {
 			};
 			// A persisted final spec moves to handoff. Its next-workflow/approval
 			// asks are not interview rounds and must not require recorder metadata.
-			if (parsed.active === false || parsed.current_phase !== "interviewing") return undefined;
+			if (
+				!matchesDeepInterviewIdentity(parsed, currentSessionId) ||
+				parsed.active === false ||
+				parsed.current_phase !== "interviewing"
+			)
+				return undefined;
 			const intentContract = parsed.state?.intent_contract;
 			if (intentContract === undefined) return "topology";
 			assertDeepInterviewIntentManifest(intentContract);

@@ -151,6 +151,18 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
+/** Older recorder envelopes relied on the session-scoped path. An explicit
+ * identity, including a malformed one, must never override that path. */
+export function matchesDeepInterviewIdentity(value: unknown, sessionId: string | undefined): boolean {
+	if (!isPlainObject(value)) return false;
+	return (
+		(value.session_id === undefined || value.session_id === sessionId) &&
+		(value.skill === undefined || value.skill === "deep-interview") &&
+		(value.mode === undefined || value.mode === "deep-interview") &&
+		(!isPlainObject(value.receipt) || value.receipt.skill === undefined || value.receipt.skill === "deep-interview")
+	);
+}
+
 /**
  * Interview transcript/scoring fields that are canonical under `state`. When a
  * legacy flattened envelope carries them at the top level they are hoisted into

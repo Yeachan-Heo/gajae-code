@@ -9,6 +9,7 @@ import {
 	assertDeepInterviewIntentManifest,
 	assertDeepInterviewStructuredResponseWithinLimit,
 	ENVELOPE_RESERVED_STATE_KEYS,
+	matchesDeepInterviewIdentity,
 	mergeDeepInterviewEnvelope,
 	normalizeDeepInterviewEnvelope,
 } from "./deep-interview-state";
@@ -331,7 +332,7 @@ async function readDraft(cwd: string, sessionId: string): Promise<DraftReadResul
 		!isPlainObject(parsed) ||
 		parsed.version !== DRAFT_VERSION ||
 		typeof parsed.draft_id !== "string" ||
-		typeof parsed.session_id !== "string" ||
+		parsed.session_id !== sessionId ||
 		typeof parsed.transition !== "string" ||
 		!(DEEP_INTERVIEW_STAGE_TRANSITIONS as readonly string[]).includes(parsed.transition) ||
 		typeof parsed.staged_against_revision !== "number" ||
@@ -385,6 +386,12 @@ async function readCurrentState(cwd: string, sessionId: string): Promise<Current
 	}
 	if (read.kind === "absent")
 		return { value: {}, revision: 0, sha256: workflowEnvelopeContentSha256({}), exists: false };
+	if (!matchesDeepInterviewIdentity(read.value, sessionId))
+		throw new DeepInterviewStageError(
+			"DI_STAGE_STATE_CORRUPT",
+			"deep-interview state identity mismatch",
+			"restore the state for the current session",
+		);
 	return {
 		value: migrateWorkflowState(read.value, "deep-interview").state,
 		revision: persistedStateRevision(read.value),

@@ -1,4 +1,5 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Agent, type AgentEvent, type AgentToolContext } from "@gajae-code/agent-core";
 import type { AssistantMessage } from "@gajae-code/ai";
@@ -7,6 +8,11 @@ import { AsyncJobManager } from "@gajae-code/coding-agent/async/job-manager";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import type { LoadedSubskillActivation } from "@gajae-code/coding-agent/extensibility/gjc-plugins/types";
+import {
+	appendOrMergeDeepInterviewRound,
+	enrichDeepInterviewRoundScoring,
+	readDeepInterviewStateCompact,
+} from "@gajae-code/coding-agent/gjc-runtime/deep-interview-recorder";
 import { runNativeDeepInterviewCommand } from "@gajae-code/coding-agent/gjc-runtime/deep-interview-runtime";
 import { createDeepInterviewIntentManifest } from "@gajae-code/coding-agent/gjc-runtime/deep-interview-state";
 import { modeStatePath } from "@gajae-code/coding-agent/gjc-runtime/session-layout";
@@ -298,6 +304,98 @@ describe("AgentSession deep-interview continuation", () => {
 		expect(reminder).toContain("stop gate: gjc_skill_deep_interview_");
 		expect(reminder).toContain("score and persist the answered round");
 		expect(reminder).toContain("use the ask tool for the next question");
+	});
+	it("rejects a foreign interview at continuation, recording, scoring and native write boundaries", async () => {
+		const cwd = tempDir.path();
+		const sessionId = sessionManager.getSessionId();
+		const file = modeStatePath(cwd, sessionId, "deep-interview");
+		const seed = (id: string) => runNativeDeepInterviewCommand(["sample", "--session-id", id], cwd);
+		expect((await seed(sessionId)).status).toBe(0);
+		await emitSkillPromptStart("deep-interview");
+		const own = await Bun.file(file).json();
+		expect(session.getDeepInterviewAskStage()).toBe("topology");
+		expect((await seed("other-session")).status).toBe(0);
+		const foreign = await Bun.file(modeStatePath(cwd, "other-session", "deep-interview")).text();
+		const resume = vi.spyOn(session.agent, "continue").mockResolvedValue();
+		await Bun.write(file, foreign);
+		await emitAssistantStop(100);
+		expect(resume).not.toHaveBeenCalled();
+		expect(developerReminders()).toHaveLength(0);
+		const append = () =>
+			appendOrMergeDeepInterviewRound(
+				cwd,
+				file,
+				{ round: 1, questionId: "goal", questionText: "Goal?", selectedOptions: ["Report"] },
+				{ sessionId },
+			);
+		for (const bytes of [
+			foreign,
+			JSON.stringify({ ...own, skill: "ralplan" }),
+			JSON.stringify({ ...own, mode: "ultragoal" }),
+			JSON.stringify({ ...own, session_id: null }),
+			JSON.stringify({ ...own, receipt: { ...own.receipt, skill: "ralplan" } }),
+		]) {
+			await Bun.write(file, bytes);
+			expect(session.getDeepInterviewAskStage()).toBeUndefined();
+			await expect(append()).rejects.toThrow("identity");
+			await expect(readDeepInterviewStateCompact(file)).rejects.toThrow("identity");
+			await expect(
+				enrichDeepInterviewRoundScoring(
+					cwd,
+					file,
+					{ round: 1, questionId: "goal", scores: { goal: 0.5 }, ambiguity: 0.5 },
+					{ sessionId },
+				),
+			).rejects.toThrow("identity");
+			const write = await runNativeDeepInterviewCommand(
+				["write", "--session-id", sessionId, "--input", '{"state":{"architect_failures":1}}'],
+				cwd,
+			);
+			expect(write.status).toBe(2);
+			const generic = await runNativeStateCommand(
+				["write", "--mode", "deep-interview", "--session-id", sessionId, "--input", '{"active":true}'],
+				cwd,
+			);
+			expect(generic.status).toBe(2);
+			expect(generic.stderr).toContain("identity");
+			expect(await Bun.file(file).text()).toBe(bytes);
+		}
+		// Legacy recorder envelopes did not stamp a session id. Bind on the next write.
+		await Bun.write(file, JSON.stringify({ active: true, current_phase: "interviewing", skill: "deep-interview" }));
+		expect(session.getDeepInterviewAskStage()).toBe("topology");
+		expect((await append()).action).toBe("created");
+		expect((await Bun.file(file).json()).session_id).toBe(sessionId);
+		await expect(
+			appendOrMergeDeepInterviewRound(cwd, file, { round: 2, questionText: "Who?" }, { sessionId: "other-session" }),
+		).rejects.toThrow("path identity");
+		await emitAssistantStop(200);
+		expect(resume).toHaveBeenCalledTimes(1);
+	});
+	it("recognizes an empty activation through a project alias but rejects relocation and tampering", async () => {
+		const root = await fs.realpath(tempDir.path());
+		const physical = path.join(root, "project");
+		const alias = path.join(root, "alias");
+		const other = path.join(root, "different");
+		await fs.mkdir(physical);
+		await fs.mkdir(other);
+		await fs.symlink(physical, alias, "junction");
+		const sessionId = sessionManager.getSessionId();
+		const seed = (cwd: string) => runNativeDeepInterviewCommand(["sample", "--session-id", sessionId], cwd);
+		await ensureWorkflowSkillActivationState({ cwd: alias, sessionId, skill: "deep-interview" });
+		const file = modeStatePath(physical, sessionId, "deep-interview");
+		const original = await Bun.file(file).text();
+		const relocated = modeStatePath(other, sessionId, "deep-interview");
+		await Bun.write(relocated, original);
+		expect((await seed(other)).status).toBe(2);
+		expect(await Bun.file(relocated).text()).toBe(original);
+		const tampered = JSON.stringify({ ...JSON.parse(original), threshold: 0.73 });
+		await Bun.write(file, tampered);
+		expect((await seed(alias)).status).toBe(2);
+		expect(await Bun.file(file).text()).toBe(tampered);
+		await Bun.write(file, original);
+		const result = await seed(alias);
+		expect(result.status, result.stderr).toBe(0);
+		expect((await seed(physical)).status).toBe(0);
 	});
 	it("keeps the first canonical retirement scoped and retries EIO before continuation", async () => {
 		await emitSkillPromptStart("deep-interview");
