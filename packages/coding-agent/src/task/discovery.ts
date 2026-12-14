@@ -16,6 +16,7 @@ import { findAllNearestProjectConfigDirs, getConfigDirs } from "../config";
 import type { Settings } from "../config/settings";
 import { listClaudePluginRoots } from "../discovery/helpers";
 import { rootContainsGjcManifest } from "../extensibility/gjc-plugins/paths";
+import { WorkspaceConfinement } from "../tools/workspace-confine";
 import { loadBundledAgents, parseAgent } from "./agents";
 import type { AgentDefinition, AgentSource } from "./types";
 
@@ -56,6 +57,9 @@ async function loadAgentsFromDir(dir: string, source: AgentSource): Promise<Agen
  *
  * Precedence (highest wins): .gjc project, .gjc user, GJC plugins, then bundled
  *
+ * Under a confined session root there are no project agents: an agent file there is
+ * model-writable text that would become a child session's system prompt and tool grant.
+ *
  * @param cwd - Current working directory for project agent discovery
  * @param activeSettings - Settings used to resolve enabled providers.
  */
@@ -65,6 +69,7 @@ export async function discoverAgents(
 	activeSettings?: Settings,
 ): Promise<DiscoveryResult> {
 	const resolvedCwd = path.resolve(cwd);
+	const includeProject = WorkspaceConfinement.rootContaining(resolvedCwd) === undefined;
 	const agentSources = Array.from(new Set(getConfigDirs("", { project: false }).map(entry => entry.source)));
 
 	// Get user directories (priority order: .gjc, ...)
@@ -76,7 +81,7 @@ export async function discoverAgents(
 		}));
 
 	// Get project directories by walking up from cwd (priority order)
-	const projectDirs = findAllNearestProjectConfigDirs("agents", resolvedCwd)
+	const projectDirs = (includeProject ? findAllNearestProjectConfigDirs("agents", resolvedCwd) : [])
 		.filter(entry => agentSources.includes(entry.source))
 		.map(entry => ({
 			...entry,
@@ -101,6 +106,7 @@ export async function discoverAgents(
 		: { roots: [] };
 	const nonGjcPluginRoots = [];
 	for (const plugin of pluginRoots) {
+		if (!includeProject && plugin.scope === "project") continue;
 		if (await rootContainsGjcManifest(plugin.path)) continue;
 		nonGjcPluginRoots.push(plugin);
 	}

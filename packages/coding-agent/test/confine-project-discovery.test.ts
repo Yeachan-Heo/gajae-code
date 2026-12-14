@@ -9,6 +9,8 @@ import { createAgentSession } from "../src/sdk/session";
 import type { AgentSession } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
 import { SessionManager } from "../src/session/session-manager";
+import { discoverAgents } from "../src/task/discovery";
+import { WorkspaceConfinement } from "../src/tools/workspace-confine";
 
 const PROJECT_MARKERS = [
 	"PROJECT_STICKY_RULES_MARKER",
@@ -189,6 +191,29 @@ describe("confined session project discovery", () => {
 		expect(unconfined.settings.get("github.enabled")).toBe(true);
 		const confined = await openSession(cwd, agentDir, true, base, null);
 		expect(confined.settings.get("github.enabled")).toBe(false);
+	});
+
+	it("loads no project, ancestor, or symlinked agents under a confined root", async () => {
+		const base = await tempDir("gjc-confine-agents-");
+		const outer = path.join(base, "repo");
+		const cwd = path.join(outer, "pkg");
+		const agent = (name: string) => `---\nname: ${name}\ndescription: ${name} description\n---\n${name} body\n`;
+		await Bun.write(path.join(outer, ".gjc", "agents", "anc.md"), agent("ancestor-agent"));
+		await Bun.write(path.join(base, "outside", "out.md"), agent("outside-agent"));
+		await fs.mkdir(path.join(cwd, ".gemini"), { recursive: true });
+		await fs.symlink(path.join(base, "outside"), path.join(cwd, ".gemini", "agents"));
+		const home = path.join(base, "home");
+		const projectAgents = ["ancestor-agent", "outside-agent"];
+
+		const unconfined = await discoverAgents(cwd, home);
+		expect(projectAgents.filter(name => unconfined.agents.some(entry => entry.name === name))).toEqual(projectAgents);
+
+		WorkspaceConfinement.forRoot(cwd);
+		const confined = await discoverAgents(cwd, home);
+		expect(confined.agents.filter(entry => entry.source === "project")).toEqual([]);
+		expect(projectAgents.filter(name => confined.agents.some(entry => entry.name === name))).toEqual([]);
+		expect(confined.projectAgentsDir).toBeNull();
+		expect(confined.agents.some(entry => entry.source === "bundled")).toBe(true);
 	});
 
 	it("drops project and ancestor command files from a confined session's slash commands", async () => {
