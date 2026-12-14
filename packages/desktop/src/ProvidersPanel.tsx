@@ -673,10 +673,15 @@ function ProviderDetail(
 					<p>{t("providers.sharedCredentials")}</p>
 				</div>
 			)}
-			{/* A credential in the store that is not in effect here, as after a confirmed address change. */}
-			{row.stored && !row.configured && (
+			{/* A credential in the store that is not in effect, as after a confirmed address change. A */}
+			{/* server that needs no key says so itself. */}
+			{row.stored && !row.configured && !methods.keyless && (
 				<div className="provider-detail-note">
-					<p>{t("providers.storedUnusedNote", { name: row.name })}</p>
+					<p>
+						{t(signedIn ? "providers.storedSignInUnusedNote" : "providers.storedKeyUnusedNote", {
+							name: row.name,
+						})}
+					</p>
 				</div>
 			)}
 			{props.error && <ErrorBanner>{props.error}</ErrorBanner>}

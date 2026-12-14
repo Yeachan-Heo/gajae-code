@@ -42,8 +42,10 @@ export const providers = {
 	"providers.detailModels": "{count} models available",
 	"providers.detailModelsOne": "1 model available",
 	"providers.detailNoModels": "No models from this provider yet.",
-	"providers.storedUnusedNote":
-		"{name} has a saved key or sign-in that isn't used at its current address. Save the key or sign in again to use it here.",
+	"providers.storedKeyUnusedNote":
+		"{name} has a saved key that isn't in use right now, usually because its address changed. Save the key again to use it.",
+	"providers.storedSignInUnusedNote":
+		"{name} has a saved sign-in that isn't in use right now, usually because its address changed. Sign in again to use it.",
 	"providers.externalNote": "Configured outside the app, for example in your shell or the terminal's settings.",
 	"providers.sharedCredentials": "Credentials are shared with the terminal app on this Mac.",
 	"providers.signInHeading": "Sign in",
@@ -99,7 +101,8 @@ export const providers = {
 		"This account is managed by your credential broker. Remove it on the computer that runs the broker.",
 	"providers.errorCredentialRequired":
 		"{name}'s entry in models.yml expects a key that isn't available for this address, or lists its own models without a key. Edit models.yml in your gjc settings folder, then save the address again.",
-	"providers.errorAddressFirst": "Save {name}'s connection details first, then save the key.",
+	"providers.errorAddressFirst":
+		"{name} has no single address to tie a key to yet. Save its connection details first, then save the key.",
 	"providers.errorCredentialRebind":
 		"{name} has a key for its current address, so the new address needs your confirmation. Try again.",
 	"providers.errorBrokerKey":

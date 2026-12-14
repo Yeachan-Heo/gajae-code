@@ -326,12 +326,12 @@ suite("Providers panel interactions", () => {
 			await set(page, { providers: [...providers, moved] });
 			await page.waitForSelector('.provider-row[data-provider-id="theta"]');
 			await select(page, "theta");
-			await waitText(page, "Theta Server has a saved key or sign-in that isn't used at its current address.");
+			await waitText(page, "Theta Server has a saved key that isn't in use right now");
 			// A provider whose credential is in effect has no such note.
 			await select(page, "alpha");
 			await waitText(page, "2 models available");
 			expect(await page.$eval(".provider-detail", node => node.textContent)).not.toContain(
-				"isn't used at its current address",
+				"isn't in use right now",
 			);
 		} finally {
 			await closeComponentFixture(context, page);

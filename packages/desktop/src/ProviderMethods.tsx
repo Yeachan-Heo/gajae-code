@@ -559,9 +559,11 @@ export function EndpointMethod({
 					{actions}
 				</>
 			)}
-			{state?.endpoint?.keyless && row.credentialKinds.includes("api_key") && state.status !== "saving" && (
-				<p className="provider-hint">{t("providers.endpointKeylessWithKey")}</p>
-			)}
+			{/* A stored key that isn't in effect here (bound to another address) would not be picked up by a save. */}
+			{state?.endpoint?.keyless &&
+				row.configured &&
+				row.credentialKinds.includes("api_key") &&
+				state.status !== "saving" && <p className="provider-hint">{t("providers.endpointKeylessWithKey")}</p>}
 			{row.methods.endpoint?.hint && <p className="provider-hint provider-secondary">{row.methods.endpoint.hint}</p>}
 			<p className="provider-hint provider-secondary">{t("providers.endpointFileHint")}</p>
 		</form>
