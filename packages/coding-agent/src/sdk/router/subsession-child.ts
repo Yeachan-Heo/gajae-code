@@ -47,6 +47,30 @@ function pinFrom(value: unknown): SpawnHostRegistration {
 	};
 }
 
+async function closeChild(parent: Parent, sessionId: string): Promise<"closed" | "uncertain"> {
+	parent.assertCurrent();
+	const response = result(await parent.closeChild(sessionId));
+	return response.status === "closed" ? "closed" : "uncertain";
+}
+
+async function cancelSeed(
+	parent: Parent,
+	sessionId: string,
+	turn: SubsessionTurn,
+): Promise<"cancelled" | "already_terminal" | "stale_turn"> {
+	parent.assertCurrent();
+	let response: Record<string, unknown>;
+	try {
+		response = result(await parent.abortSeed({ sessionId, commandId: turn.commandId, turnId: turn.turnId }));
+	} catch (error) {
+		if (error instanceof SdkClientError && error.code === "stale_turn") return "stale_turn";
+		throw error;
+	}
+	if (response.status !== "cancelled" && response.status !== "already_terminal" && response.status !== "stale_turn")
+		throw new SubsessionError("unavailable", "Child cancellation was not confirmed.");
+	return response.status;
+}
+
 /** Trusted callers supply a scoped Router and the SAME enrolled parent socket as the service. */
 export class RouterSubsessionParentAuthority implements SubsessionParentAuthority {
 	constructor(
@@ -73,16 +97,47 @@ export class RouterSubsessionParentAuthority implements SubsessionParentAuthorit
 			commandId: string(seed.commandId),
 			turnId: string(seed.turnId),
 		};
-		const pin = pinFrom(result(await this.connection.childAuthority(sessionId)).pin);
-		if (pin.sessionId !== sessionId) throw new SubsessionError("not_owned", "Child pin mismatch.");
-		await this.admitAttachment?.(sessionId);
-		this.connection.assertCurrent();
-		await this.router.reconcile();
-		this.connection.assertCurrent();
-		const attachment = this.router.pinnedAttachment(pin);
-		if (!attachment)
-			throw new SubsessionError("unavailable", "The exact child host is not attached; retry the same spawn key.");
-		return new RouterSubsessionChild(this.connection, this.router, attachment, pin, initialTurn);
+		let cwd = input.cwd ?? this.cwd;
+		try {
+			const pin = pinFrom(result(await this.connection.childAuthority(sessionId)).pin);
+			if (pin.sessionId !== sessionId) throw new SubsessionError("not_owned", "Child pin mismatch.");
+			cwd = pin.cwd;
+			await this.admitAttachment?.(sessionId);
+			this.connection.assertCurrent();
+			await this.router.reconcile();
+			this.connection.assertCurrent();
+			const attachment = this.router.pinnedAttachment(pin);
+			if (!attachment) throw new SubsessionError("unavailable", "The exact child host is not attached.");
+			return new RouterSubsessionChild(this.connection, this.router, attachment, pin, initialTurn);
+		} catch {
+			// Admission already committed lineage and the seed. Retain only Broker
+			// lifecycle authority; never adopt a later attachment or replacement pin.
+			const unavailable = (): never => {
+				throw new SubsessionError("unavailable", "The admitted child has no verified attachment.");
+			};
+			return {
+				sessionId,
+				cwd,
+				transcriptRef: `session:${sessionId}`,
+				initialTurn,
+				prompt: async () => unavailable(),
+				steer: async () => unavailable(),
+				result: async () => unavailable(),
+				read: async () => unavailable(),
+				subscribe: unavailable,
+				assertCurrent: unavailable,
+				cancelTurn: async turn => {
+					if (
+						turn.clientRef !== initialTurn.clientRef ||
+						turn.commandId !== initialTurn.commandId ||
+						turn.turnId !== initialTurn.turnId
+					)
+						throw new SubsessionError("not_owned", "This parent did not submit that child turn.");
+					return await cancelSeed(this.connection, sessionId, initialTurn);
+				},
+				close: () => closeChild(this.connection, sessionId),
+			};
+		}
 	}
 }
 
@@ -286,8 +341,6 @@ class RouterSubsessionChild implements SubsessionChild {
 		return response.status;
 	}
 	async close(): Promise<"closed" | "uncertain"> {
-		this.parent.assertCurrent();
-		const response = result(await this.parent.closeChild(this.sessionId));
-		return response.status === "closed" ? "closed" : "uncertain";
+		return await closeChild(this.parent, this.sessionId);
 	}
 }

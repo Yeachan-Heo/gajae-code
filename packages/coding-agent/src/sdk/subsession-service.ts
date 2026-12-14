@@ -529,6 +529,7 @@ export class SubsessionService {
 	}
 
 	#close(record: ChildRecord): Promise<"closed" | "uncertain"> {
+		if (record.hostState === "closed") return Promise.resolve("closed");
 		if (record.close) return record.close;
 		record.hostState = "closing";
 		for (const id of record.observations) this.#jobs?.manager.cancel(id, { ownerId: this.#jobs.ownerId });
@@ -541,6 +542,7 @@ export class SubsessionService {
 				record.hostState = "uncertain";
 				return "uncertain";
 			} finally {
+				record.close = undefined;
 				this.#emitRosterChange();
 			}
 		});

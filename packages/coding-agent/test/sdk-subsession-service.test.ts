@@ -1,7 +1,9 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { TempDir } from "@gajae-code/utils";
 import { AsyncJobManager } from "../src/async/job-manager";
 import { parseArgs } from "../src/cli/args";
+import { SessionRouter } from "../src/sdk/router/session-router";
+import { RouterSubsessionParentAuthority } from "../src/sdk/router/subsession-child";
 import type { CreateAgentSessionOptions } from "../src/sdk/session";
 import {
 	SubsessionService as Service,
@@ -114,6 +116,130 @@ class SubsessionService extends Service {
 
 describe("hosted tool registration and control", () => {
 	test.each([
+		"pin",
+		"mismatch",
+		"admission",
+		"reconcile",
+		"attachment",
+	] as const)("retains Broker-admitted children with unavailable %s for exact parent cancellation", async failure => {
+		const initialTurn = { clientRef: "seed", commandId: "command", turnId: "turn" };
+		const aborts: { sessionId: string; commandId: string; turnId: string }[] = [];
+		const closes: string[] = [];
+		let spawns = 0;
+		let current = true;
+		const forbidden = async (): Promise<never> => {
+			throw new Error("Unexpected transport operation");
+		};
+		const parent = {
+			assertCurrent() {
+				if (!current) throw new Error("Parent retired");
+			},
+			async spawn() {
+				spawns++;
+				return { ok: true, result: { sessionId: "admitted", seed: initialTurn } };
+			},
+			async childAuthority() {
+				if (failure === "pin") throw new Error("Pin unavailable");
+				return {
+					ok: true,
+					result: {
+						pin: {
+							sessionId: failure === "mismatch" ? "foreign" : "admitted",
+							endpointGeneration: 1,
+							pid: 123,
+							processIncarnation: "incarnation",
+							cwd: "/workspace",
+							stateRoot: "/state",
+						},
+					},
+				};
+			},
+			prepareTurn: forbidden,
+			abortTurn: forbidden,
+			async abortSeed(input: { sessionId: string; commandId: string; turnId: string }) {
+				aborts.push(input);
+				return { ok: true, result: { status: "cancelled" } };
+			},
+			async closeChild(sessionId: string) {
+				closes.push(sessionId);
+				return { ok: true, result: { status: "closed" } };
+			},
+		};
+		const router = new SessionRouter({ agentDir: "/unused-offline" });
+		const reconcile = spyOn(router, "reconcile").mockImplementation(async () => {
+			if (failure === "reconcile") throw new Error("Reconcile unavailable");
+		});
+		const attachment = spyOn(router, "pinnedAttachment").mockReturnValue(null);
+		const authority = new RouterSubsessionParentAuthority(parent, router, "/workspace", async () => {
+			if (failure === "admission") throw new Error("Attachment admission unavailable");
+		});
+		const service = new SubsessionService(authority);
+		try {
+			const receipt = await service.spawn(seed);
+			expect(service.list().children).toEqual([receipt]);
+			expect(await service.spawn(seed)).toEqual(receipt);
+			expect(spawns).toBe(1);
+			await expect(service.prompt(receipt.handle, "continue", "next")).rejects.toThrow("no verified attachment");
+			await expect(service.steer(receipt.handle, receipt.initialTurn, "steer", "steer-key")).rejects.toThrow(
+				"no verified attachment",
+			);
+			await expect(service.result(receipt.handle, receipt.initialTurn)).rejects.toThrow("no verified attachment");
+			await expect(service.read(receipt.handle)).rejects.toThrow("no verified attachment");
+			const focus = service.focusRoster()[0]!;
+			expect(() => service.assertFocus(focus)).toThrow("no verified attachment");
+			expect(() => service.subscribeFocus(focus, () => {})).toThrow("no verified attachment");
+			await expect(
+				service.cancel(receipt.handle, {
+					scope: "turn",
+					turn: { ...receipt.initialTurn, turnId: "successor" },
+				}),
+			).rejects.toThrow("did not submit");
+			expect(aborts).toEqual([]);
+			expect(await service.cancel(receipt.handle, { scope: "turn", turn: receipt.initialTurn })).toBe("cancelled");
+			expect(aborts).toEqual([{ sessionId: "admitted", commandId: "command", turnId: "turn" }]);
+			current = false;
+			await expect(service.cancel(receipt.handle, { scope: "turn", turn: receipt.initialTurn })).rejects.toThrow(
+				"Parent retired",
+			);
+			expect(await service.cancel(receipt.handle, { scope: "session" })).toBe("uncertain");
+			expect(closes).toEqual([]);
+			current = true;
+			expect(await service.cancel(receipt.handle, { scope: "session" })).toBe("closed");
+			expect(closes).toEqual(["admitted"]);
+			expect(service.list().children[0].hostState).toBe("closed");
+		} finally {
+			await service.dispose();
+			reconcile.mockRestore();
+			attachment.mockRestore();
+		}
+	});
+
+	test.each(["uncertain", "throw"] as const)("coalesces close and retries after %s", async outcome => {
+		const fixture = childFixture("retry-close");
+		const first = Promise.withResolvers<"closed" | "uncertain">();
+		const second = Promise.withResolvers<"closed" | "uncertain">();
+		let attempts = 0;
+		fixture.child.close = () => (++attempts === 1 ? first.promise : second.promise);
+		const service = new SubsessionService({ spawn: async () => fixture.child });
+		const receipt = await service.spawn(seed);
+		const close = () => service.cancel(receipt.handle, { scope: "session" });
+		const concurrent = [close(), close()];
+		if (outcome === "throw") first.reject(new Error("Lost acknowledgement"));
+		else first.resolve("uncertain");
+		expect(await Promise.all(concurrent)).toEqual(["uncertain", "uncertain"]);
+		expect(attempts).toBe(1);
+		expect(service.list().children[0].hostState).toBe("uncertain");
+		const retries = [close(), close()];
+		expect(service.list().children[0].hostState).toBe("closing");
+		second.resolve("closed");
+		expect(await Promise.all(retries)).toEqual(["closed", "closed"]);
+		expect(attempts).toBe(2);
+		expect(await close()).toBe("closed");
+		await service.dispose();
+		expect(attempts).toBe(2);
+	});
+
+	test.each([
 		"closed",
 		"uncertain",
 		"rejected",
@@ -156,7 +282,7 @@ describe("hosted tool registration and control", () => {
 		await service.spawn({ requestKey: "second-child", prompt: "Again" });
 		expect(states).toEqual(["open", "closing", finalState]);
 		await service.dispose();
-		expect(closes).toBe(2);
+		expect(closes).toBe(outcome === "closed" ? 2 : 3);
 		expect(service.roster()).toHaveLength(2);
 	});
 
