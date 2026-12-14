@@ -1,7 +1,8 @@
 /**
  * Bun loads the project `.env` before GJC runs, except with `--no-env-file` and in a compiled
  * binary, where GJC installs the values itself. Both must give the same environment, and the
- * values must count as the project's in both.
+ * values must count as the project's in both. So must they in a child that loads them again, such as
+ * that of the supervisor in a tmux pane.
  */
 import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
@@ -31,19 +32,21 @@ function load(files: Record<string, string>, shell: Record<string, string> = {})
 	fs.writeFileSync(path.join(home, ".gjc", "agent", ".env"), "USER_SECRET=secret\n");
 	for (const [name, content] of Object.entries(files)) fs.writeFileSync(path.join(cwd, name), content);
 	const script = `
-		import { $credentialEnv } from "${SRC}/env";
+		import { $credentialEnv, sameProjectChildEnv } from "${SRC}/env";
 		import { gjcChildInheritedEnv } from "${SRC}/shell-config";
 		const only = env => Object.fromEntries(Object.entries(env).filter(([name]) => /^(?:P_|GJC_P)/.test(name)));
 		const env = only(process.env);
 		const credentials = Object.keys(env).filter(name => $credentialEnv(name) !== undefined);
-		console.log(JSON.stringify({ env, credentials, passedOn: only(gjcChildInheritedEnv()) }));`;
-	const run = (...flags: string[]): Seen => {
-		const env = { HOME: home, PATH: process.env.PATH ?? "", ...shell };
+		const seen = { env, credentials, passedOn: only(gjcChildInheritedEnv()) };
+		console.log(JSON.stringify({ seen, childEnv: sameProjectChildEnv() }));`;
+	const run = (env: Record<string, string>, ...flags: string[]) => {
 		const result = Bun.spawnSync([process.execPath, ...flags, "-e", script], { cwd, env });
 		if (result.exitCode !== 0) throw new Error(result.stderr.toString());
-		return JSON.parse(result.stdout.toString()) as Seen;
+		return JSON.parse(result.stdout.toString()) as { seen: Seen; childEnv: Record<string, string> };
 	};
-	return { autoload: run(), noEnvFile: run("--no-env-file") };
+	const env = { HOME: home, PATH: process.env.PATH ?? "", ...shell };
+	const { seen: noEnvFile, childEnv } = run(env, "--no-env-file");
+	return { autoload: run(env).seen, noEnvFile, child: run(childEnv, "--no-env-file").seen };
 }
 
 describe("project dotenv values that GJC installs itself", () => {
@@ -67,13 +70,14 @@ describe("project dotenv values that GJC installs itself", () => {
 		["a quote that is not closed", "P_A=\"x\nP_B=it's\n", { P_A: '"x', P_B: "it's" }],
 	];
 	it.each(cases)("are what Bun loads: %s", (_label, content, env) => {
-		const { autoload, noEnvFile } = load({ ".env": content });
+		const { autoload, noEnvFile, child } = load({ ".env": content });
 		expect(noEnvFile).toEqual({ env, credentials: [], passedOn: {} });
 		expect(autoload).toEqual(noEnvFile);
+		expect(child).toEqual(noEnvFile);
 	});
 
 	it("follow the same order of files, below the shell's", () => {
-		const { autoload, noEnvFile } = load(
+		const { autoload, noEnvFile, child } = load(
 			{
 				".env": 'P_A="1\\n"\nP_B=1\nP_C=1\nP_D=1\nP_SHELL=project\n',
 				".env.development": 'P_B="2\n2"\nP_C=2\nP_D=2\n',
@@ -84,6 +88,7 @@ describe("project dotenv values that GJC installs itself", () => {
 		const env = { P_A: "1\n", P_B: "2\n2", P_C: "3\n3", P_D: "2", P_SHELL: "shell" };
 		expect(noEnvFile).toEqual({ env, credentials: ["P_SHELL"], passedOn: { P_SHELL: "shell" } });
 		expect(autoload).toEqual(noEnvFile);
+		expect(child).toEqual(noEnvFile);
 	});
 
 	// Bun knows three modes and prefers `BUN_ENV`. GJC adds the files that `NODE_ENV` names.
@@ -99,7 +104,7 @@ describe("project dotenv values that GJC installs itself", () => {
 		["another name", { NODE_ENV: "staging" }, { P_A: "development", P_DEV: "1", P_STAGING: "1" }],
 	];
 	it.each(modes)("come from the files that Bun selects too: %s", (_label, shell, env) => {
-		const { autoload, noEnvFile } = load(
+		const { autoload, noEnvFile, child } = load(
 			{
 				".env": "P_A=1\nP_BLANK=1\n",
 				".env.development": "P_A=development\nP_DEV=1\nP_BLANK=\n",
@@ -111,6 +116,32 @@ describe("project dotenv values that GJC installs itself", () => {
 		);
 		expect(noEnvFile).toMatchObject({ env, credentials: [], passedOn: {} });
 		expect(autoload).toEqual(noEnvFile);
+		expect(child).toEqual(noEnvFile);
+	});
+
+	const declared: [string, Record<string, string>, Record<string, string>, Record<string, string>][] = [
+		[
+			"beside the shell's NODE_ENV",
+			{ NODE_ENV: "staging" },
+			{ ".env.staging": "BUN_ENV=production\n" },
+			{ P_DEV: "1" },
+		],
+		[
+			"over a blank one",
+			{ NODE_ENV: "production", BUN_ENV: "" },
+			{ ".env": "BUN_ENV=production\n" },
+			{ P_DEV: "1", P_PROD: "1" },
+		],
+		["alone", {}, { ".env": "BUN_ENV=production\n" }, { P_DEV: "1" }],
+	];
+	it.each(declared)("stay the project's when it sets BUN_ENV %s", (_label, shell, files, env) => {
+		const { autoload, noEnvFile, child } = load(
+			{ ".env.development": "P_DEV=1\n", ".env.production": "P_PROD=1\n", ...files },
+			shell,
+		);
+		expect(noEnvFile).toEqual({ env, credentials: [], passedOn: {} });
+		expect(child).toEqual(noEnvFile);
+		expect(autoload.env).toEqual(env);
 	});
 
 	it("do not stop GJC when the file declares __proto__", () => {

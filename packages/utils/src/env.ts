@@ -17,6 +17,7 @@ import {
 	projectEnvSnapshot,
 	readProjectEnv,
 	recordUserInstalledEnv,
+	startupBunEnv,
 	TMUX_LAUNCH_PROJECT_ENV,
 } from "./env-file";
 
@@ -548,6 +549,18 @@ export function withoutUserFileEnv(env: Record<string, string | undefined>): Rec
 	for (const name of Object.keys(kept)) {
 		if (kept[name] !== undefined && userFileEnv.get(canonicalEnvKey(name)) === kept[name]) delete kept[name];
 	}
+	return kept;
+}
+
+/**
+ * The environment for a gjc child that loads the same project `.env` files again. Its `BUN_ENV`
+ * is the one this process started with. With one that a project file set, the child would select
+ * other files than this process did, and take the values from this one's for exported ones.
+ */
+export function sameProjectChildEnv(): Record<string, string | undefined> {
+	const kept = withoutUserFileEnv(process.env);
+	for (const name of Object.keys(kept)) if (canonicalEnvKey(name) === "BUN_ENV") delete kept[name];
+	if (startupBunEnv !== undefined) kept.BUN_ENV = startupBunEnv;
 	return kept;
 }
 

@@ -444,7 +444,7 @@ interface DotenvLayers {
 
 // Taken before `env.ts` installs dotenv values, any of which can assign these names afterward.
 // Through `Bun.env`: `bun build --compile` replaces `process.env.BUN_ENV` with a constant.
-const startupBunEnv = Bun.env.BUN_ENV;
+export const startupBunEnv = Bun.env.BUN_ENV;
 const startupNodeEnv = process.env.NODE_ENV;
 
 /**

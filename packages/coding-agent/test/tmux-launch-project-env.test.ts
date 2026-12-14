@@ -202,6 +202,22 @@ describe.skipIf(!tmux || !tmuxCanStart)("the tmux server that a terminal gjc sta
 		60_000,
 	);
 
+	// The supervisor in the pane and its child would select different files.
+	it.skipIf(process.platform !== "darwin")(
+		"does not take a project's key for the user's when the project sets BUN_ENV",
+		async () => {
+			const { project, start } = await setup({ NODE_ENV: "staging" });
+			const cwd = await project("a", {});
+			await fs.writeFile(path.join(cwd, ".env.staging"), dotenv({ BUN_ENV: "production" }));
+			await fs.writeFile(path.join(cwd, ".env.development"), dotenv({ OPENAI_API_KEY: "project-key" }));
+			const seen = await start(cwd, ["launch", "--tmux"]);
+			expect(seen.loaded).toMatchObject({ OPENAI_API_KEY: "project-key", BUN_ENV: "production" });
+			expect(seen.credential).toBeNull();
+			expect(probed(seen.passedOn)).toEqual({});
+		},
+		60_000,
+	);
+
 	it("keeps a restriction, and finds a server that only the project's .env selects", async () => {
 		const { env, project, root, server, start } = await setup({ TMUX_TMPDIR: "" });
 		const socketDir = path.join(root, "own");

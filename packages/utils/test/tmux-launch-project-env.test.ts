@@ -127,10 +127,10 @@ describe("a project mode in a tmux worktree session", () => {
 		] as const)
 			for (const [name, content] of Object.entries(files)) fs.writeFileSync(path.join(dir, name), content);
 		const script = `
-			import { $credentialEnv, withoutUserFileEnv } from "${SRC}/env";
+			import { $credentialEnv, sameProjectChildEnv } from "${SRC}/env";
 			import { gjcChildInheritedEnv } from "${SRC}/shell-config";
 			console.log(JSON.stringify({
-				env: withoutUserFileEnv(process.env),
+				env: sameProjectChildEnv(),
 				credential: $credentialEnv("OPENAI_API_KEY") ?? null,
 				passedOn: "OPENAI_API_KEY" in gjcChildInheritedEnv(),
 			}));`;
