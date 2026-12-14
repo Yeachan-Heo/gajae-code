@@ -1265,8 +1265,7 @@ export async function generateHandoff(
 	);
 
 	if (response.stopReason === "error") {
-		const Failure = isSummarizationRefusalResponse(response) ? SummarizationRefusedError : SummarizationProviderError;
-		throw new Failure("Handoff generation", response);
+		throw new SummarizationProviderError("Handoff generation", response);
 	}
 
 	return response.content

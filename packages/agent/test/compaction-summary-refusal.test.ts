@@ -211,24 +211,24 @@ describe("split-turn summaries settle before compact() surfaces a refusal (#8204
 			if (isTurnPrefixCall(context) === refuseTurnPrefix) {
 				return refusalResponse(REFUSAL, "provider_safety_stop") as never;
 			}
-			return (await new Promise<AssistantMessage>((resolve, reject) => {
-				sibling.settle = () => {
-					sibling.settled = true;
-					if (siblingRejects) {
-						reject(new DOMException("The operation was aborted.", "AbortError"));
-					} else {
-						resolve({ ...refusalResponse(undefined), stopReason: "aborted" });
-					}
-				};
-				options?.signal?.addEventListener(
-					"abort",
-					() => {
-						sibling.signalAborted = true;
-						setTimeout(() => sibling.settle(), 5);
-					},
-					{ once: true },
-				);
-			})) as never;
+			const { promise, resolve, reject } = Promise.withResolvers<AssistantMessage>();
+			sibling.settle = () => {
+				sibling.settled = true;
+				if (siblingRejects) {
+					reject(new DOMException("The operation was aborted.", "AbortError"));
+				} else {
+					resolve({ ...refusalResponse(undefined), stopReason: "aborted" });
+				}
+			};
+			options?.signal?.addEventListener(
+				"abort",
+				() => {
+					sibling.signalAborted = true;
+					setTimeout(() => sibling.settle(), 5);
+				},
+				{ once: true },
+			);
+			return (await promise) as never;
 		});
 		return sibling;
 	}
@@ -268,19 +268,18 @@ describe("split-turn summaries settle before compact() surfaces a refusal (#8204
 
 	it("still forwards the caller's abort to both concurrent summary calls", async () => {
 		const seen: boolean[] = [];
-		vi.spyOn(ai, "completeSimple").mockImplementation(
-			async (_model, _context, options) =>
-				(await new Promise<AssistantMessage>(resolve => {
-					options?.signal?.addEventListener(
-						"abort",
-						() => {
-							seen.push(true);
-							resolve({ ...refusalResponse(undefined), stopReason: "aborted" });
-						},
-						{ once: true },
-					);
-				})) as never,
-		);
+		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, _context, options) => {
+			const { promise, resolve } = Promise.withResolvers<AssistantMessage>();
+			options?.signal?.addEventListener(
+				"abort",
+				() => {
+					seen.push(true);
+					resolve({ ...refusalResponse(undefined), stopReason: "aborted" });
+				},
+				{ once: true },
+			);
+			return (await promise) as never;
+		});
 		const caller = new AbortController();
 
 		const pending = compact(splitTurnPreparation(), MODEL, "k", undefined, caller.signal).catch(() => undefined);
@@ -293,14 +292,14 @@ describe("split-turn summaries settle before compact() surfaces a refusal (#8204
 });
 
 describe("calls without a compaction candidate chain keep their error shapes (#8204)", () => {
-	it("generateHandoff keeps a plain error on refusal", async () => {
+	it("generateHandoff keeps a provider error on refusal", async () => {
 		mockResponse(refusalResponse("Refusal (no details provided)", "provider_safety_stop"));
 
 		const error = await caught(
 			generateHandoff([userMessage("hello")], MODEL, "k", { systemPrompt: ["sys"], tools: [] }),
 		);
 
-		expect(error.name).toBe("Error");
+		expect(error.name).toBe("SummarizationProviderError");
 		expect(error.message).toContain("Handoff generation failed");
 	});
 
