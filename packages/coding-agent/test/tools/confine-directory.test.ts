@@ -80,6 +80,19 @@ describe("confined directory read", () => {
 		},
 	);
 
+	it("resolves a missing path by suffix only through the sandboxed worker", async () => {
+		const { root, read } = await fixture();
+		const confined = () =>
+			runWithWorkspaceConfine(WorkspaceConfinement.forRoot(root), () =>
+				read.execute("suffix-read", { path: "child.txt" }),
+			).then(text, error => String(error));
+		if (process.platform === "darwin") expect(await confined()).toContain("nested file");
+		vi.spyOn(sandbox, "sandboxExecAvailable").mockReturnValue(false);
+		const refused = await confined();
+		expect(refused).toContain("not found");
+		expect(refused).not.toContain("nested file");
+	});
+
 	it.skipIf(process.platform !== "darwin")(
 		"does not list an outside tree when the directory is swapped for a symlink after its path check",
 		async () => {

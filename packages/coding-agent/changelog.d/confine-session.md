@@ -11,7 +11,7 @@
 - The welcome screen's recent sessions skip a v6 transcript whose header lacks the confined scope, as listing and resume already do.
 - Resolving a write conflict in a confined session, one at a time or all at once with `conflict://*`, re-checks and reads the target through the confined path.
 - Confined sessions disable automatic project context discovery and language servers, including project plugins.
-- Confined directory reads, `search`, `find`, `ast_grep`, and `ast_edit` require the sandboxed walk worker and are unavailable without it.
+- Confined directory reads, `search`, `find`, `ast_grep`, and `ast_edit` require the sandboxed walk worker and are unavailable without it. A confined `read` of a missing path looks for a suffix match only through that worker.
 - `--confine --resume <id>` keeps the session confined when session memory is enabled or auto.
 - A rejected opposite-scope `--resume <path>` no longer rewrites the transcript before it is refused.
 - Autorouted task children of a confined session start instead of failing on the confinement guard.

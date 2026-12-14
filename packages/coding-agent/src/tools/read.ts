@@ -44,7 +44,7 @@ import { ImageInputTooLargeError, loadImageInput } from "../utils/image-loading"
 import { convertBufferWithMarkit, convertFileWithMarkit } from "../utils/markit";
 import { buildDirectoryTree, type DirectoryTree } from "../workspace-tree";
 import { type ArchiveReader, openArchive, parseArchivePathCandidates } from "./archive-reader";
-import { confinedDirectoryTree } from "./confine-walk";
+import { confinedDirectoryTree, confinedGlob } from "./confine-walk";
 import {
 	type ConflictEntry,
 	type ConflictScope,
@@ -1152,7 +1152,11 @@ async function findUniqueSuffixMatch(
 	const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 
 	let matches: string[];
-	const { glob } = await nativeRead();
+	// A confined session walks in the sandboxed worker, like `find`, and fails closed without it.
+	const confinedRoot = getActiveWorkspaceConfinement()?.root;
+	const glob: NativeReadBindings["glob"] = confinedRoot
+		? options => confinedGlob(confinedRoot, options)
+		: (await nativeRead()).glob;
 	try {
 		const result = await untilAborted(combinedSignal, () =>
 			glob({
