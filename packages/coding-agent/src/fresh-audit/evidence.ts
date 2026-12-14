@@ -1905,8 +1905,13 @@ const WITHHELD_CWD = "[workspace withheld]";
 export function workspaceSafeToCopy(bundle: FreshAuditEvidenceBundle, redact: FreshAuditRedactor): boolean {
 	const workspace = bundle.workspace;
 	if (!redact.withholdWorkspace) {
+		// Diagnostics have no truncation marker. Their cut can move back by up
+		// to 28 characters to avoid splitting a 29-character secret placeholder.
+		if (workspace?.kind === "git_error") return workspace.message.length < MAX_RESULT_CHARS - 28;
 		if (workspace?.kind !== "git") return true;
 		return (
+			!workspace.statusTruncatedChars &&
+			!workspace.diffTruncatedChars &&
 			redactStatus(workspace.status, redact) === workspace.status &&
 			redactUnifiedDiff(workspace.diff, redact) === workspace.diff
 		);

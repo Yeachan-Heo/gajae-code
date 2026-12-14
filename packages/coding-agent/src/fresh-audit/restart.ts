@@ -10,7 +10,6 @@ import { listActiveSkills, readVisibleSkillActiveStateWithStatus } from "../skil
 
 import {
 	assertFreshAuditSessionIdentity,
-	assertNestedJsonMasked,
 	captureFreshAuditSessionIdentity,
 	checkedRedactor,
 	durableSessionId,
@@ -379,30 +378,41 @@ function assertCopySafe(session: AgentSession, record: FreshAuditRecord): void {
 			"The saved audit is incompatible with current secret masking. Run /fresh-audit again before restarting.",
 		);
 	};
-	const bounded = mask.createGitRedactor();
+	const bounded = checkedRedactor(mask.createGitRedactor());
 	// Never run unbounded user regexes on an old Git snapshot. Fresh audits
 	// with such rules withhold both the workspace and its directory.
 	if (!workspaceSafeToCopy(record.bundle, bounded)) refuse();
-	// Both individual fields and serialized objects can lose a secret's suffix.
-	// The saved prefix cannot prove compatibility with the current policy.
-	if (record.bundle.trace.entries.some(entry => entry.kind === "tool_call" && entry.argumentsTruncated)) {
-		throw new Error("Secret masking cannot verify truncated tool arguments. Restart from this audit refused.");
+	// A saved fragment cannot prove compatibility with the current policy. Ordinary
+	// requests are checked separately against their originals in verifySourceRequests.
+	if (
+		record.bundle.userFocusTruncatedChars ||
+		record.bundle.trace.entries.some(entry =>
+			entry.kind === "tool_call"
+				? entry.argumentsTruncated || entry.result?.truncatedChars
+				: entry.commandTruncatedChars || entry.truncatedChars,
+		)
+	) {
+		throw new Error(
+			"Secret masking cannot verify truncated focus or trace evidence. Restart from this audit refused.",
+		);
 	}
 	if (record.bundle.userRequests.entries.some(request => request.images?.length)) refuse();
-	const redact = bounded.withholdWorkspace ? (text: string) => mask.obfuscate(text) : bounded;
-	function check(value: unknown): void {
+	const transcript = checkedRedactor((text: string) => mask.obfuscate(text));
+	function check(value: unknown, redact: (text: string) => string): void {
 		if (typeof value === "string") {
 			if (redact(value) !== value) refuse();
-			assertNestedJsonMasked(value, redact);
 			return;
 		}
 		if (!value || typeof value !== "object") return;
 		for (const [key, item] of Object.entries(value)) {
-			check(key);
-			check(item);
+			check(key, redact);
+			if (value === record.bundle && (key === "workspace" || key === "cwd")) {
+				// The stricter Git rules are for decorated repository data, not transcript text.
+				if (!bounded.withholdWorkspace) check(item, bounded);
+			} else check(item, redact);
 		}
 	}
-	check(record);
+	check(record, transcript);
 	// The original yield is itself a JSON string independent of the rendered verdict.
 	let output: unknown;
 	try {
@@ -410,7 +420,7 @@ function assertCopySafe(session: AgentSession, record: FreshAuditRecord): void {
 	} catch {
 		refuse();
 	}
-	check(output);
+	check(output, transcript);
 }
 
 /** Sessions with a restart in flight: a second call would join the same switch and seed it twice. */

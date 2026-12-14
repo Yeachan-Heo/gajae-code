@@ -3344,6 +3344,154 @@ describe("fresh-audit publication and sharing", () => {
 		expect(await sdkModule.restartFromAuditArtifact(session, selected.artifact)).toBeDefined();
 	});
 
+	it("restarts with nested verification under an unchanged anchored transcript policy", async () => {
+		const { session, sessionManager } = ctx;
+		const goal = "Keep Requests visible in the public chart";
+		const entries = [{ type: "regex" as const, content: "^Requests$" }];
+		let mask = new SecretObfuscator(entries, randomBytes(32));
+		Object.defineProperty(session, "secretObfuscator", { get: () => mask, configurable: true });
+		await session.prompt(goal);
+		const source = sessionManager.getSessionId();
+		const audit = await runFreshAudit(session, { focus: "Requests" });
+		expect(audit.record.bundle.userFocus).toBe(mask.obfuscate("Requests"));
+		expect(audit.record.bundle.userFocus).not.toBe("Requests");
+		expect(audit.record.bundle.userRequests.entries[0]?.text).toBe(goal);
+		// Reconstruct the same policy without retaining the first process's learned regex matches.
+		mask = new SecretObfuscator(entries, randomBytes(32));
+		const restarted = await sdkModule.restartFromAuditArtifact(session, audit.artifact);
+		expect(restarted?.previousSessionId).toBe(source);
+		expect(JSON.stringify(restartSeeds(session))).toContain(goal);
+	});
+
+	it.each([
+		"focus",
+		"tool result",
+		"command",
+		"command output",
+		"intact control",
+	] as const)("checks nested restart privacy after enabling masking (%s)", async field => {
+		const { session, sessionManager } = ctx;
+		const prefix = "BoundaryCanary";
+		const secret = `${prefix}-SecretSuffix`;
+		await submit();
+		const focus = field === "focus" ? "x".repeat(3985) + secret : "Review the public chart";
+		const largeOutput = "x".repeat(985) + secret + "y".repeat(800);
+		if (field === "tool result") {
+			sessionManager.appendMessage(assistantWithTool());
+			sessionManager.appendMessage({
+				role: "toolResult",
+				toolCallId: "call-1",
+				toolName: "bash",
+				content: [{ type: "text", text: largeOutput }],
+				isError: false,
+				timestamp: Date.now(),
+			});
+		} else if (field !== "focus") {
+			sessionManager.appendMessage({
+				role: "bashExecution",
+				command: field === "command" ? "x".repeat(1319) + secret + "y".repeat(800) : "echo public",
+				output: field === "command output" ? largeOutput : "Public output",
+				exitCode: 0,
+				cancelled: false,
+				truncated: false,
+				timestamp: Date.now(),
+			});
+		}
+		const source = sessionManager.getSessionId();
+		const audit = await runFreshAudit(session, { focus });
+		const saved = await readArtifact(session, audit.artifact);
+		expect(saved).not.toContain(secret);
+		if (field !== "intact control") {
+			expect(saved).toContain(prefix);
+			expect(saved).toMatch(/"(?:userFocusT|commandT|t)runcatedChars": [1-9]/);
+		}
+		Object.defineProperty(session, "secretObfuscator", {
+			value: new SecretObfuscator([{ type: "plain", content: secret }], randomBytes(32)),
+			configurable: true,
+		});
+		const restarted = sdkModule.restartFromAuditArtifact(session, audit.artifact);
+		if (field === "intact control") {
+			expect((await restarted)?.previousSessionId).toBe(source);
+		} else {
+			await expect(restarted).rejects.toThrow(/masking/i);
+			expect(sessionManager.getSessionId()).toBe(source);
+			expect(restartSeeds(session)).toEqual([]);
+		}
+	});
+
+	it.each(["status", "diff"] as const)("refuses clipped Git %s under nested restart verification", async field => {
+		const { session, sessionManager } = ctx;
+		const cwd = sessionManager.getCwd();
+		if (!gitVersionAtLeastInertRead(runTestGit(cwd, "--version"))) return;
+		runTestGit(cwd, "init", "-q", "--template=");
+		const secret = "BoundaryCanary-SecretSuffix";
+		if (field === "status") {
+			await Bun.write(path.join(cwd, ".git/info/exclude"), "/*\n!/a-*.txt\n!/z-*.txt\n");
+			for (let i = 0; i < 98; i++) {
+				// Each porcelain line is 204 characters, so the last path crosses the 20,000-character bound.
+				await Bun.write(path.join(cwd, `a-${String(i).padStart(3, "0")}-${"a".repeat(190)}.txt`), "fixture");
+			}
+			await Bun.write(path.join(cwd, `z-${secret}.txt`), "fixture");
+		} else {
+			const file = path.join(cwd, "fixture.txt");
+			await Bun.write(file, `${secret}\n`);
+			runTestGit(cwd, "add", "-f", "--", "fixture.txt");
+			const headerLength = runTestGit(cwd, "diff", "--cached", "--", "fixture.txt").indexOf(secret);
+			expect(headerLength).toBeGreaterThan(0);
+			await Bun.write(file, `${"x".repeat(60_000 - headerLength - 8)}${secret}\n`);
+			runTestGit(cwd, "add", "-f", "--", "fixture.txt");
+		}
+		await submit();
+		const audit = await runFreshAudit(session);
+		const workspace = audit.record.bundle.workspace;
+		if (workspace?.kind !== "git") throw new Error("missing Git evidence");
+		expect(workspace[`${field}TruncatedChars`]).toBeGreaterThan(0);
+		expect(workspace[field].endsWith(field === "status" ? "?? z-Bou" : secret.slice(0, 8))).toBe(true);
+		Object.defineProperty(session, "secretObfuscator", {
+			value: new SecretObfuscator([{ type: "plain", content: secret }], randomBytes(32)),
+			configurable: true,
+		});
+		const source = sessionManager.getSessionId();
+		await expect(sdkModule.restartFromAuditArtifact(session, audit.artifact)).rejects.toThrow(/masking/i);
+		expect(sessionManager.getSessionId()).toBe(source);
+	});
+
+	it.each([
+		"anchored fragment",
+		"nested JSON",
+		"unrelated",
+	] as const)("preserves nested Git patch checks on restart (%s)", async policy => {
+		const { session, sessionManager } = ctx;
+		const cwd = sessionManager.getCwd();
+		if (!gitVersionAtLeastInertRead(runTestGit(cwd, "--version"))) return;
+		runTestGit(cwd, "init", "-q", "--template=");
+		const secret = 'Git"Quote\\Canary8474';
+		const content = policy === "anchored fragment" ? "A decorated GitOnly value" : JSON.stringify({ value: secret });
+		await Bun.write(path.join(cwd, "encoded.json"), `${content}\n`);
+		runTestGit(cwd, "add", "-f", "--", "encoded.json");
+		await submit();
+		const audit = await runFreshAudit(session);
+		const workspace = audit.record.bundle.workspace;
+		if (workspace?.kind !== "git") throw new Error("missing Git evidence");
+		expect(workspace.diff).toContain(`+${content}`);
+		const entry =
+			policy === "anchored fragment"
+				? { type: "regex" as const, content: "^GitOnly$" }
+				: { type: "plain" as const, content: policy === "unrelated" ? "UnrelatedCanary" : secret };
+		Object.defineProperty(session, "secretObfuscator", {
+			value: new SecretObfuscator([entry], randomBytes(32)),
+			configurable: true,
+		});
+		const source = sessionManager.getSessionId();
+		const restarted = sdkModule.restartFromAuditArtifact(session, audit.artifact);
+		if (policy === "unrelated") {
+			expect((await restarted)?.previousSessionId).toBe(source);
+		} else {
+			await expect(restarted).rejects.toThrow(/masking/i);
+			expect(sessionManager.getSessionId()).toBe(source);
+		}
+	});
+
 	it("checks nested JSON inside a masked Git patch", async () => {
 		const { session } = ctx;
 		const cwd = session.sessionManager.getCwd();

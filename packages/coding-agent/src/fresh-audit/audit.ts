@@ -687,7 +687,7 @@ export function checkedRedactor<T extends (text: string) => string>(redact: T) {
 
 /** Decode for inspection only. A clipped field or an escaped fragment in prose
  * can contain a complete secret without either of its JSON delimiters. */
-export function assertNestedJsonMasked(text: string, redact: (text: string) => string): void {
+function assertNestedJsonMasked(text: string, redact: (text: string) => string): void {
 	const jsonEscape = /\\(?:["\\/bfnrt]|u[\da-fA-F]{4})/g;
 	for (let depth = 0; ; depth++) {
 		checkJsonTokens(text, redact);
