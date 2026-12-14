@@ -28,8 +28,10 @@ import { invalidateFsScanAfterWrite } from "./fs-cache-invalidation";
 import { type OutputMeta, outputMeta } from "./output-meta";
 import {
 	assertRealpathInsideActiveWorkspace,
+	existsInsideActiveWorkspace,
 	formatPathRelativeToCwd,
 	getActiveWorkspaceConfinement,
+	pathKindInsideActiveWorkspace,
 	readFileBytesInsideActiveWorkspace,
 	readFileTextInsideActiveWorkspace,
 } from "./path-utils";
@@ -111,11 +113,6 @@ interface ResolvedSqliteWritePath {
 	table: string;
 	key?: string;
 	exists: boolean;
-}
-
-function isArchivePathNotFound(error: unknown): boolean {
-	if (isEnoent(error)) return true;
-	return typeof error === "object" && error !== null && "code" in error && error.code === "ENOTDIR";
 }
 
 function normalizeArchiveWriteSubPath(rawPath: string): string {
@@ -256,23 +253,13 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		for (const candidate of candidates) {
 			const absolutePath = resolvePlanPath(this.session, candidate.archivePath);
 			await assertRealpathInsideActiveWorkspace(absolutePath);
-			try {
-				const stat = await Bun.file(absolutePath).stat();
-				if (stat.isDirectory()) {
-					continue;
-				}
-
-				return {
-					absolutePath,
-					archivePath: candidate.archivePath,
-					archiveSubPath: normalizeArchiveWriteSubPath(candidate.subPath),
-					exists: true,
-				};
-			} catch (error) {
-				if (!isArchivePathNotFound(error)) {
-					throw error;
-				}
-			}
+			if ((await pathKindInsideActiveWorkspace(absolutePath)) !== "file") continue;
+			return {
+				absolutePath,
+				archivePath: candidate.archivePath,
+				archiveSubPath: normalizeArchiveWriteSubPath(candidate.subPath),
+				exists: true,
+			};
 		}
 
 		return fallback;
@@ -374,28 +361,19 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			const target = parseSqliteWriteTarget(candidate.subPath, candidate.queryString);
 			const absolutePath = resolvePlanPath(this.session, candidate.sqlitePath);
 			await assertRealpathInsideActiveWorkspace(absolutePath);
-			try {
-				const stat = await Bun.file(absolutePath).stat();
-				if (stat.isDirectory()) {
-					continue;
-				}
-				if (!(await isSqliteFile(absolutePath))) {
-					sawExistingNonSqlite = true;
-					continue;
-				}
-
-				return {
-					absolutePath,
-					sqlitePath: candidate.sqlitePath,
-					table: target.table,
-					key: target.key,
-					exists: true,
-				};
-			} catch (error) {
-				if (!isArchivePathNotFound(error)) {
-					throw error;
-				}
+			if ((await pathKindInsideActiveWorkspace(absolutePath)) !== "file") continue;
+			if (!(await isSqliteFile(absolutePath))) {
+				sawExistingNonSqlite = true;
+				continue;
 			}
+
+			return {
+				absolutePath,
+				sqlitePath: candidate.sqlitePath,
+				table: target.table,
+				key: target.key,
+				exists: true,
+			};
 		}
 
 		if (sawExistingNonSqlite) {
@@ -507,14 +485,14 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 	): Promise<AgentToolResult<WriteToolDetails>> {
 		const absolutePath = entry.absolutePath;
 		enforcePlanModeWrite(this.session, absolutePath, { op: "update" });
-		if (!(await fs.exists(absolutePath))) {
+		// The conflict was registered by an earlier call; the path may have been
+		// swapped since. Re-check it before the existence check, so an outside target
+		// fails the same way whether or not it exists, and read through the confined
+		// helper, whose writethrough counterpart publishes through the same pinned walk.
+		await assertRealpathInsideActiveWorkspace(absolutePath);
+		if (!(await existsInsideActiveWorkspace(absolutePath, fs.exists))) {
 			throw new ToolError(`Conflict #${entry.id} target '${entry.displayPath}' no longer exists.`);
 		}
-
-		// The conflict was registered by an earlier call; the path may have been
-		// swapped since. Re-check it here and read through the confined helper,
-		// whose writethrough counterpart publishes through the same pinned walk.
-		await assertRealpathInsideActiveWorkspace(absolutePath);
 		const expanded = expandContentTokens(replacementContent, entry);
 		const originalText = await readFileTextInsideActiveWorkspace(absolutePath);
 		const newContent = spliceConflict(originalText, entry, expanded);
@@ -609,20 +587,21 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 
 		for (const [absolutePath, fileEntries] of byFile) {
 			const sample = fileEntries[0]!;
-			if (!(await fs.exists(absolutePath))) {
-				failedFiles.push({
-					displayPath: sample.displayPath,
-					count: fileEntries.length,
-					error: "file no longer exists",
-				});
-				continue;
-			}
-
 			fileEntries.sort((a, b) => b.startLine - a.startLine);
 
 			let text: string;
 			try {
+				// The path check runs first, so a target swapped for an outside symlink fails with
+				// the same message whether or not the outside path exists.
 				await assertRealpathInsideActiveWorkspace(absolutePath);
+				if (!(await existsInsideActiveWorkspace(absolutePath, fs.exists))) {
+					failedFiles.push({
+						displayPath: sample.displayPath,
+						count: fileEntries.length,
+						error: "file no longer exists",
+					});
+					continue;
+				}
 				text = await readFileTextInsideActiveWorkspace(absolutePath);
 				for (const entry of fileEntries) {
 					const expanded = expandContentTokens(replacementContent, entry);
@@ -754,7 +733,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			const batchRequest = getLspBatchRequest(context?.toolCall);
 
 			// Check if file exists and is auto-generated before overwriting
-			if (await fs.exists(absolutePath)) {
+			if (await existsInsideActiveWorkspace(absolutePath, fs.exists)) {
 				await assertEditableFile(absolutePath, path, this.session.settings);
 			}
 

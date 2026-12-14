@@ -79,6 +79,49 @@ export async function peekFileInsideActiveWorkspace<T>(
 	}
 }
 
+/** What a path names: a file (anything that is not a directory), a directory, or nothing. */
+export type WorkspacePathKind = "file" | "directory" | "missing";
+
+function isMissingPathError(error: unknown): boolean {
+	return isEnoent(error) || (error as NodeJS.ErrnoException | undefined)?.code === "ENOTDIR";
+}
+
+async function confinedPathKind(confinement: WorkspaceConfinement, absolutePath: string): Promise<WorkspacePathKind> {
+	try {
+		await (await confinement.openFile(absolutePath)).close();
+		return "file";
+	} catch (error) {
+		if (isMissingPathError(error)) return "missing";
+		if ((error as NodeJS.ErrnoException).code === "EISDIR") return "directory";
+		throw error;
+	}
+}
+
+/** Look up what a path names; confined sessions look it up through the pinned walk. */
+export async function pathKindInsideActiveWorkspace(absolutePath: string): Promise<WorkspacePathKind> {
+	const confinement = activeConfinement.getStore();
+	if (confinement) return confinedPathKind(confinement, absolutePath);
+	try {
+		return (await fs.promises.stat(absolutePath)).isDirectory() ? "directory" : "file";
+	} catch (error) {
+		if (isMissingPathError(error)) return "missing";
+		throw error;
+	}
+}
+
+/**
+ * Whether a path exists. A confined session looks it up through the pinned walk (a
+ * directory counts as existing); an ordinary session keeps the caller's own check.
+ */
+export async function existsInsideActiveWorkspace(
+	absolutePath: string,
+	unconfinedExists: (absolutePath: string) => Promise<boolean>,
+): Promise<boolean> {
+	const confinement = activeConfinement.getStore();
+	if (!confinement) return unconfinedExists(absolutePath);
+	return (await confinedPathKind(confinement, absolutePath)) !== "missing";
+}
+
 /** Read a file's bytes; confined sessions read through the pinned walk. */
 export async function readFileBytesInsideActiveWorkspace(absolutePath: string): Promise<Uint8Array> {
 	const confinement = activeConfinement.getStore();

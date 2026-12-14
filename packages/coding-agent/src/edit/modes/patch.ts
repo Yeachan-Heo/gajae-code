@@ -28,10 +28,12 @@ import {
 import { outputMeta } from "../../tools/output-meta";
 import {
 	assertRealpathInsideActiveWorkspace,
+	existsInsideActiveWorkspace,
 	mkdirInsideActiveWorkspace,
 	readFileBytesInsideActiveWorkspace,
 	resolveToCwd,
 	unlinkInsideActiveWorkspace,
+	writeFileTextInsideActiveWorkspace,
 } from "../../tools/path-utils";
 import { enforcePlanModeWrite, resolvePlanPath } from "../../tools/plan-mode-guard";
 import { ToolError } from "../../tools/tool-errors";
@@ -108,22 +110,22 @@ export interface ApplyPatchOptions {
 /** Default filesystem implementation using Bun APIs */
 export const defaultFileSystem: FileSystem = {
 	async exists(path: string): Promise<boolean> {
-		return Bun.file(path).exists();
+		return existsInsideActiveWorkspace(path, candidate => Bun.file(candidate).exists());
 	},
 	async read(path: string): Promise<string> {
 		return readEditFileText(path, path);
 	},
 	async readBinary(path: string): Promise<Uint8Array> {
-		return fs.promises.readFile(path);
+		return readFileBytesInsideActiveWorkspace(path);
 	},
 	async write(path: string, content: string): Promise<void> {
-		await Bun.write(path, await serializeEditFileText(path, path, content));
+		await writeFileTextInsideActiveWorkspace(path, await serializeEditFileText(path, path, content));
 	},
 	async delete(path: string): Promise<void> {
-		await fs.promises.unlink(path);
+		await unlinkInsideActiveWorkspace(path);
 	},
 	async mkdir(path: string): Promise<void> {
-		await fs.promises.mkdir(path, { recursive: true });
+		await mkdirInsideActiveWorkspace(path);
 	},
 };
 
@@ -580,7 +582,7 @@ class LspFileSystem implements FileSystem {
 	}
 
 	async exists(path: string): Promise<boolean> {
-		return this.#getFile(path).exists();
+		return existsInsideActiveWorkspace(path, candidate => this.#getFile(candidate).exists());
 	}
 
 	async read(path: string): Promise<string> {
@@ -688,7 +690,7 @@ export async function executePatchSingle(
 	let preEditContent: Uint8Array | undefined;
 	if (op === "update") {
 		try {
-			preEditContent = await fs.promises.readFile(resolvedPath);
+			preEditContent = await readFileBytesInsideActiveWorkspace(resolvedPath);
 		} catch (err) {
 			if (!isEnoent(err)) throw err;
 		}
@@ -726,7 +728,7 @@ export async function executePatchSingle(
 	) {
 		let postEditContent: Uint8Array | undefined;
 		try {
-			postEditContent = await fs.promises.readFile(resolvedPath);
+			postEditContent = await readFileBytesInsideActiveWorkspace(resolvedPath);
 		} catch (err) {
 			if (!isEnoent(err)) throw err;
 		}
