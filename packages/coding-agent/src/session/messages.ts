@@ -131,7 +131,7 @@ export function createSkillPromptEnvelope(
 }
 
 /** @internal A rewritten TUI command still dispatches a skill turn. */
-export function isSkillPromptEnvelope(message: object): boolean {
+export function hasDispatchedSkillIdentity(message: object): boolean {
 	return skillPromptProvenance.has(message);
 }
 

@@ -585,9 +585,9 @@ import {
 	createPreAdmissionArtifactSpillPreview,
 	createSkillPromptEnvelope,
 	type FileMentionMessage,
+	hasDispatchedSkillIdentity,
 	hasSkillImageLabels,
 	isExplicitUserSkillPrompt,
-	isSkillPromptEnvelope,
 	type PythonExecutionMessage,
 	prepareSkillPromptDetailsForPersistence,
 	readPendingDisplayTag,
@@ -19694,7 +19694,7 @@ export class AgentSession {
 					skillTurnCompleted = true;
 					// Run acceptance released admission. Start the reminder before yielding
 					// to skill cleanup, where a successor could replace the last assistant turn.
-					if (options?.promptPrelude?.enforcePlanModeDecision ?? isSkillPromptEnvelope(message)) {
+					if (options?.promptPrelude?.enforcePlanModeDecision ?? hasDispatchedSkillIdentity(message)) {
 						this.#throwLatchedAppendRejection(undefined);
 						await this.#enforcePlanModeToolDecision();
 					}
