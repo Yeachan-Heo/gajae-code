@@ -158,6 +158,11 @@ const CURRENT_WRITERS: Record<string, Writer> = {
 	rewriteEntries: m => m.rewriteEntries(),
 	_persist: { setup: (m, { first }) => m.getEntry(first), run: (m, _context, entry) => m._persist(entry as never) },
 	appendCustomMessageEntry: m => m.appendCustomMessageEntry("inventory", "content", true),
+	appendIrcObservationDurably: m =>
+		m.appendIrcObservationDurably(
+			{ role: "custom", customType: "irc:incoming", content: "observed", display: true, timestamp: Date.now() },
+			"inventory-observation",
+		),
 	appendMCPToolSelection: m => m.appendMCPToolSelection([]),
 	appendDiscoveredBuiltinToolSelection: m => m.appendDiscoveredBuiltinToolSelection([]),
 	appendTtsrInjection: m => m.appendTtsrInjection(["rule"]),
