@@ -441,7 +441,10 @@ function checkJsonTokens(text: string, redact: (text: string) => string): void {
 		}
 		// A complete encoded document retains its boundaries inside a prose
 		// wrapper. Its interior is inspected on the next decode pass.
-		if (structured || isCompleteJsonDocument(decoded)) start = end;
+		if (structured) start = end;
+		// In prose the gap between two quoted fields could itself parse as a
+		// document. Its closing quote must remain a possible opening delimiter.
+		else if (isCompleteJsonDocument(decoded)) start = end - 1;
 	}
 }
 

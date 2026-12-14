@@ -322,6 +322,19 @@ type RestartOwner = (
 	identity: FreshAuditTransitionIdentity,
 ) => void;
 
+function blockedRecoveryGuidance(
+	session: AgentSession,
+	previousSessionFile: string,
+	failure?: string,
+): string | undefined {
+	try {
+		session[assertFreshAuditAdmission]();
+	} catch {
+		const reason = failure ? ` (${failure})` : "";
+		return `Recovery could not verify the active session${reason}. Start a new GJC process and verify the previous session before resuming: ${previousSessionFile}`;
+	}
+}
+
 /** Return to the previous session after a failed seed; the description says where the user is left. */
 async function returnToPreviousSession(
 	session: AgentSession,
@@ -348,12 +361,8 @@ async function returnToPreviousSession(
 	} catch (error) {
 		failure = error instanceof Error ? error.message : String(error);
 	}
-	try {
-		session[assertFreshAuditAdmission]();
-	} catch {
-		const reason = failure ? ` (${failure})` : "";
-		return `Recovery could not verify the active session${reason}. Start a new GJC process and verify the previous session before resuming: ${previousSessionFile}`;
-	}
+	const blocked = blockedRecoveryGuidance(session, previousSessionFile, failure);
+	if (blocked) return blocked;
 	if (outcome) {
 		if (!matchesFreshAuditTransitionIdentity(session.sessionManager, outcome.identity))
 			return "The active session changed during recovery.";
@@ -708,7 +717,7 @@ async function restartFromAuditExclusive(
 				);
 			const where =
 				!ownsSuccessor() || session.isStreaming
-					? "The current session was left open."
+					? (blockedRecoveryGuidance(session, previousSessionFile) ?? "The current session was left open.")
 					: await returnToPreviousSession(
 							session,
 							previousSessionFile,

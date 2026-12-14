@@ -650,6 +650,46 @@ describe("/fresh-audit runtime", () => {
 		});
 	});
 
+	it.each([
+		"producer",
+		"restart",
+		"unrelated",
+	])("checks nested encoded values after a JSON-valued gap at %s", async phase => {
+		const { session, sessionManager } = ctx;
+		const focus = '"public" [] "Anchor\\u0043anary8474"';
+		const enable = () =>
+			Object.defineProperty(session, "secretObfuscator", {
+				configurable: true,
+				value: new SecretObfuscator(
+					[
+						{
+							type: "regex",
+							content: phase === "unrelated" ? "^OtherCanary8474$" : "^AnchorCanary8474$",
+							mode: "replace",
+							replacement: "[masked]",
+						},
+					],
+					randomBytes(32),
+				),
+			});
+		const runCritic = vi.fn(recordingRunner().runner);
+		if (phase === "producer") {
+			enable();
+			await expect(runFreshAudit(session, { focus, runCritic })).rejects.toThrow(/masking/i);
+			expect(runCritic).not.toHaveBeenCalled();
+			return;
+		}
+		const audit = await runFreshAudit(session, { focus, runCritic });
+		const source = sessionManager.getSessionId();
+		enable();
+		const restart = restartFromAuditArtifact(session, audit.artifact);
+		if (phase === "unrelated") expect((await restart)?.previousSessionId).toBe(source);
+		else {
+			await expect(restart).rejects.toThrow(/masking/i);
+			expect(sessionManager.getSessionId()).toBe(source);
+		}
+	});
+
 	it("checks nested SDK focus after trimming without changing substring semantics", async () => {
 		const { session } = ctx;
 		const secret = "PaddedFocusCanary8474";

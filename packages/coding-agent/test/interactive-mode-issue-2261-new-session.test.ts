@@ -12,6 +12,8 @@ import { ModelRegistry } from "../src/config/model-registry";
 import type { ExtensionCommandContextActions } from "../src/extensibility/extensions";
 import { runFreshAudit } from "../src/fresh-audit/audit";
 import { sessionStateDir } from "../src/gjc-runtime/session-layout";
+import { loadHindsightConfig } from "../src/hindsight/config";
+import { HindsightSessionState } from "../src/hindsight/state";
 import { planSnapshotHash } from "../src/modes/components/plan-preview-overlay";
 import { BtwController } from "../src/modes/controllers/btw-controller";
 import { CommandController } from "../src/modes/controllers/command-controller";
@@ -339,7 +341,24 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 			// Change the real on-disk candidate after resume admission, but before load.
 			if (sourceChanged) mutateRollbackSource = moveSource;
 			let failedSuccessor: { id: string; file: string | undefined; generation: number } | undefined;
+			let predecessorMemory: HindsightSessionState | undefined;
 			if (initialCleanupFails) {
+				created.session.setActiveModelProfile("predecessor-only", true);
+				created.session.settings.override("memory.backend", "hindsight");
+				predecessorMemory = new HindsightSessionState({
+					sessionId: sourceId,
+					client: {} as never,
+					bankId: "predecessor-bank",
+					config: {
+						...loadHindsightConfig(created.session.settings, {}),
+						autoRecall: false,
+						autoRetain: false,
+						mentalModelsEnabled: false,
+					},
+					session: created.session,
+					missionsSet: new Set(),
+				});
+				created.session.setHindsightSessionState(predecessorMemory);
 				const unregister = created.session.registerToolSessionTransitionCleanup(() => {
 					unregister();
 					failedSuccessor = {
@@ -685,9 +704,11 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 					expect(rebuild).toHaveBeenCalledWith("replace-identity");
 					expect(showError).toHaveBeenCalledWith(expect.stringContaining("the new session was restored"));
 				} else if (vetoesResume) {
-					expect(showError).toHaveBeenCalledWith(
-						expect.stringContaining("Returning to the previous session was cancelled"),
-					);
+					if (!initialCleanupFails) {
+						expect(showError).toHaveBeenCalledWith(
+							expect.stringContaining("Returning to the previous session was cancelled"),
+						);
+					}
 					expect(manager.getSessionIdentityGeneration()).toBe(failedSuccessor.generation);
 					if (initialCleanupFails) {
 						const emitter = created.session.getWorkflowGateEmitter();
@@ -721,6 +742,26 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				expect(widgets()).not.toContain("Source-only widget");
 				if (outcome === "rollback restoration fails") {
 					expect(warning).toHaveBeenCalledWith(expect.stringContaining("Session switch rollback failed"));
+				} else if (initialCleanupFails) {
+					if (!failedSuccessor.file) throw new Error("Fixture did not allocate the uninitialized successor");
+					expect(created.session.getActiveModelProfile()).toBe("predecessor-only");
+					expect(predecessorMemory?.sessionId).toBe(sourceId);
+					const source = await Bun.file(sourceFile).text();
+					const successor = Bun.file(failedSuccessor.file);
+					const successorBefore = (await successor.exists()) ? await successor.text() : undefined;
+					const mock = createMockModel({ handler: { content: ["Unexpected reply"] } });
+					created.session.agent.streamFn = mock.stream;
+					await expect(created.session.prompt("Continue after failed initialization")).rejects.toMatchObject({
+						code: "busy",
+					});
+					await expect(
+						created.session.appendCustomEntryForSession("after-failed-initialization"),
+					).rejects.toMatchObject({ code: "busy" });
+					await created.session.awaitSessionSettlement();
+					expect(mock.calls).toEqual([]);
+					expect(await Bun.file(sourceFile).text()).toBe(source);
+					expect((await successor.exists()) ? await successor.text() : undefined).toBe(successorBefore);
+					expect(showError).toHaveBeenCalledWith(expect.stringContaining("Start a new GJC process"));
 				} else if (outcome === "rollback veto") {
 					if (!failedSuccessor.file) throw new Error("Fixture did not allocate the vetoed successor");
 					const sourceBeforeTurn = await Bun.file(sourceFile).text();
