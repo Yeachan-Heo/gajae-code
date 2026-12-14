@@ -7966,8 +7966,8 @@ describe("openai-codex streaming", () => {
 		expect(requestTurnStates[1]).toBe("turn-state-1");
 	});
 
-	it("retains published tool-call args and errors on timeout without replay", async () => {
-		const partial = createCodexErrorSse([
+	it.each(["request_timeout", "ECONNRESET"])("does not replay published tool-call args on %s", async failure => {
+		const partial = [
 			{
 				type: "response.output_item.added",
 				item: {
@@ -7979,6 +7979,9 @@ describe("openai-codex streaming", () => {
 				},
 			},
 			{ type: "response.function_call_arguments.delta", item_id: "fc_abandoned", delta: '{"abandoned":' },
+		];
+		const timeout = createCodexErrorSse([
+			...partial,
 			{
 				type: "error",
 				code: "request_timeout",
@@ -8012,7 +8015,8 @@ describe("openai-codex streaming", () => {
 		let requestCount = 0;
 		global.fetch = vi.fn(async () => {
 			requestCount += 1;
-			return new Response(requestCount === 1 ? partial : accepted, {
+			if (requestCount === 1 && failure === "ECONNRESET") return createSocketCloseCodexSse(undefined, partial);
+			return new Response(requestCount === 1 ? timeout : accepted, {
 				status: 200,
 				headers: { "content-type": "text/event-stream" },
 			});
