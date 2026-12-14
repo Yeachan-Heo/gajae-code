@@ -1912,16 +1912,16 @@ describe("fresh-audit publication and sharing", () => {
 		expect(JSON.stringify(persisted)).toContain(expectedPromptBody);
 	}
 
-	async function submitTui(text: string, pendingImages: ImageContent[] = [], followUp = false) {
+	async function submitTui(text: string, pendingImages: ImageContent[] = [], followUp = false, session = ctx.session) {
 		const showError = vi.fn();
 		const showWarning = vi.fn();
 		const tui = {
 			editor: { getText: () => text, addToHistory: vi.fn(), setText: vi.fn() },
 			hasActiveBtw: () => false,
 			pendingImages,
-			session: ctx.session,
-			sessionManager: ctx.sessionManager,
-			settings: ctx.session.settings,
+			session,
+			sessionManager: session.sessionManager,
+			settings: session.settings,
 			showError,
 			showWarning,
 			skillCommands: new Map([[`skill:${skill.name}`, skill]]),
@@ -3331,18 +3331,108 @@ describe("fresh-audit publication and sharing", () => {
 		expect(sessionManager.getSessionId()).toBe(source);
 	});
 
-	it.each([true, false])("checks nested JSON clipping controls (original available: %s)", async original => {
+	it("can still restart a nested clipped carried request with masking disabled", async () => {
 		const { session } = ctx;
 		await session.prompt("x".repeat(17000));
 		const audit = await runFreshAudit(session);
-		const selected = original ? audit : await sdkModule.restartFromAuditArtifact(session, audit.artifact);
+		const selected = await sdkModule.restartFromAuditArtifact(session, audit.artifact);
 		if (!selected) throw new Error("missing restart artifact");
-		if (original)
-			Object.defineProperty(session, "secretObfuscator", {
-				value: new SecretObfuscator([{ type: "plain", content: "UnrelatedCanary" }], randomBytes(32)),
-				configurable: true,
-			});
 		expect(await sdkModule.restartFromAuditArtifact(session, selected.artifact)).toBeDefined();
+	});
+
+	it.each([
+		"intact",
+		"clipped",
+		"missing skill spans",
+		"wrapper",
+		"changed before switch",
+		"changed at allocation",
+	] as const)("checks nested prospective restart seeds under a real SDK profile (%s)", async scenario => {
+		const cwd = ctx.tempDir;
+		using profile = TempDir.createSync("@gjc-audit-prospective-seed-");
+		const agentDir = profile.path();
+		const settings = ctx.session.settings.snapshot();
+		settings.set("secrets.enabled", true);
+		const rule = { type: "regex", mode: "replace", replacement: "[masked]" } as const;
+		const unrelated = { ...rule, content: "^UnrelatedProspectiveCanary8474$" };
+		const wrapper = { ...rule, content: "^Restarted from a fresh audit" };
+		const goal = scenario === "clipped" ? "x".repeat(17000) : "Keep the public renderer goal";
+		const skillInvocation = `${skillCommand} ${goal}`;
+		const configured =
+			scenario === "wrapper"
+				? wrapper
+				: scenario === "missing skill spans"
+					? { ...rule, content: `^${skillInvocation}$` }
+					: unrelated;
+		await Bun.write(path.join(agentDir, "secrets.yml"), JSON.stringify([configured]));
+		const { session, sessionManager } = await createLifecycleSession(cwd, settings, undefined, agentDir);
+		try {
+			expect(session.secretObfuscator?.hasSecrets()).toBe(true);
+			if (scenario === "missing skill spans") await submitTui(skillInvocation, [], false, session);
+			else await session.prompt(goal);
+			const audit = await runFreshAudit(session);
+			expect(audit.record.bundle.userRequests.entries[0]?.truncatedChars !== undefined).toBe(scenario === "clipped");
+			if (scenario === "missing skill spans") {
+				expect(audit.record.bundle.userRequests.entries[0]?.text).toBe("[masked]");
+			}
+			const sourceId = sessionManager.getSessionId();
+			const sourceFile = session.sessionFile;
+			const generation = sessionManager.getSessionIdentityGeneration();
+			const entries = auditEntries(session);
+			await sessionManager.flush();
+			const sourceBytes = await sessionFileText(sourceFile);
+			const beforeSwitch = vi.fn(() => {
+				if (scenario === "changed before switch") {
+					// Inject a policy change at the transition hook. SDK profile loading itself is not hot reload.
+					Object.defineProperty(session, "secretObfuscator", { value: createSecretObfuscator([wrapper]) });
+				}
+				return undefined;
+			});
+			beforeNewSession = beforeSwitch;
+			let prospectiveFile: string | undefined;
+			if (scenario === "changed at allocation") {
+				const allocate = ArtifactManager.prototype.allocatePath;
+				vi.spyOn(ArtifactManager.prototype, "allocatePath").mockImplementation(async function (
+					this: ArtifactManager,
+					type,
+				) {
+					const result = await allocate.call(this, type);
+					if (type === "fresh-audit" && sessionManager.getSessionId() !== sourceId) {
+						prospectiveFile = path.join(this.dir, `${result.id}.${type}.log`);
+						const exact = { ...rule, content: `^Fresh-audit record: artifact://${result.id} `, flags: "m" };
+						Object.defineProperty(session, "secretObfuscator", { value: createSecretObfuscator([exact]) });
+					}
+					return result;
+				});
+			}
+			mock.reset();
+			const restart = sdkModule.restartFromAuditArtifact(session, audit.artifact);
+			if (scenario === "intact") {
+				const successor = await restart;
+				expect(successor?.sessionId).toBe(sessionManager.getSessionId());
+				expect(successor?.sessionId).not.toBe(sourceId);
+				expect(restartSeeds(session)).toHaveLength(1);
+				await session.prompt("Check the public chart again");
+				expect(mock.calls).toHaveLength(1);
+				expect(JSON.stringify(mock.calls[0].context.messages)).toContain(goal);
+			} else {
+				await expect(restart).rejects.toThrow(/masking/i);
+				const switchStarted = scenario === "changed before switch" || scenario === "changed at allocation";
+				expect(beforeSwitch).toHaveBeenCalledTimes(switchStarted ? 1 : 0);
+				expect(sessionManager.getSessionId()).toBe(sourceId);
+				if (scenario === "changed at allocation") {
+					if (!prospectiveFile) throw new Error("successor artifact was not reserved");
+					expect(fs.existsSync(prospectiveFile)).toBe(false);
+				} else expect(sessionManager.getSessionIdentityGeneration()).toBe(generation);
+				expect(session.sessionFile).toBe(sourceFile);
+				expect(restartSeeds(session)).toEqual([]);
+				expect(auditEntries(session)).toEqual(entries);
+				expect(await sessionFileText(sourceFile)).toBe(sourceBytes);
+				expect(mock.calls).toHaveLength(0);
+			}
+		} finally {
+			await session.dispose();
+		}
 	});
 
 	it.each([false, true])("checks nested Git evidence after a withheld hunk (new mask: %s)", async changed => {

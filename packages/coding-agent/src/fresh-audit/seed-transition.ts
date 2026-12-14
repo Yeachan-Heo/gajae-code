@@ -6,6 +6,9 @@ export const freshAuditSeedTransition = Symbol("fresh-audit-seed-transition");
 /** Internal receipt from the admitted recovery switch, not a public switchSession option. */
 export const freshAuditRecoveryTransition = Symbol("fresh-audit-recovery-transition");
 
+/** Internal admission check shared by audit dispatch and durable audit publication. */
+export const assertFreshAuditAdmission = Symbol("assert-fresh-audit-admission");
+
 export interface FreshAuditTransitionIdentity {
 	manager: SessionManager;
 	sessionId: string;

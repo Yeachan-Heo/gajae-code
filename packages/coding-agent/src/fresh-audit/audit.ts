@@ -44,6 +44,7 @@ import {
 	redactStrings,
 } from "./evidence";
 import { recordedRestartSeeds } from "./seed-provenance";
+import { assertFreshAuditAdmission } from "./seed-transition";
 import { freshAuditWorkspaceGuard } from "./workspace-guard";
 
 export const FRESH_AUDIT_RECORD_SCHEMA = "gjc.fresh_audit.v1";
@@ -437,6 +438,7 @@ class FreshAuditArtifactStage {
 	#check(): void {
 		assertAuditNotCancelled(this.signal);
 		assertFreshAuditSessionIdentity(this.session, this.identity);
+		this.session[assertFreshAuditAdmission]();
 		this.assertCurrent?.();
 		if (this.#manager && !this.session.sessionManager.isArtifactManagerAuthorized(this.#manager)) {
 			throw new Error("Session artifact continuation is no longer authorized.");
@@ -450,9 +452,11 @@ class FreshAuditArtifactStage {
 			throw new Error(`The ${type} artifact exceeds the session artifact size limit.`);
 		}
 		this.#manager ??= (await this.session.sessionManager.ensureArtifactManager()) ?? undefined;
+		this.#check();
 		const manager = this.#manager;
 		if (!manager) throw new Error("Session artifacts are unavailable; the fresh audit was not persisted.");
 		const { id } = await manager.allocatePath(type);
+		this.#check();
 		this.#artifacts.set(`${id}.${type}.log`, content);
 		return id;
 	}
@@ -515,6 +519,7 @@ export async function runFreshAudit(
 	session: AgentSession,
 	options: RunFreshAuditOptions = {},
 ): Promise<FreshAuditResult> {
+	session[assertFreshAuditAdmission]();
 	if (isFreshAuditRunning(session)) throw new Error("A fresh audit is already running in this session.");
 	if (session.isStreaming) {
 		throw new Error(
@@ -569,6 +574,7 @@ async function runAdmittedFreshAudit(session: AgentSession, options: RunFreshAud
 	const planModeState = session.getPlanModeState();
 	assertAuditNotCancelled(options.signal);
 	assertFreshAuditSessionIdentity(session, identity);
+	session[assertFreshAuditAdmission]();
 	if (attachments.length > 0 && session.settings.get("images.blockImages")) {
 		throw new Error("Fresh audit cannot read the request images while images.blockImages is enabled.");
 	}
@@ -689,12 +695,14 @@ export async function persistFreshAuditRecord(
 		identity: FreshAuditSessionIdentity;
 		copiedFrom: NonNullable<FreshAuditEntryData["copiedFrom"]>;
 		assertCurrent: () => void;
+		assertBeforePublish: (artifact: string) => void;
 	},
 ): Promise<string> {
 	return publishFreshAuditRecord(
 		record,
 		new FreshAuditArtifactStage(session, options.identity, undefined, options.assertCurrent),
 		options.copiedFrom,
+		options.assertBeforePublish,
 	);
 }
 
@@ -702,6 +710,7 @@ async function publishFreshAuditRecord(
 	record: FreshAuditRecord,
 	stage: FreshAuditArtifactStage,
 	copiedFrom?: FreshAuditEntryData["copiedFrom"],
+	assertBeforePublish?: (artifact: string) => void,
 ): Promise<string> {
 	const id = await stage.reserve(serializeFreshAuditRecord(record), FRESH_AUDIT_ARTIFACT_TYPE);
 	const artifact = `artifact://${id}`;
@@ -714,6 +723,7 @@ async function publishFreshAuditRecord(
 		traceTotal: record.bundle.trace.total,
 		...(copiedFrom ? { copiedFrom } : {}),
 	};
+	assertBeforePublish?.(artifact);
 	await stage.commit(entry);
 	return artifact;
 }

@@ -8,7 +8,7 @@ import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { AgentSession } from "../session/agent-session";
 import { BlobStore, parseBlobRef } from "../session/blob-store";
 import { ManagedSessionDescendantStore, managedDirectoryRoot } from "../session/internal/managed-session-storage";
-import type { SessionEntry } from "../session/session-manager";
+import type { CustomMessageEntry, SessionEntry } from "../session/session-manager";
 import { checkedRedactor, extractEveryUserRequest, FRESH_AUDIT_RESTART_MESSAGE_TYPE } from "./evidence";
 
 const SEED_DIR = "fresh-audit-restart-seeds";
@@ -122,6 +122,7 @@ export async function recordRestartSeedProvenance(
 	successorSessionId: string,
 	entry: RestartSeedEntryIdentity,
 	content: string | (TextContent | ImageContent)[],
+	assertCanPublish?: () => void,
 ): Promise<void> {
 	if (!isSeedIdentity(details) || !successorSessionId || successorSessionId === details.sourceSessionId) {
 		throw new Error("Invalid restart seed identity.");
@@ -145,6 +146,7 @@ export async function recordRestartSeedProvenance(
 	const root = managedDirectoryRoot(agentDir);
 	const store = new ManagedSessionDescendantStore(root, path.join(root.canonicalPath, SEED_DIR));
 	try {
+		assertCanPublish?.();
 		store.publishNoReplaceSync(`${seedId}.json`, bytes);
 	} finally {
 		store.close();
@@ -235,6 +237,37 @@ export function verifyRestartSeeds(
 	return trusted;
 }
 
+/** Use the same field and wrapper checks before committing and when projecting a seed. */
+export function assertRestartSeedMasking(
+	mask: SecretObfuscator | undefined,
+	{ content, details }: Pick<CustomMessageEntry, "content" | "details">,
+): void {
+	if (!mask?.hasSecrets()) return;
+	const requests = (details as { userRequests?: unknown } | undefined)?.userRequests;
+	const redact = checkedRedactor(text => mask.obfuscate(text));
+	// The writer uses structured content for attachments, whose bytes a text policy cannot verify.
+	if (typeof content !== "string" || !Array.isArray(requests) || redact(content) !== content) {
+		throw new Error("Secret masking cannot verify the restart seed wrapper or its attachments.");
+	}
+	// Check a single already authorized (or not yet written) seed as carried evidence.
+	// This authorizes no transcript entry and never affects receipt accounting.
+	const candidate: CustomMessageEntry = {
+		type: "custom_message",
+		customType: FRESH_AUDIT_RESTART_MESSAGE_TYPE,
+		id: "prospective-seed",
+		parentId: null,
+		timestamp: "",
+		display: true,
+		attribution: "user",
+		content,
+		details,
+	};
+	const carried = extractEveryUserRequest([candidate], new Set([candidate.id]), redact);
+	if (carried.length !== requests.length || carried.some(request => request.pendingImages?.length)) {
+		throw new Error("Secret masking cannot verify the restart seed requests or their attachments.");
+	}
+}
+
 /** Receipt integrity is necessary but not sufficient for model or summary history. */
 export function projectableRestartSeeds(
 	agentDir: string,
@@ -245,21 +278,13 @@ export function projectableRestartSeeds(
 ): Set<string> {
 	const projectable = verifyRestartSeeds(agentDir, sessionId, entries, readBlob);
 	if (projectable.size === 0 || !mask?.hasSecrets()) return projectable;
-	const redact = checkedRedactor(text => mask.obfuscate(text));
 	for (const entry of entries) {
 		if (entry.type !== "custom_message" || !projectable.has(entry.id)) continue;
-		const requests = (entry.details as { userRequests?: unknown }).userRequests;
 		try {
-			// The writer uses structured content for attachments, whose bytes a text policy cannot verify.
-			// Check original request fields as well as the actual wrapper, without rewriting either.
-			if (typeof entry.content === "string" && Array.isArray(requests) && redact(entry.content) === entry.content) {
-				const carried = extractEveryUserRequest([entry], projectable, redact);
-				if (carried.length === requests.length && !carried.some(request => request.pendingImages?.length)) continue;
-			}
+			assertRestartSeedMasking(mask, entry);
 		} catch {
-			// Clipped or missing original fields and nested masking failures are not safe to project.
+			projectable.delete(entry.id);
 		}
-		projectable.delete(entry.id);
 	}
 	return projectable;
 }

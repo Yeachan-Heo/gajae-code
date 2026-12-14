@@ -10,6 +10,7 @@ import { TempDir } from "@gajae-code/utils";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal";
 import { ModelRegistry } from "../src/config/model-registry";
 import type { ExtensionCommandContextActions } from "../src/extensibility/extensions";
+import { sessionStateDir } from "../src/gjc-runtime/session-layout";
 import { planSnapshotHash } from "../src/modes/components/plan-preview-overlay";
 import { BtwController } from "../src/modes/controllers/btw-controller";
 import { CommandController } from "../src/modes/controllers/command-controller";
@@ -207,6 +208,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		"rollback restoration fails",
 		"rollback restoration rejected before adoption",
 		"rollback veto",
+		"rollback veto after initial cleanup fails",
 		"rollback manager rotates before resume",
 		"rollback manager rotates before resume and vetoes",
 		"rollback source missing",
@@ -223,6 +225,8 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		const beforeSwitch = vi.fn(() => (outcome === "veto" ? { cancel: true as const } : undefined));
 		const sourceChanged = outcome === "rollback source missing" || outcome === "rollback source replaced";
 		const managerRotates = outcome === "rollback manager rotates";
+		const initialCleanupFails = outcome === "rollback veto after initial cleanup fails";
+		const vetoesResume = outcome === "rollback veto" || initialCleanupFails;
 		const rotatesBeforeResume =
 			outcome === "rollback manager rotates before resume" ||
 			outcome === "rollback manager rotates before resume and vetoes";
@@ -232,7 +236,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 			sourceChanged ||
 			managerRotates ||
 			rotatesBeforeResume ||
-			outcome === "rollback veto" ||
+			vetoesResume ||
 			outcome === "rollback" ||
 			outcome === "rollback source cleanup fails"
 		) {
@@ -263,7 +267,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 						ctx.ui.onTerminalInput(lateInput);
 						if (event.reason === "resume") {
 							ctx.ui.setWidget("before-resume", ["Successor before-resume widget"]);
-							if (outcome === "rollback veto") return { cancel: true };
+							if (vetoesResume) return { cancel: true };
 							await mutateRollbackSource?.();
 							if (outcome === "rollback manager rotates before resume and vetoes") return { cancel: true };
 						}
@@ -278,6 +282,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 			],
 		});
 		const auditMode = new InteractiveMode(created.session, "test", undefined, created.setToolUIContext);
+		const sourceEmitter = created.session.getWorkflowGateEmitter();
 		const terminal = new VirtualTerminal();
 		auditMode.ui.terminal = terminal;
 		try {
@@ -324,6 +329,17 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				};
 			}
 			let failedSuccessor: { id: string; file: string | undefined; generation: number } | undefined;
+			if (initialCleanupFails) {
+				const unregister = created.session.registerToolSessionTransitionCleanup(() => {
+					unregister();
+					failedSuccessor = {
+						id: manager.getSessionId(),
+						file: manager.getSessionFile(),
+						generation: manager.getSessionIdentityGeneration(),
+					};
+					throw new Error("fixture: initial tool cleanup failed");
+				});
+			}
 			let rejectedRestore: { source: string; successor: string | undefined } | undefined;
 			let restoreCredentials: (() => void) | undefined;
 			if (outcome.startsWith("rollback")) {
@@ -332,7 +348,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 					this: ArtifactManager,
 					type,
 				) {
-					if (type === "fresh-audit" && manager.getSessionId() !== sourceId) {
+					if (!failedSuccessor && type === "fresh-audit" && manager.getSessionId() !== sourceId) {
 						failedSuccessor = {
 							id: manager.getSessionId(),
 							file: manager.getSessionFile(),
@@ -386,7 +402,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 					throw new Error("fixture: restore refused before adopting the successor");
 				});
 			}
-			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => ({
+			const runCritic = vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => ({
 				index: options.index,
 				id: options.id,
 				agent: options.agent.name,
@@ -425,6 +441,39 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 			const showError = vi.spyOn(auditMode, "showError");
 			const warning = vi.spyOn(auditMode, "showWarning");
 			const rebuild = vi.spyOn(auditMode, "rebuildChatFromMessages");
+			const auditAgain = async (expectedCalls: number) => {
+				selector.mockResolvedValue("Continue without sharing");
+				const artifactFiles = async () => {
+					const dir = manager.getArtifactsDir();
+					try {
+						return dir ? (await fs.readdir(dir)).sort() : [];
+					} catch (error) {
+						if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+						throw error;
+					}
+				};
+				const before = await artifactFiles();
+				showError.mockClear();
+				expect(
+					await executeBuiltinSlashCommand("/fresh-audit", {
+						ctx: auditMode as never,
+						handleBackgroundCommand: () => {},
+					}),
+				).toBe(true);
+				expect(runCritic).toHaveBeenCalledTimes(expectedCalls);
+				if (expectedCalls === 1) {
+					expect(showError).toHaveBeenLastCalledWith(expect.stringContaining("Fresh audit failed"));
+					expect(await artifactFiles()).toEqual(before);
+				} else {
+					expect(showError).not.toHaveBeenCalled();
+					expect((await artifactFiles()).length).toBeGreaterThan(before.length);
+					expect(
+						manager
+							.getBranchForFidelity()
+							.filter(entry => entry.type === "custom" && entry.customType === "fresh-audit"),
+					).toHaveLength(1);
+				}
+			};
 			auditMode.ui.start();
 			await auditMode.initHooksAndCustomTools();
 			await auditMode.planModeController.enter();
@@ -465,6 +514,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 					}),
 				).rejects.toMatchObject({ code: "busy" });
 				await expectBlockedRecoveryPublications(created.session);
+				await auditAgain(1);
 				await created.session.awaitSessionSettlement();
 				expect(mock.calls).toEqual([]);
 				expect(await Bun.file(sourceFile).text()).toBe(rejectedRestore.source);
@@ -506,6 +556,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 					),
 				).rejects.toMatchObject({ code: "busy" });
 				await expectBlockedRecoveryPublications(created.session);
+				await auditAgain(1);
 				await created.session.awaitSessionSettlement();
 				expect(mock.calls).toEqual([]);
 				expect(await Bun.file(rotated.file).text()).toBe(rotated.transcript);
@@ -516,7 +567,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				sourceChanged ||
 				outcome === "rollback restores successor" ||
 				outcome === "rollback restoration fails" ||
-				outcome === "rollback veto"
+				vetoesResume
 			) {
 				if (!failedSuccessor) throw new Error("Fixture did not fail successor artifact allocation");
 				expect(created.session.sessionManager).toBe(manager);
@@ -537,11 +588,32 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 					}
 					expect(rebuild).toHaveBeenCalledWith("replace-identity");
 					expect(showError).toHaveBeenCalledWith(expect.stringContaining("the new session was restored"));
-				} else if (outcome === "rollback veto") {
+				} else if (vetoesResume) {
 					expect(showError).toHaveBeenCalledWith(
 						expect.stringContaining("Returning to the previous session was cancelled"),
 					);
 					expect(manager.getSessionIdentityGeneration()).toBe(failedSuccessor.generation);
+					if (initialCleanupFails) {
+						const emitter = created.session.getWorkflowGateEmitter();
+						if (!emitter) throw new Error("Fixture did not acquire the successor emitter");
+						const cancel = new AbortController();
+						const gate = emitter
+							.emitGate(
+								{ stage: "ralplan", kind: "approval", schema: { type: "string" } },
+								{ signal: cancel.signal },
+							)
+							.catch(() => {});
+						try {
+							const successorGate = path.join(sessionStateDir(cwd, failedSuccessor.id), "workflow-gates.json");
+							const sourceGate = path.join(sessionStateDir(cwd, sourceId), "workflow-gates.json");
+							expect(await Bun.file(successorGate).exists()).toBe(true);
+							expect(await Bun.file(sourceGate).exists()).toBe(false);
+							expect(emitter).not.toBe(sourceEmitter);
+						} finally {
+							cancel.abort();
+							await gate;
+						}
+					}
 				} else {
 					expect(manager.getSessionIdentityGeneration()).toBeGreaterThan(failedSuccessor.generation);
 				}
@@ -603,6 +675,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 					await created.session.setFastMode(false);
 					expect(created.session.serviceTier).toBeUndefined();
 					expect(await created.session.setSessionName("Restored successor", "user")).toBe(true);
+					await auditAgain(2);
 					await manager.flush();
 					const wire = JSON.stringify(mock.calls.map(call => call.context.messages));
 					expect(wire).toContain(followUp);

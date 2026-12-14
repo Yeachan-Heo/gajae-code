@@ -18,7 +18,6 @@ import {
 	persistFreshAuditRecord,
 } from "./audit";
 import {
-	assertCarriedRequestMasking,
 	checkedRedactor,
 	extractEveryUserRequest,
 	FRESH_AUDIT_ENTRY_TYPE,
@@ -33,6 +32,7 @@ import {
 	workspaceSafeToCopy,
 } from "./evidence";
 import {
+	assertRestartSeedMasking,
 	newRestartSeedId,
 	recordedRestartSeeds,
 	recordRestartSeedProvenance,
@@ -265,11 +265,26 @@ function verifySourceRequests(
 	});
 }
 
+function prepareCarriedRequests(
+	record: FreshAuditRecord,
+	sourceRequests: readonly FreshAuditUserRequestDraft[],
+): FreshAuditCarriedRequest[] {
+	return record.bundle.userRequests.entries.map(({ text, images, truncatedChars }, position) => {
+		// The live and saved masked texts have already been matched, including their length.
+		const { fieldSpans } = sourceRequests[position];
+		return {
+			text,
+			...(fieldSpans ? { fieldSpans } : {}),
+			...(images?.length ? { images } : {}),
+			...(truncatedChars ? { truncatedChars } : {}),
+		};
+	});
+}
+
 /** Copy the preloaded request images into the current (new) session and remap their references. */
 async function copyRequestImages(
 	session: AgentSession,
-	record: FreshAuditRecord,
-	sourceRequests: readonly FreshAuditUserRequestDraft[],
+	requests: FreshAuditCarriedRequest[],
 	payloads: ReadonlyMap<string, string>,
 	assertCanSeedSuccessor: () => void,
 ): Promise<{ userRequests: FreshAuditCarriedRequest[]; attachments: ImageContent[] }> {
@@ -277,9 +292,13 @@ async function copyRequestImages(
 	const copied = new Map<string, FreshAuditImageRef>();
 	const attachments: ImageContent[] = [];
 	const userRequests: FreshAuditCarriedRequest[] = [];
-	for (const [position, request] of record.bundle.userRequests.entries.entries()) {
+	for (const request of requests) {
+		if (!request.images?.length) {
+			userRequests.push(request);
+			continue;
+		}
 		const images: FreshAuditImageRef[] = [];
-		for (const ref of request.images ?? []) {
+		for (const ref of request.images) {
 			const key = `${ref.sha256}:${ref.mimeType}`;
 			let target = copied.get(key);
 			if (!target) {
@@ -292,15 +311,7 @@ async function copyRequestImages(
 			}
 			images.push(target);
 		}
-		const { text, truncatedChars } = request;
-		// The live and saved masked texts have already been matched, including their length.
-		const { fieldSpans } = sourceRequests[position];
-		userRequests.push({
-			text,
-			...(fieldSpans ? { fieldSpans } : {}),
-			...(images.length > 0 ? { images } : {}),
-			...(truncatedChars ? { truncatedChars } : {}),
-		});
+		userRequests.push({ ...request, images });
 	}
 	return { userRequests, attachments };
 }
@@ -377,11 +388,7 @@ async function assertNoLiveWorkflows(cwd: string, sessionId: string): Promise<vo
 /** A previously valid hash says nothing about today's masking policy. Check decoded
  * strings and keys before JSON escaping can split a literal secret. Do not rewrite
  * the saved evidence under the original hashes. */
-function assertCopySafe(
-	session: AgentSession,
-	record: FreshAuditRecord,
-	sourceRequests?: readonly FreshAuditUserRequestDraft[],
-): void {
+function assertCopySafe(session: AgentSession, record: FreshAuditRecord): void {
 	const mask = session.secretObfuscator;
 	if (!mask?.hasSecrets()) return;
 	const refuse = (): never => {
@@ -393,8 +400,8 @@ function assertCopySafe(
 	// Never run unbounded user regexes on an old Git snapshot. Fresh audits
 	// with such rules withhold both the workspace and its directory.
 	if (!workspaceSafeToCopy(record.bundle, bounded)) refuse();
-	// A saved fragment cannot prove compatibility with the current policy. Ordinary
-	// requests are checked separately against their originals in verifySourceRequests.
+	// A saved fragment cannot prove compatibility with the current policy. Request
+	// boundaries are checked separately by the seed projection policy.
 	if (
 		record.bundle.userFocusTruncatedChars ||
 		record.bundle.trace.entries.some(entry =>
@@ -424,12 +431,6 @@ function assertCopySafe(
 		}
 		const last = text.slice(start);
 		if (transcript(last) !== last) refuse();
-	}
-	// Successor settings may differ from those used to verify the source branch.
-	for (const [position, source] of (sourceRequests ?? []).entries()) {
-		if (!source.carried && !source.fieldSpans?.length) continue;
-		const request = record.bundle.userRequests.entries[position];
-		assertCarriedRequestMasking(request.text, request.truncatedChars ?? 0, source.fieldSpans, transcript);
 	}
 	function check(value: unknown, redact: (text: string) => string): void {
 		if (typeof value === "string") {
@@ -549,6 +550,16 @@ async function restartFromAuditExclusive(
 	const recordedSeeds = recordedRestartSeeds(session, source.getBranchForFidelity());
 	assertStillSource();
 	const sourceRequests = verifySourceRequests(session, record, sourceArtifact, recorded, recordedSeeds);
+	const preparedRequests = prepareCarriedRequests(record, sourceRequests);
+	const assertProspectiveSeed = (artifact: string) =>
+		assertRestartSeedMasking(session.secretObfuscator, {
+			content: renderRestartSeed(record, artifact, preparedRequests),
+			details: { userRequests: preparedRequests },
+		});
+	// The first artifact of a clean successor is normally 0. Revalidate with the
+	// exact allocated URI before any copied record or restart seed is published.
+	const prospectiveArtifact = "artifact://0";
+	assertProspectiveSeed(prospectiveArtifact);
 	const payloads = await preloadRequestImages(session, record, recordedSeeds);
 	assertStillSource();
 	// The previous session must be reopenable if seeding the new one fails.
@@ -557,12 +568,14 @@ async function restartFromAuditExclusive(
 	await session.sessionManager.flush();
 	assertStillSource();
 
-	const checkWorkflows = async () => {
+	const checkBeforeSwitch = async () => {
 		assertStillSource();
 		await assertNoLiveWorkflows(cwd, previousSessionId);
 		assertStillSource();
+		assertCopySafe(session, record);
+		assertProspectiveSeed(prospectiveArtifact);
 	};
-	await checkWorkflows();
+	await checkBeforeSwitch();
 	let seeded: RestartFromAuditResult | undefined;
 	let successorOwner: FreshAuditTransitionIdentity | undefined;
 	const ownsSuccessor = () =>
@@ -572,7 +585,7 @@ async function restartFromAuditExclusive(
 		.newSession({
 			parentSession: previousSessionFile,
 			[freshAuditSeedTransition]: {
-				beforeAuditSwitch: checkWorkflows,
+				beforeAuditSwitch: checkBeforeSwitch,
 				onAdopted: () => {
 					successorOwner = captureFreshAuditTransitionIdentity(session.sessionManager);
 					onOwner?.("successor", successorOwner);
@@ -593,17 +606,19 @@ async function restartFromAuditExclusive(
 						}
 					};
 					assertCanSeedSuccessor();
-					assertCopySafe(session, record, sourceRequests);
 					const artifact = await persistFreshAuditRecord(session, record, {
 						identity: successor,
 						copiedFrom: { sessionId: previousSessionId, artifact: sourceArtifact },
 						assertCurrent: assertCanSeedSuccessor,
+						assertBeforePublish: artifact => {
+							assertCopySafe(session, record);
+							assertProspectiveSeed(artifact);
+						},
 					});
 					assertCanSeedSuccessor();
 					const { userRequests, attachments } = await copyRequestImages(
 						session,
-						record,
-						sourceRequests,
+						preparedRequests,
 						payloads,
 						assertCanSeedSuccessor,
 					);
@@ -625,9 +640,13 @@ async function restartFromAuditExclusive(
 							: {}),
 					};
 					const text = renderRestartSeed(record, artifact, userRequests);
-					assertCanSeedSuccessor();
-					submitted = true;
 					const content = attachments.length > 0 ? [{ type: "text" as const, text }, ...attachments] : text;
+					const assertSeedCanPublish = () => {
+						assertCanSeedSuccessor();
+						assertRestartSeedMasking(session.secretObfuscator, { content, details });
+					};
+					assertSeedCanPublish();
+					submitted = true;
 					const entry = await sendSeed({ content, details });
 					assertStillSuccessor();
 					if (!successor.sessionFile) throw new Error("No saved successor session");
@@ -654,6 +673,7 @@ async function restartFromAuditExclusive(
 						successor.sessionId,
 						entry,
 						content,
+						assertSeedCanPublish,
 					);
 					assertStillSuccessor();
 					seeded = {

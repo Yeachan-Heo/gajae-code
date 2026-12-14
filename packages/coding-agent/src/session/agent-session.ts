@@ -384,6 +384,7 @@ import { expandSlashCommand, type FileSlashCommand } from "../extensibility/slas
 import { FRESH_AUDIT_RESTART_MESSAGE_TYPE } from "../fresh-audit/evidence";
 import { isRestartSeedMessage } from "../fresh-audit/seed-provenance";
 import {
+	assertFreshAuditAdmission,
 	captureFreshAuditTransitionIdentity,
 	type FreshAuditRecoveryTransition,
 	type FreshAuditTransitionIdentity,
@@ -5649,6 +5650,10 @@ export class AgentSession {
 	/** Disposal may finish admitted work; an unverified recovery may not publish at all. */
 	#assertRecoveryPublicationSafe(): void {
 		if (this.#sessionAdmissionClosed === "recovery") throw this.#sessionAdmissionBusyError();
+	}
+
+	[assertFreshAuditAdmission](): void {
+		this.#assertRecoveryPublicationSafe();
 	}
 
 	/** Conversation publishers also must not interpose before a restart seed. */
@@ -24037,13 +24042,19 @@ export class AgentSession {
 
 	async #runNewSessionTransition(options?: AgentNewSessionOptions): Promise<boolean> {
 		const audit = options?.[freshAuditSeedTransition];
+		const previousWorkflowGateSessionId = this.sessionId;
 		const adoptSuccessor = (
 			transcript: SessionManager,
 			prepared: PreparedNewSession,
 		): AdoptedAuditSuccessor | undefined => {
+			// Construct before adoption: opening the durable gate store may fail. Publish only
+			// after the identity moves, before any fallible teardown can strand the old emitter.
+			const workflowGateEmitter = this.#constructWorkflowGateEmitter(prepared.sessionId);
 			this.#commitPreparedSessionWithExactMcpBoundary(prepared);
 			if (!audit) {
 				this.#commitSessionTransition();
+				this.#syncAgentSessionId();
+				this.#publishWorkflowGateEmitter(workflowGateEmitter, previousWorkflowGateSessionId);
 				return undefined;
 			}
 			const generation = transcript.getSessionIdentityGeneration();
@@ -24059,13 +24070,16 @@ export class AgentSession {
 				audit.onAdopted();
 			} finally {
 				this.#commitSessionTransition();
-				this.#resetAdoptedAuditConversation();
+				try {
+					this.#resetAdoptedAuditConversation();
+				} finally {
+					this.#publishWorkflowGateEmitter(workflowGateEmitter, previousWorkflowGateSessionId);
+				}
 			}
 			assertCurrent();
 			return { manager: transcript, assertCurrent, seedFromAudit: audit.seedFromAudit };
 		};
 		const previousSessionFile = this.sessionFile;
-		const previousWorkflowGateSessionId = this.sessionId;
 		const selectionOnlyDiscoveredBuiltinToolNames = new Set(
 			this.#getSelectedDiscoveredBuiltinToolNames().filter(
 				name => !this.#baselineDiscoveredBuiltinToolNames.has(name),
@@ -24161,7 +24175,6 @@ export class AgentSession {
 				this.setTodoPhases([]);
 				this.#syncAgentSessionId();
 			}
-			this.#bindWorkflowGateEmitter(previousWorkflowGateSessionId);
 			this.#rekeyHindsightMemoryForCurrentSessionId();
 			this.#resetHindsightConversationTrackingIfHindsight();
 			this.#steeringMessages = [];
@@ -24265,7 +24278,6 @@ export class AgentSession {
 				this.setTodoPhases([]);
 				this.#syncAgentSessionId();
 			}
-			this.#bindWorkflowGateEmitter(previousWorkflowGateSessionId);
 			this.#rekeyHindsightMemoryForCurrentSessionId();
 			this.#resetHindsightConversationTrackingIfHindsight();
 			this.#steeringMessages = [];
