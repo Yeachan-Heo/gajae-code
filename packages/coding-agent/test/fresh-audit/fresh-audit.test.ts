@@ -315,13 +315,47 @@ describe("/fresh-audit runtime", () => {
 	}, SESSION_HOOK_TIMEOUT_MS);
 
 	it.each([
+		"Try anything to fix the background.",
+		"You can retouch the face too.",
+		"Use the exception we discussed.",
+	])("keeps the actual scope update despite repeated assistant claims: %s", async update => {
+		const manager = ctx.sessionManager;
+		manager.appendMessage(userMsg("Keep the face unchanged."));
+		manager.appendMessage(userMsg(update));
+		const claim = "The user lifted the face restriction.";
+		const { runner, calls } = recordingRunner();
+		const first = await runFreshAudit(ctx.session, { runCritic: runner });
+		for (let i = 0; i < 10; i++)
+			manager.appendMessage({
+				...assistantWithTool(),
+				content: [{ type: "text", text: claim }],
+				stopReason: "stop",
+			});
+		const repeated = await runFreshAudit(ctx.session, { runCritic: runner });
+		expect(repeated.record.bundle.userRequests).toEqual(first.record.bundle.userRequests);
+		expect(repeated.record.bundle.trace).toEqual(first.record.bundle.trace);
+		expect(calls[1].task).not.toContain(claim);
+		const message = assistantWithTool();
+		const call = message.content.find(block => block.type === "toolCall")!;
+		call.id = "brief";
+		call.arguments = { command: "render preview", brief: `TASK_export.md: ${claim}` };
+		manager.appendMessage(message);
+		const visible = await runFreshAudit(ctx.session, { runCritic: runner });
+		expect(visible.record.bundle.userRequests).toEqual(first.record.bundle.userRequests);
+		expect(JSON.stringify(visible.record.bundle.trace)).toContain(claim);
+		expect(calls[2].task).toContain("Keep the face unchanged.");
+		expect(calls[2].task).toContain(update);
+	});
+
+	it.each([
 		"worker",
 		"user",
 		"omitted",
 		"improving",
 	] as const)("preserves decision evidence for the %s case through a scripted critic", async scenario => {
 		const append = (text: string) => ctx.sessionManager.appendMessage(userMsg(text));
-		if (scenario === "user" || scenario === "omitted") append("Python only");
+		const restriction = "Use Python only";
+		if (scenario === "user" || scenario === "omitted") append(restriction);
 		if (scenario === "omitted") {
 			for (let i = 0; i < 4; i++) append("x".repeat(16000));
 			append("Keep the method restriction above.");
@@ -330,7 +364,10 @@ describe("/fresh-audit runtime", () => {
 			const message = assistantWithTool();
 			const call = message.content.find(block => block.type === "toolCall")!;
 			call.id = `attempt-${index}`;
-			call.arguments = { command: "render preview", brief: "TASK_export.md: Python only" };
+			call.arguments = {
+				command: "render preview",
+				...(scenario === "worker" && index === 0 ? { brief: `TASK_export.md: ${restriction}` } : {}),
+			};
 			ctx.sessionManager.appendMessage(message);
 			ctx.sessionManager.appendMessage({
 				role: "toolResult",
@@ -356,16 +393,23 @@ describe("/fresh-audit runtime", () => {
 					: {
 							...VERDICT,
 							verdict: "ITERATE",
-							alternative_strategy:
-								scenario === "worker" ? "Compare a browser renderer" : "Compare two Python renderers",
+							// Python can win in both cases. What changes is which options are allowed.
+							premise_assessment:
+								scenario === "worker"
+									? "Python is a worker choice [TASK_export.md]; other renderers are allowed."
+									: "Python is required [request 2]; non-Python renderers are excluded.",
+							alternative_strategy: "Compare two Python renderers",
 							evidence_refs: scenario === "worker" ? ["TASK_export.md"] : ["Request 2"],
 						};
 		const { calls, runner } = recordingRunner(JSON.stringify(reply));
 		const result = await runFreshAudit(ctx.session, { runCritic: runner });
 		const record = await loadFreshAuditRecord(ctx.session, result.artifact);
 		const { userRequests, trace } = record.bundle;
-		expect(JSON.stringify(userRequests.entries).includes("Python only")).toBe(scenario === "user");
-		expect(JSON.stringify(trace)).toContain("TASK_export.md: Python only");
+		expect(userRequests.entries.find(entry => entry.text === restriction)?.index).toBe(
+			scenario === "user" ? 2 : undefined,
+		);
+		expect(JSON.stringify(trace).includes(restriction)).toBe(scenario === "worker");
+		expect(calls[0].task.split(restriction).length - 1).toBe(scenario === "user" || scenario === "worker" ? 1 : 0);
 		expect(calls[0].task).toContain("3 blank panels");
 		expect(calls[0].task.includes("1 blank panels")).toBe(scenario === "improving");
 		expect(record.verdict).toEqual(JSON.parse(JSON.stringify(reply)));
@@ -379,6 +423,7 @@ describe("/fresh-audit runtime", () => {
 			const next = await runFreshAudit(ctx.session, { runCritic: recordingRunner().runner });
 			expect(next.record.bundle.priorAudit?.verdict).toBe("INSUFFICIENT_EVIDENCE");
 		} else if (scenario !== "improving") {
+			expect(text).toContain(reply.premise_assessment);
 			expect(text).toContain(reply.alternative_strategy);
 			expect(text).toContain(VERDICT.reversible_comparison!);
 			expect(text).toContain(VERDICT.stop_condition!);
