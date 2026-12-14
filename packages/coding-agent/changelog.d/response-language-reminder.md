@@ -1,0 +1,3 @@
+### Fixed
+
+- Pull a long turn back to the user's language when the model drifts into English. When the user writes in Korean, Japanese or Chinese and a progress note or the tool intents before tool calls come out in English, the agent sends the model one `response_language` system reminder before its next call, with no interrupt or retry. At most one reminder goes out per user message. The reminder is request-scoped: it never reaches the session file, `/dump`, exports or summaries, and tool results are left untouched. The user's language is read from the conversation itself, including the `User language:` line of a compaction summary or handoff, so resumed and handed-off sessions are checked too. Sub-sessions are not checked.
