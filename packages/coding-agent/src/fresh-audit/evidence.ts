@@ -2492,15 +2492,14 @@ export async function collectEvidenceBundle(options: {
 	}
 	const gitRedactor =
 		options.redactGit ?? (redact && Object.assign((text: string) => redact(text), { withholdWorkspace: true }));
+	// Default obfuscation learns matches as literals. Resolve standalone
+	// path anchors before masking the prose that supplied those paths.
+	const originals = redact ? unmaskedArtifactPaths(options.entries, redact) : undefined;
 	const entries = redact ? redactSessionEntries(options.entries, redact) : options.entries;
 	const [workspace, artifactPaths] = await Promise.all([
 		collectWorkspaceState(options.cwd, options.signal, gitRedactor),
 		// Paths are taken from the masked text; existence is checked on the paths they were masked from.
-		annotateArtifactPathExistence(
-			extractArtifactPaths(entries, redact),
-			options.cwd,
-			redact ? unmaskedArtifactPaths(options.entries, redact) : undefined,
-		),
+		annotateArtifactPathExistence(extractArtifactPaths(entries, redact), options.cwd, originals),
 	]);
 	options.signal?.throwIfAborted();
 	const { userRequests, attachments } = await resolveUserRequestImages(

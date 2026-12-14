@@ -26475,6 +26475,7 @@ export class SessionManager {
 				if (typed) throw typed;
 				return undefined;
 			}
+			if (restartSeedAgentDir !== undefined) opened.manager.setRestartSeedProjectionPolicy(restartSeedAgentDir);
 			return opened.manager;
 		};
 		// Legacy paths are candidates only: the managed scan validates each transcript

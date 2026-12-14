@@ -854,7 +854,12 @@ describe("/fresh-audit runtime", () => {
 		await expect(restartFromAuditArtifact(session, artifact)).rejects.toThrow(/masking/i);
 	});
 
-	it.each([true, false])("checks nested standalone artifact paths after extraction (matching: %s)", async matching => {
+	it.each([
+		[true, true],
+		[true, false],
+		[false, true],
+		[false, false],
+	] as const)("checks nested standalone artifact paths after extraction (matching: %s, replace: %s)", async (matching, replace) => {
 		const { session, sessionManager } = ctx;
 		const prose = "wrote report1.pdf";
 		const msg = assistantWithTool();
@@ -874,8 +879,7 @@ describe("/fresh-audit runtime", () => {
 					{
 						type: "regex",
 						content: matching ? "^report1[.]pdf$" : "^other[.]pdf$",
-						mode: "replace",
-						replacement: "[masked]",
+						...(replace ? { mode: "replace" as const, replacement: "[masked]" } : {}),
 					},
 				],
 				randomBytes(32),
@@ -884,9 +888,18 @@ describe("/fresh-audit runtime", () => {
 		});
 		const { runner, calls } = recordingRunner();
 		const { record, artifact } = await runFreshAudit(session, { runCritic: runner });
-		const expected = matching ? "[masked]" : "report1.pdf";
-		expect(record.bundle.artifactPaths[0]?.path).toBe(expected);
-		expect(calls[0].task).toContain(prose);
+		const expected = matching
+			? replace
+				? "[masked]"
+				: session.secretObfuscator!.obfuscate("report1.pdf")
+			: "report1.pdf";
+		if (matching && !replace) {
+			// The learned placeholder is no longer a filename token.
+			expect(record.bundle.artifactPaths).toHaveLength(0);
+			expect(JSON.stringify(record)).not.toContain("report1.pdf");
+			expect(calls[0].task).not.toContain("report1.pdf");
+		} else expect(record.bundle.artifactPaths[0]?.path).toBe(expected);
+		expect(calls[0].task).toContain(matching && !replace ? `wrote ${expected}` : prose);
 		expect(calls[0].task).toContain(expected);
 		expect(await restartFromAuditArtifact(session, artifact)).toBeDefined();
 	});
@@ -4851,7 +4864,12 @@ describe("fresh-audit publication and sharing", () => {
 		}
 	});
 
-	it("continues a seed-only bounded session in an explicit directory", async () => {
+	it.each([
+		[true, true],
+		[false, true],
+		[true, false],
+		[false, false],
+	] as const)("continues nested seed-only explicit session (bounded: %s, correct profile: %s)", async (bounded, correct) => {
 		await submit();
 		const { session, sessionManager } = ctx;
 		const cwd = sessionManager.getCwd();
@@ -4862,7 +4880,7 @@ describe("fresh-audit publication and sharing", () => {
 		if (!successor || !file) throw new Error("missing saved successor");
 		await session.dispose();
 		const previous = SessionManagerTestHooks.eagerHydrationMaxBytesOverride;
-		SessionManagerTestHooks.eagerHydrationMaxBytesOverride = 1;
+		SessionManagerTestHooks.eagerHydrationMaxBytesOverride = bounded ? 1 : undefined;
 		try {
 			const manager = await SessionManager.continueRecent(
 				cwd,
@@ -4871,11 +4889,13 @@ describe("fresh-audit publication and sharing", () => {
 				"copy-retain",
 				"enabled",
 				undefined,
-				profile,
+				correct ? profile : path.join(cwd, "wrong-profile"),
 			);
 			try {
-				expect(manager.getSessionId()).toBe(successor.sessionId);
-				expect(JSON.stringify(manager.buildSessionContext().messages)).toContain(request);
+				if (correct) expect(manager.getSessionId()).toBe(successor.sessionId);
+				const projected = JSON.stringify(manager.buildSessionContext().messages);
+				if (manager.getSessionId() === successor.sessionId) expect(projected.includes(request)).toBe(correct);
+				else expect(projected).not.toContain("fresh-audit-restart");
 			} finally {
 				await manager.close();
 			}
