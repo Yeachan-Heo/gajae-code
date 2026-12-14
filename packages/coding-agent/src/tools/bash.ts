@@ -1572,6 +1572,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		}
 
 		const commandCwd = cwd ? resolveToCwd(cwd, this.session.cwd) : this.session.cwd;
+		// Checked before anything touches the directory, so an outside cwd is not even stat'ed.
+		if (this.session.filesystemRoot) {
+			if (await directoryEscapesWorkspace(this.session.filesystemRoot, commandCwd)) {
+				throw new ToolError(
+					`Working directory escapes the confined session root (${this.session.filesystemRoot}): ${commandCwd}. This session can only use its cwd and descendants.`,
+				);
+			}
+		}
 		let cwdStat: fs.Stats;
 		try {
 			cwdStat = await fs.promises.stat(commandCwd);
@@ -1593,8 +1601,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// agent's own tmux pane — such bytes forge a human `user` turn in the
 		// transcript. This is after command/env/cwd preparation but before any
 		// spawn, so guard discovery matches execution without trusting caller env
-		// for the agent's tmux identity.
-		if (this.session.bashRestrictionProfile !== "read-only") {
+		// for the agent's tmux identity. A confined command cannot reach the host tmux
+		// server (the sandbox denies host Unix sockets), and the guard itself would run
+		// `tmux` on the host with the command's environment, so it is skipped there.
+		if (this.session.bashRestrictionProfile !== "read-only" && !this.session.filesystemRoot) {
 			const shellConfigEnv = this.session.settings.getShellConfig().env;
 			const injection = await checkTmuxSelfInjection(command, {
 				env: process.env,
@@ -1627,13 +1637,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				throw new ToolError("Restricted role-agent bash command could not be normalized safely.");
 			}
 			command = normalizedWorkflowCommand;
-		}
-		if (this.session.filesystemRoot) {
-			if (await directoryEscapesWorkspace(this.session.filesystemRoot, commandCwd)) {
-				throw new ToolError(
-					`Working directory escapes the confined session root (${this.session.filesystemRoot}): ${commandCwd}. This session can only use its cwd and descendants.`,
-				);
-			}
 		}
 
 		const requestedTimeoutSec = input.timeout ?? 300;

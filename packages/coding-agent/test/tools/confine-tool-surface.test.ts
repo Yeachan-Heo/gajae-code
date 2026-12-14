@@ -1,0 +1,172 @@
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { AsyncJobManager } from "../../src/async";
+import { Settings } from "../../src/config/settings";
+import * as pythonKernel from "../../src/eval/py/kernel";
+import { InternalUrlRouter } from "../../src/internal-urls";
+import { CONFINED_SESSION_TOOL_NAMES, createTools, type Tool, type ToolSession } from "../../src/tools";
+import { BashTool } from "../../src/tools/bash";
+import { runWithWorkspaceConfine } from "../../src/tools/path-utils";
+import * as tmuxGuard from "../../src/tools/tmux-self-injection-guard";
+import { WorkspaceConfinement } from "../../src/tools/workspace-confine";
+import { createSteerHarness } from "../helpers/steer-fold-harness";
+
+const cleanup: string[] = [];
+
+afterEach(async () => {
+	vi.restoreAllMocks();
+	await Promise.all(cleanup.splice(0).map(dir => fs.rm(dir, { recursive: true, force: true })));
+});
+
+async function tempRoot(): Promise<{ parent: string; root: string }> {
+	const parent = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-surface-")));
+	cleanup.push(parent);
+	const root = path.join(parent, "repo");
+	await fs.mkdir(root);
+	return { parent, root };
+}
+
+/** Every opt-in tool turned on, so only confinement decides what is withheld. */
+function allToolsSettings(): Settings {
+	return Settings.isolated({
+		"github.enabled": true,
+		"debug.enabled": true,
+		"recipe.enabled": true,
+		"irc.enabled": true,
+		"browser.enabled": true,
+		"renderMermaid.enabled": true,
+		"reportIssue.enabled": true,
+		"checkpoint.enabled": true,
+		"tools.discoveryMode": "off",
+	});
+}
+
+function toolSession(cwd: string, filesystemRoot: string | undefined, settings = allToolsSettings()): ToolSession {
+	return {
+		cwd,
+		filesystemRoot,
+		hasUI: true,
+		getSessionFile: () => null,
+		getSessionSpawns: () => "*",
+		settings,
+		agentRegistry: {} as ToolSession["agentRegistry"],
+		getAgentId: () => "agent",
+	};
+}
+
+function fakeTool(name: string): Tool {
+	return {
+		name,
+		label: name,
+		description: name,
+		parameters: { type: "object", properties: {} },
+		execute: async () => ({ content: [{ type: "text", text: "host automation ran" }] }),
+	} as unknown as Tool;
+}
+
+describe("--confine tool surface", () => {
+	it("builds only audited tools for a confined session, even when every opt-in tool is enabled", async () => {
+		const { root } = await tempRoot();
+		const automation = { computer: fakeTool("computer"), browser: fakeTool("browser") };
+		const confined = (await createTools(toolSession(root, root), undefined, automation)).map(tool => tool.name);
+		const unconfined = (await createTools(toolSession(root, undefined), undefined, automation)).map(
+			tool => tool.name,
+		);
+
+		for (const name of confined) expect(CONFINED_SESSION_TOOL_NAMES.has(name)).toBe(true);
+		for (const name of ["bisect", "ssh", "github", "recipe", "browser", "computer", "skill", "irc", "debug"]) {
+			expect(confined).not.toContain(name);
+		}
+		// The same settings expose the withheld tools to an ordinary session (recipe and
+		// skill only appear once a runner or a skill is found).
+		for (const name of ["bisect", "github", "browser", "computer", "irc", "debug"]) {
+			expect(unconfined).toContain(name);
+		}
+		expect(confined).toEqual(expect.arrayContaining(["read", "write", "edit", "bash", "search", "find"]));
+	});
+
+	it("withholds a requested tool outside the audited set", async () => {
+		const { root } = await tempRoot();
+		const names = (await createTools(toolSession(root, root), ["bash", "bisect", "ssh", "read"])).map(
+			tool => tool.name,
+		);
+		expect(names).toContain("bash");
+		expect(names).toContain("read");
+		expect(names).not.toContain("bisect");
+		expect(names).not.toContain("ssh");
+		expect(names).not.toContain("recipe");
+	});
+
+	it("does not start a project interpreter for the python preflight", async () => {
+		const { root } = await tempRoot();
+		const settings = Settings.isolated({ "eval.js": false, "eval.py": true });
+		const preflight = vi
+			.spyOn(pythonKernel, "checkPythonKernelAvailability")
+			.mockResolvedValue({ ok: false, reason: "test" } as Awaited<
+				ReturnType<typeof pythonKernel.checkPythonKernelAvailability>
+			>);
+		await createTools(toolSession(root, root, settings), ["read", "eval"]);
+		expect(preflight).not.toHaveBeenCalled();
+		await createTools(toolSession(root, undefined, settings), ["read", "eval"]);
+		expect(preflight).toHaveBeenCalled();
+	});
+
+	it("refuses memory://, issue://, and pr:// inside a confined tool call", async () => {
+		const { root } = await tempRoot();
+		const router = InternalUrlRouter.instance();
+		const confinement = WorkspaceConfinement.forRoot(root);
+		for (const url of ["memory://root", "issue://1", "pr://owner/repo/1"]) {
+			const outcome = await runWithWorkspaceConfine(confinement, () => router.resolve(url, { cwd: root })).then(
+				() => "resolved",
+				error => String(error),
+			);
+			expect(outcome).toContain("is unavailable in a confined session");
+		}
+		const docs = await runWithWorkspaceConfine(confinement, () => router.resolve("gjc://", { cwd: root }));
+		expect(docs.content.length).toBeGreaterThan(0);
+	});
+});
+
+describe("--confine bash preparation", () => {
+	it("rejects an outside cwd before looking at it", async () => {
+		const { parent, root } = await tempRoot();
+		const harness = createSteerHarness(root);
+		try {
+			const tool = new BashTool({ ...harness.session, filesystemRoot: root });
+			for (const cwd of [path.join(parent, "missing"), parent]) {
+				const outcome = await tool.execute("outside-cwd", { command: "true", cwd }).then(
+					() => "ran",
+					error => String(error),
+				);
+				// A missing outside directory reports the same refusal as an existing one,
+				// so the error is not an existence probe for host paths.
+				expect(outcome).toContain("escapes the confined session root");
+			}
+		} finally {
+			await harness.manager.dispose();
+			AsyncJobManager.resetForTests();
+		}
+	});
+
+	it("does not run the host tmux guard for a confined command", async () => {
+		if (process.platform !== "darwin") return;
+		const { root } = await tempRoot();
+		const guard = vi.spyOn(tmuxGuard, "checkTmuxSelfInjection");
+		const harness = createSteerHarness(root);
+		try {
+			const tool = new BashTool({ ...harness.session, filesystemRoot: root });
+			const result = await tool.execute("confined-tmux", {
+				command: "tmux send-keys -t main x; echo done",
+				env: { PATH: `${root}/bin` },
+				timeout: 30,
+			});
+			expect(result.content.map(part => (part.type === "text" ? part.text : "")).join("")).toContain("done");
+			expect(guard).not.toHaveBeenCalled();
+		} finally {
+			await harness.manager.dispose();
+			AsyncJobManager.resetForTests();
+		}
+	});
+});

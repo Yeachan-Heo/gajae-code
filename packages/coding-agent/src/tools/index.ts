@@ -34,6 +34,7 @@ import { isComputerLoadablePlatform } from "./computer-policy";
 import {
 	BUILTIN_TOOL_DESCRIPTORS,
 	BUILTIN_TOOLS,
+	CONFINED_SESSION_TOOL_NAMES,
 	HIDDEN_TOOL_DESCRIPTORS,
 	LazyAgentTool,
 	PLATFORM_EXCLUDED_TOOL_DESCRIPTORS,
@@ -593,7 +594,10 @@ export async function createTools(
 	// already true and the python-availability check can be deferred to first
 	// invocation of the python backend (already handled inside the executor).
 	let pythonAvailable = true;
+	// Eval is unavailable in a confined session, and the preflight would start a
+	// project `.venv` interpreter outside the sandbox.
 	if (
+		session.filesystemRoot === undefined &&
 		!skipPythonPreflight &&
 		allowPython &&
 		!allowJs &&
@@ -696,7 +700,10 @@ export async function createTools(
 				automationTools[name as AutomationToolName] !== undefined ||
 				descriptor.isAvailable(session, availabilityContext),
 		);
-	const baseEntries =
+	// SDK automation tools bypass descriptor availability, so a confined session filters
+	// every entry against the audited set here as well.
+	const confined = session.filesystemRoot !== undefined;
+	const baseEntries = (
 		filteredRequestedTools !== undefined
 			? filteredRequestedTools.filter(([name]) => name !== "resolve")
 			: [
@@ -713,7 +720,8 @@ export async function createTools(
 								["report_metric", HIDDEN_TOOL_DESCRIPTORS.report_metric],
 							] as const)
 						: []),
-				];
+				]
+	).filter(([name]) => !confined || CONFINED_SESSION_TOOL_NAMES.has(name));
 
 	const selectedDiscoveredNames = new Set(
 		[...(requestedTools ?? []), ...(session.getSelectedDiscoveredToolNames?.() ?? [])].map(name =>
