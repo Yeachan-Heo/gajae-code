@@ -1532,7 +1532,12 @@ async function retireUnusableBroker(
 	await waitForBrokerIdentityGone(stale, deadline);
 }
 
-/** Reconcile an observed broker generation before entering a startup critical section. */
+async function assertNoActiveRestart(agentDir: string): Promise<void> {
+	const intent = await readBrokerRestartIntent(agentDir);
+	if (intent && intent.expiresAt > ensureBrokerTiming.now()) throw new Error("broker_restart_in_progress");
+}
+
+/** Caller holds the startup fence, shared with doctor through durable prepare. */
 export async function reconcileBrokerGenerationForStartup(
 	settings: EnsureBrokerSettings,
 	deadline = Number.POSITIVE_INFINITY,
@@ -1540,7 +1545,11 @@ export async function reconcileBrokerGenerationForStartup(
 	const current = await readBrokerDiscoveryBeforeDeadline(settings.agentDir, settings.heartbeatTtlMs, deadline);
 	if (!current) return undefined;
 	if (await isBrokerReusable(current)) return current;
+	await assertNoActiveRestart(settings.agentDir);
 	await retireUnusableBroker(current, settings, deadline);
+	// Legacy doctors can publish during shutdown without taking this fence.
+	// Leave a live lease intact; after expiry ordinary startup can reclaim it.
+	await assertNoActiveRestart(settings.agentDir);
 	await emitBrokerStartupTestSignal("retirement-finished");
 	const replacement = await readBrokerDiscoveryBeforeDeadline(settings.agentDir, settings.heartbeatTtlMs, deadline);
 	return replacement && (await isBrokerReusable(replacement)) ? replacement : undefined;
@@ -1646,7 +1655,15 @@ async function ensureBrokerOnce(
 			throw new Error("broker_restart_in_progress");
 		// The lock winner may still find a discovery published by an earlier winner
 		// that finished between our first read and the lock acquisition.
-		const discoveredUnderLock = await reconcileBrokerGenerationForStartup(settings, deadline);
+		const observed = await readBrokerDiscoveryBeforeDeadline(settings.agentDir, settings.heartbeatTtlMs, deadline);
+		const discoveredUnderLock =
+			observed && !(await isBrokerReusable(observed))
+				? await withBrokerStartupLock(
+						settings.agentDir,
+						fenceDeadline => reconcileBrokerGenerationForStartup(settings, fenceDeadline),
+						{ deadlineAt: deadline },
+					)
+				: observed;
 		if (discoveredUnderLock) return { kind: "external-discovery", discovery: discoveredUnderLock };
 		const command = resolveSdkInternalSpawnCommand("broker-internal");
 		spawnLog = await openBrokerSpawnLog(settings.agentDir);
