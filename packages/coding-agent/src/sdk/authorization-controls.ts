@@ -853,8 +853,10 @@ export class AuthorizationControls {
 			throw new Error("API key storage is unavailable");
 		return this.#exclusive(async (): Promise<AuthorizationKeyStored> => {
 			const registry = this.#session.modelRegistry;
+			// Origin checks must not reset routing backoff. Only refresh the saved provider after commit.
+			const reloadOrigins = () => registry.refreshStatic({ force: true, preserveSelectorState: true });
 			let revision = this.#modelsRevision();
-			await registry.refreshStatic({ force: true });
+			await reloadOrigins();
 			this.#assertCurrent();
 			const baseUrl = registry.getCredentialBaseUrl(provider);
 			if (registry.getError()) throw new Error("Invalid models configuration");
@@ -885,7 +887,7 @@ export class AuthorizationControls {
 				} catch (error) {
 					if (!(error instanceof AuthorizationBusyError) || attempt !== 0) throw error;
 					revision = this.#modelsRevision();
-					await registry.refreshStatic({ force: true });
+					await reloadOrigins();
 					this.#assertCurrent();
 					if (registry.getError() || registry.getCredentialBaseUrl(provider) !== baseUrl) throw error;
 				}

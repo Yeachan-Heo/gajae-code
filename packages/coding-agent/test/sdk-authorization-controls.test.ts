@@ -484,6 +484,7 @@ ${unrelated ? "  sdk-unrelated:\n    api: openai-completions\n    baseUrl: https
 				expect(registry.getCredentialBaseUrl("vllm")).toBe("http://127.0.0.1:8000/v1");
 				expect(registry.find("vllm", "sdk-vllm-model")?.baseUrl).toBe("http://127.0.0.1:8000/v1");
 				if (!scenario.atLock) await fs.rename(replacementPath, modelsPath);
+				registry.openSelectorCircuit("sdk-other/model", 1000, 1000, Date.now() + 60_000);
 				const store = customControls.execute("auth.apiKey.store", { provider: "vllm", key });
 				if (scenario.busy) {
 					await expect(store).rejects.toMatchObject({ code: "busy" });
@@ -501,6 +502,7 @@ ${unrelated ? "  sdk-unrelated:\n    api: openai-completions\n    baseUrl: https
 					expect(registry.find("vllm", "sdk-vllm-model")?.baseUrl).toBe(`http://127.0.0.1:${scenario.port}/v1`);
 					expect(lockEntries).toBe(scenario.atLock ? 2 : 1);
 				}
+				expect(registry.isSelectorCircuitOpen("sdk-other/model")).toBe(true);
 				const persisted = await AuthStorage.create(path.join(dir, "auth.db"));
 				try {
 					expect(persisted.get("vllm")).toEqual(
@@ -1313,6 +1315,7 @@ ${unrelated ? "  sdk-unrelated:\n    api: openai-completions\n    baseUrl: https
 		const row = findOperation("control", "auth.apiKey.store");
 		{
 			using _fetch = hookFetch(() => new Response("unauthorized sk-deepseek-rejected", { status: 401 }));
+			session.modelRegistry.openSelectorCircuit("sdk-other/model", 1000, 1000, Date.now() + 60_000);
 			const response = await dispatchControl(surface, row, {
 				id: "rejected-key",
 				operation: "auth.apiKey.store",
@@ -1323,6 +1326,7 @@ ${unrelated ? "  sdk-unrelated:\n    api: openai-completions\n    baseUrl: https
 				ok: false,
 				error: { code: "invalid_key", message: "The provider rejected the API key" },
 			});
+			expect(session.modelRegistry.isSelectorCircuitOpen("sdk-other/model")).toBe(true);
 		}
 		{
 			using _fetch = hookFetch(() => {
