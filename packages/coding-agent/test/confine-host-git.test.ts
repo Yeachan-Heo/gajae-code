@@ -153,15 +153,14 @@ describe("status line in a confined session (H1)", () => {
 		};
 	}
 
-	it("spawns no git status, default-branch lookup, or gh PR lookup, and still shows the branch", async () => {
+	it("spawns no git status, default-branch lookup, or gh PR lookup", async () => {
 		const spies = spyHostProcesses();
 		const component = makeComponent(true);
 
-		const rendered = component.render(160).join("\n");
+		component.render(160);
 		await Bun.sleep(10);
 		component.render(160);
 
-		expect(rendered).toContain("feature/confine");
 		expect(spies.status).not.toHaveBeenCalled();
 		expect(spies.defaultBranch).not.toHaveBeenCalled();
 		expect(spies.pr).not.toHaveBeenCalled();
@@ -499,6 +498,45 @@ describe("host git in a confined root (H11)", () => {
 		expect(await git.status.summary(control.repo)).not.toBeNull();
 		expect((await spawnText(["git", "add", "-A"], { cwd: control.repo })).ok).toBe(true);
 		expect(await exists(control.marker)).toBe(true);
+	});
+
+	it("parses no git metadata in a confined root and binds its tasks to the root", async () => {
+		const base = await tempDir("gjc-confine-git-metadata-");
+		const root = path.join(base, "root");
+		await fs.writeFile(path.join(base, "secret.txt"), "OUTSIDE_SECRET\n");
+		await fs.mkdir(path.join(root, ".git", "refs"), { recursive: true });
+		// A model-written HEAD whose ref climbs out of the git directory to base/secret.txt.
+		await fs.writeFile(path.join(root, ".git", "HEAD"), "ref: refs/../../../secret.txt\n");
+
+		// Even unconfined, a ref name never leaves the git directory.
+		expect(await git.repo.resolve(root)).not.toBeNull();
+		const unconfinedHead = await git.head.resolve(root);
+		expect(unconfinedHead?.kind).toBe("ref");
+		expect(unconfinedHead?.commit).toBeNull();
+
+		WorkspaceConfinement.forRoot(root);
+		expect(await git.repo.resolve(root)).toBeNull();
+		expect(git.repo.resolveSync(path.join(root, "sub"))).toBeNull();
+		expect(await git.head.resolve(root)).toBeNull();
+		expect(await repositoryBindingModule.captureRepositoryBinding(root)).toEqual({
+			schema: "gjc.repository_binding.v1",
+			worktreeRoot: root,
+			commonDir: null,
+		});
+		expect(await repositoryBindingModule.resolveTaskRepositoryBinding(root, undefined)).toMatchObject({
+			worktreeRoot: root,
+			commonDir: null,
+		});
+		const declared = repositoryBindingModule
+			.resolveTaskRepositoryBinding(root, {
+				schema: "gjc.repository_binding.v1",
+				worktreeRoot: root,
+				commonDir: null,
+				relativeSubdir: "link",
+			})
+			.catch(error => error);
+		expect(await declared).toMatchObject({ code: "invalid_binding" });
+		expect(String(await declared)).not.toContain("OUTSIDE_SECRET");
 	});
 
 	it("lists a confined session's root before the session runs host git", async () => {

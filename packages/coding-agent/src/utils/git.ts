@@ -530,7 +530,13 @@ async function resolveRepoFromEntry(
 	};
 }
 
+/**
+ * A confined session's model can write `.git` under its root and point it, or its refs,
+ * at any host file. The host parses no git metadata there, the same way it runs no git
+ * there ({@link hostGitRefusal}).
+ */
 function resolveRepositorySync(startDir: string): GitRepository | null {
+	if (hostGitRefusal(startDir)) return null;
 	let current = path.resolve(startDir);
 	while (true) {
 		const gitEntryPath = path.join(current, ".git");
@@ -546,6 +552,7 @@ function resolveRepositorySync(startDir: string): GitRepository | null {
 }
 
 async function resolveRepository(startDir: string): Promise<GitRepository | null> {
+	if (hostGitRefusal(startDir)) return null;
 	let current = path.resolve(startDir);
 	while (true) {
 		const gitEntryPath = path.join(current, ".git");
@@ -585,7 +592,14 @@ function parsePackedRefs(content: string | null, targetRef: string): string | nu
 	return null;
 }
 
+/** A loose ref path that stays inside the git directory: `refs/...` with no `..` or empty segment. */
+function isSafeRefName(refName: string): boolean {
+	if (!refName.startsWith("refs/") || refName.includes("\\") || refName.includes("\0")) return false;
+	return refName.split("/").every(segment => segment !== "" && segment !== "." && segment !== "..");
+}
+
 function readRefSync(repository: GitRepository, targetRef: string): string | null {
+	if (!isSafeRefName(targetRef)) return null;
 	for (const dir of getRefLookupDirs(repository)) {
 		const value = normalizeRefValue(readOptionalTextSync(path.join(dir, targetRef)));
 		if (value) return value;
@@ -598,6 +612,7 @@ function readRefSync(repository: GitRepository, targetRef: string): string | nul
 }
 
 async function readRef(repository: GitRepository, targetRef: string): Promise<string | null> {
+	if (!isSafeRefName(targetRef)) return null;
 	for (const dir of getRefLookupDirs(repository)) {
 		const value = normalizeRefValue(await readOptionalText(path.join(dir, targetRef)));
 		if (value) return value;
