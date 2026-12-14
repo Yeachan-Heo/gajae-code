@@ -11,7 +11,10 @@ export const auditSdkHosts = new WeakMap<
 export function auditHostMatches(session: AgentSession): boolean {
 	const host = auditSdkHosts.get(session);
 	return (
-		!host || (host.sessionId === session.sessionId && host.sessionFile === session.sessionFile && host.isActive())
+		!host ||
+		(host.sessionId === session.sessionManager.getSessionId() &&
+			host.sessionFile === session.sessionFile &&
+			host.isActive())
 	);
 }
 

@@ -4477,7 +4477,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (notificationsExtensionEligible || sdkHostEligible) {
 			inlineExtensions.push(async api => {
 				const onRuntimeReady = (sessionId: string, isActive: () => boolean) => {
-					if (session.sessionId === sessionId)
+					if (session.sessionManager.getSessionId() === sessionId)
 						auditSdkHosts.set(session, { sessionId, sessionFile: session.sessionFile, isActive });
 				};
 				try {

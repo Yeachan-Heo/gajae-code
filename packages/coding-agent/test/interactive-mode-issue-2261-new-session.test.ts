@@ -335,6 +335,8 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				modelRegistry: session.modelRegistry,
 				model: session.model,
 				sessionManager: manager,
+				providerSessionId:
+					outcome === "hosted missing switch" || outcome === "success" ? "distinct-provider-cache" : undefined,
 				sdkHostModeSupported:
 					hosted || outcome === "success" || outcome === "rollback" || outcome === "rollback source cleanup fails",
 				settings: Settings.isolated({ "startup.networkPrewarm": false }),
