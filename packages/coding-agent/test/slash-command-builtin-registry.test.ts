@@ -1,5 +1,6 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import type { Model } from "@gajae-code/ai";
+import { ContextClearDeliveryError } from "@gajae-code/coding-agent";
 import { generateTierChains } from "@gajae-code/coding-agent/config/autorouting-generator";
 import { CURATED_TIER_MAP } from "@gajae-code/coding-agent/config/autorouting-tier-map";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
@@ -23,7 +24,6 @@ import {
 } from "@gajae-code/coding-agent/slash-commands/builtin-registry";
 import { buildAutoroutingStatusReport } from "@gajae-code/coding-agent/slash-commands/helpers/autorouting-status";
 import { ImageProtocol, TERMINAL } from "@gajae-code/tui";
-import { ContextClearDeliveryError } from "../src/session/context-clear";
 import { SessionHeldError } from "../src/session/session-owner-holder";
 
 const model = (provider: string, id: string): Model =>
