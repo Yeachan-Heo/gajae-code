@@ -3303,7 +3303,10 @@ describe("fresh-audit publication and sharing", () => {
 		}
 	});
 
-	it("checks nested JSON before clipping the original request on restart", async () => {
+	it.each([
+		false,
+		true,
+	])("checks nested JSON before clipping the original request on restart (carried: %s)", async carried => {
 		const { session, sessionManager } = ctx;
 		const secret = 'Boundary"EncodedWith\\Escapes';
 		await session.prompt("x".repeat(15980) + JSON.stringify(secret));
@@ -3311,13 +3314,34 @@ describe("fresh-audit publication and sharing", () => {
 		const saved = audit.record.bundle.userRequests.entries[0]!.text;
 		expect(saved).toContain("Boundary");
 		expect(saved).not.toContain("Escapes");
+		const selected = carried ? await sdkModule.restartFromAuditArtifact(session, audit.artifact) : audit;
+		if (!selected) throw new Error("missing restart artifact");
 		Object.defineProperty(session, "secretObfuscator", {
 			value: new SecretObfuscator([{ type: "plain", content: secret }], randomBytes(32)),
 			configurable: true,
 		});
 		const source = sessionManager.getSessionId();
-		await expect(sdkModule.restartFromAuditArtifact(session, audit.artifact)).rejects.toThrow(/masking/i);
+		await expect(sdkModule.restartFromAuditArtifact(session, selected.artifact)).rejects.toThrow(/masking/i);
+		if (carried) {
+			mock.reset();
+			await expect(runFreshAudit(session)).rejects.toThrow(/masking/i);
+			expect(mock.calls).toHaveLength(0);
+		}
 		expect(sessionManager.getSessionId()).toBe(source);
+	});
+
+	it.each([true, false])("checks nested JSON clipping controls (original available: %s)", async original => {
+		const { session } = ctx;
+		await session.prompt("x".repeat(17000));
+		const audit = await runFreshAudit(session);
+		const selected = original ? audit : await sdkModule.restartFromAuditArtifact(session, audit.artifact);
+		if (!selected) throw new Error("missing restart artifact");
+		if (original)
+			Object.defineProperty(session, "secretObfuscator", {
+				value: new SecretObfuscator([{ type: "plain", content: "UnrelatedCanary" }], randomBytes(32)),
+				configurable: true,
+			});
+		expect(await sdkModule.restartFromAuditArtifact(session, selected.artifact)).toBeDefined();
 	});
 
 	it("checks nested JSON inside a masked Git patch", async () => {

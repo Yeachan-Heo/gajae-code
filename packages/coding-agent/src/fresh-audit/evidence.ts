@@ -548,6 +548,10 @@ function collectUserRequests(
 				if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
 				const { text, images, truncatedChars } = raw as Record<string, unknown>;
 				if (typeof text !== "string") continue;
+				// Unlike a direct request, a seed has no original suffix to recheck.
+				if (redact && carriedCount(truncatedChars) > 0) {
+					throw new Error("Secret masking cannot verify a previously truncated carried request.");
+				}
 				const pendingImages: FreshAuditUserRequestDraft["pendingImages"] =
 					images === undefined
 						? undefined
