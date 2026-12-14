@@ -261,6 +261,8 @@ describe("DeepSeek DSML provider streaming", () => {
 
 		for (const [label, between] of [
 			["a heading", "# Tools\n"],
+			["an ordered-list item start", "1. "],
+			["an ordered-list item with a parenthesis", "1) "],
 			["a blank line", "\n"],
 			["the line break", ""],
 		] as const) {
@@ -273,6 +275,27 @@ describe("DeepSeek DSML provider streaming", () => {
 			});
 		}
 	}
+
+	// The healer does not see Markdown quoting inside a wrapper, so a quote must not exempt a marker there.
+	for (const [label, quote] of [
+		["a code span that crosses a line break", "`\n"],
+		["a code span on the same line", "`"],
+	] as const) {
+		it(`never recovers an _i payload inside an open wrapper behind ${label} at every split`, async () => {
+			for (const result of await everyTwoChunkSplit(`${wrapperStart}${quote}${multiParameterPayload}`)) {
+				expect(result.stopReason).toBe("error");
+				expect(tools(result)).toEqual([]);
+			}
+		});
+	}
+
+	it("still preserves a quoted example after the wrapper closes at every split", async () => {
+		const quoted = `For example: \`\n${multiParameterPayload}\n\`. Keep this sentence.`;
+		for (const result of await everyTwoChunkSplit(`${wrapperStart}${wrapperEnd}${quoted}`)) {
+			expect(result.stopReason).toBe("stop");
+			expect(text(result)).toBe(quoted);
+		}
+	});
 
 	it("preserves a multi-parameter example inside a fenced block", async () => {
 		const example =
