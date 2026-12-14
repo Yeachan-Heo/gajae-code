@@ -5886,6 +5886,11 @@ export class AgentSession {
 		// This ensures that skill invocations queued during the old tree cannot
 		// run on the new tree after navigation (issue #7314).
 		if (this.#livePromptsInFlight() === 0 && !this.agent.state.isStreaming) {
+			// The interrupted run can be idle while its retry still owns unpublished rules.
+			if (this.#ttsrAbortPending) {
+				this.#pendingTtsrInjections = [];
+				this.#releasePerToolTtsrInjections();
+			}
 			this.#promptGeneration++;
 			this.#cancelSkillWaits();
 			this.#promptPreflightCancellationGeneration++;
@@ -12644,7 +12649,7 @@ export class AgentSession {
 					this.#resolveTtsrResume();
 					return;
 				}
-				if (!this.#ttsrAbortPending || this.#promptGeneration !== generation) {
+				if (signal.aborted || !this.#ttsrAbortPending || this.#promptGeneration !== generation) {
 					cancelUnpublishedRetry();
 					return;
 				}

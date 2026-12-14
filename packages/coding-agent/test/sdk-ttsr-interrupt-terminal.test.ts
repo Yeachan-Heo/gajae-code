@@ -368,18 +368,34 @@ test("cancelling a pending preflight preserves the active turn's TTSR reminder",
 	).toHaveLength(1);
 }, 15_000);
 
-for (const delay of [0, 100]) {
-	test(`terminal abort ${delay}ms after the interrupted message does not leak a reminder into the next turn`, async () => {
+test("history navigation during the retry delay discards the interrupted reminder", async () => {
+	const h = await createHarness([blocked, { text: "Clean" }], [rule()]);
+	const ids = await h.submit("run the probe");
+	await h.waitFor(() => h.assistantStops().length === 1 && !h.session.isStreaming, "interrupted run ended");
+	expect(h.session.isTtsrAbortPending).toBe(true);
+	const target = h.sessionManager.getEntries().find(e => e.type === "message" && e.message.role === "user");
+	if (!target) throw new Error("Expected a user entry");
+	expect((await h.session.navigateTree(target.id)).cancelled).toBe(false);
+	await h.settleAgent();
+	await h.settledStatus(ids);
+	await expectCompleted(h, await h.submit("benign"), "Clean");
+	expect(h.streamCalls()).toBe(2);
+}, 30_000);
+
+for (const phase of ["before wait", "during wait", "at idle"]) {
+	test(`terminal abort ${phase} does not leak a reminder into the next turn`, async () => {
 		const h = await createHarness([blocked, { text: "Clean" }], [rule()], true);
 		const ids = await h.submit("run the probe");
 		await h.waitFor(() => h.assistantStops().length === 1, "aborted message");
-		if (delay) await Bun.sleep(delay);
+		if (phase !== "before wait") await Bun.sleep(100);
 		expect(h.session.isTtsrAbortPending).toBe(true);
 		const handle = h.session.activePromptHandle;
 		if (!handle) throw new Error("Expected an interrupted prompt");
-		await h.session.abortPromptAndWait(handle, { graceMs: 3000, terminal: { scope: "turn" } });
+		const abort = () => h.session.abortPromptAndWait(handle, { graceMs: 3000, terminal: { scope: "turn" } });
+		const proof = await (phase === "at idle" ? h.session.agent.waitForIdle().then(abort) : abort());
+		expect(proof.status).toBe("settled");
 		await h.settleAgent();
-		await h.settledStatus(ids);
+		expect(await h.settledStatus(ids)).toMatchObject({ status: "terminal_ok", outcome: { reason: "cancelled" } });
 		expect(h.correlated("agent_end", ids)).toHaveLength(1);
 		await expectCompleted(h, await h.submit("benign"), "Clean");
 		expect(h.streamCalls()).toBe(2);
