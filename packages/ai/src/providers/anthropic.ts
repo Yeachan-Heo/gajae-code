@@ -238,27 +238,21 @@ function injectedClientDefaultBetaHeader(client: Anthropic): string | undefined 
 		._options?.defaultHeaders;
 	if (!defaultHeaders) return undefined;
 	if (defaultHeaders instanceof Headers) return defaultHeaders.get("anthropic-beta") ?? undefined;
-	let value: string | undefined;
-	if (Array.isArray(defaultHeaders)) {
-		const values: string[] = [];
-		for (const entry of defaultHeaders) {
-			const [name, headerValue] = entry as readonly [string, unknown];
-			if (typeof name !== "string" || name.toLowerCase() !== "anthropic-beta") continue;
-			const candidates = Array.isArray(headerValue) ? headerValue : [headerValue];
-			const joined = candidates
-				.filter((candidate): candidate is string => typeof candidate === "string")
-				.map(candidate => candidate.trim())
-				.filter(Boolean)
-				.join(",");
-			if (joined) values.push(joined);
-		}
-		return values.length ? values.join(",") : undefined;
+	const rows = Array.isArray(defaultHeaders);
+	const values: string[] = [];
+	for (const [name, headerValue] of rows ? defaultHeaders : Object.entries(defaultHeaders)) {
+		if (typeof name !== "string" || name.toLowerCase() !== "anthropic-beta") continue;
+		const candidates = Array.isArray(headerValue) ? headerValue : [headerValue];
+		const joined = candidates
+			.filter((candidate): candidate is string => typeof candidate === "string")
+			.map(candidate => candidate.trim())
+			.filter(Boolean)
+			.join(",");
+		if (!joined) continue;
+		if (!rows) values.length = 0;
+		values.push(joined);
 	}
-	for (const [name, headerValue] of Object.entries(defaultHeaders)) {
-		if (name.toLowerCase() !== "anthropic-beta") continue;
-		if (typeof headerValue === "string" && headerValue.trim()) value = headerValue;
-	}
-	return value;
+	return values.length ? values.join(",") : undefined;
 }
 
 /**

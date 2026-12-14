@@ -480,6 +480,19 @@ describe("Anthropic on-demand compaction request", () => {
 		expect(message.compaction).toBe(true);
 	});
 
+	it("preserves array-valued object defaults when adding the compaction beta", async () => {
+		const { fetch, calls } = capturingFetch(() => compactionResponse("Summary."));
+		const defaults = ["context-management-2025-06-27", "interleaved-thinking-2025-05-14"];
+		const client = new Anthropic({
+			apiKey: "test-key",
+			baseURL: model.baseUrl,
+			fetch,
+			defaultHeaders: { "Anthropic-Beta": defaults },
+		});
+		await streamAnthropic(model, context, { client, compaction: { type: "summarize" } }).result();
+		expect(calls[0].beta.split(",").map(value => value.trim())).toEqual([...defaults, ANTHROPIC_COMPACTION_BETA]);
+	});
+
 	it("does not double the compaction beta already present in the client defaults", async () => {
 		const { fetch, calls } = capturingFetch(() => compactionResponse("Default-carried summary."));
 		const client = new Anthropic({
