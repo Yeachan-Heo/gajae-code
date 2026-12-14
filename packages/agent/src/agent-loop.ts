@@ -4,10 +4,16 @@
  */
 
 import { types as nodeUtilTypes } from "node:util";
+import type {
+	AssistantMessage,
+	AssistantMessageEvent,
+	Context,
+	ToolChoice,
+	ToolResultMessage,
+	TSchema,
+	UserMessage,
+} from "@gajae-code/ai";
 import {
-	type AssistantMessage,
-	type AssistantMessageEvent,
-	type Context,
 	classifyContextOverflow,
 	classifyFallbackTrigger,
 	EventStream,
@@ -16,14 +22,10 @@ import {
 	SERVER_OVERLOADED_PROVIDER_CODE,
 	sanitizeProviderDiagnostic,
 	streamSimple,
-	type ToolChoice,
-	type ToolResultMessage,
-	type TSchema,
 	transportFailureFacts,
-	type UserMessage,
 	validateToolArguments,
 	zodToWireSchema,
-} from "@gajae-code/ai";
+} from "@gajae-code/ai/agent-runtime";
 import {
 	COMPOSER_BASH_POLICY_RECOVERY_PROMPT,
 	isCurrentComposerBashPolicyBlockedError,

@@ -1,28 +1,26 @@
 /** Agent class that uses the agent-loop directly.
  * No transport abstraction - calls streamSimple via the loop.
  */
-import {
-	type AssistantMessage,
-	type AssistantMessageEvent,
-	type CursorExecHandlers,
-	type CursorToolResultHandler,
-	type Effort,
-	getBundledModel,
-	type ImageContent,
-	type Message,
-	type Model,
-	type ProviderDiagnostic,
-	type ProviderSessionState,
-	readProviderDiagnostic,
-	type ServiceTier,
-	type SimpleStreamOptions,
-	streamSimple,
-	type TextContent,
-	type ThinkingBudgets,
-	type ToolChoice,
-	type ToolResultMessage,
-	type UserMessage,
+import type {
+	AssistantMessage,
+	AssistantMessageEvent,
+	CursorExecHandlers,
+	CursorToolResultHandler,
+	Effort,
+	ImageContent,
+	Message,
+	Model,
+	ProviderDiagnostic,
+	ProviderSessionState,
+	ServiceTier,
+	SimpleStreamOptions,
+	TextContent,
+	ThinkingBudgets,
+	ToolChoice,
+	ToolResultMessage,
+	UserMessage,
 } from "@gajae-code/ai";
+import { getBundledModel, readProviderDiagnostic, streamSimple } from "@gajae-code/ai/agent-runtime";
 import {
 	CURSOR_COMPOSER_BASH_POLICY_RECOVERY_PROMPT,
 	isCurrentComposerBashPolicyBlockedError,

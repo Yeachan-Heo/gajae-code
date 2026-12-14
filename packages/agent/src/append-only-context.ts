@@ -16,7 +16,7 @@
 
 import * as util from "node:util";
 import type { Context, Message, Tool } from "@gajae-code/ai";
-import { carryThinkingPrefixInvalidated } from "@gajae-code/ai/core";
+import { carryThinkingPrefixInvalidated } from "@gajae-code/ai/providers/transform-messages";
 import { normalizeTools } from "./agent-loop";
 import { seedDigest, snapshotSeedMessage } from "./seed-snapshot";
 import type { AgentContext } from "./types";

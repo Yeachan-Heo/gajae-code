@@ -1,5 +1,5 @@
 import type { Message } from "@gajae-code/ai";
-import { carryThinkingPrefixInvalidated } from "@gajae-code/ai/core";
+import { carryThinkingPrefixInvalidated } from "@gajae-code/ai/providers/transform-messages";
 
 // Only detached JSON trees created here qualify. Object.freeze on a caller's
 // root is insufficient: nested content, accessors and toJSON can still change.
