@@ -69,6 +69,7 @@ A tmux server keeps the environment of the command that started it, and gives it
 
 - The GJC in the pane reads the `.env` files itself, with the usual precedence. Other programs in that tmux server, such as a shell in a window you open there, do not get the values. Export those that they need.
 - With `gjc --tmux --worktree`, the GJC in the pane also reads the project `.env` of the directory you launched it from, as `gjc --worktree` does without tmux. If the worktree has its own `.env`, it supplies only the names that the other one does not set.
+- A value that a program reads when it starts must be exported, and not repeated in the project `.env`. An exported `NODE_EXTRA_CA_CERTS` that the project `.env` also sets counts as the project's, so the GJC in the pane gets it only after it has started, which is too late.
 - A server that is already running keeps its environment until it exits. To get rid of values that an earlier GJC version left there, close its sessions, or remove a name with `tmux set-environment -g -u NAME`.
 
 Keys are used exactly as written. A `PI_`-prefixed key in a `.env` file is not mirrored to its `GJC_` counterpart, or the reverse — where both spellings are accepted it is because the reading code asks for both names.

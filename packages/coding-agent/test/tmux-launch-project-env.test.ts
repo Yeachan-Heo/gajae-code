@@ -4,9 +4,11 @@
  * of their project there; the gjc in the pane reads the `.env` files itself.
  */
 import { afterEach, describe, expect, it } from "bun:test";
+import { readFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { classifyCgroup } from "../src/gjc-runtime/tmux-owner-isolation";
 
 type Env = Record<string, string>;
 interface Seen {
@@ -22,6 +24,10 @@ const NAMES = /^(?:PROBE_|OPENAI_API_KEY$|GJC_NOTIFY$|GJC_TMUX_PROFILE$|GJC_TMUX
 const tmux = process.platform === "win32" ? null : Bun.which("tmux");
 const roots: string[] = [];
 const servers: Env[] = [];
+
+/** Bun's dotenv loader turns the first into a line break, and reads the second over two lines. */
+const MULTILINE = { PROBE_ESCAPED: '"a\\nb"', PROBE_LINES: '"first\nsecond"' };
+const MULTILINE_LOADED = { PROBE_ESCAPED: "a\nb", PROBE_LINES: "first\nsecond" };
 
 const dotenv = (env: Env) =>
 	Object.entries(env)
@@ -57,8 +63,14 @@ describe.skipIf(process.platform === "win32")("the environment of a command that
 	}, 60_000);
 });
 
-// Linux launches first need a cgroup that is proven safe, which a test runner may not have.
-describe.skipIf(!tmux || process.platform !== "darwin")("the tmux server that a terminal gjc starts", () => {
+// A Linux launch first needs a cgroup that is proven safe, which a test runner may not have.
+const tmuxCanStart =
+	process.platform === "darwin" ||
+	(process.platform === "linux" &&
+		classifyCgroup({ platform: "linux", cgroupText: readFileSync("/proc/self/cgroup", "utf8") }).classification ===
+			"safe");
+
+describe.skipIf(!tmux || !tmuxCanStart)("the tmux server that a terminal gjc starts", () => {
 	async function setup(shell: Env = {}, agent: Env = {}) {
 		// Short, so that the socket path stays within the system's limit.
 		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-tl-")));
@@ -143,13 +155,23 @@ describe.skipIf(!tmux || process.platform !== "darwin")("the tmux server that a 
 				{ PROBE_USER: "user" },
 			);
 			const values = {
+				...MULTILINE,
+				PROBE_USER_REF: "x$PROBE_USER",
 				PROBE_PROJECT: "a",
 				PROBE_BOTH: "a",
 				PROBE_DYNAMIC: "$HOME/a",
 				OPENAI_API_KEY: "project-key",
 			};
 			const first = await start(await project("a", values), [...args]);
-			expect(first.loaded).toMatchObject({ PROBE_PROJECT: "a", PROBE_BOTH: "shell", PROBE_USER: "user" });
+			expect(first.loaded).toMatchObject({
+				...MULTILINE_LOADED,
+				PROBE_PROJECT: "a",
+				PROBE_BOTH: "shell",
+				PROBE_USER: "user",
+				PROBE_USER_REF: "x",
+			});
+			// A broker or daemon started from the pane reads the user's files itself.
+			expect(probed(first.passedOn)).toEqual({ PROBE_SHELL: "shell", PROBE_BOTH: "shell" });
 			expect(first.loaded.PROBE_DYNAMIC).toEndWith("/home/a");
 			expect(probed(server())).toEqual({ PROBE_SHELL: "shell", PROBE_BOTH: "shell" });
 
@@ -172,8 +194,10 @@ describe.skipIf(!tmux || process.platform !== "darwin")("the tmux server that a 
 	}, 60_000);
 
 	it("gives a worktree the .env of the checkout it was launched from, as the project's values", async () => {
-		const { project, server, start } = await setup({ PROBE_SHELL: "shell" });
+		const { project, server, start } = await setup({ PROBE_SHELL: "shell" }, { PROBE_USER: "user" });
 		const cwd = await project("it's a", {
+			...MULTILINE,
+			PROBE_USER_REF: "$PROBE_USER",
 			PROBE_PROJECT: "a",
 			PROBE_DYNAMIC: "$HOME/a",
 			OPENAI_API_KEY: "project-key",
@@ -181,7 +205,14 @@ describe.skipIf(!tmux || process.platform !== "darwin")("the tmux server that a 
 		const launch = ["launch", "--tmux", "--worktree"];
 		const seen = await start(cwd, [...launch, "feat"]);
 		expect(seen.cwd).toStartWith(path.join(cwd, ".worktrees"));
-		expect(seen.loaded).toMatchObject({ PROBE_PROJECT: "a", PROBE_SHELL: "shell", OPENAI_API_KEY: "project-key" });
+		expect(seen.loaded).toMatchObject({
+			...MULTILINE_LOADED,
+			// The user's own values are not available to a project's, as without tmux.
+			PROBE_USER_REF: "",
+			PROBE_PROJECT: "a",
+			PROBE_SHELL: "shell",
+			OPENAI_API_KEY: "project-key",
+		});
 		expect(seen.loaded.PROBE_DYNAMIC).toEndWith("/home/a");
 		// Still a project's values: no credential, not passed to a broker, and the marker is gone.
 		expect(seen.credential).toBeNull();
