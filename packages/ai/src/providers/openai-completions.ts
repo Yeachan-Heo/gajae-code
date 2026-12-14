@@ -433,6 +433,40 @@ function findFirstTag(text: string, tags: readonly string[]): { index: number; t
 	return { index: earliestIndex, tag: earliestTag };
 }
 
+interface MarkdownQuoteState {
+	/** Inside a ``` fence. */
+	fence: boolean;
+	/** Inside a single-backtick code span (ends at a newline). */
+	inline: boolean;
+	/** Length of a backtick run that may continue in the next chunk. */
+	ticks: number;
+}
+
+function closeBacktickRun(state: MarkdownQuoteState): MarkdownQuoteState {
+	if (state.ticks === 0) return state;
+	if (state.ticks >= 3 && !state.inline) return { fence: !state.fence, inline: false, ticks: 0 };
+	if (state.fence) return { ...state, ticks: 0 };
+	return { fence: false, inline: !state.inline, ticks: 0 };
+}
+
+function advanceMarkdownQuoteState(state: MarkdownQuoteState, text: string): MarkdownQuoteState {
+	let next = state;
+	for (const char of text) {
+		if (char === "`") {
+			next = { ...next, ticks: next.ticks + 1 };
+			continue;
+		}
+		next = closeBacktickRun(next);
+		if (char === "\n" && next.inline) next = { ...next, inline: false };
+	}
+	return next;
+}
+
+function isMarkdownQuoted(state: MarkdownQuoteState): boolean {
+	const settled = closeBacktickRun(state);
+	return settled.fence || settled.inline;
+}
+
 function getTrailingPartialTag(text: string, tags: readonly string[]): string {
 	let maxLength = 0;
 	for (const tag of tags) {
@@ -1085,6 +1119,13 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				requestedToolChoiceLevel(options?.toolChoice).requestedLevel !== "none";
 			let malformedVeniceTail = "";
 			let malformedVeniceCall = false;
+			// Markdown quote state of the text already emitted, so a marker inside a
+			// code span or fence is treated as a quoted example rather than a leak.
+			let veniceQuote: MarkdownQuoteState = { fence: false, inline: false, ticks: 0 };
+			const emitVenice = (output: string): string => {
+				veniceQuote = advanceMarkdownQuoteState(veniceQuote, output);
+				return output;
+			};
 			const filterMalformedVenice = (delta: string): string => {
 				if (!checkMalformedVenice || !delta) return delta;
 				if (malformedVeniceCall) return "";
@@ -1096,13 +1137,20 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 					marker;
 					marker = findFirstTag(remaining, malformedVeniceTags)
 				) {
+					if (isMarkdownQuoted(advanceMarkdownQuoteState(veniceQuote, clean + remaining.slice(0, marker.index)))) {
+						const next = marker.index + marker.tag.length;
+						clean += remaining.slice(0, next);
+						remaining = remaining.slice(next);
+						continue;
+					}
 					const candidate = remaining.slice(marker.index + marker.tag.length);
 					// A standalone _i example is ambiguous. The observed broken payload
-					// continues with a separate command parameter after the mismatched close.
+					// continues with a separate named parameter (command, path, code,
+					// input, ...) after the mismatched close.
 					const closer = marker.tag.startsWith("<｜") ? "</｜DSML｜ parameter>" : "</|DSML| parameter>";
 					const nextParameter = marker.tag.startsWith("<｜")
-						? '<｜DSML｜ parameter name="command"'
-						: '<|DSML| parameter name="command"';
+						? '<｜DSML｜ parameter name="'
+						: '<|DSML| parameter name="';
 					const closeIndex = candidate.indexOf(closer);
 					const value = closeIndex < 0 ? "" : candidate.slice(0, closeIndex);
 					const suffix = closeIndex < 0 ? "" : candidate.slice(closeIndex + closer.length).trimStart();
@@ -1110,7 +1158,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 					if (hasValue && suffix.startsWith(nextParameter)) {
 						malformedVeniceCall = true;
 						malformedVeniceTail = "";
-						return clean + remaining.slice(0, marker.index);
+						return emitVenice(clean + remaining.slice(0, marker.index));
 					}
 					const partialCloser = getTrailingPartialTag(candidate, [closer]);
 					if (
@@ -1120,14 +1168,14 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 						(hasValue && candidate.length <= 8192 && nextParameter.startsWith(suffix))
 					) {
 						malformedVeniceTail = remaining.slice(marker.index);
-						return clean + remaining.slice(0, marker.index);
+						return emitVenice(clean + remaining.slice(0, marker.index));
 					}
 					const next = marker.index + marker.tag.length;
 					clean += remaining.slice(0, next);
 					remaining = remaining.slice(next);
 				}
 				malformedVeniceTail = getTrailingPartialTag(remaining, malformedVeniceTags);
-				return clean + remaining.slice(0, remaining.length - malformedVeniceTail.length);
+				return emitVenice(clean + remaining.slice(0, remaining.length - malformedVeniceTail.length));
 			};
 
 			const kimiHealer = modelMayLeakKimiToolCalls(model.provider, model.id) ? new ToolCallHealer() : undefined;
