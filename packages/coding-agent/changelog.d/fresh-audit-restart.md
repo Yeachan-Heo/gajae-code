@@ -6,4 +6,5 @@
 
 ### Changed
 
+- With secret masking enabled, an audit refuses nested JSON that reveals a configured secret in transcript evidence or critic output. Restart also checks historical records and refuses truncated tool arguments because the saved prefix cannot establish what was masked before clipping.
 - `extractUserRequests(entries, redact?, recordedSeeds?)` returns `pendingImages` as tagged inline payloads or carried references for `resolveUserRequestImages`. The `fresh-audit-restart` custom message type is reserved for the restart transition. A recorded request can have `carried: true`; `userRequests.unverifiedSeeds` counts omitted, unverifiable seed messages.

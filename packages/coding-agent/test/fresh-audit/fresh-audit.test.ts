@@ -3257,6 +3257,78 @@ describe("fresh-audit publication and sharing", () => {
 		await expect(sdkModule.restartFromAuditArtifact(session, audit.artifact)).rejects.toThrow(/masking/i);
 	});
 
+	it.each(["producer", "restart", "unrelated"] as const)("checks nested JSON secrets at %s", async phase => {
+		const { session, sessionManager } = ctx;
+		const secret = 'Nested"Line-4V7\nPath\\Canary-8Q1';
+		const enable = () =>
+			Object.defineProperty(session, "secretObfuscator", {
+				value: new SecretObfuscator(
+					[{ type: "plain", content: phase === "unrelated" ? "OtherCanary" : secret }],
+					randomBytes(32),
+				),
+				configurable: true,
+			});
+		await submit();
+		const source = sessionManager.getSessionId();
+		const goal = JSON.stringify({ detail: JSON.stringify({ value: secret }) });
+		queueVerdict({ ...VERDICT, goal });
+		if (phase === "producer") {
+			enable();
+			await expect(runFreshAudit(session)).rejects.toThrow(/masking/i);
+			noPublication();
+			return;
+		}
+		const audit = await runFreshAudit(session);
+		expect(audit.record.verdict.goal).toBe(goal);
+		enable();
+		const restart = sdkModule.restartFromAuditArtifact(session, audit.artifact);
+		if (phase === "unrelated") {
+			expect(await restart).toBeDefined();
+			expect(sessionManager.getSessionId()).not.toBe(source);
+		} else {
+			await expect(restart).rejects.toThrow(/masking/i);
+			expect(sessionManager.getSessionId()).toBe(source);
+		}
+	});
+
+	it("checks nested JSON keys in user evidence before critic dispatch", async () => {
+		await submit();
+		const secret = 'Nested"Key\nWith\\Escapes';
+		Object.defineProperty(ctx.session, "secretObfuscator", {
+			value: new SecretObfuscator([{ type: "plain", content: secret }], randomBytes(32)),
+			configurable: true,
+		});
+		const focus = `12" monitor: ${JSON.stringify({ [secret]: true })}`;
+		await expect(runFreshAudit(ctx.session, { focus })).rejects.toThrow(/masking/i);
+		expect(mock.calls).toHaveLength(0);
+		noPublication();
+	});
+
+	it("refuses individually clipped tool arguments after a mask change", async () => {
+		const { session, sessionManager } = ctx;
+		await submit();
+		const secret = "BoundaryCanary-SecretSuffix";
+		const msg = assistantWithTool();
+		msg.content = [
+			{ type: "toolCall", id: "probe-find", name: "find", arguments: { paths: ["x".repeat(585) + secret] } },
+		];
+		sessionManager.appendMessage(msg);
+		const audit = await runFreshAudit(session);
+		const call = audit.record.bundle.trace.entries.find(entry => entry.kind === "tool_call" && entry.tool === "find");
+		if (call?.kind !== "tool_call") throw new Error("missing find trace");
+		expect(call.argumentsTruncated).toBe(true);
+		expect(typeof call.arguments).toBe("object");
+		expect(JSON.stringify(call.arguments)).toContain("BoundaryCanary");
+		expect(JSON.stringify(call.arguments)).not.toContain(secret);
+		Object.defineProperty(session, "secretObfuscator", {
+			value: new SecretObfuscator([{ type: "plain", content: secret }], randomBytes(32)),
+			configurable: true,
+		});
+		const source = sessionManager.getSessionId();
+		await expect(sdkModule.restartFromAuditArtifact(session, audit.artifact)).rejects.toThrow(/masking/i);
+		expect(sessionManager.getSessionId()).toBe(source);
+	});
+
 	it.each([true, false])("checks JSON-escaped secrets in saved tool arguments (clipped: %s)", async clipped => {
 		const { session, sessionManager } = ctx;
 		const secret = 'TraceOnly"Canary-8Q1';

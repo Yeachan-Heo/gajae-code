@@ -10,6 +10,7 @@ import { listActiveSkills, readVisibleSkillActiveStateWithStatus } from "../skil
 
 import {
 	assertFreshAuditSessionIdentity,
+	assertNestedJsonMasked,
 	captureFreshAuditSessionIdentity,
 	durableSessionId,
 	type FreshAuditRecord,
@@ -351,19 +352,17 @@ function assertCopySafe(session: AgentSession, record: FreshAuditRecord): void {
 	// Never run unbounded user regexes on an old Git snapshot. Fresh audits
 	// with such rules withhold both the workspace and its directory.
 	if (!workspaceSafeToCopy(record.bundle, bounded)) refuse();
-	// boundArguments may emit only a prefix of a JSON object. Escaped strings
-	// in that prefix cannot be checked as the original structured arguments.
-	if (
-		record.bundle.trace.entries.some(
-			entry => entry.kind === "tool_call" && entry.argumentsTruncated && typeof entry.arguments === "string",
-		)
-	)
-		refuse();
+	// Both individual fields and serialized objects can lose a secret's suffix.
+	// The saved prefix cannot prove compatibility with the current policy.
+	if (record.bundle.trace.entries.some(entry => entry.kind === "tool_call" && entry.argumentsTruncated)) {
+		throw new Error("Secret masking cannot verify truncated tool arguments. Restart from this audit refused.");
+	}
 	if (record.bundle.userRequests.entries.some(request => request.images?.length)) refuse();
 	const redact = bounded.withholdWorkspace ? (text: string) => mask.obfuscate(text) : bounded;
 	function check(value: unknown): void {
 		if (typeof value === "string") {
 			if (redact(value) !== value) refuse();
+			assertNestedJsonMasked(value, redact);
 			return;
 		}
 		if (!value || typeof value !== "object") return;

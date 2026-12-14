@@ -545,7 +545,13 @@ async function runAdmittedFreshAudit(session: AgentSession, options: RunFreshAud
 	// Mask configured secrets before the evidence is bounded or JSON-encoded; the model-boundary
 	// obfuscation only matches literal values, so it misses a secret once it is escaped or cut.
 	const obfuscator = session.secretObfuscator;
-	const redact = obfuscator?.hasSecrets() ? (text: string) => obfuscator.obfuscate(text) : undefined;
+	const redact = obfuscator?.hasSecrets()
+		? (text: string) => {
+				const masked = obfuscator.obfuscate(text);
+				assertNestedJsonMasked(masked, value => obfuscator.obfuscate(value));
+				return masked;
+			}
+		: undefined;
 	const { bundle, bundleHash, evidenceHash, attachments } = await collectEvidenceBundle({
 		sessionId,
 		cwd,
@@ -674,6 +680,36 @@ async function runAdmittedFreshAudit(session: AgentSession, options: RunFreshAud
 	};
 	const artifact = await publishFreshAuditRecord(record, stage);
 	return { artifact, record };
+}
+
+/** Check quoted JSON tokens individually, including keys, repeated keys and JSON
+ * embedded in prose. Never rewrite serialized evidence or recurse without a bound. */
+export function assertNestedJsonMasked(text: string, redact: (text: string) => string, depth = 0): void {
+	if (!text.includes('"')) return;
+	// A stray quote in the surrounding prose must not shift token alignment.
+	// Each unescaped quote can end one candidate and start the next.
+	let start = -1;
+	for (let i = 0; i < text.length; i++) {
+		if (text[i] === "\\") {
+			i++;
+			continue;
+		}
+		if (text[i] !== '"') continue;
+		const previous = start;
+		start = i;
+		if (previous < 0) continue;
+		const token = text.slice(previous, i + 1);
+		let decoded: string;
+		try {
+			decoded = JSON.parse(token);
+		} catch {
+			continue; // Ordinary quoted prose need not be valid JSON.
+		}
+		if (depth >= 8 || redact(decoded) !== decoded) {
+			throw new Error("Secret masking could not verify nested JSON in the fresh audit.");
+		}
+		assertNestedJsonMasked(decoded, redact, depth + 1);
+	}
 }
 
 function serializeFreshAuditRecord(record: FreshAuditRecord): string {
