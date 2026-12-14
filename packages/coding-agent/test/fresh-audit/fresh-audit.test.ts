@@ -1421,6 +1421,14 @@ describe("fresh-audit publication and sharing", () => {
 		expect(mock.calls).toHaveLength(2);
 	});
 
+	it("refuses a confined session before starting the unconfined critic", async () => {
+		await submit();
+		vi.spyOn(ctx.sessionManager, "isFilesystemConfined").mockReturnValue(true);
+		await expect(runFreshAudit(ctx.session)).rejects.toThrow("unavailable in a confined session");
+		expect(mock.calls).toHaveLength(0);
+		noPublication();
+	});
+
 	it("refuses a blocked request image before dispatch but delivers it when the policy permits", async () => {
 		await submit(true);
 		ctx.session.settings.set("images.blockImages", true);
