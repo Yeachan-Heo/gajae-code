@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { AsyncJobManager } from "../../src/async";
+import { type Rule, resetActiveRulesForTests, setActiveRules } from "../../src/capability/rule";
 import { Settings } from "../../src/config/settings";
 import * as pythonKernel from "../../src/eval/py/kernel";
 import { InternalUrlRouter } from "../../src/internal-urls";
@@ -17,6 +18,7 @@ const cleanup: string[] = [];
 
 afterEach(async () => {
 	vi.restoreAllMocks();
+	resetActiveRulesForTests();
 	await Promise.all(cleanup.splice(0).map(dir => fs.rm(dir, { recursive: true, force: true })));
 });
 
@@ -113,11 +115,11 @@ describe("--confine tool surface", () => {
 		expect(preflight).toHaveBeenCalled();
 	});
 
-	it("refuses memory://, issue://, and pr:// inside a confined tool call", async () => {
+	it("refuses memory://, local://, issue://, and pr:// inside a confined tool call", async () => {
 		const { root } = await tempRoot();
 		const router = InternalUrlRouter.instance();
 		const confinement = WorkspaceConfinement.forRoot(root);
-		for (const url of ["memory://root", "issue://1", "pr://owner/repo/1"]) {
+		for (const url of ["memory://root", "local://notes.md", "issue://1", "pr://owner/repo/1"]) {
 			const outcome = await runWithWorkspaceConfine(confinement, () => router.resolve(url, { cwd: root })).then(
 				() => "resolved",
 				error => String(error),
@@ -126,6 +128,42 @@ describe("--confine tool surface", () => {
 		}
 		const docs = await runWithWorkspaceConfine(confinement, () => router.resolve("gjc://", { cwd: root }));
 		expect(docs.content.length).toBeGreaterThan(0);
+	});
+
+	it("serves rule:// to a confined call only from rules a session confined to that root loaded", async () => {
+		const { parent, root } = await tempRoot();
+		const router = InternalUrlRouter.instance();
+		const rule: Rule = {
+			name: "house-style",
+			path: path.join(parent, "house-style.md"),
+			content: "RULE_BODY_MARKER",
+			_source: { provider: "test", providerName: "test", path: path.join(parent, "house-style.md"), level: "user" },
+		};
+		const nested = path.join(root, "pkg");
+		await fs.mkdir(nested);
+		const other = path.join(parent, "other");
+		await fs.mkdir(other);
+		const read = (confinedRoot: string | undefined) => {
+			const resolve = () => router.resolve("rule://house-style", { cwd: confinedRoot ?? root });
+			return (
+				confinedRoot ? runWithWorkspaceConfine(WorkspaceConfinement.forRoot(confinedRoot), resolve) : resolve()
+			).then(
+				resource => resource.content,
+				error => String(error),
+			);
+		};
+
+		// Rules an ordinary session loaded: readable unconfined, never from a confined call.
+		setActiveRules([rule]);
+		expect(await read(undefined)).toBe("RULE_BODY_MARKER");
+		expect(await read(root)).toContain("belong to another session");
+
+		// Rules a session confined to `root` loaded: readable there and after narrowing into
+		// `pkg`, not from a session confined elsewhere.
+		setActiveRules([rule], WorkspaceConfinement.forRoot(root).root);
+		expect(await read(root)).toBe("RULE_BODY_MARKER");
+		expect(await read(nested)).toBe("RULE_BODY_MARKER");
+		expect(await read(other)).toContain("belong to another session");
 	});
 });
 

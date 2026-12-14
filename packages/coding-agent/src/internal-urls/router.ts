@@ -18,10 +18,17 @@ import { RuleProtocolHandler } from "./rule-protocol";
 import type { InternalResource, InternalUrl, ProtocolHandler, ResolveContext } from "./types";
 
 /**
- * Schemes a confined session cannot read: `memory://` serves every in-process session's
- * memory root, and `issue://`/`pr://` run the host `gh` with the user's credentials.
+ * Schemes a confined session cannot read, with the reason: `memory://` serves every
+ * in-process session's memory root, `local://` serves the storage of whichever session
+ * owns the process (a confined session cannot write it), and `issue://`/`pr://` run the
+ * host `gh` with the user's credentials.
  */
-const CONFINED_UNAVAILABLE_SCHEMES: ReadonlySet<string> = new Set(["memory", "issue", "pr"]);
+const CONFINED_UNAVAILABLE_SCHEMES: ReadonlyMap<string, string> = new Map([
+	["memory", "it reads memories of other sessions"],
+	["local", "it reads session storage outside the root"],
+	["issue", "it reads GitHub with the host's gh credentials"],
+	["pr", "it reads GitHub with the host's gh credentials"],
+]);
 
 export class InternalUrlRouter {
 	static #instance: InternalUrlRouter | undefined;
@@ -81,10 +88,9 @@ export class InternalUrlRouter {
 			throw new Error(`Unknown protocol: ${scheme}://\nSupported: ${available || "none"}`);
 		}
 
-		if (CONFINED_UNAVAILABLE_SCHEMES.has(scheme) && getActiveWorkspaceConfinement()) {
-			throw new Error(
-				`${scheme}:// is unavailable in a confined session: it reads ${scheme === "memory" ? "memories of other sessions" : "GitHub with the host's gh credentials"}.`,
-			);
+		const confinedReason = CONFINED_UNAVAILABLE_SCHEMES.get(scheme);
+		if (confinedReason !== undefined && getActiveWorkspaceConfinement()) {
+			throw new Error(`${scheme}:// is unavailable in a confined session: ${confinedReason}.`);
 		}
 		const resource = await handler.resolve(parsed as InternalUrl, context);
 		return { ...resource, immutable: resource.immutable ?? handler.immutable };

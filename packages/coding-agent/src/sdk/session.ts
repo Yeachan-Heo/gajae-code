@@ -3784,7 +3784,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		};
 		if (!options.parentTaskPrefix) {
 			setActiveSkills(skills);
-			setActiveRules([...rulebookRules, ...alwaysApplyRules]);
+			setActiveRules(
+				[...rulebookRules, ...alwaysApplyRules],
+				sessionManager.isFilesystemConfined()
+					? WorkspaceConfinement.forRoot(sessionManager.getCwd()).root
+					: undefined,
+			);
 			// Claim process-cwd authority for the FIRST top-level session launched at
 			// the process cwd. A later sibling launched at the same root does not get
 			// the claim, so its rescope leaves process-global state (chdir,
