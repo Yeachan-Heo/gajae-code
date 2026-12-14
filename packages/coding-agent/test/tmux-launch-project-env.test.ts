@@ -202,6 +202,42 @@ describe.skipIf(!tmux || !tmuxCanStart)("the tmux server that a terminal gjc sta
 		60_000,
 	);
 
+	// The server does not get a value that the project repeats, and the pane reads `.env` too late for it to select files.
+	const modes = launches.flatMap(([label, args]) =>
+		(["BUN_ENV", "NODE_ENV"] as const).map(name => [label, name, args] as const),
+	);
+	it.each(modes)(
+		"selects the same files in the pane when the project repeats the shell's mode (%s, %s)",
+		async (_label, name, args) => {
+			const { project, server, start } = await setup({ [name]: "production" });
+			const cwd = await project("a", { [name]: "production" });
+			await fs.writeFile(
+				path.join(cwd, ".env.production"),
+				dotenv({ PROBE_MODE: "production", PROBE_PRODUCTION: "1", OPENAI_API_KEY: "project-key" }),
+			);
+			// For `BUN_ENV`, GJC itself adds this layer below the one that Bun selects.
+			await fs.writeFile(path.join(cwd, ".env.development"), dotenv({ PROBE_MODE: "development" }));
+			const seen = await start(cwd, [...args]);
+			expect(seen.loaded).toMatchObject({ [name]: "production", PROBE_MODE: "production", PROBE_PRODUCTION: "1" });
+			expect(seen.credential).toBeNull();
+			expect(probed(seen.passedOn)).toEqual({});
+			expect(server()[name]).toBeUndefined();
+		},
+		60_000,
+	);
+
+	it.each(launches)(
+		"does not let a mode that only the project sets select the pane's files (%s)",
+		async (_label, args) => {
+			const { project, start } = await setup();
+			const cwd = await project("a", { BUN_ENV: "production" });
+			await fs.writeFile(path.join(cwd, ".env.production"), dotenv({ PROBE_MODE: "production" }));
+			await fs.writeFile(path.join(cwd, ".env.development"), dotenv({ PROBE_MODE: "development" }));
+			expect((await start(cwd, [...args])).loaded).toMatchObject({ PROBE_MODE: "development" });
+		},
+		60_000,
+	);
+
 	// The supervisor in the pane and its child would select different files.
 	it.skipIf(process.platform !== "darwin")(
 		"does not take a project's key for the user's when the project sets BUN_ENV",

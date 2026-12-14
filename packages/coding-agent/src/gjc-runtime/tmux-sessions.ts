@@ -69,6 +69,7 @@ import {
 	resolveGjcTmuxCommand,
 	resolveGjcTmuxProviderContext,
 	tmuxClientFlags,
+	tmuxPaneModeEnvironment,
 	tmuxServerEnvironment,
 	tmuxSocketFlags,
 	tmuxSocketPath,
@@ -866,7 +867,10 @@ export function createGjcTmuxSession(
 				}
 			: {}),
 	};
-	const childEnvironment: Record<string, string> = { ...(launch?.env ?? {}), ...managedEnvironment };
+	const childEnvironment: Record<string, string> = {
+		...(launch ? launch.env : tmuxPaneModeEnvironment(env)),
+		...managedEnvironment,
+	};
 	const executionEnv = { ...identityEnv, ...managedEnvironment };
 	// A broker has already chosen what its sessions inherit.
 	const serverEnv = launch ? executionEnv : { ...tmuxServerEnvironment(identityEnv), ...managedEnvironment };

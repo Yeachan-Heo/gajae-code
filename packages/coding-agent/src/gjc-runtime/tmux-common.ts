@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { exportedEnvValue } from "@gajae-code/utils/exported-env";
 import { gjcChildInheritedEnv } from "@gajae-code/utils/shell-config";
 import type { ResolvedTmuxBinary } from "./psmux-detect";
 import { resolveGjcTmuxBinary } from "./psmux-detect";
@@ -80,6 +81,24 @@ export function tmuxServerEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv
 	const inherited: NodeJS.ProcessEnv = gjcChildInheritedEnv(env);
 	for (const name of ["TMUX", "TMUX_TMPDIR"]) if (env[name] !== undefined) inherited[name] = env[name];
 	return inherited;
+}
+
+/**
+ * The `BUN_ENV` and `NODE_ENV` of the launching shell that `tmuxServerEnvironment` leaves out because
+ * the project's `.env` sets them too, for the command of the pane. They select which `.env.<mode>`
+ * files are read, so the gjc in the pane needs them when it starts.
+ */
+export function tmuxPaneModeEnvironment(env: NodeJS.ProcessEnv): Record<string, string> {
+	const server = tmuxServerEnvironment(env);
+	const modes: Record<string, string> = {};
+	for (const name of ["BUN_ENV", "NODE_ENV"]) {
+		const value = env[name];
+		if (value === undefined || server[name] !== undefined) continue;
+		// Without the shell's own value, this one may be the project's alone.
+		const exported = exportedEnvValue(name);
+		if (exported !== undefined) modes[name] = exported ?? value;
+	}
+	return modes;
 }
 
 export interface GjcTmuxProfileCommand {

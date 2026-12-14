@@ -65,6 +65,7 @@ import {
 	resolveGjcTmuxBinary,
 	resolveGjcTmuxCommand,
 	resolveGjcTmuxProviderContext,
+	tmuxPaneModeEnvironment,
 	tmuxServerEnvironment,
 } from "./tmux-common";
 import {
@@ -1182,6 +1183,7 @@ export function buildDefaultTmuxLaunchPlan(context: TmuxLaunchContext): TmuxLaun
 			execPath: context.execPath ?? process.execPath,
 			extraEnv: {
 				...childSigningEnv,
+				...tmuxPaneModeEnvironment(env),
 				...(context.launchProjectDir ? tmuxLaunchProjectEnv(cwd, context.launchProjectDir) : {}),
 				...childGjcSessionIdAssignment(env, identityEnv, cwd, gjcSessionId),
 				[GJC_COORDINATOR_SESSION_ID_ENV]: sessionId,
@@ -1294,6 +1296,7 @@ function prepareManagedOwnerLifecycle(plan: TmuxLaunchPlan, context: TmuxLaunchC
 							[GJC_COORDINATOR_SIDECAR_KEY_ID_ENV]: plan.coordinatorSidecarBootstrap.keyId,
 						}
 					: {}),
+				...tmuxPaneModeEnvironment(launchEnv),
 				...(context.launchProjectDir ? tmuxLaunchProjectEnv(plan.cwd, context.launchProjectDir) : {}),
 				...childGjcSessionIdAssignment(launchEnv, identityEnv, plan.cwd, gjcSessionId),
 				[GJC_COORDINATOR_SESSION_ID_ENV]: sessionId,
