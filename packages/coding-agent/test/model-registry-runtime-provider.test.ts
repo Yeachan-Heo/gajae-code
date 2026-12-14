@@ -160,6 +160,27 @@ describe("ModelRegistry runtime provider registration", () => {
 		}
 	});
 
+	test("account previews consider each model destination when enrollment has no single address", async () => {
+		const registry = new ModelRegistry(authStorage, modelsJsonPath);
+		try {
+			const model = getProviderModels(registry, "openai")[0];
+			if (!model) throw new Error("Missing OpenAI model");
+			const original = model.baseUrl;
+			try {
+				model.baseUrl = "https://other.example.test";
+				await authStorage.set("openai", bindCredentialToOrigin({ type: "api_key", key: "test" }, model.baseUrl));
+				expect(registry.getCredentialBaseUrl("openai")).toBeUndefined();
+				expect(registry.getProspectiveCredentialRowIds("openai", "session").size).toBe(1);
+				model.baseUrl = original;
+				expect(registry.getProspectiveCredentialRowIds("openai", "session").size).toBe(0);
+			} finally {
+				model.baseUrl = original;
+			}
+		} finally {
+			registry.dispose();
+		}
+	});
+
 	test("OpenAI enrollment follows transport defaults and trusted overrides", () => {
 		const { $pickCredentialEnv, readEndpointConfiguration } = utils;
 		for (const override of [undefined, "https://proxy.example.test/v1"]) {
