@@ -75,6 +75,8 @@ import {
 } from "../config/model-profile-ownership";
 import { EDIT_SNAPSHOT_EXTERNALIZED_NOTICE, editSnapshotReceipt } from "../edit/renderer";
 import type { TtsrInjectionRecord } from "../export/ttsr";
+import { FRESH_AUDIT_RESTART_MESSAGE_TYPE } from "../fresh-audit/evidence";
+import { verifyRestartSeeds } from "../fresh-audit/seed-provenance";
 import { assertSafePathComponent } from "../gjc-runtime/session-layout";
 import { writeTextAtomic } from "../gjc-runtime/state-writer";
 import type { ManagedLegacyLocalMigrationSource } from "../internal-urls/local-protocol";
@@ -3367,12 +3369,39 @@ function assertSessionContextWithinBudget(context: SessionContext): SessionConte
 	}
 	return context;
 }
+
+function isUnverifiedRestartSeed(
+	entry: SessionEntry,
+	resolveRecordedSeeds?: () => ReadonlySet<string> | undefined,
+): boolean {
+	if (entry.type === "custom_message" && entry.customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE) {
+		return !resolveRecordedSeeds?.()?.has(entry.id);
+	}
+	// A transcript cannot bypass the receipt by wrapping the reserved type as an ordinary message.
+	return (
+		entry.type === "message" &&
+		entry.message.role === "custom" &&
+		entry.message.customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE
+	);
+}
+
 export function buildSessionContext(
 	entries: SessionEntry[],
 	leafId?: string | null,
 	byId?: Map<string, SessionEntry>,
 	sessionIdentityNamespace = "legacy-session",
 	resolveClearRoot?: () => string | null,
+): SessionContext {
+	return projectSessionContext(entries, leafId, byId, sessionIdentityNamespace, resolveClearRoot);
+}
+
+function projectSessionContext(
+	entries: SessionEntry[],
+	leafId: string | null | undefined,
+	byId: Map<string, SessionEntry> | undefined,
+	sessionIdentityNamespace: string,
+	resolveClearRoot: (() => string | null) | undefined,
+	resolveRecordedSeeds?: () => ReadonlySet<string> | undefined,
 ): SessionContext {
 	// Build uuid index if not available
 	if (!byId) {
@@ -3564,6 +3593,7 @@ export function buildSessionContext(
 	const messages: AgentMessage[] = [];
 
 	const appendMessage = (entry: SessionEntry, keptAfterCompaction = false) => {
+		if (isUnverifiedRestartSeed(entry, resolveRecordedSeeds)) return;
 		if (entry.type === "message") {
 			const message = keptAfterCompaction ? markKeptTurnThinking(entry.message) : entry.message;
 			associateSessionMessageEntryId(message, entry.id);
@@ -8567,6 +8597,7 @@ export class SessionManager {
 	#residentTextBlobStore: BlobStore = new MemoryBlobStore();
 	#residentImageBlobStore: BlobStore;
 	#memoryGuardCheckpointBlobs: Map<string, Buffer> | undefined;
+	#restartSeedAgentDir: string | undefined;
 	#entryRevision = 0;
 	#leafRevision = 0;
 	/** See {@link getBranchGeneration}. */
@@ -14604,11 +14635,13 @@ export class SessionManager {
 	 */
 	#compareShadowParity(runtime: SessionMemorySidecarRuntime, entries: readonly FileEntry[]): void {
 		const eagerEntries = entries.filter((entry): entry is SessionEntry => entry.type !== "session");
-		const eagerContext = buildSessionContext(
+		const eagerContext = projectSessionContext(
 			eagerEntries.map(cloneSessionEntry),
 			this.#leafId,
 			undefined,
 			this.#sessionId,
+			undefined,
+			() => this.#recordedRestartSeeds(eagerEntries),
 		);
 		const resolvedProviderState = this.#resolvedProviderStateEntries();
 		let sidecarContext: SessionContext | undefined;
@@ -14620,13 +14653,17 @@ export class SessionManager {
 				entry.parentId = syntheticParentId;
 				syntheticParentId = entry.id;
 			}
-			if (providerEntries[0] && syntheticParentId) providerEntries[0].parentId = syntheticParentId;
-			sidecarContext = buildSessionContext(
-				[...providerStateEntries, ...providerEntries],
+			const detachedEntries = [...providerStateEntries, ...providerEntries];
+			if (providerEntries[0] && syntheticParentId) {
+				detachedEntries[providerStateEntries.length] = { ...providerEntries[0], parentId: syntheticParentId };
+			}
+			sidecarContext = projectSessionContext(
+				detachedEntries,
 				this.#leafId,
 				undefined,
 				this.#sessionId,
 				() => this.getContextClearRootId(),
+				() => this.#recordedRestartSeeds(providerEntries),
 			);
 		}
 		runtime.shadowParityCheckCount++;
@@ -22350,6 +22387,30 @@ export class SessionManager {
 		return path;
 	}
 
+	/** The SDK/runtime profile owns restart receipts; a transcript path cannot select that profile. @internal */
+	setRestartSeedAgentDir(agentDir: string): void {
+		const resolved = path.resolve(agentDir);
+		if (resolved === this.#restartSeedAgentDir) return;
+		this.#restartSeedAgentDir = resolved;
+		this.#resetMaterializedCaches();
+	}
+
+	#recordedRestartSeeds(entries: readonly SessionEntry[]): Set<string> | undefined {
+		// Model-bound entries must already contain image bytes. Reading a separate copy here
+		// would not prove the exact projection that reaches the provider.
+		return this.#restartSeedAgentDir === undefined
+			? undefined
+			: verifyRestartSeeds(this.#restartSeedAgentDir, this.#sessionId, entries, () => undefined);
+	}
+
+	/** Filter already materialized summary input without changing the transcript tree. @internal */
+	filterUnverifiedRestartSeeds(entries: SessionEntry[]): SessionEntry[] {
+		if (!entries.some(entry => isUnverifiedRestartSeed(entry))) return entries;
+		const recorded = this.#recordedRestartSeeds(entries);
+		const resolveRecorded = () => recorded;
+		return entries.filter(entry => !isUnverifiedRestartSeed(entry, resolveRecorded));
+	}
+
 	/**
 	 * Build the session context (what gets sent to the LLM).
 	 * Uses tree traversal from current leaf.
@@ -22381,8 +22442,8 @@ export class SessionManager {
 		if (!built) {
 			return this.buildSessionContext();
 		}
-		const { builtContext, hasResidentSentinel, oversized } = built;
-		if (hasResidentSentinel || oversized) {
+		const { builtContext, cacheable, oversized } = built;
+		if (!cacheable || oversized) {
 			this.#sessionContextCache = undefined;
 			this.#sessionContextCacheOversized = false;
 			if (oversized) {
@@ -22427,10 +22488,10 @@ export class SessionManager {
 		if (!built) {
 			return this.#getSessionContextForRead();
 		}
-		const { builtContext, hasResidentSentinel, oversized } = built;
+		const { builtContext, cacheable, oversized } = built;
 		this.#sessionContextCacheOversized = oversized;
 		const context = freezeInternalReadSnapshot(builtContext);
-		this.#sessionContextCache = hasResidentSentinel
+		this.#sessionContextCache = !cacheable
 			? undefined
 			: this.#materializedCachesWeaklyHeld
 				? new WeakRef(context)
@@ -22444,9 +22505,7 @@ export class SessionManager {
 		return context;
 	}
 
-	#buildFreshSessionContext():
-		| { builtContext: SessionContext; hasResidentSentinel: boolean; oversized: boolean }
-		| undefined {
+	#buildFreshSessionContext(): { builtContext: SessionContext; cacheable: boolean; oversized: boolean } | undefined {
 		// Only sentinel-free contexts are cached; revisions guard warm reads.
 		this.#hasResidentSentinel ??= this.#fileEntries.some(entry => containsResidentSentinel(entry));
 		const hasResidentSentinel = this.#hasResidentSentinel;
@@ -22461,6 +22520,8 @@ export class SessionManager {
 			resolvedProviderState = resolved;
 		}
 		const providerEntries = this.#getActivePathEntriesForProviderContext();
+		let checkedRestartSeeds = false;
+		let recordedSeeds: ReadonlySet<string> | undefined;
 		let detachedEntries: SessionEntry[];
 		if (resolvedProviderState.length === 0) {
 			detachedEntries = providerEntries;
@@ -22473,19 +22534,32 @@ export class SessionManager {
 				providerStateEntries[i] = clonedStateEntry;
 				syntheticParentId = stateEntry.id;
 			}
-			if (providerEntries[0] && syntheticParentId) {
-				providerEntries[0] = { ...providerEntries[0], parentId: syntheticParentId };
-			}
 			detachedEntries = [...providerStateEntries, ...providerEntries];
+			if (providerEntries[0] && syntheticParentId) {
+				// Re-parent only the projected entry, not its identity used for receipt validation.
+				detachedEntries[providerStateEntries.length] = { ...providerEntries[0], parentId: syntheticParentId };
+			}
 		}
-		const builtContext = buildSessionContext(detachedEntries, this.#leafId, undefined, this.#sessionId, () =>
-			this.getContextClearRootId(),
+		const builtContext = projectSessionContext(
+			detachedEntries,
+			this.#leafId,
+			undefined,
+			this.#sessionId,
+			() => this.getContextClearRootId(),
+			() => {
+				if (!checkedRestartSeeds) {
+					checkedRestartSeeds = true;
+					recordedSeeds = this.#recordedRestartSeeds(providerEntries);
+				}
+				return recordedSeeds;
+			},
 		);
 		const oversized = jsonLikeValueExceedsCacheLimit(builtContext, materializedCacheMaxBytes());
 		if (oversized) {
 			this.#holdMaterializedCachesWeakly();
 		}
-		return { builtContext, hasResidentSentinel, oversized };
+		// Receipts and blob bytes can change without advancing any transcript revision.
+		return { builtContext, cacheable: !hasResidentSentinel && !checkedRestartSeeds, oversized };
 	}
 
 	#getActivePathEntriesForProviderContext(fromId?: string | null, forceColdSidecar = false): SessionEntry[] {
@@ -26118,6 +26192,8 @@ export class SessionManager {
 		const owner = resolveSessionOwnership(ownership);
 		const destination = destinationFor(cwd, destinationInput, storage);
 		const dir = destination.directory;
+		const restartSeedAgentDir =
+			destination.kind === "managed" ? destination.securityContext.profileAgentDir : undefined;
 		const boundedCandidate = (selectedSize: number | undefined): boolean =>
 			selectedSize !== undefined &&
 			selectedSize > eagerHydrationMaxBytes() &&
@@ -26138,6 +26214,7 @@ export class SessionManager {
 				let snapshot: SessionManager | undefined;
 				try {
 					snapshot = await SessionManager.openReadOnlySnapshot(selectedPath, storage);
+					if (restartSeedAgentDir !== undefined) snapshot.setRestartSeedAgentDir(restartSeedAgentDir);
 					return canContinuePersistedHistory(snapshot.buildSessionContext().messages);
 				} catch {
 					// Unreadable as a snapshot: count it as chosen, so the search still ends at it.
@@ -26196,6 +26273,7 @@ export class SessionManager {
 					sessionMemoryMode,
 					owner,
 				);
+				if (restartSeedAgentDir !== undefined) manager.setRestartSeedAgentDir(restartSeedAgentDir);
 				if (canContinuePersistedHistory(manager.buildSessionContext().messages)) return manager;
 				await manager.close();
 				return undefined;

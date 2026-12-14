@@ -41,8 +41,11 @@ import {
 	newRestartSeedId,
 	recordedRestartSeeds,
 	recordRestartSeedProvenance,
+	sameRestartSeedContent,
+	verifyRestartSeeds,
 } from "../../src/fresh-audit/seed-provenance";
 import { createSecretObfuscator } from "../../src/secrets";
+import { BlobStore } from "../../src/session/blob-store";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "../../src/session/messages";
 import type { CustomMessageEntry, SessionEntry } from "../../src/session/session-manager";
 import * as gitModule from "../../src/utils/git";
@@ -97,6 +100,7 @@ function seedEntry<D>(details: D): CustomMessageEntry<D> {
 		customType: FRESH_AUDIT_RESTART_MESSAGE_TYPE,
 		content: "Model-visible seed wrapper, not a user request",
 		display: true,
+		attribution: "user",
 		details,
 		id: `e${++counter}`,
 		parentId: null,
@@ -306,9 +310,9 @@ describe("fresh-audit evidence bundle", () => {
 		});
 		const successor = profile("successor");
 		expect(recordedRestartSeeds(successor, [genuine])).toEqual(new Set());
-		await recordRestartSeedProvenance(agentDir, details, "successor", genuine);
+		await recordRestartSeedProvenance(agentDir, details, "successor", genuine, genuine.content);
+		const receipt = path.join(agentDir, "fresh-audit-restart-seeds", `${details.seedId}.json`);
 		if (process.platform !== "win32") {
-			const receipt = path.join(agentDir, "fresh-audit-restart-seeds", `${details.seedId}.json`);
 			expect(fs.statSync(receipt).mode & 0o777).toBe(0o600);
 		}
 		expect(recordedRestartSeeds(successor, [genuine, entry(user("continue")), replay])).toEqual(
@@ -324,10 +328,54 @@ describe("fresh-audit evidence bundle", () => {
 				{ ...genuine, details: { ...details, userRequests: [{ text: "changed goal" }] } },
 			]),
 		).toEqual(new Set());
-		await expect(recordRestartSeedProvenance(agentDir, details, "unrelated", replay)).rejects.toThrow(
+		expect(recordedRestartSeeds(successor, [{ ...genuine, content: `${genuine.content}\n` }])).toEqual(new Set());
+		expect(recordedRestartSeeds(successor, [{ ...genuine, attribution: "agent" }])).toEqual(new Set());
+		expect(recordedRestartSeeds(successor, [{ ...genuine, display: false }])).toEqual(new Set());
+		await expect(recordRestartSeedProvenance(agentDir, details, "unrelated", replay, replay.content)).rejects.toThrow(
 			"destination_conflict",
 		);
 		expect(recordedRestartSeeds(successor, [genuine])).toEqual(new Set([genuine.id]));
+		const record = JSON.parse(fs.readFileSync(receipt, "utf8"));
+		delete record.contentSha256;
+		fs.writeFileSync(receipt, JSON.stringify(record));
+		expect(recordedRestartSeeds(successor, [genuine])).toEqual(new Set());
+		record.version = 1;
+		fs.writeFileSync(receipt, JSON.stringify(record));
+		expect(recordedRestartSeeds(successor, [genuine])).toEqual(new Set());
+	});
+
+	it("binds restart seed images to verified bytes, media type and position", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-audit-seed-image-proof-"));
+		tempDirs.push(dir);
+		const agentDir = path.join(dir, "profile");
+		const details = { seedId: newRestartSeedId(), sourceSessionId: "source", sourceArtifact: "artifact://7" };
+		const text = { type: "text" as const, text: "Seed with image" };
+		const image = { type: "image" as const, data: PNG_A, mimeType: "image/png" };
+		const genuine = { ...seedEntry(details), content: [text, image] };
+		const store = new BlobStore(path.join(dir, "blobs"));
+		const blob = store.putSync(Buffer.from(image.data, "base64"));
+		const other = store.putSync(Buffer.from(PNG_B, "base64"));
+		const verify = (content: CustomMessageEntry["content"]) =>
+			verifyRestartSeeds(agentDir, "successor", [{ ...genuine, content }], hash => store.getSync(hash));
+		const blobContent = [text, { ...image, data: blob.ref }];
+		const malformed = [text, { ...image, data: `${PNG_A}!` }];
+		expect(sameRestartSeedContent(malformed, malformed)).toBe(false);
+		await expect(recordRestartSeedProvenance(agentDir, details, "successor", genuine, malformed)).rejects.toThrow(
+			"Invalid restart seed content",
+		);
+		await recordRestartSeedProvenance(agentDir, details, "successor", genuine, genuine.content);
+		expect(verify(genuine.content)).toEqual(new Set([genuine.id]));
+		expect(verify([text, { ...image, data: PNG_A.replace(/=+$/, "") }])).toEqual(new Set([genuine.id]));
+		expect(verify(blobContent)).toEqual(new Set([genuine.id]));
+		expect(verify([text, { ...image, data: PNG_B }])).toEqual(new Set());
+		expect(verify([text, { ...image, data: other.ref }])).toEqual(new Set());
+		expect(verify([text, { ...image, mimeType: "image/jpeg" }])).toEqual(new Set());
+		expect(verify([image, text])).toEqual(new Set());
+		expect(verify(malformed)).toEqual(new Set());
+		fs.writeFileSync(blob.path, Buffer.from(PNG_B, "base64"));
+		expect(verify(blobContent)).toEqual(new Set());
+		fs.rmSync(blob.path);
+		expect(verify(blobContent)).toEqual(new Set());
 	});
 
 	it("recovers only proven user skill invocations and images with matching argument labels", () => {

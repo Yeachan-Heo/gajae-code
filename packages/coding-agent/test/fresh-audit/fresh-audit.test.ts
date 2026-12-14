@@ -7,7 +7,7 @@ import { registerCustomApi, unregisterCustomApis } from "@gajae-code/ai";
 import type { AssistantMessage, ImageContent } from "@gajae-code/ai/core";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { Container, Spacer } from "@gajae-code/tui";
-import { TempDir } from "@gajae-code/utils";
+import { getBlobsDir, TempDir } from "@gajae-code/utils";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import type { ExtensionAPI, ToolCallEvent, ToolCallEventResult } from "../../src/extensibility/extensions/types";
@@ -59,6 +59,7 @@ import { createSecretObfuscator, loadSecrets, SecretObfuscator } from "../../src
 import { AgentSession, type AgentSessionEvent } from "../../src/session/agent-session";
 import { ArtifactManager } from "../../src/session/artifacts";
 import { AuthStorage } from "../../src/session/auth-storage";
+import { parseBlobRef } from "../../src/session/blob-store";
 import {
 	ManagedCommittedMutationError,
 	ManagedSessionDescendantStore,
@@ -1738,6 +1739,7 @@ describe("fresh-audit publication and sharing", () => {
 		settings: Settings,
 		sessionManager = SessionManager.create(cwd, SessionManager.managedDestination(cwd, cwd)),
 		agentDir = cwd,
+		toolNames = ["skill"],
 	) {
 		const model = registry.find(provider, id);
 		if (!model) throw new Error("missing test model");
@@ -1751,7 +1753,7 @@ describe("fresh-audit publication and sharing", () => {
 			settings,
 			sessionManager,
 			skills: [skill],
-			toolNames: ["skill"],
+			toolNames,
 			extensions: [
 				api => {
 					api.on("session_before_switch", ({ reason }) => {
@@ -3219,6 +3221,80 @@ describe("fresh-audit publication and sharing", () => {
 		}
 	});
 
+	it.each([
+		["matching trace", true],
+		["unchanged record", false],
+	] as const)("checks current profile masking before copying a saved audit: %s", async (_scenario, matches) => {
+		const secret = 'TraceOnly"Canary-8Q1\nSecondLine-4V7';
+		const escaped = JSON.stringify(secret).slice(1, -1);
+		const cwd = ctx.tempDir;
+		const agentDir = ctx.session.getSessionAgentDir();
+		const settings = ctx.session.settings.snapshot();
+		settings.set("secrets.enabled", false);
+		await Bun.write(path.join(cwd, "trace.txt"), secret);
+		const { session: source, sessionManager: sourceManager } = await createLifecycleSession(
+			cwd,
+			settings,
+			undefined,
+			agentDir,
+			["read"],
+		);
+		try {
+			mock.push({ content: [{ type: "toolCall", name: "read", arguments: { path: "trace.txt:raw" } }] });
+			await source.prompt(request);
+			const audit = await runFreshAudit(source);
+			const { trace, ...otherEvidence } = audit.record.bundle;
+			expect(trace.entries).toContainEqual(
+				expect.objectContaining({
+					kind: "tool_call",
+					tool: "read",
+					result: expect.objectContaining({ text: expect.stringContaining(secret) }),
+				}),
+			);
+			expect(JSON.stringify(otherEvidence)).not.toContain(escaped);
+			expect(JSON.stringify(audit.record.verdict)).not.toContain(escaped);
+			const sourceBytes = await readArtifact(source, audit.artifact);
+			expect(sourceBytes).toContain(escaped);
+			expect(sourceBytes).not.toContain(secret);
+			const sourceId = sourceManager.getSessionId();
+			const file = source.sessionFile;
+			if (!file) throw new Error("missing audit source transcript");
+			await source.dispose();
+
+			const configured = matches ? secret : 'Unrelated"Canary-1T6\nOtherLine-7D4';
+			await Bun.write(path.join(agentDir, "secrets.yml"), JSON.stringify([{ type: "plain", content: configured }]));
+			const maskedSettings = settings.snapshot();
+			maskedSettings.set("secrets.enabled", true);
+			const manager = await SessionManager.open(file, SessionManager.managedDestination(cwd, cwd));
+			const { session: reopened } = await createLifecycleSession(cwd, maskedSettings, manager, agentDir);
+			try {
+				const mask = reopened.secretObfuscator;
+				if (!mask?.hasSecrets()) throw new Error("expected masking from the reopened session profile");
+				expect(mask.obfuscate(configured)).not.toBe(configured);
+				// A literal provider-boundary pass cannot recognize the serialized spelling.
+				expect(mask.obfuscate(escaped)).toBe(escaped);
+				const restart = sdkModule.restartFromAuditArtifact(reopened, audit.artifact);
+				if (matches) {
+					await expect(restart).rejects.toThrow(/masking/i);
+					expect(manager.getSessionId()).toBe(sourceId);
+					expect(reopened.sessionFile).toBe(file);
+					expect(restartSeeds(reopened)).toEqual([]);
+					expect(await readArtifact(reopened, audit.artifact)).toBe(sourceBytes);
+				} else {
+					const successor = await restart;
+					if (!successor) throw new Error("restart of unchanged record was refused");
+					expect(successor.previousSessionId).toBe(sourceId);
+					expect(successor.sessionId).not.toBe(sourceId);
+					expect(await readArtifact(reopened, successor.artifact)).toBe(sourceBytes);
+				}
+			} finally {
+				await reopened.dispose();
+			}
+		} finally {
+			await source.dispose();
+		}
+	});
+
 	it("does not expand a masked seed past the transcript clipping boundary after key rotation", async () => {
 		const secret = `TOKEN-${"z".repeat(1018)}`;
 		const { session, sessionManager } = ctx;
@@ -3469,6 +3545,129 @@ describe("fresh-audit publication and sharing", () => {
 			unverifiedSeeds: 1,
 		});
 	});
+
+	for (const restore of ["SDK reopen", "switchSession"] as const) {
+		it.each([
+			["edited text", 0],
+			["substituted inline image", 765],
+			["substituted externalized image bytes", 768],
+			["intact externalized image", 768],
+		] as const)(`restores only receipt-bound seed content via ${restore}: %s`, async (scenario, size) => {
+			const { session, sessionManager } = ctx;
+			const cwd = sessionManager.getCwd();
+			const agentDir = session.getSessionAgentDir();
+			const settings = session.settings;
+			const bytes = randomBytes(size);
+			const image = { ...IMAGE, data: bytes.toString("base64") };
+			await session.prompt(request, size ? { images: [image] } : {});
+			const originalAudit = await runFreshAudit(session);
+			const successor = await sdkModule.restartFromAuditArtifact(session);
+			const file = session.sessionFile;
+			const [seed] = restartSeeds(session);
+			if (!successor || !file || !seed) throw new Error("saved successor seed missing");
+			if (restore === "SDK reopen") await session.dispose();
+			else expect(await session.newSession()).toBe(true);
+
+			const forgedText = "Forged restored objective";
+			const forgedBytes = Buffer.from(bytes);
+			if (size > 0) forgedBytes[0] = bytes[0]! ^ 1;
+			const forgedData = forgedBytes.toString("base64");
+			const transcript = await sessionFileText(file);
+			const lines = transcript.split("\n");
+			const seedLine = lines.findIndex(line => line && JSON.parse(line).id === seed.id);
+			if (seedLine < 0) throw new Error("missing persisted seed line");
+			const persisted = JSON.parse(lines[seedLine]) as CustomMessageEntry;
+			expect(persisted).toMatchObject({
+				type: "custom_message",
+				customType: FRESH_AUDIT_RESTART_MESSAGE_TYPE,
+				parentId: seed.parentId,
+				timestamp: seed.timestamp,
+				details: seed.details,
+			});
+
+			let blobFile: string | undefined;
+			let restored = session;
+			try {
+				let content = persisted.content;
+				if (scenario === "edited text") {
+					expect(content).toEqual(expect.stringContaining(request));
+					content = forgedText;
+				} else {
+					if (!Array.isArray(content) || content[1]?.type !== "image")
+						throw new Error("missing persisted seed attachment");
+					const storedImage = content[1];
+					if (scenario === "substituted inline image") {
+						expect(storedImage.data).toBe(image.data);
+						content = content.map((block, i) => (i === 1 ? { ...storedImage, data: forgedData } : block));
+					} else {
+						const hash = parseBlobRef(storedImage.data);
+						if (!hash) throw new Error("expected seed image to be externalized");
+						const storedPath = path.join(getBlobsDir(), hash);
+						expect(fs.readFileSync(storedPath)).toEqual(bytes);
+						if (scenario === "substituted externalized image bytes") {
+							// Replace only the bytes under this test's random, content-addressed reference.
+							blobFile = storedPath;
+							fs.writeFileSync(blobFile, forgedBytes);
+						}
+					}
+				}
+				if (content !== persisted.content) {
+					lines[seedLine] = JSON.stringify({ ...persisted, content });
+					await Bun.write(file, lines.join("\n"));
+				}
+
+				if (restore === "SDK reopen") {
+					const manager = await SessionManager.open(file, SessionManager.managedDestination(cwd, ctx.tempDir));
+					restored = (await createLifecycleSession(cwd, settings, manager, agentDir)).session;
+				} else {
+					expect(await session.switchSession(file)).toBe(true);
+				}
+				expect(restored.sessionManager.getSessionId()).toBe(successor.sessionId);
+
+				const followUp = "Run the next renderer check";
+				mock.reset();
+				await restored.prompt(followUp);
+				expect(mock.calls).toHaveLength(1);
+				const wire = JSON.stringify(mock.calls[0].context.messages);
+				expect(wire).toContain(followUp);
+				if (scenario === "intact externalized image") {
+					expect(wire).toContain(request);
+					expect(wire).toContain(image.data);
+					const originalImage = originalAudit.record.bundle.userRequests.entries[0].images?.[0];
+					if (!originalImage) throw new Error("source audit omitted the original image");
+					const next = await runFreshAudit(restored);
+					expect(next.record.bundle.userRequests).toEqual({
+						entries: [
+							expect.objectContaining({
+								index: 1,
+								carried: true,
+								text: request,
+								images: [expect.objectContaining({ sha256: originalImage.sha256 })],
+							}),
+							{ index: 2, text: followUp },
+						],
+						omitted: 0,
+					});
+				} else {
+					expect(wire).not.toContain(request);
+					expect(wire).not.toContain(forgedText);
+					if (size) expect(wire).not.toContain(forgedData);
+					const next = await runFreshAudit(restored);
+					expect(next.record.bundle.userRequests).toEqual({
+						entries: [{ index: 1, text: followUp }],
+						omitted: 0,
+						unverifiedSeeds: 1,
+					});
+					const criticWire = JSON.stringify(mock.calls.slice(1).map(call => call.context.messages));
+					expect(criticWire).not.toContain(forgedText);
+					if (size) expect(criticWire).not.toContain(forgedData);
+				}
+			} finally {
+				if (blobFile) fs.writeFileSync(blobFile, bytes);
+				if (restored !== session) await restored.dispose();
+			}
+		});
+	}
 
 	it("does not carry edited seed details even when the persisted successor and entry identities still match", async () => {
 		await submit();

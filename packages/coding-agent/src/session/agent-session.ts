@@ -7104,6 +7104,7 @@ export class AgentSession {
 		this.sessionManager = config.sessionManager;
 		this.settings = config.settings;
 		this.#requestedAgentDir = config.agentDir ? path.resolve(config.agentDir) : undefined;
+		this.sessionManager.setRestartSeedAgentDir(this.getSessionAgentDir());
 		this.sessionManager.setSessionMemoryMode(this.settings.get("sessionMemory.mode"));
 		this.#unregisterSessionMemorySettings = this.settings.onChanged(settingPath => {
 			if (settingPath === "sessionMemory.mode") {
@@ -17324,6 +17325,7 @@ export class AgentSession {
 			await staged.cleanup();
 			return { kind: "blocked", reason: "claim-mismatch" };
 		}
+		staged.manager.setRestartSeedAgentDir(config.agentDir || config.settings.getAgentDir());
 		const checkpointMessages = staged.manager.buildSessionContext().messages;
 		if (!util.isDeepStrictEqual(config.agent.state.messages, checkpointMessages)) {
 			await staged.cleanup();
@@ -18713,6 +18715,18 @@ export class AgentSession {
 		);
 	}
 
+	/** A copied conversation never inherits the source session's restart receipts. */
+	#dropCopiedRestartSeedMessages(): void {
+		const messages = this.agent.state.messages;
+		const isRestartSeed = (message: AgentMessage) =>
+			message.role === "custom" && message.customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE;
+		if (!messages.some(isRestartSeed)) return;
+		const retained = messages.filter(message => !isRestartSeed(message));
+		this.agent.replaceMessages(retained, {
+			historyRewrite: { reason: "session-branch", preserveSeededPrefix: true },
+		});
+	}
+
 	#withoutEphemeralCustomMessageEntries(entries: SessionEntry[]): SessionEntry[] {
 		return entries.filter(
 			entry => !(entry.type === "custom_message" && this.#isEphemeralCustomMessageType(entry.customType)),
@@ -18722,15 +18736,17 @@ export class AgentSession {
 	#getCompactionBranch(): SessionEntry[] {
 		const entries = this.#withoutEphemeralCustomMessageEntries(this.sessionManager.getBranch());
 		const reExpansionIndex = getRemoteCompactionToReExpand(entries, this.model);
-		if (reExpansionIndex < 0) return entries;
+		if (reExpansionIndex < 0) return this.sessionManager.filterUnverifiedRestartSeeds(entries);
 		// Only the suffix after the preceding compaction is eligible for re-expansion.
 		// Do not hydrate older cold-spilled bodies that prepareCompaction discards.
 		let boundaryStart = reExpansionIndex;
 		while (boundaryStart > 0 && entries[boundaryStart - 1].type !== "compaction") boundaryStart--;
-		return entries.map((entry, index) =>
-			index >= boundaryStart && (entry.type === "message" || entry.type === "custom_message")
-				? (this.sessionManager.getEntryForFidelity(entry.id) ?? entry)
-				: entry,
+		return this.sessionManager.filterUnverifiedRestartSeeds(
+			entries.map((entry, index) =>
+				index >= boundaryStart && (entry.type === "message" || entry.type === "custom_message")
+					? (this.sessionManager.getEntryForFidelity(entry.id) ?? entry)
+					: entry,
+			),
 		);
 	}
 
@@ -24395,7 +24411,6 @@ export class AgentSession {
 		if (!manager.getSessionFile()) throw new Error("Restart from audit requires a persisted successor session.");
 		let available = true;
 		let pendingSeed: Promise<AuditSeedEntry> | undefined;
-		let message: CustomMessage | undefined;
 		const persistSeed = async ({ content, details }: NewSessionAuditSeed): Promise<AuditSeedEntry> => {
 			assertCurrent();
 			const cleanLiveContext = !this.isStreaming && this.agent.state.messages.length === 0;
@@ -24409,16 +24424,6 @@ export class AgentSession {
 			assertCurrent();
 			await manager.flush();
 			assertCurrent();
-			message = {
-				role: "custom",
-				customType: entry.customType,
-				content: entry.content,
-				display: entry.display,
-				details: entry.details,
-				attribution: "user",
-				timestamp: Date.parse(entry.timestamp),
-			};
-			associateSessionMessageEntryId(message, id);
 			return { id, parentId: entry.parentId, timestamp: entry.timestamp };
 		};
 		try {
@@ -24439,9 +24444,18 @@ export class AgentSession {
 			available = false;
 		}
 		const entry = await pendingSeed;
-		if (!message || !entry) throw new Error("The new session did not receive its audit seed.");
+		if (!entry) throw new Error("The new session did not receive its audit seed.");
 		assertCurrent();
-		// The callback can bind durable provenance before the seed or hook reaches the model.
+		// Demand the same proof as a reopened session before publishing the live seed.
+		const message = manager
+			.buildSessionContext()
+			.messages.find(
+				candidate =>
+					candidate.role === "custom" &&
+					candidate.customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE &&
+					getSessionMessageEntryId(candidate) === entry.id,
+			);
+		if (!message) throw new Error("The new session's audit seed could not be verified.");
 		this.agent.appendMessage(message);
 		return entry;
 	}
@@ -24762,6 +24776,7 @@ export class AgentSession {
 					"copy-retain",
 					this.settings.get("sessionMemory.mode"),
 				);
+				forkedManager.setRestartSeedAgentDir(this.getSessionAgentDir());
 				let exactRetirement: PreparedExactMcpRetirement | undefined;
 				let adopted = false;
 				try {
@@ -24783,6 +24798,7 @@ export class AgentSession {
 					revokeExactMcpControls(this);
 					this.retireSessionAgentModelOverrides();
 					this.#commitSessionTransition();
+					this.#dropCopiedRestartSeedMessages();
 				} catch (error) {
 					try {
 						await exactRetirement?.abort();
@@ -24846,6 +24862,7 @@ export class AgentSession {
 						throw new Error("Exact MCP control retirement changed before session adoption");
 					this.#commitPreparedSessionWithExactMcpBoundary(prepared);
 					this.#commitSessionTransition();
+					this.#dropCopiedRestartSeedMessages();
 					await exactRetirement?.commit();
 					// Fork commits a successor endpoint identity; re-register the
 					// manager under it (review thread P1).
@@ -36727,6 +36744,7 @@ export class AgentSession {
 					throw new Error("Exact MCP control retirement changed before session adoption");
 				this.#commitPreparedSessionWithExactMcpBoundary(prepared);
 				this.#commitSessionTransition();
+				this.#dropCopiedRestartSeedMessages();
 				this.#retirePredecessorAwaitedWork();
 				await exactRetirement?.commit();
 			} catch (error) {
@@ -37078,7 +37096,15 @@ export class AgentSession {
 				oldLeafId,
 				targetId,
 			);
-			const entriesToSummarize = this.#withoutEphemeralCustomMessageEntries(collectedEntriesToSummarize);
+			const entriesToSummarize = this.sessionManager.filterUnverifiedRestartSeeds(
+				this.#withoutEphemeralCustomMessageEntries(collectedEntriesToSummarize).map(entry =>
+					entry.type === "custom_message" &&
+					entry.customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE &&
+					entry.evictedContent !== undefined
+						? (this.sessionManager.getEntryForFidelity(entry.id) ?? entry)
+						: entry,
+				),
+			);
 
 			// Prepare event data
 			const preparation: TreePreparation = {

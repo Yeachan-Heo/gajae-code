@@ -1,8 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import type { ImageContent, TextContent } from "@gajae-code/ai/core";
+import { getBlobsDir } from "@gajae-code/utils";
 import { canonicalJson } from "../sdk/broker/canonical-json";
 import type { AgentSession } from "../session/agent-session";
+import { BlobStore, parseBlobRef } from "../session/blob-store";
 import { ManagedSessionDescendantStore, managedDirectoryRoot } from "../session/internal/managed-session-storage";
 import type { SessionEntry } from "../session/session-manager";
 import { FRESH_AUDIT_RESTART_MESSAGE_TYPE } from "./evidence";
@@ -18,12 +21,14 @@ interface RestartSeedIdentity {
 }
 
 type RestartSeedEntryIdentity = Pick<SessionEntry, "id" | "parentId" | "timestamp">;
+type ReadSeedBlob = (hash: string) => Uint8Array | null | undefined;
 
 interface RestartSeedProvenance extends RestartSeedIdentity {
-	version: 1;
+	version: 2;
 	successorSessionId: string;
 	entry: RestartSeedEntryIdentity;
 	detailsSha256: string;
+	contentSha256: string;
 }
 
 export function newRestartSeedId(): string {
@@ -34,6 +39,53 @@ function digestDetails(details: RestartSeedIdentity): string {
 	return createHash("sha256")
 		.update(canonicalJson(JSON.parse(JSON.stringify(details))))
 		.digest("hex");
+}
+
+function readPersistedBlob(hash: string): Buffer | null {
+	return new BlobStore(getBlobsDir()).getSync(hash);
+}
+
+/** Preserve text, block order and metadata, but hash image bytes independently of storage form. */
+function digestContent(content: unknown, readBlob: ReadSeedBlob = readPersistedBlob): string | undefined {
+	let canonical: unknown = content;
+	if (Array.isArray(content)) {
+		const blocks = [];
+		for (const block of content) {
+			if (!block || typeof block !== "object" || Array.isArray(block)) return;
+			if (block.type === "text" && typeof block.text === "string") {
+				blocks.push(block);
+				continue;
+			}
+			if (block.type !== "image" || typeof block.mimeType !== "string" || typeof block.data !== "string") return;
+			const ref = parseBlobRef(block.data);
+			let bytes: Uint8Array | null | undefined;
+			if (ref) {
+				bytes = readBlob(ref);
+			} else {
+				const decoded = Buffer.from(block.data, "base64");
+				const base64 = decoded.toString("base64");
+				if (block.data !== base64 && block.data !== base64.replace(/=+$/, "")) return;
+				bytes = decoded;
+			}
+			if (!bytes?.byteLength) return;
+			const sha256 = createHash("sha256").update(bytes).digest("hex");
+			if (ref && sha256 !== ref) return;
+			blocks.push({ ...block, data: sha256 });
+		}
+		canonical = blocks;
+	} else if (typeof content !== "string") {
+		return;
+	}
+	return createHash("sha256").update(canonicalJson(canonical)).digest("hex");
+}
+
+export function sameRestartSeedContent(saved: unknown, expected: unknown): boolean {
+	try {
+		const digest = digestContent(expected);
+		return digest !== undefined && digestContent(saved) === digest;
+	} catch {
+		return false;
+	}
 }
 
 function isSeedIdentity(value: unknown): value is RestartSeedIdentity {
@@ -59,19 +111,23 @@ export async function recordRestartSeedProvenance(
 	details: RestartSeedIdentity,
 	successorSessionId: string,
 	entry: RestartSeedEntryIdentity,
+	content: string | (TextContent | ImageContent)[],
 ): Promise<void> {
 	if (!isSeedIdentity(details) || !successorSessionId || successorSessionId === details.sourceSessionId) {
 		throw new Error("Invalid restart seed identity.");
 	}
+	const contentSha256 = digestContent(content);
+	if (!contentSha256) throw new Error("Invalid restart seed content.");
 	const { seedId, sourceSessionId, sourceArtifact } = details;
 	const record: RestartSeedProvenance = {
-		version: 1,
+		version: 2,
 		seedId,
 		sourceSessionId,
 		sourceArtifact,
 		successorSessionId,
 		entry: { id: entry.id, parentId: entry.parentId, timestamp: entry.timestamp },
 		detailsSha256: digestDetails(details),
+		contentSha256,
 	};
 	const bytes = Buffer.from(JSON.stringify(record));
 	if (bytes.byteLength > MAX_RECORD_BYTES) throw new Error("Restart seed provenance record is too large.");
@@ -92,6 +148,16 @@ export function recordedRestartSeeds(
 	},
 	entries: readonly SessionEntry[],
 ): Set<string> {
+	return verifyRestartSeeds(session.getSessionAgentDir(), session.sessionManager.getSessionId(), entries);
+}
+
+/** Verify seed entries against receipts owned by a caller-supplied trusted profile. */
+export function verifyRestartSeeds(
+	agentDir: string,
+	sessionId: string,
+	entries: readonly SessionEntry[],
+	readBlob?: ReadSeedBlob,
+): Set<string> {
 	const trusted = new Set<string>();
 	const candidates = entries.filter(
 		entry => entry.type === "custom_message" && entry.customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE,
@@ -105,7 +171,7 @@ export function recordedRestartSeeds(
 	}
 	let store: ManagedSessionDescendantStore;
 	try {
-		const root = managedDirectoryRoot(session.getSessionAgentDir());
+		const root = managedDirectoryRoot(agentDir);
 		const dir = path.join(root.canonicalPath, SEED_DIR);
 		store = new ManagedSessionDescendantStore(
 			root,
@@ -120,16 +186,22 @@ export function recordedRestartSeeds(
 		return trusted;
 	}
 	try {
-		const sessionId = session.sessionManager.getSessionId();
 		for (const entry of candidates) {
-			if (entry.type !== "custom_message" || duplicate.has(entry.id) || !isSeedIdentity(entry.details)) continue;
+			if (
+				entry.type !== "custom_message" ||
+				entry.attribution !== "user" ||
+				entry.display !== true ||
+				duplicate.has(entry.id) ||
+				!isSeedIdentity(entry.details)
+			)
+				continue;
 			const details = entry.details;
 			try {
 				const snapshot = store.readExpectedBounded(`${details.seedId}.json`, MAX_RECORD_BYTES);
 				if (!snapshot) continue;
 				const record = JSON.parse(snapshot.bytes.toString("utf8")) as Partial<RestartSeedProvenance> | null;
 				if (
-					record?.version === 1 &&
+					record?.version === 2 &&
 					record.seedId === details.seedId &&
 					record.sourceSessionId === details.sourceSessionId &&
 					record.sourceArtifact === details.sourceArtifact &&
@@ -137,12 +209,14 @@ export function recordedRestartSeeds(
 					record.entry?.id === entry.id &&
 					record.entry.parentId === entry.parentId &&
 					record.entry.timestamp === entry.timestamp &&
-					record.detailsSha256 === digestDetails(details)
+					record.detailsSha256 === digestDetails(details) &&
+					typeof record.contentSha256 === "string" &&
+					record.contentSha256 === digestContent(entry.content, readBlob)
 				) {
 					trusted.add(entry.id);
 				}
 			} catch {
-				// Missing, malformed or unreadable receipts do not authorize this entry.
+				// A missing, malformed or unreadable receipt or blob does not authorize this entry.
 			}
 		}
 	} finally {

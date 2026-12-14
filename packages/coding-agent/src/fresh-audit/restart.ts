@@ -1,13 +1,10 @@
 /** An explicit restart carries requests and a local audit reference, never the old conversation. */
 
-import { createHash } from "node:crypto";
 import type { ImageContent } from "@gajae-code/ai/core";
-import { getBlobsDir } from "@gajae-code/utils";
 import { modeStatePath } from "../gjc-runtime/session-layout";
 import { readExistingStateForMutation } from "../gjc-runtime/state-writer";
 import { getUltragoalRunCompletionState, readUltragoalPlan } from "../gjc-runtime/ultragoal-runtime";
 import type { AgentSession } from "../session/agent-session";
-import { BlobStore, parseBlobRef } from "../session/blob-store";
 import { loadEntriesFromFile } from "../session/session-manager";
 import { listActiveSkills, readVisibleSkillActiveStateWithStatus } from "../skill-state/active-state";
 
@@ -29,10 +26,16 @@ import {
 	type FreshAuditUserRequest,
 	type FreshAuditUserRequestDraft,
 	findPriorAuditEntry,
+	isWithheldWorkspace,
 	sameMaskedRequestText,
 	verifyImagePayload,
 } from "./evidence";
-import { newRestartSeedId, recordedRestartSeeds, recordRestartSeedProvenance } from "./seed-provenance";
+import {
+	newRestartSeedId,
+	recordedRestartSeeds,
+	recordRestartSeedProvenance,
+	sameRestartSeedContent,
+} from "./seed-provenance";
 import { freshAuditSeedTransition } from "./seed-transition";
 
 export interface RestartFromAuditResult {
@@ -318,29 +321,43 @@ async function assertNoLiveWorkflows(cwd: string, sessionId: string): Promise<vo
 		throw new Error("Resolve the unfinished ultragoal plan before restarting from audit.");
 }
 
-/** JSONL can contain a content-addressed blob instead of inline image data. */
-async function confirmedContent(saved: unknown, text: string, attachments: readonly ImageContent[]): Promise<boolean> {
-	if (!attachments.length) return saved === text;
-	if (
-		!Array.isArray(saved) ||
-		saved.length !== attachments.length + 1 ||
-		saved[0]?.type !== "text" ||
-		saved[0].text !== text
-	)
-		return false;
-	let store: BlobStore | undefined;
-	for (const [i, expected] of attachments.entries()) {
-		const actual = saved[i + 1];
-		if (actual?.type !== "image" || actual.mimeType !== expected.mimeType || typeof actual.data !== "string")
-			return false;
-		if (actual.data === expected.data) continue;
-		const hash = parseBlobRef(actual.data);
-		const bytes = Buffer.from(expected.data, "base64");
-		if (!hash || createHash("sha256").update(bytes).digest("hex") !== hash) return false;
-		store ??= new BlobStore(getBlobsDir());
-		if (!(await store.get(hash))?.equals(bytes)) return false;
+/** A previously valid hash says nothing about today's masking policy. Check decoded
+ * strings and keys before JSON escaping can split a literal secret. Do not rewrite
+ * the saved evidence under the original hashes. */
+function assertCopySafe(session: AgentSession, record: FreshAuditRecord): void {
+	const mask = session.secretObfuscator;
+	if (!mask?.hasSecrets()) return;
+	const refuse = (): never => {
+		throw new Error(
+			"The saved audit is incompatible with current secret masking. Run /fresh-audit again before restarting.",
+		);
+	};
+	const bounded = mask.createGitRedactor();
+	// Never run unbounded user regexes on an old Git snapshot. Fresh audits
+	// with such rules withhold both the workspace and its directory.
+	if (bounded.withholdWorkspace && !isWithheldWorkspace(record.bundle)) refuse();
+	if (record.bundle.userRequests.entries.some(request => request.images?.length)) refuse();
+	const redact = bounded.withholdWorkspace ? (text: string) => mask.obfuscate(text) : bounded;
+	function check(value: unknown): void {
+		if (typeof value === "string") {
+			if (redact(value) !== value) refuse();
+			return;
+		}
+		if (!value || typeof value !== "object") return;
+		for (const [key, item] of Object.entries(value)) {
+			check(key);
+			check(item);
+		}
 	}
-	return true;
+	check(record);
+	// The original yield is itself a JSON string independent of the rendered verdict.
+	let output: unknown;
+	try {
+		output = JSON.parse(record.criticOutput);
+	} catch {
+		refuse();
+	}
+	check(output);
 }
 
 /** Sessions with a restart in flight: a second call would join the same switch and seed it twice. */
@@ -408,6 +425,7 @@ async function restartFromAuditExclusive(
 	if (expected && JSON.stringify(record) !== JSON.stringify(expected))
 		throw new Error("Audit record does not match the saved artifact.");
 	const recorded = assertAuditRecordedHere(session, record, sourceArtifact);
+	assertCopySafe(session, record);
 	const assertStillSource = () => {
 		if (session.isStreaming) {
 			throw new Error("A response started streaming while the restart was being prepared; nothing was changed.");
@@ -484,6 +502,7 @@ async function restartFromAuditExclusive(
 						}
 					};
 					assertCanSeedSuccessor();
+					assertCopySafe(session, record);
 					const artifact = await persistFreshAuditRecord(session, record, {
 						identity: successor,
 						copiedFrom: { sessionId: previousSessionId, artifact: sourceArtifact },
@@ -494,7 +513,6 @@ async function restartFromAuditExclusive(
 						session,
 						record,
 						payloads,
-
 						assertCanSeedSuccessor,
 					);
 					assertCanSeedSuccessor();
@@ -529,14 +547,22 @@ async function restartFromAuditExclusive(
 						header.id !== successor.sessionId ||
 						item?.type !== "custom_message" ||
 						item.customType !== FRESH_AUDIT_RESTART_MESSAGE_TYPE ||
+						item.display !== true ||
+						item.attribution !== "user" ||
 						item.timestamp !== entry.timestamp ||
 						item.parentId !== entry.parentId ||
 						JSON.stringify(item.details) !== JSON.stringify(details) ||
-						!(await confirmedContent(item.content, text, attachments))
+						!sameRestartSeedContent(item.content, content)
 					)
 						throw new Error("Restart seed not confirmed on disk.");
 					assertStillSuccessor();
-					await recordRestartSeedProvenance(session.getSessionAgentDir(), details, successor.sessionId, entry);
+					await recordRestartSeedProvenance(
+						session.getSessionAgentDir(),
+						details,
+						successor.sessionId,
+						entry,
+						content,
+					);
 					assertStillSuccessor();
 					seeded = {
 						previousSessionId,

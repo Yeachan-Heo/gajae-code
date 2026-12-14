@@ -1894,6 +1894,20 @@ function workspaceGitError(error: unknown, redact: FreshAuditRedactor): FreshAud
 	return { kind: "git_error", message: truncateChars(message, MAX_RESULT_CHARS).text };
 }
 
+const WITHHELD_GIT_MESSAGE =
+	"Git evidence withheld: the configured redactor cannot guarantee bounded masking of repository data.";
+const WITHHELD_CWD = "[workspace withheld]";
+
+export function isWithheldWorkspace(bundle: FreshAuditEvidenceBundle): boolean {
+	const workspace = bundle.workspace;
+	return (
+		bundle.cwd === WITHHELD_CWD &&
+		workspace?.kind === "git_error" &&
+		workspace.message === WITHHELD_GIT_MESSAGE &&
+		Object.keys(workspace).length === 2
+	);
+}
+
 /**
  * Capture the git working tree (status + diff against HEAD, including staged
  * changes). Outside a repository this degrades to `not_git` instead of failing.
@@ -1910,7 +1924,7 @@ export async function collectWorkspaceState(
 	if (redact.withholdWorkspace)
 		return {
 			kind: "git_error",
-			message: "Git evidence withheld: the configured redactor cannot guarantee bounded masking of repository data.",
+			message: WITHHELD_GIT_MESSAGE,
 		};
 	try {
 		const { physical: checkedCwd, volume, found } = await checkLocalGitMetadata(cwd, signal);
@@ -2220,7 +2234,7 @@ export async function collectEvidenceBundle(options: {
 			sessionId: options.sessionId,
 			// Only the recorded copy is masked; the audit itself runs in the real workspace.
 			cwd: options.redactGit?.withholdWorkspace
-				? "[workspace withheld]"
+				? WITHHELD_CWD
 				: ((options.redactGit ?? redact)?.(options.cwd) ?? options.cwd),
 			entries,
 			userRequests,

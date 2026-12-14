@@ -2292,7 +2292,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		}
 		const secretsEnabled = obfuscator?.hasSecrets() === true;
 
-		// Check if session has existing data to restore
+		// Bind the runtime profile before projecting persisted messages into the agent.
+		sessionManager.setRestartSeedAgentDir(options.agentDir || settings.getAgentDir());
 		const existingSession = logger.time("loadSessionContext", () =>
 			deobfuscateSessionContextFn
 				? deobfuscateSessionContextFn(sessionManager.buildSessionContext(), obfuscator)
