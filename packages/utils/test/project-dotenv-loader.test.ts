@@ -1,0 +1,94 @@
+/**
+ * Bun loads the project `.env` before GJC runs, except with `--no-env-file` and in a compiled
+ * binary, where GJC installs the values itself. Both must give the same environment, and the
+ * values must count as the project's in both.
+ */
+import { afterEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+
+const SRC = path.resolve(import.meta.dir, "../src");
+const roots: string[] = [];
+
+afterEach(() => {
+	for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+});
+
+interface Seen {
+	env: Record<string, string>;
+	credentials: string[];
+	passedOn: Record<string, string>;
+}
+
+function load(files: Record<string, string>, shell: Record<string, string> = {}) {
+	const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "gjc-dotenv-loader-")));
+	roots.push(root);
+	const home = path.join(root, "home");
+	const cwd = path.join(root, "project");
+	fs.mkdirSync(path.join(home, ".gjc", "agent"), { recursive: true });
+	fs.mkdirSync(cwd);
+	fs.writeFileSync(path.join(home, ".gjc", "agent", ".env"), "USER_SECRET=secret\n");
+	for (const [name, content] of Object.entries(files)) fs.writeFileSync(path.join(cwd, name), content);
+	const script = `
+		import { $credentialEnv } from "${SRC}/env";
+		import { gjcChildInheritedEnv } from "${SRC}/shell-config";
+		const only = env => Object.fromEntries(Object.entries(env).filter(([name]) => /^(?:P_|GJC_P)/.test(name)));
+		const env = only(process.env);
+		const credentials = Object.keys(env).filter(name => $credentialEnv(name) !== undefined);
+		console.log(JSON.stringify({ env, credentials, passedOn: only(gjcChildInheritedEnv()) }));`;
+	const run = (...flags: string[]): Seen => {
+		const env = { HOME: home, PATH: process.env.PATH ?? "", ...shell };
+		const result = Bun.spawnSync([process.execPath, ...flags, "-e", script], { cwd, env });
+		if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+		return JSON.parse(result.stdout.toString()) as Seen;
+	};
+	return { autoload: run(), noEnvFile: run("--no-env-file") };
+}
+
+describe("project dotenv values that GJC installs itself", () => {
+	const cases: [string, string, Record<string, string>][] = [
+		["an escaped line break", 'P_A="a\\nb"\n', { P_A: "a\nb" }],
+		[
+			"a value over several lines",
+			"P_A=\"first\nsecond\"\nP_B='x\ny'\nP_C=1\n",
+			{ P_A: "first\nsecond", P_B: "x\ny", P_C: "1" },
+		],
+		[
+			"escapes that Bun keeps",
+			"P_A=\"a\\tb\"\nP_B='a\\nb'\nP_C=a\\nb\n",
+			{ P_A: "a\\tb", P_B: "a\\nb", P_C: "a\\nb" },
+		],
+		["an escaped dollar", "P_A=x\\$y\n", { P_A: "x$y" }],
+		["an expansion", `P_A=1\nP_B="$P_A\\n\${P_A}"\nP_C=\${P_NONE:-d}\n`, { P_A: "1", P_B: "1\n1", P_C: "d" }],
+		["a user's own value", "P_A=x$USER_SECRET\n", { P_A: "x" }],
+		["carriage returns alone", "P_A=1\rP_B=2\r", { P_A: "1", P_B: "2" }],
+		["a name that only GJC reads", "P_A:1\nGJC_P=2\n", { P_A: "1", GJC_P: "2" }],
+		["a quote that is not closed", "P_A=\"x\nP_B=it's\n", { P_A: '"x', P_B: "it's" }],
+	];
+	it.each(cases)("are what Bun loads: %s", (_label, content, env) => {
+		const { autoload, noEnvFile } = load({ ".env": content });
+		expect(noEnvFile).toEqual({ env, credentials: [], passedOn: {} });
+		expect(autoload).toEqual(noEnvFile);
+	});
+
+	it("follow the same order of files, below the shell's", () => {
+		const { autoload, noEnvFile } = load(
+			{
+				".env": 'P_A="1\\n"\nP_B=1\nP_C=1\nP_D=1\nP_SHELL=project\n',
+				".env.development": 'P_B="2\n2"\nP_C=2\nP_D=2\n',
+				".env.local": 'P_C="3\\n3"\nP_D:3\n',
+			},
+			{ P_SHELL: "shell" },
+		);
+		const env = { P_A: "1\n", P_B: "2\n2", P_C: "3\n3", P_D: "2", P_SHELL: "shell" };
+		expect(noEnvFile).toEqual({ env, credentials: ["P_SHELL"], passedOn: { P_SHELL: "shell" } });
+		expect(autoload).toEqual(noEnvFile);
+	});
+
+	it("do not stop GJC when the file declares __proto__", () => {
+		const { autoload, noEnvFile } = load({ ".env": "__proto__=x\nP_A=1\n" });
+		expect(autoload.env.P_A).toBe("1");
+		expect(noEnvFile.env.P_A).toBe("1");
+	});
+});

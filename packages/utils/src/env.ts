@@ -14,6 +14,7 @@ import {
 	projectEnvDirs,
 	projectEnvLayerFiles,
 	projectEnvSnapshot,
+	readProjectEnv,
 	recordUserInstalledEnv,
 	TMUX_LAUNCH_PROJECT_ENV,
 } from "./env-file";
@@ -92,12 +93,11 @@ function loadProjectEnv(): {
 	// projectEnvSnapshot covers this file list, so a loaded value stays project-controlled.
 	const files = projectEnvLayerFiles(nodeEnv);
 	const values: Record<string, string> = {};
-	for (const file of projectEnvDirs(cwd).flatMap(dir => files.map(name => path.join(dir, name)))) {
-		const parsed = parseEnvFile(file);
-		for (const [rawKey, value] of Object.entries(parsed)) {
-			// Windows environment names are case-insensitive, so the guard lookups
-			// below must see the same key Bun loaded into `process.env`.
-			values[canonicalEnvKey(rawKey)] = value;
+	for (const dir of projectEnvDirs(cwd)) {
+		// Windows environment names are case-insensitive, so the guard lookups below
+		// must see the same key Bun loaded into `process.env`: these are canonical.
+		for (const [key, value] of readProjectEnv(dir, files)) {
+			values[key] = value;
 		}
 	}
 	// Provenance also covers what Bun's autoload read from these files, which can
@@ -106,6 +106,8 @@ function loadProjectEnv(): {
 
 	const resolved = new Map<string, string>();
 	const resolving = new Set<string>();
+	const expand = (key: string): string =>
+		expandProjectEnvValue(values[key] ?? "", name => resolveProjectValue(canonicalEnvKey(name)));
 	const resolveProjectValue = (key: string): string | undefined => {
 		const inherited = Bun.env[key];
 		if (inherited !== undefined) return inherited;
@@ -114,17 +116,12 @@ function loadProjectEnv(): {
 		if (!Object.hasOwn(values, key) || resolving.has(key)) return undefined;
 
 		resolving.add(key);
-		const value = expandProjectEnvValue(values[key] ?? "", name => resolveProjectValue(canonicalEnvKey(name)));
+		const value = expand(key);
 		resolving.delete(key);
 		resolved.set(key, value);
 		return value;
 	};
-	for (const [key, value] of Object.entries(values)) {
-		resolved.set(
-			key,
-			expandProjectEnvValue(value, name => resolveProjectValue(canonicalEnvKey(name))),
-		);
-	}
+	for (const key of Object.keys(values)) resolved.set(key, expand(key));
 	const loadedValues = Object.fromEntries(resolved);
 	return incomplete
 		? { values: declared, loadedValues, dynamic, incomplete }
@@ -220,8 +217,7 @@ try {
 // a symlink home, or a bind mount compares unequal and would load the checkout
 // as the trusted home. Keep the lexical check, then compare device/inode, then
 // `pathIdentityKey` when the filesystem has no usable inode.
-function credentialHomeMatchesCwd(home: string): boolean {
-	const cwd = process.cwd();
+function credentialHomeIsProject(home: string, cwd: string): boolean {
 	if (path.resolve(home) === path.resolve(cwd)) return true;
 	try {
 		const left = fs.statSync(home, { bigint: true });
@@ -239,7 +235,7 @@ function credentialHomeMatchesCwd(home: string): boolean {
 // Eagerly parse the trusted user's env files and the project .env (from cwd).
 // When cwd is that home, both the dotenv and the shell startup files are the
 // checkout, so neither is a credential source.
-const credentialHomeIsCwd = trustedEnvHome !== undefined && credentialHomeMatchesCwd(trustedEnvHome);
+const credentialHomeIsCwd = trustedEnvHome !== undefined && credentialHomeIsProject(trustedEnvHome, process.cwd());
 const homeShellEnv =
 	trustedEnvHome && !credentialHomeIsCwd
 		? {
