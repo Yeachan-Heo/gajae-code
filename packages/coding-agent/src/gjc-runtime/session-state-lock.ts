@@ -993,22 +993,19 @@ async function currentLegacyOwnerHostId(): Promise<string> {
 /**
  * Whether the process holding `owner` is still the incarnation that took the lock.
  *
- * Owner records exist in three vintages: base `unknown`, base Linux `/proc` ticks, and
- * the portable `ps` timestamp written today. A recorded value matching EITHER reader is
- * the same incarnation. Only when a reader actually produced a value and NO reader agreed
- * is the mismatch proved — an unreadable or unknown start time is indeterminate, and
- * indeterminate never means "safe to steal".
+ * Only a mismatch in the recorded format proves reuse. Do not synchronously spawn
+ * `ps` on every Linux lock release when the owner recorded `/proc` ticks.
  */
 function sameOwnerIncarnation(owner: SessionStateLockOwner): boolean {
 	if (owner.start_time === "unknown" || owner.start_time.length === 0) return true;
-	const procStartTime = readLinuxProcStartTimeSync(owner.pid);
-	const psStartTime = portableProcessStartTime(owner.pid);
-	if (owner.start_time_format === LINUX_PROC_START_TIME_FORMAT)
+	if (owner.start_time_format === LINUX_PROC_START_TIME_FORMAT) {
+		const procStartTime = readLinuxProcStartTimeSync(owner.pid);
 		return procStartTime === null || procStartTime === owner.start_time;
-	if (owner.start_time_format === PORTABLE_START_TIME_FORMAT)
+	}
+	if (owner.start_time_format === PORTABLE_START_TIME_FORMAT) {
+		const psStartTime = portableProcessStartTime(owner.pid);
 		return psStartTime === null || psStartTime === owner.start_time;
-	if (procStartTime !== null && procStartTime === owner.start_time) return true;
-	if (psStartTime !== null && psStartTime === owner.start_time) return true;
+	}
 	// Legacy records do not identify the encoding of their ps timestamp. A mismatch
 	// may be only a caller timezone/locale change, so an alive unversioned owner is
 	// never reclaimable on identity mismatch.

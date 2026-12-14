@@ -200,7 +200,7 @@ const SPECS: Readonly<Record<string, ProviderAuthSpec>> = {
 		category: "subscription",
 		key: "none",
 		external:
-			"Install Google Antigravity CLI (`agy`) and sign in via `agy` or `agy acp --login`, then restart the app.",
+			"Install Google Antigravity CLI (`agy`) and sign in via `agy login` (use `agy login --no-browser` over SSH / headless) or `agy acp --login`, then restart the app.",
 		docsUrl: "https://antigravity.google",
 	},
 	// API keys

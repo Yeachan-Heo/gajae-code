@@ -43,6 +43,7 @@ import {
 	assertDeepInterviewStructuredResponseWithinLimit,
 	type DeepInterviewIntentManifest,
 	MAX_DEEP_INTERVIEW_STRUCTURED_RESPONSE_LENGTH,
+	matchesDeepInterviewIdentity,
 	mergeDeepInterviewEnvelope,
 	normalizeDeepInterviewEnvelope,
 } from "./deep-interview-state";
@@ -147,8 +148,15 @@ function assertKnownMode(mode: string): asserts mode is CanonicalGjcWorkflowSkil
 	}
 }
 
-function assertNoFutureWorkflowEnvelope(value: unknown, skill: CanonicalGjcWorkflowSkill, surface: string): void {
+function assertScopedWorkflowEnvelope(
+	value: unknown,
+	skill: CanonicalGjcWorkflowSkill,
+	sessionId: string,
+	surface: string,
+): void {
 	if (!isPlainObject(value)) return;
+	if (skill === "deep-interview" && !matchesDeepInterviewIdentity(value, sessionId))
+		throw new StateCommandError(2, `${surface}: deep-interview state identity mismatch`);
 	try {
 		assertNotFutureWorkflowState(value, skill, surface);
 	} catch (error) {
@@ -1323,8 +1331,8 @@ async function reconcileWorkflowSkillStateUnlocked(
 	if (mode === "deep-interview") assertDeepInterviewStructuredResponseWithinLimit(payload);
 	const existingRead = await readExistingStateForMutation(filePath);
 	if (existingRead.kind === "valid")
-		assertNoFutureWorkflowEnvelope(existingRead.value, mode, `runtime reconciliation of ${mode}`);
-	assertNoFutureWorkflowEnvelope(payload, mode, `runtime reconciliation of ${mode}`);
+		assertScopedWorkflowEnvelope(existingRead.value, mode, sessionId, `runtime reconciliation of ${mode}`);
+	assertScopedWorkflowEnvelope(payload, mode, sessionId, `runtime reconciliation of ${mode}`);
 	const existingPayload = existingRead.kind === "valid" ? migrateWorkflowState(existingRead.value, mode).state : {};
 	const nowIsoStr = nowIso();
 	const mutationId = `${mode}:reconcile:${nowIsoStr}`;
@@ -1360,7 +1368,7 @@ async function reconcileWorkflowSkillStateUnlocked(
 					unknown
 				>)
 			: mergeWithNullDelete(existingPayload, payload);
-	assertNoFutureWorkflowEnvelope(merged, mode, `runtime reconciliation of ${mode}`);
+	assertScopedWorkflowEnvelope(merged, mode, sessionId, `runtime reconciliation of ${mode}`);
 	assertHandoffLineageUnchanged(existingPayload, merged, "runtime reconciliation");
 	if (mode === "deep-interview") {
 		assertDeepInterviewEnvelopeInputLimits(merged);
@@ -1558,8 +1566,8 @@ async function handleWrite(args: readonly string[], cwd: string): Promise<StateC
 				);
 			}
 			if (existingRead.kind === "valid")
-				assertNoFutureWorkflowEnvelope(existingRead.value, mode, `generic state write for ${mode}`);
-			assertNoFutureWorkflowEnvelope(payload, mode, `generic state write for ${mode}`);
+				assertScopedWorkflowEnvelope(existingRead.value, mode, sessionId, `generic state write for ${mode}`);
+			assertScopedWorkflowEnvelope(payload, mode, sessionId, `generic state write for ${mode}`);
 			const existingPayload =
 				existingRead.kind === "valid" ? migrateWorkflowState(existingRead.value, mode).state : {};
 			const nowIsoStr = nowIso();
@@ -1607,7 +1615,7 @@ async function handleWrite(args: readonly string[], cwd: string): Promise<StateC
 					delete merged.state;
 				}
 			}
-			assertNoFutureWorkflowEnvelope(merged, mode, `generic state write for ${mode}`);
+			assertScopedWorkflowEnvelope(merged, mode, sessionId, `generic state write for ${mode}`);
 			const preDefaultValidation = validateWorkflowStateEnvelope(mode, merged);
 			if (!preDefaultValidation.valid) {
 				throw new StateCommandError(2, preDefaultValidation.error ?? `invalid ${mode} state envelope`);
@@ -1783,7 +1791,8 @@ async function handleClear(args: readonly string[], cwd: string): Promise<StateC
 					`existing state for ${mode} is corrupt or tampered (${existingRead.error}); use --force to overwrite`,
 				);
 			}
-			if (existingRead.kind === "valid") assertNoFutureWorkflowEnvelope(existingRead.value, mode, `clear ${mode}`);
+			if (existingRead.kind === "valid")
+				assertScopedWorkflowEnvelope(existingRead.value, mode, sessionId, `clear ${mode}`);
 			const existing = existingRead.kind === "valid" ? existingRead.value : {};
 			const staleReason = await describeStaleClearState(cwd, sessionId, mode, existing);
 			if (staleReason && !forced) {
@@ -2165,7 +2174,7 @@ export async function executionApprovalLineage(
 	cwd = await physicalPathIdentity(cwd);
 	const current = await readExistingStateForMutation(modeStateFile(cwd, stage, sessionId));
 	if (current.kind !== "valid") throw new StateCommandError(2, "execution approval requires valid workflow state");
-	assertNoFutureWorkflowEnvelope(current.value, stage, "execution approval");
+	assertScopedWorkflowEnvelope(current.value, stage, sessionId, "execution approval");
 	if (await warnAndAuditOutOfBandIfNeeded(cwd, sessionId, modeStateFile(cwd, stage, sessionId), stage))
 		throw new StateCommandError(2, "execution approval refuses tampered workflow state");
 	let interview = current.value;
@@ -2179,7 +2188,7 @@ export async function executionApprovalLineage(
 			const ultragoalRead = await readExistingStateForMutation(ultragoalPath);
 			if (ultragoalRead.kind !== "valid")
 				throw new StateCommandError(2, "execution approval cannot authenticate Ultragoal approval lineage");
-			assertNoFutureWorkflowEnvelope(ultragoalRead.value, "ultragoal", "execution approval upstream");
+			assertScopedWorkflowEnvelope(ultragoalRead.value, "ultragoal", sessionId, "execution approval upstream");
 			if (await warnAndAuditOutOfBandIfNeeded(cwd, sessionId, ultragoalPath, "ultragoal"))
 				throw new StateCommandError(2, "execution approval refuses tampered upstream state");
 			// For Ultragoal return validation, authenticate against the DIRECT ultragoal handoff_at,
@@ -2203,7 +2212,7 @@ export async function executionApprovalLineage(
 		if (!(await hasCurrentDeepInterviewHandoff(cwd, sessionId, "ralplan", current.value))) return "ordinary";
 		const read = await readExistingStateForMutation(modeStateFile(cwd, "deep-interview", sessionId));
 		if (read.kind !== "valid") throw new StateCommandError(2, "execution approval upstream state is unavailable");
-		assertNoFutureWorkflowEnvelope(read.value, "deep-interview", "execution approval upstream");
+		assertScopedWorkflowEnvelope(read.value, "deep-interview", sessionId, "execution approval upstream");
 		if (
 			await warnAndAuditOutOfBandIfNeeded(
 				cwd,
@@ -2276,6 +2285,7 @@ async function nonCrystalApprovalPublication(
 	const read = await readExistingStateForMutation(statePath);
 	if (read.kind !== "valid") throw new StateCommandError(2, "execution approval state is unavailable");
 	const state = read.value;
+	assertScopedWorkflowEnvelope(state, stage, sessionId, "execution approval publication");
 	const recoveringHandoff =
 		stage === "ralplan" &&
 		retryMutationId !== undefined &&
@@ -2337,6 +2347,7 @@ export async function captureExecutionApprovalPresentation(
 	const read = await readExistingStateForMutation(statePath);
 	if (read.kind !== "valid") throw new StateCommandError(2, "execution approval state is unavailable");
 	const envelope = read.value;
+	assertScopedWorkflowEnvelope(envelope, "deep-interview", sessionId, "execution approval publication");
 	if (stage === "ralplan") {
 		const ralplanRead = await readExistingStateForMutation(modeStateFile(cwd, "ralplan", sessionId));
 		if (ralplanRead.kind !== "valid")
@@ -2915,6 +2926,7 @@ export async function recordDeepInterviewExecutionApproval(options: {
 			const current = await readExistingStateForMutation(statePath);
 			if (current.kind !== "valid")
 				throw new StateCommandError(2, "deep-interview execution approval requires valid current state");
+			assertScopedWorkflowEnvelope(current.value, "deep-interview", options.sessionId, "execution approval");
 			const envelope = normalizeDeepInterviewEnvelope(current.value) as Record<string, unknown>;
 			const ralplanApproval =
 				options.approvalStage === "ralplan" &&
@@ -4042,7 +4054,7 @@ async function assertDeepInterviewExecutionLineage(
 		const upstreamRead = await readExistingStateForMutation(upstreamPath);
 		if (upstreamRead.kind !== "valid")
 			throw new StateCommandError(2, "execution handoff cannot authenticate Deep Interview approval lineage");
-		assertNoFutureWorkflowEnvelope(upstreamRead.value, upstream, `execution handoff upstream ${upstream}`);
+		assertScopedWorkflowEnvelope(upstreamRead.value, upstream, sessionId, `execution handoff upstream ${upstream}`);
 		const upstreamState = migrateWorkflowState(upstreamRead.value, upstream).state;
 		if (upstreamState.version !== WORKFLOW_STATE_VERSION)
 			throw new StateCommandError(2, "execution handoff requires current upstream workflow state version");
@@ -4485,7 +4497,8 @@ async function handleHandoffUnlocked(
 		);
 	}
 	const existingCaller = callerRead.kind === "valid" ? callerRead.value : {};
-	if (callerRead.kind === "valid") assertNoFutureWorkflowEnvelope(existingCaller, caller, `handoff from ${caller}`);
+	if (callerRead.kind === "valid")
+		assertScopedWorkflowEnvelope(existingCaller, caller, sessionId, `handoff from ${caller}`);
 	if (
 		!forced &&
 		existingCaller.active !== true &&
@@ -4656,7 +4669,7 @@ async function handleHandoffUnlocked(
 	}
 	const calleeRead = await readExistingStateForMutation(calleePath);
 	if (calleeRead.kind === "valid")
-		assertNoFutureWorkflowEnvelope(calleeRead.value, workflowCallee, `handoff to ${workflowCallee}`);
+		assertScopedWorkflowEnvelope(calleeRead.value, workflowCallee, sessionId, `handoff to ${workflowCallee}`);
 	const callerReceiptForRetry = isPlainObject(existingCaller.receipt) ? existingCaller.receipt : undefined;
 	const retryMutationId =
 		callerReceiptForRetry && typeof callerReceiptForRetry.mutation_id === "string"
@@ -5472,6 +5485,7 @@ async function handleApproveExecutionRecordLocked(
 	const current = await readExistingStateForMutation(statePath);
 	if (current.kind !== "valid")
 		throw new StateCommandError(2, "approve-execution requires valid active deep-interview state");
+	assertScopedWorkflowEnvelope(current.value, "deep-interview", selectors.gjcSessionId, "approve-execution");
 	const envelope = normalizeDeepInterviewEnvelope(current.value) as Record<string, unknown>;
 	if (envelope.version !== WORKFLOW_STATE_VERSION)
 		throw new StateCommandError(2, "approve-execution requires current deep-interview state version");
@@ -6137,7 +6151,8 @@ async function handleMigrate(args: readonly string[], cwd: string): Promise<Stat
 		throw new StateCommandError(2, `${mismatchWarning}; use --force to migrate tampered mode-state`);
 	}
 	const existingRead = await readExistingStateForMutation(filePath);
-	if (existingRead.kind === "valid") assertNoFutureWorkflowEnvelope(existingRead.value, mode, `migration of ${mode}`);
+	if (existingRead.kind === "valid")
+		assertScopedWorkflowEnvelope(existingRead.value, mode, selectors.gjcSessionId, `migration of ${mode}`);
 	const result = await migrateAndPersistLegacyState({
 		cwd,
 		skill: mode,

@@ -59,6 +59,15 @@ User profiles bypass proxy routing. Supply an explicit provider/model selector
 for semantic-only preflight.
 Usage errors exit 2.
 
+For `unverified` results, branch on `reason`, not the human-readable `message`:
+
+- `registry_error` indicates a failed registry load; `unknown_profile_provider`,
+  `missing_profile_default` and `profile_default_chain` identify profile prerequisites.
+- `model_cache_unavailable` means the cache could not establish a miss;
+  `incomplete_model_catalog` means discovery or credentials may add models.
+- `image_only_model` identifies an image model requested for chat.
+- `cancelled` distinguishes interruption from `prerequisites_unavailable` (other read failures).
+
 Canonical/alias ranking can itself depend on stored API-key versus OAuth provenance.
 When several provider candidates exist and an auth database or remote broker is
 configured, the command reports `status: "unverified"`,
