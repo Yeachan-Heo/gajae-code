@@ -7,6 +7,7 @@ import { isSafeEnvName, isSafeEnvValue } from "./spawn-env";
 export { filterProcessEnv, isSafeEnvName, isSafeEnvValue } from "./spawn-env";
 
 import {
+	launchProjectDir,
 	type ProjectEnvSnapshot,
 	parseEnvFile,
 	parseEnvFileContent,
@@ -93,11 +94,14 @@ function loadProjectEnv(): {
 	// projectEnvSnapshot covers this file list, so a loaded value stays project-controlled.
 	const files = projectEnvLayerFiles(nodeEnv);
 	const values: Record<string, string> = {};
+	/** Names whose `$PWD` is the checkout that this worktree session was launched from. */
+	const launched = new Set<string>();
 	for (const dir of projectEnvDirs(cwd)) {
 		// Windows environment names are case-insensitive, so the guard lookups below
 		// must see the same key Bun loaded into `process.env`: these are canonical.
 		for (const [key, value] of readProjectEnv(dir, files)) {
 			values[key] = value;
+			if (dir === launchProjectDir()) launched.add(key);
 		}
 	}
 	// Provenance also covers what Bun's autoload read from these files, which can
@@ -107,7 +111,9 @@ function loadProjectEnv(): {
 	const resolved = new Map<string, string>();
 	const resolving = new Set<string>();
 	const expand = (key: string): string =>
-		expandProjectEnvValue(values[key] ?? "", name => resolveProjectValue(canonicalEnvKey(name)));
+		expandProjectEnvValue(values[key] ?? "", name =>
+			name === "PWD" && launched.has(key) ? launchProjectDir() : resolveProjectValue(canonicalEnvKey(name)),
+		);
 	const resolveProjectValue = (key: string): string | undefined => {
 		const inherited = Bun.env[key];
 		if (inherited !== undefined) return inherited;
@@ -233,9 +239,11 @@ function credentialHomeIsProject(home: string, cwd: string): boolean {
 }
 
 // Eagerly parse the trusted user's env files and the project .env (from cwd).
-// When cwd is that home, both the dotenv and the shell startup files are the
-// checkout, so neither is a credential source.
-const credentialHomeIsCwd = trustedEnvHome !== undefined && credentialHomeIsProject(trustedEnvHome, process.cwd());
+// When cwd, or the checkout this worktree session was launched from, is that home, both the
+// dotenv and the shell startup files are the checkout, so neither is a credential source.
+const credentialHomeIsCwd =
+	trustedEnvHome !== undefined &&
+	projectEnvDirs(process.cwd()).some(dir => credentialHomeIsProject(trustedEnvHome as string, dir));
 const homeShellEnv =
 	trustedEnvHome && !credentialHomeIsCwd
 		? {

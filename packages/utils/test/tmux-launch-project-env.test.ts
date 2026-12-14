@@ -34,7 +34,7 @@ function setup(worktreeEnv = "") {
 		"PROBE_A=checkout\nPROBE_REF=$PROBE_SHELL-x\nOPENAI_API_KEY=checkout\n",
 	);
 	fs.writeFileSync(path.join(worktree, ".env"), worktreeEnv);
-	const run = (cwd: string, marker: Record<string, string>): Seen => {
+	const run = (cwd: string, marker: Record<string, string>, userHome = home): Seen => {
 		const script = `
 			import { $credentialEnv } from "${SRC}/env";
 			import { projectEnvSnapshot } from "${SRC}/env-file";
@@ -49,7 +49,7 @@ function setup(worktreeEnv = "") {
 			}));`;
 		const result = Bun.spawnSync([process.execPath, "--no-env-file", "-e", script], {
 			cwd,
-			env: { HOME: home, PATH: process.env.PATH ?? "", PROBE_SHELL: "shell", ...marker },
+			env: { HOME: userHome, PATH: process.env.PATH ?? "", PWD: cwd, PROBE_SHELL: "shell", ...marker },
 		});
 		if (result.exitCode !== 0) throw new Error(result.stderr.toString());
 		return JSON.parse(result.stdout.toString()) as Seen;
@@ -67,6 +67,22 @@ describe("the checkout that a tmux worktree session was launched from", () => {
 			passedOn: { PROBE_SHELL: "shell" },
 			elsewhere: null,
 		});
+	});
+
+	it("gives $PWD in its .env the directory it had there", () => {
+		const { checkout, worktree, run } = setup("PROBE_OWN=$PWD/data\n");
+		fs.writeFileSync(path.join(checkout, ".env"), "PROBE_DATA=$PWD/data\n");
+		expect(run(worktree, tmuxLaunchProjectEnv(worktree, checkout)).env).toMatchObject({
+			PROBE_DATA: `${checkout}/data`,
+			PROBE_OWN: `${worktree}/data`,
+		});
+	});
+
+	it("is a project also when it is the home directory", () => {
+		const { checkout, worktree, run } = setup();
+		const seen = run(worktree, tmuxLaunchProjectEnv(worktree, checkout), checkout);
+		expect(seen.env.PROBE_A).toBe("checkout");
+		expect(seen.credential).toBeNull();
 	});
 
 	it("does not apply in another directory, such as that of a nested command", () => {
