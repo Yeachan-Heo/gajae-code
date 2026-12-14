@@ -221,6 +221,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		"rollback restoration rejected before adoption",
 		"rollback veto",
 		"rollback hosted veto",
+		"rollback hosted replacement failure",
 		"hosted provenance failure",
 		"hosted missing switch",
 		"rollback veto after initial cleanup fails",
@@ -375,7 +376,20 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				],
 			});
 		const { withFixtureBrokerEnvironment } = await import("./helpers/fixture-broker-cleanup");
-		const created = hosted || outcome === "success" ? await withFixtureBrokerEnvironment(start) : await start();
+		const created =
+			hosted || outcome === "success"
+				? await withFixtureBrokerEnvironment(async () => {
+						if (outcome !== "rollback hosted replacement failure") return start();
+						const prior = process.env.GJC_NOTIFICATIONS;
+						try {
+							process.env.GJC_NOTIFICATIONS = "0";
+							return await start();
+						} finally {
+							if (prior === undefined) delete process.env.GJC_NOTIFICATIONS;
+							else process.env.GJC_NOTIFICATIONS = prior;
+						}
+					})
+				: await start();
 		const auditMode = new InteractiveMode(created.session, "test", undefined, created.setToolUIContext);
 		const sourceEmitter = created.session.getWorkflowGateEmitter();
 		const terminal = new VirtualTerminal();
@@ -427,6 +441,14 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				};
 			};
 			if (rotatesBeforeResume) mutateRollbackSource = rotateManager;
+			const failedReplacement = vi.fn(async () => {
+				throw new Error("fixture: SDK resume startup failed");
+			});
+			if (outcome === "rollback hosted replacement failure")
+				mutateRollbackSource = async () => {
+					const transport = await import("../src/sdk/host/websocket-transport");
+					vi.spyOn(transport, "createSdkWebSocketTransport").mockImplementationOnce(failedReplacement);
+				};
 			if (rotatesBeforeNew) mutateBeforeNew = rotateManager;
 			if (rotatesDuringNewHook) mutateAfterNew = rotateManager;
 			if (rotatesDuringSwitchListener) {
@@ -730,14 +752,21 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				expect(await restart).toBe(true);
 			}
 			if (hosted) {
-				expect(manager.getSessionId()).not.toBe(sourceId);
+				if (outcome === "rollback hosted replacement failure") {
+					expect(failedReplacement).toHaveBeenCalledTimes(1);
+					expect(manager.getSessionId()).toBe(sourceId);
+				} else expect(manager.getSessionId()).not.toBe(sourceId);
+				const before = await Bun.file(sourceFile).text();
 				const mock = createMockModel({ handler: { content: ["Must not execute"] } });
 				created.session.agent.streamFn = mock.stream;
 				await expect(created.session.prompt("Follow-up without SDK ownership")).rejects.toMatchObject({
 					code: "busy",
 				});
 				expect(mock.calls).toHaveLength(0);
-				expect(showError).toHaveBeenCalledWith(expect.stringContaining("Start a new GJC process"));
+				expect(await Bun.file(sourceFile).text()).toBe(before);
+				expect(outcome === "rollback hosted replacement failure" ? warning : showError).toHaveBeenCalledWith(
+					expect.stringContaining("Start a new GJC process"),
+				);
 				return;
 			}
 			if (explicitCold) {

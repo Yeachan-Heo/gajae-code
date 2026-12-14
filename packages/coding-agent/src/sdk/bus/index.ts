@@ -4605,7 +4605,7 @@ export function createNotificationsExtension(
 		masterOwnerSessionId?: string;
 		/** Called after each host broker registration, for every session this host serves across switches. */
 		onBrokerRegistered?: (sessionId: string, endpointGeneration: number) => void;
-		onRuntimeReady?: (sessionId: string) => void;
+		onRuntimeReady?: (sessionId: string, isActive: () => boolean) => void;
 		onSdkRequest?: (kind: "control" | "query", connectionId: string, frame: Record<string, unknown>) => void;
 		/**
 		 * Runs one `/btw` side turn. `contextExchanges` are earlier side exchanges, oldest first, that
@@ -9233,7 +9233,14 @@ export function createNotificationsExtension(
 		sessionStartPromises.set(id, startSettled.promise);
 		const finishStartup = (result: SessionStartResult): void => {
 			if (result.status === "started" && activeRuntimeId === id && runtimes.get(id) === initializedRuntime)
-				options.onRuntimeReady?.(id);
+				options.onRuntimeReady?.(
+					id,
+					() =>
+						activeRuntimeId === id &&
+						runtimes.get(id) === initializedRuntime &&
+						!initializedRuntime.hostStopped &&
+						!initializedRuntime.inboundFenced,
+				);
 			if (lifecycleRequired) {
 				if (result.status === "started") lifecycleStartupCapability?.settleStarted();
 				else

@@ -3,11 +3,16 @@ import type { AgentSession } from "../session/agent-session";
 import type { SessionManager } from "../session/session-manager";
 
 /** Only hosts started by the SDK factory require its session_switch handshake. */
-export const auditSdkHosts = new WeakMap<AgentSession, { sessionId: string; sessionFile: string | undefined }>();
+export const auditSdkHosts = new WeakMap<
+	AgentSession,
+	{ sessionId: string; sessionFile: string | undefined; isActive: () => boolean }
+>();
 
 export function auditHostMatches(session: AgentSession): boolean {
 	const host = auditSdkHosts.get(session);
-	return !host || (host.sessionId === session.sessionId && host.sessionFile === session.sessionFile);
+	return (
+		!host || (host.sessionId === session.sessionId && host.sessionFile === session.sessionFile && host.isActive())
+	);
 }
 
 /** Module-private to the restart implementation and AgentSession; not a public newSession option. */

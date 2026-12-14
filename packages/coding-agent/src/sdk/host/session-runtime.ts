@@ -852,7 +852,7 @@ export interface CreateSdkSessionRuntimeOptions {
 	primaryControlSurface?: "cli" | "sdk";
 	/** Called after each host broker registration, for every session this runtime hosts across switches. */
 	onBrokerRegistered?: (sessionId: string, endpointGeneration: number) => void;
-	onRuntimeReady?: (sessionId: string) => void;
+	onRuntimeReady?: (sessionId: string, isActive: () => boolean) => void;
 	createTransport(input: {
 		sessionId: string;
 		stateRoot: string;
@@ -8940,7 +8940,8 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			};
 			if (options.brokerRegistrationRequired) armBrokerRecovery();
 			else void registration.then(armBrokerRecovery);
-			if (active === runtimeOwner) options.onRuntimeReady?.(sessionId);
+			if (active === runtimeOwner)
+				options.onRuntimeReady?.(sessionId, () => active === runtimeOwner && !inputGate.quiescing);
 		} catch (error) {
 			runtimeOwner.quiesceInput();
 			runtimeOwner.fenceGateResolutions();

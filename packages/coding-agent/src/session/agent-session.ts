@@ -36895,6 +36895,12 @@ export class AgentSession {
 					);
 				}
 				assertStagedAuditSource();
+				if (stagedAuditSource && !auditHostMatches(this)) {
+					closeAuditRecoveryAdmission();
+					throw new Error(
+						"SDK host did not confirm the restored session. Start a new GJC process before resuming.",
+					);
+				}
 				this.#terminalizeQueuedSdkWorkForSessionTransition(
 					[
 						...previousAgentSteeringQueue,

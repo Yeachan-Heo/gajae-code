@@ -4476,13 +4476,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		});
 		if (notificationsExtensionEligible || sdkHostEligible) {
 			inlineExtensions.push(async api => {
-				const onRuntimeReady = (sessionId: string) => {
+				const onRuntimeReady = (sessionId: string, isActive: () => boolean) => {
 					if (session.sessionId === sessionId)
-						auditSdkHosts.set(session, { sessionId, sessionFile: session.sessionFile });
+						auditSdkHosts.set(session, { sessionId, sessionFile: session.sessionFile, isActive });
 				};
-				api.on("session_shutdown", () => {
-					auditSdkHosts.delete(session);
-				});
 				try {
 					if (autoroutingInactive) markAutoroutingInactive(api);
 					if (lifecycleStartupCapability) attachLifecycleStartupCapability(api, lifecycleStartupCapability);
