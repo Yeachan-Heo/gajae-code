@@ -775,6 +775,36 @@ describe("/fresh-audit runtime", () => {
 		else await expect(restarted).rejects.toThrow(/masking/i);
 	});
 
+	it.each([
+		"prose",
+		"metadata",
+		"arguments",
+	])("inspects nested escaped secrets only in retained evidence: %s", async scenario => {
+		const { session, sessionManager } = ctx;
+		const encoded = JSON.stringify({ value: 'Discarded"Canary8474' });
+		Object.defineProperty(session, "secretObfuscator", {
+			value: createSecretObfuscator([{ type: "plain", content: 'Discarded"Canary8474' }]),
+			configurable: true,
+		});
+		const assistant = assistantWithTool();
+		assistant.content =
+			scenario === "arguments"
+				? [{ type: "toolCall", id: "probe", name: "find", arguments: { pattern: encoded } }]
+				: [{ type: "text", text: scenario === "prose" ? encoded : "done" }];
+		sessionManager.appendMessage(assistant);
+		if (scenario === "metadata") sessionManager.appendCustomEntry("private-note", { encoded });
+		const runCritic = vi.fn(recordingRunner().runner);
+		const audit = runFreshAudit(session, { runCritic });
+		if (scenario === "arguments") {
+			await expect(audit).rejects.toThrow(/masking/i);
+			expect(runCritic).not.toHaveBeenCalled();
+		} else {
+			expect(JSON.stringify((await audit).record)).not.toContain("Canary8474");
+			expect(runCritic).toHaveBeenCalledTimes(1);
+			expect(runCritic.mock.calls[0][0].task).not.toContain("Canary8474");
+		}
+	});
+
 	it("checks nested SDK focus after trimming without changing substring semantics", async () => {
 		const { session } = ctx;
 		const secret = "PaddedFocusCanary8474";

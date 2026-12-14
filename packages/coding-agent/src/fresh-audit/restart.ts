@@ -528,6 +528,14 @@ async function restartFromAuditExclusive(
 	const generation = source.getSessionIdentityGeneration();
 	const previousSessionFile = identity.sessionFile;
 	if (!previousSessionFile) throw new Error(RESTART_REQUIRES_SAVED_SESSION);
+	const assertRecoveryCaptureSupported = () => {
+		const limit = source.getAuditRecoveryCaptureLimit();
+		if (limit) {
+			const reason = limit === "cold" ? "its history is cold" : "it exceeds the recovery capture size limit";
+			throw new Error(`Restart from audit is unavailable for this explicit transcript because ${reason}.`);
+		}
+	};
+	assertRecoveryCaptureSupported();
 	if (session.isStreaming) {
 		throw new Error("Cannot restart while a response is streaming; wait for it to finish or abort it first.");
 	}
@@ -594,6 +602,7 @@ async function restartFromAuditExclusive(
 	// storage must pin the flushed bytes before the new-session hook can change them.
 	let pinnedExplicitSource: FreshAuditRecoveryTransition["sourceTranscript"] | undefined;
 	if (!source.isManagedDestination()) {
+		assertRecoveryCaptureSupported();
 		try {
 			pinnedExplicitSource = source.captureAuditRecoveryTranscript();
 		} catch (error) {

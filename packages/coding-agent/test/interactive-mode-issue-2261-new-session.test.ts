@@ -22,7 +22,7 @@ import { SelectorController } from "../src/modes/controllers/selector-controller
 import { InteractiveMode } from "../src/modes/interactive-mode";
 import type { InteractiveModeContext } from "../src/modes/types";
 import { attachExactMcpControls } from "../src/runtime-mcp/redaction";
-import { createAgentSession } from "../src/sdk";
+import { createAgentSession, restartFromAuditArtifact } from "../src/sdk";
 import { AgentSession } from "../src/session/agent-session";
 import { ArtifactManager } from "../src/session/artifacts";
 import { AuthStorage } from "../src/session/auth-storage";
@@ -206,6 +206,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		"success",
 		"veto",
 		"explicit veto",
+		"explicit cold source stays usable when restart is unavailable",
 		"explicit before-new append and veto",
 		"explicit before-new append and recover",
 		"managed manager rotates before new",
@@ -239,6 +240,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		const explicitReplacedInSelector = outcome === "rollback explicit source replaced in selector";
 		const explicitDisplaced = explicitReplaced || explicitReplacedInSelector;
 		const explicitControl = outcome === "rollback explicit source unchanged";
+		const explicitCold = outcome === "explicit cold source stays usable when restart is unavailable";
 		const appendBeforeNew = outcome.startsWith("explicit before-new append");
 		const initialVeto =
 			outcome === "veto" || outcome === "explicit veto" || outcome === "explicit before-new append and veto";
@@ -349,8 +351,24 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		auditMode.ui.terminal = terminal;
 		try {
 			const request = "Keep the chart labels visible";
-			manager.appendMessage({ role: "user", content: request, timestamp: Date.now() });
+			if (explicitCold) {
+				const payload = "x".repeat(512);
+				for (let index = 0; index < 2_000; index++)
+					manager.appendCustomEntry("retired-history", { index, payload });
+			}
+			const requestEntry = manager.appendMessage({ role: "user", content: request, timestamp: Date.now() });
+			if (explicitCold) manager.appendCompaction("Earlier transcript summary", undefined, requestEntry, 2_000);
 			await manager.ensureOnDisk();
+			if (explicitCold) {
+				// Enable the real sidecar after audit publication so an append that
+				// promotes a cold tail cannot turn this into a warm-source test.
+				const append = manager.appendCustomEntry.bind(manager);
+				vi.spyOn(manager, "appendCustomEntry").mockImplementation((type, data) => {
+					const id = append(type, data);
+					if (type === "fresh-audit") manager.setSessionMemoryMode("enabled");
+					return id;
+				});
+			}
 			const sourceId = manager.getSessionId();
 			const sourceGeneration = manager.getSessionIdentityGeneration();
 			const sourceFile = manager.getSessionFile();
@@ -543,6 +561,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 			const selector = vi
 				.spyOn(auditMode, "showHookSelector")
 				.mockResolvedValue("Restart from audit (new clean session)");
+			if (explicitCold) selector.mockResolvedValueOnce("Continue without sharing");
 			if (explicitReplacedInSelector) {
 				selector.mockImplementationOnce(async () => {
 					await moveSource();
@@ -651,6 +670,37 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 			} finally {
 				releaseLookup.resolve();
 				expect(await restart).toBe(true);
+			}
+			if (explicitCold) {
+				expect(runCritic).toHaveBeenCalledTimes(1);
+				expect(manager.getSessionMemoryStats().coldRetirementActive).toBe(true);
+				const before = await Bun.file(sourceFile).text();
+				const refusal: unknown = await restartFromAuditArtifact(created.session).catch((error: unknown) => error);
+				expect(await Bun.file(sourceFile).text()).toBe(before);
+				expect(manager.getSessionId()).toBe(sourceId);
+				expect(manager.getSessionFile()).toBe(sourceFile);
+				expect(manager.getSessionIdentityGeneration()).toBe(sourceGeneration);
+				expect(beforeSwitch).not.toHaveBeenCalled();
+				const followUp = "Continue in the cold explicit source";
+				const reply = "Reply in the cold explicit source";
+				const mock = createMockModel({ handler: { content: [reply] } });
+				created.session.agent.streamFn = mock.stream;
+				await created.session.prompt(followUp);
+				await created.session.awaitSessionSettlement();
+				expect(mock.calls.some(call => JSON.stringify(call.context.messages).includes(followUp))).toBe(true);
+				const transcript = await Bun.file(sourceFile).text();
+				expect(transcript.startsWith(before)).toBe(true);
+				expect(transcript).toContain(followUp);
+				expect(transcript).toContain(reply);
+				expect(refusal).toBeInstanceOf(Error);
+				expect((refusal as Error).message).toContain(
+					"Restart from audit is unavailable for this explicit transcript",
+				);
+				expect(selector).toHaveBeenCalledWith(expect.stringContaining("OKAY"), [
+					"Share the audit with the agent",
+					"Continue without sharing",
+				]);
+				return;
 			}
 			expect(selector).toHaveBeenCalledWith(
 				expect.stringContaining("OKAY"),

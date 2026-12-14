@@ -1813,7 +1813,10 @@ export class CommandController {
 		showMarkdownPanel(this.ctx, "Fresh audit", markdown);
 		const shareOption = "Share the audit with the agent";
 		const restartOption = "Restart from audit (new clean session)";
-		const canRestart = Boolean(session.sessionFile) && audit.record.verdict.verdict !== "INSUFFICIENT_EVIDENCE";
+		const canRestart =
+			Boolean(session.sessionFile) &&
+			audit.record.verdict.verdict !== "INSUFFICIENT_EVIDENCE" &&
+			session.sessionManager.getAuditRecoveryCaptureLimit() === undefined;
 		const choice = await this.ctx.showHookSelector(`Fresh audit verdict: ${audit.record.verdict.verdict}`, [
 			shareOption,
 			...(canRestart ? [restartOption] : []),

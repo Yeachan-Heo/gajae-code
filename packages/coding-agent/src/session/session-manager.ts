@@ -18262,6 +18262,22 @@ export class SessionManager {
 		this.#ownershipClaims.recordTranscript();
 	}
 
+	/** Identify explicit sources outside the bounded recovery comparison. @internal */
+	getAuditRecoveryCaptureLimit(): "cold" | "oversized" | undefined {
+		const file = this.#sessionFile;
+		if (this.destination.kind === "managed" || !file) return undefined;
+		try {
+			const stat = this.#storage.statSync(file);
+			if (!stat.isFile) return undefined;
+			if (stat.size > RESUME_TRANSCRIPT_MAX_BYTES) return "oversized";
+			if (this.#coldSidecarActive()) return "cold";
+		} catch {
+			// A missing or unreadable file is not a capture limit. Leave it to
+			// identity verification, which can refuse a displaced transcript.
+		}
+		return undefined;
+	}
+
 	/** Pin exact flushed source bytes before adopting a restart successor. @internal */
 	captureAuditRecoveryTranscript(): ResumeSessionIdentity {
 		const file = this.#sessionFile;

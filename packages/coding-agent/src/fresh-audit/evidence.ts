@@ -362,9 +362,9 @@ function boundValue(value: unknown, depth = 0): unknown {
  * Drop the model-authored intent narration (`_i`) that tool calls persist
  * alongside their real arguments; it is assistant prose, not evidence.
  */
-function stripIntent(args: unknown): unknown {
+function stripIntent(args: Record<string, unknown>): Record<string, unknown> {
 	if (!args || typeof args !== "object" || Array.isArray(args) || !(INTENT_FIELD in args)) return args;
-	const { [INTENT_FIELD]: _intent, ...rest } = args as Record<string, unknown>;
+	const { [INTENT_FIELD]: _intent, ...rest } = args;
 	return rest;
 }
 
@@ -518,38 +518,61 @@ export function redactStrings<T>(value: T, redact: FreshAuditRedactor, keepBinar
 }
 
 /**
- * Mask configured secrets in every session entry before anything is
- * extracted. Redaction has to happen on the raw text: once the evidence is
+ * Mask fields used by trace and artifact extraction. User requests and prior
+ * markers are checked separately. Redact raw text: once the evidence is
  * truncated or JSON-encoded, a secret cut at a boundary or containing `"`,
  * `\`, or a newline no longer matches the obfuscator's literal values.
  * `fresh-audit` entries hold only hashes and references and stay untouched.
  */
 function redactSessionEntries(entries: readonly SessionEntry[], redact: FreshAuditRedactor): SessionEntry[] {
 	return entries.map(entry => {
-		if (entry.type === "custom" && entry.customType === FRESH_AUDIT_ENTRY_TYPE) return entry;
-		// Only verified request fields, never rendered seed wrappers, are audit
-		// inputs. They are extracted and masked from the originals separately.
-		if (entry.type === "custom_message" && entry.customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE) {
-			return { ...entry, content: "", details: undefined };
+		if (entry.type !== "message") return entry;
+		const message = entry.message;
+		if (message.role === "assistant") {
+			const content = message.content
+				.filter(block => block.type === "toolCall")
+				.map(call => ({
+					...call,
+					id: redact(call.id),
+					name: redact(call.name),
+					arguments: redactStrings(stripIntent(call.arguments), redact, false),
+				}));
+			return { ...entry, message: { ...message, content } };
+		}
+		if (message.role === "fileMention") {
+			return {
+				...entry,
+				message: { ...message, files: message.files.map(file => ({ ...file, path: redact(file.path) })) },
+			};
+		}
+		if (message.role === "toolResult") {
+			const content = message.content.map(block =>
+				block.type === "text" ? { ...block, text: redact(block.text) } : block,
+			);
+			if (content.length > 1) {
+				const joined = splitContent(content).text;
+				if (redact(joined) !== joined) throw new Error("Secret masking cannot preserve tool result boundaries.");
+			}
+			return {
+				...entry,
+				message: {
+					...message,
+					toolCallId: redact(message.toolCallId),
+					toolName: redact(message.toolName),
+					content,
+				},
+			};
 		}
 		// These keys control whether a command may be sent at all. They are
 		// protocol fields, not arbitrary tool arguments subject to key masking.
-		if (entry.type === "message") {
-			const message = entry.message;
-			if (message.role === "bashExecution" || message.role === "pythonExecution") {
-				const mask = (value: string) => (message.excludeFromContext ? "" : redact(value));
-				const output = mask(message.output);
-				return message.role === "bashExecution"
-					? { ...entry, message: { ...message, command: mask(message.command), output } }
-					: { ...entry, message: { ...message, code: mask(message.code), output } };
-			}
+		if (message.role === "bashExecution" || message.role === "pythonExecution") {
+			const mask = (value: string) => (message.excludeFromContext ? "" : redact(value));
+			const output = mask(message.output);
+			return message.role === "bashExecution"
+				? { ...entry, message: { ...message, command: mask(message.command), output } }
+				: { ...entry, message: { ...message, code: mask(message.code), output } };
 		}
-		const masked = redactStrings(entry, redact);
-		if (masked.type === "message" && masked.message.role === "toolResult" && masked.message.content.length > 1) {
-			const joined = splitContent(masked.message.content).text;
-			if (redact(joined) !== joined) throw new Error("Secret masking cannot preserve tool result boundaries.");
-		}
-		return masked;
+		return entry;
 	});
 }
 
