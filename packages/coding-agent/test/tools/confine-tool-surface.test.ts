@@ -55,6 +55,7 @@ function toolSession(cwd: string, filesystemRoot: string | undefined, settings =
 		settings,
 		agentRegistry: {} as ToolSession["agentRegistry"],
 		getAgentId: () => "agent",
+		rescopeSessionCwd: async () => ({ from: cwd, to: cwd }),
 	};
 }
 
@@ -78,12 +79,23 @@ describe("--confine tool surface", () => {
 		);
 
 		for (const name of confined) expect(CONFINED_SESSION_TOOL_NAMES.has(name)).toBe(true);
-		for (const name of ["bisect", "ssh", "github", "recipe", "browser", "computer", "skill", "irc", "debug"]) {
+		for (const name of [
+			"bisect",
+			"ssh",
+			"github",
+			"recipe",
+			"browser",
+			"computer",
+			"skill",
+			"irc",
+			"debug",
+			"move_session",
+		]) {
 			expect(confined).not.toContain(name);
 		}
 		// The same settings expose the withheld tools to an ordinary session (recipe and
 		// skill only appear once a runner or a skill is found).
-		for (const name of ["bisect", "github", "browser", "computer", "irc", "debug"]) {
+		for (const name of ["bisect", "github", "browser", "computer", "irc", "debug", "move_session"]) {
 			expect(unconfined).toContain(name);
 		}
 		expect(confined).toEqual(expect.arrayContaining(["read", "write", "edit", "bash", "search", "find"]));

@@ -91,7 +91,7 @@ import { describeFoldReceipt } from "../session/fold-coordinator";
 import type { BashRestrictionProfile } from "../tools/bash-allowed-prefixes";
 import { wrapUntrustedContent } from "../tools/fetch";
 import { SearchTool } from "../tools/search";
-import { directoryEscapesWorkspace, pathEscapesWorkspace, WorkspaceConfinement } from "../tools/workspace-confine";
+import { WorkspaceConfinement } from "../tools/workspace-confine";
 import { escapeXmlAttribute } from "../utils/xml-escape";
 import "../discovery";
 import { resolveConfigValue } from "../config/resolve-config-value";
@@ -3260,11 +3260,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		 */
 		const applyRescopedReadState = async (to: string): Promise<void> => {
 			try {
-				// Automatic discovery walks ancestors and user providers without pinned
-				// confinement-root handles. Disable it rather than trust pathname checks.
-				const rediscovered = sessionManager.isFilesystemConfined()
-					? { contextFiles: [] }
-					: await loadContextFilesResultInternal({ cwd: to, agentDir, profileAuthority });
+				const rediscovered = await loadContextFilesResultInternal({ cwd: to, agentDir, profileAuthority });
 				contextFiles = rediscovered.contextFiles;
 			} catch (error) {
 				logger.warn("Failed to re-discover context files after session rescope", {
@@ -3357,7 +3353,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			(options.bashAllowedPrefixes ?? []).length === 0 &&
 			!options.mcpManager &&
 			explicitMcpConfigPath === undefined &&
-			options.workspaceTree === undefined
+			options.workspaceTree === undefined &&
+			// SessionManager.moveTo refuses a confined session (CONFINED_SESSION_MOVE_ERROR).
+			!sessionManager.isFilesystemConfined()
 				? {
 						rescopeSessionCwd: (() => {
 							let moveConsumed = false;
@@ -3392,118 +3390,93 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 									}
 									try {
 										const resolvedPath = path.resolve(from, target);
-										// A confined model learns nothing about paths outside its root from
-										// the refusal: containment is checked before any stat or realpath
-										// that would report on them, and every escape gets the same message.
-										if (
-											sessionManager.isFilesystemConfined() &&
-											(pathEscapesWorkspace(from, resolvedPath) ||
-												(await directoryEscapesWorkspace(from, resolvedPath).catch(() => true)))
-										) {
-											throw new Error(`Refusing to rescope outside the confined session root: ${target}`);
-										}
 										let canonicalFrom: string;
 										let canonicalTarget: string;
-										let targetHandle: nodeFs.promises.FileHandle | undefined;
-										let expectedIdentity: { dev: bigint; ino: bigint };
 										try {
-											try {
-												canonicalFrom = await fs.realpath(from);
-												canonicalTarget = await fs.realpath(resolvedPath);
-											} catch (error) {
-												// macOS `realpath(3)` reports EACCES on an unreadable
-												// directory where Linux succeeds and fails later at the
-												// `access` probe; keep both platforms on the access message.
-												const code = (error as NodeJS.ErrnoException)?.code;
-												if (code === "EACCES" || code === "EPERM") {
-													throw new Error(
-														`Directory identity or access unavailable: ${resolvedPath}${
-															error instanceof Error ? ` (${error.message})` : ""
-														}`,
-													);
-												}
-												throw new Error(`Directory does not exist or is not a directory: ${resolvedPath}`);
-											}
-											if (!(await fs.stat(canonicalTarget)).isDirectory()) {
-												throw new Error(`Directory does not exist or is not a directory: ${resolvedPath}`);
-											}
-											const relative = path.relative(canonicalFrom, canonicalTarget);
-											if (relative === "") {
+											canonicalFrom = await fs.realpath(from);
+											canonicalTarget = await fs.realpath(resolvedPath);
+										} catch (error) {
+											// macOS `realpath(3)` reports EACCES on an unreadable
+											// directory where Linux succeeds and fails later at the
+											// `access` probe; keep both platforms on the access message.
+											const code = (error as NodeJS.ErrnoException)?.code;
+											if (code === "EACCES" || code === "EPERM") {
 												throw new Error(
-													`Target ${canonicalTarget} is the current session directory; nothing to move.`,
-												);
-											}
-											if (
-												relative === ".." ||
-												relative.startsWith(`..${path.sep}`) ||
-												path.isAbsolute(relative)
-											) {
-												throw new Error(
-													`Refusing to rescope outside the current session directory: ${canonicalTarget} is not within ${canonicalFrom}. move_session only narrows the session scope; ask the user to restart or /move for a broader relocation.`,
-												);
-											}
-											try {
-												targetHandle = await SessionManager.openNoFollowDirectory(canonicalTarget);
-												const opened = await targetHandle.stat({ bigint: true });
-												if (!opened.isDirectory()) {
-													throw new Error(
-														`Directory does not exist or is not a directory: ${resolvedPath}`,
-													);
-												}
-												const revalidatedFrom = await fs.realpath(from);
-												const revalidatedTarget = await fs.realpath(resolvedPath);
-												const revalidatedRelative = path.relative(revalidatedFrom, revalidatedTarget);
-												if (
-													revalidatedFrom !== canonicalFrom ||
-													revalidatedTarget !== canonicalTarget ||
-													revalidatedRelative === "" ||
-													revalidatedRelative === ".." ||
-													revalidatedRelative.startsWith(`..${path.sep}`) ||
-													path.isAbsolute(revalidatedRelative)
-												) {
-													throw new Error(
-														`Directory identity changed during confinement validation: ${resolvedPath}`,
-													);
-												}
-												const named = await fs.lstat(revalidatedTarget, { bigint: true });
-												const namedSource = await fs.lstat(revalidatedFrom, { bigint: true });
-												if (
-													!namedSource.isDirectory() ||
-													namedSource.isSymbolicLink() ||
-													namedSource.dev !== sourceOpened.dev ||
-													namedSource.ino !== sourceOpened.ino ||
-													!named.isDirectory() ||
-													named.isSymbolicLink() ||
-													named.dev !== opened.dev ||
-													named.ino !== opened.ino
-												) {
-													throw new Error(
-														`Directory identity changed during confinement validation: ${resolvedPath}`,
-													);
-												}
-												expectedIdentity = { dev: opened.dev, ino: opened.ino };
-												await fs.access(canonicalTarget, nodeFs.constants.R_OK | nodeFs.constants.X_OK);
-											} catch (error) {
-												await targetHandle?.close().catch(() => {});
-												if (
-													error instanceof Error &&
-													error.message.startsWith("Directory does not exist")
-												) {
-													throw error;
-												}
-												throw new Error(
-													`Directory identity or access unavailable: ${canonicalTarget}${
+													`Directory identity or access unavailable: ${resolvedPath}${
 														error instanceof Error ? ` (${error.message})` : ""
 													}`,
 												);
 											}
-										} catch (error) {
-											// The target can be swapped for an outside symlink after the containment check.
-											// Confined, every later failure reads the same, so its message reports nothing
-											// (existence, access, or canonical path) about where the swap pointed.
-											if (!sessionManager.isFilesystemConfined()) throw error;
+											throw new Error(`Directory does not exist or is not a directory: ${resolvedPath}`);
+										}
+										if (!(await fs.stat(canonicalTarget)).isDirectory()) {
+											throw new Error(`Directory does not exist or is not a directory: ${resolvedPath}`);
+										}
+										const relative = path.relative(canonicalFrom, canonicalTarget);
+										if (relative === "") {
 											throw new Error(
-												`Cannot rescope the confined session to ${target}: it is not an accessible directory beneath the session root.`,
+												`Target ${canonicalTarget} is the current session directory; nothing to move.`,
+											);
+										}
+										if (
+											relative === ".." ||
+											relative.startsWith(`..${path.sep}`) ||
+											path.isAbsolute(relative)
+										) {
+											throw new Error(
+												`Refusing to rescope outside the current session directory: ${canonicalTarget} is not within ${canonicalFrom}. move_session only narrows the session scope; ask the user to restart or /move for a broader relocation.`,
+											);
+										}
+										let targetHandle: nodeFs.promises.FileHandle | undefined;
+										let expectedIdentity: { dev: bigint; ino: bigint };
+										try {
+											targetHandle = await SessionManager.openNoFollowDirectory(canonicalTarget);
+											const opened = await targetHandle.stat({ bigint: true });
+											if (!opened.isDirectory()) {
+												throw new Error(`Directory does not exist or is not a directory: ${resolvedPath}`);
+											}
+											const revalidatedFrom = await fs.realpath(from);
+											const revalidatedTarget = await fs.realpath(resolvedPath);
+											const revalidatedRelative = path.relative(revalidatedFrom, revalidatedTarget);
+											if (
+												revalidatedFrom !== canonicalFrom ||
+												revalidatedTarget !== canonicalTarget ||
+												revalidatedRelative === "" ||
+												revalidatedRelative === ".." ||
+												revalidatedRelative.startsWith(`..${path.sep}`) ||
+												path.isAbsolute(revalidatedRelative)
+											) {
+												throw new Error(
+													`Directory identity changed during confinement validation: ${resolvedPath}`,
+												);
+											}
+											const named = await fs.lstat(revalidatedTarget, { bigint: true });
+											const namedSource = await fs.lstat(revalidatedFrom, { bigint: true });
+											if (
+												!namedSource.isDirectory() ||
+												namedSource.isSymbolicLink() ||
+												namedSource.dev !== sourceOpened.dev ||
+												namedSource.ino !== sourceOpened.ino ||
+												!named.isDirectory() ||
+												named.isSymbolicLink() ||
+												named.dev !== opened.dev ||
+												named.ino !== opened.ino
+											) {
+												throw new Error(
+													`Directory identity changed during confinement validation: ${resolvedPath}`,
+												);
+											}
+											expectedIdentity = { dev: opened.dev, ino: opened.ino };
+											await fs.access(canonicalTarget, nodeFs.constants.R_OK | nodeFs.constants.X_OK);
+										} catch (error) {
+											await targetHandle?.close().catch(() => {});
+											if (error instanceof Error && error.message.startsWith("Directory does not exist")) {
+												throw error;
+											}
+											throw new Error(
+												`Directory identity or access unavailable: ${canonicalTarget}${
+													error instanceof Error ? ` (${error.message})` : ""
+												}`,
 											);
 										}
 										// Process-cwd authority is an explicit claim, never inferred from

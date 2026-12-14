@@ -4558,6 +4558,13 @@ export const TRANSCRIPT_CAPTURE_CHUNK_BYTES = 64 * 1024;
 const TRANSCRIPT_LINE_TERMINATOR = Buffer.from("\n", "utf8");
 
 const UNCONFINED_TRANSCRIPT_ERROR = "Cannot open an unconfined transcript as a confined session.";
+/**
+ * A confined session's root is fixed at launch. A move would re-resolve the root from
+ * a name, and a job the confined shell left running could swap that name for a symlink
+ * to any host directory before or after the move's checks.
+ */
+export const CONFINED_SESSION_MOVE_ERROR =
+	"A confined session cannot move to another directory; start a new `gjc --confine` session there instead.";
 
 interface BoundedTranscriptInspection {
 	identity: ResumeSessionIdentity;
@@ -12900,6 +12907,7 @@ export class SessionManager {
 	 */
 	moveTo(newCwd: string, options?: SessionCwdMoveOptions): Promise<void> {
 		if (this.#readOnlySnapshot) return Promise.reject(new Error("read_only_snapshot"));
+		if (this.isFilesystemConfined()) return Promise.reject(new Error(CONFINED_SESSION_MOVE_ERROR));
 		const owner = this.#cwdTransitionOwner;
 		const work = this.#moveTo(newCwd, options);
 		if (owner !== undefined && cwdTransitionAls.getStore() === owner) {
@@ -12967,13 +12975,6 @@ export class SessionManager {
 				const targetIdentity = await targetHandle.stat({ bigint: true });
 				const revalidatedCwd = await fs.promises.realpath(path.resolve(newCwd));
 				const namedIdentity = await fs.promises.lstat(revalidatedCwd, { bigint: true });
-				if (
-					this.isFilesystemConfined() &&
-					revalidatedCwd !== path.resolve(this.cwd) &&
-					!pathIsWithin(path.resolve(this.cwd), revalidatedCwd)
-				) {
-					throw new Error(`Refusing to rescope outside the confined session root: ${revalidatedCwd}`);
-				}
 				if (
 					revalidatedCwd !== resolvedCwd ||
 					!namedIdentity.isDirectory() ||

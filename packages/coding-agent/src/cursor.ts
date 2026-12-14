@@ -196,8 +196,7 @@ async function executeDelete(
 			throw new Error(`Path is not a file: ${pathArg}`);
 		}
 
-		// A confined session checks against its live root, which may have narrowed
-		// since the bridge captured `cwd`, and unlinks through the pinned walk.
+		// A confined session unlinks through the pinned walk beneath its root.
 		const confinedRoot = options.filesystemRoot?.();
 		if (confinedRoot) {
 			await WorkspaceConfinement.forRoot(confinedRoot).unlink(absolutePath);

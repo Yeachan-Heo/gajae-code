@@ -316,7 +316,8 @@ function defaultAvailabilityContext(session: ToolSession): ToolAvailabilityConte
  * bisect, ssh, github, recipe, and debug run host processes in the root; browser and
  * computer drive host applications; eval, python, and lsp run unsandboxed interpreters
  * or servers; skill and skill_discovery read skill trees outside the root; irc reaches
- * agents outside this session.
+ * agents outside this session; move_session would re-resolve the root by a name the
+ * confined shell can swap for a symlink.
  */
 export const CONFINED_SESSION_TOOL_NAMES: ReadonlySet<string> = new Set([
 	"read",
@@ -342,7 +343,6 @@ export const CONFINED_SESSION_TOOL_NAMES: ReadonlySet<string> = new Set([
 	"telegram_send",
 	"search_tool_bm25",
 	"goal",
-	"move_session",
 	"report_issue",
 	"yield",
 	"report_finding",

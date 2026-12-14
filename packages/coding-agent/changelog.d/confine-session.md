@@ -18,7 +18,7 @@
 - A confined shell command no longer creates or loads the shell snapshot outside the sandbox.
 - A confined shell no longer reads the host `~/.gitconfig` or `~/.config/git`, or inherits the gjc process environment.
 - The TUI `!` shortcut and SDK operator controls run in the confined shell sandbox, and `$` is refused, in a confined session.
-- Cursor deletes in a confined session are checked against the live root after `move_session` and go through the pinned walk.
+- Cursor deletes in a confined session are checked against the root and go through the pinned walk.
 - A confined task child no longer migrates or rewrites an unconfined legacy transcript it refuses to adopt.
 - Confined `search` and `find` on macOS walk in a worker sandboxed to the session root, so a path swapped for an outside symlink after the check is not followed.
 - Confined `ast_grep` and `ast_edit` on macOS run in the same sandboxed worker, so they neither read nor rewrite a file outside the session root through an in-root symlink.
@@ -29,7 +29,7 @@
 - Confined `search` streams matches from the sandboxed worker as they are found instead of after the walk ends.
 - Shell container directories a killed gjc process left in the temp directory are removed when the next process creates its own.
 - A rejected sandbox profile in the confined walk worker reports the reason `sandbox_init` gave.
-- A confined session offers only audited built-in tools. `bisect`, `browser`, `computer`, `debug`, `eval`, `github`, `irc`, `lsp`, `python`, `recipe`, `skill`, `skill_discovery`, `ssh`, and future tools are withheld, because they run host processes or reach state outside the root.
+- A confined session offers only audited built-in tools. `bisect`, `browser`, `computer`, `debug`, `eval`, `github`, `irc`, `lsp`, `move_session`, `python`, `recipe`, `skill`, `skill_discovery`, `ssh`, and future tools are withheld, because they run host processes or reach state outside the root.
 - `memory://`, `local://`, `issue://`, and `pr://` are refused in a confined session, and `rule://` serves only rules that a session confined to the same root loaded.
 - A confined session can no longer write, delete, or create anything under `.gjc` at any depth, through file tools or the shell, so it cannot plant a symlink that redirects gjc's own state writes or forge project configuration.
 - A confined launch ignores the project settings layer, project and ancestor rules, skills, prompt templates, slash commands, and task agents, and removes values the project `.env` supplied; it is refused when the project `.env` cannot be read in full.
@@ -37,7 +37,7 @@
 - A confined `bash` call with an outside working directory is refused before gjc checks whether that directory exists, and the tmux self-injection guard no longer runs host `tmux` for it.
 - A git ref name read from `HEAD` or passed to gjc's ref lookups must be a `refs/` path without `..`, so a crafted `HEAD` cannot make gjc read a file outside the git directory.
 - A confined session no longer scans the workspace tree or inlines `@file` mentions on the host, and its `read` and `write` no longer go through a client fs bridge, all of which opened paths by name outside the sandbox.
-- A confined `move_session` checks its target against the root before looking at it and refuses every outside target with the same message. Every failure after that check reports one message that names no resolved path, so a target swapped after the check reveals nothing about where it points.
+- A confined session can no longer move to another directory: `move_session` is withheld and `/move`, extension, and SDK moves are refused, because a move re-resolved the root from a name that a background job in the confined shell could swap for a symlink outside it.
 - While a confined `edit` call streams in, the host no longer runs the generated-file pre-check, read-ahead, or early abort, which opened the model's path by name; the TUI edit preview reads through the pinned walk.
 - A confined edit's existence, size, and generated-file checks and its patch reads go through the pinned walk, and confined edits no longer create cross-process `<path>.lock` files by name on the host.
 - `/fresh-audit` is refused in a confined session, because its critic runs outside the confinement.

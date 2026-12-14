@@ -15,7 +15,8 @@ export class RuleProtocolHandler implements ProtocolHandler {
 
 	async resolve(url: InternalUrl): Promise<InternalResource> {
 		// The snapshot is process-global; a confined call reads it only when a session
-		// confined to this root (or to an ancestor it was narrowed from) loaded it.
+		// confined to this root, or to an ancestor of it (a task child confined to a
+		// subdirectory of its parent's root), loaded it.
 		const confinement = getActiveWorkspaceConfinement();
 		const rulesRoot = getActiveRulesConfinedRoot();
 		if (

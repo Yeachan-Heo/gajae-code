@@ -9,7 +9,7 @@ import * as internalUrls from "@gajae-code/coding-agent/internal-urls";
 import { resolveLocalRoot, resolveLocalUrlToPath } from "@gajae-code/coding-agent/internal-urls";
 import { createAgentSession } from "@gajae-code/coding-agent/sdk";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "@gajae-code/coding-agent/session/messages";
-import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import { CONFINED_SESSION_MOVE_ERROR, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { getAgentDir, getProjectDir, postmortem, Snowflake, setAgentDir, setProjectDir } from "@gajae-code/utils";
 import { FileLockTestHooks } from "../src/config/file-lock";
 import { sessionRuntimeDir } from "../src/gjc-runtime/session-layout";
@@ -20,7 +20,6 @@ import {
 } from "../src/gjc-runtime/session-state-sidecar";
 import { syncSkillActiveState } from "../src/skill-state/active-state";
 import { moveSessionToolRenderer } from "../src/tools/move-session";
-import * as workspaceConfine from "../src/tools/workspace-confine";
 
 function textContent(result: { content?: Array<{ type: string; text?: string }> }): string {
 	return (
@@ -893,20 +892,15 @@ describe("move_session tool (agent-invokable session rescope)", () => {
 	);
 
 	it(
-		"refuses every outside target of a confined session with one message that says nothing about it",
+		"never moves a confined session, so its root cannot be re-resolved through a swapped name",
 		async () => {
 			const tempDir = fs.realpathSync(
 				fs.mkdtempSync(path.join(os.tmpdir(), `gjc-move-session-${Snowflake.next()}-`)),
 			);
 			tempDirs.push(tempDir);
 			const cwdA = path.join(tempDir, "root");
-			const outside = path.join(tempDir, "outside-dir");
 			const repoB = path.join(cwdA, "repo-b");
 			fs.mkdirSync(repoB, { recursive: true });
-			fs.mkdirSync(outside, { recursive: true });
-			fs.symlinkSync(outside, path.join(cwdA, "link"));
-			fs.symlinkSync(path.join(tempDir, "missing-dir"), path.join(cwdA, "dangling"));
-
 			const sessionManager = SessionManager.create(
 				cwdA,
 				SessionManager.managedDestination(cwdA, tempDir),
@@ -914,88 +908,20 @@ describe("move_session tool (agent-invokable session rescope)", () => {
 				undefined,
 				true,
 			);
-			const { session } = await makeSession(cwdA, sessionManager, { toolNames: ["move_session"] });
+			const { session } = await makeSession(cwdA, sessionManager, { toolNames: ["move_session", "read"] });
+			const realpath = spyOn(fs.promises, "realpath");
 			try {
-				const moveTool = session.getToolByName("move_session")!;
-				const targets = [outside, path.join(tempDir, "missing-dir"), "/", "..", "link", "dangling"];
-				for (const target of targets) {
-					const message = await moveTool.execute(`move-confined-${target}`, { path: target }).then(
-						() => "moved",
-						error => String((error as Error)?.message ?? error),
-					);
-					expect(message).toBe(`Refusing to rescope outside the confined session root: ${target}`);
-					expect(sessionManager.getCwd()).toBe(cwdA);
-				}
-				// An in-root target still moves the confined session.
-				await moveTool.execute("move-confined-inside", { path: "repo-b" });
-				expect(sessionManager.getCwd()).toBe(repoB);
+				// The model is never offered the tool, and the session exposes no rescope hook.
+				expect(session.getToolByName("move_session")).toBeUndefined();
+				expect(session.getToolByName("read")).toBeDefined();
+				// Every host path (/move, extensions, the SDK) funnels into moveTo, which
+				// refuses before it resolves or opens the target.
+				await expect(sessionManager.moveTo(repoB)).rejects.toThrow(CONFINED_SESSION_MOVE_ERROR);
+				expect(realpath).not.toHaveBeenCalled();
+				expect(sessionManager.getCwd()).toBe(cwdA);
 				expect(sessionManager.isFilesystemConfined()).toBe(true);
 			} finally {
-				await session.dispose();
-			}
-		},
-		{ timeout: 15_000 },
-	);
-
-	it(
-		"reports a confined target swapped after its containment check the same way wherever the swap points",
-		async () => {
-			const tempDir = fs.realpathSync(
-				fs.mkdtempSync(path.join(os.tmpdir(), `gjc-move-session-${Snowflake.next()}-`)),
-			);
-			tempDirs.push(tempDir);
-			const cwdA = path.join(tempDir, "root");
-			const outside = path.join(tempDir, "outside-dir");
-			fs.mkdirSync(outside, { recursive: true });
-			fs.mkdirSync(cwdA, { recursive: true });
-			const sessionManager = SessionManager.create(
-				cwdA,
-				SessionManager.managedDestination(cwdA, tempDir),
-				undefined,
-				undefined,
-				true,
-			);
-			const { session } = await makeSession(cwdA, sessionManager, { toolNames: ["move_session"] });
-			const realCheck = workspaceConfine.directoryEscapesWorkspace;
-			let swapTo: string | undefined;
-			// Pass the containment check on a real in-root directory, then swap it for a
-			// symlink, as a sandboxed background job racing the tool would.
-			const check = spyOn(workspaceConfine, "directoryEscapesWorkspace").mockImplementation(
-				async (root, candidate) => {
-					const escapes = await realCheck(root, candidate);
-					if (swapTo !== undefined) {
-						fs.rmSync(candidate, { recursive: true, force: true });
-						fs.symlinkSync(swapTo, candidate);
-						swapTo = undefined;
-					}
-					return escapes;
-				},
-			);
-			try {
-				const moveTool = session.getToolByName("move_session")!;
-				const messages: string[] = [];
-				for (const [name, target] of [
-					["to-outside", outside],
-					["to-missing", path.join(tempDir, "missing-dir")],
-				] as const) {
-					fs.mkdirSync(path.join(cwdA, "swapped"));
-					swapTo = target;
-					messages.push(
-						await moveTool.execute(`move-swap-${name}`, { path: "swapped" }).then(
-							() => "moved",
-							error => String((error as Error)?.message ?? error),
-						),
-					);
-					fs.rmSync(path.join(cwdA, "swapped"), { force: true });
-				}
-				expect(messages[0]).not.toContain(outside);
-				expect(messages[0]).toBe(messages[1]);
-				expect(messages[0]).toBe(
-					"Cannot rescope the confined session to swapped: it is not an accessible directory beneath the session root.",
-				);
-				expect(sessionManager.getCwd()).toBe(cwdA);
-			} finally {
-				check.mockRestore();
+				realpath.mockRestore();
 				await session.dispose();
 			}
 		},
