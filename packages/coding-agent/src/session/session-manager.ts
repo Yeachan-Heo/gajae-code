@@ -4592,11 +4592,12 @@ function inspectTranscriptHeaderBounded(
 	filePath: string,
 	storage: SessionStorage,
 	maxBytes: number,
-	options: { readonly growing?: boolean } = {},
+	options: { readonly growing?: boolean; readonly storageBoundPath?: boolean } = {},
 ): { ok: true; inspection: { cwd: string | undefined; sessionId: string } } | { ok: false; error: ResumeTailError } {
 	const stable = (left: SessionStorageStat, right: SessionStorageStat) =>
 		options.growing === true || sameResumeStat(left, right);
-	const canonicalPath = resolveEquivalentPath(path.resolve(filePath));
+	// A bound managed store must inspect the admitted name, not a replacement symlink's target.
+	const canonicalPath = options.storageBoundPath ? filePath : resolveEquivalentPath(path.resolve(filePath));
 	let before: SessionStorageStat;
 	try {
 		before = storage.statSync(canonicalPath);
@@ -18252,6 +18253,22 @@ export class SessionManager {
 		await this.#rewriteFile();
 		this.#ensuredOnDisk = true;
 		this.#ownershipClaims.recordTranscript();
+	}
+
+	/** Verify the loaded session still names an existing transcript before audit recovery commits. @internal */
+	assertExistingTranscriptSessionId(expectedSessionId: string): void {
+		const file = this.#sessionFile;
+		if (!file)
+			throw new Error("Could not switch session: the expected existing transcript is missing or has changed.");
+		const header = inspectTranscriptHeaderBounded(
+			file,
+			this.#boundedReadStorage(),
+			BOUNDED_RESUME_TRANSCRIPT_MAX_BYTES,
+			{
+				storageBoundPath: this.destination.kind === "managed",
+			},
+		);
+		assertExpectedSwitchSessionId(expectedSessionId, header.ok ? header.inspection.sessionId : undefined);
 	}
 
 	/** Flush pending writes to disk. Call before switching sessions or on shutdown. */

@@ -13,7 +13,8 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type AgentMessage, INTENT_FIELD } from "@gajae-code/agent-core";
-import type { ImageContent, TextContent } from "@gajae-code/ai/core";
+import type { ImageContent, TextContent, ToolResultMessage } from "@gajae-code/ai/core";
+import { isRecord } from "@gajae-code/utils";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { canonicalJson } from "../sdk/broker/canonical-json";
 import { SKILL_PROMPT_MESSAGE_TYPE, type SkillPromptDetails } from "../session/messages";
@@ -160,6 +161,8 @@ export interface FreshAuditToolOutcome {
 	text: string;
 	/** Inserted newline offsets, distinct from newlines inside a single block. */
 	blockJoins?: number[];
+	/** Positive producer evidence of clipping or pruning, separate from the audit's own bound. */
+	outputTruncated?: true;
 	truncatedChars?: number;
 	images?: number;
 }
@@ -767,16 +770,48 @@ export function extractUserRequests(
 	return extracted;
 }
 
+function toolOutputTruncated({ details, prunedAt }: ToolResultMessage<unknown>): boolean {
+	if (typeof prunedAt === "number") return true;
+	if (!isRecord(details)) return false;
+	const meta = isRecord(details.meta) ? details.meta : undefined;
+	const limits = isRecord(meta?.limits) ? meta.limits : undefined;
+	return (
+		isRecord(meta?.truncation) ||
+		isRecord(meta?.eviction) ||
+		isRecord(limits?.columnTruncated) ||
+		isRecord(limits?.matchLimit) ||
+		isRecord(limits?.resultLimit) ||
+		isRecord(limits?.headLimit) ||
+		(isRecord(details.truncation) && details.truncation.truncated === true) ||
+		details.truncated === true ||
+		details.outputTruncated === true ||
+		details.linesTruncated === true ||
+		[details.resultLimitReached, details.fileLimitReached, details.perFileLimitReached].some(
+			count => typeof count === "number" && count > 0,
+		)
+	);
+}
+
 /**
  * Build the observable execution trace: tool calls (name + bounded arguments)
  * paired with bounded outcomes, plus user-run `!`/`$` commands. Assistant text
  * and thinking blocks are never read.
  */
-export function extractTrace(entries: readonly SessionEntry[]): FreshAuditEvidenceBundle["trace"] {
-	const views = messages(entries);
+export function extractTrace(
+	entries: readonly SessionEntry[],
+	originalEntries = entries,
+): FreshAuditEvidenceBundle["trace"] {
 	const results = new Map<string, FreshAuditToolOutcome>();
-	for (const message of views) {
-		if (message.role !== "toolResult") continue;
+	for (const [index, entry] of entries.entries()) {
+		if (entry.type !== "message" || entry.message.role !== "toolResult") continue;
+		const { message } = entry;
+		// Redaction can rename metadata keys. Classify clipping on the corresponding raw entry,
+		// and retain only the flag alongside the already masked outcome text.
+		const original = originalEntries[index];
+		const outputTruncated =
+			original?.type === "message" &&
+			original.message.role === "toolResult" &&
+			toolOutputTruncated(original.message);
 		const { text, images } = splitContent(message.content);
 		const bounded = truncateHeadTail(text, MAX_RESULT_CHARS);
 		let blockJoins: number[] | undefined;
@@ -793,13 +828,14 @@ export function extractTrace(entries: readonly SessionEntry[]): FreshAuditEviden
 			isError: message.isError,
 			text: bounded.text,
 			...(blockJoins ? { blockJoins } : {}),
+			...(outputTruncated ? { outputTruncated: true } : {}),
 			...(bounded.truncatedChars ? { truncatedChars: bounded.truncatedChars } : {}),
 			...(images.length > 0 ? { images: images.length } : {}),
 		});
 	}
 
 	const all: FreshAuditTraceEntry[] = [];
-	for (const message of views) {
+	for (const message of messages(entries)) {
 		if (message.role === "assistant") {
 			for (const block of message.content) {
 				if (block.type !== "toolCall") continue;
@@ -2268,6 +2304,8 @@ export interface BuildEvidenceBundleInput {
 	sessionId: string;
 	cwd: string;
 	entries: readonly SessionEntry[];
+	/** Before masking, in the same order as entries. Used to classify clipping, not to source text. */
+	originalEntries?: readonly SessionEntry[];
 	/** Request section with image references resolved by {@link resolveUserRequestImages}. */
 	userRequests: FreshAuditEvidenceBundle["userRequests"];
 	workspace?: FreshAuditWorkspaceState;
@@ -2302,7 +2340,7 @@ export function buildEvidenceBundle(input: BuildEvidenceBundleInput): {
 	evidenceHash: string;
 } {
 	const userRequests = input.userRequests;
-	const trace = extractTrace(input.entries);
+	const trace = extractTrace(input.entries, input.originalEntries);
 	const workspace = input.workspace;
 	const sectionHashes: FreshAuditSectionHashes = {
 		userRequests: sha256Hex(sectionHashInput(userRequestsHashView(userRequests))),
@@ -2372,6 +2410,14 @@ export async function collectEvidenceBundle(options: {
 	attachments: ImageContent[];
 }> {
 	const { redact } = options;
+	// Prior markers are not rewritten: doing so could invalidate the artifact
+	// reference. Check each field reused in the assignment before trusting it.
+	const prior = redact && findPriorAuditEntry(options.entries);
+	if (redact && prior) {
+		for (const field of [prior.artifact, prior.bundleHash, prior.createdAt, prior.verdict]) {
+			if (redact(field) !== field) throw new Error("Secret masking cannot verify prior audit metadata.");
+		}
+	}
 	const gitRedactor =
 		options.redactGit ?? (redact && Object.assign((text: string) => redact(text), { withholdWorkspace: true }));
 	const entries = redact ? redactSessionEntries(options.entries, redact) : options.entries;
@@ -2400,6 +2446,7 @@ export async function collectEvidenceBundle(options: {
 				? WITHHELD_CWD
 				: ((options.redactGit ?? redact)?.(options.cwd) ?? options.cwd),
 			entries,
+			originalEntries: options.entries,
 			userRequests,
 			workspace,
 			artifactPaths,

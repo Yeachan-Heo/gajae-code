@@ -214,6 +214,8 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		"rollback manager rotates before resume and vetoes",
 		"rollback source missing",
 		"rollback source replaced",
+		"rollback source disappears during lookup",
+		"rollback source is replaced during lookup",
 		"rollback manager rotates",
 		"provenance failure",
 	] as const)("retires only predecessor extension UI on /fresh-audit restart: %s", async outcome => {
@@ -225,6 +227,9 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		const lateInput = vi.fn(() => undefined);
 		const beforeSwitch = vi.fn(() => (outcome === "veto" ? { cancel: true as const } : undefined));
 		const sourceChanged = outcome === "rollback source missing" || outcome === "rollback source replaced";
+		const sourceChangesDuringLookup =
+			outcome === "rollback source disappears during lookup" ||
+			outcome === "rollback source is replaced during lookup";
 		const managerRotates = outcome === "rollback manager rotates";
 		const initialCleanupFails = outcome === "rollback veto after initial cleanup fails";
 		const vetoesResume = outcome === "rollback veto" || initialCleanupFails;
@@ -235,6 +240,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 		let mutateRollbackSource: (() => Promise<void>) | undefined;
 		if (
 			sourceChanged ||
+			sourceChangesDuringLookup ||
 			managerRotates ||
 			rotatesBeforeResume ||
 			vetoesResume ||
@@ -320,19 +326,18 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				};
 			};
 			if (rotatesBeforeResume) mutateRollbackSource = rotateManager;
-			if (sourceChanged) {
-				// Change the real on-disk candidate after resume admission, but before load.
-				mutateRollbackSource = async () => {
-					originalTranscript = await Bun.file(sourceFile).text();
-					await fs.rename(sourceFile, originalSourceFile);
-					if (outcome === "rollback source replaced") {
-						replacementTranscript = originalTranscript
-							.replace(sourceId, Bun.randomUUIDv7())
-							.replace(request, "An unrelated session request");
-						await Bun.write(sourceFile, replacementTranscript);
-					}
-				};
-			}
+			const moveSource = async () => {
+				originalTranscript = await Bun.file(sourceFile).text();
+				await fs.rename(sourceFile, originalSourceFile);
+				if (outcome === "rollback source replaced" || outcome === "rollback source is replaced during lookup") {
+					replacementTranscript = originalTranscript
+						.replace(sourceId, Bun.randomUUIDv7())
+						.replace(request, newerRequest);
+					await Bun.write(sourceFile, replacementTranscript);
+				}
+			};
+			// Change the real on-disk candidate after resume admission, but before load.
+			if (sourceChanged) mutateRollbackSource = moveSource;
 			let failedSuccessor: { id: string; file: string | undefined; generation: number } | undefined;
 			if (initialCleanupFails) {
 				const unregister = created.session.registerToolSessionTransitionCleanup(() => {
@@ -347,7 +352,8 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 			}
 			let rejectedRestore: { source: string; successor: string | undefined } | undefined;
 			let restoreCredentials: (() => void) | undefined;
-			const pauseLookup = outcome === "rollback restores successor";
+			const pauseLookup =
+				outcome === "rollback restores successor" || sourceChangesDuringLookup || outcome === "rollback";
 			const lookupEntered = Promise.withResolvers<void>();
 			const releaseLookup = Promise.withResolvers<void>();
 			if (outcome.startsWith("rollback")) {
@@ -373,11 +379,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 								if (!rotated && manager.getSessionFile() === sourceFile) await rotateManager();
 								return "fixture-only";
 							});
-						} else if (
-							outcome === "rollback restores successor" ||
-							outcome === "rollback restoration fails" ||
-							restoreRejected
-						) {
+						} else if (pauseLookup || outcome === "rollback restoration fails" || restoreRejected) {
 							// Keep ambient credentials from turning the real resume into a successful switch.
 							const unavailable = pauseLookup
 								? vi.spyOn(session.modelRegistry, "getApiKey").mockImplementation(async () => {
@@ -385,7 +387,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 											lookupEntered.resolve();
 											await releaseLookup.promise;
 										}
-										return undefined;
+										return outcome === "rollback restores successor" ? undefined : "fixture-only";
 									})
 								: vi.spyOn(authStorage, "getApiKey").mockResolvedValue(undefined);
 							restoreCredentials = () => unavailable.mockRestore();
@@ -513,6 +515,9 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 					expect(manager.getSessionId()).toBe(sourceId);
 					expect(JSON.stringify(created.session.agent.state.messages)).toContain(request);
 					stagedSourceBytes = await Bun.file(sourceFile).text();
+					if (sourceChangesDuringLookup) await moveSource();
+				}
+				if (outcome === "rollback restores successor") {
 					const active = created.session;
 					const leaf = manager.getLeafId();
 					const thinking = active.thinkingLevel;
@@ -624,6 +629,30 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				expect(mock.calls).toEqual([]);
 				expect(await Bun.file(rotated.file).text()).toBe(rotated.transcript);
 				expect(await Bun.file(sourceFile).text()).toBe(originalTranscript);
+				return;
+			}
+			if (sourceChangesDuringLookup) {
+				if (!failedSuccessor?.file || !originalTranscript) throw new Error("Missing late replacement fixture");
+				expect(showError).toHaveBeenCalledWith(expect.stringContaining("the new session was restored"));
+				expect(manager.getSessionId()).toBe(failedSuccessor.id);
+				expect(manager.getSessionFile()).toBe(failedSuccessor.file);
+				restoreCredentials?.();
+				const followUp = "Continue in the successor after the source moved";
+				const reply = "Reply after the source moved";
+				const mock = createMockModel({ handler: { content: [reply] } });
+				created.session.agent.streamFn = mock.stream;
+				await created.session.prompt(followUp);
+				await created.session.awaitSessionSettlement();
+				const wire = JSON.stringify(mock.calls.map(call => call.context.messages));
+				expect(wire).toContain(followUp);
+				expect(wire).not.toContain(request);
+				expect(wire).not.toContain(newerRequest);
+				const successor = await Bun.file(failedSuccessor.file).text();
+				expect(successor).toContain(followUp);
+				expect(successor).toContain(reply);
+				expect(await Bun.file(originalSourceFile).text()).toBe(originalTranscript);
+				const source = Bun.file(sourceFile);
+				expect((await source.exists()) ? await source.text() : undefined).toBe(replacementTranscript);
 				return;
 			}
 			if (
@@ -756,10 +785,12 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				return;
 			}
 			if (outcome === "rollback" || outcome === "rollback source cleanup fails") {
+				restoreCredentials?.();
 				expect(warning).toHaveBeenCalledWith(expect.stringContaining("Returned to the previous session"));
 				expect(created.session.sessionManager.getSessionId()).toBe(sourceId);
 				expect(created.session.sessionManager.getSessionFile()).toBe(sourceFile);
 				expect(await Bun.file(sourceFile).text()).toContain(request);
+				if (outcome === "rollback") expect(stagedSourceBytes).toContain(request);
 				terminal.sendInput("b");
 				expect(lateInput).not.toHaveBeenCalled();
 				expect(oldInput).not.toHaveBeenCalled();

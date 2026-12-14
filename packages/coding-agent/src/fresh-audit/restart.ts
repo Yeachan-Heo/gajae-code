@@ -406,7 +406,7 @@ function assertCopySafe(session: AgentSession, record: FreshAuditRecord): void {
 		record.bundle.userFocusTruncatedChars ||
 		record.bundle.trace.entries.some(entry =>
 			entry.kind === "tool_call"
-				? entry.argumentsTruncated || entry.result?.truncatedChars
+				? entry.argumentsTruncated || entry.result?.truncatedChars || entry.result?.outputTruncated
 				: entry.commandTruncatedChars || entry.truncatedChars || entry.outputComplete !== true,
 		)
 	) {

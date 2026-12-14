@@ -36180,6 +36180,10 @@ export class AgentSession {
 				if (auditRecovery && (!stagedAuditSource || !isCurrentAuditIdentity(stagedAuditSource)))
 					throw new Error("The staged source session changed during restart recovery.");
 			};
+			const assertStagedAuditTranscript = () => {
+				assertStagedAuditSource();
+				if (stagedAuditSource) switchManager().assertExistingTranscriptSessionId(stagedAuditSource.sessionId);
+			};
 			let suspendedWorkflowGateEmitter: WorkflowGateEmitter | undefined;
 			let unavailableDefaultChainMessage: string | undefined;
 			let recoveredDefaultChainMessage: string | undefined;
@@ -36471,7 +36475,8 @@ export class AgentSession {
 				// Establish the successor's durable session identity only after every
 				// restored state facet is live. Identity-bound extension hooks run below.
 				assertStagedAuditSource();
-				await switchManager().ensureOnDisk();
+				// Recovery only adopts an existing transcript; never recreate or rewrite it here.
+				if (!auditRecovery) await switchManager().ensureOnDisk();
 				assertStagedAuditSource();
 				if (!switchingToDifferentSession) await this.#initializeLocalRootForLoadedSession();
 
@@ -36496,7 +36501,10 @@ export class AgentSession {
 					}
 					// Conventional predecessor validity was checked before loading. Its
 					// commit checks manager/ledger/override ownership after adoption.
-					await exactRetirement?.commit();
+					if (exactRetirement) {
+						assertStagedAuditTranscript();
+						await exactRetirement.commit();
+					}
 					assertStagedAuditSource();
 					revokeExactMcpControls(this);
 				} else {
@@ -36504,7 +36512,7 @@ export class AgentSession {
 				}
 				let cleanupFailure: { error: unknown } | undefined;
 				if (switchingToDifferentSession) {
-					assertStagedAuditSource();
+					assertStagedAuditTranscript();
 					const predecessorEndpointId = this.#asyncJobEndpointId(
 						previousSessionState.sessionId,
 						previousSessionState.sessionFile,

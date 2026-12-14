@@ -650,6 +650,27 @@ describe("/fresh-audit runtime", () => {
 		});
 	});
 
+	it("checks nested prior audit metadata before dispatch without rewriting genuine references", async () => {
+		const { session, sessionManager } = ctx;
+		const secret = 'Prior"Canary8474';
+		Object.defineProperty(session, "secretObfuscator", {
+			value: createSecretObfuscator([{ type: "plain", content: secret }]),
+			configurable: true,
+		});
+		const first = await runFreshAudit(session, { runCritic: recordingRunner().runner });
+		const control = await runFreshAudit(session, { runCritic: recordingRunner().runner });
+		expect(control.record.bundle.priorAudit?.artifact).toBe(first.artifact);
+		sessionManager.appendCustomEntry(FRESH_AUDIT_ENTRY_TYPE, {
+			...auditEntries(session)[0],
+			createdAt: JSON.stringify({ value: secret }),
+		});
+		const before = auditEntries(session);
+		const dispatch = vi.fn(recordingRunner().runner);
+		await expect(runFreshAudit(session, { runCritic: dispatch })).rejects.toThrow(/masking/i);
+		expect(dispatch).not.toHaveBeenCalled();
+		expect(auditEntries(session)).toEqual(before);
+	});
+
 	it.each(["OKAY", "ITERATE", "REJECT"])("loads and reuses a v1 %s without pivot fields", async token => {
 		const audit = await runFreshAudit(ctx.session, { runCritic: recordingRunner().runner });
 		const { reversible_comparison: _comparison, stop_condition: _stop, ...old } = VERDICT;
@@ -3702,6 +3723,110 @@ describe("fresh-audit publication and sharing", () => {
 			await expect(restart).rejects.toThrow(/masking/i);
 			expect(sessionManager.getSessionId()).toBe(source);
 		}
+	});
+
+	it.each([
+		"direct",
+		"copied",
+		"intact",
+	] as const)("checks nested read backstop clipping on restart (%s)", async mode => {
+		const cwd = ctx.tempDir;
+		using profile = TempDir.createSync("@gjc-audit-read-backstop-");
+		const agentDir = profile.path();
+		const settings = ctx.session.settings.snapshot();
+		settings.set("secrets.enabled", false);
+		settings.set("tools.maxInlineResultBytes", 1);
+		settings.set("tools.readArtifactSpillThreshold", 0);
+		const secret = `UnseenReadPrefix-${"z".repeat(384)}-VisibleReadSuffix`;
+		const clipped = mode !== "intact";
+		await Bun.write(
+			path.join(cwd, "read-backstop.txt"),
+			clipped ? `Public start\n${"x".repeat(2000)}\n${secret}` : "Public intact read output",
+		);
+		const { session: source } = await createLifecycleSession(cwd, settings, undefined, agentDir, ["read"]);
+		const { file, artifact, outcome } = await (async () => {
+			try {
+				mock.push({ content: [{ type: "toolCall", name: "read", arguments: { path: "read-backstop.txt:raw" } }] });
+				await source.prompt(request);
+				const raw = source.sessionManager
+					.getBranchForFidelity()
+					.findLast(entry => entry.type === "message" && entry.message.role === "toolResult");
+				if (raw?.type !== "message" || raw.message.role !== "toolResult")
+					throw new Error("read returned no result");
+				expect(raw.message.isError).toBe(false);
+				expect(Boolean(raw.message.details?.meta?.truncation?.artifactId)).toBe(clipped);
+				const audit = await runFreshAudit(source);
+				const read = audit.record.bundle.trace.entries.find(
+					entry => entry.kind === "tool_call" && entry.tool === "read",
+				);
+				if (read?.kind !== "tool_call" || !read.result) throw new Error("read outcome missing from audit");
+				expect(read.result.truncatedChars).toBeUndefined();
+				expect(read.result.text).toContain(clipped ? "-VisibleReadSuffix" : "Public intact read output");
+				expect(read.result.text).not.toContain(secret);
+				const selected = mode === "copied" ? await restartFromAuditArtifact(source, audit.artifact) : audit;
+				const file = source.sessionFile;
+				if (!selected || !file) throw new Error("missing saved session");
+				return { file, artifact: selected.artifact, outcome: read.result };
+			} finally {
+				await source.dispose();
+			}
+		})();
+		await Bun.write(path.join(agentDir, "secrets.yml"), JSON.stringify([{ type: "plain", content: secret }]));
+		const masked = settings.snapshot();
+		masked.set("secrets.enabled", true);
+		const manager = await SessionManager.open(file, SessionManager.managedDestination(cwd, cwd));
+		const { session } = await createLifecycleSession(cwd, masked, manager, agentDir, ["read"]);
+		try {
+			expect(session.secretObfuscator?.obfuscate(secret)).not.toBe(secret);
+			const sourceId = manager.getSessionId();
+			const bytes = await sessionFileText(file);
+			const restart = restartFromAuditArtifact(session, artifact);
+			if (clipped) {
+				await expect(restart).rejects.toThrow(/masking.*truncated.*trace/i);
+				expect(manager.getSessionId()).toBe(sourceId);
+				expect(session.sessionFile).toBe(file);
+				expect(await sessionFileText(file)).toBe(bytes);
+			} else {
+				expect((await restart)?.previousSessionId).toBe(sourceId);
+			}
+			expect(outcome.outputTruncated).toBe(clipped ? true : undefined);
+		} finally {
+			await session.dispose();
+		}
+	});
+
+	it.each([
+		["legacy truncation", { truncation: { truncated: true } }, true],
+		["column limit", { meta: { limits: { columnTruncated: { maxColumn: 80 } } } }, true],
+		["unclipped legacy output", { truncation: { truncated: false }, meta: { limits: {} } }, false],
+	] as const)("keeps nested tool clipping metadata when the policy masks a key (%s)", async (_, details, clipped) => {
+		const { session, sessionManager } = ctx;
+		await submit();
+		sessionManager.appendMessage(assistantWithTool());
+		sessionManager.appendMessage({
+			role: "toolResult",
+			toolCallId: "call-1",
+			toolName: "bash",
+			content: [{ type: "text", text: "Public result excerpt" }],
+			details,
+			isError: false,
+			timestamp: Date.now(),
+		});
+		const mask = createSecretObfuscator([
+			{
+				type: "regex",
+				content: "^(?:meta|truncation|truncated|limits|columnTruncated)$",
+				mode: "replace",
+				replacement: "hidden",
+			},
+		]);
+		Object.defineProperty(session, "secretObfuscator", { value: mask, configurable: true });
+		const audit = await runFreshAudit(session);
+		const entry = audit.record.bundle.trace.entries[0];
+		if (entry?.kind !== "tool_call" || !entry.result) throw new Error("missing tool outcome");
+		expect(entry.result.text).toBe("Public result excerpt");
+		expect(entry.result.truncatedChars).toBeUndefined();
+		expect(entry.result.outputTruncated).toBe(clipped ? true : undefined);
 	});
 
 	it.each([
