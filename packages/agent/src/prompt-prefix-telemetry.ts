@@ -29,6 +29,8 @@ interface PromptPrefixObservation {
 	toolsHash: bigint;
 	messageHashes: BigUint64Array;
 	messageRoles: Message["role"][];
+	messageCsv: string;
+	hash: string;
 }
 
 /** Tool schemas can carry bigint bounds (e.g. 64-bit integer limits), which plain JSON.stringify rejects. */
@@ -79,6 +81,8 @@ export class PromptPrefixTracker {
 			// xxHash64 is unsigned; retain eight bytes per digest rather than boxed bigints.
 			messageHashes: new BigUint64Array(context.messages.length),
 			messageRoles: new Array<Message["role"]>(context.messages.length),
+			messageCsv: "",
+			hash: "",
 		};
 		for (let index = 0; index < current.messageHashes.length; index++) {
 			const message = context.messages[index];
@@ -86,7 +90,6 @@ export class PromptPrefixTracker {
 			current.messageRoles[index] = message.role;
 		}
 		const previous = this.#previous;
-		this.#previous = current;
 
 		let reusedMessages = 0;
 		if (previous && previous.modelKey === current.modelKey) {
@@ -107,14 +110,30 @@ export class PromptPrefixTracker {
 		else if (previous.optionsHash !== current.optionsHash) change = "options";
 		else change = "append";
 
-		const hash = Bun.hash
-			.xxHash64(
-				`${current.modelKey}|${current.optionsHash}|${current.toolsHash}|${current.systemHash}|${current.messageHashes.join(",")}`,
-			)
-			.toString(16)
-			.padStart(16, "0");
+		// Keep only the last request's decimal digests, never message JSON. The
+		// legacy hash needs the exact comma-separated bytes, not a rolling hash.
+		if (previous && reusedMessages === previous.messageHashes.length) {
+			current.messageCsv = previous.messageCsv;
+			if (reusedMessages < current.messageHashes.length) {
+				const suffix = current.messageHashes.subarray(reusedMessages).join(",");
+				current.messageCsv += reusedMessages ? `,${suffix}` : suffix;
+			}
+		} else {
+			current.messageCsv = current.messageHashes.join(",");
+		}
+		if (previous && change === "append" && reusedMessages === current.messageHashes.length) {
+			current.hash = previous.hash;
+		} else {
+			current.hash = Bun.hash
+				.xxHash64(
+					`${current.modelKey}|${current.optionsHash}|${current.toolsHash}|${current.systemHash}|${current.messageCsv}`,
+				)
+				.toString(16)
+				.padStart(16, "0");
+		}
+		this.#previous = current;
 		return {
-			hash,
+			hash: current.hash,
 			messages: current.messageHashes.length,
 			reusedMessages,
 			previousMessages: previous?.messageHashes.length ?? 0,
