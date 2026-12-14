@@ -38,9 +38,10 @@ import {
 import { computeContextBreakdown, renderContextUsage } from "../../modes/utils/context-usage";
 import { buildHotkeysMarkdown, formatHotkeyMarkdownCode } from "../../modes/utils/hotkeys-markdown";
 import { buildToolsMarkdown } from "../../modes/utils/tools-markdown";
-import { ContextClearDeliveryError } from "../../session/agent-session";
+
 import type { AuthStorage } from "../../session/auth-storage";
 import { computeCacheMissCostSummary, formatCacheMissSummaryLines } from "../../session/cache-economics";
+import { ContextClearDeliveryError } from "../../session/context-clear";
 import { operatorErrorMessage } from "../../session/operator-error-message";
 import type { NewSessionOptions } from "../../session/session-manager";
 import { outputMeta } from "../../tools/output-meta";
@@ -1880,6 +1881,7 @@ function truncateJobLabel(label: string, maxWidth: number): string {
 }
 
 function formatProviderName(provider: string): string {
+	if (provider === "agy") return "Antigravity (agy)";
 	return provider
 		.split(/[-_]/g)
 		.map(part => (part ? part[0].toUpperCase() + part.slice(1) : ""))
@@ -1916,6 +1918,7 @@ export function renderProviderSection(details: ProviderDetails, uiTheme: Pick<ty
 }
 
 function resolveFraction(limit: UsageLimit): number | undefined {
+	if (limit.disabled === true) return undefined;
 	const amount = limit.amount;
 	if (amount.usedFraction !== undefined) return amount.usedFraction;
 	if (amount.used !== undefined && amount.limit !== undefined && amount.limit > 0) {
@@ -2108,9 +2111,10 @@ function padColumn(text: string, width: number): string {
 }
 
 function resolveAggregateStatus(limits: UsageLimit[]): UsageLimit["status"] {
-	const hasOk = limits.some(limit => limit.status === "ok");
-	const hasWarning = limits.some(limit => limit.status === "warning");
-	const hasExhausted = limits.some(limit => limit.status === "exhausted");
+	const active = limits.filter(limit => limit.disabled !== true);
+	const hasOk = active.some(limit => limit.status === "ok");
+	const hasWarning = active.some(limit => limit.status === "warning");
+	const hasExhausted = active.some(limit => limit.status === "exhausted");
 	if (!hasOk && !hasWarning && !hasExhausted) return "unknown";
 	if (hasOk) {
 		return hasWarning || hasExhausted ? "warning" : "ok";
@@ -2141,23 +2145,29 @@ function usagePoolKey(label: string, windowLabel: string): string {
 
 function formatAggregateAmount(limits: UsageLimit[], notReportedCount = 0): string {
 	const notReportedSuffix = notReportedCount > 0 ? ` · ${notReportedCount} not reported` : "";
-	const fractions = limits
+	const disabledCount = limits.filter(limit => limit.disabled === true).length;
+	const activeLimits = disabledCount > 0 ? limits.filter(limit => limit.disabled !== true) : limits;
+	const disabledSuffix = disabledCount > 0 ? ` · ${disabledCount} disabled` : "";
+	if (activeLimits.length === 0 && disabledCount > 0) {
+		return `disabled${notReportedSuffix}`;
+	}
+	const fractions = activeLimits
 		.map(limit => resolveFraction(limit))
 		.filter((value): value is number => value !== undefined);
-	if (fractions.length === limits.length && fractions.length > 0) {
+	if (fractions.length === activeLimits.length && fractions.length > 0) {
 		const sum = fractions.reduce((total, value) => total + value, 0);
-		const avgRemaining = Math.max(0, ((limits.length - sum) / limits.length) * 100);
-		return `${formatNumber(avgRemaining)}% free${notReportedSuffix}`;
+		const avgRemaining = Math.max(0, ((activeLimits.length - sum) / activeLimits.length) * 100);
+		return `${formatNumber(avgRemaining)}% free${disabledSuffix}${notReportedSuffix}`;
 	}
 
-	const amounts = limits
+	const amounts = activeLimits
 		.map(limit => limit.amount)
 		.filter(amount => amount.used !== undefined && amount.limit !== undefined && amount.limit > 0);
-	if (amounts.length === limits.length && amounts.length > 0) {
+	if (amounts.length === activeLimits.length && amounts.length > 0) {
 		const totalUsed = amounts.reduce((sum, amount) => sum + (amount.used ?? 0), 0);
 		const totalLimit = amounts.reduce((sum, amount) => sum + (amount.limit ?? 0), 0);
 		const remainingPct = totalLimit > 0 ? Math.max(0, 100 - (totalUsed / totalLimit) * 100) : 0;
-		return `${formatNumber(remainingPct)}% free${notReportedSuffix}`;
+		return `${formatNumber(remainingPct)}% free${disabledSuffix}${notReportedSuffix}`;
 	}
 
 	return `${limits.length + notReportedCount} accts`;
@@ -2198,6 +2208,9 @@ function resolveStatusColor(status: UsageLimit["status"]): "success" | "warning"
 }
 
 function renderUsageBar(limit: UsageLimit, uiTheme: typeof theme, barWidth: number): string {
+	if (limit.disabled === true) {
+		return uiTheme.fg("dim", "·".repeat(barWidth));
+	}
 	const fraction = resolveFraction(limit);
 	if (fraction === undefined) {
 		return uiTheme.fg("dim", "·".repeat(barWidth));

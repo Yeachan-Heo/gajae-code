@@ -780,6 +780,11 @@ describe("RemoteAuthCredentialStore SSE integration", () => {
 			fetchedAt: now,
 			limits: [],
 		});
+		const expiresAtSec = Math.floor((now + 60_000) / 1000);
+		const sourceUsage = JSON.stringify({ report: { provider: "agy", fetchedAt: now, limits: [] }, fetchedAt: now });
+		remote.setCache("account_health:v1:source:agy:runtime", JSON.stringify({ status: "ok" }), expiresAtSec);
+		remote.setCache("account_usage:v1:source:agy:runtime", sourceUsage, expiresAtSec);
+		remote.setCache("usage_cache:not-persisted", "{}", expiresAtSec);
 		await remote.flushPresentationPersistence();
 		const snapshot = remote.snapshot;
 		remote.close();
@@ -797,6 +802,11 @@ describe("RemoteAuthCredentialStore SSE integration", () => {
 		expect(remote.peekCachedUsagePresentation(entry.provider as never, entry.id)).toEqual(
 			expect.objectContaining({ credentialId: entry.id }),
 		);
+		expect(JSON.parse(remote.getCache("account_health:v1:source:agy:runtime") ?? "null")).toMatchObject({
+			status: "ok",
+		});
+		expect(remote.getCache("account_usage:v1:source:agy:runtime")).toBe(sourceUsage);
+		expect(remote.getCache("usage_cache:not-persisted")).toBeNull();
 	});
 });
 
