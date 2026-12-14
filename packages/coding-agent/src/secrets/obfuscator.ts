@@ -234,7 +234,46 @@ export class SecretObfuscator {
 		return this.#hasAny;
 	}
 
-	/** Obfuscate all secrets in text. Bidirectional placeholders for obfuscate mode, one-way for replace. */
+	/** @internal Git can show just one line of a multiline secret, even in a hunk heading. */
+	createGitRedactor() {
+		// Git controls paths, diagnostics and status as well as diff lines. Never
+		// run a general backtracking expression on any of them. Only allow a
+		// short nonempty literal with optional anchors and no regex operators.
+		if (
+			this.#regexEntries.some(
+				({ regex }) =>
+					regex.ignoreCase || regex.source.length > 256 || !/^\^?[a-zA-Z0-9 _:-]+\$?$/.test(regex.source),
+			)
+		) {
+			return Object.assign(() => "[Git evidence withheld]", { withholdDiff: true, withholdWorkspace: true });
+		}
+		const fragments = new Set<string>();
+		// Git adds status columns, path prefixes and rename separators. A match
+		// anchored to the original filename need not match the decorated text.
+		// The allowlist above guarantees a single nonempty literal per pattern.
+		for (const { regex } of this.#regexEntries) {
+			if (regex.sticky || regex.source.startsWith("^") || regex.source.endsWith("$")) {
+				fragments.add(regex.source.replace(/^\^|\$$/g, ""));
+			}
+		}
+		for (const keys of [this.#plainMappings.keys(), this.#replaceMappings.keys()]) {
+			for (const secret of keys) {
+				if (!/[\r\n]/.test(secret)) continue;
+				for (const line of secret.split(/[\r\n]+/)) {
+					if (line) fragments.add(line);
+				}
+			}
+		}
+		const lines = [...fragments].sort((a, b) => b.length - a.length);
+		const redact = (text: string) => {
+			let masked = this.obfuscate(text);
+			for (const line of lines) masked = masked.replaceAll(line, "[redacted]");
+			return masked;
+		};
+		return Object.assign(redact, { withholdDiff: false, withholdWorkspace: false });
+	}
+
+	/** Obfuscate all secrets in text. Bidirectional placeholders for obfuscate mode, one-way for replace mode. */
 	obfuscate(text: string): string {
 		if (!this.#hasAny) return text;
 		let result = this.#obfuscatePlainMappings(text);

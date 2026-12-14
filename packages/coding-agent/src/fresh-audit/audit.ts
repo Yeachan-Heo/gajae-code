@@ -6,7 +6,7 @@
  * critic is the bundled role with a trusted premise-audit system prompt, run
  * as a fresh, non-resumed subagent with no forked parent context, no context
  * files, no IRC, no network tools, no shell, and file tools confined to the
- * workspace. The bundle does not include working-tree state.
+ * workspace. Only the runtime collects Git evidence, not the critic.
  */
 import * as path from "node:path";
 import { prompt, Snowflake } from "@gajae-code/utils";
@@ -39,6 +39,7 @@ import {
 	type FreshAuditImageStore,
 	findPriorAuditEntry,
 	hashEvidenceBundle,
+	hashWorkspaceState,
 	redactStrings,
 } from "./evidence";
 import { freshAuditWorkspaceGuard } from "./workspace-guard";
@@ -51,7 +52,8 @@ export const FRESH_AUDIT_ROLE = "critic";
 export const FRESH_AUDIT_MODE = "premise-audit";
 export const FRESH_AUDIT_SHARED_MESSAGE_TYPE = "fresh-audit-shared";
 
-export type FreshAuditVerdictToken = "OKAY" | "ITERATE" | "REJECT";
+const verdictTokens = ["OKAY", "ITERATE", "REJECT", "INSUFFICIENT_EVIDENCE"] as const;
+export type FreshAuditVerdictToken = (typeof verdictTokens)[number];
 
 export interface FreshAuditVerdict {
 	verdict: FreshAuditVerdictToken;
@@ -60,6 +62,10 @@ export interface FreshAuditVerdict {
 	hidden_assumptions: string[];
 	goal_mismatches: string[];
 	alternative_strategy: string;
+	missing_fact?: string;
+	clarifying_question?: string;
+	reversible_comparison?: string;
+	stop_condition?: string;
 	repeats_prior_audit: boolean;
 	evidence_refs: string[];
 }
@@ -67,7 +73,7 @@ export interface FreshAuditVerdict {
 /** JTD schema the critic must satisfy through `yield`. */
 export const FRESH_AUDIT_OUTPUT_SCHEMA = {
 	properties: {
-		verdict: { enum: ["OKAY", "ITERATE", "REJECT"] },
+		verdict: { enum: verdictTokens },
 		goal: { type: "string" },
 		premise_assessment: { type: "string" },
 		hidden_assumptions: { elements: { type: "string" } },
@@ -75,6 +81,12 @@ export const FRESH_AUDIT_OUTPUT_SCHEMA = {
 		alternative_strategy: { type: "string" },
 		repeats_prior_audit: { type: "boolean" },
 		evidence_refs: { elements: { type: "string" } },
+	},
+	optionalProperties: {
+		missing_fact: { type: "string" },
+		clarifying_question: { type: "string" },
+		reversible_comparison: { type: "string" },
+		stop_condition: { type: "string" },
 	},
 } as const;
 
@@ -183,6 +195,7 @@ export function renderPremiseAuditAssignment(
 		userFocus: userFocus ? encodeForTaggedBlock(userFocus) : "",
 		imageCount,
 		omittedRequests: bundle.userRequests.omitted,
+		excludedSubmodules: bundle.workspace?.kind === "git" && !!bundle.workspace.excludedSubmodules?.length,
 	});
 }
 
@@ -202,7 +215,8 @@ export function parseFreshAuditVerdict(output: string): FreshAuditVerdict {
 	if (
 		!value ||
 		typeof value !== "object" ||
-		(value.verdict !== "OKAY" && value.verdict !== "ITERATE" && value.verdict !== "REJECT") ||
+		!value.verdict ||
+		!verdictTokens.includes(value.verdict) ||
 		typeof value.goal !== "string" ||
 		typeof value.premise_assessment !== "string" ||
 		!isStringArray(value.hidden_assumptions) ||
@@ -210,6 +224,21 @@ export function parseFreshAuditVerdict(output: string): FreshAuditVerdict {
 		typeof value.alternative_strategy !== "string" ||
 		typeof value.repeats_prior_audit !== "boolean" ||
 		!isStringArray(value.evidence_refs)
+	) {
+		throw new Error("Fresh audit critic output does not match the premise-audit contract.");
+	}
+	// Keep a flat yield schema across providers. Check decision-specific content
+	// after yield, before publication; OKAY may include advice without a pivot.
+	const uncertain = value.verdict === "INSUFFICIENT_EVIDENCE";
+	const pivot = value.verdict === "ITERATE" || value.verdict === "REJECT";
+	const fits = (field: unknown, required: boolean) =>
+		required ? typeof field === "string" && field.trim().length > 0 : field === undefined || field === "";
+	if (
+		!fits(value.missing_fact, uncertain) ||
+		!fits(value.clarifying_question, uncertain) ||
+		!fits(value.reversible_comparison, pivot) ||
+		!fits(value.stop_condition, pivot) ||
+		(value.verdict !== "OKAY" && !fits(value.alternative_strategy, pivot))
 	) {
 		throw new Error("Fresh audit critic output does not match the premise-audit contract.");
 	}
@@ -505,7 +534,7 @@ async function runAdmittedFreshAudit(session: AgentSession, options: RunFreshAud
 		images: requestImageStore(session, stage),
 		knownImages: await priorAuditImages(session, entries),
 		userFocus: options.focus,
-		...(redact ? { redact } : {}),
+		...(redact && obfuscator ? { redact, redactGit: obfuscator.createGitRedactor() } : {}),
 		signal: options.signal,
 	});
 	if (bundle.userRequests.entries.length === 0) {
@@ -598,10 +627,10 @@ async function runAdmittedFreshAudit(session: AgentSession, options: RunFreshAud
 	// The critic's own session unmasks what its tools read, so its output is masked again before it is
 	// stored, string by string: in the raw JSON an escaped or multiline secret no longer matches.
 	const parsed = parseFreshAuditVerdict(result.output);
-	const verdict = redact ? redactStrings(parsed, redact, false) : parsed;
-	const criticOutput = redact
-		? JSON.stringify(redactStrings(JSON.parse(result.output) as unknown, redact, false))
-		: result.output;
+	const criticOutput = redact ? JSON.stringify(redactStrings(parsed, redact, false)) : result.output;
+	// Masking can rename fields, erase the question or even substitute a valid token.
+	const verdict = redact ? parseFreshAuditVerdict(criticOutput) : parsed;
+	if (verdict.verdict !== parsed.verdict) throw new Error("Secret masking changed the fresh audit verdict.");
 
 	const record: FreshAuditRecord = {
 		schema: FRESH_AUDIT_RECORD_SCHEMA,
@@ -646,6 +675,37 @@ async function publishFreshAuditRecord(record: FreshAuditRecord, stage: FreshAud
 	return artifact;
 }
 
+/** Early v1 records have neither the workspace section nor its digest. */
+function workspaceMatchesDigest(bundle: FreshAuditEvidenceBundle): boolean {
+	const { workspace, sectionHashes } = bundle;
+	if (!sectionHashes) return false;
+	if (workspace === undefined) return sectionHashes.workspace === undefined;
+	if (!workspace || typeof sectionHashes.workspace !== "string") return false;
+	if (workspace.kind === "git") {
+		for (const count of [
+			workspace.statusTruncatedChars,
+			workspace.diffTruncatedChars,
+			workspace.excludedSubmodulesOmitted,
+		]) {
+			if (count !== undefined && (!Number.isSafeInteger(count) || count < 0)) return false;
+		}
+		if (
+			typeof workspace.root !== "string" ||
+			(workspace.head !== null && typeof workspace.head !== "string") ||
+			typeof workspace.status !== "string" ||
+			typeof workspace.diff !== "string" ||
+			(workspace.excludedSubmodules !== undefined && !isStringArray(workspace.excludedSubmodules))
+		)
+			return false;
+	} else if (
+		workspace.kind !== "not_git" &&
+		!(workspace.kind === "git_error" && typeof workspace.message === "string")
+	) {
+		return false;
+	}
+	return hashWorkspaceState(workspace) === sectionHashes.workspace;
+}
+
 /**
  * Load and verify a persisted audit record from the current session's
  * artifact store. The recomputed bundle hash must match the stored one.
@@ -666,9 +726,13 @@ export async function loadFreshAuditRecord(session: AgentSession, artifact: stri
 	}
 	if (
 		hashEvidenceBundle(record.bundle) !== record.bundleHash ||
+		!workspaceMatchesDigest(record.bundle) ||
 		evidenceHashFromSections(record.bundle.sectionHashes) !== record.evidenceHash
 	) {
 		throw new Error(`${artifact} failed its evidence hash check.`);
+	}
+	if (record.verdict?.verdict === "INSUFFICIENT_EVIDENCE") {
+		parseFreshAuditVerdict(JSON.stringify(record.verdict));
 	}
 	return record;
 }
@@ -687,6 +751,14 @@ export function renderFreshAuditMarkdown(result: FreshAuditResult): string {
 			? `Model: ${model}${record.model.substitution ? ` (substituted for ${record.model.substitution.requested})` : ""}`
 			: `Model chain: ${record.model.requested.join(" > ")}`,
 	];
+	const workspace = record.bundle.workspace;
+	if (workspace?.kind === "git_error") lines.push(`No git evidence: ${workspace.message}`);
+	if (workspace?.kind === "git" && workspace.excludedSubmodules?.length) {
+		const count = workspace.excludedSubmodules.length + (workspace.excludedSubmodulesOmitted ?? 0);
+		lines.push(
+			`Incomplete git evidence: uncommitted changes inside ${count} submodule working ${count === 1 ? "tree" : "trees"} are not included. See the audit artifact for paths.`,
+		);
+	}
 	const omitted = record.bundle.userRequests.omitted;
 	if (omitted > 0) {
 		lines.push(`Omitted: ${omitted} middle user request(s) were left out for size.`);
@@ -711,11 +783,30 @@ export function renderFreshAuditMarkdown(result: FreshAuditResult): string {
 		"**Goal mismatches**",
 		list(verdict.goal_mismatches),
 		"",
-		"**Alternative strategy**",
-		verdict.alternative_strategy || "None",
-		"",
-		"**Evidence**",
-		list(verdict.evidence_refs),
 	);
+	if (verdict.verdict === "INSUFFICIENT_EVIDENCE") {
+		lines.push(
+			"**Missing fact**",
+			verdict.missing_fact!,
+			"",
+			"**Clarifying question**",
+			verdict.clarifying_question!,
+			"",
+			"Ask the user before changing strategy or restarting from this audit. Do not infer the answer.",
+		);
+	} else {
+		lines.push("**Alternative strategy**", verdict.alternative_strategy || "None");
+		if (verdict.reversible_comparison && verdict.stop_condition) {
+			lines.push(
+				"",
+				"**Reversible comparison**",
+				verdict.reversible_comparison,
+				"",
+				"**Stop condition**",
+				verdict.stop_condition,
+			);
+		}
+	}
+	lines.push("", "**Evidence**", list(verdict.evidence_refs));
 	return lines.join("\n");
 }

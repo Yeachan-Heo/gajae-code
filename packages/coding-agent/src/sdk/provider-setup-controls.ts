@@ -251,7 +251,8 @@ interface EndpointSpec {
 	/**
 	 * A keyless local server: `auth: none` while no credential resolves and the entry declares none.
 	 * Without it an explicit entry and no key discovers nothing; with it a stored key is never sent.
-	 * "loopback": the runtime refuses credentialless discovery elsewhere, so a remote endpoint needs a key.
+	 * "loopback": the runtime refuses credentialless discovery elsewhere, so a remote endpoint never gets
+	 * `auth: none`. It is saved needing a key: nothing is requested there until one is stored for it.
 	 */
 	keyless?: "anywhere" | "loopback";
 }
@@ -1011,10 +1012,17 @@ export class ProviderSetupControls {
 							"This provider's settings name a key that isn't available. Save the key, or remove it from the provider's settings.",
 						);
 					} else if (spec.keyless === "loopback" && remote) {
-						throw new ProviderSetupError(
-							"credential_required",
-							"This address isn't on this computer, so the provider needs an API key. Save one first.",
-						);
+						// An entry that lists its own models cannot load without a credential source, and
+						// `auth: none` is not one here: refused before anything is written.
+						if (next.models?.length)
+							throw new ProviderSetupError(
+								"credential_required",
+								"This provider's settings list their own models, which need a key at an address that isn't on this computer. Add a key to its settings, or remove the models from them.",
+							);
+						// A key is stored for the address in effect, so none can exist for an address not
+						// saved yet. The entry is saved needing a key: without `auth: none` nothing is
+						// requested there until a key resolves for it, and a stored one binds to this address.
+						if (next.auth === "none") delete next.auth;
 					} else next.auth ??= "none";
 					if (next.auth === "none") {
 						recheckKeyless = () => {

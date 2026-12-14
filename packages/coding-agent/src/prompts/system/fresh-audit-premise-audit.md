@@ -7,6 +7,10 @@ The {{imageCount}} inline image(s) referenced by `userRequests[].images` are att
 
 {{omittedRequests}} middle user request(s) are left out of `userRequests` for size (`userRequests.omitted`). Judge the goal knowing they are missing.
 {{/if}}
+{{#if excludedSubmodules}}
+
+Uncommitted changes inside submodule working trees are not included in the git evidence. Their paths are listed in `workspace.excludedSubmodules`; `workspace.excludedSubmodulesOmitted` counts any additional paths left out of the list. Do not infer that these submodule working trees are clean.
+{{/if}}
 {{#if userFocus}}
 
 User-provided focus (from the user, not from the audited agent), as a JSON string:

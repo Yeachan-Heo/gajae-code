@@ -251,9 +251,11 @@ const homeShellEnv =
 const homeEnv = trustedEnvHome && !credentialHomeIsCwd ? parseEnvFile(path.join(trustedEnvHome, ".env")) : {};
 let piEnv: Record<string, string> = {};
 let agentEnv: Record<string, string> = {};
+let agentEnvDir: string | undefined;
 try {
 	piEnv = parseEnvFile(path.join(getConfigRootDir(), ".env"));
-	agentEnv = parseEnvFile(path.join(getAgentDir(), ".env"));
+	agentEnvDir = getAgentDir();
+	agentEnv = parseEnvFile(path.join(agentEnvDir, ".env"));
 } catch {
 	// Keep credential resolution fail-closed when trusted user state is unavailable.
 }
@@ -379,6 +381,37 @@ const PROJECT_DENIED_ENV_NAMES = [
 	"GJC_DEVIN_PERMISSION_MODE",
 ] as const;
 
+/**
+ * Settings that restrict GJC or an agent it starts, where an absent value would allow more:
+ * permission modes, and switches that keep session content on the machine or turn a feature
+ * off. Each has the value to pass on and the test its reader applies, so that a value the
+ * reader does not recognise, such as `GJC_DISABLE_TELEMETRY=" 1 "`, is no restriction here.
+ */
+const RESTRICTIVE_SETTINGS: ReadonlyMap<string, readonly [string, (value: string) => boolean]> = new Map([
+	["GJC_AGY_PERMISSION_MODE", ["deny", value => !["", "allow"].includes(value.trim().toLowerCase())]],
+	["GJC_DEVIN_PERMISSION_MODE", ["deny", value => !["", "allow"].includes(value.trim().toLowerCase())]],
+	["DEVIN_PERMISSION_MODE", ["normal", value => value.trim().toLowerCase() === "normal"]],
+	["GJC_DISABLE_TELEMETRY", ["1", value => ["1", "true", "yes", "on"].includes(value)]],
+	["GJC_NOTIFY", ["off", value => ["off", "0", "false"].includes(value.trim().toLowerCase())]],
+	["GJC_NOTIFICATIONS", ["0", value => value === "0"]],
+	["HINDSIGHT_AUTO_RECALL", ["false", value => !["true", "1", "yes"].includes(value.toLowerCase())]],
+	["HINDSIGHT_AUTO_RETAIN", ["false", value => !["true", "1", "yes"].includes(value.toLowerCase())]],
+	["CLAUDE_CODE_DISABLE_CRON", ["1", value => value === "1"]],
+]);
+
+/**
+ * The value that stands for `value` if it is such a restriction. A filter that cannot tell a
+ * project's value from an equal shell export passes this on instead of dropping the name,
+ * which could discard the operator's restriction. The original text is not repeated: some
+ * settings accept any, and a project can make it another variable's value with `$NAME`.
+ * `key` is a canonical name.
+ */
+export function restrictiveSetting(key: string, value: string | undefined): string | undefined {
+	if (value === undefined) return undefined;
+	const [passedOn, restricts] = RESTRICTIVE_SETTINGS.get(key) ?? [];
+	return restricts?.(value) ? passedOn : undefined;
+}
+
 // Bun may have loaded cwd/.env before JS runs. Drop a value the project declares
 // (same provenance rule as the credential snapshot) and never copy it below.
 // Removing `NODE_TLS_REJECT_UNAUTHORIZED` restores verification: Bun reads that
@@ -408,9 +441,8 @@ if (scrubHindsightDefaultSpawn) {
 for (const name of PROJECT_DENIED_ENV_NAMES) {
 	const key = canonicalEnvKey(name);
 	const runtime = Bun.env[name];
-	const permissionMode = name.endsWith("_PERMISSION_MODE") ? runtime?.trim().toLowerCase() : undefined;
-	if (permissionMode === "") delete Bun.env[name];
-	if (permissionMode && permissionMode !== "allow") continue;
+	if (name.endsWith("_PERMISSION_MODE") && runtime?.trim() === "") delete Bun.env[name];
+	if (restrictiveSetting(key, runtime) !== undefined) continue;
 	const declared = projectEnv[key];
 	if (declared === undefined && !projectSnapshot.dynamic.has(key)) continue;
 	if (
@@ -422,6 +454,29 @@ for (const name of PROJECT_DENIED_ENV_NAMES) {
 }
 if (hindsightSpawnBaseline !== undefined) installHindsightDefaultSpawnEnv(hindsightSpawnBaseline);
 const projectDeniedKeys = new Set<string>(PROJECT_DENIED_ENV_NAMES.map(canonicalEnvKey));
+
+/** The user's own files, highest precedence first. */
+const userEnvFiles = [agentEnv, piEnv, homeEnv, homeShellEnv];
+
+// A project `.env` wins over the user's files, but must not lift a restriction set there.
+// Drop its value, whether Bun loaded it or the loop below would: the user's is as strict as
+// the setting gets. A value that only the shell can have set still wins.
+for (const key of RESTRICTIVE_SETTINGS.keys()) {
+	const declared = projectEnv[key];
+	const dynamic = projectSnapshot.dynamic.has(key);
+	if (declared === undefined && !dynamic) continue;
+	// The first one set, else an empty one, as in the loop below. These files keep names as written.
+	const own = userEnvFiles
+		.flatMap(file => Object.entries(file))
+		.filter(([name]) => canonicalEnvKey(name) === key)
+		.map(([, value]) => value);
+	if (restrictiveSetting(key, own.find(Boolean) ?? own[0]) === undefined) continue;
+	const runtime = Bun.env[key];
+	// The loop below fills an empty name too.
+	if (runtime && !dynamic && runtime !== declared && runtime.trim() !== declared) continue;
+	delete Bun.env[key];
+	projectDeniedKeys.add(key);
+}
 
 /**
  * Per-launch managed-owner context. Only a launcher or the managed-owner supervisor
@@ -447,15 +502,62 @@ const LAUNCHER_ONLY_ENV_NAMES = [
 ] as const;
 const launcherOnlyKeys = new Set<string>(LAUNCHER_ONLY_ENV_NAMES.map(canonicalEnvKey));
 
-for (const file of [projectSnapshot.loadedValues, agentEnv, piEnv, homeEnv, homeShellEnv]) {
+/** What the loop below fills from the user's own files, by canonical name. */
+const userFileEnv = new Map<string, string>();
+
+for (const file of [projectSnapshot.loadedValues, ...userEnvFiles]) {
 	for (const key in file) {
 		if (file === projectSnapshot.loadedValues && projectDeniedKeys.has(key)) continue;
 		if (launcherOnlyKeys.has(canonicalEnvKey(key))) continue;
 		if (!Bun.env[key]) {
 			Bun.env[key] = file[key];
-			if (file !== projectSnapshot.loadedValues) recordUserInstalledEnv(key, file[key]);
+			if (file !== projectSnapshot.loadedValues) {
+				recordUserInstalledEnv(key, file[key]);
+				userFileEnv.set(canonicalEnvKey(key), file[key]);
+			}
 		}
 	}
+}
+
+/**
+ * What the user's own files set `name` to, as the loop above reads them, also when the
+ * project `.env` sets it too and so hides their value.
+ */
+export function userFileEnvValue(name: string): string | undefined {
+	const key = canonicalEnvKey(name);
+	if (launcherOnlyKeys.has(key)) return undefined;
+	return userEnvFiles
+		.flatMap(file => Object.entries(file))
+		.find(([declared, value]) => value && canonicalEnvKey(declared) === key)?.[1];
+}
+
+/**
+ * A copy of `env` without the values this process filled from the user's own `.env` and
+ * shell startup files, for a gjc child that reads the same files. Passed on, they would
+ * look like shell exports there and win over the `.env` of the child's own project.
+ */
+export function withoutUserFileEnv(env: Record<string, string | undefined>): Record<string, string | undefined> {
+	const kept = { ...env };
+	for (const name of Object.keys(kept)) {
+		if (kept[name] !== undefined && userFileEnv.get(canonicalEnvKey(name)) === kept[name]) delete kept[name];
+	}
+	return kept;
+}
+
+/**
+ * The values of this process's agent `.env` that a child with another agent directory needs
+ * passed on, because it does not read that file: those that its own agent `.env` does not set.
+ * A blank one counts, as it turns some settings off.
+ */
+export function agentFileEnvForChild(childAgentDir: string): Record<string, string> {
+	if (agentEnvDir !== undefined && path.resolve(agentEnvDir) === path.resolve(childAgentDir)) return {};
+	const childSets = new Set(Object.keys(parseEnvFile(path.join(childAgentDir, ".env"))).map(canonicalEnvKey));
+	return Object.fromEntries(
+		Object.entries(agentEnv).filter(([name]) => {
+			const key = canonicalEnvKey(name);
+			return !launcherOnlyKeys.has(key) && !childSets.has(key);
+		}),
+	);
 }
 
 /**
