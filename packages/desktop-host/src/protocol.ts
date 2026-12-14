@@ -491,7 +491,11 @@ export type DesktopAuthErrorCode =
 	 * with the add there. Nothing was written.
 	 */
 	| "broker_key_unsupported"
-	/** The provider needs a key that resolves before this endpoint can be saved; nothing was written. */
+	/**
+	 * The provider's settings name a key that does not resolve, or list their own models at an
+	 * address off this computer with no key. A missing key alone is not refused: a remote vLLM or
+	 * SGLang address is saved needing one. Nothing was written.
+	 */
 	| "credential_required"
 	/**
 	 * The change saves the provider at another origin while it has a key for the current one (a stored

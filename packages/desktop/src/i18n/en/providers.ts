@@ -96,7 +96,7 @@ export const providers = {
 	"providers.errorBrokerManaged":
 		"This account is managed by your credential broker. Remove it on the computer that runs the broker.",
 	"providers.errorCredentialRequired":
-		"{name} needs an API key at this address. Save its API key first, then save the address again.",
+		"{name}'s entry in models.yml expects a key that isn't available for this address, or lists its own models without a key. Edit models.yml in your gjc settings folder, then save the address again.",
 	"providers.errorCredentialRebind":
 		"{name} has a key for its current address, so the new address needs your confirmation. Try again.",
 	"providers.errorBrokerKey":
