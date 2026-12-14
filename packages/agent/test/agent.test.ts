@@ -669,6 +669,82 @@ describe("Agent", () => {
 		expect(reasoningPerCall).toEqual([ThinkingLevel.Low, ThinkingLevel.High]);
 	});
 
+	it("acknowledges synchronous canonical publication even when the processor unsubscribes", async () => {
+		const agent = new Agent();
+		const event = { type: "message_end", message: createAssistantMessage([]) } as const;
+		const published: AgentMessage[] = [];
+		const unsubscribe = agent.subscribeCanonicalEvents(received => {
+			if (received.type === "message_end") published.push(received.message);
+			unsubscribe();
+			return undefined;
+		});
+
+		await expect(agent.emitExternalEvent(event, { awaitCanonical: true })).resolves.toBeUndefined();
+		expect(published).toEqual([event.message]);
+		expect(agent.state.messages).toEqual([event.message]);
+	});
+
+	it("rejects canonical acknowledgment when no processor is installed", async () => {
+		const agent = new Agent();
+		const event = { type: "message_end", message: createAssistantMessage([]) } as const;
+
+		await expect(agent.emitExternalEvent(event, { awaitCanonical: true })).rejects.toThrow(
+			"The session transcript processor is unavailable",
+		);
+	});
+
+	it("does not acknowledge a processor installed by an observer after emission", async () => {
+		const agent = new Agent();
+		const event = { type: "message_end", message: createAssistantMessage([]) } as const;
+		let publications = 0;
+		agent.subscribe(() => {
+			agent.subscribeCanonicalEvents(() => {
+				publications += 1;
+				return undefined;
+			});
+		});
+
+		await expect(agent.emitExternalEvent(event, { awaitCanonical: true })).rejects.toThrow(
+			"The session transcript processor is unavailable",
+		);
+		expect(publications).toBe(0);
+	});
+
+	it("preserves synchronous canonical processor errors in the acknowledgment", async () => {
+		const agent = new Agent();
+		const failure = new Error("canonical publication failed synchronously");
+		const warn = spyOn(logger, "warn").mockImplementation(() => {});
+		try {
+			agent.subscribeCanonicalEvents(() => {
+				throw failure;
+			});
+			await expect(
+				agent.emitExternalEvent(
+					{ type: "message_end", message: createAssistantMessage([]) },
+					{ awaitCanonical: true },
+				),
+			).rejects.toBe(failure);
+		} finally {
+			warn.mockRestore();
+		}
+	});
+
+	it("keeps ordinary external emission synchronous with a pending canonical processor", async () => {
+		const agent = new Agent();
+		const completion = Promise.withResolvers<void>();
+		const event = { type: "message_end", message: createAssistantMessage([]) } as const;
+		const observed: AgentMessage[] = [];
+		agent.subscribeCanonicalEvents(() => completion.promise);
+		agent.subscribe(received => {
+			if (received.type === "message_end") observed.push(received.message);
+		});
+
+		expect(agent.emitExternalEvent(event)).toBeUndefined();
+		expect(observed).toEqual([event.message]);
+		completion.resolve();
+		await completion.promise;
+	});
+
 	it("waits for each canonical emission but not an asynchronous observer before dispatch", async () => {
 		const mock = createMockModel({
 			responses: [

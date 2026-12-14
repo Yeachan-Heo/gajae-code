@@ -5,7 +5,7 @@ import type {
 	ToolCallContent,
 	ToolCallLocation,
 	ToolKind,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import { sanitizeText } from "@gajae-code/utils";
 import type { AgentSessionEvent } from "../../session/agent-session";
 
