@@ -477,13 +477,15 @@ export class AppendOnlyContextManager {
 // Snapshot helpers
 // ---------------------------------------------------------------------------
 
+// The Bun runtime exposes this standard Annex B intrinsic. On plain objects
+// with known own keys this avoids allocating a descriptor per property.
+const lookupGetter = (Object.prototype as { __lookupGetter__(key: string): unknown }).__lookupGetter__;
+
 // Compare mutable text fields against the detached seed without allocating
 // serialized content. Exotic objects and extra metadata retain full JSON checks.
 function matchesTextSnapshot(value: unknown, seed: Message): boolean {
 	if (
-		seed.role !== "user" ||
-		typeof seed.content !== "string" ||
-		typeof seed.timestamp !== "number" ||
+		!seedDigest(seed)?.plainText ||
 		!value ||
 		typeof value !== "object" ||
 		util.types.isProxy(value) ||
@@ -492,19 +494,16 @@ function matchesTextSnapshot(value: unknown, seed: Message): boolean {
 	)
 		return false;
 	const keys = Object.keys(value);
-	if (keys.length !== 3) return false;
-	const original = Object.keys(seed);
-	if (original.length !== 3) return false;
-	for (let index = 0; index < 3; index++) {
-		const key = keys[index];
-		if (
-			key !== original[index] ||
-			(key !== "role" && key !== "content" && key !== "timestamp") ||
-			Object.getOwnPropertyDescriptor(value, key)?.value !== seed[key]
-		)
-			return false;
-	}
-	return true;
+	if (keys.length !== 3 || keys[0] !== "role" || keys[1] !== "content" || keys[2] !== "timestamp") return false;
+	const candidate = value as Message;
+	return (
+		!lookupGetter.call(value, "role") &&
+		!lookupGetter.call(value, "content") &&
+		!lookupGetter.call(value, "timestamp") &&
+		candidate.role === seed.role &&
+		candidate.content === seed.content &&
+		candidate.timestamp === seed.timestamp
+	);
 }
 
 function hashSource(source: string): number | bigint {

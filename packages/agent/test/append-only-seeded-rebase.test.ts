@@ -15,6 +15,25 @@ const contents = (mgr: AppendOnlyContextManager): unknown[] =>
 	mgr.build(makeContext(), BUILD_OPTS).messages.map(m => m.content);
 
 describe("AppendOnlyContextManager seeded-fork rebase (W4 / F9)", () => {
+	it("reads a matching accessor only once and detects later content changes", () => {
+		const seed = { role: "user" as const, content: "initial", timestamp: 1 };
+		const manager = AppendOnlyContextManager.forkFromSeed({ messages: [seed], options: BUILD_OPTS });
+		let reads = 0;
+		const source = {
+			...seed,
+			get content() {
+				reads++;
+				return seed.content;
+			},
+		};
+		manager.syncMessages([source]);
+		expect(reads).toBe(1);
+		expect(contents(manager)).toEqual(["initial"]);
+		seed.content = "changed";
+		manager.syncMessages([source]);
+		expect(contents(manager)).toEqual(["initial", "changed"]);
+	});
+
 	it("shares the immutable vector and isolates subsequent tail changes", () => {
 		const parent = new AppendOnlyContextManager();
 		parent.seedNormalizedMessages([msg("one"), msg("two")]);

@@ -3,7 +3,7 @@ import { carryThinkingPrefixInvalidated } from "@gajae-code/ai/core";
 
 // Only detached JSON trees created here qualify. Object.freeze on a caller's
 // root is insufficient: nested content, accessors and toJSON can still change.
-const digests = new WeakMap<Message, { sync: number | bigint; telemetry: bigint }>();
+const digests = new WeakMap<Message, { sync: number | bigint; telemetry: bigint; plainText: boolean }>();
 
 function freezeTree(value: unknown): void {
 	if (!value || typeof value !== "object") return;
@@ -21,6 +21,15 @@ export function snapshotSeedMessage(message: Message): Message {
 	const snapshot: Message = JSON.parse(json);
 	freezeTree(snapshot);
 	carryThinkingPrefixInvalidated(message, snapshot);
-	digests.set(snapshot, { sync: Bun.hash(json), telemetry: Bun.hash.xxHash64(json) });
+	const keys = Object.keys(snapshot);
+	const plainText =
+		snapshot.role === "user" &&
+		typeof snapshot.content === "string" &&
+		typeof snapshot.timestamp === "number" &&
+		keys.length === 3 &&
+		keys[0] === "role" &&
+		keys[1] === "content" &&
+		keys[2] === "timestamp";
+	digests.set(snapshot, { sync: Bun.hash(json), telemetry: Bun.hash.xxHash64(json), plainText });
 	return snapshot;
 }
