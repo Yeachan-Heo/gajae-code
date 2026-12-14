@@ -299,12 +299,39 @@ export class AppendOnlyContextManager {
 		let messagesToSync = normalizedMessages;
 		const compareSeed =
 			this.log.immutablePrefixLength === seededPrefixLength && normalizedMessages.length >= seededPrefixLength;
-		let hashes = this.#hashRange(
-			normalizedMessages,
-			0,
-			normalizedMessages.length,
-			compareSeed ? seededPrefixLength : 0,
-		);
+		// Check explicit seed entries once. Avoid copying or comparing their
+		// digests again on the ordinary append path. If the prefix diverges,
+		// reuse the already verified hashes instead of re-reading accessors.
+		let hashes: (number | bigint)[];
+		if (compareSeed && seededPrefixLength > 0) {
+			let index = 0;
+			for (; index < seededPrefixLength; index++) {
+				const message = normalizedMessages[index];
+				const seed = this.log.seedAt(index)!;
+				if (message === seed || matchesTextSnapshot(message, seed)) continue;
+				const digest = this.#hashMessage(message);
+				if (digest === this.#syncedHashes[index]) continue;
+				hashes = this.#syncedHashes.slice(0, index);
+				hashes.push(digest);
+				for (let i = index + 1; i < normalizedMessages.length; i++)
+					hashes.push(this.#hashMessage(normalizedMessages[i]));
+				this.#syncChild(normalizedMessages, hashes, seededPrefixLength);
+				return;
+			}
+			const tail = this.#hashRange(normalizedMessages, index, normalizedMessages.length);
+			const synced = this.#lastSyncCount - index;
+			if (synced <= tail.length && !tail.some((hash, i) => i < synced && hash !== this.#syncedHashes[index + i])) {
+				for (let i = synced; i < tail.length; i++) {
+					this.log.append(cloneMessage(normalizedMessages[index + i]));
+					this.#syncedHashes.push(tail[i]);
+				}
+				this.#lastSyncCount = normalizedMessages.length;
+				return;
+			}
+			this.#rebaseToBaseline(normalizedMessages, this.#syncedHashes.slice(0, index).concat(tail), index);
+			return;
+		}
+		hashes = this.#hashRange(normalizedMessages, 0, normalizedMessages.length);
 		// Child-only histories need neither a synthetic concatenation nor a scan
 		// of the immutable prefix. An explicit prefix is possible only if it fits.
 		if (seededPrefixLength > 0 && this.log.immutablePrefixLength === seededPrefixLength) {
@@ -438,16 +465,9 @@ export class AppendOnlyContextManager {
 		this.#lastSyncCount = offset + messages.length;
 	}
 
-	#hashRange(messages: readonly unknown[], start: number, end: number, compareSeed = 0): (number | bigint)[] {
+	#hashRange(messages: readonly unknown[], start: number, end: number): (number | bigint)[] {
 		const out = new Array<number | bigint>(end - start);
-		for (let i = start; i < end; i++) {
-			const message = messages[i];
-			const seed = i < compareSeed ? this.log.seedAt(i) : undefined;
-			out[i - start] =
-				seed && (seed === message || matchesTextSnapshot(message, seed))
-					? this.#syncedHashes[i]
-					: this.#hashMessage(message);
-		}
+		for (let i = start; i < end; i++) out[i - start] = this.#hashMessage(messages[i]);
 		return out;
 	}
 
