@@ -891,6 +891,51 @@ describe("move_session tool (agent-invokable session rescope)", () => {
 		{ timeout: 15_000 },
 	);
 
+	it(
+		"refuses every outside target of a confined session with one message that says nothing about it",
+		async () => {
+			const tempDir = fs.realpathSync(
+				fs.mkdtempSync(path.join(os.tmpdir(), `gjc-move-session-${Snowflake.next()}-`)),
+			);
+			tempDirs.push(tempDir);
+			const cwdA = path.join(tempDir, "root");
+			const outside = path.join(tempDir, "outside-dir");
+			const repoB = path.join(cwdA, "repo-b");
+			fs.mkdirSync(repoB, { recursive: true });
+			fs.mkdirSync(outside, { recursive: true });
+			fs.symlinkSync(outside, path.join(cwdA, "link"));
+			fs.symlinkSync(path.join(tempDir, "missing-dir"), path.join(cwdA, "dangling"));
+
+			const sessionManager = SessionManager.create(
+				cwdA,
+				SessionManager.managedDestination(cwdA, tempDir),
+				undefined,
+				undefined,
+				true,
+			);
+			const { session } = await makeSession(cwdA, sessionManager, { toolNames: ["move_session"] });
+			try {
+				const moveTool = session.getToolByName("move_session")!;
+				const targets = [outside, path.join(tempDir, "missing-dir"), "/", "..", "link", "dangling"];
+				for (const target of targets) {
+					const message = await moveTool.execute(`move-confined-${target}`, { path: target }).then(
+						() => "moved",
+						error => String((error as Error)?.message ?? error),
+					);
+					expect(message).toBe(`Refusing to rescope outside the confined session root: ${target}`);
+					expect(sessionManager.getCwd()).toBe(cwdA);
+				}
+				// An in-root target still moves the confined session.
+				await moveTool.execute("move-confined-inside", { path: "repo-b" });
+				expect(sessionManager.getCwd()).toBe(repoB);
+				expect(sessionManager.isFilesystemConfined()).toBe(true);
+			} finally {
+				await session.dispose();
+			}
+		},
+		{ timeout: 15_000 },
+	);
+
 	it("rejects moving to the current directory itself", async () => {
 		const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `gjc-move-session-${Snowflake.next()}-`));
 		tempDirs.push(tempDir);

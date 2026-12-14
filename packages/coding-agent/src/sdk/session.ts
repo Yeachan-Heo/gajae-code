@@ -91,7 +91,7 @@ import { describeFoldReceipt } from "../session/fold-coordinator";
 import type { BashRestrictionProfile } from "../tools/bash-allowed-prefixes";
 import { wrapUntrustedContent } from "../tools/fetch";
 import { SearchTool } from "../tools/search";
-import { WorkspaceConfinement } from "../tools/workspace-confine";
+import { directoryEscapesWorkspace, pathEscapesWorkspace, WorkspaceConfinement } from "../tools/workspace-confine";
 import { escapeXmlAttribute } from "../utils/xml-escape";
 import "../discovery";
 import { resolveConfigValue } from "../config/resolve-config-value";
@@ -3392,6 +3392,16 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 									}
 									try {
 										const resolvedPath = path.resolve(from, target);
+										// A confined model learns nothing about paths outside its root from
+										// the refusal: containment is checked before any stat or realpath
+										// that would report on them, and every escape gets the same message.
+										if (
+											sessionManager.isFilesystemConfined() &&
+											(pathEscapesWorkspace(from, resolvedPath) ||
+												(await directoryEscapesWorkspace(from, resolvedPath).catch(() => true)))
+										) {
+											throw new Error(`Refusing to rescope outside the confined session root: ${target}`);
+										}
 										let canonicalFrom: string;
 										let canonicalTarget: string;
 										try {
