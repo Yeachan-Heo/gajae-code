@@ -563,6 +563,10 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 				expect.stringContaining("OKAY"),
 				expect.arrayContaining(["Restart from audit (new clean session)"]),
 			);
+			if (restoreRejected || managerRotates || rotatesBeforeResume || outcome === "rollback restoration fails") {
+				await expect(created.session.switchSession(sourceFile)).rejects.toMatchObject({ code: "busy" });
+				expect(warning).toHaveBeenCalledWith(expect.stringContaining("Start a new GJC process"));
+			}
 			if (restoreRejected) {
 				if (!rejectedRestore || !failedSuccessor?.file)
 					throw new Error("Fixture did not reject the staged restore");

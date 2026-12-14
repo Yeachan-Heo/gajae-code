@@ -39,6 +39,7 @@ import {
 	sameRestartSeedContent,
 } from "./seed-provenance";
 import {
+	assertFreshAuditAdmission,
 	captureFreshAuditTransitionIdentity,
 	type FreshAuditRecoveryOutcome,
 	type FreshAuditTransitionIdentity,
@@ -346,6 +347,12 @@ async function returnToPreviousSession(
 		});
 	} catch (error) {
 		failure = error instanceof Error ? error.message : String(error);
+	}
+	try {
+		session[assertFreshAuditAdmission]();
+	} catch {
+		const reason = failure ? ` (${failure})` : "";
+		return `Recovery could not verify the active session${reason}. Start a new GJC process and verify the previous session before resuming: ${previousSessionFile}`;
 	}
 	if (outcome) {
 		if (!matchesFreshAuditTransitionIdentity(session.sessionManager, outcome.identity))

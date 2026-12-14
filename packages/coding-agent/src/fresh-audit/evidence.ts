@@ -2438,6 +2438,12 @@ export async function collectEvidenceBundle(options: {
 		options.images,
 		options.knownImages,
 	);
+	let userFocus = options.userFocus;
+	if (userFocus !== undefined && redact) {
+		userFocus = redact(userFocus);
+		const trimmed = userFocus.trim();
+		if (trimmed !== userFocus) userFocus = redact(trimmed);
+	}
 	return {
 		...buildEvidenceBundle({
 			sessionId: options.sessionId,
@@ -2450,7 +2456,7 @@ export async function collectEvidenceBundle(options: {
 			userRequests,
 			workspace,
 			artifactPaths,
-			userFocus: options.userFocus === undefined || !redact ? options.userFocus : redact(options.userFocus),
+			userFocus,
 		}),
 		attachments,
 	};

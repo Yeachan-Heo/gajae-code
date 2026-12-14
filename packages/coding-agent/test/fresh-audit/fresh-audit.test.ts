@@ -650,6 +650,22 @@ describe("/fresh-audit runtime", () => {
 		});
 	});
 
+	it("checks nested SDK focus after trimming without changing substring semantics", async () => {
+		const { session } = ctx;
+		const secret = "PaddedFocusCanary8474";
+		for (const focus of [`  ${secret}  `, `  show ${secret}  `]) {
+			Object.defineProperty(session, "secretObfuscator", {
+				value: new SecretObfuscator(
+					[{ type: "regex", content: `^${secret}$`, mode: "replace", replacement: "[masked]" }],
+					randomBytes(32),
+				),
+				configurable: true,
+			});
+			const audit = await runFreshAudit(session, { focus, runCritic: recordingRunner().runner });
+			expect(audit.record.bundle.userFocus).toBe(focus.trim() === secret ? "[masked]" : focus.trim());
+		}
+	});
+
 	it("checks nested prior audit metadata before dispatch without rewriting genuine references", async () => {
 		const { session, sessionManager } = ctx;
 		const secret = 'Prior"Canary8474';
@@ -4189,6 +4205,74 @@ describe("fresh-audit publication and sharing", () => {
 			expect(await sessionFileText(file)).not.toContain(secret);
 		} finally {
 			await reopened.dispose();
+		}
+	});
+
+	it.each([
+		"SDK reopen",
+		"switchSession",
+	] as const)("keeps a nested signed seed masked on same-process %s", async restore => {
+		const cwd = ctx.tempDir;
+		using profile = TempDir.createSync("@gjc-audit-same-process-seed-");
+		const agentDir = profile.path();
+		const secret = `LongPlainSeedCanary-${"z".repeat(1500)}`;
+		await Bun.write(path.join(agentDir, "secrets.yml"), JSON.stringify([{ type: "plain", content: secret }]));
+		const settings = ctx.session.settings.snapshot();
+		settings.set("secrets.enabled", true);
+		const { getSessionMessageEntryId } = await import("../../src/session/session-manager");
+		const { session: source, sessionManager } = await createLifecycleSession(cwd, settings, undefined, agentDir);
+		let restored = source;
+		try {
+			const placeholder = source.secretObfuscator?.obfuscate(secret);
+			if (!placeholder || placeholder === secret) throw new Error("expected a configured plain secret");
+			await source.prompt(`Keep this renderer goal: ${secret}`);
+			const audit = await runFreshAudit(source);
+			const successor = await sdkModule.restartFromAuditArtifact(source, audit.artifact);
+			const file = source.sessionFile;
+			const [seed] = restartSeeds(source);
+			if (!successor || !file || !seed || typeof seed.content !== "string") throw new Error("missing signed seed");
+			expect(seed.content).toContain(placeholder);
+			expect(JSON.stringify(seed.details)).toContain(placeholder);
+			const liveSeed = (session: AgentSession) =>
+				session.messages.find(
+					message => message.role === "custom" && message.customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE,
+				);
+			expect(liveSeed(source)).toMatchObject({ content: seed.content, details: seed.details });
+			const ordinaryControl = "ordinary-mask-control";
+			const ordinaryId = sessionManager.appendCustomMessageEntry(
+				ordinaryControl,
+				`Ordinary control: ${placeholder}`,
+				true,
+				{ value: placeholder },
+				"user",
+			);
+			await sessionManager.flush();
+			if (restore === "SDK reopen") {
+				await source.dispose();
+				const manager = await SessionManager.open(file, SessionManager.managedDestination(cwd, cwd));
+				restored = (await createLifecycleSession(cwd, settings, manager, agentDir)).session;
+			} else {
+				expect(await source.newSession()).toBe(true);
+				expect(await source.switchSession(file)).toBe(true);
+			}
+			expect(restored.sessionManager.getSessionId()).toBe(successor.sessionId);
+			const message = liveSeed(restored);
+			if (!message) throw new Error("masked seed not restored");
+			expect(message).toMatchObject({ content: seed.content, details: seed.details });
+			expect(getSessionMessageEntryId(message)).toBe(seed.id);
+			const ordinary = restored.messages.find(msg => msg.role === "custom" && msg.customType === ordinaryControl);
+			if (!ordinary) throw new Error("ordinary control not restored");
+			expect(ordinary).toMatchObject({ content: `Ordinary control: ${secret}`, details: { value: secret } });
+			expect(getSessionMessageEntryId(ordinary)).toBe(ordinaryId);
+			mock.reset();
+			await restored.prompt("Check the next renderer result");
+			expect(mock.calls).toHaveLength(1);
+			expect(firstWireContent()).toContainEqual({ type: "text", text: seed.content });
+			expect(firstWireContent()).toContainEqual({ type: "text", text: `Ordinary control: ${placeholder}` });
+			expect(JSON.stringify(mock.calls[0].context.messages)).not.toContain(secret);
+		} finally {
+			await restored.dispose();
+			if (restored !== source) await source.dispose();
 		}
 	});
 
