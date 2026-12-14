@@ -4173,6 +4173,7 @@ export const SETTINGS_SCHEMA = {
 			"parallel",
 			"searxng",
 			"keenable",
+			"sofya",
 		] as const,
 		default: "auto",
 		ui: {
@@ -4235,6 +4236,7 @@ export const SETTINGS_SCHEMA = {
 					label: "Keenable",
 					description: "Keyless; optional KEENABLE_API_KEY raises rate limits",
 				},
+				{ value: "sofya", label: "Sofya", description: "Requires SOFYA_API_KEY" },
 			],
 		},
 	},

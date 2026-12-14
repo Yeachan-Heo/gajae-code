@@ -88,6 +88,7 @@ const PROVIDER_META: Record<SearchProviderId, ProviderMeta> = {
 		label: "Keenable",
 		load: async () => new (await import("./providers/keenable")).KeenableProvider(),
 	},
+	sofya: { id: "sofya", label: "Sofya", load: async () => new (await import("./providers/sofya")).SofyaProvider() },
 	duckduckgo: {
 		id: "duckduckgo",
 		label: "DuckDuckGo",
@@ -140,6 +141,7 @@ export const SEARCH_PROVIDER_ORDER: SearchProviderId[] = [
 	"synthetic",
 	"searxng",
 	"keenable",
+	"sofya",
 ];
 
 const MODEL_PROVIDER_TO_SEARCH: Record<string, SearchProviderId> = {
