@@ -18669,6 +18669,24 @@ export class SessionManager {
 		}
 	}
 
+	#strictRewriteFailure(error: Error, priorError?: Error): SessionManagerCloseOutcome {
+		if (
+			this.destination.kind === "managed" &&
+			!this.#persistWriter &&
+			error instanceof SessionNearLimitRewriteError
+		) {
+			// Strict close has sealed mutation admission: compaction can no longer shrink this
+			// replacement. Report terminal failure, never retry a write after releasing claims.
+			this.#strictWriterSettled = true;
+			this.#needsFullRewriteOnNextPersist = false;
+			this.#strictResumeMutationPending = false;
+			this.#persistError ??= priorError ?? error;
+			return { kind: "close_unknown", error: this.#persistError };
+		}
+		this.#strictWriterSettled = false;
+		return { kind: "close_failed_retryable", error: priorError ?? error };
+	}
+
 	async #closeStrictSession(): Promise<SessionManagerCloseOutcome> {
 		this.#strictWriterSettled = false;
 		this.#beginArtifactClose();
@@ -18703,7 +18721,7 @@ export class SessionManager {
 			this.#closeRetryOriginError = undefined;
 			this.#persistErrorReported = false;
 		}
-		let priorPersistError = this.#persistError ?? this.#abandonedPublicationError;
+		const priorPersistError = this.#persistError ?? this.#abandonedPublicationError;
 		if (this.#needsFullRewriteOnNextPersist && (!this.#readOnlyResume || this.#strictResumeMutationPending)) {
 			await this.#persistChain.catch(() => {});
 			try {
@@ -18714,8 +18732,7 @@ export class SessionManager {
 				}
 				this.#strictResumeMutationPending = false;
 			} catch (error) {
-				priorPersistError ??= toError(error);
-				return { kind: "close_failed_retryable", error: priorPersistError };
+				return this.#strictRewriteFailure(toError(error), priorPersistError);
 			}
 		}
 		let outcome: SessionManagerCloseOutcome = { kind: "closed" };
@@ -18762,7 +18779,7 @@ export class SessionManager {
 		// publication debt after writer closure and repair it before releasing any
 		// resident state; strict admission prevents new callers from creating a
 		// second race while this repair is in flight.
-		let observedPersistError = priorPersistError ?? this.#persistError;
+		const observedPersistError = priorPersistError ?? this.#persistError;
 		const mutationDuringWriterClose =
 			this.#entryRevision !== closePublicationRevision.entry ||
 			this.#headerExportRevision !== closePublicationRevision.header ||
@@ -18783,10 +18800,7 @@ export class SessionManager {
 				}
 				this.#strictResumeMutationPending = false;
 			} catch (error) {
-				observedPersistError = toError(error);
-				outcome = { kind: "close_failed_retryable", error: observedPersistError };
-				// The repair still owes the transcript a write, which the retry makes under the claims.
-				this.#strictWriterSettled = false;
+				return this.#strictRewriteFailure(toError(error));
 			}
 		}
 		const unpublishedMutation =
