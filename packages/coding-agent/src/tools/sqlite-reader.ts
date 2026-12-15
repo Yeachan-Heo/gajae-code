@@ -13,8 +13,6 @@ const MAX_QUERY_LIMIT = 500;
 const MAX_RENDER_WIDTH = 120;
 const MAX_COLUMN_WIDTH = 40;
 const MIN_COLUMN_WIDTH = 1;
-/** Single-row record output shows full values, bounded by the read tool's default output budget. */
-const MAX_RECORD_BYTES = DEFAULT_MAX_BYTES;
 const TRUNCATED_CELLS_HINT =
 	"[Some cells were truncated; narrow the query to one row for full values (:table:key needs a one-column key or rowid)]";
 const SQLITE_USER_TABLE_PREDICATE = "name NOT LIKE 'sqlite!_%' ESCAPE '!'";
@@ -794,15 +792,18 @@ export function renderSchema(
 /**
  * Render one `column: value` line per column with full, untruncated values so a
  * single record can be read losslessly. The whole record is bounded by
- * `MAX_RECORD_BYTES`; past that, the head is kept and a notice names the cut.
+ * `maxRecordBytes`; past that, the head is kept and a notice names the cut.
  */
 function renderRecord(entries: Array<[string, unknown]>): string {
 	if (entries.length === 0) {
 		return "(no columns)";
 	}
+	// Read the budget lazily so importing this module during streaming-output's own
+	// evaluation cannot observe the binding before initialization.
+	const maxRecordBytes = DEFAULT_MAX_BYTES;
 
 	// Apply the byte budget piece by piece so a row of several large cells never
-	// becomes one joined row-sized string: only up to MAX_RECORD_BYTES is copied,
+	// becomes one joined row-sized string: only up to maxRecordBytes is copied,
 	// and pieces past the budget are only measured for the notice.
 	// Resolve the tab replacement once per render: measuring and replacing must use
 	// the same width, and the configured width can change at runtime.
@@ -816,12 +817,12 @@ function renderRecord(entries: Array<[string, unknown]>): string {
 			const pieceBytes = recordPieceBytes(piece, tab);
 			totalBytes += pieceBytes;
 			if (truncated) continue;
-			if (usedBytes + pieceBytes <= MAX_RECORD_BYTES) {
+			if (usedBytes + pieceBytes <= maxRecordBytes) {
 				parts.push(piece.replaceAll("\t", tab));
 				usedBytes += pieceBytes;
 				continue;
 			}
-			const head = fitRecordPiece(piece, MAX_RECORD_BYTES - usedBytes, tab);
+			const head = fitRecordPiece(piece, maxRecordBytes - usedBytes, tab);
 			parts.push(head.text);
 			usedBytes += head.bytes;
 			truncated = true;
