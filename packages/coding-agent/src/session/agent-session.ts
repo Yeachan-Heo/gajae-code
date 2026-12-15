@@ -5059,6 +5059,8 @@ export class AgentSession {
 	#disposeCompleted = false;
 	#disposeTerminalError: unknown;
 	#releasedDisposeFailure?: AggregateError;
+	// Forced recovery abandons borrowers without a physical join. Logical idle cannot undo that.
+	#forcedRecoveryOccurred = false;
 	#sessionShutdownReason: "detached_idle" | undefined;
 	readonly #disposeAbortController = new AbortController();
 	#disposeAdmissionClosed: Promise<void> | undefined;
@@ -14725,7 +14727,8 @@ export class AgentSession {
 		}
 		if (disposeFailures.length > 0) {
 			const released =
-				disposeIdleSettled &&
+				!this.#forcedRecoveryOccurred &&
+				this.#inFlightPromptTokens.size === 0 &&
 				pythonExecutionsSettled &&
 				disposeFailures.length === 1 &&
 				criticalDisposeError !== undefined &&
@@ -23274,6 +23277,7 @@ export class AgentSession {
 	#forceSessionRecovery(): void {
 		if (this.#abortForceRecoveryStarted) return;
 		this.#abortForceRecoveryStarted = true;
+		this.#forcedRecoveryOccurred = true;
 		this.#abandonPostPromptTasks();
 		const hadLivePrompt = this.#livePromptsInFlight() > 0;
 		for (const token of this.#inFlightPromptTokens.keys()) this.#abandonedInFlightPrompts.add(token);
