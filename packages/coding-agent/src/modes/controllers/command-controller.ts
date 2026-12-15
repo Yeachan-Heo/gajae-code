@@ -22,6 +22,7 @@ import {
 	renderFreshAuditMarkdown,
 	runFreshAudit,
 } from "../../fresh-audit/audit";
+import { endsAuditReply } from "../../fresh-audit/compaction";
 import { continueWithAudit, renderAuditShare } from "../../fresh-audit/continue";
 import { FRESH_AUDIT_ENTRY_TYPE, type FreshAuditEntryData } from "../../fresh-audit/evidence";
 import { type RestartFromAuditResult, renderRestartReport, restartFromAuditWithOwner } from "../../fresh-audit/restart";
@@ -1803,12 +1804,8 @@ export class CommandController {
 		// the selector is open so the shared report reflects the decision time.
 		const unsubscribe = session.subscribe(
 			event => {
-				if (
-					event.type === "turn_end" &&
-					event.message.role === "assistant" &&
-					event.message.stopReason !== "error" &&
-					event.message.stopReason !== "aborted"
-				)
+				// A local tool step also emits turn_end before the assistant replies.
+				if (event.type === "turn_end" && event.message.role === "assistant" && endsAuditReply(event.message))
 					turns++;
 			},
 			{ replayPendingFallbackSwitches: false },
