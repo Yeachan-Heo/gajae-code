@@ -9,6 +9,7 @@ export {
 	type UnknownModelProfileDetails,
 	UnknownModelProfileError,
 } from "../config/model-profile-contract";
+export * from "../fresh-audit";
 export * from "../modes/runtime-init";
 export {
 	PROJECT_PROGRESS_SNAPSHOT_SCHEMA,

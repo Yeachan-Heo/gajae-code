@@ -50,8 +50,23 @@ export const GJC_PSMUX_PROFILE_FORCE_ENV = "GJC_PSMUX_PROFILE_FORCE";
  */
 const NATIVE_TMUX_UTF8_CLIENT_FLAG = "-u";
 
-export function tmuxClientFlags(isPsmux: boolean): string[] {
-	return isPsmux ? [] : [NATIVE_TMUX_UTF8_CLIENT_FLAG];
+export function tmuxClientFlags(isPsmux: boolean, env?: NodeJS.ProcessEnv): string[] {
+	return isPsmux ? [] : [NATIVE_TMUX_UTF8_CLIENT_FLAG, ...tmuxSocketFlags(env)];
+}
+
+/** The socket path in `$TMUX` (`<socket path>,<server PID>,<session number>`); the path can contain commas. */
+export function tmuxSocketPath(env: NodeJS.ProcessEnv): string | undefined {
+	const value = env.TMUX;
+	return (value && (/^(.*),\d+,\d+$/s.exec(value)?.[1] ?? value.split(",")[0])) || undefined;
+}
+
+/**
+ * tmux itself ends the path in `$TMUX` at the first comma, so a path that contains one reaches
+ * its server only as an explicit `-S`.
+ */
+export function tmuxSocketFlags(env: NodeJS.ProcessEnv | undefined): string[] {
+	const socket = env && tmuxSocketPath(env);
+	return socket?.includes(",") ? ["-S", socket] : [];
 }
 
 export interface GjcTmuxProfileCommand {

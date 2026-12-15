@@ -21,6 +21,7 @@ import { type AgentTelemetry, instrumentedCompleteSimple } from "../telemetry";
 import type { AgentMessage, AgentTool } from "../types";
 import type { AdaptiveCompactionDecisionState, AdaptiveCompactionOptions } from "./adaptive";
 import type { CompactionEntry, SessionEntry } from "./entries";
+import { SummarizationProviderError } from "./errors";
 import { type ConvertToLlm, convertToLlm, createBranchSummaryMessage, createCustomMessage } from "./messages";
 import {
 	buildOpenAiNativeHistory,
@@ -63,13 +64,16 @@ function extractFileOperations(
 	messages: AgentMessage[],
 	entries: SessionEntry[],
 	prevCompactionIndex: number,
+	reExpandedCompaction?: CompactionEntry,
 ): FileOperations {
 	const fileOps = createFileOps();
 
-	// Collect from previous compaction's details (if pi-generated)
-	if (prevCompactionIndex >= 0) {
-		const prevCompaction = entries[prevCompactionIndex] as CompactionEntry;
-		if (!prevCompaction.fromExtension && prevCompaction.details) {
+	// Re-expansion must also carry cumulative details whose source is now kept.
+	for (const prevCompaction of [
+		prevCompactionIndex >= 0 ? (entries[prevCompactionIndex] as CompactionEntry) : undefined,
+		reExpandedCompaction,
+	]) {
+		if (prevCompaction && !prevCompaction.fromExtension && prevCompaction.details) {
 			const details = prevCompaction.details as CompactionDetails;
 			if (Array.isArray(details.readFiles)) {
 				for (const f of details.readFiles) fileOps.read.add(f);
@@ -1123,7 +1127,7 @@ export async function generateSummary(
 	);
 
 	if (response.stopReason === "error") {
-		throw new Error(`Summarization failed: ${response.errorMessage || "Unknown error"}`);
+		throw new SummarizationProviderError("Summarization", response);
 	}
 
 	const textContent = response.content
@@ -1260,7 +1264,7 @@ export async function generateHandoff(
 	);
 
 	if (response.stopReason === "error") {
-		throw new Error(`Handoff generation failed: ${response.errorMessage || "Unknown error"}`);
+		throw new SummarizationProviderError("Handoff generation", response);
 	}
 
 	return response.content
@@ -1328,6 +1332,44 @@ export interface PrepareCompactionOptions {
 	 * keepRecentTokens behavior; larger windows scale the keep window to 30%.
 	 */
 	contextWindow?: number;
+	/**
+	 * Active model for checking if it can replay a trailing remote compaction.
+	 * If provided and a trailing compaction exists, checks whether this model
+	 * can replay the compaction before returning undefined.
+	 */
+	activeModel?: Model;
+}
+
+/**
+ * Whether `model` can replay a remote compaction given its preserveData.
+ * Returns true if the data can be replayed (or if there's no remote compaction data).
+ * Returns false if the model cannot replay the compaction data.
+ */
+function canReplayRemoteCompactionPreserveData(
+	preserveData: Record<string, unknown> | undefined,
+	model: Model,
+): boolean {
+	const openAiData = getPreservedOpenAiRemoteCompactionData(preserveData);
+	if (!openAiData) {
+		// No OpenAI remote compaction data, so any model can replay (there's just a summary)
+		return true;
+	}
+
+	// OpenAI remote compaction data exists, check if this model can replay it
+	// Only OpenAI and openai-codex models can replay OpenAI remote compaction
+	return openAiData.provider === model.provider && shouldUseOpenAiRemoteCompaction(model);
+}
+
+/** Inspect metadata only; callers must not hydrate cold history unless replay is incompatible. */
+export function getRemoteCompactionToReExpand(entries: SessionEntry[], model: Model | undefined): number {
+	if (!model) return -1;
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i];
+		if (entry.type === "compaction") {
+			return canReplayRemoteCompactionPreserveData(entry.preserveData, model) ? -1 : i;
+		}
+	}
+	return -1;
 }
 
 /**
@@ -1351,12 +1393,25 @@ export function prepareCompaction(
 	settings: CompactionSettings,
 	options: PrepareCompactionOptions = {},
 ): CompactionPreparation | undefined {
-	if (pathEntries.length > 0 && pathEntries[pathEntries.length - 1].type === "compaction") {
+	let shouldReExpandTrailingCompaction = false;
+	let trailingCompactionIndex = -1;
+	let trailingCompactionToPreserve: CompactionEntry | undefined;
+
+	const reExpansionIndex = getRemoteCompactionToReExpand(pathEntries, options.activeModel);
+	if (reExpansionIndex >= 0) {
+		shouldReExpandTrailingCompaction = true;
+		trailingCompactionIndex = reExpansionIndex;
+		trailingCompactionToPreserve = pathEntries[reExpansionIndex] as CompactionEntry;
+		// Keep messages after model-change metadata, but do not summarize the opaque compaction entry.
+		pathEntries = pathEntries.filter((_, index) => index !== reExpansionIndex);
+	} else if (pathEntries.length > 0 && pathEntries[pathEntries.length - 1].type === "compaction") {
 		return undefined;
 	}
 
 	let prevCompactionIndex = -1;
-	for (let i = pathEntries.length - 1; i >= 0; i--) {
+	// When re-expanding a trailing compaction, exclude it from the search for the previous compaction
+	const searchEnd = shouldReExpandTrailingCompaction ? trailingCompactionIndex - 1 : pathEntries.length - 1;
+	for (let i = searchEnd; i >= 0; i--) {
 		if (pathEntries[i].type === "compaction") {
 			prevCompactionIndex = i;
 			break;
@@ -1463,14 +1518,23 @@ export function prepareCompaction(
 	// Get previous summary and preserved data for iterative updates
 	let previousSummary: string | undefined;
 	let previousPreserveData: Record<string, unknown> | undefined;
-	if (prevCompactionIndex >= 0) {
+	// When re-expanding a trailing compaction, preserve its summary to maintain fidelity
+	if (trailingCompactionToPreserve) {
+		previousSummary = trailingCompactionToPreserve.summary;
+		previousPreserveData = trailingCompactionToPreserve.preserveData;
+	} else if (prevCompactionIndex >= 0) {
 		const prevCompaction = pathEntries[prevCompactionIndex] as CompactionEntry;
 		previousSummary = prevCompaction.summary;
 		previousPreserveData = prevCompaction.preserveData;
 	}
 
 	// Extract file operations from messages and previous compaction
-	const fileOps = extractFileOperations(messagesToSummarize, pathEntries, prevCompactionIndex);
+	const fileOps = extractFileOperations(
+		messagesToSummarize,
+		pathEntries,
+		prevCompactionIndex,
+		trailingCompactionToPreserve,
+	);
 
 	// Also extract file ops from turn prefix if splitting
 	if (cutPoint.isSplitTurn) {
@@ -1634,6 +1698,8 @@ export async function compact(
 	);
 
 	if (isSplitTurn && turnPrefixMessages.length > 0) {
+		// With no new history to summarize, the previous summary is still the history: it
+		// carries earlier goals and the recorded user language the prefix cannot see.
 		const runHistorySummary = () =>
 			messagesToSummarize.length > 0
 				? generateSummary(
@@ -1646,7 +1712,7 @@ export async function compact(
 						previousSummary,
 						summaryOptions,
 					)
-				: Promise.resolve("No prior history.");
+				: Promise.resolve(previousSummary ?? "No prior history.");
 		const runTurnPrefixSummary = () =>
 			generateTurnPrefixSummary(turnPrefixMessages, model, settings.reserveTokens, apiKey, signal, summaryOptions);
 
@@ -1747,7 +1813,7 @@ async function generateTurnPrefixSummary(
 	);
 
 	if (response.stopReason === "error") {
-		throw new Error(`Turn prefix summarization failed: ${response.errorMessage || "Unknown error"}`);
+		throw new SummarizationProviderError("Turn prefix summarization", response);
 	}
 
 	return response.content

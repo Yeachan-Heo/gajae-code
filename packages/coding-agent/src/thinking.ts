@@ -60,6 +60,21 @@ export function modelSupportsThinkingOff(model: Model | undefined): boolean {
 	return model === undefined || !isAnthropicThinkingAlwaysOn(model.id);
 }
 
+export function getSelectableThinkingLevels(model: Model): ThinkingLevel[] {
+	const levels: ThinkingLevel[] = modelSupportsThinkingOff(model) ? [ThinkingLevel.Off] : [];
+	let efforts: readonly string[];
+	try {
+		efforts = getSupportedEfforts(model);
+	} catch {
+		return levels;
+	}
+	for (const effort of efforts) {
+		const level = parseThinkingLevel(effort);
+		if (level && !levels.includes(level)) levels.push(level);
+	}
+	return levels;
+}
+
 /** Lowest real effort of an always-on model, which is what an Off request resolves to. */
 function alwaysOnFloor(model: Model): Effort | undefined {
 	return clampThinkingLevelForModel(model, getSupportedEfforts(model)[0]);

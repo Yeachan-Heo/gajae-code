@@ -11,6 +11,8 @@ const inventoryPath = process.env.GJC_SDK_OPERATION_INVENTORY
 
 /** Reviewed seams deliberately excluded from the public SDK operation surface. */
 const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
+	"agent_session:waitForModelSelection": "internal selection barrier, not an independent SDK operation",
+	"agent_session:beginSkillSelectionWait": "interactive skill draft ownership during selection, not an SDK operation",
 	"agent_session:prepareCloseIfIdle":
 		"internal Broker-authorized idle close admission fence; not an independent public SDK operation",
 	"agent_session:getSdkPermissionProvider":
@@ -23,6 +25,8 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"internal Agent-claimed event ownership proof, read only through the terminalAbortSeams bus capability; not a public SDK operation",
 	"agent_session:getRunOwnerDomain":
 		"internal run-resource ledger domain lookup for exact consuming-run ownership; not a public SDK operation",
+	"agent_session:getTaskPool":
+		"internal session-wide task concurrency pool enforcement; not a user-facing SDK control seam",
 	"agent_session:cancelPendingPreflightForTerminalAbort":
 		"internal terminal-abort bus seam, threaded via terminalAbortSeams; not a user-facing SDK control seam",
 	"agent_session:pendingToolExecutions":
@@ -60,6 +64,8 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 	"slash_command:drop": "visual/local-only command, not a user-facing SDK control seam",
 	"slash_command:contribute-pr": "visual/local-only command, not a user-facing SDK control seam",
 	"slash_command:btw": "visual/local-only command, not a user-facing SDK control seam",
+	"slash_command:fresh-audit":
+		"explicit user-invoked audit command; SDK hosts reuse the exported fresh-audit runtime helpers, no SDK control operation in this slice",
 	"slash_command:btw-handoff":
 		"hands the local TUI /btw panel to the main session; the panel exists only in interactive mode, not a user-facing SDK control seam",
 	"slash_command:debug": "visual/local-only command, not a user-facing SDK control seam",
@@ -133,6 +139,7 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"internal tool transition cleanup registration for shared artifact-manager ownership, not a user-facing SDK control seam",
 	"agent_session:nextToolChoice": "internal accessor/plumbing, not a user-facing control seam",
 	"agent_session:setForcedToolChoice": "internal accessor/plumbing, not a user-facing control seam",
+	"agent_session:getAsyncJobManager": "internal accessor/plumbing, not a user-facing control seam",
 	"agent_session:getActiveSkillState": "internal accessor/plumbing, not a user-facing control seam",
 	"agent_session:getActiveSkillPhase": "internal accessor/plumbing, not a user-facing control seam",
 	"agent_session:isExplicitEmptyToolSelection":
@@ -152,6 +159,10 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 	"agent_session:getDeepInterviewAskStage":
 		"internal AskTool schema-selection accessor, not a user-facing SDK control seam",
 	"agent_session:peekQueueInvoker": "internal accessor/plumbing, not a user-facing control seam",
+	"agent_session:collectQueuedMessages":
+		"internal TUI compaction-flush queue ownership tracking, not a user-facing SDK control seam",
+	"agent_session:dropQueuedUserInput":
+		"internal TUI compaction-flush queue rollback, not a user-facing SDK control seam",
 	"agent_session:peekStandingResolveHandler": "internal accessor/plumbing, not a user-facing control seam",
 	"agent_session:setStandingResolveHandler": "internal accessor/plumbing, not a user-facing control seam",
 	"agent_session:buildForkContextSeed": "internal accessor/plumbing, not a user-facing control seam",
@@ -404,6 +415,8 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 	"agent_session:setDefaultModelProfileForControl":
 		"internal control wrapper behind the reviewed model.set seam (session-scoped synthetic gajae-code selection), not an independent public SDK operation",
 	"agent_session:getAgentModelOverrides": "internal accessor/plumbing, not a user-facing control seam",
+	"agent_session:getBackgroundActivity":
+		"internal in-process observer for the Herdr pane reporter; job state is exposed through runtime.jobs.list, not an SDK control seam",
 	"agent_session:setSessionAgentModelSelection":
 		"internal agent-model selection plumbing behind the reviewed model selection seams, not an independent public SDK operation",
 	"agent_session:appendCustomEntryForSession":

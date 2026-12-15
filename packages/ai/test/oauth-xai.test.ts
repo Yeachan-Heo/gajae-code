@@ -211,31 +211,37 @@ describe("xAI OAuth login provider", () => {
 		global.fetch = fetchMock as unknown as typeof fetch;
 		await authStorage.set("xai", { type: "api_key", key: "legacy-api-key" });
 
-		await authStorage.login("xai", {
-			onAuth: info => {
-				const authUrl = new URL(info.url);
-				const redirectUri = authUrl.searchParams.get("redirect_uri");
-				const state = authUrl.searchParams.get("state");
-				if (!redirectUri || !state) throw new Error("missing redirect_uri/state");
-				queueMicrotask(() => {
-					void dispatchLocalCallback(`${redirectUri}?code=login-code&state=${state}`);
-				});
+		const baseUrl = "https://api.x.ai/v1";
+		await authStorage.login(
+			"xai",
+			{
+				onAuth: info => {
+					const authUrl = new URL(info.url);
+					const redirectUri = authUrl.searchParams.get("redirect_uri");
+					const state = authUrl.searchParams.get("state");
+					if (!redirectUri || !state) throw new Error("missing redirect_uri/state");
+					queueMicrotask(() => {
+						void dispatchLocalCallback(`${redirectUri}?code=login-code&state=${state}`);
+					});
+				},
+				onPrompt: async () => "",
+				onManualCodeInput: () => new Promise<string>(() => {}),
 			},
-			onPrompt: async () => "",
-			onManualCodeInput: () => new Promise<string>(() => {}),
-		});
+			{ baseUrl },
+		);
 
 		const credentials = store.listAuthCredentials("xai");
 		expect(credentials).toHaveLength(1);
 		expect(credentials[0]?.credential).toMatchObject({
 			type: "oauth",
 			access: "access-login",
+			origin: "https://api.x.ai",
 			refresh: "refresh-login",
 			accountId: "account-login",
 			email: "login@example.com",
 		});
 		await withEnv(SUPPRESS_XAI_ENV, async () => {
-			expect(await authStorage?.getApiKey("xai", "session-xai-login")).toBe("access-login");
+			expect(await authStorage?.getApiKey("xai", "session-xai-login", { baseUrl })).toBe("access-login");
 		});
 	});
 
