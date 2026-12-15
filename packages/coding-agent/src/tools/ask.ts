@@ -74,7 +74,7 @@ import type {
 	AskSettlementResult,
 	ToolSession,
 } from ".";
-import { GJC_ASK_TIMEOUT_CODE } from "./ask-answer-registry";
+import { GJC_ASK_TIMEOUT_CODE, isInteractiveAskSource } from "./ask-answer-registry";
 import {
 	type AskParametersSchema,
 	type AskToolInput,
@@ -1136,8 +1136,11 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 		if (context?.isHumanBlockedAsk === true && initialAnswerSource) {
 			initialAnswerSource = undefined;
 		}
+		// Notifications already present durable gates. Protocol bridges own their answers instead.
 		const canUseWorkflowGate =
-			!hasInteractiveUi && !initialAnswerSource && gateEmitter?.supportsRemoteGateAnswers() === true;
+			!hasInteractiveUi &&
+			(!initialAnswerSource || isInteractiveAskSource(this.session.getSessionId?.(), initialAnswerSource)) &&
+			gateEmitter?.supportsRemoteGateAnswers() === true;
 		// Headless fallback: an SDK answer source or workflow gate is the non-TUI answer path.
 		// Human-blocked asks cannot use headless mode; they require interactive UI.
 		if (!hasInteractiveUi && !initialAnswerSource && !canUseWorkflowGate) {
@@ -1171,12 +1174,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 				if (settled !== askDeadlineExpired) return settled;
 				logger.warn("ask_answer_deadline_exceeded", {
 					sessionId: this.session.getSessionId?.() ?? null,
-					// Re-derive the routed channel at expiry: the answer source can be
-					// registered or removed after the ask entered `execute`.
-					answerSource:
-						!this.session.getAskAnswerSource?.() && gateEmitter?.supportsRemoteGateAnswers() === true
-							? "workflow_gate"
-							: "remote",
+					answerSource: canUseWorkflowGate ? "workflow_gate" : "remote",
 					deadlineMs: askAnswerDeadlineMs,
 				});
 				await settleActiveRemote({ kind: "resolve_without_commit", reason: "aborted" });

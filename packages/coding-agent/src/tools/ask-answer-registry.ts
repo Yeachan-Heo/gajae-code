@@ -47,10 +47,19 @@ export function registerAskAnswerSource(
 }
 
 /** The highest-priority answer source for `sessionId`, if one is registered. */
-export function getAskAnswerSource(sessionId: string): AskAnswerSource | undefined {
+function selectedEntry(sessionId: string): RegisteredAskAnswerSource | undefined {
 	const entries = sources.get(sessionId);
 	const protocolEntry = entries?.findLast(entry => entry.kind === "protocol");
-	return protocolEntry?.source ?? entries?.at(-1)?.source;
+	return protocolEntry ?? entries?.at(-1);
+}
+
+export function getAskAnswerSource(sessionId: string): AskAnswerSource | undefined {
+	return selectedEntry(sessionId)?.source;
+}
+
+export function isInteractiveAskSource(sessionId: string | null | undefined, source: AskAnswerSource): boolean {
+	const entry = sessionId ? selectedEntry(sessionId) : undefined;
+	return entry?.kind === "interactive" && entry.source === source;
 }
 
 /** Publish a session's current workflow-gate emitter after mode initialization. */
