@@ -17752,6 +17752,7 @@ export class AgentSession {
 					throw promptPreflightCancelledError();
 				this.#discardClosedTurnSuccessors();
 				this.#resumeFromOwnedCompletion();
+				this.#resetRetryReplaySafety();
 				bindAuditTurn(this);
 			}
 			// The audit is already persisted. Only the queued context is new input.

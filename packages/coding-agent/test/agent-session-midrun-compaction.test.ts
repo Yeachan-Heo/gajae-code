@@ -847,6 +847,24 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 		}
 	});
 
+	it("keeps a shared audit open after a length-stopped reply", () => {
+		const manager = SessionManager.inMemory();
+		const report = "LENGTH_STOPPED_REPORT";
+		const entryId = manager.appendCustomMessageEntry("fresh-audit-shared", report, true, undefined, "user");
+		const kept = manager.appendCustomEntry("cut", {});
+		manager.appendCompaction("review in progress", undefined, kept, 100, undefined, false, {
+			freshAuditContext: { entryId, markdown: report },
+		});
+		manager.appendMessage(
+			assistant({ content: [{ type: "text", text: "truncated" }], totalTokens: 500, stopReason: "length" }),
+		);
+		expect(JSON.stringify(manager.buildSessionContext().messages)).toContain(report);
+		manager.appendMessage(
+			assistant({ content: [{ type: "text", text: "done" }], totalTokens: 500, stopReason: "stop" }),
+		);
+		expect(JSON.stringify(manager.buildSessionContext().messages)).not.toContain(report);
+	});
+
 	it.each([
 		true,
 		false,

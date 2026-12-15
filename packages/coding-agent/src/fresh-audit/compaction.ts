@@ -25,11 +25,12 @@ export function consumeSelectedAudit(details: unknown): boolean {
 }
 
 export function isAssistantReplyCompleteForStorage(message: AgentMessage): boolean {
-	// Match the agent loop: a local tool call ends a model step, not the reply.
+	// Match the agent loop: a local tool call or a length cutoff leaves the reply unfinished.
 	return (
 		message.role === "assistant" &&
 		message.stopReason !== "error" &&
 		message.stopReason !== "aborted" &&
+		message.stopReason !== "length" &&
 		Array.isArray(message.content) &&
 		!message.content.some(block => block?.type === "toolCall" && !isProviderResolvedToolCall(block))
 	);
@@ -41,6 +42,7 @@ export function endsAuditReply(message: AgentMessage, recordedComplete?: boolean
 		message.role !== "assistant" ||
 		message.stopReason === "error" ||
 		message.stopReason === "aborted" ||
+		message.stopReason === "length" ||
 		!Array.isArray(message.content)
 	)
 		return false;
