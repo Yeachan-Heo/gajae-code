@@ -18570,13 +18570,14 @@ export class SessionManager {
 	}
 
 	async #closeSession(): Promise<void> {
-		if (this.#strictCloseAttempt) return this.#joinStrictClose(this.#strictCloseAttempt);
+		const joining = this.#strictCloseAttempt;
 		this.#beginArtifactClose();
 		await this.closeCwdMoveAdmission();
 		await this.joinCwdTransition();
 		await this.joinCwdReaders();
-		if (this.#strictCloseAttempt) return this.#joinStrictClose(this.#strictCloseAttempt);
 		SessionManager.releaseProcessCwdOwnership(this);
+		const attempt = joining ?? this.#strictCloseAttempt;
+		if (attempt) return this.#joinStrictClose(attempt);
 		// Drain any uncommitted prepared successors before releasing resources so
 		// dispose/shutdown retains exact cleanup authority (#3138).
 		try {
@@ -18641,6 +18642,7 @@ export class SessionManager {
 	}
 	/** Flush while open, then strictly close; retryable close skips the invalid second flush. */
 	async flushAndCloseStrict(): Promise<SessionManagerCloseOutcome> {
+		if (this.#strictCloseAttempt) return this.#strictCloseAttempt;
 		let priorFlushError: Error | undefined;
 		if (this.#persistWriter?.getCloseState() !== "close_failed_retryable") {
 			try {
