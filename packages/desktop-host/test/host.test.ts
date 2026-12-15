@@ -5,6 +5,7 @@ import * as path from "node:path";
 import type { AssistantMessage } from "@gajae-code/ai/core";
 import { setModelPresetRegistryDisabled } from "@gajae-code/coding-agent/config/model-preset-registry";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
+import * as sdk from "@gajae-code/coding-agent/sdk";
 import {
 	type CreateAgentSessionResult,
 	captureSessionView,
@@ -12,8 +13,9 @@ import {
 	type ExtensionContext,
 	Settings,
 } from "@gajae-code/coding-agent/sdk";
-import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import { SessionManager, SessionNearLimitRewriteError } from "@gajae-code/coding-agent/session/session-manager";
 import { getAgentDir, setAgentDir } from "@gajae-code/utils";
+import { ManagedSessionDescendantStore } from "../../coding-agent/src/session/internal/managed-session-storage";
 import { isolateEnvironment } from "../src/environment-policy";
 import {
 	DesktopHost,
@@ -408,7 +410,15 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 				await bounded(
 					Promise.all([
 						Promise.allSettled([...requests]),
-						Promise.all(sessions.map(result => result.session.awaitDisposeCompletion())),
+						Promise.all(
+							sessions.map(async ({ session }) => {
+								try {
+									await session.awaitDisposeCompletion();
+								} catch (error) {
+									if (!closeObserved || !session.canReleaseDependenciesAfterDisposeFailure(error)) throw error;
+								}
+							}),
+						),
 					]),
 					`actual session cleanup (${directory})`,
 				);
@@ -1470,6 +1480,84 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		expect(h.uiBindings).toHaveLength(1);
 		expect((await h.call<DesktopSnapshot>("bootstrap")).sessions.map(session => session.id)).toEqual([h.source.id]);
 		expect(await Bun.file(h.sourceFile).text()).toBe(h.sourceBytes);
+	});
+
+	test("a certified over-cap transcript refusal releases factory dependencies and the control owner once while shutdown reports it", async () => {
+		let control: sdk.EmbeddedAgentSessionResult | undefined;
+		let factory: sdk.EmbeddedAgentSessionResult | undefined;
+		const createEmbedded = sdk.createEmbeddedAgentSession;
+		spies.push(
+			vi.spyOn(sdk, "createEmbeddedAgentSession").mockImplementation(async options => {
+				const result = await createEmbedded(options);
+				if (options.controlOnly) control = result;
+				else factory = result;
+				return result;
+			}),
+		);
+		const h = await launch();
+		if (!control) throw new Error("Expected the hidden control owner");
+		if (!factory) throw new Error("Expected the embedded session factory");
+		const owned = h.dependencies[0]!;
+		const factoryRelease = vi.spyOn(factory, "releaseResources");
+		const registryDispose = vi.spyOn(owned.registry, "dispose");
+		const settingsClose = vi.spyOn(owned.settings, "close");
+		const controlDispose = vi.spyOn(control.session, "dispose");
+		const controlRelease = vi.spyOn(control, "releaseResources");
+		spies.push(factoryRelease, registryDispose, settingsClose, controlDispose, controlRelease);
+		// The managed store refuses every whole-transcript replacement as over the per-file cap.
+		// The Host's published transcript rewrites through the identity-bound replacement;
+		// a predecessor-less rewrite uses the plain one. Both stay refused through shutdown.
+		const store = ManagedSessionDescendantStore.prototype;
+		const refusals: string[] = [];
+		const replace = vi.spyOn(store, "replaceSync").mockImplementation(() => {
+			refusals.push("replaceSync");
+			throw new Error("content_too_large");
+		});
+		const replaceExpected = vi.spyOn(store, "replaceExpectedIdentitySync").mockImplementation(() => {
+			refusals.push("replaceExpectedIdentitySync");
+			throw new Error("content_too_large");
+		});
+		let shutdown: unknown;
+		let disposal: unknown;
+		try {
+			// Force a full rewrite: the refusal leaves rewrite debt that shutdown's close must pay.
+			await expect(h.sdk.sessionManager.rewriteEntries()).rejects.toBeInstanceOf(SessionNearLimitRewriteError);
+			expect(refusals.length).toBeGreaterThan(0);
+			expect(await Bun.file(h.sourceFile).text()).toBe(h.sourceBytes);
+			expect(factoryRelease).not.toHaveBeenCalled();
+
+			await h.close().catch(error => {
+				shutdown = error;
+			});
+			await h.sdk.awaitDisposeCompletion().catch(error => {
+				disposal = error;
+			});
+		} finally {
+			replace.mockRestore();
+			replaceExpected.mockRestore();
+		}
+		// The SDK reached a terminal, certified disposal failure: the over-cap close is the only
+		// unfinished step, and every other teardown step completed.
+		expect(h.sdk.sessionLifecycle.disposed).toBe(true);
+		expect(disposal).toBeInstanceOf(AggregateError);
+		expect((disposal as AggregateError).errors[0].cause).toBeInstanceOf(SessionNearLimitRewriteError);
+		expect(h.sdk.canReleaseDependenciesAfterDisposeFailure(disposal)).toBe(true);
+		// Shutdown still reports the unsaved transcript, by the SDK's exact terminal error...
+		expect(shutdown).toBeInstanceOf(AggregateError);
+		expect((shutdown as AggregateError).message).toBe("Desktop shutdown failed to clean up all SDK resources");
+		expect((shutdown as AggregateError).errors).toContain(disposal);
+		// ...yet the retained owner released the factory and its borrowed dependencies exactly once,
+		expect(factoryRelease).toHaveBeenCalledTimes(1);
+		expect(registryDispose).toHaveBeenCalledTimes(1);
+		expect(settingsClose).toHaveBeenCalledTimes(1);
+		// and no borrower remains, so the hidden control owner retires too.
+		expect(controlDispose).toHaveBeenCalledTimes(1);
+		expect(controlRelease).toHaveBeenCalledTimes(1);
+		expect(control.session.sessionLifecycle.disposed).toBe(true);
+		// The refused rewrite never replaced, and teardown never deleted, the durable transcript.
+		expect(await Bun.file(h.sourceFile).text()).toBe(h.sourceBytes);
+		const catalog: { sessions: Array<{ id: string }> } = await Bun.file(path.join(h.dataDir, "catalog.json")).json();
+		expect(catalog.sessions.map(session => session.id)).toEqual([h.source.id]);
 	});
 });
 

@@ -177,7 +177,7 @@ export interface EmbeddedAgentSessionResult extends CreateAgentSessionResult {
 	refreshCommands(): Promise<void>;
 	/** Refresh this factory owner's credential-scoped catalog; control-only owners use the global enrollment view. */
 	refreshModels(strategy: "online" | "offline"): Promise<void>;
-	/** Join actual session teardown before releasing the factory's scoped dependencies. Retryable after failure. */
+	/** Join actual teardown and release scoped dependencies. Success does not certify transcript durability; observe dispose separately. */
 	releaseResources(): Promise<void>;
 	modelProfileWarning?: string;
 }
@@ -252,6 +252,18 @@ export async function createEmbeddedAgentSession(
 	};
 	let registry: ModelRegistry | undefined;
 	let result: CreateAgentSessionResult | undefined;
+	const releaseDependencies = async (created?: CreateAgentSessionResult): Promise<void> => {
+		if (created) {
+			try {
+				await created.session.awaitDisposeCompletion();
+			} catch (error) {
+				if (!created.session.canReleaseDependenciesAfterDisposeFailure(error)) throw error;
+			}
+		}
+		const outcomes = await Promise.allSettled([registry?.dispose(), closeSettings()]);
+		const failures = outcomes.flatMap(outcome => (outcome.status === "rejected" ? [outcome.reason] : []));
+		if (failures.length) throw new AggregateError(failures, "Session dependencies failed to release");
+	};
 	try {
 		const authStorage = options.authStorage;
 		// Leave auth construction to the SDK factory when this is the root control owner.
@@ -447,14 +459,7 @@ export async function createEmbeddedAgentSession(
 			},
 			releaseResources(): Promise<void> {
 				if (releasing) return releasing;
-				releasing = (async () => {
-					await created.session.awaitDisposeCompletion();
-					const outcomes = await Promise.allSettled([registry?.dispose(), closeSettings()]);
-					const failures: unknown[] = outcomes.flatMap(outcome =>
-						outcome.status === "rejected" ? [outcome.reason] : [],
-					);
-					if (failures.length) throw new AggregateError(failures, "Session dependencies failed to release");
-				})();
+				releasing = releaseDependencies(created);
 				void releasing.catch(() => {
 					releasing = undefined;
 				});
@@ -462,13 +467,25 @@ export async function createEmbeddedAgentSession(
 			},
 		});
 	} catch (error) {
-		if (result) {
-			const disposal = result.session.dispose();
-			void disposal.catch(() => {});
+		if (!result) {
+			await manager.close();
+			await releaseDependencies();
+			throw error;
+		}
+		void result.session.dispose().catch(() => {});
+		const failures: unknown[] = [error];
+		try {
 			await result.session.awaitDisposeCompletion();
-		} else await manager.close();
-		await registry?.dispose();
-		await closeSettings();
+		} catch (failure) {
+			if (!result.session.canReleaseDependenciesAfterDisposeFailure(failure)) throw failure;
+			failures.push(failure);
+		}
+		try {
+			await releaseDependencies();
+		} catch (failure) {
+			failures.push(failure);
+		}
+		if (failures.length > 1) throw new AggregateError(failures, "Embedding initialization and cleanup failed");
 		throw error;
 	}
 }

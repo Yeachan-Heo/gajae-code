@@ -857,6 +857,7 @@ export class DesktopHost {
 	#rolledBackPublications = new WeakSet<LiveSession>();
 	#cleanupRuns = new WeakMap<SessionCandidate, Promise<void>>();
 	#cleanupOwners = new Map<SessionCandidate, Promise<void>>();
+	#unsavedDisposals = new Set<unknown>();
 	#pendingForks = new Set<string>();
 	/**
 	 * Every transcript this process created or held, by SDK identity and resolved file. Discovery
@@ -2323,7 +2324,14 @@ export class DesktopHost {
 		let completion = this.#cleanupRuns.get(candidate);
 		if (!completion) {
 			completion = (async () => {
-				await candidate.sdk.awaitDisposeCompletion();
+				try {
+					await candidate.sdk.awaitDisposeCompletion();
+				} catch (error) {
+					if (!candidate.sdk.canReleaseDependenciesAfterDisposeFailure(error)) throw error;
+					// The bounded caller still rejects. Keep late persistence failures visible at
+					// shutdown even after the factory and its borrowed dependencies have retired.
+					this.#unsavedDisposals.add(error);
+				}
 				await candidate.factory.releaseResources();
 				this.#candidates.delete(candidate);
 			})();
@@ -6035,7 +6043,7 @@ export class DesktopHost {
 		await Promise.all([...this.#cleanupOwners.values()].map(completion => attempt(() => completion)));
 		// Terminal queue observers can require disposal to settle. Join them only after SDK teardown.
 		while (this.#deliveryObservers.size) await Promise.all([...this.#deliveryObservers]);
-		failures.push(...this.#deliveryFailures);
+		failures.push(...this.#deliveryFailures, ...this.#unsavedDisposals);
 		await attempt(() => this.#saving);
 		failures.push(...this.#saveFailures);
 		let authorizationJoined = false;
