@@ -15,6 +15,9 @@ export interface NavigationFixture {
 	requests(): DesktopRequest[];
 	snapshot(): DesktopSnapshot;
 	holdProjectReorder(hold: boolean): void;
+	/** Let a mounted dialog test answer catalog and account requests in a chosen order. */
+	holdProviderRequests(): void;
+	heldProviderRequests(): DesktopRequest[];
 	resolveProjectReorder(ok: boolean): void;
 	seedTranscripts(messageCount: number, sessionCount?: number): void;
 	holdAnimationFrames(hold: boolean): void;
@@ -48,6 +51,7 @@ export function installNavigationFixture(holdBootstrap = false, options: Navigat
 	let serial = 0;
 	let bootstrapId: string | undefined;
 	let holdReorder = false;
+	let heldProviders: DesktopRequest[] | undefined;
 	let heldReorder: DesktopRequest | undefined;
 	const session = (id: string, title: string, status: DesktopSession["status"]): DesktopSession => ({
 		id,
@@ -186,6 +190,10 @@ export function installNavigationFixture(holdBootstrap = false, options: Navigat
 		},
 		emit,
 		requests: () => requests,
+		holdProviderRequests() {
+			heldProviders = [];
+		},
+		heldProviderRequests: () => heldProviders ?? [],
 		authState: () => authState,
 		snapshot: () => snapshot,
 		seedTranscripts(messageCount, sessionCount) {
@@ -261,6 +269,10 @@ export function installNavigationFixture(holdBootstrap = false, options: Navigat
 			if (command !== "engine_request" || !args.request) throw new Error(`Unknown fixture command: ${command}`);
 			const request = args.request;
 			requests.push(request);
+			if (heldProviders && (request.method === "auth.providers" || request.method.startsWith("auth.accounts."))) {
+				heldProviders.push(request);
+				return;
+			}
 			if (request.method === "bootstrap" && holdBootstrap) {
 				bootstrapId = request.id;
 				return;

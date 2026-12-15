@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type {
+	DesktopAuthAccount,
 	DesktopAuthProvider,
 	DesktopAuthState,
 	DesktopMethod,
@@ -112,6 +113,48 @@ async function waitDialogText(page: Page, text: string): Promise<void> {
 		text,
 	);
 }
+
+/** Answers the oldest held `method` request for `provider` (null: none named) once it is sent. */
+async function answer(
+	page: Page,
+	method: DesktopMethod,
+	provider: string | null,
+	outcome: { result: unknown } | { error: string },
+): Promise<void> {
+	await page.waitForFunction(
+		(method, provider) =>
+			window.navigationFixture.heldProviderRequests().some(
+				request => request.method === method && (request.params.provider ?? null) === provider,
+			),
+		{},
+		method,
+		provider,
+	);
+	await page.evaluate(
+		(method, provider, outcome) => {
+			const held = window.navigationFixture.heldProviderRequests();
+			const index = held.findIndex(
+				request => request.method === method && (request.params.provider ?? null) === provider,
+			);
+			const id = held.splice(index, 1)[0]!.id;
+			window.navigationFixture.emit(
+				"error" in outcome
+					? { type: "response", id, ok: false, error: outcome.error }
+					: { type: "response", id, ok: true, result: outcome.result },
+			);
+		},
+		method,
+		provider,
+		outcome,
+	);
+}
+const account = (id: string, label: string): DesktopAuthAccount => ({
+	id,
+	kind: "api_key",
+	label,
+	active: true,
+	removable: true,
+});
 
 suite("Providers dialog in the mounted app", () => {
 	test("the model picker hands over to the dialog, which focuses search and returns focus to the model trigger", async () => {
@@ -265,6 +308,133 @@ suite("Providers dialog in the mounted app", () => {
 				document.querySelector('.provider-group[aria-label="Connected"] .provider-row[data-provider-id="openai"]'),
 			);
 			expect(await page.evaluate(() => document.activeElement?.getAttribute("data-provider-id"))).toBe("openai");
+		} finally {
+			await context.close();
+		}
+	}, 30000);
+
+	const retired = provider("retired", "Retired Cloud", {
+		stored: true,
+		canSignIn: false,
+		canStoreKey: false,
+		removalOnly: true,
+	});
+	/** What the Host answers when the SDK refuses a read: a retired provider with nothing stored is one cause. */
+	const refused = { error: "Authorization operation failed or is no longer available" };
+	const withoutRetired = { result: fixtureProviders };
+
+	test("a retired provider the terminal emptied meanwhile leaves the list after its last app account goes", async () => {
+		const { context, page } = await fixture({ providers: [...fixtureProviders, retired] });
+		try {
+			await openFromModelPicker(page);
+			await page.evaluate(() => window.navigationFixture.holdProviderRequests());
+			await page.click('.provider-row[data-provider-id="retired"]');
+			await answer(page, "auth.accounts.list", "retired", {
+				result: [account("app-key", "App key"), account("terminal-key", "Terminal key")],
+			});
+			await (await page.waitForSelector('button[aria-label="Remove App key"]'))?.click();
+			await clickInDialog(page, "Remove account");
+			// The terminal removed the other account meanwhile, so this removal leaves nothing stored.
+			await answer(page, "auth.accounts.remove", "retired", {
+				result: { provider: "retired", accountId: "app-key", removed: true, catalogRefreshed: false },
+			});
+			await answer(page, "auth.providers", null, { error: "Catalog refresh failed" });
+			await answer(page, "auth.accounts.list", "retired", refused);
+			// The refusal is checked against the catalog, which no longer lists the provider.
+			await answer(page, "auth.providers", null, withoutRetired);
+			await waitDialogText(page, "Removed App key.");
+			expect(await page.$('dialog.providers-dialog [role="alert"]')).toBeNull();
+			expect(await page.$('button[aria-label="Remove Terminal key"]')).toBeNull();
+			await page.click(".provider-back");
+			await page.waitForSelector('.provider-row[data-provider-id="openai"]');
+			expect(await page.$('.provider-row[data-provider-id="retired"]')).toBeNull();
+		} finally {
+			await context.close();
+		}
+	}, 30000);
+
+	test("a failed read of a retired provider the catalog still lists says so and keeps its row", async () => {
+		const { context, page } = await fixture({ providers: [...fixtureProviders, retired] });
+		try {
+			await openFromModelPicker(page);
+			await page.evaluate(() => window.navigationFixture.holdProviderRequests());
+			await page.click('.provider-row[data-provider-id="retired"]');
+			await answer(page, "auth.accounts.list", "retired", refused);
+			await answer(page, "auth.providers", null, { result: [...fixtureProviders, retired] });
+			await page.waitForSelector('dialog.providers-dialog [role="alert"]');
+			await page.click(".provider-back");
+			await page.waitForSelector('.provider-row[data-provider-id="retired"]');
+		} finally {
+			await context.close();
+		}
+	}, 30000);
+
+	test("reopening a retired provider while its last account is being removed shows no refusal", async () => {
+		const { context, page } = await fixture({ providers: [...fixtureProviders, retired] });
+		try {
+			await openFromModelPicker(page);
+			await page.evaluate(() => window.navigationFixture.holdProviderRequests());
+			await page.click('.provider-row[data-provider-id="retired"]');
+			await answer(page, "auth.accounts.list", "retired", { result: [account("retired-key", "Retired key")] });
+			await (await page.waitForSelector('button[aria-label="Remove Retired key"]'))?.click();
+			await clickInDialog(page, "Remove account");
+			await waitDialogText(page, "Removing…");
+			await page.click(".provider-back");
+			await (await page.waitForSelector('.provider-row[data-provider-id="retired"]'))?.click();
+			// The SDK deleted the account before it answered the removal: the new read is refused.
+			await answer(page, "auth.accounts.list", "retired", refused);
+			await answer(page, "auth.providers", null, withoutRetired);
+			await answer(page, "auth.accounts.remove", "retired", {
+				result: { provider: "retired", accountId: "retired-key", removed: true, catalogRefreshed: true },
+			});
+			await waitDialogText(page, "Removed Retired key.");
+			expect(await page.$('dialog.providers-dialog [role="alert"]')).toBeNull();
+			await page.click(".provider-back");
+			await page.waitForSelector('.provider-row[data-provider-id="openai"]');
+			expect(await page.$('.provider-row[data-provider-id="retired"]')).toBeNull();
+		} finally {
+			await context.close();
+		}
+	}, 30000);
+
+	test("a removal that finishes after the user opened another provider leaves that provider's accounts read alone", async () => {
+		const stored = { stored: true, configured: true, canSignIn: false };
+		const alpha = provider("alpha", "Alpha Cloud", { ...retired, id: "alpha", name: "Alpha Cloud" });
+		const beta = provider("beta", "Beta Cloud", stored);
+		const { context, page } = await fixture({ providers: [...fixtureProviders, alpha, beta] });
+		try {
+			await openFromModelPicker(page);
+			await page.evaluate(() => window.navigationFixture.holdProviderRequests());
+			await page.click('.provider-row[data-provider-id="alpha"]');
+			await answer(page, "auth.accounts.list", "alpha", { result: [account("alpha-key", "Alpha key")] });
+			await (await page.waitForSelector('button[aria-label="Remove Alpha key"]'))?.click();
+			await clickInDialog(page, "Remove account");
+			await waitDialogText(page, "Removing…");
+			await page.click(".provider-back");
+			await (await page.waitForSelector('.provider-row[data-provider-id="beta"]'))?.click();
+			await waitDialogText(page, "Loading accounts…");
+			await answer(page, "auth.accounts.remove", "alpha", {
+				result: { provider: "alpha", accountId: "alpha-key", removed: true, catalogRefreshed: true },
+			});
+			// The catalog read after the removal fails; Beta's read, sent before, still counts.
+			await answer(page, "auth.providers", null, { error: "Catalog refresh failed" });
+			expect(await sent(page, "auth.accounts.list")).toEqual([{ provider: "alpha" }, { provider: "beta" }]);
+			await answer(page, "auth.accounts.list", "beta", { result: [account("beta-key", "Beta key")] });
+			await waitDialogText(page, "Beta key");
+			expect(await page.$('dialog.providers-dialog [role="alert"]')).toBeNull();
+			// Nothing has said Alpha is gone yet. Opening it settles that: its read is refused and the
+			// catalog, read again, no longer lists it.
+			await page.click(".provider-back");
+			await (await page.waitForSelector('.provider-row[data-provider-id="alpha"]'))?.click();
+			await answer(page, "auth.accounts.list", "alpha", refused);
+			await answer(page, "auth.providers", null, { result: [...fixtureProviders, beta] });
+			await page.waitForFunction(
+				() => !document.querySelector("dialog.providers-dialog[open]")?.textContent?.includes("Loading accounts…"),
+			);
+			expect(await page.$('dialog.providers-dialog [role="alert"]')).toBeNull();
+			await page.click(".provider-back");
+			await page.waitForSelector('.provider-row[data-provider-id="beta"]');
+			expect(await page.$('.provider-row[data-provider-id="alpha"]')).toBeNull();
 		} finally {
 			await context.close();
 		}

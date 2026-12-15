@@ -98,6 +98,9 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 	const [error, setError] = useState("");
 	const [keyState, setKeyState] = useState<ProviderKeyState | null>(null);
 	const [selected, setSelected] = useState<string | null>(null);
+	/** The provider open now, for a removal that settles after the user moved around. */
+	const shownProvider = useRef(selected);
+	shownProvider.current = selected;
 	const [tool, setTool] = useState<ProviderTool | null>(null);
 	const [accounts, setAccounts] = useState<ProviderAccountsState | null>(null);
 	const [endpoint, setEndpoint] = useState<ProviderEndpointState | null>(null);
@@ -123,7 +126,7 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 	const resumed = useRef(false);
 	const providerReads = useRef(0);
 	/** The latest accounts read; an answer from an earlier one is dropped. */
-	const accountReads = useRef(0);
+	const accountRead = useRef<{ provider: string } | null>(null);
 	/** What the provider list was last read for: model counts and settled-flow revision. */
 	const readFor = useRef("");
 	const readKey = useRef("");
@@ -234,11 +237,12 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 
 	// The open provider's accounts, re-read after anything that may have changed them.
 	const accountsFor = ready && connected && selectedProvider?.stored ? selectedProvider.id : null;
+	const removalOnly = selectedProvider?.removalOnly === true;
 	useEffect(() => {
 		if (!accountsFor) {
 			// A read still in flight is for a provider with nothing stored any more: its answer, a
 			// refusal once the provider has left the list, must not land.
-			accountReads.current++;
+			accountRead.current = null;
 			// Removing the last account leaves nothing stored; its result stays until the user moves on.
 			setAccounts(previous =>
 				previous?.removed && previous.provider === selected
@@ -248,7 +252,8 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 			return;
 		}
 		const scope = generation.current;
-		const read = ++accountReads.current;
+		const read = { provider: accountsFor };
+		accountRead.current = read;
 		setAccounts(previous => ({
 			provider: accountsFor,
 			status: "loading",
@@ -258,7 +263,7 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 		void request<DesktopAuthAccount[]>("auth.accounts.list", { provider: accountsFor }).then(
 			list => {
 				// Only the latest read lands: an older list must not bring back a row removed since.
-				if (generation.current !== scope || read !== accountReads.current) return;
+				if (generation.current !== scope || read !== accountRead.current) return;
 				setAccounts(previous =>
 					previous?.provider === accountsFor
 						? { ...previous, status: "ready", accounts: Array.isArray(list) ? list : [], error: undefined }
@@ -266,20 +271,36 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 				);
 			},
 			failure => {
-				if (generation.current !== scope || read !== accountReads.current) return;
-				setAccounts(previous =>
-					previous?.provider === accountsFor
-						? {
-								...previous,
-								status: "error",
-								error: failureText(failure, nameOf(accountsFor), t("providers.requestFailed")),
-								unavailable: unavailable(failure),
-							}
-						: previous,
-				);
+				if (generation.current !== scope || read !== accountRead.current) return;
+				const showError = () => {
+					if (generation.current !== scope || read !== accountRead.current) return;
+					setAccounts(previous =>
+						previous?.provider === accountsFor
+							? {
+									...previous,
+									status: "error",
+									error: failureText(failure, nameOf(accountsFor), t("providers.requestFailed")),
+									unavailable: unavailable(failure),
+								}
+							: previous,
+					);
+				};
+				if (!removalOnly) return showError();
+				// The SDK refuses to list a retired provider once nothing is stored under it (removed here
+				// or in the terminal). Only the catalog can say that is why: if it no longer lists the
+				// provider, the row leaves with it and there is nothing to report.
+				const catalogRead = ++providerReads.current;
+				void request<DesktopAuthProvider[]>("auth.providers").then(list => {
+					if (generation.current !== scope) return;
+					const stored = list.some(item => item.id === accountsFor && item.stored);
+					// Read after the refusal, its answer on this provider holds even if a later read is pending.
+					if (catalogRead === providerReads.current) setProviders(list);
+					else if (!stored) setProviders(current => current.filter(item => item.id !== accountsFor));
+					if (stored) showError();
+				}, showError);
 			},
 		);
-	}, [accountsFor, accountsRevision, selected]);
+	}, [accountsFor, accountsRevision, selected, removalOnly]);
 
 	// The open provider's endpoint values, read when its detail opens.
 	const endpointFor =
@@ -384,11 +405,16 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 		const outcome = await exclusive(() =>
 			request<DesktopAccountRemoveResult>("auth.accounts.remove", { provider, accountId: account.id }),
 		);
-		// A list read before this removal answered is out of date; it is dropped, and the re-read
-		// below replaces it.
-		if (outcome && "value" in outcome) accountReads.current += 1;
+		// The user can open another provider while the removal is in flight. Leave its read alone.
+		const refreshAccounts = accountRead.current?.provider === provider;
+		if (outcome && "value" in outcome && refreshAccounts) accountRead.current = null;
 		setAccounts(previous => {
-			if (previous?.provider !== provider) return previous;
+			if (previous?.provider !== provider) {
+				// Reopened meanwhile, and a read already showed nothing is stored: still say what went.
+				return !previous && outcome && "value" in outcome && shownProvider.current === provider
+					? { provider, status: "ready", accounts: [], removed: { label: account.label } }
+					: previous;
+			}
 			const { removing: _, ...rest } = previous;
 			if (!outcome) return rest;
 			if ("failure" in outcome) {
@@ -404,14 +430,17 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 			}
 			return {
 				...rest,
+				status: "ready",
 				error: undefined,
 				accounts: rest.accounts.filter(item => item.id !== account.id),
 				removed: { label: account.label },
 			};
 		});
 		if (outcome && "value" in outcome) {
+			// A catalog read sent before the removal must not bring its row back.
+			providerReads.current++;
 			setProvidersRevision(value => value + 1);
-			setAccountsRevision(value => value + 1);
+			if (refreshAccounts) setAccountsRevision(value => value + 1);
 		}
 	}
 
