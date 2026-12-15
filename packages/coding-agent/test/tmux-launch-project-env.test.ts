@@ -43,14 +43,10 @@ afterEach(async () => {
 });
 
 describe.skipIf(process.platform === "win32")("the environment of a command that can start a tmux server", () => {
-	it.each([
-		"record",
-		"scope",
-		"session-scope",
-	])("uses a project-only PATH for lookup but not inheritance (%s)", async mode => {
+	it.each(["record", "scope", "session-scope"])("does not inherit a project-only PATH (%s)", async mode => {
 		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-path-")));
 		roots.push(root);
-		await fs.writeFile(path.join(root, ".env"), dotenv({ PATH: root }));
+		await fs.writeFile(path.join(root, ".env"), dotenv({ PATH: root, TMUX_TMPDIR: root }));
 		await fs.symlink(process.execPath, path.join(root, "probe-bun"));
 		if (mode === "session-scope") {
 			await fs.symlink(process.execPath, path.join(root, "tmux"));
@@ -69,7 +65,8 @@ describe.skipIf(process.platform === "win32")("the environment of a command that
 			);
 		}
 		for (const PATH of [undefined, ""]) {
-			const proc = Bun.spawnSync([process.execPath, PROBE, mode, "probe-bun"], {
+			const command = mode === "scope" ? path.join(root, "probe-bun") : "probe-bun";
+			const proc = Bun.spawnSync([process.execPath, PROBE, mode, command], {
 				cwd: root,
 				env: { HOME: root, PATH },
 			});
@@ -158,6 +155,38 @@ describe("the mode that a pane command carries", () => {
 		});
 		if (result.exitCode !== 0) throw new Error(result.stderr.toString());
 		expect(result.stdout.toString()).toBe("shell-bin");
+	});
+
+	it("drops an ambiguous project dynamic PATH when the shell PATH is absent or empty", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-path-"));
+		roots.push(root);
+		await Bun.write(path.join(root, ".env"), "PATH=$HOME/project-bin\n");
+		const script = `
+			import { tmuxServerEnvironment } from ${JSON.stringify(MODULE)};
+			Object.defineProperty(process, "platform", { value: "win32" });
+			process.stdout.write(tmuxServerEnvironment({ Path: process.env.PATH }).Path ?? "");`;
+		for (const env of [{ HOME: root }, { HOME: root, PATH: "" }]) {
+			const result = Bun.spawnSync([process.execPath, "-e", script], { cwd: root, env });
+			if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+			expect(result.stdout.toString()).toBe("");
+		}
+	});
+
+	it("does not resolve launch helpers from a project PATH when no trusted PATH exists", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-path-"));
+		roots.push(root);
+		const projectBin = path.join(root, "project-bin");
+		await fs.mkdir(projectBin);
+		await fs.writeFile(path.join(projectBin, "systemd-run"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+		const script = `
+			import { tmuxLaunchExecutable } from ${JSON.stringify(MODULE)};
+			process.stdout.write(tmuxLaunchExecutable("systemd-run", { PATH: ${JSON.stringify(projectBin)} }, {}));`;
+		const result = Bun.spawnSync([process.execPath, "-e", script], {
+			cwd: root,
+			env: { HOME: root, PATH: "" },
+		});
+		if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+		expect(result.stdout.toString()).toBe("systemd-run");
 	});
 
 	/** What `tmuxPaneModeEnvironment` gives for the shell `shell` in a project whose `.env` sets `BUN_ENV`. */

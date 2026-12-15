@@ -9,6 +9,7 @@
 // First: everything below may load `.env` files.
 
 import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import { $credentialEnv } from "@gajae-code/utils/env";
 import { gjcChildInheritedEnv } from "@gajae-code/utils/shell-config";
 import { parseArgs } from "../../src/cli/args";
@@ -48,7 +49,9 @@ if (args[0] === MANAGED_OWNER_SUPERVISOR_ARG) {
 		},
 		execute: (plan, deps) => {
 			if (!plan.ok || plan.execution.mode !== "scoped") throw new Error("Expected scoped creation");
-			const result = deps.spawn(plan.execution.argv, plan.execution.stdin_line);
+			const argv = [...plan.execution.argv];
+			if (argv[0] === "systemd-run") argv[0] = path.join(process.cwd(), "systemd-run");
+			const result = deps.spawn(argv, plan.execution.stdin_line);
 			if (!result.stdout) throw new Error(result.stderr ?? "Missing scoped environment");
 			process.stdout.write(result.stdout);
 			process.exit(result.exitCode ?? 1);

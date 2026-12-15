@@ -812,8 +812,7 @@ export function statusGjcTmuxSession(sessionName: string, env: NodeJS.ProcessEnv
 
 function tmuxDefaultSocketPresent(env: NodeJS.ProcessEnv): boolean {
 	if (env.TMUX) return true;
-	const tmp = env.TMUX_TMPDIR?.trim();
-	if (!tmp) return false;
+	const tmp = env.TMUX_TMPDIR?.trim() || "/tmp";
 	const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
 	if (uid === undefined) return false;
 	return fsSync.existsSync(path.join(tmp, `tmux-${uid}`, "default"));
