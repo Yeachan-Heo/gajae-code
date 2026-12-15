@@ -66,6 +66,31 @@ for (const route of ["steer", "followUp"] as const) {
 	});
 }
 
+test("interrupt reports exactly the awaited results discarded before idle delivery", async () => {
+	const h = await awaitedJobSession();
+	try {
+		await h.session.prompt("launch");
+		h.complete();
+		await h.job().promise;
+		for (let i = 0; i < 50 && !h.session.yieldQueue.has("async-result"); i++) await Bun.sleep(1);
+		expect(h.session.yieldQueue.has("async-result")).toBe(true);
+		expect(h.session.isStreaming).toBe(false);
+		h.session.yieldQueue.enqueue("async-result", { job: { id: "ordinary" }, result: "OTHER" });
+		await Promise.all([h.session.abort({ cause: "user_interrupt" }), h.session.abort()]);
+		expect(h.session.yieldQueue.has("async-result")).toBe(false);
+		expect(h.events.filter(e => e.type === "notice" && e.source === "awaited-jobs")).toEqual([
+			{
+				type: "notice",
+				source: "awaited-jobs",
+				level: "warning",
+				message: `Stop discarded queued results for awaited jobs: ${h.job().id}.`,
+			},
+		]);
+	} finally {
+		await h.dispose();
+	}
+});
+
 test("switch commits while predecessor awaited output is formatting", async () => {
 	const h = await awaitedJobSession();
 	const manager = h.session.sessionManager;

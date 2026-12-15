@@ -130,6 +130,7 @@ export type ProviderSetupErrorCode =
 	| "credential_rebind_required"
 	| "unsupported_endpoint"
 	| "busy"
+	| "settings_locked"
 	| "unavailable"
 	| "resource_gone"
 	| "provider_setup_failed";
@@ -426,7 +427,7 @@ export class ProviderSetupControls {
 			if (error instanceof FileLockAcquireError) {
 				if (isPersistentLockFailure(error)) {
 					throw new ProviderSetupError(
-						"unavailable",
+						"settings_locked",
 						"Model settings are locked by a process that didn't finish; retrying won't help until that lock is cleaned up.",
 					);
 				}
@@ -663,7 +664,7 @@ export class ProviderSetupControls {
 	 * would let a cached row from its previous endpoint, or a failed earlier probe still inside its
 	 * retry backoff, stand in for the new endpoint; a fresh fetch also rewrites that shared cache row.
 	 */
-	async #refresh(provider: string, commit: CommitReload): Promise<CatalogOutcome> {
+	async #refresh(provider: string, commit: CommitReload, needsKey = false): Promise<CatalogOutcome> {
 		if (!this.#current()) return { catalogRefreshed: false, catalogStatus: "unreachable" };
 		const registry = this.#session.modelRegistry;
 		try {
@@ -680,6 +681,7 @@ export class ProviderSetupControls {
 		// bundled descriptor keep no state: only a fetch from the configured endpoint is a refresh, as
 		// bundled entries or a stale cached catalog would list models after a failed one too.
 		const state = registry.getProviderDiscoveryState(provider);
+		if (needsKey && state?.status === "idle") return { catalogRefreshed: false, catalogStatus: "unauthenticated" };
 		const catalogStatus = state ? DISCOVERY_CATALOG_STATUS[state.status] : this.#descriptorCatalogStatus(provider);
 		return catalogStatus ? { catalogRefreshed: false, catalogStatus } : { catalogRefreshed: true };
 	}
@@ -933,6 +935,7 @@ export class ProviderSetupControls {
 		this.#assertCurrent();
 		let refuseMove: (() => void) | undefined;
 		let recheckKeyless: (() => void) | undefined;
+		let needsKey = false;
 		const commit = this.#reloadAtCommit();
 		// The service signal aborts on retirement: nothing is written once the lock is held after that.
 		await updateModelsConfigProvider(
@@ -1006,6 +1009,7 @@ export class ProviderSetupControls {
 						// A key is stored for the address in effect, so none can exist for an address not
 						// saved yet. The entry is saved needing a key: without `auth: none` nothing is
 						// requested there until a key resolves for it, and a stored one binds to this address.
+						needsKey = true;
 						if (next.auth === "none") delete next.auth;
 					} else next.auth ??= "none";
 					if (next.auth === "none") {
@@ -1038,7 +1042,7 @@ export class ProviderSetupControls {
 			provider,
 			saved: true,
 			...(shadowed ? { shadowedBy: "env" } : {}),
-			...(await this.#refresh(provider, commit)),
+			...(await this.#refresh(provider, commit, needsKey)),
 		};
 	}
 

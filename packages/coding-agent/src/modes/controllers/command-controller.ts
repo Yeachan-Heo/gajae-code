@@ -23,6 +23,12 @@ import {
 	runFreshAudit,
 } from "../../fresh-audit/audit";
 import { FRESH_AUDIT_ENTRY_TYPE, type FreshAuditEntryData } from "../../fresh-audit/evidence";
+import { type RestartFromAuditResult, renderRestartReport, restartFromAuditWithOwner } from "../../fresh-audit/restart";
+import {
+	captureFreshAuditTransitionIdentity,
+	type FreshAuditTransitionIdentity,
+	matchesFreshAuditTransitionIdentity,
+} from "../../fresh-audit/seed-transition";
 import type { HindsightApi, HindsightSessionState } from "../../hindsight";
 import { BashExecutionComponent } from "../../modes/components/bash-execution";
 import { BorderedLoader } from "../../modes/components/bordered-loader";
@@ -1255,9 +1261,14 @@ export class CommandController {
 		}
 	}
 
-	async #runNewSessionFlow(options?: NewSessionOptions, label: string = "New session started"): Promise<boolean> {
-		if (!(await this.ctx.session.newSession(options))) return false;
-		if (this.ctx.isStopped?.()) return false;
+	async #runNewSessionFlow(
+		options?: NewSessionOptions,
+		label: string | null = "New session started",
+		start: () => Promise<boolean> = () => this.ctx.session.newSession(options),
+		ownsView?: () => boolean,
+	): Promise<boolean> {
+		if (!(await start())) return false;
+		if (this.ctx.isStopped?.() || ownsView?.() === false) return false;
 		clearInteractiveActivityLoaders(this.ctx);
 
 		stopInteractiveActivityIndicator(this.ctx, { foregroundSettled: true });
@@ -1280,9 +1291,11 @@ export class CommandController {
 		this.ctx.streamingMessage = undefined;
 		this.ctx.pendingTools.clear();
 
-		this.ctx.chatContainer.addChild(new Text(`${theme.fg("accent", `${theme.status.success} ${label}`)}`, 1, 0));
+		if (label !== null) {
+			this.ctx.chatContainer.addChild(new Text(`${theme.fg("accent", `${theme.status.success} ${label}`)}`, 1, 0));
+		}
 		await this.ctx.reloadTodos();
-		if (this.ctx.isStopped?.()) return false;
+		if (this.ctx.isStopped?.() || ownsView?.() === false) return false;
 		this.ctx.ui.requestRender();
 		return true;
 	}
@@ -1747,7 +1760,10 @@ export class CommandController {
 		}
 	}
 
-	async handleFreshAuditCommand(args: string): Promise<void> {
+	async handleFreshAuditCommand(
+		args: string,
+		captureSessionSwitchCleanup?: () => (kind: "successor" | "rollback") => void,
+	): Promise<void> {
 		const parsed = parseFreshAuditArgs(args);
 		if (parsed.kind === "error") {
 			this.ctx.showError(parsed.message);
@@ -1772,6 +1788,7 @@ export class CommandController {
 			cancelAudit,
 		);
 
+		const sourceIdentity = captureFreshAuditTransitionIdentity(session.sessionManager);
 		let audit: FreshAuditResult;
 		try {
 			audit = await runFreshAudit(session, {
@@ -1796,11 +1813,28 @@ export class CommandController {
 		const markdown = renderFreshAuditMarkdown(audit);
 		showMarkdownPanel(this.ctx, "Fresh audit", markdown);
 		const shareOption = "Share the audit with the agent";
+		const restartOption = "Restart from audit (new clean session)";
+		const canRestart =
+			Boolean(session.sessionFile) &&
+			audit.record.verdict.verdict !== "INSUFFICIENT_EVIDENCE" &&
+			session.sessionManager.getAuditRecoveryCaptureLimit() === undefined;
 		const choice = await this.ctx.showHookSelector(`Fresh audit verdict: ${audit.record.verdict.verdict}`, [
 			shareOption,
+			...(canRestart ? [restartOption] : []),
 			"Continue without sharing",
 		]);
 		if (this.ctx.isStopped?.()) return;
+		if (
+			(choice === restartOption || choice === shareOption) &&
+			(this.ctx.session !== session || !matchesFreshAuditTransitionIdentity(session.sessionManager, sourceIdentity))
+		) {
+			this.ctx.showWarning("The audited session is no longer active. The selection was not applied.");
+			return;
+		}
+		if (canRestart && choice === restartOption) {
+			await this.#restartFromAudit(session, audit, sourceIdentity, captureSessionSwitchCleanup);
+			return;
+		}
 		if (choice === shareOption) {
 			const onBranch =
 				this.ctx.session === session &&
@@ -1863,6 +1897,107 @@ export class CommandController {
 			}
 		}
 		this.ctx.showStatus(`Fresh audit saved to ${audit.artifact}.`);
+	}
+
+	async #restartFromAudit(
+		session: InteractiveModeContext["session"],
+		audit: FreshAuditResult,
+		sourceIdentity: FreshAuditTransitionIdentity,
+		captureSessionSwitchCleanup?: () => (kind: "successor" | "rollback") => void,
+	): Promise<void> {
+		const manager = session.sessionManager;
+		const isCurrent = (identity: FreshAuditTransitionIdentity) =>
+			this.ctx.session === session &&
+			session.sessionManager === manager &&
+			matchesFreshAuditTransitionIdentity(manager, identity);
+		const isCurrentSource = () => isCurrent(sourceIdentity);
+		if (!isCurrentSource()) {
+			this.ctx.showWarning("Restart from audit failed: the audited session is no longer active.");
+			return;
+		}
+		let cleanupPreviousSessionUi: ((kind: "successor" | "rollback") => void) | undefined;
+		let cleanupBeforeResume: typeof cleanupPreviousSessionUi;
+		let cleanupFailure: string | undefined;
+		let owned: { kind: "successor" | "rollback"; identity: FreshAuditTransitionIdentity } | undefined;
+		const ownsSuccessor = () => owned?.kind === "successor" && isCurrent(owned.identity);
+		let result: RestartFromAuditResult | undefined;
+		let failure: string | undefined;
+		const switched = await this.#runNewSessionFlow(
+			undefined,
+			null,
+			async () => {
+				try {
+					result = await restartFromAuditWithOwner(session, audit.record, audit.artifact, (kind, identity) => {
+						if (!isCurrent(identity)) return;
+						// The failed successor can register more UI during before-resume.
+						// Use that wider snapshot only if the rollback actually commits.
+						if (kind === "beforeRollback") {
+							if (!ownsSuccessor() || this.ctx.isStopped?.()) return;
+							cleanupBeforeResume = captureSessionSwitchCleanup?.();
+							// The predecessor is already retired. Drop only its captured UI now,
+							// while ownership is certain, even if restoring either session fails.
+							try {
+								cleanupPreviousSessionUi?.("rollback");
+							} catch (error) {
+								cleanupFailure = operatorErrorMessage(error, "Previous session UI cleanup failed.");
+							}
+							return;
+						}
+						owned = { kind: kind === "sourceCommitted" ? "rollback" : "successor", identity };
+						// Include registrations from before-switch hooks, but never the resumed UI.
+						if (kind === "successor") cleanupPreviousSessionUi = captureSessionSwitchCleanup?.();
+					});
+				} catch (error) {
+					const message = error instanceof Error ? error.message : String(error);
+					failure = `Restart from audit failed: ${operatorErrorMessage(error, message)}`;
+					if (cleanupFailure) failure += ` Previous session UI cleanup also failed: ${cleanupFailure}`;
+				}
+				// Retire the captured UI and rebuild even after a failed seed if our successor stayed open.
+				if (this.ctx.isStopped?.() || !owned || !isCurrent(owned.identity)) return false;
+				try {
+					const cleanup = owned.kind === "rollback" ? cleanupBeforeResume : cleanupPreviousSessionUi;
+					cleanup?.(owned.kind);
+				} catch (error) {
+					const message = error instanceof Error ? error.message : String(error);
+					const reason = operatorErrorMessage(error, message);
+					failure = failure
+						? `${failure} Previous session UI cleanup also failed: ${reason}`
+						: `Restarted from audit, but previous session UI cleanup failed: ${reason}`;
+				}
+				// A resumed source already owns its UI. Do not run the new-session reset.
+				return ownsSuccessor();
+			},
+			ownsSuccessor,
+		);
+		if (this.ctx.isStopped?.()) return;
+		if (failure) {
+			const onSuccessor = ownsSuccessor();
+			// Report the error after rebuilding, since rebuilding clears the chat.
+			if (switched && onSuccessor) this.ctx.rebuildChatFromMessages("replace-identity");
+			// showError resets pending input, which may now belong to another session.
+			if (onSuccessor || isCurrentSource()) this.ctx.showError(failure);
+			else this.ctx.showWarning(failure);
+			return;
+		}
+		if (!result) {
+			this.ctx.showStatus(
+				isCurrentSource()
+					? "Restart from audit cancelled; current session is unchanged."
+					: "Restart from audit cancelled.",
+			);
+			return;
+		}
+		if (!ownsSuccessor()) {
+			this.ctx.showStatus(`Restarted from audit in session ${result.sessionId}.`);
+			return;
+		}
+		if (!switched) return;
+		this.ctx.rebuildChatFromMessages("replace-identity");
+		this.ctx.chatContainer.addChild(new Spacer(1));
+		this.ctx.chatContainer.addChild(
+			new Text(theme.fg("accent", `${theme.status.success} ${renderRestartReport(result)}`), 1, 1),
+		);
+		this.ctx.ui.requestRender();
 	}
 
 	async handleContributionPrepCommand(customInstructions?: string): Promise<void> {
