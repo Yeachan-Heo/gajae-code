@@ -21594,16 +21594,31 @@ export class AgentSession {
 	 * on a shared manager and interfering with later delivery teardown (Codex
 	 * review P2 on #5088).
 	 */
-	#drainTerminalOwnedYieldEntries(): void {
-		this.yieldQueue.clear((kind, entries) => this.#releaseDroppedYieldEntries(kind, entries));
+	#drainTerminalOwnedYieldEntries(reportDiscard = false): void {
+		const discarded = reportDiscard ? new Set<string>() : undefined;
+		this.yieldQueue.clear((kind, entries) => this.#releaseDroppedYieldEntries(kind, entries, discarded));
+		if (discarded?.size) {
+			this.emitNotice(
+				"warning",
+				`Stop discarded queued results for awaited jobs: ${[...discarded].join(", ")}.`,
+				"awaited-jobs",
+			);
+		}
 	}
 
-	#releaseDroppedYieldEntries(kind: string, entries: readonly unknown[]): void {
+	#releaseDroppedYieldEntries(kind: string, entries: readonly unknown[], discarded?: Set<string>): void {
 		if (kind !== "async-result") return;
 		const ownedManager = this.#ownedAsyncJobManager;
 		for (const entry of entries) {
 			if (typeof entry !== "object" || entry === null) continue;
-			const record = entry as { generation?: unknown; ownedCompletion?: unknown };
+			const record = entry as {
+				generation?: unknown;
+				ownedCompletion?: unknown;
+				job?: { awaited?: unknown; id?: unknown };
+			};
+			if (discarded && record.job?.awaited === true && typeof record.job.id === "string") {
+				discarded.add(record.job.id);
+			}
 			if (typeof record.generation === "string" && record.generation !== "") {
 				const envelope = isOwnedCompletionEnvelope(record.ownedCompletion) ? record.ownedCompletion : undefined;
 				const endpointId = envelope?.registration.endpointId;
@@ -23197,6 +23212,7 @@ export class AgentSession {
 		// still creates a cancellation fence, so a prompt admitted between the two
 		// aborts is refused rather than started after the shared unwind resolves.
 		this.#abortAdmissionEpoch++;
+		const reportDiscard = !options?.silent && (!options?.cause || options.cause === "user_interrupt");
 		if (this.#abortUnwind) {
 			// The shared unwind already ran `#abortOptions` for the FIRST abort, so this
 			// abort must still apply the effects that are specific to its own request.
@@ -23209,7 +23225,7 @@ export class AgentSession {
 			this.#promptPreflightAbortController.abort();
 			this.#promptPreflightAbortController = new AbortController();
 			this.#dropUndeliveredTtsrReminders();
-			this.#drainTerminalOwnedYieldEntries();
+			this.#drainTerminalOwnedYieldEntries(reportDiscard);
 			if (options?.preserveCompaction !== true) this.abortCompaction();
 			const overlappingPostPromptDrain = this.#cancelPostPromptTasks();
 			// Abort visibility is per-request: a later real abort must not inherit an
@@ -23258,7 +23274,7 @@ export class AgentSession {
 						? { kind: "rearm" }
 						: { kind: "drop" };
 			}
-			this.#drainTerminalOwnedYieldEntries();
+			this.#drainTerminalOwnedYieldEntries(reportDiscard);
 			const postPromptDrain = this.#cancelPostPromptTasks();
 			const managedLogicalRunId =
 				this.#defaultFallbackChain().chain.entries.length > 1 ? this.agent.currentManagedLogicalRunId : undefined;
