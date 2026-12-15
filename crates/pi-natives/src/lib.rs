@@ -292,7 +292,8 @@ pub const fn pi_natives_version_sentinel() {}
 #[napi(js_name = "__piNativesPublishOutcomeV1")]
 pub const fn pi_natives_publish_outcome_sentinel() {}
 
-/// Distinguishes mark-before-remove pruning from the same-signature one-pass API.
+/// Distinguishes mark-before-remove pruning from the same-signature one-pass
+/// API.
 #[napi(js_name = "__piNativesTwoPassPruneV1")]
 pub const fn pi_natives_two_pass_prune_sentinel() {}
 
