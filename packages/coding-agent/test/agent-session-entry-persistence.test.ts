@@ -189,6 +189,27 @@ describe("AgentSession dispose after a refused first publication", () => {
 		}
 	});
 
+	it("withholds release if the agent never acknowledged idle before forced recovery", async () => {
+		const f = await fixture();
+		const replace = await refuseFirstPublication(f);
+		const idle = Promise.withResolvers<void>();
+		const wait = vi.spyOn(f.session.agent, "waitForIdle").mockReturnValue(idle.promise);
+		try {
+			f.session.setDisposeTimeoutForTests(0);
+			const failure = await captureRejection(f.session.awaitDisposeCompletion());
+			forgetDisposedSession(f.session);
+			expect(wait).toHaveBeenCalled();
+			const outcome = await f.manager.closeStrict();
+			if (outcome.kind !== "close_unknown") throw new Error("Expected a refused publication");
+			expect(f.manager.isReleasedRewriteFailure(outcome.error)).toBe(true);
+			expect(f.session.canReleaseDependenciesAfterDisposeFailure(failure)).toBe(false);
+		} finally {
+			idle.resolve();
+			wait.mockRestore();
+			replace.mockRestore();
+		}
+	});
+
 	it("refuses release for an ordinary close_unknown disposal failure", async () => {
 		const f = await fixture();
 		f.manager.appendMessage({ role: "user", content: "ordinary", timestamp: 1 });

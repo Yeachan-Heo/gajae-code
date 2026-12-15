@@ -14725,6 +14725,8 @@ export class AgentSession {
 		}
 		if (disposeFailures.length > 0) {
 			const released =
+				disposeIdleSettled &&
+				pythonExecutionsSettled &&
 				disposeFailures.length === 1 &&
 				criticalDisposeError !== undefined &&
 				this.sessionManager.isReleasedRewriteFailure(criticalDisposeError);
