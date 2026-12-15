@@ -8233,12 +8233,27 @@ export class ModelRegistry {
 		}
 	}
 
-	/** Check credential availability without resolving keys or refreshing OAuth tokens. */
-	hasUsableAuthForProvider(provider: string, sessionId?: string): boolean {
-		this.#refreshRotatingConfigApiKey(provider);
+	/**
+	 * Check credential availability without resolving keys or refreshing OAuth tokens. With
+	 * `destination`, a stored credential counts only when it applies to that address.
+	 */
+	hasUsableAuthForProvider(
+		provider: string,
+		sessionId?: string,
+		destination?: { baseUrl: string | undefined },
+	): boolean {
+		// Profile reads must observe rotation without installing or removing an override.
+		if (!destination) this.#refreshRotatingConfigApiKey(provider);
+		const envName = this.#runtimeProviderApiKeys.has(provider)
+			? this.#runtimeProviderApiKeyEnvNames.get(provider)
+			: this.#customProviderApiKeyEnvNames.get(provider);
 		return this.authStorage.hasUsableAuth(provider, {
 			owner: this.#authStorageConfigOwner,
 			sessionId,
+			...(destination && envName && !this.authStorage.hasAnyCredentialPin(provider)
+				? { configOverridePresent: $rotatingCredentialEnv(envName) !== undefined }
+				: {}),
+			...(destination ? { baseUrl: destination.baseUrl } : {}),
 		});
 	}
 

@@ -3,9 +3,10 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
-import { Effort, type Model } from "@gajae-code/ai";
+import { bindCredentialToOrigin, Effort, type Model } from "@gajae-code/ai";
 import { YAML } from "bun";
 import * as atomicYamlPatch from "../src/config/atomic-yaml-patch";
+import { isSessionCredentialPinBlocking } from "../src/config/model-profile-activation";
 import { readDurableModelProfileOwnership } from "../src/config/model-profile-ownership";
 import type { ModelProfileDefinition } from "../src/config/model-profiles";
 import { ModelRegistry } from "../src/config/model-registry";
@@ -274,6 +275,99 @@ describe("SDK preference controls", () => {
 			profile: f.session.getActiveModelProfile(),
 			roles: f.controls.readRoles(),
 		}).toEqual(before);
+	});
+	it("lists a profile as unavailable while its provider's only key is tied to another address", async () => {
+		const f = await fixture();
+		const keyed: ModelProfileDefinition = {
+			name: "keyed",
+			source: "user",
+			requiredProviders: ["fixture"],
+			modelMapping: { default: "fixture/first" },
+		};
+		vi.spyOn(f.registry, "getModelProfiles").mockReturnValue(new Map([[keyed.name, keyed]]));
+		vi.spyOn(f.registry, "getCredentialBaseUrl").mockReturnValue(first.baseUrl);
+		// Resolve credentials through the real registry, not the fixture's stub.
+		(f.registry.getApiKeyForProvider as unknown as { mockRestore(): void }).mockRestore();
+		const sessionId = f.session.credentialSessionId;
+		const key = { type: "api_key" as const, key: "fixture-key" };
+
+		await f.auth.set("fixture", [bindCredentialToOrigin(key, "https://elsewhere.example.invalid")]);
+		expect((await f.controls.readProfiles()).map(row => [row.id, row.available])).toEqual([["keyed", false]]);
+		// The resolving lookup the managed list uses refuses the same key.
+		expect(await f.registry.getApiKeyForProvider("fixture", sessionId)).toBeUndefined();
+
+		// One row must be both usable and at this address: a usable key elsewhere does not lend its
+		// usability to a command-backed key here that never resolved.
+		await f.auth.set("fixture", [
+			bindCredentialToOrigin(key, "https://elsewhere.example.invalid"),
+			bindCredentialToOrigin({ type: "api_key" as const, key: "!never-resolved" }, first.baseUrl),
+		]);
+		expect((await f.controls.readProfiles()).map(row => [row.id, row.available])).toEqual([["keyed", false]]);
+
+		await f.auth.set("fixture", [bindCredentialToOrigin(key, first.baseUrl)]);
+		expect((await f.controls.readProfiles()).map(row => [row.id, row.available])).toEqual([["keyed", true]]);
+		expect(await f.registry.getApiKeyForProvider("fixture", sessionId)).toBe("fixture-key");
+	});
+	it("lists a profile as unavailable while the session's pinned credential is unavailable, whatever else is stored", async () => {
+		const f = await fixture();
+		const keyed: ModelProfileDefinition = {
+			name: "keyed",
+			source: "user",
+			requiredProviders: ["fixture"],
+			modelMapping: { default: "fixture/first" },
+		};
+		vi.spyOn(f.registry, "getModelProfiles").mockReturnValue(new Map([[keyed.name, keyed]]));
+		vi.spyOn(f.registry, "getCredentialBaseUrl").mockReturnValue(first.baseUrl);
+		// Resolve credentials through the real registry, not the fixture's stub.
+		(f.registry.getApiKeyForProvider as unknown as { mockRestore(): void }).mockRestore();
+		const sessionId = f.session.credentialSessionId;
+		const available = async () => (await f.controls.readProfiles()).map(row => [row.id, row.available]);
+		const resolved = () => f.registry.getApiKeyForProvider("fixture", sessionId).catch(() => undefined);
+
+		// The account the session was pinned to is gone; another usable key for the provider remains.
+		await f.auth.set("fixture", [bindCredentialToOrigin({ type: "api_key", key: "other-key" }, first.baseUrl)]);
+		expect(await available()).toEqual([["keyed", true]]);
+		f.auth.markSessionCredentialUnavailable(sessionId, "fixture", { kind: "email", value: "pinned@example.com" });
+
+		// The remaining key is usable, but it cannot stand in for the pin: activation refuses it.
+		expect(f.registry.hasUsableAuthForProvider("fixture", sessionId, { baseUrl: first.baseUrl })).toBe(true);
+		expect(isSessionCredentialPinBlocking(f.registry, "fixture", sessionId)).toBe(true);
+		expect(await available()).toEqual([["keyed", false]]);
+		expect(await resolved()).toBeUndefined();
+
+		// A runtime key is resolved before the pin, for the read as for activation.
+		f.auth.setRuntimeApiKey("fixture", "runtime-key");
+		expect(isSessionCredentialPinBlocking(f.registry, "fixture", sessionId)).toBe(false);
+		expect(await available()).toEqual([["keyed", true]]);
+		expect(await resolved()).toBe("runtime-key");
+	});
+	it("does not move a bare model name to another provider while the pinned one is unavailable", async () => {
+		const f = await fixture();
+		const twin: Model = { ...first, provider: "twin", baseUrl: "https://twin.example.invalid/v1" };
+		const bare: ModelProfileDefinition = {
+			name: "bare",
+			source: "user",
+			requiredProviders: [],
+			modelMapping: { default: first.id },
+		};
+		vi.spyOn(f.registry, "getModelProfiles").mockReturnValue(new Map([[bare.name, bare]]));
+		vi.spyOn(f.registry, "getAvailable").mockReturnValue([first, twin]);
+		vi.spyOn(f.registry, "getAll").mockReturnValue([first, twin]);
+		vi.spyOn(f.registry, "lookupAliasExists").mockReturnValue(true);
+		vi.spyOn(f.registry, "getCredentialBaseUrl").mockImplementation(provider =>
+			provider === "twin" ? twin.baseUrl : first.baseUrl,
+		);
+		const sessionId = f.session.credentialSessionId;
+		const available = async () => (await f.controls.readProfiles()).map(row => [row.id, row.available]);
+		await f.auth.set("fixture", [bindCredentialToOrigin({ type: "api_key", key: "fixture-key" }, first.baseUrl)]);
+		await f.auth.set("twin", [bindCredentialToOrigin({ type: "api_key", key: "twin-key" }, twin.baseUrl)]);
+		expect(await available()).toEqual([["bare", true]]);
+
+		// Activation skips the entry whose provider is blocked by the pin; it does not retry the same
+		// model on the other signed-in provider.
+		f.auth.markSessionCredentialUnavailable(sessionId, "fixture", { kind: "email", value: "pinned@example.com" });
+		expect(f.registry.hasUsableAuthForProvider("twin", sessionId, { baseUrl: twin.baseUrl })).toBe(true);
+		expect(await available()).toEqual([["bare", false]]);
 	});
 	it("reads profile availability without resolving, refreshing or pinning any credential", async () => {
 		const f = await fixture();

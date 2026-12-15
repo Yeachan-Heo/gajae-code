@@ -1538,10 +1538,15 @@ describe("ModelRegistry", () => {
 				});
 				const registry = new ModelRegistry(authStorage, modelsJsonPath);
 				expect(registry.hasUsableAuthForProvider("env-provider")).toBe(false);
+				const destination = { baseUrl: "https://env-provider.example/v1" };
 				Bun.env[keyEnv] = "passive-env-key";
+				expect(registry.hasUsableAuthForProvider("env-provider", undefined, destination)).toBe(true);
+				expect(authStorage.hasUsableAuth("env-provider")).toBe(false);
 				expect(registry.hasUsableAuthForProvider("env-provider")).toBe(true);
 				expect(registry.getAvailable().some(model => model.provider === "env-provider")).toBe(true);
 				delete Bun.env[keyEnv];
+				expect(registry.hasUsableAuthForProvider("env-provider", undefined, destination)).toBe(false);
+				expect(authStorage.hasUsableAuth("env-provider")).toBe(true);
 				expect(registry.hasUsableAuthForProvider("env-provider")).toBe(false);
 			} finally {
 				restoreKey();

@@ -79,7 +79,6 @@ export interface SdkProfileCatalogEntry extends ModelProfileCatalogItem {
 	available: boolean;
 	roles: Array<{ role: "default" | "image" | SessionAgentModelRole; model: string | null }>;
 }
-
 export type SdkModelRoleTarget = "modelRoles" | "task.agentModelOverrides";
 export interface SdkModelRoleDefault {
 	role: string;
@@ -386,10 +385,12 @@ export class SdkPreferenceControls {
 	 * Canonical read-only profile presentation. Availability is the managed
 	 * `models.profiles.list` decision (providers authenticated directly, through an alternative or a
 	 * configured proxy, and mapped models resolvable) with two differences. A credential counts when
-	 * a usable one exists: the read resolves no key, refreshes no OAuth token and records no session
-	 * credential choice, so it never changes which credential a later request uses. And a credential
-	 * state that could not be read lists as unavailable, where the managed list leaves the field
-	 * out. The read never refreshes the registry's catalogs either.
+	 * a usable one exists for the provider's address: the read resolves no key, refreshes no OAuth
+	 * token and records no session credential choice, so it never changes which credential a later
+	 * request uses. And a credential state that could not be read lists as unavailable, where the
+	 * managed list leaves the field out. The read never refreshes the registry's catalogs either.
+	 * Like every catalog read, it does re-read the keys that settings take from environment
+	 * variables (`apiKeyEnv`).
 	 */
 	async readProfiles(): Promise<SdkProfileCatalogEntry[]> {
 		this.#assertIdentity();
