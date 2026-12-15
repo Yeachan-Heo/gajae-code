@@ -59,21 +59,12 @@ function getProviderModels(provider: GeneratedProvider): Map<string, Model<Api>>
 		policyBatchIds.push(id);
 		policyBatch.push(normalized);
 	}
-	if (policyBatch.length > 0) {
-		applyGeneratedModelPolicies(policyBatch);
-	}
-	const providerModels = new Map<string, Model<Api>>();
-	for (let i = 0; i < policyBatch.length; i++) {
-		const bundledModel = policyBatch[i]!;
-		registerProviderSafetyStopModel(bundledModel);
-		providerModels.set(policyBatchIds[i]!, bundledModel);
-	}
 	// MiniMax's Anthropic M Plan selector is newer than the generated catalog
 	// seed and must remain available in offline/static model lists. Its 1M
 	// context, 256K output cap, pricing, and effort levels are documented at
 	// https://platform.minimax.io/docs/guides/text-generation and
 	// https://platform.minimax.io/docs/pricing/overview.
-	if (provider === "minimax" && !providerModels.has("MiniMax-M4[1m]")) {
+	if (provider === "minimax" && !policyBatchIds.includes("MiniMax-M4[1m]")) {
 		const miniMaxM4: Model<"anthropic-messages"> = {
 			id: "MiniMax-M4[1m]",
 			name: "MiniMax-M4[1m]",
@@ -93,9 +84,17 @@ function getProviderModels(provider: GeneratedProvider): Map<string, Model<Api>>
 				levels: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max],
 			},
 		};
-		applyGeneratedModelPolicies([miniMaxM4]);
-		registerProviderSafetyStopModel(miniMaxM4);
-		providerModels.set(miniMaxM4.id, miniMaxM4);
+		policyBatchIds.push(miniMaxM4.id);
+		policyBatch.push(miniMaxM4);
+	}
+	if (policyBatch.length > 0) {
+		applyGeneratedModelPolicies(policyBatch);
+	}
+	const providerModels = new Map<string, Model<Api>>();
+	for (let i = 0; i < policyBatch.length; i++) {
+		const bundledModel = policyBatch[i]!;
+		registerProviderSafetyStopModel(bundledModel);
+		providerModels.set(policyBatchIds[i]!, bundledModel);
 	}
 	providerModelRegistry.set(provider, providerModels);
 	return providerModels;
