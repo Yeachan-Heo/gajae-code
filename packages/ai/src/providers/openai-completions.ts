@@ -436,17 +436,37 @@ function findFirstTag(text: string, tags: readonly string[]): { index: number; t
 interface MarkdownQuoteState {
 	/** Inside a ``` fence. */
 	fence: boolean;
-	/** Inside a single-backtick code span (ends at a newline). */
+	/** Inside a single-backtick code span. */
 	inline: boolean;
+	/**
+	 * The open span crosses line breaks. Only a span whose opening backticks end their line does:
+	 * a stray backtick mid-line must not quote a leak on the next line. A blank line or a line
+	 * that starts a block ends it.
+	 */
+	carries: boolean;
+	/** Only whitespace has followed the backticks that opened the span on this line. */
+	openerEndsLine: boolean;
 	/** Length of a backtick run that may continue in the next chunk. */
 	ticks: number;
+	/** Only whitespace precedes the pending backtick run or next character on this line. */
+	lineStart: boolean;
+	/** Digits that open the line while a span carries; `.` or `)` after them starts an ordered-list item. */
+	ordinalDigits: number;
 }
+
+/** First characters of a line that start a block (heading, quote, list, fence, break) and so end a paragraph. */
+const MARKDOWN_BLOCK_START_CHARS = new Set(["#", ">", "-", "*", "+", "~", "=", "_"]);
+
+const CLOSED_SPAN = { inline: false, carries: false, openerEndsLine: false, ordinalDigits: 0 } as const;
 
 function closeBacktickRun(state: MarkdownQuoteState): MarkdownQuoteState {
 	if (state.ticks === 0) return state;
-	if (state.ticks >= 3 && !state.inline) return { fence: !state.fence, inline: false, ticks: 0 };
-	if (state.fence) return { ...state, ticks: 0 };
-	return { fence: false, inline: !state.inline, ticks: 0 };
+	// A line-leading fence interrupts the paragraph even with an unmatched inline backtick.
+	if (state.ticks >= 3 && (state.lineStart || !state.inline)) {
+		return { ...CLOSED_SPAN, fence: !state.fence, ticks: 0, lineStart: false };
+	}
+	if (state.fence || state.inline) return { ...CLOSED_SPAN, fence: state.fence, ticks: 0, lineStart: false };
+	return { ...CLOSED_SPAN, fence: false, inline: true, openerEndsLine: true, ticks: 0, lineStart: false };
 }
 
 function advanceMarkdownQuoteState(state: MarkdownQuoteState, text: string): MarkdownQuoteState {
@@ -457,9 +477,54 @@ function advanceMarkdownQuoteState(state: MarkdownQuoteState, text: string): Mar
 			continue;
 		}
 		next = closeBacktickRun(next);
-		if (char === "\n" && next.inline) next = { ...next, inline: false };
+		if (char === "\n") {
+			if (next.inline) {
+				// A blank line ends the paragraph and the span with it; a span opened mid-line ends here.
+				const carries = !next.lineStart && (next.carries || next.openerEndsLine);
+				next = carries ? { ...next, carries: true, openerEndsLine: false } : { ...next, ...CLOSED_SPAN };
+			}
+			next = { ...next, lineStart: true };
+		} else if (char !== " " && char !== "\t" && char !== "\r") {
+			const opensLine = next.lineStart || next.ordinalDigits > 0;
+			if (next.carries && opensLine && char >= "0" && char <= "9" && next.ordinalDigits < 9) {
+				next = { ...next, lineStart: false, ordinalDigits: next.ordinalDigits + 1 };
+				continue;
+			}
+			const startsBlock =
+				(next.lineStart && MARKDOWN_BLOCK_START_CHARS.has(char)) ||
+				(next.ordinalDigits > 0 && (char === "." || char === ")"));
+			if (next.carries && startsBlock) next = { ...next, ...CLOSED_SPAN };
+			next = { ...next, lineStart: false, openerEndsLine: false, ordinalDigits: 0 };
+		} else if (next.ordinalDigits > 0) {
+			next = { ...next, ordinalDigits: 0 };
+		}
 	}
 	return next;
+}
+
+/**
+ * Whether DSML recovery is inside a function-calls wrapper. The recovery parser does not see
+ * Markdown quoting, so inside a wrapper a quote must not exempt a marker from the leak check.
+ */
+interface DsmlWrapperState {
+	open: boolean;
+	/** A trailing `<` that may begin a wrapper tag completed by the next chunk. */
+	tail: string;
+}
+
+const DSML_WRAPPER_TAG = /<(\/?)(?:｜DSML｜|\|DSML\|)\s*(?:tool_)?calls(?:\s[^>]*)?>/g;
+
+function advanceDsmlWrapperState(state: DsmlWrapperState, text: string): DsmlWrapperState {
+	const scan = state.tail + text;
+	let open = state.open;
+	let end = 0;
+	for (const match of scan.matchAll(DSML_WRAPPER_TAG)) {
+		open = match[1] !== "/";
+		end = match.index + match[0].length;
+	}
+	const lastOpen = scan.lastIndexOf("<");
+	const pending = lastOpen >= end ? scan.slice(lastOpen) : "";
+	return { open, tail: pending.length <= 64 && !pending.includes(">") ? pending : "" };
 }
 
 function isMarkdownQuoted(state: MarkdownQuoteState): boolean {
@@ -1121,9 +1186,11 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 			let malformedVeniceCall = false;
 			// Markdown quote state of the text already emitted, so a marker inside a
 			// code span or fence is treated as a quoted example rather than a leak.
-			let veniceQuote: MarkdownQuoteState = { fence: false, inline: false, ticks: 0 };
+			let veniceQuote: MarkdownQuoteState = { fence: false, ...CLOSED_SPAN, ticks: 0, lineStart: true };
+			let veniceWrapper: DsmlWrapperState = { open: false, tail: "" };
 			const emitVenice = (output: string): string => {
 				veniceQuote = advanceMarkdownQuoteState(veniceQuote, output);
+				veniceWrapper = advanceDsmlWrapperState(veniceWrapper, output);
 				return output;
 			};
 			const filterMalformedVenice = (delta: string): string => {
@@ -1137,7 +1204,11 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 					marker;
 					marker = findFirstTag(remaining, malformedVeniceTags)
 				) {
-					if (isMarkdownQuoted(advanceMarkdownQuoteState(veniceQuote, clean + remaining.slice(0, marker.index)))) {
+					const before = clean + remaining.slice(0, marker.index);
+					if (
+						!advanceDsmlWrapperState(veniceWrapper, before).open &&
+						isMarkdownQuoted(advanceMarkdownQuoteState(veniceQuote, before))
+					) {
 						const next = marker.index + marker.tag.length;
 						clean += remaining.slice(0, next);
 						remaining = remaining.slice(next);
