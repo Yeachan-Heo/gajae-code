@@ -27,6 +27,7 @@ const errorWords: Record<DesktopAuthErrorCode, MessageKey> = {
 	discovery_failed: "providers.errorDiscoveryFailed",
 	already_exists: "providers.errorAlreadyExists",
 	busy: "providers.errorBusy",
+	settings_locked: "providers.errorSettingsLocked",
 	provider_unavailable: "providers.errorProviderUnavailable",
 	signed_in_accounts: "providers.errorSignedInAccounts",
 	broker_managed: "providers.errorBrokerManaged",

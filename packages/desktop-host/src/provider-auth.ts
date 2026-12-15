@@ -63,6 +63,7 @@ export function providerRequestFailure(error: unknown, pastedKeyOnBroker = false
 			case "resource_gone":
 			case "provider_setup_failed":
 			case "busy":
+			case "settings_locked":
 				return new ProviderRequestFailure(code, error.message);
 			case "invalid_input":
 				return new Error(error.message);

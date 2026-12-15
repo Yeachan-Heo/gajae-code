@@ -96,6 +96,8 @@ export const providers = {
 	"providers.errorAlreadyExists":
 		"A provider with this short name is already set up. Choose Replace it to overwrite it.",
 	"providers.errorBusy": "Another provider change is still being saved. Try again in a moment.",
+	"providers.errorSettingsLocked":
+		"The provider settings can't be locked for saving, and trying again won't help. Either an earlier gjc process left its lock beside models.yml in your gjc settings folder, or that folder can't be written to.",
 	"providers.errorProviderUnavailable": "The provider couldn't check the key right now. Try again in a little while.",
 	"providers.errorSignedInAccounts":
 		"This provider has signed-in accounts. Remove them under Accounts before saving a key here.",

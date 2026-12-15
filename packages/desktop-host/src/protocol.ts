@@ -485,6 +485,8 @@ export type DesktopAuthErrorCode =
 	| "already_exists"
 	/** Another change to providers is still being saved. */
 	| "busy"
+	/** The provider settings file is locked by a process that did not finish; retrying cannot clear it. */
+	| "settings_locked"
 	/** The provider could not check a key right now (rate limit, server error, an unexpected reply). */
 	| "provider_unavailable"
 	/** A key would replace signed-in accounts here; they must be removed first. */

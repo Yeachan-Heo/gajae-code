@@ -29,6 +29,8 @@ describe("providerRequestFailure", () => {
 		["resource_gone", "resource_gone"],
 		["provider_setup_failed", "provider_setup_failed"],
 		["busy", "busy"],
+		// A lock that retrying cannot clear keeps its own code, so the app does not say "try again in a moment".
+		["settings_locked", "settings_locked"],
 		// A setup service unusable for this registry is a plain failure, never "not in this build".
 		["unavailable", "unknown"],
 		// The SDK's own sentence names what to fix; it crosses without a code.
