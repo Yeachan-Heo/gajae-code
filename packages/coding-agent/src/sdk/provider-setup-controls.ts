@@ -130,6 +130,7 @@ export type ProviderSetupErrorCode =
 	| "credential_rebind_required"
 	| "unsupported_endpoint"
 	| "busy"
+	| "settings_locked"
 	| "unavailable"
 	| "resource_gone"
 	| "provider_setup_failed";
@@ -426,7 +427,7 @@ export class ProviderSetupControls {
 			if (error instanceof FileLockAcquireError) {
 				if (isPersistentLockFailure(error)) {
 					throw new ProviderSetupError(
-						"unavailable",
+						"settings_locked",
 						"Model settings are locked by a process that didn't finish; retrying won't help until that lock is cleaned up.",
 					);
 				}
