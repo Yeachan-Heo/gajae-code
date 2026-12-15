@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { dlopen, FFIType } from "bun:ffi";
 
 /**
@@ -11,12 +12,13 @@ const startupEnv =
 		? { ...process.env }
 		: undefined;
 
-// Finish the Linux snapshot before exposing synchronous lookups.
+// Read the Linux snapshot synchronously: a top-level await here prevents the
+// compiled bun build from requiring this module.
 const linuxEntries =
 	process.platform === "linux"
-		? await (async () => {
+		? (() => {
 				try {
-					return (await Bun.file("/proc/self/environ").text()).split("\0");
+					return readFileSync("/proc/self/environ", "utf8").split("\0");
 				} catch {
 					return undefined;
 				}
