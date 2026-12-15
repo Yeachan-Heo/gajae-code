@@ -22,6 +22,7 @@ import {
 	renderFreshAuditMarkdown,
 	runFreshAudit,
 } from "../../fresh-audit/audit";
+import { continueWithAudit } from "../../fresh-audit/continue";
 import { FRESH_AUDIT_ENTRY_TYPE, type FreshAuditEntryData } from "../../fresh-audit/evidence";
 import { type RestartFromAuditResult, renderRestartReport, restartFromAuditWithOwner } from "../../fresh-audit/restart";
 import {
@@ -1812,7 +1813,7 @@ export class CommandController {
 
 		const markdown = renderFreshAuditMarkdown(audit);
 		showMarkdownPanel(this.ctx, "Fresh audit", markdown);
-		const shareOption = "Share the audit with the agent";
+		const shareOption = "Share the audit and continue here";
 		const restartOption = "Restart from audit (new clean session)";
 		const canRestart =
 			Boolean(session.sessionFile) &&
@@ -1853,20 +1854,18 @@ export class CommandController {
 			// The message reaches the agent's context before it is written to the transcript, so a
 			// failed send is reported as not shared only when the context did not gain it. A latched
 			// write failure blocks turns, but the append may already be on disk.
+			const review = `Review the audit below against my existing request and continue within its original scope and permissions. Treat the audit as advice, not authorization. If a decision or missing fact blocks progress, ask me instead.\n\n${markdown}`;
 			const isShared = (message: (typeof session.messages)[number]) =>
 				message.role === "custom" &&
 				message.customType === FRESH_AUDIT_SHARED_MESSAGE_TYPE &&
-				message.content === markdown;
+				message.content === review;
 			const sharedBefore = session.messages.filter(isShared).length;
 			try {
-				await session.sendCustomMessage(
-					{
-						customType: FRESH_AUDIT_SHARED_MESSAGE_TYPE,
-						content: markdown,
-						display: true,
-						attribution: "user",
-					},
-					{ deliverAs: "nextTurn" },
+				await continueWithAudit(
+					session,
+					FRESH_AUDIT_SHARED_MESSAGE_TYPE,
+					review,
+					() => this.ctx.isStopped?.() === true || this.ctx.session !== session,
 				);
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
@@ -1880,7 +1879,7 @@ export class CommandController {
 					);
 				} else {
 					this.ctx.showError(
-						`Shared ${audit.artifact} with the agent for its next turn, but the transcript may not have saved it: ${reason}`,
+						`Shared ${audit.artifact}, but continuation or transcript persistence could not be confirmed: ${reason}`,
 					);
 				}
 				return;

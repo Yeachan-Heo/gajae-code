@@ -384,6 +384,7 @@ import {
 	type SkillWarning,
 } from "../extensibility/skills";
 import { expandSlashCommand, type FileSlashCommand } from "../extensibility/slash-commands";
+import { isPendingAudit, pendingAuditForCompaction } from "../fresh-audit/continue";
 import { FRESH_AUDIT_RESTART_MESSAGE_TYPE } from "../fresh-audit/evidence";
 import { isRestartSeedMessage } from "../fresh-audit/seed-provenance";
 import {
@@ -17632,8 +17633,9 @@ export class AgentSession {
 		return { hindsightRecall, hindsightState };
 	}
 
-	/** Main startup calls this exactly once, after a strict open returned `kind: "opened"`. */
+	/** Continue a strict startup resume or the explicitly selected, persisted audit turn. */
 	async continuePersistedHistory(): Promise<void> {
+		const audit = pendingAuditForCompaction(this);
 		this.#assertTranscriptAcceptsTurn();
 		this.#assertExternalSessionIngress();
 		this.#assertRecoveryHydrationPromoted();
@@ -17662,6 +17664,12 @@ export class AgentSession {
 		let hindsightRecall: string | undefined;
 		let continuationSdkRunToken: string | undefined;
 		try {
+			if (audit) {
+				const lastAssistant = this.#findLastAssistantMessage();
+				if (lastAssistant && (await this.#checkCompaction(lastAssistant, false)) === "aborted")
+					throw promptPreflightCancelledError();
+				await this.#checkEstimatedContextBeforePrompt([]);
+			}
 			// Race the entire preparation (volatile context, hindsight) against the preflight signal.
 			// If abort occurs during preparation, the signal is checked before Agent.continue.
 			const preparedState = await this.#awaitPromptPreflight(
@@ -17679,6 +17687,7 @@ export class AgentSession {
 			// A queued microtask can abort after the helper's final check but before
 			// this continuation resumes. Keep this check adjacent to run admission.
 			this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
+			if (audit && !pendingAuditForCompaction(this)) throw promptPreflightCancelledError();
 			await this.agent.continue({
 				...this.#managedFallbackPromptOptions(),
 				onRunAccepted: (handle: AttemptRunHandle) => {
@@ -23000,9 +23009,17 @@ export class AgentSession {
 		fromExtension?: boolean,
 	): Promise<CompactionEntry | undefined> {
 		this.#assertRecoveryPublicationSafe();
+		const pendingReview = pendingAuditForCompaction(this);
 		const eviction = this.sessionManager.evictCompactedContent(firstKeptEntryId, compactionEntryId);
 		if (eviction.evictedEntries > 0) await this.sessionManager.rewriteEntries();
 		const sessionContext = this.buildDisplaySessionContext();
+		if (
+			pendingReview &&
+			pendingAuditForCompaction(this) &&
+			!sessionContext.messages.some(message => isPendingAudit(this, message))
+		) {
+			sessionContext.messages.push(pendingReview);
+		}
 		this.agent.replaceMessages(sessionContext.messages, {
 			historyRewrite: { reason: "compaction", preserveSeededPrefix: true },
 		});

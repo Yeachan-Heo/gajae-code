@@ -90,7 +90,7 @@ const SESSION_HOOK_TIMEOUT_MS = 30_000;
 setDefaultTimeout(SESSION_HOOK_TIMEOUT_MS);
 
 const RESTART_CHOICE = "Restart from audit (new clean session)";
-const SHARE_CHOICE = "Share the audit with the agent";
+const SHARE_CHOICE = "Share the audit and continue here";
 const CONTINUE_CHOICE = "Continue without sharing";
 
 const PREMISE_AUDIT_SYSTEM_PROMPT = await Bun.file(
@@ -3369,7 +3369,7 @@ describe("fresh-audit publication and sharing", () => {
 		]);
 		expect(ctx.sessionManager.getSessionId()).toBe(sourceId);
 		expect(restartSeeds(ctx.session)).toEqual([]);
-		await ctx.session.prompt("What needs clarification?");
+		expect(mock.calls).toHaveLength(2);
 		const wire = JSON.stringify(mock.calls.at(-1)?.context.messages);
 		expect(wire).toContain(UNCERTAIN.clarifying_question!);
 		expect(wire).toContain("Ask the user");
@@ -3419,10 +3419,9 @@ describe("fresh-audit publication and sharing", () => {
 		await ctx.sessionManager.flush();
 		expect(await sessionFileText(ctx.session.sessionFile)).toContain(FRESH_AUDIT_SHARED_MESSAGE_TYPE);
 		expect(tui.rebuildChatFromMessages).toHaveBeenCalledWith("reconcile-same-transcript");
-		expect(mock.calls).toHaveLength(1);
-
-		await ctx.session.prompt("Apply the suggested fix");
+		expect(mock.calls).toHaveLength(2);
 		const wire = JSON.stringify(mock.calls.at(-1)?.context.messages);
+		expect(wire.split(prior.artifact)).toHaveLength(2);
 		for (const text of [
 			VERDICT.verdict,
 			VERDICT.premise_assessment,
@@ -3436,11 +3435,94 @@ describe("fresh-audit publication and sharing", () => {
 			expect(wire).toContain(text);
 		}
 		const next = await runFreshAudit(ctx.session);
-		expect(next.record.bundle.userRequests.entries.map(entry => entry.text)).toEqual([
-			request,
-			"Apply the suggested fix",
-		]);
+		expect(next.record.bundle.userRequests.entries.map(entry => entry.text)).toEqual([request]);
 		expect(next.record.priorAudit?.artifact).toBe(prior.artifact);
+	});
+
+	it("continues exactly once through threshold auto-compaction after sharing", async () => {
+		await submit();
+		setThemeInstance(await loadTestTheme());
+		const { session, sessionManager } = ctx;
+		await session.prompt("Review the running example. ".repeat(1500));
+		mock.reset();
+		const tui = view(options => {
+			session.settings.set("compaction.enabled", true);
+			session.settings.set("compaction.thresholdTokens", 1200);
+			session.settings.set("compaction.keepRecentTokens", 1);
+			return options[0];
+		});
+		await tui.command.handleFreshAuditCommand("");
+		expect(tui.showError).not.toHaveBeenCalled();
+		const branch = sessionManager.getBranchForFidelity();
+		const share = branch.findIndex(
+			e => e.type === "custom_message" && e.customType === FRESH_AUDIT_SHARED_MESSAGE_TYPE,
+		);
+		expect(share).toBeGreaterThan(0);
+		const compact = branch.findIndex((e, i) => i > share && e.type === "compaction");
+		expect(compact).toBeGreaterThan(share);
+		expect(
+			branch.slice(compact + 1).filter(e => e.type === "message" && e.message.role === "assistant"),
+		).toHaveLength(1);
+		const wire = JSON.stringify(mock.calls.at(-1)?.context.messages);
+		expect(wire).toContain(VERDICT.stop_condition!);
+		expect(wire).toContain(VERDICT.premise_assessment);
+	});
+
+	it("restores the selected audit only until its first response when compaction discards the share", async () => {
+		await submit();
+		setThemeInstance(await loadTestTheme());
+		const { session, sessionManager } = ctx;
+		const compact = async () => {
+			const kept = sessionManager.appendCustomEntry("test-cut", {});
+			const id = sessionManager.appendCompaction("summary without audit", "short", kept, 5000);
+			await session.applyCompactionPostAppendForTests(id, kept);
+		};
+		const resume = session.continuePersistedHistory.bind(session);
+		const start = vi.spyOn(session, "continuePersistedHistory").mockImplementationOnce(async () => {
+			await compact();
+			await compact();
+			await resume();
+		});
+		const tui = view(options => options[0]);
+		try {
+			await tui.command.handleFreshAuditCommand("");
+		} finally {
+			start.mockRestore();
+		}
+		expect(tui.showError).not.toHaveBeenCalled();
+		expect(mock.calls).toHaveLength(2);
+		const [audit] = auditEntries(session);
+		expect(JSON.stringify(mock.calls.at(-1)?.context.messages).split(audit.artifact)).toHaveLength(2);
+		expect(
+			sessionManager
+				.getBranchForFidelity()
+				.filter(e => e.type === "custom_message" && e.customType === FRESH_AUDIT_SHARED_MESSAGE_TYPE),
+		).toHaveLength(1);
+		await compact();
+		expect(JSON.stringify(session.messages)).not.toContain(VERDICT.premise_assessment);
+	});
+
+	it("does not continue when aborted during the share flush", async () => {
+		await submit();
+		setThemeInstance(await loadTestTheme());
+		const { session, sessionManager } = ctx;
+		const flush = sessionManager.flush.bind(sessionManager);
+		let restore: (() => void) | undefined;
+		const tui = view(options => {
+			const spy = vi.spyOn(sessionManager, "flush").mockImplementationOnce(async () => {
+				await flush();
+				await session.abort();
+			});
+			restore = () => spy.mockRestore();
+			return options[0];
+		});
+		try {
+			await tui.command.handleFreshAuditCommand("");
+		} finally {
+			restore?.();
+		}
+		expect(mock.calls).toHaveLength(1);
+		expect(tui.showError).toHaveBeenCalledWith(expect.stringContaining("no longer the current turn"));
 	});
 
 	it("leaves the next model turn untouched when continuing without sharing", async () => {
@@ -3470,7 +3552,9 @@ describe("fresh-audit publication and sharing", () => {
 		persist.mockRestore();
 		const [prior] = auditEntries(ctx.session);
 		expect(tui.showError).toHaveBeenCalledWith(
-			expect.stringMatching(/^Shared .* for its next turn, but the transcript may not have saved it: .*disk full/),
+			expect.stringMatching(
+				/^Shared .* but continuation or transcript persistence could not be confirmed: .*disk full/,
+			),
 		);
 		// The agent still receives what the error said was shared.
 		await ctx.session.prompt("Apply the suggested fix");
@@ -3544,6 +3628,7 @@ describe("fresh-audit publication and sharing", () => {
 		}
 		const [audit] = auditEntries(ctx.session);
 		expect(ctx.sessionManager.getLatchedPersistenceFailure()).toBe(failure);
+		expect(mock.calls).toHaveLength(1);
 		expect(tui.showError).toHaveBeenCalledWith(
 			expect.stringContaining(
 				`New turns are blocked. Persistence of the share for ${audit.artifact} is unconfirmed`,
@@ -5505,7 +5590,7 @@ describe("fresh-audit publication and sharing", () => {
 
 	it.each([
 		RESTART_CHOICE,
-		"Share the audit with the agent",
+		SHARE_CHOICE,
 	])("preserves a draft across a nested same-ID selector switch: %s", async choice => {
 		await submit();
 		setThemeInstance(await loadTestTheme());
