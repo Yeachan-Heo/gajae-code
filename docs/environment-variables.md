@@ -63,6 +63,16 @@ One SDK broker serves every repository, and it outlives the process that started
 - A session that the broker starts in a tmux server that is already running gets that server's environment, as any tmux window does.
 - The Telegram, Discord and Slack daemons are started in the same way: with the shell's environment, in a directory below the agent directory. They read your own `.env` files and no project's. The restrictions listed above reach them too.
 
+### Sessions started with `gjc --tmux` and `gjc session create`
+
+A tmux server keeps the environment of the command that started it, and gives it to every later session and window. When `gjc --tmux` or `gjc session create` starts the server, it passes on the launching shell's environment without the values GJC loaded from `.env` files, under the same rule and with the same exception for [restrictions](#the-sdk-broker-and-the-sessions-it-starts) as for the broker. `TMUX_TMPDIR` is also kept, because it selects the server.
+
+- The GJC in the pane reads the `.env` files itself, with the usual precedence. Other programs in that tmux server, such as a shell in a window you open there, do not get the values. Export those that they need.
+- If the project `.env` repeats a `BUN_ENV` or `NODE_ENV` that you export, the GJC in the pane still gets yours when it starts, because it selects which `.env.<mode>` files are read. The tmux server does not keep it. A GJC that runs from source on Windows, such as one installed from npm, cannot tell yours from the project's, and its pane does not get it.
+- With `gjc --tmux --worktree`, the GJC in the pane also reads the project `.env` of the directory you launched it from, as `gjc --worktree` does without tmux. If the worktree has its own `.env`, it supplies only the names that the other one does not set.
+- A value that a program reads when it starts must be exported, and not repeated in the project `.env`. An exported `NODE_EXTRA_CA_CERTS` that the project `.env` also sets counts as the project's, so the GJC in the pane gets it only after it has started, which is too late.
+- A server that is already running keeps its environment until it exits. To get rid of values that an earlier GJC version left there, close its sessions, or remove a name with `tmux set-environment -g -u NAME`.
+
 Keys are used exactly as written. A `PI_`-prefixed key in a `.env` file is not mirrored to its `GJC_` counterpart, or the reverse — where both spellings are accepted it is because the reading code asks for both names.
 
 ---
@@ -139,6 +149,7 @@ These are consumed via `getEnvApiKey()` (`packages/ai/src/stream.ts`) unless not
 | `LLMTR_API_KEY`                 | LLMTR auth                                       | Using the `llmtr` provider preset                              | Create at https://llmtr.com/dashboard/keys                                                          |
 | `TEAMOROUTER_API_KEY`           | TeamoRouter auth                                 | Using the `teamorouter` provider preset                        | Create at https://teamorouter.com/dashboard?tab=api-keys                                            |
 | `ATLARA_API_KEY`                | Atlara auth                                      | Using the `atlara` provider preset                             | Create at https://cloud.atlara.ai                                                                   |
+| `AIRUB_API_KEY`                 | airub auth                                       | Using the `airub` provider preset                              | Create at https://airub.ru/cabinet/keys                                                             |
 | `KILO_API_KEY`                  | Kilo auth                                        | Using Kilo models                                              |                                                                                                     |
 | `OLLAMA_CLOUD_API_KEY`          | Ollama Cloud auth                                | Using `ollama-cloud` provider                                  |                                                                                                     |
 | `GITLAB_TOKEN`                  | GitLab Duo auth                                  | Using `gitlab-duo` provider                                    |                                                                                                     |
@@ -479,6 +490,7 @@ OAuth host chain: `KIMI_CODE_OAUTH_HOST` → `KIMI_OAUTH_HOST` → `https://auth
 | `JINA_API_KEY`                                      | Jina search provider                                          |
 | `PARALLEL_API_KEY`                                  | Parallel search provider                                      |
 | `KEENABLE_API_KEY`                                  | Keenable search provider (optional; keyless without it)       |
+| `SPECSTREAM_API_KEY`                                | SpecStream search provider                                    |
 | `SEARXNG_ENDPOINT`, `SEARXNG_TOKEN`                 | SearXNG endpoint and optional bearer token                    |
 | `SEARXNG_BASIC_USERNAME`, `SEARXNG_BASIC_PASSWORD`  | SearXNG HTTP Basic Auth credentials                           |
 
