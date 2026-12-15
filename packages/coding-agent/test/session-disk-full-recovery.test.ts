@@ -191,6 +191,42 @@ describe("SessionManager disk-full recovery", () => {
 		}
 	});
 
+	it("does not let a full-disk repair drop another writer's later append", async () => {
+		const manager = await fileSession();
+		const sessionFile = await onDisk(manager);
+		const other = await SessionManager.open(
+			sessionFile,
+			path.dirname(sessionFile),
+			undefined,
+			"copy-retain",
+			"off",
+			"exempt",
+		);
+		try {
+			const writeSpy = tearLineOnFullDisk("while-full");
+			expect(() => manager.appendMessage({ role: "user", content: "while-full", timestamp: 2 })).toThrow("ENOSPC");
+			writeSpy.mockRestore();
+
+			// Space returns and another writer appends before this manager repairs.
+			other.appendMessage({ role: "user", content: "from-other", timestamp: 3 });
+			await other.flush();
+
+			// The repair rewrite would replace the file from this manager's entries alone.
+			let failure: unknown;
+			try {
+				manager.appendMessage({ role: "user", content: "after-free", timestamp: 4 });
+				await manager.flush();
+			} catch (error) {
+				failure = error;
+			}
+			expect(String(failure)).toContain("session_transcript_changed_before_repair");
+			expect(await Bun.file(sessionFile).text()).toContain("from-other");
+		} finally {
+			await other.close().catch(() => {});
+			await manager.close().catch(() => {});
+		}
+	});
+
 	it("does not let a strictly resumed session close over a torn tail", async () => {
 		const created = await fileSession();
 		const sessionFile = await onDisk(created);

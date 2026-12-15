@@ -2774,13 +2774,26 @@ fn create(
 	// SAFETY: `fd` is an owned open descriptor whose ownership is transferred
 	// exactly once to `File`.
 	let mut file = unsafe { File::from_raw_fd(fd) };
-	crate::path_identity::platform::secure_created_owner_only_file(&file)?;
-	file
-		.write_all(data)
-		.map_err(|error| io_error_code(&error, "io_error"))?;
-	file
-		.sync_all()
-		.map_err(|error| io_error_code(&error, "fsync_failed"))?;
+	let written =
+		crate::path_identity::platform::secure_created_owner_only_file(&file).and_then(|()| {
+			file
+				.write_all(data)
+				.map_err(|error| io_error_code(&error, "io_error"))?;
+			file
+				.sync_all()
+				.map_err(|error| io_error_code(&error, "fsync_failed"))
+		});
+	if let Err(code) = written {
+		// The file this call created holds a partial copy at best. Remove it, so a
+		// caller retrying a full device does not leave one per attempt; a removal
+		// that cannot be confirmed is reported instead of the retryable code.
+		drop(file);
+		// SAFETY: retained parent fd and the validated leaf name this call created.
+		if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+			return Err("cleanup_failed");
+		}
+		return Err(code);
+	}
 	crate::path_identity::platform::verify_created_owner_only_file(&file)?;
 	let identity = regular_identity(&file)?;
 	// SAFETY: `libc::stat` may be zero-initialized before `fstatat` fills its
@@ -4289,7 +4302,11 @@ fn append_managed(
 	crate::path_identity::platform::verify_created_owner_only_file(&file)?;
 	// Held until `file` drops: a replacement of this inode cannot check and swap
 	// while the append checks and writes (`lock_managed_transcript`).
-	lock_managed_transcript(&file)?;
+	// Only a lock held through the check, the write and the snapshot below proves
+	// that bytes a full device left are this append's own. NFS emulates `flock`
+	// with a byte-range lock that the identity hash drops (see
+	// `lock_managed_transcript`), so it never proves that.
+	let serialized = lock_managed_transcript(&file)? && !is_nfs(&file)?;
 	if !same_expected(
 		&file,
 		expected_dev,
@@ -4320,7 +4337,10 @@ fn append_managed(
 		// append's, written under the transcript lock, so report the file as it is
 		// now: the caller's repair rewrite expects this identity and still refuses
 		// any other writer's change.
-		if code == "no_space" {
+		// Without that proof the bytes may include another writer's record; report the
+		// full device without an identity, so the repair still expects the file this
+		// append was given and fails closed on any change.
+		if code == "no_space" && serialized {
 			let mut identity = regular_identity(&file)?;
 			identity.sha256 = Some(digest_hex(&file)?);
 			return Ok(RecoveryFsResult::no_space(identity));
@@ -4342,8 +4362,33 @@ fn append_managed(
 		return Err("identity_changed_after_write");
 	}
 	identity.sha256 = Some(digest_hex(&file)?);
-	parent.sync_all().map_err(|_| "fsync_failed")?;
+	if let Err(error) = parent.sync_all() {
+		// The record is written; only the directory metadata a sibling create or
+		// rename left could not be synced. A full device is retryable from the file
+		// as it now is, like a cut-short write.
+		return match io_error_code(&error, "fsync_failed") {
+			"no_space" if serialized => Ok(RecoveryFsResult::no_space(identity)),
+			code => Err(code),
+		};
+	}
 	Ok(RecoveryFsResult::success(identity))
+}
+
+/// `NFS_SUPER_MAGIC` from `linux/magic.h`.
+#[cfg(target_os = "linux")]
+const NFS_SUPER_MAGIC: libc::c_long = 0x6969;
+
+/// Whether `file` is on NFS, whose emulated `flock` does not hold across the
+/// identity hash.
+#[cfg(target_os = "linux")]
+fn is_nfs(file: &File) -> Result<bool, &'static str> {
+	// SAFETY: libc::statfs is a plain C structure fstatfs fully initializes.
+	let mut info: libc::statfs = unsafe { std::mem::zeroed() };
+	// SAFETY: `file` owns a live descriptor and `info` is writable storage.
+	if unsafe { libc::fstatfs(file.as_raw_fd(), &mut info) } != 0 {
+		return Err("io_error");
+	}
+	Ok(info.f_type as libc::c_long == NFS_SUPER_MAGIC)
 }
 #[cfg(all(test, target_os = "linux"))]
 thread_local! {
@@ -4389,13 +4434,16 @@ const MANAGED_TRANSCRIPT_LOCK_BUDGET: Duration = Duration::from_secs(2);
 /// NFS refuses with `EBADF`), and the append's emulated byte-range lock is
 /// dropped as soon as the identity hash dups and closes a descriptor on the
 /// file.
+///
+/// Returns whether an exclusive lock is now held. `false` means the filesystem
+/// offers none, so nothing serializes the caller against another writer.
 #[cfg(target_os = "linux")]
-fn lock_managed_transcript(file: &File) -> Result<(), &'static str> {
+fn lock_managed_transcript(file: &File) -> Result<bool, &'static str> {
 	let deadline = Instant::now() + MANAGED_TRANSCRIPT_LOCK_BUDGET;
 	loop {
 		// SAFETY: `file` owns a live descriptor; the lock goes with its last close.
 		if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-			return Ok(());
+			return Ok(true);
 		}
 		match std::io::Error::last_os_error().raw_os_error() {
 			// An interrupted call (a FUSE filesystem can keep answering EINTR)
@@ -4417,7 +4465,7 @@ fn lock_managed_transcript(file: &File) -> Result<(), &'static str> {
 				}
 				std::thread::sleep(Duration::from_millis(5));
 			},
-			Some(libc::ENOLCK | libc::EOPNOTSUPP | libc::ENOSYS | libc::EBADF) => return Ok(()),
+			Some(libc::ENOLCK | libc::EOPNOTSUPP | libc::ENOSYS | libc::EBADF) => return Ok(false),
 			_ => return Err("io_error"),
 		}
 	}
@@ -5345,6 +5393,15 @@ mod tests {
 			left.sha256.as_deref().expect("digest"),
 		);
 		assert_eq!(still_full.err(), Some("no_space"));
+		// A failed candidate does not stay behind to hold blocks the repair needs.
+		let staged = directory.join(".gjc-recovery");
+		if staged.exists() {
+			let left_over: Vec<_> = fs::read_dir(&staged)
+				.expect("list candidates")
+				.map(|entry| entry.expect("entry").file_name())
+				.collect();
+			assert!(left_over.is_empty(), "stranded candidates: {left_over:?}");
+		}
 
 		// Space returns: a rewrite expecting the left-behind file publishes.
 		fs::remove_file(&filler).expect("free space");
