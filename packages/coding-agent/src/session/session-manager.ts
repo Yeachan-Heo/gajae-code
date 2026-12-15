@@ -13642,6 +13642,13 @@ export class SessionManager {
 		if (isOwnershipWriteRefusal(normalized)) return normalized;
 		// So is a bounded wait for another writer that ran out: nothing was written.
 		if (isTranscriptBusy(normalized)) return normalized;
+		// The store rejected the replacement before writing. Keep publication debt
+		// even for a first write, without poisoning a later compaction retry.
+		if (normalized instanceof SessionNearLimitRewriteError) {
+			this.#needsFullRewriteOnNextPersist = true;
+			this.#flushed = false;
+			return normalized;
+		}
 		if (!this.#persistError) this.#persistError = normalized;
 		if (!this.#persistErrorReported) {
 			this.#persistErrorReported = true;
@@ -18391,6 +18398,18 @@ export class SessionManager {
 	/** Flush pending writes to disk. Call before switching sessions or on shutdown. */
 	async flush(): Promise<void> {
 		await this.#queuePersistTask(async () => {
+			// Neither a deferred first message nor a pending migration alone requires publication.
+			if (
+				(this.#needsFullRewriteOnNextPersist || this.#strictResumeMutationPending) &&
+				(!this.#readOnlyResume || this.#strictResumeMutationPending)
+			) {
+				await this.#rewriteFileContents();
+				if (this.#strictResumeMutationPending && this.#readOnlyResume && this.#sessionFile) {
+					writeTerminalBreadcrumb(this.cwd, this.#sessionFile);
+					this.#readOnlyResume = false;
+				}
+				this.#strictResumeMutationPending = false;
+			}
 			if (this.#persistWriter) {
 				await this.#persistWriter.flush();
 				await this.#persistWriter.fsync();
@@ -18563,7 +18582,17 @@ export class SessionManager {
 						await this.#closePersistWriterInternal();
 						this.#flushed = true;
 					}
-					if (this.#needsFullRewriteOnNextPersist && !this.#readOnlyResume) await this.#rewriteFileContents();
+					if (
+						(this.#needsFullRewriteOnNextPersist || this.#strictResumeMutationPending) &&
+						(!this.#readOnlyResume || this.#strictResumeMutationPending)
+					) {
+						await this.#rewriteFileContents();
+						if (this.#strictResumeMutationPending && this.#readOnlyResume && this.#sessionFile) {
+							writeTerminalBreadcrumb(this.cwd, this.#sessionFile);
+							this.#readOnlyResume = false;
+						}
+						this.#strictResumeMutationPending = false;
+					}
 				},
 				{ ignoreError: this.#closeRetryPending },
 			);
@@ -20476,7 +20505,7 @@ export class SessionManager {
 		// been called, the session is already on disk and every entry must be flushed.
 		if (!this.#ensuredOnDisk) {
 			const hasAssistant = this.#fileEntries.some(e => e.type === "message" && e.message.role === "assistant");
-			if (!hasAssistant) {
+			if (!hasAssistant && !this.#needsFullRewriteOnNextPersist) {
 				// Mark as not flushed so when assistant arrives, all entries get written.
 				this.#flushed = false;
 
@@ -20589,7 +20618,7 @@ export class SessionManager {
 				const liveBytesBefore =
 					err instanceof SessionNearLimitRewriteError ? err.transcriptBytes : this.getTranscriptFileBytes();
 				if (err instanceof SessionNearLimitRewriteError) {
-					this.#needsFullRewriteOnNextPersist = true;
+					this.#recordPersistError(err);
 					throw nearLimit(liveBytesBefore);
 				}
 				try {
@@ -20600,7 +20629,7 @@ export class SessionManager {
 					// edit, is not lost), but the receipt is not durable yet: report
 					// the typed near-limit outcome instead of an unclassified abort.
 					if (rewriteError instanceof SessionNearLimitRewriteError) {
-						this.#needsFullRewriteOnNextPersist = true;
+						this.#recordPersistError(rewriteError);
 						throw nearLimit(liveBytesBefore);
 					}
 					throw rewriteError;
@@ -20666,7 +20695,15 @@ export class SessionManager {
 
 	#appendEntryWithinPersistenceFence(entry: SessionEntry): void {
 		this.#assertRecoveryHydrationWritable();
-		if (this.#sidecarBranchActivationDirty) this.#deactivateColdForBranchMutation();
+		const stageEviction =
+			entry.type === "compaction" &&
+			this.destination.kind === "managed" &&
+			this.#needsFullRewriteOnNextPersist &&
+			!this.#flushed &&
+			!this.#persistError;
+		if (this.#sidecarBranchActivationDirty || (stageEviction && this.#coldSidecarActive())) {
+			this.#deactivateColdForBranchMutation();
+		}
 		const normalizedEntry = normalizeSessionEntryForStorage(entry);
 		const residentEntry = this.#prepareEntryForCurrentResidentStore(normalizedEntry) as SessionEntry;
 		let sidecarAppendCharge = 0;
@@ -20718,13 +20755,20 @@ export class SessionManager {
 		this.#bumpEntryRevision();
 		this.#leafRevision++;
 		if (entry.type === "label") this.#labelRevision++;
+		// A refused rewrite may only fit after eviction. Publish the summary and
+		// markers together, retaining originals until the replacement commits.
+		const originals = stageEviction ? ([] as SessionEntry[]) : undefined;
 		try {
+			if (originals && entry.type === "compaction") {
+				this.#evictCompactedContent(entry.firstKeptEntryId, entry.id, originals);
+			}
 			this._persist(residentEntry);
 		} catch (error) {
 			if (error instanceof ManagedCommittedMutationError) {
 				if (sidecarAppendCharge > 0) activeRuntime?.accountant.release(sidecarAppendCharge);
 				if (sidecarTailCharge > 0) activeRuntime?.tailCache.release(sidecarTailCharge);
 				this.#needsFullRewriteOnNextPersist = true;
+				if (this.#readOnlyResume) this.#strictResumeMutationPending = true;
 				throw new SessionAppendPersistenceError("current_append", residentEntry.id, this.#persistError ?? error);
 			}
 			// Typed near-limit recovery (#4566) already ran its deterministic
@@ -20735,7 +20779,11 @@ export class SessionManager {
 			if (error instanceof SessionNearLimitAppendError) {
 				if (sidecarAppendCharge > 0) activeRuntime?.accountant.release(sidecarAppendCharge);
 				if (sidecarTailCharge > 0) activeRuntime?.tailCache.release(sidecarTailCharge);
+				if (this.#readOnlyResume) this.#strictResumeMutationPending = true;
 				throw error;
+			}
+			if (originals) {
+				for (const original of originals) this.#replaceCanonicalEntry(original);
 			}
 			const removed = this.#fileEntries.pop();
 			if (removed !== residentEntry)
@@ -21990,6 +22038,14 @@ export class SessionManager {
 	evictCompactedContent(firstKeptEntryId: string, compactionEntryId: string): EvictCompactedContentResult {
 		this.#assertRecoveryHydrationWritable();
 		if (this.#coldSidecarActive()) this.#deactivateColdForBranchMutation();
+		return this.#evictCompactedContent(firstKeptEntryId, compactionEntryId);
+	}
+
+	#evictCompactedContent(
+		firstKeptEntryId: string,
+		compactionEntryId: string,
+		originals?: SessionEntry[],
+	): EvictCompactedContentResult {
 		const firstKept = this.#byId.get(firstKeptEntryId);
 		const compaction = this.#byId.get(compactionEntryId);
 		if (!firstKept) throw new Error(`Entry ${firstKeptEntryId} not found`);
@@ -22051,6 +22107,7 @@ export class SessionManager {
 				if (nextEntry.type === "message" || nextEntry.type === "custom_message") {
 					nextEntry.evictedContent = marker;
 				}
+				originals?.push(entry);
 				this.#replaceCanonicalEntry(nextEntry);
 				mutated = true;
 				evictedEntries++;
