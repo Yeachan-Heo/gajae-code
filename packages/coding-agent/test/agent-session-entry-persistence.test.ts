@@ -154,6 +154,34 @@ describe("AgentSession dispose after a refused first publication", () => {
 		}
 	});
 
+	it("withholds release when a provider fails to close alongside a sealed refusal", async () => {
+		const f = await fixture();
+		const providers = f.session.agent.providerSessionState;
+		if (!providers) throw new Error("Expected session-owned provider state");
+		const broken = vi.fn(() => {
+			throw new Error("provider cleanup failed");
+		});
+		const other = vi.fn(() => {});
+		providers.set("broken", { close: broken });
+		providers.set("other", { close: other });
+		const replace = await refuseFirstPublication(f);
+		try {
+			const failure = await captureRejection(f.session.awaitDisposeCompletion());
+			forgetDisposedSession(f.session);
+			expect(broken).toHaveBeenCalledTimes(1);
+			expect(other).toHaveBeenCalledTimes(1);
+			if (!(failure instanceof AggregateError)) throw new Error("Expected aggregate disposal failure");
+			expect(failure.errors).toHaveLength(2);
+			expect(failure.errors[1].message).toContain("Provider session cleanup did not complete");
+			const outcome = await f.manager.closeStrict();
+			if (outcome.kind !== "close_unknown") throw new Error("Expected a refused publication");
+			expect(f.manager.isReleasedRewriteFailure(outcome.error)).toBe(true);
+			expect(f.session.canReleaseDependenciesAfterDisposeFailure(failure)).toBe(false);
+		} finally {
+			replace.mockRestore();
+		}
+	});
+
 	it("does not accept another session's released aggregate", async () => {
 		const released = await fixture();
 		const replace = await refuseFirstPublication(released);

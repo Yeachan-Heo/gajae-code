@@ -5061,6 +5061,7 @@ export class AgentSession {
 	#releasedDisposeFailure?: AggregateError;
 	// Forced recovery abandons borrowers without a physical join. Logical idle cannot undo that.
 	#forcedRecoveryOccurred = false;
+	#providerCloseFailed = false;
 	#sessionShutdownReason: "detached_idle" | undefined;
 	readonly #disposeAbortController = new AbortController();
 	#disposeAdmissionClosed: Promise<void> | undefined;
@@ -14724,6 +14725,13 @@ export class AgentSession {
 		this.#rebuildEventListenerSnapshot();
 		if (criticalDisposeError !== undefined) {
 			disposeFailures.push({ label: "session manager close", error: criticalDisposeError, critical: true });
+			if (this.#providerCloseFailed) {
+				disposeFailures.push({
+					label: "provider session close",
+					error: new Error("Provider session cleanup did not complete"),
+					critical: true,
+				});
+			}
 		}
 		if (disposeFailures.length > 0) {
 			const released =
@@ -14847,6 +14855,8 @@ export class AgentSession {
 			try {
 				state.close();
 			} catch (error) {
+				// The map is cleared below, so later disposal cannot retry or prove this owner retired.
+				this.#providerCloseFailed = true;
 				logger.warn("Failed to close provider session state", { providerKey, reason, error: String(error) });
 			}
 		}
