@@ -1,6 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type AgentMessage, ThinkingLevel } from "@gajae-code/agent-core";
+import type { ImageContent } from "@gajae-code/ai/core";
 import type { ClipboardImage } from "@gajae-code/natives";
 import { type AutocompleteProvider, getKeybindings, matchesKey, type SlashCommand } from "@gajae-code/tui";
 import { $pickenv, logger, sanitizeText } from "@gajae-code/utils";
@@ -16,12 +17,18 @@ import {
 	type ComposerSubmissionOptions,
 	canApplyComposerSubmission,
 	type InteractiveModeContext,
+	manualCommandEscapeHandlers,
 	type SubmittedUserInput,
 	stopInteractiveActivityIndicator,
 } from "../../modes/types";
-import type { AgentSession, AgentSessionEvent, QueuedMessageEditEntry } from "../../session/agent-session";
-import { isUnsentTurnRefusal } from "../../session/internal/prompt-ingress-refusal";
-import { SKILL_PROMPT_MESSAGE_TYPE, type SkillPromptDetails } from "../../session/messages";
+import type {
+	AgentSession,
+	AgentSessionEvent,
+	QueuedMessageEditEntry,
+	SkillSelectionWait,
+} from "../../session/agent-session";
+import { isUnsentTurnRefusal, PromptPreflightCancelledError } from "../../session/internal/prompt-ingress-refusal";
+import { createSkillPromptEnvelope, sameInputImages } from "../../session/messages";
 import { operatorErrorMessage } from "../../session/operator-error-message";
 import { getUserMessageViewportAnchorIds } from "../../session/session-manager";
 import { executeBuiltinSlashCommand, isSessionResetSlashCommand } from "../../slash-commands/builtin-registry";
@@ -43,6 +50,7 @@ import {
 	imageReferenceNumbers,
 	locatePastedImageReferenceAroundCursor,
 	parsePastedImagePaths,
+	remapImageReferences,
 } from "../../utils/pasted-image-path";
 import { invalidateSessionTitleGeneration } from "../../utils/session-title-generation";
 import { generateSessionTitle, setSessionTerminalTitle } from "../../utils/title-generator";
@@ -54,6 +62,7 @@ import { type QueuedMessageMoveDirection, QueuedMessageSelectorComponent } from 
 import { focusedUiOwnsInterrupt } from "../utils/interrupt-ownership";
 import { matchesAppInterrupt } from "../utils/keybinding-matchers";
 import { createUnforwardedOptionChordWarner } from "../utils/macos-option-forwarding";
+import { mergeSubmittedInput } from "../utils/merge-submitted-input";
 
 const QUEUE_SELECTOR_NAVIGATION_ACTIONS = [
 	"tui.select.up",
@@ -116,9 +125,25 @@ type InputExtensionResult =
 	| {
 			handled: false;
 			text: string;
+			imagesRewritten: boolean;
 			inputImages: InteractiveModeContext["pendingImages"] | undefined;
+			imageSlots?: readonly number[];
+			originalDraft?: SubmittedUserInput["originalDraft"];
 			effectiveImages: InteractiveModeContext["pendingImages"];
 	  };
+
+/** Esc may already have returned queued input to the editor. Keep it after the unadmitted draft. */
+export function restorePreflightDraft(
+	ctx: InteractiveModeContext,
+	input: Pick<SubmittedUserInput, "text" | "images" | "originalDraft" | "imageSlots">,
+): void {
+	const original = input.originalDraft ?? input;
+	// Fresh submissions reclaim the leading slots; queued withdrawals keep existing slots fixed.
+	const submitted = mergeSubmittedInput({ ...original, imageSlots: input.imageSlots }, { text: "", images: [] });
+	const draft = remapImageReferences(ctx.editor.getText(), number => number + submitted.images.length);
+	ctx.pendingImages = submitted.images.concat(ctx.pendingImages);
+	ctx.editor.setText([submitted.text, draft].filter(Boolean).join("\n\n"));
+}
 
 export class InputController {
 	readonly actionRegistry: ActionRegistry<void>;
@@ -129,6 +154,8 @@ export class InputController {
 	#deferredSubmission?: {
 		text: string;
 		images?: InteractiveModeContext["pendingImages"];
+		imageSlots?: readonly number[];
+		originalDraft?: SubmittedUserInput["originalDraft"];
 		composer: ComposerSubmissionOptions;
 	};
 	#imagePlaceholderDeletionUndo?: {
@@ -380,6 +407,8 @@ export class InputController {
 	#globalInterruptUnsubscribe: (() => void) | undefined;
 	#oauthCopyUnsubscribe: (() => void) | undefined;
 	#draftClearEscapeText: string | undefined;
+	// A second Enter empties the editor again. Keep its claim even after its hook finishes.
+	#latestSubmission = new WeakMap<ComposerSubmissionOptions["editor"], symbol>();
 	/**
 	 * The drafts Alt+Enter submissions are awaiting input extensions for, one per session. The draft
 	 * stays in the editor during that wait, so Enter reaches `submitText` with the same text; the
@@ -586,7 +615,15 @@ export class InputController {
 			options.maintenance &&
 			(this.ctx.session.isCompacting || this.ctx.autoCompactionLoader || this.ctx.autoCompactionEscapeHandler)
 		) {
-			this.ctx.session.abortCompaction();
+			// Idle maintenance can overlap a standalone command. A full session
+			// interrupt would also terminate that command, which owns a separate Esc.
+			if (this.ctx.session.isBashRunning || this.ctx.session.isEvalRunning) {
+				this.ctx.goalModeController?.onUserInterrupt();
+				this.restoreQueuedMessagesToEditor();
+				this.ctx.session.abortCompaction();
+			} else {
+				this.restoreQueuedMessagesToEditor({ abort: true });
+			}
 			return true;
 		}
 		if (options.maintenance && this.ctx.session.isGeneratingHandoff) {
@@ -605,7 +642,12 @@ export class InputController {
 			}
 			this.ctx.retryEscapePrimed = false;
 		}
-		if (options.streaming && this.ctx.session.isStreaming) {
+		if (
+			options.streaming &&
+			(this.ctx.session.isStreaming ||
+				(this.ctx.session.drainableQueuedMessageCount > 0 &&
+					this.ctx.session.getQueuedMessageEntries().some(entry => entry.moveDisabledReason !== undefined)))
+		) {
 			if (this.ctx.session.hasQueuedSteering && !this.#isSteerConsumePending()) {
 				// First Esc with a queued steer: silently consume it and
 				// auto-continue via steer-on-interrupt instead of stalling on
@@ -634,7 +676,7 @@ export class InputController {
 			// focused UI before touching BTW, maintenance, retries or workflow state.
 			// Clear (Ctrl+C by default) remains a global abort, even if the same
 			// key is also configured as interrupt.
-			if (isInterruptKey && !isClearKey && focusedUiOwnsInterrupt(this.ctx)) {
+			if (isInterruptKey && !isClearKey && focusedUiOwnsInterrupt(this.ctx, data)) {
 				this.#resetEscapeGestures();
 				return undefined;
 			}
@@ -677,6 +719,12 @@ export class InputController {
 				this.#resetEscapeGestures();
 				return undefined;
 			}
+			const commandEscape = this.ctx.editor.onEscape;
+			if (commandEscape && manualCommandEscapeHandlers.has(commandEscape)) {
+				this.#resetEscapeGestures();
+				commandEscape();
+				return { consume: true };
+			}
 			if (
 				this.#handleCancellableWorkEscape({
 					loading: hookDialogActive,
@@ -706,6 +754,7 @@ export class InputController {
 	}
 
 	#abortInteractive(options?: { silent?: boolean }): Promise<void> {
+		this.ctx.goalModeController?.onUserInterrupt();
 		const sessionId = this.ctx.sessionManager.getSessionId();
 		this.#interruptCounts.set(sessionId, this.#interruptCountFor(sessionId) + 1);
 		this.#cancelPendingFollowUp();
@@ -721,10 +770,15 @@ export class InputController {
 		if (claim) claim.cancelled = true;
 	}
 
-	#clearComposer(): void {
+	#revokeComposerClaims(): void {
+		this.#latestSubmission.delete(this.ctx.editor);
 		this.#cancelPendingFollowUp();
+	}
+
+	#clearComposer(): void {
+		this.#revokeComposerClaims();
 		const text = this.ctx.editor.getText();
-		if (text.trim()) {
+		if (text.trim() && !this.ctx.pendingImages?.length) {
 			this.ctx.editor.addToHistory(text);
 		}
 		this.ctx.clearEditor();
@@ -732,25 +786,6 @@ export class InputController {
 
 	setupKeyHandlers(): void {
 		this.ctx.editor.setActionKeys("app.interrupt", this.ctx.keybindings.getKeys("app.interrupt"));
-		this.ctx.editor.shouldBypassAutocompleteOnEscape = () => {
-			const bypassAutocomplete = Boolean(
-				this.ctx.loadingAnimation ||
-					this.ctx.hasActiveBtw() ||
-					(this.#isSteerConsumePending() && this.ctx.session.hasQueuedSteering) ||
-					this.ctx.session.isStreaming ||
-					this.ctx.session.isCompacting ||
-					this.ctx.session.isGeneratingHandoff ||
-					this.ctx.session.isRetrying ||
-					this.ctx.session.isBashRunning ||
-					this.ctx.session.isEvalRunning ||
-					this.ctx.autoCompactionLoader ||
-					this.ctx.retryLoader ||
-					this.ctx.autoCompactionEscapeHandler ||
-					this.ctx.retryEscapeHandler,
-			);
-			if (!bypassAutocomplete) this.#resetEscapeGestures();
-			return bypassAutocomplete;
-		};
 		this.#installGlobalInterruptListener();
 		this.#installOAuthCopyListener();
 
@@ -1127,6 +1162,8 @@ export class InputController {
 			this.ctx.showStatus("The queued follow-up is still being prepared.");
 			return;
 		}
+		const submission = text && this.#canModifyComposer(composer) ? Symbol() : undefined;
+		if (submission) this.#latestSubmission.set(composer.editor, submission);
 		const submittedBashMode = this.ctx.isBashMode;
 		const submittedBashNoContext = this.ctx.isBashNoContext;
 		if ((!isSettingsInitialized() || settings.get("emojiAutocomplete")) && text) text = expandEmoticons(text);
@@ -1178,11 +1215,14 @@ export class InputController {
 				this.ctx.editor.setText("");
 				this.ctx.pendingImages = [];
 				this.ctx.onInputCallback({ text: "", cancelled: false, started: true });
+			} else {
+				this.ctx.showStatus("Agent is already running; continue is only available when idle");
 			}
 			return;
 		}
 
 		const pendingImages = this.ctx.pendingImages;
+		const submittedBuffer = composer.editor.getText();
 		// The draft as submitted, before an input extension rewrites it. A refusal must hand this
 		// back rather than the rewrite, or resubmitting applies the extension a second time.
 		const draftText = text;
@@ -1197,6 +1237,9 @@ export class InputController {
 		}
 		const submittedSessionId = this.ctx.sessionManager.getSessionId();
 		const submittedBranch = this.#currentBranchGeneration();
+		// Input hooks can outlive the turn while model selection still owns admission.
+		// Keep Enter on the queue path so the waiting submission remains withdrawable.
+		const submittedWhileStreaming = this.ctx.session.isStreaming;
 		const extensionResult = await this.#applyInputExtensionsInOrder(
 			text,
 			pendingImages,
@@ -1224,13 +1267,14 @@ export class InputController {
 				this.ctx.ui.requestRender();
 			}
 			if (this.#canModifyComposer(composer)) {
+				composer.editor.consumeHistoryDraft?.(pendingImages);
 				this.ctx.editor.setText("");
 			}
 			this.#clearPendingImagesIfOwnedBy(pendingImages, composer);
 			return;
 		}
 		text = extensionResult.text;
-		const { inputImages, effectiveImages } = extensionResult;
+		const { inputImages, effectiveImages, imageSlots, originalDraft, imagesRewritten } = extensionResult;
 
 		if (!text) return;
 
@@ -1238,7 +1282,7 @@ export class InputController {
 		const slashResult = await executeBuiltinSlashCommand(text, {
 			ctx: this.ctx,
 			handleBackgroundCommand: () => this.handleBackgroundCommand(),
-			composer,
+			composer: text === draftText && !imagesRewritten ? composer : { ...composer, inputRewritten: true },
 		});
 		if (slashResult === true) {
 			return;
@@ -1274,7 +1318,7 @@ export class InputController {
 				this.#busyStreamingBehavior(),
 				composer,
 				pendingImages,
-				effectiveImages,
+				extensionResult,
 				draftText,
 			)
 		) {
@@ -1339,14 +1383,36 @@ export class InputController {
 			}
 		}
 
+		// The session may resolve an inline skill before the TUI skill map catches up.
+		const rewrittenSkillCandidate = text !== draftText || imagesRewritten;
 		// Queue input during compaction
 		if (this.ctx.session.isCompacting) {
 			invalidateSessionTitleGeneration(this.ctx.sessionManager);
-			if ((inputImages?.length ?? 0) > 0) {
-				this.ctx.showStatus("Compaction in progress. Retry after it completes to send images.");
+			// Esc restores originalText even when an input hook removed every image.
+			if (inputImages?.length || originalDraft?.images?.length) {
+				// Enter already emptied the editor. The compaction queue cannot carry images,
+				// so return the original draft, not an extension rewrite that would run twice.
+				// Keep it out of text-only history: after discard, a new paste can reuse the same image slot.
+				if (
+					!submission ||
+					this.#latestSubmission.get(composer.editor) !== submission ||
+					!this.#handBackDraft(draftText, pendingImages, composer)
+				) {
+					this.ctx.showStatus("Compaction in progress. Image prompt not queued or restored.");
+					return;
+				}
+				composer.editor.rememberImageDraft?.(draftText, pendingImages, this.ctx);
+				this.ctx.showStatus(
+					"Compaction in progress. Images cannot be queued yet; draft kept. Send it again after compaction.",
+				);
 				return;
 			}
-			this.ctx.queueCompactionMessage(text, "steer", composer);
+			// A skill unknown at submission can become available before the queue is flushed.
+			this.ctx.queueCompactionMessage(text, "steer", {
+				...composer,
+				...(originalDraft && { originalText: originalDraft.text }),
+				...(rewrittenSkillCandidate ? { inputRewritten: true } : {}),
+			});
 			this.#titleQueuedCompactionText(text);
 			return;
 		}
@@ -1355,14 +1421,17 @@ export class InputController {
 		// selected: "steer" interrupts the active turn, "queue" defers the
 		// prompt to run after the active turn completes (in submission order).
 		// This handles extension commands (execute immediately), prompt template expansion, and queueing
-		if (this.ctx.session.isStreaming) {
+		if (submittedWhileStreaming || this.ctx.session.isStreaming || this.ctx.session.isModelSelectionPending) {
 			invalidateSessionTitleGeneration(this.ctx.sessionManager);
 			// A turn started by a skill command has no user message yet, so the
 			// first typed message can arrive here instead of the idle path.
 			this.maybeGenerateSessionTitle(text);
 			if (this.#canModifyComposer(composer)) {
 				this.ctx.editor.addToHistory(text);
-				this.ctx.editor.setText("");
+				// Enter already emptied the buffer. Input typed during the extension pass belongs to the next draft.
+				if (this.ctx.editor.getText() === submittedBuffer && this.ctx.pendingImages === pendingImages) {
+					this.ctx.editor.setText("");
+				}
 			}
 			const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
 			this.#clearPendingImagesIfOwnedBy(pendingImages, composer);
@@ -1376,9 +1445,18 @@ export class InputController {
 					? { streamingBehavior, images, followUpQueuePolicy: "sequential" as const }
 					: { streamingBehavior, images, steerQueuePolicy: "sequential" as const };
 			await this.#sendOrHandBack(draftText, pendingImages, composer, () =>
-				this.ctx.withLocalSubmission(text, () => this.ctx.session.prompt(text, promptOptions), {
-					imageCount: images?.length ?? 0,
-				}),
+				this.ctx.withLocalSubmission(
+					text,
+					() =>
+						this.ctx.session.prompt(text, {
+							...promptOptions,
+							...(rewrittenSkillCandidate ? { inputRewritten: true } : {}),
+							onPendingSubmissionChange: () => this.#refreshPendingSubmissions(),
+						}),
+					{
+						imageCount: images?.length ?? 0,
+					},
+				),
 			);
 			this.ctx.updatePendingMessagesDisplay();
 			this.ctx.ui.requestRender();
@@ -1391,20 +1469,24 @@ export class InputController {
 		this.ctx.flushPendingBashComponents();
 
 		this.maybeGenerateSessionTitle(text);
+		const promptComposer: ComposerSubmissionOptions = rewrittenSkillCandidate
+			? { ...composer, inputRewritten: true }
+			: composer;
 
+		const images = inputImages?.length ? [...inputImages] : undefined;
+		const input = { text, images, imageSlots, ...(originalDraft && { originalDraft }) };
 		if (this.ctx.onInputCallback) {
-			// Include any pending images from clipboard paste
-			const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
 			this.#clearPendingImagesIfOwnedBy(pendingImages, composer);
 
 			// Render user message immediately, then let session events catch up
-			const submission = this.ctx.startPendingSubmission({ text, images }, composer);
+			const submission = this.ctx.startPendingSubmission(input, promptComposer);
 
 			this.ctx.onInputCallback(submission);
+			composer.editor.consumeHistoryDraft?.(pendingImages);
 		} else if (!this.#deferredSubmission) {
-			const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
-			this.#deferredSubmission = { text, images, composer };
+			this.#deferredSubmission = { ...input, composer: promptComposer };
 			if (this.#canModifyComposer(composer)) {
+				composer.editor.consumeHistoryDraft?.(pendingImages);
 				this.ctx.editor.setText("");
 				this.#clearPendingImagesIfOwnedBy(pendingImages, composer);
 				this.ctx.editor.addToHistory(text);
@@ -1423,10 +1505,8 @@ export class InputController {
 		const deferredSubmission = this.#deferredSubmission;
 		if (!deferredSubmission) return undefined;
 		this.#deferredSubmission = undefined;
-		return this.ctx.startPendingSubmission(
-			{ text: deferredSubmission.text, images: deferredSubmission.images },
-			{ ownsComposer: false, editor: deferredSubmission.composer.editor },
-		);
+		const { composer, ...input } = deferredSubmission;
+		return this.ctx.startPendingSubmission(input, { ...composer, ownsComposer: false });
 	}
 
 	takeDeferredSubmissionForShutdown(): { text: string; images?: InteractiveModeContext["pendingImages"] } | undefined {
@@ -1448,7 +1528,7 @@ export class InputController {
 		if (now - this.ctx.lastSigintTime < 500) {
 			void this.ctx.shutdown();
 		} else {
-			this.#cancelPendingFollowUp();
+			this.#revokeComposerClaims();
 			this.ctx.clearEditor();
 			this.ctx.lastSigintTime = now;
 		}
@@ -1508,6 +1588,14 @@ export class InputController {
 		};
 		const pane = new QueuePaneComponent(entries, {
 			selectedIndex,
+			refreshIfStale: (entry, index) => {
+				const current = this.ctx.session.getQueuedMessageEntries();
+				const next = this.#staleQueueSelection(entry, index, current);
+				if (next === undefined) return false;
+				if (current.length === 0) close();
+				else refresh(next);
+				return true;
+			},
 			formatKeyHint: key => this.ctx.keybindings.formatKeyHint(key),
 			formatSelectAction: action => this.ctx.keybindings.getDisplayString(action),
 			matchesSelectAction: (keyData, action) =>
@@ -1586,8 +1674,13 @@ export class InputController {
 		}
 		if (outcome.reason === "compaction") {
 			this.ctx.showWarning("Cannot send immediately while compaction is in progress");
+		} else if (outcome.reason === "no_active_run") {
+			this.ctx.showWarning("No active run to steer. The message is still waiting for the model switch.");
 		} else if (outcome.reason === "run_bound") {
-			this.ctx.showWarning("This queued message is bound to the current run and cannot be sent as a new prompt");
+			this.ctx.showWarning("This message is bound to its original run. Restore it to the editor to retry.");
+		} else if (outcome.reason === "stale") {
+			this.ctx.showWarning("The selected message is no longer queued.");
+			this.ctx.updatePendingMessagesDisplay();
 		} else {
 			this.ctx.showStatus("Send already in progress");
 		}
@@ -1653,6 +1746,18 @@ export class InputController {
 		this.ctx.ui.setFocus(this.ctx.editor);
 	}
 
+	// Consume the stale move instead of applying it to a replacement row at the same index.
+	#staleQueueSelection(
+		entry: QueuedMessageEditEntry,
+		index: number,
+		current: QueuedMessageEditEntry[],
+	): number | undefined {
+		const live = current[index];
+		if (live?.id === entry.id && live.moveDisabledReason === entry.moveDisabledReason) return undefined;
+		const retained = current.findIndex(row => row.id === entry.id);
+		return retained < 0 ? index : retained;
+	}
+
 	#showQueuedMessageSelector(entries: QueuedMessageEditEntry[], selectedIndex = 0): void {
 		const selector = new QueuedMessageSelectorComponent(
 			entries,
@@ -1699,6 +1804,16 @@ export class InputController {
 			},
 			{
 				selectedIndex,
+				refreshIfStale: (entry, index) => {
+					const current = this.#getEditableQueuedMessages();
+					const next = this.#staleQueueSelection(entry, index, current);
+					if (next === undefined) return false;
+					if (current.length === 0) {
+						this.#restoreEditorFocus();
+						this.ctx.ui.requestRender();
+					} else this.#showQueuedMessageSelector(current, next);
+					return true;
+				},
 				formatKeyHint: key => this.ctx.keybindings.formatKeyHint(key),
 				formatSelectAction: action => this.ctx.keybindings.getDisplayString(action),
 				matchesSelectAction: (keyData, action) =>
@@ -1719,7 +1834,10 @@ export class InputController {
 		this.ctx.ui.requestRender();
 	}
 
-	#removeQueuedMessageForEditing(id: string): string | undefined {
+	#removeQueuedMessageForEditing(
+		id: string,
+		onPendingRemoved?: (images: readonly ImageContent[]) => void,
+	): string | undefined {
 		const compactionPrefix = "compaction:";
 		if (id.startsWith(compactionPrefix)) {
 			const index = Number(id.slice(compactionPrefix.length));
@@ -1727,7 +1845,7 @@ export class InputController {
 			const [entry] = this.ctx.compactionQueuedMessages.splice(index, 1);
 			return entry?.text;
 		}
-		return this.ctx.session.removeQueuedMessageForEditing(id);
+		return this.ctx.session.removeQueuedMessageForEditing(id, onPendingRemoved);
 	}
 	#parseCompactionQueuedMessageId(id: string): number | undefined {
 		const compactionPrefix = "compaction:";
@@ -1785,17 +1903,33 @@ export class InputController {
 			this.ctx.updatePendingMessagesDisplay();
 			return 0;
 		}
-		const queuedText = this.#removeQueuedMessageForEditing(entry.id);
-		if (!queuedText) {
+		let images: readonly ImageContent[] | undefined;
+		const queuedText = this.#removeQueuedMessageForEditing(entry.id, pendingImages => {
+			images = pendingImages;
+		});
+		if (queuedText === undefined) {
 			this.ctx.updatePendingMessagesDisplay();
 			return 0;
 		}
 
 		this.ctx.locallySubmittedUserSignatures.delete(`${queuedText}\u00000`);
-		this.#invalidateImagesForRestoredText(queuedText);
-		this.ctx.editor.setText(queuedText);
+		this.#restoreQueuedInput(queuedText, images);
 		this.ctx.updatePendingMessagesDisplay();
 		return 1;
+	}
+
+	#restoreQueuedInput(text: string, images: readonly ImageContent[] | undefined): void {
+		if (images !== undefined) {
+			const merged = mergeSubmittedInput(
+				{ text, images },
+				{ text: this.ctx.editor.getText(), images: this.ctx.pendingImages },
+			);
+			this.ctx.pendingImages = merged.images;
+			this.ctx.editor.setText(merged.text);
+		} else {
+			this.#invalidateImagesForRestoredText(text);
+			this.ctx.editor.setText(text);
+		}
 	}
 
 	/**
@@ -1858,25 +1992,24 @@ export class InputController {
 
 	/**
 	 * Dispatch skill slash invocation(s) (`/skill:<name>`) through custom messages
-	 * using the supplied `streamingBehavior`. Returns true if the text contains a
+	 * using the requested queue behavior. Returns true if the text contains a
 	 * recognised canonical skill command or command chain and was dispatched. A
 	 * failure to load a skill file is surfaced via `showError` but still returns
 	 * true — the editor was already cleared on the success path, so falling
 	 * through to plain-text handling at that point would double-submit. Returns
 	 * false when the text has no registered canonical skill invocation, so the
 	 * caller can fall through to plain-text handling (this branch
-	 * leaves the editor state untouched). `streamingBehavior` is only consulted
-	 * while the agent is streaming; the idle path of `promptCustomMessage`
-	 * ignores it.
+	 * leaves the editor state untouched). The idle path of `promptCustomMessage`
+	 * ignores queue behavior.
 	 */
 	async #invokeSkillCommand(
 		text: string,
 		origin: { sessionId: string; branchGeneration: number },
-		streamingBehavior: "steer" | "followUp",
-		options?: ComposerSubmissionOptions,
-		pendingImages: InteractiveModeContext["pendingImages"] = this.ctx.pendingImages,
-		effectiveImages: InteractiveModeContext["pendingImages"] = pendingImages,
-		draftText?: string,
+		requestedBehavior: "steer" | "followUp",
+		options: ComposerSubmissionOptions | undefined,
+		pendingImages: InteractiveModeContext["pendingImages"],
+		extensionResult: Extract<InputExtensionResult, { handled: false }>,
+		draftText: string,
 	): Promise<boolean> {
 		const invocations = parseSkillInvocations(text, this.ctx.skillCommands ?? new Map());
 		if (invocations.length === 0) return false;
@@ -1885,7 +2018,7 @@ export class InputController {
 		// before its first await: clearing the editor makes onChange("") schedule a
 		// microtask that empties `ctx.pendingImages`, so reading it here finds nothing.
 		const imagesByInvocation = invocations.map(invocation => {
-			const referenced = this.#referencedImagesForText(invocation.args, effectiveImages);
+			const referenced = this.#referencedImagesForText(invocation.args, extensionResult.effectiveImages);
 			return referenced.length > 0 ? referenced : undefined;
 		});
 		const ownsComposer = !options || this.#canModifyComposer(options);
@@ -1893,14 +2026,43 @@ export class InputController {
 		// extensions first: the user may have typed or re-attached something newer meanwhile, so
 		// it only clears a composer that still holds this submission's draft and attachments.
 		const clearsComposer =
-			ownsComposer && (options !== undefined || this.#composerStillHolds(draftText ?? text, pendingImages));
+			ownsComposer && (options !== undefined || this.#composerStillHolds(draftText, pendingImages));
 		if (ownsComposer) this.ctx.editor.addToHistory(text);
 		if (clearsComposer) this.ctx.editor.setText("");
 		let dispatched = 0;
+		let streamingBehavior = requestedBehavior;
+		let waiter: SkillSelectionWait | undefined;
+		let forcing: typeof waiter;
+		let remaining = draftText ?? text;
+		const reserve = () => {
+			if (waiter || !this.ctx.session.isModelSelectionPending) return;
+			// Never offer an already dispatched prefix of a chain for resubmission.
+			if (dispatched > 0) {
+				remaining = invocations
+					.slice(dispatched)
+					.map(({ commandName, args }) => `/${commandName} ${args}`.trimEnd())
+					.join("\n");
+			}
+			const images = this.#visiblePendingImagesForText(remaining, pendingImages) ?? [];
+			waiter = this.ctx.session.beginSkillSelectionWait(remaining, streamingBehavior, images, () =>
+				this.#refreshPendingSubmissions(),
+			);
+		};
+		const revoked = () => {
+			const outcome = waiter?.close();
+			waiter = undefined;
+			if (outcome === "cancelled") this.#handBackDraft(remaining, pendingImages, options, true);
+			return outcome === "cancelled" || outcome === "withdrawn";
+		};
+		let accepted = false;
+		const onPreflightAccepted = () => {
+			accepted = true;
+		};
 		try {
 			for (let index = 0; index < invocations.length; index += 1) {
 				const invocation = invocations[index];
 				if (!invocation) continue;
+				reserve();
 				const activationResult = await resolveSubskillActivationForSkillInvocation({
 					cwd: this.ctx.sessionManager.getCwd(),
 					sessionId: this.ctx.session.sessionId,
@@ -1913,23 +2075,44 @@ export class InputController {
 					cwd: this.ctx.sessionManager.getCwd(),
 					sessionId: this.ctx.session.sessionId,
 				});
+				// Skills bypass prompt(). Fence before choosing idle vs streaming delivery
+				// or registering a display twin, including for each skill in a chain.
+				reserve();
+				while (
+					waiter &&
+					!waiter.signal.aborted &&
+					waiter.forcedRun === undefined &&
+					this.ctx.session.isModelSelectionPending
+				) {
+					await waiter.wait();
+				}
+				forcing = waiter?.forcedRun !== undefined ? waiter : undefined;
+				if (revoked()) return true;
 				// Activation and prompt building await. New Session can finish meanwhile, and this
 				// AgentSession accepts the dispatch afterwards, so images would reach the successor.
 				if (this.ctx.sessionManager.getSessionId() !== origin.sessionId) return true;
 				if (!this.#branchUnchanged(origin.branchGeneration)) {
 					// The composer was cleared before the awaits, so hand the text back for resubmission.
-					this.#refuseAfterBranchChange(draftText ?? text, pendingImages, options);
+					this.#refuseAfterBranchChange(draftText, pendingImages, options);
 					return true;
 				}
-				const details: SkillPromptDetails = built.details;
+				const details = built.details;
 				const displayText = `/${invocation.commandName}${activationResult.cleanedArgs ? ` ${activationResult.cleanedArgs}` : ""}`;
 				// When the agent is streaming, register a compact slash-form text as
 				// the pending-display twin BEFORE dispatching the CustomMessage. The
 				// returned tag is embedded in details so AgentSession.#handleAgentEvent
 				// can remove the matching display entry when the agent consumes this
 				// message (mirrors the user-message dequeue path).
-				if (this.ctx.session.isStreaming) {
-					const tag = this.ctx.session.enqueueCustomMessageDisplay(displayText, streamingBehavior);
+				const streaming = this.ctx.session.isStreaming;
+				const queueSkill = streaming || this.ctx.session.hasPromptAdmission;
+				if (queueSkill) {
+					// Without a live run, steer falls back to follow-up. Keep the rest of
+					// the chain there too: streaming may start between skills and steers drain first.
+					if (!streaming && !forcing && invocations.length > 1) streamingBehavior = "followUp";
+					const tag = this.ctx.session.enqueueCustomMessageDisplay(
+						displayText,
+						forcing ? "steer" : streamingBehavior,
+					);
 					details.__pendingDisplayTag = tag;
 				}
 				const isLast = index === invocations.length - 1;
@@ -1941,46 +2124,68 @@ export class InputController {
 							{ type: "text" as const, text: built.message },
 							...images.flatMap(({ number, image }) => [
 								{ type: "text" as const, text: `[image ${number}]` },
-								image,
+								// A later hook must not mutate a draft restored on cancellation.
+								{ ...image },
 							]),
 						]
 					: built.message;
-				if (!this.ctx.session.isStreaming && !isLast) {
-					await this.ctx.session.sendCustomMessage({
-						customType: SKILL_PROMPT_MESSAGE_TYPE,
-						content,
-						display: true,
-						details,
-						attribution: "user",
-					});
+				// Dispatch the transformed command, but never attribute a rewrite to the user.
+				const skillPrompt = createSkillPromptEnvelope(
+					content,
+					details,
+					text === draftText && !extensionResult.imagesRewritten,
+				);
+				if (!queueSkill && !isLast) {
+					await this.ctx.session.sendCustomMessage(skillPrompt);
 					dispatched += 1;
 					continue;
 				}
 				await this.ctx.session.promptCustomMessage(
-					{
-						customType: SKILL_PROMPT_MESSAGE_TYPE,
-						content,
-						display: true,
-						details,
-						attribution: "user",
-					},
-					streamingBehavior === "followUp"
-						? { streamingBehavior, followUpQueuePolicy: "sequential" }
-						: { streamingBehavior, steerQueuePolicy: "sequential" },
+					skillPrompt,
+					forcing
+						? {
+								streamingBehavior: "steer",
+								steerQueuePolicy: "sequential",
+								expectedPromptHandle: forcing.forcedRun,
+								onPreflightAccepted,
+								skillWait: forcing,
+							}
+						: streamingBehavior === "followUp"
+							? { streamingBehavior, followUpQueuePolicy: "sequential", onPreflightAccepted }
+							: { streamingBehavior, steerQueuePolicy: "sequential", onPreflightAccepted },
 				);
+				forcing?.settle(true);
+				forcing = undefined;
 				dispatched += 1;
 			}
 			if (clearsComposer && this.ctx.pendingImages === pendingImages) this.ctx.pendingImages = [];
-			if (this.ctx.session.isStreaming) {
+			if (this.ctx.session.isStreaming || this.ctx.session.hasPromptAdmission) {
 				this.ctx.updatePendingMessagesDisplay();
 				this.ctx.ui.requestRender();
 			}
 		} catch (err) {
+			waiter?.settle(false);
+			if (revoked()) return true;
 			// Refused at prompt ingress or by session ownership before any skill message was sent, so nothing was recorded. Once one
 			// went out the draft stays consumed: resending it would run that skill a second time.
-			if (dispatched === 0 && isUnsentTurnRefusal(err))
-				this.#handBackDraft(draftText ?? text, pendingImages, options);
+			if (err instanceof Error && err.name === "PromptPreflightCancelledError") {
+				if (
+					!accepted &&
+					dispatched === 0 &&
+					ownsComposer &&
+					this.ctx.sessionManager.getSessionId() === origin.sessionId &&
+					this.#branchUnchanged(origin.branchGeneration)
+				) {
+					this.#restoreCancelledDraft(draftText, extensionResult);
+				}
+				return true;
+			}
+			if (!accepted && dispatched === 0 && isUnsentTurnRefusal(err))
+				this.#handBackDraft(draftText, pendingImages, options);
 			this.ctx.showError(`Failed to load skill: ${operatorErrorMessage(err, String(err))}`);
+		} finally {
+			forcing?.settle(false);
+			if (dispatched > 0) (options?.editor ?? this.ctx.editor).consumeHistoryDraft?.(pendingImages);
 		}
 		return true;
 	}
@@ -2073,23 +2278,31 @@ export class InputController {
 				});
 				this.ctx.ui.requestRender();
 			}
+			this.ctx.editor.consumeHistoryDraft?.(pendingImages);
 			this.#clearFollowUpComposer(draft, pendingImages);
 			return;
 		}
 		const text = extensionResult.text;
 		if (!text) return;
+		const rewrittenSkillCandidate = text !== draft || extensionResult.imagesRewritten;
 		if (this.#rejectUnattachedImageReferences(text, extensionResult.effectiveImages)) return;
 		if (this.ctx.session.isCompacting) {
 			// Compaction may have started during the extension await, after the pre-await image
 			// check. The queue stores text only, so an image-bearing draft stays in the composer.
-			if ((extensionResult.inputImages?.length ?? 0) > 0 || extensionResult.effectiveImages.some(Boolean)) {
+			if (
+				extensionResult.inputImages?.length ||
+				extensionResult.originalDraft?.images?.length ||
+				extensionResult.effectiveImages.some(Boolean)
+			) {
 				this.ctx.showStatus("Compaction in progress. Retry after it completes to send images.");
 				return;
 			}
 			// The extension await let the user keep typing; only an untouched composer is cleared.
 			this.ctx.queueCompactionMessage(text, "followUp", {
+				originalText: draft,
 				ownsComposer: this.#composerStillHolds(draft, pendingImages),
 				editor: this.ctx.editor,
+				...(rewrittenSkillCandidate ? { inputRewritten: true } : {}),
 			});
 			this.#titleQueuedCompactionText(text);
 			return;
@@ -2135,7 +2348,7 @@ export class InputController {
 				"followUp",
 				undefined,
 				pendingImages,
-				extensionResult.effectiveImages,
+				extensionResult,
 				draft,
 			)
 		) {
@@ -2143,7 +2356,7 @@ export class InputController {
 		}
 
 		this.maybeGenerateSessionTitle(text);
-		if (this.ctx.session.isStreaming) {
+		if (this.ctx.session.isStreaming || this.ctx.session.isModelSelectionPending) {
 			this.ctx.editor.addToHistory(text);
 			this.#clearFollowUpComposer(draft, pendingImages);
 			await this.#sendOrHandBack(draft, pendingImages, undefined, () =>
@@ -2151,9 +2364,11 @@ export class InputController {
 					text,
 					() =>
 						this.ctx.session.prompt(text, {
+							...(rewrittenSkillCandidate ? { inputRewritten: true } : {}),
 							streamingBehavior: "followUp",
 							images,
 							followUpQueuePolicy: "sequential",
+							onPendingSubmissionChange: () => this.#refreshPendingSubmissions(),
 						}),
 					{ imageCount: images?.length ?? 0 },
 				),
@@ -2163,16 +2378,62 @@ export class InputController {
 			return;
 		}
 
-		// Not streaming — just submit normally
+		// The input hook can outlast the stream. Like Enter, opt into rejection if
+		// Esc cancels the fresh prompt before admission, without rerunning the hook.
+		// Another prompt may not be streaming yet: stay a follow-up, so this one queues behind it.
 		this.ctx.editor.addToHistory(text);
 		this.#clearFollowUpComposer(draft, pendingImages);
-		await this.#sendOrHandBack(draft, pendingImages, undefined, () =>
-			this.ctx.withLocalSubmission(
+		let accepted = false;
+		try {
+			await this.ctx.withLocalSubmission(
 				text,
-				() => (images ? this.ctx.session.prompt(text, { images }) : this.ctx.session.prompt(text)),
+				() =>
+					this.ctx.session.prompt(text, {
+						streamingBehavior: "followUp",
+						images,
+						followUpQueuePolicy: "sequential",
+						...(rewrittenSkillCandidate ? { inputRewritten: true } : {}),
+						onPendingSubmissionChange: () => this.#refreshPendingSubmissions(),
+						onPreflightAccepted: () => {
+							accepted = true;
+						},
+					}),
 				{ imageCount: images?.length ?? 0 },
-			),
-		);
+			);
+			this.#refreshPendingSubmissions();
+		} catch (error) {
+			if (!accepted && error instanceof Error && error.name === "PromptPreflightCancelledError") {
+				if (
+					this.ctx.sessionManager.getSessionId() === submittedSessionId &&
+					this.#branchUnchanged(submittedBranch)
+				) {
+					this.#restoreCancelledDraft(draft, extensionResult);
+				}
+				return;
+			}
+			if (!accepted && isUnsentTurnRefusal(error)) this.#handBackDraft(draft, pendingImages);
+			throw error;
+		}
+	}
+
+	#restoreCancelledDraft(draft: string, result: Extract<InputExtensionResult, { handled: false }>): void {
+		const { originalDraft, imageSlots, inputImages: images } = result;
+		// Alt+Enter leaves the draft editable during the hook. A replacement may
+		// still share the original slots, even after the attachment array changed.
+		const current = this.ctx.editor.getText();
+		const originals = originalDraft ? originalDraft.images : images;
+		const missingImage = originals?.some((image, index) => {
+			const slot = imageSlots?.[index] ?? index + 1;
+			const live = this.ctx.pendingImages[slot - 1];
+			return live?.data !== image.data || live?.mimeType !== image.mimeType;
+		});
+		if (missingImage) {
+			restorePreflightDraft(this.ctx, { text: draft, images, originalDraft, imageSlots });
+		} else if (current.trim() !== draft) {
+			this.ctx.editor.setText([draft, current].filter(Boolean).join("\n\n"));
+		}
+		this.ctx.updateEditorBorderColor();
+		this.ctx.ui.requestRender();
 	}
 
 	/** Send editor text explicitly as a queued next-turn message. */
@@ -2182,23 +2443,32 @@ export class InputController {
 
 	restoreLatestQueuedMessageToEditor(): number {
 		const compactionQueued = this.ctx.compactionQueuedMessages.pop();
-		const queuedText = compactionQueued?.text ?? this.ctx.session.popLastQueuedMessage();
-		if (!queuedText) {
+		let images: readonly ImageContent[] | undefined;
+		const queuedText =
+			compactionQueued?.text ??
+			this.ctx.session.popLastQueuedMessage(pendingImages => {
+				images = pendingImages;
+			});
+		if (queuedText === undefined) {
 			this.ctx.updatePendingMessagesDisplay();
 			return 0;
 		}
 
 		this.ctx.locallySubmittedUserSignatures.delete(`${queuedText}\u00000`);
-		this.#invalidateImagesForRestoredText(queuedText);
-		this.ctx.editor.setText(queuedText);
+		const draft = compactionQueued?.originalText ?? queuedText;
+		this.#restoreQueuedInput(draft, images);
 		this.ctx.updatePendingMessagesDisplay();
 		return 1;
 	}
 
 	restoreQueuedMessagesToEditor(options?: { abort?: boolean; currentText?: string }): number {
 		this.ctx.locallySubmittedUserSignatures.clear();
-		const { steering, followUp } = this.ctx.session.clearQueue();
-		const compactionQueued = (this.ctx.compactionQueuedMessages ?? []).map(entry => entry.text);
+		// Keep attachments keyed by queue position: two rows can have identical text.
+		const attachments: Record<"steer" | "followUp", (readonly ImageContent[])[]> = { steer: [], followUp: [] };
+		const { steering, followUp } = this.ctx.session.clearQueue((mode, index, images) => {
+			attachments[mode][index] = images;
+		});
+		const compactionQueued = (this.ctx.compactionQueuedMessages ?? []).map(entry => entry.originalText ?? entry.text);
 		this.ctx.compactionQueuedMessages = [];
 		const allQueued = [...steering, ...followUp, ...compactionQueued];
 		if (allQueued.length === 0) {
@@ -2208,13 +2478,32 @@ export class InputController {
 			}
 			return 0;
 		}
-		const queuedText = allQueued.join("\n\n");
-		this.#invalidateImagesForRestoredText(queuedText);
 		const currentText = options?.currentText ?? this.ctx.editor.getText();
+		const hasPending = attachments.steer.length > 0 || attachments.followUp.length > 0;
+		if (hasPending) {
+			const reservedSlots = new Set(imageReferenceNumbers(currentText));
+			let images = this.ctx.pendingImages;
+			for (const [index, text] of allQueued.entries()) {
+				const row =
+					index < steering.length ? attachments.steer[index] : attachments.followUp[index - steering.length];
+				// Reserve empty slots for missing references so they cannot bind to another row or draft.
+				const slots = [...(row ?? [])];
+				const count = new Set(imageReferenceNumbers(text)).size;
+				if (count > slots.length) slots.length = count;
+				if (!slots.length) continue;
+				const merged = mergeSubmittedInput({ text, images: slots }, { text: "", images, reservedSlots });
+				images = merged.images;
+				allQueued[index] = merged.text;
+			}
+			this.ctx.pendingImages = images;
+		}
+		const queuedText = allQueued.join("\n\n");
+		if (!hasPending) this.#invalidateImagesForRestoredText(queuedText);
 		const combinedText = [queuedText, currentText].filter(t => t.trim()).join("\n\n");
 		this.ctx.editor.setText(combinedText);
 		this.ctx.updatePendingMessagesDisplay();
 		if (options?.abort) {
+			this.ctx.showStatus("Restored unsent queued messages to the editor");
 			void this.#abortInteractive();
 		}
 		return allQueued.length;
@@ -2572,37 +2861,40 @@ export class InputController {
 		pendingImages: InteractiveModeContext["pendingImages"],
 	): Promise<InputExtensionResult> {
 		const runner = this.ctx.session.extensionRunner;
-		let inputImages = this.#visiblePendingImagesForText(text, pendingImages);
+		const referenced = this.#referencedImagesForText(text, pendingImages);
+		const imageSlots = referenced.length ? referenced.map(({ number }) => number) : undefined;
+		let inputImages = referenced.length ? referenced.map(({ image }) => image) : undefined;
 		// Only the images the submitted text selected qualify, so an extension that rewrites the
 		// text cannot pull in another pending attachment.
 		let effectiveImages = this.#selectedImagesByNumber(text, pendingImages);
 		let resultText = text;
+		let originalDraft: SubmittedUserInput["originalDraft"];
+		let imagesRewritten = false;
 		if (runner?.hasHandlers("input")) {
-			// `InputEvent.images` is mutable and the runner reports no change when the handler
-			// returns the same array, so compare against a copy taken before the call.
-			const imagesBefore = inputImages ? [...inputImages] : undefined;
+			originalDraft = { text, images: inputImages };
+			// Isolate mutable hook objects without copying their immutable data strings.
+			const imagesBefore = inputImages;
+			inputImages = inputImages?.map(image => ({ ...image }));
 			const result = await runner.emitInput(text, inputImages, "interactive");
 			if (result?.handled) {
 				return { handled: true, handledText: result.text === undefined ? "" : sanitizeText(result.text).trim() };
 			}
 			if (result?.text !== undefined) resultText = result.text.trim();
 			if (result?.images !== undefined) inputImages = result.images;
-			if (inputImages !== undefined && !this.#sameImages(imagesBefore, inputImages)) {
+			imagesRewritten = !sameInputImages(imagesBefore, inputImages);
+			if (inputImages !== undefined && imagesRewritten) {
 				effectiveImages = this.#alignReplacedImages(text, pendingImages, inputImages);
 			}
 		}
-		return { handled: false, text: resultText, inputImages, effectiveImages };
-	}
-
-	#sameImages(
-		before: InteractiveModeContext["pendingImages"] | undefined,
-		after: InteractiveModeContext["pendingImages"],
-	): boolean {
-		return (
-			before !== undefined &&
-			before.length === after.length &&
-			before.every((image, index) => image === after[index])
-		);
+		return {
+			handled: false,
+			text: resultText,
+			inputImages,
+			effectiveImages,
+			imageSlots,
+			originalDraft,
+			imagesRewritten,
+		};
 	}
 
 	#nextImagePlaceholder(): string {
@@ -2643,19 +2935,31 @@ export class InputController {
 
 	/**
 	 * The submission cleared the composer before it was sent, and emptying the editor also dropped
-	 * its attachments. Give back both, but only into a composer nothing newer has used.
+	 * its attachments. Only preflight cancellation merges both into a newer draft.
 	 */
 	#handBackDraft(
 		text: string,
 		pendingImages: InteractiveModeContext["pendingImages"],
 		composer?: ComposerSubmissionOptions,
-	): void {
+		preserveAlongsideNewerDraft = false,
+	): boolean {
 		const available = !composer || this.#canModifyComposer(composer);
 		const imagesFree = this.ctx.pendingImages.length === 0 || this.ctx.pendingImages === pendingImages;
 		if (available && imagesFree && this.ctx.editor.getText().trim().length === 0) {
 			if (pendingImages.length > 0) this.ctx.pendingImages = pendingImages;
 			this.ctx.editor.setText(text);
+			return true;
 		}
+		if (!preserveAlongsideNewerDraft) return false;
+		// Composer slots are numbered; the merge expects packed reference order.
+		const images = this.#visiblePendingImagesForText(text, pendingImages) ?? pendingImages;
+		this.#restoreQueuedInput(text, images);
+		return true;
+	}
+
+	#refreshPendingSubmissions(): void {
+		this.ctx.updatePendingMessagesDisplay();
+		this.ctx.ui.requestRender();
 	}
 
 	/**
@@ -2673,9 +2977,12 @@ export class InputController {
 		try {
 			await send();
 		} catch (error) {
-			if (isUnsentTurnRefusal(error)) this.#handBackDraft(draft, pendingImages, composer);
+			if (isUnsentTurnRefusal(error)) {
+				this.#handBackDraft(draft, pendingImages, composer, error instanceof PromptPreflightCancelledError);
+			}
 			throw error;
 		}
+		(composer?.editor ?? this.ctx.editor).consumeHistoryDraft?.(pendingImages);
 	}
 
 	/**

@@ -43,6 +43,7 @@ import { PROGRESS_COMMAND_ACP_DESCRIPTION } from "../progress/render-progress";
 import type { NotificationProvider } from "../sdk/bus/config";
 import type { AgentSession, ExactMcpStatusSnapshot, SessionMcpControlAction } from "../session/agent-session";
 import { computeCacheMissCostSummary, formatCacheMissSummaryLines } from "../session/cache-economics";
+import { clearContextForCommand } from "../session/context-clear";
 import { findOperatorMessage } from "../session/operator-error-message";
 import { formatProviderSessionImportSummary, runSessionImportCommand } from "../session-import";
 import {
@@ -1165,7 +1166,7 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		],
 		inlineHint: "[objective]",
 		allowArgs: true,
-		handleTui: async (command, runtime) => {
+		handleTui: async (command, runtime: BuiltinSlashCommandRuntime) => {
 			// The goal command always consumes the typed input: it either submits
 			// the bare objective (never the literal `/goal …` text the user typed)
 			// or shows a warning, so the normal submission path never records it in
@@ -1173,7 +1174,12 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 			// — including the first-time `/goal set <objective>` case where goal
 			// mode was not yet active. A previous `wasGoalModeEnabled` guard dropped
 			// that first-time case from history (up/down-arrow recall).
-			await runtime.ctx.goalModeController.handleCommand(command.args || undefined);
+			const args = command.args || undefined;
+			if (runtime.composer?.inputRewritten) {
+				await runtime.ctx.goalModeController.handleCommand(args, true);
+			} else {
+				await runtime.ctx.goalModeController.handleCommand(args);
+			}
 			if (command.args) {
 				runtime.ctx.editor.addToHistory(command.text);
 			}
@@ -2318,8 +2324,9 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		acpDescription: "Clear context while preserving this session ID",
 		handle: async (_command, runtime) => {
 			const beforeSessionId = runtime.session.sessionId;
-			await runtime.session.clearContext();
+			const { warning } = await clearContextForCommand(runtime.session);
 			await runtime.output(`Context cleared. Session preserved: ${beforeSessionId}`);
+			if (warning) await runtime.output(`Warning: ${warning}`);
 			return commandConsumed();
 		},
 		handleTui: async (_command, runtime) => {
@@ -2412,6 +2419,32 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		handleTui: async (command, runtime) => {
 			runtime.ctx.editor.setText("");
 			await runtime.ctx.handleHandoffCommand(command.args || undefined);
+		},
+	},
+	{
+		name: "fresh-audit",
+		priority: 70,
+		description: "Audit this session's premise with an isolated critic",
+		inlineHint: "[--model <pattern>] [focus]",
+		allowArgs: true,
+		acp: false,
+		handle: async (command, runtime) => {
+			// Lazy: the audit runtime pulls in the task executor, which imports this registry.
+			const { parseFreshAuditArgs, renderFreshAuditMarkdown, runFreshAudit } = await import("../fresh-audit/audit");
+			const parsed = parseFreshAuditArgs(command.args);
+			if (parsed.kind === "error") return usage(parsed.message, runtime);
+			let audit: Awaited<ReturnType<typeof runFreshAudit>>;
+			try {
+				audit = await runFreshAudit(runtime.session, { model: parsed.model, focus: parsed.focus });
+			} catch (err) {
+				return usage(`Fresh audit failed: ${errorMessage(err)}`, runtime);
+			}
+			await runtime.output(renderFreshAuditMarkdown(audit));
+			return commandConsumed();
+		},
+		handleTui: async (command, runtime) => {
+			runtime.ctx.editor.setText("");
+			await runtime.ctx.handleFreshAuditCommand(command.args);
 		},
 	},
 	{

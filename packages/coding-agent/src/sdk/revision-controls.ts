@@ -277,6 +277,7 @@ export async function reviseSession(
 	let navigationStarted = false;
 	let acceptedScope: AttemptScope | undefined;
 	let terminal: "completed" | "paused" | "cancelled" | "maintenance" | undefined;
+	let awaitingJobs = false;
 	let providerFailed = false;
 	let replacementEntryId: string | undefined;
 	let assistantEntryId: string | undefined;
@@ -296,6 +297,7 @@ export async function reviseSession(
 		}
 		if (event.type === "agent_end") {
 			terminal = event.stopReason;
+			awaitingJobs = event.pauseReason === "awaited_jobs";
 			terminalLeaf = manager.getLeafId();
 		}
 		if (event.type === "agent_failed") providerFailed = true;
@@ -363,6 +365,7 @@ export async function reviseSession(
 					acceptedScope = handle.scope;
 					imageRunId = String(handle.logicalRunId);
 					terminal = undefined;
+					awaitingJobs = false;
 					terminalLeaf = undefined;
 					providerFailed = false;
 				},
@@ -422,7 +425,10 @@ export async function reviseSession(
 			} else {
 				throw new SdkRevisionError("revision_not_applied");
 			}
-			if (!replacement || terminal !== "completed") throw new SdkRevisionError("revision_not_applied");
+			// A turn that stopped to wait for background jobs it launched with `await` has applied the
+			// edit as far as it can: the session is idle and the jobs' results start their own turn.
+			const applied = terminal === "completed" || (terminal === "paused" && awaitingJobs);
+			if (!replacement || !applied) throw new SdkRevisionError("revision_not_applied");
 			return {
 				sessionId,
 				revised: true,

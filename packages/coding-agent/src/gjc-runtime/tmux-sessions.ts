@@ -69,6 +69,8 @@ import {
 	resolveGjcTmuxCommand,
 	resolveGjcTmuxProviderContext,
 	tmuxClientFlags,
+	tmuxSocketFlags,
+	tmuxSocketPath,
 } from "./tmux-common";
 import {
 	captureOwnerGenerationBaselineSync,
@@ -121,6 +123,18 @@ function providerIdentity(
 	provider: Pick<ProviderAuthority, "kind" | "command" | "namespace" | "executableIdentity">,
 ): string {
 	return JSON.stringify([provider.kind, provider.command, provider.namespace, provider.executableIdentity]);
+}
+
+const NATIVE_TMUX_IDENTITY = '["native-tmux",';
+
+/**
+ * Whether `provider` can stand for the one a session was started through. For native tmux the
+ * name of the command may differ: the server, the session and its owner are what the caller
+ * proves, and any tmux client reaches them.
+ */
+function matchesProviderIdentity(provider: Parameters<typeof providerIdentity>[0], expected: string): boolean {
+	if (provider.kind === "native-tmux" && expected.startsWith(NATIVE_TMUX_IDENTITY)) return true;
+	return providerIdentity(provider) === expected;
 }
 
 function managedOwnerSupervisorArgv(platform: NodeJS.Platform): string[] {
@@ -417,7 +431,7 @@ function runTmux(
 		result = Bun.spawnSync(
 			[
 				tmuxCommand,
-				...tmuxClientFlags(authority ? authority.kind !== "native-tmux" : binary.isPsmux),
+				...tmuxClientFlags(authority ? authority.kind !== "native-tmux" : binary.isPsmux, env),
 				...(authority ? buildTmuxProviderCommand(authority, args[0]!, args.slice(1)) : args),
 			],
 			{
@@ -527,15 +541,9 @@ function isMissingSocketFailure(message: string): boolean {
  * talks to. Terminal hosts that emulate tmux for their own agents can export a
  * `$TMUX` pointing at a socket they never created, and tmux then fails with
  * `error connecting to <socket>` — the same message shape as a legitimate
- * "no server" miss. Returning the socket path lets callers tell the two apart
- * instead of reporting zero sessions while sessions are live on the default
- * socket.
+ * "no server" miss. Matching the socket path tells the two apart, instead of
+ * reporting zero sessions while sessions are live on the default socket.
  */
-function inheritedTmuxSocketPath(env: NodeJS.ProcessEnv): string | null {
-	const socket = env.TMUX?.split(",")[0]?.trim();
-	return socket ? socket : null;
-}
-
 function namesInheritedTmuxSocket(message: string, socket: string): boolean {
 	const normalizedMessage = process.platform === "win32" ? message.toLowerCase() : message;
 	const normalizedSocket = process.platform === "win32" ? socket.toLowerCase() : socket;
@@ -564,7 +572,7 @@ function runListSessions(format: string, env: NodeJS.ProcessEnv = process.env): 
 		output = runTmux(["list-sessions", "-F", format], env);
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
-		const inheritedSocket = inheritedTmuxSocketPath(env);
+		const inheritedSocket = tmuxSocketPath(env);
 		// A miss on the default socket is a real empty list; only the inherited
 		// socket is suspect, so retry without it before concluding there is
 		// nothing to list.
@@ -880,7 +888,7 @@ export function createGjcTmuxSession(
 				})();
 	const tmuxArgv = [
 		tmuxCommand,
-		...tmuxClientFlags(provider.kind !== "native-tmux"),
+		...tmuxClientFlags(provider.kind !== "native-tmux", executionEnv),
 		...buildTmuxProviderCommand(provider, "new-session", [
 			"-d",
 			"-s",
@@ -901,7 +909,7 @@ export function createGjcTmuxSession(
 			};
 		}
 		const result = Bun.spawnSync(
-			[tmuxCommand, ...tmuxClientFlags(provider.kind !== "native-tmux"), "display-message", "-p", "#{pid}"],
+			[tmuxCommand, ...tmuxClientFlags(provider.kind !== "native-tmux", env), "display-message", "-p", "#{pid}"],
 			{
 				stdout: "pipe",
 				stderr: "pipe",
@@ -1234,7 +1242,7 @@ export function verifyManagedGjcTmuxSession(
 			identity.serverPid !== expected.serverPid ||
 			identity.serverStartTime !== expected.serverStartTime ||
 			identity.psmuxIncarnation !== expected.psmuxIncarnation ||
-			providerIdentity(currentProvider) !== expected.providerIdentity
+			!matchesProviderIdentity(currentProvider, expected.providerIdentity)
 		)
 			return "mismatch";
 		return "verified";
@@ -1410,7 +1418,7 @@ function requireSafeTmuxServerForMutation(
 	}
 	if (process.platform !== "linux") return { pid: 1, startTime: "not-applicable", pidProven: false };
 	const result = Bun.spawnSync(
-		[tmuxCommand, ...tmuxClientFlags(resolveGjcTmuxBinary({ env }).isPsmux), "display-message", "-p", "#{pid}"],
+		[tmuxCommand, ...tmuxClientFlags(resolveGjcTmuxBinary({ env }).isPsmux, env), "display-message", "-p", "#{pid}"],
 		{
 			stdout: "pipe",
 			stderr: "pipe",
@@ -2228,15 +2236,12 @@ export function attachGjcTmuxSession(sessionName: string, env: NodeJS.ProcessEnv
 	const tmuxCommand = authority?.command ?? resolveGjcTmuxCommand(sessionEnv);
 	if (authority) assertGjcTmuxMutationAuthoritySync(authority);
 	requireSafeTmuxServerForMutation(tmuxCommand, sessionEnv);
+	const target = ["-t", buildGjcTmuxExactSessionTarget(session.name, { binary: authority?.binary, env: sessionEnv })];
 	const result = Bun.spawnSync(
 		[
 			tmuxCommand,
-			...(authority
-				? buildTmuxProviderCommand(authority, "attach-session", [
-						"-t",
-						buildGjcTmuxExactSessionTarget(session.name, { binary: authority.binary }),
-					])
-				: ["attach-session", "-t", buildGjcTmuxExactSessionTarget(session.name, { env: sessionEnv })]),
+			...(authority && authority.kind !== "native-tmux" ? [] : tmuxSocketFlags(sessionEnv)),
+			...(authority ? buildTmuxProviderCommand(authority, "attach-session", target) : ["attach-session", ...target]),
 		],
 		{ stdin: "inherit", stdout: "inherit", stderr: "inherit", env: sessionEnv },
 	);

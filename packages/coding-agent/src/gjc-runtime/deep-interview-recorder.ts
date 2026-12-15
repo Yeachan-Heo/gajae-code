@@ -1,3 +1,4 @@
+import * as path from "node:path";
 import { syncSkillActiveState } from "../skill-state/active-state";
 import { deriveDeepInterviewHud } from "../skill-state/workflow-hud";
 import { WORKFLOW_STATE_VERSION } from "../skill-state/workflow-state-contract";
@@ -21,12 +22,14 @@ import {
 	type DeepInterviewTriggerMetadata,
 	deriveRoundKey,
 	MAX_USER_RESPONSE_LENGTH,
+	matchesDeepInterviewIdentity,
 	normalizeDeepInterviewEnvelope,
 	questionHash,
 	reviewDeepInterviewIntent,
 } from "./deep-interview-state";
+import { modeStatePath, sessionIdFromDirName } from "./session-layout";
 import { writeSessionActivityMarker } from "./session-resolution";
-import { readExistingStateForMutation, writeGuardedWorkflowEnvelopeAtomic } from "./state-writer";
+import { isSamePathIdentity, readExistingStateForMutation, writeGuardedWorkflowEnvelopeAtomic } from "./state-writer";
 
 export * from "./deep-interview-ambiguity";
 export * from "./deep-interview-state";
@@ -308,8 +311,26 @@ export function projectCompactState(value: unknown, options: { lastN?: number } 
 // Persistence wrappers (state-writer backed; runtime-owned)
 // =============================================================================
 
-async function readEnvelope(statePath: string): Promise<DeepInterviewStateEnvelope> {
+async function readRecorderState(statePath: string, cwd?: string, sessionId?: string) {
+	const expectedSession = sessionId ?? sessionIdFromDirName(path.basename(path.dirname(path.dirname(statePath))));
+	if (
+		cwd &&
+		expectedSession &&
+		!(await isSamePathIdentity(statePath, modeStatePath(cwd, expectedSession, "deep-interview")))
+	)
+		throw new Error("deep-interview recorder path identity mismatch");
 	const read = await readExistingStateForMutation(statePath);
+	if (read.kind === "valid" && !matchesDeepInterviewIdentity(read.value, expectedSession))
+		throw new Error("deep-interview recorder state identity mismatch");
+	return read;
+}
+
+async function readEnvelope(
+	cwd: string,
+	statePath: string,
+	sessionId: string | undefined,
+): Promise<DeepInterviewStateEnvelope> {
+	const read = await readRecorderState(statePath, cwd, sessionId);
 	if (read.kind === "valid") return ensureDeepInterviewStateShape(read.value);
 	if (read.kind === "corrupt") {
 		// Fail closed: never silently overwrite a corrupt/tampered state file. Callers
@@ -347,6 +368,7 @@ async function persistEnvelope(
 	// Guarantee RequiredOnWriteEnvelopeSchema fields for the fresh/absent fallback;
 	// existing real state already carries these and is preserved by the spread above.
 	payload.skill ??= "deep-interview";
+	payload.session_id ??= sessionId;
 	payload.version ??= WORKFLOW_STATE_VERSION;
 	payload.active ??= true;
 	payload.current_phase ??= "interviewing";
@@ -414,7 +436,7 @@ export async function syncDeepInterviewRecorderHud(
 	statePath: string,
 	sessionId: string | undefined,
 ): Promise<void> {
-	const read = await readExistingStateForMutation(statePath);
+	const read = await readRecorderState(statePath, cwd, sessionId);
 	if (read.kind !== "valid") return;
 	await syncRecorderHud(cwd, normalizeDeepInterviewEnvelope(read.value), sessionId);
 }
@@ -436,7 +458,7 @@ export async function appendOrMergeDeepInterviewRound(
 	assertDeepInterviewStructuredResponseWithinLimit(input);
 	if (input.customInput !== undefined)
 		assertDeepInterviewInputWithinLimit(input.customInput, MAX_USER_RESPONSE_LENGTH, "user_response");
-	const envelope = await readEnvelope(statePath);
+	const envelope = await readEnvelope(cwd, statePath, options.sessionId);
 	if (envelope.active === false) throw new Error("cannot record a deep-interview turn after handoff or completion");
 	const envelopeState = envelope.state as Record<string, unknown>;
 	const crystal = envelopeState.crystal;
@@ -565,7 +587,7 @@ export async function enrichDeepInterviewRoundScoring(
 	options: { sessionId?: string } = {},
 ): Promise<{ record: DeepInterviewRoundRecord }> {
 	assertDeepInterviewStructuredResponseWithinLimit(input);
-	const envelope = await readEnvelope(statePath);
+	const envelope = await readEnvelope(cwd, statePath, options.sessionId);
 	if (envelope.active === false) throw new Error("cannot score a deep-interview turn after handoff or completion");
 	const scoringState = envelope.state as Record<string, unknown>;
 	const scoringCrystal = scoringState.crystal;
@@ -627,7 +649,7 @@ export async function readDeepInterviewStateCompact(
 	statePath: string,
 	options: { lastN?: number } = {},
 ): Promise<DeepInterviewCompactState> {
-	const read = await readExistingStateForMutation(statePath);
+	const read = await readRecorderState(statePath);
 	const value = read.kind === "valid" ? read.value : undefined;
 	return projectCompactState(value, options);
 }

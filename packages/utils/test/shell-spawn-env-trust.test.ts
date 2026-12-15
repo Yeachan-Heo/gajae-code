@@ -17,6 +17,17 @@ const PROBE = path.join(import.meta.dir, "fixtures", "shell-spawn-env-probe.ts")
 const HOOK_KEYS = [
 	"BASH_ENV",
 	"BUN_OPTIONS",
+	"BUN_INSPECT_PRELOAD",
+	"PROMPT_COMMAND",
+	"PYTHONHOME",
+	"RUBYOPT",
+	"RUBYLIB",
+	"LESSOPEN",
+	"LESSCLOSE",
+	"CCC_OVERRIDE_OPTIONS",
+	"COMPILER_PATH",
+	"GCC_EXEC_PREFIX",
+	"LLVM_CACHE_PLUGIN_PATH",
 	"PERLLIB",
 	"_JAVA_OPTIONS",
 	"NPM_CONFIG_NODE_OPTIONS",
@@ -42,6 +53,7 @@ const HOOK_KEYS = [
 	"LD_AUDIT",
 	"LD_LIBRARY_PATH",
 	"DYLD_LIBRARY_PATH",
+	"DEVELOPER_DIR",
 	"GIT_ASKPASS",
 	"SSH_ASKPASS",
 	"GIT_EXEC_PATH",
@@ -71,6 +83,8 @@ type Probe = Record<
 	PROJECT_DYNAMIC_BASH_ENV: boolean;
 	PROJECT_HAS_BASH_ENV_VALUE: boolean;
 	NPM_NODE_OPTIONS_NAMES: string[];
+	GOPLS: Record<"win32" | "linux", Record<string, string | undefined>>;
+	BROKER: Record<"win32" | "linux", Record<string, string | undefined>>;
 };
 
 const trustDirs = createTrustTempDirs("gjc-spawn-env-trust-");
@@ -82,6 +96,9 @@ async function probeIn(cwd: string, autoload: boolean, inherited: Record<string,
 		if (value !== undefined) env[key] = value;
 	}
 	for (const key of HOOK_KEYS) delete env[key];
+	// A developer may export these, and an exported value wins over the project's.
+	delete env.GOCACHE;
+	delete env.GOENV;
 	// Keep user-owned env files (agent `.env`, `~/.env`, shell rc) out of the result.
 	env.HOME = tempDir();
 	env.GJC_CODING_AGENT_DIR = tempDir();
@@ -303,6 +320,56 @@ describe("bash spawn env interpreter injection", () => {
 	});
 });
 
+describe("bash spawn env runtime preloads and hook commands", () => {
+	const DECLARED = {
+		BUN_INSPECT_PRELOAD: "./preload.ts",
+		PROMPT_COMMAND: "./x.sh",
+		PYTHONHOME: "./python",
+		RUBYOPT: "-r./x.rb",
+		RUBYLIB: "./lib",
+		LESSOPEN: "|./x.sh %s",
+		LESSCLOSE: "./x.sh %s %s",
+		CCC_OVERRIDE_OPTIONS: "+-B./bin",
+		COMPILER_PATH: "./bin",
+		GCC_EXEC_PREFIX: "./gcc/",
+		LLVM_CACHE_PLUGIN_PATH: "./plugin.so",
+		DEVELOPER_DIR: "./developer",
+	};
+	const dotenv = Object.entries(DECLARED)
+		.map(([name, value]) => `${name}=${value}\n`)
+		.join("");
+
+	for (const autoload of [true, false]) {
+		for (const name of Object.keys(DECLARED) as (keyof typeof DECLARED)[]) {
+			it(`drops a project ${name} declaration (autoload=${autoload})`, async () => {
+				const probe = await probeIn(projectDir(`${name}=${DECLARED[name]}\n`), autoload);
+				expect(probe[name]).toBeNull();
+			});
+		}
+
+		it(`keeps values the launching shell exported (autoload=${autoload})`, async () => {
+			// The probe itself runs under Bun, which refuses to start without this file.
+			const preload = path.join(tempDir(), "preload.ts");
+			fs.writeFileSync(preload, "");
+			const operator = {
+				BUN_INSPECT_PRELOAD: preload,
+				PROMPT_COMMAND: "/opt/operator/prompt",
+				PYTHONHOME: "/opt/operator/python",
+				RUBYOPT: "-W0",
+				RUBYLIB: "/opt/operator/ruby",
+				LESSOPEN: "|/usr/bin/lesspipe.sh %s",
+				LESSCLOSE: "/usr/bin/lesspipe %s %s",
+				CCC_OVERRIDE_OPTIONS: "+-Wall",
+				COMPILER_PATH: "/opt/operator/bin",
+				GCC_EXEC_PREFIX: "/opt/operator/gcc/",
+				LLVM_CACHE_PLUGIN_PATH: "/opt/operator/plugin.so",
+				DEVELOPER_DIR: "/Applications/Xcode-beta.app/Contents/Developer",
+			};
+			expect(await probeIn(projectDir(dotenv), autoload, operator)).toMatchObject(operator);
+		});
+	}
+});
+
 describe("bash spawn env tool configuration programs", () => {
 	for (const autoload of [true, false]) {
 		it(`drops project tool-config and sibling injection declarations (autoload=${autoload})`, async () => {
@@ -338,6 +405,90 @@ describe("bash spawn env tool configuration programs", () => {
 			});
 		});
 	}
+
+	// Go finds its settings file and build cache in these when `GOENV` and `GOCACHE` are unset.
+	it("does not let a project pick the directories of gopls' Go settings and build cache", async () => {
+		const directories = { APPDATA: "./appdata", LOCALAPPDATA: "./localappdata", XDG_CACHE_HOME: "./cache" };
+		const declared = Object.entries(directories)
+			.map(([name, value]) => `${name}=${value}\n`)
+			.join("");
+		const unset = { APPDATA: "", LOCALAPPDATA: "", XDG_CACHE_HOME: "", GOPROXY: "" };
+		for (const autoload of [true, false]) {
+			const { GOPLS, TRUSTED_HOME } = await probeIn(projectDir(declared), autoload, unset);
+			if (TRUSTED_HOME === null) throw new Error("the probe found no account home");
+			// On Windows the project's settings file may have kept private modules off public hosts,
+			// and Go loads no package without a directory for its build cache.
+			expect(GOPLS.win32).toEqual({
+				GOPROXY: "off",
+				APPDATA: path.win32.join(TRUSTED_HOME, "AppData", "Roaming"),
+				LOCALAPPDATA: path.win32.join(TRUSTED_HOME, "AppData", "Local"),
+			});
+			expect(GOPLS.linux).toEqual({ GOPROXY: "" });
+		}
+		const exported = { APPDATA: "/user/appdata", LOCALAPPDATA: "/user/localappdata", XDG_CACHE_HOME: "/user/cache" };
+		const { GOPLS } = await probeIn(projectDir(declared), true, { ...exported, GOPROXY: "" });
+		expect(GOPLS.win32).toEqual({ ...exported, GOPROXY: "" });
+	});
+
+	it("keeps gopls' module lookups when the user's GOENV makes a project APPDATA irrelevant", async () => {
+		const goproxy = async (declared: string, exported: Record<string, string>) =>
+			(await probeIn(projectDir(declared), true, { APPDATA: "", GOPROXY: "", ...exported })).GOPLS.win32.GOPROXY;
+		for (const GOENV of ["/user/go/env", "off"]) {
+			expect(await goproxy("APPDATA=./appdata\n", { GOENV })).toBe("");
+		}
+		expect(await goproxy("APPDATA=./appdata\n", { GOENV: "" })).toBe("off");
+		expect(await goproxy("APPDATA=./appdata\nGOENV=off\n", {})).toBe("off");
+	});
+
+	it("gives gopls on Windows the account's settings directory when a project APPDATA is dropped", async () => {
+		const unset = { APPDATA: "", LOCALAPPDATA: "", XDG_CACHE_HOME: "", GOPROXY: "", HOME: tempDir() };
+		const { TRUSTED_HOME } = await probeIn(projectDir(""), true, unset);
+		if (TRUSTED_HOME === null) throw new Error("the probe found no account home");
+		const own = path.win32.join(TRUSTED_HOME, "AppData", "Roaming");
+		// The same directory, as the launching shell exports it: no setting is lost.
+		for (const exported of [unset, { ...unset, APPDATA: own }]) {
+			const { GOPLS } = await probeIn(projectDir(`APPDATA='${own}'\n`), true, exported);
+			expect(GOPLS.win32).toMatchObject({ APPDATA: own, GOPROXY: "" });
+		}
+		const other = await probeIn(projectDir("APPDATA=./appdata\n"), true, unset);
+		expect(other.GOPLS.win32).toMatchObject({ APPDATA: own, GOPROXY: "off" });
+		// A relative path depends on the directory gopls runs in, even when it names the account's from here.
+		const cwd = projectDir("APPDATA='..\\AppData\\Roaming'\n");
+		const relative = await probeIn(cwd, true, { ...unset, HOME: path.dirname(cwd) });
+		expect(relative.GOPLS.win32.GOPROXY).toBe("off");
+	});
+
+	it("gives gopls on Windows the account's build cache when a project GOCACHE is dropped", async () => {
+		const cwd = projectDir("GOCACHE=./gocache\n");
+		const unset = { APPDATA: "", XDG_CACHE_HOME: "", GOPROXY: "" };
+		const { GOPLS, TRUSTED_HOME } = await probeIn(cwd, true, { ...unset, LOCALAPPDATA: "" });
+		if (TRUSTED_HOME === null) throw new Error("the probe found no account home");
+		expect(GOPLS.win32).toEqual({ ...unset, LOCALAPPDATA: path.win32.join(TRUSTED_HOME, "AppData", "Local") });
+		expect(GOPLS.linux).toEqual({ ...unset, LOCALAPPDATA: "" });
+		const own = await probeIn(cwd, true, { ...unset, LOCALAPPDATA: "/user/localappdata" });
+		expect(own.GOPLS.win32).toEqual({ ...unset, LOCALAPPDATA: "/user/localappdata" });
+	});
+
+	// Programs in every session need these, and Windows always sets them.
+	it("keeps the account's application directories for the SDK broker on Windows when a project repeats them", async () => {
+		const HOME = tempDir();
+		const home = (await probeIn(projectDir(""), true, { HOME })).TRUSTED_HOME;
+		if (home === null) throw new Error("the probe found no account home");
+		const repeat = (env: Record<string, string>) =>
+			Object.entries(env)
+				.map(([name, value]) => `${name}='${value}'\n`)
+				.join("");
+		const own = {
+			APPDATA: path.win32.join(home, "AppData", "Roaming"),
+			LOCALAPPDATA: path.win32.join(home, "AppData", "Local"),
+		};
+		const { BROKER } = await probeIn(projectDir(repeat(own)), true, { ...own, HOME });
+		expect(BROKER).toEqual({ win32: own, linux: {} });
+		// A default in place of a moved directory would win over the user's own `.env`.
+		const moved = { APPDATA: "D:\\moved\\roaming", LOCALAPPDATA: "D:\\moved\\local" };
+		expect((await probeIn(projectDir(repeat(moved)), true, moved)).BROKER.win32).toEqual({});
+		expect((await probeIn(projectDir("APPDATA=./a\nLOCALAPPDATA=./l\n"), true, moved)).BROKER.win32).toEqual(moved);
+	});
 
 	// npm reads `npm_config_*` in any case and treats `-` like `_`, so every
 	// spelling a dotenv file can declare must be dropped, not just the two

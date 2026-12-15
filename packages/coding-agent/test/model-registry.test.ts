@@ -115,6 +115,11 @@ test("Command Code fresh descriptor routes Claude through Anthropic and others t
 			api: "anthropic-messages",
 			baseUrl: "https://api.commandcode.ai/provider",
 		});
+		expect(models.find(model => model.id === "zai-org/GLM-5.3")).toMatchObject({
+			api: "openai-completions",
+			baseUrl: "https://api.commandcode.ai/provider/v1",
+		});
+		expect(registry.getDescriptorDiscoveryResult("commandcode-goat")).toEqual({ fetched: true, modelCount: 2 });
 	} finally {
 		globalThis.fetch = previousFetch;
 		auth.close();
@@ -1515,6 +1520,29 @@ describe("ModelRegistry", () => {
 				await registry.refresh("offline");
 				expect(registry.getAvailable().some(model => model.provider === "env-provider")).toBe(false);
 				await expect(registry.getApiKeyForProvider("env-provider")).resolves.toBeUndefined();
+			} finally {
+				restoreKey();
+			}
+		});
+		test("passive auth sees apiKeyEnv appear and disappear before listing models", () => {
+			const keyEnv = `GJC_TEST_PASSIVE_PROVIDER_KEY_${Snowflake.next()}`;
+			const restoreKey = unsetEnvForTest(keyEnv);
+			try {
+				writeRawModelsJson({
+					"env-provider": {
+						baseUrl: "https://env-provider.example/v1",
+						api: "openai-responses",
+						apiKeyEnv: keyEnv,
+						models: [{ id: "env-model" }],
+					},
+				});
+				const registry = new ModelRegistry(authStorage, modelsJsonPath);
+				expect(registry.hasUsableAuthForProvider("env-provider")).toBe(false);
+				Bun.env[keyEnv] = "passive-env-key";
+				expect(registry.hasUsableAuthForProvider("env-provider")).toBe(true);
+				expect(registry.getAvailable().some(model => model.provider === "env-provider")).toBe(true);
+				delete Bun.env[keyEnv];
+				expect(registry.hasUsableAuthForProvider("env-provider")).toBe(false);
 			} finally {
 				restoreKey();
 			}
