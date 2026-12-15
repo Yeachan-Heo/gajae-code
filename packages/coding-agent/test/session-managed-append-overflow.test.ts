@@ -183,7 +183,9 @@ describe("SessionManager managed append overflow recovery", () => {
 			const outcome = await manager.closeStrict();
 			expect(outcome.kind).toBe("close_unknown");
 			if (outcome.kind !== "close_unknown") throw new Error("Expected terminal refusal");
-			expect(outcome.error).toBeInstanceOf(SessionNearLimitRewriteError);
+			expect(outcome.error.cause).toBeInstanceOf(SessionNearLimitRewriteError);
+			expect(outcome.error.message).toContain("closed without saving pending changes");
+			expect(manager.getEntries()).toHaveLength(0);
 			const attempts = replace.mock.calls.length;
 			expect(await manager.closeStrict()).toEqual(outcome);
 			expect(replace.mock.calls).toHaveLength(attempts);
@@ -191,6 +193,8 @@ describe("SessionManager managed append overflow recovery", () => {
 		} finally {
 			replace.mockRestore();
 		}
+		expect((await manager.flushAndCloseStrict()).kind).toBe("close_unknown");
+		expect(await Bun.file(file).exists()).toBe(false);
 	});
 
 	it("retains a refused first publication through flush and close until retry succeeds", async () => {
@@ -507,13 +511,25 @@ describe("SessionManager managed append overflow recovery", () => {
 			const outcome = await resumed.flushAndCloseStrict();
 			expect(outcome.kind).toBe("close_unknown");
 			if (outcome.kind !== "close_unknown") throw new Error("Expected terminal refusal");
-			expect(outcome.error).toBeInstanceOf(SessionNearLimitRewriteError);
+			expect(outcome.error.cause).toBeInstanceOf(SessionNearLimitRewriteError);
+			expect(outcome.error.message).toContain("closed without saving pending changes");
 		} finally {
 			append.mockRestore();
 			replace.mockRestore();
 		}
-		expect((await resumed.closeStrict()).kind).toBe("close_unknown");
 		expect(await Bun.file(file).text()).toBe(original);
+		const successor = await SessionManager.openExistingStrict(inspection.identity, destination);
+		if (successor.kind !== "opened") throw new Error("Expected ownership handoff");
+		try {
+			successor.manager.appendMessage({ role: "user", content: "successor", timestamp: 3 });
+			await successor.manager.flush();
+			const published = await Bun.file(file).text();
+			expect(published).toContain("successor");
+			expect((await resumed.flushAndCloseStrict()).kind).toBe("close_unknown");
+			expect(await Bun.file(file).text()).toBe(published);
+		} finally {
+			await successor.manager.close();
+		}
 	});
 
 	it("surfaces publication debt after refused append and compaction on strict resume", async () => {

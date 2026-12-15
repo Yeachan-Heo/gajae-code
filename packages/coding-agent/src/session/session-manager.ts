@@ -18669,7 +18669,21 @@ export class SessionManager {
 		}
 	}
 
-	#strictRewriteFailure(error: Error, priorError?: Error): SessionManagerCloseOutcome {
+	async #releaseStrictCloseResources(): Promise<Error | undefined> {
+		this.#releaseResidentTextStore();
+		this.#retireEphemeralArtifacts();
+		let cleanupError: Error | undefined;
+		try {
+			await this.#drainEphemeralArtifactCleanups();
+		} catch (error) {
+			cleanupError = toError(error);
+		}
+		if (this.#preparedNewSessions.size === 0) this.#releaseOwnedManagedAuthority();
+		this.#releaseClosedSessionState();
+		return cleanupError;
+	}
+
+	async #strictRewriteFailure(error: Error, priorError?: Error): Promise<SessionManagerCloseOutcome> {
 		if (
 			this.destination.kind === "managed" &&
 			!this.#persistWriter &&
@@ -18680,7 +18694,14 @@ export class SessionManager {
 			this.#strictWriterSettled = true;
 			this.#needsFullRewriteOnNextPersist = false;
 			this.#strictResumeMutationPending = false;
-			this.#persistError ??= priorError ?? error;
+			// Do not replay the live size error through #recordPersistError: it would rearm the rewrite.
+			const failure = new Error(
+				"Session closed without saving pending changes: transcript exceeds the size limit. This closed session cannot retry.",
+				{ cause: priorError ?? error },
+			);
+			this.#persistError = failure;
+			const cleanupError = await this.#releaseStrictCloseResources();
+			if (cleanupError) this.#persistError = new AggregateError([failure, cleanupError], failure.message);
 			return { kind: "close_unknown", error: this.#persistError };
 		}
 		this.#strictWriterSettled = false;
@@ -18815,15 +18836,8 @@ export class SessionManager {
 				(this.#readOnlyResume && !this.#strictResumeMutationPending) ||
 				(!this.#needsFullRewriteOnNextPersist && !this.#strictResumeMutationPending))
 		) {
-			this.#releaseResidentTextStore();
-			this.#retireEphemeralArtifacts();
-			try {
-				await this.#drainEphemeralArtifactCleanups();
-			} catch (error) {
-				outcome = { kind: "close_unknown", error: toError(error) };
-			}
-			if (this.#preparedNewSessions.size === 0) this.#releaseOwnedManagedAuthority();
-			this.#releaseClosedSessionState();
+			const cleanupError = await this.#releaseStrictCloseResources();
+			if (cleanupError) outcome = { kind: "close_unknown", error: cleanupError };
 		}
 		if (!observedPersistError && !this.#persistWriter && unpublishedMutation && outcome.kind === "closed") {
 			outcome = {
