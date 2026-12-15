@@ -181,9 +181,11 @@ async function callSofyaSearch(apiKey: string, params: SofyaSearchParams): Promi
 				// Keep raw text fallback.
 			}
 		}
+		// The body is remote text that ends up in model-facing output; a key reflected in it must not.
+		const redacted = message.split(apiKey).join("[redacted]");
 		throw new SearchProviderError(
 			"sofya",
-			`Sofya API error (${response.status}): ${boundErrorMessage(message)}`,
+			`Sofya API error (${response.status}): ${boundErrorMessage(redacted)}`,
 			response.status,
 		);
 	}

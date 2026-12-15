@@ -350,6 +350,20 @@ describe("Sofya web search provider", () => {
 		expect(error.message).not.toMatch(/[\n\u001b]/);
 	});
 
+	it("redacts a key reflected in plain-text and JSON error bodies", async () => {
+		const bodies = [
+			new Response("bad token sofya_live_test rejected", { status: 500 }),
+			Response.json({ detail: "key sofya_live_test is not allowed here", error: "server_error" }, { status: 500 }),
+			Response.json({ detail: [{ loc: ["header"], msg: "saw sofya_live_test" }] }, { status: 422 }),
+		];
+		for (const body of bodies) {
+			using _hook = hookFetch(() => body);
+			const error = (await searchSofya(makeParams("reflected key")).catch(err => err)) as SearchProviderError;
+			expect(error.message).toContain("[redacted]");
+			expect(error.message).not.toContain("sofya_live_test");
+		}
+	});
+
 	it("does not echo the API key in error messages", async () => {
 		using _hook = hookFetch(() => new Response("", { status: 500, statusText: "Internal Server Error" }));
 

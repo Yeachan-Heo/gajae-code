@@ -208,6 +208,32 @@ describe("executeSearch fallback", () => {
 		expect(text.slice(fenceEnd)).not.toContain(injected);
 	});
 
+	it("keeps a key reflected by Sofya out of fallback and all-failed output", async () => {
+		const authStorage = { getApiKey: async () => "sofya_live_test" } as unknown as AuthStorage;
+		using _hook = hookFetch(async () =>
+			Response.json({ detail: "token sofya_live_test was rejected upstream" }, { status: 500 }),
+		);
+		const resolveChain = vi.spyOn(provider, "resolveProviderChain");
+
+		resolveChain.mockResolvedValue([
+			new SofyaProvider(),
+			fakeProvider("exa", async () => ({
+				provider: "exa",
+				sources: [{ title: "Exa", url: "https://exa.example" }],
+			})),
+		]);
+		const fallback = await runSearchQuery({ query: "anything" }, { authStorage });
+		const fallbackText = fallback.content.map(part => ("text" in part ? part.text : "")).join("\n");
+		expect(fallbackText).toContain("Sofya API error (500): token [redacted] was rejected upstream");
+		expect(fallbackText).not.toContain("sofya_live_test");
+
+		resolveChain.mockResolvedValue([new SofyaProvider()]);
+		const failed = await runSearchQuery({ query: "anything" }, { authStorage });
+		const failedText = failed.content.map(part => ("text" in part ? part.text : "")).join("\n");
+		expect(failedText).toContain("[redacted]");
+		expect(failedText).not.toContain("sofya_live_test");
+	});
+
 	it("falls through after Perplexity repeats a structural-empty response", async () => {
 		process.env.PERPLEXITY_API_KEY = "test-key";
 		let calls = 0;
