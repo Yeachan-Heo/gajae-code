@@ -2065,6 +2065,113 @@ describe("ralplan automatic handoff admission (#3398)", () => {
 		expect(existsSync(ralplanPlanPath(root, runId, "stage-02-final.md"))).toBe(false);
 	});
 
+	it("refuses explicit writes to a historical run after retirement but preserves receipt retries and fresh IDs", async () => {
+		const root = await tempDir();
+		const runId = "retired-explicit";
+		const final = await writeRalplanArtifact(root, runId, "final", 1, "# old final");
+		expect(final.status, final.stderr).toBe(0);
+		const clear = await runNativeStateCommand(["clear", "--mode", "ralplan"], root);
+		expect(clear.status, clear.stderr).toBe(0);
+		const replacement = await runNativeRalplanCommand(["Plan the replacement export"], root);
+		expect(replacement.status, replacement.stderr).toBe(0);
+		const statePath = ralplanStatePath(root);
+		const replacementState = await fs.readFile(statePath, "utf8");
+		const indexPath = ralplanPlanPath(root, runId, "index.jsonl");
+		const indexBefore = await fs.readFile(indexPath, "utf8");
+		for (const stage of ["planner", "final"] as const) {
+			const late = await writeRalplanArtifact(root, runId, stage, 2, "# late artifact");
+			expect(late.status, late.stderr).toBe(2);
+			expect(late.stderr).toContain("historical Ralplan run");
+			expect(existsSync(ralplanPlanPath(root, runId, `stage-02-${stage}.md`))).toBe(false);
+		}
+		const pendingPath = ralplanPlanPath(root, runId, "pending-approval.md");
+		await fs.unlink(pendingPath);
+		const retry = await writeRalplanArtifact(root, runId, "final", 1, "# old final");
+		expect(retry.status, retry.stderr).toBe(0);
+		expect(JSON.parse(retry.stdout ?? "{}")).toMatchObject({ deduplicated: true, run_id: runId });
+		expect(existsSync(pendingPath)).toBe(false);
+		expect(await fs.readFile(indexPath, "utf8")).toBe(indexBefore);
+		expect(await fs.readFile(statePath, "utf8")).toBe(replacementState);
+
+		for (const stage of ["planner", "final"] as const) {
+			const freshRunId = `fresh-explicit-${stage}`;
+			const fresh = await writeRalplanArtifact(root, freshRunId, stage, 1, "# fresh run");
+			expect(fresh.status, fresh.stderr).toBe(0);
+			expect(JSON.parse(await fs.readFile(statePath, "utf8"))).toMatchObject({
+				active: true,
+				run_id: freshRunId,
+				current_phase: stage,
+			});
+		}
+	});
+
+	it("preserves fresh explicit IDs and same-session continuation after seed-only retirement", async () => {
+		const root = await tempDir();
+		const seed = await runNativeRalplanCommand(["Old task", "--json"], root);
+		expect(seed.status, seed.stderr).toBe(0);
+		const oldId = (JSON.parse(seed.stdout ?? "{}") as { run_id: string }).run_id;
+		const continued = await runNativeRalplanCommand(["Continue old task", "--json"], root);
+		expect(continued.status, continued.stderr).toBe(0);
+		expect(JSON.parse(continued.stdout ?? "{}").run_id).toBe(oldId);
+		const cleared = await runNativeStateCommand(["clear", "--mode", "ralplan"], root);
+		expect(cleared.status, cleared.stderr).toBe(0);
+		const freshId = "fresh-explicit-after-seed";
+		const first = await writeRalplanArtifact(root, freshId, "planner", 1, "# new draft");
+		expect(first.status, first.stderr).toBe(0);
+		const statePath = ralplanStatePath(root);
+		const active = await fs.readFile(statePath, "utf8");
+		const late = await writeRalplanArtifact(root, oldId, "planner", 1, "# old draft");
+		expect(late.status, late.stderr).toBe(2);
+		expect(await fs.readFile(statePath, "utf8")).toBe(active);
+		const final = await writeRalplanArtifact(root, freshId, "final", 2, "# new final");
+		expect(final.status, final.stderr).toBe(0);
+		expect(JSON.parse(final.stdout ?? "{}").run_id).toBe(freshId);
+	});
+
+	for (const stage of ["planner", "final"] as const) {
+		it(`keeps a delayed ${stage} retry read-only across retirement`, async () => {
+			const root = await tempDir();
+			const runId = `retry-across-retirement-${stage}`;
+			const first = await writeRalplanArtifact(root, runId, stage, 1, "Draft");
+			expect(first.status, first.stderr).toBe(0);
+			const indexPath = ralplanPlanPath(root, runId, "index.jsonl");
+			const pendingPath = ralplanPlanPath(root, runId, "pending-approval.md");
+			// The current generation can repair an interrupted publication; the same
+			// retry resolved before retirement must not repair the archived files.
+			if (stage === "final") await fs.unlink(pendingPath);
+			else await fs.unlink(indexPath);
+			const control = await writeRalplanArtifact(root, runId, stage, 1, "Draft");
+			expect(control.status, control.stderr).toBe(0);
+			expect(JSON.parse(control.stdout ?? "{}")).toMatchObject({ deduplicated: true, run_id: runId });
+			const repairPath = stage === "final" ? pendingPath : indexPath;
+			expect(existsSync(repairPath)).toBe(true);
+			await fs.unlink(repairPath);
+			const draft = path.join(root, "draft.md");
+			await fs.writeFile(draft, "Draft");
+			const statePath = ralplanStatePath(root);
+			const readFile = fs.readFile;
+			let retiredMode: string | undefined;
+			const cut = spyOn(fs, "readFile").mockImplementation((async (file, options) => {
+				if (file === draft) {
+					cut.mockRestore();
+					const retired = await runNativeStateCommand(["clear", "--mode", "ralplan"], root);
+					expect(retired.status, retired.stderr).toBe(0);
+					retiredMode = await fs.readFile(statePath, "utf8");
+				}
+				return readFile(file, options);
+			}) as typeof fs.readFile);
+			try {
+				const retry = await writeRalplanArtifact(root, runId, stage, 1, draft);
+				expect(retry.status, retry.stderr).toBe(0);
+				expect(JSON.parse(retry.stdout ?? "{}")).toMatchObject({ deduplicated: true, run_id: runId });
+			} finally {
+				cut.mockRestore();
+			}
+			expect(retiredMode).toBe(await fs.readFile(statePath, "utf8"));
+			expect(existsSync(repairPath)).toBe(false);
+		});
+	}
+
 	it("makes persisted PLANNING-STUCK dominate automatic handoff", async () => {
 		const root = await tempDir();
 		await fs.mkdir(path.join(root, ".gjc"), { recursive: true });

@@ -1,8 +1,11 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { activeSnapshotPath, activeStateDir } from "../../src/gjc-runtime/session-layout";
+import { activeSnapshotPath, activeStateDir, sessionUltragoalDir } from "../../src/gjc-runtime/session-layout";
+import { modeStateDigest } from "../../src/gjc-runtime/state-runtime";
 import * as stateWriter from "../../src/gjc-runtime/state-writer";
+import { retireUltragoalPlan, withExistingUltragoalPlanOwnership } from "../../src/gjc-runtime/ultragoal-runtime";
+import { ensureWorkflowSkillActivationSeed } from "../../src/hooks/skill-state";
 import { createSdkMcpServer } from "../../src/sdk/mcp";
 import { syncSkillActiveState } from "../../src/skill-state/active-state";
 import { type AdapterFixture, fixture, runDaemonCli } from "../helpers/sdk-adapter-dispositions-shared";
@@ -62,16 +65,108 @@ describe("session.progress through production SDK adapters", () => {
 		}
 	}, 60_000);
 
-	it("returns the same snapshot through the daemon CLI", async () => {
-		const { output, exitCode } = await runDaemonCli({
+	function queryProgress() {
+		return runDaemonCli({
 			action: "query",
 			agentDir: host.agentDir,
 			sessionId: host.sessionId,
 			query: "session.progress",
 			jsonInput: "{}",
 		});
+	}
+
+	it("returns the same snapshot through the daemon CLI", async () => {
+		const { output, exitCode } = await queryProgress();
 		expect(exitCode).toBeUndefined();
 		expect(output).toMatchObject({ type: "query_response", ok: true, page: { items: [expected], complete: true } });
+	}, 60_000);
+
+	it("excludes a partial plan after retirement but still counts an ordinary completed plan", async () => {
+		const { repo: cwd, sessionId } = host;
+		const goalsPath = path.join(sessionUltragoalDir(cwd, sessionId), "goals.json");
+		const prior = await Bun.file(goalsPath).text();
+		const plan = JSON.parse(prior);
+		try {
+			await syncSkillActiveState({ cwd, skill: "ultragoal", phase: "active", active: true, sessionId });
+			const before = await queryProgress();
+			expect(before.output).toMatchObject({
+				ok: true,
+				page: { items: [{ activeWork: { workflows: [{ skill: "ultragoal" }] } }] },
+			});
+			// Stop at the durable marker, before the normal restart clears the workflow projection.
+			const digest = await modeStateDigest(goalsPath);
+			await withExistingUltragoalPlanOwnership(cwd, sessionId, () => retireUltragoalPlan(cwd, sessionId, digest));
+			const retired = await queryProgress();
+			expect(retired.output).toMatchObject({
+				ok: true,
+				page: {
+					items: [
+						{
+							state: "no-tracked-work",
+							completion: {
+								basis: "none",
+								done: 0,
+								total: 0,
+								percent: null,
+								allUnitsDone: false,
+								complete: false,
+							},
+							execution: { ultragoal: null },
+							activeWork: { story: null, workflows: [] },
+							verification: { storyReceipts: null },
+							sources: { unreadable: [] },
+						},
+					],
+				},
+			});
+
+			for (const goal of plan.goals) goal.status = "complete";
+			await Bun.write(goalsPath, JSON.stringify(plan));
+			const complete = await queryProgress();
+			expect(complete.output).toMatchObject({
+				ok: true,
+				page: {
+					items: [
+						{
+							state: "complete",
+							completion: { basis: "ultragoal-stories", done: 3, total: 3, percent: 100, complete: true },
+						},
+					],
+				},
+			});
+		} finally {
+			await Bun.write(goalsPath, prior);
+			await syncSkillActiveState({ cwd, skill: "ultragoal", active: false, sessionId });
+		}
+	}, 60_000);
+
+	it.each([
+		{ supersededPlanSha256: "x" },
+		{ supersededPlanSha256: 42 },
+		{ supersededProjectionSha256: null },
+		{ supersededProjectionSha256: "b".repeat(64) },
+	])("reports a malformed retirement marker as an unreadable SDK progress source (%j)", async marker => {
+		const goalsPath = path.join(sessionUltragoalDir(host.repo, host.sessionId), "goals.json");
+		const prior = await Bun.file(goalsPath).text();
+		try {
+			await Bun.write(goalsPath, JSON.stringify({ ...JSON.parse(prior), ...marker }));
+			const { output } = await queryProgress();
+			expect(output).toMatchObject({
+				ok: true,
+				page: {
+					items: [
+						{
+							completion: { basis: "none", percent: null, complete: false },
+							execution: { ultragoal: null },
+							sources: { unreadable: ["ultragoal-plan"] },
+							attention: [{ kind: "note", source: "state", ref: "ultragoal-plan" }],
+						},
+					],
+				},
+			});
+		} finally {
+			await Bun.write(goalsPath, prior);
+		}
 	}, 60_000);
 
 	it("does not report a workflow that only a stale derived snapshot still lists", async () => {
@@ -103,6 +198,29 @@ describe("session.progress through production SDK adapters", () => {
 			await mcp.close();
 			await fs.rm(activeSnapshotPath(cwd, sessionId), { force: true });
 			await fs.rm(activeStateDir(cwd, sessionId), { recursive: true, force: true });
+		}
+	}, 60_000);
+
+	it("excludes completed history from new planning after retirement", async () => {
+		const { repo: cwd, sessionId } = host;
+		const goalsPath = path.join(sessionUltragoalDir(cwd, sessionId), "goals.json");
+		const prior = await fs.readFile(goalsPath, "utf8");
+		const plan = JSON.parse(prior);
+		for (const goal of plan.goals) goal.status = "complete";
+		await fs.writeFile(goalsPath, JSON.stringify(plan));
+		try {
+			expect((await queryProgress()).output).toMatchObject({ page: { items: [{ completion: { percent: 100 } }] } });
+			const seed = await ensureWorkflowSkillActivationSeed({ cwd, sessionId, skill: "ultragoal" });
+			try {
+				expect(seed.seeded).toBe(true);
+				expect((await queryProgress()).output).toMatchObject({
+					page: { items: [{ execution: { ultragoal: null }, completion: { percent: null } }] },
+				});
+			} finally {
+				if (seed.seeded) await seed.rollback();
+			}
+		} finally {
+			await fs.writeFile(goalsPath, prior);
 		}
 	}, 60_000);
 });

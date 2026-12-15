@@ -2275,6 +2275,91 @@ disabledExtensions:
 		expect(fs.stat(modeStatePath(root, sessionId, "ralplan"))).rejects.toMatchObject({ code: "ENOENT" });
 	});
 
+	for (const exit of ["cancelled", "failed"] as const) {
+		for (const scenario of ["unchanged", "legacy unchanged", "legacy changed", "legacy replaced"] as const) {
+			it(`handles ${exit} Ultragoal activation with upstream Ralplan ${scenario}`, async () => {
+				const root = await fs.realpath(await cwd());
+				const sessionId = "ultragoal-hook-rollback";
+				const modePath = modeStatePath(root, sessionId, "ralplan");
+				const entryPath = activeEntryPath(root, sessionId, "ralplan");
+				const legacy = scenario.startsWith("legacy");
+				if (legacy) {
+					await Bun.write(
+						modePath,
+						JSON.stringify({ skill: "ralplan", active: true, current_phase: "planner", session_id: sessionId }),
+					);
+					await writeActiveEntry(root, { sessionId }, "ralplan", {
+						skill: "ralplan",
+						active: true,
+						phase: "planner",
+						session_id: sessionId,
+						activated_at: "2026-01-01T00:00:00.000Z",
+					});
+				} else {
+					const started = await runNativeRalplanCommand(["--session-id", sessionId, "Plan the export"], root);
+					expect(started.status, started.stderr).toBe(0);
+				}
+				const upstream = JSON.parse(await fs.readFile(entryPath, "utf8"));
+				let expectedMode = await fs.readFile(modePath, "utf8");
+				const ultragoalEntry = activeEntryPath(root, sessionId, "ultragoal");
+				const sync = activeStateModule.syncSkillActiveState;
+				const cut = vi.spyOn(activeStateModule, "syncSkillActiveState").mockImplementationOnce(async options => {
+					if (scenario === "legacy replaced") {
+						const replacement = await runNativeRalplanCommand(["--session-id", sessionId, "Replacement"], root);
+						expect(replacement.status, replacement.stderr).toBe(0);
+						expectedMode = await fs.readFile(modePath, "utf8");
+					} else if (scenario === "legacy changed") {
+						expectedMode = JSON.stringify({ ...JSON.parse(expectedMode), task: "Another legacy task" });
+						await Bun.write(modePath, expectedMode);
+					}
+					if (exit === "cancelled") return sync(options);
+
+					// Interrupt the real sync after pipeline removal but before publishing Ultragoal.
+					const rename = fs.rename;
+					const publication = vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+						if (to === ultragoalEntry) throw new Error("interrupted Ultragoal entry publication");
+						await rename(from, to);
+					});
+					try {
+						return await sync(options);
+					} finally {
+						publication.mockRestore();
+					}
+				});
+				try {
+					const activate = ensureWorkflowSkillActivationSeed({ cwd: root, sessionId, skill: "ultragoal" });
+					if (exit === "failed") {
+						await expect(activate).rejects.toThrow("interrupted Ultragoal entry publication");
+					} else {
+						const activation = await activate;
+						expect(activation.seeded).toBe(true);
+						expect(await Bun.file(entryPath).exists()).toBe(false);
+						expect(await activation.rollback()).toBe(true);
+					}
+				} finally {
+					cut.mockRestore();
+				}
+				expect(await fs.readFile(modePath, "utf8")).toBe(expectedMode);
+				expect(await Bun.file(ultragoalEntry).exists()).toBe(false);
+				expect(await Bun.file(modeStatePath(root, sessionId, "ultragoal")).exists()).toBe(false);
+				if (scenario === "legacy changed" || scenario === "legacy replaced") {
+					expect(await Bun.file(entryPath).exists()).toBe(false);
+					expect(
+						(await readVisibleSkillActiveState(root, sessionId))?.active_skills?.some(
+							row => row.skill === "ralplan",
+						) ?? false,
+					).toBe(false);
+				} else {
+					expect(JSON.parse(await fs.readFile(entryPath, "utf8"))).toMatchObject({
+						active: true,
+						activated_at: upstream.activated_at,
+						...(legacy ? {} : { ralplan_generation: upstream.ralplan_generation }),
+					});
+				}
+			});
+		}
+	}
+
 	it("cleans up the owned mode receipt when the seed's active-entry write fails", async () => {
 		const root = await cwd();
 		const sessionId = "session-mode-cleanup";
