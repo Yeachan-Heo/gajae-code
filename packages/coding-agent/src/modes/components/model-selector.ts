@@ -1,12 +1,6 @@
 import * as util from "node:util";
 import { ThinkingLevel } from "@gajae-code/agent-core";
-import {
-	getMiniMaxThinkingMode,
-	getSupportedEfforts,
-	type Model,
-	modelSupportsServiceTier,
-	modelsAreEqual,
-} from "@gajae-code/ai/core";
+import { getMiniMaxThinkingMode, type Model, modelSupportsServiceTier, modelsAreEqual } from "@gajae-code/ai/core";
 import {
 	Container,
 	fuzzyFilter,
@@ -74,8 +68,8 @@ import type { RoutingSettingsPreview } from "../../sdk/routing-settings";
 import { formatModelOnboardingInlineHint } from "../../setup/model-onboarding-guidance";
 import {
 	formatClampedModelSelector,
+	getSelectableThinkingLevels,
 	getThinkingLevelMetadata,
-	modelSupportsThinkingOff,
 	parseThinkingLevel,
 } from "../../thinking";
 import { getTabBarTheme } from "../shared";
@@ -3234,23 +3228,6 @@ export class ModelSelectorComponent extends Container {
 	__testOpenSmartRoutingPanel(): void {
 		this.#enterSmartRoutingMode();
 	}
-}
-
-function getSelectableThinkingLevels(model: Model): ThinkingLevel[] {
-	const levels: ThinkingLevel[] = modelSupportsThinkingOff(model) ? [ThinkingLevel.Off] : [];
-	let efforts: readonly string[];
-	try {
-		efforts = getSupportedEfforts(model);
-	} catch {
-		return levels;
-	}
-	for (const effort of efforts) {
-		const level = parseThinkingLevel(effort);
-		if (level && !levels.includes(level)) {
-			levels.push(level);
-		}
-	}
-	return levels;
 }
 
 /** Extract the first version number from a model ID (e.g. "gemini-2.5-pro" → 2.5, "Anthropic model-sonnet-4-6" → 4.6). */

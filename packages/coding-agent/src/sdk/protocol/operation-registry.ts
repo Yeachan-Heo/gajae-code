@@ -155,6 +155,11 @@ const controls = [
 	["C62", "model.select", "Select a concrete model with explicit session or global default scope."],
 	["C63", "model.profile.select", "Select a profile with explicit session or global default scope."],
 	["C64", "config.write", "Validate and write configuration with explicit session, global, or project scope."],
+	[
+		"C93",
+		"model.defaults.write",
+		"Atomically write global model role defaults, retry chains, cycle order, and the compaction token limit.",
+	],
 	["C65", "auth.start", "Start a secure-local provider authorization flow."],
 	["C66", "auth.answer", "Answer an exact secure-local authorization challenge."],
 	["C67", "auth.cancel", "Cancel an exact secure-local authorization flow."],
@@ -249,7 +254,11 @@ const queries = [
 	],
 	["Q33", "permission.requests.list", "Read the live session-owned pending external permission requests."],
 	["Q34", "ask.requests.list", "List pending ordinary interactive ask requests and their answer schemas."],
-	["Q35", "model.roles.get", "Observe configured and effective task-role models and their selection source."],
+	[
+		"Q35",
+		"model.roles.get",
+		"Observe task-role selections plus global model-role defaults, cycle order, and the compaction token limit.",
+	],
 	[
 		"Q36",
 		"auth.providers.status",
@@ -317,7 +326,25 @@ function controlDisposition(id: string): Record<Adapter, AdapterDisposition> {
 			acp: "prohibited",
 			daemonCli: "machine_only",
 		});
-	if (["C61", "C62", "C63", "C64", "C69", "C70", "C72", "C73", "C74", "C75", "C76", "C77", "C78", "C79"].includes(id))
+	if (
+		[
+			"C61",
+			"C62",
+			"C63",
+			"C64",
+			"C93",
+			"C69",
+			"C70",
+			"C72",
+			"C73",
+			"C74",
+			"C75",
+			"C76",
+			"C77",
+			"C78",
+			"C79",
+		].includes(id)
+	)
 		return dispositions({
 			telegram: "prohibited",
 			discord: "prohibited",
@@ -523,6 +550,7 @@ function controlErrors(id: string): string[] {
 			"persistence_unavailable",
 			"preference_failed",
 		],
+		C93: ["invalid_input", "stale_preferences", "preference_busy", "persistence_unavailable", "preference_failed"],
 		C58: ["invalid_input", "provider_lease_conflict"],
 		C59: ["invalid_input", "resource_gone"],
 	};
