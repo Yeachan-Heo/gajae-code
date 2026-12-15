@@ -848,6 +848,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 	 */
 	readonly displaySafeEscapedArgFields = ["questions.question", "questions.options.label"] as const;
 	readonly loadMode = "discoverable";
+	#lastInterviewOther?: string;
 	constructor(private readonly session: ToolSession) {
 		this.description = prompt.render(askDescription);
 	}
@@ -1865,6 +1866,16 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 
 		if (params.questions.length === 1) {
 			const [q] = params.questions;
+			// Compare the displayed decision, not regenerated ids or scoring metadata.
+			const interviewKey =
+				q.deepInterview || isDeepInterviewAskQuestion(q.question)
+					? JSON.stringify([this.session.getSessionId?.(), q.question.trim(), q.options.map(o => o.label.trim())])
+					: undefined;
+			if (interviewKey && interviewKey === this.#lastInterviewOther) {
+				throw new ToolError(
+					"The user replied via Other. Address their question or correction, then rephrase the decision instead of repeating the same interview prompt. Only a listed confirmation can approve intent.",
+				);
+			}
 			const {
 				optionLabels,
 				selectedOptions,
@@ -1903,6 +1914,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 				executionGateId,
 				executionPresentation,
 			);
+			this.#lastInterviewOther = customInput?.trim() && !timedOut ? interviewKey : undefined;
 			const details: AskToolDetails = {
 				question: q.question,
 				options: optionLabels,
@@ -1949,6 +1961,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 			return { content: [{ type: "text" as const, text: responseText }], details };
 		}
 
+		this.#lastInterviewOther = undefined;
 		const resultsByIndex: Array<QuestionResult | undefined> = Array.from({ length: params.questions.length });
 		const executionGateIdsByIndex: Array<string | undefined> = Array.from({ length: params.questions.length });
 		const executionPresentationsByIndex: Array<ExecutionApprovalPresentation | undefined> = Array.from({

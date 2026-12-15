@@ -1989,6 +1989,43 @@ describe("AskTool multi-select inside a multi-question ask", () => {
 });
 
 describe("AskTool custom input", () => {
+	it("blocks an unchanged interview after Other until the decision is rephrased", async () => {
+		const tool = new AskTool(createSession());
+		const select = vi.fn(async (_prompt: string, options: string[]) => options[2]);
+		const context = createContext({ select, editor: async () => "잠금 의도가 뭐야?" });
+		const ask = (id: string, question: string) =>
+			tool.execute(
+				id,
+				{
+					questions: [{ id, question, options: [{ label: "Confirm" }, { label: "Revise" }] }],
+				},
+				undefined,
+				undefined,
+				context,
+			);
+		const question = "Round 0 | Topology confirmation | Ambiguity: not scored yet\n\nLock intent?";
+		expect((await ask("first", question)).details?.customInput).toBe("잠금 의도가 뭐야?");
+		await expect(ask("retry", question)).rejects.toThrow("Other");
+		expect(select).toHaveBeenCalledTimes(1);
+		select.mockImplementation(async (_prompt, options) => options[0]);
+		expect(
+			(await ask("reword", question.replace("Lock intent?", "Keep this goal?"))).details?.selectedOptions,
+		).toEqual(["Confirm"]);
+		await ask("again", question);
+		expect(select).toHaveBeenCalledTimes(3);
+	});
+
+	it("allows repeated ordinary asks after Other", async () => {
+		const tool = new AskTool(createSession());
+		const context = createContext({ select: async () => "Other (type your own)", editor: async () => "item" });
+		const questions = [{ id: "item", question: "Next item?", options: [{ label: "Done" }] }];
+		for (const id of ["first", "second"]) {
+			expect((await tool.execute(id, { questions }, undefined, undefined, context)).details?.customInput).toBe(
+				"item",
+			);
+		}
+	});
+
 	it("routes custom input through editor and preserves raw multiline strings", async () => {
 		const tool = new AskTool(createSession());
 		const abort = vi.fn();
