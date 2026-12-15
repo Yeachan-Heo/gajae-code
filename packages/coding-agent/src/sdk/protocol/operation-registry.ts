@@ -409,6 +409,7 @@ function controlErrors(id: string): string[] {
 		return [
 			"invalid_input",
 			"busy",
+			"settings_locked",
 			"resource_gone",
 			"unavailable",
 			"already_exists",
