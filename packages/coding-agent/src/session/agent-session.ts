@@ -5058,6 +5058,7 @@ export class AgentSession {
 	#disposeCallerPromise: Promise<void> | undefined;
 	#disposeCompleted = false;
 	#disposeTerminalError: unknown;
+	#releasedDisposeFailure?: AggregateError;
 	#sessionShutdownReason: "detached_idle" | undefined;
 	readonly #disposeAbortController = new AbortController();
 	#disposeAdmissionClosed: Promise<void> | undefined;
@@ -14434,6 +14435,14 @@ export class AgentSession {
 		return this.#disposeRunPromise!;
 	}
 
+	/**
+	 * Only the owner of borrowed dependencies may use this after awaitDisposeCompletion rejects.
+	 * The transcript is still unsaved: propagate the failure and never authorize deletion with it.
+	 */
+	canReleaseDependenciesAfterDisposeFailure(error: unknown): boolean {
+		return this.#releasedDisposeFailure !== undefined && this.#releasedDisposeFailure === error;
+	}
+
 	setDisposeTimeoutForTests(timeoutMs: number): void {
 		if (this.#disposeRunPromise) throw new Error("Cannot change the disposal timeout after disposal has started.");
 		this.#disposeTimeoutMs = Math.max(0, timeoutMs);
@@ -14715,10 +14724,18 @@ export class AgentSession {
 			disposeFailures.push({ label: "session manager close", error: criticalDisposeError, critical: true });
 		}
 		if (disposeFailures.length > 0) {
-			throw new AggregateError(
-				disposeFailures.map(failure => failure.error),
-				`Session disposal did not reach a terminal state: ${disposeFailures.map(failure => failure.label).join(", ")}`,
+			const released =
+				disposeFailures.length === 1 &&
+				criticalDisposeError !== undefined &&
+				this.sessionManager.isReleasedRewriteFailure(criticalDisposeError);
+			const failure = new AggregateError(
+				disposeFailures.map(step => step.error),
+				released
+					? "Session closed without saving pending changes"
+					: `Session disposal did not reach a terminal state: ${disposeFailures.map(step => step.label).join(", ")}`,
 			);
+			if (released) this.#releasedDisposeFailure = failure;
+			throw failure;
 		}
 	}
 

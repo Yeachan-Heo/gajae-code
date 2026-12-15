@@ -8446,6 +8446,7 @@ export class SessionManager {
 	#strictClosePending = false;
 	#strictCloseAttempt?: Promise<SessionManagerCloseOutcome>;
 	#terminalRewriteError?: Error;
+	#releasedRewriteFailure?: Error;
 	/** The current strict close has closed (or quarantined) the writer: nothing more is written. */
 	#strictWriterSettled = false;
 	/** Serializes model, SDK, and ACP cwd transitions; dispose joins this tail. */
@@ -18711,6 +18712,11 @@ export class SessionManager {
 		return cleanupError;
 	}
 
+	/** True only for this manager's unsaved rewrite after all strict cleanup succeeded. */
+	isReleasedRewriteFailure(error: unknown): boolean {
+		return this.#releasedRewriteFailure !== undefined && this.#releasedRewriteFailure === error;
+	}
+
 	async #strictRewriteFailure(error: Error, priorError?: Error): Promise<SessionManagerCloseOutcome> {
 		if (
 			this.destination.kind === "managed" &&
@@ -18733,6 +18739,8 @@ export class SessionManager {
 			if (cleanupError) {
 				this.#persistError = new AggregateError([failure, cleanupError], failure.message);
 				this.#terminalRewriteError = this.#persistError;
+			} else {
+				this.#releasedRewriteFailure = failure;
 			}
 			return { kind: "close_unknown", error: this.#persistError };
 		}
