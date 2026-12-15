@@ -4543,7 +4543,11 @@ export class AuthStorage {
 	 */
 	hasUsableAuth(
 		provider: string,
-		options?: Pick<AuthApiKeyOptions, "owner" | "credentialSelector" | "baseUrl"> & { sessionId?: string },
+		options?: Pick<AuthApiKeyOptions, "owner" | "credentialSelector" | "baseUrl"> & {
+			sessionId?: string;
+			/** Current env-backed override presence for passive reads, instead of the installed snapshot. */
+			configOverridePresent?: boolean;
+		},
 	): boolean {
 		const storageProvider = resolveOAuthStorageProvider(provider);
 		const atOrigin = (credential: AuthCredential): boolean =>
@@ -4551,7 +4555,7 @@ export class AuthStorage {
 		try {
 			const selectedCredential = this.#resolveSelectedStoredCredential(storageProvider, options, options?.sessionId);
 			if (this.hasRuntimeApiKey(storageProvider)) return true;
-			if (this.#hasConfigOverride(storageProvider, options?.owner)) return true;
+			if (options?.configOverridePresent ?? this.#hasConfigOverride(storageProvider, options?.owner)) return true;
 			if (selectedCredential) {
 				if (!atOrigin(selectedCredential.credential)) return false;
 				if (selectedCredential.credential.type === "api_key") {
@@ -4594,7 +4598,11 @@ export class AuthStorage {
 		} catch {
 			return false;
 		}
-		return Boolean(getEnvApiKey(storageProvider) || this.#resolveFallback(storageProvider, options?.owner));
+		// The registry's fallback also reads the installed config snapshot.
+		return Boolean(
+			getEnvApiKey(storageProvider) ||
+				(options?.configOverridePresent ?? this.#resolveFallback(storageProvider, options?.owner)),
+		);
 	}
 
 	/**

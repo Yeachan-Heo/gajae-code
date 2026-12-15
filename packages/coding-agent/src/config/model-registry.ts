@@ -8242,9 +8242,17 @@ export class ModelRegistry {
 		sessionId?: string,
 		destination?: { baseUrl: string | undefined },
 	): boolean {
+		// Profile reads must observe rotation without installing or removing an override.
+		if (!destination) this.#refreshRotatingConfigApiKey(provider);
+		const envName = this.#runtimeProviderApiKeys.has(provider)
+			? this.#runtimeProviderApiKeyEnvNames.get(provider)
+			: this.#customProviderApiKeyEnvNames.get(provider);
 		return this.authStorage.hasUsableAuth(provider, {
 			owner: this.#authStorageConfigOwner,
 			sessionId,
+			...(destination && envName && !this.authStorage.hasAnyCredentialPin(provider)
+				? { configOverridePresent: $rotatingCredentialEnv(envName) !== undefined }
+				: {}),
 			...(destination ? { baseUrl: destination.baseUrl } : {}),
 		});
 	}

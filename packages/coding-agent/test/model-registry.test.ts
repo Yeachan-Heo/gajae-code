@@ -1524,6 +1524,34 @@ describe("ModelRegistry", () => {
 				restoreKey();
 			}
 		});
+		test("passive auth sees apiKeyEnv appear and disappear before listing models", () => {
+			const keyEnv = `GJC_TEST_PASSIVE_PROVIDER_KEY_${Snowflake.next()}`;
+			const restoreKey = unsetEnvForTest(keyEnv);
+			try {
+				writeRawModelsJson({
+					"env-provider": {
+						baseUrl: "https://env-provider.example/v1",
+						api: "openai-responses",
+						apiKeyEnv: keyEnv,
+						models: [{ id: "env-model" }],
+					},
+				});
+				const registry = new ModelRegistry(authStorage, modelsJsonPath);
+				expect(registry.hasUsableAuthForProvider("env-provider")).toBe(false);
+				const destination = { baseUrl: "https://env-provider.example/v1" };
+				Bun.env[keyEnv] = "passive-env-key";
+				expect(registry.hasUsableAuthForProvider("env-provider", undefined, destination)).toBe(true);
+				expect(authStorage.hasUsableAuth("env-provider")).toBe(false);
+				expect(registry.hasUsableAuthForProvider("env-provider")).toBe(true);
+				expect(registry.getAvailable().some(model => model.provider === "env-provider")).toBe(true);
+				delete Bun.env[keyEnv];
+				expect(registry.hasUsableAuthForProvider("env-provider", undefined, destination)).toBe(false);
+				expect(authStorage.hasUsableAuth("env-provider")).toBe(true);
+				expect(registry.hasUsableAuthForProvider("env-provider")).toBe(false);
+			} finally {
+				restoreKey();
+			}
+		});
 		test("resolves a rotated custom apiKeyEnv on the next credential request", async () => {
 			const keyEnv = `GJC_TEST_ROTATING_PROVIDER_KEY_${Snowflake.next()}`;
 			const restoreKey = setEnvForTest(keyEnv, "initial-env-key");
