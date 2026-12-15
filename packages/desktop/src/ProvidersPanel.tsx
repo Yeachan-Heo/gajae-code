@@ -782,10 +782,12 @@ function ProviderDetail(
 							keyState={ownKey}
 							locked={locked || !!otherFlow}
 							disconnected={props.disconnected}
+							opening={!!props.opening}
 							onSaveKey={props.onSaveKey}
+							onOpenUrl={props.onOpenUrl}
 						/>
 					)}
-					{methods.external && <ExternalMethod row={row} />}
+					{methods.external && <ExternalMethod row={row} opening={!!props.opening} onOpenUrl={props.onOpenUrl} />}
 					{!signIn &&
 						!methods.apiKey &&
 						!methods.endpoint &&

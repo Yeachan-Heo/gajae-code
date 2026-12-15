@@ -330,6 +330,18 @@ function fixtureStates(): FixtureState[] {
 		{ label: "providers.showcaseStateBoth", group: "detail", selected: korean },
 		{ label: "providers.showcaseStateKeyOnly", group: "detail", selected: "design-key-only" },
 		{
+			label: "providers.showcaseStateSetupLink",
+			group: "detail",
+			selected: "design-key-only",
+			patch: { docsUrl: "https://console.design-example.invalid/settings/keys" },
+		},
+		{
+			label: "providers.showcaseStateExternalSetupLink",
+			group: "detail",
+			selected: "design-cloud-profile",
+			patch: { docsUrl: "https://docs.design-example.invalid/cli" },
+		},
+		{
 			label: "providers.showcaseStateConnected",
 			group: "detail",
 			selected: "design-ready",

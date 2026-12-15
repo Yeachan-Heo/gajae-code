@@ -459,6 +459,8 @@ export interface DesktopAuthProvider {
 	canSignIn: boolean;
 	/** `auth.setKey` is admitted for this provider. */
 	canStoreKey: boolean;
+	/** The provider's own page for issuing a key or setting it up: HTTPS, without credentials. */
+	docsUrl?: string;
 	/**
 	 * The provider offers no method: it is listed only because something is stored for it, which
 	 * `auth.accounts.list` and `auth.accounts.remove` still reach (a provider gjc no longer signs in to).

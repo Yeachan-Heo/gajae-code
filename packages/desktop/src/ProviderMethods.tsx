@@ -140,11 +140,16 @@ export function KeyMethod({
 	keyState,
 	locked,
 	disconnected,
+	opening,
 	onSaveKey,
+	onOpenUrl,
 }: {
 	row: ProviderRow;
 	/** A sign-in is offered above, so the key reads as the other way in. */
 	alternative: boolean;
+	/** A link is being handed to the system browser. */
+	opening: boolean;
+	onOpenUrl(url: string): void;
 	keyState: ProviderKeyState | null;
 	/** Save is refused: a request runs, the Host is away, or another flow is active. */
 	locked: boolean;
@@ -204,6 +209,7 @@ export function KeyMethod({
 				{t("providers.keyHint")}
 				{apiKey?.validates && <> {t("providers.keyHintValidates", { name: row.name })}</>}
 			</p>
+			<SetupPageLink row={row} label="providers.setupPageLinkKey" disabled={opening} onOpenUrl={onOpenUrl} />
 			<label htmlFor={keyId} className="sr-only">
 				{t("providers.keyLabel", { name: row.name })}
 			</label>
@@ -576,8 +582,44 @@ export function EndpointMethod({
 	);
 }
 
+/**
+ * The provider's own page for a key or its setup, opened in the system browser. The link names
+ * the site it opens, so the destination is known before the click.
+ */
+export function SetupPageLink({
+	row,
+	label,
+	disabled,
+	onOpenUrl,
+}: {
+	row: ProviderRow;
+	/** Beside a key field the page is where a key comes from; elsewhere it is only how to set up. */
+	label: "providers.setupPageLinkKey" | "providers.setupPageLink";
+	disabled: boolean;
+	onOpenUrl(url: string): void;
+}) {
+	const url = row.docsUrl;
+	if (!url) return null;
+	return (
+		<p className="provider-hint provider-secondary">
+			<Button className="provider-link" disabled={disabled} onClick={() => onOpenUrl(url)}>
+				{t(label, { host: new URL(url).hostname })}
+			</Button>
+		</p>
+	);
+}
+
 /** Credentials that only come from outside the app: what to do, with the catalog's hint as detail. */
-export function ExternalMethod({ row }: { row: ProviderRow }) {
+export function ExternalMethod({
+	row,
+	opening,
+	onOpenUrl,
+}: {
+	row: ProviderRow;
+	/** A link is being handed to the system browser. */
+	opening: boolean;
+	onOpenUrl(url: string): void;
+}) {
 	const headingId = useId();
 	const hint = row.methods.external?.hint;
 	return (
@@ -585,6 +627,10 @@ export function ExternalMethod({ row }: { row: ProviderRow }) {
 			<h4 id={headingId}>{t("providers.externalHeading")}</h4>
 			<p>{t("providers.externalBody", { name: row.name })}</p>
 			{hint && <p className="provider-hint provider-secondary">{hint}</p>}
+			{/* Beside a key field the link sits there instead. */}
+			{!row.methods.apiKey && (
+				<SetupPageLink row={row} label="providers.setupPageLink" disabled={opening} onOpenUrl={onOpenUrl} />
+			)}
 			<p className="provider-hint">{t("providers.externalRestart")}</p>
 		</section>
 	);

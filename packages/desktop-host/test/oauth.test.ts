@@ -219,6 +219,11 @@ describe("desktop authorization through the public SDK", () => {
 		expect(minimax?.category).toBeDefined();
 		expect(minimax?.methods?.signIn).toBeDefined();
 		expect(minimax?.methods?.apiKey).toBeDefined();
+		// The catalog's page for a key or setup crosses where there is one, and only then.
+		expect(providers.find(provider => provider.id === "anthropic")?.docsUrl).toBe(
+			"https://console.anthropic.com/settings/keys",
+		);
+		expect(minimax && "docsUrl" in minimax).toBe(false);
 		// A sign-in that only finishes by pasting the code says so, for the hint the app shows.
 		expect(providers.find(provider => provider.id === "glm-zcode")?.methods?.signIn).toEqual({
 			kind: "browser",

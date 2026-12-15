@@ -8,7 +8,13 @@ import {
 	type ProviderSetupErrorCode,
 } from "@gajae-code/coding-agent/sdk";
 import type { DesktopAuthErrorCode, DesktopCatalogStatus } from "../src/protocol";
-import { keyRequiredBeforeAnyRequest, ProviderRequestFailure, providerRequestFailure } from "../src/provider-auth";
+import {
+	keyRequiredBeforeAnyRequest,
+	listsProvider,
+	ProviderRequestFailure,
+	projectAuthProvider,
+	providerRequestFailure,
+} from "../src/provider-auth";
 
 /** The code the renderer receives, or `undefined` for a plain error whose sentence is shown. */
 function projected(error: unknown): { code?: DesktopAuthErrorCode; message: string } {
@@ -95,5 +101,43 @@ describe("keyRequiredBeforeAnyRequest", () => {
 		// The provider list could not be read: nothing is known about its credential.
 		expect(after("unauthenticated", false, undefined)).toBe("unauthenticated");
 		expect(after("empty", false, false)).toBe("empty");
+	});
+});
+
+describe("projectAuthProvider", () => {
+	const status = (overrides: Partial<AuthorizationProviderStatus>): AuthorizationProviderStatus => ({
+		provider: "fixture",
+		displayName: "Fixture",
+		category: "api-key",
+		methods: { apiKey: { required: true, validates: false, envVars: [] } },
+		canEnroll: false,
+		canStoreApiKey: true,
+		stored: false,
+		configured: false,
+		credentialKinds: [],
+		...overrides,
+	});
+	const docsUrl = (value: string | undefined) => projectAuthProvider(status({ docsUrl: value }), "~/.gjc").docsUrl;
+
+	test("passes a setup page only when the system browser may open it", () => {
+		expect(docsUrl("https://console.example.com/keys")).toBe("https://console.example.com/keys");
+		expect(docsUrl(undefined)).toBeUndefined();
+		// What the app's opener refuses is not offered as a link.
+		expect(docsUrl("http://console.example.com/keys")).toBeUndefined();
+		expect(docsUrl("https://user:secret@console.example.com/keys")).toBeUndefined();
+		expect(docsUrl("file:///etc/hosts")).toBeUndefined();
+		expect(docsUrl("not a url")).toBeUndefined();
+		expect(docsUrl(`https://console.example.com/${"k".repeat(2048)}`)).toBeUndefined();
+	});
+
+	test("lists a provider with no method only while something is stored, as removal only", () => {
+		const bare = status({ methods: {}, canStoreApiKey: false });
+		expect(listsProvider(bare)).toBe(false);
+		const stored = { ...bare, stored: true };
+		expect(listsProvider(stored)).toBe(true);
+		expect(projectAuthProvider(stored, "~/.gjc").removalOnly).toBe(true);
+		// A headless-only provider stays out whatever is stored, and one with a method is not removal only.
+		expect(listsProvider({ ...stored, desktopHidden: true })).toBe(false);
+		expect(projectAuthProvider(status({ stored: true }), "~/.gjc").removalOnly).toBeUndefined();
 	});
 });

@@ -235,8 +235,20 @@ function desktopMethods(methods: AuthorizationProviderStatus["methods"], agentDi
 	};
 }
 
+/** The catalog's setup page when the system browser may open it: HTTPS, no credentials, bounded. */
+function setupPage(value: string | undefined): string | undefined {
+	if (!value || value.length > 2048) return undefined;
+	try {
+		const url = new URL(value);
+		return url.protocol === "https:" && !url.username && !url.password ? url.href : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 /** `agentDir` is the settings folder as the user reads it, the home directory shortened to `~`. */
 export function projectAuthProvider(status: AuthorizationProviderStatus, agentDir: string): DesktopAuthProvider {
+	const docsUrl = setupPage(status.docsUrl);
 	return {
 		id: status.provider,
 		name: status.displayName || status.provider,
@@ -247,6 +259,7 @@ export function projectAuthProvider(status: AuthorizationProviderStatus, agentDi
 		credentialKinds: [...status.credentialKinds],
 		canSignIn: status.canEnroll,
 		canStoreKey: status.canStoreApiKey,
+		...(docsUrl ? { docsUrl } : {}),
 		...(offersNoMethod(status) ? { removalOnly: true as const } : {}),
 	};
 }

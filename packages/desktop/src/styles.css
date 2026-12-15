@@ -1069,6 +1069,8 @@ summary { cursor: pointer; padding: 8px 0; overflow-wrap: anywhere; }
 .provider-blocked { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 0.5rem; padding: 0.625rem 0.75rem; border-radius: var(--radius-sm); background: var(--surface-2); color: var(--muted); font-size: 0.8125rem; }
 .provider-link { min-height: 0; padding: 0; color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
 .provider-link:hover:not(:disabled) { background: transparent; }
+/* A link that wraps, as a setup page's host can in a narrow window, stays a left-aligned line of text. */
+.provider-hint > .provider-link { text-align: left; }
 .provider-disconnect { display: grid; gap: 0.25rem; justify-items: start; }
 /* The flow card replaces the methods while this provider owns the Host's single flow. */
 .provider-flow { display: grid; gap: 0.75rem; min-width: 0; padding: 1rem; border: 1px solid var(--border-soft); border-radius: var(--radius-lg); background: var(--card); }

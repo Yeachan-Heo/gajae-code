@@ -42,6 +42,8 @@ export interface ProviderRow {
 	credentialKinds: DesktopAuthProvider["credentialKinds"];
 	canSignIn: boolean;
 	canStoreKey: boolean;
+	/** The provider's own page for a key or its setup, when the system browser may open it. */
+	docsUrl?: string;
 	/** Nothing to set up: listed only so what is stored for it can be removed. */
 	removalOnly?: true;
 }
@@ -290,6 +292,7 @@ export function projectProviders(
 							: "external"
 						: "none";
 		const methods = providerMethods(provider);
+		const docsUrl = safeAuthorizationUrl(provider.docsUrl);
 		const row: ProviderRow = {
 			id: provider.id,
 			name: provider.name,
@@ -303,6 +306,7 @@ export function projectProviders(
 			credentialKinds: provider.credentialKinds,
 			canSignIn: !!methods.signIn,
 			canStoreKey: !!methods.apiKey,
+			...(docsUrl ? { docsUrl } : {}),
 			...(provider.removalOnly ? { removalOnly: true as const } : {}),
 		};
 		(row.connected ? groups.connected : groups.available).push(row);
