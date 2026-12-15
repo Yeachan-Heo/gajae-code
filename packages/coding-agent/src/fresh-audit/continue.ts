@@ -1,4 +1,5 @@
 import type { AgentMessage } from "@gajae-code/agent-core";
+import { isProviderResolvedToolCall } from "@gajae-code/ai/utils/block-symbols";
 import type { AgentSession } from "../session/agent-session";
 import {
 	captureFreshAuditTransitionIdentity,
@@ -87,7 +88,14 @@ export function pendingAuditForCompaction(session: AgentSession): AgentMessage |
 	const messages = session.messages;
 	for (let i = messages.length - 1; i >= 0; i--) {
 		const message = messages[i];
-		if (message.role === "assistant" && message.stopReason !== "error" && message.stopReason !== "aborted") return;
+		// Match the agent loop: a local tool call ends a model step, not the reply.
+		if (
+			message.role === "assistant" &&
+			message.stopReason !== "error" &&
+			message.stopReason !== "aborted" &&
+			!message.content.some(block => block.type === "toolCall" && !isProviderResolvedToolCall(block))
+		)
+			return;
 		if (isPendingAudit(session, message)) return message;
 		if (message.role === "user") return;
 	}

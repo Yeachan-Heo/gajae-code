@@ -30,6 +30,7 @@ import { convertToLlm } from "@gajae-code/coding-agent/session/messages";
 import { getLatestCompactionEntry, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { getProjectAgentDir, hookFetch, TempDir } from "@gajae-code/utils";
 import * as z from "zod/v4";
+import { continueWithAudit, pendingAuditForCompaction } from "../src/fresh-audit/continue";
 import { createSdkRunCapability } from "../src/sdk/host/sdk-run-capability";
 
 /**
@@ -48,6 +49,7 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 	let sessionManager: SessionManager;
 	let streamCallCount: number;
 	let responder: (call: number) => AssistantMessage;
+	let observeRequest: ((messages: unknown) => void) | undefined;
 	let events: AgentSessionEvent[];
 	let toolExecutionGate: Promise<void> | undefined;
 	let onToolExecutionStart: (() => void) | undefined;
@@ -99,6 +101,7 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 	beforeEach(async () => {
 		tempDir = TempDir.createSync("@pi-midrun-compaction-");
 		streamCallCount = 0;
+		observeRequest = undefined;
 		events = [];
 		toolExecutionGate = undefined;
 		onToolExecutionStart = undefined;
@@ -156,7 +159,8 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 			getApiKey: () => "test-key",
 			initialState: { model, systemPrompt: ["Test"], tools: [noopTool], messages: [] },
 			convertToLlm,
-			streamFn: () => {
+			streamFn: (_model, context) => {
+				observeRequest?.(context.messages);
 				const call = ++streamCallCount;
 				const stream = new AssistantMessageEventStream();
 				queueMicrotask(() => {
@@ -770,6 +774,90 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 		expect(addToHistory).not.toHaveBeenCalled();
 		expect(session.queuedMessageCount).toBe(0);
 		expect(streamCallCount).toBe(2);
+	});
+
+	it.each([
+		false,
+		true,
+	])("keeps a shared audit through tool use and a mid-run cut (discard share: %s)", async discard => {
+		await preseed();
+		const report = "AUDIT_PENDING_TOOL_RESULT";
+		const runner = session.extensionRunner!;
+		const emit = runner.emit.bind(runner);
+		const cut = vi.spyOn(runner, "emit").mockImplementation(async event => {
+			if (discard && event.type === "session_before_compact") {
+				const tool = sessionManager
+					.getBranch()
+					.findLast(
+						e => e.type === "message" && e.message.role === "assistant" && e.message.stopReason === "toolUse",
+					);
+				if (!tool) throw new Error("Missing tool call");
+				event.preparation.firstKeptEntryId = tool.id;
+			}
+			return emit(event);
+		});
+		const wires: string[] = [];
+		observeRequest = messages => wires.push(JSON.stringify(messages));
+		responder = call =>
+			call === 1
+				? toolCallTurn(THRESHOLD + 80_000)
+				: assistant({ content: [{ type: "text", text: "reviewed" }], totalTokens: 5000, stopReason: "stop" });
+		try {
+			await continueWithAudit(session, "fresh-audit-shared", report, () => false);
+			await session.waitForIdle();
+		} finally {
+			cut.mockRestore();
+		}
+		expect(compactionReasons()).toContain("threshold");
+		expect(JSON.stringify(session.buildDisplaySessionContext().messages).includes(report)).toBe(!discard);
+		expect(wires).toHaveLength(2);
+		expect(wires[1]).toContain("compacted summary");
+		expect(wires.map(wire => wire.split(report).length - 1)).toEqual([1, 1]);
+		expect(
+			sessionManager.getBranch().filter(e => e.type === "custom_message" && e.customType === "fresh-audit-shared"),
+		).toHaveLength(1);
+		expect(pendingAuditForCompaction(session)).toBeUndefined();
+	});
+
+	it.each([
+		false,
+		true,
+	])("grants a shared audit one overflow recovery after a previous prompt spent its attempt (queued context and repeat overflow: %s)", async repeat => {
+		await preseed();
+		const report = "AUDIT_NEW_OVERFLOW_BUDGET";
+		const wires: string[] = [];
+		observeRequest = messages => wires.push(JSON.stringify(messages));
+		responder = call =>
+			call === 1 || call === 3 || (repeat && call === 4)
+				? assistant({
+						content: [],
+						totalTokens: 0,
+						stopReason: "error",
+						errorMessage: "context_length_exceeded: Your input exceeds the context window of this model.",
+					})
+				: assistant({ content: [{ type: "text", text: "recovered" }], totalTokens: 4000, stopReason: "stop" });
+		await session.prompt("Original request");
+		await session.waitForIdle();
+		expect(compactionReasons()).toEqual(["overflow"]);
+		expect(wires).toHaveLength(2);
+		if (repeat)
+			session.queueDeferredMessageForTests(
+				{
+					role: "custom",
+					customType: "monitor-exit",
+					content: "queued context",
+					display: false,
+					attribution: "agent",
+					timestamp: Date.now(),
+				},
+				false,
+			);
+		await continueWithAudit(session, "fresh-audit-shared", report, () => false);
+		await session.waitForIdle();
+		expect(compactionReasons()).toEqual(["overflow", "overflow"]);
+		expect(wires).toHaveLength(4);
+		if (repeat) expect(wires[2]).toContain("queued context");
+		expect(wires.slice(2).map(wire => wire.split(report).length - 1)).toEqual([1, 1]);
 	});
 
 	it("runs threshold maintenance mid-loop and resumes without a provider overflow", async () => {
