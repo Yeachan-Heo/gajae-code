@@ -326,7 +326,7 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * Generation 242 starts the daemon outside the project and without the `.env` of
  * the session that starts it.
  */
-export const DAEMON_GENERATION = 242;
+export const DAEMON_GENERATION = 244;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7
