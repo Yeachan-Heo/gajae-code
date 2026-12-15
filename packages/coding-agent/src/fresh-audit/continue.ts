@@ -109,18 +109,24 @@ export function pendingAuditForCompaction(session: AgentSession): AgentMessage |
 	}
 }
 
-/** Attach context in the same append as the cut, before eviction or any later flush. */
+/**
+ * Attach context in the same append as the cut, before eviction or any later flush.
+ * `suppressPrior` drops carry-forward for an incoming user root not yet persisted.
+ */
 export function preserveAuditContext(
 	session: AgentSession,
 	entries: readonly SessionEntry[],
 	data: Record<string, unknown> | undefined,
+	suppressPrior = false,
 ): Record<string, unknown> | undefined {
 	const review = pending.get(session);
-	const context = review
-		? review.entryId && pendingAuditForCompaction(session)
-			? { entryId: review.entryId, markdown: review.markdown }
-			: undefined
-		: auditForNextCut(entries);
+	const context = suppressPrior
+		? undefined
+		: review
+			? review.entryId && pendingAuditForCompaction(session)
+				? { entryId: review.entryId, markdown: review.markdown }
+				: undefined
+			: auditForNextCut(entries);
 	if (context) return { ...data, freshAuditContext: context };
 	if (!data || !Object.hasOwn(data, "freshAuditContext")) return data;
 	// A hook cannot nominate a different report or carry a completed one forward.

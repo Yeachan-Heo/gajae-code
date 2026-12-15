@@ -27,7 +27,7 @@ import { createSdkOperatorControls } from "@gajae-code/coding-agent/sdk/operator
 import type { AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-session";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
-import { convertToLlm } from "@gajae-code/coding-agent/session/messages";
+import { convertToLlm, SKILL_PROMPT_MESSAGE_TYPE } from "@gajae-code/coding-agent/session/messages";
 import {
 	buildSessionContext,
 	getLatestCompactionEntry,
@@ -35,6 +35,7 @@ import {
 } from "@gajae-code/coding-agent/session/session-manager";
 import { getProjectAgentDir, hookFetch, TempDir } from "@gajae-code/utils";
 import * as z from "zod/v4";
+import { auditForNextCut, selectedAuditDetails } from "../src/fresh-audit/compaction";
 import { continueWithAudit, pendingAuditForCompaction, renderAuditShare } from "../src/fresh-audit/continue";
 import { createSdkRunCapability } from "../src/sdk/host/sdk-run-capability";
 
@@ -845,6 +846,97 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 			);
 			expect(JSON.stringify(buildSessionContext(legacy, first.id).messages)).not.toContain(report);
 		}
+	});
+
+	it("ends shared audit retention at persisted user-attributed custom roots", () => {
+		const manager = SessionManager.inMemory();
+		const report = "USER_CUSTOM_ROOT_REPORT";
+		const entryId = manager.appendCustomMessageEntry(
+			"fresh-audit-shared",
+			renderAuditShare(report, ""),
+			true,
+			selectedAuditDetails(),
+			"user",
+		);
+		manager.appendMessage(
+			assistant({ content: [{ type: "text", text: "truncated" }], totalTokens: 500, stopReason: "length" }),
+		);
+		expect(auditForNextCut(manager.getBranch())).toEqual({ entryId, markdown: report });
+		manager.appendCustomMessageEntry(SKILL_PROMPT_MESSAGE_TYPE, "unrelated skill", true, undefined, "user");
+		expect(auditForNextCut(manager.getBranch())).toBeUndefined();
+	});
+
+	it("does not restore a checkpointed shared audit after a persisted user custom root", () => {
+		const manager = SessionManager.inMemory();
+		const report = "CHECKPOINTED_REPORT_BEFORE_CUSTOM_ROOT";
+		const entryId = manager.appendCustomMessageEntry("fresh-audit-shared", report, true, undefined, "user");
+		const kept = manager.appendCustomEntry("cut", {});
+		manager.appendCompaction("review in progress", undefined, kept, 100, undefined, false, {
+			freshAuditContext: { entryId, markdown: report },
+		});
+		expect(JSON.stringify(manager.buildSessionContext().messages)).toContain(report);
+		manager.appendCustomMessageEntry(SKILL_PROMPT_MESSAGE_TYPE, "unrelated skill", true, undefined, "user");
+		expect(JSON.stringify(manager.buildSessionContext().messages)).not.toContain(report);
+	});
+
+	it("does not carry an interrupted shared audit into an unrelated idle user skill root", async () => {
+		await preseed();
+		const report = "INTERRUPTED_AUDIT_BEFORE_UNRELATED_ROOT".padEnd(4096, "x");
+		const wires: string[] = [];
+		observeRequest = messages => wires.push(JSON.stringify(messages));
+		responder = call =>
+			call === 1
+				? assistant({ content: [{ type: "text", text: "truncated" }], totalTokens: 500, stopReason: "length" })
+				: assistant({ content: [{ type: "text", text: "unrelated done" }], totalTokens: 500, stopReason: "stop" });
+		const runner = session.extensionRunner!;
+		const emit = runner.emit.bind(runner);
+		const forceCut = vi.spyOn(runner, "emit").mockImplementation(async event => {
+			if (event.type === "session_before_compact") {
+				const interrupted = sessionManager
+					.getBranch()
+					.findLast(e => e.type === "message" && e.message.role === "assistant");
+				if (!interrupted) throw new Error("Missing interrupted reply");
+				event.preparation.firstKeptEntryId = interrupted.id;
+			}
+			return emit(event);
+		});
+		try {
+			await continueWithAudit(session, "fresh-audit-shared", report, () => false);
+			await session.waitForIdle();
+			expect(pendingAuditForCompaction(session)).toBeUndefined();
+			expect(getLatestCompactionEntry(sessionManager.getBranch())).toBeNull();
+			session.settings.set("compaction.thresholdTokens", 1000);
+			await session.sendCustomMessage(
+				{
+					customType: SKILL_PROMPT_MESSAGE_TYPE,
+					content: "unrelated skill root ".repeat(500),
+					display: true,
+					attribution: "user",
+					details: { name: "unrelated" },
+				},
+				{ triggerTurn: true },
+			);
+			await session.waitForIdle();
+		} finally {
+			forceCut.mockRestore();
+		}
+		expect(compactionReasons()).toContain("threshold");
+		const compaction = getLatestCompactionEntry(sessionManager.getBranch());
+		expect(compaction?.preserveData?.freshAuditContext).toBeUndefined();
+		expect(
+			sessionManager
+				.getBranch()
+				.some(
+					e =>
+						e.type === "custom_message" && e.customType === SKILL_PROMPT_MESSAGE_TYPE && e.attribution === "user",
+				),
+		).toBe(true);
+		expect(wires).toHaveLength(2);
+		expect(wires[0]).toContain(report);
+		expect(wires[1]).not.toContain(report);
+		await sessionManager.flush();
+		const reopened = await SessionManager.open(session.sessionFile!);
+		expect(JSON.stringify(reopened.buildSessionContext().messages)).not.toContain(report);
 	});
 
 	it("keeps a shared audit open after a length-stopped reply", () => {

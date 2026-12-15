@@ -36,6 +36,12 @@ export function isAssistantReplyCompleteForStorage(message: AgentMessage): boole
 	);
 }
 
+/** A new user root, including a user-attributed custom message, closes a prior audit. */
+export function isAuditBoundaryMessage(message: AgentMessage): boolean {
+	if (message.role === "user") return true;
+	return message.role === "custom" && message.attribution === "user";
+}
+
 export function endsAuditReply(message: AgentMessage, recordedComplete?: boolean, persisted = false): boolean {
 	if (message.role === "user") return true;
 	if (
@@ -65,7 +71,11 @@ export function auditForNextCut(entries: readonly SessionEntry[]): CompactedAudi
 		const entry = entries[i];
 		if (entry.type === "message" && endsAuditReply(entry.message, entry.assistantReplyComplete, true)) return;
 		if (entry.type === "compaction") return readCheckpoint(entry.preserveData?.freshAuditContext);
-		if (entry.type !== "custom_message" || entry.freshAuditShare !== "framed-v1") continue;
+		if (entry.type !== "custom_message") continue;
+		if (entry.freshAuditShare !== "framed-v1") {
+			if (entry.attribution === "user") return;
+			continue;
+		}
 		// The original row already holds the report. Do not copy the trusted
 		// continuation directive, or store a second copy of the report there.
 		const open = "<untrusted-content>\n";
@@ -101,7 +111,10 @@ export function compactedAudit(entries: readonly SessionEntry[], index: number):
 	if (!context) return;
 	for (let i = index + 1; i < entries.length; i++) {
 		const entry = entries[i];
-		if (entry.type === "custom_message" && entry.freshAuditShare === "framed-v1") return;
+		if (entry.type === "custom_message") {
+			if (entry.freshAuditShare === "framed-v1") return;
+			if (entry.attribution === "user") return;
+		}
 		if (entry.type === "message" && endsAuditReply(entry.message, entry.assistantReplyComplete, true)) return;
 	}
 	return context;

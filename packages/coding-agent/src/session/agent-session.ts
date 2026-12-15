@@ -384,7 +384,7 @@ import {
 	type SkillWarning,
 } from "../extensibility/skills";
 import { expandSlashCommand, type FileSlashCommand } from "../extensibility/slash-commands";
-import { RECOVERED_AUDIT_CONTEXT } from "../fresh-audit/compaction";
+import { isAuditBoundaryMessage, RECOVERED_AUDIT_CONTEXT } from "../fresh-audit/compaction";
 import {
 	auditShareAppended,
 	bindAuditTurn,
@@ -20257,9 +20257,24 @@ export class AgentSession {
 			}
 
 			// Check if we need to compact before sending (catches aborted responses)
+			const suppressAuditContext =
+				isAuditBoundaryMessage(message) ||
+				(options?.prependMessages?.some(isAuditBoundaryMessage) ?? false) ||
+				this.#pendingNextTurnMessages.some(entry => isAuditBoundaryMessage(entry.message));
 			const lastAssistant = this.#findLastAssistantMessage();
 			if (lastAssistant && !options?.skipCompactionCheck) {
-				if ((await this.#checkCompaction(lastAssistant, false)) === "aborted") {
+				if (
+					(await this.#checkCompaction(
+						lastAssistant,
+						false,
+						undefined,
+						undefined,
+						undefined,
+						undefined,
+						false,
+						suppressAuditContext,
+					)) === "aborted"
+				) {
 					throw promptPreflightCancelledError();
 				}
 			}
@@ -29544,6 +29559,8 @@ export class AgentSession {
 		sdkOwnership?: SdkContinuationOwnership,
 		/** The ended run carries remote input; a continuation keeps it, with or without an SDK token. */
 		remoteInput = false,
+		/** An unrelated incoming user root must not carry a prior audit into the new cut. */
+		suppressAuditContext = false,
 	): Promise<boolean | "aborted"> {
 		// Safety stops are terminal and must not trigger context maintenance.
 		if (
@@ -29640,6 +29657,7 @@ export class AgentSession {
 					signal: ownershipSignal,
 					sdkOwnership,
 					remoteInput,
+					suppressAuditContext,
 				});
 				if (status.kind === "aborted" && status.source !== "hook") return "aborted";
 				return "continuationScheduled" in status && status.continuationScheduled === true;
@@ -29700,6 +29718,7 @@ export class AgentSession {
 					signal: ownershipSignal,
 					sdkOwnership,
 					remoteInput,
+					suppressAuditContext,
 				});
 				if (status.kind === "aborted" && status.source !== "hook") return "aborted";
 			}
@@ -29926,7 +29945,10 @@ export class AgentSession {
 			await this.#prePromptContextCheckPromise;
 		}
 
-		const checkPromise = this.#checkEstimatedContextBeforePromptOnce(pendingMessages);
+		const checkPromise = this.#checkEstimatedContextBeforePromptOnce(
+			pendingMessages,
+			pendingMessages.some(isAuditBoundaryMessage),
+		);
 		this.#prePromptContextCheckPromise = checkPromise;
 		try {
 			await checkPromise;
@@ -29983,7 +30005,10 @@ export class AgentSession {
 		};
 	}
 
-	async #checkEstimatedContextBeforePromptOnce(pendingMessages: readonly AgentMessage[]): Promise<void> {
+	async #checkEstimatedContextBeforePromptOnce(
+		pendingMessages: readonly AgentMessage[],
+		suppressAuditContext: boolean,
+	): Promise<void> {
 		const model = this.model;
 		if (!model) return;
 		const contextWindow = model.contextWindow ?? 0;
@@ -29997,6 +30022,7 @@ export class AgentSession {
 				continueAfterMaintenance: false,
 				deferHandoffMaintenance: false,
 				force: true,
+				suppressAuditContext,
 			});
 			if (status.kind === "aborted" && status.source !== "hook") throw promptPreflightCancelledError();
 			return;
@@ -30037,6 +30063,7 @@ export class AgentSession {
 			const status = await this.#runAutoCompaction("threshold", false, false, {
 				continueAfterMaintenance: false,
 				deferHandoffMaintenance: false,
+				suppressAuditContext,
 			});
 			if (status.kind === "aborted" && status.source !== "hook") throw promptPreflightCancelledError();
 		}
@@ -31473,6 +31500,8 @@ export class AgentSession {
 			sdkOwnership?: SdkContinuationOwnership;
 			/** The run being maintained carries remote input; its auto-continuation keeps it. */
 			remoteInput?: boolean;
+			/** Suppress fresh-audit carry-forward for an unrelated incoming user root. */
+			suppressAuditContext?: boolean;
 		},
 	): Promise<AutoCompactionTerminalStatus> {
 		if (this.#isDisposed || this.#sessionAdmissionClosing) return Promise.resolve({ kind: "skipped" });
@@ -31495,6 +31524,8 @@ export class AgentSession {
 			resourceRunId?: string;
 			sdkOwnership?: SdkContinuationOwnership;
 			remoteInput?: boolean;
+			/** Suppress fresh-audit carry-forward for an unrelated incoming user root. */
+			suppressAuditContext?: boolean;
 		},
 	): Promise<AutoCompactionTerminalStatus> {
 		const compactionSettings = this.settings.getGroup("compaction");
@@ -32070,7 +32101,7 @@ export class AgentSession {
 				return { kind: "aborted", source: "signal" };
 			}
 
-			preserveData = preserveAuditContext(this, pathEntries, preserveData);
+			preserveData = preserveAuditContext(this, pathEntries, preserveData, options?.suppressAuditContext === true);
 			const compactionEntryId = compactionManager.appendCompaction(
 				summary,
 				shortSummary,
