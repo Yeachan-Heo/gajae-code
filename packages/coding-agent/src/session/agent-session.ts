@@ -23027,24 +23027,24 @@ export class AgentSession {
 		return snapshot.activeSkills.some(entry => !isWorkflowContinuationInert(entry.skill, entry.phase));
 	}
 
+	// Both compaction and pruning rebuild from the persisted tail, which may
+	// no longer contain an audit restored in memory by earlier maintenance.
+	#buildMaintenanceMessages(): AgentMessage[] {
+		const { messages } = this.buildDisplaySessionContext();
+		const review = pendingAuditForCompaction(this);
+		if (review && !messages.some(message => isPendingAudit(this, message))) messages.push(review);
+		return messages;
+	}
+
 	async #applyCompactionPostAppend(
 		compactionEntryId: string,
 		firstKeptEntryId: string,
 		fromExtension?: boolean,
 	): Promise<CompactionEntry | undefined> {
 		this.#assertRecoveryPublicationSafe();
-		const pendingReview = pendingAuditForCompaction(this);
 		const eviction = this.sessionManager.evictCompactedContent(firstKeptEntryId, compactionEntryId);
 		if (eviction.evictedEntries > 0) await this.sessionManager.rewriteEntries();
-		const sessionContext = this.buildDisplaySessionContext();
-		if (
-			pendingReview &&
-			pendingAuditForCompaction(this) &&
-			!sessionContext.messages.some(message => isPendingAudit(this, message))
-		) {
-			sessionContext.messages.push(pendingReview);
-		}
-		this.agent.replaceMessages(sessionContext.messages, {
+		this.agent.replaceMessages(this.#buildMaintenanceMessages(), {
 			historyRewrite: { reason: "compaction", preserveSeededPrefix: true },
 		});
 		// Compaction can evict a previously injected goal/plan-mode-context copy from
@@ -28531,8 +28531,7 @@ export class AgentSession {
 				...reminderResult.changed,
 			]);
 			await this.sessionManager.rewriteEntries();
-			const sessionContext = this.buildDisplaySessionContext();
-			this.agent.replaceMessages(sessionContext.messages, {
+			this.agent.replaceMessages(this.#buildMaintenanceMessages(), {
 				historyRewrite: { reason: "tool-output-prune", preserveSeededPrefix: true },
 			});
 			this.#contextUsageCache = undefined;

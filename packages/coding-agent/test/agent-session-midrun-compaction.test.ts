@@ -50,6 +50,7 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 	let streamCallCount: number;
 	let responder: (call: number) => AssistantMessage;
 	let observeRequest: ((messages: unknown) => void) | undefined;
+	let noopOutput = "ok";
 	let events: AgentSessionEvent[];
 	let toolExecutionGate: Promise<void> | undefined;
 	let onToolExecutionStart: (() => void) | undefined;
@@ -102,6 +103,7 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 		tempDir = TempDir.createSync("@pi-midrun-compaction-");
 		streamCallCount = 0;
 		observeRequest = undefined;
+		noopOutput = "ok";
 		events = [];
 		toolExecutionGate = undefined;
 		onToolExecutionStart = undefined;
@@ -151,7 +153,7 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 			execute: async () => {
 				onToolExecutionStart?.();
 				await toolExecutionGate;
-				return { content: [{ type: "text" as const, text: "ok" }] };
+				return { content: [{ type: "text" as const, text: noopOutput }] };
 			},
 		};
 
@@ -780,28 +782,66 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 		false,
 		true,
 	])("keeps a shared audit through tool use and a mid-run cut (discard share: %s)", async discard => {
-		await preseed();
+		// Custom user turns leave the tool outputs eligible for pruning. Ordinary
+		// user rows would put them inside the two-recent-turn protection fence.
+		for (let i = 0; i < 3; i++) {
+			await session.sendCustomMessage(
+				{ customType: "earlier", content: `Earlier context ${i}`, display: true, attribution: "user" },
+				{ deliverAs: "nextTurn" },
+			);
+			await seedLoop(session, [
+				assistant({
+					content: [{ type: "text", text: `earlier reply ${i}` }],
+					totalTokens: 2000,
+					stopReason: "stop",
+				}),
+			]);
+		}
 		const report = "AUDIT_PENDING_TOOL_RESULT";
 		const runner = session.extensionRunner!;
 		const emit = runner.emit.bind(runner);
 		const cut = vi.spyOn(runner, "emit").mockImplementation(async event => {
-			if (discard && event.type === "session_before_compact") {
-				const tool = sessionManager
+			if (event.type === "session_before_compact") {
+				const kept = sessionManager
 					.getBranch()
-					.findLast(
-						e => e.type === "message" && e.message.role === "assistant" && e.message.stopReason === "toolUse",
+					.findLast(e =>
+						discard
+							? e.type === "message" && e.message.role === "assistant" && e.message.stopReason === "toolUse"
+							: e.type === "custom_message" && e.customType === "fresh-audit-shared",
 					);
-				if (!tool) throw new Error("Missing tool call");
-				event.preparation.firstKeptEntryId = tool.id;
+				if (!kept) throw new Error("Missing cut boundary");
+				event.preparation.firstKeptEntryId = kept.id;
 			}
 			return emit(event);
 		});
 		const wires: string[] = [];
 		observeRequest = messages => wires.push(JSON.stringify(messages));
-		responder = call =>
-			call === 1
-				? toolCallTurn(THRESHOLD + 80_000)
-				: assistant({ content: [{ type: "text", text: "reviewed" }], totalTokens: 5000, stopReason: "stop" });
+		// The first step needs full compaction. The second needs only a prune.
+		const maintenance: string[] = [];
+		session.agent.subscribe(event => {
+			if (event.type === "agent_end" && event.stopReason === "maintenance")
+				maintenance.push(String(event.maintenanceOutcome));
+		});
+		responder = call => {
+			if (call === 1) {
+				noopOutput = "x".repeat(120_000);
+				return assistant({
+					content: Array.from({ length: 3 }, (_, i) => ({
+						type: "toolCall" as const,
+						id: `large-${i}`,
+						name: "noop",
+						arguments: {},
+					})),
+					totalTokens: THRESHOLD + 80_000,
+					stopReason: "toolUse",
+				});
+			}
+			if (call === 2) {
+				noopOutput = "ok";
+				return toolCallTurn(THRESHOLD + 1);
+			}
+			return assistant({ content: [{ type: "text", text: "reviewed" }], totalTokens: 5000, stopReason: "stop" });
+		};
 		try {
 			await continueWithAudit(session, "fresh-audit-shared", report, () => false);
 			await session.waitForIdle();
@@ -810,9 +850,10 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 		}
 		expect(compactionReasons()).toContain("threshold");
 		expect(JSON.stringify(session.buildDisplaySessionContext().messages).includes(report)).toBe(!discard);
-		expect(wires).toHaveLength(2);
+		expect(wires).toHaveLength(3);
 		expect(wires[1]).toContain("compacted summary");
-		expect(wires.map(wire => wire.split(report).length - 1)).toEqual([1, 1]);
+		expect(maintenance).toEqual(["compacted", "pruned"]);
+		expect(wires.map(wire => wire.split(report).length - 1)).toEqual([1, 1, 1]);
 		expect(
 			sessionManager.getBranch().filter(e => e.type === "custom_message" && e.customType === "fresh-audit-shared"),
 		).toHaveLength(1);
