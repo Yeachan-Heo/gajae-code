@@ -3488,9 +3488,20 @@ async function ensureTelegramDaemonRunningDetailedOnce(
 					lastReloadAt?: number;
 					ownerId?: string;
 					targetGeneration?: number;
+					requesterPid?: number;
 				}>(fsImpl, reloadAttemptPath).catch(() => undefined);
 				const reloadNow = now();
+				const requesterPid = previousAttempt?.requesterPid;
+				const abandoned =
+					typeof requesterPid === "number" &&
+					Number.isSafeInteger(requesterPid) &&
+					requesterPid > 0 &&
+					currentState?.ownershipPhase === "ready" &&
+					currentState.ownerId === previousAttempt?.ownerId &&
+					pidAlive(currentState.pid) &&
+					!pidAlive(requesterPid);
 				const cooldownApplies =
+					!abandoned &&
 					previousAttempt?.targetGeneration === DAEMON_GENERATION &&
 					typeof previousAttempt.lastReloadAt === "number" &&
 					Number.isFinite(previousAttempt.lastReloadAt) &&
@@ -3529,14 +3540,21 @@ async function ensureTelegramDaemonRunningDetailedOnce(
 					// convergence; the next ensure after cooldown expiry retries the reload.
 					return "blocked_identity" as const;
 				}
-				await writeJsonAtomic(fsImpl, reloadAttemptPath, {
+				const attempt = {
 					lastReloadAt: reloadNow,
 					ownerId: currentState?.ownerId ?? "",
 					targetGeneration: DAEMON_GENERATION,
-				});
+				};
+				// Only an interrupted controller leaves a requester PID. A completed
+				// failure must still throttle retries after the requesting session exits.
+				await writeJsonAtomic(fsImpl, reloadAttemptPath, { ...attempt, requesterPid: deps.pid ?? process.pid });
 				const controller = new TelegramDaemonController(input.settings, telegramControllerDeps(deps));
-				const upgrade = await controller.reloadForGenerationUpgrade({}, spawned.legacyReloadRequired === true);
-				return upgrade.outcome === "ready" ? ("reloaded" as const) : upgrade;
+				try {
+					const upgrade = await controller.reloadForGenerationUpgrade({}, spawned.legacyReloadRequired === true);
+					return upgrade.outcome === "ready" ? ("reloaded" as const) : upgrade;
+				} finally {
+					await writeJsonAtomic(fsImpl, reloadAttemptPath, attempt);
+				}
 			},
 			reloadReservationLockOptions({
 				freshnessWaitMs: reloadFreshnessWaitMs,

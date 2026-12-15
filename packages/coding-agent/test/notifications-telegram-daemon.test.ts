@@ -1007,16 +1007,20 @@ describe("Telegram daemon retained owner lifecycle", () => {
 	});
 
 	test.each([
-		["an older serving epoch", 1],
-		["the same serving epoch", SERVING_EPOCH],
-	] as const)("reload handoff replaces a fresh stale-generation owner with %s", async (_description, servingEpoch) => {
+		["an older serving epoch", 1, undefined, "reloaded"],
+		["the same serving epoch", SERVING_EPOCH, undefined, "reloaded"],
+		["an abandoned reload reservation", SERVING_EPOCH, { requesterPid: 703 }, "reloaded"],
+		["a live requester", SERVING_EPOCH, { requesterPid: 707 }, "blocked_identity"],
+		["a completed attempt", SERVING_EPOCH, {}, "blocked_identity"],
+		["a different predecessor", SERVING_EPOCH, { requesterPid: 703, ownerId: "earlier" }, "blocked_identity"],
+	] as const)("reload handoff with %s", async (_description, servingEpoch, attempt, expected) => {
 		const agentDir = tempAgentDir();
 		try {
 			const daemonSettings = settings(agentDir);
 			const predecessorPid = 704;
 			const launcherPid = 705;
 			const successorPid = 706;
-			const alive = new Set([predecessorPid]);
+			const alive = new Set([predecessorPid, 707]);
 			const signals: Array<[number, NodeJS.Signals]> = [];
 			let successorOwnerId: string | undefined;
 			await writeDaemonOwner(agentDir, {
@@ -1034,40 +1038,56 @@ describe("Telegram daemon retained owner lifecycle", () => {
 				servingEpoch,
 			});
 
-			expect(
-				await ensureTelegramDaemonRunningDetailed(
-					{ settings: daemonSettings },
-					{
-						pid: launcherPid,
-						now: () => 5_000,
-						pidAlive: value => alive.has(value),
-						pidIncarnation: value => `linux:${value}`,
-						sendSignal: (pid, signal) => {
-							signals.push([pid, signal]);
-							if (signal === "SIGTERM") alive.delete(pid);
-						},
-						spawn: (_command, args) => {
-							successorOwnerId = args[args.indexOf("--owner-id") + 1];
-							alive.add(successorPid);
-							return { pid: successorPid, unref: () => {} };
-						},
-						sleep: async () => {
-							const ownerId = successorOwnerId;
-							if (!ownerId) return;
-							await renewDaemonHeartbeat({
-								settings: daemonSettings,
-								ownerId,
-								acquisitionId: ownerId,
-								pid: successorPid,
-								pidIncarnation: value => `linux:${value}`,
-								now: () => 5_000,
-							});
-						},
-						waitStepMs: 1,
-						readinessTimeoutMs: 10,
+			const attemptPath = path.join(daemonPaths(agentDir).dir, "telegram-daemon.reload-attempt.json");
+			if (attempt) {
+				await Bun.write(
+					attemptPath,
+					JSON.stringify({
+						lastReloadAt: 4_999,
+						targetGeneration: DAEMON_GENERATION,
+						ownerId: "predecessor",
+						...attempt,
+					}),
+				);
+			}
+			const result = await ensureTelegramDaemonRunningDetailed(
+				{ settings: daemonSettings },
+				{
+					pid: launcherPid,
+					now: () => 5_000,
+					pidAlive: value => alive.has(value),
+					pidIncarnation: value => `linux:${value}`,
+					sendSignal: (pid, signal) => {
+						signals.push([pid, signal]);
+						if (signal === "SIGTERM") alive.delete(pid);
 					},
-				),
-			).toBe("reloaded");
+					spawn: (_command, args) => {
+						successorOwnerId = args[args.indexOf("--owner-id") + 1];
+						alive.add(successorPid);
+						return { pid: successorPid, unref: () => {} };
+					},
+					sleep: async () => {
+						const ownerId = successorOwnerId;
+						if (!ownerId) return;
+						await renewDaemonHeartbeat({
+							settings: daemonSettings,
+							ownerId,
+							acquisitionId: ownerId,
+							pid: successorPid,
+							pidIncarnation: value => `linux:${value}`,
+							now: () => 5_000,
+						});
+					},
+					waitStepMs: 1,
+					readinessTimeoutMs: 10,
+				},
+			);
+			expect(result).toBe(expected);
+			if (expected === "blocked_identity") {
+				expect(signals).toEqual([]);
+				return;
+			}
+			expect(await Bun.file(attemptPath).json()).not.toHaveProperty("requesterPid");
 			expect(signals).toEqual([[predecessorPid, "SIGTERM"]]);
 			expect(await readDaemonState(daemonSettings)).toMatchObject({
 				pid: successorPid,
