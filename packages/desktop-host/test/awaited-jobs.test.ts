@@ -21,6 +21,7 @@ import { DesktopHost } from "../src/host";
 import {
 	type DesktopFrame,
 	type DesktopProject,
+	type DesktopReleaseResult,
 	type DesktopRequest,
 	type DesktopSession,
 	parseRequest,
@@ -96,6 +97,10 @@ async function fixture(options: { launchAt: number; holdFirstCall?: boolean }) {
 	const created: CreateAgentSessionResult[] = [];
 	/** Every run's ending, as the SDK session reported it. */
 	const endings: string[] = [];
+	/** The SDK session's own notices, as its public events carried them. */
+	const notices: Array<{ level: string; source: string | undefined; message: string }> = [];
+	/** The id of each job the `launch` tool registered. */
+	const jobIds: string[] = [];
 	const createSession = async (input: CreateAgentSessionOptions) => {
 		const result = await createAgentSession({
 			...input,
@@ -116,6 +121,7 @@ async function fixture(options: { launchAt: number; holdFirstCall?: boolean }) {
 							await: true,
 							ownerId: MAIN_AGENT_ID,
 						});
+						jobIds.push(id);
 						return { content: [{ type: "text" as const, text: `Started ${id}` }] };
 					},
 				},
@@ -135,6 +141,8 @@ async function fixture(options: { launchAt: number; holdFirstCall?: boolean }) {
 		result.session.settings.set("retry.enabled", false);
 		result.session.subscribe(event => {
 			if (event.type === "agent_end") endings.push(`${event.stopReason}:${event.pauseReason ?? "-"}`);
+			if (event.type === "notice")
+				notices.push({ level: event.level, source: event.source, message: event.message });
 		});
 		created.push(result);
 		return result;
@@ -170,6 +178,8 @@ async function fixture(options: { launchAt: number; holdFirstCall?: boolean }) {
 		call,
 		calls,
 		endings,
+		notices,
+		jobIds,
 		session,
 		sdk,
 		releaseFirstCall: () => firstCall.resolve(),
@@ -178,6 +188,11 @@ async function fixture(options: { launchAt: number; holdFirstCall?: boolean }) {
 		receipts: (id: string) =>
 			frames.flatMap(frame => (frame.type === "delivery" && frame.receipt.id === id ? [frame.receipt] : [])),
 		completions: () => frames.filter(frame => frame.type === "task-completed"),
+		/** The transcript of the last view of this conversation the Host published. */
+		published: () =>
+			frames
+				.flatMap(frame => (frame.type === "session" && frame.session.id === session.id ? [frame.session] : []))
+				.at(-1)?.messages ?? [],
 	};
 }
 
@@ -209,6 +224,75 @@ test("a prompt whose turn waits for a background job is delivered, and the job's
 	expect(h.sdk().isAwaitingJobs).toBe(false);
 	expect(h.receipts("waits").at(-1)?.disposition).toBe("completed");
 	expect(h.completions()).toHaveLength(1);
+}, 30_000);
+
+test("a Release right after the awaited job ends asks first, and the job's result still continues the turn", async () => {
+	const h = await fixture({ launchAt: 1 });
+	await h.call("prompt", { sessionId: h.session.id, text: "build it" }, "waits");
+	const manager = h.sdk().getAsyncJobManager();
+	const running = () => manager?.getRunningJobs({ ownerId: MAIN_AGENT_ID }).length;
+	const resultQueued = () => h.sdk().yieldQueue.has("async-result");
+
+	// While the job runs, Release asks because of the background work.
+	expect(await h.call<DesktopReleaseResult>("session.release", { sessionId: h.session.id })).toEqual({
+		released: false,
+		confirm: { running: false, queued: 0, background: 1 },
+	});
+
+	// The job is over and its result waits in the SDK's queue for the turn it starts: nothing runs,
+	// nothing is in the background, and still Release asks.
+	h.finishJob("EXACT-ONCE-OUTCOME");
+	await until(resultQueued, "the job's result queued for its turn");
+	expect(running()).toBe(0);
+	expect(h.sdk().isStreaming).toBe(false);
+	expect(h.sdk().isAwaitingJobs).toBe(true);
+	expect(await h.call<DesktopReleaseResult>("session.release", { sessionId: h.session.id })).toEqual({
+		released: false,
+		confirm: { running: true, queued: 0 },
+	});
+	// The answer was read in that state, and asking dropped nothing: the result is still queued, unsent.
+	expect(resultQueued()).toBe(true);
+	expect(h.calls).toHaveLength(1);
+
+	await until(() => h.endings.length === 2, "the turn the job's result starts");
+	await h.sdk().waitForIdle();
+	expect(h.endings).toEqual(["paused:awaited_jobs", "completed:-"]);
+	expect(h.calls[1]?.match(/EXACT-ONCE-OUTCOME/g)).toHaveLength(1);
+	expect(await h.call<DesktopReleaseResult>("session.release", { sessionId: h.session.id })).toMatchObject({
+		released: true,
+	});
+}, 30_000);
+
+test("a Stop right after the awaited job ends leaves a conversation that Release lets go without asking", async () => {
+	const h = await fixture({ launchAt: 1 });
+	await h.call("prompt", { sessionId: h.session.id, text: "build it" }, "waits");
+	const manager = h.sdk().getAsyncJobManager();
+	h.finishJob("EXACT-ONCE-OUTCOME");
+	await until(() => h.sdk().yieldQueue.has("async-result"), "the job's result queued for its turn");
+	expect(manager?.getRunningJobs({ ownerId: MAIN_AGENT_ID })).toHaveLength(0);
+	expect(h.sdk().isStreaming).toBe(false);
+	expect(h.sdk().isAwaitingJobs).toBe(true);
+	expect(h.calls).toHaveLength(1);
+
+	// The Stop drops the result that was about to start a turn, so nothing is left to wait for.
+	await h.call("abort", { sessionId: h.session.id });
+	expect(h.sdk().yieldQueue.has("async-result")).toBe(false);
+	expect(h.sdk().isAwaitingJobs).toBe(false);
+	// The SDK says what the Stop discarded, and the Host shows that warning in the conversation.
+	const warning = `Stop discarded queued results for awaited jobs: ${h.jobIds[0]}.`;
+	expect(h.jobIds).toHaveLength(1);
+	expect(h.notices.filter(notice => notice.source === "awaited-jobs")).toEqual([
+		{ level: "warning", source: "awaited-jobs", message: warning },
+	]);
+	expect(h.published().filter(message => message.text === warning)).toEqual([
+		expect.objectContaining({ role: "system", text: warning, isError: true }),
+	]);
+	expect(await h.call<DesktopReleaseResult>("session.release", { sessionId: h.session.id })).toMatchObject({
+		released: true,
+	});
+	expect(h.endings).toEqual(["paused:awaited_jobs"]);
+	expect(h.calls).toHaveLength(1);
+	expect(h.calls.join("")).not.toContain("EXACT-ONCE-OUTCOME");
 }, 30_000);
 
 test("a queued input whose turn waits for a background job is delivered with the prompt it followed", async () => {

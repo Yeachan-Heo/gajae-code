@@ -3418,7 +3418,11 @@ export class DesktopHost {
 	#recordRunStop(sessionId: string, arrival: number): void {
 		this.#runStops.set(sessionId, Math.max(this.#runStops.get(sessionId) ?? 0, arrival));
 	}
-	/** Work Release would stop: a turn, queued input, a command, an approval, a question still waiting, or background work. */
+	/**
+	 * Work Release would stop: a turn, queued input, a command, an approval, a question still
+	 * waiting, background work, or the result of a job a turn waited for that has not started its
+	 * turn yet (the job is over, so no background work is left to count it).
+	 */
 	#releaseWouldStop(
 		live: LiveSession,
 		// What a confirmed Release would end; when the view cannot be read now, the count last read.
@@ -3432,7 +3436,8 @@ export class DesktopHost {
 			live.exclusiveDone !== undefined ||
 			live.operator?.isBusy() === true ||
 			(gates?.available === true && gates.pending.length > 0) ||
-			[...this.#questions.values()].some(pending => pending.ownerToken === live.viewOwnerToken);
+			[...this.#questions.values()].some(pending => pending.ownerToken === live.viewOwnerToken) ||
+			(background === 0 && live.sdk.isAwaitingJobs);
 		// Releasing the writer disposes the session, which ends its background work too.
 		if (!running && live.queued.size === 0 && background === 0) return undefined;
 		return { running, queued: live.queued.size, ...(background > 0 ? { background } : {}) };
@@ -4010,9 +4015,12 @@ export class DesktopHost {
 			return "failed";
 		}
 	}
-	/** Nothing a reload could interrupt or lose: no run, queued input, question, gate, startup or background work. */
+	/**
+	 * Nothing a reload could interrupt or lose: no run, queued input, question, gate, startup or
+	 * background work, and no awaited job's result still waiting to start its turn.
+	 */
 	#reloadable(live: LiveSession): boolean {
-		return this.#idle(live) && this.#backgroundWork(live) === 0;
+		return this.#idle(live) && this.#backgroundWork(live) === 0 && !live.sdk.isAwaitingJobs;
 	}
 	/** No run, queued input, question, gate or startup: nothing a new request would join. Background work may still run. */
 	#idle(live: LiveSession): boolean {
