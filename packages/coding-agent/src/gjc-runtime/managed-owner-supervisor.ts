@@ -5,6 +5,7 @@ import { verifyOwnerOnlyPathSecurity } from "@gajae-code/natives";
 import { sameProjectChildEnv } from "@gajae-code/utils/env";
 import { launchProjectDir, tmuxLaunchProjectEnv } from "@gajae-code/utils/env-file";
 import { nativeProcessBindings } from "@gajae-code/utils/native-process";
+import { stripProjectSpawnHooks } from "@gajae-code/utils/shell-config";
 import { MACOS_MALLOC_ENV_VARS } from "../cli/malloc-env-guard";
 import {
 	managedDirectoryRoot,
@@ -218,7 +219,8 @@ async function superviseManagedOwner(command: string[]): Promise<void> {
 	const launchDir = launchProjectDir();
 	const childEnvironment: NodeJS.ProcessEnv = {
 		// The child reads the `.env` files itself. Passed on, the user's values would look exported there.
-		...sameProjectChildEnv(),
+		// A project's startup hooks, such as `BUN_OPTIONS`, would run code in the child before it starts.
+		...stripProjectSpawnHooks(sameProjectChildEnv()),
 		// Loading the `.env` files consumed it. Without it, the child would take the values for exported ones.
 		...(launchDir ? tmuxLaunchProjectEnv(process.cwd(), launchDir) : {}),
 		[MANAGED_OWNER_CHILD_TOKEN_ENV]: childToken,

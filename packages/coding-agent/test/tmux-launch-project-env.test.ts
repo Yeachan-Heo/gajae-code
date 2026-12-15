@@ -238,6 +238,32 @@ describe.skipIf(!tmux || !tmuxCanStart)("the tmux server that a terminal gjc sta
 		60_000,
 	);
 
+	// The supervisor in a worktree pane reads the `.env` of the checkout, and starts its child with the result.
+	it.each([
+		["set only there", false],
+		["with another one exported", true],
+	] as const)(
+		"does not run a Bun startup hook of the checkout's .env in a worktree pane (%s)",
+		async (_label, exported) => {
+			const { project, root, start } = await setup();
+			const ran = path.join(root, "ran");
+			const hook = async (name: string): Promise<string> => {
+				const file = path.join(root, `${name}.ts`);
+				const line = `${name} \${process.cwd()}\\n`;
+				await fs.writeFile(file, `require("node:fs").appendFileSync(${JSON.stringify(ran)}, \`${line}\`);\n`);
+				return `--preload ${file}`;
+			};
+			const cwd = await project("a", { BUN_OPTIONS: await hook("project") });
+			const shell: Env = exported ? { BUN_OPTIONS: await hook("user") } : {};
+			const seen = await start(cwd, ["launch", "--tmux", "--worktree", "feat"], shell);
+			const ranIn = (await Bun.file(ran).exists()) ? await Bun.file(ran).text() : "";
+			expect(ranIn).not.toContain(`project ${seen.cwd}`);
+			// One that the shell exports is the user's own.
+			if (exported) expect(ranIn).toContain(`user ${seen.cwd}`);
+		},
+		60_000,
+	);
+
 	// The supervisor in the pane and its child would select different files.
 	it.skipIf(process.platform !== "darwin")(
 		"does not take a project's key for the user's when the project sets BUN_ENV",
