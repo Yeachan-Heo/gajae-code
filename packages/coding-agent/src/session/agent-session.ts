@@ -4981,6 +4981,10 @@ export class AgentSession {
 	#deferHeldAwaitedResults = false;
 	#awaitedResultPending = false;
 	#awaitedResultGeneration = 0;
+	/** Awaited result batches taken out of the queue and not yet accepted or refused: a queue drop cannot reach them. */
+	#awaitedDeliveriesInFlight = 0;
+	/** Counts queue drops, so a delivery can tell that one happened while it was in flight. */
+	#yieldDropEpoch = 0;
 	/** Idle yield injection is serialized by the session admission lock. */
 	#idleYieldAccepted = false;
 	#awaitedIngressSequence = 0;
@@ -7568,7 +7572,7 @@ export class AgentSession {
 		this.#bindWorkflowGateEmitter();
 		const streamingGroups = new WeakMap<
 			AgentMessage,
-			{ identity: number; generation: number; awaited: boolean; remaining: number }
+			{ identity: number; generation: number; awaited: boolean; remaining: number; dropEpoch: number }
 		>();
 		this.yieldQueue = new YieldQueue({
 			isHeld: () => this.#awaitedJobs.holding || this.#deferHeldAwaitedResults,
@@ -7592,8 +7596,12 @@ export class AgentSession {
 					generation: this.#awaitedResultGeneration,
 					awaited: this.#awaitedResultPending,
 					remaining: messages.length,
+					dropEpoch: this.#yieldDropEpoch,
 				};
 				for (const message of messages) streamingGroups.set(message, batch);
+				// Every message of the batch has left the queue here, also the ones a held flush injects
+				// only after an earlier one settled, so all of them count as in flight from now.
+				if (batch.awaited) this.#awaitedDeliveriesInFlight += messages.length;
 			},
 			injectStreaming: message => {
 				const batch = streamingGroups.get(message)!;
@@ -7607,68 +7615,83 @@ export class AgentSession {
 						this.#awaitedResultPending = false;
 					}
 				};
-				// Mandated boundary comment (corrected turn semantics): turn-scope
-				// abort blocks only deliveries whose origin is a continuation of the
-				// aborted turn. Owned-completion deliveries from work deliberately
-				// left running are intentionally allowed to resume the agent through
-				// the normal followUp/prompt path and receive a fresh turn attempt.
-				// A denied owned-completion entry (owned scope, forged tuple, or
-				// missing scope) is DROPPED here — it must never call followUp/prompt.
-				const action = ownedCompletionResumeAction(message);
-				if (action === "drop" || batch.identity !== this.sessionManager.getSessionIdentityGeneration()) {
-					settleGroup();
-					this.yieldQueue.releaseBuiltMessage(message);
-					// A denied owned-completion entry is terminal: settle its
-					// registration before discarding it. An owned_unsettled abort
-					// (e.g. a job missing the settlement grace) leaves the tuple in
-					// the registry, and without this settlement repeated occurrences
-					// would retain terminal registrations until the bounded registry
-					// saturates and later owned aborts fail closed (review thread
-					// P2).
-					this.#settleDeliveredOwnedRegistrations([message]);
-					return;
-				}
-				// Defer the fresh lineage allocation to the ACTUAL resume admission:
-				// while another prompt is streaming, followUp only queues, so
-				// mutating the session-wide epoch/lineage here would corrupt the
-				// ACTIVE turn's lineage if it is terminal-aborted meanwhile (review
-				// thread P2). The queued resume is admitted through
-				// #promptWithMessage (resetRetryReplaySafety), which allocates the
-				// fresh attempt epoch at turn start. The idle injector, which calls
-				// agent.prompt directly, allocates right before admission.
-				const displayText =
-					message.role === "custom"
-						? this.#getCustomMessageTextContent(message)
-						: message.role === "user"
-							? this.#getUserMessageText(message)
-							: "";
-				const admission = this.#queueFollowUpAfterReservation(message, displayText, {
-					createDisplayEntry: false,
-					trackExternalFollowUp: false,
-					sdkRunToken: this.#activeSdkRunToken,
-					sdkRunTokenInherited: true,
-				})
-					.then(() => {
-						this.yieldQueue.releaseBuiltMessage(message);
+				let inFlight = batch.awaited;
+				const endFlight = () => {
+					if (!inFlight) return;
+					inFlight = false;
+					this.#endAwaitedDelivery(batch.dropEpoch);
+				};
+				try {
+					// Mandated boundary comment (corrected turn semantics): turn-scope
+					// abort blocks only deliveries whose origin is a continuation of the
+					// aborted turn. Owned-completion deliveries from work deliberately
+					// left running are intentionally allowed to resume the agent through
+					// the normal followUp/prompt path and receive a fresh turn attempt.
+					// A denied owned-completion entry (owned scope, forged tuple, or
+					// missing scope) is DROPPED here — it must never call followUp/prompt.
+					const action = ownedCompletionResumeAction(message);
+					if (action === "drop" || batch.identity !== this.sessionManager.getSessionIdentityGeneration()) {
+						endFlight();
 						settleGroup();
+						this.yieldQueue.releaseBuiltMessage(message);
+						// A denied owned-completion entry is terminal: settle its
+						// registration before discarding it. An owned_unsettled abort
+						// (e.g. a job missing the settlement grace) leaves the tuple in
+						// the registry, and without this settlement repeated occurrences
+						// would retain terminal registrations until the bounded registry
+						// saturates and later owned aborts fail closed (review thread
+						// P2).
+						this.#settleDeliveredOwnedRegistrations([message]);
+						return;
+					}
+					// Defer the fresh lineage allocation to the ACTUAL resume admission:
+					// while another prompt is streaming, followUp only queues, so
+					// mutating the session-wide epoch/lineage here would corrupt the
+					// ACTIVE turn's lineage if it is terminal-aborted meanwhile (review
+					// thread P2). The queued resume is admitted through
+					// #promptWithMessage (resetRetryReplaySafety), which allocates the
+					// fresh attempt epoch at turn start. The idle injector, which calls
+					// agent.prompt directly, allocates right before admission.
+					const displayText =
+						message.role === "custom"
+							? this.#getCustomMessageTextContent(message)
+							: message.role === "user"
+								? this.#getUserMessageText(message)
+								: "";
+					const admission = this.#queueFollowUpAfterReservation(message, displayText, {
+						createDisplayEntry: false,
+						trackExternalFollowUp: false,
+						sdkRunToken: this.#activeSdkRunToken,
+						sdkRunTokenInherited: true,
 					})
-					.catch(error => {
-						if (
-							batch.awaited &&
-							!this.#isDisposed &&
-							this.sessionManager.getSessionIdentityGeneration() === batch.identity &&
-							this.yieldQueue.retainRejectedMessage(message)
-						) {
-							this.#awaitedResultPending = true;
-						} else {
-							settleGroup();
+						.then(() => {
 							this.yieldQueue.releaseBuiltMessage(message);
-							this.#settleDeliveredOwnedRegistrations([message]);
-						}
-						logger.warn("Owned streaming follow-up was rejected", { error: String(error) });
-					});
-				// A held request must not publish its terminal before its result follow-up is admitted.
-				if (this.#activeHeldAwaitedTurn) return admission;
+							settleGroup();
+						})
+						.catch(error => {
+							if (
+								batch.awaited &&
+								!this.#isDisposed &&
+								this.sessionManager.getSessionIdentityGeneration() === batch.identity &&
+								this.yieldQueue.retainRejectedMessage(message)
+							) {
+								this.#awaitedResultPending = true;
+							} else {
+								settleGroup();
+								this.yieldQueue.releaseBuiltMessage(message);
+								this.#settleDeliveredOwnedRegistrations([message]);
+							}
+							logger.warn("Owned streaming follow-up was rejected", { error: String(error) });
+						})
+						.finally(endFlight);
+					// A held request must not publish its terminal before its result follow-up is admitted.
+					if (this.#activeHeldAwaitedTurn) return admission;
+				} catch (error) {
+					// The batch was counted at its drain. A throw before the admission exists has no
+					// settlement to end this message's flight, so it ends here.
+					endFlight();
+					throw error;
+				}
 			},
 			withIdleAdmission: (body, signal) =>
 				this.#withSessionAdmission("prompt", async () => body(), signal, undefined, { idleDelivery: true }),
@@ -7702,6 +7725,16 @@ export class AgentSession {
 					this.#settleDeliveredOwnedRegistrations(survivors);
 					return true;
 				};
+				// From here the batch is out of the queue, so an abort's queue drop cannot reach it. It
+				// stays the pending awaited result until its run is accepted or the attempt ends.
+				const dropEpoch = this.#yieldDropEpoch;
+				let inFlight = awaitedBatch;
+				if (inFlight) this.#awaitedDeliveriesInFlight++;
+				const endFlight = () => {
+					if (!inFlight) return;
+					inFlight = false;
+					this.#endAwaitedDelivery(dropEpoch);
+				};
 				try {
 					if (settleIfDisposing()) return;
 					if (this.isStreaming) {
@@ -7732,6 +7765,7 @@ export class AgentSession {
 							onRunAccepted: (handle: AttemptRunHandle) => {
 								this.#idleYieldAccepted = true;
 								if (this.#awaitedResultGeneration === awaitedGeneration) this.#awaitedResultPending = false;
+								endFlight();
 								if (handle) this.#acceptSdkAttemptRun(handle, sdkRunToken, undefined, undefined, sdkRunRemote);
 							},
 						});
@@ -7741,6 +7775,7 @@ export class AgentSession {
 							onRunAccepted: (handle: AttemptRunHandle) => {
 								this.#idleYieldAccepted = true;
 								if (this.#awaitedResultGeneration === awaitedGeneration) this.#awaitedResultPending = false;
+								endFlight();
 								if (handle) this.#acceptSdkAttemptRun(handle, sdkRunToken, undefined, undefined, sdkRunRemote);
 							},
 						});
@@ -7754,7 +7789,11 @@ export class AgentSession {
 					// failure, otherwise repeated failed idle resumptions leak
 					// terminal tuples into the global registries until capacity
 					// is exhausted (review thread P2).
-					if (this.#idleYieldAccepted || !awaitedBatch || this.#isDisposed)
+					// The flight ends first, so nothing after it can leave the count raised.
+					endFlight();
+					// A queue drop during the attempt also ends the queue's ownership: it neither retries nor
+					// takes the batch back, so an unaccepted batch is settled here like a delivered one.
+					if (this.#idleYieldAccepted || !awaitedBatch || this.#isDisposed || dropEpoch !== this.#yieldDropEpoch)
 						this.#settleDeliveredOwnedRegistrations(survivors);
 				}
 			},
@@ -21622,10 +21661,19 @@ export class AgentSession {
 	 * inside that window would otherwise survive disposal, its claim retained
 	 * on a shared manager and interfering with later delivery teardown (Codex
 	 * review P2 on #5088).
+	 *
+	 * An abort drops the queue the same way. An awaited result still queued for
+	 * the turn it would start goes with it, so no result is pending afterwards:
+	 * leaving the flag set would report a wait that nothing can end until the
+	 * next prompt. A job still running keeps its own wait (`#awaitedJobs`), and
+	 * a batch already taken out of the queue for delivery is out of the drop's
+	 * reach: it stays pending until its delivery ends (`#endAwaitedDelivery`).
 	 */
 	#drainTerminalOwnedYieldEntries(reportDiscard = false): void {
 		const discarded = reportDiscard ? new Set<string>() : undefined;
 		this.yieldQueue.clear((kind, entries) => this.#releaseDroppedYieldEntries(kind, entries, discarded));
+		this.#yieldDropEpoch++;
+		if (this.#awaitedDeliveriesInFlight === 0) this.#awaitedResultPending = false;
 		if (discarded?.size) {
 			this.emitNotice(
 				"warning",
@@ -21633,6 +21681,22 @@ export class AgentSession {
 				"awaited-jobs",
 			);
 		}
+	}
+
+	/**
+	 * Ends one in-flight awaited delivery. Without a queue drop its own outcome
+	 * settles the flag (accepted, or taken back by the queue for a retry). After
+	 * a drop the queue neither retries nor takes the batch back, so once the last
+	 * such delivery has ended with no result queued, none is pending.
+	 */
+	#endAwaitedDelivery(dropEpoch: number): void {
+		this.#awaitedDeliveriesInFlight--;
+		if (
+			dropEpoch !== this.#yieldDropEpoch &&
+			this.#awaitedDeliveriesInFlight === 0 &&
+			!this.yieldQueue.has("async-result")
+		)
+			this.#awaitedResultPending = false;
 	}
 
 	#releaseDroppedYieldEntries(kind: string, entries: readonly unknown[], discarded?: Set<string>): void {
