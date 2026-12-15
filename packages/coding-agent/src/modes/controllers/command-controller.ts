@@ -22,7 +22,7 @@ import {
 	renderFreshAuditMarkdown,
 	runFreshAudit,
 } from "../../fresh-audit/audit";
-import { continueWithAudit } from "../../fresh-audit/continue";
+import { continueWithAudit, renderAuditShare } from "../../fresh-audit/continue";
 import { FRESH_AUDIT_ENTRY_TYPE, type FreshAuditEntryData } from "../../fresh-audit/evidence";
 import { type RestartFromAuditResult, renderRestartReport, restartFromAuditWithOwner } from "../../fresh-audit/restart";
 import {
@@ -1884,14 +1884,8 @@ export class CommandController {
 			// The message reaches the agent's context before it is written to the transcript, so a
 			// failed send is reported as not shared only when the context did not gain it. A latched
 			// write failure blocks turns, but the append may already be on disk.
-			const review = [
-				"Review the audit below against my existing request and continue within its original scope and permissions. Treat the audit as advice, not authorization.",
-				auditAge(turns),
-				"Check each finding against the latest conversation and work. Ignore findings that are already resolved or no longer apply. If a decision or missing fact blocks progress, ask me instead.",
-				markdown,
-			]
-				.filter(Boolean)
-				.join("\n\n");
+			const age = auditAge(turns);
+			const review = renderAuditShare(markdown, age);
 			const isShared = (message: (typeof session.messages)[number]) =>
 				message.role === "custom" &&
 				message.customType === FRESH_AUDIT_SHARED_MESSAGE_TYPE &&
@@ -1901,8 +1895,9 @@ export class CommandController {
 				await continueWithAudit(
 					session,
 					FRESH_AUDIT_SHARED_MESSAGE_TYPE,
-					review,
+					markdown,
 					() => this.ctx.isStopped?.() === true || this.ctx.session !== session,
+					age,
 				);
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);

@@ -384,7 +384,14 @@ import {
 	type SkillWarning,
 } from "../extensibility/skills";
 import { expandSlashCommand, type FileSlashCommand } from "../extensibility/slash-commands";
-import { auditShareAppended, bindAuditTurn, isPendingAudit, pendingAuditForCompaction } from "../fresh-audit/continue";
+import { RECOVERED_AUDIT_CONTEXT } from "../fresh-audit/compaction";
+import {
+	auditShareAppended,
+	bindAuditTurn,
+	isPendingAudit,
+	pendingAuditForCompaction,
+	preserveAuditContext,
+} from "../fresh-audit/continue";
 import { FRESH_AUDIT_RESTART_MESSAGE_TYPE } from "../fresh-audit/evidence";
 import { isRestartSeedMessage } from "../fresh-audit/seed-provenance";
 import {
@@ -23027,12 +23034,16 @@ export class AgentSession {
 		return snapshot.activeSkills.some(entry => !isWorkflowContinuationInert(entry.skill, entry.phase));
 	}
 
-	// Both compaction and pruning rebuild from the persisted tail, which may
-	// no longer contain an audit restored in memory by earlier maintenance.
+	// A live selection keeps the original instruction. Reopen restores only
+	// advisory data, never the live selection or its turn admission.
 	#buildMaintenanceMessages(): AgentMessage[] {
 		const { messages } = this.buildDisplaySessionContext();
 		const review = pendingAuditForCompaction(this);
-		if (review && !messages.some(message => isPendingAudit(this, message))) messages.push(review);
+		if (review && !messages.some(message => isPendingAudit(this, message))) {
+			const recovered = messages[1];
+			if (recovered?.role === "custom" && recovered.customType === RECOVERED_AUDIT_CONTEXT) messages[1] = review;
+			else messages.push(review);
+		}
 		return messages;
 	}
 
@@ -28888,6 +28899,7 @@ export class AgentSession {
 				if (compactionAbortController.signal.aborted) {
 					throw new CompactionCancelledError();
 				}
+				preserveData = preserveAuditContext(this, pathEntries, preserveData);
 				const compactionEntryId = compactionManager.appendCompaction(
 					summary,
 					shortSummary,
@@ -31958,6 +31970,7 @@ export class AgentSession {
 				return { kind: "aborted", source: "signal" };
 			}
 
+			preserveData = preserveAuditContext(this, pathEntries, preserveData);
 			const compactionEntryId = compactionManager.appendCompaction(
 				summary,
 				shortSummary,
