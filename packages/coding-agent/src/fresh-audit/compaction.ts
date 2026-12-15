@@ -11,6 +11,19 @@ export interface CompactedAudit {
 
 export const RECOVERED_AUDIT_CONTEXT = "fresh-audit-context";
 
+// Consume the original details identity at append. An SDK caller copying
+// the custom type or serialized details cannot tag its own share.
+const selectedShares = new WeakSet<object>();
+export function selectedAuditDetails(): Record<string, never> {
+	const details = {};
+	selectedShares.add(details);
+	return details;
+}
+
+export function consumeSelectedAudit(details: unknown): boolean {
+	return typeof details === "object" && details !== null && selectedShares.delete(details);
+}
+
 export function endsAuditReply(message: AgentMessage, recordedComplete = false): boolean {
 	// Match the agent loop: a local tool call ends a model step, not the reply.
 	return (
@@ -24,11 +37,26 @@ export function endsAuditReply(message: AgentMessage, recordedComplete = false):
 	);
 }
 
-/** Only the latest compaction on this branch can supply a still-open report. */
-export function compactedAudit(entries: readonly SessionEntry[], index: number): CompactedAudit | undefined {
-	const cut = entries[index];
-	if (cut?.type !== "compaction") return;
-	const value = cut.preserveData?.freshAuditContext;
+/** A resumed tool loop may reach its first cut after the live choice is gone. */
+export function auditForNextCut(entries: readonly SessionEntry[]): CompactedAudit | undefined {
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i];
+		if (entry.type === "message" && endsAuditReply(entry.message, entry.assistantReplyComplete === true)) return;
+		if (entry.type === "compaction") return readCheckpoint(entry.preserveData?.freshAuditContext);
+		if (entry.type !== "custom_message" || entry.freshAuditShare !== "framed-v1") continue;
+		// The original row already holds the report. Do not copy the trusted
+		// continuation directive, or store a second copy of the report there.
+		const open = "<untrusted-content>\n";
+		const close = "\n</untrusted-content>";
+		if (typeof entry.content !== "string" || !entry.content.endsWith(close)) return;
+		const start = entry.content.indexOf(open);
+		if (start < 0) return;
+		const markdown = entry.content.slice(start + open.length, -close.length);
+		return markdown ? { entryId: entry.id, markdown } : undefined;
+	}
+}
+
+function readCheckpoint(value: unknown): CompactedAudit | undefined {
 	if (
 		!value ||
 		typeof value !== "object" ||
@@ -40,9 +68,19 @@ export function compactedAudit(entries: readonly SessionEntry[], index: number):
 		!value.markdown
 	)
 		return;
+	return { entryId: value.entryId, markdown: value.markdown };
+}
+
+/** Only the latest compaction on this branch can supply a still-open report. */
+export function compactedAudit(entries: readonly SessionEntry[], index: number): CompactedAudit | undefined {
+	const cut = entries[index];
+	if (cut?.type !== "compaction") return;
+	const context = readCheckpoint(cut.preserveData?.freshAuditContext);
+	if (!context) return;
 	for (let i = index + 1; i < entries.length; i++) {
 		const entry = entries[i];
+		if (entry.type === "custom_message" && entry.freshAuditShare === "framed-v1") return;
 		if (entry.type === "message" && endsAuditReply(entry.message, entry.assistantReplyComplete === true)) return;
 	}
-	return { entryId: value.entryId, markdown: value.markdown };
+	return context;
 }

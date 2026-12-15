@@ -2,7 +2,7 @@ import type { AgentMessage } from "@gajae-code/agent-core";
 import type { AgentSession } from "../session/agent-session";
 import { wrapUntrustedContent } from "../session/messages";
 import type { SessionEntry } from "../session/session-manager";
-import { compactedAudit, endsAuditReply } from "./compaction";
+import { auditForNextCut, endsAuditReply, selectedAuditDetails } from "./compaction";
 import {
 	captureFreshAuditTransitionIdentity,
 	type FreshAuditTransitionIdentity,
@@ -61,7 +61,7 @@ export async function continueWithAudit(
 	pending.set(session, review);
 	try {
 		await session.sendCustomMessage(
-			{ customType, content: review.content, display: true, attribution: "user" },
+			{ customType, content: review.content, display: true, attribution: "user", details: selectedAuditDetails() },
 			{
 				deliverAs: "nextTurn",
 				[auditShareAppended]: id => {
@@ -120,10 +120,7 @@ export function preserveAuditContext(
 		? review.entryId && pendingAuditForCompaction(session)
 			? { entryId: review.entryId, markdown: review.markdown }
 			: undefined
-		: compactedAudit(
-				entries,
-				entries.findLastIndex(entry => entry.type === "compaction"),
-			);
+		: auditForNextCut(entries);
 	if (context) return { ...data, freshAuditContext: context };
 	if (!data || !Object.hasOwn(data, "freshAuditContext")) return data;
 	// A hook cannot nominate a different report or carry a completed one forward.

@@ -75,7 +75,12 @@ import {
 } from "../config/model-profile-ownership";
 import { EDIT_SNAPSHOT_EXTERNALIZED_NOTICE, editSnapshotReceipt } from "../edit/renderer";
 import type { TtsrInjectionRecord } from "../export/ttsr";
-import { compactedAudit, endsAuditReply, RECOVERED_AUDIT_CONTEXT } from "../fresh-audit/compaction";
+import {
+	compactedAudit,
+	consumeSelectedAudit,
+	endsAuditReply,
+	RECOVERED_AUDIT_CONTEXT,
+} from "../fresh-audit/compaction";
 import { FRESH_AUDIT_RESTART_MESSAGE_TYPE } from "../fresh-audit/evidence";
 import { isRestartSeedMessage, projectableRestartSeeds } from "../fresh-audit/seed-provenance";
 import { assertSafePathComponent } from "../gjc-runtime/session-layout";
@@ -1115,6 +1120,8 @@ export interface CustomMessageEntry<T = unknown> extends SessionEntryBase {
 	attribution?: MessageAttribution;
 	/** Writer-owned provenance. Legacy extension-controlled details cannot supply this field. */
 	skillInvocation?: "explicit-user-v1";
+	/** Enables context retention on the first cut after reopening, never turn admission. */
+	freshAuditShare?: "framed-v1";
 	/** Cold-spill marker for custom-message content evicted after compaction. */
 	evictedContent?: EvictedContentMarker;
 }
@@ -21782,6 +21789,7 @@ export class SessionManager {
 				: details;
 		const entry: CustomMessageEntry<T> = {
 			type: "custom_message",
+			...(attribution === "user" && consumeSelectedAudit(details) ? { freshAuditShare: "framed-v1" as const } : {}),
 			...(customType === SKILL_PROMPT_MESSAGE_TYPE && attribution === "user" && consumeExplicitSkillAppend(details)
 				? { skillInvocation: "explicit-user-v1" as const }
 				: {}),
