@@ -52,6 +52,8 @@ async function fixture(options: NavigationFixtureOptions = {}): Promise<{ contex
 	const context = await browser.createBrowserContext();
 	try {
 		const page = await context.newPage();
+		// A wait that never settles fails at its own step, well inside the test's 30 s budget.
+		page.setDefaultTimeout(10_000);
 		await page.setViewport({ width: 1400, height: 900 });
 		await page.evaluateOnNewDocument(installNavigationFixture, false, { providers: fixtureProviders, ...options });
 		await page.goto(origin);
