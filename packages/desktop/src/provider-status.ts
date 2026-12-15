@@ -42,6 +42,8 @@ export interface ProviderRow {
 	credentialKinds: DesktopAuthProvider["credentialKinds"];
 	canSignIn: boolean;
 	canStoreKey: boolean;
+	/** Nothing to set up: listed only so what is stored for it can be removed. */
+	removalOnly?: true;
 }
 
 export interface ProviderGroups {
@@ -301,6 +303,7 @@ export function projectProviders(
 			credentialKinds: provider.credentialKinds,
 			canSignIn: !!methods.signIn,
 			canStoreKey: !!methods.apiKey,
+			...(provider.removalOnly ? { removalOnly: true as const } : {}),
 		};
 		(row.connected ? groups.connected : groups.available).push(row);
 	}

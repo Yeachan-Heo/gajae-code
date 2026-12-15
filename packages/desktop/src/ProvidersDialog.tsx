@@ -236,6 +236,9 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 	const accountsFor = ready && connected && selectedProvider?.stored ? selectedProvider.id : null;
 	useEffect(() => {
 		if (!accountsFor) {
+			// A read still in flight is for a provider with nothing stored any more: its answer, a
+			// refusal once the provider has left the list, must not land.
+			accountReads.current++;
 			// Removing the last account leaves nothing stored; its result stays until the user moves on.
 			setAccounts(previous =>
 				previous?.removed && previous.provider === selected

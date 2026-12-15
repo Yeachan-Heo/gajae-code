@@ -357,6 +357,27 @@ function fixtureStates(): FixtureState[] {
 				],
 			},
 		},
+		// A provider gjc no longer signs in to, listed only so its saved account can be removed.
+		{
+			label: "providers.showcaseStateRemovalOnly",
+			group: "detail",
+			selected: "design-browser-sign-in",
+			patch: {
+				methods: {},
+				stored: true,
+				credentialKinds: ["oauth"],
+				canSignIn: false,
+				canStoreKey: false,
+				removalOnly: true,
+			},
+			accounts: {
+				provider: "design-browser-sign-in",
+				status: "ready",
+				accounts: [
+					{ id: "DESIGN-ONLY-retired", kind: "oauth", label: "design@example.com", active: true, removable: true },
+				],
+			},
+		},
 		{
 			label: "providers.showcaseStatePasteOnlyHint",
 			group: "detail",

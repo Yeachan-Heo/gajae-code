@@ -347,6 +347,54 @@ describe("desktop authorization through the public SDK", () => {
 		return response;
 	}
 
+	test("lists a provider gjc no longer signs in to only while it has an account, and removes that account", async () => {
+		const h = await launch();
+		const listed = async () =>
+			(await h.call<DesktopAuthProvider[]>("auth.providers")).find(provider => provider.id === "google-antigravity");
+		// Nothing stored: the provider offers no method, so there is nothing to show.
+		expect(await listed()).toBeUndefined();
+		const token = "retired-private-access-token-0123456789";
+		const credential: OAuthCredentials = {
+			access: token,
+			refresh: "retired-private-refresh-token-0123456789",
+			expires: Date.now() + 3_600_000,
+			email: "retired@example.com",
+		};
+		await h.owner.session.modelRegistry.authStorage.set("google-antigravity", { type: "oauth", ...credential });
+		// Stored: listed with no method and marked as removal only, never as something in effect.
+		expect(await listed()).toEqual({
+			id: "google-antigravity",
+			name: "Google Antigravity",
+			category: "subscription",
+			methods: {},
+			configured: false,
+			stored: true,
+			credentialKinds: ["oauth"],
+			canSignIn: false,
+			canStoreKey: false,
+			removalOnly: true,
+		});
+		expect(await h.call<string[]>("auth.keyProviders")).not.toContain("google-antigravity");
+		// The SDK still refuses to register it.
+		expect(await respondTo(h, "auth.login", { provider: "google-antigravity" })).toMatchObject({ ok: false });
+		expect(
+			await respondTo(h, "auth.setKey", { provider: "google-antigravity", key: "sk-retired-0123456789" }),
+		).toMatchObject({
+			ok: false,
+		});
+		const accounts = await h.call<DesktopAuthAccount[]>("auth.accounts.list", { provider: "google-antigravity" });
+		expect(accounts).toMatchObject([{ kind: "oauth", label: "retired@example.com", removable: true }]);
+		const removed = await h.call<DesktopAccountRemoveResult>("auth.accounts.remove", {
+			provider: "google-antigravity",
+			accountId: accounts[0]!.id,
+		});
+		expect(removed).toMatchObject({ provider: "google-antigravity", removed: true });
+		expect(h.owner.session.modelRegistry.authStorage.get("google-antigravity")).toBeUndefined();
+		// With nothing left to remove it leaves the list again.
+		expect(await listed()).toBeUndefined();
+		expect(JSON.stringify(h.frames)).not.toContain(token);
+	});
+
 	test("lists a provider's stored accounts by label and removes one through the SDK", async () => {
 		const h = await launch();
 		const key = "sk-private-account-key-0123456789";

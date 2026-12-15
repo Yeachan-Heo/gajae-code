@@ -199,11 +199,18 @@ export function projectSetupSaved(value: ProviderSetupSaved, catalogRefreshed: b
 	};
 }
 
-/** Whether the app lists the provider: it offers at least one method and is not headless-only. */
+/** No way to set the provider up: the SDK reports such a row only so what is stored for it can be removed. */
+function offersNoMethod({ methods }: AuthorizationProviderStatus): boolean {
+	return !(methods.signIn || methods.apiKey || methods.endpoint || methods.external || methods.keyless);
+}
+
+/**
+ * Whether the app lists the provider: it is not headless-only, and it either offers at least one
+ * method or has something stored that can only be removed (a provider gjc no longer signs in to).
+ */
 export function listsProvider(status: AuthorizationProviderStatus): boolean {
 	if (status.desktopHidden) return false;
-	const { methods } = status;
-	return !!(methods.signIn || methods.apiKey || methods.endpoint || methods.external || methods.keyless);
+	return !offersNoMethod(status) || status.stored;
 }
 
 /**
@@ -240,6 +247,7 @@ export function projectAuthProvider(status: AuthorizationProviderStatus, agentDi
 		credentialKinds: [...status.credentialKinds],
 		canSignIn: status.canEnroll,
 		canStoreKey: status.canStoreApiKey,
+		...(offersNoMethod(status) ? { removalOnly: true as const } : {}),
 	};
 }
 

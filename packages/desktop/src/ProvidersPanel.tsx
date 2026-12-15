@@ -130,6 +130,8 @@ const categoryWords: Record<DesktopProviderCategory, MessageKey> = {
 };
 
 export function providerStatusLabel(row: ProviderRow): string {
+	// Nothing to connect: the row is there for what is saved, so it does not read as an offer.
+	if (row.removalOnly && row.status === "none") return t("providers.statusRemovalOnly");
 	return row.status === "ready"
 		? counted(row.models, "providers.statusReadyOne", "providers.statusReady")
 		: t(statusWords[row.status]);
@@ -675,7 +677,16 @@ function ProviderDetail(
 			)}
 			{/* A credential in the store that is not in effect, as after a confirmed address change. A */}
 			{/* server that needs no key says so itself. */}
-			{row.stored && !row.configured && !methods.keyless && (
+			{row.removalOnly && (
+				<div className="provider-detail-note">
+					<p>
+						{t(row.configured ? "providers.removalOnlyInUseNote" : "providers.removalOnlyNote", {
+							name: row.name,
+						})}
+					</p>
+				</div>
+			)}
+			{row.stored && !row.configured && !methods.keyless && !row.removalOnly && (
 				<div className="provider-detail-note">
 					<p>
 						{t(signedIn ? "providers.storedSignInUnusedNote" : "providers.storedKeyUnusedNote", {
@@ -775,9 +786,12 @@ function ProviderDetail(
 						/>
 					)}
 					{methods.external && <ExternalMethod row={row} />}
-					{!signIn && !methods.apiKey && !methods.endpoint && !methods.external && !methods.keyless && (
-						<p className="provider-hint">{t("providers.noMethods")}</p>
-					)}
+					{!signIn &&
+						!methods.apiKey &&
+						!methods.endpoint &&
+						!methods.external &&
+						!methods.keyless &&
+						!row.removalOnly && <p className="provider-hint">{t("providers.noMethods")}</p>}
 				</>
 			)}
 		</div>

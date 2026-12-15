@@ -459,6 +459,11 @@ export interface DesktopAuthProvider {
 	canSignIn: boolean;
 	/** `auth.setKey` is admitted for this provider. */
 	canStoreKey: boolean;
+	/**
+	 * The provider offers no method: it is listed only because something is stored for it, which
+	 * `auth.accounts.list` and `auth.accounts.remove` still reach (a provider gjc no longer signs in to).
+	 */
+	removalOnly?: true;
 }
 export interface DesktopCredentialSaveResult {
 	provider: string;
