@@ -458,12 +458,15 @@ it("the parent budget composes stale retirement, child-fence contention, and sta
 				},
 			},
 		);
+		// Stale retirement runs under the startup fence (#8469): it waits for this holder and
+		// cannot have signalled the stale worker yet.
+		await waitForFile(path.join(signalDir, "retirement-fence-contended"));
+		expect(await fs.exists(retirementRequested)).toBe(false);
+		unblock.resolve();
+		await holder;
 		await waitForFile(retirementRequested);
 		await fs.writeFile(retirementRelease, "release");
 		await waitForFile(path.join(signalDir, "retirement-finished"));
-		await waitForFile(path.join(signalDir, "fence-contended"));
-		unblock.resolve();
-		await holder;
 		await waitForFile(path.join(signalDir, "fence-acquired"));
 		await waitForFile(path.join(signalDir, "startup-gate-waiting"));
 		await fs.writeFile(startupGate, "release");
