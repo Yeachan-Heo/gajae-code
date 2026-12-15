@@ -1101,6 +1101,8 @@ export class TUI extends Container {
 	#lineTruncationCacheLimit = 0;
 	#previousWidth = 0;
 	#previousHeight = 0;
+	// Contiguous physical rows painted since terminal handoff, including native history.
+	#ownedTerminalRows = 0;
 	#focusedComponent: Component | null = null;
 	#inputListeners = new Set<InputListener>();
 	#viewportAnchorRenderCache:
@@ -1153,6 +1155,7 @@ export class TUI extends Container {
 	#tabWidthRepairPending = false;
 	#forcedRenderQueued = false;
 	#restartViewportRepaintPending = false;
+	#handoffHeight = 0;
 	#lastObservedWidth = 0;
 	// Preserve the last committed grid before requestRender(true) invalidates diff dimensions.
 	#forcedRenderPreviousWidth = 0;
@@ -3062,11 +3065,13 @@ export class TUI extends Container {
 			this.#manualViewportTop === undefined &&
 			(this.#previousLines.length > 0 || this.#maxLinesRendered > 0);
 		if (this.#restartViewportRepaintPending) {
+			this.#handoffHeight = this.terminal.rows;
 			this.#restartDurableLineCount = this.#durableLineCount;
 			this.#restartDurableRenderedLines = this.#durableRenderedLines.slice();
 			this.#restartDurableRawLines = this.#durableRawLines.slice();
 			this.#restartDurableWidth = this.#previousWidth;
 		} else {
+			this.#handoffHeight = 0;
 			this.#restartDurableLineCount = 0;
 			this.#restartDurableRenderedLines = [];
 			this.#restartDurableRawLines = [];
@@ -3089,6 +3094,7 @@ export class TUI extends Container {
 		this.#lineEmitWidthCache.clear();
 		this.#previousWidth = 0;
 		this.#previousHeight = 0;
+		this.#ownedTerminalRows = 0;
 		this.#cursorRow = 0;
 		this.#hardwareCursorRow = 0;
 		this.#viewportTopRow = 0;
@@ -4977,6 +4983,20 @@ export class TUI extends Container {
 			this.#rasterCleanup.size === 0 &&
 			!visibleLines.some(line => TERMINAL.isImageLine(line));
 		let buffer = `${preserveRasterLeases ? "\x1b[?2026h" : ""}${deletePlan.output}${preserveRasterLeases ? "\x1b[?25l" : ""}`;
+		// Growth can expose shell rows above the old frame. Before homing, extend
+		// from its cursor-relative bottom: LF consumes space below it or scrolls
+		// the exposed rows back into history, without guessing which host we have.
+		if (this.#handoffHeight > 0 && height > this.#handoffHeight) {
+			// The shell controls the cursor during handoff. Move down relative to
+			// its position (clamped by the terminal), not the reset TUI cursor.
+			if (this.#handoffHeight > 1) buffer += `\x1b[${this.#handoffHeight - 1}B`;
+			buffer += "\n".repeat(height - this.#handoffHeight);
+		} else if (this.#previousHeight > 0 && height > this.#previousHeight && height > this.#ownedTerminalRows) {
+			const cursorScreenRow = this.#hardwareCursorRow - this.#viewportTopRow;
+			const down = Math.min(this.#previousHeight, this.#ownedTerminalRows) - 1 - cursorScreenRow;
+			if (down > 0) buffer += `\x1b[${down}B`;
+			buffer += "\n".repeat(height - this.#ownedTerminalRows);
+		}
 		if (!preserveRasterLeases) buffer += "\x1b[H";
 		const committedTranscriptRows: Array<number | null> = [];
 		for (let screenRow = 0; screenRow < height; screenRow++) {
@@ -5029,6 +5049,7 @@ export class TUI extends Container {
 			lines.length,
 			() => {
 				contentWritten = true;
+				this.#ownedTerminalRows = Math.max(this.#ownedTerminalRows, height);
 				this.#hardwareCursorRow = cursorToRow;
 				this.#committedTranscriptRows = committedTranscriptRows;
 				this.#cursorRow = Math.max(0, lines.length - 1);
@@ -5778,6 +5799,7 @@ export class TUI extends Container {
 			if (
 				!this.#writeRenderBufferAndReanchorImeCursor(buffer, cursorPos, newLines.length, () => {
 					this.#cursorRow = cursorRow;
+					this.#ownedTerminalRows = newLines.length;
 					this.#hardwareCursorRow = toRow;
 					this.#maxLinesRendered = clear ? newLines.length : Math.max(this.#maxLinesRendered, newLines.length);
 					this.#viewportTopRow = Math.max(0, this.#maxLinesRendered - height);
@@ -6000,6 +6022,7 @@ export class TUI extends Container {
 				this.#restartDurableRenderedLines = [];
 				this.#restartDurableRawLines = [];
 				this.#restartDurableWidth = 0;
+				this.#handoffHeight = 0;
 				this.#restartViewportRepaintPending = false;
 			}
 			return;
@@ -6581,6 +6604,11 @@ export class TUI extends Container {
 				() => {
 					this.#hardwareCursorRow = toRow;
 					this.#cursorRow = Math.max(0, newLines.length - 1);
+					const scrolled = Math.max(0, newLines.length - Math.max(height, this.#previousLines.length));
+					this.#ownedTerminalRows = Math.max(
+						Math.min(newLines.length, height),
+						this.#ownedTerminalRows + scrolled,
+					);
 					this.#maxLinesRendered = newLines.length;
 					this.#viewportTopRow = Math.max(0, newLines.length - height);
 					this.#nativeScrollbackViewportTop = Math.max(this.#nativeScrollbackViewportTop, this.#viewportTopRow);

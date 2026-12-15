@@ -1,4 +1,5 @@
 import type { Database, SQLQueryBindings } from "bun:sqlite";
+import { DEFAULT_MAX_BYTES, truncateHeadBytes } from "../session/streaming-output";
 import { getActiveWorkspaceConfinement, peekFileInsideActiveWorkspace } from "./path-utils";
 import { formatBytes, replaceTabs, truncateToWidth } from "./render-utils";
 import { ToolError } from "./tool-errors";
@@ -13,6 +14,10 @@ const MAX_QUERY_LIMIT = 500;
 const MAX_RENDER_WIDTH = 120;
 const MAX_COLUMN_WIDTH = 40;
 const MIN_COLUMN_WIDTH = 1;
+/** Single-row record output shows full values, bounded by the read tool's default output budget. */
+const MAX_RECORD_BYTES = DEFAULT_MAX_BYTES;
+const TRUNCATED_CELLS_HINT =
+	"[Some cells were truncated; narrow the query to one row for full values (:table:key needs a one-column key or rowid)]";
 const SQLITE_USER_TABLE_PREDICATE = "name NOT LIKE 'sqlite!_%' ESCAPE '!'";
 
 type SqliteBinding = Exclude<SQLQueryBindings, Record<string, unknown>>;
@@ -103,9 +108,9 @@ function padCell(value: string, width: number): string {
 	return `${truncated}${" ".repeat(width - visibleWidth)}`;
 }
 
-function buildAsciiTable(columns: string[], rows: SqliteRow[]): string {
+function buildAsciiTable(columns: string[], rows: SqliteRow[]): { text: string; truncated: boolean } {
 	if (columns.length === 0) {
-		return rows.length === 0 ? "(no rows)" : "(rows returned without named columns)";
+		return { text: rows.length === 0 ? "(no rows)" : "(rows returned without named columns)", truncated: false };
 	}
 
 	const widths = columns.map(column =>
@@ -139,17 +144,24 @@ function buildAsciiTable(columns: string[], rows: SqliteRow[]): string {
 
 	if (rows.length === 0) {
 		lines.push("(no rows)");
-		return lines.map(line => truncateToWidth(replaceTabs(line), MAX_RENDER_WIDTH)).join("\n");
+		return {
+			text: lines.map(line => truncateToWidth(replaceTabs(line), MAX_RENDER_WIDTH)).join("\n"),
+			truncated: false,
+		};
 	}
 
+	let truncated = totalWidth > MAX_RENDER_WIDTH;
 	for (const row of rows) {
-		const cells = columns.map((column, index) =>
-			padCell(stringifySqliteValue(row[column]), widths[index] ?? MIN_COLUMN_WIDTH),
-		);
+		const cells = columns.map((column, index) => {
+			const value = stringifySqliteValue(row[column]);
+			const width = widths[index] ?? MIN_COLUMN_WIDTH;
+			if (Bun.stringWidth(sanitizeCell(value)) > width) truncated = true;
+			return padCell(value, width);
+		});
 		lines.push(`| ${cells.join(" | ")} |`);
 	}
 
-	return lines.map(line => truncateToWidth(replaceTabs(line), MAX_RENDER_WIDTH)).join("\n");
+	return { text: lines.map(line => truncateToWidth(replaceTabs(line), MAX_RENDER_WIDTH)).join("\n"), truncated };
 }
 
 const DECIMAL_INTEGER_PATTERN = /^[+-]?\d+$/;
@@ -780,21 +792,73 @@ export function renderSchema(
 	const schemaLines = replaceTabs(createSql)
 		.split("\n")
 		.map(line => truncateToWidth(line, MAX_RENDER_WIDTH));
-	const parts = [schemaLines.join("\n"), "", "Sample rows:", buildAsciiTable(sampleRows.columns, sampleRows.rows)];
+	const table = buildAsciiTable(sampleRows.columns, sampleRows.rows);
+	const parts = [schemaLines.join("\n"), "", "Sample rows:", table.text];
+	if (table.truncated) parts.push(TRUNCATED_CELLS_HINT);
 	return parts.join("\n");
 }
 
-export function renderRow(row: Record<string, unknown>): string {
-	const entries = Object.entries(row);
+/**
+ * Render one `column: value` line per column with full, untruncated values so a
+ * single record can be read losslessly. The whole record is bounded by
+ * `MAX_RECORD_BYTES`; past that, the head is kept and a notice names the cut.
+ */
+function renderRecord(entries: Array<[string, unknown]>): string {
 	if (entries.length === 0) {
 		return "(no columns)";
 	}
 
-	return entries
-		.map(([column, value]) =>
-			truncateToWidth(replaceTabs(`${column}: ${stringifySqliteValue(value)}`), MAX_RENDER_WIDTH),
-		)
-		.join("\n");
+	// Apply the byte budget piece by piece so a row of several large cells never
+	// becomes one joined row-sized string: only up to MAX_RECORD_BYTES is copied,
+	// and pieces past the budget are only measured for the notice.
+	// Resolve the tab replacement once per render: measuring and replacing must use
+	// the same width, and the configured width can change at runtime.
+	const tab = replaceTabs("\t");
+	const parts: string[] = [];
+	let usedBytes = 0;
+	let totalBytes = 0;
+	let truncated = false;
+	for (const [index, [column, value]] of entries.entries()) {
+		for (const piece of [`${index === 0 ? "" : "\n"}${column}: `, stringifySqliteValue(value)]) {
+			const pieceBytes = recordPieceBytes(piece, tab);
+			totalBytes += pieceBytes;
+			if (truncated) continue;
+			if (usedBytes + pieceBytes <= MAX_RECORD_BYTES) {
+				parts.push(piece.replaceAll("\t", tab));
+				usedBytes += pieceBytes;
+				continue;
+			}
+			const head = fitRecordPiece(piece, MAX_RECORD_BYTES - usedBytes, tab);
+			parts.push(head.text);
+			usedBytes += head.bytes;
+			truncated = true;
+		}
+	}
+
+	const text = parts.join("");
+	if (!truncated) {
+		return text;
+	}
+	return `${text}…\n[Row output truncated at ${formatBytes(usedBytes)} of ${formatBytes(totalBytes)}; select fewer columns or read long values in parts with ?q=SELECT substr(<column>, <start>, <length>) ...]`;
+}
+
+/** UTF-8 bytes of `piece` with each tab replaced by `tab`, measured without building the replaced copy. */
+function recordPieceBytes(piece: string, tab: string): number {
+	let tabs = 0;
+	for (let index = piece.indexOf("\t"); index !== -1; index = piece.indexOf("\t", index + 1)) tabs++;
+	return Buffer.byteLength(piece, "utf-8") + tabs * (Buffer.byteLength(tab, "utf-8") - 1);
+}
+
+/** Head of `piece` with tabs replaced by `tab`, within `maxBytes` on a UTF-8 boundary; copies at most `maxBytes` of input. */
+function fitRecordPiece(piece: string, maxBytes: number, tab: string): { text: string; bytes: number } {
+	if (maxBytes <= 0) return { text: "", bytes: 0 };
+	const expanded = truncateHeadBytes(piece, maxBytes).text.replaceAll("\t", tab);
+	const head = truncateHeadBytes(expanded, maxBytes);
+	return { text: head.text, bytes: head.bytes };
+}
+
+export function renderRow(row: Record<string, unknown>): string {
+	return renderRecord(Object.entries(row));
 }
 
 export function renderTable(
@@ -802,7 +866,16 @@ export function renderTable(
 	rows: Record<string, unknown>[],
 	meta: { totalCount: number; offset: number; limit: number; table: string; dbPath: string },
 ): string {
-	const parts = [buildAsciiTable(columns, rows)];
+	const table = buildAsciiTable(columns, rows);
+	const parts: string[] = [];
+	if (table.truncated && rows.length === 1) {
+		// A single row whose cells do not fit the table is shown as a record so every value is complete.
+		const row = rows[0]!;
+		parts.push(renderRecord(columns.map(column => [column, row[column]])));
+	} else {
+		parts.push(table.text);
+		if (table.truncated) parts.push(TRUNCATED_CELLS_HINT);
+	}
 	const shown = Math.min(meta.totalCount, meta.offset + rows.length);
 	if (shown < meta.totalCount) {
 		const remaining = meta.totalCount - shown;

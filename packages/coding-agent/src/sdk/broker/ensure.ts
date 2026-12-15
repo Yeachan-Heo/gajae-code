@@ -1681,7 +1681,10 @@ async function ensureBrokerOnce(
 				? await withBrokerStartupLock(
 						settings.agentDir,
 						fenceDeadline => reconcileBrokerGenerationForStartup(settings, fenceDeadline),
-						{ deadlineAt: deadline },
+						{
+							deadlineAt: deadline,
+							onContended: () => void emitBrokerStartupTestSignal("retirement-fence-contended"),
+						},
 					)
 				: observed;
 		if (discoveredUnderLock) return { kind: "external-discovery", discovery: discoveredUnderLock };

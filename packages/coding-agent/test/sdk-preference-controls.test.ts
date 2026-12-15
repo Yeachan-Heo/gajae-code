@@ -163,6 +163,183 @@ describe("SDK preference controls", () => {
 			code: "invalid_input",
 		});
 		expect(await f.controls.handle("model.roles.get", {})).toEqual(f.controls.readRoles());
+		expect(isSdkPreferenceControlOperation("model.defaults.write")).toBe(true);
+		expect(isSdkPreferenceQueryOperation("model.defaults.write")).toBe(false);
+	});
+
+	it("reads global model defaults alongside task role selections", async () => {
+		const f = await fixture(true);
+		const defaults = f.controls.readRoles().defaults;
+		expect(defaults.cycleOrder).toEqual(["default"]);
+		expect(defaults.compactionThreshold).toBe(-1);
+		expect(defaults.roles.map(role => `${role.target}:${role.role}`)).toEqual(
+			expect.arrayContaining([
+				"modelRoles:default",
+				"modelRoles:image",
+				"task.agentModelOverrides:executor",
+				"task.agentModelOverrides:planner",
+				"task.agentModelOverrides:critic",
+				"task.agentModelOverrides:architect",
+			]),
+		);
+		expect(defaults.roles.find(role => role.target === "modelRoles" && role.role === "default")).toMatchObject({
+			global: [],
+			configured: null,
+			source: "default",
+		});
+		expect(
+			defaults.roles.find(role => role.target === "task.agentModelOverrides" && role.role === "executor"),
+		).toMatchObject({
+			global: ["fixture/first:low"],
+			configured: ["fixture/first:low"],
+			effective: { provider: "fixture", modelId: "first", thinkingLevel: Effort.Low },
+			source: "global",
+		});
+	});
+
+	it("atomically writes global role defaults, retry chains, cycle order, and compaction limits", async () => {
+		const f = await fixture(true);
+		const result = await f.controls.writeModelDefaults({
+			roles: [
+				{
+					target: "modelRoles",
+					role: "default",
+					chain: ["fixture/first:high", "fixture/nested/second:medium"],
+				},
+				{ target: "modelRoles", role: "reviewer", chain: ["fixture/first:low"] },
+				{ target: "task.agentModelOverrides", role: "executor", chain: ["fixture/nested/second:high"] },
+			],
+			cycleOrder: ["default", "reviewer"],
+			compactionThreshold: 100_000,
+		});
+		expect(result).toMatchObject({
+			scope: "global",
+			durability: "persisted",
+			applied: true,
+			application: "settings",
+			paths: ["modelRoles", "task.agentModelOverrides", "cycleOrder", "compaction.thresholdTokens"],
+		});
+		expect(await globalConfig(f)).toMatchObject({
+			modelRoles: {
+				default: ["fixture/first:high", "fixture/nested/second:medium"],
+				reviewer: "fixture/first:low",
+			},
+			task: { agentModelOverrides: { executor: "fixture/nested/second:high" } },
+			cycleOrder: ["default", "reviewer"],
+			compaction: { enabled: true, thresholdTokens: 100_000 },
+		});
+		expect(f.settings.getGlobal("modelRoles")).toEqual({
+			default: ["fixture/first:high", "fixture/nested/second:medium"],
+			reviewer: "fixture/first:low",
+		});
+		expect(result.defaults?.cycleOrder).toEqual(["default", "reviewer"]);
+		expect(result.defaults?.compactionThreshold).toBe(100_000);
+		expect(
+			result.defaults?.roles.find(role => role.target === "modelRoles" && role.role === "default"),
+		).toMatchObject({
+			global: ["fixture/first:high", "fixture/nested/second:medium"],
+			configured: ["fixture/first:high", "fixture/nested/second:medium"],
+			source: "global",
+		});
+		expect(
+			result.defaults?.roles.find(role => role.target === "modelRoles" && role.role === "reviewer"),
+		).toMatchObject({
+			global: ["fixture/first:low"],
+			configured: "fixture/first:low",
+			source: "global",
+		});
+		expect(
+			result.defaults?.roles.find(role => role.target === "task.agentModelOverrides" && role.role === "executor"),
+		).toMatchObject({
+			global: ["fixture/nested/second:high"],
+			configured: "fixture/nested/second:high",
+			source: "global",
+		});
+	});
+
+	it("clears global role defaults and resets cycle and compaction controls", async () => {
+		const f = await fixture(true);
+		await f.controls.writeModelDefaults({
+			roles: [
+				{ target: "modelRoles", role: "default", chain: ["fixture/first:high"] },
+				{ target: "modelRoles", role: "reviewer", chain: ["fixture/first:low"] },
+			],
+			cycleOrder: ["default", "reviewer"],
+			compactionThreshold: 50_000,
+		});
+		const result = await f.controls.writeModelDefaults({
+			roles: [
+				{ target: "modelRoles", role: "default", chain: null },
+				{ target: "modelRoles", role: "reviewer", chain: null },
+				{ target: "task.agentModelOverrides", role: "executor", chain: null },
+			],
+			cycleOrder: [],
+			compactionThreshold: -1,
+		});
+		expect(result.applied).toBe(true);
+		expect(f.settings.getGlobal("modelRoles")).toEqual({});
+		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({});
+		expect(f.settings.getGlobal("cycleOrder")).toEqual([]);
+		expect(f.settings.getGlobal("compaction.thresholdTokens")).toBe(-1);
+	});
+
+	it("rejects invalid or unsupported model defaults writes before mutation", async () => {
+		const f = await fixture(true);
+		const image: Model = { ...first, id: "image", name: "Image", output: ["image"] };
+		const textImage: Model = { ...first, id: "text-image", name: "Text Image", output: ["text", "image"] };
+		vi.spyOn(f.registry, "getAvailable").mockReturnValue([first, second, image, textImage]);
+		const mutate = vi.spyOn(f.session, "withSdkControlMutation");
+		const inputs: Record<string, unknown>[] = [
+			{},
+			{ extra: true },
+			{ roles: [] },
+			{ roles: [{ target: "modelRoles", role: "default", chain: [] }] },
+			{ roles: [{ target: "modelRoles", role: "default", chain: ["fixture/missing"] }] },
+			{ roles: [{ target: "modelRoles", role: "default", chain: ["fixture/first:bogus"] }] },
+			{ roles: [{ target: "modelRoles", role: "default", chain: ["fixture/first:inherit"] }] },
+			{ roles: [{ target: "modelRoles", role: "default", chain: ["fixture/first:high", "fixture/first:low"] }] },
+			{ roles: [{ target: "modelRoles", role: "default", chain: ["fixture/image"] }] },
+			{ roles: [{ target: "modelRoles", role: "image", chain: ["fixture/first"] }] },
+			{ roles: [{ target: "modelRoles", role: "Bad", chain: ["fixture/first"] }] },
+			{ roles: [{ target: "modelRoles", role: "toString", chain: ["fixture/first"] }] },
+			{ roles: [{ target: "modelRoles", role: "default", chain: ["fixture/first"], extra: true }] },
+			{ roles: [{ target: "task.agentModelOverrides", role: "default", chain: ["fixture/first"] }] },
+			{ roles: [{ target: "task.agentModelOverrides", role: "image", chain: ["fixture/first"] }] },
+			{ roles: [{ target: "bogus", role: "default", chain: ["fixture/first"] }] },
+			{ cycleOrder: ["default", "default"] },
+			{ cycleOrder: ["image"] },
+			{ cycleOrder: ["missing"] },
+			{ compactionThreshold: -2 },
+			{ compactionThreshold: 1.5 },
+			{ compactionThreshold: "1000" },
+		];
+		for (const input of inputs)
+			await expect(f.controls.handle("model.defaults.write", input)).rejects.toMatchObject({
+				code: "invalid_input",
+			});
+		expect(mutate).not.toHaveBeenCalled();
+		const imageResult = await f.controls.writeModelDefaults({
+			roles: [
+				{ target: "modelRoles", role: "image", chain: ["fixture/image:high"] },
+				{ target: "modelRoles", role: "default", chain: ["fixture/text-image:high"] },
+			],
+		});
+		expect(imageResult.applied).toBe(true);
+		expect(f.settings.getGlobal("modelRoles")).toMatchObject({
+			image: "fixture/image:high",
+			default: "fixture/text-image:high",
+		});
+	});
+
+	it("requires durable persistence for model defaults writes", async () => {
+		const f = await fixture();
+		const mutate = vi.spyOn(f.session, "withSdkControlMutation");
+		await expect(
+			f.controls.writeModelDefaults({
+				roles: [{ target: "modelRoles", role: "default", chain: ["fixture/first"] }],
+			}),
+		).rejects.toMatchObject({ code: "persistence_unavailable" });
+		expect(mutate).not.toHaveBeenCalled();
 	});
 
 	it("delegates every task-role selection and clear to the private session-owned layer", async () => {

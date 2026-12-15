@@ -2208,8 +2208,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		const sqliteRoute: ReadRoute = selector.kind === "list" ? "sqlite-list" : "sqlite-rows";
 		const direction = resolveEffectiveDirection(truncationParam, sqliteRoute, this.session.settings);
 		// SQLite row/schema/query/raw selectors are row-selection routes: queryRows and
-		// executeReadQuery apply their SQL row limits, while renderRow/renderTable only
-		// cap individual cell width. No rendered-output truncator runs on these paths.
+		// executeReadQuery apply their SQL row limits, while renderTable caps cell width and
+		// single-row records (renderRow, or a one-row table whose cells did not fit) cap
+		// their own bytes. No rendered-output truncator runs on these paths.
 		// Keep explicit direction as a deliberate no-op there; sqlite-list below
 		// truncates only its rendered table listing.
 
