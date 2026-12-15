@@ -18152,8 +18152,16 @@ export class SessionManager {
 	async flush(): Promise<void> {
 		await this.#queuePersistTask(async () => {
 			// Neither a deferred first message nor a pending migration alone requires publication.
-			if (this.#needsFullRewriteOnNextPersist && !this.#flushed && !this.#readOnlyResume) {
+			if (
+				(this.#needsFullRewriteOnNextPersist || this.#strictResumeMutationPending) &&
+				(!this.#readOnlyResume || this.#strictResumeMutationPending)
+			) {
 				await this.#rewriteFileContents();
+				if (this.#strictResumeMutationPending && this.#readOnlyResume && this.#sessionFile) {
+					writeTerminalBreadcrumb(this.cwd, this.#sessionFile);
+					this.#readOnlyResume = false;
+				}
+				this.#strictResumeMutationPending = false;
 			}
 			if (this.#persistWriter) {
 				await this.#persistWriter.flush();
@@ -18327,7 +18335,17 @@ export class SessionManager {
 						await this.#closePersistWriterInternal();
 						this.#flushed = true;
 					}
-					if (this.#needsFullRewriteOnNextPersist && !this.#readOnlyResume) await this.#rewriteFileContents();
+					if (
+						(this.#needsFullRewriteOnNextPersist || this.#strictResumeMutationPending) &&
+						(!this.#readOnlyResume || this.#strictResumeMutationPending)
+					) {
+						await this.#rewriteFileContents();
+						if (this.#strictResumeMutationPending && this.#readOnlyResume && this.#sessionFile) {
+							writeTerminalBreadcrumb(this.cwd, this.#sessionFile);
+							this.#readOnlyResume = false;
+						}
+						this.#strictResumeMutationPending = false;
+					}
 				},
 				{ ignoreError: this.#closeRetryPending },
 			);
@@ -20236,7 +20254,7 @@ export class SessionManager {
 		// been called, the session is already on disk and every entry must be flushed.
 		if (!this.#ensuredOnDisk) {
 			const hasAssistant = this.#fileEntries.some(e => e.type === "message" && e.message.role === "assistant");
-			if (!hasAssistant) {
+			if (!hasAssistant && !this.#needsFullRewriteOnNextPersist) {
 				// Mark as not flushed so when assistant arrives, all entries get written.
 				this.#flushed = false;
 
@@ -20499,6 +20517,7 @@ export class SessionManager {
 				if (sidecarAppendCharge > 0) activeRuntime?.accountant.release(sidecarAppendCharge);
 				if (sidecarTailCharge > 0) activeRuntime?.tailCache.release(sidecarTailCharge);
 				this.#needsFullRewriteOnNextPersist = true;
+				if (this.#readOnlyResume) this.#strictResumeMutationPending = true;
 				throw new SessionAppendPersistenceError("current_append", residentEntry.id, this.#persistError ?? error);
 			}
 			// Typed near-limit recovery (#4566) already ran its deterministic
@@ -20509,6 +20528,7 @@ export class SessionManager {
 			if (error instanceof SessionNearLimitAppendError) {
 				if (sidecarAppendCharge > 0) activeRuntime?.accountant.release(sidecarAppendCharge);
 				if (sidecarTailCharge > 0) activeRuntime?.tailCache.release(sidecarTailCharge);
+				if (this.#readOnlyResume) this.#strictResumeMutationPending = true;
 				throw error;
 			}
 			if (originals) {
