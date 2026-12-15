@@ -99,10 +99,10 @@ describe("probeWindowsJobMemory", () => {
 			...bindings,
 			readOwnerOnlyFile: () => undefined,
 			pruneFileLock: async () => ({ status: "removed" }),
-			FileLockPruneStatus: { Removed: "removed" },
 		};
 		expect(() => validate(stale)).toThrow("two-pass");
-		const current = { ...stale, FileLockPruneStatus: { ...stale.FileLockPruneStatus, Marked: "marked" } };
+		expect(() => validate({ ...stale, FileLockPruneStatus: { Marked: "marked" } })).toThrow("two-pass");
+		const current = { ...stale, __piNativesTwoPassPruneV1: () => undefined };
 		expect(() => validate({ ...current, pruneFileLock: undefined })).toThrow("two-pass");
 		validate(current);
 	});
