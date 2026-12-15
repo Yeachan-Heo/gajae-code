@@ -8,7 +8,7 @@
  */
 // First: everything below may load `.env` files.
 
-import * as fs from "node:fs";
+import * as fs from "node:fs/promises";
 import { $credentialEnv } from "@gajae-code/utils/env";
 import { gjcChildInheritedEnv } from "@gajae-code/utils/shell-config";
 import { parseArgs } from "../../src/cli/args";
@@ -35,8 +35,8 @@ if (args[0] === MANAGED_OWNER_SUPERVISOR_ARG) {
 		credential: $credentialEnv("OPENAI_API_KEY") ?? null,
 		passedOn: gjcChildInheritedEnv(),
 	};
-	fs.writeFileSync(`${output}.tmp`, JSON.stringify(seen));
-	fs.renameSync(`${output}.tmp`, output);
+	await Bun.write(`${output}.tmp`, JSON.stringify(seen));
+	await fs.rename(`${output}.tmp`, output);
 	await Bun.sleep(60_000);
 } else if (args[0] === "session") {
 	createGjcTmuxSession();
