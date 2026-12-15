@@ -2162,6 +2162,7 @@ describe("fresh-audit publication and sharing", () => {
 	let inputRewrite: { from: string; to: string } | undefined;
 	let inputImageRewrite: ((images: ImageContent[]) => { images: ImageContent[] } | undefined) | undefined;
 	let beforeCriticReply: (() => Promise<void>) | undefined;
+	let beforeMainReply: (() => Promise<void>) | undefined;
 	/** Critic replies sent, in order, before the yield. */
 	let criticToolCalls: Array<{ name: string; arguments: Record<string, unknown> }> = [];
 	function queueVerdict(data: FreshAuditVerdict) {
@@ -2171,7 +2172,10 @@ describe("fresh-audit publication and sharing", () => {
 		provider,
 		id,
 		handler: async context => {
-			if (!context.tools?.some(tool => tool.name === "yield")) return { content: ["Acknowledged"] };
+			if (!context.tools?.some(tool => tool.name === "yield")) {
+				await beforeMainReply?.();
+				return { content: ["Acknowledged"] };
+			}
 			const next = criticToolCalls.shift();
 			if (next) return { content: [{ type: "toolCall", ...next }] };
 			await beforeCriticReply?.();
@@ -2310,6 +2314,7 @@ describe("fresh-audit publication and sharing", () => {
 		inputRewrite = undefined;
 		inputImageRewrite = undefined;
 		beforeCriticReply = undefined;
+		beforeMainReply = undefined;
 		criticToolCalls = [];
 		mock.reset();
 		vi.restoreAllMocks();
@@ -3397,6 +3402,57 @@ describe("fresh-audit publication and sharing", () => {
 		expect(auditEntries(ctx.session)).toHaveLength(1);
 	});
 
+	it("flags an in-progress main response without counting it as a completed turn", async () => {
+		await submit();
+		setThemeInstance(await loadTestTheme());
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let response: Promise<void> | undefined;
+		beforeMainReply = async () => {
+			started.resolve();
+			await release.promise;
+		};
+		beforeCriticReply = async () => {
+			response = ctx.session.prompt("Continue the export");
+			await Promise.race([started.promise, response]);
+		};
+		const tui = view(() => SHARE_CHOICE);
+		try {
+			await tui.command.handleFreshAuditCommand("");
+			const title = tui.showHookSelector.mock.calls[0][0];
+			expect(title).toContain("A main-session response is still in progress");
+			expect(title).not.toContain("completed since this audit began");
+			expect(tui.showError).toHaveBeenCalledWith(expect.stringContaining("a response is streaming"));
+		} finally {
+			release.resolve();
+			await response;
+		}
+		expect(mock.calls).toHaveLength(2);
+	});
+
+	it.each([true, false])("counts main turns during the audit and rechecks at selection (share: %s)", async share => {
+		await submit();
+		setThemeInstance(await loadTestTheme());
+		const { session } = ctx;
+		beforeCriticReply = async () => {
+			await session.prompt("I fixed the export while you were reviewing it.");
+		};
+		const tui = view(async options => {
+			await session.prompt("I also fixed the fallback.");
+			return share ? options[0] : CONTINUE_CHOICE;
+		});
+		await tui.command.handleFreshAuditCommand("");
+		expect(tui.showError).not.toHaveBeenCalled();
+		expect(tui.showHookSelector.mock.calls[0][0]).toContain("1 main-session turn completed since this audit began");
+		expect(mock.calls).toHaveLength(share ? 4 : 3);
+		const wire = JSON.stringify(mock.calls.at(-1)?.context.messages);
+		if (share) {
+			expect(wire).toContain("2 main-session turns completed since this audit began");
+			expect(wire).toContain("Ignore findings that are already resolved or no longer apply");
+			expect(wire).toContain(VERDICT.premise_assessment);
+		} else expect(wire).not.toContain(VERDICT.premise_assessment);
+	});
+
 	it("shares only by explicit choice, displays the verdict, and excludes it from the next audit evidence", async () => {
 		await submit();
 		setThemeInstance(await loadTestTheme());
@@ -3423,6 +3479,8 @@ describe("fresh-audit publication and sharing", () => {
 		expect(mock.calls).toHaveLength(2);
 		const wire = JSON.stringify(mock.calls.at(-1)?.context.messages);
 		expect(wire.split(prior.artifact)).toHaveLength(2);
+		expect(wire).not.toContain("completed since this audit began");
+		expect(wire).toContain("Ignore findings that are already resolved or no longer apply");
 		for (const text of [
 			VERDICT.verdict,
 			VERDICT.premise_assessment,

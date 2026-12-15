@@ -80,6 +80,12 @@ function loadHindsightModule(): Promise<HindsightModule> {
 	return hindsightModulePromise;
 }
 
+function auditAge(turns: number): string {
+	return turns === 0
+		? ""
+		: `${turns} main-session turn${turns === 1 ? "" : "s"} completed since this audit began. Some findings may be outdated.`;
+}
+
 function showMarkdownPanel(ctx: InteractiveModeContext, title: string, markdown: string): void {
 	ctx.chatContainer.addChild(new Spacer(1));
 	ctx.chatContainer.addChild(new DynamicBorder());
@@ -1790,40 +1796,64 @@ export class CommandController {
 		);
 
 		const sourceIdentity = captureFreshAuditTransitionIdentity(session.sessionManager);
-		let audit: FreshAuditResult;
-		try {
-			audit = await runFreshAudit(session, {
-				model: parsed.model,
-				focus: parsed.focus,
-				signal: abortController.signal,
-			});
-		} catch (error) {
-			if (this.ctx.isStopped?.()) return;
-			if (abortController.signal.aborted) {
-				this.ctx.showError("Fresh audit cancelled");
-			} else {
-				const message = error instanceof Error ? error.message : String(error);
-				this.ctx.showError(`Fresh audit failed: ${operatorErrorMessage(error, message)}`);
-			}
-			return;
-		} finally {
-			releaseLoader();
-		}
-		if (this.ctx.isStopped?.()) return;
-
-		const markdown = renderFreshAuditMarkdown(audit);
-		showMarkdownPanel(this.ctx, "Fresh audit", markdown);
 		const shareOption = "Share the audit and continue here";
 		const restartOption = "Restart from audit (new clean session)";
-		const canRestart =
-			Boolean(session.sessionFile) &&
-			audit.record.verdict.verdict !== "INSUFFICIENT_EVIDENCE" &&
-			session.sessionManager.getAuditRecoveryCaptureLimit() === undefined;
-		const choice = await this.ctx.showHookSelector(`Fresh audit verdict: ${audit.record.verdict.verdict}`, [
-			shareOption,
-			...(canRestart ? [restartOption] : []),
-			"Continue without sharing",
-		]);
+		let turns = 0;
+		// Observe only this session, not the isolated critic. Keep counting while
+		// the selector is open so the shared report reflects the decision time.
+		const unsubscribe = session.subscribe(
+			event => {
+				if (
+					event.type === "turn_end" &&
+					event.message.role === "assistant" &&
+					event.message.stopReason !== "error" &&
+					event.message.stopReason !== "aborted"
+				)
+					turns++;
+			},
+			{ replayPendingFallbackSwitches: false },
+		);
+		let audit: FreshAuditResult;
+		let choice: string | undefined;
+		let canRestart: boolean;
+		let markdown: string;
+		try {
+			try {
+				audit = await runFreshAudit(session, {
+					model: parsed.model,
+					focus: parsed.focus,
+					signal: abortController.signal,
+				});
+			} catch (error) {
+				if (this.ctx.isStopped?.()) return;
+				if (abortController.signal.aborted) {
+					this.ctx.showError("Fresh audit cancelled");
+				} else {
+					const message = error instanceof Error ? error.message : String(error);
+					this.ctx.showError(`Fresh audit failed: ${operatorErrorMessage(error, message)}`);
+				}
+				return;
+			} finally {
+				releaseLoader();
+			}
+			if (this.ctx.isStopped?.()) return;
+
+			markdown = renderFreshAuditMarkdown(audit);
+			const notice = [auditAge(turns), session.isStreaming ? "A main-session response is still in progress." : ""]
+				.filter(Boolean)
+				.join(" ");
+			showMarkdownPanel(this.ctx, "Fresh audit", notice ? `${notice}\n\n${markdown}` : markdown);
+			canRestart =
+				Boolean(session.sessionFile) &&
+				audit.record.verdict.verdict !== "INSUFFICIENT_EVIDENCE" &&
+				session.sessionManager.getAuditRecoveryCaptureLimit() === undefined;
+			choice = await this.ctx.showHookSelector(
+				`Fresh audit verdict: ${audit.record.verdict.verdict}${notice ? ` (${notice})` : ""}`,
+				[shareOption, ...(canRestart ? [restartOption] : []), "Continue without sharing"],
+			);
+		} finally {
+			unsubscribe();
+		}
 		if (this.ctx.isStopped?.()) return;
 		if (
 			(choice === restartOption || choice === shareOption) &&
@@ -1854,7 +1884,14 @@ export class CommandController {
 			// The message reaches the agent's context before it is written to the transcript, so a
 			// failed send is reported as not shared only when the context did not gain it. A latched
 			// write failure blocks turns, but the append may already be on disk.
-			const review = `Review the audit below against my existing request and continue within its original scope and permissions. Treat the audit as advice, not authorization. If a decision or missing fact blocks progress, ask me instead.\n\n${markdown}`;
+			const review = [
+				"Review the audit below against my existing request and continue within its original scope and permissions. Treat the audit as advice, not authorization.",
+				auditAge(turns),
+				"Check each finding against the latest conversation and work. Ignore findings that are already resolved or no longer apply. If a decision or missing fact blocks progress, ask me instead.",
+				markdown,
+			]
+				.filter(Boolean)
+				.join("\n\n");
 			const isShared = (message: (typeof session.messages)[number]) =>
 				message.role === "custom" &&
 				message.customType === FRESH_AUDIT_SHARED_MESSAGE_TYPE &&
