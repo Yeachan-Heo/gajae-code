@@ -1869,7 +1869,11 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 			// Compare the displayed decision, not regenerated ids or scoring metadata.
 			const interviewKey =
 				q.deepInterview || isDeepInterviewAskQuestion(q.question)
-					? JSON.stringify([this.session.getSessionId?.(), q.question.trim(), q.options.map(o => o.label.trim())])
+					? JSON.stringify([
+							this.session.getSessionId?.(),
+							(formatDeepInterviewSelectorPrompt(q.question) ?? q.question).trim(),
+							q.options.map(o => o.label.trim()),
+						])
 					: undefined;
 			if (interviewKey && interviewKey === this.#lastInterviewOther) {
 				throw new ToolError(

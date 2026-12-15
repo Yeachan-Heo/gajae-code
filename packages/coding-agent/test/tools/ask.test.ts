@@ -2006,6 +2006,7 @@ describe("AskTool custom input", () => {
 		const question = "Round 0 | Topology confirmation | Ambiguity: not scored yet\n\nLock intent?";
 		expect((await ask("first", question)).details?.customInput).toBe("잠금 의도가 뭐야?");
 		await expect(ask("retry", question)).rejects.toThrow("Other");
+		await expect(ask("blank-line", question.replace("\n", "\n\n"))).rejects.toThrow("Other");
 		expect(select).toHaveBeenCalledTimes(1);
 		select.mockImplementation(async (_prompt, options) => options[0]);
 		expect(

@@ -286,12 +286,18 @@ describe("deep-interview nonempty Other contract (#8101)", () => {
 		const steps = extractSection(skill, "Steps");
 		const askStep = steps.slice(steps.indexOf("### Step 2b: Ask the Question"), steps.indexOf("### Step 2b′:"));
 		expect(askStep).toContain("Classify the meaning of free text");
-		expect(askStep).toMatch(/Question or objection[\s\S]*explain it briefly in visible prose[\s\S]*rephrase the same pending decision/);
-		expect(askStep).toContain("Do not auto-answer, refine, score, report progress, or advance the interview for this non-answer");
+		expect(askStep).toMatch(
+			/Question or objection[\s\S]*explain it briefly in visible prose[\s\S]*rephrase the same pending decision/,
+		);
+		expect(askStep).toContain(
+			"Do not auto-answer, refine, score, report progress, or advance the interview for this non-answer",
+		);
 		expect(askStep).toContain("any runtime-recorded answered shell remains unscored");
 		expect(askStep).toContain("apply the actual correction");
 		expect(askStep).toContain("do not ask the user to repeat correction text already supplied");
-		expect(askStep).toMatch(/Substantive interview answer[\s\S]*Refine when required, then score and continue normally/);
+		expect(askStep).toMatch(
+			/Substantive interview answer[\s\S]*Refine when required, then score and continue normally/,
+		);
 		expect(askStep).toContain("exact original question, options, and `deepInterview.*` metadata");
 		expect(askStep).toContain("it must not be recorded as a round answer");
 		expect(askStep).toContain("preserve empty/cancelled input handling");
