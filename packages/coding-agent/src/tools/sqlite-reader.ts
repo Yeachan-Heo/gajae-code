@@ -1,5 +1,5 @@
 import type { Database, SQLQueryBindings } from "bun:sqlite";
-import { DEFAULT_MAX_BYTES as MAX_RECORD_BYTES, truncateHeadBytes } from "../session/streaming-output";
+import { DEFAULT_MAX_BYTES, truncateHeadBytes } from "../session/streaming-output";
 import { formatBytes, replaceTabs, truncateToWidth } from "./render-utils";
 import { ToolError } from "./tool-errors";
 
