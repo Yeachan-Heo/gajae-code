@@ -4,7 +4,7 @@ import { setBrokerLaunchEnvironment } from "@gajae-code/coding-agent/sdk";
 import { postmortem } from "@gajae-code/utils";
 import { desktopBrokerEnvironment } from "./environment";
 import { createFrameWriter, createWritableFrameSink } from "./frame-writer";
-import { DesktopHost } from "./host";
+import { DesktopHost, UnsavedSessionShutdownError } from "./host";
 import { registerDesktopProcessShutdown } from "./process-lifecycle";
 import type { DesktopFrame, DesktopRequest } from "./protocol";
 import { serveProtocol } from "./transport";
@@ -51,8 +51,10 @@ export async function main(): Promise<void> {
 			return host.close();
 		},
 		flush: () => drained.promise,
-		onError: () => {
-			process.stderr.write("desktop host shutdown failed\n");
+		onError: error => {
+			process.stderr.write(
+				error instanceof UnsavedSessionShutdownError ? `${error.message}\n` : "desktop host shutdown failed\n",
+			);
 			process.exitCode = 1;
 		},
 	});

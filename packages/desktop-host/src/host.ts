@@ -551,6 +551,12 @@ export interface ReleaseTimings {
 	sweepMs: number;
 }
 const RELEASE_TIMINGS: ReleaseTimings = { deselectGraceMs: 5_000, backgroundIdleMs: 600_000, sweepMs: 5_000 };
+export class UnsavedSessionShutdownError extends AggregateError {
+	constructor(failures: unknown[]) {
+		super(failures, "Session changes were not saved because a transcript exceeded the size limit.");
+	}
+}
+
 /** A request refused only because of who writes the conversation. */
 class ConnectionRefusal extends Error {
 	constructor(
@@ -6058,6 +6064,7 @@ export class DesktopHost {
 			await attempt(() => this.#control!.session.dispose());
 			await attempt(() => this.#control!.releaseResources());
 		}
+		if (this.#unsavedDisposals.size) throw new UnsavedSessionShutdownError(failures);
 		if (failures.length) throw new AggregateError(failures, "Desktop shutdown failed to clean up all SDK resources");
 	}
 }

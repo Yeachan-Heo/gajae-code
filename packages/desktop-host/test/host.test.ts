@@ -1526,6 +1526,7 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 			expect(await Bun.file(h.sourceFile).text()).toBe(h.sourceBytes);
 			expect(factoryRelease).not.toHaveBeenCalled();
 
+			await expect(h.call("shutdown")).rejects.toThrow("Session changes were not saved");
 			await h.close().catch(error => {
 				shutdown = error;
 			});
@@ -1544,7 +1545,7 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		expect(h.sdk.canReleaseDependenciesAfterDisposeFailure(disposal)).toBe(true);
 		// Shutdown still reports the unsaved transcript, by the SDK's exact terminal error...
 		expect(shutdown).toBeInstanceOf(AggregateError);
-		expect((shutdown as AggregateError).message).toBe("Desktop shutdown failed to clean up all SDK resources");
+		expect((shutdown as AggregateError).message).toContain("Session changes were not saved");
 		expect((shutdown as AggregateError).errors).toContain(disposal);
 		// ...yet the retained owner released the factory and its borrowed dependencies exactly once,
 		expect(factoryRelease).toHaveBeenCalledTimes(1);
