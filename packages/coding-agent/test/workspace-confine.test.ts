@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -468,6 +468,47 @@ describe("--confine path boundary", () => {
 			expect(await fs.readFile(path.join(root, "inside.txt"), "utf8")).toBe("after\n");
 			expect(await fs.readdir(outside)).toEqual([]);
 		} finally {
+			await fs.rm(parent, { recursive: true, force: true });
+		}
+	});
+
+	it("refuses a missing-target write through path-utils when a parent is swapped for an outside symlink after admission", async () => {
+		if (process.platform === "win32") return;
+		const parent = await fs.mkdtemp(path.join(os.tmpdir(), "confine-missing-write-race-"));
+		const root = path.join(parent, "root");
+		const nested = path.join(root, "nested");
+		const movedNested = path.join(root, "nested-old");
+		const outside = path.join(parent, "outside");
+		await fs.mkdir(nested, { recursive: true });
+		await fs.mkdir(outside);
+		const target = path.join(nested, "new.txt");
+		const realRealpath = fs.realpath;
+		let swapped = false;
+		const spy = vi.spyOn(fs, "realpath").mockImplementation((async (
+			input: Parameters<typeof fs.realpath>[0],
+			options?: unknown,
+		) => {
+			const result = await (realRealpath as (path: typeof input, options?: unknown) => Promise<string>)(
+				input,
+				options,
+			);
+			if (!swapped && typeof input === "string" && path.resolve(input) === nested) {
+				swapped = true;
+				await fs.rename(nested, movedNested);
+				await fs.symlink(outside, nested);
+			}
+			return result;
+		}) as typeof fs.realpath);
+		try {
+			await expect(
+				runWithWorkspaceConfine(WorkspaceConfinement.forRoot(root), () =>
+					writeFileTextInsideActiveWorkspace(target, "escaped\n"),
+				),
+			).rejects.toThrow(/outside the confined session root/);
+			expect(await fs.readdir(outside)).toEqual([]);
+			expect(await fs.readdir(movedNested)).toEqual([]);
+		} finally {
+			spy.mockRestore();
 			await fs.rm(parent, { recursive: true, force: true });
 		}
 	});

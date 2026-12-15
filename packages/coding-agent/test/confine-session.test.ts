@@ -15,7 +15,7 @@ import {
 } from "../src/sdk/session-readonly/format";
 import { SESSION_LIST_PREFIX_BYTES } from "../src/sdk/session-readonly/metadata";
 import { sessionMatchesConfinement } from "../src/session/session-confinement";
-import { SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
+import { RESUME_TRANSCRIPT_MAX_BYTES, SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
 
 function writeTranscript(file: string, id: string, cwd: string, confined: boolean, padding = ""): void {
 	const header = {
@@ -373,6 +373,50 @@ describe("--confine session selection", () => {
 			await fs.rm(dir, { recursive: true, force: true });
 		}
 	});
+	it("keeps the resume missing-file guard separate from confined create cwd initialization", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-create-cwd-"));
+		const childCwd = path.join(dir, "child");
+		const missing = path.join(dir, "missing.jsonl");
+		await fs.mkdir(childCwd);
+		try {
+			await expect(
+				SessionManager.open(
+					missing,
+					SessionManager.explicitDestination(dir),
+					undefined,
+					"copy-retain",
+					"shadow",
+					undefined,
+					"resume",
+					childCwd,
+				),
+			).rejects.toThrow(/missing path/);
+			expect(fsSync.existsSync(missing)).toBe(false);
+
+			const created = await SessionManager.open(
+				missing,
+				SessionManager.explicitDestination(dir),
+				undefined,
+				"copy-retain",
+				"shadow",
+				undefined,
+				"create",
+				childCwd,
+			);
+			try {
+				expect(created.isFilesystemConfined()).toBe(true);
+				expect(created.getCwd()).toBe(childCwd);
+				await created.ensureOnDisk();
+				const header = JSON.parse((await fs.readFile(missing, "utf8")).split(/\r?\n/, 1)[0]!);
+				expect(header).toMatchObject({ filesystemScope: "cwd", cwd: childCwd });
+			} finally {
+				await created.close();
+			}
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+
 	it("creates a confined child transcript for a missing path in create mode", async () => {
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-create-"));
 		const child = path.join(dir, "child.jsonl");
@@ -450,6 +494,47 @@ describe("--confine session selection", () => {
 			await fs.rm(dir, { recursive: true, force: true });
 		}
 	});
+	for (const launchConfined of [true, false] as const) {
+		it(`continues a matching-scope transcript past a newer oversized ${launchConfined ? "unconfined" : "confined"} one`, async () => {
+			const dir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-continue-oversized-"));
+			const older = path.join(dir, "older.jsonl");
+			const newer = path.join(dir, "newer.jsonl");
+			writeTranscript(older, "matching-session", dir, launchConfined);
+			writeTranscript(newer, "opposite-session", dir, !launchConfined);
+			const oversizedSize = RESUME_TRANSCRIPT_MAX_BYTES + 1;
+			const fd = fsSync.openSync(newer, "r+");
+			try {
+				fsSync.ftruncateSync(fd, oversizedSize);
+			} finally {
+				fsSync.closeSync(fd);
+			}
+			const past = new Date(Date.now() - 60_000);
+			await fs.utimes(older, past, past);
+			const future = new Date();
+			await fs.utimes(newer, future, future);
+			try {
+				const resumed = await SessionManager.continueRecent(
+					dir,
+					SessionManager.explicitDestination(dir),
+					undefined,
+					"copy-retain",
+					"shadow",
+					undefined,
+					undefined,
+					launchConfined,
+				);
+				try {
+					expect(resumed.getSessionId()).toBe("matching-session");
+					expect(resumed.isFilesystemConfined()).toBe(launchConfined);
+				} finally {
+					await resumed.close();
+				}
+			} finally {
+				await fs.rm(dir, { recursive: true, force: true });
+			}
+		});
+	}
+
 	for (const confinement of ["resume", "create"] as const) {
 		for (const prefix of ["\n", "invalid\n"]) {
 			it(`rejects an unknown first-line scope before ${confinement} hydration or migration`, async () => {
