@@ -19466,12 +19466,16 @@ export class SessionManager {
 
 	/**
 	 * Allocate a new artifact path and ID for the current session.
-	 * Returns an empty object when the session is not persisted.
+	 * Returns an empty object when the session is not persisted, or when its
+	 * artifacts live in a managed store, which never hands out a writable path.
+	 * An ID is reserved only together with a path: callers write through the
+	 * path, so an ID alone would name an artifact that is never written.
+	 * Use `saveArtifact` or `captureArtifactPublication` to publish content.
 	 */
 	async allocateArtifactPath(toolType: string): Promise<{ id?: string; path?: string }> {
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
 		const manager = this.#getOrCreateArtifactManager();
-		if (!manager) return {};
+		if (!manager || manager.getManagedStore()) return {};
 		const token = this.#syncArtifactLifecycle();
 		const sessionId = this.#sessionId;
 		const sessionFile = this.#sessionFile;
