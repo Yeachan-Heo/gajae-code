@@ -329,6 +329,7 @@ describe("/provider preset CLI surface", () => {
 			"requesty",
 			"runcrate",
 			"standardcompute",
+			"straitly",
 			"teamorouter",
 			"uberllm",
 			"worldrouter",
