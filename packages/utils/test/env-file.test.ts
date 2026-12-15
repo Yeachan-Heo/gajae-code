@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import fc from "fast-check";
-import { canonicalEnvKey, parseEnvFileContent, projectEnvSnapshot } from "../src/env-file";
+import { canonicalEnvKey, parseEnvFileContent, projectEnvSnapshot, readProjectEnv } from "../src/env-file";
 import { lcgUnit } from "./helpers/prng";
 
 const tempDirs: string[] = [];
@@ -26,6 +26,13 @@ function randomString(random: () => number, alphabet: string, maxLength: number)
 	}
 	return value;
 }
+
+test("a later line-only declaration overrides an earlier Bun declaration", async () => {
+	const dir = tempDir("gjc-env-layer-");
+	await Bun.write(path.join(dir, ".env"), "PROBE_LAYER=base\n");
+	await Bun.write(path.join(dir, ".env.local"), "PROBE_LAYER:local\n");
+	expect(readProjectEnv(dir, [".env", ".env.local"]).get("PROBE_LAYER")).toBe("local");
+});
 
 describe("parseEnvFileContent dotenv comment properties", () => {
 	test("matches Bun for seeded comment, quoted-hash, and escaped-quote values", async () => {

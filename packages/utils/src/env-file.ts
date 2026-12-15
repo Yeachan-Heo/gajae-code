@@ -155,7 +155,7 @@ export function parseEnvFileContent(content: string): Record<string, string> {
 }
 
 /**
- * Bun's reading of a directory's dotenv files over the line parser's. A name that Bun does not
+ * Bun's reading of a dotenv file over the line parser's. A name that Bun does not
  * find, such as `KEY:value`, or leaves empty keeps the line parser's value, because `env.ts`
  * fills it after Bun's autoload too.
  */
@@ -173,24 +173,29 @@ function mergeReadings<T>(line: Map<string, T>, bun: Map<string, T>, text: (entr
  * Bun would have loaded come on top, as they can be others than `files`.
  */
 export function readProjectEnv(dir: string, files: string[]): Map<string, string> {
-	const read = (names: string[]) => {
-		const line = new Map<string, string>();
-		const bun = new Map<string, string>();
+	const read = (names: string[], bunOnly = false) => {
+		const merged = new Map<string, string>();
 		for (const file of names) {
 			const { content } = readEnvFile(path.join(dir, file));
 			if (content === undefined) continue;
-			for (const [name, value] of Object.entries(parseEnvFileContent(content)))
-				line.set(canonicalEnvKey(name), value);
+			const line = new Map<string, string>();
+			const bun = new Map<string, string>();
+			if (!bunOnly) {
+				for (const [name, value] of Object.entries(parseEnvFileContent(content)))
+					line.set(canonicalEnvKey(name), value);
+			}
 			for (const [name, value = ""] of Object.entries(parseEnv(content))) {
 				if (isValidEnvName(name) && isSafeEnvValue(value)) bun.set(canonicalEnvKey(name), value);
 			}
+			for (const [name, value] of mergeReadings(line, bun, value => value)) merged.set(name, value);
 		}
-		return { line, bun };
+		return merged;
 	};
-	const { line, bun } = read(files);
-	const merged = mergeReadings(line, bun, value => value);
+	const merged = read(files);
 	if (skippedAutoloadMode === undefined) return merged;
-	return mergeReadings(merged, read(projectEnvLayerFiles(skippedAutoloadMode)).bun, value => value);
+	const skipped = projectEnvLayerFiles(skippedAutoloadMode);
+	if (skipped.length === files.length && skipped.every((file, i) => file === files[i])) return merged;
+	return mergeReadings(merged, read(skipped, true), value => value);
 }
 
 /**
@@ -577,13 +582,20 @@ function directoryDotenvSources(cwd: string, maxFileBytes?: number, modeMayDiffe
 		};
 	};
 	const loadInstalled = (nodeEnv: string | undefined): DotenvLayers => {
-		const line = load("line", nodeEnv);
-		const declared = mergeReadings(line.declared, load("bun", nodeEnv).declared, ({ value }) => value);
-		if (skippedAutoloadMode === undefined) return { declared, incomplete: line.incomplete };
+		const names = projectEnvLayerFiles(nodeEnv);
+		const layers = names.map(readFile);
+		const declared = new Map(
+			layers.flatMap(({ line, bun }) => [...mergeReadings(line.declared, bun.declared, ({ value }) => value)]),
+		);
+		const incomplete = layers.some(layer => layer.line.incomplete);
+		if (skippedAutoloadMode === undefined) return { declared, incomplete };
+		const skippedNames = projectEnvLayerFiles(skippedAutoloadMode);
+		if (skippedNames.length === names.length && skippedNames.every((file, i) => file === names[i]))
+			return { declared, incomplete };
 		const skipped = load("bun", skippedAutoloadMode);
 		return {
 			declared: mergeReadings(declared, skipped.declared, ({ value }) => value),
-			incomplete: line.incomplete || skipped.incomplete,
+			incomplete: incomplete || skipped.incomplete,
 		};
 	};
 	const liveBunEnv = selectingMode("BUN_ENV", Bun.env.BUN_ENV);
