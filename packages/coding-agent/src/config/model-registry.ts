@@ -540,26 +540,41 @@ function admitsAdvertisedModalities(allowed: readonly string[] | undefined, adve
 	);
 }
 
+function advertisedDiscoveryModalities(
+	item: Record<string, unknown>,
+	key: "input_modalities" | "output_modalities",
+): unknown {
+	if (Array.isArray(item[key])) return item[key];
+	if (isRecord(item.capabilities) && Array.isArray(item.capabilities[key])) return item.capabilities[key];
+	// OpenRouter-style catalogs (including Straitly) nest modality lists under
+	// `architecture` instead of publishing them at the row root.
+	if (isRecord(item.architecture) && Array.isArray(item.architecture[key])) return item.architecture[key];
+	return undefined;
+}
+
 function admitsDiscoveredCatalogModalities(discovery: ProviderDiscovery, item: Record<string, unknown>): boolean {
 	return (
-		admitsAdvertisedModalities(discovery.outputModalities, item.output_modalities) &&
-		admitsAdvertisedModalities(discovery.inputModalities, item.input_modalities)
+		admitsAdvertisedModalities(
+			discovery.outputModalities,
+			advertisedDiscoveryModalities(item, "output_modalities"),
+		) &&
+		admitsAdvertisedModalities(discovery.inputModalities, advertisedDiscoveryModalities(item, "input_modalities"))
 	);
 }
 
 /**
  * Input modalities a models-list row advertises, either at the top level
- * (`input_modalities`) or under `capabilities.input_modalities`. Returns
- * undefined when the row advertises nothing usable, so the caller can fall back
- * to reference metadata.
+ * (`input_modalities`), under `capabilities.input_modalities`, or under
+ * `architecture.input_modalities`. Returns undefined when the row advertises
+ * nothing usable, so the caller can fall back to reference metadata.
  */
 function advertisedDiscoveryInput(item: Record<string, unknown>): Model<Api>["input"] | undefined {
-	const advertised = Array.isArray(item.input_modalities)
-		? item.input_modalities
-		: isRecord(item.capabilities) && Array.isArray(item.capabilities.input_modalities)
-			? item.capabilities.input_modalities
-			: undefined;
-	if (!advertised || advertised.length === 0 || !advertised.every(modality => typeof modality === "string")) {
+	const advertised = advertisedDiscoveryModalities(item, "input_modalities");
+	if (
+		!Array.isArray(advertised) ||
+		advertised.length === 0 ||
+		!advertised.every(modality => typeof modality === "string")
+	) {
 		return undefined;
 	}
 	return advertised.includes("image") ? ["text", "image"] : ["text"];
@@ -6509,10 +6524,17 @@ export class ModelRegistry {
 			// the safe ID.
 			const rawName = typeof item.name === "string" ? item.name.trim() : "";
 			const name = rawName && isSafeCatalogModelId(rawName) ? rawName : (referenceModel?.name ?? id);
+			const topProvider = isRecord(item.top_provider) ? item.top_provider : undefined;
+			const catalog = isRecord(item.catalog) ? item.catalog : undefined;
 			const discoveredMaxTokens = firstPositiveDiscoveryNumber(
 				item.max_completion_tokens,
 				item.max_tokens,
 				item.max_output_tokens,
+				topProvider?.max_completion_tokens,
+				topProvider?.max_output_tokens,
+				topProvider?.max_tokens,
+				catalog?.max_output_tokens,
+				catalog?.max_completion_tokens,
 			);
 			const api = this.#resolveDiscoveredModelApi(providerConfig, id, item);
 			// Try to extract reasoning effort from endpoint-advertised metadata
@@ -6545,6 +6567,8 @@ export class ModelRegistry {
 						item.context_length,
 						item.context_window,
 						item.max_context_length,
+						topProvider?.context_length,
+						catalog?.context_length,
 						referenceModel?.contextWindow,
 						UNK_CONTEXT_WINDOW,
 					) ?? UNK_CONTEXT_WINDOW,
