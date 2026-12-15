@@ -119,13 +119,14 @@ function tmuxPathValue(env: NodeJS.ProcessEnv): string | undefined {
 }
 
 /** Resolve before Bun or the pane shell switches to the server's environment. */
-export function tmuxLaunchExecutable(command: string, _env: NodeJS.ProcessEnv, server: NodeJS.ProcessEnv): string {
+export function tmuxLaunchExecutable(command: string, env: NodeJS.ProcessEnv, server: NodeJS.ProcessEnv): string {
 	if (path.isAbsolute(command)) return command;
+	const envPath = tmuxPathValue(env)?.trim();
 	const serverPath = tmuxPathValue(server)?.trim();
-	const exportedPath = exportedEnvValue("PATH")?.trim();
-	// A server that already keeps a PATH must resolve the command from that PATH.
-	// Without one, use only the launching shell's exported PATH; a project's `.env`
-	// PATH must not select a launch helper or a reused server's executable.
+	// A saved server PATH is authoritative for its command. Otherwise only resolve when the
+	// caller participates in executable lookup and the launching shell exported a PATH: a
+	// project's `.env` PATH must not select a launch helper or a reused server's executable.
+	const exportedPath = envPath ? exportedEnvValue("PATH")?.trim() : undefined;
 	const trustedPath = serverPath || exportedPath;
 	if (!trustedPath) return command;
 	return Bun.which(command, { PATH: trustedPath }) ?? command;
