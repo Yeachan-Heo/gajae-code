@@ -75,8 +75,9 @@ describe("modelRoles fallback chain e2e", () => {
 
 	it("loads a direct role array, restarts its fallback budget across turns, and exposes the active selection", async () => {
 		const primary = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const secondary = getBundledModel("anthropic", "claude-haiku-4-5");
 		const fallback = getBundledModel("openai", "gpt-4o-mini");
-		if (!primary || !fallback) throw new Error("Expected bundled test models");
+		if (!primary || !secondary || !fallback) throw new Error("Expected bundled test models");
 		const calls: string[] = [];
 		const agent = new Agent({
 			getApiKey: provider => `${provider}-test-key`,
@@ -84,7 +85,7 @@ describe("modelRoles fallback chain e2e", () => {
 			streamFn: ((model, _context, options) => {
 				calls.push(selector(model));
 				expect(options?.fallbackManaged).toBe(true);
-				return selector(model) === selector(primary) ? rateLimitStream(model) : successfulStream(model);
+				return selector(model) === selector(fallback) ? successfulStream(model) : rateLimitStream(model);
 			}) satisfies AgentOptions["streamFn"],
 		});
 		const settings = Settings.isolated({
@@ -95,7 +96,7 @@ describe("modelRoles fallback chain e2e", () => {
 			"fallback.circuitCooldownMs": 0,
 			"retry.baseDelayMs": 1,
 		});
-		settings.set("modelRoles", { default: [selector(primary), selector(fallback)] });
+		settings.set("modelRoles", { default: [selector(primary), selector(secondary), selector(fallback)] });
 		session = new AgentSession({
 			agent,
 			sessionManager: SessionManager.inMemory(),
@@ -115,23 +116,46 @@ describe("modelRoles fallback chain e2e", () => {
 		await session.prompt("second fallback turn");
 		await session.waitForIdle();
 
-		expect(calls).toEqual([selector(primary), selector(fallback), selector(primary), selector(fallback)]);
+		expect(calls).toEqual([
+			selector(primary),
+			selector(secondary),
+			selector(fallback),
+			selector(primary),
+			selector(secondary),
+			selector(fallback),
+		]);
 		expect(switches).toEqual([
 			expect.objectContaining({
 				from: selector(primary),
-				to: selector(fallback),
+				to: selector(secondary),
 				role: "default",
 				scope: "session",
 				activeIndex: 1,
-				chainLength: 2,
+				chainLength: 3,
+			}),
+			expect.objectContaining({
+				from: selector(secondary),
+				to: selector(fallback),
+				role: "default",
+				scope: "session",
+				activeIndex: 2,
+				chainLength: 3,
 			}),
 			expect.objectContaining({
 				from: selector(primary),
-				to: selector(fallback),
+				to: selector(secondary),
 				role: "default",
 				scope: "session",
 				activeIndex: 1,
-				chainLength: 2,
+				chainLength: 3,
+			}),
+			expect.objectContaining({
+				from: selector(secondary),
+				to: selector(fallback),
+				role: "default",
+				scope: "session",
+				activeIndex: 2,
+				chainLength: 3,
 			}),
 		]);
 		expect(events.filter(event => event.type === "agent_end")).toHaveLength(2);
@@ -155,7 +179,84 @@ describe("modelRoles fallback chain e2e", () => {
 		expect(selector(session.model!)).toBe(selector(fallback));
 		expect(session.getConfiguredModelChain("default") ?? settings.getModelRole("default")).toEqual([
 			selector(primary),
+			selector(secondary),
 			selector(fallback),
 		]);
+	});
+
+	it.each([1, 2])("exhausts three rate-limited models after %i attempts per model", async maxAttempts => {
+		const primary = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const secondary = getBundledModel("anthropic", "claude-haiku-4-5");
+		const fallback = getBundledModel("openai", "gpt-4o-mini");
+		if (!primary || !secondary || !fallback) throw new Error("Expected bundled test models");
+		const chain = [selector(primary), selector(secondary), selector(fallback)];
+		const calls: string[] = [];
+		const agent = new Agent({
+			getApiKey: provider => `${provider}-test-key`,
+			initialState: { model: primary, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: ((model, _context, options) => {
+				calls.push(selector(model));
+				expect(options?.fallbackManaged).toBe(true);
+				return rateLimitStream(model);
+			}) satisfies AgentOptions["streamFn"],
+		});
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"fallback.maxAttempts": maxAttempts,
+			"fallback.circuitCooldownMs": 0,
+			"retry.baseDelayMs": 1,
+		});
+		settings.set("modelRoles", { default: chain });
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry: new ModelRegistry(authStorage),
+		});
+		const events: AgentSessionEvent[] = [];
+		session.subscribe(event => events.push(event));
+
+		await session.prompt("Exhaust the direct role chain");
+		await session.waitForIdle();
+
+		// maxAttempts is a per-model budget, including the initial request.
+		expect(calls).toEqual(chain.flatMap(model => Array.from({ length: maxAttempts }, () => model)));
+		expect(events.filter(event => event.type === "model_fallback_switched")).toEqual([
+			expect.objectContaining({
+				from: selector(primary),
+				to: selector(secondary),
+				role: "default",
+				scope: "session",
+				reason: "rate_limit",
+				attemptsUsed: maxAttempts,
+				activeIndex: 1,
+				chainLength: 3,
+			}),
+			expect.objectContaining({
+				from: selector(secondary),
+				to: selector(fallback),
+				role: "default",
+				scope: "session",
+				reason: "rate_limit",
+				attemptsUsed: maxAttempts,
+				activeIndex: 2,
+				chainLength: 3,
+			}),
+		]);
+		expect(events.filter(event => event.type === "agent_end")).toHaveLength(1);
+		expect(events.filter(event => event.type === "turn_end")).toHaveLength(0);
+		const assistants = session.messages.filter(message => message.role === "assistant");
+		expect(assistants).toHaveLength(1);
+		expect(assistants[0]).toMatchObject({
+			provider: fallback.provider,
+			model: fallback.id,
+			stopReason: "error",
+			content: [{ type: "text", text: "" }],
+		});
+		expect(assistants[0]?.errorMessage).toContain("Model fallback chain exhausted;");
+		for (const model of chain) expect(assistants[0]?.errorMessage).toContain(model);
+		expect(JSON.stringify(session.messages)).not.toContain(discardedAttemptContent);
+		expect(session.model?.id).toBe(fallback.id);
+		expect(settings.getModelRole("default")).toEqual(chain);
 	});
 });

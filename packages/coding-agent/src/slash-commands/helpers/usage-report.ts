@@ -15,6 +15,7 @@ function sanitizeAndTruncateOutput(text: string): string {
 }
 
 function formatUsageAmount(limit: UsageLimit): string {
+	if (limit.disabled === true) return "disabled";
 	const amount = limit.amount;
 	const used = amount.used ?? (amount.usedFraction !== undefined ? amount.usedFraction * 100 : undefined);
 	const remainingFraction =
@@ -68,6 +69,7 @@ function formatLimitReset(limit: UsageLimit, nowMs: number): string {
 
 /** One limit line: how much is left, and when it comes back. */
 export function formatLimitDetail(limit: UsageLimit, nowMs: number): string {
+	if (limit.disabled === true) return "disabled";
 	return `${formatUsageAmount(limit)}${formatLimitReset(limit, nowMs)}`;
 }
 
