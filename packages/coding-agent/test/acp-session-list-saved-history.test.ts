@@ -42,9 +42,11 @@ async function tempRoot(prefix: string): Promise<{ root: string; agentDir: strin
 async function saveTranscript(
 	cwd: string,
 	agentDir: string,
-	options: { prompt: string; mtimeMs: number; title?: string },
+	options: { prompt: string; mtimeMs: number; title?: string; confined?: boolean },
 ): Promise<{ sessionId: string; file: string }> {
-	const manager = SessionManager.create(cwd, SessionManager.managedDestination(cwd, agentDir));
+	const manager = options.confined
+		? SessionManager.create(cwd, SessionManager.managedDestination(cwd, agentDir), undefined, "exempt", true)
+		: SessionManager.create(cwd, SessionManager.managedDestination(cwd, agentDir));
 	manager.appendMessage({ role: "user", content: options.prompt, timestamp: options.mtimeMs });
 	await manager.ensureOnDisk();
 	if (options.title) await manager.setSessionName(options.title, "user");
@@ -282,4 +284,29 @@ test("session/list pages one consistent snapshot of mixed index and transcript r
 
 	await expect(acp.listSessions({ cursor: first.nextCursor })).rejects.toMatchObject({ code: "invalid_input" });
 	await expect(acp.listSessions({ cwd, cursor: "50" })).rejects.toMatchObject({ code: "invalid_input" });
+});
+
+test("session/list hides confined transcripts and their indexed rows", async () => {
+	const { agentDir, cwd } = await tempRoot("gjc-acp-history-confined-");
+	const canonicalCwd = await canonicalSessionCwd(cwd);
+	const now = Date.now();
+	const open = await saveTranscript(cwd, agentDir, {
+		prompt: "ordinary saved conversation",
+		mtimeMs: now - 2 * DAY_MS,
+	});
+	const confined = await saveTranscript(cwd, agentDir, {
+		prompt: "confined saved conversation",
+		mtimeMs: now - DAY_MS,
+		confined: true,
+	});
+	const locator = (at: string) => ({ cwd: at, worktreeRoot: null, stateRoot: path.join(at, ".gjc", "state") });
+	await fakeIndexBroker(agentDir, [
+		{ sessionId: open.sessionId, locator: locator(canonicalCwd), live: false, endpointMtimeMs: now - 3 * DAY_MS },
+		{ sessionId: confined.sessionId, locator: locator(canonicalCwd), live: false, endpointMtimeMs: now },
+	]);
+	const acp = new AcpAgent(connection([]), { agentDir });
+	const listed = await acp.listSessions({ cwd });
+	expect(listed.sessions.map(row => row.sessionId)).toEqual([open.sessionId]);
+	const global = await acp.listSessions({});
+	expect(global.sessions.map(row => row.sessionId)).toEqual([open.sessionId]);
 });

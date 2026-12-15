@@ -22,6 +22,7 @@ import {
 	resolveManagedSessionScope,
 } from "../../sdk/session-directory";
 import { readSessionMetadata } from "../../sdk/session-readonly/metadata";
+import { SessionManager } from "../../session/session-manager";
 
 export const ACP_SESSION_PAGE_SIZE = 50;
 export const ACP_SESSION_LIST_CURSOR_TTL_MS = 15 * 60 * 1_000;
@@ -61,27 +62,40 @@ export interface AcpSessionHistoryRow {
 function resolvableTranscripts(
 	listed: Extract<ListManagedSessionCandidatesResult, { kind: "complete" }>,
 	cwd: string,
-): AcpSavedTranscriptRow[] {
+): { rows: AcpSavedTranscriptRow[]; confinedSessionIds: Set<string> } {
 	const invalidIds = new Set(listed.invalid.flatMap(candidate => candidate.sessionId ?? []));
 	const counts = new Map<string, number>();
 	for (const candidate of listed.owned) counts.set(candidate.sessionId, (counts.get(candidate.sessionId) ?? 0) + 1);
-	return listed.owned
-		.filter(
-			candidate =>
-				counts.get(candidate.sessionId) === 1 &&
-				!invalidIds.has(candidate.sessionId) &&
-				candidate.identity.nlink !== undefined &&
-				candidate.identity.ctimeNs !== undefined,
+	const rows: AcpSavedTranscriptRow[] = [];
+	const confinedSessionIds = new Set<string>();
+	for (const candidate of listed.owned) {
+		if (
+			counts.get(candidate.sessionId) !== 1 ||
+			invalidIds.has(candidate.sessionId) ||
+			candidate.identity.nlink === undefined ||
+			candidate.identity.ctimeNs === undefined
 		)
-		.map(candidate => ({
+			continue;
+		// A confined transcript cannot be opened by a lifecycle host; hide both the
+		// transcript row and any matching broker index row before metadata projection.
+		if (SessionManager.inspectTranscriptScope(candidate.path)?.confined === true) {
+			confinedSessionIds.add(candidate.sessionId);
+			continue;
+		}
+		rows.push({
 			sessionId: candidate.sessionId,
 			cwd,
 			path: candidate.path,
 			mtimeMs: candidate.identity.mtimeMs,
-		}));
+		});
+	}
+	return { rows, confinedSessionIds };
 }
 
-async function scanScope(scope: ManagedSessionScope, cwd: string): Promise<AcpSavedTranscriptRow[]> {
+async function scanScope(
+	scope: ManagedSessionScope,
+	cwd: string,
+): Promise<{ rows: AcpSavedTranscriptRow[]; confinedSessionIds: Set<string> }> {
 	const listed = await listManagedSessionCandidates({ scope });
 	if (listed.kind !== "complete")
 		throw new AcpSdkAdapterError("unavailable", `Saved ACP sessions could not be listed: ${listed.message}`);
@@ -98,18 +112,24 @@ export async function listAcpSavedTranscripts(input: {
 	agentDir: string;
 	cwd?: string;
 	canonicalCwd?: string;
-}): Promise<AcpSavedTranscriptRow[]> {
+}): Promise<{ transcripts: AcpSavedTranscriptRow[]; confinedSessionIds: Set<string> }> {
 	if (input.cwd !== undefined) {
 		const resolved = await resolveManagedSessionScope({ cwd: input.cwd, agentDir: input.agentDir });
-		if (resolved.kind !== "resolved") return [];
-		return await scanScope(resolved.scope, input.canonicalCwd ?? resolved.scope.canonicalCwd);
+		if (resolved.kind !== "resolved") return { transcripts: [], confinedSessionIds: new Set() };
+		const scanned = await scanScope(resolved.scope, input.canonicalCwd ?? resolved.scope.canonicalCwd);
+		return { transcripts: scanned.rows, confinedSessionIds: scanned.confinedSessionIds };
 	}
 	const scopes = await resolveRecentSessionScopes({ agentDir: input.agentDir, allWorkspaces: true });
 	if (scopes.kind !== "complete")
 		throw new AcpSdkAdapterError("unavailable", `Saved ACP sessions could not be listed: ${scopes.message}`);
-	const rows: AcpSavedTranscriptRow[] = [];
-	for (const scope of scopes.scopes) rows.push(...(await scanScope(scope, scope.canonicalCwd)));
-	return rows;
+	const transcripts: AcpSavedTranscriptRow[] = [];
+	const confinedSessionIds = new Set<string>();
+	for (const scope of scopes.scopes) {
+		const scanned = await scanScope(scope, scope.canonicalCwd);
+		transcripts.push(...scanned.rows);
+		for (const sessionId of scanned.confinedSessionIds) confinedSessionIds.add(sessionId);
+	}
+	return { transcripts, confinedSessionIds };
 }
 
 function compareHistoryRows(left: AcpSessionHistoryRow, right: AcpSessionHistoryRow): number {

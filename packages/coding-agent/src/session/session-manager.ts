@@ -24605,6 +24605,7 @@ export class SessionManager {
 		sessionMemoryMode: SessionMemoryMode = "shadow",
 		ownership?: SessionOwnershipDecision,
 		confinement: SessionOpenConfinement = "none",
+		missingCwd?: string,
 	): Promise<SessionManager> {
 		const owner = resolveSessionOwnership(ownership);
 		// A confined open of an existing unconfined transcript is refused from its header
@@ -24633,6 +24634,7 @@ export class SessionManager {
 				sessionMemoryMode,
 				owner,
 				confinement,
+				missingCwd,
 			);
 		} finally {
 			// The manager took its own share of the claim; this one only covered the open.
@@ -24744,6 +24746,7 @@ export class SessionManager {
 		sessionMemoryMode: SessionMemoryMode,
 		owner: ResolvedSessionOwnership,
 		confinement: SessionOpenConfinement,
+		missingCwd?: string,
 	): Promise<SessionManager> {
 		const destination =
 			destinationInput === undefined
@@ -24764,6 +24767,7 @@ export class SessionManager {
 				sessionMemoryMode,
 				owner,
 				confinement,
+				missingCwd,
 			);
 
 		const store = managedStoreFromContext(destination.securityContext, destination.directory);
@@ -24789,6 +24793,7 @@ export class SessionManager {
 					sessionMemoryMode,
 					owner,
 					confinement,
+					missingCwd,
 				);
 			}
 			let sessionId: string;
@@ -24840,6 +24845,7 @@ export class SessionManager {
 					sessionMemoryMode,
 					owner,
 					confinement,
+					missingCwd,
 				);
 				constructed = manager;
 				scope.assertOwned();
@@ -24870,6 +24876,7 @@ export class SessionManager {
 		sessionMemoryMode: SessionMemoryMode,
 		owner: ResolvedSessionOwnership,
 		confinement: SessionOpenConfinement,
+		missingCwd?: string,
 	): Promise<SessionManager> {
 		if (isStagedSessionPath(filePath)) throw new Error("Staged session paths are not resumable");
 		const missingScope = confinement === "create" ? "cwd" : undefined;
@@ -24914,6 +24921,7 @@ export class SessionManager {
 							storage,
 							sessionMemoryMode,
 							missingScope,
+							missingCwd,
 						);
 					}
 					if (inspected.reason === "oversized") throw new SessionTranscriptOversizedError(inspected.size ?? 0);
@@ -24962,6 +24970,7 @@ export class SessionManager {
 						storage,
 						sessionMemoryMode,
 						missingScope,
+						missingCwd,
 					);
 				}
 				if (inspected.error.reason === "oversized")
@@ -25191,7 +25200,15 @@ export class SessionManager {
 		const inspected = inspectResumeSessionFile(filePath, storage);
 		if ("kind" in inspected) {
 			if (inspected.reason === "missing")
-				return await SessionManager.#openMissing(filePath, destination, owner, storage, sessionMemoryMode);
+				return await SessionManager.#openMissing(
+					filePath,
+					destination,
+					owner,
+					storage,
+					sessionMemoryMode,
+					undefined,
+					missingCwd,
+				);
 			if (inspected.reason === "oversized") throw new SessionTranscriptOversizedError(inspected.size ?? 0);
 			if (inspected.reason === "context_too_large") throw new SessionContextTooLargeError(inspected.size ?? 0);
 			throw new Error(`Could not open session: ${inspected.reason}`);
@@ -25225,11 +25242,12 @@ export class SessionManager {
 		storage: SessionStorage,
 		sessionMemoryMode: SessionMemoryMode,
 		filesystemScope?: FilesystemScope,
+		cwdOverride?: string,
 	): Promise<SessionManager> {
 		const directory = destination.directory;
 		const createdHere = storage instanceof FileSessionStorage && !fs.existsSync(directory);
 		const manager = new SessionManager(
-			getProjectDir(),
+			cwdOverride ?? getProjectDir(),
 			directory,
 			true,
 			owner,

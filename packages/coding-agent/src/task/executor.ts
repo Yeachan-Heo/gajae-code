@@ -31,7 +31,7 @@ import {
 } from "@gajae-code/ai/utils/fallback-transport";
 import { type JsonSchemaValidationIssue, validateJsonSchemaValue } from "@gajae-code/ai/utils/schema";
 import * as canonicalSdk from "@gajae-code/coding-agent/sdk";
-import { logger, prompt, untilAborted } from "@gajae-code/utils";
+import { logger, prompt, resolveEquivalentPath, untilAborted } from "@gajae-code/utils";
 import { AsyncJobManager } from "../async";
 import { AUTOROUTING_SELECTOR_MAX_LENGTH, type AutoroutingReasonCode } from "../config/autorouting-contract";
 import type { ModelProfileOwnershipMarker } from "../config/model-profile-ownership";
@@ -2088,6 +2088,13 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 			effectiveThinkingLevelForWarning = effectiveThinkingLevel;
 
 			preflightOperation = "session_open";
+			const childCwd = worktree ?? cwd;
+			if (
+				options.parentFilesystemRoot &&
+				(await directoryEscapesWorkspace(options.parentFilesystemRoot, childCwd))
+			) {
+				throw new Error(`Task worktree escapes the confined session root (${options.parentFilesystemRoot}).`);
+			}
 			const sessionManager = options.preflightProbe
 				? SessionManager.inMemory(worktree ?? cwd)
 				: options.preflightDurable
@@ -2129,6 +2136,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 										// Subagent children claim nothing yet (single-owner design §13 L2).
 										"exempt",
 										options.parentFilesystemRoot ? "create" : "none",
+										options.parentFilesystemRoot ? childCwd : undefined,
 									),
 								)
 							: options.parentFilesystemRoot
@@ -2136,9 +2144,15 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 								: SessionManager.inMemory(worktree ?? cwd);
 			openedSessionManager = sessionManager;
 			if (options.parentFilesystemRoot) {
-				const childCwd = worktree ?? cwd;
-				if (await directoryEscapesWorkspace(options.parentFilesystemRoot, childCwd)) {
-					throw new Error(`Task worktree escapes the confined session root (${options.parentFilesystemRoot}).`);
+				if (
+					resolveEquivalentPath(sessionManager.cwd) !== resolveEquivalentPath(childCwd) ||
+					(await directoryEscapesWorkspace(options.parentFilesystemRoot, sessionManager.cwd))
+				) {
+					await sessionManager.close().catch(() => {});
+					if (openedSessionManager === sessionManager) openedSessionManager = null;
+					throw new Error(
+						`Task session root ${sessionManager.cwd} does not match the confined child cwd (${childCwd}).`,
+					);
 				}
 				// Managed, explicit, and staged opens already carry the scope; only an
 				// in-memory manager still needs it, and confineToCwd() rejects a

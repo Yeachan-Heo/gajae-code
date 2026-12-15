@@ -2345,10 +2345,14 @@ export class AcpAgent implements AcpAgentHandlers {
 			agentDir: this.#agentDir,
 			...(cwd ? { cwd, canonicalCwd } : {}),
 		});
+		const visibleScoped = scoped.filter(session => {
+			const candidate = object(session) as BrokerSession | undefined;
+			return typeof candidate?.sessionId !== "string" || !transcripts.confinedSessionIds.has(candidate.sessionId);
+		});
 		return mergeAcpSessionHistory(
-			acpIndexedSessionRows(scoped, this.#knownSessionMetadata),
+			acpIndexedSessionRows(visibleScoped, this.#knownSessionMetadata),
 			indexedIds,
-			transcripts.filter(transcript => !this.#ephemeralSessionIds.has(transcript.sessionId)),
+			transcripts.transcripts.filter(transcript => !this.#ephemeralSessionIds.has(transcript.sessionId)),
 		);
 	}
 
