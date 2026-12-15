@@ -238,6 +238,20 @@ describe("Sofya web search provider", () => {
 		expect(response.sources).toEqual([{ title: "Kept", url: "https://example.com/kept", snippet: undefined }]);
 	});
 
+	it("emits the canonical form of a slashless http(s) URL", async () => {
+		using _hook = hookFetch(() =>
+			Response.json({
+				results: [
+					{ title: "Slashless", url: "https:example.com/docs" },
+					{ title: "Bare host", url: "HTTP://Example.com" },
+				],
+			}),
+		);
+
+		const response = await searchSofya(makeParams("noncanonical urls"));
+		expect(response.sources.map(source => source.url)).toEqual(["https://example.com/docs", "http://example.com/"]);
+	});
+
 	it("clamps result counts and maps recency to freshness without changing topic", () => {
 		expect(buildRequestBody({ query: "q" })).toEqual({ query: "q", max_results: 10, search_depth: "snippets" });
 		expect(buildRequestBody({ query: "q", num_results: 500 })).toEqual({

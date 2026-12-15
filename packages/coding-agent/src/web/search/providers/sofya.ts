@@ -68,7 +68,11 @@ function cleanText(value: unknown): string {
 	return typeof value === "string" ? value.replace(UNSAFE_TEXT_RUN, " ").trim() : "";
 }
 
-/** Accept only absolute http(s) URLs free of whitespace and control characters. */
+/**
+ * Accept only absolute http(s) URLs free of whitespace and control characters, and
+ * return the parsed form, so a slashless `https:host/path` cannot be read as a
+ * relative reference by whatever resolves the citation later.
+ */
 function usableUrl(value: unknown): string | null {
 	if (typeof value !== "string" || value.length === 0 || UNSAFE_URL_CHAR.test(value)) return null;
 	let parsed: URL;
@@ -77,7 +81,7 @@ function usableUrl(value: unknown): string | null {
 	} catch {
 		return null;
 	}
-	return parsed.protocol === "http:" || parsed.protocol === "https:" ? value : null;
+	return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.href : null;
 }
 
 /** Map one result row to a source, or null when the row has no http(s) URL to cite. */
