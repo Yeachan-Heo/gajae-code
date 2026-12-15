@@ -8016,6 +8016,7 @@ interface SessionManagerStateSnapshot {
 	flushed: boolean;
 	ensuredOnDisk: boolean;
 	needsFullRewriteOnNextPersist: boolean;
+	migrationOnly: boolean;
 	fileEntries: readonly FileEntry[];
 	materializedFileEntries: readonly FileEntry[];
 	adoptedArtifactManager: ArtifactManager | null;
@@ -8392,7 +8393,8 @@ export class SessionManager {
 		if (file !== undefined) this.#ownershipClaims?.recordTranscript();
 	}
 	#flushed: boolean = false;
-	#needsFullRewriteOnNextPersist: boolean = false;
+	// Both truthy states require a rewrite on persist; only true denotes outstanding writes on flush.
+	#needsFullRewriteOnNextPersist: boolean | "migration" = false;
 	#readOnlyResume = false;
 	/**
 	 * Set only by {@link SessionManager.openReadOnlySnapshot}. Refused with `read_only_snapshot`: every
@@ -9399,7 +9401,8 @@ export class SessionManager {
 				sessionFile: this.#sessionFile,
 				flushed: this.#flushed,
 				ensuredOnDisk: this.#ensuredOnDisk,
-				needsFullRewriteOnNextPersist: this.#needsFullRewriteOnNextPersist,
+				needsFullRewriteOnNextPersist: !!this.#needsFullRewriteOnNextPersist,
+				migrationOnly: this.#needsFullRewriteOnNextPersist === "migration",
 				managedPersistExpectedIdentity: this.#managedPersistExpectedIdentity,
 				fileEntries: [],
 				materializedFileEntries: [],
@@ -9519,7 +9522,9 @@ export class SessionManager {
 			this.#managedPersistExpectedIdentity = restoredIdentity;
 			this.#flushed = issued.flushed;
 			this.#ensuredOnDisk = issued.ensuredOnDisk;
-			this.#needsFullRewriteOnNextPersist = issued.needsFullRewriteOnNextPersist;
+			this.#needsFullRewriteOnNextPersist = issued.migrationOnly
+				? "migration"
+				: issued.needsFullRewriteOnNextPersist;
 			this.#sessionMemoryMode = candidate.#sessionMemoryMode;
 			this.#sessionMemoryAutoDisabledReason = candidate.#sessionMemoryAutoDisabledReason;
 			this.#lazyReopenAttempted = candidate.#lazyReopenAttempted;
@@ -9582,7 +9587,8 @@ export class SessionManager {
 			sessionFile: this.#sessionFile,
 			flushed: this.#flushed,
 			ensuredOnDisk: this.#ensuredOnDisk,
-			needsFullRewriteOnNextPersist: this.#needsFullRewriteOnNextPersist,
+			needsFullRewriteOnNextPersist: !!this.#needsFullRewriteOnNextPersist,
+			migrationOnly: this.#needsFullRewriteOnNextPersist === "migration",
 			managedPersistExpectedIdentity: this.#managedPersistExpectedIdentity,
 			fileEntries: this.#fileEntries.map(entry => (entry.type === "session" ? { ...entry } : entry)),
 			// Rollback snapshots must own resident data before another session reset disposes
@@ -9642,7 +9648,9 @@ export class SessionManager {
 			this.#sessionFile = issued.sessionFile;
 			this.#flushed = issued.flushed;
 			this.#ensuredOnDisk = issued.ensuredOnDisk;
-			this.#needsFullRewriteOnNextPersist = issued.needsFullRewriteOnNextPersist;
+			this.#needsFullRewriteOnNextPersist = issued.migrationOnly
+				? "migration"
+				: issued.needsFullRewriteOnNextPersist;
 			this.#managedPersistExpectedIdentity = restoredIdentity;
 			this.#artifactManager = null;
 			this.#artifactManagerSessionFile = null;
@@ -10933,7 +10941,7 @@ export class SessionManager {
 		this.#bindSessionId(sessionId);
 		this.#sessionName = header?.title;
 		this.#titleSource = header?.titleSource;
-		this.#needsFullRewriteOnNextPersist = migrationApplied;
+		this.#needsFullRewriteOnNextPersist = migrationApplied ? "migration" : false;
 		this.#commitResidentTextStoreTransition(prepared);
 		if (this.#ownershipClaims.claiming) await this.#ownershipClaims.claim(sessionId);
 		if (!stagedRollbackCandidate) this.#writeTerminalBreadcrumb(resolvedSessionFile);
@@ -11003,7 +11011,7 @@ export class SessionManager {
 		this.#bindSessionId(header.id);
 		this.#sessionName = header.title;
 		this.#titleSource = header.titleSource;
-		this.#needsFullRewriteOnNextPersist = migrationApplied;
+		this.#needsFullRewriteOnNextPersist = migrationApplied ? "migration" : false;
 		this.#commitResidentTextStoreTransition(prepared);
 		this.#flushed = true;
 		this.#ensuredOnDisk = true;
@@ -11285,7 +11293,7 @@ export class SessionManager {
 				this.#bindSessionId(sessionId);
 				this.#sessionName = header?.title;
 				this.#titleSource = header?.titleSource;
-				this.#needsFullRewriteOnNextPersist = migrationApplied;
+				this.#needsFullRewriteOnNextPersist = migrationApplied ? "migration" : false;
 				this.#managedPersistExpectedIdentity = expectedIdentity;
 				this.#artifactManager = null;
 				this.#artifactManagerSessionFile = null;
@@ -16979,7 +16987,7 @@ export class SessionManager {
 		this.#bindSessionId(header.id);
 		this.#sessionName = header.title;
 		this.#titleSource = header.titleSource;
-		if (migrationApplied) this.#needsFullRewriteOnNextPersist = true;
+		if (migrationApplied) this.#needsFullRewriteOnNextPersist ||= "migration";
 		this.#clearColdRuntimeAfterHydration(runtime);
 	}
 
@@ -18417,8 +18425,8 @@ export class SessionManager {
 		await this.#queuePersistTask(async () => {
 			// Neither a deferred first message nor a pending migration alone requires publication.
 			if (
-				(this.#needsFullRewriteOnNextPersist || this.#strictResumeMutationPending) &&
-				(!this.#readOnlyResume || this.#strictResumeMutationPending)
+				this.#strictResumeMutationPending ||
+				(this.#needsFullRewriteOnNextPersist === true && !this.#readOnlyResume)
 			) {
 				await this.#rewriteFileContents();
 				if (this.#strictResumeMutationPending && this.#readOnlyResume && this.#sessionFile) {
