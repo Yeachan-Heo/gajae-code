@@ -4183,7 +4183,7 @@ function buildParams(
 	if (options?.topP !== undefined && !miniMaxM4) {
 		params.top_p = options.topP;
 	}
-	if (options?.topK !== undefined) {
+	if (options?.topK !== undefined && !miniMaxM4) {
 		params.top_k = options.topK;
 	}
 	if (options?.stopSequences?.length) {
@@ -4285,10 +4285,15 @@ function buildParams(
 
 	if (options?.toolChoice) {
 		const resolution = resolveToolChoice(model, options.toolChoice);
-		if (miniMaxM4 && resolution.requestedLevel !== "auto") {
-			throw new Error("MiniMax-M4 supports only automatic tool choice; forced and named choices are unsupported");
+		let omitToolChoice = false;
+		if (miniMaxM4) {
+			if (resolution.requestedLevel === "none") {
+				omitToolChoice = !context.tools?.length;
+			} else if (resolution.requestedLevel !== "auto") {
+				throw new Error("MiniMax-M4 supports only automatic tool choice; forced and named choices are unsupported");
+			}
 		}
-		if (resolution.degraded && resolution.supportSource !== "runtime") {
+		if (!omitToolChoice && resolution.degraded && resolution.supportSource !== "runtime") {
 			logger.debug("anthropic: degrading tool_choice for model capability", {
 				model: model.id,
 				requestedLevel: resolution.requestedLevel,
@@ -4297,7 +4302,7 @@ function buildParams(
 				supportSource: resolution.supportSource,
 			});
 		}
-		if (resolution.resolvedChoice) {
+		if (!omitToolChoice && resolution.resolvedChoice) {
 			const mappedToolChoice = mapAnthropicToolChoice(resolution.resolvedChoice, isOAuthToken);
 			if (mappedToolChoice) {
 				params.tool_choice = mappedToolChoice;

@@ -249,13 +249,21 @@ describe("MiniMax native thinking capabilities", () => {
 		expect(payload.max_tokens).toBe(256_000);
 	});
 
-	it("maps Off to low effort and omits unsupported top_p", async () => {
+	it("maps Off to low effort and omits unsupported top_p and top_k", async () => {
 		const model = getBundledModel("minimax", "MiniMax-M4[1m]");
-		const payload = await capturePayload(model, { disableReasoning: true, topP: 0.9 });
+		const payload = await capturePayload(model, { disableReasoning: true, topP: 0.9, topK: 40 });
 
 		expect(payload.thinking).toEqual({ type: "adaptive" });
 		expect(payload.output_config).toEqual({ effort: Effort.Low });
 		expect(payload.top_p).toBeUndefined();
+		expect(payload.top_k).toBeUndefined();
+	});
+
+	it("omits tool_choice for no-tool M4 none requests", async () => {
+		const model = getBundledModel("minimax", "MiniMax-M4[1m]");
+		const payload = await capturePayload(model, { toolChoice: "none" });
+
+		expect(payload.tool_choice).toBeUndefined();
 	});
 
 	it("rejects forced M4 tool choice before sending a request", async () => {
