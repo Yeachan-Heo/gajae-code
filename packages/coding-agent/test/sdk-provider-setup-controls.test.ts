@@ -161,7 +161,11 @@ describe("SDK secure-local provider setup controls", () => {
 		it.each(["vllm", "sglang"])("binds a key after saving a remote %s endpoint", async provider => {
 			const origin = `https://${provider}.example.test`;
 			const values = { baseUrl: `${origin}/v1` };
-			await controls.execute("provider.endpoint.set", { provider, values });
+			expect(await controls.execute("provider.endpoint.set", { provider, values })).toMatchObject({
+				saved: true,
+				catalogRefreshed: false,
+				catalogStatus: "unauthenticated",
+			});
 			expect((await models())[provider].auth).toBeUndefined();
 			await authorization.execute("auth.apiKey.store", { provider, key: "test-key" });
 			expect(auth.get(provider)).toMatchObject({ origin });
