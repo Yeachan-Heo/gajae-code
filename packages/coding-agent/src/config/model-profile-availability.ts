@@ -11,6 +11,7 @@ import {
 	getProxyRoutableProviders,
 	inspectProxyProviderId,
 	isModelProfileProxyConfigured,
+	isSessionCredentialPinBlocking,
 	preflightModelProfileRoleBindings,
 	resolveProxyMode,
 	rewriteSelectorForProxy,
@@ -40,6 +41,8 @@ export interface ModelProfileAvailabilityContext {
 	 * through `registry.getApiKeyForProvider`, as the managed profile list does: that may refresh
 	 * OAuth tokens and records the session's credential choice. Pass
 	 * `createPassiveModelProfileCredentials` for a read that must leave credential state alone.
+	 * A lookup passed here is taken to answer "no credential" for an unavailable session pin
+	 * rather than throw, so model resolution is then told to skip such a provider.
 	 */
 	credentials?: ModelProfileCredentialLookup;
 }
@@ -64,9 +67,13 @@ const PASSIVE_CREDENTIAL_PRESENT = "passive-credential-present";
  * resolves no key, refreshes no OAuth token, ranks no accounts and records no session credential
  * choice, so reading availability never changes which credential a later request uses. An expired
  * OAuth login whose refresh would fail still counts as present.
+ *
+ * A session whose pinned credential became unavailable has none for that provider, as activation
+ * and the resolving lookup hold: another stored account is usable but cannot stand in for the pin.
  */
 export function createPassiveModelProfileCredentials(registry: ModelRegistry): ModelProfileCredentialLookup {
 	return async (provider, sessionId, baseUrl) => {
+		if (isSessionCredentialPinBlocking(registry, provider, sessionId)) return undefined;
 		if (registry.isCredentiallessProvider(provider)) return kNoAuth;
 		const present = registry.hasUsableAuthForProvider(provider, sessionId, {
 			baseUrl: baseUrl ?? registry.getCredentialBaseUrl(provider),
@@ -187,6 +194,15 @@ export async function resolveModelProfileAvailability(
 					aliasIntent: "preset-equivalent",
 					canonicalSessionId: null,
 					credentialSessionId: context.credentialSessionId,
+					// A passive lookup answers "no credential" for a provider whose pin is unavailable.
+					// Activation skips such a chain entry; without this the resolver would instead
+					// retry a bare alias on another provider. The resolving lookup throws there.
+					...(context.credentials
+						? {
+								isCredentialUnavailable: (provider: string) =>
+									isSessionCredentialPinBlocking(context.registry, provider, context.credentialSessionId),
+							}
+						: {}),
 				},
 			);
 			if (!resolution.model) return { available: false };
