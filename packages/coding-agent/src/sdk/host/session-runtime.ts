@@ -7798,7 +7798,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 				await autosaveWorktreeOnPromptDeadline(ctx.cwd, options.settings, {
 					isCurrent,
 					signal,
-					confined: ctx.sessionManager.isFilesystemConfined(),
+					confined: ctx.sessionManager.isFilesystemConfined?.() === true,
 				});
 			},
 			onExpired: correlation => {
