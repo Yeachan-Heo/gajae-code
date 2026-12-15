@@ -831,17 +831,19 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 		if (first?.type !== "message" || first.message.role !== "assistant") throw new Error("Missing provider response");
 		// Persistence may remember completion, but must not recreate tool dispatch provenance.
 		expect(isProviderResolvedToolCall(first.message.content[0])).toBe(false);
+		expect(first.assistantReplyComplete).toBe(!local);
 		expect(first.message).not.toHaveProperty("assistantReplyComplete");
 		expect(JSON.stringify(buildSessionContext(branch, first.id).messages).includes(report)).toBe(local);
 		expect(JSON.stringify(reopened.buildSessionContext().messages)).not.toContain(report);
-		// A missing or malformed field cannot prove that a tool step is terminal.
+		// A base-written (legacy) or malformed marker cannot extend recovery across a
+		// JSON-round-tripped tool-call reply; only an explicit incomplete marker can.
 		for (const value of [undefined, "true"]) {
-			const incomplete = JSON.parse(
+			const legacy = JSON.parse(
 				JSON.stringify(
 					branch.map(entry => (entry.id === first.id ? { ...entry, assistantReplyComplete: value } : entry)),
 				),
 			);
-			expect(JSON.stringify(buildSessionContext(incomplete, first.id).messages)).toContain(report);
+			expect(JSON.stringify(buildSessionContext(legacy, first.id).messages)).not.toContain(report);
 		}
 	});
 

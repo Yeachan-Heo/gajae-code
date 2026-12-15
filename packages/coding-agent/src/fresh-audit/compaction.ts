@@ -24,24 +24,44 @@ export function consumeSelectedAudit(details: unknown): boolean {
 	return typeof details === "object" && details !== null && selectedShares.delete(details);
 }
 
-export function endsAuditReply(message: AgentMessage, recordedComplete = false): boolean {
+export function isAssistantReplyCompleteForStorage(message: AgentMessage): boolean {
 	// Match the agent loop: a local tool call ends a model step, not the reply.
 	return (
-		message.role === "user" ||
-		(message.role === "assistant" &&
-			message.stopReason !== "error" &&
-			message.stopReason !== "aborted" &&
-			Array.isArray(message.content) &&
-			(recordedComplete ||
-				!message.content.some(block => block?.type === "toolCall" && !isProviderResolvedToolCall(block))))
+		message.role === "assistant" &&
+		message.stopReason !== "error" &&
+		message.stopReason !== "aborted" &&
+		Array.isArray(message.content) &&
+		!message.content.some(block => block?.type === "toolCall" && !isProviderResolvedToolCall(block))
 	);
+}
+
+export function endsAuditReply(message: AgentMessage, recordedComplete?: boolean, persisted = false): boolean {
+	if (message.role === "user") return true;
+	if (
+		message.role !== "assistant" ||
+		message.stopReason === "error" ||
+		message.stopReason === "aborted" ||
+		!Array.isArray(message.content)
+	)
+		return false;
+	if (recordedComplete === true) return true;
+	if (recordedComplete === false) return false;
+	const unresolvedToolCall = message.content.some(
+		block => block?.type === "toolCall" && !isProviderResolvedToolCall(block),
+	);
+	if (!unresolvedToolCall) return true;
+	// Entries written without the explicit completion contract are terminal when they
+	// contain tool calls: provider-resolved calls lose their Symbol across JSON, and
+	// older v5 writers cannot extend recovery after these checkpoints.
+	if (persisted) return true;
+	return false;
 }
 
 /** A resumed tool loop may reach its first cut after the live choice is gone. */
 export function auditForNextCut(entries: readonly SessionEntry[]): CompactedAudit | undefined {
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i];
-		if (entry.type === "message" && endsAuditReply(entry.message, entry.assistantReplyComplete === true)) return;
+		if (entry.type === "message" && endsAuditReply(entry.message, entry.assistantReplyComplete, true)) return;
 		if (entry.type === "compaction") return readCheckpoint(entry.preserveData?.freshAuditContext);
 		if (entry.type !== "custom_message" || entry.freshAuditShare !== "framed-v1") continue;
 		// The original row already holds the report. Do not copy the trusted
@@ -80,7 +100,7 @@ export function compactedAudit(entries: readonly SessionEntry[], index: number):
 	for (let i = index + 1; i < entries.length; i++) {
 		const entry = entries[i];
 		if (entry.type === "custom_message" && entry.freshAuditShare === "framed-v1") return;
-		if (entry.type === "message" && endsAuditReply(entry.message, entry.assistantReplyComplete === true)) return;
+		if (entry.type === "message" && endsAuditReply(entry.message, entry.assistantReplyComplete, true)) return;
 	}
 	return context;
 }

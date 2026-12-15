@@ -78,7 +78,7 @@ import type { TtsrInjectionRecord } from "../export/ttsr";
 import {
 	compactedAudit,
 	consumeSelectedAudit,
-	endsAuditReply,
+	isAssistantReplyCompleteForStorage,
 	RECOVERED_AUDIT_CONTEXT,
 } from "../fresh-audit/compaction";
 import { FRESH_AUDIT_RESTART_MESSAGE_TYPE } from "../fresh-audit/evidence";
@@ -861,9 +861,9 @@ export interface SessionMemoryStats {
 export interface SessionMessageEntry extends SessionEntryBase {
 	type: "message";
 	message: AgentMessage;
-	/** A final assistant reply containing only display-only calls. This fact
-	 * survives JSON without transferring the provider's tool dispatch marker. */
-	assistantReplyComplete?: true;
+	/** Whether an assistant tool-call reply is terminal. Persisted explicitly so
+	 * recovery never trusts a legacy entry that lost its provider-dispatch marker. */
+	assistantReplyComplete?: boolean;
 	/** Cold-spill marker: when present, heavy message content was moved to durable
 	 *  content-addressed blobs after compaction. The marker is entry-level session
 	 *  metadata (not a message field) so strict message types stay intact. */
@@ -20961,10 +20961,9 @@ export class SessionManager {
 		if (
 			message.role === "assistant" &&
 			Array.isArray(message.content) &&
-			message.content.some(block => block?.type === "toolCall") &&
-			endsAuditReply(message)
+			message.content.some(block => block?.type === "toolCall")
 		) {
-			entry.assistantReplyComplete = true;
+			entry.assistantReplyComplete = isAssistantReplyCompleteForStorage(message);
 		}
 		const priorEntryId = getSessionMessageEntryId(message);
 		associateSessionMessageEntryId(message, entry.id);
