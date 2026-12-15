@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { startupProjectEnvSnapshot } from "@gajae-code/utils/env";
 import { exportedEnvValue } from "@gajae-code/utils/exported-env";
 import { gjcChildInheritedEnv } from "@gajae-code/utils/shell-config";
 import type { ResolvedTmuxBinary } from "./psmux-detect";
@@ -79,8 +80,26 @@ export function tmuxSocketFlags(env: NodeJS.ProcessEnv | undefined): string[] {
  */
 export function tmuxServerEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 	const inherited: NodeJS.ProcessEnv = gjcChildInheritedEnv(env);
+	// The broker keeps PATH for executable lookup. A tmux server outlives this project;
+	// resolve its launch commands separately instead of retaining a dotenv-only PATH.
+	const exportedPath = exportedEnvValue("PATH");
+	for (const name of Object.keys(inherited)) {
+		if ((process.platform === "win32" ? name.toUpperCase() : name) !== "PATH") continue;
+		if (exportedPath === null) {
+			const project = startupProjectEnvSnapshot();
+			if (project.values.PATH === undefined && !project.dynamic.has("PATH")) continue;
+		}
+		if (exportedPath?.trim()) inherited[name] = exportedPath;
+		else delete inherited[name];
+	}
 	for (const name of ["TMUX", "TMUX_TMPDIR"]) if (env[name] !== undefined) inherited[name] = env[name];
 	return inherited;
+}
+
+/** Resolve before Bun or the pane shell switches to the server's environment. */
+export function tmuxLaunchExecutable(command: string, env: NodeJS.ProcessEnv, server: NodeJS.ProcessEnv): string {
+	if (!env.PATH || env.PATH === server.PATH || path.isAbsolute(command)) return command;
+	return Bun.which(command, { PATH: env.PATH }) ?? command;
 }
 
 /**

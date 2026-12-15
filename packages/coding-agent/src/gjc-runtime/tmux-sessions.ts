@@ -69,6 +69,7 @@ import {
 	resolveGjcTmuxCommand,
 	resolveGjcTmuxProviderContext,
 	tmuxClientFlags,
+	tmuxLaunchExecutable,
 	tmuxPaneModeEnvironment,
 	tmuxServerEnvironment,
 	tmuxSocketFlags,
@@ -876,14 +877,16 @@ export function createGjcTmuxSession(
 	const serverEnv = launch ? executionEnv : { ...tmuxServerEnvironment(identityEnv), ...managedEnvironment };
 	const shellQuote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
 	const supervisorArgv = options.supervisorArgvForTest ?? managedOwnerSupervisorArgv(platform);
+	const invocation = launch
+		? managedOwnerSupervisorInvocation(supervisorArgv, launch.argv)
+		: [tmuxLaunchExecutable("gjc", executionEnv, serverEnv)];
 	const command =
 		platform === "win32"
 			? buildWindowsPowerShellInnerCommand({
-					command: launch ? managedOwnerSupervisorInvocation(supervisorArgv, launch.argv) : ["gjc"],
+					command: invocation,
 					environment: childEnvironment,
 				})
 			: (() => {
-					const invocation = launch ? managedOwnerSupervisorInvocation(supervisorArgv, launch.argv) : ["gjc"];
 					// The pane process must stay the exact supervisor; never let the CLI malloc
 					// guard re-exec it below the pane PID.
 					const unsetArgs = launch && platform === "darwin" ? `${macOSMallocEnvUnsetArgs().join(" ")} ` : "";
@@ -894,7 +897,7 @@ export function createGjcTmuxSession(
 						.join(" ")} ${invocation.map(shellQuote).join(" ")}`;
 				})();
 	const tmuxArgv = [
-		tmuxCommand,
+		tmuxLaunchExecutable(tmuxCommand, executionEnv, serverEnv),
 		...tmuxClientFlags(provider.kind !== "native-tmux", executionEnv),
 		...buildTmuxProviderCommand(provider, "new-session", [
 			"-d",

@@ -41,7 +41,7 @@ if (args[0] === MANAGED_OWNER_SUPERVISOR_ARG) {
 } else if (args[0] === "session") {
 	createGjcTmuxSession();
 } else if (args[0] === "scope") {
-	const print = [process.execPath, "--no-env-file", "-e", "console.log(JSON.stringify(process.env))"];
+	const print = [args[1] ?? process.execPath, "--no-env-file", "-e", "console.log(JSON.stringify(process.env))"];
 	process.stdout.write(spawnTmuxServerCommand(print).stdout);
 } else if (args[0] === "record") {
 	const environments: Record<string, TmuxSpawnOptions["env"]> = {};

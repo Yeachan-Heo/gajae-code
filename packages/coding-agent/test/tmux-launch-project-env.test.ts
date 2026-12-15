@@ -43,6 +43,22 @@ afterEach(async () => {
 });
 
 describe.skipIf(process.platform === "win32")("the environment of a command that can start a tmux server", () => {
+	it.each(["record", "scope"])("uses a project-only PATH for lookup but not inheritance (%s)", async mode => {
+		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-path-")));
+		roots.push(root);
+		await fs.writeFile(path.join(root, ".env"), dotenv({ PATH: root }));
+		await fs.symlink(process.execPath, path.join(root, "probe-bun"));
+		for (const PATH of [undefined, ""]) {
+			const proc = Bun.spawnSync([process.execPath, PROBE, mode, "probe-bun"], {
+				cwd: root,
+				env: { HOME: root, PATH },
+			});
+			if (proc.exitCode !== 0) throw new Error(proc.stderr.toString());
+			const seen = JSON.parse(proc.stdout.toString().trim().split("\n").at(-1) ?? "") as Env;
+			expect(seen.PATH).toBeUndefined();
+		}
+	}, 60_000);
+
 	it.each(["record", "scope"])("leaves out what .env files set (%s)", async mode => {
 		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-tl-")));
 		roots.push(root);
@@ -174,6 +190,7 @@ describe.skipIf(!tmux || !tmuxCanStart)("the tmux server that a terminal gjc sta
 		};
 		const server = (serverEnv: Env = env): Env => {
 			const result = Bun.spawnSync([tmux!, "show-environment", "-g"], { cwd: "/", env: serverEnv });
+			if (result.exitCode !== 0) throw new Error(result.stderr.toString());
 			const entries = result.stdout.toString().split("\n");
 			return Object.fromEntries(entries.filter(line => line.includes("=")).map(line => line.split(/=(.*)/s)));
 		};
@@ -184,6 +201,23 @@ describe.skipIf(!tmux || !tmuxCanStart)("the tmux server that a terminal gjc sta
 		["gjc --tmux", ["launch", "--tmux"]],
 		["gjc session create", ["session"]],
 	] as const;
+	it.each([
+		"missing",
+		"empty",
+	] as const)("creates a session using the project's PATH without giving it to the server (%s shell PATH)", async shellPath => {
+		const { env, project, root, server, start } = await setup();
+		// Only the project's .env supplies the directory containing both tmux and gjc.
+		const projectPath = path.join(root, "bin");
+		const cwd = await project("a", { PATH: projectPath, PROBE_PROJECT: "a" });
+		// Finish repository setup before removing PATH from this isolated child's environment.
+		if (shellPath === "missing") delete env.PATH;
+		else env.PATH = "";
+
+		const seen = await start(cwd, ["session"]);
+		expect(seen.cwd).toBe(cwd);
+		expect(seen.loaded.PROBE_PROJECT).toBe("a");
+		expect(server().PATH ?? "").not.toContain(projectPath);
+	}, 60_000);
 	it.each(commands)(
 		"does not keep the project's .env after %s",
 		async (_label, args) => {

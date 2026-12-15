@@ -65,6 +65,7 @@ import {
 	resolveGjcTmuxBinary,
 	resolveGjcTmuxCommand,
 	resolveGjcTmuxProviderContext,
+	tmuxLaunchExecutable,
 	tmuxPaneModeEnvironment,
 	tmuxServerEnvironment,
 } from "./tmux-common";
@@ -1502,7 +1503,7 @@ function createIsolatedTmuxSession(
 			cwd: plan.cwd,
 			state_dir: stateDir,
 			socket_key: plan.tmuxCommand,
-			tmux_argv: [plan.tmuxCommand, ...plan.newSessionArgs],
+			tmux_argv: [tmuxLaunchExecutable(plan.tmuxCommand, process.env, options.env), ...plan.newSessionArgs],
 		},
 		probe,
 	);
@@ -1679,7 +1680,8 @@ export function launchDefaultTmuxIfNeeded(context: TmuxLaunchContext): boolean {
 			assertAuthority(authority);
 		}
 	};
-	const creationSpawn = plan.authority ? spawnSync : rawSpawnSync;
+	const creationSpawn: TmuxSpawnSync = (command, args, options) =>
+		(plan.authority ? spawnSync : rawSpawnSync)(tmuxLaunchExecutable(command, env, options.env), args, options);
 	const spawnEnv = { ...tmuxLaunchIdentityEnv(env, plan.cwd) };
 	dropProjectSuppliedHerdrBinPath(spawnEnv);
 	dropProjectSuppliedSessionOwnershipOverride(spawnEnv, startupProjectEnvSnapshot());
