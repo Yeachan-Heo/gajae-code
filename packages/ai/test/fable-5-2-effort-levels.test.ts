@@ -46,11 +46,24 @@ describe("Fable 5.2 reasoning contract", () => {
 		expect(payload.output_config).toEqual({ effort: "max" });
 	});
 
-	it("marks Fable 5.2 thinking as always on, across providers and dated ids, but not earlier Fable", () => {
-		expect(isAnthropicThinkingAlwaysOn("claude-fable-5-2")).toBe(true);
-		expect(isAnthropicThinkingAlwaysOn("claude-fable-5-2-20261109")).toBe(true);
-		expect(isAnthropicThinkingAlwaysOn("us.anthropic.claude-fable-5-2")).toBe(true);
-		expect(isAnthropicThinkingAlwaysOn("claude-fable-5-1")).toBe(false);
-		expect(isAnthropicThinkingAlwaysOn("claude-opus-4-7")).toBe(false);
+	it("marks Fable 5.2 thinking as always on across providers and dated ids, but not earlier Fable", () => {
+		const model = directFable52();
+		expect(isAnthropicThinkingAlwaysOn({ ...model, id: "claude-fable-5-2" })).toBe(true);
+		expect(isAnthropicThinkingAlwaysOn({ ...model, id: "claude-fable-5-2-20261109" })).toBe(true);
+		expect(isAnthropicThinkingAlwaysOn({ ...model, id: "us.anthropic.claude-fable-5-2" })).toBe(true);
+		expect(isAnthropicThinkingAlwaysOn({ ...model, id: "claude-fable-5-1" })).toBe(false);
+		expect(isAnthropicThinkingAlwaysOn({ ...model, id: "claude-opus-4-7" })).toBe(false);
+	});
+
+	it("scopes MiniMax M4's always-on contract to the first-party Anthropic endpoint", () => {
+		const model = getBundledModel<"anthropic-messages">("minimax", "MiniMax-M4[1m]");
+		expect(isAnthropicThinkingAlwaysOn(model)).toBe(true);
+		expect(
+			isAnthropicThinkingAlwaysOn({
+				...model,
+				provider: "custom" as Model["provider"],
+				baseUrl: "https://proxy.test/anthropic",
+			}),
+		).toBe(false);
 	});
 });

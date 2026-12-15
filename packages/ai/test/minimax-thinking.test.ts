@@ -6,6 +6,7 @@ import {
 	enrichModelThinking,
 	getMiniMaxThinkingMode,
 	getSupportedEfforts,
+	isMiniMaxM4AnthropicModel,
 	modelSupportsReasoningControl,
 	refreshModelThinking,
 } from "../src/model-thinking";
@@ -15,6 +16,7 @@ import { streamAnthropic } from "../src/providers/anthropic";
 import { streamOpenAICompletions } from "../src/providers/openai-completions";
 import { streamSimple } from "../src/stream";
 import type { Context, Model, SimpleStreamOptions } from "../src/types";
+import { resolveToolChoice } from "../src/utils/tool-choice-capability";
 import { createAbortedSignal } from "./helpers";
 import { createSseResponse } from "./openai-tool-choice-test-helpers";
 
@@ -155,6 +157,19 @@ describe("MiniMax canonical model catalog", () => {
 		expect(model.cost).toEqual({ input: 0.8, output: 3.1, cacheRead: 0.05, cacheWrite: 0 });
 		expect(modelSupportsReasoningControl(model)).toBe(true);
 		expect(getSupportedEfforts(model)).toEqual([Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max]);
+		expect(model.compat?.toolChoiceSupport).toBe("auto");
+		expect(resolveToolChoice(model, { type: "tool", name: "todo_write" })).toMatchObject({
+			requestedLevel: "named",
+			resolvedLevel: "auto",
+			degraded: true,
+		});
+		expect(
+			isMiniMaxM4AnthropicModel({
+				...model,
+				provider: "custom-proxy" as Model["provider"],
+				baseUrl: "https://proxy.invalid/anthropic",
+			}),
+		).toBe(false);
 	});
 
 	it("does not widen unrelated MiniMax catalog aliases", () => {
@@ -224,6 +239,43 @@ async function capturePayload(model: Model, options: SimpleStreamOptions): Promi
 }
 
 describe("MiniMax native thinking capabilities", () => {
+	it("defaults omitted M4 reasoning to max and uses the model output limit", async () => {
+		const model = getBundledModel("minimax", "MiniMax-M4[1m]");
+		const payload = await capturePayload(model, {});
+
+		expect(payload.model).toBe("MiniMax-M4");
+		expect(payload.thinking).toEqual({ type: "adaptive" });
+		expect(payload.output_config).toEqual({ effort: Effort.Max });
+		expect(payload.max_tokens).toBe(256_000);
+	});
+
+	it("maps Off to low effort and omits unsupported top_p", async () => {
+		const model = getBundledModel("minimax", "MiniMax-M4[1m]");
+		const payload = await capturePayload(model, { disableReasoning: true, topP: 0.9 });
+
+		expect(payload.thinking).toEqual({ type: "adaptive" });
+		expect(payload.output_config).toEqual({ effort: Effort.Low });
+		expect(payload.top_p).toBeUndefined();
+	});
+
+	it("rejects forced M4 tool choice before sending a request", async () => {
+		const model = getBundledModel<"anthropic-messages">("minimax", "MiniMax-M4[1m]");
+		let createCalls = 0;
+		const client = {
+			messages: {
+				create: () => {
+					createCalls += 1;
+					throw new Error("unsupported choice must not be sent");
+				},
+			},
+		} as never;
+
+		const result = await streamAnthropic(model, context, { client, toolChoice: "any" }).result();
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain("only automatic tool choice");
+		expect(createCalls).toBe(0);
+	});
+
 	it("sends the Messages model ID and adaptive effort for MiniMax-M4[1m]", async () => {
 		const model = getBundledModel("minimax", "MiniMax-M4[1m]");
 		for (const reasoning of [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max]) {

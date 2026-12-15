@@ -624,10 +624,35 @@ export function requiresAnthropicThinkingDisableWhenOff(modelId: string): boolea
  * `type: "disabled"`, so a user-facing Off choice cannot be honored. Selectors must not
  * offer Off for these models; requests keep omitting the provider-rejected field.
  */
-export function isAnthropicThinkingAlwaysOn(modelId: string): boolean {
-	if (modelId === "MiniMax-M4[1m]" || modelId === "MiniMax-M4") return true;
-	const parsed = parseAnthropicModel(getCanonicalModelId(modelId));
+export function isAnthropicThinkingAlwaysOn(model: ApiModel<Api>): boolean {
+	if (isMiniMaxM4AnthropicModel(model)) return true;
+	const parsed = parseAnthropicModel(getCanonicalModelId(model.id));
 	return parsed?.kind === "fable" && semverGte(parsed.version, "5.2");
+}
+
+/** Whether a model is MiniMax M4 on its first-party Anthropic-compatible route. */
+export function isMiniMaxM4AnthropicModel(model: ApiModel<Api>): boolean {
+	if (
+		(model.id !== "MiniMax-M4[1m]" && model.id !== "MiniMax-M4") ||
+		model.api !== "anthropic-messages" ||
+		model.provider !== "minimax"
+	) {
+		return false;
+	}
+	try {
+		const endpoint = new URL(model.baseUrl);
+		const path = endpoint.pathname.replace(/\/+$/, "");
+		return (
+			endpoint.origin === "https://api.minimax.io" &&
+			(path === "/anthropic" || path === "/anthropic/v1") &&
+			!endpoint.username &&
+			!endpoint.password &&
+			!endpoint.search &&
+			!endpoint.hash
+		);
+	} catch {
+		return false;
+	}
 }
 
 function isAnthropicFableModel(modelId: string): boolean {
@@ -868,15 +893,16 @@ function applyGeneratedModelPolicy(model: ApiModel<Api>, parsedModel: ParsedMode
 		model.provider === "minimax-code-cn";
 	if (
 		((model.id === "MiniMax-M3" || model.id === "MiniMax-M3[1m]") && isFirstPartyMiniMaxRoute) ||
-		(model.id === "MiniMax-M4[1m]" && model.provider === "minimax")
+		isMiniMaxM4AnthropicModel(model)
 	) {
 		model.contextWindow = 1_000_000;
 	}
-	if (model.provider === "minimax" && model.id === "MiniMax-M4[1m]") {
+	if (isMiniMaxM4AnthropicModel(model)) {
 		model.maxTokens = 256_000;
 		model.cost = { input: 0.8, output: 3.1, cacheRead: 0.05, cacheWrite: 0 };
 		model.reasoning = true;
 		model.input = ["text", "image"];
+		model.compat = { ...model.compat, toolChoiceSupport: "auto" };
 		model.thinking = {
 			mode: "anthropic-adaptive",
 			minLevel: Effort.Low,

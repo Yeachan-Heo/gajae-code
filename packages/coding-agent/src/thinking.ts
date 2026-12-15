@@ -57,7 +57,7 @@ export function toReasoningEffort(level: ThinkingLevel | undefined): Effort | un
  * thinking is omitted and reject an explicit disable, so Off would be shown but not applied.
  */
 export function modelSupportsThinkingOff(model: Model | undefined): boolean {
-	return model === undefined || !isAnthropicThinkingAlwaysOn(model.id);
+	return model === undefined || !isAnthropicThinkingAlwaysOn(model);
 }
 
 /** Lowest real effort of an always-on model, which is what an Off request resolves to. */

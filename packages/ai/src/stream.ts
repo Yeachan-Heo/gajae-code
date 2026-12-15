@@ -28,9 +28,10 @@ function markManagedAttemptValidated<T extends object>(options: T): T {
 }
 
 import { CustomApiRegistry, resolveCustomApi } from "./api-registry";
-import type { Effort } from "./model-thinking";
 import {
+	Effort,
 	getMiniMaxThinkingMode,
+	isMiniMaxM4AnthropicModel,
 	mapEffortToAnthropicAdaptiveEffort,
 	mapEffortToGoogleThinkingLevel,
 	requireSupportedEffort,
@@ -1335,6 +1336,7 @@ function mapOptionsForApi<TApi extends Api>(
 	switch (model.api) {
 		case "anthropic-messages": {
 			const miniMaxMode = getMiniMaxThinkingMode(model);
+			const miniMaxM4 = isMiniMaxM4AnthropicModel(model);
 			if (miniMaxMode) {
 				return castApi<"anthropic-messages">({
 					...base,
@@ -1345,7 +1347,13 @@ function mapOptionsForApi<TApi extends Api>(
 				});
 			}
 			// Explicitly disable thinking when reasoning is not specified or model doesn't support it
-			const reasoning = options?.disableReasoning ? undefined : options?.reasoning;
+			const reasoning = miniMaxM4
+				? options?.disableReasoning
+					? model.thinking?.minLevel
+					: (options?.reasoning ?? model.thinking?.defaultLevel ?? Effort.Max)
+				: options?.disableReasoning
+					? undefined
+					: options?.reasoning;
 			if (!reasoning || !model.reasoning) {
 				return castApi<"anthropic-messages">({
 					...base,

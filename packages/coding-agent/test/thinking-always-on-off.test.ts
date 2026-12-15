@@ -26,6 +26,14 @@ describe("Off on always-on models", () => {
 		expect(clampExplicitThinkingLevelForModel(model, ThinkingLevel.Off)).toBe(Effort.Low);
 	});
 
+	it("does not apply the MiniMax always-on rule to a custom model with the same ID", () => {
+		const minimax = bundled("minimax", "MiniMax-M4[1m]");
+		const custom = { ...minimax, provider: "anthropic" as const, baseUrl: "https://gateway.invalid/anthropic" };
+
+		expect(modelSupportsThinkingOff(custom)).toBe(true);
+		expect(resolveThinkingLevelForModel(custom, ThinkingLevel.Off)).toBe(ThinkingLevel.Off);
+	});
+
 	it("does not offer Off for Fable 5.2 but keeps it for models that honor it", () => {
 		expect(modelSupportsThinkingOff(fable52)).toBe(false);
 		expect(modelSupportsThinkingOff(fable51)).toBe(true);
