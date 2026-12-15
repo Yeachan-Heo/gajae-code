@@ -2144,15 +2144,14 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 								: SessionManager.inMemory(worktree ?? cwd);
 			openedSessionManager = sessionManager;
 			if (options.parentFilesystemRoot) {
+				const sessionCwd = sessionManager.getCwd();
 				if (
-					resolveEquivalentPath(sessionManager.cwd) !== resolveEquivalentPath(childCwd) ||
-					(await directoryEscapesWorkspace(options.parentFilesystemRoot, sessionManager.cwd))
+					resolveEquivalentPath(sessionCwd) !== resolveEquivalentPath(childCwd) ||
+					(await directoryEscapesWorkspace(options.parentFilesystemRoot, sessionCwd))
 				) {
 					await sessionManager.close().catch(() => {});
 					if (openedSessionManager === sessionManager) openedSessionManager = null;
-					throw new Error(
-						`Task session root ${sessionManager.cwd} does not match the confined child cwd (${childCwd}).`,
-					);
+					throw new Error(`Task session root ${sessionCwd} does not match the confined child cwd (${childCwd}).`);
 				}
 				// Managed, explicit, and staged opens already carry the scope; only an
 				// in-memory manager still needs it, and confineToCwd() rejects a
