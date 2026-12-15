@@ -31,6 +31,7 @@ import { SubagentTool } from "@gajae-code/coding-agent/tools/subagent";
 import { Snowflake } from "@gajae-code/utils";
 import { waitForCondition } from "../../utils/test/helpers/wait-for";
 import { AsyncJobManager } from "../src/async";
+import { continueWithAudit } from "../src/fresh-audit/continue";
 import { __sessionStateSidecarTestHooks } from "../src/gjc-runtime/session-state-sidecar";
 import { createTempDirRegistry, reapStaleTempDirs, sweepAfterSettle } from "./helpers/temp-dir-registry";
 
@@ -525,7 +526,10 @@ describe("terminal abort registers a turn scope so left-running owned work class
 		expect(classifyOwnedCompletion(secondJob.id, secondJob.generation)).toBeUndefined();
 	}, 20_000);
 
-	it("consecutive normal turns get distinct lineage epochs; owned abort of turn B never captures turn A's job", async () => {
+	it.each([
+		false,
+		true,
+	])("consecutive turns get distinct lineage epochs; owned abort of turn B never captures turn A's job (audit: %s)", async audit => {
 		// Turn A completes normally (no abort), leaving a registered job.
 		scriptedResponses = [bashCall("sleep 30", "call-distinct-a", true), stopReply("ok")];
 		await session.prompt("first turn");
@@ -536,7 +540,8 @@ describe("terminal abort registers a turn scope so left-running owned work class
 		// otherwise both turns share (lineageIdHash, epoch) and turn A's job
 		// would look owned by turn B (review thread P1).
 		scriptedResponses = [bashCall("sleep 30", "call-distinct-b", true), stopReply("ok")];
-		await session.prompt("second turn");
+		if (audit) await continueWithAudit(session, "fresh-audit-shared", "Review the audit", () => false);
+		else await session.prompt("second turn");
 		await waitFor(() => manager.getAllJobs().length >= 2, "second job registered");
 		const jobB = manager.getAllJobs().find(job => job.id !== jobA.id)!;
 

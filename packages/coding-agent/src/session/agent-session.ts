@@ -384,7 +384,7 @@ import {
 	type SkillWarning,
 } from "../extensibility/skills";
 import { expandSlashCommand, type FileSlashCommand } from "../extensibility/slash-commands";
-import { isPendingAudit, pendingAuditForCompaction } from "../fresh-audit/continue";
+import { auditShareAppended, bindAuditTurn, isPendingAudit, pendingAuditForCompaction } from "../fresh-audit/continue";
 import { FRESH_AUDIT_RESTART_MESSAGE_TYPE } from "../fresh-audit/evidence";
 import { isRestartSeedMessage } from "../fresh-audit/seed-provenance";
 import {
@@ -3534,6 +3534,7 @@ interface SessionRecapSnapshot extends SessionRecapTurn {
 
 /** Delivery options of {@link AgentSession.sendCustomMessage}. */
 interface SendCustomMessageOptions {
+	[auditShareAppended]?: (id: string | undefined) => void;
 	skillWait?: SkillSelectionWait;
 	expectedPromptHandle?: string;
 	triggerTurn?: boolean;
@@ -17684,7 +17685,12 @@ export class AgentSession {
 			// A queued microtask can abort after the helper's final check but before
 			// this continuation resumes. Keep this check adjacent to run admission.
 			this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
-			if (audit && !pendingAuditForCompaction(this)) throw promptPreflightCancelledError();
+			if (audit) {
+				if (!pendingAuditForCompaction(this) || this.agent.state.isStreaming || this.#livePromptsInFlight() > 1)
+					throw promptPreflightCancelledError();
+				this.#resumeFromOwnedCompletion();
+				bindAuditTurn(this);
+			}
 			await this.agent.continue({
 				...this.#managedFallbackPromptOptions(),
 				onRunAccepted: (handle: AttemptRunHandle) => {
@@ -21871,7 +21877,7 @@ export class AgentSession {
 				return;
 			}
 			this.agent.appendMessage(appMessage);
-			await this.#appendCustomMessageEntry(
+			const entryId = await this.#appendCustomMessageEntry(
 				message.customType,
 				message.content,
 				message.display,
@@ -21880,6 +21886,7 @@ export class AgentSession {
 				getSessionMessageObservationId(appMessage),
 				this.#explicitUserSkillMessages.has(appMessage),
 			);
+			options[auditShareAppended]?.(entryId);
 
 			return;
 		}

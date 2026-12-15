@@ -11,12 +11,20 @@ import {
 interface Review {
 	identity: FreshAuditTransitionIdentity;
 	generation: number;
+	branchGeneration: number;
 	entryId?: string;
 	stopped: () => boolean;
 	customType: string;
 	content: string;
 }
 const pending = new WeakMap<AgentSession, Review>();
+export const auditShareAppended = Symbol("audit-share-appended");
+
+/** Rebind only the already admitted selection, synchronously with minting its new root. */
+export function bindAuditTurn(session: AgentSession): void {
+	const review = pending.get(session);
+	if (review) review.generation = session.transcriptPromptGeneration;
+}
 
 export async function continueWithAudit(
 	session: AgentSession,
@@ -27,6 +35,7 @@ export async function continueWithAudit(
 	const review: Review = {
 		identity: captureFreshAuditTransitionIdentity(session.sessionManager),
 		generation: session.transcriptPromptGeneration,
+		branchGeneration: session.sessionManager.getBranchGeneration(),
 		customType,
 		content: markdown,
 		stopped,
@@ -36,15 +45,14 @@ export async function continueWithAudit(
 	try {
 		await session.sendCustomMessage(
 			{ customType, content: markdown, display: true, attribution: "user" },
-			{ deliverAs: "nextTurn" },
+			{
+				deliverAs: "nextTurn",
+				[auditShareAppended]: id => {
+					if (id && session.sessionManager.getLeafId() === id) review.entryId = id;
+				},
+			},
 		);
 		await session.sessionManager.flush();
-		const share = session.sessionManager
-			.getBranch()
-			.findLast(
-				entry => entry.type === "custom_message" && entry.customType === customType && entry.content === markdown,
-			);
-		review.entryId = share?.id;
 		if (session.isStreaming || !pendingAuditForCompaction(session))
 			throw new Error("The shared audit is no longer the current turn.");
 		await session.continuePersistedHistory();
@@ -72,7 +80,8 @@ export function pendingAuditForCompaction(session: AgentSession): AgentMessage |
 		review.stopped() ||
 		session.transcriptPromptGeneration !== review.generation ||
 		!matchesFreshAuditTransitionIdentity(session.sessionManager, review.identity) ||
-		!session.sessionManager.getBranch().some(entry => entry.id === review.entryId)
+		// The receipt was the leaf at append. Only appending descendants preserves this generation.
+		session.sessionManager.getBranchGeneration() !== review.branchGeneration
 	)
 		return;
 	const messages = session.messages;

@@ -26,6 +26,7 @@ import {
 	renderFreshAuditMarkdown,
 	runFreshAudit,
 } from "../../src/fresh-audit/audit";
+import { continueWithAudit, pendingAuditForCompaction } from "../../src/fresh-audit/continue";
 import {
 	evidenceHashFromSections,
 	FRESH_AUDIT_ENTRY_TYPE,
@@ -3472,6 +3473,27 @@ describe("fresh-audit publication and sharing", () => {
 		const wire = JSON.stringify(mock.calls.at(-1)?.context.messages);
 		expect(wire).toContain(VERDICT.stop_condition!);
 		expect(wire).toContain(VERDICT.premise_assessment);
+	});
+
+	it("checks the exact shared audit without materializing branch payloads", async () => {
+		await submit();
+		const { session, sessionManager } = ctx;
+		const resume = vi.spyOn(session, "continuePersistedHistory").mockImplementationOnce(async () => {
+			expect(pendingAuditForCompaction(session)).toBeDefined();
+			sessionManager.invalidateBranchGeneration();
+			expect(pendingAuditForCompaction(session)).toBeUndefined();
+		});
+		const branch = vi.spyOn(sessionManager, "getBranch").mockImplementation(() => {
+			throw new Error("unexpected branch materialization");
+		});
+		try {
+			await continueWithAudit(session, FRESH_AUDIT_SHARED_MESSAGE_TYPE, "Review this audit", () => false);
+			expect(resume).toHaveBeenCalledTimes(1);
+			expect(branch).not.toHaveBeenCalled();
+		} finally {
+			branch.mockRestore();
+			resume.mockRestore();
+		}
 	});
 
 	it("restores the selected audit only until its first response when compaction discards the share", async () => {
