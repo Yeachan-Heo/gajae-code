@@ -4449,12 +4449,12 @@ export class AuthStorage {
 	 */
 	#hasConfiguredAuth(
 		storageProvider: string,
-		options?: Pick<AuthApiKeyOptions, "owner" | "baseUrl">,
+		options?: Pick<AuthApiKeyOptions, "owner" | "baseUrl"> & { configOverridePresent?: boolean },
 		selected?: AuthCredential,
 	): boolean {
 		const owner = options?.owner;
 		if (this.hasRuntimeApiKey(storageProvider)) return true;
-		if (this.#hasConfigOverride(storageProvider, owner)) return true;
+		if (options?.configOverridePresent ?? this.#hasConfigOverride(storageProvider, owner)) return true;
 		// Omitted means inventory; an explicitly unknown destination cannot use bound rows.
 		if (options && "baseUrl" in options) {
 			if (selected) return credentialMatchesOrigin(selected, options.baseUrl);
@@ -4464,7 +4464,7 @@ export class AuthStorage {
 				return true;
 		} else if (this.#getCredentialsForProvider(storageProvider).length > 0) return true;
 		if (getEnvApiKey(storageProvider)) return true;
-		if (this.#resolveFallback(storageProvider, owner)) return true;
+		if (options?.configOverridePresent ?? this.#resolveFallback(storageProvider, owner)) return true;
 		return false;
 	}
 
@@ -4486,7 +4486,14 @@ export class AuthStorage {
 		return false;
 	}
 
-	hasAuth(provider: string, sessionId?: string, options?: Pick<AuthApiKeyOptions, "owner" | "baseUrl">): boolean {
+	hasAuth(
+		provider: string,
+		sessionId?: string,
+		options?: Pick<AuthApiKeyOptions, "owner" | "baseUrl"> & {
+			/** Current override presence for passive reads, instead of the installed snapshot. */
+			configOverridePresent?: boolean;
+		},
+	): boolean {
 		const storageProvider = resolveOAuthStorageProvider(provider);
 		let selected: AuthCredential | undefined;
 		try {
@@ -4545,7 +4552,7 @@ export class AuthStorage {
 		provider: string,
 		options?: Pick<AuthApiKeyOptions, "owner" | "credentialSelector" | "baseUrl"> & {
 			sessionId?: string;
-			/** Current env-backed override presence for passive reads, instead of the installed snapshot. */
+			/** Current override presence for passive reads, instead of the installed snapshot. */
 			configOverridePresent?: boolean;
 		},
 	): boolean {
