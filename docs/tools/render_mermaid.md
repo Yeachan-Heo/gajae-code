@@ -53,8 +53,8 @@ No image path, SVG, PNG, or binary payload is returned. Stored artifacts are pla
 ## Modes / Variants
 - Default render: Unicode box-drawing output when `config.useAscii` is omitted or false.
 - ASCII render: plain ASCII output when `config.useAscii` is true.
-- Persistent-session path: artifact text is written when `allocateOutputArtifact()` returns a path.
-- Ephemeral-session path: no artifact is written; the inline text result is still returned.
+- Pathname-backed artifact directory: artifact text is written when `allocateOutputArtifact()` returns a path and an id.
+- Managed artifact store or ephemeral session: no path is returned, so no artifact is written or cited; the inline text result is still returned.
 
 ## Side Effects
 - Filesystem
@@ -62,7 +62,7 @@ No image path, SVG, PNG, or binary payload is returned. Stored artifacts are pla
   - Artifact filename format is `<id>.render_mermaid.log`.
 - Session state (transcript, memory, jobs, checkpoints, registries)
   - Consumes the session artifact allocator hook.
-  - Returns `details.artifactId` for the tool result.
+  - Returns `details.artifactId` only for an artifact it wrote.
 
 ## Limits & Caps
 - No tool-local timeout, retry, truncation, or streaming path.
@@ -73,7 +73,7 @@ No image path, SVG, PNG, or binary payload is returned. Stored artifacts are pla
 ## Errors
 - `renderMermaidAscii()` is not wrapped in a local `try/catch`; renderer exceptions propagate out of `execute()`.
 - Invalid Mermaid syntax therefore fails the tool call rather than returning partial output.
-- Artifact allocation failures inside the SDK hook are swallowed there and converted to `{}` in `packages/coding-agent/src/sdk/session.ts`; rendering still succeeds, just without a saved artifact.
+- Artifact allocation failures propagate from the SDK hook in `packages/coding-agent/src/sdk/session.ts` and fail the call.
 - Artifact write failures from `Bun.write()` are not caught in the tool and will fail the call.
 
 ## Notes

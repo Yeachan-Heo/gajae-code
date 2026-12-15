@@ -111,9 +111,8 @@ export function parseShellEnvFile(filePath: string): Record<string, string> {
  * Allows values to be quoted with single or double quotes.
  * Returns an object of key-value pairs.
  *
- * This is the parse GJC installs values from, so the trust guards cover it. What
- * Bun's own loader reads from the same file can differ and is covered separately
- * by `bunDeclarations`. Accepted here: `export KEY=value`,
+ * This is the parse GJC installs the user's own values from. For a project's files,
+ * `readProjectEnv` prefers what Bun reads. Accepted here: `export KEY=value`,
  * whitespace around `=` or `:`, and `#` comments after unquoted values, including
  * a backslash before `#` (quotes keep their `#`). Values that Bun would expand
  * (`$VAR`, `${VAR}`, backticks,
@@ -153,6 +152,45 @@ export function parseEnvFileContent(content: string): Record<string, string> {
 	}
 
 	return result;
+}
+
+/**
+ * Bun's reading of a directory's dotenv files over the line parser's. A name that Bun does not
+ * find, such as `KEY:value`, or leaves empty keeps the line parser's value, because `env.ts`
+ * fills it after Bun's autoload too.
+ */
+function mergeReadings<T>(line: Map<string, T>, bun: Map<string, T>, text: (entry: T) => string): Map<string, T> {
+	const merged = new Map(line);
+	for (const [name, entry] of bun) if (text(entry) || !line.has(name)) merged.set(name, entry);
+	return merged;
+}
+
+/**
+ * What GJC installs from the project dotenv `files` in `dir`, later files winning. The values are
+ * those of Bun's own loader, so that they are the same in a process that Bun does not load the
+ * files for (`--no-env-file`, a compiled binary). That includes `\n` in double quotes and values
+ * that span lines. `$` is left for the caller to expand. With `--no-env-file`, the files that
+ * Bun would have loaded come on top, as they can be others than `files`.
+ */
+export function readProjectEnv(dir: string, files: string[]): Map<string, string> {
+	const read = (names: string[]) => {
+		const line = new Map<string, string>();
+		const bun = new Map<string, string>();
+		for (const file of names) {
+			const { content } = readEnvFile(path.join(dir, file));
+			if (content === undefined) continue;
+			for (const [name, value] of Object.entries(parseEnvFileContent(content)))
+				line.set(canonicalEnvKey(name), value);
+			for (const [name, value = ""] of Object.entries(parseEnv(content))) {
+				if (isValidEnvName(name) && isSafeEnvValue(value)) bun.set(canonicalEnvKey(name), value);
+			}
+		}
+		return { line, bun };
+	};
+	const { line, bun } = read(files);
+	const merged = mergeReadings(line, bun, value => value);
+	if (skippedAutoloadMode === undefined) return merged;
+	return mergeReadings(merged, read(projectEnvLayerFiles(skippedAutoloadMode)).bun, value => value);
 }
 
 /**
@@ -377,7 +415,7 @@ function bunDeclarations(content: string): Map<string, ProjectDeclaration> {
 	return declared;
 }
 
-/** Declarations as `env.ts` reads them when it installs a project dotenv value itself. */
+/** Declarations as the line parser reads them, from which earlier versions installed project values. */
 function lineDeclarations(content: string): Map<string, ProjectDeclaration> {
 	const declared = new Map<string, ProjectDeclaration>();
 	const quoted = quotedDeclarationKeys(content);
@@ -406,8 +444,16 @@ interface DotenvLayers {
 
 // Taken before `env.ts` installs dotenv values, any of which can assign these names afterward.
 // Through `Bun.env`: `bun build --compile` replaces `process.env.BUN_ENV` with a constant.
-const startupBunEnv = Bun.env.BUN_ENV;
+export const startupBunEnv = Bun.env.BUN_ENV;
 const startupNodeEnv = process.env.NODE_ENV;
+
+/**
+ * The mode whose files Bun left out in a process started with `--no-env-file`, as in some tmux
+ * panes. GJC installs them there. A compiled GJC has no autoload to stand in for.
+ */
+const skippedAutoloadMode = process.execArgv.includes("--no-env-file")
+	? bunDotenvMode(startupBunEnv, startupNodeEnv)
+	: undefined;
 
 /** Mode values `env.ts` installed from a user or agent dotenv, after every project layer was chosen. */
 const userInstalledModes = new Map<string, string>();
@@ -429,6 +475,76 @@ function selectingMode(name: "BUN_ENV" | "NODE_ENV", live: string | undefined): 
 }
 
 /**
+ * Names the checkout that `gjc --tmux --worktree` was launched from, for the gjc in the pane. That
+ * one starts in the worktree, which usually has no `.env`, and the tmux server does not carry the
+ * values. Only a path is passed, so no value appears on a command line or in the server.
+ */
+export const TMUX_LAUNCH_PROJECT_ENV = "GJC_TMUX_LAUNCH_PROJECT";
+
+/** The variable that tells a gjc started in `worktree` to read the `.env` of `launchDir` too. */
+export function tmuxLaunchProjectEnv(worktree: string, launchDir: string): Record<string, string> {
+	return { [TMUX_LAUNCH_PROJECT_ENV]: JSON.stringify([worktree, launchDir]) };
+}
+
+/** The worktree and the checkout it was launched from, if this process was started for that pair. */
+const launchProject = readLaunchProject();
+
+function readLaunchProject(): { worktree: string; launchDir: string } | undefined {
+	const raw = process.env[TMUX_LAUNCH_PROJECT_ENV];
+	if (raw === undefined) return undefined;
+	// A process started from here serves its own directory.
+	delete process.env[TMUX_LAUNCH_PROJECT_ENV];
+	try {
+		const cwd = process.cwd();
+		const [worktree, launchDir]: unknown[] = JSON.parse(raw);
+		if (typeof worktree !== "string" || typeof launchDir !== "string" || !path.isAbsolute(launchDir))
+			return undefined;
+		// Inherited past the pane, for example by a command that changes directory.
+		if (fs.realpathSync(worktree) !== fs.realpathSync(cwd)) return undefined;
+		if (anyDotenvDeclares(cwd, TMUX_LAUNCH_PROJECT_ENV)) return undefined;
+		return { worktree: cwd, launchDir };
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Whether a `.env` file of any mode in `dir` declares `name`. Only the launcher may set the variable.
+ * The supervisor in the pane and its child can differ in `NODE_ENV` and must get the same answer, or
+ * the child would take the values that the supervisor installed for exported ones.
+ */
+function anyDotenvDeclares(dir: string, name: string): boolean {
+	const key = canonicalEnvKey(name);
+	return fs
+		.readdirSync(dir)
+		.filter(file => /^\.env(\.|$)/i.test(file))
+		.some(file => {
+			// What cannot be read here was not loaded by Bun either.
+			const { content = "" } = readEnvFile(path.join(dir, file));
+			return bunDeclarations(content).has(key) || lineDeclarations(content).has(key);
+		});
+}
+
+/** The checkout whose `.env` applies to this process besides the one in its own directory. */
+export function launchProjectDir(): string | undefined {
+	return launchProject?.launchDir;
+}
+
+/** The directories whose `.env` files apply to `cwd`, lowest precedence first. */
+export function projectEnvDirs(cwd: string): string[] {
+	return launchProject && cwd === launchProject.worktree ? [cwd, launchProject.launchDir] : [cwd];
+}
+
+/** The sources of every directory that applies to `cwd`. What `env.ts` installs comes first, as it decides a tie. */
+function projectDotenvSources(cwd: string, maxFileBytes?: number): DotenvLayers[] {
+	const dirs = projectEnvDirs(cwd).reverse();
+	// One directory's `NODE_ENV` also selected the files of the other, in this process or in the
+	// supervisor that started it, so a directory's own declarations do not tell which modes applied.
+	const sources = dirs.map(dir => directoryDotenvSources(dir, maxFileBytes, dirs.length > 1));
+	return [...sources.flatMap(([installed]) => installed ?? []), ...sources.flatMap(([, ...others]) => others)];
+}
+
+/**
  * Every declaration set that may be the source of a project value in this process.
  *
  * A value can arrive through Bun's autoload or through `env.ts`, which read the
@@ -436,9 +552,10 @@ function selectingMode(name: "BUN_ENV" | "NODE_ENV", live: string | undefined): 
  * layer has assigned `NODE_ENV` or `BUN_ENV`, so a mode variable the project
  * itself declares may have been unset at that point. A mode that only a user or
  * agent dotenv installed came too late to choose any. The first entry is what
- * `env.ts` loads for the current `NODE_ENV`.
+ * `env.ts` installs for the current `NODE_ENV`, see `readProjectEnv`. `modeMayDiffer`
+ * counts the unset mode as possible also where `cwd` declares no mode variable.
  */
-function projectDotenvSources(cwd: string, maxFileBytes?: number): DotenvLayers[] {
+function directoryDotenvSources(cwd: string, maxFileBytes?: number, modeMayDiffer = false): DotenvLayers[] {
 	const files = new Map<string, Record<"bun" | "line", DotenvLayers>>();
 	const readFile = (file: string): Record<"bun" | "line", DotenvLayers> => {
 		let parsed = files.get(file);
@@ -459,6 +576,16 @@ function projectDotenvSources(cwd: string, maxFileBytes?: number): DotenvLayers[
 			incomplete: layers.some(layer => layer.incomplete),
 		};
 	};
+	const loadInstalled = (nodeEnv: string | undefined): DotenvLayers => {
+		const line = load("line", nodeEnv);
+		const declared = mergeReadings(line.declared, load("bun", nodeEnv).declared, ({ value }) => value);
+		if (skippedAutoloadMode === undefined) return { declared, incomplete: line.incomplete };
+		const skipped = load("bun", skippedAutoloadMode);
+		return {
+			declared: mergeReadings(declared, skipped.declared, ({ value }) => value),
+			incomplete: line.incomplete || skipped.incomplete,
+		};
+	};
 	const liveBunEnv = selectingMode("BUN_ENV", Bun.env.BUN_ENV);
 	const liveNodeEnv = selectingMode("NODE_ENV", process.env.NODE_ENV);
 	/** Values the mode variable may have had before `source` was loaded. */
@@ -470,17 +597,18 @@ function projectDotenvSources(cwd: string, maxFileBytes?: number): DotenvLayers[
 		const live = selectingMode(name, process.env[name]);
 		const declaration = source.declared.get(canonicalEnvKey(name));
 		const supplied =
+			modeMayDiffer ||
 			source.incomplete ||
 			(declaration !== undefined &&
 				(declaration.dynamic || declaration.value === live || declaration.value === startup));
 		return new Set(supplied ? [live, startup, undefined] : [live, startup]);
 	};
 
-	const sources = [load("line", liveNodeEnv)];
+	const sources = [loadInstalled(liveNodeEnv), load("line", liveNodeEnv)];
 	for (const nodeEnv of new Set([startupNodeEnv, undefined])) {
 		if (nodeEnv === liveNodeEnv) continue;
-		const source = load("line", nodeEnv);
-		if (origins(source, "NODE_ENV", startupNodeEnv).has(nodeEnv)) sources.push(source);
+		const source = loadInstalled(nodeEnv);
+		if (origins(source, "NODE_ENV", startupNodeEnv).has(nodeEnv)) sources.push(source, load("line", nodeEnv));
 	}
 	const modes = (bunEnvs: Iterable<string | undefined>, nodeEnvs: Iterable<string | undefined>): Set<string> =>
 		new Set([...bunEnvs].flatMap(bunEnv => [...nodeEnvs].map(nodeEnv => bunDotenvMode(bunEnv, nodeEnv))));
@@ -510,7 +638,9 @@ export function projectEnvSnapshot(cwd = process.cwd(), options: ProjectEnvSnaps
 			// refuses it whichever source supplied it and keeps any other live value.
 			// `env.ts` fills an empty live value, so that one counts as unset.
 			const live = process.env[key];
-			const isLive = live && (declaration.value === live || declaration.value === live.trim());
+			// `process.env.__proto__` is an object.
+			const isLive =
+				typeof live === "string" && live && (declaration.value === live || declaration.value === live.trim());
 			if (isLive || !Object.hasOwn(values, key)) values[key] = declaration.value;
 		}
 	}
