@@ -421,15 +421,24 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 			else failures.push(new Error(`Unproven teardown; fixture retained at ${directory}`));
 			if (failures.length) throw new AggregateError(failures, `Fixture cleanup failed (${directory})`);
 		});
-		const call = async <T>(method: DesktopRequest["method"], params: Record<string, unknown> = {}): Promise<T> => {
+		/**
+		 * Sends a request a test holds open on purpose. Its hang bound starts at `result()`, once the
+		 * test has let it go: counting the hold itself fails the test on a slow runner.
+		 */
+		const start = <T>(method: DesktopRequest["method"], params: Record<string, unknown> = {}) => {
 			const id = crypto.randomUUID();
 			const handling = track(host.handle(parseRequest(JSON.stringify({ id, method, params }))));
-			await bounded(handling, `request ${method}`);
-			const response = frames.find(frame => frame.type === "response" && frame.id === id);
-			if (response?.type !== "response") throw new Error("Missing response");
-			if (!response.ok) throw new Error(response.error);
-			return response.result as T;
+			const result = async (): Promise<T> => {
+				await bounded(handling, `request ${method}`);
+				const response = frames.find(frame => frame.type === "response" && frame.id === id);
+				if (response?.type !== "response") throw new Error("Missing response");
+				if (!response.ok) throw new Error(response.error);
+				return response.result as T;
+			};
+			return { handling, result };
 		};
+		const call = <T>(method: DesktopRequest["method"], params: Record<string, unknown> = {}): Promise<T> =>
+			start<T>(method, params).result();
 		const restart = async () => {
 			if (!closeObserved) throw new Error("Previous host close has not settled");
 			await bounded(
@@ -455,6 +464,7 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 			host,
 			close,
 			call,
+			start,
 			restart,
 			track,
 			source,
@@ -986,11 +996,7 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 				return {};
 			},
 		});
-		const pending = h.call("session.fork", { sessionId: h.source.id, entryId: h.entryIds[1] });
-		const outcome = pending.then(
-			value => ({ value, error: undefined }),
-			error => ({ value: undefined, error }),
-		);
+		const pending = h.start("session.fork", { sessionId: h.source.id, entryId: h.entryIds[1] });
 		let identityChange: Promise<boolean> | undefined;
 		try {
 			await bounded(entered.promise, "branch hook entry");
@@ -999,7 +1005,7 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 			expect(await bounded(identityChange, "source identity change")).toBe(true);
 			expect(h.sdk.sessionId).not.toBe(previousIdentity);
 			release.resolve();
-			expect(String((await outcome).error)).toContain("Source session changed while forking");
+			await expect(pending.result()).rejects.toThrow("Source session changed while forking");
 			expect(h.sessions[1]!.session.sessionLifecycle.disposed).toBe(true);
 			expect(await Bun.file(h.sessions[1]!.session.sessionFile!).exists()).toBe(false);
 			expect(h.uiBindings).toEqual([previousIdentity, h.sdk.sessionId]);
@@ -1011,7 +1017,7 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		} finally {
 			release.resolve();
 			await bounded(
-				Promise.allSettled([pending, ...(identityChange ? [identityChange] : [])]),
+				Promise.allSettled([pending.handling, ...(identityChange ? [identityChange] : [])]),
 				"identity race completion",
 			);
 		}
@@ -1416,8 +1422,7 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 				return rename(from, to);
 			}),
 		);
-		const pending = h.call<DesktopForkResult>("session.fork", { sessionId: h.source.id, entryId: h.entryIds[1] });
-		void pending.catch(() => {});
+		const pending = h.start<DesktopForkResult>("session.fork", { sessionId: h.source.id, entryId: h.entryIds[1] });
 		let selection: Promise<DesktopSession> | undefined;
 		try {
 			const forkId = await bounded(saving.promise, "fork catalog save entry");
@@ -1427,7 +1432,7 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 			selection = h.call<DesktopSession>("session.select", { sessionId: forkId });
 			void selection.catch(() => {});
 			release.resolve();
-			const fork = await pending;
+			const fork = await pending.result();
 			if (fork.cancelled) throw new Error("Unexpected cancellation");
 			expect((await selection).id).toBe(fork.session.id);
 			expect(h.sessions).toHaveLength(2);
@@ -1435,7 +1440,7 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		} finally {
 			release.resolve();
 			await bounded(
-				Promise.allSettled([pending, ...(selection ? [selection] : [])]),
+				Promise.allSettled([pending.handling, ...(selection ? [selection] : [])]),
 				"publication selection completion",
 			);
 		}
