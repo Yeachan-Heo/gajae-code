@@ -508,7 +508,14 @@ describe("SessionManager managed append overflow recovery", () => {
 			expect(() => resumed.appendMessage({ role: "user", content: "resident only", timestamp: 2 })).toThrow(
 				SessionNearLimitAppendError,
 			);
-			const outcome = await resumed.flushAndCloseStrict();
+			const beforeClose = replace.mock.calls.length;
+			const closing = resumed.closeStrict();
+			const concurrent = resumed.closeStrict();
+			const joining = Promise.allSettled([resumed.flush(), resumed.close()]);
+			const outcome = await closing;
+			expect(await concurrent).toEqual(outcome);
+			expect(replace.mock.calls).toHaveLength(beforeClose + 1);
+			expect((await joining).map(result => result.status)).toEqual(["rejected", "rejected"]);
 			expect(outcome.kind).toBe("close_unknown");
 			if (outcome.kind !== "close_unknown") throw new Error("Expected terminal refusal");
 			expect(outcome.error.cause).toBeInstanceOf(SessionNearLimitRewriteError);

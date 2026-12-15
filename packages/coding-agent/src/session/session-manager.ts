@@ -8444,6 +8444,8 @@ export class SessionManager {
 	#warnedAdjacentThinkingPersist = false;
 	#closeRetryPending = false;
 	#strictClosePending = false;
+	#strictCloseAttempt?: Promise<SessionManagerCloseOutcome>;
+	#terminalRewriteError?: Error;
 	/** The current strict close has closed (or quarantined) the writer: nothing more is written. */
 	#strictWriterSettled = false;
 	/** Serializes model, SDK, and ACP cwd transitions; dispose joins this tail. */
@@ -17683,6 +17685,8 @@ export class SessionManager {
 	}
 
 	#writeEntriesAtomicallySync(entries: FileEntry[]): void {
+		// Preparation can yield while strict disposal gives up publication and releases ownership.
+		if (this.#terminalRewriteError) throw this.#terminalRewriteError;
 		// A full rewrite must see the complete transcript; rehydrate retired cold
 		// entries into the hot view before materializing the persisted bytes.
 		this.#ensureFullHotView();
@@ -18395,8 +18399,17 @@ export class SessionManager {
 		throw new Error("Could not switch session: the expected existing transcript is missing or has changed.");
 	}
 
+	async #joinStrictClose(attempt: Promise<SessionManagerCloseOutcome>): Promise<void> {
+		const outcome = await attempt;
+		if (outcome.kind !== "closed") throw outcome.error;
+	}
+
 	/** Flush pending writes to disk. Call before switching sessions or on shutdown. */
 	async flush(): Promise<void> {
+		// An admitted cwd transition must finish before strict close can proceed.
+		if (this.#strictCloseAttempt && !this.#ownsCwdTransition() && !this.#cwdReaderCount) {
+			return this.#joinStrictClose(this.#strictCloseAttempt);
+		}
 		await this.#queuePersistTask(async () => {
 			// Neither a deferred first message nor a pending migration alone requires publication.
 			if (
@@ -18557,10 +18570,12 @@ export class SessionManager {
 	}
 
 	async #closeSession(): Promise<void> {
+		if (this.#strictCloseAttempt) return this.#joinStrictClose(this.#strictCloseAttempt);
 		this.#beginArtifactClose();
 		await this.closeCwdMoveAdmission();
 		await this.joinCwdTransition();
 		await this.joinCwdReaders();
+		if (this.#strictCloseAttempt) return this.#joinStrictClose(this.#strictCloseAttempt);
 		SessionManager.releaseProcessCwdOwnership(this);
 		// Drain any uncommitted prepared successors before releasing resources so
 		// dispose/shutdown retains exact cleanup authority (#3138).
@@ -18649,6 +18664,17 @@ export class SessionManager {
 	 * writer closure before any destructive operation.
 	 */
 	async closeStrict(): Promise<SessionManagerCloseOutcome> {
+		if (this.#strictCloseAttempt) return this.#strictCloseAttempt;
+		if (this.#terminalRewriteError) return { kind: "close_unknown", error: this.#terminalRewriteError };
+		this.#strictCloseAttempt = this.#runStrictClose();
+		try {
+			return await this.#strictCloseAttempt;
+		} finally {
+			this.#strictCloseAttempt = undefined;
+		}
+	}
+
+	async #runStrictClose(): Promise<SessionManagerCloseOutcome> {
 		try {
 			let outcome: SessionManagerCloseOutcome;
 			try {
@@ -18699,9 +18725,13 @@ export class SessionManager {
 				"Session closed without saving pending changes: transcript exceeds the size limit. This closed session cannot retry.",
 				{ cause: priorError ?? error },
 			);
+			this.#terminalRewriteError = failure;
 			this.#persistError = failure;
 			const cleanupError = await this.#releaseStrictCloseResources();
-			if (cleanupError) this.#persistError = new AggregateError([failure, cleanupError], failure.message);
+			if (cleanupError) {
+				this.#persistError = new AggregateError([failure, cleanupError], failure.message);
+				this.#terminalRewriteError = this.#persistError;
+			}
 			return { kind: "close_unknown", error: this.#persistError };
 		}
 		this.#strictWriterSettled = false;
