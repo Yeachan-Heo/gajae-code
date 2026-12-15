@@ -810,6 +810,15 @@ export function statusGjcTmuxSession(sessionName: string, env: NodeJS.ProcessEnv
 	throw new Error(`gjc_tmux_session_not_found:${sessionName}`);
 }
 
+function tmuxDefaultSocketPresent(env: NodeJS.ProcessEnv): boolean {
+	if (env.TMUX) return true;
+	const tmp = env.TMUX_TMPDIR?.trim();
+	if (!tmp) return false;
+	const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+	if (uid === undefined) return false;
+	return fsSync.existsSync(path.join(tmp, `tmux-${uid}`, "default"));
+}
+
 export function createGjcTmuxSession(
 	env: NodeJS.ProcessEnv = process.env,
 	options: CreateGjcTmuxSessionOptions = {},
@@ -875,16 +884,20 @@ export function createGjcTmuxSession(
 	const executionEnv = { ...identityEnv, ...managedEnvironment };
 	// A broker has already chosen what its sessions inherit.
 	const serverEnv = launch ? executionEnv : { ...tmuxServerEnvironment(identityEnv), ...managedEnvironment };
+	// A TMUX_TMPDIR/default socket that already exists belongs to a running server.
+	// Its saved PATH is authoritative; a project PATH must not choose the pane executable.
+	const reusedServerWithoutPath = !launch && platform !== "win32" && !serverEnv.PATH && tmuxDefaultSocketPresent(serverEnv);
+	const resolutionEnv = reusedServerWithoutPath ? serverEnv : executionEnv;
 	// The npm entry point uses /usr/bin/env bun. Its interpreter needs the lookup
 	// path in this pane even though the shared server must not retain it.
-	if (!launch && platform !== "win32" && !serverEnv.PATH && executionEnv.PATH) {
+	if (!launch && platform !== "win32" && !serverEnv.PATH && executionEnv.PATH && !reusedServerWithoutPath) {
 		childEnvironment.PATH = executionEnv.PATH;
 	}
 	const shellQuote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
 	const supervisorArgv = options.supervisorArgvForTest ?? managedOwnerSupervisorArgv(platform);
 	const invocation = launch
 		? managedOwnerSupervisorInvocation(supervisorArgv, launch.argv)
-		: [tmuxLaunchExecutable("gjc", executionEnv, serverEnv)];
+		: [tmuxLaunchExecutable("gjc", resolutionEnv, serverEnv)];
 	const command =
 		platform === "win32"
 			? buildWindowsPowerShellInnerCommand({
@@ -902,7 +915,7 @@ export function createGjcTmuxSession(
 						.join(" ")} ${invocation.map(shellQuote).join(" ")}`;
 				})();
 	const tmuxArgv = [
-		tmuxLaunchExecutable(tmuxCommand, executionEnv, serverEnv),
+		tmuxLaunchExecutable(tmuxCommand, resolutionEnv, serverEnv),
 		...tmuxClientFlags(provider.kind !== "native-tmux", executionEnv),
 		...buildTmuxProviderCommand(provider, "new-session", [
 			"-d",
@@ -1031,7 +1044,7 @@ export function createGjcTmuxSession(
 			assertGjcTmuxStagedMutationAuthoritySync(authority);
 			try {
 				// A scoped plan prepends systemd-run after we resolve tmux itself.
-				const command = tmuxLaunchExecutable(argv[0]!, executionEnv, serverEnv);
+				const command = tmuxLaunchExecutable(argv[0]!, resolutionEnv, serverEnv);
 				const result = Bun.spawnSync([command, ...argv.slice(1)], {
 					stdout: "pipe",
 					stderr: "pipe",

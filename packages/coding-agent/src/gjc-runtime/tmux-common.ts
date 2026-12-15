@@ -87,8 +87,11 @@ export function tmuxServerEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv
 		if ((process.platform === "win32" ? name.toUpperCase() : name) !== "PATH") continue;
 		if (exportedPath === null) {
 			const project = startupProjectEnvSnapshot();
+			// Where the shell's PATH cannot be read, a dynamic declaration is indistinguishable
+			// from it. Keep the inherited PATH so a new pane can still start its shell.
+			if (project.dynamic.has("PATH")) continue;
 			// A different static declaration cannot have supplied the shell's PATH.
-			if (!project.dynamic.has("PATH") && project.values.PATH !== inherited[name]) continue;
+			if (project.values.PATH !== inherited[name]) continue;
 		}
 		if (exportedPath?.trim()) inherited[name] = exportedPath;
 		else delete inherited[name];
@@ -97,10 +100,22 @@ export function tmuxServerEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv
 	return inherited;
 }
 
+function tmuxPathValue(env: NodeJS.ProcessEnv): string | undefined {
+	if (env.PATH !== undefined) return env.PATH;
+	if (process.platform === "win32") {
+		for (const name of Object.keys(env)) if (name.toUpperCase() === "PATH") return env[name];
+	}
+	return undefined;
+}
+
 /** Resolve before Bun or the pane shell switches to the server's environment. */
 export function tmuxLaunchExecutable(command: string, env: NodeJS.ProcessEnv, server: NodeJS.ProcessEnv): string {
-	if (!env.PATH || env.PATH === server.PATH || path.isAbsolute(command)) return command;
-	return Bun.which(command, { PATH: env.PATH }) ?? command;
+	const envPath = tmuxPathValue(env);
+	const serverPath = tmuxPathValue(server);
+	if (!envPath || envPath === serverPath || path.isAbsolute(command)) return command;
+	// A server that already keeps a PATH must resolve the command from that PATH.
+	// A project's `.env` PATH must not select an executable that a reused server runs.
+	return Bun.which(command, { PATH: serverPath ?? envPath }) ?? command;
 }
 
 /**

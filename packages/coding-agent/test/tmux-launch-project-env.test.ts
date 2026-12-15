@@ -116,6 +116,50 @@ describe("the mode that a pane command carries", () => {
 		}
 	});
 
+	it("resolves a launch command from the server PATH rather than a project PATH", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-path-"));
+		roots.push(root);
+		const projectBin = path.join(root, "project-bin");
+		const serverBin = path.join(root, "server-bin");
+		await fs.mkdir(projectBin);
+		await fs.mkdir(serverBin);
+		for (const dir of [projectBin, serverBin]) {
+			await fs.writeFile(path.join(dir, "gjc"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+		}
+		const script = `
+			import { tmuxLaunchExecutable } from ${JSON.stringify(MODULE)};
+			const env = { PATH: ${JSON.stringify(projectBin)} };
+			const server = { PATH: ${JSON.stringify(serverBin)} };
+			console.log(tmuxLaunchExecutable("gjc", env, server));
+			Object.defineProperty(process, "platform", { value: "win32" });
+			console.log(tmuxLaunchExecutable("gjc", { Path: env.PATH }, { Path: server.PATH }));`;
+		const result = Bun.spawnSync([process.execPath, "--no-env-file", "-e", script], {
+			cwd: root,
+			env: { HOME: root, PATH: process.env.PATH ?? "" },
+		});
+		if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+		expect(result.stdout.toString().trim().split("\n")).toEqual([
+			path.join(serverBin, "gjc"),
+			path.join(serverBin, "gjc"),
+		]);
+	});
+
+	it("keeps the inherited PATH when Windows source mode cannot tell a dynamic project PATH", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-path-"));
+		roots.push(root);
+		await Bun.write(path.join(root, ".env"), "PATH=$HOME/project-bin\n");
+		const script = `
+			import { tmuxServerEnvironment } from ${JSON.stringify(MODULE)};
+			Object.defineProperty(process, "platform", { value: "win32" });
+			process.stdout.write(tmuxServerEnvironment({ Path: process.env.PATH }).Path ?? "");`;
+		const result = Bun.spawnSync([process.execPath, "-e", script], {
+			cwd: root,
+			env: { HOME: root, PATH: "shell-bin" },
+		});
+		if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+		expect(result.stdout.toString()).toBe("shell-bin");
+	});
+
 	/** What `tmuxPaneModeEnvironment` gives for the shell `shell` in a project whose `.env` sets `BUN_ENV`. */
 	async function paneModes(shell: Env, platform?: NodeJS.Platform, ...flags: string[]): Promise<Env> {
 		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-tl-")));
