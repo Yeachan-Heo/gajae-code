@@ -2,7 +2,6 @@ import * as util from "node:util";
 import { ThinkingLevel } from "@gajae-code/agent-core";
 import {
 	getMiniMaxThinkingMode,
-	getSupportedEfforts,
 	type Model,
 	modelSupportsServiceTier,
 	modelSupportsUltrafastTier,
