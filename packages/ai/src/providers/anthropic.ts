@@ -4288,7 +4288,10 @@ function buildParams(
 		let omitToolChoice = false;
 		if (miniMaxM4) {
 			if (resolution.requestedLevel === "none") {
-				omitToolChoice = !context.tools?.length;
+				// MiniMax documents only "auto"; omit tool definitions as well so the
+				// caller's no-tool request is not silently turned into an auto choice.
+				omitToolChoice = true;
+				delete params.tools;
 			} else if (resolution.requestedLevel !== "auto") {
 				throw new Error("MiniMax-M4 supports only automatic tool choice; forced and named choices are unsupported");
 			}

@@ -222,9 +222,13 @@ describe("MiniMax coding-plan payload normalization", () => {
 	});
 });
 
-async function capturePayload(model: Model, options: SimpleStreamOptions): Promise<Record<string, unknown>> {
+async function capturePayload(
+	model: Model,
+	options: SimpleStreamOptions,
+	payloadContext: Context = context,
+): Promise<Record<string, unknown>> {
 	let payload: Record<string, unknown> | undefined;
-	const result = await streamSimple(model, context, {
+	const result = await streamSimple(model, payloadContext, {
 		...options,
 		apiKey: "test-key",
 		signal: AbortSignal.abort(),
@@ -264,6 +268,24 @@ describe("MiniMax native thinking capabilities", () => {
 		const payload = await capturePayload(model, { toolChoice: "none" });
 
 		expect(payload.tool_choice).toBeUndefined();
+	});
+
+	it("omits tool definitions for M4 none requests when tools are present", async () => {
+		const model = getBundledModel("minimax", "MiniMax-M4[1m]");
+		const toolContext: Context = {
+			messages: context.messages,
+			tools: [
+				{
+					name: "lookup",
+					description: "Look something up",
+					parameters: { type: "object", properties: {} },
+				} as never,
+			],
+		};
+		const payload = await capturePayload(model, { toolChoice: "none" }, toolContext);
+
+		expect(payload.tool_choice).toBeUndefined();
+		expect(payload.tools).toBeUndefined();
 	});
 
 	it("rejects forced M4 tool choice before sending a request", async () => {
