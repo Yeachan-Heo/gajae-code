@@ -411,6 +411,9 @@ Press **Shift+R** on the `/model` preset landing to edit **global defaults**.
 Saving does not switch the running conversation or overwrite session, profile
 or project overrides. Auto previews the startup choice from available models
 and the default used for inheritance; an image provider is chosen separately.
+SDK clients read the same draft from `model.roles.get` (`defaults`) and write it
+atomically with `model.defaults.write` (global, durable, `machine_only` on the
+daemon CLI); see [Scoped model and configuration preferences](./sdk.md#scoped-model-and-configuration-preferences).
 
 - **Up/Down** selects a primary or numbered retry. **Enter** picks a replacement,
   **f** appends a retry, **t** cycles supported thinking levels on a concrete model,
