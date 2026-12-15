@@ -1025,14 +1025,14 @@ export function createGjcTmuxSession(
 		spawn: (argv, stdinLine) => {
 			assertGjcTmuxStagedMutationAuthoritySync(authority);
 			try {
-				const result = stdinLine
-					? Bun.spawnSync(argv, {
-							stdout: "pipe",
-							stderr: "pipe",
-							stdin: Buffer.from(stdinLine),
-							env: serverEnv,
-						})
-					: Bun.spawnSync(argv, { stdout: "pipe", stderr: "pipe", env: serverEnv });
+				// A scoped plan prepends systemd-run after we resolve tmux itself.
+				const command = tmuxLaunchExecutable(argv[0]!, executionEnv, serverEnv);
+				const result = Bun.spawnSync([command, ...argv.slice(1)], {
+					stdout: "pipe",
+					stderr: "pipe",
+					stdin: stdinLine ? Buffer.from(stdinLine) : "ignore",
+					env: serverEnv,
+				});
 				return { exitCode: result.exitCode, stdout: result.stdout.toString(), stderr: result.stderr.toString() };
 			} finally {
 				assertGjcTmuxStagedMutationAuthoritySync(authority);

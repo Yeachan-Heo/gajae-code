@@ -43,11 +43,23 @@ afterEach(async () => {
 });
 
 describe.skipIf(process.platform === "win32")("the environment of a command that can start a tmux server", () => {
-	it.each(["record", "scope"])("uses a project-only PATH for lookup but not inheritance (%s)", async mode => {
+	it.each([
+		"record",
+		"scope",
+		"session-scope",
+	])("uses a project-only PATH for lookup but not inheritance (%s)", async mode => {
 		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-path-")));
 		roots.push(root);
 		await fs.writeFile(path.join(root, ".env"), dotenv({ PATH: root }));
 		await fs.symlink(process.execPath, path.join(root, "probe-bun"));
+		if (mode === "session-scope") {
+			await fs.symlink(process.execPath, path.join(root, "tmux"));
+			await fs.writeFile(
+				path.join(root, "systemd-run"),
+				`#!${process.execPath} --no-env-file\nprocess.stdout.write(JSON.stringify(process.env));\n`,
+				{ mode: 0o755 },
+			);
+		}
 		for (const PATH of [undefined, ""]) {
 			const proc = Bun.spawnSync([process.execPath, PROBE, mode, "probe-bun"], {
 				cwd: root,

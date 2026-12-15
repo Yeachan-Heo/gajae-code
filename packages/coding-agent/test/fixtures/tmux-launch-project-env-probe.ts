@@ -19,7 +19,7 @@ import {
 	runManagedOwnerSupervisor,
 } from "../../src/gjc-runtime/managed-owner-supervisor";
 import { spawnTmuxServerCommand } from "../../src/gjc-runtime/tmux-owner-isolation-cli";
-import { createGjcTmuxSession } from "../../src/gjc-runtime/tmux-sessions";
+import { __setCreateOwnerIsolationForTests, createGjcTmuxSession } from "../../src/gjc-runtime/tmux-sessions";
 import { inherited } from "./broker-project-env-inherited";
 
 const args = process.argv.slice(2);
@@ -40,6 +40,21 @@ if (args[0] === MANAGED_OWNER_SUPERVISOR_ARG) {
 	await Bun.sleep(60_000);
 } else if (args[0] === "session") {
 	createGjcTmuxSession();
+} else if (args[0] === "session-scope") {
+	__setCreateOwnerIsolationForTests({
+		probe: {
+			readCallerCgroup: () => "0::/system.slice/gjc-ci.service\n",
+			probeServer: () => ({ state: "absent" }),
+		},
+		execute: (plan, deps) => {
+			if (!plan.ok || plan.execution.mode !== "scoped") throw new Error("Expected scoped creation");
+			const result = deps.spawn(plan.execution.argv, plan.execution.stdin_line);
+			if (!result.stdout) throw new Error(result.stderr ?? "Missing scoped environment");
+			process.stdout.write(result.stdout);
+			process.exit(result.exitCode ?? 1);
+		},
+	});
+	createGjcTmuxSession(process.env, { platform: "linux" });
 } else if (args[0] === "scope") {
 	const print = [args[1] ?? process.execPath, "--no-env-file", "-e", "console.log(JSON.stringify(process.env))"];
 	process.stdout.write(spawnTmuxServerCommand(print).stdout);
