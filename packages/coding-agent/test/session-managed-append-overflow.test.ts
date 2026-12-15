@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { MANAGED_ARTIFACT_MAX_FILE_BYTES } from "../src/sdk/session-readonly/inspection";
 import { ManagedSessionDescendantStore } from "../src/session/internal/managed-session-storage";
 import {
+	SessionAppendPersistenceError,
 	SessionManager,
 	SessionNearLimitAppendError,
 	SessionNearLimitRewriteError,
@@ -166,7 +167,30 @@ describe("SessionManager managed append overflow recovery", () => {
 			} catch {}
 		}
 	});
-	it("surfaces SessionNearLimitRewriteError when the atomic rewrite exceeds the cap", async () => {
+	it("retains a refused first publication through flush and close until retry succeeds", async () => {
+		const root = makeTempDir();
+		const cwd = path.join(root, "workspace");
+		await fs.promises.mkdir(cwd);
+		const manager = SessionManager.create(cwd, SessionManager.managedDestination(cwd, path.join(root, "agent")));
+		manager.appendMessage({ role: "user", content: "resident only", timestamp: 1 });
+		const sessionFile = manager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected managed session file");
+		const replace = vi.spyOn(ManagedSessionDescendantStore.prototype, "replaceSync").mockImplementation(() => {
+			throw new Error("content_too_large");
+		});
+		try {
+			await expect(manager.ensureOnDisk()).rejects.toBeInstanceOf(SessionNearLimitRewriteError);
+			await expect(manager.flush()).rejects.toBeInstanceOf(SessionNearLimitRewriteError);
+			await expect(manager.close()).rejects.toBeInstanceOf(SessionNearLimitRewriteError);
+			expect(await Bun.file(sessionFile).exists()).toBe(false);
+		} finally {
+			replace.mockRestore();
+			await manager.close();
+		}
+		expect(await Bun.file(sessionFile).text()).toContain("resident only");
+	});
+
+	it("surfaces SessionNearLimitRewriteError without blocking subsequent writes", async () => {
 		const root = makeTempDir();
 		const cwd = path.join(root, "workspace");
 		const agentDir = path.join(root, "agent");
@@ -207,12 +231,16 @@ describe("SessionManager managed append overflow recovery", () => {
 			expect(rejectedBytes).toBeGreaterThan(0);
 			expect(rewriteError.transcriptBytes).toBe(rejectedBytes);
 			expect(rewriteError.capBytes).toBe(MANAGED_ARTIFACT_MAX_FILE_BYTES);
+			await expect(manager.flush()).rejects.toBeInstanceOf(SessionNearLimitRewriteError);
+
+			vi.restoreAllMocks();
+			manager.appendMessage({ role: "user", content: "after rejection", timestamp: 2 });
+			await manager.flush();
+			const transcript = await Bun.file(sessionFile).text();
+			expect(transcript).toContain("original");
+			expect(transcript).toContain("after rejection");
 		} finally {
-			// The near-limit failure is recorded on the persist chain; suppress the
-			// resulting close error so cleanup does not mask the assertion.
-			try {
-				await manager.close();
-			} catch {}
+			await manager.close();
 		}
 	});
 
@@ -261,10 +289,68 @@ describe("SessionManager managed append overflow recovery", () => {
 			expect(appendError.entryBytes).toBe(appendedBytes);
 			expect(appendError.entryBytes).toBeLessThan(appendError.capBytes);
 			expect(appendError.capBytes).toBe(MANAGED_ARTIFACT_MAX_FILE_BYTES);
+			await expect(manager.flush()).rejects.toBeInstanceOf(SessionNearLimitRewriteError);
+			vi.restoreAllMocks();
+			await manager.flush();
+			const file = manager.getSessionFile();
+			if (!file) throw new Error("Expected managed session file");
+			expect(await Bun.file(file).text()).toContain("after-overflow");
 		} finally {
 			try {
 				await manager.close();
 			} catch {}
+		}
+	});
+
+	it("publishes compaction and eviction together under a still-enforced rewrite cap", async () => {
+		const root = makeTempDir();
+		const cwd = path.join(root, "workspace");
+		await fs.promises.mkdir(cwd);
+		const manager = SessionManager.create(cwd, SessionManager.managedDestination(cwd, path.join(root, "agent")));
+		try {
+			const cap = 16_384;
+			const text = "history".repeat(2000);
+			manager.appendMessage({ role: "user", content: [{ type: "text", text }], timestamp: 1 });
+			await manager.ensureOnDisk();
+			const file = manager.getSessionFile();
+			if (!file) throw new Error("Expected managed session file");
+			const before = await Bun.file(file).text();
+			expect(Buffer.byteLength(before)).toBeLessThan(cap);
+			const store = ManagedSessionDescendantStore.prototype;
+			const replace = store.replaceExpectedIdentitySync;
+			vi.spyOn(store, "replaceExpectedIdentitySync").mockImplementation(function (
+				this: ManagedSessionDescendantStore,
+				...args
+			) {
+				if (args[1].byteLength > cap) throw new Error("content_too_large");
+				return replace.apply(this, args);
+			});
+			vi.spyOn(store, "appendExpectedSync").mockImplementationOnce(() => {
+				throw new Error("content_too_large");
+			});
+			const receipt = "receipt".repeat(600);
+			expect(() => manager.appendMessage({ role: "user", content: receipt, timestamp: 2 })).toThrow(
+				SessionNearLimitAppendError,
+			);
+			const kept = manager.getLeafId();
+			if (!kept) throw new Error("Expected retained receipt");
+			expect(() => manager.appendCompaction("x".repeat(cap), undefined, kept, 5000)).toThrow(
+				SessionAppendPersistenceError,
+			);
+			expect(manager.getLeafId()).toBe(kept);
+			expect(await Bun.file(file).text()).toBe(before);
+			await expect(manager.flush()).rejects.toBeInstanceOf(SessionNearLimitRewriteError);
+
+			const id = manager.appendCompaction("summary", undefined, kept, 5000);
+			expect(manager.evictCompactedContent(kept, id).alreadyEvictedEntries).toBe(1);
+			await manager.flush();
+			const transcript = await Bun.file(file).text();
+			expect(transcript).toContain(`"compactionEntryId":"${id}"`);
+			expect(transcript).toContain(receipt);
+			expect(transcript).not.toContain(text);
+		} finally {
+			vi.restoreAllMocks();
+			await manager.close();
 		}
 	});
 
@@ -331,5 +417,90 @@ describe("SessionManager managed append overflow recovery", () => {
 				await manager.close();
 			} catch {}
 		}
+	});
+
+	it("publishes a first compaction after a refused first publication without an explicit flush", async () => {
+		const root = makeTempDir();
+		const cwd = path.join(root, "workspace");
+		await fs.promises.mkdir(cwd);
+		const destination = SessionManager.managedDestination(cwd, path.join(root, "agent"));
+		const manager = SessionManager.create(cwd, destination);
+		try {
+			const text = "history".repeat(2000);
+			manager.appendMessage({ role: "user", content: [{ type: "text", text }], timestamp: 1 });
+			manager.appendMessage({ role: "user", content: "kept", timestamp: 2 });
+			const file = manager.getSessionFile();
+			if (!file) throw new Error("Expected managed session file");
+			const replace = vi.spyOn(ManagedSessionDescendantStore.prototype, "replaceSync").mockImplementation(() => {
+				throw new Error("content_too_large");
+			});
+			await expect(manager.ensureOnDisk()).rejects.toBeInstanceOf(SessionNearLimitRewriteError);
+			replace.mockRestore();
+
+			const kept = manager.getLeafId();
+			if (!kept) throw new Error("Expected retained entry id");
+			const id = manager.appendCompaction("summary", undefined, kept, 5000);
+			expect(manager.getLeafId()).toBe(id);
+			const transcript = await Bun.file(file).text();
+			expect(transcript).toContain(id);
+			expect(transcript).toContain("kept");
+			expect(transcript).not.toContain(text);
+		} finally {
+			vi.restoreAllMocks();
+			await manager.close();
+		}
+	});
+
+	it("surfaces publication debt after refused append and compaction on strict resume", async () => {
+		const root = makeTempDir();
+		const cwd = path.join(root, "workspace");
+		await fs.promises.mkdir(cwd);
+		const destination = SessionManager.managedDestination(cwd, path.join(root, "agent"));
+		const initial = SessionManager.create(cwd, destination);
+		initial.appendMessage({ role: "user", content: "original", timestamp: 1 });
+		await initial.ensureOnDisk();
+		const file = initial.getSessionFile();
+		if (!file) throw new Error("Expected managed session file");
+		await initial.close();
+		const inspection = await SessionManager.inspectSessionTailReadOnly(file);
+		if (inspection.kind === "error") throw new Error("Expected resumable inspection");
+		const opened = await SessionManager.openExistingStrict(inspection.identity, destination);
+		if (opened.kind !== "opened") throw new Error("Expected strict open success");
+		const resumed = opened.manager;
+		const store = ManagedSessionDescendantStore.prototype;
+		const append = vi.spyOn(store, "appendExpectedSync").mockImplementation(() => {
+			throw new Error("content_too_large");
+		});
+		const replace = vi.spyOn(store, "replaceExpectedIdentitySync").mockImplementation(() => {
+			throw new Error("content_too_large");
+		});
+		try {
+			expect(() => resumed.appendMessage({ role: "user", content: "resident only", timestamp: 2 })).toThrow(
+				SessionNearLimitAppendError,
+			);
+			const kept = resumed.getLeafId();
+			if (!kept) throw new Error("Expected retained entry id");
+			expect(() =>
+				resumed.appendCompaction("x".repeat(MANAGED_ARTIFACT_MAX_FILE_BYTES), undefined, kept, 5000),
+			).toThrow(SessionAppendPersistenceError);
+			await expect(resumed.flush()).rejects.toBeInstanceOf(SessionNearLimitRewriteError);
+			await expect(resumed.close()).rejects.toBeInstanceOf(SessionNearLimitRewriteError);
+			expect(
+				resumed
+					.getEntries()
+					.some(
+						entry =>
+							entry.type === "message" &&
+							"content" in entry.message &&
+							entry.message.content === "resident only",
+					),
+			).toBe(true);
+		} finally {
+			append.mockRestore();
+			replace.mockRestore();
+		}
+		await resumed.flush();
+		expect(await Bun.file(file).text()).toContain("resident only");
+		await resumed.close();
 	});
 });
