@@ -1,5 +1,5 @@
 import type { Database, SQLQueryBindings } from "bun:sqlite";
-import { DEFAULT_MAX_BYTES, truncateHeadBytes } from "../session/streaming-output";
+import { DEFAULT_MAX_BYTES as MAX_RECORD_BYTES, truncateHeadBytes } from "../session/streaming-output";
 import { formatBytes, replaceTabs, truncateToWidth } from "./render-utils";
 import { ToolError } from "./tool-errors";
 
@@ -13,8 +13,6 @@ const MAX_QUERY_LIMIT = 500;
 const MAX_RENDER_WIDTH = 120;
 const MAX_COLUMN_WIDTH = 40;
 const MIN_COLUMN_WIDTH = 1;
-/** Single-row record output shows full values, bounded by the read tool's default output budget. */
-const MAX_RECORD_BYTES = DEFAULT_MAX_BYTES;
 const TRUNCATED_CELLS_HINT =
 	"[Some cells were truncated; narrow the query to one row for full values (:table:key needs a one-column key or rowid)]";
 const SQLITE_USER_TABLE_PREDICATE = "name NOT LIKE 'sqlite!_%' ESCAPE '!'";
