@@ -46,7 +46,14 @@ function load(files: Record<string, string>, shell: Record<string, string> = {})
 	};
 	const env = { HOME: home, PATH: process.env.PATH ?? "", ...shell };
 	const { seen: noEnvFile, childEnv } = run(env, "--no-env-file");
-	return { autoload: run(env).seen, noEnvFile, child: run(childEnv, "--no-env-file").seen };
+	const autoload = run(env);
+	return {
+		autoload: autoload.seen,
+		noEnvFile,
+		child: run(childEnv, "--no-env-file").seen,
+		// As the supervisor in a Linux tmux pane starts its child, both with Bun's autoload.
+		autoloadChild: run(autoload.childEnv).seen,
+	};
 }
 
 describe("project dotenv values that GJC installs itself", () => {
@@ -103,6 +110,17 @@ describe("project dotenv values that GJC installs itself", () => {
 		["NODE_ENV alone", { NODE_ENV: "production" }, { P_A: "production", P_PROD: "1" }],
 		["another name", { NODE_ENV: "staging" }, { P_A: "development", P_DEV: "1", P_STAGING: "1" }],
 	];
+	it("select the same files in a child as Bun did when a project file sets BUN_ENV", () => {
+		const { autoload, autoloadChild } = load({
+			".env": "BUN_ENV=production\n",
+			".env.development": "P_A=development\n",
+			// The child inherits `P_A`, so only a name that no other file sets shows the mode.
+			".env.production": "P_A=production\nP_PROD=1\n",
+		});
+		expect(autoload.env).toEqual({ P_A: "development" });
+		expect(autoloadChild).toEqual(autoload);
+	});
+
 	it.each(modes)("come from the files that Bun selects too: %s", (_label, shell, env) => {
 		const { autoload, noEnvFile, child } = load(
 			{

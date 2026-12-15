@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { canonicalEnvKey, getAgentDir, getConfigRootDir, getTrustedHomeDir, pathIdentityKey } from "./dirs";
+import { exportedEnvValue } from "./exported-env";
 import { isSafeEnvName, isSafeEnvValue } from "./spawn-env";
 
 export { filterProcessEnv, isSafeEnvName, isSafeEnvValue } from "./spawn-env";
@@ -554,14 +555,18 @@ export function withoutUserFileEnv(env: Record<string, string | undefined>): Rec
 
 /**
  * The environment for a gjc child that loads the same project `.env` files again. Its `BUN_ENV`
- * is the one this process started with. With one that a project file set, the child would select
- * other files than this process did, and take the values from this one's for exported ones.
+ * is the one this process was started with, which Bun selected the files by. With one that a
+ * project file set, the child would select other files than this process did, and take the values
+ * from this one's for exported ones. Where Bun loaded the files itself, `startupBunEnv` can already
+ * be a project's, so the value comes from the environment the process was started with.
  */
-export function sameProjectChildEnv(): Record<string, string | undefined> {
+export function sameProjectChildEnv(): Record<string, string> {
 	const kept = withoutUserFileEnv(process.env);
 	for (const name of Object.keys(kept)) if (canonicalEnvKey(name) === "BUN_ENV") delete kept[name];
-	if (startupBunEnv !== undefined) kept.BUN_ENV = startupBunEnv;
-	return kept;
+	const exported = exportedEnvValue("BUN_ENV");
+	const bunEnv = exported === null ? startupBunEnv : exported;
+	if (bunEnv !== undefined) kept.BUN_ENV = bunEnv;
+	return Object.fromEntries(Object.entries(kept).filter((entry): entry is [string, string] => entry[1] !== undefined));
 }
 
 /**
