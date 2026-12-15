@@ -848,6 +848,11 @@ export function validateLoadedBindings(ctx, bindings, candidate) {
 	if (typeof bindings.readOwnerOnlyFile !== "function") {
 		throw new Error(`Loaded ${candidate} but it lacks required owner-only reader capability \`readOwnerOnlyFile\`.`);
 	}
+	// The old one-pass function accepts the same arguments. Check the addon's own
+	// status enum, not the one generated from the current checkout in index.js.
+	if (typeof bindings.pruneFileLock !== "function" || bindings.FileLockPruneStatus?.Marked !== "marked") {
+		throw new Error(`Loaded ${candidate} but it lacks required two-pass sidecar pruning capability.`);
+	}
 }
 
 function buildHelpMessage(ctx) {
