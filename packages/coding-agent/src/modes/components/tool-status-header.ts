@@ -214,6 +214,7 @@ interface StatusRenderSnapshot {
 	readonly modelThinking: unknown;
 	readonly thinkingLevel: unknown;
 	readonly isFastMode: boolean;
+	readonly isUltrafast: boolean;
 	readonly unavailableProfile: string | undefined;
 	readonly contextPercent: number | null;
 	readonly contextWindow: number;
@@ -325,6 +326,7 @@ function sameStatusSnapshot(a: StatusRenderSnapshot, b: StatusRenderSnapshot): b
 		a.modelThinking === b.modelThinking &&
 		a.thinkingLevel === b.thinkingLevel &&
 		a.isFastMode === b.isFastMode &&
+		a.isUltrafast === b.isUltrafast &&
 		a.unavailableProfile === b.unavailableProfile &&
 		a.contextPercent === b.contextPercent &&
 		a.contextWindow === b.contextWindow &&
@@ -1335,6 +1337,7 @@ export class StatusLineComponent implements Component {
 			modelThinking: model?.thinking,
 			thinkingLevel: state.thinkingLevel,
 			isFastMode: effectiveSettings.hasModel ? Boolean(this.session.isFastModeActive?.()) : false,
+			isUltrafast: effectiveSettings.hasModel ? Boolean(this.session.isUltrafastActive?.()) : false,
 			unavailableProfile: effectiveSettings.hasModel ? this.session.getUnavailableModelProfile?.() : undefined,
 			contextPercent: contextUsage?.percent ?? null,
 			contextWindow: contextUsage?.contextWindow ?? model?.contextWindow ?? 0,
