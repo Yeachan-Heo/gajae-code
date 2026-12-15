@@ -1,5 +1,4 @@
 import { dlopen, FFIType } from "bun:ffi";
-import * as fs from "node:fs";
 
 /**
  * This process's environment as it started, where Bun loaded no `.env` file into it: in a compiled
@@ -12,6 +11,18 @@ const startupEnv =
 		? { ...process.env }
 		: undefined;
 
+// Finish the Linux snapshot before exposing synchronous lookups.
+const linuxEntries =
+	process.platform === "linux"
+		? await (async () => {
+				try {
+					return (await Bun.file("/proc/self/environ").text()).split("\0");
+				} catch {
+					return undefined;
+				}
+			})()
+		: undefined;
+
 /**
  * The value of `name` in the environment this process was started with, also where Bun loaded
  * a `.env` file that sets the same name: Bun keeps those values, and assignments to `process.env`,
@@ -19,9 +30,8 @@ const startupEnv =
  */
 export function exportedEnvValue(name: string): string | undefined | null {
 	try {
-		if (process.platform === "linux") {
-			const entries = fs.readFileSync("/proc/self/environ", "utf8").split("\0");
-			return entries.find(entry => entry.startsWith(`${name}=`))?.slice(name.length + 1);
+		if (process.platform === "linux" && linuxEntries !== undefined) {
+			return linuxEntries.find(entry => entry.startsWith(`${name}=`))?.slice(name.length + 1);
 		}
 		if (process.platform === "darwin") {
 			const system = dlopen("/usr/lib/libSystem.B.dylib", {
