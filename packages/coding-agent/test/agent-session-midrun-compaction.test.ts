@@ -13,6 +13,7 @@ import * as compactionModule from "@gajae-code/agent-core/compaction";
 import type { AssistantMessage, Model, StopReason } from "@gajae-code/ai";
 
 import { getBundledModel } from "@gajae-code/ai/models";
+import { isProviderResolvedToolCall, kProviderResolvedToolCall } from "@gajae-code/ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
@@ -27,7 +28,11 @@ import type { AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-s
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { convertToLlm } from "@gajae-code/coding-agent/session/messages";
-import { getLatestCompactionEntry, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import {
+	buildSessionContext,
+	getLatestCompactionEntry,
+	SessionManager,
+} from "@gajae-code/coding-agent/session/session-manager";
 import { getProjectAgentDir, hookFetch, TempDir } from "@gajae-code/utils";
 import * as z from "zod/v4";
 import { continueWithAudit, pendingAuditForCompaction } from "../src/fresh-audit/continue";
@@ -776,6 +781,65 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 		expect(addToHistory).not.toHaveBeenCalled();
 		expect(session.queuedMessageCount).toBe(0);
 		expect(streamCallCount).toBe(2);
+	});
+
+	it.each([
+		false,
+		true,
+	])("does not revive a shared audit after provider-resolved calls on reload (also local: %s)", async local => {
+		await preseed();
+		const report = "PROVIDER_REVIEW_CONTEXT";
+		const entryId = sessionManager.appendCustomMessageEntry("fresh-audit-shared", report, true, undefined, "user");
+		const kept = sessionManager.appendCustomEntry("cut", {});
+		sessionManager.appendCompaction("review in progress", undefined, kept, 5000, undefined, false, {
+			freshAuditContext: { entryId, markdown: report },
+		});
+		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+		const providerCall = {
+			type: "toolCall" as const,
+			id: "remote-1",
+			name: "noop",
+			arguments: {},
+			[kProviderResolvedToolCall]: true as const,
+		};
+		const executions = vi.fn();
+		onToolExecutionStart = executions;
+		responder = call =>
+			call === 1
+				? assistant({
+						content: [providerCall, ...(local ? toolCallTurn(500).content : [])],
+						totalTokens: 500,
+						stopReason: "stop",
+					})
+				: assistant({ content: [{ type: "text", text: "done" }], totalTokens: 500, stopReason: "stop" });
+		await session.continuePersistedHistory();
+		await session.waitForIdle();
+		await sessionManager.flush();
+		expect(executions).toHaveBeenCalledTimes(local ? 1 : 0);
+		expect(streamCallCount).toBe(local ? 2 : 1);
+		const reopened = await SessionManager.open(session.sessionFile!);
+		const branch = reopened.getBranch();
+		const first = branch.find(
+			e =>
+				e.type === "message" &&
+				e.message.role === "assistant" &&
+				e.message.content.some(c => c.type === "toolCall" && c.id === providerCall.id),
+		);
+		if (first?.type !== "message" || first.message.role !== "assistant") throw new Error("Missing provider response");
+		// Persistence may remember completion, but must not recreate tool dispatch provenance.
+		expect(isProviderResolvedToolCall(first.message.content[0])).toBe(false);
+		expect(first.message).not.toHaveProperty("assistantReplyComplete");
+		expect(JSON.stringify(buildSessionContext(branch, first.id).messages).includes(report)).toBe(local);
+		expect(JSON.stringify(reopened.buildSessionContext().messages)).not.toContain(report);
+		// A missing or malformed field cannot prove that a tool step is terminal.
+		for (const value of [undefined, "true"]) {
+			const incomplete = JSON.parse(
+				JSON.stringify(
+					branch.map(entry => (entry.id === first.id ? { ...entry, assistantReplyComplete: value } : entry)),
+				),
+			);
+			expect(JSON.stringify(buildSessionContext(incomplete, first.id).messages)).toContain(report);
+		}
 	});
 
 	it("restores only framed advisory data from remote compaction and ignores incomplete or superseded context", () => {

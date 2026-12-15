@@ -75,7 +75,7 @@ import {
 } from "../config/model-profile-ownership";
 import { EDIT_SNAPSHOT_EXTERNALIZED_NOTICE, editSnapshotReceipt } from "../edit/renderer";
 import type { TtsrInjectionRecord } from "../export/ttsr";
-import { compactedAudit, RECOVERED_AUDIT_CONTEXT } from "../fresh-audit/compaction";
+import { compactedAudit, endsAuditReply, RECOVERED_AUDIT_CONTEXT } from "../fresh-audit/compaction";
 import { FRESH_AUDIT_RESTART_MESSAGE_TYPE } from "../fresh-audit/evidence";
 import { isRestartSeedMessage, projectableRestartSeeds } from "../fresh-audit/seed-provenance";
 import { assertSafePathComponent } from "../gjc-runtime/session-layout";
@@ -856,6 +856,9 @@ export interface SessionMemoryStats {
 export interface SessionMessageEntry extends SessionEntryBase {
 	type: "message";
 	message: AgentMessage;
+	/** A final assistant reply containing only display-only calls. This fact
+	 * survives JSON without transferring the provider's tool dispatch marker. */
+	assistantReplyComplete?: true;
 	/** Cold-spill marker: when present, heavy message content was moved to durable
 	 *  content-addressed blobs after compaction. The marker is entry-level session
 	 *  metadata (not a message field) so strict message types stay intact. */
@@ -20944,6 +20947,14 @@ export class SessionManager {
 			timestamp: new Date().toISOString(),
 			message,
 		};
+		if (
+			message.role === "assistant" &&
+			Array.isArray(message.content) &&
+			message.content.some(block => block?.type === "toolCall") &&
+			endsAuditReply(message)
+		) {
+			entry.assistantReplyComplete = true;
+		}
 		const priorEntryId = getSessionMessageEntryId(message);
 		associateSessionMessageEntryId(message, entry.id);
 		// Defense-in-depth (#4443): detect directly adjacent thinking/redacted_thinking
