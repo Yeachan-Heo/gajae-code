@@ -2147,6 +2147,11 @@ export async function saveAgentBashOriginalArtifact(
  */
 const VOLATILE_TREE_TTL_MS = 30_000;
 
+/** Set on a volatile-project-context copy that embeds the workspace tree. */
+interface VolatileProjectContextDetails {
+	workspaceTreeSignature: string;
+}
+
 /**
  * Collapse degenerate IRC ephemeral replies before they hit the relay.
  * Models occasionally loop on a single line (~16 reports of N-times-repeated
@@ -19161,12 +19166,12 @@ export class AgentSession {
 		};
 	}
 
-	async #buildVolatileProjectContextMessage(): Promise<CustomMessage> {
+	async #buildVolatileProjectContextMessage(): Promise<CustomMessage<VolatileProjectContextDetails>> {
 		const cwd = this.sessionManager.getCwd();
 		// Date + cwd are refreshed every turn (cheap). The mtime-sorted workspace
 		// tree is expensive to scan and large to carry, so throttle it: rebuild at
 		// most once per VOLATILE_TREE_TTL_MS and only embed the tree block on turns
-		// where the scan actually refreshed. This bounds both the per-turn IO cost
+		// where the scan refreshed and found a changed tree. This bounds both the per-turn IO cost
 		// and the accumulation of stale tree copies in history, while keeping the
 		// content outside the cached system prefix.
 		let includeTree: WorkspaceTree | undefined;
@@ -19203,14 +19208,44 @@ export class AgentSession {
 		if (publishStableWorkspaceTree && includeTree && this.#onWorkspaceTreeReady) {
 			await this.#onWorkspaceTreeReady(includeTree);
 		}
+		// A refreshed scan of an unchanged workspace renders differently only because
+		// its relative ages moved on. Retained copies stay in context for the prompt
+		// cache, so re-embedding such a tree would only repeat tokens.
+		const workspaceTreeSignature = includeTree?.rendered
+			? buildContextInjectionSignature("workspace-tree", [
+					includeTree.rootPath,
+					String(includeTree.truncated),
+					includeTree.contentKey ?? includeTree.rendered,
+				])
+			: undefined;
+		const embeddedTreeSignature =
+			workspaceTreeSignature !== this.#latestRetainedWorkspaceTreeSignature() ? workspaceTreeSignature : undefined;
 		return {
 			role: "custom",
 			customType: "volatile-project-context",
-			content: buildVolatileProjectContext({ cwd, workspaceTree: includeTree }),
+			content: buildVolatileProjectContext({ cwd, workspaceTree: embeddedTreeSignature ? includeTree : undefined }),
+			...(embeddedTreeSignature ? { details: { workspaceTreeSignature: embeddedTreeSignature } } : {}),
 			display: false,
 			attribution: "agent",
 			timestamp: Date.now(),
 		};
+	}
+
+	/**
+	 * Signature of the newest workspace tree the model can still see. Read from live
+	 * state rather than remembered, so after any path drops that copy (rescope,
+	 * compaction, history rewrite, an undelivered prompt) the next scan embeds the
+	 * tree again instead of being suppressed by a stale signature.
+	 */
+	#latestRetainedWorkspaceTreeSignature(): string | undefined {
+		const messages = this.agent.state.messages;
+		for (let index = messages.length - 1; index >= 0; index--) {
+			const message = messages[index];
+			if (message?.role !== "custom" || message.customType !== "volatile-project-context") continue;
+			const details = message.details as VolatileProjectContextDetails | undefined;
+			if (details?.workspaceTreeSignature) return details.workspaceTreeSignature;
+		}
+		return undefined;
 	}
 
 	/**
