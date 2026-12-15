@@ -132,6 +132,31 @@ describe("MiniMax canonical model catalog", () => {
 		}
 	});
 
+	it("bundles MiniMax-M4[1m] on the documented international Anthropic route", () => {
+		const model = getBundledModel("minimax", "MiniMax-M4[1m]");
+
+		expect(model).toMatchObject({
+			id: "MiniMax-M4[1m]",
+			name: "MiniMax-M4[1m]",
+			provider: "minimax",
+			api: "anthropic-messages",
+			baseUrl: "https://api.minimax.io/anthropic",
+			contextWindow: 1_000_000,
+			maxTokens: 256_000,
+			reasoning: true,
+			thinking: {
+				mode: "effort",
+				minLevel: Effort.Low,
+				maxLevel: Effort.Max,
+				defaultLevel: Effort.Max,
+				levels: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max],
+			},
+		});
+		expect(model.cost).toEqual({ input: 0.8, output: 3.1, cacheRead: 0.05, cacheWrite: 0 });
+		expect(modelSupportsReasoningControl(model)).toBe(true);
+		expect(getSupportedEfforts(model)).toEqual([Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max]);
+	});
+
 	it("does not widen unrelated MiniMax catalog aliases", () => {
 		// minimax-v3 was a stale/non-official first-class id and must stay gone.
 		expect(getBundledModel("minimax-code", "minimax-v3")).toBeUndefined();

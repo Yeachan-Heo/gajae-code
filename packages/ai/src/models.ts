@@ -3,7 +3,7 @@ import { $credentialEnv } from "@gajae-code/utils";
 import { registerProviderSafetyStopModel } from "./adapter-internals/provider-safety-stop";
 import { getAnthropicCacheWriteOneHourRate, getAnthropicModelCost, getOpenAIModelCost } from "./model-pricing";
 import { isRetiredModelKey } from "./model-retirements";
-import { applyGeneratedModelPolicies } from "./model-thinking";
+import { applyGeneratedModelPolicies, Effort } from "./model-thinking";
 // `with { type: "file" }` is embedded by `bun build --compile` and resolves to
 // the bunfs path inside standalone binaries (and to the on-disk path in dev).
 // A plain `createRequire` of a `.json` listed as an extra compile entrypoint is
@@ -67,6 +67,35 @@ function getProviderModels(provider: GeneratedProvider): Map<string, Model<Api>>
 		const bundledModel = policyBatch[i]!;
 		registerProviderSafetyStopModel(bundledModel);
 		providerModels.set(policyBatchIds[i]!, bundledModel);
+	}
+	// MiniMax's Anthropic M Plan selector is newer than the generated catalog
+	// seed and must remain available in offline/static model lists. Its 1M
+	// context, 256K output cap, pricing, and effort levels are documented at
+	// https://platform.minimax.io/docs/guides/text-generation and
+	// https://platform.minimax.io/docs/pricing/overview.
+	if (provider === "minimax" && !providerModels.has("MiniMax-M4[1m]")) {
+		const miniMaxM4: Model<"anthropic-messages"> = {
+			id: "MiniMax-M4[1m]",
+			name: "MiniMax-M4[1m]",
+			api: "anthropic-messages",
+			provider: "minimax",
+			baseUrl: "https://api.minimax.io/anthropic",
+			reasoning: true,
+			input: ["text", "image"],
+			cost: { input: 0.8, output: 3.1, cacheRead: 0.05, cacheWrite: 0 },
+			contextWindow: 1_000_000,
+			maxTokens: 256_000,
+			thinking: {
+				mode: "effort",
+				minLevel: Effort.Low,
+				maxLevel: Effort.Max,
+				defaultLevel: Effort.Max,
+				levels: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max],
+			},
+		};
+		applyGeneratedModelPolicies([miniMaxM4]);
+		registerProviderSafetyStopModel(miniMaxM4);
+		providerModels.set(miniMaxM4.id, miniMaxM4);
 	}
 	providerModelRegistry.set(provider, providerModels);
 	return providerModels;

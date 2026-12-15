@@ -856,18 +856,33 @@ function applyGeneratedModelPolicy(model: ApiModel<Api>, parsedModel: ParsedMode
 	if (model.provider === "xai" && (model.id === "grok-4.5" || model.id === "grok-4.6")) {
 		model.maxTokens = Math.min(model.maxTokens, 64_000);
 	}
-	// MiniMax-M3's official Token Plan routes expose a 1M context window.
+	// MiniMax's official Token Plan [1m] routes expose a 1M context window.
 	// Scope the correction to the four first-class regional MiniMax routes
-	// (canonical id plus the Anthropic Token Plan `[1m]` id); unrelated
+	// (canonical ids plus the Anthropic Token Plan `[1m]` ids); unrelated
 	// catalog aliases and providers keep their own contracts.
+	const isFirstPartyMiniMaxRoute =
+		model.provider === "minimax" ||
+		model.provider === "minimax-cn" ||
+		model.provider === "minimax-code" ||
+		model.provider === "minimax-code-cn";
 	if (
-		(model.id === "MiniMax-M3" || model.id === "MiniMax-M3[1m]") &&
-		(model.provider === "minimax" ||
-			model.provider === "minimax-cn" ||
-			model.provider === "minimax-code" ||
-			model.provider === "minimax-code-cn")
+		((model.id === "MiniMax-M3" || model.id === "MiniMax-M3[1m]") && isFirstPartyMiniMaxRoute) ||
+		(model.id === "MiniMax-M4[1m]" && model.provider === "minimax")
 	) {
 		model.contextWindow = 1_000_000;
+	}
+	if (model.provider === "minimax" && model.id === "MiniMax-M4[1m]") {
+		model.maxTokens = 256_000;
+		model.cost = { input: 0.8, output: 3.1, cacheRead: 0.05, cacheWrite: 0 };
+		model.reasoning = true;
+		model.input = ["text", "image"];
+		model.thinking = {
+			mode: "effort",
+			minLevel: Effort.Low,
+			maxLevel: Effort.Max,
+			defaultLevel: Effort.Max,
+			levels: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max],
+		};
 	}
 	// Google Gemini 4 Argon supports up to 65,536 output tokens across provider
 	// aliases. Strip catalog provider prefixes and OpenRouter's batch suffix.
