@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, setDefaultTimeout, vi } from "bun:test";
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -89,6 +89,18 @@ import { createTestSession, type TestSessionContext, userMsg } from "../utilitie
 // the hooks that build and dispose those sessions.
 const SESSION_HOOK_TIMEOUT_MS = 30_000;
 setDefaultTimeout(SESSION_HOOK_TIMEOUT_MS);
+
+// Each lifecycle fixture uses a new agent directory. Don't leave a detached broker
+// per fixture waiting for idle shutdown. Tests that need a broker must start it explicitly.
+let previousBrokerAutostart: string | undefined;
+beforeAll(() => {
+	previousBrokerAutostart = process.env.GJC_SDK_BROKER_AUTOSTART;
+	process.env.GJC_SDK_BROKER_AUTOSTART = "0";
+});
+afterAll(() => {
+	if (previousBrokerAutostart === undefined) delete process.env.GJC_SDK_BROKER_AUTOSTART;
+	else process.env.GJC_SDK_BROKER_AUTOSTART = previousBrokerAutostart;
+});
 
 const RESTART_CHOICE = "Restart from audit (new clean session)";
 const SHARE_CHOICE = "Share the audit and continue here";
