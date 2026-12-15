@@ -426,7 +426,7 @@ it("the parent discovery budget covers child-fence contention plus a full startu
 	}
 }, 60_000);
 
-it("the parent budget composes stale retirement, child-fence contention, and startup", async () => {
+it("the parent budget composes retirement-fence contention, stale retirement, and startup", async () => {
 	const dir = await temp();
 	const ready = path.join(dir, "expiring-stale.ready");
 	const retirementRequested = path.join(dir, "stale-retirement.requested");
