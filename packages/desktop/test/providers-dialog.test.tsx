@@ -428,20 +428,35 @@ suite("Providers dialog in the mounted app", () => {
 			// catalog, read again, no longer lists it.
 			await page.click(".provider-back");
 			await (await page.waitForSelector('.provider-row[data-provider-id="alpha"]'))?.click();
+			// Record even a short-lived error before either held reply can update the detail.
+			const alerts = await page.evaluateHandle(() => {
+				const dialog = document.querySelector("dialog.providers-dialog[open]");
+				if (!dialog) throw new Error("Missing providers dialog");
+				const selector = '[role="alert"]';
+				let seen = !!dialog.querySelector(selector);
+				const observer = new MutationObserver(records => {
+					for (const record of records) {
+						for (const node of record.addedNodes) {
+							if (node instanceof Element && (node.matches(selector) || node.querySelector(selector))) seen = true;
+						}
+					}
+				});
+				observer.observe(dialog, { childList: true, subtree: true });
+				return () => {
+					observer.disconnect();
+					return seen;
+				};
+			});
 			await answer(page, "auth.accounts.list", "alpha", refused);
 			await answer(page, "auth.providers", null, { result: [...fixtureProviders, beta] });
 			// Reconciliation drops the catalog name, then removes the accounts section. The modal
 			// recenters as it shrinks, so activate Back by label rather than by its old coordinates.
-			const outcome = await page.waitForFunction(() => {
-				const dialog = document.querySelector("dialog.providers-dialog[open]");
-				if (dialog?.querySelector('[role="alert"]')) return "refusal";
-				const detail = dialog?.querySelector(".provider-detail");
-				if (detail?.querySelector("h3")?.textContent === "alpha" && !detail.querySelector(".provider-accounts")) {
-					return "reconciled";
-				}
-				return false;
-			}, { polling: "mutation" });
-			expect(await outcome.jsonValue()).toBe("reconciled");
+			await page.waitForFunction(() => {
+				const detail = document.querySelector("dialog.providers-dialog[open] .provider-detail");
+				return detail?.querySelector("h3")?.textContent === "alpha" && !detail.querySelector(".provider-accounts");
+			});
+			expect(await alerts.evaluate(stop => stop())).toBe(false);
+			await alerts.dispose();
 			expect(await page.$('dialog.providers-dialog [role="alert"]')).toBeNull();
 			await clickInDialog(page, "All providers");
 			await page.waitForSelector('.providers-panel[data-step="list"] .provider-row[data-provider-id="beta"]');
