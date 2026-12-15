@@ -432,10 +432,16 @@ suite("Providers dialog in the mounted app", () => {
 			await answer(page, "auth.providers", null, { result: [...fixtureProviders, beta] });
 			// Reconciliation drops the catalog name, then removes the accounts section. The modal
 			// recenters as it shrinks, so activate Back by label rather than by its old coordinates.
-			await page.waitForFunction(() => {
-				const detail = document.querySelector("dialog.providers-dialog[open] .provider-detail");
-				return detail?.querySelector("h3")?.textContent === "alpha" && !detail.querySelector(".provider-accounts");
-			});
+			const outcome = await page.waitForFunction(() => {
+				const dialog = document.querySelector("dialog.providers-dialog[open]");
+				if (dialog?.querySelector('[role="alert"]')) return "refusal";
+				const detail = dialog?.querySelector(".provider-detail");
+				if (detail?.querySelector("h3")?.textContent === "alpha" && !detail.querySelector(".provider-accounts")) {
+					return "reconciled";
+				}
+				return false;
+			}, { polling: "mutation" });
+			expect(await outcome.jsonValue()).toBe("reconciled");
 			expect(await page.$('dialog.providers-dialog [role="alert"]')).toBeNull();
 			await clickInDialog(page, "All providers");
 			await page.waitForSelector('.providers-panel[data-step="list"] .provider-row[data-provider-id="beta"]');
