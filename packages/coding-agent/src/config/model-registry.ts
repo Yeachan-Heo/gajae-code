@@ -8235,6 +8235,7 @@ export class ModelRegistry {
 
 	/** Check credential availability without resolving keys or refreshing OAuth tokens. */
 	hasUsableAuthForProvider(provider: string, sessionId?: string): boolean {
+		this.#refreshRotatingConfigApiKey(provider);
 		return this.authStorage.hasUsableAuth(provider, {
 			owner: this.#authStorageConfigOwner,
 			sessionId,
