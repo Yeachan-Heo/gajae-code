@@ -17676,7 +17676,8 @@ export class AgentSession {
 		try {
 			// The share is already in history. Only check current size: replaying the
 			// previous assistant's maintenance can independently schedule a retry.
-			if (audit) await this.#checkEstimatedContextBeforePrompt([]);
+			if (audit)
+				await this.#checkEstimatedContextBeforePrompt(this.#pendingNextTurnMessages.map(entry => entry.message));
 			// Race the entire preparation (volatile context, hindsight) against the preflight signal.
 			// If abort occurs during preparation, the signal is checked before Agent.continue.
 			const preparedState = await this.#awaitPromptPreflight(
@@ -17702,9 +17703,14 @@ export class AgentSession {
 				this.#resumeFromOwnedCompletion();
 				bindAuditTurn(this);
 			}
-			await this.agent.continue({
+			// The audit is already persisted. Only the queued context is new input.
+			const count = audit ? this.#pendingNextTurnMessages.length : 0;
+			const context: AgentMessage[] = [];
+			if (count) this.#appendEligibleRootContext(context, count);
+			const options = {
 				...this.#managedFallbackPromptOptions(),
 				onRunAccepted: (handle: AttemptRunHandle) => {
+					if (count) this.#consumeRootContext(count);
 					continuationSdkRunToken = this.#activeSdkRunToken;
 					this.#acceptSdkAttemptRun(
 						handle,
@@ -17715,7 +17721,9 @@ export class AgentSession {
 					);
 					if (hindsightRecall) hindsightState?.markRecallSnippetInjected(hindsightRecall);
 				},
-			});
+			};
+			if (context.length) await this.agent.prompt(context, options);
+			else await this.agent.continue(options);
 			if (continuationSdkRunToken === undefined) await this.#waitForPostPromptRecovery();
 		} catch (error) {
 			if (isPromptPreflightCancelledError(error)) {
@@ -20411,10 +20419,7 @@ export class AgentSession {
 				// abort must be dropped (and fresh ones allocate a fresh lineage)
 				// even though the deferred queueing path never ran the classifier
 				// (review thread P1).
-				for (const entry of this.#pendingNextTurnMessages.slice(0, pendingNextTurnMessageCount)) {
-					if (ownedCompletionResumeAction(entry.message as never) === "drop") continue;
-					messages.push(entry.message);
-				}
+				this.#appendEligibleRootContext(messages, pendingNextTurnMessageCount);
 				messages.push(...fileMentionMessages);
 				if (hindsightRecall) {
 					// Recall is provider-only context for this request. It must precede
@@ -20514,17 +20519,7 @@ export class AgentSession {
 						recallMarked = true;
 						this.getHindsightSessionState()?.markRecallSnippetInjected(hindsightRecall);
 					}
-					if (pendingNextTurnMessageCount > 0) {
-						// The captured prefix is consumed here whether its entries were
-						// injected or dropped. Settle every owned envelope at this
-						// consumption boundary; the helper retains registrations whose
-						// jobs are still running, while non-persistent monitor jobs
-						// already cancelled after delivery cannot produce another
-						// settlement (review thread P2).
-						const consumedPrefix = this.#pendingNextTurnMessages.slice(0, pendingNextTurnMessageCount);
-						this.#settleDeliveredOwnedRegistrations(consumedPrefix.map(entry => entry.message));
-						this.#pendingNextTurnMessages.splice(0, pendingNextTurnMessageCount);
-					}
+					if (pendingNextTurnMessageCount > 0) this.#consumeRootContext(pendingNextTurnMessageCount);
 					if (this.#cancelAndSubmitInProgress) this.#cancelAndSubmitPendingNextTurnDrained = true;
 				},
 			};
@@ -21377,6 +21372,19 @@ export class AgentSession {
 	/** Test-only abort outcome override; undefined retains the production abort race. */
 	setCancelAndSubmitAbortOutcomeProviderForTests(provider: (() => Promise<AbortOutcome>) | undefined): void {
 		this.#cancelAndSubmitAbortOutcomeProviderForTests = provider;
+	}
+
+	#appendEligibleRootContext(messages: AgentMessage[], count: number): void {
+		for (const entry of this.#pendingNextTurnMessages.slice(0, count)) {
+			if (ownedCompletionResumeAction(entry.message as never) !== "drop") messages.push(entry.message);
+		}
+	}
+
+	// Only an accepted root consumes the captured prefix. Settle delivered and
+	// denied envelopes alike; registrations for running jobs stay live.
+	#consumeRootContext(count: number): void {
+		const prefix = this.#pendingNextTurnMessages.splice(0, count);
+		this.#settleDeliveredOwnedRegistrations(prefix.map(entry => entry.message));
 	}
 
 	#queueHiddenNextTurnMessage(

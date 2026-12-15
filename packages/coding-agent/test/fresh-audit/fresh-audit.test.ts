@@ -3402,6 +3402,55 @@ describe("fresh-audit publication and sharing", () => {
 		expect(auditEntries(ctx.session)).toHaveLength(1);
 	});
 
+	it.each([
+		false,
+		true,
+	])("delivers external next-turn context with the review, only consuming it on acceptance (refuse: %s)", async refuse => {
+		await submit();
+		setThemeInstance(await loadTestTheme());
+		const { session } = ctx;
+		const marker = "external-monitor-finished";
+		beforeMainReply = async () => {
+			beforeMainReply = undefined;
+			await session.sendCustomMessage(
+				{ customType: "monitor-exit", content: marker, display: false },
+				{ deliverAs: "nextTurn", origin: "external", triggerTurn: false },
+			);
+		};
+		beforeCriticReply = async () => {
+			await session.prompt("Check the export again");
+		};
+		let restore: (() => void) | undefined;
+		const tui = view(() => {
+			expect(session.getPendingNextTurnMessagesForTests()).toHaveLength(1);
+			if (refuse) {
+				const reject = vi
+					.spyOn(session.agent, "prompt")
+					.mockRejectedValueOnce(new Error("review admission refused"));
+				restore = () => reject.mockRestore();
+			}
+			return SHARE_CHOICE;
+		});
+		try {
+			await tui.command.handleFreshAuditCommand("");
+		} finally {
+			restore?.();
+		}
+		expect(session.getPendingNextTurnMessagesForTests()).toHaveLength(refuse ? 1 : 0);
+		if (refuse) {
+			expect(tui.showError).toHaveBeenCalledWith(expect.stringContaining("review admission refused"));
+			expect(mock.calls).toHaveLength(2);
+		} else {
+			expect(tui.showError).not.toHaveBeenCalled();
+			const wire = JSON.stringify(mock.calls.at(-1)?.context.messages);
+			expect(wire.split(marker)).toHaveLength(2);
+			expect(wire.split(auditEntries(session)[0].artifact)).toHaveLength(2);
+		}
+		await session.prompt("Summarize the result");
+		expect(session.getPendingNextTurnMessagesForTests()).toHaveLength(0);
+		expect(JSON.stringify(mock.calls.at(-1)?.context.messages).split(marker)).toHaveLength(2);
+	});
+
 	it("flags an in-progress main response without counting it as a completed turn", async () => {
 		await submit();
 		setThemeInstance(await loadTestTheme());
