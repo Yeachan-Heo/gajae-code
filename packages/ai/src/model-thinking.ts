@@ -620,14 +620,21 @@ export function requiresAnthropicThinkingDisableWhenOff(modelId: string): boolea
 }
 
 /**
- * Fable 5.2+ and MiniMax-M4 reason when `thinking` is omitted and reject an explicit
+ * Fable 5.2+ thinks whenever `thinking` is omitted and rejects an explicit
  * `type: "disabled"`, so a user-facing Off choice cannot be honored. Selectors must not
  * offer Off for these models; requests keep omitting the provider-rejected field.
  */
-export function isAnthropicThinkingAlwaysOn(model: ApiModel<Api>): boolean {
-	if (isMiniMaxM4AnthropicModel(model)) return true;
-	const parsed = parseAnthropicModel(getCanonicalModelId(model.id));
+export function isAnthropicThinkingAlwaysOn(modelId: string): boolean {
+	const parsed = parseAnthropicModel(getCanonicalModelId(modelId));
 	return parsed?.kind === "fable" && semverGte(parsed.version, "5.2");
+}
+
+/**
+ * Model-aware always-on predicate: Fable 5.2+ by id, plus MiniMax-M4 on its
+ * first-party Anthropic-compatible route.
+ */
+export function isAnthropicThinkingAlwaysOnModel(model: ApiModel<Api>): boolean {
+	return isMiniMaxM4AnthropicModel(model) || isAnthropicThinkingAlwaysOn(model.id);
 }
 
 /** Whether a model is MiniMax M4 on its first-party Anthropic-compatible route. */
