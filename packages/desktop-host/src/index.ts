@@ -60,9 +60,12 @@ export async function main(): Promise<void> {
 	});
 	try {
 		await serveProtocol(process.stdin, traced, emit);
-	} catch {
+	} catch (error) {
 		if (!stopping) {
-			emit({ type: "fatal", error: "Desktop host transport failed" });
+			emit({
+				type: "fatal",
+				error: error instanceof UnsavedSessionShutdownError ? error.message : "Desktop host transport failed",
+			});
 			process.exitCode = 1;
 		}
 	} finally {
