@@ -886,7 +886,8 @@ export function createGjcTmuxSession(
 	const serverEnv = launch ? executionEnv : { ...tmuxServerEnvironment(identityEnv), ...managedEnvironment };
 	// A TMUX_TMPDIR/default socket that already exists belongs to a running server.
 	// Its saved PATH is authoritative; a project PATH must not choose the pane executable.
-	const reusedServerWithoutPath = !launch && platform !== "win32" && !serverEnv.PATH && tmuxDefaultSocketPresent(serverEnv);
+	const reusedServerWithoutPath =
+		!launch && platform !== "win32" && !serverEnv.PATH && tmuxDefaultSocketPresent(serverEnv);
 	const resolutionEnv = reusedServerWithoutPath ? serverEnv : executionEnv;
 	// The npm entry point uses /usr/bin/env bun. Its interpreter needs the lookup
 	// path in this pane even though the shared server must not retain it.

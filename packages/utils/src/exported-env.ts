@@ -1,5 +1,5 @@
-import { readFileSync } from "node:fs";
 import { dlopen, FFIType } from "bun:ffi";
+import { readFileSync } from "node:fs";
 
 /**
  * This process's environment as it started, where Bun loaded no `.env` file into it: in a compiled
