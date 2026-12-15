@@ -177,6 +177,7 @@ export default class Index extends Command {
 			return;
 		}
 
+		const launchProjectDir = process.cwd();
 		let launch: PreparedLaunchWorktree;
 		let reservation: LaunchWorktreeReservation | undefined;
 		try {
@@ -212,6 +213,7 @@ export default class Index extends Command {
 					cwd: launch.cwd,
 					worktreeBranch: launch.worktree.enabled && !launch.worktree.detached ? launch.worktree.branchName : null,
 					project: launch.cwd,
+					launchProjectDir: launch.worktree.enabled ? launchProjectDir : undefined,
 				})
 			)
 				return;

@@ -69,6 +69,8 @@ import {
 	resolveGjcTmuxCommand,
 	resolveGjcTmuxProviderContext,
 	tmuxClientFlags,
+	tmuxPaneModeEnvironment,
+	tmuxServerEnvironment,
 	tmuxSocketFlags,
 	tmuxSocketPath,
 } from "./tmux-common";
@@ -865,8 +867,13 @@ export function createGjcTmuxSession(
 				}
 			: {}),
 	};
-	const childEnvironment: Record<string, string> = { ...(launch?.env ?? {}), ...managedEnvironment };
+	const childEnvironment: Record<string, string> = {
+		...(launch ? launch.env : tmuxPaneModeEnvironment(env)),
+		...managedEnvironment,
+	};
 	const executionEnv = { ...identityEnv, ...managedEnvironment };
+	// A broker has already chosen what its sessions inherit.
+	const serverEnv = launch ? executionEnv : { ...tmuxServerEnvironment(identityEnv), ...managedEnvironment };
 	const shellQuote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
 	const supervisorArgv = options.supervisorArgvForTest ?? managedOwnerSupervisorArgv(platform);
 	const command =
@@ -1020,9 +1027,9 @@ export function createGjcTmuxSession(
 							stdout: "pipe",
 							stderr: "pipe",
 							stdin: Buffer.from(stdinLine),
-							env: executionEnv,
+							env: serverEnv,
 						})
-					: Bun.spawnSync(argv, { stdout: "pipe", stderr: "pipe", env: executionEnv });
+					: Bun.spawnSync(argv, { stdout: "pipe", stderr: "pipe", env: serverEnv });
 				return { exitCode: result.exitCode, stdout: result.stdout.toString(), stderr: result.stderr.toString() };
 			} finally {
 				assertGjcTmuxStagedMutationAuthoritySync(authority);

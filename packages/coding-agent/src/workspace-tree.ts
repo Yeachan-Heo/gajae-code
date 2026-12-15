@@ -40,6 +40,12 @@ export interface DirectoryTree {
 export interface WorkspaceTree extends DirectoryTree {
 	/** AGENTS.md files beneath the root whose rules may apply to subdirectories. */
 	agentsMdFiles: string[];
+	/**
+	 * Wall-clock-independent identity of `rendered`: the shown entries with their
+	 * size and absolute mtime. Two scans with equal keys differ only in the
+	 * relative-age column, which changes with elapsed time alone.
+	 */
+	contentKey?: string;
 }
 
 export interface BuildDirectoryTreeOptions {
@@ -91,7 +97,7 @@ export async function buildDirectoryTree(cwd: string, options: BuildDirectoryTre
 		rootLimit,
 		lineCap: options.lineCap === undefined ? null : options.lineCap,
 		nativeTruncated,
-	});
+	}).tree;
 }
 
 /**
@@ -111,13 +117,13 @@ export async function buildWorkspaceTree(cwd: string, options: BuildWorkspaceTre
 			collectAgentsMd: true,
 			timeoutMs: options.timeoutMs,
 		});
-		const tree = assembleTree(rootPath, result.entries, {
+		const { tree, contentKey } = assembleTree(rootPath, result.entries, {
 			perDirLimit: WORKSPACE_DEFAULTS.perDirLimit,
 			rootLimit: WORKSPACE_DEFAULTS.perDirLimit,
 			lineCap: WORKSPACE_DEFAULTS.lineCap,
 			nativeTruncated: result.truncated,
 		});
-		return { ...tree, agentsMdFiles: result.agentsMdFiles };
+		return { ...tree, agentsMdFiles: result.agentsMdFiles, contentKey };
 	} catch {
 		return { ...emptyTree(rootPath), agentsMdFiles: [] };
 	}
@@ -142,6 +148,7 @@ interface RenderedLine {
 	isRoot: boolean;
 	size?: string;
 	age?: string;
+	mtimeMs?: number;
 }
 
 interface AssembleOptions {
@@ -151,7 +158,11 @@ interface AssembleOptions {
 	nativeTruncated: boolean;
 }
 
-function assembleTree(rootPath: string, entries: readonly GlobMatch[], opts: AssembleOptions): DirectoryTree {
+function assembleTree(
+	rootPath: string,
+	entries: readonly GlobMatch[],
+	opts: AssembleOptions,
+): { tree: DirectoryTree; contentKey: string } {
 	// Bucket entries by parent path. The native walker may yield siblings in
 	// any order across worker threads, so we group by string key and sort once
 	// per directory below.
@@ -209,10 +220,13 @@ function assembleTree(rootPath: string, entries: readonly GlobMatch[], opts: Ass
 	const { lines, elidedCount } = applyLineCap(rawLines, opts.lineCap);
 
 	return {
-		rootPath,
-		rendered: formatLines(lines),
-		truncated: truncated || elidedCount > 0,
-		totalLines: lines.length,
+		tree: {
+			rootPath,
+			rendered: formatLines(lines),
+			truncated: truncated || elidedCount > 0,
+			totalLines: lines.length,
+		},
+		contentKey: lines.map(line => `${line.label}\0${line.size ?? ""}\0${line.mtimeMs ?? ""}`).join("\n"),
 	};
 }
 
@@ -232,6 +246,7 @@ function renderNode(node: Node, nowMs: number, out: RenderedLine[]): void {
 			isRoot: false,
 			size: node.isDir ? undefined : formatBytes(node.size),
 			age: formatAge(Math.max(0, Math.floor((nowMs - node.mtimeMs) / 1000))),
+			mtimeMs: node.mtimeMs,
 		});
 	}
 
