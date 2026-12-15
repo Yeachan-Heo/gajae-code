@@ -66,7 +66,7 @@ describe.skipIf(process.platform === "win32")("the environment of a command that
 describe("the mode that a pane command carries", () => {
 	const MODULE = path.join(import.meta.dir, "..", "src", "gjc-runtime", "tmux-common.ts");
 	/** What `tmuxPaneModeEnvironment` gives for the shell `shell` in a project whose `.env` sets `BUN_ENV`. */
-	async function paneModes(shell: Env, platform?: NodeJS.Platform): Promise<Env> {
+	async function paneModes(shell: Env, platform?: NodeJS.Platform, ...flags: string[]): Promise<Env> {
 		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-tl-")));
 		roots.push(root);
 		await fs.writeFile(path.join(root, ".env"), dotenv({ BUN_ENV: "production" }));
@@ -74,7 +74,7 @@ describe("the mode that a pane command carries", () => {
 			import { tmuxPaneModeEnvironment } from ${JSON.stringify(MODULE)};
 			${platform ? `Object.defineProperty(process, "platform", { value: ${JSON.stringify(platform)} });` : ""}
 			console.log(JSON.stringify(tmuxPaneModeEnvironment(process.env)));`;
-		const result = Bun.spawnSync([process.execPath, "-e", script], {
+		const result = Bun.spawnSync([process.execPath, ...flags, "-e", script], {
 			cwd: root,
 			env: { HOME: path.join(root, "home"), PATH: process.env.PATH ?? "", ...shell },
 		});
@@ -91,6 +91,12 @@ describe("the mode that a pane command carries", () => {
 	it("is none where the shell's own cannot be told from the project's", async () => {
 		expect(await paneModes({ BUN_ENV: "production" }, "win32")).toEqual({});
 		expect(await paneModes({}, "win32")).toEqual({});
+	});
+
+	// Then the environment the process started with is the shell's, as in a compiled GJC.
+	it("is the shell's where Bun loaded no .env file, also on Windows", async () => {
+		expect(await paneModes({ BUN_ENV: "production" }, "win32", "--no-env-file")).toEqual({ BUN_ENV: "production" });
+		expect(await paneModes({}, "win32", "--no-env-file")).toEqual({});
 	});
 });
 

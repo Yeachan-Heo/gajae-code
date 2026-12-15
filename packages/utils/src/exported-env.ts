@@ -2,6 +2,17 @@ import { dlopen, FFIType } from "bun:ffi";
 import * as fs from "node:fs";
 
 /**
+ * This process's environment as it started, where Bun loaded no `.env` file into it: in a compiled
+ * GJC, which has no dotenv autoload (its modules are embedded, as `isEmbeddedCompiledModule` tells),
+ * and with `--no-env-file`. Taken before `env.ts`, which imports this module, installs any value.
+ * The copy keeps the real values: `bun build --compile` replaces `process.env.NAME` only.
+ */
+const startupEnv =
+	process.execArgv.includes("--no-env-file") || /\$bunfs|~BUN|%7EBUN/.test(import.meta.url)
+		? { ...process.env }
+		: undefined;
+
+/**
  * The value of `name` in the environment this process was started with, also where Bun loaded
  * a `.env` file that sets the same name: Bun keeps those values, and assignments to `process.env`,
  * to itself. `undefined` if it was not set, `null` if this system offers no way to tell.
@@ -25,5 +36,10 @@ export function exportedEnvValue(name: string): string | undefined | null {
 	} catch {
 		// As on a system without either.
 	}
-	return null;
+	if (startupEnv === undefined) return null;
+	// Windows names are case-insensitive.
+	const key = process.platform === "win32" ? name.toUpperCase() : name;
+	return Object.entries(startupEnv).find(
+		([entry]) => (process.platform === "win32" ? entry.toUpperCase() : entry) === key,
+	)?.[1];
 }
