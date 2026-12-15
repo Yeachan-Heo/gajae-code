@@ -33,6 +33,39 @@ function makeTempDir(): string {
  * in-memory entries.
  */
 describe("SessionManager managed append overflow recovery", () => {
+	it("shrinks a capped transcript even when the compaction summary itself cannot fit (#8006)", async () => {
+		const root = makeTempDir();
+		const cwd = path.join(root, "workspace");
+		await fs.promises.mkdir(cwd);
+		const destination = SessionManager.managedDestination(cwd, path.join(root, "agent"));
+		if (destination.kind !== "managed") throw new Error("Expected managed destination");
+		const manager = SessionManager.create(cwd, destination);
+		try {
+			manager.appendMessage({ role: "user", content: [{ type: "text", text: "x".repeat(8192) }], timestamp: 1 });
+			const kept = manager.appendMessage({ role: "user", content: "keep me", timestamp: 2 });
+			await manager.ensureOnDisk();
+			const file = manager.getSessionFile();
+			if (!file) throw new Error("Expected managed session file");
+			const before = Bun.file(file).size;
+			vi.spyOn(ManagedSessionDescendantStore.prototype, "appendExpectedSync").mockImplementationOnce(() => {
+				throw new Error("content_too_large");
+			});
+			vi.spyOn(ManagedSessionDescendantStore.prototype, "replaceExpectedIdentitySync").mockImplementationOnce(() => {
+				throw new Error("content_too_large");
+			});
+			const id = manager.appendCompaction("summary", undefined, kept, 2000);
+			expect(Bun.file(file).size).toBeLessThan(before);
+			manager.appendMessage({ role: "user", content: "after compaction", timestamp: 3 });
+			await manager.flush();
+			const transcript = await Bun.file(file).text();
+			expect(transcript).toContain(id);
+			expect(transcript).toContain("keep me");
+			expect(transcript).toContain("after compaction");
+		} finally {
+			await manager.close();
+		}
+	});
+
 	it("recovers from content_too_large via full-rewrite instead of poisoning", async () => {
 		const root = makeTempDir();
 		const cwd = path.join(root, "workspace");
