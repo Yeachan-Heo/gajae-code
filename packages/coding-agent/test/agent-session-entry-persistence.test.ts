@@ -182,6 +182,30 @@ describe("AgentSession dispose after a refused first publication", () => {
 		}
 	});
 
+	it("remembers a failed provider close even after model switching removes its state", async () => {
+		const f = await fixture();
+		const { agent, model } = f.session;
+		if (!model || !agent.providerSessionState) throw new Error("Expected a model and provider state");
+		agent.setModel({ ...model, api: "openai-responses" });
+		const key = `openai-responses:${model.provider}`;
+		const close = vi.fn(() => {
+			throw new Error("switch cleanup failed");
+		});
+		agent.providerSessionState.set(key, { close });
+		await f.session.setModel(model);
+		expect(close).toHaveBeenCalledTimes(1);
+		expect(agent.providerSessionState.has(key)).toBe(false);
+		const replace = await refuseFirstPublication(f);
+		try {
+			const failure = await captureRejection(f.session.awaitDisposeCompletion());
+			forgetDisposedSession(f.session);
+			expect(f.session.canReleaseDependenciesAfterDisposeFailure(failure)).toBe(false);
+			expect(close).toHaveBeenCalledTimes(1);
+		} finally {
+			replace.mockRestore();
+		}
+	});
+
 	it("does not accept another session's released aggregate", async () => {
 		const released = await fixture();
 		const replace = await refuseFirstPublication(released);

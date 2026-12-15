@@ -14850,16 +14850,22 @@ export class AgentSession {
 		this.agent.providerSessionState = providerSessionState;
 	}
 
-	#closeProviderSessionMap(providerSessionState: Map<string, ProviderSessionState>, reason: string): void {
-		for (const [providerKey, state] of providerSessionState) {
-			try {
-				state.close();
-			} catch (error) {
-				// The map is cleared below, so later disposal cannot retry or prove this owner retired.
-				this.#providerCloseFailed = true;
-				logger.warn("Failed to close provider session state", { providerKey, reason, error: String(error) });
-			}
+	#closeProviderState(state: ProviderSessionState, providerKey: string, reason: string): void {
+		try {
+			state.close();
+		} catch (error) {
+			// The entry is removed even on failure, so disposal cannot retry or prove retirement.
+			this.#providerCloseFailed = true;
+			logger.warn("Failed to close provider session state", {
+				providerKey,
+				reason,
+				error: safeErrorDescription(error),
+			});
 		}
+	}
+
+	#closeProviderSessionMap(providerSessionState: Map<string, ProviderSessionState>, reason: string): void {
+		for (const [providerKey, state] of providerSessionState) this.#closeProviderState(state, providerKey, reason);
 		providerSessionState.clear();
 	}
 
@@ -30706,15 +30712,7 @@ export class AgentSession {
 			const state = this.#providerSessionState.get(providerKey);
 			if (!state) continue;
 
-			try {
-				state.close();
-			} catch (error) {
-				logger.warn("Failed to close provider session state during model switch", {
-					providerKey,
-					error: String(error),
-				});
-			}
-
+			this.#closeProviderState(state, providerKey, "model switch");
 			this.#providerSessionState.delete(providerKey);
 		}
 	}
@@ -36207,16 +36205,7 @@ export class AgentSession {
 							);
 						}
 					} finally {
-						for (const state of providerSessionState.values()) {
-							try {
-								state.close();
-							} catch (error) {
-								logger.debug("Failed to close /btw provider session state", {
-									error: safeErrorDescription(error),
-								});
-							}
-						}
-						providerSessionState.clear();
+						this.#closeProviderSessionMap(providerSessionState, "/btw");
 						sideAttempt.dispose();
 						this.#attemptRecordStore.retire(sideAttempt.scope);
 					}
