@@ -1007,13 +1007,14 @@ describe("Telegram daemon retained owner lifecycle", () => {
 	});
 
 	test.each([
-		["an older serving epoch", 1, undefined, "reloaded"],
-		["the same serving epoch", SERVING_EPOCH, undefined, "reloaded"],
-		["an abandoned reload reservation", SERVING_EPOCH, { requesterPid: 703 }, "reloaded"],
-		["a live requester", SERVING_EPOCH, { requesterPid: 707 }, "blocked_identity"],
-		["a completed attempt", SERVING_EPOCH, {}, "blocked_identity"],
-		["a different predecessor", SERVING_EPOCH, { requesterPid: 703, ownerId: "earlier" }, "blocked_identity"],
-	] as const)("reload handoff with %s", async (_description, servingEpoch, attempt, expected) => {
+		["an older serving epoch", 1, undefined, "reloaded", false],
+		["the same serving epoch", SERVING_EPOCH, undefined, "reloaded", false],
+		["a failed completion write", SERVING_EPOCH, undefined, "reloaded", true],
+		["an abandoned reload reservation", SERVING_EPOCH, { requesterPid: 703 }, "reloaded", false],
+		["a live requester", SERVING_EPOCH, { requesterPid: 707 }, "blocked_identity", false],
+		["a completed attempt", SERVING_EPOCH, {}, "blocked_identity", false],
+		["a different predecessor", SERVING_EPOCH, { requesterPid: 703, ownerId: "earlier" }, "blocked_identity", false],
+	] as const)("reload handoff with %s", async (_description, servingEpoch, attempt, expected, failWrite) => {
 		const agentDir = tempAgentDir();
 		try {
 			const daemonSettings = settings(agentDir);
@@ -1062,6 +1063,11 @@ describe("Telegram daemon retained owner lifecycle", () => {
 						if (signal === "SIGTERM") alive.delete(pid);
 					},
 					spawn: (_command, args) => {
+						if (failWrite) {
+							// Fail the atomic rename only after the reservation succeeded.
+							fs.unlinkSync(attemptPath);
+							fs.mkdirSync(attemptPath);
+						}
 						successorOwnerId = args[args.indexOf("--owner-id") + 1];
 						alive.add(successorPid);
 						return { pid: successorPid, unref: () => {} };
@@ -1087,7 +1093,7 @@ describe("Telegram daemon retained owner lifecycle", () => {
 				expect(signals).toEqual([]);
 				return;
 			}
-			expect(await Bun.file(attemptPath).json()).not.toHaveProperty("requesterPid");
+			if (!failWrite) expect(await Bun.file(attemptPath).json()).not.toHaveProperty("requesterPid");
 			expect(signals).toEqual([[predecessorPid, "SIGTERM"]]);
 			expect(await readDaemonState(daemonSettings)).toMatchObject({
 				pid: successorPid,

@@ -3553,7 +3553,9 @@ async function ensureTelegramDaemonRunningDetailedOnce(
 					const upgrade = await controller.reloadForGenerationUpgrade({}, spawned.legacyReloadRequired === true);
 					return upgrade.outcome === "ready" ? ("reloaded" as const) : upgrade;
 				} finally {
-					await writeJsonAtomic(fsImpl, reloadAttemptPath, attempt);
+					await writeJsonAtomic(fsImpl, reloadAttemptPath, attempt).catch(error => {
+						logger.warn(`notifications: reload completion write failed: ${sanitizeDiagnostic(String(error))}`);
+					});
 				}
 			},
 			reloadReservationLockOptions({
