@@ -13551,7 +13551,7 @@ export class SessionManager {
 		// could never persist. The caller still receives the typed error. The rewrite stays
 		// owed so close() retries it instead of releasing the retained entries unwritten.
 		if (normalized instanceof SessionNearLimitRewriteError) {
-			this.#needsFullRewriteOnNextPersist = true;
+			this.#oweNearLimitRewrite();
 			logger.warn("Session transcript exceeds the managed per-file limit.", {
 				sessionFile: this.#sessionFile,
 				transcriptBytes: normalized.transcriptBytes,
@@ -18198,8 +18198,37 @@ export class SessionManager {
 		// A refused near-limit rewrite leaves entries resident with the rewrite owed and nothing
 		// latched. The caller replaces resident state next, so pay the debt now, as close() does,
 		// and let a still-refused rewrite fail the leave instead of dropping those entries.
-		if (this.persist && this.#sessionFile && this.#needsFullRewriteOnNextPersist && !this.#readOnlyResume)
-			await this.#rewriteFile();
+		await this.#payRewriteDebt();
+	}
+
+	/**
+	 * Whether resident entries are not yet in the transcript: a full rewrite is owed (a refused
+	 * near-limit rewrite latches nothing, so only this records it). A caller that must not report
+	 * success before the transcript is durable checks it and pays the debt with `rewriteEntries`.
+	 */
+	hasRewriteDebt(): boolean {
+		if (!this.persist || !this.#sessionFile || this.#readOnlySnapshot) return false;
+		return this.#strictResumeMutationPending || (this.#needsFullRewriteOnNextPersist && !this.#readOnlyResume);
+	}
+
+	/**
+	 * A near-limit refusal keeps the entry resident and latches nothing, so the owed rewrite is the
+	 * only record of it. On a strict resume that debt must survive close() like any other mutation.
+	 */
+	#oweNearLimitRewrite(): void {
+		this.#needsFullRewriteOnNextPersist = true;
+		if (this.#readOnlyResume) this.#strictResumeMutationPending = true;
+	}
+
+	/** Writes an owed full rewrite; a rewrite still refused throws, so the caller cannot proceed on stale bytes. */
+	async #payRewriteDebt(): Promise<void> {
+		if (!this.hasRewriteDebt()) return;
+		await this.#rewriteFile();
+		if (this.#strictResumeMutationPending && this.#readOnlyResume && this.#sessionFile) {
+			writeTerminalBreadcrumb(this.cwd, this.#sessionFile);
+			this.#readOnlyResume = false;
+		}
+		this.#strictResumeMutationPending = false;
 	}
 
 	#releaseClosedSessionState(): void {
@@ -18882,6 +18911,9 @@ export class SessionManager {
 		this.#assertMemoryGuardParticipantIngressLease(input.ingressLease);
 		if (!this.#sessionFile) throw new Error("memory_guard_checkpoint_session_file_unavailable");
 		await this.flush();
+		// The capture must hold what the revision snapshot describes: an owed rewrite left the
+		// transcript behind the resident entries, so write it now or refuse the checkpoint.
+		await this.#payRewriteDebt();
 		const captured = SessionManager.captureTranscriptStrict(this.#sessionFile, this.#storage);
 		if (captured.kind !== "captured") {
 			throw new Error(`memory_guard_checkpoint_capture_failed:${captured.reason}`);
@@ -20368,7 +20400,7 @@ export class SessionManager {
 				const liveBytesBefore =
 					err instanceof SessionNearLimitRewriteError ? err.transcriptBytes : this.getTranscriptFileBytes();
 				if (err instanceof SessionNearLimitRewriteError) {
-					this.#needsFullRewriteOnNextPersist = true;
+					this.#oweNearLimitRewrite();
 					if (isOverCapCompaction(entry, err)) return;
 					throw nearLimit(liveBytesBefore);
 				}
@@ -20380,7 +20412,7 @@ export class SessionManager {
 					// edit, is not lost), but the receipt is not durable yet: report
 					// the typed near-limit outcome instead of an unclassified abort.
 					if (rewriteError instanceof SessionNearLimitRewriteError) {
-						this.#needsFullRewriteOnNextPersist = true;
+						this.#oweNearLimitRewrite();
 						if (isOverCapCompaction(entry, rewriteError)) return;
 						throw nearLimit(liveBytesBefore);
 					}
@@ -20394,7 +20426,7 @@ export class SessionManager {
 				const liveBytesAfter = this.getTranscriptFileBytes();
 				const entryRetained = liveBytesAfter <= MANAGED_ARTIFACT_MAX_FILE_BYTES && this.#byId.has(entry.id);
 				if (!entryRetained) {
-					this.#needsFullRewriteOnNextPersist = true;
+					this.#oweNearLimitRewrite();
 					throw nearLimit(liveBytesAfter || liveBytesBefore);
 				}
 				return;
@@ -21425,6 +21457,8 @@ export class SessionManager {
 			writeTerminalBreadcrumb(this.cwd, this.#sessionFile);
 			this.#readOnlyResume = false;
 		}
+		// The full rewrite published every resident mutation.
+		this.#strictResumeMutationPending = false;
 	}
 
 	/** Remap artifact references in an unpublished candidate before its publication fence. */

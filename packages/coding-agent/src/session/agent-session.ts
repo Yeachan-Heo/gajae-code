@@ -22278,7 +22278,11 @@ export class AgentSession {
 		fromExtension?: boolean,
 	): Promise<CompactionEntry | undefined> {
 		const eviction = this.sessionManager.evictCompactedContent(firstKeptEntryId, compactionEntryId);
-		if (eviction.evictedEntries > 0) await this.sessionManager.rewriteEntries();
+		// An over-cap compaction is admitted resident with the rewrite owed even when nothing was
+		// evicted; replacing live context before that rewrite lands would report a compaction the
+		// transcript does not hold. A still-refused rewrite fails the compaction here.
+		if (eviction.evictedEntries > 0 || this.sessionManager.hasRewriteDebt())
+			await this.sessionManager.rewriteEntries();
 		const sessionContext = this.buildDisplaySessionContext();
 		this.agent.replaceMessages(sessionContext.messages, {
 			historyRewrite: { reason: "compaction", preserveSeededPrefix: true },

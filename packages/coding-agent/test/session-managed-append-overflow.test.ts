@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { Agent } from "@gajae-code/agent-core";
+import { getBundledModel } from "@gajae-code/ai";
+import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
+import { Settings } from "@gajae-code/coding-agent/config/settings";
+import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
+import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { MANAGED_ARTIFACT_MAX_FILE_BYTES } from "../src/sdk/session-readonly/inspection";
 import { ManagedSessionDescendantStore } from "../src/session/internal/managed-session-storage";
 import {
@@ -341,6 +347,170 @@ describe("SessionManager managed append overflow recovery", () => {
 		const sessionFile = manager.getSessionFile();
 		if (!sessionFile) throw new Error("Expected managed session file");
 		expect(fs.readFileSync(sessionFile, "utf8")).toContain(compactionId);
+		await manager.close();
+	});
+
+	it("fails an over-cap compaction that evicts nothing while its rewrite is still refused", async () => {
+		const root = makeTempDir();
+		const cwd = path.join(root, "workspace");
+		fs.mkdirSync(cwd, { recursive: true });
+		const destination = SessionManager.managedDestination(cwd, path.join(root, "agent"));
+		if (destination.kind !== "managed") throw new Error("Expected managed destination");
+
+		const manager = SessionManager.create(cwd, destination);
+		const firstKeptEntryId = manager.appendMessage({ role: "user", content: "kept", timestamp: 1 });
+		await manager.ensureOnDisk();
+		const sessionFile = manager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected managed session file");
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled model");
+		const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
+		const agentSession = new AgentSession({
+			agent: new Agent({ getApiKey: () => "test-key", initialState: { model, systemPrompt: ["test"], tools: [] } }),
+			sessionManager: manager,
+			settings: Settings.isolated(),
+			modelRegistry: new ModelRegistry(authStorage),
+		});
+		const refuse = () => {
+			throw new Error("content_too_large");
+		};
+		const appendSpy = vi
+			.spyOn(ManagedSessionDescendantStore.prototype, "appendExpectedSync")
+			.mockImplementation(refuse);
+		const replaceSpy = vi
+			.spyOn(ManagedSessionDescendantStore.prototype, "replaceExpectedIdentitySync")
+			.mockImplementation(refuse);
+		try {
+			// Admitted resident with the rewrite owed; keeping the first entry evicts nothing.
+			const compactionId = manager.appendCompaction("summary", "short", firstKeptEntryId, 123);
+			expect(manager.hasRewriteDebt()).toBe(true);
+
+			// Live context must not move to the compaction the transcript does not hold.
+			let postAppendError: unknown;
+			try {
+				await agentSession.applyCompactionPostAppendForTests(compactionId, firstKeptEntryId, false);
+			} catch (error) {
+				postAppendError = error;
+			}
+			expect(postAppendError).toBeInstanceOf(SessionNearLimitRewriteError);
+			expect(fs.readFileSync(sessionFile, "utf8")).not.toContain(compactionId);
+
+			// Once the rewrite fits, the same compaction lands before live context moves.
+			appendSpy.mockRestore();
+			replaceSpy.mockRestore();
+			await agentSession.applyCompactionPostAppendForTests(compactionId, firstKeptEntryId, false);
+			expect(fs.readFileSync(sessionFile, "utf8")).toContain(compactionId);
+			expect(manager.hasRewriteDebt()).toBe(false);
+		} finally {
+			appendSpy.mockRestore();
+			replaceSpy.mockRestore();
+			await agentSession.dispose();
+			authStorage.close();
+		}
+	});
+
+	it("does not let a strictly resumed session close over a refused over-cap compaction", async () => {
+		const root = makeTempDir();
+		const cwd = path.join(root, "workspace");
+		fs.mkdirSync(cwd, { recursive: true });
+		const destination = SessionManager.managedDestination(cwd, path.join(root, "agent"));
+		if (destination.kind !== "managed") throw new Error("Expected managed destination");
+		const created = SessionManager.create(cwd, destination);
+		created.appendMessage({ role: "user", content: "kept", timestamp: 1 });
+		created.appendMessage({
+			role: "assistant",
+			content: [{ type: "text", text: "reply" }],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-sonnet-4-5",
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: 2,
+		});
+		await created.ensureOnDisk();
+		const sessionFile = created.getSessionFile();
+		if (!sessionFile) throw new Error("Expected managed session file");
+		await created.close();
+
+		const inspection = await SessionManager.inspectSessionTailReadOnly(sessionFile);
+		if (inspection.kind === "error") throw new Error(`Expected resumable session, got ${inspection.reason}`);
+		const opened = await SessionManager.openExistingStrict(inspection.identity, destination);
+		if (opened.kind !== "opened") throw new Error(`Expected strict open, got ${opened.kind}`);
+		const manager = opened.manager;
+		const firstKeptEntryId = manager.getEntries().find(entry => entry.type === "message")?.id;
+		if (!firstKeptEntryId) throw new Error("Expected a message entry");
+
+		const refuse = () => {
+			throw new Error("content_too_large");
+		};
+		const appendSpy = vi
+			.spyOn(ManagedSessionDescendantStore.prototype, "appendExpectedSync")
+			.mockImplementation(refuse);
+		const replaceSpy = vi
+			.spyOn(ManagedSessionDescendantStore.prototype, "replaceExpectedIdentitySync")
+			.mockImplementation(refuse);
+		const compactionId = manager.appendCompaction("summary", "short", firstKeptEntryId, 123);
+		expect(manager.hasRewriteDebt()).toBe(true);
+
+		// Still refused: the strict close must report the unpublished compaction, not release it.
+		expect((await manager.closeStrict()).kind).toBe("close_failed_retryable");
+		appendSpy.mockRestore();
+		replaceSpy.mockRestore();
+		expect((await manager.closeStrict()).kind).toBe("closed");
+		expect(fs.readFileSync(sessionFile, "utf8")).toContain(compactionId);
+	});
+
+	it("refuses a memory-guard checkpoint while a refused rewrite leaves the transcript behind", async () => {
+		const root = makeTempDir();
+		const cwd = path.join(root, "workspace");
+		fs.mkdirSync(cwd, { recursive: true });
+		const destination = SessionManager.managedDestination(cwd, path.join(root, "agent"));
+		if (destination.kind !== "managed") throw new Error("Expected managed destination");
+		const manager = SessionManager.create(cwd, destination);
+		const firstKeptEntryId = manager.appendMessage({ role: "user", content: "kept", timestamp: 1 });
+		await manager.ensureOnDisk();
+		const checkpointRoot = path.join(root, "checkpoint-root");
+
+		const refuse = () => {
+			throw new Error("content_too_large");
+		};
+		const appendSpy = vi
+			.spyOn(ManagedSessionDescendantStore.prototype, "appendExpectedSync")
+			.mockImplementation(refuse);
+		const replaceSpy = vi
+			.spyOn(ManagedSessionDescendantStore.prototype, "replaceExpectedIdentitySync")
+			.mockImplementation(refuse);
+		const compactionId = manager.appendCompaction("summary", "short", firstKeptEntryId, 123);
+
+		// The on-disk transcript lacks the compaction its revisions describe: no checkpoint of it.
+		const refusedLease = manager.acquireMemoryGuardParticipantIngressLease();
+		try {
+			await expect(
+				manager.createMemoryGuardCheckpoint({ ingressLease: refusedLease, checkpointRoot }),
+			).rejects.toBeInstanceOf(SessionNearLimitRewriteError);
+		} finally {
+			refusedLease.release();
+		}
+		expect(fs.existsSync(checkpointRoot)).toBe(false);
+
+		// Once the rewrite fits, the checkpoint captures the transcript with the compaction.
+		appendSpy.mockRestore();
+		replaceSpy.mockRestore();
+		const lease = manager.acquireMemoryGuardParticipantIngressLease();
+		try {
+			const checkpoint = await manager.createMemoryGuardCheckpoint({ ingressLease: lease, checkpointRoot });
+			const captured = await Bun.file(path.join(checkpointRoot, checkpoint.transcript.relative_path)).text();
+			expect(captured).toContain(compactionId);
+		} finally {
+			lease.release();
+		}
 		await manager.close();
 	});
 
