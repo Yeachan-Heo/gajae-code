@@ -17664,12 +17664,9 @@ export class AgentSession {
 		let hindsightRecall: string | undefined;
 		let continuationSdkRunToken: string | undefined;
 		try {
-			if (audit) {
-				const lastAssistant = this.#findLastAssistantMessage();
-				if (lastAssistant && (await this.#checkCompaction(lastAssistant, false)) === "aborted")
-					throw promptPreflightCancelledError();
-				await this.#checkEstimatedContextBeforePrompt([]);
-			}
+			// The share is already in history. Only check current size: replaying the
+			// previous assistant's maintenance can independently schedule a retry.
+			if (audit) await this.#checkEstimatedContextBeforePrompt([]);
 			// Race the entire preparation (volatile context, hindsight) against the preflight signal.
 			// If abort occurs during preparation, the signal is checked before Agent.continue.
 			const preparedState = await this.#awaitPromptPreflight(
@@ -31374,7 +31371,9 @@ export class AgentSession {
 		// threshold crossing — treat it as a benign skip like maintenance being off.
 		// A session_before_compact hook can still serve context-full maintenance
 		// without a model call, so it keeps the session eligible.
-		const handoffSelected = compactionSettings.strategy === "handoff" && reason !== "overflow";
+		// "Continue here" owns the current transcript until the first response.
+		const handoffSelected =
+			compactionSettings.strategy === "handoff" && reason !== "overflow" && !pendingAuditForCompaction(this);
 		const maintenanceModel = this.#getMaintenanceModel();
 		const reachableModels =
 			handoffSelected && maintenanceModel ? [maintenanceModel] : this.#getCompactionModelCandidates();
@@ -31402,13 +31401,7 @@ export class AgentSession {
 			return { kind: "failed", errorMessage };
 		}
 		const generation = this.#promptGeneration;
-		if (
-			options?.deferHandoffMaintenance !== false &&
-			!deferred &&
-			reason !== "overflow" &&
-			reason !== "idle" &&
-			compactionSettings.strategy === "handoff"
-		) {
+		if (options?.deferHandoffMaintenance !== false && !deferred && reason !== "idle" && handoffSelected) {
 			this.#schedulePostPromptTask(
 				async signal => {
 					await Promise.resolve();
@@ -31420,8 +31413,7 @@ export class AgentSession {
 			return { kind: "skipped" };
 		}
 
-		let action: "context-full" | "handoff" =
-			compactionSettings.strategy === "handoff" && reason !== "overflow" ? "handoff" : "context-full";
+		let action: "context-full" | "handoff" = handoffSelected ? "handoff" : "context-full";
 		const continueAfterMaintenance = options?.continueAfterMaintenance !== false;
 		let ownsAutoCompactionTransition = false;
 		const acquireAutoCompactionTransition = (): boolean => {
@@ -31466,7 +31458,7 @@ export class AgentSession {
 				trackWorkflowRecoveryProgress: true,
 			});
 
-			if (compactionSettings.strategy === "handoff" && reason !== "overflow") {
+			if (handoffSelected) {
 				await compactionStateSnapshotPromise;
 				if (autoCompactionSignal.aborted || this.#isDisposed || this.#promptGeneration !== generation) {
 					return await emitAborted();

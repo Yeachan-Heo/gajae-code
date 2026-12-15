@@ -3439,19 +3439,25 @@ describe("fresh-audit publication and sharing", () => {
 		expect(next.record.priorAudit?.artifact).toBe(prior.artifact);
 	});
 
-	it("continues exactly once through threshold auto-compaction after sharing", async () => {
+	it.each([
+		false,
+		true,
+	])("continues exactly once through threshold auto-compaction after sharing (handoff: %s)", async handoff => {
 		await submit();
 		setThemeInstance(await loadTestTheme());
 		const { session, sessionManager } = ctx;
+		const source = [session.sessionId, session.sessionFile];
 		await session.prompt("Review the running example. ".repeat(1500));
 		mock.reset();
 		const tui = view(options => {
+			if (handoff) session.settings.set("compaction.strategy", "handoff");
 			session.settings.set("compaction.enabled", true);
 			session.settings.set("compaction.thresholdTokens", 1200);
 			session.settings.set("compaction.keepRecentTokens", 1);
 			return options[0];
 		});
 		await tui.command.handleFreshAuditCommand("");
+		expect([session.sessionId, session.sessionFile]).toEqual(source);
 		expect(tui.showError).not.toHaveBeenCalled();
 		const branch = sessionManager.getBranchForFidelity();
 		const share = branch.findIndex(
