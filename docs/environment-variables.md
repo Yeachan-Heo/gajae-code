@@ -139,6 +139,7 @@ These are consumed via `getEnvApiKey()` (`packages/ai/src/stream.ts`) unless not
 | `LLMTR_API_KEY`                 | LLMTR auth                                       | Using the `llmtr` provider preset                              | Create at https://llmtr.com/dashboard/keys                                                          |
 | `TEAMOROUTER_API_KEY`           | TeamoRouter auth                                 | Using the `teamorouter` provider preset                        | Create at https://teamorouter.com/dashboard?tab=api-keys                                            |
 | `ATLARA_API_KEY`                | Atlara auth                                      | Using the `atlara` provider preset                             | Create at https://cloud.atlara.ai                                                                   |
+| `AIRUB_API_KEY`                 | airub auth                                       | Using the `airub` provider preset                              | Create at https://airub.ru/cabinet/keys                                                             |
 | `KILO_API_KEY`                  | Kilo auth                                        | Using Kilo models                                              |                                                                                                     |
 | `OLLAMA_CLOUD_API_KEY`          | Ollama Cloud auth                                | Using `ollama-cloud` provider                                  |                                                                                                     |
 | `GITLAB_TOKEN`                  | GitLab Duo auth                                  | Using `gitlab-duo` provider                                    |                                                                                                     |
@@ -479,6 +480,7 @@ OAuth host chain: `KIMI_CODE_OAUTH_HOST` → `KIMI_OAUTH_HOST` → `https://auth
 | `JINA_API_KEY`                                      | Jina search provider                                          |
 | `PARALLEL_API_KEY`                                  | Parallel search provider                                      |
 | `KEENABLE_API_KEY`                                  | Keenable search provider (optional; keyless without it)       |
+| `SPECSTREAM_API_KEY`                                | SpecStream search provider                                    |
 | `SEARXNG_ENDPOINT`, `SEARXNG_TOKEN`                 | SearXNG endpoint and optional bearer token                    |
 | `SEARXNG_BASIC_USERNAME`, `SEARXNG_BASIC_PASSWORD`  | SearXNG HTTP Basic Auth credentials                           |
 

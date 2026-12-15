@@ -21505,7 +21505,15 @@ export class SessionManager {
 			parentId: this.#leafId,
 			timestamp: new Date().toISOString(),
 		};
-		this.#appendEntry(entry);
+		try {
+			this.#appendEntry(entry);
+		} catch (error) {
+			// The summary can itself cross the cap before normal post-append
+			// eviction runs. Publish the retained summary and eviction together.
+			if (!(error instanceof SessionNearLimitAppendError) || !error.entryRetained) throw error;
+			if (!this.evictCompactedContent(entry.firstKeptEntryId, id).evictedEntries) throw error;
+			this.#rewriteFileSync();
+		}
 		return entry.id;
 	}
 
