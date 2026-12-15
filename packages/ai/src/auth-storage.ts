@@ -2854,8 +2854,19 @@ export class AuthStorage {
 			}
 		}
 		if (!oauth.length) return undefined;
-		const preferred = this.getPreferredOAuthCredentialRowId(provider);
-		if (oauth.some(entry => entry.id === preferred && available(entry))) return preferred;
+		if (this.#getPreferredCredentialSelector(provider)) {
+			const preferred = this.getPreferredOAuthCredentialRowId(provider);
+			if (oauth.some(entry => entry.id === preferred && available(entry))) return preferred;
+		} else {
+			const preferences = this.#configuredCredentialPreferences.get(provider);
+			if (preferences && this.#duplicateConfiguredPreferenceRow(provider, preferences) === undefined) {
+				// As in dispatch with unknown usage, a cap alone does not disqualify a row.
+				for (const { selector } of preferences) {
+					const id = this.#findPreferredCredential(provider, selector)?.id;
+					if (oauth.some(entry => entry.id === id && available(entry))) return id;
+				}
+			}
+		}
 		const ordered = this.#getCredentialOrder(providerKey, sessionId, oauth.length).map(index => oauth[index]);
 		return (ordered.find(available) ?? ordered[0]).id;
 	}
