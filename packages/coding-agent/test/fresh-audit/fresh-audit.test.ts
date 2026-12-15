@@ -2288,7 +2288,8 @@ describe("fresh-audit publication and sharing", () => {
 			sessionManager,
 			tempDir: cwd,
 			cleanup: async () => {
-				await session.dispose();
+				// The hook owns these dependencies: join actual teardown within its own timeout.
+				await session.awaitDisposeCompletion();
 				unregisterCustomApis(provider);
 				for (const source of [`${provider}-second`, `${provider}-no-auth`, `${provider}-pin`]) {
 					registry.clearSourceRegistrations(source);
