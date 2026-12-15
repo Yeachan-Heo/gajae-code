@@ -430,12 +430,15 @@ suite("Providers dialog in the mounted app", () => {
 			await (await page.waitForSelector('.provider-row[data-provider-id="alpha"]'))?.click();
 			await answer(page, "auth.accounts.list", "alpha", refused);
 			await answer(page, "auth.providers", null, { result: [...fixtureProviders, beta] });
-			await page.waitForFunction(
-				() => !document.querySelector("dialog.providers-dialog[open]")?.textContent?.includes("Loading accounts…"),
-			);
+			// Reconciliation drops the catalog name, then removes the accounts section. The modal
+			// recenters as it shrinks, so activate Back by label rather than by its old coordinates.
+			await page.waitForFunction(() => {
+				const detail = document.querySelector("dialog.providers-dialog[open] .provider-detail");
+				return detail?.querySelector("h3")?.textContent === "alpha" && !detail.querySelector(".provider-accounts");
+			});
 			expect(await page.$('dialog.providers-dialog [role="alert"]')).toBeNull();
-			await page.click(".provider-back");
-			await page.waitForSelector('.provider-row[data-provider-id="beta"]');
+			await clickInDialog(page, "All providers");
+			await page.waitForSelector('.providers-panel[data-step="list"] .provider-row[data-provider-id="beta"]');
 			expect(await page.$('.provider-row[data-provider-id="alpha"]')).toBeNull();
 		} finally {
 			await context.close();
