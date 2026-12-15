@@ -6478,8 +6478,17 @@ export class AgentSession {
 		}
 		return true;
 	}
-	/**
-	 * Allocate a FRESH prompt attempt/lineage for an allowed owned-completion
+	#discardClosedTurnSuccessors(): void {
+		// Check before advancing the epoch, while the aborted turn's fence is
+		// still visible. External context and authorized job completions survive.
+		if (this.#pendingNextTurnMessages.length > 0 && this.#isTurnContinuationBlocked()) {
+			this.#pendingNextTurnMessages = this.#pendingNextTurnMessages.filter(
+				entry => entry.origin !== "turn" || ownedCompletionResumeAction(entry.message as never) !== "ordinary",
+			);
+		}
+	}
+
+	/** Allocate a FRESH prompt attempt/lineage for an allowed owned-completion
 	 * delivery (corrected turn semantics). The new turn gets a new attempt epoch
 	 * and an opaque lineage id; it never reuses the aborted attempt's epoch and
 	 * is not a retry/TTSR/steering/successor of the aborted turn. The caller
@@ -17686,8 +17695,10 @@ export class AgentSession {
 			// this continuation resumes. Keep this check adjacent to run admission.
 			this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
 			if (audit) {
+				this.#assertTranscriptAcceptsTurn();
 				if (!pendingAuditForCompaction(this) || this.agent.state.isStreaming || this.#livePromptsInFlight() > 1)
 					throw promptPreflightCancelledError();
+				this.#discardClosedTurnSuccessors();
 				this.#resumeFromOwnedCompletion();
 				bindAuditTurn(this);
 			}
@@ -20072,24 +20083,7 @@ export class AgentSession {
 		// session being handed off.
 		this.#assertNoHandoffTransition();
 		const inFlightPrompt = this.#beginInFlight();
-		// Discard hidden next-turn successors queued by a PREVIOUS turn that a
-		// terminal abort closed. This must run BEFORE the admission bump below:
-		// once the new root turn advances the epoch, the fence lookup can no
-		// longer find the aborted turn's scope, and the pending messages would
-		// otherwise be injected into this new prompt (review thread P2).
-		if (this.#pendingNextTurnMessages.length > 0 && this.#isTurnContinuationBlocked()) {
-			// Discard only TURN-origin hidden successors of the fenced attempt;
-			// external/background next-turn context (extension triggers,
-			// autoresearch) must survive (review thread P2). AUTHORIZED
-			// owned-completion envelopes are preserved too: a monitor
-			// notification queued via the deferred path (default origin "turn")
-			// is an authorized completion from work left running by a PRIOR
-			// scope:"turn" abort and must still reach followUp/prompt (review
-			// thread P1).
-			this.#pendingNextTurnMessages = this.#pendingNextTurnMessages.filter(
-				entry => entry.origin !== "turn" || ownedCompletionResumeAction(entry.message as never) !== "ordinary",
-			);
-		}
+		this.#discardClosedTurnSuccessors();
 		// NEW ROOT TURN: advance the attempt epoch before minting the lineage so
 		// consecutive non-aborted turns never share (lineageIdHash, epoch). A
 		// terminal abort of turn B must never capture turn A's left-running

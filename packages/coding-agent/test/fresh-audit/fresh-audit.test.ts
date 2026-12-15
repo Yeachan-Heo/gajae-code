@@ -3475,6 +3475,57 @@ describe("fresh-audit publication and sharing", () => {
 		expect(wire).toContain(VERDICT.premise_assessment);
 	});
 
+	it.each([
+		false,
+		true,
+	])("blocks review if compaction persistence fails after sharing (committed: %s)", async committed => {
+		await submit();
+		setThemeInstance(await loadTestTheme());
+		const { session, sessionManager } = ctx;
+		await session.prompt("Long example for the review. ".repeat(1500));
+		mock.reset();
+		const failure = committed
+			? new ManagedCommittedMutationError("append", new Error("confirmation failed"))
+			: new Error("compaction save failed");
+		const append = sessionManager.appendCompaction.bind(sessionManager);
+		const admit = vi.spyOn(session.agent, "continue");
+		const write = ManagedSessionDescendantStore.prototype.appendExpectedIdentitySync;
+		const spy = vi.spyOn(sessionManager, "appendCompaction").mockImplementationOnce((...args) => {
+			const disk = vi
+				.spyOn(ManagedSessionDescendantStore.prototype, "appendExpectedIdentitySync")
+				.mockImplementationOnce(function (this: ManagedSessionDescendantStore, ...values) {
+					if (committed) write.apply(this, values);
+					throw failure;
+				});
+			try {
+				return append(...args);
+			} finally {
+				disk.mockRestore();
+			}
+		});
+		const tui = view(options => {
+			session.settings.set("compaction.enabled", true);
+			session.settings.set("compaction.thresholdTokens", 1200);
+			session.settings.set("compaction.keepRecentTokens", 1);
+			return options[0];
+		});
+		try {
+			await tui.command.handleFreshAuditCommand("");
+			expect(sessionManager.getLatchedPersistenceFailure()).toBe(failure);
+			expect(tui.showError).toHaveBeenCalledWith(expect.stringContaining("New turns are blocked"));
+			expect(admit).not.toHaveBeenCalled();
+			expect(
+				sessionManager
+					.getBranch()
+					.filter(e => e.type === "custom_message" && e.customType === FRESH_AUDIT_SHARED_MESSAGE_TYPE),
+			).toHaveLength(1);
+		} finally {
+			admit.mockRestore();
+			spy.mockRestore();
+			await sessionManager.recoverPersistenceFailure();
+		}
+	});
+
 	it("checks the exact shared audit without materializing branch payloads", async () => {
 		await submit();
 		const { session, sessionManager } = ctx;

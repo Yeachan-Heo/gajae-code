@@ -602,7 +602,10 @@ describe("terminal abort registers a turn scope so left-running owned work class
 		expect(session.getPendingNextTurnMessagesForTests()).toHaveLength(0);
 	}, 20_000);
 
-	it("terminal abort + new prompt discards hidden next-turn successors before injection", async () => {
+	it.each([
+		false,
+		true,
+	])("terminal abort + new prompt discards hidden next-turn successors before injection (audit: %s)", async audit => {
 		scriptedResponses = [stopReply("ok")];
 		await session.prompt("first turn");
 		// Queue WITHOUT scheduling a drain: the first turn has already ended, so
@@ -629,8 +632,14 @@ describe("terminal abort registers a turn scope so left-running owned work class
 		// A NEW prompt advances the generation: the explicit-prompt admission
 		// must discard the aborted turn's hidden successors before injection
 		// instead of adding them to this new turn (review thread P2).
+		if (audit) {
+			scriptedResponses = [stopReply("reviewed")];
+			await continueWithAudit(session, "fresh-audit-shared", "Review the audit", () => false);
+			expect(session.getPendingNextTurnMessagesForTests()).toHaveLength(0);
+		}
 		scriptedResponses = [stopReply("ok")];
 		await session.prompt("new user turn");
+		expect(JSON.stringify(recordedProviderContexts())).not.toContain("hidden successor");
 		expect(session.getPendingNextTurnMessagesForTests()).toHaveLength(0);
 	}, 20_000);
 
