@@ -22866,6 +22866,25 @@ export class SessionManager {
 				getColdRehydrateStores,
 			);
 		}
+		// Resolve only the active checkpoint's report. Preserve any remote
+		// replacement history already materialized above.
+		const cut = pathEntries[compactionIndex];
+		if (cut?.type === "compaction") {
+			const audit = cut.preserveData?.freshAuditContext;
+			if (isRecord(audit) && isResidentBlobSentinel(audit.markdown) && audit.markdown.kind === "text") {
+				const markdown = materializeResidentValueSync(
+					audit.markdown,
+					stores,
+					"markdown",
+					resolvedTextBlobCache,
+					"placeholder",
+				);
+				pathEntries[compactionIndex] = {
+					...cut,
+					preserveData: { ...cut.preserveData, freshAuditContext: { ...audit, markdown } },
+				};
+			}
+		}
 		return pathEntries;
 	}
 

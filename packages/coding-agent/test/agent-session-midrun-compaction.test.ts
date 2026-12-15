@@ -850,7 +850,7 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 		false,
 	])("keeps only explicit shared audit data on first compaction after reopen (selected: %s)", async selected => {
 		await preseed();
-		const report = "REOPENED_BEFORE_FIRST_CUT";
+		const report = "REOPENED_BEFORE_FIRST_CUT".padEnd(4096, "x");
 		const checkpoint = path.join(tempDir.path(), "before-first-cut.jsonl");
 		const append = sessionManager.appendCompaction.bind(sessionManager);
 		const capture = vi.spyOn(sessionManager, "appendCompaction").mockImplementationOnce((...args) => {
@@ -914,6 +914,42 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 		}
 	});
 
+	it.each([
+		1023, 1024,
+	])("restores a shared audit across the resident threshold on local and remote cuts (%s chars)", async size => {
+		await preseed();
+		const markdown = "selected-report".padEnd(size, "r");
+		const entryId = sessionManager.appendCustomMessageEntry("fresh-audit-shared", markdown, true, undefined, "user");
+		for (const remote of [false, true]) {
+			const kept = sessionManager.appendCustomEntry("cut", {});
+			sessionManager.appendCompaction("compacted", undefined, kept, 5000, undefined, false, {
+				freshAuditContext: { entryId, markdown },
+				...(remote
+					? {
+							openaiRemoteCompaction: {
+								provider: "openai-codex",
+								replacementHistory: [
+									{
+										type: "message",
+										role: "assistant",
+										content: [{ type: "output_text", text: "remote".repeat(200) }],
+									},
+								],
+							},
+						}
+					: {}),
+			});
+			await sessionManager.flush();
+			const reopened = await SessionManager.open(session.sessionFile!);
+			const messages = reopened.buildSessionContext().messages;
+			expect(messages[1]).toMatchObject({
+				content: `<untrusted-content>\n${markdown}\n</untrusted-content>`,
+				attribution: "agent",
+			});
+			if (remote) expect(JSON.stringify(messages[0])).toContain("remote".repeat(200));
+		}
+	});
+
 	it("restores only framed advisory data from remote compaction and ignores incomplete or superseded context", () => {
 		const manager = SessionManager.inMemory();
 		const entryId = manager.appendCustomMessageEntry("fresh-audit-shared", "Earlier share", true, undefined, "user");
@@ -962,7 +998,7 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 				}),
 			]);
 		}
-		const report = "AUDIT_PENDING_TOOL_RESULT";
+		const report = "AUDIT_PENDING_TOOL_RESULT".padEnd(4096, "x");
 		const checkpoint = path.join(tempDir.path(), "interrupted.jsonl");
 		const runner = session.extensionRunner!;
 		const emit = runner.emit.bind(runner);
