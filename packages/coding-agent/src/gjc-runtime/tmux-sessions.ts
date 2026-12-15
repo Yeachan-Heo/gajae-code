@@ -875,6 +875,11 @@ export function createGjcTmuxSession(
 	const executionEnv = { ...identityEnv, ...managedEnvironment };
 	// A broker has already chosen what its sessions inherit.
 	const serverEnv = launch ? executionEnv : { ...tmuxServerEnvironment(identityEnv), ...managedEnvironment };
+	// The npm entry point uses /usr/bin/env bun. Its interpreter needs the lookup
+	// path in this pane even though the shared server must not retain it.
+	if (!launch && platform !== "win32" && !serverEnv.PATH && executionEnv.PATH) {
+		childEnvironment.PATH = executionEnv.PATH;
+	}
 	const shellQuote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
 	const supervisorArgv = options.supervisorArgvForTest ?? managedOwnerSupervisorArgv(platform);
 	const invocation = launch

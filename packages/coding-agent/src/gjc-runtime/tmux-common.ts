@@ -87,7 +87,8 @@ export function tmuxServerEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv
 		if ((process.platform === "win32" ? name.toUpperCase() : name) !== "PATH") continue;
 		if (exportedPath === null) {
 			const project = startupProjectEnvSnapshot();
-			if (project.values.PATH === undefined && !project.dynamic.has("PATH")) continue;
+			// A different static declaration cannot have supplied the shell's PATH.
+			if (!project.dynamic.has("PATH") && project.values.PATH !== inherited[name]) continue;
 		}
 		if (exportedPath?.trim()) inherited[name] = exportedPath;
 		else delete inherited[name];
