@@ -8446,6 +8446,8 @@ export class SessionManager {
 	#strictClosePending = false;
 	#strictCloseAttempt?: Promise<SessionManagerCloseOutcome>;
 	#terminalRewriteError?: Error;
+	#releasedRewriteFailure?: Error;
+	#cacheDisposalFailed = false;
 	/** The current strict close has closed (or quarantined) the writer: nothing more is written. */
 	#strictWriterSettled = false;
 	/** Serializes model, SDK, and ACP cwd transitions; dispose joins this tail. */
@@ -9052,6 +9054,7 @@ export class SessionManager {
 		try {
 			store.dispose();
 		} catch (error) {
+			this.#cacheDisposalFailed = true;
 			logger.warn("Failed to dispose a replaced resident cache store", {
 				error: toError(error).message,
 			});
@@ -14227,6 +14230,7 @@ export class SessionManager {
 		} catch (error) {
 			// The instance keeps its owner token, so a later sweep reaps it once this process exits.
 			const reason = error instanceof ResidentCacheTrustError ? error.reason : "cleanup_failed";
+			this.#cacheDisposalFailed = true;
 			logger.warn("Failed to remove the read-only snapshot sidecar cache", { reason });
 		}
 	}
@@ -18711,6 +18715,15 @@ export class SessionManager {
 		return cleanupError;
 	}
 
+	/** True only for this manager's unsaved rewrite after all strict cleanup succeeded. */
+	isReleasedRewriteFailure(error: unknown): boolean {
+		return (
+			this.#releasedRewriteFailure !== undefined &&
+			this.#releasedRewriteFailure === error &&
+			this.#preparedNewSessions.size === 0
+		);
+	}
+
 	async #strictRewriteFailure(error: Error, priorError?: Error): Promise<SessionManagerCloseOutcome> {
 		if (
 			this.destination.kind === "managed" &&
@@ -18730,9 +18743,17 @@ export class SessionManager {
 			this.#terminalRewriteError = failure;
 			this.#persistError = failure;
 			const cleanupError = await this.#releaseStrictCloseResources();
-			if (cleanupError) {
-				this.#persistError = new AggregateError([failure, cleanupError], failure.message);
+			this.#disposeSnapshotSidecarsBestEffort();
+			const errors = [failure];
+			if (cleanupError) errors.push(cleanupError);
+			if (this.#cacheDisposalFailed || this.#managedSidecarCleanupStores.size > 0) {
+				errors.push(new Error("Session cache cleanup did not complete"));
+			}
+			if (errors.length > 1) {
+				this.#persistError = new AggregateError(errors, failure.message);
 				this.#terminalRewriteError = this.#persistError;
+			} else {
+				this.#releasedRewriteFailure = failure;
 			}
 			return { kind: "close_unknown", error: this.#persistError };
 		}

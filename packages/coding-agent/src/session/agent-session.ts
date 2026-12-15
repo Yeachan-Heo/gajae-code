@@ -5058,6 +5058,10 @@ export class AgentSession {
 	#disposeCallerPromise: Promise<void> | undefined;
 	#disposeCompleted = false;
 	#disposeTerminalError: unknown;
+	#releasedDisposeFailure?: AggregateError;
+	// Forced recovery abandons borrowers without a physical join. Logical idle cannot undo that.
+	#forcedRecoveryOccurred = false;
+	#providerCloseFailed = false;
 	#sessionShutdownReason: "detached_idle" | undefined;
 	readonly #disposeAbortController = new AbortController();
 	#disposeAdmissionClosed: Promise<void> | undefined;
@@ -14434,6 +14438,14 @@ export class AgentSession {
 		return this.#disposeRunPromise!;
 	}
 
+	/**
+	 * Only the owner of borrowed dependencies may use this after awaitDisposeCompletion rejects.
+	 * The transcript is still unsaved: propagate the failure and never authorize deletion with it.
+	 */
+	canReleaseDependenciesAfterDisposeFailure(error: unknown): boolean {
+		return this.#releasedDisposeFailure !== undefined && this.#releasedDisposeFailure === error;
+	}
+
 	setDisposeTimeoutForTests(timeoutMs: number): void {
 		if (this.#disposeRunPromise) throw new Error("Cannot change the disposal timeout after disposal has started.");
 		this.#disposeTimeoutMs = Math.max(0, timeoutMs);
@@ -14713,12 +14725,30 @@ export class AgentSession {
 		this.#rebuildEventListenerSnapshot();
 		if (criticalDisposeError !== undefined) {
 			disposeFailures.push({ label: "session manager close", error: criticalDisposeError, critical: true });
+			if (this.#providerCloseFailed) {
+				disposeFailures.push({
+					label: "provider session close",
+					error: new Error("Provider session cleanup did not complete"),
+					critical: true,
+				});
+			}
 		}
 		if (disposeFailures.length > 0) {
-			throw new AggregateError(
-				disposeFailures.map(failure => failure.error),
-				`Session disposal did not reach a terminal state: ${disposeFailures.map(failure => failure.label).join(", ")}`,
+			const released =
+				!this.#forcedRecoveryOccurred &&
+				this.#inFlightPromptTokens.size === 0 &&
+				pythonExecutionsSettled &&
+				disposeFailures.length === 1 &&
+				criticalDisposeError !== undefined &&
+				this.sessionManager.isReleasedRewriteFailure(criticalDisposeError);
+			const failure = new AggregateError(
+				disposeFailures.map(step => step.error),
+				released
+					? "Session closed without saving pending changes"
+					: `Session disposal did not reach a terminal state: ${disposeFailures.map(step => step.label).join(", ")}`,
 			);
+			if (released) this.#releasedDisposeFailure = failure;
+			throw failure;
 		}
 	}
 
@@ -14820,14 +14850,22 @@ export class AgentSession {
 		this.agent.providerSessionState = providerSessionState;
 	}
 
-	#closeProviderSessionMap(providerSessionState: Map<string, ProviderSessionState>, reason: string): void {
-		for (const [providerKey, state] of providerSessionState) {
-			try {
-				state.close();
-			} catch (error) {
-				logger.warn("Failed to close provider session state", { providerKey, reason, error: String(error) });
-			}
+	#closeProviderState(state: ProviderSessionState, providerKey: string, reason: string): void {
+		try {
+			state.close();
+		} catch (error) {
+			// The entry is removed even on failure, so disposal cannot retry or prove retirement.
+			this.#providerCloseFailed = true;
+			logger.warn("Failed to close provider session state", {
+				providerKey,
+				reason,
+				error: safeErrorDescription(error),
+			});
 		}
+	}
+
+	#closeProviderSessionMap(providerSessionState: Map<string, ProviderSessionState>, reason: string): void {
+		for (const [providerKey, state] of providerSessionState) this.#closeProviderState(state, providerKey, reason);
 		providerSessionState.clear();
 	}
 
@@ -23255,6 +23293,7 @@ export class AgentSession {
 	#forceSessionRecovery(): void {
 		if (this.#abortForceRecoveryStarted) return;
 		this.#abortForceRecoveryStarted = true;
+		this.#forcedRecoveryOccurred = true;
 		this.#abandonPostPromptTasks();
 		const hadLivePrompt = this.#livePromptsInFlight() > 0;
 		for (const token of this.#inFlightPromptTokens.keys()) this.#abandonedInFlightPrompts.add(token);
@@ -30673,15 +30712,7 @@ export class AgentSession {
 			const state = this.#providerSessionState.get(providerKey);
 			if (!state) continue;
 
-			try {
-				state.close();
-			} catch (error) {
-				logger.warn("Failed to close provider session state during model switch", {
-					providerKey,
-					error: String(error),
-				});
-			}
-
+			this.#closeProviderState(state, providerKey, "model switch");
 			this.#providerSessionState.delete(providerKey);
 		}
 	}
@@ -36174,16 +36205,7 @@ export class AgentSession {
 							);
 						}
 					} finally {
-						for (const state of providerSessionState.values()) {
-							try {
-								state.close();
-							} catch (error) {
-								logger.debug("Failed to close /btw provider session state", {
-									error: safeErrorDescription(error),
-								});
-							}
-						}
-						providerSessionState.clear();
+						this.#closeProviderSessionMap(providerSessionState, "/btw");
 						sideAttempt.dispose();
 						this.#attemptRecordStore.retire(sideAttempt.scope);
 					}
