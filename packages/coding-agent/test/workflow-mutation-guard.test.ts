@@ -1603,20 +1603,26 @@ describe("workflow mutation guard", () => {
 			);
 			await expect(assertWorkflowMutationAllowed(edit)).rejects.toBeInstanceOf(ToolError);
 
-			const restored = await runNativeStateCommand(
-				[
-					"write",
-					"--mode",
-					skill,
-					"--input",
-					JSON.stringify({ current_phase: phase }),
-					"--session-id",
-					sessionId,
-					"--force",
-					"--json",
-				],
-				cwd,
-			);
+			const restore = [
+				"write",
+				"--mode",
+				skill,
+				"--input",
+				JSON.stringify({ current_phase: phase }),
+				"--session-id",
+				sessionId,
+				"--force",
+				"--json",
+			];
+			// A deep-interview state that names another session is refused by `state write`, even with
+			// --force, so its own identity goes back out of band before the phase is restored.
+			if (skill === "deep-interview") {
+				const refused = await runNativeStateCommand(restore, cwd);
+				expect(refused.status, skill).toBe(2);
+				expect(refused.stderr, skill).toContain("state identity mismatch");
+				await fs.writeFile(statePath, `${JSON.stringify(stamped, null, 2)}\n`);
+			}
+			const restored = await runNativeStateCommand(restore, cwd);
 			expect(restored.status, skill).toBe(0);
 			await expect(assertWorkflowMutationAllowed(edit)).rejects.toBeInstanceOf(ToolError);
 
