@@ -63,6 +63,37 @@ describe.skipIf(process.platform === "win32")("the environment of a command that
 	}, 60_000);
 });
 
+describe("the mode that a pane command carries", () => {
+	const MODULE = path.join(import.meta.dir, "..", "src", "gjc-runtime", "tmux-common.ts");
+	/** What `tmuxPaneModeEnvironment` gives for the shell `shell` in a project whose `.env` sets `BUN_ENV`. */
+	async function paneModes(shell: Env, platform?: NodeJS.Platform): Promise<Env> {
+		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-tl-")));
+		roots.push(root);
+		await fs.writeFile(path.join(root, ".env"), dotenv({ BUN_ENV: "production" }));
+		const script = `
+			import { tmuxPaneModeEnvironment } from ${JSON.stringify(MODULE)};
+			${platform ? `Object.defineProperty(process, "platform", { value: ${JSON.stringify(platform)} });` : ""}
+			console.log(JSON.stringify(tmuxPaneModeEnvironment(process.env)));`;
+		const result = Bun.spawnSync([process.execPath, "-e", script], {
+			cwd: root,
+			env: { HOME: path.join(root, "home"), PATH: process.env.PATH ?? "", ...shell },
+		});
+		if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+		return JSON.parse(result.stdout.toString().trim().split("\n").at(-1) ?? "") as Env;
+	}
+
+	it.skipIf(process.platform === "win32")("is the shell's when the project repeats it", async () => {
+		expect(await paneModes({ BUN_ENV: "production" })).toEqual({ BUN_ENV: "production" });
+		expect(await paneModes({})).toEqual({});
+	});
+
+	// Windows offers no read of the environment that a process was started with.
+	it("is none where the shell's own cannot be told from the project's", async () => {
+		expect(await paneModes({ BUN_ENV: "production" }, "win32")).toEqual({});
+		expect(await paneModes({}, "win32")).toEqual({});
+	});
+});
+
 // A Linux launch first needs a cgroup that is proven safe, which a test runner may not have.
 const tmuxCanStart =
 	process.platform === "darwin" ||

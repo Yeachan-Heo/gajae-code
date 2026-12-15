@@ -94,9 +94,10 @@ export function tmuxPaneModeEnvironment(env: NodeJS.ProcessEnv): Record<string, 
 	for (const name of ["BUN_ENV", "NODE_ENV"]) {
 		const value = env[name];
 		if (value === undefined || server[name] !== undefined) continue;
-		// Without the shell's own value, this one may be the project's alone.
+		// `value` may be the project's alone. Where the shell's own cannot be read, as on Windows,
+		// none is passed on, and the pane selects its files as if the shell had not set it.
 		const exported = exportedEnvValue(name);
-		if (exported !== undefined) modes[name] = exported ?? value;
+		if (exported !== undefined && exported !== null) modes[name] = exported;
 	}
 	return modes;
 }
