@@ -20426,7 +20426,15 @@ export class SessionManager {
 
 	#appendEntryWithinPersistenceFence(entry: SessionEntry): void {
 		this.#assertRecoveryHydrationWritable();
-		if (this.#sidecarBranchActivationDirty) this.#deactivateColdForBranchMutation();
+		const stageEviction =
+			entry.type === "compaction" &&
+			this.destination.kind === "managed" &&
+			this.#needsFullRewriteOnNextPersist &&
+			!this.#flushed &&
+			!this.#persistError;
+		if (this.#sidecarBranchActivationDirty || (stageEviction && this.#coldSidecarActive())) {
+			this.#deactivateColdForBranchMutation();
+		}
 		const normalizedEntry = normalizeSessionEntryForStorage(entry);
 		const residentEntry = this.#prepareEntryForCurrentResidentStore(normalizedEntry) as SessionEntry;
 		let sidecarAppendCharge = 0;
@@ -20478,7 +20486,13 @@ export class SessionManager {
 		this.#bumpEntryRevision();
 		this.#leafRevision++;
 		if (entry.type === "label") this.#labelRevision++;
+		// A refused rewrite may only fit after eviction. Publish the summary and
+		// markers together, retaining originals until the replacement commits.
+		const originals = stageEviction ? ([] as SessionEntry[]) : undefined;
 		try {
+			if (originals && entry.type === "compaction") {
+				this.#evictCompactedContent(entry.firstKeptEntryId, entry.id, originals);
+			}
 			this._persist(residentEntry);
 		} catch (error) {
 			if (error instanceof ManagedCommittedMutationError) {
@@ -20496,6 +20510,9 @@ export class SessionManager {
 				if (sidecarAppendCharge > 0) activeRuntime?.accountant.release(sidecarAppendCharge);
 				if (sidecarTailCharge > 0) activeRuntime?.tailCache.release(sidecarTailCharge);
 				throw error;
+			}
+			if (originals) {
+				for (const original of originals) this.#replaceCanonicalEntry(original);
 			}
 			const removed = this.#fileEntries.pop();
 			if (removed !== residentEntry)
@@ -21665,6 +21682,14 @@ export class SessionManager {
 	evictCompactedContent(firstKeptEntryId: string, compactionEntryId: string): EvictCompactedContentResult {
 		this.#assertRecoveryHydrationWritable();
 		if (this.#coldSidecarActive()) this.#deactivateColdForBranchMutation();
+		return this.#evictCompactedContent(firstKeptEntryId, compactionEntryId);
+	}
+
+	#evictCompactedContent(
+		firstKeptEntryId: string,
+		compactionEntryId: string,
+		originals?: SessionEntry[],
+	): EvictCompactedContentResult {
 		const firstKept = this.#byId.get(firstKeptEntryId);
 		const compaction = this.#byId.get(compactionEntryId);
 		if (!firstKept) throw new Error(`Entry ${firstKeptEntryId} not found`);
@@ -21726,6 +21751,7 @@ export class SessionManager {
 				if (nextEntry.type === "message" || nextEntry.type === "custom_message") {
 					nextEntry.evictedContent = marker;
 				}
+				originals?.push(entry);
 				this.#replaceCanonicalEntry(nextEntry);
 				mutated = true;
 				evictedEntries++;

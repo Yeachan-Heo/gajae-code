@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { MANAGED_ARTIFACT_MAX_FILE_BYTES } from "../src/sdk/session-readonly/inspection";
 import { ManagedSessionDescendantStore } from "../src/session/internal/managed-session-storage";
 import {
+	SessionAppendPersistenceError,
 	SessionManager,
 	SessionNearLimitAppendError,
 	SessionNearLimitRewriteError,
@@ -265,6 +266,58 @@ describe("SessionManager managed append overflow recovery", () => {
 			try {
 				await manager.close();
 			} catch {}
+		}
+	});
+
+	it("publishes compaction and eviction together under a still-enforced rewrite cap", async () => {
+		const root = makeTempDir();
+		const cwd = path.join(root, "workspace");
+		await fs.promises.mkdir(cwd);
+		const manager = SessionManager.create(cwd, SessionManager.managedDestination(cwd, path.join(root, "agent")));
+		try {
+			const cap = 16_384;
+			const text = "history".repeat(2000);
+			manager.appendMessage({ role: "user", content: [{ type: "text", text }], timestamp: 1 });
+			await manager.ensureOnDisk();
+			const file = manager.getSessionFile();
+			if (!file) throw new Error("Expected managed session file");
+			const before = await Bun.file(file).text();
+			expect(Buffer.byteLength(before)).toBeLessThan(cap);
+			const store = ManagedSessionDescendantStore.prototype;
+			const replace = store.replaceExpectedIdentitySync;
+			vi.spyOn(store, "replaceExpectedIdentitySync").mockImplementation(function (
+				this: ManagedSessionDescendantStore,
+				...args
+			) {
+				if (args[1].byteLength > cap) throw new Error("content_too_large");
+				return replace.apply(this, args);
+			});
+			vi.spyOn(store, "appendExpectedSync").mockImplementationOnce(() => {
+				throw new Error("content_too_large");
+			});
+			const receipt = "receipt".repeat(600);
+			expect(() => manager.appendMessage({ role: "user", content: receipt, timestamp: 2 })).toThrow(
+				SessionNearLimitAppendError,
+			);
+			const kept = manager.getLeafId();
+			if (!kept) throw new Error("Expected retained receipt");
+			expect(() => manager.appendCompaction("x".repeat(cap), undefined, kept, 5000)).toThrow(
+				SessionAppendPersistenceError,
+			);
+			expect(manager.getLeafId()).toBe(kept);
+			expect(await Bun.file(file).text()).toBe(before);
+			await expect(manager.flush()).rejects.toBeInstanceOf(SessionNearLimitRewriteError);
+
+			const id = manager.appendCompaction("summary", undefined, kept, 5000);
+			expect(manager.evictCompactedContent(kept, id).alreadyEvictedEntries).toBe(1);
+			await manager.flush();
+			const transcript = await Bun.file(file).text();
+			expect(transcript).toContain(`"compactionEntryId":"${id}"`);
+			expect(transcript).toContain(receipt);
+			expect(transcript).not.toContain(text);
+		} finally {
+			vi.restoreAllMocks();
+			await manager.close();
 		}
 	});
 
