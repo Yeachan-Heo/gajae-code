@@ -171,6 +171,7 @@ import {
 	type ManagedBoundedAppendExpectation,
 	ManagedCommittedMutationError,
 	type ManagedDirectoryRoot,
+	ManagedReplaceError,
 	ManagedSessionDescendantStore,
 	type ManagedSessionSecurityPolicy,
 	ManagedTreeRemovalError,
@@ -2027,10 +2028,18 @@ function isPreWriteIdentityRefusal(error: unknown): boolean {
 /**
  * The native write gave up waiting for another writer's hold on the transcript, before writing
  * anything: `transcript_busy` from the Linux in-place write, or the exact replacement's
- * `destination_busy` (it renames nothing before its bounded lock wait) elsewhere. A retryable
- * refusal: it neither latches a persistence failure nor stops the writer.
+ * `destination_busy` elsewhere. Windows can also deny sharing before the first rename.
+ * A detached or retained path means we cannot assume nothing changed.
  */
 function isTranscriptBusy(error: unknown): boolean {
+	if (error instanceof ManagedReplaceError && error.code === "sharing_violation") {
+		return (
+			error.detachedPath === undefined &&
+			error.retainedSuccessorPath === undefined &&
+			error.retainedPlaceholderPath === undefined &&
+			error.retainedUnknownPath === undefined
+		);
+	}
 	return (
 		error instanceof Error &&
 		(error.message === "transcript_busy" || error.message === "managed_replace_failed:destination_busy")

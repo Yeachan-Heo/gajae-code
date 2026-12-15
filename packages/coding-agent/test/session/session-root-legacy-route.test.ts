@@ -20,6 +20,7 @@ import { AgentSession } from "../../src/session/agent-session";
 import { AuthStorage } from "../../src/session/auth-storage";
 import {
 	ManagedCommittedMutationError,
+	ManagedReplaceError,
 	ManagedSessionDescendantStore,
 } from "../../src/session/internal/managed-session-storage";
 import { sessionClaimSetOf } from "../../src/session/internal/session-claim-set";
@@ -320,16 +321,19 @@ describe.skipIf(!supported)("a root session's controls after its first messages"
 	// The native write gave up waiting for another writer's hold before writing anything: a
 	// retryable refusal. No operator stop and nothing latched, so the next write goes through. Linux
 	// spells it `transcript_busy`; elsewhere the exact replacement's bounded lock wait reports
-	// `destination_busy`, which the store wraps.
+	// `destination_busy` or Windows `sharing_violation`, which the store wraps.
 	it.each([
 		["appendExpectedSync", "transcript_busy"],
 		["replaceExpectedIdentitySync", "transcript_busy"],
 		["appendExpectedSync", "managed_replace_failed:destination_busy"],
 		["replaceExpectedIdentitySync", "managed_replace_failed:destination_busy"],
+		["appendExpectedSync", "managed_replace_failed:sharing_violation"],
+		["replaceExpectedIdentitySync", "managed_replace_failed:sharing_violation"],
 	] as const)("%s failing with %s is retryable, not a stop", async (method, busy) => {
 		const { sessionManager, file } = await prompted("observe");
 		vi.spyOn(ManagedSessionDescendantStore.prototype, method).mockImplementationOnce(() => {
-			throw new Error(busy);
+			if (busy === "transcript_busy") throw new Error(busy);
+			throw new ManagedReplaceError({ ok: false, code: busy.split(":")[1] }, "receipt");
 		});
 		const before = await Bun.file(file).text();
 		if (method === "appendExpectedSync") {
@@ -344,6 +348,24 @@ describe.skipIf(!supported)("a root session's controls after its first messages"
 		sessionManager.appendMessage({ role: "user", content: "after busy", timestamp: Date.now() });
 		await sessionManager.flush();
 		expect(await Bun.file(file).text()).toContain("after busy");
+	});
+
+	it.each([
+		"detachedPath",
+		"retainedSuccessorPath",
+		"retainedPlaceholderPath",
+		"retainedUnknownPath",
+	])("a sharing violation with %s still latches the persistence failure", async field => {
+		const { sessionManager, file } = await prompted("observe");
+		const before = await Bun.file(file).text();
+		vi.spyOn(ManagedSessionDescendantStore.prototype, "replaceExpectedIdentitySync").mockImplementationOnce(() => {
+			throw new ManagedReplaceError({ ok: false, code: "sharing_violation", [field]: "leftover" }, "receipt");
+		});
+		await expect(sessionManager.rewriteEntries()).rejects.toThrow("sharing_violation");
+		expect(() => sessionManager.appendMessage({ role: "user", content: "blocked", timestamp: Date.now() })).toThrow(
+			SessionAppendPersistenceError,
+		);
+		expect(await Bun.file(file).text()).toBe(before);
 	});
 
 	it("a rewrite adopts only its own bytes; an append right after it fails later writes closed", async () => {
