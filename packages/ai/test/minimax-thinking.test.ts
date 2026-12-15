@@ -145,7 +145,7 @@ describe("MiniMax canonical model catalog", () => {
 			maxTokens: 256_000,
 			reasoning: true,
 			thinking: {
-				mode: "effort",
+				mode: "anthropic-adaptive",
 				minLevel: Effort.Low,
 				maxLevel: Effort.Max,
 				defaultLevel: Effort.Max,
@@ -224,6 +224,16 @@ async function capturePayload(model: Model, options: SimpleStreamOptions): Promi
 }
 
 describe("MiniMax native thinking capabilities", () => {
+	it("sends the Messages model ID and adaptive effort for MiniMax-M4[1m]", async () => {
+		const model = getBundledModel("minimax", "MiniMax-M4[1m]");
+		for (const reasoning of [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max]) {
+			const payload = await capturePayload(model, { reasoning });
+			expect(payload.model).toBe("MiniMax-M4");
+			expect(payload.thinking).toEqual({ type: "adaptive" });
+			expect(payload.output_config).toEqual({ effort: reasoning });
+		}
+	});
+
 	for (const provider of providers) {
 		it(`${provider}: exposes only the M3 enabled state and survives metadata refresh`, () => {
 			const model = getBundledModel(provider, "MiniMax-M3");

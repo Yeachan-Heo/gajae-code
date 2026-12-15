@@ -86,7 +86,7 @@ function getProviderModels(provider: GeneratedProvider): Map<string, Model<Api>>
 			contextWindow: 1_000_000,
 			maxTokens: 256_000,
 			thinking: {
-				mode: "effort",
+				mode: "anthropic-adaptive",
 				minLevel: Effort.Low,
 				maxLevel: Effort.Max,
 				defaultLevel: Effort.Max,

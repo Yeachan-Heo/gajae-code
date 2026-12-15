@@ -4168,7 +4168,8 @@ function buildParams(
 	} = getCacheControl(model, baseUrl, options?.cacheRetention, generatedCacheBudget);
 
 	const params: AnthropicSamplingParams = {
-		model: model.id,
+		// [1m] is a Claude Code selector suffix; MiniMax Messages uses the bare M4 ID.
+		model: model.provider === "minimax" && model.id === "MiniMax-M4[1m]" ? "MiniMax-M4" : model.id,
 		messages: convertAnthropicMessages(context.messages, model, isOAuthToken, thinkingRepair),
 		max_tokens: options?.maxTokens || (model.maxTokens / 3) | 0,
 		stream: true,

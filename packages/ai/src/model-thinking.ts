@@ -877,7 +877,7 @@ function applyGeneratedModelPolicy(model: ApiModel<Api>, parsedModel: ParsedMode
 		model.reasoning = true;
 		model.input = ["text", "image"];
 		model.thinking = {
-			mode: "effort",
+			mode: "anthropic-adaptive",
 			minLevel: Effort.Low,
 			maxLevel: Effort.Max,
 			defaultLevel: Effort.Max,
