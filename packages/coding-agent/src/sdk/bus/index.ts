@@ -119,6 +119,7 @@ import {
 	canDeliverSdkEvent,
 	createSdkSurfaceFactory,
 	masterAttestationForEffectiveHost,
+	NOTIFICATION_ROUTER_CAPABILITY,
 	POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY,
 	reattestMasterSessionIdentity,
 	SESSION_HOST_OBSERVER_CAPABILITY,
@@ -1313,6 +1314,12 @@ interface SessionRuntime {
 	disposeGateListener: () => void;
 	/** Whether notification-only delivery and answer resources are active. */
 	notificationsActive: boolean;
+	/** Fail-closed local opt-out state independent of a stale persisted consent row. */
+	notificationDeliveryRevoked: boolean;
+	/** Live notification-router connections withheld while notification delivery is revoked. */
+	notificationRouterConnections: () => string[];
+	/** Revoke live notification delivery and notify attached notification routers. */
+	revokeNotificationDelivery: () => void;
 	/** Provider ownership state is independent from the already-published core SDK runtime. */
 	notificationOwnerState: "ready" | "retry" | "blocked";
 	/**
@@ -1513,7 +1520,10 @@ function readAwaitingInput(partialResult: unknown): { kind: AwaitingInputKind } 
  * still withholds it from connections without `awaiting_input_v1`.
  */
 function deliverAwaitingInput(
-	runtime: Pick<SessionRuntime, "server" | "awaitingInput" | "notificationsActive" | "policySuspended">,
+	runtime: Pick<
+		SessionRuntime,
+		"server" | "awaitingInput" | "notificationsActive" | "policySuspended" | "notificationRouterConnections"
+	>,
 	sessionId: string,
 ): void {
 	if (!runtime.notificationsActive || runtime.policySuspended) return;
@@ -1529,6 +1539,7 @@ function deliverAwaitingInput(
 					toolName: entry.toolName,
 					kind: entry.kind,
 				}),
+				runtime.notificationRouterConnections(),
 			);
 		} catch (e) {
 			logger.warn(`notifications: awaiting_input failed: ${String(e)}`);
@@ -1599,11 +1610,23 @@ function emitSessionEventWithReceipts(
 	return runtime.broadcastEventFrameWithReceipts(runtime.host.emitEvent({ kind: frame.type, payload: frame }));
 }
 
+function notificationDeliveryExclusions(
+	runtime: Pick<SessionRuntime, "notificationRouterConnections">,
+	positionedRecipients: readonly string[],
+): string[] {
+	const routerConnections = runtime.notificationRouterConnections();
+	if (routerConnections.length === 0) return [...positionedRecipients];
+	const excluded = new Set(positionedRecipients);
+	for (const connectionId of routerConnections) excluded.add(connectionId);
+	return [...excluded];
+}
+
 function pushSessionFrame(
-	runtime: Pick<SessionRuntime, "server" | "host" | "broadcastEventFrame">,
+	runtime: Pick<SessionRuntime, "server" | "host" | "broadcastEventFrame" | "notificationRouterConnections">,
 	frame: { type: string; [key: string]: unknown },
 ): boolean {
 	const positionedRecipients = emitSessionEvent(runtime, frame);
+	const excluded = notificationDeliveryExclusions(runtime, positionedRecipients);
 	if (frame.type === "turn_stream") {
 		const rawAccepted = runtime.server.pushTurnStreamUnchecked(
 			String(frame.sessionId),
@@ -1611,7 +1634,7 @@ function pushSessionFrame(
 			String(frame.text),
 			typeof frame.finalAnswer === "boolean" ? frame.finalAnswer : undefined,
 			typeof frame.messageRef === "string" ? frame.messageRef : undefined,
-			positionedRecipients,
+			excluded,
 		);
 		// A retained lean settlement may be consumed only after either the
 		// positioned or legacy raw transport accepts the lead-in. Older native addons
@@ -1619,7 +1642,7 @@ function pushSessionFrame(
 		// positioned leg has already proved acceptance.
 		return positionedRecipients.length > 0 || rawAccepted === true;
 	}
-	runtime.server.pushFrame(JSON.stringify(frame), positionedRecipients);
+	runtime.server.pushFrame(JSON.stringify(frame), excluded);
 	return positionedRecipients.length > 0;
 }
 
@@ -1635,30 +1658,25 @@ async function pushTerminalSessionFrame(
 }
 
 function pushFileAttachment(
-	runtime: Pick<SessionRuntime, "server" | "host" | "broadcastEventFrame">,
+	runtime: Pick<SessionRuntime, "server" | "host" | "broadcastEventFrame" | "notificationRouterConnections">,
 	frame: { type: "file_attachment"; sessionId: string; name: string; mime?: string; caption?: string },
 	data: Buffer,
 ): void {
 	const positionedRecipients = emitSessionEvent(runtime, frame, { ...frame, data: data.toString("base64") });
-	runtime.server.pushFileAttachmentUnchecked(
-		frame.sessionId,
-		frame.name,
-		frame.mime,
-		data,
-		frame.caption,
-		positionedRecipients,
-	);
+	const excluded = notificationDeliveryExclusions(runtime, positionedRecipients);
+	runtime.server.pushFileAttachmentUnchecked(frame.sessionId, frame.name, frame.mime, data, frame.caption, excluded);
 }
 
 /** Agent lifecycle is SDK session truth, independent of optional chat delivery. */
 function emitAgentLifecycle(
-	runtime: Pick<SessionRuntime, "server" | "host" | "broadcastEventFrame">,
+	runtime: Pick<SessionRuntime, "server" | "host" | "broadcastEventFrame" | "notificationRouterConnections">,
 	frame: { type: "agent_start" | "agent_end"; sessionId: string; commandId?: string; turnId?: string },
 ): void {
 	try {
 		const json = JSON.stringify(frame);
 		const positionedRecipients = emitSessionEvent(runtime, frame);
-		runtime.server.pushFrame(json, positionedRecipients);
+		const excluded = notificationDeliveryExclusions(runtime, positionedRecipients);
+		runtime.server.pushFrame(json, excluded);
 	} catch (error) {
 		logger.warn(`sdk: lifecycle delivery failed: ${String(error)}`);
 	}
@@ -5543,6 +5561,9 @@ export function createNotificationsExtension(
 				? entry.capabilities
 				: undefined;
 		};
+		const notificationRouterDeliveryBlocked = (connectionId: string): boolean =>
+			runtime?.notificationDeliveryRevoked === true &&
+			liveHostCapabilities(connectionId)?.has(NOTIFICATION_ROUTER_CAPABILITY) === true;
 		const closeHostConnection = (connectionId: string): void => {
 			const current = hostConnectionIncarnations.get(connectionId);
 			if (current) current.closed = true;
@@ -5806,6 +5827,7 @@ export function createNotificationsExtension(
 				if (!incarnation || incarnation.closed) continue;
 				const capabilities = liveHostCapabilities(connectionId);
 				if (fencedConnections.has(connectionId)) continue;
+				if (notificationRouterDeliveryBlocked(connectionId)) continue;
 				if (!canDeliverSdkEvent(String(event.kind), capabilities)) continue;
 				try {
 					server.sendTo(connectionId, json);
@@ -5824,6 +5846,7 @@ export function createNotificationsExtension(
 				if (!incarnation || incarnation.closed) continue;
 				const capabilities = liveHostCapabilities(connectionId);
 				if (fencedConnections.has(connectionId)) continue;
+				if (notificationRouterDeliveryBlocked(connectionId)) continue;
 				if (!canDeliverSdkEvent(String(event.kind), capabilities)) continue;
 				try {
 					const receipt = server.sendToWithReceipt(connectionId, json);
@@ -8789,6 +8812,7 @@ export function createNotificationsExtension(
 					replay: consumedMasterNonces,
 				}),
 			connectionCapabilities: liveHostCapabilities,
+			connectionEventBlocked: connectionId => notificationRouterDeliveryBlocked(connectionId),
 			installProviderDefinitions,
 			onProviderDefinitionsRemoved: removeProviderDefinitions,
 			onRequest: options.onSdkRequest,
@@ -9113,6 +9137,9 @@ export function createNotificationsExtension(
 			disposeFileSink: () => {},
 			disposeGateListener: () => {},
 			notificationsActive: false,
+			notificationDeliveryRevoked: false,
+			notificationRouterConnections: () => [],
+			revokeNotificationDelivery: () => {},
 			notificationOwnerState: "ready",
 			enableNotifications: () => {},
 			disposeGateTerminalController: () => {},
@@ -9234,6 +9261,28 @@ export function createNotificationsExtension(
 			deferredInboundControls: [],
 		};
 		const initializedRuntime = runtime;
+		initializedRuntime.notificationRouterConnections = () => {
+			if (!initializedRuntime.notificationDeliveryRevoked) return [];
+			const connectionIds: string[] = [];
+			for (const connectionId of hostCapCache.keys()) {
+				if (liveHostCapabilities(connectionId)?.has(NOTIFICATION_ROUTER_CAPABILITY))
+					connectionIds.push(connectionId);
+			}
+			return connectionIds;
+		};
+		initializedRuntime.revokeNotificationDelivery = () => {
+			const wasRevoked = initializedRuntime.notificationDeliveryRevoked;
+			initializedRuntime.notificationDeliveryRevoked = true;
+			if (wasRevoked) return;
+			const notice = JSON.stringify({ type: "notifications_revoked", sessionId: id });
+			for (const connectionId of initializedRuntime.notificationRouterConnections()) {
+				try {
+					sendSerializedSdkFrame(connectionId, notice);
+				} catch {
+					// A lost router must not prevent local teardown or notifying its peers.
+				}
+			}
+		};
 		runtimes.set(id, initializedRuntime);
 		activeRuntimeId = id;
 		const startSettled = Promise.withResolvers<SessionStartResult>();
@@ -10006,7 +10055,7 @@ export function createNotificationsExtension(
 			}
 
 			if (identityPublished && (lifecycleRequired || ownsIdentity()))
-				server.pushFrame(JSON.stringify(identityHeader));
+				server.pushFrame(JSON.stringify(identityHeader), initializedRuntime.notificationRouterConnections());
 			let publishedSessionName = identityHeader.title;
 			const publishCurrentIdentity = () => {
 				if (runtime?.stopping || runtimes.get(id) !== runtime) return;
@@ -10022,7 +10071,10 @@ export function createNotificationsExtension(
 				publishedSessionName = identity.title;
 				identityPublished = true;
 				const positionedRecipients = emitSessionEvent(initializedRuntime, identity);
-				server.pushFrame(JSON.stringify(identity), positionedRecipients);
+				server.pushFrame(
+					JSON.stringify(identity),
+					notificationDeliveryExclusions(initializedRuntime, positionedRecipients),
+				);
 			};
 			const sessionNameObserver = setInterval(() => {
 				if (identityPublished) publishCurrentIdentity();
@@ -10134,10 +10186,21 @@ export function createNotificationsExtension(
 					if (needsConsent && !hardOptOut) {
 						initializedRuntime.setDaemonConsent = async consent => {
 							const expected = registration;
-							if (!expected || expected.notificationsOptOut === !consent) return;
+							const optOut = !consent;
+							if (!expected || expected.notificationsOptOut === optOut) {
+								if (optOut) initializedRuntime.revokeNotificationDelivery();
+								else initializedRuntime.notificationDeliveryRevoked = false;
+								return;
+							}
+							// Fail closed before awaiting persistence: a slow or failing append
+							// must not leave an attached router observing frames.
+							if (optOut) initializedRuntime.revokeNotificationDelivery();
 							const { checksum: _checksum, indexSeq, version: _version, ts: _ts, ...host } = expected;
-							const updated = await index.append({ ...host, notificationsOptOut: !consent }, indexSeq);
-							if (registration === expected) registration = updated;
+							const updated = await index.append({ ...host, notificationsOptOut: optOut }, indexSeq);
+							if (registration === expected) {
+								registration = updated;
+								if (!optOut) initializedRuntime.notificationDeliveryRevoked = false;
+							}
 						};
 					}
 					// Host liveness is derived from alive(pid) and the coalesced heartbeats;
@@ -10442,6 +10505,9 @@ export function createNotificationsExtension(
 		},
 		setDaemonConsent: async (binding, consent) => {
 			await runtimes.get(binding.sessionId)?.setDaemonConsent?.(consent);
+		},
+		revokeDaemonConsent: binding => {
+			runtimes.get(binding.sessionId)?.revokeNotificationDelivery();
 		},
 		activate: binding => {
 			const runtime = runtimes.get(binding.sessionId);
@@ -11217,7 +11283,7 @@ export function createNotificationsExtension(
 		} catch (e) {
 			logger.warn(`notifications: activity (idle) failed: ${String(e)}`);
 		}
-		if (!rt.notificationsActive) return;
+		if (!rt.notificationsActive || rt.notificationDeliveryRevoked) return;
 		void (typeof rt.workflowGate?.recoverAcceptedGates === "function"
 			? rt.trackGateResolution(rt.workflowGate.recoverAcceptedGates()).catch(() => {})
 			: Promise.resolve());

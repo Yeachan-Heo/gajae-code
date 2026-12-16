@@ -94,6 +94,8 @@ export interface SessionSdkHostOptions extends HostEndpointAdapters {
 	onReverseCancel?: (requestId: string, reason: "provider_disconnected" | "lease_released") => void;
 	/** Best-effort capabilities mirrored from the native transport for out-of-band consumers. */
 	connectionCapabilities?: (connectionId: string) => ReadonlySet<string> | undefined;
+	/** Replay-delivery gate for connections whose host-local notification consent is revoked. */
+	connectionEventBlocked?: (connectionId: string, kind: string) => boolean;
 	/** Readiness publication mode; defaults to the stock immediate contract. */
 	readiness?: SessionReadinessMode;
 	/**
@@ -152,6 +154,12 @@ export const SESSION_HOST_OBSERVER_CAPABILITY = "session_host_observer_v1";
  * of every frame its positioned envelope already reached.
  */
 export const POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY = "positioned_notification_effects_v1";
+/**
+ * Identifies a notification-adapter router that must honor opt-out consent.
+ * A host withholds live and replayed session frames from this connection while
+ * its local opt-out is revoked, independently of a stale persisted index row.
+ */
+export const NOTIFICATION_ROUTER_CAPABILITY = "notification_router_v1";
 export const CLIENT_PING_PONG_CAPABILITY = "client_ping_pong";
 export const CAP_GATED_FRAME_KINDS: ReadonlyMap<string, string> = new Map([
 	["tool_activity", TOOL_ACTIVITY_CAPABILITY],
@@ -924,7 +932,11 @@ export class SessionSdkHost {
 					const sinceSeq = rawSeq;
 					const replay = this.events.replay(sinceSeq, sinceGeneration);
 					const capabilities = this.#options.connectionCapabilities?.(connectionId) ?? EMPTY_CAPABILITIES;
-					const events = replay.events.filter(event => canDeliverSdkEvent(String(event.kind), capabilities));
+					const events = replay.events.filter(
+						event =>
+							canDeliverSdkEvent(String(event.kind), capabilities) &&
+							this.#options.connectionEventBlocked?.(connectionId, String(event.kind)) !== true,
+					);
 					const result: EventReplayResult = {
 						type: "event_replay_result",
 						id,

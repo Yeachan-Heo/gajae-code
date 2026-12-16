@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -13,6 +13,7 @@ import { createNotificationsExtension } from "../src/sdk/bus/index";
 import { NotificationSessionController } from "../src/sdk/bus/session-control";
 import type { SlackProviderClient } from "../src/sdk/bus/slack-provider";
 import { acquireDaemonOwnership, type BotApi, TelegramNotificationDaemon } from "../src/sdk/bus/telegram-daemon";
+import { NOTIFICATION_ROUTER_CAPABILITY } from "../src/sdk/host/host";
 import { createSdkSessionRuntimeExtension } from "../src/sdk/host/session-runtime";
 import { createSdkWebSocketTransport } from "../src/sdk/host/websocket-transport";
 import { SessionRouter, type SessionRouterClient } from "../src/sdk/router";
@@ -318,6 +319,286 @@ describe("notification opt-out suppression (#8383)", () => {
 			await router.stop();
 		}
 	});
+
+	test("live revocation retires an attached notification router even while the persisted row stays eligible", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-optout-live-revoke-"));
+		tempDirs.push(root);
+		const agentDir = path.join(root, ".gjc", "agent");
+		const sessionId = "sess-live-revoke";
+		const index = await new SessionIndex(agentDir).open();
+		const registration = {
+			type: "host_registered" as const,
+			sessionId,
+			locator: await resolveSessionLocator(root, path.join(root, ".gjc", "state")),
+			endpointGeneration: 1,
+			pid: process.pid,
+			...(await seedEndpoint(root, sessionId)),
+		};
+		await index.append({ ...registration, notificationsOptOut: false });
+
+		let emit: ((frame: Record<string, unknown>) => void) | undefined;
+		const deliveries: string[] = [];
+		let removed = false;
+		let active = () => false;
+		const router = new SessionRouter({
+			agentDir,
+			observer: true,
+			excludeNotificationsOptOut: true,
+			deps: {
+				setInterval: (() => 0) as unknown as typeof setInterval,
+				clearInterval: (() => {}) as unknown as typeof clearInterval,
+				createClient: async () => ({
+					...createFakeRouterClient(sessionId),
+					onFrame(handler) {
+						emit = handler;
+						return () => {};
+					},
+				}),
+				onNotificationSubscription: subscription => {
+					active = () => subscription.isActive();
+				},
+				onNotificationFrame: (_, frame) => {
+					if (frame.body.type === "activity") deliveries.push("notification");
+				},
+				onFrame: (_, frame) => {
+					if (frame.body.type === "activity") deliveries.push("provider");
+				},
+				onSessionRemoved: () => {
+					removed = true;
+				},
+			},
+		});
+		try {
+			await router.start();
+			expect(active()).toBe(true);
+			emit?.({ type: "activity", sessionId, state: "busy" });
+			await waitFor(() => deliveries.length === 2, 1000, "eligible activity");
+			expect(deliveries.sort()).toEqual(["notification", "provider"]);
+
+			// The host can revoke delivery live without rewriting the stale index row.
+			emit?.({ type: "notifications_revoked", sessionId });
+			await waitFor(() => removed, 1000, "live revocation retirement");
+			expect(active()).toBe(false);
+			deliveries.length = 0;
+			emit?.({ type: "activity", sessionId, state: "busy" });
+			await sleep(50);
+			expect(deliveries).toEqual([]);
+
+			await index.refresh();
+			expect(index.listSessions().sessions.find(session => session.sessionId === sessionId)).toMatchObject({
+				notificationsOptOut: false,
+			});
+		} finally {
+			await router.stop();
+		}
+	});
+
+	test("failed opt-out persistence revokes attached notification routers and still reports the error", async () => {
+		await withNotificationEnv(
+			{ GJC_NOTIFICATIONS: "0", GJC_NOTIFY: undefined, GJC_NOTIFICATIONS_TOKEN: undefined },
+			async () => {
+				const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-optout-persist-fail-"));
+				tempDirs.push(cwd);
+				const agentDir = path.join(cwd, ".gjc", "agent");
+				const cleanup = await createNotificationFixtureRoot(cwd, agentDir);
+				const settings = isolatedNotificationSettings(agentDir, {
+					"notifications.enabled": true,
+					"notifications.telegram.enabled": true,
+					"notifications.telegram.botToken": BOT_TOKEN,
+					"notifications.telegram.chatId": "42",
+				});
+				const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<void> | void>();
+				const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
+				const api = {
+					on: (event: string, handler: (event: unknown, ctx: unknown) => Promise<void> | void) => {
+						handlers.set(event, handler);
+					},
+					registerCommand: (name: string, command: { handler: (args: string, ctx: unknown) => Promise<void> }) => {
+						commands.set(name, command);
+					},
+					sendUserMessage: () => {},
+				} as unknown as ExtensionAPI;
+				const controller = new NotificationSessionController({
+					eligible: true,
+					getConfig: () => getNotificationConfig(settings),
+				});
+				createNotificationsExtension(api, {
+					settings,
+					notificationsOptOut: false,
+					controller,
+					ensureTelegramDaemon: async () => "attached",
+				});
+
+				const sessionId = `optout-persist-fail-${Date.now()}`;
+				const ctx = {
+					cwd,
+					sessionManager: {
+						getSessionId: () => sessionId,
+						getSessionName: () => "Persistence failure",
+						getArtifactsDir: () => cwd,
+						getCwd: () => cwd,
+					},
+					ui: { notify: () => {} },
+				} as unknown as ExtensionContext;
+				const endpointPath = path.join(cwd, ".gjc", "state", "sdk", `${sessionId}.json`);
+
+				const originalAppend = SessionIndex.prototype.append;
+				let failOptOutAppend = false;
+				const appendSpy = spyOn(SessionIndex.prototype, "append").mockImplementation(function (
+					this: SessionIndex,
+					event,
+					expected,
+				) {
+					if (failOptOutAppend && event.type === "host_registered" && event.notificationsOptOut === true) {
+						return Promise.reject(new Error("consent append failed"));
+					}
+					return originalAppend.call(this, event, expected);
+				});
+
+				const openSocket = async (): Promise<{ ws: WebSocket; frames: Array<Record<string, unknown>> }> => {
+					const { url, token } = readTestSdkEndpoint(endpointPath);
+					const frames: Array<Record<string, unknown>> = [];
+					const ws = new WebSocket(`${url}/?token=${encodeURIComponent(token)}`);
+					openSockets.push(ws);
+					ws.addEventListener("message", event => frames.push(JSON.parse(String((event as MessageEvent).data))));
+					await new Promise<void>((resolve, reject) => {
+						ws.addEventListener("open", () => resolve());
+						ws.addEventListener("error", () => reject(new Error("ws error")));
+					});
+					return { ws, frames };
+				};
+
+				try {
+					await handlers.get("session_start")!({ type: "session_start" }, ctx);
+					await waitFor(() => fs.existsSync(endpointPath), 8_000, "lifecycle endpoint file");
+					const index = await new SessionIndex(agentDir).open();
+					await index.refresh();
+					expect(index.listSessions().sessions.find(session => session.sessionId === sessionId)).toMatchObject({
+						notificationsOptOut: true,
+					});
+
+					await commands.get("notify")!.handler("on", ctx);
+					await waitFor(() => controller.query(ctx).running, 4_000, "notifications runtime after opt-in");
+					await index.refresh();
+					expect(index.listSessions().sessions.find(session => session.sessionId === sessionId)).toMatchObject({
+						notificationsOptOut: false,
+					});
+
+					const router = await openSocket();
+					router.ws.send(
+						JSON.stringify({
+							type: "hello",
+							protocolVersion: 3,
+							capabilities: [NOTIFICATION_ROUTER_CAPABILITY],
+						}),
+					);
+					router.ws.send(
+						JSON.stringify({
+							type: "event_replay",
+							id: "router-replay",
+							sinceSeq: 0,
+							capabilities: [NOTIFICATION_ROUTER_CAPABILITY],
+						}),
+					);
+					await waitFor(
+						() =>
+							router.frames.some(frame => frame.type === "event_replay_result" && frame.id === "router-replay"),
+						4_000,
+						"notification router replay",
+					);
+
+					const sdk = await openSocket();
+					sdk.ws.send(JSON.stringify({ type: "hello", protocolVersion: 3, capabilities: [] }));
+					sdk.ws.send(
+						JSON.stringify({
+							type: "event_replay",
+							id: "sdk-replay",
+							sinceSeq: 0,
+							capabilities: [],
+						}),
+					);
+					await waitFor(
+						() => sdk.frames.some(frame => frame.type === "event_replay_result" && frame.id === "sdk-replay"),
+						4_000,
+						"sdk replay",
+					);
+
+					failOptOutAppend = true;
+					await expect(commands.get("notify")!.handler("off", ctx)).rejects.toThrow("consent append failed");
+					await waitFor(
+						() => router.frames.some(frame => frame.type === "notifications_revoked"),
+						4_000,
+						"live router revocation notice",
+					);
+					expect(controller.query(ctx).running).toBe(false);
+					await index.refresh();
+					expect(index.listSessions().sessions.find(session => session.sessionId === sessionId)).toMatchObject({
+						notificationsOptOut: false,
+					});
+
+					const reattachedRouter = await openSocket();
+					reattachedRouter.ws.send(
+						JSON.stringify({
+							type: "hello",
+							protocolVersion: 3,
+							capabilities: [NOTIFICATION_ROUTER_CAPABILITY],
+						}),
+					);
+					reattachedRouter.ws.send(
+						JSON.stringify({
+							type: "event_replay",
+							id: "router-replay-after-failure",
+							sinceSeq: 0,
+							capabilities: [NOTIFICATION_ROUTER_CAPABILITY],
+						}),
+					);
+					await waitFor(
+						() =>
+							reattachedRouter.frames.some(
+								frame => frame.type === "event_replay_result" && frame.id === "router-replay-after-failure",
+							),
+						4_000,
+						"gated router replay after failed opt-out",
+					);
+					const blockedReplay = reattachedRouter.frames.find(
+						frame => frame.type === "event_replay_result" && frame.id === "router-replay-after-failure",
+					);
+					expect(blockedReplay?.events).toEqual([]);
+
+					router.frames.length = 0;
+					sdk.frames.length = 0;
+					reattachedRouter.frames.length = 0;
+					await handlers.get("agent_start")!({ type: "agent_start" }, ctx);
+					await waitFor(
+						() => sdk.frames.some(frame => frame.type === "activity" && frame.state === "busy"),
+						4_000,
+						"sdk activity after failed opt-out",
+					);
+					await handlers.get("agent_end")!({ type: "agent_end", stopReason: "complete", messages: [] }, ctx);
+					await waitFor(
+						() => sdk.frames.some(frame => frame.type === "activity" && frame.state === "idle"),
+						4_000,
+						"sdk idle activity after failed opt-out",
+					);
+					await sleep(150);
+					const leaksForbiddenFrame = (frame: Record<string, unknown>) => {
+						const payload =
+							frame.payload && typeof frame.payload === "object" && !Array.isArray(frame.payload)
+								? (frame.payload as Record<string, unknown>)
+								: undefined;
+						const type = String(payload?.type ?? frame.type ?? frame.kind ?? "");
+						return ["activity", "agent_start", "agent_end", "identity_header", "turn_stream"].includes(type);
+					};
+					expect(router.frames.filter(leaksForbiddenFrame)).toEqual([]);
+					expect(reattachedRouter.frames.filter(leaksForbiddenFrame)).toEqual([]);
+				} finally {
+					appendSpy.mockRestore();
+					await handlers.get("session_shutdown")?.({ type: "session_shutdown" }, ctx);
+					await cleanupFixtureRoot(cleanup).catch(() => undefined);
+				}
+			},
+		);
+	}, 30_000);
 
 	test("eligible lifecycle notifications host advertises explicit admission and attaches to a notification router", async () => {
 		await withNotificationEnv(

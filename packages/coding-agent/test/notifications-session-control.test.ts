@@ -891,6 +891,41 @@ describe("NotificationSessionController", () => {
 		expect(controller.query(host.context).genericSessionEnabled).toBe(true);
 	});
 
+	test("fails closed locally and revokes daemon delivery when opt-out consent persistence rejects", async () => {
+		const calls: Call[] = [];
+		const cleanup: string[] = [];
+		const base = createRuntime(calls);
+		const controller = new NotificationSessionController({
+			eligible: true,
+			getConfig: telegramConfig,
+			env: { GJC_NOTIFICATIONS: "0" },
+		});
+		controller.attachRuntime({
+			...base,
+			setDaemonConsent: async (_binding, consent) => {
+				if (!consent) throw new Error("consent append failed");
+			},
+			revokeDaemonConsent: () => {
+				cleanup.push("revoke");
+				throw new Error("revocation cleanup failed");
+			},
+			stop: async binding => {
+				cleanup.push("stop");
+				return await base.stop(binding);
+			},
+		});
+		const context = createContext().context;
+
+		expect((await controller.setLocalEnabled(context, true)).outcome).toBe("started");
+		await expect(controller.setLocalEnabled(context, false)).rejects.toThrow("consent append failed");
+
+		expect(cleanup).toEqual(["revoke", "stop"]);
+		expect(controller.query(context)).toMatchObject({
+			running: false,
+			genericSessionEnabled: false,
+		});
+	});
+
 	test("suppresses automatic admission with GJC_NOTIFICATIONS=0 while allowing explicit session opt-in", async () => {
 		const offCalls: Call[] = [];
 		const offController = new NotificationSessionController({

@@ -27,6 +27,7 @@ import {
 	type SdkSessionEndpoint,
 } from "../client/discovery";
 import {
+	NOTIFICATION_ROUTER_CAPABILITY,
 	POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY,
 	SESSION_HOST_OBSERVER_CAPABILITY,
 	TURN_STREAM_CAPABILITY,
@@ -1703,6 +1704,7 @@ export class SessionRouter {
 						: []),
 				...(this.#compactTurnStream ? [TURN_STREAM_COMPACT_CAPABILITY] : []),
 				...(this.#positionedNotificationEffects ? [POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY] : []),
+				...(this.#excludeNotificationsOptOut ? [NOTIFICATION_ROUTER_CAPABILITY] : []),
 			];
 			const defaultClient = new SdkClient(endpoint.url, endpoint.token, {
 				...ACP_SESSION_RECONNECT,
@@ -1963,6 +1965,13 @@ export class SessionRouter {
 		});
 		const disposeFrames = client.onFrame(frame => {
 			if (!attached) return;
+			if (frame.type === "notifications_revoked") {
+				// Live-only host revocation bypasses replay and dispatch so retirement
+				// takes effect even while the persisted index row is still stale.
+				if (this.#excludeNotificationsOptOut && frame.sessionId === attached.sessionId)
+					this.#schedule(this.#retireAttachment(attached, "removed"));
+				return;
+			}
 			const responseId = typeof frame.id === "string" ? frame.id : frame.requestId;
 			const wrapped =
 				frame.type === "control_command_result" && typeof frame.message === "string"
@@ -2334,6 +2343,7 @@ export class SessionRouter {
 		const callback = this.#deps.onNotificationFrame;
 		if (!callback) return;
 		const work = this.#boundedNotificationWork(async () => {
+			if (attached.notificationCancelled || !this.#attachmentLive(attached)) return false;
 			await callback(attached.notificationSubscription, frame);
 			return true;
 		}).then(
@@ -2342,6 +2352,7 @@ export class SessionRouter {
 					this.#detachNotification(attached, "cancelled");
 					return;
 				}
+				if (!result) return;
 				// A delivered frame ends the consecutive-failure run.
 				attached.notificationFailures = 0;
 				if (frame.seq !== undefined)

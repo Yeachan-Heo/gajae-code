@@ -1,3 +1,4 @@
+import { logger } from "@gajae-code/utils";
 import { setSessionOutboundRedact } from "../host/events";
 import {
 	type GenericNotificationSessionSource,
@@ -87,6 +88,12 @@ export interface NotificationSessionRuntime<Context extends NotificationSessionC
 	/** Enables delivery only after the controller has committed a stable policy. */
 	activate?(binding: BoundNotificationSession<Context>): void;
 	setDaemonConsent?(binding: BoundNotificationSession<Context>, consent: boolean): Promise<void>;
+	/**
+	 * Fail-closed opt-out hook used when consent persistence rejects: revoke or
+	 * gate any already-attached daemon router independently of the stale
+	 * persisted consent row.
+	 */
+	revokeDaemonConsent?(binding: BoundNotificationSession<Context>): Promise<void> | void;
 }
 
 export interface NotificationSessionStatus {
@@ -348,7 +355,13 @@ export class NotificationSessionController {
 			if (nonTelegramEffective) this.#blockedRuntimeSessions.delete(binding.sessionId);
 			const status = this.#status(binding, cfg, runtime);
 			if (runtime?.setDaemonConsent && isCurrentTranscript(binding)) {
-				await runtime.setDaemonConsent(binding, this.#manualOptInSessions.has(consentKey(binding)));
+				const consent = this.#manualOptInSessions.has(consentKey(binding));
+				try {
+					await runtime.setDaemonConsent(binding, consent);
+				} catch (error) {
+					if (!consent) await this.#failClosedDaemonOptOut(binding, runtime);
+					throw error;
+				}
 				if (!isCurrentTranscript(binding)) return { outcome: "disabled", status };
 			}
 			if (!status.genericSessionEnabled) {
@@ -468,6 +481,26 @@ export class NotificationSessionController {
 		const stopped = await runtime.stop(binding);
 		const finalStatus = this.#status(binding, cfg, runtime);
 		return { outcome: stopped && !finalStatus.running ? "stopped" : "failed", status: finalStatus };
+	}
+
+	async #failClosedDaemonOptOut<Context extends NotificationSessionContext>(
+		binding: BoundNotificationSession<Context>,
+		runtime: NotificationSessionRuntime<Context>,
+	): Promise<void> {
+		try {
+			await runtime.revokeDaemonConsent?.(binding);
+		} catch (error) {
+			logger.warn(
+				`notifications: daemon router revocation failed after opt-out persistence error: ${String(error)}`,
+			);
+		}
+		try {
+			if (runtime.isRunning(binding)) await runtime.stop(binding);
+		} catch (error) {
+			logger.warn(
+				`notifications: local notification shutdown failed after opt-out persistence error: ${String(error)}`,
+			);
+		}
 	}
 
 	#failClosedStatus<Context extends NotificationSessionContext>(
