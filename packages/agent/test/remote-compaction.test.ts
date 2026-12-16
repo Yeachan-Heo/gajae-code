@@ -351,6 +351,29 @@ describe("remote compaction endpoint", () => {
 		}
 	});
 
+	test("forwards the requested summary output cap and omits it when absent", async () => {
+		const bodies: Array<Record<string, unknown>> = [];
+		using _hook = hookFetch(async (_input, init) => {
+			bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+			return Response.json({ summary: "ok" });
+		});
+
+		await requestRemoteCompaction("https://compact.example.com/summarize", {
+			systemPrompt: "system",
+			prompt: "prompt",
+			maxTokens: 512,
+		});
+		await requestRemoteCompaction("https://compact.example.com/summarize", {
+			systemPrompt: "system",
+			prompt: "prompt",
+		});
+
+		expect(bodies).toEqual([
+			{ systemPrompt: "system", prompt: "prompt", maxTokens: 512 },
+			{ systemPrompt: "system", prompt: "prompt" },
+		]);
+	});
+
 	test("keeps OAuth OpenAI compaction on the default API base URL when OPENAI_BASE_URL is set", async () => {
 		const restore = setEnvForTest("OPENAI_BASE_URL", "https://openai-proxy.example.com/v1");
 		let requestUrl: string | undefined;
