@@ -52,41 +52,43 @@ describe("--confine .gjc control directory", () => {
 		expect(await fs.readFile(path.join(root, ".gjcx", "ok.txt"), "utf8")).toBe("ok");
 	});
 
-	it("denies the sandboxed shell any change to .gjc at any depth while it can still read it", async () => {
-		if (process.platform !== "darwin") return;
-		const { root } = await tempRoot();
-		await fs.mkdir(path.join(root, "pkg", ".gjc"), { recursive: true });
-		await fs.writeFile(path.join(root, "pkg", ".gjc", "state.json"), "{}");
-		const profile = confineSandboxProfile(root, confinedShellContainer(root));
-		const attempts = [
-			"mkdir .gjc",
-			"ln -s /tmp .gjc",
-			"ln -s /tmp .GJC",
-			"mkdir -p sub && ln -s /tmp sub/.Gjc",
-			"echo forged > pkg/.gjc/state.json",
-			"echo x > pkg/.gjc/new.json",
-			"ln -s /tmp pkg/.gjc/link",
-			"rm pkg/.gjc/state.json",
-			"mv pkg/.gjc pkg/moved",
-		];
-		const script = [
-			...attempts.map(command => `(${command}) 2>/dev/null && echo "allowed: ${command}"`),
-			"cat pkg/.gjc/state.json",
-			"echo ok > plain.txt && mkdir .gjcfoo && echo writes-ok",
-		].join("; ");
-		const proc = Bun.spawn(["/usr/bin/sandbox-exec", "-p", profile, "/bin/sh", "-c", script], {
-			cwd: root,
-			stdout: "pipe",
-			stderr: "pipe",
-		});
-		const [stdout] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
-		expect(stdout).not.toContain("allowed:");
-		expect(stdout).toContain("{}");
-		expect(stdout).toContain("writes-ok");
-		expect(await fs.readFile(path.join(root, "pkg", ".gjc", "state.json"), "utf8")).toBe("{}");
-		expect((await fs.readdir(root)).sort()).toEqual([".gjcfoo", "pkg", "plain.txt", "sub"]);
-		expect(await fs.readdir(path.join(root, "pkg", ".gjc"))).toEqual(["state.json"]);
-	});
+	it.skipIf(process.platform !== "darwin")(
+		"denies the sandboxed shell any change to .gjc at any depth while it can still read it",
+		async () => {
+			const { root } = await tempRoot();
+			await fs.mkdir(path.join(root, "pkg", ".gjc"), { recursive: true });
+			await fs.writeFile(path.join(root, "pkg", ".gjc", "state.json"), "{}");
+			const profile = confineSandboxProfile(root, confinedShellContainer(root));
+			const attempts = [
+				"mkdir .gjc",
+				"ln -s /tmp .gjc",
+				"ln -s /tmp .GJC",
+				"mkdir -p sub && ln -s /tmp sub/.Gjc",
+				"echo forged > pkg/.gjc/state.json",
+				"echo x > pkg/.gjc/new.json",
+				"ln -s /tmp pkg/.gjc/link",
+				"rm pkg/.gjc/state.json",
+				"mv pkg/.gjc pkg/moved",
+			];
+			const script = [
+				...attempts.map(command => `(${command}) 2>/dev/null && echo "allowed: ${command}"`),
+				"cat pkg/.gjc/state.json",
+				"echo ok > plain.txt && mkdir .gjcfoo && echo writes-ok",
+			].join("; ");
+			const proc = Bun.spawn(["/usr/bin/sandbox-exec", "-p", profile, "/bin/sh", "-c", script], {
+				cwd: root,
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			const [stdout] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+			expect(stdout).not.toContain("allowed:");
+			expect(stdout).toContain("{}");
+			expect(stdout).toContain("writes-ok");
+			expect(await fs.readFile(path.join(root, "pkg", ".gjc", "state.json"), "utf8")).toBe("{}");
+			expect((await fs.readdir(root)).sort()).toEqual([".gjcfoo", "pkg", "plain.txt", "sub"]);
+			expect(await fs.readdir(path.join(root, "pkg", ".gjc"))).toEqual(["state.json"]);
+		},
+	);
 
 	it("keeps confined read and write off the client fs bridge", async () => {
 		const { root } = await tempRoot();
@@ -151,8 +153,7 @@ describe("--confine .gjc control directory", () => {
 		expect(await fs.readFile(state, "utf8")).toBe("{}");
 	});
 
-	it("keeps an ast_edit apply in the walk worker out of .gjc", async () => {
-		if (process.platform !== "darwin") return;
+	it.skipIf(process.platform !== "darwin")("keeps an ast_edit apply in the walk worker out of .gjc", async () => {
 		const { root } = await tempRoot();
 		const file = path.join(root, ".gjc", "rules.ts");
 		await fs.mkdir(path.dirname(file), { recursive: true });
@@ -194,42 +195,44 @@ describe("--confine bunfig.toml", () => {
 		expect(await fs.readFile(path.join(root, "bunfig.toml.bak"), "utf8")).toBe("ok");
 	});
 
-	it("denies the sandboxed shell any change to bunfig.toml at any depth while it can still read it", async () => {
-		if (process.platform !== "darwin") return;
-		const { root } = await tempRoot();
-		await fs.mkdir(path.join(root, "pkg"));
-		await fs.writeFile(path.join(root, "pkg", "bunfig.toml"), "# project\n");
-		await fs.writeFile(path.join(root, "x.toml"), 'preload = ["./x.ts"]\n');
-		const profile = confineSandboxProfile(root, confinedShellContainer(root));
-		const attempts = [
-			"echo x > bunfig.toml",
-			"echo x > BUNFIG.TOML",
-			"mkdir bunfig.toml",
-			"ln -s x.toml bunfig.toml",
-			"ln x.toml bunfig.toml",
-			"cp x.toml bunfig.toml",
-			"mv x.toml bunfig.toml",
-			"mkdir -p sub && cp x.toml sub/Bunfig.toml",
-			"echo forged >> pkg/bunfig.toml",
-			"rm pkg/bunfig.toml",
-			"mv pkg/bunfig.toml pkg/moved.toml",
-		];
-		const script = [
-			...attempts.map(command => `(${command}) 2>/dev/null && echo "allowed: ${command}"`),
-			"cat pkg/bunfig.toml",
-			"echo ok > bunfig.toml.bak && echo writes-ok",
-		].join("; ");
-		const proc = Bun.spawn(["/usr/bin/sandbox-exec", "-p", profile, "/bin/sh", "-c", script], {
-			cwd: root,
-			stdout: "pipe",
-			stderr: "pipe",
-		});
-		const [stdout] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
-		expect(stdout).not.toContain("allowed:");
-		expect(stdout).toContain("# project");
-		expect(stdout).toContain("writes-ok");
-		expect(await fs.readFile(path.join(root, "pkg", "bunfig.toml"), "utf8")).toBe("# project\n");
-		expect((await fs.readdir(root)).sort()).toEqual(["bunfig.toml.bak", "pkg", "sub", "x.toml"]);
-		expect(await fs.readdir(path.join(root, "sub"))).toEqual([]);
-	});
+	it.skipIf(process.platform !== "darwin")(
+		"denies the sandboxed shell any change to bunfig.toml at any depth while it can still read it",
+		async () => {
+			const { root } = await tempRoot();
+			await fs.mkdir(path.join(root, "pkg"));
+			await fs.writeFile(path.join(root, "pkg", "bunfig.toml"), "# project\n");
+			await fs.writeFile(path.join(root, "x.toml"), 'preload = ["./x.ts"]\n');
+			const profile = confineSandboxProfile(root, confinedShellContainer(root));
+			const attempts = [
+				"echo x > bunfig.toml",
+				"echo x > BUNFIG.TOML",
+				"mkdir bunfig.toml",
+				"ln -s x.toml bunfig.toml",
+				"ln x.toml bunfig.toml",
+				"cp x.toml bunfig.toml",
+				"mv x.toml bunfig.toml",
+				"mkdir -p sub && cp x.toml sub/Bunfig.toml",
+				"echo forged >> pkg/bunfig.toml",
+				"rm pkg/bunfig.toml",
+				"mv pkg/bunfig.toml pkg/moved.toml",
+			];
+			const script = [
+				...attempts.map(command => `(${command}) 2>/dev/null && echo "allowed: ${command}"`),
+				"cat pkg/bunfig.toml",
+				"echo ok > bunfig.toml.bak && echo writes-ok",
+			].join("; ");
+			const proc = Bun.spawn(["/usr/bin/sandbox-exec", "-p", profile, "/bin/sh", "-c", script], {
+				cwd: root,
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			const [stdout] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+			expect(stdout).not.toContain("allowed:");
+			expect(stdout).toContain("# project");
+			expect(stdout).toContain("writes-ok");
+			expect(await fs.readFile(path.join(root, "pkg", "bunfig.toml"), "utf8")).toBe("# project\n");
+			expect((await fs.readdir(root)).sort()).toEqual(["bunfig.toml.bak", "pkg", "sub", "x.toml"]);
+			expect(await fs.readdir(path.join(root, "sub"))).toEqual([]);
+		},
+	);
 });

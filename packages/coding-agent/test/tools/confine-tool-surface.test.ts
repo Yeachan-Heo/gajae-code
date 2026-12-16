@@ -235,8 +235,7 @@ describe("--confine bash preparation", () => {
 		}
 	});
 
-	it("does not run the host tmux guard for a confined command", async () => {
-		if (process.platform !== "darwin") return;
+	it.skipIf(process.platform !== "darwin")("does not run the host tmux guard for a confined command", async () => {
 		const { root } = await tempRoot();
 		const guard = vi.spyOn(tmuxGuard, "checkTmuxSelfInjection");
 		const harness = createSteerHarness(root);
