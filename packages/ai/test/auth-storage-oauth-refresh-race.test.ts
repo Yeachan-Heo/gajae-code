@@ -270,6 +270,73 @@ describe("AuthStorage OAuth refresh race", () => {
 		}
 	});
 
+	test("a rejected-token waiter does not fence a replacement token while a peer lease holds the prior token", async () => {
+		if (!authStorage || !store) throw new Error("test setup failed");
+		authStorage.setUsageProbeMode("cache-only");
+		await authStorage.set("anthropic", [
+			{ type: "oauth", access: "original-access", refresh: "original-refresh", expires: Date.now() + 3_600_000 },
+		]);
+		const id = store.listAuthCredentials("anthropic")[0]!.id;
+		const peerStore = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
+		const peer = new AuthStorage(peerStore);
+		try {
+			await peer.reload();
+			const started = Promise.withResolvers<void>();
+			const pending = Promise.withResolvers<never>();
+			const dialedRefreshTokens: string[] = [];
+			vi.spyOn(oauthUtils, "refreshOAuthToken").mockImplementation(async (_provider, credential) => {
+				dialedRefreshTokens.push(credential.refresh);
+				if (credential.refresh === "original-refresh") {
+					started.resolve();
+					return pending.promise;
+				}
+				return { access: "fresh-access", refresh: "fresh-refresh", expires: Date.now() + 3_600_000 };
+			});
+			const originalClaim = store.claimOAuthRefreshLease!.bind(store);
+			const busySeen = Promise.withResolvers<void>();
+			vi.spyOn(store, "claimOAuthRefreshLease").mockImplementation((...args) => {
+				const claim = originalClaim(...args);
+				if (claim.kind === "busy") busySeen.resolve();
+				return claim;
+			});
+
+			const owner = peer.refreshCredentialById(id);
+			await started.promise;
+			// Same row id now holds a replacement token that the live peer lease never attempted.
+			store.updateAuthCredential(id, {
+				type: "oauth",
+				access: "replacement-access",
+				refresh: "replacement-refresh",
+				expires: Date.now() + 3_600_000,
+			});
+			await authStorage.reload();
+			const waiter = authStorage.refreshRejectedOAuthCredential("anthropic", "replacement-access", {
+				rejectedCredentialId: { id, access: "replacement-access" },
+			});
+			await busySeen.promise;
+			const markerDb = new Database(path.join(tempDir, "agent.db"), { readonly: true });
+			try {
+				expect(markerDb.query("SELECT COUNT(*) AS count FROM oauth_rejected_refresh_attempts").get()).toEqual({
+					count: 0,
+				});
+			} finally {
+				markerDb.close();
+			}
+
+			pending.reject(new Error("response lost"));
+			await expect(owner).rejects.toThrow("response lost");
+			expect(await waiter).toBe(true);
+			expect(dialedRefreshTokens).toEqual(["original-refresh", "replacement-refresh"]);
+			expect(store.listAuthCredentials("anthropic")[0]?.credential).toMatchObject({
+				type: "oauth",
+				access: "fresh-access",
+				refresh: "fresh-refresh",
+			});
+		} finally {
+			peerStore.close();
+		}
+	});
+
 	test("a rejected-token waiter adopts a peer's successful rotation after marking intent", async () => {
 		if (!authStorage || !store) throw new Error("test setup failed");
 		authStorage.setUsageProbeMode("cache-only");

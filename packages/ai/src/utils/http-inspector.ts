@@ -1,6 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { APP_NAME, extractHttpStatusFromError, getEffectiveLogsDir } from "@gajae-code/utils";
+import type { FetchImpl } from "../types.js";
 import { isCopilotTransientModelError } from "./retry.js";
 import { formatErrorMessageWithRetryAfter } from "./retry-after.js";
 
@@ -21,6 +22,28 @@ export type CapturedHttpErrorResponse = {
 	bodyText?: string;
 	bodyJson?: unknown;
 };
+
+/**
+ * Records the final Authorization header handed to the underlying fetch for each
+ * request. SDKs may apply generated auth headers before default and request
+ * headers, so provider-level header construction alone cannot tell whether a
+ * caller override replaced the selected credential on the wire.
+ */
+export function wrapFetchForAuthorizationObservation(
+	baseFetch: FetchImpl,
+	onAuthorization: (authorization: string | undefined) => void,
+): FetchImpl {
+	return Object.assign(
+		async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+			const request = input instanceof Request ? input : undefined;
+			// Fetch semantics: `init.headers` replaces the Request's headers instead of merging with them.
+			const headers = new Headers(init?.headers ?? request?.headers);
+			onAuthorization(headers.get("authorization") ?? undefined);
+			return baseFetch(input, init);
+		},
+		baseFetch.preconnect ? { preconnect: baseFetch.preconnect } : {},
+	);
+}
 
 type ErrorWithStatus = {
 	status?: unknown;

@@ -9501,11 +9501,13 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 						lease: { credentialId, owner, tokenFingerprint },
 					};
 				}
-				if (rejectedAccessToken !== undefined) {
+				if (rejectedAccessToken !== undefined && active.token_fingerprint === tokenFingerprint) {
 					// Persist rejected-refresh intent atomically with observing the peer
 					// lease, before yielding. If the owner later releases without a
 					// known successful outcome, the next claim sees this marker and
-					// refuses to replay the same refresh token.
+					// refuses to replay the same refresh token. A peer lease for a
+					// different token cannot have attempted this replacement token, so
+					// wait for it to settle without fencing the replacement.
 					this.#persistRejectedOAuthRefreshAttempt(credentialId, tokenFingerprint);
 				}
 				return { kind: "busy", expiresAt: active.expires_at };

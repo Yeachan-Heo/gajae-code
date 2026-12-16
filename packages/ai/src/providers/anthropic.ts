@@ -83,7 +83,12 @@ import { createAbortSourceTracker } from "../utils/abort";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { transportFailureFacts } from "../utils/fallback-transport";
 import { isFoundryEnabled } from "../utils/foundry";
-import { finalizeErrorMessage, type RawHttpRequestDump, rewriteCopilotError } from "../utils/http-inspector";
+import {
+	finalizeErrorMessage,
+	type RawHttpRequestDump,
+	rewriteCopilotError,
+	wrapFetchForAuthorizationObservation,
+} from "../utils/http-inspector";
 import {
 	FirstEventTimeoutError,
 	getProviderFirstEventTimeoutFallbackMs,
@@ -1668,28 +1673,6 @@ function copyDispatchBody(body: RequestInit["body"]): string | Uint8Array | unde
 }
 
 /**
- * Records the final Authorization header handed to the underlying fetch for each
- * request. Anthropic's SDK applies generated auth headers before default and
- * request headers, so provider-level header construction alone cannot tell
- * whether a caller override replaced the selected credential on the wire.
- */
-function wrapAnthropicFetchForAuthorizationObservation(
-	baseFetch: FetchImpl,
-	onAuthorization: (authorization: string | undefined) => void,
-): FetchImpl {
-	return Object.assign(
-		async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-			const request = input instanceof Request ? input : undefined;
-			// Fetch semantics: `init.headers` replaces the Request's headers instead of merging with them.
-			const headers = new Headers(init?.headers ?? request?.headers);
-			onAuthorization(headers.get("authorization") ?? undefined);
-			return baseFetch(input, init);
-		},
-		baseFetch.preconnect ? { preconnect: baseFetch.preconnect } : {},
-	);
-}
-
-/**
  * Reports each actual HTTP send to `onProviderDispatch` as a detached copy and
  * lets a throw reject the send before it reaches `baseFetch`. Request bodies are
  * never consumed: only a string/ArrayBuffer/view `init.body` is copied.
@@ -2419,13 +2402,10 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 			} else {
 				const apiKey = options?.apiKey ?? getEnvApiKey(model.provider, options?.endpointConfiguration) ?? "";
 				expectedCredentialAuthorization = expectedAnthropicCredentialAuthorization(model, apiKey, options);
-				const trackedFetch = wrapAnthropicFetchForAuthorizationObservation(
-					options?.fetch ?? fetch,
-					authorization => {
-						dispatchedAuthorization = authorization;
-						observedDispatch = true;
-					},
-				);
+				const trackedFetch = wrapFetchForAuthorizationObservation(options?.fetch ?? fetch, authorization => {
+					dispatchedAuthorization = authorization;
+					observedDispatch = true;
+				});
 
 				const extraBetas = normalizeExtraBetas(options?.betas);
 				const wantsAnthropicPriority = resolveServiceTier(options?.serviceTier, model.provider) === "priority";

@@ -14,6 +14,9 @@ import { SessionManager } from "@gajae-code/coding-agent/session/session-manager
 import { TempDir } from "@gajae-code/utils";
 import { streamAnthropic } from "../../ai/src/providers/anthropic";
 import { streamGoogleInteractions } from "../../ai/src/providers/google-interactions";
+import { streamKiroCodeWhisperer } from "../../ai/src/providers/kiro-codewhisperer";
+import { streamOpenAICompletions } from "../../ai/src/providers/openai-completions";
+import { streamOpenAIResponses } from "../../ai/src/providers/openai-responses";
 import { streamPiNative } from "../../ai/src/providers/pi-native-client";
 
 const PROVIDER = "anthropic";
@@ -282,6 +285,128 @@ describe("AgentSession refreshes an OAuth access token the provider rejected ear
 		expect(sentAuthorization).toEqual(["Bearer caller"]);
 		expect(refresh).not.toHaveBeenCalled();
 		expect(authStorage.isCredentialAvailable("github-copilot", rowId)).toBe(true);
+	});
+
+	it.each([
+		"model",
+		"request",
+	])("does not refresh displaced OpenAI Completions OAuth during managed fallback (%s)", async override => {
+		const xai = getBundledModel<"openai-completions">("xai", "grok-2");
+		const fallback = getBundledModel("openai", "gpt-4o-mini");
+		if (!xai || !fallback) throw new Error("Expected bundled models");
+		model = xai;
+		authStorage.setRuntimeApiKey("openai", "fallback-key");
+		await authStorage.set("xai", [
+			{ type: "oauth", access: "local-xai", refresh: "xai-refresh", expires: Date.now() + HOUR_MS },
+		]);
+		const rowId = authStorage.listCredentialInventory("xai")[0]?.id;
+		if (rowId === undefined) throw new Error("Expected a stored OAuth row");
+		const refresh = vi.spyOn(oauth, "refreshOAuthToken").mockRejectedValue(new Error("invalid_grant"));
+		const current = createSession(fallback);
+		const sentAuthorization: string[] = [];
+		current.agent.streamFn = (requestModel, context, options) => {
+			if (requestModel.provider !== "xai") return successfulStream(requestModel);
+			const dispatchedModel =
+				override === "model"
+					? {
+							...requestModel,
+							headers: { ...(requestModel.headers ?? {}), Authorization: "Bearer caller" },
+						}
+					: requestModel;
+			return streamOpenAICompletions(dispatchedModel as Model<"openai-completions">, context, {
+				...options,
+				...(override === "request" ? { headers: { Authorization: "Bearer caller" } } : {}),
+				fetch: async (_url, init) => {
+					sentAuthorization.push(new Headers(init?.headers).get("authorization") ?? "");
+					return new Response(
+						JSON.stringify({ error: { type: "authentication_error", message: "Unauthorized" } }),
+						{ status: 401, headers: { "Content-Type": "application/json" } },
+					);
+				},
+			});
+		};
+		await current.prompt("hello");
+		await current.waitForIdle();
+		expect(sentAuthorization).toEqual(["Bearer caller"]);
+		expect(refresh).not.toHaveBeenCalled();
+		expect(authStorage.isCredentialAvailable("xai", rowId)).toBe(true);
+	});
+
+	it.each([
+		"model",
+		"request",
+	])("does not refresh displaced OpenAI Responses OAuth during managed fallback (%s)", async override => {
+		const openai = getBundledModel<"openai-responses">("openai", "gpt-4o");
+		const fallback = getBundledModel("xai", "grok-2");
+		if (!openai || !fallback) throw new Error("Expected bundled models");
+		model = openai;
+		authStorage.setRuntimeApiKey("xai", "fallback-key");
+		await authStorage.set("openai", [
+			{ type: "oauth", access: "local-openai", refresh: "openai-refresh", expires: Date.now() + HOUR_MS },
+		]);
+		const rowId = authStorage.listCredentialInventory("openai")[0]?.id;
+		if (rowId === undefined) throw new Error("Expected a stored OAuth row");
+		const refresh = vi.spyOn(oauth, "refreshOAuthToken").mockRejectedValue(new Error("invalid_grant"));
+		const current = createSession(fallback);
+		const sentAuthorization: string[] = [];
+		current.agent.streamFn = (requestModel, context, options) => {
+			if (requestModel.provider !== "openai") return successfulStream(requestModel);
+			const dispatchedModel =
+				override === "model"
+					? {
+							...requestModel,
+							headers: { ...(requestModel.headers ?? {}), Authorization: "Bearer caller" },
+						}
+					: requestModel;
+			return streamOpenAIResponses(dispatchedModel as Model<"openai-responses">, context, {
+				...options,
+				...(override === "request" ? { headers: { Authorization: "Bearer caller" } } : {}),
+				fetch: async (_url, init) => {
+					sentAuthorization.push(new Headers(init?.headers).get("authorization") ?? "");
+					return new Response(
+						JSON.stringify({ error: { type: "authentication_error", message: "Unauthorized" } }),
+						{ status: 401, headers: { "Content-Type": "application/json" } },
+					);
+				},
+			});
+		};
+		await current.prompt("hello");
+		await current.waitForIdle();
+		expect(sentAuthorization).toEqual(["Bearer caller"]);
+		expect(refresh).not.toHaveBeenCalled();
+		expect(authStorage.isCredentialAvailable("openai", rowId)).toBe(true);
+	});
+
+	it("does not refresh displaced Kiro OAuth during managed fallback", async () => {
+		const kiro = getBundledModel("kiro", "auto");
+		const fallback = getBundledModel("openai", "gpt-4o-mini");
+		if (!kiro || !fallback) throw new Error("Expected bundled models");
+		model = kiro;
+		authStorage.setRuntimeApiKey("openai", "fallback-key");
+		await authStorage.set("kiro", [
+			{ type: "oauth", access: "local-kiro", refresh: "kiro-refresh", expires: Date.now() + HOUR_MS },
+		]);
+		const rowId = authStorage.listCredentialInventory("kiro")[0]?.id;
+		if (rowId === undefined) throw new Error("Expected a stored OAuth row");
+		const refresh = vi.spyOn(oauth, "refreshOAuthToken").mockRejectedValue(new Error("invalid_grant"));
+		const current = createSession(fallback);
+		const sentAuthorization: string[] = [];
+		current.agent.streamFn = (requestModel, context, options) => {
+			if (requestModel.provider !== "kiro") return successfulStream(requestModel);
+			return streamKiroCodeWhisperer(requestModel as Model<"kiro-codewhisperer-stream">, context, {
+				...options,
+				headers: { Authorization: "Bearer caller" },
+				fetch: async (_url, init) => {
+					sentAuthorization.push(new Headers(init?.headers).get("authorization") ?? "");
+					return new Response("Unauthorized", { status: 401 });
+				},
+			});
+		};
+		await current.prompt("hello");
+		await current.waitForIdle();
+		expect(sentAuthorization).toEqual(["Bearer caller"]);
+		expect(refresh).not.toHaveBeenCalled();
+		expect(authStorage.isCredentialAvailable("kiro", rowId)).toBe(true);
 	});
 
 	it("refreshes a Google AI Ultra early 401 before advancing managed fallback", async () => {

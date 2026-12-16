@@ -71,6 +71,7 @@ import {
 	finalizeErrorMessage,
 	type RawHttpRequestDump,
 	rewriteCopilotError,
+	wrapFetchForAuthorizationObservation,
 } from "../utils/http-inspector";
 import {
 	FirstEventTimeoutError,
@@ -561,6 +562,9 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 
 		const output: AssistantMessage = createInitialResponsesAssistantMessage(model.api, model.provider, model.id);
 		let rawRequestDump: RawHttpRequestDump | undefined;
+		let dispatchedAuthorization: string | undefined;
+		let expectedCredentialAuthorization: string | undefined;
+		let observedDispatch = false;
 		const abortTracker = createAbortSourceTracker(options?.signal);
 		const { requestAbortController, requestSignal } = abortTracker;
 
@@ -624,6 +628,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				requestHeaders,
 				getCapturedErrorResponse: captureErrorResponse,
 				clearCapturedErrorResponse,
+				expectedAuthorization,
 			} = await createClient(
 				model,
 				context,
@@ -641,7 +646,12 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				options?.attemptScope,
 				options?.streamIdleTimeoutMs,
 				options?.endpointConfiguration,
+				authorization => {
+					dispatchedAuthorization = authorization;
+					observedDispatch = true;
+				},
 			);
+			expectedCredentialAuthorization = expectedAuthorization;
 			const premiumRequestsTotal = copilotPremiumRequests;
 			getCapturedErrorResponse = captureErrorResponse;
 			let appliedToolStrictMode: AppliedToolStrictMode = "mixed";
@@ -1661,13 +1671,25 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 			output.transportFailure = localAbortReason
 				? transportFailureFacts(localAbortReason)
 				: transportFailureFacts(normalizedError, capturedErrorResponse);
+			const authCredentialDisplaced =
+				observedDispatch &&
+				output.transportFailure !== undefined &&
+				dispatchedAuthorization !== expectedCredentialAuthorization;
+			if (authCredentialDisplaced && output.transportFailure) {
+				output.transportFailure.authCredentialDisplaced = true;
+			}
 			output.errorMessage =
 				localAbortReason?.message ??
 				(await finalizeErrorMessage(normalizedError, rawRequestDump, capturedErrorResponse));
 			// Some providers via OpenRouter include extra details here.
 			const rawMetadata = (normalizedError as { error?: { metadata?: { raw?: string } } })?.error?.metadata?.raw;
 			if (rawMetadata) output.errorMessage += `\n${rawMetadata}`;
-			output.errorMessage = rewriteCopilotError(output.errorMessage, normalizedError, model.provider);
+			output.errorMessage = rewriteCopilotError(
+				output.errorMessage,
+				normalizedError,
+				model.provider,
+				authCredentialDisplaced,
+			);
 			if (hasContentFilterSafetyCode(capturedErrorResponse)) {
 				// The structured content_filter code was parsed from the captured
 				// HTTP response body; mint adapter provenance for the terminal
@@ -1723,6 +1745,7 @@ async function createClient(
 	attemptScope?: import("../types.js").AttemptScopeRef,
 	effectiveIdleTimeoutOverride?: number,
 	endpointConfiguration?: EndpointConfiguration,
+	onAuthorization?: (authorization: string | undefined) => void,
 ): Promise<{
 	client: OpenAI;
 	copilotPremiumRequests: number | undefined;
@@ -1730,6 +1753,7 @@ async function createClient(
 	requestBaseUrl: string | undefined;
 	requestQuery: OpenAICompletionsQuery | undefined;
 	requestHeaders: Record<string, string>;
+	expectedAuthorization: string;
 	getCapturedErrorResponse: () => CapturedHttpErrorResponse | undefined;
 	clearCapturedErrorResponse: () => void;
 }> {
@@ -1826,7 +1850,11 @@ async function createClient(
 	// has an opaque identity owned by the agent's conversation lifecycle.
 	headers = applyOpenCodeGoSessionHeader(headers, openCodeGoSessionId);
 	let capturedErrorResponse: CapturedHttpErrorResponse | undefined;
-	const baseFetch = resolveProviderFetch(model.provider, fetchOverride);
+	const expectedAuthorization = `Bearer ${apiKey}`;
+	const resolvedBaseFetch = resolveProviderFetch(model.provider, fetchOverride);
+	const baseFetch = onAuthorization
+		? wrapFetchForAuthorizationObservation(resolvedBaseFetch, onAuthorization)
+		: resolvedBaseFetch;
 	const wrappedFetch = Object.assign(
 		async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
 			const response = await baseFetch(
@@ -1895,6 +1923,7 @@ async function createClient(
 		requestBaseUrl: clientBaseUrl,
 		requestQuery,
 		requestHeaders: headers,
+		expectedAuthorization,
 		getCapturedErrorResponse: () => capturedErrorResponse,
 		clearCapturedErrorResponse: () => {
 			capturedErrorResponse = undefined;
