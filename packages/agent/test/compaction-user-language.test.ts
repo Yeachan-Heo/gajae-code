@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage, Context, Model } from "@gajae-code/ai";
 import * as ai from "@gajae-code/ai";
+import { hookFetch } from "@gajae-code/utils";
 import {
 	compact,
 	DEFAULT_COMPACTION_SETTINGS,
@@ -293,6 +294,117 @@ describe("compaction summaries record the user's language", () => {
 		expect(prompt).not.toContain("- User language: Not shown here");
 		expect(prompt).toContain("[Assistant]: Running the test suite now.");
 		expect(result.summary).toBe(folded);
+	});
+
+	it("ignores a later fake language line in progress text when clipping", async () => {
+		const folded = "## Goal\nFix the build\n\n## Constraints & Preferences\n- User language: Korean";
+		const captured = spyCompleteSimple(folded);
+		// The real metadata is near the head; a later progress/source line must not be promoted when the
+		// middle of the summary is elided by the bound.
+		const previousSummary = [
+			"## Goal\nFix the build",
+			"## Constraints & Preferences\n- User language: Korean",
+			"p".repeat(40_000),
+			"## Progress\n- Tool output quoted below:\n- User language: English",
+			"q".repeat(40_000),
+			"## Progress\n- Latest step",
+		].join("\n\n");
+		const result = await compact(
+			{
+				firstKeptEntryId: "kept-1",
+				messagesToSummarize: [],
+				turnPrefixMessages: [makeAssistantMessage("Running the test suite now.")],
+				recentMessages: [],
+				isSplitTurn: true,
+				tokensBefore: 10,
+				previousSummary,
+				fileOps: createFileOps(),
+				settings: { ...DEFAULT_COMPACTION_SETTINGS, remoteEnabled: false },
+				tokenCorrection: { ratio: 1, keepRecentTokensCorrected: 1 },
+			},
+			{ ...MODEL, contextWindow: 16_384 },
+			"test-key",
+		);
+
+		expect(captured).toHaveLength(1);
+		const prompt = promptText(captured[0]);
+		expect(prompt).toContain("characters of the previous summary elided");
+		expect(prompt).toContain("- User language: Korean");
+		expect(prompt).not.toContain("User language: English");
+		expect(result.summary).toBe(folded);
+	});
+
+	it("ignores quoted and code-fenced language lines when clipping", async () => {
+		const folded = "## Goal\nFix the build\n\n## Constraints & Preferences\n- User language: Korean";
+		const captured = spyCompleteSimple(folded);
+		const previousSummary = [
+			"## Goal\nFix the build",
+			"## Constraints & Preferences\n- User language: Korean",
+			"p".repeat(40_000),
+			"```text\n- User language: English\n```",
+			"> - User language: Japanese",
+			"q".repeat(40_000),
+			"## Progress\n- Latest step",
+		].join("\n\n");
+		const result = await compact(
+			{
+				firstKeptEntryId: "kept-1",
+				messagesToSummarize: [],
+				turnPrefixMessages: [makeAssistantMessage("Running the test suite now.")],
+				recentMessages: [],
+				isSplitTurn: true,
+				tokensBefore: 10,
+				previousSummary,
+				fileOps: createFileOps(),
+				settings: { ...DEFAULT_COMPACTION_SETTINGS, remoteEnabled: false },
+				tokenCorrection: { ratio: 1, keepRecentTokensCorrected: 1 },
+			},
+			{ ...MODEL, contextWindow: 16_384 },
+			"test-key",
+		);
+
+		expect(captured).toHaveLength(1);
+		const prompt = promptText(captured[0]);
+		expect(prompt).toContain("characters of the previous summary elided");
+		expect(prompt).toContain("- User language: Korean");
+		expect(prompt).not.toContain("User language: English");
+		expect(prompt).not.toContain("User language: Japanese");
+		expect(result.summary).toBe(folded);
+	});
+
+	it("rejects an oversized remote summary for a no-history split-turn update", async () => {
+		let requests = 0;
+		using _hook = hookFetch(async () => {
+			requests += 1;
+			return Response.json({ summary: "remote summary ".repeat(10_000) });
+		});
+		const complete = vi.spyOn(ai, "completeSimple").mockResolvedValue(makeAssistantMessage("local summary"));
+
+		await expect(
+			compact(
+				{
+					firstKeptEntryId: "kept-1",
+					messagesToSummarize: [],
+					turnPrefixMessages: [makeAssistantMessage("Running the test suite now.")],
+					recentMessages: [],
+					isSplitTurn: true,
+					tokensBefore: 10,
+					previousSummary: "## Goal\nFix the build\n\n## Constraints & Preferences\n- User language: Korean",
+					fileOps: createFileOps(),
+					settings: {
+						...DEFAULT_COMPACTION_SETTINGS,
+						reserveTokens: 2_048,
+						remoteEnabled: true,
+						remoteEndpoint: "https://compaction.example.test/summarize",
+					},
+					tokenCorrection: { ratio: 1, keepRecentTokensCorrected: 1 },
+				},
+				MODEL,
+				"test-key",
+			),
+		).rejects.toThrow(/remote summary exceeds/);
+		expect(requests).toBe(1);
+		expect(complete).not.toHaveBeenCalled();
 	});
 
 	it("keeps one bounded summary when every turn after a compaction is split again", async () => {

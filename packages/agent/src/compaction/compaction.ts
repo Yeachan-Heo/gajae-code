@@ -1122,7 +1122,7 @@ function boundTextToTokens(text: string, inputBudgetTokens: number, what: string
 }
 
 /** The `User language:` line a summary records; the update prompt preserves it. */
-const RECORDED_USER_LANGUAGE_LINE = /^[ \t]*(?:[-*][ \t]+)?[*_]*User language[*_]*:(.*)$/gim;
+const RECORDED_USER_LANGUAGE_LINE = /^[ \t]{0,3}(?:[-*][ \t]+)?[*_]*User[ \t]+language[*_]*:(.*)$/i;
 
 /**
  * The turn-prefix prompt tells the model to write this when a prefix has no user-authored message, so it
@@ -1130,13 +1130,10 @@ const RECORDED_USER_LANGUAGE_LINE = /^[ \t]*(?:[-*][ \t]+)?[*_]*User language[*_
  */
 const RECORDED_USER_LANGUAGE_PLACEHOLDER = /^[\s"'`“”‘’*_]*not\s+shown\s+here[\s"'`“”‘’*_.!]*$/i;
 
-/**
- * Legacy split-turn summaries recorded the preference as a `## User Language` section with its value on a
- * following line. Head reloads those summaries without a format gate and the update prompt only names the
- * `User language:` bullet, so normalize a preserved legacy section to that bullet form.
- */
-const RECORDED_LEGACY_USER_LANGUAGE_SECTION =
-	/^[ \t]{0,3}#{1,6}[ \t]+User[ \t]+Language[ \t]*\r?\n(?:[ \t]*\r?\n)*[ \t]*([^\r\n]+)/gim;
+const SUMMARY_HEADING = /^[ \t]{0,3}(#{1,6})[ \t]+(.*)$/;
+const MARKDOWN_FENCE = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/;
+const CANONICAL_CONSTRAINTS_HEADING = /^Constraints[ \t]+&[ \t]+Preferences$/i;
+const LEGACY_USER_LANGUAGE_HEADING = /^User[ \t]+Language$/i;
 
 interface RecordedUserLanguage {
 	index: number;
@@ -1144,32 +1141,91 @@ interface RecordedUserLanguage {
 	needle: string;
 }
 
+/**
+ * Find the recorded user language in the canonical metadata section (`## Constraints & Preferences`) or the
+ * supported legacy split-turn section (`## User Language`). A persisted summary can contain transcript or
+ * progress text that looks like a language record, so only unquoted, non-fenced section content counts.
+ */
 function findRecordedUserLanguage(summary: string): RecordedUserLanguage | undefined {
 	let last: RecordedUserLanguage | undefined;
-	for (const match of summary.matchAll(RECORDED_USER_LANGUAGE_LINE)) {
-		const value = match[1].trim();
-		if (!value || RECORDED_USER_LANGUAGE_PLACEHOLDER.test(value)) continue;
-		const line = match[0].trim();
-		last = { index: match.index ?? 0, line, needle: line };
-	}
-	for (const match of summary.matchAll(RECORDED_LEGACY_USER_LANGUAGE_SECTION)) {
-		const value = match[1].trim();
-		if (
-			!value ||
-			value.startsWith("#") ||
-			/^-{3,}$/.test(value) ||
-			/^\*\*Turn Context\b/.test(value) ||
-			RECORDED_USER_LANGUAGE_PLACEHOLDER.test(value)
-		) {
+	let fence: { char: string; length: number } | undefined;
+	let inCanonicalSection = false;
+	let pendingLegacy: { index: number; start: number } | undefined;
+
+	let offset = 0;
+	const lines = summary.split("\n").map(rawLine => {
+		const index = offset;
+		const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+		offset += rawLine.length + 1;
+		return { index, line, end: index + line.length };
+	});
+
+	for (const { index, line, end } of lines) {
+		const fenceMarker = MARKDOWN_FENCE.exec(line);
+		if (fence) {
+			if (
+				fenceMarker &&
+				fenceMarker[1][0] === fence.char &&
+				fenceMarker[1].length >= fence.length &&
+				fenceMarker[2].trim() === ""
+			) {
+				fence = undefined;
+			}
 			continue;
 		}
-		const index = match.index ?? 0;
-		if (last && last.index > index) continue;
-		last = {
-			index,
-			line: `- User language: ${value}`,
-			needle: match[0].trim(),
-		};
+		if (fenceMarker) {
+			fence = { char: fenceMarker[1][0], length: fenceMarker[1].length };
+			pendingLegacy = undefined;
+			continue;
+		}
+		if (/^[ \t]*>/.test(line)) {
+			pendingLegacy = undefined;
+			continue;
+		}
+
+		if (pendingLegacy) {
+			if (!line.trim()) continue;
+			const legacy = pendingLegacy;
+			pendingLegacy = undefined;
+			const heading = SUMMARY_HEADING.exec(line);
+			if (!heading) {
+				const value = line.trim();
+				if (
+					value &&
+					!value.startsWith("#") &&
+					!/^-{3,}$/.test(value) &&
+					!/^\*\*Turn Context\b/.test(value) &&
+					!RECORDED_USER_LANGUAGE_PLACEHOLDER.test(value)
+				) {
+					last = {
+						index: legacy.index,
+						line: `- User language: ${value}`,
+						needle: summary.slice(legacy.start, end).trim(),
+					};
+				}
+				continue;
+			}
+		}
+
+		const heading = SUMMARY_HEADING.exec(line);
+		if (heading) {
+			inCanonicalSection = false;
+			const title = heading[2].replace(/[ \t]+#+$/, "").trim();
+			if (CANONICAL_CONSTRAINTS_HEADING.test(title)) {
+				inCanonicalSection = true;
+			} else if (LEGACY_USER_LANGUAGE_HEADING.test(title)) {
+				pendingLegacy = { index, start: index };
+			}
+			continue;
+		}
+		if (!inCanonicalSection) continue;
+
+		const match = RECORDED_USER_LANGUAGE_LINE.exec(line);
+		if (!match) continue;
+		const value = match[1].trim();
+		if (!value || RECORDED_USER_LANGUAGE_PLACEHOLDER.test(value)) continue;
+		const recordedLine = match[0].trim();
+		last = { index, line: recordedLine, needle: recordedLine };
 	}
 	return last;
 }
@@ -1358,6 +1414,12 @@ export async function generateSummary(
 			},
 			signal,
 		);
+		const remoteSummaryTokens = estimateTextTokensHeuristic(remote.summary);
+		if (remoteSummaryTokens > maxTokens) {
+			throw new Error(
+				`Summarization failed: remote summary exceeds the ${maxTokens}-token output budget (${remoteSummaryTokens} tokens)`,
+			);
+		}
 		return remote.summary;
 	}
 

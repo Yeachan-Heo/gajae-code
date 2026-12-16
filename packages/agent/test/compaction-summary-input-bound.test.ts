@@ -294,6 +294,7 @@ describe("generateSummary request stays within the context window", () => {
 		const summary = [
 			"## Goal\nShip the fix",
 			"p".repeat(20_000),
+			"## Constraints & Preferences",
 			oversizedLine,
 			"q".repeat(20_000),
 			"## Progress\n- Latest step",
