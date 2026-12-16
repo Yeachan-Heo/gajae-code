@@ -5001,11 +5001,15 @@ export class AgentSession {
 	/** In-process observers of awaited results entering the yield queue; one wrapper per subscription. */
 	readonly #queuedAwaitedResultListeners = new Set<{ listener: () => void }>();
 	#queuedAwaitedResultNoticeScheduled = false;
-	#queuedAwaitedEntries = new WeakMap<object, number>();
-	readonly #isQueuedAwaitedEntry = (entry: unknown): boolean =>
-		typeof entry === "object" &&
-		entry !== null &&
-		this.#queuedAwaitedEntries.get(entry) === this.sessionManager.getSessionIdentityGeneration();
+	#queuedAwaitedEntries = new WeakMap<object, { manager: SessionManager; generation: number }>();
+	readonly #isQueuedAwaitedEntry = (entry: unknown): boolean => {
+		if (!entry || typeof entry !== "object") return false;
+		const owner = this.#queuedAwaitedEntries.get(entry);
+		return (
+			owner?.manager === this.sessionManager &&
+			owner.generation === this.sessionManager.getSessionIdentityGeneration()
+		);
+	};
 	/** Awaited result batches taken out of the queue and not yet accepted or refused: a queue drop cannot reach them. */
 	#awaitedDeliveriesInFlight = 0;
 	/** Counts queue drops, so a delivery can tell that one happened while it was in flight. */
@@ -9283,7 +9287,10 @@ export class AgentSession {
 	async #deliverAwaitedJobs(): Promise<void> {
 		// Formatting may straddle adoption. The manager exposes a committed successor before
 		// asynchronous retirement finishes, and a cancelled transition keeps the original generation.
-		const ownerIdentity = this.sessionManager.getSessionIdentityGeneration();
+		const ownerIdentity = {
+			manager: this.sessionManager,
+			generation: this.sessionManager.getSessionIdentityGeneration(),
+		};
 		const delivered = await this.#awaitedJobs.deliver(async (jobs, isCurrent) => {
 			const endpointId = this.#ownedAsyncJobManager && AsyncJobManager.endpointIdOf(this.#ownedAsyncJobManager);
 			const fallbackBytes = Math.floor((64 * 1024) / jobs.length);

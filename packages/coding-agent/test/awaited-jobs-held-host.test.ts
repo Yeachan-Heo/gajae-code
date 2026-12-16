@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { AwaitedJobs } from "../src/async/awaited-jobs";
 import { runPrintMode } from "../src/modes/print-mode";
 import { type SessionReclaim, sessionClaimSetOf } from "../src/session/internal/session-claim-set";
+import { SessionManager } from "../src/session/session-manager";
 import { awaitedJobSession } from "./helpers/awaited-job-session";
 
 for (const filesystem of [false, true]) {
@@ -253,6 +254,15 @@ test("a committed successor cannot observe a predecessor batch while retirement 
 		expect(h.session.queuedAwaitedResultGeneration).toBeUndefined();
 		generation.mockReturnValue(identity);
 		expect(h.session.queuedAwaitedResultGeneration).toBe(batch);
+		const successor = SessionManager.inMemory(manager.getCwd());
+		try {
+			generation.mockReturnValue(successor.getSessionIdentityGeneration());
+			h.session.sessionManager = successor;
+			expect(h.session.queuedAwaitedResultGeneration).toBeUndefined();
+		} finally {
+			h.session.sessionManager = manager;
+			await successor.close();
+		}
 	} finally {
 		generation.mockRestore();
 		await h.dispose();
