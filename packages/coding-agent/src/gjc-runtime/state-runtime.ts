@@ -12,6 +12,7 @@ import {
 	CANONICAL_GJC_WORKFLOW_SKILLS,
 	type CanonicalGjcWorkflowSkill,
 	listActiveSkills,
+	projectionRecordDigest,
 	readVisibleSkillActiveState,
 	readVisibleSkillActiveStateWithStatus,
 	type SkillActiveEntry,
@@ -52,6 +53,7 @@ import {
 } from "./deep-interview-state";
 import { captureRepositoryBinding, publicRepositoryBinding } from "./repository-binding";
 import {
+	activeEntryPath,
 	activeSnapshotPath,
 	auditPath,
 	modeStatePath,
@@ -143,9 +145,19 @@ class StateCommandError extends CommandError {
 }
 
 const GRAPH_FORMATS = new Set(["ascii", "mermaid", "dot"]);
-function assertKnownFlags(classification: StateArgvClassification): void {
+function assertStateFlags(classification: StateArgvClassification): void {
 	const [unknownFlag] = classification.unknownFlags;
 	if (unknownFlag) throw new StateCommandError(2, `unknown gjc state flag: ${unknownFlag}`);
+	for (const name of CLEAR_PRECONDITION_FLAGS) {
+		const [flag, duplicate] = classification.flags.filter(flag => flag.name === name);
+		if (!flag) continue;
+		if (classification.effectiveAction !== "clear")
+			throw new StateCommandError(2, `${name} applies only to gjc state clear`);
+		if (duplicate) throw new StateCommandError(2, `${name} may only be specified once`);
+		const value = flag.value?.trim();
+		if (flag.malformed || !value || value.startsWith("-"))
+			throw new StateCommandError(2, `${name} requires a separate, non-empty value`);
+	}
 }
 
 function isKnownMode(mode: string): mode is CanonicalGjcWorkflowSkill {
@@ -1540,10 +1552,17 @@ async function reconcileWorkflowSkillStateUnlocked(
 			const read = await readVisibleSkillActiveStateWithStatus(cwd, sessionId).catch(() => undefined);
 			const entry = listActiveSkills(read?.state).find(item => item.skill === "ultragoal");
 			if (read && (entry || read.status === "read" || read.status === "discarded" || read.status === "absent")) {
+				const canonical = await readExistingStateForMutation(activeEntryPath(cwd, sessionId, mode));
 				merged.ultragoal_plan_reconcile_from = {
 					plan_sha256: planSha256,
 					state_sha256: await modeStateDigest(filePath),
 					projection_sha256: entry ? ultragoalProjectionDigest(entry) : null,
+					entry_sha256:
+						canonical.kind === "valid" &&
+						canonical.value.skill === mode &&
+						canonical.value.session_id === sessionId
+							? projectionRecordDigest(canonical.value)
+							: null,
 				};
 			} else {
 				delete merged.ultragoal_plan_reconcile_from;
@@ -1593,6 +1612,13 @@ async function reconcileWorkflowSkillStateUnlocked(
 	// best-effort syncWorkflowSkillState wrapper) so a failed HUD/active-state write
 	// is surfaced to the caller and recorded as a reconcile failure, rather than
 	// silently leaving a stale chip behind a freshly reconciled mode-state.
+	const predecessor = merged.ultragoal_plan_reconcile_from;
+	const previousEntry =
+		priorReceipt?.command === ULTRAGOAL_PLAN_RECONCILE_COMMAND &&
+		isPlainObject(predecessor) &&
+		predecessor.plan_sha256 === planSha256
+			? predecessor.entry_sha256
+			: undefined;
 	const projection = await syncSkillActiveState({
 		cwd,
 		skill: mode,
@@ -1604,7 +1630,14 @@ async function reconcileWorkflowSkillStateUnlocked(
 		source: "gjc-runtime-reconcile",
 		hud: buildHudForMode(mode, merged),
 		receipt: priorReceipt ?? receipt,
-		...(priorReceipt && active ? { repairMissingProjection: true } : {}),
+		...(priorReceipt && active
+			? {
+					repairProjection: {
+						allowMissing: true,
+						predecessorSha256: typeof previousEntry === "string" ? previousEntry : undefined,
+					},
+				}
+			: {}),
 		...(planSha256
 			? {
 					nowIso: (priorReceipt ?? receipt).mutated_at,
@@ -2153,6 +2186,7 @@ async function handleClear(
 			if (absentProjection) {
 				const read = await readVisibleSkillActiveStateWithStatus(cwd, sessionId);
 				if (
+					(await readExistingStateForMutation(activeEntryPath(cwd, sessionId, mode))).kind !== "absent" ||
 					existingRead.kind !== "valid" ||
 					existing.active !== true ||
 					workflowEnvelopeChecksumStatus(existing) !== "match" ||
@@ -2182,6 +2216,23 @@ async function handleClear(
 						live
 							? `the live ${mode} run was activated at ${live.activated_at || "an unknown time"}, not ${expectedActivatedAt}; left unchanged`
 							: `no live ${mode} run; nothing was cleared`,
+					);
+				}
+				// The display reader can merge noncanonical rows. Check the actual deletion target too.
+				const canonical = await readExistingStateForMutation(activeEntryPath(cwd, sessionId, mode));
+				if (
+					canonical.kind !== "valid" ||
+					canonical.value.skill !== mode ||
+					canonical.value.session_id !== sessionId ||
+					canonical.value.active !== true ||
+					canonical.value.activated_at !== expectedActivatedAt ||
+					canonical.value.ralplan_generation !== live.ralplan_generation ||
+					(isPlainObject(canonical.value.receipt) ? canonical.value.receipt.mutation_id : undefined) !==
+						live.receipt?.mutation_id
+				) {
+					throw new StateCommandError(
+						STATE_CLEAR_PRECONDITION_FAILED_STATUS,
+						`the canonical ${mode} projection changed; left unchanged`,
 					);
 				}
 				if (ultragoal && ultragoal.projectionSha256 !== ultragoalProjectionDigest(live)) {
@@ -6659,13 +6710,9 @@ export async function runNativeStateCommand(
 		// `--input @file` resolves against the cwd as spelled; only workflow state
 		// identity uses the canonical physical root (#7562).
 		args = anchorInputFileArgs(args, path.resolve(cwd));
-		cwd = await physicalPathIdentity(cwd);
 		const parsed = classifyStateArgv(args);
-		assertKnownFlags(parsed);
-		if (parsed.effectiveAction !== "clear") {
-			const misplaced = CLEAR_PRECONDITION_FLAGS.find(flag => hasFlag(args, flag));
-			if (misplaced) throw new StateCommandError(2, `${misplaced} applies only to gjc state clear`);
-		}
+		assertStateFlags(parsed);
+		cwd = await physicalPathIdentity(cwd);
 		switch (parsed.effectiveAction) {
 			case "read":
 				return await handleRead(args, cwd);

@@ -380,6 +380,47 @@ describe("gjc state guarded clear", () => {
 		});
 	});
 
+	it("does not authorize a clear from an alias shadowing the canonical Ultragoal entry", async () => {
+		await withTempCwd(async cwd => {
+			await runUltragoal(cwd, "create-goals", "--brief", "Render the chart.");
+			const file = activeEntryPath(cwd, SESSION_ID, "ultragoal");
+			const original = await fs.readFile(file, "utf8");
+			const alias = path.join(path.dirname(file), "z.json");
+			const stale = "2000-01-01T00:00:00.000Z";
+			await fs.writeFile(alias, JSON.stringify({ ...JSON.parse(original), activated_at: stale }));
+			const mode = modeStatePath(cwd, SESSION_ID, "ultragoal");
+			const digest = await modeStateDigest(mode);
+			expect((await clear(cwd, stale, digest, "ultragoal")).status).toBe(STATE_CLEAR_PRECONDITION_FAILED_STATUS);
+			expect(await modeStateDigest(mode)).toBe(digest);
+			expect(await fs.readFile(file, "utf8")).toBe(original);
+			await fs.unlink(alias);
+			expect((await clear(cwd, JSON.parse(original).activated_at, digest, "ultragoal")).status).toBe(0);
+		});
+	});
+
+	it.each([
+		false,
+		true,
+	])("repairs only the exact pre-publication Ultragoal entry on status (restamped: %s)", async restamped => {
+		await withTempCwd(async cwd => {
+			await runUltragoal(cwd, "create-goals", "--brief", "Render the chart. Then verify the image.");
+			const file = activeEntryPath(cwd, SESSION_ID, "ultragoal");
+			const pending = await fs.readFile(file, "utf8");
+			await runUltragoal(cwd, "complete-goals");
+			const published = JSON.parse(await fs.readFile(file, "utf8"));
+			expect(published.receipt.mutation_id).not.toBe(JSON.parse(pending).receipt.mutation_id);
+			// Recreate the durable boundary after mode commit but before entry rename.
+			const before = restamped ? JSON.stringify({ ...JSON.parse(pending), state_revision: 99 }) : pending;
+			await fs.writeFile(file, before);
+			await runUltragoal(cwd, "status", "--json");
+			const after = await fs.readFile(file, "utf8");
+			if (restamped) expect(after).toBe(before);
+			else expect(JSON.parse(after).receipt.mutation_id).toBe(published.receipt.mutation_id);
+			await runUltragoal(cwd, "status", "--json");
+			expect(await fs.readFile(file, "utf8")).toBe(after);
+		});
+	});
+
 	it("serializes an Ultragoal projection-only edit with clear under mode ownership", async () => {
 		await withTempCwd(async cwd => {
 			await runUltragoal(cwd, "create-goals", "--brief", "Verify the chart export");

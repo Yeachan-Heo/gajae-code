@@ -24,7 +24,13 @@ import {
 	modeStatePath,
 	sessionPlansDir,
 } from "@gajae-code/coding-agent/gjc-runtime/session-layout";
-import { runNativeStateCommand } from "@gajae-code/coding-agent/gjc-runtime/state-runtime";
+import {
+	modeStateDigest,
+	runNativeStateCommand,
+	STATE_CLEAR_PRECONDITION_FAILED_STATUS,
+} from "@gajae-code/coding-agent/gjc-runtime/state-runtime";
+import * as stateWriter from "@gajae-code/coding-agent/gjc-runtime/state-writer";
+import { ensureWorkflowSkillActivationSeed } from "@gajae-code/coding-agent/hooks/skill-state";
 import { readVisibleSkillActiveState } from "@gajae-code/coding-agent/skill-state/active-state";
 import { getAgentDir, setAgentDir } from "@gajae-code/utils";
 import { YAML } from "bun";
@@ -134,6 +140,86 @@ async function readRalplanHudChips(root: string): Promise<Array<{ label: string;
 	};
 	return active.active_skills?.find(entry => entry.skill === "ralplan")?.hud?.chips ?? [];
 }
+
+describe("native Ralplan artifact session ownership", () => {
+	for (const start of ["direct artifact", "task seed"] as const) {
+		it.each(["cancelled", "failed"])(`restores a ${start} after %s Ultragoal activation`, async exit => {
+			const root = await tempDir();
+			const sessionId = "explicit-owner";
+			const ownerMode = modeStatePath(root, sessionId, "ralplan");
+			const ownerEntry = activeEntryPath(root, sessionId, "ralplan");
+			const successorEntry = activeEntryPath(root, sessionId, "ultragoal");
+			const started = await runNativeRalplanCommand(
+				start === "direct artifact"
+					? ["--write", "--stage", "planner", "--stage_n", "1", "--artifact", "Draft", "--session-id", sessionId]
+					: ["--session-id", sessionId, "Plan the export"],
+				root,
+			);
+			expect(started.status, started.stderr).toBe(0);
+			const modeBefore = await fs.readFile(ownerMode, "utf8");
+			const upstream = JSON.parse(await fs.readFile(ownerEntry, "utf8"));
+			expect(existsSync(ralplanStatePath(root))).toBe(false);
+
+			const activate = () => ensureWorkflowSkillActivationSeed({ cwd: root, sessionId, skill: "ultragoal" });
+			if (exit === "failed") {
+				const rename = fs.rename;
+				const cut = spyOn(fs, "rename").mockImplementation(async (from, to) => {
+					if (to === successorEntry) {
+						const upstreamWasRemoved = !existsSync(ownerEntry);
+						throw new Error(`interrupted successor publication, upstream removed: ${upstreamWasRemoved}`);
+					}
+					await rename(from, to);
+				});
+				try {
+					await expect(activate()).rejects.toThrow("interrupted successor publication, upstream removed: true");
+				} finally {
+					cut.mockRestore();
+				}
+			} else {
+				const activation = await activate();
+				expect(activation.seeded).toBe(true);
+				expect(existsSync(ownerEntry)).toBe(false);
+				expect(await activation.rollback()).toBe(true);
+			}
+
+			expect(await fs.readFile(ownerMode, "utf8")).toBe(modeBefore);
+			expect(JSON.parse(modeBefore)).toMatchObject({
+				session_id: sessionId,
+				ralplan_generation: upstream.ralplan_generation,
+			});
+			expect(existsSync(successorEntry)).toBe(false);
+			expect(existsSync(modeStatePath(root, sessionId, "ultragoal"))).toBe(false);
+			expect((await readVisibleSkillActiveState(root, sessionId))?.active_skills).toContainEqual(
+				expect.objectContaining({
+					skill: "ralplan",
+					activated_at: upstream.activated_at,
+					ralplan_generation: upstream.ralplan_generation,
+				}),
+			);
+		});
+	}
+
+	it("upgrades a same-phase native mode that predates the session stamp", async () => {
+		const root = await tempDir();
+		const runId = "unstamped-mode";
+		const started = await writeRalplanArtifact(root, runId, "planner", 1, "Draft");
+		expect(started.status, started.stderr).toBe(0);
+		const statePath = ralplanStatePath(root);
+		const mode = JSON.parse(await fs.readFile(statePath, "utf8")) as Record<string, unknown>;
+		delete mode.session_id;
+		await fs.writeFile(statePath, JSON.stringify(stateWriter.stampWorkflowEnvelopeChecksum(mode, statePath)));
+
+		const written = await writeRalplanArtifact(root, runId, "planner", 2, "Updated draft");
+		expect(written.status, written.stderr).toBe(0);
+		const repaired = JSON.parse(await fs.readFile(statePath, "utf8"));
+		expect(repaired).toMatchObject({ session_id: TEST_SESSION_ID, run_id: runId, current_phase: "planner" });
+		expect(repaired.ralplan_generation).not.toBe(mode.ralplan_generation);
+		expect(JSON.parse(await fs.readFile(activeEntryPath(root, TEST_SESSION_ID, "ralplan"), "utf8"))).toMatchObject({
+			session_id: TEST_SESSION_ID,
+			ralplan_generation: repaired.ralplan_generation,
+		});
+	});
+});
 
 describe("native gjc ralplan runtime — consensus handoff", () => {
 	it("accepts the documented flag surface without rejecting --interactive/--deliberate", async () => {
@@ -2631,6 +2717,184 @@ describe("ralplan review lane budget", () => {
 
 		expect(existsSync(nextArtifactPath)).toBe(false);
 		expect(await fs.readFile(indexPath, "utf-8")).toBe(indexBefore);
+	});
+});
+
+describe("Ralplan final replay projection ownership", () => {
+	const sessionId = TEST_SESSION_ID;
+	const finalBody = "# final export plan";
+	const clearWith = (root: string, activation: string, digest: string) =>
+		runNativeStateCommand(
+			["clear", "--mode", "ralplan", "--expect-activated-at", activation, "--expect-state-sha256", digest],
+			root,
+		);
+
+	async function interruptFinal(root: string, runId: string, cutAt: "index" | "pending approval" | "active entry") {
+		if (cutAt === "index") {
+			const indexPath = ralplanPlanPath(root, runId, "index.jsonl");
+			const append = stateWriter.appendJsonl;
+			const cut = spyOn(stateWriter, "appendJsonl").mockImplementation(async (file, entry, options) => {
+				if (file === indexPath) throw new Error("interrupted final index append");
+				return await append(file, entry, options);
+			});
+			try {
+				const result = await writeRalplanArtifact(root, runId, "final", 2, finalBody);
+				expect(result).toMatchObject({
+					status: 1,
+					stderr: expect.stringContaining("interrupted final index append"),
+				});
+			} finally {
+				cut.mockRestore();
+			}
+		} else {
+			const target =
+				cutAt === "pending approval"
+					? ralplanPlanPath(root, runId, "pending-approval.md")
+					: activeEntryPath(root, sessionId, "ralplan");
+			const rename = fs.rename;
+			let interrupted = false;
+			const cut = spyOn(fs, "rename").mockImplementation(async (from, to) => {
+				if (to === target) {
+					interrupted = true;
+					throw new Error("interrupted final publication rename");
+				}
+				await rename(from, to);
+			});
+			try {
+				const result = await writeRalplanArtifact(root, runId, "final", 2, finalBody);
+				expect(interrupted).toBe(true);
+				// The ordinary HUD write is best-effort, even after admission is durable.
+				expect(result.status, result.stderr).toBe(cutAt === "active entry" ? 0 : 1);
+			} finally {
+				cut.mockRestore();
+			}
+		}
+	}
+
+	it.each([
+		"index",
+		"pending approval",
+		"active entry",
+	] as const)("repairs an interrupted %s write and permits receipt-bound clear", async cutAt => {
+		const root = await tempDir();
+		const runId = "interrupted-final";
+		const statePath = ralplanStatePath(root);
+		const entryPath = activeEntryPath(root, sessionId, "ralplan");
+		const planner = await writeRalplanArtifact(root, runId, "planner", 1, "Draft");
+		expect(planner.status, planner.stderr).toBe(0);
+		const predecessor = await fs.readFile(entryPath, "utf8");
+		const before = JSON.parse(predecessor);
+		await interruptFinal(root, runId, cutAt);
+		expect(await fs.readFile(entryPath, "utf8")).toBe(predecessor);
+		const interrupted = JSON.parse(await fs.readFile(statePath, "utf8"));
+		expect(interrupted).toMatchObject({ current_phase: "final", run_id: runId });
+		expect(interrupted.ralplan_generation).not.toBe(before.ralplan_generation);
+		expect((await clearWith(root, before.activated_at, await modeStateDigest(statePath))).status).toBe(
+			STATE_CLEAR_PRECONDITION_FAILED_STATUS,
+		);
+
+		const retry = await writeRalplanArtifact(root, runId, "final", 2, finalBody);
+		expect(retry.status, retry.stderr).toBe(0);
+		expect(JSON.parse(retry.stdout ?? "{}")).toMatchObject({ deduplicated: true, run_id: runId });
+		const repairedEntry = await fs.readFile(entryPath, "utf8");
+		const repairedMode = await fs.readFile(statePath, "utf8");
+		const published = JSON.parse(repairedEntry);
+		expect(published).toMatchObject({ phase: "final", ralplan_generation: interrupted.ralplan_generation });
+		expect((await readVisibleSkillActiveState(root, sessionId))?.active_skills?.[0]).toMatchObject({
+			skill: "ralplan",
+			ralplan_generation: published.ralplan_generation,
+		});
+		const repeated = await writeRalplanArtifact(root, runId, "final", 2, finalBody);
+		expect(repeated.status, repeated.stderr).toBe(0);
+		expect(await fs.readFile(entryPath, "utf8")).toBe(repairedEntry);
+		expect(await fs.readFile(statePath, "utf8")).toBe(repairedMode);
+		const cleared = await clearWith(root, published.activated_at, await modeStateDigest(statePath));
+		expect(cleared.status, cleared.stderr).toBe(0);
+		expect(existsSync(entryPath)).toBe(false);
+	});
+
+	it("compares the exact predecessor revision, not just its generation and activation stamp", async () => {
+		const root = await tempDir();
+		const runId = "interrupted-final";
+		const planner = await writeRalplanArtifact(root, runId, "planner", 1, "Draft");
+		expect(planner.status, planner.stderr).toBe(0);
+		await interruptFinal(root, runId, "active entry");
+		const entryPath = activeEntryPath(root, sessionId, "ralplan");
+		const predecessor = JSON.parse(await fs.readFile(entryPath, "utf8"));
+		const restamp = await stateWriter.writeActiveEntry(root, { sessionId }, "ralplan", predecessor, {
+			cwd: root,
+			sourceRevision: predecessor.source_state_revision + 1,
+		});
+		expect(restamp.written).toBe(true);
+		const restamped = await fs.readFile(entryPath, "utf8");
+		expect(JSON.parse(restamped)).toMatchObject({
+			activated_at: predecessor.activated_at,
+			ralplan_generation: predecessor.ralplan_generation,
+			source_state_revision: predecessor.source_state_revision + 1,
+		});
+
+		const retry = await writeRalplanArtifact(root, runId, "final", 2, finalBody);
+		expect(retry.status, retry.stderr).toBe(0);
+		expect(JSON.parse(retry.stdout ?? "{}")).toMatchObject({ deduplicated: true });
+		expect(await fs.readFile(entryPath, "utf8")).toBe(restamped);
+	});
+
+	it("does not infer ownership from the missing projection of an interrupted first final", async () => {
+		const root = await tempDir();
+		const runId = "first-final-without-predecessor";
+		await interruptFinal(root, runId, "active entry");
+		const entryPath = activeEntryPath(root, sessionId, "ralplan");
+		expect(existsSync(entryPath)).toBe(false);
+		const admittedMode = await fs.readFile(ralplanStatePath(root), "utf8");
+		expect(JSON.parse(admittedMode)).toMatchObject({ run_id: runId, active: true, current_phase: "final" });
+
+		const retry = await writeRalplanArtifact(root, runId, "final", 2, finalBody);
+		expect(retry.status, retry.stderr).toBe(0);
+		expect(JSON.parse(retry.stdout ?? "{}")).toMatchObject({ deduplicated: true });
+		expect(await fs.readFile(ralplanStatePath(root), "utf8")).toBe(admittedMode);
+		expect(existsSync(entryPath)).toBe(false);
+	});
+
+	it.each([
+		"new run",
+		"fresh seed of the same run",
+		"same generation restamp",
+		"removed by successor",
+	] as const)("does not republish or rewrite mode after %s", async scenario => {
+		const root = await tempDir();
+		const runId = "interrupted-final";
+		const planner = await writeRalplanArtifact(root, runId, "planner", 1, "Draft");
+		expect(planner.status, planner.stderr).toBe(0);
+		await interruptFinal(root, runId, "active entry");
+		const statePath = ralplanStatePath(root);
+		const entryPath = activeEntryPath(root, sessionId, "ralplan");
+		const initial = JSON.parse(await fs.readFile(statePath, "utf8"));
+		if (scenario === "removed by successor") {
+			const successor = await ensureWorkflowSkillActivationSeed({ cwd: root, sessionId, skill: "ultragoal" });
+			expect(successor.seeded).toBe(true);
+			expect(existsSync(entryPath)).toBe(false);
+		} else {
+			const later =
+				scenario === "fresh seed of the same run"
+					? await runNativeRalplanCommand(["Plan the next export"], root)
+					: scenario === "new run"
+						? await writeRalplanArtifact(root, "replacement", "planner", 1, "Replacement draft")
+						: await writeRalplanArtifact(root, runId, "architect", 3, "Later architecture");
+			expect(later.status, later.stderr).toBe(0);
+			const published = JSON.parse(await fs.readFile(entryPath, "utf8"));
+			if (scenario === "same generation restamp") {
+				expect(published).toMatchObject({ phase: "architect", ralplan_generation: initial.ralplan_generation });
+			} else {
+				expect(published.ralplan_generation).not.toBe(initial.ralplan_generation);
+			}
+		}
+		const modeBefore = await fs.readFile(statePath, "utf8");
+		const entryBefore = existsSync(entryPath) ? await fs.readFile(entryPath, "utf8") : undefined;
+		const retry = await writeRalplanArtifact(root, runId, "final", 2, finalBody);
+		expect(retry.status, retry.stderr).toBe(0);
+		expect(JSON.parse(retry.stdout ?? "{}")).toMatchObject({ deduplicated: true });
+		expect(await fs.readFile(statePath, "utf8")).toBe(modeBefore);
+		expect(existsSync(entryPath) ? await fs.readFile(entryPath, "utf8") : undefined).toBe(entryBefore);
 	});
 });
 

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as logger from "@gajae-code/utils/logger";
@@ -20,6 +21,7 @@ import {
 	readExistingStateForMutation,
 	rebuildActiveSnapshot,
 	removeActiveEntry,
+	removeFileAudited,
 	setActiveStateCacheInvalidator,
 	withWorkflowStateLock,
 	workflowEnvelopeChecksumStatus,
@@ -142,10 +144,15 @@ export interface SyncSkillActiveStateOptions {
 	ralplanModeLockHeld?: true;
 	/** The hook owns the Ultragoal mode-state lock through all of its projection writes. */
 	lockedUltragoalModeWrite?: GuardedStateWriteReceipt;
-	/** An unchanged plan-backed mode may repair a missing entry but owns no replacement. */
-	repairMissingProjection?: true;
+	/** A plan replay may fill a gap or replace only the exact entry captured before commit. */
+	repairProjection?: { allowMissing: boolean; predecessorSha256?: string };
 	/** Internal seed path: retain the authoritative entry receipt if snapshot rebuilding fails. */
 	bestEffortSnapshot?: boolean;
+	/** Hook seeds can only supersede entries they captured, and roll back entries they actually removed. */
+	hookPipelineSupersession?: {
+		expectedEntry(skill: string): SkillActiveEntry | undefined;
+		onRemoved(skill: string): void;
+	};
 	/**
 	 * Retire the entry (`active: false` only) whatever source revision it carries.
 	 * Only `gjc state clear` sets this, while it holds the mode state lock: the mode
@@ -1115,15 +1122,41 @@ async function rebuildActiveState(
 
 async function removeSupersededPlanningPipelineEntries(
 	cwd: string,
-	sessionScope: ActiveSessionScope | undefined,
+	sessionScope: { sessionId: string },
 	entry: SkillActiveEntry,
+	hookSupersession?: SyncSkillActiveStateOptions["hookPipelineSupersession"],
 ): Promise<void> {
 	if (entry.active === false) return;
 	for (const skill of upstreamPlanningPipelineSkills(entry.skill)) {
-		await removeActiveEntry(cwd, sessionScope, skill, {
-			cwd,
-			audit: activeStateWriterAudit("remove-superseded-pipeline-entry", sessionScope),
-		});
+		const audit = activeStateWriterAudit("remove-superseded-pipeline-entry", sessionScope);
+		if (!hookSupersession) {
+			await removeActiveEntry(cwd, sessionScope, skill, { cwd, audit });
+			continue;
+		}
+		const expected = hookSupersession.expectedEntry(skill);
+		if (!expected) continue; // Absence at capture does not authorize removing a later entry.
+		const file = activeEntryPath(path.resolve(cwd), sessionScope.sessionId, skill);
+		await withWorkflowStateLock(
+			file,
+			async () => {
+				const current = await readExistingStateForMutation(file);
+				if (current.kind !== "valid" || JSON.stringify(current.value) !== JSON.stringify(expected)) return;
+				let removed = false;
+				try {
+					removed = (await removeFileAudited(file, { cwd, audit })).deleted;
+				} catch (error) {
+					// Cleanup or audit can fail after the entry was renamed out of place.
+					removed = (await readExistingStateForMutation(file)).kind === "absent";
+					throw error;
+				} finally {
+					if (removed) {
+						invalidateVisibleSkillActiveStateCache(cwd, sessionScope.sessionId);
+						hookSupersession.onRemoved(skill);
+					}
+				}
+			},
+			{ cwd },
+		);
 	}
 }
 
@@ -1222,6 +1255,10 @@ export async function syncSkillActiveState(
 	return persistSyncedEntry(options);
 }
 
+export function projectionRecordDigest(record: Record<string, unknown>): string {
+	return createHash("sha256").update(JSON.stringify(record)).digest("hex");
+}
+
 async function persistSyncedEntry(options: SyncSkillActiveStateOptions): Promise<GuardedWriteResult | undefined> {
 	if (!options.sessionId) return undefined;
 	const preservedActiveSubskills =
@@ -1257,14 +1294,17 @@ async function persistSyncedEntry(options: SyncSkillActiveStateOptions): Promise
 		...(options.ralplanGeneration ? { ralplan_generation: options.ralplanGeneration } : {}),
 	};
 	const sessionScope = { sessionId: options.sessionId };
-	if (options.repairMissingProjection && entry.active) {
+	const repair = options.repairProjection;
+	if (repair && entry.active) {
 		const file = activeEntryPath(options.cwd, options.sessionId, entry.skill);
 		const repaired = await withWorkflowStateLock(
 			file,
 			async () => {
 				const current = await readExistingStateForMutation(file);
 				if (current.kind === "corrupt") throw new Error(current.error);
-				if (current.kind === "valid") return undefined;
+				if (current.kind === "absent" && !repair.allowMissing) return undefined;
+				if (current.kind === "valid" && projectionRecordDigest(current.value) !== repair.predecessorSha256)
+					return undefined;
 				return writeActiveEntry(options.cwd, sessionScope, entry.skill, entry, {
 					cwd: options.cwd,
 					lockHeld: true,
@@ -1276,7 +1316,7 @@ async function persistSyncedEntry(options: SyncSkillActiveStateOptions): Promise
 		await rebuildActiveState(options.cwd, sessionScope, repaired?.written ? [entry.skill] : []);
 		return repaired;
 	}
-	await removeSupersededPlanningPipelineEntries(options.cwd, sessionScope, entry);
+	await removeSupersededPlanningPipelineEntries(options.cwd, sessionScope, entry, options.hookPipelineSupersession);
 	const entryWrite = await persistActiveEntry(
 		options.cwd,
 		sessionScope,

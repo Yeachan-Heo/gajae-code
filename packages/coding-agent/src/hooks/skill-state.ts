@@ -597,9 +597,9 @@ async function seedSkillActivationState(
 			})
 		).deleted;
 	};
-	let supersededEntries: SupersededPlanningEntry[] = [];
+	const supersededEntries: SupersededPlanningEntry[] = [];
 	const publish = async () => {
-		supersededEntries = await captureSupersededPlanningEntries(input.cwd, resolvedSessionId, skill);
+		const captured = await captureSupersededPlanningEntries(input.cwd, resolvedSessionId, skill);
 		const activeEntryResult = await syncSkillActiveState({
 			cwd: input.cwd,
 			skill,
@@ -616,10 +616,15 @@ async function seedSkillActivationState(
 			...(skill === "ultragoal" ? { lockedUltragoalModeWrite: modeWrite } : {}),
 			nowIso,
 			bestEffortSnapshot: true,
+			hookPipelineSupersession: {
+				expectedEntry: upstream => captured.get(upstream)?.entry,
+				onRemoved: upstream => {
+					const removed = captured.get(upstream);
+					if (removed && removed.entry.active !== false) supersededEntries.push(removed);
+				},
+			},
 		});
 		if (skill === "ultragoal" && !activeEntryResult) {
-			// The receipt no longer owns mode state. No upstream entry was touched.
-			supersededEntries = [];
 			throw new Error("Ultragoal activation was superseded before its projection was published");
 		}
 		const activeEntryWrite = activeEntryResult ? guardedStateWriteReceipt(activeEntryResult) : undefined;
@@ -680,44 +685,37 @@ interface SupersededPlanningEntry {
 }
 
 /**
- * Snapshot the active upstream planning-pipeline entries that seeding `skill`
- * will supersede (e.g. an active deep-interview when ralplan is seeded). The
- * seed's rollback re-writes these entries so a prompt that was never accepted
- * does not silently clear the existing workflow.
+ * Capture the canonical entries, including writer stamps. The visible view can
+ * rewrite fields, collapse upstream skills, or contain snapshot-only rows.
  */
 async function captureSupersededPlanningEntries(
 	cwd: string,
 	sessionId: string,
 	skill: string,
-): Promise<SupersededPlanningEntry[]> {
-	const upstream = upstreamPlanningPipelineSkills(skill);
-	if (upstream.length === 0) return [];
-	const visible = await readCanonicalVisibleSkillActiveState(cwd, sessionId);
-	if (!visible) return [];
-	const captured: SupersededPlanningEntry[] = [];
-	for (const entry of listActiveSkills(visible)) {
-		if (!upstream.includes(entry.skill)) continue;
-		if (entry.skill !== "ralplan" || entry.ralplan_generation) {
-			captured.push({ entry });
-			continue;
-		}
+): Promise<Map<string, SupersededPlanningEntry>> {
+	const resolvedCwd = path.resolve(cwd);
+	const captured = new Map<string, SupersededPlanningEntry>();
+	for (const upstream of upstreamPlanningPipelineSkills(skill)) {
 		// Do not take an upstream mode lock under the successor's mode lock.
 		// Capture the actual legacy entry between two observations of its mode.
-		const modePath = sessionModeStatePath(cwd, sessionId, "ralplan");
-		const before = await readFile(modePath, "utf8").catch(() => undefined);
-		if (before === undefined) continue;
-		const raw = await readExistingStateForMutation(activeEntryPath(cwd, sessionId, "ralplan"));
+		const modePath = upstream === "ralplan" ? sessionModeStatePath(resolvedCwd, sessionId, upstream) : undefined;
+		const before = modePath && (await readFile(modePath, "utf8").catch(() => undefined));
+		const raw = await readExistingStateForMutation(activeEntryPath(resolvedCwd, sessionId, upstream));
 		if (
 			raw.kind !== "valid" ||
-			raw.value.skill !== "ralplan" ||
-			raw.value.active === false ||
-			raw.value.ralplan_generation !== undefined ||
-			raw.value.activated_at !== entry.activated_at ||
-			(raw.value.session_id !== undefined && raw.value.session_id !== sessionId) ||
-			(await readFile(modePath, "utf8").catch(() => undefined)) !== before
+			raw.value.skill !== upstream ||
+			(raw.value.session_id !== undefined && raw.value.session_id !== sessionId)
 		)
 			continue;
-		captured.push({ entry: raw.value as unknown as SkillActiveEntry, legacyRalplanMode: before });
+		const entry = raw.value as unknown as SkillActiveEntry;
+		const legacyRalplanMode =
+			modePath &&
+			before !== undefined &&
+			entry.ralplan_generation === undefined &&
+			(await readFile(modePath, "utf8").catch(() => undefined)) === before
+				? before
+				: undefined;
+		captured.set(upstream, { entry, legacyRalplanMode });
 	}
 	return captured;
 }
@@ -733,14 +731,25 @@ async function restoreSupersededPlanningEntries(
 	superseded: readonly SupersededPlanningEntry[],
 ): Promise<void> {
 	if (superseded.length === 0) return;
+	const resolvedCwd = path.resolve(cwd);
 	const existingEntries = await readActiveEntries(cwd, { sessionId });
 	const existingSkills = new Set(existingEntries.map(entry => entry.skill));
 	for (const { entry, legacyRalplanMode } of superseded) {
 		if (existingSkills.has(entry.skill)) continue;
+		const entryPath = activeEntryPath(resolvedCwd, sessionId, entry.skill);
+		const restoreEntryIfAbsent = () =>
+			withWorkflowStateLock(
+				entryPath,
+				async () => {
+					if ((await readExistingStateForMutation(entryPath)).kind !== "absent") return;
+					await writeActiveEntry(cwd, { sessionId }, entry.skill, entry, { cwd, lockHeld: true });
+				},
+				{ cwd },
+			);
 		if (entry.skill === "ralplan") {
 			// The successor's mode lock has been released. Use the upstream
 			// mode -> entry order, as retirement does, then create only if absent.
-			const modePath = sessionModeStatePath(cwd, sessionId, "ralplan");
+			const modePath = sessionModeStatePath(resolvedCwd, sessionId, "ralplan");
 			await withWorkflowStateLock(
 				modePath,
 				async () => {
@@ -764,21 +773,13 @@ async function restoreSupersededPlanningEntries(
 						checksum !== "match"
 					)
 						return;
-					const entryPath = activeEntryPath(cwd, sessionId, "ralplan");
-					await withWorkflowStateLock(
-						entryPath,
-						async () => {
-							if ((await readExistingStateForMutation(entryPath)).kind !== "absent") return;
-							await writeActiveEntry(cwd, { sessionId }, "ralplan", entry, { cwd, lockHeld: true });
-						},
-						{ cwd },
-					);
+					await restoreEntryIfAbsent();
 				},
 				{ cwd },
 			);
 			continue;
 		}
-		await writeActiveEntry(cwd, { sessionId }, entry.skill, entry);
+		await restoreEntryIfAbsent();
 	}
 }
 

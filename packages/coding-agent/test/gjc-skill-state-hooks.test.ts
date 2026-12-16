@@ -17,7 +17,9 @@ import { reconcileWorkflowSkillState } from "../src/gjc-runtime/state-runtime";
 import { RequiredOnWriteEnvelopeSchema } from "../src/gjc-runtime/state-schema";
 import {
 	detectWorkflowEnvelopeIntegrityMismatch,
+	persistedStateRevision,
 	readActiveEntries,
+	removeActiveEntry,
 	writeActiveEntry,
 	writeGuardedJsonAtomic,
 	writeGuardedWorkflowEnvelopeAtomic,
@@ -2276,7 +2278,15 @@ disabledExtensions:
 	});
 
 	for (const exit of ["cancelled", "failed"] as const) {
-		for (const scenario of ["unchanged", "legacy unchanged", "legacy changed", "legacy replaced"] as const) {
+		for (const scenario of [
+			"unchanged",
+			"legacy unchanged",
+			"legacy changed",
+			"legacy replaced",
+			"restamped",
+			"absent then created",
+			"already removed",
+		] as const) {
 			it(`handles ${exit} Ultragoal activation with upstream Ralplan ${scenario}`, async () => {
 				const root = await fs.realpath(await cwd());
 				const sessionId = "ultragoal-hook-rollback";
@@ -2295,26 +2305,44 @@ disabledExtensions:
 						session_id: sessionId,
 						activated_at: "2026-01-01T00:00:00.000Z",
 					});
-				} else {
+				} else if (scenario !== "absent then created") {
 					const started = await runNativeRalplanCommand(["--session-id", sessionId, "Plan the export"], root);
 					expect(started.status, started.stderr).toBe(0);
 				}
-				const upstream = JSON.parse(await fs.readFile(entryPath, "utf8"));
-				let expectedMode = await fs.readFile(modePath, "utf8");
+				const upstream =
+					scenario === "absent then created"
+						? undefined
+						: (JSON.parse(await fs.readFile(entryPath, "utf8")) as activeStateModule.SkillActiveEntry);
+				let expectedMode = upstream ? await fs.readFile(modePath, "utf8") : undefined;
+				let preservedEntry: string | undefined;
 				const ultragoalEntry = activeEntryPath(root, sessionId, "ultragoal");
 				const sync = activeStateModule.syncSkillActiveState;
 				const cut = vi.spyOn(activeStateModule, "syncSkillActiveState").mockImplementationOnce(async options => {
-					if (scenario === "legacy replaced") {
+					if (scenario === "legacy replaced" || scenario === "absent then created") {
 						const replacement = await runNativeRalplanCommand(["--session-id", sessionId, "Replacement"], root);
 						expect(replacement.status, replacement.stderr).toBe(0);
 						expectedMode = await fs.readFile(modePath, "utf8");
+						preservedEntry = await fs.readFile(entryPath, "utf8");
 					} else if (scenario === "legacy changed") {
-						expectedMode = JSON.stringify({ ...JSON.parse(expectedMode), task: "Another legacy task" });
+						expectedMode = JSON.stringify({
+							...JSON.parse(await fs.readFile(modePath, "utf8")),
+							task: "Another legacy task",
+						});
 						await Bun.write(modePath, expectedMode);
+					} else if (scenario === "restamped") {
+						if (!upstream) throw new Error("Expected an upstream entry to restamp");
+						const restamp = await writeActiveEntry(root, { sessionId }, "ralplan", upstream, {
+							sourceRevision: (upstream.source_state_revision ?? persistedStateRevision(upstream)) + 1,
+						});
+						expect(restamp.written).toBe(true);
+						preservedEntry = await fs.readFile(entryPath, "utf8");
+					} else if (scenario === "already removed") {
+						const removed = await removeActiveEntry(root, { sessionId }, "ralplan");
+						expect(removed.deleted).toBe(true);
 					}
 					if (exit === "cancelled") return sync(options);
 
-					// Interrupt the real sync after pipeline removal but before publishing Ultragoal.
+					// Interrupt after the pipeline compare-and-remove, before publishing Ultragoal.
 					const rename = fs.rename;
 					const publication = vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
 						if (to === ultragoalEntry) throw new Error("interrupted Ultragoal entry publication");
@@ -2333,28 +2361,33 @@ disabledExtensions:
 					} else {
 						const activation = await activate;
 						expect(activation.seeded).toBe(true);
-						expect(await Bun.file(entryPath).exists()).toBe(false);
+						if (preservedEntry !== undefined) expect(await fs.readFile(entryPath, "utf8")).toBe(preservedEntry);
+						else expect(await Bun.file(entryPath).exists()).toBe(false);
 						expect(await activation.rollback()).toBe(true);
 					}
 				} finally {
 					cut.mockRestore();
 				}
+				if (expectedMode === undefined) throw new Error("Activation did not reach the mode capture boundary");
 				expect(await fs.readFile(modePath, "utf8")).toBe(expectedMode);
 				expect(await Bun.file(ultragoalEntry).exists()).toBe(false);
 				expect(await Bun.file(modeStatePath(root, sessionId, "ultragoal")).exists()).toBe(false);
-				if (scenario === "legacy changed" || scenario === "legacy replaced") {
+				const visible = await readVisibleSkillActiveState(root, sessionId);
+				const visibleRalplan = visible?.active_skills?.some(row => row.skill === "ralplan") ?? false;
+				if (scenario === "legacy replaced" || scenario === "restamped" || scenario === "absent then created") {
+					if (preservedEntry === undefined) throw new Error("Replacement entry was not published");
+					expect(await fs.readFile(entryPath, "utf8")).toBe(preservedEntry);
+					expect(visibleRalplan).toBe(true);
+				} else if (scenario === "legacy changed" || scenario === "already removed") {
 					expect(await Bun.file(entryPath).exists()).toBe(false);
-					expect(
-						(await readVisibleSkillActiveState(root, sessionId))?.active_skills?.some(
-							row => row.skill === "ralplan",
-						) ?? false,
-					).toBe(false);
+					expect(visibleRalplan).toBe(false);
 				} else {
 					expect(JSON.parse(await fs.readFile(entryPath, "utf8"))).toMatchObject({
 						active: true,
-						activated_at: upstream.activated_at,
-						...(legacy ? {} : { ralplan_generation: upstream.ralplan_generation }),
+						activated_at: upstream?.activated_at,
+						...(legacy ? {} : { ralplan_generation: upstream?.ralplan_generation }),
 					});
+					expect(visibleRalplan).toBe(true);
 				}
 			});
 		}
