@@ -322,6 +322,7 @@ describe("/provider preset CLI surface", () => {
 			"atlara",
 			"cheaper-inference",
 			"cloudgpu",
+			"impact-relay",
 			"ionet",
 			"litellm",
 			"llmtr",
