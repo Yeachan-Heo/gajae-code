@@ -70,7 +70,9 @@ import {
 	resolveGjcTmuxProviderContext,
 	tmuxClientFlags,
 	tmuxLaunchExecutable,
+	tmuxPaneGjcExecutable,
 	tmuxPaneModeEnvironment,
+	tmuxPathValue,
 	tmuxServerEnvironment,
 	tmuxSocketFlags,
 	tmuxSocketPath,
@@ -818,6 +820,21 @@ function tmuxDefaultSocketPresent(env: NodeJS.ProcessEnv): boolean {
 	return fsSync.existsSync(path.join(tmp, `tmux-${uid}`, "default"));
 }
 
+/** A live probe for non-Linux hosts, where the owner isolation probe has no cgroup proof. */
+function tmuxServerLive(tmuxCommand: string, env: NodeJS.ProcessEnv, isPsmux: boolean): boolean {
+	try {
+		const result = Bun.spawnSync([tmuxCommand, ...tmuxClientFlags(isPsmux, env), "display-message", "-p", "#{pid}"], {
+			stdout: "pipe",
+			stderr: "pipe",
+			env,
+		});
+		if (result.exitCode === 0) return true;
+		return !/no server running|failed to connect|error connecting/.test(result.stderr.toString());
+	} catch {
+		return true;
+	}
+}
+
 export function createGjcTmuxSession(
 	env: NodeJS.ProcessEnv = process.env,
 	options: CreateGjcTmuxSessionOptions = {},
@@ -883,21 +900,42 @@ export function createGjcTmuxSession(
 	const executionEnv = { ...identityEnv, ...managedEnvironment };
 	// A broker has already chosen what its sessions inherit.
 	const serverEnv = launch ? executionEnv : { ...tmuxServerEnvironment(identityEnv), ...managedEnvironment };
-	// A TMUX_TMPDIR/default socket that already exists belongs to a running server.
-	// Its saved PATH is authoritative; a project PATH must not choose the pane executable.
-	const reusedServerWithoutPath =
-		!launch && platform !== "win32" && !serverEnv.PATH && tmuxDefaultSocketPresent(serverEnv);
+	const executionPath = tmuxPathValue(executionEnv, platform);
+	const serverPath = tmuxPathValue(serverEnv, platform);
+	const needsServerReuseProbe =
+		!launch && platform !== "win32" && !serverPath?.trim() && tmuxDefaultSocketPresent(serverEnv);
+	let earlyOwnerServerProof: TmuxServerProof | undefined;
+	let liveServerWithoutPath = false;
+	if (needsServerReuseProbe) {
+		const injectedProbe = createOwnerIsolationTestDependencies?.probe?.probeServer;
+		try {
+			if (injectedProbe) {
+				earlyOwnerServerProof = injectedProbe(tmuxCommand);
+				liveServerWithoutPath = earlyOwnerServerProof.state !== "absent";
+			} else if (platform === "linux") {
+				earlyOwnerServerProof = probeTmuxServer(tmuxCommand, executionEnv);
+				liveServerWithoutPath = earlyOwnerServerProof.state !== "absent";
+			} else {
+				liveServerWithoutPath = tmuxServerLive(tmuxCommand, executionEnv, provider.kind !== "native-tmux");
+			}
+		} catch {
+			liveServerWithoutPath = false;
+		}
+	}
+	// A socket file can outlive its server. Only a live probe makes its saved PATH
+	// authoritative; an absent server still needs the pane PATH fallback below.
+	const reusedServerWithoutPath = needsServerReuseProbe && liveServerWithoutPath;
 	const resolutionEnv = reusedServerWithoutPath ? serverEnv : executionEnv;
 	// The npm entry point uses /usr/bin/env bun. Its interpreter needs the lookup
 	// path in this pane even though the shared server must not retain it.
-	if (!launch && platform !== "win32" && !serverEnv.PATH && executionEnv.PATH && !reusedServerWithoutPath) {
-		childEnvironment.PATH = executionEnv.PATH;
+	if (!launch && !serverPath?.trim() && executionPath?.trim() && !reusedServerWithoutPath) {
+		childEnvironment.PATH = executionPath;
 	}
 	const shellQuote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
 	const supervisorArgv = options.supervisorArgvForTest ?? managedOwnerSupervisorArgv(platform);
 	const invocation = launch
 		? managedOwnerSupervisorInvocation(supervisorArgv, launch.argv)
-		: [tmuxLaunchExecutable("gjc", resolutionEnv, serverEnv)];
+		: tmuxPaneGjcExecutable(resolutionEnv, serverEnv, platform, cwd);
 	const command =
 		platform === "win32"
 			? buildWindowsPowerShellInnerCommand({
@@ -988,7 +1026,14 @@ export function createGjcTmuxSession(
 					return null;
 				}
 			}),
-		probeServer: testOwnerProbe?.probeServer ?? probeServer,
+		probeServer: (socketKey: string): TmuxServerProof => {
+			if (earlyOwnerServerProof !== undefined) {
+				const proof = earlyOwnerServerProof;
+				earlyOwnerServerProof = undefined;
+				return proof;
+			}
+			return testOwnerProbe?.probeServer ? testOwnerProbe.probeServer(socketKey) : probeServer();
+		},
 		recordAttempt:
 			testOwnerProbe?.recordAttempt ??
 			(({ attempt }) => {

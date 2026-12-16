@@ -11,6 +11,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { $credentialEnv } from "@gajae-code/utils/env";
+import { exportedEnvValue } from "@gajae-code/utils/exported-env";
 import { gjcChildInheritedEnv } from "@gajae-code/utils/shell-config";
 import { parseArgs } from "../../src/cli/args";
 import { launchDefaultTmuxIfNeeded, type TmuxSpawnOptions } from "../../src/gjc-runtime/launch-tmux";
@@ -28,13 +29,17 @@ if (args[0] === MANAGED_OWNER_SUPERVISOR_ARG) {
 	await runManagedOwnerSupervisor(args);
 } else if (process.env.GJC_TMUX_LAUNCHED === "1") {
 	const output = process.env.TMUX_ENV_PROBE_OUTPUT;
-	if (!output) throw new Error("TMUX_ENV_PROBE_OUTPUT is not set");
+	if (!output) {
+		process.stdout.write("started");
+		process.exit(0);
+	}
 	const seen = {
 		cwd: process.cwd(),
 		inherited,
 		loaded: { ...process.env },
 		credential: $credentialEnv("OPENAI_API_KEY") ?? null,
 		passedOn: gjcChildInheritedEnv(),
+		exportedPath: exportedEnvValue("PATH") ?? null,
 	};
 	await Bun.write(`${output}.tmp`, JSON.stringify(seen));
 	await fs.rename(`${output}.tmp`, output);

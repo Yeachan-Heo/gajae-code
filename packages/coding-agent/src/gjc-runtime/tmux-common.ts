@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { startupProjectEnvSnapshot } from "@gajae-code/utils/env";
-import { exportedEnvValue } from "@gajae-code/utils/exported-env";
+import { exportedEnvValue, startupEnvValue } from "@gajae-code/utils/exported-env";
 import { gjcChildInheritedEnv } from "@gajae-code/utils/shell-config";
 import type { ResolvedTmuxBinary } from "./psmux-detect";
 import { resolveGjcTmuxBinary } from "./psmux-detect";
@@ -93,8 +93,19 @@ export function tmuxServerEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv
 				)?.[1];
 				// An absent/empty shell PATH lets Bun install the project's expanded dynamic PATH;
 				// never persist that project-derived value in a shared server environment.
-				if (!inherited[name]?.trim() || inherited[name] === loadedProjectPath) {
+				if (!inherited[name]?.trim()) {
 					delete inherited[name];
+					continue;
+				}
+				if (inherited[name] === loadedProjectPath) {
+					// A genuine shell PATH can expand to the same value as a dynamic project
+					// declaration; ask the original environment before discarding it.
+					const shellPath = startupEnvValue("PATH");
+					if (shellPath !== null && !shellPath?.trim()) {
+						delete inherited[name];
+						continue;
+					}
+					if (typeof shellPath === "string") inherited[name] = shellPath;
 					continue;
 				}
 				// A nonempty inherited value that differs from the project's came from the shell.
@@ -110,12 +121,67 @@ export function tmuxServerEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv
 	return inherited;
 }
 
-function tmuxPathValue(env: NodeJS.ProcessEnv): string | undefined {
+export function tmuxPathValue(
+	env: NodeJS.ProcessEnv,
+	platform: NodeJS.Platform = process.platform,
+): string | undefined {
 	if (env.PATH !== undefined) return env.PATH;
-	if (process.platform === "win32") {
+	if (platform === "win32") {
 		for (const name of Object.keys(env)) if (name.toUpperCase() === "PATH") return env[name];
 	}
 	return undefined;
+}
+
+function isBunVirtualPath(value: string): boolean {
+	return /\$bunfs|~BUN|%7EBUN/.test(value);
+}
+
+function currentGjcInvocation(platform: NodeJS.Platform, cwd: string): string[] | undefined {
+	const pathModule = platform === "win32" ? path.win32 : path.posix;
+	const isRealAbsolutePath = (value: string | undefined): value is string => {
+		const normalized = value?.trim();
+		if (!normalized || isBunVirtualPath(normalized)) return false;
+		return pathModule.isAbsolute(normalized) || path.isAbsolute(normalized);
+	};
+	const isGjcExecutable = (value: string | undefined): value is string =>
+		isRealAbsolutePath(value) && /^gjc(?:[._-]|$)/i.test(pathModule.basename(value.trim()));
+
+	const runtime = process.argv[0]?.trim();
+	const entrypoint = process.argv[1]?.trim();
+	if (entrypoint && !isBunVirtualPath(entrypoint) && /\.(?:[cm]?[jt]s)$/i.test(entrypoint)) {
+		const executable = isRealAbsolutePath(runtime)
+			? runtime
+			: isRealAbsolutePath(process.execPath)
+				? process.execPath.trim()
+				: undefined;
+		if (!executable) return undefined;
+		const resolvedEntrypoint = pathModule.isAbsolute(entrypoint) ? entrypoint : pathModule.resolve(cwd, entrypoint);
+		return [executable, resolvedEntrypoint];
+	}
+
+	const executable =
+		(isGjcExecutable(entrypoint) ? entrypoint : undefined) ??
+		(isGjcExecutable(runtime) ? runtime : undefined) ??
+		(isGjcExecutable(process.execPath) ? process.execPath.trim() : undefined);
+	return executable ? [executable] : undefined;
+}
+
+/**
+ * The pane command for `gjc`, resolved from the server's saved PATH or the
+ * launching shell's exported PATH. A bare name whose lookup could hit the
+ * pane's inherited project-only PATH is replaced by this process's own absolute
+ * invocation instead of letting the shell choose the executable.
+ */
+export function tmuxPaneGjcExecutable(
+	env: NodeJS.ProcessEnv,
+	server: NodeJS.ProcessEnv,
+	platform: NodeJS.Platform,
+	cwd: string,
+): string[] {
+	const resolved = tmuxLaunchExecutable("gjc", env, server);
+	if (path.isAbsolute(resolved) || (platform === "win32" && path.win32.isAbsolute(resolved))) return [resolved];
+	if (!tmuxPathValue(env, platform)?.trim()) return [resolved];
+	return currentGjcInvocation(platform, cwd) ?? [resolved];
 }
 
 /** Resolve before Bun or the pane shell switches to the server's environment. */

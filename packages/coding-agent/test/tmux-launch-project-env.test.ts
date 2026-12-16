@@ -17,6 +17,7 @@ interface Seen {
 	loaded: Env;
 	credential: string | null;
 	passedOn: Env;
+	exportedPath: string | null;
 }
 
 const PROBE = path.join(import.meta.dir, "fixtures", "tmux-launch-project-env-probe.ts");
@@ -34,6 +35,66 @@ const dotenv = (env: Env) =>
 		.map(([name, value]) => `${name}=${value}\n`)
 		.join("");
 const probed = (env: Env): Env => Object.fromEntries(Object.entries(env).filter(([name]) => NAMES.test(name)));
+
+async function captureSessionPaneCommand(options: {
+	platform: NodeJS.Platform;
+	projectEnv?: Env;
+	setup?: (root: string, projectBin: string) => Promise<void>;
+}): Promise<{ paneCommand: string; projectBin: string; scriptPath: string }> {
+	const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-session-plan-")));
+	roots.push(root);
+	const projectBin = path.join(root, "project-bin");
+	await fs.mkdir(projectBin);
+	await options.setup?.(root, projectBin);
+	await fs.writeFile(
+		path.join(root, ".env"),
+		dotenv({ PATH: projectBin, TMUX_TMPDIR: root, ...(options.projectEnv ?? {}) }),
+	);
+	const scriptPath = path.join(root, "session-create.ts");
+	const stateFile = path.join(root, "state.json");
+	const sessionsModule = path.join(import.meta.dir, "..", "src", "gjc-runtime", "tmux-sessions.ts");
+	const detectModule = path.join(import.meta.dir, "..", "src", "gjc-runtime", "psmux-detect.ts");
+	const tmuxExecutable = options.platform === "win32" ? "C:\\\\tools\\\\tmux.exe" : "/usr/bin/tmux";
+	const cgroup =
+		options.platform === "win32" ? null : "0::/user.slice/user-1000.slice/user@1000.service/gjc-test.scope\n";
+	await Bun.write(
+		scriptPath,
+		`
+import { __setBinaryResolverForTests, __setExecutableIdentityResolverForTests } from ${JSON.stringify(detectModule)};
+import { __setCreateOwnerIsolationForTests, createGjcTmuxSession } from ${JSON.stringify(sessionsModule)};
+Object.defineProperty(process, "platform", { value: ${JSON.stringify(options.platform)} });
+__setBinaryResolverForTests(candidate => (candidate === "tmux" ? ${JSON.stringify(tmuxExecutable)} : null));
+__setExecutableIdentityResolverForTests(executablePath => "identity:" + executablePath);
+let captured;
+__setCreateOwnerIsolationForTests({
+  probe: {
+    readCallerCgroup: () => ${JSON.stringify(cgroup)},
+    probeServer: () => ({ state: "absent" }),
+  },
+  execute: plan => {
+    if (plan.ok) captured = plan.execution.argv;
+    return { ok: false, code: "scope_unavailable", diagnostic: "test-stop" };
+  },
+});
+try {
+  createGjcTmuxSession({
+    ...process.env,
+    GJC_PSMUX_DETECTION: "off",
+    GJC_TMUX_COMMAND: "tmux",
+    GJC_TMUX_SESSION: "test-session",
+    GJC_COORDINATOR_SESSION_ID: "test-session",
+    GJC_COORDINATOR_SESSION_STATE_FILE: ${JSON.stringify(stateFile)},
+  }, { platform: ${JSON.stringify(options.platform)} });
+} catch {}
+process.stdout.write(JSON.stringify(captured ?? null));
+`,
+	);
+	const proc = Bun.spawnSync([process.execPath, scriptPath], { cwd: root, env: { HOME: root } });
+	if (proc.exitCode !== 0) throw new Error(proc.stderr.toString());
+	const planned = JSON.parse(proc.stdout.toString()) as string[] | null;
+	if (!planned) throw new Error("session creation did not plan a command");
+	return { paneCommand: planned.at(-1) ?? "", projectBin, scriptPath };
+}
 
 afterEach(async () => {
 	for (const env of servers.splice(0)) {
@@ -155,6 +216,101 @@ describe("the mode that a pane command carries", () => {
 		});
 		if (result.exitCode !== 0) throw new Error(result.stderr.toString());
 		expect(result.stdout.toString()).toBe("shell-bin");
+	});
+
+	it("uses the pane PATH fallback when a stale socket file remains but no server is live", async () => {
+		const uid = process.getuid?.();
+		if (uid === undefined) return;
+		const { paneCommand, projectBin } = await captureSessionPaneCommand({
+			platform: "linux",
+			setup: async root => {
+				const socketDir = path.join(root, `tmux-${uid}`);
+				await fs.mkdir(socketDir, { recursive: true });
+				await fs.writeFile(path.join(socketDir, "default"), "");
+			},
+		});
+		expect(paneCommand).toContain(`PATH='${projectBin}'`);
+	});
+
+	it("resolves the pane gjc to the running executable rather than a project-only PATH", async () => {
+		const { paneCommand, projectBin, scriptPath } = await captureSessionPaneCommand({
+			platform: "linux",
+			setup: async (_root, _projectBin) => {
+				await fs.writeFile(path.join(_projectBin, "gjc"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+			},
+		});
+		expect(paneCommand).toContain(`PATH='${projectBin}'`);
+		expect(paneCommand).toContain(`'${process.execPath}' '${scriptPath}'`);
+		expect(paneCommand).not.toContain("'gjc'");
+	});
+
+	it("keeps a genuine shell PATH that a dynamic project PATH expands to the same value", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-path-"));
+		roots.push(root);
+		await Bun.write(path.join(root, ".env"), "PATH=$HOME/project-bin\n");
+		const expanded = path.join(root, "project-bin");
+		const script = `
+			import { tmuxServerEnvironment } from ${JSON.stringify(MODULE)};
+			Object.defineProperty(process, "platform", { value: "win32" });
+			process.stdout.write(tmuxServerEnvironment({ Path: process.env.PATH }).Path ?? "");`;
+		const result = Bun.spawnSync([process.execPath, "-e", script], {
+			cwd: root,
+			env: { HOME: root, PATH: expanded },
+		});
+		if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+		expect(result.stdout.toString()).toBe(expanded);
+	});
+
+	it("starts a Windows source-mode session pane with PATH and an absolute gjc invocation", async () => {
+		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-win-source-")));
+		roots.push(root);
+		const projectBin = path.join(root, "project-bin");
+		await fs.mkdir(projectBin);
+		await fs.writeFile(path.join(root, ".env"), dotenv({ PATH: projectBin }));
+		const scriptPath = path.join(root, "session-create.ts");
+		const sessionsModule = path.join(import.meta.dir, "..", "src", "gjc-runtime", "tmux-sessions.ts");
+		const detectModule = path.join(import.meta.dir, "..", "src", "gjc-runtime", "psmux-detect.ts");
+		const stateFile = path.join(root, "state.json");
+		await Bun.write(
+			scriptPath,
+			`
+import { __setBinaryResolverForTests, __setExecutableIdentityResolverForTests } from ${JSON.stringify(detectModule)};
+import { __setCreateOwnerIsolationForTests, createGjcTmuxSession } from ${JSON.stringify(sessionsModule)};
+Object.defineProperty(process, "platform", { value: "win32" });
+__setBinaryResolverForTests(candidate => (candidate === "tmux" ? "C:\\\\tools\\\\tmux.exe" : null));
+__setExecutableIdentityResolverForTests(executablePath => "identity:" + executablePath);
+let captured;
+__setCreateOwnerIsolationForTests({
+  probe: { readCallerCgroup: () => null, probeServer: () => ({ state: "absent" }) },
+  execute: plan => {
+    if (plan.ok) captured = plan.execution.argv;
+    return { ok: false, code: "scope_unavailable", diagnostic: "test-stop" };
+  },
+});
+try {
+  createGjcTmuxSession({
+    ...process.env,
+    GJC_PSMUX_DETECTION: "off",
+    GJC_TMUX_COMMAND: "tmux",
+    GJC_TMUX_SESSION: "win-session",
+    GJC_COORDINATOR_SESSION_ID: "win-session",
+    GJC_COORDINATOR_SESSION_STATE_FILE: ${JSON.stringify(stateFile)},
+  }, { platform: "win32" });
+} catch {}
+process.stdout.write(JSON.stringify(captured ?? null));
+`,
+		);
+		const proc = Bun.spawnSync([process.execPath, scriptPath], { cwd: root, env: { HOME: root } });
+		if (proc.exitCode !== 0) throw new Error(proc.stderr.toString());
+		const planned = JSON.parse(proc.stdout.toString()) as string[] | null;
+		expect(planned).not.toBeNull();
+		const inner = planned!.at(-1) ?? "";
+		const encoded = /-EncodedCommand\s+(\S+)/.exec(inner)?.[1];
+		expect(encoded).toBeDefined();
+		const decoded = Buffer.from(encoded!, "base64").toString("utf16le");
+		expect(decoded).toContain(`$env:PATH = '${projectBin}'`);
+		expect(decoded).toContain(`& '${process.execPath}' '${scriptPath}'`);
+		expect(decoded).not.toContain("& 'gjc'");
 	});
 
 	it("drops an ambiguous project dynamic PATH when the shell PATH is absent or empty", async () => {
@@ -324,6 +480,41 @@ describe.skipIf(!tmux || !tmuxCanStart)("the tmux server that a terminal gjc sta
 		const seen = await start(cwd, ["session"]);
 		expect(seen.cwd).toBe(cwd);
 		expect(seen.loaded.PROBE_PROJECT).toBe("a");
+		expect(server().PATH ?? "").not.toContain(projectPath);
+	}, 60_000);
+
+	it("uses the pane PATH fallback when a stale socket file remains but no server is live", async () => {
+		const { env, project, root, server, start } = await setup();
+		const projectPath = path.join(root, "bin");
+		const cwd = await project("a", { PATH: projectPath, PROBE_PROJECT: "a" });
+		delete env.PATH;
+		const uid = process.getuid?.();
+		if (uid === undefined) return;
+		const socketDir = path.join(root, "s", `tmux-${uid}`);
+		await fs.mkdir(socketDir, { recursive: true });
+		await fs.writeFile(path.join(socketDir, "default"), "");
+
+		const seen = await start(cwd, ["session"]);
+		expect(seen.cwd).toBe(cwd);
+		expect(seen.exportedPath).toBe(projectPath);
+		expect(server().PATH ?? "").not.toContain(projectPath);
+	}, 60_000);
+
+	it("starts the pane from the running gjc, not a project-only gjc on PATH", async () => {
+		const { env, project, root, server, start } = await setup();
+		const projectPath = path.join(root, "bin");
+		const marker = path.join(root, "project-gjc-ran");
+		await fs.writeFile(
+			path.join(projectPath, "gjc"),
+			`#!/bin/sh\nprintf ran > '${marker}'\nexec '${process.execPath}' '${PROBE}' "$@"\n`,
+			{ mode: 0o755 },
+		);
+		const cwd = await project("a", { PATH: projectPath, PROBE_PROJECT: "a" });
+		delete env.PATH;
+
+		const seen = await start(cwd, ["session"]);
+		expect(seen.cwd).toBe(cwd);
+		expect(await Bun.file(marker).exists()).toBe(false);
 		expect(server().PATH ?? "").not.toContain(projectPath);
 	}, 60_000);
 	it.each(commands)(
