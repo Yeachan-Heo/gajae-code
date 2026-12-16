@@ -313,7 +313,12 @@ describe("ModelRegistry", () => {
 		});
 	}
 
-	function configuredDiscoveryProvenance(authEvidence: string, endpoint: string, api: Api): string {
+	function configuredDiscoveryProvenance(
+		authEvidence: string,
+		endpoint: string,
+		api: Api,
+		options?: { catalogPolicy?: string },
+	): string {
 		const context = JSON.stringify({
 			authEvidence,
 			endpoint,
@@ -322,6 +327,7 @@ describe("ModelRegistry", () => {
 			api,
 			apiByModelPrefix: [],
 			modelsDevProvider: "",
+			...(options?.catalogPolicy ? { catalogPolicy: options.catalogPolicy } : {}),
 		});
 		return crypto.createHash("sha256").update("gajae:model-discovery-provenance\0").update(context).digest("hex");
 	}
@@ -8546,6 +8552,110 @@ describe("ModelRegistry", () => {
 					stale: false,
 					models: [],
 				});
+			} finally {
+				await registry.dispose();
+			}
+		});
+
+		test("Impact Relay targeted cache-hit refresh evicts models omitted by fresh authoritative caches including empty catalogs", async () => {
+			const provider = "impact-relay";
+			const endpoint = "https://impact-relay.example.com/v1";
+			const droppedId = "relay-cache-evicted";
+			const keptId = "relay-cache-kept";
+			const apiKey = "impact-relay-cache-hit-key";
+			const droppedModel: Model<"openai-completions"> = {
+				id: droppedId,
+				name: droppedId,
+				api: "openai-completions",
+				provider,
+				baseUrl: endpoint,
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 1, output: 2, cacheRead: 0.5, cacheWrite: 0.25 },
+				contextWindow: 128000,
+				maxTokens: 8192,
+			};
+			const keptModel: Model<"openai-completions"> = {
+				...droppedModel,
+				id: keptId,
+				name: keptId,
+				cost: { input: 3, output: 4, cacheRead: 1, cacheWrite: 2 },
+			};
+			authStorage.setRuntimeApiKey(provider, apiKey);
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl: endpoint,
+					api: "openai-completions",
+					discovery: { type: "openai-models-list", catalogFormat: "impact-relay" },
+				},
+			});
+			const provenance = configuredDiscoveryProvenance(
+				authStorage.getProviderEvidenceGeneration(provider, apiKey),
+				endpoint,
+				"openai-completions",
+				{ catalogPolicy: "impact-relay-v1" },
+			);
+			writeModelCache(
+				provider,
+				Date.now(),
+				[droppedModel, keptModel],
+				true,
+				"",
+				cacheDbPath,
+				[droppedId, keptId],
+				provenance,
+			);
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), {
+				automaticRefresh: false,
+			});
+			try {
+				const hasAvailable = (id: string) =>
+					registry.getAvailable().some(model => model.provider === provider && model.id === id);
+				expect(registry.find(provider, droppedId)).toBeDefined();
+				expect(registry.find(provider, keptId)).toBeDefined();
+				expect(hasAvailable(droppedId)).toBe(true);
+				expect(hasAvailable(keptId)).toBe(true);
+
+				let modelsListRequests = 0;
+				using _hook = hookFetch(() => {
+					modelsListRequests++;
+					throw new Error("fresh authoritative cache must not make a models-list request");
+				});
+
+				// Another process publishes a fresh authoritative catalog that omits the dropped model.
+				writeModelCache(provider, Date.now(), [keptModel], true, "", cacheDbPath, [keptId], provenance);
+				await registry.refreshProvider(provider, "online-if-uncached");
+
+				expect(modelsListRequests).toBe(0);
+				expect(registry.getProviderDiscoveryState(provider)).toMatchObject({
+					status: "ok",
+					stale: false,
+					models: [keptId],
+				});
+				expect(registry.find(provider, droppedId)).toBeUndefined();
+				expect(hasAvailable(droppedId)).toBe(false);
+				expect(registry.getAll().some(model => model.provider === provider && model.id === droppedId)).toBe(false);
+				expect(registry.find(provider, keptId)?.cost).toEqual({
+					input: 3,
+					output: 4,
+					cacheRead: 1,
+					cacheWrite: 2,
+				});
+				expect(hasAvailable(keptId)).toBe(true);
+
+				// A fresh authoritative empty catalog evicts the remaining discovered model.
+				writeModelCache(provider, Date.now(), [], true, "", cacheDbPath, [], provenance);
+				await registry.refreshProvider(provider, "online-if-uncached");
+
+				expect(modelsListRequests).toBe(0);
+				expect(registry.getProviderDiscoveryState(provider)).toMatchObject({
+					status: "empty",
+					stale: false,
+					models: [],
+				});
+				expect(registry.find(provider, keptId)).toBeUndefined();
+				expect(hasAvailable(keptId)).toBe(false);
+				expect(registry.getAll().some(model => model.provider === provider && model.id === keptId)).toBe(false);
 			} finally {
 				await registry.dispose();
 			}

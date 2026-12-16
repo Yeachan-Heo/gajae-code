@@ -5095,6 +5095,7 @@ export class ModelRegistry {
 				.filter(result => result.current && result.clearPublishedModelIds !== undefined)
 				.map(result => [result.provider, new Set(result.clearPublishedModelIds ?? [])]),
 		);
+		const authoritativeConfiguredDiscoveryProviders = new Set<string>();
 		for (const provider of selectedDiscoverableProviders) {
 			const evidence = configuredDiscoveryEvidence.get(provider.provider);
 			const discovery = configuredDiscoveries.get(provider.provider);
@@ -5114,6 +5115,7 @@ export class ModelRegistry {
 				((state.status === "ok" && discovery.fetched) ||
 					state.status === "empty" ||
 					(state.status === "ok" && !discovery.fetched));
+			if (authoritativeState) authoritativeConfiguredDiscoveryProviders.add(provider.provider);
 			if (
 				evidence !== undefined &&
 				authoritativeState &&
@@ -5134,11 +5136,12 @@ export class ModelRegistry {
 		}
 		this.#rebuildProviderActivity();
 		// A successful authoritative Impact Relay refresh replaces the provider's
-		// discovered catalog. Previously published discovered rows that disappeared
+		// discovered catalog, including a fresh authoritative cache hit consumed by
+		// online-if-uncached. Previously published discovered rows that disappeared
 		// or lost recognized pricing must stop being selectable (and must not keep
 		// their old cost), while static/configured overrides remain intact.
 		for (const result of currentConfiguredDiscoveryResults) {
-			if (!result.current || !result.fetched) continue;
+			if (!result.current || !authoritativeConfiguredDiscoveryProviders.has(result.provider)) continue;
 			const providerConfig = selectedDiscoverableProviders.find(provider => provider.provider === result.provider);
 			if (providerConfig === undefined) continue;
 			let impactRelay = false;
