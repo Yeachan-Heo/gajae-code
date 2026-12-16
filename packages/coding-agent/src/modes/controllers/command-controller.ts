@@ -1805,7 +1805,13 @@ export class CommandController {
 		const unsubscribe = session.subscribe(
 			event => {
 				// A local tool step also emits turn_end before the assistant replies.
-				if (event.type === "turn_end" && event.message.role === "assistant" && endsAuditReply(event.message))
+				// Live provider-resolved calls carry the in-process marker; local
+				// results ride on turn_end, so pass them to keep local calls open.
+				if (
+					event.type === "turn_end" &&
+					event.message.role === "assistant" &&
+					endsAuditReply(event.message, undefined, new Set(event.toolResults.map(result => result.toolCallId)))
+				)
 					turns++;
 			},
 			{ replayPendingFallbackSwitches: false },

@@ -996,6 +996,161 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 		}
 	});
 
+	const markerlessTimestamp = "2026-01-02T03:04:05.000Z";
+	const markerlessSession = async (
+		name: string,
+		report: string,
+		entries: ReadonlyArray<Record<string, unknown>>,
+	): Promise<SessionManager> => {
+		const sessionFile = path.join(tempDir.path(), `${markerlessTimestamp.replace(/[:.]/g, "-")}_${name}.jsonl`);
+		const records = [
+			{
+				type: "session",
+				version: 5,
+				starredPatchVersion: 1,
+				id: name,
+				timestamp: markerlessTimestamp,
+				cwd: tempDir.path(),
+			},
+			{
+				type: "custom_message",
+				id: "share",
+				parentId: null,
+				timestamp: markerlessTimestamp,
+				customType: "fresh-audit-shared",
+				attribution: "user",
+				display: true,
+				content: renderAuditShare(report, ""),
+			},
+			{
+				type: "custom",
+				id: "cut",
+				parentId: "share",
+				timestamp: markerlessTimestamp,
+				customType: "cut",
+				data: {},
+			},
+			{
+				type: "compaction",
+				id: "compaction",
+				parentId: "cut",
+				timestamp: markerlessTimestamp,
+				summary: "review in progress",
+				firstKeptEntryId: "cut",
+				tokensBefore: 100,
+				preserveData: { freshAuditContext: { entryId: "share", markdown: report } },
+			},
+			...entries,
+		];
+		fs.writeFileSync(sessionFile, `${records.map(record => JSON.stringify(record)).join("\n")}\n`, {
+			mode: 0o600,
+		});
+		return SessionManager.open(sessionFile);
+	};
+
+	const markerlessAssistantEntry = (
+		id: string,
+		parentId: string,
+		opts: { toolCallId?: string; stopReason: StopReason; assistantReplyComplete?: boolean },
+	): Record<string, unknown> => ({
+		type: "message",
+		id,
+		parentId,
+		timestamp: markerlessTimestamp,
+		...(opts.assistantReplyComplete === undefined ? {} : { assistantReplyComplete: opts.assistantReplyComplete }),
+		message: assistant({
+			content: opts.toolCallId
+				? [{ type: "toolCall", id: opts.toolCallId, name: "noop", arguments: {} }]
+				: [{ type: "text", text: "done" }],
+			totalTokens: 500,
+			stopReason: opts.stopReason,
+		}),
+	});
+
+	const markerlessToolResultEntry = (id: string, parentId: string, toolCallId: string): Record<string, unknown> => ({
+		type: "message",
+		id,
+		parentId,
+		timestamp: markerlessTimestamp,
+		message: {
+			role: "toolResult",
+			toolCallId,
+			toolName: "noop",
+			content: [{ type: "text", text: "ok" }],
+			isError: false,
+			timestamp: Date.parse(markerlessTimestamp),
+		},
+	});
+
+	it("keeps a checkpoint across a markerless toolUse call without a result", async () => {
+		const report = "MARKERLESS_TOOL_USE_PENDING_REPORT";
+		const manager = await markerlessSession("tool-use-pending", report, [
+			markerlessAssistantEntry("assistant", "compaction", {
+				toolCallId: "call-tool-use-pending",
+				stopReason: "toolUse",
+			}),
+		]);
+		try {
+			expect(JSON.stringify(manager.buildSessionContext().messages)).toContain(report);
+			expect(auditForNextCut(manager.getBranch())).toEqual({ entryId: "share", markdown: report });
+		} finally {
+			await manager.close();
+		}
+	});
+
+	it("keeps a checkpoint across a local stop-reason tool call with a matching result", async () => {
+		const report = "LOCAL_STOP_TOOL_RESULT_REPORT";
+		const manager = await markerlessSession("local-stop-result", report, [
+			markerlessAssistantEntry("assistant", "compaction", {
+				toolCallId: "call-local-stop",
+				stopReason: "stop",
+				assistantReplyComplete: false,
+			}),
+			markerlessToolResultEntry("result", "assistant", "call-local-stop"),
+		]);
+		try {
+			expect(JSON.stringify(manager.buildSessionContext().messages)).toContain(report);
+			expect(auditForNextCut(manager.getBranch())).toEqual({ entryId: "share", markdown: report });
+		} finally {
+			await manager.close();
+		}
+	});
+
+	it("keeps a checkpoint across a Cursor-like markerless inline tool call and result", async () => {
+		const report = "CURSOR_INLINE_TOOL_RESULT_REPORT";
+		const manager = await markerlessSession("cursor-inline", report, [
+			markerlessAssistantEntry("assistant", "compaction", {
+				toolCallId: "call-cursor-inline",
+				stopReason: "stop",
+			}),
+			markerlessToolResultEntry("result", "assistant", "call-cursor-inline"),
+		]);
+		try {
+			expect(JSON.stringify(manager.buildSessionContext().messages)).toContain(report);
+			expect(auditForNextCut(manager.getBranch())).toEqual({ entryId: "share", markdown: report });
+		} finally {
+			await manager.close();
+		}
+	});
+
+	it("closes a checkpoint after a Cursor-like markerless tool call and final reply", async () => {
+		const report = "CURSOR_INLINE_FINAL_REPORT";
+		const manager = await markerlessSession("cursor-inline-final", report, [
+			markerlessAssistantEntry("assistant", "compaction", {
+				toolCallId: "call-cursor-inline",
+				stopReason: "stop",
+			}),
+			markerlessToolResultEntry("result", "assistant", "call-cursor-inline"),
+			markerlessAssistantEntry("final", "result", { stopReason: "stop" }),
+		]);
+		try {
+			expect(JSON.stringify(manager.buildSessionContext().messages)).not.toContain(report);
+			expect(auditForNextCut(manager.getBranch())).toBeUndefined();
+		} finally {
+			await manager.close();
+		}
+	});
+
 	it("ends shared audit retention at persisted user-attributed custom roots", () => {
 		const manager = SessionManager.inMemory();
 		const report = "USER_CUSTOM_ROOT_REPORT";

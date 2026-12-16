@@ -102,10 +102,15 @@ export function pendingAuditForCompaction(session: AgentSession): AgentMessage |
 	)
 		return;
 	const messages = session.messages;
+	const laterToolResultIds = new Set<string>();
 	for (let i = messages.length - 1; i >= 0; i--) {
 		const message = messages[i];
 		if (isPendingAudit(session, message)) return message;
-		if (endsAuditReply(message) || isAuditBoundaryMessage(message)) return;
+		if (message.role === "toolResult") {
+			laterToolResultIds.add(message.toolCallId);
+			continue;
+		}
+		if (endsAuditReply(message, undefined, laterToolResultIds) || isAuditBoundaryMessage(message)) return;
 	}
 }
 

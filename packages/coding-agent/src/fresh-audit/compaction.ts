@@ -42,7 +42,11 @@ export function isAuditBoundaryMessage(message: AgentMessage): boolean {
 	return message.role === "custom" && message.attribution === "user";
 }
 
-export function endsAuditReply(message: AgentMessage, recordedComplete?: boolean): boolean {
+export function endsAuditReply(
+	message: AgentMessage,
+	recordedComplete: boolean | undefined,
+	laterToolResultIds: ReadonlySet<string>,
+): boolean {
 	if (message.role === "user") return true;
 	if (
 		message.role !== "assistant" ||
@@ -58,17 +62,28 @@ export function endsAuditReply(message: AgentMessage, recordedComplete?: boolean
 	if (toolCalls.length === 0) return true;
 	if (toolCalls.every(block => isProviderResolvedToolCall(block))) return true;
 	// Markerless tool-call entries come from older v5 writers or JSON-round-tripped
-	// provider-resolved calls. Local dispatch is recorded with stopReason "toolUse",
-	// while provider-resolved calls terminate the provider turn with "stop"; that
-	// protocol evidence survives JSON without transferring the in-process marker.
-	return message.stopReason === "stop";
+	// provider-resolved calls. This fallback is a recovery heuristic for legacy
+	// records, not a guaranteed ownership classification: a local call reported
+	// with stopReason stop that crashed before its toolResult is treated terminal.
+	if (message.stopReason === "toolUse") return false;
+	return !message.content.some(
+		block => block?.type === "toolCall" && !isProviderResolvedToolCall(block) && laterToolResultIds.has(block.id),
+	);
 }
 
 /** A resumed tool loop may reach its first cut after the live choice is gone. */
 export function auditForNextCut(entries: readonly SessionEntry[]): CompactedAudit | undefined {
+	const laterToolResultIds = new Set<string>();
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i];
-		if (entry.type === "message" && endsAuditReply(entry.message, entry.assistantReplyComplete)) return;
+		if (entry.type === "message") {
+			if (entry.message.role === "toolResult") {
+				laterToolResultIds.add(entry.message.toolCallId);
+				continue;
+			}
+			if (endsAuditReply(entry.message, entry.assistantReplyComplete, laterToolResultIds)) return;
+			continue;
+		}
 		if (entry.type === "compaction") return readCheckpoint(entry.preserveData?.freshAuditContext);
 		if (entry.type !== "custom_message") continue;
 		if (entry.freshAuditShare !== "framed-v1") {
@@ -108,13 +123,33 @@ export function compactedAudit(entries: readonly SessionEntry[], index: number):
 	if (cut?.type !== "compaction") return;
 	const context = readCheckpoint(cut.preserveData?.freshAuditContext);
 	if (!context) return;
+	const remainingResults = new Map<string, number>();
 	for (let i = index + 1; i < entries.length; i++) {
 		const entry = entries[i];
+		if (entry.type !== "message" || entry.message.role !== "toolResult") continue;
+		const id = entry.message.toolCallId;
+		remainingResults.set(id, (remainingResults.get(id) ?? 0) + 1);
+	}
+	const laterToolResultIds = new Set(remainingResults.keys());
+	for (let i = index + 1; i < entries.length; i++) {
+		const entry = entries[i];
+		if (entry.type === "message" && entry.message.role === "toolResult") {
+			const id = entry.message.toolCallId;
+			const count = (remainingResults.get(id) ?? 1) - 1;
+			if (count <= 0) {
+				remainingResults.delete(id);
+				laterToolResultIds.delete(id);
+			} else {
+				remainingResults.set(id, count);
+			}
+			continue;
+		}
 		if (entry.type === "custom_message") {
 			if (entry.freshAuditShare === "framed-v1") return;
 			if (entry.attribution === "user") return;
 		}
-		if (entry.type === "message" && endsAuditReply(entry.message, entry.assistantReplyComplete)) return;
+		if (entry.type === "message" && endsAuditReply(entry.message, entry.assistantReplyComplete, laterToolResultIds))
+			return;
 	}
 	return context;
 }
