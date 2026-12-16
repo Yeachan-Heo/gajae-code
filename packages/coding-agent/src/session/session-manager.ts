@@ -25236,17 +25236,23 @@ export class SessionManager {
 				throw error;
 			}
 			if (managedInspectionStore) {
+				if (confinement === "resume") {
+					managedInspectionStore.close();
+					throw new Error("Cannot create a confined session by resuming a missing path.");
+				}
 				managedInspectionStore.assertBound();
 				await SessionManagerTestHooks.beforeManagedMissingInit?.(filePath, managedInspectionStorage);
 				managedInspectionStore.assertBound();
+				// The header is published below, so it carries the confined scope and cwd from the start.
 				const manager = new SessionManager(
-					getProjectDir(),
+					missingCwd ?? getProjectDir(),
 					destination.directory,
 					true,
 					owner,
 					storage,
 					destination,
 					true,
+					missingScope,
 				);
 				manager.#sessionMemoryMode = sessionMemoryMode;
 				try {
@@ -25391,16 +25397,19 @@ export class SessionManager {
 		managedInspectionStore = undefined;
 		const inspected = inspectResumeSessionFile(filePath, storage);
 		if ("kind" in inspected) {
-			if (inspected.reason === "missing")
+			if (inspected.reason === "missing") {
+				if (confinement === "resume")
+					throw new Error("Cannot create a confined session by resuming a missing path.");
 				return await SessionManager.#openMissing(
 					filePath,
 					destination,
 					owner,
 					storage,
 					sessionMemoryMode,
-					undefined,
+					missingScope,
 					missingCwd,
 				);
+			}
 			if (inspected.reason === "oversized") throw new SessionTranscriptOversizedError(inspected.size ?? 0);
 			if (inspected.reason === "context_too_large") throw new SessionContextTooLargeError(inspected.size ?? 0);
 			throw new Error(`Could not open session: ${inspected.reason}`);

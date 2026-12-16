@@ -549,6 +549,38 @@ describe("--confine session selection", () => {
 			await fs.rm(dir, { recursive: true, force: true });
 		}
 	});
+	it("creates a missing managed-destination transcript confined at the given cwd, and leaves nothing for a resume", async () => {
+		const base = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-managed-create-")));
+		const root = path.join(base, "root");
+		const childCwd = path.join(root, "child");
+		await fs.mkdir(childCwd, { recursive: true });
+		const destination = SessionManager.managedDestination(root, path.join(base, "agent"));
+		const open = (file: string, confinement: "create" | "resume") =>
+			SessionManager.open(file, destination, undefined, "copy-retain", "shadow", undefined, confinement, childCwd);
+		try {
+			const entriesBefore = fsSync.existsSync(destination.directory) ? await fs.readdir(destination.directory) : [];
+			await expect(open(path.join(destination.directory, "resumed.jsonl"), "resume")).rejects.toThrow(
+				/missing path/,
+			);
+			const entriesAfter = fsSync.existsSync(destination.directory) ? await fs.readdir(destination.directory) : [];
+			expect(entriesAfter).toEqual(entriesBefore);
+
+			const file = path.join(destination.directory, "child.jsonl");
+			const created = await open(file, "create");
+			try {
+				expect(created.isFilesystemConfined()).toBe(true);
+				expect(created.getCwd()).toBe(childCwd);
+				// The managed create publishes its header during the open.
+				const header = JSON.parse((await fs.readFile(file, "utf8")).split(/\r?\n/, 1)[0]!);
+				expect(header).toMatchObject({ filesystemScope: "cwd", version: CONFINED_SESSION_VERSION, cwd: childCwd });
+			} finally {
+				await created.close();
+			}
+		} finally {
+			await fs.rm(base, { recursive: true, force: true });
+		}
+	});
+
 	it("refuses to adopt an unconfined v3 transcript in create mode without migrating or rewriting it", async () => {
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-create-existing-"));
 		const existing = path.join(dir, "existing.jsonl");
