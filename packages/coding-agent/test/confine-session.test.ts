@@ -12,6 +12,7 @@ import {
 	createSessionManager,
 	SessionNotFoundError,
 } from "../src/main";
+import { createAgentSession } from "../src/sdk/session";
 import {
 	buildStoredSessionEntries,
 	CONFINED_SESSION_VERSION,
@@ -19,7 +20,11 @@ import {
 	isSupportedSessionVersion,
 } from "../src/sdk/session-readonly/format";
 import { SESSION_LIST_PREFIX_BYTES } from "../src/sdk/session-readonly/metadata";
-import { sessionMatchesConfinement } from "../src/session/session-confinement";
+import {
+	CONFINEMENT_UNSUPPORTED_ERROR,
+	isConfinementSupported,
+	sessionMatchesConfinement,
+} from "../src/session/session-confinement";
 import { RESUME_TRANSCRIPT_MAX_BYTES, SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
 import { confinedStorageRefusal } from "../src/tools/workspace-confine";
 
@@ -772,6 +777,50 @@ describe("--confine session lifecycle", () => {
 			expect(sameRoot.isFilesystemConfined()).toBe(true);
 		} finally {
 			for (const manager of managers) await manager.close();
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("--confine platform support", () => {
+	it("supports confinement on Unix hosts only", () => {
+		expect(isConfinementSupported("win32")).toBe(false);
+		expect(isConfinementSupported("darwin")).toBe(true);
+		expect(isConfinementSupported("linux")).toBe(true);
+	});
+
+	it("refuses a confined session on Windows at every public entry before writing anything", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-win32-"));
+		const sessions = path.join(dir, "sessions");
+		const platform = Object.getOwnPropertyDescriptor(process, "platform");
+		// Created while the real platform is in effect, as an SDK caller could on a Unix host.
+		const supplied = SessionManager.inMemory(dir);
+		supplied.confineToCwd();
+		try {
+			Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+			expect(() =>
+				SessionManager.create(dir, SessionManager.explicitDestination(sessions), undefined, undefined, true),
+			).toThrow(CONFINEMENT_UNSUPPORTED_ERROR);
+			expect(() => SessionManager.inMemory(dir).confineToCwd()).toThrow(CONFINEMENT_UNSUPPORTED_ERROR);
+			await expect(
+				SessionManager.open(
+					path.join(sessions, "child.jsonl"),
+					SessionManager.explicitDestination(sessions),
+					undefined,
+					undefined,
+					undefined,
+					"exempt",
+					"create",
+					dir,
+				),
+			).rejects.toThrow(CONFINEMENT_UNSUPPORTED_ERROR);
+			await expect(createAgentSession({ cwd: dir, sessionManager: supplied })).rejects.toThrow(
+				CONFINEMENT_UNSUPPORTED_ERROR,
+			);
+			expect(fsSync.existsSync(sessions)).toBe(false);
+		} finally {
+			if (platform) Object.defineProperty(process, "platform", platform);
+			await supplied.close();
 			await fs.rm(dir, { recursive: true, force: true });
 		}
 	});

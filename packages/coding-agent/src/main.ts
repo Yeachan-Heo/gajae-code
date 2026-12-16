@@ -106,7 +106,7 @@ import { probeHeldSessions, resolveSessionOwnership } from "./session/internal/s
 import { SessionMigrationBusyError } from "./session/internal/session-open-errors";
 import { composeOperatorMessage, operatorErrorMessage } from "./session/operator-error-message";
 import { setPrimaryControlSurface } from "./session/primary-control-surface";
-import { sessionMatchesConfinement } from "./session/session-confinement";
+import { isConfinementSupported, sessionMatchesConfinement } from "./session/session-confinement";
 import { checkSessionHandover, handOverSession, type SessionHandoverWaitOptions } from "./session/session-handover";
 import {
 	resolveResumableSession,
@@ -2480,7 +2480,7 @@ export async function runRootCommand(
 	assertMasterLaunchArgs(parsedArgs);
 	// Refuse before any session exists: every confined file tool would fail on this platform.
 	// Checked first, so Windows is not told to drop --worktree for a mode it cannot run at all.
-	if (parsedArgs.confine && process.platform === "win32") {
+	if (parsedArgs.confine && !isConfinementSupported()) {
 		process.stderr.write(`${CONFINE_UNSUPPORTED_PLATFORM_ERROR}\n`);
 		if (!deps.suppressProcessExit) process.exitCode = 1;
 		return;

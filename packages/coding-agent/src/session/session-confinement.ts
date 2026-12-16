@@ -24,6 +24,23 @@ export function parseFilesystemScope(value: unknown): FilesystemScope | undefine
 	return value === "cwd" ? "cwd" : undefined;
 }
 
+/** Confined file access needs descriptor-pinned Unix file operations, which Windows lacks. */
+export function isConfinementSupported(platform: NodeJS.Platform = process.platform): boolean {
+	return platform !== "win32";
+}
+
+export const CONFINEMENT_UNSUPPORTED_ERROR =
+	"Filesystem confinement is not supported on Windows: confined file access needs descriptor-pinned Unix file operations.";
+
+/**
+ * Refuse a confined session where confinement cannot run, before anything is persisted
+ * for it: every confined file operation would fail there, and a transcript written
+ * confined could then only be resumed confined.
+ */
+export function assertConfinementSupported(platform: NodeJS.Platform = process.platform): void {
+	if (!isConfinementSupported(platform)) throw new Error(CONFINEMENT_UNSUPPORTED_ERROR);
+}
+
 /** Keep only sessions whose confinement matches the launch that is resuming. */
 export function sessionMatchesConfinement(session: ScopeCarrier, confined: boolean): boolean {
 	return isConfinedScope(session) === confined;

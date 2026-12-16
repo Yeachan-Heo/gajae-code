@@ -203,6 +203,7 @@ import { AuthBrokerClient, AuthStorage, RemoteAuthCredentialStore } from "../ses
 import { sessionClaimSetOf } from "../session/internal/session-claim-set";
 import { type CustomMessage, convertToLlm } from "../session/messages";
 import { primaryControlSurfaceFor } from "../session/primary-control-surface";
+import { assertConfinementSupported } from "../session/session-confinement";
 import { createReadonlySessionManager, SessionManager, sessionArtifactCapability } from "../session/session-manager";
 import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/session-ownership";
 import { sessionOwnershipModeFor } from "../session/session-ownership-mode";
@@ -1782,6 +1783,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	// Default factory-created managers remain on the existing fresh bootstrap path.
 	const suppliedSessionManager = options.sessionManager;
 	if (suppliedSessionManager) {
+		// A confined manager may come from a resumed transcript rather than a confined create;
+		// either way it is refused where confinement cannot run, before anything is written.
+		if (suppliedSessionManager.isFilesystemConfined()) assertConfinementSupported();
 		// Enforce's refusal comes before the pending rewrite below, the first write to the transcript.
 		// The caller's manager stays the caller's: it holds no claim for a refused session.
 		const suppliedClaims = sessionClaimSetOf(suppliedSessionManager);

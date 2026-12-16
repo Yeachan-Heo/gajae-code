@@ -300,6 +300,7 @@ import {
 	toRecapLineageEntry,
 } from "./recap";
 import {
+	assertConfinementSupported,
 	type FilesystemScope,
 	isConfinedScope,
 	parseFilesystemScope,
@@ -8724,6 +8725,7 @@ export class SessionManager {
 		skipEnsureSessionDir = false,
 		private filesystemScope?: FilesystemScope,
 	) {
+		if (filesystemScope) assertConfinementSupported();
 		this.#ownershipClaims = new SessionClaimSet(persist ? ownership : "exempt", sessionId =>
 			sessionId === this.#sessionId ? this.#sessionFile : undefined,
 		);
@@ -19061,11 +19063,14 @@ export class SessionManager {
 	 * the transcript just to learn its scope.
 	 */
 	#inheritForkScope(sourceHeader: SessionHeader | undefined): void {
-		if (isConfinedScope(sourceHeader)) this.filesystemScope = "cwd";
+		if (!isConfinedScope(sourceHeader)) return;
+		assertConfinementSupported();
+		this.filesystemScope = "cwd";
 	}
 
 	/** Mark a new session as cwd-confined before its header is written. */
 	confineToCwd(): void {
+		assertConfinementSupported();
 		if (this.#sessionFile && this.#flushed) {
 			throw new Error("Cannot confine a session after its transcript has been published.");
 		}
@@ -24798,6 +24803,7 @@ export class SessionManager {
 		// line alone, before admission, migration, hydration, or a breadcrumb write can
 		// touch it.
 		if (confinement !== "none") {
+			assertConfinementSupported();
 			const header = inspectTranscriptHeaderBounded(filePath, storage, BOUNDED_RESUME_TRANSCRIPT_MAX_BYTES, {
 				growing: true,
 			});
