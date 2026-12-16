@@ -4993,7 +4993,14 @@ export class AgentSession {
 	 * this undefined and **MUST NOT** dispose the global instance on teardown.
 	 */
 	readonly #ownedAsyncJobManager: AsyncJobManager | undefined;
-	readonly #awaitedJobs = new AwaitedJobs();
+	// A switch may temporarily load a target while the predecessor's job finishes.
+	readonly #awaitedJobs = new AwaitedJobs(job => {
+		this.#awaitedOwners.set(job, {
+			manager: this.sessionManager,
+			id: this.sessionManager.getSessionId(),
+			file: this.sessionManager.getSessionFile(),
+		});
+	});
 	#activeHeldAwaitedTurn = false;
 	#deferHeldAwaitedResults = false;
 	#awaitedResultPending = false;
@@ -5001,11 +5008,13 @@ export class AgentSession {
 	/** In-process observers of awaited results entering the yield queue; one wrapper per subscription. */
 	readonly #queuedAwaitedResultListeners = new Set<{ listener: () => void }>();
 	#queuedAwaitedResultNoticeScheduled = false;
-	#queuedAwaitedEntries = new WeakMap<object, { manager: SessionManager; id: string; file: string | undefined }>();
+	#awaitedOwners = new WeakMap<AsyncJob, { manager: SessionManager; id: string; file: string | undefined }>();
 	#queuedAwaitedToken = 0;
 	readonly #isQueuedAwaitedEntry = (entry: unknown): boolean => {
 		if (!entry || typeof entry !== "object") return false;
-		const owner = this.#queuedAwaitedEntries.get(entry);
+		const job = (entry as { job?: AsyncJob }).job;
+		if (!job) return false;
+		const owner = this.#awaitedOwners.get(job);
 		return (
 			owner?.manager === this.sessionManager &&
 			owner.id === this.sessionManager.getSessionId() &&
@@ -9257,7 +9266,7 @@ export class AgentSession {
 		// and its parked ingress at adoption, even for sessions without an agent id.
 		this.#awaitedJobs.clear();
 		// Old rows can survive until asynchronous handoff cleanup finishes.
-		this.#queuedAwaitedEntries = new WeakMap();
+		this.#awaitedOwners = new WeakMap();
 		this.#awaitedResultGeneration++;
 		this.#awaitedResultPending = false;
 		this.#deferHeldAwaitedResults = false;
@@ -9296,13 +9305,6 @@ export class AgentSession {
 	}
 
 	async #deliverAwaitedJobs(): Promise<void> {
-		// Formatting may straddle adoption. The manager exposes a committed successor before
-		// asynchronous retirement finishes. A rollback restores the original id and file.
-		const ownerIdentity = {
-			manager: this.sessionManager,
-			id: this.sessionManager.getSessionId(),
-			file: this.sessionManager.getSessionFile(),
-		};
 		const delivered = await this.#awaitedJobs.deliver(async (jobs, isCurrent) => {
 			const endpointId = this.#ownedAsyncJobManager && AsyncJobManager.endpointIdOf(this.#ownedAsyncJobManager);
 			const fallbackBytes = Math.floor((64 * 1024) / jobs.length);
@@ -9347,7 +9349,6 @@ export class AgentSession {
 			this.#awaitedResultPending = true;
 			for (const entry of entries) {
 				this.#ownedAsyncJobManager?.retainDeliveryClaim(entry.job);
-				this.#queuedAwaitedEntries.set(entry, ownerIdentity);
 				this.yieldQueue.enqueue("async-result", entry);
 			}
 		});

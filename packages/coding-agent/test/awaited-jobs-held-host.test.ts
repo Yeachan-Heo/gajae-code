@@ -281,6 +281,30 @@ test("failed handoff after adoption republishes only the restored writer's queue
 	}
 }, 10_000);
 
+test("an outcome finishing while a target is staged belongs to the enrolling writer", async () => {
+	const h = await awaitedJobSession();
+	const manager = h.session.sessionManager;
+	try {
+		await h.session.prompt("launch");
+		await h.session.abort();
+		const staged = vi.spyOn(manager, "getSessionId").mockReturnValue("staged-target");
+		try {
+			h.complete();
+			await h.job().promise;
+			for (let i = 0; i < 500 && !h.session.yieldQueue.has("async-result"); i++) await Bun.sleep(1);
+			expect(h.session.yieldQueue.has("async-result")).toBe(true);
+			expect(h.session.queuedAwaitedResultGeneration).toBeUndefined();
+		} finally {
+			staged.mockRestore();
+		}
+		expect(h.session.queuedAwaitedResultGeneration).toBeTypeOf("number");
+		await h.session.abort();
+		expect(h.session.queuedAwaitedResultGeneration).toBeUndefined();
+	} finally {
+		await h.dispose();
+	}
+}, 10_000);
+
 test("a committed successor cannot observe a predecessor batch while retirement is pending", async () => {
 	const h = await awaitedJobSession();
 	const manager = h.session.sessionManager;
