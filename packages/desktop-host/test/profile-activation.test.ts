@@ -35,11 +35,17 @@ async function fixture() {
 					apiKey: "fixture-only",
 					models: [
 						{ id: "base", name: "Base", reasoning: false, input: ["text"], contextWindow: 4096, maxTokens: 512 },
+						{ id: "alt", name: "Alt", reasoning: false, input: ["text"], contextWindow: 4096, maxTokens: 512 },
 					],
 				},
 			},
 			profiles: {
 				desk: { display_name: "Desk", required_providers: ["fixture"], model_mapping: { default: "fixture/base" } },
+				field: {
+					display_name: "Field",
+					required_providers: ["fixture"],
+					model_mapping: { default: "fixture/alt" },
+				},
 			},
 		}),
 	);
@@ -68,7 +74,7 @@ async function fixture() {
 		// Preserve actual registry parsing while forbidding provider network discovery.
 		return original.call(this, "offline", credentialSessionId);
 	});
-	const create = async () => {
+	const create = async (overrides: Partial<Parameters<typeof createEmbeddedAgentSession>[0]> = {}) => {
 		const resource = await createEmbeddedAgentSession({
 			cwd,
 			agentDir,
@@ -89,6 +95,7 @@ async function fixture() {
 			toolNames: [],
 			notificationHostModeSupported: false,
 			sdkHostModeSupported: false,
+			...overrides,
 		});
 		resources.push(resource);
 		return resource;
@@ -149,6 +156,67 @@ describe("public SDK embedding initialization", () => {
 		expect(f.strategies).not.toContain("online");
 		expect(result.session.getActiveModelProfile()).toBe("desk");
 		expect(result.modelProfileWarning).toBeUndefined();
+	});
+
+	describe("reopening a managed transcript after the global default profile changed", () => {
+		// Host-shaped construction: managed storage, eager factory profile activation.
+		const open = (f: Awaited<ReturnType<typeof fixture>>, file?: string, overrides = {}) =>
+			f.create({
+				storage: { managed: true, ...(file ? { file } : {}) },
+				deferModelProfileActivation: false,
+				...overrides,
+			});
+		const saveAndClose = async (resource: EmbeddedAgentSessionResult): Promise<string> => {
+			const manager = resource.session.sessionManager;
+			manager.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
+			await manager.ensureOnDisk();
+			await manager.flush();
+			const file = manager.getSessionFile()!;
+			await resource.session.dispose();
+			await resource.releaseResources();
+			return file;
+		};
+		const writeConfig = (f: Awaited<ReturnType<typeof fixture>>, profile: string, extra = "") =>
+			Bun.write(
+				path.join(f.agentDir, "config.yml"),
+				`startup:\n  networkPrewarm: false\nmodelProfile:\n  default: ${profile}\n${extra}`,
+			);
+
+		test("keeps the transcript's restored profile and model", async () => {
+			const f = await fixture();
+			await writeConfig(f, "desk");
+			const first = await open(f);
+			expect(first.session.getActiveModelProfile()).toBe("desk");
+			expect(first.session.model?.id).toBe("base");
+			const file = await saveAndClose(first);
+
+			await writeConfig(f, "field");
+			const reopened = await open(f, file);
+			expect(reopened.session.model?.id).toBe("base");
+			expect(reopened.session.getActiveModelProfile()).toBe("desk");
+			expect(reopened.modelProfileWarning).toBeUndefined();
+		});
+
+		test("adopts the current default profile when resume uses the current default", async () => {
+			const f = await fixture();
+			await writeConfig(f, "desk");
+			const file = await saveAndClose(await open(f));
+
+			await writeConfig(f, "field", "session:\n  resumeModelBehavior: useCurrentDefault\n");
+			const reopened = await open(f, file);
+			expect(reopened.session.model?.id).toBe("alt");
+			expect(reopened.session.getActiveModelProfile()).toBe("field");
+		});
+
+		test("an explicit startup model wins over the global default profile", async () => {
+			const f = await fixture();
+			await writeConfig(f, "desk");
+			const file = await saveAndClose(await open(f));
+
+			const reopened = await open(f, file, { modelPattern: "fixture/alt" });
+			expect(reopened.session.model?.id).toBe("alt");
+			expect(reopened.session.getActiveModelProfile()).not.toBe("desk");
+		});
 	});
 
 	test("persisted role selectors missing from the offline catalog request SDK discovery", async () => {

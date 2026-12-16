@@ -315,6 +315,22 @@ export async function createEmbeddedAgentSession(
 		};
 		// The factory reads the surface from the options object it is given.
 		if (primaryControlSurface) setPrimaryControlSurface(factoryOptions, primaryControlSurface);
+		// Mirror the factory's restore inputs before it runs: a reopened transcript with a saved
+		// default model/chain keeps it (and any persisted profile) unless resume asks for the current default.
+		const savedContext =
+			!controlOnly &&
+			settings.get("modelProfile.default") &&
+			settings.get("session.resumeModelBehavior") !== "useCurrentDefault"
+				? manager.buildSessionContext()
+				: undefined;
+		const restoresSavedDefault = Boolean(
+			savedContext?.configuredModelChains.default?.entries?.length || savedContext?.models.default,
+		);
+		// Explicit startup models and inherited profiles are factory decisions the global default must not replace.
+		const startupOwnsModel =
+			sessionOptions.model !== undefined ||
+			sessionOptions.modelPattern !== undefined ||
+			sessionOptions.activeModelProfile !== undefined;
 		result = await createSession(factoryOptions);
 		const created = result;
 		let revisionIdentity = manager.getSessionIdentityGeneration();
@@ -327,7 +343,7 @@ export async function createEmbeddedAgentSession(
 			created.session.setSlashCommands(await loadSlashCommands({ cwd: options.cwd }));
 		let modelProfileWarning: string | undefined;
 		const defaultProfile = settings.get("modelProfile.default");
-		if (!controlOnly && defaultProfile) {
+		if (!controlOnly && defaultProfile && !restoresSavedDefault && !startupOwnsModel) {
 			const controls = createSdkPreferenceControls(created.session);
 			try {
 				const outcome = await controls.selectProfile({ name: defaultProfile, scope: "session" });
