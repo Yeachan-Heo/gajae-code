@@ -312,11 +312,37 @@ describe("--confine shell sandbox", () => {
 			{ home: "/c/home", tmp: "/c/tmp" },
 			{},
 			{ PATH: `/Users/u/.bun/bin:/opt/homebrew/bin:${root}/bin:/usr/bin`, AWS_SECRET_ACCESS_KEY: "x", LANG: "C" },
+			"",
 		);
 		expect(env.PATH).toBe(`/opt/homebrew/bin:${path.resolve(root)}/bin:/usr/bin`);
 		expect(env.AWS_SECRET_ACCESS_KEY).toBeUndefined();
 		expect(env.LANG).toBe("C");
 		expect(env.GIT_CONFIG_NOSYSTEM).toBe("1");
+	});
+	it("lists the selected developer tools ahead of their /usr/bin shims, and only when the sandbox can read them", () => {
+		const root = path.join(os.tmpdir(), "confine-path");
+		const container = { home: "/c/home", tmp: "/c/tmp" };
+		const developerBin = "/Library/Developer/CommandLineTools/usr/bin";
+		const pathWith = (hostPath: string | undefined, bin: string) =>
+			confinedShellEnv(root, container, {}, { PATH: hostPath }, bin).PATH;
+		expect(pathWith("/opt/homebrew/bin:/usr/bin:/bin", developerBin)).toBe(
+			`/opt/homebrew/bin:${developerBin}:/usr/bin:/bin`,
+		);
+		expect(pathWith(undefined, developerBin)).toBe(`${developerBin}:/usr/bin:/bin:/usr/sbin:/sbin`);
+		expect(pathWith("/bin", developerBin)).toBe(`/bin:${developerBin}`);
+		expect(pathWith("/usr/bin", "/Users/u/Developer/usr/bin")).toBe("/usr/bin");
+	});
+	it("lets the sandbox read the developer-tool cache but never write it, and closes terminal devices", () => {
+		const root = path.join(os.tmpdir(), "confine-profile");
+		const profile = confineSandboxProfile(root, confinedShellContainer(root));
+		expect(profile).toContain('(allow file-read* (regex #"^/private/var/folders/[^/]+/[^/]+/T/xcrun_db$"))');
+		expect(profile).not.toMatch(/file-write\*[^\n]*xcrun_db/);
+		expect(profile).not.toContain("(allow pseudo-tty)");
+		const lines = profile.split("\n");
+		const terminalDeny = lines.findIndex(line => line.startsWith("(deny") && line.includes("ttys"));
+		const devRead = lines.indexOf('(allow file-read* (subpath "/dev"))');
+		expect(terminalDeny).toBeGreaterThan(devRead);
+		expect(lines.some(line => line.startsWith("(allow") && line.includes("ttys"))).toBe(false);
 	});
 	it("refuses an interactive PTY command before any shell or startup file runs", async () => {
 		const parent = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-pty-")));

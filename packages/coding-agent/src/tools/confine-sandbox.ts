@@ -165,11 +165,15 @@ export function confineSandboxProfile(root: string, container: ConfinedShellCont
 		...[...new Set(writable.flatMap(ancestorsOf))].map(dir => `(allow file-read-metadata (literal ${quote(dir)}))`),
 		// Character devices that hold no data.
 		'(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (literal "/dev/stdout") (literal "/dev/stderr") (subpath "/dev/fd"))',
-		"(allow pseudo-tty)",
-		'(allow file-read* file-write* file-ioctl (literal "/dev/ptmx") (regex #"^/dev/ttys[0-9]+$"))',
-		// The /usr/bin developer-tool shims (git, cc, make) cache their lookup in the
-		// per-user temp directory and print an error on every call when they cannot.
-		'(allow file-read* file-write* (regex #"^/private/var/folders/[^/]+/[^/]+/T/xcrun_db"))',
+		// Terminals stay closed, though `/dev` is readable: the user's other terminal
+		// sessions are their own `ttys` devices, and reading one would take its input.
+		// Interactive PTY commands are refused before the sandbox starts.
+		TERMINAL_DEVICE_DENY,
+		// The /usr/bin developer-tool shims (git, cc, make) look their tool up in a cache
+		// in the host's per-user temp directory. The sandbox may read that cache but never
+		// write it: unsandboxed shims, the user's own terminal included, trust what it
+		// says to run. The confined PATH lists the developer tools directly instead.
+		'(allow file-read* (regex #"^/private/var/folders/[^/]+/[^/]+/T/xcrun_db$"))',
 	].join("\n");
 }
 
@@ -188,6 +192,14 @@ const GJC_CONTROL_WRITE_DENY = '(deny file-write* (regex #"/[.][Gg][Jj][Cc](/|$)
  * not create, change, or replace one at any depth; matched without case, as above.
  */
 const BUN_CONFIG_WRITE_DENY = '(deny file-write* (regex #"/[Bb][Uu][Nn][Ff][Ii][Gg][.][Tt][Oo][Mm][Ll](/|$)"))';
+
+/**
+ * Every terminal device: the pseudo-terminal master, its `ttys` replicas (each a
+ * terminal session of the user's), and the legacy BSD pairs. Only the opening process's
+ * own controlling terminal, `/dev/tty`, stays open.
+ */
+const TERMINAL_DEVICE_DENY =
+	'(deny file-read* file-write* file-ioctl (literal "/dev/ptmx") (regex #"^/dev/(ttys[0-9]+|tty[p-w][0-9a-f]|pty[p-w][0-9a-f])$"))';
 
 /** Ignore files a walker reads above its start directory; only these names are opened there. */
 const ANCESTOR_IGNORE_FILES = [".gitignore", ".ignore", ".rgignore", ".git", ".git/info/exclude"] as const;
@@ -297,21 +309,23 @@ const HOST_ENV_PASSTHROUGH = /^(?:LANG|LC_[A-Z]+|TERM|COLORTERM|TZ|USER|LOGNAME)
 
 /**
  * The environment of a confined command: nothing inherited from the gjc process except
- * locale and terminal names, `PATH` reduced to directories the sandbox can read, the
- * container home and temp directory, and `commandEnv` (gjc's per-command variables and
- * the caller's explicit `env`). Host credentials in the gjc environment never reach it.
+ * locale and terminal names, `PATH` reduced to directories the sandbox can read (with
+ * the selected developer tools listed ahead of their `/usr/bin` shims), the container
+ * home and temp directory, and `commandEnv` (gjc's per-command variables and the
+ * caller's explicit `env`). Host credentials in the gjc environment never reach it.
  */
 export function confinedShellEnv(
 	root: string,
 	container: ConfinedShellContainer,
 	commandEnv: Readonly<Record<string, string | undefined>> = {},
 	hostEnv: Readonly<Record<string, string | undefined>> = process.env,
+	developerBin: string | undefined = selectedDeveloperToolsBin(),
 ): Record<string, string> {
 	const env: Record<string, string> = {};
 	for (const [key, value] of Object.entries(hostEnv)) {
 		if (value !== undefined && HOST_ENV_PASSTHROUGH.test(key)) env[key] = value;
 	}
-	env.PATH = confinedPath(root, hostEnv.PATH);
+	env.PATH = confinedPath(root, hostEnv.PATH, developerBin);
 	env.HOME = container.home;
 	env.TMPDIR = `${container.tmp}/`;
 	env.SHELL = "/bin/sh";
@@ -324,13 +338,40 @@ export function confinedShellEnv(
 	return env;
 }
 
-function confinedPath(root: string, hostPath: string | undefined): string {
-	const readable = [...SYSTEM_READ_SUBPATHS, path.resolve(root)];
-	const entries = (hostPath ?? "")
-		.split(":")
-		.filter(entry => entry && readable.some(dir => entry === dir || entry.startsWith(`${dir}/`)));
-	const kept = [...new Set(entries)];
-	return kept.length > 0 ? kept.join(":") : "/usr/bin:/bin:/usr/sbin:/sbin";
+const DEFAULT_CONFINED_PATH = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] as const;
+
+function isSandboxReadable(root: string, entry: string): boolean {
+	return [...SYSTEM_READ_SUBPATHS, path.resolve(root)].some(dir => entry === dir || entry.startsWith(`${dir}/`));
+}
+
+function confinedPath(root: string, hostPath: string | undefined, developerBin: string | undefined): string {
+	const entries = (hostPath ?? "").split(":").filter(entry => entry && isSandboxReadable(root, entry));
+	const kept = entries.length > 0 ? [...new Set(entries)] : [...DEFAULT_CONFINED_PATH];
+	// The `/usr/bin` shims of the developer tools resolve them through a cache the sandbox
+	// may not write; listing the selected tools first runs them without the shim.
+	if (developerBin && isSandboxReadable(root, developerBin) && !kept.includes(developerBin)) {
+		const shims = kept.indexOf("/usr/bin");
+		kept.splice(shims < 0 ? kept.length : shims, 0, developerBin);
+	}
+	return kept.join(":");
+}
+
+/** Root-owned link to the developer directory `xcode-select` chose. */
+const XCODE_SELECT_LINK = "/private/var/db/xcode_select_link";
+
+/**
+ * The selected developer directory's `usr/bin` (Command Line Tools or Xcode), read from
+ * the root-owned `xcode-select` link rather than the environment, or `undefined` when
+ * none is installed or this is not macOS.
+ */
+export function selectedDeveloperToolsBin(): string | undefined {
+	if (process.platform !== "darwin") return undefined;
+	try {
+		const bin = path.join(fs.realpathSync(XCODE_SELECT_LINK), "usr", "bin");
+		return fs.statSync(bin).isDirectory() ? bin : undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 const TRUSTED_SANDBOX_EXEC = "/usr/bin/sandbox-exec";
