@@ -513,7 +513,7 @@ export class ManagedTaskPersistence {
 		session.registerManagedTranscriptRelocationResolver(this.#getArtifacts);
 		return session;
 	}
-	async openStagedSession(attemptId = this.#taskId, filesystemScope?: "cwd"): Promise<SessionManager> {
+	async openStagedSession(cwd: string, attemptId = this.#taskId, filesystemScope?: "cwd"): Promise<SessionManager> {
 		const store = this.#artifacts.getManagedStore();
 		if (!store) throw new Error("Managed task persistence authority is unavailable");
 		this.#artifacts.assertManagedBinding();
@@ -525,6 +525,7 @@ export class ManagedTaskPersistence {
 			undefined,
 			attemptId,
 			filesystemScope,
+			cwd,
 		);
 		const stagedArtifacts = this.#artifacts.createAttemptStaging(attemptId);
 		session.adoptArtifactManager(stagedArtifacts, this.#artifacts);
@@ -2101,6 +2102,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 					? options.managedPersistence
 						? await awaitAbortable(
 								options.managedPersistence.openStagedSession(
+									childCwd,
 									options.autoroutingAttemptId ?? id,
 									options.parentFilesystemRoot ? "cwd" : undefined,
 								),
@@ -2112,6 +2114,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 										undefined,
 										options.autoroutingAttemptId ?? id,
 										options.parentFilesystemRoot ? "cwd" : undefined,
+										childCwd,
 									),
 								)
 							: SessionManager.inMemory(worktree ?? cwd)

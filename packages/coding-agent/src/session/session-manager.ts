@@ -24322,13 +24322,15 @@ export class SessionManager {
 	/**
 	 * Open an unpublished candidate transcript below the reserved staging directory.
 	 * `filesystemScope` is set before the staged header is written; confinement
-	 * cannot be added once the candidate transcript exists.
+	 * cannot be added once the candidate transcript exists. `cwd` is the candidate's
+	 * session root, which a confined candidate is confined to.
 	 */
 	static async openStaged(
 		finalSessionFile: string,
 		storage: SessionStorage = new FileSessionStorage(),
 		attemptId: string = crypto.randomUUID(),
 		filesystemScope?: FilesystemScope,
+		cwd: string = getProjectDir(),
 	): Promise<SessionManager> {
 		assertSafeStagedAttemptId(attemptId);
 
@@ -24343,7 +24345,7 @@ export class SessionManager {
 			throw new Error("Staged session path collides with final transcript");
 
 		const manager = new SessionManager(
-			getProjectDir(),
+			cwd,
 			stagingDir,
 			true,
 			// Subagent children claim nothing yet (single-owner design §13 L2: per-child claims deferred).
@@ -24388,6 +24390,7 @@ export class SessionManager {
 		storage: SessionStorage = new FileSessionStorage(),
 		attemptId: string = crypto.randomUUID(),
 		filesystemScope?: FilesystemScope,
+		cwd: string = getProjectDir(),
 	): Promise<SessionManager> {
 		assertSafeStagedAttemptId(attemptId);
 
@@ -24405,7 +24408,7 @@ export class SessionManager {
 			throw new Error("Staged session path collides with final transcript");
 		const stagedDestination = SessionManager.nestedManagedDestination(stagingStore, stagedDir);
 		const manager = new SessionManager(
-			getProjectDir(),
+			cwd,
 			stagedDir,
 			true,
 			// Subagent children claim nothing yet (single-owner design §13 L2: per-child claims deferred).
@@ -24452,6 +24455,7 @@ export class SessionManager {
 		storage: SessionStorage = new FileSessionStorage(),
 		attemptId: string = crypto.randomUUID(),
 		filesystemScope?: FilesystemScope,
+		cwd: string = getProjectDir(),
 	): Promise<SessionManager> {
 		return SessionManager.stagedNestedManaged(
 			finalSessionFile,
@@ -24460,6 +24464,7 @@ export class SessionManager {
 			storage,
 			attemptId,
 			filesystemScope,
+			cwd,
 		);
 	}
 
