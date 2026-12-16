@@ -979,15 +979,16 @@ interface SummaryRequestBudgets {
 }
 
 /**
- * Output and input budgets for a summary request, computed together so a small window still has room
- * for the history it summarizes.
+ * Output and input budgets for a summary request, computed together so both normal windows with large
+ * variable prompt content and small windows retain room for the history they summarize.
  *
  * Output tokens are `requested`, but never more than half of what the window leaves after the prompt
- * overhead. On the normal path the conservative overhead is used; on a small window that would leave
- * no positive input budget, both budgets fall back to the measured prompt size. A non-positive output
- * cap would reach `completeSimple` as an unspecified cap and expand to the model's full default max
- * tokens, overflowing a strict context-limited provider. When no positive output and input budget can
- * fit beside the prompt, return `undefined` so the caller fails before dispatch.
+ * overhead. On the normal path the larger of the conservative overhead and the safety-margined measured
+ * prompt size is used; on a small window where the conservative overhead leaves no room, both budgets
+ * fall back to the safety-margined measured prompt size. A non-positive output cap would reach
+ * `completeSimple` as an unspecified cap and expand to the model's full default max tokens, overflowing
+ * a strict context-limited provider. When no positive output and input budget can fit beside the prompt,
+ * return `undefined` so the caller fails before dispatch.
  */
 function summaryRequestBudgets(
 	model: Model,
@@ -1000,23 +1001,44 @@ function summaryRequestBudgets(
 		return { maxTokens: requestedTokens, inputBudgetTokens: undefined };
 	}
 
-	const windowCap = Math.floor((contextWindow - SUMMARY_PROMPT_OVERHEAD_TOKENS) / 2);
+	const measuredOverheadTokens = Math.ceil(minimumPromptTokens / SUMMARY_INPUT_SAFETY_FACTOR);
+	const normalOverheadTokens = Math.max(SUMMARY_PROMPT_OVERHEAD_TOKENS, measuredOverheadTokens);
+	const windowCap = Math.floor((contextWindow - normalOverheadTokens) / 2);
 	if (windowCap >= 1) {
 		const maxTokens = Math.min(requestedTokens, windowCap);
 		const inputBudgetTokens = Math.floor(
-			(contextWindow - maxTokens - SUMMARY_PROMPT_OVERHEAD_TOKENS) * SUMMARY_INPUT_SAFETY_FACTOR,
+			(contextWindow - maxTokens - normalOverheadTokens) * SUMMARY_INPUT_SAFETY_FACTOR,
 		);
 		if (inputBudgetTokens >= 1) return { maxTokens, inputBudgetTokens };
 	}
 
-	const availableTokens = contextWindow - minimumPromptTokens;
+	const availableTokens = contextWindow - measuredOverheadTokens;
 	if (availableTokens < 2) return undefined;
 	const maxTokens = Math.min(requestedTokens, Math.max(1, Math.floor(availableTokens / 2)));
 	const inputBudgetTokens = Math.floor(
-		(contextWindow - maxTokens - minimumPromptTokens) * SUMMARY_INPUT_SAFETY_FACTOR,
+		(contextWindow - maxTokens - measuredOverheadTokens) * SUMMARY_INPUT_SAFETY_FACTOR,
 	);
 	if (inputBudgetTokens < 1) return undefined;
 	return { maxTokens, inputBudgetTokens };
+}
+
+/**
+ * Final safety guard before dispatch: verify the fully assembled summarization request
+ * (system prompt + prompt text with safety margin + output cap) fits the model context window.
+ */
+function assertAssembledSummaryFitsContextWindow(
+	model: Model,
+	promptText: string,
+	maxTokens: number,
+	failurePrefix: string,
+): void {
+	const contextWindow = model.contextWindow;
+	if (!Number.isFinite(contextWindow) || contextWindow <= 0) return;
+	const estimatedInputTokens = estimateTextTokensHeuristic([SUMMARIZATION_SYSTEM_PROMPT, promptText]);
+	const budgetedInputTokens = Math.ceil(estimatedInputTokens / SUMMARY_INPUT_SAFETY_FACTOR);
+	if (budgetedInputTokens + maxTokens > contextWindow) {
+		throw new Error(`${failurePrefix}: assembled summary request exceeds model context window ${contextWindow}`);
+	}
 }
 
 /**
@@ -1251,12 +1273,14 @@ export async function generateSummary(
 	// Serialize conversation to text so model doesn't try to continue it
 	// Convert to LLM messages first (handles custom app messages when caller provides a transformer).
 	const llmMessages = (options?.convertToLlm ?? convertToLlm)(currentMessages);
-	const serializedConversation = serializeConversation(llmMessages);
+	const serializedConversation = escapeSummaryFenceClosers(serializeConversation(llmMessages));
 	// The stored summary stays unchanged; only this outbound copy is converted.
 	// A summary stored before issue #8204 can carry copied thinking parts; they
 	// leave the outbound copy first.
 	let outboundPreviousSummary = previousSummary
-		? outboundSummaryText(stripLegacyThinkingParts(previousSummary), options?.convertToLlm ?? convertToLlm)
+		? escapeSummaryFenceClosers(
+				outboundSummaryText(stripLegacyThinkingParts(previousSummary), options?.convertToLlm ?? convertToLlm),
+			)
 		: undefined;
 	// The conversation and the previous summary share one input budget. The summary gets at most half,
 	// so an oversized one (a summary stacked by older split-turn compactions) is cut instead of crowding
@@ -1299,6 +1323,7 @@ export async function generateSummary(
 	}
 	promptText += formatAdditionalContext(options?.extraContext);
 	promptText += basePrompt;
+	assertAssembledSummaryFitsContextWindow(model, promptText, maxTokens, "Summarization failed");
 
 	const summarizationMessages = [
 		{
@@ -2018,7 +2043,7 @@ async function generateTurnPrefixSummary(
 	const { maxTokens, inputBudgetTokens } = budgets;
 
 	const llmMessages = (options?.convertToLlm ?? convertToLlm)(messages);
-	const serializedConversation = serializeConversation(llmMessages);
+	const serializedConversation = escapeSummaryFenceClosers(serializeConversation(llmMessages));
 	const boundedConversation =
 		inputBudgetTokens === undefined
 			? serializedConversation
@@ -2034,6 +2059,7 @@ async function generateTurnPrefixSummary(
 	}
 	const conversationText = frameSummaryConversationAfterClip(boundedConversation);
 	const promptText = `<conversation>\n${conversationText}\n</conversation>\n\n${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
+	assertAssembledSummaryFitsContextWindow(model, promptText, maxTokens, "Turn prefix summarization failed");
 	const summarizationMessages = [
 		{
 			role: "user" as const,

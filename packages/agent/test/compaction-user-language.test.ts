@@ -4,12 +4,13 @@ import * as ai from "@gajae-code/ai";
 import {
 	compact,
 	DEFAULT_COMPACTION_SETTINGS,
+	estimateTextTokensHeuristic,
 	generateSummary,
 	prepareCompaction,
 	renderHandoffPrompt,
 } from "../src/compaction/compaction";
 import type { CompactionEntry, SessionEntry, SessionMessageEntry } from "../src/compaction/entries";
-import { createFileOps } from "../src/compaction/utils";
+import { createFileOps, SUMMARIZATION_SYSTEM_PROMPT } from "../src/compaction/utils";
 import type { AgentMessage } from "../src/types";
 
 // A summary replaces the user's own messages with model-written English, so the
@@ -384,5 +385,78 @@ describe("compaction summaries record the user's language", () => {
 			expect(goalAt).toBeGreaterThanOrEqual(0);
 			expect(format.indexOf("- User language:")).toBeGreaterThan(goalAt);
 		}
+	});
+
+	it("bounds a no-history split-turn update within a normal window when focus instructions are large", async () => {
+		const requests: Array<{ context: Context; maxTokens?: number }> = [];
+		const folded = "## Goal\nFix the build\n\n## Constraints & Preferences\n- User language: Korean";
+		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context, options) => {
+			requests.push({ context: context as Context, maxTokens: (options as { maxTokens?: number })?.maxTokens });
+			return makeAssistantMessage(folded);
+		});
+		const previousSummary = [
+			"## Goal\nFix the build",
+			"p".repeat(30_000),
+			"## Constraints & Preferences\n- User language: Korean",
+			"q".repeat(30_000),
+			"## Progress\n- Latest step",
+		].join("\n\n");
+		const largeFocus = `Focus on auth edge cases. ${"f".repeat(20_000)}`;
+
+		const result = await compact(
+			{
+				firstKeptEntryId: "kept-1",
+				messagesToSummarize: [],
+				turnPrefixMessages: [makeAssistantMessage("Running the test suite now.")],
+				recentMessages: [],
+				isSplitTurn: true,
+				tokensBefore: 10,
+				previousSummary,
+				fileOps: createFileOps(),
+				settings: { ...DEFAULT_COMPACTION_SETTINGS, reserveTokens: 16_384, remoteEnabled: false },
+				tokenCorrection: { ratio: 1, keepRecentTokensCorrected: 1 },
+			},
+			{ ...MODEL, contextWindow: 16_384 },
+			"test-key",
+			largeFocus,
+		);
+
+		expect(result.summary).toBe(folded);
+		expect(requests).toHaveLength(1);
+		const { context, maxTokens } = requests[0];
+		const prompt = promptText(context);
+		expect(maxTokens).toBeGreaterThan(0);
+		expect(maxTokens).toBeLessThan((16_384 - 4_096) / 2);
+		expect(prompt).toContain("- User language: Korean");
+		expect(prompt).toContain("Running the test suite now.");
+		expect(prompt).toContain("Focus on auth edge cases.");
+		expect(
+			Math.ceil(estimateTextTokensHeuristic([SUMMARIZATION_SYSTEM_PROMPT, prompt]) / 0.6) + (maxTokens ?? 0),
+		).toBeLessThanOrEqual(16_384);
+	});
+
+	it("refuses a no-history split-turn update before dispatch when focus instructions or extra context cannot fit", async () => {
+		const complete = vi.spyOn(ai, "completeSimple").mockResolvedValue(makeAssistantMessage("summary text"));
+		const preparation = {
+			firstKeptEntryId: "kept-1",
+			messagesToSummarize: [],
+			turnPrefixMessages: [makeAssistantMessage("Running the test suite now.")],
+			recentMessages: [],
+			isSplitTurn: true,
+			tokensBefore: 10,
+			previousSummary: "## Goal\nFix the build\n\n## Constraints & Preferences\n- User language: Korean",
+			fileOps: createFileOps(),
+			settings: { ...DEFAULT_COMPACTION_SETTINGS, reserveTokens: 16_384, remoteEnabled: false },
+			tokenCorrection: { ratio: 1, keepRecentTokensCorrected: 1 },
+		};
+		const windowModel: Model = { ...MODEL, contextWindow: 16_384 };
+
+		await expect(compact(preparation, windowModel, "test-key", "f".repeat(42_000))).rejects.toThrow(
+			"cannot fit the summary prompt and output",
+		);
+		await expect(
+			compact(preparation, windowModel, "test-key", undefined, undefined, { extraContext: ["e".repeat(42_000)] }),
+		).rejects.toThrow("cannot fit the summary prompt and output");
+		expect(complete).not.toHaveBeenCalled();
 	});
 });

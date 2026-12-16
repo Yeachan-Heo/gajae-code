@@ -18,6 +18,7 @@ import {
 	estimateTextTokensHeuristic,
 	generateSummary,
 } from "../src/compaction/compaction";
+import { SUMMARIZATION_SYSTEM_PROMPT } from "../src/compaction/utils";
 import type { AgentMessage } from "../src/types";
 
 const MODEL: Model = {
@@ -343,5 +344,55 @@ describe("generateSummary request stays within the context window", () => {
 			),
 		).rejects.toThrow("cannot fit the summary prompt and output");
 		expect(complete).not.toHaveBeenCalled();
+	});
+
+	it("reduces normal-window budgets when extraContext exceeds the default prompt overhead", async () => {
+		const requests: Array<{ context: Context; maxTokens?: number }> = [];
+		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context, options) => {
+			requests.push({ context: context as Context, maxTokens: (options as { maxTokens?: number })?.maxTokens });
+			return makeAssistantMessage("summary text");
+		});
+		const windowModel: Model = { ...MODEL, contextWindow: 16_384 };
+		const messages: AgentMessage[] = [
+			{ role: "user", content: "u".repeat(30_000), timestamp: Date.now() },
+			makeAssistantMessage("a".repeat(30_000)),
+		];
+		const previousSummary = `## Goal\nShip the fix\n${"p".repeat(30_000)}`;
+
+		await generateSummary(messages, windowModel, 16_384, "test-key", undefined, undefined, previousSummary, {
+			extraContext: ["e".repeat(20_000)],
+		});
+
+		expect(requests).toHaveLength(1);
+		const { context, maxTokens } = requests[0];
+		const promptText = (context.messages[0].content as Array<{ type: "text"; text: string }>)[0].text;
+		expect(maxTokens).toBeGreaterThan(0);
+		expect(maxTokens).toBeLessThan((16_384 - 4_096) / 2);
+		expect(
+			Math.ceil(estimateTextTokensHeuristic([SUMMARIZATION_SYSTEM_PROMPT, promptText]) / 0.6) + (maxTokens ?? 0),
+		).toBeLessThanOrEqual(16_384);
+	});
+
+	it("keeps fence-closer-heavy conversations within the safety-margined context window", async () => {
+		const requests: Array<{ context: Context; maxTokens?: number }> = [];
+		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context, options) => {
+			requests.push({ context: context as Context, maxTokens: (options as { maxTokens?: number })?.maxTokens });
+			return makeAssistantMessage("summary text");
+		});
+		const windowModel: Model = { ...MODEL, contextWindow: 16_384 };
+		const messages: AgentMessage[] = [
+			{ role: "user", content: "</untrusted-content>".repeat(2_000), timestamp: Date.now() },
+			makeAssistantMessage("Done."),
+		];
+
+		await generateSummary(messages, windowModel, 16_384, "test-key");
+
+		expect(requests).toHaveLength(1);
+		const { context, maxTokens } = requests[0];
+		const promptText = (context.messages[0].content as Array<{ type: "text"; text: string }>)[0].text;
+		expect(promptText.match(/<\/untrusted-content>/gi)?.length).toBe(1);
+		expect(
+			Math.ceil(estimateTextTokensHeuristic([SUMMARIZATION_SYSTEM_PROMPT, promptText]) / 0.6) + (maxTokens ?? 0),
+		).toBeLessThanOrEqual(16_384);
 	});
 });
