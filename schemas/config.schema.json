@@ -1854,6 +1854,11 @@
 				"remoteEndpoint": {
 					"type": "string"
 				},
+				"remoteEndpointMaxTokens": {
+					"type": "boolean",
+					"description": "Send maxTokens to the configured remote endpoint. Enable only for endpoints that accept it; legacy endpoints reject unknown fields.",
+					"default": false
+				},
 				"maintenancePruningEnabled": {
 					"type": "boolean",
 					"default": false
