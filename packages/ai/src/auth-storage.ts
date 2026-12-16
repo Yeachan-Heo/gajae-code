@@ -2654,6 +2654,11 @@ export class AuthStorage {
 		return Boolean(this.#runtimeOverrides.get(resolveOAuthStorageProvider(provider)));
 	}
 
+	/** Whether this storage only permits persisted credentials for its bound provider. */
+	get persistedCredentialsRequired(): boolean {
+		return this.#persistedCredentialsRequired;
+	}
+
 	/** Hosted children cannot adopt a host process's ambient or runtime credential authority. */
 	requirePersistedCredentials(provider: string): void {
 		this.#persistedCredentialsRequired = true;

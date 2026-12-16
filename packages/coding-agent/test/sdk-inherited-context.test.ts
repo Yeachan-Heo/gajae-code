@@ -278,7 +278,9 @@ describe("private inherited context", () => {
 		const previous = process.env.OPENAI_API_KEY;
 		try {
 			process.env.OPENAI_API_KEY = "broker-ambient-secret";
+			expect(auth.persistedCredentialsRequired).toBe(false);
 			auth.requirePersistedCredentials("openai");
+			expect(auth.persistedCredentialsRequired).toBe(true);
 			await expect(auth.getApiKey("openai")).rejects.toThrow("persisted auth login");
 			await expect(auth.peekApiKey("openai")).rejects.toThrow("persisted auth login");
 			await auth.set("openai", { type: "api_key", key: "persisted-parent-key" });
