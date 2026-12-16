@@ -22,13 +22,24 @@ function sha256(content: string | Buffer): string {
 	return crypto.createHash("sha256").update(content).digest("hex");
 }
 
-function fakeGjcScript(options: { version: string; smokeFails?: boolean; truncated?: boolean }): string {
+function fakeGjcScript(options: {
+	version: string;
+	smokeFails?: boolean;
+	truncated?: boolean;
+	recoveryFails?: boolean;
+	supportsRecovery?: boolean;
+}): string {
 	if (options.truncated) return "truncated";
 	const smoke = options.smokeFails ? "exit 1" : "exit 0";
+	const recovery = options.recoveryFails ? "exit 1" : "exit 0";
+	const help = options.supportsRecovery === false ? "usage" : "update-recovery";
 	return [
 		"#!/bin/sh",
+		`if [ -n "\${GJC_FAKE_GJC_LOG:-}" ]; then printf '%s\\n' "$*" >> "$GJC_FAKE_GJC_LOG"; fi`,
 		`if [ "$1" = "--version" ]; then echo "gjc/${options.version}"; exit 0; fi`,
 		`if [ "$1" = "--smoke-test" ]; then ${smoke}; fi`,
+		`if [ "$1" = "update" ] && [ "$2" = "--help" ]; then echo "${help}"; exit 0; fi`,
+		`if [ "$1" = "update" ] && [ "$2" = "update-recovery" ]; then ${recovery}; fi`,
 		"echo new-binary",
 		"exit 0",
 		"",
@@ -534,6 +545,57 @@ describe("install.sh binary-first contract", () => {
 		expect(fs.statSync(existingPath).mode & 0o100).toBe(0o100);
 		const leftover = fs.readdirSync(sandbox.installDir).filter(name => name !== "gjc");
 		expect(leftover).toEqual([]);
+	});
+
+	test("a successful binary replacement runs post-install daemon recovery", async () => {
+		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
+		const payload = fakeGjcScript({ version: VERSION });
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"], { GJC_FAKE_GJC_LOG: invocationLog });
+		expect(result.exitCode).toBe(0);
+		expect(fs.readFileSync(invocationLog, "utf8").trim().split("\n")).toContain("update update-recovery");
+	});
+
+	test("a failed post-install daemon recovery fails the installer after replacing the binary", async () => {
+		const existingPath = path.join(sandbox.installDir, "gjc");
+		fs.writeFileSync(existingPath, EXISTING_BINARY);
+		fs.chmodSync(existingPath, 0o755);
+		const payload = fakeGjcScript({ version: VERSION, recoveryFails: true });
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"]);
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain("post-update daemon recovery failed");
+		expect(fs.readFileSync(existingPath, "utf8")).toBe(payload);
+	});
+
+	test("installed runtimes without update-recovery retire old daemon owners without running update", async () => {
+		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
+		const payload = fakeGjcScript({ version: VERSION, supportsRecovery: false });
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"], { GJC_FAKE_GJC_LOG: invocationLog });
+		const calls = fs.readFileSync(invocationLog, "utf8").trim().split("\n");
+		expect(result.exitCode).toBe(0);
+		expect(calls).not.toContain("update update-recovery");
+		expect(calls).toContain("daemon stop --all --force");
+		expect(calls).toContain("notify recovery");
 	});
 
 	test("installs an explicit release tag as a binary without switching to source", async () => {

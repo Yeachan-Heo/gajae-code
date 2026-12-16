@@ -561,6 +561,33 @@ function Assert-InstalledBinary {
     }
 }
 
+# A replaced binary must retire an old-generation chat daemon before a resumed
+# session can register with the previous daemon's opt-out-blind router.
+function Invoke-PostInstallRecovery {
+    param(
+        [string]$ExePath,
+        [string]$ExpectedVersion
+    )
+    $help = ""
+    $helpExit = 1
+    try {
+        $help = (& $ExePath update --help | Out-String)
+        $helpExit = $LASTEXITCODE
+    } catch {
+        $helpExit = 1
+    }
+    if ($helpExit -eq 0 -and $help -match "update-recovery") {
+        & $ExePath update update-recovery
+        if ($LASTEXITCODE -eq 0) { return }
+        $recoveryExit = $LASTEXITCODE
+        throw "Installed gjc $ExpectedVersion to $ExePath, but post-update daemon recovery failed (exit $recoveryExit). Run '$ExePath' update update-recovery after resolving the reported problem."
+    }
+    # Older installed runtimes predate update-recovery. Retire any old daemon
+    # owner best-effort without depending on session opt-out state.
+    try { & $ExePath daemon stop --all --force | Out-Null } catch {}
+    try { & $ExePath notify recovery | Out-Null } catch {}
+}
+
 function Restore-PreviousBinary {
     param(
         [string]$BackupPath,
@@ -792,6 +819,7 @@ function Install-Binary {
         # DeleteOnClose removes the lock file as the handle closes.
         $lockStream.Dispose()
     }
+    Invoke-PostInstallRecovery -ExePath $OutPath -ExpectedVersion $ExpectedVersion
 }
 
 if ($Source -and $Binary) {

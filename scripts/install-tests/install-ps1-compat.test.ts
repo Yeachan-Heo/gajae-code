@@ -63,6 +63,17 @@ describe("install.ps1 Windows PowerShell 5.1 compatibility", () => {
 		expect(installer).toContain("Refusing non-stable release tag");
 	});
 
+	test("runs post-install daemon recovery after publishing a verified binary", async () => {
+		const installer = await Bun.file(installPs1Path).text();
+		const publishIndex = installer.indexOf("Publish-Binary -SourcePath $DownloadTmp");
+		const recoveryIndex = installer.indexOf(
+			"Invoke-PostInstallRecovery -ExePath $OutPath -ExpectedVersion $ExpectedVersion",
+		);
+		expect(installer).toContain("update update-recovery");
+		expect(publishIndex).toBeGreaterThan(-1);
+		expect(recoveryIndex).toBeGreaterThan(publishIndex);
+	});
+
 	test.skipIf(!pwsh)("parses without syntax errors under PowerShell", async () => {
 		const script = [
 			"$errors = $null",

@@ -675,6 +675,23 @@ verify_installed_binary() {
     return 0
 }
 
+# A replaced binary must retire an old-generation chat daemon before a resumed
+# session can register with the previous daemon's opt-out-blind router.
+run_post_install_recovery() {
+    dest="$1"
+    if "$dest" update --help 2>/dev/null | grep -q "update-recovery"; then
+        if "$dest" update update-recovery; then
+            return 0
+        fi
+        return 1
+    fi
+    # Older installed runtimes predate update-recovery. Retire any old daemon
+    # owner best-effort without depending on session opt-out state.
+    "$dest" daemon stop --all --force >/dev/null 2>&1 || true
+    "$dest" notify recovery >/dev/null 2>&1 || true
+    return 0
+}
+
 install_dev() {
     echo "Building and installing GJC from the current checkout..."
     cd "$DEV_REPO_ROOT" || die "--dev could not enter the GJC checkout at ${DEV_REPO_ROOT}."
@@ -794,6 +811,10 @@ install_binary() {
     rm -f "$BACKUP_PATH"
     BACKUP_PATH=""
     release_install_lock
+
+    if ! run_post_install_recovery "$DEST_PATH"; then
+        die "Installed gjc ${EXPECTED_VERSION} to ${DEST_PATH}, but post-update daemon recovery failed. Run '${DEST_PATH} update update-recovery' after resolving the reported problem."
+    fi
 
     echo ""
     echo "Installed gjc ${EXPECTED_VERSION} to ${DEST_PATH}"
