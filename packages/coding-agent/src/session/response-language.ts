@@ -37,8 +37,11 @@ const MIN_LATIN_WORDS = 3;
 /** A Latin word of ordinary prose: not an acronym, an identifier, a path, or a version. */
 const PROSE_WORD = /^\p{Script=Latin}\p{Ll}+(?:['’-]\p{Script=Latin}\p{Ll}*)*$/u;
 
-/** The `User language:` line compaction summaries and handoff documents record. */
-const RECORDED_LANGUAGE = /^[ \t]*(?:[-*][ \t]+)?[*_]*User language[*_]*:[*_]*[ \t]*([^\n]*)$/gim;
+/** `User language:` lines and split-turn `## User Language` headings summaries and handoffs record. */
+const RECORDED_LANGUAGE_LINE = /^[ \t]*(?:[-*][ \t]+)?[*_]*User language[*_]*:[*_]*[ \t]*(.*)$/i;
+const RECORDED_LANGUAGE_HEADING = /^[ \t]{0,3}#{1,6}[ \t]+[*_]*User language[*_]*:?[*_]*[ \t]*(.*)$/i;
+const RECORDED_LANGUAGE_NEXT_HEADING = /^[ \t]{0,3}#{1,6}[ \t]/;
+const UNRECORDED_LANGUAGE = /^(?:not shown here|none|unknown|n\/a)\b/i;
 
 /** What is left of a message once code, quoted text, links and markup are removed. */
 function proseOf(text: string): string {
@@ -116,12 +119,41 @@ function scriptOfUserMessage(text: string, current: UserScript | undefined): Use
 	return words.length >= MIN_LATIN_WORDS ? "latin" : undefined;
 }
 
+function recordedLanguageValues(text: string): string[] {
+	const lines = text.split(/\r?\n/);
+	const values: string[] = [];
+	for (let index = 0; index < lines.length; index++) {
+		const line = lines[index]!;
+		const inline = RECORDED_LANGUAGE_LINE.exec(line);
+		if (inline) {
+			values.push(inline[1] ?? "");
+			continue;
+		}
+		const heading = RECORDED_LANGUAGE_HEADING.exec(line);
+		if (!heading) continue;
+		let value = (heading[1] ?? "").trim();
+		if (!value) {
+			let next = index + 1;
+			while (next < lines.length && lines[next]!.trim() === "") next++;
+			if (next < lines.length && !RECORDED_LANGUAGE_NEXT_HEADING.test(lines[next]!)) {
+				value = lines[next]!.trim();
+				index = next;
+			}
+		}
+		if (value) values.push(value);
+	}
+	return values;
+}
+
 function recordedScript(text: string): UserScript | "latin" | undefined {
-	let recorded: string | undefined;
-	for (const match of text.matchAll(RECORDED_LANGUAGE)) recorded = match[1];
-	if (recorded === undefined) return undefined;
-	const named = SCRIPTS.find(script => new RegExp(`\\b${script.language}\\b`, "i").test(recorded));
-	return named ?? (/\p{L}/u.test(recorded) ? "latin" : undefined);
+	let script: UserScript | "latin" | undefined;
+	for (const recorded of recordedLanguageValues(text)) {
+		if (UNRECORDED_LANGUAGE.test(recorded)) continue;
+		const named = SCRIPTS.find(candidate => new RegExp(`\\b${candidate.language}\\b`, "i").test(recorded));
+		if (named) script = named;
+		else if (/\p{L}/u.test(recorded)) script = "latin";
+	}
+	return script;
 }
 
 /** Consecutive Latin-only user messages that mean the user now writes in a Latin-script language. */

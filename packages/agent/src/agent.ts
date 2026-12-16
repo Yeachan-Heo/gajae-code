@@ -610,6 +610,7 @@ export class Agent {
 	/** While set and returning true, the run does not DEQUEUE steering (admission is unaffected). */
 	#steeringAdmissionFence?: () => boolean;
 	#maintainContext?: AgentLoopConfig["maintainContext"];
+	#beforeModelRequest?: (context: AgentContext) => void | Promise<void>;
 	#telemetry?: AgentLoopConfig["telemetry"];
 	#appendOnlyContext?: AppendOnlyContextManager;
 	#promptPrefixTracker = new PromptPrefixTracker();
@@ -1063,6 +1064,16 @@ export class Agent {
 
 	setMaintainContext(fn: AgentLoopConfig["maintainContext"] | undefined): void {
 		this.#maintainContext = fn;
+	}
+
+	/**
+	 * Last seam before the loop hands the context to the provider: runs after
+	 * maintenance and after the prompt/tool refresh, on the exact context that is
+	 * about to be streamed. Mutations here are visible to this request and its
+	 * later in-run iterations.
+	 */
+	setBeforeModelRequest(fn: ((context: AgentContext) => void | Promise<void>) | undefined): void {
+		this.#beforeModelRequest = fn;
 	}
 
 	/**
@@ -2337,6 +2348,7 @@ export class Agent {
 				}
 				context.systemPrompt = this.#state.systemPrompt;
 				context.tools = this.#state.tools;
+				await this.#beforeModelRequest?.(context);
 			},
 			...(cursorExecHandlers ? { cursorExecHandlers } : {}),
 			...(cursorOnToolResult ? { cursorOnToolResult } : {}),

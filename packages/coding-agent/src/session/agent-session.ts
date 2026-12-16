@@ -5168,7 +5168,8 @@ export class AgentSession {
 	// TTSR manager for time-traveling stream rules
 	#ttsrManager: TtsrManager | undefined = undefined;
 	#responseLanguageReminders = false;
-	#responseLanguageReminded = false;
+	#responseLanguageReminderQueued: CustomMessage | undefined;
+	#responseLanguageReminderDelivered = false;
 	#delegationHint: DelegationHintController;
 	#pendingTtsrInjections: Rule[] = [];
 	/**
@@ -5867,7 +5868,8 @@ export class AgentSession {
 
 	#commitSessionTransition(): void {
 		if (!this.#sessionTransitionCommitted) {
-			this.#responseLanguageReminded = false;
+			this.#responseLanguageReminderQueued = undefined;
+			this.#responseLanguageReminderDelivered = false;
 			this.#sessionTransitionCommitted = true;
 			this.#sessionTransitionGeneration += 1;
 			this.#discoveredToolActivationChain = Promise.resolve();
@@ -7645,6 +7647,7 @@ export class AgentSession {
 				this.awaitPendingContextTransformations().then(() => this.#runMidRunMaintenance(context, lifecycle)),
 			),
 		);
+		this.agent.setBeforeModelRequest(context => this.#deliverQueuedResponseLanguageReminder(context));
 		this.#convertToLlm = config.convertToLlm ?? convertToLlm;
 		this.#rebuildSystemPrompt = config.rebuildSystemPrompt;
 		this.#getMcpServerInstructions = config.getMcpServerInstructions;
@@ -9482,14 +9485,14 @@ export class AgentSession {
 		}
 		// A new run means the conversation is moving on: no pending recap may commit.
 		if (event.type === "agent_start") this.#cancelPendingSessionRecap();
-		// Remember delivery independently of the ephemeral message: mid-run
-		// compaction drops it without starting a new user turn.
+		// A genuine user message starts a fresh reminder turn. Delivery is
+		// recorded at the provider boundary, not when the ephemeral message is
+		// committed, so mid-run maintenance cannot drop it unseen.
 		if (event.type === "message_start") {
 			const { message } = event;
 			if (message.role === "user" && !message.synthetic && message.attribution !== "agent") {
-				this.#responseLanguageReminded = false;
-			} else if (message.role === "custom" && message.customType === RESPONSE_LANGUAGE_REMINDER_TYPE) {
-				this.#responseLanguageReminded = true;
+				this.#responseLanguageReminderQueued = undefined;
+				this.#responseLanguageReminderDelivered = false;
 			}
 		}
 		if (event.type === "message_start" && event.message.role === "assistant") this.#assistantStreamSequence++;
@@ -12177,9 +12180,29 @@ export class AgentSession {
 		return userLanguageOf(evidence);
 	}
 
+	/**
+	 * Keep an unsent reminder in the request that is actually about to reach the
+	 * provider. History maintenance filters request-scoped custom messages, so a
+	 * reminder queued before maintenance can be dropped before its first request;
+	 * reinsert it here and only then mark it delivered.
+	 */
+	#deliverQueuedResponseLanguageReminder(context: AgentContext): void {
+		const reminder = this.#responseLanguageReminderQueued;
+		if (!reminder || this.#responseLanguageReminderDelivered) return;
+		if (!context.messages.includes(reminder)) context.messages.push(reminder);
+		if (!this.agent.state.messages.includes(reminder)) this.agent.appendMessage(reminder);
+		this.#responseLanguageReminderQueued = undefined;
+		this.#responseLanguageReminderDelivered = true;
+	}
+
 	/** Remind once per user turn when the last tool-calling reply drifted into Latin script. */
 	#responseLanguageReminder(): CustomMessage | undefined {
-		if (!this.#responseLanguageReminders || this.#responseLanguageReminded) return undefined;
+		if (
+			!this.#responseLanguageReminders ||
+			this.#responseLanguageReminderDelivered ||
+			this.#responseLanguageReminderQueued
+		)
+			return undefined;
 		const reply = this.agent.state.messages.findLast(message => message.role === "assistant");
 		if (!reply?.content.some(content => content.type === "toolCall")) return undefined;
 		const language = this.#userLanguage();
@@ -12190,7 +12213,7 @@ export class AgentSession {
 			...reply.content.flatMap(content => (content.type === "toolCall" && content.intent ? [content.intent] : [])),
 		].join("\n");
 		if (isInLanguage(shown, language) || !isLatinReply(shown)) return undefined;
-		return {
+		const reminder: CustomMessage = {
 			role: "custom",
 			customType: RESPONSE_LANGUAGE_REMINDER_TYPE,
 			content: prompt.render(responseLanguageReminderTemplate, { language }),
@@ -12198,6 +12221,8 @@ export class AgentSession {
 			attribution: "agent",
 			timestamp: Date.now(),
 		};
+		this.#responseLanguageReminderQueued = reminder;
+		return reminder;
 	}
 
 	/**
@@ -14355,6 +14380,7 @@ export class AgentSession {
 
 		this.agent.setOnBeforeYield(undefined);
 		this.agent.setStepBoundaryMessageProvider(undefined);
+		this.agent.setBeforeModelRequest(undefined);
 		try {
 			if (this.#extensionRunner?.hasHandlers("session_shutdown")) {
 				await awaitDisposeStep(

@@ -81,6 +81,17 @@ describe("userLanguageOf", () => {
 		// A summary that records nothing leaves the language as it was.
 		expect(userLanguageOf([user("이거 고쳐줘"), summary("## Progress\n- Done")])).toBe("Korean");
 	});
+
+	it("reads a split-turn summary's User Language heading", () => {
+		const splitTurn =
+			"**Turn Context (split turn):**\n\n## Original Request\n- Fix the build\n\n## User Language\n\nKorean\n\n## Early Progress\n- Checked the config";
+		expect(userLanguageOf([summary(splitTurn)])).toBe("Korean");
+		expect(userLanguageOf([summary("## User Language\n\nJapanese\n\n## Early Progress")])).toBe("Japanese");
+		// A split-turn prefix with no user message must not erase an earlier summary's language.
+		expect(userLanguageOf([summary("- User language: Chinese\n\n## User Language\n\nNot shown here")])).toBe(
+			"Chinese",
+		);
+	});
 });
 
 describe("isLatinReply", () => {
@@ -133,16 +144,20 @@ describe("AgentSession response-language reminder", () => {
 
 	/** Scripted turns: each entry is the text of one assistant message and the tools it calls. */
 	function createSession(
-		turns: Array<{ text: string; tools?: string[]; intent?: string }>,
+		turns: Array<{ text: string; tools?: string[]; intent?: string; tokens?: number }>,
 		options: {
 			guard?: boolean;
 			tools?: string[];
 			history?: AgentMessage[];
+			contextWindow?: number;
+			settings?: Record<string, unknown>;
 			runner?: (manager: SessionManager, registry: ModelRegistry) => ExtensionRunner;
 		} = {},
 	) {
 		const tools = (options.tools ?? ["probe"]).map(echoTool);
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const bundledModel = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const model =
+			options.contextWindow === undefined ? bundledModel : { ...bundledModel, contextWindow: options.contextWindow };
 		const modelMessages: Message[][] = [];
 		let call = 0;
 		const agent = new Agent({
@@ -168,11 +183,11 @@ describe("AgentSession response-language reminder", () => {
 						provider: model.provider,
 						model: model.id,
 						usage: {
-							input: 1,
-							output: 1,
+							input: turn.tokens ?? 2,
+							output: 0,
 							cacheRead: 0,
 							cacheWrite: 0,
-							totalTokens: 2,
+							totalTokens: turn.tokens ?? 2,
 							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 						},
 						stopReason: calls.length > 0 ? "toolUse" : "stop",
@@ -190,7 +205,7 @@ describe("AgentSession response-language reminder", () => {
 		session = new AgentSession({
 			agent,
 			sessionManager,
-			settings: Settings.isolated({ "compaction.enabled": false }),
+			settings: Settings.isolated({ "compaction.enabled": false, ...options.settings }),
 			modelRegistry,
 			extensionRunner: options.runner?.(sessionManager, modelRegistry),
 			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
@@ -354,6 +369,72 @@ describe("AgentSession response-language reminder", () => {
 		);
 		await session.agent.continue();
 		expect(remindedRequests(modelMessages)).toBe(1);
+	});
+
+	it("takes the language from a restored split-turn summary that is the only evidence", async () => {
+		const history: AgentMessage[] = [
+			{
+				role: "compactionSummary",
+				summary:
+					"**Turn Context (split turn):**\n\n## Original Request\n- Fix the build\n\n## User Language\n\nKorean\n\n## Early Progress\n- Checked the config",
+				tokensBefore: 100,
+				timestamp: 1,
+			} as AgentMessage,
+			{ role: "user", content: [{ type: "text", text: "ok" }], timestamp: 2 },
+		];
+		const { session, modelMessages } = createSession(
+			[{ text: ENGLISH_NOTE, tools: ["probe"] }, { text: "확인했습니다." }],
+			{ history },
+		);
+		await session.agent.continue();
+		expect(remindedRequests(modelMessages)).toBe(1);
+	});
+
+	it("keeps an unsent reminder across mid-run maintenance before its first request", async () => {
+		const prior = createSession([{ text: "확인하겠습니다." }]);
+		await prior.session.prompt("이 버그를 고쳐줘");
+		const history = prior.session.sessionManager.buildSessionContext().messages;
+		await prior.session.dispose();
+		const runtime = new ExtensionRuntime();
+		const extension = await loadExtensionFromFactory(
+			api => {
+				api.on("session_before_compact", event => ({
+					compaction: {
+						summary: "compacted summary",
+						shortSummary: undefined,
+						firstKeptEntryId: event.preparation.firstKeptEntryId,
+						tokensBefore: event.preparation.tokensBefore,
+						details: {},
+					},
+				}));
+			},
+			tempDir,
+			new EventBus(),
+			runtime,
+			"compaction-short-circuit",
+		);
+		const { session, modelMessages } = createSession(
+			[{ text: ENGLISH_NOTE, tools: ["probe"], tokens: 120_000 }, { text: "확인했습니다." }],
+			{
+				history: [...history],
+				contextWindow: 200_000,
+				settings: {
+					"compaction.enabled": true,
+					"compaction.strategy": "context-full",
+					"compaction.thresholdTokens": 100_000,
+					"compaction.keepRecentTokens": 10,
+					"contextPromotion.enabled": false,
+				},
+				runner: (manager, registry) => new ExtensionRunner([extension], runtime, tempDir, manager, registry),
+			},
+		);
+		await session.prompt("테스트를 실행해줘");
+		await session.awaitSessionSettlement();
+		expect(session.sessionManager.getEntries().some(entry => entry.type === "compaction")).toBe(true);
+		expect(modelMessages).toHaveLength(2);
+		expect(remindedRequests(modelMessages)).toBe(1);
+		expect(JSON.stringify(modelMessages[1])).toContain("compacted summary");
+		expect(textOf(modelMessages[1].at(-1)!)).toContain(`${REMINDER} Korean`);
 	});
 
 	it("leaves English users and sessions without reminders alone", async () => {
