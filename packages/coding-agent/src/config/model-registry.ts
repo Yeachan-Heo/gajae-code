@@ -540,26 +540,41 @@ function admitsAdvertisedModalities(allowed: readonly string[] | undefined, adve
 	);
 }
 
+function advertisedDiscoveryModalities(
+	item: Record<string, unknown>,
+	key: "input_modalities" | "output_modalities",
+): unknown {
+	if (Array.isArray(item[key])) return item[key];
+	if (isRecord(item.capabilities) && Array.isArray(item.capabilities[key])) return item.capabilities[key];
+	// OpenRouter-style catalogs (including Straitly) nest modality lists under
+	// `architecture` instead of publishing them at the row root.
+	if (isRecord(item.architecture) && Array.isArray(item.architecture[key])) return item.architecture[key];
+	return undefined;
+}
+
 function admitsDiscoveredCatalogModalities(discovery: ProviderDiscovery, item: Record<string, unknown>): boolean {
 	return (
-		admitsAdvertisedModalities(discovery.outputModalities, item.output_modalities) &&
-		admitsAdvertisedModalities(discovery.inputModalities, item.input_modalities)
+		admitsAdvertisedModalities(
+			discovery.outputModalities,
+			advertisedDiscoveryModalities(item, "output_modalities"),
+		) &&
+		admitsAdvertisedModalities(discovery.inputModalities, advertisedDiscoveryModalities(item, "input_modalities"))
 	);
 }
 
 /**
  * Input modalities a models-list row advertises, either at the top level
- * (`input_modalities`) or under `capabilities.input_modalities`. Returns
- * undefined when the row advertises nothing usable, so the caller can fall back
- * to reference metadata.
+ * (`input_modalities`), under `capabilities.input_modalities`, or under
+ * `architecture.input_modalities`. Returns undefined when the row advertises
+ * nothing usable, so the caller can fall back to reference metadata.
  */
 function advertisedDiscoveryInput(item: Record<string, unknown>): Model<Api>["input"] | undefined {
-	const advertised = Array.isArray(item.input_modalities)
-		? item.input_modalities
-		: isRecord(item.capabilities) && Array.isArray(item.capabilities.input_modalities)
-			? item.capabilities.input_modalities
-			: undefined;
-	if (!advertised || advertised.length === 0 || !advertised.every(modality => typeof modality === "string")) {
+	const advertised = advertisedDiscoveryModalities(item, "input_modalities");
+	if (
+		!Array.isArray(advertised) ||
+		advertised.length === 0 ||
+		!advertised.every(modality => typeof modality === "string")
+	) {
 		return undefined;
 	}
 	return advertised.includes("image") ? ["text", "image"] : ["text"];
@@ -2243,6 +2258,8 @@ interface StagedConfigApiKey {
 	// also track whether the key came from config, runtime registration, or both.
 	readonly configSourced?: boolean;
 	readonly runtimeSourced?: boolean;
+	/** A literal models.yml apiKey remains applicable even when a runtime env overlay goes away. */
+	readonly staticLiteral?: boolean;
 }
 
 interface StagedAuthStorageState {
@@ -2684,6 +2701,7 @@ export class ModelRegistry {
 			envSourced,
 			configSourced: source === "config" || previous?.configSourced === true,
 			runtimeSourced: source === "runtime" || previous?.runtimeSourced === true,
+			staticLiteral: source === "config" ? !envSourced : previous?.staticLiteral === true,
 		});
 		this.authStorage.setConfigApiKey(provider, apiKey, {
 			envSourced,
@@ -6509,10 +6527,17 @@ export class ModelRegistry {
 			// the safe ID.
 			const rawName = typeof item.name === "string" ? item.name.trim() : "";
 			const name = rawName && isSafeCatalogModelId(rawName) ? rawName : (referenceModel?.name ?? id);
+			const topProvider = isRecord(item.top_provider) ? item.top_provider : undefined;
+			const catalog = isRecord(item.catalog) ? item.catalog : undefined;
 			const discoveredMaxTokens = firstPositiveDiscoveryNumber(
 				item.max_completion_tokens,
 				item.max_tokens,
 				item.max_output_tokens,
+				topProvider?.max_completion_tokens,
+				topProvider?.max_output_tokens,
+				topProvider?.max_tokens,
+				catalog?.max_output_tokens,
+				catalog?.max_completion_tokens,
 			);
 			const api = this.#resolveDiscoveredModelApi(providerConfig, id, item);
 			// Try to extract reasoning effort from endpoint-advertised metadata
@@ -6545,6 +6570,8 @@ export class ModelRegistry {
 						item.context_length,
 						item.context_window,
 						item.max_context_length,
+						topProvider?.context_length,
+						catalog?.context_length,
 						referenceModel?.contextWindow,
 						UNK_CONTEXT_WINDOW,
 					) ?? UNK_CONTEXT_WINDOW,
@@ -7268,13 +7295,18 @@ export class ModelRegistry {
 		model: Model<Api>,
 		disabledProviders?: ReadonlySet<string>,
 		credentialSessionId?: string,
+		passiveEnvironment = false,
 	): boolean {
 		const disabled = disabledProviders ?? getDisabledProviderIdsFromSettings(this.#settings);
-		return (
-			!disabled.has(model.provider) &&
-			(this.#keylessProviders.has(model.provider) ||
-				this.authStorage.hasAuth(model.provider, credentialSessionId, { owner: this.#authStorageConfigOwner }))
-		);
+		if (disabled.has(model.provider)) return false;
+		if (this.#keylessProviders.has(model.provider)) return true;
+		const configOverridePresent = passiveEnvironment
+			? this.#passiveConfigOverridePresence(model.provider)
+			: undefined;
+		return this.authStorage.hasAuth(model.provider, credentialSessionId, {
+			owner: this.#authStorageConfigOwner,
+			...(configOverridePresent !== undefined ? { configOverridePresent } : {}),
+		});
 	}
 	/** Per-query precomputed variant filter inputs; plan fields are authoritative when provided. */
 	#buildCanonicalVariantFilterPlan(options: CanonicalModelQueryOptions | undefined): {
@@ -7712,18 +7744,24 @@ export class ModelRegistry {
 	 * serve a model reports its own error when the model is used.
 	 * Without a credential session, project-scoped Google OAuth discoveries are omitted.
 	 */
-	getAvailable(credentialSessionId?: string): Model<Api>[] {
-		this.#synchronizeEnvironmentCredentials();
+	getAvailable(credentialSessionId?: string, options?: { passive?: boolean }): Model<Api>[] {
+		const passive = options?.passive === true;
+		if (!passive) this.#synchronizeEnvironmentCredentials();
 		const disabledProviders = getDisabledProviderIdsFromSettings(this.#settings);
 		const disabledProviderKey = [...disabledProviders].sort().join("\u0000");
-		const envFingerprint = envAvailabilityFingerprint(this.#configuredApiKeyEnvNames);
+		const availabilityEnvNames = new Set(this.#configuredApiKeyEnvNames);
+		for (const name of this.#runtimeProviderApiKeyEnvNames.values()) availabilityEnvNames.add(name);
+		for (const name of this.#customProviderApiKeyEnvNames.values()) availabilityEnvNames.add(name);
+		const envFingerprint = envAvailabilityFingerprint(availabilityEnvNames);
 		const cacheKey = credentialSessionId ?? "";
 		const cached = this.#availableModelsCache.get(cacheKey);
 		if (cached?.disabledProviders === disabledProviderKey && cached.envFingerprint === envFingerprint) {
 			return cached.models;
 		}
 		const catalog = this.#getCredentialScopedCatalog(credentialSessionId);
-		const models = catalog.filter(model => this.#isModelAvailable(model, disabledProviders, credentialSessionId));
+		const models = catalog.filter(model =>
+			this.#isModelAvailable(model, disabledProviders, credentialSessionId, passive),
+		);
 		this.#availableModelsCache.set(cacheKey, {
 			models,
 			disabledProviders: disabledProviderKey,
@@ -7768,6 +7806,21 @@ export class ModelRegistry {
 			if (this.#runtimeProviderCredentialInstalled.has(provider)) continue;
 			this.#refreshRotatingConfigApiKey(provider, true);
 		}
+	}
+
+	/**
+	 * Live override presence for a passive read. An env-backed override follows the
+	 * current environment without installing or removing anything, while a static
+	 * literal models.yml key stays applicable when a runtime env overlay disappears.
+	 */
+	#passiveConfigOverridePresence(provider: string): boolean | undefined {
+		if (this.authStorage.hasAnyCredentialPin(provider)) return undefined;
+		const envName = this.#runtimeProviderApiKeys.has(provider)
+			? this.#runtimeProviderApiKeyEnvNames.get(provider)
+			: this.#customProviderApiKeyEnvNames.get(provider);
+		if (!envName) return undefined;
+		if ($rotatingCredentialEnv(envName) !== undefined) return true;
+		return this.#ownedConfigApiKeys.get(resolveOAuthStorageProvider(provider))?.staticLiteral === true;
 	}
 
 	#hasFreshOrStaticModelEvidence(model: Model<Api>): boolean {
@@ -8233,11 +8286,23 @@ export class ModelRegistry {
 		}
 	}
 
-	/** Check credential availability without resolving keys or refreshing OAuth tokens. */
-	hasUsableAuthForProvider(provider: string, sessionId?: string): boolean {
+	/**
+	 * Check credential availability without resolving keys or refreshing OAuth tokens. With
+	 * `destination`, a stored credential counts only when it applies to that address.
+	 */
+	hasUsableAuthForProvider(
+		provider: string,
+		sessionId?: string,
+		destination?: { baseUrl: string | undefined },
+	): boolean {
+		// Profile reads must observe rotation without installing or removing an override.
+		if (!destination) this.#refreshRotatingConfigApiKey(provider);
+		const configOverridePresent = destination ? this.#passiveConfigOverridePresence(provider) : undefined;
 		return this.authStorage.hasUsableAuth(provider, {
 			owner: this.#authStorageConfigOwner,
 			sessionId,
+			...(configOverridePresent !== undefined ? { configOverridePresent } : {}),
+			...(destination ? { baseUrl: destination.baseUrl } : {}),
 		});
 	}
 
