@@ -1,6 +1,7 @@
 import {
 	getMiniMaxThinkingMode,
 	getSupportedEfforts,
+	isAnthropicThinkingAlwaysOnModel,
 	type Model,
 	modelSupportsReasoningControl,
 	THINKING_CONTROL_MODES,
@@ -55,8 +56,9 @@ function modelThinking(model: Model): ModelThinking {
 			throw new Error("Invalid thinking metadata");
 		// Canonical order, retaining discrete memberships (not an invented continuous range).
 		const levels = THINKING_EFFORTS.filter(level => supported.includes(level));
+		const selectable = isAnthropicThinkingAlwaysOnModel(model) ? levels : ["off" as const, ...levels];
 		return {
-			options: ["off" as const, ...levels].map(level => ({
+			options: selectable.map(level => ({
 				...projectDesktopThinkingOption(level),
 				...(nativeMode === "toggle" ? { label: level === "off" ? "off" : "on" } : {}),
 			})),
@@ -120,7 +122,7 @@ export function validateModelThinking(model: Model, value: unknown): ThinkingLev
 	const level = requestedLevel(value);
 	// A concrete non-reasoning selection can explicitly record off, but an
 	// always-on model must never advertise or accept a disabling selection.
-	if (level === "off" && !model.reasoning) return level;
+	if (level === "off" && !model.reasoning && !isAnthropicThinkingAlwaysOnModel(model)) return level;
 	if (!modelThinking(model).options.some(option => option.value === level))
 		throw new Error("Unsupported thinking level for selected model");
 	return level;

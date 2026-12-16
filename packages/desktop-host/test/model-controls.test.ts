@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { Effort, type Model } from "@gajae-code/ai/core";
+import { Effort, getBundledModel, type Model } from "@gajae-code/ai/core";
 import {
 	projectDesktopModel,
 	projectDesktopThinking,
@@ -86,6 +86,26 @@ describe("desktop public model capability mapping", () => {
 		expect(() => validateSessionThinking(session, "off")).toThrow("does not support");
 		expect(validateModelThinking(plain, "off")).toBe("off");
 		expect(() => validateModelThinking(plain, "high")).toThrow("Unsupported thinking level");
+	});
+
+	test("always-on models with effort controls reject Off without losing real effort choices", () => {
+		const minimax = getBundledModel("minimax", "MiniMax-M4[1m]");
+		const fable = getBundledModel("anthropic", "claude-fable-5-2");
+		if (!minimax || !fable) throw new Error("Expected bundled always-on models");
+		for (const model of [minimax, fable]) {
+			const session = { model, thinkingLevel: Effort.High, getThinkingScopeForControl: () => "session" as const };
+			const options = projectDesktopModel(model).thinking.options;
+			const expected: Effort[] = [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max];
+			if (model === fable) expected.unshift(Effort.Minimal);
+			expect(options.map(option => option.value)).toEqual(expected);
+			expect(projectDesktopThinking(session)).toMatchObject({ available: true, options });
+			expect(() => validateSessionThinking(session, "off")).toThrow("Unsupported thinking level");
+			expect(() => validateModelThinking(model, "off")).toThrow("Unsupported thinking level");
+			expect(validateSessionThinking(session, "low")).toBe(Effort.Low);
+			expect(validateModelThinking(model, "max")).toBe(Effort.Max);
+		}
+		const custom = { ...minimax, provider: "anthropic" as const, baseUrl: "https://gateway.invalid/anthropic" };
+		expect(validateModelThinking(custom, "off")).toBe("off");
 	});
 
 	test("native toggle and always-on capabilities cannot become invented effort ranges", () => {
