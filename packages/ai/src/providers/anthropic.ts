@@ -38,6 +38,7 @@ import {
 import {
 	getMiniMaxThinkingMode,
 	hasAnthropicModelSamplingRestrictions,
+	isMiniMaxM4AnthropicModel,
 	mapEffortToAnthropicAdaptiveEffort,
 	requiresAnthropicThinkingDisableWhenOff,
 	supportsAnthropicAdaptiveThinkingDisplay as supportsAdaptiveThinkingDisplay,
@@ -4161,6 +4162,7 @@ function buildParams(
 	thinkingRepair?: { repairLatestAssistantThinking?: boolean; repairAllAssistantThinking?: boolean },
 	generatedCacheBudget: GeneratedCacheBudget = 2,
 ): { params: MessageCreateParamsStreaming; warnUnknownLongCacheRetention: boolean } {
+	const miniMaxM4 = isMiniMaxM4AnthropicModel(model);
 	const {
 		mode: cacheMode,
 		cacheControl,
@@ -4168,19 +4170,20 @@ function buildParams(
 	} = getCacheControl(model, baseUrl, options?.cacheRetention, generatedCacheBudget);
 
 	const params: AnthropicSamplingParams = {
-		model: model.id,
+		// [1m] is a Claude Code selector suffix; MiniMax Messages uses the bare M4 ID.
+		model: model.provider === "minimax" && model.id === "MiniMax-M4[1m]" ? "MiniMax-M4" : model.id,
 		messages: convertAnthropicMessages(context.messages, model, isOAuthToken, thinkingRepair),
-		max_tokens: options?.maxTokens || (model.maxTokens / 3) | 0,
+		max_tokens: options?.maxTokens || (miniMaxM4 ? model.maxTokens : (model.maxTokens / 3) | 0),
 		stream: true,
 	};
 	if (options?.temperature !== undefined && !options?.thinkingEnabled) {
 		params.temperature = options.temperature;
 	}
 
-	if (options?.topP !== undefined) {
+	if (options?.topP !== undefined && !miniMaxM4) {
 		params.top_p = options.topP;
 	}
-	if (options?.topK !== undefined) {
+	if (options?.topK !== undefined && !miniMaxM4) {
 		params.top_k = options.topK;
 	}
 	if (options?.stopSequences?.length) {
@@ -4217,7 +4220,17 @@ function buildParams(
 	}
 
 	const miniMaxMode = getMiniMaxThinkingMode(model, baseUrl);
-	if (options?.thinkingEnabled === false && requiresAnthropicThinkingDisableWhenOff(model.id)) {
+	if (miniMaxM4) {
+		const effort =
+			options?.thinkingEnabled === false
+				? model.thinking?.minLevel
+				: (options?.effort ??
+					(options?.reasoning
+						? mapEffortToAnthropicAdaptiveEffort(model, options.reasoning)
+						: model.thinking?.defaultLevel));
+		params.thinking = { type: "adaptive" } as typeof params.thinking;
+		params.output_config = { effort: effort ?? "max" } as typeof params.output_config;
+	} else if (options?.thinkingEnabled === false && requiresAnthropicThinkingDisableWhenOff(model.id)) {
 		params.thinking = { type: "disabled" };
 	} else if (model.reasoning && miniMaxMode === "toggle") {
 		// MiniMax's Messages endpoint defaults to off and only supports a
@@ -4272,7 +4285,18 @@ function buildParams(
 
 	if (options?.toolChoice) {
 		const resolution = resolveToolChoice(model, options.toolChoice);
-		if (resolution.degraded && resolution.supportSource !== "runtime") {
+		let omitToolChoice = false;
+		if (miniMaxM4) {
+			if (resolution.requestedLevel === "none") {
+				// MiniMax documents only "auto"; omit tool definitions as well so the
+				// caller's no-tool request is not silently turned into an auto choice.
+				omitToolChoice = true;
+				delete params.tools;
+			} else if (resolution.requestedLevel !== "auto") {
+				throw new Error("MiniMax-M4 supports only automatic tool choice; forced and named choices are unsupported");
+			}
+		}
+		if (!omitToolChoice && resolution.degraded && resolution.supportSource !== "runtime") {
 			logger.debug("anthropic: degrading tool_choice for model capability", {
 				model: model.id,
 				requestedLevel: resolution.requestedLevel,
@@ -4281,7 +4305,7 @@ function buildParams(
 				supportSource: resolution.supportSource,
 			});
 		}
-		if (resolution.resolvedChoice) {
+		if (!omitToolChoice && resolution.resolvedChoice) {
 			const mappedToolChoice = mapAnthropicToolChoice(resolution.resolvedChoice, isOAuthToken);
 			if (mappedToolChoice) {
 				params.tool_choice = mappedToolChoice;
