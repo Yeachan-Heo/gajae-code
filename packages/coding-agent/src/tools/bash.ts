@@ -3170,21 +3170,31 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 		renderCall(args: TArgs, options: RenderResultOptions, uiTheme: Theme): Component {
 			const renderArgs = toBashRenderArgs(args, config);
 			const title = config.resolveTitle(args, options);
-			if (!config.compactCommand) {
-				const cmdText = formatBashCommand(renderArgs);
-				const text = renderStatusLine({ icon: "pending", title, description: cmdText }, uiTheme);
-				return new Text(text, 0, 0);
-			}
-
-			const header = renderStatusLine({ icon: "pending", title }, uiTheme);
-			const projectCommand = createBashCommandProjector(formatBashCommandLines(renderArgs, uiTheme), uiTheme);
+			const commandLines = formatBashCommandLines(renderArgs, uiTheme);
+			const projectCommand = config.compactCommand ? createBashCommandProjector(commandLines, uiTheme) : undefined;
+			const outputBlock = new CachedOutputBlock();
 			const renderOptions = options as RenderResultOptions & { renderContext?: BashRenderContext };
 			return {
 				render: (width: number): string[] => {
 					const expanded = renderOptions.renderContext?.expanded ?? renderOptions.expanded;
-					return [header, ...projectCommand.render(width, expanded).lines];
+					const lines = projectCommand
+						? projectCommand.render(getOutputBlockContentWidth(width, uiTheme), expanded).lines
+						: commandLines;
+					const header = renderStatusLine({ icon: "pending", title }, uiTheme);
+					return outputBlock.render(
+						{
+							header,
+							state: "running",
+							sections: [{ lines }, { label: uiTheme.fg("toolTitle", "Output"), lines: [] }],
+							width,
+						},
+						uiTheme,
+					);
 				},
-				invalidate: () => projectCommand.invalidate(),
+				invalidate: () => {
+					outputBlock.invalidate();
+					projectCommand?.invalidate();
+				},
 			};
 		},
 
@@ -3203,9 +3213,6 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 			const projectCommand =
 				config.compactCommand && cmdLines ? createBashCommandProjector(cmdLines, uiTheme) : undefined;
 			const isError = result.isError === true;
-			const icon = options.isPartial ? "pending" : isError ? "error" : "success";
-			const title = config.resolveTitle(args, options);
-			const header = renderStatusLine({ icon, title }, uiTheme);
 			const details = result.details;
 			const outputBlock = new CachedOutputBlock();
 
@@ -3213,6 +3220,9 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 				render: (width: number): string[] => {
 					// REACTIVE: read mutable options at render time
 					const { renderContext } = options;
+					const icon = options.isPartial ? "pending" : isError ? "error" : "success";
+					const title = config.resolveTitle(args, options);
+					const header = renderStatusLine({ icon, title }, uiTheme);
 					const expanded = renderContext?.expanded ?? options.expanded;
 					const previewLines = renderContext?.previewLines ?? BASH_DEFAULT_PREVIEW_LINES;
 					const commandLines =
@@ -3284,7 +3294,7 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 					return outputBlock.render(
 						{
 							header,
-							state: options.isPartial ? "pending" : isError ? "error" : "success",
+							state: options.isPartial ? "running" : isError ? "error" : "success",
 							sections: [
 								{ lines: commandLines },
 								{ label: uiTheme.fg("toolTitle", "Output"), lines: outputLines },
