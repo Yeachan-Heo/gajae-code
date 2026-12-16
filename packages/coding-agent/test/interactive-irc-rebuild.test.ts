@@ -143,6 +143,42 @@ describe("IRC rebuild projection", () => {
 		}
 	});
 
+	it("renders persisted transcript-only bodies only when the runtime Hub history lacks them", () => {
+		const { ledger, helpers, chatContainer } = makeContext();
+		const resumed = {
+			role: "custom",
+			customType: "irc:incoming",
+			content: "resumed body",
+			display: true,
+			attribution: "agent",
+			timestamp: 0,
+			details: {
+				observationId: "resumed",
+				from: "peer",
+				message: "resumed body",
+				excludeFromContext: true,
+			},
+		};
+		const context = { messages: [resumed] } as unknown as SessionContext;
+
+		helpers.renderSessionContext(context);
+		let text = transcript(chatContainer);
+		expect(text).toContain("[IRC] peer → you");
+		expect(text).toContain("resumed body");
+
+		chatContainer.clear();
+		ledger.observe({ ...incoming, observationId: "resumed", text: "resumed body" });
+		helpers.renderSessionContext(context);
+		text = transcript(chatContainer);
+		expect(text).toContain("[IRC] peer → you");
+		expect(text).not.toContain("resumed body");
+		expect(
+			getIrcHistorySemanticProjection(ledger, 100)
+				.lines.map(line => line.text)
+				.join("\n"),
+		).toContain("resumed body");
+	});
+
 	it("excludes off-branch notices while retaining same-branch runtime observations on rebuild", () => {
 		const { ledger, helpers, chatContainer, mockSessionManager } = makeContext(["branch-a"]);
 		ledger.observe({ ...incoming, observationId: "relay-a", kind: "relay", from: "alice" }, "branch-a");

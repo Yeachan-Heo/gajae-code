@@ -425,12 +425,20 @@ export class UiHelpers {
 		return components;
 	}
 
-	#addIrcObservationToChat(message: ParsedIrcMessage, hint?: string): Component[] {
-		const block = formatIrcMessageBlock({ ...message, text: "" });
+	#addIrcObservationToChat(message: ParsedIrcMessage, hint?: string, includeBody = false): Component[] {
+		const block = formatIrcMessageBlock(message);
 		const header = `${theme.fg("accent", `[IRC] ${block.sender} → ${block.recipient} · ${block.time}`)}${hint ? theme.fg("dim", hint) : ""}`;
 		const headerComponent = new Text(header, 1, 0);
 		addChatChild(this.ctx, headerComponent);
-		return [headerComponent];
+		const components: Component[] = [headerComponent];
+		if (includeBody) {
+			for (const line of block.bodyLines) {
+				const bodyComponent = new Text(theme.fg("muted", `  ${line}`), 0, 0);
+				addChatChild(this.ctx, bodyComponent);
+				components.push(bodyComponent);
+			}
+		}
+		return components;
 	}
 
 	addLiveIrcObservationToChat(message: ParsedIrcMessage, arrival: IrcArrivalSnapshot): Component[] {
@@ -442,8 +450,8 @@ export class UiHelpers {
 		);
 	}
 
-	addRebuiltIrcObservationToChat(message: ParsedIrcMessage): Component[] {
-		return this.#addIrcObservationToChat(message);
+	addRebuiltIrcObservationToChat(message: ParsedIrcMessage, options?: { includeBody?: boolean }): Component[] {
+		return this.#addIrcObservationToChat(message, undefined, options?.includeBody === true);
 	}
 
 	resetIrcHint(): void {
@@ -582,7 +590,10 @@ export class UiHelpers {
 					}
 					if (message.role === "custom" && isIrcCustomType(message.customType)) {
 						const parsed = parseIrcMessage(message);
-						if (parsed) return this.addRebuiltIrcObservationToChat(parsed);
+						if (parsed)
+							return this.addRebuiltIrcObservationToChat(parsed, {
+								includeBody: !this.ctx.ircLedger.getRecord(parsed.observationId),
+							});
 					}
 					if (message.customType === "subagent:steer" || message.customType === "subagent:steer:relay") {
 						const details = (
@@ -728,7 +739,9 @@ export class UiHelpers {
 				if (parsed && !persistedIrcObservationIds.has(parsed.observationId)) {
 					persistedIrcObservationIds.add(parsed.observationId);
 					if (message.display && isTranscriptOnlyIrcMessage(message)) {
-						this.addRebuiltIrcObservationToChat(parsed);
+						this.addRebuiltIrcObservationToChat(parsed, {
+							includeBody: !this.ctx.ircLedger.getRecord(parsed.observationId),
+						});
 						continue;
 					}
 					const record = this.ctx.ircLedger.getRecord(parsed.observationId);
