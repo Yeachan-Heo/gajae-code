@@ -244,6 +244,12 @@ test("failed handoff after adoption republishes only the restored writer's queue
 	const commit = manager.commitPreparedNewSession.bind(manager);
 	const seen: (number | undefined)[] = [];
 	const adopted: (number | undefined)[] = [];
+	const restored: (number | undefined)[] = [];
+	const restore = manager.restoreRollbackState.bind(manager);
+	const restoreSpy = vi.spyOn(manager, "restoreRollbackState").mockImplementationOnce(async state => {
+		await restore(state);
+		restored.push(h.session.queuedAwaitedResultGeneration);
+	});
 	const spy = vi.spyOn(manager, "commitPreparedNewSession").mockImplementationOnce(prepared => {
 		commit(prepared);
 		adopted.push(h.session.queuedAwaitedResultGeneration);
@@ -260,6 +266,7 @@ test("failed handoff after adoption republishes only the restored writer's queue
 		await queued.promise;
 		await expect(h.session.handoff()).rejects.toThrow("post-adoption failure");
 		expect(adopted).toEqual([undefined]);
+		expect(restored).toEqual([undefined]);
 		expect(manager.getSessionId()).toBe(previous);
 		expect(seen).toHaveLength(2);
 		expect(seen[1]).not.toBe(seen[0]);
@@ -268,6 +275,7 @@ test("failed handoff after adoption republishes only the restored writer's queue
 		expect(h.session.queuedAwaitedResultGeneration).toBeUndefined();
 	} finally {
 		spy.mockRestore();
+		restoreSpy.mockRestore();
 		generate.mockRestore();
 		await h.dispose();
 	}

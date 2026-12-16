@@ -6167,6 +6167,12 @@ export class AgentSession {
 			// A failed unlock must not keep the transition lease busy.
 			logger.warn("Session claim settle failed at transition end", { error: String(error) });
 		}
+		// No Stop token may cross a transition, including a failed adoption that
+		// restores the original manager before its rollback promise settles.
+		if (this.yieldQueue.hasQueuedAwaitedResult()) {
+			this.#queuedAwaitedToken++;
+			this.#scheduleQueuedAwaitedResultNotice();
+		}
 		this.#sessionTransitionKind = undefined;
 		this.#automaticMaintenanceActive = false;
 		this.#sessionTransitionCommitted = false;
@@ -9140,12 +9146,15 @@ export class AgentSession {
 	 * retirement advances the generation, so a stale value never matches again.
 	 */
 	get queuedAwaitedResultGeneration(): number | undefined {
-		return !this.#isDisposed && this.yieldQueue.hasQueuedAwaitedResult() ? this.#queuedAwaitedToken : undefined;
+		return !this.#isDisposed && this.#sessionTransitionKind === undefined && this.yieldQueue.hasQueuedAwaitedResult()
+			? this.#queuedAwaitedToken
+			: undefined;
 	}
 
 	/**
 	 * In-process notification that an awaited result entered the yield queue,
-	 * by a fresh enqueue or by a rejected delivery retaining it again. Listeners
+	 * by enqueue, by retention after a rejected delivery, or by a transition
+	 * settling with a retained outcome. Listeners
 	 * run on a later microtask, coalesced, only while
 	 * {@link queuedAwaitedResultGeneration} is still defined; they never run
 	 * inside a queue operation, and a throwing or rejecting listener is logged
@@ -29456,7 +29465,6 @@ export class AgentSession {
 			const previousSessionFile = this.sessionFile;
 			await this.sessionManager.flush();
 			const rollbackSessionState = await this.sessionManager.captureRollbackState();
-			const rollbackIdentity = this.sessionManager.getSessionIdentityGeneration();
 			const rollbackSessionAgentModels = this.getSessionAgentModelOverrideState();
 			let retiredSessionAgentModelRevision: number | undefined;
 			const rollbackAgentMessages = [...this.agent.state.messages];
@@ -29622,10 +29630,6 @@ export class AgentSession {
 					this.sessionManager.getSessionFile() !== rollbackSessionState.sessionFile
 				) {
 					revokeExactMcpControls(this);
-				} else if (this.sessionManager.getSessionIdentityGeneration() !== rollbackIdentity) {
-					// Reissue the observation token without changing the delivery epoch.
-					this.#queuedAwaitedToken++;
-					this.#scheduleQueuedAwaitedResultNotice();
 				}
 				if (
 					retiredSessionAgentModelRevision !== undefined &&
