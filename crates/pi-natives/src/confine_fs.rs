@@ -24,8 +24,9 @@ use napi_derive::napi;
 /// rejects an opened root descriptor whose identity differs.
 ///
 /// `relative` must be a normalized relative path with no `..` component. A
-/// symlink at any component below `root` is rejected. The caller owns the
-/// returned descriptor and must close it.
+/// symlink at any component below `root` is rejected, and so is a file with
+/// more than one hard link: another link to the same file may lie outside
+/// `root`. The caller owns the returned descriptor and must close it.
 #[napi]
 pub fn confined_open_read(root: String, root_id: String, relative: String) -> Result<i32> {
 	#[cfg(unix)]
@@ -124,6 +125,8 @@ mod unix {
 		NotDirectory,
 		NotFile,
 		HardLinked,
+		/// A read target has more than one hard link.
+		MultiplyLinked,
 		Io(io::Error),
 	}
 
@@ -139,6 +142,9 @@ mod unix {
 			ConfineError::HardLinked => {
 				"confine:hard_linked: replacement would split a hard-linked file".to_owned()
 			},
+			ConfineError::MultiplyLinked => "confine:multiply_linked: the file has another hard \
+			                                 link, which may lie outside the confined session root"
+				.to_owned(),
 			ConfineError::Io(err) => {
 				let code = err.raw_os_error().unwrap_or(0);
 				let reason = match code {
@@ -362,6 +368,13 @@ mod unix {
 			|| current.st_ino != st.st_ino
 		{
 			return Err(ConfineError::Escape);
+		}
+		// A hard link is a name for a file, not a path to it: one beneath the root can
+		// name a file that is also linked outside it, and no path check can tell. The
+		// count is read from the opened descriptor, so a link added after the lstat is
+		// still seen.
+		if current.st_nlink > 1 {
+			return Err(ConfineError::MultiplyLinked);
 		}
 		// Reads use the descriptor in blocking mode.
 		// SAFETY: opened is live; F_GETFL/F_SETFL only change status flags.

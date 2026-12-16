@@ -138,7 +138,10 @@ export class WorkspaceConfinement {
 		return !pathEscapesWorkspace(this.root, real);
 	}
 
-	/** Open an existing regular file for reading through the pinned walk. */
+	/**
+	 * Open an existing regular file for reading through the pinned walk. A file with
+	 * more than one hard link is refused: another of its names may lie outside the root.
+	 */
 	async openFile(candidate: string): Promise<fs.FileHandle> {
 		const target = await this.#require(candidate, true);
 		const fd = this.#native(candidate, () => confinedOpenRead(target.root.realPath, target.root.id, target.relative));

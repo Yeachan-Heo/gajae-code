@@ -191,6 +191,30 @@ describe("--confine path boundary", () => {
 		await fs.rm(parent, { recursive: true, force: true });
 	});
 	it.skipIf(process.platform === "win32")(
+		"refuses to read a file with another hard link, which may be outside the root",
+		async () => {
+			const parent = await fs.mkdtemp(path.join(os.tmpdir(), "confine-hardlink-read-"));
+			const root = path.join(parent, "repo");
+			await fs.mkdir(root);
+			const secret = path.join(parent, "secret.txt");
+			await fs.writeFile(secret, "OUTSIDE_SECRET\n");
+			const linked = path.join(root, "linked.txt");
+			await fs.link(secret, linked);
+			const confinement = WorkspaceConfinement.forRoot(root);
+			try {
+				await expect(confinement.readFile(linked)).rejects.toThrow(
+					`the file has another hard link, which may lie outside the confined session root: ${linked}`,
+				);
+				await expect(confinement.openFile(linked)).rejects.toThrow(/another hard link/);
+				// Once the outside name is gone the file has one link and reads normally.
+				await fs.rm(secret);
+				expect(await confinement.readFile(linked)).toEqual(Buffer.from("OUTSIDE_SECRET\n"));
+			} finally {
+				await fs.rm(parent, { recursive: true, force: true });
+			}
+		},
+	);
+	it.skipIf(process.platform === "win32")(
 		"replaces an existing in-root file, keeps its mode, and creates a nested new file",
 		async () => {
 			const parent = await fs.mkdtemp(path.join(os.tmpdir(), "confine-write-"));

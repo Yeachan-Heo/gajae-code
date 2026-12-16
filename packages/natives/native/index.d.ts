@@ -1052,8 +1052,9 @@ export declare function confinedMkdirAll(root: string, rootId: string, relative:
  * rejects an opened root descriptor whose identity differs.
  *
  * `relative` must be a normalized relative path with no `..` component. A
- * symlink at any component below `root` is rejected. The caller owns the
- * returned descriptor and must close it.
+ * symlink at any component below `root` is rejected, and so is a file with
+ * more than one hard link: another link to the same file may lie outside
+ * `root`. The caller owns the returned descriptor and must close it.
  */
 export declare function confinedOpenRead(root: string, rootId: string, relative: string): number
 
