@@ -6681,8 +6681,8 @@ describe("ultragoal mode-state + HUD reconciliation (#342)", () => {
 		} finally {
 			fault.mockRestore();
 		}
-		const projection = Bun.file(activeEntryPath(root, TEST_SESSION_ID, "ultragoal"));
-		expect(await projection.exists()).toBe(beforeModeClear);
+		const projectionPath = activeEntryPath(root, TEST_SESSION_ID, "ultragoal");
+		expect(await Bun.file(projectionPath).exists()).toBe(beforeModeClear);
 		expect((await readUltragoalPlan(root))?.supersededPlanSha256).toBe(runs[0].planSha256);
 		expect((await readRestartCleanupIntent(root, TEST_SESSION_ID, intent.seedId))?.status).toBe("pending");
 		if (scenario === "retirement settlement interrupted") {
@@ -6708,14 +6708,14 @@ describe("ultragoal mode-state + HUD reconciliation (#342)", () => {
 			} else if (activation === "cancelled hook" || activation === "replaced hook") {
 				const seeded = await activate();
 				expect(seeded.seeded).toBe(true);
-				expect(await projection.exists()).toBe(true);
+				expect(await Bun.file(projectionPath).exists()).toBe(true);
 				if (activation === "replaced hook") {
 					const replacement = await runNativeUltragoalCommand(
 						["create-goals", "--brief", "Ship a real replacement"],
 						root,
 					);
 					expect(replacement.status, replacement.stderr).toBe(0);
-					const readReplacement = () => Promise.all([mode.text(), plan.text(), projection.text()]);
+					const readReplacement = () => Promise.all([mode.text(), plan.text(), Bun.file(projectionPath).text()]);
 					const replacementBytes = await readReplacement();
 					expect(await seeded.rollback()).toBe(false);
 					expect(await readReplacement()).toEqual(replacementBytes);
@@ -6730,7 +6730,7 @@ describe("ultragoal mode-state + HUD reconciliation (#342)", () => {
 				}
 				expect(await seeded.rollback()).toBe(true);
 			}
-			expect(await Bun.file(activeEntryPath(root, TEST_SESSION_ID, "ultragoal")).exists()).toBe(false);
+			expect(await Bun.file(projectionPath).exists()).toBe(false);
 			const recovered = await recoverRestartCleanup(root, intent.successorSessionId, { agentDir });
 			expect(recovered).toMatchObject([
 				{ status: "completed", outcome: { superseded: [{ skill: "ultragoal" }], failed: [] } },
@@ -6769,7 +6769,7 @@ describe("ultragoal mode-state + HUD reconciliation (#342)", () => {
 		}
 		const plan = Bun.file(path.join(sessionUltragoalDir(root, TEST_SESSION_ID), "goals.json"));
 		const mode = Bun.file(modeStatePath(root));
-		const readBytes = () => Promise.all([plan.text(), mode.text(), projection.text()]);
+		const readBytes = () => Promise.all([plan.text(), mode.text(), Bun.file(projectionPath).text()]);
 		const before = await readBytes();
 		expect(await readModeState(root)).toMatchObject({ active: true, current_phase: "goal-planning" });
 		expect(before[1]).not.toContain(oldStory);

@@ -6170,7 +6170,7 @@ describe("fresh-audit publication and sharing", () => {
 			await stateWriter.writeActiveEntry(cwd, { sessionId: sourceId }, unrelated.skill, unrelated, { cwd });
 			const unrelatedFile = Bun.file(activeEntryPath(cwd, sourceId, unrelated.skill));
 			const unrelatedBefore = await unrelatedFile.text();
-			const entry = Bun.file(activeEntryPath(cwd, sourceId, "ralplan"));
+			const entryPath = activeEntryPath(cwd, sourceId, "ralplan");
 			const snapshot = Bun.file(activeSnapshotPath(cwd, sourceId));
 			const original = await snapshot.json();
 			expect(original.state_revision).toBeGreaterThan(0);
@@ -6213,7 +6213,7 @@ describe("fresh-audit publication and sharing", () => {
 					!cutAfterRemoval &&
 					typeof scope === "object" &&
 					scope.sessionId === sourceId &&
-					!(await entry.exists())
+					!(await Bun.file(entryPath).exists())
 				) {
 					cutAfterRemoval = true;
 					throw new Error("cut after entry removal and before snapshot rebuild");
@@ -6236,7 +6236,7 @@ describe("fresh-audit publication and sharing", () => {
 				cut.mockRestore();
 			}
 			expect(cutAfterRemoval).toBe(true);
-			expect(await entry.exists()).toBe(false);
+			expect(await Bun.file(entryPath).exists()).toBe(false);
 			expect(await snapshot.text()).toBe(before);
 			expect(await unrelatedFile.text()).toBe(unrelatedBefore);
 			const mode = Bun.file(modeStatePath(cwd, sourceId, "ralplan"));
@@ -6261,7 +6261,7 @@ describe("fresh-audit publication and sharing", () => {
 				expect(await snapshot.text()).toBe(before);
 				expect(await mode.json()).toEqual(retiredMode);
 			} else {
-				expect(await entry.exists()).toBe(true);
+				expect(await Bun.file(entryPath).exists()).toBe(true);
 				expect(await mode.json()).toMatchObject({ active: true });
 				expect((await mode.json()).ralplan_generation).not.toBe(retiredMode.ralplan_generation);
 			}
