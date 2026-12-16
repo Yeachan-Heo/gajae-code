@@ -2091,7 +2091,9 @@ export interface RunRootCommandDependencies {
 	loadSettingsForScope?: typeof Settings.loadForScope;
 }
 
-type DirectSessionManager = Pick<SessionManager, "getCwd" | "getSessionFile" | "getSessionId">;
+type DirectSessionManager = Pick<SessionManager, "getCwd" | "getSessionFile" | "getSessionId"> & {
+	isFilesystemConfined?: () => boolean;
+};
 
 /**
  * Direct CLI liveness is meaningful only for sessions with a durable transcript.
@@ -2174,6 +2176,7 @@ export async function registerDirectSession(
 				locator,
 				endpointGeneration: 0,
 				pid: process.pid,
+				...(activeManager.isFilesystemConfined?.() === true ? { filesystemScope: "cwd" as const } : {}),
 				...(directSessionIncarnation ? { processIncarnation: directSessionIncarnation } : {}),
 				...(dependencies.masterRole && directSessionIncarnation
 					? {

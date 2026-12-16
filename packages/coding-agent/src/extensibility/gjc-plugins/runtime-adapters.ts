@@ -72,8 +72,11 @@ async function resolveRuntimeFile(root: string, relativePath: string): Promise<s
  * Return v2 tool declarations without reading or importing implementation
  * modules. This is the schema-serving path used by discovery and diagnostics.
  */
-export async function getGjcPluginToolDeclarations(cwd: string): Promise<GjcPluginToolDeclaration[]> {
-	const entries = await loadEffectiveGjcPluginRegistry(cwd);
+export async function getGjcPluginToolDeclarations(
+	cwd: string,
+	options: { includeProject?: boolean } = {},
+): Promise<GjcPluginToolDeclaration[]> {
+	const entries = await loadEffectiveGjcPluginRegistry(cwd, options);
 	const declarations: GjcPluginToolDeclaration[] = [];
 	for (const entry of entries) {
 		if (!entry.enabled || entry.migration?.status === "failed") continue;
@@ -86,8 +89,11 @@ export async function getGjcPluginToolDeclarations(cwd: string): Promise<GjcPlug
 }
 
 /** Serve the canonical schemas keyed by their stable tool surface id. */
-export async function serveGjcPluginSchemas(cwd: string): Promise<Record<string, JsonSchema202012>> {
-	const declarations = await getGjcPluginToolDeclarations(cwd);
+export async function serveGjcPluginSchemas(
+	cwd: string,
+	options: { includeProject?: boolean } = {},
+): Promise<Record<string, JsonSchema202012>> {
+	const declarations = await getGjcPluginToolDeclarations(cwd, options);
 	return Object.fromEntries(declarations.map(declaration => [declaration.extensionId, declaration.schema]));
 }
 
@@ -239,10 +245,9 @@ function snapshotsKey(snapshots: readonly FileSnapshot[]): string {
 	return snapshots.map(s => `${s.path}:${s.mtimeMs}:${s.ctimeMs}:${s.size}:${s.ino}`).join("|");
 }
 
-async function snapshotRegistryFiles(cwd: string): Promise<FileSnapshot[]> {
-	const snapshots = await Promise.all(
-		registryScopes.map(scope => snapshotExistingFile(registryPathForScope(scope, cwd))),
-	);
+async function snapshotRegistryFiles(cwd: string, includeProject = true): Promise<FileSnapshot[]> {
+	const scopes = includeProject ? registryScopes : registryScopes.filter(scope => scope === "user");
+	const snapshots = await Promise.all(scopes.map(scope => snapshotExistingFile(registryPathForScope(scope, cwd))));
 	return snapshots.filter((s): s is FileSnapshot => s !== null);
 }
 
@@ -943,18 +948,26 @@ async function assertInstalledTreeAuthenticated(entry: GjcPluginRegistryEntry): 
 	}
 }
 
-async function loadValidatedPluginRegistry(cwd: string, forceRefresh = false): Promise<ValidatedPluginRegistry> {
-	const registryFiles = await snapshotRegistryFiles(cwd);
+async function loadValidatedPluginRegistry(
+	cwd: string,
+	forceRefresh = false,
+	includeProject = true,
+): Promise<ValidatedPluginRegistry> {
+	const cacheKey = includeProject ? cwd : `${cwd}\u0000user-only`;
+	const registryFiles = await snapshotRegistryFiles(cwd, includeProject);
 	const registryKey = snapshotsKey(registryFiles);
-	const cached = validatedRegistryCache.get(cwd);
+	const cached = validatedRegistryCache.get(cacheKey);
 	if (!forceRefresh && cached && cached.registryKey === registryKey) {
 		const pluginFiles = await snapshotPluginFiles(cached.effective);
 		const pluginKey = snapshotsKey(pluginFiles);
 		if (cached.pluginKey === pluginKey) return cached;
 	}
 
-	const effective = await loadEffectiveGjcPluginRegistry(cwd, forceRefresh ? { migrate: false } : undefined);
-	const currentRegistryFiles = await snapshotRegistryFiles(cwd);
+	const effective = await loadEffectiveGjcPluginRegistry(cwd, {
+		...(forceRefresh ? { migrate: false } : {}),
+		...(includeProject ? {} : { includeProject: false }),
+	});
+	const currentRegistryFiles = await snapshotRegistryFiles(cwd, includeProject);
 	const preQuarantine: SessionQuarantine[] = [];
 	for (const entry of effective) {
 		if (!entry.enabled) continue;
@@ -973,7 +986,7 @@ async function loadValidatedPluginRegistry(cwd: string, forceRefresh = false): P
 		registryKey: snapshotsKey(currentRegistryFiles),
 		pluginKey: snapshotsKey(pluginFiles),
 	};
-	validatedRegistryCache.set(cwd, next);
+	validatedRegistryCache.set(cacheKey, next);
 	return next;
 }
 
@@ -994,10 +1007,11 @@ export async function loadAlwaysOnPluginTools(input: {
 	cwd: string;
 	reservedToolNames: string[];
 	declarations?: readonly GjcPluginToolDeclaration[];
+	includeProject?: boolean;
 	/** Test seam runs before the final per-import integrity guard. */
 	beforeImport?: (resolvedPath: string) => Promise<void>;
 }): Promise<AlwaysOnPluginTools> {
-	const validated = await loadValidatedPluginRegistry(input.cwd);
+	const validated = await loadValidatedPluginRegistry(input.cwd, false, input.includeProject !== false);
 	const { effective } = validated;
 	if (effective.length === 0) return { tools: [], quarantine: [] };
 
@@ -1143,8 +1157,11 @@ export async function loadAlwaysOnPluginTools(input: {
  * `cwd`, applying hash-drift + collision quarantine first. Returns "" when no
  * plugins are installed/enabled. Safe to call unconditionally at session start.
  */
-export async function renderAlwaysOnSystemAppendices(input: { cwd: string }): Promise<string> {
-	const { effective, active } = await loadValidatedPluginRegistry(input.cwd);
+export async function renderAlwaysOnSystemAppendices(input: {
+	cwd: string;
+	includeProject?: boolean;
+}): Promise<string> {
+	const { effective, active } = await loadValidatedPluginRegistry(input.cwd, false, input.includeProject !== false);
 	if (effective.length === 0) return "";
 	const { renderPluginAppendices } = await import("./prompt-appendix");
 	return (await renderPluginAppendices(active)).system;
@@ -1158,8 +1175,9 @@ export async function renderAlwaysOnSystemAppendices(input: { cwd: string }): Pr
 export async function renderAgentPromptAdditions(input: {
 	cwd: string;
 	agentName: string;
+	includeProject?: boolean;
 }): Promise<{ appendix: string; advertisement: string }> {
-	const { effective, active } = await loadValidatedPluginRegistry(input.cwd);
+	const { effective, active } = await loadValidatedPluginRegistry(input.cwd, false, input.includeProject !== false);
 	if (effective.length === 0) return { appendix: "", advertisement: "" };
 	const { renderPluginAppendices } = await import("./prompt-appendix");
 	const { buildAgentSubskillAdvertisement } = await import("./injection");
@@ -1178,8 +1196,9 @@ export async function renderSkillAdvertisement(input: {
 	cwd: string;
 	skillName: string;
 	phase?: string;
+	includeProject?: boolean;
 }): Promise<string> {
-	const { effective, active } = await loadValidatedPluginRegistry(input.cwd);
+	const { effective, active } = await loadValidatedPluginRegistry(input.cwd, false, input.includeProject !== false);
 	if (effective.length === 0) return "";
 	const { buildSubskillAdvertisement } = await import("./injection");
 	return buildSubskillAdvertisement(active, input.skillName, input.phase);
@@ -1193,12 +1212,16 @@ export async function renderSkillAdvertisement(input: {
  * only servers present in `configs`, so connection errors can be attributed to
  * the authenticated bundle and stable surface that supplied each server.
  */
-export async function buildPluginMcpConfigs(input: { cwd: string }): Promise<{
+export async function buildPluginMcpConfigs(input: { cwd: string; includeProject?: boolean }): Promise<{
 	configs: Record<string, any>;
 	quarantine: SessionQuarantine[];
 	serverProvenance: ReadonlyMap<string, GjcPluginMcpServerProvenance>;
 }> {
-	const { effective, active, quarantine } = await loadValidatedPluginRegistry(input.cwd, true);
+	const { effective, active, quarantine } = await loadValidatedPluginRegistry(
+		input.cwd,
+		true,
+		input.includeProject !== false,
+	);
 	if (effective.length === 0) return { configs: {}, quarantine: [], serverProvenance: new Map() };
 
 	// A manifest-controlled MCP name such as "constructor" or "toString" must

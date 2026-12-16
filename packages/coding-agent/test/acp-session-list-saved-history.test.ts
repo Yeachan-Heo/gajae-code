@@ -10,11 +10,16 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import type { SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import packageJson from "../package.json" with { type: "json" };
+import { registerDirectSession } from "../src/main";
 import { AcpAgent } from "../src/modes/acp/acp-agent";
 import type { AcpClientPeer } from "../src/modes/acp/acp-connection";
 import { writeBrokerDiscovery } from "../src/sdk/broker/discovery";
 import { brokerOwnerForTest } from "../src/sdk/broker/ensure";
-import { canonicalSessionCwd, DEFAULT_SESSION_RETENTION_MAX_AGE_MS } from "../src/sdk/broker/session-index";
+import {
+	canonicalSessionCwd,
+	DEFAULT_SESSION_RETENTION_MAX_AGE_MS,
+	SessionIndex,
+} from "../src/sdk/broker/session-index";
 import { SessionManager } from "../src/session/session-manager";
 
 const DAY_MS = 24 * 60 * 60 * 1_000;
@@ -284,6 +289,29 @@ test("session/list pages one consistent snapshot of mixed index and transcript r
 
 	await expect(acp.listSessions({ cursor: first.nextCursor })).rejects.toMatchObject({ code: "invalid_input" });
 	await expect(acp.listSessions({ cwd, cursor: "50" })).rejects.toMatchObject({ code: "invalid_input" });
+});
+
+test("session/list hides a confined indexed session stored outside managed storage", async () => {
+	const { root, agentDir, cwd } = await tempRoot("gjc-acp-history-confined-explicit-");
+	const manager = SessionManager.create(cwd, SessionManager.explicitDestination(path.join(root, "explicit-sessions")));
+	manager.confineToCwd();
+	manager.appendMessage({ role: "user", content: "confined explicit", timestamp: Date.now() - DAY_MS });
+	await manager.ensureOnDisk();
+	await manager.flush();
+	await registerDirectSession(manager, agentDir, undefined, {
+		processIncarnation: () => undefined,
+		registerPostmortem: () => () => {},
+	});
+	await manager.close();
+	const indexed = (await new SessionIndex(agentDir).open()).listSessions().sessions;
+	expect(indexed.find(row => row.sessionId === manager.getSessionId())?.filesystemScope).toBe("cwd");
+	await fakeIndexBroker(agentDir, indexed);
+
+	const acp = new AcpAgent(connection([]), { agentDir });
+	const listed = await acp.listSessions({ cwd });
+	expect(listed.sessions.map(row => row.sessionId)).not.toContain(manager.getSessionId());
+	const global = await acp.listSessions({});
+	expect(global.sessions.map(row => row.sessionId)).not.toContain(manager.getSessionId());
 });
 
 test("session/list hides confined transcripts and their indexed rows", async () => {

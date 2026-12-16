@@ -444,6 +444,7 @@ type BrokerSession = {
 	live?: boolean;
 	endpointGeneration?: number;
 	endpointMtimeMs?: number;
+	filesystemScope?: string;
 	title?: string;
 	updatedAt?: string;
 };
@@ -2347,6 +2348,7 @@ export class AcpAgent implements AcpAgentHandlers {
 		});
 		const visibleScoped = scoped.filter(session => {
 			const candidate = object(session) as BrokerSession | undefined;
+			if (candidate?.filesystemScope === "cwd") return false;
 			return typeof candidate?.sessionId !== "string" || !transcripts.confinedSessionIds.has(candidate.sessionId);
 		});
 		return mergeAcpSessionHistory(

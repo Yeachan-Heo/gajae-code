@@ -2213,6 +2213,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (sessionManager.isFilesystemConfined()) WorkspaceConfinement.forRoot(sessionManager.getCwd());
 		// Project plugins run with the language server's authority, outside the shell sandbox.
 		const enableLsp = !sessionManager.isFilesystemConfined() && (options.enableLsp ?? true);
+		const includeProjectPlugins = !sessionManager.isFilesystemConfined();
 		// The claim gate for the manager created here (a supplied one was checked on entry): `create`
 		// claims its fresh id in the background, and enforce refuses a failed claim now, before any
 		// write. The manager is ours, so it is closed; `create` wrote nothing.
@@ -3101,9 +3102,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			const nextCustomTools: CustomTool[] = [];
 			if (options.loadGjcPlugins !== false) {
 				try {
-					const declarations = await getGjcPluginToolDeclarations(to);
+					const declarations = await getGjcPluginToolDeclarations(to, { includeProject: includeProjectPlugins });
 					const pluginToolResult = await loadAlwaysOnPluginTools({
 						cwd: to,
+						includeProject: includeProjectPlugins,
 						// A captured name is free only while the outgoing cwd still owns its registry entry:
 						// its MCP tool or the exact plugin object. Any other owner keeps the name reserved.
 						reservedToolNames: session.getAllToolNames().filter(name => {
@@ -3143,7 +3145,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						settings,
 					});
 					omitUnapprovedProjectStdio(loaded.configs, loaded.sources, projectMcp.allowProjectStdio);
-					const { configs: pluginConfigs } = await buildPluginMcpConfigs({ cwd: to });
+					const { configs: pluginConfigs } = await buildPluginMcpConfigs({
+						cwd: to,
+						includeProject: includeProjectPlugins,
+					});
 					const pluginNames = new Set(Object.keys(pluginConfigs));
 					const mergedConfigs = { ...loaded.configs, ...pluginConfigs };
 					const mergedSources = {
@@ -3899,7 +3904,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// Registry load performs v1-to-v2 metadata migration without importing
 		// plugin implementations. Keep this declaration phase before any subskill
 		// tool activation so an entry cannot be live on both paths.
-		const gjcToolDeclarations = trustedPromptOnly ? undefined : await getGjcPluginToolDeclarations(cwd);
+		const gjcToolDeclarations = trustedPromptOnly
+			? undefined
+			: await getGjcPluginToolDeclarations(cwd, { includeProject: includeProjectPlugins });
 
 		const gjcSubskillToolContext = options.gjcSubskillToolContext;
 		if (gjcSubskillToolContext?.parent.trim() && gjcSubskillToolContext.phase.trim()) {
@@ -3909,6 +3916,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				parent: gjcSubskillToolContext.parent,
 				phase: gjcSubskillToolContext.phase,
 				reservedToolNames: getReservedSubskillToolNames(),
+				includeProject: includeProjectPlugins,
 			});
 			if (pluginTools.length > 0) {
 				customTools.push(...pluginTools);
@@ -3926,6 +3934,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					parent: skill.name,
 					phase,
 					reservedToolNames: getReservedSubskillToolNames(),
+					includeProject: includeProjectPlugins,
 				});
 				if (pluginTools.length > 0) {
 					customTools.push(...pluginTools);
@@ -3941,7 +3950,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		let gjcActivationGeneration = 0;
 		if (!trustedPromptOnly) {
 			try {
-				gjcActivationGeneration = gjcActivationGenerationFor(await currentActivationFingerprint({ cwd }));
+				gjcActivationGeneration = gjcActivationGenerationFor(
+					await currentActivationFingerprint({ cwd, includeProject: includeProjectPlugins }),
+				);
 			} catch (error) {
 				// Without a readable activation generation no snapshot can be proven
 				// current, so publish nothing rather than a snapshot consumers cannot
@@ -3961,6 +3972,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					cwd,
 					reservedToolNames: [...getReservedSubskillToolNames(), ...customTools.map(tool => tool.name)],
 					declarations: gjcToolDeclarations,
+					includeProject: includeProjectPlugins,
 				});
 				if (pluginToolResult.tools.length > 0) {
 					customTools.push(...pluginToolResult.tools);
@@ -4261,7 +4273,14 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// tools are surfaced as always-on tools rather than gated behind MCP
 			// selection.
 			try {
-				const { configs, quarantine, serverProvenance: pluginMcpProvenance } = await buildPluginMcpConfigs({ cwd });
+				const {
+					configs,
+					quarantine,
+					serverProvenance: pluginMcpProvenance,
+				} = await buildPluginMcpConfigs({
+					cwd,
+					includeProject: includeProjectPlugins,
+				});
 				for (const q of quarantine) {
 					gjcFindings.add({
 						identity: q.identity,
@@ -4443,6 +4462,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				const pluginHookResult = await loadConstrainedPluginHooks({
 					cwd,
 					activationGeneration: gjcActivationGeneration,
+					includeProject: includeProjectPlugins,
 				});
 				if (pluginHookResult.hooks.length > 0) {
 					inlineExtensions.push(createPluginHooksExtension(pluginHookResult.hooks));
@@ -5424,7 +5444,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			let pluginSystemAppendices = "";
 			if (options.loadGjcPlugins !== false) {
 				try {
-					pluginSystemAppendices = await renderAlwaysOnSystemAppendices({ cwd: getLiveCwd() });
+					pluginSystemAppendices = await renderAlwaysOnSystemAppendices({
+						cwd: getLiveCwd(),
+						includeProject: includeProjectPlugins,
+					});
 				} catch (error) {
 					gjcProducersComplete = false;
 					logger.warn("Failed to render GJC plugin system appendices", { error: safeErrorForLog(error) });

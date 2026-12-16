@@ -407,6 +407,8 @@ export interface BuildSkillPromptMessageContext {
 	currentPhase?: string;
 	cwd?: string;
 	sessionId?: string;
+	/** False for confined sessions, which must not discover/import project plugin code. */
+	includeProject?: boolean;
 }
 
 export function getSkillSlashCommandName(skill: Pick<Skill, "name">): string {
@@ -601,6 +603,7 @@ export async function buildSkillPromptMessage(
 					skillName: skill.name,
 					activation: context.subskillActivation,
 					currentPhase: context.currentPhase,
+					...(context.includeProject === undefined ? {} : { includeProject: context.includeProject }),
 				})
 			: null;
 		if (injection) {
@@ -617,6 +620,7 @@ export async function buildSkillPromptMessage(
 					cwd: context.cwd,
 					skillName: skill.name,
 					phase: context.currentPhase,
+					...(context.includeProject === undefined ? {} : { includeProject: context.includeProject }),
 				});
 				if (advert) suffix += `\n\n${advert}`;
 			} catch {

@@ -16,9 +16,14 @@ export async function resolveSubskillActivationForSkillInvocation(input: {
 	turnId?: string;
 	skillName: string;
 	args: string;
+	includeProject?: boolean;
 }): Promise<SubskillActivationResult> {
-	const registry = await loadEffectiveGjcPluginRegistry(input.cwd);
+	const registry = await loadEffectiveGjcPluginRegistry(
+		input.cwd,
+		input.includeProject === false ? { includeProject: false } : undefined,
+	);
 	const candidates: LoadedSubskillActivation[] = [];
+	const resolutionOptions = input.includeProject === false ? { includeProject: false } : undefined;
 	for (const entry of registry) {
 		if (!entry.enabled || entry.migration?.status === "failed") continue;
 		for (const surface of entry.surfaces.subskills) {
@@ -34,6 +39,7 @@ export async function resolveSubskillActivationForSkillInvocation(input: {
 					extensionId: surface.extensionId,
 					expectedDigest: surface.sha256,
 				},
+				...resolutionOptions,
 			});
 			if (validated) candidates.push(validated.activation);
 		}

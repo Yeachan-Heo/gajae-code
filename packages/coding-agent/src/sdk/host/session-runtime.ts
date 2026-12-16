@@ -8752,6 +8752,9 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 								pid: process.pid,
 								endpointMtimeMs,
 								endpointFileId,
+								...(ctx.sessionManager.isFilesystemConfined?.() === true
+									? { filesystemScope: "cwd" as const }
+									: {}),
 								...(options.ephemeral ? { ephemeral: true } : {}),
 								...(options.lifecycleRequestId ? { lifecycleRequestId: options.lifecycleRequestId } : {}),
 								...(masterRole ? { masterRole } : {}),
@@ -8788,6 +8791,9 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 									? {}
 									: { hostIncarnation: expected.hostIncarnation }),
 								...(expected.masterRole === undefined ? {} : { masterRole: expected.masterRole }),
+								...(expected.filesystemScope === undefined
+									? {}
+									: { filesystemScope: expected.filesystemScope }),
 								activity: input.activity,
 								ts: input.activity.at,
 							});

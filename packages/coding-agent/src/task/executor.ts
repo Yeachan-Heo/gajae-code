@@ -2240,18 +2240,24 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 					? `This subagent was started with a forked snapshot of the parent conversation. Included ${forkContextSeed.metadata.includedMessages} message(s), skipped ${forkContextSeed.metadata.skippedMessages}, approximately ${forkContextSeed.metadata.approximateTokens} tokens. The snapshot is not live.${ircEnabled ? " Use IRC for live coordination." : " Rely on the explicit assignment and supplied context for coordination."}`
 					: "";
 
+			const includeProjectPlugins = !options.parentFilesystemRoot;
 			const agentSubskillBlock = options.trustedPromptOnly
 				? ""
 				: await buildAgentSubskillInjection({
 						cwd,
 						sessionId: options.parentSessionId,
 						agentName: agent.name,
+						includeProject: includeProjectPlugins,
 					});
 
 			let agentPromptAdditions = { appendix: "", advertisement: "" };
 			if (!options.trustedPromptOnly) {
 				try {
-					agentPromptAdditions = await renderAgentPromptAdditions({ cwd, agentName: agent.name });
+					agentPromptAdditions = await renderAgentPromptAdditions({
+						cwd,
+						agentName: agent.name,
+						includeProject: includeProjectPlugins,
+					});
 				} catch (error) {
 					logger.warn("Failed to render GJC plugin agent prompt additions", { error });
 				}
@@ -2658,7 +2664,9 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 			if (!options.trustedPromptOnly && options.autoloadSkills?.length) {
 				for (const skill of options.autoloadSkills) {
 					if (!projectAgentMayPreloadSkill(options.agent.source, skill.name)) continue;
-					const { message } = await buildSkillPromptMessage(skill, "");
+					const { message } = await buildSkillPromptMessage(skill, "", {
+						includeProject: includeProjectPlugins,
+					});
 					await session.sendCustomMessage(
 						{
 							customType: SKILL_PROMPT_MESSAGE_TYPE,

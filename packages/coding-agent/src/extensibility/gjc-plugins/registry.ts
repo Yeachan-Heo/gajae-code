@@ -614,16 +614,17 @@ export async function updateRegistry(
  * Defaults to the startup semantics (legacy-entry discovery + migration, which
  * may persist the migrated registry). Read-only inspection surfaces (for
  * example `gjc customize doctor`) pass `{ migrate: false }` so reporting never
- * writes to the registry.
+ * writes to the registry. Confined sessions pass `{ includeProject: false }`
+ * so repository-local bundles are never discovered or imported in the host.
  */
 export async function loadEffectiveGjcPluginRegistry(
 	cwd: string,
-	options: { migrate?: boolean } = {},
+	options: { migrate?: boolean; includeProject?: boolean } = {},
 ): Promise<GjcPluginRegistryEntry[]> {
-	const [user, project] = await Promise.all([
-		readRegistry("user", cwd, options),
-		readRegistry("project", cwd, options),
-	]);
+	const readOptions = options.migrate === undefined ? {} : { migrate: options.migrate };
+	const user = await readRegistry("user", cwd, readOptions);
+	if (options.includeProject === false) return sortRegistryEntries(user.plugins);
+	const project = await readRegistry("project", cwd, readOptions);
 	return sortRegistryEntries([...user.plugins, ...project.plugins]);
 }
 
