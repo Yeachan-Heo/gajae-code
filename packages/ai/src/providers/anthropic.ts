@@ -1536,9 +1536,15 @@ function buildClaudeCodeTlsFetchOptions(
 }
 function mergeHeaders(...headerSources: (Record<string, string> | undefined)[]): Record<string, string> {
 	const merged: Record<string, string> = {};
+	const keyByLowerName = new Map<string, string>();
 	for (const headers of headerSources) {
-		if (headers) {
-			Object.assign(merged, headers);
+		if (!headers) continue;
+		for (const [name, value] of Object.entries(headers)) {
+			const lowerName = name.toLowerCase();
+			const previousName = keyByLowerName.get(lowerName);
+			if (previousName !== undefined && previousName !== name) delete merged[previousName];
+			keyByLowerName.set(lowerName, name);
+			merged[name] = value;
 		}
 	}
 	return merged;
@@ -1659,6 +1665,28 @@ function copyDispatchBody(body: RequestInit["body"]): string | Uint8Array | unde
 	if (body instanceof ArrayBuffer) return new Uint8Array(body.slice(0));
 	if (ArrayBuffer.isView(body)) return new Uint8Array(new Uint8Array(body.buffer, body.byteOffset, body.byteLength));
 	return undefined;
+}
+
+/**
+ * Records the final Authorization header handed to the underlying fetch for each
+ * request. Anthropic's SDK applies generated auth headers before default and
+ * request headers, so provider-level header construction alone cannot tell
+ * whether a caller override replaced the selected credential on the wire.
+ */
+function wrapAnthropicFetchForAuthorizationObservation(
+	baseFetch: FetchImpl,
+	onAuthorization: (authorization: string | undefined) => void,
+): FetchImpl {
+	return Object.assign(
+		async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+			const request = input instanceof Request ? input : undefined;
+			// Fetch semantics: `init.headers` replaces the Request's headers instead of merging with them.
+			const headers = new Headers(init?.headers ?? request?.headers);
+			onAuthorization(headers.get("authorization") ?? undefined);
+			return baseFetch(input, init);
+		},
+		baseFetch.preconnect ? { preconnect: baseFetch.preconnect } : {},
+	);
 }
 
 /**
@@ -2374,6 +2402,9 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 		};
 		let rawRequestDump: RawHttpRequestDump | undefined;
 		let activeAbortTracker = createAbortSourceTracker(options?.signal);
+		let dispatchedAuthorization: string | undefined;
+		let expectedCredentialAuthorization: string | undefined;
+		let observedDispatch = false;
 
 		try {
 			const idleTimeoutMs =
@@ -2387,6 +2418,14 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 				isOAuthToken = false;
 			} else {
 				const apiKey = options?.apiKey ?? getEnvApiKey(model.provider, options?.endpointConfiguration) ?? "";
+				expectedCredentialAuthorization = expectedAnthropicCredentialAuthorization(model, apiKey, options);
+				const trackedFetch = wrapAnthropicFetchForAuthorizationObservation(
+					options?.fetch ?? fetch,
+					authorization => {
+						dispatchedAuthorization = authorization;
+						observedDispatch = true;
+					},
+				);
 
 				const extraBetas = normalizeExtraBetas(options?.betas);
 				const wantsAnthropicPriority = resolveServiceTier(options?.serviceTier, model.provider) === "priority";
@@ -2421,7 +2460,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 								}
 							}
 						: undefined,
-					fetch: options?.fetch,
+					fetch: trackedFetch,
 					requestMaxRetries: options?.requestMaxRetries,
 					maxRetryDelayMs: options?.maxRetryDelayMs,
 					streamFirstEventTimeoutMs: options?.streamFirstEventTimeoutMs,
@@ -3592,11 +3631,20 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 				if (diagnostic !== undefined) output.providerDiagnostic = diagnostic;
 			}
 			output.transportFailure = transportFailureFacts(localAbortReason ?? error) ?? output.transportFailure;
+			// The request authenticated with a caller-owned Authorization instead of the
+			// selected credential, so its rejection says nothing about that credential.
+			const authCredentialDisplaced =
+				observedDispatch &&
+				output.transportFailure !== undefined &&
+				dispatchedAuthorization !== expectedCredentialAuthorization;
+			if (authCredentialDisplaced && output.transportFailure) {
+				output.transportFailure.authCredentialDisplaced = true;
+			}
 			if (output.errorKind !== "provider_safety_stop" || !output.errorMessage) {
 				output.errorMessage =
 					localAbortReason?.message ?? (await finalizeAnthropicErrorMessage(error, rawRequestDump));
 			}
-			output.errorMessage = rewriteCopilotError(output.errorMessage, error, model.provider);
+			output.errorMessage = rewriteCopilotError(output.errorMessage, error, model.provider, authCredentialDisplaced);
 			output.duration = Date.now() - startTime;
 			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
 			stream.push({ type: "error", reason: output.stopReason, error: output });
@@ -3823,6 +3871,26 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 		fetch: requestFetch,
 		...(tlsFetchOptions ? { fetchOptions: tlsFetchOptions } : {}),
 	};
+}
+
+/**
+ * The Authorization value the provider itself generates from the selected
+ * credential. `undefined` means the credential is sent via `X-Api-Key` or a
+ * provider-specific header instead of `Authorization`.
+ */
+function expectedAnthropicCredentialAuthorization(
+	model: Model<"anthropic-messages">,
+	apiKey: string,
+	options?: AnthropicOptions,
+): string | undefined {
+	if (model.provider === "github-copilot") {
+		return `Bearer ${parseGitHubCopilotApiKey(apiKey).accessToken}`;
+	}
+	if (model.provider === "cloudflare-ai-gateway") return undefined;
+	const oauthToken = options?.isOAuth ?? isAnthropicOAuthToken(apiKey);
+	if (oauthToken) return `Bearer ${apiKey}`;
+	const baseUrl = resolveAnthropicBaseUrl(model, apiKey, options?.endpointConfiguration);
+	return isAnthropicApiBaseUrl(baseUrl) ? undefined : `Bearer ${apiKey}`;
 }
 
 function createClient(

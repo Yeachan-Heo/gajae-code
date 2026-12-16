@@ -12,6 +12,7 @@ import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { TempDir } from "@gajae-code/utils";
+import { streamAnthropic } from "../../ai/src/providers/anthropic";
 import { streamGoogleInteractions } from "../../ai/src/providers/google-interactions";
 import { streamPiNative } from "../../ai/src/providers/pi-native-client";
 
@@ -227,6 +228,60 @@ describe("AgentSession refreshes an OAuth access token the provider rejected ear
 		expect(sentAuthorization).toEqual(["Bearer caller"]);
 		expect(refresh).not.toHaveBeenCalled();
 		expect(authStorage.isCredentialAvailable("google-ai-ultra", rowId)).toBe(true);
+	});
+
+	it.each([
+		"model",
+		"request",
+	])("does not refresh displaced Copilot OAuth during managed fallback (%s)", async override => {
+		const copilot = getBundledModel<"anthropic-messages">("github-copilot", "claude-haiku-4.5");
+		const fallback = getBundledModel("openai", "gpt-4o-mini");
+		if (!copilot || !fallback) throw new Error("Expected bundled models");
+		model = {
+			...copilot,
+			headers:
+				override === "model" ? { ...(copilot.headers ?? {}), Authorization: "Bearer caller" } : copilot.headers,
+		};
+		authStorage.setRuntimeApiKey("openai", "fallback-key");
+		await authStorage.set("github-copilot", [
+			{
+				type: "oauth",
+				access: "local-copilot",
+				refresh: "copilot-refresh",
+				expires: Date.now() + HOUR_MS,
+			},
+		]);
+		const rowId = authStorage.listCredentialInventory("github-copilot")[0]?.id;
+		if (rowId === undefined) throw new Error("Expected a stored OAuth row");
+		const refresh = vi.spyOn(oauth, "refreshOAuthToken").mockRejectedValue(new Error("invalid_grant"));
+		const current = createSession(fallback);
+		const sentAuthorization: string[] = [];
+		current.agent.streamFn = (requestModel, context, options) => {
+			if (requestModel.provider !== "github-copilot") return successfulStream(requestModel);
+			const dispatchedModel =
+				override === "model"
+					? {
+							...requestModel,
+							headers: { ...(requestModel.headers ?? {}), Authorization: "Bearer caller" },
+						}
+					: requestModel;
+			return streamAnthropic(dispatchedModel as Model<"anthropic-messages">, context, {
+				...options,
+				...(override === "request" ? { headers: { Authorization: "Bearer caller" } } : {}),
+				fetch: async (_url, init) => {
+					sentAuthorization.push(new Headers(init?.headers).get("authorization") ?? "");
+					return new Response(
+						JSON.stringify({ error: { type: "authentication_error", message: "Unauthorized" } }),
+						{ status: 401, headers: { "Content-Type": "application/json" } },
+					);
+				},
+			});
+		};
+		await current.prompt("hello");
+		await current.waitForIdle();
+		expect(sentAuthorization).toEqual(["Bearer caller"]);
+		expect(refresh).not.toHaveBeenCalled();
+		expect(authStorage.isCredentialAvailable("github-copilot", rowId)).toBe(true);
 	});
 
 	it("refreshes a Google AI Ultra early 401 before advancing managed fallback", async () => {

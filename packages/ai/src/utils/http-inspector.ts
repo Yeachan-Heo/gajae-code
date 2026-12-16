@@ -271,14 +271,23 @@ export function withHttpStatus(error: unknown, status: number): Error {
  *        400 because only some of Copilot's backends have the model. After the
  *        in-request retry exhausts, surface guidance rather than the raw error.
  * 401 = token invalid/expired → credential removal is safe, prompt re-login.
+ *       A caller-owned Authorization header that replaced the selected token is
+ *       not the token's rejection, so leave the error untouched in that case.
  * 403 = token valid but access denied (plan, model policy, org restriction) →
  *       do NOT reuse the auth-failed string (which triggers credential removal).
  */
-export function rewriteCopilotError(errorMessage: string, error: unknown, provider: string): string {
+export function rewriteCopilotError(
+	errorMessage: string,
+	error: unknown,
+	provider: string,
+	authCredentialDisplaced = false,
+): string {
 	if (provider !== "github-copilot") return errorMessage;
 	const status = extractHttpStatusFromError(error);
 	if (status === 401) {
-		return `GitHub Copilot authentication failed (HTTP 401). Your token may have been revoked. Please re-login with /login github-copilot`;
+		return authCredentialDisplaced
+			? errorMessage
+			: `GitHub Copilot authentication failed (HTTP 401). Your token may have been revoked. Please re-login with /login github-copilot`;
 	}
 	if (status === 403) {
 		return `GitHub Copilot access denied (HTTP 403). Your account may not have access to this model or feature. Check your Copilot plan or model policy settings.`;
