@@ -1006,15 +1006,23 @@ describe("desktop activity and preferences over the real transport", () => {
 		const { dto, sdk } = f.first;
 		const action = { type: "defaults.threshold", compactionThreshold: 64000 };
 		const input = { sessionId: dto.id, writerId: dto.writerId, sessionGeneration: dto.controlGeneration, action };
+		const sibling = await f.open();
 		const before = sdk.settings.getGlobal("compaction.thresholdTokens");
 		for (const changed of [{ writerId: "previous-writer" }, { sessionGeneration: -1 }]) {
+			const start = f.frames.length;
 			await expect(f.call("preferences.apply", { ...input, ...changed })).rejects.toThrow("Reopen model defaults");
+			expect(f.frames.slice(start).filter(frame => frame.type === "session" && frame.session.id === dto.id)).toEqual(
+				[],
+			);
 			expect(sdk.settings.getGlobal("compaction.thresholdTokens")).toBe(before);
 		}
 		const result = await f.call<DesktopPreferenceResult>("preferences.apply", input);
 		expect(result).toMatchObject({ applied: "defaults.threshold", scope: "default", durability: "persisted" });
 		expect(result.preferences?.defaults.compactionThreshold).toBe(64000);
 		expect(sdk.settings.getGlobal("compaction.thresholdTokens")).toBe(64000);
+		const other = await f.call<DesktopPreferences>("preferences.get", { sessionId: sibling.dto.id });
+		expect(other.defaults.compactionThreshold).toBe(64000);
+		expect(sibling.sdk.settings.getGlobal("compaction.thresholdTokens")).toBe(64000);
 	});
 
 	test("session profile selection changes real model/roles but not another session or durable default", async () => {

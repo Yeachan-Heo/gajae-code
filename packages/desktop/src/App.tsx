@@ -822,6 +822,7 @@ export default function App() {
 	const connected = snapshot !== null && !fatal && recoveryReady;
 	/** The Providers dialog is its own native modal, so it stacks above Settings when opened there. */
 	const [providersOpen, setProvidersOpen] = useState(false);
+	const defaultsWriteEpoch = useRef(0);
 	const [defaultsEditor, setDefaultsEditor] = useState<{
 		owner: string;
 		defaults: DesktopPreferences["defaults"];
@@ -1212,8 +1213,13 @@ export default function App() {
 			models => land(current => ({ ...current, models, loading: false, modelsError: undefined })),
 			error => land(current => ({ ...current, models: [], loading: false, modelsError: failure(error) })),
 		);
+		const readEpoch = defaultsWriteEpoch.current;
 		void request<DesktopPreferences>("preferences.get", { sessionId: selected }).then(
-			preferences =>
+			preferences => {
+				if (!alive || modelOwnerRef.current !== owner || readEpoch !== defaultsWriteEpoch.current) return;
+				setDefaultsEditor(editor =>
+					editor?.owner === owner ? { ...editor, defaults: preferences.defaults } : editor,
+				);
 				land(current => ({
 					...current,
 					roles: preferences.roles,
@@ -1221,7 +1227,8 @@ export default function App() {
 					defaults: preferences.defaults,
 					preferencesLoading: false,
 					preferencesError: undefined,
-				})),
+				}));
+			},
 			// Unsupported preferences do not invalidate the owner's model registry.
 			// Leave their capabilities absent and their error visible, not fabricated.
 			error => land(current => ({ ...current, preferencesLoading: false, preferencesError: failure(error) })),
@@ -3452,15 +3459,24 @@ export default function App() {
 					onClose={() => setDefaultsEditor(null)}
 					onApply={async action => {
 						if (modelOwnerRef.current !== modelOwner) throw new Error(t("shell.modelsLoadFailed"));
-						const result = await request<DesktopPreferenceResult>("preferences.apply", {
-							sessionId: session.id,
-							writerId: session.writerId,
-							sessionGeneration: session.controlGeneration,
-							action,
-						});
-						if (modelOwnerRef.current !== modelOwner) return null;
+						let result: DesktopPreferenceResult | undefined;
+						try {
+							result = await request<DesktopPreferenceResult>("preferences.apply", {
+								sessionId: session.id,
+								writerId: session.writerId,
+								sessionGeneration: session.controlGeneration,
+								action,
+							});
+						} catch (error) {
+							const receipt = error instanceof DesktopRequestError ? error.preferenceOutcome : undefined;
+							if (!receipt?.applied || receipt.durability !== "persisted") throw error;
+							if (modelOwnerRef.current === modelOwner && error instanceof Error) setNotice(error.message);
+						}
+						// A confirmed global change invalidates reads started before the commit, even
+						// when a different conversation has since become the active owner.
+						defaultsWriteEpoch.current++;
 						setModelCatalogRevision(value => value + 1);
-						return result.preferences?.defaults ?? null;
+						return modelOwnerRef.current === modelOwner ? (result?.preferences?.defaults ?? null) : null;
 					}}
 				/>
 			)}

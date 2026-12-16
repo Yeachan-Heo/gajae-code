@@ -1050,7 +1050,21 @@ suite("mounted model and preset scope confirmation", () => {
 			await page.keyboard.type('0');
 			await page.click('.model-defaults-section:last-of-type button[type="submit"]');
 			await page.waitForFunction(() => window.fixture.requests().filter(r => r.method === 'preferences.apply').length === 2);
-			expect((await selectionWrites(page))[1]!.params.action).toEqual({type:'defaults.threshold',compactionThreshold:0});
+			const threshold = (await selectionWrites(page))[1]!;
+			expect(threshold.params.action).toEqual({type:'defaults.threshold',compactionThreshold:0});
+			const reads = await page.evaluate(() => window.fixture.requests().filter(r => r.method === 'preferences.get').length);
+			await page.evaluate(id => window.fixture.emit({type:'response', id, ok:false, error:'Saved but publication failed', preferenceOutcome:{applied:true, scope:'global', durability:'persisted', application:'settings'}}), threshold.id);
+			await page.waitForSelector('.model-defaults-section:last-of-type [role="status"]');
+			await page.waitForFunction(n => window.fixture.requests().filter(r => r.method === 'preferences.get').length > n, {}, reads);
+			await page.evaluate(result => {
+				const read = window.fixture.requests().filter(r => r.method === 'preferences.get').at(-1)!;
+				window.fixture.emit({type:'response', id:read.id, ok:true, result});
+			}, {...deferralPreferences, defaults:{...deferralPreferences.defaults,compactionThreshold:0}});
+			await page.waitForSelector('.model-defaults-section:last-of-type [role="status"]', {hidden:true});
+			await page.$eval(input, el => (el as HTMLInputElement).select());
+			await page.keyboard.type('-1');
+			await page.waitForSelector('.model-defaults-section:last-of-type button[type="submit"]:enabled');
+			expect(await selectionWrites(page)).toHaveLength(2);
 			await replaceWriter('second');
 			await page.waitForSelector('.model-defaults-dialog', {hidden:true});
 		} finally { await closeFixture(context, page); }

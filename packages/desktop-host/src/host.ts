@@ -931,6 +931,8 @@ export class DesktopHost {
 	#failedCatalogRefreshes = new WeakSet<ModelRegistry>();
 	#catalogRefreshTail: Promise<void> = Promise.resolve();
 	#settings?: Settings;
+	#defaultsRevision = 0;
+	#defaultsReadRevision = new WeakMap<Settings, number>();
 	#init?: Promise<void>;
 	#saving: Promise<void> = Promise.resolve();
 	#saveFailures: unknown[] = [];
@@ -4803,31 +4805,39 @@ export class DesktopHost {
 			// Availability depends on the catalog, so read it after a refresh in flight lands, as
 			// `models.list` does.
 			await this.#catalogRefreshTail;
+			// Each embedded session owns its own Settings snapshot. Refresh on demand after
+			// a global edit, not by replaying the write into every live conversation.
+			while ((this.#defaultsReadRevision.get(live.settings) ?? 0) < this.#defaultsRevision) {
+				const revision = this.#defaultsRevision;
+				await live.settings.flushOrThrow();
+				this.#defaultsReadRevision.set(live.settings, revision);
+			}
 			return live.preferences.read();
 		}
 		if (method === "preferences.apply") {
+			const action = params.action;
+			const type: unknown =
+				action && typeof action === "object" ? Object.getOwnPropertyDescriptor(action, "type")?.value : undefined;
+			const defaults = typeof type === "string" && type.startsWith("defaults.");
+			// Exclusive admission clears the current writer's error and publishes busy state.
+			if (
+				defaults &&
+				(params.writerId !== live.writerId || params.sessionGeneration !== live.sdk.sessionLifecycle.generation)
+			)
+				throw new DesktopPreferenceError(
+					"stale_preferences",
+					"Reopen model defaults for the current conversation.",
+				);
 			let outcome: SdkPreferenceOutcome | undefined;
 			let preferenceError: DesktopPreferenceError | undefined;
 			try {
 				const committed = await this.#exclusive(live, async () => {
 					try {
-						const action = params.action;
-						if (action && typeof action === "object") {
-							const type: unknown = Object.getOwnPropertyDescriptor(action, "type")?.value;
-							if (
-								typeof type === "string" &&
-								type.startsWith("defaults.") &&
-								(params.writerId !== live.writerId ||
-									params.sessionGeneration !== live.sdk.sessionLifecycle.generation)
-							)
-								throw new DesktopPreferenceError(
-									"stale_preferences",
-									"Reopen model defaults for the current conversation.",
-								);
-						}
 						const result = await live.preferences.commit(action);
 						// Capture before #exclusive's ancillary persistence/publication can fail.
 						outcome = result.outcome;
+						if (defaults || (result.applied === "role.set" && result.scope === "default"))
+							this.#defaultsRevision++;
 						return result;
 					} catch (error) {
 						if (error instanceof DesktopPreferenceError && error.outcome) {
