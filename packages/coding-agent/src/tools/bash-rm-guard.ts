@@ -47,6 +47,8 @@ export interface RecursiveDeleteGuardOptions {
 	directoryId?: (target: string) => string | undefined;
 	/** Preloaded mount table for a Windows POSIX shell. Defaults to reading the shell's fstab. */
 	posixMounts?: WindowsPosixMounts;
+	/** Preloaded mount points for Linux find traversal checks. Defaults to reading /proc/self/mountinfo. */
+	linuxMountPoints?: string[];
 }
 
 export interface RecursiveDeleteGuardResult {
@@ -107,6 +109,8 @@ interface State {
 		/** An option that can affect pathname expansion could not be determined. */
 		unknown: boolean;
 	};
+	/** Whether shell tracing may expand PS4 command substitutions. */
+	xtrace: boolean | undefined;
 }
 
 export interface WindowsPosixMounts {
@@ -129,8 +133,10 @@ interface Context {
 	/** Verified mount configuration for a Windows POSIX shell. */
 	posixMounts?: WindowsPosixMounts;
 	darwin: boolean;
+	linux: boolean;
 	realpath: boolean;
 	directoryId?: (target: string) => string | undefined;
+	linuxMountPoints?: string[];
 	/** Shared even across subshells: they can change the same filesystem. */
 	linksMayChange: boolean;
 	unmodeledScope?: string;
@@ -1020,6 +1026,23 @@ function comparableWindowsRoot(root: string): string {
 	return root.replace(/\\/gu, "/").replace(/\/+$/u, "").toLowerCase();
 }
 
+function canonicalEnvironmentKey(name: string, ctx: Context): string {
+	return ctx.windows && name.toUpperCase() === "PATH" ? "PATH" : name;
+}
+
+/** Match Windows native env handling: canonical PATH key with later overrides winning. */
+function normalizeGuardEnvironment(
+	env: Record<string, string | undefined>,
+	windows: boolean,
+): Record<string, string | undefined> {
+	const normalized: Record<string, string | undefined> = {};
+	for (const [key, value] of Object.entries(env)) {
+		const canonical = windows && key.toUpperCase() === "PATH" ? "PATH" : key;
+		normalized[canonical] = value;
+	}
+	return normalized;
+}
+
 function pathVariableValue(state: State): { known: boolean; text?: string } {
 	if (state.vars.has("PATH")) {
 		const values = state.vars.get("PATH");
@@ -1580,6 +1603,27 @@ function findDeletionActionPrograms(
 	return programs;
 }
 
+function findActionsMayChangeLinks(args: Word[], state: State, baseState: State, ctx: Context): boolean {
+	const texts = args.map(arg => textOf(arg, state, ctx));
+	if (texts.includes(undefined)) return true;
+	for (let index = 0; index < texts.length; index += 1) {
+		if (!["-exec", "-execdir", "-ok", "-okdir"].includes(texts[index] ?? "")) continue;
+		let end = index + 1;
+		while (end < texts.length && texts[end] !== ";" && !(texts[end] === "+" && texts[end - 1] === "{}")) end += 1;
+		const action = unwrapWords(args.slice(index + 1, end), state, ctx);
+		index = end;
+		if (action.error || action.splitString || action.chdirs.length) return true;
+		const [program, ...rest] = action.words;
+		const name = program ? textOf(program, state, ctx) : undefined;
+		if (!name) return true;
+		const base = executable(name, ctx);
+		if (SHELLS.has(base)) return true;
+		const actionState = overlayStateDelta(baseState, action.child, state);
+		if (commandMayChangeLinks(base, rest, actionState, ctx)) return true;
+	}
+	return false;
+}
+
 function startPaths(args: Word[], state: State, ctx: Context): Expansion[] {
 	// Unlike rm, find may dereference the final link or read entirely external roots.
 	if (args.some(arg => ["-L", "-H", "-follow", "-files0-from"].includes(textOf(arg, state, ctx) ?? ""))) {
@@ -1605,6 +1649,79 @@ function startPaths(args: Word[], state: State, ctx: Context): Expansion[] {
 		starts.push(...expandWord(args[index]!, state, ctx));
 	}
 	return starts.length > 0 ? starts : [literal(".")];
+}
+
+function unescapeMountInfoPath(value: string): string {
+	return value.replace(/\\([0-7]{3})/gu, (_, octal: string) => String.fromCharCode(Number.parseInt(octal, 8)));
+}
+
+function loadLinuxMountPoints(): string[] | undefined {
+	try {
+		const content = fs.readFileSync("/proc/self/mountinfo", "utf8");
+		const points: string[] = [];
+		for (const line of content.split("\n")) {
+			if (!line.trim()) continue;
+			const fields = line.trim().split(/\s+/u);
+			if (fields.length < 6) return undefined;
+			points.push(unescapeMountInfoPath(fields[4]!));
+		}
+		return points;
+	} catch {
+		return undefined;
+	}
+}
+
+function pathContainsMount(root: string, mountPoint: string): boolean {
+	const normalizedRoot = root === "/" ? "/" : root.replace(/\/+$/u, "");
+	const normalizedMount = mountPoint === "/" ? "/" : mountPoint.replace(/\/+$/u, "");
+	if (normalizedRoot === "/") return normalizedMount.startsWith("/");
+	return normalizedMount === normalizedRoot || normalizedMount.startsWith(`${normalizedRoot}/`);
+}
+
+function checkLinuxFindMountTraversal(starts: Expansion[], state: State, ctx: Context): string | undefined {
+	if (!ctx.linux) return undefined;
+	if (!ctx.realpath && ctx.linuxMountPoints === undefined) return undefined;
+	const mountPoints = ctx.linuxMountPoints ?? loadLinuxMountPoints();
+	if (!mountPoints) return "the find traversal's mount topology cannot be checked";
+	for (const start of starts) {
+		const startText = start.text;
+		if (startText === undefined) continue;
+		if (start.globbed) return "the find traversal's mount topology cannot be checked";
+		const absolute = ctx.pathApi.isAbsolute(startText);
+		if (!absolute && state.cwdUnknown) continue;
+		const targets = absolute ? [startText] : state.cwds.map(cwd => ctx.pathApi.resolve(cwd, startText));
+		for (const target of targets) {
+			for (const form of canonical(ctx.pathApi.resolve(target), ctx)) {
+				for (const mountPoint of mountPoints) {
+					if (!pathContainsMount(form, mountPoint)) continue;
+					const hit = protectedHit(mountPoint, ctx);
+					if (hit) return `the find traversal crosses a mounted alias: ${hit}`;
+				}
+			}
+		}
+	}
+	return undefined;
+}
+
+function checkFindDeletion(
+	args: Word[],
+	state: State,
+	runtimeProgram: string | undefined,
+	runtimeState: State,
+	ctx: Context,
+): string | undefined {
+	const operands = findDeleteOperands(args, state, ctx);
+	if (findActionsMayChangeLinks(args, state, runtimeState, ctx)) ctx.linksMayChange = true;
+	if (!operands) return undefined;
+	const runtimeProblem = checkWindowsRuntimeForOperands(runtimeProgram, operands, runtimeState, ctx);
+	if (runtimeProblem) return refusal(runtimeProblem);
+	for (const action of findDeletionActionPrograms(args, state, runtimeState, ctx)) {
+		const actionProblem = checkWindowsRuntimeForOperands(action.program, operands, action.state, ctx);
+		if (actionProblem) return refusal(actionProblem);
+	}
+	const mountProblem = checkLinuxFindMountTraversal(startPaths(args, state, ctx), state, ctx);
+	if (mountProblem) return refusal(mountProblem);
+	return checkOperands(operands, state, ctx);
 }
 
 function stdinRedirect(command: Command): Redirect | undefined {
@@ -1718,8 +1835,9 @@ function unwrapWords(
 		// assignments. Earlier operands do not affect expansion of later ones.
 		if (wrapped && (assignment || text?.includes("="))) {
 			if (child === state) child = cloneState(state);
-			const key = text?.split("=", 1)[0] ?? assignment!.name;
-			child.vars.set(key, [text === undefined ? unknown() : literal(text.slice(key.length + 1))]);
+			const rawKey = text?.split("=", 1)[0] ?? assignment!.name;
+			const key = canonicalEnvironmentKey(rawKey, ctx);
+			child.vars.set(key, [text === undefined ? unknown() : literal(text.slice(rawKey.length + 1))]);
 			index += 1;
 			continue;
 		}
@@ -1775,6 +1893,42 @@ function unwrapWords(
 				}
 				continue;
 			}
+			if (name === "timeout") {
+				const invalid = () => ({ words: [], chdirs, child, error: "timeout options cannot be checked" });
+				if (option.startsWith("--")) {
+					const equals = option.indexOf("=");
+					const optionName = equals === -1 ? option : option.slice(0, equals);
+					const attached = equals === -1 ? "" : option.slice(equals + 1);
+					if (["--foreground", "--preserve-status", "--verbose", "--help", "--version"].includes(optionName)) {
+						if (equals !== -1) return invalid();
+						continue;
+					}
+					if (optionName === "--kill-after" || optionName === "--signal") {
+						if (equals !== -1) {
+							if (attached === "") return invalid();
+							continue;
+						}
+						if (index >= words.length || textOf(words[index]!, state, ctx) === undefined) return invalid();
+						index += 1;
+						continue;
+					}
+					return invalid();
+				}
+				for (let pos = 1; pos < option.length; pos += 1) {
+					const flag = option[pos]!;
+					if (flag === "f" || flag === "p" || flag === "v") continue;
+					if (flag === "k" || flag === "s") {
+						const rest = option.slice(pos + 1);
+						if (rest === "") {
+							if (index >= words.length || textOf(words[index]!, state, ctx) === undefined) return invalid();
+							index += 1;
+						}
+						break;
+					}
+					return invalid();
+				}
+				continue;
+			}
 			const shortDir = name === "sudo" ? "-D" : "-C";
 			if (
 				(name === "env" || name === "sudo") &&
@@ -1804,13 +1958,13 @@ function unwrapWords(
 						return { words: [], chdirs, child, error: "env unset variable cannot be checked" };
 					}
 					if (child === state) child = cloneState(state);
-					child.vars.set(unsetName, null);
+					child.vars.set(canonicalEnvironmentKey(unsetName, ctx), null);
 					continue;
 				}
 				if (option === "-i" || option === "--ignore-environment") {
 					if (child === state) child = cloneState(state);
 					for (const key of new Set([...child.vars.keys(), ...Object.keys(child.env)])) {
-						child.vars.set(key, null);
+						child.vars.set(canonicalEnvironmentKey(key, ctx), null);
 					}
 					continue;
 				}
@@ -1994,6 +2148,139 @@ function hasActiveBashEnv(state: State): boolean {
 	return value !== undefined && value !== "";
 }
 
+type VariableValueInfo = { kind: "unset" } | { kind: "known"; text: string } | { kind: "unknown" };
+
+function variableValueInfo(name: string, state: State): VariableValueInfo {
+	if (state.vars.has(name)) {
+		const value = state.vars.get(name);
+		if (value === undefined || value === null) return { kind: "unset" };
+		if (value.length === 1 && value[0]!.text !== undefined) return { kind: "known", text: value[0]!.text };
+		return { kind: "unknown" };
+	}
+	const value = state.env[name];
+	return value === undefined ? { kind: "unset" } : { kind: "known", text: value };
+}
+
+function shellOptionsXtrace(state: State): boolean | undefined {
+	const options = variableValueInfo("SHELLOPTS", state);
+	if (options.kind !== "known") return options.kind === "unknown" ? undefined : false;
+	return options.text.split(":").includes("xtrace");
+}
+
+/** Extract executable command substitutions from an xtrace prompt value. */
+function scanPromptHooks(text: string): { scripts: string[]; unknown: boolean } {
+	const scripts: string[] = [];
+	let unknown = false;
+	let index = 0;
+	while (index < text.length) {
+		const char = text[index]!;
+		if (char === "\\") {
+			index += 2;
+			continue;
+		}
+		if (char === "`") {
+			let end = index + 1;
+			let body = "";
+			while (end < text.length && text[end] !== "`") {
+				if (text[end] === "\\" && end + 1 < text.length) {
+					body += "$`\\".includes(text[end + 1]!) ? text[end + 1] : `${text[end]}${text[end + 1]}`;
+					end += 2;
+				} else body += text[end++];
+			}
+			if (end >= text.length) {
+				unknown = true;
+				break;
+			}
+			scripts.push(body);
+			index = end + 1;
+			continue;
+		}
+		if (char === "$" && text[index + 1] === "(") {
+			if (text[index + 2] === "(") {
+				unknown = true;
+				index += 2;
+				continue;
+			}
+			const end = matchParen(text, index + 1);
+			if (end >= text.length) {
+				unknown = true;
+				break;
+			}
+			scripts.push(text.slice(index + 2, end));
+			index = end + 1;
+			continue;
+		}
+		if (char === "$" && text[index + 1] === "[") {
+			unknown = true;
+			index += 2;
+			continue;
+		}
+		if (char === "$" && text[index + 1] === "{") {
+			const close = text.indexOf("}", index + 2);
+			if (close === -1) {
+				unknown = true;
+				break;
+			}
+			if (/@[pP]/u.test(text.slice(index + 2, close))) unknown = true;
+		}
+		index += 1;
+	}
+	return { scripts, unknown };
+}
+
+function checkXtracePrompt(state: State, ctx: Context, depth: number): string | undefined {
+	if (state.xtrace === false) return undefined;
+	const ps4 = variableValueInfo("PS4", state);
+	if (ps4.kind === "unset") return undefined;
+	if (ps4.kind === "unknown") return refusal("shell xtrace prompt hooks cannot be checked");
+	const scanned = scanPromptHooks(ps4.text);
+	if (scanned.unknown) return refusal("shell xtrace prompt hooks cannot be checked");
+	if (scanned.scripts.length === 0) return undefined;
+	const hookState = cloneState(state);
+	hookState.xtrace = false;
+	return checkNested(scanned.scripts, hookState, ctx, depth);
+}
+
+function applySetEffects(args: Word[], state: State, ctx: Context) {
+	for (let index = 0; index < args.length; index += 1) {
+		const text = textOf(args[index], state, ctx);
+		if (text === undefined) {
+			state.xtrace = undefined;
+			return;
+		}
+		if (text === "--" || text === "-" || text === "+" || !/^[-+]/u.test(text)) return;
+		const enable = text.startsWith("-");
+		let flags = text.slice(1);
+		if (!/^[A-Za-z]*$/u.test(flags)) {
+			state.xtrace = undefined;
+			return;
+		}
+		while (flags.length > 0) {
+			const flag = flags[0]!;
+			flags = flags.slice(1);
+			if (flag === "x") {
+				state.xtrace = enable;
+				continue;
+			}
+			if (flag === "o") {
+				let option: string | undefined;
+				if (flags.length > 0) {
+					option = flags;
+					flags = "";
+				} else if (index + 1 < args.length) {
+					index += 1;
+					option = textOf(args[index]!, state, ctx);
+				}
+				if (option === undefined) {
+					state.xtrace = undefined;
+					return;
+				}
+				if (option === "xtrace") state.xtrace = enable;
+			}
+		}
+	}
+}
+
 /** Joins words into the script `eval` or `env -S` would run, once per expansion. */
 function scriptsOf(words: Word[], state: State, ctx: Context): string[] {
 	let scripts = [""];
@@ -2013,6 +2300,7 @@ function cloneState(state: State): State {
 		pendingCwds: [...state.pendingCwds],
 		cwdUnknown: state.cwdUnknown,
 		globOptions: { ...state.globOptions },
+		xtrace: state.xtrace,
 	};
 }
 
@@ -2243,8 +2531,10 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 		let interactive = false;
 		let noprofile = false;
 		let norc = false;
+		let zshNoRcs = false;
 		let rcFileSpecified = false;
 		let rcFile: string | undefined;
+		let xtrace = base === "zsh" ? false : shellOptionsXtrace(nestedState);
 		for (; index < args.length; index += 1) {
 			const text = textOf(args[index], state, ctx);
 			if (text === "--") {
@@ -2253,6 +2543,12 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 			}
 			if (text === undefined && !inline && base === "bash") return refusal("bash arguments cannot be checked");
 			if (text === undefined || !/^[-+]./u.test(text)) break;
+			if (base === "zsh" && text.startsWith("--")) {
+				if (text === "--no-rcs") zshNoRcs = true;
+				else if (text === "--login") login = true;
+				else if (text === "--interactive") interactive = true;
+				continue;
+			}
 			if (base === "bash" && text.startsWith("--")) {
 				if (text === "--rcfile" || text === "--init-file") {
 					rcFileSpecified = true;
@@ -2275,21 +2571,39 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 				const flags = text.slice(1);
 				if (flags.includes("i")) interactive = true;
 				if (flags.includes("l")) login = true;
+				if (flags.includes("x")) xtrace = true;
+				if (base === "zsh" && flags.includes("f")) zshNoRcs = true;
+			} else if (text.startsWith("+")) {
+				const flags = text.slice(1);
+				if (flags.includes("x")) xtrace = false;
+				if (base === "zsh" && flags.includes("f")) zshNoRcs = false;
 			}
 			if (/^-[A-Za-z]*c/u.test(text)) inline = true;
 			if (/^-[A-Za-z]*s/u.test(text)) stdin = true;
 			if (/^[-+][A-Za-z]*[oO]$/u.test(text)) {
 				const option = index + 1 < args.length ? textOf(args[index + 1], state, ctx) : undefined;
 				index += 1;
+				const enable = text.startsWith("-");
+				if (text.includes("o")) {
+					if (base === "bash" && option === "xtrace") xtrace = enable;
+					if (base === "zsh" && option !== undefined) {
+						const normalized = option.toLowerCase().replace(/_/gu, "");
+						if (normalized === "norcs") zshNoRcs = enable;
+						else if (normalized === "rcs") zshNoRcs = !enable;
+					}
+				}
 				if (text.includes("O")) {
 					if (nestedState === unwrapped.child) nestedState = cloneState(unwrapped.child);
-					const enable = text.startsWith("-");
 					if (option === undefined) nestedState.globOptions.unknown = true;
 					else if (option === "nocaseglob") nestedState.globOptions.nocaseglob = enable;
 					else if (option === "globstar") nestedState.globOptions.globstar = enable;
 					else if (option === "globasciiranges") nestedState.globOptions.unknown = true;
 				}
 			}
+		}
+		if (xtrace !== nestedState.xtrace) {
+			if (nestedState === unwrapped.child) nestedState = cloneState(unwrapped.child);
+			nestedState.xtrace = xtrace;
 		}
 		let scripts: string[] | undefined;
 		if (inline) scripts = args[index] ? expandWord(args[index]!, state, ctx).map(e => e.script) : undefined;
@@ -2299,12 +2613,18 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 				return refusal("the shell pipeline input cannot be checked");
 			}
 		}
+		const traceProblem = checkXtracePrompt(nestedState, ctx, depth);
+		if (traceProblem) return traceProblem;
 		let startupProblem: string | undefined;
 		if (base === "bash" && hasActiveBashEnv(nestedState)) {
 			startupProblem = "BASH_ENV startup files can redefine deletion commands";
 		}
+		if (base === "zsh" && !zshNoRcs) {
+			startupProblem ??= "zsh startup files can redefine deletion commands";
+		}
 		const loadsStartupFiles =
-			(login && !noprofile) || (interactive && (rcFileSpecified ? rcFile !== "/dev/null" : !norc));
+			!(base === "zsh" && zshNoRcs) &&
+			((login && !noprofile) || (interactive && (rcFileSpecified ? rcFile !== "/dev/null" : !norc)));
 		if (loadsStartupFiles) {
 			startupProblem ??= "interactive or login shell startup files can redefine deletion commands";
 		}
@@ -2377,12 +2697,7 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 				fixedWords.push(word);
 				fixedExpansions.push(expansion);
 			}
-			const checkFind = (words: Word[]) => {
-				const operands = findDeleteOperands(words, state, ctx);
-				if (!operands) return undefined;
-				const runtimeProblem = checkWindowsRuntimeForOperands(inner, operands, runtimeState, ctx);
-				return runtimeProblem ? refusal(runtimeProblem) : checkOperands(operands, state, ctx);
-			};
+			const checkFind = (words: Word[]) => checkFindDeletion(words, state, inner, runtimeState, ctx);
 			if (items.length === 0) return checkFind(fixedWords);
 			const usesReplacement = fixedExpansions.some(expansion => expansion.text?.includes(replacement));
 			for (const item of items) {
@@ -2437,10 +2752,8 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 			if (!word) return refusal("its targets come from input that cannot be checked before the command runs");
 			inputWords.push(word);
 		}
-		const operands = findDeleteOperands([...innerArgs, ...inputWords], state, ctx);
-		if (!operands) return undefined;
-		const runtimeProblem = checkWindowsRuntimeForOperands(inner, operands, runtimeState, ctx);
-		return runtimeProblem ? refusal(runtimeProblem) : checkOperands(operands, state, ctx);
+		const operands = checkFindDeletion([...innerArgs, ...inputWords], state, inner, runtimeState, ctx);
+		return operands;
 	}
 	if (base === "rm") {
 		const operands = recursiveRmOperands(args, state, ctx);
@@ -2449,15 +2762,7 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 		return runtimeProblem ? refusal(runtimeProblem) : checkOperands(operands, state, ctx);
 	}
 	if (base === "find") {
-		const operands = findDeleteOperands(args, state, ctx);
-		if (!operands) return undefined;
-		const runtimeProblem = checkWindowsRuntimeForOperands(program, operands, unwrapped.child, ctx);
-		if (runtimeProblem) return refusal(runtimeProblem);
-		for (const action of findDeletionActionPrograms(args, state, unwrapped.child, ctx)) {
-			const actionProblem = checkWindowsRuntimeForOperands(action.program, operands, action.state, ctx);
-			if (actionProblem) return refusal(actionProblem);
-		}
-		return checkOperands(operands, state, ctx);
+		return checkFindDeletion(args, state, program, unwrapped.child, ctx);
 	}
 	return undefined;
 }
@@ -2465,9 +2770,10 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 type Assignment = NonNullable<ReturnType<typeof assignmentOf>>;
 
 function assign(assignment: Assignment, state: State, ctx: Context) {
+	const name = canonicalEnvironmentKey(assignment.name, ctx);
 	let value = assignedValue(assignment.value, state, ctx);
 	if (assignment.append) {
-		const previous = isSet(assignment.name, state) ? lookupVariable(assignment.name, state) : [literal("")];
+		const previous = isSet(name, state) ? lookupVariable(name, state) : [literal("")];
 		const [before] = previous;
 		const [after] = value;
 		value =
@@ -2475,7 +2781,7 @@ function assign(assignment: Assignment, state: State, ctx: Context) {
 				? [literal(before.text + after.text)]
 				: [unknown()];
 	}
-	state.vars.set(assignment.name, value);
+	state.vars.set(name, value);
 }
 
 function resolvePhysicalDirectory(base: string, target: string, ctx: Context): string | undefined {
@@ -2601,8 +2907,10 @@ function applyEffects(simple: Simple, state: State, ctx: Context) {
 	} else if (program === "unset") {
 		for (const arg of args) {
 			const variable = textOf(arg, state, ctx);
-			if (variable && !variable.startsWith("-")) state.vars.set(variable, null);
+			if (variable && !variable.startsWith("-")) state.vars.set(canonicalEnvironmentKey(variable, ctx), null);
 		}
+	} else if (program === "set") {
+		applySetEffects(args, state, ctx);
 	} else if (program === "read") {
 		applyReadEffects(args, state, ctx);
 	} else if (program === "mapfile" || program === "readarray") {
@@ -2798,6 +3106,8 @@ function checkScript(script: string, state: State, ctx: Context, depth: number):
 	let replaying = false;
 	for (let index = 0; index < commands.length; index++) {
 		const command = commands[index]!;
+		const traceProblem = checkXtracePrompt(state, ctx, depth);
+		if (traceProblem) return traceProblem;
 		const keyword = textOf(command.words[0], state, ctx);
 		// Definitions are not invocations. Do not trust effects replayed across a function boundary.
 		if (keyword === "function" || (command.next === "(" && command.words.length === 1)) {
@@ -2816,6 +3126,7 @@ function checkScript(script: string, state: State, ctx: Context, depth: number):
 					if (values !== entry.vars.get(name)) state.vars.set(name, [unknown()]);
 				}
 				mergeGlobOptions(state, entry);
+				if (state.xtrace !== entry.xtrace) state.xtrace = undefined;
 				// Recheck earlier uses with loop-carried mutations. Only replay the
 				// outer loop to keep work bounded even for deeply nested loops.
 				if (!loops.length) {
@@ -2863,6 +3174,7 @@ function checkScript(script: string, state: State, ctx: Context, depth: number):
 			}
 			state.cwds = [...new Set([...state.cwds, ...before.cwds])];
 			mergeGlobOptions(state, before);
+			if (state.xtrace !== before.xtrace) state.xtrace = undefined;
 		}
 		if (command.next !== "&&" && command.next !== "|" && state.pendingCwds.length > 0) {
 			state.cwds = [...new Set([...state.cwds, ...state.pendingCwds])];
@@ -2887,8 +3199,10 @@ export function checkRecursiveDeletion(
 		pathApi,
 		windows,
 		darwin: platform === "darwin",
+		linux: platform === "linux",
 		realpath: platform === process.platform,
 		directoryId: options.directoryId ?? (platform === process.platform ? directoryId : undefined),
+		linuxMountPoints: options.linuxMountPoints,
 		linksMayChange: false,
 		requiresFreshShell: false,
 	};
@@ -2921,7 +3235,8 @@ export function checkRecursiveDeletion(
 		}
 	}
 	ctx.targets = protectedTargets(cwd, homes, sessionRoot, ctx);
-	const env: Record<string, string | undefined> = { ...(options.env ?? process.env), PWD: undefined };
+	const env = normalizeGuardEnvironment(options.env ?? process.env, windows);
+	env.PWD = undefined;
 	const bashopts = new Set((env.BASHOPTS ?? "").split(":").filter(Boolean));
 	const state: State = {
 		vars: new Map(),
@@ -2934,6 +3249,7 @@ export function checkRecursiveDeletion(
 			globstar: bashopts.has("globstar"),
 			unknown: bashopts.has("globasciiranges"),
 		},
+		xtrace: (env.SHELLOPTS ?? "").split(":").includes("xtrace"),
 	};
 	// Login shells read startup files after this environment is captured, so a
 	// profile can still assign shell-local state such as CDPATH before the

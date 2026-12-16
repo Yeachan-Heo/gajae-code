@@ -659,4 +659,110 @@ describe("recursive deletion preflight (parser only)", () => {
 		const alias = { ...options, sessionRoot: process.cwd(), cwd: "/proc/self/cwd" };
 		expect(checkRecursiveDeletion("rm -rf *", alias).block).toBe(true);
 	});
+
+	it("refuses deletion redirected by a link-changing find action", () => {
+		const linkCommand = `find /tmp -maxdepth 0 -exec ln -s /home /tmp/guard-link-8339 \\; ; rm -rf /tmp/guard-link-8339/agent`;
+		expect(checkRecursiveDeletion(linkCommand, options).block).toBe(true);
+		expect(
+			checkRecursiveDeletion(
+				`find /tmp -maxdepth 0 -exec env ln -s /home /tmp/guard-link-8339 \\; ; rm -rf /tmp/guard-link-8339/agent`,
+				options,
+			).block,
+		).toBe(true);
+		expect(
+			checkRecursiveDeletion(`find /tmp -maxdepth 0 -exec ln -s /home /tmp/guard-link-8339 \\;`, options).block,
+		).toBe(false);
+	});
+
+	it("parses GNU timeout long and attached option arguments before its command", () => {
+		for (const command of [
+			`timeout --kill-after 1 5 rm -rf "$HOME"`,
+			`timeout --kill-after=1 5 rm -rf /home/agent`,
+			`timeout --signal=KILL --kill-after 1 5 rm -rf /home/agent`,
+			`timeout -k1 -sKILL 5 rm -rf /home/agent`,
+			`timeout --kill 1 5 rm -rf /home/agent`,
+			`timeout --unknown 1 5 rm -rf /home/agent`,
+		]) {
+			expect(checkRecursiveDeletion(command, options).block).toBe(true);
+		}
+		expect(checkRecursiveDeletion(`timeout --kill-after 1 5 rm -rf /tmp/build-output`, options).block).toBe(false);
+	});
+
+	it("canonicalizes Windows PATH keys with explicit override precedence", () => {
+		const windows = {
+			platform: "win32" as const,
+			shell: "C:\\Program Files\\Git\\bin\\bash.exe",
+			posixMounts: parseWindowsPosixMounts(["C:/Users /cygdrive/c ntfs binary,posix=0,user 0 0"]),
+			home: "C:/Users/Alice",
+			cwd: "C:/work",
+			sessionRoot: "C:/work/repo",
+		};
+		const gitPath = "C:\\Program Files\\Git\\usr\\bin";
+		const cygwinPath = "C:\\cygwin64\\bin";
+		expect(
+			checkRecursiveDeletion("rm -rf /tmp/build-output", {
+				...windows,
+				env: { HOME: "C:/Users/Alice", Path: gitPath, PATH: cygwinPath },
+			}).block,
+		).toBe(true);
+		expect(
+			checkRecursiveDeletion("rm -rf /tmp/build-output", {
+				...windows,
+				env: { HOME: "C:/Users/Alice", Path: cygwinPath, PATH: gitPath },
+			}).block,
+		).toBe(false);
+		expect(
+			checkRecursiveDeletion(`env Path=${cygwinPath} rm -rf /tmp/build-output`, {
+				...windows,
+				env: { HOME: "C:/Users/Alice", PATH: gitPath },
+			}).block,
+		).toBe(true);
+	});
+
+	it("refuses find deletion through a nested mount alias", () => {
+		const directoryId = (dir: string) => (dir === home || dir === "/tmp/traverse/mounted" ? "9:9" : undefined);
+		expect(
+			checkRecursiveDeletion("find /tmp/traverse -delete", {
+				...options,
+				directoryId,
+				linuxMountPoints: ["/tmp/traverse/mounted"],
+			}).block,
+		).toBe(true);
+		expect(
+			checkRecursiveDeletion("find /tmp/traverse -delete", {
+				...options,
+				directoryId,
+				linuxMountPoints: ["/var/elsewhere"],
+			}).block,
+		).toBe(false);
+	});
+
+	it("refuses nested Bash xtrace prompts with executable command substitutions", () => {
+		for (const command of [
+			`env SHELLOPTS=xtrace PS4='$(/bin/rm -rf "$HOME")' bash -c 'echo safe'`,
+			`SHELLOPTS=xtrace PS4='$(/bin/rm -rf "$HOME")' bash -c 'echo safe'`,
+			`env PS4='$(/bin/rm -rf "$HOME")' bash -c 'set -x; echo safe'`,
+			`env PS4='$(/bin/rm -rf "$HOME")' bash -c 'set -o xtrace; echo safe'`,
+			`env PS4='$(/bin/rm -rf "$HOME")' bash -xc 'echo safe'`,
+			`env SHELLOPTS=xtrace PS4='$(rm -rf "$HOME")' env bash -c 'echo safe'`,
+		]) {
+			expect(checkRecursiveDeletion(command, options).block).toBe(true);
+		}
+		expect(
+			checkRecursiveDeletion(`env SHELLOPTS=xtrace PS4='+ ' bash -c 'rm -rf /tmp/build-output'`, options).block,
+		).toBe(false);
+	});
+
+	it("refuses nested zsh recursive deletion unless startup files are disabled", () => {
+		for (const command of [`env ZDOTDIR="$PWD" zsh -c 'rm -rf ./build'`, `zsh -c 'rm -rf ./build'`]) {
+			expect(checkRecursiveDeletion(command, options).block).toBe(true);
+		}
+		for (const command of [
+			`zsh -f -c 'rm -rf ./build'`,
+			`zsh --no-rcs -c 'rm -rf ./build'`,
+			`zsh -o NO_RCS -c 'rm -rf ./build'`,
+		]) {
+			expect(checkRecursiveDeletion(command, options).block).toBe(false);
+		}
+	});
 });
