@@ -1431,9 +1431,29 @@ function rapidMlxAdmissionPolicy(providerConfig: DiscoveryProviderConfig): "iden
 	return providerConfig.implicitProbe === true ? "identity-required" : "operator-selected";
 }
 
-function usesImpactRelayCatalog({ provider, discovery }: DiscoveryProviderConfig): boolean {
-	// Presets can be renamed; manually configured providers may only have the canonical ID.
-	return discovery.catalogFormat === "impact-relay" || provider === "impact-relay";
+function isImpactRelayEndpoint(baseUrl: string | undefined): boolean {
+	if (!baseUrl) return false;
+	try {
+		const url = new URL(baseUrl);
+		const pathname = url.pathname.replace(/\/+$/g, "");
+		return (
+			url.origin === "https://api.impact-relay.com" &&
+			url.username === "" &&
+			url.password === "" &&
+			(pathname === "" || pathname === "/v1") &&
+			url.search === "" &&
+			url.hash === ""
+		);
+	} catch {
+		return false;
+	}
+}
+
+function usesImpactRelayCatalog(providerConfig: DiscoveryProviderConfig): boolean {
+	// Explicit catalogFormat survives provider renames. A manually configured
+	// canonical endpoint is accepted too, but the provider ID alone is not
+	// evidence of the Impact Relay catalog format.
+	return providerConfig.discovery.catalogFormat === "impact-relay" || isImpactRelayEndpoint(providerConfig.baseUrl);
 }
 
 /**
@@ -5075,6 +5095,32 @@ export class ModelRegistry {
 			}
 		}
 		this.#rebuildProviderActivity();
+		// A successful authoritative Impact Relay refresh replaces the provider's
+		// discovered catalog. Previously published discovered rows that disappeared
+		// or lost recognized pricing must stop being selectable (and must not keep
+		// their old cost), while static/configured overrides remain intact.
+		for (const result of currentConfiguredDiscoveryResults) {
+			if (!result.current || !result.fetched) continue;
+			const providerConfig = selectedDiscoverableProviders.find(provider => provider.provider === result.provider);
+			if (providerConfig === undefined) continue;
+			let impactRelay = false;
+			try {
+				impactRelay = usesImpactRelayCatalog(this.#effectiveDiscoveryProviderConfig(providerConfig));
+			} catch {
+				impactRelay = false;
+			}
+			if (!impactRelay) continue;
+			const admittedIds = new Set(result.models.map(model => model.id));
+			const staticModelIds = this.#providerActivity.get(result.provider)?.staticModelIds;
+			const clearIds = new Set(clearPublishedModelIds.get(result.provider) ?? []);
+			for (const model of this.#models) {
+				if (model.provider !== result.provider || admittedIds.has(model.id) || staticModelIds?.has(model.id)) {
+					continue;
+				}
+				clearIds.add(model.id);
+			}
+			if (clearIds.size > 0) clearPublishedModelIds.set(result.provider, clearIds);
+		}
 		if (clearPublishedModelIds.size > 0) {
 			this.#models = this.#models.filter(model => {
 				const ids = clearPublishedModelIds.get(model.provider);
