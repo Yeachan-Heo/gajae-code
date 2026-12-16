@@ -804,6 +804,134 @@ describe("notification opt-out suppression (#8383)", () => {
 		}, 20_000);
 	}
 
+	test("opted-out lifecycle host fences a resident pre-opt-out notification router from replay and live identity", async () => {
+		await withNotificationEnv(
+			{ GJC_NOTIFICATIONS: "0", GJC_NOTIFY: undefined, GJC_NOTIFICATIONS_TOKEN: undefined },
+			async () => {
+				const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-optout-legacy-router-"));
+				const agentDir = path.join(cwd, ".gjc", "agent");
+				const cleanup = await createNotificationFixtureRoot(cwd, agentDir);
+				const settings = isolatedNotificationSettings(agentDir, {
+					"notifications.enabled": true,
+					"notifications.telegram.enabled": true,
+					"notifications.telegram.botToken": BOT_TOKEN,
+					"notifications.telegram.chatId": "42",
+				});
+				const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<void> | void>();
+				const rollback = new SdkStartupRollbackTracker();
+				const capability = new SdkStartupCapability(rollback, "immediate", "optout-legacy-router-req");
+				const api = {
+					on: (event: string, handler: (event: unknown, ctx: unknown) => Promise<void> | void) => {
+						handlers.set(event, handler);
+					},
+					registerCommand: () => {},
+					sendUserMessage: () => {},
+				} as unknown as ExtensionAPI;
+				attachLifecycleStartupCapability(api, capability);
+				let ensureCalls = 0;
+				createNotificationsExtension(api, {
+					settings,
+					notificationsOptOut: false,
+					controller: new NotificationSessionController({
+						eligible: true,
+						getConfig: () => settings.getNotificationSettingsSnapshot() as never,
+					}),
+					ensureTelegramDaemon: async () => {
+						ensureCalls++;
+						return "attached";
+					},
+				});
+
+				const sessionId = `optout-legacy-router-${Date.now()}`;
+				let sessionName = "Initial secret title";
+				const ctx = {
+					cwd,
+					sessionManager: {
+						getSessionId: () => sessionId,
+						getSessionName: () => sessionName,
+						getArtifactsDir: () => cwd,
+						getCwd: () => cwd,
+					},
+				} as unknown as ExtensionContext;
+				const endpointPath = path.join(cwd, ".gjc", "state", "sdk", `${sessionId}.json`);
+
+				const legacyDelivered: Array<Record<string, unknown>> = [];
+				let legacyAttached = false;
+				// Base-version notification adapters read the additive v4 registration
+				// with no opt-out filter and connect with only the observer/turn-stream
+				// capabilities (no NOTIFICATION_ROUTER_CAPABILITY).
+				const legacyRouter = new SessionRouter({
+					agentDir,
+					observer: true,
+					deps: {
+						onAttachmentReady: () => {
+							legacyAttached = true;
+						},
+						onNotificationFrame: (_, frame) => {
+							legacyDelivered.push(frame.body as Record<string, unknown>);
+						},
+						onFrame: (_, frame) => {
+							legacyDelivered.push(frame.body as Record<string, unknown>);
+						},
+					},
+				});
+				try {
+					await handlers.get("session_start")!({ type: "session_start" }, ctx);
+					await waitFor(() => fs.existsSync(endpointPath), 8_000, "lifecycle endpoint file");
+					expect(ensureCalls).toBe(0);
+					const index = await new SessionIndex(agentDir).open();
+					await index.refresh();
+					expect(
+						index.listSessions().sessions.find(session => session.sessionId === sessionId)?.notificationsOptOut,
+					).toBe(true);
+
+					await legacyRouter.start();
+					expect(legacyAttached).toBe(true);
+
+					// A normal authenticated SDK connection still observes identity and
+					// rename updates; it is used to synchronize the live rename timing.
+					const { url, token } = readTestSdkEndpoint(endpointPath);
+					const sdkFrames: Array<Record<string, unknown>> = [];
+					const ws = new WebSocket(`${url}/?token=${encodeURIComponent(token)}`);
+					openSockets.push(ws);
+					ws.addEventListener("message", ev => sdkFrames.push(JSON.parse(String((ev as MessageEvent).data))));
+					await new Promise<void>((resolve, reject) => {
+						ws.addEventListener("open", () => resolve());
+						ws.addEventListener("error", () => reject(new Error("ws error")));
+					});
+					ws.send(JSON.stringify({ type: "event_replay", id: "sdk-replay", fromSeq: 0 }));
+					await waitFor(
+						() => sdkFrames.some(frame => frame.type === "event_replay_result" && frame.id === "sdk-replay"),
+						4_000,
+						"sdk replay",
+					);
+					sessionName = "Renamed secret title";
+					await waitFor(
+						() => sdkFrames.some(frame => frame.type === "identity_header" && frame.title === sessionName),
+						4_000,
+						"renamed sdk identity header",
+					);
+					await handlers.get("agent_start")!({ type: "agent_start" }, ctx);
+					await handlers.get("agent_end")!({ type: "agent_end", stopReason: "complete", messages: [] }, ctx);
+					await waitFor(
+						() => sdkFrames.some(frame => frame.type === "activity" && frame.state === "idle"),
+						4_000,
+						"sdk idle activity",
+					);
+					await sleep(100);
+
+					expect(legacyDelivered.filter(frame => frame.type === "identity_header")).toEqual([]);
+					expect(legacyDelivered.some(frame => frame.type === "activity")).toBe(false);
+				} finally {
+					await legacyRouter.stop();
+					for (const ws of openSockets.splice(0)) ws.close();
+					await handlers.get("session_shutdown")?.({ type: "session_shutdown" }, ctx);
+					await cleanupFixtureRoot(cleanup).catch(() => undefined);
+				}
+			},
+		);
+	}, 30_000);
+
 	test("ChatDaemonRuntime (Discord and Slack, verbose) and TelegramNotificationDaemon ignore opted-out sessions", async () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-optout-daemons-"));
 		tempDirs.push(root);

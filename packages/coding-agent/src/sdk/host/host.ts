@@ -158,6 +158,9 @@ export const POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY = "positioned_notificati
  * Identifies a notification-adapter router that must honor opt-out consent.
  * A host withholds live and replayed session frames from this connection while
  * its local opt-out is revoked, independently of a stale persisted index row.
+ * Pre-capability adapters are still fenced through the observer/positioned
+ * capabilities they do advertise, so a resident legacy daemon cannot bypass
+ * the host-side opt-out gate during replay or live delivery.
  */
 export const NOTIFICATION_ROUTER_CAPABILITY = "notification_router_v1";
 export const CLIENT_PING_PONG_CAPABILITY = "client_ping_pong";

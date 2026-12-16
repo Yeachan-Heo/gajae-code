@@ -5178,6 +5178,10 @@ export function createNotificationsExtension(
 		let identityFile = ctx.sessionManager.getSessionFile?.();
 		const ownsIdentity = () => identityFile === ctx.sessionManager.getSessionFile?.();
 		const notificationsEnabledForSession = notificationStatus.genericSessionEnabled;
+		// Registration opt-out is also the host-side delivery fence: legacy notification
+		// adapters (which do not advertise NOTIFICATION_ROUTER_CAPABILITY) must be
+		// blocked from replay and live delivery while this host is opted out.
+		const notificationsOptOut = hardOptOut || (needsConsent && !notificationsEnabledForSession);
 		const sdkEnabledForSession =
 			(options.sdkHostModeSupported ?? true) && shouldHostSdk(settings, isNotificationEligibleContext(ctx));
 		const lifecycleRequired = lifecycleStartupCapability !== undefined;
@@ -5561,9 +5565,17 @@ export function createNotificationsExtension(
 				? entry.capabilities
 				: undefined;
 		};
+		const notificationAdapterConnection = (connectionId: string): boolean => {
+			const capabilities = liveHostCapabilities(connectionId);
+			if (!capabilities) return false;
+			return (
+				capabilities.has(NOTIFICATION_ROUTER_CAPABILITY) ||
+				capabilities.has(SESSION_HOST_OBSERVER_CAPABILITY) ||
+				capabilities.has(POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY)
+			);
+		};
 		const notificationRouterDeliveryBlocked = (connectionId: string): boolean =>
-			runtime?.notificationDeliveryRevoked === true &&
-			liveHostCapabilities(connectionId)?.has(NOTIFICATION_ROUTER_CAPABILITY) === true;
+			runtime?.notificationDeliveryRevoked === true && notificationAdapterConnection(connectionId);
 		const closeHostConnection = (connectionId: string): void => {
 			const current = hostConnectionIncarnations.get(connectionId);
 			if (current) current.closed = true;
@@ -9137,7 +9149,7 @@ export function createNotificationsExtension(
 			disposeFileSink: () => {},
 			disposeGateListener: () => {},
 			notificationsActive: false,
-			notificationDeliveryRevoked: false,
+			notificationDeliveryRevoked: notificationsOptOut,
 			notificationRouterConnections: () => [],
 			revokeNotificationDelivery: () => {},
 			notificationOwnerState: "ready",
@@ -9265,8 +9277,7 @@ export function createNotificationsExtension(
 			if (!initializedRuntime.notificationDeliveryRevoked) return [];
 			const connectionIds: string[] = [];
 			for (const connectionId of hostCapCache.keys()) {
-				if (liveHostCapabilities(connectionId)?.has(NOTIFICATION_ROUTER_CAPABILITY))
-					connectionIds.push(connectionId);
+				if (notificationAdapterConnection(connectionId)) connectionIds.push(connectionId);
 			}
 			return connectionIds;
 		};
@@ -9276,6 +9287,9 @@ export function createNotificationsExtension(
 			if (wasRevoked) return;
 			const notice = JSON.stringify({ type: "notifications_revoked", sessionId: id });
 			for (const connectionId of initializedRuntime.notificationRouterConnections()) {
+				// Legacy pre-capability adapters are fenced by the host-side delivery gate;
+				// the notice is only for routers that understand the notification protocol.
+				if (!liveHostCapabilities(connectionId)?.has(NOTIFICATION_ROUTER_CAPABILITY)) continue;
 				try {
 					sendSerializedSdkFrame(connectionId, notice);
 				} catch {
@@ -10126,7 +10140,7 @@ export function createNotificationsExtension(
 							});
 							registration = await index.append({
 								type: "host_registered",
-								notificationsOptOut: hardOptOut || (needsConsent && !notificationsEnabledForSession),
+								notificationsOptOut,
 								...input,
 								locator,
 								pid: process.pid,

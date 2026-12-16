@@ -250,8 +250,10 @@ running tool produced no output.
 other connection that negotiates `turn_stream` receives an uncorrelated copy, including
 turns typed in the host's terminal; an owner that also negotiated it receives no
 duplicate. `session_host_observer_v1` marks the connection as a non-demanding observer,
-so it does not keep a detached host alive; it does not gate delivery. ACP attaches with
-`turn_stream` alone and stays demanding; notification daemons send both. On the internal
+so it does not keep a detached host alive; it does not gate delivery except that an
+opted-out host withholds replay and live frames from notification-adapter observer
+connections. ACP attaches with `turn_stream` alone and stays demanding; notification
+daemons send both. On the internal
 wire, `hello` or `event_replay.capabilities` declares these opt-ins on the authenticated
 connection, and replay negotiation merges with existing caps. Capabilities confer no
 lifecycle or session identity authority.
