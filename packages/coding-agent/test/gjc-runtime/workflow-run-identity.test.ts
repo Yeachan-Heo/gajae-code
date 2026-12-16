@@ -330,6 +330,39 @@ describe("gjc state guarded clear", () => {
 		});
 	});
 
+	it.each([
+		"unsafe run ID",
+		"unreadable mode",
+		"read-only plans",
+	])("preserves explicit force recovery for %s without weakening guards", async scenario => {
+		await withTempCwd(async cwd => {
+			await startRalplan(cwd);
+			const file = modeStatePath(cwd, SESSION_ID, "ralplan");
+			const plans = sessionPlansDir(cwd, SESSION_ID);
+			await fs.mkdir(plans, { recursive: true });
+			const mode = JSON.parse(await fs.readFile(file, "utf8"));
+			delete mode.receipt;
+			mode.run_id = scenario === "unsafe run ID" ? "unsafe/segment" : "legacy";
+			await fs.writeFile(file, JSON.stringify(mode));
+			const args = ["clear", "--mode", "ralplan", "--session-id", SESSION_ID, "--force"];
+			const denied = scenario === "unreadable mode" ? file : plans;
+			const original = (await fs.stat(denied)).mode & 0o777;
+			try {
+				if (scenario !== "unsafe run ID") await fs.chmod(denied, denied === file ? 0 : 0o555);
+				const guarded = await runNativeStateCommand([...args, "--expect-state-sha256", "absent"], cwd);
+				expect(guarded.status).not.toBe(0);
+				expect(await liveEntry(cwd)).toBeDefined();
+				const result = await runNativeStateCommand(args, cwd);
+				expect(result.status, result.stderr).toBe(0);
+				if (scenario === "unsafe run ID") expect(result.stderr).toContain("could not reserve");
+			} finally {
+				await fs.chmod(denied, original);
+			}
+			expect(JSON.parse(await fs.readFile(file, "utf8")).active).toBe(false);
+			expect(await liveEntry(cwd)).toBeUndefined();
+		});
+	});
+
 	it("accepts expectations only on clear and rejects blank values", async () => {
 		await withTempCwd(async cwd => {
 			for (const flag of ["--expect-activated-at", "--expect-state-sha256"]) {

@@ -2168,7 +2168,13 @@ async function handleClear(
 			if (existingRead.kind === "valid")
 				assertScopedWorkflowEnvelope(existingRead.value, mode, sessionId, `clear ${mode}`);
 			const existing = existingRead.kind === "valid" ? existingRead.value : {};
-			const actual = expectedStateSha256 || mode === "ralplan" ? await modeStateDigest(filePath) : undefined;
+			// An explicit, unguarded recovery can replace an unreadable mode. Never
+			// invent a source digest or relax a supplied precondition for --force.
+			const forceRecovery = mode === "ralplan" && forced && !expectedActivatedAt && !expectedStateSha256;
+			const actual =
+				expectedStateSha256 || (mode === "ralplan" && !(forceRecovery && existingRead.kind === "corrupt"))
+					? await modeStateDigest(filePath)
+					: undefined;
 			// A crashed clear may have committed the mode write without retiring its projection.
 			// Resume only the exact digest that clear recorded, never an arbitrary inactive state.
 			const ralplanClearFrom = mode === "ralplan" ? ralplanClearSourceDigest(existing) : undefined;
@@ -2323,7 +2329,16 @@ async function handleClear(
 				mutationId,
 			});
 			cleared.receipt = receipt;
-			if (mode === "ralplan") await reserveRalplanModeRun(cwd, sessionId, existing, cleared);
+			let reservationWarning: string | undefined;
+			if (mode === "ralplan") {
+				try {
+					await reserveRalplanModeRun(cwd, sessionId, existing, cleared);
+				} catch (error) {
+					if (!forceRecovery) throw error;
+					reservationWarning =
+						"Forced Ralplan recovery could not reserve the old run directory. Do not reuse its run ID.";
+				}
+			}
 			const { warning: outOfBandWarning, stamped } = await writeJsonAtomic(cwd, filePath, cleared, "clear", {
 				sessionId,
 				skill: mode,
@@ -2350,6 +2365,7 @@ async function handleClear(
 					retireRegardlessOfRevision: true,
 				});
 			await touchStateActivityMarker(cwd, sessionId, filePath);
+			const warning = [outOfBandWarning, reservationWarning].filter(Boolean).join("\n");
 			return {
 				status: 0,
 				stdout: renderCliWriteReceipt({
@@ -2362,7 +2378,7 @@ async function handleClear(
 					status: typeof stampedReceipt.status === "string" ? stampedReceipt.status : undefined,
 					content_sha256: stampedReceipt.content_sha256,
 				}),
-				...(outOfBandWarning ? { stderr: `${outOfBandWarning}\n` } : {}),
+				...(warning ? { stderr: `${warning}\n` } : {}),
 			};
 		},
 		{ cwd },
