@@ -184,11 +184,16 @@ test("queued awaited result generation appears only once delayed artifact format
 test("ordinary awaited delivery publishes its queued generation once and clears it when the result turn takes it", async () => {
 	const h = await awaitedJobSession();
 	const seen: (number | undefined)[] = [];
+	const listenerError = Object.defineProperty(new Error("listener failure"), "cause", {
+		get() {
+			throw new Error("must not inspect listener errors");
+		},
+	});
 	const throwing = h.session.onQueuedAwaitedResult(() => {
-		throw new Error("listener failure");
+		throw listenerError;
 	});
 	const rejecting = h.session.onQueuedAwaitedResult(async () => {
-		throw new Error("async listener failure");
+		throw listenerError;
 	});
 	const removed = vi.fn();
 	const unsubscribeRemoved = h.session.onQueuedAwaitedResult(removed);
@@ -228,6 +233,35 @@ test("ordinary awaited delivery publishes its queued generation once and clears 
 		await h.dispose();
 	}
 });
+
+test("a branch cannot claim the predecessor's queued result during adoption", async () => {
+	const h = await awaitedJobSession();
+	try {
+		await h.session.prompt("launch");
+		const user = h.session.sessionManager.getBranch().find(e => e.type === "message" && e.message.role === "user");
+		const queued = Promise.withResolvers<void>();
+		h.session.onQueuedAwaitedResult(queued.resolve);
+		h.complete();
+		await queued.promise;
+		expect(h.session.queuedAwaitedResultGeneration).toBeTypeOf("number");
+		const queue = h.session.yieldQueue;
+		const clear = queue.clearKind.bind(queue);
+		const atRetirement: (number | undefined)[] = [];
+		const spy = vi.spyOn(queue, "clearKind").mockImplementation(kind => {
+			if (kind === "awaited-ingress") atRetirement.push(h.session.queuedAwaitedResultGeneration);
+			return clear(kind);
+		});
+		try {
+			expect((await h.session.branch(user!.id)).cancelled).toBe(false);
+			expect(atRetirement).toEqual([undefined]);
+			expect(h.session.queuedAwaitedResultGeneration).toBeUndefined();
+		} finally {
+			spy.mockRestore();
+		}
+	} finally {
+		await h.dispose();
+	}
+}, 10_000);
 
 test("an unrelated async result is never reported as a queued awaited result", async () => {
 	const h = await awaitedJobSession();

@@ -3605,11 +3605,9 @@ function compactionFailureDiagnostics(error: unknown): {
 	};
 }
 
-/** A queued async-result entry carrying an awaited job's outcome: what an abort reports as discarded. */
-function isQueuedAwaitedResultEntry(entry: unknown): boolean {
-	if (typeof entry !== "object" || entry === null) return false;
-	const job = (entry as { job?: unknown }).job;
-	return typeof job === "object" && job !== null && (job as { awaited?: unknown }).awaited === true;
+function reportQueuedResultListenerFailure(): void {
+	// A listener can throw an object whose own error properties throw on access.
+	logger.warn("Queued awaited result listener failed");
 }
 
 export class AgentSession {
@@ -5003,6 +5001,9 @@ export class AgentSession {
 	/** In-process observers of awaited results entering the yield queue; one wrapper per subscription. */
 	readonly #queuedAwaitedResultListeners = new Set<{ listener: () => void }>();
 	#queuedAwaitedResultNoticeScheduled = false;
+	#queuedAwaitedEntries = new WeakSet<object>();
+	readonly #isQueuedAwaitedEntry = (entry: unknown): boolean =>
+		typeof entry === "object" && entry !== null && this.#queuedAwaitedEntries.has(entry);
 	/** Awaited result batches taken out of the queue and not yet accepted or refused: a queue drop cannot reach them. */
 	#awaitedDeliveriesInFlight = 0;
 	/** Counts queue drops, so a delivery can tell that one happened while it was in flight. */
@@ -7619,9 +7620,9 @@ export class AgentSession {
 					const job = (entry as { job?: AsyncJob }).job;
 					if (job?.awaited) this.#ownedAsyncJobManager?.retainDeliveryClaim(job);
 				}
-				if (entries.some(isQueuedAwaitedResultEntry)) this.#scheduleQueuedAwaitedResultNotice();
+				if (entries.some(this.#isQueuedAwaitedEntry)) this.#scheduleQueuedAwaitedResultNotice();
 			},
-			isAwaitedResult: isQueuedAwaitedResultEntry,
+			isAwaitedResult: this.#isQueuedAwaitedEntry,
 			onAwaitedResultQueued: () => this.#scheduleQueuedAwaitedResultNotice(),
 			onEmptyFlush: () => {
 				this.#awaitedResultPending = false;
@@ -9131,7 +9132,7 @@ export class AgentSession {
 	 * retirement advances the generation, so a stale value never matches again.
 	 */
 	get queuedAwaitedResultGeneration(): number | undefined {
-		return this.yieldQueue.hasQueuedAwaitedResult() ? this.#awaitedResultGeneration : undefined;
+		return !this.#isDisposed && this.yieldQueue.hasQueuedAwaitedResult() ? this.#awaitedResultGeneration : undefined;
 	}
 
 	/**
@@ -9162,13 +9163,9 @@ export class AgentSession {
 				if (this.queuedAwaitedResultGeneration === undefined) break;
 				if (!this.#queuedAwaitedResultListeners.has(subscription)) continue;
 				try {
-					const result: unknown = subscription.listener();
-					if (result instanceof Promise)
-						result.catch(error =>
-							logger.warn("Queued awaited result listener failed", { error: operatorErrorMessage(error) }),
-						);
-				} catch (error) {
-					logger.warn("Queued awaited result listener failed", { error: operatorErrorMessage(error) });
+					void Promise.resolve(subscription.listener()).catch(reportQueuedResultListenerFailure);
+				} catch {
+					reportQueuedResultListenerFailure();
 				}
 			}
 		});
@@ -9242,6 +9239,8 @@ export class AgentSession {
 		// A held queue never reaches its stale checks. Retire both the dependency
 		// and its parked ingress at adoption, even for sessions without an agent id.
 		this.#awaitedJobs.clear();
+		// Old rows can survive until asynchronous handoff cleanup finishes.
+		this.#queuedAwaitedEntries = new WeakSet();
 		this.#awaitedResultGeneration++;
 		this.#awaitedResultPending = false;
 		this.#deferHeldAwaitedResults = false;
@@ -9323,6 +9322,7 @@ export class AgentSession {
 			this.#awaitedResultPending = true;
 			for (const entry of entries) {
 				this.#ownedAsyncJobManager?.retainDeliveryClaim(entry.job);
+				this.#queuedAwaitedEntries.add(entry);
 				this.yieldQueue.enqueue("async-result", entry);
 			}
 		});
