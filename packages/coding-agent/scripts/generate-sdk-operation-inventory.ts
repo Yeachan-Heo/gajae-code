@@ -37,6 +37,8 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"internal session-identity listener fan-out for in-process session surfaces; not a user-facing SDK control seam",
 	"agent_session:subscribeSessionIdentityChanges":
 		"internal session-identity subscription used by in-process adapters to follow session replacement; not a user-facing SDK control seam",
+	"agent_session:onQueuedAwaitedResult":
+		"internal in-process notification that an awaited job result entered the yield queue, so embedded hosts can republish queuedAwaitedResultGeneration; not a user-facing SDK control seam",
 	"agent_session:subscribeCommittedSessionSwitch":
 		"internal committed-switch subscription used by the interactive mode to reconcile plan and goal controllers; not a user-facing SDK control seam",
 	"agent_session:clearPlanModeBinding":
