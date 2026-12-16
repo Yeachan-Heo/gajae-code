@@ -8623,6 +8623,71 @@ describe("ModelRegistry", () => {
 			}
 		});
 
+		test("Impact Relay reasoning capability alone does not enable effort controls", async () => {
+			const provider = "impact-relay";
+			const endpoint = "https://impact-relay.example.com/v1";
+			const pricing = {
+				unit: "usd_per_1m_tokens",
+				input: 1,
+				output: 2,
+				cached_input: 0.5,
+				cache_write: 0.25,
+			};
+			const modelIds = [
+				"relay-reasoning-without-efforts",
+				"relay-reasoning-empty-efforts",
+				"relay-reasoning-unrecognized-efforts",
+			];
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl: endpoint,
+					api: "openai-completions",
+					apiKey: "impact-reasoning-capability-key",
+					discovery: { type: "openai-models-list", catalogFormat: "impact-relay" },
+				},
+			});
+			using _hook = hookFetch(input => {
+				const url = String(input);
+				if (url !== `${endpoint}/models`) throw new Error(`Unexpected URL: ${url}`);
+				return new Response(
+					JSON.stringify({
+						data: [
+							{ id: modelIds[0], capabilities: ["reasoning"], pricing },
+							{ id: modelIds[1], capabilities: ["reasoning"], reasoning_efforts: [], pricing },
+							{
+								id: modelIds[2],
+								capabilities: ["reasoning"],
+								reasoning_efforts: ["turbo", "extreme"],
+								pricing,
+							},
+						],
+					}),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				);
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), {
+				automaticRefresh: false,
+			});
+			try {
+				await registry.refreshProvider(provider, "online");
+				for (const modelId of modelIds) {
+					const model = registry.find(provider, modelId);
+					expect(model?.reasoning).toBe(true);
+					expect(model?.cost).toEqual({
+						input: 1,
+						output: 2,
+						cacheRead: 0.5,
+						cacheWrite: 0.25,
+					});
+					expect(getOpenAICompat(model)?.supportsReasoningEffort).toBe(false);
+					expect(model?.thinking).toBeUndefined();
+					expect(model ? getSupportedEfforts(model) : []).toEqual([]);
+				}
+			} finally {
+				await registry.dispose();
+			}
+		});
+
 		test("retains fresh authoritative empty discovery evidence after online-if-uncached refresh", async () => {
 			const provider = "openai";
 			const endpoint = "http://127.0.0.1:1234/v1";

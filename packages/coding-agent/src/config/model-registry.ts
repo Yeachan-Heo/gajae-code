@@ -6730,14 +6730,9 @@ export class ModelRegistry {
 						},
 						mergeProviderCompat(providerConfig.compat, referenceModel?.compat),
 					),
-					// Include endpoint-advertised reasoning effort map and opt into the
-					// reasoning controls for Impact Relay capability-only models.
-					advertisesReasoning
-						? {
-								...(impactRelay && !hasEndpointReasoning ? { supportsReasoningEffort: true } : {}),
-								...(hasEndpointReasoning ? endpointReasoningConfig!.compat : {}),
-							}
-						: undefined,
+					// Include the endpoint-advertised reasoning effort map. Reasoning capability
+					// alone does not enable effort controls without an advertised contract.
+					hasEndpointReasoning ? endpointReasoningConfig!.compat : undefined,
 				),
 				...(providerConfig.provider === "omlx"
 					? {
