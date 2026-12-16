@@ -225,6 +225,17 @@ export interface DesktopSession {
 	 * renaming a conversation never changes its status, and notices never count as a turn.
 	 */
 	status: "idle" | "done" | "running" | "waiting" | "error";
+	/**
+	 * The result of a job a turn waited for is over and has not started its turn yet; Stop discards
+	 * it. Status is unchanged: a prompt sent now starts its own turn, as when idle.
+	 */
+	awaitedResultPending?: true;
+	/**
+	 * The live session's `busyPromptMode` setting: how a prompt sent without `deliverAs` while a
+	 * turn runs is delivered (`steer` into the run, or `queue` as a follow-up after it). Omitted
+	 * until the session is open. Display only: the Host reads the setting again at admission.
+	 */
+	busyPromptMode?: "steer" | "queue";
 	queued?: DesktopQueuedInput[];
 	starred: boolean;
 	model?: string;
@@ -234,6 +245,8 @@ export interface DesktopSession {
 	operatorRunning: boolean;
 	/** Display sequencing only; never authorizes an SDK control. */
 	controlGeneration: number | null;
+	/** Identifies this open instance, not the durable conversation or a permission. */
+	writerId?: string;
 	/** The host can rewind this conversation's tree to edit a prompt or show another revision. */
 	promptEditing?: true;
 	/** Present on host projections, including unavailable unopened/no-model sessions. */
@@ -306,11 +319,16 @@ export interface DesktopSessionConnection {
  * or background work is left untouched and the answer says what Release would stop. With
  * `confirm: true` the turn and queue are stopped exactly as Stop does, and the background work
  * ends with the session, before its claim is released. `background` (present only when above
- * zero) counts running jobs and live tasks.
+ * zero) counts running jobs and live tasks. `awaitedResults` is present while a turn waits for a
+ * background job, whether that job still runs or its result has not started its turn: Release
+ * discards that result, even beside other background work.
  */
 export type DesktopReleaseResult =
 	| { released: true; session: DesktopSession }
-	| { released: false; confirm: { running: boolean; queued: number; background?: number } };
+	| {
+			released: false;
+			confirm: { running: boolean; queued: number; background?: number; awaitedResults?: true };
+	  };
 
 export type DesktopForkResult =
 	| { cancelled: true }

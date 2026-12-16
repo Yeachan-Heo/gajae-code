@@ -504,6 +504,10 @@ function latchedCopy(session: AgentSession): LatchedCopy | undefined {
 	if (isEmbeddedAppendRefused(session)) return "stale";
 	return isEmbeddedWriteUncertain(session) ? "uncertain" : undefined;
 }
+/** How the session delivers a prompt sent without an explicit choice while a turn runs. */
+function busyPromptMode(live: SessionCandidate): "steer" | "queue" {
+	return live.settings.get("busyPromptMode") === "queue" ? "queue" : "steer";
+}
 /** A request that arrives once a Release has committed to releasing the conversation. */
 const RELEASING =
 	"This conversation is being released from the app, so nothing new can start in it. Continue here to write it in the app again.";
@@ -720,7 +724,7 @@ interface LiveSession extends SessionCandidate {
 	gateUnavailable?: string;
 	/** Blocks new surfaces across retirement and a catalog-owned lifecycle mutation. */
 	gateMutation?: boolean;
-	activityRevision: number;
+	writerId: string;
 	activityPublishedRevision: number;
 	activityUpdate?: DesktopActivityUpdate;
 	activitySerialized?: string;
@@ -807,6 +811,8 @@ export class DesktopHost {
 	#completedTasks = new Set<string>();
 	/** Every request's place in arrival order, taken in `#handle` before any await. */
 	#arrivals = 0;
+	// A row can reacquire a fresh SDK session whose own counters start over.
+	#activityRevision = 0;
 	/**
 	 * Per conversation, the arrival number of the latest Stop that went on to stop its run. Only an
 	 * input that arrived before such a Stop can end `cancelled` or be handed back as not run.
@@ -1562,6 +1568,7 @@ export class DesktopHost {
 			thinking: projectDesktopThinking(live?.sdk),
 			operatorRunning: live?.operator?.isBusy() ?? false,
 			controlGeneration: live?.sdk.sessionLifecycle.generation ?? null,
+			...(live ? { writerId: live.writerId } : {}),
 			...(live ? { promptEditing: true as const } : {}),
 			imageInput: live
 				? {
@@ -1585,6 +1592,8 @@ export class DesktopHost {
 			...projectTodos(live?.sdk, text => this.#redact(text)),
 			...projectGoal(live?.sdk, text => this.#redact(text)),
 			...(live && live.queued.size > 0 ? { queued: [...live.queued.values()].map(item => ({ ...item.dto })) } : {}),
+			...(live && this.#awaitedResultPending(live) ? { awaitedResultPending: true as const } : {}),
+			...(live ? { busyPromptMode: busyPromptMode(live) } : {}),
 			...(live?.error ? { error: live.error, errorOwner: live.errorOwner } : {}),
 			// A row not placed in the shared store yet has no transcript to connect to.
 			connection: this.#connectionDto(metadata),
@@ -1788,7 +1797,7 @@ export class DesktopHost {
 		const serialized = JSON.stringify(activity);
 		if (serialized !== live.activitySerialized || !live.activityUpdate) {
 			live.activitySerialized = serialized;
-			live.activityUpdate = { sessionId: live.metadata.id, revision: ++live.activityRevision, activity };
+			live.activityUpdate = { sessionId: live.metadata.id, revision: ++this.#activityRevision, activity };
 		}
 		if (publish && live.activityPublishedRevision < live.activityUpdate.revision) {
 			this.#emit({ type: "activity", update: live.activityUpdate });
@@ -2091,16 +2100,21 @@ export class DesktopHost {
 				},
 			});
 		try {
-			if (result.modelProfileWarning)
+			for (const [kind, warning] of [
+				["profile", result.modelProfileWarning],
+				["model", result.modelFallbackMessage],
+			] as const) {
+				if (!warning) continue;
 				candidate.notices.push({
 					anchor: 0,
 					message: {
-						id: `profile:${metadata.id}`,
+						id: `${kind}:${metadata.id}`,
 						role: "system",
-						text: result.modelProfileWarning,
+						text: this.#redact(warning).slice(0, TEXT_LIMIT),
 						isError: true,
 					},
 				});
+			}
 			// Restore before publication or metadata reconciliation. A stale/foreign cursor
 			// must leave the saved intent intact, not silently publish the file's latest branch.
 			if (metadata.view) {
@@ -2167,7 +2181,7 @@ export class DesktopHost {
 				connectionGeneration: this.#connectionGeneration,
 				redact: text => this.#redact(text),
 			}),
-			activityRevision: 0,
+			writerId: crypto.randomUUID(),
 			activityPublishedRevision: 0,
 			busy: false,
 			queued: new Map(),
@@ -3426,7 +3440,7 @@ export class DesktopHost {
 		// did not take is dropped and reported removed; an agent follow-up stays queued for the next
 		// turn. The TUI's `user_interrupt` would resume into both at once. Outcomes are classified
 		// from the recorded Stop, not from the cause.
-		await live.sdk.abort();
+		await live.sdk.abort({ timeoutMs: CLOSE_ABORT_TIMEOUT_MS });
 		this.#publish(live);
 	}
 	#recordRunStop(sessionId: string, arrival: number): void {
@@ -3441,7 +3455,7 @@ export class DesktopHost {
 		live: LiveSession,
 		// What a confirmed Release would end; when the view cannot be read now, the count last read.
 		background = this.#backgroundWork(live) ?? live.backgroundSeen ?? 0,
-	): { running: boolean; queued: number; background?: number } | undefined {
+	): { running: boolean; queued: number; background?: number; awaitedResults?: true } | undefined {
 		// Read the gates now, not from the last published activity: an approval can be waiting with
 		// nothing else running, and releasing the writer would leave it unanswerable here.
 		const gates = live.activity.getSnapshot().sessionState?.gates;
@@ -3454,7 +3468,24 @@ export class DesktopHost {
 			(background === 0 && live.sdk.isAwaitingJobs);
 		// Releasing the writer disposes the session, which ends its background work too.
 		if (!running && live.queued.size === 0 && background === 0) return undefined;
-		return { running, queued: live.queued.size, ...(background > 0 ? { background } : {}) };
+		return {
+			running,
+			queued: live.queued.size,
+			...(background > 0 ? { background } : {}),
+			// Read separately from the count: other jobs can be running beside the awaited one.
+			...(live.sdk.isAwaitingJobs ? { awaitedResults: true as const } : {}),
+		};
+	}
+	/**
+	 * The result of a job a turn waited for is over and has not started its turn yet: Stop discards
+	 * it. While an awaited job is unfinished, Stop leaves that wait in place, so it does not count.
+	 * Other background work does not count either way.
+	 */
+	#awaitedResultPending(live: LiveSession): boolean {
+		if (!live.sdk.isAwaitingJobs) return false;
+		return !(live.sdk.getAsyncJobManager()?.getAllJobs() ?? []).some(
+			job => job.awaited && job.status !== "completed" && job.status !== "failed" && job.status !== "cancelled",
+		);
 	}
 	/**
 	 * Background work disposing this session would end: jobs still running, and tasks running,
@@ -4648,7 +4679,7 @@ export class DesktopHost {
 			live.titleAbort?.abort();
 			try {
 				this.#cancelQuestions(live);
-				await live.sdk.abort();
+				await live.sdk.abort({ timeoutMs: CLOSE_ABORT_TIMEOUT_MS });
 				return await this.#deleteSession(live, metadata);
 			} finally {
 				live.gateMutation = false;
@@ -4659,6 +4690,12 @@ export class DesktopHost {
 			return this.#dto(metadata);
 		}
 		if (method === "abort") {
+			if (
+				(params.writerId !== undefined && params.writerId !== live.writerId) ||
+				(params.sessionGeneration !== undefined &&
+					params.sessionGeneration !== live.sdk.sessionLifecycle.generation)
+			)
+				throw new Error("The session changed. Check the current turn before stopping it.");
 			await this.#stop(live, arrival);
 			return null;
 		}
@@ -4890,7 +4927,13 @@ export class DesktopHost {
 				text = input.text;
 				images = input.images;
 				// TUI parity: an active run accepts steering or a follow-up instead of rejecting input.
-				const deliverAs = params.deliverAs === "followUp" ? "followUp" : "steer";
+				// An explicit choice wins; otherwise the live `busyPromptMode` setting decides, as Enter does.
+				const deliverAs =
+					params.deliverAs === "followUp" || params.deliverAs === "steer"
+						? params.deliverAs
+						: busyPromptMode(live) === "queue"
+							? "followUp"
+							: "steer";
 				live.queuedAdmissionOrder = (live.queuedAdmissionOrder ?? 0) + 1;
 				const admissionOrder = live.queuedAdmissionOrder;
 				const errorEpoch = live.errorEpoch;
@@ -6036,7 +6079,9 @@ export class DesktopHost {
 		await this.#workspaceRefresh?.catch(() => {});
 		await Promise.allSettled([...this.#opening.values()]);
 		await attempt(() => this.#cancelQuestions());
-		await Promise.all([...this.#live.values()].map(live => attempt(() => live.sdk.abort())));
+		await Promise.all(
+			[...this.#live.values()].map(live => attempt(() => live.sdk.abort({ timeoutMs: CLOSE_ABORT_TIMEOUT_MS }))),
+		);
 		await Promise.allSettled([...this.#tasks]);
 		await Promise.all(
 			[...new Set([...this.#live.values(), ...this.#retiredLive])].map(async live => {

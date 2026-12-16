@@ -886,9 +886,18 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		const snapshot = await h.call<DesktopSnapshot>("bootstrap");
 		expect(snapshot.sessions.map(session => session.id).sort()).toEqual([h.source.id, fork.session.id].sort());
 		expect(h.uiBindings).toEqual([sourceIdentity, child.sessionId]);
-		expect((await h.call<DesktopSession>("session.select", { sessionId: h.source.id })).messages).toEqual(
-			history.messages,
-		);
+		const selected = await h.call<DesktopSession>("session.select", { sessionId: h.source.id });
+		// The fixture model is missing from the registry on resume. Its warning is display-only.
+		const warningId = `model:${h.source.id}`;
+		expect(selected.messages.filter(message => message.id === warningId)).toEqual([
+			{
+				id: warningId,
+				role: "system",
+				isError: true,
+				text: expect.stringContaining("Could not restore model fixture/fixture"),
+			},
+		]);
+		expect(selected.messages.filter(message => message.id !== warningId)).toEqual(history.messages);
 	});
 
 	test("successful fork does not run a fallible source finalizer after committing the child", async () => {

@@ -195,6 +195,7 @@ export function ReleaseConfirmation({
 	running,
 	queued,
 	background = 0,
+	awaitedResults = false,
 	pending,
 	onConfirm,
 	onCancel,
@@ -203,6 +204,8 @@ export function ReleaseConfirmation({
 	queued: number;
 	/** Background jobs or tasks the conversation is still running; a confirmed Release ends them. */
 	background?: number;
+	/** A turn waits for a background job's result; a confirmed Release discards it, beside any other work. */
+	awaitedResults?: boolean;
 	pending: boolean;
 	onConfirm: () => void;
 	onCancel: () => void;
@@ -219,6 +222,7 @@ export function ReleaseConfirmation({
 						: t("connection.confirmBackground", { count: background })}
 				</p>
 			)}
+			{awaitedResults && <p>{t("connection.confirmAwaitedResults")}</p>}
 			{queued > 0 && (
 				<p>{queued === 1 ? t("connection.confirmQueuedOne") : t("connection.confirmQueued", { count: queued })}</p>
 			)}

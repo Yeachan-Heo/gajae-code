@@ -743,6 +743,7 @@ export default function App() {
 		running: boolean;
 		queued: number;
 		background?: number;
+		awaitedResults?: true;
 	} | null>(null);
 	const transcriptPositions = useRef(new Map<string, TranscriptPosition>());
 	const transcriptView = useRef<TranscriptView | null>(null);
@@ -1142,7 +1143,8 @@ export default function App() {
 	}, [connected]);
 	useEffect(() => {
 		setActivity(null);
-		if (!selected || !connected) return;
+		setActivityDetail(null);
+		if (!selected || !connected || modelGeneration === null) return;
 		let alive = true;
 		void request<DesktopActivityUpdate>("activity.get", { sessionId: selected })
 			.then(update => {
@@ -1158,7 +1160,7 @@ export default function App() {
 		return () => {
 			alive = false;
 		};
-	}, [selected, connected, applyActivityUpdate]);
+	}, [selected, connected, modelGeneration, session?.writerId, applyActivityUpdate]);
 	useEffect(() => {
 		if (!selected || !connected || modelGeneration === null) return;
 		let alive = true;
@@ -1610,7 +1612,7 @@ export default function App() {
 				sessionGeneration,
 				text,
 				...(attachments.length ? { attachments } : {}),
-				...(queued ? { deliverAs: "steer" as const } : {}),
+				// No explicit delivery override: the Host reads busyPromptMode at admission.
 			};
 			validateDesktopRequest("prompt", params, id);
 			const entry: DeliveryRecovery = {
@@ -3220,7 +3222,11 @@ export default function App() {
 													/>
 												}
 												hasAttachments={(attachmentDrafts[session.id]?.length ?? 0) > 0}
-												allowQueue={!session.operatorRunning}
+												allowQueue={
+													!session.operatorRunning &&
+													(session.status === "running" || session.status === "waiting")
+												}
+												busyPromptMode={session.busyPromptMode}
 												sendDisabled={
 													session.operatorRunning ||
 													unsentBlocked[session.id] ||
@@ -3247,11 +3253,23 @@ export default function App() {
 												onStop={() =>
 													void call(
 														"abort",
-														{ sessionId: session.id, sessionGeneration: session.controlGeneration },
+														{
+															sessionId: session.id,
+															sessionGeneration: session.controlGeneration,
+															writerId: session.writerId,
+														},
 														`abort:${session.id}`,
 													)
 												}
-												busy={session.status === "running" || session.status === "waiting"}
+												// A pending awaited result offers Stop only for an empty draft: a typed prompt
+												// is sent as when idle, never steered.
+												busy={
+													session.status === "running" ||
+													session.status === "waiting" ||
+													(session.awaitedResultPending === true &&
+														!(drafts[selected] || "").trim() &&
+														(attachmentDrafts[session.id]?.length ?? 0) === 0)
+												}
 												autocomplete={
 													connected && session.controlGeneration !== null
 														? {
@@ -3854,6 +3872,7 @@ export default function App() {
 							running={releaseAsk.running}
 							queued={releaseAsk.queued}
 							background={releaseAsk.background}
+							awaitedResults={releaseAsk.awaitedResults === true}
 							pending={!connected || !!pending[connectionScope(dialogOwner)]}
 							onCancel={closeDialog}
 							onConfirm={() => releaseSession(dialogOwner, true)}

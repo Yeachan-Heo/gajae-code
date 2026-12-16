@@ -489,6 +489,7 @@ export function Composer({
 	attachments,
 	hasAttachments,
 	allowQueue = true,
+	busyPromptMode = "steer",
 	sendDisabled,
 	onPaste,
 	overlay,
@@ -505,6 +506,8 @@ export function Composer({
 	attachments?: ReactNode;
 	hasAttachments?: boolean;
 	allowQueue?: boolean;
+	/** How the Host delivers a draft sent while a turn runs: steered into it, or queued after it. */
+	busyPromptMode?: "steer" | "queue";
 	sendDisabled?: boolean;
 	onPaste?: ClipboardEventHandler<HTMLTextAreaElement>;
 	/** Covers the prompt inside its border, e.g. while files are dragged over the window. */
@@ -549,6 +552,12 @@ export function Composer({
 	// fallback whenever the draft cannot actually be sent, so a run is never left uncontrollable
 	// (empty draft, operator-owned turn, blocked recovery, not-ready attachment).
 	const stopMode = busy && !canSubmit;
+	const queuing = busy && allowQueue;
+	const sendLabel = !queuing
+		? t("support.send")
+		: busyPromptMode === "queue"
+			? t("support.sendQueue")
+			: t("support.sendSteer");
 	// Sending clears the draft, which swaps this slot to stop under the same pointer. Ignore that
 	// destructive activation for a moment so an impatient second click cannot abort the run.
 	const lastSubmit = useRef(0);
@@ -590,7 +599,11 @@ export function Composer({
 					value={value}
 					onChange={event => onChange(event.target.value)}
 					placeholder={
-						busy && allowQueue ? t("support.composerQueuedPlaceholder") : t("support.composerPlaceholder")
+						!queuing
+							? t("support.composerPlaceholder")
+							: busyPromptMode === "queue"
+								? t("support.composerFollowUpPlaceholder")
+								: t("support.composerQueuedPlaceholder")
 					}
 					rows={1}
 					disabled={disabled}
@@ -622,8 +635,9 @@ export function Composer({
 				)}
 				<div className="composer-actions">
 					{/* One slot: stop while the turn runs with nothing waiting to be sent, otherwise
-					    send. A message typed during a run is queued and steered into that run, as in
-					    the TUI, so no delivery choice is offered anywhere. Icons only. */}
+					    send. A message typed during a run is steered into it or queued after it, as the
+					    `busyPromptMode` setting says (as in the TUI), so no delivery choice is offered
+					    here. Icons only. */}
 					{stopMode ? (
 						<Button
 							type="button"
@@ -640,8 +654,8 @@ export function Composer({
 							type="submit"
 							className="primary composer-action"
 							disabled={!canSubmit}
-							aria-label={busy && allowQueue ? t("support.sendSteer") : t("support.send")}
-							title={busy && allowQueue ? t("support.sendSteer") : t("support.send")}
+							aria-label={sendLabel}
+							title={sendLabel}
 						>
 							<ArrowUp aria-hidden="true" />
 						</Button>

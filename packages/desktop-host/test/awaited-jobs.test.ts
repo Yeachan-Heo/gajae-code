@@ -193,6 +193,11 @@ async function fixture(options: { launchAt: number; holdFirstCall?: boolean }) {
 			frames
 				.flatMap(frame => (frame.type === "session" && frame.session.id === session.id ? [frame.session] : []))
 				.at(-1)?.messages ?? [],
+		/** The last view of this conversation the Host published. */
+		view: () =>
+			frames
+				.flatMap(frame => (frame.type === "session" && frame.session.id === session.id ? [frame.session] : []))
+				.at(-1),
 	};
 }
 
@@ -233,10 +238,10 @@ test("a Release right after the awaited job ends asks first, and the job's resul
 	const running = () => manager?.getRunningJobs({ ownerId: MAIN_AGENT_ID }).length;
 	const resultQueued = () => h.sdk().yieldQueue.has("async-result");
 
-	// While the job runs, Release asks because of the background work.
+	// While the job runs, Release asks because of the background work and the result it would discard.
 	expect(await h.call<DesktopReleaseResult>("session.release", { sessionId: h.session.id })).toEqual({
 		released: false,
-		confirm: { running: false, queued: 0, background: 1 },
+		confirm: { running: false, queued: 0, background: 1, awaitedResults: true },
 	});
 
 	// The job is over and its result waits in the SDK's queue for the turn it starts: nothing runs,
@@ -248,7 +253,7 @@ test("a Release right after the awaited job ends asks first, and the job's resul
 	expect(h.sdk().isAwaitingJobs).toBe(true);
 	expect(await h.call<DesktopReleaseResult>("session.release", { sessionId: h.session.id })).toEqual({
 		released: false,
-		confirm: { running: true, queued: 0 },
+		confirm: { running: true, queued: 0, awaitedResults: true },
 	});
 	// The answer was read in that state, and asking dropped nothing: the result is still queued, unsent.
 	expect(resultQueued()).toBe(true);
@@ -273,11 +278,19 @@ test("a Stop right after the awaited job ends leaves a conversation that Release
 	expect(h.sdk().isStreaming).toBe(false);
 	expect(h.sdk().isAwaitingJobs).toBe(true);
 	expect(h.calls).toHaveLength(1);
+	// The Host publishes the pending result, which offers Stop, without calling the conversation busy.
+	const pending = await h.call<DesktopSession>("session.select", { sessionId: h.session.id });
+	expect(pending.awaitedResultPending).toBe(true);
+	expect(["idle", "done"]).toContain(pending.status);
+	expect(h.view()).toMatchObject({ awaitedResultPending: true, status: pending.status });
 
 	// The Stop drops the result that was about to start a turn, so nothing is left to wait for.
 	await h.call("abort", { sessionId: h.session.id });
 	expect(h.sdk().yieldQueue.has("async-result")).toBe(false);
 	expect(h.sdk().isAwaitingJobs).toBe(false);
+	// The view the Stop published no longer offers it.
+	expect(h.view()?.awaitedResultPending).toBeUndefined();
+	expect(h.view()?.status).toMatch(/^(idle|done)$/);
 	// The SDK says what the Stop discarded, and the Host shows that warning in the conversation.
 	const warning = `Stop discarded queued results for awaited jobs: ${h.jobIds[0]}.`;
 	expect(h.jobIds).toHaveLength(1);
@@ -293,6 +306,88 @@ test("a Stop right after the awaited job ends leaves a conversation that Release
 	expect(h.endings).toEqual(["paused:awaited_jobs"]);
 	expect(h.calls).toHaveLength(1);
 	expect(h.calls.join("")).not.toContain("EXACT-ONCE-OUTCOME");
+}, 30_000);
+
+test("Stop is offered for an awaited result once its job is over, beside other background work, and Release names the result it discards", async () => {
+	const h = await fixture({ launchAt: 1 });
+	await h.call("prompt", { sessionId: h.session.id, text: "build it" }, "waits");
+	const manager = h.sdk().getAsyncJobManager();
+	if (!manager) throw new Error("The SDK session owns no background job manager");
+	const other = Promise.withResolvers<string>();
+	cleanups.push(async () => other.resolve("cleanup"));
+	manager.register("bash", "unrelated build", () => other.promise, { ownerId: MAIN_AGENT_ID });
+	const running = () => manager.getRunningJobs({ ownerId: MAIN_AGENT_ID }).length;
+	const select = () => h.call<DesktopSession>("session.select", { sessionId: h.session.id });
+	const release = () => h.call<DesktopReleaseResult>("session.release", { sessionId: h.session.id });
+
+	// The awaited job still runs. Stop leaves its wait in place, so the Host does not offer it.
+	expect((await select()).awaitedResultPending).toBeUndefined();
+	expect(await release()).toEqual({
+		released: false,
+		confirm: { running: false, queued: 0, background: 2, awaitedResults: true },
+	});
+	await h.call("abort", { sessionId: h.session.id });
+	expect(h.sdk().isAwaitingJobs).toBe(true);
+	expect(running()).toBe(2);
+	expect(h.view()?.awaitedResultPending).toBeUndefined();
+
+	// The awaited job is over and its result waits for its turn; the unrelated job does not hide it.
+	h.finishJob("EXACT-ONCE-OUTCOME");
+	await until(() => h.sdk().yieldQueue.has("async-result"), "the job's result queued for its turn");
+	expect(running()).toBe(1);
+	expect(h.sdk().isAwaitingJobs).toBe(true);
+	expect((await select()).awaitedResultPending).toBe(true);
+	expect(h.view()?.awaitedResultPending).toBe(true);
+	// Release counts the other job and still says the result goes with it.
+	expect(await release()).toEqual({
+		released: false,
+		confirm: { running: false, queued: 0, background: 1, awaitedResults: true },
+	});
+
+	// Stop discards the result, clears the offer, and leaves the unrelated job running.
+	await h.call("abort", { sessionId: h.session.id });
+	expect(h.sdk().isAwaitingJobs).toBe(false);
+	expect(h.view()?.awaitedResultPending).toBeUndefined();
+	expect(running()).toBe(1);
+	expect(await release()).toEqual({ released: false, confirm: { running: false, queued: 0, background: 1 } });
+	expect(h.calls).toHaveLength(1);
+	expect(h.calls.join("")).not.toContain("EXACT-ONCE-OUTCOME");
+}, 30_000);
+
+test("reopening the same conversation advances activity revisions and fences old Stop requests", async () => {
+	const h = await fixture({ launchAt: 99 });
+	const params = { sessionId: h.session.id };
+	await h.call("prompt", { ...params, text: "save a turn" });
+	const first = await h.call<DesktopSession>("session.select", params);
+	const before = await h.call<{ revision: number }>("activity.get", params);
+	expect(await h.call("session.release", params)).toMatchObject({ released: true });
+	const next = await h.call<DesktopSession>("session.continue", params);
+	expect(next.writerId).toBeDefined();
+	expect(next.writerId).not.toBe(first.writerId);
+	const after = await h.call<{ revision: number }>("activity.get", params);
+	expect(after.revision).toBeGreaterThan(before.revision);
+	const abort = vi.spyOn(h.sdk(), "abort");
+	await expect(h.call("abort", { ...params, writerId: first.writerId })).rejects.toThrow("session changed");
+	await expect(h.call("abort", { ...params, sessionGeneration: -1 })).rejects.toThrow("session changed");
+	expect(abort).not.toHaveBeenCalled();
+}, 30_000);
+
+test("busy input uses the live queue setting unless explicitly steered", async () => {
+	const h = await fixture({ launchAt: 99, holdFirstCall: true });
+	const params = { sessionId: h.session.id };
+	const first = h.call("prompt", { ...params, text: "first" });
+	try {
+		await until(() => h.calls.length === 1, "held first turn");
+		h.sdk().settings.set("busyPromptMode", "queue");
+		await h.call("prompt", { ...params, text: "later" });
+		await h.call("prompt", { ...params, text: "now", deliverAs: "steer" });
+		const view = await h.call<DesktopSession>("session.select", params);
+		expect(view.busyPromptMode).toBe("queue");
+		expect(view.queued?.map(item => item.deliverAs)).toEqual(["followUp", "steer"]);
+	} finally {
+		h.releaseFirstCall();
+		await first;
+	}
 }, 30_000);
 
 test("a queued input whose turn waits for a background job is delivered with the prompt it followed", async () => {

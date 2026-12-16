@@ -47,6 +47,8 @@ export const connection = {
 	"connection.confirmRunning": "Releasing stops the current turn, as Stop does.",
 	"connection.confirmBackgroundOne": "Releasing ends 1 background job or task in this conversation.",
 	"connection.confirmBackground": "Releasing ends {count} background jobs or tasks in this conversation.",
+	"connection.confirmAwaitedResults":
+		"A turn is waiting for a background job. Releasing discards that job's result, so it does not continue the conversation.",
 	"connection.confirmQueuedOne": "1 queued message goes back to the message box.",
 	"connection.confirmQueued": "{count} queued messages go back to the message box.",
 	"connection.confirmKept":

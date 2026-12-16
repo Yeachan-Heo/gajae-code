@@ -2136,10 +2136,10 @@ suite("mounted composer delivery recovery", () => {
 		try {
 			await select(page);
 			await page.evaluate(() => window.fixture.emit({ type: "session", session: { id: "a", title: "Session A", projectId: "p", status: "running", starred: false, imageInput: { supported: true, blocked: false }, operatorRunning: false, controlGeneration: 1, messages: [] } }));
-			// No delivery choice is offered: a prompt typed during a run is queued and steered.
+			// No delivery choice is offered: the live session decides how to queue this message.
 			expect(await page.$(".composer-delivery")).toBeNull();
 			const request = await send(page, "queued disconnect payload");
-			expect(request.params.deliverAs).toBe("steer");
+			expect(request.params).not.toHaveProperty("deliverAs");
 			await receipt(page, request, "queued");
 			await waitStoredDisposition(page, request.id, "queued");
 			await page.evaluate((id: string) => window.fixture.response(id, true), request.id);
@@ -2207,14 +2207,15 @@ suite("mounted composer delivery recovery", () => {
 		} finally { await closeFixture(context, page); }
 	}, 30000);
 
-	/** Sends while the session runs (each send queues a steer) and records exactly that prompt. */
+	/** Sends while the session runs (Host decides delivery) and records exactly that prompt. */
 	async function queue(page: Page, text: string, count: number): Promise<PromptRequest> {
 		await page.type(".composer textarea", text);
 		await page.click('.composer button[type="submit"]');
 		await page.waitForFunction(count => window.fixture.requests().filter(r => r.method === "prompt").length === count, {}, count);
 		const request = await page.evaluate(() => window.fixture.lastPrompt());
 		if (!request) throw new Error("Prompt was not recorded");
-		expect(request.params).toMatchObject({ text, deliverAs: "steer" });
+		expect(request.params.text).toBe(text);
+		expect(request.params).not.toHaveProperty("deliverAs");
 		await page.evaluate((id: string) => window.fixture.response(id, true), request.id);
 		await page.waitForFunction(() => (document.querySelector(".composer textarea") as HTMLTextAreaElement).value === "");
 		return request;
