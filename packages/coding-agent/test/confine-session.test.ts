@@ -734,4 +734,45 @@ describe("--confine session lifecycle", () => {
 			await fs.rm(dir, { recursive: true, force: true });
 		}
 	});
+
+	it("restores state only between sessions with the same scope and, when confined, the same root", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-restore-"));
+		const root = path.join(dir, "root");
+		const other = path.join(dir, "other");
+		const managers: SessionManager[] = [];
+		const inMemory = (cwd: string, confined: boolean): SessionManager => {
+			const manager = SessionManager.inMemory(cwd);
+			if (confined) manager.confineToCwd();
+			managers.push(manager);
+			return manager;
+		};
+		try {
+			const confined = inMemory(root, true);
+			confined.appendMessage({ role: "user", content: "confined", timestamp: 1 });
+			const confinedState = confined.captureState();
+			const unconfined = inMemory(root, false);
+			const unconfinedId = unconfined.getSessionId();
+
+			expect(() => unconfined.restoreState(confinedState)).toThrow(
+				"Cannot restore a confined session's state into an unconfined session.",
+			);
+			expect(() => inMemory(root, true).restoreState(unconfined.captureState())).toThrow(
+				"Cannot restore an unconfined session's state into a confined session.",
+			);
+			expect(() => inMemory(other, true).restoreState(confinedState)).toThrow(
+				`Cannot restore a session confined to ${root} into one confined to ${other}.`,
+			);
+			// A refused restore leaves the destination as it was.
+			expect(unconfined.getSessionId()).toBe(unconfinedId);
+			expect(unconfined.isFilesystemConfined()).toBe(false);
+
+			const sameRoot = inMemory(root, true);
+			sameRoot.restoreState(confinedState);
+			expect(sameRoot.getSessionId()).toBe(confined.getSessionId());
+			expect(sameRoot.isFilesystemConfined()).toBe(true);
+		} finally {
+			for (const manager of managers) await manager.close();
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
 });

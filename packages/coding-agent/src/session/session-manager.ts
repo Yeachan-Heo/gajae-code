@@ -8067,6 +8067,10 @@ export async function resolveResumableSession(
 	return { session: globalMatch, scope: "global" };
 }
 interface SessionManagerStateSnapshot {
+	/** The capturing manager's cwd: its session root when confined. */
+	cwd: string;
+	/** The capturing manager's filesystem scope. */
+	filesystemScope: FilesystemScope | undefined;
 	sessionId: string;
 	sessionName: string | undefined;
 	titleSource: "auto" | "user" | undefined;
@@ -9406,6 +9410,8 @@ export class SessionManager {
 		const issued = this.#stateSnapshots.get(snapshot);
 		if (
 			!issued ||
+			snapshot.cwd !== issued.cwd ||
+			snapshot.filesystemScope !== issued.filesystemScope ||
 			snapshot.sessionId !== issued.sessionId ||
 			snapshot.sessionFile !== issued.sessionFile ||
 			snapshot.sessionName !== issued.sessionName ||
@@ -9455,6 +9461,8 @@ export class SessionManager {
 		this.#assertArtifactOpen();
 		if (this.#coldSidecarActive() && this.#sessionFile) {
 			return this.#issueStateSnapshot({
+				cwd: this.cwd,
+				filesystemScope: this.filesystemScope,
 				sessionId: this.#sessionId,
 				sessionName: this.#sessionName,
 				titleSource: this.#titleSource,
@@ -9642,6 +9650,8 @@ export class SessionManager {
 			this.#residentBlobStores(),
 		);
 		return this.#issueStateSnapshot({
+			cwd: this.cwd,
+			filesystemScope: this.filesystemScope,
 			sessionId: this.#sessionId,
 			sessionName: this.#sessionName,
 			titleSource: this.#titleSource,
@@ -9669,6 +9679,7 @@ export class SessionManager {
 		const previousId = this.#sessionId;
 		const previousFile = this.#sessionFile;
 		if (issued.coldRestoreFile) throw new Error("Cold rollback requires restoreRollbackState.");
+		this.#assertSnapshotScope(issued);
 		const managedTransition =
 			this.destination.kind === "managed" && issued.sessionFile
 				? this.#prepareManagedDestinationTransition(path.resolve(path.dirname(issued.sessionFile)))
@@ -9727,6 +9738,30 @@ export class SessionManager {
 			throw error;
 		} finally {
 			managedTransition?.dispose();
+		}
+	}
+
+	/**
+	 * This manager's tools were built for its own filesystem scope and root. Adopting a
+	 * snapshot captured under another scope, or another root when confined, would run them
+	 * against a session confined differently and persist its transcript under this
+	 * manager's scope. A transcript header that records confinement counts as confined
+	 * even when the snapshot itself does not say so.
+	 */
+	#assertSnapshotScope(snapshot: Readonly<SessionManagerStateSnapshot>): void {
+		const header = snapshot.materializedFileEntries.find((entry): entry is SessionHeader => entry.type === "session");
+		const confined = snapshot.filesystemScope !== undefined || isConfinedScope(header);
+		if (confined !== this.isFilesystemConfined()) {
+			throw new Error(
+				`Cannot restore ${confined ? "a confined" : "an unconfined"} session's state into ${confined ? "an unconfined" : "a confined"} session.`,
+			);
+		}
+		if (!confined) return;
+		const root = snapshot.filesystemScope !== undefined ? snapshot.cwd : header?.cwd;
+		if (root === undefined || path.resolve(root) !== path.resolve(this.cwd)) {
+			throw new Error(
+				`Cannot restore a session confined to ${root ?? "an unknown root"} into one confined to ${this.cwd}.`,
+			);
 		}
 	}
 
