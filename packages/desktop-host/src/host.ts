@@ -4695,15 +4695,14 @@ export class DesktopHost {
 			)
 				throw new Error("The session changed. Check the current turn before stopping it.");
 			if (params.awaitedResultGeneration !== undefined) {
-				// No await between checking this specific outcome and the SDK's synchronous queue drop.
+				// Full abort also clears parked ordinary job completions and notifications.
 				if (
 					params.writerId !== live.writerId ||
 					!this.#idle(live) ||
-					params.awaitedResultGeneration !== live.sdk.queuedAwaitedResultGeneration
+					typeof params.awaitedResultGeneration !== "number" ||
+					!live.sdk.discardQueuedAwaitedResult(params.awaitedResultGeneration)
 				)
 					throw new Error("The awaited result changed. Check the current turn before stopping it.");
-				this.#recordRunStop(metadata.id, arrival);
-				await live.sdk.abort({ timeoutMs: CLOSE_ABORT_TIMEOUT_MS });
 				this.#publish(live);
 				return null;
 			}

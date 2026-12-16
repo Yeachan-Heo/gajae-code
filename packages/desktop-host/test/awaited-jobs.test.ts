@@ -361,6 +361,34 @@ test("Stop is offered for an awaited result once its job is over, beside other b
 	expect(h.calls.join("")).not.toContain("EXACT-ONCE-OUTCOME");
 }, 30_000);
 
+test("idle Stop discards the awaited result but still delivers a parked ordinary completion once", async () => {
+	const h = await fixture({ launchAt: 1 });
+	await h.call("prompt", { sessionId: h.session.id, text: "build it" });
+	const manager = h.sdk().getAsyncJobManager()!;
+	const other = manager.register("bash", "unrelated build", async () => "ORDINARY-OUTCOME", {
+		ownerId: MAIN_AGENT_ID,
+	});
+	await manager.getJob(other)!.promise;
+	await until(() => h.sdk().yieldQueue.has("async-result"), "parked ordinary outcome");
+	expect(h.view()?.awaitedResultGeneration).toBeUndefined();
+	h.finishJob("AWAITED-OUTCOME");
+	await until(() => h.view()?.awaitedResultGeneration !== undefined, "awaited result offered");
+	const view = h.view()!;
+	await h.call("abort", {
+		sessionId: view.id,
+		writerId: view.writerId,
+		sessionGeneration: view.controlGeneration,
+		awaitedResultGeneration: view.awaitedResultGeneration,
+	});
+	expect(h.sdk().isAwaitingJobs).toBe(false);
+	expect(h.sdk().yieldQueue.has("async-result")).toBe(true);
+	await until(() => h.calls.length >= 2, "ordinary completion delivered");
+	await h.sdk().waitForIdle();
+	expect(h.calls).toHaveLength(2);
+	expect(h.calls[1].match(/ORDINARY-OUTCOME/g)).toHaveLength(1);
+	expect(h.calls[1]).not.toContain("AWAITED-OUTCOME");
+}, 30_000);
+
 test("reopening the same conversation advances activity revisions and fences old Stop requests", async () => {
 	const h = await fixture({ launchAt: 99 });
 	const params = { sessionId: h.session.id };
