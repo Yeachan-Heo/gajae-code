@@ -181,6 +181,122 @@ describe("compaction summaries record the user's language", () => {
 		expect(result.summary).toBe(folded);
 	});
 
+	it("restores the recorded language when a nonempty split-turn update omits it", async () => {
+		const omittedLanguage =
+			"## Goal\nFix the build\n\n## Constraints & Preferences\n- Prefer minimal diffs\n\n## Progress\n- Ran the tests";
+		spyCompleteSimple(omittedLanguage);
+		const result = await compact(
+			{
+				firstKeptEntryId: "kept-1",
+				messagesToSummarize: [],
+				turnPrefixMessages: [makeAssistantMessage("Running the test suite now.")],
+				recentMessages: [],
+				isSplitTurn: true,
+				tokensBefore: 10,
+				previousSummary: "## Goal\nFix the build\n\n## Constraints & Preferences\n- User language: Korean",
+				fileOps: createFileOps(),
+				settings: { ...DEFAULT_COMPACTION_SETTINGS, reserveTokens: 2_048, remoteEnabled: false },
+				tokenCorrection: { ratio: 1, keepRecentTokensCorrected: 1 },
+			},
+			MODEL,
+			"test-key",
+		);
+
+		// The update omitted the only language record, so the prior one is restored under the same section.
+		expect(result.summary).toBe(
+			"## Goal\nFix the build\n\n## Constraints & Preferences\n- User language: Korean\n- Prefer minimal diffs\n\n## Progress\n- Ran the tests",
+		);
+	});
+
+	it("appends the recorded language when a split-turn update has no constraints section", async () => {
+		const omittedLanguage = "## Goal\nFix the build\n\n## Progress\n- Ran the tests";
+		spyCompleteSimple(omittedLanguage);
+		const result = await compact(
+			{
+				firstKeptEntryId: "kept-1",
+				messagesToSummarize: [],
+				turnPrefixMessages: [makeAssistantMessage("Running the test suite now.")],
+				recentMessages: [],
+				isSplitTurn: true,
+				tokensBefore: 10,
+				previousSummary: "## Goal\nFix the build\n\n## Constraints & Preferences\n- User language: Korean",
+				fileOps: createFileOps(),
+				settings: { ...DEFAULT_COMPACTION_SETTINGS, reserveTokens: 2_048, remoteEnabled: false },
+				tokenCorrection: { ratio: 1, keepRecentTokensCorrected: 1 },
+			},
+			MODEL,
+			"test-key",
+		);
+
+		expect(result.summary).toBe(
+			"## Goal\nFix the build\n\n## Progress\n- Ran the tests\n\n## Constraints & Preferences\n- User language: Korean",
+		);
+	});
+
+	it("keeps a newer language recorded by the split-turn update", async () => {
+		const updated =
+			"## Goal\nFix the build\n\n## Constraints & Preferences\n- User language: English\n\n## Progress\n- Ran the tests";
+		spyCompleteSimple(updated);
+		const result = await compact(
+			{
+				firstKeptEntryId: "kept-1",
+				messagesToSummarize: [],
+				turnPrefixMessages: [userMessage("Please answer in English from now on.")],
+				recentMessages: [],
+				isSplitTurn: true,
+				tokensBefore: 10,
+				previousSummary: "## Goal\nFix the build\n\n## Constraints & Preferences\n- User language: Korean",
+				fileOps: createFileOps(),
+				settings: { ...DEFAULT_COMPACTION_SETTINGS, reserveTokens: 2_048, remoteEnabled: false },
+				tokenCorrection: { ratio: 1, keepRecentTokensCorrected: 1 },
+			},
+			MODEL,
+			"test-key",
+		);
+
+		expect(result.summary).toBe(updated);
+		expect(result.summary).not.toContain("Korean");
+	});
+
+	it("caps a no-history split-turn update by the model output-token limit", async () => {
+		const requests: Array<{ maxTokens?: number }> = [];
+		const folded = "## Goal\nFix the build\n\n## Constraints & Preferences\n- User language: Korean";
+		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, _context, options) => {
+			requests.push({ maxTokens: (options as { maxTokens?: number })?.maxTokens });
+			return makeAssistantMessage(folded);
+		});
+		const lowerOutputModel: Model = {
+			...MODEL,
+			id: "claude-3-5-sonnet-20241022",
+			contextWindow: 200_000,
+			maxTokens: 8_192,
+		};
+
+		const result = await compact(
+			{
+				firstKeptEntryId: "kept-1",
+				messagesToSummarize: [],
+				turnPrefixMessages: [makeAssistantMessage("Running the test suite now.")],
+				recentMessages: [],
+				isSplitTurn: true,
+				tokensBefore: 10,
+				previousSummary: "## Goal\nFix the build\n\n## Constraints & Preferences\n- User language: Korean",
+				fileOps: createFileOps(),
+				settings: { ...DEFAULT_COMPACTION_SETTINGS, reserveTokens: 16_384, remoteEnabled: false },
+				tokenCorrection: { ratio: 1, keepRecentTokensCorrected: 1 },
+			},
+			lowerOutputModel,
+			"test-key",
+		);
+
+		expect(result.summary).toBe(folded);
+		expect(requests).toHaveLength(1);
+		const maxTokens = requests[0].maxTokens;
+		expect(maxTokens).toBeGreaterThan(0);
+		expect(maxTokens).toBeLessThanOrEqual(lowerOutputModel.maxTokens);
+		expect(maxTokens).toBeLessThan(Math.floor(0.8 * 16_384));
+	});
+
 	it("keeps the recorded user language through a split-turn update on a small window", async () => {
 		const captured = spyCompleteSimple("## Goal\nFix the build\n- User language: Korean");
 		// A stacked summary far over the update's share of a 16k window, with the language mid-way.

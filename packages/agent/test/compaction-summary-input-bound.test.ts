@@ -197,7 +197,7 @@ describe("generateSummary request stays within the context window", () => {
 		expect(promptText).toContain("Fix the flaky login test");
 		expect(promptText).toContain("## Goal\nShip the fix");
 		expect(promptText).not.toContain("elided");
-		expect(maxTokens).toBe((16_384 - 4_096) / 2);
+		expect(maxTokens).toBe(Math.min((16_384 - 4_096) / 2, MODEL.maxTokens));
 	});
 
 	it("keeps the recorded user language when the previous summary is cut", async () => {
@@ -325,6 +325,24 @@ describe("generateSummary request stays within the context window", () => {
 		expect(Math.ceil(promptText.length / HEURISTIC_BYTES_PER_TOKEN)).toBeLessThanOrEqual(
 			totalInputBudget + templateSlackTokens,
 		);
+	});
+
+	it("caps the output budget by model.maxTokens on a wide or unknown context window", async () => {
+		const requests: Array<{ maxTokens?: number }> = [];
+		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, _context, options) => {
+			requests.push({ maxTokens: (options as { maxTokens?: number })?.maxTokens });
+			return makeAssistantMessage("summary text");
+		});
+		const message: AgentMessage = { role: "user", content: "Fix the build", timestamp: Date.now() };
+		const wideContextModel: Model = { ...MODEL, contextWindow: 200_000, maxTokens: 8_192 };
+		const unknownContextModel: Model = { ...MODEL, contextWindow: 0, maxTokens: 4_000 };
+
+		await generateSummary([message], wideContextModel, 16_384, "test-key");
+		await generateSummary([message], unknownContextModel, 16_384, "test-key");
+
+		expect(requests).toHaveLength(2);
+		expect(requests[0].maxTokens).toBe(8_192);
+		expect(requests[1].maxTokens).toBe(4_000);
 	});
 
 	it("fails before dispatch when a tiny context window cannot fit any positive output cap", async () => {

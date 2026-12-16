@@ -982,9 +982,10 @@ interface SummaryRequestBudgets {
  * Output and input budgets for a summary request, computed together so both normal windows with large
  * variable prompt content and small windows retain room for the history they summarize.
  *
- * Output tokens are `requested`, but never more than half of what the window leaves after the prompt
- * overhead. On the normal path the larger of the conservative overhead and the safety-margined measured
- * prompt size is used; on a small window where the conservative overhead leaves no room, both budgets
+ * Output tokens are `requested`, bounded by the model's finite output cap and never more than half of what
+ * the window leaves after the prompt overhead. On the normal path the larger of the conservative overhead
+ * and the safety-margined measured prompt size is used; on a small window where the conservative overhead
+ * leaves no room, both budgets
  * fall back to the safety-margined measured prompt size. A non-positive output cap would reach
  * `completeSimple` as an unspecified cap and expand to the model's full default max tokens, overflowing
  * a strict context-limited provider. When no positive output and input budget can fit beside the prompt,
@@ -996,7 +997,14 @@ function summaryRequestBudgets(
 	minimumPromptTokens: number,
 ): SummaryRequestBudgets | undefined {
 	const contextWindow = model.contextWindow;
-	const requestedTokens = Number.isFinite(requestedOutputTokens) ? Math.max(1, Math.floor(requestedOutputTokens)) : 1;
+	const modelOutputCapTokens =
+		Number.isFinite(model.maxTokens) && model.maxTokens > 0 ? Math.floor(model.maxTokens) : undefined;
+	const baseRequestedTokens = Number.isFinite(requestedOutputTokens)
+		? Math.max(1, Math.floor(requestedOutputTokens))
+		: 1;
+	const requestedTokens =
+		modelOutputCapTokens === undefined ? baseRequestedTokens : Math.min(baseRequestedTokens, modelOutputCapTokens);
+	if (requestedTokens < 1) return undefined;
 	if (!Number.isFinite(contextWindow) || contextWindow <= 0) {
 		return { maxTokens: requestedTokens, inputBudgetTokens: undefined };
 	}
@@ -1144,6 +1152,7 @@ interface RecordedUserLanguage {
 	index: number;
 	line: string;
 	needle: string;
+	value: string;
 }
 
 /**
@@ -1206,6 +1215,7 @@ function findRecordedUserLanguage(summary: string): RecordedUserLanguage | undef
 						index: legacy.index,
 						line: `- User language: ${value}`,
 						needle: summary.slice(legacy.start, end).trim(),
+						value,
 					};
 				}
 				continue;
@@ -1230,9 +1240,60 @@ function findRecordedUserLanguage(summary: string): RecordedUserLanguage | undef
 		const value = match[1].trim();
 		if (!value || RECORDED_USER_LANGUAGE_PLACEHOLDER.test(value)) continue;
 		const recordedLine = match[0].trim();
-		last = { index, line: recordedLine, needle: recordedLine };
+		last = { index, line: recordedLine, needle: recordedLine, value };
 	}
 	return last;
+}
+
+/** Insert a recorded user-language bullet under the canonical section, or add the section. */
+function insertRecordedUserLanguage(summary: string, line: string): string {
+	let fence: { char: string; length: number } | undefined;
+	let offset = 0;
+	for (const rawLine of summary.split("\n")) {
+		const index = offset;
+		const rawEnd = index + rawLine.length;
+		const lineText = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+		offset += rawLine.length + 1;
+
+		const fenceMarker = MARKDOWN_FENCE.exec(lineText);
+		if (fence) {
+			if (
+				fenceMarker &&
+				fenceMarker[1][0] === fence.char &&
+				fenceMarker[1].length >= fence.length &&
+				fenceMarker[2].trim() === ""
+			) {
+				fence = undefined;
+			}
+			continue;
+		}
+		if (fenceMarker) {
+			fence = { char: fenceMarker[1][0], length: fenceMarker[1].length };
+			continue;
+		}
+		if (/^[ \t]*>/.test(lineText)) continue;
+
+		const heading = SUMMARY_HEADING.exec(lineText);
+		if (!heading) continue;
+		const title = heading[2].replace(/[ \t]+#+$/, "").trim();
+		if (!CANONICAL_CONSTRAINTS_HEADING.test(title)) continue;
+		return `${summary.slice(0, rawEnd)}\n${line}${summary.slice(rawEnd)}`;
+	}
+	const trimmed = summary.replace(/[ \t\n\r]+$/, "");
+	return `${trimmed}\n\n## Constraints & Preferences\n${line}`;
+}
+
+/**
+ * Keep the previous summary's recorded user language when an update response omits it. An update that
+ * records a language itself (including a newer explicit request from the summarized messages) takes
+ * precedence.
+ */
+function preserveRecordedUserLanguage(summary: string, previousSummary: string | undefined): string {
+	if (!previousSummary || !summary.trim()) return summary;
+	if (findRecordedUserLanguage(summary)) return summary;
+	const recorded = findRecordedUserLanguage(previousSummary);
+	if (!recorded) return summary;
+	return insertRecordedUserLanguage(summary, `- User language: ${recorded.value}`);
 }
 
 /**
@@ -1449,7 +1510,7 @@ export async function generateSummary(
 			},
 			signal,
 		);
-		return boundRemoteSummaryToTokens(remote.summary, maxTokens);
+		return boundRemoteSummaryToTokens(preserveRecordedUserLanguage(remote.summary, previousSummary), maxTokens);
 	}
 
 	const response = await instrumentedCompleteSimple(
@@ -1482,7 +1543,7 @@ export async function generateSummary(
 		.map(c => c.text)
 		.join("\n");
 
-	return textContent;
+	return preserveRecordedUserLanguage(textContent, previousSummary);
 }
 
 // ============================================================================
