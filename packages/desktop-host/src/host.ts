@@ -124,6 +124,7 @@ import type {
 	DesktopConnectionRefusal,
 	DesktopDeliveryReceipt,
 	DesktopDiff,
+	DesktopDiffResult,
 	DesktopForkResult,
 	DesktopFrame,
 	DesktopHistory,
@@ -6023,20 +6024,23 @@ export class DesktopHost {
 			this.#rememberCredentials();
 		}
 	}
-	async #diff(live: LiveSession): Promise<DesktopDiff[]> {
+	async #diff(live: LiveSession): Promise<DesktopDiffResult> {
 		const observation = createSdkDiffObservation(live.sdk);
 		try {
 			const snapshot = await observation.summary({ scope: "working-tree" });
-			return snapshot.files.map(row => {
+			// SDK refs stay host-side: redacted paths can collide, so the renderer addresses rows by index.
+			const files = snapshot.files.map((row): DesktopDiff => {
 				const file = observation.file({ ref: row.ref });
+				const body = file.withheld ? "" : this.#redact(file.body);
 				return {
 					path: this.#redact(file.path),
 					status: file.status,
-					patch:
-						this.#redact(file.body).slice(0, 32_000) +
-						(file.truncated || file.body.length > 32_000 ? "\n[Diff truncated at 32,000 characters]" : ""),
+					patch: body.slice(0, 32_000),
+					withheld: file.withheld,
+					truncated: !file.withheld && (file.truncated || body.length > 32_000),
 				};
 			});
+			return { files, omittedFiles: snapshot.omittedFiles };
 		} finally {
 			observation.dispose();
 		}

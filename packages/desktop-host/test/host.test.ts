@@ -26,6 +26,7 @@ import {
 } from "../src/host";
 import { fitMessages, projectHistoryPage, projectMessages } from "../src/message-projection";
 import type {
+	DesktopDiffResult,
 	DesktopForkResult,
 	DesktopFrame,
 	DesktopHistory,
@@ -555,8 +556,8 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		expect(completions.items.some(item => item.text.trim() === "/clear")).toBe(true);
 		const preferences = await h.call<{ roles: unknown[] }>("preferences.get", { sessionId: h.source.id });
 		expect(preferences.roles.length).toBeGreaterThan(0);
-		const diffs = await h.call<Array<{ path: string; patch: string }>>("diff.get", { sessionId: h.source.id });
-		expect(diffs.find(file => file.path === "change.txt")?.patch).toContain("before clear");
+		const diffs = await h.call<DesktopDiffResult>("diff.get", { sessionId: h.source.id });
+		expect(diffs.files.find(file => file.path === "change.txt")?.patch).toContain("before clear");
 		await expect(
 			h.call("composer.complete", {
 				sessionId: h.source.id,
@@ -565,6 +566,43 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 				cursor: 4,
 			}),
 		).rejects.toThrow("Session changed");
+	});
+
+	test("diff.get keeps SDK withheld, per-file truncation and omitted-file state without exposing refs", async () => {
+		const h = await launch();
+		const git = Bun.spawn(["git", "init", h.projectDir], { stdout: "pipe", stderr: "pipe" });
+		expect(await git.exited).toBe(0);
+		await Bun.write(path.join(h.projectDir, "credentials.txt"), "token=do-not-show\n");
+		await Bun.write(path.join(h.projectDir, "big.txt"), `${"x".repeat(79)}\n`.repeat(500));
+		// More changed files than the SDK's 100-file limit; the f-* tail sorts past it.
+		for (let index = 0; index < 110; index++)
+			await Bun.write(path.join(h.projectDir, `f-${String(index).padStart(3, "0")}.txt`), `${index}\n`);
+		const status = Bun.spawn(["git", "-C", h.projectDir, "status", "--porcelain=v1", "-z", "--untracked-files=all"], {
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const changed = (await new Response(status.stdout).text()).split("\0").filter(Boolean).length;
+		expect(await status.exited).toBe(0);
+		const diff = await h.call<DesktopDiffResult>("diff.get", { sessionId: h.source.id });
+		expect(Object.keys(diff).sort()).toEqual(["files", "omittedFiles"]);
+		expect(diff.files).toHaveLength(100);
+		expect(diff.omittedFiles).toBe(changed - 100);
+		expect(diff.omittedFiles).toBeGreaterThanOrEqual(12);
+		for (const file of diff.files)
+			expect(Object.keys(file).sort()).toEqual(["patch", "path", "status", "truncated", "withheld"]);
+		expect(diff.files.find(file => file.path === "credentials.txt")).toEqual({
+			path: "credentials.txt",
+			status: "??",
+			patch: "",
+			withheld: true,
+			truncated: false,
+		});
+		const big = diff.files.find(file => file.path === "big.txt");
+		expect(big).toMatchObject({ withheld: false, truncated: true });
+		expect(big!.patch.length).toBeLessThanOrEqual(32_000);
+		expect(big!.patch).not.toContain("[Diff truncated");
+		expect(diff.files.find(file => file.path === "f-000.txt")).toMatchObject({ withheld: false, truncated: false });
+		expect(diff.files.some(file => file.path === "f-109.txt")).toBe(false);
 	});
 
 	test.each([

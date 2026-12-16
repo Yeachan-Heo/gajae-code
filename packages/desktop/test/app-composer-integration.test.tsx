@@ -9,7 +9,7 @@ import { measureContrast } from "./fixtures/contrast";
 import type { DesktopActivitySnapshot } from "@gajae-code/desktop-host/activity-protocol";
 import type { DesktopSessionInfo } from "@gajae-code/desktop-host/session-info-protocol";
 import type { DesktopPreferences } from "@gajae-code/desktop-host/preferences-protocol";
-import type { DesktopDeliveryReceipt, DesktopDiff, DesktopFrame, DesktopMessage, DesktopModel, DesktopRequest, DesktopSession } from "@gajae-code/desktop-host/protocol";
+import type { DesktopDeliveryReceipt, DesktopDiffResult, DesktopFrame, DesktopMessage, DesktopModel, DesktopRequest, DesktopSession } from "@gajae-code/desktop-host/protocol";
 
 const suite = browserPath ? describe : describe.skip;
 
@@ -32,7 +32,7 @@ interface FixtureControl {
 	journalHeld(): boolean;
 	holdPreferences(method: "preferences.get" | "preferences.apply" | "composer.complete" | "session.info" | "session.pullRequest" | "session.create", hold: boolean): void;
 	setModels(models: DesktopModel[]): void;
-	setDiffs(diffs: DesktopDiff[]): void;
+	setDiff(diff: DesktopDiffResult): void;
 	setActivity(sessionId: string, activity: DesktopActivitySnapshot): void;
 	receipt(id: string, sessionId: string, disposition: DesktopDeliveryReceipt["disposition"]): void;
 	response(id: string, ok: boolean, error?: string, deliveryDisposition?: "refused" | "failed" | "unknown"): void;
@@ -127,7 +127,7 @@ async function fixture(observeRecoveryNotices = false): Promise<{ context: Brows
 		let models: DesktopModel[] = [];
 		const activities = new Map<string, DesktopActivitySnapshot>();
 		let activityRevision = 0;
-		let diffs: DesktopDiff[] = [];
+		let diff: DesktopDiffResult = { files: [], omittedFiles: 0 };
 		const put = IDBObjectStore.prototype.put;
 		IDBObjectStore.prototype.put = function (value, key) {
 			const fault = sessionStorage.getItem("failDeliveryPut");
@@ -189,7 +189,7 @@ async function fixture(observeRecoveryNotices = false): Promise<{ context: Brows
 			journalHeld: () => journalCompletions.length > 0,
 			holdPreferences: (method, hold) => { if (hold) heldPreferences.add(method); else heldPreferences.delete(method); },
 			setModels: value => { models = value; },
-			setDiffs: value => { diffs = value; },
+			setDiff: value => { diff = value; },
 			setActivity: (sessionId, activity) => { activities.set(sessionId, activity); },
 			receipt: (id: string, sessionId: string, disposition: DesktopDeliveryReceipt["disposition"]) => emit({ type: "delivery", receipt: { id, sessionId, disposition } }),
 			response: (id: string, ok: boolean, error = "refused", deliveryDisposition?: "refused" | "failed" | "unknown") => emit(ok ? { type: "response", id, ok, result: {} } : { type: "response", id, ok, error, deliveryDisposition }),
@@ -254,7 +254,7 @@ async function fixture(observeRecoveryNotices = false): Promise<{ context: Brows
 						result = { released: true, session: released };
 					}
 				}
-				if (request.method === "diff.get") result = diffs;
+				if (request.method === "diff.get") result = diff;
 				if (request.method === "session.create") {
 					const created = session("created", "New conversation");
 					result = created;
@@ -1714,7 +1714,7 @@ suite("mounted composer autocomplete", () => {
 			expect(await page.$eval(toggle, el => el.getAttribute("aria-pressed"))).toBe("false");
 			expect(await page.$eval(toggle, el => getComputedStyle(el).backgroundColor)).not.toBe(activeColor);
 			expect(await page.evaluate(() => document.activeElement?.getAttribute("aria-label"))).toBe("Review changes");
-			await page.evaluate(() => window.fixture.setDiffs([{ path: "src/검토.ts", status: "modified", patch: "--- old\n+++ new\n-old value\n+new value" }]));
+			await page.evaluate(() => window.fixture.setDiff({ files: [{ path: "src/검토.ts", status: "modified", patch: "--- old\n+++ new\n-old value\n+new value", withheld: false, truncated: false }], omittedFiles: 0 }));
 			await page.click(toggle);
 			await page.waitForSelector(".review-card .diff-output");
 			const wide = await page.evaluate(() => {
@@ -1736,6 +1736,47 @@ suite("mounted composer autocomplete", () => {
 			await page.waitForSelector(".review-card", { hidden: true });
 			expect(await page.evaluate(() => document.activeElement?.getAttribute("aria-label"))).toBe("Review changes");
 			expect(await page.$eval(".composer textarea", (el: HTMLTextAreaElement) => el.value)).toBe("keep review draft");
+		} finally { await closeFixture(context, page); }
+	}, 30000);
+	test("review card selects rows by position and shows withheld, truncated and omitted state", async () => {
+		const { context, page } = await fixture();
+		try {
+			await select(page);
+			const toggle = '.toolbar button[aria-label="Review changes"]';
+			await page.evaluate(() => window.fixture.setDiff({ files: [], omittedFiles: 3 }));
+			await page.click(toggle);
+			await page.waitForFunction(() => document.querySelector(".review-card")?.textContent?.includes("3 changed files are not listed"));
+			expect(await page.$eval(".review-card", el => el.textContent)).not.toContain("No changes");
+			await page.click(toggle);
+			await page.waitForSelector(".review-card", { hidden: true });
+			// Two distinct files redact to the same label; each must still open its own patch.
+			await page.evaluate(() => window.fixture.setDiff({
+				files: [
+					{ path: "[REDACTED]/a.ts", status: " M", patch: "+first patch", withheld: false, truncated: false },
+					{ path: "[REDACTED]/a.ts", status: " M", patch: "+second patch", withheld: false, truncated: true },
+					{ path: ".env", status: "??", patch: "", withheld: true, truncated: false },
+				],
+				omittedFiles: 1,
+			}));
+			await page.click(toggle);
+			await page.waitForSelector(".review-card .diff-output");
+			const body = () => page.$eval(".review-card-body", el => el.textContent ?? "");
+			expect(await page.$eval(".diff-output", el => el.textContent)).toBe("+first patch");
+			expect(await body()).toContain("1 changed file is not listed");
+			expect(await body()).not.toContain("Only the beginning");
+			const choose = async (index: number) => {
+				await page.click('.review-card button[aria-label="File"]');
+				await page.waitForSelector('.review-card [role="option"]');
+				await page.evaluate(i => (document.querySelectorAll<HTMLButtonElement>('.review-card [role="option"]')[i])!.click(), index);
+			};
+			await choose(1);
+			await page.waitForFunction(() => document.querySelector(".diff-output")?.textContent === "+second patch");
+			expect(await body()).toContain("Only the beginning of this file's changes is shown.");
+			await choose(2);
+			await page.waitForFunction(() => document.querySelector(".review-card-body")?.textContent?.includes("withheld"));
+			expect(await page.$(".diff-output")).toBeNull();
+			await choose(0);
+			await page.waitForFunction(() => document.querySelector(".diff-output")?.textContent === "+first patch");
 		} finally { await closeFixture(context, page); }
 	}, 30000);
 	test("review toolbar action is icon-only with an accessible name and tooltip", async () => {

@@ -25,7 +25,7 @@ import type {
 	DesktopCommandResult,
 	DesktopCompletionResult,
 	DesktopDeliveryReceipt,
-	DesktopDiff,
+	DesktopDiffResult,
 	DesktopForkResult,
 	DesktopFrame,
 	DesktopHistory,
@@ -681,8 +681,9 @@ export default function App() {
 	const reviewToggleId = useId();
 	const workPanelId = useId();
 	const workToggleId = useId();
-	const [diffs, setDiffs] = useState<DesktopDiff[]>([]);
-	const [diffPath, setDiffPath] = useState("");
+	const [diff, setDiff] = useState<DesktopDiffResult | null>(null);
+	// Rows are addressed by index: redacted paths are display labels and may repeat.
+	const [diffIndex, setDiffIndex] = useState("0");
 	const [diffLoading, setDiffLoading] = useState(false);
 	const [settings, setSettings] = useState<DesktopSetting[] | null>(null);
 	const [settingFilter, setSettingFilter] = useState("");
@@ -1934,18 +1935,15 @@ export default function App() {
 		});
 	};
 	useEffect(() => {
-		setDiffs([]);
-		setDiffPath("");
+		setDiff(null);
+		setDiffIndex("0");
 		setErrors(previous => ({ ...previous, diff: "" }));
 		if (!review || !selected || !connected) return;
 		let alive = true;
 		setDiffLoading(true);
-		void request<DesktopDiff[]>("diff.get", { sessionId: selected })
+		void request<DesktopDiffResult>("diff.get", { sessionId: selected })
 			.then(value => {
-				if (alive) {
-					setDiffs(value);
-					setDiffPath(value[0]?.path || "");
-				}
+				if (alive) setDiff(value);
 			})
 			.catch(error => {
 				if (alive)
@@ -2667,6 +2665,7 @@ export default function App() {
 			</footer>
 		</>
 	);
+	const diffFile = diff?.files[Number(diffIndex)];
 	const reviewContent = (
 		<>
 			<header className="review-card-header">
@@ -2676,22 +2675,37 @@ export default function App() {
 				{errors.diff && <ErrorBanner>{errors.diff}</ErrorBanner>}
 				{diffLoading ? (
 					<p role="status">{t("shell.loadingChanges")}</p>
-				) : diffs.length ? (
+				) : diff?.files.length ? (
 					<>
 						<div className="select-field">
 							<label id="diff-file">{t("shell.file")}</label>
 							<Select
-								value={diffPath}
-								options={diffs.map(file => ({ value: file.path, label: `${file.status} · ${file.path}` }))}
+								value={diffIndex}
+								options={diff.files.map((file, index) => ({
+									value: String(index),
+									label: `${file.status} · ${file.path}`,
+								}))}
 								ariaLabel={t("shell.file")}
 								ariaLabelledby="diff-file"
-								onChange={setDiffPath}
+								onChange={setDiffIndex}
 							/>
 						</div>
-						<pre className="diff-output">{diffs.find(file => file.path === diffPath)?.patch}</pre>
+						{diffFile?.withheld ? (
+							<p className="muted">{t("shell.diffWithheld")}</p>
+						) : (
+							<pre className="diff-output">{diffFile?.patch}</pre>
+						)}
+						{diffFile?.truncated && <p className="muted">{t("shell.diffTruncated")}</p>}
 					</>
 				) : (
-					<p className="muted">{t("shell.noChanges")}</p>
+					!diff?.omittedFiles && <p className="muted">{t("shell.noChanges")}</p>
+				)}
+				{!diffLoading && !!diff?.omittedFiles && (
+					<p className="muted">
+						{diff.omittedFiles === 1
+							? t("shell.diffOmittedOne")
+							: t("shell.diffOmitted", { count: diff.omittedFiles })}
+					</p>
 				)}
 			</div>
 		</>

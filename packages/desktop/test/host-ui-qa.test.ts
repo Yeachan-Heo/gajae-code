@@ -253,13 +253,17 @@ test("an interactive run streams its first prompt at once and reports its run co
 		expect(qa.config.modelFixture.demonstrations).toEqual(QA_DEMONSTRATIONS);
 		expect(qa.config.modelFixture.editDemoFile).toBe(path.join(qa.config.project, QA_EDIT_DEMO_FILE));
 		await qa.call("prompt", { sessionId: seeded.id, text: QA_DEMONSTRATIONS.edit.prompt });
-		const diff = await qa.call<Array<{ path: string; status: string; patch: string }>>("diff.get", {
+		const diff = await qa.call<{
+			files: Array<{ path: string; status: string; patch: string }>;
+			omittedFiles: number;
+		}>("diff.get", {
 			sessionId: seeded.id,
 		});
-		const demo = diff.find(file => file.path === QA_EDIT_DEMO_FILE);
+		expect(diff.omittedFiles).toBe(0);
+		const demo = diff.files.find(file => file.path === QA_EDIT_DEMO_FILE);
 		expect(demo?.status).not.toBe("??");
 		expect(demo?.patch).toContain("-status: draft\n-reviewer: none\n+status: reviewed\n+reviewer: desktop-qa\n");
-		expect(diff.find(file => file.path === "qa-untracked.txt")?.status).toBe("??");
+		expect(diff.files.find(file => file.path === "qa-untracked.txt")?.status).toBe("??");
 		await qa.call("shutdown");
 		expect(await qa.child.exited).toBe(0);
 	} finally {

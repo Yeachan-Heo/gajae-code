@@ -376,9 +376,20 @@ export interface DesktopSetting {
 	writable: boolean;
 }
 export interface DesktopDiff {
+	/** Redacted display label; not unique, so rows are addressed by their index in `files`. */
 	path: string;
 	status: string;
+	/** Empty when `withheld`; never carries a truncation marker (see `truncated`). */
 	patch: string;
+	/** The patch was withheld because the path or content is sensitive or unrepresentable. */
+	withheld: boolean;
+	/** `patch` holds only the start of the file's changes. */
+	truncated: boolean;
+}
+export interface DesktopDiffResult {
+	files: DesktopDiff[];
+	/** Changed files left out of `files` by the SDK's file-count or response-size limits. */
+	omittedFiles: number;
 }
 export interface DesktopCompletionItem {
 	value: string;

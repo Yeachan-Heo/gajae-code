@@ -9,7 +9,7 @@ import type {
 	DesktopCommand,
 	DesktopCommandResult,
 	DesktopCompletionResult,
-	DesktopDiff,
+	DesktopDiffResult,
 	DesktopForkResult,
 	DesktopFrame,
 	DesktopHistory,
@@ -295,8 +295,8 @@ for (const isolated of [true, false]) {
 			expect(notificationSettings.every(item => item.writable === false)).toBe(true);
 			const deferred = await host.request<DesktopSetting[]>("settings.get", {});
 			expect(deferred.find(item => item.path === "retry.maxRetries")?.writable).toBe(true);
-			const diff = await host.request<DesktopDiff[]>("diff.get", { sessionId: session.id });
-			expect(diff.find(file => file.path === "review.txt")?.patch).toContain("+실제 변경 내용");
+			const diff = await host.request<DesktopDiffResult>("diff.get", { sessionId: session.id });
+			expect(diff.files.find(file => file.path === "review.txt")?.patch).toContain("+실제 변경 내용");
 			const beforeClear = (await host.request<DesktopSnapshot>("bootstrap")).sessions.find(
 				item => item.id === session.id,
 			)!;
@@ -316,7 +316,7 @@ for (const isolated of [true, false]) {
 				(await host.request<DesktopSetting[]>("settings.get", { sessionId: session.id })).length,
 			).toBeGreaterThan(0);
 			expect(
-				(await host.request<DesktopDiff[]>("diff.get", { sessionId: session.id })).some(
+				(await host.request<DesktopDiffResult>("diff.get", { sessionId: session.id })).files.some(
 					file => file.path === "review.txt",
 				),
 			).toBe(true);
