@@ -432,19 +432,24 @@ async function getActivePlanningSkill(
 		entryMatchesContext(entry, resolvedSessionId, threadId),
 	);
 	if (!activeEntries.some(entry => isPlanningSkill(entry.skill))) {
+		// Direct promotion removes upstream entries but does not edit their modes.
+		// A later sealed successor can therefore leave an active upstream mode
+		// after it finishes. Ties and missing timestamps cannot establish that order.
+		let successorAt = Number.NEGATIVE_INFINITY;
 		for (const skill of ["ultragoal", "ralplan", "deep-interview"] as const) {
 			const mode = guardContext.modeStates.get(skill);
 			if (
-				!mode ||
-				mode.active !== true ||
-				mode.skill !== skill ||
+				mode?.skill !== skill ||
 				mode.session_id !== resolvedSessionId ||
 				!modeStateMatchesContext(mode, resolvedSessionId, threadId) ||
 				workflowEnvelopeChecksumStatus(mode) !== "match"
 			)
 				continue;
+			const at = Date.parse(safeString(mode.updated_at));
+			if (at < successorAt) continue;
 			const phase = safeString(mode.current_phase).trim();
-			if (phase && isBlockingPlanningPhase(skill, phase)) return { skill, phase };
+			if (mode.active === true && phase && isBlockingPlanningPhase(skill, phase)) return { skill, phase };
+			if (Number.isFinite(at)) successorAt = at;
 		}
 		return null;
 	}

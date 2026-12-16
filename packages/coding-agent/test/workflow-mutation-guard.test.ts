@@ -1570,6 +1570,32 @@ describe("workflow mutation guard", () => {
 		expect((await getWorkflowMutationDecision(edit)).blocked).toBe(false);
 	});
 
+	it.each([
+		["deep-interview", "ralplan"],
+		["ralplan", "ultragoal"],
+	] as const)("does not revive %s after the promoted %s finishes", async (upstream, successor) => {
+		const cwd = await fs.realpath(await makeTempRoot());
+		const sessionId = "finished-pipeline";
+		const input = { cwd, sessionId, tool: tool("write"), args: { path: "src/product.ts", content: "test" } };
+		for (const skill of [upstream, successor]) {
+			const activation = await ensureWorkflowSkillActivationSeed({ cwd, sessionId, skill });
+			expect(activation.seeded).toBe(true);
+			expect((await getWorkflowMutationDecision(input)).blocked).toBe(true);
+		}
+		const clear = await runNativeStateCommand(["clear", "--mode", successor, "--session-id", sessionId], cwd);
+		expect(clear.status, clear.stderr).toBe(0);
+		expect(JSON.parse(await fs.readFile(modeStatePath(cwd, sessionId, upstream), "utf8")).active).toBe(true);
+		expect((await getWorkflowMutationDecision(input)).blocked).toBe(false);
+		// Reverse the order: an older completed successor cannot release a new activation.
+		const other = "later-planning";
+		await ensureWorkflowSkillActivationSeed({ cwd, sessionId: other, skill: successor });
+		const prior = await runNativeStateCommand(["clear", "--mode", successor, "--session-id", other], cwd);
+		expect(prior.status, prior.stderr).toBe(0);
+		await ensureWorkflowSkillActivationSeed({ cwd, sessionId: other, skill: upstream });
+		await fs.unlink(activeEntryPath(cwd, other, upstream));
+		expect((await getWorkflowMutationDecision({ ...input, sessionId: other })).blocked).toBe(true);
+	});
+
 	it("keeps the planning block when mode-state is forged out of band", async () => {
 		for (const [skill, phase] of [
 			["ralplan", "planner"],
