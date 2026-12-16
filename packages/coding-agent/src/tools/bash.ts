@@ -1595,6 +1595,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const recursiveDeletion = checkRecursiveDeletion(command, {
 			shell: shellConfig.shell,
 			prefix: interactive || this.#isolateRestrictedShell() || directMasterSpawn ? undefined : shellConfig.prefix,
+			// The PTY path launches the configured shell as a login shell, whose startup
+			// files can assign CDPATH after the preflight environment was captured.
+			loginShell: interactive,
 			cwd: commandCwd,
 			sessionRoot: this.session.cwd,
 			home: getTrustedHomeDir(),

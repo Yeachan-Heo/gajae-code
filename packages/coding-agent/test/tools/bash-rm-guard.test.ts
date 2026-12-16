@@ -1,12 +1,19 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { checkRecursiveDeletion } from "@gajae-code/coding-agent/tools/bash-rm-guard";
 import { safeRmSync } from "../../../../scripts/safe-cleanup";
+import { AsyncJobManager } from "../../src/async";
 import type { ToolSession } from "../../src/tools";
 import { BashTool } from "../../src/tools/bash";
+import { canUseInteractiveBashPty } from "../../src/tools/bash-pty-selection";
+import { createSteerHarness, ptyTurnContext } from "../helpers/steer-fold-harness";
 import { stubBashExecutorSettings } from "../helpers/tool-session-settings";
+
+const bashPath = ["/bin/bash", "/usr/bin/bash", "/opt/homebrew/bin/bash"].find(candidate => fs.existsSync(candidate));
+const canRunPtyProfileRegression =
+	process.platform !== "win32" && bashPath !== undefined && canUseInteractiveBashPty(true, ptyTurnContext());
 
 const home = "/home/agent";
 const session = "/home/agent/work/repo";
@@ -200,4 +207,51 @@ describe("BashTool recursive deletion guard", () => {
 			else process.env.HOME = previousHome;
 		}
 	});
+
+	it.skipIf(!canRunPtyProfileRegression)(
+		"refuses a relative delete redirected by a PTY login profile CDPATH",
+		async () => {
+			const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "gjc-rm-guard-pty-")));
+			const sessionRoot = path.join(root, "session");
+			const startDir = path.join(root, "start", "deep", "more");
+			const cdpathRoot = path.join(root, "cdpath");
+			const profileHome = path.join(root, "profile-home");
+			fs.mkdirSync(sessionRoot, { recursive: true });
+			fs.writeFileSync(path.join(sessionRoot, "sentinel"), "keep");
+			fs.mkdirSync(startDir, { recursive: true });
+			fs.mkdirSync(path.join(cdpathRoot, "work"), { recursive: true });
+			fs.mkdirSync(profileHome, { recursive: true });
+			// Shell-local CDPATH from a login profile is invisible to the preflight env.
+			fs.writeFileSync(path.join(profileHome, ".bash_profile"), `CDPATH='${cdpathRoot}'\n`);
+			const harness = createSteerHarness(sessionRoot);
+			const shellSpy = vi.spyOn(harness.session.settings, "getShellConfig").mockReturnValue({
+				...harness.session.settings.getShellConfig(),
+				shell: bashPath!,
+			});
+			try {
+				const tool = new BashTool(harness.session);
+				await expect(
+					tool.execute(
+						"pty-profile-cdpath",
+						{
+							command: "cd work && rm -rf ../../session",
+							cwd: startDir,
+							pty: true,
+							timeout: 30,
+							env: { HOME: profileHome },
+						},
+						undefined,
+						undefined,
+						ptyTurnContext(),
+					),
+				).rejects.toThrow("recursive deletion refused");
+				expect(fs.existsSync(path.join(sessionRoot, "sentinel"))).toBe(true);
+			} finally {
+				shellSpy.mockRestore();
+				await harness.manager.dispose();
+				AsyncJobManager.resetForTests();
+				safeRmSync(root, { recursive: true, force: true });
+			}
+		},
+	);
 });

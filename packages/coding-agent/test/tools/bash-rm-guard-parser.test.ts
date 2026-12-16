@@ -238,6 +238,27 @@ describe("recursive deletion preflight (parser only)", () => {
 		expect(checkRecursiveDeletion("CDPATH= cd work && rm -rf repo", search).block).toBe(false);
 	});
 
+	it("treats login startup as an unmodeled CDPATH for relative cd", () => {
+		const login = { ...options, cwd: "/tmp/start", env: { HOME: home }, loginShell: true };
+		expect(checkRecursiveDeletion("cd work && rm -rf ../../alice", login).block).toBe(true);
+		expect(checkRecursiveDeletion("cd ./work && rm -rf ../../alice", login).block).toBe(false);
+		expect(checkRecursiveDeletion("CDPATH= cd work && rm -rf ../../alice", login).block).toBe(false);
+		expect(checkRecursiveDeletion("unset CDPATH; cd work && rm -rf ../../alice", login).block).toBe(false);
+		expect(checkRecursiveDeletion("cd work && rm -rf ../../alice", { ...login, loginShell: false }).block).toBe(
+			false,
+		);
+	});
+
+	it("checks rm options supplied through xargs stdin", () => {
+		expect(checkRecursiveDeletion("printf '%s\\n' '-rf /home/agent' | xargs rm", options).block).toBe(true);
+		expect(checkRecursiveDeletion("printf '%s\\n' '-rf' | xargs rm /home/agent", options).block).toBe(true);
+		expect(checkRecursiveDeletion("printf '%s\\n' '/home/agent' | xargs rm -rf", options).block).toBe(true);
+		expect(checkRecursiveDeletion("printf '%s\\n' '-rf /tmp/build' | xargs rm", options).block).toBe(false);
+		expect(checkRecursiveDeletion("git ls-files | xargs rm", options).block).toBe(true);
+		expect(checkRecursiveDeletion("git ls-files | xargs rm -rf --", options).block).toBe(true);
+		expect(checkRecursiveDeletion("printf '%s\\n' '-rf' | xargs rm -- /home/agent", options).block).toBe(false);
+	});
+
 	it.each(['CDPATH="$HOME" cd', 'CDPATH="$HOME"; cd'])("tracks shell search paths for %s", cd => {
 		expect(checkRecursiveDeletion(`${cd} -- work && rm -rf repo`, options).block).toBe(true);
 	});

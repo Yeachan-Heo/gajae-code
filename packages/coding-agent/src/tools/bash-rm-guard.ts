@@ -24,6 +24,8 @@ import { getTrustedHomeDir } from "@gajae-code/utils/dirs";
 export interface RecursiveDeleteGuardOptions {
 	/** Configured execution shell. Omitted for the default shell grammar. */
 	shell?: string;
+	/** Login startup files may change shell state, such as CDPATH, before the command runs. */
+	loginShell?: boolean;
 	/** Prefix applied by executeBash, absent for isolated shells. */
 	prefix?: string;
 	/** Directory the command runs in. */
@@ -917,21 +919,35 @@ function refusal(problem: string): string {
 	return `Blocked: recursive deletion refused because ${problem}. Write the path out, or delete a specific subdirectory instead.`;
 }
 
+function xargsInputModeUnchecked(args: Word[], state: State, ctx: Context): boolean {
+	return args.some(arg => /^(?:-[0adI]|--(?:null|delimiter|arg-file|replace))/u.test(textOf(arg, state, ctx) ?? ""));
+}
+
+function rmOptionsEnded(expansions: Expansion[]): boolean {
+	for (const expansion of expansions) {
+		if (expansion.text === "--") return true;
+		if (expansion.text === undefined) return false;
+	}
+	return false;
+}
+
 function recursiveRmOperands(args: Word[], state: State, ctx: Context): Expansion[] | undefined {
+	return recursiveRmOperandsFromExpansions(args.flatMap(arg => expandWord(arg, state, ctx)));
+}
+
+function recursiveRmOperandsFromExpansions(expansions: Expansion[]): Expansion[] | undefined {
 	let recursive = false;
 	const operands: Expansion[] = [];
 	let optionsEnded = false;
-	for (const arg of args) {
-		for (const expansion of expandWord(arg, state, ctx)) {
-			const text = expansion.text;
-			if (!optionsEnded && text === undefined) return [unknown()];
-			if (!optionsEnded && text === "--") optionsEnded = true;
-			else if (!optionsEnded && text?.startsWith("--") && text.length > 2) {
-				if ("--recursive".startsWith(text)) recursive = true;
-			} else if (!optionsEnded && text?.startsWith("-") && text.length > 1) {
-				if (/[rR]/u.test(text.slice(1))) recursive = true;
-			} else operands.push(expansion);
-		}
+	for (const expansion of expansions) {
+		const text = expansion.text;
+		if (!optionsEnded && text === undefined) return [unknown()];
+		if (!optionsEnded && text === "--") optionsEnded = true;
+		else if (!optionsEnded && text?.startsWith("--") && text.length > 2) {
+			if ("--recursive".startsWith(text)) recursive = true;
+		} else if (!optionsEnded && text?.startsWith("-") && text.length > 1) {
+			if (/[rR]/u.test(text.slice(1))) recursive = true;
+		} else operands.push(expansion);
 	}
 	return recursive ? operands : undefined;
 }
@@ -1296,19 +1312,28 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 		if (innerCommand.splitString || (innerBase && SHELLS.has(innerBase)) || (innerName && !innerBase)) {
 			return refusal("a nested xargs command cannot be checked");
 		}
-		const fixed =
-			innerBase === "rm"
-				? recursiveRmOperands(innerArgs, state, ctx)
-				: innerBase === "find"
-					? findDeleteOperands(innerArgs, state, ctx)
-					: undefined;
+		if (innerBase === "rm") {
+			if (innerCommand.chdirs.length || xargsInputModeUnchecked(args.slice(0, index), state, ctx)) {
+				return refusal("the xargs input mode or working directory cannot be checked");
+			}
+			// xargs appends stdin tokens to rm's fixed arguments, and those tokens can
+			// include recursive options even when the fixed arguments have none.
+			const fixed = innerArgs.flatMap(arg => expandWord(arg, state, ctx));
+			const input = stdinWords(simple, state, ctx);
+			if (!input) {
+				if (recursiveRmOperandsFromExpansions(fixed) || !rmOptionsEnded(fixed)) {
+					return refusal("its targets come from input that cannot be checked before the command runs");
+				}
+				return undefined;
+			}
+			const operands = recursiveRmOperandsFromExpansions([...fixed, ...input]);
+			if (!operands) return undefined;
+			return checkOperands(operands, state, ctx);
+		}
+		if (innerBase !== "find") return undefined;
+		const fixed = findDeleteOperands(innerArgs, state, ctx);
 		if (!fixed) return undefined;
-		if (
-			innerCommand.chdirs.length ||
-			args
-				.slice(0, index)
-				.some(arg => /^(?:-[0adI]|--(?:null|delimiter|arg-file|replace))/u.test(textOf(arg, state, ctx) ?? ""))
-		) {
+		if (innerCommand.chdirs.length || xargsInputModeUnchecked(args.slice(0, index), state, ctx)) {
 			return refusal("the xargs input mode or working directory cannot be checked");
 		}
 		const input = stdinWords(simple, state, ctx);
@@ -1544,6 +1569,10 @@ export function checkRecursiveDeletion(
 	ctx.targets = protectedTargets(cwd, homes, sessionRoot, ctx);
 	const env = { ...(options.env ?? process.env), PWD: undefined };
 	const state: State = { vars: new Map(), env, cwds: canonical(cwd, ctx), pendingCwds: [], cwdUnknown: false };
+	// Login shells read startup files after this environment is captured, so a
+	// profile can still assign a shell-local CDPATH. Treat it as unmodeled unless
+	// the command itself clears or overrides it.
+	if (options.loginShell) state.vars.set("CDPATH", [unknown()]);
 	// The marker stands only for unknown text the guard itself inserts.
 	// PTY paths may execute the raw command; also check the executor's prefixed form.
 	const scripts = options.prefix ? [command, `${options.prefix} ${command}`] : [command];
