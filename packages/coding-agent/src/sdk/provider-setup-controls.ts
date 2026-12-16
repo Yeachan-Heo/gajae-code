@@ -14,6 +14,7 @@ import { $pickCredentialEnv, $rotatingCredentialEnv } from "@gajae-code/utils/en
 import { FileLockAcquireError, isPersistentLockFailure } from "../config/file-lock";
 import type { ProviderDiscoveryStatus } from "../config/model-discovery-manager";
 import { resolveApiKeyConfig } from "../config/model-registry";
+import { isHeaderCompatibleApiKey, isHeaderCompatibleStoredApiKey } from "../config/resolve-config-value";
 import type { AgentSession } from "../session/agent-session";
 import type { SessionManager } from "../session/session-manager";
 import {
@@ -167,11 +168,23 @@ function optionalBoolean(value: unknown): boolean {
 	return value === true;
 }
 
-/** The same guards as `auth.apiKey.store`: a `!command` value would execute during discovery. */
+/**
+ * The same guards as `auth.apiKey.store`: `!command` runs during discovery and non-header keys
+ * fail every request. Because stored keys resolve via `resolveConfigValue` (which substitutes
+ * `process.env[key]` when non-empty), also validate the resolved environment value so an
+ * environment-name reference cannot smuggle a malformed key past setup.
+ */
 function optionalKey(value: unknown): string | undefined {
 	if (value === undefined) return undefined;
 	const key = text(value, 32_000, "The API key is malformed.");
-	if (key.startsWith("!")) invalid("The API key is malformed.");
+	if (key.startsWith("!") || !isHeaderCompatibleApiKey(key)) invalid("The API key is malformed.");
+	const envValue = Object.hasOwn(process.env, key) ? process.env[key] : undefined;
+	if (envValue) {
+		const trimmed = envValue.trim();
+		if (!trimmed || !isHeaderCompatibleApiKey(envValue)) {
+			invalid("The API key is malformed.");
+		}
+	}
 	return key;
 }
 
@@ -480,15 +493,15 @@ export class ProviderSetupControls {
 	#storedKeyResolvedBeforeLock(provider: string, baseUrl: string): boolean {
 		const auth = this.#session.modelRegistry.authStorage;
 		const storageProvider = resolveOAuthStorageProvider(provider);
-		return auth
-			.exportSnapshot()
-			.credentials.some(
-				row =>
-					row.provider === storageProvider &&
-					row.credential.type === "api_key" &&
-					credentialMatchesOrigin(row.credential, baseUrl) &&
-					auth.getStoredApiKeyUsability(provider, row.id) === true,
-			);
+		return auth.exportSnapshot().credentials.some(row => {
+			if (row.provider !== storageProvider || row.credential.type !== "api_key") return false;
+			if (!credentialMatchesOrigin(row.credential, baseUrl)) return false;
+			if (auth.getStoredApiKeyUsability(provider, row.id) !== true) return false;
+			const rawKey = row.credential.key;
+			if (rawKey.startsWith("!")) return true;
+			const effective = process.env[rawKey] || rawKey;
+			return effective.trim().length > 0 && isHeaderCompatibleStoredApiKey(provider, effective);
+		});
 	}
 
 	/**
@@ -853,8 +866,11 @@ export class ProviderSetupControls {
 		// Without a new key, keys already stored for the provider keep being used, untouched.
 		const effectiveBaseUrl = baseUrl ?? preset.baseUrl ?? invalid("This preset needs your server's address.");
 		const keepStoredKey = !apiKey && (await this.#storedKeyResolves(preset.providerId, effectiveBaseUrl));
-		if (!apiKey && !keepStoredKey && !$rotatingCredentialEnv(preset.apiKeyEnv)?.trim())
-			invalid("This preset needs an API key.");
+		if (!apiKey && !keepStoredKey) {
+			const envKey = $rotatingCredentialEnv(preset.apiKeyEnv);
+			if (!envKey?.trim()) invalid("This preset needs an API key.");
+			if (!isHeaderCompatibleApiKey(envKey)) invalid("The API key is malformed.");
+		}
 		return this.#add(
 			preset.providerId,
 			optionalBoolean(input.replace),
