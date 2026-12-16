@@ -333,12 +333,17 @@ describe("isolated task in a confined session (H5)", () => {
 	};
 
 	function toolSession(cwd: string, confined: boolean): ToolSession {
+		// Without a session file, child transcripts live under `<tmp>/gjc-local/<session id>`;
+		// a fixed id would let one run reopen another run's child transcript.
+		const sessionId = path.basename(cwd);
+		cleanups.push(() => fs.rm(path.join(os.tmpdir(), "gjc-local", sessionId), { recursive: true, force: true }));
 		return {
 			cwd,
 			hasUI: false,
 			...(confined ? { filesystemRoot: cwd } : {}),
 			settings: Settings.isolated({ "async.enabled": false, "task.isolation.mode": "auto" }),
 			getSessionFile: () => null,
+			getSessionId: () => sessionId,
 			getSessionSpawns: () => "*",
 			modelRegistry: {
 				refresh: async () => {},
