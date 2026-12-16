@@ -142,6 +142,52 @@ describe("checkRecursiveDeletion", () => {
 		expect(checkRecursiveDeletion("rm -rf /home/agent", scratch).block).toBe(true);
 	});
 
+	it("refuses deferred trap handlers that reach protected paths at delivery", () => {
+		const scratch = { ...options, env: { HOME: "/tmp/scratch" } };
+		for (const command of [
+			`trap 'rm -rf "$HOME"' DEBUG; HOME=/home/agent; :`,
+			`trap 'rm -rf "$HOME"' EXIT; HOME=/home/agent`,
+			`trap 'rm -rf "$HOME"' ERR; HOME=/home/agent; false`,
+			`trap 'rm -rf "$HOME"' TERM; HOME=/home/agent; :`,
+			`trap 'rm -rf "$PWD"' DEBUG; cd /home/agent; :`,
+			`trap 'HOME=/home/agent' DEBUG; :; rm -rf "$HOME"`,
+		]) {
+			expect(checkRecursiveDeletion(command, scratch).block).toBe(true);
+		}
+	});
+
+	it("allows trap handlers that stay safe at later delivery states", () => {
+		const scratch = { ...options, env: { HOME: "/tmp/scratch" } };
+		for (const command of [
+			`trap 'echo done' EXIT`,
+			`trap '' DEBUG; HOME=/home/agent; :`,
+			`trap 'rm -rf "$HOME"' DEBUG; HOME=/tmp/other; :`,
+			`trap 'rm -rf "$HOME"' DEBUG; trap - DEBUG; HOME=/home/agent; :`,
+			`trap 'rm -rf "$HOME"' DEBUG; trap DEBUG; HOME=/home/agent; :`,
+		]) {
+			expect(checkRecursiveDeletion(command, scratch).block).toBe(false);
+		}
+	});
+
+	it("parses trap options before selecting the handler", () => {
+		for (const command of [
+			`trap -- 'rm -rf /home/agent' DEBUG; :`,
+			`trap -- 'rm -rf ~' EXIT`,
+			`trap -- 'rm -rf "$HOME"' DEBUG; HOME=/home/agent; :`,
+			`trap -x 'rm -rf /tmp/build' DEBUG`,
+			`trap --unknown 'rm -rf /tmp/build' DEBUG`,
+		]) {
+			expect(checkRecursiveDeletion(command, options).block).toBe(true);
+		}
+		for (const command of [
+			`trap -p 'rm -rf /home/agent' DEBUG`,
+			`trap -l 'rm -rf /home/agent'`,
+			`trap -lp 'rm -rf /home/agent' DEBUG`,
+		]) {
+			expect(checkRecursiveDeletion(command, options).block).toBe(false);
+		}
+	});
+
 	it("matches MSYS drive paths against Windows directories", () => {
 		const windows = {
 			home: "C:\\Users\\Alice",

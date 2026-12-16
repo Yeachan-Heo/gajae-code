@@ -111,6 +111,8 @@ interface State {
 	};
 	/** Whether shell tracing may expand PS4 command substitutions. */
 	xtrace: boolean | undefined;
+	/** Trap handlers that may be active for each canonical signal. */
+	traps: Map<string, string[]>;
 }
 
 export interface WindowsPosixMounts {
@@ -2382,6 +2384,21 @@ function scriptsOf(words: Word[], state: State, ctx: Context): string[] {
 	return scripts;
 }
 
+function cloneTraps(traps: Map<string, string[]>): Map<string, string[]> {
+	return new Map([...traps].map(([signal, handlers]) => [signal, [...handlers]]));
+}
+
+function mergeTraps(target: Map<string, string[]>, source: Map<string, string[]>): void {
+	for (const [signal, handlers] of source) {
+		const current = target.get(signal) ?? [];
+		const merged = [...current];
+		for (const handler of handlers) {
+			if (!merged.includes(handler)) merged.push(handler);
+		}
+		target.set(signal, merged);
+	}
+}
+
 function cloneState(state: State): State {
 	return {
 		vars: new Map(state.vars),
@@ -2391,6 +2408,7 @@ function cloneState(state: State): State {
 		cwdUnknown: state.cwdUnknown,
 		globOptions: { ...state.globOptions },
 		xtrace: state.xtrace,
+		traps: cloneTraps(state.traps),
 	};
 }
 
@@ -2544,6 +2562,123 @@ function commandMayChangeLinks(base: string, args: Word[], state: State, ctx: Co
 	return false;
 }
 
+function normalizeTrapSignal(text: string): string {
+	const upper = text.toUpperCase();
+	if (upper === "0" || upper === "EXIT") return "EXIT";
+	if (upper === "DEBUG" || upper === "ERR" || upper === "RETURN") return upper;
+	if (/^\d+$/u.test(upper)) return upper;
+	return upper.startsWith("SIG") ? upper : `SIG${upper}`;
+}
+
+type ParsedTrapCommand =
+	| { kind: "none" }
+	| { kind: "remove"; signals: string[] }
+	| { kind: "register"; handler: string; signals: string[] }
+	| { kind: "error"; reason: string };
+
+function parseTrapCommand(args: Word[], state: State, ctx: Context): ParsedTrapCommand {
+	const expanded: { text: string | undefined; script: string }[] = [];
+	for (const word of args) {
+		const expansions = expandWord(word, state, ctx);
+		if (expansions.length !== 1) return { kind: "error", reason: "trap arguments cannot be checked" };
+		const expansion = expansions[0]!;
+		if (expansion.globbed) return { kind: "error", reason: "trap arguments cannot be checked" };
+		expanded.push({ text: expansion.text, script: expansion.script });
+	}
+	let index = 0;
+	let listOrPrint = false;
+	while (index < expanded.length) {
+		const text = expanded[index]!.text;
+		if (text === undefined) return { kind: "error", reason: "trap options cannot be checked" };
+		if (text === "--") {
+			index += 1;
+			break;
+		}
+		if (text.length <= 1 || !text.startsWith("-")) break;
+		if (/^-[lp]+$/u.test(text) || text === "--list-signals" || text === "--print-trap-commands") {
+			listOrPrint = true;
+			index += 1;
+			continue;
+		}
+		return { kind: "error", reason: "trap options cannot be checked" };
+	}
+	if (listOrPrint) return { kind: "none" };
+	const positional = expanded.slice(index);
+	if (positional.length === 0) return { kind: "none" };
+	if (positional.length === 1) {
+		const signal = positional[0]!.text;
+		if (signal === undefined) return { kind: "error", reason: "trap arguments cannot be checked" };
+		return { kind: "remove", signals: [normalizeTrapSignal(signal)] };
+	}
+	const handlerArg = positional[0]!;
+	if (handlerArg.text === undefined) return { kind: "error", reason: "trap arguments cannot be checked" };
+	if (handlerArg.text === "-") {
+		const signals: string[] = [];
+		for (const arg of positional.slice(1)) {
+			if (arg.text === undefined) return { kind: "error", reason: "trap arguments cannot be checked" };
+			signals.push(normalizeTrapSignal(arg.text));
+		}
+		return { kind: "remove", signals };
+	}
+	const signals: string[] = [];
+	for (const arg of positional.slice(1)) {
+		if (arg.text === undefined) return { kind: "error", reason: "trap arguments cannot be checked" };
+		signals.push(normalizeTrapSignal(arg.text));
+	}
+	return { kind: "register", handler: handlerArg.script, signals };
+}
+
+function checkTrapHandler(handler: string, state: State, ctx: Context, depth: number): string | undefined {
+	if (handler.includes(UNKNOWN)) return refusal("generated shell code cannot be checked");
+	const handlerState = cloneState(state);
+	// A trap handler cannot re-enter its own signal and validation should not
+	// recursively check other active traps; direct handler content is checked here.
+	handlerState.traps = new Map();
+	return checkScript(handler, handlerState, ctx, depth + 1);
+}
+
+function applyTrapEffects(args: Word[], state: State, ctx: Context): void {
+	const parsed = parseTrapCommand(args, state, ctx);
+	if (parsed.kind === "register") {
+		for (const signal of parsed.signals) state.traps.set(signal, [parsed.handler]);
+	} else if (parsed.kind === "remove") {
+		for (const signal of parsed.signals) state.traps.delete(signal);
+	}
+}
+
+function checkActiveTraps(state: State, ctx: Context, depth: number): string | undefined {
+	const checked = new Set<string>();
+	for (const [signal, registered] of state.traps) {
+		for (const handler of registered) {
+			if (handler === "") continue;
+			const checkKey = `${signal}\u0000${handler}`;
+			if (checked.has(checkKey)) continue;
+			checked.add(checkKey);
+			if (handler.includes(UNKNOWN)) return refusal("generated shell code cannot be checked");
+			const deliveryState = cloneState(state);
+			deliveryState.traps = new Map();
+			const problem = checkScript(handler, deliveryState, ctx, depth + 1);
+			if (problem) return problem;
+			// An EXIT trap runs after all commands, so its mutations cannot affect
+			// an earlier recursive deletion.
+			if (signal === "EXIT") continue;
+			for (const [name, values] of deliveryState.vars) {
+				if (values !== state.vars.get(name)) state.vars.set(name, [unknown()]);
+			}
+			if (
+				deliveryState.cwdUnknown ||
+				deliveryState.cwds.length !== state.cwds.length ||
+				deliveryState.cwds.some((cwd, index) => cwd !== state.cwds[index])
+			) {
+				state.cwdUnknown = true;
+			}
+			mergeGlobOptions(state, deliveryState);
+			if (deliveryState.xtrace !== state.xtrace) state.xtrace = undefined;
+		}
+	}
+	return undefined;
+}
+
 function checkSimple(simple: Simple, state: State, ctx: Context, depth: number): string | undefined {
 	const unwrapped = unwrapWords(simple.command.words, state, ctx);
 	if (unwrapped.error) return refusal(unwrapped.error);
@@ -2617,8 +2752,10 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 		return checkInlineScripts(scriptsOf(args, state, ctx), unwrapped.child, ctx, depth);
 	}
 	if (base === "trap") {
-		const handler = args[0] ? expandWord(args[0], state, ctx).map(expansion => expansion.script) : [];
-		return checkNested(handler, state, ctx, depth);
+		const parsed = parseTrapCommand(args, state, ctx);
+		if (parsed.kind === "error") return refusal(parsed.reason);
+		if (parsed.kind !== "register") return undefined;
+		return checkTrapHandler(parsed.handler, state, ctx, depth);
 	}
 	if (SHELLS.has(base)) {
 		let index = 0;
@@ -3035,6 +3172,8 @@ function applyEffects(simple: Simple, state: State, ctx: Context) {
 		);
 	} else if (program === "cd" || program === "pushd" || program === "popd") {
 		changeDirectory(simple, program, args, state, unwrapped.child, ctx);
+	} else if (program === "trap") {
+		applyTrapEffects(args, state, ctx);
 	}
 }
 
@@ -3235,6 +3374,7 @@ function checkScript(script: string, state: State, ctx: Context, depth: number):
 				for (const [name, values] of state.vars) {
 					if (values !== entry.vars.get(name)) state.vars.set(name, [unknown()]);
 				}
+				mergeTraps(state.traps, entry.traps);
 				mergeGlobOptions(state, entry);
 				if (state.xtrace !== entry.xtrace) state.xtrace = undefined;
 				// Recheck earlier uses with loop-carried mutations. Only replay the
@@ -3283,9 +3423,12 @@ function checkScript(script: string, state: State, ctx: Context, depth: number):
 				if (values !== before.vars.get(name)) state.vars.set(name, [unknown()]);
 			}
 			state.cwds = [...new Set([...state.cwds, ...before.cwds])];
+			mergeTraps(state.traps, before.traps);
 			mergeGlobOptions(state, before);
 			if (state.xtrace !== before.xtrace) state.xtrace = undefined;
 		}
+		const trapProblem = checkActiveTraps(state, ctx, depth);
+		if (trapProblem) return trapProblem;
 		if (command.next !== "&&" && command.next !== "|" && state.pendingCwds.length > 0) {
 			state.cwds = [...new Set([...state.cwds, ...state.pendingCwds])];
 			state.pendingCwds = [];
@@ -3299,6 +3442,7 @@ function checkScript(script: string, state: State, ctx: Context, depth: number):
 			state.cwdUnknown = listStartState.cwdUnknown;
 			state.globOptions = { ...listStartState.globOptions };
 			state.xtrace = listStartState.xtrace;
+			state.traps = cloneTraps(listStartState.traps);
 		}
 		previous = simple;
 	}
@@ -3370,6 +3514,7 @@ export function checkRecursiveDeletion(
 			unknown: bashopts.has("globasciiranges"),
 		},
 		xtrace: (env.SHELLOPTS ?? "").split(":").includes("xtrace"),
+		traps: new Map(),
 	};
 	// Login shells read startup files after this environment is captured, so a
 	// profile can still assign shell-local state such as CDPATH before the
