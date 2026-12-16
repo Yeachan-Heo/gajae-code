@@ -818,7 +818,7 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 				? assistant({
 						content: [providerCall, ...(local ? toolCallTurn(500).content : [])],
 						totalTokens: 500,
-						stopReason: "stop",
+						stopReason: local ? "toolUse" : "stop",
 					})
 				: assistant({ content: [{ type: "text", text: "done" }], totalTokens: 500, stopReason: "stop" });
 		await session.continuePersistedHistory();
@@ -841,15 +841,90 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 		expect(first.message).not.toHaveProperty("assistantReplyComplete");
 		expect(JSON.stringify(buildSessionContext(branch, first.id).messages).includes(report)).toBe(local);
 		expect(JSON.stringify(reopened.buildSessionContext().messages)).not.toContain(report);
-		// A base-written (legacy) or malformed marker cannot prove the reply terminal;
-		// preserve the recoverable checkpoint instead of suppressing it.
+		// A markerless provider-resolved reply is terminal through its stop protocol;
+		// a local tool call still uses toolUse and preserves the recoverable checkpoint.
 		for (const value of [undefined, "true"]) {
 			const legacy = JSON.parse(
 				JSON.stringify(
 					branch.map(entry => (entry.id === first.id ? { ...entry, assistantReplyComplete: value } : entry)),
 				),
 			);
-			expect(JSON.stringify(buildSessionContext(legacy, first.id).messages)).toContain(report);
+			expect(JSON.stringify(buildSessionContext(legacy, first.id).messages).includes(report)).toBe(local);
+		}
+	});
+
+	it("closes a checkpointed shared audit after a base-version markerless provider-resolved tool call", async () => {
+		const report = "BASE_VERSION_PROVIDER_CALL_REPORT";
+		const timestamp = "2026-01-02T03:04:05.000Z";
+		const sessionId = "base-version-provider-audit";
+		const sessionFile = path.join(tempDir.path(), `${timestamp.replace(/[:.]/g, "-")}_${sessionId}.jsonl`);
+		const toolCallId = "base-provider-call";
+		const records = [
+			{ type: "session", version: 5, starredPatchVersion: 1, id: sessionId, timestamp, cwd: tempDir.path() },
+			{
+				type: "custom_message",
+				id: "share",
+				parentId: null,
+				timestamp,
+				customType: "fresh-audit-shared",
+				attribution: "user",
+				display: true,
+				content: renderAuditShare(report, ""),
+			},
+			{ type: "custom", id: "cut", parentId: "share", timestamp, customType: "cut", data: {} },
+			{
+				type: "compaction",
+				id: "compaction",
+				parentId: "cut",
+				timestamp,
+				summary: "review in progress",
+				firstKeptEntryId: "cut",
+				tokensBefore: 100,
+				preserveData: { freshAuditContext: { entryId: "share", markdown: report } },
+			},
+			// A base-version writer completed a provider-resolved call without
+			// recording assistantReplyComplete, and JSON dropped the dispatch symbol.
+			{
+				type: "message",
+				id: "base-version-assistant",
+				parentId: "compaction",
+				timestamp,
+				message: assistant({
+					content: [{ type: "toolCall", id: toolCallId, name: "noop", arguments: {} }],
+					totalTokens: 500,
+					stopReason: "stop",
+				}),
+			},
+		];
+		fs.writeFileSync(sessionFile, `${records.map(record => JSON.stringify(record)).join("\n")}\n`, {
+			mode: 0o600,
+		});
+		const reopened = await SessionManager.open(sessionFile);
+		try {
+			const branch = reopened.getBranch();
+			const messages = reopened.buildSessionContext().messages;
+			expect(JSON.stringify(messages)).not.toContain(report);
+			expect(auditForNextCut(branch)).toBeUndefined();
+
+			const wires: string[] = [];
+			const resumed = await buildLoopSession({
+				manager: reopened,
+				observeRequest: request => wires.push(JSON.stringify(request)),
+				responder: () =>
+					assistant({ content: [{ type: "text", text: "done" }], totalTokens: 500, stopReason: "stop" }),
+			});
+			resumed.session.agent.replaceMessages(messages);
+			try {
+				await resumed.session.prompt("later user prompt");
+				await resumed.session.waitForIdle();
+				expect(wires).toHaveLength(1);
+				expect(wires[0]).toContain("later user prompt");
+				expect(wires[0]).not.toContain(report);
+			} finally {
+				await resumed.session.dispose();
+			}
+		} finally {
+			await reopened.close();
 		}
 	});
 

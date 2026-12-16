@@ -54,14 +54,14 @@ export function endsAuditReply(message: AgentMessage, recordedComplete?: boolean
 		return false;
 	if (recordedComplete === true) return true;
 	if (recordedComplete === false) return false;
-	const unresolvedToolCall = message.content.some(
-		block => block?.type === "toolCall" && !isProviderResolvedToolCall(block),
-	);
-	if (!unresolvedToolCall) return true;
+	const toolCalls = message.content.filter(block => block?.type === "toolCall");
+	if (toolCalls.length === 0) return true;
+	if (toolCalls.every(block => isProviderResolvedToolCall(block))) return true;
 	// Markerless tool-call entries come from older v5 writers or JSON-round-tripped
-	// provider-resolved calls. They cannot prove the reply terminal, so keep any
-	// recoverable checkpoint rather than suppressing it.
-	return false;
+	// provider-resolved calls. Local dispatch is recorded with stopReason "toolUse",
+	// while provider-resolved calls terminate the provider turn with "stop"; that
+	// protocol evidence survives JSON without transferring the in-process marker.
+	return message.stopReason === "stop";
 }
 
 /** A resumed tool loop may reach its first cut after the live choice is gone. */
