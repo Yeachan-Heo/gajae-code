@@ -2135,9 +2135,9 @@ describe("bash session agent directory", () => {
 				const agentDir = path.join(parent, "agent");
 				await mkdir(project);
 				await mkdir(agentDir);
-				// A space needs no escaping in any format; a tab and a control character
-				// do, and the env channel cannot know how the caller would spell them.
-				const plainRule = path.join(project, "plain name.md");
+				// A tab is whitespace a shell can split on and a control character is
+				// one the env channel cannot know how to spell.
+				const plainRule = path.join(project, "plain.md");
 				const tabRule = path.join(project, "tabbed\tname.md");
 				const controlRule = path.join(project, "ctrl\u0001.md");
 				await writeFile(plainRule, "plain-rule");
@@ -2167,11 +2167,13 @@ describe("bash session agent directory", () => {
 					["word-adjacent", 'x"prefix rule://tabbed"'],
 					["escaped-quote-after", '{"message":"prefix rule://tabbed suffix","note":"a \\"quote"}'],
 					["yaml-single-quoted", "key: 'prefix rule://tabbed suffix'"],
-					["yaml-control", '# \'tis a comment\r\nfile: "prefix rule://ctrl suffix"'],
 					["multiline", "before\nrule://tabbed\nafter"],
 				] as const) {
-					await expect(run(`call-env-${id}`, payload)).rejects.toThrow(/cannot carry/);
+					await expect(run(`call-env-${id}`, payload)).rejects.toThrow(/whitespace.*env value/);
 				}
+				await expect(
+					run("call-env-yaml-control", '# \'tis a comment\r\nfile: "prefix rule://ctrl suffix"'),
+				).rejects.toThrow(/cannot carry/);
 
 				// A plain path is spliced into every one of those shapes.
 				for (const [id, payload] of [
@@ -2192,11 +2194,10 @@ describe("bash session agent directory", () => {
 				const structured = await run("call-env-structured", '{"rule":"rule://plain"}');
 				expect(textOf(structured)).toBe(`{"rule":"${plainReal}"}`);
 
-				// A value that is only the URL carries whatever the path holds, but a value
-				// that wraps it in quotes is structured text and still cannot carry a tab.
-				const bareTab = await run("call-env-bare-tab", "rule://tabbed");
-				expect(textOf(bareTab)).toContain(await realpath(tabRule));
-				await expect(run("call-env-whole-quoted-tab", '"rule://tabbed"')).rejects.toThrow(/cannot carry/);
+				// A value that is only the URL is still unquoted shell data when the
+				// caller expands it, so whitespace-bearing paths are refused there too.
+				await expect(run("call-env-bare-tab", "rule://tabbed")).rejects.toThrow(/whitespace.*env value/);
+				await expect(run("call-env-whole-quoted-tab", '"rule://tabbed"')).rejects.toThrow(/whitespace.*env value/);
 
 				// An escaped quote is data around the URL, not a delimiter, so the escaped
 				// opener keeps its backslash and only the URL is replaced.
@@ -2639,6 +2640,86 @@ describe("rule:// emitted command keeps its operand under a second parse", () =>
 			await rm(parent, { recursive: true, force: true });
 		}
 	});
+
+	it.skipIf(!symlinkSupported)("refuses whitespace in a canonical rule env path before Bash execution", async () => {
+		const parent = await mkdtemp(path.join(tmpdir(), "bash-rule-env-whitespace-"));
+		try {
+			const fixture = await writeFixture(parent, "proj name");
+			const cwd = path.join(parent, "current");
+			await symlink(fixture.authorized, cwd);
+			const sourcePath = path.join(cwd, ".agent", "rules", "deploy.md");
+			const options = {
+				skills: [],
+				internalRouter: createInternalRouter({ "rule://deploy": { sourcePath } }),
+				sessionCwd: cwd,
+				sessionAgentDir: path.join(parent, "agent"),
+			};
+			for (const value of ["rule://deploy", '{"rule":"rule://deploy"}']) {
+				await expect(expandInternalUrls(value, { ...options, context: "data" })).rejects.toThrow(
+					/whitespace.*env value/,
+				);
+			}
+			expect(await expandInternalUrls("cat rule://deploy", options)).toBe(`cat '${fixture.canonical}'`);
+			setActiveRules([ruleFor("deploy", sourcePath)]);
+			const tool = createAgentDirBashTool(cwd, path.join(parent, "agent"), path.join(parent, "settings-agent"));
+			await expect(
+				tool.execute("rule-env-whitespace", { command: "cat $RULE", env: { RULE: "rule://deploy" } }),
+			).rejects.toThrow(/whitespace.*env value/);
+		} finally {
+			resetActiveRulesForTests();
+			await disposeAllShellSessions();
+			await rm(parent, { recursive: true, force: true });
+		}
+	});
+
+	it.skipIf(process.platform === "win32" || !symlinkSupported)(
+		"refuses rule URLs inside env-wrapped child shell scripts",
+		async () => {
+			const parent = await mkdtemp(path.join(tmpdir(), "bash-rule-env-shell-"));
+			try {
+				const fixture = await writeFixture(parent, "proj[e]po");
+				const cwd = path.join(parent, "current");
+				await symlink(fixture.authorized, cwd);
+				const sourcePath = path.join(cwd, ".agent", "rules", "deploy.md");
+				const options = {
+					skills: [],
+					internalRouter: createInternalRouter({ "rule://deploy": { sourcePath } }),
+					sessionCwd: cwd,
+					sessionAgentDir: path.join(parent, "agent"),
+				};
+				for (const command of [
+					'env bash -c "cat "rule://deploy',
+					'env bash -c "cat rule://deploy"',
+					"env bash -c cat\\ rule://deploy",
+					'env /bin/sh -c "cat "rule://deploy',
+					'env bash -ec "cat "rule://deploy',
+					'/usr/bin/env bash -c "cat "rule://deploy',
+					'env -i bash -c "cat "rule://deploy',
+					'env FOO=bar bash -c "cat "rule://deploy',
+					'env -- bash -c "cat "rule://deploy',
+					'env -u HOME bash -c "cat "rule://deploy',
+					'env -S bash -c "cat "rule://deploy',
+					"env --split-string='bash -c cat rule://deploy'",
+					'command env bash -c "cat "rule://deploy',
+				]) {
+					await expect(expandInternalUrls(command, options)).rejects.toThrow(/-c script word/);
+					await expect(expandInternalUrls(command, options)).rejects.toThrow(/read <rule-url>/);
+				}
+				for (const command of ["env FOO=bar cat rule://deploy", "env -i cat rule://deploy"]) {
+					expect(await expandInternalUrls(command, options)).toContain(`'${fixture.canonical}'`);
+				}
+				setActiveRules([ruleFor("deploy", sourcePath)]);
+				const tool = createAgentDirBashTool(cwd, path.join(parent, "agent"), path.join(parent, "settings-agent"));
+				await expect(
+					tool.execute("rule-env-shell", { command: 'env bash -c "cat "rule://deploy' }),
+				).rejects.toThrow(/-c script word/);
+			} finally {
+				resetActiveRulesForTests();
+				await disposeAllShellSessions();
+				await rm(parent, { recursive: true, force: true });
+			}
+		},
+	);
 
 	it("refuses every second-parse form, in every special root", async () => {
 		let cases = 0;

@@ -373,6 +373,15 @@ const SHELL_COMMAND_KEYWORDS = new Set(["if", "then", "elif", "else", "while", "
 /** Wrappers that leave the following executable in command position. */
 const SHELL_WRAPPER_NAMES = new Set(["busybox", "command"]);
 
+/** `env` options that consume the following word as their operand. */
+const ENV_SHORT_OPTIONS_WITH_OPERAND = new Set(["a", "C", "P", "S", "u", "U"]);
+const ENV_LONG_OPTIONS_WITH_OPERAND = new Set(["--argv0", "--chdir", "--split-string", "--unset"]);
+
+/** True for `env` or a path-qualified spelling such as `/usr/bin/env`. */
+function isEnvWrapperWord(value: string): boolean {
+	return (value.split(/[\\/]/).pop() ?? "") === "env";
+}
+
 /** An assignment prefix leaves the command word that follows in position. */
 const SHELL_ASSIGNMENT_PREFIX = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
@@ -385,6 +394,8 @@ interface ShellWordSpan {
 	 * command position is ordinary argument data, not an interpreter.
 	 */
 	commandPosition: boolean;
+	/** True when this word is an `env -S` / `--split-string` command string. */
+	splitStringOperand?: boolean;
 }
 
 /**
@@ -396,7 +407,8 @@ interface ShellWordSpan {
  * Command position is tracked from literal structure only: the start of the
  * text, a separator (`;`, `&`, `|`, `(`, `)`, newline), a keyword in
  * {@link SHELL_COMMAND_KEYWORDS}, an assignment prefix, and the documented
- * `busybox` and `command` wrappers. A redirection target is not an argument word (Bash
+ * `busybox`, `command`, and `env` wrappers (with env's leading options and
+ * `NAME=VALUE` assignments skipped). A redirection target is not an argument word (Bash
  * strips it from argv), and the position before the redirection survives it:
  * `>out sh -c ...` invokes `sh`, while `cat >out sh -c ...` passes `sh` as
  * data. One redirection is one run of operator bytes (`&>`, `&>>`, `>>`, `>|`,
@@ -411,6 +423,9 @@ function shellWordSpans(command: string): ShellWordSpan[] {
 	let i = 0;
 	let atCommandStart = true;
 	let commandOptions = false;
+	let envCommand = false;
+	let envOptionOperand = false;
+	let envSplitOperand = false;
 	let redirectRestore: boolean | undefined;
 	let redirectTargetPending = false;
 	const flush = (end: number) => {
@@ -426,17 +441,81 @@ function shellWordSpans(command: string): ShellWordSpan[] {
 			value = "";
 			return;
 		}
-		words.push({ start, end, value, commandPosition: atCommandStart });
+		const word: ShellWordSpan = { start, end, value, commandPosition: atCommandStart };
+		if (envOptionOperand && envSplitOperand) word.splitStringOperand = true;
+		words.push(word);
 		if (atCommandStart) {
-			// `command -p` still executes its operand; -v and -V only look it up.
-			const pathOption = commandOptions && /^-p+$/.test(value);
-			atCommandStart =
-				pathOption ||
-				(commandOptions && value === "--") ||
-				SHELL_ASSIGNMENT_PREFIX.test(value) ||
-				SHELL_COMMAND_KEYWORDS.has(value) ||
-				SHELL_WRAPPER_NAMES.has(value);
-			commandOptions = value === "command" || pathOption;
+			if (envOptionOperand) {
+				// This word is an env option operand (`-u NAME`) or split-string.
+				const splitString = envSplitOperand;
+				envOptionOperand = false;
+				envSplitOperand = false;
+				if (splitString) {
+					// The command comes from the split-string operand and any shell
+					// words after it are its arguments, not more env options.
+					envCommand = false;
+					atCommandStart = false;
+				} else {
+					atCommandStart = true;
+				}
+				commandOptions = false;
+			} else if (envCommand) {
+				// env options and assignments keep the next word in command
+				// position; the first command operand ends env's prefix.
+				if (value.startsWith("-")) {
+					atCommandStart = true;
+					commandOptions = false;
+					if (value.startsWith("--")) {
+						if (ENV_LONG_OPTIONS_WITH_OPERAND.has(value)) envOptionOperand = true;
+						if (value === "--split-string") envSplitOperand = true;
+						if (value.startsWith("--split-string=")) word.splitStringOperand = true;
+					} else {
+						const flags = value.slice(1);
+						for (let k = 0; k < flags.length; k++) {
+							if (!ENV_SHORT_OPTIONS_WITH_OPERAND.has(flags[k])) continue;
+							if (flags[k] === "S") {
+								if (k === flags.length - 1) {
+									envOptionOperand = true;
+									envSplitOperand = true;
+								} else {
+									word.splitStringOperand = true;
+								}
+							} else if (k === flags.length - 1) {
+								envOptionOperand = true;
+							}
+							break;
+						}
+					}
+					if (word.splitStringOperand) {
+						envCommand = false;
+						atCommandStart = false;
+					}
+				} else if (SHELL_ASSIGNMENT_PREFIX.test(value)) {
+					atCommandStart = true;
+					commandOptions = false;
+				} else {
+					const envWrapper = isEnvWrapperWord(value);
+					envCommand = envWrapper;
+					commandOptions = value === "command";
+					atCommandStart = SHELL_COMMAND_KEYWORDS.has(value) || SHELL_WRAPPER_NAMES.has(value) || envWrapper;
+				}
+			} else {
+				// `command -p` still executes its operand; -v and -V only look it up.
+				const pathOption = commandOptions && /^-p+$/.test(value);
+				const envWrapper = isEnvWrapperWord(value);
+				atCommandStart =
+					pathOption ||
+					(commandOptions && value === "--") ||
+					SHELL_ASSIGNMENT_PREFIX.test(value) ||
+					SHELL_COMMAND_KEYWORDS.has(value) ||
+					SHELL_WRAPPER_NAMES.has(value) ||
+					envWrapper;
+				commandOptions = value === "command" || pathOption;
+				if (envWrapper) {
+					envCommand = true;
+					commandOptions = false;
+				}
+			}
 		}
 		start = -1;
 		value = "";
@@ -555,7 +634,7 @@ function shellWordSpans(command: string): ShellWordSpan[] {
  *
  * Stopping rule: classification covers literal command positions (start of
  * text, separators, pipes, `(`, {@link SHELL_COMMAND_KEYWORDS},
- * an assignment prefix, and the `busybox` and `command` wrappers), the
+ * an assignment prefix, and the `busybox`, `command`, and `env` wrappers), the
  * option forms above, and source spans. A shell name in any other position is
  * ordinary argument data, not an interpreter. This is not a shell parser;
  * wrappers and option forms outside this set are not modelled and must not be
@@ -565,6 +644,15 @@ function shellScriptWordSpans(command: string): Array<[number, number]> {
 	const words = shellWordSpans(command);
 	const spans: Array<[number, number]> = [];
 	for (let i = 0; i < words.length; i++) {
+		if (words[i].splitStringOperand) {
+			let end = words[i].end;
+			let j = i + 1;
+			while (j < words.length && !words[j].commandPosition) {
+				end = words[j].end;
+				j++;
+			}
+			spans.push([words[i].start, end]);
+		}
 		if (!words[i].commandPosition) continue;
 		const name = words[i].value.split(/[\\/]/).pop() ?? "";
 		if (!SCRIPT_SHELL_NAMES.has(name)) continue;
@@ -1173,7 +1261,8 @@ function assertPathFitsDataValue(resolvedPath: string): void {
  * whole shell grammar, so an invocation it cannot locate is outside this
  * refusal rather than proven safe.
  * Passing `context: "data"` expands raw env data rather than command text.
- * Rule paths must not introduce glob patterns into an unquoted variable expansion.
+ * Rule paths must not introduce glob, brace, tilde, or whitespace characters
+ * that an unquoted variable expansion or second parse could reinterpret.
  */
 export async function expandInternalUrls(command: string, options: InternalUrlExpansionOptions): Promise<string> {
 	if (!command.includes("://") && !command.includes("local:/")) return command;
@@ -1247,10 +1336,11 @@ export async function expandInternalUrls(command: string, options: InternalUrlEx
 			// which names the same file and needs no escaping inside quotes.
 			replacement = windowsDataValueSpelling(resolvedPath);
 			// Shell quoting here would become literal data. A symlink's physical
-			// path can introduce a glob or braces that eval would expand on reparse.
-			if (scheme === "rule" && /[*?[{}]/.test(replacement)) {
+			// path can introduce a glob, brace, tilde, or whitespace that an
+			// unquoted expansion or eval would expand or word-split on reparse.
+			if (scheme === "rule" && RULE_PATH_REPARSED_SYNTAX.test(replacement)) {
 				throw new ToolError(
-					`rule:// URL resolved to a path containing a glob metacharacter or brace and cannot be expanded in an env value. ${RULE_READ_ALTERNATIVE}`,
+					`rule:// URL resolved to a path containing a glob metacharacter, brace, tilde, or whitespace and cannot be expanded in an env value. ${RULE_READ_ALTERNATIVE}`,
 				);
 			}
 			// A value that is only a bare URL carries whatever the path holds; a value
