@@ -5884,6 +5884,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					return streamSimple(providerModel, context, {
 						...providerOptions,
 						...antigravityAcpOptions,
+						// Embedded sessions can share a process without sharing a workspace.
+						...(providerModel.api === "devin-acp" && providerOptions.devinAcp?.cwd === undefined
+							? { devinAcp: { ...providerOptions.devinAcp, cwd: sessionManager.getCwd() } }
+							: {}),
 						onAuthError: async (provider, oldKey, error) => {
 							const resolvedScope = resolvedCredentialScopes.has(provider)
 								? resolvedCredentialScopes.get(provider)
