@@ -212,6 +212,49 @@ describe("--confine path boundary", () => {
 			}
 		},
 	);
+
+	it.skipIf(process.platform === "win32")(
+		"writes a file whose name nearly fills NAME_MAX, staging it under a shortened temp name",
+		async () => {
+			const parent = await fs.mkdtemp(path.join(os.tmpdir(), "confine-long-name-"));
+			const root = path.join(parent, "repo");
+			await fs.mkdir(root);
+			// 3-byte characters, so the temp name has to be cut on a character boundary.
+			const names = [`${"a".repeat(250)}.txt`, `${"가".repeat(83)}.md`];
+			try {
+				for (const name of names) {
+					const target = path.join(root, name);
+					await WorkspaceConfinement.forRoot(root).writeFile(target, "long\n");
+					expect(await fs.readFile(target, "utf8")).toBe("long\n");
+					await WorkspaceConfinement.forRoot(root).writeFile(target, "longer\n");
+					expect(await fs.readFile(target, "utf8")).toBe("longer\n");
+				}
+				expect((await fs.readdir(root)).sort()).toEqual([...names].sort());
+			} finally {
+				await fs.rm(parent, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"unlinks an in-root name that starts with two dots without treating it as a parent",
+		async () => {
+			const parent = await fs.mkdtemp(path.join(os.tmpdir(), "confine-dotdot-name-"));
+			const root = path.join(parent, "repo");
+			await fs.mkdir(root);
+			const names = ["..foo", "...config"];
+			try {
+				for (const name of names) await fs.writeFile(path.join(root, name), "x");
+				for (const name of names) await WorkspaceConfinement.forRoot(root).unlink(path.join(root, name));
+				expect(await fs.readdir(root)).toEqual([]);
+				await fs.writeFile(path.join(parent, "keep"), "keep");
+				await expect(WorkspaceConfinement.forRoot(root).unlink(path.join(root, "..", "keep"))).rejects.toThrow();
+				expect(await fs.readFile(path.join(parent, "keep"), "utf8")).toBe("keep");
+			} finally {
+				await fs.rm(parent, { recursive: true, force: true });
+			}
+		},
+	);
 	it.skipIf(process.platform === "win32")(
 		"follows an in-root symlink whose target stays inside the root",
 		async () => {

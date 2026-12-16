@@ -111,6 +111,9 @@ mod unix {
 	const TEMP_CREATE_ATTEMPTS: u32 = 8;
 	const DEFAULT_FILE_MODE: libc::mode_t = 0o666;
 	const DIRECTORY_MODE: libc::mode_t = 0o777;
+	/// Longest directory entry name, in bytes, on the Unix filesystems gjc
+	/// supports.
+	const TEMP_NAME_MAX: usize = 255;
 	static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 	pub enum ConfineError {
@@ -394,12 +397,24 @@ mod unix {
 			.duration_since(UNIX_EPOCH)
 			.map_or(0, |elapsed| elapsed.as_nanos());
 		let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-		let mut name = Vec::with_capacity(leaf.as_bytes().len() + 48);
+		let suffix = format!(".{}.{nanos:x}.{counter}.gjc-confine.tmp", std::process::id());
+		// The temp file is a sibling entry, so its name must fit `TEMP_NAME_MAX` even
+		// when the target's own name nearly fills it: keep only as much of the leaf as
+		// fits.
+		let budget = TEMP_NAME_MAX.saturating_sub(1 + suffix.len());
+		let mut kept = leaf.as_bytes();
+		if kept.len() > budget {
+			let mut cut = budget;
+			// Cut on a character boundary: APFS refuses names that are not UTF-8.
+			while cut > 0 && kept[cut] & 0xc0 == 0x80 {
+				cut -= 1;
+			}
+			kept = &kept[..cut];
+		}
+		let mut name = Vec::with_capacity(1 + kept.len() + suffix.len());
 		name.push(b'.');
-		name.extend_from_slice(leaf.as_bytes());
-		name.extend_from_slice(
-			format!(".{}.{nanos:x}.{counter}.gjc-confine.tmp", std::process::id()).as_bytes(),
-		);
+		name.extend_from_slice(kept);
+		name.extend_from_slice(suffix.as_bytes());
 		c_name(&name)
 	}
 

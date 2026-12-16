@@ -203,7 +203,7 @@ export class WorkspaceConfinement {
 			const parent = await this.#resolve(path.dirname(absolute), true);
 			if (!parent) return undefined;
 			const relative = path.join(parent.relative, path.basename(absolute));
-			return relative === "" || relative.startsWith("..") ? undefined : { root: parent.root, relative };
+			return relative === "" || relativePathEscapesRoot(relative) ? undefined : { root: parent.root, relative };
 		}
 		const [root, existing] = await Promise.all([this.#pin(), nearestExistingPath(absolute)]);
 		if (existing === undefined) return undefined;
