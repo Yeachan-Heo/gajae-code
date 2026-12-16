@@ -4174,6 +4174,7 @@ export const SETTINGS_SCHEMA = {
 			"searxng",
 			"keenable",
 			"specstream",
+			"sofya",
 		] as const,
 		default: "auto",
 		ui: {
@@ -4237,6 +4238,7 @@ export const SETTINGS_SCHEMA = {
 					description: "Keyless; optional KEENABLE_API_KEY raises rate limits",
 				},
 				{ value: "specstream", label: "SpecStream", description: "Requires SPECSTREAM_API_KEY" },
+				{ value: "sofya", label: "Sofya", description: "Requires SOFYA_API_KEY" },
 			],
 		},
 	},

@@ -49,6 +49,8 @@ describe("web search config schema", () => {
 		expect(webSearch.ui?.options).toContainEqual(
 			expect.objectContaining({ value: "specstream", label: "SpecStream" }),
 		);
+		expect(webSearch.values).toContain("sofya");
+		expect(webSearch.ui?.options).toContainEqual(expect.objectContaining({ value: "sofya", label: "Sofya" }));
 		expect(webSearch.default).toBe("auto");
 	});
 
