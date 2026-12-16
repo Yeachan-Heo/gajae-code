@@ -31,6 +31,12 @@ const model: Model<"google-generative-ai"> = {
 	maxTokens: 1024,
 };
 
+const vertexModel: Model<"google-vertex"> = {
+	...model,
+	api: "google-vertex",
+	provider: "google-vertex",
+};
+
 const context: Context = {
 	messages: [{ role: "user", content: "hi", timestamp: 1 }],
 	tools: [tool],
@@ -55,13 +61,13 @@ describe("Google shared tool choice", () => {
 		"gemini-3-pro-preview",
 		"gemini-3.1-pro",
 		"gemini-4-argon",
-	])("enables argument streaming with tools for %s", id => {
-		const params = buildGoogleGenerateContentParams({ ...model, id }, context, {});
+	])("enables argument streaming with tools on Vertex v1 for %s", id => {
+		const params = buildGoogleGenerateContentParams({ ...vertexModel, id }, context, {});
 		expect(params.config?.toolConfig?.functionCallingConfig).toEqual({
 			mode: "AUTO",
 			streamFunctionCallArguments: true,
 		});
-		const withoutTools = buildGoogleGenerateContentParams({ ...model, id }, { ...context, tools: [] }, {});
+		const withoutTools = buildGoogleGenerateContentParams({ ...vertexModel, id }, { ...context, tools: [] }, {});
 		expect(withoutTools.config?.toolConfig).toBeUndefined();
 	});
 
@@ -70,13 +76,26 @@ describe("Google shared tool choice", () => {
 		"gemini-1.5-pro",
 		"claude-sonnet",
 		"gemini-test",
-	])("does not enable argument streaming for %s", id => {
+		"gemini-3-pro-preview",
+		"gemini-3.1-pro",
+		"gemini-4-argon",
+	])("does not enable argument streaming on native Gemini for %s", id => {
 		const params = buildGoogleGenerateContentParams({ ...model, id }, context, { toolChoice: "required" });
 		expect(params.config?.toolConfig?.functionCallingConfig).toEqual({ mode: "ANY" });
 	});
 
+	it.each([
+		"gemini-2.5-pro",
+		"gemini-1.5-pro",
+		"claude-sonnet",
+		"gemini-test",
+	])("does not enable argument streaming on Vertex for unsupported %s", id => {
+		const params = buildGoogleGenerateContentParams({ ...vertexModel, id }, context, { toolChoice: "required" });
+		expect(params.config?.toolConfig?.functionCallingConfig).toEqual({ mode: "ANY" });
+	});
+
 	it("keeps streaming with auto-only capability and explicit NONE", () => {
-		const target = { ...model, id: "gemini-4-argon", compat: { toolChoiceSupport: "auto" as const } };
+		const target = { ...vertexModel, id: "gemini-4-argon", compat: { toolChoiceSupport: "auto" as const } };
 		const params = buildGoogleGenerateContentParams(target, context, { toolChoice: "required" });
 		expect(params.config?.toolConfig?.functionCallingConfig).toEqual({
 			mode: "AUTO",

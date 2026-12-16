@@ -182,10 +182,16 @@ function getGeminiMajorVersion(modelId: string): number | undefined {
 }
 
 function supportsNativeArgumentStreaming(model: Model<GoogleApiType>): boolean {
-	return (
-		(model.api === "google-generative-ai" || model.api === "google-vertex") &&
-		(getGeminiMajorVersion(model.id) ?? 0) >= 3
-	);
+	// Vertex v1 documents `streamFunctionCallArguments` (with FunctionCall.partialArgs /
+	// willContinue). The native generativelanguage v1beta contract does not, so keep the
+	// request field off that route regardless of model generation.
+	return model.api === "google-vertex" && (getGeminiMajorVersion(model.id) ?? 0) >= 3;
+}
+
+function supportsGeminiToolCallIds(model: Model<GoogleApiType>): boolean {
+	// Native Gemini 3+ on generativelanguage documents FunctionCall/FunctionResponse `id`;
+	// Vertex v1 schemas omit the field.
+	return model.api === "google-generative-ai" && (getGeminiMajorVersion(model.id) ?? 0) >= 3;
 }
 
 function supportsMultimodalFunctionResponse(modelId: string): boolean {
@@ -205,10 +211,9 @@ function isGemini3Model(modelId: string): boolean {
  */
 export function convertMessages<T extends GoogleApiType>(model: Model<T>, context: Context): Content[] {
 	const contents: Content[] = [];
-	// Native streamed calls require matching opaque IDs on both sides of the tool turn.
-	// Keep legacy Claude emission separate from its ID sanitization below.
+	// Keep native Gemini 3+ IDs and legacy Claude emission separate from Claude's ID sanitization below.
 	const includeId =
-		supportsNativeArgumentStreaming(model) || (requiresToolCallId(model.id) && model.provider !== "google-vertex");
+		supportsGeminiToolCallIds(model) || (requiresToolCallId(model.id) && model.provider !== "google-vertex");
 	const normalizeToolCallId = (id: string): string => {
 		if (!requiresToolCallId(model.id)) return id;
 		return id.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);

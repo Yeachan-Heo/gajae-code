@@ -398,17 +398,26 @@ for (const api of ["google-generative-ai", "google-vertex"] as const) {
 			expect((await second.stream.result()).stopReason).toBe("stop");
 			expect(first.requests).toHaveLength(1);
 			expect(second.requests).toHaveLength(1);
+			const ids = api === "google-generative-ai";
 			expect(second.requests[0]?.body.contents).toEqual([
 				{ role: "user", parts: [{ text: "write the file" }] },
 				{
 					role: "model",
 					parts: [
 						{
-							functionCall: { id: firstId, name: "write", args: { content: "first body" } },
+							functionCall: {
+								...(ids ? { id: firstId } : {}),
+								name: "write",
+								args: { content: "first body" },
+							},
 							thoughtSignature: "Zmlyc3Q=",
 						},
 						{
-							functionCall: { id: secondId, name: "write", args: { content: "second body" } },
+							functionCall: {
+								...(ids ? { id: secondId } : {}),
+								name: "write",
+								args: { content: "second body" },
+							},
 							thoughtSignature: "c2Vjb25k",
 						},
 					],
@@ -416,8 +425,20 @@ for (const api of ["google-generative-ai", "google-vertex"] as const) {
 				{
 					role: "user",
 					parts: [
-						{ functionResponse: { id: firstId, name: "write", response: { output: "result 1" } } },
-						{ functionResponse: { id: secondId, name: "write", response: { output: "result 2" } } },
+						{
+							functionResponse: {
+								...(ids ? { id: firstId } : {}),
+								name: "write",
+								response: { output: "result 1" },
+							},
+						},
+						{
+							functionResponse: {
+								...(ids ? { id: secondId } : {}),
+								name: "write",
+								response: { output: "result 2" },
+							},
+						},
 					],
 				},
 			]);
@@ -470,7 +491,7 @@ for (const api of ["google-generative-ai", "google-vertex"] as const) {
 			]);
 		});
 
-		it("enables native v1 argument streaming and assembles large strings, objects and dense arrays", async () => {
+		it("assembles large streamed strings, objects and dense arrays", async () => {
 			const large = '한글\n"\\'.repeat(20_000);
 			const parts: Part[] = [
 				{ functionCall: { name: "write", willContinue: true } },
@@ -519,9 +540,11 @@ for (const api of ["google-generative-ai", "google-vertex"] as const) {
 				items: ["first", { value: null }],
 			};
 			expect(requests[0]?.url).toContain("/v1/");
-			expect(requests[0]?.body.toolConfig).toEqual({
-				functionCallingConfig: { mode: "AUTO", streamFunctionCallArguments: true },
-			});
+			expect(requests[0]?.body.toolConfig).toEqual(
+				api === "google-vertex"
+					? { functionCallingConfig: { mode: "AUTO", streamFunctionCallArguments: true } }
+					: undefined,
+			);
 			expect(result.stopReason).toBe("toolUse");
 			expect(completedCalls(events)).toEqual([
 				{
@@ -751,21 +774,25 @@ for (const api of ["google-generative-ai", "google-vertex"] as const) {
 			);
 			const events = await collectEvents(stream);
 			expect((await stream.result()).stopReason).toBe("toolUse");
+			const streaming = api === "google-vertex";
 			expect(requests).toHaveLength(2);
 			expect(requests[0]?.body.toolConfig).toEqual({
-				functionCallingConfig: { mode: "ANY", streamFunctionCallArguments: true },
+				functionCallingConfig: streaming ? { mode: "ANY", streamFunctionCallArguments: true } : { mode: "ANY" },
 			});
+			const { toolConfig: _firstToolConfig, ...firstBodyWithoutToolConfig } = requests[0]?.body ?? {};
 			expect(requests[1]?.body).toEqual({
-				...requests[0]?.body,
-				toolConfig: { functionCallingConfig: { mode: "AUTO", streamFunctionCallArguments: true } },
+				...firstBodyWithoutToolConfig,
+				...(streaming
+					? { toolConfig: { functionCallingConfig: { mode: "AUTO", streamFunctionCallArguments: true } } }
+					: {}),
 			});
 			expect(completedCalls(events)).toHaveLength(1);
 			expectSingleCleanFallbackEvents(events);
 			const cached = openStream(api, reply(), { toolChoice: "required" }, id);
 			expect((await cached.stream.result()).stopReason).toBe("toolUse");
-			expect(cached.requests[0]?.body.toolConfig).toEqual({
-				functionCallingConfig: { mode: "AUTO", streamFunctionCallArguments: true },
-			});
+			expect(cached.requests[0]?.body.toolConfig).toEqual(
+				streaming ? { functionCallingConfig: { mode: "AUTO", streamFunctionCallArguments: true } } : undefined,
+			);
 		});
 
 		it.each([
@@ -796,7 +823,9 @@ for (const api of ["google-generative-ai", "google-vertex"] as const) {
 			expect(Object.hasOwn(Object.prototype, "polluted")).toBe(false);
 			expect(requests[0]?.body.toolConfig).toEqual({
 				functionCallingConfig:
-					id === "gemini-2.5-pro" ? { mode: "ANY" } : { mode: "ANY", streamFunctionCallArguments: true },
+					api === "google-generative-ai" || id === "gemini-2.5-pro"
+						? { mode: "ANY" }
+						: { mode: "ANY", streamFunctionCallArguments: true },
 			});
 		});
 
@@ -1040,7 +1069,8 @@ it.each([
 	{ api: "google-generative-ai", modelId: "gemini-2.5-pro", idPolicy: "omit" },
 	{ api: "google-generative-ai", modelId: "claude-sonnet-4-5", idPolicy: "sanitize" },
 	{ api: "google-vertex", modelId: "claude-sonnet-4-5", idPolicy: "omit" },
-	{ api: "google-vertex", modelId: "gemini-4-argon", idPolicy: "opaque" },
+	{ api: "google-vertex", modelId: "gemini-4-argon", idPolicy: "omit" },
+	{ api: "google-vertex", modelId: "gemini-3.1-pro", idPolicy: "omit" },
 	{ api: "google-generative-ai", modelId: "gemini-3.1-pro", idPolicy: "opaque" },
 ] as const)("preserves $api/$modelId history ID policy: $idPolicy", async ({ api, modelId, idPolicy }) => {
 	const opaqueId = `call:/+|${"x".repeat(80)}:end`;
@@ -1079,7 +1109,7 @@ it.each([
 	]);
 });
 
-it("also enables streamed arguments on the v1beta1 native endpoint", async () => {
+it.each(["v1beta", "v1beta1"])("does not enable streamed arguments on the native %s endpoint", async version => {
 	const { stream, requests } = openStream(
 		"google-generative-ai",
 		createSseResponse([
@@ -1088,11 +1118,9 @@ it("also enables streamed arguments on the v1beta1 native endpoint", async () =>
 		]),
 		{},
 		"gemini-3.1-pro",
-		"v1beta1",
+		version,
 	);
 	expect((await stream.result()).stopReason).toBe("toolUse");
-	expect(requests[0]?.url).toContain("/v1beta1/");
-	expect(requests[0]?.body.toolConfig).toEqual({
-		functionCallingConfig: { mode: "AUTO", streamFunctionCallArguments: true },
-	});
+	expect(requests[0]?.url).toContain(`/${version}/`);
+	expect(requests[0]?.body.toolConfig).toBeUndefined();
 });
