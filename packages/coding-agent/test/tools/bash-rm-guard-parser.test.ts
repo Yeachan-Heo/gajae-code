@@ -228,6 +228,19 @@ describe("recursive deletion preflight (parser only)", () => {
 		expect(checkRecursiveDeletion(command, { ...options, env: { HOME: home, TMPDIR: "/tmp" } }).block).toBe(true);
 	});
 
+	it("does not apply background shell state changes to the parent shell", () => {
+		const local = { ...options, env: { HOME: home, TMPDIR: "/tmp" } };
+		for (const command of [
+			'HOME=/tmp & rm -rf "$HOME"',
+			'export HOME=/tmp & rm -rf "$HOME"',
+			'HOME=/tmp && : & rm -rf "$HOME"',
+		]) {
+			expect(checkRecursiveDeletion(command, local).block).toBe(true);
+		}
+		expect(checkRecursiveDeletion("cd /tmp & rm -rf repo", { ...local, cwd: `${home}/work` }).block).toBe(true);
+		expect(checkRecursiveDeletion("HOME=/tmp & rm -rf /tmp/build-output", local).block).toBe(false);
+	});
+
 	it("does not use the non-PTY prefix when checking a raw PTY command", () => {
 		const command = "rm -rf ../repo";
 		const raw = { ...options, cwd: "/tmp/build/deep" };
@@ -692,6 +705,49 @@ describe("recursive deletion preflight (parser only)", () => {
 		// An unestablished executable runtime fails closed for POSIX-rooted targets.
 		const noPath = { ...windows, env: { HOME: "C:/Users/Alice" } };
 		expect(checkRecursiveDeletion("rm -rf /tmp/build-output", noPath).block).toBe(true);
+	});
+
+	it("resolves earlier relative Windows PATH entries in search order", () => {
+		const windows = {
+			platform: "win32" as const,
+			shell: "C:\\Program Files\\Git\\bin\\bash.exe",
+			posixMounts: parseWindowsPosixMounts(["C:/Users /cygdrive/c ntfs binary,posix=0,user 0 0"]),
+			home: "C:/Users/Alice",
+			cwd: "C:/work/start",
+			sessionRoot: "C:/work/cygwin64/work/repo",
+			env: {
+				HOME: "C:/Users/Alice",
+				PATH: "..\\cygwin64\\bin;C:\\Program Files\\Git\\usr\\bin",
+			},
+		};
+		expect(checkRecursiveDeletion("rm -rf /work/repo", windows).block).toBe(true);
+		// A command-scoped PATH is applied after startup normalization and can
+		// inject the same earlier relative runtime entry.
+		expect(
+			checkRecursiveDeletion("PATH='..\\cygwin64\\bin;C:\\Program Files\\Git\\usr\\bin' rm -rf /work/repo", {
+				...windows,
+				env: { HOME: "C:/Users/Alice", PATH: "C:\\Program Files\\Git\\usr\\bin" },
+			}).block,
+		).toBe(true);
+		// An unresolved working directory cannot establish which runtime an
+		// earlier relative entry selects.
+		expect(
+			checkRecursiveDeletion('cd "$UNKNOWN"; rm -rf /tmp/build-output', {
+				...windows,
+				env: {
+					HOME: "C:/Users/Alice",
+					PATH: "..\\cygwin64\\bin;C:\\Program Files\\Git\\usr\\bin",
+				},
+			}).block,
+		).toBe(true);
+		// A relative entry resolving to the shell's own runtime remains allowed.
+		const matching = {
+			...windows,
+			cwd: "C:/Program Files/start",
+			sessionRoot: "C:/work/repo",
+			env: { HOME: "C:/Users/Alice", PATH: "..\\Git\\usr\\bin" },
+		};
+		expect(checkRecursiveDeletion("rm -rf /tmp/build-output", matching).block).toBe(false);
 	});
 
 	it.skipIf(process.platform !== "linux")("checks globs from the physical cwd", () => {

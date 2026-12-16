@@ -1119,25 +1119,53 @@ function resolveWindowsExecutableRuntime(
 			if ("problem" in mapped) continue;
 			directory = mapped.host;
 		}
-		if (!ctx.pathApi.isAbsolute(directory)) continue;
-		const directoryRoot = windowsRuntimeRootForDirectory(directory);
-		if (process.platform === "win32") {
-			let exists = false;
-			for (const name of names) {
-				try {
-					if (fs.existsSync(ctx.pathApi.join(directory, name))) {
-						exists = true;
-						break;
-					}
-				} catch {
-					// Keep searching PATH entries.
-				}
+		const directories: string[] = [];
+		if (ctx.pathApi.isAbsolute(directory)) {
+			directories.push(directory);
+		} else {
+			// Brush resolves relative PATH entries against the command's working
+			// directory in PATH order, before any later absolute entry.
+			if (state.cwdUnknown || state.cwds.length === 0) {
+				return { problem: "the executable's working directory is unknown" };
 			}
-			if (!exists) continue;
-			return checkRoot(directoryRoot);
+			for (const cwd of state.cwds) directories.push(ctx.pathApi.resolve(cwd, directory));
 		}
-		if (!directoryRoot) continue;
-		return checkRoot(directoryRoot);
+		if (process.platform === "win32") {
+			let found = false;
+			let foundRoot: string | undefined;
+			for (const candidate of directories) {
+				let exists = false;
+				for (const name of names) {
+					try {
+						if (fs.existsSync(ctx.pathApi.join(candidate, name))) {
+							exists = true;
+							break;
+						}
+					} catch {
+						// Keep searching PATH entries.
+					}
+				}
+				if (!exists) continue;
+				found = true;
+				const candidateRoot = windowsRuntimeRootForDirectory(candidate);
+				if (!candidateRoot) return checkRoot(undefined);
+				if (foundRoot && comparableWindowsRoot(foundRoot) !== comparableWindowsRoot(candidateRoot)) {
+					return { problem: "the executable that will run does not share the shell's POSIX mount mapping" };
+				}
+				foundRoot = candidateRoot;
+			}
+			if (!found) continue;
+			return checkRoot(foundRoot);
+		}
+		const roots = directories
+			.map(candidate => windowsRuntimeRootForDirectory(candidate))
+			.filter((root): root is string => root !== undefined);
+		if (roots.length === 0) continue;
+		for (const root of roots) {
+			const checked = checkRoot(root);
+			if ("problem" in checked) return checked;
+		}
+		return { root: roots[0]! };
 	}
 	return { problem: "the executable's Windows runtime cannot be established" };
 }
@@ -3179,8 +3207,15 @@ function checkScript(script: string, state: State, ctx: Context, depth: number):
 	const commands = new Parser(script).parse();
 	let loopStart = -1;
 	let replaying = false;
+	let listStartState: State | undefined;
 	for (let index = 0; index < commands.length; index++) {
 		const command = commands[index]!;
+		const previousSeparator = previous?.command.next;
+		// `&` runs the whole AND-OR list in a background subshell. Snapshot the
+		// parent state at the start of each list so its effects cannot leak out.
+		if (previousSeparator !== "&&" && previousSeparator !== "||" && previousSeparator !== "|") {
+			listStartState = cloneState(state);
+		}
 		const traceProblem = checkXtracePrompt(state, ctx, depth);
 		if (traceProblem) return traceProblem;
 		const keyword = textOf(command.words[0], state, ctx);
@@ -3228,7 +3263,7 @@ function checkScript(script: string, state: State, ctx: Context, depth: number):
 		const bodies = parts.flatMap(part => (part.kind === "sub" ? [part.body] : []));
 		const nested = checkNested(bodies, state, ctx, depth);
 		if (nested) return nested;
-		const separator = previous?.command.next;
+		const separator = previousSeparator;
 		const simple: Simple = { command, previous: separator === "|" ? previous : undefined };
 		const problem = checkSimple(simple, state, ctx, depth);
 		if (problem) return problem;
@@ -3254,6 +3289,16 @@ function checkScript(script: string, state: State, ctx: Context, depth: number):
 		if (command.next !== "&&" && command.next !== "|" && state.pendingCwds.length > 0) {
 			state.cwds = [...new Set([...state.cwds, ...state.pendingCwds])];
 			state.pendingCwds = [];
+		}
+		if (command.next === "&" && listStartState) {
+			// Background list effects stay in the child; subsequent commands see
+			// the parent shell state from before the list.
+			state.vars = new Map(listStartState.vars);
+			state.cwds = [...listStartState.cwds];
+			state.pendingCwds = [...listStartState.pendingCwds];
+			state.cwdUnknown = listStartState.cwdUnknown;
+			state.globOptions = { ...listStartState.globOptions };
+			state.xtrace = listStartState.xtrace;
 		}
 		previous = simple;
 	}
