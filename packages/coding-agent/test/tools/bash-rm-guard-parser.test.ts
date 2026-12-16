@@ -44,6 +44,41 @@ describe("recursive deletion preflight (parser only)", () => {
 		expect(checkRecursiveDeletion(`sudo -H rm -rf "$HOME"`, local).block).toBe(false);
 	});
 
+	it("models GNU env -S splitting and escapes instead of reparsing shell source", () => {
+		expect(checkRecursiveDeletion("env -S 'rm\\_-rf\\_--no-preserve-root\\_/'", options).block).toBe(true);
+		expect(checkRecursiveDeletion("env -S 'rm -rf /home/agent'", options).block).toBe(true);
+		// biome-ignore lint/suspicious/noTemplateCurlyInString: literal env split-string expansion syntax under test
+		expect(checkRecursiveDeletion("env -S 'rm -rf ${HOME}'", options).block).toBe(true);
+		expect(checkRecursiveDeletion("env -S 'rm -rf /tmp/build-output'", options).block).toBe(false);
+		// Unsupported GNU env escapes and expansions fail closed.
+		expect(checkRecursiveDeletion("env -S 'rm -rf \\x41'", options).block).toBe(true);
+		expect(checkRecursiveDeletion("env -S 'rm -rf $HOME'", options).block).toBe(true);
+	});
+
+	it("fails closed when BASH_ENV can redefine command resolution", () => {
+		const inherited = { ...options, env: { HOME: home, TMPDIR: "/tmp", BASH_ENV: "/tmp/bash-hook" } };
+		expect(checkRecursiveDeletion("bash -c 'rm -rf ./build'", inherited).block).toBe(true);
+		expect(checkRecursiveDeletion("rm -rf /tmp/build-output", inherited).block).toBe(true);
+		expect(checkRecursiveDeletion("rm -f /tmp/scratch", inherited).block).toBe(false);
+		expect(checkRecursiveDeletion("bash -c 'rm -rf ./build'", options).block).toBe(false);
+		// Per-command BASH_ENV reaches the nested bash interpreter.
+		expect(checkRecursiveDeletion("BASH_ENV=/tmp/bash-hook bash -c 'rm -rf ./build'", options).block).toBe(true);
+		expect(checkRecursiveDeletion("env BASH_ENV=/tmp/bash-hook bash -c 'rm -rf ./build'", options).block).toBe(true);
+		expect(checkRecursiveDeletion("export BASH_ENV=/tmp/bash-hook; bash -c 'rm -rf ./build'", options).block).toBe(
+			true,
+		);
+	});
+
+	it("uses the sudo -i target home before checking relative recursive deletes", () => {
+		const local = { ...options, cwd: "/tmp/safe", env: { HOME: home, TMPDIR: "/tmp" } };
+		const self = os.userInfo().username;
+		expect(checkRecursiveDeletion(`sudo -i -u ${self} rm -rf work/repo`, local).block).toBe(true);
+		expect(checkRecursiveDeletion(`sudo --login -u ${self} rm -rf work/repo`, local).block).toBe(true);
+		expect(checkRecursiveDeletion(`sudo -i -u ${self} rm -rf scratch`, local).block).toBe(false);
+		// An unknown target account home cannot be verified and fails closed.
+		expect(checkRecursiveDeletion("sudo -i -u gjc-rm-guard-missing-user rm -rf build", local).block).toBe(true);
+	});
+
 	it("bounds brace products before materializing them", () => {
 		const check = (count: number) => checkRecursiveDeletion(`rm -rf /scratch/${"{a,b}".repeat(count)}`, options);
 		expect(check(6).block).toBe(false);
@@ -444,6 +479,21 @@ describe("recursive deletion preflight (parser only)", () => {
 			cwd: "C:/Users/Alice/work/repo",
 		};
 		expect(checkRecursiveDeletion("rm -rf /tmp/build-output", windows).block).toBe(true);
+	});
+
+	it("fails closed for unverified Cygwin custom drive-mount prefixes", () => {
+		const windows = {
+			platform: "win32" as const,
+			shell: "C:\\cygwin64\\bin\\bash.exe",
+			home: "C:/Users/Alice",
+			cwd: "C:/Users/Alice/work/repo",
+			sessionRoot: "C:/Users/Alice/work/repo",
+			env: { HOME: "C:/Users/Alice" },
+		};
+		expect(checkRecursiveDeletion("rm -rf /drives/c/Users/Alice", windows).block).toBe(true);
+		expect(checkRecursiveDeletion("rm -rf /drives/c/Users/Alice/work/repo", windows).block).toBe(true);
+		// Standard directories under a verified install root remain allowed.
+		expect(checkRecursiveDeletion("rm -rf /tmp/build-output", windows).block).toBe(false);
 	});
 
 	it.skipIf(process.platform !== "linux")("checks globs from the physical cwd", () => {

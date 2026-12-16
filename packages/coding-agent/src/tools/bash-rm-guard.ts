@@ -18,6 +18,7 @@
  * scripts, shell functions and interpreter one-liners are out of its reach.
  */
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { getTrustedHomeDir } from "@gajae-code/utils/dirs";
 
@@ -106,6 +107,13 @@ interface State {
 	};
 }
 
+interface WindowsPosixMounts {
+	/** POSIX prefixes that expose `<prefix>/<drive>` as a Windows drive root. */
+	cygdrivePrefixes: string[];
+	/** Direct fstab mounts that map a POSIX mount point to a Windows path. */
+	directMounts: { mount: string; root: string }[];
+}
+
 interface Context {
 	accountHome: string;
 	/** Protected directories by comparison key, with a description. */
@@ -114,6 +122,8 @@ interface Context {
 	windows: boolean;
 	/** Windows install root that the selected Git Bash, Cygwin or MSYS shell exposes as POSIX `/`. */
 	posixRoot?: string;
+	/** Verified mount configuration for a Windows POSIX shell. */
+	posixMounts?: WindowsPosixMounts;
 	darwin: boolean;
 	realpath: boolean;
 	directoryId?: (target: string) => string | undefined;
@@ -761,12 +771,79 @@ function windowsPosixRoot(shell: string | undefined): string | undefined {
 	return `${match[1]!.toUpperCase()}:\\${parts.join("\\")}`;
 }
 
-function driveMount(parts: string[], index: number): { root: string; consumed: number } | undefined {
+function normalizePosixMount(point: string): string | undefined {
+	const trimmed = point.trim();
+	if (!trimmed.startsWith("/")) return undefined;
+	const normalized = path.posix.normalize(trimmed).replace(/\/+$/u, "");
+	return normalized === "" ? "/" : normalized;
+}
+
+function loadWindowsPosixMounts(posixRoot: string, pathApi: typeof path.win32): WindowsPosixMounts {
+	const prefixes = ["/cygdrive", "/mnt"];
+	const directMounts: { mount: string; root: string }[] = [];
+	const readMountFile = (file: string) => {
+		try {
+			const content = fs.readFileSync(file, "utf8");
+			for (const raw of content.split(/\r?\n/u)) {
+				const line = raw.replace(/#.*/u, "").trim();
+				if (!line) continue;
+				const [device, mountField, fstype] = line.split(/\s+/u);
+				if (!device || !mountField) continue;
+				const mount = normalizePosixMount(mountField);
+				if (!mount) continue;
+				if (fstype?.toLowerCase().startsWith("cygdrive")) {
+					if (mount !== "/") prefixes.push(mount);
+					continue;
+				}
+				if (/^[A-Za-z]:[\\/]/u.test(device) && mount !== "/") {
+					let root = device.replace(/\//gu, "\\");
+					if (!root.endsWith("\\")) root += "\\";
+					directMounts.push({ mount, root });
+				}
+			}
+		} catch {
+			// That mount-configuration file is unavailable.
+		}
+	};
+	const etc = pathApi.join(posixRoot, "etc");
+	readMountFile(pathApi.join(etc, "fstab"));
+	try {
+		const fstabDir = pathApi.join(etc, "fstab.d");
+		for (const entry of fs.readdirSync(fstabDir)) readMountFile(pathApi.join(fstabDir, entry));
+	} catch {
+		// Mount configuration is unavailable; only built-in prefixes are verified.
+	}
+	return {
+		cygdrivePrefixes: [...new Set(prefixes)].sort((left, right) => right.length - left.length),
+		directMounts: directMounts.sort((left, right) => right.mount.length - left.mount.length),
+	};
+}
+
+function posixSegments(target: string): string[] {
+	return target.split("/").filter(Boolean);
+}
+
+function driveMount(parts: string[], index: number, ctx: Context): { root: string; consumed: number } | undefined {
 	const part = parts[index];
 	if (part && /^[A-Za-z]$/u.test(part)) return { root: `${part.toUpperCase()}:\\`, consumed: 1 };
-	const next = parts[index + 1];
-	if ((part === "cygdrive" || part === "mnt") && next && /^[A-Za-z]$/u.test(next)) {
-		return { root: `${next.toUpperCase()}:\\`, consumed: 2 };
+	for (const prefix of ctx.posixMounts?.cygdrivePrefixes ?? ["/cygdrive", "/mnt"]) {
+		const segments = posixSegments(prefix);
+		if (!segments.length) continue;
+		if (!segments.every((segment, offset) => parts[index + offset] === segment)) continue;
+		const drive = parts[index + segments.length];
+		if (drive && /^[A-Za-z]$/u.test(drive)) {
+			return { root: `${drive.toUpperCase()}:\\`, consumed: segments.length + 1 };
+		}
+	}
+	return undefined;
+}
+
+function directMountRoot(parts: string[], index: number, ctx: Context): { root: string; consumed: number } | undefined {
+	for (const mount of ctx.posixMounts?.directMounts ?? []) {
+		const segments = posixSegments(mount.mount);
+		if (!segments.length) continue;
+		if (!segments.every((segment, offset) => parts[index + offset] === segment)) continue;
+		return { root: mount.root, consumed: segments.length };
 	}
 	return undefined;
 }
@@ -798,12 +875,20 @@ function mapWindowsPosixPath(target: string, ctx: Context): string {
 			continue;
 		}
 		if (atRoot) {
-			const mount = driveMount(parts, index);
+			const mount = driveMount(parts, index, ctx);
 			if (mount) {
 				current = mount.root;
 				mountedRoot = mount.root;
 				atRoot = false;
 				index += mount.consumed - 1;
+				continue;
+			}
+			const direct = directMountRoot(parts, index, ctx);
+			if (direct) {
+				current = direct.root;
+				mountedRoot = direct.root;
+				atRoot = false;
+				index += direct.consumed - 1;
 				continue;
 			}
 		}
@@ -812,6 +897,50 @@ function mapWindowsPosixPath(target: string, ctx: Context): string {
 		atRoot = keyOf(current, ctx) === keyOf(posixRoot, ctx);
 	}
 	return current;
+}
+
+const STANDARD_WINDOWS_POSIX_ROOT_DIRS = new Set([
+	"bin",
+	"clang64",
+	"clangarm64",
+	"cmd",
+	"dev",
+	"etc",
+	"home",
+	"lib",
+	"lib32",
+	"lib64",
+	"mingw32",
+	"mingw64",
+	"opt",
+	"proc",
+	"sbin",
+	"share",
+	"sys",
+	"tmp",
+	"ucrt64",
+	"usr",
+	"var",
+]);
+
+/**
+ * A Cygwin/MSYS shell can mount drives at an arbitrary prefix (or map a
+ * directory directly) from its runtime mount table. Refuse POSIX-rooted
+ * recursive-delete operands whose mapping cannot be verified from that table
+ * instead of guessing that they live under the install root.
+ */
+function posixMappingProblem(target: string, ctx: Context): string | undefined {
+	if (!ctx.windows || !ctx.posixRoot || !/^\/(?!\/)/u.test(target)) return undefined;
+	const parts = target
+		.slice(1)
+		.split("/")
+		.filter(part => part !== "" && part !== ".");
+	if (parts.length === 0) return undefined;
+	const first = parts[0]!;
+	if (/^[A-Za-z]$/u.test(first)) return undefined;
+	if (driveMount(parts, 0, ctx) || directMountRoot(parts, 0, ctx)) return undefined;
+	if (STANDARD_WINDOWS_POSIX_ROOT_DIRS.has(first.toLowerCase())) return undefined;
+	return "the shell's POSIX mount mapping for this Windows path cannot be verified";
 }
 
 /** Translate MSYS, Cygwin and WSL drive mounts on a Windows host. */
@@ -989,6 +1118,8 @@ function checkGlob(operand: Expansion, cwd: string, state: State, ctx: Context):
 function checkOperand(operand: Expansion, state: State, ctx: Context): string | undefined {
 	if (ctx.linksMayChange) return "a preceding link operation may redirect the deletion";
 	if (operand.text === undefined) return "its target cannot be worked out before the command runs";
+	const unverified = posixMappingProblem(operand.text, ctx);
+	if (unverified) return unverified;
 	const text = toHostPath(operand.text, ctx);
 	if (ctx.windows && /^\/(?!\/)/u.test(text)) return "the shell's POSIX root cannot be mapped to a Windows drive";
 	const absolute = ctx.pathApi.isAbsolute(text);
@@ -1294,6 +1425,33 @@ function stdinScripts(simple: Simple, state: State, ctx: Context): string[] | un
 	return undefined;
 }
 
+function accountHomeForUser(user: string | undefined, ctx: Context): string | undefined {
+	const target = user ?? "root";
+	if (ctx.windows) return undefined;
+	try {
+		const info = os.userInfo();
+		if (target === info.username || target === String(info.uid)) return ctx.accountHome;
+	} catch {
+		// Fall through to the local account database.
+	}
+	for (const passwdPath of ["/etc/passwd", "/private/etc/passwd"]) {
+		try {
+			const content = fs.readFileSync(passwdPath, "utf8");
+			for (const line of content.split(/\r?\n/u)) {
+				const fields = line.split(":");
+				if (fields.length < 6) continue;
+				const [name, , uid, , , home] = fields;
+				const byUid = /^#?\d+$/u.test(target) && uid === target.replace(/^#/u, "");
+				if (name !== target && !byUid) continue;
+				return home && ctx.pathApi.isAbsolute(home) ? ctx.pathApi.resolve(home) : undefined;
+			}
+		} catch {
+			// Try the next account database path.
+		}
+	}
+	return undefined;
+}
+
 /** Keep command-local assignments separate from the shell expanding argv. */
 function unwrapWords(
 	words: Word[],
@@ -1341,6 +1499,9 @@ function unwrapWords(
 			if (child === state) child = cloneState(state);
 			child.vars.set("HOME", [unknown()]);
 		}
+		let sudoLogin = false;
+		let sudoUser: string | undefined;
+		let sudoChdir = false;
 		wrapped = true;
 		index += 1;
 		const withArgument = OPTIONS_WITH_ARGUMENT[name];
@@ -1349,6 +1510,24 @@ function unwrapWords(
 			if (option === undefined || !option.startsWith("-") || option === "-") break;
 			index += 1;
 			if (option === "--") break;
+			if (name === "sudo") {
+				if (option === "-u" || option === "--user") {
+					sudoUser = textOf(words[index++], state, ctx);
+					continue;
+				}
+				if (option.startsWith("--user=")) {
+					sudoUser = option.slice("--user=".length);
+					continue;
+				}
+				if (option.startsWith("-u") && !option.startsWith("--") && option.length > 2) {
+					sudoUser = option.slice(2);
+					continue;
+				}
+				if (option === "-i" || option === "--login") {
+					sudoLogin = true;
+					continue;
+				}
+			}
 			if (name === "time") {
 				if (/^(?:-[apqvV]*[fo]|--format|--output)$/u.test(option)) index += 1;
 				else if (
@@ -1369,6 +1548,7 @@ function unwrapWords(
 					option === shortDir || option === "--chdir"
 						? textOf(words[index++], state, ctx)
 						: option.slice(option.startsWith(shortDir) ? 2 : "--chdir=".length);
+				if (name === "sudo") sudoChdir = true;
 				chdirs.push(name === "sudo" && dir?.startsWith("~") ? undefined : dir);
 				continue;
 			}
@@ -1379,16 +1559,176 @@ function unwrapWords(
 					: /^-[^-]*S./u.test(option)
 						? option.slice(option.indexOf("S") + 1)
 						: undefined;
-				const script =
-					inline ?? (index < words.length ? expandWord(words[index++]!, state, ctx)[0]?.script : undefined);
+				const operand = index < words.length ? expandWord(words[index++]!, state, ctx) : [];
+				const script = inline ?? (operand.length === 1 ? operand[0]?.script : undefined);
 				return { words: [], chdirs, child, splitString: { script: script ?? UNKNOWN, rest: words.slice(index) } };
 			}
 			if (withArgument?.has(option)) index += 1;
+		}
+		// sudo -i/--login starts the command in the target user's home directory.
+		if (name === "sudo" && sudoLogin) {
+			const home = sudoChdir ? undefined : accountHomeForUser(sudoUser, ctx);
+			chdirs.push(home);
 		}
 		// `timeout DURATION command ...`
 		if (name === "timeout") index += 1;
 	}
 	return { words: words.slice(index), chdirs, child };
+}
+
+const ENV_SPLIT_ESCAPES: Record<string, string> = {
+	n: "\n",
+	t: "\t",
+	r: "\r",
+	f: "\f",
+	v: "\v",
+	"\\": "\\",
+	'"': '"',
+	"'": "'",
+	"#": "#",
+};
+
+function splitStringVariable(name: string, state: State): { text: string } | { unknown: true } {
+	const assigned = state.vars.get(name);
+	if (assigned === null) return { text: "" };
+	if (assigned !== undefined) {
+		if (assigned.length !== 1 || assigned[0]!.text === undefined) return { unknown: true };
+		return { text: assigned[0]!.text };
+	}
+	const value = state.env[name];
+	return value === undefined ? { text: "" } : { text: value };
+}
+
+/**
+ * Tokenize GNU `env -S` input. Unlike shell source, `env` splits its argument
+ * itself: only its documented escapes and ${NAME} expansion apply, and the
+ * resulting tokens are an argv rather than shell words.
+ */
+function splitEnvString(source: string, state: State): string[] | string {
+	const tokens: string[] = [];
+	let token = "";
+	let started = false;
+	let quote: "single" | "double" | undefined;
+	const finish = () => {
+		if (started) {
+			tokens.push(token);
+			token = "";
+			started = false;
+		}
+	};
+	const append = (text: string) => {
+		token += text;
+		started = true;
+	};
+	let index = 0;
+	while (index < source.length) {
+		const char = source[index]!;
+		if (char === UNKNOWN) return "the env -S split string cannot be checked";
+		if (quote === "single") {
+			if (char === "'") {
+				quote = undefined;
+				index += 1;
+				continue;
+			}
+			append(char);
+			index += 1;
+			continue;
+		}
+		if (quote === "double") {
+			if (char === '"') {
+				quote = undefined;
+				index += 1;
+				continue;
+			}
+		} else {
+			if (/\s/u.test(char)) {
+				finish();
+				index += 1;
+				continue;
+			}
+			if (char === "'") {
+				quote = "single";
+				started = true;
+				index += 1;
+				continue;
+			}
+			if (char === '"') {
+				quote = "double";
+				started = true;
+				index += 1;
+				continue;
+			}
+			if (char === "#" && !started) {
+				while (index < source.length && source[index] !== "\n") index += 1;
+				continue;
+			}
+		}
+		if (char === "\\") {
+			const next = source[index + 1];
+			if (next === undefined) return "an env -S escape is incomplete";
+			if (next === "_") {
+				finish();
+				index += 2;
+				continue;
+			}
+			if (next === "c") {
+				index = source.length;
+				break;
+			}
+			const escaped = ENV_SPLIT_ESCAPES[next];
+			if (escaped === undefined) return `an env -S escape (\\${next}) cannot be interpreted`;
+			append(escaped);
+			index += 2;
+			continue;
+		}
+		if (char === "$") {
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal shell variable expansion syntax under test
+			if (source[index + 1] !== "{") return "env -S only supports ${NAME} expansion";
+			const close = source.indexOf("}", index + 2);
+			if (close === -1) return "an env -S variable expansion is not terminated";
+			const name = source.slice(index + 2, close);
+			if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(name)) return "an env -S variable expansion cannot be interpreted";
+			const value = splitStringVariable(name, state);
+			if ("unknown" in value) return "an env -S variable expansion cannot be checked";
+			append(value.text);
+			index = close + 1;
+			continue;
+		}
+		append(char);
+		index += 1;
+	}
+	if (quote) return "an env -S quote is not terminated";
+	finish();
+	return tokens;
+}
+
+function envSplitWord(text: string): Word {
+	if (text === "~" || text.startsWith("~/")) {
+		const rest = text.slice(1);
+		return {
+			parts: rest === "" ? [{ kind: "tilde" }] : [{ kind: "tilde" }, { kind: "text", text: rest, quoted: true }],
+		};
+	}
+	return { parts: [{ kind: "text", text, quoted: false }] };
+}
+
+function envSplitRestWords(rest: Word[], state: State, ctx: Context): Word[] | undefined {
+	const words: Word[] = [];
+	for (const word of rest) {
+		for (const expansion of expandWord(word, state, ctx)) {
+			if (expansion.text === undefined || expansion.globbed) return undefined;
+			words.push({ parts: [{ kind: "text", text: expansion.text, quoted: true }] });
+		}
+	}
+	return words;
+}
+
+function hasActiveBashEnv(state: State): boolean {
+	const assigned = state.vars.get("BASH_ENV");
+	if (assigned === null) return false;
+	if (assigned !== undefined) return assigned.some(value => value.text === undefined || value.text !== "");
+	const value = state.env.BASH_ENV;
+	return value !== undefined && value !== "";
 }
 
 /** Joins words into the script `eval` or `env -S` would run, once per expansion. */
@@ -1566,11 +1906,17 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 	}
 	if (unwrapped.splitString) {
 		const { script, rest } = unwrapped.splitString;
-		return checkNested(
-			scriptsOf(rest, state, ctx).map(tail => script + tail),
+		if (depth >= MAX_DEPTH) return refusal("the command is nested too deeply to check");
+		const tokens = splitEnvString(script, unwrapped.child);
+		if (typeof tokens === "string") return refusal(tokens);
+		const restWords = envSplitRestWords(rest, state, ctx);
+		if (!restWords) return refusal("the env -S arguments cannot be checked");
+		const argv = [...tokens.map(envSplitWord), ...restWords];
+		return checkSimple(
+			{ command: { ...simple.command, words: argv }, previous: simple.previous },
 			unwrapped.child,
 			ctx,
-			depth,
+			depth + 1,
 		);
 	}
 	const [name, ...args] = unwrapped.words;
@@ -1654,6 +2000,16 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 			if (simple.previous && (!scripts || scripts.some(script => script.includes(UNKNOWN)))) {
 				return refusal("the shell pipeline input cannot be checked");
 			}
+		}
+		if (base === "bash" && hasActiveBashEnv(nestedState)) {
+			const scopedCtx: Context = {
+				...ctx,
+				unmodeledScope: ctx.unmodeledScope ?? "BASH_ENV startup files can redefine deletion commands",
+			};
+			const problem = checkNested(scripts ?? [], nestedState, scopedCtx, depth);
+			ctx.linksMayChange ||= scopedCtx.linksMayChange;
+			ctx.requiresFreshShell ||= scopedCtx.requiresFreshShell;
+			return problem;
 		}
 		return checkNested(scripts ?? [], nestedState, ctx, depth);
 	}
@@ -1846,6 +2202,11 @@ function changeDirectory(simple: Simple, program: string, args: Word[], state: S
 	const next = new Set<string>();
 	for (const target of targets) {
 		if (!target.text || target.text === "-" || target.globbed) {
+			state.cwdUnknown = true;
+			return;
+		}
+		const unverified = posixMappingProblem(target.text, ctx);
+		if (unverified) {
 			state.cwdUnknown = true;
 			return;
 		}
@@ -2196,7 +2557,10 @@ export function checkRecursiveDeletion(
 	};
 	if (windows) {
 		const posixRoot = windowsPosixRoot(options.shell);
-		if (posixRoot) ctx.posixRoot = canonical(pathApi.resolve(posixRoot), ctx).at(-1) ?? pathApi.resolve(posixRoot);
+		if (posixRoot) {
+			ctx.posixRoot = canonical(pathApi.resolve(posixRoot), ctx).at(-1) ?? pathApi.resolve(posixRoot);
+			ctx.posixMounts = loadWindowsPosixMounts(ctx.posixRoot, path.win32);
+		}
 	}
 	if (options.shell && !SHELLS.has(executable(options.shell, ctx))) {
 		ctx.unmodeledScope = "recursive deletion cannot be checked for the configured shell";
@@ -2233,6 +2597,9 @@ export function checkRecursiveDeletion(
 	// profile can still assign shell-local state such as CDPATH before the
 	// command runs. The unmodeled scope above keeps recursive deletions refused.
 	if (options.loginShell) state.vars.set("CDPATH", [unknown()]);
+	if (hasActiveBashEnv(state)) {
+		ctx.unmodeledScope ??= "BASH_ENV startup files can redefine deletion commands";
+	}
 	// The marker stands only for unknown text the guard itself inserts.
 	// PTY paths may execute the raw command; also check the executor's prefixed form.
 	const scripts = options.prefix ? [command, `${options.prefix} ${command}`] : [command];

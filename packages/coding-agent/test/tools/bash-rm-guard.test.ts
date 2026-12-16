@@ -203,6 +203,16 @@ describe("BashTool recursive deletion guard", () => {
 			await expect(tool.startMonitorJob({ command: `rm -rf "${fakeHome}"`, env })).rejects.toThrow(
 				"recursive deletion refused",
 			);
+			// An explicit per-call BASH_ENV reaches a nested bash interpreter and can redefine rm.
+			await expect(
+				tool.startMonitorJob({
+					command: "bash -c 'rm -rf ./build'",
+					env: { HOME: scratch, BASH_ENV: path.join(scratch, "bash-env") },
+				}),
+			).rejects.toThrow("recursive deletion refused");
+			await expect(
+				tool.startMonitorJob({ command: "bash -c 'rm -rf ./build'", env: { HOME: scratch } }),
+			).resolves.toMatchObject({ jobId: "stub-job" });
 		} finally {
 			if (previousHome === undefined) delete process.env.HOME;
 			else process.env.HOME = previousHome;

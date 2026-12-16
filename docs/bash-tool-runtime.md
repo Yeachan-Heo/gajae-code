@@ -112,7 +112,9 @@ Preflight replays `shopt` pathname-expansion options such as `nocaseglob` and `g
 
 At each call, executor loads settings shell config (`shell`, `env`, optional `prefix`).
 
-If selected shell includes `bash`, it attempts `getOrCreateSnapshot()`:
+BashTool call execution paths pass `disableShellSnapshot: true`, so they skip `getOrCreateSnapshot()` and do not load a snapshot capturing user aliases, functions, and options from rc.
+
+Other `executeBash()` callers that leave snapshots enabled (such as user-initiated bang (`!`) shell commands) still attempt `getOrCreateSnapshot()` when the selected shell includes `bash`:
 
 - snapshot captures aliases/functions/options from user rc,
 - snapshot creation is best-effort,
