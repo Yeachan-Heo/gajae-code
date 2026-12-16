@@ -3,6 +3,8 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { AsyncJobManager } from "../src/async";
+import { bashShellSupervisorArgv } from "../src/exec/bash-shell-guardian";
+import { isolatedShellWorkerArgv } from "../src/exec/isolated-shell";
 import { BashTool } from "../src/tools/bash";
 import {
 	confinedShellContainer,
@@ -11,9 +13,40 @@ import {
 	removeStaleConfinedShellContainers,
 	sandboxedShellCommand,
 } from "../src/tools/confine-sandbox";
+import { confineWalkWorkerArgv } from "../src/tools/confine-walk";
 import { createSteerHarness, ptyTurnContext } from "./helpers/steer-fold-harness";
 
 describe("--confine shell sandbox", () => {
+	it("starts source-run helpers without loading a .env from the session root", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "confine-dotenv-"));
+		try {
+			await Bun.write(path.join(root, ".env"), "GJC_CONFINE_DOTENV_PROBE=loaded\n");
+			for (const argv of [confineWalkWorkerArgv(), isolatedShellWorkerArgv(), bashShellSupervisorArgv()]) {
+				expect(argv[0]).toBe(process.execPath);
+				expect(argv[1]).toBe("--no-env-file");
+				expect(argv[2]?.endsWith(".ts")).toBe(true);
+			}
+			// The flag the helpers rely on keeps Bun from loading the root's .env.
+			const probe = Bun.spawnSync(
+				[
+					process.execPath,
+					"--no-env-file",
+					"-e",
+					"process.stdout.write(process.env.GJC_CONFINE_DOTENV_PROBE ?? 'absent')",
+				],
+				{ cwd: root, env: { PATH: process.env.PATH ?? "" } },
+			);
+			expect(probe.stdout.toString()).toBe("absent");
+			const loaded = Bun.spawnSync(
+				[process.execPath, "-e", "process.stdout.write(process.env.GJC_CONFINE_DOTENV_PROBE ?? 'absent')"],
+				{ cwd: root, env: { PATH: process.env.PATH ?? "" } },
+			);
+			expect(loaded.stdout.toString()).toBe("loaded");
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
 	it("removes container parents of dead processes only", async () => {
 		const tmpdir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-containers-"));
 		try {

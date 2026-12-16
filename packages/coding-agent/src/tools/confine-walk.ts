@@ -25,10 +25,17 @@ import {
 
 const STDERR_LIMIT = 8 * 1024;
 
-function workerArgv(): string[] {
+/**
+ * The walk worker's command line. A source-run worker is a Bun program started from
+ * the session root, and Bun would load a `.env` the confined model wrote there before
+ * the worker applies its sandbox (it can name the natives addon to load, for one), so
+ * the source entry is started with `--no-env-file`. The compiled binary never
+ * autoloads `.env`.
+ */
+export function confineWalkWorkerArgv(): string[] {
 	return isCompiledBinary()
 		? [process.execPath, CONFINE_WALK_WORKER_ARG]
-		: [process.execPath, path.join(import.meta.dir, "confine-walk-worker-entry.ts")];
+		: [process.execPath, "--no-env-file", path.join(import.meta.dir, "confine-walk-worker-entry.ts")];
 }
 
 function abortError(signal: AbortSignal): Error {
@@ -50,7 +57,7 @@ async function runWalk(
 		const operation = request.op === "directory" ? "directory listing" : request.op;
 		throw new Error(`Confined ${operation} is unavailable on this platform: a process sandbox is required`);
 	}
-	const proc = Bun.spawn(workerArgv(), {
+	const proc = Bun.spawn(confineWalkWorkerArgv(), {
 		stdin: new Blob([JSON.stringify(request)]),
 		stdout: "pipe",
 		stderr: "pipe",

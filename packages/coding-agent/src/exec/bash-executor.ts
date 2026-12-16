@@ -694,7 +694,9 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		const runOptions: ShellRunOptions = {
 			command: finalCommand,
 			cwd: commandCwd,
-			env: commandEnv,
+			// A sandboxed command carries its environment inside the command line
+			// (`env -i`); the unsandboxed launcher gets none of the caller's variables.
+			env: options?.sandboxRoot ? NON_INTERACTIVE_ENV : commandEnv,
 			// The native shell imports the host process environment before
 			// `sessionEnv`, and where it runs in-process (Windows) that environment
 			// holds the autoloaded project `.env`. Shadow project hook variables per

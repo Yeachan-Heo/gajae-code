@@ -395,10 +395,15 @@ export function createDarwinAncestryTracker(
 	}
 }
 
-function supervisorArgv(): string[] {
+/**
+ * The supervisor's command line. Like the runtime it starts, a source-run supervisor
+ * must not reload a cwd `.env` that may have changed since this environment was
+ * sanitized; the compiled binary never autoloads `.env`.
+ */
+export function bashShellSupervisorArgv(): string[] {
 	return isCompiledBinary()
 		? [process.execPath, BASH_SHELL_SUPERVISOR_ARG]
-		: [process.execPath, path.join(import.meta.dir, "bash-shell-supervisor-entry.ts")];
+		: [process.execPath, "--no-env-file", path.join(import.meta.dir, "bash-shell-supervisor-entry.ts")];
 }
 
 /**
@@ -531,7 +536,7 @@ export async function runBashShellGuardian(): Promise<void> {
 		await fs.rm(ownershipFilePath, { force: true });
 		throw new Error("Process session lookup is unavailable.");
 	}
-	const [executable, ...args] = supervisorArgv();
+	const [executable, ...args] = bashShellSupervisorArgv();
 	const supervisor = childProcess.spawn(executable!, args, {
 		detached: process.platform !== "win32",
 		// This process reloaded the project `.env` on startup; keep project hook
