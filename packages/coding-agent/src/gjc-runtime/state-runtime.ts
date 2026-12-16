@@ -94,6 +94,7 @@ import {
 	physicalPathIdentity,
 	readExistingStateForMutation,
 	readWorkflowTransactionJournal,
+	reserveWorkflowRunDirectory,
 	type StateWriterAuditContext,
 	softDelete,
 	updateWorkflowTransactionJournal,
@@ -2033,14 +2034,8 @@ export async function reserveRalplanRunDirectory(
 	allowExisting: boolean,
 ): Promise<void> {
 	assertSafePathComponent(runId, "ralplan run-id");
-	const root = path.join(sessionPlansDir(cwd, sessionId), "ralplan");
-	await fs.mkdir(root, { recursive: true });
-	const runDir = path.join(root, runId);
-	try {
-		await fs.mkdir(runDir);
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-		if (allowExisting && (await fs.lstat(runDir)).isDirectory()) return;
+	const runDir = path.join(sessionPlansDir(cwd, sessionId), "ralplan", runId);
+	if (!(await reserveWorkflowRunDirectory(runDir, allowExisting))) {
 		throw new StateCommandError(2, `cannot reselect historical Ralplan run ${runId}; use a fresh run ID`);
 	}
 }
