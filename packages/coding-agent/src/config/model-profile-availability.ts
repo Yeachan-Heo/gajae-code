@@ -152,7 +152,10 @@ export async function resolveModelProfileAvailability(
 			if (proxyProvider === undefined || !proxyAuthenticated) return { available: false };
 		}
 		const bindings = resolveProfileBindings(profile);
-		const availableModels = context.registry.getAvailable(context.credentialSessionId);
+		const availableModels = context.registry.getAvailable(
+			context.credentialSessionId,
+			context.credentials ? { passive: true } : undefined,
+		);
 		const resolutionRegistry = {
 			...context.registry,
 			getAvailable: () => availableModels,

@@ -387,6 +387,14 @@ import {
 	type SkillWarning,
 } from "../extensibility/skills";
 import { expandSlashCommand, type FileSlashCommand } from "../extensibility/slash-commands";
+import { isAuditBoundaryMessage, RECOVERED_AUDIT_CONTEXT } from "../fresh-audit/compaction";
+import {
+	auditShareAppended,
+	bindAuditTurn,
+	isPendingAudit,
+	pendingAuditForCompaction,
+	preserveAuditContext,
+} from "../fresh-audit/continue";
 import { FRESH_AUDIT_RESTART_MESSAGE_TYPE } from "../fresh-audit/evidence";
 import { isRestartSeedMessage } from "../fresh-audit/seed-provenance";
 import {
@@ -3541,6 +3549,7 @@ interface SessionRecapSnapshot extends SessionRecapTurn {
 
 /** Delivery options of {@link AgentSession.sendCustomMessage}. */
 interface SendCustomMessageOptions {
+	[auditShareAppended]?: (id: string | undefined) => void;
 	skillWait?: SkillSelectionWait;
 	expectedPromptHandle?: string;
 	triggerTurn?: boolean;
@@ -6492,8 +6501,17 @@ export class AgentSession {
 		}
 		return true;
 	}
-	/**
-	 * Allocate a FRESH prompt attempt/lineage for an allowed owned-completion
+	#discardClosedTurnSuccessors(): void {
+		// Check before advancing the epoch, while the aborted turn's fence is
+		// still visible. External context and authorized job completions survive.
+		if (this.#pendingNextTurnMessages.length > 0 && this.#isTurnContinuationBlocked()) {
+			this.#pendingNextTurnMessages = this.#pendingNextTurnMessages.filter(
+				entry => entry.origin !== "turn" || ownedCompletionResumeAction(entry.message as never) !== "ordinary",
+			);
+		}
+	}
+
+	/** Allocate a FRESH prompt attempt/lineage for an allowed owned-completion
 	 * delivery (corrected turn semantics). The new turn gets a new attempt epoch
 	 * and an opaque lineage id; it never reuses the aborted attempt's epoch and
 	 * is not a retry/TTSR/steering/successor of the aborted turn. The caller
@@ -17717,8 +17735,9 @@ export class AgentSession {
 		return { hindsightRecall, hindsightState };
 	}
 
-	/** Main startup calls this exactly once, after a strict open returned `kind: "opened"`. */
+	/** Continue a strict startup resume or the explicitly selected, persisted audit turn. */
 	async continuePersistedHistory(): Promise<void> {
+		const audit = pendingAuditForCompaction(this);
 		this.#assertTranscriptAcceptsTurn();
 		this.#assertExternalSessionIngress();
 		this.#assertRecoveryHydrationPromoted();
@@ -17747,6 +17766,10 @@ export class AgentSession {
 		let hindsightRecall: string | undefined;
 		let continuationSdkRunToken: string | undefined;
 		try {
+			// The share is already in history. Only check current size: replaying the
+			// previous assistant's maintenance can independently schedule a retry.
+			if (audit)
+				await this.#checkEstimatedContextBeforePrompt(this.#pendingNextTurnMessages.map(entry => entry.message));
 			// Race the entire preparation (volatile context, hindsight) against the preflight signal.
 			// If abort occurs during preparation, the signal is checked before Agent.continue.
 			const preparedState = await this.#awaitPromptPreflight(
@@ -17764,9 +17787,26 @@ export class AgentSession {
 			// A queued microtask can abort after the helper's final check but before
 			// this continuation resumes. Keep this check adjacent to run admission.
 			this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
-			await this.agent.continue({
+			if (audit) {
+				this.#assertTranscriptAcceptsTurn();
+				if (!pendingAuditForCompaction(this) || this.agent.state.isStreaming || this.#livePromptsInFlight() > 1)
+					throw promptPreflightCancelledError();
+				this.#discardClosedTurnSuccessors();
+				this.#resumeFromOwnedCompletion();
+				this.#resetRetryReplaySafety();
+				bindAuditTurn(this);
+			}
+			// The audit is already persisted. Only the queued context is new input.
+			const count = audit ? this.#pendingNextTurnMessages.length : 0;
+			const context: AgentMessage[] = [];
+			if (count) this.#appendEligibleRootContext(context, count);
+			const options = {
 				...this.#managedFallbackPromptOptions(),
 				onRunAccepted: (handle: AttemptRunHandle) => {
+					// An explicit review is a new root. Startup resumes and same-turn
+					// overflow retries must not replenish the recovery budget.
+					if (audit) this.#overflowMaintenanceAttempts = 0;
+					if (count) this.#consumeRootContext(count);
 					continuationSdkRunToken = this.#activeSdkRunToken;
 					this.#acceptSdkAttemptRun(
 						handle,
@@ -17777,7 +17817,9 @@ export class AgentSession {
 					);
 					if (hindsightRecall) hindsightState?.markRecallSnippetInjected(hindsightRecall);
 				},
-			});
+			};
+			if (context.length) await this.agent.prompt(context, options);
+			else await this.agent.continue(options);
 			if (continuationSdkRunToken === undefined) await this.#waitForPostPromptRecovery();
 		} catch (error) {
 			if (isPromptPreflightCancelledError(error)) {
@@ -20175,24 +20217,7 @@ export class AgentSession {
 		// session being handed off.
 		this.#assertNoHandoffTransition();
 		const inFlightPrompt = this.#beginInFlight();
-		// Discard hidden next-turn successors queued by a PREVIOUS turn that a
-		// terminal abort closed. This must run BEFORE the admission bump below:
-		// once the new root turn advances the epoch, the fence lookup can no
-		// longer find the aborted turn's scope, and the pending messages would
-		// otherwise be injected into this new prompt (review thread P2).
-		if (this.#pendingNextTurnMessages.length > 0 && this.#isTurnContinuationBlocked()) {
-			// Discard only TURN-origin hidden successors of the fenced attempt;
-			// external/background next-turn context (extension triggers,
-			// autoresearch) must survive (review thread P2). AUTHORIZED
-			// owned-completion envelopes are preserved too: a monitor
-			// notification queued via the deferred path (default origin "turn")
-			// is an authorized completion from work left running by a PRIOR
-			// scope:"turn" abort and must still reach followUp/prompt (review
-			// thread P1).
-			this.#pendingNextTurnMessages = this.#pendingNextTurnMessages.filter(
-				entry => entry.origin !== "turn" || ownedCompletionResumeAction(entry.message as never) !== "ordinary",
-			);
-		}
+		this.#discardClosedTurnSuccessors();
 		// NEW ROOT TURN: advance the attempt epoch before minting the lineage so
 		// consecutive non-aborted turns never share (lineageIdHash, epoch). A
 		// terminal abort of turn B must never capture turn A's left-running
@@ -20273,9 +20298,24 @@ export class AgentSession {
 			}
 
 			// Check if we need to compact before sending (catches aborted responses)
+			const suppressAuditContext =
+				isAuditBoundaryMessage(message) ||
+				(options?.prependMessages?.some(isAuditBoundaryMessage) ?? false) ||
+				this.#pendingNextTurnMessages.some(entry => isAuditBoundaryMessage(entry.message));
 			const lastAssistant = this.#findLastAssistantMessage();
 			if (lastAssistant && !options?.skipCompactionCheck) {
-				if ((await this.#checkCompaction(lastAssistant, false)) === "aborted") {
+				if (
+					(await this.#checkCompaction(
+						lastAssistant,
+						false,
+						undefined,
+						undefined,
+						undefined,
+						undefined,
+						false,
+						suppressAuditContext,
+					)) === "aborted"
+				) {
 					throw promptPreflightCancelledError();
 				}
 			}
@@ -20520,10 +20560,7 @@ export class AgentSession {
 				// abort must be dropped (and fresh ones allocate a fresh lineage)
 				// even though the deferred queueing path never ran the classifier
 				// (review thread P1).
-				for (const entry of this.#pendingNextTurnMessages.slice(0, pendingNextTurnMessageCount)) {
-					if (ownedCompletionResumeAction(entry.message as never) === "drop") continue;
-					messages.push(entry.message);
-				}
+				this.#appendEligibleRootContext(messages, pendingNextTurnMessageCount);
 				messages.push(...fileMentionMessages);
 				if (hindsightRecall) {
 					// Recall is provider-only context for this request. It must precede
@@ -20623,17 +20660,7 @@ export class AgentSession {
 						recallMarked = true;
 						this.getHindsightSessionState()?.markRecallSnippetInjected(hindsightRecall);
 					}
-					if (pendingNextTurnMessageCount > 0) {
-						// The captured prefix is consumed here whether its entries were
-						// injected or dropped. Settle every owned envelope at this
-						// consumption boundary; the helper retains registrations whose
-						// jobs are still running, while non-persistent monitor jobs
-						// already cancelled after delivery cannot produce another
-						// settlement (review thread P2).
-						const consumedPrefix = this.#pendingNextTurnMessages.slice(0, pendingNextTurnMessageCount);
-						this.#settleDeliveredOwnedRegistrations(consumedPrefix.map(entry => entry.message));
-						this.#pendingNextTurnMessages.splice(0, pendingNextTurnMessageCount);
-					}
+					if (pendingNextTurnMessageCount > 0) this.#consumeRootContext(pendingNextTurnMessageCount);
 					if (this.#cancelAndSubmitInProgress) this.#cancelAndSubmitPendingNextTurnDrained = true;
 				},
 			};
@@ -21488,6 +21515,19 @@ export class AgentSession {
 		this.#cancelAndSubmitAbortOutcomeProviderForTests = provider;
 	}
 
+	#appendEligibleRootContext(messages: AgentMessage[], count: number): void {
+		for (const entry of this.#pendingNextTurnMessages.slice(0, count)) {
+			if (ownedCompletionResumeAction(entry.message as never) !== "drop") messages.push(entry.message);
+		}
+	}
+
+	// Only an accepted root consumes the captured prefix. Settle delivered and
+	// denied envelopes alike; registrations for running jobs stay live.
+	#consumeRootContext(count: number): void {
+		const prefix = this.#pendingNextTurnMessages.splice(0, count);
+		this.#settleDeliveredOwnedRegistrations(prefix.map(entry => entry.message));
+	}
+
 	#queueHiddenNextTurnMessage(
 		message: CustomMessage,
 		triggerTurn: boolean,
@@ -22020,7 +22060,7 @@ export class AgentSession {
 				return;
 			}
 			this.agent.appendMessage(appMessage);
-			await this.#appendCustomMessageEntry(
+			const entryId = await this.#appendCustomMessageEntry(
 				message.customType,
 				message.content,
 				message.display,
@@ -22029,6 +22069,7 @@ export class AgentSession {
 				getSessionMessageObservationId(appMessage),
 				this.#explicitUserSkillMessages.has(appMessage),
 			);
+			options[auditShareAppended]?.(entryId);
 
 			return;
 		}
@@ -23149,6 +23190,19 @@ export class AgentSession {
 		return snapshot.activeSkills.some(entry => !isWorkflowContinuationInert(entry.skill, entry.phase));
 	}
 
+	// A live selection keeps the original instruction. Reopen restores only
+	// advisory data, never the live selection or its turn admission.
+	#buildMaintenanceMessages(): AgentMessage[] {
+		const { messages } = this.buildDisplaySessionContext();
+		const review = pendingAuditForCompaction(this);
+		if (review && !messages.some(message => isPendingAudit(this, message))) {
+			const recovered = messages[1];
+			if (recovered?.role === "custom" && recovered.customType === RECOVERED_AUDIT_CONTEXT) messages[1] = review;
+			else messages.push(review);
+		}
+		return messages;
+	}
+
 	async #applyCompactionPostAppend(
 		compactionEntryId: string,
 		firstKeptEntryId: string,
@@ -23157,8 +23211,7 @@ export class AgentSession {
 		this.#assertRecoveryPublicationSafe();
 		const eviction = this.sessionManager.evictCompactedContent(firstKeptEntryId, compactionEntryId);
 		if (eviction.evictedEntries > 0) await this.sessionManager.rewriteEntries();
-		const sessionContext = this.buildDisplaySessionContext();
-		this.agent.replaceMessages(sessionContext.messages, {
+		this.agent.replaceMessages(this.#buildMaintenanceMessages(), {
 			historyRewrite: { reason: "compaction", preserveSeededPrefix: true },
 		});
 		// Compaction can evict a previously injected goal/plan-mode-context copy from
@@ -28677,8 +28730,7 @@ export class AgentSession {
 				...reminderResult.changed,
 			]);
 			await this.sessionManager.rewriteEntries();
-			const sessionContext = this.buildDisplaySessionContext();
-			this.agent.replaceMessages(sessionContext.messages, {
+			this.agent.replaceMessages(this.#buildMaintenanceMessages(), {
 				historyRewrite: { reason: "tool-output-prune", preserveSeededPrefix: true },
 			});
 			this.#contextUsageCache = undefined;
@@ -29035,6 +29087,7 @@ export class AgentSession {
 				if (compactionAbortController.signal.aborted) {
 					throw new CompactionCancelledError();
 				}
+				preserveData = preserveAuditContext(this, pathEntries, preserveData);
 				const compactionEntryId = compactionManager.appendCompaction(
 					summary,
 					shortSummary,
@@ -29579,6 +29632,8 @@ export class AgentSession {
 		sdkOwnership?: SdkContinuationOwnership,
 		/** The ended run carries remote input; a continuation keeps it, with or without an SDK token. */
 		remoteInput = false,
+		/** An unrelated incoming user root must not carry a prior audit into the new cut. */
+		suppressAuditContext = false,
 	): Promise<boolean | "aborted"> {
 		// Safety stops are terminal and must not trigger context maintenance.
 		if (
@@ -29675,6 +29730,7 @@ export class AgentSession {
 					signal: ownershipSignal,
 					sdkOwnership,
 					remoteInput,
+					suppressAuditContext,
 				});
 				if (status.kind === "aborted" && status.source !== "hook") return "aborted";
 				return "continuationScheduled" in status && status.continuationScheduled === true;
@@ -29735,6 +29791,7 @@ export class AgentSession {
 					signal: ownershipSignal,
 					sdkOwnership,
 					remoteInput,
+					suppressAuditContext,
 				});
 				if (status.kind === "aborted" && status.source !== "hook") return "aborted";
 			}
@@ -29961,7 +30018,10 @@ export class AgentSession {
 			await this.#prePromptContextCheckPromise;
 		}
 
-		const checkPromise = this.#checkEstimatedContextBeforePromptOnce(pendingMessages);
+		const checkPromise = this.#checkEstimatedContextBeforePromptOnce(
+			pendingMessages,
+			pendingMessages.some(isAuditBoundaryMessage),
+		);
 		this.#prePromptContextCheckPromise = checkPromise;
 		try {
 			await checkPromise;
@@ -30018,7 +30078,10 @@ export class AgentSession {
 		};
 	}
 
-	async #checkEstimatedContextBeforePromptOnce(pendingMessages: readonly AgentMessage[]): Promise<void> {
+	async #checkEstimatedContextBeforePromptOnce(
+		pendingMessages: readonly AgentMessage[],
+		suppressAuditContext: boolean,
+	): Promise<void> {
 		const model = this.model;
 		if (!model) return;
 		const contextWindow = model.contextWindow ?? 0;
@@ -30032,6 +30095,7 @@ export class AgentSession {
 				continueAfterMaintenance: false,
 				deferHandoffMaintenance: false,
 				force: true,
+				suppressAuditContext,
 			});
 			if (status.kind === "aborted" && status.source !== "hook") throw promptPreflightCancelledError();
 			return;
@@ -30072,6 +30136,7 @@ export class AgentSession {
 			const status = await this.#runAutoCompaction("threshold", false, false, {
 				continueAfterMaintenance: false,
 				deferHandoffMaintenance: false,
+				suppressAuditContext,
 			});
 			if (status.kind === "aborted" && status.source !== "hook") throw promptPreflightCancelledError();
 		}
@@ -31500,6 +31565,8 @@ export class AgentSession {
 			sdkOwnership?: SdkContinuationOwnership;
 			/** The run being maintained carries remote input; its auto-continuation keeps it. */
 			remoteInput?: boolean;
+			/** Suppress fresh-audit carry-forward for an unrelated incoming user root. */
+			suppressAuditContext?: boolean;
 		},
 	): Promise<AutoCompactionTerminalStatus> {
 		if (this.#isDisposed || this.#sessionAdmissionClosing) return Promise.resolve({ kind: "skipped" });
@@ -31522,6 +31589,8 @@ export class AgentSession {
 			resourceRunId?: string;
 			sdkOwnership?: SdkContinuationOwnership;
 			remoteInput?: boolean;
+			/** Suppress fresh-audit carry-forward for an unrelated incoming user root. */
+			suppressAuditContext?: boolean;
 		},
 	): Promise<AutoCompactionTerminalStatus> {
 		const compactionSettings = this.settings.getGroup("compaction");
@@ -31537,7 +31606,9 @@ export class AgentSession {
 		// threshold crossing — treat it as a benign skip like maintenance being off.
 		// A session_before_compact hook can still serve context-full maintenance
 		// without a model call, so it keeps the session eligible.
-		const handoffSelected = compactionSettings.strategy === "handoff" && reason !== "overflow";
+		// "Continue here" owns the current transcript until the first response.
+		const handoffSelected =
+			compactionSettings.strategy === "handoff" && reason !== "overflow" && !pendingAuditForCompaction(this);
 		const maintenanceModel = this.#getMaintenanceModel();
 		const reachableModels =
 			handoffSelected && maintenanceModel ? [maintenanceModel] : this.#getCompactionModelCandidates();
@@ -31565,13 +31636,7 @@ export class AgentSession {
 			return { kind: "failed", errorMessage };
 		}
 		const generation = this.#promptGeneration;
-		if (
-			options?.deferHandoffMaintenance !== false &&
-			!deferred &&
-			reason !== "overflow" &&
-			reason !== "idle" &&
-			compactionSettings.strategy === "handoff"
-		) {
+		if (options?.deferHandoffMaintenance !== false && !deferred && reason !== "idle" && handoffSelected) {
 			this.#schedulePostPromptTask(
 				async signal => {
 					await Promise.resolve();
@@ -31583,8 +31648,7 @@ export class AgentSession {
 			return { kind: "skipped" };
 		}
 
-		let action: "context-full" | "handoff" =
-			compactionSettings.strategy === "handoff" && reason !== "overflow" ? "handoff" : "context-full";
+		let action: "context-full" | "handoff" = handoffSelected ? "handoff" : "context-full";
 		const continueAfterMaintenance = options?.continueAfterMaintenance !== false;
 		let ownsAutoCompactionTransition = false;
 		const acquireAutoCompactionTransition = (): boolean => {
@@ -31629,7 +31693,7 @@ export class AgentSession {
 				trackWorkflowRecoveryProgress: true,
 			});
 
-			if (compactionSettings.strategy === "handoff" && reason !== "overflow") {
+			if (handoffSelected) {
 				await compactionStateSnapshotPromise;
 				if (autoCompactionSignal.aborted || this.#isDisposed || this.#promptGeneration !== generation) {
 					return await emitAborted();
@@ -32102,6 +32166,7 @@ export class AgentSession {
 				return { kind: "aborted", source: "signal" };
 			}
 
+			preserveData = preserveAuditContext(this, pathEntries, preserveData, options?.suppressAuditContext === true);
 			const compactionEntryId = compactionManager.appendCompaction(
 				summary,
 				shortSummary,

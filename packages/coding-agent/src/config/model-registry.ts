@@ -2258,6 +2258,8 @@ interface StagedConfigApiKey {
 	// also track whether the key came from config, runtime registration, or both.
 	readonly configSourced?: boolean;
 	readonly runtimeSourced?: boolean;
+	/** A literal models.yml apiKey remains applicable even when a runtime env overlay goes away. */
+	readonly staticLiteral?: boolean;
 }
 
 interface StagedAuthStorageState {
@@ -2699,6 +2701,7 @@ export class ModelRegistry {
 			envSourced,
 			configSourced: source === "config" || previous?.configSourced === true,
 			runtimeSourced: source === "runtime" || previous?.runtimeSourced === true,
+			staticLiteral: source === "config" ? !envSourced : previous?.staticLiteral === true,
 		});
 		this.authStorage.setConfigApiKey(provider, apiKey, {
 			envSourced,
@@ -7292,13 +7295,18 @@ export class ModelRegistry {
 		model: Model<Api>,
 		disabledProviders?: ReadonlySet<string>,
 		credentialSessionId?: string,
+		passiveEnvironment = false,
 	): boolean {
 		const disabled = disabledProviders ?? getDisabledProviderIdsFromSettings(this.#settings);
-		return (
-			!disabled.has(model.provider) &&
-			(this.#keylessProviders.has(model.provider) ||
-				this.authStorage.hasAuth(model.provider, credentialSessionId, { owner: this.#authStorageConfigOwner }))
-		);
+		if (disabled.has(model.provider)) return false;
+		if (this.#keylessProviders.has(model.provider)) return true;
+		const configOverridePresent = passiveEnvironment
+			? this.#passiveConfigOverridePresence(model.provider)
+			: undefined;
+		return this.authStorage.hasAuth(model.provider, credentialSessionId, {
+			owner: this.#authStorageConfigOwner,
+			...(configOverridePresent !== undefined ? { configOverridePresent } : {}),
+		});
 	}
 	/** Per-query precomputed variant filter inputs; plan fields are authoritative when provided. */
 	#buildCanonicalVariantFilterPlan(options: CanonicalModelQueryOptions | undefined): {
@@ -7736,18 +7744,24 @@ export class ModelRegistry {
 	 * serve a model reports its own error when the model is used.
 	 * Without a credential session, project-scoped Google OAuth discoveries are omitted.
 	 */
-	getAvailable(credentialSessionId?: string): Model<Api>[] {
-		this.#synchronizeEnvironmentCredentials();
+	getAvailable(credentialSessionId?: string, options?: { passive?: boolean }): Model<Api>[] {
+		const passive = options?.passive === true;
+		if (!passive) this.#synchronizeEnvironmentCredentials();
 		const disabledProviders = getDisabledProviderIdsFromSettings(this.#settings);
 		const disabledProviderKey = [...disabledProviders].sort().join("\u0000");
-		const envFingerprint = envAvailabilityFingerprint(this.#configuredApiKeyEnvNames);
+		const availabilityEnvNames = new Set(this.#configuredApiKeyEnvNames);
+		for (const name of this.#runtimeProviderApiKeyEnvNames.values()) availabilityEnvNames.add(name);
+		for (const name of this.#customProviderApiKeyEnvNames.values()) availabilityEnvNames.add(name);
+		const envFingerprint = envAvailabilityFingerprint(availabilityEnvNames);
 		const cacheKey = credentialSessionId ?? "";
 		const cached = this.#availableModelsCache.get(cacheKey);
 		if (cached?.disabledProviders === disabledProviderKey && cached.envFingerprint === envFingerprint) {
 			return cached.models;
 		}
 		const catalog = this.#getCredentialScopedCatalog(credentialSessionId);
-		const models = catalog.filter(model => this.#isModelAvailable(model, disabledProviders, credentialSessionId));
+		const models = catalog.filter(model =>
+			this.#isModelAvailable(model, disabledProviders, credentialSessionId, passive),
+		);
 		this.#availableModelsCache.set(cacheKey, {
 			models,
 			disabledProviders: disabledProviderKey,
@@ -7792,6 +7806,21 @@ export class ModelRegistry {
 			if (this.#runtimeProviderCredentialInstalled.has(provider)) continue;
 			this.#refreshRotatingConfigApiKey(provider, true);
 		}
+	}
+
+	/**
+	 * Live override presence for a passive read. An env-backed override follows the
+	 * current environment without installing or removing anything, while a static
+	 * literal models.yml key stays applicable when a runtime env overlay disappears.
+	 */
+	#passiveConfigOverridePresence(provider: string): boolean | undefined {
+		if (this.authStorage.hasAnyCredentialPin(provider)) return undefined;
+		const envName = this.#runtimeProviderApiKeys.has(provider)
+			? this.#runtimeProviderApiKeyEnvNames.get(provider)
+			: this.#customProviderApiKeyEnvNames.get(provider);
+		if (!envName) return undefined;
+		if ($rotatingCredentialEnv(envName) !== undefined) return true;
+		return this.#ownedConfigApiKeys.get(resolveOAuthStorageProvider(provider))?.staticLiteral === true;
 	}
 
 	#hasFreshOrStaticModelEvidence(model: Model<Api>): boolean {
@@ -8268,15 +8297,11 @@ export class ModelRegistry {
 	): boolean {
 		// Profile reads must observe rotation without installing or removing an override.
 		if (!destination) this.#refreshRotatingConfigApiKey(provider);
-		const envName = this.#runtimeProviderApiKeys.has(provider)
-			? this.#runtimeProviderApiKeyEnvNames.get(provider)
-			: this.#customProviderApiKeyEnvNames.get(provider);
+		const configOverridePresent = destination ? this.#passiveConfigOverridePresence(provider) : undefined;
 		return this.authStorage.hasUsableAuth(provider, {
 			owner: this.#authStorageConfigOwner,
 			sessionId,
-			...(destination && envName && !this.authStorage.hasAnyCredentialPin(provider)
-				? { configOverridePresent: $rotatingCredentialEnv(envName) !== undefined }
-				: {}),
+			...(configOverridePresent !== undefined ? { configOverridePresent } : {}),
 			...(destination ? { baseUrl: destination.baseUrl } : {}),
 		});
 	}
