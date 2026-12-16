@@ -2721,34 +2721,36 @@ describe("ralplan review lane budget", () => {
 });
 
 describe("Ralplan stage publication identity", () => {
-	it.each([
-		"architect",
-		"critic",
-	])("accepts the parallel %s receipt selected before the peer publishes", async stage => {
-		const root = await tempDir();
-		const run = "parallel-review";
-		expect((await writeRalplanArtifact(root, run, "planner", 1, "Draft")).status).toBe(0);
-		const peer = stage === "architect" ? "critic" : "architect";
-		const lock = stateWriter.withWorkflowStateLock;
-		let locks = 0;
-		const race = spyOn(stateWriter, "withWorkflowStateLock").mockImplementation(async (file, fn, options) => {
-			if (file === ralplanStatePath(root) && ++locks === 2) {
-				race.mockRestore();
-				const first = await writeRalplanArtifact(root, run, peer, 1, peer);
-				expect(first.status, first.stderr).toBe(0);
+	for (const setup of [["planner"], ["planner", "intent"], ["planner", "intent", "revision"]]) {
+		it.each(["architect", "critic"])(`accepts the parallel %s receipt after ${setup.join("/")}`, async stage => {
+			const root = await tempDir();
+			const run = "parallel-review";
+			for (const step of setup) {
+				const written = await writeRalplanArtifact(root, run, step, 1, step);
+				expect(written.status, written.stderr).toBe(0);
 			}
-			return lock(file, fn, options);
+			const peer = stage === "architect" ? "critic" : "architect";
+			const lock = stateWriter.withWorkflowStateLock;
+			let locks = 0;
+			const race = spyOn(stateWriter, "withWorkflowStateLock").mockImplementation(async (file, fn, options) => {
+				if (file === ralplanStatePath(root) && ++locks === 2) {
+					race.mockRestore();
+					const first = await writeRalplanArtifact(root, run, peer, 1, peer);
+					expect(first.status, first.stderr).toBe(0);
+				}
+				return lock(file, fn, options);
+			});
+			try {
+				const last = await writeRalplanArtifact(root, run, stage, 1, stage);
+				expect(last.status, last.stderr).toBe(0);
+				expect(locks).toBe(2);
+				const rows = (await fs.readFile(ralplanPlanPath(root, run, "index.jsonl"), "utf8")).trim().split("\n");
+				expect(rows.map(row => JSON.parse(row).stage)).toEqual([...setup, peer, stage]);
+			} finally {
+				race.mockRestore();
+			}
 		});
-		try {
-			const last = await writeRalplanArtifact(root, run, stage, 1, stage);
-			expect(last.status, last.stderr).toBe(0);
-			expect(locks).toBe(2);
-			const rows = (await fs.readFile(ralplanPlanPath(root, run, "index.jsonl"), "utf8")).trim().split("\n");
-			expect(rows.map(row => JSON.parse(row).stage)).toEqual(["planner", peer, stage]);
-		} finally {
-			race.mockRestore();
-		}
-	});
+	}
 
 	it.each([
 		"planner",

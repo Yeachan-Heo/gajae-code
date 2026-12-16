@@ -986,7 +986,9 @@ function matchesArtifactRunSelection(state: Record<string, unknown>, captured: A
 // Architect and Critic select the same run before either publishes. Only the
 // complementary lane's immediate transition may advance that selection.
 function publishedParallelReview(state: Record<string, unknown>, resolved: ResolvedArtifactArgs): boolean {
-	if (resolved.stageN !== 1 || resolved.selection.phase !== "planner") return false;
+	// The intent check or a revision can be the last persisted stage before fan-out.
+	// Bind to the selected generation, not the name of that preceding stage.
+	if (resolved.stageN !== 1) return false;
 	const peer = resolved.stage === "architect" ? "critic" : resolved.stage === "critic" ? "architect" : undefined;
 	const { selection } = resolved;
 	const proof = state.stage_projection_from as Record<string, unknown> | undefined;
