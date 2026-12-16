@@ -1268,7 +1268,7 @@ describe("genuine workflow gate transport terminalization", () => {
 		let finished = false;
 		const mutation = (
 			operation === "clear"
-				? f.call("command.run", { sessionId: dto.id, text: "/clear" })
+				? f.call("command.run", { sessionId: dto.id, text: "/clear", confirm: true })
 				: f.call("session.delete", { sessionId: dto.id })
 		).then(result => {
 			finished = true;

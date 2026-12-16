@@ -544,7 +544,16 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 			cursor: 4,
 		});
 		await h.call("preferences.get", { sessionId: h.source.id });
-		await h.call("command.run", { sessionId: h.source.id, text: "/clear" });
+		const clear = { sessionId: h.source.id, text: "/clear" };
+		await expect(h.call("command.run", clear)).rejects.toThrow("explicit confirmation");
+		await expect(h.call("command.run", { ...clear, confirm: "true" })).rejects.toThrow("explicit confirmation");
+		await expect(h.call("prompt", clear)).rejects.toThrow("explicit confirmation");
+		await expect(h.call("prompt", { ...clear, confirm: true })).rejects.toThrow("Unknown attachment input field");
+		await expect(h.call("command.run", { ...clear, text: "/clear extra", confirm: true })).rejects.toThrow(
+			"explicit confirmation",
+		);
+		expect(h.sdk.sessionLifecycle.generation).toBe(generation);
+		await h.call("command.run", { ...clear, confirm: true });
 		expect(h.sdk.sessionLifecycle.generation).toBeGreaterThan(generation);
 		const current = h.sdk.sessionLifecycle.generation;
 		const completions = await h.call<{ items: Array<{ text: string }> }>("composer.complete", {

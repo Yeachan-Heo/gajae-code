@@ -4531,7 +4531,14 @@ export class DesktopHost {
 				},
 			];
 		if (method === "command.run")
-			return this.#command(this.#metadata(params), requiredString(params, "text"), request.id, arrival);
+			return this.#command(
+				this.#metadata(params),
+				requiredString(params, "text"),
+				request.id,
+				arrival,
+				false,
+				params.confirm === true,
+			);
 		if (method === "history.get") {
 			const target = this.#metadata(params);
 			if (!this.#writable(target)) return this.#dispatchReadOnly(request, target);
@@ -5912,11 +5919,18 @@ export class DesktopHost {
 		requestId: string,
 		arrival: number,
 		alreadyBegun = false,
+		confirmClear = false,
 	): Promise<DesktopCommandResult> {
+		const name = text.trimStart().replace(/^\/+/, "").split(/\s+/, 1)[0]?.toLowerCase() ?? "";
+		// Composer /clear creates a separate conversation. Never reinterpret a raw prompt
+		// as consent to replace this conversation's context (SDK control C47).
+		if (name === "clear" && (!confirmClear || !/^\/clear$/i.test(text.trim())))
+			throw new Error(
+				"Clearing this conversation requires explicit confirmation. Start a new conversation instead to keep its context.",
+			);
 		const live = await this.#open(metadata);
 		if (!this.#writable(metadata)) throw this.#notWritable(metadata);
 		await this.#awaitStartup(live);
-		const name = text.trimStart().replace(/^\/+/, "").split(/\s+/, 1)[0]?.toLowerCase() ?? "";
 		if (/^\s*\/btw(?:\s|$)/i.test(text)) {
 			const question = text
 				.trimStart()

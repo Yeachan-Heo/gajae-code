@@ -431,7 +431,7 @@ describe("desktop operator public SDK transport", () => {
 				{ method: "prompt", params: { sessionId, text: "must-not-queue", deliverAs: "followUp" } },
 				{ method: "model.set", params: { sessionId, modelId: `${provider}/next` } },
 				{ method: "session.fork", params: { sessionId } },
-				{ method: "command.run", params: { sessionId, text: "/clear" } },
+				{ method: "command.run", params: { sessionId, text: "/clear", confirm: true } },
 				{ method: "operator.execute", params: { sessionId, text: "! printf 'concurrent-not-admitted\\n'" } },
 			] satisfies Array<{ method: DesktopRequest["method"]; params: Record<string, unknown> }>) {
 				const response = await f.response(request.method, request.params);

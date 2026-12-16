@@ -895,7 +895,9 @@ describe("desktop service public SDK transport", () => {
 		expect(foreignControl).not.toHaveBeenCalled();
 		expect(f.counters()).toEqual(before);
 		const generation = f.first.sdk.sessionLifecycle.generation;
-		expect(await f.call<DesktopCommandResult>("command.run", { sessionId, text: "/clear" })).toMatchObject({
+		expect(
+			await f.call<DesktopCommandResult>("command.run", { sessionId, text: "/clear", confirm: true }),
+		).toMatchObject({
 			consumed: true,
 		});
 		expect(f.first.sdk.sessionLifecycle.generation).toBeGreaterThan(generation);
