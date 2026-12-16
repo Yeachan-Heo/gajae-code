@@ -199,12 +199,35 @@ function writeFailingBun(dir: string): void {
 function writeRecordingBun(dir: string): void {
 	const bunPath = path.join(dir, "bun");
 	const shim = `#!/bin/sh
-printf '%s\n' "$*" >> "\${GJC_DEV_COMMAND_LOG:?}"
-printf '%s\n' "$(pwd)" >> "\${GJC_DEV_CWD_LOG:?}"
+if [ "$1" = "pm" ] && [ "$2" = "bin" ] && [ "$3" = "-g" ]; then exit 1; fi
+printf '%s\\n' "$*" >> "\${GJC_DEV_COMMAND_LOG:?}"
+printf '%s\\n' "$(pwd)" >> "\${GJC_DEV_CWD_LOG:?}"
 case "$*" in
   "run build"|"run install:dev:bin") exit 0 ;;
   *) echo "unexpected bun command: $*" >&2; exit 98 ;;
 esac
+`;
+	fs.writeFileSync(bunPath, shim);
+	fs.chmodSync(bunPath, 0o755);
+	const gjcPath = path.join(dir, "gjc");
+	fs.writeFileSync(
+		gjcPath,
+		fakeGjcScript({ version: "0.9.0" }).replace(
+			'if [ -n "${GJC_FAKE_GJC_LOG:-}" ]; then printf \'%s\\n\' "$*" >> "$GJC_FAKE_GJC_LOG"; fi',
+			'if [ -n "${GJC_FAKE_GJC_LOG:-}" ]; then printf \'%s\\n\' "$*" >> "$GJC_FAKE_GJC_LOG"; fi',
+		),
+	);
+	fs.chmodSync(gjcPath, 0o755);
+}
+
+function writeSourceBun(dir: string, binDir: string): void {
+	const bunPath = path.join(dir, "bun");
+	const shim = `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "1.3.14"; exit 0; fi
+if [ "$1" = "pm" ] && [ "$2" = "bin" ] && [ "$3" = "-g" ]; then printf '%s\\n' "${binDir}"; exit 0; fi
+if [ "$1" = "install" ] && [ "$2" = "-g" ]; then exit 0; fi
+echo "unexpected source bun command: $*" >&2
+exit 98
 `;
 	fs.writeFileSync(bunPath, shim);
 	fs.chmodSync(bunPath, 0o755);
@@ -562,7 +585,7 @@ describe("install.sh binary-first contract", () => {
 		expect(fs.readFileSync(invocationLog, "utf8").trim().split("\n")).toContain("update update-recovery");
 	});
 
-	test("a failed post-install daemon recovery fails the installer after replacing the binary", async () => {
+	test("a failed post-install daemon recovery fails closed before publishing the binary", async () => {
 		const existingPath = path.join(sandbox.installDir, "gjc");
 		fs.writeFileSync(existingPath, EXISTING_BINARY);
 		fs.chmodSync(existingPath, 0o755);
@@ -577,7 +600,7 @@ describe("install.sh binary-first contract", () => {
 		const result = await runInstaller(["--binary"]);
 		expect(result.exitCode).not.toBe(0);
 		expect(result.stderr + result.stdout).toContain("post-update daemon recovery failed");
-		expect(fs.readFileSync(existingPath, "utf8")).toBe(payload);
+		expect(fs.readFileSync(existingPath, "utf8")).toBe(EXISTING_BINARY);
 	});
 
 	test("installed runtimes without update-recovery retire old daemon owners without running update", async () => {
@@ -632,6 +655,20 @@ describe("install.sh binary-first contract", () => {
 		const result = await runInstaller(["--channel", "nightly"]);
 		expect(result.exitCode).toBe(0);
 		expect(result.stdout).toContain(`Using version: v${nightly}`);
+	});
+
+	test("--source installs the package and runs post-install daemon recovery", async () => {
+		const sourceBinDir = path.join(sandbox.root, ".bun", "bin");
+		fs.mkdirSync(sourceBinDir, { recursive: true });
+		const invocationLog = path.join(sandbox.root, "source-gjc-invocations.log");
+		const gjcPath = path.join(sourceBinDir, "gjc");
+		fs.writeFileSync(gjcPath, fakeGjcScript({ version: VERSION }));
+		fs.chmodSync(gjcPath, 0o755);
+		writeSourceBun(sandbox.shimDir, sourceBinDir);
+
+		const result = await runInstaller(["--source"], { GJC_FAKE_GJC_LOG: invocationLog });
+		expect(result.exitCode).toBe(0);
+		expect(fs.readFileSync(invocationLog, "utf8").trim().split("\n")).toContain("update update-recovery");
 	});
 
 	test("--source without bun fails and never downloads bun", async () => {

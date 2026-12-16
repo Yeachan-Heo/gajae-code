@@ -692,11 +692,37 @@ run_post_install_recovery() {
     return 0
 }
 
+resolve_installed_gjc() {
+    bun_bin=""
+    if has_bun; then
+        bun_bin=$(bun pm bin -g 2>/dev/null || true)
+    fi
+    for candidate in \
+        "${bun_bin:+$bun_bin/gjc}" \
+        "$HOME/.bun/bin/gjc" \
+        "$(command -v gjc 2>/dev/null || true)"; do
+        if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+run_installed_recovery() {
+    installed=$(resolve_installed_gjc) ||
+        die "Installed gjc binary was not found for post-install daemon recovery."
+    if ! run_post_install_recovery "$installed"; then
+        die "Post-update daemon recovery failed for ${installed}. Run '${installed} update update-recovery' after resolving the reported problem."
+    fi
+}
+
 install_dev() {
     echo "Building and installing GJC from the current checkout..."
     cd "$DEV_REPO_ROOT" || die "--dev could not enter the GJC checkout at ${DEV_REPO_ROOT}."
     bun run build || die "--dev build failed."
     bun run install:dev:bin || die "--dev install failed."
+    run_installed_recovery
     echo ""
     echo "Installed gjc development build from checkout"
     echo "Run 'gjc' to get started!"
@@ -737,6 +763,7 @@ install_via_bun() {
     else
         bun install -g "$PACKAGE" || die "Failed to install $PACKAGE"
     fi
+    run_installed_recovery
     echo ""
     echo "Installed gjc via bun (development/source mode)"
     echo "Run 'gjc' to get started!"
@@ -791,6 +818,13 @@ install_binary() {
 
     refuse_symlinked_destination
 
+    # Retire old-generation notification daemons before publishing the new
+    # binary so an interruption after publication cannot leave a stale daemon
+    # attached to a resumed opted-out session.
+    if ! run_post_install_recovery "$DOWNLOAD_TMP"; then
+        die "post-update daemon recovery failed before publishing gjc ${EXPECTED_VERSION}. Existing install was not changed. Run '${DEST_PATH} update update-recovery' after resolving the reported problem."
+    fi
+
     if [ -e "$DEST_PATH" ]; then
         exclusive_tmp "gjc.bak"
         BACKUP_PATH="$LAST_EXCLUSIVE_TMP"
@@ -811,10 +845,6 @@ install_binary() {
     rm -f "$BACKUP_PATH"
     BACKUP_PATH=""
     release_install_lock
-
-    if ! run_post_install_recovery "$DEST_PATH"; then
-        die "Installed gjc ${EXPECTED_VERSION} to ${DEST_PATH}, but post-update daemon recovery failed. Run '${DEST_PATH} update update-recovery' after resolving the reported problem."
-    fi
 
     echo ""
     echo "Installed gjc ${EXPECTED_VERSION} to ${DEST_PATH}"

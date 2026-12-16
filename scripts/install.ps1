@@ -676,6 +676,23 @@ function Publish-Binary {
     }
 }
 
+function Resolve-InstalledGjc {
+    $bunBin = ""
+    try { $bunBin = (& bun pm bin -g 2>$null | Out-String).Trim() } catch {}
+    $candidates = @()
+    if ($bunBin) {
+        $candidates += (Join-Path $bunBin "gjc.exe")
+        $candidates += (Join-Path $bunBin "gjc")
+    }
+    $candidates += (Join-Path (Join-Path $env:USERPROFILE ".bun\bin") "gjc.exe")
+    $cmd = Get-Command gjc -ErrorAction SilentlyContinue
+    if ($cmd) { $candidates += $cmd.Source }
+    foreach ($candidate in $candidates) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate)) { return $candidate }
+    }
+    return $null
+}
+
 function Install-ViaBun {
     Write-Host "Installing from source via existing bun..."
     if ($Ref) {
@@ -735,6 +752,11 @@ function Install-ViaBun {
     }
 
     Write-Host ""
+    $installedGjc = Resolve-InstalledGjc
+    if (-not $installedGjc) {
+        throw "Installed gjc binary was not found for post-install daemon recovery."
+    }
+    Invoke-PostInstallRecovery -ExePath $installedGjc -ExpectedVersion "source"
     Write-Host "Installed gjc via bun (development/source mode)" -ForegroundColor Green
     Configure-BashShell
     Write-Host "Run 'gjc' to get started!"
@@ -759,7 +781,7 @@ function Install-Binary {
     $lockLine = "$PID $([guid]::NewGuid().ToString('N'))"
     $lockStream = Enter-InstallLock -LockFile $lockFile -LockLine $lockLine
     $OutPath = Join-Path $InstallDir "gjc.exe"
-    $DownloadTmp = Join-Path $InstallDir (".gjc.download." + [System.Guid]::NewGuid().ToString("N"))
+    $DownloadTmp = Join-Path $InstallDir (".gjc.download." + [System.Guid]::NewGuid().ToString("N") + ".exe")
     $BackupPath = Join-Path $InstallDir (".gjc.bak." + [System.Guid]::NewGuid().ToString("N"))
     $RejectedPath = Join-Path $InstallDir (".gjc.rejected." + [System.Guid]::NewGuid().ToString("N"))
     try {
@@ -787,6 +809,11 @@ function Install-Binary {
         }
 
         Assert-Checksum -Tag $Latest -AssetName $BinaryName -DownloadedPath $DownloadTmp
+
+        # Retire old-generation notification daemons before publishing the new
+        # binary so interruption after publication cannot leave a stale daemon
+        # attached to a resumed opted-out session.
+        Invoke-PostInstallRecovery -ExePath $DownloadTmp -ExpectedVersion $ExpectedVersion
 
         Publish-Binary -SourcePath $DownloadTmp -TargetPath $OutPath -BackupPath $BackupPath -RejectedPath $RejectedPath -ExpectedVersion $ExpectedVersion
 
@@ -819,7 +846,6 @@ function Install-Binary {
         # DeleteOnClose removes the lock file as the handle closes.
         $lockStream.Dispose()
     }
-    Invoke-PostInstallRecovery -ExePath $OutPath -ExpectedVersion $ExpectedVersion
 }
 
 if ($Source -and $Binary) {

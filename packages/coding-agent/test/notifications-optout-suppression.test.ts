@@ -13,7 +13,7 @@ import { createNotificationsExtension } from "../src/sdk/bus/index";
 import { NotificationSessionController } from "../src/sdk/bus/session-control";
 import type { SlackProviderClient } from "../src/sdk/bus/slack-provider";
 import { acquireDaemonOwnership, type BotApi, TelegramNotificationDaemon } from "../src/sdk/bus/telegram-daemon";
-import { NOTIFICATION_ROUTER_CAPABILITY } from "../src/sdk/host/host";
+import { NOTIFICATION_ROUTER_CAPABILITY, TOOL_ACTIVITY_CAPABILITY } from "../src/sdk/host/host";
 import { createSdkSessionRuntimeExtension } from "../src/sdk/host/session-runtime";
 import { createSdkWebSocketTransport } from "../src/sdk/host/websocket-transport";
 import { SessionRouter, type SessionRouterClient } from "../src/sdk/router";
@@ -507,6 +507,29 @@ describe("notification opt-out suppression (#8383)", () => {
 						"notification router replay",
 					);
 
+					// Legacy pre-observer daemon: no observer/positioned/router capability,
+					// only the old tool-activity protocol marker.
+					const legacyRouter = await openSocket();
+					legacyRouter.ws.send(
+						JSON.stringify({ type: "hello", protocolVersion: 3, capabilities: [TOOL_ACTIVITY_CAPABILITY] }),
+					);
+					legacyRouter.ws.send(
+						JSON.stringify({
+							type: "event_replay",
+							id: "legacy-router-replay",
+							sinceSeq: 0,
+							capabilities: [TOOL_ACTIVITY_CAPABILITY],
+						}),
+					);
+					await waitFor(
+						() =>
+							legacyRouter.frames.some(
+								frame => frame.type === "event_replay_result" && frame.id === "legacy-router-replay",
+							),
+						4_000,
+						"legacy router replay",
+					);
+
 					const sdk = await openSocket();
 					sdk.ws.send(JSON.stringify({ type: "hello", protocolVersion: 3, capabilities: [] }));
 					sdk.ws.send(
@@ -529,6 +552,11 @@ describe("notification opt-out suppression (#8383)", () => {
 						() => router.frames.some(frame => frame.type === "notifications_revoked"),
 						4_000,
 						"live router revocation notice",
+					);
+					await waitFor(
+						() => legacyRouter.frames.some(frame => frame.type === "notifications_revoked"),
+						4_000,
+						"live legacy router revocation notice",
 					);
 					expect(controller.query(ctx).running).toBe(false);
 					await index.refresh();
@@ -565,6 +593,32 @@ describe("notification opt-out suppression (#8383)", () => {
 					);
 					expect(blockedReplay?.events).toEqual([]);
 
+					const reattachedLegacyRouter = await openSocket();
+					reattachedLegacyRouter.ws.send(
+						JSON.stringify({ type: "hello", protocolVersion: 3, capabilities: [TOOL_ACTIVITY_CAPABILITY] }),
+					);
+					reattachedLegacyRouter.ws.send(
+						JSON.stringify({
+							type: "event_replay",
+							id: "legacy-router-replay-after-failure",
+							sinceSeq: 0,
+							capabilities: [TOOL_ACTIVITY_CAPABILITY],
+						}),
+					);
+					await waitFor(
+						() =>
+							reattachedLegacyRouter.frames.some(
+								frame =>
+									frame.type === "event_replay_result" && frame.id === "legacy-router-replay-after-failure",
+							),
+						4_000,
+						"gated legacy router replay after failed opt-out",
+					);
+					const blockedLegacyReplay = reattachedLegacyRouter.frames.find(
+						frame => frame.type === "event_replay_result" && frame.id === "legacy-router-replay-after-failure",
+					);
+					expect(blockedLegacyReplay?.events).toEqual([]);
+
 					router.frames.length = 0;
 					sdk.frames.length = 0;
 					reattachedRouter.frames.length = 0;
@@ -591,6 +645,8 @@ describe("notification opt-out suppression (#8383)", () => {
 					};
 					expect(router.frames.filter(leaksForbiddenFrame)).toEqual([]);
 					expect(reattachedRouter.frames.filter(leaksForbiddenFrame)).toEqual([]);
+					expect(legacyRouter.frames.filter(leaksForbiddenFrame)).toEqual([]);
+					expect(reattachedLegacyRouter.frames.filter(leaksForbiddenFrame)).toEqual([]);
 				} finally {
 					appendSpy.mockRestore();
 					await handlers.get("session_shutdown")?.({ type: "session_shutdown" }, ctx);

@@ -116,6 +116,7 @@ import {
 	type SessionIndexEvent,
 } from "../broker/session-index";
 import {
+	CLIENT_PING_PONG_CAPABILITY,
 	canDeliverSdkEvent,
 	createSdkSurfaceFactory,
 	masterAttestationForEffectiveHost,
@@ -126,6 +127,7 @@ import {
 	type SessionSdkHost,
 	SessionSdkSessionRuntime,
 	shouldHostSdk,
+	TOOL_ACTIVITY_CAPABILITY,
 	TURN_STREAM_CAPABILITY,
 	TURN_STREAM_COMPACT_CAPABILITY,
 	verifyMasterCapabilityFrame,
@@ -241,9 +243,11 @@ import {
 import { NotificationSessionController, type NotificationSessionRuntime } from "./session-control";
 import type { SlackConversation } from "./slack-conversation";
 import {
+	ASK_CONTROLS_CAPABILITY,
 	ASK_SELECTED_ACK_CAPABILITY,
 	type EnsureDaemonResult,
 	ensureTelegramDaemonRunningDetailed,
+	LEGACY_TOOL_ACTIVITY_CAPABILITY,
 } from "./telegram-daemon";
 
 export type {
@@ -259,7 +263,7 @@ export {
 
 export type NotificationInboundAdmission =
 	| { outcome: "accept" }
-	| { outcome: "drop"; reason: "inbound_fenced" | "policy_suspended" }
+	| { outcome: "drop"; reason: "inbound_fenced" | "policy_suspended" | "consent_revoked" }
 	| { outcome: "defer"; reason: "policy_suspended" };
 
 /** Exact production admission decision for daemon-originated session inbound. */
@@ -268,8 +272,10 @@ export function notificationInboundAdmission(input: {
 	policySuspended: boolean;
 	notificationOrigin: boolean;
 	controlCommand: boolean;
+	consentRevoked?: boolean;
 }): NotificationInboundAdmission {
 	if (input.inboundFenced) return { outcome: "drop", reason: "inbound_fenced" };
+	if (input.consentRevoked === true) return { outcome: "drop", reason: "consent_revoked" };
 	if (input.policySuspended && input.notificationOrigin) {
 		// Valid control commands are not dropped: they are deferred while policy is
 		// provisional and executed on activate. A terminal `dropped` ack would
@@ -5571,7 +5577,16 @@ export function createNotificationsExtension(
 			return (
 				capabilities.has(NOTIFICATION_ROUTER_CAPABILITY) ||
 				capabilities.has(SESSION_HOST_OBSERVER_CAPABILITY) ||
-				capabilities.has(POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY)
+				capabilities.has(POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY) ||
+				// Older/pre-observer notification daemons predate the observer and router
+				// capabilities but still identify themselves through the daemon protocol
+				// capabilities (tool activity, ping-pong, ask controls, ephemeral turns).
+				capabilities.has(TOOL_ACTIVITY_CAPABILITY) ||
+				capabilities.has(LEGACY_TOOL_ACTIVITY_CAPABILITY) ||
+				capabilities.has(CLIENT_PING_PONG_CAPABILITY) ||
+				capabilities.has(ASK_CONTROLS_CAPABILITY) ||
+				capabilities.has(ASK_SELECTED_ACK_CAPABILITY) ||
+				capabilities.has("ephemeral_turn_v1")
 			);
 		};
 		const notificationRouterDeliveryBlocked = (connectionId: string): boolean =>
@@ -9287,9 +9302,9 @@ export function createNotificationsExtension(
 			if (wasRevoked) return;
 			const notice = JSON.stringify({ type: "notifications_revoked", sessionId: id });
 			for (const connectionId of initializedRuntime.notificationRouterConnections()) {
-				// Legacy pre-capability adapters are fenced by the host-side delivery gate;
-				// the notice is only for routers that understand the notification protocol.
-				if (!liveHostCapabilities(connectionId)?.has(NOTIFICATION_ROUTER_CAPABILITY)) continue;
+				// Notify every adapter, including legacy pre-capability routers that may
+				// still be attached; the host delivery and inbound gates revoke them even
+				// if they ignore the notice.
 				try {
 					sendSerializedSdkFrame(connectionId, notice);
 				} catch {
@@ -9388,7 +9403,7 @@ export function createNotificationsExtension(
 			connectionId: string,
 			inbound: { sessionId: string; updateId?: number },
 			state: "accepted" | "rejected" | "dropped",
-			reason?: "inbound_fenced" | "policy_suspended" | "invalid_input" | "injection_failed",
+			reason?: "inbound_fenced" | "policy_suspended" | "consent_revoked" | "invalid_input" | "injection_failed",
 		): void => {
 			if (typeof inbound.updateId !== "number") return;
 			try {
@@ -9771,6 +9786,7 @@ export function createNotificationsExtension(
 					policySuspended: runtime?.policySuspended ?? false,
 					notificationOrigin: notificationOrigin ?? false,
 					controlCommand: inbound.kind === "control_command",
+					consentRevoked: initializedRuntime.notificationDeliveryRevoked,
 				});
 				if (admission.outcome === "drop" && admission.reason === "inbound_fenced") {
 					sendInboundAck(inbound.connectionId, inbound, "dropped", admission.reason);
@@ -9811,9 +9827,11 @@ export function createNotificationsExtension(
 				if (admission.outcome === "drop") {
 					sendInboundAck(authenticatedInbound.connectionId, authenticatedInbound, "dropped", admission.reason);
 					logger.warn(
-						`notifications: inbound ${inbound.kind} dropped: notification policy is suspended (updateId=${String(
-							(inbound as { updateId?: unknown }).updateId ?? "none",
-						)})`,
+						`notifications: inbound ${inbound.kind} dropped: ${
+							admission.reason === "consent_revoked"
+								? "notification consent is revoked"
+								: "notification policy is suspended"
+						} (updateId=${String((inbound as { updateId?: unknown }).updateId ?? "none")})`,
 					);
 					return;
 				}

@@ -1953,6 +1953,13 @@ export function hasManagedNotifySetup(settings: Settings): boolean {
 	return managedNotifyDaemonKinds(settings).length > 0;
 }
 
+function configuredNotificationDaemonKinds(settings: Settings): NotificationProvider[] {
+	const config = getNotificationConfig(settings);
+	return (["telegram", "discord", "slack"] as const).filter(
+		provider => resolveNotificationProvider(config, provider).configured,
+	);
+}
+
 function managedNotifyDaemonKinds(settings: Settings): NotificationProvider[] {
 	const config = getNotificationConfig(settings);
 	return (["telegram", "discord", "slack"] as const).filter(provider => {
@@ -1962,7 +1969,11 @@ function managedNotifyDaemonKinds(settings: Settings): NotificationProvider[] {
 }
 
 async function stopManagedDaemon(settings: Settings): Promise<void> {
-	const kinds = managedNotifyDaemonKinds(settings);
+	// Retire every configured daemon, including quarantined or disabled setups:
+	// a stale pre-capability daemon must not survive an upgrade just because its
+	// provider is no longer desired.
+	const kinds = configuredNotificationDaemonKinds(settings);
+	if (kinds.length === 0) return;
 	let failed = false;
 	await runDaemonCommand(
 		{ action: "stop", kinds, all: false, json: false, force: true },
@@ -1978,6 +1989,7 @@ async function stopManagedDaemon(settings: Settings): Promise<void> {
 
 async function restartManagedDaemon(settings: Settings): Promise<void> {
 	const kinds = managedNotifyDaemonKinds(settings);
+	if (kinds.length === 0) return;
 	let failed = false;
 	await runDaemonCommand(
 		{ action: "restart", kinds, all: false, json: false, force: false, allowDisabledNoop: true },
@@ -2012,13 +2024,22 @@ async function runLegacyPostUpdateRecovery(
 	managedKinds: LegacyRecoveryDaemonKinds,
 ): Promise<void> {
 	const kinds = await managedKinds();
-	if (kinds.length === 0) return;
-	for (const [name, argv] of [
-		["daemon stop --force", [runtimePath, "daemon", "stop", ...kinds, "--force"]],
-		["daemon reload", [runtimePath, "daemon", "reload", ...kinds]],
-		["notify recovery", [runtimePath, "notify", "recovery"]],
-	] as const) {
-		const exitCode = await spawn([...argv]);
+	// Legacy installs may have stale daemons with no current managed setup
+	// (absent or quarantined config). Always retire every daemon kind and clear
+	// stale locks instead of returning early.
+	const steps: readonly [string, string[]][] =
+		kinds.length === 0
+			? [
+					["daemon stop --force", [runtimePath, "daemon", "stop", "--all", "--force"]],
+					["notify recovery", [runtimePath, "notify", "recovery"]],
+				]
+			: [
+					["daemon stop --force", [runtimePath, "daemon", "stop", ...kinds, "--force"]],
+					["daemon reload", [runtimePath, "daemon", "reload", ...kinds]],
+					["notify recovery", [runtimePath, "notify", "recovery"]],
+				];
+	for (const [name, argv] of steps) {
+		const exitCode = await spawn(argv);
 		if (exitCode !== 0) throw new Error(`legacy post-update ${name} exited ${exitCode}`);
 	}
 }
@@ -2045,12 +2066,14 @@ export async function runManagedNotifyRecovery(
 	deps: Pick<UpdateCommandDependencies, "settings" | "stopDaemon" | "restartDaemon" | "recoverNotifications">,
 ): Promise<void> {
 	const settings = await (deps.settings ?? (() => Settings.init()))();
-	if (!hasManagedNotifySetup(settings)) return;
-	const stages: readonly [string, (settings: Settings) => Promise<void>][] = [
+	// Always retire stale daemons and recover dead locks; only restart daemons
+	// that still have a complete, unquarantined managed setup.
+	const restartManaged = hasManagedNotifySetup(settings);
+	const stages: [string, (settings: Settings) => Promise<void>][] = [
 		["daemon stop --force", deps.stopDaemon ?? stopManagedDaemon],
-		["daemon restart", deps.restartDaemon ?? restartManagedDaemon],
-		["notify recovery", deps.recoverNotifications ?? recoverManagedNotifications],
 	];
+	if (restartManaged) stages.push(["daemon restart", deps.restartDaemon ?? restartManagedDaemon]);
+	stages.push(["notify recovery", deps.recoverNotifications ?? recoverManagedNotifications]);
 	for (const [name, run] of stages) {
 		try {
 			await run(settings);

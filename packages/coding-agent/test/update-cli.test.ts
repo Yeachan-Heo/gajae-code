@@ -1748,7 +1748,7 @@ describe("update-cli managed notification recovery", () => {
 		expect(settingsCalls).toBe(0);
 	});
 
-	it("runs the verified runtime for an unconfigured install but performs no lifecycle operations", async () => {
+	it("retires stale daemons and recovers state even when no managed notification setup exists", async () => {
 		const calls: string[] = [];
 		await runUpdateCommand(
 			{ force: false, check: false },
@@ -1773,7 +1773,24 @@ describe("update-cli managed notification recovery", () => {
 				},
 			},
 		);
-		expect(calls).toEqual([]);
+		expect(calls).toEqual(["stop", "recovery"]);
+	});
+
+	it("stops quarantined or disabled configured daemons without restarting them", async () => {
+		const calls: string[] = [];
+		await runManagedNotifyRecovery({
+			settings: async () => configuredSettings({ "notifications.telegram.enabled": false }),
+			stopDaemon: async () => {
+				calls.push("stop");
+			},
+			restartDaemon: async () => {
+				calls.push("restart");
+			},
+			recoverNotifications: async () => {
+				calls.push("recovery");
+			},
+		});
+		expect(calls).toEqual(["stop", "recovery"]);
 	});
 });
 
