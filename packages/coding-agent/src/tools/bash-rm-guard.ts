@@ -193,7 +193,6 @@ const OPTIONS_WITH_ARGUMENT: Record<string, Set<string>> = {
 	nice: new Set(["-n"]),
 	ionice: new Set(["-c", "-n", "-p", "-P", "-u"]),
 	stdbuf: new Set(["-i", "-o", "-e"]),
-	env: new Set(["-u", "-C"]),
 	timeout: new Set(["-k", "-s"]),
 	find: new Set(["-D"]),
 };
@@ -1382,6 +1381,11 @@ function executable(program: string, ctx: Context): string {
 	return ctx.windows ? base.toLowerCase().replace(/\.exe$/u, "") : base;
 }
 
+/** A command word with an unquoted glob is expanded by the shell before dispatch. */
+function commandWordGlobbed(word: Word | undefined, state: State, ctx: Context): boolean {
+	return word ? expandWord(word, state, ctx).some(expansion => expansion.globbed) : false;
+}
+
 function refusal(problem: string): string {
 	return `Blocked: recursive deletion refused because ${problem}. Write the path out, or delete a specific subdirectory instead.`;
 }
@@ -1564,7 +1568,13 @@ function findDeleteOperands(args: Word[], state: State, ctx: Context): Expansion
 		if (action.splitString || action.chdirs.length) return [unknown()];
 		const [program, ...rest] = action.words;
 		const name = textOf(program, state, ctx);
-		if (name === undefined || SHELLS.has(executable(name, ctx)) || name === "{}") return [unknown()];
+		if (
+			name === undefined ||
+			commandWordGlobbed(program, state, ctx) ||
+			SHELLS.has(executable(name, ctx)) ||
+			name === "{}"
+		)
+			return [unknown()];
 		if (executable(name, ctx) !== "rm") continue;
 		const operands = recursiveRmOperands(rest, state, ctx);
 		if (!operands) continue;
@@ -1615,7 +1625,7 @@ function findActionsMayChangeLinks(args: Word[], state: State, baseState: State,
 		if (action.error || action.splitString || action.chdirs.length) return true;
 		const [program, ...rest] = action.words;
 		const name = program ? textOf(program, state, ctx) : undefined;
-		if (!name) return true;
+		if (!name || commandWordGlobbed(program, state, ctx)) return true;
 		const base = executable(name, ctx);
 		if (SHELLS.has(base)) return true;
 		const actionState = overlayStateDelta(baseState, action.child, state);
@@ -1929,56 +1939,108 @@ function unwrapWords(
 				}
 				continue;
 			}
-			const shortDir = name === "sudo" ? "-D" : "-C";
-			if (
-				(name === "env" || name === "sudo") &&
-				(option.startsWith(shortDir) || option === "--chdir" || option.startsWith("--chdir="))
-			) {
-				const dir =
-					option === shortDir || option === "--chdir"
-						? textOf(words[index++], state, ctx)
-						: option.slice(option.startsWith(shortDir) ? 2 : "--chdir=".length);
-				if (name === "sudo") sudoChdir = true;
-				chdirs.push(name === "sudo" && dir?.startsWith("~") ? undefined : dir);
-				continue;
-			}
-			if (name === "env") {
-				let unsetName: string | undefined;
-				if (option === "-u" || option === "--unset") {
-					if (index >= words.length)
-						return { words: [], chdirs, child, error: "env unset variable cannot be checked" };
-					unsetName = textOf(words[index++]!, state, ctx);
-				} else if (option.startsWith("--unset=")) {
-					unsetName = option.slice("--unset=".length);
-				} else if (option.startsWith("-u") && !option.startsWith("--") && option.length > 2) {
-					unsetName = option.slice(2);
-				}
-				if (option === "-u" || option === "--unset" || unsetName !== undefined) {
-					if (!unsetName || !/^[A-Za-z_][A-Za-z0-9_]*$/u.test(unsetName)) {
-						return { words: [], chdirs, child, error: "env unset variable cannot be checked" };
-					}
-					if (child === state) child = cloneState(state);
-					child.vars.set(canonicalEnvironmentKey(unsetName, ctx), null);
+			if (name === "sudo") {
+				const shortDir = "-D";
+				if (option.startsWith(shortDir) || option === "--chdir" || option.startsWith("--chdir=")) {
+					const dir =
+						option === shortDir || option === "--chdir"
+							? textOf(words[index++], state, ctx)
+							: option.slice(option.startsWith(shortDir) ? 2 : "--chdir=".length);
+					sudoChdir = true;
+					chdirs.push(dir?.startsWith("~") ? undefined : dir);
 					continue;
 				}
-				if (option === "-i" || option === "--ignore-environment") {
+			}
+			if (name === "env") {
+				const invalid = () => ({ words: [], chdirs, child, error: "env options cannot be checked" });
+				const operand = (): string | undefined => {
+					if (index >= words.length) return undefined;
+					const value = textOf(words[index], state, ctx);
+					if (value === undefined) return undefined;
+					index += 1;
+					return value;
+				};
+				const unset = (variable: string | undefined): boolean => {
+					if (!variable || !/^[A-Za-z_][A-Za-z0-9_]*$/u.test(variable)) return false;
+					if (child === state) child = cloneState(state);
+					child.vars.set(canonicalEnvironmentKey(variable, ctx), null);
+					return true;
+				};
+				const clearEnvironment = () => {
 					if (child === state) child = cloneState(state);
 					for (const key of new Set([...child.vars.keys(), ...Object.keys(child.env)])) {
 						child.vars.set(canonicalEnvironmentKey(key, ctx), null);
 					}
-					continue;
+				};
+				if (option.startsWith("--")) {
+					const equals = option.indexOf("=");
+					const optionName = equals === -1 ? option : option.slice(0, equals);
+					const attached = equals === -1 ? undefined : option.slice(equals + 1);
+					const optionValue = () => (attached !== undefined ? attached : operand());
+					if (
+						optionName === "--ignore-environment" ||
+						optionName === "--null" ||
+						optionName === "--debug" ||
+						optionName === "--list-signal-handling" ||
+						optionName === "--help" ||
+						optionName === "--version"
+					) {
+						if (attached !== undefined) return invalid();
+						if (optionName === "--ignore-environment") clearEnvironment();
+						continue;
+					}
+					if (optionName === "--unset") {
+						if (!unset(optionValue())) return invalid();
+						continue;
+					}
+					if (optionName === "--chdir") {
+						const dir = optionValue();
+						if (dir === undefined || dir === "") return invalid();
+						chdirs.push(dir);
+						continue;
+					}
+					if (optionName === "--argv0") {
+						if (optionValue() === undefined) return invalid();
+						continue;
+					}
+					if (optionName === "--split-string") {
+						const script = optionValue();
+						if (script === undefined) return invalid();
+						return { words: [], chdirs, child, splitString: { script, rest: words.slice(index) } };
+					}
+					if (
+						optionName === "--block-signal" ||
+						optionName === "--default-signal" ||
+						optionName === "--ignore-signal"
+					) {
+						continue;
+					}
+					return invalid();
 				}
-			}
-			if (name === "env" && (/^-[^-]*S/u.test(option) || option.startsWith("--split-string"))) {
-				// `env -S 'cmd args'` splits the string into the command it runs.
-				const inline = option.startsWith("--split-string=")
-					? option.slice("--split-string=".length)
-					: /^-[^-]*S./u.test(option)
-						? option.slice(option.indexOf("S") + 1)
-						: undefined;
-				const operand = index < words.length ? expandWord(words[index++]!, state, ctx) : [];
-				const script = inline ?? (operand.length === 1 ? operand[0]?.script : undefined);
-				return { words: [], chdirs, child, splitString: { script: script ?? UNKNOWN, rest: words.slice(index) } };
+				const flags = option.slice(1);
+				for (let pos = 0; pos < flags.length; pos += 1) {
+					const flag = flags[pos]!;
+					if (flag === "i") {
+						clearEnvironment();
+						continue;
+					}
+					if (flag === "0" || flag === "v") continue;
+					if (flag !== "u" && flag !== "C" && flag !== "S" && flag !== "a") return invalid();
+					const attached = flags.slice(pos + 1);
+					const flagValue = attached !== "" ? attached : operand();
+					if (flagValue === undefined) return invalid();
+					if (flag === "u") {
+						if (!unset(flagValue)) return invalid();
+					} else if (flag === "C") {
+						if (flagValue === "") return invalid();
+						chdirs.push(flagValue);
+					} else if (flag === "S") {
+						return { words: [], chdirs, child, splitString: { script: flagValue, rest: words.slice(index) } };
+					}
+					// env -a/--argv0 changes only the child's argv[0], not the executed command.
+					break;
+				}
+				continue;
 			}
 			if (withArgument?.has(option)) index += 1;
 		}
@@ -2493,7 +2555,15 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 	const program = textOf(name, state, ctx);
 	// Field splitting can supply the entire argv, not just the executable.
 	if (program === undefined || program === "") return refusal("the expanded command cannot be checked");
+	if (commandWordGlobbed(name, state, ctx)) {
+		return refusal("the command name uses a pathname expansion that cannot be checked before the command runs");
+	}
 	const base = executable(program, ctx);
+	if (base === "source" || base === ".") {
+		ctx.unmodeledScope ??= "sourced shell files can redefine deletion commands";
+		ctx.requiresFreshShell = true;
+		return undefined;
+	}
 	if (base === "alias" && args.length) return refusal("alias definitions cannot be checked");
 
 	// Prior shell variables, options and cwd are not part of preflight's input.
@@ -2648,7 +2718,12 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 		const [innerName, ...innerArgs] = innerCommand.words;
 		const inner = textOf(innerName, state, ctx);
 		const innerBase = inner === undefined ? undefined : executable(inner, ctx);
-		if (innerCommand.splitString || (innerBase && SHELLS.has(innerBase)) || (innerName && !innerBase)) {
+		if (
+			innerCommand.splitString ||
+			commandWordGlobbed(innerName, state, ctx) ||
+			(innerBase && SHELLS.has(innerBase)) ||
+			(innerName && !innerBase)
+		) {
 			return refusal("a nested xargs command cannot be checked");
 		}
 		const runtimeState = overlayStateDelta(unwrapped.child, innerCommand.child, state);

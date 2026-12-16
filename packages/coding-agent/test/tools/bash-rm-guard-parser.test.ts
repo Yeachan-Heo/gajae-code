@@ -20,6 +20,7 @@ describe("recursive deletion preflight (parser only)", () => {
 		'rm -rf "$HOME"/^keep',
 		'tmp=$(mktemp -d); rm -rf "$tmp"',
 		'PATH=/custom/bin:/usr/bin:/bin; tmp=$(mktemp -d); rm -rf "$tmp"',
+		'env -a harmless rm -rf "$HOME"',
 	])("refuses protected or indeterminate targets in %s", command => {
 		expect(checkRecursiveDeletion(command, { ...options, cwd: `${home}/work` }).block).toBe(true);
 	});
@@ -71,6 +72,22 @@ describe("recursive deletion preflight (parser only)", () => {
 			expect(checkRecursiveDeletion(command, scratch).block).toBe(true);
 		}
 		expect(checkRecursiveDeletion("env -u HOME bash -c 'rm -rf ~/build'", scratch).block).toBe(false);
+	});
+
+	it("parses GNU env argv0 and fails closed for unsupported env options", () => {
+		for (const command of [
+			'env -a harmless rm -rf "$HOME"',
+			"env -a harmless rm -rf /home/agent",
+			"env --argv0 harmless rm -rf /home/agent",
+			"env --argv0=harmless rm -rf /home/agent",
+			"env -ia harmless rm -rf /home/agent",
+			"env --unknown harmless rm -rf /home/agent",
+			"env -x harmless rm -rf /home/agent",
+			"env -a",
+		]) {
+			expect(checkRecursiveDeletion(command, options).block).toBe(true);
+		}
+		expect(checkRecursiveDeletion("env --argv0 harmless rm -rf /tmp/build-output", options).block).toBe(false);
 	});
 
 	it("fails closed for nested interactive and login shell startup files", () => {
@@ -400,6 +417,28 @@ describe("recursive deletion preflight (parser only)", () => {
 	it("checks the configured prefix in the same shell as the command", () => {
 		const prefixed = { ...options, prefix: "cd /home/agent &&" };
 		expect(checkRecursiveDeletion("rm -rf *", prefixed).block).toBe(true);
+	});
+
+	it("refuses recursive deletion after a sourced configured prefix", () => {
+		for (const prefix of ["source /tmp/rm-helper;", ". /tmp/rm-helper;"]) {
+			const prefixed = { ...options, cwd: "/tmp/build", prefix };
+			expect(checkRecursiveDeletion("rm -rf build", prefixed).block).toBe(true);
+			expect(checkRecursiveDeletion("rm -f build", prefixed).block).toBe(false);
+		}
+		expect(checkRecursiveDeletion("source /tmp/rm-helper; rm -rf build", options).block).toBe(true);
+		expect(checkRecursiveDeletion(". /tmp/rm-helper; rm -rf build", options).block).toBe(true);
+	});
+
+	it("fails closed for glob-expanded command words", () => {
+		for (const command of [
+			"/usr/bin/r[m] -rf /home/agent",
+			"/usr/bin/r[m] -rf /home/agent/work",
+			"env -a harmless /usr/bin/r[m] -rf /home/agent",
+			`find /tmp -maxdepth 0 -exec /usr/bin/r[m] -rf /home/agent \\;`,
+			"echo /home/agent | xargs /usr/bin/r[m] -rf",
+		]) {
+			expect(checkRecursiveDeletion(command, options).block).toBe(true);
+		}
 	});
 
 	it.each([

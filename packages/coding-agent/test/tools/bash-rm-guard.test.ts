@@ -60,6 +60,7 @@ describe("checkRecursiveDeletion", () => {
 		['{ rm -rf "$HOME"; }'],
 		["if true; then rm -rf ~; fi"],
 		['HOME=$(mktemp -d) rm -rf "$HOME"'],
+		['tmp=$(mktemp -d); rm -rf "$tmp"'],
 		['P=$HOME; rm -rf "$P"'],
 		['export P=~; rm -rf "$P/"'],
 		['env -S "rm -rf $HOME"'],
@@ -215,6 +216,13 @@ describe("BashTool recursive deletion guard", () => {
 			await expect(
 				tool.startMonitorJob({ command: "bash -c 'rm -rf ./build'", env: { HOME: scratch } }),
 			).resolves.toMatchObject({ jobId: "stub-job" });
+			// GNU env -a/--argv0 can hide rm behind a harmless argv[0].
+			await expect(
+				tool.startMonitorJob({ command: 'env -a harmless rm -rf "$HOME"', env: { HOME: fakeHome } }),
+			).rejects.toThrow("recursive deletion refused");
+			await expect(tool.startMonitorJob({ command: 'env -a harmless rm -rf "$HOME"', env })).resolves.toMatchObject({
+				jobId: "stub-job",
+			});
 		} finally {
 			if (previousHome === undefined) delete process.env.HOME;
 			else process.env.HOME = previousHome;
@@ -259,6 +267,31 @@ describe("BashTool recursive deletion guard", () => {
 			else process.env.HOME = previousHome;
 			safeRmSync(root, { recursive: true, force: true });
 		}
+	});
+
+	it("refuses recursive deletion when the configured prefix sources shell code", async () => {
+		const manager = { hasCapacity: () => true, register: () => "stub-job" };
+		const baseShell = stubBashExecutorSettings.getShellConfig();
+		const session = {
+			cwd: os.tmpdir(),
+			getAsyncJobManager: () => manager,
+			getSessionFile: () => null,
+			getSessionId: () => "rm-guard-source-prefix",
+			getMasterOwnerSessionId: () => undefined,
+			settings: {
+				has: () => false,
+				get: () => undefined,
+				getBashInterceptorRules: () => [],
+				...stubBashExecutorSettings,
+				getShellConfig: () => ({ ...baseShell, prefix: "source /tmp/rm-helper;" }),
+			},
+		} as unknown as ToolSession;
+		const tool = new BashTool(session);
+		const env = { HOME: path.join(os.tmpdir(), "rm-guard-scratch") };
+		await expect(tool.startMonitorJob({ command: "rm -rf build", env })).rejects.toThrow(
+			"recursive deletion refused",
+		);
+		await expect(tool.startMonitorJob({ command: "rm -f build", env })).resolves.toMatchObject({ jobId: "stub-job" });
 	});
 
 	it.skipIf(!canRunPtyProfileRegression)(
