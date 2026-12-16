@@ -14,6 +14,7 @@ import {
 	getUltragoalPaths,
 	getUltragoalRunCompletionState,
 	isUltragoalHumanBlockedAskSpent,
+	isUltragoalPlanRetirementAuthenticated,
 	readUltragoalLedger,
 	readUltragoalPlan,
 	recordUltragoalNudgeIfBudgetRemaining,
@@ -446,10 +447,19 @@ export async function readUltragoalVerificationState(input: {
 	let plan: UltragoalPlan | null;
 	let ledger: UltragoalLedgerEvent[];
 	try {
-		plan = await readUltragoalPlan(input.cwd, input.sessionId ?? undefined);
-		if (plan?.supersededPlanSha256)
-			return { state: "inactive", message: "Ultragoal was superseded by an audit restart." };
-		ledger = await readUltragoalLedger(input.cwd, input.sessionId ?? undefined);
+		const resolvedSessionId =
+			input.sessionId?.trim() ||
+			(await resolveGjcSessionForRead(input.cwd, { envSessionId: process.env.GJC_SESSION_ID })).gjcSessionId;
+		plan = await readUltragoalPlan(input.cwd, resolvedSessionId);
+		if (plan?.supersededPlanSha256) {
+			if (await isUltragoalPlanRetirementAuthenticated(input.cwd, resolvedSessionId, plan))
+				return { state: "inactive", message: "Ultragoal was superseded by an audit restart." };
+			return {
+				state: "unreadable_fail_closed",
+				message: "Ultragoal retirement marker could not be authenticated against durable retirement state.",
+			};
+		}
+		ledger = await readUltragoalLedger(input.cwd, resolvedSessionId);
 	} catch (error) {
 		if (currentObjective === DEFAULT_ULTRAGOAL_OBJECTIVE) {
 			return {
@@ -563,8 +573,14 @@ export async function verifyUltragoalDurableCompletionState(input: {
 	let ledger: UltragoalLedgerEvent[];
 	try {
 		plan = await readUltragoalPlan(input.cwd, sessionId);
-		if (plan?.supersededPlanSha256)
-			return { state: "inactive", message: "Ultragoal was superseded by an audit restart." };
+		if (plan?.supersededPlanSha256) {
+			if (await isUltragoalPlanRetirementAuthenticated(input.cwd, sessionId, plan))
+				return { state: "inactive", message: "Ultragoal was superseded by an audit restart." };
+			return {
+				state: "unreadable_fail_closed",
+				message: "Ultragoal retirement marker could not be authenticated against durable retirement state.",
+			};
+		}
 		ledger = await readUltragoalLedger(input.cwd, sessionId);
 	} catch (error) {
 		return {
@@ -698,9 +714,17 @@ export async function isUltragoalAskBlocked(
 	try {
 		plan = await readUltragoalPlan(cwd, sessionId);
 		if (plan?.supersededPlanSha256) {
-			return inactiveAskDiagnostic({
-				reason: "Ultragoal was superseded by an audit restart.",
-				source: "goals_json",
+			if (await isUltragoalPlanRetirementAuthenticated(cwd, sessionId, plan)) {
+				return inactiveAskDiagnostic({
+					reason: "Ultragoal was superseded by an audit restart.",
+					source: "goals_json",
+					goalsPath: paths.goalsPath,
+					ledgerPath: paths.ledgerPath,
+				});
+			}
+			return activeAskDiagnostic({
+				reason: "Ultragoal retirement marker could not be authenticated against durable retirement state.",
+				source: "durable_state_unreadable",
 				goalsPath: paths.goalsPath,
 				ledgerPath: paths.ledgerPath,
 			});
@@ -836,7 +860,13 @@ async function consumeUltragoalNudge(input: {
 	const sessionId = input.sessionId?.trim() || (await ultragoalReadPaths(input.cwd)).sessionId;
 	if (!sessionId) return { nudged: false };
 	const plan = await readUltragoalPlan(input.cwd, sessionId);
-	if (!plan || plan.supersededPlanSha256) return { nudged: false };
+	if (!plan) return { nudged: false };
+	if (plan.supersededPlanSha256) {
+		if (!(await isUltragoalPlanRetirementAuthenticated(input.cwd, sessionId, plan))) {
+			throw new Error("Ultragoal retirement marker could not be authenticated against durable retirement state.");
+		}
+		return { nudged: false };
+	}
 	const fence = await readUltragoalSuccessionFence(input.cwd, sessionId);
 	// A goal handed off to a successor run is not this run's resolvable work. Skip
 	// fenced goals while selecting, so a retained source-owned goal can still receive
@@ -1066,8 +1096,14 @@ export async function assertUltragoalDropAllowed(input: {
 	if (!plan) {
 		throw new Error("Unable to classify Ultragoal drop: durable state exists but goals.json is missing or empty.");
 	}
+	if (plan.supersededPlanSha256) {
+		if (!(await isUltragoalPlanRetirementAuthenticated(input.cwd, sessionId, plan))) {
+			throw new Error("Unable to classify Ultragoal drop (retirement marker could not be authenticated).");
+		}
+		return;
+	}
 	// Out of scope: per-story mode drops keep today's behavior.
-	if (plan.supersededPlanSha256 || plan.gjcGoalMode !== "aggregate") return;
+	if (plan.gjcGoalMode !== "aggregate") return;
 	// A real give-up requires an active aggregate goal to actually be abandoned. With no
 	// current goal-mode goal (or a non-active one), `drop` is a no-op/reset before a fresh
 	// `create`, never a give-up — so it is left un-nudged.

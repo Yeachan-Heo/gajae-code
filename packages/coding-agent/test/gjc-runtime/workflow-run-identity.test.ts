@@ -279,6 +279,30 @@ describe("gjc state guarded clear", () => {
 		});
 	});
 
+	it("clears a legacy generationless Ralplan run with matching activation and mode digest", async () => {
+		await withTempCwd(async cwd => {
+			const activatedAt = await startRalplan(cwd);
+			const modePath = modeStatePath(cwd, SESSION_ID, "ralplan");
+			const entryPath = activeEntryPath(cwd, SESSION_ID, "ralplan");
+			const mode = JSON.parse(await fs.readFile(modePath, "utf-8"));
+			delete mode.ralplan_generation;
+			await fs.writeFile(
+				modePath,
+				`${JSON.stringify(stateWriter.stampWorkflowEnvelopeChecksum(mode, modePath), null, 2)}\n`,
+			);
+			const entry = JSON.parse(await fs.readFile(entryPath, "utf-8"));
+			delete entry.ralplan_generation;
+			await fs.writeFile(entryPath, `${JSON.stringify(entry, null, 2)}\n`);
+
+			const wrong = await clear(cwd, "1999-01-01T00:00:00.000Z", await modeStateDigest(modePath));
+			expect(wrong.status).toBe(STATE_CLEAR_PRECONDITION_FAILED_STATUS);
+			expect(await liveActivation(cwd)).toBe(activatedAt);
+			const result = await clear(cwd, activatedAt, await modeStateDigest(modePath));
+			expect(result.status, result.stderr).toBe(0);
+			expect(await liveEntry(cwd)).toBeUndefined();
+		});
+	});
+
 	it("resumes an interrupted Ralplan clear only with its original digest and matching activation", async () => {
 		await withTempCwd(async cwd => {
 			const activatedAt = await startRalplan(cwd);

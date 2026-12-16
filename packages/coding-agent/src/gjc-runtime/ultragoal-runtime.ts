@@ -72,6 +72,7 @@ import {
 	persistedStateRevision,
 	readExistingStateForMutation,
 	withWorkflowStateLock,
+	workflowEnvelopeChecksumStatus,
 	writeArtifact,
 	writeGuardedJsonAtomic,
 } from "./state-writer";
@@ -817,6 +818,32 @@ function assertUltragoalPlanNotSuperseded(plan: UltragoalPlan | null): void {
 
 export function isRetiredUltragoalProjection(plan: UltragoalPlan, entry: SkillActiveEntry): boolean {
 	return entry.skill === "ultragoal" && plan.supersededProjectionSha256 === ultragoalProjectionDigest(entry);
+}
+
+/**
+ * A plan's retirement marker is authority only when it matches the checksummed
+ * durable retirement (including the captured projection identity) recorded by
+ * the mode-state clear. A workspace write that merely injects marker fields
+ * into an active plan authenticates with no durable retirement record.
+ */
+export async function isUltragoalPlanRetirementAuthenticated(
+	cwd: string,
+	sessionId: string,
+	plan: UltragoalPlan,
+): Promise<boolean> {
+	if (!plan.supersededPlanSha256) return false;
+	const modePath = modeStatePath(cwd, sessionId, "ultragoal");
+	const mode = await readExistingStateForMutation(modePath);
+	if (mode.kind !== "valid" || workflowEnvelopeChecksumStatus(mode.value) !== "match") return false;
+	const retirement = mode.value.ultragoal_retirement_from;
+	return (
+		retirement !== null &&
+		typeof retirement === "object" &&
+		!Array.isArray(retirement) &&
+		(retirement as Record<string, unknown>).plan_sha256 === plan.supersededPlanSha256 &&
+		Object.hasOwn(retirement, "projection_sha256") &&
+		(retirement as Record<string, unknown>).projection_sha256 === plan.supersededProjectionSha256
+	);
 }
 
 /** Retire only this exact unfinished plan, with its ownership lock held by the caller. */

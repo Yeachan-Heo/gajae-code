@@ -3941,12 +3941,27 @@ function resolveRawPath(cwd: string, rawPath: string): { absolutePath?: string; 
 	}
 }
 
+function relativeGjcSegmentsFromRoot(root: string, absolutePath: string): string[] | null {
+	const relative = path.relative(root, path.resolve(absolutePath));
+	if (relative === "" || relative.startsWith("..") || path.isAbsolute(relative)) return null;
+	return normalizePosix(relative).split("/").filter(Boolean);
+}
+
 function relativeGjcSegments(cwd: string, rawPath: string): string[] | null {
 	const { absolutePath, unknown } = resolveRawPath(cwd, rawPath);
 	if (unknown || !absolutePath) return null;
-	const relative = path.relative(path.resolve(cwd), path.resolve(absolutePath));
-	if (relative === "" || relative.startsWith("..") || path.isAbsolute(relative)) return null;
-	return normalizePosix(relative).split("/").filter(Boolean);
+	return relativeGjcSegmentsFromRoot(path.resolve(cwd), absolutePath);
+}
+
+/** Resolve a workspace symlink alias to the runtime-owned `.gjc/**` target it would write. */
+async function canonicalGjcSegments(cwd: string, rawPath: string): Promise<string[] | null> {
+	const { absolutePath, unknown } = resolveRawPath(cwd, rawPath);
+	if (unknown || !absolutePath) return null;
+	const [realCwd, realTarget] = await Promise.all([
+		realpathOrSelf(path.resolve(cwd)),
+		canonicalizeForContainment(absolutePath),
+	]);
+	return relativeGjcSegmentsFromRoot(realCwd, realTarget);
 }
 
 function blockedWorkflowStateSkill(cwd: string, rawPath: string): CanonicalGjcWorkflowSkill | null {
@@ -4020,7 +4035,8 @@ async function isAgentWritableGjcSkillPath(cwd: string, rawPath: string, segment
 }
 
 async function isBlockedGjcPath(cwd: string, rawPath: string): Promise<boolean> {
-	const segments = relativeGjcSegments(cwd, rawPath);
+	let segments = relativeGjcSegments(cwd, rawPath);
+	if (segments?.[0] !== ".gjc") segments = await canonicalGjcSegments(cwd, rawPath);
 	if (segments?.[0] !== ".gjc") return false;
 	return !(await isAgentWritableGjcSkillPath(cwd, rawPath, segments));
 }

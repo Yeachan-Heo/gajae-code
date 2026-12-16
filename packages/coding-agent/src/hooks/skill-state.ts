@@ -680,6 +680,7 @@ async function seedSkillActivationState(
 interface SupersededPlanningEntry {
 	entry: SkillActiveEntry;
 	legacyRalplanMode?: string;
+	pinnedMode?: string;
 }
 
 /**
@@ -695,9 +696,9 @@ async function captureSupersededPlanningEntries(
 	const captured = new Map<string, SupersededPlanningEntry>();
 	for (const upstream of upstreamPlanningPipelineSkills(skill)) {
 		// Do not take an upstream mode lock under the successor's mode lock.
-		// Capture the actual legacy entry between two observations of its mode.
-		const modePath = upstream === "ralplan" ? sessionModeStatePath(resolvedCwd, sessionId, upstream) : undefined;
-		const before = modePath && (await readFile(modePath, "utf8").catch(() => undefined));
+		// Capture the actual entry between two observations of its mode.
+		const modePath = sessionModeStatePath(resolvedCwd, sessionId, upstream);
+		const before = await readFile(modePath, "utf8").catch(() => undefined);
 		const raw = await readExistingStateForMutation(activeEntryPath(resolvedCwd, sessionId, upstream));
 		if (
 			raw.kind !== "valid" ||
@@ -706,14 +707,28 @@ async function captureSupersededPlanningEntries(
 		)
 			continue;
 		const entry = raw.value as unknown as SkillActiveEntry;
-		const legacyRalplanMode =
-			modePath &&
-			before !== undefined &&
-			entry.ralplan_generation === undefined &&
-			(await readFile(modePath, "utf8").catch(() => undefined)) === before
+		const stableMode =
+			before !== undefined && (await readFile(modePath, "utf8").catch(() => undefined)) === before
 				? before
 				: undefined;
-		captured.set(upstream, { entry, legacyRalplanMode });
+		let legacyRalplanMode: string | undefined;
+		let pinnedMode: string | undefined;
+		if (upstream === "ralplan") {
+			if (entry.ralplan_generation === undefined) legacyRalplanMode = stableMode;
+		} else if (stableMode) {
+			try {
+				const mode = JSON.parse(stableMode) as Record<string, unknown>;
+				if (
+					mode.active === true &&
+					mode.skill === upstream &&
+					(mode.session_id === undefined || mode.session_id === sessionId)
+				)
+					pinnedMode = stableMode;
+			} catch {
+				// Unreadable mode state cannot identify an active upstream run.
+			}
+		}
+		captured.set(upstream, { entry, legacyRalplanMode, pinnedMode });
 	}
 	return captured;
 }
@@ -732,7 +747,7 @@ async function restoreSupersededPlanningEntries(
 	const resolvedCwd = path.resolve(cwd);
 	const existingEntries = await readActiveEntries(cwd, { sessionId });
 	const existingSkills = new Set(existingEntries.map(entry => entry.skill));
-	for (const { entry, legacyRalplanMode } of superseded) {
+	for (const { entry, legacyRalplanMode, pinnedMode } of superseded) {
 		if (existingSkills.has(entry.skill)) continue;
 		const entryPath = activeEntryPath(resolvedCwd, sessionId, entry.skill);
 		const restoreEntryIfAbsent = () =>
@@ -744,40 +759,45 @@ async function restoreSupersededPlanningEntries(
 				},
 				{ cwd },
 			);
-		if (entry.skill === "ralplan") {
-			// The successor's mode lock has been released. Use the upstream
-			// mode -> entry order, as retirement does, then create only if absent.
-			const modePath = sessionModeStatePath(resolvedCwd, sessionId, "ralplan");
-			await withWorkflowStateLock(
-				modePath,
-				async () => {
-					const mode = await readExistingStateForMutation(modePath);
-					if (mode.kind !== "valid" || mode.value.active !== true) return;
-					const checksum = workflowEnvelopeChecksumStatus(mode.value);
-					if (legacyRalplanMode !== undefined) {
-						if (
-							(mode.value.skill !== undefined && mode.value.skill !== "ralplan") ||
-							(mode.value.session_id !== undefined && mode.value.session_id !== sessionId) ||
-							mode.value.ralplan_generation !== undefined ||
-							checksum === "mismatch" ||
-							(await readFile(modePath, "utf8").catch(() => undefined)) !== legacyRalplanMode
-						)
-							return;
-					} else if (
-						mode.value.skill !== "ralplan" ||
-						mode.value.session_id !== sessionId ||
-						!entry.ralplan_generation ||
-						mode.value.ralplan_generation !== entry.ralplan_generation ||
-						checksum !== "match"
+		// The successor's mode lock has been released. Use the upstream
+		// mode -> entry order, as retirement does, then create only if absent.
+		const modePath = sessionModeStatePath(resolvedCwd, sessionId, entry.skill);
+		await withWorkflowStateLock(
+			modePath,
+			async () => {
+				const mode = await readExistingStateForMutation(modePath);
+				if (mode.kind !== "valid" || mode.value.active !== true) return;
+				const checksum = workflowEnvelopeChecksumStatus(mode.value);
+				if (entry.skill === "ralplan" && legacyRalplanMode !== undefined) {
+					if (
+						(mode.value.skill !== undefined && mode.value.skill !== "ralplan") ||
+						(mode.value.session_id !== undefined && mode.value.session_id !== sessionId) ||
+						mode.value.ralplan_generation !== undefined ||
+						checksum === "mismatch" ||
+						(await readFile(modePath, "utf8").catch(() => undefined)) !== legacyRalplanMode
 					)
 						return;
-					await restoreEntryIfAbsent();
-				},
-				{ cwd },
-			);
-			continue;
-		}
-		await restoreEntryIfAbsent();
+				} else if (pinnedMode !== undefined) {
+					if (
+						mode.value.skill !== entry.skill ||
+						(mode.value.session_id !== undefined && mode.value.session_id !== sessionId) ||
+						checksum === "mismatch" ||
+						(await readFile(modePath, "utf8").catch(() => undefined)) !== pinnedMode
+					)
+						return;
+				} else if (
+					entry.skill !== "ralplan" ||
+					mode.value.skill !== "ralplan" ||
+					mode.value.session_id !== sessionId ||
+					!entry.ralplan_generation ||
+					mode.value.ralplan_generation !== entry.ralplan_generation ||
+					checksum !== "match"
+				)
+					return;
+				await restoreEntryIfAbsent();
+			},
+			{ cwd },
+		);
 	}
 }
 

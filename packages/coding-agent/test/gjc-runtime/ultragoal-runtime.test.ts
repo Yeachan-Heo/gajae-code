@@ -10,11 +10,17 @@ import {
 	sessionStateDir,
 	sessionUltragoalDir,
 } from "@gajae-code/coding-agent/gjc-runtime/session-layout";
-import { reconcileWorkflowSkillState } from "@gajae-code/coding-agent/gjc-runtime/state-runtime";
+import {
+	modeStateDigest,
+	reconcileWorkflowSkillState,
+	runNativeStateCommand,
+	ultragoalProjectionDigest,
+} from "@gajae-code/coding-agent/gjc-runtime/state-runtime";
 import * as stateWriter from "@gajae-code/coding-agent/gjc-runtime/state-writer";
 import {
 	isUltragoalAskBlocked,
 	isUltragoalPauseBlocked,
+	readUltragoalVerificationState,
 	validateCompletionReceipt,
 	verifyUltragoalDurableCompletionState,
 } from "@gajae-code/coding-agent/gjc-runtime/ultragoal-guard";
@@ -33,6 +39,7 @@ import {
 	recordUltragoalReviewBlockers,
 	resolveCliReplayCommand,
 	resolveGitBase,
+	retireUltragoalPlan,
 	runNativeUltragoalCommand,
 	selectUltragoalNudgeTarget,
 	startNextUltragoalGoal,
@@ -41,6 +48,7 @@ import {
 	validateExecutorQaRedTeamEvidenceForReview,
 	validateUltragoalQualityGateReadOnly,
 	waitForReplayProcessWithTimeout,
+	withExistingUltragoalPlanOwnership,
 } from "@gajae-code/coding-agent/gjc-runtime/ultragoal-runtime";
 import { ensureWorkflowSkillActivationSeed } from "@gajae-code/coding-agent/hooks/skill-state";
 import { readVisibleSkillActiveState } from "@gajae-code/coding-agent/skill-state/active-state";
@@ -1238,6 +1246,93 @@ describe("native GJC ultragoal runtime", () => {
 			source: "durable_state_unreadable",
 		});
 		expect(await isUltragoalPauseBlocked(root, { sessionId: TEST_SESSION_ID })).toMatchObject({ blocked: true });
+	});
+
+	it("does not release completion or ask guards for an unauthenticated retirement marker", async () => {
+		const root = await tempDir();
+		const create = await runNativeUltragoalCommand(["create-goals", "--brief", "Ship the fix"], root);
+		expect(create.status).toBe(0);
+		const goalsPath = getUltragoalPaths(root, TEST_SESSION_ID).goalsPath;
+		const plan = await Bun.file(goalsPath).json();
+		await Bun.write(
+			goalsPath,
+			JSON.stringify({
+				...plan,
+				supersededPlanSha256: "a".repeat(64),
+				supersededProjectionSha256: null,
+			}),
+		);
+		expect(await verifyUltragoalDurableCompletionState({ cwd: root, sessionId: TEST_SESSION_ID })).toMatchObject({
+			state: "unreadable_fail_closed",
+		});
+		expect(await isUltragoalAskBlocked(root, { sessionId: TEST_SESSION_ID })).toMatchObject({
+			active: true,
+			source: "durable_state_unreadable",
+		});
+		expect(await isUltragoalPauseBlocked(root, { sessionId: TEST_SESSION_ID })).toMatchObject({ blocked: true });
+		expect(
+			await readUltragoalVerificationState({
+				cwd: root,
+				sessionId: TEST_SESSION_ID,
+				currentGoal: { objective: plan.gjcObjective },
+			}),
+		).toMatchObject({ state: "unreadable_fail_closed" });
+	});
+
+	it("releases completion and ask guards for a durable retirement matching the marker", async () => {
+		const root = await tempDir();
+		const create = await runNativeUltragoalCommand(["create-goals", "--brief", "Ship the fix"], root);
+		expect(create.status).toBe(0);
+		const goalsPath = getUltragoalPaths(root, TEST_SESSION_ID).goalsPath;
+		const modePath = sessionModeStatePath(root, TEST_SESSION_ID, "ultragoal");
+		const plan = await Bun.file(goalsPath).json();
+		const live = (await readVisibleSkillActiveState(root, TEST_SESSION_ID))?.active_skills?.find(
+			entry => entry.skill === "ultragoal",
+		);
+		if (!live?.activated_at) throw new Error("expected an active Ultragoal projection");
+		const projectionSha256 = ultragoalProjectionDigest(live);
+		const planSha256 = await modeStateDigest(goalsPath);
+		const stateSha256 = await modeStateDigest(modePath);
+		const cleared = await runNativeStateCommand(
+			[
+				"clear",
+				"--mode",
+				"ultragoal",
+				"--session-id",
+				TEST_SESSION_ID,
+				"--expect-activated-at",
+				live.activated_at,
+				"--expect-state-sha256",
+				stateSha256,
+			],
+			root,
+			{
+				ultragoalClear: {
+					capturedStateSha256: stateSha256,
+					capturedProjectionSha256: projectionSha256,
+					projectionSha256,
+					retire: {
+						planSha256,
+						publish: entry =>
+							withExistingUltragoalPlanOwnership(root, TEST_SESSION_ID, () =>
+								retireUltragoalPlan(root, TEST_SESSION_ID, planSha256, entry),
+							),
+					},
+				},
+			},
+		);
+		expect(cleared.status, cleared.stderr).toBe(0);
+		expect(await verifyUltragoalDurableCompletionState({ cwd: root, sessionId: TEST_SESSION_ID })).toMatchObject({
+			state: "inactive",
+		});
+		expect(await isUltragoalAskBlocked(root, { sessionId: TEST_SESSION_ID })).toMatchObject({ active: false });
+		expect(
+			await readUltragoalVerificationState({
+				cwd: root,
+				sessionId: TEST_SESSION_ID,
+				currentGoal: { objective: plan.gjcObjective },
+			}),
+		).toMatchObject({ state: "inactive" });
 	});
 
 	it("creates a durable aggregate plan and ledger", async () => {

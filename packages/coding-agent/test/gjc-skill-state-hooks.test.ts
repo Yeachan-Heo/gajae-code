@@ -13,7 +13,7 @@ import {
 	sessionSpecsDir,
 	sessionStateDir,
 } from "../src/gjc-runtime/session-layout";
-import { reconcileWorkflowSkillState } from "../src/gjc-runtime/state-runtime";
+import { reconcileWorkflowSkillState, runNativeStateCommand } from "../src/gjc-runtime/state-runtime";
 import { RequiredOnWriteEnvelopeSchema } from "../src/gjc-runtime/state-schema";
 import {
 	detectWorkflowEnvelopeIntegrityMismatch,
@@ -2443,6 +2443,30 @@ disabledExtensions:
 		const entries = await readActiveEntries(root, { sessionId });
 		expect(entries.some(entry => entry.skill === "deep-interview")).toBe(true);
 		await expect(fs.stat(modeStatePath(root, sessionId, "ralplan"))).rejects.toMatchObject({ code: "ENOENT" });
+	});
+
+	it("rollback does not restore a Deep Interview projection cleared before cancellation", async () => {
+		const root = await cwd();
+		const sessionId = "session-supersede-deep-interview-clear";
+
+		const upstream = await ensureWorkflowSkillActivationSeed({ cwd: root, skill: "deep-interview", sessionId });
+		expect(upstream.seeded).toBe(true);
+		const successor = await ensureWorkflowSkillActivationSeed({ cwd: root, skill: "ralplan", sessionId });
+		expect(successor.seeded).toBe(true);
+		const cleared = await runNativeStateCommand(
+			["clear", "--mode", "deep-interview", "--session-id", sessionId],
+			root,
+		);
+		expect(cleared.status, cleared.stderr).toBe(0);
+
+		await expect(successor.rollback()).resolves.toBe(true);
+		const entryPath = activeEntryPath(root, sessionId, "deep-interview");
+		expect(await Bun.file(entryPath).exists()).toBe(false);
+		expect(JSON.parse(await fs.readFile(modeStatePath(root, sessionId, "deep-interview"), "utf8"))).toMatchObject({
+			active: false,
+		});
+		const visible = await readVisibleSkillActiveState(root, sessionId);
+		expect(visible?.active_skills?.some(row => row.skill === "deep-interview")).toBeFalsy();
 	});
 
 	it("rollback skips restoring an upstream skill that was re-seeded in the meantime", async () => {

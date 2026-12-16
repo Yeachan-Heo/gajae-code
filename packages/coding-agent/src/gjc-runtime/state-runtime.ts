@@ -2313,16 +2313,28 @@ async function handleClear(
 						"the live ultragoal projection changed since it was read; left unchanged",
 					);
 				}
-				if (
-					mode === "ralplan" &&
-					((ralplanClearFrom === undefined && workflowEnvelopeChecksumStatus(existing) !== "match") ||
-						typeof existing.ralplan_generation !== "string" ||
-						existing.ralplan_generation !== live.ralplan_generation)
-				) {
-					throw new StateCommandError(
-						STATE_CLEAR_PRECONDITION_FAILED_STATUS,
-						"the live ralplan projection does not match the mode state generation; left unchanged",
-					);
+				if (mode === "ralplan") {
+					const checksummedMode = workflowEnvelopeChecksumStatus(existing) === "match";
+					const legacyGeneration =
+						existing.ralplan_generation === undefined && live.ralplan_generation === undefined;
+					const generationMatches =
+						typeof existing.ralplan_generation === "string" &&
+						typeof live.ralplan_generation === "string" &&
+						existing.ralplan_generation === live.ralplan_generation;
+					const legacyModeStateProvesRun =
+						checksummedMode &&
+						existing.skill === "ralplan" &&
+						existing.session_id === sessionId &&
+						(ralplanClearFrom !== undefined || existing.active === true);
+					if (
+						(ralplanClearFrom === undefined && !checksummedMode) ||
+						(legacyGeneration ? !legacyModeStateProvesRun : !generationMatches)
+					) {
+						throw new StateCommandError(
+							STATE_CLEAR_PRECONDITION_FAILED_STATUS,
+							"the live ralplan projection does not match the mode state generation; left unchanged",
+						);
+					}
 				}
 			}
 			const staleReason = await describeStaleClearState(cwd, sessionId, mode, existing);
