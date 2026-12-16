@@ -24,8 +24,10 @@ import { getTrustedHomeDir } from "@gajae-code/utils/dirs";
 export interface RecursiveDeleteGuardOptions {
 	/** Configured execution shell. Omitted for the default shell grammar. */
 	shell?: string;
-	/** Login startup files may change shell state, such as CDPATH, before the command runs. */
+	/** Login startup files may change shell state, such as CDPATH and command functions, before the command runs. */
 	loginShell?: boolean;
+	/** Execution is routed to an external terminal whose home directory, platform and environment are not verified here. */
+	remoteTerminal?: boolean;
 	/** Prefix applied by executeBash, absent for isolated shells. */
 	prefix?: string;
 	/** Directory the command runs in. */
@@ -95,6 +97,13 @@ interface State {
 	/** Directories to merge back into `cwds` once a `cd ... &&` chain ends. */
 	pendingCwds: string[];
 	cwdUnknown: boolean;
+	/** Pathname-expansion options that change how protected roots match operands. */
+	globOptions: {
+		nocaseglob: boolean;
+		globstar: boolean;
+		/** An option that can affect pathname expansion could not be determined. */
+		unknown: boolean;
+	};
 }
 
 interface Context {
@@ -166,7 +175,6 @@ const OPTIONS_WITH_ARGUMENT: Record<string, Set<string>> = {
 	stdbuf: new Set(["-i", "-o", "-e"]),
 	env: new Set(["-u", "-C"]),
 	timeout: new Set(["-k", "-s"]),
-	xargs: new Set(["-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s", "--arg-file", "--delimiter", "--max-args"]),
 	find: new Set(["-D"]),
 };
 const ASSIGNMENT = /^([A-Za-z_][A-Za-z0-9_]*)(\+?)=/u;
@@ -915,7 +923,7 @@ function protectedHit(target: string, ctx: Context): string | undefined {
 
 const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\/]/gu, "\\$&");
 
-function globToRegExp(pattern: string, ctx: Context): RegExp {
+function globToRegExp(pattern: string, ctx: Context, ignoreCase: boolean): RegExp {
 	let source = "";
 	for (let index = 0; index < pattern.length; index += 1) {
 		const char = pattern[index]!;
@@ -930,10 +938,19 @@ function globToRegExp(pattern: string, ctx: Context): RegExp {
 			index = close;
 		} else source += escapeRegExp(char);
 	}
-	return new RegExp(`^${source}$`, ctx.windows ? "iu" : "u");
+	return new RegExp(`^${source}$`, ctx.windows || ignoreCase ? "iu" : "u");
 }
 
-function checkGlob(operand: Expansion, cwd: string, ctx: Context): string | undefined {
+function caseInsensitiveProtectedHit(target: string, ctx: Context): string | undefined {
+	const key = keyOf(target, ctx).toLowerCase();
+	for (const [dir, label] of ctx.targets) {
+		if (dir.toLowerCase() === key) return `it would delete ${label} (${target})`;
+	}
+	return undefined;
+}
+
+function checkGlob(operand: Expansion, cwd: string, state: State, ctx: Context): string | undefined {
+	if (state.globOptions.unknown) return "a shell glob option that may change pathname expansion cannot be checked";
 	const slashed = (text: string) => (ctx.windows ? text.replace(/\\(?![*?[\]\\])/gu, "/") : text);
 	const host = toHostPath(operand.glob, ctx);
 	const absolute = ctx.pathApi.isAbsolute(host.replace(/\\(.)/gu, "$1"));
@@ -947,17 +964,22 @@ function checkGlob(operand: Expansion, cwd: string, ctx: Context): string | unde
 	}
 	let pattern = path.posix.normalize(raw);
 	if (pattern.length > 1) pattern = pattern.replace(/\/+$/u, "");
+	if (state.globOptions.globstar && /(^|[^\\])\*\*/u.test(pattern)) {
+		return "its globstar pattern cannot be checked safely";
+	}
 	const basename = path.posix.basename(pattern);
 	// Resolve the fixed parent even for partial matches through a directory link.
 	const parent = `${directory.replace(/\\(.)/gu, "$1")}/`;
 	for (const form of canonical(parent, ctx)) {
 		const prefix = keyOf(form, ctx).replace(GLOB_CHARS, "\\$&").replace(/\/$/u, "");
-		const matcher = globToRegExp(`${prefix}/${basename}`, ctx);
+		const matcher = globToRegExp(`${prefix}/${basename}`, ctx, state.globOptions.nocaseglob);
 		for (const [key, label] of ctx.targets) {
 			if (matcher.test(key)) return `it may delete ${label} (${key})`;
 		}
 		if (/^\.?\*+$/u.test(basename)) {
-			const hit = protectedHit(form, ctx);
+			const hit =
+				protectedHit(form, ctx) ??
+				(state.globOptions.nocaseglob ? caseInsensitiveProtectedHit(form, ctx) : undefined);
 			if (hit) return hit.replace("it would delete", "it would empty");
 		}
 	}
@@ -973,7 +995,7 @@ function checkOperand(operand: Expansion, state: State, ctx: Context): string | 
 	if (!absolute && state.cwdUnknown) return `the directory "${operand.text}" is relative to is not known`;
 	for (const cwd of absolute ? [ctx.pathApi.parse(ctx.pathApi.resolve(text)).root] : state.cwds) {
 		const problem = operand.globbed
-			? checkGlob(operand, cwd, ctx)
+			? checkGlob(operand, cwd, state, ctx)
 			: protectedHit(absolute ? text : `${cwd}${ctx.pathApi.sep}${text}`, ctx);
 		if (problem) return problem;
 	}
@@ -998,8 +1020,136 @@ function refusal(problem: string): string {
 	return `Blocked: recursive deletion refused because ${problem}. Write the path out, or delete a specific subdirectory instead.`;
 }
 
-function xargsInputModeUnchecked(args: Word[], state: State, ctx: Context): boolean {
-	return args.some(arg => /^(?:-[0adI]|--(?:null|delimiter|arg-file|replace))/u.test(textOf(arg, state, ctx) ?? ""));
+function parseXargsOptions(
+	args: Word[],
+	state: State,
+	ctx: Context,
+): {
+	index: number;
+	replacement?: { kind: "I" | "J"; text: string | undefined };
+	inputModeUnchecked: boolean;
+	error?: string;
+} {
+	let index = 0;
+	let replacement: { kind: "I" | "J"; text: string | undefined } | undefined;
+	let inputModeUnchecked = false;
+	const consumeOperand = (attached: string): string | undefined => {
+		if (attached !== "") return attached;
+		if (index >= args.length) return undefined;
+		return textOf(args[index++]!, state, ctx);
+	};
+	while (index < args.length) {
+		const text = textOf(args[index]!, state, ctx);
+		if (text === undefined) return { index, inputModeUnchecked, error: "xargs arguments cannot be checked" };
+		if (!text.startsWith("-") || text === "-") break;
+		if (text === "--") {
+			index += 1;
+			break;
+		}
+		if (text.startsWith("--")) {
+			index += 1;
+			const equals = text.indexOf("=");
+			const name = equals === -1 ? text : text.slice(0, equals);
+			const attached = equals === -1 ? "" : text.slice(equals + 1);
+			if (
+				[
+					"--null",
+					"--no-run-if-empty",
+					"--verbose",
+					"--exit",
+					"--interactive",
+					"--show-limits",
+					"--help",
+					"--version",
+				].includes(name)
+			) {
+				if (name === "--null") inputModeUnchecked = true;
+				continue;
+			}
+			if (
+				[
+					"--arg-file",
+					"--delimiter",
+					"--max-args",
+					"--max-chars",
+					"--max-lines",
+					"--max-procs",
+					"--process-slot-var",
+				].includes(name)
+			) {
+				if (name === "--arg-file" || name === "--delimiter") inputModeUnchecked = true;
+				consumeOperand(attached);
+				continue;
+			}
+			if (name === "--replace") {
+				inputModeUnchecked = true;
+				replacement = { kind: "I", text: attached !== "" ? attached : undefined };
+				continue;
+			}
+			if (name === "--eof") continue;
+			return { index, inputModeUnchecked, error: "xargs options cannot be checked" };
+		}
+		index += 1;
+		for (let pos = 1; pos < text.length; pos += 1) {
+			const flag = text[pos]!;
+			if ("adEIJLnPs".includes(flag)) {
+				const attached = text.slice(pos + 1);
+				const operand = consumeOperand(attached);
+				if (flag === "a" || flag === "d" || flag === "I") inputModeUnchecked = true;
+				if (flag === "I" || flag === "J") replacement = { kind: flag, text: operand };
+				break;
+			}
+			if (flag === "0") {
+				inputModeUnchecked = true;
+				continue;
+			}
+			if (flag === "i") {
+				inputModeUnchecked = true;
+				const attached = text.slice(pos + 1);
+				replacement = { kind: "I", text: attached !== "" ? attached : undefined };
+				break;
+			}
+			if ("lprtx".includes(flag)) {
+				if (flag === "l" && text.slice(pos + 1) !== "") break;
+				continue;
+			}
+			return { index, inputModeUnchecked, error: "xargs options cannot be checked" };
+		}
+	}
+	return { index, replacement, inputModeUnchecked };
+}
+
+function substituteXargsArg(expansion: Expansion, replacement: string, value: string): Expansion {
+	if (expansion.text === undefined) return expansion;
+	const text = expansion.text.split(replacement).join(value);
+	if (!expansion.globbed) return { ...expansion, text, script: text };
+	const escaped = value.replace(GLOB_CHARS, "\\$&");
+	return {
+		...expansion,
+		text,
+		glob: expansion.glob.split(replacement).join(escaped),
+		script: text,
+	};
+}
+
+function stdinXargsItems(simple: Simple, state: State, ctx: Context): Expansion[] | undefined {
+	const output = stdinScripts(simple, state, ctx);
+	if (!output) return undefined;
+	const items: Expansion[] = [];
+	for (const script of output) {
+		if (script.includes(UNKNOWN) || /['"\\]/u.test(script)) return undefined;
+		for (const line of script.split(/\r?\n/u)) {
+			if (line === "") continue;
+			if (/^\s|\s$/u.test(line)) return undefined;
+			items.push(literal(line));
+		}
+	}
+	return items;
+}
+
+function xargsLiteralWord(expansion: Expansion): Word | undefined {
+	if (expansion.globbed || expansion.text === undefined || expansion.text.includes(UNKNOWN)) return undefined;
+	return { parts: [{ kind: "text", text: expansion.text, quoted: true }] };
 }
 
 function rmOptionsEnded(expansions: Expansion[]): boolean {
@@ -1259,6 +1409,7 @@ function cloneState(state: State): State {
 		cwds: [...state.cwds],
 		pendingCwds: [...state.pendingCwds],
 		cwdUnknown: state.cwdUnknown,
+		globOptions: { ...state.globOptions },
 	};
 }
 
@@ -1266,6 +1417,16 @@ function checkNested(scripts: Iterable<string>, state: State, ctx: Context, dept
 	for (const script of scripts) {
 		if (script.includes(UNKNOWN)) return refusal("generated shell code cannot be checked");
 		const problem = checkScript(script, cloneState(state), ctx, depth + 1);
+		if (problem) return problem;
+	}
+	return undefined;
+}
+
+/** `eval` runs in the current shell, so its state changes affect later commands. */
+function checkInlineScripts(scripts: Iterable<string>, state: State, ctx: Context, depth: number): string | undefined {
+	for (const script of scripts) {
+		if (script.includes(UNKNOWN)) return refusal("generated shell code cannot be checked");
+		const problem = checkScript(script, state, ctx, depth + 1);
 		if (problem) return problem;
 	}
 	return undefined;
@@ -1440,7 +1601,7 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 		) {
 			return undefined;
 		}
-		return checkNested(scriptsOf(args, state, ctx), unwrapped.child, ctx, depth);
+		return checkInlineScripts(scriptsOf(args, state, ctx), unwrapped.child, ctx, depth);
 	}
 	if (base === "trap") {
 		const handler = args[0] ? expandWord(args[0], state, ctx).map(expansion => expansion.script) : [];
@@ -1450,6 +1611,7 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 		let index = 0;
 		let inline = false;
 		let stdin = false;
+		let nestedState = unwrapped.child;
 		for (; index < args.length; index += 1) {
 			const text = textOf(args[index], state, ctx);
 			if (text === "--") {
@@ -1472,7 +1634,18 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 				return refusal("bash options cannot be checked");
 			if (/^-[A-Za-z]*c/u.test(text)) inline = true;
 			if (/^-[A-Za-z]*s/u.test(text)) stdin = true;
-			if (/^[-+][A-Za-z]*[oO]$/u.test(text)) index += 1;
+			if (/^[-+][A-Za-z]*[oO]$/u.test(text)) {
+				const option = index + 1 < args.length ? textOf(args[index + 1], state, ctx) : undefined;
+				index += 1;
+				if (text.includes("O")) {
+					if (nestedState === unwrapped.child) nestedState = cloneState(unwrapped.child);
+					const enable = text.startsWith("-");
+					if (option === undefined) nestedState.globOptions.unknown = true;
+					else if (option === "nocaseglob") nestedState.globOptions.nocaseglob = enable;
+					else if (option === "globstar") nestedState.globOptions.globstar = enable;
+					else if (option === "globasciiranges") nestedState.globOptions.unknown = true;
+				}
+			}
 		}
 		let scripts: string[] | undefined;
 		if (inline) scripts = args[index] ? expandWord(args[index]!, state, ctx).map(e => e.script) : undefined;
@@ -1482,20 +1655,12 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 				return refusal("the shell pipeline input cannot be checked");
 			}
 		}
-		return checkNested(scripts ?? [], unwrapped.child, ctx, depth);
+		return checkNested(scripts ?? [], nestedState, ctx, depth);
 	}
 	if (base === "xargs") {
-		let index = 0;
-		for (; index < args.length; index += 1) {
-			const text = textOf(args[index], state, ctx);
-			if (text === undefined || !text.startsWith("-")) break;
-			if (text === "--") {
-				index += 1;
-				break;
-			}
-			if (OPTIONS_WITH_ARGUMENT.xargs!.has(text)) index += 1;
-		}
-		const innerCommand = unwrapWords(args.slice(index), state, ctx);
+		const parsed = parseXargsOptions(args, state, ctx);
+		if (parsed.error) return refusal(parsed.error);
+		const innerCommand = unwrapWords(args.slice(parsed.index), state, ctx);
 		if (innerCommand.error) return refusal(innerCommand.error);
 		const [innerName, ...innerArgs] = innerCommand.words;
 		const inner = textOf(innerName, state, ctx);
@@ -1503,8 +1668,76 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 		if (innerCommand.splitString || (innerBase && SHELLS.has(innerBase)) || (innerName && !innerBase)) {
 			return refusal("a nested xargs command cannot be checked");
 		}
+		if (parsed.replacement?.kind === "J") {
+			if (innerBase !== "rm" && innerBase !== "find") return undefined;
+			if (innerCommand.chdirs.length || parsed.inputModeUnchecked) {
+				return refusal("the xargs input mode or working directory cannot be checked");
+			}
+			const replacement = parsed.replacement.text;
+			if (!replacement || replacement.includes(UNKNOWN)) {
+				return refusal("the xargs -J replacement string cannot be checked");
+			}
+			const items = stdinXargsItems(simple, state, ctx);
+			if (!items) return refusal("its targets come from input that cannot be checked before the command runs");
+			if (innerBase === "rm") {
+				const fixed = innerArgs.flatMap(arg => expandWord(arg, state, ctx));
+				const checkRm = (expansions: Expansion[]) => {
+					const operands = recursiveRmOperandsFromExpansions(expansions);
+					return operands ? checkOperands(operands, state, ctx) : undefined;
+				};
+				if (items.length === 0) return checkRm(fixed);
+				const usesReplacement = fixed.some(expansion => expansion.text?.includes(replacement));
+				for (const item of items) {
+					if (item.text === undefined) {
+						return refusal("its targets come from input that cannot be checked before the command runs");
+					}
+					const substituted = fixed.map(expansion => substituteXargsArg(expansion, replacement, item.text!));
+					if (!usesReplacement) substituted.push(item);
+					const problem = checkRm(substituted);
+					if (problem) return problem;
+				}
+				return undefined;
+			}
+			const fixedWords: Word[] = [];
+			const fixedExpansions: Expansion[] = [];
+			for (const arg of innerArgs) {
+				const expansions = expandWord(arg, state, ctx);
+				if (expansions.length !== 1) {
+					return refusal("the xargs -J find arguments cannot be checked");
+				}
+				const expansion = expansions[0]!;
+				const word = xargsLiteralWord(expansion);
+				if (!word) return refusal("the xargs -J find arguments cannot be checked");
+				fixedWords.push(word);
+				fixedExpansions.push(expansion);
+			}
+			const checkFind = (words: Word[]) => {
+				const operands = findDeleteOperands(words, state, ctx);
+				return checkOperands(operands, state, ctx);
+			};
+			if (items.length === 0) return checkFind(fixedWords);
+			const usesReplacement = fixedExpansions.some(expansion => expansion.text?.includes(replacement));
+			for (const item of items) {
+				if (item.text === undefined) {
+					return refusal("its targets come from input that cannot be checked before the command runs");
+				}
+				const substituted = fixedExpansions.map(expansion =>
+					substituteXargsArg(expansion, replacement, item.text!),
+				);
+				if (!usesReplacement) substituted.push(item);
+				const words: Word[] = [];
+				for (const expansion of substituted) {
+					const word = xargsLiteralWord(expansion);
+					if (!word) return refusal("the xargs -J find arguments cannot be checked");
+					words.push(word);
+				}
+				const problem = checkFind(words);
+				if (problem) return problem;
+			}
+			return undefined;
+		}
 		if (innerBase === "rm") {
-			if (innerCommand.chdirs.length || xargsInputModeUnchecked(args.slice(0, index), state, ctx)) {
+			if (innerCommand.chdirs.length || parsed.inputModeUnchecked) {
 				return refusal("the xargs input mode or working directory cannot be checked");
 			}
 			// xargs appends stdin tokens to rm's fixed arguments, and those tokens can
@@ -1524,7 +1757,7 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 		if (innerBase !== "find") return undefined;
 		const fixed = findDeleteOperands(innerArgs, state, ctx);
 		if (!fixed) return undefined;
-		if (innerCommand.chdirs.length || xargsInputModeUnchecked(args.slice(0, index), state, ctx)) {
+		if (innerCommand.chdirs.length || parsed.inputModeUnchecked) {
 			return refusal("the xargs input mode or working directory cannot be checked");
 		}
 		const input = stdinWords(simple, state, ctx);
@@ -1643,7 +1876,7 @@ function changeDirectory(simple: Simple, program: string, args: Word[], state: S
 	}
 }
 
-/** Applies what a command does to the shell state: assignments, `cd`, `read`, loops. */
+/** Applies what a command does to the shell state: assignments, `cd`, `shopt`, `read`, loops. */
 function applyEffects(simple: Simple, state: State, ctx: Context) {
 	const words = simple.command.words;
 	let index = 0;
@@ -1672,8 +1905,14 @@ function applyEffects(simple: Simple, state: State, ctx: Context) {
 			const variable = textOf(arg, state, ctx);
 			if (variable && !variable.startsWith("-")) state.vars.set(variable, null);
 		}
-	} else if (["read", "mapfile", "readarray", "getopts"].includes(program)) {
-		for (const arg of args) forget(textOf(arg, state, ctx));
+	} else if (program === "read") {
+		applyReadEffects(args, state, ctx);
+	} else if (program === "mapfile" || program === "readarray") {
+		applyMapfileEffects(args, state, ctx);
+	} else if (program === "getopts") {
+		applyGetoptsEffects(args, state, ctx);
+	} else if (program === "shopt") {
+		applyShoptEffects(args, state, ctx);
 	} else if (program === "printf") {
 		const at = args.findIndex(arg => textOf(arg, state, ctx) === "-v");
 		if (at !== -1) forget(textOf(args[at + 1], state, ctx));
@@ -1688,6 +1927,165 @@ function applyEffects(simple: Simple, state: State, ctx: Context) {
 	} else if (program === "cd" || program === "pushd" || program === "popd") {
 		changeDirectory(simple, program, args, state, unwrapped.child, ctx);
 	}
+}
+
+function forgetAllKnownVariables(state: State) {
+	for (const name of [...state.vars.keys(), ...Object.keys(state.env)]) state.vars.set(name, [unknown()]);
+}
+
+function forgetDestination(variable: string | undefined, state: State) {
+	if (variable === undefined || variable.includes(UNKNOWN)) {
+		forgetAllKnownVariables(state);
+		return;
+	}
+	if (/^[A-Za-z_][A-Za-z0-9_]*$/u.test(variable)) state.vars.set(variable, [unknown()]);
+}
+
+function applyReadEffects(args: Word[], state: State, ctx: Context) {
+	const destinations: (string | undefined)[] = [];
+	let arraySpecified = false;
+	let arrayDestination: string | undefined;
+	let index = 0;
+	while (index < args.length) {
+		const text = textOf(args[index]!, state, ctx);
+		if (text === "--") {
+			index += 1;
+			break;
+		}
+		if (text?.startsWith("-") && text.length > 1) {
+			index += 1;
+			for (let pos = 1; pos < text.length; pos += 1) {
+				const flag = text[pos]!;
+				if (!"adinNptu".includes(flag)) continue;
+				const attached = text.slice(pos + 1);
+				const operand =
+					attached !== "" ? attached : index < args.length ? textOf(args[index++]!, state, ctx) : undefined;
+				if (flag === "a") {
+					arraySpecified = true;
+					arrayDestination = operand;
+				}
+				break;
+			}
+			continue;
+		}
+		destinations.push(text);
+		index += 1;
+	}
+	while (index < args.length) {
+		destinations.push(textOf(args[index]!, state, ctx));
+		index += 1;
+	}
+	if (arraySpecified) forgetDestination(arrayDestination, state);
+	for (const destination of destinations) forgetDestination(destination, state);
+	// Without an explicit destination, `read` assigns the line to REPLY.
+	if (destinations.length === 0 && !arraySpecified) forgetDestination("REPLY", state);
+}
+
+const MAPFILE_OPTIONS_WITH_ARGUMENT = /[dnOsuCc]/u;
+
+function applyMapfileEffects(args: Word[], state: State, ctx: Context) {
+	const destinations: (string | undefined)[] = [];
+	let index = 0;
+	while (index < args.length) {
+		const text = textOf(args[index]!, state, ctx);
+		if (text === "--") {
+			index += 1;
+			break;
+		}
+		if (text?.startsWith("-") && text.length > 1) {
+			index += 1;
+			for (let pos = 1; pos < text.length; pos += 1) {
+				const flag = text[pos]!;
+				if (!MAPFILE_OPTIONS_WITH_ARGUMENT.test(flag)) continue;
+				if (text.slice(pos + 1) === "" && index < args.length) index += 1;
+				break;
+			}
+			continue;
+		}
+		destinations.push(text);
+		index += 1;
+	}
+	while (index < args.length) {
+		destinations.push(textOf(args[index]!, state, ctx));
+		index += 1;
+	}
+	// mapfile/readarray default to the MAPFILE array when no name is supplied.
+	if (destinations.length === 0) forgetDestination("MAPFILE", state);
+	else for (const destination of destinations) forgetDestination(destination, state);
+}
+
+function applyGetoptsEffects(args: Word[], state: State, ctx: Context) {
+	// getopts optstring name [arg ...]
+	let index = 0;
+	if (textOf(args[0], state, ctx) === "--") index = 1;
+	const destination = args[index + 1];
+	if (!destination) return;
+	forgetDestination(textOf(destination, state, ctx), state);
+}
+
+const GLOB_AFFECTING_SHOPTS = new Set([
+	"nocaseglob",
+	"globstar",
+	"dotglob",
+	"extglob",
+	"failglob",
+	"nullglob",
+	"globskipdots",
+	"globasciiranges",
+]);
+
+function applyShoptEffects(args: Word[], state: State, ctx: Context) {
+	let set = false;
+	let unset = false;
+	let index = 0;
+	for (; index < args.length; index += 1) {
+		const text = textOf(args[index]!, state, ctx);
+		if (text === undefined) {
+			state.globOptions.unknown = true;
+			return;
+		}
+		if (text === "--") {
+			index += 1;
+			break;
+		}
+		if (text.startsWith("-") && text.length > 1) {
+			for (const flag of text.slice(1)) {
+				if (flag === "s") set = true;
+				else if (flag === "u") unset = true;
+			}
+			continue;
+		}
+		break;
+	}
+	if (set && unset) {
+		state.globOptions.unknown = true;
+		return;
+	}
+	for (; index < args.length; index += 1) {
+		const name = textOf(args[index]!, state, ctx);
+		if (name === undefined) {
+			state.globOptions.unknown = true;
+			return;
+		}
+		if (!GLOB_AFFECTING_SHOPTS.has(name)) continue;
+		if (name === "nocaseglob") {
+			if (set) state.globOptions.nocaseglob = true;
+			else if (unset) state.globOptions.nocaseglob = false;
+		} else if (name === "globstar") {
+			if (set) state.globOptions.globstar = true;
+			else if (unset) state.globOptions.globstar = false;
+		} else if (name === "globasciiranges") {
+			// Locale-dependent range matching is not modeled; fail closed for recursive globs.
+			state.globOptions.unknown = true;
+		}
+	}
+}
+
+/** Conservative merge for a branch or loop body that may have run: true wins for glob matching safety. */
+function mergeGlobOptions(state: State, other: State) {
+	state.globOptions.nocaseglob = state.globOptions.nocaseglob || other.globOptions.nocaseglob;
+	state.globOptions.globstar = state.globOptions.globstar || other.globOptions.globstar;
+	state.globOptions.unknown = state.globOptions.unknown || other.globOptions.unknown;
 }
 
 function checkScript(script: string, state: State, ctx: Context, depth: number): string | undefined {
@@ -1719,6 +2117,7 @@ function checkScript(script: string, state: State, ctx: Context, depth: number):
 				for (const [name, values] of state.vars) {
 					if (values !== entry.vars.get(name)) state.vars.set(name, [unknown()]);
 				}
+				mergeGlobOptions(state, entry);
 				// Recheck earlier uses with loop-carried mutations. Only replay the
 				// outer loop to keep work bounded even for deeply nested loops.
 				if (!loops.length) {
@@ -1765,6 +2164,7 @@ function checkScript(script: string, state: State, ctx: Context, depth: number):
 				if (values !== before.vars.get(name)) state.vars.set(name, [unknown()]);
 			}
 			state.cwds = [...new Set([...state.cwds, ...before.cwds])];
+			mergeGlobOptions(state, before);
 		}
 		if (command.next !== "&&" && command.next !== "|" && state.pendingCwds.length > 0) {
 			state.cwds = [...new Set([...state.cwds, ...state.pendingCwds])];
@@ -1801,17 +2201,37 @@ export function checkRecursiveDeletion(
 	if (options.shell && !SHELLS.has(executable(options.shell, ctx))) {
 		ctx.unmodeledScope = "recursive deletion cannot be checked for the configured shell";
 	}
+	if (options.remoteTerminal) {
+		ctx.unmodeledScope = "the external terminal's home directory and platform cannot be verified";
+	}
+	if (options.loginShell) {
+		// Login profiles and rc files can define shell functions that replace rm,
+		// find, cd and other commands after preflight has inspected the command text.
+		ctx.unmodeledScope = "login shell startup files can redefine deletion commands";
+	}
 	const sessionRoot = options.sessionRoot === undefined ? undefined : pathApi.resolve(options.sessionRoot);
 	const homes = new Set([ctx.accountHome]);
 	if (options.inheritedHome && pathApi.isAbsolute(options.inheritedHome)) {
 		homes.add(pathApi.resolve(toHostPath(options.inheritedHome, ctx)));
 	}
 	ctx.targets = protectedTargets(cwd, homes, sessionRoot, ctx);
-	const env = { ...(options.env ?? process.env), PWD: undefined };
-	const state: State = { vars: new Map(), env, cwds: canonical(cwd, ctx), pendingCwds: [], cwdUnknown: false };
+	const env: Record<string, string | undefined> = { ...(options.env ?? process.env), PWD: undefined };
+	const bashopts = new Set((env.BASHOPTS ?? "").split(":").filter(Boolean));
+	const state: State = {
+		vars: new Map(),
+		env,
+		cwds: canonical(cwd, ctx),
+		pendingCwds: [],
+		cwdUnknown: false,
+		globOptions: {
+			nocaseglob: bashopts.has("nocaseglob"),
+			globstar: bashopts.has("globstar"),
+			unknown: bashopts.has("globasciiranges"),
+		},
+	};
 	// Login shells read startup files after this environment is captured, so a
-	// profile can still assign a shell-local CDPATH. Treat it as unmodeled unless
-	// the command itself clears or overrides it.
+	// profile can still assign shell-local state such as CDPATH before the
+	// command runs. The unmodeled scope above keeps recursive deletions refused.
 	if (options.loginShell) state.vars.set("CDPATH", [unknown()]);
 	// The marker stands only for unknown text the guard itself inserts.
 	// PTY paths may execute the raw command; also check the executor's prefixed form.

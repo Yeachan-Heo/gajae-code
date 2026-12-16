@@ -1369,6 +1369,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		input: { command: string; env?: Record<string, string>; timeout?: number; cwd?: string },
 		ctx?: AgentToolContext,
 		interactive = false,
+		clientTerminalEligible = false,
 	): Promise<{
 		command: string;
 		commandCwd: string;
@@ -1527,6 +1528,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// Check both spellings so cwd normalization or URL expansion cannot turn a
 		// command that contained shell syntax into a privileged one.
 		const directMasterSpawn = isStrictDirectSdkSpawnCommand(rawCommand) && isStrictDirectSdkSpawnCommand(command);
+		const clientBridge =
+			clientTerminalEligible && this.session.bashRestrictionProfile !== "read-only"
+				? this.session.getClientBridge?.()
+				: undefined;
+		const clientTerminalActive = Boolean(
+			!directMasterSpawn && clientBridge?.capabilities.terminal && clientBridge.createTerminal,
+		);
 		const masterCapability = directMasterSpawn ? this.session.getMasterBashCapability?.() : undefined;
 		// Master ownership is lineage identity, not session identity: it travels
 		// under its own variable on every bash env so a master-owned child can
@@ -1596,8 +1604,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			shell: shellConfig.shell,
 			prefix: interactive || this.#isolateRestrictedShell() || directMasterSpawn ? undefined : shellConfig.prefix,
 			// The PTY path launches the configured shell as a login shell, whose startup
-			// files can assign CDPATH after the preflight environment was captured.
+			// files can reassign CDPATH or redefine commands after this environment is captured.
 			loginShell: interactive,
+			// An ACP client terminal executes with its own home directory and platform,
+			// which this process cannot verify from the server-side roots.
+			remoteTerminal: clientTerminalActive,
 			cwd: commandCwd,
 			sessionRoot: this.session.cwd,
 			home: getTrustedHomeDir(),
@@ -1919,6 +1930,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			{ command: rawCommand, env: rawEnv, timeout: rawTimeout, cwd },
 			ctx,
 			Boolean(ptyUi),
+			!asyncRequested && !pty,
 		);
 		const {
 			command,

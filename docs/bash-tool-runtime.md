@@ -106,6 +106,8 @@ Preflight tracks `cd -P` through symlinked path components before treating `..` 
 
 On Windows, POSIX-rooted operands are mapped through the selected Git Bash, Cygwin or MSYS shell install root when that root can be derived from the configured shell path; otherwise POSIX-rooted recursive deletions are refused. Preflight treats `HOME` inside a `sudo` child as unknown because policy can reset it. It refuses `find` arguments whose expansion is unknown and limits brace expansion to 64 results per word. Directory identity checks also protect aliases such as bind mounts without following a final symlink.
 
+Preflight replays `shopt` pathname-expansion options such as `nocaseglob` and `globstar`, invalidates default `read`/`mapfile`/`readarray` destinations when no explicit name is supplied, and checks BSD `xargs -J` replacement arguments against each input line. Recursive deletion is refused in PTY login shells, whose startup files can redefine commands after preflight, and in ACP client terminals whose home directory and platform cannot be verified.
+
 ## Shell config and snapshot behavior
 
 At each call, executor loads settings shell config (`shell`, `env`, optional `prefix`).

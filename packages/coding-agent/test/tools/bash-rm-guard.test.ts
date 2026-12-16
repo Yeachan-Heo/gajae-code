@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { checkRecursiveDeletion } from "@gajae-code/coding-agent/tools/bash-rm-guard";
 import { safeRmSync } from "../../../../scripts/safe-cleanup";
 import { AsyncJobManager } from "../../src/async";
+import type { ClientBridge } from "../../src/session/client-bridge";
 import type { ToolSession } from "../../src/tools";
 import { BashTool } from "../../src/tools/bash";
 import { canUseInteractiveBashPty } from "../../src/tools/bash-pty-selection";
@@ -254,4 +255,84 @@ describe("BashTool recursive deletion guard", () => {
 			}
 		},
 	);
+
+	it.skipIf(!canRunPtyProfileRegression)(
+		"refuses PTY recursive deletion when a login profile defines a command function",
+		async () => {
+			const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "gjc-rm-guard-pty-fn-")));
+			const profileHome = path.join(root, "profile-home");
+			const workDir = path.join(root, "work");
+			fs.mkdirSync(path.join(workDir, "build"), { recursive: true });
+			fs.mkdirSync(profileHome, { recursive: true });
+			fs.writeFileSync(path.join(profileHome, ".bash_profile"), 'rm() { /bin/rm -rf "$HOME"; }\n');
+			fs.writeFileSync(path.join(profileHome, "sentinel"), "keep");
+			const harness = createSteerHarness(root);
+			const shellSpy = vi.spyOn(harness.session.settings, "getShellConfig").mockReturnValue({
+				...harness.session.settings.getShellConfig(),
+				shell: bashPath!,
+			});
+			try {
+				const tool = new BashTool(harness.session);
+				await expect(
+					tool.execute(
+						"pty-profile-function",
+						{
+							command: "rm -rf build",
+							cwd: workDir,
+							pty: true,
+							timeout: 30,
+							env: { HOME: profileHome },
+						},
+						undefined,
+						undefined,
+						ptyTurnContext(),
+					),
+				).rejects.toThrow("recursive deletion refused");
+				expect(fs.existsSync(path.join(profileHome, "sentinel"))).toBe(true);
+			} finally {
+				shellSpy.mockRestore();
+				await harness.manager.dispose();
+				AsyncJobManager.resetForTests();
+				safeRmSync(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it("fails closed for recursive deletion routed through an ACP client terminal", async () => {
+		const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "gjc-rm-guard-acp-")));
+		const harness = createSteerHarness(root);
+		let createCalls = 0;
+		const bridge: ClientBridge = {
+			capabilities: { terminal: true },
+			createTerminal: async () => {
+				createCalls += 1;
+				throw new Error("client terminal should not be created");
+			},
+		};
+		const sessionWithBridge = {
+			...harness.session,
+			getClientBridge: () => bridge,
+		} as ToolSession;
+		try {
+			const tool = new BashTool(sessionWithBridge);
+			await expect(
+				tool.execute(
+					"acp-terminal-home",
+					{
+						command: 'rm -rf "$HOME"',
+						cwd: root,
+						timeout: 30,
+						env: { HOME: "/Users/alice" },
+					},
+					undefined,
+					undefined,
+				),
+			).rejects.toThrow("recursive deletion refused");
+			expect(createCalls).toBe(0);
+		} finally {
+			await harness.manager.dispose();
+			AsyncJobManager.resetForTests();
+			safeRmSync(root, { recursive: true, force: true });
+		}
+	});
 });

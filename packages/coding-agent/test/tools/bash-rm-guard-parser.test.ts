@@ -238,12 +238,12 @@ describe("recursive deletion preflight (parser only)", () => {
 		expect(checkRecursiveDeletion("CDPATH= cd work && rm -rf repo", search).block).toBe(false);
 	});
 
-	it("treats login startup as an unmodeled CDPATH for relative cd", () => {
+	it("fails closed for recursive deletions in a login shell whose startup files can redefine commands", () => {
 		const login = { ...options, cwd: "/tmp/start", env: { HOME: home }, loginShell: true };
+		expect(checkRecursiveDeletion("rm -rf build", login).block).toBe(true);
 		expect(checkRecursiveDeletion("cd work && rm -rf ../../alice", login).block).toBe(true);
-		expect(checkRecursiveDeletion("cd ./work && rm -rf ../../alice", login).block).toBe(false);
-		expect(checkRecursiveDeletion("CDPATH= cd work && rm -rf ../../alice", login).block).toBe(false);
-		expect(checkRecursiveDeletion("unset CDPATH; cd work && rm -rf ../../alice", login).block).toBe(false);
+		expect(checkRecursiveDeletion("cd ./work && rm -rf ../../alice", login).block).toBe(true);
+		expect(checkRecursiveDeletion("rm -f build", login).block).toBe(false);
 		expect(checkRecursiveDeletion("cd work && rm -rf ../../alice", { ...login, loginShell: false }).block).toBe(
 			false,
 		);
@@ -257,6 +257,53 @@ describe("recursive deletion preflight (parser only)", () => {
 		expect(checkRecursiveDeletion("git ls-files | xargs rm", options).block).toBe(true);
 		expect(checkRecursiveDeletion("git ls-files | xargs rm -rf --", options).block).toBe(true);
 		expect(checkRecursiveDeletion("printf '%s\\n' '-rf' | xargs rm -- /home/agent", options).block).toBe(false);
+	});
+
+	it("checks BSD xargs -J replacement operands", () => {
+		expect(checkRecursiveDeletion(`printf '%s\\n' "$HOME" | xargs -J % rm -rf %`, options).block).toBe(true);
+		expect(checkRecursiveDeletion(`printf '%s\\n' "$HOME" | xargs -J% rm -rf %`, options).block).toBe(true);
+		expect(checkRecursiveDeletion(`printf '%s\\n' "$HOME" | xargs -J % find % -delete`, options).block).toBe(true);
+		expect(checkRecursiveDeletion(`printf '%s\\n' /tmp/build | xargs -J % rm -rf %`, options).block).toBe(false);
+		expect(checkRecursiveDeletion(`git ls-files | xargs -J % rm -rf %`, options).block).toBe(true);
+		expect(checkRecursiveDeletion(`printf '%s\\n' /tmp/build | xargs -J % rm -rf`, options).block).toBe(false);
+		expect(checkRecursiveDeletion(`printf '%s\\n' /tmp/build | xargs -J % find % -delete`, options).block).toBe(
+			false,
+		);
+	});
+
+	it("invalidates default destinations for read, mapfile and readarray", () => {
+		const local = { ...options, env: { HOME: home, REPLY: "/tmp/scratch", MAPFILE: "/tmp/scratch" } };
+		expect(checkRecursiveDeletion('read -r <<< "$HOME"; rm -rf "$REPLY"', local).block).toBe(true);
+		expect(checkRecursiveDeletion('read -a arr <<< "$HOME"; rm -rf "$arr"', local).block).toBe(true);
+		expect(checkRecursiveDeletion('read -p prompt out <<< "$HOME"; rm -rf "$out"', local).block).toBe(true);
+		expect(checkRecursiveDeletion('readarray -t <<< "$HOME"; rm -rf "$MAPFILE"', local).block).toBe(true);
+		expect(checkRecursiveDeletion('mapfile <<< "$HOME"; rm -rf "$MAPFILE"', local).block).toBe(true);
+		expect(checkRecursiveDeletion('mapfile -n 1 <<< "$HOME"; rm -rf "$MAPFILE"', local).block).toBe(true);
+		expect(checkRecursiveDeletion('mapfile arr <<< "$HOME"; rm -rf "$arr"', local).block).toBe(true);
+		expect(checkRecursiveDeletion('read -r <<< "$HOME"; rm -rf /tmp/build', local).block).toBe(false);
+	});
+
+	it("tracks nocaseglob and globstar before recursive wildcard deletion", () => {
+		expect(checkRecursiveDeletion("shopt -s nocaseglob; rm -rf /home/AGENT*", options).block).toBe(true);
+		expect(checkRecursiveDeletion("shopt -s nocaseglob && rm -rf /home/AGENT*", options).block).toBe(true);
+		expect(checkRecursiveDeletion("rm -rf /home/AGENT*", options).block).toBe(false);
+		expect(
+			checkRecursiveDeletion("shopt -s nocaseglob; shopt -u nocaseglob; rm -rf /home/AGENT*", options).block,
+		).toBe(false);
+		expect(checkRecursiveDeletion("shopt -s nocaseglob; rm -rf /tmp/BUILD*", options).block).toBe(false);
+		expect(
+			checkRecursiveDeletion("rm -rf /home/AGENT*", { ...options, env: { HOME: home, BASHOPTS: "nocaseglob" } })
+				.block,
+		).toBe(true);
+		const repo = { ...options, cwd: sessionRoot };
+		expect(checkRecursiveDeletion("shopt -s nocaseglob; rm -rf /HOME/AGENT/WORK/REPO/*", repo).block).toBe(true);
+		expect(checkRecursiveDeletion("rm -rf /HOME/AGENT/WORK/REPO/*", repo).block).toBe(false);
+		expect(checkRecursiveDeletion("shopt -s globstar; rm -rf /home/agent/**", options).block).toBe(true);
+		expect(checkRecursiveDeletion("bash -O nocaseglob -c 'rm -rf /home/AGENT*'", options).block).toBe(true);
+		expect(checkRecursiveDeletion("bash +O nocaseglob -c 'rm -rf /home/AGENT*'", options).block).toBe(false);
+		expect(checkRecursiveDeletion(`eval "shopt -s nocaseglob"; rm -rf /home/AGENT*`, options).block).toBe(true);
+		const scratch = { ...options, env: { HOME: "/tmp/scratch" } };
+		expect(checkRecursiveDeletion(`eval "HOME=/home/agent"; rm -rf "$HOME"`, scratch).block).toBe(true);
 	});
 
 	it.each(['CDPATH="$HOME" cd', 'CDPATH="$HOME"; cd'])("tracks shell search paths for %s", cd => {
