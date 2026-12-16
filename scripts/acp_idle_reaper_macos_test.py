@@ -111,6 +111,42 @@ class SafetyTests(unittest.TestCase):
         with patch.object(reaper, 'command', return_value=(0, output)):
             self.assertEqual(reaper.applications(kernel, reaper.processes(), OMP)[0], {12: SESSION})
 
+    def test_darwin_resolves_libproc_apis_from_libproc_handle(self):
+        system = Mock(spec=['task_name_for_pid', 'task_info', 'mach_port_deallocate', 'sysctl'])
+        proc = Mock(spec=['proc_pidpath', 'proc_pid_rusage', 'proc_signal_with_audittoken'])
+        loaded = []
+
+        def open_library(path, **kwargs):
+            loaded.append((path, kwargs))
+            return {'/usr/lib/libSystem.B.dylib': system,
+                    '/usr/lib/libproc.dylib': proc}[path]
+
+        def pidpath(pid, buf, size):
+            buf.value = b'/test/omp'
+            return len(buf.value)
+
+        def rusage(pid, flavor, buf):
+            values = buf._obj
+            values[2], values[3], values[11] = 10, 5, 0
+            return 0
+
+        proc.proc_pidpath.side_effect = pidpath
+        proc.proc_pid_rusage.side_effect = rusage
+        proc.proc_signal_with_audittoken.return_value = 0
+        with patch.object(reaper.c, 'CDLL', side_effect=open_library) as cdll, \
+                patch.object(reaper.c.c_uint, 'in_dll', return_value=Mock(value=123)):
+            kernel = reaper.Darwin()
+            self.assertEqual(kernel.exe(12), OMP)
+            self.assertEqual(kernel.usage(12), 15)
+            self.assertEqual(kernel.terminate(bytes(32)), 0)
+        self.assertEqual(cdll.call_count, 2)
+        self.assertEqual([path for path, _ in loaded],
+                         ['/usr/lib/libSystem.B.dylib', '/usr/lib/libproc.dylib'])
+        self.assertTrue(all(kwargs == {'use_errno': True} for _, kwargs in loaded))
+        proc.proc_pidpath.assert_called_once()
+        proc.proc_pid_rusage.assert_called_once()
+        proc.proc_signal_with_audittoken.assert_called_once()
+
     def test_each_orca_protection_rejects_a_completed_old_chat(self):
         for field, reason in [('own', 'current_session'), ('workers', 'orchestration_worker'),
                               ('pinned', 'pinned'), ('active', 'run_not_terminal')]:

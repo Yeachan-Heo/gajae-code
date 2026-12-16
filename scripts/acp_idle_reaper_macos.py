@@ -246,34 +246,35 @@ class Inventory:
 class Darwin:
     """libproc and KERN_PROCARGS2, with no PID-only signaling fallback."""
     def __init__(self):
-        self.lib = c.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
-        self.task = c.c_uint.in_dll(self.lib, 'mach_task_self_').value
+        self.system = c.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+        self.proc = c.CDLL('/usr/lib/libproc.dylib', use_errno=True)
+        self.task = c.c_uint.in_dll(self.system, 'mach_task_self_').value
         self.args = c.create_string_buffer(os.sysconf('SC_ARG_MAX'))
 
     def identity(self, pid):
         port = c.c_uint()
-        require(self.lib.task_name_for_pid(self.task, pid, c.byref(port)) == 0,
+        require(self.system.task_name_for_pid(self.task, pid, c.byref(port)) == 0,
                 'process_identity_unverified')
         try:
             # TASK_AUDIT_TOKEN: PID plus kernel pidversion (incarnation).
             token, size = (c.c_uint * 8)(), c.c_uint(8)
-            require(self.lib.task_info(port, 15, c.byref(token), c.byref(size)) == 0
+            require(self.system.task_info(port, 15, c.byref(token), c.byref(size)) == 0
                     and size.value == len(token) and token[5] == pid
                     and token[1] == token[3] == os.getuid() and token[7] != 0,
                     'process_identity_unverified')
             return bytes(token)
         finally:
-            self.lib.mach_port_deallocate(self.task, port)
+            self.system.mach_port_deallocate(self.task, port)
 
     def exe(self, pid):
         buf = c.create_string_buffer(4096)  # PROC_PIDPATHINFO_MAXSIZE
-        require(self.lib.proc_pidpath(pid, buf, len(buf)) > 0, 'process_executable_unverified')
+        require(self.proc.proc_pidpath(pid, buf, len(buf)) > 0, 'process_executable_unverified')
         return Path(os.fsdecode(buf.value))
 
     def argv_env(self, pid):
         mib = (c.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2
         size = c.c_size_t(len(self.args))
-        require(self.lib.sysctl(mib, 3, self.args, c.byref(size), None, 0) == 0
+        require(self.system.sysctl(mib, 3, self.args, c.byref(size), None, 0) == 0
                 and size.value >= 6, 'process_arguments_unverified')
         data = self.args[:size.value]
         argc, = struct.unpack_from('=i', data)
@@ -285,7 +286,7 @@ class Darwin:
     def usage(self, pid):
         # rusage_info_v0: 16-byte UUID then ten uint64 fields. CPU in ns.
         buf = (c.c_uint64 * 12)()
-        require(self.lib.proc_pid_rusage(pid, 0, c.byref(buf)) == 0 and buf[11] == 0,
+        require(self.proc.proc_pid_rusage(pid, 0, c.byref(buf)) == 0 and buf[11] == 0,
                 'cpu_unverified')
         return buf[2] + buf[3]
 
@@ -293,7 +294,7 @@ class Darwin:
         token = (c.c_uint * 8).from_buffer_copy(identity)
         # XNU checks the audit token at dispatch. Do not use proc_terminate*,
         # which may send SIGKILL for processes that opt into sudden termination.
-        return self.lib.proc_signal_with_audittoken(c.byref(token), signal.SIGTERM)
+        return self.proc.proc_signal_with_audittoken(c.byref(token), signal.SIGTERM)
 
 
 @dataclass(frozen=True)
