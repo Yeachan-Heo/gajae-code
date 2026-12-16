@@ -760,19 +760,33 @@ function assignedValue(value: Word, state: State, ctx: Context): Expansion[] {
  * `bash.exe` launcher, arbitrary paths, and bare names have no verifiable
  * Windows mapping and stay fail-closed.
  */
-function windowsPosixRoot(shell: string | undefined): string | undefined {
-	if (!shell) return undefined;
-	const normalized = shell.trim().replace(/^"|"$/gu, "").replace(/\//gu, "\\");
+function windowsInstallRoot(file: string | undefined, executablePattern?: RegExp): string | undefined {
+	if (!file) return undefined;
+	const normalized = file.trim().replace(/^"|"$/gu, "").replace(/\//gu, "\\");
 	const match = /^([A-Za-z]):\\(.+)$/u.exec(normalized);
 	if (!match) return undefined;
 	const parts = match[2]!.split("\\").filter(Boolean);
 	const executable = parts.pop();
-	if (!executable || !/^(?:bash|sh|dash|zsh|ksh|ash|mksh)(?:\.exe)?$/iu.test(executable)) return undefined;
+	if (!executable) return undefined;
+	if (executablePattern && !executablePattern.test(executable)) return undefined;
 	if (parts.at(-1)?.toLowerCase() !== "bin") return undefined;
 	parts.pop();
 	if (/^(?:usr|mingw32|mingw64|ucrt64|clang64|clangarm64)$/iu.test(parts.at(-1) ?? "")) parts.pop();
 	if (parts.length === 0) return undefined;
 	return `${match[1]!.toUpperCase()}:\\${parts.join("\\")}`;
+}
+
+function windowsPosixRoot(shell: string | undefined): string | undefined {
+	return windowsInstallRoot(shell, /^(?:bash|sh|dash|zsh|ksh|ash|mksh)(?:\.exe)?$/iu);
+}
+
+function windowsRuntimeRootForDirectory(directory: string): string | undefined {
+	const trimmed = directory
+		.trim()
+		.replace(/^"|"$/gu, "")
+		.replace(/[\\/]+$/gu, "");
+	if (!trimmed) return undefined;
+	return windowsInstallRoot(`${trimmed}\\runtime.exe`);
 }
 
 function normalizePosixMount(point: string): string | undefined {
@@ -783,7 +797,7 @@ function normalizePosixMount(point: string): string | undefined {
 }
 
 function parseMountLines(lines: Iterable<string>): WindowsPosixMounts {
-	const prefixes = ["/cygdrive", "/mnt"];
+	const prefixes = ["/cygdrive"];
 	const directByMount = new Map<string, string>();
 	const unverified = new Set<string>();
 	const addDirect = (mount: string, root: string | undefined) => {
@@ -893,7 +907,7 @@ function resolveWindowsPosixMount(parts: string[], index: number, ctx: Context):
 	if (part && /^[A-Za-z]$/u.test(part)) {
 		shorthand = { root: `${part.toUpperCase()}:\\`, consumed: 1, prefixLength: 0 };
 	}
-	for (const prefix of ctx.posixMounts?.cygdrivePrefixes ?? ["/cygdrive", "/mnt"]) {
+	for (const prefix of ctx.posixMounts?.cygdrivePrefixes ?? ["/cygdrive"]) {
 		const segments = posixSegments(prefix);
 		if (!segments.length || !matchesSegments(parts, index, segments)) continue;
 		if (shorthand && shorthand.prefixLength >= segments.length) continue;
@@ -946,34 +960,47 @@ function mapWindowsPosixPath(target: string, ctx: Context): { host: string } | {
 		.slice(1)
 		.split("/")
 		.filter(part => part !== "" && part !== ".");
+	const posixParts: string[] = [];
+	const mountFrames: { posixLength: number; root: string }[] = [];
 	let current = posixRoot;
-	let atRoot = true;
-	let mountedRoot: string | undefined;
 	for (let index = 0; index < parts.length; index += 1) {
 		const part = parts[index]!;
 		if (part === "..") {
-			if (atRoot) continue;
-			if (mountedRoot && keyOf(current, ctx) === keyOf(mountedRoot, ctx)) {
-				current = posixRoot;
-				atRoot = true;
-				mountedRoot = undefined;
+			if (posixParts.length === 0) continue;
+			posixParts.pop();
+			const newLength = posixParts.length;
+			const active = mountFrames.at(-1);
+			if (active && newLength < active.posixLength) {
+				while (mountFrames.length > 0 && mountFrames.at(-1)!.posixLength > newLength) {
+					mountFrames.pop();
+				}
+				const outer = mountFrames.at(-1);
+				if (outer) {
+					current =
+						outer.posixLength === newLength
+							? outer.root
+							: ctx.pathApi.join(outer.root, ...posixParts.slice(outer.posixLength));
+				} else {
+					current = ctx.pathApi.join(posixRoot, ...posixParts);
+				}
 				continue;
 			}
 			current = ctx.pathApi.dirname(current);
-			if (keyOf(current, ctx) === keyOf(posixRoot, ctx)) atRoot = true;
 			continue;
 		}
-		if (atRoot) {
-			const mount = resolveWindowsPosixMount(parts, index, ctx);
-			if (mount) {
-				if (mount.unverified || mount.root === undefined) return { problem: POSIX_MAPPING_PROBLEM };
-				current = mount.root;
-				mountedRoot = mount.root;
-				atRoot = false;
-				index += mount.consumed - 1;
-				continue;
-			}
-			if (!STANDARD_WINDOWS_POSIX_ROOT_DIRS.has(part.toLowerCase())) return { problem: POSIX_MAPPING_PROBLEM };
+		const combined = [...posixParts, ...parts.slice(index)];
+		const mount = resolveWindowsPosixMount(combined, 0, ctx);
+		if (mount && mount.consumed > posixParts.length) {
+			if (mount.unverified || mount.root === undefined) return { problem: POSIX_MAPPING_PROBLEM };
+			const consume = mount.consumed - posixParts.length;
+			posixParts.push(...parts.slice(index, index + consume));
+			mountFrames.push({ posixLength: posixParts.length, root: mount.root });
+			current = mount.root;
+			index += consume - 1;
+			continue;
+		}
+		if (posixParts.length === 0 && !STANDARD_WINDOWS_POSIX_ROOT_DIRS.has(part.toLowerCase())) {
+			return { problem: POSIX_MAPPING_PROBLEM };
 		}
 		if (hasGlob && /[?[*]/u.test(part)) {
 			// Keep the remainder verbatim so checkGlob still rejects wildcards or
@@ -984,16 +1011,133 @@ function mapWindowsPosixPath(target: string, ctx: Context): { host: string } | {
 		}
 		const next = ctx.pathApi.join(current, part);
 		current = hasGlob ? next : (canonical(next, ctx).at(-1) ?? next);
-		atRoot = keyOf(current, ctx) === keyOf(posixRoot, ctx);
+		posixParts.push(part);
 	}
 	return { host: current };
+}
+
+function comparableWindowsRoot(root: string): string {
+	return root.replace(/\\/gu, "/").replace(/\/+$/u, "").toLowerCase();
+}
+
+function pathVariableValue(state: State): { known: boolean; text?: string } {
+	if (state.vars.has("PATH")) {
+		const values = state.vars.get("PATH");
+		if (values === null) return { known: true, text: "" };
+		if (values?.length === 1 && values[0]!.text !== undefined) return { known: true, text: values[0]!.text };
+		return { known: false };
+	}
+	for (const [key, value] of Object.entries(state.env)) {
+		if (key.toUpperCase() === "PATH" && value !== undefined) return { known: true, text: value };
+	}
+	return { known: false };
+}
+
+function windowsExecutableNames(program: string): string[] {
+	const lower = program.toLowerCase();
+	const names = new Set([program, lower]);
+	if (lower.endsWith(".exe")) names.add(lower.slice(0, -4));
+	else names.add(`${lower}.exe`);
+	return [...names];
+}
+
+/**
+ * Establish the Windows POSIX runtime of the executable that the native shell
+ * will actually resolve through PATH. A POSIX-rooted operand is only safe to
+ * check when that runtime has the same mount mapping as the configured shell.
+ */
+function resolveWindowsExecutableRuntime(
+	program: string,
+	state: State,
+	ctx: Context,
+): { root: string } | { problem: string } {
+	const expected = comparableWindowsRoot(ctx.posixRoot!);
+	const checkRoot = (root: string | undefined): { root: string } | { problem: string } => {
+		if (!root) return { problem: "the executable's Windows mount mapping cannot be established" };
+		if (comparableWindowsRoot(root) !== expected) {
+			return { problem: "the executable that will run does not share the shell's POSIX mount mapping" };
+		}
+		return { root };
+	};
+	const containsSeparator = /[\\/]/u.test(program) || /^[A-Za-z]:/u.test(program);
+	if (containsSeparator) {
+		let host = program;
+		if (/^\/(?!\/)/u.test(program)) {
+			const mapped = mapWindowsPosixPath(program, ctx);
+			if ("problem" in mapped) return { problem: mapped.problem };
+			host = mapped.host;
+		}
+		if (/^\/(?!\/)/u.test(host)) return { problem: POSIX_MAPPING_PROBLEM };
+		if (ctx.pathApi.isAbsolute(host)) return checkRoot(windowsInstallRoot(host));
+		if (state.cwdUnknown || state.cwds.length === 0) {
+			return { problem: "the executable's working directory is unknown" };
+		}
+		let root: string | undefined;
+		for (const cwd of state.cwds) {
+			const candidateRoot = windowsInstallRoot(ctx.pathApi.resolve(cwd, host));
+			if (!candidateRoot) return { problem: "the executable's Windows mount mapping cannot be established" };
+			if (root && comparableWindowsRoot(root) !== comparableWindowsRoot(candidateRoot)) {
+				return { problem: "the executable that will run does not share the shell's POSIX mount mapping" };
+			}
+			root = candidateRoot;
+		}
+		return checkRoot(root);
+	}
+	const pathValue = pathVariableValue(state);
+	if (!pathValue.known || pathValue.text === undefined) {
+		return { problem: "the executable's Windows runtime PATH cannot be established" };
+	}
+	const names = windowsExecutableNames(program);
+	for (const rawEntry of pathValue.text.split(";")) {
+		const unquoted = rawEntry.trim().replace(/^"|"$/gu, "");
+		if (!unquoted) continue;
+		let directory = unquoted;
+		if (/^\/(?!\/)/u.test(directory)) {
+			const mapped = mapWindowsPosixPath(directory, ctx);
+			if ("problem" in mapped) continue;
+			directory = mapped.host;
+		}
+		if (!ctx.pathApi.isAbsolute(directory)) continue;
+		const directoryRoot = windowsRuntimeRootForDirectory(directory);
+		if (process.platform === "win32") {
+			let exists = false;
+			for (const name of names) {
+				try {
+					if (fs.existsSync(ctx.pathApi.join(directory, name))) {
+						exists = true;
+						break;
+					}
+				} catch {
+					// Keep searching PATH entries.
+				}
+			}
+			if (!exists) continue;
+			return checkRoot(directoryRoot);
+		}
+		if (!directoryRoot) continue;
+		return checkRoot(directoryRoot);
+	}
+	return { problem: "the executable's Windows runtime cannot be established" };
+}
+
+function checkWindowsRuntimeForOperands(
+	program: string | undefined,
+	operands: Expansion[] | undefined,
+	state: State,
+	ctx: Context,
+): string | undefined {
+	if (!ctx.windows || !ctx.posixRoot) return undefined;
+	if (!operands?.some(operand => operand.text !== undefined && /^\/(?!\/)/u.test(operand.text))) return undefined;
+	if (!program) return "the executable's Windows mount mapping cannot be established";
+	const runtime = resolveWindowsExecutableRuntime(program, state, ctx);
+	return "problem" in runtime ? runtime.problem : undefined;
 }
 
 /** Translate MSYS, Cygwin and WSL drive mounts on a Windows host. */
 function resolveWindowsPosixTarget(target: string, ctx: Context): { host: string } | { problem: string } {
 	if (!ctx.windows) return { host: target };
 	if (ctx.posixRoot && /^\/(?!\/)/u.test(target)) return mapWindowsPosixPath(target, ctx);
-	const match = /^\/(?:(?:cygdrive|mnt)\/)?([A-Za-z])(?=\/|$)(.*)$/u.exec(target);
+	const match = /^\/(?:cygdrive\/)?([A-Za-z])(?=\/|$)(.*)$/u.exec(target);
 	if (match) return { host: `${match[1]!.toUpperCase()}:${match[2] || "/"}` };
 	return { host: target };
 }
@@ -1412,6 +1556,30 @@ function findDeleteOperands(args: Word[], state: State, ctx: Context): Expansion
 	return deletes ? [...fixed, ...startPaths(args, state, ctx)] : undefined;
 }
 
+function findDeletionActionPrograms(
+	args: Word[],
+	state: State,
+	baseState: State,
+	ctx: Context,
+): { program: string; state: State }[] {
+	const texts = args.map(arg => textOf(arg, state, ctx));
+	const programs: { program: string; state: State }[] = [];
+	for (let index = 0; index < texts.length; index += 1) {
+		if (!["-exec", "-execdir", "-ok", "-okdir"].includes(texts[index] ?? "")) continue;
+		let end = index + 1;
+		while (end < texts.length && texts[end] !== ";" && !(texts[end] === "+" && texts[end - 1] === "{}")) end += 1;
+		const action = unwrapWords(args.slice(index + 1, end), state, ctx);
+		index = end;
+		if (action.splitString || action.chdirs.length) continue;
+		const [program] = action.words;
+		const name = program ? textOf(program, state, ctx) : undefined;
+		if (name && executable(name, ctx) === "rm") {
+			programs.push({ program: name, state: overlayStateDelta(baseState, action.child, state) });
+		}
+	}
+	return programs;
+}
+
 function startPaths(args: Word[], state: State, ctx: Context): Expansion[] {
 	// Unlike rm, find may dereference the final link or read entirely external roots.
 	if (args.some(arg => ["-L", "-H", "-follow", "-files0-from"].includes(textOf(arg, state, ctx) ?? ""))) {
@@ -1620,6 +1788,33 @@ function unwrapWords(
 				chdirs.push(name === "sudo" && dir?.startsWith("~") ? undefined : dir);
 				continue;
 			}
+			if (name === "env") {
+				let unsetName: string | undefined;
+				if (option === "-u" || option === "--unset") {
+					if (index >= words.length)
+						return { words: [], chdirs, child, error: "env unset variable cannot be checked" };
+					unsetName = textOf(words[index++]!, state, ctx);
+				} else if (option.startsWith("--unset=")) {
+					unsetName = option.slice("--unset=".length);
+				} else if (option.startsWith("-u") && !option.startsWith("--") && option.length > 2) {
+					unsetName = option.slice(2);
+				}
+				if (option === "-u" || option === "--unset" || unsetName !== undefined) {
+					if (!unsetName || !/^[A-Za-z_][A-Za-z0-9_]*$/u.test(unsetName)) {
+						return { words: [], chdirs, child, error: "env unset variable cannot be checked" };
+					}
+					if (child === state) child = cloneState(state);
+					child.vars.set(unsetName, null);
+					continue;
+				}
+				if (option === "-i" || option === "--ignore-environment") {
+					if (child === state) child = cloneState(state);
+					for (const key of new Set([...child.vars.keys(), ...Object.keys(child.env)])) {
+						child.vars.set(key, null);
+					}
+					continue;
+				}
+			}
 			if (name === "env" && (/^-[^-]*S/u.test(option) || option.startsWith("--split-string"))) {
 				// `env -S 'cmd args'` splits the string into the command it runs.
 				const inline = option.startsWith("--split-string=")
@@ -1819,6 +2014,16 @@ function cloneState(state: State): State {
 		cwdUnknown: state.cwdUnknown,
 		globOptions: { ...state.globOptions },
 	};
+}
+
+/** Apply a wrapper's local variable changes onto an already-updated base state. */
+function overlayStateDelta(base: State, overlay: State, original: State): State {
+	if (overlay === original) return base;
+	const result = cloneState(base);
+	for (const [name, value] of overlay.vars) {
+		if (value !== original.vars.get(name)) result.vars.set(name, value);
+	}
+	return result;
 }
 
 function checkNested(scripts: Iterable<string>, state: State, ctx: Context, depth: number): string | undefined {
@@ -2034,6 +2239,12 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 		let inline = false;
 		let stdin = false;
 		let nestedState = unwrapped.child;
+		let login = false;
+		let interactive = false;
+		let noprofile = false;
+		let norc = false;
+		let rcFileSpecified = false;
+		let rcFile: string | undefined;
 		for (; index < args.length; index += 1) {
 			const text = textOf(args[index], state, ctx);
 			if (text === "--") {
@@ -2043,9 +2254,15 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 			if (text === undefined && !inline && base === "bash") return refusal("bash arguments cannot be checked");
 			if (text === undefined || !/^[-+]./u.test(text)) break;
 			if (base === "bash" && text.startsWith("--")) {
-				if (text === "--rcfile" || text === "--init-file") index += 1;
+				if (text === "--rcfile" || text === "--init-file") {
+					rcFileSpecified = true;
+					rcFile = index + 1 < args.length ? textOf(args[index + 1], state, ctx) : undefined;
+					index += 1;
+				} else if (text === "--login") login = true;
+				else if (text === "--noprofile") noprofile = true;
+				else if (text === "--norc") norc = true;
 				else if (
-					!/^--(?:debugger|dump-po-strings|dump-strings|help|login|noediting|noprofile|norc|posix|pretty-print|restricted|verbose|version)$/u.test(
+					!/^--(?:debugger|dump-po-strings|dump-strings|help|noediting|posix|pretty-print|restricted|verbose|version)$/u.test(
 						text,
 					)
 				)
@@ -2054,6 +2271,11 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 			}
 			if (base === "bash" && (!/^[-+][a-zA-Z]+$/u.test(text) || /[oO]./u.test(text)))
 				return refusal("bash options cannot be checked");
+			if (text.startsWith("-")) {
+				const flags = text.slice(1);
+				if (flags.includes("i")) interactive = true;
+				if (flags.includes("l")) login = true;
+			}
 			if (/^-[A-Za-z]*c/u.test(text)) inline = true;
 			if (/^-[A-Za-z]*s/u.test(text)) stdin = true;
 			if (/^[-+][A-Za-z]*[oO]$/u.test(text)) {
@@ -2077,10 +2299,19 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 				return refusal("the shell pipeline input cannot be checked");
 			}
 		}
+		let startupProblem: string | undefined;
 		if (base === "bash" && hasActiveBashEnv(nestedState)) {
+			startupProblem = "BASH_ENV startup files can redefine deletion commands";
+		}
+		const loadsStartupFiles =
+			(login && !noprofile) || (interactive && (rcFileSpecified ? rcFile !== "/dev/null" : !norc));
+		if (loadsStartupFiles) {
+			startupProblem ??= "interactive or login shell startup files can redefine deletion commands";
+		}
+		if (startupProblem) {
 			const scopedCtx: Context = {
 				...ctx,
-				unmodeledScope: ctx.unmodeledScope ?? "BASH_ENV startup files can redefine deletion commands",
+				unmodeledScope: ctx.unmodeledScope ?? startupProblem,
 			};
 			const problem = checkNested(scripts ?? [], nestedState, scopedCtx, depth);
 			ctx.linksMayChange ||= scopedCtx.linksMayChange;
@@ -2100,6 +2331,7 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 		if (innerCommand.splitString || (innerBase && SHELLS.has(innerBase)) || (innerName && !innerBase)) {
 			return refusal("a nested xargs command cannot be checked");
 		}
+		const runtimeState = overlayStateDelta(unwrapped.child, innerCommand.child, state);
 		if (parsed.replacement?.kind === "J") {
 			if (innerBase !== "rm" && innerBase !== "find") return undefined;
 			if (innerCommand.chdirs.length || parsed.inputModeUnchecked) {
@@ -2115,7 +2347,9 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 				const fixed = innerArgs.flatMap(arg => expandWord(arg, state, ctx));
 				const checkRm = (expansions: Expansion[]) => {
 					const operands = recursiveRmOperandsFromExpansions(expansions);
-					return operands ? checkOperands(operands, state, ctx) : undefined;
+					if (!operands) return undefined;
+					const runtimeProblem = checkWindowsRuntimeForOperands(inner, operands, runtimeState, ctx);
+					return runtimeProblem ? refusal(runtimeProblem) : checkOperands(operands, state, ctx);
 				};
 				if (items.length === 0) return checkRm(fixed);
 				const usesReplacement = fixed.some(expansion => expansion.text?.includes(replacement));
@@ -2145,7 +2379,9 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 			}
 			const checkFind = (words: Word[]) => {
 				const operands = findDeleteOperands(words, state, ctx);
-				return checkOperands(operands, state, ctx);
+				if (!operands) return undefined;
+				const runtimeProblem = checkWindowsRuntimeForOperands(inner, operands, runtimeState, ctx);
+				return runtimeProblem ? refusal(runtimeProblem) : checkOperands(operands, state, ctx);
 			};
 			if (items.length === 0) return checkFind(fixedWords);
 			const usesReplacement = fixedExpansions.some(expansion => expansion.text?.includes(replacement));
@@ -2184,20 +2420,45 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 			}
 			const operands = recursiveRmOperandsFromExpansions([...fixed, ...input]);
 			if (!operands) return undefined;
-			return checkOperands(operands, state, ctx);
+			const runtimeProblem = checkWindowsRuntimeForOperands(inner, operands, runtimeState, ctx);
+			return runtimeProblem ? refusal(runtimeProblem) : checkOperands(operands, state, ctx);
 		}
 		if (innerBase !== "find") return undefined;
-		const fixed = findDeleteOperands(innerArgs, state, ctx);
-		if (!fixed) return undefined;
 		if (innerCommand.chdirs.length || parsed.inputModeUnchecked) {
 			return refusal("the xargs input mode or working directory cannot be checked");
 		}
+		// xargs appends stdin tokens to find's fixed arguments, and those tokens can
+		// supply the deletion action as well as traversal roots.
 		const input = stdinWords(simple, state, ctx);
 		if (!input) return refusal("its targets come from input that cannot be checked before the command runs");
-		return checkOperands([...fixed, ...input], state, ctx);
+		const inputWords: Word[] = [];
+		for (const item of input) {
+			const word = xargsLiteralWord(item);
+			if (!word) return refusal("its targets come from input that cannot be checked before the command runs");
+			inputWords.push(word);
+		}
+		const operands = findDeleteOperands([...innerArgs, ...inputWords], state, ctx);
+		if (!operands) return undefined;
+		const runtimeProblem = checkWindowsRuntimeForOperands(inner, operands, runtimeState, ctx);
+		return runtimeProblem ? refusal(runtimeProblem) : checkOperands(operands, state, ctx);
 	}
-	if (base === "rm") return checkOperands(recursiveRmOperands(args, state, ctx), state, ctx);
-	if (base === "find") return checkOperands(findDeleteOperands(args, state, ctx), state, ctx);
+	if (base === "rm") {
+		const operands = recursiveRmOperands(args, state, ctx);
+		if (!operands) return undefined;
+		const runtimeProblem = checkWindowsRuntimeForOperands(program, operands, unwrapped.child, ctx);
+		return runtimeProblem ? refusal(runtimeProblem) : checkOperands(operands, state, ctx);
+	}
+	if (base === "find") {
+		const operands = findDeleteOperands(args, state, ctx);
+		if (!operands) return undefined;
+		const runtimeProblem = checkWindowsRuntimeForOperands(program, operands, unwrapped.child, ctx);
+		if (runtimeProblem) return refusal(runtimeProblem);
+		for (const action of findDeletionActionPrograms(args, state, unwrapped.child, ctx)) {
+			const actionProblem = checkWindowsRuntimeForOperands(action.program, operands, action.state, ctx);
+			if (actionProblem) return refusal(actionProblem);
+		}
+		return checkOperands(operands, state, ctx);
+	}
 	return undefined;
 }
 

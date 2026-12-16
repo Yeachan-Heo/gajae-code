@@ -24,7 +24,7 @@ describe("recursive deletion preflight (parser only)", () => {
 		expect(checkRecursiveDeletion(command, { ...options, cwd: `${home}/work` }).block).toBe(true);
 	});
 
-	it.each(["/d", "/cygdrive/d", "/mnt/d"])("protects inherited HOME on %s", mount => {
+	it.each(["/d", "/cygdrive/d"])("protects inherited HOME on %s", mount => {
 		const inheritedHome = `${mount}/agent-home`;
 		const windows = {
 			platform: "win32" as const,
@@ -37,11 +37,55 @@ describe("recursive deletion preflight (parser only)", () => {
 		expect(checkRecursiveDeletion("rm -rf D:/agent-home/build", windows).block).toBe(false);
 	});
 
+	it("does not assume /mnt is a drive prefix without mount configuration", () => {
+		const windows = {
+			platform: "win32" as const,
+			shell: "C:\\cygwin64\\bin\\bash.exe",
+			posixMounts: parseWindowsPosixMounts(["C:/Users /cygdrive/c ntfs binary,posix=0,user 0 0"]),
+			home: "D:/Users/Alice",
+			cwd: "D:/work",
+			sessionRoot: "D:/work/repo",
+			env: { HOME: "D:/Users/Alice", PATH: "C:\\cygwin64\\bin" },
+		};
+		// An ordinary /mnt tree or symlink can still reach the protected home; do not
+		// reinterpret it as C:\\ through an implicit drive prefix.
+		expect(checkRecursiveDeletion("rm -rf /mnt/c/Users/Alice", windows).block).toBe(true);
+	});
+
 	it("does not trust caller HOME inside sudo shells", () => {
 		const local = { ...options, env: { HOME: "/scratch" } };
 		expect(checkRecursiveDeletion(`sudo -n -H -u agent sh -c 'rm -rf "$HOME"'`, local).block).toBe(true);
 		expect(checkRecursiveDeletion(`sudo --set-home sh -c 'rm -rf ~'`, local).block).toBe(true);
 		expect(checkRecursiveDeletion(`sudo -H rm -rf "$HOME"`, local).block).toBe(false);
+	});
+
+	it("propagates env unset and cleared environments into nested shell tilde expansion", () => {
+		const scratch = { ...options, env: { HOME: "/tmp/scratch", TMPDIR: "/tmp" } };
+		for (const command of [
+			"env -u HOME bash -c 'rm -rf ~'",
+			"env --unset HOME bash -c 'rm -rf ~'",
+			"env --unset=HOME bash -c 'rm -rf ~'",
+			"env -u HOME sh -c 'rm -rf ~'",
+			"env -i bash -c 'rm -rf ~'",
+		]) {
+			expect(checkRecursiveDeletion(command, scratch).block).toBe(true);
+		}
+		expect(checkRecursiveDeletion("env -u HOME bash -c 'rm -rf ~/build'", scratch).block).toBe(false);
+	});
+
+	it("fails closed for nested interactive and login shell startup files", () => {
+		for (const command of [
+			"bash --rcfile /tmp/rc -ic 'rm -rf ./build'",
+			"bash --init-file /tmp/rc -ic 'rm -rf ./build'",
+			"bash -ic 'rm -rf ./build'",
+			"bash -lc 'rm -rf ./build'",
+			"bash --login -c 'rm -rf ./build'",
+			"sh -lc 'rm -rf ./build'",
+		]) {
+			expect(checkRecursiveDeletion(command, options).block).toBe(true);
+		}
+		expect(checkRecursiveDeletion("bash --rcfile /tmp/rc -c 'rm -rf ./build'", options).block).toBe(false);
+		expect(checkRecursiveDeletion("bash --noprofile --login -c 'rm -rf ./build'", options).block).toBe(false);
 	});
 
 	it("models GNU env -S splitting and escapes instead of reparsing shell source", () => {
@@ -83,6 +127,14 @@ describe("recursive deletion preflight (parser only)", () => {
 		const check = (count: number) => checkRecursiveDeletion(`rm -rf /scratch/${"{a,b}".repeat(count)}`, options);
 		expect(check(6).block).toBe(false);
 		expect(check(40).block).toBe(true);
+	});
+
+	it("combines modeled xargs stdin with find's fixed arguments", () => {
+		expect(checkRecursiveDeletion("echo '/home/agent -delete' | xargs find", options).block).toBe(true);
+		expect(checkRecursiveDeletion("echo '-delete' | xargs find /home/agent", options).block).toBe(true);
+		expect(checkRecursiveDeletion("echo /home/agent | xargs find -name '*.tmp' -delete", options).block).toBe(true);
+		expect(checkRecursiveDeletion("git ls-files | xargs find", options).block).toBe(true);
+		expect(checkRecursiveDeletion("echo /tmp/build-output | xargs find", options).block).toBe(false);
 	});
 
 	it("refuses unknown find actions but permits literal searches", () => {
@@ -452,17 +504,17 @@ describe("recursive deletion preflight (parser only)", () => {
 	});
 
 	it.each([
-		["Git Bash", "C:\\Program Files\\Git\\bin\\bash.exe"],
-		["MSYS2", "C:\\msys64\\usr\\bin\\bash.exe"],
-		["Cygwin", "C:\\cygwin64\\bin\\bash.exe"],
-	])("maps POSIX-rooted cleanup through the %s shell root", (_name, shell) => {
+		["Git Bash", "C:\\Program Files\\Git\\bin\\bash.exe", "C:\\Program Files\\Git\\usr\\bin"],
+		["MSYS2", "C:\\msys64\\usr\\bin\\bash.exe", "C:\\msys64\\usr\\bin"],
+		["Cygwin", "C:\\cygwin64\\bin\\bash.exe", "C:\\cygwin64\\usr\\bin"],
+	])("maps POSIX-rooted cleanup through the %s shell root", (_name, shell, runtimePath) => {
 		const windows = {
 			platform: "win32" as const,
 			shell,
 			home: "C:/Users/Alice",
 			cwd: "C:/Users/Alice/work/repo",
 			sessionRoot: "C:/Users/Alice/work/repo",
-			env: { HOME: "C:/Users/Alice" },
+			env: { HOME: "C:/Users/Alice", PATH: runtimePath },
 		};
 		expect(checkRecursiveDeletion("rm -rf /tmp/build-output", windows).block).toBe(false);
 		expect(checkRecursiveDeletion("rm -rf /tmp/build-output/*", windows).block).toBe(false);
@@ -494,7 +546,7 @@ describe("recursive deletion preflight (parser only)", () => {
 			home: "C:/Users/Alice",
 			cwd: "D:/agent/repo",
 			sessionRoot: "D:/agent/repo",
-			env: { HOME: "C:/Users/Alice" },
+			env: { HOME: "C:/Users/Alice", PATH: "C:\\cygwin64\\bin" },
 		};
 		expect(checkRecursiveDeletion("rm -rf /mnt/c/repo", windows).block).toBe(true);
 		expect(checkRecursiveDeletion("rm -rf /mnt/c/Users/Alice", windows).block).toBe(false);
@@ -528,12 +580,79 @@ describe("recursive deletion preflight (parser only)", () => {
 			home: "C:/Users/Alice",
 			cwd: "C:/Users/Alice/work/repo",
 			sessionRoot: "C:/Users/Alice/work/repo",
-			env: { HOME: "C:/Users/Alice" },
+			env: { HOME: "C:/Users/Alice", PATH: "C:\\cygwin64\\bin" },
 		};
 		expect(checkRecursiveDeletion("rm -rf /drives/c/Users/Alice", windows).block).toBe(true);
 		expect(checkRecursiveDeletion("rm -rf /drives/c/Users/Alice/work/repo", windows).block).toBe(true);
 		// Standard directories under a verified install root remain allowed.
 		expect(checkRecursiveDeletion("rm -rf /tmp/build-output", windows).block).toBe(false);
+	});
+
+	it("resolves .. out of a Windows mount through its POSIX mountpoint parent", () => {
+		const shell = "C:\\cygwin64\\bin\\bash.exe";
+		const posixMounts = parseWindowsPosixMounts([
+			"D:/agent /mnt/c ntfs binary,posix=0,user 0 0",
+			"C:/Users /mnt/home ntfs binary,posix=0,user 0 0",
+		]);
+		const windows = {
+			platform: "win32" as const,
+			shell,
+			posixMounts,
+			home: "C:/Users/Alice",
+			cwd: "D:/agent/repo",
+			sessionRoot: "D:/agent/repo",
+			env: { HOME: "C:/Users/Alice", PATH: "C:\\cygwin64\\bin" },
+		};
+		expect(checkRecursiveDeletion("rm -rf /mnt/c/../home/Alice", windows).block).toBe(true);
+		expect(checkRecursiveDeletion("rm -rf /mnt/home/Alice", windows).block).toBe(true);
+		expect(checkRecursiveDeletion("rm -rf /mnt/c/../c/repo", windows).block).toBe(true);
+		expect(checkRecursiveDeletion("rm -rf /mnt/c/../home/safe", windows).block).toBe(false);
+	});
+
+	it("honors a configured /mnt cygdrive prefix", () => {
+		const windows = {
+			platform: "win32" as const,
+			shell: "C:\\cygwin64\\bin\\bash.exe",
+			posixMounts: parseWindowsPosixMounts(["none /mnt cygdrive binary,posix=1,user 0 0"]),
+			home: "C:/Users/Alice",
+			cwd: "D:/work",
+			sessionRoot: "D:/work/repo",
+			env: { HOME: "C:/Users/Alice", PATH: "C:\\cygwin64\\bin" },
+		};
+		expect(checkRecursiveDeletion("rm -rf /mnt/c/Users/Alice", windows).block).toBe(true);
+		expect(checkRecursiveDeletion("rm -rf /mnt/d/Users/Alice", windows).block).toBe(false);
+	});
+
+	it("fails closed when PATH selects a POSIX runtime with a different mount mapping", () => {
+		const windows = {
+			platform: "win32" as const,
+			shell: "C:\\Program Files\\Git\\bin\\bash.exe",
+			posixMounts: parseWindowsPosixMounts(["C:/Users /cygdrive/c ntfs binary,posix=0,user 0 0"]),
+			home: "C:/Users/Alice",
+			cwd: "C:/work",
+			sessionRoot: "C:/work/repo",
+			env: {
+				HOME: "C:/Users/Alice",
+				PATH: "C:\\cygwin64\\bin;C:\\Program Files\\Git\\usr\\bin",
+			},
+		};
+		expect(checkRecursiveDeletion("rm -rf /tmp/build-output", windows).block).toBe(true);
+		expect(checkRecursiveDeletion("find /tmp/build-output -delete", windows).block).toBe(true);
+		expect(checkRecursiveDeletion("echo /tmp/build-output | xargs rm -rf", windows).block).toBe(true);
+		expect(checkRecursiveDeletion("rm.exe -rf /tmp/build-output", windows).block).toBe(true);
+		expect(checkRecursiveDeletion("env PATH=C:\\cygwin64\\bin rm -rf /tmp/build-output", windows).block).toBe(true);
+		expect(
+			checkRecursiveDeletion("find . -exec env PATH=C:\\cygwin64\\bin rm -r /tmp/build-output \\;", windows).block,
+		).toBe(true);
+		// The same runtime mapping from PATH remains allowed.
+		const matching = {
+			...windows,
+			env: { HOME: "C:/Users/Alice", PATH: "C:\\Program Files\\Git\\usr\\bin" },
+		};
+		expect(checkRecursiveDeletion("rm -rf /tmp/build-output", matching).block).toBe(false);
+		// An unestablished executable runtime fails closed for POSIX-rooted targets.
+		const noPath = { ...windows, env: { HOME: "C:/Users/Alice" } };
+		expect(checkRecursiveDeletion("rm -rf /tmp/build-output", noPath).block).toBe(true);
 	});
 
 	it.skipIf(process.platform !== "linux")("checks globs from the physical cwd", () => {
