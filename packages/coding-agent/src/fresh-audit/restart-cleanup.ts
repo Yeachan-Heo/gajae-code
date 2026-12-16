@@ -18,7 +18,7 @@
  * The previous session prunes an intent only with trusted proof of its exact settlement.
  */
 import { createHash } from "node:crypto";
-import { type BigIntStats, lstatSync } from "node:fs";
+import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { logger } from "@gajae-code/utils";
@@ -51,6 +51,7 @@ import {
 import { hasUltragoalSuccessionFenceUnderPlanOwnership } from "../gjc-runtime/ultragoal-succession";
 import { canonicalJson } from "../sdk/broker/canonical-json";
 import { buildStoredSessionEntries } from "../sdk/session-readonly/format";
+import { captureManagedFileNoFollowBounded } from "../sdk/session-readonly/inspection";
 import { FileSessionReader } from "../sdk/session-readonly/storage";
 import type { FileEntry, SessionEntry, SessionPatchRecord } from "../session/session-manager";
 import {
@@ -130,6 +131,11 @@ export const FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE = "fresh-audit-re
  */
 const INTENT_DIR = "fresh-audit-restart-cleanup";
 const POINTER_FILE = "fresh-audit-restart-source.json";
+const MAX_INTENT_BYTES = 64 * 1024;
+const MAX_POINTER_BYTES = 4 * 1024;
+const MAX_INTENT_SCAN_BYTES = 1024 * 1024;
+const MAX_INTENT_FILES = 64;
+const MAX_INTENT_DIR_ENTRIES = 256;
 /** Seed ids are UUIDs ({@link newRestartSeedId}); anything else is never a file name here. */
 const SEED_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -283,12 +289,61 @@ function hasCoherentCleanupBookkeeping(raw: Record<string, unknown>, sourceSessi
 	);
 }
 
-async function readJson(filePath: string): Promise<unknown> {
+function isMissing(error: unknown): boolean {
+	return (error as NodeJS.ErrnoException).code === "ENOENT";
+}
+
+/** Anchor recovery below the supplied cwd, allowing aliases in the cwd itself. */
+function readCleanupDirectoryChain(cwd: string, dir: string): nodeFs.BigIntStats[] {
+	const chain: nodeFs.BigIntStats[] = [];
+	let current = path.resolve(cwd);
+	for (const component of path.relative(current, dir).split(path.sep)) {
+		current = path.join(current, component);
+		const stat = nodeFs.lstatSync(current, { bigint: true });
+		if (!stat.isDirectory()) throw new Error(`restart cleanup path at ${current} is not a regular directory`);
+		chain.push(stat);
+	}
+	return chain;
+}
+
+function assertCleanupDirectoryChain(cwd: string, dir: string, before: nodeFs.BigIntStats[]): void {
+	const after = readCleanupDirectoryChain(cwd, dir);
+	if (after.some((stat, index) => stat.dev !== before[index].dev || stat.ino !== before[index].ino)) {
+		throw new Error(`restart cleanup directory at ${dir} changed during read`);
+	}
+}
+
+function readCleanupBytes(
+	cwd: string,
+	filePath: string,
+	limit: number,
+	admitSize?: (size: number) => void,
+): Buffer | undefined {
+	const dir = path.dirname(filePath);
+	let before: nodeFs.BigIntStats[];
+	let bytes: Buffer;
 	try {
-		return await Bun.file(filePath).json();
+		before = readCleanupDirectoryChain(cwd, dir);
+		if (!nodeFs.lstatSync(filePath).isFile())
+			throw new Error(`restart cleanup file at ${filePath} is not a regular file`);
+		// This checks the opened descriptor and admits its size before reading or allocating any bytes.
+		bytes = captureManagedFileNoFollowBounded(filePath, limit, admitSize).bytes;
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+		if (isMissing(error)) return undefined;
+		if (error instanceof Error && error.message === "artifact_capacity_exceeded") {
+			throw new Error(`restart cleanup file at ${filePath} exceeds the ${limit}-byte limit`);
+		}
 		throw error;
+	}
+	assertCleanupDirectoryChain(cwd, dir, before);
+	return bytes;
+}
+
+function parseCleanupJson(bytes: Buffer, filePath: string): unknown {
+	try {
+		return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+	} catch {
+		throw new Error(`restart cleanup JSON at ${filePath} is malformed`);
 	}
 }
 
@@ -303,8 +358,17 @@ export async function readRestartCleanupIntent(
 	seedId: string,
 ): Promise<FreshAuditRestartCleanupIntent | undefined> {
 	const filePath = restartCleanupIntentPath(cwd, sessionId, seedId);
-	const raw = await readJson(filePath);
-	if (raw === undefined) return undefined;
+	const bytes = readCleanupBytes(cwd, filePath, MAX_INTENT_BYTES);
+	if (bytes) return parseRestartCleanupIntent(bytes, filePath, sessionId, seedId);
+}
+
+function parseRestartCleanupIntent(
+	bytes: Buffer,
+	filePath: string,
+	sessionId: string,
+	seedId: string,
+): FreshAuditRestartCleanupIntent {
+	const raw = parseCleanupJson(bytes, filePath);
 	if (
 		!isRecord(raw) ||
 		raw.version !== 1 ||
@@ -323,6 +387,35 @@ export async function readRestartCleanupIntent(
 	return raw as unknown as FreshAuditRestartCleanupIntent;
 }
 
+async function listRestartCleanupIntentNames(cwd: string, dir: string): Promise<string[]> {
+	let before: nodeFs.BigIntStats[];
+	let directory: nodeFs.Dir;
+	try {
+		before = readCleanupDirectoryChain(cwd, dir);
+		directory = await fs.opendir(dir, { bufferSize: 16 });
+	} catch (error) {
+		if (isMissing(error)) return [];
+		throw error;
+	}
+	const names: string[] = [];
+	let entries = 0;
+	try {
+		for (let entry = await directory.read(); entry; entry = await directory.read()) {
+			if (++entries > MAX_INTENT_DIR_ENTRIES) throw new Error("restart cleanup directory entry limit exceeded");
+			// The atomic writer's temporary files also occupy directory entries but are not intents.
+			if (!entry.name.endsWith(".json")) continue;
+			if (names.length === MAX_INTENT_FILES) throw new Error("restart cleanup intent file count limit exceeded");
+			names.push(entry.name);
+		}
+	} finally {
+		await directory.close();
+	}
+	assertCleanupDirectoryChain(cwd, dir, before);
+	return names;
+}
+
+class RestartCleanupScanLimitError extends Error {}
+
 /**
  * Every restart cleanup intent stored for `sessionId`, oldest first, each read
  * on its own: a file that cannot be read or is malformed is reported in
@@ -333,24 +426,31 @@ async function readRestartCleanupIntentsIsolated(
 	sessionId: string,
 ): Promise<{ intents: FreshAuditRestartCleanupIntent[]; failed: Array<{ location: string; error: string }> }> {
 	const dir = restartCleanupIntentDir(cwd, sessionId);
-	let names: string[];
-	try {
-		names = await fs.readdir(dir);
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { intents: [], failed: [] };
-		throw error;
-	}
-	const intents: FreshAuditRestartCleanupIntent[] = [];
+	const names = await listRestartCleanupIntentNames(cwd, dir);
 	const failed: Array<{ location: string; error: string }> = [];
+	const captured: Array<{ location: string; seedId: string; bytes: Buffer }> = [];
+	let totalBytes = 0;
 	for (const name of names) {
-		// The atomic writer's temporary files live here too until they are renamed.
-		if (!name.endsWith(".json")) continue;
 		const location = path.join(dir, name);
 		const seedId = name.slice(0, -".json".length);
 		try {
 			if (!SEED_ID.test(seedId)) throw new Error(`restart cleanup intent at ${location} is malformed`);
-			const intent = await readRestartCleanupIntent(cwd, sessionId, seedId);
-			if (intent) intents.push(intent);
+			const bytes = readCleanupBytes(cwd, location, MAX_INTENT_BYTES, size => {
+				if (totalBytes + size > MAX_INTENT_SCAN_BYTES)
+					throw new RestartCleanupScanLimitError("restart cleanup intent scan byte limit exceeded");
+				totalBytes += size;
+			});
+			if (bytes) captured.push({ location, seedId, bytes });
+		} catch (error) {
+			if (error instanceof RestartCleanupScanLimitError) throw error;
+			failed.push({ location, error: error instanceof Error ? error.message : String(error) });
+		}
+	}
+	// Do not parse or recover an arbitrary subset if the directory exceeds a scan-wide limit.
+	const intents: FreshAuditRestartCleanupIntent[] = [];
+	for (const { location, seedId, bytes } of captured) {
+		try {
+			intents.push(parseRestartCleanupIntent(bytes, location, sessionId, seedId));
 		} catch (error) {
 			failed.push({ location, error: error instanceof Error ? error.message : String(error) });
 		}
@@ -371,8 +471,9 @@ export async function readRestartCleanupIntents(
 
 async function readSourcePointer(cwd: string, sessionId: string): Promise<FreshAuditRestartSourcePointer | undefined> {
 	const filePath = restartSourcePointerPath(cwd, sessionId);
-	const raw = await readJson(filePath);
-	if (raw === undefined) return undefined;
+	const bytes = readCleanupBytes(cwd, filePath, MAX_POINTER_BYTES);
+	if (bytes === undefined) return undefined;
+	const raw = parseCleanupJson(bytes, filePath);
 	if (
 		!isRecord(raw) ||
 		raw.version !== 1 ||
@@ -388,13 +489,25 @@ async function readSourcePointer(cwd: string, sessionId: string): Promise<FreshA
 	return raw as unknown as FreshAuditRestartSourcePointer;
 }
 
-const writerOptions = (cwd: string, sessionId: string, verb: string) => ({
+const writerOptions = (cwd: string, sessionId: string, verb: string, revisionReadLimit: number) => ({
 	cwd,
+	revisionReadLimit,
 	policy: "source" as const,
 	sourceFileMode: 0o600 as const,
 	expectedRevision: 0,
 	audit: { category: "state" as const, verb, owner: "gjc-runtime" as const, sessionId },
 });
+
+function assertCleanupWriteSize(
+	record: FreshAuditRestartCleanupIntent | FreshAuditRestartSourcePointer,
+	revision: number,
+	limit: number,
+): void {
+	// The guarded source writer adds only the revision, pretty-prints, and ends with a newline.
+	if (Buffer.byteLength(`${JSON.stringify({ ...record, state_revision: revision }, null, 2)}\n`) > limit) {
+		throw new Error(`restart cleanup ${record.kind} exceeds the ${limit}-byte limit`);
+	}
+}
 
 async function removeIfPresent(cwd: string, filePath: string, sessionId: string): Promise<void> {
 	await removeFileAudited(filePath, {
@@ -1380,25 +1493,27 @@ export async function prepareRestartCleanup(input: {
 		runs,
 		status: "pending",
 	};
+	const pointer: FreshAuditRestartSourcePointer = {
+		version: 1,
+		kind: "fresh_audit_restart_source",
+		sourceSessionId,
+		successorSessionId,
+		seedId: input.seedId,
+	};
 	try {
+		assertCleanupWriteSize(intent, 1, MAX_INTENT_BYTES);
+		assertCleanupWriteSize(pointer, 1, MAX_POINTER_BYTES);
 		const published = await writeGuardedJsonAtomic(
 			restartCleanupIntentPath(cwd, sourceSessionId, input.seedId),
 			intent,
-			writerOptions(cwd, sourceSessionId, "write"),
+			writerOptions(cwd, sourceSessionId, "write", MAX_INTENT_BYTES),
 		);
 		if (!published.written) throw new Error("Could not persist restart cleanup intent.");
 		Object.assign(intent, { state_revision: published.revision });
-		const pointer: FreshAuditRestartSourcePointer = {
-			version: 1,
-			kind: "fresh_audit_restart_source",
-			sourceSessionId,
-			successorSessionId,
-			seedId: input.seedId,
-		};
 		await writeGuardedJsonAtomic(
 			restartSourcePointerPath(cwd, successorSessionId),
 			pointer,
-			writerOptions(cwd, successorSessionId, "write"),
+			writerOptions(cwd, successorSessionId, "write", MAX_POINTER_BYTES),
 		);
 	} catch {
 		if (persistedStateRevision(intent) > 0)
@@ -1478,6 +1593,7 @@ export async function completeRestartCleanup(
 				) {
 					throw new Error("Restart cleanup intent changed before settlement.");
 				}
+				assertCleanupWriteSize(record, expectedRevision + 1, MAX_INTENT_BYTES);
 				if (settled) {
 					// A crash after attestation but before the CAS leaves a retryable pending intent.
 					// A crash after the CAS leaves an exactly attested completion to prune.
@@ -1488,7 +1604,7 @@ export async function completeRestartCleanup(
 					);
 				}
 				await writeGuardedJsonAtomic(file, record, {
-					...writerOptions(cwd, sourceSessionId, settled ? "complete" : "write"),
+					...writerOptions(cwd, sourceSessionId, settled ? "complete" : "write", MAX_INTENT_BYTES),
 					expectedRevision,
 					lockHeld: true,
 				});
@@ -1581,7 +1697,7 @@ export async function readCommittedRestartBranch(
 	const leaf = manager.getLeafId();
 	if (!sessionFile || leaf === null) throw fail();
 	const { bytes, stat } = new FileSessionReader().readSnapshotSync(sessionFile);
-	const assertSnapshotCurrent = (current: BigIntStats) => {
+	const assertSnapshotCurrent = (current: nodeFs.BigIntStats) => {
 		assertCurrent();
 		if (
 			!matchesFreshAuditTransitionIdentity(manager, identity) ||
@@ -1618,7 +1734,10 @@ export async function readCommittedRestartBranch(
 		branch.push(entry);
 		id = entry.parentId;
 	}
-	return { entries: branch, assertUnchanged: () => assertSnapshotCurrent(lstatSync(sessionFile, { bigint: true })) };
+	return {
+		entries: branch,
+		assertUnchanged: () => assertSnapshotCurrent(nodeFs.lstatSync(sessionFile, { bigint: true })),
+	};
 }
 
 /** Verify the warning and its branch from the same committed transcript read, not the resident copy. */

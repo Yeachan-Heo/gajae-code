@@ -8,9 +8,14 @@ import {
 	completeRestartCleanup,
 	prepareRestartCleanup,
 	readRestartCleanupIntent,
+	recoverRestartCleanup,
+	restartCleanupDigest,
+	restartCleanupIntentDir,
+	restartCleanupIntentPath,
 	type SupersedeTargets,
 	supersedeActiveWorkflows,
 } from "../../src/fresh-audit/restart-cleanup";
+import { recordRestartSeedProvenance } from "../../src/fresh-audit/seed-provenance";
 import { runNativeRalplanCommand } from "../../src/gjc-runtime/ralplan-runtime";
 import {
 	activeEntryPath,
@@ -89,7 +94,7 @@ async function liveRalplan(cwd: string) {
 	return listActiveSkills(await readVisibleSkillActiveState(cwd, SESSION_ID)).find(item => item.skill === "ralplan");
 }
 
-async function prepareRetirement(cwd: string) {
+async function prepareRetirement(cwd: string, sourceArtifact = "audit") {
 	const runs = await captureRestartTargets(cwd, SESSION_ID);
 	if (!Array.isArray(runs) || runs.length !== 1) throw new Error("expected one captured workflow");
 	const target = runs[0];
@@ -98,12 +103,34 @@ async function prepareRetirement(cwd: string) {
 	const intent = await prepareRestartCleanup({
 		cwd,
 		sourceSessionId: SESSION_ID,
-		sourceArtifact: "audit",
+		sourceArtifact,
 		successorSessionId: "successor",
 		seedId: randomUUID(),
 		runs,
 	});
 	return { intent, target, activatedAt: target.activatedAt, stateSha256: target.stateSha256 };
+}
+
+async function prepareCommittedRetirement(cwd: string) {
+	const activatedAt = await startRalplan(cwd);
+	const { intent } = await prepareRetirement(cwd, "artifact://1");
+	const agentDir = path.join(cwd, "profile");
+	await recordRestartSeedProvenance(
+		agentDir,
+		intent,
+		intent.successorSessionId,
+		{ id: "restart-seed", parentId: null, timestamp: intent.createdAt },
+		"Resume the chart export",
+		undefined,
+		restartCleanupDigest(cwd, intent),
+	);
+	return {
+		intent,
+		agentDir,
+		activatedAt,
+		intentFile: restartCleanupIntentPath(cwd, SESSION_ID, intent.seedId),
+		pointer: path.join(sessionStateDir(cwd, intent.successorSessionId), "fresh-audit-restart-source.json"),
+	};
 }
 
 async function withUltragoalSession<T>(run: () => Promise<T>): Promise<T> {
@@ -139,6 +166,177 @@ function clear(cwd: string, expected?: string, stateSha256?: string) {
 
 // Each case runs real workflow state commands under the state lock; a loaded runner needs more than 5s.
 setDefaultTimeout(30_000);
+
+describe("restart cleanup recovery input bounds", () => {
+	const intentLimit = 64 * 1024;
+	const pointerLimit = 4 * 1024;
+	const seedFor = (index: number) => `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`;
+	const padBytes = (json: string, size: number) => json + " ".repeat(size - Buffer.byteLength(json));
+
+	it("does not publish a pending record that exceeds the reader's byte limit", async () => {
+		await withTempCwd(async cwd => {
+			await expect(
+				prepareRestartCleanup({
+					cwd,
+					sourceSessionId: SESSION_ID,
+					sourceArtifact: "가".repeat(intentLimit / 2),
+					successorSessionId: "successor",
+					seedId: randomUUID(),
+					runs: "unknown",
+				}),
+			).rejects.toThrow("No restart seed was submitted.");
+			expect(await fs.readdir(cwd)).toEqual([]);
+		});
+	});
+
+	it("leaves an oversized existing pointer untouched during the writer's revision check", async () => {
+		await withTempCwd(async cwd => {
+			const { intent, pointer } = await prepareCommittedRetirement(cwd);
+			const prior = padBytes("{}", pointerLimit + 1);
+			await fs.writeFile(pointer, prior);
+			const seedId = randomUUID();
+			await expect(
+				prepareRestartCleanup({
+					cwd,
+					sourceSessionId: SESSION_ID,
+					sourceArtifact: intent.sourceArtifact,
+					successorSessionId: intent.successorSessionId,
+					seedId,
+					runs: "unknown",
+				}),
+			).rejects.toThrow("No restart seed was submitted.");
+			expect(await fs.readFile(pointer, "utf8")).toBe(prior);
+			expect(await Bun.file(restartCleanupIntentPath(cwd, SESSION_ID, seedId)).exists()).toBe(false);
+		});
+	});
+
+	it("recovers a maximum-size intent while isolating malformed, oversized and nonregular neighbors", async () => {
+		await withTempCwd(async cwd => {
+			const { intent, intentFile, agentDir, pointer } = await prepareCommittedRetirement(cwd);
+			await fs.writeFile(intentFile, padBytes(await fs.readFile(intentFile, "utf8"), intentLimit));
+			const neighbor = (index: number) => restartCleanupIntentPath(cwd, SESSION_ID, seedFor(index));
+			const oversized = padBytes(JSON.stringify({ ...intent, seedId: seedFor(2) }), intentLimit + 1);
+			await fs.writeFile(neighbor(1), "{");
+			await fs.writeFile(neighbor(2), oversized);
+			await fs.mkdir(neighbor(3));
+			await fs.writeFile(neighbor(4), Buffer.from([0xff]));
+
+			const results = await recoverRestartCleanup(cwd, SESSION_ID, { agentDir });
+			expect(results).toHaveLength(5);
+			for (const [index, error] of [
+				[1, "malformed"],
+				[2, "byte limit"],
+				[3, "not a regular file"],
+				[4, "malformed"],
+			] as const) {
+				expect(results).toContainEqual({
+					status: "failed",
+					location: neighbor(index),
+					error: expect.stringContaining(error),
+				});
+			}
+			expect(results).toContainEqual(
+				expect.objectContaining({
+					status: "completed",
+					intent: expect.objectContaining({ seedId: intent.seedId }),
+				}),
+			);
+			expect(await liveActivatedAt(cwd)).toBeUndefined();
+			expect(await readRestartCleanupIntent(cwd, SESSION_ID, intent.seedId)).toMatchObject({ status: "complete" });
+			expect(await Bun.file(pointer).exists()).toBe(false);
+			expect(await fs.readFile(neighbor(1), "utf8")).toBe("{");
+			expect(await fs.readFile(neighbor(2), "utf8")).toBe(oversized);
+			expect((await fs.lstat(neighbor(3))).isDirectory()).toBe(true);
+			expect(await fs.readFile(neighbor(4))).toEqual(Buffer.from([0xff]));
+		});
+	});
+
+	it.each([
+		["pointer", "oversized", "byte limit"],
+		["pointer", "malformed", "malformed"],
+		["pointer", "symlink", "not a regular file"],
+		["intent", "oversized", "byte limit"],
+		["intent", "symlink", "not a regular file"],
+		["intent directory", "symlink", "not a regular directory"],
+	] as const)("rejects a %s that is %s before successor recovery changes state", async (record, problem, error) => {
+		await withTempCwd(async cwd => {
+			const { intent, intentFile, agentDir, pointer, activatedAt } = await prepareCommittedRetirement(cwd);
+			const file = record === "pointer" ? pointer : record === "intent" ? intentFile : path.dirname(intentFile);
+			const saved = `${file}.saved`;
+			await fs.rename(file, saved);
+			if (problem === "symlink") {
+				await fs.symlink(saved, file, record === "intent directory" ? "dir" : "file");
+			} else {
+				const limit = record === "pointer" ? pointerLimit : intentLimit;
+				const bytes = problem === "malformed" ? "{" : padBytes(await fs.readFile(saved, "utf8"), limit + 1);
+				await fs.writeFile(file, bytes);
+			}
+			const before = await snapshotTree(path.join(cwd, ".gjc"));
+			let notices = 0;
+			const results = await recoverRestartCleanup(cwd, intent.successorSessionId, {
+				agentDir,
+				onUnverified: () => {
+					notices++;
+				},
+			});
+			expect(results).toEqual([{ status: "failed", location: pointer, error: expect.stringContaining(error) }]);
+			expect(notices).toBe(1);
+			if (record === "intent directory") {
+				expect(await recoverRestartCleanup(cwd, SESSION_ID, { agentDir })).toEqual([
+					{ status: "failed", location: file, error: expect.stringContaining(error) },
+				]);
+			}
+			expect(await liveActivatedAt(cwd)).toBe(activatedAt);
+			expect(await snapshotTree(path.join(cwd, ".gjc"))).toEqual(before);
+			if (problem === "symlink") expect(await fs.readlink(file)).toBe(saved);
+
+			await fs.unlink(file);
+			await fs.rename(saved, file);
+			await fs.writeFile(pointer, padBytes(await fs.readFile(pointer, "utf8"), pointerLimit));
+			expect(await recoverRestartCleanup(cwd, intent.successorSessionId, { agentDir })).toMatchObject([
+				{ status: "completed", intent: { seedId: intent.seedId } },
+			]);
+			expect(await liveActivatedAt(cwd)).toBeUndefined();
+			expect(await Bun.file(pointer).exists()).toBe(false);
+		});
+	});
+
+	it.each([
+		["scan byte", 16],
+		["intent file count", 64],
+		["directory entry", 256],
+	] as const)("fails a source scan over the %s limit and recovers at the boundary", async (limit, count) => {
+		await withTempCwd(async cwd => {
+			const { intent, intentFile, agentDir, activatedAt } = await prepareCommittedRetirement(cwd);
+			const dir = restartCleanupIntentDir(cwd, SESSION_ID);
+			const bytes = limit === "scan byte";
+			const entries = limit === "directory entry";
+			if (bytes) await fs.writeFile(intentFile, padBytes(await fs.readFile(intentFile, "utf8"), intentLimit));
+			const extra = (index: number) =>
+				entries ? path.join(dir, `writer-${index}.tmp`) : restartCleanupIntentPath(cwd, SESSION_ID, seedFor(index));
+			for (let index = 1; index <= count; index++) {
+				const json = JSON.stringify({ ...intent, seedId: seedFor(index) });
+				await fs.writeFile(extra(index), entries ? "" : bytes ? padBytes(json, intentLimit) : json);
+			}
+			const before = await snapshotTree(path.join(cwd, ".gjc"));
+			expect(await recoverRestartCleanup(cwd, SESSION_ID, { agentDir })).toEqual([
+				{ status: "failed", location: dir, error: expect.stringContaining(`${limit} limit exceeded`) },
+			]);
+			expect(await liveActivatedAt(cwd)).toBe(activatedAt);
+			expect(await snapshotTree(path.join(cwd, ".gjc"))).toEqual(before);
+
+			await fs.unlink(extra(count));
+			const results = await recoverRestartCleanup(cwd, SESSION_ID, { agentDir });
+			expect(results.filter(row => row.status === "completed")).toMatchObject([
+				{ intent: { seedId: intent.seedId } },
+			]);
+			expect(results.filter(row => row.status !== "completed").map(row => row.status)).toEqual(
+				entries ? [] : Array(count - 1).fill("uncommitted"),
+			);
+			expect(await liveActivatedAt(cwd)).toBeUndefined();
+		});
+	});
+});
 
 describe("gjc state clear --expect-activated-at", () => {
 	it("clears the run it names", async () => {

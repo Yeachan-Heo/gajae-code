@@ -5,6 +5,7 @@ import type { FileHandle } from "node:fs/promises";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type FileLockOptions, withFileLock } from "../config/file-lock";
+import { captureManagedFileNoFollowBounded } from "../sdk/session-readonly/inspection";
 import type { ActiveSubskillEntry, SkillActiveEntry, SkillActiveState } from "../skill-state/active-state";
 import {
 	type AuditEntry,
@@ -97,6 +98,8 @@ export type StateWritePolicy = "source" | "cache";
 
 export interface GuardedStateWriterOptions extends StateWriterOptions {
 	policy: StateWritePolicy;
+	/** Ordinary JSON revision reads with this bound reject corrupt or oversized existing records. */
+	revisionReadLimit?: number;
 	expectedRevision?: number;
 	sourceRevision?: number;
 }
@@ -507,8 +510,12 @@ async function atomicRemove(filePath: string): Promise<boolean> {
 	return true;
 }
 
-async function readJsonIfPresent(filePath: string): Promise<unknown | undefined> {
+async function readJsonIfPresent(filePath: string, limit?: number): Promise<unknown | undefined> {
 	try {
+		if (limit !== undefined) {
+			const { bytes } = captureManagedFileNoFollowBounded(filePath, limit);
+			return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+		}
 		return JSON.parse(await fs.readFile(filePath, "utf-8"));
 	} catch (error) {
 		if (isErrno(error, "ENOENT")) return undefined;
@@ -928,7 +935,9 @@ async function writeGuardedResolvedJsonAtomic(
 			? strict.kind === "valid"
 				? strict.value
 				: undefined
-			: await readJsonIfPresentTolerant(filePath);
+			: options.revisionReadLimit !== undefined
+				? await readJsonIfPresent(filePath, options.revisionReadLimit)
+				: await readJsonIfPresentTolerant(filePath);
 		const currentRevision = persistedStateRevision(current);
 
 		if (options.policy === "source") {
