@@ -103,6 +103,8 @@ interface Context {
 	targets: Map<string, string>;
 	pathApi: typeof path.posix;
 	windows: boolean;
+	/** Windows install root that the selected Git Bash, Cygwin or MSYS shell exposes as POSIX `/`. */
+	posixRoot?: string;
 	darwin: boolean;
 	realpath: boolean;
 	directoryId?: (target: string) => string | undefined;
@@ -730,11 +732,87 @@ function assignedValue(value: Word, state: State, ctx: Context): Expansion[] {
 // Paths
 // ---------------------------------------------------------------------------
 
+/**
+ * Derive the POSIX root for a Windows shell from its trusted executable path.
+ * Git Bash, MSYS2 and Cygwin keep POSIX `/` at their install root. WSL's
+ * `bash.exe` launcher, arbitrary paths, and bare names have no verifiable
+ * Windows mapping and stay fail-closed.
+ */
+function windowsPosixRoot(shell: string | undefined): string | undefined {
+	if (!shell) return undefined;
+	const normalized = shell.trim().replace(/^"|"$/gu, "").replace(/\//gu, "\\");
+	const match = /^([A-Za-z]):\\(.+)$/u.exec(normalized);
+	if (!match) return undefined;
+	const parts = match[2]!.split("\\").filter(Boolean);
+	const executable = parts.pop();
+	if (!executable || !/^(?:bash|sh|dash|zsh|ksh|ash|mksh)(?:\.exe)?$/iu.test(executable)) return undefined;
+	if (parts.at(-1)?.toLowerCase() !== "bin") return undefined;
+	parts.pop();
+	if (/^(?:usr|mingw32|mingw64|ucrt64|clang64|clangarm64)$/iu.test(parts.at(-1) ?? "")) parts.pop();
+	if (parts.length === 0) return undefined;
+	return `${match[1]!.toUpperCase()}:\\${parts.join("\\")}`;
+}
+
+function driveMount(parts: string[], index: number): { root: string; consumed: number } | undefined {
+	const part = parts[index];
+	if (part && /^[A-Za-z]$/u.test(part)) return { root: `${part.toUpperCase()}:\\`, consumed: 1 };
+	const next = parts[index + 1];
+	if ((part === "cygdrive" || part === "mnt") && next && /^[A-Za-z]$/u.test(next)) {
+		return { root: `${next.toUpperCase()}:\\`, consumed: 2 };
+	}
+	return undefined;
+}
+
+function mapWindowsPosixPath(target: string, ctx: Context): string {
+	const posixRoot = ctx.posixRoot!;
+	if (/[?[*]/u.test(target)) {
+		// Keep the remainder verbatim so checkGlob still rejects wildcards or
+		// `..` in a directory before any normalization can hide them.
+		return `${posixRoot.replace(/\\/gu, "/")}/${target.slice(1)}`;
+	}
+	const parts = target.slice(1).split("/");
+	let current = posixRoot;
+	let atRoot = true;
+	let mountedRoot: string | undefined;
+	for (let index = 0; index < parts.length; index += 1) {
+		const part = parts[index]!;
+		if (part === "" || part === ".") continue;
+		if (part === "..") {
+			if (atRoot) continue;
+			if (mountedRoot && keyOf(current, ctx) === keyOf(mountedRoot, ctx)) {
+				current = posixRoot;
+				atRoot = true;
+				mountedRoot = undefined;
+				continue;
+			}
+			current = ctx.pathApi.dirname(current);
+			if (keyOf(current, ctx) === keyOf(posixRoot, ctx)) atRoot = true;
+			continue;
+		}
+		if (atRoot) {
+			const mount = driveMount(parts, index);
+			if (mount) {
+				current = mount.root;
+				mountedRoot = mount.root;
+				atRoot = false;
+				index += mount.consumed - 1;
+				continue;
+			}
+		}
+		const next = ctx.pathApi.join(current, part);
+		current = canonical(next, ctx).at(-1) ?? next;
+		atRoot = keyOf(current, ctx) === keyOf(posixRoot, ctx);
+	}
+	return current;
+}
+
 /** Translate MSYS, Cygwin and WSL drive mounts on a Windows host. */
 function toHostPath(target: string, ctx: Context): string {
 	if (!ctx.windows) return target;
 	const match = /^\/(?:(?:cygdrive|mnt)\/)?([A-Za-z])(?=\/|$)(.*)$/u.exec(target);
-	return match ? `${match[1]!.toUpperCase()}:${match[2] || "/"}` : target;
+	if (match) return `${match[1]!.toUpperCase()}:${match[2] || "/"}`;
+	if (ctx.posixRoot && /^\/(?!\/)/u.test(target)) return mapWindowsPosixPath(target, ctx);
+	return target;
 }
 
 function keyOf(target: string, ctx: Context): string {
@@ -773,6 +851,7 @@ function protectedTargets(cwd: string, homes: Set<string>, sessionRoot: string |
 	};
 	const { pathApi } = ctx;
 	for (const form of canonical(cwd, ctx)) add(pathApi.parse(form).root, "the filesystem root");
+	if (ctx.posixRoot) add(ctx.posixRoot, "the shell's POSIX root");
 	for (const home of homes) {
 		for (const form of canonical(home, ctx)) add(form, "the home directory");
 	}
@@ -1201,6 +1280,118 @@ function checkOperands(operands: Expansion[] | undefined, state: State, ctx: Con
 	return undefined;
 }
 
+const GIT_READ_ONLY = new Set([
+	"status",
+	"diff",
+	"log",
+	"show",
+	"ls-files",
+	"ls-tree",
+	"ls-remote",
+	"rev-parse",
+	"rev-list",
+	"describe",
+	"blame",
+	"grep",
+	"cat-file",
+	"show-ref",
+	"for-each-ref",
+	"merge-base",
+	"name-rev",
+	"shortlog",
+	"version",
+	"help",
+	"check-ignore",
+	"diff-files",
+	"diff-index",
+	"diff-tree",
+	"check-ref-format",
+	"count-objects",
+	"fsck",
+	"reflog",
+]);
+const PATH_MUTATING_COMMANDS = new Set([
+	"tar",
+	"unzip",
+	"7z",
+	"7za",
+	"7zr",
+	"bsdtar",
+	"bsdcpio",
+	"cpio",
+	"pax",
+	"cp",
+	"rsync",
+	"install",
+	"ditto",
+	"scp",
+	"gunzip",
+	"bunzip2",
+	"xz",
+]);
+const GIT_OPTIONS_WITH_ARGUMENT = new Set([
+	"-C",
+	"-c",
+	"--git-dir",
+	"--work-tree",
+	"--namespace",
+	"--super-prefix",
+	"--config-env",
+]);
+const PACKAGE_INSTALL_SUBCOMMANDS = new Set([
+	"install",
+	"i",
+	"add",
+	"ci",
+	"link",
+	"unlink",
+	"update",
+	"upgrade",
+	"rebuild",
+	"create",
+]);
+
+function gitSubcommand(args: Word[], state: State, ctx: Context): string | undefined {
+	for (let index = 0; index < args.length; index += 1) {
+		const text = textOf(args[index], state, ctx);
+		if (text === undefined) return undefined;
+		if (text === "--") return textOf(args[index + 1], state, ctx);
+		if (text.startsWith("-")) {
+			if (GIT_OPTIONS_WITH_ARGUMENT.has(text)) index += 1;
+			continue;
+		}
+		return text;
+	}
+	return undefined;
+}
+
+function firstCommandWord(args: Word[], state: State, ctx: Context): string | undefined {
+	for (const arg of args) {
+		const text = textOf(arg, state, ctx);
+		if (text && !text.startsWith("-")) return text;
+	}
+	return undefined;
+}
+
+/**
+ * Opaque materialization commands can create symlinks or replace paths after
+ * preflight has inspected the filesystem. A later recursive deletion cannot
+ * trust path assumptions made before them.
+ */
+function commandMayChangeLinks(base: string, args: Word[], state: State, ctx: Context): boolean {
+	if (base === "ln" || base === "mv") return true;
+	if (PATH_MUTATING_COMMANDS.has(base)) return true;
+	if (base === "git") {
+		const subcommand = gitSubcommand(args, state, ctx);
+		return subcommand === undefined || !GIT_READ_ONLY.has(subcommand.toLowerCase());
+	}
+	if (["npm", "pnpm", "yarn", "bun"].includes(base)) {
+		const subcommand = firstCommandWord(args, state, ctx);
+		return subcommand !== undefined && PACKAGE_INSTALL_SUBCOMMANDS.has(subcommand.toLowerCase());
+	}
+	return false;
+}
+
 function checkSimple(simple: Simple, state: State, ctx: Context, depth: number): string | undefined {
 	const unwrapped = unwrapWords(simple.command.words, state, ctx);
 	if (unwrapped.error) return refusal(unwrapped.error);
@@ -1237,7 +1428,7 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 	) {
 		ctx.requiresFreshShell = true;
 	}
-	if (base === "ln" || base === "mv") ctx.linksMayChange = true;
+	if (commandMayChangeLinks(base, args, state, ctx)) ctx.linksMayChange = true;
 	if (base === "eval") {
 		// The standalone agent setup emits environment assignments, not arbitrary script input.
 		const parts = args[0]?.parts;
@@ -1361,8 +1552,37 @@ function assign(assignment: Assignment, state: State, ctx: Context) {
 	state.vars.set(assignment.name, value);
 }
 
+function resolvePhysicalDirectory(base: string, target: string, ctx: Context): string | undefined {
+	const { pathApi } = ctx;
+	if (!ctx.realpath) return undefined;
+	const absolute = pathApi.isAbsolute(target);
+	const start = absolute ? pathApi.parse(target).root : (canonical(base, ctx).at(-1) ?? base);
+	if (!pathApi.isAbsolute(start)) return undefined;
+	let current = start;
+	const parts = (absolute ? target.slice(start.length) : target).split(ctx.windows ? /[\\/]/u : /\//u);
+	for (const part of parts) {
+		if (part === "" || part === ".") continue;
+		if (part === "..") {
+			current = pathApi.dirname(current);
+			continue;
+		}
+		const next = pathApi.join(current, part);
+		try {
+			current = fs.realpathSync(next);
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			// A missing component has no link to follow yet. Any other failure
+			// leaves the physical parent uncertain.
+			if (code !== "ENOENT" && code !== "ENOTDIR") return undefined;
+			current = next;
+		}
+	}
+	return current;
+}
+
 function changeDirectory(simple: Simple, program: string, args: Word[], state: State, child: State, ctx: Context) {
 	let index = 0;
+	let physical = false;
 	if (program === "cd") {
 		while (index < args.length) {
 			const option = textOf(args[index], state, ctx);
@@ -1371,6 +1591,11 @@ function changeDirectory(simple: Simple, program: string, args: Word[], state: S
 				break;
 			}
 			if (!/^-[LPe@]+$/u.test(option ?? "")) break;
+			// Bash applies the last of -L/-P on the command line.
+			for (const flag of option!.slice(1)) {
+				if (flag === "P") physical = true;
+				else if (flag === "L") physical = false;
+			}
 			index++;
 		}
 	}
@@ -1392,11 +1617,22 @@ function changeDirectory(simple: Simple, program: string, args: Word[], state: S
 			return;
 		}
 		const dir = toHostPath(target.text, ctx);
+		if (ctx.windows && /^\/(?!\/)/u.test(dir)) {
+			state.cwdUnknown = true;
+			return;
+		}
 		if (search && !ctx.pathApi.isAbsolute(dir) && !/^\.\.?(?:\/|$)/u.test(target.text)) {
 			state.cwdUnknown = true;
 			return;
 		}
-		for (const cwd of state.cwds) next.add(ctx.pathApi.resolve(cwd, dir));
+		for (const cwd of state.cwds) {
+			const resolved = physical ? resolvePhysicalDirectory(cwd, dir, ctx) : ctx.pathApi.resolve(cwd, dir);
+			if (resolved === undefined) {
+				state.cwdUnknown = true;
+				return;
+			}
+			next.add(resolved);
+		}
 	}
 	// Inside `cd dir && ...` the shell is in `dir`; after that chain `cd` may have failed.
 	if (simple.command.next === "&&") {
@@ -1558,6 +1794,10 @@ export function checkRecursiveDeletion(
 		linksMayChange: false,
 		requiresFreshShell: false,
 	};
+	if (windows) {
+		const posixRoot = windowsPosixRoot(options.shell);
+		if (posixRoot) ctx.posixRoot = canonical(pathApi.resolve(posixRoot), ctx).at(-1) ?? pathApi.resolve(posixRoot);
+	}
 	if (options.shell && !SHELLS.has(executable(options.shell, ctx))) {
 		ctx.unmodeledScope = "recursive deletion cannot be checked for the configured shell";
 	}

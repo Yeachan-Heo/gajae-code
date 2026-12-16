@@ -100,9 +100,11 @@ Tool-call executions pass `sessionKey: this.session.getSessionId?.()`, when avai
 
 Ordinary foreground Bash tool calls remain eligible for reuse. Commands involving `rm`, `find`, `xargs`, nested shells, `eval`, `trap`, or dynamically expanded program names run one-shot so deletion preflight does not depend on state left by earlier calls. Supply needed variables in the call environment or set them in the same script.
 
-Deletion preflight refuses recursive removal after `mv`, `ln`, or shell function definitions, and when the configured shell uses an unsupported dialect such as Fish. It also refuses shell actions under `find` and `xargs`, even for non-deleting scripts, because their arguments can change at execution time. Use a separate call with explicit paths for cleanup.
+Deletion preflight refuses recursive removal after link- or path-changing commands such as `mv`, `ln`, `git clone`/`git checkout` or archive extraction, after shell function definitions, and when the configured shell uses an unsupported dialect such as Fish. It also refuses shell actions under `find` and `xargs`, even for non-deleting scripts, because their arguments can change at execution time. Use a separate call with explicit paths for cleanup.
 
-Preflight treats `HOME` inside a `sudo` child as unknown because policy can reset it. It refuses `find` arguments whose expansion is unknown and limits brace expansion to 64 results per word. Directory identity checks also protect aliases such as bind mounts without following a final symlink.
+Preflight tracks `cd -P` through symlinked path components before treating `..` as a parent reference. Unresolved command substitutions remain fail-closed, so a temporary path assigned from a command such as `tmp=$(mktemp -d); rm -rf "$tmp"` is refused unless its destination is known statically.
+
+On Windows, POSIX-rooted operands are mapped through the selected Git Bash, Cygwin or MSYS shell install root when that root can be derived from the configured shell path; otherwise POSIX-rooted recursive deletions are refused. Preflight treats `HOME` inside a `sudo` child as unknown because policy can reset it. It refuses `find` arguments whose expansion is unknown and limits brace expansion to 64 results per word. Directory identity checks also protect aliases such as bind mounts without following a final symlink.
 
 ## Shell config and snapshot behavior
 

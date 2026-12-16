@@ -333,6 +333,72 @@ describe("recursive deletion preflight (parser only)", () => {
 		expect(checkRecursiveDeletion("rm -rf /proc/self/cwd", alias).block).toBe(false);
 	});
 
+	it.each([
+		"git clone /tmp/repo /tmp/pivot && rm -rf /tmp/pivot/home/agent",
+		"git -C /tmp clone --depth 1 /tmp/repo /tmp/pivot; rm -rf /tmp/pivot/home/agent",
+		"git checkout -- . && rm -rf /tmp/pivot/home/agent",
+		"git switch main && rm -rf /tmp/pivot/home/agent",
+		"tar -xf /tmp/pivot.tar -C /tmp/pivot && rm -rf /tmp/pivot/home/agent",
+		"unzip /tmp/pivot.zip -d /tmp/pivot && rm -rf /tmp/pivot/home/agent",
+		"cp -a /tmp/source /tmp/pivot && rm -rf /tmp/pivot/home/agent",
+	])("refuses recursive deletion after opaque path mutation: %s", command => {
+		expect(checkRecursiveDeletion(command, { ...options, cwd: "/tmp/start" }).block).toBe(true);
+	});
+
+	it("allows recursive deletion after a read-only git command", () => {
+		expect(checkRecursiveDeletion("git status && rm -rf /tmp/pivot", { ...options, cwd: "/tmp/start" }).block).toBe(
+			false,
+		);
+	});
+
+	it.skipIf(process.platform === "win32")("resolves cd -P component-by-component before ..", () => {
+		const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "rm-guard-cdp-")));
+		try {
+			const protectedHome = path.join(root, "home", "agent");
+			const subdir = path.join(protectedHome, "subdir");
+			const start = path.join(root, "start");
+			fs.mkdirSync(subdir, { recursive: true });
+			fs.mkdirSync(start, { recursive: true });
+			fs.symlinkSync(subdir, path.join(start, "link"));
+			const local = { home: protectedHome, cwd: start, env: { HOME: protectedHome } };
+			expect(checkRecursiveDeletion('CDPATH=; cd -P link/.. && rm -rf "$PWD"', local).block).toBe(true);
+			expect(checkRecursiveDeletion('CDPATH=; cd -LP link/.. && rm -rf "$PWD"', local).block).toBe(true);
+			expect(checkRecursiveDeletion('CDPATH=; cd -PL link/.. && rm -rf "$PWD"', local).block).toBe(false);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it.each([
+		["Git Bash", "C:\\Program Files\\Git\\bin\\bash.exe"],
+		["MSYS2", "C:\\msys64\\usr\\bin\\bash.exe"],
+		["Cygwin", "C:\\cygwin64\\bin\\bash.exe"],
+	])("maps POSIX-rooted cleanup through the %s shell root", (_name, shell) => {
+		const windows = {
+			platform: "win32" as const,
+			shell,
+			home: "C:/Users/Alice",
+			cwd: "C:/Users/Alice/work/repo",
+			sessionRoot: "C:/Users/Alice/work/repo",
+			env: { HOME: "C:/Users/Alice" },
+		};
+		expect(checkRecursiveDeletion("rm -rf /tmp/build-output", windows).block).toBe(false);
+		expect(checkRecursiveDeletion("rm -rf /tmp/build-output/*", windows).block).toBe(false);
+		expect(checkRecursiveDeletion("rm -rf /tmp/../../c/Users/Alice", windows).block).toBe(true);
+		expect(checkRecursiveDeletion("rm -rf /", windows).block).toBe(true);
+		expect(checkRecursiveDeletion("rm -rf /c/Users/Alice", windows).block).toBe(true);
+	});
+
+	it("keeps POSIX-rooted cleanup fail-closed when the shell mapping is unavailable", () => {
+		const windows = {
+			platform: "win32" as const,
+			shell: "C:\\Windows\\System32\\bash.exe",
+			home: "C:/Users/Alice",
+			cwd: "C:/Users/Alice/work/repo",
+		};
+		expect(checkRecursiveDeletion("rm -rf /tmp/build-output", windows).block).toBe(true);
+	});
+
 	it.skipIf(process.platform !== "linux")("checks globs from the physical cwd", () => {
 		const alias = { ...options, sessionRoot: process.cwd(), cwd: "/proc/self/cwd" };
 		expect(checkRecursiveDeletion("rm -rf *", alias).block).toBe(true);
