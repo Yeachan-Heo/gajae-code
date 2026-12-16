@@ -50,6 +50,7 @@ import {
 	waitForReplayProcessWithTimeout,
 	withExistingUltragoalPlanOwnership,
 } from "@gajae-code/coding-agent/gjc-runtime/ultragoal-runtime";
+import { projectUltragoalRun } from "@gajae-code/coding-agent/gjc-runtime/workflow-recovery-projection";
 import { ensureWorkflowSkillActivationSeed } from "@gajae-code/coding-agent/hooks/skill-state";
 import { readVisibleSkillActiveState } from "@gajae-code/coding-agent/skill-state/active-state";
 import { PNG_SIGNATURE, pngChunk } from "../helpers/png";
@@ -6727,6 +6728,77 @@ describe("ultragoal mode-state + HUD reconciliation (#342)", () => {
 			goal_id: "G001",
 			status: "complete",
 		});
+	});
+
+	it("keeps completed history out of compaction recovery during a legacy Ultragoal handoff", async () => {
+		const cwd = await fs.realpath(await tempDir());
+		const sessionId = TEST_SESSION_ID;
+		const { goalsPath, ledgerPath } = getUltragoalPaths(cwd, sessionId);
+		const plan = {
+			version: 1,
+			gjcObjective: "Previous Ultragoal objective",
+			createdAt: "2025-01-01T00:00:00.000Z",
+			updatedAt: "2025-01-01T01:00:00.000Z",
+			goals: [{ id: "G001", title: "Previous story", status: "complete" }],
+		};
+		const planText = JSON.stringify(plan);
+		await Bun.write(goalsPath, planText);
+		await Bun.write(ledgerPath, '{"event":"goal_checkpointed","status":"complete","goalId":"G001"}\n');
+		const recover = () => projectUltragoalRun({ cwd, sessionId });
+		const history = {
+			objective: plan.gjcObjective,
+			nextAction: { actionClass: "final-aggregate-checkpoint" },
+		};
+		expect(await recover()).toMatchObject(history);
+
+		const seed = await ensureWorkflowSkillActivationSeed({ cwd, sessionId, skill: "autoresearch" });
+		expect(seed.seeded).toBe(true);
+		const handoff = await runNativeStateCommand(
+			["handoff", "--mode", "autoresearch", "--to", "ultragoal", "--session-id", sessionId],
+			cwd,
+		);
+		expect(handoff.status, handoff.stderr).toBe(0);
+		const legacy = await readModeState(cwd);
+		expect(legacy.ultragoal_planning_after_plan_sha256).toBe(await modeStateDigest(goalsPath));
+		expect(await recover()).toBeUndefined();
+
+		// Recreate the base writer's callee envelope: no plan binding, but a
+		// checksummed mode receipt carrying the actual handoff identity and paths.
+		delete legacy.ultragoal_planning_after_plan_sha256;
+		const file = modeStatePath(cwd);
+		const writeMode = (state: Record<string, unknown>) =>
+			Bun.write(file, JSON.stringify(stateWriter.stampWorkflowEnvelopeChecksum(state, file)));
+		await writeMode(legacy);
+		const legacyText = await Bun.file(file).text();
+		expect(await recover()).toBeUndefined();
+		expect(await getUltragoalStatus(cwd, sessionId)).toMatchObject({ status: "goal-planning", goals: [] });
+		expect(await Bun.file(goalsPath).text()).toBe(planText);
+		expect(await Bun.file(file).text()).toBe(legacyText);
+
+		const receipt = legacy.receipt as Record<string, unknown>;
+		for (const override of [
+			{ active: false },
+			{ session_id: "different-session" },
+			{ ultragoal_planning_after_plan_sha256: "b".repeat(64) },
+			{ ultragoal_planning_after_plan_sha256: null },
+			{ receipt: { ...receipt, command: "gjc state ultragoal write" } },
+			{ receipt: { ...receipt, mutation_id: "previous-handoff" } },
+			{ receipt: { ...receipt, storage_path: sessionModeStatePath(cwd, "different-session", "ultragoal") } },
+		]) {
+			await writeMode({ ...legacy, ...override });
+			expect(await recover(), JSON.stringify(override)).toMatchObject(history);
+		}
+		await Bun.write(file, JSON.stringify({ ...JSON.parse(legacyText), objective: "tampered after stamping" }));
+		expect(await recover()).toMatchObject(history);
+
+		await Bun.write(file, legacyText);
+		const newer = new Date(Date.parse(String(legacy.handoff_at)) + 1).toISOString();
+		for (const updatedAt of [newer, legacy.handoff_at, undefined, "invalid"]) {
+			await Bun.write(goalsPath, JSON.stringify({ ...plan, updatedAt }));
+			expect(await recover()).toMatchObject(history);
+		}
+		await Bun.write(goalsPath, JSON.stringify({ ...plan, goals: [{ ...plan.goals[0], status: "active" }] }));
+		expect(await recover()).toMatchObject({ nextAction: { actionClass: "continue-current-goal", goalId: "G001" } });
 	});
 
 	it("reconcileWorkflowSkillState bypasses transition-edge validation but keeps phase validation (AC3)", async () => {

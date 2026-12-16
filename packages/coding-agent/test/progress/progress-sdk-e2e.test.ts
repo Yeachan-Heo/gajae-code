@@ -1,13 +1,19 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { activeSnapshotPath, activeStateDir, sessionUltragoalDir } from "../../src/gjc-runtime/session-layout";
+import {
+	activeSnapshotPath,
+	activeStateDir,
+	modeStatePath,
+	sessionUltragoalDir,
+} from "../../src/gjc-runtime/session-layout";
 import { modeStateDigest } from "../../src/gjc-runtime/state-runtime";
 import * as stateWriter from "../../src/gjc-runtime/state-writer";
 import { retireUltragoalPlan, withExistingUltragoalPlanOwnership } from "../../src/gjc-runtime/ultragoal-runtime";
 import { ensureWorkflowSkillActivationSeed } from "../../src/hooks/skill-state";
 import { createSdkMcpServer } from "../../src/sdk/mcp";
 import { syncSkillActiveState } from "../../src/skill-state/active-state";
+import { buildWorkflowStateReceipt, WORKFLOW_STATE_VERSION } from "../../src/skill-state/workflow-state-contract";
 import { type AdapterFixture, fixture, runDaemonCli } from "../helpers/sdk-adapter-dispositions-shared";
 
 /**
@@ -221,6 +227,82 @@ describe("session.progress through production SDK adapters", () => {
 			}
 		} finally {
 			await fs.writeFile(goalsPath, prior);
+		}
+	}, 60_000);
+
+	it("excludes completed stories from progress during an unbound legacy Ultragoal handoff", async () => {
+		const { repo: cwd, sessionId } = host;
+		const goalsPath = path.join(sessionUltragoalDir(cwd, sessionId), "goals.json");
+		const modePath = modeStatePath(cwd, sessionId, "ultragoal");
+		const prior = await Bun.file(goalsPath).text();
+		const priorMode = (await Bun.file(modePath).exists()) ? await Bun.file(modePath).text() : undefined;
+		const plan = JSON.parse(prior);
+		for (const goal of plan.goals) goal.status = "complete";
+		plan.updatedAt = "2025-01-01T01:00:00.000Z";
+		const planText = JSON.stringify(plan);
+		const handoffAt = "2025-01-02T01:00:00.000Z";
+		const receipt = buildWorkflowStateReceipt({
+			cwd,
+			sessionId,
+			skill: "ultragoal",
+			owner: "gjc-state-cli",
+			command: "gjc state ralplan handoff --to ultragoal",
+			mutationId: `ralplan:handoff:ultragoal:${handoffAt}`,
+			nowIso: handoffAt,
+		});
+		const mode = stateWriter.stampWorkflowEnvelopeChecksum(
+			{
+				skill: "ultragoal",
+				version: WORKFLOW_STATE_VERSION,
+				session_id: sessionId,
+				active: true,
+				current_phase: "goal-planning",
+				handoff_from: "ralplan",
+				handoff_at: handoffAt,
+				updated_at: handoffAt,
+				state_revision: 2,
+				receipt: { ...receipt, forced: false },
+			},
+			modePath,
+			handoffAt,
+		);
+		try {
+			await Bun.write(goalsPath, planText);
+			expect((await queryProgress()).output).toMatchObject({
+				ok: true,
+				page: { items: [{ completion: { basis: "ultragoal-stories", done: 3, total: 3, percent: 100 } }] },
+			});
+			await Bun.write(modePath, JSON.stringify(mode));
+			await syncSkillActiveState({
+				cwd,
+				sessionId,
+				skill: "ultragoal",
+				phase: "goal-planning",
+				active: true,
+				receipt,
+			});
+			expect((await queryProgress()).output).toMatchObject({
+				ok: true,
+				page: {
+					items: [
+						{
+							state: "in-progress",
+							completion: { basis: "none", done: 0, total: 0, percent: null, complete: false },
+							execution: { ultragoal: null },
+							activeWork: { story: null, workflows: [{ skill: "ultragoal", phase: "goal-planning" }] },
+							verification: { storyReceipts: null },
+							sources: { unreadable: [] },
+						},
+					],
+				},
+			});
+			expect(await Bun.file(goalsPath).text()).toBe(planText);
+			expect(await Bun.file(modePath).text()).toBe(JSON.stringify(mode));
+		} finally {
+			await Bun.write(goalsPath, prior);
+			if (priorMode === undefined) await fs.rm(modePath, { force: true });
+			else await Bun.write(modePath, priorMode);
+			await syncSkillActiveState({ cwd, sessionId, skill: "ultragoal", active: false });
 		}
 	}, 60_000);
 });

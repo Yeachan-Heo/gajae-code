@@ -3,12 +3,14 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { logger } from "@gajae-code/utils";
 import {
+	isCanonicalGjcWorkflowSkill,
 	listActiveSkills,
 	readVisibleSkillActiveStateWithStatus,
 	type SkillActiveEntry,
 	type WorkflowHudSummary,
 } from "../skill-state/active-state";
 import { buildUltragoalHudSummary as buildWorkflowUltragoalHudSummary } from "../skill-state/workflow-hud";
+import { WORKFLOW_STATE_RECEIPT_VERSION } from "../skill-state/workflow-state-version";
 import { renderCliWriteReceipt } from "./cli-write-receipt";
 import { DEFAULT_ULTRAGOAL_OBJECTIVE } from "./goal-mode-request";
 import {
@@ -52,7 +54,7 @@ export {
 } from "./ultragoal-receipt-freshness";
 
 import { isSettingsInitialized, Settings } from "../config/settings";
-import { gjcRoot, modeStatePath, sessionUltragoalDir } from "./session-layout";
+import { activeSnapshotPath, gjcRoot, modeStatePath, sessionUltragoalDir } from "./session-layout";
 import {
 	resolveGjcSessionForRead,
 	resolveGjcSessionForWrite,
@@ -67,8 +69,10 @@ import {
 	reconcileWorkflowSkillState,
 	ultragoalProjectionDigest,
 } from "./state-runtime";
+import { RequiredOnWriteEnvelopeSchema } from "./state-schema";
 import {
 	appendJsonl,
+	isSamePathIdentity,
 	persistedStateRevision,
 	readExistingStateForMutation,
 	withWorkflowStateLock,
@@ -756,7 +760,7 @@ export async function writePlan(
 	if (!current || persistedStateRevision(current) !== persistedStateRevision(plan)) {
 		throw new Error("Ultragoal plan changed before publication");
 	}
-	if (!completedUltragoalPlanDigest(snapshot)) return publish();
+	if (!completedUltragoalPlanSnapshot(snapshot)) return publish();
 	// Planning publishers lock the mode but not the plan. Hold both until
 	// publication so they cannot bind the old history between check and write.
 	return withWorkflowStateLock(
@@ -1396,15 +1400,18 @@ export async function readUltragoalPlan(cwd: string, sessionId?: string | null):
 interface UltragoalPlanSnapshot {
 	plan: UltragoalPlan;
 	sha256: string;
+	persistedUpdatedAt: string | undefined;
 }
 
 /** Read plan content and identity from one atomic file image. Do not acquire plan ownership here. */
 export async function readUltragoalPlanSnapshot(cwd: string, sessionId: string): Promise<UltragoalPlanSnapshot | null> {
 	try {
 		const bytes = await fs.readFile(getUltragoalPaths(cwd, sessionId).goalsPath);
+		const raw = JSON.parse(bytes.toString()) as JsonObject;
 		return {
-			plan: normalizePlan(JSON.parse(bytes.toString())),
+			plan: normalizePlan(raw),
 			sha256: crypto.createHash("sha256").update(bytes).digest("hex"),
+			persistedUpdatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : undefined,
 		};
 	} catch (error) {
 		if (isEnoent(error)) return null;
@@ -1412,12 +1419,10 @@ export async function readUltragoalPlanSnapshot(cwd: string, sessionId: string):
 	}
 }
 
-function completedUltragoalPlanDigest(snapshot: UltragoalPlanSnapshot | null): string | undefined {
-	if (!snapshot || snapshot.plan.supersededPlanSha256) return undefined;
+function completedUltragoalPlanSnapshot(snapshot: UltragoalPlanSnapshot | null): UltragoalPlanSnapshot | null {
+	if (!snapshot || snapshot.plan.supersededPlanSha256) return null;
 	const { goals } = snapshot.plan;
-	return goals.length > 0 && goals.every(goal => TERMINAL_OR_SKIPPED_STATUSES.has(goal.status))
-		? snapshot.sha256
-		: undefined;
+	return goals.length > 0 && goals.every(goal => TERMINAL_OR_SKIPPED_STATUSES.has(goal.status)) ? snapshot : null;
 }
 
 /** Replace any caller-supplied proof with the completed plan actually observed by the producer. */
@@ -1425,21 +1430,81 @@ export function bindUltragoalPlanningToCompletedPlan(
 	state: Record<string, unknown>,
 	snapshot: UltragoalPlanSnapshot | null,
 ): void {
-	const digest = completedUltragoalPlanDigest(snapshot);
-	if (digest) state.ultragoal_planning_after_plan_sha256 = digest;
+	const completed = completedUltragoalPlanSnapshot(snapshot);
+	if (completed) state.ultragoal_planning_after_plan_sha256 = completed.sha256;
 	else delete state.ultragoal_planning_after_plan_sha256;
 }
 
-async function planningAfterCompletion(cwd: string, sessionId: string, sha256: string): Promise<boolean> {
-	const mode = await readExistingStateForMutation(modeStatePath(cwd, sessionId, "ultragoal"));
-	return mode.kind === "valid" && isUltragoalPlanningAfterPlan(mode.value, sessionId, sha256);
+async function planningAfterCompletion(
+	cwd: string,
+	sessionId: string,
+	snapshot: UltragoalPlanSnapshot,
+): Promise<boolean> {
+	const file = modeStatePath(cwd, sessionId, "ultragoal");
+	const mode = await readExistingStateForMutation(file);
+	if (mode.kind !== "valid") return false;
+	const state = mode.value;
+	// A present binding is authoritative even when malformed or for another plan.
+	if (Object.hasOwn(state, "ultragoal_planning_after_plan_sha256")) {
+		return isUltragoalPlanningAfterPlan(state, sessionId, snapshot.sha256);
+	}
+
+	// Base handoffs didn't bind a plan digest. Recognize only the checksummed
+	// callee receipt, and only when it postdates the persisted plan timestamp.
+	const caller = state.handoff_from;
+	const at = state.handoff_at;
+	if (
+		state.session_id !== sessionId ||
+		state.skill !== "ultragoal" ||
+		state.active !== true ||
+		state.current_phase !== "goal-planning" ||
+		typeof caller !== "string" ||
+		!isCanonicalGjcWorkflowSkill(caller) ||
+		caller === "ultragoal" ||
+		typeof at !== "string" ||
+		state.updated_at !== at
+	) {
+		return false;
+	}
+	const planTime = Date.parse(snapshot.persistedUpdatedAt ?? "");
+	const handoffTime = Date.parse(at);
+	if (
+		!(planTime < handoffTime) ||
+		new Date(planTime).toISOString() !== snapshot.persistedUpdatedAt ||
+		new Date(handoffTime).toISOString() !== at
+	) {
+		return false;
+	}
+	const parsed = RequiredOnWriteEnvelopeSchema.safeParse(state);
+	if (!parsed.success || workflowEnvelopeChecksumStatus(state) !== "match") return false;
+	const { receipt } = parsed.data;
+	if (
+		receipt.version !== WORKFLOW_STATE_RECEIPT_VERSION ||
+		receipt.skill !== "ultragoal" ||
+		receipt.owner !== "gjc-state-cli" ||
+		receipt.command !== `gjc state ${caller} handoff --to ultragoal` ||
+		receipt.mutation_id !== `${caller}:handoff:ultragoal:${at}` ||
+		receipt.mutated_at !== at ||
+		(receipt.verb !== undefined && receipt.verb !== "handoff") ||
+		(receipt.to_phase !== undefined && receipt.to_phase !== "goal-planning")
+	) {
+		return false;
+	}
+	return Promise.all([
+		isSamePathIdentity(receipt.state_path, activeSnapshotPath(cwd, sessionId)),
+		isSamePathIdentity(receipt.storage_path, file),
+		isSamePathIdentity(receipt.content_sha256.covered_path, file),
+	]).then(
+		matches => matches.every(Boolean),
+		() => false,
+	);
 }
 
 /** A completed plan remains history while a new activation is planning its goals. */
 export async function readProjectedUltragoalPlan(cwd: string, sessionId: string): Promise<UltragoalPlan | null> {
 	const snapshot = await readUltragoalPlanSnapshot(cwd, sessionId);
-	const digest = completedUltragoalPlanDigest(snapshot);
-	if (digest && (await planningAfterCompletion(cwd, sessionId, digest))) return null;
+	const completed = completedUltragoalPlanSnapshot(snapshot);
+	if (completed && (await planningAfterCompletion(cwd, sessionId, completed))) return null;
 	return snapshot?.plan ?? null;
 }
 
@@ -1450,8 +1515,8 @@ async function assertUltragoalPlanNotPlanningHistory(
 	sessionId: string,
 	snapshot: UltragoalPlanSnapshot | null,
 ): Promise<void> {
-	const digest = completedUltragoalPlanDigest(snapshot);
-	if (digest && (await planningAfterCompletion(cwd, sessionId, digest))) {
+	const completed = completedUltragoalPlanSnapshot(snapshot);
+	if (completed && (await planningAfterCompletion(cwd, sessionId, completed))) {
 		throw new UltragoalPlanningHistoryError(
 			"Ultragoal is planning a new run. Run `gjc ultragoal create-goals --brief ...` first.",
 		);
@@ -1505,8 +1570,8 @@ export async function getUltragoalStatus(
 	for (const goal of plan.goals) counts[goal.status] += 1;
 	const currentGoal = plan.goals.find(goal => SCHEDULABLE_STATUSES.has(goal.status));
 	let status: UltragoalStatusSummary["status"] = "pending";
-	if (completedUltragoalPlanDigest(snapshot)) {
-		if (await planningAfterCompletion(cwd, resolvedSessionId, snapshot.sha256)) {
+	if (completedUltragoalPlanSnapshot(snapshot)) {
+		if (await planningAfterCompletion(cwd, resolvedSessionId, snapshot)) {
 			return { exists: true, status: "goal-planning", paths, counts: emptyCounts(), goals: [] };
 		}
 		status = "complete";
