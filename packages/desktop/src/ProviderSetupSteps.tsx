@@ -11,6 +11,7 @@ import { catalogStatusText, SecretInput, showQuestion, urlSuffixError, useFocusF
 import {
 	type CustomProviderDraft,
 	customProviderId,
+	isExactCustomProviderId,
 	type OpenAiApiFormat,
 	onThisComputer,
 	type ProviderCustomState,
@@ -320,7 +321,8 @@ function PresetCard({
 }
 
 /**
- * The own-server form: a name (saved as its short id), an address, the API it speaks, its key,
+ * The own-server form: a name (kept as the provider id when it is a valid one, else saved under the
+ * id it suggests), an address, the API it speaks, its key,
  * and model names unless an OpenAI-compatible server is asked for them.
  */
 function CustomForm({
@@ -421,7 +423,9 @@ function CustomForm({
 				) : (
 					id && (
 						<p className="provider-hint" id={field("name-id")}>
-							{t("providers.customId", { id })}
+							{isExactCustomProviderId(name)
+								? t("providers.customId", { id })
+								: t("providers.customIdSuggested", { id })}
 						</p>
 					)
 				)}
@@ -667,6 +671,10 @@ export function CustomStep({
 									: t("providers.customAdded", { name: state.name })
 								: state.name}
 					</h4>
+					{/* The id the add wrote (or would write), when it differs from the typed name: what a retry or replace targets. */}
+					{state.source === "custom" && state.provider && state.provider !== state.name && (
+						<p className="provider-hint">{t("providers.customId", { id: state.provider })}</p>
+					)}
 					{state.status === "saved" && state.catalogStatus ? (
 						<p className="provider-flow-status" role="status">
 							{catalogStatusText(state.catalogStatus, state.source === "custom")}

@@ -33,6 +33,31 @@ test("a broker the Host launches gets the user's environment, without the deskto
 	expect(broker).not.toHaveProperty("USERPROFILE");
 });
 
+test("both Host preparation passes retain only restrictive ACP permission settings", () => {
+	for (const mode of ["deny", " DENY ", "invalid", "allow", " ", undefined]) {
+		const prepared: Record<string, string | undefined> = {
+			...inherited(),
+			GJC_AGY_PERMISSION_MODE: mode,
+			GJC_DEVIN_PERMISSION_MODE: mode,
+			DEVIN_PERMISSION_MODE: " Normal ",
+			GJC_DEVIN_CLI_PATH: "/unexpected/devin",
+			GJC_AGY_CLI_PATH: "/unexpected/agy",
+		};
+		const expected = mode === "deny" || mode === " DENY " || mode === "invalid" ? "deny" : undefined;
+		for (let pass = 0; pass < 2; pass++) {
+			prepareDesktopEnvironment(prepared, "/data");
+			expect(prepared.GJC_DEVIN_PERMISSION_MODE).toBe(expected);
+			expect(prepared.GJC_AGY_PERMISSION_MODE).toBe(expected);
+			expect(prepared.DEVIN_PERMISSION_MODE).toBe("normal");
+			expect(prepared.GJC_DEVIN_CLI_PATH).toBeUndefined();
+			expect(prepared.GJC_AGY_CLI_PATH).toBeUndefined();
+		}
+	}
+	const prepared: Record<string, string | undefined> = { DEVIN_PERMISSION_MODE: "auto" };
+	prepareDesktopEnvironment(prepared, "/data");
+	expect(prepared.DEVIN_PERMISSION_MODE).toBeUndefined();
+});
+
 test("an isolated QA Host's broker keeps the Host's hermetic roots", () => {
 	const isolated = { ...inherited(), GJC_DESKTOP_ISOLATED: "1" };
 	const prepared: Record<string, string | undefined> = { ...isolated };

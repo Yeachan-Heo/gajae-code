@@ -102,7 +102,16 @@ export function prepareDesktopEnvironment(environment: Record<string, string | u
 	const trace = environment.GJC_DESKTOP_TRACE === "1";
 	const roots = sharedRoots.map(key => [key, environment[key]] as const);
 	const root = path.resolve(dataDir);
+	// Match utils/env's restrictive settings before loading the SDK. Dropping deny (or
+	// a malformed nonempty mode) would restore the ACP providers' permissive default.
+	const deny = ["GJC_AGY_PERMISSION_MODE", "GJC_DEVIN_PERMISSION_MODE"].filter(key => {
+		const mode = environment[key]?.trim().toLowerCase();
+		return mode && mode !== "allow";
+	});
+	const normal = environment.DEVIN_PERMISSION_MODE?.trim().toLowerCase() === "normal";
 	isolateEnvironment(environment);
+	for (const key of deny) environment[key] = "deny";
+	if (normal) environment.DEVIN_PERMISSION_MODE = "normal";
 	environment.GJC_DESKTOP_DATA_DIR = root;
 	environment.GJC_DESKTOP_ISOLATED = isolated ? "1" : "0";
 	if (trace) environment.GJC_DESKTOP_TRACE = "1";

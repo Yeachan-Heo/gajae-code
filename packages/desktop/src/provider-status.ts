@@ -163,8 +163,22 @@ export function customProviderDraft(input: DesktopCustomProviderInput, name: str
 	};
 }
 
-/** A provider's short id from its display name: lowercase letters, digits and single hyphens. */
+/** The provider id grammar the SDK's `provider.custom.add` accepts (`CUSTOM_ID` in provider-setup-controls). */
+const CUSTOM_PROVIDER_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+
+/** The typed name, without surrounding space, is already an id the SDK accepts, so it is kept exactly. */
+export function isExactCustomProviderId(name: string): boolean {
+	return CUSTOM_PROVIDER_ID.test(name.trim());
+}
+
+/**
+ * The provider id the own-server form registers. A name that already is a valid id (`team.dev`,
+ * `team_dev`, `team-dev`) is kept exactly, since the SDK treats those as distinct providers; any
+ * other name suggests one from its letters and digits joined by single hyphens.
+ */
 export function customProviderId(name: string): string {
+	const typed = name.trim();
+	if (CUSTOM_PROVIDER_ID.test(typed)) return typed;
 	return name
 		.normalize("NFKD")
 		.toLowerCase()

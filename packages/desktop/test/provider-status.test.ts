@@ -7,6 +7,7 @@ import {
 	filterProviders,
 	flowOutcome,
 	groupByCategory,
+	isExactCustomProviderId,
 	nameProviders,
 	normalizeApiKeyDraft,
 	onThisComputer,
@@ -212,6 +213,23 @@ describe("provider status projection", () => {
 		expect(customProviderId("  My Company Gateway!  ")).toBe("my-company-gateway");
 		expect(customProviderId("Café LLM")).toBe("cafe-llm");
 		expect(customProviderId("한국어")).toBe("");
+		// An id the SDK accepts is kept exactly: these name three distinct providers.
+		for (const exact of ["team.dev", "team_dev", "team-dev", "qa2", "a".repeat(64)]) {
+			expect(isExactCustomProviderId(exact)).toBe(true);
+			expect(customProviderId(exact)).toBe(exact);
+		}
+		expect(customProviderId("  team.dev  ")).toBe("team.dev");
+		// Anything else (capitals, spaces, a leading separator, too long) gets the suggested slug.
+		for (const [typed, id] of [
+			["Team.Dev", "team-dev"],
+			["team dev", "team-dev"],
+			["_team", "team"],
+			[".team.dev", "team-dev"],
+			["a".repeat(65), "a".repeat(64)],
+		] as const) {
+			expect(isExactCustomProviderId(typed)).toBe(false);
+			expect(customProviderId(typed)).toBe(id);
+		}
 		for (const ok of ["https://llm.example.com/v1", "http://127.0.0.1:11434"])
 			expect(validEndpointUrl(ok)).toBe(true);
 		for (const bad of ["llm.example.com", "ftp://x.example", "https://user:pw@x.example", ""])
