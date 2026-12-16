@@ -1366,11 +1366,13 @@ export async function readUltragoalPlan(cwd: string, sessionId?: string | null):
 	}
 }
 
+interface UltragoalPlanSnapshot {
+	plan: UltragoalPlan;
+	sha256: string;
+}
+
 /** Read plan content and identity from one atomic file image. Do not acquire plan ownership here. */
-export async function readUltragoalPlanSnapshot(
-	cwd: string,
-	sessionId: string,
-): Promise<{ plan: UltragoalPlan; sha256: string } | null> {
+export async function readUltragoalPlanSnapshot(cwd: string, sessionId: string): Promise<UltragoalPlanSnapshot | null> {
 	try {
 		const bytes = await fs.readFile(getUltragoalPaths(cwd, sessionId).goalsPath);
 		return {
@@ -1383,9 +1385,7 @@ export async function readUltragoalPlanSnapshot(
 	}
 }
 
-function completedUltragoalPlanDigest(
-	snapshot: Awaited<ReturnType<typeof readUltragoalPlanSnapshot>>,
-): string | undefined {
+function completedUltragoalPlanDigest(snapshot: UltragoalPlanSnapshot | null): string | undefined {
 	if (!snapshot || snapshot.plan.supersededPlanSha256) return undefined;
 	const { goals } = snapshot.plan;
 	return goals.length > 0 && goals.every(goal => TERMINAL_OR_SKIPPED_STATUSES.has(goal.status))
@@ -1396,7 +1396,7 @@ function completedUltragoalPlanDigest(
 /** Replace any caller-supplied proof with the completed plan actually observed by the producer. */
 export function bindUltragoalPlanningToCompletedPlan(
 	state: Record<string, unknown>,
-	snapshot: Awaited<ReturnType<typeof readUltragoalPlanSnapshot>>,
+	snapshot: UltragoalPlanSnapshot | null,
 ): void {
 	const digest = completedUltragoalPlanDigest(snapshot);
 	if (digest) state.ultragoal_planning_after_plan_sha256 = digest;
@@ -1421,7 +1421,7 @@ class UltragoalPlanningHistoryError extends Error {}
 async function assertUltragoalPlanNotPlanningHistory(
 	cwd: string,
 	sessionId: string,
-	snapshot: Awaited<ReturnType<typeof readUltragoalPlanSnapshot>>,
+	snapshot: UltragoalPlanSnapshot | null,
 ): Promise<void> {
 	const digest = completedUltragoalPlanDigest(snapshot);
 	if (digest && (await planningAfterCompletion(cwd, sessionId, digest))) {

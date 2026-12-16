@@ -1,7 +1,7 @@
 import { expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
+import * as os from "node:os";
+import * as path from "node:path";
 import { activeEntryPath, modeStatePath } from "../../src/gjc-runtime/session-layout";
 import { modeStateDigest, runNativeStateCommand } from "../../src/gjc-runtime/state-runtime";
 import { runNativeUltragoalCommand } from "../../src/gjc-runtime/ultragoal-runtime";

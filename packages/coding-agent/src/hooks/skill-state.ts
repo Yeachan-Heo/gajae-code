@@ -37,6 +37,7 @@ import {
 	writeTextAtomic,
 } from "../gjc-runtime/state-writer";
 import { isUltragoalBypassPrompt, verifyUltragoalDurableCompletionState } from "../gjc-runtime/ultragoal-guard";
+import { bindUltragoalPlanningToCompletedPlan, readUltragoalPlanSnapshot } from "../gjc-runtime/ultragoal-runtime";
 import { getSkillManifest } from "../gjc-runtime/workflow-manifest";
 import { buildSessionContext, loadEntriesFromFile, type SessionEntry } from "../session/session-manager";
 import {
@@ -523,9 +524,6 @@ async function seedSkillActivationState(
 						if (skill === "ultragoal") {
 							// Do not take the plan lock under the mode lock. Bind this seed
 							// to a single atomic image of the completed plan, if present.
-							const { bindUltragoalPlanningToCompletedPlan, readUltragoalPlanSnapshot } = await import(
-								"../gjc-runtime/ultragoal-runtime"
-							);
 							const plan = await readUltragoalPlanSnapshot(input.cwd, resolvedSessionId);
 							bindUltragoalPlanningToCompletedPlan(modeState, plan);
 						}

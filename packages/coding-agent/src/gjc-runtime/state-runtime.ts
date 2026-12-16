@@ -104,6 +104,7 @@ import {
 	writeArtifact,
 	writeGuardedWorkflowEnvelopeAtomic,
 } from "./state-writer";
+import { bindUltragoalPlanningToCompletedPlan, readUltragoalPlanSnapshot } from "./ultragoal-runtime";
 import {
 	anchorInputFileArgs,
 	assertSafePathComponent,
@@ -1433,7 +1434,6 @@ async function bindUltragoalModePlanning(
 	if (planning) {
 		// Read the atomic file image under the mode lock, without taking the
 		// plan lock. A read failure must not publish an unbound planning mode.
-		const { bindUltragoalPlanningToCompletedPlan, readUltragoalPlanSnapshot } = await import("./ultragoal-runtime");
 		bindUltragoalPlanningToCompletedPlan(state, await readUltragoalPlanSnapshot(cwd, sessionId));
 	} else {
 		delete state.ultragoal_planning_after_plan_sha256;
@@ -5610,7 +5610,6 @@ async function handleHandoffUnlocked(
 	if (workflowCallee === "ultragoal") {
 		// Retirement takes the plan lock before this mode lock. Read the atomic
 		// marker without taking the plan lock: the mode clear may not have landed yet.
-		const { bindUltragoalPlanningToCompletedPlan, readUltragoalPlanSnapshot } = await import("./ultragoal-runtime");
 		const plan = await readUltragoalPlanSnapshot(cwd, sessionId);
 		bindUltragoalPlanningToCompletedPlan(mergedCalleeState, plan);
 		const retiredClear = existingCallee.ultragoal_retirement_from !== undefined;
