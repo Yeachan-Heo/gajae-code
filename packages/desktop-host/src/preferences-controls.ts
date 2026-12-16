@@ -9,6 +9,8 @@ import {
 	type SettingCatalogItem,
 } from "@gajae-code/coding-agent/sdk";
 import type {
+	DesktopDefaultsAction,
+	DesktopModelDefaults,
 	DesktopModelProfile,
 	DesktopModelRoleId,
 	DesktopModelRolePreference,
@@ -87,6 +89,53 @@ function exactKeys(action: Record<string, unknown>, keys: readonly string[]): vo
 	}
 }
 
+/** Copy a plain array of distinct non-empty strings without evaluating caller accessors. */
+function stringList(value: unknown, allowEmpty: boolean): string[] | null {
+	if (!Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype) return null;
+	if (Reflect.ownKeys(value).length !== value.length + 1 || (!allowEmpty && value.length === 0)) return null;
+	const items = new Set<string>();
+	for (let index = 0; index < value.length; index++) {
+		const descriptor = Object.getOwnPropertyDescriptor(value, index);
+		const item: unknown = descriptor && "value" in descriptor ? descriptor.value : undefined;
+		if (!descriptor?.enumerable || typeof item !== "string" || item.length === 0 || items.has(item)) return null;
+		items.add(item);
+	}
+	return [...items];
+}
+
+function validateDefaultsAction(
+	type: DesktopDefaultsAction["type"],
+	action: Record<string, unknown>,
+): DesktopDefaultsAction {
+	if (type === "defaults.role") {
+		exactKeys(action, ["type", "target", "role", "chain"]);
+		const chain = action.chain === null ? null : stringList(action.chain, false);
+		if (
+			(action.target !== "modelRoles" && action.target !== "task.agentModelOverrides") ||
+			typeof action.role !== "string" ||
+			action.role.length === 0 ||
+			(action.chain !== null && chain === null)
+		)
+			throw new DesktopPreferenceError("invalid_input", "Invalid role default action.");
+		return { type, target: action.target, role: action.role, chain };
+	}
+	if (type === "defaults.cycle") {
+		exactKeys(action, ["type", "cycleOrder"]);
+		const cycleOrder = stringList(action.cycleOrder, true);
+		if (!cycleOrder) throw new DesktopPreferenceError("invalid_input", "Invalid cycle order action.");
+		return { type, cycleOrder };
+	}
+	exactKeys(action, ["type", "compactionThreshold"]);
+	// -1 restores the percentage default and 0 is unlimited; other values are token counts.
+	if (
+		typeof action.compactionThreshold !== "number" ||
+		!Number.isSafeInteger(action.compactionThreshold) ||
+		action.compactionThreshold < -1
+	)
+		throw new DesktopPreferenceError("invalid_input", "Invalid compaction threshold action.");
+	return { type, compactionThreshold: action.compactionThreshold };
+}
+
 function validateAction(value: unknown): DesktopPreferenceAction {
 	if (!value || typeof value !== "object" || Array.isArray(value))
 		throw new DesktopPreferenceError("invalid_input", "Invalid preference action.");
@@ -96,6 +145,8 @@ function validateAction(value: unknown): DesktopPreferenceAction {
 	const action = value as Record<string, unknown>;
 	const descriptor = Object.getOwnPropertyDescriptor(action, "type");
 	const type: unknown = descriptor && "value" in descriptor ? descriptor.value : undefined;
+	if (type === "defaults.role" || type === "defaults.cycle" || type === "defaults.threshold")
+		return validateDefaultsAction(type, action);
 	if (type === "profile.select") {
 		exactKeys(action, ["type", "name", "scope"]);
 		if (typeof action.name !== "string" || (action.scope !== "session" && action.scope !== "default"))
@@ -232,7 +283,21 @@ export function createDesktopPreferencesController(session: Session): DesktopPre
 					: unavailable("No session-owned role choice is present."),
 			};
 		});
+		const snapshot = rolePreferences.defaults;
+		// Only SDK-listed targets and their durable global chains; no configured or raw settings values.
+		const defaults: DesktopModelDefaults = {
+			roles: snapshot.roles.map(role => ({
+				role: role.role,
+				target: role.target,
+				global: [...role.global],
+				source: role.source,
+			})),
+			cycleOrder: [...snapshot.cycleOrder],
+			compactionThreshold: snapshot.compactionThreshold,
+			canApply: canPersist() ? { available: true, reason: null } : unavailable(STORAGE_GAP),
+		};
 		return {
+			defaults,
 			profiles,
 			roles,
 			sampling: SAMPLING_PARAMETERS.map(parameter => {
@@ -254,11 +319,53 @@ export function createDesktopPreferencesController(session: Session): DesktopPre
 			}),
 		};
 	};
+	/** Durable global defaults only: session-owned role choices and persistence policy stay with the SDK. */
+	const commitDefaults = async (action: DesktopDefaultsAction): Promise<DesktopPreferenceCommit> => {
+		if (!canPersist()) throw new DesktopPreferenceError("unsupported_preference", STORAGE_GAP);
+		const listed = controls.readRoles().defaults.roles;
+		if (
+			action.type === "defaults.role" &&
+			!listed.some(role => role.role === action.role && role.target === action.target)
+		)
+			throw new DesktopPreferenceError("invalid_input", "Unknown role default target.");
+		if (
+			action.type === "defaults.cycle" &&
+			action.cycleOrder.some(
+				name => name === "image" || !listed.some(role => role.role === name && role.target === "modelRoles"),
+			)
+		)
+			throw new DesktopPreferenceError("invalid_input", "Unknown cycle order role.");
+		const result = await controls.writeModelDefaults(
+			action.type === "defaults.role"
+				? { roles: [{ target: action.target, role: action.role, chain: action.chain }] }
+				: action.type === "defaults.cycle"
+					? { cycleOrder: action.cycleOrder }
+					: { compactionThreshold: action.compactionThreshold },
+		);
+		if (requireAppliedPreference(result) !== "persisted")
+			throw new DesktopPreferenceError(
+				"preference_failed",
+				"The default was not confirmed as persisted.",
+				structuredClone(result),
+			);
+		return {
+			applied: action.type,
+			scope: "default",
+			durability: "persisted",
+			outcome: projectPreferenceOutcome(result),
+		};
+	};
 	const commit = async (input: unknown): Promise<DesktopPreferenceCommit> => {
 		try {
 			assertCurrent();
 			const action = validateAction(input);
 			if (action.type === "sampling.set") throw new DesktopPreferenceError("unsupported_preference", SAMPLING_GAP);
+			if (
+				action.type === "defaults.role" ||
+				action.type === "defaults.cycle" ||
+				action.type === "defaults.threshold"
+			)
+				return await commitDefaults(action);
 			if (action.type === "profile.select") {
 				const result = await controls.selectProfile({
 					name: action.name,

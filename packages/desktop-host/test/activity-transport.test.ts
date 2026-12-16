@@ -1001,6 +1001,22 @@ describe("desktop activity and preferences over the real transport", () => {
 		}
 	});
 
+	test("model defaults reject stale writers and retain the SDK's durable readback", async () => {
+		const f = await fixture();
+		const { dto, sdk } = f.first;
+		const action = { type: "defaults.threshold", compactionThreshold: 64000 };
+		const input = { sessionId: dto.id, writerId: dto.writerId, sessionGeneration: dto.controlGeneration, action };
+		const before = sdk.settings.getGlobal("compaction.thresholdTokens");
+		for (const changed of [{ writerId: "previous-writer" }, { sessionGeneration: -1 }]) {
+			await expect(f.call("preferences.apply", { ...input, ...changed })).rejects.toThrow("Reopen model defaults");
+			expect(sdk.settings.getGlobal("compaction.thresholdTokens")).toBe(before);
+		}
+		const result = await f.call<DesktopPreferenceResult>("preferences.apply", input);
+		expect(result).toMatchObject({ applied: "defaults.threshold", scope: "default", durability: "persisted" });
+		expect(result.preferences?.defaults.compactionThreshold).toBe(64000);
+		expect(sdk.settings.getGlobal("compaction.thresholdTokens")).toBe(64000);
+	});
+
 	test("session profile selection changes real model/roles but not another session or durable default", async () => {
 		const f = await fixture();
 		const second = await f.open();

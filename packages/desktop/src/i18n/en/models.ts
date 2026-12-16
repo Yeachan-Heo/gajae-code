@@ -62,4 +62,50 @@ export const models = {
 	"models.reasoningAlwaysOn": "Reasoning always on",
 	"models.reasoningNone": "No reasoning options",
 	"models.modelDefault": "Model default",
+	"models.editDefaults": "Model defaults",
+	"models.defaultsIntro":
+		"These are your global settings. A choice made in this session, an active profile or a runtime override can take precedence over them.",
+	"models.defaultsUnavailable": "Model defaults can't be changed right now.",
+	"models.defaultsRoleHeading": "Role models",
+	"models.defaultsTarget": "Role",
+	"models.defaultsTargetModelRole": "{role} · model role",
+	"models.defaultsTargetAgent": "{role} · task agent",
+	"models.defaultsNoTargets": "No roles are available to configure.",
+	"models.defaultsSourceSession": "From this session",
+	"models.defaultsSourceProfile": "From the active profile",
+	"models.defaultsSourceRuntime": "From a runtime override",
+	"models.defaultsSourceGlobal": "From the global setting",
+	"models.defaultsSourceDefault": "Built-in default",
+	"models.defaultsSourceSessionHelp":
+		"A choice made in this session applies here. Saving changes only the global setting, not this session's choice.",
+	"models.defaultsSourceProfileHelp":
+		"The active profile sets this role here. Saving changes only the global setting, which the profile still takes precedence over.",
+	"models.defaultsSourceRuntimeHelp":
+		"A runtime override sets this role here. Saving changes only the global setting, which the override still takes precedence over.",
+	"models.defaultsSourceGlobalHelp": "The global setting below is the one in use.",
+	"models.defaultsSourceDefaultHelp": "No global setting is saved, so the built-in default is used.",
+	"models.defaultsChainLabel": "Models, in order of preference",
+	"models.defaultsChainPlaceholder": "provider/model-id",
+	"models.defaultsChainHelp":
+		"One model per line. The first available model is used. Clear removes the global setting.",
+	"models.defaultsChainHelpUnset": "One model per line. The first available model is used.",
+	"models.defaultsCycleHeading": "Role cycle order",
+	"models.defaultsCycleLabel": "Roles, in cycle order",
+	"models.defaultsCycleHelp":
+		"One role per line, in the order the model cycle shortcut visits them. Leave it empty to cycle no roles.",
+	"models.defaultsCycleHelpKnown":
+		"One role per line, in the order the model cycle shortcut visits them. Leave it empty to cycle no roles. Known roles: {roles}.",
+	"models.defaultsCycleImage": "The image role can't be part of the cycle.",
+	"models.defaultsCycleDuplicate": "{role} is listed more than once.",
+	"models.defaultsThresholdHeading": "Compaction threshold",
+	"models.defaultsThresholdLabel": "Threshold in tokens",
+	"models.defaultsThresholdHelp": "-1 uses the default percentage of the context window. 0 means no token limit.",
+	"models.defaultsThresholdInvalid": "Enter a whole number of -1 or more.",
+	"models.defaultsSave": "Save",
+	"models.defaultsSaving": "Saving…",
+	"models.defaultsClear": "Clear",
+	"models.defaultsSaved": "Saved.",
+	"models.defaultsUnverified":
+		"Saved, but the current defaults couldn't be read back. Reopen Model defaults to confirm.",
+	"models.defaultsSaveFailed": "The change couldn't be saved.",
 } as const;

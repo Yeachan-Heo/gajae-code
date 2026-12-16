@@ -4811,7 +4811,21 @@ export class DesktopHost {
 			try {
 				const committed = await this.#exclusive(live, async () => {
 					try {
-						const result = await live.preferences.commit(params.action);
+						const action = params.action;
+						if (action && typeof action === "object") {
+							const type: unknown = Object.getOwnPropertyDescriptor(action, "type")?.value;
+							if (
+								typeof type === "string" &&
+								type.startsWith("defaults.") &&
+								(params.writerId !== live.writerId ||
+									params.sessionGeneration !== live.sdk.sessionLifecycle.generation)
+							)
+								throw new DesktopPreferenceError(
+									"stale_preferences",
+									"Reopen model defaults for the current conversation.",
+								);
+						}
+						const result = await live.preferences.commit(action);
 						// Capture before #exclusive's ancillary persistence/publication can fail.
 						outcome = result.outcome;
 						return result;

@@ -63,6 +63,7 @@ export function installNavigationFixture(holdBootstrap = false, options: Navigat
 		imageInput: { supported: true, blocked: false },
 		operatorRunning: false,
 		controlGeneration: 1,
+		writerId: `fixture-${id}`,
 		model: "fixture/astra",
 		thinking: { level: "medium", scope: "session", available: true, options: [{ value: "medium", label: "Medium" }] },
 		// The app writes these conversations itself, as it does every conversation it created.
@@ -110,6 +111,16 @@ export function installNavigationFixture(holdBootstrap = false, options: Navigat
 	let authState: DesktopAuthState | null = null;
 	const available = { available: true, reason: null };
 	const preferences: DesktopPreferences = {
+		defaults: {
+			roles: [
+				{ role: "default", target: "modelRoles", global: ["fixture/astra"], source: "global" },
+				{ role: "executor", target: "task.agentModelOverrides", global: [], source: "session" },
+				{ role: "image", target: "modelRoles", global: [], source: "default" },
+			],
+			cycleOrder: ["default"],
+			compactionThreshold: -1,
+			canApply: available,
+		},
 		profiles: [
 			{
 				id: "focused",

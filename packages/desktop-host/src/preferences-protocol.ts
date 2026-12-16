@@ -77,7 +77,27 @@ export interface DesktopSamplingPreference {
 	canApply: DesktopPreferenceCapability;
 }
 
+export interface DesktopRoleDefault {
+	role: string;
+	target: "modelRoles" | "task.agentModelOverrides";
+	global: string[];
+	source: "session" | "profile" | "runtime" | "global" | "default";
+}
+
+export interface DesktopModelDefaults {
+	roles: DesktopRoleDefault[];
+	cycleOrder: string[];
+	compactionThreshold: number;
+	canApply: DesktopPreferenceCapability;
+}
+
+export type DesktopDefaultsAction =
+	| { type: "defaults.role"; target: DesktopRoleDefault["target"]; role: string; chain: string[] | null }
+	| { type: "defaults.cycle"; cycleOrder: string[] }
+	| { type: "defaults.threshold"; compactionThreshold: number };
+
 export interface DesktopPreferences {
+	defaults: DesktopModelDefaults;
 	profiles: DesktopModelProfile[];
 	roles: DesktopModelRolePreference[];
 	sampling: DesktopSamplingPreference[];
@@ -85,6 +105,7 @@ export interface DesktopPreferences {
 
 /** Explicit operations only: never an arbitrary setting path, patch, owner or authority flag. */
 export type DesktopPreferenceAction =
+	| DesktopDefaultsAction
 	| { type: "profile.select"; name: string; scope: "session" | "default" }
 	| { type: "role.set"; role: DesktopModelRoleId; modelId: string | null }
 	| { type: "sampling.set"; parameter: DesktopSamplingParameter; value: number; scope: "session" | "default" };
@@ -102,6 +123,12 @@ export interface DesktopPreferenceOutcome {
 
 /** A preference change the SDK confirmed as applied, before preferences are read back. */
 export type DesktopPreferenceCommit =
+	| {
+			applied: DesktopDefaultsAction["type"];
+			scope: "default";
+			durability: "persisted";
+			outcome: DesktopPreferenceOutcome;
+	  }
 	| {
 			applied: "profile.select";
 			profileId: string;

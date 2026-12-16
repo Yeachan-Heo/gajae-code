@@ -116,6 +116,7 @@ import { ForkPanel } from "./ForkPanel";
 import { GateDialog } from "./GateDialog";
 import { t, useLocale } from "./i18n";
 import { McpPanel } from "./McpPanel";
+import { ModelDefaultsDialog } from "./ModelDefaultsDialog";
 import { ModelPicker } from "./ModelPicker";
 import { OperatorPanel } from "./OperatorPanel";
 import { ProviderOnboardingNotice, useProviderOnboarding } from "./ProviderOnboardingNotice";
@@ -171,7 +172,13 @@ type Dialog =
 	| "release"
 	| null;
 /** One conversation's model list and preferences; each lands when its own request answers. */
+function modelOwnerKey(session: DesktopSession): string {
+	return `${session.id}:${session.controlGeneration}:${session.writerId ?? ""}`;
+}
+
 interface ModelCatalog {
+	defaults?: DesktopPreferences["defaults"];
+	writerId?: string;
 	sessionId: string;
 	generation: number | null;
 	models: DesktopModel[];
@@ -815,6 +822,10 @@ export default function App() {
 	const connected = snapshot !== null && !fatal && recoveryReady;
 	/** The Providers dialog is its own native modal, so it stacks above Settings when opened there. */
 	const [providersOpen, setProvidersOpen] = useState(false);
+	const [defaultsEditor, setDefaultsEditor] = useState<{
+		owner: string;
+		defaults: DesktopPreferences["defaults"];
+	} | null>(null);
 	/** Bumped by the Providers dialog's Choose a model; the open conversation's picker opens on it. */
 	const [modelPickerRequest, setModelPickerRequest] = useState(0);
 	/** Connected with no available model (and none in the open conversation's catalog): guide to providers. */
@@ -897,7 +908,10 @@ export default function App() {
 		clearProjectDrag();
 	}, [snapshot?.projects, projectReorderAvailable, sidebarCollapsed, clearProjectDrag]);
 	const modelGeneration = session?.controlGeneration ?? null;
-	const modelOwner = session ? `${session.id}:${modelGeneration}` : "";
+	const modelOwner = session ? modelOwnerKey(session) : "";
+	useEffect(() => {
+		if (!connected || defaultsEditor?.owner !== modelOwner) setDefaultsEditor(null);
+	}, [connected, defaultsEditor?.owner, modelOwner]);
 	const modelOwnerRef = useRef(modelOwner);
 	modelOwnerRef.current = modelOwner;
 	const setDialog = useCallback(
@@ -1175,6 +1189,7 @@ export default function App() {
 		const owner = modelOwner;
 		setModelCatalog({
 			sessionId: selected,
+			writerId: session?.writerId,
 			generation: modelGeneration,
 			models: [],
 			loading: true,
@@ -1203,6 +1218,7 @@ export default function App() {
 					...current,
 					roles: preferences.roles,
 					profiles: preferences.profiles,
+					defaults: preferences.defaults,
 					preferencesLoading: false,
 					preferencesError: undefined,
 				})),
@@ -1213,7 +1229,7 @@ export default function App() {
 		return () => {
 			alive = false;
 		};
-	}, [selected, connected, modelGeneration, modelOwner, snapshot?.models, modelCatalogRevision]);
+	}, [selected, connected, modelGeneration, modelOwner, session?.writerId, snapshot?.models, modelCatalogRevision]);
 	useEffect(() => {
 		applyTheme(theme);
 	}, [theme]);
@@ -1478,7 +1494,7 @@ export default function App() {
 		// selected. Any other owner — another conversation or a retired generation —
 		// can never apply it, so retire it with a notice instead of dropping it silently.
 		if (!session) return;
-		if (`${session.id}:${session.controlGeneration}` !== target.ownerKey) {
+		if (modelOwnerKey(session) !== target.ownerKey) {
 			setDeferredSelection(null);
 			setNotice(t("shell.deferredOwnerChanged"));
 			return;
@@ -2195,7 +2211,7 @@ export default function App() {
 		});
 	};
 	const modelControls = (owner: DesktopSession) => {
-		const ownerKey = `${owner.id}:${owner.controlGeneration}`;
+		const ownerKey = modelOwnerKey(owner);
 		const controlOwner = { sessionId: owner.id, sessionGeneration: owner.controlGeneration };
 		const modelScope = `model:${ownerKey}`;
 		const thinkingScope = `thinking:${ownerKey}`;
@@ -2228,7 +2244,9 @@ export default function App() {
 		const routePreference = (preference: DesktopPreferenceAction, runNow: () => void) =>
 			route(runNow, () => deferPreference(preference));
 		const catalog =
-			modelCatalog.sessionId === owner.id && modelCatalog.generation === owner.controlGeneration
+			modelCatalog.sessionId === owner.id &&
+			modelCatalog.generation === owner.controlGeneration &&
+			modelCatalog.writerId === owner.writerId
 				? modelCatalog
 				: null;
 		const loadingModels = !catalog || catalog.loading;
@@ -2241,6 +2259,14 @@ export default function App() {
 					roles={catalog?.roles}
 					profiles={catalog?.profiles}
 					onConfigureProviders={() => setProvidersOpen(true)}
+					onEditDefaults={
+						catalog?.defaults && owner.writerId
+							? () => {
+									if (modelOwnerRef.current === ownerKey && catalog.defaults)
+										setDefaultsEditor({ owner: ownerKey, defaults: catalog.defaults });
+								}
+							: undefined
+					}
 					openRequest={modelPickerRequest}
 					selectedId={deferred?.modelId ?? owner.model}
 					disabled={!connected || changing}
@@ -3416,6 +3442,26 @@ export default function App() {
 					session={session}
 					connected={connected}
 					onClose={closeDialog}
+				/>
+			)}
+			{defaultsEditor && defaultsEditor.owner === modelOwner && session && connected && (
+				<ModelDefaultsDialog
+					key={modelOwner}
+					defaults={defaultsEditor.defaults}
+					disabled={!isSettled(session) || !!pending[`selection:${modelOwner}`]}
+					onClose={() => setDefaultsEditor(null)}
+					onApply={async action => {
+						if (modelOwnerRef.current !== modelOwner) throw new Error(t("shell.modelsLoadFailed"));
+						const result = await request<DesktopPreferenceResult>("preferences.apply", {
+							sessionId: session.id,
+							writerId: session.writerId,
+							sessionGeneration: session.controlGeneration,
+							action,
+						});
+						if (modelOwnerRef.current !== modelOwner) return null;
+						setModelCatalogRevision(value => value + 1);
+						return result.preferences?.defaults ?? null;
+					}}
 				/>
 			)}
 			{providersOpen && (

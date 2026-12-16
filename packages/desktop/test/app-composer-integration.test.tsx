@@ -892,6 +892,14 @@ suite("desktop response copy mounted App", () => {
 
 const available = { available: true, reason: null };
 const profilePreferences: DesktopPreferences = {
+	defaults: {
+		roles: [
+			{ role: 'default', target: 'modelRoles', global: ['fixture/model-one'], source: 'global' },
+			{ role: 'image', target: 'modelRoles', global: [], source: 'default' },
+			{ role: 'executor', target: 'task.agentModelOverrides', global: ['fixture/model-two'], source: 'session' },
+		],
+		cycleOrder: ['default'], compactionThreshold: -1, canApply: available,
+	},
 	profiles: [{
 		id: "focused",
 		name: "Focused profile",
@@ -1008,6 +1016,46 @@ async function selectionWrites(page: Page): Promise<DesktopRequest[]> {
 }
 
 suite("mounted model and preset scope confirmation", () => {
+	test("durable defaults edit an ordered global chain, preserve explicit zero, and close on writer replacement", async () => {
+		const { context, page } = await selectionFixture();
+		try {
+			const replaceWriter = (writerId: string) => page.evaluate(writerId => window.fixture.emit({type: 'session', session: {
+				id: 'a', title: 'Session A', projectId: 'p', writerId, controlGeneration: 1, status: 'idle', starred: false,
+				model: 'fixture/model-one', messages: [], imageInput: { supported: true, blocked: false }, operatorRunning: false,
+			}}), writerId);
+			await replaceWriter('first');
+			await page.waitForFunction(() => window.fixture.requests().filter(r => r.method === 'preferences.get').length >= 2);
+			await page.evaluate(result => {
+				const read = window.fixture.requests().filter(r => r.method === 'preferences.get').at(-1)!;
+				window.fixture.emit({type:'response', id: read.id, ok:true, result});
+			}, deferralPreferences);
+			await page.click('.model-trigger');
+			await page.waitForSelector('.model-dialog');
+			await page.evaluate(() => document.querySelectorAll<HTMLButtonElement>('.model-tab')[1]!.click());
+			await page.waitForSelector('.model-provider-actions button:nth-child(2)');
+			await page.click('.model-provider-actions button:nth-child(2)');
+			const chain = '.model-defaults-dialog textarea[id$="-chain"]';
+			await page.waitForSelector(chain);
+			await page.focus(chain);
+			await page.keyboard.press('End');
+			await page.keyboard.type('\nfixture/model-two');
+			await page.click('.model-defaults-section:first-of-type button[type="submit"]');
+			await page.waitForFunction(() => window.fixture.requests().some(r => r.method === 'preferences.apply'));
+			const [write] = await selectionWrites(page);
+			expect(write!.params).toEqual({sessionId:'a', writerId:'first', sessionGeneration:1, action:{type:'defaults.role', target:'modelRoles', role:'default', chain:['fixture/model-one','fixture/model-two']}});
+			await page.evaluate(id => window.fixture.emit({type:'response', id, ok:true, result:{preferences:null}}), write!.id);
+			await page.waitForSelector('.model-defaults-section [role="status"]');
+			const input = '.model-defaults-dialog input[type="number"]';
+			await page.$eval(input, el => (el as HTMLInputElement).select());
+			await page.keyboard.type('0');
+			await page.click('.model-defaults-section:last-of-type button[type="submit"]');
+			await page.waitForFunction(() => window.fixture.requests().filter(r => r.method === 'preferences.apply').length === 2);
+			expect((await selectionWrites(page))[1]!.params.action).toEqual({type:'defaults.threshold',compactionThreshold:0});
+			await replaceWriter('second');
+			await page.waitForSelector('.model-defaults-dialog', {hidden:true});
+		} finally { await closeFixture(context, page); }
+	}, 30000);
+
 	test("the model list does not wait for preferences; presets fill in when they answer", async () => {
 		const { context, page } = await fixture();
 		try {

@@ -509,7 +509,17 @@ summary { cursor: pointer; padding: 8px 0; overflow-wrap: anywhere; }
 .select-option small { width: 100%; color: var(--muted); font-weight: 400; line-height: 1.4; }
 .model-control-status { flex-basis: 100%; min-width: 0; margin: 0; color: var(--muted); font-size: 0.75rem; overflow-wrap: anywhere; }
 .model-control-status[role="alert"] { color: var(--error); }
-.model-dialog { width: min(640px, calc(100vw - 32px)); }
+.model-dialog, .model-defaults-dialog { width: min(640px, calc(100vw - 32px)); }
+.model-provider-actions, .model-defaults-section .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.model-defaults-section { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; border-top: 1px solid var(--border-soft); margin: 16px 0 0; padding-top: 16px; overflow-wrap: anywhere; }
+.model-defaults-section :is(h3, p, label, .actions) { margin: 0; }
+.model-defaults-field { display: grid; gap: 6px; min-width: 0; }
+.model-defaults-field :is(input, textarea, .select) { width: 100%; min-width: 0; }
+.model-defaults-field .select-menu { inset: calc(100% + 6px) 0 auto; min-width: 0; }
+.model-defaults-list { font-family: var(--mono); resize: vertical; }
+.model-defaults-source, .model-defaults-field small { font-size: 0.8125rem; }
+.model-defaults-source-label { font-weight: 600; margin-right: 0.5rem; }
+.model-defaults-invalid { color: var(--error); }
 .model-search { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; padding-left: 12px; border: 1px solid var(--border-soft); border-radius: var(--radius-sm); background: var(--surface-2); }
 .model-search > svg { width: 16px; height: 16px; flex-shrink: 0; color: var(--muted); }
 /* A placeholder (or an unfocused query) too long for a narrow field ends with an ellipsis, not a cut word. */

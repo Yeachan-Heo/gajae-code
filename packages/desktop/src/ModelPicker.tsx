@@ -104,6 +104,7 @@ export interface ModelPickerProps {
 	applying?: boolean;
 	onSelect: (modelId: string) => void;
 	onConfigureProviders?: () => void;
+	onEditDefaults?: () => void;
 	roles?: DesktopModelRolePreference[];
 	profiles?: DesktopModelProfile[];
 	onAssign?: (role: PickerModelRole, modelId: string | null, scope: PickerSelectionScope) => void;
@@ -126,6 +127,7 @@ export function ModelPicker({
 	applying = false,
 	onSelect,
 	onConfigureProviders,
+	onEditDefaults,
 	roles,
 	profiles,
 	onAssign,
@@ -859,6 +861,16 @@ export function ModelPicker({
 											>
 												{t("models.configureProviders")}
 											</Button>
+											{onEditDefaults && (
+												<Button
+													onClick={() => {
+														closeDialog();
+														onEditDefaults();
+													}}
+												>
+													{t("models.editDefaults")}
+												</Button>
+											)}
 										</div>
 									)}
 								</>
