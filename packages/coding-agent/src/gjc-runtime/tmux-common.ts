@@ -4,7 +4,11 @@ import { startupProjectEnvSnapshot } from "@gajae-code/utils/env";
 import { exportedEnvValue, startupEnvValue } from "@gajae-code/utils/exported-env";
 import { trustedExportedPath } from "./tmux-path-provenance";
 
-export { GJC_TMUX_TRUSTED_PATH_ENV, tmuxPanePathProvenanceEnvironment } from "./tmux-path-provenance";
+export {
+	GJC_TMUX_TRUSTED_PATH_ENV,
+	tmuxPanePathProvenanceEnvironment,
+	tmuxTrustedPathEnvironment,
+} from "./tmux-path-provenance";
 
 import { gjcChildInheritedEnv } from "@gajae-code/utils/shell-config";
 import type { ResolvedTmuxBinary } from "./psmux-detect";
@@ -320,8 +324,20 @@ export function resolveGjcTmuxCommand(
 	return resolveGjcTmuxBinary({ env, platform }).command;
 }
 
-export type { PsmuxProbe, ResolvedTmuxBinary, ResolveGjcTmuxBinaryOptions } from "./psmux-detect";
-export { clearPsmuxDetectionCache, detectPsmux, probePsmux, resolveGjcTmuxBinary } from "./psmux-detect";
+export type {
+	PsmuxProbe,
+	ResolvedGjcTmuxBinary,
+	ResolvedTmuxBinary,
+	ResolveGjcTmuxBinaryOptions,
+} from "./psmux-detect";
+export {
+	clearPsmuxDetectionCache,
+	detectPsmux,
+	probePsmux,
+	resolveGjcTmuxBinary,
+	resolveGjcTmuxBinaryWithPath,
+	resolveGjcTmuxExecutablePath,
+} from "./psmux-detect";
 
 /**
  * Build the exact-session target for tmux *option* commands

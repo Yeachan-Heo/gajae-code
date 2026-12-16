@@ -22,6 +22,7 @@ import {
 } from "../../src/gjc-runtime/managed-owner-supervisor";
 import { tmuxTrustedExecutable } from "../../src/gjc-runtime/tmux-common";
 import { spawnTmuxServerCommand } from "../../src/gjc-runtime/tmux-owner-isolation-cli";
+import { markedTrustedExportedPath } from "../../src/gjc-runtime/tmux-path-provenance";
 import { __setCreateOwnerIsolationForTests, createGjcTmuxSession } from "../../src/gjc-runtime/tmux-sessions";
 import { inherited } from "./broker-project-env-inherited";
 
@@ -41,6 +42,7 @@ if (args[0] === MANAGED_OWNER_SUPERVISOR_ARG) {
 		credential: $credentialEnv("OPENAI_API_KEY") ?? null,
 		passedOn: gjcChildInheritedEnv(),
 		exportedPath: exportedEnvValue("PATH") ?? null,
+		trustedPath: markedTrustedExportedPath() ?? null,
 		resolvedTmux: tmuxTrustedExecutable("tmux", process.env),
 	};
 	await Bun.write(`${output}.tmp`, JSON.stringify(seen));

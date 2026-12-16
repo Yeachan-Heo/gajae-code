@@ -68,6 +68,7 @@ import {
 	persistGjcTmuxProviderAuthoritySync,
 	readGjcTmuxProviderAuthoritySync,
 	resolveGjcTmuxCommand,
+	resolveGjcTmuxExecutablePath,
 	resolveGjcTmuxProviderContext,
 	tmuxClientEnvironment,
 	tmuxClientFlags,
@@ -100,6 +101,7 @@ import {
 	type TmuxOwnerIsolationExecutionResult,
 	type TmuxServerProof,
 } from "./tmux-owner-isolation";
+import { trustedExportedPath } from "./tmux-path-provenance";
 import {
 	assertGjcTmuxStagedMutationAuthoritySync,
 	gjcTmuxAuthorityPlatform,
@@ -685,9 +687,7 @@ function psmuxAuthorityEnvironments(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv[]
 			: "");
 	const ambient = resolveGjcTmuxBinary({ env });
 	if (gjcTmuxAuthorityPlatform() === "win32") {
-		const ambientAvailable = path.isAbsolute(ambient.command)
-			? fsSync.existsSync(ambient.command)
-			: Bun.which(ambient.command) !== null;
+		const ambientAvailable = resolveGjcTmuxExecutablePath(ambient.command) !== null;
 		const shouldDiscoverPersisted = ambient.isPsmux || (!ambient.viaExplicitOverride && !ambientAvailable);
 		if (shouldDiscoverPersisted) {
 			const stateDirs = explicitStateDir ? [explicitStateDir] : canonicalProviderStateDirs(process.cwd());
@@ -989,19 +989,35 @@ export function createGjcTmuxSession(
 	const executionPath = tmuxPathValue(executionEnv, platform);
 	const serverPath = tmuxPathValue(serverEnv, platform);
 	const clientPath = tmuxPathValue(spawnEnv, platform);
-	// A live server's saved PATH is diagnostic for this decision only; it never becomes
-	// the client environment or executable-search authority. Determine the PATH the new
-	// session actually receives: update-environment can replace the server's saved PATH
-	// with the client's (or unset it when the client has none).
+	// A live server's saved PATH is diagnostic only: it can come from an older GJC that
+	// retained a project-only PATH there. Every new pane carries explicit PATH provenance;
+	// an unverified inherited PATH is marked untrusted rather than selected for lookup.
 	const paneSessionPath = liveServer.live
 		? liveServer.updateEnvironmentIncludesPath
 			? clientPath
 			: liveServer.path
 		: serverPath;
-	// The npm entry point uses /usr/bin/env bun. Its interpreter needs the lookup
-	// path in this pane even though the shared server must not retain it.
-	if (!launch && !paneSessionPath?.trim() && executionPath?.trim()) {
-		childEnvironment.PATH = executionPath;
+	const setChildPath = (value: string): void => {
+		for (const name of Object.keys(childEnvironment)) {
+			if ((platform === "win32" ? name.toUpperCase() : name) !== "PATH") continue;
+			delete childEnvironment[name];
+		}
+		childEnvironment.PATH = value;
+	};
+	if (!launch && liveServer.live) {
+		const exportedPath = trustedExportedPath();
+		const trustedPanePath = typeof exportedPath === "string" ? exportedPath.trim() : "";
+		if (trustedPanePath) {
+			setChildPath(exportedPath!);
+		} else if (!paneSessionPath?.trim() && executionPath?.trim()) {
+			// The npm entry point uses /usr/bin/env bun. Its interpreter needs the lookup path
+			// in this pane even though the shared server must not retain it; the provenance
+			// marker below keeps that recovered PATH from selecting executables.
+			setChildPath(executionPath);
+		}
+		Object.assign(childEnvironment, tmuxPanePathProvenanceEnvironment());
+	} else if (!launch && !paneSessionPath?.trim() && executionPath?.trim()) {
+		setChildPath(executionPath);
 		Object.assign(childEnvironment, tmuxPanePathProvenanceEnvironment());
 	}
 	const shellQuote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
