@@ -6714,7 +6714,13 @@ export class ModelRegistry {
 						{
 							supportsStore: false,
 							supportsDeveloperRole: false,
-							supportsReasoningEffort: providerConfig.provider === "omlx",
+							// An endpoint-advertised effort map is itself the capability signal; do not
+							// synthesize a false opt-out that would suppress it during finalization.
+							...(providerConfig.provider === "omlx"
+								? { supportsReasoningEffort: true }
+								: hasEndpointReasoning
+									? {}
+									: { supportsReasoningEffort: false }),
 							...(providerConfig.provider === "omlx"
 								? {
 										thinkingFormat: "qwen-chat-template" as const,
@@ -7056,11 +7062,13 @@ export class ModelRegistry {
 				"reasoningEffortMap" in restored.compat &&
 				restored.compat.reasoningEffortMap &&
 				Object.keys(restored.compat.reasoningEffortMap as Record<string, unknown>).length > 0;
-			if (!hasEndpointReasoningMap) {
+			const explicitReasoningEffortOptOut =
+				isRecord(restored.compat) && restored.compat.supportsReasoningEffort === false;
+			if (!hasEndpointReasoningMap || explicitReasoningEffortOptOut) {
 				return enrichModelThinking(restored);
 			}
 			// An endpoint-advertised effort map proves the transport accepts
-			// reasoning effort control even when the provider compat omitted the opt-in.
+			// reasoning effort control only when the model has not explicitly opted out.
 			const endpointCompat = mergeCompat(restored.compat, { supportsReasoningEffort: true });
 			// For models with endpoint reasoning efforts, if thinking is not set,
 			// reconstruct it from the endpoint-provided reasoning effort map.

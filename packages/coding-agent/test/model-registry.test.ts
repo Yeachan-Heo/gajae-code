@@ -5237,6 +5237,70 @@ describe("ModelRegistry", () => {
 			expect(model ? getSupportedEfforts(model) : []).toEqual([]);
 		});
 
+		test("preserves an explicit reasoning effort opt-out when an effort map is present", () => {
+			writeRawModelsJson({
+				"configured-disabled-reasoning": {
+					baseUrl: "https://proxy.example.com/v1",
+					api: "openai-completions",
+					auth: "none",
+					models: [
+						{
+							id: "disabled-reasoner",
+							reasoning: true,
+							compat: {
+								supportsReasoningEffort: false,
+								reasoningEffortMap: { low: "low", medium: "medium", high: "high" },
+							},
+						},
+					],
+				},
+			});
+
+			const registry = new ModelRegistry(authStorage, modelsJsonPath);
+			const model = registry.find("configured-disabled-reasoning", "disabled-reasoner");
+
+			expect(getOpenAICompat(model)?.supportsReasoningEffort).toBe(false);
+			expect(model?.thinking).toBeUndefined();
+			expect(model ? getSupportedEfforts(model) : []).toEqual([]);
+		});
+
+		test("preserves a discovered model override's reasoning effort opt-out when the endpoint advertises a map", async () => {
+			writeRawModelsJson({
+				"discovered-disabled-reasoning": {
+					baseUrl: "https://discovery.example.com/v1",
+					api: "openai-completions",
+					auth: "none",
+					compat: { supportsReasoningEffort: true },
+					discovery: { type: "openai-models-list" },
+					modelOverrides: {
+						"discovered-reasoner": { compat: { supportsReasoningEffort: false } },
+					},
+				},
+			});
+			using _hook = hookFetch(
+				() =>
+					new Response(
+						JSON.stringify({
+							data: [
+								{
+									id: "discovered-reasoner",
+									reasoning_efforts: [{ value: "low" }, { value: "medium" }, { value: "high" }],
+								},
+							],
+						}),
+						{ status: 200, headers: { "Content-Type": "application/json" } },
+					),
+			);
+
+			const registry = new ModelRegistry(authStorage, modelsJsonPath);
+			await registry.refreshProvider("discovered-disabled-reasoning", "online");
+			const model = registry.find("discovered-disabled-reasoning", "discovered-reasoner");
+
+			expect(getOpenAICompat(model)?.supportsReasoningEffort).toBe(false);
+			expect(model?.thinking).toBeUndefined();
+			expect(model ? getSupportedEfforts(model) : []).toEqual([]);
+		});
+
 		test("discovers ollama context window from show model_info", async () => {
 			using _hook = hookFetch((input, init) => {
 				const url = String(input);
