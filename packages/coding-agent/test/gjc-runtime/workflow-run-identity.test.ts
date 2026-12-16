@@ -499,6 +499,8 @@ describe("gjc state guarded clear", () => {
 
 	it.each([
 		"interrupted",
+		"ledger ahead",
+		"mode ahead",
 		"restamped",
 		"other writer",
 		"newer",
@@ -510,13 +512,14 @@ describe("gjc state guarded clear", () => {
 			const pending = JSON.parse(await fs.readFile(file, "utf8"));
 			await runUltragoal(cwd, "complete-goals");
 			const committed = JSON.parse(await fs.readFile(mode, "utf8"));
-			// Base stamped a generic receipt and copied the mode revision to the entry.
+			// The legacy writer ordered entries by the plan/ledger, independently of mode writes.
 			delete committed.ultragoal_plan_reconcile_from;
 			for (const receipt of [pending.receipt, committed.receipt]) {
 				receipt.command = "gjc ultragoal (reconcile)";
 				receipt.mutation_id = `ultragoal:reconcile:${receipt.mutated_at}`;
 			}
-			pending.source_state_revision = committed.state_revision - 1;
+			pending.source_state_revision = scenario === "ledger ahead" ? 12 : 1;
+			if (scenario === "mode ahead") committed.state_revision = 12;
 			if (scenario === "restamped") pending.state_revision = 99;
 			if (scenario === "other writer") pending.receipt.owner = "gjc-hook";
 			if (scenario === "newer") pending.activated_at = pending.updated_at = "2099-01-01T00:00:00.000Z";
@@ -526,7 +529,7 @@ describe("gjc state guarded clear", () => {
 			await fs.writeFile(file, original);
 			await runUltragoal(cwd, "status", "--json");
 			const after = await fs.readFile(file, "utf8");
-			if (scenario === "interrupted") {
+			if (scenario === "interrupted" || scenario === "ledger ahead" || scenario === "mode ahead") {
 				expect(JSON.parse(after)).toMatchObject({
 					phase: "active",
 					receipt: { mutation_id: committed.receipt.mutation_id },

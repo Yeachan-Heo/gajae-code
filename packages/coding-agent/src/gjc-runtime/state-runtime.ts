@@ -1451,8 +1451,8 @@ function isLegacyUltragoalReconcile(receipt: WorkflowStateReceipt): boolean {
 	);
 }
 
-/** Before plan receipts, reconcile copied the mode revision into the separate active entry.
- * Only an older publication from that writer is repairable. The entry lock rechecks its full digest. */
+/** Legacy entries used the plan/ledger counter, not the mode revision. Match the
+ * older writer receipt instead, then recheck the full entry digest under lock. */
 async function legacyUltragoalPredecessor(
 	cwd: string,
 	sessionId: string,
@@ -1482,6 +1482,7 @@ async function legacyUltragoalPredecessor(
 		entry.active !== true ||
 		!previous ||
 		!isLegacyUltragoalReconcile(previous) ||
+		previous.mutation_id === receipt.mutation_id ||
 		previous.storage_path !== receipt.storage_path ||
 		previous.to_phase !== entry.phase ||
 		typeof source !== "number" ||
@@ -1490,7 +1491,6 @@ async function legacyUltragoalPredecessor(
 		!Number.isSafeInteger(stamp) ||
 		stamp < 1 ||
 		stamp > source ||
-		source >= revision ||
 		typeof entry.updated_at !== "string" ||
 		entry.activated_at !== entry.updated_at ||
 		!(
