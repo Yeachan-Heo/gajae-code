@@ -1,3 +1,3 @@
 ### Fixed
 
-- Devin ACP now starts in the SDK session's workspace rather than the host process directory unless the caller explicitly supplies a working directory.
+- SDK sessions now default Devin ACP prompts and both Devin and Antigravity ACP side turns to the session workspace instead of the host process directory. Explicit working directories still take precedence.

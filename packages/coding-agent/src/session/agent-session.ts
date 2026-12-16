@@ -161,6 +161,7 @@ import {
 import { isLoopbackHost } from "@gajae-code/ai/utils/loopback-transport";
 import { REPETITION_GUARD_ERROR_CODE } from "@gajae-code/ai/utils/stream-repetition-guard";
 import { GEMINI_HEADER_RUNAWAY_ERROR_CODE } from "@gajae-code/ai/utils/thinking-loop";
+import { withAcpWorkspace } from "./acp-workspace";
 import { AttemptRecordStore } from "./attempt-record-store";
 import {
 	BTW_MAX_ANSWER_UTF8_BYTES,
@@ -35918,7 +35919,11 @@ export class AgentSession {
 			let replyText = "";
 			this.#assertSessionAdmissionOpen();
 			let assistantMessage: AssistantMessage | undefined;
-			for await (const event of streamSimple(model, context, options)) {
+			for await (const event of streamSimple(
+				model,
+				context,
+				withAcpWorkspace(model, options, this.sessionManager),
+			)) {
 				if (event.type === "text_delta") {
 					replyText += event.delta;
 					args.onTextDelta?.(event.delta);
@@ -36123,7 +36128,8 @@ export class AgentSession {
 		};
 		const runAttempt = (context: Context, options: SimpleStreamOptions): Promise<BtwAttemptEnd> => {
 			requestSignal.throwIfAborted();
-			const iterator = streamSimple(scope.model, context, options)[Symbol.asyncIterator]();
+			const scoped = withAcpWorkspace(scope.model, options, this.sessionManager);
+			const iterator = streamSimple(scope.model, context, scoped)[Symbol.asyncIterator]();
 			const consumption = consume(iterator);
 			attempts.push({ iterator, consumption });
 			return awaitEphemeralAbort(consumption, requestSignal);

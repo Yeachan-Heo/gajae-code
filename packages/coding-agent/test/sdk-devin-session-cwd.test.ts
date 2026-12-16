@@ -219,6 +219,17 @@ describe("devin-acp SDK dispatch cwd", () => {
 
 					expect(reportedCwds(sessionA)).toEqual({ spawnCwd: realA, sessionCwd: realA });
 					expect(reportedCwds(sessionB)).toEqual({ spawnCwd: realB, sessionCwd: realB });
+					const scope = sessionB.createBtwConversationScope("Answer this side question.");
+					try {
+						const [background, btw] = await Promise.all([
+							sessionA.runEphemeralTurn({ purpose: "background", promptText: "where?" }),
+							sessionB.runEphemeralTurn({ purpose: "btw", turn: { scope, question: "where?" } }),
+						]);
+						expect(JSON.parse(background.replyText)).toEqual({ spawnCwd: realA, sessionCwd: realA });
+						expect(JSON.parse(btw.replyText)).toEqual({ spawnCwd: realB, sessionCwd: realB });
+					} finally {
+						sessionB.releaseBtwConversationScope(scope);
+					}
 					// No global chdir happened along the way.
 					expect(process.cwd()).toBe(hostCwd);
 				} finally {
