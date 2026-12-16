@@ -3278,6 +3278,7 @@ export default function App() {
 															sessionId: session.id,
 															sessionGeneration: session.controlGeneration,
 															writerId: session.writerId,
+															awaitedResultGeneration: session.awaitedResultGeneration,
 														},
 														`abort:${session.id}`,
 													)
@@ -3287,7 +3288,7 @@ export default function App() {
 												busy={
 													session.status === "running" ||
 													session.status === "waiting" ||
-													(session.awaitedResultPending === true &&
+													(session.awaitedResultGeneration !== undefined &&
 														!(drafts[selected] || "").trim() &&
 														(attachmentDrafts[session.id]?.length ?? 0) === 0)
 												}

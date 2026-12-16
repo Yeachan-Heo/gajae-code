@@ -279,17 +279,24 @@ test("a Stop right after the awaited job ends leaves a conversation that Release
 	expect(h.sdk().isAwaitingJobs).toBe(true);
 	expect(h.calls).toHaveLength(1);
 	// The Host publishes the pending result, which offers Stop, without calling the conversation busy.
-	const pending = await h.call<DesktopSession>("session.select", { sessionId: h.session.id });
-	expect(pending.awaitedResultPending).toBe(true);
+	await until(() => h.view()?.awaitedResultGeneration !== undefined, "queued result view without polling");
+	const pending = h.view()!;
+	expect(pending.awaitedResultGeneration).toBe(h.sdk().queuedAwaitedResultGeneration);
 	expect(["idle", "done"]).toContain(pending.status);
-	expect(h.view()).toMatchObject({ awaitedResultPending: true, status: pending.status });
-
-	// The Stop drops the result that was about to start a turn, so nothing is left to wait for.
-	await h.call("abort", { sessionId: h.session.id });
+	const stop = {
+		sessionId: h.session.id,
+		writerId: pending.writerId,
+		sessionGeneration: pending.controlGeneration,
+		awaitedResultGeneration: pending.awaitedResultGeneration,
+	};
+	await expect(h.call("abort", { ...stop, awaitedResultGeneration: -1 })).rejects.toThrow("awaited result changed");
+	expect(h.sdk().yieldQueue.has("async-result")).toBe(true);
+	await h.call("abort", stop);
+	await expect(h.call("abort", stop)).rejects.toThrow("awaited result changed");
 	expect(h.sdk().yieldQueue.has("async-result")).toBe(false);
 	expect(h.sdk().isAwaitingJobs).toBe(false);
 	// The view the Stop published no longer offers it.
-	expect(h.view()?.awaitedResultPending).toBeUndefined();
+	expect(h.view()?.awaitedResultGeneration).toBeUndefined();
 	expect(h.view()?.status).toMatch(/^(idle|done)$/);
 	// The SDK says what the Stop discarded, and the Host shows that warning in the conversation.
 	const warning = `Stop discarded queued results for awaited jobs: ${h.jobIds[0]}.`;
@@ -321,7 +328,7 @@ test("Stop is offered for an awaited result once its job is over, beside other b
 	const release = () => h.call<DesktopReleaseResult>("session.release", { sessionId: h.session.id });
 
 	// The awaited job still runs. Stop leaves its wait in place, so the Host does not offer it.
-	expect((await select()).awaitedResultPending).toBeUndefined();
+	expect((await select()).awaitedResultGeneration).toBeUndefined();
 	expect(await release()).toEqual({
 		released: false,
 		confirm: { running: false, queued: 0, background: 2, awaitedResults: true },
@@ -329,15 +336,15 @@ test("Stop is offered for an awaited result once its job is over, beside other b
 	await h.call("abort", { sessionId: h.session.id });
 	expect(h.sdk().isAwaitingJobs).toBe(true);
 	expect(running()).toBe(2);
-	expect(h.view()?.awaitedResultPending).toBeUndefined();
+	expect(h.view()?.awaitedResultGeneration).toBeUndefined();
 
 	// The awaited job is over and its result waits for its turn; the unrelated job does not hide it.
 	h.finishJob("EXACT-ONCE-OUTCOME");
 	await until(() => h.sdk().yieldQueue.has("async-result"), "the job's result queued for its turn");
 	expect(running()).toBe(1);
 	expect(h.sdk().isAwaitingJobs).toBe(true);
-	expect((await select()).awaitedResultPending).toBe(true);
-	expect(h.view()?.awaitedResultPending).toBe(true);
+	expect((await select()).awaitedResultGeneration).toBeTypeOf("number");
+	expect(h.view()?.awaitedResultGeneration).toBeTypeOf("number");
 	// Release counts the other job and still says the result goes with it.
 	expect(await release()).toEqual({
 		released: false,
@@ -347,7 +354,7 @@ test("Stop is offered for an awaited result once its job is over, beside other b
 	// Stop discards the result, clears the offer, and leaves the unrelated job running.
 	await h.call("abort", { sessionId: h.session.id });
 	expect(h.sdk().isAwaitingJobs).toBe(false);
-	expect(h.view()?.awaitedResultPending).toBeUndefined();
+	expect(h.view()?.awaitedResultGeneration).toBeUndefined();
 	expect(running()).toBe(1);
 	expect(await release()).toEqual({ released: false, confirm: { running: false, queued: 0, background: 1 } });
 	expect(h.calls).toHaveLength(1);

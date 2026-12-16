@@ -1550,6 +1550,7 @@ export class DesktopHost {
 			projectLiveToolCalls(live?.sdk, live?.streamingMessage, text => this.#redact(text), this.#secrets),
 			messageBudget,
 		);
+		const awaitedResultGeneration = live && this.#idle(live) ? live.sdk.queuedAwaitedResultGeneration : undefined;
 		return {
 			id: metadata.id,
 			projectId: metadata.projectId,
@@ -1593,7 +1594,7 @@ export class DesktopHost {
 			...projectTodos(live?.sdk, text => this.#redact(text)),
 			...projectGoal(live?.sdk, text => this.#redact(text)),
 			...(live && live.queued.size > 0 ? { queued: [...live.queued.values()].map(item => ({ ...item.dto })) } : {}),
-			...(live && this.#awaitedResultPending(live) ? { awaitedResultPending: true as const } : {}),
+			...(awaitedResultGeneration !== undefined ? { awaitedResultGeneration } : {}),
 			...(live ? { busyPromptMode: busyPromptMode(live) } : {}),
 			...(live?.error ? { error: live.error, errorOwner: live.errorOwner } : {}),
 			// A row not placed in the shared store yet has no transcript to connect to.
@@ -2207,7 +2208,7 @@ export class DesktopHost {
 		this.#attachGatePresenter(live);
 		this.#attachOperatorController(live);
 		this.#attachBtwController(live);
-		live.unsubscribe = live.sdk.subscribe(event => {
+		const unsubscribeEvents = live.sdk.subscribe(event => {
 			// A run a remote client started or joined through the endpoint (see #remotelyInUse); the
 			// app's own prompts, its queued messages and extension-triggered turns are not. A remote
 			// steer or follow-up joins a running run without a new `agent_start`; the turn it opens
@@ -2251,6 +2252,13 @@ export class DesktopHost {
 			this.#schedule(live);
 			observeToolEvent(live.sdk, event);
 		});
+		const unsubscribeResults = live.sdk.onQueuedAwaitedResult(() => {
+			if (!this.#closed && this.#live.get(live.metadata.id) === live) this.#publish(live);
+		});
+		live.unsubscribe = () => {
+			unsubscribeResults();
+			unsubscribeEvents();
+		};
 		live.unsubscribeActivity = live.activity.onChange(() => this.#scheduleActivity(live));
 		live.unsubscribeIdentity = live.sdk.subscribeSessionIdentityChanges(() => this.#schedule(live));
 		this.#initializeLiveExtensions(live);
@@ -3478,17 +3486,6 @@ export class DesktopHost {
 		};
 	}
 	/**
-	 * The result of a job a turn waited for is over and has not started its turn yet: Stop discards
-	 * it. While an awaited job is unfinished, Stop leaves that wait in place, so it does not count.
-	 * Other background work does not count either way.
-	 */
-	#awaitedResultPending(live: LiveSession): boolean {
-		if (!live.sdk.isAwaitingJobs) return false;
-		return !(live.sdk.getAsyncJobManager()?.getAllJobs() ?? []).some(
-			job => job.awaited && job.status !== "completed" && job.status !== "failed" && job.status !== "cancelled",
-		);
-	}
-	/**
 	 * Background work disposing this session would end: jobs still running, and tasks running,
 	 * queued or paused. Read from the SDK's job view, which, unlike the published activity snapshot,
 	 * is complete, current and consumes no acknowledgement. A session without that view has no job
@@ -4697,6 +4694,19 @@ export class DesktopHost {
 					params.sessionGeneration !== live.sdk.sessionLifecycle.generation)
 			)
 				throw new Error("The session changed. Check the current turn before stopping it.");
+			if (params.awaitedResultGeneration !== undefined) {
+				// No await between checking this specific outcome and the SDK's synchronous queue drop.
+				if (
+					params.writerId !== live.writerId ||
+					!this.#idle(live) ||
+					params.awaitedResultGeneration !== live.sdk.queuedAwaitedResultGeneration
+				)
+					throw new Error("The awaited result changed. Check the current turn before stopping it.");
+				this.#recordRunStop(metadata.id, arrival);
+				await live.sdk.abort({ timeoutMs: CLOSE_ABORT_TIMEOUT_MS });
+				this.#publish(live);
+				return null;
+			}
 			await this.#stop(live, arrival);
 			return null;
 		}

@@ -229,7 +229,7 @@ export interface DesktopSession {
 	 * The result of a job a turn waited for is over and has not started its turn yet; Stop discards
 	 * it. Status is unchanged: a prompt sent now starts its own turn, as when idle.
 	 */
-	awaitedResultPending?: true;
+	awaitedResultGeneration?: number;
 	/**
 	 * The live session's `busyPromptMode` setting: how a prompt sent without `deliverAs` while a
 	 * turn runs is delivered (`steer` into the run, or `queue` as a follow-up after it). Omitted
