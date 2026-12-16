@@ -307,7 +307,8 @@ export function hostGitRefusal(directory: string): string | undefined {
 
 /**
  * Why a confined session rooted at `root` may not keep gjc's own files (its transcript
- * and artifacts, or the agent directory) at `directory`, or `undefined` when it may.
+ * and artifacts, the agent directory, or an `--mcp-config` file) at `directory`, or
+ * `undefined` when it may.
  * gjc appends transcripts and writes and reads artifacts from the unsandboxed host by
  * pathname, so a directory the model can write would let it plant a symlink that
  * redirects those host reads and writes to any host file. A directory outside the root
@@ -335,7 +336,7 @@ export async function confinedStorageRefusal(
 			if (relativePathEscapesRoot(relative)) continue;
 			const [first] = relative.split(path.sep);
 			if (first !== undefined && first.toLowerCase() === GJC_DIR) continue;
-			return `--confine refused: the ${label} (${directory}) is inside the confined directory ${root}, where the model could redirect gjc's own reads and writes there. Keep it outside ${root}, or under ${path.join(root, GJC_DIR)}.`;
+			return `--confine refused: the ${label} (${directory}) is inside the confined directory ${root}, where the model could change or redirect what gjc reads and writes there. Keep it outside ${root}, or under ${path.join(root, GJC_DIR)}.`;
 		}
 	}
 	return undefined;

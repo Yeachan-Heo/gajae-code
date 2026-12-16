@@ -41,6 +41,7 @@ import {
 } from "./pool";
 import {
 	decideUntrustedProjectConfigValue,
+	isProjectMcpFileSource,
 	isUntrustedLifecycleToolsOnlySource,
 	isUntrustedProjectMcpSource,
 } from "./project-host-values";
@@ -381,6 +382,12 @@ export interface MCPManagerOptions {
 	 */
 	allowUntrustedProjectStdio?: boolean;
 	/**
+	 * Never read a project MCP file or connect a server one declares, whatever a
+	 * caller passes. A confined session sets this: such a server runs outside the
+	 * session's sandbox, and its tools would sit outside the confined tool set.
+	 */
+	denyProjectConfig?: boolean;
+	/**
 	 * Ceiling for the startup wait, in milliseconds. ACP lifecycle launches and
 	 * plugin MCP startup use bounded caller-owned budgets; other consumers keep
 	 * the short default. Non-positive or non-finite values are ignored and the
@@ -561,6 +568,7 @@ export class MCPManager {
 	#scopedLifecycleEpoch = 0;
 	readonly #toolsOnly: boolean;
 	readonly #allowUntrustedProjectStdio: boolean;
+	readonly #denyProjectConfig: boolean;
 	#toolCacheServerNames: Set<string> | undefined;
 	#toolsOnlyConfigLoaded = false;
 	#connectionSetMutationBlocked = false;
@@ -1119,6 +1127,7 @@ export class MCPManager {
 	) {
 		this.#toolsOnly = options.toolsOnly === true;
 		this.#allowUntrustedProjectStdio = options.allowUntrustedProjectStdio === true;
+		this.#denyProjectConfig = options.denyProjectConfig === true;
 		this.#toolCacheServerNames = options.toolCacheServerNames ? new Set(options.toolCacheServerNames) : undefined;
 		this.#maxStartupTimeoutMs = options.maxStartupTimeoutMs;
 		this.#sleep = options.sleep ?? delay;
@@ -1302,7 +1311,7 @@ export class MCPManager {
 		}
 		if (this.#toolsOnly) this.#toolsOnlyConfigLoaded = true;
 		const { configs, exaApiKeys, sources, configurationWarning } = await loadAllMCPConfigs(this.cwd, {
-			enableProjectConfig: options?.enableProjectConfig,
+			enableProjectConfig: this.#denyProjectConfig ? false : options?.enableProjectConfig,
 			filterExa: options?.filterExa,
 			filterBrowser: options?.filterBrowser,
 			autoloadOnly: options?.autoloadOnly,
@@ -1354,6 +1363,13 @@ export class MCPManager {
 
 		for (const [name, config] of Object.entries(configs)) {
 			if (this.#suppressedServers.has(name)) continue;
+			if (this.#denyProjectConfig && isProjectMcpFileSource(sources[name])) {
+				const reason = "project MCP servers are not loaded in a confined session";
+				errors.set(name, this.#serverError(reason));
+				reportedErrors.add(name);
+				logger.warn("Skipping MCP autoload registration", { path: `mcp:${name}`, serverName: name, reason });
+				continue;
+			}
 			// Another manager sharing the pool may have retried and completed an
 			// abandoned-acquire cleanup. Retire this manager's observation before
 			// applying its reconnect fence; pool ownership remains authoritative.

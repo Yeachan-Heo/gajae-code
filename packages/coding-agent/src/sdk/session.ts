@@ -1688,11 +1688,17 @@ function validateAutomationTools(options: CreateAgentSessionOptions): Automation
 
 /** User/global `mcp.enableProjectConfig` only. A project file cannot set it.
  *  Unset keeps non-stdio project MCP and does not approve a project stdio spawn.
+ *  A confined session loads no project MCP at all: the file is repository content, not
+ *  an operator grant, and its servers would run, and their tools be called, outside the sandbox.
  */
-function nativeProjectMcpAutoload(settings: Settings): {
+function nativeProjectMcpAutoload(
+	settings: Settings,
+	confined: boolean,
+): {
 	enableProjectConfig: boolean;
 	allowProjectStdio: boolean;
 } {
+	if (confined) return { enableProjectConfig: false, allowProjectStdio: false };
 	const configured = settings.getGlobal("mcp.enableProjectConfig");
 	if (configured === true) return { enableProjectConfig: true, allowProjectStdio: true };
 	if (configured === false) return { enableProjectConfig: false, allowProjectStdio: false };
@@ -3139,7 +3145,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				ownedMcpManagerTools = [];
 				publishOwnedMcpTools = false;
 				let nextManager: MCPManager | undefined;
-				const projectMcp = nativeProjectMcpAutoload(settings);
+				const confinedMcp = session.sessionManager.isFilesystemConfined();
+				const projectMcp = nativeProjectMcpAutoload(settings, confinedMcp);
 				try {
 					const loaded = await loadAllMCPConfigs(to, {
 						agentDir,
@@ -3180,6 +3187,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 								sharedPoolIdleMs: settings.get("mcp.sharedPoolIdleMs"),
 								toolCacheServerNames: conventionalCacheServerNames,
 								allowUntrustedProjectStdio: projectMcp.allowProjectStdio,
+								denyProjectConfig: confinedMcp,
 							},
 						);
 						nextManager.setAuthStorage(authStorage);
@@ -4235,7 +4243,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// `--mcp-config` exact-file sessions never reach here. The owned manager's
 			// tools are surfaced as always-on custom tools (like plugin MCPs), so an
 			// ordinary session exposes them without needing MCP discovery mode.
-			const projectMcp = nativeProjectMcpAutoload(settings);
+			const confinedMcp = sessionManager.isFilesystemConfined();
+			const projectMcp = nativeProjectMcpAutoload(settings, confinedMcp);
 			let conventionalConfigs: Record<string, MCPServerConfig> = {};
 			let conventionalSources: Record<string, SourceMeta> = {};
 			if (options.enableMcpAutoload !== false) {
@@ -4337,6 +4346,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							sharedPoolIdleMs: settings.get("mcp.sharedPoolIdleMs"),
 							toolCacheServerNames: conventionalCacheServerNames,
 							allowUntrustedProjectStdio: projectMcp.allowProjectStdio,
+							denyProjectConfig: confinedMcp,
 							...(maxPluginMcpStartupWaitMs === undefined
 								? {}
 								: { maxStartupTimeoutMs: maxPluginMcpStartupWaitMs }),
@@ -6107,7 +6117,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (deferredMcpTurnReady) void deferredMcpTurnReady.promise.catch(() => {});
 
 		const listDeclaredSessionMcpServers = async (): Promise<SessionMcpDeclaredServer[]> => {
-			const projectMcp = nativeProjectMcpAutoload(settings);
+			const projectMcp = nativeProjectMcpAutoload(
+				settings,
+				(session?.sessionManager ?? sessionManager).isFilesystemConfined(),
+			);
 			const loaded = await loadAllMCPConfigs(session?.sessionManager.getCwd() ?? cwd, {
 				agentDir,
 				enableProjectConfig: projectMcp.enableProjectConfig,

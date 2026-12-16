@@ -56,3 +56,4 @@
 - The SDK refuses a confined session on Windows (`SessionManager.create`, confined opens, `confineToCwd`, and `createAgentSession` with a supplied confined manager) before anything is written, as the CLI already did.
 - The prebuilt binary refuses `--confine` in a root whose `bunfig.toml` has a top-level `preload`, is a link, or cannot be parsed, because a later source-run gjc there would run the preloaded files, which the confined model could change, on the host.
 - A staged task child transcript of a confined session is created at the child's cwd instead of the process project directory, so durable autorouting preflight works for an SDK host rooted elsewhere.
+- A confined session no longer loads or connects project MCP servers (`.gjc/mcp.json`, a root `mcp.json`), including HTTP/SSE servers that `mcp.enableProjectConfig` would admit, and `--confine` refuses an `--mcp-config` file inside the root outside its `.gjc`.

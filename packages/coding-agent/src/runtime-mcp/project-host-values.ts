@@ -11,6 +11,7 @@
 
 import type { SourceMeta } from "../capability/types";
 import { isSensitiveEnvName } from "../discovery/helpers";
+import { GJC_PLUGIN_MCP_PROVIDER } from "./plugin-mcp-name-filter";
 
 export function nativeMcpSource(level: "user" | "project", filePath: string): SourceMeta {
 	return {
@@ -30,6 +31,15 @@ export function nativeMcpSource(level: "user" | "project", filePath: string): So
 export function isUntrustedProjectMcpSource(source: SourceMeta | undefined, toolsOnly: boolean): boolean {
 	if (toolsOnly || !source || source.level !== "project") return false;
 	return true;
+}
+
+/**
+ * True when this server was declared by a project MCP file, as opposed to the user's
+ * own config or a plugin bundle (whose servers are labeled project-level but are
+ * admitted by the plugin registry, not by a file in the project).
+ */
+export function isProjectMcpFileSource(source: SourceMeta | undefined): boolean {
+	return source?.level === "project" && source.provider !== GJC_PLUGIN_MCP_PROVIDER;
 }
 
 /**
