@@ -276,16 +276,17 @@ describe("--confine session format version", () => {
 	it("writes confined transcripts as v6, beyond what a v5-only reader accepts, and ordinary ones as v5", async () => {
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-version-"));
 		try {
+			const sessions = path.join(dir, ".gjc", "sessions");
 			const confined = SessionManager.create(
 				dir,
-				SessionManager.explicitDestination(dir),
+				SessionManager.explicitDestination(sessions),
 				undefined,
 				undefined,
 				true,
 			);
 			const ordinary = SessionManager.create(
 				dir,
-				SessionManager.explicitDestination(dir),
+				SessionManager.explicitDestination(sessions),
 				undefined,
 				undefined,
 				false,
@@ -387,7 +388,14 @@ describe("--confine session selection", () => {
 	});
 	it("keeps confinement when a confined transcript is resumed by id", async () => {
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-resume-id-"));
-		const created = SessionManager.create(dir, SessionManager.explicitDestination(dir), undefined, undefined, true);
+		const sessions = path.join(dir, ".gjc", "sessions");
+		const created = SessionManager.create(
+			dir,
+			SessionManager.explicitDestination(sessions),
+			undefined,
+			undefined,
+			true,
+		);
 		await created.ensureOnDisk();
 		const sessionPath = created.getSessionFile();
 		const sessionId = created.getSessionId();
@@ -396,7 +404,7 @@ describe("--confine session selection", () => {
 		try {
 			const resumed = await SessionManager.open(
 				sessionPath,
-				SessionManager.explicitDestination(dir),
+				SessionManager.explicitDestination(sessions),
 				undefined,
 				"copy-retain",
 				"shadow",
@@ -413,9 +421,10 @@ describe("--confine session selection", () => {
 	for (const mode of ["enabled", "auto"] as const) {
 		it(`keeps confinement across bounded and sidecar reopens by id with session memory ${mode}`, async () => {
 			const dir = await fs.mkdtemp(path.join(os.tmpdir(), `confine-resume-${mode}-`));
+			const sessions = path.join(dir, ".gjc", "sessions");
 			const created = SessionManager.create(
 				dir,
-				SessionManager.explicitDestination(dir),
+				SessionManager.explicitDestination(sessions),
 				undefined,
 				undefined,
 				true,
@@ -434,7 +443,7 @@ describe("--confine session selection", () => {
 				for (let attempt = 0; attempt < 2; attempt++) {
 					const resumed = await SessionManager.open(
 						sessionPath,
-						SessionManager.explicitDestination(dir),
+						SessionManager.explicitDestination(sessions),
 						undefined,
 						"copy-retain",
 						mode,
@@ -782,6 +791,132 @@ describe("--confine session selection", () => {
 		}
 	});
 });
+describe("--confine scope adoption guard", () => {
+	it("rejects direct manager setSessionFile across scopes before migration or state changes", async () => {
+		const parent = await fs.mkdtemp(path.join(os.tmpdir(), "confine-direct-switch-"));
+		const root = path.join(parent, "project");
+		const sessions = path.join(parent, "sessions");
+		await fs.mkdir(root);
+		const ordinaryFile = path.join(sessions, "ordinary.jsonl");
+		const confinedFile = path.join(sessions, "confined.jsonl");
+		await fs.mkdir(sessions);
+		writeTranscript(ordinaryFile, "ordinary-session", root, false);
+		writeTranscript(confinedFile, "confined-session", root, true);
+		const before = { ordinary: await fs.readFile(ordinaryFile), confined: await fs.readFile(confinedFile) };
+		const destination = SessionManager.explicitDestination(sessions);
+		const ordinary = SessionManager.create(root, destination);
+		const confined = SessionManager.create(root, destination, undefined, undefined, true);
+		try {
+			await ordinary.ensureOnDisk();
+			await confined.ensureOnDisk();
+			const ordinaryId = ordinary.getSessionId();
+			const ordinaryPath = ordinary.getSessionFile();
+			const confinedId = confined.getSessionId();
+			const confinedPath = confined.getSessionFile();
+
+			await expect(ordinary.setSessionFile(confinedFile)).rejects.toThrow(
+				/Cannot switch between confined and unconfined sessions/,
+			);
+			await expect(confined.setSessionFile(ordinaryFile)).rejects.toThrow(
+				/Cannot switch between confined and unconfined sessions/,
+			);
+
+			expect(ordinary.getSessionId()).toBe(ordinaryId);
+			expect(ordinary.getSessionFile()).toBe(ordinaryPath);
+			expect(ordinary.isFilesystemConfined()).toBe(false);
+			expect(confined.getSessionId()).toBe(confinedId);
+			expect(confined.getSessionFile()).toBe(confinedPath);
+			expect(confined.isFilesystemConfined()).toBe(true);
+			expect(await fs.readFile(ordinaryFile)).toEqual(before.ordinary);
+			expect(await fs.readFile(confinedFile)).toEqual(before.confined);
+		} finally {
+			await ordinary.close();
+			await confined.close();
+			await fs.rm(parent, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("--confine storage placement admission", () => {
+	it("refuses a confined factory destination inside the root and allows one under .gjc", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "confine-create-placement-"));
+		const sessions = path.join(root, "sessions");
+		const allowed = path.join(root, ".gjc", "sessions");
+		try {
+			expect(() =>
+				SessionManager.create(root, SessionManager.explicitDestination(sessions), undefined, undefined, true),
+			).toThrow(/--confine refused: the session directory/);
+			expect(fsSync.existsSync(sessions)).toBe(false);
+
+			const allowedManager = SessionManager.create(
+				root,
+				SessionManager.explicitDestination(allowed),
+				undefined,
+				undefined,
+				true,
+			);
+			try {
+				expect(allowedManager.isFilesystemConfined()).toBe(true);
+			} finally {
+				await allowedManager.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("refuses to confine a manager whose transcript directory is inside the root", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "confine-late-placement-"));
+		const sessions = path.join(root, "sessions");
+		try {
+			const manager = SessionManager.create(root, SessionManager.explicitDestination(sessions));
+			try {
+				expect(() => manager.confineToCwd()).toThrow(/--confine refused: the session directory/);
+				expect(manager.isFilesystemConfined()).toBe(false);
+			} finally {
+				await manager.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("refuses a confined SDK manager whose transcript or agent directory is inside the root", async () => {
+		const parent = await fs.mkdtemp(path.join(os.tmpdir(), "confine-sdk-placement-"));
+		const root = path.join(parent, "project");
+		const outsideAgent = path.join(parent, "agent");
+		await fs.mkdir(root);
+		const confinedFile = path.join(root, "confined.jsonl");
+		writeTranscript(confinedFile, "confined-session", root, true);
+		const opened = await SessionManager.open(
+			confinedFile,
+			SessionManager.explicitDestination(root),
+			undefined,
+			"copy-retain",
+			"shadow",
+			undefined,
+			"resume",
+		);
+		try {
+			await expect(
+				createAgentSession({ cwd: root, agentDir: outsideAgent, sessionManager: opened }),
+			).rejects.toThrow(/--confine refused: the session directory/);
+		} finally {
+			await opened.close();
+		}
+		const inMemory = SessionManager.inMemory(root);
+		inMemory.confineToCwd();
+		try {
+			await expect(
+				createAgentSession({ cwd: root, agentDir: path.join(root, "agent"), sessionManager: inMemory }),
+			).rejects.toThrow(/--confine refused: the agent directory/);
+		} finally {
+			await inMemory.close();
+			await fs.rm(parent, { recursive: true, force: true });
+		}
+	});
+});
+
 describe("--confine session lifecycle", () => {
 	it("keeps a lifecycle fork of a confined transcript confined", async () => {
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-fork-"));
@@ -790,7 +925,7 @@ describe("--confine session lifecycle", () => {
 		await fs.mkdir(sourceDir);
 		const created = SessionManager.create(
 			sourceDir,
-			SessionManager.explicitDestination(sourceDir),
+			SessionManager.explicitDestination(path.join(sourceDir, ".gjc", "sessions")),
 			undefined,
 			undefined,
 			true,

@@ -92,7 +92,7 @@ import { describeFoldReceipt } from "../session/fold-coordinator";
 import type { BashRestrictionProfile } from "../tools/bash-allowed-prefixes";
 import { wrapUntrustedContent } from "../tools/fetch";
 import { SearchTool } from "../tools/search";
-import { WorkspaceConfinement } from "../tools/workspace-confine";
+import { confinedStoragePlacementRefusal, WorkspaceConfinement } from "../tools/workspace-confine";
 import { escapeXmlAttribute } from "../utils/xml-escape";
 import "../discovery";
 import { resolveConfigValue } from "../config/resolve-config-value";
@@ -1785,7 +1785,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	if (suppliedSessionManager) {
 		// A confined manager may come from a resumed transcript rather than a confined create;
 		// either way it is refused where confinement cannot run, before anything is written.
-		if (suppliedSessionManager.isFilesystemConfined()) assertConfinementSupported();
+		if (suppliedSessionManager.isFilesystemConfined()) {
+			assertConfinementSupported();
+			const refusal = confinedStoragePlacementRefusal(suppliedSessionManager.getCwd(), {
+				sessionDir: suppliedSessionManager.getSessionDir() || undefined,
+				sessionFile: suppliedSessionManager.getSessionFile(),
+				agentDir,
+			});
+			if (refusal) throw new Error(refusal);
+		}
 		// Enforce's refusal comes before the pending rewrite below, the first write to the transcript.
 		// The caller's manager stays the caller's: it holds no claim for a refused session.
 		const suppliedClaims = sessionClaimSetOf(suppliedSessionManager);

@@ -85,7 +85,7 @@ describe("confined startup context", () => {
 			const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
 			const manager = SessionManager.create(
 				cwd,
-				SessionManager.explicitDestination(cwd),
+				SessionManager.explicitDestination(path.join(root, "sessions")),
 				undefined,
 				undefined,
 				confined,

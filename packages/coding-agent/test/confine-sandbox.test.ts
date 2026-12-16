@@ -9,6 +9,7 @@ import { BashTool } from "../src/tools/bash";
 import {
 	confinedShellContainer,
 	confinedShellEnv,
+	confinedShellHardLinkRefusal,
 	confineSandboxProfile,
 	removeStaleConfinedShellContainers,
 	sandboxedShellCommand,
@@ -70,6 +71,48 @@ describe("--confine shell sandbox", () => {
 		const root = path.join(os.tmpdir(), "My Project");
 		expect(confineSandboxProfile(root, confinedShellContainer(root))).toContain("My Project");
 	});
+	it("refuses a root with an in-root hard link to an outside file, but allows internal links", async () => {
+		const parent = await fs.mkdtemp(path.join(os.tmpdir(), "confine-hardlink-"));
+		const root = path.join(parent, "repo");
+		const outside = path.join(parent, "secret.txt");
+		try {
+			await fs.mkdir(path.join(root, "nested"), { recursive: true });
+			await fs.writeFile(outside, "hidden");
+			expect(confinedShellHardLinkRefusal(root)).toBeUndefined();
+
+			const internalA = path.join(root, "internal-a.txt");
+			const internalB = path.join(root, "nested", "internal-b.txt");
+			await fs.writeFile(internalA, "inside");
+			await fs.link(internalA, internalB);
+			expect(confinedShellHardLinkRefusal(root)).toBeUndefined();
+
+			const alias = path.join(root, "nested", "outside-alias.txt");
+			await fs.link(outside, alias);
+			const refusal = confinedShellHardLinkRefusal(root);
+			expect(refusal).toContain("hard-linked to a name outside");
+			expect(refusal).toContain(alias);
+		} finally {
+			await fs.rm(parent, { recursive: true, force: true });
+		}
+	});
+	it.skipIf(process.platform !== "darwin")(
+		"refuses to launch a sandboxed shell over an outside hard-link alias",
+		async () => {
+			const parent = await fs.mkdtemp(path.join(os.tmpdir(), "confine-hardlink-command-"));
+			const root = path.join(parent, "repo");
+			const outside = path.join(parent, "secret.txt");
+			await fs.mkdir(root);
+			await fs.writeFile(outside, "hidden");
+			const alias = path.join(root, "alias.txt");
+			await fs.link(outside, alias);
+			try {
+				expect(() => sandboxedShellCommand(`cat ${JSON.stringify(alias)}`, root)).toThrow(/hard-linked/);
+				expect(await fs.readFile(outside, "utf8")).toBe("hidden");
+			} finally {
+				await fs.rm(parent, { recursive: true, force: true });
+			}
+		},
+	);
 	it("accepts a Korean directory name in the sandbox profile", () => {
 		const root = path.join(os.tmpdir(), "프로젝트");
 		expect(confineSandboxProfile(root, confinedShellContainer(root))).toContain("프로젝트");

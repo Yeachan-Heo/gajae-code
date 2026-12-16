@@ -126,6 +126,7 @@ import {
 } from "../sdk/session-readonly/storage";
 import type { SessionRecapRecord } from "../sdk/session-recap";
 import type { SecretObfuscator } from "../secrets/obfuscator";
+import { confinedStoragePlacementRefusal } from "../tools/workspace-confine";
 import * as git from "../utils/git";
 import { invalidateSessionTitleGeneration } from "../utils/session-title-generation";
 import { ArtifactManager } from "./artifacts";
@@ -11138,6 +11139,7 @@ export class SessionManager {
 		sessionFile: string,
 		options?: { deferEphemeralArtifactRetirement?: boolean; expectedTranscript?: ResumeSessionIdentity },
 	): Promise<void> {
+		this.#assertSwitchScopeMatches(sessionFile);
 		return this.withSwitchTargetAdmission(
 			sessionFile,
 			() => this.#setSessionFileAdmitted(sessionFile, options),
@@ -11145,14 +11147,41 @@ export class SessionManager {
 		);
 	}
 
+	/**
+	 * Adversarial SDK callers can retain a confined manager and point it directly at an
+	 * existing transcript. A switch must never cross the confined/unconfined boundary:
+	 * adopting the target header's scope would silently remove or add the Bash sandbox.
+	 */
+	#assertSwitchScopeMatches(sessionFile: string): void {
+		const resolvedSessionFile = this.#storage instanceof FileSessionStorage ? path.resolve(sessionFile) : sessionFile;
+		if (!this.#storage.existsSync(resolvedSessionFile)) return;
+		const currentConfined = this.isFilesystemConfined();
+		const header = inspectTranscriptHeaderBounded(
+			resolvedSessionFile,
+			this.#storage,
+			BOUNDED_RESUME_TRANSCRIPT_MAX_BYTES,
+			{ growing: true },
+		);
+		// Malformed, missing, or oversized targets fail in the existing admission path
+		// with their established error; only a readable header can establish a scope.
+		if (!header.ok) return;
+		const targetConfined = header.inspection.confined;
+		if (targetConfined !== currentConfined) {
+			throw new Error(
+				`Cannot switch between confined and unconfined sessions: current is ${currentConfined ? "confined" : "unconfined"}, target is ${targetConfined ? "confined" : "unconfined"}`,
+			);
+		}
+	}
+
 	async #setSessionFileAdmitted(
 		sessionFile: string,
 		options?: { deferEphemeralArtifactRetirement?: boolean; expectedTranscript?: ResumeSessionIdentity },
 	): Promise<void> {
+		const resolvedSessionFile = this.#storage instanceof FileSessionStorage ? path.resolve(sessionFile) : sessionFile;
+		this.#assertSwitchScopeMatches(resolvedSessionFile);
 		using _rotation = this.#ownershipClaims.transition();
 		this.#assertArtifactOpen();
 		this.#assertRecoveryHydrationWritable();
-		const resolvedSessionFile = this.#storage instanceof FileSessionStorage ? path.resolve(sessionFile) : sessionFile;
 		const lifecycle = this.#syncArtifactLifecycle();
 		const predecessorId = this.#sessionId;
 		const predecessorFile = this.#sessionFile;
@@ -19065,7 +19094,22 @@ export class SessionManager {
 	#inheritForkScope(sourceHeader: SessionHeader | undefined): void {
 		if (!isConfinedScope(sourceHeader)) return;
 		assertConfinementSupported();
+		const refusal = this.#confinedStoragePlacementRefusal();
+		if (refusal) throw new Error(refusal);
 		this.filesystemScope = "cwd";
+	}
+
+	#confinedStoragePlacementRefusal(): string | undefined {
+		if (!this.persist) return undefined;
+		return confinedStoragePlacementRefusal(this.cwd, {
+			sessionDir: this.getSessionDir() || undefined,
+			sessionFile: this.getSessionFile(),
+		});
+	}
+
+	#assertConfinedStoragePlacement(): void {
+		const refusal = this.#confinedStoragePlacementRefusal();
+		if (refusal) throw new Error(refusal);
 	}
 
 	/** Mark a new session as cwd-confined before its header is written. */
@@ -19074,6 +19118,7 @@ export class SessionManager {
 		if (this.#sessionFile && this.#flushed) {
 			throw new Error("Cannot confine a session after its transcript has been published.");
 		}
+		this.#assertConfinedStoragePlacement();
 		this.filesystemScope = "cwd";
 	}
 
@@ -23615,6 +23660,11 @@ export class SessionManager {
 		confined = false,
 	): SessionManager {
 		const destination = destinationFor(cwd, destinationInput, storage);
+		if (confined) {
+			assertConfinementSupported();
+			const refusal = confinedStoragePlacementRefusal(cwd, { sessionDir: destination.directory });
+			if (refusal) throw new Error(refusal);
+		}
 		const manager = new SessionManager(
 			cwd,
 			destination.directory,
@@ -24216,6 +24266,11 @@ export class SessionManager {
 		const owner = resolveSessionOwnership(ownership);
 		const destination = destinationFor(cwd, destinationInput, storage);
 		const dir = destination.directory;
+		if (options.confined) {
+			assertConfinementSupported();
+			const refusal = confinedStoragePlacementRefusal(cwd, { sessionDir: dir });
+			if (refusal) throw new Error(refusal);
+		}
 		const manager = new SessionManager(
 			cwd,
 			dir,
@@ -25460,9 +25515,18 @@ export class SessionManager {
 		cwdOverride?: string,
 	): Promise<SessionManager> {
 		const directory = destination.directory;
+		const managerCwd = cwdOverride ?? getProjectDir();
+		if (filesystemScope) {
+			assertConfinementSupported();
+			const refusal = confinedStoragePlacementRefusal(managerCwd, {
+				sessionDir: directory,
+				sessionFile: filePath,
+			});
+			if (refusal) throw new Error(refusal);
+		}
 		const createdHere = storage instanceof FileSessionStorage && !fs.existsSync(directory);
 		const manager = new SessionManager(
-			cwdOverride ?? getProjectDir(),
+			managerCwd,
 			directory,
 			true,
 			owner,

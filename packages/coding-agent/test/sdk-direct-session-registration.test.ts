@@ -97,7 +97,7 @@ describe("direct CLI session-index registration", () => {
 			const agentDir = path.join(root, "agent");
 			const manager = SessionManager.create(
 				root,
-				SessionManager.explicitDestination(path.join(root, "explicit-sessions")),
+				SessionManager.explicitDestination(path.join(root, ".gjc", "explicit-sessions")),
 			);
 			manager.confineToCwd();
 			manager.appendMessage({ role: "user", content: "confined", timestamp: Date.now() });

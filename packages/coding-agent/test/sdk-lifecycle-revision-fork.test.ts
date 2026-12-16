@@ -41,8 +41,7 @@ type ForkFixture = {
 	snapshot: CapturedSessionTranscriptSnapshot;
 };
 
-async function forkFixture(cwd: string, confined = false): Promise<ForkFixture> {
-	const agentDir = path.join(cwd, "agent");
+async function forkFixture(cwd: string, confined = false, agentDir = path.join(cwd, "agent")): Promise<ForkFixture> {
 	const source = SessionManager.create(
 		cwd,
 		SessionManager.managedDestination(cwd, agentDir),
@@ -680,7 +679,10 @@ describe("SDK lifecycle fork selection", () => {
 
 	it("refuses to resume or fork a confined transcript before opening it", async () => {
 		using root = TempDir.createSync("gjc-sdk-confined-lifecycle-");
-		const fixture = await forkFixture(root.path(), true);
+		const cwd = path.join(root.path(), "project");
+		const agentDir = path.join(root.path(), "agent");
+		await fs.mkdir(cwd, { recursive: true });
+		const fixture = await forkFixture(cwd, true, agentDir);
 		const fork = spyOn(SessionManager, "forkFromCaptured");
 		const open = spyOn(SessionManager, "openExistingStrict");
 		try {
