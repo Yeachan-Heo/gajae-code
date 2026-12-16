@@ -2208,6 +2208,10 @@ describe("fresh-audit publication and sharing", () => {
 			sessionManager,
 			skills: [skill],
 			toolNames,
+			// These local audit fixtures do not serve remote clients. A broker per temporary
+			// agent directory otherwise outlives teardown and accumulates across the suite.
+			sdkHostModeSupported: false,
+			notificationHostModeSupported: false,
 			extensions: [
 				api => {
 					api.on("session_before_switch", ({ reason }) => {
