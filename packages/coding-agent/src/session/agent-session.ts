@@ -405,9 +405,9 @@ import { FRESH_AUDIT_RESTART_MESSAGE_TYPE } from "../fresh-audit/evidence";
 import {
 	assertCommittedRestartCleanupWarning,
 	FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE,
+	type FreshAuditRestartCleanupIntent,
 	matchesRestartCleanupWarning,
 	recoverRestartCleanup,
-	renderRecoveredCleanupWarning,
 } from "../fresh-audit/restart-cleanup";
 import { isRestartSeedMessage } from "../fresh-audit/seed-provenance";
 import {
@@ -11938,10 +11938,8 @@ export class AgentSession {
 										options?.maintenanceContinuation !== true &&
 										hasQueuedMessages &&
 										(options?.continueQueuedOnly === true ||
-											getPersistedContinuationTail(
-												this.agent.state.messages,
-												isFreshAuditRestartRecoveryWarningMessage,
-											)?.role === "assistant");
+											getPersistedContinuationTail(this.agent.state.messages, this.#isCleanupWarning)
+												?.role === "assistant");
 									const continueQueued = options?.continueQueuedOnly
 										? this.agent.continueQueuedMessages.bind(this.agent)
 										: this.#continueAgentFromTail.bind(this);
@@ -12108,12 +12106,15 @@ export class AgentSession {
 		});
 	}
 
+	readonly #isCleanupWarning = (message: AgentMessage): boolean =>
+		isFreshAuditRestartRecoveryWarningMessage(message, this.getSessionAgentDir(), this.sessionManager.getSessionId());
+
 	#isResumableAgentTail(): boolean {
-		return canContinuePersistedHistory(this.agent.state.messages, isFreshAuditRestartRecoveryWarningMessage);
+		return canContinuePersistedHistory(this.agent.state.messages, this.#isCleanupWarning);
 	}
 
 	#continueAgentFromTail(options: AgentPromptOptions): Promise<void> {
-		return this.agent.continue(options, isFreshAuditRestartRecoveryWarningMessage);
+		return this.agent.continue(options, this.#isCleanupWarning);
 	}
 
 	#stripOverflowFailedTurnForRetry(): void {
@@ -18752,37 +18753,38 @@ export class AgentSession {
 		return pending;
 	}
 
+	/** @internal The live restart and open-time recovery must prove delivery identically. */
+	async publishRestartCleanupWarning(
+		identity: FreshAuditTransitionIdentity,
+		intent: FreshAuditRestartCleanupIntent,
+		assertCurrent: () => void,
+	): Promise<void> {
+		assertCurrent();
+		const { manager, sessionId } = identity;
+		const agentDir = this.getSessionAgentDir();
+		const existing = manager
+			.getActivePathEntriesCanonical()
+			.find(entry => matchesRestartCleanupWarning(entry, intent.seedId, agentDir, sessionId));
+		const id = existing?.id ?? manager.appendRestartCleanupWarning(intent, agentDir);
+		await manager.ensureOnDisk();
+		assertCurrent();
+		await manager.flush();
+		await assertCommittedRestartCleanupWarning(identity, id, intent.seedId, agentDir, assertCurrent);
+		assertCurrent();
+		if (!this.agent.state.messages.some(row => getSessionMessageEntryId(row) === id && this.#isCleanupWarning(row))) {
+			const message = this.buildDisplaySessionContext().messages.find(row => getSessionMessageEntryId(row) === id);
+			if (!message || !this.#isCleanupWarning(message))
+				throw new Error("The recovery warning could not be verified for display.");
+			this.agent.appendMessage(message);
+		}
+	}
+
 	async #recoverRestartCleanup(
 		identity: FreshAuditTransitionIdentity,
 		cwd: string,
 		assertCurrent: () => void,
 	): Promise<void> {
 		const { manager, sessionId } = identity;
-		const deliverWarning = async (seedId: string): Promise<void> => {
-			assertCurrent();
-			const existing = manager
-				.getActivePathEntriesCanonical()
-				.find(entry => matchesRestartCleanupWarning(entry, seedId));
-			const id =
-				existing?.id ??
-				manager.appendCustomMessageEntry(
-					FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE,
-					renderRecoveredCleanupWarning(),
-					true,
-					{ seedId },
-					"agent",
-				);
-			await manager.ensureOnDisk();
-			assertCurrent();
-			await manager.flush();
-			await assertCommittedRestartCleanupWarning(identity, id, seedId, assertCurrent);
-			if (!existing) {
-				const message = this.buildDisplaySessionContext().messages.find(
-					row => getSessionMessageEntryId(row) === id,
-				);
-				if (message) this.agent.appendMessage(message);
-			}
-		};
 		try {
 			let unverified = false;
 			const recoveries = await recoverRestartCleanup(cwd, sessionId, {
@@ -18798,9 +18800,9 @@ export class AgentSession {
 					open.warning = warning;
 					this.emitNotice("warning", warning, "restart-cleanup");
 				},
-				onUnresolved: intent => deliverWarning(intent.seedId),
+				onUnresolved: intent => this.publishRestartCleanupWarning(identity, intent, assertCurrent),
 			});
-			if (recoveries.some(recovery => recovery.status === "failed")) {
+			if (recoveries.some(recovery => recovery.status === "failed" || recovery.status === "retry_pending")) {
 				logger.warn("Failed to recover a pending restart-from-audit cleanup; the next turn or open retries it");
 				assertCurrent();
 				const open = this.#restartCleanupCheckedOpen;
@@ -19469,16 +19471,22 @@ export class AgentSession {
 		return Promise.resolve({ committed: true });
 	}
 
+	#assertUnreservedMessage(message: { role: string; customType?: unknown }): void {
+		if ((message.role === "custom" || message.role === "hookMessage") && typeof message.customType === "string") {
+			this.#assertUnreservedCustomMessageType(message.customType);
+		}
+	}
+
 	/** Publish a message from a synchronous call site. */
 	appendMessageInBackground(message: SessionPersistedMessage): Promise<BackgroundPublicationResult> {
-		if (isRestartSeedMessage(message)) this.#assertUnreservedCustomMessageType(FRESH_AUDIT_RESTART_MESSAGE_TYPE);
+		this.#assertUnreservedMessage(message);
 		this.#assertRestartAllowsPublication();
 		return this.#publishMessageInBackground(message);
 	}
 
 	/** Append a message to this session. */
 	async appendMessageForSession(message: SessionPersistedMessage): Promise<string> {
-		if (isRestartSeedMessage(message)) this.#assertUnreservedCustomMessageType(FRESH_AUDIT_RESTART_MESSAGE_TYPE);
+		this.#assertUnreservedMessage(message);
 		this.#assertRestartAllowsPublication();
 		return this.sessionManager.appendMessage(message);
 	}
@@ -21759,7 +21767,7 @@ export class AgentSession {
 		if (this.isBashRunning) return false;
 		if (this.isEvalRunning) return false;
 		if (this.isRetrying) return false;
-		const last = getPersistedContinuationTail(this.agent.state.messages, isFreshAuditRestartRecoveryWarningMessage);
+		const last = getPersistedContinuationTail(this.agent.state.messages, this.#isCleanupWarning);
 		return last?.role === "assistant" || last?.role === "bashExecution" || last?.role === "pythonExecution";
 	}
 	#scheduleQueuedFollowUpContinuation(ownsQueuedMessage: (() => boolean) | undefined = undefined): void {
@@ -21809,7 +21817,7 @@ export class AgentSession {
 		if (this.#sessionTransitionKind !== undefined || this.#handoffTransitionActive) return false;
 		if (this.agent.state.isStreaming) return false;
 		if (this.isRetrying) return false;
-		const last = getPersistedContinuationTail(this.agent.state.messages, isFreshAuditRestartRecoveryWarningMessage);
+		const last = getPersistedContinuationTail(this.agent.state.messages, this.#isCleanupWarning);
 		return last?.role === "assistant" || last?.role === "bashExecution" || last?.role === "pythonExecution";
 	}
 
@@ -22195,7 +22203,10 @@ export class AgentSession {
 
 	#assertUnreservedCustomMessageType(customType: string): void {
 		// A restart seed is a trusted record of the user's earlier requests, not general custom context.
-		if (customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE) {
+		if (
+			customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE ||
+			customType === FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE
+		) {
 			throw new Error(`Custom message type ${customType} is reserved for restart from audit.`);
 		}
 	}
@@ -35287,7 +35298,7 @@ export class AgentSession {
 
 		const messages = this.agent.state.messages;
 		let tailIndex = messages.length - 1;
-		while (tailIndex >= 0 && isFreshAuditRestartRecoveryWarningMessage(messages[tailIndex])) tailIndex--;
+		while (tailIndex >= 0 && this.#isCleanupWarning(messages[tailIndex])) tailIndex--;
 		const lastMsg = tailIndex >= 0 ? messages[tailIndex] : undefined;
 		if (!lastMsg) return false;
 
@@ -39227,7 +39238,10 @@ export class AgentSession {
 		messageRole: string,
 	): void {
 		for (const msg of returned) {
-			if (msg.customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE) {
+			if (
+				msg.customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE ||
+				msg.customType === FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE
+			) {
 				logger.warn("Dropped a before_agent_start message of a type reserved for restart from audit", {
 					customType: msg.customType,
 				});

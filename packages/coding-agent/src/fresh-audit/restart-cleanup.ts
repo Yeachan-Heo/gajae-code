@@ -60,7 +60,7 @@ import {
 	readVisibleSkillActiveStateWithStatus,
 	type SkillActiveEntry,
 } from "../skill-state/active-state";
-import { committedRestartCleanup, recordRestartCleanupSettlement } from "./seed-provenance";
+import { committedRestartCleanup, hasRestartWarningReceipt, recordRestartCleanupSettlement } from "./seed-provenance";
 import { type FreshAuditTransitionIdentity, matchesFreshAuditTransitionIdentity } from "./seed-transition";
 
 /** Workflows whose live run or ledger would be stacked by a restart. */
@@ -1677,7 +1677,12 @@ export function renderRecoveredCleanupWarning(): string {
 	return "Restart recovery could not confirm that all previous workflows were closed. Check the previous session before resuming any run.";
 }
 
-export function matchesRestartCleanupWarning(entry: SessionEntry, seedId: string): boolean {
+export function matchesRestartCleanupWarning(
+	entry: SessionEntry,
+	seedId: string,
+	agentDir: string,
+	sessionId: string,
+): boolean {
 	return (
 		entry.type === "custom_message" &&
 		entry.customType === FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE &&
@@ -1685,7 +1690,9 @@ export function matchesRestartCleanupWarning(entry: SessionEntry, seedId: string
 		entry.attribution === "agent" &&
 		entry.content === renderRecoveredCleanupWarning() &&
 		isRecord(entry.details) &&
-		entry.details.seedId === seedId
+		Object.keys(entry.details).length === 1 &&
+		entry.details.seedId === seedId &&
+		hasRestartWarningReceipt(agentDir, sessionId, seedId, entry)
 	);
 }
 
@@ -1755,11 +1762,14 @@ export async function assertCommittedRestartCleanupWarning(
 	identity: FreshAuditTransitionIdentity,
 	entryId: string,
 	seedId: string,
+	agentDir: string,
 	assertCurrent: () => void,
 ): Promise<void> {
 	const error = "The restart cleanup warning did not persist on the active session branch.";
 	const branch = await readCommittedRestartBranch(identity, assertCurrent, error);
-	const warnings = branch.entries.filter(entry => matchesRestartCleanupWarning(entry, seedId));
+	const warnings = branch.entries.filter(entry =>
+		matchesRestartCleanupWarning(entry, seedId, agentDir, identity.sessionId),
+	);
 	if (warnings.length !== 1 || warnings[0].id !== entryId) throw new Error(error);
 	branch.assertUnchanged();
 }

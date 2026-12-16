@@ -28,15 +28,11 @@ import {
 } from "./evidence";
 import {
 	abandonRestartCleanup,
-	assertCommittedRestartCleanupWarning,
 	captureRestartTargets,
 	completeRestartCleanup,
-	FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE,
 	type FreshAuditRestartCleanupIntent,
-	matchesRestartCleanupWarning,
 	prepareRestartCleanup,
 	readCommittedRestartBranch,
-	renderRecoveredCleanupWarning,
 	renderSupersedeFailure,
 	restartCleanupDigest,
 	type SupersedeOutcome,
@@ -840,28 +836,7 @@ async function finishRestartCleanup(
 				assertCanReport();
 				// A queued next-turn message would not be a durable warning.
 				if (session.isStreaming) throw new Error("The successor is streaming.");
-				const findWarning = () =>
-					manager
-						.getActivePathEntriesCanonical()
-						.find(entry => matchesRestartCleanupWarning(entry, intent.seedId));
-				let warning = findWarning();
-				if (!warning) {
-					await session.sendCustomMessage(
-						{
-							customType: FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE,
-							content: renderRecoveredCleanupWarning(),
-							display: true,
-							attribution: "agent",
-							details: { seedId: intent.seedId },
-						},
-						{ deliverAs: "nextTurn" },
-					);
-					warning = findWarning();
-				}
-				assertCanReport();
-				if (!warning) throw new Error("The restart cleanup warning is not on the active session branch.");
-				await manager.flush();
-				await assertCommittedRestartCleanupWarning(identity, warning.id, intent.seedId, assertCanReport);
+				await session.publishRestartCleanupWarning(identity, intent, assertCanReport);
 			},
 		});
 		// Never expose raw workspace diagnostics through the SDK or terminal report.

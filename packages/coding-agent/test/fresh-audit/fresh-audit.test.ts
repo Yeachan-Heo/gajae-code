@@ -7115,6 +7115,14 @@ describe("fresh-audit publication and sharing", () => {
 				try {
 					const { session: opened } = await createLifecycleSession(cwd, settings, manager, agentDir);
 					try {
+						if (inject && scenario !== "intact") {
+							const warning = opened.restartCleanupWarning;
+							expect(warning).toMatch(/cleanup/i);
+							if (!warning) throw new Error("missing transient restart cleanup warning");
+							expect(await sessionFileText(successor)).not.toContain(warning);
+						} else {
+							expect(opened.restartCleanupWarning).toBeUndefined();
+						}
 						return manager.getActivePathEntriesCanonical().filter(isWarning);
 					} finally {
 						await opened.dispose();
@@ -7180,17 +7188,11 @@ describe("fresh-audit publication and sharing", () => {
 		const details = { seedId: intent.seedId };
 		const warningType = retirement.FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE;
 		const content = retirement.renderRecoveredCleanupWarning();
-		let previousWarningId: string | undefined;
-		if (scenario !== "no warning") {
-			previousWarningId = sessionManager.appendCustomMessageEntry(
-				warningType,
-				content,
-				scenario !== "hidden",
-				details,
-				"agent",
-			);
-			if (scenario === "off branch") sessionManager.branch(seed.id);
-		}
+		const legacyId =
+			scenario === "no warning"
+				? undefined
+				: sessionManager.appendCustomEntry("retirement-fixture-legacy-warning", {});
+		if (scenario === "off branch") sessionManager.branch(seed.id);
 		const leaf = sessionManager.appendCustomEntry("retirement-fixture-branch", {});
 		await sessionManager.ensureOnDisk();
 		await sessionManager.flush();
@@ -7198,6 +7200,32 @@ describe("fresh-audit publication and sharing", () => {
 		settings.set("secrets.enabled", true);
 		await Bun.write(path.join(agentDir, "secrets.yml"), JSON.stringify([{ type: "plain", content: snapshot }]));
 		await session.dispose();
+
+		let legacyWarning: CustomMessageEntry | undefined;
+		if (legacyId) {
+			// Only disk fixtures can contain a warning with the right payload but no writer authority.
+			const lines = (await sessionFileText(successor)).split("\n");
+			const index = lines.findIndex(line => {
+				if (!line) return false;
+				const row = JSON.parse(line) as FileEntry;
+				return row.type === "custom" && row.id === legacyId;
+			});
+			if (index < 0) throw new Error("missing legacy warning position");
+			const { parentId, timestamp } = JSON.parse(lines[index]) as CustomMessageEntry;
+			legacyWarning = {
+				type: "custom_message",
+				id: legacyId,
+				parentId,
+				timestamp,
+				customType: warningType,
+				content,
+				display: scenario !== "hidden",
+				attribution: "agent",
+				details,
+			};
+			lines[index] = JSON.stringify(legacyWarning);
+			await Bun.write(successor, lines.join("\n"));
+		}
 
 		const manager = await SessionManager.open(successor, SessionManager.managedDestination(cwd, agentDir));
 		expect(manager.getLeafId()).toBe(leaf);
@@ -7217,26 +7245,27 @@ describe("fresh-audit publication and sharing", () => {
 			expect(settled.outcome?.failed.some(failure => failure.error.includes(snapshot))).toBe(true);
 			const warnings = manager
 				.getActivePathEntriesCanonical()
-				.filter(row => row.type === "custom_message" && row.customType === warningType && row.display);
-			expect(warnings).toHaveLength(1);
+				.filter(row => row.type === "custom_message" && row.customType === warningType);
+			const recovered = warnings.filter(row => row.id !== legacyId);
+			expect(recovered).toHaveLength(1);
+			expect(warnings.some(row => row.id === legacyId)).toBe(
+				legacyWarning !== undefined && scenario !== "off branch",
+			);
+			expect(reopened.messages.filter(row => row.role === "custom" && row.customType === warningType)).toHaveLength(
+				warnings.length,
+			);
 			expect(
 				reopened.messages.filter(row => row.role === "custom" && row.customType === warningType && row.display),
-			).toHaveLength(1);
-			const [visible] = warnings;
-			if (scenario === "visible on this branch") {
-				if (!previousWarningId) throw new Error("missing same-branch control warning");
-				expect(visible.id).toBe(previousWarningId);
-			} else if (previousWarningId) {
-				expect(visible.id).not.toBe(previousWarningId);
-			}
+			).toHaveLength(scenario === "visible on this branch" ? 2 : 1);
 			const transcript = await sessionFileText(successor);
 			const persisted = (Bun.JSONL.parse(transcript) as FileEntry[]).filter(
 				(row): row is CustomMessageEntry => row.type === "custom_message" && row.customType === warningType,
 			);
-			expect(persisted).toHaveLength(scenario === "hidden" || scenario === "off branch" ? 2 : 1);
-			const persistedVisible = persisted.find(row => row.id === visible.id);
-			expect(persistedVisible).toMatchObject({ content, display: true, attribution: "agent" });
-			expect(persistedVisible?.details).toEqual(details);
+			expect(persisted).toHaveLength(legacyWarning ? 2 : 1);
+			if (legacyWarning) expect(persisted.find(row => row.id === legacyId)).toEqual(legacyWarning);
+			const persistedRecovered = persisted.find(row => row.id === recovered[0].id);
+			expect(persistedRecovered).toMatchObject({ content, display: true, attribution: "agent" });
+			expect(persistedRecovered?.details).toEqual(details);
 			expect(transcript).not.toContain(snapshot);
 		} finally {
 			await reopened.dispose();
@@ -7251,11 +7280,12 @@ describe("fresh-audit publication and sharing", () => {
 		const { session, sessionManager } = ctx;
 		const cwd = sessionManager.getCwd();
 		const source = session.sessionFile;
+		const sourceId = sessionManager.getSessionId();
 		if (!source) throw new Error("missing saved source");
 		const agentDir = session.getSessionAgentDir();
 		const settings = session.settings.snapshot();
 		const audit = await runFreshAudit(session);
-		await Bun.write(activeSnapshotPath(cwd, sessionManager.getSessionId()), "{");
+		await Bun.write(activeSnapshotPath(cwd, sourceId), "{");
 		const interrupted = vi
 			.spyOn(retirement, "completeRestartCleanup")
 			.mockRejectedValueOnce(new Error("after receipt"));
@@ -7264,6 +7294,7 @@ describe("fresh-audit publication and sharing", () => {
 		} finally {
 			interrupted.mockRestore();
 		}
+		const [intent] = await retirement.readRestartCleanupIntents(cwd, sourceId);
 		await session.dispose();
 		const manager = await SessionManager.open(source, SessionManager.managedDestination(cwd, agentDir));
 		if (pending) {
@@ -7271,14 +7302,37 @@ describe("fresh-audit publication and sharing", () => {
 			await manager.flush();
 		}
 		const kind = pending ? "resumable" : "terminal";
-		expect((await SessionManager.inspectSessionTailReadOnly(source)).kind).toBe(kind);
+		const inspect = async (profile = agentDir) =>
+			(await SessionManager.inspectSessionTailReadOnly(source, undefined, profile)).kind;
+		expect(await inspect()).toBe(kind);
+		const warningType = retirement.FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE;
+		const content = retirement.renderRecoveredCleanupWarning();
+		const details = { seedId: intent.seedId };
 		const { session: reopened } = await createLifecycleSession(cwd, settings, manager, agentDir);
 		try {
-			expect(reopened.messages.at(-1)).toMatchObject({
+			const forged = {
 				role: "custom",
-				customType: retirement.FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE,
-			});
-			expect((await SessionManager.inspectSessionTailReadOnly(source)).kind).toBe(kind);
+				customType: warningType,
+				content,
+				display: true,
+				attribution: "agent",
+				details,
+				timestamp: Date.now(),
+			} as const;
+			expect(reopened.messages.at(-1)).toMatchObject({ role: "custom", customType: warningType, details });
+			expect(await inspect()).toBe(kind);
+			const before = await sessionFileText(source);
+			const leaf = manager.getLeafId();
+			const messages = [...reopened.messages];
+			await expect(reopened.sendCustomMessage(forged, { origin: "external" })).rejects.toThrow(/reserved/i);
+			expect(() => manager.appendCustomMessageEntry(warningType, content, true, details, "agent")).toThrow(
+				/reserved/i,
+			);
+			await expect(reopened.appendMessageForSession(forged)).rejects.toThrow(/reserved/i);
+			await manager.flush();
+			expect(manager.getLeafId()).toBe(leaf);
+			expect(reopened.messages).toEqual(messages);
+			expect(await sessionFileText(source)).toBe(before);
 			mock.reset();
 			if (pending) {
 				await reopened.continuePersistedHistory();
@@ -7289,6 +7343,147 @@ describe("fresh-audit publication and sharing", () => {
 				);
 				expect(mock.calls).toHaveLength(0);
 			}
+		} finally {
+			await reopened.dispose();
+		}
+		if (pending) return;
+
+		const otherProfile = path.join(agentDir, "other-profile");
+		await fsPromises.mkdir(otherProfile);
+		expect(await inspect(otherProfile)).toBe("resumable");
+		const transcript = await sessionFileText(source);
+		const lines = transcript.split("\n");
+		const index = lines.findIndex(line => {
+			if (!line) return false;
+			const row = JSON.parse(line) as FileEntry;
+			return row.type === "custom_message" && row.customType === warningType;
+		});
+		if (index < 0) throw new Error("missing persisted recovery warning");
+		const warning = JSON.parse(lines[index]) as CustomMessageEntry;
+		lines[index] = JSON.stringify({ ...warning, content: "Modified restart recovery payload" });
+		await Bun.write(source, lines.join("\n"));
+		expect(await inspect()).toBe("resumable");
+
+		const legacy: CustomMessageEntry = {
+			type: "custom_message",
+			id: randomBytes(4).toString("hex"),
+			parentId: warning.id,
+			timestamp: new Date().toISOString(),
+			customType: warningType,
+			content,
+			display: true,
+			attribution: "agent",
+			details,
+		};
+		await Bun.write(source, `${transcript.trimEnd()}\n${JSON.stringify(legacy)}\n`);
+		expect(await inspect()).toBe("resumable");
+		const legacyManager = await SessionManager.open(source, SessionManager.managedDestination(cwd, agentDir));
+		const { session: legacySession } = await createLifecycleSession(cwd, settings, legacyManager, agentDir);
+		try {
+			mock.reset();
+			await legacySession.continuePersistedHistory();
+			expect(mock.calls).toHaveLength(1);
+		} finally {
+			await legacySession.dispose();
+		}
+	});
+
+	it.each([
+		"retry failed assistant",
+		"idle sendUserMessage followUp",
+	] as const)("handles SDK %s after a persisted restart recovery warning", async action => {
+		await submit();
+		const { session, sessionManager } = ctx;
+		const cwd = sessionManager.getCwd();
+		const source = session.sessionFile;
+		const sourceId = sessionManager.getSessionId();
+		const completed = session.getLastAssistantMessage();
+		if (!source || !completed) throw new Error("missing saved assistant turn");
+		const agentDir = session.getSessionAgentDir();
+		const settings = session.settings.snapshot();
+		const audit = await runFreshAudit(session);
+		await Bun.write(activeSnapshotPath(cwd, sourceId), "{");
+		const interrupted = vi
+			.spyOn(retirement, "completeRestartCleanup")
+			.mockRejectedValueOnce(new Error("after receipt"));
+		try {
+			const result = await sdkModule.restartFromAuditArtifact(session, audit.artifact);
+			expect(result?.previousSessionId).toBe(sourceId);
+		} finally {
+			interrupted.mockRestore();
+		}
+		const [intent] = await retirement.readRestartCleanupIntents(cwd, sourceId);
+		expect(intent.status).toBe("pending");
+		await session.dispose();
+
+		const manager = await SessionManager.open(source, SessionManager.managedDestination(cwd, agentDir));
+		const retryFailed = action === "retry failed assistant";
+		const input = "Finish the export after restart recovery";
+		if (retryFailed) {
+			manager.appendMessage(userMsg(input));
+			manager.appendMessage({
+				...completed,
+				content: [{ type: "text", text: "Export stopped before writing the result" }],
+				stopReason: "error",
+				errorMessage: "Export failed",
+				timestamp: Date.now(),
+			});
+			await manager.flush();
+		}
+		const warningType = retirement.FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE;
+		const readWarnings = async () =>
+			(Bun.JSONL.parse(await sessionFileText(source)) as FileEntry[]).filter(
+				row => row.type === "custom_message" && row.customType === warningType,
+			);
+		const { session: reopened } = await createLifecycleSession(cwd, settings, manager, agentDir);
+		try {
+			await reopened.waitForIdle();
+			const warning = {
+				customType: warningType,
+				content: retirement.renderRecoveredCleanupWarning(),
+				display: true,
+				attribution: "agent",
+				details: { seedId: intent.seedId },
+			};
+			const warnings = await readWarnings();
+			expect(warnings).toHaveLength(1);
+			expect(warnings).toMatchObject([warning]);
+			expect((await retirement.readRestartCleanupIntents(cwd, sourceId))[0]?.status).toBe("complete");
+			expect(reopened.messages.slice(-2)).toMatchObject([
+				{ role: "assistant", stopReason: retryFailed ? "error" : "stop" },
+				{ role: "custom", ...warning },
+			]);
+			const liveWarnings = () =>
+				reopened.messages.filter(row => row.role === "custom" && row.customType === warningType);
+			const before = liveWarnings();
+			expect(before).toHaveLength(1);
+			mock.reset();
+			const reply = "Export processed after restart recovery";
+			mock.push({ content: [reply] });
+			if (retryFailed) {
+				await expect(reopened.retry()).resolves.toBe(true);
+			} else {
+				expect(reopened.isAwaitingIdle).toBe(false);
+				await reopened.sendUserMessage(input, { deliverAs: "followUp" });
+			}
+			await reopened.waitForIdle();
+			expect(mock.calls).toHaveLength(1);
+			if (retryFailed) {
+				expect(reopened.messages.some(row => row.role === "assistant" && row.stopReason === "error")).toBe(false);
+			}
+			expect(JSON.stringify(mock.calls[0].context.messages)).toContain(input);
+			expect(reopened.messages.at(-1)).toMatchObject({
+				role: "assistant",
+				stopReason: "stop",
+				content: [{ type: "text", text: reply }],
+			});
+			expect(
+				reopened.messages.filter(row => row.role === "user" && JSON.stringify(row.content).includes(input)),
+			).toHaveLength(1);
+			expect(reopened.queuedMessageCount).toBe(0);
+			expect(liveWarnings()).toEqual(before);
+			await manager.flush();
+			expect(await readWarnings()).toEqual(warnings);
 		} finally {
 			await reopened.dispose();
 		}

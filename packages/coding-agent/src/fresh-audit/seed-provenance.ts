@@ -260,6 +260,54 @@ export function committedRestartCleanup(
 	}
 }
 
+/** A warning can outlive the workspace intent. Bind it to one profile, session and transcript row. */
+function warningDigest(sessionId: string, seedId: string, entry: RestartSeedEntryIdentity): string {
+	const { id, parentId, timestamp } = entry;
+	return createHash("sha256").update(canonicalJson({ sessionId, seedId, id, parentId, timestamp })).digest("hex");
+}
+
+/** Publish before appending the row so interruption cannot leave a genuine but unauthenticated tail. */
+export function recordRestartWarning(
+	agentDir: string,
+	sessionId: string,
+	intent: RestartSeedIdentity & { successorSessionId: string },
+	intentDigest: string,
+	entry: RestartSeedEntryIdentity,
+): void {
+	if (
+		(sessionId !== intent.sourceSessionId && sessionId !== intent.successorSessionId) ||
+		!committedRestartCleanup(agentDir, intent, intentDigest)
+	)
+		throw new Error("Restart cleanup proof is missing.");
+	const digest = warningDigest(sessionId, intent.seedId, entry);
+	const root = managedDirectoryRoot(agentDir);
+	const store = new ManagedSessionDescendantStore(root, path.join(root.canonicalPath, SEED_DIR));
+	try {
+		store.publishNoReplaceSync(`${digest}.warning`, Buffer.from(digest));
+	} finally {
+		store.close();
+	}
+}
+
+export function hasRestartWarningReceipt(
+	agentDir: string,
+	sessionId: string,
+	seedId: string,
+	entry: RestartSeedEntryIdentity,
+): boolean {
+	if (!SEED_ID.test(seedId)) return false;
+	const store = openReceiptStore(agentDir);
+	if (!store) return false;
+	try {
+		const digest = warningDigest(sessionId, seedId, entry);
+		return store.readExpectedBounded(`${digest}.warning`, digest.length)?.bytes.toString("utf8") === digest;
+	} catch {
+		return false;
+	} finally {
+		store.close();
+	}
+}
+
 /** Verify exact seed entries in this session before any transcript text is masked. */
 export function recordedRestartSeeds(
 	session: Pick<AgentSession, "getSessionAgentDir"> & {
