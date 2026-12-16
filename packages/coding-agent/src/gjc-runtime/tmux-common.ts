@@ -113,6 +113,15 @@ export function tmuxServerEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv
 			}
 			// A different static declaration cannot have supplied the shell's PATH.
 			if (project.values.PATH !== inherited[name]) continue;
+			// A shell PATH can equal a static project declaration; ask the original
+			// environment before discarding the inherited value.
+			const shellPath = startupEnvValue("PATH");
+			if (shellPath !== null && !shellPath?.trim()) {
+				delete inherited[name];
+				continue;
+			}
+			if (typeof shellPath === "string") inherited[name] = shellPath;
+			continue;
 		}
 		if (exportedPath?.trim()) inherited[name] = exportedPath;
 		else delete inherited[name];
