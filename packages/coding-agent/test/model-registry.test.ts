@@ -1552,6 +1552,107 @@ describe("ModelRegistry", () => {
 				restoreKey();
 			}
 		});
+		test("passive availability keeps a models.yml literal apiKey after a runtime env overlay is unset", async () => {
+			const provider = `literal-overlay-${Snowflake.next()}`;
+			const keyEnv = `GJC_TEST_LITERAL_OVERLAY_KEY_${Snowflake.next()}`;
+			const restoreKey = setEnvForTest(keyEnv, "runtime-overlay-key");
+			const destination = { baseUrl: "https://literal-overlay.example/v1" };
+			try {
+				writeRawModelsJson({
+					[provider]: {
+						baseUrl: destination.baseUrl,
+						api: "openai-responses",
+						apiKey: "literal-overlay-key",
+						models: [{ id: "literal-overlay-model" }],
+					},
+				});
+				const registry = new ModelRegistry(authStorage, modelsJsonPath);
+				const owner = registry.getAuthStorageOwner();
+				registry.registerProvider(provider, {
+					baseUrl: destination.baseUrl,
+					api: "openai-responses",
+					apiKey: keyEnv,
+				});
+				expect(registry.hasUsableAuthForProvider(provider, undefined, destination)).toBe(true);
+
+				delete Bun.env[keyEnv];
+				const configurationGeneration = authStorage.getProviderConfigurationGeneration(provider, owner);
+				expect(registry.hasUsableAuthForProvider(provider, undefined, destination)).toBe(true);
+				expect(authStorage.getProviderConfigurationGeneration(provider, owner)).toBe(configurationGeneration);
+
+				// The passive catalog read keeps the same live decision without installing or removing overrides.
+				expect(registry.getAvailable(undefined, { passive: true }).some(model => model.provider === provider)).toBe(
+					true,
+				);
+				expect(authStorage.getProviderConfigurationGeneration(provider, owner)).toBe(configurationGeneration);
+				await expect(registry.getApiKeyForProvider(provider)).resolves.toBe("literal-overlay-key");
+			} finally {
+				restoreKey();
+			}
+		});
+		test("passive availability keeps an in-flight discovery when a runtime env key disappears", async () => {
+			const runtimeProvider = `runtime-passive-${Snowflake.next()}`;
+			const discoveryProvider = `passive-discovery-race-${Snowflake.next()}`;
+			const keyEnv = `GJC_TEST_PASSIVE_DISCOVERY_RACE_KEY_${Snowflake.next()}`;
+			const restoreKey = setEnvForTest(keyEnv, "runtime-passive-key");
+			const destination = { baseUrl: "https://runtime-passive.example/v1" };
+			const requestStarted = Promise.withResolvers<void>();
+			const response = Promise.withResolvers<Response>();
+			using _hook = hookFetch(() => {
+				requestStarted.resolve();
+				return response.promise;
+			});
+			try {
+				writeRawModelsJson({
+					[discoveryProvider]: {
+						baseUrl: "https://passive-discovery-race.example/v1",
+						api: "openai-responses",
+						apiKey: "discovery-race-key",
+						discovery: { type: "openai-models-list" },
+					},
+				});
+				const registry = new ModelRegistry(authStorage, modelsJsonPath);
+				registry.registerProvider(runtimeProvider, {
+					baseUrl: destination.baseUrl,
+					api: "openai-completions",
+					apiKey: keyEnv,
+					models: [
+						{
+							id: "runtime-passive-model",
+							name: "Runtime Passive Model",
+							reasoning: false,
+							input: ["text"],
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+							contextWindow: 100_000,
+							maxTokens: 8_000,
+						},
+					],
+				});
+				const refresh = registry.refreshProvider(discoveryProvider, "online");
+				await requestStarted.promise;
+				expect(
+					registry.getAvailable(undefined, { passive: true }).some(model => model.provider === runtimeProvider),
+				).toBe(true);
+
+				delete Bun.env[keyEnv];
+				expect(registry.hasUsableAuthForProvider(runtimeProvider, undefined, destination)).toBe(false);
+				expect(
+					registry.getAvailable(undefined, { passive: true }).some(model => model.provider === runtimeProvider),
+				).toBe(false);
+
+				response.resolve(
+					new Response(JSON.stringify({ data: [{ id: "race-discovered-model" }] }), {
+						status: 200,
+						headers: { "Content-Type": "application/json" },
+					}),
+				);
+				await refresh;
+				expect(registry.find(discoveryProvider, "race-discovered-model")).toBeDefined();
+			} finally {
+				response.resolve(new Response(JSON.stringify({ data: [] }), { status: 200 }));
+				restoreKey();
+			}
+		});
 		test("resolves a rotated custom apiKeyEnv on the next credential request", async () => {
 			const keyEnv = `GJC_TEST_ROTATING_PROVIDER_KEY_${Snowflake.next()}`;
 			const restoreKey = setEnvForTest(keyEnv, "initial-env-key");
