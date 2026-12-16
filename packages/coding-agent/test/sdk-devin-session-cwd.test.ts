@@ -230,6 +230,18 @@ describe("devin-acp SDK dispatch cwd", () => {
 					} finally {
 						sessionB.releaseBtwConversationScope(scope);
 					}
+					// A cold fork replaces the manager on the existing AgentSession. Isolate that
+					// boundary without depending on the memory pressure threshold or disk retirement.
+					const original = sessionA.sessionManager;
+					const successor = SessionManager.inMemory(realB);
+					try {
+						sessionA.sessionManager = successor;
+						await sessionA.prompt("where after replacement?");
+						expect(reportedCwds(sessionA)).toEqual({ spawnCwd: realB, sessionCwd: realB });
+					} finally {
+						sessionA.sessionManager = original;
+						await successor.close();
+					}
 					// No global chdir happened along the way.
 					expect(process.cwd()).toBe(hostCwd);
 				} finally {
