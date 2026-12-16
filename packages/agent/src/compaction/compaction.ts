@@ -1078,14 +1078,19 @@ function truncateTextToTokens(text: string, maxTokens: number): string {
 
 /**
  * Cut `text` to `inputBudgetTokens`, keeping the head (origin/goals) and the tail (most recent state) and
- * eliding the middle. `what` names the elided part in the marker.
+ * eliding the middle. `what` names the elided part in the marker; `purpose` explains why it was cut.
  */
-function boundTextToTokens(text: string, inputBudgetTokens: number, what: string): string {
+function boundTextToTokens(
+	text: string,
+	inputBudgetTokens: number,
+	what: string,
+	purpose = "so this summarization request fits within the model context window",
+): string {
 	const conversationText = text;
 	const totalEstimatedTokens = estimateTextTokensHeuristic(conversationText);
 	const assemble = (head: string, tail: string): string => {
 		const elided = conversationText.length - head.length - tail.length;
-		return `${head}\n\n[... ${elided} characters of ${what} elided so this summarization request fits within the model context window ...]\n\n${tail}`;
+		return `${head}\n\n[... ${elided} characters of ${what} elided ${purpose} ...]\n\n${tail}`;
 	};
 	const bareMarker = assemble("", "");
 	const fitsBudget = (candidate: string) => estimateTextTokensHeuristic(candidate) <= inputBudgetTokens;
@@ -1231,27 +1236,56 @@ function findRecordedUserLanguage(summary: string): RecordedUserLanguage | undef
 }
 
 /**
- * Cut a previous summary to `inputBudgetTokens` like {@link boundTextToTokens}, but keep its recorded
+ * Cut a summary to `tokenBudget` like {@link boundTextToTokens}, but keep its recorded
  * `User language:` line (or legacy `## User Language` section, normalized). The update copies that line
  * forward, and when the summarized turn holds no user text it is the only record of the user's language;
  * a middle cut must not drop it.
  */
-function boundPreviousSummaryToTokens(summary: string, inputBudgetTokens: number): string {
-	const bounded = boundTextToTokens(summary, inputBudgetTokens, "the previous summary");
+function boundSummaryPreservingRecordedLanguageToTokens(
+	summary: string,
+	tokenBudget: number,
+	what: string,
+	purpose: string,
+): string {
+	const bounded = boundTextToTokens(summary, tokenBudget, what, purpose);
 	if (bounded === summary) return summary;
 	const recorded = findRecordedUserLanguage(summary);
 	if (!recorded || bounded.includes(recorded.needle)) return bounded;
-	if (inputBudgetTokens <= 0) return bounded;
+	if (tokenBudget <= 0) return bounded;
 	// A persisted summary line is unbounded text. Give it at most half the summary budget and truncate
-	// it when needed so preserving it cannot defeat the input bound or crowd out the rest.
-	const line = truncateTextToTokens(recorded.line, Math.max(1, Math.floor(inputBudgetTokens / 2)));
+	// it when needed so preserving it cannot defeat the bound or crowd out the rest.
+	const line = truncateTextToTokens(recorded.line, Math.max(1, Math.floor(tokenBudget / 2)));
 	if (!line) return bounded;
 	const kept = `${line}\n\n`;
-	const restBudgetTokens = inputBudgetTokens - estimateTextTokensHeuristic(kept);
-	const rest = restBudgetTokens > 0 ? boundTextToTokens(summary, restBudgetTokens, "the previous summary") : "";
+	const restBudgetTokens = tokenBudget - estimateTextTokensHeuristic(kept);
+	const rest = restBudgetTokens > 0 ? boundTextToTokens(summary, restBudgetTokens, what, purpose) : "";
 	const assembled = rest ? `${kept}${rest}` : line;
-	if (estimateTextTokensHeuristic(assembled) <= inputBudgetTokens) return assembled;
-	return truncateTextToTokens(assembled, inputBudgetTokens);
+	if (estimateTextTokensHeuristic(assembled) <= tokenBudget) return assembled;
+	return truncateTextToTokens(assembled, tokenBudget);
+}
+
+function boundPreviousSummaryToTokens(summary: string, inputBudgetTokens: number): string {
+	return boundSummaryPreservingRecordedLanguageToTokens(
+		summary,
+		inputBudgetTokens,
+		"the previous summary",
+		"so this summarization request fits within the model context window",
+	);
+}
+
+/**
+ * Bound a remote summary to the output cap we asked the endpoint to honor. The generic endpoint contract
+ * only requires a `summary`, so an over-limit response is clipped instead of failing compaction.
+ */
+function boundRemoteSummaryToTokens(summary: string, maxTokens: number): string {
+	const bounded = boundSummaryPreservingRecordedLanguageToTokens(
+		summary,
+		maxTokens,
+		"the remote summary",
+		"to fit within the model output budget",
+	);
+	if (bounded) return bounded;
+	return truncateTextToTokens(summary, maxTokens);
 }
 
 const SUMMARY_FENCE_OPEN = "<untrusted-content>\n";
@@ -1411,16 +1445,11 @@ export async function generateSummary(
 			{
 				systemPrompt: SUMMARIZATION_SYSTEM_PROMPT,
 				prompt: promptText,
+				maxTokens,
 			},
 			signal,
 		);
-		const remoteSummaryTokens = estimateTextTokensHeuristic(remote.summary);
-		if (remoteSummaryTokens > maxTokens) {
-			throw new Error(
-				`Summarization failed: remote summary exceeds the ${maxTokens}-token output budget (${remoteSummaryTokens} tokens)`,
-			);
-		}
-		return remote.summary;
+		return boundRemoteSummaryToTokens(remote.summary, maxTokens);
 	}
 
 	const response = await instrumentedCompleteSimple(

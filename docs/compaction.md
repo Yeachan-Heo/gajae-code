@@ -220,8 +220,9 @@ A split turn that directly follows a compaction is merged into the previous summ
 Remote summarization modes:
 
 - If `compaction.remoteEndpoint` is set and remote compaction is enabled, local summary generation POSTs:
-  - `{ systemPrompt, prompt }`
-- Expects JSON containing at least `{ summary }`.
+  - `{ systemPrompt, prompt, maxTokens }`
+  - `maxTokens` is the maximum summary output tokens the endpoint should return.
+- Expects JSON containing at least `{ summary }`. If an endpoint returns a longer summary than `maxTokens`, the client bounds it to the output budget instead of failing compaction.
 - For OpenAI/OpenAI code provider models, compaction first tries the provider-native `/responses/compact` endpoint when remote compaction is enabled. It preserves provider replacement history in `preserveData.openaiRemoteCompaction` and falls back to local summarization if that native request fails.
 
 ### Handoff generation
