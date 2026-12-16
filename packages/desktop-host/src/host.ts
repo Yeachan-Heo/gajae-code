@@ -4942,8 +4942,14 @@ export class DesktopHost {
 					.list()
 					.some(receipt => receipt.id === request.id && receipt.disposition === "accepted");
 				let journalFailed = false;
-				const options: { deliverAs: "steer" | "followUp"; onPreflightAcceptCommit: () => Promise<void> } = {
+				const options: {
+					deliverAs: "steer" | "followUp";
+					queuePolicy?: "sequential";
+					onPreflightAcceptCommit: () => Promise<void>;
+				} = {
 					deliverAs,
+					// Like terminal Enter, ordinary queued sends each get their own turn.
+					...(params.deliverAs === undefined && deliverAs === "followUp" ? { queuePolicy: "sequential" } : {}),
 					onPreflightAcceptCommit: async () => {
 						try {
 							await this.#delivery(request.id, { disposition: "accepted" });

@@ -372,6 +372,26 @@ test("reopening the same conversation advances activity revisions and fences old
 	expect(abort).not.toHaveBeenCalled();
 }, 30_000);
 
+test("ordinary queued sends stay sequential under follow-up mode all", async () => {
+	const h = await fixture({ launchAt: 99, holdFirstCall: true });
+	const params = { sessionId: h.session.id };
+	h.sdk().settings.set("busyPromptMode", "queue");
+	h.sdk().setFollowUpMode("all");
+	const first = h.call("prompt", { ...params, text: "first" });
+	try {
+		await until(() => h.calls.length === 1, "held first turn");
+		await h.call("prompt", { ...params, text: "queued-A" });
+		await h.call("prompt", { ...params, text: "queued-B" });
+	} finally {
+		h.releaseFirstCall();
+		await first;
+	}
+	await h.sdk().waitForIdle();
+	expect(h.calls[1]).toContain("queued-A");
+	expect(h.calls[1]).not.toContain("queued-B");
+	expect(h.calls[2]).toContain("queued-B");
+}, 30_000);
+
 test("busy input uses the live queue setting unless explicitly steered", async () => {
 	const h = await fixture({ launchAt: 99, holdFirstCall: true });
 	const params = { sessionId: h.session.id };

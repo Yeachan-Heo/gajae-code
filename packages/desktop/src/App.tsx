@@ -1145,7 +1145,14 @@ export default function App() {
 	useEffect(() => {
 		setActivity(null);
 		setActivityDetail(null);
-		if (!selected || !connected || modelGeneration === null) return;
+		if (!selected || !connected) return;
+		if (
+			modelGeneration === null &&
+			session?.connection?.state !== "held" &&
+			session?.connection?.state !== "released" &&
+			session?.connection?.state !== "unavailable"
+		)
+			return;
 		let alive = true;
 		void request<DesktopActivityUpdate>("activity.get", { sessionId: selected })
 			.then(update => {
@@ -1161,7 +1168,7 @@ export default function App() {
 		return () => {
 			alive = false;
 		};
-	}, [selected, connected, modelGeneration, session?.writerId, applyActivityUpdate]);
+	}, [selected, connected, modelGeneration, session?.writerId, session?.connection?.state, applyActivityUpdate]);
 	useEffect(() => {
 		if (!selected || !connected || modelGeneration === null) return;
 		let alive = true;
