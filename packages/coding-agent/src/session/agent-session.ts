@@ -29,6 +29,7 @@ import {
 	type AgentEvent,
 	type AgentLoopConfig,
 	type AgentMessage,
+	type AgentPromptOptions,
 	type AgentQueuedRunStartDecision,
 	type AgentState,
 	type AgentTerminalOwnerContext,
@@ -43,6 +44,7 @@ import {
 	canContinuePersistedHistory,
 	dispatchedToolIdentity,
 	getAgentTerminalOwnerContext,
+	getPersistedContinuationTail,
 	isContinuingMidRunMaintenanceOutcome,
 	isNonDispatchedToolEvent,
 	type ManagedAttemptContinuationOwnership,
@@ -400,6 +402,13 @@ import {
 	preserveAuditContext,
 } from "../fresh-audit/continue";
 import { FRESH_AUDIT_RESTART_MESSAGE_TYPE } from "../fresh-audit/evidence";
+import {
+	assertCommittedRestartCleanupWarning,
+	FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE,
+	matchesRestartCleanupWarning,
+	recoverRestartCleanup,
+	renderRecoveredCleanupWarning,
+} from "../fresh-audit/restart-cleanup";
 import { isRestartSeedMessage } from "../fresh-audit/seed-provenance";
 import {
 	assertFreshAuditAdmission,
@@ -663,6 +672,7 @@ import {
 	getLatestCompactionEntry,
 	getSessionMessageEntryId,
 	getSessionMessageObservationId,
+	isFreshAuditRestartRecoveryWarningMessage,
 	SESSION_LIMIT_RECOVERY_ACTIONS,
 	SessionAppendPersistenceError,
 	SessionContextTooLargeError,
@@ -5217,6 +5227,14 @@ export class AgentSession {
 	#activeSkillState: { skill: string; sessionId?: string } | undefined;
 	#durableWorkflowSkillState: { skill: string; sessionId: string } | undefined;
 	#workflowHydrationRetrySessionId: string | undefined;
+	#restartCleanupCheckedOpen:
+		| {
+				identity: FreshAuditTransitionIdentity;
+				transition: Promise<void> | undefined;
+				pending?: Promise<void>;
+				warning?: string;
+		  }
+		| undefined;
 
 	// Model registry for API key resolution
 	#modelRegistry: ModelRegistry;
@@ -7823,10 +7841,10 @@ export class AgentSession {
 					}
 					// An idle delivery starts a turn without #promptWithMessage: the same ownership gate.
 					// Awaited batches retain their entries until acceptance; ordinary delivery keeps its policy.
-					const ownershipGate = this.#sessionOwnershipTurnGate();
-					if (ownershipGate) {
+					const admissionGate = this.#sessionTurnAdmissionGate();
+					if (admissionGate) {
 						try {
-							await ownershipGate;
+							await admissionGate;
 						} catch (error) {
 							this.emitNotice(
 								"warning",
@@ -8322,7 +8340,9 @@ export class AgentSession {
 				}
 				try {
 					this.#registerWorkflowGateAskTool();
-					this.#attachAskToolIfWorkflowActive().then(resolve, reject);
+					Promise.resolve(this.#recoverRestartCleanupOnce())
+						.then(() => this.#attachAskToolIfWorkflowActive())
+						.then(resolve, reject);
 				} catch (error) {
 					reject(error instanceof Error ? error : new Error(String(error)));
 				}
@@ -8336,10 +8356,8 @@ export class AgentSession {
 	#workflowGateToolRestoration: Promise<void> = Promise.resolve();
 
 	/**
-	 * Resolves when constructor-time workflow-gate tool restoration (ask
-	 * registration plus durable active-workflow attachment) has settled. The
-	 * SDK factory awaits this so a resumed canonical workflow session is
-	 * returned with `ask` already resident.
+	 * Resolves after the initial restart cleanup check and workflow-gate tool
+	 * restoration. The SDK awaits it before exposing the resumed transcript.
 	 */
 	get workflowGateToolRestoration(): Promise<void> {
 		return this.#workflowGateToolRestoration;
@@ -9722,20 +9740,32 @@ export class AgentSession {
 	 * a current session whose claim was not taken (another process held it, or the lock timed out or
 	 * failed) is claimed again, with backoff. Under enforce, a turn on a session another process now
 	 * holds is refused with its `SessionHeldError`, and the holder keeps the session; a lock that times
-	 * out again lets this one turn run unclaimed, with a notice. `undefined`, with nothing awaited, when
-	 * there is nothing to re-attempt (off, an exempt child, a claimed session), so ordering is unchanged.
+	 * out again lets this one turn run unclaimed, with a notice. A writable open not already checked
+	 * can recover restart cleanup here. Otherwise this does not add an await for a settled claim.
 	 */
-	#sessionOwnershipTurnGate(): Promise<void> | undefined {
-		const reclaim = reclaimCurrentSession(this.sessionManager);
-		return reclaim?.then(result => {
+	#sessionTurnAdmissionGate(): Promise<void> | undefined {
+		const manager = this.sessionManager;
+		const generation = manager.getSessionIdentityGeneration();
+		const recover = () => {
+			if (this.sessionManager !== manager || manager.getSessionIdentityGeneration() !== generation) return;
+			return this.#recoverRestartCleanupOnce()?.then(async () => {
+				if (this.sessionManager !== manager || manager.getSessionIdentityGeneration() !== generation) return;
+				this.#assertTranscriptAcceptsTurn();
+				await this.#attachAskToolIfWorkflowActive();
+			});
+		};
+		const reclaim = reclaimCurrentSession(manager);
+		if (!reclaim) return recover();
+		return reclaim.then(result => {
 			if (result.refusal) throw result.refusal;
-			const ownership = this.sessionManager.ownershipDecision;
+			const ownership = manager.ownershipDecision;
 			if (result.status === "timed_out" && ownership !== "exempt" && ownership.mode === "enforce")
 				this.emitNotice(
 					"warning",
 					"gjc could not check whether another process has this session open (the lock timed out), so this turn runs without a claim. It tries again on a later turn.",
 					"session-ownership",
 				);
+			return recover();
 		});
 	}
 
@@ -11908,10 +11938,13 @@ export class AgentSession {
 										options?.maintenanceContinuation !== true &&
 										hasQueuedMessages &&
 										(options?.continueQueuedOnly === true ||
-											this.agent.state.messages.at(-1)?.role === "assistant");
+											getPersistedContinuationTail(
+												this.agent.state.messages,
+												isFreshAuditRestartRecoveryWarningMessage,
+											)?.role === "assistant");
 									const continueQueued = options?.continueQueuedOnly
 										? this.agent.continueQueuedMessages.bind(this.agent)
-										: this.agent.continue.bind(this.agent);
+										: this.#continueAgentFromTail.bind(this);
 									try {
 										await continueQueued({
 											...(options?.disableManagedFallback
@@ -12076,7 +12109,11 @@ export class AgentSession {
 	}
 
 	#isResumableAgentTail(): boolean {
-		return canContinuePersistedHistory(this.agent.state.messages);
+		return canContinuePersistedHistory(this.agent.state.messages, isFreshAuditRestartRecoveryWarningMessage);
+	}
+
+	#continueAgentFromTail(options: AgentPromptOptions): Promise<void> {
+		return this.agent.continue(options, isFreshAuditRestartRecoveryWarningMessage);
 	}
 
 	#stripOverflowFailedTurnForRetry(): void {
@@ -14299,6 +14336,14 @@ export class AgentSession {
 		}
 	}
 
+	/** Receipt warnings are specific to one open and never become model input. */
+	get restartCleanupWarning(): string | undefined {
+		const open = this.#restartCleanupCheckedOpen;
+		return open?.warning && matchesFreshAuditTransitionIdentity(this.sessionManager, open.identity)
+			? open.warning
+			: undefined;
+	}
+
 	/**
 	 * Subscribe to agent events.
 	 * Session persistence is handled internally (saves messages on message_end).
@@ -14310,6 +14355,19 @@ export class AgentSession {
 		this.#rebuildEventListenerSnapshot();
 		if (options?.replayPendingFallbackSwitches !== false) {
 			for (const event of this.#pendingFallbackSwitches.splice(0)) listener(event);
+			// Startup recovery can complete before the SDK returns a subscribable session.
+			const warning = this.restartCleanupWarning;
+			if (warning) {
+				this.#sessionAdmissionContext.exit(() => {
+					deliverSessionEvent(
+						listener,
+						{ type: "notice", level: "warning", message: warning, source: "restart-cleanup" },
+						error => {
+							logger.warn("Agent session event subscriber failed", { event: "notice", error: String(error) });
+						},
+					);
+				});
+			}
 		}
 
 		// Return unsubscribe function for this specific listener
@@ -17812,6 +17870,11 @@ export class AgentSession {
 		await this.sessionManager.promoteRecoveryHydrationAfterOwnershipReadyFence(context, fence);
 		this.#recoveryHydrationContext = undefined;
 		this.#memoryGuardClaimsLease = undefined;
+		const cleanup = this.#recoverRestartCleanupOnce();
+		if (cleanup) {
+			await cleanup;
+			await this.#attachAskToolIfWorkflowActive();
+		}
 	}
 
 	/** Recovery hydration must not start a continuation before ownership promotion. */
@@ -17881,7 +17944,7 @@ export class AgentSession {
 		this.#assertRecoveryHydrationPromoted();
 		this.#removeEphemeralCustomMessages();
 
-		if (!canContinuePersistedHistory(this.agent.state.messages)) {
+		if (!this.#isResumableAgentTail()) {
 			throw new Error("Cannot continue from persisted message history");
 		}
 		// Agent.continue creates its controller synchronously at loop entry. Until
@@ -17894,8 +17957,8 @@ export class AgentSession {
 		await this.#withSessionAdmission(
 			"prompt",
 			async () => {
-				const ownershipGate = this.#sessionOwnershipTurnGate();
-				if (ownershipGate) await ownershipGate;
+				const admissionGate = this.#sessionTurnAdmissionGate();
+				if (admissionGate) await admissionGate;
 			},
 			preflightSignal,
 		);
@@ -17957,7 +18020,7 @@ export class AgentSession {
 				},
 			};
 			if (context.length) await this.agent.prompt(context, options);
-			else await this.agent.continue(options);
+			else await this.#continueAgentFromTail(options);
 			if (continuationSdkRunToken === undefined) await this.#waitForPostPromptRecovery();
 		} catch (error) {
 			if (isPromptPreflightCancelledError(error)) {
@@ -18627,6 +18690,117 @@ export class AgentSession {
 				error: error instanceof Error ? error.message : String(error),
 			});
 			this.#attachAskTool();
+		}
+	}
+
+	/** Check once per open, joining any in-flight check for the same transcript. */
+	#recoverRestartCleanupOnce(committedOpen = false): Promise<void> | undefined {
+		const manager = this.sessionManager;
+		const transition = this.#sessionTransitionCompletion;
+		const predecessor = this.#restartCleanupCheckedOpen;
+		if (committedOpen && predecessor && predecessor.transition !== transition) {
+			// Same-file reloads can preserve manager identity. Do not replay the prior open's notice.
+			this.#restartCleanupCheckedOpen = undefined;
+		}
+		if (
+			this.#trustedPromptOnly ||
+			this.#recoveryHydrationContext ||
+			this.#isDisposed ||
+			this.#sessionAdmissionClosing ||
+			this.#sessionAdmissionClosed ||
+			this.#recoveryPublicationBlocked() ||
+			(this.#sessionTransitionKind !== undefined &&
+				(this.#sessionTransitionKind !== "switch-session" || !this.#sessionTransitionCommitted)) ||
+			!auditHostMatches(this) ||
+			!manager.isPersisted() ||
+			manager.isReadOnlySnapshot() ||
+			!manager.getSessionFile()
+		)
+			return;
+		const checked = this.#restartCleanupCheckedOpen;
+		if (checked && matchesFreshAuditTransitionIdentity(manager, checked.identity)) return checked.pending;
+		// A new manager has a pathname before its transcript is written. It is not a reopen.
+		if (manager.getTranscriptFileBytes() === 0) return;
+		try {
+			this.#assertSessionClaimAdmitsWrite();
+		} catch {
+			return;
+		}
+		const identity = captureFreshAuditTransitionIdentity(manager);
+		const cwd = manager.getCwd();
+		const assertCurrent = () => {
+			this.#assertSessionAdmissionOpen();
+			this.#assertRecoveryPublicationSafe();
+			if (
+				!matchesFreshAuditTransitionIdentity(this.sessionManager, identity) ||
+				this.#sessionTransitionCompletion !== transition ||
+				manager.getCwd() !== cwd ||
+				!auditHostMatches(this)
+			)
+				throw new Error("The session changed before restart cleanup could finish.");
+			this.#assertSessionClaimAdmitsWrite();
+		};
+		const work = this.#sessionWorkLease.acquire();
+		const recover = () => this.#recoverRestartCleanup(identity, cwd, assertCurrent);
+		// A superseded check may still be settling. Do not run both recovery attempts in parallel.
+		const pending = (predecessor?.pending ? predecessor.pending.then(recover) : recover()).finally(() => {
+			if (this.#restartCleanupCheckedOpen?.pending === pending) this.#restartCleanupCheckedOpen.pending = undefined;
+			work.release();
+		});
+		this.#restartCleanupCheckedOpen = { identity, transition, pending };
+		return pending;
+	}
+
+	async #recoverRestartCleanup(
+		identity: FreshAuditTransitionIdentity,
+		cwd: string,
+		assertCurrent: () => void,
+	): Promise<void> {
+		const { manager, sessionId } = identity;
+		const deliverWarning = async (seedId: string): Promise<void> => {
+			assertCurrent();
+			const existing = manager
+				.getActivePathEntriesCanonical()
+				.find(entry => matchesRestartCleanupWarning(entry, seedId));
+			const id =
+				existing?.id ??
+				manager.appendCustomMessageEntry(
+					FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE,
+					renderRecoveredCleanupWarning(),
+					true,
+					{ seedId },
+					"agent",
+				);
+			await manager.ensureOnDisk();
+			assertCurrent();
+			await manager.flush();
+			await assertCommittedRestartCleanupWarning(identity, id, seedId, assertCurrent);
+			if (!existing) {
+				const message = this.buildDisplaySessionContext().messages.find(
+					row => getSessionMessageEntryId(row) === id,
+				);
+				if (message) this.agent.appendMessage(message);
+			}
+		};
+		try {
+			const recoveries = await recoverRestartCleanup(cwd, sessionId, {
+				agentDir: this.getSessionAgentDir(),
+				assertCurrent,
+				onUnverified: () => {
+					assertCurrent();
+					const warning =
+						"The restart receipt could not be verified. No workflows were retired by this recovery. Inspect both sessions before retrying.";
+					const open = this.#restartCleanupCheckedOpen;
+					if (open && matchesFreshAuditTransitionIdentity(manager, open.identity)) open.warning = warning;
+					this.emitNotice("warning", warning, "restart-cleanup");
+				},
+				onUnresolved: intent => deliverWarning(intent.seedId),
+			});
+			if (recoveries.some(recovery => recovery.status === "failed")) {
+				logger.warn("Failed to recover a pending restart-from-audit cleanup; the next open retries it");
+			}
+		} catch {
+			logger.warn("Failed to recover pending restart-from-audit cleanup");
 		}
 	}
 
@@ -20345,9 +20519,9 @@ export class AgentSession {
 		this.#assertNoHandoffTransition();
 		if (options?.preflightSignal?.aborted) throw promptPreflightCancelledError();
 		await awaitPromptInvocationPreflight(this.#agentEndPublicationPromise, options?.preflightSignal);
-		const ownershipGate = this.#sessionOwnershipTurnGate();
-		if (ownershipGate) {
-			await ownershipGate;
+		const admissionGate = this.#sessionTurnAdmissionGate();
+		if (admissionGate) {
+			await admissionGate;
 			if (options?.preflightSignal?.aborted) throw promptPreflightCancelledError();
 		}
 		// Re-check after the publication await: a handoff can engage during that
@@ -33269,7 +33443,7 @@ export class AgentSession {
 								await restoreOwnedTransition();
 								return;
 							}
-							const continuation = this.agent.continue({
+							const continuation = this.#continueAgentFromTail({
 								...this.#managedFallbackPromptOptions(),
 								transientRecoveryMessage: this.#escapedNonAsciiRecoveryMessage(),
 								onRunAccepted: (handle: AttemptRunHandle) => {
@@ -33322,7 +33496,7 @@ export class AgentSession {
 					if (attemptCancelled() || !ownership.isCurrent() || ownership.lease.signal.aborted) return;
 					const continuationSdkOwnership =
 						sdkOwnership ?? this.#captureSdkContinuationOwnership(ownership.handle.scope);
-					await this.agent.continue({
+					await this.#continueAgentFromTail({
 						...this.#managedFallbackPromptOptions(),
 						transientRecoveryMessage: this.#escapedNonAsciiRecoveryMessage(),
 						onRunAccepted: (handle: AttemptRunHandle) => {
@@ -34846,7 +35020,7 @@ export class AgentSession {
 						this.#resolveRetry();
 						return;
 					}
-					await this.agent.continue({
+					await this.#continueAgentFromTail({
 						...this.#managedFallbackPromptOptions(),
 						onRunAccepted: (handle: AttemptRunHandle) => {
 							this.#acceptSdkAttemptRun(
@@ -37433,6 +37607,13 @@ export class AgentSession {
 				if (recoveredDefaultChainMessage) this.emitNotice("warning", recoveredDefaultChainMessage, "fallback");
 				if (exactOwnershipChanged) sessionIdentityCommitted = true;
 				this.#commitSessionTransition();
+				// Exact audit rollback verifies an unchanged source. Only ordinary opens recover
+				// here, after the switch and its host handshake have committed.
+				const cleanup = !auditRecovery && this.#recoverRestartCleanupOnce(true);
+				if (cleanup) {
+					await cleanup;
+					await this.#attachAskToolIfWorkflowActive();
+				}
 				return true;
 			} catch (error) {
 				const displacedBeforeAbort = failClosedOnDisplacedRecovery();

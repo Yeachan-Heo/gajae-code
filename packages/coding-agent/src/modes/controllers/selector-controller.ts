@@ -2600,6 +2600,7 @@ export class SelectorController {
 		// guard and silently disable every later resume.
 		let progressLease: ResumeProgressLease | undefined;
 		let admission: SessionOwnerClaim | undefined;
+		let finishRestartCleanupWarning: ((rebuilt: boolean) => void) | undefined;
 		/** Only a copy the Fork branch created; deleted below unless the switch landed on it. */
 		let forkCopy: string | undefined;
 		let resumedStatus = "Resumed session";
@@ -2651,6 +2652,8 @@ export class SelectorController {
 					transition: { origin: INTERACTIVE_SELECTOR_RESUME_ORIGIN },
 					onTransitionMutationStarted: () => {
 						transitionMutationStarted = true;
+						finishRestartCleanupWarning =
+							this.ctx.eventController?.deferRestartCleanupWarningForResume(writableSessionPath);
 					},
 				});
 				if (this.ctx.isStopped?.()) return;
@@ -2709,11 +2712,13 @@ export class SelectorController {
 			this.ctx.rebuildInitialMessages(
 				switchingToDifferentSession ? "replace-identity" : "reconcile-same-transcript",
 			);
+			finishRestartCleanupWarning?.(true);
 			await this.ctx.reloadTodos();
 			if (this.ctx.isStopped?.()) return;
 			this.ctx.showStatus(resumedStatus);
 			this.#maybePromptResumeModelChoice();
 		} finally {
+			finishRestartCleanupWarning?.(false);
 			// A cancelled, busy, stopped or failed switch leaves the Fork's copy unused: delete it while
 			// its admission claim still holds, so it never becomes the newest session.
 			if (forkCopy) await this.#discardForkCopyIfUnused(forkCopy);

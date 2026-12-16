@@ -82,6 +82,7 @@ import {
 	RECOVERED_AUDIT_CONTEXT,
 } from "../fresh-audit/compaction";
 import { FRESH_AUDIT_RESTART_MESSAGE_TYPE } from "../fresh-audit/evidence";
+import { FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE } from "../fresh-audit/restart-cleanup";
 import { isRestartSeedMessage, projectableRestartSeeds } from "../fresh-audit/seed-provenance";
 import { assertSafePathComponent } from "../gjc-runtime/session-layout";
 import { writeTextAtomic } from "../gjc-runtime/state-writer";
@@ -2923,6 +2924,16 @@ export class SessionContextTooLargeError extends Error {
 }
 
 export type ResumeTailInspection = ResumeTailResumable | ResumeTailTerminal | ResumeTailError;
+
+/** A system recovery notice stays visible but does not constitute a turn to resume. */
+export function isFreshAuditRestartRecoveryWarningMessage(message: AgentMessage): boolean {
+	return (
+		message.role === "custom" &&
+		message.customType === FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE &&
+		message.attribution === "agent"
+	);
+}
+
 export interface StrictSessionOpenSuccess {
 	kind: "opened";
 	manager: SessionManager;
@@ -26149,7 +26160,7 @@ export class SessionManager {
 	): Promise<ResumeTailInspection> {
 		const inspected = inspectResumeSessionFile(filePath, storage);
 		if ("kind" in inspected) return inspected;
-		return canContinuePersistedHistory(inspected.context.messages)
+		return canContinuePersistedHistory(inspected.context.messages, isFreshAuditRestartRecoveryWarningMessage)
 			? { kind: "resumable", identity: inspected.identity }
 			: { kind: "terminal", identity: inspected.identity };
 	}
@@ -26628,7 +26639,10 @@ export class SessionManager {
 				try {
 					snapshot = await SessionManager.openReadOnlySnapshot(selectedPath, storage);
 					if (restartSeedAgentDir !== undefined) snapshot.setRestartSeedProjectionPolicy(restartSeedAgentDir);
-					return canContinuePersistedHistory(snapshot.buildSessionContext().messages);
+					return canContinuePersistedHistory(
+						snapshot.buildSessionContext().messages,
+						isFreshAuditRestartRecoveryWarningMessage,
+					);
 				} catch {
 					// Unreadable as a snapshot: count it as chosen, so the search still ends at it.
 					return true;
@@ -26687,7 +26701,13 @@ export class SessionManager {
 					owner,
 				);
 				if (restartSeedAgentDir !== undefined) manager.setRestartSeedProjectionPolicy(restartSeedAgentDir);
-				if (canContinuePersistedHistory(manager.buildSessionContext().messages)) return manager;
+				if (
+					canContinuePersistedHistory(
+						manager.buildSessionContext().messages,
+						isFreshAuditRestartRecoveryWarningMessage,
+					)
+				)
+					return manager;
 				await manager.close();
 				return undefined;
 			}

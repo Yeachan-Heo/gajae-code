@@ -117,6 +117,8 @@ export function guardedStateWriteReceipt(result: GuardedWriteResult): GuardedSta
 
 export interface StateWriterOptions {
 	cwd?: string;
+	/** Restrict ordinary guarded JSON source files to the current user at creation. */
+	sourceFileMode?: 0o600;
 	/**
 	 * Linux-only private durable source publication. The supplied directory is
 	 * the exact private subtree containing the target; existing paths are never
@@ -627,11 +629,11 @@ export async function reserveWorkflowRunDirectory(runDir: string, allowExisting:
 	}
 }
 
-async function atomicWrite(filePath: string, content: string): Promise<string> {
+async function atomicWrite(filePath: string, content: string, mode?: 0o600): Promise<string> {
 	await fs.mkdir(path.dirname(filePath), { recursive: true });
 	const tmpPath = tempPathFor(filePath);
 	try {
-		await fs.writeFile(tmpPath, content, "utf-8");
+		await fs.writeFile(tmpPath, content, { encoding: "utf-8", mode, flag: mode ? "wx" : "w" });
 		await fs.rename(tmpPath, filePath);
 	} catch (error) {
 		await fs.rm(tmpPath, { force: true }).catch(() => undefined);
@@ -938,7 +940,7 @@ async function writeGuardedResolvedJsonAtomic(
 				if (!privateContext) throw new Error("private publication directories were not prepared");
 				await privateAtomicWrite(filePath, jsonText(next), options, privateContext);
 			} else {
-				await atomicWrite(filePath, jsonText(next));
+				await atomicWrite(filePath, jsonText(next), options.sourceFileMode);
 				await maybeAudit(filePath, options);
 			}
 			return { path: filePath, written: true, revision: currentRevision + 1, stamped: next };
