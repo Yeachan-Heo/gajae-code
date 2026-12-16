@@ -983,13 +983,37 @@ function matchesArtifactRunSelection(state: Record<string, unknown>, captured: A
 	);
 }
 
+// Architect and Critic select the same run before either publishes. Only the
+// complementary lane's immediate transition may advance that selection.
+function publishedParallelReview(state: Record<string, unknown>, resolved: ResolvedArtifactArgs): boolean {
+	if (resolved.stageN !== 1 || resolved.selection.phase !== "planner") return false;
+	const peer = resolved.stage === "architect" ? "critic" : resolved.stage === "critic" ? "architect" : undefined;
+	const { selection } = resolved;
+	const proof = state.stage_projection_from as Record<string, unknown> | undefined;
+	return (
+		peer !== undefined &&
+		selection.active === true &&
+		state.active === true &&
+		selection.runId === resolved.runId &&
+		state.run_id === resolved.runId &&
+		state.session_id === resolved.sessionId &&
+		typeof selection.generation === "string" &&
+		proof?.previous_generation === selection.generation &&
+		proof.generation === state.ralplan_generation &&
+		proof.stage === peer &&
+		state.current_phase === peer &&
+		proof.stage_n === resolved.stageN &&
+		workflowEnvelopeChecksumStatus(state) === "match"
+	);
+}
+
 /** Recheck selection under the mode lock, just before any nonduplicate mutation. */
 async function assertWritableArtifactRun(
 	cwd: string,
 	resolved: ResolvedArtifactArgs,
 	state: Record<string, unknown>,
 ): Promise<void> {
-	if (!matchesArtifactRunSelection(state, resolved.selection)) {
+	if (!matchesArtifactRunSelection(state, resolved.selection) && !publishedParallelReview(state, resolved)) {
 		throw new RalplanCommandError(2, "Ralplan run changed before artifact publication; retry with the current run");
 	}
 	const current = artifactStateRunId(state);
@@ -1116,7 +1140,45 @@ function advanceCurrentPhase(existingPhase: unknown, stage: RalplanStage): strin
 	return stage;
 }
 
-async function persistActiveRunId(cwd: string, resolved: ResolvedArtifactArgs): Promise<string | undefined> {
+async function bindStagePredecessor(
+	cwd: string,
+	resolved: ResolvedArtifactArgs,
+	existing: Record<string, unknown>,
+	generation: string,
+	sha256: string,
+): Promise<void> {
+	delete existing.stage_projection_from;
+	const { sessionId, runId, stage, stageN } = resolved;
+	if (
+		existing.active !== true ||
+		(existing.run_id !== undefined && existing.run_id !== runId) ||
+		typeof existing.ralplan_generation !== "string"
+	)
+		return;
+	const predecessor = await readExistingStateForMutation(activeEntryPath(cwd, sessionId, "ralplan"));
+	if (
+		predecessor.kind !== "valid" ||
+		predecessor.value.active !== true ||
+		predecessor.value.skill !== "ralplan" ||
+		predecessor.value.session_id !== sessionId ||
+		predecessor.value.ralplan_generation !== existing.ralplan_generation
+	)
+		return;
+	existing.stage_projection_from = {
+		generation,
+		previous_generation: existing.ralplan_generation,
+		stage,
+		stage_n: stageN,
+		artifact_sha256: sha256,
+		entry_sha256: projectionRecordDigest(predecessor.value),
+	};
+}
+
+async function persistActiveRunId(
+	cwd: string,
+	resolved: ResolvedArtifactArgs,
+	sha256: string,
+): Promise<string | undefined> {
 	const { sessionId, runId, stage } = resolved;
 	const statePath = ralplanStatePath(cwd, sessionId);
 	let existing = await readArtifactRunState(cwd, sessionId);
@@ -1162,9 +1224,10 @@ async function persistActiveRunId(cwd: string, resolved: ResolvedArtifactArgs): 
 			return existing.ralplan_generation;
 		if (existing.active !== true && getSkillManifest("ralplan").phaseLock.includes(nextPhase)) return undefined;
 	}
+	const generation = randomUUID();
+	await bindStagePredecessor(cwd, resolved, existing, generation, sha256);
 	existing.run_id = runId;
 	existing.session_id = sessionId;
-	delete existing.final_projection_from;
 	if (typeof existing.skill !== "string") existing.skill = "ralplan";
 	// A successful persist means ralplan is actively writing this run's artifacts, so always
 	// re-assert active. Fallback-only init left active:false after a clear (#644, sibling of #638).
@@ -1172,7 +1235,6 @@ async function persistActiveRunId(cwd: string, resolved: ResolvedArtifactArgs): 
 	existing.current_phase = nextPhase;
 	existing = migrateWorkflowState(existing, "ralplan").state;
 	existing.updated_at = new Date().toISOString();
-	const generation = randomUUID();
 	existing.ralplan_generation = generation;
 	await writeWorkflowEnvelopeAtomic(statePath, existing, {
 		cwd,
@@ -1668,25 +1730,7 @@ async function markRalplanFinalPublicationPending(
 			throw new RalplanCommandError(2, "cannot publish a new final after the Ralplan run reached a locked phase");
 		}
 		await reserveRalplanRunDirectory(cwd, sessionId, runId, true);
-		delete existing.final_projection_from;
-		const predecessor = await readExistingStateForMutation(activeEntryPath(cwd, sessionId, "ralplan"));
-		if (
-			existing.run_id === runId &&
-			existing.active === true &&
-			predecessor.kind === "valid" &&
-			predecessor.value.active === true &&
-			predecessor.value.skill === "ralplan" &&
-			predecessor.value.session_id === sessionId &&
-			predecessor.value.ralplan_generation === existing.ralplan_generation
-		) {
-			// Keep this proof after admission commits: the active entry is a separate write.
-			existing.final_projection_from = {
-				generation: publication.id,
-				stage_n: resolved.stageN,
-				final_sha256: publication.sha256,
-				entry_sha256: projectionRecordDigest(predecessor.value),
-			};
-		}
+		await bindStagePredecessor(cwd, resolved, existing, publication.id, publication.sha256);
 	}
 	if (existing.run_id !== runId) {
 		delete existing.planning_stuck;
@@ -2333,20 +2377,33 @@ async function repairRalplanFinalReplay(
 	admission: RalplanAutoHandoffResolution,
 ): Promise<void> {
 	const publication = { id: randomUUID(), sha256 };
-	const { sessionId, stageN, runId } = resolved;
+	const { sessionId, runId } = resolved;
 	const marked = await markRalplanFinalPublicationPending(cwd, resolved, publication, admission);
 	if (!marked) return;
 	if (marked === true) await persistRalplanFinalAdmission(cwd, sessionId, runId, admission, publication);
+	await repairStageProjection(cwd, resolved, mode, sha256);
+}
 
+async function repairStageProjection(
+	cwd: string,
+	resolved: ResolvedArtifactArgs,
+	mode: Record<string, unknown>,
+	sha256: string,
+): Promise<void> {
+	const { sessionId, stageN, runId, stage } = resolved;
 	// Validate the mode as read before recovery rewrites its admission receipt.
 	const generation = mode.ralplan_generation;
-	const proof = mode.final_projection_from as Record<string, unknown> | undefined;
+	const proof = mode.stage_projection_from as Record<string, unknown> | undefined;
 	if (
+		mode.active !== true ||
+		mode.run_id !== runId ||
+		mode.current_phase !== stage ||
 		mode.session_id !== sessionId ||
 		typeof generation !== "string" ||
 		proof?.generation !== generation ||
+		proof.stage !== stage ||
 		proof.stage_n !== stageN ||
-		proof.final_sha256 !== sha256 ||
+		proof.artifact_sha256 !== sha256 ||
 		typeof proof.entry_sha256 !== "string" ||
 		workflowEnvelopeChecksumStatus(mode) !== "match"
 	) {
@@ -2358,11 +2415,11 @@ async function repairRalplanFinalReplay(
 		sessionId,
 		generation,
 		modeLockHeld: true,
-		stage: "final",
+		stage,
 		runId,
-		pendingApproval: true,
+		pendingApproval: stage === "final",
 		iteration: stageN,
-		latestSummary: `persisted final stage ${stageN}`,
+		latestSummary: `persisted ${stage} stage ${stageN}`,
 		repairProjection: {
 			// Absence could mean that a successor already removed the entry.
 			allowMissing: false,
@@ -2685,6 +2742,8 @@ async function writeResolvedArtifact(
 					applyRalplanPlanningStuckOverride(existingArtifact.autoHandoff, planningStuck),
 				);
 			}
+		} else if (canRepairArtifactRetry(mode, resolved)) {
+			await repairStageProjection(persistCwd, resolved, mode, sha256);
 		}
 		return await buildDeduplicatedResult(resolved, existingArtifact, sha256, persistCwd, repositoryBinding);
 	}
@@ -2719,6 +2778,8 @@ async function writeResolvedArtifact(
 		);
 		if (resolved.stage === "final") {
 			await repairRalplanFinalReplay(persistCwd, resolved, mode, sha256, unavailableRalplanFinalAdmission());
+		} else {
+			await repairStageProjection(persistCwd, resolved, mode, sha256);
 		}
 		let appliedPersistedRoleState: PersistedRoleStateUpdate | undefined;
 		if (
@@ -2804,7 +2865,7 @@ async function writeResolvedArtifact(
 		await markRalplanFinalPublicationPending(persistCwd, resolved, finalPublication);
 	}
 	// Keep run-state `current_phase` coherent with the stage being persisted.
-	const generation = finalPublication?.id ?? (await persistActiveRunId(persistCwd, resolved));
+	const generation = finalPublication?.id ?? (await persistActiveRunId(persistCwd, resolved, sha256));
 	const persisted = await persistArtifact(resolved, persistCwd, content, sha256, autoHandoff);
 	if (persistedRoleState) {
 		await applyPersistedRoleStateUpdate(persistCwd, resolved.sessionId, persistedRoleState, resolved.runId);
