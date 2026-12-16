@@ -42,7 +42,7 @@ export function isAuditBoundaryMessage(message: AgentMessage): boolean {
 	return message.role === "custom" && message.attribution === "user";
 }
 
-export function endsAuditReply(message: AgentMessage, recordedComplete?: boolean, persisted = false): boolean {
+export function endsAuditReply(message: AgentMessage, recordedComplete?: boolean): boolean {
 	if (message.role === "user") return true;
 	if (
 		message.role !== "assistant" ||
@@ -58,10 +58,9 @@ export function endsAuditReply(message: AgentMessage, recordedComplete?: boolean
 		block => block?.type === "toolCall" && !isProviderResolvedToolCall(block),
 	);
 	if (!unresolvedToolCall) return true;
-	// Entries written without the explicit completion contract are terminal when they
-	// contain tool calls: provider-resolved calls lose their Symbol across JSON, and
-	// older v5 writers cannot extend recovery after these checkpoints.
-	if (persisted) return true;
+	// Markerless tool-call entries come from older v5 writers or JSON-round-tripped
+	// provider-resolved calls. They cannot prove the reply terminal, so keep any
+	// recoverable checkpoint rather than suppressing it.
 	return false;
 }
 
@@ -69,7 +68,7 @@ export function endsAuditReply(message: AgentMessage, recordedComplete?: boolean
 export function auditForNextCut(entries: readonly SessionEntry[]): CompactedAudit | undefined {
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i];
-		if (entry.type === "message" && endsAuditReply(entry.message, entry.assistantReplyComplete, true)) return;
+		if (entry.type === "message" && endsAuditReply(entry.message, entry.assistantReplyComplete)) return;
 		if (entry.type === "compaction") return readCheckpoint(entry.preserveData?.freshAuditContext);
 		if (entry.type !== "custom_message") continue;
 		if (entry.freshAuditShare !== "framed-v1") {
@@ -115,7 +114,7 @@ export function compactedAudit(entries: readonly SessionEntry[], index: number):
 			if (entry.freshAuditShare === "framed-v1") return;
 			if (entry.attribution === "user") return;
 		}
-		if (entry.type === "message" && endsAuditReply(entry.message, entry.assistantReplyComplete, true)) return;
+		if (entry.type === "message" && endsAuditReply(entry.message, entry.assistantReplyComplete)) return;
 	}
 	return context;
 }

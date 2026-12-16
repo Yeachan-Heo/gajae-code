@@ -2,7 +2,7 @@ import type { AgentMessage } from "@gajae-code/agent-core";
 import type { AgentSession } from "../session/agent-session";
 import { wrapUntrustedContent } from "../session/messages";
 import type { SessionEntry } from "../session/session-manager";
-import { auditForNextCut, endsAuditReply, selectedAuditDetails } from "./compaction";
+import { auditForNextCut, endsAuditReply, isAuditBoundaryMessage, selectedAuditDetails } from "./compaction";
 import {
 	captureFreshAuditTransitionIdentity,
 	type FreshAuditTransitionIdentity,
@@ -104,8 +104,8 @@ export function pendingAuditForCompaction(session: AgentSession): AgentMessage |
 	const messages = session.messages;
 	for (let i = messages.length - 1; i >= 0; i--) {
 		const message = messages[i];
-		if (endsAuditReply(message)) return;
 		if (isPendingAudit(session, message)) return message;
+		if (endsAuditReply(message) || isAuditBoundaryMessage(message)) return;
 	}
 }
 

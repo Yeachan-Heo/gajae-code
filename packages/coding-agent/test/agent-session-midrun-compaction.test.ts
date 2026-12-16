@@ -36,7 +36,12 @@ import {
 import { getProjectAgentDir, hookFetch, TempDir } from "@gajae-code/utils";
 import * as z from "zod/v4";
 import { auditForNextCut, selectedAuditDetails } from "../src/fresh-audit/compaction";
-import { continueWithAudit, pendingAuditForCompaction, renderAuditShare } from "../src/fresh-audit/continue";
+import {
+	continueWithAudit,
+	pendingAuditForCompaction,
+	preserveAuditContext,
+	renderAuditShare,
+} from "../src/fresh-audit/continue";
 import { createSdkRunCapability } from "../src/sdk/host/sdk-run-capability";
 
 /**
@@ -836,15 +841,83 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 		expect(first.message).not.toHaveProperty("assistantReplyComplete");
 		expect(JSON.stringify(buildSessionContext(branch, first.id).messages).includes(report)).toBe(local);
 		expect(JSON.stringify(reopened.buildSessionContext().messages)).not.toContain(report);
-		// A base-written (legacy) or malformed marker cannot extend recovery across a
-		// JSON-round-tripped tool-call reply; only an explicit incomplete marker can.
+		// A base-written (legacy) or malformed marker cannot prove the reply terminal;
+		// preserve the recoverable checkpoint instead of suppressing it.
 		for (const value of [undefined, "true"]) {
 			const legacy = JSON.parse(
 				JSON.stringify(
 					branch.map(entry => (entry.id === first.id ? { ...entry, assistantReplyComplete: value } : entry)),
 				),
 			);
-			expect(JSON.stringify(buildSessionContext(legacy, first.id).messages)).not.toContain(report);
+			expect(JSON.stringify(buildSessionContext(legacy, first.id).messages)).toContain(report);
+		}
+	});
+
+	it("preserves a checkpointed shared audit across a markerless older-writer tool call after reopen", async () => {
+		const report = "OLDER_WRITER_TOOL_CALL_REPORT";
+		const timestamp = "2026-01-02T03:04:05.000Z";
+		const sessionId = "older-writer-audit";
+		const sessionFile = path.join(tempDir.path(), `${timestamp.replace(/[:.]/g, "-")}_${sessionId}.jsonl`);
+		const toolCallId = "older-writer-call";
+		const records = [
+			{ type: "session", version: 5, starredPatchVersion: 1, id: sessionId, timestamp, cwd: tempDir.path() },
+			{
+				type: "custom_message",
+				id: "share",
+				parentId: null,
+				timestamp,
+				customType: "fresh-audit-shared",
+				attribution: "user",
+				display: true,
+				content: renderAuditShare(report, ""),
+			},
+			{ type: "custom", id: "cut", parentId: "share", timestamp, customType: "cut", data: {} },
+			{
+				type: "compaction",
+				id: "compaction",
+				parentId: "cut",
+				timestamp,
+				summary: "review in progress",
+				firstKeptEntryId: "cut",
+				tokensBefore: 100,
+				preserveData: { freshAuditContext: { entryId: "share", markdown: report } },
+			},
+			// The older v5 writer lacks the assistantReplyComplete field.
+			{
+				type: "message",
+				id: "older-writer-assistant",
+				parentId: "compaction",
+				timestamp,
+				message: assistant({
+					content: [{ type: "toolCall", id: toolCallId, name: "noop", arguments: {} }],
+					totalTokens: 500,
+					stopReason: "toolUse",
+				}),
+			},
+			{
+				type: "message",
+				id: "older-writer-result",
+				parentId: "older-writer-assistant",
+				timestamp,
+				message: {
+					role: "toolResult",
+					toolCallId,
+					toolName: "noop",
+					content: [{ type: "text", text: "ok" }],
+					isError: false,
+					timestamp: Date.parse(timestamp),
+				},
+			},
+		];
+		fs.writeFileSync(sessionFile, `${records.map(record => JSON.stringify(record)).join("\n")}\n`, {
+			mode: 0o600,
+		});
+		const reopened = await SessionManager.open(sessionFile);
+		try {
+			expect(JSON.stringify(reopened.buildSessionContext().messages)).toContain(report);
+			expect(auditForNextCut(reopened.getBranch())).toEqual({ entryId: "share", markdown: report });
+		} finally {
+			await reopened.close();
 		}
 	});
 
@@ -937,6 +1010,39 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 		await sessionManager.flush();
 		const reopened = await SessionManager.open(session.sessionFile!);
 		expect(JSON.stringify(reopened.buildSessionContext().messages)).not.toContain(report);
+	});
+
+	it("stops a live pending shared audit at a later user-attributed custom root", async () => {
+		await preseed();
+		const report = "LIVE_PENDING_AUDIT_ROOT_REPORT";
+		const resume = session.continuePersistedHistory.bind(session);
+		let sawPending = false;
+		const continuation = vi.spyOn(session, "continuePersistedHistory").mockImplementationOnce(async () => {
+			sawPending = pendingAuditForCompaction(session) !== undefined;
+			expect(preserveAuditContext(session, sessionManager.getBranch(), undefined)).toEqual({
+				freshAuditContext: { entryId: expect.any(String), markdown: report },
+			});
+			await session.sendCustomMessage(
+				{
+					customType: SKILL_PROMPT_MESSAGE_TYPE,
+					content: "later user root",
+					display: true,
+					attribution: "user",
+				},
+				{ deliverAs: "nextTurn", triggerTurn: false },
+			);
+			expect(pendingAuditForCompaction(session)).toBeUndefined();
+			expect(preserveAuditContext(session, sessionManager.getBranch(), undefined)).toBeUndefined();
+			await resume();
+		});
+		try {
+			await continueWithAudit(session, "fresh-audit-shared", report, () => false);
+			await session.waitForIdle();
+		} finally {
+			continuation.mockRestore();
+		}
+		expect(sawPending).toBe(true);
+		expect(pendingAuditForCompaction(session)).toBeUndefined();
 	});
 
 	it("keeps a shared audit open after a length-stopped reply", () => {
