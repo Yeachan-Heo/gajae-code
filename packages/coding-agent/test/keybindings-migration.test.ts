@@ -51,4 +51,49 @@ describe("KeybindingsManager.create", () => {
 			await fs.rm(agentDir, { recursive: true, force: true });
 		}
 	});
+
+	it("migrates removed Hub action IDs with or without the v1 marker and favors current IDs", async () => {
+		for (const markerPresent of [false, true]) {
+			const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-keybindings-hub-"));
+			const configPath = path.join(agentDir, "keybindings.json");
+			try {
+				await Bun.write(
+					configPath,
+					`${JSON.stringify({
+						"app.jobs.open": "alt+j",
+						"app.irc.sidebar.toggle": "alt+i",
+					})}\n`,
+				);
+				if (markerPresent) await Bun.write(`${configPath}.migration-v1`, "v1\n");
+				const manager = KeybindingsManager.create(agentDir);
+				expect(manager.getKeys("app.tasks.toggle")).toEqual(["alt+j"]);
+				expect(manager.getKeys("app.hub.irc.open")).toEqual(["alt+i"]);
+				if (!markerPresent) {
+					const written = await Bun.file(configPath).json();
+					expect(written).toEqual({ "app.tasks.toggle": "alt+j", "app.hub.irc.open": "alt+i" });
+				}
+			} finally {
+				await fs.rm(agentDir, { recursive: true, force: true });
+			}
+		}
+
+		const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-keybindings-hub-precedence-"));
+		const configPath = path.join(agentDir, "keybindings.json");
+		try {
+			await Bun.write(
+				configPath,
+				`${JSON.stringify({
+					"app.tasks.toggle": "alt+t",
+					"app.jobs.open": "alt+j",
+					"app.hub.irc.open": "ctrl+i",
+					"app.irc.sidebar.toggle": "alt+i",
+				})}\n`,
+			);
+			const manager = KeybindingsManager.create(agentDir);
+			expect(manager.getKeys("app.tasks.toggle")).toEqual(["alt+t"]);
+			expect(manager.getKeys("app.hub.irc.open")).toEqual(["ctrl+i"]);
+		} finally {
+			await fs.rm(agentDir, { recursive: true, force: true });
+		}
+	});
 });

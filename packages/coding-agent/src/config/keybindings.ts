@@ -299,6 +299,11 @@ export const KEYBINDINGS = {
 /**
  * Migration map from old keybinding names to new namespaced IDs.
  */
+const REMOVED_KEYBINDING_ID_MIGRATIONS = {
+	"app.jobs.open": "app.tasks.toggle",
+	"app.irc.sidebar.toggle": "app.hub.irc.open",
+} as const satisfies Record<string, Keybinding>;
+
 const KEYBINDING_NAME_MIGRATIONS = {
 	// App-specific (old names)
 	interrupt: "app.interrupt",
@@ -372,6 +377,10 @@ function isLegacyKeybindingName(key: string): key is keyof typeof KEYBINDING_NAM
 	return key in KEYBINDING_NAME_MIGRATIONS;
 }
 
+function isRemovedKeybindingId(key: string): key is keyof typeof REMOVED_KEYBINDING_ID_MIGRATIONS {
+	return key in REMOVED_KEYBINDING_ID_MIGRATIONS;
+}
+
 function toKeybindingsConfig(value: unknown): KeybindingsConfig {
 	if (typeof value !== "object" || value === null) {
 		return {};
@@ -379,7 +388,7 @@ function toKeybindingsConfig(value: unknown): KeybindingsConfig {
 
 	const config: KeybindingsConfig = {};
 	for (const [key, val] of Object.entries(value)) {
-		if (!(key in KEYBINDINGS) && !isLegacyKeybindingName(key)) {
+		if (!(key in KEYBINDINGS) && !isLegacyKeybindingName(key) && !isRemovedKeybindingId(key)) {
 			logger.info("Ignoring unknown keybinding entry", { key });
 			continue;
 		}
@@ -419,21 +428,24 @@ function migrateKeybindingNames(rawConfig: unknown): {
 	migrated: boolean;
 } {
 	const config = toKeybindingsConfig(rawConfig);
-	const migrated: KeybindingsConfig = {};
+	const aliases: KeybindingsConfig = {};
+	const direct: KeybindingsConfig = {};
 	let didMigrate = false;
 
 	for (const [key, value] of Object.entries(config)) {
 		if (isLegacyKeybindingName(key)) {
-			const newKey = KEYBINDING_NAME_MIGRATIONS[key];
-			migrated[newKey] = value;
+			aliases[KEYBINDING_NAME_MIGRATIONS[key]] = value;
+			didMigrate = true;
+		} else if (isRemovedKeybindingId(key)) {
+			aliases[REMOVED_KEYBINDING_ID_MIGRATIONS[key]] = value;
 			didMigrate = true;
 		} else {
-			// Already a new-style key
-			migrated[key] = value;
+			// Explicit current IDs always win over migrated aliases.
+			direct[key] = value;
 		}
 	}
 
-	return { config: migrated, migrated: didMigrate };
+	return { config: { ...aliases, ...direct }, migrated: didMigrate };
 }
 
 /**
@@ -619,9 +631,8 @@ function loadKeybindingsConfig(filePath: string, writeBack: boolean): Keybinding
 		logger.warn("Failed to read keybindings migration marker", { path: markerPath, error: String(error) });
 		return toKeybindingsConfig(rawConfig);
 	}
-	const { config: migratedConfig, migrated } = markerPresent
-		? { config: toKeybindingsConfig(rawConfig), migrated: false }
-		: migrateKeybindingNames(rawConfig);
+	const { config: migratedConfig, migrated: didMigrate } = migrateKeybindingNames(rawConfig);
+	const migrated = didMigrate && !markerPresent;
 	if (writeBack && migrated) {
 		const ordered = orderKeybindingsConfig(migratedConfig);
 		try {
