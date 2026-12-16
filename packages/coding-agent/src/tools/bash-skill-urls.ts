@@ -368,7 +368,7 @@ const SCRIPT_SHELL_NAMES = new Set(["sh", "bash", "dash", "ksh", "zsh", "ash", "
  * A condition, group body or prefixed pipeline starts another command.
  * Keep command position through chained prefixes such as `until ! sh`.
  */
-const SHELL_COMMAND_KEYWORDS = new Set(["if", "then", "elif", "else", "while", "until", "do", "{", "!", "time"]);
+const SHELL_COMMAND_KEYWORDS = new Set(["if", "then", "elif", "else", "while", "until", "do", "{", "!"]);
 
 /** Wrappers that leave the following executable in command position. */
 const SHELL_WRAPPER_NAMES = new Set(["busybox", "command"]);
@@ -377,9 +377,30 @@ const SHELL_WRAPPER_NAMES = new Set(["busybox", "command"]);
 const ENV_SHORT_OPTIONS_WITH_OPERAND = new Set(["a", "C", "P", "S", "u", "U"]);
 const ENV_LONG_OPTIONS_WITH_OPERAND = new Set(["--argv0", "--chdir", "--split-string", "--unset"]);
 
+/** `nice` options that consume the following word as their operand. */
+const NICE_LONG_OPTIONS_WITH_OPERAND = new Set(["--adjustment"]);
+
+/** `time` options that consume the following word as their operand. */
+const TIME_SHORT_OPTIONS_WITH_OPERAND = new Set(["f", "o"]);
+const TIME_LONG_OPTIONS_WITH_OPERAND = new Set(["--format", "--output"]);
+
+function commandWordBasename(value: string): string {
+	return value.split(/[\\/]/).pop() ?? "";
+}
+
 /** True for `env` or a path-qualified spelling such as `/usr/bin/env`. */
 function isEnvWrapperWord(value: string): boolean {
-	return (value.split(/[\\/]/).pop() ?? "") === "env";
+	return commandWordBasename(value) === "env";
+}
+
+/** True for `nice` or a path-qualified spelling such as `/usr/bin/nice`. */
+function isNiceWrapperWord(value: string): boolean {
+	return commandWordBasename(value) === "nice";
+}
+
+/** True for `time` or a path-qualified spelling such as `/usr/bin/time`. */
+function isTimeWrapperWord(value: string): boolean {
+	return commandWordBasename(value) === "time";
 }
 
 /** An assignment prefix leaves the command word that follows in position. */
@@ -407,8 +428,9 @@ interface ShellWordSpan {
  * Command position is tracked from literal structure only: the start of the
  * text, a separator (`;`, `&`, `|`, `(`, `)`, newline), a keyword in
  * {@link SHELL_COMMAND_KEYWORDS}, an assignment prefix, and the documented
- * `busybox`, `command`, and `env` wrappers (with env's leading options and
- * `NAME=VALUE` assignments skipped). A redirection target is not an argument word (Bash
+ * `busybox`, `command`, `env`, `nice`, and `time` wrappers/modifiers (with
+ * their leading options and operands skipped, and env's `NAME=VALUE`
+ * assignments skipped). A redirection target is not an argument word (Bash
  * strips it from argv), and the position before the redirection survives it:
  * `>out sh -c ...` invokes `sh`, while `cat >out sh -c ...` passes `sh` as
  * data. One redirection is one run of operator bytes (`&>`, `&>>`, `>>`, `>|`,
@@ -426,8 +448,57 @@ function shellWordSpans(command: string): ShellWordSpan[] {
 	let envCommand = false;
 	let envOptionOperand = false;
 	let envSplitOperand = false;
+	let niceCommand = false;
+	let niceOptionOperand = false;
+	let timeCommand = false;
+	let timeOptionOperand = false;
 	let redirectRestore: boolean | undefined;
 	let redirectTargetPending = false;
+	const resetCommandPrefix = () => {
+		atCommandStart = true;
+		commandOptions = false;
+		envCommand = false;
+		envOptionOperand = false;
+		envSplitOperand = false;
+		niceCommand = false;
+		niceOptionOperand = false;
+		timeCommand = false;
+		timeOptionOperand = false;
+	};
+	/**
+	 * Classify a command word found in command position and return whether the
+	 * next word stays in command position (keyword, assignment, or wrapper).
+	 */
+	const startCommandWord = (wordValue: string, allowAssignment: boolean): boolean => {
+		envCommand = false;
+		envOptionOperand = false;
+		envSplitOperand = false;
+		niceCommand = false;
+		niceOptionOperand = false;
+		timeCommand = false;
+		timeOptionOperand = false;
+		if (isEnvWrapperWord(wordValue)) {
+			envCommand = true;
+			commandOptions = false;
+			return true;
+		}
+		if (isNiceWrapperWord(wordValue)) {
+			niceCommand = true;
+			commandOptions = false;
+			return true;
+		}
+		if (isTimeWrapperWord(wordValue)) {
+			timeCommand = true;
+			commandOptions = false;
+			return true;
+		}
+		commandOptions = wordValue === "command";
+		return (
+			(allowAssignment && SHELL_ASSIGNMENT_PREFIX.test(wordValue)) ||
+			SHELL_COMMAND_KEYWORDS.has(wordValue) ||
+			SHELL_WRAPPER_NAMES.has(wordValue)
+		);
+	};
 	const flush = (end: number) => {
 		if (start < 0) return;
 		const isRedirectTarget = redirectTargetPending;
@@ -494,26 +565,71 @@ function shellWordSpans(command: string): ShellWordSpan[] {
 					atCommandStart = true;
 					commandOptions = false;
 				} else {
-					const envWrapper = isEnvWrapperWord(value);
-					envCommand = envWrapper;
-					commandOptions = value === "command";
-					atCommandStart = SHELL_COMMAND_KEYWORDS.has(value) || SHELL_WRAPPER_NAMES.has(value) || envWrapper;
+					atCommandStart = startCommandWord(value, false);
+				}
+			} else if (niceOptionOperand) {
+				// This word is the operand of a `nice` option such as `-n` or
+				// `--adjustment`; more options or the command follow.
+				niceOptionOperand = false;
+				atCommandStart = true;
+				commandOptions = false;
+			} else if (timeOptionOperand) {
+				// This word is the operand of a `time` option such as `-o FILE`;
+				// more options or the command follow.
+				timeOptionOperand = false;
+				atCommandStart = true;
+				commandOptions = false;
+			} else if (niceCommand) {
+				if (value === "--") {
+					niceCommand = false;
+					atCommandStart = true;
+					commandOptions = false;
+				} else if (value.startsWith("-") && value !== "-") {
+					atCommandStart = true;
+					commandOptions = false;
+					if (value.startsWith("--")) {
+						if (NICE_LONG_OPTIONS_WITH_OPERAND.has(value)) niceOptionOperand = true;
+					} else {
+						const flags = value.slice(1);
+						const adjustmentIndex = flags.indexOf("n");
+						if (adjustmentIndex >= 0 && adjustmentIndex === flags.length - 1) {
+							niceOptionOperand = true;
+						}
+					}
+				} else {
+					// nice requires a command operand; treat it as a command word.
+					atCommandStart = startCommandWord(value, false);
+				}
+			} else if (timeCommand) {
+				if (value === "--") {
+					timeCommand = false;
+					atCommandStart = true;
+					commandOptions = false;
+				} else if (value.startsWith("-") && value !== "-") {
+					atCommandStart = true;
+					commandOptions = false;
+					if (value.startsWith("--")) {
+						if (TIME_LONG_OPTIONS_WITH_OPERAND.has(value)) timeOptionOperand = true;
+					} else {
+						const flags = value.slice(1);
+						for (let k = 0; k < flags.length; k++) {
+							if (!TIME_SHORT_OPTIONS_WITH_OPERAND.has(flags[k])) continue;
+							if (k === flags.length - 1) timeOptionOperand = true;
+							break;
+						}
+					}
+				} else {
+					// A `time` modifier applies to the pipeline that follows.
+					atCommandStart = startCommandWord(value, true);
 				}
 			} else {
 				// `command -p` still executes its operand; -v and -V only look it up.
 				const pathOption = commandOptions && /^-p+$/.test(value);
-				const envWrapper = isEnvWrapperWord(value);
-				atCommandStart =
-					pathOption ||
-					(commandOptions && value === "--") ||
-					SHELL_ASSIGNMENT_PREFIX.test(value) ||
-					SHELL_COMMAND_KEYWORDS.has(value) ||
-					SHELL_WRAPPER_NAMES.has(value) ||
-					envWrapper;
-				commandOptions = value === "command" || pathOption;
-				if (envWrapper) {
-					envCommand = true;
-					commandOptions = false;
+				if (pathOption || (commandOptions && value === "--")) {
+					atCommandStart = true;
+					commandOptions = pathOption;
+				} else {
+					atCommandStart = startCommandWord(value, true);
 				}
 			}
 		}
@@ -549,10 +665,7 @@ function shellWordSpans(command: string): ShellWordSpan[] {
 		}
 		if (character === "\n") {
 			flush(i);
-			if (!redirectTargetPending) {
-				atCommandStart = true;
-				commandOptions = false;
-			}
+			if (!redirectTargetPending) resetCommandPrefix();
 			i++;
 			continue;
 		}
@@ -576,8 +689,7 @@ function shellWordSpans(command: string): ShellWordSpan[] {
 				// The target word ended here, so this byte is the background
 				// separator, not the duplicate half of `>&`.
 				flush(i);
-				atCommandStart = true;
-				commandOptions = false;
+				resetCommandPrefix();
 				redirectTargetPending = false;
 				i++;
 				continue;
@@ -586,16 +698,14 @@ function shellWordSpans(command: string): ShellWordSpan[] {
 			// target is the word after the `&`.
 			if (!redirectTargetPending) {
 				flush(i);
-				atCommandStart = true;
-				commandOptions = false;
+				resetCommandPrefix();
 			}
 			i++;
 			continue;
 		}
 		if (character === ";" || character === "|" || character === "(" || character === ")") {
 			flush(i);
-			atCommandStart = true;
-			commandOptions = false;
+			resetCommandPrefix();
 			redirectTargetPending = false;
 			i++;
 			continue;
@@ -634,11 +744,11 @@ function shellWordSpans(command: string): ShellWordSpan[] {
  *
  * Stopping rule: classification covers literal command positions (start of
  * text, separators, pipes, `(`, {@link SHELL_COMMAND_KEYWORDS},
- * an assignment prefix, and the `busybox`, `command`, and `env` wrappers), the
- * option forms above, and source spans. A shell name in any other position is
- * ordinary argument data, not an interpreter. This is not a shell parser;
- * wrappers and option forms outside this set are not modelled and must not be
- * guessed at.
+ * an assignment prefix, and the `busybox`, `command`, `env`, `nice`, and
+ * `time` wrappers/modifiers), the option forms above, and source spans. A
+ * shell name in any other position is ordinary argument data, not an
+ * interpreter. This is not a shell parser; wrappers and option forms outside
+ * this set are not modelled and must not be guessed at.
  */
 function shellScriptWordSpans(command: string): Array<[number, number]> {
 	const words = shellWordSpans(command);

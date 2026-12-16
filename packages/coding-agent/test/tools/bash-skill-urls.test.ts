@@ -2721,6 +2721,58 @@ describe("rule:// emitted command keeps its operand under a second parse", () =>
 		},
 	);
 
+	it.skipIf(process.platform === "win32" || !symlinkSupported)(
+		"refuses rule URLs inside nice- and time-wrapped child shell scripts",
+		async () => {
+			const parent = await mkdtemp(path.join(tmpdir(), "bash-rule-modifier-shell-"));
+			try {
+				const fixture = await writeFixture(parent, "proj[e]po");
+				const cwd = path.join(parent, "current");
+				await symlink(fixture.authorized, cwd);
+				const sourcePath = path.join(cwd, ".agent", "rules", "deploy.md");
+				const options = {
+					skills: [],
+					internalRouter: createInternalRouter({ "rule://deploy": { sourcePath } }),
+					sessionCwd: cwd,
+					sessionAgentDir: path.join(parent, "agent"),
+				};
+				for (const command of [
+					'nice sh -c "cat "rule://deploy',
+					'nice -n 5 sh -c "cat "rule://deploy',
+					'nice -n5 sh -c "cat "rule://deploy',
+					'nice --adjustment=5 sh -c "cat "rule://deploy',
+					'nice --adjustment 5 sh -c "cat "rule://deploy',
+					'nice -- sh -c "cat "rule://deploy',
+					'/usr/bin/nice -n 5 sh -c "cat "rule://deploy',
+					'time sh -c "cat "rule://deploy',
+					'time -p sh -c "cat "rule://deploy',
+					'time -- sh -c "cat "rule://deploy',
+					'/usr/bin/time -p sh -c "cat "rule://deploy',
+					'/usr/bin/time -o out sh -c "cat "rule://deploy',
+					'command nice sh -c "cat "rule://deploy',
+					'env nice sh -c "cat "rule://deploy',
+					'nice time -p sh -c "cat "rule://deploy',
+					'time -p nice -n 5 sh -c "cat "rule://deploy',
+				]) {
+					await expect(expandInternalUrls(command, options)).rejects.toThrow(/-c script word/);
+					await expect(expandInternalUrls(command, options)).rejects.toThrow(/read <rule-url>/);
+				}
+				for (const command of [
+					"nice cat rule://deploy",
+					"nice -n 5 cat rule://deploy",
+					"time cat rule://deploy",
+					"time -p cat rule://deploy",
+					"nice printf '%s' sh -c rule://deploy",
+					"time -p printf '%s' sh -c rule://deploy",
+				]) {
+					expect(await expandInternalUrls(command, options)).toContain(`'${fixture.canonical}'`);
+				}
+			} finally {
+				await rm(parent, { recursive: true, force: true });
+			}
+		},
+	);
+
 	it("refuses every second-parse form, in every special root", async () => {
 		let cases = 0;
 		for (const rootName of SPECIAL_ROOTS) {
