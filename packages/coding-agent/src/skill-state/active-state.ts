@@ -718,10 +718,22 @@ async function mergeVisibleEntries(
 		...(perSkillEntries ?? (await readActiveEntries(cwd, { sessionId }))),
 	];
 	const merged = new Map(entries.map(entry => [entryKey(entry), entry]));
+	// A cache may supply the exact-session HUD for a live unscoped fallback,
+	// never a deleted row or a previous generation, receipt or phase.
+	const scoped =
+		sessionState && classifySnapshotAuthority(sessionState) === "derived"
+			? rawActiveEntries(sessionState).filter(row => row.session_id === sessionId && row.active !== false)
+			: [];
 	const canonicalRalplanPhase = await readModeStatePhase(cwd, sessionId, "ralplan");
 	const visibleEntries = dedupeVisibleBySkill([...merged.values()], sessionId)
 		.filter(entry => entry.active !== false)
-		.map(entry => withCanonicalRalplanPhase(entry, canonicalRalplanPhase));
+		.map(entry => {
+			const exact = !entry.session_id && scoped.find(row => row.skill === entry.skill);
+			return withCanonicalRalplanPhase(
+				exact ? { ...entry, session_id: sessionId, hud: exact.hud ?? entry.hud } : entry,
+				canonicalRalplanPhase,
+			);
+		});
 	return collapsePlanningPipeline(visibleEntries).toSorted(comparePipelineEntry);
 }
 
@@ -842,21 +854,7 @@ async function buildVisibleSkillActiveState(
 ): Promise<SkillActiveState | null> {
 	const derived = sessionState !== null && classifySnapshotAuthority(sessionState) === "derived";
 	const legacySnapshot = derived ? null : sessionState;
-	const activeSkills = await mergeVisibleEntries(cwd, legacySnapshot, resolvedSessionId, perSkillEntries);
-	// Preserve exact-session HUD precedence for an unscoped fallback without
-	// reviving deleted rows or copying an old phase, generation or receipt.
-	if (derived && activeSkills.some(entry => !entry.session_id)) {
-		const scoped = rawActiveEntries(sessionState).filter(
-			row => row.session_id === resolvedSessionId && row.active !== false,
-		);
-		for (const entry of activeSkills) {
-			if (entry.session_id) continue;
-			const exact = scoped.find(row => row.skill === entry.skill);
-			if (!exact) continue;
-			entry.session_id = resolvedSessionId;
-			if (exact.hud) entry.hud = exact.hud;
-		}
-	}
+	const activeSkills = await mergeVisibleEntries(cwd, sessionState, resolvedSessionId, perSkillEntries);
 	const primary = activeSkills[0];
 	if (!primary) return null;
 	// Keep activation metadata (keyword, initialized path) only for the invocation

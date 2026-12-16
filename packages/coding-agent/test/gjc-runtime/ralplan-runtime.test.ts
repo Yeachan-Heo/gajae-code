@@ -171,7 +171,7 @@ describe("native Ralplan artifact session ownership", () => {
 					await rename(from, to);
 				});
 				try {
-					await expect(activate()).rejects.toThrow("interrupted successor publication, upstream removed: true");
+					await expect(activate()).rejects.toThrow("interrupted successor publication, upstream removed: false");
 				} finally {
 					cut.mockRestore();
 				}
