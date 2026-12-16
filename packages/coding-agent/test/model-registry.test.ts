@@ -8240,6 +8240,59 @@ describe("ModelRegistry", () => {
 			}
 		});
 
+		test("Impact Relay offline refresh refuses provenance-mismatched base-version cache rows", async () => {
+			const provider = "impact-relay";
+			const modelId = "impact-relay-offline-cache-regression";
+			const endpoint = "https://api.impact-relay.com/v1";
+			const apiKey = "offline-impact-relay-key";
+			const cachedModel: Model<"openai-completions"> = {
+				id: modelId,
+				name: modelId,
+				api: "openai-completions",
+				provider,
+				baseUrl: endpoint,
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 128000,
+				maxTokens: 8192,
+			};
+			authStorage.setRuntimeApiKey(provider, apiKey);
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl: endpoint,
+					api: "openai-completions",
+					discovery: { type: "openai-models-list" },
+				},
+			});
+			// Base discovery fingerprint before catalogPolicy was added.
+			const previousProvenance = configuredDiscoveryProvenance(
+				authStorage.getProviderEvidenceGeneration(provider, apiKey),
+				endpoint,
+				"openai-completions",
+			);
+			writeModelCache(provider, Date.now(), [cachedModel], true, "", cacheDbPath, [modelId], previousProvenance);
+			using _hook = hookFetch(input => {
+				throw new Error(`unexpected network request during offline refresh: ${String(input)}`);
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), {
+				automaticRefresh: false,
+			});
+			try {
+				expect(registry.find(provider, modelId)).toBeUndefined();
+
+				await registry.refreshProvider(provider, "offline");
+
+				expect(registry.find(provider, modelId)).toBeUndefined();
+				expect(registry.getAvailable().some(model => model.provider === provider && model.id === modelId)).toBe(
+					false,
+				);
+				expect(registry.getAll().some(model => model.provider === provider && model.id === modelId)).toBe(false);
+			} finally {
+				await registry.dispose();
+			}
+		});
+
 		test("Impact Relay refresh removes models omitted from the admitted priced catalog while preserving configured models", async () => {
 			const provider = "impact-relay";
 			const endpoint = "https://impact-relay.example.com/v1";
@@ -8330,6 +8383,104 @@ describe("ModelRegistry", () => {
 					status: "ok",
 					stale: false,
 					models: [keptId],
+				});
+			} finally {
+				await registry.dispose();
+			}
+		});
+
+		test("Impact Relay all-unpriced refresh clears previously admitted dynamic models while preserving configured models", async () => {
+			const provider = "impact-relay";
+			const endpoint = "https://impact-relay.example.com/v1";
+			const keptId = "relay-kept-all-unpriced";
+			const droppedId = "relay-dropped-all-unpriced";
+			const pinnedId = "relay-pinned-all-unpriced";
+			const pricing = {
+				unit: "usd_per_1m_tokens",
+				input: 1,
+				output: 2,
+				cached_input: 0.5,
+				cache_write: 0.25,
+			};
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl: endpoint,
+					api: "openai-completions",
+					apiKey: "impact-all-unpriced-key",
+					models: [
+						{
+							id: pinnedId,
+							cost: { input: 9, output: 10, cacheRead: 0, cacheWrite: 0 },
+						},
+					],
+					discovery: { type: "openai-models-list", catalogFormat: "impact-relay" },
+				},
+			});
+			let requestCount = 0;
+			using _hook = hookFetch(input => {
+				const url = String(input);
+				if (url !== `${endpoint}/models`) throw new Error(`Unexpected URL: ${url}`);
+				requestCount++;
+				const data =
+					requestCount === 1
+						? [
+								{ id: keptId, pricing },
+								{ id: droppedId, pricing: { ...pricing, input: 3, output: 4 } },
+								{ id: pinnedId, pricing },
+							]
+						: [{ id: keptId }, { id: droppedId, pricing: { ...pricing, unit: "credits" } }];
+				return new Response(JSON.stringify({ data }), {
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				});
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), {
+				automaticRefresh: false,
+			});
+			try {
+				await registry.refreshProvider(provider, "online");
+				expect(registry.find(provider, keptId)?.cost).toEqual({
+					input: 1,
+					output: 2,
+					cacheRead: 0.5,
+					cacheWrite: 0.25,
+				});
+				expect(registry.find(provider, droppedId)?.cost).toEqual({
+					input: 3,
+					output: 4,
+					cacheRead: 0.5,
+					cacheWrite: 0.25,
+				});
+				expect(
+					registry
+						.getAvailable()
+						.some(model => model.provider === provider && (model.id === keptId || model.id === droppedId)),
+				).toBe(true);
+				expect(registry.find(provider, pinnedId)?.cost).toEqual({
+					input: 9,
+					output: 10,
+					cacheRead: 0,
+					cacheWrite: 0,
+				});
+
+				await registry.refreshProvider(provider, "online");
+				expect(registry.find(provider, keptId)).toBeUndefined();
+				expect(registry.find(provider, droppedId)).toBeUndefined();
+				expect(
+					registry
+						.getAvailable()
+						.some(model => model.provider === provider && (model.id === keptId || model.id === droppedId)),
+				).toBe(false);
+				expect(registry.find(provider, pinnedId)?.cost).toEqual({
+					input: 9,
+					output: 10,
+					cacheRead: 0,
+					cacheWrite: 0,
+				});
+				expect(registry.getProviderDiscoveryState(provider)).toMatchObject({
+					status: "empty",
+					stale: false,
+					models: [],
 				});
 			} finally {
 				await registry.dispose();

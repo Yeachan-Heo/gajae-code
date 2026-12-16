@@ -580,12 +580,21 @@ function advertisedDiscoveryInput(item: Record<string, unknown>): Model<Api>["in
 	return advertised.includes("image") ? ["text", "image"] : ["text"];
 }
 
+function impactRelayCapabilities(item: Record<string, unknown>): string[] {
+	if (!Array.isArray(item.capabilities)) return [];
+	return item.capabilities
+		.filter((capability): capability is string => typeof capability === "string")
+		.map(capability => capability.trim().toLowerCase())
+		.filter(Boolean);
+}
+
+function impactRelayAdvertisesReasoning(item: Record<string, unknown>): boolean {
+	return impactRelayCapabilities(item).includes("reasoning");
+}
+
 function impactRelayInput(item: Record<string, unknown>): Model<Api>["input"] | undefined {
 	const architecture = isRecord(item.architecture) ? advertisedDiscoveryInput(item.architecture) : undefined;
-	return (
-		architecture ??
-		(Array.isArray(item.capabilities) && item.capabilities.includes("vision") ? ["text", "image"] : undefined)
-	);
+	return architecture ?? (impactRelayCapabilities(item).includes("vision") ? ["text", "image"] : undefined);
 }
 
 function impactRelayCost(item: Record<string, unknown>): Model<Api>["cost"] | undefined {
@@ -5428,12 +5437,16 @@ export class ModelRegistry {
 			rapidMlxAdmissionPolicy(effectiveProviderConfig) === "identity-required";
 		// The implicit Rapid-MLX probe admits rows by evidence that exists only in
 		// the wire response, and a cached Model cannot be re-admitted; the offline
-		// cache path also serves a provenance-mismatched row on purpose. An offline
-		// refresh may therefore serve the cached catalog only while the row itself
-		// carries the current identity-required provenance, i.e. a live probe
-		// admitted it. A row from any other policy is refused instead of published.
+		// cache path also serves a provenance-mismatched row on purpose. Impact
+		// Relay cache rows likewise encode the pricing policy in their provenance,
+		// so a pre-policy row must not be served offline after upgrade. An offline
+		// refresh may therefore serve these cached catalogs only while the row
+		// itself carries the current provenance. Rows from any other policy are
+		// refused instead of published, while generic providers retain stale-cache
+		// behavior for their offline refresh.
+		const requiresCurrentOfflineProvenance = requiresWireAdmission || usesImpactRelayCatalog(effectiveProviderConfig);
 		const offlineCacheAdmitted =
-			requiresWireAdmission &&
+			requiresCurrentOfflineProvenance &&
 			cacheDynamicModelProvenance !== undefined &&
 			(() => {
 				const cached = readModelCache<Api>(
@@ -5449,7 +5462,7 @@ export class ModelRegistry {
 				);
 			})();
 		if (
-			(cacheDynamicModelProvenance === undefined || (requiresWireAdmission && !offlineCacheAdmitted)) &&
+			(cacheDynamicModelProvenance === undefined || (requiresCurrentOfflineProvenance && !offlineCacheAdmitted)) &&
 			strategy === "offline"
 		) {
 			const previouslyPublishedModelIds = [...(evidence?.modelIds ?? [])];
@@ -5581,6 +5594,7 @@ export class ModelRegistry {
 		apiKey: string | undefined,
 	): Promise<Model<Api>[]> {
 		let models: Model<Api>[];
+		let authoritativeImpactRelayEmpty = false;
 		switch (providerConfig.discovery.type) {
 			case "ollama":
 				models = await this.#discoverOllamaModels(providerConfig, apiKey);
@@ -5593,14 +5607,21 @@ export class ModelRegistry {
 			case "rapid-mlx":
 			case "vllm":
 			case "sglang":
-			case "openai-models-list":
-				models = await this.#discoverOpenAIModelsList(providerConfig, apiKey);
+			case "openai-models-list": {
+				const result = await this.#discoverOpenAIModelsList(providerConfig, apiKey);
+				models = result.models;
+				authoritativeImpactRelayEmpty = result.authoritativeEmpty;
 				break;
+			}
 			case "models-dev":
 				models = await this.#discoverModelsDevProvider(providerConfig);
 				break;
 		}
-		if (providerConfig.discovery.type === "openai-models-list" && models.length === 0) {
+		if (
+			providerConfig.discovery.type === "openai-models-list" &&
+			models.length === 0 &&
+			!authoritativeImpactRelayEmpty
+		) {
 			throw new Error(
 				`Model discovery for ${redactDiscoveryUrl(providerConfig.baseUrl ?? "")} returned no models; add --model <id> or fix the endpoint catalog.`,
 			);
@@ -6387,11 +6408,17 @@ export class ModelRegistry {
 
 	/**
 	 * Extract thinking configuration from endpoint-advertised reasoning effort.
-	 * Parses the `reasoning_efforts` field when `supportsReasoningEffort` is enabled.
+	 * Parses the `reasoning_efforts` field when `supportsReasoningEffort` is enabled,
+	 * or for Impact Relay catalogs whose documented list contains string levels.
 	 * Maps endpoint effort values to internal Effort enum values while preserving aliases.
 	 */
-	#extractEndpointReasoningEffort(item: unknown, supportsReasoningEffort: boolean | undefined) {
-		if (!supportsReasoningEffort || !isRecord(item)) return undefined;
+	#extractEndpointReasoningEffort(
+		item: unknown,
+		supportsReasoningEffort: boolean | undefined,
+		options: { impactRelay?: boolean } = {},
+	) {
+		const impactRelay = options.impactRelay === true;
+		if ((!supportsReasoningEffort && !impactRelay) || !isRecord(item)) return undefined;
 
 		const reasoningEfforts = (item as { reasoning_efforts?: unknown }).reasoning_efforts;
 		if (!Array.isArray(reasoningEfforts) || reasoningEfforts.length === 0) return undefined;
@@ -6400,6 +6427,12 @@ export class ModelRegistry {
 		let defaultEffort: string | undefined;
 
 		for (const effort of reasoningEfforts) {
+			if (impactRelay && typeof effort === "string") {
+				const value = effort.trim().toLowerCase();
+				if (!value) continue;
+				efforts.push({ value, default: false });
+				continue;
+			}
 			if (!isRecord(effort)) continue;
 			const value = typeof effort.value === "string" ? effort.value.toLowerCase() : undefined;
 			if (!value) continue;
@@ -6516,7 +6549,7 @@ export class ModelRegistry {
 	async #discoverOpenAIModelsList(
 		providerConfig: DiscoveryProviderConfig,
 		discoveryApiKey?: string,
-	): Promise<Model<Api>[]> {
+	): Promise<{ models: Model<Api>[]; authoritativeEmpty: boolean }> {
 		const baseUrl = this.#normalizeOpenAIModelsListBaseUrl(providerConfig.baseUrl);
 		const modelsUrl = new URL(baseUrl);
 		const requestBaseUrl = baseUrl;
@@ -6585,6 +6618,9 @@ export class ModelRegistry {
 		}
 		const models = payload.data;
 		const discovered: Model<Api>[] = [];
+		const impactRelay = usesImpactRelayCatalog(providerConfig);
+		let validCatalogRows = 0;
+		let pricingRejectedRows = 0;
 		for (const item of models) {
 			// Shared catalog admission: the setup probe applies the same
 			// check, so IDs that appear only between requests cannot enter
@@ -6603,6 +6639,7 @@ export class ModelRegistry {
 			) {
 				continue;
 			}
+			validCatalogRows++;
 			const id = item.id.trim();
 			const referenceModel = resolveCustomModelReference(id);
 			// Names render directly in the model selector: apply the same
@@ -6627,12 +6664,17 @@ export class ModelRegistry {
 			const endpointReasoningConfig = this.#extractEndpointReasoningEffort(
 				item,
 				(providerConfig.compat as { supportsReasoningEffort?: boolean } | undefined)?.supportsReasoningEffort,
+				{ impactRelay },
 			);
 			const hasEndpointReasoning = endpointReasoningConfig?.thinking !== undefined;
-			const impactRelay = usesImpactRelayCatalog(providerConfig);
+			const impactRelayReasoning = impactRelay && impactRelayAdvertisesReasoning(item);
+			const advertisesReasoning = hasEndpointReasoning || impactRelayReasoning;
 			const cost = impactRelay ? impactRelayCost(item) : referenceModel?.cost;
 			// Model costs are mandatory. Don't publish an unknown relay rate as free or use upstream prices.
-			if (impactRelay && !cost) continue;
+			if (impactRelay && !cost) {
+				pricingRejectedRows++;
+				continue;
+			}
 			const modelBase: Parameters<typeof enrichModelThinking>[0] = {
 				id,
 				name,
@@ -6642,7 +6684,7 @@ export class ModelRegistry {
 				reasoning:
 					providerConfig.provider === "omlx"
 						? true
-						: hasEndpointReasoning
+						: advertisesReasoning
 							? true
 							: (referenceModel?.reasoning ?? false),
 				thinking: hasEndpointReasoning
@@ -6682,8 +6724,14 @@ export class ModelRegistry {
 						},
 						mergeProviderCompat(providerConfig.compat, referenceModel?.compat),
 					),
-					// Include endpoint-advertised reasoning effort map
-					hasEndpointReasoning ? endpointReasoningConfig.compat : undefined,
+					// Include endpoint-advertised reasoning effort map and opt into the
+					// reasoning controls for Impact Relay capability-only models.
+					advertisesReasoning
+						? {
+								...(impactRelay && !hasEndpointReasoning ? { supportsReasoningEffort: true } : {}),
+								...(hasEndpointReasoning ? endpointReasoningConfig!.compat : {}),
+							}
+						: undefined,
 				),
 				...(providerConfig.provider === "omlx"
 					? {
@@ -6703,7 +6751,17 @@ export class ModelRegistry {
 			const finalModel = hasEndpointReasoning ? modelBase : enrichModelThinking(modelBase);
 			discovered.push(finalModel);
 		}
-		return this.#applyProviderModelOverrides(providerConfig.provider, discovered);
+		return {
+			models: this.#applyProviderModelOverrides(providerConfig.provider, discovered),
+			// A valid nonempty Impact Relay catalog whose rows were all rejected for
+			// pricing is an authoritative empty admitted catalog, not a failed fetch.
+			authoritativeEmpty:
+				impactRelay &&
+				models.length > 0 &&
+				discovered.length === 0 &&
+				validCatalogRows > 0 &&
+				pricingRejectedRows === validCatalogRows,
+		};
 	}
 
 	#normalizeLlamaCppBaseUrl(baseUrl?: string): string {
@@ -7001,6 +7059,9 @@ export class ModelRegistry {
 			if (!hasEndpointReasoningMap) {
 				return enrichModelThinking(restored);
 			}
+			// An endpoint-advertised effort map proves the transport accepts
+			// reasoning effort control even when the provider compat omitted the opt-in.
+			const endpointCompat = mergeCompat(restored.compat, { supportsReasoningEffort: true });
 			// For models with endpoint reasoning efforts, if thinking is not set,
 			// reconstruct it from the endpoint-provided reasoning effort map.
 			if (restored.thinking === undefined && restored.reasoning) {
@@ -7021,6 +7082,7 @@ export class ModelRegistry {
 							: (supportedEfforts[Math.floor(supportedEfforts.length / 2)] as Effort);
 						return {
 							...restored,
+							compat: endpointCompat,
 							thinking: {
 								mode: "effort" as const,
 								minLevel,
@@ -7032,7 +7094,7 @@ export class ModelRegistry {
 					}
 				}
 			}
-			return restored;
+			return { ...restored, compat: endpointCompat };
 		});
 		const result = applyFinalCodexGpt56ContextCap(finalized, undefined, this.#codexContextWindowOverrides);
 		for (let index = 0; index < result.length; index++) {

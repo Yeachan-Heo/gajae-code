@@ -841,6 +841,12 @@ describe("provider onboarding setup core", () => {
 								input_cache_write: "0.000002",
 							},
 						},
+						{
+							id: "relay-reasoning-fixture",
+							capabilities: ["reasoning"],
+							reasoning_efforts: ["low", "medium", "high"],
+							pricing,
+						},
 						{ id: "relay-unpriced" },
 						{ id: "relay-unknown-unit", pricing: { ...pricing, unit: "credits" } },
 					],
@@ -863,6 +869,28 @@ describe("provider onboarding setup core", () => {
 			expect(registry.find(providerId, "relay-token-fixture")).toMatchObject({
 				input: ["text", "image"],
 				cost: { input: 1, output: 4, cacheRead: 0.25, cacheWrite: 2 },
+			});
+			const reasoningModel = registry.find(providerId, "relay-reasoning-fixture");
+			expect(reasoningModel).toMatchObject({
+				reasoning: true,
+				thinking: {
+					mode: "effort",
+					minLevel: Effort.Low,
+					maxLevel: Effort.High,
+					defaultLevel: Effort.Medium,
+					levels: [Effort.Low, Effort.Medium, Effort.High],
+				},
+			});
+			if (!reasoningModel) throw new Error("Expected unreferenced reasoning model to be discovered");
+			expect(getSupportedEfforts(reasoningModel)).toEqual([Effort.Low, Effort.Medium, Effort.High]);
+			const reasoningCompat = reasoningModel.compat as
+				| { supportsReasoningEffort?: boolean; reasoningEffortMap?: Record<string, string> }
+				| undefined;
+			expect(reasoningCompat?.supportsReasoningEffort).toBe(true);
+			expect(reasoningCompat?.reasoningEffortMap).toMatchObject({
+				[Effort.Low]: "low",
+				[Effort.Medium]: "medium",
+				[Effort.High]: "high",
 			});
 			expect(registry.find(providerId, "relay-unpriced")).toBeUndefined();
 			expect(registry.find(providerId, "relay-unknown-unit")).toBeUndefined();
