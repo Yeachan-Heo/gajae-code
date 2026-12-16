@@ -240,7 +240,7 @@ test("mandatory shutdown settles both question owners before rejecting persisten
 	expect(failedSessions).toEqual([first.id, second.id]);
 	expect(answers).toEqual([false, false]);
 	for (const [index, result] of results.entries()) {
-		expect(aborts[index]).toHaveBeenCalledWith();
+		expect(aborts[index]).toHaveBeenCalledWith({ timeoutMs: 5000 });
 		expect(disposals[index]).toHaveBeenCalled();
 		await result.session.awaitDisposeCompletion();
 		expect(result.session.sessionLifecycle.disposed).toBe(true);

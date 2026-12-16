@@ -397,6 +397,14 @@ test("serializes discovery refresh with close and reopen of the same project", a
 	}
 });
 
+function expectOfflineConversation(session: DesktopSession, ...texts: string[]): void {
+	expect(session.messages.map(message => message.text)).toEqual([
+		...texts,
+		expect.stringMatching(/^No models available\./),
+	]);
+	expect(session.messages.at(-1)?.role).toBe("system");
+}
+
 test("a conversation created in the terminal opens in the app like one the app created", async () => {
 	const h = await fixture();
 	const terminal = await h.persist("Started in the terminal");
@@ -405,7 +413,7 @@ test("a conversation created in the terminal opens in the app like one the app c
 	const selected = await h.call<DesktopSession>("session.select", { sessionId: terminal.id });
 	expect(h.created).toHaveLength(1);
 	expect(h.created[0]?.session.sessionManager.getSessionFile()).toBe(await fs.realpath(terminal.file));
-	expect(selected.messages.map(message => message.text)).toEqual(["Message for Started in the terminal"]);
+	expectOfflineConversation(selected, "Message for Started in the terminal");
 	expect(selected.connection).toEqual({ state: "connected" });
 	expect(selected.controlGeneration).not.toBeNull();
 	expect(selected.promptEditing).toBe(true);
@@ -447,10 +455,7 @@ test("a conversation created in the terminal opens in the app like one the app c
 	await resumed.close();
 	const connected = await h.call<DesktopSession>("session.continue", { sessionId: terminal.id });
 	expect(connected.connection).toEqual({ state: "connected" });
-	expect(connected.messages.map(message => message.text)).toEqual([
-		"Message for Started in the terminal",
-		"Continued in the terminal",
-	]);
+	expectOfflineConversation(connected, "Message for Started in the terminal", "Continued in the terminal");
 	// The row survives a restart as the same ordinary row, and the terminal sees the new title.
 	await h.restart();
 	expect(h.snapshot().sessions.map(session => [session.id, session.title, session.connection])).toEqual([
@@ -662,7 +667,7 @@ test("a catalog saved by an earlier build keeps loading, and its terminal refere
 	expect(path.isAbsolute(String(rows[0]?.file))).toBe(false);
 	// The placed row opens in the app, with its history.
 	const selected = await h.call<DesktopSession>("session.select", { sessionId: listed.id });
-	expect(selected.messages.map(message => message.text)).toEqual(["Message for Still in the store"]);
+	expectOfflineConversation(selected, "Message for Still in the store");
 	expect(h.created).toHaveLength(1);
 	// The other cannot open, says so in plain words, and can be removed for good.
 	for (const method of ["session.select", "history.get", "activity.get", "preferences.get"] as const)
@@ -761,7 +766,7 @@ test("selecting an earlier build's terminal reference places it at once, before 
 	await h.restartOnEarlierCatalog([terminal.id]);
 	const selected = await h.call<DesktopSession>("session.select", { sessionId: terminal.id });
 	expect(selected.connection).toEqual({ state: "connected" });
-	expect(selected.messages.map(message => message.text)).toEqual(["Message for Selected right after start"]);
+	expectOfflineConversation(selected, "Message for Selected right after start");
 	expect(h.created).toHaveLength(1);
 	expect((await h.savedRows()).map(row => [row.id, row.sessionId, row.managed])).toEqual([
 		[terminal.id, terminal.id, undefined],
@@ -828,7 +833,7 @@ test("a conversation in the store's older per-project directory opens in the app
 	]);
 	const selected = await h.call<DesktopSession>("session.select", { sessionId: terminal.id });
 	expect(selected.connection).toEqual({ state: "connected" });
-	expect(selected.messages.map(message => message.text)).toEqual(["Message for Saved by an older terminal"]);
+	expectOfflineConversation(selected, "Message for Saved by an older terminal");
 	// Opening migrates it into the current directory, as the terminal's own resume does; the row
 	// follows the transcript, and a refresh lists neither location as a second conversation.
 	const opened = h.created[0]?.session.sessionManager.getSessionFile();
@@ -874,7 +879,7 @@ test("a conversation the terminal recorded under a symlinked spelling of the wor
 	expect(completions.items.length).toBeGreaterThan(0);
 	await h.call("session.rename", { sessionId: terminal.id, title: "Renamed through the real path" });
 	const fork = await h.call<{ session: DesktopSession }>("session.fork", { sessionId: terminal.id });
-	expect(fork.session.messages.map(message => message.text)).toEqual(["Message for Started through a symlink"]);
+	expectOfflineConversation(fork.session, "Message for Started through a symlink");
 	expect(await h.call("session.release", { sessionId: terminal.id })).toMatchObject({ released: true });
 	expect((await h.call<DesktopSession>("session.continue", { sessionId: terminal.id })).connection).toEqual({
 		state: "connected",
@@ -897,7 +902,7 @@ test.skipIf(process.platform !== "darwin")(
 		await h.call("project.open", { path: h.projectDir });
 		const selected = await h.call<DesktopSession>("session.select", { sessionId: terminal.id });
 		expect(selected.connection).toEqual({ state: "connected" });
-		expect(selected.messages.map(message => message.text)).toEqual(["Message for Recorded without /private"]);
+		expectOfflineConversation(selected, "Message for Recorded without /private");
 		const history = await h.call<{ messages: DesktopSession["messages"] }>("history.get", {
 			sessionId: terminal.id,
 		});
