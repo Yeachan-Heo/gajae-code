@@ -5,6 +5,7 @@
  * createAgentSession() options. The SDK does the heavy lifting.
  */
 
+import type { Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -979,21 +980,48 @@ export const CONFINE_ACP_ERROR =
 /**
  * A source-run gjc is a Bun program, and Bun loads `bunfig.toml` from its working
  * directory, running any code it preloads, before gjc starts; the compiled binary is
- * built not to. The confined model can change every file such a configuration names, so
- * a later source-run launch from the root would run model-written code on the host. The
- * model cannot create the file itself (`isBunConfigPath`).
+ * built not to. A check inside gjc runs too late to stop that, so confinement is refused
+ * where a later launch would run code the confined model could have changed:
+ *
+ * - Under the source runtime, any root `bunfig.toml`: this launch already loaded it.
+ * - Under the compiled binary, a root `bunfig.toml` with a top-level `preload`, or one
+ *   that is linked or cannot be parsed to rule one out: the model could rewrite the
+ *   preloaded files, and the next source-run gjc (or other Bun program) started in the
+ *   root would run them on the host before anything could refuse.
+ *
+ * The model cannot create or change a `bunfig.toml` itself (`isBunConfigPath`), and Bun
+ * reads only the one in its working directory, so a root without a preload cannot gain one.
  */
 export async function confineBunConfigRefusal(
 	root: string,
 	compiled = isEmbeddedCompiledModule(),
 ): Promise<string | undefined> {
-	if (compiled) return undefined;
+	const configFile = path.join(root, BUN_CONFIG_FILE);
+	let config: Stats | undefined;
 	try {
-		await fs.lstat(path.join(root, BUN_CONFIG_FILE));
+		config = await fs.lstat(configFile);
 	} catch (error) {
 		if (isEnoent(error)) return undefined;
 	}
-	return `--confine refused: ${root} has a ${BUN_CONFIG_FILE}, which Bun loads, including any code it preloads, before a source-run gjc starts, and a confined model could change that code. Run the prebuilt gjc binary, which does not read ${BUN_CONFIG_FILE}, or omit --confine.`;
+	if (!compiled) {
+		return `--confine refused: ${root} has a ${BUN_CONFIG_FILE}, which Bun loads, including any code it preloads, before a source-run gjc starts, and a confined model could change that code. Run the prebuilt gjc binary, which does not read ${BUN_CONFIG_FILE}, or omit --confine.`;
+	}
+	// A link (symbolic or hard) could put the configuration's bytes in a file the model may write.
+	if (config?.isFile() && config.nlink === 1 && !bunConfigPreloads(await fs.readFile(configFile, "utf8")))
+		return undefined;
+	return `--confine refused: ${configFile} has a top-level preload, or is linked or could not be read to rule one out. Bun runs preloaded code before any later source-run gjc or other Bun program started in ${root}, and a confined model could change that code. Remove the preload, or omit --confine.`;
+}
+
+/** True when `bunfig.toml` text names code to preload at Bun startup, or cannot be parsed. */
+function bunConfigPreloads(text: string): boolean {
+	let parsed: unknown;
+	try {
+		parsed = Bun.TOML.parse(text);
+	} catch {
+		return true;
+	}
+	const preload = (parsed as { preload?: unknown }).preload;
+	return preload !== undefined && !(Array.isArray(preload) && preload.length === 0);
 }
 /**
  * A confined session's transcript, artifacts, and agent directory are written and read

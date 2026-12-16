@@ -234,15 +234,39 @@ describe("--confine CLI launch", () => {
 		},
 	);
 
-	it("refuses a bunfig.toml root only under the Bun source runtime", async () => {
-		const root = await fs.mkdtemp(path.join(os.tmpdir(), "confine-bunfig-"));
+	it("refuses any bunfig.toml root under the Bun source runtime and a preloading one under the binary", async () => {
+		const parent = await fs.mkdtemp(path.join(os.tmpdir(), "confine-bunfig-"));
+		const root = path.join(parent, "root");
+		const config = path.join(root, "bunfig.toml");
+		await fs.mkdir(root);
+		const preloadRefusal = `${config} has a top-level preload, or is linked or could not be read to rule one out.`;
 		try {
 			expect(await confineBunConfigRefusal(root, false)).toBeUndefined();
-			await fs.writeFile(path.join(root, "bunfig.toml"), "");
-			expect(await confineBunConfigRefusal(root, false)).toContain(`${root} has a bunfig.toml`);
 			expect(await confineBunConfigRefusal(root, true)).toBeUndefined();
+
+			const allowedUnderBinary = ["", 'smol = true\n[test]\npreload = ["./setup.ts"]\n', "preload = []\n"];
+			for (const text of allowedUnderBinary) {
+				await fs.writeFile(config, text);
+				expect(await confineBunConfigRefusal(root, false)).toContain(`${root} has a bunfig.toml`);
+				expect(await confineBunConfigRefusal(root, true)).toBeUndefined();
+			}
+			const refusedUnderBinary = ['preload = ["./setup.ts"]\n', 'preload = "./setup.ts"\n', "preload = [\n"];
+			for (const text of refusedUnderBinary) {
+				await fs.writeFile(config, text);
+				expect(await confineBunConfigRefusal(root, true)).toContain(preloadRefusal);
+			}
+
+			// A link could put the configuration's bytes in a file the model may write.
+			await fs.writeFile(config, "");
+			await fs.link(config, path.join(root, "other.toml"));
+			expect(await confineBunConfigRefusal(root, true)).toContain(preloadRefusal);
+			await fs.rm(path.join(root, "other.toml"));
+			await fs.rm(config);
+			await fs.writeFile(path.join(parent, "shared.toml"), "");
+			await fs.symlink(path.join(parent, "shared.toml"), config);
+			expect(await confineBunConfigRefusal(root, true)).toContain(preloadRefusal);
 		} finally {
-			await fs.rm(root, { recursive: true, force: true });
+			await fs.rm(parent, { recursive: true, force: true });
 		}
 	});
 });
