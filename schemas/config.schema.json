@@ -2741,7 +2741,8 @@
 						"kagi",
 						"synthetic",
 						"searxng",
-						"keenable"
+						"keenable",
+						"specstream"
 					],
 					"default": "auto"
 				},
@@ -2767,7 +2768,8 @@
 							"kagi",
 							"synthetic",
 							"searxng",
-							"keenable"
+							"keenable",
+							"specstream"
 						]
 					},
 					"description": "Ordered fallback web search providers after the active model native provider",
@@ -3235,7 +3237,8 @@
 						"synthetic",
 						"parallel",
 						"searxng",
-						"keenable"
+						"keenable",
+						"specstream"
 					],
 					"description": "Provider for web search tool",
 					"default": "auto"

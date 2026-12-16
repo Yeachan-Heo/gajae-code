@@ -2,6 +2,7 @@ import { expect, test, vi } from "bun:test";
 import * as path from "node:path";
 import { AwaitedJobs } from "../src/async/awaited-jobs";
 import { runPrintMode } from "../src/modes/print-mode";
+import { type SessionReclaim, sessionClaimSetOf } from "../src/session/internal/session-claim-set";
 import { awaitedJobSession } from "./helpers/awaited-job-session";
 
 for (const filesystem of [false, true]) {
@@ -64,6 +65,31 @@ for (const route of ["steer", "followUp"] as const) {
 		}
 	});
 }
+
+test("interrupt reports exactly the awaited results discarded before idle delivery", async () => {
+	const h = await awaitedJobSession();
+	try {
+		await h.session.prompt("launch");
+		h.complete();
+		await h.job().promise;
+		for (let i = 0; i < 50 && !h.session.yieldQueue.has("async-result"); i++) await Bun.sleep(1);
+		expect(h.session.yieldQueue.has("async-result")).toBe(true);
+		expect(h.session.isStreaming).toBe(false);
+		h.session.yieldQueue.enqueue("async-result", { job: { id: "ordinary" }, result: "OTHER" });
+		await Promise.all([h.session.abort({ cause: "user_interrupt" }), h.session.abort()]);
+		expect(h.session.yieldQueue.has("async-result")).toBe(false);
+		expect(h.events.filter(e => e.type === "notice" && e.source === "awaited-jobs")).toEqual([
+			{
+				type: "notice",
+				source: "awaited-jobs",
+				level: "warning",
+				message: `Stop discarded queued results for awaited jobs: ${h.job().id}.`,
+			},
+		]);
+	} finally {
+		await h.dispose();
+	}
+});
 
 test("switch commits while predecessor awaited output is formatting", async () => {
 	const h = await awaitedJobSession();
@@ -191,6 +217,84 @@ for (const mode of ["text", "json"] as const) {
 			await run.catch(() => {});
 		}
 	});
+}
+
+test("an abort after the awaited job ended, before its result starts a turn, leaves nothing awaited", async () => {
+	const h = await awaitedJobSession();
+	try {
+		await h.session.prompt("launch");
+		expect(h.session.isAwaitingJobs).toBe(true);
+		h.complete();
+		await h.job().promise;
+		// The result waits in the queue for the turn it starts; nothing streams yet.
+		while (!h.session.yieldQueue.has("async-result")) await Bun.sleep(1);
+		expect(h.session.isStreaming).toBe(false);
+		expect(h.session.isAwaitingJobs).toBe(true);
+
+		await h.session.abort();
+		expect(h.session.yieldQueue.has("async-result")).toBe(false);
+		expect(h.session.isAwaitingJobs).toBe(false);
+
+		// No turn starts on its own afterwards, and the next prompt is an ordinary turn.
+		await Bun.sleep(1_000);
+		expect(h.mock.calls).toHaveLength(1);
+		const next = h.session.prompt("carry on");
+		await h.continued;
+		h.finish();
+		await next;
+		expect(h.mock.calls).toHaveLength(2);
+		expect(h.session.isAwaitingJobs).toBe(false);
+		expect(h.events.filter(e => e.type === "agent_end").map(e => e.stopReason)).toEqual(["paused", "completed"]);
+	} finally {
+		await h.dispose();
+	}
+}, 30_000);
+
+for (const gateOutcome of ["passes", "refuses"] as const) {
+	test(`an abort while the result's delivery waits at the ownership gate keeps it awaited until the gate ${gateOutcome}`, async () => {
+		const h = await awaitedJobSession();
+		const gate = Promise.withResolvers<SessionReclaim>();
+		const atGate = Promise.withResolvers<void>();
+		let hold = false;
+		const reclaim = vi.spyOn(sessionClaimSetOf(h.session.sessionManager), "reclaimCurrent").mockImplementation(() => {
+			if (!hold) return undefined;
+			atGate.resolve();
+			return gate.promise;
+		});
+		try {
+			await h.session.prompt("launch");
+			hold = true;
+			h.complete();
+			await atGate.promise;
+			// The batch has left the queue for its delivery, so the abort's queue drop cannot reach it.
+			expect(h.session.yieldQueue.has("async-result")).toBe(false);
+			expect(h.session.isAwaitingJobs).toBe(true);
+
+			const aborted = h.session.abort();
+			await Bun.sleep(20);
+			expect(h.session.isAwaitingJobs).toBe(true);
+
+			hold = false;
+			h.finish();
+			if (gateOutcome === "passes") gate.resolve({ status: "none" });
+			else gate.reject(new Error("held elsewhere"));
+			await aborted;
+			await h.session.waitForIdle();
+			expect(h.session.isAwaitingJobs).toBe(false);
+			const outcomes = JSON.stringify(h.mock.calls.map(call => call.context.messages)).match(/EXACT-ONCE-OUTCOME/g);
+			if (gateOutcome === "passes") {
+				// The delivery was already under way, so its turn still runs and carries the result once.
+				expect(h.mock.calls).toHaveLength(2);
+				expect(JSON.stringify(h.mock.calls[1]?.context.messages).match(/EXACT-ONCE-OUTCOME/g)).toHaveLength(1);
+			} else {
+				expect(h.mock.calls).toHaveLength(1);
+				expect(outcomes).toBeNull();
+			}
+		} finally {
+			reclaim.mockRestore();
+			await h.dispose();
+		}
+	}, 30_000);
 }
 
 for (const route of ["prompt", "skill"] as const) {

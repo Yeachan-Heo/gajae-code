@@ -1,5 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { exportedEnvValue } from "@gajae-code/utils/exported-env";
+import { gjcChildInheritedEnv } from "@gajae-code/utils/shell-config";
 import type { ResolvedTmuxBinary } from "./psmux-detect";
 import { resolveGjcTmuxBinary } from "./psmux-detect";
 import { GJC_DIR } from "./session-layout";
@@ -50,8 +52,54 @@ export const GJC_PSMUX_PROFILE_FORCE_ENV = "GJC_PSMUX_PROFILE_FORCE";
  */
 const NATIVE_TMUX_UTF8_CLIENT_FLAG = "-u";
 
-export function tmuxClientFlags(isPsmux: boolean): string[] {
-	return isPsmux ? [] : [NATIVE_TMUX_UTF8_CLIENT_FLAG];
+export function tmuxClientFlags(isPsmux: boolean, env?: NodeJS.ProcessEnv): string[] {
+	return isPsmux ? [] : [NATIVE_TMUX_UTF8_CLIENT_FLAG, ...tmuxSocketFlags(env)];
+}
+
+/** The socket path in `$TMUX` (`<socket path>,<server PID>,<session number>`); the path can contain commas. */
+export function tmuxSocketPath(env: NodeJS.ProcessEnv): string | undefined {
+	const value = env.TMUX;
+	return (value && (/^(.*),\d+,\d+$/s.exec(value)?.[1] ?? value.split(",")[0])) || undefined;
+}
+
+/**
+ * tmux itself ends the path in `$TMUX` at the first comma, so a path that contains one reaches
+ * its server only as an explicit `-S`.
+ */
+export function tmuxSocketFlags(env: NodeJS.ProcessEnv | undefined): string[] {
+	const socket = env && tmuxSocketPath(env);
+	return socket?.includes(",") ? ["-S", socket] : [];
+}
+
+/**
+ * `env` as this terminal gjc gives it to a tmux command that can start the server. The server
+ * keeps it for every later session, also in other projects, so the values this process read from
+ * `.env` files are left out: the gjc in a pane reads the files that apply to it. The variables
+ * that choose the server stay, because every command of a launch must reach the same one.
+ */
+export function tmuxServerEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	const inherited: NodeJS.ProcessEnv = gjcChildInheritedEnv(env);
+	for (const name of ["TMUX", "TMUX_TMPDIR"]) if (env[name] !== undefined) inherited[name] = env[name];
+	return inherited;
+}
+
+/**
+ * The `BUN_ENV` and `NODE_ENV` of the launching shell that `tmuxServerEnvironment` leaves out because
+ * the project's `.env` sets them too, for the command of the pane. They select which `.env.<mode>`
+ * files are read, so the gjc in the pane needs them when it starts.
+ */
+export function tmuxPaneModeEnvironment(env: NodeJS.ProcessEnv): Record<string, string> {
+	const server = tmuxServerEnvironment(env);
+	const modes: Record<string, string> = {};
+	for (const name of ["BUN_ENV", "NODE_ENV"]) {
+		const value = env[name];
+		if (value === undefined || server[name] !== undefined) continue;
+		// `value` may be the project's alone. Where the shell's own cannot be read, as on Windows,
+		// none is passed on, and the pane selects its files as if the shell had not set it.
+		const exported = exportedEnvValue(name);
+		if (exported !== undefined && exported !== null) modes[name] = exported;
+	}
+	return modes;
 }
 
 export interface GjcTmuxProfileCommand {

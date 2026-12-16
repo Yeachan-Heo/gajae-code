@@ -79,7 +79,7 @@ describe("probeWindowsJobMemory", () => {
 		).toThrow("currentExecutablePath");
 	});
 
-	it("rejects stale same-version bindings without the owner-only reader", () => {
+	it("rejects stale same-version bindings without the owner-only reader or two-pass pruning", () => {
 		const bindings = {
 			__piNativesVCurrent: () => undefined,
 			__gjcInstallTokioRuntime: () => undefined,
@@ -95,6 +95,15 @@ describe("probeWindowsJobMemory", () => {
 				"cached-addon.node",
 			);
 		expect(() => validate(bindings)).toThrow("readOwnerOnlyFile");
-		expect(() => validate({ ...bindings, readOwnerOnlyFile: () => undefined })).not.toThrow();
+		const stale = {
+			...bindings,
+			readOwnerOnlyFile: () => undefined,
+			pruneFileLock: async () => ({ status: "removed" }),
+		};
+		expect(() => validate(stale)).toThrow("two-pass");
+		expect(() => validate({ ...stale, FileLockPruneStatus: { Marked: "marked" } })).toThrow("two-pass");
+		const current = { ...stale, __piNativesTwoPassPruneV1: () => undefined };
+		expect(() => validate({ ...current, pruneFileLock: undefined })).toThrow("two-pass");
+		validate(current);
 	});
 });

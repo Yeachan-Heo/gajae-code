@@ -11,6 +11,8 @@ const inventoryPath = process.env.GJC_SDK_OPERATION_INVENTORY
 
 /** Reviewed seams deliberately excluded from the public SDK operation surface. */
 const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
+	"agent_session:waitForModelSelection": "internal selection barrier, not an independent SDK operation",
+	"agent_session:beginSkillSelectionWait": "interactive skill draft ownership during selection, not an SDK operation",
 	"agent_session:prepareCloseIfIdle":
 		"internal Broker-authorized idle close admission fence; not an independent public SDK operation",
 	"agent_session:getSdkPermissionProvider":
@@ -192,7 +194,9 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"test-only SDK terminal-event handler completion barrier, not a user-facing SDK control seam",
 	"agent_session:setCancelAndSubmitAbortOutcomeProviderForTests":
 		"test-only cancellation seam, not a user-facing SDK control seam",
-	"agent_session:awaitDisposeCompletion": "test-only disposal completion seam, not a user-facing SDK control seam",
+	"agent_session:awaitDisposeCompletion": "in-process teardown join, not a user-facing SDK control seam",
+	"agent_session:canReleaseDependenciesAfterDisposeFailure":
+		"in-process dependency ownership check requiring the exact disposal error, not a serializable SDK operation",
 	"agent_session:setDisposeTimeoutForTests": "test-only disposal timeout seam, not a user-facing SDK control seam",
 	"agent_session:trackPostPromptTaskForTests": "test-only post-prompt task seam, not a user-facing SDK control seam",
 	"agent_session:requestWorkerIntegrationForTests":
@@ -341,6 +345,9 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 	"agent_session:isFastForProvider": "internal accessor/plumbing, not a user-facing control seam",
 	"agent_session:isFastForSubagentProvider": "internal accessor/plumbing, not a user-facing control seam",
 	"agent_session:isFastModeActive": "internal accessor/plumbing, not a user-facing control seam",
+	"agent_session:isUltrafastForProvider": "internal tier display accessor, not a user-facing control seam",
+	"agent_session:isUltrafastForSubagentProvider": "internal tier display accessor, not a user-facing control seam",
+	"agent_session:isUltrafastActive": "internal tier display accessor, not a user-facing control seam",
 	"agent_session:getAvailableThinkingLevels": "internal accessor/plumbing, not a user-facing control seam",
 	"agent_session:abortCompaction": "internal accessor/plumbing, not a user-facing control seam",
 	"agent_session:runIdleCompaction": "internal accessor/plumbing, not a user-facing control seam",
@@ -410,6 +417,8 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 	"agent_session:setDefaultModelProfileForControl":
 		"internal control wrapper behind the reviewed model.set seam (session-scoped synthetic gajae-code selection), not an independent public SDK operation",
 	"agent_session:getAgentModelOverrides": "internal accessor/plumbing, not a user-facing control seam",
+	"agent_session:getBackgroundActivity":
+		"internal in-process observer for the Herdr pane reporter; job state is exposed through runtime.jobs.list, not an SDK control seam",
 	"agent_session:setSessionAgentModelSelection":
 		"internal agent-model selection plumbing behind the reviewed model selection seams, not an independent public SDK operation",
 	"agent_session:appendCustomEntryForSession":

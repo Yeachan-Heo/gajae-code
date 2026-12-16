@@ -88,12 +88,13 @@ describe("custom provider credential cleanup", () => {
 			});
 			// An OAuth row added later must survive the api_key cleanup.
 			await authStorage!.set("flip-provider", [
-				{ type: "api_key", key: "sk-literal-stale" },
+				{ type: "api_key", key: "sk-literal-stale", origin: "https://api.example.com" },
 				{
 					type: "oauth",
 					access: "oauth-access-token",
 					refresh: "oauth-refresh-token",
 					expires: Date.now() + 3_600_000,
+					origin: "https://api.example.com",
 				},
 			]);
 			const before = new ModelRegistry(authStorage!, modelsPath);
@@ -236,7 +237,9 @@ describe("custom provider credential cleanup", () => {
 		const provider = await readWrittenProvider("unset-env-provider");
 		expect(provider.credential).toBe("store");
 		expect(provider.apiKeyEnv).toBeUndefined();
-		expect(await authStorage!.peekApiKey("unset-env-provider")).toBe("sk-kept-literal");
+		expect(await authStorage!.peekApiKey("unset-env-provider", { baseUrl: "https://api.example.com/v1" })).toBe(
+			"sk-kept-literal",
+		);
 	});
 
 	it("reports broker-owned stores that reject credential deletion", async () => {

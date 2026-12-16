@@ -98,14 +98,54 @@ describe("RemoteAuthCredentialStore SSE integration", () => {
 	afterEach(async () => {
 		vi.restoreAllMocks();
 		remote?.close();
-		await handle?.close();
-		storage?.close();
-		store?.close();
-		await fs.rm(tempDir, { recursive: true, force: true });
-		for (const key of ANTHROPIC_ENV) {
-			if (savedEnv[key] === undefined) delete process.env[key];
-			else process.env[key] = savedEnv[key];
+		try {
+			await remote?.flushPresentationPersistence();
+		} finally {
+			await handle?.close();
+			storage?.close();
+			store?.close();
+			await fs.rm(tempDir, { recursive: true, force: true });
+			for (const key of ANTHROPIC_ENV) {
+				if (savedEnv[key] === undefined) delete process.env[key];
+				else process.env[key] = savedEnv[key];
+			}
 		}
+	});
+
+	test("an older broker cannot lose the existing key to a replacement fallback", async () => {
+		await storage!.set("custom", { type: "api_key", key: "previous" });
+		const client = new AuthBrokerClient({ url: handle!.url, token });
+		remote = new RemoteAuthCredentialStore({ client, streamSnapshots: false });
+		await remote.refreshSnapshot();
+		const before = store!.listAuthCredentials("custom");
+		vi.spyOn(client, "replaceCredentials").mockRejectedValue(new AuthBrokerError("No route", { status: 404 }));
+		const disable = vi.spyOn(client, "disableCredential");
+		const upload = vi.spyOn(client, "uploadCredential");
+		await expect(
+			remote.replaceAuthCredentialsRemote("custom", [
+				{ type: "api_key", key: "replacement", origin: "https://api.example.com" },
+			]),
+		).rejects.toThrow("Upgrade the auth broker");
+		expect(disable).not.toHaveBeenCalled();
+		expect(upload).not.toHaveBeenCalled();
+		expect(store!.listAuthCredentials("custom")).toEqual(before);
+		expect(remote.listAuthCredentials("custom")[0]?.credential).toEqual({ type: "api_key", key: "previous" });
+	});
+
+	test("broker validates the entire replacement before committing a bound key", async () => {
+		await storage!.set("custom", { type: "api_key", key: "previous" });
+		const client = new AuthBrokerClient({ url: handle!.url, token });
+		remote = new RemoteAuthCredentialStore({ client, streamSnapshots: false });
+		await remote.refreshSnapshot();
+		const before = store!.listAuthCredentials("custom");
+		const key = { type: "api_key" as const, key: "replacement", origin: "https://api.example.com" };
+		await expect(
+			remote.replaceAuthCredentialsRemote("custom", [key, { ...key, origin: "not-an-origin" }]),
+		).rejects.toThrow("400");
+		expect(store!.listAuthCredentials("custom")).toEqual(before);
+		const result = await remote.replaceAuthCredentialsRemote("custom", [key]);
+		expect(result.map(row => row.credential)).toEqual([key]);
+		expect(store!.listAuthCredentials("custom").map(row => row.credential)).toEqual([key]);
 	});
 
 	test("consumes initial snapshot, upsert, and removal over SSE without manual refresh", async () => {
@@ -537,6 +577,8 @@ describe("RemoteAuthCredentialStore SSE integration", () => {
 		storage!.upsertCredential("anthropic", teamCredential);
 		storage!.upsertCredential("anthropic", personalCredential);
 		await remote.refreshSnapshot();
+		// Let startup metadata reconciliation finish any cache-invalidating snapshot refresh.
+		await remote.waitForReady();
 
 		const teamEntry = remote.snapshot.credentials.find(
 			entry => entry.credential.type === "oauth" && entry.credential.organizationId === "org-team",
@@ -738,6 +780,11 @@ describe("RemoteAuthCredentialStore SSE integration", () => {
 			fetchedAt: now,
 			limits: [],
 		});
+		const expiresAtSec = Math.floor((now + 60_000) / 1000);
+		const sourceUsage = JSON.stringify({ report: { provider: "agy", fetchedAt: now, limits: [] }, fetchedAt: now });
+		remote.setCache("account_health:v1:source:agy:runtime", JSON.stringify({ status: "ok" }), expiresAtSec);
+		remote.setCache("account_usage:v1:source:agy:runtime", sourceUsage, expiresAtSec);
+		remote.setCache("usage_cache:not-persisted", "{}", expiresAtSec);
 		await remote.flushPresentationPersistence();
 		const snapshot = remote.snapshot;
 		remote.close();
@@ -755,6 +802,11 @@ describe("RemoteAuthCredentialStore SSE integration", () => {
 		expect(remote.peekCachedUsagePresentation(entry.provider as never, entry.id)).toEqual(
 			expect.objectContaining({ credentialId: entry.id }),
 		);
+		expect(JSON.parse(remote.getCache("account_health:v1:source:agy:runtime") ?? "null")).toMatchObject({
+			status: "ok",
+		});
+		expect(remote.getCache("account_usage:v1:source:agy:runtime")).toBe(sourceUsage);
+		expect(remote.getCache("usage_cache:not-persisted")).toBeNull();
 	});
 });
 
@@ -820,13 +872,17 @@ describe("RemoteAuthCredentialStore usage attribution through a live broker", ()
 
 	afterEach(async () => {
 		remote?.close();
-		await handle?.close();
-		storage?.close();
-		store?.close();
-		await fs.rm(tempDir, { recursive: true, force: true });
-		for (const key of ANTHROPIC_ENV) {
-			if (savedEnv[key] === undefined) delete process.env[key];
-			else process.env[key] = savedEnv[key];
+		try {
+			await remote?.flushPresentationPersistence();
+		} finally {
+			await handle?.close();
+			storage?.close();
+			store?.close();
+			await fs.rm(tempDir, { recursive: true, force: true });
+			for (const key of ANTHROPIC_ENV) {
+				if (savedEnv[key] === undefined) delete process.env[key];
+				else process.env[key] = savedEnv[key];
+			}
 		}
 	});
 
