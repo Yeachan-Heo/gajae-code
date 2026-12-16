@@ -221,4 +221,53 @@ describe("generateSummary request stays within the context window", () => {
 		const budgetTokens = Math.floor((MODEL.contextWindow - Math.floor(0.8 * 2_000) - 4096) * 0.6);
 		expect(Math.ceil(promptText.length / HEURISTIC_BYTES_PER_TOKEN)).toBeLessThanOrEqual(budgetTokens + 2_000);
 	});
+
+	it("uses a positive output cap on a small window instead of expanding to the model default", async () => {
+		const requests: Array<{ context: Context; maxTokens?: number }> = [];
+		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context, options) => {
+			requests.push({ context: context as Context, maxTokens: (options as { maxTokens?: number })?.maxTokens });
+			return makeAssistantMessage("summary text");
+		});
+		const smallModel: Model = {
+			...MODEL,
+			contextWindow: 4_096,
+			maxTokens: 4_096,
+			maxTokensSource: "configured",
+		};
+		const messages: AgentMessage[] = [
+			{ role: "user", content: "Fix the build", timestamp: Date.now() },
+			makeAssistantMessage("Working on it."),
+		];
+
+		await generateSummary(messages, smallModel, 1_024, "test-key");
+
+		expect(requests).toHaveLength(1);
+		const { context, maxTokens } = requests[0];
+		const promptText = (context.messages[0].content as Array<{ type: "text"; text: string }>)[0].text;
+		expect(maxTokens).toBe(819);
+		expect(maxTokens).toBeGreaterThan(0);
+		expect(maxTokens).toBeLessThan(smallModel.maxTokens);
+		// The prompt and the output cap must both fit the 4,096-token window.
+		expect(Math.ceil(promptText.length / HEURISTIC_BYTES_PER_TOKEN) + (maxTokens ?? 0)).toBeLessThan(4_096);
+	});
+
+	it("fails before dispatch when a tiny context window cannot fit any positive output cap", async () => {
+		const complete = vi.spyOn(ai, "completeSimple").mockResolvedValue(makeAssistantMessage("summary text"));
+		const impossibleModel: Model = {
+			...MODEL,
+			contextWindow: 100,
+			maxTokens: 4_096,
+			maxTokensSource: "configured",
+		};
+
+		await expect(
+			generateSummary(
+				[{ role: "user", content: "Fix the build", timestamp: Date.now() }],
+				impossibleModel,
+				1_024,
+				"test-key",
+			),
+		).rejects.toThrow("cannot fit the summary prompt and output");
+		expect(complete).not.toHaveBeenCalled();
+	});
 });

@@ -213,6 +213,45 @@ describe("compaction summaries record the user's language", () => {
 		expect(prompt).toContain("[Assistant]: Running the test suite now.");
 	});
 
+	it("keeps a legacy split-turn User Language section through clipping on an assistant-only update", async () => {
+		const folded = "## Goal\nFix the build\n\n## Constraints & Preferences\n- User language: Korean";
+		const captured = spyCompleteSimple(folded);
+		// Base-format split-turn summaries used a `## User Language` section instead of the bullet.
+		// It sits in the middle of an oversized summary and the next prefix has no user-authored text.
+		const previousSummary = [
+			"## Goal\nFix the build",
+			"p".repeat(40_000),
+			"## Original Request\n\nFix the build\n\n## User Language\n\nKorean\n\n## Early Progress\n- Started",
+			"q".repeat(40_000),
+			"## Progress\n- Latest step",
+		].join("\n\n");
+		const result = await compact(
+			{
+				firstKeptEntryId: "kept-1",
+				messagesToSummarize: [],
+				// Assistant-only prefix: the previous summary is the only language record.
+				turnPrefixMessages: [makeAssistantMessage("Running the test suite now.")],
+				recentMessages: [],
+				isSplitTurn: true,
+				tokensBefore: 10,
+				previousSummary,
+				fileOps: createFileOps(),
+				settings: { ...DEFAULT_COMPACTION_SETTINGS, remoteEnabled: false },
+				tokenCorrection: { ratio: 1, keepRecentTokensCorrected: 1 },
+			},
+			{ ...MODEL, contextWindow: 16_384 },
+			"test-key",
+		);
+
+		expect(captured).toHaveLength(1);
+		const prompt = promptText(captured[0]);
+		expect(prompt).toContain("characters of the previous summary elided");
+		expect(prompt).toContain("- User language: Korean");
+		expect(prompt).not.toContain("## User Language");
+		expect(prompt).toContain("[Assistant]: Running the test suite now.");
+		expect(result.summary).toBe(folded);
+	});
+
 	it("keeps one bounded summary when every turn after a compaction is split again", async () => {
 		const timestamp = "2026-06-12T00:00:00.000Z";
 		const messageEntry = (id: string, message: AgentMessage): SessionMessageEntry =>

@@ -952,14 +952,46 @@ const SUMMARY_PROMPT_OVERHEAD_TOKENS = 4096;
 const SUMMARY_INPUT_SAFETY_FACTOR = 0.6;
 
 /**
+ * Prompt tokens that are always present in a summarization request, independent of the bounded conversation
+ * and previous summary. Used only when the conservative overhead exceeds a small model window.
+ */
+function summaryPromptOverheadTokens(
+	basePrompt: string,
+	extraContext: string[] | undefined,
+	includesPreviousSummary: boolean,
+): number {
+	const conversationTags = "<conversation>\n<untrusted-content>\n\n</untrusted-content>\n</conversation>\n\n";
+	const previousSummaryTags = includesPreviousSummary
+		? "<previous-summary>\n<untrusted-content>\n\n</untrusted-content>\n</previous-summary>\n\n"
+		: "";
+	return estimateTextTokensHeuristic([
+		SUMMARIZATION_SYSTEM_PROMPT,
+		conversationTags,
+		previousSummaryTags,
+		formatAdditionalContext(extraContext),
+		basePrompt,
+	]);
+}
+
+/**
  * Output tokens to reserve for a summary: `requested`, but never more than half of what the window leaves
  * after the prompt overhead. On a small window the default reserve would otherwise leave no input budget,
  * and the request would drop the conversation and the previous summary it is meant to summarize.
+ *
+ * A non-positive result would reach `completeSimple` as an unspecified cap and expand to the model's full
+ * default max tokens, overflowing a strict context-limited provider. When the conservative overhead leaves
+ * no room, fall back to the measured prompt size so a small window still gets a positive cap; if even one
+ * output token does not fit beside the prompt, return `undefined` so the caller fails before dispatch.
  */
-function summaryOutputTokens(model: Model, requested: number): number {
+function summaryOutputTokens(model: Model, requested: number, minimumPromptTokens: number): number | undefined {
 	const contextWindow = model.contextWindow;
-	if (!Number.isFinite(contextWindow) || contextWindow <= 0) return requested;
-	return Math.max(0, Math.min(requested, Math.floor((contextWindow - SUMMARY_PROMPT_OVERHEAD_TOKENS) / 2)));
+	const requestedTokens = Number.isFinite(requested) ? Math.max(1, Math.floor(requested)) : 1;
+	if (!Number.isFinite(contextWindow) || contextWindow <= 0) return requestedTokens;
+	const windowCap = Math.floor((contextWindow - SUMMARY_PROMPT_OVERHEAD_TOKENS) / 2);
+	if (windowCap >= 1) return Math.min(requestedTokens, windowCap);
+	const availableTokens = contextWindow - minimumPromptTokens;
+	if (availableTokens < 2) return undefined;
+	return Math.min(requestedTokens, Math.max(1, Math.floor(availableTokens / 2)));
 }
 
 /**
@@ -1011,16 +1043,51 @@ function boundTextToTokens(text: string, inputBudgetTokens: number, what: string
 const RECORDED_USER_LANGUAGE_LINE = /^[ \t]*(?:[-*][ \t]+)?[*_]*User language[*_]*:.*$/gim;
 
 /**
+ * Legacy split-turn summaries recorded the preference as a `## User Language` section with its value on a
+ * following line. Head reloads those summaries without a format gate and the update prompt only names the
+ * `User language:` bullet, so normalize a preserved legacy section to that bullet form.
+ */
+const RECORDED_LEGACY_USER_LANGUAGE_SECTION =
+	/^[ \t]{0,3}#{1,6}[ \t]+User[ \t]+Language[ \t]*\r?\n(?:[ \t]*\r?\n)*[ \t]*([^\r\n]+)/gim;
+
+interface RecordedUserLanguage {
+	index: number;
+	line: string;
+	needle: string;
+}
+
+function findRecordedUserLanguage(summary: string): RecordedUserLanguage | undefined {
+	let last: RecordedUserLanguage | undefined;
+	for (const match of summary.matchAll(RECORDED_USER_LANGUAGE_LINE)) {
+		const line = match[0].trim();
+		last = { index: match.index ?? 0, line, needle: line };
+	}
+	for (const match of summary.matchAll(RECORDED_LEGACY_USER_LANGUAGE_SECTION)) {
+		const value = match[1].trim();
+		if (!value || value.startsWith("#") || /^-{3,}$/.test(value) || /^\*\*Turn Context\b/.test(value)) continue;
+		const index = match.index ?? 0;
+		if (last && last.index > index) continue;
+		last = {
+			index,
+			line: `- User language: ${value}`,
+			needle: match[0].trim(),
+		};
+	}
+	return last;
+}
+
+/**
  * Cut a previous summary to `inputBudgetTokens` like {@link boundTextToTokens}, but keep its recorded
- * `User language:` line. The update copies that line forward, and when the summarized turn holds no user
- * text it is the only record of the user's language; a middle cut must not drop it.
+ * `User language:` line (or legacy `## User Language` section, normalized). The update copies that line
+ * forward, and when the summarized turn holds no user text it is the only record of the user's language;
+ * a middle cut must not drop it.
  */
 function boundPreviousSummaryToTokens(summary: string, inputBudgetTokens: number): string {
 	const bounded = boundTextToTokens(summary, inputBudgetTokens, "the previous summary");
 	if (bounded === summary) return summary;
-	const languageLine = summary.match(RECORDED_USER_LANGUAGE_LINE)?.at(-1)?.trim();
-	if (!languageLine || bounded.includes(languageLine)) return bounded;
-	const kept = `${languageLine}\n\n`;
+	const recorded = findRecordedUserLanguage(summary);
+	if (!recorded || bounded.includes(recorded.needle)) return bounded;
+	const kept = `${recorded.line}\n\n`;
 	const rest = boundTextToTokens(
 		summary,
 		inputBudgetTokens - estimateTextTokensHeuristic(kept),
@@ -1103,7 +1170,6 @@ export async function generateSummary(
 	options?: SummaryOptions,
 ): Promise<string> {
 	assertEndpointConfiguration(options?.endpointConfiguration);
-	const maxTokens = summaryOutputTokens(model, Math.floor(0.8 * reserveTokens));
 
 	// Use update prompt if we have a previous summary, otherwise initial prompt
 	let basePrompt = previousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
@@ -1112,6 +1178,13 @@ export async function generateSummary(
 	}
 	if (customInstructions) {
 		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
+	}
+	const minimumPromptTokens = summaryPromptOverheadTokens(basePrompt, options?.extraContext, Boolean(previousSummary));
+	const maxTokens = summaryOutputTokens(model, Math.floor(0.8 * reserveTokens), minimumPromptTokens);
+	if (maxTokens === undefined) {
+		throw new Error(
+			`Summarization failed: model context window ${model.contextWindow} cannot fit the summary prompt and output`,
+		);
 	}
 
 	// Serialize conversation to text so model doesn't try to continue it
@@ -1859,7 +1932,13 @@ async function generateTurnPrefixSummary(
 	options?: SummaryOptions,
 ): Promise<string> {
 	assertEndpointConfiguration(options?.endpointConfiguration);
-	const maxTokens = summaryOutputTokens(model, Math.floor(0.5 * reserveTokens)); // Smaller budget for turn prefix
+	const minimumPromptTokens = summaryPromptOverheadTokens(TURN_PREFIX_SUMMARIZATION_PROMPT, undefined, false);
+	const maxTokens = summaryOutputTokens(model, Math.floor(0.5 * reserveTokens), minimumPromptTokens); // Smaller budget for turn prefix
+	if (maxTokens === undefined) {
+		throw new Error(
+			`Turn prefix summarization failed: model context window ${model.contextWindow} cannot fit the summary prompt and output`,
+		);
+	}
 
 	const llmMessages = (options?.convertToLlm ?? convertToLlm)(messages);
 	const conversationText = clippedSummaryConversation(serializeConversation(llmMessages), model, maxTokens);
