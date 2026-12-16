@@ -71,6 +71,12 @@ const legacyAllowlist = [
 	},
 
 	{
+		name: "external-acp-reaper-identity",
+		path: /^scripts\/acp_idle_reaper_macos(?:_test)?\.py$/,
+		token: "om" + "p",
+		rationale: "The macOS reaper and its fixture identify an external ACP executable, not a GJC brand or alias.",
+	},
+	{
 		name: "legacy-runtime-root-scripts",
 		path: /^package\.json$/,
 		rationale: "Specific root package scripts may reference retained legacy runtime roots while public metadata remains GJC-branded.",
@@ -173,9 +179,9 @@ function listBundledRoleAgents(): VisibleDefinition[] {
 		.sort((a, b) => a.name.localeCompare(b.name) || a.path.localeCompare(b.path));
 }
 
-function allowlistFor(filePath: string, line: string): string | undefined {
+function allowlistFor(filePath: string, line: string, token: string): string | undefined {
 	if (filePath === "package.json") return rootScriptAllowlistFor(line);
-	return legacyAllowlist.find(entry => entry.path.test(filePath))?.name;
+	return legacyAllowlist.find(entry => entry.path.test(filePath) && (!("token" in entry) || entry.token === token))?.name;
 }
 
 function rootScriptAllowlistFor(line: string): string | undefined {
@@ -227,7 +233,7 @@ function scanLegacyHits(): LegacyHit[] {
 			for (const { token, pattern } of legacyTokenPatterns) {
 				pattern.lastIndex = 0;
 				if (pattern.test(line)) {
-					hits.push({ allowlist: allowlistFor(rel, line), line: index + 1, path: rel, token });
+					hits.push({ allowlist: allowlistFor(rel, line, token), line: index + 1, path: rel, token });
 				}
 			}
 		}
