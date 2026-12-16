@@ -442,6 +442,11 @@ interface MarkdownQuoteState {
 	 * The open span crosses line breaks. Only a span whose opening backticks end their line does:
 	 * a stray backtick mid-line must not quote a leak on the next line. A blank line or a line
 	 * that starts a block ends it.
+	 *
+	 * This is an approximation by design. A streaming filter cannot know at the newline whether a
+	 * closer follows, so a matched span opened mid-line is treated as unquoted, and an unmatched
+	 * opener that ends its line quotes the rest of its paragraph. Telling them apart would mean
+	 * holding back every open span's text until its closer or a paragraph break (#8532).
 	 */
 	carries: boolean;
 	/** Only whitespace has followed the backticks that opened the span on this line. */
@@ -452,12 +457,17 @@ interface MarkdownQuoteState {
 	lineStart: boolean;
 	/** Digits that open the line while a span carries; `.` or `)` after them starts an ordered-list item. */
 	ordinalDigits: number;
+	/**
+	 * The previous character was an unescaped backslash outside any code, so the next backtick is
+	 * literal (CommonMark 6.1). Inside a span or fence a backslash is itself literal.
+	 */
+	escaped: boolean;
 }
 
 /** First characters of a line that start a block (heading, quote, list, fence, break) and so end a paragraph. */
 const MARKDOWN_BLOCK_START_CHARS = new Set(["#", ">", "-", "*", "+", "~", "=", "_"]);
 
-const CLOSED_SPAN = { inline: false, carries: false, openerEndsLine: false, ordinalDigits: 0 } as const;
+const CLOSED_SPAN = { inline: false, carries: false, openerEndsLine: false, ordinalDigits: 0, escaped: false } as const;
 
 function closeBacktickRun(state: MarkdownQuoteState): MarkdownQuoteState {
 	if (state.ticks === 0) return state;
@@ -473,10 +483,17 @@ function advanceMarkdownQuoteState(state: MarkdownQuoteState, text: string): Mar
 	let next = state;
 	for (const char of text) {
 		if (char === "`") {
+			if (next.escaped) {
+				// A literal backtick: plain text that opens and closes nothing.
+				next = { ...next, escaped: false, lineStart: false, openerEndsLine: false, ordinalDigits: 0 };
+				continue;
+			}
 			next = { ...next, ticks: next.ticks + 1 };
 			continue;
 		}
 		next = closeBacktickRun(next);
+		const escapes = char === "\\" && !next.escaped && !next.fence && !next.inline;
+		next = { ...next, escaped: escapes };
 		if (char === "\n") {
 			if (next.inline) {
 				// A blank line ends the paragraph and the span with it; a span opened mid-line ends here.
