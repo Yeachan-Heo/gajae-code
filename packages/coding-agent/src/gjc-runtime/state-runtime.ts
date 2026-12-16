@@ -2075,6 +2075,40 @@ export function ralplanClearSourceDigest(state: Record<string, unknown>): string
 		: undefined;
 }
 
+/** A pre-marker CLI clear kept the run payload but stamped an inactive, complete envelope. */
+async function hasLegacyRalplanClearReceipt(
+	state: Record<string, unknown>,
+	statePath: string,
+	activePath: string,
+	sessionId: string,
+): Promise<boolean> {
+	if (
+		state.active !== false ||
+		state.current_phase !== "complete" ||
+		state.skill !== "ralplan" ||
+		(state.session_id !== undefined && state.session_id !== sessionId) ||
+		state.ralplan_clear_from_sha256 !== undefined
+	) {
+		return false;
+	}
+	const receipt = persistedWorkflowReceipt(state.receipt, "ralplan");
+	const checksum = receipt?.content_sha256;
+	return (
+		receipt?.owner === "gjc-state-cli" &&
+		receipt.command === "gjc state ralplan clear" &&
+		receipt.mutated_at === state.updated_at &&
+		Number.isFinite(Date.parse(receipt.mutated_at)) &&
+		receipt.mutation_id === `ralplan:clear:${receipt.mutated_at}` &&
+		checksum?.algorithm === "sha256" &&
+		typeof checksum.computed_at === "string" &&
+		Number.isFinite(Date.parse(checksum.computed_at)) &&
+		workflowEnvelopeChecksumStatus(state) === "match" &&
+		(await isSamePathIdentity(receipt.storage_path, statePath)) &&
+		(await isSamePathIdentity(receipt.state_path, activePath)) &&
+		(await isSamePathIdentity(checksum.covered_path, statePath))
+	);
+}
+
 async function seedRalplanAfterRetirement(
 	cwd: string,
 	retired: Record<string, unknown>,
@@ -5650,7 +5684,19 @@ async function handleHandoffUnlocked(
 	calleeReceipt.forced = forced;
 
 	const calleeInitial = initialPhaseForSkill(workflowCallee);
-	const retiredRalplan = workflowCallee === "ralplan" && ralplanClearSourceDigest(existingCallee) !== undefined;
+	const retiredRalplan =
+		workflowCallee === "ralplan" &&
+		(ralplanClearSourceDigest(existingCallee) !== undefined ||
+			(await hasLegacyRalplanClearReceipt(existingCallee, calleePath, activePath, sessionId)));
+	if (
+		workflowCallee === "ralplan" &&
+		!retiredRalplan &&
+		existingCallee.active === false &&
+		existingCallee.current_phase === "complete" &&
+		existingCallee.run_id !== undefined
+	) {
+		throw new StateCommandError(2, "handoff cannot reuse an inactive complete Ralplan run without a verified clear");
+	}
 	const normalizedCallee =
 		workflowCallee === "deep-interview"
 			? (normalizeDeepInterviewEnvelope(migrateWorkflowState(existingCallee, workflowCallee).state) as Record<
@@ -5678,12 +5724,11 @@ async function handleHandoffUnlocked(
 		mergedCalleeState.ralplan_generation = ralplanGeneration;
 		delete mergedCalleeState.ralplan_clear_from_sha256;
 		if (retiredRalplan) {
-			mergedCalleeState.run_id = ralplanGeneration;
-			mergedCalleeState.repository_binding = publicRepositoryBinding(
-				await captureRepositoryBinding(cwd, { displayPath: cwd }),
-			);
+			await seedRalplanAfterRetirement(cwd, existingCallee, mergedCalleeState, ralplanGeneration);
+			await reserveRalplanRunDirectory(cwd, sessionId, ralplanGeneration, false);
+		} else {
+			await reserveRalplanModeRun(cwd, sessionId, existingCallee, mergedCalleeState);
 		}
-		await reserveRalplanModeRun(cwd, sessionId, existingCallee, mergedCalleeState);
 	}
 	if (workflowCallee === "ultragoal") {
 		// Retirement takes the plan lock before this mode lock. Read the atomic

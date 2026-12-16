@@ -23,6 +23,7 @@ import { runNativeUltragoalCommand } from "../../src/gjc-runtime/ultragoal-runti
 import { projectLatestRalplanRun, projectRalplanFinalRun } from "../../src/gjc-runtime/workflow-recovery-projection";
 import type { SkillActiveEntry } from "../../src/skill-state/active-state";
 import * as activeState from "../../src/skill-state/active-state";
+import { buildWorkflowStateReceipt } from "../../src/skill-state/workflow-state-contract";
 
 const SESSION_ID = "workflow-run-identity";
 
@@ -738,7 +739,7 @@ async function writeArtifact(cwd: string, stage: "planner" | "final", objective:
 	return runId;
 }
 
-async function activateFromHandoff(cwd: string): Promise<void> {
+async function prepareHandoffCaller(cwd: string): Promise<void> {
 	const caller = await runNativeStateCommand(
 		[
 			"write",
@@ -752,10 +753,27 @@ async function activateFromHandoff(cwd: string): Promise<void> {
 		cwd,
 	);
 	expect(caller.status, caller.stderr).toBe(0);
-	const handedOff = await runNativeStateCommand(
-		["handoff", "--mode", "deep-interview", "--to", "ralplan", "--session-id", SESSION_ID],
+}
+
+function handoffToRalplan(cwd: string, force = false) {
+	return runNativeStateCommand(
+		[
+			"handoff",
+			"--mode",
+			"deep-interview",
+			"--to",
+			"ralplan",
+			"--session-id",
+			SESSION_ID,
+			...(force ? ["--force"] : []),
+		],
 		cwd,
 	);
+}
+
+async function activateFromHandoff(cwd: string): Promise<void> {
+	await prepareHandoffCaller(cwd);
+	const handedOff = await handoffToRalplan(cwd);
 	expect(handedOff.status, handedOff.stderr).toBe(0);
 }
 
@@ -789,7 +807,108 @@ async function clearFinalRalplan(cwd: string): Promise<string> {
 	return oldRunId;
 }
 
+async function writeLegacyRalplanClear(cwd: string, objective: string) {
+	await seedRalplan(cwd, objective);
+	const runId = await writeArtifact(cwd, "final", objective);
+	const modePath = modeStatePath(cwd, SESSION_ID, "ralplan");
+	const beforeClear = (await Bun.file(modePath).json()) as Record<string, unknown>;
+	delete beforeClear.ralplan_generation;
+	await clearLiveRalplan(cwd);
+	const cleared = (await Bun.file(modePath).json()) as { updated_at: string; state_revision: number };
+	// Before clear markers, the CLI kept the pre-clear payload, replacing the receipt and lifecycle fields.
+	const state = stateWriter.stampWorkflowEnvelopeChecksum(
+		{
+			...beforeClear,
+			active: false,
+			current_phase: "complete",
+			updated_at: cleared.updated_at,
+			state_revision: cleared.state_revision,
+			receipt: buildWorkflowStateReceipt({
+				cwd,
+				skill: "ralplan",
+				owner: "gjc-state-cli",
+				command: "gjc state ralplan clear",
+				sessionId: SESSION_ID,
+				nowIso: cleared.updated_at,
+				mutationId: `ralplan:clear:${cleared.updated_at}`,
+			}),
+		},
+		modePath,
+	);
+	await Bun.write(modePath, JSON.stringify(state));
+	return { runId, state };
+}
+
 describe("Ralplan artifact ownership after native clear", () => {
+	it("does not compact the old final after a handoff over a pre-marker clear", async () => {
+		await withTempCwd(async cwd => {
+			const objective = "Plan the legacy export";
+			const { runId: oldRunId, state } = await writeLegacyRalplanClear(cwd, objective);
+			const project = () => projectLatestRalplanRun({ cwd, sessionId: SESSION_ID });
+			expect(ralplanClearSourceDigest(state)).toBeUndefined();
+			expect(await liveEntry(cwd)).toBeUndefined();
+			expect(await project()).toBeUndefined();
+
+			await activateFromHandoff(cwd);
+			const modePath = modeStatePath(cwd, SESSION_ID, "ralplan");
+			const replacement = (await Bun.file(modePath).json()) as Record<string, unknown>;
+			const runId = replacement.run_id;
+			if (typeof runId !== "string") throw new Error("expected the handoff to reserve a new run ID");
+			expect(runId).not.toBe(oldRunId);
+			expect(replacement).toMatchObject({ active: true, current_phase: "planner", ralplan_generation: runId });
+			expect(replacement.task).toBeUndefined();
+			expect(replacement.auto_handoff).toBeUndefined();
+			expect(await liveEntry(cwd)).toMatchObject({ ralplan_generation: runId });
+			expect(await project()).toBeUndefined();
+			expect(await projectRalplanFinalRun({ cwd, sessionId: SESSION_ID, runId: oldRunId })).toMatchObject({
+				objective,
+			});
+
+			const newObjective = "Plan the replacement export";
+			expect(await writeArtifact(cwd, "planner", newObjective)).toBe(runId);
+			expect(await project()).toMatchObject({ objective: newObjective, provenance: { runId } });
+		});
+	});
+
+	it.each([
+		"tampered",
+		"wrong path",
+	] as const)("refuses to reuse a legacy run with a %s clear receipt", async damage => {
+		await withTempCwd(async cwd => {
+			const { state } = await writeLegacyRalplanClear(cwd, "Never resume this export");
+			const modePath = modeStatePath(cwd, SESSION_ID, "ralplan");
+			const invalid =
+				damage === "tampered"
+					? { ...state, task: "changed without restamping" }
+					: stateWriter.stampWorkflowEnvelopeChecksum(state, `${modePath}.other`);
+			await Bun.write(modePath, JSON.stringify(invalid));
+			await prepareHandoffCaller(cwd);
+			const before = await snapshotTree(path.join(cwd, ".gjc"));
+			const handedOff = await handoffToRalplan(cwd, true);
+			expect(handedOff.status, handedOff.stderr).toBe(2);
+			expect(handedOff.stderr).toContain("cannot reuse an inactive complete Ralplan run without a verified clear");
+			expect(await snapshotTree(path.join(cwd, ".gjc"))).toEqual(before);
+			expect(await liveEntry(cwd)).toBeUndefined();
+		});
+	});
+
+	it("continues to compact the same run after a handoff over an uncleared final", async () => {
+		await withTempCwd(async cwd => {
+			const objective = "Continue the current export plan";
+			await seedRalplan(cwd, objective);
+			const runId = await writeArtifact(cwd, "final", objective);
+			const project = () => projectLatestRalplanRun({ cwd, sessionId: SESSION_ID });
+			const before = await project();
+			expect(before).toMatchObject({
+				source: "ralplan-final",
+				objective,
+				provenance: { runId },
+			});
+			await activateFromHandoff(cwd);
+			expect(await project()).toEqual(before);
+		});
+	});
+
 	for (const producer of ["native", "generic write", "reconcile", "handoff"] as const) {
 		it(`does not let late writers reclaim the cleared ${producer} run ID`, async () => {
 			await withTempCwd(async cwd => {
