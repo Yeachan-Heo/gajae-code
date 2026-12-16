@@ -161,6 +161,7 @@ import {
 import { isLoopbackHost } from "@gajae-code/ai/utils/loopback-transport";
 import { REPETITION_GUARD_ERROR_CODE } from "@gajae-code/ai/utils/stream-repetition-guard";
 import { GEMINI_HEADER_RUNAWAY_ERROR_CODE } from "@gajae-code/ai/utils/thinking-loop";
+import { withAcpWorkspace } from "./acp-workspace";
 import { AttemptRecordStore } from "./attempt-record-store";
 import {
 	BTW_MAX_ANSWER_UTF8_BYTES,
@@ -3605,6 +3606,11 @@ function compactionFailureDiagnostics(error: unknown): {
 	};
 }
 
+function reportQueuedResultListenerFailure(): void {
+	// A listener can throw an object whose own error properties throw on access.
+	logger.warn("Queued awaited result listener failed");
+}
+
 export class AgentSession {
 	#provisionalStreamingToolCallIds = new Set<string>();
 	readonly agent: Agent;
@@ -4988,11 +4994,34 @@ export class AgentSession {
 	 * this undefined and **MUST NOT** dispose the global instance on teardown.
 	 */
 	readonly #ownedAsyncJobManager: AsyncJobManager | undefined;
-	readonly #awaitedJobs = new AwaitedJobs();
+	// A switch may temporarily load a target while the predecessor's job finishes.
+	readonly #awaitedJobs = new AwaitedJobs(job => {
+		this.#awaitedOwners.set(job, {
+			manager: this.sessionManager,
+			id: this.sessionManager.getSessionId(),
+			file: this.sessionManager.getSessionFile(),
+		});
+	});
 	#activeHeldAwaitedTurn = false;
 	#deferHeldAwaitedResults = false;
 	#awaitedResultPending = false;
 	#awaitedResultGeneration = 0;
+	/** In-process observers of awaited results entering the yield queue; one wrapper per subscription. */
+	readonly #queuedAwaitedResultListeners = new Set<{ listener: () => void }>();
+	#queuedAwaitedResultNoticeScheduled = false;
+	#awaitedOwners = new WeakMap<AsyncJob, { manager: SessionManager; id: string; file: string | undefined }>();
+	#queuedAwaitedToken = 0;
+	readonly #isQueuedAwaitedEntry = (entry: unknown): boolean => {
+		if (!entry || typeof entry !== "object") return false;
+		const job = (entry as { job?: AsyncJob }).job;
+		if (!job) return false;
+		const owner = this.#awaitedOwners.get(job);
+		return (
+			owner?.manager === this.sessionManager &&
+			owner.id === this.sessionManager.getSessionId() &&
+			owner.file === this.sessionManager.getSessionFile()
+		);
+	};
 	/** Awaited result batches taken out of the queue and not yet accepted or refused: a queue drop cannot reach them. */
 	#awaitedDeliveriesInFlight = 0;
 	/** Counts queue drops, so a delivery can tell that one happened while it was in flight. */
@@ -6147,6 +6176,12 @@ export class AgentSession {
 		} catch (error) {
 			// A failed unlock must not keep the transition lease busy.
 			logger.warn("Session claim settle failed at transition end", { error: String(error) });
+		}
+		// No Stop token may cross a transition, including a failed adoption that
+		// restores the original manager before its rollback promise settles.
+		if (this.yieldQueue.hasQueuedAwaitedResult()) {
+			this.#queuedAwaitedToken++;
+			this.#scheduleQueuedAwaitedResultNotice();
 		}
 		this.#sessionTransitionKind = undefined;
 		this.#automaticMaintenanceActive = false;
@@ -7609,7 +7644,10 @@ export class AgentSession {
 					const job = (entry as { job?: AsyncJob }).job;
 					if (job?.awaited) this.#ownedAsyncJobManager?.retainDeliveryClaim(job);
 				}
+				if (entries.some(this.#isQueuedAwaitedEntry)) this.#scheduleQueuedAwaitedResultNotice();
 			},
+			isAwaitedResult: this.#isQueuedAwaitedEntry,
+			onAwaitedResultQueued: () => this.#scheduleQueuedAwaitedResultNotice(),
 			onEmptyFlush: () => {
 				this.#awaitedResultPending = false;
 			},
@@ -9109,6 +9147,80 @@ export class AgentSession {
 		return this.#awaitedJobs.holding || this.#awaitedResultPending;
 	}
 
+	/**
+	 * Generation of the awaited result batch while at least one awaited job's
+	 * result sits in the yield queue, i.e. exactly what an abort's queue drop
+	 * would discard. `undefined` while awaited jobs are still running, while their outcome
+	 * is formatting, once a batch left the queue for delivery, and for queued
+	 * results of jobs that were not awaited. A later batch or a predecessor
+	 * retirement advances the generation, so a stale value never matches again.
+	 */
+	get queuedAwaitedResultGeneration(): number | undefined {
+		return !this.#isDisposed && this.#sessionTransitionKind === undefined && this.yieldQueue.hasQueuedAwaitedResult()
+			? this.#queuedAwaitedToken
+			: undefined;
+	}
+
+	/** Synchronous idle-only cancellation. Unlike abort, this never clears unrelated ingress. */
+	discardQueuedAwaitedResult(generation: number): boolean {
+		if (
+			this.isStreaming ||
+			this.#awaitedDeliveriesInFlight ||
+			!Number.isSafeInteger(generation) ||
+			generation !== this.queuedAwaitedResultGeneration
+		)
+			return false;
+		const discarded = new Set<string>();
+		if (
+			!this.yieldQueue.discardAwaitedResults(entries => {
+				this.#awaitedResultPending = false;
+				this.#queuedAwaitedToken++;
+				this.#releaseDroppedYieldEntries("async-result", entries, discarded);
+			})
+		)
+			return false;
+		this.yieldQueue.rearmIdle();
+		this.#reportDiscardedAwaitedResults(discarded);
+		return true;
+	}
+
+	/**
+	 * In-process notification that an awaited result entered the yield queue,
+	 * by enqueue, by retention after a rejected delivery, or by a transition
+	 * settling with a retained outcome. Listeners
+	 * run on a later microtask, coalesced, only while
+	 * {@link queuedAwaitedResultGeneration} is still defined; they never run
+	 * inside a queue operation, and a throwing or rejecting listener is logged
+	 * without affecting delivery or other listeners. Disposal drops every
+	 * subscription. Returns an idempotent unsubscribe.
+	 */
+	onQueuedAwaitedResult(listener: () => void): () => void {
+		if (this.#isDisposed) return () => {};
+		const subscription = { listener };
+		this.#queuedAwaitedResultListeners.add(subscription);
+		return () => {
+			this.#queuedAwaitedResultListeners.delete(subscription);
+		};
+	}
+
+	#scheduleQueuedAwaitedResultNotice(): void {
+		if (this.#queuedAwaitedResultNoticeScheduled || this.#queuedAwaitedResultListeners.size === 0) return;
+		this.#queuedAwaitedResultNoticeScheduled = true;
+		queueMicrotask(() => {
+			this.#queuedAwaitedResultNoticeScheduled = false;
+			if (this.#isDisposed || this.queuedAwaitedResultGeneration === undefined) return;
+			for (const subscription of [...this.#queuedAwaitedResultListeners]) {
+				if (this.queuedAwaitedResultGeneration === undefined) break;
+				if (!this.#queuedAwaitedResultListeners.has(subscription)) continue;
+				try {
+					void Promise.resolve(subscription.listener()).catch(reportQueuedResultListenerFailure);
+				} catch {
+					reportQueuedResultListenerFailure();
+				}
+			}
+		});
+	}
+
 	async #holdAwaitedJobs(signal: AbortSignal): Promise<AgentMessage[] | undefined> {
 		if (!this.#activeHeldAwaitedTurn) return undefined;
 		let changed = Promise.withResolvers<void>();
@@ -9177,6 +9289,8 @@ export class AgentSession {
 		// A held queue never reaches its stale checks. Retire both the dependency
 		// and its parked ingress at adoption, even for sessions without an agent id.
 		this.#awaitedJobs.clear();
+		// Old rows can survive until asynchronous handoff cleanup finishes.
+		this.#awaitedOwners = new WeakMap();
 		this.#awaitedResultGeneration++;
 		this.#awaitedResultPending = false;
 		this.#deferHeldAwaitedResults = false;
@@ -9255,6 +9369,7 @@ export class AgentSession {
 			);
 			if (!isCurrent() || this.#isDisposed) return;
 			this.#awaitedResultGeneration++;
+			this.#queuedAwaitedToken++;
 			this.#awaitedResultPending = true;
 			for (const entry of entries) {
 				this.#ownedAsyncJobManager?.retainDeliveryClaim(entry.job);
@@ -14381,6 +14496,7 @@ export class AgentSession {
 			this.#abortAdmissionEpoch++;
 			this.#isDisposed = true;
 			this.#promptRunAcceptedObservers.clear();
+			this.#queuedAwaitedResultListeners.clear();
 			this.retireSessionAgentModelOverrides();
 			revokeExactMcpControls(this);
 			// Dispose disconnects the Agent event bridge before bounded abort cleanup;
@@ -14540,6 +14656,7 @@ export class AgentSession {
 		await awaitDisposeStep("active cwd readers", this.sessionManager.joinCwdReaders(), true);
 		this.#isDisposed = true;
 		this.#promptRunAcceptedObservers.clear();
+		this.#queuedAwaitedResultListeners.clear();
 		// Clear TTSR state as part of session teardown.
 		this.#settledToolTtsrReminders.clear();
 		// Reject new direct Python starts as soon as disposal begins (synchronously,
@@ -21755,7 +21872,11 @@ export class AgentSession {
 		this.yieldQueue.clear((kind, entries) => this.#releaseDroppedYieldEntries(kind, entries, discarded));
 		this.#yieldDropEpoch++;
 		if (this.#awaitedDeliveriesInFlight === 0) this.#awaitedResultPending = false;
-		if (discarded?.size) {
+		if (discarded) this.#reportDiscardedAwaitedResults(discarded);
+	}
+
+	#reportDiscardedAwaitedResults(discarded: Set<string>): void {
+		if (discarded.size) {
 			this.emitNotice(
 				"warning",
 				`Stop discarded queued results for awaited jobs: ${[...discarded].join(", ")}.`,
@@ -35918,7 +36039,11 @@ export class AgentSession {
 			let replyText = "";
 			this.#assertSessionAdmissionOpen();
 			let assistantMessage: AssistantMessage | undefined;
-			for await (const event of streamSimple(model, context, options)) {
+			for await (const event of streamSimple(
+				model,
+				context,
+				withAcpWorkspace(model, options, this.sessionManager),
+			)) {
 				if (event.type === "text_delta") {
 					replyText += event.delta;
 					args.onTextDelta?.(event.delta);
@@ -36123,7 +36248,8 @@ export class AgentSession {
 		};
 		const runAttempt = (context: Context, options: SimpleStreamOptions): Promise<BtwAttemptEnd> => {
 			requestSignal.throwIfAborted();
-			const iterator = streamSimple(scope.model, context, options)[Symbol.asyncIterator]();
+			const scoped = withAcpWorkspace(scope.model, options, this.sessionManager);
+			const iterator = streamSimple(scope.model, context, scoped)[Symbol.asyncIterator]();
 			const consumption = consume(iterator);
 			attempts.push({ iterator, consumption });
 			return awaitEphemeralAbort(consumption, requestSignal);
