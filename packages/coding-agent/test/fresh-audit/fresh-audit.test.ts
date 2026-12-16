@@ -6710,6 +6710,9 @@ describe("fresh-audit publication and sharing", () => {
 		"receipt partial",
 		"receipt missing",
 		"receipt obstructed",
+		"receipt delayed",
+		"oversized intent",
+		"oversized pointer",
 		"receipt malformed",
 		"receipt successor",
 		"receipt entry",
@@ -6765,7 +6768,9 @@ describe("fresh-audit publication and sharing", () => {
 			if (scenario === "receipt successor") record.successorSessionId = "wrong-successor";
 			if (scenario === "receipt entry") record.entry.id = "wrong-entry";
 			if (scenario === "receipt hash") record.detailsSha256 = "0".repeat(64);
-			if (scenario === "receipt obstructed") {
+			if (scenario === "receipt delayed") {
+				await fs.promises.rename(receipt, `${receipt}.saved`);
+			} else if (scenario === "receipt obstructed") {
 				const dir = path.dirname(receipt);
 				await fs.promises.rename(dir, `${dir}.saved`);
 				await Bun.write(dir, "not a receipt directory");
@@ -6790,6 +6795,16 @@ describe("fresh-audit publication and sharing", () => {
 			expect(await live()).toContain("ralplan");
 			expect((await retirement.readRestartCleanupIntents(cwd, sourceId))[0].status).toBe("pending");
 		}
+		const oversized =
+			scenario === "oversized intent"
+				? retirement.restartCleanupIntentPath(cwd, sourceId, intent.seedId)
+				: scenario === "oversized pointer"
+					? path.join(sessionStateDir(cwd, successorId), "fresh-audit-restart-source.json")
+					: undefined;
+		const originalBytes = oversized ? await fs.promises.readFile(oversized, "utf8") : undefined;
+		// JSON whitespace preserves the actual record and its matching receipt.
+		if (oversized)
+			await fs.promises.appendFile(oversized, " ".repeat(scenario === "oversized intent" ? 65536 : 4096));
 		const settings = session.settings;
 		await session.dispose();
 		const manager = await SessionManager.open(
@@ -6799,14 +6814,15 @@ describe("fresh-audit publication and sharing", () => {
 		const opened = await createLifecycleSession(cwd, settings, manager, agentDir);
 		try {
 			await opened.session.workflowGateToolRestoration;
-			const preserved = scenario === "tampered" || scenario === "newer" || scenario.startsWith("receipt ");
+			const unverified = scenario === "tampered" || scenario.startsWith("receipt ") || !!oversized;
+			const preserved = unverified || scenario === "newer";
 			const notices: string[] = [];
 			const stop = opened.session.subscribe(event => {
 				if (event.type === "notice" && event.level === "warning" && event.message.includes("restart receipt"))
 					notices.push(event.message);
 			});
 			stop();
-			expect(notices.length).toBe(scenario.startsWith("receipt ") || scenario === "tampered" ? 1 : 0);
+			expect(notices.length).toBe(unverified ? 1 : 0);
 			expect(JSON.stringify(opened.session.agent.state.messages)).not.toContain(
 				"The restart receipt could not be verified",
 			);
@@ -6821,8 +6837,33 @@ describe("fresh-audit publication and sharing", () => {
 			if (scenario.startsWith("receipt "))
 				expect((await retirement.readRestartCleanupIntents(cwd, sourceId))[0]?.status).toBe("pending");
 			expect((await live()).includes("ralplan")).toBe(preserved);
+			if (oversized && originalBytes) {
+				await fs.promises.writeFile(oversized, originalBytes);
+				await opened.session.prompt("Verify the restored record");
+				expect(await live()).not.toContain("ralplan");
+				expect(opened.session.restartCleanupWarning).toBeUndefined();
+			}
 			if (!preserved)
 				expect((await retirement.readRestartCleanupIntents(cwd, sourceId))[0]?.status).toBe("complete");
+			if (scenario === "receipt delayed") {
+				const received: string[] = [];
+				const unsubscribe = opened.session.subscribe(event => {
+					if (event.type === "notice" && event.source === "restart-cleanup") received.push(event.message);
+				});
+				try {
+					await opened.session.prompt("Check the pending report");
+					expect(received).toEqual(notices);
+					expect(await live()).toContain("ralplan");
+					const receipt = path.join(agentDir, "fresh-audit-restart-seeds", `${intent.seedId}.json`);
+					await fs.promises.rename(`${receipt}.saved`, receipt);
+					await opened.session.prompt("Check the published report");
+					expect(opened.session.restartCleanupWarning).toBeUndefined();
+					expect(received).toEqual(notices);
+					expect(await live()).not.toContain("ralplan");
+				} finally {
+					unsubscribe();
+				}
+			}
 			if (scenario === "receipt obstructed") {
 				const reopened = opened.session;
 				const readIntent = () => retirement.readRestartCleanupIntent(cwd, sourceId, intent.seedId);
@@ -7306,6 +7347,61 @@ describe("fresh-audit publication and sharing", () => {
 			expect(transcript).not.toContain(secret);
 		} finally {
 			await session.dispose();
+		}
+	});
+
+	it.each([
+		"before intent",
+		"before receipt",
+	] as const)("rechecks an already-open source on its next turn: %s", async timing => {
+		await submit();
+		const { session, sessionManager } = ctx;
+		const cwd = sessionManager.getCwd();
+		const sourceId = sessionManager.getSessionId();
+		const file = session.sessionFile!;
+		const agentDir = session.getSessionAgentDir();
+		const audit = await runFreshAudit(session);
+		const started = await runNativeRalplanCommand(["--session-id", sourceId, "Plan exports"], cwd);
+		expect(started.status, started.stderr).toBe(0);
+		const entry = activeEntryPath(cwd, sourceId, "ralplan");
+		const intents = () => retirement.readRestartCleanupIntents(cwd, sourceId);
+		let observer: AgentSession | undefined;
+		const openSource = async () => {
+			const manager = await SessionManager.open(file, SessionManager.managedDestination(cwd, agentDir));
+			observer = (await createLifecycleSession(cwd, session.settings, manager, agentDir)).session;
+			await observer.workflowGateToolRestoration;
+			expect(await intents()).toHaveLength(timing === "before intent" ? 0 : 1);
+			expect(fs.existsSync(entry)).toBe(true);
+		};
+		const prepare = retirement.prepareRestartCleanup;
+		const preparation = vi.spyOn(retirement, "prepareRestartCleanup").mockImplementationOnce(async input => {
+			if (timing === "before intent") await openSource();
+			return prepare(input);
+		});
+		const record = proof.recordRestartSeedProvenance;
+		const publication = vi.spyOn(proof, "recordRestartSeedProvenance").mockImplementationOnce(async (...args) => {
+			if (timing === "before receipt") await openSource();
+			return record(...args);
+		});
+		const cut = vi.spyOn(retirement, "completeRestartCleanup").mockRejectedValueOnce(new Error("cut after receipt"));
+		try {
+			const result = await sdkModule.restartFromAuditArtifact(session, audit.artifact);
+			expect(result?.previousSessionId).toBe(sourceId);
+			expect(cut).toHaveBeenCalledTimes(1);
+			cut.mockRestore();
+			if (!observer) throw new Error("Source session did not open");
+			expect((await intents())[0]?.status).toBe("pending");
+			expect(fs.existsSync(entry)).toBe(true);
+			const successor = await sessionFileText(session.sessionFile);
+			await observer.prompt("Verify the result");
+			expect(fs.existsSync(entry)).toBe(false);
+			expect((await Bun.file(modeStatePath(cwd, sourceId, "ralplan")).json()).active).toBe(false);
+			expect(await sessionFileText(session.sessionFile)).toBe(successor);
+		} finally {
+			preparation.mockRestore();
+			publication.mockRestore();
+			cut.mockRestore();
+			await observer?.dispose();
 		}
 	});
 

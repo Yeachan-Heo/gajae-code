@@ -8340,7 +8340,7 @@ export class AgentSession {
 				}
 				try {
 					this.#registerWorkflowGateAskTool();
-					Promise.resolve(this.#recoverRestartCleanupOnce())
+					Promise.resolve(this.#checkRestartCleanup())
 						.then(() => this.#attachAskToolIfWorkflowActive())
 						.then(resolve, reject);
 				} catch (error) {
@@ -9740,15 +9740,15 @@ export class AgentSession {
 	 * a current session whose claim was not taken (another process held it, or the lock timed out or
 	 * failed) is claimed again, with backoff. Under enforce, a turn on a session another process now
 	 * holds is refused with its `SessionHeldError`, and the holder keeps the session; a lock that times
-	 * out again lets this one turn run unclaimed, with a notice. A writable open not already checked
-	 * can recover restart cleanup here. Otherwise this does not add an await for a settled claim.
+	 * out again lets this one turn run unclaimed, with a notice. A writable session can acquire
+	 * new cleanup work or a verified receipt after opening, so check again before admission.
 	 */
 	#sessionTurnAdmissionGate(): Promise<void> | undefined {
 		const manager = this.sessionManager;
 		const generation = manager.getSessionIdentityGeneration();
 		const recover = () => {
 			if (this.sessionManager !== manager || manager.getSessionIdentityGeneration() !== generation) return;
-			return this.#recoverRestartCleanupOnce()?.then(async () => {
+			return this.#checkRestartCleanup("turn")?.then(async () => {
 				if (this.sessionManager !== manager || manager.getSessionIdentityGeneration() !== generation) return;
 				this.#assertTranscriptAcceptsTurn();
 				await this.#attachAskToolIfWorkflowActive();
@@ -17870,7 +17870,7 @@ export class AgentSession {
 		await this.sessionManager.promoteRecoveryHydrationAfterOwnershipReadyFence(context, fence);
 		this.#recoveryHydrationContext = undefined;
 		this.#memoryGuardClaimsLease = undefined;
-		const cleanup = this.#recoverRestartCleanupOnce();
+		const cleanup = this.#checkRestartCleanup();
 		if (cleanup) {
 			await cleanup;
 			await this.#attachAskToolIfWorkflowActive();
@@ -18693,12 +18693,12 @@ export class AgentSession {
 		}
 	}
 
-	/** Check once per open, joining any in-flight check for the same transcript. */
-	#recoverRestartCleanupOnce(committedOpen = false): Promise<void> | undefined {
+	/** Open hooks share a check. Turn admission must see receipts published after that check began. */
+	#checkRestartCleanup(reason: "open" | "switch" | "turn" = "open"): Promise<void> | undefined {
 		const manager = this.sessionManager;
 		const transition = this.#sessionTransitionCompletion;
 		const predecessor = this.#restartCleanupCheckedOpen;
-		if (committedOpen && predecessor && predecessor.transition !== transition) {
+		if (reason === "switch" && predecessor && predecessor.transition !== transition) {
 			// Same-file reloads can preserve manager identity. Do not replay the prior open's notice.
 			this.#restartCleanupCheckedOpen = undefined;
 		}
@@ -18718,7 +18718,8 @@ export class AgentSession {
 		)
 			return;
 		const checked = this.#restartCleanupCheckedOpen;
-		if (checked && matchesFreshAuditTransitionIdentity(manager, checked.identity)) return checked.pending;
+		const sameOpen = checked && matchesFreshAuditTransitionIdentity(manager, checked.identity) ? checked : undefined;
+		if (sameOpen && reason !== "turn") return sameOpen.pending;
 		// A new manager has a pathname before its transcript is written. It is not a reopen.
 		if (manager.getTranscriptFileBytes() === 0) return;
 		try {
@@ -18747,7 +18748,7 @@ export class AgentSession {
 			if (this.#restartCleanupCheckedOpen?.pending === pending) this.#restartCleanupCheckedOpen.pending = undefined;
 			work.release();
 		});
-		this.#restartCleanupCheckedOpen = { identity, transition, pending };
+		this.#restartCleanupCheckedOpen = { identity, transition, pending, warning: sameOpen?.warning };
 		return pending;
 	}
 
@@ -18783,21 +18784,27 @@ export class AgentSession {
 			}
 		};
 		try {
+			let unverified = false;
 			const recoveries = await recoverRestartCleanup(cwd, sessionId, {
 				agentDir: this.getSessionAgentDir(),
 				assertCurrent,
 				onUnverified: () => {
 					assertCurrent();
+					unverified = true;
 					const warning =
 						"The restart receipt could not be verified. No workflows were retired by this recovery. Inspect both sessions before retrying.";
 					const open = this.#restartCleanupCheckedOpen;
-					if (open && matchesFreshAuditTransitionIdentity(manager, open.identity)) open.warning = warning;
+					if (!open || !matchesFreshAuditTransitionIdentity(manager, open.identity) || open.warning) return;
+					open.warning = warning;
 					this.emitNotice("warning", warning, "restart-cleanup");
 				},
 				onUnresolved: intent => deliverWarning(intent.seedId),
 			});
 			if (recoveries.some(recovery => recovery.status === "failed")) {
-				logger.warn("Failed to recover a pending restart-from-audit cleanup; the next open retries it");
+				logger.warn("Failed to recover a pending restart-from-audit cleanup; the next turn or open retries it");
+			} else if (!unverified && this.#restartCleanupCheckedOpen?.warning) {
+				assertCurrent();
+				this.#restartCleanupCheckedOpen.warning = undefined;
 			}
 		} catch {
 			logger.warn("Failed to recover pending restart-from-audit cleanup");
@@ -37609,7 +37616,7 @@ export class AgentSession {
 				this.#commitSessionTransition();
 				// Exact audit rollback verifies an unchanged source. Only ordinary opens recover
 				// here, after the switch and its host handshake have committed.
-				const cleanup = !auditRecovery && this.#recoverRestartCleanupOnce(true);
+				const cleanup = !auditRecovery && this.#checkRestartCleanup("switch");
 				if (cleanup) {
 					await cleanup;
 					await this.#attachAskToolIfWorkflowActive();
