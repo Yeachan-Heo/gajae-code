@@ -5001,13 +5001,15 @@ export class AgentSession {
 	/** In-process observers of awaited results entering the yield queue; one wrapper per subscription. */
 	readonly #queuedAwaitedResultListeners = new Set<{ listener: () => void }>();
 	#queuedAwaitedResultNoticeScheduled = false;
-	#queuedAwaitedEntries = new WeakMap<object, { manager: SessionManager; generation: number }>();
+	#queuedAwaitedEntries = new WeakMap<object, { manager: SessionManager; id: string; file: string | undefined }>();
+	#queuedAwaitedToken = 0;
 	readonly #isQueuedAwaitedEntry = (entry: unknown): boolean => {
 		if (!entry || typeof entry !== "object") return false;
 		const owner = this.#queuedAwaitedEntries.get(entry);
 		return (
 			owner?.manager === this.sessionManager &&
-			owner.generation === this.sessionManager.getSessionIdentityGeneration()
+			owner.id === this.sessionManager.getSessionId() &&
+			owner.file === this.sessionManager.getSessionFile()
 		);
 	};
 	/** Awaited result batches taken out of the queue and not yet accepted or refused: a queue drop cannot reach them. */
@@ -9138,7 +9140,7 @@ export class AgentSession {
 	 * retirement advances the generation, so a stale value never matches again.
 	 */
 	get queuedAwaitedResultGeneration(): number | undefined {
-		return !this.#isDisposed && this.yieldQueue.hasQueuedAwaitedResult() ? this.#awaitedResultGeneration : undefined;
+		return !this.#isDisposed && this.yieldQueue.hasQueuedAwaitedResult() ? this.#queuedAwaitedToken : undefined;
 	}
 
 	/**
@@ -9286,10 +9288,11 @@ export class AgentSession {
 
 	async #deliverAwaitedJobs(): Promise<void> {
 		// Formatting may straddle adoption. The manager exposes a committed successor before
-		// asynchronous retirement finishes, and a cancelled transition keeps the original generation.
+		// asynchronous retirement finishes. A rollback restores the original id and file.
 		const ownerIdentity = {
 			manager: this.sessionManager,
-			generation: this.sessionManager.getSessionIdentityGeneration(),
+			id: this.sessionManager.getSessionId(),
+			file: this.sessionManager.getSessionFile(),
 		};
 		const delivered = await this.#awaitedJobs.deliver(async (jobs, isCurrent) => {
 			const endpointId = this.#ownedAsyncJobManager && AsyncJobManager.endpointIdOf(this.#ownedAsyncJobManager);
@@ -9331,6 +9334,7 @@ export class AgentSession {
 			);
 			if (!isCurrent() || this.#isDisposed) return;
 			this.#awaitedResultGeneration++;
+			this.#queuedAwaitedToken++;
 			this.#awaitedResultPending = true;
 			for (const entry of entries) {
 				this.#ownedAsyncJobManager?.retainDeliveryClaim(entry.job);
@@ -29452,6 +29456,7 @@ export class AgentSession {
 			const previousSessionFile = this.sessionFile;
 			await this.sessionManager.flush();
 			const rollbackSessionState = await this.sessionManager.captureRollbackState();
+			const rollbackIdentity = this.sessionManager.getSessionIdentityGeneration();
 			const rollbackSessionAgentModels = this.getSessionAgentModelOverrideState();
 			let retiredSessionAgentModelRevision: number | undefined;
 			const rollbackAgentMessages = [...this.agent.state.messages];
@@ -29617,6 +29622,10 @@ export class AgentSession {
 					this.sessionManager.getSessionFile() !== rollbackSessionState.sessionFile
 				) {
 					revokeExactMcpControls(this);
+				} else if (this.sessionManager.getSessionIdentityGeneration() !== rollbackIdentity) {
+					// Reissue the observation token without changing the delivery epoch.
+					this.#queuedAwaitedToken++;
+					this.#scheduleQueuedAwaitedResultNotice();
 				}
 				if (
 					retiredSessionAgentModelRevision !== undefined &&

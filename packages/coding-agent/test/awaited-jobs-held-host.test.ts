@@ -1,5 +1,6 @@
 import { expect, test, vi } from "bun:test";
 import * as path from "node:path";
+import * as compactionModule from "@gajae-code/agent-core/compaction";
 import { AwaitedJobs } from "../src/async/awaited-jobs";
 import { runPrintMode } from "../src/modes/print-mode";
 import { type SessionReclaim, sessionClaimSetOf } from "../src/session/internal/session-claim-set";
@@ -235,11 +236,46 @@ test("ordinary awaited delivery publishes its queued generation once and clears 
 	}
 });
 
+test("failed handoff after adoption republishes only the restored writer's queued result", async () => {
+	const h = await awaitedJobSession();
+	const manager = h.session.sessionManager;
+	const previous = manager.getSessionId();
+	const generate = vi.spyOn(compactionModule, "generateHandoff").mockResolvedValue("Continue the fixture");
+	const commit = manager.commitPreparedNewSession.bind(manager);
+	const seen: (number | undefined)[] = [];
+	const adopted: (number | undefined)[] = [];
+	const spy = vi.spyOn(manager, "commitPreparedNewSession").mockImplementationOnce(prepared => {
+		commit(prepared);
+		adopted.push(h.session.queuedAwaitedResultGeneration);
+		throw new Error("post-adoption failure");
+	});
+	try {
+		await h.session.prompt("launch");
+		const queued = Promise.withResolvers<void>();
+		h.session.onQueuedAwaitedResult(() => {
+			seen.push(h.session.queuedAwaitedResultGeneration);
+			queued.resolve();
+		});
+		h.complete();
+		await queued.promise;
+		await expect(h.session.handoff()).rejects.toThrow("post-adoption failure");
+		expect(adopted).toEqual([undefined]);
+		expect(manager.getSessionId()).toBe(previous);
+		expect(seen).toHaveLength(2);
+		expect(seen[1]).not.toBe(seen[0]);
+		expect(h.session.queuedAwaitedResultGeneration).toBe(seen[1]);
+		await h.session.abort();
+		expect(h.session.queuedAwaitedResultGeneration).toBeUndefined();
+	} finally {
+		spy.mockRestore();
+		generate.mockRestore();
+		await h.dispose();
+	}
+}, 10_000);
+
 test("a committed successor cannot observe a predecessor batch while retirement is pending", async () => {
 	const h = await awaitedJobSession();
 	const manager = h.session.sessionManager;
-	const identity = manager.getSessionIdentityGeneration();
-	const generation = vi.spyOn(manager, "getSessionIdentityGeneration").mockReturnValue(identity);
 	try {
 		await h.session.prompt("launch");
 		const queued = Promise.withResolvers<void>();
@@ -248,15 +284,9 @@ test("a committed successor cannot observe a predecessor batch while retirement 
 		await queued.promise;
 		const batch = h.session.queuedAwaitedResultGeneration;
 		expect(batch).toBeTypeOf("number");
-		// Simulate the manager's publication boundary without draining the old yield queue.
-		generation.mockReturnValue(identity + 1);
-		expect(h.session.yieldQueue.has("async-result")).toBe(true);
-		expect(h.session.queuedAwaitedResultGeneration).toBeUndefined();
-		generation.mockReturnValue(identity);
-		expect(h.session.queuedAwaitedResultGeneration).toBe(batch);
 		const successor = SessionManager.inMemory(manager.getCwd());
 		try {
-			generation.mockReturnValue(successor.getSessionIdentityGeneration());
+			vi.spyOn(successor, "getSessionId").mockReturnValue(manager.getSessionId());
 			h.session.sessionManager = successor;
 			expect(h.session.queuedAwaitedResultGeneration).toBeUndefined();
 		} finally {
@@ -264,7 +294,6 @@ test("a committed successor cannot observe a predecessor batch while retirement 
 			await successor.close();
 		}
 	} finally {
-		generation.mockRestore();
 		await h.dispose();
 	}
 }, 10_000);
