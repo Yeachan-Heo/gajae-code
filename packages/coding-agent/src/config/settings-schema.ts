@@ -2320,6 +2320,17 @@ export const SETTINGS_SCHEMA = {
 
 	"compaction.remoteEndpoint": { type: "string", default: undefined },
 
+	"compaction.remoteEndpointMaxTokens": {
+		type: "boolean",
+		default: false,
+		ui: {
+			tab: "context",
+			label: "Remote Compaction Output Cap",
+			description:
+				"Send maxTokens to the configured remote endpoint. Enable only for endpoints that accept it; legacy endpoints reject unknown fields.",
+		},
+	},
+
 	// Below-threshold maintenance pruning (Finding 13). Internal/measurement-only:
 	// keep the runtime setting for targeted experiments, but do not expose it in
 	// settings UI. Live layofflabs/gpt-5.5 medium evidence on 2026-07-07 showed no
@@ -4808,6 +4819,7 @@ export interface CompactionSettings {
 	autoContinue: boolean;
 	remoteEnabled: boolean;
 	remoteEndpoint: string | undefined;
+	remoteEndpointMaxTokens: boolean;
 	maintenancePruningEnabled: boolean;
 	maintenancePruningMinSavingsTokens: number;
 	idleEnabled: boolean;
