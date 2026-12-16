@@ -1122,7 +1122,13 @@ function boundTextToTokens(text: string, inputBudgetTokens: number, what: string
 }
 
 /** The `User language:` line a summary records; the update prompt preserves it. */
-const RECORDED_USER_LANGUAGE_LINE = /^[ \t]*(?:[-*][ \t]+)?[*_]*User language[*_]*:.*$/gim;
+const RECORDED_USER_LANGUAGE_LINE = /^[ \t]*(?:[-*][ \t]+)?[*_]*User language[*_]*:(.*)$/gim;
+
+/**
+ * The turn-prefix prompt tells the model to write this when a prefix has no user-authored message, so it
+ * records the absence of language evidence rather than a language. Never let it override an earlier value.
+ */
+const RECORDED_USER_LANGUAGE_PLACEHOLDER = /^[\s"'`“”‘’*_]*not\s+shown\s+here[\s"'`“”‘’*_.!]*$/i;
 
 /**
  * Legacy split-turn summaries recorded the preference as a `## User Language` section with its value on a
@@ -1141,12 +1147,22 @@ interface RecordedUserLanguage {
 function findRecordedUserLanguage(summary: string): RecordedUserLanguage | undefined {
 	let last: RecordedUserLanguage | undefined;
 	for (const match of summary.matchAll(RECORDED_USER_LANGUAGE_LINE)) {
+		const value = match[1].trim();
+		if (!value || RECORDED_USER_LANGUAGE_PLACEHOLDER.test(value)) continue;
 		const line = match[0].trim();
 		last = { index: match.index ?? 0, line, needle: line };
 	}
 	for (const match of summary.matchAll(RECORDED_LEGACY_USER_LANGUAGE_SECTION)) {
 		const value = match[1].trim();
-		if (!value || value.startsWith("#") || /^-{3,}$/.test(value) || /^\*\*Turn Context\b/.test(value)) continue;
+		if (
+			!value ||
+			value.startsWith("#") ||
+			/^-{3,}$/.test(value) ||
+			/^\*\*Turn Context\b/.test(value) ||
+			RECORDED_USER_LANGUAGE_PLACEHOLDER.test(value)
+		) {
+			continue;
+		}
 		const index = match.index ?? 0;
 		if (last && last.index > index) continue;
 		last = {

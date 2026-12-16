@@ -253,6 +253,48 @@ describe("compaction summaries record the user's language", () => {
 		expect(result.summary).toBe(folded);
 	});
 
+	it("ignores a later Not shown here placeholder when keeping an earlier language bullet", async () => {
+		const folded = "## Goal\nFix the build\n\n## Constraints & Preferences\n- User language: Korean";
+		const captured = spyCompleteSimple(folded);
+		// Base split-turn compaction stacked the prefix summary after the history summary. An
+		// assistant-only prefix wrote `Not shown here`, which must not override the earlier bullet.
+		const previousSummary = [
+			"## Goal\nFix the build",
+			"p".repeat(40_000),
+			"## Constraints & Preferences\n- User language: Korean",
+			"q".repeat(40_000),
+			"---",
+			"**Turn Context (split turn):**",
+			"## Original Request\n\nFix the build",
+			"## User Language\n\nNot shown here",
+		].join("\n\n");
+		const result = await compact(
+			{
+				firstKeptEntryId: "kept-1",
+				messagesToSummarize: [],
+				// Assistant-only prefix: the earlier bullet is the only genuine language record.
+				turnPrefixMessages: [makeAssistantMessage("Running the test suite now.")],
+				recentMessages: [],
+				isSplitTurn: true,
+				tokensBefore: 10,
+				previousSummary,
+				fileOps: createFileOps(),
+				settings: { ...DEFAULT_COMPACTION_SETTINGS, remoteEnabled: false },
+				tokenCorrection: { ratio: 1, keepRecentTokensCorrected: 1 },
+			},
+			{ ...MODEL, contextWindow: 16_384 },
+			"test-key",
+		);
+
+		expect(captured).toHaveLength(1);
+		const prompt = promptText(captured[0]);
+		expect(prompt).toContain("characters of the previous summary elided");
+		expect(prompt).toContain("- User language: Korean");
+		expect(prompt).not.toContain("- User language: Not shown here");
+		expect(prompt).toContain("[Assistant]: Running the test suite now.");
+		expect(result.summary).toBe(folded);
+	});
+
 	it("keeps one bounded summary when every turn after a compaction is split again", async () => {
 		const timestamp = "2026-06-12T00:00:00.000Z";
 		const messageEntry = (id: string, message: AgentMessage): SessionMessageEntry =>
