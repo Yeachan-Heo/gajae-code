@@ -254,7 +254,7 @@ test("clear retains one extension runner, refreshes UI ownership and reports one
 			),
 		"initial extension startup",
 	);
-	await call("command.run", { sessionId, text: "/clear" });
+	await call("command.run", { sessionId, text: "/clear", confirm: true });
 	const successor = await call<DesktopSession>("session.select", { sessionId });
 	expect(successor.controlGeneration).not.toBe(session.controlGeneration);
 	const control = await readFixtureGateControl(layout);
@@ -1781,7 +1781,7 @@ test("real side chat keeps main execution independent, freezes context and retir
 		() => fixture.snapshot().requests.length === 6 && fixture.snapshot().requests[5]?.state === "held",
 		"side clear owner",
 	);
-	await call("command.run", { sessionId, text: "/clear" });
+	await call("command.run", { sessionId, text: "/clear", confirm: true });
 	await waitFor(() => fixture.snapshot().requests[5]?.state === "aborted", "clear side HTTP cancellation");
 	const cleared = await call<DesktopSession>("session.select", { sessionId });
 	expect(cleared.controlGeneration).not.toBe(session.controlGeneration);

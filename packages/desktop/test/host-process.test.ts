@@ -300,7 +300,7 @@ for (const isolated of [true, false]) {
 			const beforeClear = (await host.request<DesktopSnapshot>("bootstrap")).sessions.find(
 				item => item.id === session.id,
 			)!;
-			await host.request("command.run", { sessionId: session.id, text: "/clear" });
+			await host.request("command.run", { sessionId: session.id, text: "/clear", confirm: true });
 			const afterClear = (await host.request<DesktopSnapshot>("bootstrap")).sessions.find(
 				item => item.id === session.id,
 			)!;
