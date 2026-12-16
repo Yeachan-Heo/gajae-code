@@ -439,6 +439,163 @@ process.stdout.write(JSON.stringify(captured ?? null));
 	});
 });
 
+describe.skipIf(process.platform !== "linux")("live tmux server executable provenance", () => {
+	const SESSIONS = path.join(import.meta.dir, "..", "src", "gjc-runtime", "tmux-sessions.ts");
+	const DETECT = path.join(import.meta.dir, "..", "src", "gjc-runtime", "psmux-detect.ts");
+	const LINUX_PROC = path.join(import.meta.dir, "..", "src", "gjc-runtime", "linux-proc.ts");
+
+	interface ScenarioResult {
+		planned?: string[];
+		socketKey?: string;
+		executeCalled: boolean;
+		error?: string;
+		calls: Array<{ argv: string[]; path: string | null }>;
+	}
+
+	async function runScenario(options: {
+		shellPath?: string | "trusted";
+		createPath?: string | "project";
+		livePath: string | "legacy";
+		probe: "safe" | "absent" | "changed";
+	}): Promise<ScenarioResult & { trustedBin: string; projectBin: string; legacyBin: string; scriptPath: string }> {
+		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-live-path-")));
+		roots.push(root);
+		const trustedBin = path.join(root, "trusted-bin");
+		const projectBin = path.join(root, "project-bin");
+		const legacyBin = path.join(root, "legacy-bin");
+		for (const dir of [trustedBin, projectBin, legacyBin]) await fs.mkdir(dir);
+		for (const dir of [trustedBin, projectBin, legacyBin]) {
+			await fs.writeFile(path.join(dir, "tmux"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+		}
+		await fs.writeFile(path.join(projectBin, "gjc"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+		await fs.writeFile(path.join(legacyBin, "gjc"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+		await fs.writeFile(path.join(root, ".env"), dotenv({ PATH: projectBin, TMUX_TMPDIR: root }));
+		const scriptPath = path.join(root, "session-create.ts");
+		const livePath = options.livePath === "legacy" ? legacyBin : options.livePath;
+		const createPath = options.createPath === "project" ? projectBin : options.createPath;
+		await Bun.write(
+			scriptPath,
+			`
+import * as path from "node:path";
+import { readLinuxProcStartTimeSync } from ${JSON.stringify(LINUX_PROC)};
+import { __setBinaryResolverForTests, __setExecutableIdentityResolverForTests } from ${JSON.stringify(DETECT)};
+import { __setCreateOwnerIsolationForTests, createGjcTmuxSession } from ${JSON.stringify(SESSIONS)};
+const calls = [];
+Bun.spawnSync = ((raw, opts) => {
+  const argv = Array.isArray(raw) ? raw : (raw && raw.cmd) || [];
+  const env = (opts && opts.env) || {};
+  const pathKey = Object.keys(env).find(name => name.toUpperCase() === "PATH");
+  calls.push({ argv, path: pathKey ? env[pathKey] : null });
+  if (argv.includes("show-environment")) {
+    return { exitCode: 0, stdout: Buffer.from(process.pid + "\\nPATH=${livePath}\\n"), stderr: Buffer.from("") };
+  }
+  return { exitCode: 0, stdout: Buffer.from(""), stderr: Buffer.from("") };
+});
+__setBinaryResolverForTests(candidate => (candidate === "tmux" ? "/usr/bin/tmux" : null));
+__setExecutableIdentityResolverForTests(executablePath => "identity:" + executablePath);
+const startTime = readLinuxProcStartTimeSync(process.pid) || "1";
+let planned;
+let socketKey;
+let executeCalled = false;
+let errorMessage;
+__setCreateOwnerIsolationForTests({
+  probe: {
+    readCallerCgroup: () => "0::/user.slice/user-1000.slice/user@1000.service/gjc.scope\\n",
+    probeServer: key => {
+      socketKey = key;
+      if (${JSON.stringify(options.probe)} === "absent") return { state: "absent" };
+      const changed = ${JSON.stringify(options.probe)} === "changed";
+      return {
+        state: "safe",
+        pid: changed ? process.pid + 1 : process.pid,
+        startTime: changed ? startTime + "-changed" : startTime,
+        cgroup: { classification: "safe" },
+      };
+    },
+  },
+  execute: (plan, deps) => {
+    executeCalled = true;
+    if (plan.ok) {
+      planned = plan.execution.argv;
+      deps.spawn(plan.execution.argv);
+    }
+    return { ok: false, code: "scope_unavailable", diagnostic: "test-stop" };
+  },
+});
+try {
+  createGjcTmuxSession({
+    ...process.env,
+    ${createPath ? `PATH: ${JSON.stringify(createPath)},` : ""}
+    GJC_PSMUX_DETECTION: "off",
+    GJC_TMUX_COMMAND: "tmux",
+    GJC_TMUX_SESSION: "live-path-session",
+    GJC_COORDINATOR_SESSION_ID: "live-path-session",
+    GJC_COORDINATOR_SESSION_STATE_FILE: ${JSON.stringify(path.join(root, "state.json"))},
+  }, { platform: "linux" });
+} catch (error) {
+  errorMessage = error instanceof Error ? error.message : String(error);
+}
+process.stdout.write(JSON.stringify({ planned, socketKey, executeCalled, error: errorMessage, calls }));
+`,
+		);
+		const spawnEnv: Env = { HOME: root };
+		const shellPath = options.shellPath === "trusted" ? trustedBin : options.shellPath;
+		if (shellPath !== undefined) spawnEnv.PATH = shellPath;
+		const proc = Bun.spawnSync([process.execPath, scriptPath], { cwd: root, env: spawnEnv });
+		if (proc.exitCode !== 0) throw new Error(proc.stderr.toString());
+		return {
+			...(JSON.parse(proc.stdout.toString()) as ScenarioResult),
+			trustedBin,
+			projectBin,
+			legacyBin,
+			scriptPath,
+		};
+	}
+
+	it("does not use a live legacy server PATH for tmux or the pane gjc", async () => {
+		const scenario = await runScenario({
+			shellPath: "trusted",
+			createPath: "project",
+			livePath: "legacy",
+			probe: "safe",
+		});
+		const trustedTmux = path.join(scenario.trustedBin, "tmux");
+		expect(scenario.error).toContain("test-stop");
+		expect(scenario.planned?.[0]).toBe(trustedTmux);
+		expect(scenario.socketKey).toBe(trustedTmux);
+		const createCall = scenario.calls.find(call => call.argv.includes("new-session"));
+		expect(createCall?.argv[0]).toBe(trustedTmux);
+		expect(createCall?.path).toBe(scenario.trustedBin);
+		expect(scenario.planned?.at(-1)).not.toContain(scenario.legacyBin);
+		expect(scenario.planned?.at(-1)).not.toContain(scenario.projectBin);
+		expect(scenario.planned?.at(-1)).toContain(scenario.scriptPath);
+	});
+
+	it("keeps the probe and creation on the same unresolved command without a trusted PATH", async () => {
+		const scenario = await runScenario({ livePath: "legacy", probe: "safe" });
+		expect(scenario.planned?.[0]).toBe("tmux");
+		expect(scenario.socketKey).toBe("tmux");
+		const createCall = scenario.calls.find(call => call.argv.includes("new-session"));
+		expect(createCall?.argv[0]).toBe("tmux");
+		expect(createCall?.path).toBeNull();
+		expect(scenario.planned?.at(-1)).not.toContain(scenario.legacyBin);
+		expect(scenario.planned?.at(-1)).not.toContain(scenario.projectBin);
+	});
+
+	it("fails closed instead of seeding a replacement server after the observed server disappears", async () => {
+		const scenario = await runScenario({ shellPath: "/usr/bin:/bin", livePath: "legacy", probe: "absent" });
+		expect(scenario.error).toContain("gjc_tmux_owner_isolation_server_race:observed_server_disappeared");
+		expect(scenario.executeCalled).toBe(false);
+		expect(scenario.calls.some(call => call.argv.includes("new-session"))).toBe(false);
+	});
+
+	it("fails closed when the observed server identity changes before preflight", async () => {
+		const scenario = await runScenario({ shellPath: "/usr/bin:/bin", livePath: "legacy", probe: "changed" });
+		expect(scenario.error).toContain("gjc_tmux_owner_isolation_server_race:observed_server_changed");
+		expect(scenario.executeCalled).toBe(false);
+	});
+});
+
 // A Linux launch first needs a cgroup that is proven safe, which a test runner may not have.
 const tmuxCanStart =
 	process.platform === "darwin" ||

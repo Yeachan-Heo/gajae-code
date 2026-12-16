@@ -186,11 +186,56 @@ export function tmuxPaneGjcExecutable(
 	server: NodeJS.ProcessEnv,
 	platform: NodeJS.Platform,
 	cwd: string,
+	options: { requireAbsolute?: boolean } = {},
 ): string[] {
 	const resolved = tmuxLaunchExecutable("gjc", env, server);
 	if (path.isAbsolute(resolved) || (platform === "win32" && path.win32.isAbsolute(resolved))) return [resolved];
-	if (!tmuxPathValue(env, platform)?.trim()) return [resolved];
+	if (!options.requireAbsolute && !tmuxPathValue(env, platform)?.trim()) return [resolved];
 	return currentGjcInvocation(platform, cwd) ?? [resolved];
+}
+
+/**
+ * Resolve an executable from the launching shell's exported PATH or an explicit absolute pin.
+ * A project-loaded PATH and a live server's saved PATH are never executable-search authority.
+ */
+export function tmuxTrustedExecutable(
+	command: string,
+	env: NodeJS.ProcessEnv,
+	platform: NodeJS.Platform = process.platform,
+): string {
+	if (path.isAbsolute(command) || (platform === "win32" && path.win32.isAbsolute(command))) return command;
+	if (!tmuxPathValue(env, platform)?.trim()) return command;
+	const exportedPath = exportedEnvValue("PATH")?.trim();
+	if (!exportedPath) return command;
+	return Bun.which(command, { PATH: exportedPath }) ?? command;
+}
+
+/**
+ * The environment for a tmux client executable: every other value stays, but PATH is the
+ * launching shell's verified exported PATH (or absent), never a project-loaded PATH.
+ */
+export function tmuxClientEnvironment(
+	env: NodeJS.ProcessEnv,
+	platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+	const exportedPath = exportedEnvValue("PATH");
+	const trustedPath =
+		typeof exportedPath === "string"
+			? exportedPath.trim()
+				? exportedPath
+				: undefined
+			: exportedPath === undefined
+				? undefined
+				: tmuxPathValue(tmuxServerEnvironment(env), platform);
+	const next = { ...env };
+	let key = platform === "win32" ? "Path" : "PATH";
+	for (const name of Object.keys(next)) {
+		if ((platform === "win32" ? name.toUpperCase() : name) !== "PATH") continue;
+		key = name;
+		delete next[name];
+	}
+	if (trustedPath !== undefined) next[key] = trustedPath;
+	return next;
 }
 
 /** Resolve before Bun or the pane shell switches to the server's environment. */

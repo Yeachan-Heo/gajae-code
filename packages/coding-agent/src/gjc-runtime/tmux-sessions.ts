@@ -69,14 +69,15 @@ import {
 	readGjcTmuxProviderAuthoritySync,
 	resolveGjcTmuxCommand,
 	resolveGjcTmuxProviderContext,
+	tmuxClientEnvironment,
 	tmuxClientFlags,
-	tmuxLaunchExecutable,
 	tmuxPaneGjcExecutable,
 	tmuxPaneModeEnvironment,
 	tmuxPathValue,
 	tmuxServerEnvironment,
 	tmuxSocketFlags,
 	tmuxSocketPath,
+	tmuxTrustedExecutable,
 } from "./tmux-common";
 import {
 	captureOwnerGenerationBaselineSync,
@@ -421,6 +422,14 @@ function environmentForProviderAuthority(
 	};
 }
 
+function tmuxIsPsmux(env: NodeJS.ProcessEnv, provisionalAuthority?: ProviderAuthority): boolean {
+	return provisionalAuthority?.binary.isPsmux ?? resolveGjcTmuxBinary({ env }).isPsmux;
+}
+
+function trustedGjcTmuxCommand(env: NodeJS.ProcessEnv, provisionalAuthority?: ProviderAuthority): string {
+	return tmuxTrustedExecutable(provisionalAuthority?.command ?? resolveGjcTmuxCommand(env), env);
+}
+
 function runTmux(
 	args: string[],
 	env: NodeJS.ProcessEnv = process.env,
@@ -429,7 +438,7 @@ function runTmux(
 	const authority = provisionalAuthority ?? psmuxAuthorityFromEnv(env);
 	const binary = resolveGjcTmuxBinary({ env });
 	if (binary.isPsmux && !authority) throw new Error("gjc_tmux_provider_authority_unavailable");
-	const tmuxCommand = authority?.command ?? binary.command;
+	const tmuxCommand = tmuxTrustedExecutable(authority?.command ?? binary.command, env);
 	if (authority)
 		(provisionalAuthority ? assertGjcTmuxStagedMutationAuthoritySync : assertGjcTmuxMutationAuthoritySync)(authority);
 	let result: Bun.SyncSubprocess<"pipe", "pipe">;
@@ -443,7 +452,7 @@ function runTmux(
 			{
 				stdout: "pipe",
 				stderr: "pipe",
-				env,
+				env: tmuxClientEnvironment(env),
 			},
 		);
 	} finally {
@@ -813,48 +822,59 @@ export function statusGjcTmuxSession(sessionName: string, env: NodeJS.ProcessEnv
 	throw new Error(`gjc_tmux_session_not_found:${sessionName}`);
 }
 
-function replaceTmuxPath(
-	env: NodeJS.ProcessEnv,
-	value: string | undefined,
-	platform: NodeJS.Platform,
-): NodeJS.ProcessEnv {
-	const next = { ...env };
-	let key = "PATH";
-	for (const name of Object.keys(next)) {
-		if ((platform === "win32" ? name.toUpperCase() : name) !== "PATH") continue;
-		key = name;
-		delete next[name];
-	}
-	if (value !== undefined) next[key] = value;
-	return next;
+interface LiveTmuxServerObservation {
+	path: string | undefined;
+	identity?: { pid: number; startTime: string };
 }
 
-/** Read the PATH that a live native tmux server saved at startup, not this caller's. */
-function readLiveTmuxServerPath(options: {
+/**
+ * Observe the PATH a live native tmux server saved at startup and its proven identity.
+ * The saved PATH is diagnostic only: it is never executable-search authority or the
+ * environment for a replacement server.
+ */
+function readLiveTmuxServer(options: {
 	tmuxCommand: string;
 	provider: ProviderContext;
 	executionEnv: NodeJS.ProcessEnv;
 	serverEnv: NodeJS.ProcessEnv;
 	platform: NodeJS.Platform;
-}): { live: true; path: string | undefined } | { live: false } {
+}): ({ live: true } & LiveTmuxServerObservation) | { live: false } {
 	if (options.provider.kind !== "native-tmux") return { live: false };
 	try {
-		const executable = tmuxLaunchExecutable(options.tmuxCommand, options.executionEnv, options.serverEnv);
 		const result = Bun.spawnSync(
 			[
-				executable,
+				options.tmuxCommand,
 				...tmuxClientFlags(false, options.executionEnv),
-				...buildTmuxProviderCommand(options.provider, "show-environment", ["-g"]),
+				...buildTmuxProviderCommand(options.provider, "display-message", [
+					"-p",
+					"#{pid}",
+					";",
+					"show-environment",
+					"-g",
+				]),
 			],
-			{ stdout: "pipe", stderr: "pipe", env: options.serverEnv },
+			{
+				stdout: "pipe",
+				stderr: "pipe",
+				env: tmuxClientEnvironment(options.serverEnv, options.platform),
+			},
 		);
 		if (result.exitCode !== 0) return { live: false };
+		const lines = result.stdout.toString().split("\n");
+		const pid = Number(lines[0]?.trim());
+		if (!Number.isSafeInteger(pid) || pid <= 0) return { live: false };
 		const saved: NodeJS.ProcessEnv = {};
-		for (const line of result.stdout.toString().split("\n")) {
+		for (const line of lines.slice(1)) {
 			const separator = line.indexOf("=");
 			if (separator > 0) saved[line.slice(0, separator)] = line.slice(separator + 1);
 		}
-		return { live: true, path: tmuxPathValue(saved, options.platform) };
+		let identity: LiveTmuxServerObservation["identity"];
+		if (options.platform === "linux") {
+			const startTime = readLinuxProcStartTimeSync(pid);
+			if (!startTime) return { live: false };
+			identity = { pid, startTime };
+		}
+		return { live: true, path: tmuxPathValue(saved, options.platform), identity };
 	} catch {
 		return { live: false };
 	}
@@ -870,10 +890,13 @@ export function createGjcTmuxSession(
 	// Reject before provider probes, lifecycle storage, or supervisor allocation.
 	if (launch && platform === "win32") throw new Error("gjc_tmux_managed_launch_platform_unsupported:win32");
 	if (launch && !validManagedLaunchSpec(launch, platform)) throw new Error("gjc_tmux_managed_launch_spec_invalid");
-	const provider = resolveGjcTmuxProviderContext({ env, platform });
-	const tmuxCommand = provider.command;
+	const resolvedProvider = resolveGjcTmuxProviderContext({ env, platform });
 	const cwd = launch?.cwd ?? process.cwd();
 	const identityEnv = tmuxLaunchIdentityEnv(env, cwd);
+	// One trusted executable for every probe, creation, proof, tag, and cleanup step.
+	const tmuxCommand = tmuxTrustedExecutable(resolvedProvider.command, identityEnv, platform);
+	const provider: ProviderContext =
+		tmuxCommand === resolvedProvider.command ? resolvedProvider : { ...resolvedProvider, command: tmuxCommand };
 	const launchEnvironment = launch ? { ...identityEnv, GJC_TMUX_SESSION: launch.childSessionId } : identityEnv;
 	const sessionName = buildGjcTmuxSessionName(launchEnvironment);
 	const sessionId = launch?.childSessionId ?? (identityEnv[GJC_COORDINATOR_SESSION_ID_ENV]?.trim() || sessionName);
@@ -924,32 +947,33 @@ export function createGjcTmuxSession(
 	};
 	const executionEnv = { ...identityEnv, ...managedEnvironment };
 	// A broker has already chosen what its sessions inherit.
-	let serverEnv = launch ? executionEnv : { ...tmuxServerEnvironment(identityEnv), ...managedEnvironment };
-	if (!launch) {
-		// A reused server keeps the environment it started with. This caller's synthesized
-		// server environment can carry a PATH that the live server never saved; using it here
-		// both resolves commands against the wrong path and skips the pane PATH fallback.
-		const live = readLiveTmuxServerPath({
-			tmuxCommand,
-			provider,
-			executionEnv,
-			serverEnv,
-			platform,
-		});
-		if (live.live) serverEnv = replaceTmuxPath(serverEnv, live.path, platform);
-	}
+	const serverEnv = launch ? executionEnv : { ...tmuxServerEnvironment(identityEnv), ...managedEnvironment };
+	const liveServer = launch
+		? ({ live: false } as const)
+		: readLiveTmuxServer({
+				tmuxCommand,
+				provider,
+				executionEnv,
+				serverEnv,
+				platform,
+			});
 	const executionPath = tmuxPathValue(executionEnv, platform);
 	const serverPath = tmuxPathValue(serverEnv, platform);
+	// A live server's saved PATH is diagnostic for this decision only; it never becomes
+	// the client environment or executable-search authority.
+	const paneServerPath = liveServer.live ? liveServer.path : serverPath;
 	// The npm entry point uses /usr/bin/env bun. Its interpreter needs the lookup
 	// path in this pane even though the shared server must not retain it.
-	if (!launch && !serverPath?.trim() && executionPath?.trim()) {
+	if (!launch && !paneServerPath?.trim() && executionPath?.trim()) {
 		childEnvironment.PATH = executionPath;
 	}
 	const shellQuote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
 	const supervisorArgv = options.supervisorArgvForTest ?? managedOwnerSupervisorArgv(platform);
 	const invocation = launch
 		? managedOwnerSupervisorInvocation(supervisorArgv, launch.argv)
-		: tmuxPaneGjcExecutable(executionEnv, serverEnv, platform, cwd);
+		: tmuxPaneGjcExecutable(executionEnv, serverEnv, platform, cwd, {
+				requireAbsolute: liveServer.live && Boolean(liveServer.path?.trim()),
+			});
 	const command =
 		platform === "win32"
 			? buildWindowsPowerShellInnerCommand({
@@ -967,7 +991,7 @@ export function createGjcTmuxSession(
 						.join(" ")} ${invocation.map(shellQuote).join(" ")}`;
 				})();
 	const tmuxArgv = [
-		tmuxLaunchExecutable(tmuxCommand, executionEnv, serverEnv),
+		tmuxCommand,
 		...tmuxClientFlags(provider.kind !== "native-tmux", executionEnv),
 		...buildTmuxProviderCommand(provider, "new-session", [
 			"-d",
@@ -1027,7 +1051,9 @@ export function createGjcTmuxSession(
 		}
 	}
 
-	const probeServer = () => probeTmuxServer(tmuxCommand, executionEnv);
+	const tmuxClientEnv = tmuxClientEnvironment(executionEnv, platform);
+	const spawnEnv = tmuxClientEnvironment(serverEnv, platform);
+	const probeServer = () => probeTmuxServer(tmuxCommand, tmuxClientEnv);
 
 	const testOwnerProbe = createOwnerIsolationTestDependencies?.probe;
 	const ownerProbe: OwnerIsolationProbeSync = {
@@ -1088,6 +1114,17 @@ export function createGjcTmuxSession(
 		ownerProbe,
 	);
 	if (!ownerPlan.ok) throw new Error(`gjc_tmux_owner_isolation_${ownerPlan.code}:${ownerPlan.diagnostic}`);
+	if (liveServer.live) {
+		if (ownerPlan.execution.server_absent_before)
+			throw new Error("gjc_tmux_owner_isolation_server_race:observed_server_disappeared");
+		if (
+			liveServer.identity &&
+			(ownerPlan.execution.mode !== "direct" ||
+				ownerPlan.execution.server_pid !== liveServer.identity.pid ||
+				ownerPlan.execution.server_start_time !== liveServer.identity.startTime)
+		)
+			throw new Error("gjc_tmux_owner_isolation_server_race:observed_server_changed");
+	}
 	persistGjcTmuxProviderAuthoritySync(authority);
 
 	const outcome = (createOwnerIsolationTestDependencies?.execute ?? executeTmuxOwnerIsolationPlanSync)(ownerPlan, {
@@ -1096,12 +1133,12 @@ export function createGjcTmuxSession(
 			assertGjcTmuxStagedMutationAuthoritySync(authority);
 			try {
 				// A scoped plan prepends systemd-run after we resolve tmux itself.
-				const command = tmuxLaunchExecutable(argv[0]!, executionEnv, serverEnv);
+				const command = tmuxTrustedExecutable(argv[0]!, executionEnv, platform);
 				const result = Bun.spawnSync([command, ...argv.slice(1)], {
 					stdout: "pipe",
 					stderr: "pipe",
 					stdin: stdinLine ? Buffer.from(stdinLine) : "ignore",
-					env: serverEnv,
+					env: spawnEnv,
 				});
 				return { exitCode: result.exitCode, stdout: result.stdout.toString(), stderr: result.stderr.toString() };
 			} finally {
@@ -1129,10 +1166,13 @@ export function createGjcTmuxSession(
 	const nativeSessionId = outcome.native_session_id ?? (provider.binary.isPsmux ? sessionName : undefined);
 	if (!nativeSessionId) throw new Error("gjc_tmux_owner_isolation_native_session_identity_unavailable");
 	const psmuxIncarnation = provider.binary.isPsmux ? crypto.randomUUID() : undefined;
-	const server = requireSafeTmuxServerForMutation(tmuxCommand, executionEnv);
+	const server = requireSafeTmuxServerForMutation(tmuxCommand, executionEnv, provider.binary.isPsmux);
 	if (server.pid !== outcome.server_pid || server.startTime !== outcome.server_start_time)
 		throw new Error("gjc_tmux_owner_changed_after_create");
-	if (!provider.binary.isPsmux && !isNativeTmuxSessionBoundToName(nativeSessionId, sessionName, executionEnv))
+	if (
+		!provider.binary.isPsmux &&
+		!isNativeTmuxSessionBoundToName(nativeSessionId, sessionName, executionEnv, authority)
+	)
 		throw new Error("gjc_tmux_owner_changed_after_create");
 
 	const createdMetadata = {
@@ -1175,10 +1215,10 @@ export function createGjcTmuxSession(
 			reprovenIdentity.psmuxIncarnation !== psmuxIncarnation
 		)
 			throw new Error("gjc_tmux_owner_changed_after_create");
-		const firstServer = requireSafeTmuxServerForMutation(tmuxCommand, executionEnv);
+		const firstServer = requireSafeTmuxServerForMutation(tmuxCommand, executionEnv, provider.binary.isPsmux);
 		if (firstServer.pid !== outcome.server_pid || firstServer.startTime !== outcome.server_start_time)
 			throw new Error("gjc_tmux_owner_changed_after_create");
-		const finalServer = requireSafeTmuxServerForMutation(tmuxCommand, executionEnv);
+		const finalServer = requireSafeTmuxServerForMutation(tmuxCommand, executionEnv, provider.binary.isPsmux);
 		if (finalServer.pid !== firstServer.pid || finalServer.startTime !== firstServer.startTime)
 			throw new Error("gjc_tmux_owner_changed_after_create");
 		replaceOwnerGenerationSync(stateDir, sessionId, generation, baseline);
@@ -1212,8 +1252,8 @@ function cleanupCreatedManagedGjcTmuxSession(
 	const nativeSessionId = proof?.nativeSessionId ?? session.nativeSessionId;
 	if (!nativeSessionId || !session.ownerGeneration)
 		throw new Error(`gjc_tmux_managed_launch_cleanup_identity_unavailable:${session.name}`);
-	const tmuxCommand = session.providerAuthority?.command ?? resolveGjcTmuxCommand(sessionEnv);
-	const server = requireSafeTmuxServerForMutation(tmuxCommand, sessionEnv);
+	const tmuxCommand = trustedGjcTmuxCommand(sessionEnv, session.providerAuthority);
+	const server = requireSafeTmuxServerForMutation(tmuxCommand, sessionEnv, session.providerAuthority?.binary.isPsmux);
 	if (proof && (server.pid !== proof.serverPid || server.startTime !== proof.serverStartTime))
 		throw new Error("gjc_tmux_cleanup_target_changed");
 	cleanupExactCreatedTmuxSession(
@@ -1466,7 +1506,7 @@ function cleanupExactCreatedTmuxSession(
 	expectedOwnerGeneration?: string,
 	expectedPsmuxIncarnation?: string,
 ): void {
-	const server = requireSafeTmuxServerForMutation(tmuxCommand, env);
+	const server = requireSafeTmuxServerForMutation(tmuxCommand, env, provisionalAuthority?.binary.isPsmux);
 	if (server.pid !== expectedPid || server.startTime !== expectedStartTime)
 		throw new Error("gjc_tmux_cleanup_target_changed");
 	runGuardedTmuxSessionCommand(
@@ -1484,7 +1524,9 @@ function cleanupExactCreatedTmuxSession(
 function requireSafeTmuxServerForMutation(
 	tmuxCommand: string,
 	env: NodeJS.ProcessEnv,
+	isPsmux: boolean = tmuxIsPsmux(env),
 ): { pid: number; startTime: string; pidProven?: boolean } {
+	tmuxCommand = tmuxTrustedExecutable(tmuxCommand, env);
 	if (mutationServerProofTestDependency) {
 		const proof = mutationServerProofTestDependency(tmuxCommand, env);
 		if (
@@ -1497,14 +1539,11 @@ function requireSafeTmuxServerForMutation(
 		return { pid: 1, startTime: "test" };
 	}
 	if (process.platform !== "linux") return { pid: 1, startTime: "not-applicable", pidProven: false };
-	const result = Bun.spawnSync(
-		[tmuxCommand, ...tmuxClientFlags(resolveGjcTmuxBinary({ env }).isPsmux, env), "display-message", "-p", "#{pid}"],
-		{
-			stdout: "pipe",
-			stderr: "pipe",
-			env,
-		},
-	);
+	const result = Bun.spawnSync([tmuxCommand, ...tmuxClientFlags(isPsmux, env), "display-message", "-p", "#{pid}"], {
+		stdout: "pipe",
+		stderr: "pipe",
+		env: tmuxClientEnvironment(env),
+	});
 	if (result.exitCode !== 0) throw new Error("gjc_tmux_owner_isolation_server_unverifiable");
 	const pid = Number(result.stdout.toString().trim());
 	if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error("gjc_tmux_owner_isolation_server_unverifiable");
@@ -1531,10 +1570,12 @@ export function proveGjcTmuxSessionMutationTarget(
 	env: NodeJS.ProcessEnv = process.env,
 	provisionalAuthority?: ProviderAuthority,
 ): ProvenTmuxSessionIdentity {
+	const tmuxCommand = trustedGjcTmuxCommand(env, provisionalAuthority);
+	const isPsmux = tmuxIsPsmux(env, provisionalAuthority);
 	const target = provisionalAuthority ? sessionName : statusGjcTmuxSession(sessionName, env).name;
 	if (readProfileForExactTarget(target, env, provisionalAuthority) !== GJC_TMUX_PROFILE_VALUE)
 		throw new Error(`gjc_tmux_session_not_managed:${sessionName}`);
-	const firstServer = requireSafeTmuxServerForMutation(resolveGjcTmuxCommand(env), env);
+	const firstServer = requireSafeTmuxServerForMutation(tmuxCommand, env, isPsmux);
 	const nativeSessionId = readNativeTmuxSessionId(target, env, provisionalAuthority);
 	if (!nativeSessionId) throw new Error(`gjc_tmux_owner_unverifiable:${sessionName}`);
 	if (
@@ -1542,14 +1583,13 @@ export function proveGjcTmuxSessionMutationTarget(
 		readProfileForExactTarget(nativeSessionId, env, provisionalAuthority) !== GJC_TMUX_PROFILE_VALUE
 	)
 		throw new Error(`gjc_tmux_owner_changed:${sessionName}`);
-	const finalServer = requireSafeTmuxServerForMutation(resolveGjcTmuxCommand(env), env);
+	const finalServer = requireSafeTmuxServerForMutation(tmuxCommand, env, isPsmux);
 	if (finalServer.pid !== firstServer.pid || finalServer.startTime !== firstServer.startTime)
 		throw new Error(`gjc_tmux_owner_changed:${sessionName}`);
-	const psmuxIncarnation = resolveGjcTmuxBinary({ env }).isPsmux
+	const psmuxIncarnation = isPsmux
 		? readExactOptionForGc(target, GJC_TMUX_PSMUX_INCARNATION_OPTION, env, provisionalAuthority)
 		: undefined;
-	if (resolveGjcTmuxBinary({ env }).isPsmux && !psmuxIncarnation)
-		throw new Error(`gjc_tmux_owner_unverifiable:${sessionName}`);
+	if (isPsmux && !psmuxIncarnation) throw new Error(`gjc_tmux_owner_unverifiable:${sessionName}`);
 	return {
 		nativeSessionId,
 		serverPid: finalServer.pid,
@@ -1571,7 +1611,7 @@ function readProfileForExactTarget(
 	// tmux returns just the value; psmux returns `key value`. Strip the
 	// leading key on psmux so the GJC_TMUX_PROFILE_VALUE equality check
 	// against "1" works the same on both.
-	if (raw && resolveGjcTmuxBinary({ env }).isPsmux) {
+	if (raw && tmuxIsPsmux(env, provisionalAuthority)) {
 		const tokens = raw.split(/\s+/).filter(Boolean);
 		return tokens[tokens.length - 1] ?? raw;
 	}
@@ -1594,7 +1634,7 @@ function readExactOptionForGc(
 		// tmux returns just the value; psmux returns `key value` (or `key "value with space"` for
 		// @gjc-branch etc.). On psmux, parse the last token and strip any
 		// surrounding double quotes so both shapes resolve to the same value.
-		if (resolveGjcTmuxBinary({ env }).isPsmux) {
+		if (tmuxIsPsmux(env, provisionalAuthority)) {
 			// Prefer the last whitespace-separated token. If the value is
 			// quoted, find the matching close-quote and slice.
 			const lastQuote = raw.lastIndexOf('"');
@@ -1623,7 +1663,7 @@ function readCreatedTmuxMetadataOption(
 			provisionalAuthority,
 		).replace(/\r?\n$/, "");
 		if (!raw) return undefined;
-		if (!resolveGjcTmuxBinary({ env }).isPsmux) return raw;
+		if (!tmuxIsPsmux(env, provisionalAuthority)) return raw;
 		const prefix = `${option} `;
 		if (!raw.startsWith(prefix)) return undefined;
 		const value = raw.slice(prefix.length);
@@ -1667,7 +1707,7 @@ function readNativeTmuxSessionId(
 	env: NodeJS.ProcessEnv,
 	provisionalAuthority?: ProviderAuthority,
 ): string | undefined {
-	if (resolveGjcTmuxBinary({ env }).isPsmux) return sessionTarget;
+	if (tmuxIsPsmux(env, provisionalAuthority)) return sessionTarget;
 	try {
 		const sessionId = runTmux(
 			["display-message", "-p", "-t", normalizeExactTmuxTarget(sessionTarget, env, "option"), "#{session_id}"],
@@ -1680,7 +1720,12 @@ function readNativeTmuxSessionId(
 	}
 }
 
-function isNativeTmuxSessionBoundToName(nativeSessionId: string, sessionName: string, env: NodeJS.ProcessEnv): boolean {
+function isNativeTmuxSessionBoundToName(
+	nativeSessionId: string,
+	sessionName: string,
+	env: NodeJS.ProcessEnv,
+	provisionalAuthority?: ProviderAuthority,
+): boolean {
 	try {
 		return (
 			runTmux(
@@ -1692,6 +1737,7 @@ function isNativeTmuxSessionBoundToName(nativeSessionId: string, sessionName: st
 					"#{session_id}\t#{session_name}",
 				],
 				env,
+				provisionalAuthority,
 			).trim() === `${nativeSessionId}\t${sessionName}`
 		);
 	} catch {
@@ -2141,7 +2187,11 @@ export async function forceCloseGjcTmuxSession(
 		throw new Error(`gjc_tmux_owner_identity_mismatch:${sessionName}`);
 	if (identity.generation !== actualGeneration) throw new Error(`gjc_tmux_owner_generation_mismatch:${sessionName}`);
 	if (identity.socketKey !== actualServerKey) throw new Error(`gjc_tmux_owner_server_key_mismatch:${sessionName}`);
-	const initialServer = requireSafeTmuxServerForMutation(resolveGjcTmuxCommand(sessionEnv), sessionEnv);
+	const initialServer = requireSafeTmuxServerForMutation(
+		trustedGjcTmuxCommand(sessionEnv),
+		sessionEnv,
+		session.providerAuthority?.binary.isPsmux,
+	);
 
 	const currentStartTime = await (deps.readProcessStartTime ?? readProcessStartTime)(identity.pid);
 	if (currentStartTime !== identity.startTime) throw new Error("owner_pid_identity_mismatch");
@@ -2210,7 +2260,11 @@ export async function forceCloseGjcTmuxSession(
 										JSON.stringify([identity.pid])
 								)
 									throw new Error("managed_owner_supervisor_changed");
-								const server = requireSafeTmuxServerForMutation(resolveGjcTmuxCommand(sessionEnv), sessionEnv);
+								const server = requireSafeTmuxServerForMutation(
+									trustedGjcTmuxCommand(sessionEnv),
+									sessionEnv,
+									session.providerAuthority?.binary.isPsmux,
+								);
 								if (server.pid !== initialServer.pid || server.startTime !== initialServer.startTime)
 									throw new Error("managed_owner_server_changed");
 							},
@@ -2313,9 +2367,9 @@ export function attachGjcTmuxSession(sessionName: string, env: NodeJS.ProcessEnv
 	const sessionEnv =
 		effectiveSessionEnvironments.get(session) ?? environmentForProviderAuthority(env, session.providerAuthority);
 	const authority = session.providerAuthority ?? psmuxAuthorityFromEnv(sessionEnv);
-	const tmuxCommand = authority?.command ?? resolveGjcTmuxCommand(sessionEnv);
+	const tmuxCommand = trustedGjcTmuxCommand(sessionEnv, authority ?? undefined);
 	if (authority) assertGjcTmuxMutationAuthoritySync(authority);
-	requireSafeTmuxServerForMutation(tmuxCommand, sessionEnv);
+	requireSafeTmuxServerForMutation(tmuxCommand, sessionEnv, authority?.binary.isPsmux);
 	const target = ["-t", buildGjcTmuxExactSessionTarget(session.name, { binary: authority?.binary, env: sessionEnv })];
 	const result = Bun.spawnSync(
 		[
@@ -2323,7 +2377,7 @@ export function attachGjcTmuxSession(sessionName: string, env: NodeJS.ProcessEnv
 			...(authority && authority.kind !== "native-tmux" ? [] : tmuxSocketFlags(sessionEnv)),
 			...(authority ? buildTmuxProviderCommand(authority, "attach-session", target) : ["attach-session", ...target]),
 		],
-		{ stdin: "inherit", stdout: "inherit", stderr: "inherit", env: sessionEnv },
+		{ stdin: "inherit", stdout: "inherit", stderr: "inherit", env: tmuxClientEnvironment(sessionEnv) },
 	);
 	if (authority) assertGjcTmuxMutationAuthoritySync(authority);
 	if (result.exitCode !== 0) throw new Error(`gjc_tmux_attach_failed:${sessionName}`);
