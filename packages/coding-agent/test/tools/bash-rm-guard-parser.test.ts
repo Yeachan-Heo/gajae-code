@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { checkRecursiveDeletion } from "@gajae-code/coding-agent/tools/bash-rm-guard";
+import { checkRecursiveDeletion, parseWindowsPosixMounts } from "@gajae-code/coding-agent/tools/bash-rm-guard";
 
 const home = "/home/agent";
 const sessionRoot = `${home}/work/repo`;
@@ -479,6 +479,46 @@ describe("recursive deletion preflight (parser only)", () => {
 			cwd: "C:/Users/Alice/work/repo",
 		};
 		expect(checkRecursiveDeletion("rm -rf /tmp/build-output", windows).block).toBe(true);
+	});
+
+	it("applies Cygwin direct mounts before drive-prefix shorthand", () => {
+		const shell = "C:\\cygwin64\\bin\\bash.exe";
+		const directMounts = parseWindowsPosixMounts([
+			"D:/agent /mnt/c ntfs binary,posix=0,user 0 0",
+			"C:/Users /cygdrive/c ntfs binary,posix=0,user 0 0",
+		]);
+		const windows = {
+			platform: "win32" as const,
+			shell,
+			posixMounts: directMounts,
+			home: "C:/Users/Alice",
+			cwd: "D:/agent/repo",
+			sessionRoot: "D:/agent/repo",
+			env: { HOME: "C:/Users/Alice" },
+		};
+		expect(checkRecursiveDeletion("rm -rf /mnt/c/repo", windows).block).toBe(true);
+		expect(checkRecursiveDeletion("rm -rf /mnt/c/Users/Alice", windows).block).toBe(false);
+		expect(checkRecursiveDeletion("rm -rf /cygdrive/c/Alice", windows).block).toBe(true);
+		expect(checkRecursiveDeletion("rm -rf /cygdrive/c/Users/Alice", windows).block).toBe(false);
+
+		// Without an overriding direct mount, the ordinary drive shorthand still maps.
+		const overridesOnlyCygdrive = parseWindowsPosixMounts(["C:/Users /cygdrive/c ntfs binary,posix=0,user 0 0"]);
+		expect(
+			checkRecursiveDeletion("rm -rf /mnt/c/Users/Alice", { ...windows, posixMounts: overridesOnlyCygdrive }).block,
+		).toBe(true);
+	});
+
+	it("fails closed when a Cygwin direct mount target cannot be mapped", () => {
+		const windows = {
+			platform: "win32" as const,
+			shell: "C:\\cygwin64\\bin\\bash.exe",
+			posixMounts: parseWindowsPosixMounts(["//server/share /mnt/c smbfs binary 0 0"]),
+			home: "C:/Users/Alice",
+			cwd: "D:/agent/repo",
+			sessionRoot: "D:/agent/repo",
+			env: { HOME: "C:/Users/Alice" },
+		};
+		expect(checkRecursiveDeletion("rm -rf /mnt/c/repo", windows).block).toBe(true);
 	});
 
 	it("fails closed for unverified Cygwin custom drive-mount prefixes", () => {

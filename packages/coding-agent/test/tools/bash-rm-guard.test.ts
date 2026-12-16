@@ -167,6 +167,8 @@ describe("checkRecursiveDeletion", () => {
 			expect(checkRecursiveDeletion("rm -rf via/home", guard).block).toBe(true);
 			// Removing a symlink that points at home removes only the link.
 			expect(checkRecursiveDeletion("rm -rf home-link", guard).block).toBe(false);
+			// A trailing slash makes rm traverse the final symlink as a directory.
+			expect(checkRecursiveDeletion("rm -rf home-link/", guard).block).toBe(true);
 		} finally {
 			safeRmSync(root, { recursive: true, force: true });
 		}
@@ -216,6 +218,46 @@ describe("BashTool recursive deletion guard", () => {
 		} finally {
 			if (previousHome === undefined) delete process.env.HOME;
 			else process.env.HOME = previousHome;
+		}
+	});
+
+	it("refuses a trailing-slash symlink delete before job admission while allowing unlink", async () => {
+		const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "rm-guard-link-")));
+		const previousHome = process.env.HOME;
+		const protectedHome = path.join(root, "home");
+		const outside = path.join(root, "outside");
+		const link = path.join(outside, "home-link");
+		try {
+			fs.mkdirSync(protectedHome);
+			fs.mkdirSync(outside);
+			fs.symlinkSync(protectedHome, link);
+			process.env.HOME = protectedHome;
+			const manager = { hasCapacity: () => true, register: () => "stub-job" };
+			const session = {
+				cwd: outside,
+				getAsyncJobManager: () => manager,
+				getSessionFile: () => null,
+				getSessionId: () => "rm-guard-link",
+				getMasterOwnerSessionId: () => undefined,
+				settings: {
+					has: () => false,
+					get: () => undefined,
+					getBashInterceptorRules: () => [],
+					...stubBashExecutorSettings,
+				},
+			} as unknown as ToolSession;
+			const tool = new BashTool(session);
+			const env = { HOME: path.join(root, "scratch") };
+			await expect(tool.startMonitorJob({ command: `rm -rf "${link}/"`, env })).rejects.toThrow(
+				"recursive deletion refused",
+			);
+			await expect(tool.startMonitorJob({ command: `rm -rf "${link}"`, env })).resolves.toMatchObject({
+				jobId: "stub-job",
+			});
+		} finally {
+			if (previousHome === undefined) delete process.env.HOME;
+			else process.env.HOME = previousHome;
+			safeRmSync(root, { recursive: true, force: true });
 		}
 	});
 

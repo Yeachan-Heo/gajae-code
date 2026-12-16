@@ -45,6 +45,8 @@ export interface RecursiveDeleteGuardOptions {
 	platform?: NodeJS.Platform;
 	/** Non-following directory identity for a supplied filesystem. */
 	directoryId?: (target: string) => string | undefined;
+	/** Preloaded mount table for a Windows POSIX shell. Defaults to reading the shell's fstab. */
+	posixMounts?: WindowsPosixMounts;
 }
 
 export interface RecursiveDeleteGuardResult {
@@ -107,11 +109,13 @@ interface State {
 	};
 }
 
-interface WindowsPosixMounts {
+export interface WindowsPosixMounts {
 	/** POSIX prefixes that expose `<prefix>/<drive>` as a Windows drive root. */
 	cygdrivePrefixes: string[];
 	/** Direct fstab mounts that map a POSIX mount point to a Windows path. */
 	directMounts: { mount: string; root: string }[];
+	/** Configured mount points whose Windows target could not be determined. */
+	unverifiedMounts?: string[];
 }
 
 interface Context {
@@ -778,29 +782,61 @@ function normalizePosixMount(point: string): string | undefined {
 	return normalized === "" ? "/" : normalized;
 }
 
-function loadWindowsPosixMounts(posixRoot: string, pathApi: typeof path.win32): WindowsPosixMounts {
+function parseMountLines(lines: Iterable<string>): WindowsPosixMounts {
 	const prefixes = ["/cygdrive", "/mnt"];
-	const directMounts: { mount: string; root: string }[] = [];
+	const directByMount = new Map<string, string>();
+	const unverified = new Set<string>();
+	const addDirect = (mount: string, root: string | undefined) => {
+		if (mount === "/" || unverified.has(mount)) return;
+		const existing = directByMount.get(mount);
+		if (!root || (existing && existing.toLowerCase() !== root.toLowerCase())) {
+			directByMount.delete(mount);
+			unverified.add(mount);
+			return;
+		}
+		directByMount.set(mount, root);
+	};
+	for (const raw of lines) {
+		const line = raw.replace(/#.*/u, "").trim();
+		if (!line) continue;
+		const [device, mountField, fstype] = line.split(/\s+/u);
+		if (!device || !mountField) continue;
+		const mount = normalizePosixMount(mountField);
+		if (!mount) continue;
+		if (fstype?.toLowerCase().startsWith("cygdrive")) {
+			if (mount !== "/") prefixes.push(mount);
+			continue;
+		}
+		if (mount === "/") continue;
+		if (/^[A-Za-z]:(?:[\\/]|$)/u.test(device)) {
+			let root = device.replace(/\//gu, "\\");
+			if (!root.endsWith("\\")) root += "\\";
+			addDirect(mount, root);
+		} else {
+			addDirect(mount, undefined);
+		}
+	}
+	const byMountLength = (left: string, right: string) =>
+		posixSegments(right).length - posixSegments(left).length || right.length - left.length;
+	return {
+		cygdrivePrefixes: [...new Set(prefixes)].sort(byMountLength),
+		directMounts: [...directByMount]
+			.map(([mount, root]) => ({ mount, root }))
+			.sort((left, right) => byMountLength(left.mount, right.mount)),
+		unverifiedMounts: [...unverified].sort(byMountLength),
+	};
+}
+
+/** Parse Cygwin/MSYS fstab lines without touching the filesystem. */
+export function parseWindowsPosixMounts(lines: Iterable<string>): WindowsPosixMounts {
+	return parseMountLines(lines);
+}
+
+function loadWindowsPosixMounts(posixRoot: string, pathApi: typeof path.win32): WindowsPosixMounts {
+	const lines: string[] = [];
 	const readMountFile = (file: string) => {
 		try {
-			const content = fs.readFileSync(file, "utf8");
-			for (const raw of content.split(/\r?\n/u)) {
-				const line = raw.replace(/#.*/u, "").trim();
-				if (!line) continue;
-				const [device, mountField, fstype] = line.split(/\s+/u);
-				if (!device || !mountField) continue;
-				const mount = normalizePosixMount(mountField);
-				if (!mount) continue;
-				if (fstype?.toLowerCase().startsWith("cygdrive")) {
-					if (mount !== "/") prefixes.push(mount);
-					continue;
-				}
-				if (/^[A-Za-z]:[\\/]/u.test(device) && mount !== "/") {
-					let root = device.replace(/\//gu, "\\");
-					if (!root.endsWith("\\")) root += "\\";
-					directMounts.push({ mount, root });
-				}
-			}
+			lines.push(...fs.readFileSync(file, "utf8").split(/\r?\n/u));
 		} catch {
 			// That mount-configuration file is unavailable.
 		}
@@ -813,90 +849,68 @@ function loadWindowsPosixMounts(posixRoot: string, pathApi: typeof path.win32): 
 	} catch {
 		// Mount configuration is unavailable; only built-in prefixes are verified.
 	}
-	return {
-		cygdrivePrefixes: [...new Set(prefixes)].sort((left, right) => right.length - left.length),
-		directMounts: directMounts.sort((left, right) => right.mount.length - left.mount.length),
-	};
+	return parseMountLines(lines);
 }
 
 function posixSegments(target: string): string[] {
 	return target.split("/").filter(Boolean);
 }
 
-function driveMount(parts: string[], index: number, ctx: Context): { root: string; consumed: number } | undefined {
+interface WindowsPosixMountMatch {
+	root?: string;
+	consumed: number;
+	unverified?: boolean;
+}
+
+function matchesSegments(parts: string[], index: number, segments: string[]): boolean {
+	return segments.length > 0 && segments.every((segment, offset) => parts[index + offset] === segment);
+}
+
+/**
+ * Resolve a POSIX-rooted Windows path through the longest matching configured
+ * mount before falling back to Cygwin/MSYS drive-prefix shorthand.
+ */
+function resolveWindowsPosixMount(parts: string[], index: number, ctx: Context): WindowsPosixMountMatch | undefined {
+	let direct: (WindowsPosixMountMatch & { length: number }) | undefined;
+	const consider = (mount: string, root: string | undefined) => {
+		const segments = posixSegments(mount);
+		if (!segments.length || !matchesSegments(parts, index, segments)) return;
+		if (direct) {
+			if (direct.length > segments.length) return;
+			if (direct.length === segments.length) {
+				if (direct.root === root) return;
+				direct = { root: undefined, consumed: segments.length, unverified: true, length: segments.length };
+				return;
+			}
+		}
+		direct = { root, consumed: segments.length, unverified: root === undefined, length: segments.length };
+	};
+	for (const mount of ctx.posixMounts?.directMounts ?? []) consider(mount.mount, mount.root);
+	for (const mount of ctx.posixMounts?.unverifiedMounts ?? []) consider(mount, undefined);
+
+	let shorthand: { root: string; consumed: number; prefixLength: number } | undefined;
 	const part = parts[index];
-	if (part && /^[A-Za-z]$/u.test(part)) return { root: `${part.toUpperCase()}:\\`, consumed: 1 };
+	if (part && /^[A-Za-z]$/u.test(part)) {
+		shorthand = { root: `${part.toUpperCase()}:\\`, consumed: 1, prefixLength: 0 };
+	}
 	for (const prefix of ctx.posixMounts?.cygdrivePrefixes ?? ["/cygdrive", "/mnt"]) {
 		const segments = posixSegments(prefix);
-		if (!segments.length) continue;
-		if (!segments.every((segment, offset) => parts[index + offset] === segment)) continue;
+		if (!segments.length || !matchesSegments(parts, index, segments)) continue;
+		if (shorthand && shorthand.prefixLength >= segments.length) continue;
 		const drive = parts[index + segments.length];
 		if (drive && /^[A-Za-z]$/u.test(drive)) {
-			return { root: `${drive.toUpperCase()}:\\`, consumed: segments.length + 1 };
+			shorthand = {
+				root: `${drive.toUpperCase()}:\\`,
+				consumed: segments.length + 1,
+				prefixLength: segments.length,
+			};
 		}
 	}
+	if (direct && (!shorthand || direct.length >= shorthand.prefixLength)) {
+		return { root: direct.root, consumed: direct.consumed, unverified: direct.unverified };
+	}
+	if (shorthand) return { root: shorthand.root, consumed: shorthand.consumed };
 	return undefined;
-}
-
-function directMountRoot(parts: string[], index: number, ctx: Context): { root: string; consumed: number } | undefined {
-	for (const mount of ctx.posixMounts?.directMounts ?? []) {
-		const segments = posixSegments(mount.mount);
-		if (!segments.length) continue;
-		if (!segments.every((segment, offset) => parts[index + offset] === segment)) continue;
-		return { root: mount.root, consumed: segments.length };
-	}
-	return undefined;
-}
-
-function mapWindowsPosixPath(target: string, ctx: Context): string {
-	const posixRoot = ctx.posixRoot!;
-	if (/[?[*]/u.test(target)) {
-		// Keep the remainder verbatim so checkGlob still rejects wildcards or
-		// `..` in a directory before any normalization can hide them.
-		return `${posixRoot.replace(/\\/gu, "/")}/${target.slice(1)}`;
-	}
-	const parts = target.slice(1).split("/");
-	let current = posixRoot;
-	let atRoot = true;
-	let mountedRoot: string | undefined;
-	for (let index = 0; index < parts.length; index += 1) {
-		const part = parts[index]!;
-		if (part === "" || part === ".") continue;
-		if (part === "..") {
-			if (atRoot) continue;
-			if (mountedRoot && keyOf(current, ctx) === keyOf(mountedRoot, ctx)) {
-				current = posixRoot;
-				atRoot = true;
-				mountedRoot = undefined;
-				continue;
-			}
-			current = ctx.pathApi.dirname(current);
-			if (keyOf(current, ctx) === keyOf(posixRoot, ctx)) atRoot = true;
-			continue;
-		}
-		if (atRoot) {
-			const mount = driveMount(parts, index, ctx);
-			if (mount) {
-				current = mount.root;
-				mountedRoot = mount.root;
-				atRoot = false;
-				index += mount.consumed - 1;
-				continue;
-			}
-			const direct = directMountRoot(parts, index, ctx);
-			if (direct) {
-				current = direct.root;
-				mountedRoot = direct.root;
-				atRoot = false;
-				index += direct.consumed - 1;
-				continue;
-			}
-		}
-		const next = ctx.pathApi.join(current, part);
-		current = canonical(next, ctx).at(-1) ?? next;
-		atRoot = keyOf(current, ctx) === keyOf(posixRoot, ctx);
-	}
-	return current;
 }
 
 const STANDARD_WINDOWS_POSIX_ROOT_DIRS = new Set([
@@ -923,33 +937,65 @@ const STANDARD_WINDOWS_POSIX_ROOT_DIRS = new Set([
 	"var",
 ]);
 
-/**
- * A Cygwin/MSYS shell can mount drives at an arbitrary prefix (or map a
- * directory directly) from its runtime mount table. Refuse POSIX-rooted
- * recursive-delete operands whose mapping cannot be verified from that table
- * instead of guessing that they live under the install root.
- */
-function posixMappingProblem(target: string, ctx: Context): string | undefined {
-	if (!ctx.windows || !ctx.posixRoot || !/^\/(?!\/)/u.test(target)) return undefined;
+const POSIX_MAPPING_PROBLEM = "the shell's POSIX mount mapping for this Windows path cannot be verified";
+
+function mapWindowsPosixPath(target: string, ctx: Context): { host: string } | { problem: string } {
+	const posixRoot = ctx.posixRoot!;
+	const hasGlob = /[?[*]/u.test(target);
 	const parts = target
 		.slice(1)
 		.split("/")
 		.filter(part => part !== "" && part !== ".");
-	if (parts.length === 0) return undefined;
-	const first = parts[0]!;
-	if (/^[A-Za-z]$/u.test(first)) return undefined;
-	if (driveMount(parts, 0, ctx) || directMountRoot(parts, 0, ctx)) return undefined;
-	if (STANDARD_WINDOWS_POSIX_ROOT_DIRS.has(first.toLowerCase())) return undefined;
-	return "the shell's POSIX mount mapping for this Windows path cannot be verified";
+	let current = posixRoot;
+	let atRoot = true;
+	let mountedRoot: string | undefined;
+	for (let index = 0; index < parts.length; index += 1) {
+		const part = parts[index]!;
+		if (part === "..") {
+			if (atRoot) continue;
+			if (mountedRoot && keyOf(current, ctx) === keyOf(mountedRoot, ctx)) {
+				current = posixRoot;
+				atRoot = true;
+				mountedRoot = undefined;
+				continue;
+			}
+			current = ctx.pathApi.dirname(current);
+			if (keyOf(current, ctx) === keyOf(posixRoot, ctx)) atRoot = true;
+			continue;
+		}
+		if (atRoot) {
+			const mount = resolveWindowsPosixMount(parts, index, ctx);
+			if (mount) {
+				if (mount.unverified || mount.root === undefined) return { problem: POSIX_MAPPING_PROBLEM };
+				current = mount.root;
+				mountedRoot = mount.root;
+				atRoot = false;
+				index += mount.consumed - 1;
+				continue;
+			}
+			if (!STANDARD_WINDOWS_POSIX_ROOT_DIRS.has(part.toLowerCase())) return { problem: POSIX_MAPPING_PROBLEM };
+		}
+		if (hasGlob && /[?[*]/u.test(part)) {
+			// Keep the remainder verbatim so checkGlob still rejects wildcards or
+			// `..` in a directory before any normalization can hide them.
+			const base = current.replace(/\\/gu, "/").replace(/\/+$/u, "");
+			const rest = parts.slice(index).join("/");
+			return { host: `${base}/${rest}` };
+		}
+		const next = ctx.pathApi.join(current, part);
+		current = hasGlob ? next : (canonical(next, ctx).at(-1) ?? next);
+		atRoot = keyOf(current, ctx) === keyOf(posixRoot, ctx);
+	}
+	return { host: current };
 }
 
 /** Translate MSYS, Cygwin and WSL drive mounts on a Windows host. */
-function toHostPath(target: string, ctx: Context): string {
-	if (!ctx.windows) return target;
-	const match = /^\/(?:(?:cygdrive|mnt)\/)?([A-Za-z])(?=\/|$)(.*)$/u.exec(target);
-	if (match) return `${match[1]!.toUpperCase()}:${match[2] || "/"}`;
+function resolveWindowsPosixTarget(target: string, ctx: Context): { host: string } | { problem: string } {
+	if (!ctx.windows) return { host: target };
 	if (ctx.posixRoot && /^\/(?!\/)/u.test(target)) return mapWindowsPosixPath(target, ctx);
-	return target;
+	const match = /^\/(?:(?:cygdrive|mnt)\/)?([A-Za-z])(?=\/|$)(.*)$/u.exec(target);
+	if (match) return { host: `${match[1]!.toUpperCase()}:${match[2] || "/"}` };
+	return { host: target };
 }
 
 function keyOf(target: string, ctx: Context): string {
@@ -1047,6 +1093,26 @@ function protectedHit(target: string, ctx: Context): string | undefined {
 			}
 		}
 	}
+	// A trailing separator makes POSIX resolve the final component as a
+	// directory, so `rm -r link/` traverses a final symlink that `rm -r link`
+	// only unlinks. Follow that effective target before allowing the delete.
+	const trailingSeparator =
+		target.length > root.length && (ctx.windows ? /[\\/]$/u.test(target) : target.endsWith("/"));
+	if (trailingSeparator) {
+		if (!ctx.realpath) return `its trailing-slash target cannot be verified (${resolved})`;
+		try {
+			const effective = fs.realpathSync(resolved);
+			if (effective !== resolved) {
+				const hit = protectedHit(effective, ctx);
+				if (hit) return hit;
+			}
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code !== "ENOENT" && code !== "ENOTDIR") {
+				return `its trailing-slash target cannot be verified (${resolved})`;
+			}
+		}
+	}
 	return undefined;
 }
 
@@ -1081,7 +1147,9 @@ function caseInsensitiveProtectedHit(target: string, ctx: Context): string | und
 function checkGlob(operand: Expansion, cwd: string, state: State, ctx: Context): string | undefined {
 	if (state.globOptions.unknown) return "a shell glob option that may change pathname expansion cannot be checked";
 	const slashed = (text: string) => (ctx.windows ? text.replace(/\\(?![*?[\]\\])/gu, "/") : text);
-	const host = toHostPath(operand.glob, ctx);
+	const resolved = resolveWindowsPosixTarget(operand.glob, ctx);
+	if ("problem" in resolved) return resolved.problem;
+	const host = resolved.host;
 	const absolute = ctx.pathApi.isAbsolute(host.replace(/\\(.)/gu, "$1"));
 	const base = slashed(cwd).replace(GLOB_CHARS, "\\$&");
 	const raw = absolute ? slashed(host) : `${base}/${host}`;
@@ -1118,9 +1186,9 @@ function checkGlob(operand: Expansion, cwd: string, state: State, ctx: Context):
 function checkOperand(operand: Expansion, state: State, ctx: Context): string | undefined {
 	if (ctx.linksMayChange) return "a preceding link operation may redirect the deletion";
 	if (operand.text === undefined) return "its target cannot be worked out before the command runs";
-	const unverified = posixMappingProblem(operand.text, ctx);
-	if (unverified) return unverified;
-	const text = toHostPath(operand.text, ctx);
+	const resolved = resolveWindowsPosixTarget(operand.text, ctx);
+	if ("problem" in resolved) return resolved.problem;
+	const text = resolved.host;
 	if (ctx.windows && /^\/(?!\/)/u.test(text)) return "the shell's POSIX root cannot be mapped to a Windows drive";
 	const absolute = ctx.pathApi.isAbsolute(text);
 	if (!absolute && state.cwdUnknown) return `the directory "${operand.text}" is relative to is not known`;
@@ -1899,8 +1967,16 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 	if (unwrapped.chdirs.length) {
 		state = cloneState(state);
 		for (const dir of unwrapped.chdirs) {
-			if (!dir || /[*?[]/u.test(dir)) state.cwdUnknown = true;
-			else state.cwds = state.cwds.flatMap(cwd => canonical(ctx.pathApi.resolve(cwd, toHostPath(dir, ctx)), ctx));
+			if (!dir || /[*?[]/u.test(dir)) {
+				state.cwdUnknown = true;
+				continue;
+			}
+			const resolvedDir = resolveWindowsPosixTarget(dir, ctx);
+			if ("problem" in resolvedDir || (ctx.windows && /^\/(?!\/)/u.test(resolvedDir.host))) {
+				state.cwdUnknown = true;
+				continue;
+			}
+			state.cwds = state.cwds.flatMap(cwd => canonical(ctx.pathApi.resolve(cwd, resolvedDir.host), ctx));
 		}
 		unwrapped.child = { ...unwrapped.child, cwds: state.cwds, cwdUnknown: state.cwdUnknown };
 	}
@@ -2205,12 +2281,12 @@ function changeDirectory(simple: Simple, program: string, args: Word[], state: S
 			state.cwdUnknown = true;
 			return;
 		}
-		const unverified = posixMappingProblem(target.text, ctx);
-		if (unverified) {
+		const resolvedTarget = resolveWindowsPosixTarget(target.text, ctx);
+		if ("problem" in resolvedTarget) {
 			state.cwdUnknown = true;
 			return;
 		}
-		const dir = toHostPath(target.text, ctx);
+		const dir = resolvedTarget.host;
 		if (ctx.windows && /^\/(?!\/)/u.test(dir)) {
 			state.cwdUnknown = true;
 			return;
@@ -2559,7 +2635,7 @@ export function checkRecursiveDeletion(
 		const posixRoot = windowsPosixRoot(options.shell);
 		if (posixRoot) {
 			ctx.posixRoot = canonical(pathApi.resolve(posixRoot), ctx).at(-1) ?? pathApi.resolve(posixRoot);
-			ctx.posixMounts = loadWindowsPosixMounts(ctx.posixRoot, path.win32);
+			ctx.posixMounts = options.posixMounts ?? loadWindowsPosixMounts(ctx.posixRoot, path.win32);
 		}
 	}
 	if (options.shell && !SHELLS.has(executable(options.shell, ctx))) {
@@ -2576,7 +2652,12 @@ export function checkRecursiveDeletion(
 	const sessionRoot = options.sessionRoot === undefined ? undefined : pathApi.resolve(options.sessionRoot);
 	const homes = new Set([ctx.accountHome]);
 	if (options.inheritedHome && pathApi.isAbsolute(options.inheritedHome)) {
-		homes.add(pathApi.resolve(toHostPath(options.inheritedHome, ctx)));
+		const resolvedHome = resolveWindowsPosixTarget(options.inheritedHome, ctx);
+		if ("problem" in resolvedHome || (ctx.windows && /^\/(?!\/)/u.test(resolvedHome.host))) {
+			ctx.unmodeledScope ??= "the inherited home path cannot be mapped for this shell";
+		} else {
+			homes.add(pathApi.resolve(resolvedHome.host));
+		}
 	}
 	ctx.targets = protectedTargets(cwd, homes, sessionRoot, ctx);
 	const env: Record<string, string | undefined> = { ...(options.env ?? process.env), PWD: undefined };
