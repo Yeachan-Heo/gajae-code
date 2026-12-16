@@ -302,6 +302,42 @@ export function hostGitRefusal(directory: string): string | undefined {
 		: `gjc does not run git outside the sandbox in a confined session root (${root}): ${directory}`;
 }
 
+/**
+ * Why a confined session rooted at `root` may not keep gjc's own files (its transcript
+ * and artifacts, or the agent directory) at `directory`, or `undefined` when it may.
+ * gjc appends transcripts and writes and reads artifacts from the unsandboxed host by
+ * pathname, so a directory the model can write would let it plant a symlink that
+ * redirects those host reads and writes to any host file. A directory outside the root
+ * (as written and as resolved) is fine, and so is one beneath the root's top-level
+ * `.gjc`, which the model can neither write beneath nor rename.
+ */
+export async function confinedStorageRefusal(
+	root: string,
+	directory: string,
+	label: string,
+): Promise<string | undefined> {
+	const spellings = rootSpellings(root);
+	const candidates = [path.resolve(directory)];
+	const existing = await nearestExistingPath(directory);
+	if (existing !== undefined) {
+		try {
+			candidates.push(path.resolve(await fs.realpath(existing), path.relative(existing, path.resolve(directory))));
+		} catch {
+			// Unresolvable: the spelling as written alone decides.
+		}
+	}
+	for (const candidate of candidates) {
+		for (const spelling of spellings) {
+			const relative = path.relative(spelling, candidate);
+			if (relativePathEscapesRoot(relative)) continue;
+			const [first] = relative.split(path.sep);
+			if (first !== undefined && first.toLowerCase() === GJC_DIR) continue;
+			return `--confine refused: the ${label} (${directory}) is inside the confined directory ${root}, where the model could redirect gjc's own reads and writes there. Keep it outside ${root}, or under ${path.join(root, GJC_DIR)}.`;
+		}
+	}
+	return undefined;
+}
+
 /** The lexical path and, when it exists, its canonical path. */
 function equivalentPaths(candidate: string): string[] {
 	const resolved = path.resolve(candidate);

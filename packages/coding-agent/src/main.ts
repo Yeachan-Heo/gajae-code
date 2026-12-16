@@ -145,7 +145,7 @@ import { parseSlashCommand } from "./slash-commands/helpers/parse";
 import { resolvePromptInput } from "./system-prompt";
 import { persistTaskTokenLog, resolveTaskTokenLogDir, taskTokenLogFromUsage } from "./task/token-log";
 import type { LspStartupServerInfo } from "./tools";
-import { BUN_CONFIG_FILE } from "./tools/workspace-confine";
+import { BUN_CONFIG_FILE, confinedStorageRefusal } from "./tools/workspace-confine";
 import { getDisplayChangelogEntries, getInstalledVersionChangelogEntry, getNewEntries } from "./utils/changelog";
 import type { EventBus } from "./utils/event-bus";
 import { installHerdrCoreStatusReporter } from "./utils/herdr-core-status";
@@ -994,6 +994,26 @@ export async function confineBunConfigRefusal(
 		if (isEnoent(error)) return undefined;
 	}
 	return `--confine refused: ${root} has a ${BUN_CONFIG_FILE}, which Bun loads, including any code it preloads, before a source-run gjc starts, and a confined model could change that code. Run the prebuilt gjc binary, which does not read ${BUN_CONFIG_FILE}, or omit --confine.`;
+}
+/**
+ * A confined session's transcript, artifacts, and agent directory are written and read
+ * by the host by pathname, so none may live where the confined model can write
+ * ({@link confinedStorageRefusal}). `sessionDir` is `--session-dir` as given: the
+ * session manager resolves an in-root link to it once, but a later launch with the same
+ * argument follows whatever the model re-pointed that link to.
+ */
+export async function confineStorageLaunchRefusal(
+	sessionManager: Pick<SessionManager, "getCwd" | "getSessionFile">,
+	agentDir: string = getAgentDir(),
+	sessionDir?: string,
+): Promise<string | undefined> {
+	const root = sessionManager.getCwd();
+	const sessionFile = sessionManager.getSessionFile();
+	return (
+		(sessionDir ? await confinedStorageRefusal(root, sessionDir, "session directory") : undefined) ??
+		(sessionFile ? await confinedStorageRefusal(root, path.dirname(sessionFile), "session directory") : undefined) ??
+		(await confinedStorageRefusal(root, agentDir, "agent directory"))
+	);
 }
 export const CONFINE_WORKTREE_ERROR =
 	"--confine cannot be combined with --worktree: linked worktrees use external Git metadata outside the confined directory. Omit --worktree and use a standalone checkout for confinement, or omit --confine.";
@@ -2480,6 +2500,23 @@ export async function runRootCommand(
 		if (!deps.suppressProcessExit) process.exitCode = 1;
 		return;
 	}
+	// The launch directory is the root unless `--resume` names a session elsewhere; that
+	// root is checked again once the session is open. Checked here as well because opening
+	// a session already writes beneath its directory.
+	const launchSessionDir = parsedArgs.sessionDir ? path.resolve(process.cwd(), parsedArgs.sessionDir) : undefined;
+	const earlyStorageRefusal =
+		parsedArgs.confine && parsedArgs.resume === undefined
+			? await confineStorageLaunchRefusal(
+					{ getCwd: () => process.cwd(), getSessionFile: () => undefined },
+					getAgentDir(),
+					launchSessionDir,
+				)
+			: undefined;
+	if (earlyStorageRefusal) {
+		process.stderr.write(`${earlyStorageRefusal}\n`);
+		if (!deps.suppressProcessExit) process.exitCode = 1;
+		return;
+	}
 	let initialThemeInitialized = false;
 	let autoChdirApplied = false;
 	let bareResumeSessionManager: SessionManager | undefined;
@@ -2962,12 +2999,13 @@ export async function runRootCommand(
 		await postmortem.cleanup();
 		return;
 	}
-	const bunConfigRefusal = sessionManager?.isFilesystemConfined()
-		? await confineBunConfigRefusal(sessionManager.getCwd())
+	const confineLaunchRefusal = sessionManager?.isFilesystemConfined()
+		? ((await confineBunConfigRefusal(sessionManager.getCwd())) ??
+			(await confineStorageLaunchRefusal(sessionManager, getAgentDir(), launchSessionDir)))
 		: undefined;
-	if (sessionManager && bunConfigRefusal) {
+	if (sessionManager && confineLaunchRefusal) {
 		await sessionManager.close().catch(() => undefined);
-		process.stderr.write(`${bunConfigRefusal}\n`);
+		process.stderr.write(`${confineLaunchRefusal}\n`);
 		if (!deps.suppressProcessExit) process.exitCode = 1;
 		authStorage.close();
 		stopThemeWatcher();

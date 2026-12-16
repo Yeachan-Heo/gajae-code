@@ -6,7 +6,12 @@ import * as path from "node:path";
 import { parseArgs } from "../src/cli/args";
 import type { Settings } from "../src/config/settings";
 import type { SettingPath } from "../src/config/settings-schema";
-import { confineBunConfigRefusal, createSessionManager, SessionNotFoundError } from "../src/main";
+import {
+	confineBunConfigRefusal,
+	confineStorageLaunchRefusal,
+	createSessionManager,
+	SessionNotFoundError,
+} from "../src/main";
 import {
 	buildStoredSessionEntries,
 	CONFINED_SESSION_VERSION,
@@ -16,6 +21,7 @@ import {
 import { SESSION_LIST_PREFIX_BYTES } from "../src/sdk/session-readonly/metadata";
 import { sessionMatchesConfinement } from "../src/session/session-confinement";
 import { RESUME_TRANSCRIPT_MAX_BYTES, SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
+import { confinedStorageRefusal } from "../src/tools/workspace-confine";
 
 function writeTranscript(file: string, id: string, cwd: string, confined: boolean, padding = ""): void {
 	const header = {
@@ -48,6 +54,7 @@ describe("--confine CLI launch", () => {
 	async function launchConfined(
 		args: readonly string[],
 		files: Record<string, string> = {},
+		links: Record<string, string> = {},
 	): Promise<{ stdout: string; stderr: string; exitCode: number; cwdEntries: string[]; sessionsCreated: boolean }> {
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "confine-launch-"));
 		const cwd = path.join(root, "workspace");
@@ -58,6 +65,7 @@ describe("--confine CLI launch", () => {
 			await fs.mkdir(home);
 			await fs.mkdir(agentDir);
 			for (const [name, content] of Object.entries(files)) await fs.writeFile(path.join(cwd, name), content);
+			for (const [name, target] of Object.entries(links)) await fs.symlink(target, path.join(cwd, name));
 			const proc = Bun.spawn(
 				[process.execPath, path.resolve(import.meta.dir, "../src/cli.ts"), "--confine", ...args],
 				{
@@ -146,6 +154,79 @@ describe("--confine CLI launch", () => {
 			expect(sessionsCreated).toBe(false);
 		},
 		30_000,
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"refuses a session directory inside the root before the model runs",
+		async () => {
+			const { stdout, stderr, exitCode } = await launchConfined(["--session-dir", "sessions", "-p", "hello"]);
+			expect(exitCode, `${stdout}\n${stderr}`).toBe(1);
+			expect(stderr).toContain("--confine refused: the session directory");
+			expect(stderr).toContain("is inside the confined directory");
+			expect(stdout).toBe("");
+		},
+		30_000,
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"refuses an in-root link to an outside session directory before writing through it",
+		async () => {
+			const outside = await fs.mkdtemp(path.join(os.tmpdir(), "confine-linked-sessions-"));
+			try {
+				const { stdout, stderr, exitCode, cwdEntries } = await launchConfined(
+					["--session-dir", "sessions", "-p", "hello"],
+					{},
+					{ sessions: outside },
+				);
+				expect(exitCode, `${stdout}\n${stderr}`).toBe(1);
+				expect(stderr).toContain("--confine refused: the session directory");
+				// Nothing was created, through the link or beside it, before the refusal.
+				expect(await fs.readdir(outside)).toEqual([]);
+				expect(cwdEntries).toEqual(["sessions"]);
+			} finally {
+				await fs.rm(outside, { recursive: true, force: true });
+			}
+		},
+		30_000,
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"keeps gjc's own storage outside the root or under its top-level .gjc, by name and by target",
+		async () => {
+			const parent = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-storage-")));
+			const root = path.join(parent, "root");
+			const outside = path.join(parent, "outside");
+			await fs.mkdir(path.join(root, "nested"), { recursive: true });
+			await fs.mkdir(outside);
+			await fs.symlink(outside, path.join(root, "link"));
+			await fs.symlink(path.join(root, "nested"), path.join(parent, "into-root"));
+			try {
+				const refusal = (directory: string) => confinedStorageRefusal(root, directory, "session directory");
+				expect(await refusal(path.join(parent, "sessions"))).toBeUndefined();
+				expect(await refusal(path.join(root, ".gjc", "sessions", "x"))).toBeUndefined();
+				expect(await refusal(path.join(root, ".GJC", "sessions"))).toBeUndefined();
+				expect(await refusal(root)).toContain("is inside the confined directory");
+				expect(await refusal(path.join(root, "sessions", "missing"))).toContain("session directory");
+				// Written beneath the root, so the model can re-point the link.
+				expect(await refusal(path.join(root, "link", "sessions"))).toBeDefined();
+				// Written outside, but resolving beneath the root.
+				expect(await refusal(path.join(parent, "into-root", "sessions"))).toBeDefined();
+				// `.gjc` deeper down sits under a directory the model can rename.
+				expect(await refusal(path.join(root, "nested", ".gjc", "sessions"))).toBeDefined();
+
+				const manager = (file: string | undefined) => ({ getCwd: () => root, getSessionFile: () => file });
+				expect(await confineStorageLaunchRefusal(manager(path.join(outside, "s.jsonl")), outside)).toBeUndefined();
+				expect(await confineStorageLaunchRefusal(manager(undefined), outside)).toBeUndefined();
+				expect(await confineStorageLaunchRefusal(manager(path.join(root, "s.jsonl")), outside)).toContain(
+					"session directory",
+				);
+				expect(await confineStorageLaunchRefusal(manager(undefined), path.join(root, "agent"))).toContain(
+					"agent directory",
+				);
+			} finally {
+				await fs.rm(parent, { recursive: true, force: true });
+			}
+		},
 	);
 
 	it("refuses a bunfig.toml root only under the Bun source runtime", async () => {
