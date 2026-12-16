@@ -973,25 +973,85 @@ function summaryPromptOverheadTokens(
 	]);
 }
 
+interface SummaryRequestBudgets {
+	maxTokens: number;
+	inputBudgetTokens: number | undefined;
+}
+
 /**
- * Output tokens to reserve for a summary: `requested`, but never more than half of what the window leaves
- * after the prompt overhead. On a small window the default reserve would otherwise leave no input budget,
- * and the request would drop the conversation and the previous summary it is meant to summarize.
+ * Output and input budgets for a summary request, computed together so a small window still has room
+ * for the history it summarizes.
  *
- * A non-positive result would reach `completeSimple` as an unspecified cap and expand to the model's full
- * default max tokens, overflowing a strict context-limited provider. When the conservative overhead leaves
- * no room, fall back to the measured prompt size so a small window still gets a positive cap; if even one
- * output token does not fit beside the prompt, return `undefined` so the caller fails before dispatch.
+ * Output tokens are `requested`, but never more than half of what the window leaves after the prompt
+ * overhead. On the normal path the conservative overhead is used; on a small window that would leave
+ * no positive input budget, both budgets fall back to the measured prompt size. A non-positive output
+ * cap would reach `completeSimple` as an unspecified cap and expand to the model's full default max
+ * tokens, overflowing a strict context-limited provider. When no positive output and input budget can
+ * fit beside the prompt, return `undefined` so the caller fails before dispatch.
  */
-function summaryOutputTokens(model: Model, requested: number, minimumPromptTokens: number): number | undefined {
+function summaryRequestBudgets(
+	model: Model,
+	requestedOutputTokens: number,
+	minimumPromptTokens: number,
+): SummaryRequestBudgets | undefined {
 	const contextWindow = model.contextWindow;
-	const requestedTokens = Number.isFinite(requested) ? Math.max(1, Math.floor(requested)) : 1;
-	if (!Number.isFinite(contextWindow) || contextWindow <= 0) return requestedTokens;
+	const requestedTokens = Number.isFinite(requestedOutputTokens) ? Math.max(1, Math.floor(requestedOutputTokens)) : 1;
+	if (!Number.isFinite(contextWindow) || contextWindow <= 0) {
+		return { maxTokens: requestedTokens, inputBudgetTokens: undefined };
+	}
+
 	const windowCap = Math.floor((contextWindow - SUMMARY_PROMPT_OVERHEAD_TOKENS) / 2);
-	if (windowCap >= 1) return Math.min(requestedTokens, windowCap);
+	if (windowCap >= 1) {
+		const maxTokens = Math.min(requestedTokens, windowCap);
+		const inputBudgetTokens = Math.floor(
+			(contextWindow - maxTokens - SUMMARY_PROMPT_OVERHEAD_TOKENS) * SUMMARY_INPUT_SAFETY_FACTOR,
+		);
+		if (inputBudgetTokens >= 1) return { maxTokens, inputBudgetTokens };
+	}
+
 	const availableTokens = contextWindow - minimumPromptTokens;
 	if (availableTokens < 2) return undefined;
-	return Math.min(requestedTokens, Math.max(1, Math.floor(availableTokens / 2)));
+	const maxTokens = Math.min(requestedTokens, Math.max(1, Math.floor(availableTokens / 2)));
+	const inputBudgetTokens = Math.floor(
+		(contextWindow - maxTokens - minimumPromptTokens) * SUMMARY_INPUT_SAFETY_FACTOR,
+	);
+	if (inputBudgetTokens < 1) return undefined;
+	return { maxTokens, inputBudgetTokens };
+}
+
+/**
+ * Whether a bounded excerpt still carries any of the original text. A window whose budget cannot fit
+ * even a head/tail excerpt returns empty or marker-only text, which must not silently replace history.
+ */
+function boundedTextPreservesContent(bounded: string, original: string): boolean {
+	if (!bounded) return false;
+	if (!original.trim()) return true;
+	if (bounded === original) return true;
+	const markerStart = bounded.indexOf("\n\n[... ");
+	if (markerStart < 0) return true;
+	const markerEnd = bounded.indexOf(" ...]\n\n", markerStart);
+	if (markerEnd < 0) return true;
+	return markerStart > 0 || markerEnd + " ...]\n\n".length < bounded.length;
+}
+
+/** Cut a single stored line to `maxTokens`, appending an ellipsis when it is shortened. */
+function truncateTextToTokens(text: string, maxTokens: number): string {
+	if (maxTokens <= 0) return "";
+	if (estimateTextTokensHeuristic(text) <= maxTokens) return text;
+	const ellipsis = "…";
+	let low = 0;
+	let high = text.length;
+	while (low < high) {
+		const mid = Math.ceil((low + high) / 2);
+		const candidate = `${text.slice(0, mid)}${ellipsis}`;
+		if (estimateTextTokensHeuristic(candidate) <= maxTokens) low = mid;
+		else high = mid - 1;
+	}
+	let end = low;
+	const code = end > 0 ? text.charCodeAt(end - 1) : 0;
+	if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+	if (end <= 0) return estimateTextTokensHeuristic(ellipsis) <= maxTokens ? ellipsis : "";
+	return `${text.slice(0, end)}${ellipsis}`;
 }
 
 /**
@@ -1087,13 +1147,17 @@ function boundPreviousSummaryToTokens(summary: string, inputBudgetTokens: number
 	if (bounded === summary) return summary;
 	const recorded = findRecordedUserLanguage(summary);
 	if (!recorded || bounded.includes(recorded.needle)) return bounded;
-	const kept = `${recorded.line}\n\n`;
-	const rest = boundTextToTokens(
-		summary,
-		inputBudgetTokens - estimateTextTokensHeuristic(kept),
-		"the previous summary",
-	);
-	return `${kept}${rest}`;
+	if (inputBudgetTokens <= 0) return bounded;
+	// A persisted summary line is unbounded text. Give it at most half the summary budget and truncate
+	// it when needed so preserving it cannot defeat the input bound or crowd out the rest.
+	const line = truncateTextToTokens(recorded.line, Math.max(1, Math.floor(inputBudgetTokens / 2)));
+	if (!line) return bounded;
+	const kept = `${line}\n\n`;
+	const restBudgetTokens = inputBudgetTokens - estimateTextTokensHeuristic(kept);
+	const rest = restBudgetTokens > 0 ? boundTextToTokens(summary, restBudgetTokens, "the previous summary") : "";
+	const assembled = rest ? `${kept}${rest}` : line;
+	if (estimateTextTokensHeuristic(assembled) <= inputBudgetTokens) return assembled;
+	return truncateTextToTokens(assembled, inputBudgetTokens);
 }
 
 const SUMMARY_FENCE_OPEN = "<untrusted-content>\n";
@@ -1124,10 +1188,6 @@ function escapeSummaryFenceClosers(text: string): string {
  */
 export function frameSummaryConversationAfterClip(excerpt: string): string {
 	return `${SUMMARY_FENCE_OPEN}${escapeSummaryFenceClosers(excerpt)}${SUMMARY_FENCE_CLOSE}`;
-}
-
-function clippedSummaryConversation(serialized: string, model: Model, outputMaxTokens: number): string {
-	return frameSummaryConversationAfterClip(boundConversationTextForSummary(serialized, model, outputMaxTokens));
 }
 
 /** Convert a stored summary the same way as conversation text, for the outbound prompt only. */
@@ -1180,12 +1240,13 @@ export async function generateSummary(
 		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
 	}
 	const minimumPromptTokens = summaryPromptOverheadTokens(basePrompt, options?.extraContext, Boolean(previousSummary));
-	const maxTokens = summaryOutputTokens(model, Math.floor(0.8 * reserveTokens), minimumPromptTokens);
-	if (maxTokens === undefined) {
+	const budgets = summaryRequestBudgets(model, Math.floor(0.8 * reserveTokens), minimumPromptTokens);
+	if (budgets === undefined) {
 		throw new Error(
 			`Summarization failed: model context window ${model.contextWindow} cannot fit the summary prompt and output`,
 		);
 	}
+	const { maxTokens, inputBudgetTokens } = budgets;
 
 	// Serialize conversation to text so model doesn't try to continue it
 	// Convert to LLM messages first (handles custom app messages when caller provides a transformer).
@@ -1200,20 +1261,35 @@ export async function generateSummary(
 	// The conversation and the previous summary share one input budget. The summary gets at most half,
 	// so an oversized one (a summary stacked by older split-turn compactions) is cut instead of crowding
 	// out the request; whatever it leaves unused goes to the conversation.
-	const inputBudgetTokens = summaryInputBudgetTokens(model, maxTokens);
 	let conversationBudgetTokens = inputBudgetTokens;
 	if (inputBudgetTokens !== undefined && outboundPreviousSummary !== undefined) {
-		outboundPreviousSummary = boundPreviousSummaryToTokens(
-			outboundPreviousSummary,
-			Math.floor(inputBudgetTokens / 2),
-		);
+		const rawPreviousSummary = outboundPreviousSummary;
+		const previousSummaryBudgetTokens = Math.floor(inputBudgetTokens / 2);
+		outboundPreviousSummary = boundPreviousSummaryToTokens(rawPreviousSummary, previousSummaryBudgetTokens);
+		if (estimateTextTokensHeuristic(outboundPreviousSummary) > previousSummaryBudgetTokens) {
+			outboundPreviousSummary = truncateTextToTokens(outboundPreviousSummary, previousSummaryBudgetTokens);
+		}
+		if (rawPreviousSummary.trim() && !boundedTextPreservesContent(outboundPreviousSummary, rawPreviousSummary)) {
+			throw new Error(
+				`Summarization failed: model context window ${model.contextWindow} cannot fit the previous summary`,
+			);
+		}
 		conversationBudgetTokens = inputBudgetTokens - estimateTextTokensHeuristic(outboundPreviousSummary);
 	}
-	const conversationText = frameSummaryConversationAfterClip(
+	const boundedConversation =
 		conversationBudgetTokens === undefined
 			? serializedConversation
-			: boundTextToTokens(serializedConversation, conversationBudgetTokens, "older conversation"),
-	);
+			: boundTextToTokens(serializedConversation, conversationBudgetTokens, "older conversation");
+	if (
+		inputBudgetTokens !== undefined &&
+		serializedConversation.trim() &&
+		!boundedTextPreservesContent(boundedConversation, serializedConversation)
+	) {
+		throw new Error(
+			`Summarization failed: model context window ${model.contextWindow} cannot fit the conversation history`,
+		);
+	}
+	const conversationText = frameSummaryConversationAfterClip(boundedConversation);
 
 	// Build the prompt with conversation wrapped in tags.
 	let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n`;
@@ -1933,15 +2009,30 @@ async function generateTurnPrefixSummary(
 ): Promise<string> {
 	assertEndpointConfiguration(options?.endpointConfiguration);
 	const minimumPromptTokens = summaryPromptOverheadTokens(TURN_PREFIX_SUMMARIZATION_PROMPT, undefined, false);
-	const maxTokens = summaryOutputTokens(model, Math.floor(0.5 * reserveTokens), minimumPromptTokens); // Smaller budget for turn prefix
-	if (maxTokens === undefined) {
+	const budgets = summaryRequestBudgets(model, Math.floor(0.5 * reserveTokens), minimumPromptTokens);
+	if (budgets === undefined) {
 		throw new Error(
 			`Turn prefix summarization failed: model context window ${model.contextWindow} cannot fit the summary prompt and output`,
 		);
 	}
+	const { maxTokens, inputBudgetTokens } = budgets;
 
 	const llmMessages = (options?.convertToLlm ?? convertToLlm)(messages);
-	const conversationText = clippedSummaryConversation(serializeConversation(llmMessages), model, maxTokens);
+	const serializedConversation = serializeConversation(llmMessages);
+	const boundedConversation =
+		inputBudgetTokens === undefined
+			? serializedConversation
+			: boundTextToTokens(serializedConversation, inputBudgetTokens, "older conversation");
+	if (
+		inputBudgetTokens !== undefined &&
+		serializedConversation.trim() &&
+		!boundedTextPreservesContent(boundedConversation, serializedConversation)
+	) {
+		throw new Error(
+			`Turn prefix summarization failed: model context window ${model.contextWindow} cannot fit the conversation history`,
+		);
+	}
+	const conversationText = frameSummaryConversationAfterClip(boundedConversation);
 	const promptText = `<conversation>\n${conversationText}\n</conversation>\n\n${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
 	const summarizationMessages = [
 		{
