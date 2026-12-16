@@ -1025,6 +1025,30 @@ describe("desktop activity and preferences over the real transport", () => {
 		expect(sibling.sdk.settings.getGlobal("compaction.thresholdTokens")).toBe(64000);
 	});
 
+	test("a sibling preferences read spanning a global model.set observes the committed chain", async () => {
+		const f = await fixture();
+		const sibling = await f.open();
+		const started = Promise.withResolvers<void>();
+		const held = Promise.withResolvers<void>();
+		const original = SdkPreferenceControls.prototype.readProfiles;
+		vi.spyOn(SdkPreferenceControls.prototype, "readProfiles").mockImplementationOnce(async function (
+			this: SdkPreferenceControls,
+		) {
+			started.resolve();
+			await held.promise;
+			return original.call(this);
+		});
+		const pending = f.call<DesktopPreferences>("preferences.get", { sessionId: sibling.dto.id });
+		await started.promise;
+		try {
+			await f.call("model.set", { sessionId: f.first.dto.id, modelId: `${provider}/next`, scope: "global" });
+		} finally {
+			held.resolve();
+		}
+		const role = (await pending).defaults.roles.find(item => item.role === "default" && item.target === "modelRoles");
+		expect(role?.global).toEqual([`${provider}/next:off`]);
+	});
+
 	test("session profile selection changes real model/roles but not another session or durable default", async () => {
 		const f = await fixture();
 		const second = await f.open();

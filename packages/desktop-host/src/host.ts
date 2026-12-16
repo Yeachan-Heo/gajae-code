@@ -4807,12 +4807,16 @@ export class DesktopHost {
 			await this.#catalogRefreshTail;
 			// Each embedded session owns its own Settings snapshot. Refresh on demand after
 			// a global edit, not by replaying the write into every live conversation.
-			while ((this.#defaultsReadRevision.get(live.settings) ?? 0) < this.#defaultsRevision) {
+			for (;;) {
 				const revision = this.#defaultsRevision;
-				await live.settings.flushOrThrow();
-				this.#defaultsReadRevision.set(live.settings, revision);
+				if ((this.#defaultsReadRevision.get(live.settings) ?? 0) < revision) {
+					await live.settings.flushOrThrow();
+					this.#defaultsReadRevision.set(live.settings, revision);
+				}
+				// Availability checks may overlap another owner's global commit.
+				const preferences = await live.preferences.read();
+				if (revision === this.#defaultsRevision) return preferences;
 			}
-			return live.preferences.read();
 		}
 		if (method === "preferences.apply") {
 			const action = params.action;
@@ -5285,6 +5289,7 @@ export class DesktopHost {
 							requireAppliedPreference(
 								await controls.selectModel({ provider: model.provider, modelId: model.id, scope }),
 							);
+							if (scope === "global") this.#defaultsRevision++;
 						} finally {
 							controls.dispose();
 						}
