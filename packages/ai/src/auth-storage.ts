@@ -9091,6 +9091,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 
 		if (!this.#authCredentialsTableExists()) {
 			this.#createAuthCredentialsTable();
+			this.#createOAuthRefreshCompletionTrigger();
 			this.#writeAuthSchemaVersion(AUTH_SCHEMA_VERSION);
 			return;
 		}
@@ -9107,6 +9108,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		}
 
 		this.#createAuthCredentialIndexes();
+		this.#createOAuthRefreshCompletionTrigger();
 		this.#backfillCredentialIdentityKeys();
 		if (shouldWriteSchemaVersion) {
 			this.#writeAuthSchemaVersion(AUTH_SCHEMA_VERSION);
@@ -9165,6 +9167,40 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			);
 		`);
 		this.#createAuthCredentialIndexes();
+	}
+
+	#createOAuthRefreshCompletionTrigger(): void {
+		// Base-version owners complete a refresh by updating auth_credentials and
+		// deleting their lease in one transaction. That update is a known success,
+		// so retire the matching marker even when the refresh token is unchanged.
+		// Uncertain releases only delete the lease and keep the marker for the fence.
+		this.#db.run(`
+			CREATE TRIGGER IF NOT EXISTS retire_oauth_rejected_refresh_attempt_on_complete
+			AFTER UPDATE OF data ON auth_credentials
+			WHEN NEW.credential_type = 'oauth'
+				AND EXISTS (
+					SELECT 1 FROM oauth_refresh_leases l
+					JOIN oauth_rejected_refresh_attempts m
+						ON m.credential_id = l.credential_id
+						AND m.token_fingerprint = l.token_fingerprint
+					WHERE l.credential_id = NEW.id
+				)
+				AND CASE
+					WHEN json_valid(OLD.data) AND json_valid(NEW.data) THEN (
+						json_extract(OLD.data, '$.access') IS NOT json_extract(NEW.data, '$.access')
+						OR json_extract(OLD.data, '$.refresh') IS NOT json_extract(NEW.data, '$.refresh')
+						OR json_extract(OLD.data, '$.expires') IS NOT json_extract(NEW.data, '$.expires')
+					)
+					ELSE 0
+				END
+			BEGIN
+				DELETE FROM oauth_rejected_refresh_attempts
+				WHERE credential_id = NEW.id
+					AND token_fingerprint = (
+						SELECT token_fingerprint FROM oauth_refresh_leases WHERE credential_id = NEW.id
+					);
+			END;
+		`);
 	}
 
 	#createAuthCredentialIndexes(): void {
@@ -9398,7 +9434,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		rejectedAccessToken?: string,
 	): OAuthRefreshLeaseClaim {
 		const enteredAtMs = Date.now();
-		const claim = this.#db.transaction((): OAuthRefreshLeaseClaim => {
+		const claim = this.#db.transaction((): OAuthRefreshLeaseClaim | null => {
 			const effectiveNowMs = nowMs + Math.max(0, Date.now() - enteredAtMs);
 			const row = this.#withStatement(
 				"SELECT id, provider, credential_type, data, disabled_cause, identity_key, revision FROM auth_credentials WHERE id = ? AND disabled_cause IS NULL",
@@ -9447,7 +9483,11 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 						active.expires_at > effectiveNowMs
 					))
 			) {
-				throw new Error("OAuth refresh outcome is indeterminate; sign in again before reusing this credential");
+				// Commit the marker before surfacing the rejection so a base-version
+				// claimer cannot delete this lease and replay the token by inserting a
+				// new one without a matching marker.
+				this.#persistRejectedOAuthRefreshAttempt(credentialId, tokenFingerprint);
+				return null;
 			}
 			if (typeof active?.expires_at === "number" && active.expires_at > effectiveNowMs) {
 				if (active.owner === owner) {
@@ -9480,7 +9520,11 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			);
 			return { kind: "claimed", credential, lease: { credentialId, owner, tokenFingerprint } };
 		});
-		return claim.immediate();
+		const result = claim.immediate();
+		if (result === null) {
+			throw new Error("OAuth refresh outcome is indeterminate; sign in again before reusing this credential");
+		}
+		return result;
 	}
 
 	#persistRejectedOAuthRefreshAttempt(credentialId: number, tokenFingerprint: string): void {

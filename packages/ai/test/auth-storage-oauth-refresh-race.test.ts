@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
+import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -2358,5 +2359,204 @@ describe("AuthStorage OAuth refresh race", () => {
 			).toThrow("indeterminate");
 		}
 		if (firstClaim.kind === "claimed") expect(firstClaim.lease.tokenFingerprint).not.toContain("first-secret");
+	});
+
+	test("commits an indeterminate marker when rejecting an expired legacy lease and fences base claimers", async () => {
+		if (!authStorage || !(store instanceof SqliteAuthCredentialStore)) throw new Error("test setup failed");
+		const sqliteStore = store;
+		await authStorage.set("anthropic", {
+			type: "oauth",
+			access: "legacy-access",
+			refresh: "legacy-refresh",
+			expires: Date.now() - 60_000,
+		});
+		const id = sqliteStore.listAuthCredentials("anthropic")[0]!.id;
+		const now = Date.now();
+		const initial = sqliteStore.claimOAuthRefreshLease(id, "legacy-refresh", false, "legacy-owner", now, 50);
+		if (initial.kind !== "claimed") throw new Error("Expected initial legacy lease");
+		const baseDb = new Database(path.join(tempDir, "agent.db"));
+		try {
+			// Expire the lease without a marker, like an interrupted base-version owner.
+			baseDb.run("UPDATE oauth_refresh_leases SET expires_at = 0");
+			expect(() =>
+				sqliteStore.claimOAuthRefreshLease(id, "legacy-refresh", false, "head-owner", now + 1000, 50),
+			).toThrow("indeterminate");
+			expect(() =>
+				sqliteStore.claimOAuthRefreshLease(id, "legacy-refresh", true, "head-owner", now + 1000, 50),
+			).toThrow("indeterminate");
+			expect(
+				baseDb
+					.query("SELECT token_fingerprint FROM oauth_rejected_refresh_attempts WHERE credential_id = ?")
+					.get(id),
+			).toEqual({ token_fingerprint: initial.lease.tokenFingerprint });
+			// A base-version claimer cannot delete the expired lease and re-insert the token.
+			const baseClaim = baseDb.transaction(() => {
+				baseDb.query("DELETE FROM oauth_refresh_leases WHERE credential_id = ?").run(id);
+				baseDb
+					.query(
+						"INSERT INTO oauth_refresh_leases (credential_id, owner, token_fingerprint, expires_at) VALUES (?, ?, ?, ?)",
+					)
+					.run(id, "base-owner", initial.lease.tokenFingerprint, now + 60_000);
+			});
+			expect(() => baseClaim.immediate()).toThrow("OAuth refresh outcome is indeterminate");
+			expect(baseDb.query("SELECT owner FROM oauth_refresh_leases WHERE credential_id = ?").get(id)).toEqual({
+				owner: "legacy-owner",
+			});
+		} finally {
+			baseDb.close();
+		}
+	});
+
+	test("a cancelled rejected-token waiter's marker retires on base-version completion and recovers", async () => {
+		if (!authStorage || !(store instanceof SqliteAuthCredentialStore)) throw new Error("test setup failed");
+		const sqliteStore = store;
+		authStorage.setUsageProbeMode("cache-only");
+		await authStorage.set("anthropic", {
+			type: "oauth",
+			access: "rejected-access",
+			refresh: "shared-refresh",
+			expires: Date.now() + 3_600_000,
+		});
+		const id = sqliteStore.listAuthCredentials("anthropic")[0]!.id;
+		const fingerprint = crypto.createHash("sha256").update("shared-refresh").digest("hex");
+		const baseDb = new Database(path.join(tempDir, "agent.db"));
+		try {
+			// A base-version owner already holds the live refresh lease.
+			baseDb
+				.query(
+					"INSERT INTO oauth_refresh_leases (credential_id, owner, token_fingerprint, expires_at) VALUES (?, ?, ?, ?)",
+				)
+				.run(id, "base-owner", fingerprint, Date.now() + 60_000);
+
+			// The head waiter marks intent and returns busy, then is cancelled without polling again.
+			const waiter = sqliteStore.claimOAuthRefreshLease(
+				id,
+				"shared-refresh",
+				false,
+				"head-waiter",
+				Date.now(),
+				60_000,
+				undefined,
+				"rejected-access",
+			);
+			expect(waiter.kind).toBe("busy");
+			expect(
+				baseDb
+					.query("SELECT token_fingerprint FROM oauth_rejected_refresh_attempts WHERE credential_id = ?")
+					.get(id),
+			).toEqual({ token_fingerprint: fingerprint });
+
+			// The base owner completes successfully with the refresh token unchanged.
+			const row = baseDb
+				.query("SELECT credential_type, data, identity_key FROM auth_credentials WHERE id = ?")
+				.get(id) as { credential_type: string; data: string; identity_key: string | null };
+			const updatedData = JSON.stringify({
+				...(JSON.parse(row.data) as Record<string, unknown>),
+				access: "base-completed-access",
+				expires: Date.now() + 3_600_000,
+			});
+			const baseComplete = baseDb.transaction(() => {
+				baseDb
+					.query(
+						"UPDATE auth_credentials SET credential_type = ?, data = ?, identity_key = ?, revision = revision + 1, updated_at = strftime('%s','now') WHERE id = ?",
+					)
+					.run(row.credential_type, updatedData, row.identity_key, id);
+				baseDb
+					.query("DELETE FROM oauth_refresh_leases WHERE credential_id = ? AND owner = ?")
+					.run(id, "base-owner");
+			});
+			baseComplete.immediate();
+			expect(
+				baseDb
+					.query("SELECT COUNT(*) AS count FROM oauth_rejected_refresh_attempts WHERE credential_id = ?")
+					.get(id),
+			).toEqual({ count: 0 });
+			expect(
+				baseDb.query("SELECT COUNT(*) AS count FROM oauth_refresh_leases WHERE credential_id = ?").get(id),
+			).toEqual({ count: 0 });
+
+			// A later head refresh is no longer rejected as indeterminate.
+			await authStorage.reload();
+			vi.spyOn(oauthUtils, "refreshOAuthToken").mockResolvedValue({
+				access: "head-refreshed-access",
+				refresh: "shared-refresh",
+				expires: Date.now() + 3_600_000,
+			});
+			await authStorage.refreshCredentialById(id);
+			expect(sqliteStore.listAuthCredentials("anthropic")[0]?.credential).toMatchObject({
+				type: "oauth",
+				access: "head-refreshed-access",
+				refresh: "shared-refresh",
+			});
+		} finally {
+			baseDb.close();
+		}
+	});
+
+	test("retains a cancelled rejected-token waiter's marker when a base-version owner releases", async () => {
+		if (!authStorage || !(store instanceof SqliteAuthCredentialStore)) throw new Error("test setup failed");
+		const sqliteStore = store;
+		authStorage.setUsageProbeMode("cache-only");
+		await authStorage.set("anthropic", {
+			type: "oauth",
+			access: "rejected-access",
+			refresh: "shared-refresh",
+			expires: Date.now() + 3_600_000,
+		});
+		const id = sqliteStore.listAuthCredentials("anthropic")[0]!.id;
+		const fingerprint = crypto.createHash("sha256").update("shared-refresh").digest("hex");
+		const baseDb = new Database(path.join(tempDir, "agent.db"));
+		try {
+			baseDb
+				.query(
+					"INSERT INTO oauth_refresh_leases (credential_id, owner, token_fingerprint, expires_at) VALUES (?, ?, ?, ?)",
+				)
+				.run(id, "base-owner", fingerprint, Date.now() + 60_000);
+
+			// The head waiter marks intent and returns busy, then is cancelled without polling again.
+			const waiter = sqliteStore.claimOAuthRefreshLease(
+				id,
+				"shared-refresh",
+				false,
+				"head-waiter",
+				Date.now(),
+				60_000,
+				undefined,
+				"rejected-access",
+			);
+			expect(waiter.kind).toBe("busy");
+
+			// A metadata-only write during the lease window must not retire the marker.
+			const row = baseDb
+				.query("SELECT credential_type, data, identity_key FROM auth_credentials WHERE id = ?")
+				.get(id) as { credential_type: string; data: string; identity_key: string | null };
+			const metadataData = JSON.stringify({
+				...(JSON.parse(row.data) as Record<string, unknown>),
+				organizationName: "metadata-only-org",
+			});
+			baseDb
+				.query(
+					"UPDATE auth_credentials SET credential_type = ?, data = ?, identity_key = ?, revision = revision + 1, updated_at = strftime('%s','now') WHERE id = ?",
+				)
+				.run(row.credential_type, metadataData, row.identity_key, id);
+			expect(
+				baseDb
+					.query("SELECT COUNT(*) AS count FROM oauth_rejected_refresh_attempts WHERE credential_id = ?")
+					.get(id),
+			).toEqual({ count: 1 });
+
+			// An uncertain base release deletes only its lease; the marker stays fenced.
+			baseDb.query("DELETE FROM oauth_refresh_leases WHERE credential_id = ? AND owner = ?").run(id, "base-owner");
+			expect(
+				baseDb
+					.query("SELECT COUNT(*) AS count FROM oauth_rejected_refresh_attempts WHERE credential_id = ?")
+					.get(id),
+			).toEqual({ count: 1 });
+			expect(() =>
+				sqliteStore.claimOAuthRefreshLease(id, "shared-refresh", true, "head-owner", Date.now(), 50),
+			).toThrow("indeterminate");
+		} finally {
+			baseDb.close();
+		}
 	});
 });
