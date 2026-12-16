@@ -304,9 +304,14 @@ describe("generateSummary request stays within the context window", () => {
 			makeAssistantMessage("a".repeat(30_000)),
 		];
 
-		await generateSummary(messages, MODEL, 2_000, "test-key", undefined, undefined, summary);
+		const result = await generateSummary(messages, MODEL, 2_000, "test-key", undefined, undefined, summary);
 
 		expect(captured).toHaveLength(1);
+		const maxTokens = Math.floor(0.8 * 2_000);
+		expect(estimateTextTokensHeuristic(result)).toBeLessThanOrEqual(maxTokens);
+		expect(result).toContain("- User language: ");
+		expect(result).toContain("…");
+		expect(result).not.toContain(oversizedLine);
 		const promptText = (captured[0].messages[0].content as Array<{ type: "text"; text: string }>)[0].text;
 		const previousBlock = promptText.slice(
 			promptText.indexOf("<previous-summary>"),

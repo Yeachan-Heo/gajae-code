@@ -519,6 +519,7 @@ describe("compaction summaries record the user's language", () => {
 					reserveTokens: 2_048,
 					remoteEnabled: true,
 					remoteEndpoint: "https://compaction.example.test/summarize",
+					remoteEndpointMaxTokens: true,
 				},
 				tokenCorrection: { ratio: 1, keepRecentTokensCorrected: 1 },
 			},
@@ -534,6 +535,90 @@ describe("compaction summaries record the user's language", () => {
 		expect(result.summary).toContain("- User language: Korean");
 		expect(result.summary).toContain("## Progress\n- Latest step");
 		expect(complete).not.toHaveBeenCalled();
+	});
+
+	it("preserves the legacy remote request shape by default and still bounds the returned summary", async () => {
+		let sentBody: Record<string, unknown> | undefined;
+		const oversizedSummary = [
+			"## Goal\nKeep the legacy endpoint working",
+			"## Constraints & Preferences\n- User language: Korean",
+			"remote summary ".repeat(10_000),
+			"## Progress\n- Latest step",
+		].join("\n\n");
+		using _hook = hookFetch(async (_input, init) => {
+			sentBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+			return Response.json({ summary: oversizedSummary });
+		});
+
+		const result = await compact(
+			{
+				firstKeptEntryId: "kept-1",
+				messagesToSummarize: [],
+				turnPrefixMessages: [makeAssistantMessage("Running the test suite now.")],
+				recentMessages: [],
+				isSplitTurn: true,
+				tokensBefore: 10,
+				previousSummary: "## Goal\nFix the build\n\n## Constraints & Preferences\n- User language: Korean",
+				fileOps: createFileOps(),
+				settings: {
+					...DEFAULT_COMPACTION_SETTINGS,
+					reserveTokens: 2_048,
+					remoteEnabled: true,
+					remoteEndpoint: "https://compaction.example.test/summarize",
+				},
+				tokenCorrection: { ratio: 1, keepRecentTokensCorrected: 1 },
+			},
+			MODEL,
+			"test-key",
+		);
+
+		expect(sentBody).toBeDefined();
+		expect(Object.keys(sentBody!).sort()).toEqual(["prompt", "systemPrompt"]);
+		const maxTokens = Math.floor(0.8 * 2_048);
+		expect(estimateTextTokensHeuristic(result.summary)).toBeLessThanOrEqual(maxTokens);
+		expect(result.summary).toContain("- User language: Korean");
+		expect(result.summary).toContain("characters of the remote summary elided to fit within the model output budget");
+	});
+
+	it("bounds a local update after restoring an oversized persisted language line", async () => {
+		const captured: Context[] = [];
+		const requests: Array<{ context: Context; maxTokens?: number }> = [];
+		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context, options) => {
+			captured.push(context as Context);
+			requests.push({ context: context as Context, maxTokens: (options as { maxTokens?: number })?.maxTokens });
+			return makeAssistantMessage("## Goal\nFix the build");
+		});
+		const oversizedLine = `- User language: ${"K".repeat(80_000)}`;
+		const previousSummary = [
+			"## Goal\nFix the build",
+			"## Constraints & Preferences",
+			oversizedLine,
+			"## Progress\n- Latest step",
+		].join("\n\n");
+
+		const result = await compact(
+			{
+				firstKeptEntryId: "kept-1",
+				messagesToSummarize: [],
+				turnPrefixMessages: [makeAssistantMessage("Running the test suite now.")],
+				recentMessages: [],
+				isSplitTurn: true,
+				tokensBefore: 10,
+				previousSummary,
+				fileOps: createFileOps(),
+				settings: { ...DEFAULT_COMPACTION_SETTINGS, reserveTokens: 2_048, remoteEnabled: false },
+				tokenCorrection: { ratio: 1, keepRecentTokensCorrected: 1 },
+			},
+			MODEL,
+			"test-key",
+		);
+
+		expect(captured).toHaveLength(1);
+		expect(requests[0].maxTokens).toBeGreaterThan(0);
+		expect(estimateTextTokensHeuristic(result.summary)).toBeLessThanOrEqual(requests[0].maxTokens as number);
+		expect(result.summary).toContain("- User language: ");
+		expect(result.summary).toContain("…");
+		expect(result.summary).not.toContain(oversizedLine);
 	});
 
 	it("keeps one bounded summary when every turn after a compaction is split again", async () => {

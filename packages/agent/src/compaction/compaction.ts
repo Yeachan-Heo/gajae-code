@@ -148,6 +148,8 @@ export interface CompactionSettings {
 	autoContinue?: boolean;
 	remoteEnabled?: boolean;
 	remoteEndpoint?: string;
+	/** Send `maxTokens` to the configured generic remote endpoint (opt-in). */
+	remoteEndpointMaxTokens?: boolean;
 }
 
 export type RemoteCompactionFallbackHealthEvent =
@@ -875,6 +877,8 @@ export interface SummaryOptions {
 	promptOverride?: string;
 	extraContext?: string[];
 	remoteEndpoint?: string;
+	/** Send `maxTokens` to `remoteEndpoint`; off by default to preserve the legacy request shape. */
+	remoteEndpointMaxTokens?: boolean;
 	remoteInstructions?: string;
 	initiatorOverride?: MessageAttribution;
 	/**
@@ -1335,14 +1339,15 @@ function boundPreviousSummaryToTokens(summary: string, inputBudgetTokens: number
 }
 
 /**
- * Bound a remote summary to the output cap we asked the endpoint to honor. The generic endpoint contract
- * only requires a `summary`, so an over-limit response is clipped instead of failing compaction.
+ * Bound a generated summary to the model output budget. Both local and generic remote endpoints can
+ * return more than requested (and preserving a persisted language line can add an unbounded value),
+ * so the final summary is clipped instead of persisted over budget or failing compaction.
  */
-function boundRemoteSummaryToTokens(summary: string, maxTokens: number): string {
+function boundSummaryToOutputBudgetToTokens(summary: string, maxTokens: number, what: string): string {
 	const bounded = boundSummaryPreservingRecordedLanguageToTokens(
 		summary,
 		maxTokens,
-		"the remote summary",
+		what,
 		"to fit within the model output budget",
 	);
 	if (bounded) return bounded;
@@ -1501,16 +1506,17 @@ export async function generateSummary(
 	];
 
 	if (options?.remoteEndpoint) {
-		const remote = await requestRemoteCompaction(
-			options.remoteEndpoint,
-			{
-				systemPrompt: SUMMARIZATION_SYSTEM_PROMPT,
-				prompt: promptText,
-				maxTokens,
-			},
-			signal,
+		const remoteRequest = {
+			systemPrompt: SUMMARIZATION_SYSTEM_PROMPT,
+			prompt: promptText,
+			...(options.remoteEndpointMaxTokens ? { maxTokens } : {}),
+		};
+		const remote = await requestRemoteCompaction(options.remoteEndpoint, remoteRequest, signal);
+		return boundSummaryToOutputBudgetToTokens(
+			preserveRecordedUserLanguage(remote.summary, previousSummary),
+			maxTokens,
+			"the remote summary",
 		);
-		return boundRemoteSummaryToTokens(preserveRecordedUserLanguage(remote.summary, previousSummary), maxTokens);
 	}
 
 	const response = await instrumentedCompleteSimple(
@@ -1543,7 +1549,11 @@ export async function generateSummary(
 		.map(c => c.text)
 		.join("\n");
 
-	return preserveRecordedUserLanguage(textContent, previousSummary);
+	return boundSummaryToOutputBudgetToTokens(
+		preserveRecordedUserLanguage(textContent, previousSummary),
+		maxTokens,
+		"the local summary",
+	);
 }
 
 // ============================================================================
@@ -2022,6 +2032,7 @@ export async function compact(
 		promptOverride: options?.promptOverride,
 		extraContext: options?.extraContext,
 		remoteEndpoint: settings.remoteEnabled === false ? undefined : settings.remoteEndpoint,
+		remoteEndpointMaxTokens: settings.remoteEndpointMaxTokens === true,
 		remoteInstructions: options?.remoteInstructions,
 		initiatorOverride: options?.initiatorOverride,
 		maintenanceCall: options?.maintenanceCall,

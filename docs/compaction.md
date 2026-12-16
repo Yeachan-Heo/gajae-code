@@ -219,10 +219,10 @@ A split turn that directly follows a compaction is merged into the previous summ
 
 Remote summarization modes:
 
-- If `compaction.remoteEndpoint` is set and remote compaction is enabled, local summary generation POSTs:
-  - `{ systemPrompt, prompt, maxTokens }`
-  - `maxTokens` is the maximum summary output tokens the endpoint should return.
-- Expects JSON containing at least `{ summary }`. If an endpoint returns a longer summary than `maxTokens`, the client bounds it to the output budget instead of failing compaction.
+- If `compaction.remoteEndpoint` is set and remote compaction is enabled, local summary generation POSTs the legacy shape:
+  - `{ systemPrompt, prompt }`
+  - Set `compaction.remoteEndpointMaxTokens` to `true` only when the endpoint accepts the optional output cap; the request then also includes `maxTokens`, the maximum summary output tokens the endpoint should return. Legacy endpoints that reject unknown fields keep working with the default `false`.
+- Expects JSON containing at least `{ summary }`. The client bounds the summary to the model output budget, including a restored recorded language line, instead of failing compaction or persisting an oversized summary.
 - For OpenAI/OpenAI code provider models, compaction first tries the provider-native `/responses/compact` endpoint when remote compaction is enabled. It preserves provider replacement history in `preserveData.openaiRemoteCompaction` and falls back to local summarization if that native request fails.
 
 ### Handoff generation
@@ -387,6 +387,7 @@ From `settings-schema.ts`:
 - `compaction.autoContinue` = `true` (gated on unfinished work; see above)
 - `compaction.remoteEnabled` = `true`
 - `compaction.remoteEndpoint` = `undefined`
+- `compaction.remoteEndpointMaxTokens` = `false`
 - `compaction.thresholdPercent` = `-1` and `compaction.thresholdTokens` = `-1`; when no positive override is set and adaptive mode is disabled, the default auto-compaction threshold is `min(contextWindow - max(15% of contextWindow, reserveTokens), 300,000)`. While opt-in context promotion is active, the promoted model uses its uncapped reserve-based threshold to benefit from the larger context window.
 - `compaction.adaptive.enabled` = `false`
 - `compaction.adaptive.baseThresholdPercent` = `85`, `compaction.adaptive.aggression` = `0.15`, `compaction.adaptive.turnWindow` = `15` minutes, and `compaction.adaptive.minThresholdPercent` = `50`; when enabled, the adaptive base replaces the sentinel reserve-based percentage and is lowered only for sustained high-context, high-call-rate sessions
