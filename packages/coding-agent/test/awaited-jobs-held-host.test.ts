@@ -234,6 +234,31 @@ test("ordinary awaited delivery publishes its queued generation once and clears 
 	}
 });
 
+test("a committed successor cannot observe a predecessor batch while retirement is pending", async () => {
+	const h = await awaitedJobSession();
+	const manager = h.session.sessionManager;
+	const identity = manager.getSessionIdentityGeneration();
+	const generation = vi.spyOn(manager, "getSessionIdentityGeneration").mockReturnValue(identity);
+	try {
+		await h.session.prompt("launch");
+		const queued = Promise.withResolvers<void>();
+		h.session.onQueuedAwaitedResult(queued.resolve);
+		h.complete();
+		await queued.promise;
+		const batch = h.session.queuedAwaitedResultGeneration;
+		expect(batch).toBeTypeOf("number");
+		// Simulate the manager's publication boundary without draining the old yield queue.
+		generation.mockReturnValue(identity + 1);
+		expect(h.session.yieldQueue.has("async-result")).toBe(true);
+		expect(h.session.queuedAwaitedResultGeneration).toBeUndefined();
+		generation.mockReturnValue(identity);
+		expect(h.session.queuedAwaitedResultGeneration).toBe(batch);
+	} finally {
+		generation.mockRestore();
+		await h.dispose();
+	}
+}, 10_000);
+
 test("a branch cannot claim the predecessor's queued result during adoption", async () => {
 	const h = await awaitedJobSession();
 	try {

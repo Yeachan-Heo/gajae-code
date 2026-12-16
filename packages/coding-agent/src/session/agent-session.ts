@@ -5001,9 +5001,11 @@ export class AgentSession {
 	/** In-process observers of awaited results entering the yield queue; one wrapper per subscription. */
 	readonly #queuedAwaitedResultListeners = new Set<{ listener: () => void }>();
 	#queuedAwaitedResultNoticeScheduled = false;
-	#queuedAwaitedEntries = new WeakSet<object>();
+	#queuedAwaitedEntries = new WeakMap<object, number>();
 	readonly #isQueuedAwaitedEntry = (entry: unknown): boolean =>
-		typeof entry === "object" && entry !== null && this.#queuedAwaitedEntries.has(entry);
+		typeof entry === "object" &&
+		entry !== null &&
+		this.#queuedAwaitedEntries.get(entry) === this.sessionManager.getSessionIdentityGeneration();
 	/** Awaited result batches taken out of the queue and not yet accepted or refused: a queue drop cannot reach them. */
 	#awaitedDeliveriesInFlight = 0;
 	/** Counts queue drops, so a delivery can tell that one happened while it was in flight. */
@@ -9240,7 +9242,7 @@ export class AgentSession {
 		// and its parked ingress at adoption, even for sessions without an agent id.
 		this.#awaitedJobs.clear();
 		// Old rows can survive until asynchronous handoff cleanup finishes.
-		this.#queuedAwaitedEntries = new WeakSet();
+		this.#queuedAwaitedEntries = new WeakMap();
 		this.#awaitedResultGeneration++;
 		this.#awaitedResultPending = false;
 		this.#deferHeldAwaitedResults = false;
@@ -9279,6 +9281,9 @@ export class AgentSession {
 	}
 
 	async #deliverAwaitedJobs(): Promise<void> {
+		// Formatting may straddle adoption. The manager exposes a committed successor before
+		// asynchronous retirement finishes, and a cancelled transition keeps the original generation.
+		const ownerIdentity = this.sessionManager.getSessionIdentityGeneration();
 		const delivered = await this.#awaitedJobs.deliver(async (jobs, isCurrent) => {
 			const endpointId = this.#ownedAsyncJobManager && AsyncJobManager.endpointIdOf(this.#ownedAsyncJobManager);
 			const fallbackBytes = Math.floor((64 * 1024) / jobs.length);
@@ -9322,7 +9327,7 @@ export class AgentSession {
 			this.#awaitedResultPending = true;
 			for (const entry of entries) {
 				this.#ownedAsyncJobManager?.retainDeliveryClaim(entry.job);
-				this.#queuedAwaitedEntries.add(entry);
+				this.#queuedAwaitedEntries.set(entry, ownerIdentity);
 				this.yieldQueue.enqueue("async-result", entry);
 			}
 		});
