@@ -65,7 +65,7 @@ test("resolveApiKeyConfigValue rejects header-incompatible and blank values whil
 	}
 });
 
-test("structured API keys resolve by their bearer token, while setup checks the full value it sends", async () => {
+test("structured API keys resolve by their bearer token only for providers whose adapters unwrap them", async () => {
 	// Kiro and GitHub Copilot store `{ token, ... }` and send only `token` as the bearer.
 	const formatted = JSON.stringify(
 		{ token: "kiro-access-token", profileArn: "arn:aws:codewhisperer:profile/x" },
@@ -73,21 +73,36 @@ test("structured API keys resolve by their bearer token, while setup checks the 
 		2,
 	);
 	expect(formatted).toContain("\n");
-	await expect(resolveApiKeyConfigValue(formatted)).resolves.toBe(formatted);
-	// Setup and discovery send the whole value as the bearer, so the formatted wrapper fails there.
 	expect(isHeaderCompatibleApiKey(formatted)).toBe(false);
+	for (const provider of ["kiro", "github-copilot"]) {
+		await expect(resolveApiKeyConfigValue(formatted, undefined, provider)).resolves.toBe(formatted);
+	}
+	// Generic/custom providers send the whole value as the bearer, so a wrapper that fits only
+	// by its token is rejected for them (and when no provider is known).
+	await expect(resolveApiKeyConfigValue(formatted, undefined, "custom-provider")).resolves.toBeUndefined();
+	await expect(resolveApiKeyConfigValue(formatted)).resolves.toBeUndefined();
+	const wrapped = JSON.stringify({ token: "safe", tenant: "한글" });
+	expect(isHeaderCompatibleApiKey(wrapped)).toBe(false);
+	await expect(resolveApiKeyConfigValue(wrapped, undefined, "kiro")).resolves.toBe(wrapped);
+	await expect(resolveApiKeyConfigValue(wrapped, undefined, "github-copilot")).resolves.toBe(wrapped);
+	await expect(resolveApiKeyConfigValue(wrapped, undefined, "custom-provider")).resolves.toBeUndefined();
 	expect(isHeaderCompatibleApiKey(JSON.stringify({ token: "kiro-access-token" }))).toBe(true);
 
 	const badToken = JSON.stringify({ token: "kiro-\u200b-token" });
-	await expect(resolveApiKeyConfigValue(badToken)).resolves.toBeUndefined();
-	await expect(resolveApiKeyConfigValue(JSON.stringify({ token: "" }, null, 2))).resolves.toBeUndefined();
+	await expect(resolveApiKeyConfigValue(badToken, undefined, "kiro")).resolves.toBeUndefined();
+	await expect(resolveApiKeyConfigValue(badToken, undefined, "github-copilot")).resolves.toBeUndefined();
+	await expect(resolveApiKeyConfigValue(badToken, undefined, "custom-provider")).resolves.toBeUndefined();
+	await expect(
+		resolveApiKeyConfigValue(JSON.stringify({ token: "" }, null, 2), undefined, "kiro"),
+	).resolves.toBeUndefined();
 	// A value that fits the header as given is never discarded for its `token` field: a custom
 	// provider may use an opaque JSON key, and setup accepts it as written.
 	const opaque = JSON.stringify({ token: "", tenant: "acme" });
 	expect(isHeaderCompatibleApiKey(opaque)).toBe(true);
+	await expect(resolveApiKeyConfigValue(opaque, undefined, "custom-provider")).resolves.toBe(opaque);
 	await expect(resolveApiKeyConfigValue(opaque)).resolves.toBe(opaque);
 
 	// JSON without a string token is an ordinary literal and keeps the literal rule.
-	await expect(resolveApiKeyConfigValue('{\n"key": "x"}')).resolves.toBeUndefined();
-	await expect(resolveApiKeyConfigValue('{"key":"x"}')).resolves.toBe('{"key":"x"}');
+	await expect(resolveApiKeyConfigValue('{\n"key": "x"}', undefined, "kiro")).resolves.toBeUndefined();
+	await expect(resolveApiKeyConfigValue('{"key":"x"}', undefined, "custom-provider")).resolves.toBe('{"key":"x"}');
 });

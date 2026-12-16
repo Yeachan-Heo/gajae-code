@@ -27,7 +27,7 @@ import {
 	type UsageProvider,
 	type UsageReport,
 } from "./usage";
-
+import { isHeaderCompatibleStoredApiKey } from "./utils/api-key-compat";
 import {
 	getOAuthApiKey,
 	getOAuthProvider,
@@ -910,8 +910,9 @@ export type AuthStorageOptions = {
 	 * - coding-agent injects its resolveConfigValue (supports "!command" syntax via pi-natives)
 	 * - Default: checks environment variable first, then treats as literal
 	 * `cacheScope` changes whenever the provider credential configuration changes.
+	 * `provider` is the storage provider whose stored API key is being resolved.
 	 */
-	configValueResolver?: (config: string, cacheScope?: string) => Promise<string | undefined>;
+	configValueResolver?: (config: string, cacheScope?: string, provider?: string) => Promise<string | undefined>;
 	/**
 	 * Optional callback fired when AuthStorage automatically disables a
 	 * credential because something detected it as no longer usable — today
@@ -1803,7 +1804,7 @@ export class AuthStorage {
 	#sharedProviderConfigurationGenerations = new Map<string, number>();
 	#fallbackGeneration = 0;
 	#store: AuthCredentialStore;
-	#configValueResolver: (config: string, cacheScope?: string) => Promise<string | undefined>;
+	#configValueResolver: (config: string, cacheScope?: string, provider?: string) => Promise<string | undefined>;
 	#resolvedStoredApiKeyValues: Map<string, Map<string, { fingerprint: string; usable: boolean }>> = new Map();
 	#storedApiKeyResolutionInFlight: Map<string, Map<string, Promise<string | undefined>>> = new Map();
 	#refreshOAuthCredentialOverride?: AuthStorageOptions["refreshOAuthCredential"];
@@ -7780,7 +7781,13 @@ export class AuthStorage {
 		};
 		void (async () => {
 			try {
-				const value = await this.#configValueResolver(key, String(configurationGeneration));
+				const resolved = await this.#configValueResolver(key, String(configurationGeneration), storageProvider);
+				const value =
+					resolved !== undefined &&
+					resolved.trim().length > 0 &&
+					isHeaderCompatibleStoredApiKey(storageProvider, resolved)
+						? resolved
+						: undefined;
 				const published = publish(value);
 				// A retired generation must not return a value it could no longer publish.
 				resolve(published ? value : undefined);
@@ -7800,8 +7807,11 @@ export class AuthStorage {
 		return promise;
 	}
 	#storedApiKeyUsability(provider: string, key: string): boolean | undefined {
-		if (!key.startsWith("!")) return true;
-		return this.#resolvedStoredApiKeyValues.get(resolveOAuthStorageProvider(provider))?.get(key)?.usable;
+		if (key.startsWith("!")) {
+			return this.#resolvedStoredApiKeyValues.get(resolveOAuthStorageProvider(provider))?.get(key)?.usable;
+		}
+		const effective = process.env[key] || key;
+		return effective.trim().length > 0 && isHeaderCompatibleStoredApiKey(provider, effective);
 	}
 
 	#hasUsableResolvedStoredApiKey(provider: string, key: string): boolean {
@@ -8148,7 +8158,7 @@ export class AuthStorage {
 				);
 			}
 			const generation = this.#getSharedProviderConfigurationGeneration(provider);
-			const resolved = await this.#configValueResolver(credential.key, String(generation));
+			const resolved = await this.#configValueResolver(credential.key, String(generation), provider);
 			return generation === this.#getSharedProviderConfigurationGeneration(provider) && resolved === apiKey;
 		}
 		if (credential.access === apiKey) return true;

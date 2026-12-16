@@ -4,7 +4,10 @@
  * Note: command execution is async to avoid blocking the TUI.
  */
 
+import { isHeaderCompatibleApiKey, isHeaderCompatibleStoredApiKey } from "@gajae-code/ai/utils/api-key-compat";
 import type { executeShell as executeShellFn } from "@gajae-code/natives";
+
+export { isHeaderCompatibleApiKey, isHeaderCompatibleStoredApiKey };
 
 let executeShellLoad: Promise<typeof executeShellFn> | undefined;
 
@@ -36,57 +39,23 @@ export async function resolveConfigValue(config: string, cacheScope?: string): P
 }
 
 /**
- * Whether an HTTP `Authorization: Bearer` header can carry the API key exactly as given: no
- * C0/C1 control characters and accepted by the runtime `Headers` constructor. Setup and
- * discovery send the whole value as the bearer, so this never unwraps structured keys.
- */
-export function isHeaderCompatibleApiKey(key: string): boolean {
-	if (!key || /[\u0000-\u001f\u007f-\u009f]/.test(key)) return false;
-	try {
-		new Headers({ authorization: `Bearer ${key}` });
-		return true;
-	} catch {
-		return false;
-	}
-}
-
-/**
- * Header compatibility for a stored credential of any provider. Most providers send the whole
- * value, so a value that fits the header as given is always usable: whatever setup accepted
- * still resolves, including an opaque JSON key whose `token` field is empty. Kiro and GitHub
- * Copilot store `{ token, ... }` and send only `token`, so a JSON wrapper formatted across
- * lines is also usable when its token fits the header.
- */
-function isHeaderCompatibleStoredCredential(key: string): boolean {
-	if (isHeaderCompatibleApiKey(key)) return true;
-	const token = structuredApiKeyToken(key);
-	return token !== undefined && isHeaderCompatibleApiKey(token);
-}
-
-function structuredApiKeyToken(key: string): string | undefined {
-	if (!key.trimStart().startsWith("{")) return undefined;
-	try {
-		const parsed: unknown = JSON.parse(key);
-		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
-		const token = (parsed as { token?: unknown }).token;
-		return typeof token === "string" ? token : undefined;
-	} catch {
-		return undefined;
-	}
-}
-
-/**
  * Resolve a stored API key config value (`!command`, environment variable name, or literal)
- * while enforcing header compatibility. Command syntax is determined from the raw stored
- * reference in `resolveConfigValue`; resolved values that begin with `!` are accepted as long
- * as they are non-empty and header-compatible. Returns `undefined` when resolution fails, or
- * when the effective value is empty or cannot be carried in an HTTP Authorization header.
+ * while enforcing provider-aware header compatibility. Command syntax is determined from the raw
+ * stored reference in `resolveConfigValue`; resolved values that begin with `!` are accepted as
+ * long as they are non-empty and header-compatible. Returns `undefined` when resolution fails,
+ * or when the effective value is empty or cannot be carried in an HTTP Authorization header by
+ * the provider's adapter (structured `{ token, ... }` wrappers are only unwrapped by Kiro and
+ * GitHub Copilot; every other provider must resolve to a full header-compatible value).
  */
-export async function resolveApiKeyConfigValue(config: string, cacheScope?: string): Promise<string | undefined> {
+export async function resolveApiKeyConfigValue(
+	config: string,
+	cacheScope?: string,
+	provider?: string,
+): Promise<string | undefined> {
 	const resolved = await resolveConfigValue(config, cacheScope);
 	if (resolved === undefined) return undefined;
 	const trimmed = resolved.trim();
-	if (!trimmed || !isHeaderCompatibleStoredCredential(resolved)) {
+	if (!trimmed || !isHeaderCompatibleStoredApiKey(provider, resolved)) {
 		return undefined;
 	}
 	return resolved;

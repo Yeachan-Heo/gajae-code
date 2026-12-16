@@ -14,7 +14,7 @@ import { $pickCredentialEnv, $rotatingCredentialEnv } from "@gajae-code/utils/en
 import { FileLockAcquireError, isPersistentLockFailure } from "../config/file-lock";
 import type { ProviderDiscoveryStatus } from "../config/model-discovery-manager";
 import { resolveApiKeyConfig } from "../config/model-registry";
-import { isHeaderCompatibleApiKey } from "../config/resolve-config-value";
+import { isHeaderCompatibleApiKey, isHeaderCompatibleStoredApiKey } from "../config/resolve-config-value";
 import type { AgentSession } from "../session/agent-session";
 import type { SessionManager } from "../session/session-manager";
 import {
@@ -498,8 +498,8 @@ export class ProviderSetupControls {
 			if (auth.getStoredApiKeyUsability(provider, row.id) !== true) return false;
 			const rawKey = row.credential.key;
 			if (rawKey.startsWith("!")) return true;
-			const effective = (Object.hasOwn(process.env, rawKey) && process.env[rawKey]) || rawKey;
-			return effective.trim().length > 0 && isHeaderCompatibleApiKey(effective);
+			const effective = process.env[rawKey] || rawKey;
+			return effective.trim().length > 0 && isHeaderCompatibleStoredApiKey(provider, effective);
 		});
 	}
 

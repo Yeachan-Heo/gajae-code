@@ -48,7 +48,7 @@ interface ModelRegistryModule {
 
 interface ConfigValueResolverModule {
 	resolveConfigValue(config: string, cacheScope?: string): Promise<string | undefined>;
-	resolveApiKeyConfigValue(config: string, cacheScope?: string): Promise<string | undefined>;
+	resolveApiKeyConfigValue(config: string, cacheScope?: string, provider?: string): Promise<string | undefined>;
 }
 
 // The models-config validator and loader live in model-registry, which is
