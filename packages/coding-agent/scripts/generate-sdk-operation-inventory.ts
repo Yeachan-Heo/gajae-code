@@ -196,6 +196,8 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"test-only SDK terminal-event handler completion barrier, not a user-facing SDK control seam",
 	"agent_session:setCancelAndSubmitAbortOutcomeProviderForTests":
 		"test-only cancellation seam, not a user-facing SDK control seam",
+	"agent_session:discardQueuedAwaitedResult":
+		"in-process companion to onQueuedAwaitedResult; requires an owner-local token, not a remote abort operation",
 	"agent_session:awaitDisposeCompletion": "in-process teardown join, not a user-facing SDK control seam",
 	"agent_session:canReleaseDependenciesAfterDisposeFailure":
 		"in-process dependency ownership check requiring the exact disposal error, not a serializable SDK operation",

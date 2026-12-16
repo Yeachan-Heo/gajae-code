@@ -359,6 +359,34 @@ test("a branch cannot claim the predecessor's queued result during adoption", as
 	}
 }, 10_000);
 
+test("discarding a queued awaited outcome preserves parked ordinary outcomes and notifications", async () => {
+	const h = await awaitedJobSession();
+	const q = h.session.yieldQueue;
+	const unregister = q.register<string>("fixture-notification", { build: () => null });
+	try {
+		await h.session.prompt("launch");
+		q.enqueue("async-result", { job: { id: "ordinary" }, generation: "", result: "OTHER" });
+		q.enqueue("fixture-notification", "unrelated");
+		const ready = Promise.withResolvers<void>();
+		h.session.onQueuedAwaitedResult(ready.resolve);
+		h.complete();
+		await ready.promise;
+		const generation = h.session.queuedAwaitedResultGeneration!;
+		expect(h.session.discardQueuedAwaitedResult(generation + 1)).toBe(false);
+		expect(h.session.queuedAwaitedResultGeneration).toBe(generation);
+		expect(h.session.discardQueuedAwaitedResult(generation)).toBe(true);
+		expect(h.session.discardQueuedAwaitedResult(generation)).toBe(false);
+		expect(q.has("async-result")).toBe(true);
+		expect(q.has("fixture-notification")).toBe(true);
+		expect(h.session.isAwaitingJobs).toBe(false);
+		expect(h.session.queuedAwaitedResultGeneration).toBeUndefined();
+		expect(h.events.filter(e => e.type === "notice" && e.source === "awaited-jobs")).toHaveLength(1);
+	} finally {
+		unregister();
+		await h.dispose();
+	}
+}, 10_000);
+
 test("an unrelated async result is never reported as a queued awaited result", async () => {
 	const h = await awaitedJobSession();
 	const listener = vi.fn();

@@ -290,6 +290,21 @@ export class YieldQueue {
 		this.#idleFlushPendingOwner = undefined;
 	}
 
+	/** Preserve other entries, their order and any scheduled delivery. */
+	discardAwaitedResults(onDrop: (entries: readonly unknown[]) => void): boolean {
+		const entries = this.#entries.get("async-result");
+		const matches = this.#options.isAwaitedResult;
+		if (!matches || !entries?.length) return false;
+		const dropped: unknown[] = [];
+		const retained: unknown[] = [];
+		for (const entry of entries) (matches(entry) ? dropped : retained).push(entry);
+		if (!dropped.length) return false;
+		if (retained.length) this.#entries.set("async-result", retained);
+		else this.#entries.delete("async-result");
+		onDrop(dropped);
+		return true;
+	}
+
 	/** Drop only the queued entries of a single kind, leaving other kinds intact. */
 	clearKind(kind: string): void {
 		this.#entries.delete(kind);

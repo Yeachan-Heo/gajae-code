@@ -9160,6 +9160,29 @@ export class AgentSession {
 			: undefined;
 	}
 
+	/** Synchronous idle-only cancellation. Unlike abort, this never clears unrelated ingress. */
+	discardQueuedAwaitedResult(generation: number): boolean {
+		if (
+			this.isStreaming ||
+			this.#awaitedDeliveriesInFlight ||
+			!Number.isSafeInteger(generation) ||
+			generation !== this.queuedAwaitedResultGeneration
+		)
+			return false;
+		const discarded = new Set<string>();
+		if (
+			!this.yieldQueue.discardAwaitedResults(entries => {
+				this.#awaitedResultPending = false;
+				this.#queuedAwaitedToken++;
+				this.#releaseDroppedYieldEntries("async-result", entries, discarded);
+			})
+		)
+			return false;
+		this.yieldQueue.rearmIdle();
+		this.#reportDiscardedAwaitedResults(discarded);
+		return true;
+	}
+
 	/**
 	 * In-process notification that an awaited result entered the yield queue,
 	 * by enqueue, by retention after a rejected delivery, or by a transition
@@ -21848,7 +21871,11 @@ export class AgentSession {
 		this.yieldQueue.clear((kind, entries) => this.#releaseDroppedYieldEntries(kind, entries, discarded));
 		this.#yieldDropEpoch++;
 		if (this.#awaitedDeliveriesInFlight === 0) this.#awaitedResultPending = false;
-		if (discarded?.size) {
+		if (discarded) this.#reportDiscardedAwaitedResults(discarded);
+	}
+
+	#reportDiscardedAwaitedResults(discarded: Set<string>): void {
+		if (discarded.size) {
 			this.emitNotice(
 				"warning",
 				`Stop discarded queued results for awaited jobs: ${[...discarded].join(", ")}.`,
