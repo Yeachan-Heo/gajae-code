@@ -7539,6 +7539,97 @@ describe("fresh-audit publication and sharing", () => {
 		}
 	});
 
+	it.skipIf(process.platform === "win32").each(["intent", "pointer", "parent", "pointer parent", "success"] as const)(
+		"syncs both cleanup indexes before the seed receipt: %s",
+		async failure => {
+			await submit();
+			const { session, sessionManager } = ctx;
+			const cwd = sessionManager.getCwd();
+			const sourceId = sessionManager.getSessionId();
+			const audit = await runFreshAudit(session);
+			const started = await runNativeRalplanCommand(["--session-id", sourceId, "Plan exports"], cwd);
+			expect(started.status, started.stderr).toBe(0);
+			const intentDir = retirement.restartCleanupIntentDir(cwd, sourceId);
+			const events: string[] = [];
+			const open = fsPromises.open;
+			const rename = fsPromises.rename;
+			const publication = vi.spyOn(fsPromises, "rename").mockImplementation(async (from, to) => {
+				await rename(from, to);
+				if (path.dirname(String(to)) === intentDir && String(to).endsWith(".json")) events.push("intent renamed");
+				if (path.basename(String(to)) === "fresh-audit-restart-source.json") events.push("pointer renamed");
+			});
+			const record = proof.recordRestartSeedProvenance;
+			const receipt = vi.spyOn(proof, "recordRestartSeedProvenance").mockImplementation(async (...args) => {
+				events.push("receipt");
+				return record(...args);
+			});
+			const files = vi.spyOn(fsPromises, "open").mockImplementation(async (file, flags, mode) => {
+				const handle = await open(file, flags, mode);
+				const name = String(file);
+				const kind =
+					path.dirname(name) === intentDir && name.includes(".json.tmp.")
+						? "intent"
+						: name.includes("fresh-audit-restart-source.json.tmp.")
+							? "pointer"
+							: undefined;
+				if (
+					kind ||
+					name === cwd ||
+					name === intentDir ||
+					name === path.join(cwd, ".gjc") ||
+					path.basename(name).startsWith("_session-")
+				) {
+					const sync = handle.sync.bind(handle);
+					vi.spyOn(handle, "sync").mockImplementation(async () => {
+						const parent = events.includes("pointer renamed") ? "pointer parent" : "parent";
+						const stage =
+							kind ??
+							(name === cwd
+								? parent
+								: path.basename(name).startsWith("_session-")
+									? "session"
+									: path.basename(name));
+						events.push(stage);
+						if (stage === failure) throw new Error("injected index sync failure");
+						await sync();
+					});
+				}
+				return handle;
+			});
+			try {
+				const restart = sdkModule.restartFromAuditArtifact(session, audit.artifact);
+				if (failure === "success") {
+					await restart;
+					expect(events.slice(0, 12)).toEqual([
+						"intent",
+						"intent renamed",
+						path.basename(intentDir),
+						"session",
+						".gjc",
+						"parent",
+						"pointer",
+						"pointer renamed",
+						"session",
+						".gjc",
+						"pointer parent",
+						"receipt",
+					]);
+				} else {
+					await expect(restart).rejects.toThrow("Could not prepare workflow retirement");
+					expect(events).toContain(failure);
+					expect(receipt).not.toHaveBeenCalled();
+					expect(sessionManager.getSessionId()).toBe(sourceId);
+					expect(restartSeeds(session)).toEqual([]);
+					expect(fs.existsSync(activeEntryPath(cwd, sourceId, "ralplan"))).toBe(true);
+				}
+			} finally {
+				files.mockRestore();
+				receipt.mockRestore();
+				publication.mockRestore();
+			}
+		},
+	);
+
 	it.each(["SDK", "TUI"])("keeps retirement preparation paths out of %s errors", async route => {
 		const cwd = ctx.tempDir;
 		const settings = ctx.session.settings.snapshot();

@@ -98,6 +98,8 @@ export type StateWritePolicy = "source" | "cache";
 
 export interface GuardedStateWriterOptions extends StateWriterOptions {
 	policy: StateWritePolicy;
+	/** Sync a 0600 source file before rename and its directory chain through cwd on POSIX. */
+	durableSource?: true;
 	/** Ordinary JSON revision reads with this bound reject corrupt or oversized existing records. */
 	revisionReadLimit?: number;
 	expectedRevision?: number;
@@ -120,8 +122,6 @@ export function guardedStateWriteReceipt(result: GuardedWriteResult): GuardedSta
 
 export interface StateWriterOptions {
 	cwd?: string;
-	/** Restrict ordinary guarded JSON source files to the current user at creation. */
-	sourceFileMode?: 0o600;
 	/**
 	 * Linux-only private durable source publication. The supplied directory is
 	 * the exact private subtree containing the target; existing paths are never
@@ -636,12 +636,42 @@ export async function reserveWorkflowRunDirectory(runDir: string, allowExisting:
 	}
 }
 
-async function atomicWrite(filePath: string, content: string, mode?: 0o600): Promise<string> {
+// Locks and earlier writes may already have created directories without syncing them.
+// Persist every link, not just the directories created by this invocation of mkdir.
+async function syncPublicationParents(filePath: string, cwd: string): Promise<void> {
+	if (process.platform === "win32") return;
+	let directory = path.dirname(filePath);
+	for (;;) {
+		const handle = await fs.open(directory, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
+		try {
+			await handle.sync();
+		} finally {
+			await handle.close();
+		}
+		if (directory === cwd) return;
+		const parent = path.dirname(directory);
+		if (parent === directory) throw new Error("Source publication escaped the workspace");
+		directory = parent;
+	}
+}
+
+async function atomicWrite(filePath: string, content: string, durableCwd?: string): Promise<string> {
 	await fs.mkdir(path.dirname(filePath), { recursive: true });
 	const tmpPath = tempPathFor(filePath);
+	const handle = durableCwd ? await fs.open(tmpPath, "wx", 0o600) : undefined;
 	try {
-		await fs.writeFile(tmpPath, content, { encoding: "utf-8", mode, flag: mode ? "wx" : "w" });
+		if (handle) {
+			try {
+				await handle.writeFile(content, "utf-8");
+				await handle.sync();
+			} finally {
+				await handle.close();
+			}
+		} else {
+			await fs.writeFile(tmpPath, content, "utf-8");
+		}
 		await fs.rename(tmpPath, filePath);
+		if (durableCwd) await syncPublicationParents(filePath, durableCwd);
 	} catch (error) {
 		await fs.rm(tmpPath, { force: true }).catch(() => undefined);
 		throw error;
@@ -949,7 +979,7 @@ async function writeGuardedResolvedJsonAtomic(
 				if (!privateContext) throw new Error("private publication directories were not prepared");
 				await privateAtomicWrite(filePath, jsonText(next), options, privateContext);
 			} else {
-				await atomicWrite(filePath, jsonText(next), options.sourceFileMode);
+				await atomicWrite(filePath, jsonText(next), options.durableSource ? cwdForOptions(options) : undefined);
 				await maybeAudit(filePath, options);
 			}
 			return { path: filePath, written: true, revision: currentRevision + 1, stamped: next };

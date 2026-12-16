@@ -493,7 +493,7 @@ const writerOptions = (cwd: string, sessionId: string, verb: string, revisionRea
 	cwd,
 	revisionReadLimit,
 	policy: "source" as const,
-	sourceFileMode: 0o600 as const,
+	durableSource: true as const,
 	expectedRevision: 0,
 	audit: { category: "state" as const, verb, owner: "gjc-runtime" as const, sessionId },
 });
