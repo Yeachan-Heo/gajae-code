@@ -25,7 +25,12 @@ import {
 import { sanitizeText } from "@gajae-code/utils";
 import { assertDeleteInsideWorkspace } from "./cursor-delete-path";
 import { cursorMcpDispatchName } from "./cursor-mcp-name";
-import { getActiveWorkspaceConfinement, resolveToCwd, runWithWorkspaceConfine } from "./tools/path-utils";
+import {
+	getActiveWorkspaceConfinement,
+	resolveToCwd,
+	runWithWorkspaceConfine,
+	statInsideActiveWorkspace,
+} from "./tools/path-utils";
 import { WorkspaceConfinement } from "./tools/workspace-confine";
 
 /**
@@ -186,26 +191,42 @@ async function executeDelete(
 	let result: AgentToolResult<unknown>;
 
 	try {
-		let fileStat: fs.Stats | undefined;
-		try {
-			fileStat = fs.statSync(absolutePath);
-		} catch {
-			throw new Error(`File not found: ${pathArg}`);
-		}
-		if (!fileStat.isFile()) {
-			throw new Error(`Path is not a file: ${pathArg}`);
-		}
-
-		// A confined session unlinks through the pinned walk beneath its root.
+		let size: number;
 		const confinedRoot = options.filesystemRoot?.();
 		if (confinedRoot) {
-			await WorkspaceConfinement.forRoot(confinedRoot).unlink(absolutePath);
+			// A confined session looks the target up and unlinks it through the pinned
+			// walk beneath its root: a by-name stat would report on an outside path.
+			const confinement = WorkspaceConfinement.forRoot(confinedRoot);
+			const target = await runWithWorkspaceConfine(confinement, async () => {
+				try {
+					return await statInsideActiveWorkspace(absolutePath);
+				} catch (error) {
+					const code = (error as NodeJS.ErrnoException | undefined)?.code;
+					if (code === "ENOENT" || code === "ENOTDIR") throw new Error(`File not found: ${pathArg}`);
+					throw error;
+				}
+			});
+			if (target.isDirectory) {
+				throw new Error(`Path is not a file: ${pathArg}`);
+			}
+			await confinement.unlink(absolutePath);
+			size = target.size;
 		} else {
+			let fileStat: fs.Stats | undefined;
+			try {
+				fileStat = fs.statSync(absolutePath);
+			} catch {
+				throw new Error(`File not found: ${pathArg}`);
+			}
+			if (!fileStat.isFile()) {
+				throw new Error(`Path is not a file: ${pathArg}`);
+			}
 			await assertDeleteInsideWorkspace(options.cwd, absolutePath);
 			fs.rmSync(absolutePath);
+			size = fileStat.size;
 		}
 
-		const sizeText = fileStat.size ? ` (${fileStat.size} bytes)` : "";
+		const sizeText = size ? ` (${size} bytes)` : "";
 		const message = `Deleted ${pathArg}${sizeText}`;
 		result = { content: [{ type: "text", text: message }], details: {} };
 	} catch (error) {

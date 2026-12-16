@@ -503,6 +503,47 @@ describe("CursorExecHandlers modern Pi writes", () => {
 		}
 	});
 
+	it("refuses a confined Cursor delete outside the root with one message whether or not the path exists", async () => {
+		const parent = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-cursor-delete-probe-")));
+		const root = path.join(parent, "root");
+		await fs.mkdir(root);
+		const outsideFile = path.join(parent, "secret.txt");
+		const outsideDir = path.join(parent, "dir");
+		await fs.writeFile(outsideFile, "secret");
+		await fs.mkdir(outsideDir);
+		try {
+			const handlers = new CursorExecHandlers({
+				cwd: root,
+				tools: new Map<string, AgentTool>(),
+				filesystemRoot: () => root,
+			} as never);
+			const texts: string[] = [];
+			for (const [index, target] of [outsideFile, outsideDir, path.join(parent, "missing.txt")].entries()) {
+				const result = await handlers.delete(
+					create(DeleteArgsSchema, { path: target, toolCallId: `probe-${index}` }),
+				);
+				expect(result.isError).toBe(true);
+				texts.push(JSON.stringify(result.content).replaceAll(target, "<path>"));
+			}
+			expect(new Set(texts).size).toBe(1);
+			expect(texts[0]).not.toContain("not found");
+			expect(texts[0]).not.toContain("not a file");
+			expect(await fs.readFile(outsideFile, "utf8")).toBe("secret");
+
+			await fs.mkdir(path.join(root, "sub"));
+			const missing = await handlers.delete(
+				create(DeleteArgsSchema, { path: path.join(root, "missing.txt"), toolCallId: "in-missing" }),
+			);
+			const directory = await handlers.delete(
+				create(DeleteArgsSchema, { path: path.join(root, "sub"), toolCallId: "in-dir" }),
+			);
+			expect(JSON.stringify(missing.content)).toContain("File not found");
+			expect(JSON.stringify(directory.content)).toContain("Path is not a file");
+		} finally {
+			await fs.rm(parent, { recursive: true, force: true });
+		}
+	});
+
 	it("propagates non-throwing edit failures", async () => {
 		const editTool = {
 			...makeTool("edit"),
