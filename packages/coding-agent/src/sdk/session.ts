@@ -94,7 +94,7 @@ import { wrapUntrustedContent } from "../tools/fetch";
 import { SearchTool } from "../tools/search";
 import { escapeXmlAttribute } from "../utils/xml-escape";
 import "../discovery";
-import { resolveConfigValue } from "../config/resolve-config-value";
+import { resolveApiKeyConfigValue } from "../config/resolve-config-value";
 import { resolveGlobalUserSkillLinkTrust } from "../config/skill-settings-defaults";
 import { getEmbeddedDefaultGjcSkills } from "../defaults/gjc-defaults";
 import { BUNDLED_GROK_BUILD_EXTENSION_ID, getBundledGrokBuildExtensionFactory } from "../defaults/gjc-grok-cli";
@@ -874,7 +874,7 @@ export async function discoverAuthStorage(
 		// Refresh + usage hooks live on RemoteAuthCredentialStore; AuthStorage
 		// discovers them automatically when no explicit option overrides them.
 		const storage = new AuthStorage(store, {
-			configValueResolver: resolveConfigValue,
+			configValueResolver: resolveApiKeyConfigValue,
 			sourceLabel: `broker ${brokerConfig.url}`,
 			credentialRankingMode,
 			credentialPreferences,
@@ -885,7 +885,7 @@ export async function discoverAuthStorage(
 	let storage: AuthStorage;
 	try {
 		storage = await AuthStorage.create(dbPath, {
-			configValueResolver: resolveConfigValue,
+			configValueResolver: resolveApiKeyConfigValue,
 			sourceLabel: `local ${dbPath}`,
 			credentialRankingMode,
 			credentialPreferences,
