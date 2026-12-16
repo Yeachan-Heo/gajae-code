@@ -144,6 +144,7 @@ import { loadActiveSubskillTools } from "../extensibility/gjc-plugins/tools";
 import { discoverAndLoadHookExtensions } from "../extensibility/hooks/loader";
 import { loadSkills, type Skill, type SkillWarning, setActiveSkills } from "../extensibility/skills";
 import type { FileSlashCommand } from "../extensibility/slash-commands";
+import { auditSdkHosts } from "../fresh-audit/seed-transition";
 import type { HindsightSessionState } from "../hindsight/state";
 import { normalizePluginHook } from "../hooks/normalize";
 import { initializeLocalRoot, LocalProtocolHandler, type LocalProtocolOptions } from "../internal-urls";
@@ -2324,7 +2325,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		}
 		const secretsEnabled = obfuscator?.hasSecrets() === true;
 
-		// Check if session has existing data to restore
+		// Bind the runtime profile and active mask before projecting persisted messages into the agent.
+		sessionManager.setRestartSeedProjectionPolicy(options.agentDir || settings.getAgentDir(), obfuscator);
 		const existingSession = logger.time("loadSessionContext", () =>
 			deobfuscateSessionContextFn
 				? deobfuscateSessionContextFn(sessionManager.buildSessionContext(), obfuscator)
@@ -4613,6 +4615,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		});
 		if (notificationsExtensionEligible || sdkHostEligible) {
 			inlineExtensions.push(async api => {
+				const onRuntimeReady = (sessionId: string, isActive: () => boolean) => {
+					if (session.sessionManager.getSessionId() === sessionId)
+						auditSdkHosts.set(session, { sessionId, sessionFile: session.sessionFile, isActive });
+				};
 				try {
 					if (autoroutingInactive) markAutoroutingInactive(api);
 					if (lifecycleStartupCapability) attachLifecycleStartupCapability(api, lifecycleStartupCapability);
@@ -4621,6 +4627,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					if (notificationsExtensionEligible) {
 						const createNotificationsExtension = await notificationAdapterService.get("session-extension");
 						createNotificationsExtension(api, {
+							onRuntimeReady,
 							ephemeral: options.ephemeral,
 							settings,
 							primaryControlSurface,
@@ -4710,6 +4717,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							| { sessionId: string; sessionFile: string | undefined; store: ReconciliationStore }
 							| undefined;
 						createSdkSessionRuntimeExtension(api, {
+							onRuntimeReady,
 							agentDir,
 							ephemeral: options.ephemeral,
 							brokerRegistrationRequired: lifecycleStartupCapability !== undefined,

@@ -195,7 +195,9 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"test-only SDK terminal-event handler completion barrier, not a user-facing SDK control seam",
 	"agent_session:setCancelAndSubmitAbortOutcomeProviderForTests":
 		"test-only cancellation seam, not a user-facing SDK control seam",
-	"agent_session:awaitDisposeCompletion": "test-only disposal completion seam, not a user-facing SDK control seam",
+	"agent_session:awaitDisposeCompletion": "in-process teardown join, not a user-facing SDK control seam",
+	"agent_session:canReleaseDependenciesAfterDisposeFailure":
+		"in-process dependency ownership check requiring the exact disposal error, not a serializable SDK operation",
 	"agent_session:setDisposeTimeoutForTests": "test-only disposal timeout seam, not a user-facing SDK control seam",
 	"agent_session:trackPostPromptTaskForTests": "test-only post-prompt task seam, not a user-facing SDK control seam",
 	"agent_session:requestWorkerIntegrationForTests":
@@ -344,6 +346,9 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 	"agent_session:isFastForProvider": "internal accessor/plumbing, not a user-facing control seam",
 	"agent_session:isFastForSubagentProvider": "internal accessor/plumbing, not a user-facing control seam",
 	"agent_session:isFastModeActive": "internal accessor/plumbing, not a user-facing control seam",
+	"agent_session:isUltrafastForProvider": "internal tier display accessor, not a user-facing control seam",
+	"agent_session:isUltrafastForSubagentProvider": "internal tier display accessor, not a user-facing control seam",
+	"agent_session:isUltrafastActive": "internal tier display accessor, not a user-facing control seam",
 	"agent_session:getAvailableThinkingLevels": "internal accessor/plumbing, not a user-facing control seam",
 	"agent_session:abortCompaction": "internal accessor/plumbing, not a user-facing control seam",
 	"agent_session:runIdleCompaction": "internal accessor/plumbing, not a user-facing control seam",
