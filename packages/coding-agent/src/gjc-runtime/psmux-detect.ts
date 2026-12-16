@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import { userFileEnvValue } from "@gajae-code/utils/env";
 import { canonicalEnvKey, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
+import { markedTrustedExportedPath } from "./tmux-path-provenance";
 
 /**
  * Windows psmux detection and tmux-binary resolution.
@@ -51,6 +52,8 @@ const DEFAULT_BINARY_RESOLVER: BinaryResolver = candidate => {
 	if (!candidate) return null;
 	const stripped = candidate.trim().replace(/^["']|["']$/g, "");
 	if (!stripped) return null;
+	const marked = markedTrustedExportedPath();
+	if (marked !== undefined) return Bun.which(stripped, { PATH: marked });
 	return Bun.which(stripped);
 };
 

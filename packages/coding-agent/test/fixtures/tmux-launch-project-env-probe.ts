@@ -20,6 +20,7 @@ import {
 	MANAGED_OWNER_SUPERVISOR_ARG,
 	runManagedOwnerSupervisor,
 } from "../../src/gjc-runtime/managed-owner-supervisor";
+import { tmuxTrustedExecutable } from "../../src/gjc-runtime/tmux-common";
 import { spawnTmuxServerCommand } from "../../src/gjc-runtime/tmux-owner-isolation-cli";
 import { __setCreateOwnerIsolationForTests, createGjcTmuxSession } from "../../src/gjc-runtime/tmux-sessions";
 import { inherited } from "./broker-project-env-inherited";
@@ -40,6 +41,7 @@ if (args[0] === MANAGED_OWNER_SUPERVISOR_ARG) {
 		credential: $credentialEnv("OPENAI_API_KEY") ?? null,
 		passedOn: gjcChildInheritedEnv(),
 		exportedPath: exportedEnvValue("PATH") ?? null,
+		resolvedTmux: tmuxTrustedExecutable("tmux", process.env),
 	};
 	await Bun.write(`${output}.tmp`, JSON.stringify(seen));
 	await fs.rename(`${output}.tmp`, output);

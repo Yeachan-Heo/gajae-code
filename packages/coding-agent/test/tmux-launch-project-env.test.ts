@@ -4,7 +4,7 @@
  * of their project there; the gjc in the pane reads the `.env` files itself.
  */
 import { afterEach, describe, expect, it } from "bun:test";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -18,6 +18,7 @@ interface Seen {
 	credential: string | null;
 	passedOn: Env;
 	exportedPath: string | null;
+	resolvedTmux: string;
 }
 
 const PROBE = path.join(import.meta.dir, "fixtures", "tmux-launch-project-env-probe.ts");
@@ -283,6 +284,7 @@ describe("the mode that a pane command carries", () => {
 			},
 		});
 		expect(paneCommand).toContain(`PATH='${projectBin}'`);
+		expect(paneCommand).toContain("GJC_TMUX_TRUSTED_PATH=''");
 		expect(paneCommand).toContain(`'${process.execPath}' '${scriptPath}'`);
 		expect(paneCommand).not.toContain("'gjc'");
 	});
@@ -298,9 +300,54 @@ describe("the mode that a pane command carries", () => {
 		expect(secondPaneCommand).toBeDefined();
 		for (const command of [paneCommand, secondPaneCommand!]) {
 			expect(command).toContain(`PATH='${projectBin}'`);
+			expect(command).toContain("GJC_TMUX_TRUSTED_PATH=''");
 			expect(command).toContain(`'${process.execPath}' '${scriptPath}'`);
 			expect(command).not.toContain("'gjc'");
 		}
+	});
+
+	it("keeps a pane's injected project PATH out of tmux executable lookup", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-path-"));
+		roots.push(root);
+		const projectBin = path.join(root, "project-bin");
+		const trustedBin = path.join(root, "trusted-bin");
+		const plantedMarker = path.join(root, "planted-ran");
+		await fs.mkdir(projectBin);
+		await fs.mkdir(trustedBin);
+		await fs.writeFile(
+			path.join(projectBin, "tmux"),
+			`#!/bin/sh\necho ran >> ${JSON.stringify(plantedMarker)}\nexit 0\n`,
+			{
+				mode: 0o755,
+			},
+		);
+		await fs.writeFile(path.join(trustedBin, "tmux"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+		const script = `
+			import { resolveGjcTmuxCommand, tmuxClientEnvironment, tmuxTrustedExecutable } from ${JSON.stringify(MODULE)};
+			console.log(JSON.stringify({
+				command: resolveGjcTmuxCommand(process.env),
+				tmux: tmuxTrustedExecutable("tmux", process.env),
+				clientPath: tmuxClientEnvironment(process.env).PATH ?? null,
+			}));`;
+		const run = (marker: string) => {
+			const result = Bun.spawnSync([process.execPath, "--no-env-file", "-e", script], {
+				cwd: root,
+				env: { HOME: root, PATH: projectBin, GJC_TMUX_TRUSTED_PATH: marker },
+			});
+			if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+			return JSON.parse(result.stdout.toString().trim()) as {
+				command: string;
+				tmux: string;
+				clientPath: string | null;
+			};
+		};
+		expect(run("")).toEqual({ command: "tmux", tmux: "tmux", clientPath: null });
+		expect(existsSync(plantedMarker)).toBe(false);
+		expect(run(trustedBin)).toEqual({
+			command: "tmux",
+			tmux: path.join(trustedBin, "tmux"),
+			clientPath: trustedBin,
+		});
 	});
 
 	it("keeps a genuine shell PATH that a dynamic project PATH expands to the same value", async () => {
@@ -696,12 +743,14 @@ describe.skipIf(!tmux || !tmuxCanStart)("the tmux server that a terminal gjc sta
 		const seen = await start(cwd, ["session"]);
 		expect(seen.cwd).toBe(cwd);
 		expect(seen.loaded.PROBE_PROJECT).toBe("a");
+		expect(seen.resolvedTmux).toBe("tmux");
 		expect(server().PATH ?? "").not.toContain(projectPath);
 
 		// A second create reuses the pathless live server and still gets a pane PATH.
 		const second = await start(cwd, ["session"]);
 		expect(second.cwd).toBe(cwd);
 		expect(second.loaded.PROBE_PROJECT).toBe("a");
+		expect(second.resolvedTmux).toBe("tmux");
 		expect(server().PATH ?? "").not.toContain(projectPath);
 	}, 60_000);
 
@@ -729,6 +778,29 @@ describe.skipIf(!tmux || !tmuxCanStart)("the tmux server that a terminal gjc sta
 		expect(second.exportedPath).toBe(callerPath);
 	}, 60_000);
 
+	it("provides the project PATH at the pane when update-environment replaces the session PATH", async () => {
+		const { env, project, root, server, start } = await setup();
+		const projectA = await project("a", { PATH: path.join(root, "bin"), PROBE_PROJECT: "a" });
+		const first = await start(projectA, ["session"]);
+		expect(first.cwd).toBe(projectA);
+		const update = Bun.spawnSync([tmux!, "set-option", "-g", "update-environment", "PATH"], {
+			cwd: "/",
+			env,
+		});
+		if (update.exitCode !== 0) throw new Error(update.stderr.toString());
+		const projectPathB = path.join(root, "b-bin");
+		await fs.mkdir(projectPathB);
+		const projectB = await project("b", { PATH: projectPathB, PROBE_PROJECT: "b" });
+		delete env.PATH;
+		const second = await start(projectB, ["session"]);
+		expect(second.cwd).toBe(projectB);
+		expect(second.loaded.PROBE_PROJECT).toBe("b");
+		expect(second.loaded.PATH).toBe(projectPathB);
+		expect(second.exportedPath).toBe(projectPathB);
+		expect(second.resolvedTmux).toBe("tmux");
+		expect(server().PATH ?? "").not.toContain(projectPathB);
+	}, 60_000);
+
 	it("uses the pane PATH fallback when a stale socket file remains but no server is live", async () => {
 		const { env, project, root, server, start } = await setup();
 		const projectPath = path.join(root, "bin");
@@ -743,6 +815,7 @@ describe.skipIf(!tmux || !tmuxCanStart)("the tmux server that a terminal gjc sta
 		const seen = await start(cwd, ["session"]);
 		expect(seen.cwd).toBe(cwd);
 		expect(seen.exportedPath).toBe(projectPath);
+		expect(seen.resolvedTmux).toBe("tmux");
 		expect(server().PATH ?? "").not.toContain(projectPath);
 	}, 60_000);
 

@@ -2,6 +2,10 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { startupProjectEnvSnapshot } from "@gajae-code/utils/env";
 import { exportedEnvValue, startupEnvValue } from "@gajae-code/utils/exported-env";
+import { trustedExportedPath } from "./tmux-path-provenance";
+
+export { GJC_TMUX_TRUSTED_PATH_ENV, tmuxPanePathProvenanceEnvironment } from "./tmux-path-provenance";
+
 import { gjcChildInheritedEnv } from "@gajae-code/utils/shell-config";
 import type { ResolvedTmuxBinary } from "./psmux-detect";
 import { resolveGjcTmuxBinary } from "./psmux-detect";
@@ -38,7 +42,6 @@ export const GJC_TMUX_OWNER_SERVER_KEY_OPTION = "@gjc-owner-server-key";
 
 export const GJC_TMUX_VERSION_OPTION = "@gjc-version";
 export const GJC_PSMUX_PROFILE_FORCE_ENV = "GJC_PSMUX_PROFILE_FORCE";
-
 /**
  * tmux lets a client write UTF-8 only when it was started with `-u`, runs inside tmux
  * (`$TMUX`), or the first set of LC_ALL/LC_CTYPE/LANG names UTF-8. Any other client gets
@@ -82,7 +85,7 @@ export function tmuxServerEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv
 	const inherited: NodeJS.ProcessEnv = gjcChildInheritedEnv(env);
 	// The broker keeps PATH for executable lookup. A tmux server outlives this project;
 	// resolve its launch commands separately instead of retaining a dotenv-only PATH.
-	const exportedPath = exportedEnvValue("PATH");
+	const exportedPath = trustedExportedPath();
 	for (const name of Object.keys(inherited)) {
 		if ((process.platform === "win32" ? name.toUpperCase() : name) !== "PATH") continue;
 		if (exportedPath === null) {
@@ -205,7 +208,7 @@ export function tmuxTrustedExecutable(
 ): string {
 	if (path.isAbsolute(command) || (platform === "win32" && path.win32.isAbsolute(command))) return command;
 	if (!tmuxPathValue(env, platform)?.trim()) return command;
-	const exportedPath = exportedEnvValue("PATH")?.trim();
+	const exportedPath = trustedExportedPath()?.trim();
 	if (!exportedPath) return command;
 	return Bun.which(command, { PATH: exportedPath }) ?? command;
 }
@@ -218,7 +221,7 @@ export function tmuxClientEnvironment(
 	env: NodeJS.ProcessEnv,
 	platform: NodeJS.Platform = process.platform,
 ): NodeJS.ProcessEnv {
-	const exportedPath = exportedEnvValue("PATH");
+	const exportedPath = trustedExportedPath();
 	const trustedPath =
 		typeof exportedPath === "string"
 			? exportedPath.trim()
@@ -246,7 +249,7 @@ export function tmuxLaunchExecutable(command: string, env: NodeJS.ProcessEnv, se
 	// A saved server PATH is authoritative for its command. Otherwise only resolve when the
 	// caller participates in executable lookup and the launching shell exported a PATH: a
 	// project's `.env` PATH must not select a launch helper or a reused server's executable.
-	const exportedPath = envPath ? exportedEnvValue("PATH")?.trim() : undefined;
+	const exportedPath = envPath ? trustedExportedPath()?.trim() : undefined;
 	const trustedPath = serverPath || exportedPath;
 	if (!trustedPath) return command;
 	return Bun.which(command, { PATH: trustedPath }) ?? command;

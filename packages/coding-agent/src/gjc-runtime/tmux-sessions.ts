@@ -73,6 +73,7 @@ import {
 	tmuxClientFlags,
 	tmuxPaneGjcExecutable,
 	tmuxPaneModeEnvironment,
+	tmuxPanePathProvenanceEnvironment,
 	tmuxPathValue,
 	tmuxServerEnvironment,
 	tmuxSocketFlags,
@@ -822,13 +823,17 @@ export function statusGjcTmuxSession(sessionName: string, env: NodeJS.ProcessEnv
 	throw new Error(`gjc_tmux_session_not_found:${sessionName}`);
 }
 
+const LIVE_TMUX_UPDATE_ENVIRONMENT_MARKER = "__GJC_TMUX_UPDATE_ENVIRONMENT__";
+
 interface LiveTmuxServerObservation {
 	path: string | undefined;
+	updateEnvironmentIncludesPath: boolean;
 	identity?: { pid: number; startTime: string };
 }
 
 /**
- * Observe the PATH a live native tmux server saved at startup and its proven identity.
+ * Observe the PATH a live native tmux server saved at startup, whether a new session's
+ * update-environment would replace it from the client, and its proven identity.
  * The saved PATH is diagnostic only: it is never executable-search authority or the
  * environment for a replacement server.
  */
@@ -851,6 +856,14 @@ function readLiveTmuxServer(options: {
 					";",
 					"show-environment",
 					"-g",
+					";",
+					"display-message",
+					"-p",
+					LIVE_TMUX_UPDATE_ENVIRONMENT_MARKER,
+					";",
+					"show-options",
+					"-gv",
+					"update-environment",
 				]),
 			],
 			{
@@ -863,18 +876,33 @@ function readLiveTmuxServer(options: {
 		const lines = result.stdout.toString().split("\n");
 		const pid = Number(lines[0]?.trim());
 		if (!Number.isSafeInteger(pid) || pid <= 0) return { live: false };
+		const markerIndex = lines.indexOf(LIVE_TMUX_UPDATE_ENVIRONMENT_MARKER, 1);
 		const saved: NodeJS.ProcessEnv = {};
-		for (const line of lines.slice(1)) {
+		for (const line of lines.slice(1, markerIndex === -1 ? undefined : markerIndex)) {
 			const separator = line.indexOf("=");
 			if (separator > 0) saved[line.slice(0, separator)] = line.slice(separator + 1);
 		}
+		const updateEnvironmentIncludesPath =
+			markerIndex !== -1 &&
+			lines.slice(markerIndex + 1).some(line =>
+				line
+					.trim()
+					.split(/\s+/)
+					.map(name => name.replace(/^["']|["']$/g, ""))
+					.some(name => (options.platform === "win32" ? name.toUpperCase() : name) === "PATH"),
+			);
 		let identity: LiveTmuxServerObservation["identity"];
 		if (options.platform === "linux") {
 			const startTime = readLinuxProcStartTimeSync(pid);
 			if (!startTime) return { live: false };
 			identity = { pid, startTime };
 		}
-		return { live: true, path: tmuxPathValue(saved, options.platform), identity };
+		return {
+			live: true,
+			path: tmuxPathValue(saved, options.platform),
+			updateEnvironmentIncludesPath,
+			identity,
+		};
 	} catch {
 		return { live: false };
 	}
@@ -957,15 +985,24 @@ export function createGjcTmuxSession(
 				serverEnv,
 				platform,
 			});
+	const spawnEnv = tmuxClientEnvironment(serverEnv, platform);
 	const executionPath = tmuxPathValue(executionEnv, platform);
 	const serverPath = tmuxPathValue(serverEnv, platform);
+	const clientPath = tmuxPathValue(spawnEnv, platform);
 	// A live server's saved PATH is diagnostic for this decision only; it never becomes
-	// the client environment or executable-search authority.
-	const paneServerPath = liveServer.live ? liveServer.path : serverPath;
+	// the client environment or executable-search authority. Determine the PATH the new
+	// session actually receives: update-environment can replace the server's saved PATH
+	// with the client's (or unset it when the client has none).
+	const paneSessionPath = liveServer.live
+		? liveServer.updateEnvironmentIncludesPath
+			? clientPath
+			: liveServer.path
+		: serverPath;
 	// The npm entry point uses /usr/bin/env bun. Its interpreter needs the lookup
 	// path in this pane even though the shared server must not retain it.
-	if (!launch && !paneServerPath?.trim() && executionPath?.trim()) {
+	if (!launch && !paneSessionPath?.trim() && executionPath?.trim()) {
 		childEnvironment.PATH = executionPath;
+		Object.assign(childEnvironment, tmuxPanePathProvenanceEnvironment());
 	}
 	const shellQuote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
 	const supervisorArgv = options.supervisorArgvForTest ?? managedOwnerSupervisorArgv(platform);
@@ -1052,7 +1089,6 @@ export function createGjcTmuxSession(
 	}
 
 	const tmuxClientEnv = tmuxClientEnvironment(executionEnv, platform);
-	const spawnEnv = tmuxClientEnvironment(serverEnv, platform);
 	const probeServer = () => probeTmuxServer(tmuxCommand, tmuxClientEnv);
 
 	const testOwnerProbe = createOwnerIsolationTestDependencies?.probe;
