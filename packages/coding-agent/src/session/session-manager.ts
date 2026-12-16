@@ -24834,7 +24834,17 @@ export class SessionManager {
 		}
 		// Backstop for a transcript changed after the bounded header inspection.
 		if (confinement !== "none" && !manager.isFilesystemConfined()) {
+			const sessionFile = manager.getSessionFile();
 			await manager.close();
+			if (sessionFile && storage.existsSync(sessionFile)) {
+				try {
+					storage.unlinkSync(sessionFile);
+				} catch (cleanupError) {
+					logger.warn("Rejected confined open transcript cleanup failed", {
+						error: toError(cleanupError).message,
+					});
+				}
+			}
 			throw new Error(UNCONFINED_TRANSCRIPT_ERROR);
 		}
 		return manager;
@@ -25240,15 +25250,17 @@ export class SessionManager {
 				await SessionManagerTestHooks.beforeManagedMissingInit?.(filePath, managedInspectionStorage);
 				managedInspectionStore.assertBound();
 				const manager = new SessionManager(
-					getProjectDir(),
+					missingCwd ?? getProjectDir(),
 					destination.directory,
 					true,
 					owner,
 					storage,
 					destination,
 					true,
+					missingScope,
 				);
 				manager.#sessionMemoryMode = sessionMemoryMode;
+				let publishedTranscript: ManagedFileSnapshot | null | undefined;
 				try {
 					await SessionManagerTestHooks.beforeManagedMissingPublish?.(filePath, managedInspectionStorage);
 					managedInspectionStore.assertBound();
@@ -25263,7 +25275,7 @@ export class SessionManager {
 					managedInspectionStore.assertBound();
 					manager.#ownershipClaims.checkWrite("open create");
 					managedInspectionStore.publishNoReplaceSync(path.basename(filePath), Buffer.from(content, "utf8"));
-					const publishedTranscript = managedInspectionStore.readExpected(path.basename(filePath));
+					publishedTranscript = managedInspectionStore.readExpected(path.basename(filePath));
 					if (publishedTranscript?.bytes?.equals(Buffer.from(content, "utf8")) !== true)
 						throw new Error("Could not open session: unstable");
 					if (manager.#effectiveSessionMemoryMode() !== "off") {
@@ -25280,6 +25292,17 @@ export class SessionManager {
 					writeTerminalBreadcrumb(manager.cwd, filePath);
 					return manager;
 				} catch (createError) {
+					if (publishedTranscript) {
+						try {
+							const current = managedInspectionStore.readExpected(path.basename(filePath));
+							if (current && managedFileSnapshotEquals(current, publishedTranscript)) {
+								managedInspectionStore.removeExpected(path.basename(filePath), publishedTranscript);
+							}
+						} catch (cleanupError) {
+							await manager.#discardRejectedOpenState().catch(() => {});
+							throw new AggregateError([createError, cleanupError], "Rejected managed open cleanup failed");
+						}
+					}
 					await manager.#discardRejectedOpenState();
 					throw createError;
 				} finally {

@@ -26,6 +26,7 @@ import {
 	sessionMatchesConfinement,
 } from "../src/session/session-confinement";
 import { RESUME_TRANSCRIPT_MAX_BYTES, SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
+import { FileSessionStorage } from "../src/session/session-storage";
 import { confinedStorageRefusal } from "../src/tools/workspace-confine";
 
 function writeTranscript(file: string, id: string, cwd: string, confined: boolean, padding = ""): void {
@@ -524,6 +525,61 @@ describe("--confine session selection", () => {
 			}
 		} finally {
 			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("creates a confined managed transcript for a missing path with the create scope and cwd", async () => {
+		const base = await fs.mkdtemp(path.join(os.tmpdir(), "confine-managed-create-"));
+		const childCwd = path.join(base, "child");
+		const agentDir = path.join(base, "agent");
+		await fs.mkdir(childCwd);
+		await fs.mkdir(agentDir);
+		const storage = new FileSessionStorage();
+		const destination = SessionManager.managedDestination(childCwd, agentDir, storage);
+		const file = path.join(destination.directory, "managed-child.jsonl");
+		let opened: SessionManager | undefined;
+		try {
+			opened = await SessionManager.open(
+				file,
+				destination,
+				storage,
+				"copy-retain",
+				"shadow",
+				undefined,
+				"create",
+				childCwd,
+			);
+			expect(opened.isFilesystemConfined()).toBe(true);
+			expect(opened.getCwd()).toBe(childCwd);
+			await opened.ensureOnDisk();
+			const header = JSON.parse((await fs.readFile(file, "utf8")).split(/\r?\n/, 1)[0]!);
+			expect(header).toMatchObject({ filesystemScope: "cwd", cwd: childCwd, version: CONFINED_SESSION_VERSION });
+		} finally {
+			await opened?.close();
+			await fs.rm(base, { recursive: true, force: true });
+		}
+	});
+
+	it("removes a newly published managed transcript when the open is rejected", async () => {
+		const base = await fs.mkdtemp(path.join(os.tmpdir(), "confine-managed-reject-"));
+		const childCwd = path.join(base, "child");
+		const agentDir = path.join(base, "agent");
+		await fs.mkdir(childCwd);
+		await fs.mkdir(agentDir);
+		const storage = new FileSessionStorage();
+		const destination = SessionManager.managedDestination(childCwd, agentDir, storage);
+		const file = path.join(destination.directory, "managed-reject.jsonl");
+		SessionManagerTestHooks.beforeManagedMissingReturn = () => {
+			throw new Error("rejected after publish");
+		};
+		try {
+			await expect(
+				SessionManager.open(file, destination, storage, "copy-retain", "shadow", undefined, "create", childCwd),
+			).rejects.toThrow("rejected after publish");
+			expect(storage.existsSync(file)).toBe(false);
+		} finally {
+			SessionManagerTestHooks.beforeManagedMissingReturn = undefined;
+			await fs.rm(base, { recursive: true, force: true });
 		}
 	});
 

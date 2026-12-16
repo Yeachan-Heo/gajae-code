@@ -3143,12 +3143,16 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				try {
 					const loaded = await loadAllMCPConfigs(to, {
 						agentDir,
-						enableProjectConfig: projectMcp.enableProjectConfig,
+						enableProjectConfig: includeProjectPlugins && projectMcp.enableProjectConfig,
 						autoloadOnly: true,
 						nativeOnly: true,
 						settings,
 					});
-					omitUnapprovedProjectStdio(loaded.configs, loaded.sources, projectMcp.allowProjectStdio);
+					omitUnapprovedProjectStdio(
+						loaded.configs,
+						loaded.sources,
+						includeProjectPlugins && projectMcp.allowProjectStdio,
+					);
 					const { configs: pluginConfigs } = await buildPluginMcpConfigs({
 						cwd: to,
 						includeProject: includeProjectPlugins,
@@ -4248,7 +4252,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						// Non-stdio project MCP stays on unless the user/global layer
 						// sets `mcp.enableProjectConfig` to false. Project files cannot
 						// set that flag. Project stdio also needs it explicitly true.
-						enableProjectConfig: projectMcp.enableProjectConfig,
+						// A confined root is model-writable: project-origin MCP servers
+						// are denied unless an explicit host grant admits them.
+						enableProjectConfig: !sessionManager.isFilesystemConfined() && projectMcp.enableProjectConfig,
 						autoloadOnly: true,
 						// Runtime authority is GJC's native `.gjc` config in both scopes;
 						// Claude Code/Codex MCP files are explicit import sources into
@@ -4256,7 +4262,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						nativeOnly: true,
 						settings,
 					});
-					omitUnapprovedProjectStdio(loaded.configs, loaded.sources, projectMcp.allowProjectStdio);
+					omitUnapprovedProjectStdio(
+						loaded.configs,
+						loaded.sources,
+						!sessionManager.isFilesystemConfined() && projectMcp.allowProjectStdio,
+					);
 					conventionalConfigs = loaded.configs;
 					conventionalSources = loaded.sources;
 					for (const warning of loaded.warnings) {
@@ -6107,10 +6117,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (deferredMcpTurnReady) void deferredMcpTurnReady.promise.catch(() => {});
 
 		const listDeclaredSessionMcpServers = async (): Promise<SessionMcpDeclaredServer[]> => {
+			const currentSessionManager = session?.sessionManager ?? sessionManager;
+			const confined = currentSessionManager.isFilesystemConfined();
 			const projectMcp = nativeProjectMcpAutoload(settings);
-			const loaded = await loadAllMCPConfigs(session?.sessionManager.getCwd() ?? cwd, {
+			const loaded = await loadAllMCPConfigs(currentSessionManager.getCwd(), {
 				agentDir,
-				enableProjectConfig: projectMcp.enableProjectConfig,
+				enableProjectConfig: !confined && projectMcp.enableProjectConfig,
 				autoloadOnly: false,
 				includeDisabled: true,
 				nativeOnly: true,
@@ -6120,7 +6132,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// an unapproved server can still be reported as disabled.
 			const sourcesBefore = { ...loaded.sources };
 			const before = Object.keys(loaded.configs);
-			omitUnapprovedProjectStdio(loaded.configs, loaded.sources, projectMcp.allowProjectStdio);
+			omitUnapprovedProjectStdio(loaded.configs, loaded.sources, !confined && projectMcp.allowProjectStdio);
 			const servers: SessionMcpDeclaredServer[] = Object.entries(loaded.configs).map(([name, config]) => ({
 				name,
 				scope: loaded.sources[name]?.level === "project" ? "project" : "global",
