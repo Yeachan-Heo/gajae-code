@@ -27,6 +27,7 @@
   - `packages/coding-agent/src/web/search/providers/parallel.ts` — Parallel provider wrapper.
   - `packages/coding-agent/src/web/search/providers/perplexity.ts` — Perplexity API / OAuth adapter.
   - `packages/coding-agent/src/web/search/providers/searxng.ts` — self-hosted SearXNG adapter.
+  - `packages/coding-agent/src/web/search/providers/specstream.ts` — SpecStream web search API adapter.
   - `packages/coding-agent/src/web/search/providers/sofya.ts` — Sofya search API adapter.
   - `packages/coding-agent/src/web/search/providers/synthetic.ts` — Synthetic search adapter.
   - `packages/coding-agent/src/web/search/providers/tavily.ts` — Tavily search adapter.
@@ -110,6 +111,7 @@ Streaming: none. `WebSearchTool.execute()` does not forward its `_signal` argume
   - **Preferred provider**: `setPreferredSearchProvider()` sets a module-global default consumed by `resolveProviderChain()`. `packages/coding-agent/src/sdk/session.ts` and `packages/coding-agent/src/modes/controllers/selector-controller.ts` wire this from settings.
   - **Tavily selection**: set `providers.webSearch` to `tavily` and provide `TAVILY_API_KEY` (or a stored Tavily provider credential). In `auto`, Tavily is not scanned just because an env key exists, so keyless/default behavior remains unchanged until Tavily is selected or listed as an available fallback.
   - **Keenable selection**: set `providers.webSearch` to `keenable` (or list it in `web_search.fallback`). It needs no key; `KEENABLE_API_KEY` (or a stored `keenable` credential) only raises rate limits. Like other standalone providers it is never picked in `auto`.
+  - **SpecStream selection**: set `providers.webSearch` to `specstream` (or list it in `web_search.fallback`) and provide `SPECSTREAM_API_KEY` (or a stored `specstream` credential). Like Tavily, it is not scanned in `auto` just because an env key exists, and selecting it without a key falls through to DuckDuckGo.
   - **Sofya selection**: set `providers.webSearch` to `sofya` (or list it in `web_search.fallback`) and provide `SOFYA_API_KEY`. Keys are created at https://sofya.co/dashboard. Like other standalone providers it is never picked in `auto`.
   - **Active-model-gated auto**: in `auto` mode, resolution first maps the active model's provider to its own native search via `MODEL_PROVIDER_TO_SEARCH` (`openai|openai-codex→codex`, `anthropic→anthropic`, `google|gemini→gemini`, `moonshot|kimi-code|kimi→kimi`, `zai`, `perplexity`, `synthetic`) and `inferNativeProviderFromModel()`, used when that provider's canonical creds exist. When no canonical native is selected, `activeContextNativeId()` drives native search through the active model's OWN credential + `baseUrl` (native-over-proxy), dispatched by wire `api`: `anthropic-messages`+`claude-*`→`anthropic` (reuses `ctx` key/baseUrl via `searchAnthropic`), `openai-responses`/`openai-completions`→`openai-compatible`, `google-generative-ai`+`gemini-*`→`gemini` (Generative Language `generateContent`). The native provider fails closed (and the chain falls through to DuckDuckGo) if the endpoint does not actually support web search. `SEARCH_PROVIDER_ORDER` no longer drives auto credential scanning — it is retained for explicit selection, labels, and CLI option lists.
 - **Provider adapters**
@@ -214,6 +216,12 @@ Streaming: none. `WebSearchTool.execute()` does not forward its `_signal` argume
     - `recency` maps to `published_after` as a full ISO timestamp (now minus 1/7/30/365 days). Ignores `max_tokens` and `temperature`.
     - `limit` and `num_search_results` are collapsed together before dispatch, clamped to `1..50`, default `10`.
     - Output: `sources` only (snippet whitespace collapsed, `publishedDate`/`ageSeconds` from `published_at` when present); `authMode: "api_key"` when a key was used.
+  - **SpecStream** — `packages/coding-agent/src/web/search/providers/specstream.ts`
+    - Availability: `specstream` credential in `AuthStorage` or `SPECSTREAM_API_KEY`.
+    - Querying: GET `https://api.specstream.ai/v1/web-search` with `q`, `num` and `speed=fast`, and `Authorization: Bearer <key>`.
+    - Ignores `recency`, `max_tokens` and `temperature`.
+    - `limit` and `num_search_results` are collapsed together before dispatch, clamped to `1..20`, default `10`.
+    - Output: `sources` only, read from `data.sources` (snippet from `snippet`, else `highlights` joined with a space; whitespace collapsed; `publishedDate`/`ageSeconds` from `published` when present). A 2xx body without a `data.sources` array, or whose rows all lack a URL, is a provider failure so the chain falls through.
   - **Sofya** — `packages/coding-agent/src/web/search/providers/sofya.ts`
     - Availability: env `SOFYA_API_KEY`.
     - Querying: POST `https://sofya.co/v1/search` with `{ query, max_results, search_depth: "snippets" }` and `Authorization: Bearer <key>` (API reference: https://sofya.co/docs).
@@ -249,6 +257,7 @@ Streaming: none. `WebSearchTool.execute()` does not forward its `_signal` argume
 - Kagi result count: default `10`, max `40` (`packages/coding-agent/src/web/search/providers/kagi.ts`).
 - SearXNG result count: default `10`, max `20` (`packages/coding-agent/src/web/search/providers/searxng.ts`).
 - Keenable result count: default `10`, max `50` (`packages/coding-agent/src/web/search/providers/keenable.ts`).
+- SpecStream result count: default `10`, max `20` (`packages/coding-agent/src/web/search/providers/specstream.ts`).
 - Sofya result count: default `10`, max `20` (`packages/coding-agent/src/web/search/providers/sofya.ts`).
 - Perplexity API-key mode defaults: `max_tokens = 8192`, `temperature = 0.2`, `num_search_results = 10` (`packages/coding-agent/src/web/search/providers/perplexity.ts`).
 - Anthropic defaults: model `anthropic-model-haiku-4-5`, `DEFAULT_MAX_TOKENS = 4096` when the provider omits `max_tokens` (`packages/coding-agent/src/web/search/providers/anthropic.ts`).

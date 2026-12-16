@@ -2742,6 +2742,7 @@
 						"synthetic",
 						"searxng",
 						"keenable",
+						"specstream",
 						"sofya"
 					],
 					"default": "auto"
@@ -2769,6 +2770,7 @@
 							"synthetic",
 							"searxng",
 							"keenable",
+							"specstream",
 							"sofya"
 						]
 					},
@@ -3238,6 +3240,7 @@
 						"parallel",
 						"searxng",
 						"keenable",
+						"specstream",
 						"sofya"
 					],
 					"description": "Provider for web search tool",

@@ -24,6 +24,7 @@ export type SearchProviderId =
 	| "synthetic"
 	| "searxng"
 	| "keenable"
+	| "specstream"
 	| "sofya"
 	| "openai-compatible";
 
@@ -74,6 +75,7 @@ export const CONFIGURABLE_SEARCH_PROVIDER_IDS = [
 	"synthetic",
 	"searxng",
 	"keenable",
+	"specstream",
 	"sofya",
 ] as const satisfies readonly SearchProviderId[];
 

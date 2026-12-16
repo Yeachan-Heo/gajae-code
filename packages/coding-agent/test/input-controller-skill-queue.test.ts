@@ -432,6 +432,68 @@ describe("InputController #invokeSkillCommand (E1-E3)", () => {
 		expect(promptCustomMessage.mock.calls[0]?.[0].content).toContain("Do the second thing.");
 		expect(promptCustomMessage.mock.calls[0]?.[0].content).toContain("User: beta gamma");
 	});
+
+	it.each([
+		"Enter",
+		"Alt+Enter",
+	])("%s preserves sequential follow-up delivery and display order for a chain during prompt admission", async key => {
+		const secondSkillPath = writeSkillFile(tempDir.path(), "second-skill", "Do the second thing.");
+		skillCommands.set("skill:second-skill", {
+			name: "second-skill",
+			description: "Second skill",
+			filePath: secondSkillPath,
+			baseDir: tempDir.path(),
+			source: "test",
+		});
+		const { ctx, editor, enqueueCustomMessageDisplay, sendCustomMessage, promptCustomMessage, prompt } =
+			createStubInputControllerContext({
+				skillCommands,
+				isStreaming: false,
+				busyPromptMode: "steer",
+			});
+		Object.assign(ctx.session, { hasPromptAdmission: true });
+		enqueueCustomMessageDisplay.mockReturnValueOnce("sk-first").mockReturnValueOnce("sk-second");
+		const streamingAtDispatch: boolean[] = [];
+		promptCustomMessage.mockImplementation(async () => {
+			streamingAtDispatch.push(ctx.session.isStreaming);
+			Object.assign(ctx.session, { isStreaming: true });
+		});
+
+		const controller = new InputController(ctx);
+		controller.setupEditorSubmitHandler();
+		const text = "/skill:test-skill alpha /skill:second-skill beta gamma";
+		editor.setText(text);
+		if (key === "Enter") {
+			await editor.onSubmit?.(text);
+		} else {
+			await controller.handleFollowUp();
+		}
+
+		expect(ctx.showError).not.toHaveBeenCalled();
+		expect(sendCustomMessage).not.toHaveBeenCalled();
+		expect(prompt).not.toHaveBeenCalled();
+		expect(streamingAtDispatch).toEqual([false, true]);
+		expect(enqueueCustomMessageDisplay.mock.calls).toEqual([
+			["/skill:test-skill alpha", "followUp"],
+			["/skill:second-skill beta gamma", "followUp"],
+		]);
+		expect(promptCustomMessage.mock.calls.map(([message]) => message.details)).toEqual([
+			expect.objectContaining({ name: "test-skill", args: "alpha", __pendingDisplayTag: "sk-first" }),
+			expect.objectContaining({ name: "second-skill", args: "beta gamma", __pendingDisplayTag: "sk-second" }),
+		]);
+		expect(promptCustomMessage.mock.calls.map(([, options]) => options)).toEqual([
+			{
+				streamingBehavior: "followUp",
+				followUpQueuePolicy: "sequential",
+				onPreflightAccepted: expect.any(Function),
+			},
+			{
+				streamingBehavior: "followUp",
+				followUpQueuePolicy: "sequential",
+				onPreflightAccepted: expect.any(Function),
+			},
+		]);
+	});
 });
 
 describe("InputController busyPromptMode + skill commands (issue #434)", () => {

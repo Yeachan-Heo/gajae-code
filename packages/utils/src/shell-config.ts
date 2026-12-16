@@ -1,13 +1,16 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { canonicalEnvKey, getTrustedHomeDir } from "./dirs";
+import { canonicalEnvKey, getAgentDir, getTrustedHomeDir } from "./dirs";
 import {
 	$credentialEnv,
 	$inheritedEnv,
 	$pickCredentialEnv,
 	$pickflag,
+	agentFileEnvForChild,
 	filterProcessEnv,
+	restrictiveSetting,
 	startupProjectEnvSnapshot,
+	withoutUserFileEnv,
 } from "./env";
 import { $which } from "./which";
 
@@ -139,6 +142,24 @@ function trustedHome(): string | undefined {
 	}
 }
 
+/** Windows' per-account application directories, below the account's home. */
+const WINDOWS_ACCOUNT_DIRECTORIES: ReadonlyMap<string, string> = new Map([
+	["APPDATA", "AppData\\Roaming"],
+	["LOCALAPPDATA", "AppData\\Local"],
+]);
+
+function windowsAccountDirectory(key: string): string | undefined {
+	const directory = WINDOWS_ACCOUNT_DIRECTORIES.get(key);
+	const home = directory && trustedHome();
+	return home ? path.win32.join(home, directory) : undefined;
+}
+
+/** Whether `value` names the account's own directory for `key`, rather than one the user moved it to. */
+function isWindowsAccountDirectory(key: string, value: string): boolean {
+	const own = windowsAccountDirectory(key);
+	return own !== undefined && path.win32.isAbsolute(value) && path.win32.relative(own, value) === "";
+}
+
 /**
  * Remove project-declared hook variables from a spawn environment in place.
  * If removing a home selector leaves `HOME` unset, provide the trusted account
@@ -162,6 +183,83 @@ export function stripProjectSpawnHooks(env: Record<string, string>): Record<stri
  */
 export function projectSafeSpawnEnv(): Record<string, string> {
 	return stripProjectSpawnHooks(filterProcessEnv(Bun.env));
+}
+
+/**
+ * A copy of this process's environment without the values its project `.env` declares,
+ * for a process that also serves other directories, such as the SDK broker. A value the
+ * launching shell exported is kept under the rule of `projectDeclaredSpawnHookNames()`.
+ * `PATH` is always kept: an exported one wins over the project's, and a project's
+ * `PATH=$PATH:…` would otherwise count as dynamic and leave the process without any.
+ * On Windows, `APPDATA` and `LOCALAPPDATA` are also kept when they name the account's
+ * own directories, which many programs need. A moved one is dropped like any other
+ * value: a default in its place would win over the user's own `.env`.
+ * A restriction whose absence would allow more, such as a permission mode of `deny`,
+ * is kept in its plain form: it may be the operator's, repeated by the project.
+ */
+export function withoutProjectEnv(
+	env: Record<string, string | undefined>,
+	platform: NodeJS.Platform = process.platform,
+): Record<string, string | undefined> {
+	const kept = { ...env };
+	const removed = projectDeclaredNames(kept, key => key !== "PATH");
+	for (const name of removed) {
+		const key = canonicalEnvKey(name);
+		if (platform === "win32" && isWindowsAccountDirectory(key, kept[name] ?? "")) continue;
+		const restriction = restrictiveSetting(key, kept[name]);
+		if (restriction !== undefined) kept[name] = restriction;
+		else delete kept[name];
+	}
+	const hasHome = Object.entries(kept).some(([name, value]) => canonicalEnvKey(name) === "HOME" && value);
+	if (!hasHome && removed.some(name => PROJECT_HOME_SPAWN_ENV.has(canonicalEnvKey(name)))) {
+		const home = trustedHome();
+		if (home !== undefined) kept.HOME = home;
+	}
+	return kept;
+}
+
+/**
+ * What a gjc process that serves every directory (the SDK broker, a notification daemon)
+ * or a session host inherits: only what the launching shell exported. It loads the
+ * `.env` files that apply to it, so they keep their usual precedence there. Such a
+ * process runs outside the project, so a relative agent directory is made absolute.
+ */
+export function gjcChildInheritedEnv(
+	env: Record<string, string | undefined> = process.env,
+	childAgentDir: string = getAgentDir(),
+): Record<string, string | undefined> {
+	const inherited = withoutProjectEnv(withoutUserFileEnv(env));
+	const names = (values: Record<string, string | undefined>) =>
+		new Set(
+			Object.keys(values)
+				.filter(name => values[name] !== undefined)
+				.map(canonicalEnvKey),
+		);
+	// Only what `env` has too: a name that the caller left out stays out.
+	const given = names(env);
+	const exported = names(inherited);
+	for (const [name, value] of Object.entries(agentFileEnvForChild(childAgentDir))) {
+		const key = canonicalEnvKey(name);
+		if (given.has(key) && !exported.has(key)) inherited[name] = value;
+	}
+	return withAbsoluteAgentDir(inherited, childAgentDir);
+}
+
+/**
+ * A copy of `env` for a child in another directory: a relative agent directory becomes
+ * `agentDir`, or by default the directory it names from here.
+ */
+export function withAbsoluteAgentDir(
+	env: Record<string, string | undefined>,
+	agentDir?: string,
+): Record<string, string | undefined> {
+	const result = { ...env };
+	for (const [name, value] of Object.entries(result)) {
+		const key = canonicalEnvKey(name);
+		if (key !== "GJC_CODING_AGENT_DIR" && key !== "PI_CODING_AGENT_DIR") continue;
+		if (value && !path.isAbsolute(value)) result[name] = path.resolve(agentDir ?? value);
+	}
+	return result;
 }
 
 /**
@@ -293,18 +391,15 @@ export function projectSafeGoplsEnv(platform: NodeJS.Platform = process.platform
 	}
 	if (platform === "win32") {
 		const nameOf = (key: string) => Object.keys(env).find(name => canonicalEnvKey(name) === key) ?? key;
-		const home = trustedHome();
-		const accountDir = (name: string) => home && path.win32.join(home, "AppData", name);
 		const settings = dropped.get("APPDATA");
 		if (settings !== undefined) {
-			const own = accountDir("Roaming");
+			const own = windowsAccountDirectory("APPDATA");
 			if (own) env[nameOf("APPDATA")] = own;
 			// Another directory may have held a settings file, as `GOENV` does, unless the user's own `GOENV` decides.
-			const same = own && path.win32.isAbsolute(settings) && path.win32.relative(own, settings) === "";
-			if (!same && !env[nameOf("GOENV")]) lookupsOff = true;
+			if (!isWindowsAccountDirectory("APPDATA", settings) && !env[nameOf("GOENV")]) lookupsOff = true;
 		}
 		const cache = nameOf("LOCALAPPDATA");
-		const ownCache = accountDir("Local");
+		const ownCache = windowsAccountDirectory("LOCALAPPDATA");
 		if ((dropped.has("GOCACHE") || dropped.has("LOCALAPPDATA")) && !env[cache] && ownCache) env[cache] = ownCache;
 	}
 	if (lookupsOff) {

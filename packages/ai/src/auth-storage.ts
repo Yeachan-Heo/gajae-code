@@ -27,7 +27,7 @@ import {
 	type UsageProvider,
 	type UsageReport,
 } from "./usage";
-
+import { isHeaderCompatibleStoredApiKey } from "./utils/api-key-compat";
 import {
 	getOAuthApiKey,
 	getOAuthProvider,
@@ -910,8 +910,9 @@ export type AuthStorageOptions = {
 	 * - coding-agent injects its resolveConfigValue (supports "!command" syntax via pi-natives)
 	 * - Default: checks environment variable first, then treats as literal
 	 * `cacheScope` changes whenever the provider credential configuration changes.
+	 * `provider` is the storage provider whose stored API key is being resolved.
 	 */
-	configValueResolver?: (config: string, cacheScope?: string) => Promise<string | undefined>;
+	configValueResolver?: (config: string, cacheScope?: string, provider?: string) => Promise<string | undefined>;
 	/**
 	 * Optional callback fired when AuthStorage automatically disables a
 	 * credential because something detected it as no longer usable — today
@@ -1059,6 +1060,14 @@ const DEFAULT_USAGE_PROVIDER_DESCRIPTORS: readonly UsageProviderDescriptor[] = [
 		load: memoizeUsageProvider(() => {
 			const module = require("./usage/grok-cli") as { grokCliUsageProvider: UsageProvider };
 			return module.grokCliUsageProvider;
+		}),
+	},
+	{
+		id: "agy",
+		supports: supportsProvider("agy"),
+		load: memoizeUsageProvider(() => {
+			const module = require("./usage/agy") as { agyUsageProvider: UsageProvider };
+			return module.agyUsageProvider;
 		}),
 	},
 ];
@@ -1432,6 +1441,7 @@ function isAbortSignalOption(
 
 const HEALTH_CACHE_PREFIX = "account_health:v1:local:row:";
 const SOURCE_HEALTH_CACHE_PREFIX = "account_health:v1:source:";
+const SOURCE_USAGE_CACHE_PREFIX = "account_usage:v1:source:";
 const PRESENTATION_RETENTION_MS = 24 * 60 * 60_000;
 
 function safeUsageReport(report: UsageReport): SafeUsageReport {
@@ -1803,7 +1813,7 @@ export class AuthStorage {
 	#sharedProviderConfigurationGenerations = new Map<string, number>();
 	#fallbackGeneration = 0;
 	#store: AuthCredentialStore;
-	#configValueResolver: (config: string, cacheScope?: string) => Promise<string | undefined>;
+	#configValueResolver: (config: string, cacheScope?: string, provider?: string) => Promise<string | undefined>;
 	#resolvedStoredApiKeyValues: Map<string, Map<string, { fingerprint: string; usable: boolean }>> = new Map();
 	#storedApiKeyResolutionInFlight: Map<string, Map<string, Promise<string | undefined>>> = new Map();
 	#refreshOAuthCredentialOverride?: AuthStorageOptions["refreshOAuthCredential"];
@@ -4438,12 +4448,24 @@ export class AuthStorage {
 	 * Check if any form of auth is configured for a provider.
 	 * Unlike getApiKey(), this doesn't refresh OAuth tokens.
 	 */
-	#hasConfiguredAuth(storageProvider: string, owner?: object): boolean {
+	#hasConfiguredAuth(
+		storageProvider: string,
+		options?: Pick<AuthApiKeyOptions, "owner" | "baseUrl"> & { configOverridePresent?: boolean },
+		selected?: AuthCredential,
+	): boolean {
+		const owner = options?.owner;
 		if (this.hasRuntimeApiKey(storageProvider)) return true;
-		if (this.#hasConfigOverride(storageProvider, owner)) return true;
-		if (this.#getCredentialsForProvider(storageProvider).length > 0) return true;
+		if (options?.configOverridePresent ?? this.#hasConfigOverride(storageProvider, owner)) return true;
+		// Omitted means inventory; an explicitly unknown destination cannot use bound rows.
+		if (options && "baseUrl" in options) {
+			if (selected) return credentialMatchesOrigin(selected, options.baseUrl);
+			if (
+				this.#getCredentialsForProvider(storageProvider).some(row => credentialMatchesOrigin(row, options.baseUrl))
+			)
+				return true;
+		} else if (this.#getCredentialsForProvider(storageProvider).length > 0) return true;
 		if (getEnvApiKey(storageProvider)) return true;
-		if (this.#resolveFallback(storageProvider, owner)) return true;
+		if (options?.configOverridePresent ?? this.#resolveFallback(storageProvider, owner)) return true;
 		return false;
 	}
 
@@ -4465,18 +4487,26 @@ export class AuthStorage {
 		return false;
 	}
 
-	hasAuth(provider: string, sessionId?: string, options?: Pick<AuthApiKeyOptions, "owner">): boolean {
+	hasAuth(
+		provider: string,
+		sessionId?: string,
+		options?: Pick<AuthApiKeyOptions, "owner" | "baseUrl"> & {
+			/** Current override presence for passive reads, instead of the installed snapshot. */
+			configOverridePresent?: boolean;
+		},
+	): boolean {
 		const storageProvider = resolveOAuthStorageProvider(provider);
+		let selected: AuthCredential | undefined;
 		try {
-			this.#resolveSelectedStoredCredential(
+			selected = this.#resolveSelectedStoredCredential(
 				storageProvider,
 				options?.owner ? { owner: options.owner } : undefined,
 				sessionId,
-			);
+			)?.credential;
 		} catch {
 			return false;
 		}
-		return this.#hasConfiguredAuth(storageProvider, options?.owner);
+		return this.#hasConfiguredAuth(storageProvider, options, selected);
 	}
 
 	/**
@@ -4514,17 +4544,28 @@ export class AuthStorage {
 		return undefined;
 	}
 
-	/** Check whether configured auth is usable without resolving credentials or refreshing OAuth. */
+	/**
+	 * Check whether configured auth is usable without resolving credentials or refreshing OAuth.
+	 * With `baseUrl` present in the options, even as undefined, a stored row counts only when it is
+	 * usable and applies to that address, as in `hasAuth`; omitted, every stored row counts.
+	 */
 	hasUsableAuth(
 		provider: string,
-		options?: Pick<AuthApiKeyOptions, "owner" | "credentialSelector"> & { sessionId?: string },
+		options?: Pick<AuthApiKeyOptions, "owner" | "credentialSelector" | "baseUrl"> & {
+			sessionId?: string;
+			/** Current override presence for passive reads, instead of the installed snapshot. */
+			configOverridePresent?: boolean;
+		},
 	): boolean {
 		const storageProvider = resolveOAuthStorageProvider(provider);
+		const atOrigin = (credential: AuthCredential): boolean =>
+			!(options && "baseUrl" in options) || credentialMatchesOrigin(credential, options.baseUrl);
 		try {
 			const selectedCredential = this.#resolveSelectedStoredCredential(storageProvider, options, options?.sessionId);
 			if (this.hasRuntimeApiKey(storageProvider)) return true;
-			if (this.#hasConfigOverride(storageProvider, options?.owner)) return true;
+			if (options?.configOverridePresent ?? this.#hasConfigOverride(storageProvider, options?.owner)) return true;
 			if (selectedCredential) {
+				if (!atOrigin(selectedCredential.credential)) return false;
 				if (selectedCredential.credential.type === "api_key") {
 					return (
 						!this.#isCredentialBlocked(
@@ -4544,7 +4585,7 @@ export class AuthStorage {
 			let hasUnblockedApiKey = false;
 			let hasUsableApiKey = false;
 			for (const [index, credential] of credentials.entries()) {
-				if (credential.type !== "api_key") continue;
+				if (credential.type !== "api_key" || !atOrigin(credential)) continue;
 				hasStoredApiKey = true;
 				if (this.#isCredentialBlocked(this.#getProviderTypeKey(storageProvider, credential.type), index)) continue;
 				hasUnblockedApiKey = true;
@@ -4556,6 +4597,7 @@ export class AuthStorage {
 				this.#getCredentialsForProvider(storageProvider).some(
 					(credential, index) =>
 						credential.type === "oauth" &&
+						atOrigin(credential) &&
 						!this.#isCredentialBlocked(this.#getProviderTypeKey(storageProvider, credential.type), index),
 				)
 			) {
@@ -4564,7 +4606,11 @@ export class AuthStorage {
 		} catch {
 			return false;
 		}
-		return Boolean(getEnvApiKey(storageProvider) || this.#resolveFallback(storageProvider, options?.owner));
+		// The registry's fallback also reads the installed config snapshot.
+		return Boolean(
+			getEnvApiKey(storageProvider) ||
+				(options?.configOverridePresent ?? this.#resolveFallback(storageProvider, options?.owner)),
+		);
 	}
 
 	/**
@@ -5592,6 +5638,13 @@ export class AuthStorage {
 			}
 
 			if (entries.length === 0) {
+				if (providerId === "agy" && options?.provider === "agy") {
+					const request = this.#buildUsageRequest(provider, { type: "api_key", apiKey: "" }, baseUrl);
+					if (!providerImpl.supports || providerImpl.supports(request)) {
+						requests.push(request);
+					}
+					continue;
+				}
 				const runtimeKey = this.#runtimeOverrides.get(providerId);
 				const envKey = getEnvApiKey(providerId);
 				const apiKey = runtimeKey ?? envKey;
@@ -6177,6 +6230,82 @@ export class AuthStorage {
 			JSON.stringify(payload),
 			Math.floor(retainUntil / 1000),
 		);
+	}
+
+	peekCachedUsageForSource(provider: string, source: "env" | "config" | "runtime"): CachedUsageReport | undefined {
+		const raw = this.#store.getCache(`${SOURCE_USAGE_CACHE_PREFIX}${provider}:${source}`);
+		if (!raw) return undefined;
+		try {
+			const parsed = JSON.parse(raw) as {
+				report?: UsageReport;
+				fetchedAt?: number;
+				freshUntil?: number;
+				retainUntil?: number;
+			};
+			const now = Date.now();
+			if (!parsed.report || !parsed.retainUntil || parsed.retainUntil <= now) return undefined;
+			const freshUntil = parsed.freshUntil ?? 0;
+			return {
+				report: parsed.report,
+				fetchedAt: parsed.fetchedAt ?? parsed.report.fetchedAt ?? 0,
+				freshUntil,
+				retainUntil: parsed.retainUntil,
+				freshness: freshUntil > now ? "fresh" : "stale-last-good",
+			};
+		} catch {
+			return undefined;
+		}
+	}
+
+	recordUsageForSource(provider: string, source: "env" | "config" | "runtime", report: UsageReport): void {
+		const now = Date.now();
+		const freshUntil = now + 15 * 60_000;
+		const retainUntil = now + 24 * 60 * 60_000;
+		const storedReport: UsageReport = {
+			provider: report.provider,
+			fetchedAt: report.fetchedAt ?? now,
+			limits: report.limits,
+			...(report.metadata ? { metadata: report.metadata } : {}),
+		};
+		this.#store.setCache(
+			`${SOURCE_USAGE_CACHE_PREFIX}${resolveOAuthStorageProvider(provider)}:${source}`,
+			JSON.stringify({ report: storedReport, fetchedAt: storedReport.fetchedAt, freshUntil, retainUntil }),
+			Math.floor(retainUntil / 1000),
+		);
+	}
+
+	/** Explicit usage probe for external credentialless CLI providers such as `agy`. */
+	async checkExternalCliProviderUsage(
+		provider: Provider,
+		signal?: AbortSignal,
+	): Promise<{ provider: string; ok: boolean | null; reason?: string; report?: UsageReport }> {
+		const providerImpl = this.#usageProviderResolver?.(provider);
+		if (!providerImpl) {
+			return { provider, ok: null, reason: "External CLI usage provider is unavailable" };
+		}
+		try {
+			const report = await providerImpl.fetchUsage(
+				{ provider, credential: { type: "api_key", apiKey: "" }, signal },
+				{ fetch: globalThis.fetch, logger: this.#usageLogger },
+			);
+			if (!report) {
+				return { provider, ok: null, reason: "CLI usage unavailable" };
+			}
+			const sanitized: UsageReport = {
+				provider: report.provider,
+				fetchedAt: report.fetchedAt,
+				limits: report.limits,
+				...(report.metadata ? { metadata: report.metadata } : {}),
+			};
+			this.recordUsageForSource(provider, "runtime", sanitized);
+			return { provider, ok: true, report: sanitized };
+		} catch (error) {
+			return {
+				provider,
+				ok: false,
+				reason: scrubHealthReason(error instanceof Error ? error.message : String(error)),
+			};
+		}
 	}
 
 	#recordCredentialHealth(provider: Provider, credentialId: number, health: CachedCredentialHealth): void {
@@ -7767,7 +7896,13 @@ export class AuthStorage {
 		};
 		void (async () => {
 			try {
-				const value = await this.#configValueResolver(key, String(configurationGeneration));
+				const resolved = await this.#configValueResolver(key, String(configurationGeneration), storageProvider);
+				const value =
+					resolved !== undefined &&
+					resolved.trim().length > 0 &&
+					isHeaderCompatibleStoredApiKey(storageProvider, resolved)
+						? resolved
+						: undefined;
 				const published = publish(value);
 				// A retired generation must not return a value it could no longer publish.
 				resolve(published ? value : undefined);
@@ -7787,8 +7922,11 @@ export class AuthStorage {
 		return promise;
 	}
 	#storedApiKeyUsability(provider: string, key: string): boolean | undefined {
-		if (!key.startsWith("!")) return true;
-		return this.#resolvedStoredApiKeyValues.get(resolveOAuthStorageProvider(provider))?.get(key)?.usable;
+		if (key.startsWith("!")) {
+			return this.#resolvedStoredApiKeyValues.get(resolveOAuthStorageProvider(provider))?.get(key)?.usable;
+		}
+		const effective = process.env[key] || key;
+		return effective.trim().length > 0 && isHeaderCompatibleStoredApiKey(provider, effective);
 	}
 
 	#hasUsableResolvedStoredApiKey(provider: string, key: string): boolean {
@@ -8135,7 +8273,7 @@ export class AuthStorage {
 				);
 			}
 			const generation = this.#getSharedProviderConfigurationGeneration(provider);
-			const resolved = await this.#configValueResolver(credential.key, String(generation));
+			const resolved = await this.#configValueResolver(credential.key, String(generation), provider);
 			return generation === this.#getSharedProviderConfigurationGeneration(provider) && resolved === apiKey;
 		}
 		if (credential.access === apiKey) return true;
@@ -8835,7 +8973,14 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			// Ignore chmod failures (e.g., Windows)
 		}
 
-		return new SqliteAuthCredentialStore(db);
+		try {
+			return new SqliteAuthCredentialStore(db);
+		} catch (error) {
+			// Schema setup failed (e.g. a read-only database): release the handle so the
+			// file is not left open for the rest of the process.
+			db.close();
+			throw error;
+		}
 	}
 
 	#initializeSchema(): void {

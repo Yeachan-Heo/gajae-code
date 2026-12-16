@@ -182,6 +182,17 @@ describe("red-team provider chain resolution", () => {
 		await expect(chainIds(undefined, { keys: { keenable: "keenable-key" } })).resolves.toEqual(["duckduckgo"]);
 	});
 
+	it("uses SpecStream only when selected with credentials, never in auto", async () => {
+		await expect(chainIds(undefined, { preferred: "specstream" })).resolves.toEqual(["duckduckgo"]);
+		await expect(
+			chainIds(undefined, { preferred: "specstream", keys: { specstream: "specstream-key" } }),
+		).resolves.toEqual(["specstream", "duckduckgo"]);
+		await expect(
+			chainIds(undefined, { fallback: ["specstream"], keys: { specstream: "specstream-key" } }),
+		).resolves.toEqual(["specstream", "duckduckgo"]);
+		await expect(chainIds(undefined, { keys: { specstream: "specstream-key" } })).resolves.toEqual(["duckduckgo"]);
+	});
+
 	it("uses keyed Sofya only when selected with credentials, never in auto", async () => {
 		await expect(chainIds(undefined, { preferred: "sofya", auth: ["sofya"] })).resolves.toEqual([
 			"sofya",

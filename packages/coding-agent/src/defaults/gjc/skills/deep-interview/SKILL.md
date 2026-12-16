@@ -141,7 +141,7 @@ If this raw bundled skill is loaded by GJC's native skill loader through `/skill
 
 ## Corrupt current-session state recovery
 
-When deep-interview detects its own current-session state is corrupt, tampered, unreadable, or stale on resume, run `gjc deep-interview clear --force` before reseeding or restarting. Scope the clear to the current session via `--session-id` or `GJC_SESSION_ID`; it clears only deep-interview state for that session and never clears other skills or sessions.
+When deep-interview detects its own current-session state is corrupt, tampered, unreadable, or stale on resume, preserve it for repair or start a new interview in a fresh session. Only on explicit user approval, run `gjc deep-interview clear --force` scoped to the current session via `--session-id` or `GJC_SESSION_ID`. Clearing leaves the interview inactive and does not permit same-session reseeding.
 
 ## Phase 0: Resolve Ambiguity Threshold (blocking prerequisite)
 
