@@ -1649,6 +1649,9 @@ function restartCleanupSettlementDigest(
 		.digest("hex");
 }
 
+/** Only transcript-controlled IDs that need no shell quoting may appear in a suggested command. */
+const DISPLAYED_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
 /** One line for a run a cleanup could not close or confirm closed, with how to close it. */
 export function renderSupersedeFailure(failure: SupersedeFailure): string {
 	const description = `Could not close live ${failure.skill} run of session ${failure.sessionId}: ${failure.error}.`;
@@ -1656,6 +1659,13 @@ export function renderSupersedeFailure(failure: SupersedeFailure): string {
 		return failure.kind === "close"
 			? `${description} Reopen either session to retry retirement; clearing the workflow projection alone does not retire its plan.`
 			: `${description} Check whether the run belongs to the old session before resuming it.`;
+	}
+	if (!DISPLAYED_SESSION_ID.test(failure.sessionId)) {
+		return `${description} ${
+			failure.kind === "close"
+				? "Close it from the previous session if it is stale."
+				: "Check it first, and close it from the previous session only if it is the superseded run."
+		}`;
 	}
 	// An unconfirmed run may be a newer one, so only a failed close of the superseded run suggests `--force`.
 	const clear = `gjc state clear --mode ${failure.skill} --session-id ${failure.sessionId}${failure.kind === "close" ? " --force" : ""}`;

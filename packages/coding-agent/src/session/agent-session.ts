@@ -18802,6 +18802,14 @@ export class AgentSession {
 			});
 			if (recoveries.some(recovery => recovery.status === "failed")) {
 				logger.warn("Failed to recover a pending restart-from-audit cleanup; the next turn or open retries it");
+				assertCurrent();
+				const open = this.#restartCleanupCheckedOpen;
+				if (open && matchesFreshAuditTransitionIdentity(manager, open.identity) && !open.warning) {
+					const warning =
+						"Restart recovery could not verify previous workflow cleanup. Inspect both sessions before retrying.";
+					open.warning = warning;
+					this.emitNotice("warning", warning, "restart-cleanup");
+				}
 			} else if (!unverified && this.#restartCleanupCheckedOpen?.warning) {
 				assertCurrent();
 				this.#restartCleanupCheckedOpen.warning = undefined;
@@ -21751,8 +21759,7 @@ export class AgentSession {
 		if (this.isBashRunning) return false;
 		if (this.isEvalRunning) return false;
 		if (this.isRetrying) return false;
-		const messages = this.agent.state.messages;
-		const last = messages[messages.length - 1];
+		const last = getPersistedContinuationTail(this.agent.state.messages, isFreshAuditRestartRecoveryWarningMessage);
 		return last?.role === "assistant" || last?.role === "bashExecution" || last?.role === "pythonExecution";
 	}
 	#scheduleQueuedFollowUpContinuation(ownsQueuedMessage: (() => boolean) | undefined = undefined): void {
@@ -21802,8 +21809,7 @@ export class AgentSession {
 		if (this.#sessionTransitionKind !== undefined || this.#handoffTransitionActive) return false;
 		if (this.agent.state.isStreaming) return false;
 		if (this.isRetrying) return false;
-		const messages = this.agent.state.messages;
-		const last = messages[messages.length - 1];
+		const last = getPersistedContinuationTail(this.agent.state.messages, isFreshAuditRestartRecoveryWarningMessage);
 		return last?.role === "assistant" || last?.role === "bashExecution" || last?.role === "pythonExecution";
 	}
 
@@ -35280,7 +35286,9 @@ export class AgentSession {
 		if (this.isGeneratingHandoff || this.#handoffTransitionActive) return false;
 
 		const messages = this.agent.state.messages;
-		const lastMsg = messages[messages.length - 1];
+		let tailIndex = messages.length - 1;
+		while (tailIndex >= 0 && isFreshAuditRestartRecoveryWarningMessage(messages[tailIndex])) tailIndex--;
+		const lastMsg = tailIndex >= 0 ? messages[tailIndex] : undefined;
 		if (!lastMsg) return false;
 
 		if (lastMsg.role !== "assistant") {
@@ -35300,7 +35308,7 @@ export class AgentSession {
 		if (!shouldDropAssistant) return false;
 
 		// Remove the failed/aborted/incomplete assistant message before re-attempting.
-		this.agent.replaceMessages(messages.slice(0, -1), {
+		this.agent.replaceMessages([...messages.slice(0, tailIndex), ...messages.slice(tailIndex + 1)], {
 			historyRewrite: { reason: "retry", preserveSeededPrefix: true },
 		});
 

@@ -10,6 +10,10 @@ import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { TempDir } from "@gajae-code/utils";
+import {
+	FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE,
+	renderRecoveredCleanupWarning,
+} from "../src/fresh-audit/restart-cleanup";
 
 function lastAgentMessage(session: AgentSession): AssistantMessage {
 	const message = session.agent.state.messages.at(-1);
@@ -35,6 +39,17 @@ function emptyUsage(): AssistantMessage["usage"] {
 		cacheWrite: 0,
 		totalTokens: 0,
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	};
+}
+
+function recoveryWarningMessage(): AgentMessage {
+	return {
+		role: "custom",
+		customType: FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE,
+		content: [{ type: "text", text: renderRecoveredCleanupWarning() }],
+		display: true,
+		attribution: "agent",
+		timestamp: Date.now(),
 	};
 }
 
@@ -248,6 +263,99 @@ describe("AgentSession manual retry", () => {
 			session.agent.state.messages.some(message => message.role === "assistant" && message.stopReason === "toolUse"),
 		).toBe(false);
 		expect(lastAgentMessage(session).content).toContainEqual({ type: "text", text: "reran after tool crash" });
+	});
+
+	it("retries a failed assistant before a recovery warning tail", async () => {
+		const model = getTestModel();
+		const mock = createMockModel({
+			responses: [{ content: ["retried after warning"], stopReason: "stop" }],
+		});
+		const messages: AgentMessage[] = [
+			{
+				role: "user",
+				content: [{ type: "text", text: "fail then warn" }],
+				timestamp: Date.now(),
+			},
+			{
+				role: "assistant",
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				content: [{ type: "text", text: "provider failed" }],
+				usage: emptyUsage(),
+				stopReason: "error",
+				timestamp: Date.now(),
+			},
+			recoveryWarningMessage(),
+		];
+		const agent = new Agent({
+			getApiKey: provider => `${provider}-test-key`,
+			initialState: { model, systemPrompt: ["Test"], tools: [], messages },
+			streamFn: mock.stream,
+		});
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
+			modelRegistry: new ModelRegistry(authStorage),
+		});
+		session.subscribe(() => {});
+
+		await expect(session.retry()).resolves.toBe(true);
+		await session.waitForIdle();
+
+		expect(mock.calls.length).toBe(1);
+		const assistants = session.agent.state.messages.filter(message => message.role === "assistant");
+		expect(assistants.some(message => message.stopReason === "error")).toBe(false);
+		expect(assistants.at(-1)?.content).toContainEqual({ type: "text", text: "retried after warning" });
+		expect(session.agent.state.messages.at(-1)).toMatchObject({
+			role: "assistant",
+			content: [{ type: "text", text: "retried after warning" }],
+		});
+	});
+
+	it("delivers an idle SDK follow-up after a recovery warning tail", async () => {
+		const model = getTestModel();
+		const mock = createMockModel({
+			responses: [{ content: ["follow-up handled"], stopReason: "stop" }],
+		});
+		const messages: AgentMessage[] = [
+			{
+				role: "user",
+				content: [{ type: "text", text: "previous request" }],
+				timestamp: Date.now(),
+			},
+			{
+				role: "assistant",
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				content: [{ type: "text", text: "previous reply" }],
+				usage: emptyUsage(),
+				stopReason: "stop",
+				timestamp: Date.now(),
+			},
+			recoveryWarningMessage(),
+		];
+		const agent = new Agent({
+			getApiKey: provider => `${provider}-test-key`,
+			initialState: { model, systemPrompt: ["Test"], tools: [], messages },
+			streamFn: mock.stream,
+		});
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
+			modelRegistry: new ModelRegistry(authStorage),
+		});
+		session.subscribe(() => {});
+
+		await session.sendUserMessage("queued SDK follow-up", { deliverAs: "followUp" });
+		for (let attempt = 0; attempt < 400 && mock.calls.length === 0; attempt += 1) await Bun.sleep(5);
+		await session.waitForIdle();
+
+		expect(mock.calls.length).toBe(1);
+		expect(lastAgentMessage(session).content).toContainEqual({ type: "text", text: "follow-up handled" });
 	});
 
 	it("returns false when the trailing assistant turn succeeded", async () => {

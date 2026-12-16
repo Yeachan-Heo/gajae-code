@@ -358,6 +358,36 @@ describe("isolateCriticForPremiseAudit", () => {
 	});
 });
 
+describe("renderSupersedeFailure", () => {
+	it("suggests a clear command for a conservative session ID", () => {
+		const message = retirement.renderSupersedeFailure({
+			skill: "ralplan",
+			sessionId: "session-safe_1.2-3",
+			error: "clear failed",
+			kind: "close",
+		});
+		expect(message).toContain("gjc state clear --mode ralplan --session-id session-safe_1.2-3 --force");
+	});
+
+	it.each([
+		"safe; touch /tmp/pwned",
+		"safe$(touch /tmp/pwned)",
+		"safe id",
+		"'quoted'",
+		"",
+	])("omits the clear command for untrusted session ID %j", sessionId => {
+		const message = retirement.renderSupersedeFailure({
+			skill: "ralplan",
+			sessionId,
+			error: "clear failed",
+			kind: "close",
+		});
+		expect(message).not.toContain("gjc state clear");
+		expect(message).not.toContain("--session-id");
+		expect(message).toContain("Could not close live ralplan run");
+	});
+});
+
 describe("/fresh-audit runtime", () => {
 	let ctx: TestSessionContext;
 	const priorSessionEnv = process.env.GJC_SESSION_ID;
@@ -7259,6 +7289,56 @@ describe("fresh-audit publication and sharing", () => {
 				);
 				expect(mock.calls).toHaveLength(0);
 			}
+		} finally {
+			await reopened.dispose();
+		}
+	});
+
+	it("warns before turn admission when source-side cleanup scanning fails", async () => {
+		await submit();
+		const { session, sessionManager } = ctx;
+		const cwd = sessionManager.getCwd();
+		const sourceId = sessionManager.getSessionId();
+		const file = session.sessionFile;
+		if (!file) throw new Error("missing source transcript");
+		const agentDir = session.getSessionAgentDir();
+		const started = await runNativeRalplanCommand(["--session-id", sourceId, "Plan the chart export"], cwd);
+		expect(started.status, started.stderr).toBe(0);
+		const settings = session.settings;
+		await session.dispose();
+		const manager = await SessionManager.open(file, SessionManager.managedDestination(cwd, agentDir));
+		const { session: reopened } = await createLifecycleSession(cwd, settings, manager, agentDir);
+		try {
+			await reopened.workflowGateToolRestoration;
+			expect(reopened.restartCleanupWarning).toBeUndefined();
+			const dir = retirement.restartCleanupIntentDir(cwd, sourceId);
+			await fsPromises.mkdir(dir, { recursive: true });
+			await Bun.write(path.join(dir, "00000000-0000-0000-0000-000000000000.json"), "{");
+			const events: string[] = [];
+			const stop = reopened.subscribe(event => {
+				if (event.type === "notice" && event.level === "warning" && event.source === "restart-cleanup")
+					events.push(`warning:${event.message}`);
+				else if (event.type === "agent_start") events.push("agent_start");
+			});
+			const callsBefore = mock.calls.length;
+			try {
+				await reopened.prompt("Check cleanup status");
+				await reopened.waitForIdle();
+			} finally {
+				stop();
+			}
+			expect(mock.calls.length).toBe(callsBefore + 1);
+			const warningIndex = events.findIndex(event => event.startsWith("warning:"));
+			const startIndex = events.indexOf("agent_start");
+			expect(warningIndex).toBeGreaterThanOrEqual(0);
+			expect(startIndex).toBeGreaterThanOrEqual(0);
+			expect(warningIndex).toBeLessThan(startIndex);
+			expect(reopened.restartCleanupWarning).toContain("cleanup");
+			expect(
+				listActiveSkills(await readVisibleSkillActiveState(cwd, sourceId, { bypassCache: true })).map(
+					entry => entry.skill,
+				),
+			).toContain("ralplan");
 		} finally {
 			await reopened.dispose();
 		}
