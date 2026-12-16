@@ -121,19 +121,60 @@ async function snapshotTree(root: string): Promise<Record<string, string>> {
 }
 
 describe("gjc state guarded clear", () => {
-	it("clears the Ralplan run it names with or without a matching mode digest", async () => {
+	it("clears a live Ralplan run with only a matching mode digest", async () => {
+		await withTempCwd(async cwd => {
+			await startRalplan(cwd);
+			const modePath = modeStatePath(cwd, SESSION_ID, "ralplan");
+			const result = await clear(cwd, undefined, await modeStateDigest(modePath));
+			expect(result.status, result.stderr).toBe(0);
+			expect(await Bun.file(modePath).json()).toMatchObject({ active: false, current_phase: "complete" });
+			expect(await liveEntry(cwd)).toBeUndefined();
+		});
+	});
+
+	it("requires the matching mode digest when a replacement reuses the activation timestamp", async () => {
 		await withTempCwd(async cwd => {
 			const activatedAt = await startRalplan(cwd);
-			const result = await clear(cwd, activatedAt);
-			expect(result.status, result.stderr).toBe(0);
+			const first = await liveEntry(cwd);
+			if (!first?.ralplan_generation) throw new Error("expected a live Ralplan generation");
+			const modePath = modeStatePath(cwd, SESSION_ID, "ralplan");
+			const firstDigest = await modeStateDigest(modePath);
+			const unguarded = await clear(cwd);
+			expect(unguarded.status, unguarded.stderr).toBe(0);
 			expect(await liveEntry(cwd)).toBeUndefined();
 
-			const replacement = await startRalplan(cwd);
-			const digest = await modeStateDigest(modeStatePath(cwd, SESSION_ID, "ralplan"));
-			const bound = await clear(cwd, replacement, digest);
+			const sync = activeState.syncSkillActiveState;
+			const clock = spyOn(activeState, "syncSkillActiveState").mockImplementationOnce(options =>
+				sync({ ...options, nowIso: activatedAt }),
+			);
+			try {
+				expect(await startRalplan(cwd)).toBe(activatedAt);
+			} finally {
+				clock.mockRestore();
+			}
+			const replacement = await liveEntry(cwd);
+			if (!replacement?.ralplan_generation) throw new Error("expected a replacement Ralplan generation");
+			expect(replacement.ralplan_generation).not.toBe(first.ralplan_generation);
+			const replacementDigest = await modeStateDigest(modePath);
+			expect(replacementDigest).not.toBe(firstDigest);
+			const root = path.join(cwd, ".gjc");
+			const before = await snapshotTree(root);
+
+			const timestampOnly = await clear(cwd, activatedAt);
+			expect(timestampOnly.status, timestampOnly.stderr).toBe(2);
+			expect(timestampOnly.stderr).toContain("--expect-activated-at requires --expect-state-sha256");
+			expect(await snapshotTree(root)).toEqual(before);
+
+			const stalePair = await clear(cwd, activatedAt, firstDigest);
+			expect(stalePair.status, stalePair.stderr).toBe(STATE_CLEAR_PRECONDITION_FAILED_STATUS);
+			expect(stalePair.stderr).toContain("mode state changed since it was read");
+			expect(await snapshotTree(root)).toEqual(before);
+
+			const bound = await clear(cwd, activatedAt, replacementDigest);
 			expect(bound.status, bound.stderr).toBe(0);
+			expect(await Bun.file(modePath).json()).toMatchObject({ active: false, current_phase: "complete" });
 			expect(await liveEntry(cwd)).toBeUndefined();
-			const retry = await clear(cwd, replacement);
+			const retry = await clear(cwd, activatedAt, replacementDigest);
 			expect(retry.status).toBe(STATE_CLEAR_PRECONDITION_FAILED_STATUS);
 			expect(retry.stderr).toContain("no live ralplan run");
 		});
@@ -149,7 +190,8 @@ describe("gjc state guarded clear", () => {
 			const root = path.join(cwd, ".gjc");
 			const before = await snapshotTree(root);
 
-			const result = await clear(cwd, first);
+			const digest = await modeStateDigest(modeStatePath(cwd, SESSION_ID, "ralplan"));
+			const result = await clear(cwd, first, digest);
 			expect(result.status).toBe(STATE_CLEAR_PRECONDITION_FAILED_STATUS);
 			expect(result.stderr).toContain(`activated at ${second}`);
 			expect(await liveActivation(cwd)).toBe(second);
@@ -161,6 +203,7 @@ describe("gjc state guarded clear", () => {
 		await withTempCwd(async cwd => {
 			const first = await startRalplan(cwd);
 			const modePath = modeStatePath(cwd, SESSION_ID, "ralplan");
+			const digest = await modeStateDigest(modePath);
 			const lock = stateWriter.withWorkflowStateLock;
 			let raced: string | undefined;
 			const spy = spyOn(stateWriter, "withWorkflowStateLock").mockImplementation(async (file, fn, options) => {
@@ -173,7 +216,7 @@ describe("gjc state guarded clear", () => {
 				return lock(file, fn, options);
 			});
 			try {
-				const result = await clear(cwd, first);
+				const result = await clear(cwd, first, digest);
 				if (raced === undefined) throw new Error("expected the competing Ralplan activation");
 				expect(result.status).toBe(STATE_CLEAR_PRECONDITION_FAILED_STATUS);
 				expect(await liveActivation(cwd)).toBe(raced);
@@ -403,7 +446,7 @@ describe("gjc state guarded clear", () => {
 			expect((await liveEntry(cwd, "ultragoal"))?.phase).toBe("failed");
 			const activatedAt = await liveActivation(cwd, "ultragoal");
 			const digest = await modeStateDigest(modeStatePath(cwd, SESSION_ID, "ultragoal"));
-			const unbound = await clear(cwd, activatedAt, undefined, "ultragoal");
+			const unbound = await clear(cwd, undefined, digest, "ultragoal");
 			expect(unbound.status).toBe(2);
 			expect(unbound.stderr).toContain("mode-state is already terminal (failed)");
 			expect(await liveActivation(cwd, "ultragoal")).toBe(activatedAt);
@@ -451,6 +494,48 @@ describe("gjc state guarded clear", () => {
 			else expect(JSON.parse(after).receipt.mutation_id).toBe(published.receipt.mutation_id);
 			await runUltragoal(cwd, "status", "--json");
 			expect(await fs.readFile(file, "utf8")).toBe(after);
+		});
+	});
+
+	it.each([
+		"interrupted",
+		"restamped",
+		"other writer",
+		"newer",
+	])("replays a base-era Ultragoal publication: %s", async scenario => {
+		await withTempCwd(async cwd => {
+			await runUltragoal(cwd, "create-goals", "--brief", "Render the chart. Then verify the image.");
+			const file = activeEntryPath(cwd, SESSION_ID, "ultragoal");
+			const mode = modeStatePath(cwd, SESSION_ID, "ultragoal");
+			const pending = JSON.parse(await fs.readFile(file, "utf8"));
+			await runUltragoal(cwd, "complete-goals");
+			const committed = JSON.parse(await fs.readFile(mode, "utf8"));
+			// Base stamped a generic receipt and copied the mode revision to the entry.
+			delete committed.ultragoal_plan_reconcile_from;
+			for (const receipt of [pending.receipt, committed.receipt]) {
+				receipt.command = "gjc ultragoal (reconcile)";
+				receipt.mutation_id = `ultragoal:reconcile:${receipt.mutated_at}`;
+			}
+			pending.source_state_revision = committed.state_revision - 1;
+			if (scenario === "restamped") pending.state_revision = 99;
+			if (scenario === "other writer") pending.receipt.owner = "gjc-hook";
+			if (scenario === "newer") pending.activated_at = pending.updated_at = "2099-01-01T00:00:00.000Z";
+			const original = JSON.stringify(pending);
+			const state = JSON.stringify(stateWriter.stampWorkflowEnvelopeChecksum(committed, mode));
+			await fs.writeFile(mode, state);
+			await fs.writeFile(file, original);
+			await runUltragoal(cwd, "status", "--json");
+			const after = await fs.readFile(file, "utf8");
+			if (scenario === "interrupted") {
+				expect(JSON.parse(after)).toMatchObject({
+					phase: "active",
+					receipt: { mutation_id: committed.receipt.mutation_id },
+				});
+				expect((await liveEntry(cwd, "ultragoal"))?.phase).toBe("active");
+			} else expect(after).toBe(original);
+			await runUltragoal(cwd, "status", "--json");
+			expect(await fs.readFile(file, "utf8")).toBe(after);
+			expect(await fs.readFile(mode, "utf8")).toBe(state);
 		});
 	});
 

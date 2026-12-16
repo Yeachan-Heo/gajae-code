@@ -37,19 +37,21 @@ it("rejects invalid clear guard syntax without changing a live Ralplan run", asy
 		const before = await snapshotTree(root);
 
 		const cli = path.join(import.meta.dir, "../../src/cli.ts");
-		const child = Bun.spawn(
-			[process.execPath, "--no-env-file", cli, "state", "clear", ...selectors, "--expect-state-sha256=absent"],
-			{
+		for (const [suffix, diagnostic] of [
+			[["--expect-state-sha256=absent"], "--expect-state-sha256 requires a separate, non-empty value"],
+			[["--force", "--expect-activated-at", activatedAt], "--expect-activated-at requires --expect-state-sha256"],
+		] as const) {
+			const child = Bun.spawn([process.execPath, "--no-env-file", cli, "state", "clear", ...selectors, ...suffix], {
 				cwd,
 				env: { HOME: cwd, USERPROFILE: cwd, GJC_CODING_AGENT_DIR: path.join(cwd, "agent") },
 				stdout: "ignore",
 				stderr: "pipe",
-			},
-		);
-		const [exitCode, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
-		expect(exitCode, stderr).toBe(2);
-		expect(stderr).toContain("--expect-state-sha256 requires a separate, non-empty value");
-		expect(await snapshotTree(root)).toEqual(before);
+			});
+			const [exitCode, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+			expect(exitCode, stderr).toBe(2);
+			expect(stderr).toContain(diagnostic);
+			expect(await snapshotTree(root)).toEqual(before);
+		}
 
 		for (const [flag, current, stale] of [
 			["--expect-activated-at", activatedAt, "1970-01-01T00:00:00.000Z"],
@@ -80,7 +82,9 @@ it("rejects invalid clear guard syntax without changing a live Ralplan run", asy
 				expect(rejected.stderr).toContain(`${flag} applies only to gjc state clear`);
 				expect(await snapshotTree(root)).toEqual(before);
 			}
-			const changed = await runNativeStateCommand(["clear", ...selectors, flag, stale], cwd);
+			const guards =
+				flag === "--expect-activated-at" ? [flag, stale, "--expect-state-sha256", digest] : [flag, stale];
+			const changed = await runNativeStateCommand(["clear", ...selectors, ...guards], cwd);
 			expect(changed.status, changed.stderr).toBe(STATE_CLEAR_PRECONDITION_FAILED_STATUS);
 			expect(await snapshotTree(root)).toEqual(before);
 		}

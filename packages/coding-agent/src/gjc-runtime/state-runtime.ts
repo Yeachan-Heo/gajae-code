@@ -134,8 +134,8 @@ const SKILL_ACTIVE_STATE_FILE = "skill-active-state.json";
 const KNOWN_MODES: readonly string[] = CANONICAL_GJC_WORKFLOW_SKILLS;
 
 /**
- * Exit status of `gjc state clear --expect-activated-at` when the live run is
- * not the expected one; nothing was changed.
+ * Exit status of `gjc state clear` when a supplied precondition does not match;
+ * nothing was changed.
  */
 export const STATE_CLEAR_PRECONDITION_FAILED_STATUS = 3;
 
@@ -520,7 +520,7 @@ export async function modeStateDigest(filePath: string): Promise<string> {
 	}
 }
 
-/** Flags that bind `gjc state clear` to the run the caller saw. */
+/** Clear guards: bind to the mode digest, optionally also to the live activation. */
 const CLEAR_PRECONDITION_FLAGS = ["--expect-activated-at", "--expect-state-sha256"] as const;
 
 function activeStateFile(cwd: string, sessionId: string): string {
@@ -1442,6 +1442,66 @@ async function bindUltragoalModePlanning(
 	return planning;
 }
 
+function isLegacyUltragoalReconcile(receipt: WorkflowStateReceipt): boolean {
+	return (
+		receipt.owner === "gjc-runtime" &&
+		receipt.command === "gjc ultragoal (reconcile)" &&
+		receipt.verb === "reconcile" &&
+		receipt.mutation_id === `ultragoal:reconcile:${receipt.mutated_at}`
+	);
+}
+
+/** Before plan receipts, reconcile copied the mode revision into the separate active entry.
+ * Only an older publication from that writer is repairable. The entry lock rechecks its full digest. */
+async function legacyUltragoalPredecessor(
+	cwd: string,
+	sessionId: string,
+	mode: Record<string, unknown>,
+	receipt: WorkflowStateReceipt,
+): Promise<string | undefined> {
+	const revision = existingStateRevision(mode);
+	if (
+		!revision ||
+		!Number.isSafeInteger(revision) ||
+		revision < 2 ||
+		mode.session_id !== sessionId ||
+		!isLegacyUltragoalReconcile(receipt) ||
+		receipt.to_phase !== mode.current_phase ||
+		receipt.storage_path !== modeStateFile(cwd, "ultragoal", sessionId)
+	)
+		return;
+	const current = await readExistingStateForMutation(activeEntryPath(cwd, sessionId, "ultragoal"));
+	if (current.kind !== "valid") return;
+	const entry = current.value;
+	const previous = persistedWorkflowReceipt(entry.receipt, "ultragoal");
+	const source = entry.source_state_revision;
+	const stamp = existingStateRevision(entry);
+	if (
+		entry.skill !== "ultragoal" ||
+		entry.session_id !== sessionId ||
+		entry.active !== true ||
+		!previous ||
+		!isLegacyUltragoalReconcile(previous) ||
+		previous.storage_path !== receipt.storage_path ||
+		previous.to_phase !== entry.phase ||
+		typeof source !== "number" ||
+		!Number.isSafeInteger(source) ||
+		!stamp ||
+		!Number.isSafeInteger(stamp) ||
+		stamp < 1 ||
+		stamp > source ||
+		source >= revision ||
+		typeof entry.updated_at !== "string" ||
+		entry.activated_at !== entry.updated_at ||
+		!(
+			Date.parse(previous.mutated_at) <= Date.parse(entry.updated_at) &&
+			Date.parse(entry.updated_at) <= Date.parse(receipt.mutated_at)
+		)
+	)
+		return;
+	return projectionRecordDigest(entry);
+}
+
 async function reconcileWorkflowSkillStateUnlocked(
 	options: Parameters<typeof reconcileWorkflowSkillState>[0],
 	sessionId: string,
@@ -1614,12 +1674,19 @@ async function reconcileWorkflowSkillStateUnlocked(
 	// is surfaced to the caller and recorded as a reconcile failure, rather than
 	// silently leaving a stale chip behind a freshly reconciled mode-state.
 	const predecessor = merged.ultragoal_plan_reconcile_from;
-	const previousEntry =
-		priorReceipt?.command === ULTRAGOAL_PLAN_RECONCILE_COMMAND &&
-		isPlainObject(predecessor) &&
-		predecessor.plan_sha256 === planSha256
-			? predecessor.entry_sha256
-			: undefined;
+	let previousEntry: string | undefined;
+	if (priorReceipt && active && planSha256) {
+		if (priorReceipt.command === ULTRAGOAL_PLAN_RECONCILE_COMMAND) {
+			if (
+				isPlainObject(predecessor) &&
+				predecessor.plan_sha256 === planSha256 &&
+				typeof predecessor.entry_sha256 === "string"
+			)
+				previousEntry = predecessor.entry_sha256;
+		} else if (predecessor === undefined) {
+			previousEntry = await legacyUltragoalPredecessor(cwd, sessionId, merged, priorReceipt);
+		}
+	}
 	const projection = await syncSkillActiveState({
 		cwd,
 		skill: mode,
@@ -1635,7 +1702,7 @@ async function reconcileWorkflowSkillStateUnlocked(
 			? {
 					repairProjection: {
 						allowMissing: true,
-						predecessorSha256: typeof previousEntry === "string" ? previousEntry : undefined,
+						predecessorSha256: previousEntry,
 					},
 				}
 			: {}),
@@ -2116,18 +2183,6 @@ async function handleClear(
 		};
 	},
 ): Promise<StateCommandResult> {
-	const retireUltragoal = ultragoal?.retire;
-	const selectors = await resolveSelectors(args, cwd, "clear");
-	const { gjcSessionId: sessionId, threadId, turnId } = selectors;
-	const mode = selectors.mode ?? (await inferModeFromActiveState(cwd, sessionId));
-	if (!mode)
-		throw new StateCommandError(
-			2,
-			"gjc state clear requires --mode <skill>, positional <skill>, input.skill, or an active workflow in the current session active state",
-		);
-
-	const filePath = modeStateFile(cwd, mode, sessionId);
-	const forced = hasFlag(args, "--force");
 	const expectedActivatedAt = hasFlag(args, "--expect-activated-at")
 		? flagValue(args, "--expect-activated-at")?.trim()
 		: undefined;
@@ -2141,6 +2196,22 @@ async function handleClear(
 			2,
 			`--expect-state-sha256 requires the SHA-256 of the mode state to clear, or ${ABSENT_MODE_STATE_DIGEST}`,
 		);
+	// Different runs can publish the same activation timestamp.
+	if (expectedActivatedAt && !expectedStateSha256)
+		throw new StateCommandError(2, "--expect-activated-at requires --expect-state-sha256");
+
+	const retireUltragoal = ultragoal?.retire;
+	const selectors = await resolveSelectors(args, cwd, "clear");
+	const { gjcSessionId: sessionId, threadId, turnId } = selectors;
+	const mode = selectors.mode ?? (await inferModeFromActiveState(cwd, sessionId));
+	if (!mode)
+		throw new StateCommandError(
+			2,
+			"gjc state clear requires --mode <skill>, positional <skill>, input.skill, or an active workflow in the current session active state",
+		);
+
+	const filePath = modeStateFile(cwd, mode, sessionId);
+	const forced = hasFlag(args, "--force");
 	const absentProjection = ultragoal?.projectionSha256 === null;
 	if (
 		ultragoal &&
@@ -2345,7 +2416,7 @@ async function handleClear(
 			});
 			const stampedReceipt = isPlainObject(stamped.receipt) ? stamped.receipt : {};
 
-			// A mode-only compare-and-clear never owns a separately arriving entry.
+			// An Ultragoal retirement that proved the projection absent must not remove a later entry.
 			if (!absentProjection)
 				await syncWorkflowSkillState({
 					cwd,
