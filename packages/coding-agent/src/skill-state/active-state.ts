@@ -843,6 +843,20 @@ async function buildVisibleSkillActiveState(
 	const derived = sessionState !== null && classifySnapshotAuthority(sessionState) === "derived";
 	const legacySnapshot = derived ? null : sessionState;
 	const activeSkills = await mergeVisibleEntries(cwd, legacySnapshot, resolvedSessionId, perSkillEntries);
+	// Preserve exact-session HUD precedence for an unscoped fallback without
+	// reviving deleted rows or copying an old phase, generation or receipt.
+	if (derived && activeSkills.some(entry => !entry.session_id)) {
+		const scoped = rawActiveEntries(sessionState).filter(
+			row => row.session_id === resolvedSessionId && row.active !== false,
+		);
+		for (const entry of activeSkills) {
+			if (entry.session_id) continue;
+			const exact = scoped.find(row => row.skill === entry.skill);
+			if (!exact) continue;
+			entry.session_id = resolvedSessionId;
+			if (exact.hud) entry.hud = exact.hud;
+		}
+	}
 	const primary = activeSkills[0];
 	if (!primary) return null;
 	// Keep activation metadata (keyword, initialized path) only for the invocation
@@ -1316,16 +1330,19 @@ async function persistSyncedEntry(options: SyncSkillActiveStateOptions): Promise
 		await rebuildActiveState(options.cwd, sessionScope, repaired?.written ? [entry.skill] : []);
 		return repaired;
 	}
-	await removeSupersededPlanningPipelineEntries(options.cwd, sessionScope, entry, options.hookPipelineSupersession);
 	const entryWrite = await persistActiveEntry(
 		options.cwd,
 		sessionScope,
 		entry,
 		options.retireRegardlessOfRevision === true,
 	);
+	// A restart can collapse two published pipeline entries, but cannot recover
+	// ownership from an empty directory and a derived snapshot.
+	if (entryWrite?.written)
+		await removeSupersededPlanningPipelineEntries(options.cwd, sessionScope, entry, options.hookPipelineSupersession);
 	try {
-		const replacedSkills = entry.active === false ? [entry.skill] : upstreamPlanningPipelineSkills(entry.skill);
-		if (entryWrite?.written) replacedSkills.push(entry.skill);
+		const replacedSkills = entryWrite?.written ? upstreamPlanningPipelineSkills(entry.skill) : [];
+		if (entry.active === false || entryWrite?.written) replacedSkills.push(entry.skill);
 		await rebuildActiveState(options.cwd, sessionScope, replacedSkills);
 	} catch (error) {
 		if (!options.bestEffortSnapshot) throw error;
@@ -1375,8 +1392,8 @@ export async function applyHandoffToActiveState(options: ApplyHandoffOptions): P
 	const mergedCallee: SkillActiveEntry =
 		activeSubskills.length > 0 ? { ...calleeEntry, active_subskills: activeSubskills } : calleeEntry;
 	// Only write the validated handoff participants; a derived snapshot can contain deleted rows.
-	await writeHandoffEntry(options.cwd, sessionScope, mergedCaller);
 	await writeHandoffEntry(options.cwd, sessionScope, mergedCallee);
+	await writeHandoffEntry(options.cwd, sessionScope, mergedCaller);
 	await rebuildActiveState(options.cwd, sessionScope, [callerEntry.skill, calleeEntry.skill]);
 }
 

@@ -417,6 +417,8 @@ async function seedSkillActivationState(
 	const phase = initialPhaseForSkill(skill);
 	const ralplanGeneration = skill === "ralplan" ? randomUUID() : undefined;
 	const initializedStatePath = modeStatePath(input.cwd, skill, resolvedSessionId);
+	const entryPath = activeEntryPath(input.cwd, resolvedSessionId, skill);
+	const lockOptions = { cwd: input.cwd };
 	const entry: SkillActiveEntry = {
 		skill,
 		phase,
@@ -516,6 +518,7 @@ async function seedSkillActivationState(
 		});
 	};
 	let predecessorMode: string | undefined;
+	let predecessorEntry: Buffer | undefined;
 	const modeWrite = guardedStateWriteReceipt(
 		skill === "ralplan" || skill === "ultragoal"
 			? await withWorkflowStateLock(
@@ -534,24 +537,40 @@ async function seedSkillActivationState(
 						// projection must not let the create-only write replace it.
 						if (revision === 0 && current.value.active === true)
 							throw new Error(`Workflow activation mode state is already active: ${initializedStatePath}`);
-						// A clear leaves a sealed inactive envelope. Capture its exact
-						// bytes and revision together so rollback preserves its proof.
+						// A clear or handoff leaves a sealed inactive envelope.
 						const retired =
 							current.value.active === false &&
 							current.value.version === WORKFLOW_STATE_VERSION &&
 							current.value.skill === skill &&
 							current.value.session_id === resolvedSessionId &&
 							workflowEnvelopeChecksumStatus(current.value) === "match";
-						if (retired) predecessorMode = await readFile(initializedStatePath, "utf8");
-						return writeMode(retired ? revision : 0, true);
+						if (!retired) return writeMode(0, true);
+						predecessorMode = await readFile(initializedStatePath, "utf8");
+						// Handoff retains an inactive projection. Capture it before committing
+						// the new mode, using the same mode -> entry order as retirement.
+						return withWorkflowStateLock(
+							entryPath,
+							async () => {
+								const projected = await readExistingStateForMutation(entryPath);
+								if (
+									projected.kind === "valid" &&
+									projected.value.active === false &&
+									projected.value.skill === skill &&
+									projected.value.session_id === resolvedSessionId
+								) {
+									predecessorEntry = await readFile(entryPath);
+								}
+								return writeMode(revision, true);
+							},
+							lockOptions,
+						);
 					},
-					{ cwd: input.cwd },
+					lockOptions,
 				)
 			: await writeMode(0),
 	);
 	if (!modeWrite) throw new Error(`Workflow activation mode write was not persisted: ${initializedStatePath}`);
 	const predecessor = predecessorMode;
-	const lockOptions = { cwd: input.cwd };
 	const undoUnderModeLock = async (entry?: GuardedStateWriteReceipt): Promise<boolean> => {
 		const current = await readExistingStateForMutation(modeWrite.path);
 		if (
@@ -560,13 +579,19 @@ async function seedSkillActivationState(
 			!matchesGuardedStateWriteReceipt(current.value, modeWrite)
 		)
 			return false;
-		const entryPath = activeEntryPath(input.cwd, resolvedSessionId, skill);
 		return withWorkflowStateLock(
 			entryPath,
 			async () => {
 				const projected = await readExistingStateForMutation(entryPath);
-				if (projected.kind === "corrupt" || (entry && projected.kind === "absent")) return false;
-				if (projected.kind === "valid") {
+				if (projected.kind === "corrupt" || ((entry || predecessorEntry) && projected.kind === "absent"))
+					return false;
+				const unchangedPredecessor =
+					!entry &&
+					projected.kind === "valid" &&
+					predecessorEntry !== undefined &&
+					(await readFile(entryPath).catch(() => undefined))?.equals(predecessorEntry) === true;
+				if (projected.kind === "valid" && !unchangedPredecessor) {
+					if (projected.value.active !== true) return false;
 					if (ralplanGeneration && projected.value.ralplan_generation !== ralplanGeneration) return false;
 					// If publication threw, identify its partial entry while still holding
 					// the same mode lock. A returned seed must match the entire entry receipt.
@@ -580,7 +605,7 @@ async function seedSkillActivationState(
 				}
 				if (predecessor === undefined) await removeFileAudited(modeWrite.path, lockOptions);
 				else await writeTextAtomic(modeWrite.path, predecessor, lockOptions);
-				if (projected.kind === "valid") await removeFileAudited(entryPath, lockOptions);
+				if (projected.kind === "valid" && !unchangedPredecessor) await removeFileAudited(entryPath, lockOptions);
 				return true;
 			},
 			lockOptions,
@@ -667,11 +692,10 @@ async function seedSkillActivationState(
 			{ cwd: input.cwd },
 		);
 	} catch (error) {
-		// A rejected invocation must not leave its owned, unprojected mode active.
+		// Undo the failed seed only while it still owns the mode and projection.
 		if (!activationReceipt) await undoModeWrite();
-		// syncSkillActiveState removes the upstream pipeline entries it supersedes
-		// before persisting; if a later write throws, restore them so a rejected
-		// invocation does not silently clear the prior workflow.
+		// Restore any upstream entries already removed after publication, so a
+		// rejected invocation does not silently clear the prior workflow.
 		await restoreSupersededPlanningEntries(input.cwd, resolvedSessionId, supersededEntries);
 		throw error;
 	}

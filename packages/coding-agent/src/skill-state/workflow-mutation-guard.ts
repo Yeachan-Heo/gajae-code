@@ -305,7 +305,10 @@ export async function readWorkflowGuardContext(
 	const sessionId = await resolveBoundarySessionId(cwd, options.sessionId);
 	if (!sessionId) return { sessionId: null, activeState: null, modeStates: new Map() };
 	const activeState = await readVisibleSkillActiveState(cwd, sessionId, { tier: "security" });
-	const skills = activeState ? [...new Set(listActiveSkills(activeState).map(entry => entry.skill))] : [];
+	const skills = [...new Set(listActiveSkills(activeState).map(entry => entry.skill))];
+	// Mode publication precedes the entry. After interruption a derived snapshot
+	// cannot prove which run is current, but the session's sealed mode still can.
+	if (!skills.some(isPlanningSkill)) skills.push("ultragoal", "ralplan", "deep-interview");
 	const modeStates = new Map(
 		await Promise.all(
 			skills.map(
@@ -425,12 +428,27 @@ async function getActivePlanningSkill(
 	if (!resolvedSessionId) return null;
 	const skillState = guardContext.activeState;
 
-	if (!skillState) return null;
 	const activeEntries = listActiveSkills(skillState).filter(entry =>
 		entryMatchesContext(entry, resolvedSessionId, threadId),
 	);
-	if (activeEntries.length === 0) return null;
-	const current = resolveCurrentWorkflowEntry(activeEntries, safeString(skillState.skill).trim());
+	if (!activeEntries.some(entry => isPlanningSkill(entry.skill))) {
+		for (const skill of ["ultragoal", "ralplan", "deep-interview"] as const) {
+			const mode = guardContext.modeStates.get(skill);
+			if (
+				!mode ||
+				mode.active !== true ||
+				mode.skill !== skill ||
+				mode.session_id !== resolvedSessionId ||
+				!modeStateMatchesContext(mode, resolvedSessionId, threadId) ||
+				workflowEnvelopeChecksumStatus(mode) !== "match"
+			)
+				continue;
+			const phase = safeString(mode.current_phase).trim();
+			if (phase && isBlockingPlanningPhase(skill, phase)) return { skill, phase };
+		}
+		return null;
+	}
+	const current = resolveCurrentWorkflowEntry(activeEntries, safeString(skillState?.skill).trim());
 	if (!isPlanningSkill(current.skill)) return null;
 	const modeState = guardContext.modeStates.get(current.skill) ?? null;
 
