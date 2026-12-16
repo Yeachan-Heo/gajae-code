@@ -64,6 +64,7 @@ import {
 	hasGjcTmuxProviderAuthoritySync,
 	normalizeTmuxCreatedAt,
 	type ProviderAuthority,
+	type ProviderContext,
 	persistGjcTmuxProviderAuthoritySync,
 	readGjcTmuxProviderAuthoritySync,
 	resolveGjcTmuxCommand,
@@ -812,6 +813,53 @@ export function statusGjcTmuxSession(sessionName: string, env: NodeJS.ProcessEnv
 	throw new Error(`gjc_tmux_session_not_found:${sessionName}`);
 }
 
+function replaceTmuxPath(
+	env: NodeJS.ProcessEnv,
+	value: string | undefined,
+	platform: NodeJS.Platform,
+): NodeJS.ProcessEnv {
+	const next = { ...env };
+	let key = "PATH";
+	for (const name of Object.keys(next)) {
+		if ((platform === "win32" ? name.toUpperCase() : name) !== "PATH") continue;
+		key = name;
+		delete next[name];
+	}
+	if (value !== undefined) next[key] = value;
+	return next;
+}
+
+/** Read the PATH that a live native tmux server saved at startup, not this caller's. */
+function readLiveTmuxServerPath(options: {
+	tmuxCommand: string;
+	provider: ProviderContext;
+	executionEnv: NodeJS.ProcessEnv;
+	serverEnv: NodeJS.ProcessEnv;
+	platform: NodeJS.Platform;
+}): { live: true; path: string | undefined } | { live: false } {
+	if (options.provider.kind !== "native-tmux") return { live: false };
+	try {
+		const executable = tmuxLaunchExecutable(options.tmuxCommand, options.executionEnv, options.serverEnv);
+		const result = Bun.spawnSync(
+			[
+				executable,
+				...tmuxClientFlags(false, options.executionEnv),
+				...buildTmuxProviderCommand(options.provider, "show-environment", ["-g"]),
+			],
+			{ stdout: "pipe", stderr: "pipe", env: options.serverEnv },
+		);
+		if (result.exitCode !== 0) return { live: false };
+		const saved: NodeJS.ProcessEnv = {};
+		for (const line of result.stdout.toString().split("\n")) {
+			const separator = line.indexOf("=");
+			if (separator > 0) saved[line.slice(0, separator)] = line.slice(separator + 1);
+		}
+		return { live: true, path: tmuxPathValue(saved, options.platform) };
+	} catch {
+		return { live: false };
+	}
+}
+
 export function createGjcTmuxSession(
 	env: NodeJS.ProcessEnv = process.env,
 	options: CreateGjcTmuxSessionOptions = {},
@@ -876,7 +924,20 @@ export function createGjcTmuxSession(
 	};
 	const executionEnv = { ...identityEnv, ...managedEnvironment };
 	// A broker has already chosen what its sessions inherit.
-	const serverEnv = launch ? executionEnv : { ...tmuxServerEnvironment(identityEnv), ...managedEnvironment };
+	let serverEnv = launch ? executionEnv : { ...tmuxServerEnvironment(identityEnv), ...managedEnvironment };
+	if (!launch) {
+		// A reused server keeps the environment it started with. This caller's synthesized
+		// server environment can carry a PATH that the live server never saved; using it here
+		// both resolves commands against the wrong path and skips the pane PATH fallback.
+		const live = readLiveTmuxServerPath({
+			tmuxCommand,
+			provider,
+			executionEnv,
+			serverEnv,
+			platform,
+		});
+		if (live.live) serverEnv = replaceTmuxPath(serverEnv, live.path, platform);
+	}
 	const executionPath = tmuxPathValue(executionEnv, platform);
 	const serverPath = tmuxPathValue(serverEnv, platform);
 	// The npm entry point uses /usr/bin/env bun. Its interpreter needs the lookup

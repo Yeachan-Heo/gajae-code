@@ -548,6 +548,30 @@ describe.skipIf(!tmux || !tmuxCanStart)("the tmux server that a terminal gjc sta
 		expect(server().PATH ?? "").not.toContain(projectPath);
 	}, 60_000);
 
+	it("keeps a later caller's PATH usable on a pathless live server", async () => {
+		const { env, project, root, start } = await setup();
+		const projectPath = path.join(root, "bin");
+		const cwd = await project("a", { PATH: projectPath, PROBE_PROJECT: "a" });
+		// Caller A starts the server without a PATH; the project's .env only supplies launch helpers.
+		delete env.PATH;
+		const first = await start(cwd, ["session"]);
+		expect(first.cwd).toBe(cwd);
+		expect(first.loaded.PROBE_PROJECT).toBe("a");
+
+		// Caller B has a nonempty exported PATH whose gjc is an npm-style `#!/usr/bin/env bun` entry point.
+		const callerBin = path.join(root, "caller-bin");
+		await fs.mkdir(callerBin);
+		await fs.symlink(process.execPath, path.join(callerBin, "bun"));
+		await fs.writeFile(path.join(callerBin, "gjc"), `#!/usr/bin/env bun\nawait import(${JSON.stringify(PROBE)});\n`, {
+			mode: 0o755,
+		});
+		const callerPath = `${callerBin}${path.delimiter}${projectPath}`;
+		const second = await start(cwd, ["session"], { PATH: callerPath });
+		expect(second.cwd).toBe(cwd);
+		expect(second.loaded.PROBE_PROJECT).toBe("a");
+		expect(second.exportedPath).toBe(callerPath);
+	}, 60_000);
+
 	it("uses the pane PATH fallback when a stale socket file remains but no server is live", async () => {
 		const { env, project, root, server, start } = await setup();
 		const projectPath = path.join(root, "bin");
