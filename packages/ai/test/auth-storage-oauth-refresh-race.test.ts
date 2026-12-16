@@ -216,6 +216,115 @@ describe("AuthStorage OAuth refresh race", () => {
 		expect(refresh).toHaveBeenCalledTimes(2);
 	});
 
+	test("a rejected-token waiter does not replay after a peer releases an uncertain refresh", async () => {
+		if (!authStorage || !store) throw new Error("test setup failed");
+		authStorage.setUsageProbeMode("cache-only");
+		await authStorage.set("anthropic", [
+			{ type: "oauth", access: "rejected-access", refresh: "consumed-refresh", expires: Date.now() + 3_600_000 },
+		]);
+		const id = store.listAuthCredentials("anthropic")[0]!.id;
+		const peerStore = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
+		const peer = new AuthStorage(peerStore);
+		try {
+			await peer.reload();
+			const started = Promise.withResolvers<void>();
+			const pending = Promise.withResolvers<never>();
+			let dials = 0;
+			vi.spyOn(oauthUtils, "refreshOAuthToken").mockImplementation(() => {
+				dials += 1;
+				if (dials > 1) return Promise.reject(new Error("replayed refresh token"));
+				started.resolve();
+				return pending.promise;
+			});
+			const originalClaim = store.claimOAuthRefreshLease!.bind(store);
+			const busySeen = Promise.withResolvers<void>();
+			vi.spyOn(store, "claimOAuthRefreshLease").mockImplementation((...args) => {
+				const claim = originalClaim(...args);
+				if (claim.kind === "busy") busySeen.resolve();
+				return claim;
+			});
+
+			const owner = peer.refreshCredentialById(id);
+			await started.promise;
+			const waiter = authStorage.refreshRejectedOAuthCredential("anthropic", "rejected-access", {
+				rejectedCredentialId: { id, access: "rejected-access" },
+			});
+			await busySeen.promise;
+			// The waiter persisted rejected intent while the peer lease was still live.
+			const markerDb = new Database(path.join(tempDir, "agent.db"), { readonly: true });
+			try {
+				expect(markerDb.query("SELECT COUNT(*) AS count FROM oauth_rejected_refresh_attempts").get()).toEqual({
+					count: 1,
+				});
+			} finally {
+				markerDb.close();
+			}
+
+			pending.reject(new Error("response lost"));
+			await expect(owner).rejects.toThrow("response lost");
+			expect(await waiter).toBe(false);
+			expect(dials).toBe(1);
+		} finally {
+			peerStore.close();
+		}
+	});
+
+	test("a rejected-token waiter adopts a peer's successful rotation after marking intent", async () => {
+		if (!authStorage || !store) throw new Error("test setup failed");
+		authStorage.setUsageProbeMode("cache-only");
+		await authStorage.set("anthropic", [
+			{ type: "oauth", access: "rejected-access", refresh: "shared-refresh", expires: Date.now() + 3_600_000 },
+		]);
+		const id = store.listAuthCredentials("anthropic")[0]!.id;
+		const peerStore = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
+		const peer = new AuthStorage(peerStore);
+		try {
+			await peer.reload();
+			const started = Promise.withResolvers<void>();
+			const pending = Promise.withResolvers<{
+				access: string;
+				refresh: string;
+				expires: number;
+			}>();
+			let dials = 0;
+			vi.spyOn(oauthUtils, "refreshOAuthToken").mockImplementation(() => {
+				dials += 1;
+				if (dials > 1) return Promise.reject(new Error("replayed refresh token"));
+				started.resolve();
+				return pending.promise;
+			});
+			const originalClaim = store.claimOAuthRefreshLease!.bind(store);
+			const busySeen = Promise.withResolvers<void>();
+			vi.spyOn(store, "claimOAuthRefreshLease").mockImplementation((...args) => {
+				const claim = originalClaim(...args);
+				if (claim.kind === "busy") busySeen.resolve();
+				return claim;
+			});
+
+			const owner = peer.refreshCredentialById(id);
+			await started.promise;
+			const waiter = authStorage.refreshRejectedOAuthCredential("anthropic", "rejected-access", {
+				rejectedCredentialId: { id, access: "rejected-access" },
+			});
+			await busySeen.promise;
+			pending.resolve({
+				access: "rotated-access",
+				refresh: "rotated-refresh",
+				expires: Date.now() + 3_600_000,
+			});
+			await owner;
+			expect(await waiter).toBe(true);
+			expect(dials).toBe(1);
+			expect(store.listAuthCredentials("anthropic")[0]?.credential).toMatchObject({
+				type: "oauth",
+				access: "rotated-access",
+				refresh: "rotated-refresh",
+			});
+		} finally {
+			peerStore.close();
+		}
+	});
+
 	test("does not disable when peer rotates between pre-check and CAS disable", async () => {
 		if (!authStorage || !store) throw new Error("test setup failed");
 

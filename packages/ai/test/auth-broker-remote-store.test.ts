@@ -575,6 +575,56 @@ describe("RemoteAuthCredentialStore SSE integration", () => {
 		});
 	});
 
+	test("does not adopt a revision-only broker row that still holds the rejected access token", async () => {
+		const client = new AuthBrokerClient({ url: handle!.url, token });
+		remote = new RemoteAuthCredentialStore({ client, streamSnapshots: false });
+		await remote.refreshSnapshot();
+		const initialEntry = remote.snapshot.credentials[0]!;
+		expect(initialEntry.credential.type).toBe("oauth");
+		if (initialEntry.credential.type !== "oauth") throw new Error("expected OAuth credential");
+		const expectedRevision = initialEntry.revision;
+		expect(typeof expectedRevision).toBe("number");
+		const refreshCredential = client.refreshCredential.bind(client);
+		const refreshRequest = vi
+			.spyOn(client, "refreshCredential")
+			.mockImplementation(async (id, signal, revision, rejectedAccessToken) => {
+				expect(revision).toBe(expectedRevision);
+				expect(rejectedAccessToken).toBe("access-a");
+				const peerStore = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
+				try {
+					// A supported credential write bumps the revision while retaining the
+					// same access token the provider just rejected.
+					peerStore.updateAuthCredential(id, mintOAuthCredential("a", Date.now() + 3_600_000));
+				} finally {
+					peerStore.close();
+				}
+				return refreshCredential(id, signal, revision, rejectedAccessToken);
+			});
+		const refresh = vi.spyOn(oauthUtils, "refreshOAuthToken").mockResolvedValue({
+			access: "access-refreshed",
+			refresh: "refresh-refreshed",
+			expires: Date.now() + 3_600_000,
+		});
+
+		const refreshed = await remote.refreshOAuthCredential(
+			"anthropic",
+			initialEntry.id,
+			initialEntry.credential,
+			undefined,
+			undefined,
+			"access-a",
+		);
+
+		expect(refreshRequest).toHaveBeenCalledTimes(1);
+		expect(refresh).toHaveBeenCalledTimes(1);
+		expect(refreshed).toMatchObject({ access: "access-refreshed", refresh: REMOTE_REFRESH_SENTINEL });
+		expect(store!.listAuthCredentials("anthropic")[0]?.credential).toMatchObject({
+			type: "oauth",
+			access: "access-refreshed",
+			refresh: "refresh-refreshed",
+		});
+	});
+
 	test("preserves a broker refresh error when reconciliation reload fails, then recovers on a later reload", async () => {
 		const client = new AuthBrokerClient({ url: handle!.url, token });
 		remote = new RemoteAuthCredentialStore({ client, streamSnapshots: false });
