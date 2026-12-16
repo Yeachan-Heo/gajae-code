@@ -69,6 +69,11 @@ const legacyAllowlist = [
 		path: /^(docs\/rust-porting-inventory\.md|docs\/rust-porting\/[^/]+|scripts\/verify-rust-porting-inventory(\.test)?\.ts)$/,
 		rationale: "The Rust porting inventory must name the upstream repository and pinned commit that vendored code is copied from (MIT attribution).",
 	},
+	{
+		name: "acp-idle-reaper-legacy-sessions",
+		path: /^scripts\/acp_idle_reaper_macos(_test)?\.py$/,
+		rationale: "The macOS ACP idle reaper intentionally inspects legacy session and binary paths for the sessions it manages.",
+	},
 
 	{
 		name: "legacy-runtime-root-scripts",
