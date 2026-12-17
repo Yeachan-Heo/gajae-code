@@ -1,0 +1,146 @@
+/**
+ * A real broker `session.resume` of a transcript that exists only in a host-supplied session
+ * store. The broker must admit the saved session through that store (the filesystem inventory
+ * cannot see it), launch a real session host that resumes from it, and refuse when the
+ * configured store cannot load. No transcript exists under the managed sessions directory.
+ */
+import { afterEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import { Broker } from "../src/sdk/broker/broker";
+import { setLifecycleCommandResolverForTest } from "../src/sdk/broker/lifecycle";
+import { HOST_SESSION_STORAGE_MODULE_ENV } from "../src/session/host-session-storage";
+import { SessionManager } from "../src/session/session-manager";
+import { createSessionStorage } from "./fixtures/host-session-vault-module";
+
+const cleanups: Array<() => Promise<void>> = [];
+afterEach(async () => {
+	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+});
+
+const ENV = [HOST_SESSION_STORAGE_MODULE_ENV, "GJC_TEST_VAULT_DIR", "GJC_TEST_VAULT_LOGICAL_ROOT"] as const;
+const vaultModule = path.join(import.meta.dir, "fixtures", "host-session-vault-module.ts");
+const cli = path.resolve(import.meta.dir, "../src/cli.ts");
+const ABSENT_ID = "00000000-0000-4000-8000-000000000000";
+
+async function fixture(moduleFile: string) {
+	const root = await fs.realpath(await fs.mkdtemp(path.join(process.env.TMPDIR ?? "/tmp", "gjc-broker-host-store-")));
+	const agentDir = path.join(root, "agent");
+	const vault = path.join(root, "vault");
+	await fs.mkdir(vault, { recursive: true });
+	const previous = Object.fromEntries(ENV.map(name => [name, process.env[name]]));
+	process.env[HOST_SESSION_STORAGE_MODULE_ENV] = moduleFile;
+	process.env.GJC_TEST_VAULT_DIR = vault;
+	process.env.GJC_TEST_VAULT_LOGICAL_ROOT = path.join(agentDir, "sessions");
+	const broker = new Broker({ agentDir });
+	await broker.start();
+	cleanups.push(async () => {
+		setLifecycleCommandResolverForTest(broker, undefined);
+		await broker.stop();
+		for (const name of ENV) {
+			if (previous[name] === undefined) delete process.env[name];
+			else process.env[name] = previous[name];
+		}
+		await fs.rm(root, { recursive: true, force: true });
+	});
+	return { root, agentDir, vault, broker };
+}
+
+/** Write one saved session through the vault store, as the application that owns the store does. */
+async function saveThroughStore(root: string, agentDir: string, text: string) {
+	const storage = createSessionStorage();
+	const saved = SessionManager.create(
+		root,
+		SessionManager.explicitDestination(path.join(agentDir, "sessions")),
+		storage,
+	);
+	saved.appendMessage({ role: "user", content: text, timestamp: Date.now() });
+	saved.appendMessage({
+		role: "assistant",
+		content: [{ type: "text", text: `reply to ${text}` }],
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "claude-sonnet-4-5",
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "stop",
+		timestamp: Date.now(),
+	});
+	await saved.flush();
+	const sessionId = saved.getSessionId();
+	const sessionPath = saved.getSessionFile();
+	await saved.close();
+	if (!sessionPath) throw new Error("Expected a session path");
+	return { storage, sessionId, sessionPath };
+}
+
+describe("broker session.resume with a host-supplied session store", () => {
+	it("admits and resumes a transcript that exists only in the store", async () => {
+		const { root, agentDir, vault, broker } = await fixture(vaultModule);
+		const { storage, sessionId, sessionPath } = await saveThroughStore(root, agentDir, "vaulted hello");
+
+		// Nothing sits at the managed path or anywhere else in the workspace; the vault holds it.
+		await expect(fs.stat(sessionPath)).rejects.toThrow();
+		const files = (await fs.readdir(root, { recursive: true })).filter(file => file.endsWith(".jsonl"));
+		expect(files.every(file => file.startsWith("vault"))).toBe(true);
+		const stored = files.filter(file => file.startsWith("vault"));
+		expect(stored.length).toBe(1);
+		expect(await fs.readFile(path.join(root, stored[0]!), "utf8")).toContain("vaulted hello");
+		expect(vault).toBe(path.join(root, "vault"));
+
+		setLifecycleCommandResolverForTest(broker, () => ({
+			file: process.execPath,
+			args: ["run", cli, "sdk", "session-host-internal"],
+		}));
+		const resumed = await broker.handleRequest(
+			"session.resume",
+			{ cwd: root, sessionId, sessionPath, readinessTimeoutMs: 60_000 },
+			"vault-resume",
+		);
+		expect(resumed).toMatchObject({ ok: true, result: { sessionId } });
+		// The saved messages still read back through the store after a real host opened it.
+		expect(storage.readTextSync(sessionPath)).toContain("vaulted hello");
+	}, 90_000);
+
+	it("refuses a path outside the store scope, a foreign session id and another workspace", async () => {
+		const { root, agentDir, broker } = await fixture(vaultModule);
+		const { sessionId, sessionPath } = await saveThroughStore(root, agentDir, "scope");
+		expect(
+			await broker.handleRequest(
+				"session.resume",
+				{ cwd: root, sessionId, sessionPath: path.join(root, "x.jsonl") },
+				"outside",
+			),
+		).toMatchObject({ ok: false, error: { code: "invalid_input" } });
+		expect(
+			await broker.handleRequest("session.resume", { cwd: root, sessionId: ABSENT_ID, sessionPath }, "wrong-id"),
+		).toMatchObject({ ok: false });
+		expect(
+			await broker.handleRequest(
+				"session.resume",
+				{ cwd: path.join(root, "other"), sessionId, sessionPath },
+				"other-cwd",
+			),
+		).toMatchObject({ ok: false });
+	});
+
+	it("fails closed when the configured store cannot load", async () => {
+		const { root, broker } = await fixture(path.join(import.meta.dir, "fixtures", "does-not-exist.ts"));
+		const response = await broker.handleRequest(
+			"session.resume",
+			{
+				cwd: root,
+				sessionId: ABSENT_ID,
+				sessionPath: path.join(root, "agent", "sessions", "a.jsonl"),
+			},
+			"unloadable",
+		);
+		expect(response).toMatchObject({ ok: false, error: { code: "invalid_input" } });
+	});
+});

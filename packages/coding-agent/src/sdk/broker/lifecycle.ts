@@ -44,6 +44,7 @@ import {
 	GJC_COORDINATOR_SIDECAR_SIGNATURE_REQUIRED_ENV,
 	GJC_COORDINATOR_SIDECAR_SIGNING_KEY_ENV,
 } from "../../gjc-runtime/session-state-sidecar";
+import { loadHostSessionStorage } from "../../session/host-session-storage";
 import {
 	artifactTreePayloadAbsent,
 	type ManagedGcProtocolScopeInspector,
@@ -69,6 +70,7 @@ import { liveSessionOwnershipModeFor, type SessionOwnershipMode } from "../../se
 import {
 	FileSessionStorage,
 	SessionDeleteVerificationError,
+	type SessionStorage,
 	type SessionStorageFileIdentity,
 	type VerifiedSessionDeleteResult,
 	type VerifiedSessionDeleteTarget,
@@ -1692,6 +1694,77 @@ async function managedCandidates(
 	return { candidates: listed.owned, migrationPolicy: migration, scope: resolved.scope };
 }
 
+/**
+ * Admission of a saved transcript when the host supplies the session store (GJC_SESSION_STORAGE_MODULE).
+ * The filesystem inventory cannot see that store, so the store itself is read: the transcript must sit under
+ * the broker's sessions directory, its header must carry the requested session id and workspace, and a
+ * caller-supplied content digest must match. A store that cannot load refuses; nothing falls back to files.
+ */
+async function validateHostStoredTranscript(
+	broker: Broker,
+	cwd: string,
+	suppliedPath: string | undefined,
+	expectedSessionId: string | undefined,
+	label: "Saved" | "Source",
+	expectedIdentity: unknown,
+	loading: Promise<SessionStorage>,
+): Promise<ValidatedTranscript | BrokerResponse> {
+	if (label !== "Saved")
+		return fail("invalid_input", "A host-supplied session store supports create and resume, not fork.");
+	let storage: SessionStorage;
+	try {
+		storage = await loading;
+	} catch {
+		return fail("invalid_input", "The configured host session storage could not be loaded.");
+	}
+	const migration = await broker.settings.resolveDirectoryMigration(cwd);
+	if (migration !== "copy-retain" && migration !== "disabled")
+		return fail("invalid_input", "Broker directory migration policy is invalid.");
+	if (!suppliedPath || !expectedSessionId || !isCanonicalSessionId(expectedSessionId))
+		return fail("invalid_input", "Saved session does not match the requested workspace and session id.");
+	const canonicalPath = path.resolve(suppliedPath);
+	const relative = path.relative(path.resolve(broker.settings.agentDir, "sessions"), canonicalPath);
+	if (relative === "" || relative.startsWith("..") || path.isAbsolute(relative) || !canonicalPath.endsWith(".jsonl"))
+		return fail("invalid_input", "Saved session is outside the host-supplied session store scope.");
+	let snapshot: SessionStorageSnapshot;
+	try {
+		if (!storage.readSnapshotSync) throw new Error("readSnapshotSync is not implemented");
+		snapshot = storage.readSnapshotSync(canonicalPath);
+	} catch {
+		return fail("not_found", "Requested saved session does not exist in the host-supplied session store.");
+	}
+	let header: { type?: unknown; id?: unknown; cwd?: unknown };
+	try {
+		const text = Buffer.from(snapshot.bytes).toString("utf8");
+		header = JSON.parse(text.slice(0, text.includes("\n") ? text.indexOf("\n") : text.length));
+	} catch {
+		return fail("invalid_input", "Saved session header in the host-supplied store is unreadable.");
+	}
+	if (
+		header.type !== "session" ||
+		header.id !== expectedSessionId ||
+		typeof header.cwd !== "string" ||
+		path.resolve(header.cwd) !== path.resolve(cwd)
+	)
+		return fail("invalid_input", "Saved session does not match the requested workspace and session id.");
+	const sha256 = createHash("sha256").update(snapshot.bytes).digest("hex");
+	const supplied = (expectedIdentity as { sha256?: unknown } | undefined)?.sha256;
+	if (expectedIdentity !== undefined && supplied !== sha256)
+		return fail("invalid_input", "Saved session transcript identity does not match the requested snapshot.");
+	return {
+		path: canonicalPath,
+		id: expectedSessionId,
+		identity: serializeTranscriptIdentity({
+			dev: BigInt(snapshot.stat.dev),
+			ino: BigInt(snapshot.stat.ino),
+			size: snapshot.stat.size,
+			mtimeMs: Number(BigInt(snapshot.stat.mtimeNs) / 1_000_000n),
+			mtimeNs: BigInt(snapshot.stat.mtimeNs),
+			sha256,
+		}),
+	};
+}
+
 async function validateSavedTranscript(
 	broker: Broker,
 	cwd: string,
@@ -1700,6 +1773,17 @@ async function validateSavedTranscript(
 	label: "Saved" | "Source",
 	expectedIdentity?: unknown,
 ): Promise<ValidatedTranscript | BrokerResponse> {
+	const hostStorage = loadHostSessionStorage();
+	if (hostStorage)
+		return validateHostStoredTranscript(
+			broker,
+			cwd,
+			suppliedPath,
+			expectedSessionId,
+			label,
+			expectedIdentity,
+			hostStorage,
+		);
 	const inventory = await managedCandidates(broker, cwd, label);
 	if ("ok" in inventory) return inventory;
 	const canonicalPath = suppliedPath ? path.resolve(suppliedPath) : undefined;
