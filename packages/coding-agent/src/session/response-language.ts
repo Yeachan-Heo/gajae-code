@@ -29,6 +29,9 @@ const KANA = /[\p{Script=Hiragana}\p{Script=Katakana}]/gu;
 const HAN = /\p{Script=Han}/gu;
 const ANY_TRACKED_SCRIPT = /[\p{Script=Hangul}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/u;
 
+/** Request-scoped custom message that reminds the model to write in the user's language. */
+export const RESPONSE_LANGUAGE_REMINDER_TYPE = "response-language-reminder";
+
 /** Script letters a user message needs before it says anything about the user's language. */
 const MIN_SCRIPT_LETTERS = 2;
 /** Latin words a message needs before it counts as written in Latin script. */
@@ -383,10 +386,22 @@ export function inspectUserLanguage(evidence: Iterable<LanguageEvidence>): Langu
 					(!sawLatinAssistant && legacySummaryQuotedScript !== undefined));
 			if (hasEvidence || hasLegacyFallback) continue;
 			const analysis = cachedSummaryAnalysis(item);
-			if (analysis.recorded === undefined) continue;
-			script = analysis.recorded === "latin" ? undefined : analysis.recorded;
-			latinMessages = 0;
-			hasEvidence = true;
+			if (analysis.recorded !== undefined) {
+				script = analysis.recorded === "latin" ? undefined : analysis.recorded;
+				latinMessages = 0;
+				hasEvidence = true;
+				continue;
+			}
+			// Base-version root rewinds could persist an untagged branch summary. Recover
+			// its language from its prose or quoted user words only while the active
+			// destination branch has no language evidence of its own.
+			if (!analysis.legacy) analysis.legacy = legacySummaryScripts(item.text);
+			const legacy = analysis.legacy.prose ?? analysis.legacy.quoted;
+			if (legacy) {
+				script = legacy;
+				latinMessages = 0;
+				hasEvidence = true;
+			}
 			continue;
 		}
 		if (item.kind === "assistant") {

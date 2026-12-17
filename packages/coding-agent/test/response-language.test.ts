@@ -10,10 +10,16 @@ import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "../src/extensibility/extensions/loader";
 import { ExtensionRunner } from "../src/extensibility/extensions/runner";
-import { AgentSession } from "../src/session/agent-session";
+import type { MCPManager } from "../src/runtime-mcp/manager";
+import { AgentSession, type SessionMcpControlPort } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
 import { convertToLlm } from "../src/session/messages";
-import { isLatinReply, type LanguageEvidence, userLanguageOf } from "../src/session/response-language";
+import {
+	isLatinReply,
+	type LanguageEvidence,
+	RESPONSE_LANGUAGE_REMINDER_TYPE,
+	userLanguageOf,
+} from "../src/session/response-language";
 import { SessionManager } from "../src/session/session-manager";
 import { EventBus } from "../src/utils/event-bus";
 
@@ -113,10 +119,27 @@ describe("userLanguageOf", () => {
 	it("uses a branch summary only as a fallback when the destination has no language evidence", () => {
 		// Root rewind or neutral destination: branch summary provides fallback.
 		expect(userLanguageOf([branchSummary("- User language: Korean"), user("ok")])).toBe("Korean");
+		// Base-version root rewinds persisted untagged branch summaries; their prose or quoted user words recover language.
+		expect(userLanguageOf([branchSummary("## 목표\n빌드 오류를 수정했습니다."), user("ok")])).toBe("Korean");
+		expect(userLanguageOf([branchSummary('## Goal\nUser asked "이 버그를 고쳐줘"'), user("ok")])).toBe("Korean");
 		// Retained Japanese destination: abandoned Korean branch summary must not override it.
 		expect(
 			userLanguageOf([user("テストを実行してください"), branchSummary("- User language: Korean"), user("ok")]),
 		).toBe("Japanese");
+		expect(
+			userLanguageOf([
+				user("テストを実行してください"),
+				branchSummary("## 목표\n빌드 오류를 수정했습니다."),
+				user("ok"),
+			]),
+		).toBe("Japanese");
+		expect(
+			userLanguageOf([
+				user("please run the tests and fix the failures"),
+				branchSummary("## 목표\n빌드 오류를 수정했습니다."),
+				user("ok"),
+			]),
+		).toBeUndefined();
 		// Retained English destination: abandoned Korean branch summary must not override it.
 		expect(
 			userLanguageOf([
@@ -218,6 +241,7 @@ describe("AgentSession response-language reminder", () => {
 			contextWindow?: number;
 			settings?: Record<string, unknown>;
 			runner?: (manager: SessionManager, registry: ModelRegistry) => ExtensionRunner;
+			sessionMcpControls?: SessionMcpControlPort;
 		} = {},
 	) {
 		const tools = (options.tools ?? ["probe"]).map(name => options.toolFactory?.(name) ?? echoTool(name));
@@ -276,6 +300,7 @@ describe("AgentSession response-language reminder", () => {
 			extensionRunner: options.runner?.(sessionManager, modelRegistry),
 			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
 			responseLanguageReminders: options.guard !== false,
+			sessionMcpControls: options.sessionMcpControls,
 		});
 		return { session, modelMessages };
 	}
@@ -469,6 +494,25 @@ describe("AgentSession response-language reminder", () => {
 		expect(textOf(modelMessages.at(-1)!.at(-1)!)).toContain(`${REMINDER} Korean`);
 	});
 
+	it("recovers language from a legacy untagged branch summary on resume", async () => {
+		const history: AgentMessage[] = [
+			{
+				role: "branchSummary",
+				summary: "## 목표\n빌드 오류를 수정했습니다.",
+				fromId: "root",
+				timestamp: 1,
+			} as AgentMessage,
+			{ role: "user", content: [{ type: "text", text: "ok" }], timestamp: 2 },
+		];
+		const { session, modelMessages } = createSession(
+			[{ text: ENGLISH_NOTE, tools: ["probe"] }, { text: "확인했습니다." }],
+			{ history },
+		);
+		await session.agent.continue();
+		expect(remindedRequests(modelMessages)).toBe(1);
+		expect(textOf(modelMessages[1].at(-1)!)).toContain(`${REMINDER} Korean`);
+	});
+
 	it("checks a restored tool result before the first request and keeps the cap across compaction", async () => {
 		const prior = createSession([{ text: ENGLISH_NOTE, tools: ["probe"] }, { text: "끝" }]);
 		await prior.session.prompt("고쳐줘");
@@ -488,7 +532,10 @@ describe("AgentSession response-language reminder", () => {
 		]);
 		await session.agent.continue();
 		expect(modelMessages).toHaveLength(3);
-		expect(remindedRequests(modelMessages)).toBe(1);
+		for (const request of modelMessages) {
+			expect(request.filter(message => textOf(message).includes(REMINDER))).toHaveLength(1);
+		}
+		expect(JSON.stringify(session.sessionManager.getEntries())).not.toContain(REMINDER);
 	});
 
 	it("takes the language a compaction summary records when no user message is in view", async () => {
@@ -573,6 +620,128 @@ describe("AgentSession response-language reminder", () => {
 		expect(remindedRequests(modelMessages)).toBe(1);
 		expect(JSON.stringify(modelMessages[1])).toContain("compacted summary");
 		expect(textOf(modelMessages[1].at(-1)!)).toContain(`${REMINDER} Korean`);
+	});
+
+	it("keeps a delivered reminder in provider context after same-turn compaction", async () => {
+		const runtime = new ExtensionRuntime();
+		const extension = await loadExtensionFromFactory(
+			api => {
+				api.on("session_before_compact", event => ({
+					compaction: {
+						summary: "compacted summary",
+						shortSummary: undefined,
+						firstKeptEntryId: event.preparation.firstKeptEntryId,
+						tokensBefore: event.preparation.tokensBefore,
+						details: {},
+					},
+				}));
+			},
+			tempDir,
+			new EventBus(),
+			runtime,
+			"compaction-after-delivery",
+		);
+		const prior = createSession([{ text: "확인하겠습니다." }]);
+		await prior.session.prompt("이 버그를 고쳐줘");
+		const history = prior.session.sessionManager.buildSessionContext().messages;
+		await prior.session.dispose();
+		const { session, modelMessages } = createSession(
+			[
+				{ text: ENGLISH_NOTE, tools: ["probe"] },
+				{ text: ENGLISH_NOTE, tools: ["probe"], tokens: 120_000 },
+				{ text: "확인했습니다." },
+			],
+			{
+				history: [...history],
+				contextWindow: 200_000,
+				settings: {
+					"compaction.enabled": true,
+					"compaction.strategy": "context-full",
+					"compaction.thresholdTokens": 100_000,
+					"compaction.keepRecentTokens": 10,
+					"contextPromotion.enabled": false,
+				},
+				runner: (manager, registry) => new ExtensionRunner([extension], runtime, tempDir, manager, registry),
+			},
+		);
+		await session.prompt("테스트를 실행해줘");
+		await session.awaitSessionSettlement();
+		expect(session.sessionManager.getEntries().some(entry => entry.type === "compaction")).toBe(true);
+		expect(modelMessages).toHaveLength(3);
+		expect(remindedRequests(modelMessages)).toBe(2);
+		expect(JSON.stringify(modelMessages[2])).toContain("compacted summary");
+		expect(modelMessages[2]!.filter(message => textOf(message).includes(REMINDER))).toHaveLength(1);
+		expect(textOf(modelMessages[2]!.at(-1)!)).toContain(`${REMINDER} Korean`);
+		expect(JSON.stringify(session.sessionManager.getEntries())).not.toContain(REMINDER);
+	});
+
+	it("does not re-arm the reminder across an MCP control transition", async () => {
+		const port: SessionMcpControlPort = {
+			listDeclaredServers: async () => [
+				{
+					name: "fake",
+					scope: "project",
+					autoload: true,
+					config: { transport: "stdio", command: "fake" } as never,
+					source: { level: "project", path: tempDir } as never,
+				},
+			],
+			getGeneration: () => 0,
+			isSettled: () => true,
+			getFailedServers: () => new Set<string>(),
+			markFailed: () => {},
+			clearFailed: () => {},
+			restoreAutoload: async () => {},
+			disposeRestoration: async () => {},
+		};
+		let current: AgentSession | undefined;
+		let toolCalls = 0;
+		const { session, modelMessages } = createSession(
+			[{ text: ENGLISH_NOTE, tools: ["probe"] }, { text: ENGLISH_NOTE, tools: ["probe"] }, { text: "끝" }],
+			{
+				sessionMcpControls: port,
+				toolFactory: name =>
+					({
+						name,
+						label: name,
+						description: "Echo",
+						parameters: z.object({}),
+						execute: async () => {
+							toolCalls++;
+							if (toolCalls === 2) current!.abort();
+							return { content: [{ type: "text", text: `${name} output` }], details: {} };
+						},
+					}) as unknown as AgentTool,
+			},
+		);
+		current = session;
+		const manager = {
+			isToolsOnly: () => false,
+			isConnectionSetMutationBlocked: () => false,
+			getTools: () => [],
+			getConnectionStatus: () => "connected",
+			disconnectServer: async () => {},
+			disconnectAll: async () => {},
+			releaseLeases: async () => {},
+		} as unknown as MCPManager;
+		await session.replaceOwnedMcpManager(manager);
+		session.refreshMCPTools = async () => {};
+		try {
+			await session.prompt("고쳐줘");
+			expect(remindedRequests(modelMessages)).toBe(1);
+			expect(
+				session.agent.state.messages.filter(
+					message => message.role === "custom" && message.customType === RESPONSE_LANGUAGE_REMINDER_TYPE,
+				),
+			).toHaveLength(1);
+			const result = await session.controlSessionMcpServer("disconnect", "fake");
+			expect(result?.status).toBe("disconnected");
+			await session.agent.continue();
+			const lastRequest = modelMessages.at(-1)!;
+			expect(lastRequest.filter(message => textOf(message).includes(REMINDER))).toHaveLength(1);
+		} finally {
+			await session.replaceOwnedMcpManager(undefined);
+		}
 	});
 
 	it("keeps the destination branch language on a cross-language rewind with summary", async () => {

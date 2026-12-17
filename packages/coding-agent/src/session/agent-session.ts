@@ -609,6 +609,7 @@ import {
 	isInLanguage,
 	isLatinReply,
 	type LanguageEvidence,
+	RESPONSE_LANGUAGE_REMINDER_TYPE,
 	recordedSummaryLanguage,
 } from "./response-language";
 import { readSdkRunCapability } from "./sdk-run-capability";
@@ -2280,9 +2281,6 @@ const noOpUIContext: ExtensionUIContext = {
 	getToolsExpanded: () => false,
 	setToolsExpanded: () => {},
 };
-
-/** Request-scoped reminder to write in the user's language; never persisted, exported or summarized. */
-const RESPONSE_LANGUAGE_REMINDER_TYPE = "response-language-reminder";
 
 function createHandoffContext(document: string): string {
 	return `<handoff-context>\n${document}\n</handoff-context>\n\nThe above is a handoff document from a previous session. Use this context to continue the work seamlessly.`;
@@ -5177,6 +5175,7 @@ export class AgentSession {
 	#responseLanguageReminders = false;
 	#responseLanguageReminderQueued: CustomMessage | undefined;
 	#responseLanguageReminderDelivered = false;
+	#responseLanguageReminderDeliveredMessage: CustomMessage | undefined;
 	#languageEvidenceByMessage = new WeakMap<AgentMessage, { content: unknown; item: LanguageEvidence }>();
 	#delegationHint: DelegationHintController;
 	#pendingTtsrInjections: Rule[] = [];
@@ -5876,8 +5875,13 @@ export class AgentSession {
 
 	#commitSessionTransition(): void {
 		if (!this.#sessionTransitionCommitted) {
-			this.#responseLanguageReminderQueued = undefined;
-			this.#responseLanguageReminderDelivered = false;
+			// MCP tool-catalog controls commit a transition without replacing the
+			// conversation, so they must not re-arm the per-turn reminder cap.
+			if (this.#sessionTransitionKind !== "mcp-control") {
+				this.#responseLanguageReminderQueued = undefined;
+				this.#responseLanguageReminderDelivered = false;
+				this.#responseLanguageReminderDeliveredMessage = undefined;
+			}
 			this.#sessionTransitionCommitted = true;
 			this.#sessionTransitionGeneration += 1;
 			this.#discoveredToolActivationChain = Promise.resolve();
@@ -9501,6 +9505,7 @@ export class AgentSession {
 			if (message.role === "user" && !message.synthetic && message.attribution !== "agent") {
 				this.#responseLanguageReminderQueued = undefined;
 				this.#responseLanguageReminderDelivered = false;
+				this.#responseLanguageReminderDeliveredMessage = undefined;
 			}
 		}
 		if (event.type === "message_start" && event.message.role === "assistant") this.#assistantStreamSequence++;
@@ -12250,10 +12255,14 @@ export class AgentSession {
 		// A steer consumed after tool execution skips the step-boundary provider, so
 		// evaluate the prior tool-call reply here as well at the request boundary.
 		this.#responseLanguageReminder(context.messages);
+		const deliveredReminder = this.#responseLanguageReminderDelivered
+			? this.#responseLanguageReminderDeliveredMessage
+			: undefined;
 		if (
 			!this.#responseLanguageReminderQueued &&
 			!context.messages.some(isLanguageReminder) &&
-			!this.agent.state.messages.some(isLanguageReminder)
+			!this.agent.state.messages.some(isLanguageReminder) &&
+			!deliveredReminder
 		) {
 			return;
 		}
@@ -12273,13 +12282,31 @@ export class AgentSession {
 			if (this.#responseLanguageReminderQueued && isStale(this.#responseLanguageReminderQueued)) {
 				this.#responseLanguageReminderQueued = undefined;
 			}
+			if (
+				this.#responseLanguageReminderDeliveredMessage &&
+				isStale(this.#responseLanguageReminderDeliveredMessage)
+			) {
+				this.#responseLanguageReminderDeliveredMessage = undefined;
+			}
+		}
+		if (this.#responseLanguageReminderDelivered) {
+			// Same-turn compaction rebuilds live messages from durable history without
+			// this ephemeral reminder. Restore the delivered copy without resetting the
+			// per-turn cap or adding it to durable history.
+			const delivered = this.#responseLanguageReminderDeliveredMessage;
+			if (delivered) {
+				if (!context.messages.some(isLanguageReminder)) context.messages.push(delivered);
+				if (!this.agent.state.messages.some(isLanguageReminder)) this.agent.appendMessage(delivered);
+			}
+			return;
 		}
 		const reminder = this.#responseLanguageReminderQueued;
-		if (!reminder || this.#responseLanguageReminderDelivered) return;
+		if (!reminder) return;
 		if (!context.messages.includes(reminder)) context.messages.push(reminder);
 		if (!this.agent.state.messages.includes(reminder)) this.agent.appendMessage(reminder);
 		this.#responseLanguageReminderQueued = undefined;
 		this.#responseLanguageReminderDelivered = true;
+		this.#responseLanguageReminderDeliveredMessage = reminder;
 	}
 
 	/** Remind once per user turn when the last tool-calling reply drifted into Latin script. */
