@@ -78,6 +78,8 @@ class SettingsInitReached extends Error {}
 /** Runs the root launch until Settings.init and reports the options it received. */
 async function runUntilSettingsInit(argv: string[]): Promise<SettingsOptions | undefined> {
 	const root = await tempRoot("gjc-confine-launch-");
+	const previousCwd = process.cwd();
+	process.chdir(root);
 	const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
 	let received: SettingsOptions | undefined;
 	try {
@@ -101,6 +103,7 @@ async function runUntilSettingsInit(argv: string[]): Promise<SettingsOptions | u
 			}),
 		).rejects.toBeInstanceOf(SettingsInitReached);
 	} finally {
+		process.chdir(previousCwd);
 		authStorage.close();
 	}
 	return received;

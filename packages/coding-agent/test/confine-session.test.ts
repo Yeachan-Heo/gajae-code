@@ -8,6 +8,7 @@ import { parseArgs } from "../src/cli/args";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import type { SettingPath } from "../src/config/settings-schema";
+import { executeBash } from "../src/exec/bash-executor";
 import {
 	confineBunConfigRefusal,
 	confineStorageLaunchRefusal,
@@ -31,6 +32,8 @@ import {
 } from "../src/session/session-confinement";
 import { RESUME_TRANSCRIPT_MAX_BYTES, SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
 import { FileSessionStorage } from "../src/session/session-storage";
+import { confineSourceWorkerRefusal } from "../src/tools/confine-source-worker";
+import { confinedDirectoryTree } from "../src/tools/confine-walk";
 import { confinedStorageRefusal } from "../src/tools/workspace-confine";
 
 function writeTranscript(file: string, id: string, cwd: string, confined: boolean, padding = ""): void {
@@ -282,6 +285,34 @@ describe("--confine CLI launch", () => {
 		} finally {
 			await fs.rm(parent, { recursive: true, force: true });
 		}
+	});
+
+	it("refuses source-run roots that expose worker source or dependencies, and allows them compiled", async () => {
+		const src = path.resolve(import.meta.dir, "../src");
+		const temp = await fs.mkdtemp(path.join(os.tmpdir(), "confine-worker-root-"));
+		try {
+			for (const root of [
+				src,
+				path.join(src, "tools"),
+				path.join(src, "exec"),
+				path.resolve(import.meta.dir, "../../utils/src"),
+				path.resolve(import.meta.dir, "../../natives"),
+			]) {
+				expect(confineSourceWorkerRefusal(root, false)).toContain("--confine refused");
+				expect(confineSourceWorkerRefusal(root, true)).toBeUndefined();
+			}
+			expect(confineSourceWorkerRefusal(temp, false)).toBeUndefined();
+		} finally {
+			await fs.rm(temp, { recursive: true, force: true });
+		}
+	});
+
+	it("refuses confined walk and shell invocations rooted in worker source", async () => {
+		const src = path.resolve(import.meta.dir, "../src");
+		await expect(confinedDirectoryTree(path.join(src, "tools"), path.join(src, "tools"), {})).rejects.toThrow(
+			"--confine refused",
+		);
+		await expect(executeBash("true", { sandboxRoot: path.join(src, "exec") })).rejects.toThrow("--confine refused");
 	});
 });
 
@@ -683,6 +714,82 @@ describe("--confine session selection", () => {
 			await fs.rm(dir, { recursive: true, force: true });
 		}
 	});
+	it("continues an older matching-root confined transcript past a newer foreign-root one", async () => {
+		const base = await fs.mkdtemp(path.join(os.tmpdir(), "confine-continue-root-"));
+		const rootA = path.join(base, "a");
+		const rootB = path.join(base, "b");
+		const sessions = path.join(base, "sessions");
+		await fs.mkdir(rootA);
+		await fs.mkdir(rootB);
+		await fs.mkdir(sessions);
+		const older = path.join(sessions, "older.jsonl");
+		const newer = path.join(sessions, "newer.jsonl");
+		writeTranscript(older, "root-a-session", rootA, true);
+		writeTranscript(newer, "root-b-session", rootB, true);
+		const past = new Date(Date.now() - 60_000);
+		await fs.utimes(older, past, past);
+		try {
+			const resumed = await SessionManager.continueRecent(
+				rootA,
+				SessionManager.explicitDestination(sessions),
+				undefined,
+				"copy-retain",
+				"shadow",
+				undefined,
+				undefined,
+				true,
+			);
+			try {
+				expect(resumed.getSessionId()).toBe("root-a-session");
+				expect(resumed.getCwd()).toBe(rootA);
+				expect(resumed.isFilesystemConfined()).toBe(true);
+			} finally {
+				await resumed.close();
+			}
+		} finally {
+			await fs.rm(base, { recursive: true, force: true });
+		}
+	});
+
+	it("does not publish an ordinary transcript when a confined bounded candidate disappears", async () => {
+		const base = await fs.mkdtemp(path.join(os.tmpdir(), "confine-continue-stale-"));
+		const root = path.join(base, "root");
+		const sessions = path.join(base, "sessions");
+		await fs.mkdir(root);
+		await fs.mkdir(sessions);
+		const candidate = path.join(sessions, "candidate.jsonl");
+		writeTranscript(candidate, "stale-confined", root, true);
+		SessionManagerTestHooks.eagerHydrationMaxBytesOverride = 1;
+		let removed = false;
+		SessionManagerTestHooks.beforeExplicitSourceInspection = async filePath => {
+			if (!removed && path.resolve(filePath) === path.resolve(candidate)) {
+				removed = true;
+				await fs.rm(candidate, { force: true });
+			}
+		};
+		let resumed: SessionManager | undefined;
+		try {
+			resumed = await SessionManager.continueRecent(
+				root,
+				SessionManager.explicitDestination(sessions),
+				undefined,
+				"copy-retain",
+				"enabled",
+				undefined,
+				undefined,
+				true,
+			);
+			expect(resumed.getSessionId()).not.toBe("stale-confined");
+			expect(resumed.isFilesystemConfined()).toBe(true);
+			expect(fsSync.existsSync(candidate)).toBe(false);
+		} finally {
+			SessionManagerTestHooks.beforeExplicitSourceInspection = undefined;
+			SessionManagerTestHooks.eagerHydrationMaxBytesOverride = undefined;
+			await resumed?.close();
+			await fs.rm(base, { recursive: true, force: true });
+		}
+	});
+
 	it("continues an older matching-scope transcript past a newer over-budget opposite-scope one", async () => {
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-continue-"));
 		const older = path.join(dir, "older.jsonl");
@@ -925,9 +1032,13 @@ describe("--confine scope adoption guard", () => {
 		await fs.mkdir(root);
 		const ordinaryFile = path.join(sessions, "ordinary.jsonl");
 		const confinedFile = path.join(sessions, "confined.jsonl");
+		const otherRoot = path.join(parent, "other");
+		const otherConfinedFile = path.join(sessions, "other-confined.jsonl");
 		await fs.mkdir(sessions);
+		await fs.mkdir(otherRoot);
 		writeTranscript(ordinaryFile, "ordinary-session", root, false);
 		writeTranscript(confinedFile, "confined-session", root, true);
+		writeTranscript(otherConfinedFile, "other-confined", otherRoot, true);
 		const before = { ordinary: await fs.readFile(ordinaryFile), confined: await fs.readFile(confinedFile) };
 		const destination = SessionManager.explicitDestination(sessions);
 		const ordinary = SessionManager.create(root, destination);
@@ -945,6 +1056,9 @@ describe("--confine scope adoption guard", () => {
 			);
 			await expect(confined.setSessionFile(ordinaryFile)).rejects.toThrow(
 				/Cannot switch between confined and unconfined sessions/,
+			);
+			await expect(confined.setSessionFile(otherConfinedFile)).rejects.toThrow(
+				`Cannot switch a session confined to ${root} to one confined to ${otherRoot}.`,
 			);
 
 			expect(ordinary.getSessionId()).toBe(ordinaryId);

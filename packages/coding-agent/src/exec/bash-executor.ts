@@ -23,6 +23,7 @@ import {
 	truncateHeadBytes,
 } from "../session/streaming-output";
 import { sandboxedShellCommand } from "../tools/confine-sandbox";
+import { confineSourceWorkerRefusal } from "../tools/confine-source-worker";
 import { formatArtifactReference, resolveOutputMaxColumns, resolveOutputSinkHeadBytes } from "../tools/output-meta";
 import { getOrCreateSnapshot } from "../utils/shell-snapshot";
 import { IsolatedShell } from "./isolated-shell";
@@ -528,6 +529,10 @@ export function buildMinimizerOptions(group: ShellMinimizerSettings): MinimizerO
 }
 
 export async function executeBash(command: string, options?: BashExecutorOptions): Promise<BashResult> {
+	if (options?.sandboxRoot) {
+		const refusal = confineSourceWorkerRefusal(options.sandboxRoot);
+		if (refusal) throw new Error(refusal);
+	}
 	const settings = options?.settings ?? (await Settings.init());
 	const { shell, env: configEnv, prefix } = settings.getShellConfig();
 	// The shell config env is shared with other consumers (Python kernels keep

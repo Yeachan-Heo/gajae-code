@@ -16,6 +16,7 @@ import { isCompiledBinary } from "@gajae-code/utils/env";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import type { BuildDirectoryTreeOptions, DirectoryTree } from "../workspace-tree";
 import { sandboxExecAvailable } from "./confine-sandbox";
+import { confineSourceWorkerRefusal } from "./confine-source-worker";
 import {
 	CONFINE_WALK_WORKER_ARG,
 	type ConfineWalkMatch,
@@ -61,6 +62,8 @@ async function runWalk(
 	onMatch?: (match: ConfineWalkMatch) => void,
 ): Promise<ConfineWalkResult> {
 	if (signal?.aborted) throw abortError(signal);
+	const sourceRefusal = confineSourceWorkerRefusal(operation.root);
+	if (sourceRefusal) throw new Error(sourceRefusal);
 	// A concurrent writer can swap a checked path even when the session has no shell.
 	if (!sandboxExecAvailable()) {
 		const name = operation.op === "directory" ? "directory listing" : operation.op;

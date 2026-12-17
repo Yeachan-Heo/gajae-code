@@ -4640,6 +4640,7 @@ export const TRANSCRIPT_CAPTURE_CHUNK_BYTES = 64 * 1024;
 const TRANSCRIPT_LINE_TERMINATOR = Buffer.from("\n", "utf8");
 
 const UNCONFINED_TRANSCRIPT_ERROR = "Cannot open an unconfined transcript as a confined session.";
+const CONFINED_MISSING_TRANSCRIPT_ERROR = "Cannot create a confined session by resuming a missing path.";
 /**
  * A confined session's root is fixed at launch. A move would re-resolve the root from
  * a name, and a job the confined shell left running could swap that name for a symlink
@@ -11184,12 +11185,29 @@ export class SessionManager {
 	/**
 	 * Adversarial SDK callers can retain a confined manager and point it directly at an
 	 * existing transcript. A switch must never cross the confined/unconfined boundary:
-	 * adopting the target header's scope would silently remove or add the Bash sandbox.
+	 * adopting the target header's scope would silently remove or add the Bash sandbox,
+	 * and adopting a confined header from another root would collect this root's work in
+	 * that root's transcript without moving the live root.
 	 */
+	#assertSwitchHeaderMatches(target: { confined: boolean; cwd: string | undefined }): void {
+		const currentConfined = this.isFilesystemConfined();
+		if (target.confined !== currentConfined) {
+			throw new Error(
+				`Cannot switch between confined and unconfined sessions: current is ${currentConfined ? "confined" : "unconfined"}, target is ${target.confined ? "confined" : "unconfined"}`,
+			);
+		}
+		if (!currentConfined) return;
+		const root = this.getCwd();
+		if (target.cwd === undefined || resolveEquivalentPath(target.cwd) !== resolveEquivalentPath(root)) {
+			throw new Error(
+				`Cannot switch a session confined to ${root} to one confined to ${target.cwd ?? "an unknown root"}.`,
+			);
+		}
+	}
+
 	#assertSwitchScopeMatches(sessionFile: string): void {
 		const resolvedSessionFile = this.#storage instanceof FileSessionStorage ? path.resolve(sessionFile) : sessionFile;
 		if (!this.#storage.existsSync(resolvedSessionFile)) return;
-		const currentConfined = this.isFilesystemConfined();
 		const header = inspectTranscriptHeaderBounded(
 			resolvedSessionFile,
 			this.#storage,
@@ -11199,12 +11217,7 @@ export class SessionManager {
 		// Malformed, missing, or oversized targets fail in the existing admission path
 		// with their established error; only a readable header can establish a scope.
 		if (!header.ok) return;
-		const targetConfined = header.inspection.confined;
-		if (targetConfined !== currentConfined) {
-			throw new Error(
-				`Cannot switch between confined and unconfined sessions: current is ${currentConfined ? "confined" : "unconfined"}, target is ${targetConfined ? "confined" : "unconfined"}`,
-			);
-		}
+		this.#assertSwitchHeaderMatches({ confined: header.inspection.confined, cwd: header.inspection.cwd });
 	}
 
 	async #setSessionFileAdmitted(
@@ -11295,6 +11308,17 @@ export class SessionManager {
 							throw new Error("Prepared session changed before adoption commit.");
 						if (expectedTranscript)
 							this.#assertRecoveryTranscript(resolvedSessionFile, expectedTranscript, managedTransition?.store);
+						const targetHeader = inspectTranscriptHeaderBounded(
+							resolvedSessionFile,
+							this.#storage,
+							BOUNDED_RESUME_TRANSCRIPT_MAX_BYTES,
+							{ growing: true },
+						);
+						if (!targetHeader.ok) throw new Error(`Could not switch session: ${targetHeader.error.reason}`);
+						this.#assertSwitchHeaderMatches({
+							confined: targetHeader.inspection.confined,
+							cwd: targetHeader.inspection.cwd,
+						});
 						managedTransition?.adopt();
 						await this.#initSessionFile(
 							resolvedSessionFile,
@@ -11398,6 +11422,10 @@ export class SessionManager {
 			if (expectedTranscript && candidateIdentity?.sha256 !== expectedTranscript.sha256)
 				throw new Error("Could not switch session: the expected existing transcript is missing or has changed.");
 			if (entries.length > 0) {
+				this.#assertSwitchHeaderMatches({
+					confined: isConfinedScope(header),
+					cwd: typeof header?.cwd === "string" ? header.cwd : undefined,
+				});
 				const sessionId = header?.id ?? createSessionId();
 				// The switch target, claimed inside this rotation before its migration or sanitize persist.
 				if (this.#ownershipClaims.claiming) await this.#ownershipClaims.claim(sessionId);
@@ -11448,6 +11476,10 @@ export class SessionManager {
 						)
 							throw new Error("Prepared session changed before adoption commit.");
 					}
+					this.#assertSwitchHeaderMatches({
+						confined: isConfinedScope(header),
+						cwd: typeof header?.cwd === "string" ? header.cwd : undefined,
+					});
 					writeTerminalBreadcrumb(this.cwd, resolvedSessionFile);
 				} catch (error) {
 					prepared.dispose();
@@ -24941,8 +24973,7 @@ export class SessionManager {
 			if (!header.ok) {
 				if (header.error.reason !== "missing")
 					throw new Error(`Cannot determine transcript confinement: ${header.error.reason}.`);
-				if (confinement === "resume")
-					throw new Error("Cannot create a confined session by resuming a missing path.");
+				if (confinement === "resume") throw new Error(CONFINED_MISSING_TRANSCRIPT_ERROR);
 			}
 		}
 		const admission = await SessionManager.#admitExistingTranscript(owner, filePath, storage);
@@ -25237,8 +25268,7 @@ export class SessionManager {
 				const inspected = inspectResumeSessionFile(filePath, storage);
 				if ("kind" in inspected) {
 					if (inspected.reason === "missing") {
-						if (confinement === "resume")
-							throw new Error("Cannot create a confined session by resuming a missing path.");
+						if (confinement === "resume") throw new Error(CONFINED_MISSING_TRANSCRIPT_ERROR);
 						return await SessionManager.#openMissing(
 							filePath,
 							destination,
@@ -25286,8 +25316,7 @@ export class SessionManager {
 				: inspectTranscriptHeaderBounded(filePath, storage, BOUNDED_RESUME_TRANSCRIPT_MAX_BYTES);
 			if (!inspected.ok) {
 				if (inspected.error.reason === "missing") {
-					if (confinement === "resume")
-						throw new Error("Cannot create a confined session by resuming a missing path.");
+					if (confinement === "resume") throw new Error(CONFINED_MISSING_TRANSCRIPT_ERROR);
 					return await SessionManager.#openMissing(
 						filePath,
 						destination,
@@ -25371,7 +25400,7 @@ export class SessionManager {
 			if (managedInspectionStore) {
 				if (confinement === "resume") {
 					managedInspectionStore.close();
-					throw new Error("Cannot create a confined session by resuming a missing path.");
+					throw new Error(CONFINED_MISSING_TRANSCRIPT_ERROR);
 				}
 				managedInspectionStore.assertBound();
 				await SessionManagerTestHooks.beforeManagedMissingInit?.(filePath, managedInspectionStorage);
@@ -25543,8 +25572,7 @@ export class SessionManager {
 		const inspected = inspectResumeSessionFile(filePath, storage);
 		if ("kind" in inspected) {
 			if (inspected.reason === "missing") {
-				if (confinement === "resume")
-					throw new Error("Cannot create a confined session by resuming a missing path.");
+				if (confinement === "resume") throw new Error(CONFINED_MISSING_TRANSCRIPT_ERROR);
 				return await SessionManager.#openMissing(
 					filePath,
 					destination,
@@ -27068,6 +27096,12 @@ export class SessionManager {
 			// transcript is reached. The post-open checks in openCandidate stay authoritative.
 			const [listed] = await readSessionMetadata([selectedPath], storage).catch(() => []);
 			if (listed && !sessionMatchesConfinement(listed, confined)) return undefined;
+			if (
+				listed &&
+				confined &&
+				(listed.cwd.length === 0 || resolveEquivalentPath(listed.cwd) !== resolveEquivalentPath(cwd))
+			)
+				return undefined;
 			try {
 				return await openCandidate(selectedPath);
 			} catch (error) {
@@ -27076,6 +27110,9 @@ export class SessionManager {
 				throw error;
 			}
 		};
+		const managerMatchesLaunch = (manager: SessionManager): boolean =>
+			manager.isFilesystemConfined() === confined &&
+			(!confined || resolveEquivalentPath(manager.getCwd()) === resolveEquivalentPath(cwd));
 		const openCandidate = async (selectedPath: string): Promise<SessionManager | undefined> => {
 			let selectedSize: number | undefined;
 			try {
@@ -27101,19 +27138,24 @@ export class SessionManager {
 				);
 			}
 			if (boundedCandidate(selectedSize)) {
-				const manager = await SessionManager.open(
-					openPath,
-					destination,
-					storage,
-					migrationPolicy,
-					sessionMemoryMode,
-					owner,
-				);
+				let manager: SessionManager;
+				try {
+					manager = await SessionManager.open(
+						openPath,
+						destination,
+						storage,
+						migrationPolicy,
+						sessionMemoryMode,
+						owner,
+						confined ? "resume" : "none",
+					);
+				} catch (error) {
+					if (confined && error instanceof Error && error.message === CONFINED_MISSING_TRANSCRIPT_ERROR)
+						return undefined;
+					throw error;
+				}
 				if (restartSeedAgentDir !== undefined) manager.setRestartSeedProjectionPolicy(restartSeedAgentDir);
-				if (
-					canContinuePersistedHistory(manager.buildSessionContext().messages) &&
-					manager.isFilesystemConfined() === confined
-				)
+				if (canContinuePersistedHistory(manager.buildSessionContext().messages) && managerMatchesLaunch(manager))
 					return manager;
 				await manager.close();
 				return undefined;
@@ -27137,7 +27179,7 @@ export class SessionManager {
 				if (typed) throw typed;
 				return undefined;
 			}
-			if (opened.manager.isFilesystemConfined() !== confined) {
+			if (!managerMatchesLaunch(opened.manager)) {
 				await opened.manager.close();
 				return undefined;
 			}
