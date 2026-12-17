@@ -73,8 +73,9 @@ export interface SubsessionParentAuthority {
 	 * The Broker must durably deduplicate requestKey, commit lineage before seed
 	 * delivery, enforce the root host budget, and install inherited policy/auth
 	 * before running the seed. Transport uncertainty must never relaunch a child.
-	 * An aborted call must not dispatch; if cancellation arrives after admission,
-	 * the exact seed is cancelled and the exact child is closed before rejecting.
+	 * An aborted call must not dispatch. If cancellation arrives after admission,
+	 * return the exact admitted child so the service can cancel the seed and close
+	 * the child, retaining its handle when cleanup cannot be confirmed.
 	 */
 	spawn(input: SubsessionSpawnInput, signal?: AbortSignal): Promise<SubsessionChild>;
 }
@@ -214,24 +215,6 @@ export class SubsessionService {
 				if (signal?.aborted)
 					throw new SubsessionError("aborted", "The spawn was aborted before admission; nothing was dispatched.");
 				const child = await this.#authority.spawn(request, signal);
-				if (signal?.aborted) {
-					// Admission may have committed lineage and the seed before cancellation
-					// was observed. Cancel only that exact seed, then close the exact child.
-					try {
-						await child.cancelTurn(copyTurn(child.initialTurn));
-					} catch {
-						// Best-effort exact seed cancellation; the exact child is still closed.
-					}
-					try {
-						await child.close();
-					} catch {
-						// The aborted result stays terminal even if close cannot be confirmed.
-					}
-					throw new SubsessionError(
-						"aborted",
-						"The spawn was aborted after admission; the exact seed was cancelled and the child was closed.",
-					);
-				}
 				let record: ChildRecord;
 				try {
 					const initialTurn = copyTurn(child.initialTurn);
@@ -251,6 +234,39 @@ export class SubsessionService {
 				} catch (error) {
 					await child.close();
 					throw error;
+				}
+				if (signal?.aborted) {
+					// Admission may have committed lineage and the seed before cancellation
+					// was observed. Cancel only that exact seed, then close the exact child.
+					let seedCancelled = false;
+					try {
+						const outcome = await child.cancelTurn(copyTurn(child.initialTurn));
+						seedCancelled = outcome === "cancelled" || outcome === "already_terminal";
+					} catch {
+						// Best-effort exact seed cancellation; still attempt exact child close.
+					}
+					let closeState: "closed" | "uncertain";
+					try {
+						closeState = await child.close();
+					} catch {
+						closeState = "uncertain";
+					}
+					if (closeState !== "closed") {
+						record.hostState = "uncertain";
+						this.#children.set(record.handle, record);
+						this.#emitRosterChange();
+						throw new SubsessionError(
+							"aborted",
+							"The spawn was aborted after admission; cleanup could not be confirmed and the child was retained for retry.",
+						);
+					}
+					record.hostState = "closed";
+					throw new SubsessionError(
+						"aborted",
+						seedCancelled
+							? "The spawn was aborted after admission; the exact seed was cancelled and the child was closed."
+							: "The spawn was aborted after admission; the exact seed cancellation could not be confirmed, but the child was closed.",
+					);
 				}
 				this.#children.set(record.handle, record);
 				this.#emitRosterChange();

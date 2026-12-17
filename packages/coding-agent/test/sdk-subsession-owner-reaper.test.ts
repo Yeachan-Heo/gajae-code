@@ -25,7 +25,7 @@ function parentRow(): IndexedSession {
 	};
 }
 
-async function fixture(bindChild = true) {
+async function fixture(bindChild = true, initialCloseState: SpawnAuthorityV1["closeState"] = "active") {
 	const agentDir = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-reaper-"));
 	const key = await getBrokerIdentityKey(agentDir);
 	const store = new SpawnAuthorityStore(agentDir, key);
@@ -68,6 +68,12 @@ async function fixture(bindChild = true) {
 		authority,
 	});
 	await store.releaseOwner("parent-claim");
+	if (initialCloseState !== "active")
+		await store.persistAuthority("parent-claim", {
+			...authority,
+			closeState: initialCloseState,
+			updatedAt: authority.updatedAt + 1,
+		});
 	let verdict: "verified" | "gone" = "verified";
 	const closed: string[] = [];
 	const broker = new Broker({
@@ -227,6 +233,17 @@ describe("parent-owned spawn reaping", () => {
 			await f.broker.reapSpawnOrphansOnce();
 			await f.broker.reapSpawnOrphansOnce();
 			expect(f.closed).toEqual(["4321:child-incarnation"]);
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("retries an uncertain close during orphan reaping", async () => {
+		const f = await fixture(true, "uncertain");
+		try {
+			await f.broker.reapSpawnOrphansOnce();
+			expect(f.closed).toEqual(["4321:child-incarnation"]);
+			expect((await f.current())?.closeState).toBe("closed");
 		} finally {
 			await f.dispose();
 		}

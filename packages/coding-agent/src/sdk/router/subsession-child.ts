@@ -111,42 +111,7 @@ export class RouterSubsessionParentAuthority implements SubsessionParentAuthorit
 			commandId: string(seed.commandId),
 			turnId: string(seed.turnId),
 		};
-		const abortAdmitted = async (): Promise<never> => {
-			// Admission committed lineage and the exact seed. Cancel only that seed and
-			// close the exact child before reporting the caller's cancellation.
-			try {
-				await cancelSeed(this.connection, sessionId, initialTurn);
-			} catch {
-				// Still attempt exact child close when seed cancellation is not confirmed.
-			}
-			try {
-				await closeChild(this.connection, sessionId);
-			} catch {
-				// The aborted result stays terminal even if close cannot be confirmed.
-			}
-			throw new SubsessionError(
-				"aborted",
-				"The spawn was aborted after admission; the exact seed was cancelled and the child was closed.",
-			);
-		};
-		if (signal?.aborted) return await abortAdmitted();
-		let cwd = input.cwd ?? this.cwd;
-		try {
-			const pin = pinFrom(result(await this.connection.childAuthority(sessionId)).pin);
-			if (signal?.aborted) return await abortAdmitted();
-			if (pin.sessionId !== sessionId) throw new SubsessionError("not_owned", "Child pin mismatch.");
-			cwd = pin.cwd;
-			await this.admitAttachment?.(sessionId);
-			if (signal?.aborted) return await abortAdmitted();
-			this.connection.assertCurrent();
-			await this.router.reconcile();
-			if (signal?.aborted) return await abortAdmitted();
-			this.connection.assertCurrent();
-			const attachment = this.router.pinnedAttachment(pin);
-			if (!attachment) throw new SubsessionError("unavailable", "The exact child host is not attached.");
-			return new RouterSubsessionChild(this.connection, this.router, attachment, pin, initialTurn);
-		} catch {
-			if (signal?.aborted) return await abortAdmitted();
+		const lifecycleChild = (cwd: string): SubsessionChild => {
 			// Admission already committed lineage and the seed. Retain only Broker
 			// lifecycle authority; never adopt a later attachment or replacement pin.
 			const unavailable = (): never => {
@@ -174,6 +139,25 @@ export class RouterSubsessionParentAuthority implements SubsessionParentAuthorit
 				},
 				close: () => closeChild(this.connection, sessionId),
 			};
+		};
+		if (signal?.aborted) return lifecycleChild(input.cwd ?? this.cwd);
+		let cwd = input.cwd ?? this.cwd;
+		try {
+			const pin = pinFrom(result(await this.connection.childAuthority(sessionId)).pin);
+			if (signal?.aborted) return lifecycleChild(cwd);
+			if (pin.sessionId !== sessionId) throw new SubsessionError("not_owned", "Child pin mismatch.");
+			cwd = pin.cwd;
+			await this.admitAttachment?.(sessionId);
+			if (signal?.aborted) return lifecycleChild(cwd);
+			this.connection.assertCurrent();
+			await this.router.reconcile();
+			if (signal?.aborted) return lifecycleChild(cwd);
+			this.connection.assertCurrent();
+			const attachment = this.router.pinnedAttachment(pin);
+			if (!attachment) throw new SubsessionError("unavailable", "The exact child host is not attached.");
+			return new RouterSubsessionChild(this.connection, this.router, attachment, pin, initialTurn);
+		} catch {
+			return lifecycleChild(cwd);
 		}
 	}
 }

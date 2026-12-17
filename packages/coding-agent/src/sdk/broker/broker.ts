@@ -4843,7 +4843,12 @@ export class Broker {
 		if (!store) return false;
 		for (const claim of store.claims()) {
 			const authority = store.authority(claim.lifecycleIdentity);
-			if (authority && (authority.closeState === "active" || authority.closeState === "close_requested"))
+			if (
+				authority &&
+				(authority.closeState === "active" ||
+					authority.closeState === "close_requested" ||
+					authority.closeState === "uncertain")
+			)
 				return true;
 		}
 		return false;
@@ -4897,9 +4902,14 @@ export class Broker {
 					await this.#closeSpawnAuthority(claim.lifecycleIdentity);
 					continue;
 				}
-				if (!authority || (authority.closeState !== "active" && authority.closeState !== "close_requested"))
+				if (
+					!authority ||
+					(authority.closeState !== "active" &&
+						authority.closeState !== "close_requested" &&
+						authority.closeState !== "uncertain")
+				)
 					continue;
-				if (authority.closeState === "close_requested") {
+				if (authority.closeState === "close_requested" || authority.closeState === "uncertain") {
 					try {
 						await this.#closeSpawnAuthority(claim.lifecycleIdentity);
 					} catch {
