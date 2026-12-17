@@ -109,8 +109,14 @@ test("DMG filenames follow the CLI manifest referenced by the production Tauri c
 		const root = path.join(fixture.root, "packages", "desktop");
 		await fs.mkdir(root, { recursive: true });
 		await fs.rename(path.dirname(fixture.config), path.join(root, "src-tauri"));
-		await Bun.write(path.join(root, "src-tauri/tauri.conf.json"), JSON.stringify({ productName: "Fixture App", version }));
-		await Bun.write(path.join(fixture.root, "packages/coding-agent/package.json"), JSON.stringify({version:"4.5.6"}));
+		await Bun.write(
+			path.join(root, "src-tauri/tauri.conf.json"),
+			JSON.stringify({ productName: "Fixture App", version }),
+		);
+		await Bun.write(
+			path.join(fixture.root, "packages/coding-agent/package.json"),
+			JSON.stringify({ version: "4.5.6" }),
+		);
 		const image = await bundleDmg(root, async command => {
 			if (command[0] === "hdiutil") await Bun.write(command.at(-1)!, "image");
 		});

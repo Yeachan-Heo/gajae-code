@@ -16,7 +16,8 @@ const styles = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8
 type Rgb = [number, number, number];
 const rgb = (hex: string): Rgb => [1, 3, 5].map(index => Number.parseInt(hex.slice(index, index + 2), 16) / 255) as Rgb;
 /** `color-mix(in srgb, a weight%, b)`, as styles.css derives `--surface-2`. */
-const mix = (a: Rgb, b: Rgb, weight: number): Rgb => a.map((channel, index) => channel * weight + b[index]! * (1 - weight)) as Rgb;
+const mix = (a: Rgb, b: Rgb, weight: number): Rgb =>
+	a.map((channel, index) => channel * weight + b[index]! * (1 - weight)) as Rgb;
 const luminance = (color: Rgb) => {
 	const [r, g, b] = color.map(channel => (channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4));
 	return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
@@ -122,7 +123,9 @@ describe("desktop themes", () => {
 		const fields = /\ninput, textarea, select \{[^}]*\}/u.exec(styles)?.[0];
 		expect(fields).toContain("border: 1px solid var(--input-border);");
 		expect(styles).toMatch(/\.model-search \{[^}]*border: 1px solid var\(--input-border\);/u);
-		expect(styles).toMatch(/\.model-search:focus-within \{ border-color: var\(--accent\); box-shadow: var\(--ring\); \}/u);
+		expect(styles).toMatch(
+			/\.model-search:focus-within \{ border-color: var\(--accent\); box-shadow: var\(--ring\); \}/u,
+		);
 		const fallback = /:root \{[^}]*\}/u.exec(styles)![0];
 		const red = DESKTOP_THEMES["red-claw"];
 		for (const [property, value] of [
