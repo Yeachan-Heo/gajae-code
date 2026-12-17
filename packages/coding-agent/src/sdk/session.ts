@@ -2037,6 +2037,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		inheritedMcpToolsUnsubscribe = undefined;
 		unsubscribe?.();
 	};
+	// Released on every exit; a leaked reservation would stall other contexts' discovery.
+	let releaseSavedModelRestore: (() => void) | undefined;
 
 	try {
 		const applyCredentialSelector = (scopeId: string, provider: string, selector: AuthCredentialSelector): void => {
@@ -2488,6 +2490,22 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					: existingSession.models.default
 						? [existingSession.models.default]
 						: [];
+		// An opt-in resume holds a registry reservation from saved-model cleanup through
+		// selection, so another context's refresh cannot republish its rows in between.
+		// Extension loading runs unreserved; late recovery reserves and cleans again.
+		let savedModelRestoreReserved = false;
+		const beginSavedModelRestore = async (): Promise<void> => {
+			releaseSavedModelRestore = await modelRegistry.reserveSavedModelRestore(credentialSessionId);
+			savedModelRestoreReserved = true;
+			const providers = new Set(defaultModelEntries.map(entry => parseModelString(entry)?.provider));
+			for (const provider of providers) {
+				if (provider) await modelRegistry.invalidateUnscopedSavedModels(provider, credentialSessionId);
+			}
+		};
+		const endSavedModelRestore = (): void => {
+			releaseSavedModelRestore?.();
+			releaseSavedModelRestore = undefined;
+		};
 		if (
 			(startupRegistryMutationAuthorized || options.refreshSavedModelProviders === true) &&
 			(!options.credentialSelector || options.credentialSelector.provider) &&
@@ -2497,12 +2515,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		) {
 			// Discover after credential replay but before taking the default-role snapshot: the
 			// configured default may itself be the model this lookup makes available.
-			if (options.refreshSavedModelProviders === true) {
-				const providers = new Set(defaultModelEntries.map(entry => parseModelString(entry)?.provider));
-				for (const provider of providers) {
-					if (provider) await modelRegistry.invalidateUnscopedSavedModels(provider, credentialSessionId);
-				}
-			}
+			if (options.refreshSavedModelProviders === true) await beginSavedModelRestore();
 			await refreshMissingQualifiedModelProviders(defaultModelEntries, modelRegistry, credentialSessionId);
 		}
 		const modelMatchPreferences = {
@@ -2681,6 +2694,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				}
 			});
 		}
+		endSavedModelRestore();
 
 		// If still no model, try settings default.
 		// Skip settings fallback when an explicit model was requested.
@@ -4818,6 +4832,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// recovery lookup. Reconsider the saved chain against that completed
 		// catalog before retaining a durable runtime fallback.
 		if (savedDefaultWasUnresolved && defaultModelEntries.length > 0) {
+			// Rows another context published while extensions loaded are unverified here.
+			if (savedModelRestoreReserved) await beginSavedModelRestore();
 			const restoredAfterExtensions = await resolveModelChainWithAuth(
 				savedHeadPinBlocked() ? defaultModelEntries.slice(0, 1) : defaultModelEntries,
 				modelRegistry,
@@ -4930,6 +4946,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						"Saved session credential is unavailable. Re-pin a credential or select AUTO explicitly.";
 				}
 			}
+			endSavedModelRestore();
 		}
 
 		let startupCredentialModelRejected = false;
@@ -7027,6 +7044,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		bindSessionClientControlResources(creationResult);
 		return creationResult;
 	} catch (error) {
+		releaseSavedModelRestore?.();
 		// Capture pending owner work before asynchronous startup teardown can yield.
 		const startupPythonCleanup = disposeKernelSessionsByOwner(evalKernelOwnerId);
 		void startupPythonCleanup.catch(() => {});

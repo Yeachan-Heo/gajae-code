@@ -743,6 +743,141 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		}
 	});
 
+	test("another context's refresh admitted after saved-model cleanup waits until the saved default is selected", async () => {
+		const fixture = await seedOwnedDiscoveryFixture("wrong");
+		const registry = fixture.preloadedRegistry!;
+		const { provider, modelId } = fixture;
+		const foreignScope = "restore-foreign";
+		const authorizations: Array<string | null> = [];
+		let foreignRefresh: Promise<void> | undefined;
+		try {
+			registry.authStorage.setSessionCredentialSelector(foreignScope, provider, {
+				kind: "id",
+				value: String(fixture.wrongRowId),
+			});
+			using _fetch = hookFetch((_input, init) => {
+				const authorization = new Headers(init?.headers).get("Authorization");
+				authorizations.push(authorization);
+				// The foreign account lists the saved model; the resumed account does not.
+				const id = authorization === "Bearer fixture-literal-wrong" ? modelId : "selected-only";
+				return Response.json({ data: [{ id }] });
+			});
+			const cleanup = registry.invalidateUnscopedSavedModels.bind(registry);
+			using _cleanup = vi
+				.spyOn(registry, "invalidateUnscopedSavedModels")
+				.mockImplementation(async (providerId, scope) => {
+					await cleanup(providerId, scope);
+					// Admitted after cleanup, before the missing-model check and restore.
+					foreignRefresh ??= registry.refreshProvider(provider, "online", foreignScope);
+				});
+			// The head is listed only by the foreign account; the fallback only by the resumed one,
+			// so the initial restore resolves and no late recovery runs.
+			const head = `${provider}/${modelId}`;
+			const manager = savedModelSession(head);
+			manager.appendConfiguredModelChain({
+				role: "default",
+				entries: [head, `${provider}/selected-only`],
+				origin: "model_selection",
+				explicitHead: true,
+			});
+			const { session } = await createAgentSession({
+				...buildSessionOptions(undefined, manager),
+				...ownedDiscoverySessionOptions(fixture, fixture.selectedRowId),
+				modelPattern: undefined,
+				modelRegistry: registry,
+				settings: Settings.isolated(),
+				refreshSavedModelProviders: true,
+			});
+			try {
+				expect(foreignRefresh).toBeDefined();
+				expect(session.model?.id).toBe("selected-only");
+				await foreignRefresh;
+				// The session's own discovery ran during the reservation; the foreign one after it.
+				expect(authorizations).toEqual(["Bearer fixture-literal-selected", "Bearer fixture-literal-wrong"]);
+			} finally {
+				await session.dispose();
+			}
+		} finally {
+			await foreignRefresh?.catch(() => undefined);
+			await fixture.cleanup();
+		}
+	});
+
+	test("saved-model reservations admit same-scope discovery and serialize other scopes", async () => {
+		const fixture = await seedOwnedDiscoveryFixture("wrong");
+		const registry = fixture.preloadedRegistry!;
+		const { provider } = fixture;
+		let requests = 0;
+		const events: string[] = [];
+		const releases: Array<() => void> = [];
+		try {
+			using _fetch = hookFetch(() => {
+				requests += 1;
+				return Response.json({ data: [] });
+			});
+			const releaseA = await registry.reserveSavedModelRestore("scope-a");
+			releases.push(releaseA);
+			const foreign = registry.refreshProvider(provider, "online", "scope-x").then(() => {
+				events.push("foreign refresh");
+			});
+			const reservationB = registry.reserveSavedModelRestore("scope-b").then(release => {
+				releases.push(release);
+				events.push("reservation b");
+				return release;
+			});
+			// The holder's own discovery never waits on its reservation.
+			await registry.refreshProvider(provider, "online", "scope-a");
+			expect(requests).toBe(1);
+			expect(events).toEqual([]);
+			releaseA();
+			const releaseB = await reservationB;
+			releaseB();
+			await foreign;
+			expect(events).toContain("reservation b");
+			expect(events).toContain("foreign refresh");
+			expect(requests).toBe(2);
+		} finally {
+			for (const release of releases) release();
+			await fixture.cleanup();
+		}
+	});
+
+	test("a failed opt-in resume releases its saved-model reservation", async () => {
+		const fixture = await seedOwnedDiscoveryFixture("wrong");
+		const registry = fixture.preloadedRegistry!;
+		const { provider, modelId } = fixture;
+		try {
+			using _fetch = hookFetch(() => Response.json({ data: [] }));
+			const reserve = registry.reserveSavedModelRestore.bind(registry);
+			let reserved = false;
+			using _reserve = vi.spyOn(registry, "reserveSavedModelRestore").mockImplementation(async scope => {
+				const release = await reserve(scope);
+				reserved = true;
+				return release;
+			});
+			const profiles = registry.getModelProfiles.bind(registry);
+			using _profiles = vi.spyOn(registry, "getModelProfiles").mockImplementation(() => {
+				if (reserved) throw new Error("fixture startup failure");
+				return profiles();
+			});
+			await expect(
+				createAgentSession({
+					...buildSessionOptions(undefined, savedModelSession(`${provider}/${modelId}`)),
+					...ownedDiscoverySessionOptions(fixture, fixture.selectedRowId),
+					modelPattern: undefined,
+					modelRegistry: registry,
+					settings: Settings.isolated(),
+					refreshSavedModelProviders: true,
+				}),
+			).rejects.toThrow("fixture startup failure");
+			expect(reserved).toBe(true);
+			// A leaked reservation would leave this other-context refresh waiting forever.
+			await registry.refreshProvider(provider, "online", "after-failure");
+		} finally {
+			await fixture.cleanup();
+		}
+	});
+
 	test("cold AUTO cleanup binds the session account before discovery even without dynamic rows", async () => {
 		const provider = "openrouter";
 		const modelId = "fictional/cold-model";

@@ -2611,6 +2611,8 @@ export class ModelRegistry {
 	#pendingCatalogMutations = 0;
 	#catalogRefreshGeneration = 0;
 	#providerRefreshGenerations = new Map<string, number>();
+	// Resumed scopes validating and selecting saved models; other contexts' discovery waits.
+	#savedModelRestoreReservations = new Map<string, { count: number; released: PromiseWithResolvers<void> }>();
 	#disposed = false;
 	// Runtime extension model overlays — persist across refresh() cycles so that
 	// models registered by extensions survive the model selector's offline reload.
@@ -3428,6 +3430,11 @@ export class ModelRegistry {
 		after?: Promise<unknown>,
 	): Promise<void> {
 		if (this.#disposed) return;
+		for (let wait = this.#foreignSavedModelRestore(credentialSessionId); wait; ) {
+			await wait;
+			if (this.#disposed) return;
+			wait = this.#foreignSavedModelRestore(credentialSessionId);
+		}
 		await this.#enqueueCatalogMutation(async () => {
 			await after?.catch(() => undefined);
 			if (this.#disposed) return;
@@ -3481,6 +3488,11 @@ export class ModelRegistry {
 		credentialSessionId?: string,
 	): Promise<void> {
 		if (this.#disposed) return;
+		for (let wait = this.#foreignSavedModelRestore(credentialSessionId); wait; ) {
+			await wait;
+			if (this.#disposed) return;
+			wait = this.#foreignSavedModelRestore(credentialSessionId);
+		}
 		const providerRefreshGeneration = (this.#providerRefreshGenerations.get(providerId) ?? 0) + 1;
 		this.#providerRefreshGenerations.set(providerId, providerRefreshGeneration);
 		await this.#enqueueCatalogMutation(async () => {
@@ -3520,6 +3532,43 @@ export class ModelRegistry {
 				this.#resumeRebuild();
 			}
 		});
+	}
+
+	/**
+	 * @internal Defer discovery admitted for other credential contexts until a resumed scope has
+	 * cleaned and selected its saved models. Same-scope discovery proceeds. Reservations for
+	 * different scopes serialize at acquisition, before the holder waits on anything, so two
+	 * holders never wait on each other. Callers must release in `finally`.
+	 */
+	async reserveSavedModelRestore(credentialSessionId: string): Promise<() => void> {
+		for (let wait = this.#foreignSavedModelRestore(credentialSessionId); wait; ) {
+			await wait;
+			wait = this.#foreignSavedModelRestore(credentialSessionId);
+		}
+		const reservation = this.#savedModelRestoreReservations.get(credentialSessionId) ?? {
+			count: 0,
+			released: Promise.withResolvers<void>(),
+		};
+		reservation.count++;
+		this.#savedModelRestoreReservations.set(credentialSessionId, reservation);
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			if (--reservation.count > 0) return;
+			if (this.#savedModelRestoreReservations.get(credentialSessionId) === reservation)
+				this.#savedModelRestoreReservations.delete(credentialSessionId);
+			reservation.released.resolve();
+		};
+	}
+
+	// Checked synchronously right before admission: an await between the check and the
+	// enqueue would let a reservation and its cleanup slip in ahead of this refresh.
+	#foreignSavedModelRestore(credentialSessionId: string | undefined): Promise<void> | undefined {
+		for (const [scope, reservation] of this.#savedModelRestoreReservations) {
+			if (scope !== credentialSessionId) return reservation.released.promise;
+		}
+		return undefined;
 	}
 
 	/** @internal A dedicated registry may have loaded another account's rows before pin replay. */

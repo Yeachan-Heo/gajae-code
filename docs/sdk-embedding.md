@@ -420,7 +420,11 @@ mutate that registry; it does not transfer disposal ownership or enable general
 background refresh. With a pinned or AUTO account, the SDK first resolves that account in
 the session scope, then waits for registry refreshes already in flight and discards
 unverified dynamic entries for the saved provider before the lookup; matching disk cache
-entries remain usable.
+entries remain usable. From that cleanup until the saved model is selected, `refresh()` and
+`refreshProvider()` calls for other credential contexts on the same registry wait before
+queueing; calls for the session's own scope proceed. If the saved model is only restored
+after startup extensions load, the SDK repeats the cleanup and wait for that restore.
+Concurrent opt-in resumes for different scopes take turns.
 Explicit model choices, `useCurrentDefault`, and credential selectors without a provider
 skip this lookup. Qualify the credential selector to discover models through that account.
 
