@@ -18986,7 +18986,10 @@ export class SessionManager {
 	}
 
 	/** Lists picker candidates within this manager's captured destination authority. */
-	async listForResumePickerReadOnly(): Promise<SessionInfo[]> {
+	async listForResumePickerReadOnly(scope: "current" | "all" = "current"): Promise<SessionInfo[]> {
+		if (this.destination.kind === "managed" && scope === "all") {
+			return await SessionManager.listAll(this.#storage, this.destination.securityContext.agentDir);
+		}
 		return this.destination.kind === "managed"
 			? await SessionManager.listManagedForResumePickerReadOnly(
 					this.cwd,
