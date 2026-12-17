@@ -2405,10 +2405,14 @@ function recursiveRmOperandsFromExpansions(
 ): Expansion[] | undefined {
 	let recursive = false;
 	const operands: Expansion[] = [];
+	const potentialOptions: Expansion[] = [];
 	let optionsEnded = false;
 	for (const expansion of expansions) {
 		const text = expansion.text;
-		if (!optionsEnded && expansionCouldBeRecursiveRmOption(expansion, state, ctx)) return [unknown()];
+		if (!optionsEnded && expansionCouldBeRecursiveRmOption(expansion, state, ctx)) {
+			potentialOptions.push(expansion);
+			continue;
+		}
 		if (!optionsEnded && text === undefined) return [unknown()];
 		if (!optionsEnded && text === "--") optionsEnded = true;
 		else if (!optionsEnded && text?.startsWith("--") && text.length > 2) {
@@ -2416,6 +2420,13 @@ function recursiveRmOperandsFromExpansions(
 		} else if (!optionsEnded && text?.startsWith("-") && text.length > 1) {
 			if (/[rR]/u.test(text.slice(1))) recursive = true;
 		} else operands.push(expansion);
+	}
+	if (potentialOptions.length > 0) {
+		// A glob that could name an option is only an unknown when it could be
+		// what makes the command recursive. With an explicit -r/-R the glob is
+		// just deleting entries under the same directory, so check it as an operand.
+		if (!recursive) return [unknown()];
+		operands.push(...potentialOptions);
 	}
 	return recursive ? operands : undefined;
 }
