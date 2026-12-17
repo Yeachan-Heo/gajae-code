@@ -537,6 +537,68 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		});
 	}
 
+	test("credential preflight failure in a fallback does not abort a usable head", async () => {
+		const fixture = await seedOwnedDiscoveryFixture("wrong");
+		const registry = fixture.preloadedRegistry!;
+		try {
+			registerRuntimeProvider(registry);
+			const head = "runtime-provider/runtime-model";
+			const manager = savedModelSession(head);
+			manager.appendConfiguredModelChain({
+				role: "default",
+				entries: [head, `${fixture.provider}/${fixture.modelId}`],
+				origin: "model_selection",
+				explicitHead: true,
+			});
+			using _fetch = hookFetch(() => Promise.reject(new Error("offline")));
+			using failure = vi
+				.spyOn(registry, "getApiKeyForProvider")
+				.mockRejectedValueOnce(new Error("credential unavailable"));
+			const { session } = await createAgentSession({
+				...buildSessionOptions(undefined, manager),
+				...ownedDiscoverySessionOptions(fixture, fixture.selectedRowId),
+				modelPattern: undefined,
+				modelRegistry: registry,
+				settings: Settings.isolated(),
+				refreshSavedModelProviders: true,
+			});
+			try {
+				expect(failure.mock.calls[0]?.[0]).toBe(fixture.provider);
+				expect(session.model?.id).toBe("runtime-model");
+			} finally {
+				await session.dispose();
+			}
+		} finally {
+			await fixture.cleanup();
+		}
+	});
+
+	test("AUTO discovery honors an override after OAuth affinity was established", async () => {
+		const fixture = await seedOwnedDiscoveryFixture("wrong");
+		const registry = fixture.preloadedRegistry!;
+		const auth = registry.authStorage;
+		const scope = "auto-fixture";
+		const provider = fixture.provider;
+		try {
+			await auth.set(provider, [
+				{ type: "oauth", access: "fixture-access", refresh: "fixture-refresh", expires: Date.now() + 3600000 },
+			]);
+			auth.setSessionCredentialAuto(provider, scope);
+			expect(await auth.getApiKey(provider, scope)).toBe("fixture-access");
+			expect(auth.getSessionCredentialRowId(provider, scope)).toBeDefined();
+			auth.setRuntimeApiKey(provider, "fixture-override");
+			const requests: boolean[] = [];
+			using _fetch = hookFetch((_input, init) => {
+				requests.push(new Headers(init?.headers).get("Authorization") === "Bearer fixture-override");
+				return Response.json({ data: [{ id: "override-model" }] });
+			});
+			await registry.refreshProvider(provider, "online", scope);
+			expect(requests).toEqual([true]);
+		} finally {
+			await fixture.cleanup();
+		}
+	});
+
 	test("replayed AUTO rechecks rows primed by the masked global account", async () => {
 		const fixture = await seedOwnedDiscoveryFixture("selected", true);
 		const registry = fixture.preloadedRegistry!;
@@ -545,14 +607,16 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			const auth = registry.authStorage;
 			auth.setRuntimeCredentialSelector(provider, { kind: "id", value: String(fixture.selectedRowId) });
 			const manager = savedModelSession(`${provider}/${modelId}`);
-			await auth.getApiKey(provider, manager.getSessionId(), {
+			// Use a stable scope: AUTO ranks stored rows by scope, not by insertion order.
+			const credentialSessionId = "auto-scope";
+			await auth.getApiKey(provider, credentialSessionId, {
 				credentialSelector: { kind: "id", value: String(fixture.wrongRowId) },
 			});
-			expect(auth.getSessionCredentialRowId(provider, manager.getSessionId())).toBe(fixture.wrongRowId);
+			expect(auth.getSessionCredentialRowId(provider, credentialSessionId)).toBe(fixture.wrongRowId);
 			manager.appendCustomEntry("auth-credential-pin", {
 				v: 1,
 				provider,
-				scopeId: manager.getSessionId(),
+				scopeId: credentialSessionId,
 				pin: { auto: true },
 			});
 			const requests: boolean[] = [];
@@ -562,6 +626,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			});
 			const { session } = await createAgentSession({
 				...buildSessionOptions(undefined, manager),
+				credentialSessionId,
 				modelRegistry: registry,
 				settings: Settings.isolated(),
 				refreshSavedModelProviders: true,

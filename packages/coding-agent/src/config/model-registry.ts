@@ -3542,7 +3542,9 @@ export class ModelRegistry {
 		const baseUrl = configured
 			? this.#effectiveDiscoveryProviderConfig(configured).baseUrl
 			: this.#getProviderBaseUrlForDiscovery(provider);
-		const key = await this.getApiKeyForProvider(provider, credentialSessionId, baseUrl);
+		// A failed credential refresh invalidates this provider's evidence, not the entire
+		// chain. Normal resolution handles unavailable pins and the order of fallbacks.
+		const key = await this.getApiKeyForProvider(provider, credentialSessionId, baseUrl).catch(() => undefined);
 		const evidence = configured
 			? this.#configuredDiscoveryEvidence.get(provider)
 			: this.#descriptorDiscoveryEvidence.get(provider);
@@ -8682,11 +8684,13 @@ export class ModelRegistry {
 		} catch {
 			return undefined;
 		}
-		// AUTO masks a global pin. A pool peek without a row would use global rotation
-		// instead of the session affinity selected during resume.
+		// A pool peek ignores AUTO affinity. Use its selected row only for a stored
+		// credential, never to override an active runtime/config key.
 		const credentialRowId =
 			options.credentialRowId ??
-			(this.authStorage.hasSessionCredentialAuto(provider, options.credentialSessionId)
+			(this.authStorage.hasSessionCredentialAuto(provider, options.credentialSessionId) &&
+			!this.authStorage.hasRuntimeApiKey(provider) &&
+			!this.authStorage.hasConfigApiKey(provider, this.#authStorageConfigOwner)
 				? this.authStorage.getSessionCredentialRowId(provider, options.credentialSessionId)
 				: undefined);
 		if (options.refreshOAuth && this.authStorage.hasOAuth(provider)) {
