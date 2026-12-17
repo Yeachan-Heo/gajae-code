@@ -632,6 +632,75 @@ it("leaves conflicting source-absent migration staging untouched", async () => {
 	});
 });
 
+it("does not settle an absent marker while completed migration staging is retained", async () => {
+	const sessionId = `staging-sync-${crypto.randomUUID()}`;
+	await withTempDir(async sandbox => {
+		const agentDir = path.join(sandbox, "agent");
+		const temporaryRoot = path.join(sandbox, "tmp");
+		await fs.mkdir(temporaryRoot, { recursive: true, mode: 0o700 });
+		const options = {
+			getAgentDir: () => agentDir,
+			getSessionId: () => sessionId,
+			isManagedDestination: () => true,
+		};
+		const localRoot = resolveLocalRoot(options);
+		const scratchParent = path.dirname(localRoot);
+		await fs.mkdir(scratchParent, { recursive: true, mode: 0o700 });
+		await fs.chmod(scratchParent, 0o700);
+		await fs.mkdir(localRoot, { mode: 0o700 });
+		const stagingName = createHash("sha256").update(path.resolve(localRoot)).digest("hex").slice(0, 20);
+		const ready = path.join(scratchParent, `.gjc-local-migration-${stagingName}-artifacts.ready`);
+		await fs.mkdir(ready, { mode: 0o700 });
+		await fs.writeFile(path.join(ready, "recovered.txt"), "recovered", { mode: 0o600 });
+		const temporaryDirectory = vi.spyOn(os, "tmpdir").mockReturnValue(temporaryRoot);
+		try {
+			expect(() => resolveLocalUrlToPath("local://recovered.txt", options)).toThrow(
+				"local:// legacy migration must complete before path resolution",
+			);
+			await expect(fs.readFile(path.join(localRoot, ".gjc-local-legacy-migrated-v1"), "utf8")).rejects.toThrow();
+			await initializeLocalRoot(options);
+			expect(await fs.readFile(path.join(localRoot, "recovered.txt"), "utf8")).toBe("recovered");
+			expect(await fs.readFile(path.join(localRoot, ".gjc-local-legacy-migrated-v1"), "utf8")).toBe("verified\n");
+			await expect(fs.lstat(ready)).rejects.toMatchObject({ code: "ENOENT" });
+		} finally {
+			temporaryDirectory.mockRestore();
+		}
+	});
+});
+
+it("recovers retained completed staging instead of accepting an existing absent marker", async () => {
+	const sessionId = `staging-absent-${crypto.randomUUID()}`;
+	await withTempDir(async sandbox => {
+		const agentDir = path.join(sandbox, "agent");
+		const temporaryRoot = path.join(sandbox, "tmp");
+		await fs.mkdir(temporaryRoot, { recursive: true, mode: 0o700 });
+		const options = {
+			getAgentDir: () => agentDir,
+			getSessionId: () => sessionId,
+			isManagedDestination: () => true,
+		};
+		const localRoot = resolveLocalRoot(options);
+		const scratchParent = path.dirname(localRoot);
+		await fs.mkdir(scratchParent, { recursive: true, mode: 0o700 });
+		await fs.chmod(scratchParent, 0o700);
+		await fs.mkdir(localRoot, { mode: 0o700 });
+		await fs.writeFile(path.join(localRoot, ".gjc-local-legacy-migrated-v1"), "absent\n", { mode: 0o600 });
+		const stagingName = createHash("sha256").update(path.resolve(localRoot)).digest("hex").slice(0, 20);
+		const ready = path.join(scratchParent, `.gjc-local-migration-${stagingName}-artifacts.ready`);
+		await fs.mkdir(ready, { mode: 0o700 });
+		await fs.writeFile(path.join(ready, "recovered.txt"), "recovered", { mode: 0o600 });
+		const temporaryDirectory = vi.spyOn(os, "tmpdir").mockReturnValue(temporaryRoot);
+		try {
+			await initializeLocalRoot(options);
+			expect(await fs.readFile(path.join(localRoot, "recovered.txt"), "utf8")).toBe("recovered");
+			expect(await fs.readFile(path.join(localRoot, ".gjc-local-legacy-migrated-v1"), "utf8")).toBe("verified\n");
+			await expect(fs.lstat(ready)).rejects.toMatchObject({ code: "ENOENT" });
+		} finally {
+			temporaryDirectory.mockRestore();
+		}
+	});
+});
+
 it("migrates opaque managed legacy topology, retires exactly once, and verifies the marker", async () => {
 	const sessionId = `managed-${crypto.randomUUID()}`;
 	const snapshot = { rootDev: "1", rootIno: "2", entries: [] } as never;
@@ -925,36 +994,44 @@ it("fails closed for real managed payloads above the 64 MiB safe size without wr
 	});
 });
 
-it("rejects oversized pre-persistence local files before buffering them", async () => {
+it("migrates oversized pre-persistence managed roots by streaming instead of buffering them", async () => {
 	const sessionId = `managed-legacy-oversize-${crypto.randomUUID()}`;
 	await withTempDir(async sandbox => {
 		const temporaryRoot = path.join(sandbox, "tmp");
 		const legacyParent = path.join(temporaryRoot, "gjc-local");
 		const legacyRoot = path.join(legacyParent, sessionId);
 		const payload = path.join(legacyRoot, "oversized.bin");
+		const payloadSize = 64 * 1024 * 1024 + 1;
 		await fs.mkdir(legacyRoot, { recursive: true, mode: 0o700 });
 		await fs.chmod(legacyParent, 0o700);
 		await fs.writeFile(payload, "", { mode: 0o600 });
-		await fs.truncate(payload, 64 * 1024 * 1024 + 1);
+		await fs.truncate(payload, payloadSize);
+		const payloadHandle = await fs.open(payload, "r+");
+		try {
+			await payloadHandle.write(Buffer.from("tail"), 0, 4, payloadSize - 4);
+		} finally {
+			await payloadHandle.close();
+		}
 		const temporaryDirectory = vi.spyOn(os, "tmpdir").mockReturnValue(temporaryRoot);
 		try {
 			await withLocalRoot(sessionId, async localRoot => {
 				const options = { getSessionId: () => sessionId, isManagedDestination: () => true };
-				const realOpen = fs.open.bind(fs);
-				const openedPayloads: string[] = [];
-				const open = vi.spyOn(fs, "open").mockImplementation(async (target, flags, mode) => {
-					if (path.resolve(String(target)) === path.resolve(payload)) openedPayloads.push(String(target));
-					return realOpen(target, flags, mode);
-				});
+				await initializeLocalRoot(options);
+				const migrated = path.join(localRoot, "oversized.bin");
+				expect((await fs.stat(migrated)).size).toBe(payloadSize);
+				const migratedHandle = await fs.open(migrated, "r");
+				const tail = Buffer.alloc(4);
 				try {
-					await expect(initializeLocalRoot(options)).rejects.toThrow("exceeds the safe size limit");
-					expect(openedPayloads).toEqual([]);
-					await expect(fs.lstat(path.join(localRoot, ".gjc-local-legacy-migrated-v1"))).rejects.toMatchObject({
-						code: "ENOENT",
-					});
+					const { bytesRead } = await migratedHandle.read(tail, 0, 4, payloadSize - 4);
+					expect(bytesRead).toBe(4);
 				} finally {
-					open.mockRestore();
+					await migratedHandle.close();
 				}
+				expect(tail.toString()).toBe("tail");
+				expect(["verified\n", "cleanup_pending\n"]).toContain(
+					await fs.readFile(path.join(localRoot, ".gjc-local-legacy-migrated-v1"), "utf8"),
+				);
+				await expect(fs.lstat(payload)).rejects.toMatchObject({ code: "ENOENT" });
 			});
 		} finally {
 			temporaryDirectory.mockRestore();

@@ -26,7 +26,21 @@ const GRACE_MS = 24 * 60 * 60 * 1000;
 const MAX_ENTRIES = 20_000;
 
 /** A root is prunable only when the marker is the single thing inside it. */
-async function classify(dir: string, now: number): Promise<{ status: string; stale: boolean; reason: string } | null> {
+async function classify(
+	dir: string,
+	now: number,
+): Promise<{ status: string; stale: boolean; reason: string; identity?: { dev: number; ino: number } } | null> {
+	let dirStat: Awaited<ReturnType<typeof fs.lstat>>;
+	try {
+		dirStat = await fs.lstat(dir);
+	} catch (error) {
+		if (isEnoent(error)) return null;
+		throw error;
+	}
+	if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) {
+		return { status: "not_directory", stale: false, reason: "Not a real directory (symlink or file)" };
+	}
+
 	let entries: string[];
 	try {
 		entries = await fs.readdir(dir);
@@ -41,11 +55,23 @@ async function classify(dir: string, now: number): Promise<{ status: string; sta
 			status: "in_use",
 			stale: false,
 			reason: `Holds ${extra.length} entr${extra.length === 1 ? "y" : "ies"} beyond the marker`,
+			identity: { dev: dirStat.dev, ino: dirStat.ino },
 		};
 
 	const stat = await fs.stat(dir);
-	if (now - stat.mtimeMs < GRACE_MS) return { status: "recent", stale: false, reason: "Inside the grace window" };
-	return { status: "marker_only", stale: true, reason: "Only the migration marker, past the grace window" };
+	if (now - stat.mtimeMs < GRACE_MS)
+		return {
+			status: "recent",
+			stale: false,
+			reason: "Inside the grace window",
+			identity: { dev: dirStat.dev, ino: dirStat.ino },
+		};
+	return {
+		status: "marker_only",
+		stale: true,
+		reason: "Only the migration marker, past the grace window",
+		identity: { dev: dirStat.dev, ino: dirStat.ino },
+	};
 }
 
 export const localRootsGcAdapter: GcStoreAdapter = {
@@ -114,7 +140,28 @@ export const localRootsGcAdapter: GcStoreAdapter = {
 			// Never recursively delete a persistent root: a writer can publish after
 			// classification. rmdir atomically refuses any root containing a file
 			// (including an atomic writer's staging file), closing that loss window.
-			await fs.rm(path.join(dir, LEGACY_MIGRATION_MARKER), { force: true });
+			// Re-verify the candidate is still the same real directory immediately
+			// before removing its marker so a swapped symlink cannot reach outside.
+			const current = await fs.lstat(dir);
+			if (!current.isDirectory() || current.isSymbolicLink()) {
+				return { removed: false, skipped: "Local root is not a real directory" };
+			}
+			if (
+				classified.identity &&
+				(current.dev !== classified.identity.dev || current.ino !== classified.identity.ino)
+			) {
+				return { removed: false, skipped: "Local root changed during pruning" };
+			}
+			const marker = path.join(dir, LEGACY_MIGRATION_MARKER);
+			try {
+				const markerStat = await fs.lstat(marker);
+				if (!markerStat.isFile() || markerStat.isSymbolicLink()) {
+					return { removed: false, skipped: "Local root marker is not a regular file" };
+				}
+				await fs.unlink(marker);
+			} catch (error) {
+				if (!isEnoent(error)) throw error;
+			}
 			await fs.rmdir(dir);
 			return { removed: true };
 		} catch (error) {

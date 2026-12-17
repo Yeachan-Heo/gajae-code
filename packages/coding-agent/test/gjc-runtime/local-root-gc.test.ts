@@ -126,6 +126,53 @@ describe("local root GC", () => {
 		expect(byId.get("c-used")?.removable).toBe(false);
 	});
 
+	it("rejects a symlinked candidate without removing the linked marker", async () => {
+		if (process.platform === "win32") return;
+		const tmpRoot = makeTmpRoot();
+		const outside = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-local-gc-outside-"));
+		tempDirs.push(outside);
+		const target = path.join(outside, "target");
+		fs.mkdirSync(target);
+		fs.writeFileSync(path.join(target, MARKER), "absent\n");
+		const when = new Date(Date.now() - PAST_GRACE_MS);
+		fs.utimesSync(target, when, when);
+		const candidate = path.join(getLocalRootsDir(tmpRoot), "symlink-candidate");
+		fs.symlinkSync(target, candidate);
+
+		const collect = await localRootsGcAdapter.collect(ctxFor(tmpRoot));
+		expect(collect.errors).toEqual([]);
+		const record = collect.records.find(entry => entry.id === "symlink-candidate");
+		expect(record?.status).toBe("not_directory");
+		expect(record?.stale).toBe(false);
+		expect(record?.removable).toBe(false);
+		if (record) expect((await localRootsGcAdapter.prune(record, ctxFor(tmpRoot))).removed).toBe(false);
+		expect(fs.lstatSync(candidate).isSymbolicLink()).toBe(true);
+		expect(fs.readFileSync(path.join(target, MARKER), "utf8")).toBe("absent\n");
+	});
+
+	it("rejects a candidate swapped for a symlink between collect and prune", async () => {
+		if (process.platform === "win32") return;
+		const tmpRoot = makeTmpRoot();
+		const outside = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-local-gc-swap-"));
+		tempDirs.push(outside);
+		const target = path.join(outside, "target");
+		fs.mkdirSync(target);
+		fs.writeFileSync(path.join(target, MARKER), "absent\n");
+		const when = new Date(Date.now() - PAST_GRACE_MS);
+		fs.utimesSync(target, when, when);
+		const dir = seedRoot(tmpRoot, "swapped-session", { ageMs: PAST_GRACE_MS });
+		const [record] = (await localRootsGcAdapter.collect(ctxFor(tmpRoot))).records;
+		expect(record.removable).toBe(true);
+		fs.rmSync(dir, { recursive: true, force: true });
+		fs.symlinkSync(target, dir);
+
+		const outcome = await localRootsGcAdapter.prune(record, ctxFor(tmpRoot));
+		expect(outcome.removed).toBe(false);
+		expect(outcome.skipped).toContain("not_directory");
+		expect(fs.lstatSync(dir).isSymbolicLink()).toBe(true);
+		expect(fs.readFileSync(path.join(target, MARKER), "utf8")).toBe("absent\n");
+	});
+
 	it("preserves a file published after prune's final classification", async () => {
 		const tmpRoot = makeTmpRoot();
 		const dir = seedRoot(tmpRoot, "publication-race", { ageMs: PAST_GRACE_MS });

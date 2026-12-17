@@ -30,6 +30,9 @@ export interface ManagedLegacyLocalMigrationEntry {
 	readonly relativePath: string;
 	readonly kind: "directory" | "file";
 	readonly bytes?: Uint8Array;
+	/** Stream source file by path instead of buffering the payload in memory. */
+	readonly sourcePath?: string;
+	readonly size?: bigint;
 	readonly sha256?: string;
 }
 
@@ -386,6 +389,97 @@ async function snapshotRegularFile(
 	}
 }
 
+const STREAM_COPY_CHUNK_BYTES = 64 * 1024;
+
+async function streamRegularFileDigest(
+	filePath: string,
+	relativePath: string,
+	options: { maxBytes?: bigint; sizeLimitError?: string } = {},
+): Promise<LegacyEntrySnapshot> {
+	const before = await fs.lstat(filePath, { bigint: true });
+	if (!before.isFile() || before.isSymbolicLink()) throw new Error("Unsafe legacy local:// migration source");
+	if (options.maxBytes !== undefined && before.size > options.maxBytes) {
+		throw new Error(options.sizeLimitError ?? "Legacy local:// migration exceeds the safe size limit");
+	}
+	const flags = fsSync.constants.O_RDONLY | (process.platform === "win32" ? 0 : (fsSync.constants.O_NOFOLLOW ?? 0));
+	const handle = await fs.open(filePath, flags);
+	try {
+		const opened = await handle.stat({ bigint: true });
+		const identity = { relativePath, dev: before.dev, ino: before.ino, size: before.size };
+		if (!opened.isFile() || !matchesSnapshot(opened, identity))
+			throw new Error("Legacy local:// migration source changed during capture");
+		const hash = createHash("sha256");
+		const chunk = Buffer.allocUnsafe(STREAM_COPY_CHUNK_BYTES);
+		let total = 0n;
+		while (true) {
+			const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
+			if (bytesRead === 0) break;
+			total += BigInt(bytesRead);
+			if (total > before.size) throw new Error("Legacy local:// migration source changed during capture");
+			hash.update(chunk.subarray(0, bytesRead));
+		}
+		if (total !== before.size) throw new Error("Legacy local:// migration source changed during capture");
+		const after = await fs.lstat(filePath, { bigint: true });
+		if (!matchesSnapshot(after, identity)) throw new Error("Legacy local:// migration source changed during capture");
+		return { ...identity, digest: hash.digest("hex") };
+	} finally {
+		await handle.close();
+	}
+}
+
+async function copySourceFileStreaming(
+	sourcePath: string,
+	destinationPath: string,
+	expected: { relativePath: string; dev: bigint; ino: bigint; size: bigint; digest: string },
+): Promise<void> {
+	const before = await fs.lstat(sourcePath, { bigint: true });
+	if (!before.isFile() || before.isSymbolicLink()) throw new Error("Unsafe legacy local:// migration source");
+	if (before.dev !== expected.dev || before.ino !== expected.ino || before.size !== expected.size)
+		throw new Error("Legacy local:// migration source changed during capture");
+	const flags = fsSync.constants.O_RDONLY | (process.platform === "win32" ? 0 : (fsSync.constants.O_NOFOLLOW ?? 0));
+	const source = await fs.open(sourcePath, flags);
+	let destination: fs.FileHandle | undefined;
+	try {
+		const opened = await source.stat({ bigint: true });
+		if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino || opened.size !== expected.size) {
+			throw new Error("Legacy local:// migration source changed during capture");
+		}
+		destination = await fs.open(destinationPath, "wx", 0o600);
+		const hash = createHash("sha256");
+		const chunk = Buffer.allocUnsafe(STREAM_COPY_CHUNK_BYTES);
+		let total = 0n;
+		while (true) {
+			const { bytesRead } = await source.read(chunk, 0, chunk.length, null);
+			if (bytesRead === 0) break;
+			const slice = chunk.subarray(0, bytesRead);
+			total += BigInt(bytesRead);
+			if (total > expected.size) throw new Error("Legacy local:// migration source changed during capture");
+			hash.update(slice);
+			let written = 0;
+			while (written < bytesRead) {
+				const result = await destination.write(slice, written, bytesRead - written);
+				written += result.bytesWritten;
+			}
+		}
+		if (total !== expected.size || hash.digest("hex") !== expected.digest)
+			throw new Error("Legacy local:// migration source changed during capture");
+		const after = await fs.lstat(sourcePath, { bigint: true });
+		if (
+			!matchesSnapshot(after, {
+				relativePath: expected.relativePath,
+				dev: before.dev,
+				ino: before.ino,
+				size: expected.size,
+			})
+		) {
+			throw new Error("Legacy local:// migration source changed during capture");
+		}
+	} finally {
+		await destination?.close();
+		await source.close();
+	}
+}
+
 function manifestsMatch(left: readonly LegacyEntrySnapshot[], right: readonly LegacyEntrySnapshot[]): boolean {
 	return (
 		left.length === right.length &&
@@ -515,7 +609,9 @@ function managedContentForTop(
 		.map(entry => ({
 			relativePath: relativeToMigrationTop(entry.relativePath, top),
 			kind: entry.kind,
-			...(entry.kind === "file" ? { size: BigInt(entry.bytes?.byteLength ?? 0), sha256: entry.sha256 } : {}),
+			...(entry.kind === "file"
+				? { size: entry.size ?? BigInt(entry.bytes?.byteLength ?? 0), sha256: entry.sha256 }
+				: {}),
 		}));
 }
 
@@ -595,7 +691,7 @@ async function mergeStagedMigrationDirectory(
 			if (!stat.isFile() || stat.isSymbolicLink() || stat.size !== entry.size) {
 				throw new Error("Legacy local:// migration destination is ambiguous");
 			}
-			const observed = await snapshotRegularFile(target, "", {
+			const observed = await streamRegularFileDigest(target, "", {
 				maxBytes: entry.size,
 				sizeLimitError: "Legacy local:// migration destination changed during verification",
 			});
@@ -625,7 +721,7 @@ async function destinationContentMatches(
 		if (root.size === undefined) return false;
 		const stat = await fs.lstat(destination, { bigint: true });
 		if (!stat.isFile() || stat.isSymbolicLink() || stat.size !== root.size) return false;
-		const observed = await snapshotRegularFile(destination, "", {
+		const observed = await streamRegularFileDigest(destination, "", {
 			maxBytes: root.size,
 			sizeLimitError: "Legacy local:// migration destination changed during verification",
 		});
@@ -715,7 +811,6 @@ function validatedMigrationStagingManifest(entries: readonly MigrationStagingEnt
 	const root = entries.find(entry => entry.relativePath === "");
 	if (root?.kind !== "directory") throw new Error("Unsafe local:// migration staging");
 
-	let copiedBytes = 0n;
 	const manifest: MigrationContentEntry[] = [];
 	for (const entry of entries) {
 		const relativePath = entry.relativePath;
@@ -737,9 +832,8 @@ function validatedMigrationStagingManifest(entries: readonly MigrationStagingEnt
 			throw new Error("Unsafe local:// migration staging");
 		}
 		const size = BigInt(entry.size);
-		copiedBytes += size;
-		if (size < 0n || copiedBytes > BigInt(MAX_LEGACY_LOCAL_BYTES)) {
-			throw new Error("Legacy local:// migration exceeds the safe size limit");
+		if (size < 0n) {
+			throw new Error("Unsafe local:// migration staging");
 		}
 		manifest.push({ relativePath, kind: "file", size, sha256: entry.sha256 });
 	}
@@ -886,21 +980,6 @@ function previousManagedLocalMigrationSource(options: LocalProtocolOptions): Man
 				throw new Error("Legacy local:// migration source changed during capture");
 			}
 
-			let sourceBytes = 0n;
-			for (const entry of captured.snapshot.entries) {
-				if (entry.kind !== "file") continue;
-				const size = BigInt(entry.size);
-				if (entry.relativePath === LEGACY_MIGRATION_MARKER) {
-					if (size > 32n) throw new Error("Unsafe legacy local:// migration source");
-					continue;
-				}
-				sourceBytes += size;
-				if (sourceBytes > BigInt(MAX_LEGACY_LOCAL_BYTES)) {
-					throw new Error("Legacy local:// migration exceeds the safe size limit");
-				}
-			}
-
-			let retainedBytes = 0n;
 			const entries: ManagedLegacyLocalMigrationEntry[] = [];
 			for (const entry of captured.snapshot.entries) {
 				if (entry.relativePath === "") {
@@ -913,29 +992,33 @@ function previousManagedLocalMigrationSource(options: LocalProtocolOptions): Man
 				}
 				if (entry.kind !== "file") throw new Error("Unsafe legacy local:// migration source");
 				const isMarker = entry.relativePath === LEGACY_MIGRATION_MARKER;
-				const file = await snapshotRegularFile(path.join(legacyRoot, entry.relativePath), entry.relativePath, {
-					maxBytes: isMarker ? 32n : BigInt(MAX_LEGACY_LOCAL_BYTES) - retainedBytes,
-					sizeLimitError: isMarker
-						? "Unsafe legacy local:// migration source"
-						: "Legacy local:// migration exceeds the safe size limit",
-				});
-				if (
-					file.dev.toString() !== entry.dev ||
-					file.ino.toString() !== entry.ino ||
-					file.size.toString() !== entry.size ||
-					file.digest !== entry.sha256 ||
-					file.bytes === undefined
-				) {
-					throw new Error("Legacy local:// migration source changed during capture");
-				}
 				if (isMarker) {
+					const file = await snapshotRegularFile(path.join(legacyRoot, entry.relativePath), entry.relativePath, {
+						maxBytes: 32n,
+						sizeLimitError: "Unsafe legacy local:// migration source",
+					});
+					if (
+						file.dev.toString() !== entry.dev ||
+						file.ino.toString() !== entry.ino ||
+						file.size.toString() !== entry.size ||
+						file.digest !== entry.sha256 ||
+						file.bytes === undefined
+					) {
+						throw new Error("Legacy local:// migration source changed during capture");
+					}
 					if (file.bytes.byteLength > 32 || !isSettledMigrationMarkerValue(file.bytes.toString("utf8"))) {
 						throw new Error("Unsafe legacy local:// migration source");
 					}
 					continue;
 				}
-				retainedBytes += file.size;
-				entries.push({ relativePath: entry.relativePath, kind: "file", bytes: file.bytes, sha256: file.digest });
+				if (!entry.sha256) throw new Error("Legacy local:// migration source changed during capture");
+				entries.push({
+					relativePath: entry.relativePath,
+					kind: "file",
+					sourcePath: path.join(legacyRoot, entry.relativePath),
+					size: BigInt(entry.size),
+					sha256: entry.sha256,
+				});
 			}
 
 			const verified = nativeLocal().snapshotDirectoryTree(legacyRoot);
@@ -976,15 +1059,20 @@ async function migrateManagedLegacyLocal(
 ): Promise<"verified" | "cleanup_pending" | null> {
 	const captured = await source.capture();
 	if (!captured) return null;
-	let copiedBytes = 0;
+	let bufferedBytes = 0;
 	for (const entry of captured.entries) {
-		if (entry.kind === "file") {
-			if (!entry.bytes || !entry.sha256) throw new Error("Legacy local:// migration snapshot is incomplete");
-			copiedBytes += entry.bytes.byteLength;
-			if (copiedBytes > MAX_LEGACY_LOCAL_BYTES)
-				throw new Error("Legacy local:// migration exceeds the safe size limit");
+		if (entry.kind !== "file") continue;
+		if (!entry.sha256) throw new Error("Legacy local:// migration snapshot is incomplete");
+		if (entry.sourcePath !== undefined) {
+			if (entry.size === undefined) throw new Error("Legacy local:// migration snapshot is incomplete");
+			continue;
 		}
+		if (!entry.bytes) throw new Error("Legacy local:// migration snapshot is incomplete");
+		bufferedBytes += entry.bytes.byteLength;
+		if (bufferedBytes > MAX_LEGACY_LOCAL_BYTES)
+			throw new Error("Legacy local:// migration exceeds the safe size limit");
 	}
+	const snapshotEntries = new Map(captured.snapshot.entries.map(entry => [entry.relativePath, entry]));
 	let staging = migrationStagingPath(localRoot, scratchParent, stagingSource);
 	await clearMigrationStaging(staging);
 	await clearMigrationStaging(`${staging}.ready`);
@@ -997,10 +1085,25 @@ async function migrateManagedLegacyLocal(
 			}
 			const target = path.join(staging, entry.relativePath);
 			if (entry.kind === "directory") await fs.mkdir(target, { mode: 0o700 });
-			else {
-				await fs.writeFile(target, entry.bytes!, { mode: 0o600, flag: "wx" });
-				const copied = await fs.readFile(target);
-				if (createHash("sha256").update(copied).digest("hex") !== entry.sha256)
+			else if (entry.sourcePath !== undefined) {
+				if (entry.size === undefined || entry.sha256 === undefined)
+					throw new Error("Legacy local:// migration snapshot is incomplete");
+				const snapshot = snapshotEntries.get(entry.relativePath);
+				if (snapshot?.kind !== "file" || snapshot.sha256 !== entry.sha256 || BigInt(snapshot.size) !== entry.size)
+					throw new Error("Legacy local:// migration source changed during capture");
+				await copySourceFileStreaming(entry.sourcePath, target, {
+					relativePath: entry.relativePath,
+					dev: BigInt(snapshot.dev),
+					ino: BigInt(snapshot.ino),
+					size: entry.size,
+					digest: entry.sha256,
+				});
+			} else {
+				if (!entry.bytes || entry.sha256 === undefined)
+					throw new Error("Legacy local:// migration snapshot is incomplete");
+				await fs.writeFile(target, entry.bytes, { mode: 0o600, flag: "wx" });
+				const copied = await streamRegularFileDigest(target, "", { maxBytes: BigInt(entry.bytes.byteLength) });
+				if (copied.digest !== entry.sha256)
 					throw new Error("Legacy local:// migration destination verification failed");
 			}
 		}
@@ -1060,9 +1163,9 @@ async function migrateLegacyLocal(
 	if (settled && settled !== "absent") return;
 	const previousSource = previousManagedLocalMigrationSource(options);
 	if (settled === "absent") {
-		// Absence only described the TMPDIR selected at initialization. Reopen
-		// migration under the lock if the currently selected source has returned.
-		if (!previousSource?.hasLegacySourceSync()) return;
+		// Absence described the sources present at settlement. Reopen migration under
+		// the lock if the selected temporary source or retained staging has returned.
+		if (!previousSource?.hasLegacySourceSync() && !hasRetainedMigrationStagingSync(localRoot)) return;
 		await fs.unlink(marker);
 	}
 	let foundSource = false;
@@ -1328,8 +1431,11 @@ function initializeLocalRootSyncWhenLegacyAbsent(options: LocalProtocolOptions, 
 		// async gate had already completed.
 		const value = fsSync.readFileSync(marker, "utf8");
 		if (!isSettledMigrationMarkerValue(value)) throw new Error("Unsafe local:// migration marker");
-		if (value === "absent\n" && previousManagedLocalMigrationSource(options)?.hasLegacySourceSync()) {
-			throw new Error("local:// legacy migration must complete before path resolution");
+		if (value === "absent\n") {
+			if (previousManagedLocalMigrationSource(options)?.hasLegacySourceSync()) {
+				throw new Error("local:// legacy migration must complete before path resolution");
+			}
+			assertNoPendingLegacySync(options, localRoot, recorded);
 		}
 		rememberManagedRoot(localRoot, managedRootIdentity(rootStat));
 		return;
@@ -1362,11 +1468,29 @@ function lstatIfPresentSync(target: string): fsSync.Stats | undefined {
 	}
 }
 
+function retainedMigrationStagingPaths(localRoot: string): string[] {
+	const scratchParent = path.dirname(localRoot);
+	return [
+		migrationStagingPath(localRoot, scratchParent),
+		...LEGACY_MIGRATION_STAGING_SOURCES.map(source => migrationStagingPath(localRoot, scratchParent, source)),
+	];
+}
+
+function hasRetainedMigrationStagingSync(localRoot: string): boolean {
+	for (const pending of retainedMigrationStagingPaths(localRoot)) {
+		if (lstatIfPresentSync(pending) || lstatIfPresentSync(`${pending}.ready`)) return true;
+	}
+	return false;
+}
+
 function assertNoPendingLegacySync(
 	options: LocalProtocolOptions,
 	localRoot: string,
 	recorded: ManagedRootIdentity | undefined,
 ): void {
+	if (hasRetainedMigrationStagingSync(localRoot)) {
+		throw new Error("local:// legacy migration must complete before path resolution");
+	}
 	// A pinned root whose migration already retired (or never had) a legacy source
 	// has nothing left to copy; only a pending source needs the async gate.
 	const legacyRetired = recorded !== undefined && legacyRetiredRoots.has(localRoot);
