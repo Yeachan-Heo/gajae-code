@@ -46,6 +46,7 @@ export const shell = {
 	"shell.collapseConversations": "Hide the conversations of {project}",
 	"shell.expandConversations": "Show the conversations of {project}",
 	"shell.showMoreConversations": "Show {count} more",
+	"shell.showLessConversations": "Show less",
 	"shell.closeWorkspace": "Close workspace",
 	"shell.closeWorkspaceBusy": "Close workspace and stop its run",
 	"shell.openConversation": "Open conversation",

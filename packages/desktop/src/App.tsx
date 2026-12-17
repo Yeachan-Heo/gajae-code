@@ -41,6 +41,7 @@ import type {
 import type { DesktopSessionInfo, DesktopSessionPullRequest } from "@gajae-code/desktop-host/session-info-protocol";
 import {
 	ChevronRight,
+	ChevronUp,
 	Command,
 	FileDiff,
 	FileOutput,
@@ -697,8 +698,21 @@ export default function App() {
 	const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
 	const settingsPanelPrefix = useId();
 	const settingsPanelsRef = useRef<HTMLDivElement>(null);
-	// Each workspace shows a bounded list; "Show more" grows it by a page.
+	// Each workspace shows a bounded list; "Show more" grows it by a page and "Show less" resets it.
 	const [sessionLimits, setSessionLimits] = useState<Record<string, number>>({});
+	/** Workspace whose paging control was just used; if that control unmounts, focus stays in the workspace. */
+	const pagingFocus = useRef<HTMLElement | null>(null);
+	useLayoutEffect(() => {
+		const group = pagingFocus.current;
+		if (!group) return;
+		pagingFocus.current = null;
+		if (!group.isConnected || group.contains(document.activeElement)) return;
+		const target =
+			group.querySelector<HTMLElement>(".show-more") ??
+			group.querySelector<HTMLElement>(".show-less") ??
+			group.querySelector<HTMLElement>(".project-toggle");
+		target?.focus();
+	}, [sessionLimits]);
 	/** Workspaces whose conversation list is folded away; every project starts expanded. */
 	const [collapsedProjects, setCollapsedProjects] = useState<string[]>([]);
 	const [menu, setMenu] = useState<
@@ -2521,12 +2535,15 @@ export default function App() {
 					// The host catalog appends new conversations. Reverse that creation sequence for
 					// display only; message/status updates must not shuffle a running list.
 					const all = snapshot?.sessions.filter(chat => chat.projectId === item.id).toReversed() ?? [];
-					const limit = sessionLimits[item.id] ?? SESSION_PAGE;
-					// Selecting or creating a conversation beyond the page must not hide its own row.
+					const limit = sessionLimits[item.id];
 					const selectedIndex = all.findIndex(chat => chat.id === selected);
-					const pageSize = Math.max(limit, selectedIndex + 1);
+					// Before paging, reveal through the selection. Once paged, pin only the
+					// selected row outside the page so even the oldest conversation can collapse.
+					const pageSize = limit ?? Math.max(SESSION_PAGE, selectedIndex + 1);
 					const visible = all.slice(0, pageSize);
+					if (selectedIndex >= pageSize) visible.push(all[selectedIndex]!);
 					const remaining = all.length - visible.length;
+					const expanded = visible.length > SESSION_PAGE + Number(selectedIndex >= SESSION_PAGE);
 					return (
 						<section
 							className={`project-group ${dragProject === item.id ? "dragging" : ""} ${
@@ -2665,17 +2682,39 @@ export default function App() {
 												count: Math.min(SESSION_PAGE, remaining),
 											})}
 											title={t("shell.showMoreConversations", { count: Math.min(SESSION_PAGE, remaining) })}
-											onClick={() =>
+											onClick={event => {
+												// The last page removes this button; focus then lands on "Show less".
+												if (event.currentTarget === document.activeElement)
+													pagingFocus.current = event.currentTarget.closest("section");
 												setSessionLimits(previous => ({
 													...previous,
-													[item.id]: pageSize + SESSION_PAGE,
-												}))
-											}
+													[item.id]:
+														pageSize +
+														SESSION_PAGE +
+														Number(selectedIndex >= pageSize && selectedIndex < pageSize + SESSION_PAGE),
+												}));
+											}}
 										>
 											<span className="sidebar-label">
 												{t("shell.showMoreConversations", { count: Math.min(SESSION_PAGE, remaining) })}
 											</span>
 											<MoreHorizontal className="compact-more" aria-hidden="true" />
+										</Button>
+									)}
+									{expanded && (
+										<Button
+											className="show-less"
+											aria-label={t("shell.showLessConversations")}
+											title={t("shell.showLessConversations")}
+											onClick={event => {
+												// This button unmounts on reset; keep keyboard focus inside the same workspace.
+												if (event.currentTarget === document.activeElement)
+													pagingFocus.current = event.currentTarget.closest("section");
+												setSessionLimits(previous => ({ ...previous, [item.id]: SESSION_PAGE }));
+											}}
+										>
+											<span className="sidebar-label">{t("shell.showLessConversations")}</span>
+											<ChevronUp className="compact-more" aria-hidden="true" />
 										</Button>
 									)}
 								</>

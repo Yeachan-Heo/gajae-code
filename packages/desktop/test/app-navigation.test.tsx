@@ -1103,6 +1103,83 @@ suite("mounted desktop navigation", () => {
 		} finally { await context.close(); }
 	}, 30000);
 
+	test("show less resets the page from intermediate and final pages while keeping the selected row", async () => {
+		const { context, page } = await fixture();
+		try {
+			await page.evaluate(() => {
+				const snapshot = window.navigationFixture.snapshot();
+				const sessions = Array.from({ length: 12 }, (_, i) => ({ ...snapshot.sessions[0]!, id: `s${i}`, title: `Conversation ${i}` }));
+				window.navigationFixture.emit({ type: "snapshot", snapshot: { ...snapshot, sessions } });
+			});
+			await page.waitForFunction(() => document.querySelector('.session-title')?.textContent === "Conversation 11");
+			const group = '.project-group:first-child';
+			const state = () => page.$eval(group, section => ({
+				titles: [...section.querySelectorAll('.session-title')].map(node => node.textContent),
+				more: section.querySelector('.show-more')?.getAttribute('aria-label') ?? null,
+				less: section.querySelector('.show-less')?.getAttribute('aria-label') ?? null,
+				lessText: section.querySelector('.show-less')?.textContent?.trim() ?? null,
+				order: [...section.querySelectorAll('.show-more, .show-less')].map(node => node.classList.contains('show-more') ? 'more' : 'less'),
+			}));
+			const rows = (count: number) => page.waitForFunction(
+				(selector, expected) => document.querySelectorAll(`${selector} .session-row`).length === expected,
+				{},
+				group,
+				count,
+			);
+			const firstPage = [11, 10, 9, 8, 7].map(i => `Conversation ${i}`);
+
+			// The initial page has nothing to fold back.
+			expect(await state()).toEqual({ titles: firstPage, more: "Show 5 more", less: null, lessText: null, order: ["more"] });
+
+			// Intermediate page: both controls, more before less; Show less returns to the first page.
+			await page.click(`${group} .show-more`);
+			await rows(10);
+			expect(await state()).toMatchObject({ more: "Show 2 more", less: "Show less", lessText: "Show less", order: ["more", "less"] });
+			await page.click(`${group} .show-less`);
+			await rows(5);
+			expect(await state()).toEqual({ titles: firstPage, more: "Show 5 more", less: null, lessText: null, order: ["more"] });
+
+			// Show more pages again from the reset size, through to the final page.
+			await page.click(`${group} .show-more`);
+			await rows(10);
+			await page.click(`${group} .show-more`);
+			await rows(12);
+			// Final page: Show more is spent but Show less remains.
+			expect(await state()).toMatchObject({ more: null, less: "Show less", order: ["less"] });
+
+			// Select a conversation from the hidden tail, then collapse from the final page.
+			await page.click(`${group} .session-select[title="Conversation 3 · Idle"]`);
+			await page.waitForSelector('.session-select[title="Conversation 3 · Idle"][aria-current="page"]');
+			await page.click(`${group} .show-less`);
+			await rows(6);
+			// Only the selected row stays pinned beyond the first page.
+			expect(await state()).toEqual({
+				titles: [...firstPage, 'Conversation 3'],
+				more: "Show 5 more",
+				less: null,
+				lessText: null,
+				order: ["more"],
+			});
+			expect(await page.$('.session-select[title="Conversation 3 · Idle"][aria-current="page"]')).not.toBeNull();
+
+			// A pinned row does not consume one of the five newly revealed conversations.
+			await page.click(`${group} .show-more`);
+			await rows(11);
+			expect(await state()).toMatchObject({ more: 'Show 1 more', less: 'Show less' });
+			await page.focus(`${group} .show-more`);
+			await page.keyboard.press('Enter');
+			await rows(12);
+			expect(await page.evaluate(() => document.activeElement?.classList.contains('show-less'))).toBe(true);
+			await page.click(`${group} .session-select[title="Conversation 0 · Idle"]`);
+			await page.waitForSelector('.session-select[title="Conversation 0 · Idle"][aria-current="page"]');
+			await page.focus(`${group} .show-less`);
+			await page.keyboard.press('Enter');
+			await rows(6);
+			expect(await state()).toMatchObject({ titles: [...firstPage, 'Conversation 0'], more: 'Show 5 more', less: null });
+			expect(await page.evaluate(() => document.activeElement?.classList.contains('show-more'))).toBe(true);
+		} finally { await context.close(); }
+	}, 30000);
+
 	test("centers the connection state instead of flashing the conversation empty state", async () => {
 		const { context, page } = await fixture(true);
 		try {

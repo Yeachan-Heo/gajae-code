@@ -5,4 +5,4 @@
 - Show the `goal` tool's objective and status with only the actions that state allows, instead of reading raw goal output.
 
 ### Changed
-- Each workspace lists five conversations, with a `Show more` button that appends up to five at a time; a search still shows every match, and the conversation you are reading is always listed. A workspace that is being closed leaves the list immediately, and reopening the same folder restores it once the close has finished.
+- Each workspace lists five conversations, with a `Show more` button that appends up to five at a time and a `Show less` button that returns an expanded list to its first page; a search still shows every match, and the conversation you are reading is always listed. A workspace that is being closed leaves the list immediately, and reopening the same folder restores it once the close has finished.

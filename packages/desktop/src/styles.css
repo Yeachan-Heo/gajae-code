@@ -178,7 +178,7 @@ p, h1, h2, h3, button, label, small, summary, .message-text { word-break: keep-a
 .project-heading { cursor: grab; border-radius: var(--radius-xs); touch-action: none; user-select: none; -webkit-user-select: none; }
 .project-group.dragging .project-heading { cursor: grabbing; }
 .session-item { border-radius: var(--radius-sm); }
-.show-more { width: 100%; justify-content: center; min-height: 26px; margin-top: 2px; font-size: 0.75rem; }
+.show-more, .show-less { width: 100%; justify-content: center; min-height: 26px; margin-top: 2px; font-size: 0.75rem; }
 /* Right-click menu: a scrim swallows the dismissing click, the menu stacks above it. */
 .menu-scrim { position: fixed; inset: 0; z-index: 40; border: 0; padding: 0; background: transparent; }
 .context-menu { position: fixed; z-index: 41; display: flex; flex-direction: column; gap: 2px; min-width: 200px; padding: 6px; border: 1px solid var(--border-soft); border-radius: var(--radius-md); background: var(--card); box-shadow: var(--shadow-soft); }
