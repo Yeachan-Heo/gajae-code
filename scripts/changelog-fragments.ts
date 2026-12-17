@@ -573,12 +573,29 @@ function fragmentChangelogPath(file: string): string | undefined {
 	return match ? `packages/${match[1]}/CHANGELOG.md` : undefined;
 }
 
+function taggedReleaseSection(changelogText: string, tag: string): string[] | undefined {
+	const version = tag.replace(/^v/u, "");
+	const lines = changelogText.split(/\r?\n/u);
+	const start = lines.findIndex(line => {
+		const match = /^##\s+\[([^\]]+)\]/u.exec(line.trim());
+		return match?.[1] === version;
+	});
+	if (start === -1) return undefined;
+	let end = start + 1;
+	while (end < lines.length && !VERSION_HEADING.test(lines[end] ?? "")) end += 1;
+	return lines.slice(start + 1, end);
+}
+
 async function fragmentShippedInTag(base: string, tag: string, file: string): Promise<boolean> {
 	const changelog = fragmentChangelogPath(file);
 	if (!changelog) return false;
 	const [fragment, changelogText] = await Promise.all([gitShow(base, file), gitShow(tag, changelog)]);
 	if (fragment === undefined || changelogText === undefined) return false;
-	const shipped = new Set(changelogText.split(/\r?\n/u).map(line => line.trim()));
+	// Only the release's own version section proves this tag shipped an entry;
+	// a matching bullet in older retained history does not.
+	const section = taggedReleaseSection(changelogText, tag);
+	if (!section) return false;
+	const shipped = new Set(section.map(line => line.trim()));
 	const lines = fragment
 		.split(/\r?\n/u)
 		.map(line => line.trim())

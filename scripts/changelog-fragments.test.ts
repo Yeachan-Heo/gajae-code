@@ -302,6 +302,38 @@ describe("CLI entrypoints", () => {
 		expect(dropped.stderr).toContain(`${fragment}::is deleted by this pull request`);
 	});
 
+	test("history guard rejects deleting a fragment whose bullet only matches older release history", async () => {
+		const fragment = "packages/coding-agent/changelog.d/historical.md";
+		const root = await tempDir();
+		await init(root);
+		await put(root, fragment, "### Fixed\n\n- Original.\n");
+		await commit(root, "initial note");
+		const fork = (await git(root, ["rev-parse", "HEAD"])).stdout.trim();
+
+		// The release trades the fragment for a new release section; the older
+		// section still contains the bullet that dev will repeat.
+		await git(root, ["checkout", "-q", "-b", "main"]);
+		await put(root, "packages/coding-agent/CHANGELOG.md", CHANGELOG.replace("## [1.0.0]", "## [1.0.1] - 2026-02-01\n\n### Fixed\n\n- Shipped.\n\n## [1.0.0]"));
+		await fs.rm(path.join(root, fragment));
+		await commit(root, "chore: bump version to 1.0.1");
+		await git(root, ["tag", "v1.0.1"]);
+
+		// Dev edits the same path after the release forked to repeat an older bullet.
+		await git(root, ["checkout", "-q", "-b", "dev", fork]);
+		await put(root, fragment, "### Fixed\n\n- Something shipped.\n");
+		await commit(root, "pending note repeats older history");
+		const base = (await git(root, ["rev-parse", "HEAD"])).stdout.trim();
+
+		await git(root, ["checkout", "-q", "-b", "backmerge"]);
+		await fs.rm(path.join(root, fragment));
+		await commit(root, "backmerge drops fragment");
+		expect((await git(root, ["merge", "-q", "--no-ff", "-m", "merge v1.0.1", "main"])).exitCode).toBe(0);
+
+		const dropped = await run(["bun", historyGuardPath, "--base", base], root);
+		expect(dropped.exitCode).toBe(1);
+		expect(dropped.stderr).toContain(`${fragment}::is deleted by this pull request`);
+	});
+
 	test("check rejects orphan fragments outside packages/*/changelog.d", async () => {
 		const root = await tempDir();
 		await init(root);
