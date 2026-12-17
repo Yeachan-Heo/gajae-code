@@ -82,7 +82,18 @@ import {
 	RECOVERED_AUDIT_CONTEXT,
 } from "../fresh-audit/compaction";
 import { FRESH_AUDIT_RESTART_MESSAGE_TYPE } from "../fresh-audit/evidence";
-import { isRestartSeedMessage, projectableRestartSeeds } from "../fresh-audit/seed-provenance";
+import {
+	FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE,
+	type FreshAuditRestartCleanupIntent,
+	renderRecoveredCleanupWarning,
+	restartCleanupDigest,
+} from "../fresh-audit/restart-cleanup";
+import {
+	hasRestartWarningReceipt,
+	isRestartSeedMessage,
+	projectableRestartSeeds,
+	recordRestartWarning,
+} from "../fresh-audit/seed-provenance";
 import { assertSafePathComponent } from "../gjc-runtime/session-layout";
 import { writeTextAtomic } from "../gjc-runtime/state-writer";
 import type { ManagedLegacyLocalMigrationSource } from "../internal-urls/local-protocol";
@@ -872,6 +883,7 @@ export interface SessionMessageEntry extends SessionEntryBase {
 }
 
 const sessionMessageEntryIds = new WeakMap<object, string>();
+const restartWarningRows = new WeakMap<object, Pick<SessionEntry, "id" | "parentId" | "timestamp">>();
 const sessionMessageViewportAnchorIds = new WeakMap<object, string>();
 const sessionMessageObservationIds = new WeakMap<object, string>();
 
@@ -916,6 +928,8 @@ export function getUserMessageViewportAnchorIds(messages: readonly AgentMessage[
 }
 
 function transferSingleSessionMessageIdentity(source: AgentMessage, target: AgentMessage): void {
+	const warning = restartWarningRows.get(source);
+	if (warning) restartWarningRows.set(target, warning);
 	const entryId = getSessionMessageEntryId(source);
 	if (entryId) associateSessionMessageEntryId(target, entryId);
 	const observationId = getSessionMessageObservationId(source);
@@ -2942,6 +2956,36 @@ export class SessionContextTooLargeError extends Error {
 }
 
 export type ResumeTailInspection = ResumeTailResumable | ResumeTailTerminal | ResumeTailError;
+
+/** A system recovery notice stays visible but does not constitute a turn to resume. */
+export function isFreshAuditRestartRecoveryWarningMessage(
+	message: AgentMessage,
+	agentDir: string,
+	sessionId: string,
+): boolean {
+	if (
+		message.role !== "custom" ||
+		message.customType !== FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE ||
+		message.attribution !== "agent" ||
+		message.display !== true ||
+		message.content !== renderRecoveredCleanupWarning()
+	)
+		return false;
+	const row = restartWarningRows.get(message);
+	const details = message.details;
+	return (
+		!!row &&
+		getSessionMessageEntryId(message) === row.id &&
+		message.timestamp === Date.parse(row.timestamp) &&
+		!!details &&
+		typeof details === "object" &&
+		Object.keys(details).length === 1 &&
+		"seedId" in details &&
+		typeof details.seedId === "string" &&
+		hasRestartWarningReceipt(agentDir, sessionId, details.seedId, row)
+	);
+}
+
 export interface StrictSessionOpenSuccess {
 	kind: "opened";
 	manager: SessionManager;
@@ -3650,6 +3694,9 @@ function projectSessionContext(
 				entry.attribution,
 			);
 			associateSessionMessageEntryId(message, entry.id);
+			if (entry.customType === FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE && entry.attribution === "agent") {
+				restartWarningRows.set(message, { id: entry.id, parentId: entry.parentId, timestamp: entry.timestamp });
+			}
 			associateSessionMessageObservationId(message, observationId);
 			messages.push(message);
 		} else if (entry.type === "branch_summary" && entry.summary) {
@@ -21110,6 +21157,12 @@ export class SessionManager {
 	}
 
 	#appendMessageWithId(message: Parameters<SessionManager["appendMessage"]>[0], id: string): string {
+		if (
+			(message.role === "custom" || message.role === "hookMessage") &&
+			message.customType === FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE
+		) {
+			throw new Error("Recovery warning messages are reserved for restart from audit.");
+		}
 		const entry: SessionMessageEntry = {
 			type: "message",
 			id,
@@ -21708,8 +21761,12 @@ export class SessionManager {
 
 	getModelProfileOwnershipMarker(): ModelProfileOwnershipMarker | undefined {
 		let marker: ModelProfileOwnershipMarker | undefined;
-		for (const entry of this.getBranch()) {
-			if (entry.type !== "custom" || entry.customType !== MODEL_PROFILE_OWNERSHIP_ENTRY) continue;
+		const markers = this.#materializeBranch(
+			this.#leafId,
+			entry => entry.type === "custom" && entry.customType === MODEL_PROFILE_OWNERSHIP_ENTRY,
+		);
+		for (const entry of markers) {
+			if (entry.type !== "custom") continue;
 			const validated = validateModelProfileOwnershipMarker(entry.data);
 			if (!validated) throw new InvalidModelProfileOwnershipError();
 			marker = validated;
@@ -21942,6 +21999,28 @@ export class SessionManager {
 		}
 	}
 
+	/** @internal Only a verified cleanup may publish a warning that is transparent to continuation. */
+	appendRestartCleanupWarning(
+		intent: FreshAuditRestartCleanupIntent,
+		agentDir: string,
+		cleanupCwd: string = this.getCwd(),
+	): string {
+		const entry: CustomMessageEntry = {
+			type: "custom_message",
+			customType: FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE,
+			content: renderRecoveredCleanupWarning(),
+			display: true,
+			attribution: "agent",
+			details: { seedId: intent.seedId },
+			id: this.#generateEntryId(),
+			parentId: this.#leafId,
+			timestamp: new Date().toISOString(),
+		};
+		recordRestartWarning(agentDir, this.#sessionId, intent, restartCleanupDigest(cleanupCwd, intent), entry);
+		this.#appendEntry(entry);
+		return entry.id;
+	}
+
 	#appendCustomMessageEntryWithId<T>(
 		customType: string,
 		content: string | (TextContent | ImageContent)[],
@@ -21951,6 +22030,8 @@ export class SessionManager {
 		observationId: string | undefined,
 		entryId: string,
 	): string {
+		if (customType === FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE)
+			throw new Error("Recovery warning messages are reserved for restart from audit.");
 		const stableObservationId =
 			observationId ?? (customType.startsWith("irc:") ? `session:${this.#sessionId}:entry:${entryId}` : undefined);
 		const persistedDetails =
@@ -22064,7 +22145,7 @@ export class SessionManager {
 	 * Scans from root to current leaf for ttsr_injection entries.
 	 */
 	getInjectedTtsrRules(): string[] {
-		const path = this.getBranch();
+		const path = this.#materializeBranch(this.#leafId, entry => entry.type === "ttsr_injection");
 		const ruleNames = new Set<string>();
 		for (const entry of path) {
 			if (entry.type === "ttsr_injection") {
@@ -22773,16 +22854,22 @@ export class SessionManager {
 	getBranch(fromId?: string): SessionEntry[] {
 		this.#publicMaterializerCallCount++;
 		this.#getBranchMaterializerCallCount++;
+		return this.#materializeBranch(fromId ?? this.#leafId);
+	}
+
+	/** Resolve every ancestor for integrity, but load resident payloads only for matching entries. */
+	#materializeBranch(startId: string | null, include?: (entry: SessionEntry) => boolean): SessionEntry[] {
 		const cache = new Map<string, string>();
 		const stores = this.#residentBlobStores();
 		const path: SessionEntry[] = [];
 		const visited = new Set<string>();
-		const startId = fromId ?? this.#leafId;
 		let current = startId ? this.#resolveEntry(startId) : undefined;
 		while (current) {
 			if (visited.has(current.id)) break;
 			visited.add(current.id);
-			path.push(cloneSessionEntry(materializeResidentEntryForReadSync(current, stores, cache)));
+			if (!include || include(current)) {
+				path.push(cloneSessionEntry(materializeResidentEntryForReadSync(current, stores, cache)));
+			}
 			current = current.parentId ? this.#resolveEntry(current.parentId) : undefined;
 		}
 		path.reverse();
@@ -23195,25 +23282,16 @@ export class SessionManager {
 	}
 	#getTree(entries: readonly SessionEntry[]): SessionTreeNode[] {
 		const nodeMap = new Map<string, SessionTreeNode>();
-		const roots: SessionTreeNode[] = [];
+		const roots = new Set<SessionTreeNode>();
 
 		// Create nodes with resolved labels
 		for (const entry of entries) {
 			nodeMap.set(entry.id, { entry, children: [], label: this.#resolveLabelForRead(entry.id) });
 		}
 
-		const addRoot = (node: SessionTreeNode): void => {
-			if (!roots.includes(node)) {
-				roots.push(node);
-			}
-		};
-		const removeRoot = (node: SessionTreeNode): void => {
-			const index = roots.indexOf(node);
-			if (index !== -1) {
-				roots.splice(index, 1);
-			}
-		};
 		const wouldCreateChildCycle = (parent: SessionTreeNode, child: SessionTreeNode): boolean => {
+			// In append order the child has no descendants yet. Self-links are handled below.
+			if (child.children.length === 0) return false;
 			const stack: SessionTreeNode[] = [child];
 			const visited = new Set<SessionTreeNode>();
 			while (stack.length > 0) {
@@ -23225,7 +23303,7 @@ export class SessionManager {
 					continue;
 				}
 				visited.add(current);
-				stack.push(...current.children);
+				for (const descendant of current.children) stack.push(descendant);
 			}
 			return false;
 		};
@@ -23235,34 +23313,26 @@ export class SessionManager {
 		for (const entry of entries) {
 			const node = nodeMap.get(entry.id)!;
 			if (entry.parentId === null || entry.parentId === entry.id) {
-				addRoot(node);
+				roots.add(node);
 			} else {
 				const parent = nodeMap.get(entry.parentId);
 				if (parent && !wouldCreateChildCycle(parent, node)) {
 					parent.children.push(node);
-					removeRoot(node);
+					roots.delete(node);
 				} else {
 					// Orphan or cycle-closing edge - treat as root
-					addRoot(node);
+					roots.add(node);
 				}
 			}
 		}
 
-		// Sort children by timestamp (oldest first, newest at bottom)
-		// Use iterative approach to avoid stack overflow on deep trees
-		const stack: SessionTreeNode[] = [...roots];
-		const sorted = new Set<SessionTreeNode>();
-		while (stack.length > 0) {
-			const node = stack.pop()!;
-			if (sorted.has(node)) {
-				continue;
-			}
-			sorted.add(node);
+		// The map already visits each distinct node once, including shared subtrees.
+		for (const node of nodeMap.values()) {
+			if (node.children.length < 2) continue;
 			node.children.sort((a, b) => new Date(a.entry.timestamp).getTime() - new Date(b.entry.timestamp).getTime());
-			stack.push(...node.children);
 		}
 
-		return roots;
+		return [...roots];
 	}
 	[sessionClaimSetCapability](): SessionClaimSet {
 		return this.#ownershipClaims;
@@ -26168,10 +26238,13 @@ export class SessionManager {
 	static async inspectSessionTailReadOnly(
 		filePath: string,
 		storage: SessionStorage = new FileSessionStorage(),
+		agentDir: string = getAgentDir(),
 	): Promise<ResumeTailInspection> {
 		const inspected = inspectResumeSessionFile(filePath, storage);
 		if ("kind" in inspected) return inspected;
-		return canContinuePersistedHistory(inspected.context.messages)
+		return canContinuePersistedHistory(inspected.context.messages, message =>
+			isFreshAuditRestartRecoveryWarningMessage(message, agentDir, inspected.identity.sessionId),
+		)
 			? { kind: "resumable", identity: inspected.identity }
 			: { kind: "terminal", identity: inspected.identity };
 	}
@@ -26650,7 +26723,10 @@ export class SessionManager {
 				try {
 					snapshot = await SessionManager.openReadOnlySnapshot(selectedPath, storage);
 					if (restartSeedAgentDir !== undefined) snapshot.setRestartSeedProjectionPolicy(restartSeedAgentDir);
-					return canContinuePersistedHistory(snapshot.buildSessionContext().messages);
+					const sessionId = snapshot.getSessionId();
+					return canContinuePersistedHistory(snapshot.buildSessionContext().messages, message =>
+						isFreshAuditRestartRecoveryWarningMessage(message, restartSeedAgentDir ?? getAgentDir(), sessionId),
+					);
 				} catch {
 					// Unreadable as a snapshot: count it as chosen, so the search still ends at it.
 					return true;
@@ -26658,7 +26734,7 @@ export class SessionManager {
 					await snapshot?.close().catch(() => undefined);
 				}
 			}
-			const inspected = await SessionManager.inspectSessionTailReadOnly(selectedPath, storage);
+			const inspected = await SessionManager.inspectSessionTailReadOnly(selectedPath, storage, restartSeedAgentDir);
 			return (
 				inspected.kind !== "error" || inspected.reason === "oversized" || inspected.reason === "context_too_large"
 			);
@@ -26709,11 +26785,20 @@ export class SessionManager {
 					owner,
 				);
 				if (restartSeedAgentDir !== undefined) manager.setRestartSeedProjectionPolicy(restartSeedAgentDir);
-				if (canContinuePersistedHistory(manager.buildSessionContext().messages)) return manager;
+				if (
+					canContinuePersistedHistory(manager.buildSessionContext().messages, message =>
+						isFreshAuditRestartRecoveryWarningMessage(
+							message,
+							restartSeedAgentDir ?? getAgentDir(),
+							manager.getSessionId(),
+						),
+					)
+				)
+					return manager;
 				await manager.close();
 				return undefined;
 			}
-			const inspected = await SessionManager.inspectSessionTailReadOnly(openPath, storage);
+			const inspected = await SessionManager.inspectSessionTailReadOnly(openPath, storage, restartSeedAgentDir);
 			if (inspected.kind === "error") {
 				if (inspected.reason === "oversized") throw new SessionTranscriptOversizedError(inspected.size ?? 0);
 				if (inspected.reason === "context_too_large") throw new SessionContextTooLargeError(inspected.size ?? 0);

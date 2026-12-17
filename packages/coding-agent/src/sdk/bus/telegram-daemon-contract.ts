@@ -327,7 +327,7 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * the session that starts it.
  * Generation 243 lets a session host learn when its notification runtime is ready.
  */
-export const DAEMON_GENERATION = 243;
+export const DAEMON_GENERATION = 244;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7

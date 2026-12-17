@@ -1,4 +1,0 @@
-### Changed
-
-- `/fresh-audit` can now return `INSUFFICIENT_EVIDENCE` with a missing fact and a clarifying question instead of guessing. The critic distinguishes user constraints from worker choices and considers improving outcomes before recommending a pivot.
-- SDK: `FreshAuditVerdictToken` gains `INSUFFICIENT_EVIDENCE`. `parseFreshAuditVerdict` requires `missing_fact`, `clarifying_question` and an empty `alternative_strategy` for that verdict. `ITERATE` and `REJECT` require `alternative_strategy`, `reversible_comparison` and `stop_condition`. Leave inapplicable optional fields absent or empty. Validation runs after yield and again after masking; invalid results fail the audit without publication. These rules apply to any parser input, including historical critic output. Use `loadFreshAuditRecord` for stored v1 artifacts, including older pivots without the new fields.
