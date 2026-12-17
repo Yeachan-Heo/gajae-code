@@ -79,6 +79,7 @@ import {
 	type AskParametersSchema,
 	type AskToolInput,
 	askSchema,
+	type DeepInterviewMeta,
 	intentContract,
 	intentReview,
 	recoverRoundZeroIntentContract,
@@ -828,14 +829,62 @@ type AskParams = AskToolInput;
 /** Human-blocked ask admissions that are open, or answered without a durable spend row, keyed by session and classification. */
 const humanBlockedAsksInFlight = new Set<string>();
 
-const STANDING_EXIT_SCORE_SUFFIX = /\s*[（(]\s*\d+(?:\.\d+)?\s*[%％]\s*[)）]\s*$/u;
+const STANDING_EXIT_SCORE_SUFFIX = /\s*[（(]\s*(\d+(?:\.\d+)?)\s*[%％]\s*[)）]\s*$/u;
+const INTERVIEW_ROUND_HEADER = /^\s*Round\s+(\d+)\s*\|/im;
+const INTERVIEW_AMBIGUITY_HEADER = /^\s*Round\s+\d+\s*\|.*?\bAmbiguity:\s*(\d+(?:\.\d+)?)\s*[%％]/im;
 
-// The standing early-exit option includes the current ambiguity score, which is
-// presentation metadata rather than part of the pending decision identity.
-function normalizeInterviewOptionLabel(label: string, index: number, total: number): string {
+// The standing early-exit option is only offered on positive interview rounds
+// (never the Round 0 topology gate or a review/approval gate), and its score
+// suffix always mirrors the round's displayed ambiguity. Requiring all three
+// facts positively identifies that option so semantic gate labels that happen
+// to carry percentages stay part of the pending decision identity.
+function interviewStandingExitScorePercent(question: {
+	question: string;
+	deepInterview?: DeepInterviewMeta;
+}): number | undefined {
+	if (question.deepInterview) {
+		if ("intent_contract" in question.deepInterview || "intent_review" in question.deepInterview) return undefined;
+		if (question.deepInterview.round < 1) return undefined;
+	}
+	const roundMatch = INTERVIEW_ROUND_HEADER.exec(question.question);
+	if (roundMatch) {
+		if (Number(roundMatch[1]) < 1) return undefined;
+	} else if (!question.deepInterview) {
+		return undefined;
+	}
+	const headerMatch = INTERVIEW_AMBIGUITY_HEADER.exec(question.question);
+	if (headerMatch) return Number(headerMatch[1]);
+	if (question.deepInterview && Number.isFinite(question.deepInterview.ambiguity)) {
+		return Math.round(question.deepInterview.ambiguity * 10000) / 100;
+	}
+	return undefined;
+}
+
+function normalizeInterviewOptionLabel(
+	label: string,
+	index: number,
+	total: number,
+	standingExitScorePercent: number | undefined,
+): string {
 	const normalized = label.trim();
 	if (index !== total - 1) return normalized;
-	return normalized.replace(STANDING_EXIT_SCORE_SUFFIX, "");
+	const suffix = STANDING_EXIT_SCORE_SUFFIX.exec(normalized);
+	if (!suffix || standingExitScorePercent === undefined) return normalized;
+	const labelScore = Number(suffix[1]);
+	if (!Number.isFinite(labelScore) || Math.abs(labelScore - standingExitScorePercent) > 1e-6) return normalized;
+	return normalized.slice(0, suffix.index).trimEnd();
+}
+
+async function readDeepInterviewGeneration(cwd: string, sessionId: string | null | undefined): Promise<number> {
+	if (!sessionId?.trim()) return 0;
+	try {
+		const parsed: unknown = JSON.parse(await Bun.file(deepInterviewStatePath(cwd, sessionId)).text());
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return 0;
+		const generation = (parsed as Record<string, unknown>).interview_generation;
+		return typeof generation === "number" && Number.isSafeInteger(generation) && generation >= 0 ? generation : 0;
+	} catch {
+		return 0;
+	}
 }
 
 export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
@@ -1877,17 +1926,25 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 
 		if (params.questions.length === 1) {
 			const [q] = params.questions;
-			// Compare the displayed decision, selection mode, and ordered labels, not regenerated ids
-			// or scoring metadata.
-			const interviewKey =
-				q.deepInterview || isDeepInterviewAskQuestion(q.question)
-					? JSON.stringify([
-							this.session.getSessionId?.(),
-							(formatDeepInterviewSelectorPrompt(q.question, { includeAmbiguity: false }) ?? q.question).trim(),
-							q.multi === true,
-							q.options.map((o, index) => normalizeInterviewOptionLabel(o.label, index, q.options.length)),
-						])
-					: undefined;
+			// Compare the displayed decision, selection mode, and ordered selector labels,
+			// not regenerated ids, raw label numbering, or scoring metadata. The interview
+			// generation keeps a deliberate reset from inheriting an old Other guard.
+			const isInterviewQuestion = Boolean(q.deepInterview || isDeepInterviewAskQuestion(q.question));
+			let interviewKey: string | undefined;
+			if (isInterviewQuestion) {
+				const sessionId = this.session.getSessionId?.();
+				const selectorLabels = numberOptionLabels(q.options.map(o => o.label));
+				const standingExitScorePercent = interviewStandingExitScorePercent(q);
+				interviewKey = JSON.stringify([
+					sessionId,
+					await readDeepInterviewGeneration(this.session.cwd, sessionId),
+					(formatDeepInterviewSelectorPrompt(q.question, { includeAmbiguity: false }) ?? q.question).trim(),
+					q.multi === true,
+					selectorLabels.map((label, index) =>
+						normalizeInterviewOptionLabel(label, index, selectorLabels.length, standingExitScorePercent),
+					),
+				]);
+			}
 			const assertInterviewNotRepeated = () => {
 				if (interviewKey && this.#interviewOtherKeys.has(interviewKey)) {
 					throw new ToolError(

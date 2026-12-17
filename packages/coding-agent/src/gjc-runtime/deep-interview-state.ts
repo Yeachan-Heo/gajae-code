@@ -221,6 +221,7 @@ export const ENVELOPE_RESERVED_STATE_KEYS = [
 	"source_state_revision",
 	"last_applied_draft_id",
 	"session_id",
+	"interview_generation",
 ] as const;
 
 /**
