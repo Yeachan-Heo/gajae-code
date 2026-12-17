@@ -2390,8 +2390,9 @@ pub fn exact_restore(
 	platform::exact_restore(Path::new(&detached_path), Path::new(&original_path), &identity)
 }
 
-/// Flush a directory entry change (creation, rename, or unlink) to durable
-/// storage. On Windows this calls `FlushFileBuffers` on a directory handle,
+/// Flush a directory entry change (creation, rename, or unlink) to durable storage.
+///
+/// On Windows this calls `FlushFileBuffers` on a directory handle,
 /// which Node's `FileHandle.sync` cannot provide for directories.
 #[napi]
 pub fn flush_directory_entry_path(path: String) -> NativeExactUnlinkResult {
