@@ -1009,15 +1009,31 @@ function normalizeInterviewOptionLabel(
 	return normalized.slice(0, suffix.index).trimEnd();
 }
 
-async function readDeepInterviewGeneration(cwd: string, sessionId: string | null | undefined): Promise<number> {
-	if (!sessionId?.trim()) return 0;
+async function readDeepInterviewGuardScope(
+	cwd: string,
+	sessionId: string | null | undefined,
+): Promise<{ stateRoot: string; generation: number }> {
+	const trimmedSessionId = sessionId?.trim();
+	let stateRoot = path.resolve(cwd);
+	if (trimmedSessionId) {
+		try {
+			stateRoot = deepInterviewStatePath(cwd, trimmedSessionId);
+		} catch {
+			// Fall back to the resolved cwd; the key still cannot cross state roots.
+		}
+	}
+	if (!trimmedSessionId) return { stateRoot, generation: 0 };
 	try {
-		const parsed: unknown = JSON.parse(await Bun.file(deepInterviewStatePath(cwd, sessionId)).text());
-		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return 0;
+		const parsed: unknown = JSON.parse(await Bun.file(stateRoot).text());
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { stateRoot, generation: 0 };
 		const generation = (parsed as Record<string, unknown>).interview_generation;
-		return typeof generation === "number" && Number.isSafeInteger(generation) && generation >= 0 ? generation : 0;
+		return {
+			stateRoot,
+			generation:
+				typeof generation === "number" && Number.isSafeInteger(generation) && generation >= 0 ? generation : 0,
+		};
 	} catch {
-		return 0;
+		return { stateRoot, generation: 0 };
 	}
 }
 
@@ -2107,9 +2123,11 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 				const sessionId = this.session.getSessionId?.();
 				const selectorLabels = numberOptionLabels(q.options.map(o => o.label));
 				const standingExitScorePercent = interviewStandingExitScorePercent(q);
+				const guardScope = await readDeepInterviewGuardScope(this.session.cwd, sessionId);
 				interviewKey = JSON.stringify([
 					sessionId,
-					await readDeepInterviewGeneration(this.session.cwd, sessionId),
+					guardScope.stateRoot,
+					guardScope.generation,
 					(formatDeepInterviewSelectorPrompt(q.question, { includeAmbiguity: false }) ?? q.question).trim(),
 					q.multi === true,
 					selectorLabels.map((label, index) =>

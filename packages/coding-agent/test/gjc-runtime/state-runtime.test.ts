@@ -271,6 +271,24 @@ describe("native gjc state runtime", () => {
 		const replaced = JSON.parse(await fs.readFile(modeStatePath(root, TEST_SESSION_ID, "deep-interview"), "utf-8"));
 		expect(replaced.active).toBe(false);
 		expect(Object.hasOwn(replaced, "keep_me")).toBe(false);
+		expect(replaced.interview_generation).toBe(1);
+
+		const second = await runNativeStateCommand(
+			[
+				"write",
+				"--input",
+				JSON.stringify({ active: false, interview_generation: 99 }),
+				"--mode",
+				"deep-interview",
+				"--replace",
+			],
+			root,
+		);
+		expect(second.status).toBe(0);
+		const replacedAgain = JSON.parse(
+			await fs.readFile(modeStatePath(root, TEST_SESSION_ID, "deep-interview"), "utf-8"),
+		);
+		expect(replacedAgain.interview_generation).toBe(2);
 	});
 
 	it("--input @file reads JSON payloads from disk", async () => {

@@ -2279,6 +2279,87 @@ describe("AskTool custom input", () => {
 		expect(select).toHaveBeenCalledTimes(2);
 	});
 
+	it("allows the same interview decision after a generic state replacement", async () => {
+		const cwd = askFixture.path("replace-generation");
+		await fs.mkdir(cwd, { recursive: true });
+		const sessionId = "replace-generation-session";
+		const tool = new AskTool(createSession({ cwd, getSessionId: () => sessionId }));
+		let call = 0;
+		const select = vi.fn(async (_prompt: string, options: string[]) => {
+			call++;
+			return call === 1 ? options.find(option => option.includes("Other"))! : options[0];
+		});
+		const context = createContext({ select, editor: async () => "Budget is fixed." });
+		const question =
+			"Round 2 | Component: Scope | Targeting: Constraints | Why now: boundary | Ambiguity: 42%\n\nWhich constraint matters most?";
+		const params = {
+			questions: [
+				{
+					id: "q",
+					question,
+					options: [{ label: "Budget" }, { label: "Timeline" }],
+					deepInterview: deepInterviewMeta(),
+				},
+			],
+		};
+		expect((await tool.execute("first", params, undefined, undefined, context)).details?.customInput).toBe(
+			"Budget is fixed.",
+		);
+		const replaced = await stateRuntime.runNativeStateCommand(
+			[
+				"write",
+				"--session-id",
+				sessionId,
+				"--mode",
+				"deep-interview",
+				"--replace",
+				"--input",
+				JSON.stringify({ interview_generation: 0, state: { initial_idea: "replacement" } }),
+			],
+			cwd,
+		);
+		expect(replaced.status).toBe(0);
+		const afterReplace = await tool.execute("after-replace", params, undefined, undefined, context);
+		expect(afterReplace.details?.selectedOptions).toEqual(["Budget"]);
+		expect(select).toHaveBeenCalledTimes(2);
+	});
+
+	it("scopes the post-Other guard to the cwd-local interview state root", async () => {
+		const cwdA = askFixture.path("move-scope-a");
+		const cwdB = askFixture.path("move-scope-b");
+		await fs.mkdir(cwdA, { recursive: true });
+		await fs.mkdir(cwdB, { recursive: true });
+		let cwd = cwdA;
+		const session = createSession({ getSessionId: () => "move-scope-session" });
+		Object.defineProperty(session, "cwd", { get: () => cwd, configurable: true });
+		const tool = new AskTool(session);
+		let call = 0;
+		const select = vi.fn(async (_prompt: string, options: string[]) => {
+			call++;
+			return call === 1 ? options.find(option => option.includes("Other"))! : options[0];
+		});
+		const context = createContext({ select, editor: async () => "Budget is fixed." });
+		const question =
+			"Round 2 | Component: Scope | Targeting: Constraints | Why now: boundary | Ambiguity: 42%\n\nWhich constraint matters most?";
+		const params = {
+			questions: [
+				{
+					id: "q",
+					question,
+					options: [{ label: "Budget" }, { label: "Timeline" }],
+					deepInterview: deepInterviewMeta(),
+				},
+			],
+		};
+		expect((await tool.execute("first", params, undefined, undefined, context)).details?.customInput).toBe(
+			"Budget is fixed.",
+		);
+		cwd = cwdB;
+		const afterMove = await tool.execute("after-move", params, undefined, undefined, context);
+		expect(afterMove.details?.selectedOptions).toEqual(["Budget"]);
+		expect(select).toHaveBeenCalledTimes(2);
+	});
+
 	it("allows repeated ordinary asks after Other", async () => {
 		const tool = new AskTool(createSession());
 		const context = createContext({ select: async () => "Other (type your own)", editor: async () => "item" });

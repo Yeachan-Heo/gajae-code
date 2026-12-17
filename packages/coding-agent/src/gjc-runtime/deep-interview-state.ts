@@ -357,6 +357,11 @@ function asRecordArray(value: unknown): Record<string, unknown>[] {
 	return Array.isArray(value) ? value.filter(isPlainObject) : [];
 }
 
+function deepInterviewGeneration(envelope: DeepInterviewStateEnvelope): number {
+	const generation = envelope.interview_generation;
+	return typeof generation === "number" && Number.isSafeInteger(generation) && generation >= 0 ? generation : 0;
+}
+
 /**
  * Deep-interview-specific envelope merge. Unlike the generic shallow null-delete
  * merge, this keeps interview data nested under `state`, never deletes `state`,
@@ -394,6 +399,9 @@ export function mergeDeepInterviewEnvelope(
 	if (existingState.intent_contract_required === true) incomingState.intent_contract_required = true;
 	if (options.replace) {
 		normalizedIncoming.state = incomingState;
+		// A replacement is a runtime-owned new interview generation; ignore any
+		// caller-supplied generation so an old post-Other guard cannot survive it.
+		normalizedIncoming.interview_generation = deepInterviewGeneration(normalizedExisting) + 1;
 		return normalizedIncoming;
 	}
 
