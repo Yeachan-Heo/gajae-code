@@ -1,7 +1,8 @@
 import { decodeHTMLStrict } from "entities";
-import { Check, Copy } from "lucide-react";
+import { Check, CircleAlert, Copy } from "lucide-react";
 import { Marked, type MarkedToken, type Token, type Tokens } from "marked";
-import { Fragment, type ReactNode, useState } from "react";
+import { createContext, Fragment, type MouseEvent, type ReactNode, useContext, useState } from "react";
+import { openExternalUrl } from "./bridge";
 import { t } from "./i18n";
 
 const markdown = new Marked({ gfm: true, breaks: false });
@@ -10,7 +11,43 @@ function safeLink(href: string): boolean {
 	// Reject control characters and whitespace rather than letting the browser normalize them into a scheme.
 	if (/[\s\u0000-\u001f\u007f\\]/u.test(href)) return false;
 	if (href.startsWith("#")) return true;
-	return /^(?:https?:\/\/|mailto:)/iu.test(href);
+	// The desktop opener only opens HTTPS, so any other scheme stays plain text instead of a dead link.
+	return /^https:\/\//iu.test(href);
+}
+
+/** Reports a failed external open to the enclosing Markdown block, which shows it. */
+const LinkFailureContext = createContext<(message: string) => void>(() => {});
+
+/**
+ * A response link. The webview never navigates for it: an external link is opened only through
+ * the validated HTTPS opener, and auxiliary, modified and context-menu clicks never reach
+ * WebKit's own link handling (new window, Open Link), which would replace the app.
+ */
+function MarkdownLink({ href, title, children }: { href: string; title?: string; children: ReactNode }) {
+	const reportFailure = useContext(LinkFailureContext);
+	const fragment = href.startsWith("#");
+	// Older WebKit reports a middle click as `click`, newer engines as `auxclick`; both open the same way.
+	function activate(event: MouseEvent<HTMLAnchorElement>) {
+		const plain = event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
+		if (fragment && plain) return;
+		event.preventDefault();
+		if (fragment || event.button > 1) return;
+		reportFailure("");
+		openExternalUrl(href).catch((failure: unknown) =>
+			reportFailure(failure instanceof Error ? failure.message : t("shell.requestFailed")),
+		);
+	}
+	return (
+		<a
+			href={href}
+			title={title}
+			onClick={activate}
+			onAuxClick={activate}
+			onContextMenu={event => event.preventDefault()}
+		>
+			{children}
+		</a>
+	);
 }
 
 function CodeBlock({ token, code }: { token: Tokens.Code; code: string }) {
@@ -148,14 +185,9 @@ function renderToken(input: Token): ReactNode {
 			return <br />;
 		case "link":
 			return safeLink(token.href) ? (
-				<a
-					href={token.href}
-					title={token.title ?? undefined}
-					target={token.href.startsWith("#") ? undefined : "_blank"}
-					rel={token.href.startsWith("#") ? undefined : "noopener noreferrer"}
-				>
+				<MarkdownLink href={token.href} title={token.title ?? undefined}>
 					{renderTokens(token.tokens)}
-				</a>
+				</MarkdownLink>
 			) : (
 				renderTokens(token.tokens)
 			);
@@ -173,6 +205,20 @@ function renderToken(input: Token): ReactNode {
 }
 
 export function Markdown({ text }: { text: string }) {
+	const [linkFailure, setLinkFailure] = useState("");
 	// Copy the same logical code the parser renders, including nested containers.
-	return <div className="markdown">{renderTokens(markdown.lexer(text))}</div>;
+	return (
+		<div className="markdown">
+			<LinkFailureContext.Provider value={setLinkFailure}>
+				{renderTokens(markdown.lexer(text))}
+			</LinkFailureContext.Provider>
+			{linkFailure && (
+				// The shared error banner's markup; `components.tsx` renders Markdown, so importing it here would cycle.
+				<div className="error-banner" role="alert">
+					<CircleAlert aria-hidden="true" />
+					<div className="error-content">{linkFailure}</div>
+				</div>
+			)}
+		</div>
+	);
 }

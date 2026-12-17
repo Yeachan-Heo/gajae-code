@@ -18,7 +18,7 @@ describe("desktop Markdown", () => {
 	});
 
 	test("escapes raw HTML, blocks unsafe links and never renders markdown images", () => {
-		const html = render('<script>alert(1)</script>\n\n<img src="https://evil.test/pixel">\n\n[bad](javascript:alert(1)) [protocol](//evil.test) [data](data:text/html,x) [safe](https://example.com) [mail](mailto:a@example.com) [anchor](#part) ![private](https://evil.test/pixel.png)');
+		const html = render('<script>alert(1)</script>\n\n<img src="https://evil.test/pixel">\n\n[bad](javascript:alert(1)) [protocol](//evil.test) [data](data:text/html,x) [safe](https://example.com) [plain](http://example.com) [mail](mailto:a@example.com) [anchor](#part) ![private](https://evil.test/pixel.png)');
 		expect(html).toContain("&lt;script&gt;");
 		expect(html).toContain("&lt;img");
 		expect(html).not.toContain("<script");
@@ -27,10 +27,18 @@ describe("desktop Markdown", () => {
 		expect(html).not.toContain('href="//');
 		expect(html).not.toContain('href="data:');
 		expect(html).toContain('href="https://example.com"');
-		expect(html).toContain('rel="noopener noreferrer"');
-		expect(html).toContain('href="mailto:a@example.com"');
 		expect(html).toContain('href="#part"');
 		expect(html).toContain("private");
+	});
+
+	test("links only what the HTTPS opener can open and never asks the webview for a new window", () => {
+		const html = render("[safe](https://example.com) [plain](http://example.com) [mail](mailto:a@example.com) [anchor](#part)");
+		expect(html).not.toContain('href="http://');
+		expect(html).not.toContain('href="mailto:');
+		expect(html).toContain("plain");
+		expect(html).toContain("mail");
+		expect(html).not.toContain("target=");
+		expect(html).not.toContain('role="alert"');
 	});
 
 	test("decodes Markdown entities once without interpreting them as HTML", () => {
@@ -130,6 +138,57 @@ suite("desktop Markdown clipboard", () => {
 				await page.waitForFunction(text => document.body.dataset.copied === text, {}, expected);
 				expect(await page.evaluate(() => document.body.dataset.copied)).toBe(expected);
 			}
+		} finally {
+			await closeComponentFixture(context, page);
+		}
+	}, 30000);
+
+	test("opens response links only through the desktop opener and reports its failure", async () => {
+		const { context, page } = await componentFixture(browser, origin);
+		try {
+			await componentReady(page, async () => {
+				await page.setContent(`<div id="markdown-link-fixture"></div><script type="module">
+				import '/src/styles.css';
+				import React from '${origin}/node_modules/.vite/deps/react.js';
+				import ReactDOM from '${origin}/node_modules/.vite/deps/react-dom_client.js';
+				import { Markdown } from '${origin}/src/Markdown.tsx';
+				const container = document.getElementById('markdown-link-fixture');
+				ReactDOM.createRoot(container).render(React.createElement(Markdown, { text: '[safe](https://example.com) and [anchor](#part)' }));
+				container.dataset.fixtureReady = 'yes';
+			</script>`);
+				await page.waitForSelector('#markdown-link-fixture[data-fixture-ready="yes"] a[href="https://example.com"]');
+			});
+			const url = page.url();
+			const targets = context.targets().length;
+			// Record whether each event's default action survived, after React's handlers ran.
+			await page.evaluate(() => {
+				const seen: string[] = [];
+				(window as unknown as { seen: string[] }).seen = seen;
+				for (const type of ["click", "auxclick", "contextmenu"])
+					window.addEventListener(type, event => {
+						const link = (event.target as Element).closest("a");
+						if (link) seen.push(`${type}:${link.getAttribute("href")}:${event.defaultPrevented ? "prevented" : "default"}`);
+					});
+			});
+			const link = '#markdown-link-fixture a[href="https://example.com"]';
+			await page.click(link);
+			// Outside the desktop app the opener refuses, and the block says why instead of failing silently.
+			await page.waitForFunction(() => document.querySelector('#markdown-link-fixture [role="alert"]')?.textContent === "The desktop app is required to connect.");
+			await page.click(link, { button: "middle" });
+			await page.click(link, { button: "right" });
+			await page.keyboard.down("Meta");
+			await page.click(link);
+			await page.keyboard.up("Meta");
+			await page.click('#markdown-link-fixture a[href="#part"]', { button: "middle" });
+			const seen = await page.evaluate(() => (window as unknown as { seen: string[] }).seen);
+			expect(seen.filter(entry => entry.includes(":https:") && entry.endsWith(":default"))).toEqual([]);
+			expect(seen).toContain("click:https://example.com:prevented");
+			expect(seen).toContain("auxclick:https://example.com:prevented");
+			expect(seen).toContain("contextmenu:https://example.com:prevented");
+			expect(seen).toContain("auxclick:#part:prevented");
+			expect(await page.$$eval('#markdown-link-fixture [role="alert"]', nodes => nodes.length)).toBe(1);
+			expect(page.url()).toBe(url);
+			expect(context.targets().length).toBe(targets);
 		} finally {
 			await closeComponentFixture(context, page);
 		}

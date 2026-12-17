@@ -17,7 +17,6 @@ import { providers } from "./en/providers";
 import { recovery } from "./en/recovery";
 import { settings } from "./en/settings";
 import { shell } from "./en/shell";
-import { showcase } from "./en/showcase";
 import { support } from "./en/support";
 import { todo } from "./en/todo";
 import { tools } from "./en/tools";
@@ -34,7 +33,6 @@ const english = {
 	...models,
 	...panels,
 	...settings,
-	...showcase,
 	...tools,
 	...todo,
 	...catalog,
@@ -100,7 +98,7 @@ export function useLocale(): Locale {
 	return useSyncExternalStore(subscribeLocale, getLocale, getLocale);
 }
 
-function interpolate(template: string, params?: MessageParams): string {
+export function interpolate(template: string, params?: MessageParams): string {
 	if (!params) return template;
 	return template.replace(/\{(\w+)\}/g, (match, name: string) =>
 		Object.hasOwn(params, name) ? String(params[name]) : match,
