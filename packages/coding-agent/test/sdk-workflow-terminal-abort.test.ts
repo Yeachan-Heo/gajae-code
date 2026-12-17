@@ -140,7 +140,11 @@ for (const notifications of [false, true]) {
 					await Bun.sleep(10);
 				}
 				const endpoint = (await endpointFile.json()) as { url: string; token: string };
-				client = await SdkClient.connect(endpoint.url, endpoint.token, { timeoutMs: 3_000, reconnectAttempts: 0 });
+				client = await SdkClient.connect(endpoint.url, endpoint.token, {
+					timeoutMs: 3_000,
+					reconnectAttempts: 0,
+					capabilities: ["gate_responder_v1"],
+				});
 				const discovery = await readSdkBrokerDiscovery(agentDir);
 				if (!discovery) throw new Error("Missing fixture broker");
 				operator = await SdkClient.connect(discovery.url, discovery.token, {
