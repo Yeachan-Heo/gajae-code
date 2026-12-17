@@ -201,6 +201,15 @@ export class WorkspaceConfinement {
 		}
 	}
 
+	/**
+	 * Check, without touching the file, that {@link writeFile} (`followFinal` true) or
+	 * {@link unlink} (`followFinal` false) would admit `candidate`, so a multi-step
+	 * change can be refused before its first step writes anything.
+	 */
+	async assertWritable(candidate: string, followFinal: boolean): Promise<void> {
+		await this.#requireWritable(candidate, followFinal);
+	}
+
 	/** Atomically replace or create a file; missing parents are created through the same walk. */
 	async writeFile(candidate: string, content: string | Uint8Array): Promise<void> {
 		const target = await this.#requireWritable(candidate, true);

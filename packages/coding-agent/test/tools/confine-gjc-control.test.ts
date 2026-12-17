@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "../../src/config/settings";
+import { EditTool } from "../../src/edit";
 import type { ClientBridge } from "../../src/session/client-bridge";
 import { createTools, type ToolSession } from "../../src/tools";
 import { confinedShellContainer, confineSandboxProfile } from "../../src/tools/confine-sandbox";
@@ -171,6 +172,36 @@ describe("--confine .gjc control directory", () => {
 		expect(forged).toContain("cannot modify .gjc");
 		expect(bridgeCalls).toEqual([]);
 		expect(await fs.readFile(state, "utf8")).toBe("{}");
+	});
+
+	it("refuses a patch that moves a file out of .gjc before it writes the destination", async () => {
+		const { root } = await tempRoot();
+		const source = path.join(root, ".gjc", "notes.txt");
+		await fs.mkdir(path.dirname(source), { recursive: true });
+		await fs.writeFile(source, "line\n");
+		const session = {
+			cwd: root,
+			hasUI: false,
+			enableLsp: false,
+			filesystemRoot: root,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			getArtifactsDir: () => null,
+			getSessionId: () => null,
+			getPlanModeState: () => undefined,
+			settings: Settings.isolated({ "edit.mode": "patch" }),
+		} as unknown as ToolSession;
+		const tool = new EditTool(session, "patch");
+		await expect(
+			runWithWorkspaceConfine(WorkspaceConfinement.forRoot(root), () =>
+				tool.execute("move-out-of-gjc", {
+					path: ".gjc/notes.txt",
+					edits: [{ op: "update", rename: "copy.txt", diff: "@@\n-line\n+moved" }],
+				}),
+			),
+		).rejects.toThrow("cannot modify .gjc");
+		expect(await fs.exists(path.join(root, "copy.txt"))).toBe(false);
+		expect(await fs.readFile(source, "utf8")).toBe("line\n");
 	});
 
 	it.skipIf(process.platform !== "darwin")("keeps an ast_edit apply in the walk worker out of .gjc", async () => {

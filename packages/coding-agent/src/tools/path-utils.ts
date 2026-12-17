@@ -192,6 +192,16 @@ export async function writeFileTextInsideActiveWorkspace(absolutePath: string, c
 	await confinement.writeFile(absolutePath, content);
 }
 
+/**
+ * Refuse, before anything is written, a path a confined session may not change: one
+ * that escapes the root, or lies in `.gjc` or names `bunfig.toml`. `followFinal` false
+ * checks the name itself (a delete or a move's source), true the file it resolves to (a
+ * write). An ordinary session admits everything here.
+ */
+export async function assertWritableInsideActiveWorkspace(absolutePath: string, followFinal: boolean): Promise<void> {
+	await activeConfinement.getStore()?.assertWritable(absolutePath, followFinal);
+}
+
 /** Remove a file; confined sessions unlink through the pinned walk. */
 export async function unlinkInsideActiveWorkspace(absolutePath: string): Promise<void> {
 	const confinement = activeConfinement.getStore();
