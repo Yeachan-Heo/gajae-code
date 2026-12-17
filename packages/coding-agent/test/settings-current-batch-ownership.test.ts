@@ -1,4 +1,5 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
+import * as fsSync from "node:fs";
 import * as path from "node:path";
 import { TempDir } from "@gajae-code/utils";
 import { YAML } from "bun";
@@ -172,6 +173,74 @@ describe("current-value atomic batch local ownership", () => {
 			}
 		});
 	}
+
+	it("flushes dirty settings after deferred save admission is rejected with EAGAIN", async () => {
+		const temp = TempDir.createSync("@gjc-deferred-admission-");
+		const agentDir = path.join(temp.path(), "agent");
+		fsSync.mkdirSync(agentDir, { recursive: true });
+		const realTarget = path.join(temp.path(), "real-config.yml");
+		const linkPath = path.join(agentDir, "config.yml");
+		fsSync.writeFileSync(realTarget, "temperature: 0.2\n");
+		fsSync.symlinkSync(realTarget, linkPath);
+		const settings = await Settings.loadForScope({ cwd: temp.path(), agentDir });
+		const realpathSync = fsSync.realpathSync;
+		let rejectAdmission = true;
+		let linkCalls = 0;
+		const spy = vi.spyOn(fsSync, "realpathSync").mockImplementation(((target: fsSync.PathLike, options?: never) => {
+			if (rejectAdmission && String(target) === linkPath) {
+				linkCalls++;
+				return path.join(agentDir, "unconfirmed.tmp");
+			}
+			return realpathSync(target, options);
+		}) as typeof fsSync.realpathSync);
+		try {
+			settings.set("temperature", 0.6);
+			const deadline = Date.now() + 2_000;
+			while (linkCalls < 256 && Date.now() < deadline) await Bun.sleep(5);
+			expect(linkCalls).toBeGreaterThanOrEqual(256);
+			rejectAdmission = false;
+			await settings.flush();
+			expect(YAML.parse(await Bun.file(realTarget).text())).toMatchObject({ temperature: 0.6 });
+			expect(settings.get("temperature")).toBe(0.6);
+		} finally {
+			spy.mockRestore();
+			await settings.close();
+			temp.removeSync();
+		}
+	});
+
+	it("publishes an atomic batch after failure-refresh admission is rejected with EAGAIN", async () => {
+		const temp = TempDir.createSync("@gjc-refresh-admission-");
+		const agentDir = path.join(temp.path(), "agent");
+		fsSync.mkdirSync(agentDir, { recursive: true });
+		const realTarget = path.join(temp.path(), "real-config.yml");
+		const linkPath = path.join(agentDir, "config.yml");
+		fsSync.writeFileSync(realTarget, "temperature: 0.2\n");
+		fsSync.symlinkSync(realTarget, linkPath);
+		const settings = await Settings.loadForScope({ cwd: temp.path(), agentDir });
+		const realpathSync = fsSync.realpathSync;
+		const unconfirmed = path.join(agentDir, "unconfirmed.tmp");
+		let linkCalls = 0;
+		const spy = vi.spyOn(fsSync, "realpathSync").mockImplementation(((target: fsSync.PathLike, options?: never) => {
+			if (String(target) === linkPath) {
+				linkCalls++;
+				// Admission 1 is the commit; calls 2-129 cover the 128-attempt failure-refresh admission.
+				if (linkCalls >= 2 && linkCalls <= 129) return unconfirmed;
+			}
+			return realpathSync(target, options);
+		}) as typeof fsSync.realpathSync);
+		try {
+			const receipt = await settings.commitAtomicBatch([{ path: "temperature", op: "set", value: 0.8 }]);
+			expect(receipt.revisions).toHaveLength(1);
+			expect(settings.get("temperature")).toBe(0.8);
+			expect(YAML.parse(await Bun.file(realTarget).text())).toMatchObject({ temperature: 0.8 });
+		} finally {
+			spy.mockRestore();
+			await settings.close();
+			temp.removeSync();
+		}
+	});
+
 	it("preserves literal model role names through ordinary flush and disk reload", async () => {
 		const temp = TempDir.createSync("@gjc-literal-roles-reload-");
 		const scope = { cwd: temp.path(), agentDir: path.join(temp.path(), "agent") };

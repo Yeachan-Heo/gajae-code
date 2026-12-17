@@ -6635,6 +6635,13 @@ export class Settings implements NotificationSettingsReader {
 		const save = completion.promise
 			.then(() => undefined)
 			.catch(async error => {
+				if (this.#pendingSaveSlot === slot) {
+					if (this.#saveTimer) {
+						clearTimeout(this.#saveTimer);
+						this.#saveTimer = undefined;
+					}
+					this.#pendingSaveSlot = undefined;
+				}
 				logger.warn("Settings: background save failed", { error: String(error) });
 				for (const patch of captured) {
 					const key = settingsPatchStorageKey(patch);
@@ -6840,7 +6847,7 @@ export class Settings implements NotificationSettingsReader {
 
 	#reserveAtomicFailureRefresh(commit: Promise<unknown>): Promise<void> {
 		if (!this.#persist || !this.#configPath) return Promise.resolve();
-		return enqueueAtomicYamlOperation(this.#configPath, async canonicalPath => {
+		const admission = enqueueAtomicYamlOperation(this.#configPath, async canonicalPath => {
 			try {
 				await commit;
 				return;
@@ -6853,6 +6860,11 @@ export class Settings implements NotificationSettingsReader {
 			} catch (refreshError) {
 				logger.warn("Settings: refresh after atomic batch failure failed", { error: String(refreshError) });
 			}
+		});
+		return admission.catch(error => {
+			// Refresh is diagnostic-only; an admission failure must not veto
+			// publication after a durable commit or replace the commit error.
+			logger.warn("Settings: refresh after atomic batch could not be scheduled", { error: String(error) });
 		});
 	}
 	async #refreshDurableSettingsUnderQueue(canonicalPath: string): Promise<void> {

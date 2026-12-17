@@ -8,7 +8,7 @@ const DEBOUNCE_MAX_MS = 300;
 const WATCH_RECOVERY_INITIAL_MS = 100;
 const WATCH_RECOVERY_MAX_MS = 5_000;
 const APPLY_RETRY_DELAYS_MS = [100, 400] as const;
-const TRANSIENT_APPLY_FAILURE_CODES = new Set(["EAGAIN", "EBUSY", "EINTR", "ETIMEDOUT", "ECONNRESET", "EAI_AGAIN"]);
+const TRANSIENT_FAILURE_CODES = new Set(["EAGAIN", "EBUSY", "EINTR", "ETIMEDOUT", "ECONNRESET", "EAI_AGAIN"]);
 
 export interface ConfigHotReloadPaths {
 	readonly configPath: string;
@@ -70,6 +70,8 @@ interface Binding {
 	watchTargets: Set<string>;
 	applyRetryTimer: NodeJS.Timeout | undefined;
 	applyRetryCandidate: ConfigHotReloadCandidate | undefined;
+	validateRetryTimer: NodeJS.Timeout | undefined;
+	validateRetryCandidate: ConfigHotReloadCandidate | undefined;
 	initializing: boolean;
 	baselineIdentity: string | undefined;
 	initialReadFailed: boolean;
@@ -99,10 +101,17 @@ function missingFile(error: unknown): boolean {
 	return error.code === "ENOENT" || error.code === "ENOTDIR";
 }
 
-function transientApplyFailure(error: unknown): boolean {
-	if (error && typeof error === "object" && "retryable" in error && error.retryable === true) return true;
-	const code = failureCode(error);
-	return code !== undefined && TRANSIENT_APPLY_FAILURE_CODES.has(code);
+export function isTransientConfigReloadFailure(error: unknown): boolean {
+	let current: unknown = error;
+	const seen = new Set<unknown>();
+	for (let depth = 0; depth < 8 && current && typeof current === "object" && !seen.has(current); depth++) {
+		seen.add(current);
+		if ("retryable" in current && current.retryable === true) return true;
+		const code = failureCode(current);
+		if (code !== undefined && TRANSIENT_FAILURE_CODES.has(code)) return true;
+		current = "cause" in current ? current.cause : undefined;
+	}
+	return false;
 }
 
 function identityFor(filePath: string, text: string | null): string {
@@ -273,6 +282,8 @@ export class ConfigHotReloadWatcher {
 			watchTargets: new Set([paths.configPath, paths.modelsPath]),
 			applyRetryTimer: undefined,
 			applyRetryCandidate: undefined,
+			validateRetryTimer: undefined,
+			validateRetryCandidate: undefined,
 			initializing: true,
 			baselineIdentity: undefined,
 			initialReadFailed: false,
@@ -330,6 +341,7 @@ export class ConfigHotReloadWatcher {
 		if (binding.watcherRecoveryTimer) clearTimeout(binding.watcherRecoveryTimer);
 		binding.watcherRecoveryTimer = undefined;
 		this.#cancelApplyRetry(binding);
+		this.#cancelValidationRetry(binding);
 		for (const watcher of binding.watchers.values()) watcher.close();
 		binding.watchers.clear();
 		binding.watcherIdentities.clear();
@@ -521,6 +533,12 @@ export class ConfigHotReloadWatcher {
 		binding.applyRetryCandidate = undefined;
 	}
 
+	#cancelValidationRetry(binding: Binding): void {
+		if (binding.validateRetryTimer) clearTimeout(binding.validateRetryTimer);
+		binding.validateRetryTimer = undefined;
+		binding.validateRetryCandidate = undefined;
+	}
+
 	#matchesWatchedPath(binding: Binding, directory: string, filename: string): boolean {
 		for (const filePath of binding.watchTargets) {
 			if (nextPathComponent(directory, filePath) === filename) return true;
@@ -579,6 +597,9 @@ export class ConfigHotReloadWatcher {
 				if (binding.applyRetryCandidate && candidateIdentity(binding.applyRetryCandidate) !== identity) {
 					this.#cancelApplyRetry(binding);
 				}
+				if (binding.validateRetryCandidate && candidateIdentity(binding.validateRetryCandidate) !== identity) {
+					this.#cancelValidationRetry(binding);
+				}
 				const recoveringInitialRead = binding.baselineIdentity === undefined && binding.initialReadFailed;
 				if (binding.baselineIdentity === undefined) {
 					binding.baselineIdentity = identity;
@@ -595,7 +616,7 @@ export class ConfigHotReloadWatcher {
 		}
 	}
 
-	#validateCandidate(binding: Binding, candidate: ConfigHotReloadCandidate): void {
+	#validateCandidate(binding: Binding, candidate: ConfigHotReloadCandidate, validateAttempt = 0): void {
 		const resource = pathsIdentity(binding.paths);
 		void Promise.resolve()
 			.then(() => {
@@ -604,12 +625,73 @@ export class ConfigHotReloadWatcher {
 			})
 			.then(() => {
 				if (!this.#isCurrent(binding)) return;
+				if (binding.validateRetryCandidate === candidate) this.#cancelValidationRetry(binding);
 				this.#clearErrors("validate", resource);
 				this.#queueCandidate(binding, candidate);
 			})
 			.catch(error => {
-				if (this.#isCurrent(binding)) this.#report("validate", error, resource);
+				if (!this.#isCurrent(binding)) return;
+				this.#report("validate", error, resource);
+				if (isTransientConfigReloadFailure(error)) {
+					this.#scheduleValidationRetry(binding, candidate, validateAttempt);
+				}
 			});
+	}
+
+	#scheduleValidationRetry(binding: Binding, candidate: ConfigHotReloadCandidate, validateAttempt: number): void {
+		const delay = APPLY_RETRY_DELAYS_MS[validateAttempt];
+		if (
+			delay === undefined ||
+			!this.#isCurrent(binding) ||
+			binding.baselineIdentity !== candidateIdentity(candidate) ||
+			this.#highestQueuedRevision > candidate.revision
+		) {
+			return;
+		}
+		this.#cancelValidationRetry(binding);
+		binding.validateRetryCandidate = candidate;
+		binding.validateRetryTimer = setTimeout(() => {
+			binding.validateRetryTimer = undefined;
+			void this.#queueValidationRetry(binding, candidate, validateAttempt + 1);
+		}, delay);
+		binding.validateRetryTimer.unref?.();
+	}
+
+	async #queueValidationRetry(
+		binding: Binding,
+		candidate: ConfigHotReloadCandidate,
+		validateAttempt: number,
+	): Promise<void> {
+		if (
+			!this.#isCurrent(binding) ||
+			binding.validateRetryCandidate !== candidate ||
+			binding.baselineIdentity !== candidateIdentity(candidate) ||
+			this.#highestQueuedRevision > candidate.revision
+		) {
+			this.#cancelValidationRetry(binding);
+			return;
+		}
+		let sources: FileSources;
+		try {
+			sources = await this.#readSources(binding);
+		} catch {
+			this.#cancelValidationRetry(binding);
+			if (this.#isCurrent(binding)) this.#scheduleScan(binding);
+			return;
+		}
+		if (
+			!this.#isCurrent(binding) ||
+			binding.validateRetryCandidate !== candidate ||
+			binding.baselineIdentity !== candidateIdentity(candidate) ||
+			pairIdentity(sources) !== candidateIdentity(candidate) ||
+			this.#highestQueuedRevision > candidate.revision
+		) {
+			this.#cancelValidationRetry(binding);
+			if (this.#isCurrent(binding)) this.#scheduleScan(binding);
+			return;
+		}
+		this.#cancelValidationRetry(binding);
+		this.#validateCandidate(binding, candidate, validateAttempt);
 	}
 
 	#queueCandidate(binding: Binding, candidate: ConfigHotReloadCandidate): void {
@@ -647,7 +729,7 @@ export class ConfigHotReloadWatcher {
 			.catch(error => {
 				if (!running.controller.signal.aborted && this.#isCurrent(running.binding)) {
 					this.#report("apply", error, pathsIdentity(running.binding.paths));
-					if (transientApplyFailure(error)) this.#scheduleApplyRetry(running);
+					if (isTransientConfigReloadFailure(error)) this.#scheduleApplyRetry(running);
 				}
 			})
 			.finally(() => {

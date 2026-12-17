@@ -445,6 +445,38 @@ describe("configuration hot reload watcher", () => {
 		expect(first.revision).toBeLessThan(latest.revision);
 	});
 
+	test("retries a transient validation failure for the unchanged snapshot", async () => {
+		const directory = await temporaryDirectory();
+		const paths = await configPaths(path.join(directory, "config"));
+		const validationAttempts: ConfigHotReloadCandidate[] = [];
+		const applied: ConfigHotReloadCandidate[] = [];
+		const errors: ConfigHotReloadError[] = [];
+		const watcher = createWatcher(
+			candidate => {
+				applied.push(candidate);
+			},
+			error => {
+				errors.push(error);
+			},
+			candidate => {
+				validationAttempts.push(candidate);
+				if (validationAttempts.length === 1) {
+					throw Object.assign(new Error("temporary validation contention"), { code: "EAGAIN" });
+				}
+			},
+		);
+		await watcher.start(paths);
+
+		await atomicReplace(paths.configPath, "config: transient-validation-recovered\n");
+		const appliedCandidate = await waitFor(() => applied[0]);
+		expect(appliedCandidate.config.text).toBe("config: transient-validation-recovered\n");
+		expect(validationAttempts).toHaveLength(2);
+		expect(validationAttempts[1]).toBe(validationAttempts[0]);
+		await Bun.sleep(550);
+		expect(validationAttempts).toHaveLength(2);
+		expect(errors.map(error => error.operation)).toEqual(["validate"]);
+	});
+
 	test("retries a transient apply failure for the unchanged snapshot", async () => {
 		const directory = await temporaryDirectory();
 		const paths = await configPaths(path.join(directory, "config"));
