@@ -426,7 +426,7 @@ it("the parent discovery budget covers child-fence contention plus a full startu
 	}
 }, 60_000);
 
-it("the parent budget composes stale retirement, child-fence contention, and startup", async () => {
+it("the parent budget composes retirement-fence contention, stale retirement, and startup", async () => {
 	const dir = await temp();
 	const ready = path.join(dir, "expiring-stale.ready");
 	const retirementRequested = path.join(dir, "stale-retirement.requested");
@@ -458,12 +458,15 @@ it("the parent budget composes stale retirement, child-fence contention, and sta
 				},
 			},
 		);
+		// Stale retirement runs under the startup fence (#8469): it waits for this holder and
+		// cannot have signalled the stale worker yet.
+		await waitForFile(path.join(signalDir, "retirement-fence-contended"));
+		expect(await fs.exists(retirementRequested)).toBe(false);
+		unblock.resolve();
+		await holder;
 		await waitForFile(retirementRequested);
 		await fs.writeFile(retirementRelease, "release");
 		await waitForFile(path.join(signalDir, "retirement-finished"));
-		await waitForFile(path.join(signalDir, "fence-contended"));
-		unblock.resolve();
-		await holder;
 		await waitForFile(path.join(signalDir, "fence-acquired"));
 		await waitForFile(path.join(signalDir, "startup-gate-waiting"));
 		await fs.writeFile(startupGate, "release");
