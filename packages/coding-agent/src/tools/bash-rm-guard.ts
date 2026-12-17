@@ -1950,9 +1950,52 @@ function checkGlob(operand: Expansion, cwd: string, state: State, ctx: Context):
 	return undefined;
 }
 
+function directMountOverridesCygdrivePrefix(parts: string[], ctx: Context, consumed: number): boolean {
+	for (const mount of ctx.posixMounts?.directMounts ?? []) {
+		const segments = posixSegments(mount.mount);
+		if (segments.length >= consumed && matchesSegments(parts, 0, segments)) return true;
+	}
+	return false;
+}
+
+/**
+ * Cygwin's active `mount -c` cygdrive prefix is shared runtime state that need
+ * not appear in fstab. Without a verified runtime prefix, a path under any
+ * standard POSIX root can be redirected to a drive root, so reject paths that
+ * could map to a protected target under any prefix boundary.
+ */
+function activeCygdrivePrefixProblem(target: string, ctx: Context): string | undefined {
+	if (!ctx.windows || !/^\/(?!\/)/u.test(target)) return undefined;
+	const parts = target
+		.slice(1)
+		.split("/")
+		.filter(part => part !== "" && part !== ".");
+	for (let prefixLength = 0; prefixLength < parts.length; prefixLength += 1) {
+		const drive = parts[prefixLength];
+		if (!drive || !/^[A-Za-z]$/u.test(drive)) continue;
+		const consumed = prefixLength + 1;
+		if (directMountOverridesCygdrivePrefix(parts, ctx, consumed)) continue;
+		const rest = parts.slice(prefixLength + 1);
+		const globIndex = rest.findIndex(part => /[*?[]/u.test(part));
+		if (globIndex !== -1) {
+			const baseParts = rest.slice(0, globIndex);
+			const base = ctx.pathApi.resolve(`${drive.toUpperCase()}:\\${baseParts.join("\\")}`);
+			const hit = protectedHit(base, ctx);
+			if (hit) return `the active POSIX drive prefix may redirect it to ${hit}`;
+			continue;
+		}
+		const host = ctx.pathApi.resolve(`${drive.toUpperCase()}:\\${rest.join("\\")}`);
+		const hit = protectedHit(host, ctx);
+		if (hit) return `the active POSIX drive prefix may redirect it to ${hit}`;
+	}
+	return undefined;
+}
+
 function checkOperand(operand: Expansion, state: State, ctx: Context): string | undefined {
 	if (ctx.linksMayChange) return "a preceding link operation may redirect the deletion";
 	if (operand.text === undefined) return "its target cannot be worked out before the command runs";
+	const prefixProblem = activeCygdrivePrefixProblem(operand.text, ctx);
+	if (prefixProblem) return prefixProblem;
 	const resolved = resolveWindowsPosixTarget(operand.text, ctx);
 	if ("problem" in resolved) return resolved.problem;
 	const text = resolved.host;
@@ -2035,6 +2078,18 @@ function resolveExecutableIdentity(program: string, state: State, ctx: Context):
 		try {
 			const stat = fs.statSync(candidate);
 			if (!stat.isFile()) continue;
+			if (!ctx.windows) {
+				try {
+					fs.accessSync(candidate, fs.constants.X_OK);
+				} catch (error) {
+					const code = (error as NodeJS.ErrnoException).code;
+					if (code === "ENOENT" || code === "ENOTDIR" || code === "EACCES" || code === "EPERM") {
+						// Match the shell's PATH lookup: skip non-executable candidates.
+						continue;
+					}
+					return { base: lexical, pathQualified, unresolved: true };
+				}
+			}
 			const real = fs.realpathSync(candidate);
 			const resolvedBase = executable(real, ctx);
 			// BusyBox exposes applets as symlinks to the busybox binary. Bash runs
@@ -2090,15 +2145,22 @@ function shortOptionTransition(state: number, char: string): number | undefined 
 }
 
 /** Whether any filename matching `pattern` can be a short recursive rm option. */
-function globCanMatchShortRecursiveOption(pattern: string, ctx: Context): boolean {
-	const representatives = ["-", "r", "R", "a"];
+function globCanMatchShortRecursiveOption(pattern: string, ctx: Context, ignoreCase: boolean): boolean {
+	const representativeClasses = ["-", "r", "R", "a"];
+	const otherCandidate = (() => {
+		for (let code = 32; code < 127; code += 1) {
+			const char = String.fromCharCode(code);
+			if (!"-rR".includes(char)) return char;
+		}
+		return "a";
+	})();
 	const starClosure = (initial: Set<number>): Set<number> => {
 		const reachable = new Set(initial);
 		let changed = true;
 		while (changed) {
 			changed = false;
 			for (const state of [...reachable]) {
-				for (const representative of representatives) {
+				for (const representative of representativeClasses) {
 					const next = shortOptionTransition(state, representative);
 					if (next !== undefined && !reachable.has(next)) {
 						reachable.add(next);
@@ -2115,11 +2177,24 @@ function globCanMatchShortRecursiveOption(pattern: string, ctx: Context): boolea
 			states = starClosure(states);
 		} else {
 			const nextStates = new Set<number>();
-			const matcher = globToRegExp(token, ctx, false);
+			const matcher = globToRegExp(token, ctx, ignoreCase);
+			const matchedCharacters: string[] = [];
+			if (matcher.test("-")) matchedCharacters.push("-");
+			if (matcher.test("r")) matchedCharacters.push("r");
+			if (matcher.test("R")) matchedCharacters.push("R");
+			let matchesOther = false;
+			for (let code = 32; code < 127; code += 1) {
+				const char = String.fromCharCode(code);
+				if (char === "-" || char === "r" || char === "R") continue;
+				if (matcher.test(char)) {
+					matchesOther = true;
+					break;
+				}
+			}
+			if (matchesOther) matchedCharacters.push(otherCandidate);
 			for (const state of states) {
-				for (const representative of representatives) {
-					if (!matcher.test(representative)) continue;
-					const next = shortOptionTransition(state, representative);
+				for (const character of matchedCharacters) {
+					const next = shortOptionTransition(state, character);
 					if (next !== undefined) nextStates.add(next);
 				}
 			}
@@ -2130,18 +2205,17 @@ function globCanMatchShortRecursiveOption(pattern: string, ctx: Context): boolea
 	return states.has(2);
 }
 
-function expansionCouldBeRecursiveRmOption(expansion: Expansion, ctx: Context): boolean {
-	if (!expansion.globbed || expansion.text === undefined || !expansion.text.startsWith("-")) return false;
-	if (expansion.text.startsWith("--")) {
-		const matcher = globToRegExp(expansion.glob, ctx, false);
-		return RECURSIVE_LONG_OPTION_CANDIDATES.some(candidate => matcher.test(candidate));
-	}
-	return globCanMatchShortRecursiveOption(expansion.glob, ctx);
+function expansionCouldBeRecursiveRmOption(expansion: Expansion, state: State, ctx: Context): boolean {
+	if (!expansion.globbed || expansion.text === undefined) return false;
+	const ignoreCase = state.globOptions.nocaseglob;
+	const longMatcher = globToRegExp(expansion.glob, ctx, ignoreCase);
+	if (RECURSIVE_LONG_OPTION_CANDIDATES.some(candidate => longMatcher.test(candidate))) return true;
+	return globCanMatchShortRecursiveOption(expansion.glob, ctx, ignoreCase);
 }
 
-function expansionCouldBeFindDeletionAction(expansion: Expansion, ctx: Context): boolean {
-	if (!expansion.globbed || expansion.text === undefined || !expansion.text.startsWith("-")) return false;
-	const matcher = globToRegExp(expansion.glob, ctx, false);
+function expansionCouldBeFindDeletionAction(expansion: Expansion, state: State, ctx: Context): boolean {
+	if (!expansion.globbed || expansion.text === undefined) return false;
+	const matcher = globToRegExp(expansion.glob, ctx, state.globOptions.nocaseglob);
 	return FIND_DELETION_ACTION_WORDS.some(action => matcher.test(action));
 }
 
@@ -2152,8 +2226,8 @@ function argumentsMayRequestRecursiveDeletion(args: Word[], state: State, ctx: C
 		const expansion = expansions[0]!;
 		const text = expansion.text;
 		if (text === undefined) return true;
-		if (expansionCouldBeRecursiveRmOption(expansion, ctx)) return true;
-		if (expansionCouldBeFindDeletionAction(expansion, ctx)) return true;
+		if (expansionCouldBeRecursiveRmOption(expansion, state, ctx)) return true;
+		if (expansionCouldBeFindDeletionAction(expansion, state, ctx)) return true;
 		if (text === "-delete") return true;
 		if (text.startsWith("--") && text.length > 2 && "--recursive".startsWith(text)) return true;
 		if (text.startsWith("-") && !text.startsWith("--") && /[rR]/u.test(text.slice(1))) return true;
@@ -2319,17 +2393,22 @@ function rmOptionsEnded(expansions: Expansion[]): boolean {
 function recursiveRmOperands(args: Word[], state: State, ctx: Context): Expansion[] | undefined {
 	return recursiveRmOperandsFromExpansions(
 		args.flatMap(arg => expandWord(arg, state, ctx)),
+		state,
 		ctx,
 	);
 }
 
-function recursiveRmOperandsFromExpansions(expansions: Expansion[], ctx: Context): Expansion[] | undefined {
+function recursiveRmOperandsFromExpansions(
+	expansions: Expansion[],
+	state: State,
+	ctx: Context,
+): Expansion[] | undefined {
 	let recursive = false;
 	const operands: Expansion[] = [];
 	let optionsEnded = false;
 	for (const expansion of expansions) {
 		const text = expansion.text;
-		if (!optionsEnded && expansionCouldBeRecursiveRmOption(expansion, ctx)) return [unknown()];
+		if (!optionsEnded && expansionCouldBeRecursiveRmOption(expansion, state, ctx)) return [unknown()];
 		if (!optionsEnded && text === undefined) return [unknown()];
 		if (!optionsEnded && text === "--") optionsEnded = true;
 		else if (!optionsEnded && text?.startsWith("--") && text.length > 2) {
@@ -2349,7 +2428,7 @@ function findDeleteOperands(args: Word[], state: State, ctx: Context, depth = 0)
 	// Unknown argv can introduce an action or change the traversal roots.
 	if (texts.includes(undefined)) return [unknown()];
 	for (const options of expansions) {
-		if (expansionCouldBeFindDeletionAction(options[0]!, ctx)) return [unknown()];
+		if (expansionCouldBeFindDeletionAction(options[0]!, state, ctx)) return [unknown()];
 	}
 	let deletes = texts.includes("-delete");
 	const fixed: Expansion[] = [];
@@ -3673,6 +3752,141 @@ function checkSuInvocation(args: Word[], state: State, ctx: Context, depth: numb
 	return undefined;
 }
 
+const UNSHARE_SHORT_FLAGS = new Set(["C", "T", "c", "f", "i", "m", "n", "p", "r", "u", "U"]);
+const UNSHARE_SHORT_WITH_ARGUMENT = new Set(["G", "R", "S", "w"]);
+const UNSHARE_LONG_FLAGS = new Set([
+	"--fork",
+	"--map-root-user",
+	"--map-current-user",
+	"--map-auto",
+	"--keep-caps",
+	"--no-fork",
+	"--forward-signals",
+	"--help",
+	"--version",
+]);
+const UNSHARE_LONG_OPTIONAL_ARGUMENT = new Set([
+	"--mount",
+	"--uts",
+	"--ipc",
+	"--net",
+	"--pid",
+	"--user",
+	"--cgroup",
+	"--time",
+	"--mount-proc",
+	"--kill-child",
+]);
+const UNSHARE_LONG_WITH_ARGUMENT = new Set([
+	"--root",
+	"--wd",
+	"--setuid",
+	"--setgid",
+	"--setgroups",
+	"--propagation",
+	"--map-user",
+	"--map-group",
+	"--map-users",
+	"--map-groups",
+]);
+const NSENTER_SHORT_FLAGS = new Set(["C", "F", "T", "U", "a", "i", "m", "n", "p", "u", "V", "h"]);
+const NSENTER_SHORT_WITH_ARGUMENT = new Set(["G", "S", "t", "r", "w"]);
+const NSENTER_LONG_FLAGS = new Set([
+	"--mount",
+	"--uts",
+	"--ipc",
+	"--net",
+	"--pid",
+	"--user",
+	"--cgroup",
+	"--time",
+	"--all",
+	"--no-fork",
+	"--preserve-credentials",
+	"--help",
+	"--version",
+]);
+const NSENTER_LONG_WITH_ARGUMENT = new Set(["--target", "--setuid", "--setgid", "--root", "--wd", "--selinux-context"]);
+
+function checkNamespaceCommand(
+	base: string,
+	args: Word[],
+	simple: Simple,
+	state: State,
+	ctx: Context,
+	depth: number,
+): string | undefined {
+	const shortFlags = base === "unshare" ? UNSHARE_SHORT_FLAGS : NSENTER_SHORT_FLAGS;
+	const shortWithArgument = base === "unshare" ? UNSHARE_SHORT_WITH_ARGUMENT : NSENTER_SHORT_WITH_ARGUMENT;
+	const longFlags = base === "unshare" ? UNSHARE_LONG_FLAGS : NSENTER_LONG_FLAGS;
+	const longWithArgument = base === "unshare" ? UNSHARE_LONG_WITH_ARGUMENT : NSENTER_LONG_WITH_ARGUMENT;
+	const longOptionalArgument = base === "unshare" ? UNSHARE_LONG_OPTIONAL_ARGUMENT : new Set<string>();
+	let index = 0;
+	while (index < args.length) {
+		const option = textOf(args[index]!, state, ctx);
+		if (option === undefined) return refusal(`${base} options cannot be checked`);
+		if (option === "--") {
+			index += 1;
+			break;
+		}
+		if (!option.startsWith("-") || option === "-") break;
+		index += 1;
+		if (option.startsWith("--")) {
+			const equals = option.indexOf("=");
+			const name = equals === -1 ? option : option.slice(0, equals);
+			if (longFlags.has(name)) {
+				if (equals !== -1) return refusal(`${base} options cannot be checked`);
+				continue;
+			}
+			if (longOptionalArgument.has(name)) continue;
+			if (longWithArgument.has(name)) {
+				if (equals !== -1) {
+					if (option.slice(equals + 1) === "") return refusal(`${base} options cannot be checked`);
+					continue;
+				}
+				if (index >= args.length || textOf(args[index]!, state, ctx) === undefined) {
+					return refusal(`${base} options cannot be checked`);
+				}
+				index += 1;
+				continue;
+			}
+			return refusal(`${base} options cannot be checked`);
+		}
+		let parsed = false;
+		for (let pos = 1; pos < option.length; pos += 1) {
+			const flag = option[pos]!;
+			if (shortFlags.has(flag)) {
+				if (base === "unshare" && ["m", "u", "i", "n", "p", "U", "C", "T"].includes(flag)) {
+					// These options take an optional file argument when attached.
+					break;
+				}
+				continue;
+			}
+			if (!shortWithArgument.has(flag)) return refusal(`${base} options cannot be checked`);
+			const attached = option.slice(pos + 1);
+			if (attached === "") {
+				if (index >= args.length || textOf(args[index]!, state, ctx) === undefined) {
+					return refusal(`${base} options cannot be checked`);
+				}
+				index += 1;
+			}
+			parsed = true;
+			break;
+		}
+		if (parsed) continue;
+	}
+	if (index >= args.length) {
+		return refusal(`${base} without an explicit command runs a shell whose input cannot be checked`);
+	}
+	if (depth >= MAX_DEPTH) return refusal("the command is nested too deeply to check");
+	return checkSimple(
+		{ command: { ...simple.command, words: args.slice(index) }, previous: simple.previous },
+		state,
+		ctx,
+		depth + 1,
+	);
+}
+
 function checkSimple(simple: Simple, state: State, ctx: Context, depth: number): string | undefined {
 	const unwrapped = unwrapWords(simple.command.words, state, ctx);
 	if (unwrapped.error) return refusal(unwrapped.error);
@@ -3737,7 +3951,9 @@ function checkUnwrappedSimple(
 	const identity = resolveExecutableIdentity(program, state, ctx);
 	const base = identity.base;
 	const knownDispatch =
-		["rm", "find", "xargs", "eval", "trap", "su"].includes(base) || SHELLS.has(base) || WRAPPERS.has(base);
+		["rm", "find", "xargs", "eval", "trap", "su", "unshare", "nsenter"].includes(base) ||
+		SHELLS.has(base) ||
+		WRAPPERS.has(base);
 	if (!knownDispatch && unverifiedExecutableAlias(identity, args, state, ctx)) {
 		return refusal("the executable's identity cannot be established before checking recursive deletion");
 	}
@@ -3750,7 +3966,7 @@ function checkUnwrappedSimple(
 
 	// Prior shell variables, options and cwd are not part of preflight's input.
 	if (
-		["rm", "find", "xargs", "eval", "trap", "su"].includes(base) ||
+		["rm", "find", "xargs", "eval", "trap", "su", "unshare", "nsenter"].includes(base) ||
 		SHELLS.has(base) ||
 		name.parts.some(part => part.kind !== "text")
 	) {
@@ -3901,6 +4117,9 @@ function checkUnwrappedSimple(
 	if (base === "su") {
 		return checkSuInvocation(args, state, ctx, depth);
 	}
+	if (base === "unshare" || base === "nsenter") {
+		return checkNamespaceCommand(base, args, simple, state, ctx, depth);
+	}
 	if (base === "xargs") {
 		const parsed = parseXargsOptions(args, state, ctx);
 		if (parsed.error) return refusal(parsed.error);
@@ -3949,7 +4168,7 @@ function checkUnwrappedSimple(
 			if (innerBase === "rm") {
 				const fixed = innerArgs.flatMap(arg => expandWord(arg, state, ctx));
 				const checkRm = (expansions: Expansion[]) => {
-					const operands = recursiveRmOperandsFromExpansions(expansions, ctx);
+					const operands = recursiveRmOperandsFromExpansions(expansions, state, ctx);
 					if (!operands) return undefined;
 					const runtimeCheck = checkWindowsRuntimeForOperands(inner, operands, runtimeState, ctx);
 					return runtimeCheck.problem
@@ -4013,12 +4232,12 @@ function checkUnwrappedSimple(
 			const fixed = innerArgs.flatMap(arg => expandWord(arg, state, ctx));
 			const input = stdinWords(simple, state, ctx);
 			if (!input) {
-				if (recursiveRmOperandsFromExpansions(fixed, ctx) || !rmOptionsEnded(fixed)) {
+				if (recursiveRmOperandsFromExpansions(fixed, state, ctx) || !rmOptionsEnded(fixed)) {
 					return refusal("its targets come from input that cannot be checked before the command runs");
 				}
 				return undefined;
 			}
-			const operands = recursiveRmOperandsFromExpansions([...fixed, ...input], ctx);
+			const operands = recursiveRmOperandsFromExpansions([...fixed, ...input], state, ctx);
 			if (!operands) return undefined;
 			const runtimeCheck = checkWindowsRuntimeForOperands(inner, operands, runtimeState, ctx);
 			return runtimeCheck.problem

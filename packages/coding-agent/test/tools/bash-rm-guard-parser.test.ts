@@ -1290,4 +1290,67 @@ describe("recursive deletion preflight (parser only)", () => {
 			expect(checkRecursiveDeletion(command, options).block).toBe(false);
 		}
 	});
+
+	it("classifies glob-generated destructive options and actions", () => {
+		for (const command of [
+			"rm [-]rf /home/agent",
+			"rm --[r]ecursive /home/agent",
+			"shopt -s nocaseglob; rm --[R]ecursive /home/agent",
+			"find /home/agent [-]delete",
+			"shopt -s nocaseglob; find /home/agent [-]DELETE",
+		]) {
+			expect(checkRecursiveDeletion(command, options).block).toBe(true);
+		}
+		expect(checkRecursiveDeletion("rm -rf /tmp/build-output", options).block).toBe(false);
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"continues PATH lookup past a non-executable decoy when classifying rm",
+		async () => {
+			const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "guard-decoy-"));
+			try {
+				const decoyDir = path.join(root, "decoy");
+				await fs.promises.mkdir(decoyDir);
+				const innocent = path.join(decoyDir, "innocent");
+				await fs.promises.writeFile(innocent, "not executable");
+				await fs.promises.chmod(innocent, 0o644);
+				await fs.promises.symlink(innocent, path.join(decoyDir, "rm"));
+				const local = {
+					...options,
+					env: { HOME: home, PATH: `${decoyDir}:/usr/bin:/bin` },
+				};
+				expect(checkRecursiveDeletion("rm -rf /home/agent", local).block).toBe(true);
+				expect(checkRecursiveDeletion("rm -rf /tmp/build-output", local).block).toBe(false);
+			} finally {
+				await fs.promises.rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it("checks commands launched through mount namespaces", () => {
+		for (const command of [
+			`unshare -Urnm sh -c 'mkdir -p /tmp/gjc-alias && mount --bind "$HOME" /tmp/gjc-alias && rm -rf /tmp/gjc-alias'`,
+			"unshare -Urnm rm -rf /home/agent",
+			"unshare --map-user root sh -c 'rm -rf /home/agent'",
+			"nsenter -t 1 -m sh -c 'rm -rf /home/agent'",
+		]) {
+			expect(checkRecursiveDeletion(command, options).block).toBe(true);
+		}
+		expect(checkRecursiveDeletion("unshare -Urnm true", options).block).toBe(false);
+	});
+
+	it("fails closed when an active Cygwin drive prefix could alias a protected path", () => {
+		const windows = {
+			platform: "win32" as const,
+			shell: "C:\\cygwin64\\bin\\bash.exe",
+			home: "C:/Users/Alice",
+			cwd: "C:/work",
+			sessionRoot: "C:/work/repo",
+			env: { HOME: "C:/Users/Alice", PATH: "C:\\cygwin64\\bin" },
+		};
+		for (const command of ["rm -rf /home/c/Users/Alice", "find /home/c/Users/Alice -delete"]) {
+			expect(checkRecursiveDeletion(command, windows).block).toBe(true);
+		}
+		expect(checkRecursiveDeletion("rm -rf /tmp/build-output", windows).block).toBe(false);
+	});
 });
