@@ -4,6 +4,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { withFileLock } from "../src/config/file-lock";
+import { ensureLaunchWorktree } from "../src/gjc-runtime/launch-worktree";
 import {
 	awaitSpawnHostRegistration,
 	Broker,
@@ -567,6 +568,34 @@ describe("SpawnAuthorityStore", () => {
 				workspace: { cwd: "/workspace/legacy-child", worktreeRoot: null },
 			},
 		});
+	});
+
+	it("reserves a worktree target across pending claims until the host is indexed or the claim closes", async () => {
+		const agentDir = await temp();
+		const store = new SpawnAuthorityStore(agentDir, identityKey);
+		await store.open();
+		const intent = {
+			version: 1 as const,
+			repoRoot: "/workspace/repo",
+			worktreePath: "/workspace/repo/.worktrees/shared",
+			detached: false,
+			baseRef: "HEAD",
+			branchName: "shared",
+			existedBefore: true,
+			branchExistedBefore: true,
+			ownershipProof: "shared-worktree-ownership-proof",
+		};
+		const first = await store.claimOrJoin("first", bindingMac, bindingMac, "parent-session", intent);
+		if (first.kind !== "owner") throw new Error("expected first owner");
+		const competing = await store.claimOrJoin("second", bindingMac, bindingMac, "parent-session", intent);
+		expect(competing).toMatchObject({ kind: "worktree_in_use" });
+		await store.persistTransition("first", {
+			claimId: first.claim.claimId,
+			from: "prepared",
+			to: "closed",
+		});
+		const retried = await store.claimOrJoin("third", bindingMac, bindingMac, "parent-session", intent);
+		expect(retried.kind).toBe("owner");
 	});
 });
 
@@ -2696,7 +2725,8 @@ describe("Broker spawn flow driver", () => {
 		};
 		git("init", "-q", "-b", "main");
 		await Bun.write(path.join(repoRoot, "README.md"), "fixture\n");
-		git("add", "README.md");
+		await Bun.write(path.join(repoRoot, ".gitignore"), "/.worktrees/\n");
+		git("add", ".gitignore", "README.md");
 		git("commit", "-q", "-m", "init");
 		const baseRef = git("rev-parse", "HEAD");
 		const branchName = "task-crash";
@@ -2713,11 +2743,20 @@ describe("Broker spawn flow driver", () => {
 			branchName,
 			existedBefore: false,
 			branchExistedBefore: false,
+			ownershipProof: "worktree-crash-ownership-proof",
 		};
 		const owner = await store.claimOrJoin("worktree-crash", bindingMac, bindingMac, "parent-session", intent);
 		if (owner.kind !== "owner") throw new Error("expected owner");
 		expect(owner.claim.worktree).toEqual(intent);
-		git("worktree", "add", "-q", "-b", branchName, worktreePath, baseRef);
+		ensureLaunchWorktree({
+			enabled: true,
+			repoRoot: path.resolve(repoRoot),
+			worktreePath: path.resolve(worktreePath),
+			detached: false,
+			baseRef,
+			branchName,
+			ownershipProof: intent.ownershipProof,
+		});
 		expect(await fs.stat(worktreePath)).toBeTruthy();
 		const broker = new Broker({
 			agentDir,
@@ -2748,6 +2787,86 @@ describe("Broker spawn flow driver", () => {
 				cwd: repoRoot,
 			});
 			expect(branch.exitCode).not.toBe(0);
+		} finally {
+			await broker.stop();
+		}
+	});
+
+	it("leaves a matching worktree created by another owner untouched during prepared recovery", async () => {
+		const agentDir = await temp();
+		const repoRoot = await temp();
+		const git = (...args: string[]): string => {
+			const result = Bun.spawnSync(["git", ...args], {
+				cwd: repoRoot,
+				env: {
+					...process.env,
+					GIT_CONFIG_NOSYSTEM: "1",
+					GIT_AUTHOR_NAME: "Test",
+					GIT_AUTHOR_EMAIL: "test@example.invalid",
+					GIT_COMMITTER_NAME: "Test",
+					GIT_COMMITTER_EMAIL: "test@example.invalid",
+				},
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr.toString()}`);
+			return result.stdout.toString().trim();
+		};
+		git("init", "-q", "-b", "main");
+		await Bun.write(path.join(repoRoot, "README.md"), "fixture\n");
+		await Bun.write(path.join(repoRoot, ".gitignore"), "/.worktrees/\n");
+		git("add", ".gitignore", "README.md");
+		git("commit", "-q", "-m", "init");
+		const baseRef = git("rev-parse", "HEAD");
+		const branchName = "task-other-owner";
+		const worktreePath = path.join(repoRoot, ".worktrees", branchName);
+		const brokerKey = await getBrokerIdentityKey(agentDir);
+		const store = new SpawnAuthorityStore(agentDir, brokerKey);
+		await store.open();
+		const ownershipProof = "claim-that-did-not-create-it-proof";
+		const intent = {
+			version: 1 as const,
+			repoRoot: path.resolve(repoRoot),
+			worktreePath: path.resolve(worktreePath),
+			detached: false,
+			baseRef,
+			branchName,
+			existedBefore: false,
+			branchExistedBefore: false,
+			ownershipProof,
+		};
+		const owner = await store.claimOrJoin("worktree-other-owner", bindingMac, bindingMac, "parent-session", intent);
+		if (owner.kind !== "owner") throw new Error("expected owner");
+		git("worktree", "add", "-q", "-b", branchName, worktreePath, baseRef);
+		const broker = new Broker({
+			agentDir,
+			masterCapabilityVerifier: verifier,
+			spawnSubstrateProvider: {
+				launch: async () => ({
+					ok: false as const,
+					code: "substrate_unavailable" as const,
+					message: "no relaunch",
+				}),
+				verify: async () => "gone" as const,
+				resolveLifecycleOwner: resolveFakeLifecycleOwner,
+				close: async () => ({ ok: true }),
+			},
+			spawnPromptLayer: {
+				awaitRegistration: async () => ({ ok: false as const }),
+				dispatch: async () => ({ kind: "accepted" as const, commandId: "c", turnId: "t", acceptedAt: 1 }),
+				reconcile: async () => ({ status: "unknown" as const }),
+			},
+		});
+		await broker.start();
+		try {
+			const recovered = new SpawnAuthorityStore(agentDir, brokerKey);
+			await recovered.open();
+			expect(recovered.claim("worktree-other-owner")?.state).toBe("closed");
+			expect(await fs.stat(worktreePath)).toBeTruthy();
+			const branch = Bun.spawnSync(["git", "show-ref", "--verify", "--quiet", `refs/heads/${branchName}`], {
+				cwd: repoRoot,
+			});
+			expect(branch.exitCode).toBe(0);
 		} finally {
 			await broker.stop();
 		}

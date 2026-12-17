@@ -1552,6 +1552,50 @@ describe("connection-owned parent spawn admission", () => {
 		}
 	});
 
+	it("rejects a concurrent spawn reserving the same worktree before the first host is indexed", async () => {
+		const f = await fixture("supported", false, undefined, false, true);
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let prepared = 0;
+		setEnsureLaunchWorktreeForTest(undefined, async plan => {
+			prepared += 1;
+			started.resolve();
+			await release.promise;
+			await fs.mkdir(plan.worktreePath, { recursive: true });
+			return {
+				enabled: true as const,
+				cwd: plan.worktreePath,
+				created: true,
+				reused: false,
+				createdBranch: false,
+			};
+		});
+		try {
+			const first = f.owner.global(
+				"subsession.spawn",
+				{ task: "first shared worktree", cwd: f.cwd, worktree: { name: "shared-concurrent" } },
+				{ idempotencyKey: "worktree-shared-first" },
+			);
+			await started.promise;
+			await expect(
+				f.owner.global(
+					"subsession.spawn",
+					{ task: "second shared worktree", cwd: f.cwd, worktree: { name: "shared-concurrent" } },
+					{ idempotencyKey: "worktree-shared-second" },
+				),
+			).rejects.toMatchObject({ code: "worktree_in_use" });
+			expect(prepared).toBe(1);
+			release.resolve();
+			const response = (await first) as { ok: true; result: { sessionId: string } };
+			expect(response.ok).toBe(true);
+			expect(prepared).toBe(1);
+		} finally {
+			release.resolve();
+			setEnsureLaunchWorktreeForTest(undefined, undefined);
+			await f.dispose();
+		}
+	});
+
 	it("launches explicit named and detached worktrees, rejects occupancy and preserves files on cancellation", async () => {
 		const f = await fixture("supported", false, undefined, false, true);
 		try {
