@@ -177,6 +177,7 @@ import {
 	type ManagedBoundedAppendExpectation,
 	ManagedCommittedMutationError,
 	type ManagedDirectoryRoot,
+	ManagedReplaceError,
 	ManagedSessionDescendantStore,
 	type ManagedSessionSecurityPolicy,
 	ManagedTreeRemovalError,
@@ -2039,13 +2040,31 @@ function isPreWriteIdentityRefusal(error: unknown): boolean {
 /**
  * The native write gave up waiting for another writer's hold on the transcript, before writing
  * anything: `transcript_busy` from the Linux in-place write, or the exact replacement's
- * `destination_busy` (it renames nothing before its bounded lock wait) elsewhere. A retryable
- * refusal: it neither latches a persistence failure nor stops the writer.
+ * `destination_busy` elsewhere. Windows can also deny sharing before the first rename.
+ * A detached or retained path means we cannot assume nothing changed.
  */
 function isTranscriptBusy(error: unknown): boolean {
+	if (error instanceof ManagedReplaceError) {
+		// Only a refusal from the replacement itself can prove nothing was published. A receipt
+		// cleanup failure happens after the new transcript is durable, so the manager must latch it
+		// rather than retry later with its old expected identity.
+		if (error.stage !== "replacement") return false;
+		if (error.code === "sharing_violation") {
+			return (
+				error.detachedPath === undefined &&
+				error.retainedSuccessorPath === undefined &&
+				error.retainedPlaceholderPath === undefined &&
+				error.retainedUnknownPath === undefined
+			);
+		}
+	}
 	return (
 		error instanceof Error &&
-		(error.message === "transcript_busy" || error.message === "managed_replace_failed:destination_busy")
+		(error.message === "transcript_busy" ||
+			error.message === "managed_replace_failed:destination_busy" ||
+			// A refused pre-rename attempt whose staging copy could not be reclaimed yet: the next
+			// write retries that cleanup first, and no replacement was attempted.
+			error.message === "managed_replace_receipt_cleanup_pending:io_error")
 	);
 }
 
@@ -18986,7 +19005,10 @@ export class SessionManager {
 	}
 
 	/** Lists picker candidates within this manager's captured destination authority. */
-	async listForResumePickerReadOnly(): Promise<SessionInfo[]> {
+	async listForResumePickerReadOnly(scope: "current" | "all" = "current"): Promise<SessionInfo[]> {
+		if (this.destination.kind === "managed" && scope === "all") {
+			return await SessionManager.listAll(this.#storage, this.destination.securityContext.agentDir);
+		}
 		return this.destination.kind === "managed"
 			? await SessionManager.listManagedForResumePickerReadOnly(
 					this.cwd,
@@ -21686,8 +21708,12 @@ export class SessionManager {
 
 	getModelProfileOwnershipMarker(): ModelProfileOwnershipMarker | undefined {
 		let marker: ModelProfileOwnershipMarker | undefined;
-		for (const entry of this.getBranch()) {
-			if (entry.type !== "custom" || entry.customType !== MODEL_PROFILE_OWNERSHIP_ENTRY) continue;
+		const markers = this.#materializeBranch(
+			this.#leafId,
+			entry => entry.type === "custom" && entry.customType === MODEL_PROFILE_OWNERSHIP_ENTRY,
+		);
+		for (const entry of markers) {
+			if (entry.type !== "custom") continue;
 			const validated = validateModelProfileOwnershipMarker(entry.data);
 			if (!validated) throw new InvalidModelProfileOwnershipError();
 			marker = validated;
@@ -22042,7 +22068,7 @@ export class SessionManager {
 	 * Scans from root to current leaf for ttsr_injection entries.
 	 */
 	getInjectedTtsrRules(): string[] {
-		const path = this.getBranch();
+		const path = this.#materializeBranch(this.#leafId, entry => entry.type === "ttsr_injection");
 		const ruleNames = new Set<string>();
 		for (const entry of path) {
 			if (entry.type === "ttsr_injection") {
@@ -22751,16 +22777,22 @@ export class SessionManager {
 	getBranch(fromId?: string): SessionEntry[] {
 		this.#publicMaterializerCallCount++;
 		this.#getBranchMaterializerCallCount++;
+		return this.#materializeBranch(fromId ?? this.#leafId);
+	}
+
+	/** Resolve every ancestor for integrity, but load resident payloads only for matching entries. */
+	#materializeBranch(startId: string | null, include?: (entry: SessionEntry) => boolean): SessionEntry[] {
 		const cache = new Map<string, string>();
 		const stores = this.#residentBlobStores();
 		const path: SessionEntry[] = [];
 		const visited = new Set<string>();
-		const startId = fromId ?? this.#leafId;
 		let current = startId ? this.#resolveEntry(startId) : undefined;
 		while (current) {
 			if (visited.has(current.id)) break;
 			visited.add(current.id);
-			path.push(cloneSessionEntry(materializeResidentEntryForReadSync(current, stores, cache)));
+			if (!include || include(current)) {
+				path.push(cloneSessionEntry(materializeResidentEntryForReadSync(current, stores, cache)));
+			}
 			current = current.parentId ? this.#resolveEntry(current.parentId) : undefined;
 		}
 		path.reverse();
@@ -23173,25 +23205,16 @@ export class SessionManager {
 	}
 	#getTree(entries: readonly SessionEntry[]): SessionTreeNode[] {
 		const nodeMap = new Map<string, SessionTreeNode>();
-		const roots: SessionTreeNode[] = [];
+		const roots = new Set<SessionTreeNode>();
 
 		// Create nodes with resolved labels
 		for (const entry of entries) {
 			nodeMap.set(entry.id, { entry, children: [], label: this.#resolveLabelForRead(entry.id) });
 		}
 
-		const addRoot = (node: SessionTreeNode): void => {
-			if (!roots.includes(node)) {
-				roots.push(node);
-			}
-		};
-		const removeRoot = (node: SessionTreeNode): void => {
-			const index = roots.indexOf(node);
-			if (index !== -1) {
-				roots.splice(index, 1);
-			}
-		};
 		const wouldCreateChildCycle = (parent: SessionTreeNode, child: SessionTreeNode): boolean => {
+			// In append order the child has no descendants yet. Self-links are handled below.
+			if (child.children.length === 0) return false;
 			const stack: SessionTreeNode[] = [child];
 			const visited = new Set<SessionTreeNode>();
 			while (stack.length > 0) {
@@ -23203,7 +23226,7 @@ export class SessionManager {
 					continue;
 				}
 				visited.add(current);
-				stack.push(...current.children);
+				for (const descendant of current.children) stack.push(descendant);
 			}
 			return false;
 		};
@@ -23213,34 +23236,26 @@ export class SessionManager {
 		for (const entry of entries) {
 			const node = nodeMap.get(entry.id)!;
 			if (entry.parentId === null || entry.parentId === entry.id) {
-				addRoot(node);
+				roots.add(node);
 			} else {
 				const parent = nodeMap.get(entry.parentId);
 				if (parent && !wouldCreateChildCycle(parent, node)) {
 					parent.children.push(node);
-					removeRoot(node);
+					roots.delete(node);
 				} else {
 					// Orphan or cycle-closing edge - treat as root
-					addRoot(node);
+					roots.add(node);
 				}
 			}
 		}
 
-		// Sort children by timestamp (oldest first, newest at bottom)
-		// Use iterative approach to avoid stack overflow on deep trees
-		const stack: SessionTreeNode[] = [...roots];
-		const sorted = new Set<SessionTreeNode>();
-		while (stack.length > 0) {
-			const node = stack.pop()!;
-			if (sorted.has(node)) {
-				continue;
-			}
-			sorted.add(node);
+		// The map already visits each distinct node once, including shared subtrees.
+		for (const node of nodeMap.values()) {
+			if (node.children.length < 2) continue;
 			node.children.sort((a, b) => new Date(a.entry.timestamp).getTime() - new Date(b.entry.timestamp).getTime());
-			stack.push(...node.children);
 		}
 
-		return roots;
+		return [...roots];
 	}
 	[sessionClaimSetCapability](): SessionClaimSet {
 		return this.#ownershipClaims;

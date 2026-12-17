@@ -242,6 +242,23 @@ describe("SessionManager append and tree traversal", () => {
 			expect(branchIds).toEqual([idA, idB, idC].sort());
 		});
 
+		it("keeps root and sibling order across a long chain and leaf resets", () => {
+			const session = SessionManager.inMemory();
+			const chain = Array.from({ length: 1024 }, () => session.appendCustomEntry("step", {}));
+			const tip = chain[chain.length - 1];
+			const first = session.appendMessage(userMsg("first"));
+			session.resetLeaf();
+			const otherRoot = session.appendMessage(userMsg("other root"));
+			session.branch(tip);
+			const second = session.appendMessage(userMsg("second"));
+			const roots = session.getTree();
+			expect(roots.map(node => node.entry.id)).toEqual([chain[0], otherRoot]);
+			let node = roots[0];
+			for (let i = 1; i < chain.length; i++) node = node.children[0];
+			expect(node.entry.id).toBe(tip);
+			expect(node.children.map(child => child.entry.id)).toEqual([first, second]);
+		});
+
 		it("handles deep branching", () => {
 			const session = SessionManager.inMemory();
 
