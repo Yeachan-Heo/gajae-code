@@ -18,6 +18,7 @@ import {
 	agentTransactionMarkerPath,
 	findLegacyRetainedPredecessors,
 	findRetainedTransactionPredecessor,
+	MalformedAgentTransactionMarkerError,
 	type RetainedAgentRecovery,
 	readAgentTransactionMarker,
 } from "./agent-transaction";
@@ -934,10 +935,11 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 
 			let exists = false;
 			let existingContent: string | undefined;
+			let destinationIdentity: { dev: bigint; ino: bigint; nlink: bigint } | undefined;
 			let recoveredRetained: RetainedAgentRecovery | undefined;
 			let cleanupRetained = false;
 			try {
-				const stat = await fs.lstat(destination);
+				const stat = await fs.lstat(destination, { bigint: true });
 				exists = true;
 				if (!stat.isFile() || stat.isSymbolicLink()) {
 					actions.push({
@@ -949,6 +951,7 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 					plannedAgents.set(collisionKey, { name, destination });
 					continue;
 				}
+				destinationIdentity = { dev: stat.dev, ino: stat.ino, nlink: stat.nlink };
 				existingContent = await fs.readFile(destination, "utf-8");
 			} catch (error) {
 				if (!isEnoent(error)) {
@@ -975,7 +978,12 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 					});
 					plannedAgents.set(collisionKey, { name, destination });
 					continue;
-				} else {
+				} else if (transaction.kind === "malformed-marker") {
+					// A marker left by an interrupted direct write is not a valid transaction.
+					// Treat it as absent and let execution remove it safely alongside any legacy recovery.
+					cleanupRetained = true;
+				}
+				if (!exists) {
 					// Recover predecessors left by the earlier markerless replacement path.
 					const legacyMatches: Array<{ path: string; content: string }> = [];
 					try {
@@ -1024,11 +1032,38 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 				try {
 					if (await readAgentTransactionMarker(agentTransactionMarkerPath(destination))) cleanupRetained = true;
 				} catch (markerError) {
+					if (markerError instanceof MalformedAgentTransactionMarkerError) {
+						cleanupRetained = true;
+					} else {
+						actions.push({
+							...base,
+							operation: "fail",
+							status: "failed_invalid_destination",
+							reason: `retained agent transaction could not be recovered: ${(markerError as Error).message}; restore the existing document or resolve the retained files`,
+						});
+						plannedAgents.set(collisionKey, { name, destination });
+						continue;
+					}
+				}
+			}
+			if (exists && destinationIdentity && destinationIdentity.nlink > 1n && !recoveredRetained) {
+				// An interrupted markerless restore can leave the retained predecessor hard-linked
+				// to the canonical destination. Reconcile the verified alias on retry.
+				try {
+					const predecessors = await findLegacyRetainedPredecessors(input.destinations.agentsDir);
+					const alias = predecessors.find(
+						predecessor =>
+							predecessor.dev === destinationIdentity.dev &&
+							predecessor.ino === destinationIdentity.ino &&
+							predecessor.content === existingContent,
+					);
+					if (alias) recoveredRetained = { predecessorPath: alias.path };
+				} catch (scanError) {
 					actions.push({
 						...base,
 						operation: "fail",
-						status: "failed_invalid_destination",
-						reason: `retained agent transaction could not be recovered: ${(markerError as Error).message}; restore the existing document or resolve the retained files`,
+						status: "failed_io",
+						reason: `failed to inspect retained agent predecessors: ${(scanError as Error).message}`,
 					});
 					plannedAgents.set(collisionKey, { name, destination });
 					continue;
@@ -1129,6 +1164,7 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 								expectedContent: existingContent ?? "",
 								syncDirectory: true,
 								recoverRetained: recoveredRetained,
+								...(cleanupRetained ? { cleanupRetained: true } : {}),
 							}
 						: cleanupRetained || existingName === name
 							? {

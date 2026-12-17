@@ -288,13 +288,7 @@ async function writeInstructionFileNoFollow(destination: string, content: string
 	}
 }
 
-async function writeAgentFileNoFollow(
-	destination: string,
-	content: string,
-	project: boolean,
-	createOnly: boolean,
-	expectedContent?: string,
-): Promise<void> {
+async function ensureAgentDestinationDirectoryNoFollow(destination: string, project: boolean): Promise<void> {
 	const destinationDirectory = path.dirname(destination);
 	if (project) {
 		const agentsRoot = path.dirname(destinationDirectory);
@@ -305,6 +299,16 @@ async function writeAgentFileNoFollow(
 	} else {
 		await ensureInstructionDirectory(destinationDirectory, false, "agent destination");
 	}
+}
+
+async function writeAgentFileNoFollow(
+	destination: string,
+	content: string,
+	project: boolean,
+	createOnly: boolean,
+	expectedContent?: string,
+): Promise<void> {
+	await ensureAgentDestinationDirectoryNoFollow(destination, project);
 	if (createOnly) {
 		await atomicCreateFileNoFollow(destination, content);
 	} else {
@@ -399,18 +403,24 @@ export async function executeActions(
 		}
 		try {
 			if (reconcileDirectory) {
-				if (action.type === "agent" && action.destination && action.agent?.recoverRetained) {
+				if (action.type !== "agent" || !action.destination) {
+					out.push(action);
+					continue;
+				}
+				await ensureAgentDestinationDirectoryNoFollow(action.destination, options?.project ?? false);
+				if (action.agent?.recoverRetained) {
 					await restoreRetainedAgentPredecessor(
 						action.destination,
 						action.agent.expectedContent ?? action.agent.content,
 						action.agent.recoverRetained,
 					);
-				} else if (action.type === "agent" && action.destination && action.agent?.cleanupRetained) {
+				}
+				if (action.agent?.cleanupRetained) {
 					await cleanupRetainedAgentTransaction(action.destination);
 				}
 				if (action.agent?.syncDirectory && process.platform !== "win32") {
 					const directory = await fs.open(
-						path.dirname(action.destination as string),
+						path.dirname(action.destination),
 						fsSync.constants.O_RDONLY | fsSync.constants.O_NOFOLLOW,
 					);
 					try {
@@ -452,13 +462,15 @@ export async function executeActions(
 				await writeHookModuleNoFollow(action.destination, action.hook.content, action.operation === "create");
 				out.push(action);
 			} else if (action.type === "agent" && action.agent && action.destination) {
+				await ensureAgentDestinationDirectoryNoFollow(action.destination, options?.project ?? false);
 				if (action.agent.recoverRetained) {
 					await restoreRetainedAgentPredecessor(
 						action.destination,
 						action.agent.expectedContent ?? action.agent.content,
 						action.agent.recoverRetained,
 					);
-				} else if (action.agent.cleanupRetained) {
+				}
+				if (action.agent.cleanupRetained) {
 					await cleanupRetainedAgentTransaction(action.destination);
 				}
 				await writeAgentFileNoFollow(

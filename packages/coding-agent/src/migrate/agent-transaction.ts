@@ -34,6 +34,15 @@ export interface RetainedAgentRecovery {
 export interface LegacyRetainedPredecessor {
 	path: string;
 	content: string;
+	dev: bigint;
+	ino: bigint;
+}
+
+export class MalformedAgentTransactionMarkerError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "MalformedAgentTransactionMarkerError";
+	}
 }
 
 const MARKER_PREFIX = ".gjc-migrate-agent-transaction-";
@@ -79,7 +88,7 @@ function nativeRetainedSourcePath(destination: string, sourceDev: string, source
 function requireStringField(record: Record<string, unknown>, key: string): string {
 	const value = record[key];
 	if (typeof value !== "string" || value.length === 0) {
-		throw new Error(`retained agent transaction marker has an invalid ${key}`);
+		throw new MalformedAgentTransactionMarkerError(`retained agent transaction marker has an invalid ${key}`);
 	}
 	return value;
 }
@@ -87,7 +96,7 @@ function requireStringField(record: Record<string, unknown>, key: string): strin
 function requireDecimalField(record: Record<string, unknown>, key: string): string {
 	const value = requireStringField(record, key);
 	if (!/^(0|[1-9][0-9]*)$/.test(value)) {
-		throw new Error(`retained agent transaction marker has an invalid ${key}`);
+		throw new MalformedAgentTransactionMarkerError(`retained agent transaction marker has an invalid ${key}`);
 	}
 	return value;
 }
@@ -95,7 +104,7 @@ function requireDecimalField(record: Record<string, unknown>, key: string): stri
 function requireSha256Field(record: Record<string, unknown>, key: string): string {
 	const value = requireStringField(record, key);
 	if (!/^[0-9a-f]{64}$/.test(value)) {
-		throw new Error(`retained agent transaction marker has an invalid ${key}`);
+		throw new MalformedAgentTransactionMarkerError(`retained agent transaction marker has an invalid ${key}`);
 	}
 	return value;
 }
@@ -103,12 +112,22 @@ function requireSha256Field(record: Record<string, unknown>, key: string): strin
 function requireComponentField(record: Record<string, unknown>, key: string): string {
 	const value = requireStringField(record, key);
 	if (value !== path.basename(value) || value === "." || value === ".." || value.includes("\\")) {
-		throw new Error(`retained agent transaction marker has an invalid ${key}`);
+		throw new MalformedAgentTransactionMarkerError(`retained agent transaction marker has an invalid ${key}`);
 	}
 	return value;
 }
 
 export async function readAgentTransactionMarker(markerPath: string): Promise<AgentTransactionMarker | undefined> {
+	let markerStat: BigIntStats;
+	try {
+		markerStat = await fs.lstat(markerPath, { bigint: true });
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+		throw error;
+	}
+	if (!markerStat.isFile() || markerStat.isSymbolicLink()) {
+		throw new Error("retained agent transaction marker is not a regular file");
+	}
 	let content: string;
 	try {
 		content = await fs.readFile(markerPath, "utf-8");
@@ -120,14 +139,14 @@ export async function readAgentTransactionMarker(markerPath: string): Promise<Ag
 	try {
 		parsed = JSON.parse(content);
 	} catch {
-		throw new Error("retained agent transaction marker is not valid JSON");
+		throw new MalformedAgentTransactionMarkerError("retained agent transaction marker is not valid JSON");
 	}
 	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-		throw new Error("retained agent transaction marker must be an object");
+		throw new MalformedAgentTransactionMarkerError("retained agent transaction marker must be an object");
 	}
 	const record = parsed as Record<string, unknown>;
 	if (record.version !== 1) {
-		throw new Error("retained agent transaction marker has an unsupported version");
+		throw new MalformedAgentTransactionMarkerError("retained agent transaction marker has an unsupported version");
 	}
 	return {
 		version: 1,
@@ -147,17 +166,26 @@ export async function writeAgentTransactionMarker(
 	marker: AgentTransactionMarker,
 ): Promise<string> {
 	const markerPath = agentTransactionMarkerPath(destination);
-	const handle = await fs.open(
-		markerPath,
-		fsSync.constants.O_WRONLY | fsSync.constants.O_CREAT | fsSync.constants.O_EXCL | fsSync.constants.O_NOFOLLOW,
-		0o600,
-	);
+	const tempPath = `${markerPath}.tmp-${nodeCrypto.randomUUID()}`;
 	try {
-		await handle.writeFile(JSON.stringify(marker), "utf-8");
-		await handle.sync();
-	} finally {
-		await handle.close();
+		const handle = await fs.open(
+			tempPath,
+			fsSync.constants.O_WRONLY | fsSync.constants.O_CREAT | fsSync.constants.O_EXCL | fsSync.constants.O_NOFOLLOW,
+			0o600,
+		);
+		try {
+			await handle.writeFile(JSON.stringify(marker), "utf-8");
+			await handle.sync();
+		} finally {
+			await handle.close();
+		}
+		// Publish the complete marker atomically with no-replace semantics.
+		await fs.link(tempPath, markerPath);
+	} catch (error) {
+		await fs.rm(tempPath, { force: true }).catch(() => {});
+		throw error;
 	}
+	await fs.rm(tempPath, { force: true }).catch(() => {});
 	return markerPath;
 }
 
@@ -239,6 +267,7 @@ export async function findRetainedTransactionPredecessor(
 ): Promise<
 	| { kind: "none" }
 	| { kind: "found"; content: string; recovery: RetainedAgentRecovery }
+	| { kind: "malformed-marker"; reason: string }
 	| { kind: "invalid"; reason: string }
 > {
 	const markerPath = agentTransactionMarkerPath(destination);
@@ -246,6 +275,9 @@ export async function findRetainedTransactionPredecessor(
 	try {
 		marker = await readAgentTransactionMarker(markerPath);
 	} catch (error) {
+		if (error instanceof MalformedAgentTransactionMarkerError) {
+			return { kind: "malformed-marker", reason: error.message };
+		}
 		return { kind: "invalid", reason: (error as Error).message };
 	}
 	if (!marker) return { kind: "none" };
@@ -298,7 +330,12 @@ export async function findLegacyRetainedPredecessors(agentsDir: string): Promise
 		if (!stat.isFile() || stat.isSymbolicLink()) continue;
 		if (toHexU64(stat.dev) !== match[1] || toHexU64(stat.ino) !== match[2]) continue;
 		try {
-			found.push({ path: filePath, content: await fs.readFile(filePath, "utf-8") });
+			found.push({
+				path: filePath,
+				content: await fs.readFile(filePath, "utf-8"),
+				dev: stat.dev,
+				ino: stat.ino,
+			});
 		} catch {
 			// Concurrently removed or unreadable retained file: ignore it.
 		}
@@ -345,8 +382,22 @@ export async function restoreRetainedAgentPredecessor(
 		}
 	}
 	try {
-		const stat = await fs.lstat(destination);
-		if (stat) throw new Error("destination appeared before the retained predecessor could be restored");
+		const stat = await fs.lstat(destination, { bigint: true });
+		if (!stat.isFile() || stat.isSymbolicLink()) {
+			throw new Error("destination appeared before the retained predecessor could be restored");
+		}
+		const current = await readRegularFileWithIdentity(destination, "agent destination");
+		if (current.dev !== predecessor.dev || current.ino !== predecessor.ino || current.content !== expectedContent) {
+			throw new Error("destination appeared before the retained predecessor could be restored");
+		}
+		// An earlier restore linked the retained predecessor to the canonical path and
+		// was interrupted before unlinking the alias. Finish by removing the retained name.
+		await removeVerifiedRetainedFile(recovery.predecessorPath, predecessor.dev, predecessor.ino, predecessor.sha256);
+		if (marker && recovery.markerPath) {
+			await cleanupMarkerResidue(destination, marker);
+			await removeAgentTransactionMarker(recovery.markerPath);
+		}
+		return;
 	} catch (error) {
 		if (!isEnoent(error)) throw error;
 	}
@@ -358,6 +409,20 @@ export async function restoreRetainedAgentPredecessor(
 	}
 }
 
+async function removeMalformedAgentTransactionMarker(markerPath: string): Promise<void> {
+	let stat: BigIntStats;
+	try {
+		stat = await fs.lstat(markerPath, { bigint: true });
+	} catch (error) {
+		if (isEnoent(error)) return;
+		throw error;
+	}
+	if (!stat.isFile() || stat.isSymbolicLink()) {
+		throw new Error("malformed retained agent transaction marker is not a regular file");
+	}
+	await fs.rm(markerPath, { force: true });
+}
+
 /**
  * Finish or clean up a retained transaction whose canonical destination is
  * already present. Fails closed if the destination does not match either the
@@ -365,7 +430,16 @@ export async function restoreRetainedAgentPredecessor(
  */
 export async function cleanupRetainedAgentTransaction(destination: string): Promise<boolean> {
 	const markerPath = agentTransactionMarkerPath(destination);
-	const marker = await readAgentTransactionMarker(markerPath);
+	let marker: AgentTransactionMarker | undefined;
+	try {
+		marker = await readAgentTransactionMarker(markerPath);
+	} catch (error) {
+		if (error instanceof MalformedAgentTransactionMarkerError) {
+			await removeMalformedAgentTransactionMarker(markerPath);
+			return true;
+		}
+		throw error;
+	}
 	if (!marker) return false;
 	if (!markerDestinationNameMatches(marker, destination)) {
 		throw new Error("retained agent transaction marker belongs to a different destination");

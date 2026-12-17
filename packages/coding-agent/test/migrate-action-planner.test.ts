@@ -6,7 +6,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { planMigration } from "../src/migrate/action-planner";
-import { writeAgentTransactionMarker } from "../src/migrate/agent-transaction";
+import { agentTransactionMarkerPath, writeAgentTransactionMarker } from "../src/migrate/agent-transaction";
 import { executeActions } from "../src/migrate/executor";
 import type {
 	AdapterResult,
@@ -1497,6 +1497,121 @@ describe("legacy agent repair regressions", () => {
 		expect(await fs.readdir(dest.agentsDir)).toEqual(["claude-code-executor.md"]);
 	});
 
+	test("interrupted marker write leaves no invalid marker and retry succeeds", async () => {
+		const oldContent = "---\nname: executor\ndescription: custom\n---\nUser customized protected prompt";
+		await writeDestAgentContent("claude-code-executor", oldContent);
+		const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+		const input = {
+			results: [result({ agentCandidates: [agent("executor")] })],
+			destinations: dest,
+			force: false,
+		};
+		const planned = await planMigration(input);
+		const markerPath = agentTransactionMarkerPath(destination);
+		const open = fs.open;
+		const injected = spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+			const handle = await open(...args);
+			if (String(args[0]).startsWith(markerPath)) {
+				const write = handle.writeFile.bind(handle);
+				handle.writeFile = async () => {
+					await write("{");
+					throw new Error("injected marker write failure");
+				};
+			}
+			return handle;
+		});
+		try {
+			const executed = await executeActions(planned.actions, { project: true });
+			expect(executed[0]).toMatchObject({ operation: "fail", status: "failed_io" });
+		} finally {
+			injected.mockRestore();
+		}
+		expect(await fs.readFile(destination, "utf-8")).toBe(oldContent);
+		expect(await fs.readdir(dest.agentsDir)).toEqual(["claude-code-executor.md"]);
+		const retried = await planMigration(input);
+		expect(retried.actions[0]).toMatchObject({ operation: "update", status: "updated" });
+		expect((await executeActions(retried.actions, { project: true }))[0].status).toBe("updated");
+		const persisted = await fs.readFile(destination, "utf-8");
+		expect(persisted).toContain("name: claude-code-executor");
+		expect(persisted).toContain("User customized protected prompt");
+	});
+
+	test("malformed leftover marker is safely cleaned and retried", async () => {
+		const oldContent = "---\nname: executor\ndescription: custom\n---\nUser customized protected prompt";
+		await writeDestAgentContent("claude-code-executor", oldContent);
+		const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+		const markerPath = agentTransactionMarkerPath(destination);
+		await fs.writeFile(markerPath, "{", "utf-8");
+		const input = {
+			results: [result({ agentCandidates: [agent("executor")] })],
+			destinations: dest,
+			force: false,
+		};
+		const planned = await planMigration(input);
+		expect(planned.actions[0]).toMatchObject({ operation: "update", status: "updated" });
+		expect(planned.actions[0].agent?.cleanupRetained).toBe(true);
+		expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("updated");
+		const entries = await fs.readdir(dest.agentsDir);
+		expect(entries).toContain("claude-code-executor.md");
+		expect(entries.some(name => name.startsWith(".gjc-migrate-agent-transaction-"))).toBe(false);
+		expect(
+			await fs.access(markerPath).then(
+				() => true,
+				() => false,
+			),
+		).toBe(false);
+		const persisted = await fs.readFile(destination, "utf-8");
+		expect(persisted).toContain("name: claude-code-executor");
+		expect(persisted).toContain("User customized protected prompt");
+	});
+
+	test("malformed marker with an absent destination does not block create", async () => {
+		await fs.mkdir(dest.agentsDir, { recursive: true });
+		const destination = path.join(dest.agentsDir, "custom-agent.md");
+		const markerPath = agentTransactionMarkerPath(destination);
+		await fs.writeFile(markerPath, "{", "utf-8");
+		const planned = await planMigration({
+			results: [result({ agentCandidates: [agent("custom-agent")] })],
+			destinations: dest,
+			force: false,
+		});
+		expect(planned.actions[0]).toMatchObject({ operation: "create", status: "imported" });
+		expect(planned.actions[0].agent?.cleanupRetained).toBe(true);
+		expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("imported");
+		expect(await fs.readdir(dest.agentsDir)).toEqual(["custom-agent.md"]);
+		expect(await fs.readFile(destination, "utf-8")).toContain("name: custom-agent");
+	});
+
+	test("interrupted markerless restore reconciles a hard-linked retained alias on retry", async () => {
+		const oldContent = "---\nname: executor\ndescription: custom\n---\nUser customized protected prompt";
+		await writeDestAgentContent("claude-code-executor", oldContent);
+		const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+		const oldStat = await fs.lstat(destination, { bigint: true });
+		const predecessorPath = path.join(
+			dest.agentsDir,
+			`.gjc-exact-replace-destination-${hexU64(oldStat.dev)}-${hexU64(oldStat.ino)}`,
+		);
+		await fs.link(destination, predecessorPath);
+		expect((await fs.lstat(destination, { bigint: true })).nlink).toBe(2n);
+		const planned = await planMigration({
+			results: [result({ agentCandidates: [agent("executor")] })],
+			destinations: dest,
+			force: false,
+		});
+		expect(planned.actions[0]).toMatchObject({ operation: "update", status: "updated" });
+		expect(planned.actions[0].agent?.recoverRetained?.predecessorPath).toBe(predecessorPath);
+		const [executed] = await executeActions(planned.actions, { project: true });
+		expect(executed.status).toBe("updated");
+		const entries = await fs.readdir(dest.agentsDir);
+		expect(entries).toContain("claude-code-executor.md");
+		expect(entries).not.toContain(path.basename(predecessorPath));
+		expect(entries.some(name => name.startsWith(".gjc-migrate-agent-transaction-"))).toBe(false);
+		expect((await fs.lstat(destination, { bigint: true })).nlink).toBe(1n);
+		const persisted = await fs.readFile(destination, "utf-8");
+		expect(persisted).toContain("name: claude-code-executor");
+		expect(persisted).toContain("User customized protected prompt");
+	});
+
 	test("repair refuses an edit made after the final destination snapshot", async () => {
 		const content = "---\nname: executor\n---\nOriginal";
 		await writeDestAgentContent("claude-code-executor", content);
@@ -1566,6 +1681,88 @@ describe("legacy agent repair regressions", () => {
 			}
 		},
 	);
+});
+
+describe("executeActions — project agent recovery safety", () => {
+	test("does not restore a retained predecessor through a symlinked project agents directory", async () => {
+		const outside = await fs.mkdtemp(path.join(os.tmpdir(), "migrate-agent-recovery-outside-"));
+		try {
+			await fs.mkdir(path.join(tmp, ".gjc"), { recursive: true });
+			await fs.symlink(outside, dest.agentsDir, "dir");
+			const oldContent = "---\nname: custom-agent\ndescription: mine\n---\nMy customized prompt";
+			const seedPath = path.join(outside, "seed.md");
+			await fs.writeFile(seedPath, oldContent, "utf-8");
+			const seedStat = await fs.lstat(seedPath, { bigint: true });
+			const predecessorPath = path.join(
+				outside,
+				`.gjc-exact-replace-destination-${hexU64(seedStat.dev)}-${hexU64(seedStat.ino)}`,
+			);
+			await fs.rename(seedPath, predecessorPath);
+
+			const planned = await planMigration({
+				results: [
+					result({
+						agentCandidates: [agent("custom-agent", "---\nname: custom-agent\n---\nSource prompt")],
+					}),
+				],
+				destinations: dest,
+				force: false,
+			});
+			expect(planned.actions[0]).toMatchObject({ operation: "skip", status: "skipped_exists" });
+			expect(planned.actions[0].agent?.recoverRetained?.predecessorPath).toBe(
+				path.join(dest.agentsDir, path.basename(predecessorPath)),
+			);
+
+			const [executed] = await executeActions(planned.actions, { project: true });
+			expect(executed).toMatchObject({ operation: "fail", status: "failed_io" });
+			expect(await fs.readdir(outside)).toEqual([path.basename(predecessorPath)]);
+			expect(await fs.readFile(predecessorPath, "utf-8")).toBe(oldContent);
+		} finally {
+			await fs.rm(outside, { recursive: true, force: true });
+		}
+	});
+
+	test("does not clean a retained marker through a symlinked project agents directory", async () => {
+		const outside = await fs.mkdtemp(path.join(os.tmpdir(), "migrate-agent-cleanup-outside-"));
+		try {
+			await fs.mkdir(path.join(tmp, ".gjc"), { recursive: true });
+			await fs.symlink(outside, dest.agentsDir, "dir");
+			const oldContent = "---\nname: custom-agent\ndescription: mine\n---\nMy customized prompt";
+			const newContent = "---\nname: custom-agent\n---\nSource prompt";
+			const destination = path.join(outside, "custom-agent.md");
+			await fs.writeFile(destination, oldContent, "utf-8");
+			const stat = await fs.lstat(destination, { bigint: true });
+			await writeAgentTransactionMarker(destination, {
+				version: 1,
+				destination: path.basename(destination),
+				destinationDev: stat.dev.toString(),
+				destinationIno: stat.ino.toString(),
+				destinationSha256: testSha256(oldContent),
+				sourceDev: "111",
+				sourceIno: "222",
+				sourceSha256: testSha256(newContent),
+				stagedName: `${path.basename(destination)}.tmp-simulated`,
+			});
+			const markerPath = agentTransactionMarkerPath(destination);
+
+			const planned = await planMigration({
+				results: [result({ agentCandidates: [agent("custom-agent", newContent)] })],
+				destinations: dest,
+				force: false,
+			});
+			expect(planned.actions[0]).toMatchObject({ operation: "skip", status: "skipped_exists" });
+			expect(planned.actions[0].agent?.cleanupRetained).toBe(true);
+
+			const [executed] = await executeActions(planned.actions, { project: true });
+			expect(executed).toMatchObject({ operation: "fail", status: "failed_io" });
+			expect((await fs.readdir(outside)).sort()).toEqual(
+				[path.basename(markerPath), path.basename(destination)].sort(),
+			);
+			expect(await fs.readFile(destination, "utf-8")).toBe(oldContent);
+		} finally {
+			await fs.rm(outside, { recursive: true, force: true });
+		}
+	});
 });
 
 describe("executeActions — instruction destination safety", () => {
