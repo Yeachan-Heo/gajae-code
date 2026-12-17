@@ -330,8 +330,9 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * the interactive source bridges them.
  * Generation 245 fences notification-adapter controls while local opt-out consent
  * is revoked and retires opt-out-blind daemons before replacement.
+ * Generation 246 keeps router delivery fenced across same-ID transcript switches.
  */
-export const DAEMON_GENERATION = 245;
+export const DAEMON_GENERATION = 246;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7
