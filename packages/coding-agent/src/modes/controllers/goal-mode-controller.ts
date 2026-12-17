@@ -8,7 +8,7 @@ import {
 	turnTimeoutFingerprint,
 } from "../../goals/continuation-timeout-guard";
 import { confirmInteractiveGoalStop } from "../../goals/interactive-stop";
-import { type Goal, type GoalModeState, normalizeGoal } from "../../goals/state";
+import { type Goal, type GoalModeState, isInheritedUltragoalGoal, normalizeGoal } from "../../goals/state";
 import type { AgentSession, AgentSessionEvent } from "../../session/agent-session";
 import type { SessionContext, SessionManager } from "../../session/session-manager";
 import { formatDuration } from "../../slash-commands/helpers/format";
@@ -344,10 +344,11 @@ export class GoalModeController {
 				this.ctx.session.appendModeChangeInBackground("none");
 				return true;
 			}
+			const inherited = isInheritedUltragoalGoal(goal, this.ctx.sessionManager.getSessionId());
 			this.ctx.session.setGoalModeState({ enabled: sessionContext.mode === "goal", mode: "active", goal });
 			if (recoveryHydration) {
-				this.#enabled = sessionContext.mode === "goal";
-				this.#paused = sessionContext.mode === "goal_paused";
+				this.#enabled = sessionContext.mode === "goal" && !inherited;
+				this.#paused = sessionContext.mode === "goal_paused" || inherited;
 				if (this.#enabled || this.#paused) this.ctx.modeGate.enter("goal");
 				this.#updateStatus();
 				return true;

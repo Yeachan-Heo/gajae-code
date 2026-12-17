@@ -564,6 +564,67 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect(await Bun.file(goals).text()).toBe("{");
 	});
 
+	test("fork pauses an inherited Ultragoal to its parent run and stops it locally", async () => {
+		const h = await harness();
+		const cwd = h.root.path();
+		const parentId = h.manager.getSessionId();
+		const inheritedGoalId = h.session.getGoalModeState()!.goal.id;
+		await h.manager.ensureOnDisk();
+		expect(await h.session.fork()).toBe(true);
+		const forkId = h.manager.getSessionId();
+		expect(forkId).not.toBe(parentId);
+		expect(h.session.getGoalModeState()).toMatchObject({
+			enabled: false,
+			goal: { id: inheritedGoalId, status: "paused" },
+		});
+		await h.drop();
+		expect(h.errors).toEqual([]);
+		expect(h.session.getGoalModeState()).toBeUndefined();
+		expect(fsSync.existsSync(humanCancellationPath(cwd, parentId))).toBe(false);
+		expect((await readUltragoalPlan(cwd, parentId))?.stopHeld).toBeUndefined();
+		expect(fsSync.existsSync(inlineGoalCancellationPath(cwd, forkId, inheritedGoalId))).toBe(true);
+	});
+
+	test("restoring an inherited Ultragoal in a forked session keeps it paused and stoppable", async () => {
+		const h = await harness();
+		const cwd = h.root.path();
+		const parentId = h.manager.getSessionId();
+		const inheritedGoalId = h.session.getGoalModeState()!.goal.id;
+		await h.manager.ensureOnDisk();
+		const sourceFile = h.manager.getSessionFile();
+		if (!sourceFile) throw new Error("Expected persisted session file");
+		const forkedManager = await SessionManager.forkFrom(sourceFile, cwd, cwd);
+		const forkId = forkedManager.getSessionId();
+		expect(forkId).not.toBe(parentId);
+		const reloaded = new AgentSession({
+			agent: new Agent({ initialState: { tools: [], messages: [] } }),
+			sessionManager: forkedManager,
+			settings: h.settings,
+			modelRegistry: h.registry,
+		});
+		try {
+			await Bun.sleep(50);
+			expect(reloaded.getGoalModeState()).toMatchObject({
+				enabled: false,
+				goal: { id: inheritedGoalId, status: "paused" },
+			});
+			await expect(
+				confirmInteractiveGoalStop(
+					() => reloaded,
+					async () => true,
+				),
+			).resolves.toMatchObject({
+				cancelled: true,
+			});
+			expect(reloaded.getGoalModeState()).toBeUndefined();
+			expect(fsSync.existsSync(humanCancellationPath(cwd, parentId))).toBe(false);
+			expect((await readUltragoalPlan(cwd, parentId))?.stopHeld).toBeUndefined();
+			expect(fsSync.existsSync(inlineGoalCancellationPath(cwd, forkId, inheritedGoalId))).toBe(true);
+		} finally {
+			await reloaded.dispose();
+		}
+	});
+
 	for (const goal of ["user", "none"] as const) {
 		test(`force drop with ${goal} goal and no run permits another ordinary goal`, async () => {
 			const h = await harness("steer", false, true, { goal });
@@ -877,6 +938,23 @@ describe("human-authoritative Ultragoal stop", () => {
 			objective: "Fresh ordinary goal",
 			provenance: { source: "user" },
 		});
+	});
+
+	test("a distinct fresh goal after a durable stop dispatches its own abort", async () => {
+		const h = await harness();
+		await h.drop();
+		expect(h.errors).toEqual([]);
+		const before = h.aborts();
+		await h.session.goalRuntime.createGoal({ objective: "Fresh ordinary goal" });
+		const prompt = h.session.prompt("Execute the fresh goal");
+		await h.started.promise;
+		expect(h.session.isStreaming).toBe(true);
+		await h.drop();
+		expect(h.errors).toEqual([]);
+		expect(h.aborts()).toBe(before + 1);
+		await prompt;
+		expect(h.session.isStreaming).toBe(false);
+		expect(h.session.getGoalModeState()).toBeUndefined();
 	});
 
 	test("force drop of an unfinished Ultragoal permits a fresh ordinary goal in the same session", async () => {
