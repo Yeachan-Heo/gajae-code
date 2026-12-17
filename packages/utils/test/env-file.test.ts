@@ -722,6 +722,23 @@ describe("getAgentDir quote provenance", () => {
 });
 
 describe("projectEnvSnapshot saved startup environment", () => {
+	test("limits declarations to layers that could supply the saved mode", () => {
+		const cwd = tempDir("gjc-env-saved-mode-layers-");
+		fs.writeFileSync(path.join(cwd, ".env.development"), "DEV_DYNAMIC=$HOME/dev-hook.sh\n");
+		fs.writeFileSync(path.join(cwd, ".env.production"), "PROD_DYNAMIC=$HOME/prod-hook.sh\nPROD_VALUE=prod\n");
+		const previousNodeEnv = process.env.NODE_ENV;
+		delete process.env.NODE_ENV;
+		try {
+			const snapshot = projectEnvSnapshot(cwd, { startupEnv: { NODE_ENV: "production" } });
+			expect(snapshot.dynamic.has(canonicalEnvKey("DEV_DYNAMIC"))).toBe(false);
+			expect(snapshot.dynamic.has(canonicalEnvKey("PROD_DYNAMIC"))).toBe(true);
+			expect(snapshot.values.PROD_VALUE).toBe("prod");
+		} finally {
+			if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
+			else process.env.NODE_ENV = previousNodeEnv;
+		}
+	});
+
 	test("reads a Windows saved mode and value key case-insensitively, preferring canonical spelling", () => {
 		const cwd = tempDir("gjc-env-saved-win-");
 		fs.writeFileSync(path.join(cwd, ".env"), "SAVED_HOOK=base-hook\n");

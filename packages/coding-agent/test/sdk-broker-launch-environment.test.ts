@@ -59,6 +59,30 @@ test("an embedding application's startup snapshot includes mode layers when NODE
 	}
 });
 
+test("an embedding application's startup snapshot preserves a shell export when an unused mode layer interpolates it", async () => {
+	const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "broker-embedding-unused-layer-"));
+	try {
+		await Bun.write(path.join(cwd, ".env.development"), 'BASH_ENV="$HOME/development-hook.sh"\n');
+		const ensure = import.meta.resolve("../src/sdk/broker/ensure");
+		const script = `
+			const snapshot = { ...process.env };
+			delete process.env.NODE_ENV;
+			const { brokerSpawnEnvironmentForTest, setBrokerLaunchEnvironment } = await import(${JSON.stringify(ensure)});
+			setBrokerLaunchEnvironment(snapshot);
+			const broker = brokerSpawnEnvironmentForTest(${JSON.stringify(command)});
+			process.stdout.write(JSON.stringify([snapshot.NODE_ENV, snapshot.BASH_ENV, broker.BASH_ENV ?? null]));
+		`;
+		const result = Bun.spawnSync([process.execPath, "-e", script], {
+			cwd,
+			env: { HOME: cwd, PATH: process.env.PATH, NODE_ENV: "production", BASH_ENV: "shell-export.sh" },
+		});
+		expect(result.exitCode, result.stderr.toString()).toBe(0);
+		expect(JSON.parse(result.stdout.toString())).toEqual(["production", "shell-export.sh", "shell-export.sh"]);
+	} finally {
+		await fs.rm(cwd, { recursive: true, force: true });
+	}
+});
+
 test("an embedding application's startup snapshot drops a mode hook when its live value changed after capture", async () => {
 	const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "broker-embedding-live-"));
 	try {

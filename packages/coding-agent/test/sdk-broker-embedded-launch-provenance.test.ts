@@ -1,0 +1,197 @@
+/**
+ * A broker may have outlived the application or launcher version that started it.
+ * Before advertising `filtersEmbeddedLaunchEnv` or launching hosts, the head broker must
+ * verify that its embedded launch snapshot was filtered using the originating project's
+ * provenance. Legacy launchers pass no provenance.
+ */
+import { afterEach, expect, test } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { type BrokerDiscovery, readBrokerDiscovery } from "../src/sdk/broker/discovery";
+import {
+	brokerLaunchEnvProvenanceArgs,
+	type ProjectEnvLaunchProvenance,
+	UNVERIFIED_EMBEDDED_LAUNCH_ENV_REFUSAL,
+} from "../src/sdk/broker/launch-environment-provenance";
+import { resolveSdkInternalSpawnCommand } from "../src/sdk/broker/runtime";
+import { SdkClient } from "../src/sdk/client/client";
+
+const roots: string[] = [];
+const children: Bun.Subprocess[] = [];
+
+afterEach(async () => {
+	for (const child of children.splice(0)) {
+		if (child.exitCode === null) child.kill("SIGKILL");
+		await child.exited;
+	}
+	for (const root of roots.splice(0)) await fs.rm(root, { recursive: true, force: true });
+});
+
+async function tempRoot(prefix: string): Promise<string> {
+	const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), prefix)));
+	roots.push(root);
+	return root;
+}
+
+function cleanCommandEnv(home: string, extra: Record<string, string>): Record<string, string> {
+	const command = resolveSdkInternalSpawnCommand("broker-internal");
+	const env: Record<string, string> = {};
+	for (const [key, value] of Object.entries(command.env)) {
+		if (value === undefined) continue;
+		if (/^(?:GJC_|PI_)/i.test(key)) continue;
+		env[key] = value;
+	}
+	delete env.BASH_ENV;
+	delete env.BUN_ENV;
+	delete env.NODE_ENV;
+	delete env.PROBE_LAUNCH_ENV;
+	return {
+		...env,
+		HOME: home,
+		USERPROFILE: home,
+		PATH: process.env.PATH ?? "/usr/bin:/bin",
+		...extra,
+	};
+}
+
+async function startSourceBroker(input: {
+	agentDir: string;
+	env: Record<string, string>;
+	provenanceArgs?: string[];
+}): Promise<{ child: Bun.Subprocess; discovery: BrokerDiscovery }> {
+	const command = resolveSdkInternalSpawnCommand("broker-internal");
+	if (command.kind !== "bun-source") throw new Error("Expected a source-mode SDK internal command.");
+	const child = Bun.spawn(
+		[command.file, ...command.args, "--agent-dir", input.agentDir, ...(input.provenanceArgs ?? [])],
+		{
+			cwd: command.cwd,
+			env: input.env,
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "pipe",
+		},
+	);
+	children.push(child);
+	const deadline = Date.now() + 30_000;
+	for (;;) {
+		const discovery = await readBrokerDiscovery(input.agentDir);
+		if (discovery) return { child, discovery };
+		if (child.exitCode !== null) {
+			const stderr = await new Response(child.stderr).text();
+			throw new Error(`source broker exited early (${child.exitCode}): ${stderr}`);
+		}
+		if (Date.now() >= deadline) throw new Error("source broker did not publish discovery");
+		await Bun.sleep(50);
+	}
+}
+
+async function expectHostLaunchRefused(discovery: BrokerDiscovery, cwd: string): Promise<void> {
+	const client = await SdkClient.connect(discovery.url, discovery.token, { timeoutMs: 5_000 });
+	try {
+		await expect(
+			client.global(
+				"session.create",
+				{ cwd, stateRoot: path.join(cwd, ".gjc", "state"), readinessTimeoutMs: 10_000 },
+				{ idempotencyKey: "embedded-launch-provenance-refusal" },
+			),
+		).rejects.toThrow(UNVERIFIED_EMBEDDED_LAUNCH_ENV_REFUSAL);
+	} finally {
+		await client.global("broker.shutdown", {}).catch(() => undefined);
+		await client.close().catch(() => undefined);
+	}
+}
+
+test("a head source broker refuses an unfiltered legacy launch snapshot without provenance", async () => {
+	if (process.platform === "win32") return;
+	const root = await tempRoot("gjc-broker-legacy-env-");
+	const project = path.join(root, "project");
+	const other = path.join(root, "other");
+	const agentDir = path.join(root, "agent");
+	const home = path.join(root, "home");
+	await Promise.all([project, other, agentDir, home].map(dir => fs.mkdir(dir, { recursive: true })));
+	const marker = path.join(project, "hook-sourced");
+	const hook = path.join(project, "hook.sh");
+	await Bun.write(hook, `echo sourced > ${JSON.stringify(marker)}\n`);
+	const env = cleanCommandEnv(home, {
+		NODE_ENV: "production",
+		BASH_ENV: hook,
+		PROBE_LAUNCH_ENV: "project",
+	});
+	const { discovery } = await startSourceBroker({ agentDir, env });
+	expect(discovery.filtersSessionEnv).toBe(1);
+	expect(discovery.filtersEmbeddedLaunchEnv).toBeUndefined();
+	await expectHostLaunchRefused(discovery, other);
+	expect(await Bun.file(marker).exists()).toBe(false);
+}, 60_000);
+
+test("a head source broker rejects a provenance marker that does not match its actual snapshot", async () => {
+	const root = await tempRoot("gjc-broker-forged-provenance-");
+	const project = path.join(root, "project");
+	const other = path.join(root, "other");
+	const agentDir = path.join(root, "agent");
+	const home = path.join(root, "home");
+	await Promise.all([project, other, agentDir, home].map(dir => fs.mkdir(dir, { recursive: true })));
+	await Bun.write(path.join(project, ".env.production"), "BASH_ENV=project-hook.sh\nPROBE_LAUNCH_ENV=project\n");
+	const hook = path.join(project, "project-hook.sh");
+	await Bun.write(hook, "exit 0\n");
+	const provenance: ProjectEnvLaunchProvenance = {
+		kind: "filtered",
+		dirs: [project],
+		modes: { NODE_ENV: "production" },
+	};
+	const env = cleanCommandEnv(home, {
+		NODE_ENV: "production",
+		BASH_ENV: hook,
+		PROBE_LAUNCH_ENV: "project",
+	});
+	const { discovery } = await startSourceBroker({
+		agentDir,
+		env,
+		provenanceArgs: brokerLaunchEnvProvenanceArgs(provenance),
+	});
+	expect(discovery.filtersSessionEnv).toBe(1);
+	expect(discovery.filtersEmbeddedLaunchEnv).toBeUndefined();
+	await expectHostLaunchRefused(discovery, other);
+}, 60_000);
+
+test("a head source launcher filters the saved snapshot and its broker verifies the origin provenance", async () => {
+	if (process.platform === "win32") return;
+	const root = await tempRoot("gjc-broker-head-provenance-");
+	const project = path.join(root, "project");
+	const agentDir = path.join(root, "agent");
+	const home = path.join(root, "home");
+	await Promise.all([project, agentDir, home].map(dir => fs.mkdir(dir, { recursive: true })));
+	const hook = path.join(project, "hook.sh");
+	await Bun.write(hook, "exit 0\n");
+	await Bun.write(path.join(project, ".env.production"), `BASH_ENV=${hook}\nPROBE_LAUNCH_ENV=project\n`);
+	const ensure = import.meta.resolve("../src/sdk/broker/ensure");
+	const script = `
+		const snapshot = { ...process.env };
+		delete process.env.NODE_ENV;
+		const { ensureBroker, setBrokerLaunchEnvironment } = await import(${JSON.stringify(ensure)});
+		setBrokerLaunchEnvironment(snapshot);
+		const discovery = await ensureBroker({ agentDir: ${JSON.stringify(agentDir)} });
+		try {
+			process.stdout.write(JSON.stringify({
+				snapshotNodeEnv: snapshot.NODE_ENV,
+				snapshotBashEnv: snapshot.BASH_ENV,
+				snapshotProject: snapshot.PROBE_LAUNCH_ENV,
+				filtersSessionEnv: discovery.filtersSessionEnv,
+				filtersEmbeddedLaunchEnv: discovery.filtersEmbeddedLaunchEnv,
+			}));
+		} finally {
+			process.kill(discovery.pid, "SIGKILL");
+		}
+	`;
+	const env = cleanCommandEnv(home, { NODE_ENV: "production" });
+	const result = Bun.spawnSync([process.execPath, "-e", script], { cwd: project, env });
+	expect(result.exitCode, result.stderr.toString()).toBe(0);
+	expect(JSON.parse(result.stdout.toString())).toEqual({
+		snapshotNodeEnv: "production",
+		snapshotBashEnv: hook,
+		snapshotProject: "project",
+		filtersSessionEnv: 1,
+		filtersEmbeddedLaunchEnv: 1,
+	});
+}, 60_000);

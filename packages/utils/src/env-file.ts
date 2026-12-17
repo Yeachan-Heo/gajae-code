@@ -211,6 +211,8 @@ export interface ProjectEnvSnapshot {
 	incomplete?: boolean;
 }
 
+export type ProjectDotenvMode = "development" | "production" | "test";
+
 export interface ProjectEnvSnapshotOptions {
 	/** Maximum bytes read from each dotenv layer; unsafe files mark the snapshot incomplete. */
 	maxFileBytes?: number;
@@ -220,6 +222,10 @@ export interface ProjectEnvSnapshotOptions {
 	 * Bun loaded the project's mode-specific layer at process startup.
 	 */
 	startupEnv?: Record<string, string | undefined>;
+	/** Explicit project directories, lowest precedence first, instead of those of `cwd`. */
+	dirs?: readonly string[];
+	/** Override the process's `--no-env-file` autoload substitute; `null` disables it. */
+	skippedAutoloadMode?: ProjectDotenvMode | null;
 }
 
 /**
@@ -239,7 +245,7 @@ export function canonicalEnvKey(name: string): string {
  * preferred over a differently cased entry, and otherwise the first
  * case-insensitive match wins. POSIX names stay case-sensitive.
  */
-function savedEnvValue(env: Record<string, string | undefined> | undefined, name: string): string | undefined {
+export function savedEnvValue(env: Record<string, string | undefined> | undefined, name: string): string | undefined {
 	if (env === undefined) return undefined;
 	const key = canonicalEnvKey(name);
 	if (process.platform !== "win32") return env[key];
@@ -457,7 +463,7 @@ function lineDeclarations(content: string): Map<string, ProjectDeclaration> {
 }
 
 /** Bun loads only these three modes. `BUN_ENV` wins even when empty; any other name is development. */
-function bunDotenvMode(bunEnv: string | undefined, nodeEnv: string | undefined): "development" | "production" | "test" {
+function bunDotenvMode(bunEnv: string | undefined, nodeEnv: string | undefined): ProjectDotenvMode {
 	const mode = bunEnv ?? nodeEnv;
 	return mode === "production" || mode === "test" ? mode : "development";
 }
@@ -476,9 +482,22 @@ const startupNodeEnv = process.env.NODE_ENV;
  * The mode whose files Bun left out in a process started with `--no-env-file`, as in some tmux
  * panes. GJC installs them there. A compiled GJC has no autoload to stand in for.
  */
-const skippedAutoloadMode = process.execArgv.includes("--no-env-file")
+const skippedAutoloadMode: ProjectDotenvMode | undefined = process.execArgv.includes("--no-env-file")
 	? bunDotenvMode(startupBunEnv, startupNodeEnv)
 	: undefined;
+
+/** Mode variables captured before `env.ts` installed project or user dotenv values. */
+export function startupProjectEnvModes(): { BUN_ENV?: string; NODE_ENV?: string } {
+	return {
+		...(startupBunEnv === undefined ? {} : { BUN_ENV: startupBunEnv }),
+		...(startupNodeEnv === undefined ? {} : { NODE_ENV: startupNodeEnv }),
+	};
+}
+
+/** The autoload layer this process installs for `--no-env-file`, if any. */
+export function currentSkippedAutoloadMode(): ProjectDotenvMode | undefined {
+	return skippedAutoloadMode;
+}
 
 /** Mode values `env.ts` installed from a user or agent dotenv, after every project layer was chosen. */
 const userInstalledModes = new Map<string, string>();
@@ -561,15 +580,19 @@ export function projectEnvDirs(cwd: string): string[] {
 }
 
 /** The sources of every directory that applies to `cwd`. What `env.ts` installs comes first, as it decides a tie. */
-function projectDotenvSources(
-	cwd: string,
-	maxFileBytes?: number,
-	startupEnv?: Record<string, string | undefined>,
-): DotenvLayers[] {
-	const dirs = projectEnvDirs(cwd).reverse();
+function projectDotenvSources(cwd: string, options: ProjectEnvSnapshotOptions = {}): DotenvLayers[] {
+	const dirs = [...(options.dirs ?? projectEnvDirs(cwd))].reverse();
+	const skipped =
+		options.skippedAutoloadMode === undefined
+			? skippedAutoloadMode
+			: options.skippedAutoloadMode === null
+				? undefined
+				: options.skippedAutoloadMode;
 	// One directory's `NODE_ENV` also selected the files of the other, in this process or in the
 	// supervisor that started it, so a directory's own declarations do not tell which modes applied.
-	const sources = dirs.map(dir => directoryDotenvSources(dir, maxFileBytes, dirs.length > 1, startupEnv));
+	const sources = dirs.map(dir =>
+		directoryDotenvSources(dir, options.maxFileBytes, dirs.length > 1, options.startupEnv, skipped),
+	);
 	return [...sources.flatMap(([installed]) => installed ?? []), ...sources.flatMap(([, ...others]) => others)];
 }
 
@@ -589,6 +612,7 @@ function directoryDotenvSources(
 	maxFileBytes?: number,
 	modeMayDiffer = false,
 	startupEnv?: Record<string, string | undefined>,
+	skippedMode: ProjectDotenvMode | undefined = skippedAutoloadMode,
 ): DotenvLayers[] {
 	const files = new Map<string, Record<"bun" | "line", DotenvLayers>>();
 	const readFile = (file: string): Record<"bun" | "line", DotenvLayers> => {
@@ -613,28 +637,34 @@ function directoryDotenvSources(
 	const loadInstalled = (nodeEnv: string | undefined): DotenvLayers => {
 		const line = load("line", nodeEnv);
 		const declared = mergeReadings(line.declared, load("bun", nodeEnv).declared, ({ value }) => value);
-		if (skippedAutoloadMode === undefined) return { declared, incomplete: line.incomplete };
-		const skipped = load("bun", skippedAutoloadMode);
+		if (skippedMode === undefined) return { declared, incomplete: line.incomplete };
+		const skipped = load("bun", skippedMode);
 		return {
 			declared: mergeReadings(declared, skipped.declared, ({ value }) => value),
 			incomplete: line.incomplete || skipped.incomplete,
 		};
 	};
-	const liveBunEnv = selectingMode("BUN_ENV", Bun.env.BUN_ENV);
-	const liveNodeEnv = selectingMode("NODE_ENV", process.env.NODE_ENV);
-	const startupBunEnvs = new Set<string | undefined>([startupBunEnv]);
-	const startupNodeEnvs = new Set<string | undefined>([startupNodeEnv]);
-	if (startupEnv !== undefined) {
-		startupBunEnvs.add(savedEnvValue(startupEnv, "BUN_ENV"));
-		startupNodeEnvs.add(savedEnvValue(startupEnv, "NODE_ENV"));
-	}
+	// A saved startup snapshot describes the environment Bun loaded before any later live
+	// deletion. Do not let the mutable live mode select extra layers that could not have
+	// supplied that snapshot (for example development after NODE_ENV production was cleared).
+	const savedBunEnv = startupEnv === undefined ? undefined : savedEnvValue(startupEnv, "BUN_ENV");
+	const savedNodeEnv = startupEnv === undefined ? undefined : savedEnvValue(startupEnv, "NODE_ENV");
+	const liveBunEnv = startupEnv === undefined ? selectingMode("BUN_ENV", Bun.env.BUN_ENV) : savedBunEnv;
+	const liveNodeEnv = startupEnv === undefined ? selectingMode("NODE_ENV", process.env.NODE_ENV) : savedNodeEnv;
+	const startupBunEnvs = new Set<string | undefined>([startupEnv === undefined ? startupBunEnv : savedBunEnv]);
+	const startupNodeEnvs = new Set<string | undefined>([startupEnv === undefined ? startupNodeEnv : savedNodeEnv]);
 	/** Values the mode variable may have had before `source` was loaded. */
 	const origins = (
 		source: DotenvLayers,
 		name: "BUN_ENV" | "NODE_ENV",
 		startups: ReadonlySet<string | undefined>,
 	): Set<string | undefined> => {
-		const live = selectingMode(name, process.env[name]);
+		const live =
+			startupEnv === undefined
+				? selectingMode(name, process.env[name])
+				: name === "BUN_ENV"
+					? savedBunEnv
+					: savedNodeEnv;
 		const declaration = source.declared.get(canonicalEnvKey(name));
 		const supplied =
 			modeMayDiffer ||
@@ -674,7 +704,7 @@ export function projectEnvSnapshot(cwd = process.cwd(), options: ProjectEnvSnaps
 	}
 	const values: Record<string, string> = {};
 	const dynamic = new Set<string>();
-	const sources = projectDotenvSources(cwd, options.maxFileBytes, options.startupEnv);
+	const sources = projectDotenvSources(cwd, options);
 	for (const { declared } of sources) {
 		for (const [key, declaration] of declared) {
 			if (declaration.dynamic) dynamic.add(key);
@@ -720,7 +750,7 @@ function emptyBridgeProvenance(incomplete: boolean): ProjectToolBridgeProvenance
 }
 
 function collectProjectToolBridgeProvenance(cwd: string): ProjectToolBridgeProvenance {
-	const sources = projectDotenvSources(cwd, PROJECT_TOOL_BRIDGE_LAYER_MAX_BYTES);
+	const sources = projectDotenvSources(cwd, { maxFileBytes: PROJECT_TOOL_BRIDGE_LAYER_MAX_BYTES });
 	if (sources.some(source => source.incomplete)) return emptyBridgeProvenance(true);
 	const literals: Record<string, readonly string[]> = {};
 	const ambiguous = new Set<string>();

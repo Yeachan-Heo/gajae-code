@@ -7,7 +7,13 @@ import * as os from "node:os";
 import path from "node:path";
 import { type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { nativeProcessBindings } from "@gajae-code/utils/native-process";
-import { gjcChildInheritedEnv, withAbsoluteAgentDir, withoutProjectEnv } from "@gajae-code/utils/shell-config";
+import {
+	gjcChildInheritedEnv,
+	type ProjectEnvLaunchProvenance,
+	projectEnvLaunchProvenance,
+	withAbsoluteAgentDir,
+	withoutProjectEnv,
+} from "@gajae-code/utils/shell-config";
 import packageJson from "../../../package.json" with { type: "json" };
 import {
 	acquireFileLock,
@@ -25,6 +31,7 @@ import {
 	readBrokerRestartIntent,
 } from "./discovery";
 import { BROKER_HANDOFF_ABORT, BROKER_HANDOFF_ACKNOWLEDGEMENT, BROKER_HANDOFF_COMMIT } from "./hop";
+import { brokerLaunchEnvProvenanceArgs } from "./launch-environment-provenance";
 import { brokerLockHostIdentity } from "./lock-host-identity";
 import {
 	isProcessIncarnation,
@@ -376,6 +383,7 @@ export async function launchBrokerViaPosixTrampoline(
 		stderrFd?: number;
 		timeoutMs?: number;
 		retainChildUntilPublication?: boolean;
+		provenance?: ProjectEnvLaunchProvenance;
 	},
 ): Promise<BrokerLaunchResult> {
 	const timeoutMs = options.timeoutMs ?? DEFAULT_LAUNCHER_TIMEOUT_MS;
@@ -385,12 +393,16 @@ export async function launchBrokerViaPosixTrampoline(
 	const trampolineEnvironment = { ...options.env };
 	if (options.retainChildUntilPublication) trampolineEnvironment.GJC_BROKER_TRAMPOLINE_RETAIN_UNTIL_PUBLICATION = "1";
 	else delete trampolineEnvironment.GJC_BROKER_TRAMPOLINE_RETAIN_UNTIL_PUBLICATION;
-	const child = spawn(command.file, [...command.args, "--agent-dir", agentDir], {
-		detached: true,
-		stdio: ["pipe", "pipe", options.stderrFd ?? "ignore"],
-		env: trampolineEnvironment,
-		...(options.cwd ? { cwd: options.cwd } : {}),
-	});
+	const child = spawn(
+		command.file,
+		[...command.args, "--agent-dir", agentDir, ...brokerLaunchEnvProvenanceArgs(options.provenance)],
+		{
+			detached: true,
+			stdio: ["pipe", "pipe", options.stderrFd ?? "ignore"],
+			env: trampolineEnvironment,
+			...(options.cwd ? { cwd: options.cwd } : {}),
+		},
+	);
 	if (options.retainChildUntilPublication) return await launchBrokerViaRetainedPosixTrampoline(child, timeoutMs);
 	let stdout = "";
 	let acknowledgementSent = false;
@@ -1365,8 +1377,13 @@ function registerBrokerOwner(
 	owners.set(agentDir, owner);
 	return owner;
 }
+interface BrokerLaunchEnvironmentConfig {
+	environment: NodeJS.ProcessEnv;
+	provenance: ProjectEnvLaunchProvenance;
+}
+
 /** The environment a broker this process launches starts from, when the caller passes none. */
-let defaultBrokerLaunchEnvironment: NodeJS.ProcessEnv | undefined;
+let defaultBrokerLaunchEnvironment: BrokerLaunchEnvironmentConfig | undefined;
 
 /**
  * Sets the environment a broker this process launches starts from, for a process whose own
@@ -1377,8 +1394,23 @@ let defaultBrokerLaunchEnvironment: NodeJS.ProcessEnv | undefined;
  * scrubbing (session identity, `BUN_OPTIONS`, `BUN_INSPECT_PRELOAD`) still applies.
  */
 export function setBrokerLaunchEnvironment(environment: NodeJS.ProcessEnv | undefined): void {
-	defaultBrokerLaunchEnvironment =
-		environment === undefined ? undefined : withoutProjectEnv(environment, process.platform, "startup", environment);
+	if (environment === undefined) {
+		defaultBrokerLaunchEnvironment = undefined;
+		return;
+	}
+	const provenance = projectEnvLaunchProvenance(environment, "startup");
+	defaultBrokerLaunchEnvironment = {
+		environment: withoutProjectEnv(
+			environment,
+			process.platform,
+			"startup",
+			environment,
+			provenance.kind === "filtered"
+				? { dirs: provenance.dirs, skippedAutoloadMode: provenance.skippedAutoloadMode ?? null }
+				: undefined,
+		),
+		provenance,
+	};
 }
 
 /**
@@ -1406,8 +1438,15 @@ export function brokerWorkingDirectory(command: SdkInternalSpawnCommand, agentDi
  * The application snapshot is already filtered. An explicit per-launch override is trusted.
  * A relative agent directory in either starts from this process's directory.
  */
-function brokerSpawnEnvironment(command: SdkInternalSpawnCommand, override?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-	const named = override ?? defaultBrokerLaunchEnvironment;
+function brokerSpawnLaunch(
+	command: SdkInternalSpawnCommand,
+	override?: NodeJS.ProcessEnv,
+): BrokerLaunchEnvironmentConfig {
+	const named = override ?? defaultBrokerLaunchEnvironment?.environment;
+	const provenance: ProjectEnvLaunchProvenance =
+		override !== undefined
+			? { kind: "trusted" }
+			: (defaultBrokerLaunchEnvironment?.provenance ?? projectEnvLaunchProvenance(command.env, "live"));
 	const environment = sdkInternalEnvironment(
 		named ? withAbsoluteAgentDir(named) : gjcChildInheritedEnv(command.env),
 		command.kind === "bun-source",
@@ -1429,7 +1468,11 @@ function brokerSpawnEnvironment(command: SdkInternalSpawnCommand, override?: Nod
 			delete environment[name];
 	}
 	scrubUntrustedBrokerTestSignalDirectory(environment);
-	return environment;
+	return { environment, provenance };
+}
+
+function brokerSpawnEnvironment(command: SdkInternalSpawnCommand, override?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	return brokerSpawnLaunch(command, override).environment;
 }
 
 function fixtureLeaseUnavailable(): Error {
@@ -1713,8 +1756,14 @@ async function ensureBrokerOnce(
 		// Generate a nonce to bind refusal records to this specific spawn attempt,
 		// preventing false attribution from foreign brokers with colliding PIDs.
 		const spawnAttemptNonce = (await import("node:crypto")).randomUUID();
-		const brokerArgs = [...command.args, "--agent-dir", settings.agentDir];
-		const env = brokerSpawnEnvironment(command, settings.env);
+		const launch = brokerSpawnLaunch(command, settings.env);
+		const brokerArgs = [
+			...command.args,
+			"--agent-dir",
+			settings.agentDir,
+			...brokerLaunchEnvProvenanceArgs(launch.provenance),
+		];
+		const env = launch.environment;
 		const cwd = brokerWorkingDirectory(command, settings.agentDir);
 		env[BROKER_SPAWN_ATTEMPT_NONCE_ENV] = spawnAttemptNonce;
 		let spawnResult: BrokerSpawnResult;
@@ -1743,6 +1792,7 @@ async function ensureBrokerOnce(
 			const launched = await launchBrokerViaPosixTrampoline(settings.agentDir, {
 				env,
 				cwd,
+				provenance: launch.provenance,
 				...(spawnLog ? { stderrFd: spawnLog.handle.fd } : {}),
 				timeoutMs: Math.max(0, deadline - ensureBrokerTiming.now()),
 				retainChildUntilPublication: launchMode === "darwin-trampoline",

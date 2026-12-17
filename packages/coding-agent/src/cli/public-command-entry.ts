@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import { CliParseError, type CommandCtor, type CommandEntryContext } from "@gajae-code/utils/cli";
 import { getAgentDir } from "@gajae-code/utils/dirs";
+import { parseBrokerLaunchEnvProvenanceArg } from "../sdk/broker/launch-environment-provenance";
 import { isValidDaemonInternalOwnerId, requireDaemonInternalOwnerId } from "../sdk/bus/daemon-internal-cli-args";
 import {
 	PublicCommandFailure,
@@ -289,12 +290,12 @@ export function isSdkInternalArgv(argv: readonly string[]): boolean {
 	return (
 		(argv[0] === "session-host-internal" && argv.length === 1) ||
 		(argv[0] === "broker-internal" &&
-			argv.length === 3 &&
+			(argv.length === 3 || (argv.length === 4 && parseBrokerLaunchEnvProvenanceArg(argv[3] ?? "") !== undefined)) &&
 			argv[1] === "--agent-dir" &&
 			typeof argv[2] === "string" &&
 			isSafeSdkInternalAgentDir(argv[2])) ||
 		(argv[0] === "broker-trampoline-internal" &&
-			argv.length === 3 &&
+			(argv.length === 3 || (argv.length === 4 && parseBrokerLaunchEnvProvenanceArg(argv[3] ?? "") !== undefined)) &&
 			argv[1] === "--agent-dir" &&
 			typeof argv[2] === "string" &&
 			isSafeSdkInternalAgentDir(argv[2]))

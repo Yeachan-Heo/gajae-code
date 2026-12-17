@@ -12,8 +12,17 @@ import {
 	startupProjectEnvSnapshot,
 	withoutUserFileEnv,
 } from "./env";
-import { projectEnvSnapshot } from "./env-file";
+import {
+	currentSkippedAutoloadMode,
+	type ProjectDotenvMode,
+	projectEnvDirs,
+	projectEnvSnapshot,
+	savedEnvValue,
+	startupProjectEnvModes,
+} from "./env-file";
 import { $which } from "./which";
+
+export type { ProjectDotenvMode } from "./env-file";
 
 export interface ShellConfig {
 	shell: string;
@@ -120,16 +129,71 @@ export function projectDeclaredSpawnHookNames(env: Record<string, string | undef
 	);
 }
 
+export interface ProjectEnvFilterOptions {
+	/** Explicit project directories, lowest precedence first, when filtering a saved snapshot. */
+	dirs?: readonly string[];
+	/** Autoload substitute used when filtering a saved snapshot; `null` disables the process default. */
+	skippedAutoloadMode?: ProjectDotenvMode | null;
+}
+
+/**
+ * Provenance of a project-dotenv filter: where the declarations came from and which mode
+ * selected them. `trusted` marks an explicit per-launch environment the caller supplied.
+ */
+export type ProjectEnvLaunchProvenance =
+	| {
+			kind: "filtered";
+			dirs: string[];
+			modes: { BUN_ENV?: string; NODE_ENV?: string };
+			skippedAutoloadMode?: ProjectDotenvMode;
+	  }
+	| { kind: "trusted" };
+
+function savedProjectEnvModes(env: Record<string, string | undefined>): { BUN_ENV?: string; NODE_ENV?: string } {
+	const modes: { BUN_ENV?: string; NODE_ENV?: string } = {};
+	const bunEnv = savedEnvValue(env, "BUN_ENV");
+	if (bunEnv !== undefined) modes.BUN_ENV = bunEnv;
+	const nodeEnv = savedEnvValue(env, "NODE_ENV");
+	if (nodeEnv !== undefined) modes.NODE_ENV = nodeEnv;
+	return modes;
+}
+
+/**
+ * Captures the project directories and mode values that a filter of `env` uses. A saved
+ * startup snapshot keeps the mode it was captured with; a live filter uses the process's
+ * own startup mode.
+ */
+export function projectEnvLaunchProvenance(
+	env: Record<string, string | undefined>,
+	source: "live" | "startup",
+): ProjectEnvLaunchProvenance {
+	const modes = source === "startup" ? savedProjectEnvModes(env) : startupProjectEnvModes();
+	const skippedAutoloadMode = currentSkippedAutoloadMode();
+	return {
+		kind: "filtered",
+		dirs: projectEnvDirs(process.cwd()),
+		modes,
+		...(skippedAutoloadMode === undefined ? {} : { skippedAutoloadMode }),
+	};
+}
+
 /** Names `denies` accepts whose live value came from the project `.env`. */
 function projectDeclaredNames(
 	env: Record<string, string | undefined>,
 	denies: (key: string) => boolean,
 	source: "live" | "startup" = "live",
 	startupEnv?: Record<string, string | undefined>,
+	options?: ProjectEnvFilterOptions,
 ): string[] {
 	const snapshot =
 		source === "startup" && startupEnv !== undefined
-			? projectEnvSnapshot(process.cwd(), { startupEnv })
+			? projectEnvSnapshot(process.cwd(), {
+					startupEnv,
+					...(options?.dirs === undefined ? {} : { dirs: options.dirs }),
+					...(options?.skippedAutoloadMode === undefined
+						? {}
+						: { skippedAutoloadMode: options.skippedAutoloadMode }),
+				})
 			: startupProjectEnvSnapshot();
 	const names: string[] = [];
 	for (const name of Object.keys(env)) {
@@ -214,9 +278,10 @@ export function withoutProjectEnv(
 	platform: NodeJS.Platform = process.platform,
 	source: "live" | "startup" = "live",
 	startupEnv?: Record<string, string | undefined>,
+	options?: ProjectEnvFilterOptions,
 ): Record<string, string | undefined> {
 	const kept = { ...env };
-	const removed = projectDeclaredNames(kept, key => key !== "PATH", source, startupEnv);
+	const removed = projectDeclaredNames(kept, key => key !== "PATH", source, startupEnv, options);
 	for (const name of removed) {
 		const key = canonicalEnvKey(name);
 		if (platform === "win32" && isWindowsAccountDirectory(key, kept[name] ?? "")) continue;
@@ -230,6 +295,26 @@ export function withoutProjectEnv(
 		if (home !== undefined) kept.HOME = home;
 	}
 	return kept;
+}
+
+/**
+ * Whether `env` is already the result of filtering with the supplied launch provenance.
+ * Re-applying the same project-dotenv filter must leave every entry unchanged.
+ */
+export function projectEnvLaunchProvenanceMatches(
+	env: Record<string, string | undefined>,
+	provenance: ProjectEnvLaunchProvenance,
+	platform: NodeJS.Platform = process.platform,
+): boolean {
+	if (provenance.kind === "trusted") return true;
+	const startupEnv: Record<string, string | undefined> = { ...env, ...provenance.modes };
+	const expected = withoutProjectEnv(env, platform, "startup", startupEnv, {
+		dirs: provenance.dirs,
+		skippedAutoloadMode: provenance.skippedAutoloadMode ?? null,
+	});
+	const expectedNames = Object.keys(expected);
+	if (expectedNames.length !== Object.keys(env).length) return false;
+	return expectedNames.every(name => expected[name] === env[name]);
 }
 
 /**
