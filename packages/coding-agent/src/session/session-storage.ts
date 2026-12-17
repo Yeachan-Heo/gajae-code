@@ -384,10 +384,11 @@ export interface SessionStorageWriter {
 	/** Descriptor-bound identity captured from the still-open writer after fsync. */
 	statSync?(): SessionStorageStat;
 	/**
-	 * The file as this writer's last failed write left it, captured while that write still held
-	 * the cross-process append lock. Undefined when no write failed under the lock.
+	 * The file as this writer's last failed serialized operation left it. Captured while the
+	 * cross-process append lock was held, or from the pre-operation descriptor stat when lock
+	 * setup itself failed before the transcript was touched.
 	 */
-	failedLockedWriteStat?(): SessionStorageStat | undefined;
+	failedWriteStat?(): SessionStorageStat | undefined;
 	close(): Promise<void>;
 	/**
 	 * Synchronously close the underlying descriptor. The certainty-aware close
@@ -1315,7 +1316,7 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 	#appendLock: ((path: string) => SessionStorageExclusiveLock | undefined) | undefined;
 	#appendLockTarget: AppendLockTarget | undefined;
 	#appendLockHandle: SessionStorageExclusiveLock | undefined;
-	#failedLockedWriteStat: SessionStorageStat | undefined;
+	#failedWriteStat: SessionStorageStat | undefined;
 
 	#bufferSize: number | undefined;
 	#buffer: Buffer | undefined;
@@ -1394,9 +1395,36 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 
 	#writeToKernel(bytes: Uint8Array): void {
 		const buffer = this.#asBuffer(bytes);
-		let failure: unknown;
-		if (this.#appendLock && this.#appendLockTarget !== undefined && !this.#appendLockHandle) {
-			const target = this.#appendLockTarget;
+		this.#withAppendLockSync(() => {
+			let offset = 0;
+			while (offset < buffer.byteLength) {
+				this.#writeCalls++;
+				const written = fs.writeSync(this.#fd, buffer, offset, buffer.byteLength - offset);
+				if (written === 0) throw new Error("Short write");
+				offset += written;
+				this.#bytesWritten += written;
+			}
+		});
+	}
+
+	/**
+	 * Run one serialized operation under the cross-process append lock. A failure captures the
+	 * transcript identity as the operation left it: from the descriptor while the lock is still
+	 * held after a write or fsync failure, or the pre-operation descriptor stat when lock setup
+	 * itself failed before the transcript was touched.
+	 */
+	#withAppendLockSync<T>(operation: () => T): T {
+		if (!this.#appendLock || this.#appendLockTarget === undefined || this.#appendLockHandle) {
+			return operation();
+		}
+		let preLockStat: SessionStorageStat | undefined;
+		try {
+			preLockStat = statFromNode(fs.fstatSync(this.#fd, { bigint: true }));
+		} catch {
+			preLockStat = undefined;
+		}
+		const target = this.#appendLockTarget;
+		try {
 			assertAppendLockTargetUnchanged(target);
 			const deadline = Date.now() + 5_000;
 			for (;;) {
@@ -1416,26 +1444,22 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 				if (Date.now() >= deadline) throw new Error("exclusive_lock_acquire_timeout");
 				Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
 			}
-		}
-		try {
-			let offset = 0;
-			while (offset < buffer.byteLength) {
-				this.#writeCalls++;
-				const written = fs.writeSync(this.#fd, buffer, offset, buffer.byteLength - offset);
-				if (written === 0) throw new Error("Short write");
-				offset += written;
-				this.#bytesWritten += written;
-			}
+			this.#failedWriteStat = undefined;
+			return operation();
 		} catch (error) {
-			failure = error;
 			if (this.#appendLockHandle) {
-				// Still under the lock: no serialized writer has appended since these bytes.
+				// Still under the lock: no serialized writer has appended since this operation.
 				try {
-					this.#failedLockedWriteStat = statFromNode(fs.fstatSync(this.#fd, { bigint: true }));
+					this.#failedWriteStat = statFromNode(fs.fstatSync(this.#fd, { bigint: true }));
 				} catch {
-					this.#failedLockedWriteStat = undefined;
+					this.#failedWriteStat = preLockStat;
 				}
+			} else {
+				// Lock setup failed before the transcript was touched; the pre-operation stat is
+				// the file this manager may safely treat as its own.
+				this.#failedWriteStat = preLockStat;
 			}
+			throw error;
 		} finally {
 			if (this.#appendLockHandle) {
 				const appendLockHandle = this.#appendLockHandle;
@@ -1450,7 +1474,6 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 				}
 			}
 		}
-		if (failure !== undefined) throw failure;
 	}
 
 	#flushPending(): void {
@@ -1512,9 +1535,11 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 	fsyncSync(): void {
 		this.#assertOpen();
 		try {
-			this.#flushPending();
-			fs.fsyncSync(this.#fd);
-			secureOwnerOnlyFileDescriptor(this.#path, this.#fd, "verify", this.#securityContext);
+			this.#withAppendLockSync(() => {
+				this.#flushPending();
+				fs.fsyncSync(this.#fd);
+				secureOwnerOnlyFileDescriptor(this.#path, this.#fd, "verify", this.#securityContext);
+			});
 		} catch (err) {
 			throw this.#recordError(err);
 		}
@@ -1525,8 +1550,8 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 		return statFromNode(fs.fstatSync(this.#fd, { bigint: true }));
 	}
 
-	failedLockedWriteStat(): SessionStorageStat | undefined {
-		return this.#failedLockedWriteStat;
+	failedWriteStat(): SessionStorageStat | undefined {
+		return this.#failedWriteStat;
 	}
 
 	async fsync(): Promise<void> {

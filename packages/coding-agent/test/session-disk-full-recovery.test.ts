@@ -5,6 +5,7 @@ import * as path from "node:path";
 import * as native from "@gajae-code/natives";
 import { ManagedSessionDescendantStore } from "../src/session/internal/managed-session-storage";
 import { SessionManager } from "../src/session/session-manager";
+import { FileSessionStorage } from "../src/session/session-storage";
 
 const tempDirs: string[] = [];
 
@@ -212,6 +213,143 @@ describe("SessionManager disk-full recovery", () => {
 			await other.flush();
 
 			// The repair rewrite would replace the file from this manager's entries alone.
+			let failure: unknown;
+			try {
+				manager.appendMessage({ role: "user", content: "after-free", timestamp: 4 });
+				await manager.flush();
+			} catch (error) {
+				failure = error;
+			}
+			expect(String(failure)).toContain("session_transcript_changed_before_repair");
+			expect(await Bun.file(sessionFile).text()).toContain("from-other");
+		} finally {
+			await other.close().catch(() => {});
+			await manager.close().catch(() => {});
+		}
+	});
+
+	it("recovers from a disk-full append-lock setup failure once space clears", async () => {
+		const manager = await fileSession();
+		try {
+			const sessionFile = await onDisk(manager);
+			const realAcquire = FileSessionStorage.prototype.acquireExclusiveLockSync;
+			let failLock = true;
+			vi.spyOn(FileSessionStorage.prototype, "acquireExclusiveLockSync").mockImplementation(function (
+				this: FileSessionStorage,
+				...args: Parameters<FileSessionStorage["acquireExclusiveLockSync"]>
+			) {
+				if (failLock) {
+					failLock = false;
+					throw diskFullError("ENOSPC");
+				}
+				return realAcquire.call(this, ...args);
+			});
+			expect(() => manager.appendMessage({ role: "user", content: "while-full", timestamp: 2 })).toThrow("ENOSPC");
+
+			manager.appendMessage({ role: "user", content: "after-free", timestamp: 3 });
+			await manager.flush();
+			expect(await persistedContents(sessionFile)).toEqual(["before", "after-free"]);
+		} finally {
+			await manager.close();
+		}
+	});
+
+	it("recovers from a disk-full fsync once space clears", async () => {
+		const manager = await fileSession();
+		try {
+			const sessionFile = await onDisk(manager);
+			const sessionIno = fs.statSync(sessionFile, { bigint: true }).ino;
+			const realFsyncSync = fs.fsyncSync;
+			const fsyncSpy = vi.spyOn(fs, "fsyncSync").mockImplementation((fd: number) => {
+				if (fs.fstatSync(fd, { bigint: true }).ino === sessionIno) throw diskFullError("ENOSPC");
+				return realFsyncSync(fd);
+			});
+
+			manager.appendMessage({ role: "user", content: "while-full", timestamp: 2 });
+			await expect(manager.flush()).rejects.toThrow("ENOSPC");
+			fsyncSpy.mockRestore();
+
+			manager.appendMessage({ role: "user", content: "after-free", timestamp: 3 });
+			await manager.flush();
+			expect(await persistedContents(sessionFile)).toEqual(["before", "while-full", "after-free"]);
+		} finally {
+			await manager.close();
+		}
+	});
+
+	it("does not let a full-disk repair drop a later append after append-lock setup ran out of space", async () => {
+		const manager = await fileSession();
+		const sessionFile = await onDisk(manager);
+		const other = await SessionManager.open(
+			sessionFile,
+			path.dirname(sessionFile),
+			undefined,
+			"copy-retain",
+			"off",
+			"exempt",
+		);
+		try {
+			const realAcquire = FileSessionStorage.prototype.acquireExclusiveLockSync;
+			let failLock = true;
+			vi.spyOn(FileSessionStorage.prototype, "acquireExclusiveLockSync").mockImplementation(function (
+				this: FileSessionStorage,
+				...args: Parameters<FileSessionStorage["acquireExclusiveLockSync"]>
+			) {
+				if (failLock) {
+					failLock = false;
+					throw diskFullError("ENOSPC");
+				}
+				return realAcquire.call(this, ...args);
+			});
+
+			// Lock setup fails before the transcript is written. The pre-failure identity must still
+			// be recorded so a later repair cannot replace another writer's append.
+			expect(() => manager.appendMessage({ role: "user", content: "while-full", timestamp: 2 })).toThrow("ENOSPC");
+
+			other.appendMessage({ role: "user", content: "from-other", timestamp: 3 });
+			await other.flush();
+
+			let failure: unknown;
+			try {
+				manager.appendMessage({ role: "user", content: "after-free", timestamp: 4 });
+				await manager.flush();
+			} catch (error) {
+				failure = error;
+			}
+			expect(String(failure)).toContain("session_transcript_changed_before_repair");
+			expect(await Bun.file(sessionFile).text()).toContain("from-other");
+		} finally {
+			await other.close().catch(() => {});
+			await manager.close().catch(() => {});
+		}
+	});
+
+	it("does not let a full-disk repair drop a later append after fsync ran out of space", async () => {
+		const manager = await fileSession();
+		const sessionFile = await onDisk(manager);
+		const other = await SessionManager.open(
+			sessionFile,
+			path.dirname(sessionFile),
+			undefined,
+			"copy-retain",
+			"off",
+			"exempt",
+		);
+		try {
+			const sessionIno = fs.statSync(sessionFile, { bigint: true }).ino;
+			const realFsyncSync = fs.fsyncSync;
+			const fsyncSpy = vi.spyOn(fs, "fsyncSync").mockImplementation((fd: number) => {
+				if (fs.fstatSync(fd, { bigint: true }).ino === sessionIno) throw diskFullError("ENOSPC");
+				return realFsyncSync(fd);
+			});
+
+			manager.appendMessage({ role: "user", content: "while-full", timestamp: 2 });
+			await expect(manager.flush()).rejects.toThrow("ENOSPC");
+			fsyncSpy.mockRestore();
+
+			other.appendMessage({ role: "user", content: "from-other", timestamp: 3 });
+			await other.flush();
+
 			let failure: unknown;
 			try {
 				manager.appendMessage({ role: "user", content: "after-free", timestamp: 4 });

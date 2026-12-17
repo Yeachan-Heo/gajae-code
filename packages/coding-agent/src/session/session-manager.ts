@@ -2782,6 +2782,20 @@ export class SessionTranscriptChangedError extends Error {
 	}
 }
 
+/**
+ * A full-disk repair cannot prove which transcript it should replace: the failed write left no
+ * trustworthy identity, or the append lock needed to validate and replace it is unavailable.
+ */
+export class SessionTranscriptRepairUnavailableError extends Error {
+	constructor(
+		readonly sessionFile: string,
+		readonly reason: "identity_unavailable" | "append_lock_unavailable",
+	) {
+		super(`session_transcript_repair_unavailable:${reason}`);
+		this.name = "SessionTranscriptRepairUnavailableError";
+	}
+}
+
 export class SessionNearLimitRewriteError extends Error {
 	readonly code = "near_limit_rewrite" as const;
 	/** Serialized transcript size (bytes) rejected by the managed store. */
@@ -7244,8 +7258,8 @@ class NdjsonFileWriter {
 		}
 	}
 
-	failedLockedWriteStat(): SessionStorageStat | undefined {
-		return this.#writer.failedLockedWriteStat?.();
+	failedWriteStat(): SessionStorageStat | undefined {
+		return this.#writer.failedWriteStat?.();
 	}
 
 	/** Flush all buffered data to disk. Waits for all queued writes. */
@@ -8451,6 +8465,8 @@ export class SessionManager {
 	 * lock. The repair rewrite replaces only that file: any later change is another writer's.
 	 */
 	#diskFullRepairExpected: { readonly sessionFile: string; readonly stat: SessionStorageStat } | undefined;
+	/** A plain transcript full-disk failure still owes a validated repair rewrite. */
+	#plainDiskFullRepairPending = false;
 	#resumedDraftConsumed = false;
 	#ensuredOnDisk: boolean = false;
 	#recoveryHydrationContext: RecoveryHydrationContext | undefined;
@@ -9750,6 +9766,8 @@ export class SessionManager {
 		this.#clearBoundedManagedSource();
 		this.#flushed = false;
 		this.#needsFullRewriteOnNextPersist = false;
+		this.#diskFullRepairExpected = undefined;
+		this.#plainDiskFullRepairPending = false;
 		this.#ensuredOnDisk = false;
 
 		this.#artifactManager = null;
@@ -9969,6 +9987,8 @@ export class SessionManager {
 			this.#sessionName = header.title;
 			this.#titleSource = header.titleSource;
 			this.#needsFullRewriteOnNextPersist = false;
+			this.#diskFullRepairExpected = undefined;
+			this.#plainDiskFullRepairPending = false;
 			runtime.base = commit.base;
 			runtime.tail = {
 				base: commit.base,
@@ -10181,6 +10201,8 @@ export class SessionManager {
 			this.#sessionName = discovery.header.title;
 			this.#titleSource = discovery.header.titleSource;
 			this.#needsFullRewriteOnNextPersist = false;
+			this.#diskFullRepairExpected = undefined;
+			this.#plainDiskFullRepairPending = false;
 			this.#commitResidentTextStoreTransition(prepared, false);
 			this.#usageStatistics = discovery.usageStatistics;
 			this.#flushed = true;
@@ -11893,6 +11915,8 @@ export class SessionManager {
 		this.#sessionFile = stage.sessionFile;
 		this.#flushed = stage.flushed;
 		this.#needsFullRewriteOnNextPersist = false;
+		this.#diskFullRepairExpected = undefined;
+		this.#plainDiskFullRepairPending = false;
 		this.#ensuredOnDisk = stage.flushed;
 		this.#readOnlyResume = false;
 		this.#resumedDraftConsumed = false;
@@ -12281,6 +12305,8 @@ export class SessionManager {
 		this.#titleSource = newHeader.titleSource;
 		this.#flushed = true;
 		this.#needsFullRewriteOnNextPersist = false;
+		this.#diskFullRepairExpected = undefined;
+		this.#plainDiskFullRepairPending = false;
 		this.#ensuredOnDisk = true;
 		this.#commitResidentTextStoreTransition(transition);
 		this.#adoptManagedPersistIdentity(newSessionFile);
@@ -13707,11 +13733,14 @@ export class SessionManager {
 			// it left it, so the repair rewrite is not refused as another writer's change.
 			const leftBehind = diskFullAppendIdentity(normalized);
 			if (leftBehind) this.#managedPersistExpectedIdentity = leftBehind;
-			// A plain transcript is repaired only from the file a failed locked write left; a failure
-			// of the repair itself leaves that file as it was, so an earlier capture still holds.
-			const plainLeftBehind = this.#persistWriter?.failedLockedWriteStat();
-			if (plainLeftBehind && this.#persistWriterPath)
-				this.#diskFullRepairExpected = { sessionFile: this.#persistWriterPath, stat: plainLeftBehind };
+			// A plain transcript is repaired only from the file a failed serialized operation left; a
+			// failure of the repair itself leaves that file as it was, so an earlier capture still holds.
+			if (this.destination.kind !== "managed") {
+				const plainLeftBehind = this.#persistWriter?.failedWriteStat();
+				if (plainLeftBehind && this.#persistWriterPath)
+					this.#diskFullRepairExpected = { sessionFile: this.#persistWriterPath, stat: plainLeftBehind };
+				this.#plainDiskFullRepairPending = true;
+			}
 			// A strictly resumed session skips ordinary rewrite debt at close; mark the repair as
 			// a pending mutation so closeStrict() publishes it or reports the failure.
 			if (this.#readOnlyResume) this.#strictResumeMutationPending = true;
@@ -17827,11 +17856,12 @@ export class SessionManager {
 			}
 			const dir = path.resolve(sessionFile, "..");
 			const tempPath = path.join(dir, `.${path.basename(sessionFile)}.${Snowflake.next()}.tmp`);
-			const writer = new NdjsonFileWriter(this.#storage, tempPath, { flags: "w" });
 			// A disk-full repair holds the append lock from its check through the replace, so no
 			// serialized append lands between them.
-			const repairLock = this.#needsFullRewriteOnNextPersist ? this.#lockDiskFullRepairSync(sessionFile) : undefined;
+			const repairLock = this.#plainDiskFullRepairPending ? this.#lockDiskFullRepairSync(sessionFile) : undefined;
+			let writer: NdjsonFileWriter | undefined;
 			try {
+				writer = new NdjsonFileWriter(this.#storage, tempPath, { flags: "w" });
 				for (const entry of entries) {
 					writer.writeSync(entry);
 				}
@@ -17840,13 +17870,14 @@ export class SessionManager {
 				const replacement = this.#replaceSessionFileSync(tempPath, sessionFile);
 				if (replacement.kind === "restored_previous") throw replacement.error;
 				this.#diskFullRepairExpected = undefined;
+				this.#plainDiskFullRepairPending = false;
 			} catch (err) {
 				// closeSync is now truthful and may throw; wrap the best-effort cleanup so
 				// the original error (write/close failure) is the one surfaced, not the
 				// cleanup failure. The rename above was already skipped because closeSync
 				// threw before it.
 				try {
-					writer.closeSync();
+					writer?.closeSync();
 				} catch {
 					// Best-effort cleanup of the temp writer's descriptor.
 				}
@@ -17867,23 +17898,28 @@ export class SessionManager {
 	 * failed write left. Another writer may have appended once space returned; replacing its file
 	 * from this manager's entries would drop that record, so the repair fails closed instead.
 	 */
-	#lockDiskFullRepairSync(sessionFile: string): SessionStorageExclusiveLock | undefined {
+	#lockDiskFullRepairSync(sessionFile: string): SessionStorageExclusiveLock {
 		const repair = this.#diskFullRepairExpected;
-		// A capture from a session this manager has since left says nothing about this file.
-		if (!repair || path.resolve(repair.sessionFile) !== path.resolve(sessionFile)) return undefined;
+		// A repair must start from the transcript a failed operation left. Without that capture,
+		// or for a different file, another writer's append may already be in the transcript and
+		// replacing it from this manager's entries would drop that record.
+		if (!repair || path.resolve(repair.sessionFile) !== path.resolve(sessionFile))
+			throw new SessionTranscriptRepairUnavailableError(sessionFile, "identity_unavailable");
 		const expected = repair.stat;
 		const lock = acquireTranscriptAppendLockSync(this.#storage, sessionFile);
+		if (!lock) throw new SessionTranscriptRepairUnavailableError(sessionFile, "append_lock_unavailable");
 		try {
 			const current = this.#storage.statSync(sessionFile);
 			if (
 				current.dev !== expected.dev ||
 				current.ino !== expected.ino ||
 				current.size !== expected.size ||
-				current.mtimeNs !== expected.mtimeNs
+				current.mtimeNs !== expected.mtimeNs ||
+				current.ctimeNs !== expected.ctimeNs
 			)
 				throw new SessionTranscriptChangedError(sessionFile);
 		} catch (error) {
-			lock?.releaseSync();
+			lock.releaseSync();
 			throw error;
 		}
 		return lock;
@@ -18290,6 +18326,8 @@ export class SessionManager {
 			}
 		}
 		this.#needsFullRewriteOnNextPersist = false;
+		this.#diskFullRepairExpected = undefined;
+		this.#plainDiskFullRepairPending = false;
 		this.#flushed = stage.persistsToExistingFile;
 		this.#ensuredOnDisk = stage.persistsToExistingFile;
 		if (stage.persistsToExistingFile && this.#readOnlyResume && this.#sessionFile) {
@@ -18843,6 +18881,8 @@ export class SessionManager {
 			// replacement. Report terminal failure, never retry a write after releasing claims.
 			this.#strictWriterSettled = true;
 			this.#needsFullRewriteOnNextPersist = false;
+			this.#diskFullRepairExpected = undefined;
+			this.#plainDiskFullRepairPending = false;
 			this.#strictResumeMutationPending = false;
 			// Do not replay the live size error through #recordPersistError: it would rearm the rewrite.
 			const failure = new Error(
@@ -18898,6 +18938,8 @@ export class SessionManager {
 			this.#persistError instanceof ManagedAppendIdentityMismatchError
 		) {
 			this.#needsFullRewriteOnNextPersist = false;
+			this.#diskFullRepairExpected = undefined;
+			this.#plainDiskFullRepairPending = false;
 			this.#strictResumeMutationPending = false;
 			this.#managedPersistExpectedIdentity = undefined;
 			this.#persistError = undefined;
