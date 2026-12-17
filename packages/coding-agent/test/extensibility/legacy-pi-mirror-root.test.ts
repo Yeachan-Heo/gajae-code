@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { spawnSync } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -231,6 +232,57 @@ describe("legacy-pi extension mirrors", () => {
 		expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
 		expect((await fs.readdir(tempRoot)).filter(name => name.startsWith("gjc-legacy-pi-mirror-"))).toEqual([]);
 	});
+
+	it("loads a static attributed relative JSON import from the mirror", async () => {
+		const sourceDir = await tempDir("gjc-legacy-pi-json-source-");
+		await fs.writeFile(
+			path.join(sourceDir, "config.json"),
+			JSON.stringify({ label: "from '@gajae-code/ai'", answer: 42 }),
+		);
+		const entry = path.join(sourceDir, "index.ts");
+		await fs.writeFile(
+			entry,
+			[
+				'import config, { answer } from "./config.json" with { type: "json" };',
+				"export const label = config.label;",
+				"export const value = config;",
+				"export const number = answer;",
+			].join("\n"),
+		);
+		const tempRoot = await tempDir("gjc-legacy-pi-json-tmp-");
+		useTempRoot(tempRoot);
+
+		const loaded = (await loadLegacyPiModule(entry)) as {
+			label: string;
+			value: { label: string; answer: number };
+			number: number;
+		};
+
+		expect(loaded).toMatchObject({
+			label: "from '@gajae-code/ai'",
+			value: { label: "from '@gajae-code/ai'", answer: 42 },
+			number: 42,
+		});
+	});
+
+	it.skipIf(process.platform !== "darwin")(
+		"clears inherited ACLs on the macOS mirror root before mirroring",
+		async () => {
+			const entry = await writeExtension();
+			const tempRoot = await tempDir("gjc-legacy-pi-acl-tmp-");
+			const added = spawnSync("/bin/chmod", ["+a", "everyone allow read,file_inherit,directory_inherit", tempRoot], {
+				encoding: "utf8",
+			});
+			if (added.status !== 0) throw new Error(`chmod +a failed: ${added.stderr || added.error?.message}`);
+			useTempRoot(tempRoot);
+
+			const loaded = (await loadLegacyPiModule(entry)) as { mirroredAt: string; mirrorDir: string; value: string };
+
+			expect(loaded.value).toBe("helper");
+			expect(verifyOwnerOnlyPathSecurity(loaded.mirrorDir, "directory")).toMatchObject({ ok: true });
+			expect(verifyOwnerOnlyPathSecurity(loaded.mirroredAt, "file")).toMatchObject({ ok: true });
+		},
+	);
 
 	it("keeps the mirrored module path usable from the extension factory", async () => {
 		const sourceDir = await tempDir("gjc-legacy-pi-factory-source-");

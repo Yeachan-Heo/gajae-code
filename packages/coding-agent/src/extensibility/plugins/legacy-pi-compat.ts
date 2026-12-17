@@ -2,7 +2,11 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as url from "node:url";
-import { applyOwnerOnlyPathSecurity, verifyOwnerOnlyPathSecurityExpected } from "@gajae-code/natives";
+import {
+	applyOwnerOnlyPathSecurity,
+	verifyOwnerOnlyPathSecurity,
+	verifyOwnerOnlyPathSecurityExpected,
+} from "@gajae-code/natives";
 import { isEnoent, postmortem } from "@gajae-code/utils";
 import { ownedTempRootTemplate, resolveTempRoot } from "../../gjc-runtime/owned-temp-root";
 
@@ -236,6 +240,10 @@ async function rewriteLegacyPiImportsForRuntime(
 	return rewriteBareImportsForLegacyExtension(withLegacyRemap, importerPath);
 }
 
+function isJsonSourcePath(filePath: string): boolean {
+	return path.extname(filePath).toLowerCase() === ".json";
+}
+
 async function mirrorLegacyPiFile(sourcePath: string, state: LegacyPiMirrorState): Promise<string> {
 	const resolvedPath = path.resolve(sourcePath);
 	const cached = state.seen.get(resolvedPath);
@@ -247,13 +255,16 @@ async function mirrorLegacyPiFile(sourcePath: string, state: LegacyPiMirrorState
 	state.seen.set(resolvedPath, mirrorPath);
 
 	const raw = await Bun.file(resolvedPath).text();
-	const rewritten = await rewriteLegacyPiImportsForRuntime(raw, resolvedPath, state);
-	state.sources.set(path.resolve(mirrorPath), rewritten);
+	// JSON is data, not code: keep it verbatim so import-like string values are not rewritten.
+	const mirroredSource = isJsonSourcePath(resolvedPath)
+		? raw
+		: await rewriteLegacyPiImportsForRuntime(raw, resolvedPath, state);
+	state.sources.set(path.resolve(mirrorPath), mirroredSource);
 	await assertPrivateMirrorRoot(state.root);
 	const handle = await fs.open(mirrorPath, "wx", 0o600);
 	try {
 		await assertPrivateMirrorRoot(state.root);
-		await handle.writeFile(rewritten);
+		await handle.writeFile(mirroredSource);
 	} finally {
 		await handle.close();
 	}
@@ -307,6 +318,12 @@ async function assertPrivateMirrorRoot(root: PrivateMirrorRoot): Promise<void> {
 	const ownedByCurrentUser = typeof process.getuid !== "function" || stat.uid === BigInt(process.getuid());
 	if (!ownedByCurrentUser || (stat.mode & 0o777n) !== 0o700n || !belongsToPrivateMirrorRoot(root, stat)) {
 		throw new Error("Legacy extension mirror root changed or is no longer owner-private");
+	}
+	if (process.platform === "darwin") {
+		const verified = verifyOwnerOnlyPathSecurity(root.path, "directory");
+		if (verified?.ok !== true) {
+			throw new Error("Legacy extension mirror root changed or is no longer owner-private");
+		}
 	}
 }
 
@@ -375,6 +392,17 @@ function installMirrorModulePlugin(root: PrivateMirrorRoot, sources: ReadonlyMap
 				if (contents === undefined) {
 					throw new Error("Legacy extension mirror module is not from the verified mirror");
 				}
+				if (isJsonSourcePath(args.path)) {
+					// Bun's runtime JSON loader is selected by extension; an onLoad hook must preserve
+					// its default export and top-level named exports through the object loader.
+					const parsed: unknown = JSON.parse(contents);
+					const exports: Record<string, unknown> = {};
+					if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+						Object.assign(exports, parsed);
+					}
+					exports.default = parsed;
+					return { exports, loader: "object" };
+				}
 				return { contents, loader: getLoader(args.path) };
 			});
 		},
@@ -389,8 +417,9 @@ function installMirrorModulePlugin(root: PrivateMirrorRoot, sources: ReadonlyMap
  * ACL check instead.
  *
  * POSIX parents are verified against cross-user replacement before the root is created, and the
- * directory identity is re-validated before every mirror write and before the import. Windows
- * re-validates the exact native identity captured with `{ bigint: true }`. All mirror files are
+ * directory identity (plus native ACL state on macOS) is re-validated before every mirror write
+ * and before the import. Windows re-validates the exact native identity captured with
+ * `{ bigint: true }`. All mirror files are
  * created with exclusive create so a replacement directory cannot redirect a write through a
  * pre-created symlink, and module loading is bound to the verified rewritten sources.
  */
@@ -410,11 +439,21 @@ async function createPrivateMirrorRoot(): Promise<PrivateMirrorRoot> {
 			assertPrivateMirrorRootWindows(root);
 			return root;
 		}
-		await fs.chmod(rootPath, 0o700);
+		if (process.platform === "darwin") {
+			// Clear and verify any inherited extended ACLs before mirroring files under the root.
+			const applied = applyOwnerOnlyPathSecurity(rootPath, "directory");
+			if (applied?.ok !== true) throw new Error("Legacy extension mirror root is not owner-private");
+		} else {
+			await fs.chmod(rootPath, 0o700);
+		}
 		const stat = await fs.lstat(rootPath, { bigint: true });
 		const ownedByCurrentUser = typeof process.getuid !== "function" || stat.uid === BigInt(process.getuid());
 		if (!stat.isDirectory() || stat.isSymbolicLink() || !ownedByCurrentUser || (stat.mode & 0o777n) !== 0o700n)
 			throw new Error("Legacy extension mirror root is not owner-private");
+		if (process.platform === "darwin") {
+			const verified = verifyOwnerOnlyPathSecurity(rootPath, "directory");
+			if (verified?.ok !== true) throw new Error("Legacy extension mirror root is not owner-private");
+		}
 		return { path: rootPath, dev: stat.dev, ino: stat.ino };
 	} catch (error) {
 		await fs.rm(rootPath, { recursive: true, force: true }).catch(() => {});
