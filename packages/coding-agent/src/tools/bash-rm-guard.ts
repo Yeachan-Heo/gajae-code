@@ -113,6 +113,8 @@ interface State {
 	};
 	/** Whether shell tracing may expand PS4 command substitutions. */
 	xtrace: boolean | undefined;
+	/** Bash physical-directory mode for cd/pushd; undefined when unknown. */
+	physicalDirectory: boolean | undefined;
 	/** Trap handlers that may be active for each canonical signal. */
 	traps: Map<string, string[]>;
 }
@@ -212,7 +214,51 @@ const OPTIONS_WITH_ARGUMENT: Record<string, Set<string>> = {
 	timeout: new Set(["-k", "-s"]),
 	find: new Set(["-D"]),
 };
+const SUDO_SHORT_FLAGS = new Set(["A", "B", "b", "E", "e", "H", "i", "K", "k", "l", "N", "n", "P", "S", "s", "V", "v"]);
+const SUDO_SHORT_WITH_ARGUMENT = new Set(["C", "D", "g", "h", "p", "r", "R", "T", "t", "U", "u"]);
+const SUDO_LONG_FLAGS = new Set([
+	"--askpass",
+	"--background",
+	"--bell",
+	"--edit",
+	"--help",
+	"--list",
+	"--login",
+	"--no-update",
+	"--non-interactive",
+	"--preserve-env",
+	"--preserve-groups",
+	"--remove-timestamp",
+	"--reset-timestamp",
+	"--set-home",
+	"--shell",
+	"--stdin",
+	"--validate",
+	"--version",
+]);
+const SUDO_LONG_WITH_ARGUMENT = new Set([
+	"--chdir",
+	"--chroot",
+	"--close-from",
+	"--command-timeout",
+	"--group",
+	"--host",
+	"--other-user",
+	"--prompt",
+	"--role",
+	"--type",
+	"--user",
+]);
 const ASSIGNMENT = /^([A-Za-z_][A-Za-z0-9_]*)(\+?)=/u;
+
+interface UnwrappedWords {
+	words: Word[];
+	chdirs: (string | undefined)[];
+	child: State;
+	error?: string;
+	splitString?: { script: string; rest: Word[] };
+	unmodeledScope?: string;
+}
 const DECLARATIONS = new Set(["export", "declare", "typeset", "local", "readonly"]);
 // POSIX special builtins retain prefix assignments in some shells/modes; model
 // the assignment as possibly persisting so neither Bash mode can bypass a check.
@@ -2447,20 +2493,11 @@ function accountHomeForUser(user: string | undefined, ctx: Context): string | un
 }
 
 /** Keep command-local assignments separate from the shell expanding argv. */
-function unwrapWords(
-	words: Word[],
-	state: State,
-	ctx: Context,
-): {
-	words: Word[];
-	chdirs: (string | undefined)[];
-	child: State;
-	error?: string;
-	splitString?: { script: string; rest: Word[] };
-} {
+function unwrapWords(words: Word[], state: State, ctx: Context): UnwrappedWords {
 	const chdirs: (string | undefined)[] = [];
 	let child = state;
 	let wrapped = false;
+	let unmodeledScope: string | undefined;
 	let index = 0;
 	while (index < words.length) {
 		const word = words[index]!;
@@ -2506,22 +2543,56 @@ function unwrapWords(
 			index += 1;
 			if (option === "--") break;
 			if (name === "sudo") {
-				if (option === "-u" || option === "--user") {
-					sudoUser = textOf(words[index++], state, ctx);
-					continue;
+				const invalid = () => ({ words: [], chdirs, child, error: "sudo options cannot be checked" });
+				const operand = (): string | undefined => {
+					if (index >= words.length) return undefined;
+					const value = textOf(words[index], state, ctx);
+					if (value === undefined) return undefined;
+					index += 1;
+					return value;
+				};
+				if (option.startsWith("--")) {
+					const equals = option.indexOf("=");
+					const optionName = equals === -1 ? option : option.slice(0, equals);
+					const attached = equals === -1 ? undefined : option.slice(equals + 1);
+					if (SUDO_LONG_FLAGS.has(optionName)) {
+						if (attached !== undefined && optionName !== "--preserve-env") return invalid();
+						if (optionName === "--login") sudoLogin = true;
+						continue;
+					}
+					if (SUDO_LONG_WITH_ARGUMENT.has(optionName)) {
+						const value = attached !== undefined ? attached : operand();
+						if (value === undefined || value === "") return invalid();
+						if (optionName === "--user") sudoUser = value;
+						if (optionName === "--chdir") {
+							sudoChdir = true;
+							chdirs.push(value.startsWith("~") ? undefined : value);
+						}
+						continue;
+					}
+					return invalid();
 				}
-				if (option.startsWith("--user=")) {
-					sudoUser = option.slice("--user=".length);
-					continue;
+				const flags = option.slice(1);
+				if (flags.length === 0) return invalid();
+				for (let pos = 0; pos < flags.length; pos += 1) {
+					const flag = flags[pos]!;
+					if (flag === "i") {
+						sudoLogin = true;
+						continue;
+					}
+					if (SUDO_SHORT_FLAGS.has(flag)) continue;
+					if (!SUDO_SHORT_WITH_ARGUMENT.has(flag)) return invalid();
+					const attached = flags.slice(pos + 1);
+					const value = attached !== "" ? attached : operand();
+					if (value === undefined || value === "") return invalid();
+					if (flag === "u") sudoUser = value;
+					if (flag === "D") {
+						sudoChdir = true;
+						chdirs.push(value.startsWith("~") ? undefined : value);
+					}
+					break;
 				}
-				if (option.startsWith("-u") && !option.startsWith("--") && option.length > 2) {
-					sudoUser = option.slice(2);
-					continue;
-				}
-				if (option === "-i" || option === "--login") {
-					sudoLogin = true;
-					continue;
-				}
+				continue;
 			}
 			if (name === "time") {
 				if (/^(?:-[apqvV]*[fo]|--format|--output)$/u.test(option)) index += 1;
@@ -2569,18 +2640,6 @@ function unwrapWords(
 					return invalid();
 				}
 				continue;
-			}
-			if (name === "sudo") {
-				const shortDir = "-D";
-				if (option.startsWith(shortDir) || option === "--chdir" || option.startsWith("--chdir=")) {
-					const dir =
-						option === shortDir || option === "--chdir"
-							? textOf(words[index++], state, ctx)
-							: option.slice(option.startsWith(shortDir) ? 2 : "--chdir=".length);
-					sudoChdir = true;
-					chdirs.push(dir?.startsWith("~") ? undefined : dir);
-					continue;
-				}
 			}
 			if (name === "env") {
 				const invalid = () => ({ words: [], chdirs, child, error: "env options cannot be checked" });
@@ -2637,7 +2696,13 @@ function unwrapWords(
 					if (optionName === "--split-string") {
 						const script = optionValue();
 						if (script === undefined) return invalid();
-						return { words: [], chdirs, child, splitString: { script, rest: words.slice(index) } };
+						return {
+							words: [],
+							chdirs,
+							child,
+							splitString: { script, rest: words.slice(index) },
+							unmodeledScope,
+						};
 					}
 					if (
 						optionName === "--block-signal" ||
@@ -2666,7 +2731,13 @@ function unwrapWords(
 						if (flagValue === "") return invalid();
 						chdirs.push(flagValue);
 					} else if (flag === "S") {
-						return { words: [], chdirs, child, splitString: { script: flagValue, rest: words.slice(index) } };
+						return {
+							words: [],
+							chdirs,
+							child,
+							splitString: { script: flagValue, rest: words.slice(index) },
+							unmodeledScope,
+						};
 					}
 					// env -a/--argv0 changes only the child's argv[0], not the executed command.
 					break;
@@ -2675,15 +2746,17 @@ function unwrapWords(
 			}
 			if (withArgument?.has(option)) index += 1;
 		}
-		// sudo -i/--login starts the command in the target user's home directory.
+		// sudo -i/--login starts the command in the target user's home directory
+		// through the target user's login shell, whose startup files are unmodeled.
 		if (name === "sudo" && sudoLogin) {
 			const home = sudoChdir ? undefined : accountHomeForUser(sudoUser, ctx);
 			chdirs.push(home);
+			unmodeledScope ??= "sudo login shell startup files can redefine deletion commands";
 		}
 		// `timeout DURATION command ...`
 		if (name === "timeout") index += 1;
 	}
-	return { words: words.slice(index), chdirs, child };
+	return { words: words.slice(index), chdirs, child, unmodeledScope };
 }
 
 const ENV_SPLIT_ESCAPES: Record<string, string> = {
@@ -2939,6 +3012,7 @@ function applySetEffects(args: Word[], state: State, ctx: Context) {
 		const text = textOf(args[index], state, ctx);
 		if (text === undefined) {
 			state.xtrace = undefined;
+			state.physicalDirectory = undefined;
 			return;
 		}
 		if (text === "--" || text === "-" || text === "+" || !/^[-+]/u.test(text)) return;
@@ -2946,6 +3020,7 @@ function applySetEffects(args: Word[], state: State, ctx: Context) {
 		let flags = text.slice(1);
 		if (!/^[A-Za-z]*$/u.test(flags)) {
 			state.xtrace = undefined;
+			state.physicalDirectory = undefined;
 			return;
 		}
 		while (flags.length > 0) {
@@ -2953,6 +3028,10 @@ function applySetEffects(args: Word[], state: State, ctx: Context) {
 			flags = flags.slice(1);
 			if (flag === "x") {
 				state.xtrace = enable;
+				continue;
+			}
+			if (flag === "P") {
+				state.physicalDirectory = enable;
 				continue;
 			}
 			if (flag === "o") {
@@ -2966,9 +3045,11 @@ function applySetEffects(args: Word[], state: State, ctx: Context) {
 				}
 				if (option === undefined) {
 					state.xtrace = undefined;
+					state.physicalDirectory = undefined;
 					return;
 				}
 				if (option === "xtrace") state.xtrace = enable;
+				else if (option === "physical") state.physicalDirectory = enable;
 			}
 		}
 	}
@@ -3009,6 +3090,7 @@ function cloneState(state: State): State {
 		cwdUnknown: state.cwdUnknown,
 		globOptions: { ...state.globOptions },
 		xtrace: state.xtrace,
+		physicalDirectory: state.physicalDirectory,
 		traps: cloneTraps(state.traps),
 	};
 }
@@ -3275,7 +3357,122 @@ function checkActiveTraps(state: State, ctx: Context, depth: number): string | u
 			}
 			mergeGlobOptions(state, deliveryState);
 			if (deliveryState.xtrace !== state.xtrace) state.xtrace = undefined;
+			if (deliveryState.physicalDirectory !== state.physicalDirectory) state.physicalDirectory = undefined;
 		}
+	}
+	return undefined;
+}
+
+function checkSuInvocation(args: Word[], state: State, ctx: Context, depth: number): string | undefined {
+	let commandWord: Word | undefined;
+	let commandText: string | undefined;
+	let index = 0;
+	let endOptions = false;
+	const setCommand = (word: Word | undefined, text: string | undefined) => {
+		commandWord = word;
+		commandText = text;
+	};
+	const operand = (): Word | undefined => {
+		if (index >= args.length) return undefined;
+		return args[index++]!;
+	};
+	while (index < args.length) {
+		const word = args[index]!;
+		const text = textOf(word, state, ctx);
+		if (text === undefined) return refusal("su arguments cannot be checked");
+		if (!endOptions && text === "--") {
+			endOptions = true;
+			index += 1;
+			continue;
+		}
+		if (!endOptions && text === "-") {
+			index += 1;
+			continue;
+		}
+		if (!endOptions && text.startsWith("--")) {
+			const equals = text.indexOf("=");
+			const name = equals === -1 ? text : text.slice(0, equals);
+			const attached = equals === -1 ? undefined : text.slice(equals + 1);
+			index += 1;
+			if (name === "--command" || name === "--session-command") {
+				if (attached !== undefined) {
+					if (attached === "") return refusal("su command arguments cannot be checked");
+					setCommand(undefined, attached);
+				} else {
+					const value = operand();
+					if (!value) return refusal("su command arguments cannot be checked");
+					setCommand(value, undefined);
+				}
+				continue;
+			}
+			if (
+				name === "--shell" ||
+				name === "--group" ||
+				name === "--supp-group" ||
+				name === "--whitelist-environment"
+			) {
+				if (attached === undefined && !operand()) return refusal("su options cannot be checked");
+				continue;
+			}
+			if (["--login", "--preserve-environment", "--fast", "--pty", "--help", "--version"].includes(name)) {
+				if (attached !== undefined) return refusal("su options cannot be checked");
+				continue;
+			}
+			return refusal("su options cannot be checked");
+		}
+		if (!endOptions && text.startsWith("-") && text.length > 1) {
+			index += 1;
+			const flags = text.slice(1);
+			for (let pos = 0; pos < flags.length; pos += 1) {
+				const flag = flags[pos]!;
+				if (flag === "l" || flag === "m" || flag === "p" || flag === "f" || flag === "P") continue;
+				if (flag !== "c" && flag !== "s" && flag !== "g" && flag !== "G" && flag !== "w") {
+					return refusal("su options cannot be checked");
+				}
+				const attached = flags.slice(pos + 1);
+				if (flag === "c") {
+					if (attached !== "") {
+						setCommand(undefined, attached);
+					} else {
+						const value = operand();
+						if (!value) return refusal("su command arguments cannot be checked");
+						setCommand(value, undefined);
+					}
+				} else if (attached === "" && !operand()) {
+					return refusal("su options cannot be checked");
+				}
+				break;
+			}
+			continue;
+		}
+		index += 1;
+	}
+	if (commandText !== undefined || commandWord !== undefined) {
+		let scripts: string[];
+		if (commandText !== undefined) {
+			scripts = [commandText];
+		} else {
+			const expansions = expandWord(commandWord!, state, ctx);
+			if (
+				expansions.length === 0 ||
+				expansions.some(expansion => expansion.globbed || expansion.text === undefined)
+			) {
+				return refusal("su command arguments cannot be checked");
+			}
+			scripts = expansions.map(expansion => expansion.script);
+		}
+		if (scripts.some(script => script.includes(UNKNOWN))) {
+			return refusal("su command arguments cannot be checked");
+		}
+		const scopedCtx: Context = {
+			...ctx,
+			unmodeledScope:
+				ctx.unmodeledScope ?? "su runs the command through the target user's shell, which cannot be checked",
+		};
+		const problem = checkNested(scripts, state, scopedCtx, depth);
+		ctx.linksMayChange ||= scopedCtx.linksMayChange;
+		ctx.requiresFreshShell ||= scopedCtx.requiresFreshShell;
+		return problem;
 	}
 	return undefined;
 }
@@ -3299,6 +3496,25 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 		}
 		unwrapped.child = { ...unwrapped.child, cwds: state.cwds, cwdUnknown: state.cwdUnknown };
 	}
+	if (unwrapped.unmodeledScope && !ctx.unmodeledScope) {
+		const previousScope = ctx.unmodeledScope;
+		ctx.unmodeledScope = unwrapped.unmodeledScope;
+		try {
+			return checkUnwrappedSimple(simple, state, ctx, depth, unwrapped);
+		} finally {
+			ctx.unmodeledScope = previousScope;
+		}
+	}
+	return checkUnwrappedSimple(simple, state, ctx, depth, unwrapped);
+}
+
+function checkUnwrappedSimple(
+	simple: Simple,
+	state: State,
+	ctx: Context,
+	depth: number,
+	unwrapped: UnwrappedWords,
+): string | undefined {
 	if (unwrapped.splitString) {
 		const { script, rest } = unwrapped.splitString;
 		if (depth >= MAX_DEPTH) return refusal("the command is nested too deeply to check");
@@ -3325,7 +3541,7 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 	const identity = resolveExecutableIdentity(program, state, ctx);
 	const base = identity.base;
 	const knownDispatch =
-		["rm", "find", "xargs", "eval", "trap"].includes(base) || SHELLS.has(base) || WRAPPERS.has(base);
+		["rm", "find", "xargs", "eval", "trap", "su"].includes(base) || SHELLS.has(base) || WRAPPERS.has(base);
 	if (!knownDispatch && unverifiedExecutableAlias(identity, args, state, ctx)) {
 		return refusal("the executable's identity cannot be established before checking recursive deletion");
 	}
@@ -3338,7 +3554,7 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 
 	// Prior shell variables, options and cwd are not part of preflight's input.
 	if (
-		["rm", "find", "xargs", "eval", "trap"].includes(base) ||
+		["rm", "find", "xargs", "eval", "trap", "su"].includes(base) ||
 		SHELLS.has(base) ||
 		name.parts.some(part => part.kind !== "text")
 	) {
@@ -3428,6 +3644,10 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 				const enable = text.startsWith("-");
 				if (text.includes("o")) {
 					if (base === "bash" && option === "xtrace") xtrace = enable;
+					if (base === "bash" && option === "physical") {
+						if (nestedState === unwrapped.child) nestedState = cloneState(unwrapped.child);
+						nestedState.physicalDirectory = enable;
+					}
 					if (base === "zsh" && option !== undefined) {
 						const normalized = option.toLowerCase().replace(/_/gu, "");
 						if (normalized === "norcs") zshNoRcs = enable;
@@ -3481,6 +3701,9 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 			return problem;
 		}
 		return checkNested(scripts ?? [], nestedState, ctx, depth);
+	}
+	if (base === "su") {
+		return checkSuInvocation(args, state, ctx, depth);
 	}
 	if (base === "xargs") {
 		const parsed = parseXargsOptions(args, state, ctx);
@@ -3729,7 +3952,7 @@ function updateOldPwdAfterDirectoryChange(state: State, priorCwds: readonly stri
 
 function changeDirectory(simple: Simple, program: string, args: Word[], state: State, child: State, ctx: Context) {
 	let index = 0;
-	let physical = false;
+	let physical: boolean | undefined;
 	const priorCwds = [...state.cwds];
 	const priorCwdUnknown = state.cwdUnknown;
 	const invalidateOldPwd = () => state.vars.set("OLDPWD", [unknown()]);
@@ -3755,6 +3978,12 @@ function changeDirectory(simple: Simple, program: string, args: Word[], state: S
 		? expandWord(operand, state, ctx)
 		: (child.vars.get("HOME") ?? [literal(homeText(child, ctx))]);
 	if (program === "popd" || args.length > index + 1 || (!operand && program === "pushd")) {
+		state.cwdUnknown = true;
+		invalidateOldPwd();
+		return;
+	}
+	const effectivePhysical = physical ?? state.physicalDirectory;
+	if (effectivePhysical === undefined) {
 		state.cwdUnknown = true;
 		invalidateOldPwd();
 		return;
@@ -3786,7 +4015,7 @@ function changeDirectory(simple: Simple, program: string, args: Word[], state: S
 			return;
 		}
 		for (const cwd of state.cwds) {
-			const resolved = physical ? resolvePhysicalDirectory(cwd, dir, ctx) : ctx.pathApi.resolve(cwd, dir);
+			const resolved = effectivePhysical ? resolvePhysicalDirectory(cwd, dir, ctx) : ctx.pathApi.resolve(cwd, dir);
 			if (resolved === undefined) {
 				state.cwdUnknown = true;
 				invalidateOldPwd();
@@ -4076,6 +4305,7 @@ function checkScript(script: string, state: State, ctx: Context, depth: number):
 				mergeTraps(state.traps, entry.traps);
 				mergeGlobOptions(state, entry);
 				if (state.xtrace !== entry.xtrace) state.xtrace = undefined;
+				if (state.physicalDirectory !== entry.physicalDirectory) state.physicalDirectory = undefined;
 				// Recheck earlier uses with loop-carried mutations. Only replay the
 				// outer loop to keep work bounded even for deeply nested loops.
 				if (!loops.length) {
@@ -4125,6 +4355,7 @@ function checkScript(script: string, state: State, ctx: Context, depth: number):
 			mergeTraps(state.traps, before.traps);
 			mergeGlobOptions(state, before);
 			if (state.xtrace !== before.xtrace) state.xtrace = undefined;
+			if (state.physicalDirectory !== before.physicalDirectory) state.physicalDirectory = undefined;
 		}
 		const trapProblem = checkActiveTraps(state, ctx, depth);
 		if (trapProblem) return trapProblem;
@@ -4141,6 +4372,7 @@ function checkScript(script: string, state: State, ctx: Context, depth: number):
 			state.cwdUnknown = listStartState.cwdUnknown;
 			state.globOptions = { ...listStartState.globOptions };
 			state.xtrace = listStartState.xtrace;
+			state.physicalDirectory = listStartState.physicalDirectory;
 			state.traps = cloneTraps(listStartState.traps);
 		}
 		previous = simple;
@@ -4207,6 +4439,7 @@ export function checkRecursiveDeletion(
 	const env = normalizeGuardEnvironment(options.env ?? process.env, windows);
 	env.PWD = undefined;
 	const bashopts = new Set((env.BASHOPTS ?? "").split(":").filter(Boolean));
+	const shellopts = new Set((env.SHELLOPTS ?? "").split(":").filter(Boolean));
 	const state: State = {
 		vars: new Map(),
 		env,
@@ -4218,7 +4451,8 @@ export function checkRecursiveDeletion(
 			globstar: bashopts.has("globstar"),
 			unknown: bashopts.has("globasciiranges"),
 		},
-		xtrace: (env.SHELLOPTS ?? "").split(":").includes("xtrace"),
+		xtrace: shellopts.has("xtrace"),
+		physicalDirectory: shellopts.has("physical"),
 		traps: new Map(),
 	};
 	// Login shells read startup files after this environment is captured, so a
@@ -4232,7 +4466,7 @@ export function checkRecursiveDeletion(
 	// PTY paths may execute the raw command; also check the executor's prefixed form.
 	const scripts = options.prefix ? [command, `${options.prefix} ${command}`] : [command];
 	for (const script of scripts) {
-		const reason = checkScript(script.replaceAll(UNKNOWN, ""), options.prefix ? cloneState(state) : state, ctx, 0);
+		const reason = checkScript(script, options.prefix ? cloneState(state) : state, ctx, 0);
 		if (reason) return { block: true, reason };
 	}
 	return { block: false, requiresFreshShell: ctx.requiresFreshShell };

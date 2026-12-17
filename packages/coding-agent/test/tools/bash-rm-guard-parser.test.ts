@@ -135,14 +135,40 @@ describe("recursive deletion preflight (parser only)", () => {
 		);
 	});
 
+	it("inspects su -c commands under the target shell", () => {
+		for (const command of [
+			"su -c 'rm -rf /home/agent' root",
+			"su --command 'rm -rf /home/agent' root",
+			"su --command='rm -rf /home/agent' root",
+			"su -s /bin/sh -c 'rm -rf /home/agent' root",
+			"su -lc 'rm -rf /home/agent' root",
+			"su -c 'rm -rf ./scratch' root",
+		]) {
+			expect(checkRecursiveDeletion(command, options).block).toBe(true);
+		}
+		expect(checkRecursiveDeletion("su -c 'ls' root", options).block).toBe(false);
+		expect(checkRecursiveDeletion('su -c "$UNKNOWN" root', options).block).toBe(true);
+		expect(checkRecursiveDeletion("su -Z root", options).block).toBe(true);
+	});
+
 	it("uses the sudo -i target home before checking relative recursive deletes", () => {
 		const local = { ...options, cwd: "/tmp/safe", env: { HOME: home, TMPDIR: "/tmp" } };
 		const self = os.userInfo().username;
 		expect(checkRecursiveDeletion(`sudo -i -u ${self} rm -rf work/repo`, local).block).toBe(true);
 		expect(checkRecursiveDeletion(`sudo --login -u ${self} rm -rf work/repo`, local).block).toBe(true);
-		expect(checkRecursiveDeletion(`sudo -i -u ${self} rm -rf scratch`, local).block).toBe(false);
+		// A target login profile can redefine rm, so recursive deletions fail closed.
+		expect(checkRecursiveDeletion(`sudo -i -u ${self} rm -rf scratch`, local).block).toBe(true);
 		// An unknown target account home cannot be verified and fails closed.
 		expect(checkRecursiveDeletion("sudo -i -u gjc-rm-guard-missing-user rm -rf build", local).block).toBe(true);
+	});
+
+	it("parses bundled sudo short options before dispatching the command", () => {
+		const local = { ...options, cwd: "/tmp/safe", env: { HOME: home, TMPDIR: "/tmp" } };
+		const self = os.userInfo().username;
+		expect(checkRecursiveDeletion(`sudo -iu ${self} rm -rf scratch`, local).block).toBe(true);
+		expect(checkRecursiveDeletion("sudo -iu root rm -rf /home/agent", local).block).toBe(true);
+		expect(checkRecursiveDeletion("sudo -nu root rm -rf /home/agent", local).block).toBe(true);
+		expect(checkRecursiveDeletion("sudo -nu root rm -rf /tmp/build-output", local).block).toBe(false);
 	});
 
 	it("bounds brace products before materializing them", () => {
@@ -559,6 +585,21 @@ describe("recursive deletion preflight (parser only)", () => {
 			expect(checkRecursiveDeletion('CDPATH=; cd -P link/.. && rm -rf "$PWD"', local).block).toBe(true);
 			expect(checkRecursiveDeletion('CDPATH=; cd -LP link/.. && rm -rf "$PWD"', local).block).toBe(true);
 			expect(checkRecursiveDeletion('CDPATH=; cd -PL link/.. && rm -rf "$PWD"', local).block).toBe(false);
+			expect(checkRecursiveDeletion('CDPATH=; set -P; cd link/.. && rm -rf "$PWD"', local).block).toBe(true);
+			expect(checkRecursiveDeletion('CDPATH=; set -o physical; cd link/.. && rm -rf "$PWD"', local).block).toBe(
+				true,
+			);
+			expect(checkRecursiveDeletion('CDPATH=; set -P; pushd link/.. && rm -rf "$PWD"', local).block).toBe(true);
+			expect(checkRecursiveDeletion('CDPATH=; set -P; set +P; cd link/.. && rm -rf "$PWD"', local).block).toBe(
+				false,
+			);
+			expect(
+				checkRecursiveDeletion('CDPATH=; set -P; set +o physical; cd link/.. && rm -rf "$PWD"', local).block,
+			).toBe(false);
+			expect(checkRecursiveDeletion('CDPATH=; set -P; cd -L link/.. && rm -rf "$PWD"', local).block).toBe(false);
+			expect(checkRecursiveDeletion('CDPATH=; set -o "$UNSET"; cd link/.. && rm -rf "$PWD"', local).block).toBe(
+				true,
+			);
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
 		}
@@ -887,6 +928,23 @@ describe("recursive deletion preflight (parser only)", () => {
 			env: { HOME: "C:/Users/Alice", PATH: "..\\Git\\usr\\bin" },
 		};
 		expect(checkRecursiveDeletion("rm -rf /tmp/build-output", matching).block).toBe(false);
+	});
+
+	it.skipIf(process.platform === "win32")("keeps literal U+E000 in recursive-delete paths", () => {
+		const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "rm-guard-marker-")));
+		try {
+			const protectedHome = path.join(root, "home", "agent");
+			const start = path.join(root, "start");
+			fs.mkdirSync(protectedHome, { recursive: true });
+			fs.mkdirSync(start, { recursive: true });
+			const link = path.join(start, "link\uE000");
+			fs.symlinkSync(path.dirname(protectedHome), link);
+			const local = { home: protectedHome, cwd: start, env: { HOME: protectedHome } };
+			expect(checkRecursiveDeletion(`rm -rf ${link}/agent`, local).block).toBe(true);
+			expect(checkRecursiveDeletion("rm -rf link\uE000/agent", local).block).toBe(true);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
 	});
 
 	it.skipIf(process.platform !== "linux")("checks globs from the physical cwd", () => {
