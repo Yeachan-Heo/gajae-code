@@ -11,13 +11,68 @@ export type FocusService = Pick<
 // Keep an uncertain request's identity across closing and reopening the overlay.
 const unconfirmed = new WeakMap<FocusService, Map<string, { text: string; key: string }>>();
 
+const DEFINITE_REJECTION_CODES = new Set([
+	"invalid_input",
+	"unknown_operation",
+	"not_found",
+	"endpoint_credential_forbidden",
+	"not_owned",
+	"idempotency_conflict",
+	"capacity",
+	"closed",
+	"aborted",
+]);
+const UNCONFIRMED_CODES = new Set(["client_ref_conflict", "uncertain_after_send", "connection_closed", "timeout"]);
+
+function requestWasNotSent(error: Error): boolean {
+	if (!("details" in error)) return false;
+	const details = (error as { details?: unknown }).details;
+	return (
+		typeof details === "object" &&
+		details !== null &&
+		"requestSent" in details &&
+		(details as { requestSent?: unknown }).requestSent === false
+	);
+}
+
+/** Only a definite pre-effect rejection may release the retry identity. */
+function isDefiniteRejection(error: unknown): boolean {
+	if (!(error instanceof Error)) return false;
+	if ("phase" in error) {
+		const phase = (error as { phase?: unknown }).phase;
+		if (phase === "pre_send") return true;
+		if (phase === "ambiguous") return false;
+	}
+	if (error.name === "SdkPreparedDispatchError") return true;
+	if ("code" in error && typeof (error as { code?: unknown }).code === "string") {
+		const code = (error as { code: string }).code;
+		if (DEFINITE_REJECTION_CODES.has(code)) return true;
+		if (code === "timeout" && requestWasNotSent(error)) return true;
+	}
+	return false;
+}
+function isUnconfirmedDelivery(error: unknown): boolean {
+	if (!(error instanceof Error)) return false;
+	if (error.message.startsWith("Delivery unconfirmed")) return true;
+	if ("phase" in error && (error as { phase?: unknown }).phase === "ambiguous") return true;
+	return (
+		"code" in error &&
+		typeof (error as { code?: unknown }).code === "string" &&
+		UNCONFIRMED_CODES.has((error as { code: string }).code)
+	);
+}
+
 /** One selected attachment. Subscribe before reading; never install a retired snapshot. */
 export class HostedFocus {
 	readonly live: Pick<ObservableSession, "liveMessage" | "liveTools"> = {};
 	messages: SessionMessageEntry[] = [];
 	status = "Loading transcript…";
 	running = false;
+	loaded = false;
 	turnState: "Running" | "Waiting" | "Finished" | "Error" | "Unavailable" = "Waiting";
+	get idle(): boolean {
+		return this.loaded && !this.running && this.turnState !== "Unavailable" && this.turnState !== "Waiting";
+	}
 	#off?: () => void;
 	#disposed = false;
 	#reading = false;
@@ -39,9 +94,14 @@ export class HostedFocus {
 			pending.delete(run);
 			return turn;
 		} catch (error) {
-			if (error instanceof Error && "phase" in error && error.phase === "ambiguous")
+			if (isDefiniteRejection(error)) {
+				pending.delete(run);
+				throw error;
+			}
+			if (isUnconfirmedDelivery(error)) {
+				if (error instanceof Error && error.message.startsWith("Delivery unconfirmed")) throw error;
 				throw new Error("Delivery unconfirmed; retry the same draft.");
-			if (error instanceof Error && !error.message.startsWith("Delivery unconfirmed")) pending.delete(run);
+			}
 			throw error;
 		} finally {
 			clearTimeout(timer);
@@ -63,13 +123,18 @@ export class HostedFocus {
 				service.steer(target.handle, target.turn, text, request.key),
 				timeout.promise,
 			]);
-			service.assertFocus(target);
 			pending.delete(run);
+			service.assertFocus(target);
 			return status;
 		} catch (error) {
-			if (error instanceof Error && "phase" in error && error.phase === "ambiguous")
+			if (isDefiniteRejection(error)) {
+				pending.delete(run);
+				throw error;
+			}
+			if (isUnconfirmedDelivery(error)) {
+				if (error instanceof Error && error.message.startsWith("Delivery unconfirmed")) throw error;
 				throw new Error("Delivery unconfirmed; retry the same draft.");
-			if (error instanceof Error && !error.message.startsWith("Delivery unconfirmed")) pending.delete(run);
+			}
 			throw error;
 		} finally {
 			clearTimeout(timer);
@@ -96,6 +161,7 @@ export class HostedFocus {
 	#lost() {
 		this.dispose();
 		this.running = false;
+		this.loaded = false;
 		this.turnState = "Unavailable";
 		this.status = "Child attachment or run unavailable";
 		this.changed(false);
@@ -152,6 +218,7 @@ export class HostedFocus {
 			const result = await this.service.result(handle, turn);
 			if (this.#disposed) return;
 			this.service.assertFocus(this.target);
+			this.loaded = true;
 			this.running = result.status === "in_flight" || result.status === "accepted" || result.status === "admitted";
 			this.turnState = this.running
 				? "Running"

@@ -84,10 +84,16 @@ export interface JobsListOptions {
 	includeSessionBacked?: boolean;
 }
 
+export function isJobFailure(job: { status?: string; deliveryState?: string }): boolean {
+	return job.status === "failed" || job.deliveryState === "failed-visible";
+}
+
 export function buildJobsListItems(snapshot: JobsSnapshot, options: JobsListOptions = {}): SelectItem[] {
 	const includeSessionBacked = options.includeSessionBacked !== false;
+	const includeJob = (job: { kind: string; status?: string; deliveryState?: string }) =>
+		includeSessionBacked || job.kind !== "task" || isJobFailure(job);
 	const items: SelectItem[] = [];
-	const foldedJobs = (snapshot.foldedJobs ?? []).filter(job => includeSessionBacked || job.kind !== "task");
+	const foldedJobs = (snapshot.foldedJobs ?? []).filter(includeJob);
 	const foldedKeys = new Set(foldedJobs.map(job => snapshotJobKey(job.id, job.generation)));
 	for (const monitor of snapshot.monitors) {
 		// A monitor can also be backgrounded; render it only in the folded section
@@ -108,7 +114,7 @@ export function buildJobsListItems(snapshot: JobsSnapshot, options: JobsListOpti
 		});
 	}
 	for (const job of foldedJobs) {
-		if (!includeSessionBacked && job.kind === "task") continue;
+		if (!includeJob(job)) continue;
 		const state = displayText(job.deliveryState, TRUNCATE_LENGTHS.SHORT);
 		const kind = preview(job.kind, TRUNCATE_LENGTHS.SHORT);
 		const deadLetter = (snapshot.deadLettered ?? []).find(
@@ -140,7 +146,7 @@ export function buildJobsListItems(snapshot: JobsSnapshot, options: JobsListOpti
 		...snapshot.monitors.map(job => snapshotJobKey(job.id, job.generation)),
 	]);
 	for (const job of snapshot.jobs ?? []) {
-		if (!includeSessionBacked && job.kind === "task") continue;
+		if (!includeJob(job)) continue;
 		if (representedKeys.has(snapshotJobKey(job.id, job.generation))) continue;
 		items.push({
 			value: `job:${encodeJobRefPart(job.id)}:${encodeJobRefPart(job.generation)}`,
