@@ -4,6 +4,7 @@ import { constants as fsConstants, type Stats } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { sanitizeDisplayLine } from "@gajae-code/utils/sanitize-text";
 import { type FileLockOptions, withFileLock } from "../config/file-lock";
 import type { ActiveSubskillEntry, SkillActiveEntry, SkillActiveState } from "../skill-state/active-state";
 import {
@@ -129,6 +130,14 @@ export interface StateWriterOptions {
 	/** Advance a cache source revision under the target lock when the value carries none. */
 	advanceSourceRevision?: boolean;
 	/**
+	 * Authoritative reset: delete an active entry under the target lock even when
+	 * its persisted source revision is newer than a reset (rolled-back) source
+	 * revision. Callers must only use this for explicit forced resets or an
+	 * authoritative clear that already retired the mode state under its lock; the
+	 * entry lock still serializes the read/delete against active-entry writers.
+	 */
+	resetSourceRevision?: boolean;
+	/**
 	 * Cross-process lock tuning for read-modify-write paths that route through
 	 * `withWorkflowStateLock` / `updateJsonAtomic`. Omit for the hardened
 	 * `withFileLock` defaults.
@@ -171,6 +180,7 @@ export class StatePublicationUncertainError extends Error {
 export interface DeleteResult {
 	path: string;
 	deleted: boolean;
+	reason?: "absent" | "stale-source";
 }
 
 export interface ActiveSessionScope {
@@ -613,6 +623,18 @@ async function maybeAudit(mutatedPath: string, options?: StateWriterOptions): Pr
 		forced: audit.forced ?? false,
 		paths: [mutatedPath],
 	});
+}
+
+/** Claim the leaf atomically. Only a real directory may be reused by its current owner. */
+export async function reserveWorkflowRunDirectory(runDir: string, allowExisting: boolean): Promise<boolean> {
+	await fs.mkdir(path.dirname(runDir), { recursive: true, mode: 0o700 });
+	try {
+		await fs.mkdir(runDir, { mode: 0o700 });
+		return true;
+	} catch (error) {
+		if (!isErrno(error, "EEXIST")) throw error;
+		return allowExisting && (await fs.lstat(runDir)).isDirectory();
+	}
 }
 
 async function atomicWrite(filePath: string, content: string): Promise<string> {
@@ -1538,18 +1560,19 @@ export async function removeActiveEntry(
 		filePath,
 		async () => {
 			const current = await readJsonIfPresent(filePath);
+			if (current === undefined) return { path: filePath, deleted: false, reason: "absent" };
 			const incomingSourceRevision = options?.sourceRevision;
 			if (
-				current !== undefined &&
+				!options?.resetSourceRevision &&
 				incomingSourceRevision !== undefined &&
 				incomingSourceRevision < persistedSourceRevision(current)
 			) {
-				return { path: filePath, deleted: false };
+				return { path: filePath, deleted: false, reason: "stale-source" };
 			}
 			const deleted = await atomicRemove(filePath);
 			if (deleted) await maybeAudit(filePath, options);
 			if (deleted) invalidateActiveStateCacheForScope(cwd, sessionScope);
-			return { path: filePath, deleted };
+			return deleted ? { path: filePath, deleted: true } : { path: filePath, deleted: false, reason: "absent" };
 		},
 		options?.lock,
 	);
@@ -1582,7 +1605,7 @@ async function readActiveEntriesFromDir(
 		if (raw === undefined) continue;
 		const skill = isPlainObject(raw) ? safeString(raw.skill).trim() : "";
 		if (!skill) {
-			if (strict) throw new Error(`active entry at ${filePath} is not a skill entry record`);
+			if (strict) throw new Error(`active entry at ${sanitizeDisplayLine(filePath)} is not a skill entry record`);
 			continue;
 		}
 		entries.push(raw as SkillActiveEntry);

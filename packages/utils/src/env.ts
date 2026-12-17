@@ -2,18 +2,24 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { canonicalEnvKey, getAgentDir, getConfigRootDir, getTrustedHomeDir, pathIdentityKey } from "./dirs";
+import { exportedEnvValue } from "./exported-env";
 import { isSafeEnvName, isSafeEnvValue } from "./spawn-env";
 
 export { filterProcessEnv, isSafeEnvName, isSafeEnvValue } from "./spawn-env";
 
 import {
+	launchProjectDir,
 	type ProjectEnvSnapshot,
 	parseEnvFile,
 	parseEnvFileContent,
 	parseShellEnvFile,
+	projectEnvDirs,
 	projectEnvLayerFiles,
 	projectEnvSnapshot,
+	readProjectEnv,
 	recordUserInstalledEnv,
+	startupBunEnv,
+	TMUX_LAUNCH_PROJECT_ENV,
 } from "./env-file";
 
 // Re-exported so the public surface of this module is unchanged.
@@ -90,12 +96,14 @@ function loadProjectEnv(): {
 	// projectEnvSnapshot covers this file list, so a loaded value stays project-controlled.
 	const files = projectEnvLayerFiles(nodeEnv);
 	const values: Record<string, string> = {};
-	for (const file of files) {
-		const parsed = parseEnvFile(path.join(cwd, file));
-		for (const [rawKey, value] of Object.entries(parsed)) {
-			// Windows environment names are case-insensitive, so the guard lookups
-			// below must see the same key Bun loaded into `process.env`.
-			values[canonicalEnvKey(rawKey)] = value;
+	/** Names whose `$PWD` is the checkout that this worktree session was launched from. */
+	const launched = new Set<string>();
+	for (const dir of projectEnvDirs(cwd)) {
+		// Windows environment names are case-insensitive, so the guard lookups below
+		// must see the same key Bun loaded into `process.env`: these are canonical.
+		for (const [key, value] of readProjectEnv(dir, files)) {
+			values[key] = value;
+			if (dir === launchProjectDir()) launched.add(key);
 		}
 	}
 	// Provenance also covers what Bun's autoload read from these files, which can
@@ -104,6 +112,10 @@ function loadProjectEnv(): {
 
 	const resolved = new Map<string, string>();
 	const resolving = new Set<string>();
+	const expand = (key: string): string =>
+		expandProjectEnvValue(values[key] ?? "", name =>
+			name === "PWD" && launched.has(key) ? launchProjectDir() : resolveProjectValue(canonicalEnvKey(name)),
+		);
 	const resolveProjectValue = (key: string): string | undefined => {
 		const inherited = Bun.env[key];
 		if (inherited !== undefined) return inherited;
@@ -112,17 +124,12 @@ function loadProjectEnv(): {
 		if (!Object.hasOwn(values, key) || resolving.has(key)) return undefined;
 
 		resolving.add(key);
-		const value = expandProjectEnvValue(values[key] ?? "", name => resolveProjectValue(canonicalEnvKey(name)));
+		const value = expand(key);
 		resolving.delete(key);
 		resolved.set(key, value);
 		return value;
 	};
-	for (const [key, value] of Object.entries(values)) {
-		resolved.set(
-			key,
-			expandProjectEnvValue(value, name => resolveProjectValue(canonicalEnvKey(name))),
-		);
-	}
+	for (const key of Object.keys(values)) resolved.set(key, expand(key));
 	const loadedValues = Object.fromEntries(resolved);
 	return incomplete
 		? { values: declared, loadedValues, dynamic, incomplete }
@@ -195,8 +202,17 @@ const projectEnv = projectSnapshot.values;
 /** Project dotenv as it was when this module loaded, before a later `chdir` or file delete. */
 export function startupProjectEnvSnapshot(): ProjectEnvSnapshot {
 	return projectSnapshot.incomplete
-		? { values: projectSnapshot.values, dynamic: projectSnapshot.dynamic, incomplete: true }
-		: { values: projectSnapshot.values, dynamic: projectSnapshot.dynamic };
+		? {
+				values: projectSnapshot.values,
+				loadedValues: projectSnapshot.loadedValues,
+				dynamic: projectSnapshot.dynamic,
+				incomplete: true,
+			}
+		: {
+				values: projectSnapshot.values,
+				loadedValues: projectSnapshot.loadedValues,
+				dynamic: projectSnapshot.dynamic,
+			};
 }
 const authoritativeHomeKey = process.platform === "win32" ? "USERPROFILE" : "HOME";
 const declaredHomeKey = canonicalEnvKey(authoritativeHomeKey);
@@ -218,8 +234,7 @@ try {
 // a symlink home, or a bind mount compares unequal and would load the checkout
 // as the trusted home. Keep the lexical check, then compare device/inode, then
 // `pathIdentityKey` when the filesystem has no usable inode.
-function credentialHomeMatchesCwd(home: string): boolean {
-	const cwd = process.cwd();
+function credentialHomeIsProject(home: string, cwd: string): boolean {
 	if (path.resolve(home) === path.resolve(cwd)) return true;
 	try {
 		const left = fs.statSync(home, { bigint: true });
@@ -235,9 +250,11 @@ function credentialHomeMatchesCwd(home: string): boolean {
 }
 
 // Eagerly parse the trusted user's env files and the project .env (from cwd).
-// When cwd is that home, both the dotenv and the shell startup files are the
-// checkout, so neither is a credential source.
-const credentialHomeIsCwd = trustedEnvHome !== undefined && credentialHomeMatchesCwd(trustedEnvHome);
+// When cwd, or the checkout this worktree session was launched from, is that home, both the
+// dotenv and the shell startup files are the checkout, so neither is a credential source.
+const credentialHomeIsCwd =
+	trustedEnvHome !== undefined &&
+	projectEnvDirs(process.cwd()).some(dir => credentialHomeIsProject(trustedEnvHome as string, dir));
 const homeShellEnv =
 	trustedEnvHome && !credentialHomeIsCwd
 		? {
@@ -499,6 +516,7 @@ const LAUNCHER_ONLY_ENV_NAMES = [
 	"GJC_TMUX_OWNER_GENERATION",
 	"GJC_TMUX_OWNER_SERVER_KEY",
 	"GJC_TMUX_LAUNCHED",
+	TMUX_LAUNCH_PROJECT_ENV,
 ] as const;
 const launcherOnlyKeys = new Set<string>(LAUNCHER_ONLY_ENV_NAMES.map(canonicalEnvKey));
 
@@ -542,6 +560,22 @@ export function withoutUserFileEnv(env: Record<string, string | undefined>): Rec
 		if (kept[name] !== undefined && userFileEnv.get(canonicalEnvKey(name)) === kept[name]) delete kept[name];
 	}
 	return kept;
+}
+
+/**
+ * The environment for a gjc child that loads the same project `.env` files again. Its `BUN_ENV`
+ * is the one this process was started with, which Bun selected the files by. With one that a
+ * project file set, the child would select other files than this process did, and take the values
+ * from this one's for exported ones. Where Bun loaded the files itself, `startupBunEnv` can already
+ * be a project's, so the value comes from the environment the process was started with.
+ */
+export function sameProjectChildEnv(): Record<string, string> {
+	const kept = withoutUserFileEnv(process.env);
+	for (const name of Object.keys(kept)) if (canonicalEnvKey(name) === "BUN_ENV") delete kept[name];
+	const exported = exportedEnvValue("BUN_ENV");
+	const bunEnv = exported === null ? startupBunEnv : exported;
+	if (bunEnv !== undefined) kept.BUN_ENV = bunEnv;
+	return Object.fromEntries(Object.entries(kept).filter((entry): entry is [string, string] => entry[1] !== undefined));
 }
 
 /**

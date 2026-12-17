@@ -318,6 +318,7 @@ describe("SDK secure-local authorization controls", () => {
 			provider: "anthropic",
 			displayName: "Anthropic",
 			category: "subscription",
+			docsUrl: getProviderAuthDescriptor("anthropic").docsUrl,
 			methods: getProviderAuthDescriptor("anthropic").methods,
 			canEnroll: true,
 			canStoreApiKey: true,
@@ -1083,6 +1084,35 @@ describe("SDK secure-local authorization controls", () => {
 		expect(extensionPrompt.progress).toBeUndefined();
 		await controls.execute("auth.cancel", { flowId: extension.id });
 	});
+
+	it("reports the catalog key page in provider status", async () => {
+		expect(await controls.execute("auth.status", { provider: "groq" })).toMatchObject({
+			docsUrl: "https://console.groq.com/keys",
+		});
+	});
+
+	for (const provider of ["google-antigravity", "google-gemini-cli"]) {
+		it(`allows only cleanup of stored ${provider} credentials`, async () => {
+			await auth.set(provider, { type: "oauth", access: "secret", refresh: "token", expires: Date.now() + 60000 });
+			const inventory = async () =>
+				(await controls.execute("auth.providers.status", {})) as AuthorizationProviderStatus[];
+			expect((await inventory()).find(row => row.provider === provider)).toMatchObject({
+				methods: {},
+				canStoreApiKey: false,
+				canEnroll: false,
+				configured: false,
+				stored: true,
+			});
+			await expect(controls.execute("auth.apiKey.store", { provider, key: "replacement" })).rejects.toThrow();
+			await expect(controls.execute("auth.start", { provider })).rejects.toThrow();
+			const accounts = (await controls.execute("auth.accounts.list", { provider })) as { id: string }[];
+			expect(accounts).toHaveLength(1);
+			await controls.execute("auth.accounts.remove", { provider, accountId: accounts[0].id });
+			expect(auth.listCredentialInventory(provider)).toHaveLength(0);
+			expect((await inventory()).some(row => row.provider === provider)).toBe(false);
+			await expect(controls.execute("auth.accounts.list", { provider })).rejects.toThrow();
+		});
+	}
 
 	it("lists and admits catalog providers that have no models yet", async () => {
 		const listed = (await controls.execute("auth.providers.status", {})) as AuthorizationProviderStatus[];

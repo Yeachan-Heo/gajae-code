@@ -152,6 +152,7 @@ import { renderThreadedFrame, supportsTelegramPhotoUpload, type ThreadedSend } f
 import {
 	parseTopicRegistryState,
 	type TopicEndpointBinding,
+	type TopicRecord,
 	TopicRegistry,
 	type TopicRegistryCasAuthority,
 	type TopicRegistryState,
@@ -409,6 +410,12 @@ const TYPING_REFRESH_INTERVAL_MS = 4_000;
 const QUEUED_REACTION = "👀";
 const SEEN_UPDATE_ID_LIMIT = 1_000;
 const ORPHAN_TOPIC_GRACE_MS = 60_000;
+
+/** Topic record fields a lease renewal may change, captured for rollback. */
+type TopicLeaseFields = Pick<
+	TopicRecord,
+	"leaseOwner" | "leaseHeartbeatAt" | "leaseExpiresAt" | "authorityState" | "orphanedAt" | "disconnectGraceExpiresAt"
+>;
 const CONSUMED_REACTION = "✅";
 const MODEL_CALLBACK_PREFIX = "m:";
 const MODEL_CHOICE_TTL_MS = 10 * 60 * 1_000;
@@ -7280,35 +7287,64 @@ export class TelegramNotificationDaemon {
 		admits: () => boolean = () => true,
 	): Promise<boolean> {
 		if (!this.#topicRegistryMutationAllowed() || !this.#topicAdmissionAllows(session)) return false;
-		const record = this.topics.get(sessionId);
-		if (!record) return true;
-		const previous = {
-			leaseOwner: record.leaseOwner,
-			leaseHeartbeatAt: record.leaseHeartbeatAt,
-			leaseExpiresAt: record.leaseExpiresAt,
-			authorityState: record.authorityState,
-			orphanedAt: record.orphanedAt,
-			disconnectGraceExpiresAt: record.disconnectGraceExpiresAt,
-		};
+		return (await this.#renewTopicLeases([sessionId], admits)).length === 0;
+	}
+	/**
+	 * Renew host leases for several topics in one registry publication. Each
+	 * publication rewrites the whole registry, so renewing per session multiplied
+	 * that write by the number of attachments on every heartbeat. Callers check
+	 * admission per session; resolves to the sessions whose lease was refused.
+	 * A failed publication rolls back only the leases this mutation renewed, to
+	 * the values they held just before, so a refused record that another queued
+	 * mutation changed meanwhile is left alone.
+	 */
+	async #renewTopicLeases(sessionIds: readonly string[], admits: () => boolean = () => true): Promise<string[]> {
+		const present = sessionIds.filter(sessionId => this.topics.get(sessionId) !== undefined);
+		if (present.length === 0) return [];
+		let renewed: Array<{ sessionId: string; previous: TopicLeaseFields }> = [];
 		return this.#persistTopicMutation(
-			() =>
-				admits() &&
-				this.topics.acquireLease(
-					sessionId,
-					this.installationHostId,
-					this.runtime.now(),
-					HEARTBEAT_TTL_MS,
-					ORPHAN_TOPIC_GRACE_MS,
-				),
 			() => {
-				const current = this.topics.get(sessionId);
-				if (!current) return;
-				Object.assign(current, previous);
-				if (previous.leaseOwner === undefined) delete current.leaseOwner;
-				if (previous.leaseHeartbeatAt === undefined) delete current.leaseHeartbeatAt;
-				if (previous.leaseExpiresAt === undefined) delete current.leaseExpiresAt;
-				if (previous.orphanedAt === undefined) delete current.orphanedAt;
-				if (previous.disconnectGraceExpiresAt === undefined) delete current.disconnectGraceExpiresAt;
+				// A CAS conflict reruns this against the winning registry.
+				renewed = [];
+				if (!admits()) return [...present];
+				const now = this.runtime.now();
+				const refused: string[] = [];
+				for (const sessionId of present) {
+					const record = this.topics.get(sessionId);
+					const previous: TopicLeaseFields | undefined = record && {
+						leaseOwner: record.leaseOwner,
+						leaseHeartbeatAt: record.leaseHeartbeatAt,
+						leaseExpiresAt: record.leaseExpiresAt,
+						authorityState: record.authorityState,
+						orphanedAt: record.orphanedAt,
+						disconnectGraceExpiresAt: record.disconnectGraceExpiresAt,
+					};
+					if (
+						previous &&
+						this.topics.acquireLease(
+							sessionId,
+							this.installationHostId,
+							now,
+							HEARTBEAT_TTL_MS,
+							ORPHAN_TOPIC_GRACE_MS,
+						)
+					)
+						renewed.push({ sessionId, previous });
+					else refused.push(sessionId);
+				}
+				return refused;
+			},
+			() => {
+				for (const { sessionId, previous } of renewed) {
+					const current = this.topics.get(sessionId);
+					if (!current) continue;
+					Object.assign(current, previous);
+					if (previous.leaseOwner === undefined) delete current.leaseOwner;
+					if (previous.leaseHeartbeatAt === undefined) delete current.leaseHeartbeatAt;
+					if (previous.leaseExpiresAt === undefined) delete current.leaseExpiresAt;
+					if (previous.orphanedAt === undefined) delete current.orphanedAt;
+					if (previous.disconnectGraceExpiresAt === undefined) delete current.disconnectGraceExpiresAt;
+				}
 			},
 		);
 	}
@@ -10192,6 +10228,7 @@ export class TelegramNotificationDaemon {
 	private async renewActiveTopicLeases(): Promise<void> {
 		if (!this.#topicRegistryMutationAllowed()) return;
 		const renewed = new Set<string>();
+		const sessionIds: string[] = [];
 		for (const session of this.sessions.values()) {
 			if (
 				!this.#topicAdmissionAllows(session) ||
@@ -10205,9 +10242,10 @@ export class TelegramNotificationDaemon {
 			// gating renewal on an unexpired lease made expiry permanent (#4647).
 			if (renewed.has(sessionId) || !this.#leaseAllows(session, sessionId, { allowLeaseRearm: true })) continue;
 			renewed.add(sessionId);
-			if (!(await this.#renewTopicLease(sessionId, session)))
-				logger.warn(`notifications: Telegram topic lease renewal was not admitted for session ${sessionId}`);
+			sessionIds.push(sessionId);
 		}
+		for (const sessionId of await this.#renewTopicLeases(sessionIds))
+			logger.warn(`notifications: Telegram topic lease renewal was not admitted for session ${sessionId}`);
 	}
 
 	/**
