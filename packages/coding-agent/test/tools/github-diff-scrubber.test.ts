@@ -1063,6 +1063,26 @@ describe("unified diff scrubber", () => {
 			expect(scrubbed).toContain(" }");
 		});
 
+		it("redacts structured context lines inside an asymmetric new-side container", () => {
+			// Old and new projection states must both drive context-line redaction:
+			// the deleted side closes the container, but the new side remains inside it.
+			const diff = [
+				...HEADER,
+				"@@ -1,4 +1,4 @@",
+				' {"secrets": [',
+				"-  ],",
+				'+  "x": 1,',
+				'  "context-canary-value",',
+				" }",
+				"",
+			].join("\n");
+
+			const scrubbed = scrubUnifiedDiff(diff);
+
+			expect(scrubbed).not.toContain("context-canary-value");
+			expect(scrubbed.split("\n")).toHaveLength(diff.split("\n").length);
+		});
+
 		it("[P2] merges redaction conservatively - masks on either side win", () => {
 			// Issue: When only the new projection masks a line, the old projection's
 			// unredacted content was being used for context lines.

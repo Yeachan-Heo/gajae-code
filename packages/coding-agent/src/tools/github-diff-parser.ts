@@ -866,16 +866,17 @@ function redactAccumulatedContentWithState(
 				const isOnlyStructure = /^[\s[\]{}:,.]*$/.test(info.content);
 				const isStructureData = looksLikeStructureData(info.content);
 
-				// Redact if:
-				// 1. Inside container at START of line AND looks like structure data, OR
-				// 2. Inside a multi-line string at START of line (oldStringDelimiterTrack !== "")
+				// Redact if either side is inside a container with structure data, or inside a
+				// multi-line string at START of line. Old and new projection states are independent:
+				// an asymmetric container on either side must still redact shared context lines.
 				// Also skip purely structural lines and already-redacted content
 				if (
 					info.content !== "" &&
 					!isOnlyStructure &&
 					!info.content.includes("«redacted") &&
-					((startDepths.oldDepth > 0 && isStructureData) || // Inside container + looks like structure
-						oldStringDelimiterTrack !== "") // Inside a multi-line string continuation
+					(((startDepths.oldDepth > 0 || startDepths.newDepth > 0) && isStructureData) ||
+						oldStringDelimiterTrack !== "" ||
+						newStringDelimiterTrack !== "")
 				) {
 					info.content = "«redacted»";
 				}

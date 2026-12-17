@@ -867,6 +867,33 @@ describe("Credential scrubbing in cached data", () => {
 		expect(cached?.payload).toMatchObject({ files: [{ path: filename, oldPath: filename }] });
 	});
 
+	it("[P2] asymmetric closure canary is absent from persisted payload and rendered cache fields", () => {
+		const diff = [
+			"diff --git a/a b/a",
+			"--- a/a",
+			"+++ b/a",
+			"@@ -1,4 +1,4 @@",
+			' {"secrets": [',
+			"-  ],",
+			'+  "asymmetry-cache-canary-secret"],',
+			" }",
+			"",
+		].join("\n");
+		putCached({
+			repo: TEST_REPO,
+			kind: "pr-diff",
+			number: 81,
+			includeComments: false,
+			payload: { unified: diff, files: [] },
+			rendered: diff,
+		});
+		const cached = getCached(TEST_REPO, "pr-diff", 81, false);
+		expect(cached).not.toBeNull();
+		expect(JSON.stringify(cached?.payload)).not.toContain("asymmetry-cache-canary-secret");
+		expect(cached?.rendered).not.toContain("asymmetry-cache-canary-secret");
+		expect(cached?.rendered).toContain("«redacted»");
+	});
+
 	it("F6 cache miss and hit preserve Authorization source labels and ordinary partial-hunk code", async () => {
 		const diff =
 			"diff --git a/source.ts b/source.ts\n--- a/source.ts\n+++ b/source.ts\n@@ -20,0 +20,6 @@\n+Authorization:\n+  doSomething();\n+  return result;\n+  short\n+  12345\n+  // ordinary comment\n";
@@ -1076,8 +1103,54 @@ describe("Credential scrubbing in cached data", () => {
 			const payloadJson = JSON.stringify(cached.payload);
 			expect(payloadJson).not.toContain("ghp_");
 			expect(payloadJson).not.toContain("abcdefghijklmnopqrstuvwxyz123456789");
+			expect(cached.rendered).not.toContain("ghp_");
+			expect(cached.rendered).not.toContain("abcdefghijklmnopqrstuvwxyz123456789");
 			// Normal paths should be visible
 			expect(payloadJson).toContain(normalPath);
+		});
+
+		it("[P2] redacts AWS and generic token-shaped paths in metadata and rendered output", () => {
+			const awsPath = "src/AKIAABCDEFGHIJKLMNOP.ts";
+			const hexPath = "src/deadbeef0123456789abcdef00.ts";
+			const base64Path = "src/AbCdEf0123456789+=xyz.ts";
+			const normalPath = "src/main.ts";
+
+			const diffPayload: Record<string, unknown> = {
+				unified: [
+					`diff --git a/${awsPath} b/${awsPath}`,
+					`diff --git a/${hexPath} b/${hexPath}`,
+					`diff --git a/${base64Path} b/${base64Path}`,
+					`diff --git a/${normalPath} b/${normalPath}`,
+				].join("\n"),
+				files: [awsPath, hexPath, base64Path, normalPath].map((filePath, index) => ({
+					path: filePath,
+					oldPath: filePath,
+					startOffset: index * 100,
+					endOffset: (index + 1) * 100,
+				})),
+			};
+
+			putCached({
+				repo: TEST_REPO,
+				kind: "pr-diff" as const,
+				number: 104,
+				includeComments: false,
+				payload: diffPayload,
+				rendered: diffPayload.unified as string,
+				authKey: TEST_AUTH_KEY,
+			});
+
+			const cached = getCached(TEST_REPO, "pr-diff", 104, false, TEST_AUTH_KEY);
+			expect(cached).not.toBeNull();
+			if (!cached) return;
+
+			const persisted = JSON.stringify(cached.payload);
+			for (const secret of ["AKIAABCDEFGHIJKLMNOP", "deadbeef0123456789abcdef00", "AbCdEf0123456789+=xyz"]) {
+				expect(persisted).not.toContain(secret);
+				expect(cached.rendered).not.toContain(secret);
+			}
+			expect(persisted).toContain(normalPath);
+			expect(cached.rendered).toContain(normalPath);
 		});
 
 		it("[P2] finding #1: legacy writers cannot contaminate new scrubbed cache table", async () => {
@@ -1253,6 +1326,39 @@ describe("Credential scrubbing in cached data", () => {
 			expect(openDb()).not.toBeNull();
 			expect(await fs.stat(legacyPath).catch(() => null)).toBeNull();
 			expect(await fs.stat(`${legacyPath}-wal`).catch(() => null)).toBeNull();
+		});
+
+		it("v5 reader persists across a legacy database write after migration", async () => {
+			const legacyPath = process.env.GJC_GITHUB_CACHE_DB!;
+			resetForTests();
+			expect(openDb()).not.toBeNull();
+			putCached({
+				repo: TEST_REPO,
+				kind: "issue",
+				number: 501,
+				includeComments: false,
+				payload: { title: "v5-safe" },
+				rendered: "v5-safe rendered",
+				authKey: TEST_AUTH_KEY,
+			});
+
+			// A legacy writer recreates the old database path after v5 migration and writes
+			// an unscrubbed row there.
+			const legacyDb = new Database(legacyPath);
+			legacyDb.run(`CREATE TABLE IF NOT EXISTS github_view_cache (
+				auth_key TEXT, repo TEXT, kind TEXT, number INTEGER, fetched_at INTEGER, payload TEXT
+			)`);
+			legacyDb
+				.prepare("INSERT INTO github_view_cache VALUES (?, ?, ?, ?, ?, ?)")
+				.run(TEST_AUTH_KEY, TEST_REPO, "issue", 501, Date.now(), '{"title":"legacy-canary"}');
+			legacyDb.close();
+
+			resetForTests();
+			const cached = getCached(TEST_REPO, "issue", 501, false, TEST_AUTH_KEY);
+			expect(cached).not.toBeNull();
+			expect(cached?.rendered).toBe("v5-safe rendered");
+			expect(JSON.stringify(cached?.payload)).not.toContain("legacy-canary");
+			expect(await fs.stat(legacyPath).catch(() => null)).toBeNull();
 		});
 
 		it("derives a distinct v5 path for every override extension", () => {

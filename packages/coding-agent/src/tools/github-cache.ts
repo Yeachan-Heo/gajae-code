@@ -496,7 +496,7 @@ export function putCached<T = unknown>(input: PutCachedInput<T>): void {
 			scrubbedRendered,
 			input.sourceUrl ?? null,
 		);
-		protectDbFiles(getGithubCacheDbPath());
+		protectDbFiles(versionedCachePath(getGithubCacheDbPath()));
 	} catch (err) {
 		logger.debug("github cache: write failed", { err: String(err) });
 	}
