@@ -2,7 +2,9 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import { Settings } from "../../src/config/settings";
+import { applyWorkspaceEdit } from "../../src/lsp/edits";
 import { readLocationContext, resolveSymbolColumn } from "../../src/lsp/utils";
 import type { ToolSession } from "../../src/tools";
 import { ReadTool } from "../../src/tools/read";
@@ -123,5 +125,23 @@ describe.skipIf(process.platform === "win32")("special files on other read route
 			expect(outcome).toBeInstanceOf(Error);
 			expect((outcome as Error).message).toContain("it is a FIFO, not a regular file or directory.");
 		}
+	});
+
+	test("LSP workspace/applyEdit refuses a FIFO target instead of blocking", async () => {
+		const fifo = path.join(tempDir, "pipe.ts");
+		expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
+		const edit = {
+			changes: {
+				[pathToFileURL(fifo).href]: [
+					{
+						range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } },
+						newText: "x",
+					},
+				],
+			},
+		};
+		const outcome = await settleOrHang(fifo, applyWorkspaceEdit(edit, tempDir));
+		expect(outcome).toBeInstanceOf(Error);
+		expect((outcome as Error).message).toContain("it is a FIFO, not a regular file or directory.");
 	});
 });
