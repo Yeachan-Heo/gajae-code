@@ -188,6 +188,7 @@ import {
 	type ManagedBoundedAppendExpectation,
 	ManagedCommittedMutationError,
 	type ManagedDirectoryRoot,
+	ManagedReplaceError,
 	ManagedSessionDescendantStore,
 	type ManagedSessionSecurityPolicy,
 	ManagedTreeRemovalError,
@@ -2053,13 +2054,31 @@ function isPreWriteIdentityRefusal(error: unknown): boolean {
 /**
  * The native write gave up waiting for another writer's hold on the transcript, before writing
  * anything: `transcript_busy` from the Linux in-place write, or the exact replacement's
- * `destination_busy` (it renames nothing before its bounded lock wait) elsewhere. A retryable
- * refusal: it neither latches a persistence failure nor stops the writer.
+ * `destination_busy` elsewhere. Windows can also deny sharing before the first rename.
+ * A detached or retained path means we cannot assume nothing changed.
  */
 function isTranscriptBusy(error: unknown): boolean {
+	if (error instanceof ManagedReplaceError) {
+		// Only a refusal from the replacement itself can prove nothing was published. A receipt
+		// cleanup failure happens after the new transcript is durable, so the manager must latch it
+		// rather than retry later with its old expected identity.
+		if (error.stage !== "replacement") return false;
+		if (error.code === "sharing_violation") {
+			return (
+				error.detachedPath === undefined &&
+				error.retainedSuccessorPath === undefined &&
+				error.retainedPlaceholderPath === undefined &&
+				error.retainedUnknownPath === undefined
+			);
+		}
+	}
 	return (
 		error instanceof Error &&
-		(error.message === "transcript_busy" || error.message === "managed_replace_failed:destination_busy")
+		(error.message === "transcript_busy" ||
+			error.message === "managed_replace_failed:destination_busy" ||
+			// A refused pre-rename attempt whose staging copy could not be reclaimed yet: the next
+			// write retries that cleanup first, and no replacement was attempted.
+			error.message === "managed_replace_receipt_cleanup_pending:io_error")
 	);
 }
 
