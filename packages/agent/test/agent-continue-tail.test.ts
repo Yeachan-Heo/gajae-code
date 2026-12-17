@@ -30,6 +30,44 @@ describe("persisted continuation tail", () => {
 		expect(canContinuePersistedHistory([assistantMessage()])).toBe(false);
 	});
 
+	it("looks through trailing notices without replaying an assistant or losing a queued successor", async () => {
+		const notice: AgentMessage = { role: "user", content: "application notice", timestamp: 2 };
+		const ignoreNotice = (message: AgentMessage) => message === notice;
+		const mock = createMockModel({ responses: [{ content: ["queued answer"] }, { content: ["resumed answer"] }] });
+		const ownRuns: Array<boolean | undefined> = [];
+		const agent = new Agent({
+			streamFn: mock.stream,
+			onFollowUpConsumed: (_messages, promotion) => ownRuns.push(promotion?.startsOwnRun),
+		});
+		expect(canContinuePersistedHistory([notice], ignoreNotice)).toBe(false);
+		const terminal = [userMessage(), assistantMessage(), notice];
+		expect(canContinuePersistedHistory(terminal, ignoreNotice)).toBe(false);
+		agent.replaceMessages(terminal);
+		await expect(agent.continue(undefined, ignoreNotice)).rejects.toThrow(
+			"Cannot continue from message role: assistant",
+		);
+		expect(mock.calls).toHaveLength(0);
+
+		const queued: AgentMessage = { role: "user", content: "new request", timestamp: 3 };
+		agent.followUp(queued);
+		await agent.continue(undefined, ignoreNotice);
+		expect(ownRuns).toEqual([true]);
+		expect(mock.calls).toHaveLength(1);
+		expect(agent.hasQueuedMessages()).toBe(false);
+		expect(agent.state.messages).toContainEqual(queued);
+		expect(agent.state.messages).toContainEqual(notice);
+
+		const unfinished = [userMessage(), notice];
+		expect(canContinuePersistedHistory(unfinished, ignoreNotice)).toBe(true);
+		agent.replaceMessages(unfinished);
+		await agent.continue(undefined, ignoreNotice);
+		expect(mock.calls).toHaveLength(2);
+		expect(agent.state.messages.at(-1)).toMatchObject({
+			role: "assistant",
+			content: [{ type: "text", text: "resumed answer" }],
+		});
+	});
+
 	it("keeps assistant-tail queue handling separate from persisted-tail eligibility", async () => {
 		const withoutQueue = new Agent();
 		withoutQueue.replaceMessages([assistantMessage()]);
