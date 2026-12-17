@@ -73,6 +73,13 @@ import { PNG_SIGNATURE, pngChunk } from "../helpers/png";
 import { readJson } from "../helpers/read-json";
 
 const TEST_SESSION_ID = "test-session";
+
+// Linux durable writes rename relative to a pinned parent under /proc/self/fd.
+async function matchesPublicationPath(destination: string, expected: string): Promise<boolean> {
+	if (destination === expected) return true;
+	if (path.basename(destination) !== path.basename(expected)) return false;
+	return (await fs.realpath(path.dirname(destination))) === path.dirname(expected);
+}
 const tempRoots: string[] = [];
 
 let savedSessionId: string | undefined;
@@ -6668,7 +6675,8 @@ describe("ultragoal mode-state + HUD reconciliation (#342)", () => {
 			: restartCleanupIntentPath(root, TEST_SESSION_ID, intent.seedId);
 		const rename = fs.rename;
 		const fault = spyOn(fs, "rename").mockImplementation(async (from, to) => {
-			if (String(to) === interruptPath) throw new Error("interrupted retirement publication");
+			if (await matchesPublicationPath(String(to), interruptPath))
+				throw new Error("interrupted retirement publication");
 			await rename(from, to);
 		});
 		try {
@@ -7782,7 +7790,7 @@ describe("ultragoal mode-state + HUD reconciliation (#342)", () => {
 		const rename = fs.rename;
 		let interrupted = false;
 		const fault = spyOn(fs, "rename").mockImplementation(async (from, to) => {
-			if (!interrupted && String(to) === (cut === "mode" ? modePath : intentPath)) {
+			if (!interrupted && (await matchesPublicationPath(String(to), cut === "mode" ? modePath : intentPath))) {
 				interrupted = true;
 				if (cut === "mode") await rename(from, to);
 				throw new Error("interrupted second retirement");
