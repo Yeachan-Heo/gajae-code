@@ -59,7 +59,7 @@ const REQUIRED_SNIPPETS: Partial<Record<AgentHubShowcaseStateId, string[]>> = {
 	"attach-control-composer": ["Mode: CONTROL", "Prompt Review · GJC · idle", "Keep the review read-only"],
 	"attach-pending-gate": ["Pending interactions [3]", "[WORKFLOW GATE]"],
 	"attach-close-confirm": ["Mode: CONTROL", "Close session review-2?", "Press y to confirm"],
-	"attach-reconnecting": ["reconnecting…", "Mode: READ-ONLY"],
+	"attach-reconnecting": ["reconnecting", "Mode: READ-ONLY"],
 	"attach-unavailable": ["unavailable", "Mode: READ-ONLY"],
 	"attach-generation-replaced": ["Session host generation changed; live view refreshed.", "Generation 8"],
 	"attach-roster": ["Sessions [1]", "detach"],
@@ -98,6 +98,10 @@ async function verifyEntry(
 	if (entry.renderMode === "ascii-no-color") {
 		expect(!terminalAnsi.includes("\x1b"), `${key} ascii-no-color must not contain escape sequences`);
 		expect(terminalTxt === terminalAnsi, `${key} ascii-no-color text/ansi mismatch`);
+		expect(!terminalTxt.includes("▶"), `${key} ascii-no-color must use ASCII transcript cursor`);
+		if (entry.stateId.startsWith("attach-")) {
+			expect(!terminalTxt.includes("…"), `${key} ascii-no-color must use ASCII ellipsis`);
+		}
 	} else {
 		expect(terminalAnsi.includes("\x1b["), `${key} unicode-color must preserve SGR sequences`);
 		expect(terminalTxt === Bun.stripANSI(terminalAnsi), `${key} terminal.txt must match stripped ANSI rows`);
@@ -166,6 +170,12 @@ export async function verifyAgentHubShowcase(rootInput: string): Promise<{ entri
 			entries.some(entry => entry.state_id === stateId),
 			`manifest missing required state ${stateId}`,
 		);
+		if (stateId.startsWith("attach-")) {
+			expect(
+				entries.some(entry => entry.state_id === stateId && entry.render_mode === "ascii-no-color"),
+				`manifest missing ascii-no-color coverage for ${stateId}`,
+			);
+		}
 	}
 	for (const entry of AGENT_HUB_SHOWCASE_ENTRIES) await verifyEntry(entry, index, root);
 	// Verify source hash binding on one metadata file and ensure scrolling states differ.

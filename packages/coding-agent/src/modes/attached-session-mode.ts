@@ -76,7 +76,6 @@ export class AttachTerminalComponent implements Component {
 				tabs: ATTACH_HUB_TABS,
 				title: `Attach · ${clean(attached.label)}`,
 				banner: () => this.#bannerLines(),
-				extraHint: () => this.#extraHint(),
 			},
 		);
 		this.#unsubscribe = attached.onChange(() => {
@@ -123,24 +122,19 @@ export class AttachTerminalComponent implements Component {
 	#bannerLines(): string[] {
 		const state = this.#attached.connectionState;
 		const mode = this.#attached.controlMode ? "CONTROL" : "READ-ONLY";
-		const gap = this.#attached.historyGap ? " · history gap" : "";
 		const pending = this.#attached.pendingCount;
 		const stateColor =
 			state === "attached" ? "success" : state === "reconnecting" || state === "connecting" ? "warning" : "error";
-		const target = `Target: ${clean(this.#attached.label)} (${this.#attached.sessionId})`;
-		const lifetime = ` · ${connectionLabel(state)} · parent-owned`;
-		const first = `${target}${lifetime}`;
-		const second = `Mode: ${mode} · c:toggle  x:cancel  X:close  p:pending(${pending})${gap}`;
-		return [
-			`${theme.fg("accent", first)}${state === "attached" ? "" : ` ${theme.fg(stateColor, `[${connectionLabel(state)}]`)}`}`,
-			theme.fg(this.#attached.controlMode ? "success" : "warning", second),
+		const lines = [
+			theme.fg("accent", `Target: ${clean(this.#attached.label)}`),
+			theme.fg("muted", `Session: ${clean(this.#attached.sessionId)} · parent-owned`),
+			`${theme.fg(stateColor, `Connection: [${connectionLabel(state)}]`)} · ${theme.fg("muted", `p:pending(${pending})`)}`,
+			theme.fg(this.#attached.controlMode ? "success" : "warning", `Mode: ${mode} · c:toggle  x:cancel  X:close`),
 		];
-	}
-
-	#extraHint(): string {
-		const pending = this.#attached.pendingCount;
-		const mode = this.#attached.controlMode ? "read-only" : "controls";
-		return `p:pending(${pending})  c:${mode}`;
+		if (this.#attached.historyGap) {
+			lines.push(theme.fg("warning", "History gap: earlier transcript or live events unavailable."));
+		}
+		return lines;
 	}
 
 	handleInput(data: string): void {

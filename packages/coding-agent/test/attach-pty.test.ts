@@ -238,7 +238,8 @@ describe.skipIf(!enabled)("gjc attach two-PTY integration", () => {
 					value.includes(target) &&
 					value.includes(sessionMarker) &&
 					value.includes("Mode: READ-ONLY") &&
-					value.includes("connected · parent-owned") &&
+					value.includes("[connected]") &&
+					value.includes("parent-owned") &&
 					value.includes("PTY scroll entry 29"),
 				10_000,
 			);

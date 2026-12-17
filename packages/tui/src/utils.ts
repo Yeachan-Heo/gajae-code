@@ -94,12 +94,13 @@ export function truncateToWidth(
 	// the Rust `unwrap_or`s.
 	const safeText = typeof text === "string" ? text : String(text ?? "");
 	const safeWidth = Number.isFinite(maxWidth) ? Math.max(0, Math.trunc(maxWidth)) : 0;
+	if (safeText.includes(CURSOR_MARKER) && visibleWidthRaw(safeText) <= safeWidth) return safeText;
 	let resolvedEllipsis: Ellipsis | null | undefined | string = ellipsisKind;
 	if (typeof resolvedEllipsis === "string") {
 		resolvedEllipsis = resolvedEllipsis === "" ? Ellipsis.Omit : Ellipsis.Unicode;
 	}
 	return nativeTuiUtils().truncateToWidth(
-		safeText,
+		stripCursorMarkers(safeText),
 		safeWidth,
 		resolvedEllipsis ?? Ellipsis.Unicode,
 		pad ?? false,
@@ -119,8 +120,12 @@ export function truncateLinesToWidth(
 	if (typeof resolvedEllipsis === "string") {
 		resolvedEllipsis = resolvedEllipsis === "" ? Ellipsis.Omit : Ellipsis.Unicode;
 	}
+	const safeLines = lines.map(line => (typeof line === "string" ? line : String(line ?? "")));
+	if (safeLines.some(line => line.includes(CURSOR_MARKER))) {
+		return safeLines.map(line => truncateToWidth(line, safeWidth, ellipsisKind ?? null, pad ?? null));
+	}
 	return nativeTuiUtils().truncateLinesToWidth(
-		lines.map(line => (typeof line === "string" ? line : String(line ?? ""))),
+		safeLines,
 		safeWidth,
 		resolvedEllipsis ?? Ellipsis.Unicode,
 		pad ?? false,
@@ -510,12 +515,19 @@ function hasUnpairedSurrogate(str: string): boolean {
 	}
 	return false;
 }
+const CURSOR_MARKER = "\x1b_pi:c\x07";
+
+function stripCursorMarkers(text: string): string {
+	return text.includes(CURSOR_MARKER) ? text.replaceAll(CURSOR_MARKER, "") : text;
+}
+
 export function visibleWidthRaw(str: string): number {
-	if (!str) {
+	const cleaned = stripCursorMarkers(str);
+	if (!cleaned) {
 		return 0;
 	}
-	if (str.length === 1) {
-		const code = str.charCodeAt(0);
+	if (cleaned.length === 1) {
+		const code = cleaned.charCodeAt(0);
 		if (code >= 0x20 && code <= 0x7e) return 1;
 		if (code === 9) return getCachedTabWidth();
 	}
@@ -523,8 +535,8 @@ export function visibleWidthRaw(str: string): number {
 	let tabCount = 0;
 	let isPureAscii = true;
 	let hasNonAscii = false;
-	for (let i = 0; i < str.length; i++) {
-		const code = str.charCodeAt(i);
+	for (let i = 0; i < cleaned.length; i++) {
+		const code = cleaned.charCodeAt(i);
 		if (code === 9) {
 			tabCount += 1;
 		} else if (code < 0x20 || code > 0x7e) {
@@ -533,9 +545,9 @@ export function visibleWidthRaw(str: string): number {
 		}
 	}
 	if (isPureAscii) {
-		return str.length + tabCount * (getCachedTabWidth() - 1);
+		return cleaned.length + tabCount * (getCachedTabWidth() - 1);
 	}
-	const normalized = hasNonAscii ? normalizeForWidth(str) : str;
+	const normalized = hasNonAscii ? normalizeForWidth(cleaned) : cleaned;
 	const text = tabCount === 0 ? normalized : normalized.replaceAll("\t", " ".repeat(getCachedTabWidth()));
 	return nativeTuiUtils().visibleWidth(text, getCachedTabWidth());
 }
@@ -550,7 +562,7 @@ export function visibleWidth(str: string): number {
 
 export function visibleWidthsNative(lines: readonly string[]): number[] {
 	__textHelperPerfCounters.visibleWidthsCalls += 1;
-	const safeLines = lines.map(line => (typeof line === "string" ? line : String(line ?? "")));
+	const safeLines = lines.map(line => stripCursorMarkers(typeof line === "string" ? line : String(line ?? "")));
 	const widths = nativeTuiUtils().visibleWidths(safeLines, getCachedTabWidth());
 	for (let index = 0; index < safeLines.length; index++) {
 		const line = safeLines[index]!;
@@ -570,7 +582,8 @@ export function emittedLineWidths(lines: readonly string[]): number[] {
 	if (lines.every(isPrintableAscii)) return lines.map(line => line.length);
 	const tabWidth = getCachedTabWidth();
 	const prepared = lines.map(line => {
-		const normalized = /[\x80-\uffff]/.test(line) ? normalizeForWidth(line) : line;
+		const cleaned = stripCursorMarkers(line);
+		const normalized = /[\x80-\uffff]/.test(cleaned) ? normalizeForWidth(cleaned) : cleaned;
 		return normalized.includes("\t") ? normalized.replaceAll("\t", padding(tabWidth)) : normalized;
 	});
 	return nativeTuiUtils().visibleWidths(prepared, tabWidth);

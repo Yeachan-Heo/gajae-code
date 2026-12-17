@@ -45,7 +45,6 @@ export class SessionHub extends Container {
 	readonly #tabs: readonly HubTab[];
 	readonly #title: string;
 	readonly #banner?: () => readonly string[];
-	readonly #extraHint?: () => string;
 	constructor(
 		readonly sessions: SessionObserverOverlayComponent,
 		readonly ledger: IrcObservationLedger,
@@ -60,7 +59,6 @@ export class SessionHub extends Container {
 			tabs?: readonly HubTab[];
 			title?: string;
 			banner?: () => readonly string[];
-			extraHint?: () => string;
 		} = {},
 	) {
 		super();
@@ -71,7 +69,6 @@ export class SessionHub extends Container {
 			options.title ??
 			`Agent Hub · Main${this.#parentLabel && this.#parentLabel !== "Main" ? ` ${clean(this.#parentLabel)}` : ""}`;
 		this.#banner = options.banner;
-		this.#extraHint = options.extraHint;
 		this.#activate(this.#tabs.includes(initial) ? initial : this.#tabs[0]!);
 		if (id) this.#missing = !(initial === "Sessions" ? sessions.focusChild(id) : this.#jobs?.focusJob(id));
 		this.#unsubscribeJobs = observer?.onChange?.(() => {
@@ -230,16 +227,16 @@ export class SessionHub extends Container {
 		const lines = this.#jobs.render(width);
 		return Array.from({ length: height }, (_, index) => truncateToWidth(lines[index] ?? "", width));
 	}
-	#hint(): string {
+	#hint(width: number): string {
 		const multiTab = this.#tabs.length > 1;
 		const tabHint = multiTab ? "  Tab:tabs" : "";
-		const extra = this.#extraHint?.();
 		if (this.#tab === "Sessions") {
-			const sessionHint = this.sessions.hubHint().replace("Esc:", `${this.#hubKeyLabel()}:`);
+			const sessionHint = this.sessions.hubHint(width).replace("Esc:", `${this.#hubKeyLabel()}:`);
+			const helpHint = this.#tabs.length === 1 && width < 52 ? "" : "  ?:help";
 			if (this.sessions.composing) return this.#help ? this.sessions.hubHelp() : sessionHint;
 			return this.#help
 				? `${this.sessions.hubHelp().replace("Esc:", `${this.#hubKeyLabel()}:`)}${tabHint}  ?:close`
-				: `${sessionHint}${extra ? `  ${extra}` : ""}${tabHint}  ?:help`;
+				: `${sessionHint}${tabHint}${helpHint}`;
 		}
 		if (this.#tab === "Jobs") {
 			const back = this.#backHint("main");
@@ -308,7 +305,7 @@ export class SessionHub extends Container {
 		}
 		body = Array.from({ length: bodyHeight }, (_, index) => truncateToWidth(body[index] ?? "", width));
 		const header = this.#headerLines(width);
-		const hint = truncateToWidth(theme.fg("dim", ` ${this.#hint()}`), width);
+		const hint = truncateToWidth(theme.fg("dim", ` ${this.#hint(width)}`), width);
 		const lines = [
 			...new DynamicBorder().render(width),
 			...header,

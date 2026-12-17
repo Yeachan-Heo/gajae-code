@@ -199,8 +199,9 @@ describe("attached session terminal mode", () => {
 	test("renders the target/control-mode banner, focused composer label, and refuses read-only control entry", async () => {
 		const ctx = await setup();
 		const banner = ctx.view(120, 36);
-		expect(banner).toContain("Target: review-child (child-1)");
-		expect(banner).toContain("connected · parent-owned");
+		expect(banner).toContain("Target: review-child");
+		expect(banner).toContain("Session: child-1 · parent-owned");
+		expect(banner).toContain("[connected]");
 		expect(banner).toContain("Mode: READ-ONLY");
 		expect(banner).toContain("p:pending(0)");
 		expect(banner).toContain("c:toggle");
@@ -373,7 +374,7 @@ describe("attached session terminal mode", () => {
 		).toBeString();
 		expect(ctx.attached.pendingCount).toBe(0);
 		await waitFor(() => ctx.component.pending === undefined);
-		expect(ctx.view()).toContain("Target: review-child (child-1)");
+		expect(ctx.view()).toContain("Target: review-child");
 		await ctx.dispose();
 	});
 
@@ -414,14 +415,14 @@ describe("attached session terminal mode", () => {
 		expect(view).toContain("reconnecting…");
 		expect(view).toContain("[reconnecting…]");
 		ctx.attached.receiveAttachment(7, false);
-		await waitFor(() => ctx.view().includes("connected · parent-owned"));
+		await waitFor(() => ctx.view().includes("[connected]"));
 		ctx.attached.markUnavailable();
 		await flush();
 		view = ctx.view();
 		expect(view).toContain("unavailable");
 		expect(view).toContain("[unavailable]");
 		ctx.attached.receiveAttachment(7, false);
-		await waitFor(() => ctx.view().includes("connected · parent-owned"));
+		await waitFor(() => ctx.view().includes("[connected]"));
 		ctx.attached.receiveAttachment(8, false);
 		await waitFor(() => ctx.view().includes("Session host generation changed; live view refreshed."));
 		expect(ctx.attached.generation).toBe(1);
@@ -459,9 +460,16 @@ describe("attached session terminal mode", () => {
 		ctx.keys("G");
 		await flush();
 		expect(ctx.view(160, 48)).toContain("entry 29");
-		// Narrow layout replaces roster with detail but remains within width.
+		// Narrow layout replaces roster with detail but remains within width and keeps the escape path.
 		const narrow = ctx.view(60, 20);
-		expect(narrow).toContain("Target: review-child (child-1)");
+		expect(narrow).toContain("Target: review-child");
+		expect(narrow).toContain("Session: child-1 · parent-owned");
+		expect(narrow).toContain("Esc/ctrl+s:roster");
+		const narrowest = ctx.view(48, 36);
+		expect(narrowest).toContain("parent-owned");
+		expect(narrowest).toContain("[connected]");
+		expect(narrowest).toContain("p:pending(0)");
+		expect(narrowest).toContain("Esc/ctrl+s:roster");
 		await ctx.dispose();
 	});
 });

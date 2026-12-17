@@ -611,10 +611,21 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 					: "i:unavailable  ";
 		return `Tab/Shift+Tab:tabs  j/k:select  Enter:expand  PgUp/PgDn:page  g/G:top/bottom  y:copy  r:raw  ${action}${this.attachActionHint()}[/]:cycle  s:roster  Esc:roster  ?:close`;
 	}
-	hubHint(): string {
+	hubHint(width = 120): string {
 		if (this.#composing)
 			return `Enter:${this.#recipient && !this.#recipient.running ? "send prompt" : "queue steer"}  Esc:leave composer`;
 		if (this.onRoster) return `j/k:select  Enter:focus  Esc:${this.#backLabel}`;
+		if (!this.#attachHintEnabled) {
+			if (width < 76) return "j/k:sel Enter:open G:follow Esc:roster";
+			const action = !this.controlAllowed
+				? "c:controls  "
+				: this.composerMode === "prompt"
+					? "i:prompt  "
+					: this.composerMode === "steer"
+						? "i:steer  "
+						: "";
+			return `${action}j/k:select  Enter:expand  G:follow  Esc:roster`;
+		}
 		const action = !this.controlAllowed
 			? "c:enable controls  "
 			: this.composerMode === "prompt"
@@ -737,7 +748,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		}
 		const isGjc = key.startsWith("GJC:");
 		const state: HubSessionState | undefined = row?.state;
-		const left = `${theme.bold(sanitizeText(row?.label ?? key))} ${theme.fg("muted", `[${row?.kind ?? (isGjc ? "GJC" : "Task")}]`)} ${theme.fg(state === "Error" ? "error" : "accent", `[${state ?? "Unavailable"}]`)}${isGjc && state === "Finished" ? theme.fg("dim", " · prompt available") : ""}`;
+		const left = `${theme.bold(sanitizeText(row?.label ?? key))} ${theme.fg("muted", `[${row?.kind ?? (isGjc ? "GJC" : "Task")}]`)} ${theme.fg(state === "Error" ? "error" : "accent", `[${state ?? "Unavailable"}]`)}${isGjc && state === "Finished" && width >= 64 ? theme.fg("dim", " · prompt available") : ""}`;
 		const follow = this.followingTail
 			? theme.fg("accent", "FOLLOW")
 			: this.#newOutput

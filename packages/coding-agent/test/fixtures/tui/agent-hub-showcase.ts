@@ -1,6 +1,7 @@
 import type { AgentEvent } from "@gajae-code/agent-core";
 import type { AssistantMessage } from "@gajae-code/ai/core";
-import { Input, type KeyId, truncateToWidth } from "@gajae-code/tui";
+import { Input, type KeyId, truncateToWidth, visibleWidth } from "@gajae-code/tui";
+import { Ellipsis } from "@gajae-code/tui/utils";
 import { resetSettingsForTest, Settings } from "../../../src/config/settings";
 import { AttachTerminalComponent } from "../../../src/modes/attached-session-mode";
 import type { JobsOverlayController } from "../../../src/modes/components/jobs-overlay";
@@ -122,21 +123,28 @@ const SCROLLABLE = new Set<AgentHubShowcaseStateId>([
 const NARROW_ONLY_STATES = new Set<AgentHubShowcaseStateId>(["sessions-cjk-narrow", "attach-cjk-narrow"]);
 export const AGENT_HUB_SHOWCASE_ENTRIES: readonly AgentHubShowcaseEntry[] = [
 	...AGENT_HUB_SHOWCASE_STATE_IDS.filter(stateId => !NARROW_ONLY_STATES.has(stateId)).flatMap(stateId => {
+		const modes: readonly AgentHubShowcaseRenderMode[] = stateId.startsWith("attach-")
+			? ["unicode-color", "ascii-no-color"]
+			: ["unicode-color"];
 		if (SCROLLABLE.has(stateId)) {
 			return AGENT_HUB_SHOWCASE_VIEWPORTS.flatMap(viewport =>
-				(["top", "middle", "bottom"] as const).map(scroll => ({
-					stateId,
-					...viewport,
-					renderMode: "unicode-color" as const,
-					scroll,
-				})),
+				modes.flatMap(renderMode =>
+					(["top", "middle", "bottom"] as const).map(scroll => ({
+						stateId,
+						...viewport,
+						renderMode,
+						scroll,
+					})),
+				),
 			);
 		}
-		return AGENT_HUB_SHOWCASE_VIEWPORTS.map(viewport => ({
-			stateId,
-			...viewport,
-			renderMode: "unicode-color" as const,
-		}));
+		return AGENT_HUB_SHOWCASE_VIEWPORTS.flatMap(viewport =>
+			modes.map(renderMode => ({
+				stateId,
+				...viewport,
+				renderMode,
+			})),
+		);
 	}),
 	...(
 		[
@@ -144,9 +152,6 @@ export const AGENT_HUB_SHOWCASE_ENTRIES: readonly AgentHubShowcaseEntry[] = [
 			["sessions-gjc-steer-draft", 80, 24],
 			["jobs-confirm", 80, 24],
 			["irc-unread", 80, 24],
-			["attach-read-only-refusal", 80, 24],
-			["attach-control-composer", 80, 24],
-			["attach-pending-gate", 80, 24],
 		] as const
 	).map(([stateId, columns, rows]) => ({
 		stateId,
@@ -348,7 +353,7 @@ function fitSurface(lines: string[], columns: number, rows: number): string[] {
 }
 
 function toAsciiNoColor(text: string): string {
-	return Bun.stripANSI(text).replace(/[─━]/g, "-").replace(/[│┃]/g, "|").replace(/…/g, "...");
+	return Bun.stripANSI(text).replace(/[─━]/g, "-").replace(/[│┃]/g, "|").replace(/…/g, "...").replace(/▶/g, ">");
 }
 
 async function flush(rounds = 4): Promise<void> {
@@ -508,7 +513,11 @@ export async function renderAgentHubShowcase(entry: AgentHubShowcaseEntry): Prom
 		const ansiLines = fitSurface(result.lines, entry.columns, entry.rows);
 		const ansi = `${ansiLines.join("\n")}\n`;
 		const plainLines = ansiLines.map(line => Bun.stripANSI(line));
-		const asciiLines = plainLines.map(line => truncateToWidth(toAsciiNoColor(line), entry.columns));
+		const asciiLines = plainLines.map(line => {
+			const ascii = toAsciiNoColor(line);
+			if (visibleWidth(ascii) <= entry.columns) return ascii;
+			return `${truncateToWidth(ascii, Math.max(0, entry.columns - 3), Ellipsis.Omit)}...`;
+		});
 		const plain = `${plainLines.join("\n")}\n`;
 		const ascii = `${asciiLines.join("\n")}\n`;
 		return {
