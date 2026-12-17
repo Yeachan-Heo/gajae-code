@@ -31,6 +31,7 @@ import { SubagentTool } from "@gajae-code/coding-agent/tools/subagent";
 import { Snowflake } from "@gajae-code/utils";
 import { waitForCondition } from "../../utils/test/helpers/wait-for";
 import { AsyncJobManager } from "../src/async";
+import { continueWithAudit } from "../src/fresh-audit/continue";
 import { __sessionStateSidecarTestHooks } from "../src/gjc-runtime/session-state-sidecar";
 import { createTempDirRegistry, reapStaleTempDirs, sweepAfterSettle } from "./helpers/temp-dir-registry";
 
@@ -525,7 +526,10 @@ describe("terminal abort registers a turn scope so left-running owned work class
 		expect(classifyOwnedCompletion(secondJob.id, secondJob.generation)).toBeUndefined();
 	}, 20_000);
 
-	it("consecutive normal turns get distinct lineage epochs; owned abort of turn B never captures turn A's job", async () => {
+	it.each([
+		false,
+		true,
+	])("consecutive turns get distinct lineage epochs; owned abort of turn B never captures turn A's job (audit: %s)", async audit => {
 		// Turn A completes normally (no abort), leaving a registered job.
 		scriptedResponses = [bashCall("sleep 30", "call-distinct-a", true), stopReply("ok")];
 		await session.prompt("first turn");
@@ -536,7 +540,8 @@ describe("terminal abort registers a turn scope so left-running owned work class
 		// otherwise both turns share (lineageIdHash, epoch) and turn A's job
 		// would look owned by turn B (review thread P1).
 		scriptedResponses = [bashCall("sleep 30", "call-distinct-b", true), stopReply("ok")];
-		await session.prompt("second turn");
+		if (audit) await continueWithAudit(session, "fresh-audit-shared", "Review the audit", () => false);
+		else await session.prompt("second turn");
 		await waitFor(() => manager.getAllJobs().length >= 2, "second job registered");
 		const jobB = manager.getAllJobs().find(job => job.id !== jobA.id)!;
 
@@ -597,7 +602,10 @@ describe("terminal abort registers a turn scope so left-running owned work class
 		expect(session.getPendingNextTurnMessagesForTests()).toHaveLength(0);
 	}, 20_000);
 
-	it("terminal abort + new prompt discards hidden next-turn successors before injection", async () => {
+	it.each([
+		false,
+		true,
+	])("terminal abort + new prompt discards hidden next-turn successors before injection (audit: %s)", async audit => {
 		scriptedResponses = [stopReply("ok")];
 		await session.prompt("first turn");
 		// Queue WITHOUT scheduling a drain: the first turn has already ended, so
@@ -624,8 +632,14 @@ describe("terminal abort registers a turn scope so left-running owned work class
 		// A NEW prompt advances the generation: the explicit-prompt admission
 		// must discard the aborted turn's hidden successors before injection
 		// instead of adding them to this new turn (review thread P2).
+		if (audit) {
+			scriptedResponses = [stopReply("reviewed")];
+			await continueWithAudit(session, "fresh-audit-shared", "Review the audit", () => false);
+			expect(session.getPendingNextTurnMessagesForTests()).toHaveLength(0);
+		}
 		scriptedResponses = [stopReply("ok")];
 		await session.prompt("new user turn");
+		expect(JSON.stringify(recordedProviderContexts())).not.toContain("hidden successor");
 		expect(session.getPendingNextTurnMessagesForTests()).toHaveLength(0);
 	}, 20_000);
 

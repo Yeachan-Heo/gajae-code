@@ -18,7 +18,7 @@ import {
 import * as ai from "@gajae-code/ai";
 import { getBundledModel } from "@gajae-code/ai/models";
 import { encodeTextSignatureV1 } from "@gajae-code/ai/providers/openai-responses-shared";
-import type { AssistantMessage, Model, ProviderPayload, ToolResultMessage, Usage } from "@gajae-code/ai/types";
+import type { AssistantMessage, Context, Model, ProviderPayload, ToolResultMessage, Usage } from "@gajae-code/ai/types";
 import { hookFetch } from "@gajae-code/utils";
 import {
 	buildSessionContext,
@@ -27,9 +27,11 @@ import {
 	migrateSessionEntries,
 	parseSessionEntries,
 	type SessionEntry,
+	SessionManager,
 	type SessionMessageEntry,
 	type ThinkingLevelChangeEntry,
 } from "../src/session/session-manager";
+import { MemorySessionStorage } from "../src/session/session-storage";
 import { e2eApiKey } from "./utilities";
 
 // ============================================================================
@@ -1123,6 +1125,103 @@ describe("Large session fixture", () => {
 		expect(entries[result.firstKeptEntryIndex].type).toBe("message");
 		const role = (entries[result.firstKeptEntryIndex] as SessionMessageEntry).message.role;
 		expect(role === "user" || role === "assistant").toBe(true);
+	});
+});
+
+describe("small-window split-turn compaction", () => {
+	it("keeps the persisted summary and prefix on a 4K window through append and eviction", async () => {
+		const session = SessionManager.inMemory("/cwd", new MemorySessionStorage());
+		const priorSummary =
+			"## Goal\nKeep the 4K session alive\n\n## Constraints & Preferences\n- User language: Korean\n\n## Progress\n- Earlier step";
+		session.appendMessage({ role: "user", content: "old-history-marker", timestamp: Date.now() });
+		session.appendMessage(createAssistantMessage("old reply"));
+		const keptId = session.appendMessage({
+			role: "user",
+			content: "kept-after-prior-summary",
+			timestamp: Date.now(),
+		});
+		session.appendCompaction(priorSummary, "short", keptId, 5_000);
+
+		// A long turn after the persisted compaction is split, so its prefix folds into the prior summary.
+		session.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: `prefix-start-marker ${"p".repeat(200_000)}` }],
+			timestamp: Date.now(),
+		});
+		for (let i = 0; i < 12; i++) {
+			session.appendMessage(createAssistantMessage(`prefix step ${i} alpha beta gamma`));
+		}
+
+		const settings = {
+			...DEFAULT_COMPACTION_SETTINGS,
+			keepRecentTokens: 40,
+			reserveTokens: 1_024,
+			remoteEnabled: false,
+		};
+		const preparation = prepareCompaction(session.getEntries(), settings);
+		expect(preparation).toBeDefined();
+		if (!preparation) throw new Error("Expected compaction preparation");
+		expect(preparation.isSplitTurn).toBe(true);
+		expect(preparation.messagesToSummarize).toHaveLength(0);
+		expect(preparation.turnPrefixMessages.length).toBeGreaterThan(0);
+		expect(preparation.previousSummary).toBe(priorSummary);
+
+		const requests: Array<{ context: Context; maxTokens?: number }> = [];
+		const reply =
+			"## Goal\nKeep the 4K session alive\n\n## Constraints & Preferences\n- User language: Korean\n\n## Progress\n- Folded the 4K prefix";
+		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context, options) => {
+			requests.push({ context: context as Context, maxTokens: (options as { maxTokens?: number })?.maxTokens });
+			return createAssistantMessage(reply);
+		});
+		const smallModel: Model = {
+			id: "mock-model",
+			name: "mock-model",
+			api: "mock",
+			provider: "mock",
+			baseUrl: "mock://",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 4_096,
+			maxTokens: 4_096,
+			maxTokensSource: "configured",
+		};
+
+		const result = await compact(preparation, smallModel, "test-key");
+
+		expect(requests).toHaveLength(1);
+		const { context, maxTokens } = requests[0];
+		const promptText = context.messages
+			.map(message => {
+				if (typeof message.content === "string") return message.content;
+				return message.content
+					.filter((block): block is { type: "text"; text: string } => block.type === "text")
+					.map(block => block.text)
+					.join("");
+			})
+			.join("");
+		expect(promptText).toContain("Keep the 4K session alive");
+		expect(promptText).toContain("- User language: Korean");
+		expect(promptText).toContain("prefix-start-marker");
+		expect(promptText).toContain("You MUST incorporate new messages");
+		expect(maxTokens).toBeGreaterThan(0);
+		expect(Math.ceil(promptText.length / 4) + (maxTokens ?? 0)).toBeLessThan(4_096);
+
+		const compactionId = session.appendCompaction(
+			result.summary,
+			result.shortSummary,
+			result.firstKeptEntryId,
+			result.tokensBefore,
+		);
+		const eviction = session.evictCompactedContent(result.firstKeptEntryId, compactionId);
+		expect(eviction.evictedEntries).toBeGreaterThan(0);
+
+		const loaded = session.buildSessionContext();
+		expect(loaded.messages[0]?.role).toBe("compactionSummary");
+		const active = JSON.stringify(loaded.messages);
+		expect(active).toContain("Folded the 4K prefix");
+		expect(active).not.toContain("prefix-start-marker");
+		expect(active).not.toContain("old-history-marker");
 	});
 });
 
