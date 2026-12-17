@@ -424,6 +424,12 @@ try {
 }
 ```
 
+Desktop sets `requireProjectMcpOptIn: true` for conversation sessions. This keeps native
+user MCP registrations available but excludes all project registrations unless the user
+explicitly sets `mcp.enableProjectConfig: true` in global settings. This is a global
+choice, not a per-workspace approval. Project settings cannot grant that permission.
+Other embedders retain their existing policy unless they opt into this restriction.
+
 `storage: { managed: true }` resolves the canonical workspace destination inside the SDK;
 applications do not construct managed-writer security contexts. Use
 `forkEmbeddedSession({ file, cwd, agentDir, managed: true })` and

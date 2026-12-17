@@ -115,7 +115,10 @@ function server(snapshot: DesktopMcpSnapshot, index = 0): DesktopMcpServer {
 	return snapshot.servers[index]!;
 }
 
-async function fixture(credential = secret, options: { moveSession?: boolean } = {}) {
+async function fixture(
+	credential = secret,
+	options: { moveSession?: boolean; projectMcp?: "unset" | "allow" | "deny" } = {},
+) {
 	const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-service-transport-")));
 	const dataDir = path.join(directory, "desktop");
 	const agentDir = path.join(dataDir, "agent");
@@ -240,8 +243,9 @@ async function fixture(credential = secret, options: { moveSession?: boolean } =
 			"shellPath: /bin/sh",
 			"startup:",
 			"  networkPrewarm: false",
-			"mcp:",
-			"  enableProjectConfig: false",
+			...(options.projectMcp === "unset"
+				? []
+				: ["mcp:", `  enableProjectConfig: ${options.projectMcp === "allow"}`]),
 			"compaction:",
 			"  enabled: false",
 			"retry:",
@@ -265,6 +269,14 @@ async function fixture(credential = secret, options: { moveSession?: boolean } =
 			},
 		]),
 	);
+	if (options.projectMcp) {
+		await Bun.write(path.join(projectPath, ".gjc", "config.yml"), "mcp:\n  enableProjectConfig: true\n");
+		await Bun.write(
+			path.join(projectPath, ".gjc", "mcp.json"),
+			JSON.stringify({ mcpServers: { server1: configs.server1 } }),
+		);
+		delete configs.server1;
+	}
 	await Bun.write(path.join(agentDir, "mcp.json"), JSON.stringify({ mcpServers: configs }));
 	await Bun.write(
 		path.join(agentDir, "models.yml"),
@@ -799,6 +811,16 @@ describe("desktop protocol terminal admission", () => {
 });
 
 describe("desktop service public SDK transport", () => {
+	for (const projectMcp of ["unset", "deny", "allow"] as const) {
+		test(`desktop project MCP requires global opt-in (${projectMcp}) and keeps user registrations`, async () => {
+			const f = await fixture(secret, { projectMcp });
+			const snapshot = await f.snapshot();
+			expect(snapshot.servers).toHaveLength(projectMcp === "allow" ? 2 : 1);
+			expect(f.counts.get("server0")?.initializes).toBe(1);
+			expect(f.counts.has("server1")).toBe(projectMcp === "allow");
+		});
+	}
+
 	test("transport suspend/resume/reconnect changes actual manager connections and loopback counters only for the addressed server", async () => {
 		const f = await fixture();
 		const sessionId = f.first.dto.id;

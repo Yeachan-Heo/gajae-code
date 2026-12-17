@@ -628,6 +628,8 @@ export interface CreateAgentSessionOptions {
 	 * are unaffected. CLI: `--no-mcp`.
 	 */
 	enableMcpAutoload?: boolean;
+	/** Require explicit user/global opt-in for all native project MCP transports, not just stdio. */
+	requireProjectMcpOptIn?: boolean;
 	/**
 	 * Defer connecting an exact MCP config until the interactive UI is ready.
 	 * @internal CLI-only startup optimization; SDK callers retain synchronous loading by default.
@@ -1674,15 +1676,18 @@ function validateAutomationTools(options: CreateAgentSessionOptions): Automation
 }
 
 /** User/global `mcp.enableProjectConfig` only. A project file cannot set it.
- *  Unset keeps non-stdio project MCP and does not approve a project stdio spawn.
+ *  With no global value, a host can require opt-in for non-stdio transports too.
  */
-function nativeProjectMcpAutoload(settings: Settings): {
+function nativeProjectMcpAutoload(
+	settings: Settings,
+	requireOptIn = false,
+): {
 	enableProjectConfig: boolean;
 	allowProjectStdio: boolean;
 } {
 	const configured = settings.getGlobal("mcp.enableProjectConfig");
 	if (configured === true) return { enableProjectConfig: true, allowProjectStdio: true };
-	if (configured === false) return { enableProjectConfig: false, allowProjectStdio: false };
+	if (configured === false || requireOptIn) return { enableProjectConfig: false, allowProjectStdio: false };
 	return { enableProjectConfig: true, allowProjectStdio: false };
 }
 
@@ -3091,7 +3096,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				ownedMcpManagerTools = [];
 				publishOwnedMcpTools = false;
 				let nextManager: MCPManager | undefined;
-				const projectMcp = nativeProjectMcpAutoload(settings);
+				const projectMcp = nativeProjectMcpAutoload(settings, options.requireProjectMcpOptIn);
 				try {
 					const loaded = await loadAllMCPConfigs(to, {
 						agentDir,
@@ -4167,7 +4172,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// `--mcp-config` exact-file sessions never reach here. The owned manager's
 			// tools are surfaced as always-on custom tools (like plugin MCPs), so an
 			// ordinary session exposes them without needing MCP discovery mode.
-			const projectMcp = nativeProjectMcpAutoload(settings);
+			const projectMcp = nativeProjectMcpAutoload(settings, options.requireProjectMcpOptIn);
 			let conventionalConfigs: Record<string, MCPServerConfig> = {};
 			let conventionalSources: Record<string, SourceMeta> = {};
 			if (options.enableMcpAutoload !== false) {
@@ -4177,9 +4182,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						// `gjc mcp add` (user scope) writes; an SDK embedder that runs on
 						// its own agent directory autoloads its own registrations.
 						agentDir,
-						// Non-stdio project MCP stays on unless the user/global layer
-						// sets `mcp.enableProjectConfig` to false. Project files cannot
-						// set that flag. Project stdio also needs it explicitly true.
+						// Project files cannot grant consent. Hosts may require the same
+						// explicit user opt-in for network transports as for stdio.
 						enableProjectConfig: projectMcp.enableProjectConfig,
 						autoloadOnly: true,
 						// Runtime authority is GJC's native `.gjc` config in both scopes;
@@ -6025,7 +6029,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (deferredMcpTurnReady) void deferredMcpTurnReady.promise.catch(() => {});
 
 		const listDeclaredSessionMcpServers = async (): Promise<SessionMcpDeclaredServer[]> => {
-			const projectMcp = nativeProjectMcpAutoload(settings);
+			const projectMcp = nativeProjectMcpAutoload(settings, options.requireProjectMcpOptIn);
 			const loaded = await loadAllMCPConfigs(session?.sessionManager.getCwd() ?? cwd, {
 				agentDir,
 				enableProjectConfig: projectMcp.enableProjectConfig,

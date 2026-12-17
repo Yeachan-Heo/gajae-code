@@ -2113,6 +2113,8 @@ export class DesktopHost {
 			},
 			createSession: this.#createSession,
 			hasUI: true,
+			// Opening a workspace is not approval to contact repository-declared servers.
+			requireProjectMcpOptIn: true,
 			// Completion notifications stay with the terminal: the notification host is not run by
 			// the app (several in one process are not supported upstream).
 			notificationHostModeSupported: false,
