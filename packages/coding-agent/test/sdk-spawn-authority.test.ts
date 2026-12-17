@@ -42,6 +42,7 @@ import {
 import { createSpawnSubstrateProvider } from "../src/sdk/broker/spawn-substrate";
 import { SESSION_INDEX_EVENT_VERSION } from "../src/sdk/broker/state-version";
 import { BROKER_RUNTIME_CLOSE_CAPABILITY_FIELD } from "../src/sdk/host/control/runtime-gate";
+import { isSpawnRelationV1 } from "../src/sdk/subsession-relation";
 import { trackTempDirs } from "./helpers/tracked-temp-dirs";
 
 const trackedTemp = trackTempDirs();
@@ -512,6 +513,60 @@ describe("SpawnAuthorityStore", () => {
 		await fs.writeFile(attestationPath, `${JSON.stringify({ version: 1, identities: [mirrorIdentity] })}\n`);
 		await fs.rm(journalPath, { force: true });
 		await expect(closeUnrelated("premarker-attested")).resolves.toEqual(notIndexed);
+	});
+
+	it("projects a base-version parent authority without a relation into the retained graph", async () => {
+		const agentDir = await temp();
+		const store = new SpawnAuthorityStore(agentDir, identityKey);
+		await store.open();
+		const owner = await store.claimOrJoin("legacy-authority", bindingMac);
+		if (owner.kind !== "owner") throw new Error("expected owner");
+		await store.persistTransition("legacy-authority", {
+			claimId: owner.claim.claimId,
+			from: "prepared",
+			to: "substrate_starting",
+			childId: "legacy-child",
+		});
+		const at = Date.now();
+		await store.persistTransition("legacy-authority", {
+			claimId: owner.claim.claimId,
+			from: "substrate_starting",
+			to: "authority_active",
+			childId: "legacy-child",
+			authority: {
+				version: 1,
+				authorityId: "legacy-authority-id",
+				claimId: owner.claim.claimId,
+				childId: "legacy-child",
+				ownerSessionId: "legacy-parent",
+				lifecycleIdentity: "legacy-authority",
+				substrateKind: "headless",
+				providerIdentity: "legacy-provider",
+				pid: 123,
+				processIncarnation: "legacy-inc",
+				endpointGeneration: 2,
+				endpointPid: 123,
+				endpointIncarnation: "legacy-inc",
+				endpointCwd: "/workspace/legacy-child",
+				endpointStateRoot: "/workspace/legacy-child/.gjc/state",
+				closeState: "active",
+				createdAt: at,
+				updatedAt: at,
+			},
+		});
+		const relations = store.relationsForParent("legacy-parent");
+		expect(relations).toHaveLength(1);
+		expect(isSpawnRelationV1(relations[0]!.relation)).toBe(true);
+		expect(relations[0]).toMatchObject({
+			closeState: "active",
+			relation: {
+				parentSessionId: "legacy-parent",
+				rootSessionId: "legacy-parent",
+				childSessionId: "legacy-child",
+				createdAt: at,
+				workspace: { cwd: "/workspace/legacy-child", worktreeRoot: null },
+			},
+		});
 	});
 });
 
@@ -2614,6 +2669,85 @@ describe("Broker spawn flow driver", () => {
 			expect(reconciled).toEqual(["client-ref-q26"]);
 			expect(launches).toBe(0);
 			expect(dispatchesAfterRestart).toBe(0);
+		} finally {
+			await broker.stop();
+		}
+	});
+
+	it("cleans up an interrupted prepared worktree before closing the parent claim", async () => {
+		const agentDir = await temp();
+		const repoRoot = await temp();
+		const git = (...args: string[]): string => {
+			const result = Bun.spawnSync(["git", ...args], {
+				cwd: repoRoot,
+				env: {
+					...process.env,
+					GIT_CONFIG_NOSYSTEM: "1",
+					GIT_AUTHOR_NAME: "Test",
+					GIT_AUTHOR_EMAIL: "test@example.invalid",
+					GIT_COMMITTER_NAME: "Test",
+					GIT_COMMITTER_EMAIL: "test@example.invalid",
+				},
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr.toString()}`);
+			return result.stdout.toString().trim();
+		};
+		git("init", "-q", "-b", "main");
+		await Bun.write(path.join(repoRoot, "README.md"), "fixture\n");
+		git("add", "README.md");
+		git("commit", "-q", "-m", "init");
+		const baseRef = git("rev-parse", "HEAD");
+		const branchName = "task-crash";
+		const worktreePath = path.join(repoRoot, ".worktrees", branchName);
+		const brokerKey = await getBrokerIdentityKey(agentDir);
+		const store = new SpawnAuthorityStore(agentDir, brokerKey);
+		await store.open();
+		const intent = {
+			version: 1 as const,
+			repoRoot: path.resolve(repoRoot),
+			worktreePath: path.resolve(worktreePath),
+			detached: false,
+			baseRef,
+			branchName,
+			existedBefore: false,
+			branchExistedBefore: false,
+		};
+		const owner = await store.claimOrJoin("worktree-crash", bindingMac, bindingMac, "parent-session", intent);
+		if (owner.kind !== "owner") throw new Error("expected owner");
+		expect(owner.claim.worktree).toEqual(intent);
+		git("worktree", "add", "-q", "-b", branchName, worktreePath, baseRef);
+		expect(await fs.stat(worktreePath)).toBeTruthy();
+		const broker = new Broker({
+			agentDir,
+			masterCapabilityVerifier: verifier,
+			spawnSubstrateProvider: {
+				launch: async () => ({
+					ok: false as const,
+					code: "substrate_unavailable" as const,
+					message: "no relaunch",
+				}),
+				verify: async () => "gone" as const,
+				resolveLifecycleOwner: resolveFakeLifecycleOwner,
+				close: async () => ({ ok: true }),
+			},
+			spawnPromptLayer: {
+				awaitRegistration: async () => ({ ok: false as const }),
+				dispatch: async () => ({ kind: "accepted" as const, commandId: "c", turnId: "t", acceptedAt: 1 }),
+				reconcile: async () => ({ status: "unknown" as const }),
+			},
+		});
+		await broker.start();
+		try {
+			const recovered = new SpawnAuthorityStore(agentDir, brokerKey);
+			await recovered.open();
+			expect(recovered.claim("worktree-crash")?.state).toBe("closed");
+			expect(await fs.stat(worktreePath).catch(() => null)).toBeNull();
+			const branch = Bun.spawnSync(["git", "show-ref", "--verify", "--quiet", `refs/heads/${branchName}`], {
+				cwd: repoRoot,
+			});
+			expect(branch.exitCode).not.toBe(0);
 		} finally {
 			await broker.stop();
 		}

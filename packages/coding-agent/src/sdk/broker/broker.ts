@@ -13,7 +13,12 @@ import { logger, resolveEquivalentPath, resolveExistingEquivalentPath } from "@g
 import packageJson from "../../../package.json" with { type: "json" };
 import { FileLockAcquireError, withFileLock } from "../../config/file-lock";
 import type { ModelProfileErrorDetails } from "../../config/model-profile-contract";
-import { type GjcLaunchWorktreePlan, planLaunchWorktree } from "../../gjc-runtime/launch-worktree";
+import {
+	type GjcLaunchWorktreePlan,
+	inspectLaunchWorktreeOwnership,
+	planLaunchWorktree,
+	removeInterruptedLaunchWorktree,
+} from "../../gjc-runtime/launch-worktree";
 import { readExistingStateForMutation, withWorkflowStateLock } from "../../gjc-runtime/state-writer";
 import { SessionManager } from "../../session/session-manager";
 import type { SessionOwnerHolderSummary } from "../../session/session-ownership";
@@ -49,7 +54,12 @@ import {
 	type SessionListSavedSessionRecap,
 	sessionListSavedSessionRecap,
 } from "../session-list";
-import { cloneSpawnRelation, SPAWN_RELATION_VERSION, type SpawnRelationV1 } from "../subsession-relation";
+import {
+	cloneSpawnRelation,
+	SPAWN_RELATION_VERSION,
+	type SpawnRelationV1,
+	spawnRelationId,
+} from "../subsession-relation";
 import {
 	type BrokerExitMode,
 	type BrokerExitReason,
@@ -193,6 +203,7 @@ import {
 	type SpawnSubstrateFailure,
 	type SpawnSubstrateProof,
 	type SpawnSubstrateProvider,
+	type SpawnWorktreeIntentV1,
 } from "./spawn-authority";
 import { createSpawnSubstrateProvider } from "./spawn-substrate";
 import type { BrokerTaskArtifactOwnerRetirementDisposition } from "./task-artifact-owner-validation";
@@ -654,10 +665,6 @@ type SpawnAdmissionInput = {
 	worktreeReceipt?: { created: boolean; reused: boolean; branch?: string };
 };
 
-function spawnRelationId(lifecycleIdentity: string): string {
-	return createHash("sha256").update("gjc-spawn-relation-v1\0").update(lifecycleIdentity).digest("hex").slice(0, 32);
-}
-
 function parentWorktreePlan(
 	input: Record<string, unknown>,
 	cwd: string,
@@ -692,6 +699,41 @@ function parentWorktreePlan(
 			`Unable to plan lifecycle worktree: ${caught instanceof Error ? caught.message : String(caught)}`,
 		);
 	}
+}
+
+function claimWorktreeIntent(plan: GjcLaunchWorktreePlan): SpawnWorktreeIntentV1 {
+	const ownership = inspectLaunchWorktreeOwnership(plan);
+	return {
+		version: 1,
+		repoRoot: path.resolve(plan.repoRoot),
+		worktreePath: path.resolve(plan.worktreePath),
+		detached: plan.detached,
+		baseRef: plan.baseRef,
+		...(plan.branchName ? { branchName: plan.branchName } : {}),
+		existedBefore: ownership.existedBefore,
+		branchExistedBefore: ownership.branchExistedBefore,
+	};
+}
+
+function worktreePlanFromIntent(intent: SpawnWorktreeIntentV1): GjcLaunchWorktreePlan {
+	return {
+		enabled: true,
+		repoRoot: intent.repoRoot,
+		worktreePath: intent.worktreePath,
+		detached: intent.detached,
+		baseRef: intent.baseRef,
+		branchName: intent.branchName ?? null,
+	};
+}
+
+/** Clean up the exact worktree effect an interrupted prepared claim could own. */
+function reconcilePreparedWorktree(claim: SpawnClaimV2): void {
+	const intent = claim.worktree;
+	if (!intent) return;
+	removeInterruptedLaunchWorktree(worktreePlanFromIntent(intent), {
+		existedBefore: intent.existedBefore,
+		branchExistedBefore: intent.branchExistedBefore,
+	});
 }
 
 function parseSpawnInput(
@@ -2301,6 +2343,11 @@ export class Broker {
 		);
 		const worktree = parentWorktreePlan(input, input.cwd);
 		if (worktree !== undefined && "ok" in worktree) return worktree;
+		if (worktree?.plan && (parent.context.readOnly || parent.context.plan))
+			return error(
+				"spawn_failed",
+				"Worktree preparation is disabled while the parent session is read-only or in plan mode.",
+			);
 		const effectiveCwd = worktree?.plan ? path.resolve(worktree.plan.worktreePath) : input.cwd;
 		if (worktree?.plan && !this.#spawnAuthority?.claim(lifecycleIdentity)) {
 			const occupant = worktreeOccupant(this.index.listSessions().sessions, worktree.plan.worktreePath);
@@ -2665,6 +2712,12 @@ export class Broker {
 			admission.modelPreset ?? null,
 		);
 		const existing = authority.claim(lifecycleIdentity);
+		const worktreeIntent =
+			admission.worktreePlan === undefined
+				? undefined
+				: existing?.worktree === undefined
+					? claimWorktreeIntent(admission.worktreePlan)
+					: existing.worktree;
 		const resolveModels = async (): Promise<BrokerResponse | undefined> => {
 			admission.parent?.lease.assertCurrent(admission.parent.connection);
 			if (admission.modelPreset !== undefined) {
@@ -2699,6 +2752,7 @@ export class Broker {
 				existingBindingMac,
 				existingBindingMac ?? requestBindingMac,
 				admission.parent ? admission.ownerSessionId : undefined,
+				worktreeIntent,
 			);
 			if (decision.kind === "owner") {
 				setOwner(true);
@@ -2723,6 +2777,7 @@ export class Broker {
 					undefined,
 					requestBindingMac,
 					admission.parent ? admission.ownerSessionId : undefined,
+					worktreeIntent,
 				);
 				if (decision.kind === "owner") {
 					setOwner(true);
@@ -2740,6 +2795,7 @@ export class Broker {
 					bindingMac,
 					requestBindingMac,
 					admission.parent ? admission.ownerSessionId : undefined,
+					worktreeIntent,
 				);
 			}
 		}
@@ -4120,6 +4176,11 @@ export class Broker {
 		} catch {
 			// Once a substrate exists the outcome is ambiguous even before handoff:
 			if (admission.parent && current.state === "prepared") {
+				try {
+					reconcilePreparedWorktree(current);
+				} catch {
+					// Keep the original pre-launch failure; startup recovery retries cleanup.
+				}
 				await store.persistTransition(lifecycleIdentity, {
 					claimId: current.claimId,
 					from: "prepared",
@@ -4350,6 +4411,9 @@ export class Broker {
 				// Parent grants cannot resume after restart. Launch requires a durable
 				// substrate_starting transition, so only prepared proves no effect.
 				if (claim.state === "prepared" && claim.parentRootSessionId !== undefined) {
+					// Preparation runs while the claim is still prepared; reconcile its exact
+					// worktree effect before closing the claim as having had no launch.
+					reconcilePreparedWorktree(claim);
 					await store.persistTransition(claim.lifecycleIdentity, {
 						claimId: claim.claimId,
 						from: "prepared",
@@ -6673,7 +6737,8 @@ export class Broker {
 				return error("invalid_input", "subsession.relations accepts no caller-selected fields.");
 			try {
 				const lease = this.parentConnections.activeLease(connection);
-				const relations = this.#spawnAuthority?.relationsForParent(lease.host.ownerSessionId) ?? [];
+				const relations =
+					this.#spawnAuthority?.relationsForParent(lease.host.ownerSessionId, lease.host.ownerCwd) ?? [];
 				return {
 					ok: true,
 					result: {

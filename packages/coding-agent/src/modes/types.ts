@@ -464,7 +464,7 @@ export interface InteractiveModeContext {
 	showFrictionlessOnboarding(): Promise<void>;
 	showPluginSelector(mode?: "install" | "uninstall"): void;
 	showUserMessageSelector(): void;
-	showTreeSelector(): void;
+	showTreeSelector(): void | Promise<void>;
 	showSessionSelector(): void;
 	showSessionsDashboard(): void;
 	handleResumeSession(sessionPath: string): Promise<void>;

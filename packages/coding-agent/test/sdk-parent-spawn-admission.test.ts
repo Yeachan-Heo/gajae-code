@@ -1647,4 +1647,60 @@ describe("connection-owned parent spawn admission", () => {
 			await f.dispose();
 		}
 	});
+
+	for (const restriction of ["readOnly", "plan"] as const) {
+		it(`blocks model-triggered worktree preparation under parent ${restriction}`, async () => {
+			const f = await fixture("supported", false, undefined, false, true);
+			let prepared = 0;
+			setEnsureLaunchWorktreeForTest(undefined, async plan => {
+				prepared += 1;
+				return {
+					enabled: true as const,
+					cwd: plan.worktreePath,
+					created: true,
+					reused: false,
+					createdBranch: false,
+				};
+			});
+			try {
+				f.context[restriction] = true;
+				await expect(
+					f.owner.global(
+						"subsession.spawn",
+						{ task: "restricted worktree", cwd: f.cwd, worktree: true },
+						{ idempotencyKey: `worktree-restricted-${restriction}` },
+					),
+				).rejects.toMatchObject({ code: "spawn_failed" });
+				expect(prepared).toBe(0);
+				expect(f.counts.launches).toBe(0);
+			} finally {
+				setEnsureLaunchWorktreeForTest(undefined, undefined);
+				await f.dispose();
+			}
+		});
+	}
+
+	it.skipIf(process.platform === "win32")(
+		"does not run a configured post-checkout hook during model-triggered worktree preparation",
+		async () => {
+			const f = await fixture("supported", false, undefined, false, true);
+			try {
+				const marker = path.join(f.root, "post-checkout-ran");
+				const hook = path.join(f.cwd, ".git", "hooks", "post-checkout");
+				await fs.mkdir(path.dirname(hook), { recursive: true });
+				await Bun.write(hook, `#!/bin/sh\necho ran >> "${marker}"\n`);
+				await fs.chmod(hook, 0o755);
+				const response = (await f.owner.global(
+					"subsession.spawn",
+					{ task: "hook-safe worktree", cwd: f.cwd, worktree: true },
+					{ idempotencyKey: "worktree-hook-safe" },
+				)) as { ok: true; result: { cwd: string } };
+				expect(response.ok).toBe(true);
+				await expect(fs.stat(response.result.cwd)).resolves.toBeTruthy();
+				expect(await fs.stat(marker).catch(() => null)).toBeNull();
+			} finally {
+				await f.dispose();
+			}
+		},
+	);
 });

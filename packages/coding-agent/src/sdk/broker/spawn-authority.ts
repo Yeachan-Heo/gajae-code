@@ -2,7 +2,13 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { cloneSpawnRelation, isSpawnRelationV1, type SpawnRelationV1 } from "../subsession-relation";
+import {
+	cloneSpawnRelation,
+	isSpawnRelationV1,
+	SPAWN_RELATION_VERSION,
+	type SpawnRelationV1,
+	spawnRelationId,
+} from "../subsession-relation";
 import { canonicalJson } from "./canonical-json";
 
 /** Nested hosted enrollment is disabled; the enrolled top-level parent is the root. */
@@ -17,6 +23,8 @@ export type SpawnClaimV2 = {
 	/** Persisted before launch, including children without registration/authority yet. */
 	parentRootSessionId?: string;
 	bindingMac: string;
+	/** Durable worktree intent and pre-effect ownership, persisted before preparation. */
+	worktree?: SpawnWorktreeIntentV1;
 	state:
 		| "prepared"
 		| "substrate_starting"
@@ -36,6 +44,19 @@ export type SpawnClaimV2 = {
 	authorityRef?: string;
 	createdAt: number;
 	updatedAt: number;
+};
+
+export type SpawnWorktreeIntentV1 = {
+	version: 1;
+	repoRoot: string;
+	worktreePath: string;
+	detached: boolean;
+	baseRef: string;
+	branchName?: string;
+	/** Whether a matching worktree was already registered before preparation. */
+	existedBefore: boolean;
+	/** Whether the target branch already existed before preparation. */
+	branchExistedBefore: boolean;
 };
 
 export type SpawnSubstrateFailure = {
@@ -273,6 +294,7 @@ const CLAIM_KEYS = new Set([
 	"requestBindingMac",
 	"parentRootSessionId",
 	"bindingMac",
+	"worktree",
 	"state",
 	"failure",
 	"preSendLease",
@@ -550,6 +572,7 @@ export function isSpawnClaimV2(value: unknown): value is SpawnClaimV2 {
 				((lease as { status?: unknown }).status === "owned" ||
 					(lease as { status?: unknown }).status === "consumed"))) &&
 		(claim.childId === undefined || isOpaque(claim.childId)) &&
+		(claim.worktree === undefined || isSpawnWorktreeIntentV1(claim.worktree)) &&
 		(claim.substrateProof === undefined || isSpawnSubstrateProof(claim.substrateProof)) &&
 		(claim.seed === undefined || isSeed(claim.seed)) &&
 		(claim.authorityRef === undefined || isOpaque(claim.authorityRef)) &&
@@ -597,6 +620,25 @@ function sameAuthorityBinding(left: SpawnAuthorityV1, right: SpawnAuthorityV1): 
 	return authorityBinding(left) === authorityBinding(right);
 }
 
+function legacyRelationForAuthority(
+	authority: SpawnAuthorityV1,
+	claim: SpawnClaimV2 | undefined,
+	fallbackCwd?: string,
+): SpawnRelationV1 | undefined {
+	if (authority.relation) return authority.relation;
+	const cwd = authority.endpointCwd ?? authority.ownerCwd ?? fallbackCwd;
+	if (!cwd || !path.isAbsolute(cwd)) return undefined;
+	return {
+		version: SPAWN_RELATION_VERSION,
+		relationId: spawnRelationId(authority.lifecycleIdentity),
+		parentSessionId: authority.ownerSessionId,
+		rootSessionId: claim?.parentRootSessionId ?? authority.ownerSessionId,
+		childSessionId: authority.childId,
+		createdAt: authority.createdAt,
+		workspace: { cwd, worktreeRoot: null },
+	};
+}
+
 function sameSeedIdentity(left: SeedDeliveryV2, right: SeedDeliveryV2): boolean {
 	return left.version === right.version && left.clientRef === right.clientRef;
 }
@@ -614,9 +656,43 @@ function cloneAuthority(authority: SpawnAuthorityV1 | undefined): SpawnAuthority
 function cloneClaim(claim: SpawnClaimV2): SpawnClaimV2 {
 	return {
 		...claim,
+		...(claim.worktree === undefined ? {} : { worktree: { ...claim.worktree } }),
 		...(claim.preSendLease === undefined ? {} : { preSendLease: { ...claim.preSendLease } }),
 		...(claim.seed === undefined ? {} : { seed: { ...claim.seed } }),
 	};
+}
+
+function isAbsolutePathValue(value: unknown): value is string {
+	return typeof value === "string" && value.length > 0 && value.length <= 4096 && path.isAbsolute(value);
+}
+
+function isSpawnWorktreeIntentV1(value: unknown): value is SpawnWorktreeIntentV1 {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+	const intent = value as Record<string, unknown>;
+	return (
+		hasOnlyKeys(
+			intent,
+			new Set([
+				"version",
+				"repoRoot",
+				"worktreePath",
+				"detached",
+				"baseRef",
+				"branchName",
+				"existedBefore",
+				"branchExistedBefore",
+			]),
+		) &&
+		intent.version === 1 &&
+		isAbsolutePathValue(intent.repoRoot) &&
+		isAbsolutePathValue(intent.worktreePath) &&
+		typeof intent.detached === "boolean" &&
+		isOpaque(intent.baseRef) &&
+		(intent.branchName === undefined ||
+			(typeof intent.branchName === "string" && intent.branchName.length > 0 && intent.branchName.length <= 256)) &&
+		typeof intent.existedBefore === "boolean" &&
+		typeof intent.branchExistedBefore === "boolean"
+	);
 }
 
 /** Caller-owned, in-memory replay state shared by the store and read-only inspection. */
@@ -788,10 +864,13 @@ export class SpawnAuthorityStore {
 	/** Durable parent projections, newest first, with unique relation identities. */
 	relationsForParent(
 		parentSessionId: string,
+		fallbackCwd?: string,
 	): readonly { relation: SpawnRelationV1; closeState: SpawnAuthorityCloseState }[] {
 		const byId = new Map<string, { relation: SpawnRelationV1; closeState: SpawnAuthorityCloseState }>();
 		for (const authority of this.#authorities.values()) {
-			const relation = authority.relation;
+			const relation =
+				authority.relation ??
+				legacyRelationForAuthority(authority, this.#latest.get(authority.lifecycleIdentity), fallbackCwd);
 			if (!relation || relation.parentSessionId !== parentSessionId) continue;
 			byId.set(relation.relationId, {
 				relation: cloneSpawnRelation(relation),
@@ -931,13 +1010,15 @@ export class SpawnAuthorityStore {
 		bindingMac: string | undefined,
 		requestBindingMac = bindingMac,
 		parentRootSessionId?: string,
+		worktreeIntent?: SpawnWorktreeIntentV1,
 	): Promise<SpawnClaimDecision> {
 		if (
 			!isOpaque(lifecycleIdentity) ||
 			(parentRootSessionId !== undefined && !isOpaque(parentRootSessionId)) ||
 			(bindingMac !== undefined && !/^[0-9a-f]{64}$/i.test(bindingMac)) ||
 			requestBindingMac === undefined ||
-			!/^[0-9a-f]{64}$/i.test(requestBindingMac)
+			!/^[0-9a-f]{64}$/i.test(requestBindingMac) ||
+			(worktreeIntent !== undefined && !isSpawnWorktreeIntentV1(worktreeIntent))
 		)
 			throw new Error("Invalid opaque spawn claim key.");
 		return await this.#serial(async () => {
@@ -970,6 +1051,7 @@ export class SpawnAuthorityStore {
 					lifecycleIdentity,
 					requestBindingMac,
 					...(parentRootSessionId === undefined ? {} : { parentRootSessionId }),
+					...(worktreeIntent === undefined ? {} : { worktree: { ...worktreeIntent } }),
 					bindingMac,
 					state: "prepared",
 					preSendLease: { epoch: randomBytes(24).toString("base64url"), status: "owned" },
@@ -995,6 +1077,9 @@ export class SpawnAuthorityStore {
 			if (isRecoverablePreSend(current)) {
 				const rotated: SpawnClaimV2 = {
 					...current,
+					...(current.worktree === undefined && worktreeIntent !== undefined
+						? { worktree: { ...worktreeIntent } }
+						: {}),
 					preSendLease: { epoch: randomBytes(24).toString("base64url"), status: "owned" },
 					updatedAt: claimTimestampAfter(current.updatedAt),
 				};

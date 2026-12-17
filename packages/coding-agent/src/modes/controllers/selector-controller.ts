@@ -2299,10 +2299,15 @@ export class SelectorController {
 		});
 	}
 
-	showTreeSelector(): void {
+	async showTreeSelector(): Promise<void> {
+		const parent = this.ctx.session;
+		const service = sessionSubsessions(parent);
+		if (service) {
+			await service.loadRetainedChildren().catch(() => undefined);
+			if (this.ctx.isStopped?.() || this.ctx.session !== parent || parent.isDisposed) return;
+		}
 		const tree = getTreeForInternalRead(this.ctx.sessionManager);
 		const realLeafId = this.ctx.sessionManager.getLeafId();
-		const service = sessionSubsessions(this.ctx.session);
 		const children =
 			service?.knownChildLinks() ??
 			readSubsessionLinks(this.ctx.sessionManager.getEntries()).map(relation => ({
@@ -2349,7 +2354,7 @@ export class SelectorController {
 
 						if (summaryChoice === undefined) {
 							// User pressed escape - re-show tree selector
-							this.showTreeSelector();
+							await this.showTreeSelector();
 							return;
 						}
 
@@ -2400,7 +2405,7 @@ export class SelectorController {
 						if (result.aborted) {
 							// Summarization aborted - re-show tree selector
 							this.ctx.showStatus("Branch summarization cancelled");
-							this.showTreeSelector();
+							await this.showTreeSelector();
 							return;
 						}
 						if (result.cancelled) {
