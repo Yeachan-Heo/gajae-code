@@ -1933,11 +1933,15 @@ export async function createSessionManager(
 	// the target cwd — otherwise the daemon/tmux id and the session header id
 	// diverge and close/resume-by-create-id break. Resume children are launched
 	// with `--resume <id>` (handled above) and carry no GJC_LIFECYCLE_REQUEST_ID.
+	// A confined launch creates its fresh manager here, confined (it adopts the same
+	// id): the session factory's fallback would create an ordinary one.
 	if (
 		process.env.GJC_LIFECYCLE_REQUEST_ID &&
 		/^[A-Za-z0-9._-]{1,128}$/.test(process.env.GJC_SESSION_ID?.trim() ?? "")
 	) {
-		return undefined;
+		return parsed.confine === true
+			? SessionManager.create(cwd, sessionDestination(), undefined, ownership, true)
+			: undefined;
 	}
 	// Auto-resume: behave like --continue if the setting is enabled and a prior
 	// session exists. When a prior session is resumed, mark parsed.continue so
@@ -3086,10 +3090,15 @@ export async function runRootCommand(
 	}
 	// Every route (fresh, continue, resume by id or path, picker, fork) must hand the
 	// tools a manager whose persisted scope matches this launch; a mismatch never starts.
-	if (sessionManager && sessionManager.isFilesystemConfined() !== (parsedArgs.confine === true)) {
-		await sessionManager.close().catch(() => undefined);
+	// --confine without a manager fails closed: the session factory would create an ordinary one.
+	if (
+		sessionManager
+			? sessionManager.isFilesystemConfined() !== (parsedArgs.confine === true)
+			: parsedArgs.confine === true
+	) {
+		await sessionManager?.close().catch(() => undefined);
 		process.stderr.write(
-			`${parsedArgs.confine === true ? "The opened session is not confined; --confine cannot use it." : "The opened session is confined; resume it with --confine."}\n`,
+			`${!sessionManager ? "No confined session was opened, so --confine refused to start." : parsedArgs.confine === true ? "The opened session is not confined; --confine cannot use it." : "The opened session is confined; resume it with --confine."}\n`,
 		);
 		if (!deps.suppressProcessExit) process.exitCode = 1;
 		authStorage.close();

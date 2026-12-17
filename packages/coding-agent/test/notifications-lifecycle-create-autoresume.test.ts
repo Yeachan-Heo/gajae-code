@@ -6,6 +6,7 @@ import * as path from "node:path";
 
 import { setAgentDir } from "@gajae-code/utils";
 import type { Args } from "../src/cli/args";
+import { parseArgs } from "../src/cli/args";
 import { Settings } from "../src/config/settings";
 import { createSessionManager } from "../src/main";
 import { SessionManager } from "../src/session/session-manager";
@@ -72,3 +73,39 @@ test("lifecycle /session_create bypasses autoResume; normal launch still resumes
 
 	await fsp.rm(agentDir, { recursive: true, force: true });
 });
+
+// SL-2 regression: a `gjc --confine` child whose environment happens to carry
+// GJC_LIFECYCLE_REQUEST_ID/GJC_SESSION_ID (inherited from a harness or broker
+// parent) must still come back confined. Before the fix, the lifecycle branch
+// returned `undefined` unconditionally, and the SDK's fallback then created an
+// ordinary, unconfined manager: unsandboxed bash and the full tool set with no
+// error shown.
+test.skipIf(process.platform === "win32")(
+	"--confine under inherited lifecycle env returns a confined manager, not undefined",
+	async () => {
+		const agentDir = await fsp.mkdtemp(path.join(os.tmpdir(), "gjc-lc-confine-"));
+		setAgentDir(agentDir);
+		const cwd = path.join(agentDir, "repo");
+		fs.mkdirSync(cwd, { recursive: true });
+
+		const settings = Settings.isolated();
+		process.env.GJC_LIFECYCLE_REQUEST_ID = "lc-confine-1";
+		process.env.GJC_SESSION_ID = "s-prealloc-confine-1";
+
+		const created = await createSessionManager(parseArgs(["--confine"]), cwd, settings);
+		try {
+			expect(created).toBeDefined();
+			expect(created?.isFilesystemConfined()).toBe(true);
+			expect(created?.getSessionId()).toBe("s-prealloc-confine-1");
+			expect(created?.getCwd()).toBe(cwd);
+		} finally {
+			await created?.close();
+		}
+
+		// Control: the same env without --confine still bypasses autoResume (existing behavior).
+		const withoutConfine = await createSessionManager(parseArgs([]), cwd, settings);
+		expect(withoutConfine).toBeUndefined();
+
+		await fsp.rm(agentDir, { recursive: true, force: true });
+	},
+);
