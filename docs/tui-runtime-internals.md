@@ -23,7 +23,7 @@ Boundary rule: the TUI engine is message-agnostic. It only knows `Component.rend
 
 ## Boot and component tree assembly
 
-`InteractiveMode` constructs `TUI(new ProcessTerminal(), settings.get("showHardwareCursor"))`, applies `settings.get("clearOnShrink")`, and creates persistent containers:
+`InteractiveMode` constructs `TUI(new ProcessTerminal(), settings.get("showHardwareCursor"))`, applies `settings.get("clearOnShrink")`, and creates persistent containers. `clearOnShrink` is the explicit opt-in for contraction compaction: a contraction replay may erase native terminal scrollback, including pre-TUI/shell history the application cannot reconstruct. When it is off (the default), contractions retain the committed frontier and may leave cosmetic spacer gaps.
 
 - `chatContainer`
 - `pendingMessagesContainer`
