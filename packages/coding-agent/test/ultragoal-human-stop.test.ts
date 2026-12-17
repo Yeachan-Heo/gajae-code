@@ -325,6 +325,50 @@ describe("human-authoritative Ultragoal stop", () => {
 		}
 	});
 
+	for (const unfinished of ["plan", "request"] as const) {
+		test(`durable stop fences the saved user goal after interruption with an unfinished Ultragoal ${unfinished}`, async () => {
+			const h = await harness("steer", unfinished === "plan", true, { goal: "user" });
+			const cwd = h.manager.getCwd();
+			const sessionId = h.manager.getSessionId();
+			if (unfinished === "request") {
+				await writePendingGoalModeRequest({ cwd, sessionId, objective: "Await plan publication" });
+			}
+			const saved = h.session.getGoalModeState()!;
+			const marker = inlineGoalCancellationPath(cwd, sessionId, saved.goal.id);
+			let fencedAtAbort = false;
+			h.session.registerHumanGoalStopAbort(async () => {
+				fencedAtAbort = fsSync.existsSync(marker);
+				return { turn: "no_active_turn" };
+			});
+			// Simulate a process stop after hold publication but before dropGoal persists mode:none.
+			vi.spyOn(h.session.goalRuntime, "dropGoal").mockRejectedValueOnce(new Error("simulated interruption"));
+			await expect(h.stop()).rejects.toMatchObject({ cancelled: true });
+			expect(fencedAtAbort).toBe(true);
+			expect(fsSync.existsSync(humanCancellationPath(cwd, sessionId))).toBe(true);
+			expect(fsSync.existsSync(marker)).toBe(true);
+
+			const restarted = new AgentSession({
+				agent: new Agent({ initialState: { tools: [], messages: [] } }),
+				sessionManager: h.manager,
+				settings: h.settings,
+				modelRegistry: h.registry,
+			});
+			try {
+				await Bun.sleep(50);
+				expect(restarted.getGoalModeState()).toMatchObject({ enabled: false, goal: saved.goal });
+				expect(restarted.goalRuntime.buildContinuationPrompt()).toBeUndefined();
+				await expect(restarted.goalRuntime.resumeGoal()).rejects.toThrow("held");
+				await expect(restarted.goalRuntime.createGoal({ objective: "Start fresh" })).rejects.toThrow(
+					"already has a goal",
+				);
+			} finally {
+				await restarted.dispose();
+				// The interrupted process never persisted mode:none; clear its stale live state before cleanup.
+				h.session.setGoalModeState(undefined);
+			}
+		});
+	}
+
 	test("force dropping an ordinary goal leaves an unrelated completed plan unchanged", async () => {
 		const h = await harness("steer", true, true, { goal: "user" });
 		const cwd = h.manager.getCwd();

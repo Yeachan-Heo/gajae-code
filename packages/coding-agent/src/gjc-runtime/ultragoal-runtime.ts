@@ -15,7 +15,12 @@ import { buildUltragoalHudSummary as buildWorkflowUltragoalHudSummary } from "..
 import { WORKFLOW_STATE_RECEIPT_VERSION } from "../skill-state/workflow-state-version";
 import { renderCliWriteReceipt } from "./cli-write-receipt";
 import { DEFAULT_ULTRAGOAL_OBJECTIVE, pendingGoalModeRequestExists } from "./goal-mode-request";
-import { humanCancellationPath, inlineGoalCancellationPath, isUltragoalRunHeld } from "./ultragoal-cancellation";
+import {
+	cancellationEvidenceExists,
+	humanCancellationPath,
+	inlineGoalCancellationPath,
+	isUltragoalRunHeld,
+} from "./ultragoal-cancellation";
 
 export { isUltragoalRunHeld } from "./ultragoal-cancellation";
 
@@ -1484,10 +1489,24 @@ export async function cancelUltragoalRun(
 		// Only the live host can distinguish a first confirmation from cleanup retry.
 		const holdPath = humanCancellationPath(cwd, sessionId);
 		const { eventId, cancelledAt } = confirmation;
+		// Persist the goal-scoped fence in the durable branch too. Unfinished Ultragoal
+		// state forces a session-wide hold, but user-provenance goals bypass that hold
+		// and would otherwise be restored and continued after a crash before mode:none.
+		const inlineMarker = confirmation.goalId
+			? inlineGoalCancellationPath(cwd, sessionId, confirmation.goalId)
+			: undefined;
+		const markerExisted = inlineMarker ? cancellationEvidenceExists(inlineMarker) : true;
+		if (inlineMarker) await writeJsonAtomic(inlineMarker, { held: true }, { cwd });
 		if (onCommit) {
 			// Dispatch owned abort at publication, before any retryable accounting or reconciliation.
 			// The callback starts settlement; it must not wait for it under this lock.
-			await writeJsonAtomic(holdPath, { held: true }, { cwd });
+			try {
+				await writeJsonAtomic(holdPath, { held: true }, { cwd });
+			} catch (error) {
+				// Hold publication failed, so this stop is not committed; keep prior continuation state.
+				if (inlineMarker && !markerExisted) await fs.rm(inlineMarker, { force: true }).catch(() => {});
+				throw error;
+			}
 			onCommit();
 		}
 		if (!confirmation.audited) {
