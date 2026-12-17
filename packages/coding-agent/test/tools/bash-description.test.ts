@@ -34,10 +34,13 @@ describe("bash tool description", () => {
 		expect(description).toContain("$env:");
 	});
 
-	it("qualifies the bash requirement for a custom shellPath or an ACP client terminal", () => {
+	it("scopes the custom shellPath exception to local PTY calls and retains the ACP client terminal exception", () => {
 		const description = createBashTool().description;
 
-		expect(description).toContain("custom `shellPath`");
+		expect(description).toContain(
+			"Local non-PTY calls always run in the embedded bash-mode shell, even when `shellPath` is configured",
+		);
+		expect(description).toContain("a local PTY call (`pty: true`) uses the configured `shellPath` shell when set");
 		expect(description).toContain("ACP client terminal");
 		expect(description).toContain("use the syntax of that shell instead");
 	});
