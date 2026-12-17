@@ -57,9 +57,18 @@ export function getAskAnswerSource(sessionId: string): AskAnswerSource | undefin
 	return selectedEntry(sessionId)?.source;
 }
 
-export function isInteractiveAskSource(sessionId: string | null | undefined, source: AskAnswerSource): boolean {
+/**
+ * Whether `source` is the selected interactive source for `sessionId` and
+ * explicitly declares that it presents and resolves durable workflow gates.
+ * Plain interactive sources retain their own answer path instead of being
+ * bypassed by the workflow-gate emitter.
+ */
+export function isWorkflowGateBridgingAskSource(
+	sessionId: string | null | undefined,
+	source: AskAnswerSource,
+): boolean {
 	const entry = sessionId ? selectedEntry(sessionId) : undefined;
-	return entry?.kind === "interactive" && entry.source === source;
+	return entry?.kind === "interactive" && entry.source === source && entry.source.bridgesWorkflowGates?.() === true;
 }
 
 /** Publish a session's current workflow-gate emitter after mode initialization. */

@@ -4674,6 +4674,131 @@ describe("AskTool deep-interview recorder persistence", () => {
 		}
 	});
 
+	it("keeps an interactive source without a workflow-gate bridge on its own answer path", async () => {
+		const sessionId = "ask-gate-interactive-no-bridge";
+		const gateEmitter = {
+			supportsRemoteGateAnswers: () => true,
+			emitGate: vi.fn(async () => ({ selected: ["JWT"] })),
+		};
+		const interactive = { awaitAnswer: vi.fn(async () => "OAuth2") };
+		const dispose = registerAskAnswerSource(sessionId, interactive, "interactive");
+		const tool = new AskTool(
+			createSession({
+				hasUI: false,
+				getSessionId: () => sessionId,
+				getWorkflowGateEmitter: () => gateEmitter,
+				getAskAnswerSource: () => getAskAnswerSource(sessionId),
+			} as Partial<ToolSession>),
+		);
+		try {
+			const result = await tool.execute(
+				"call-interactive-no-bridge",
+				{ questions: [{ id: "auth", question: "Which auth?", options: [{ label: "JWT" }, { label: "OAuth2" }] }] },
+				undefined,
+				undefined,
+				{ hasUI: false, abort: () => {} } as unknown as AgentToolContext,
+			);
+			expect(gateEmitter.emitGate).not.toHaveBeenCalled();
+			expect(interactive.awaitAnswer).toHaveBeenCalledTimes(1);
+			expect(result.details?.selectedOptions).toEqual(["OAuth2"]);
+		} finally {
+			dispose();
+		}
+	});
+
+	it("routes a headless ask through the durable gate when the interactive source declares a gate bridge", async () => {
+		const sessionId = "ask-gate-interactive-bridge";
+		const gateEmitter = {
+			supportsRemoteGateAnswers: () => true,
+			emitGate: vi.fn(async () => ({ selected: ["JWT"] })),
+		};
+		const interactive = {
+			bridgesWorkflowGates: () => true,
+			awaitAnswer: vi.fn(async () => "OAuth2"),
+		};
+		const dispose = registerAskAnswerSource(sessionId, interactive, "interactive");
+		const tool = new AskTool(
+			createSession({
+				hasUI: false,
+				getSessionId: () => sessionId,
+				getWorkflowGateEmitter: () => gateEmitter,
+				getAskAnswerSource: () => getAskAnswerSource(sessionId),
+			} as Partial<ToolSession>),
+		);
+		try {
+			const result = await tool.execute(
+				"call-interactive-bridge",
+				{ questions: [{ id: "auth", question: "Which auth?", options: [{ label: "JWT" }, { label: "OAuth2" }] }] },
+				undefined,
+				undefined,
+				{ hasUI: false, abort: () => {} } as unknown as AgentToolContext,
+			);
+			expect(gateEmitter.emitGate).toHaveBeenCalledTimes(1);
+			expect(interactive.awaitAnswer).not.toHaveBeenCalled();
+			expect(result.details?.selectedOptions).toEqual(["JWT"]);
+		} finally {
+			dispose();
+		}
+	});
+
+	it("falls back to the durable gate when a protocol source is disposed during the second approval preflight", async () => {
+		const sessionId = "ask-gate-protocol-disposed-second-preflight";
+		const protocol = { awaitAnswer: vi.fn(async () => "Revise") };
+		let disposeProtocol: (() => void) | undefined;
+		let captureCount = 0;
+		const capture = spyOn(stateRuntime, "captureExecutionApprovalPresentation").mockImplementation(async () => {
+			captureCount += 1;
+			if (captureCount === 1) disposeProtocol = registerAskAnswerSource(sessionId, protocol, "protocol");
+			else if (captureCount === 2) {
+				disposeProtocol?.();
+				disposeProtocol = undefined;
+			}
+			return {
+				state_path: askFixture.path("approval-state.json"),
+				state_revision: 1,
+				artifact_path: askFixture.path("approval.md"),
+				artifact_sha256: "a".repeat(64),
+				run_id: null,
+			};
+		});
+		const gateEmitter = {
+			supportsRemoteGateAnswers: () => true,
+			emitGate: vi.fn(async () => ({ selected: ["Approve"] })),
+		};
+		const tool = new AskTool(
+			createSession({
+				hasUI: false,
+				getSessionId: () => sessionId,
+				getWorkflowGateEmitter: () => gateEmitter,
+				getAskAnswerSource: () => getAskAnswerSource(sessionId),
+			} as Partial<ToolSession>),
+		);
+		try {
+			const result = await tool.execute(
+				"call-approval-preflight-dispose",
+				{
+					questions: [
+						{
+							id: "ralplan-approval",
+							question: "Approve the plan?",
+							options: [{ label: "Approve" }, { label: "Revise" }],
+							workflowGate: { stage: "ralplan", kind: "approval" },
+						},
+					],
+				},
+				undefined,
+				undefined,
+				{ hasUI: false, abort: () => {} } as unknown as AgentToolContext,
+			);
+			expect(gateEmitter.emitGate).toHaveBeenCalledTimes(1);
+			expect(protocol.awaitAnswer).not.toHaveBeenCalled();
+			expect(capture).toHaveBeenCalledTimes(2);
+			expect(result.details?.selectedOptions).toEqual(["Approve"]);
+		} finally {
+			disposeProtocol?.();
+		}
+	});
+
 	function deepInterviewQuestionAtPayloadLength(length: number) {
 		const question = singleDeepInterviewQuestion();
 		question.question = "";

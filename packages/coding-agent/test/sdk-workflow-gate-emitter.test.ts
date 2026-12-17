@@ -362,13 +362,26 @@ describe("SDK ToolSession forwards getWorkflowGateEmitter", () => {
 				{ value: { selected: ["OAuth2"] }, label: "OAuth2", description: undefined },
 			]);
 			expect(JSON.stringify(result.details)).toContain("JWT");
-			// Notification bindings present the gate themselves; don't ask chat twice (#7524).
+			// A plain interactive source has no gate bridge; its own answer path stays authoritative.
 			const interactive = { awaitAnswer: vi.fn(async () => "OAuth2") };
-			const off = registerAskAnswerSource(session.sessionId, interactive, "interactive");
+			let off = registerAskAnswerSource(session.sessionId, interactive, "interactive");
+			try {
+				expect(JSON.stringify((await ask("call-interactive")).details)).toContain("OAuth2");
+				expect(interactive.awaitAnswer).toHaveBeenCalledTimes(1);
+				expect(received).toHaveLength(1);
+			} finally {
+				off();
+			}
+			// Notification bindings present the gate themselves; don't ask chat twice (#7524).
+			const bridgingInteractive = {
+				bridgesWorkflowGates: () => true,
+				awaitAnswer: vi.fn(async () => "OAuth2"),
+			};
+			off = registerAskAnswerSource(session.sessionId, bridgingInteractive, "interactive");
 			try {
 				expect(JSON.stringify((await ask("call-notify")).details)).toContain("JWT");
 				expect(received).toHaveLength(2);
-				expect(interactive.awaitAnswer).not.toHaveBeenCalled();
+				expect(bridgingInteractive.awaitAnswer).not.toHaveBeenCalled();
 				const protocol = { awaitAnswer: vi.fn(async () => "OAuth2") };
 				const disconnect = registerAskAnswerSource(session.sessionId, protocol, "protocol");
 				try {
