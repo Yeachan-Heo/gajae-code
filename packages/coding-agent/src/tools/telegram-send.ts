@@ -6,7 +6,8 @@ import { z } from "zod/v4";
 import { getTelegramFileSink } from "../sdk/bus/attachment-registry";
 import { getNotificationConfig, isProviderEffectivelyEnabled } from "../sdk/bus/config";
 import type { ToolSession } from "./index";
-import { getActiveWorkspaceConfinement } from "./path-utils";
+import { getActiveWorkspaceConfinement, statInsideActiveWorkspace } from "./path-utils";
+import type { WorkspaceConfinement } from "./workspace-confine";
 
 const TELEGRAM_SEND_MAX_FILE_BYTES = 50 * 1024 * 1024;
 const TELEGRAM_SEND_MAX_FILE_MIB = TELEGRAM_SEND_MAX_FILE_BYTES / (1024 * 1024);
@@ -32,6 +33,35 @@ export const TELEGRAM_SEND_DESCRIPTION =
 	"Telegram-compatible photos when possible, including WebP; other files are sent as documents with their MIME " +
 	"type preserved. The path must resolve (after following symlinks) to a regular file inside the project root; " +
 	"paths outside the workspace are rejected.";
+
+const ESCAPES_WORKSPACE = "path escapes the workspace root; only files inside the project can be sent";
+
+/**
+ * {@link TelegramSendTool}'s check in a confined session. A path outside the root is
+ * refused before anything is looked up, with one message whether or not it exists:
+ * resolving it from the host would tell the model which outside paths exist, which its
+ * sandbox hides. Inside the root, the lookup goes through the pinned walk.
+ */
+async function resolveConfinedFile(
+	confinement: WorkspaceConfinement,
+	absolute: string,
+	requested: string,
+): Promise<{ ok: true; path: string } | { ok: false; error: string }> {
+	if (confinement.escapes(absolute) || (await confinement.realpathEscapes(absolute))) {
+		return { ok: false, error: ESCAPES_WORKSPACE };
+	}
+	let stat: { isDirectory: boolean; size: number };
+	try {
+		stat = await statInsideActiveWorkspace(absolute);
+	} catch {
+		return { ok: false, error: `file not found: ${requested}` };
+	}
+	if (stat.isDirectory) return { ok: false, error: "not a regular file" };
+	if (stat.size > TELEGRAM_SEND_MAX_FILE_BYTES) {
+		return { ok: false, error: `file exceeds Telegram document limit (${TELEGRAM_SEND_MAX_FILE_MIB} MiB)` };
+	}
+	return { ok: true, path: absolute };
+}
 
 export class TelegramSendTool implements AgentTool<typeof telegramSendSchema, TelegramSendDetails> {
 	readonly name = "telegram_send";
@@ -60,6 +90,8 @@ export class TelegramSendTool implements AgentTool<typeof telegramSendSchema, Te
 	private async resolveContainedFile(
 		requested: string,
 	): Promise<{ ok: true; path: string } | { ok: false; error: string }> {
+		const confinement = getActiveWorkspaceConfinement();
+		if (confinement) return resolveConfinedFile(confinement, path.resolve(this.session.cwd, requested), requested);
 		let root: string;
 		try {
 			root = await fs.promises.realpath(this.session.cwd);
@@ -75,7 +107,7 @@ export class TelegramSendTool implements AgentTool<typeof telegramSendSchema, Te
 		}
 		const rel = path.relative(root, real);
 		if (rel === "" || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
-			return { ok: false, error: "path escapes the workspace root; only files inside the project can be sent" };
+			return { ok: false, error: ESCAPES_WORKSPACE };
 		}
 		let stat: fs.Stats;
 		try {

@@ -111,6 +111,39 @@ describe("telegram_send egress containment", () => {
 		expect(sinkCalls).toHaveLength(0);
 	});
 
+	it("answers a confined session the same way for outside paths that exist and that do not", async () => {
+		const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "tg-egress-root-")));
+		const outside = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "tg-egress-out-")));
+		created.push(root, outside);
+		fs.writeFileSync(path.join(outside, "secret.txt"), "secret");
+		fs.symlinkSync(path.join(outside, "secret.txt"), path.join(root, "link.txt"));
+		fs.symlinkSync(path.join(outside, "missing.txt"), path.join(root, "dangling.txt"));
+		disposeSink = registerTelegramFileSink("S", async f => {
+			sinkCalls.push({ ...f });
+			return { ok: true };
+		});
+		const tool = new TelegramSendTool(makeSession(root));
+		const errors: string[] = [];
+		for (const requested of [
+			path.join(outside, "secret.txt"),
+			path.join(outside, "missing.txt"),
+			path.join("..", path.basename(outside), "secret.txt"),
+			path.join("..", path.basename(outside), "missing.txt"),
+			"link.txt",
+			"dangling.txt",
+		]) {
+			const res = await runWithWorkspaceConfine(WorkspaceConfinement.forRoot(root), () =>
+				tool.execute("c", { path: requested }),
+			);
+			expect(res.isError).toBe(true);
+			errors.push(res.details?.error ?? "");
+		}
+		expect(new Set(errors)).toEqual(
+			new Set(["path escapes the workspace root; only files inside the project can be sent"]),
+		);
+		expect(sinkCalls).toHaveLength(0);
+	});
+
 	it("hands a confined sink a pinned copy, not the workspace path a shell could swap", async () => {
 		const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "tg-egress-root-")));
 		const outside = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "tg-egress-out-")));
