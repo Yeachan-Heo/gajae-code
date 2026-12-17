@@ -8871,7 +8871,7 @@ export class AgentSession {
 					: String(message.content ?? "");
 				const tool = (message as unknown as { toolName?: string }).toolName ?? "tool";
 				const target = (message.details as { path?: unknown } | undefined)?.path;
-				const digest = `[tool result: ${tool}${typeof target === "string" ? ` ${target}` : ""}]\n${text.split("\n").slice(0, 12).join("\n")}`;
+				const digest = `[tool result: ${tool}${typeof target === "string" ? ` ${target}` : ""}]\n${text.split("\n", 12).join("\n")}`;
 				return { role: "user", content: [{ type: "text", text: digest }] } as Message;
 			}
 			if (message.role !== "user" && message.role !== "assistant") {
@@ -8995,7 +8995,7 @@ export class AgentSession {
 					if (selected.length === 0) {
 						const truncated = truncateMessageToTokenBudget(sanitized);
 						if (truncated.tokens <= maxTokens) {
-							selected.unshift(truncated.message);
+							selected.push(truncated.message);
 							approximateTokens = truncated.tokens;
 							recordReason("token-limit");
 							recordReason("newest-message-truncated");
@@ -9008,9 +9008,10 @@ export class AgentSession {
 					tokenBudgetExhausted = true;
 					continue;
 				}
-				selected.unshift(sanitized);
+				selected.push(sanitized);
 				approximateTokens += messageTokens;
 			}
+			selected.reverse();
 		}
 
 		const messages = selected;
