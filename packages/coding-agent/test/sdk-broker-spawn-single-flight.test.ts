@@ -28,6 +28,7 @@ import {
 	setEnsureBrokerTimingForTest,
 	withBrokerStartupLock,
 } from "../src/sdk/broker/ensure";
+import { brokerLaunchEnvProvenanceArgs } from "../src/sdk/broker/launch-environment-provenance";
 import { brokerLockHostIdentity } from "../src/sdk/broker/lock-host-identity";
 import { BrokerStartupError } from "../src/sdk/broker/startup-failure";
 
@@ -292,8 +293,9 @@ it("concurrent process replacement composes stale-generation fencing with single
 
 it("independent broker bootstrap children serialize before Broker.start", async () => {
 	const dir = await temp();
+	const provenanceArgs = brokerLaunchEnvProvenanceArgs({ kind: "trusted" });
 	const children = Array.from({ length: 3 }, () =>
-		Bun.spawn([process.execPath, "run", cli, "sdk", "broker-internal", "--agent-dir", dir], {
+		Bun.spawn([process.execPath, "run", cli, "sdk", "broker-internal", "--agent-dir", dir, ...provenanceArgs], {
 			cwd: import.meta.dir,
 			stdout: "pipe",
 			stderr: "pipe",
