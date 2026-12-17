@@ -1,6 +1,8 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as url from "node:url";
+import { applyOwnerOnlyPathSecurity, verifyOwnerOnlyPathSecurity } from "@gajae-code/natives";
+import { postmortem } from "@gajae-code/utils";
 import { ownedTempRootTemplate, resolveTempRoot } from "../../gjc-runtime/owned-temp-root";
 
 // Canonical scope for in-process pi packages. Plugins published against any of
@@ -242,14 +244,40 @@ async function mirrorLegacyPiFile(sourcePath: string, state: LegacyPiMirrorState
 	return mirrorPath;
 }
 
+const retainedMirrorRoots = new Set<string>();
+let mirrorCleanupRegistered = false;
+
+function retainMirrorRoot(root: string): void {
+	retainedMirrorRoots.add(root);
+	if (mirrorCleanupRegistered) return;
+	mirrorCleanupRegistered = true;
+	postmortem.register("legacy-pi-mirror-roots", async () => {
+		const roots = [...retainedMirrorRoots];
+		retainedMirrorRoots.clear();
+		await Promise.allSettled(roots.map(root => fs.rm(root, { recursive: true, force: true })));
+	});
+}
+
 /**
  * A fresh owner-private directory for one extension load. The mirrored files are imported and run
  * as code, so the directory must not be one another local user can pre-create, link or write to:
- * `mkdtemp` picks an unpredictable name with mode 0700, and the result is verified before use.
+ * `mkdtemp` picks an unpredictable name, and the result is verified before use. Windows has no
+ * POSIX mode bits, so the directory's DACL is tightened and verified with the native owner-only
+ * ACL check instead.
  */
 async function createPrivateMirrorRoot(): Promise<string> {
 	const root = await fs.mkdtemp(ownedTempRootTemplate(resolveTempRoot(process.env), "legacy_pi_mirrors"));
 	try {
+		if (process.platform === "win32") {
+			const applied = applyOwnerOnlyPathSecurity(root, "directory");
+			if (applied?.ok !== true) throw new Error("Legacy extension mirror root is not owner-private");
+			const verified = verifyOwnerOnlyPathSecurity(root, "directory");
+			if (verified?.ok !== true) throw new Error("Legacy extension mirror root is not owner-private");
+			const stat = await fs.lstat(root);
+			if (!stat.isDirectory() || stat.isSymbolicLink())
+				throw new Error("Legacy extension mirror root is not owner-private");
+			return root;
+		}
 		await fs.chmod(root, 0o700);
 		const stat = await fs.lstat(root);
 		const ownedByCurrentUser = typeof process.getuid !== "function" || stat.uid === process.getuid();
@@ -267,10 +295,14 @@ export async function loadLegacyPiModule(resolvedPath: string): Promise<unknown>
 	try {
 		const state: LegacyPiMirrorState = { root, seen: new Map() };
 		const mirroredEntry = await mirrorLegacyPiFile(resolvedPath, state);
-		// Static imports are evaluated before import() settles, so the mirror is no longer read.
-		return await import(`${toImportSpecifier(mirroredEntry)}?mtime=${Date.now()}`);
-	} finally {
+		const module = await import(`${toImportSpecifier(mirroredEntry)}?mtime=${Date.now()}`);
+		// Extensions can retain import.meta paths and read them during factory invocation or later
+		// callbacks, so keep the mirror for the extension's process lifetime and let postmortem/GC reclaim it.
+		retainMirrorRoot(root);
+		return module;
+	} catch (error) {
 		await fs.rm(root, { recursive: true, force: true }).catch(() => {});
+		throw error;
 	}
 }
 
