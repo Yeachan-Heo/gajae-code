@@ -1618,6 +1618,7 @@ fn walk_parallel_dir<'scope, E, S, H>(
 		&mut scratch,
 		&context.matcher,
 		derive_ignore_from_entries,
+		|| (shared.heartbeat)(),
 	) {
 		Ok(ignore_entries) => ignore_entries,
 		Err(ReadDirError::Io(err)) if pi_vfs::is_cancelled(&err) => {
@@ -3019,6 +3020,7 @@ impl<H> WalkContext<'_, H> {
 		H: FnMut() -> std::result::Result<(), V::Error>,
 	{
 		let mut scratch = self.take_scratch();
+		let heartbeat = &mut self.heartbeat;
 		let ignore_entries = match collect_directory_entries(
 			self.fs,
 			&self.absolute_path,
@@ -3026,6 +3028,7 @@ impl<H> WalkContext<'_, H> {
 			&mut scratch,
 			&self.matcher,
 			derive_ignore_from_entries,
+			heartbeat,
 		) {
 			Ok(ignore_entries) => ignore_entries,
 			Err(err) => {
@@ -3035,6 +3038,7 @@ impl<H> WalkContext<'_, H> {
 			},
 		};
 		if self.options.order == WalkOrder::Path {
+			(self.heartbeat)().map_err(WalkError::Interrupted)?;
 			scratch.sort_by_name();
 		}
 		let dir_ignore = self.matcher.state_from_entries(
@@ -3279,13 +3283,21 @@ fn collect_directory_entries<E>(
 	scratch: &mut DirScratch,
 	matcher: &FastIgnore,
 	derive_ignore_from_entries: bool,
+	mut heartbeat: impl FnMut() -> std::result::Result<(), E>,
 ) -> std::result::Result<IgnoreEntryNames, ReadDirError<E>> {
+	heartbeat().map_err(|error| ReadDirError::Walk(WalkError::Interrupted(error)))?;
 	scratch.clear_listing();
 	let mut ignore_entries = IgnoreEntryNames::default();
 	let track_ignore_entries = derive_ignore_from_entries && matcher.use_gitignore;
 	let mut read_buffer = std::mem::take(&mut scratch.read_buffer);
+	let mut visited = 0usize;
 	let result = {
-		let emit = |entry: RawDirEntry<'_>| -> std::result::Result<ReadDirControl, WalkError<E>> {
+		let mut emit = |entry: RawDirEntry<'_>| -> std::result::Result<ReadDirControl, WalkError<E>> {
+			if visited == 0 || visited >= HEARTBEAT_INTERVAL {
+				visited = 0;
+				heartbeat().map_err(WalkError::Interrupted)?;
+			}
+			visited += 1;
 			if track_ignore_entries {
 				ignore_entries.record(entry.name.as_ref(), entry.file_type);
 			}
@@ -3293,9 +3305,9 @@ fn collect_directory_entries<E>(
 			Ok(ReadDirControl::Continue)
 		};
 		if fs.is_native_local(dir) {
-			platform::read_dir_entries(dir, detail, &mut read_buffer, emit)
+			platform::read_dir_entries(dir, detail, &mut read_buffer, &mut emit)
 		} else {
-			read_dir_entries_in(fs, dir, detail, emit)
+			read_dir_entries_in(fs, dir, detail, &mut emit)
 		}
 	};
 	scratch.read_buffer = read_buffer;
