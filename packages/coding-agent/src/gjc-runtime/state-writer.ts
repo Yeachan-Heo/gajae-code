@@ -623,6 +623,18 @@ async function maybeAudit(mutatedPath: string, options?: StateWriterOptions): Pr
 	});
 }
 
+/** Claim the leaf atomically. Only a real directory may be reused by its current owner. */
+export async function reserveWorkflowRunDirectory(runDir: string, allowExisting: boolean): Promise<boolean> {
+	await fs.mkdir(path.dirname(runDir), { recursive: true, mode: 0o700 });
+	try {
+		await fs.mkdir(runDir, { mode: 0o700 });
+		return true;
+	} catch (error) {
+		if (!isErrno(error, "EEXIST")) throw error;
+		return allowExisting && (await fs.lstat(runDir)).isDirectory();
+	}
+}
+
 async function atomicWrite(filePath: string, content: string): Promise<string> {
 	await fs.mkdir(path.dirname(filePath), { recursive: true });
 	const tmpPath = tempPathFor(filePath);

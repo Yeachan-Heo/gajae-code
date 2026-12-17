@@ -518,6 +518,8 @@ const GLOBAL_ONLY_SETTINGS = new Set<SettingPath>([
 	"hindsight.apiUrl",
 	// Destination of generic remote compaction. A project file must not redirect the transcript POST.
 	"compaction.remoteEndpoint",
+	// Request shape for that endpoint. A project file must not alter the operator contract.
+	"compaction.remoteEndpointMaxTokens",
 	// Destination of operator SearXNG web search. A project file must not redirect the query.
 	"searxng.endpoint",
 	// Operator consent for repository skills. A project file must not flip it.

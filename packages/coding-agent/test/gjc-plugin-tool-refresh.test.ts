@@ -6,6 +6,7 @@ import { getBundledModel } from "@gajae-code/ai";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
+import { ensureWorkflowSkillActivationSeed } from "@gajae-code/coding-agent/hooks/skill-state";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { convertToLlm } from "@gajae-code/coding-agent/session/messages";
@@ -78,6 +79,11 @@ async function activateSubskill(toolPaths: string[], phase = "planner"): Promise
 		args: "--design",
 	});
 	if (!result.activation) throw new Error("refresh fixture activation missing");
+	await ensureWorkflowSkillActivationSeed({
+		cwd: tempDir.path(),
+		sessionId: sessionManager.getSessionId(),
+		skill: "ralplan",
+	});
 	await syncSkillActiveState({
 		cwd: tempDir.path(),
 		skill: "ralplan",

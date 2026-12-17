@@ -54,6 +54,7 @@ import {
 	withWorkflowStateLock,
 	writeActiveEntry,
 } from "../../src/gjc-runtime/state-writer";
+import { projectLatestRalplanRun, projectRalplanFinalRun } from "../../src/gjc-runtime/workflow-recovery-projection";
 import { WORKFLOW_STATE_VERSION } from "../../src/skill-state/workflow-state-contract";
 
 const TEST_SESSION_ID = "test-session";
@@ -917,6 +918,100 @@ describe("gjc state handoff", () => {
 			expect(di?.handoff_at).toBe(handoffAt);
 		});
 	});
+	for (const caller of ["deep-interview", "ultragoal"] as const) {
+		it(`starts a new Ralplan artifact run on ${caller} handoff after retirement`, async () => {
+			await withTempCwd(async cwd => {
+				const sessionId = TEST_SESSION_ID;
+				const rpPath = modeStatePath(cwd, sessionId, "ralplan");
+				const original = await runNativeRalplanCommand(["Plan the old export"], cwd);
+				expect(original.status, original.stderr).toBe(0);
+				const writeArtifact = (stage: string, objective: string) =>
+					runNativeRalplanCommand(
+						["--write", "--stage", stage, "--stage_n", "1", "--artifact", objective, "--json"],
+						cwd,
+					);
+				const oldObjective = "Plan the old export";
+				const final = await writeArtifact("final", oldObjective);
+				expect(final.status, final.stderr).toBe(0);
+				const oldRunId = parseRequiredJson(final.stdout, "old final receipt").run_id as string;
+				expect(await projectLatestRalplanRun({ cwd, sessionId })).toMatchObject({ objective: oldObjective });
+				const clear = await runNativeStateCommand(["clear", "--mode", "ralplan", "--force"], cwd);
+				expect(clear.status, clear.stderr).toBe(0);
+				const retired = (await readJson(rpPath))!;
+				expect(retired).toMatchObject({ active: false, run_id: oldRunId });
+				expect(await projectLatestRalplanRun({ cwd, sessionId })).toBeUndefined();
+				if (caller === "deep-interview") {
+					const inactive = await runNativeStateCommand(
+						[
+							"write",
+							"--mode",
+							"ralplan",
+							"--force",
+							"--input",
+							JSON.stringify({ active: false, current_phase: "complete" }),
+						],
+						cwd,
+					);
+					expect(inactive.status, inactive.stderr).toBe(0);
+					const updated = (await readJson(rpPath))!;
+					expect(updated.receipt).not.toEqual(retired.receipt);
+				}
+
+				const callerSeed = await runNativeStateCommand(
+					[
+						"write",
+						"--mode",
+						caller,
+						"--input",
+						JSON.stringify({
+							active: true,
+							current_phase: caller === "deep-interview" ? "interviewing" : "active",
+						}),
+					],
+					cwd,
+				);
+				expect(callerSeed.status, callerSeed.stderr).toBe(0);
+				const args = ["handoff", "--mode", caller, "--to", "ralplan", "--json"];
+				const handoffAt = "2026-01-01T12:00:00.000Z";
+				const priorFailpoint = process.env.GJC_STATE_HANDOFF_FAIL_AFTER_CALLEE;
+				const originalToISOString = Date.prototype.toISOString;
+				Date.prototype.toISOString = () => handoffAt;
+				process.env.GJC_STATE_HANDOFF_FAIL_AFTER_CALLEE = `${caller}:handoff:ralplan:${handoffAt}`;
+				try {
+					const interrupted = await runNativeStateCommand(args, cwd);
+					expect(interrupted.status, interrupted.stderr).toBe(1);
+					expect(interrupted.stderr).toContain("injected handoff failure after callee write");
+				} finally {
+					Date.prototype.toISOString = originalToISOString;
+					restoreEnvironmentValue("GJC_STATE_HANDOFF_FAIL_AFTER_CALLEE", priorFailpoint);
+				}
+				const newMode = await readJson(rpPath);
+				expect(await projectLatestRalplanRun({ cwd, sessionId })).toBeUndefined();
+				expect(retired.auto_handoff).toBeUndefined();
+				const retry = await runNativeStateCommand(args, cwd);
+				expect(retry.status, retry.stderr).toBe(0);
+				expect(await readJson(rpPath)).toEqual(newMode);
+				expect(await projectLatestRalplanRun({ cwd, sessionId })).toBeUndefined();
+				expect(newMode).toMatchObject({ active: true, handoff_from: caller, current_phase: "planner" });
+				expect(newMode?.run_id).not.toBe(oldRunId);
+				expect(newMode?.task).toBeUndefined();
+				expect(newMode?.auto_handoff).toBeUndefined();
+
+				const newObjective = "Plan the replacement export";
+				const planner = await writeArtifact("planner", newObjective);
+				expect(planner.status, planner.stderr).toBe(0);
+				expect(await projectLatestRalplanRun({ cwd, sessionId })).toMatchObject({
+					source: "ralplan-run",
+					objective: newObjective,
+					provenance: { runId: newMode?.run_id },
+				});
+				expect(await projectRalplanFinalRun({ cwd, sessionId, runId: oldRunId })).toMatchObject({
+					source: "ralplan-final",
+					objective: oldObjective,
+				});
+			});
+		});
+	}
 	it("records ready-Crystal execution approval only through a separate explicit action", async () => {
 		await withTempCwd(async cwd => {
 			const { callerPath } = await writePublishedReadyCrystal(cwd);
