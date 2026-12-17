@@ -2045,6 +2045,9 @@ async function buildSessionOptions(
 	if (sessionManager) {
 		options.sessionManager = sessionManager;
 	}
+	if (parsed.confine === true) {
+		options.confineNetwork = parsed.confineNetwork ?? "none";
+	}
 	if (parsed.providerSessionId) {
 		options.providerSessionId = parsed.providerSessionId;
 	}

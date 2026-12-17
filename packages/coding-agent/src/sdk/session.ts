@@ -90,6 +90,7 @@ import { disposeKernelSessionsByOwner } from "../eval/py/executor";
 import type { MasterModeContext } from "../master-mode/context";
 import { describeFoldReceipt } from "../session/fold-coordinator";
 import type { BashRestrictionProfile } from "../tools/bash-allowed-prefixes";
+import type { ConfineNetworkMode } from "../tools/confine-sandbox";
 import { wrapUntrustedContent } from "../tools/fetch";
 import { SearchTool } from "../tools/search";
 import { confinedStoragePlacementRefusal, WorkspaceConfinement } from "../tools/workspace-confine";
@@ -724,6 +725,19 @@ export interface CreateAgentSessionOptions {
 
 	/** Session manager. Default: session stored under the configured agentDir sessions root */
 	sessionManager?: SessionManager;
+
+	/**
+	 * The confined shell's network reach, an operator launch choice (never the model's);
+	 * mirrors the CLI's `--confine-network <none|internet|open>`. Meaningful only when
+	 * `sessionManager` is filesystem-confined (or this call confines a freshly created
+	 * one); ignored otherwise. Not persisted to the transcript: a resumed confined
+	 * session uses whatever this option is on the resuming launch, default `"none"`.
+	 *
+	 * - `"none"` (default): no IP networking at all.
+	 * - `"internet"`: outbound to remote hosts and DNS; loopback denied; nothing may listen.
+	 * - `"open"`: unrestricted IP networking (today's pre-confinement network behavior).
+	 */
+	confineNetwork?: ConfineNetworkMode;
 
 	/**
 	 * How this process is named to others while it holds the session it creates (design §3.4).
@@ -3345,6 +3359,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			},
 			get filesystemRoot() {
 				return sessionManager.isFilesystemConfined() ? sessionManager.getCwd() : undefined;
+			},
+			get confineNetworkMode() {
+				return sessionManager.isFilesystemConfined() ? (options.confineNetwork ?? "none") : undefined;
 			},
 			hasUI: options.hasUI ?? false,
 			profileAuthority,
@@ -6277,6 +6294,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			agent,
 			thinkingLevel,
 			sessionManager,
+			confineNetworkMode: sessionManager.isFilesystemConfined() ? (options.confineNetwork ?? "none") : undefined,
 			settings,
 			trustedPromptOnly,
 			requiredMaintenanceModel: options.requiredMaintenanceModel,

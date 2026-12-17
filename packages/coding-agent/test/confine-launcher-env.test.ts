@@ -47,6 +47,7 @@ describe("--confine shell launcher", () => {
 				"true",
 				root,
 				expect.objectContaining({ GJC_LAUNCHER_PROBE: "from-the-model" }),
+				undefined,
 			);
 		} finally {
 			await fs.rm(root, { recursive: true, force: true });

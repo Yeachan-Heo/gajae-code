@@ -1179,6 +1179,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							)
 						: await executeBash(options.command, {
 								sandboxRoot: this.session.filesystemRoot,
+								confineNetworkMode: this.session.confineNetworkMode,
 								cwd: options.commandCwd,
 								settings: this.session.settings,
 								sessionKey: `${this.session.getSessionId?.() ?? ""}:async:${jobId}`,
@@ -1837,6 +1838,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				try {
 					const result = await executeBash(prepared.command, {
 						sandboxRoot: this.session.filesystemRoot,
+						confineNetworkMode: this.session.confineNetworkMode,
 						cwd: prepared.commandCwd,
 						settings: this.session.settings,
 						sessionKey: `${this.session.getSessionId?.() ?? ""}:monitor:${id}`,
@@ -2997,6 +2999,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					.finally(() => awaitingInput.dispose())
 			: await executeBash(command, {
 					sandboxRoot: this.session.filesystemRoot,
+					confineNetworkMode: this.session.confineNetworkMode,
 					cwd: commandCwd,
 					settings: this.session.settings,
 					sessionKey: this.session.getSessionId?.() ?? undefined,

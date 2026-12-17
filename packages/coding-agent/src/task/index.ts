@@ -2565,6 +2565,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					const result = await this.#runSubprocess({
 						cwd: session.cwd,
 						parentFilesystemRoot: session.filesystemRoot,
+						parentConfineNetworkMode: session.confineNetworkMode,
 						agent: effectiveAgent,
 						task: renderTaskAssignment(task.assignment, simpleMode),
 						assignment: task.assignment.trim(),
@@ -2663,6 +2664,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						cwd: session.cwd,
 						worktree: isolationDir,
 						parentFilesystemRoot: session.filesystemRoot,
+						parentConfineNetworkMode: session.confineNetworkMode,
 						agent: effectiveAgent,
 						task: renderTaskAssignment(task.assignment, simpleMode),
 						assignment: task.assignment.trim(),

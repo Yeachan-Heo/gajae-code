@@ -142,20 +142,64 @@ const SYSTEM_READ_SUBPATHS = [
 ] as const;
 
 /**
+ * How far a confined shell may reach the network, an operator choice per launch
+ * (never the model's): the CLI `--confine-network` flag or the SDK's
+ * `confineNetwork` option. Default `"none"`.
+ *
+ * - `"none"`: no IP networking at all (no outbound, no inbound, no bind, no DNS
+ *   socket). Unix sockets inside the session root and the private container stay
+ *   allowed, as in every mode.
+ * - `"internet"`: outbound IP to remote hosts and DNS resolution are allowed;
+ *   loopback (including the host's own address, which Seatbelt's `localhost`
+ *   keyword also matches) is denied, and nothing may listen (no inbound, no bind).
+ * - `"open"`: unrestricted IP networking, matching a session with no network
+ *   boundary at all (outbound, inbound, bind, and loopback all reachable).
+ */
+export type ConfineNetworkMode = "none" | "internet" | "open";
+
+/**
+ * Network rules per {@link ConfineNetworkMode}. `"internet"`'s loopback deny must
+ * follow its outbound allow: later rules win. The AF_SYSTEM socket and the
+ * mDNSResponder unix socket are DNS-resolution plumbing, needed only where IP
+ * networking itself is allowed.
+ */
+const NETWORK_MODE_RULES: Record<ConfineNetworkMode, readonly string[]> = {
+	none: [],
+	internet: [
+		'(allow network-outbound (remote ip "*:*"))',
+		'(deny network-outbound (remote ip "localhost:*"))',
+		"(allow system-socket (require-all (socket-domain AF_SYSTEM) (socket-protocol 2)))",
+		'(allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))',
+	],
+	open: [
+		'(allow network-outbound (remote ip "*:*"))',
+		'(allow network-inbound (local ip "*:*"))',
+		'(allow network-bind (local ip "*:*"))',
+		"(allow system-socket (require-all (socket-domain AF_SYSTEM) (socket-protocol 2)))",
+		'(allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))',
+	],
+};
+
+/**
  * macOS Seatbelt profile for a confined session.
  *
  * Closed by default, like a container: the command tree may read the OS and system-wide
- * tools, read and write the session root and its private container home and temp
- * directory, and reach the network. It cannot read the host user's files, other
- * processes' state or environment, the keychain, or launchd and other host services
- * that would run work outside the sandbox.
+ * tools, and read and write the session root and its private container home and temp
+ * directory. It cannot read the host user's files, other processes' state or
+ * environment, the keychain, or launchd and other host services that would run work
+ * outside the sandbox. Its reach onto the network is `networkMode` ({@link
+ * ConfineNetworkMode}); default `"none"`, no IP networking at all.
  *
  * `root` and the container's paths go into the profile as given; they must be canonical
  * (the root as {@link WorkspaceConfinement} pinned it). Seatbelt checks every access
  * against the resolved path, so a link later planted at one of these names leads
  * nowhere the profile does not already allow.
  */
-export function confineSandboxProfile(root: string, container: Pick<ConfinedShellContainer, "home" | "tmp">): string {
+export function confineSandboxProfile(
+	root: string,
+	container: Pick<ConfinedShellContainer, "home" | "tmp">,
+	networkMode: ConfineNetworkMode = "none",
+): string {
 	const confinedRoot = seatbeltPath(root);
 	const home = seatbeltPath(container.home);
 	const tmp = seatbeltPath(container.tmp);
@@ -179,13 +223,10 @@ export function confineSandboxProfile(root: string, container: Pick<ConfinedShel
 		// Only stateless system services. The keychain (SecurityServer), launchd job
 		// submission, LaunchServices, the pasteboard, and Apple Events are not listed.
 		`(allow mach-lookup ${MACH_SERVICES.map(name => `(global-name ${quote(name)})`).join(" ")})`,
-		// Network, as a container has: IP sockets and DNS. Unix sockets only inside
-		// the root and the container, so host agents (ssh-agent, docker) stay closed.
-		'(allow network-outbound (remote ip "*:*"))',
-		'(allow network-inbound (local ip "*:*"))',
-		'(allow network-bind (local ip "*:*"))',
-		"(allow system-socket (require-all (socket-domain AF_SYSTEM) (socket-protocol 2)))",
-		'(allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))',
+		// Network: `networkMode` decides IP reach (none by default); unix sockets stay
+		// allowed only inside the root and the container, so host agents (ssh-agent,
+		// docker) stay closed regardless of mode.
+		...NETWORK_MODE_RULES[networkMode],
 		...writable.map(dir => `(allow network* (local unix-socket (subpath ${quote(dir)})))`),
 		...writable.map(dir => `(allow network-outbound (remote unix-socket (subpath ${quote(dir)})))`),
 		// Files the system needs to start and run tools.
@@ -534,11 +575,15 @@ export function sandboxExecAvailable(): boolean {
  * starts with an empty environment: it runs unsandboxed until it applies the profile,
  * so variables the model chose (`DYLD_*`, `Malloc*`) are set by a second `env -i`
  * inside the sandbox.
+ *
+ * `networkMode` ({@link ConfineNetworkMode}) is the operator's launch choice, never the
+ * model's; default `"none"`.
  */
 export function sandboxedShellCommand(
 	command: string,
 	root: string,
 	commandEnv?: Readonly<Record<string, string | undefined>>,
+	networkMode: ConfineNetworkMode = "none",
 ): string {
 	if (!sandboxExecAvailable()) {
 		throw new Error(
@@ -559,7 +604,7 @@ export function sandboxedShellCommand(
 		"-i",
 		TRUSTED_SANDBOX_EXEC,
 		"-p",
-		shellQuote(confineSandboxProfile(pinnedRoot, container)),
+		shellQuote(confineSandboxProfile(pinnedRoot, container, networkMode)),
 		TRUSTED_ENV,
 		"-i",
 		...assignments,

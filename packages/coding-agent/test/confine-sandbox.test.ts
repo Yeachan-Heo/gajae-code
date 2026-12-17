@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
 import { AsyncJobManager } from "../src/async";
@@ -402,6 +403,38 @@ describe("--confine shell sandbox", () => {
 			}
 		},
 	);
+	it.skipIf(process.platform !== "darwin")(
+		"routes a confined session's bash tool network reach through session.confineNetworkMode",
+		async () => {
+			const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-tool-network-")));
+			const server = http.createServer((_req, res) => {
+				res.writeHead(200);
+				res.end("loopback-ok");
+			});
+			await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+			const address = server.address();
+			const port = typeof address === "object" && address ? address.port : 0;
+			const harness = createSteerHarness(root);
+			try {
+				const run = async (confineNetworkMode: "none" | "internet" | "open") => {
+					const tool = new BashTool({ ...harness.session, filesystemRoot: root, confineNetworkMode });
+					const result = await tool.execute("confined-network-run", {
+						command: `curl -s -m 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:${port}/ || true`,
+						timeout: 10,
+					});
+					return result.content.map(part => (part.type === "text" ? part.text : "")).join("");
+				};
+				expect(await run("none")).toContain("000");
+				expect(await run("internet")).toContain("000");
+				expect(await run("open")).toContain("200");
+			} finally {
+				await new Promise<void>(resolve => server.close(() => resolve()));
+				await harness.manager.dispose();
+				AsyncJobManager.resetForTests();
+				await fs.rm(root, { recursive: true, force: true });
+			}
+		},
+	);
 	it("keeps PATH entries the sandbox can read and drops host home toolchains", () => {
 		const root = path.join(os.tmpdir(), "confine-path");
 		const env = confinedShellEnv(
@@ -641,4 +674,122 @@ describe("--confine shell sandbox", () => {
 			}
 		},
 	);
+
+	describe("--confine-network modes", () => {
+		it('defaults to "none": no IP network rule, but the root/container unix-socket rules stay', () => {
+			const root = path.join(os.tmpdir(), "confine-network-none");
+			const container = confinedShellContainer(root);
+			const profile = confineSandboxProfile(root, container);
+			expect(profile).not.toContain('(remote ip "*:*")');
+			expect(profile).not.toContain('(local ip "*:*")');
+			expect(profile).not.toContain("AF_SYSTEM");
+			expect(profile).not.toContain("mDNSResponder");
+			expect(profile).toContain(
+				`(allow network* (local unix-socket (subpath ${JSON.stringify(path.resolve(root))})))`,
+			);
+		});
+		it('"internet": allows outbound IP and DNS, denies loopback, and never allows inbound or bind', () => {
+			const root = path.join(os.tmpdir(), "confine-network-internet");
+			const container = confinedShellContainer(root);
+			const profile = confineSandboxProfile(root, container, "internet");
+			expect(profile).toContain('(allow network-outbound (remote ip "*:*"))');
+			expect(profile).toContain('(deny network-outbound (remote ip "localhost:*"))');
+			expect(profile.indexOf('(allow network-outbound (remote ip "*:*"))')).toBeLessThan(
+				profile.indexOf('(deny network-outbound (remote ip "localhost:*"))'),
+			);
+			expect(profile).toContain("AF_SYSTEM");
+			expect(profile).toContain("mDNSResponder");
+			expect(profile).not.toContain('(allow network-inbound (local ip "*:*"))');
+			expect(profile).not.toContain('(allow network-bind (local ip "*:*"))');
+		});
+		it('"open": allows outbound, inbound, and bind IP networking, matching the pre-confinement default', () => {
+			const root = path.join(os.tmpdir(), "confine-network-open");
+			const container = confinedShellContainer(root);
+			const profile = confineSandboxProfile(root, container, "open");
+			expect(profile).toContain('(allow network-outbound (remote ip "*:*"))');
+			expect(profile).toContain('(allow network-inbound (local ip "*:*"))');
+			expect(profile).toContain('(allow network-bind (local ip "*:*"))');
+			expect(profile).not.toContain("localhost");
+			expect(profile).toContain("AF_SYSTEM");
+			expect(profile).toContain("mDNSResponder");
+		});
+		it.skipIf(process.platform !== "darwin")(
+			"sandboxedShellCommand defaults to the none profile when no mode is given",
+			async () => {
+				const root = await fs.mkdtemp(path.join(os.tmpdir(), "confine-network-default-command-"));
+				try {
+					const none = sandboxedShellCommand("true", root);
+					const explicitNone = sandboxedShellCommand("true", root, undefined, "none");
+					// Both embed the same generated profile text (same root/container, same mode).
+					expect(none).toBe(explicitNone);
+				} finally {
+					await fs.rm(root, { recursive: true, force: true });
+				}
+			},
+		);
+
+		const startLoopbackServer = async (): Promise<{ port: number; close: () => Promise<void> }> => {
+			const server = http.createServer((_req, res) => {
+				res.writeHead(200);
+				res.end("loopback-ok");
+			});
+			await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+			const address = server.address();
+			const port = typeof address === "object" && address ? address.port : 0;
+			return {
+				port,
+				close: () =>
+					new Promise<void>((resolve, reject) => server.close(error => (error ? reject(error) : resolve()))),
+			};
+		};
+
+		it.skipIf(process.platform !== "darwin")(
+			"reaches a loopback server from the confined shell only in open mode",
+			async () => {
+				const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-network-probe-")));
+				const { port, close } = await startLoopbackServer();
+				try {
+					const probe = (mode: "none" | "internet" | "open" | undefined) => {
+						const command = sandboxedShellCommand(
+							`curl -s -m 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:${port}/`,
+							root,
+							undefined,
+							mode,
+						);
+						return new Promise<string>(resolve => {
+							const proc = Bun.spawn(["/bin/sh", "-c", command], { cwd: root, stdout: "pipe", stderr: "pipe" });
+							new Response(proc.stdout).text().then(resolve);
+						});
+					};
+					expect(await probe("none")).toBe("000");
+					expect(await probe("internet")).toBe("000");
+					expect(await probe("open")).toBe("200");
+				} finally {
+					await close();
+					await fs.rm(root, { recursive: true, force: true });
+				}
+			},
+		);
+		it.skipIf(process.platform !== "darwin")(
+			"cannot bind or listen on a TCP port in none or internet mode, but can in open mode",
+			async () => {
+				const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-network-bind-")));
+				try {
+					const bindScript =
+						"python3 -c \"import socket,sys; s=socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', 0)); s.listen(1); print('bind-ok')\" 2>/dev/null || echo bind-denied";
+					const run = (mode: "none" | "internet" | "open") =>
+						new Promise<string>(resolve => {
+							const command = sandboxedShellCommand(bindScript, root, undefined, mode);
+							const proc = Bun.spawn(["/bin/sh", "-c", command], { cwd: root, stdout: "pipe", stderr: "pipe" });
+							new Response(proc.stdout).text().then(resolve);
+						});
+					expect((await run("none")).trim()).toBe("bind-denied");
+					expect((await run("internet")).trim()).toBe("bind-denied");
+					expect((await run("open")).trim()).toBe("bind-ok");
+				} finally {
+					await fs.rm(root, { recursive: true, force: true });
+				}
+			},
+		);
+	});
 });

@@ -22,7 +22,7 @@ import {
 	type TerminalArtifactPublisher,
 	truncateHeadBytes,
 } from "../session/streaming-output";
-import { sandboxedShellCommand } from "../tools/confine-sandbox";
+import { type ConfineNetworkMode, sandboxedShellCommand } from "../tools/confine-sandbox";
 import { formatArtifactReference, resolveOutputMaxColumns, resolveOutputSinkHeadBytes } from "../tools/output-meta";
 import { getOrCreateSnapshot } from "../utils/shell-snapshot";
 import { IsolatedShell } from "./isolated-shell";
@@ -382,6 +382,11 @@ export interface BashExecutorOptions {
 	 * The command text cannot leave the root; only macOS provides this boundary.
 	 */
 	sandboxRoot?: string;
+	/**
+	 * The confined shell's network reach ({@link ConfineNetworkMode}); default `"none"`.
+	 * Ignored without `sandboxRoot`.
+	 */
+	confineNetworkMode?: ConfineNetworkMode;
 }
 
 export interface BashResult {
@@ -544,7 +549,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	// A confined command starts from a cleared environment that carries only gjc's
 	// per-command variables, not the shell config env or the gjc process env.
 	const finalCommand = options?.sandboxRoot
-		? sandboxedShellCommand(prefixedCommand, options.sandboxRoot, commandEnv)
+		? sandboxedShellCommand(prefixedCommand, options.sandboxRoot, commandEnv, options.confineNetworkMode)
 		: prefixedCommand;
 	// Snapshot generation sources the user's rc file in a separate, unsandboxed
 	// shell, and the sandboxed inner shell would not inherit it anyway. A confined

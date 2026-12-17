@@ -72,6 +72,7 @@ import { isCanonicalGjcWorkflowSkillFilesystemAlias } from "../skill-state/canon
 import "../tools/yield";
 import type { ContextFileEntry } from "../tools";
 import type { BashRestrictionProfile } from "../tools/bash-allowed-prefixes";
+import type { ConfineNetworkMode } from "../tools/confine-sandbox";
 import { jtdToJsonSchema, normalizeSchema } from "../tools/jtd-to-json-schema";
 import { mergeReportMetric, type ReportMetricDetails } from "../tools/report-metric";
 import type { ReportFindingDetails } from "../tools/review";
@@ -319,6 +320,8 @@ export interface ExecutorOptions {
 	cwd: string;
 	worktree?: string;
 	parentFilesystemRoot?: string;
+	/** The parent session's confined network mode; a confined task child inherits it. */
+	parentConfineNetworkMode?: ConfineNetworkMode;
 	agent: AgentDefinition;
 	task: string;
 	assignment?: string;
@@ -2275,6 +2278,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 					cwd: worktree ?? cwd,
 					agentDir: options.agentDir,
 					profileAuthority: options.profileAuthority,
+					confineNetwork: options.parentConfineNetworkMode,
 					authStorage,
 					modelRegistry,
 					settings: subagentSettings,

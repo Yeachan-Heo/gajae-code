@@ -542,6 +542,7 @@ import {
 import { assertEditableFile } from "../tools/auto-generated-guard";
 import { releaseTabsForOwner } from "../tools/browser/tab-supervisor";
 import type { CheckpointState } from "../tools/checkpoint";
+import type { ConfineNetworkMode } from "../tools/confine-sandbox";
 import { githubPermissionIntent } from "../tools/github-side-effect";
 import { outputMeta, wrapToolWithMetaNotice } from "../tools/output-meta";
 import { normalizeLocalScheme, resolveReadPath, resolveToCwd, runWithWorkspaceConfine } from "../tools/path-utils";
@@ -1130,6 +1131,12 @@ export interface AgentSessionConfig {
 	agent: Agent;
 	sessionManager: SessionManager;
 	settings: Settings;
+	/**
+	 * The confined shell's network reach ({@link ConfineNetworkMode}), an operator
+	 * launch choice. Meaningful only while `sessionManager.isFilesystemConfined()`;
+	 * ignored otherwise. Default `"none"` for a confined session.
+	 */
+	confineNetworkMode?: ConfineNetworkMode;
 	/** Keep prompt text literal and omit automatic per-turn prompt context. */
 	trustedPromptOnly?: boolean;
 	/** Only this exact provider/model may receive maintenance requests. */
@@ -3621,6 +3628,8 @@ export class AgentSession {
 	readonly agent: Agent;
 	sessionManager: SessionManager;
 	readonly settings: Settings;
+	/** The confined shell's network reach; see {@link AgentSessionConfig.confineNetworkMode}. */
+	readonly #confineNetworkMode: ConfineNetworkMode | undefined;
 	readonly #requestedAgentDir: string | undefined;
 
 	/**
@@ -7342,6 +7351,7 @@ export class AgentSession {
 		this.agent.bindRunCancellationDomainBridge(this.#runCancellationDomains, this.#agentSessionClaimKey);
 		this.sessionManager = config.sessionManager;
 		this.sessionManager.bindAgentSession();
+		this.#confineNetworkMode = config.confineNetworkMode;
 		this.settings = config.settings;
 		this.#requestedAgentDir = config.agentDir ? path.resolve(config.agentDir) : undefined;
 		this.sessionManager.setRestartSeedProjectionPolicy(this.getSessionAgentDir(), config.obfuscator);
@@ -35228,6 +35238,7 @@ export class AgentSession {
 		// A user `!` command in a confined session runs in the bash tool's sandbox;
 		// the executor refuses it where no sandbox exists.
 		const sandboxRoot = manager.isFilesystemConfined() ? cwd : undefined;
+		const confineNetworkMode = sandboxRoot ? (this.#confineNetworkMode ?? "none") : undefined;
 		const publishArtifact = manager.captureArtifactPublication();
 		const excludeFromContext = options?.excludeFromContext === true;
 		this.#markRetryReplayUnsafe();
@@ -35284,6 +35295,7 @@ export class AgentSession {
 				sessionKey: sessionId,
 				cwd,
 				sandboxRoot,
+				confineNetworkMode,
 				timeout: clampTimeout("bash") * 1000,
 				env: buildGjcRuntimeSessionEnv({
 					sessionFile: null,

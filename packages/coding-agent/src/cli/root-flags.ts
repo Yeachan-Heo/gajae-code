@@ -62,6 +62,11 @@ export const ROOT_LAUNCH_FLAGS = {
 	confine: Flags.boolean({
 		description: "Confine the session to its cwd and descendants; only --confine resume and continue select it",
 	}),
+	"confine-network": Flags.string({
+		description:
+			"Confined shell's network reach (requires --confine): none (default, no IP networking), internet (outbound and DNS, no loopback or listening), or open (unrestricted)",
+		options: ["none", "internet", "open"],
+	}),
 	models: Flags.string({ description: "Comma-separated model patterns for Alt+N cycling" }),
 	"no-tools": Flags.boolean({ description: "Disable all built-in tools" }),
 	"no-lsp": Flags.boolean({ description: "Disable LSP tools, formatting, and diagnostics" }),

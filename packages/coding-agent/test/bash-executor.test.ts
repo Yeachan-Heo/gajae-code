@@ -2255,9 +2255,34 @@ describe("executeBash", () => {
 			oneShot: true,
 		});
 		expect(result.exitCode).toBe(0);
-		expect(sandboxSpy).toHaveBeenCalledWith("printf original", tempDir, expect.any(Object));
+		expect(sandboxSpy).toHaveBeenCalledWith("printf original", tempDir, expect.any(Object), undefined);
 		expect(snapshotSpy).not.toHaveBeenCalled();
 		expect(snapshotPaths).toEqual([undefined]);
+	});
+
+	it("forwards confineNetworkMode to the sandbox command builder", async () => {
+		if (process.platform === "win32") return;
+		vi.spyOn(Settings.prototype, "getShellConfig").mockReturnValue({
+			shell: "/bin/bash",
+			args: ["-c"],
+			env: { PATH: Bun.env.PATH ?? "", HOME: tempDir },
+			prefix: undefined,
+		});
+		const sandboxSpy = vi.spyOn(confineSandbox, "sandboxedShellCommand").mockReturnValue("printf sandboxed");
+		setShellFactoryForTests(() => ({
+			run: async () => ({ exitCode: 0, cancelled: false, timedOut: false }),
+			abort: async () => undefined,
+			close: async () => undefined,
+		}));
+
+		await executeBash("printf original", {
+			cwd: tempDir,
+			timeout: 5000,
+			sandboxRoot: tempDir,
+			confineNetworkMode: "internet",
+			oneShot: true,
+		});
+		expect(sandboxSpy).toHaveBeenCalledWith("printf original", tempDir, expect.any(Object), "internet");
 	});
 
 	it("validates sandbox availability before any unconfined shell startup work", async () => {

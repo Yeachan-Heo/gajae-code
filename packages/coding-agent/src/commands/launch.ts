@@ -150,6 +150,7 @@ export default class Index extends Command {
 		`# Use an explicit session storage directory\n  ${APP_NAME} --session-dir ./sessions`,
 		`# Confine a session to this directory and keep it out of ordinary resume\n  ${APP_NAME} --confine`,
 		`# Resume that confined session (the same flag is required)\n  ${APP_NAME} --confine --continue`,
+		`# Confine a session with outbound internet but no loopback or listening\n  ${APP_NAME} --confine --confine-network internet`,
 	];
 
 	static strict = false;

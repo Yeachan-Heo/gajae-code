@@ -31,6 +31,7 @@ import type { WorkspaceTree } from "../workspace-tree";
 import type { BashRestrictionProfile } from "./bash-allowed-prefixes";
 import type { CheckpointState } from "./checkpoint";
 import { isComputerLoadablePlatform } from "./computer-policy";
+import type { ConfineNetworkMode } from "./confine-sandbox";
 import {
 	BUILTIN_TOOL_DESCRIPTORS,
 	BUILTIN_TOOLS,
@@ -216,6 +217,12 @@ export interface ToolSession {
 	 * Undefined for ordinary sessions.
 	 */
 	filesystemRoot?: string;
+	/**
+	 * The confined shell's network reach ({@link ConfineNetworkMode}), an operator
+	 * launch choice (`--confine-network` / `confineNetwork`). Undefined for an
+	 * ordinary (unconfined) session; defaults to `"none"` for a confined one.
+	 */
+	confineNetworkMode?: ConfineNetworkMode;
 	/** Whether UI is available */
 	hasUI: boolean;
 	/** Whether this session will bind a workflow-gate emitter after tool construction. */
