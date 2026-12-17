@@ -849,6 +849,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 	readonly displaySafeEscapedArgFields = ["questions.question", "questions.options.label"] as const;
 	readonly loadMode = "discoverable";
 	#lastInterviewOther?: string;
+	#interviewAsksInFlight = new Set<string>();
 	constructor(private readonly session: ToolSession) {
 		this.description = prompt.render(askDescription);
 	}
@@ -1866,103 +1867,119 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 
 		if (params.questions.length === 1) {
 			const [q] = params.questions;
-			// Compare the displayed decision, not regenerated ids or scoring metadata.
+			// Compare the displayed decision, selection mode, and ordered labels, not regenerated ids
+			// or scoring metadata.
 			const interviewKey =
 				q.deepInterview || isDeepInterviewAskQuestion(q.question)
 					? JSON.stringify([
 							this.session.getSessionId?.(),
-							(formatDeepInterviewSelectorPrompt(q.question) ?? q.question).trim(),
+							(formatDeepInterviewSelectorPrompt(q.question, { includeAmbiguity: false }) ?? q.question).trim(),
+							q.multi === true,
 							q.options.map(o => o.label.trim()),
 						])
 					: undefined;
-			if (interviewKey && interviewKey === this.#lastInterviewOther) {
-				throw new ToolError(
-					"The user replied via Other. Address their question or correction, then rephrase the decision instead of repeating the same interview prompt. Only a listed confirmation can approve intent.",
-				);
-			}
-			const {
-				optionLabels,
-				selectedOptions,
-				customInput,
-				clarificationQuestion,
-				executionGateId,
-				executionPresentation,
-				cancelled,
-				timedOut,
-			} = await askQuestion(q);
-
-			if (
-				!timedOut &&
-				(cancelled ||
-					(selectedOptions.length === 0 && customInput === undefined && clarificationQuestion === undefined))
-			) {
-				context?.abort();
-				throw new ToolAbortError("Ask tool was cancelled by the user");
-			}
-			// An ordinary ask keeps the `ask.timeout` auto-selection as its result. A
-			// human-blocked ask exists to get the user's own answer, so there a timeout
-			// is no answer: nothing is recorded as a round or reported as a selection.
-			const unanswered = timedOut && context?.isHumanBlockedAsk === true;
-			if (
-				clarificationQuestion === undefined &&
-				!unanswered &&
-				!(timedOut && (intentContract(q.deepInterview) || intentReview(q.deepInterview)))
-			) {
-				await this.#recordDeepInterviewRound(q, selectedOptions, customInput);
-			}
-			await this.#recordDeepInterviewExecutionApproval(
-				q,
-				selectedOptions,
-				customInput,
-				_toolCallId,
-				executionGateId,
-				executionPresentation,
-			);
-			this.#lastInterviewOther = customInput?.trim() && !timedOut ? interviewKey : undefined;
-			const details: AskToolDetails = {
-				question: q.question,
-				options: optionLabels,
-				multi: q.multi ?? false,
-				selectedOptions,
-				customInput,
-				clarificationQuestion,
-				...(timedOut ? { timedOut: true } : {}),
+			const assertInterviewNotRepeated = () => {
+				if (interviewKey && interviewKey === this.#lastInterviewOther) {
+					throw new ToolError(
+						"The user replied via Other. Address their question or correction, then rephrase the decision instead of repeating the same interview prompt. Only a listed confirmation can approve intent.",
+					);
+				}
 			};
+			assertInterviewNotRepeated();
+			if (interviewKey && this.#interviewAsksInFlight.has(interviewKey)) {
+				throw new ToolError(
+					"An identical interview prompt is already open. Wait for its answer before repeating it.",
+				);
+			}
+			if (interviewKey) this.#interviewAsksInFlight.add(interviewKey);
+			try {
+				const {
+					optionLabels,
+					selectedOptions,
+					customInput,
+					clarificationQuestion,
+					executionGateId,
+					executionPresentation,
+					cancelled,
+					timedOut,
+				} = await askQuestion(q);
 
-			const responseParts: string[] = [];
-			if (clarificationQuestion !== undefined) {
-				responseParts.push(
-					clarificationQuestion.includes("\n")
-						? `User asked a clarification question about the choices:\n${clarificationQuestion
-								.split("\n")
-								.map(line => `  ${line}`)
-								.join("\n")}`
-						: `User asked a clarification question about the choices: ${clarificationQuestion}`,
+				if (
+					!timedOut &&
+					(cancelled ||
+						(selectedOptions.length === 0 && customInput === undefined && clarificationQuestion === undefined))
+				) {
+					context?.abort();
+					throw new ToolAbortError("Ask tool was cancelled by the user");
+				}
+				assertInterviewNotRepeated();
+				// An ordinary ask keeps the `ask.timeout` auto-selection as its result. A
+				// human-blocked ask exists to get the user's own answer, so there a timeout
+				// is no answer: nothing is recorded as a round or reported as a selection.
+				const unanswered = timedOut && context?.isHumanBlockedAsk === true;
+				if (
+					clarificationQuestion === undefined &&
+					!unanswered &&
+					!(timedOut && (intentContract(q.deepInterview) || intentReview(q.deepInterview)))
+				) {
+					await this.#recordDeepInterviewRound(q, selectedOptions, customInput);
+				}
+				await this.#recordDeepInterviewExecutionApproval(
+					q,
+					selectedOptions,
+					customInput,
+					_toolCallId,
+					executionGateId,
+					executionPresentation,
 				);
-			}
-			if (selectedOptions.length > 0 && !unanswered) {
-				responseParts.push(
-					q.multi ? `User selected: ${selectedOptions.join(", ")}` : `User selected: ${selectedOptions[0]}`,
-				);
-			}
-			if (customInput !== undefined) {
-				responseParts.push(
-					customInput.includes("\n")
-						? `User provided custom input:\n${customInput
-								.split("\n")
-								.map(line => `  ${line}`)
-								.join("\n")}`
-						: `User provided custom input: ${customInput}`,
-				);
-			}
-			const responseText =
-				responseParts.length > 0
-					? responseParts.join("\n")
-					: unanswered
-						? "Ask timed out without user response"
-						: "User cancelled the selection";
+				this.#lastInterviewOther = customInput?.trim() && !timedOut ? interviewKey : undefined;
+				const details: AskToolDetails = {
+					question: q.question,
+					options: optionLabels,
+					multi: q.multi ?? false,
+					selectedOptions,
+					customInput,
+					clarificationQuestion,
+					...(timedOut ? { timedOut: true } : {}),
+				};
 
-			return { content: [{ type: "text" as const, text: responseText }], details };
+				const responseParts: string[] = [];
+				if (clarificationQuestion !== undefined) {
+					responseParts.push(
+						clarificationQuestion.includes("\n")
+							? `User asked a clarification question about the choices:\n${clarificationQuestion
+									.split("\n")
+									.map(line => `  ${line}`)
+									.join("\n")}`
+							: `User asked a clarification question about the choices: ${clarificationQuestion}`,
+					);
+				}
+				if (selectedOptions.length > 0 && !unanswered) {
+					responseParts.push(
+						q.multi ? `User selected: ${selectedOptions.join(", ")}` : `User selected: ${selectedOptions[0]}`,
+					);
+				}
+				if (customInput !== undefined) {
+					responseParts.push(
+						customInput.includes("\n")
+							? `User provided custom input:\n${customInput
+									.split("\n")
+									.map(line => `  ${line}`)
+									.join("\n")}`
+							: `User provided custom input: ${customInput}`,
+					);
+				}
+				const responseText =
+					responseParts.length > 0
+						? responseParts.join("\n")
+						: unanswered
+							? "Ask timed out without user response"
+							: "User cancelled the selection";
+
+				return { content: [{ type: "text" as const, text: responseText }], details };
+			} finally {
+				if (interviewKey) this.#interviewAsksInFlight.delete(interviewKey);
+			}
 		}
 
 		this.#lastInterviewOther = undefined;

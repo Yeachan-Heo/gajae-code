@@ -2016,6 +2016,120 @@ describe("AskTool custom input", () => {
 		expect(select).toHaveBeenCalledTimes(3);
 	});
 
+	it("rejects a concurrent identical interview ask and leaves the post-Other guard intact", async () => {
+		const tool = new AskTool(createSession());
+		const selectStarted = Promise.withResolvers<void>();
+		const holdSelect = Promise.withResolvers<void>();
+		const select = vi.fn(async (_prompt: string, options: string[]) => {
+			selectStarted.resolve();
+			await holdSelect.promise;
+			return options.find(option => option.includes("Other"))!;
+		});
+		const editor = vi.fn(async () => "잠금 의도가 뭐야?");
+		const context = createContext({ select, editor });
+		const question = "Round 0 | Topology confirmation | Ambiguity: not scored yet\n\nLock intent?";
+		const params = {
+			questions: [{ id: "q", question, options: [{ label: "Confirm" }, { label: "Revise" }] }],
+		};
+		const first = tool.execute("first", params, undefined, undefined, context);
+		await selectStarted.promise;
+		await expect(tool.execute("duplicate", params, undefined, undefined, context)).rejects.toThrow("already open");
+		holdSelect.resolve();
+		expect((await first).details?.customInput).toBe("잠금 의도가 뭐야?");
+		await expect(tool.execute("retry", params, undefined, undefined, context)).rejects.toThrow("Other");
+		expect(select).toHaveBeenCalledTimes(1);
+		expect(editor).toHaveBeenCalledTimes(1);
+	});
+
+	it("releases an in-flight interview reservation after failure", async () => {
+		const tool = new AskTool(createSession());
+		let fail = true;
+		const select = vi.fn(async (_prompt: string, options: string[]) => {
+			if (fail) {
+				fail = false;
+				throw new Error("renderer unavailable");
+			}
+			return options[0];
+		});
+		const context = createContext({ select });
+		const question = "Round 0 | Topology confirmation | Ambiguity: not scored yet\n\nLock intent?";
+		const params = {
+			questions: [{ id: "q", question, options: [{ label: "Confirm" }, { label: "Revise" }] }],
+		};
+		await expect(tool.execute("failed", params, undefined, undefined, context)).rejects.toThrow(
+			"renderer unavailable",
+		);
+		const retried = await tool.execute("retried", params, undefined, undefined, context);
+		expect(retried.details?.selectedOptions).toEqual(["Confirm"]);
+	});
+
+	it("allows the same positive-round interview prompt after Other when only selection mode changes", async () => {
+		const tool = new AskTool(createSession());
+		let call = 0;
+		const select = vi.fn(async (_prompt: string, options: string[]) => {
+			call++;
+			if (call === 1) return options.find(option => option.includes("Other"))!;
+			const done = options.find(option => option.includes("Done selecting"));
+			if (done) return done;
+			return options.find(option => option.endsWith("Budget"))!;
+		});
+		const context = createContext({ select, editor: async () => "Budget is fixed." });
+		const question =
+			"Round 2 | Component: Scope | Targeting: Constraints | Why now: boundary | Ambiguity: 42%\n\nWhich constraint matters most?";
+		const ask = (id: string, multi: boolean) =>
+			tool.execute(
+				id,
+				{
+					questions: [
+						{
+							id,
+							question,
+							options: [{ label: "Budget" }, { label: "Timeline" }],
+							multi,
+							deepInterview: deepInterviewMeta(),
+						},
+					],
+				},
+				undefined,
+				undefined,
+				context,
+			);
+		expect((await ask("single", false)).details?.customInput).toBe("Budget is fixed.");
+		expect((await ask("multi", true)).details?.selectedOptions).toEqual(["Budget"]);
+	});
+
+	it("blocks an interview whose only change after Other is the ambiguity score", async () => {
+		const tool = new AskTool(createSession());
+		const select = vi.fn(async (_prompt: string, options: string[]) =>
+			options.find(option => option.includes("Other")),
+		);
+		const context = createContext({ select, editor: async () => "Budget is fixed." });
+		const question =
+			"Round 2 | Component: Scope | Targeting: Constraints | Why now: boundary | Ambiguity: 42%\n\nWhich constraint matters most?";
+		const ask = (id: string, questionText: string, ambiguity: number) =>
+			tool.execute(
+				id,
+				{
+					questions: [
+						{
+							id,
+							question: questionText,
+							options: [{ label: "Budget" }, { label: "Timeline" }],
+							deepInterview: { ...deepInterviewMeta(), ambiguity },
+						},
+					],
+				},
+				undefined,
+				undefined,
+				context,
+			);
+		expect((await ask("first", question, 0.42)).details?.customInput).toBe("Budget is fixed.");
+		await expect(ask("score-only", question.replace("Ambiguity: 42%", "Ambiguity: 17%"), 0.17)).rejects.toThrow(
+			"Other",
+		);
+		expect(select).toHaveBeenCalledTimes(1);
+	});
+
 	it("allows repeated ordinary asks after Other", async () => {
 		const tool = new AskTool(createSession());
 		const context = createContext({ select: async () => "Other (type your own)", editor: async () => "item" });
