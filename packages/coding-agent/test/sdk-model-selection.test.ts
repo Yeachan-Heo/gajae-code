@@ -385,42 +385,116 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		await session.dispose();
 	});
 
+	/** Makes `provider` refreshable and registers `modelId` only once it is refreshed. */
+	function stubDiscoveredCatalog(provider: string, modelId: string) {
+		const registry = modelRegistry;
+		authStorage.setRuntimeApiKey(provider, "test-key");
+		const refreshable = vi.spyOn(registry, "getRefreshableProviders").mockReturnValue([provider]);
+		const refresh = vi.spyOn(registry, "refreshProvider").mockImplementation(async providerId => {
+			registry.registerProvider(providerId, {
+				baseUrl: "http://127.0.0.1:9/v1",
+				apiKey: "RUNTIME_KEY",
+				api: "openai-completions",
+				models: [
+					{
+						id: modelId,
+						name: "Discovered Catalog Model",
+						reasoning: false,
+						input: ["text"],
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+						contextWindow: 128000,
+						maxTokens: 8192,
+					},
+				],
+			});
+		});
+		return {
+			refresh,
+			[Symbol.dispose]() {
+				refresh.mockRestore();
+				refreshable.mockRestore();
+			},
+		};
+	}
+
+	function savedModelSession(selector: string): SessionManager {
+		const sessionManager = SessionManager.inMemory(tempDir);
+		sessionManager.appendModelChange(selector, "default");
+		return sessionManager;
+	}
+
 	for (const modelId of ["namespace/catalog-model", "catalog-model"]) {
 		test(`restores a CLI-owned discovered model with id ${modelId}`, async () => {
 			const provider = "runtime-catalog";
-			const registry = modelRegistry;
-			authStorage.setRuntimeApiKey(provider, "test-key");
-			using _refreshableProviders = vi.spyOn(registry, "getRefreshableProviders").mockReturnValue([provider]);
-			using refresh = vi.spyOn(registry, "refreshProvider").mockImplementation(async providerId => {
-				registry.registerProvider(providerId, {
-					baseUrl: "http://127.0.0.1:9/v1",
-					apiKey: "RUNTIME_KEY",
-					api: "openai-completions",
-					models: [
-						{
-							id: modelId,
-							name: "Discovered Catalog Model",
-							reasoning: false,
-							input: ["text"],
-							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-							contextWindow: 128000,
-							maxTokens: 8192,
-						},
-					],
-				});
-			});
-			const sessionManager = SessionManager.inMemory(tempDir);
-			sessionManager.appendModelChange(`${provider}/${modelId}`, "default");
+			using catalog = stubDiscoveredCatalog(provider, modelId);
 
 			const { session, modelFallbackMessage } = await createAgentSession({
-				...buildSessionOptions(undefined, sessionManager),
+				...buildSessionOptions(undefined, savedModelSession(`${provider}/${modelId}`)),
 				settings: Settings.isolated(),
 				modelRegistryStartupMutation: { owner: "cli-root", onAttempt: () => {} },
 			});
 			try {
 				expect(session.model).toMatchObject({ provider, id: modelId });
 				expect(modelFallbackMessage).toBeUndefined();
-				expect(refresh).toHaveBeenCalled();
+				expect(catalog.refresh).toHaveBeenCalled();
+			} finally {
+				await session.dispose();
+			}
+		});
+	}
+
+	for (const optedIn of [true, false]) {
+		test(`caller-owned registry ${optedIn ? "refreshes" : "does not refresh"} a missing saved provider ${optedIn ? "when opted in" : "by default"}`, async () => {
+			const provider = "runtime-catalog";
+			const modelId = "catalog-model";
+			const credentialSessionId = "saved-model-scope";
+			using catalog = stubDiscoveredCatalog(provider, modelId);
+			using registryDispose = vi.spyOn(modelRegistry, "dispose");
+
+			const { session } = await createAgentSession({
+				...buildSessionOptions(undefined, savedModelSession(`${provider}/${modelId}`)),
+				settings: Settings.isolated(),
+				credentialSessionId,
+				...(optedIn ? { refreshSavedModelProviders: true } : {}),
+			});
+			try {
+				if (optedIn) {
+					expect(session.model).toMatchObject({ provider, id: modelId });
+					expect(catalog.refresh).toHaveBeenCalledTimes(1);
+					expect(catalog.refresh).toHaveBeenCalledWith(provider, "online-if-uncached", credentialSessionId);
+				} else {
+					expect(session.model?.provider).not.toBe(provider);
+					expect(catalog.refresh).not.toHaveBeenCalled();
+				}
+			} finally {
+				await session.dispose();
+			}
+			expect(registryDispose).not.toHaveBeenCalled();
+		});
+	}
+
+	for (const startup of ["explicit model", "useCurrentDefault"] as const) {
+		test(`caller-owned saved-provider opt-in neither admits nor refreshes for ${startup}`, async () => {
+			const provider = "runtime-catalog";
+			const modelId = "catalog-model";
+			using catalog = stubDiscoveredCatalog(provider, modelId);
+			using admission = vi.spyOn(modelRegistry, "admitCachedProviderForStoredLiteralCredential");
+
+			const { session } = await createAgentSession({
+				...buildSessionOptions(
+					startup === "explicit model" ? `${provider}/${modelId}` : undefined,
+					savedModelSession(`${provider}/${modelId}`),
+				),
+				settings: Settings.isolated(
+					startup === "useCurrentDefault" ? { "session.resumeModelBehavior": "useCurrentDefault" } : {},
+				),
+				credentialSessionId: "saved-model-scope",
+				refreshSavedModelProviders: true,
+			});
+			try {
+				expect(session.model?.provider).not.toBe(provider);
+				expect(catalog.refresh).not.toHaveBeenCalled();
+				expect(admission).not.toHaveBeenCalled();
 			} finally {
 				await session.dispose();
 			}

@@ -525,6 +525,12 @@ export interface CreateAgentSessionOptions {
 	authStorage?: AuthStorage;
 	/** Model registry. Default: discoverModels(authStorage, agentDir) */
 	modelRegistry?: ModelRegistry;
+	/**
+	 * Allow a caller-owned registry to discover missing provider-qualified saved models on resume.
+	 * Uses the session's credential scope after pin replay. Does not transfer registry ownership
+	 * or enable general background refresh. Omit for shared registries that must not be mutated.
+	 */
+	refreshSavedModelProviders?: boolean;
 	/** @internal Allows the first-party CLI root to mutate its own registry and observe an admission attempt. */
 	modelRegistryStartupMutation?: { owner: "cli-root"; onAttempt(): void };
 
@@ -2519,13 +2525,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						? [existingSession.models.default]
 						: [];
 		if (
-			startupRegistryMutationAuthorized &&
+			(startupRegistryMutationAuthorized || options.refreshSavedModelProviders === true) &&
 			!hasExplicitModel &&
 			hasExistingSession &&
 			defaultModelEntries.length > 0
 		) {
 			// Resume skips startup discovery, so refresh a missing saved provider
-			// before resolution when this session owns authority to mutate the registry.
+			// before resolution only when the owner permits this lookup.
 			await refreshMissingQualifiedModelProviders(defaultModelEntries, modelRegistry, credentialSessionId);
 		}
 		const persistedProfileName =

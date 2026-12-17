@@ -409,6 +409,16 @@ const { session } = await createAgentSession({
 });
 ```
 
+### Restoring a dynamically discovered model
+
+When you inject `modelRegistry`, the SDK does not refresh it for saved models by default.
+If you own a dedicated registry for the session, pass `refreshSavedModelProviders: true`
+to allow discovery for missing provider-qualified entries in the saved default chain
+(or its scalar equivalent). Discovery uses the session's credential scope after pin
+replay and the normal `online-if-uncached` policy. It may contact a provider and
+mutate that registry; it does not transfer disposal ownership or enable general
+background refresh. Explicit model choices and `useCurrentDefault` skip this lookup.
+
 ### Selection order when `model` is omitted
 
 When no explicit `model`/`modelPattern` is provided:
