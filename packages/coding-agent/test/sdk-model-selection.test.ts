@@ -599,49 +599,53 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		}
 	});
 
-	test("replayed AUTO rechecks rows primed by the masked global account", async () => {
-		const fixture = await seedOwnedDiscoveryFixture("selected", true);
-		const registry = fixture.preloadedRegistry!;
-		const { provider, modelId } = fixture;
-		try {
-			const auth = registry.authStorage;
-			auth.setRuntimeCredentialSelector(provider, { kind: "id", value: String(fixture.selectedRowId) });
-			const manager = savedModelSession(`${provider}/${modelId}`);
-			// Use a stable scope: AUTO ranks stored rows by scope, not by insertion order.
-			const credentialSessionId = "auto-scope";
-			await auth.getApiKey(provider, credentialSessionId, {
-				credentialSelector: { kind: "id", value: String(fixture.wrongRowId) },
-			});
-			expect(auth.getSessionCredentialRowId(provider, credentialSessionId)).toBe(fixture.wrongRowId);
-			manager.appendCustomEntry("auth-credential-pin", {
-				v: 1,
-				provider,
-				scopeId: credentialSessionId,
-				pin: { auto: true },
-			});
-			const requests: boolean[] = [];
-			using _fetch = hookFetch((_input, init) => {
-				requests.push(new Headers(init?.headers).get("Authorization") === "Bearer fixture-literal-wrong");
-				return Response.json({ data: [{ id: "auto-only" }] });
-			});
-			const { session } = await createAgentSession({
-				...buildSessionOptions(undefined, manager),
-				credentialSessionId,
-				modelRegistry: registry,
-				settings: Settings.isolated(),
-				refreshSavedModelProviders: true,
-			});
+	for (const envSourced of [false, true])
+		test(`replayed AUTO rechecks rows primed by the masked global account (env override: ${envSourced})`, async () => {
+			const fixture = await seedOwnedDiscoveryFixture("selected", true);
+			const registry = fixture.preloadedRegistry!;
+			const { provider, modelId } = fixture;
 			try {
-				expect(auth.hasSessionCredentialAuto(provider, session.credentialSessionId)).toBe(true);
-				expect(requests).toEqual([true]);
-				expect(session.model?.id).toBe("auto-only");
+				const auth = registry.authStorage;
+				if (envSourced) expect(await auth.peekApiKey(provider)).toBe("fixture-literal-wrong");
+				auth.setRuntimeCredentialSelector(provider, { kind: "id", value: String(fixture.selectedRowId) });
+				const manager = savedModelSession(`${provider}/${modelId}`);
+				// Use a stable scope: AUTO ranks stored rows by scope, not by insertion order.
+				const credentialSessionId = "auto-scope";
+				await auth.getApiKey(provider, credentialSessionId, {
+					credentialSelector: { kind: "id", value: String(fixture.wrongRowId) },
+				});
+				expect(auth.getSessionCredentialRowId(provider, credentialSessionId)).toBe(fixture.wrongRowId);
+				if (envSourced)
+					auth.setConfigApiKey(provider, "fixture-env", { envSourced, owner: registry.getAuthStorageOwner() });
+				manager.appendCustomEntry("auth-credential-pin", {
+					v: 1,
+					provider,
+					scopeId: credentialSessionId,
+					pin: { auto: true },
+				});
+				const requests: boolean[] = [];
+				using _fetch = hookFetch((_input, init) => {
+					requests.push(new Headers(init?.headers).get("Authorization") === "Bearer fixture-literal-wrong");
+					return Response.json({ data: [{ id: "auto-only" }] });
+				});
+				const { session } = await createAgentSession({
+					...buildSessionOptions(undefined, manager),
+					credentialSessionId,
+					modelRegistry: registry,
+					settings: Settings.isolated(),
+					refreshSavedModelProviders: true,
+				});
+				try {
+					expect(auth.hasSessionCredentialAuto(provider, session.credentialSessionId)).toBe(true);
+					expect(requests).toEqual([true]);
+					expect(session.model?.id).toBe("auto-only");
+				} finally {
+					await session.dispose();
+				}
 			} finally {
-				await session.dispose();
+				await fixture.cleanup();
 			}
-		} finally {
-			await fixture.cleanup();
-		}
-	});
+		});
 
 	test("a matching pin retains verified live rows even if the disk cache disappears", async () => {
 		const fixture = await seedOwnedDiscoveryFixture("wrong");
