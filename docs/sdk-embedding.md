@@ -423,8 +423,12 @@ unverified dynamic entries for the saved provider before the lookup; matching di
 entries remain usable. From that cleanup until the saved model is selected, `refresh()` and
 `refreshProvider()` calls for other credential contexts on the same registry wait before
 queueing. Only online provider discovery for the session's own scope proceeds. Full,
-static and offline reloads wait because they can reuse another account's last-known rows. Late recovery
-after startup extensions repeats validation and refreshes displaced provider catalogs.
+static and offline reloads wait because they can reuse another account's last-known rows.
+The last release, including on startup failure, applies deferred `setScopedSettings()`
+swaps and queues accepted preset updates before admitting waiting refreshes. Outside
+that window settings swaps remain synchronous and preset updates use the normal catalog
+queue. Late recovery after startup extensions repeats validation and refreshes displaced
+provider catalogs.
 Concurrent opt-in resumes for different scopes take turns.
 Explicit model choices, `useCurrentDefault`, and credential selectors without a provider
 skip this lookup. Qualify the credential selector to discover models through that account.

@@ -3,6 +3,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { closeModelCache, DEFAULT_MODEL_PER_PROVIDER, Effort, getBundledModel, type Model } from "@gajae-code/ai";
+import { ConfigFile } from "@gajae-code/coding-agent/config/config-file";
+import * as modelPresetRegistryModule from "@gajae-code/coding-agent/config/model-preset-registry";
 import { ModelRegistry, ModelsConfigFile } from "@gajae-code/coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@gajae-code/coding-agent/config/settings";
 import { createAgentSession } from "@gajae-code/coding-agent/sdk";
@@ -860,7 +862,9 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		}
 	});
 
-	test("a failed opt-in resume releases its saved-model reservation", async () => {
+	test("a failed opt-in resume releases its reservation and drains deferred reloads even if one fails", async () => {
+		const accepted: Array<() => void> = [];
+		using _presets = capturePresetPublications(accepted);
 		const fixture = await seedOwnedDiscoveryFixture("wrong");
 		const registry = fixture.preloadedRegistry!;
 		const { provider, modelId } = fixture;
@@ -868,9 +872,19 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			using _fetch = hookFetch(() => Response.json({ data: [] }));
 			const reserve = registry.reserveSavedModelRestore.bind(registry);
 			let reserved = false;
+			const reader = Settings.isolated();
+			using reads = vi.spyOn(reader, "get");
+			using warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+			using reload = vi.spyOn(ConfigFile.prototype, "getMtimeMs");
 			using _reserve = vi.spyOn(registry, "reserveSavedModelRestore").mockImplementation(async scope => {
 				const release = await reserve(scope);
 				reserved = true;
+				reload.mockImplementationOnce(() => {
+					throw new Error("fixture reload failure");
+				});
+				registry.setScopedSettings(reader);
+				accepted[0]!();
+				expect(reads).not.toHaveBeenCalled();
 				return release;
 			});
 			const profiles = registry.getModelProfiles.bind(registry);
@@ -889,8 +903,63 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				}),
 			).rejects.toThrow("fixture startup failure");
 			expect(reserved).toBe(true);
+			expect(warn.mock.calls.some(([message]) => message === "deferred model catalog reload failed")).toBe(true);
+			// The preset still published against the swapped settings after the first reload failed.
+			expect(reads).toHaveBeenCalled();
 			// A leaked reservation would leave this other-context refresh waiting forever.
 			await registry.refreshProvider(provider, "online", "after-failure");
+		} finally {
+			await fixture.cleanup();
+		}
+	});
+
+	// Captures the real preset-publication callback each registry hands to the background refresher.
+	function capturePresetPublications(accepted: Array<() => void>) {
+		return vi
+			.spyOn(modelPresetRegistryModule, "refreshModelPresetRegistryInBackground")
+			.mockImplementation((_dependencies, onAccepted) => {
+				if (onAccepted) accepted.push(onAccepted);
+				return async () => {};
+			});
+	}
+
+	test("preset publication and scoped settings wait through nested saved-model selection", async () => {
+		const accepted: Array<() => void> = [];
+		using _presets = capturePresetPublications(accepted);
+		const fixture = await seedOwnedDiscoveryFixture("wrong");
+		const registry = fixture.preloadedRegistry!;
+		const scope = "selected";
+		try {
+			registry.authStorage.setSessionCredentialSelector(scope, fixture.provider, {
+				kind: "id",
+				value: String(fixture.selectedRowId),
+			});
+			const release = await registry.reserveSavedModelRestore(scope);
+			const inner = await registry.reserveSavedModelRestore(scope);
+			const reader = Settings.isolated();
+			using reads = vi.spyOn(reader, "get");
+			using _fetch = hookFetch(() => Response.json({ data: [{ id: "selected-only" }] }));
+			await registry.invalidateUnscopedSavedModels(fixture.provider, scope);
+			using reloads = vi.spyOn(ConfigFile.prototype, "getMtimeMs");
+			try {
+				accepted[0]!();
+				registry.setScopedSettings(reader);
+				inner();
+				await registry.refreshProvider(fixture.provider, "online", scope);
+				expect(registry.find(fixture.provider, fixture.modelId)).toBeUndefined();
+				expect(registry.find(fixture.provider, "selected-only")?.id).toBe("selected-only");
+				expect(reloads).not.toHaveBeenCalled();
+				expect(reads).not.toHaveBeenCalled();
+			} finally {
+				inner();
+				release();
+			}
+			// The preset and settings each reload, with the latter remaining synchronous outside a reservation.
+			expect(reloads.mock.calls.length).toBeGreaterThanOrEqual(2);
+			expect(reads).toHaveBeenCalled();
+			reads.mockClear();
+			registry.setScopedSettings(reader);
+			expect(reads).toHaveBeenCalled();
 		} finally {
 			await fixture.cleanup();
 		}

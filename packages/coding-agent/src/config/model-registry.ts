@@ -2613,6 +2613,8 @@ export class ModelRegistry {
 	#providerRefreshGenerations = new Map<string, number>();
 	// Resumed scopes validating and selecting saved models; other contexts' discovery waits.
 	#savedModelRestoreReservations = new Map<string, { count: number; released: PromiseWithResolvers<void> }>();
+	// Synchronous static reloads requested during a restore; applied when the last reservation releases.
+	#savedModelRestoreDeferredReloads: Array<() => void> = [];
 	#disposed = false;
 	// Runtime extension model overlays — persist across refresh() cycles so that
 	// models registered by extensions survive the model selector's offline reload.
@@ -2706,14 +2708,15 @@ export class ModelRegistry {
 					agentDir: this.#modelPresetRegistryAgentDir,
 					knownManifestSha256: this.#loadedModelPresetRegistryManifestSha256,
 				},
-				() => {
-					void this.#enqueueCatalogMutation(() => {
-						if (this.#disposed) return;
-						this.#reloadStaticModels();
-						this.#modelBindingsApplier.apply();
-						this.#notifyCatalogChanged();
-					}).catch(() => undefined);
-				},
+				() =>
+					this.#afterSavedModelRestores(() => {
+						void this.#enqueueCatalogMutation(() => {
+							if (this.#disposed) return;
+							this.#reloadStaticModels();
+							this.#modelBindingsApplier.apply();
+							this.#notifyCatalogChanged();
+						}).catch(() => undefined);
+					}),
 			);
 		}
 	}
@@ -3379,13 +3382,18 @@ export class ModelRegistry {
 		};
 	}
 
-	/** Replace the read-only settings snapshot used by profile-scoped resolution. */
+	/**
+	 * Replace the read-only settings snapshot used by profile-scoped resolution. While a saved-model
+	 * restore is reserved, the swap and its static reload apply when the reservation releases.
+	 */
 	setScopedSettings(settingsReader: Pick<Settings, "get" | "getGlobal">): void {
-		this.#catalogRefreshGeneration++;
-		this.#settings = settingsReader;
-		this.#staticModelsLoaded = false;
-		this.#reloadStaticModels();
-		this.#invalidateCanonicalIndex();
+		this.#afterSavedModelRestores(() => {
+			this.#catalogRefreshGeneration++;
+			this.#settings = settingsReader;
+			this.#staticModelsLoaded = false;
+			this.#reloadStaticModels();
+			this.#invalidateCanonicalIndex();
+		});
 	}
 
 	/**
@@ -3569,8 +3577,37 @@ export class ModelRegistry {
 			if (--reservation.count > 0) return;
 			if (this.#savedModelRestoreReservations.get(credentialSessionId) === reservation)
 				this.#savedModelRestoreReservations.delete(credentialSessionId);
+			// Apply deferred reloads before waiters resume, so a queued refresh sees their state.
+			this.#applyDeferredSavedModelRestoreReloads();
 			reservation.released.resolve();
 		};
+	}
+
+	// A static reload republishes last-known disk rows, even another account's. While any scope
+	// is restoring saved models, defer it; otherwise run it synchronously.
+	#afterSavedModelRestores(reload: () => void): void {
+		if (this.#savedModelRestoreReservations.size === 0) {
+			reload();
+			return;
+		}
+		this.#savedModelRestoreDeferredReloads.push(reload);
+	}
+
+	#applyDeferredSavedModelRestoreReloads(): void {
+		while (this.#savedModelRestoreReservations.size === 0) {
+			const reload = this.#savedModelRestoreDeferredReloads.shift();
+			if (!reload) return;
+			if (this.#disposed) {
+				this.#savedModelRestoreDeferredReloads.length = 0;
+				return;
+			}
+			// Runs from a holder's `finally`: one failed reload must neither throw there nor drop later ones.
+			try {
+				reload();
+			} catch {
+				logger.warn("deferred model catalog reload failed");
+			}
+		}
 	}
 
 	// Checked synchronously right before admission: an await between the check and the
