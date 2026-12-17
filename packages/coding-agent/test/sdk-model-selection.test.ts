@@ -539,6 +539,60 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		});
 	}
 
+	test("profile writes during saved-model discovery keep a live-only fallback through late recovery", async () => {
+		const fixture = await seedOwnedDiscoveryFixture("wrong");
+		const registry = fixture.preloadedRegistry!;
+		const { provider, modelId } = fixture;
+		try {
+			// A sensitive discovery header gives discovered rows one-off provenance, so no disk row is reused.
+			await Bun.write(
+				path.join(fixture.agentDir, "models.yml"),
+				JSON.stringify({
+					providers: {
+						[provider]: {
+							baseUrl: "https://owned-discovery.example.test",
+							api: "openai-responses",
+							headers: { "CF-Access-Jwt-Assertion": "fixture-access-token" },
+							discovery: { type: "openai-models-list" },
+						},
+					},
+				}),
+			);
+			await registry.refreshStatic();
+			let requests = 0;
+			using _fetch = hookFetch(async () => {
+				requests += 1;
+				// Every discovery request races a profile write.
+				await registry.saveCustomModelProfile(`during-discovery-${requests}`, {
+					display_name: "During discovery",
+					required_providers: [provider],
+					model_mapping: { default: `${provider}/selected-only` },
+				});
+				return Response.json({ data: [{ id: "selected-only" }] });
+			});
+			const { session } = await createAgentSession({
+				...buildSessionOptions(undefined, savedModelSession(`${provider}/${modelId}`)),
+				...ownedDiscoverySessionOptions(fixture, fixture.selectedRowId),
+				modelPattern: undefined,
+				modelRegistry: registry,
+				settings: Settings.isolated(),
+				refreshSavedModelProviders: true,
+			});
+			try {
+				expect(registry.getModelProfile("during-discovery-1")?.displayName).toBe("During discovery");
+				// No profile write rebuilt the catalog, so the live-only row survives both releases.
+				expect(session.model?.id).toBe("selected-only");
+				// Prompt-time chain resolution reads the live catalog, so the row must stay published.
+				expect(registry.find(provider, "selected-only", session.credentialSessionId)?.id).toBe("selected-only");
+				expect(requests).toBe(1);
+			} finally {
+				await session.dispose();
+			}
+		} finally {
+			await fixture.cleanup();
+		}
+	});
+
 	test("credential preflight failure in a fallback does not abort a usable head", async () => {
 		const fixture = await seedOwnedDiscoveryFixture("wrong");
 		const registry = fixture.preloadedRegistry!;
@@ -960,6 +1014,49 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			reads.mockClear();
 			registry.setScopedSettings(reader);
 			expect(reads).toHaveBeenCalled();
+		} finally {
+			await fixture.cleanup();
+		}
+	});
+
+	test("profile writes during saved-model selection publish profiles without republishing cleaned rows", async () => {
+		const fixture = await seedOwnedDiscoveryFixture("wrong");
+		const scope = "selected";
+		const registry = fixture.preloadedRegistry!;
+		const profile = {
+			display_name: "Fixture profile",
+			required_providers: [fixture.provider],
+			model_mapping: { default: `${fixture.provider}/${fixture.modelId}` },
+		};
+		try {
+			expect(registry.find(fixture.provider, fixture.modelId)).toBeDefined();
+			registry.authStorage.setSessionCredentialSelector(scope, fixture.provider, {
+				kind: "id",
+				value: String(fixture.selectedRowId),
+			});
+			const release = await registry.reserveSavedModelRestore(scope);
+			try {
+				await registry.invalidateUnscopedSavedModels(fixture.provider, scope);
+				expect(registry.find(fixture.provider, fixture.modelId)).toBeUndefined();
+				await registry.saveCustomModelProfile("first", profile);
+				expect(registry.getModelProfile("first")?.displayName).toBe("Fixture profile");
+				await registry.renameCustomModelProfile("first", "Renamed profile");
+				expect(registry.getModelProfile("first")?.displayName).toBe("Renamed profile");
+				// The other account's cached row stays out until the restore releases.
+				expect(registry.find(fixture.provider, fixture.modelId)).toBeUndefined();
+				using _fetch = hookFetch(() => Response.json({ data: [{ id: "selected-only" }] }));
+				await registry.refreshProvider(fixture.provider, "online", scope);
+				expect(registry.find(fixture.provider, "selected-only")?.id).toBe("selected-only");
+			} finally {
+				release();
+			}
+			// Release does not rebuild the catalog; the next reload picks up the writes.
+			expect(registry.find(fixture.provider, "selected-only")?.id).toBe("selected-only");
+			expect(registry.getModelProfile("first")?.displayName).toBe("Renamed profile");
+			await registry.refreshStatic();
+			expect(registry.getModelProfile("first")?.displayName).toBe("Renamed profile");
+			await registry.saveCustomModelProfile("second", profile);
+			expect(registry.getModelProfile("second")?.displayName).toBe("Fixture profile");
 		} finally {
 			await fixture.cleanup();
 		}
