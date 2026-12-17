@@ -1411,9 +1411,9 @@ describe("Telegram daemon retained owner lifecycle", () => {
 	});
 
 	test.each([
-		["direct completion fallback", false],
-		["completion marker fallback", true],
-	] as const)("failed reload with a pre-rename completion-write failure preserves cooldown after requester exit (%s)", async (_description, failDirectWrite) => {
+		["atomic rename failure", false],
+		["partial reservation overwrite hazard", true],
+	] as const)("failed reload with a completion-write failure keeps the reservation and preserves cooldown after requester exit (%s)", async (_description, injectPartialOverwrite) => {
 		const agentDir = tempAgentDir();
 		try {
 			const daemonSettings = settings(agentDir);
@@ -1446,8 +1446,11 @@ describe("Telegram daemon retained owner lifecycle", () => {
 				exactUnlink: async (file, identity) =>
 					exactUnlinkNotificationFile(file, identity, `transition-test-${crypto.randomUUID()}`),
 				writeFile: async (file, data, options) => {
-					if (failDirectWrite && path.resolve(String(file)) === path.resolve(attemptPath))
-						throw new Error("injected direct completion write failure");
+					if (injectPartialOverwrite && path.resolve(String(file)) === path.resolve(attemptPath)) {
+						// Simulate the previous direct-write fallback truncating the reservation before failing.
+						await baseFs.writeFile(file, String(data).slice(0, 12), options);
+						throw new Error("injected partial completion write failure");
+					}
 					return baseFs.writeFile(file, data, options);
 				},
 				rename: async (oldPath, newPath) => {
@@ -1484,13 +1487,13 @@ describe("Telegram daemon retained owner lifecycle", () => {
 			]);
 			expect(spawns).toBe(0);
 			const persisted = (await Bun.file(attemptPath).json()) as Record<string, unknown>;
-			if (failDirectWrite) {
-				expect(persisted).toMatchObject({ requesterPid: launcherPid });
-				expect(await Bun.file(completionPath).exists()).toBe(true);
-			} else {
-				expect(persisted).not.toHaveProperty("requesterPid");
-				expect(persisted).not.toHaveProperty("requesterIncarnation");
-			}
+			expect(persisted).toMatchObject({
+				requesterPid: launcherPid,
+				requesterIncarnation: `linux:${launcherPid}`,
+			});
+			expect(typeof persisted.attemptId).toBe("string");
+			const completion = (await Bun.file(completionPath).json()) as Record<string, unknown>;
+			expect(completion).toMatchObject({ attemptId: persisted.attemptId });
 			signals.length = 0;
 			alive.delete(launcherPid);
 			const second = await ensureTelegramDaemonRunningDetailed({ settings: daemonSettings }, deps);

@@ -3633,21 +3633,15 @@ async function ensureTelegramDaemonRunningDetailedOnce(
 						await writeJsonAtomic(fsImpl, reloadAttemptPath, attempt);
 					} catch (error) {
 						logger.warn(`notifications: reload completion write failed: ${sanitizeDiagnostic(String(error))}`);
-						const completionJson = `${JSON.stringify(attempt, null, 2)}\n`;
-						try {
-							// Pre-rename failure leaves the in-flight requester marker on disk.
-							// Persist the returned completion before that stale marker can be
-							// mistaken for an interrupted controller and bypass the cooldown.
-							await fsImpl.writeFile(reloadAttemptPath, completionJson, { mode: 0o600 });
-						} catch {
-							await fsImpl
-								.writeFile(reloadCompletionPath, completionJson, { mode: 0o600 })
-								.catch(markerError => {
-									logger.warn(
-										`notifications: reload completion marker write failed: ${sanitizeDiagnostic(String(markerError))}`,
-									);
-								});
-						}
+						// Leave the in-flight reservation intact: overwriting it directly can
+						// truncate away the attempt ID, which would make a valid completion
+						// marker unrecognizable and bypass the failed-reload cooldown. Record
+						// completion separately with the same attempt ID instead.
+						await writeJsonAtomic(fsImpl, reloadCompletionPath, attempt).catch(markerError => {
+							logger.warn(
+								`notifications: reload completion marker write failed: ${sanitizeDiagnostic(String(markerError))}`,
+							);
+						});
 					}
 				}
 			},
