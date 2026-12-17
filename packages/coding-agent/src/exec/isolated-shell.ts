@@ -42,12 +42,19 @@ export interface IsolatedShellLifecycle {
  * The shell worker's command line. The worker starts in the session cwd with an
  * environment already sanitized by {@link projectSafeSpawnEnv}; a source-run worker must
  * not reload a `.env` there, which may have changed since startup (a confined model can
- * write one). The compiled binary never autoloads `.env`.
+ * write one), nor load a `bunfig.toml` there, whose preload would run before the worker
+ * does anything; it reads gjc's empty configuration instead. The compiled binary
+ * autoloads neither.
  */
 export function isolatedShellWorkerArgv(): string[] {
 	return isCompiledBinary()
 		? [process.execPath, BASH_SHELL_WORKER_ARG]
-		: [process.execPath, "--no-env-file", path.join(import.meta.dir, "bash-shell-worker-entry.ts")];
+		: [
+				process.execPath,
+				"--no-env-file",
+				`--config=${os.devNull}`,
+				path.join(import.meta.dir, "bash-shell-worker-entry.ts"),
+			];
 }
 
 function signalExitCode(signal: NodeJS.Signals): number | undefined {

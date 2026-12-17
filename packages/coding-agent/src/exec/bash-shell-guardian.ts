@@ -398,12 +398,18 @@ export function createDarwinAncestryTracker(
 /**
  * The supervisor's command line. Like the runtime it starts, a source-run supervisor
  * must not reload a cwd `.env` that may have changed since this environment was
- * sanitized; the compiled binary never autoloads `.env`.
+ * sanitized, nor load a cwd `bunfig.toml` and the code it preloads; the compiled binary
+ * autoloads neither.
  */
 export function bashShellSupervisorArgv(): string[] {
 	return isCompiledBinary()
 		? [process.execPath, BASH_SHELL_SUPERVISOR_ARG]
-		: [process.execPath, "--no-env-file", path.join(import.meta.dir, "bash-shell-supervisor-entry.ts")];
+		: [
+				process.execPath,
+				"--no-env-file",
+				`--config=${os.devNull}`,
+				path.join(import.meta.dir, "bash-shell-supervisor-entry.ts"),
+			];
 }
 
 /**

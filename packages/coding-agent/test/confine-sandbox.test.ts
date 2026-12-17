@@ -17,14 +17,14 @@ import { confinedAstEdit, confineWalkWorkerArgv } from "../src/tools/confine-wal
 import { createSteerHarness, ptyTurnContext } from "./helpers/steer-fold-harness";
 
 describe("--confine shell sandbox", () => {
-	it("starts source-run helpers without loading a .env from the session root", async () => {
+	it("starts source-run helpers without loading a .env or bunfig.toml from the session root", async () => {
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "confine-dotenv-"));
 		try {
 			await Bun.write(path.join(root, ".env"), "GJC_CONFINE_DOTENV_PROBE=loaded\n");
 			for (const argv of [confineWalkWorkerArgv(), isolatedShellWorkerArgv(), bashShellSupervisorArgv()]) {
 				expect(argv[0]).toBe(process.execPath);
-				expect(argv[1]).toBe("--no-env-file");
-				expect(argv[2]?.endsWith(".ts")).toBe(true);
+				expect(argv.slice(1, 3)).toEqual(["--no-env-file", `--config=${os.devNull}`]);
+				expect(argv[3]?.endsWith(".ts")).toBe(true);
 			}
 			// The flag the helpers rely on keeps Bun from loading the root's .env.
 			const probe = Bun.spawnSync(
@@ -42,6 +42,20 @@ describe("--confine shell sandbox", () => {
 				{ cwd: root, env: { PATH: process.env.PATH ?? "" } },
 			);
 			expect(loaded.stdout.toString()).toBe("loaded");
+			// The configuration flag the helpers rely on keeps Bun from running a root preload.
+			await Bun.write(path.join(root, "preload.ts"), "process.stdout.write('preloaded ');\n");
+			await Bun.write(path.join(root, "bunfig.toml"), 'preload = ["./preload.ts"]\n');
+			const main = "process.stdout.write('main')";
+			const configured = Bun.spawnSync([process.execPath, "--no-env-file", `--config=${os.devNull}`, "-e", main], {
+				cwd: root,
+				env: { PATH: process.env.PATH ?? "" },
+			});
+			expect(configured.stdout.toString()).toBe("main");
+			const unconfigured = Bun.spawnSync([process.execPath, "--no-env-file", "-e", main], {
+				cwd: root,
+				env: { PATH: process.env.PATH ?? "" },
+			});
+			expect(unconfigured.stdout.toString()).toBe("preloaded main");
 		} finally {
 			await fs.rm(root, { recursive: true, force: true });
 		}

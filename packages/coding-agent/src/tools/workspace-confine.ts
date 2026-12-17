@@ -302,19 +302,26 @@ export class WorkspaceConfinement {
 }
 
 /**
- * True when a root-relative path has a `.gjc` component. Compared without case, because
- * the default macOS volume resolves `.GJC` to the same directory.
+ * A path component as the default macOS volume compares names: canonically decomposed
+ * and case-folded, so `.GJC` names `.gjc`, and `bun\uFB01g.toml` (with the `fi`
+ * ligature) names `bunfig.toml`. Folding uppercase first expands ligatures and `ß`,
+ * which lowercasing alone leaves unchanged.
  */
+function foldedComponents(relative: string): string[] {
+	return relative.split(path.sep).map(component => component.normalize("NFD").toUpperCase().toLowerCase());
+}
+
+/** True when a root-relative path has a component the volume resolves to `.gjc`. */
 export function isGjcControlPath(relative: string): boolean {
-	return relative.split(path.sep).some(component => component.toLowerCase() === GJC_DIR);
+	return foldedComponents(relative).includes(GJC_DIR);
 }
 
 /** The Bun configuration file Bun reads from its working directory at startup. */
 export const BUN_CONFIG_FILE = "bunfig.toml";
 
-/** True when a root-relative path has a `bunfig.toml` component, compared without case as {@link isGjcControlPath}. */
+/** True when a root-relative path has a component the volume resolves to `bunfig.toml`, folded as {@link isGjcControlPath}. */
 export function isBunConfigPath(relative: string): boolean {
-	return relative.split(path.sep).some(component => component.toLowerCase() === BUN_CONFIG_FILE);
+	return foldedComponents(relative).includes(BUN_CONFIG_FILE);
 }
 
 /**

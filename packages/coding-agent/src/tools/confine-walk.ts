@@ -1,3 +1,4 @@
+import * as os from "node:os";
 import * as path from "node:path";
 import type {
 	AstFindOptions,
@@ -29,15 +30,21 @@ const STDERR_LIMIT = 8 * 1024;
 
 /**
  * The walk worker's command line. A source-run worker is a Bun program started from
- * the session root, and Bun would load a `.env` the confined model wrote there before
- * the worker applies its sandbox (it can name the natives addon to load, for one), so
- * the source entry is started with `--no-env-file`. The compiled binary never
- * autoloads `.env`.
+ * the session root, and Bun would load a `.env` or `bunfig.toml` the confined model
+ * wrote there (or a name the volume folds to one) before the worker applies its
+ * sandbox: the first can name the natives addon to load, the second preloads code. So
+ * the source entry is started with `--no-env-file` and gjc's own empty configuration.
+ * The compiled binary never autoloads either.
  */
 export function confineWalkWorkerArgv(): string[] {
 	return isCompiledBinary()
 		? [process.execPath, CONFINE_WALK_WORKER_ARG]
-		: [process.execPath, "--no-env-file", path.join(import.meta.dir, "confine-walk-worker-entry.ts")];
+		: [
+				process.execPath,
+				"--no-env-file",
+				`--config=${os.devNull}`,
+				path.join(import.meta.dir, "confine-walk-worker-entry.ts"),
+			];
 }
 
 function abortError(signal: AbortSignal): Error {

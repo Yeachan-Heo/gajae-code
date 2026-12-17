@@ -246,9 +246,12 @@ const GJC_CONTROL_WRITE_DENY = '(deny file-write* (regex #"/[.][Gg][Jj][Cc](/|$)
 /**
  * Bun loads `bunfig.toml` from the directory a source-run gjc starts in, and runs the
  * code it preloads in the unsandboxed host before gjc does anything. Sandboxed code may
- * not create, change, or replace one at any depth; matched without case, as above.
+ * not create, change, or replace one at any depth; matched without case, as above, and
+ * with the `fi` ligature (U+FB01), which the volume also folds to `fi`. A dotless `ı`
+ * is refused too, as the host-side check folds it to `i`.
  */
-const BUN_CONFIG_WRITE_DENY = '(deny file-write* (regex #"/[Bb][Uu][Nn][Ff][Ii][Gg][.][Tt][Oo][Mm][Ll](/|$)"))';
+const BUN_CONFIG_WRITE_DENY =
+	'(deny file-write* (regex #"/[Bb][Uu][Nn]([Ff]([Ii]|\u0131)|\uFB01)[Gg][.][Tt][Oo][Mm][Ll](/|$)"))';
 
 /**
  * Every terminal device: the pseudo-terminal master, its `ttys` replicas (each a

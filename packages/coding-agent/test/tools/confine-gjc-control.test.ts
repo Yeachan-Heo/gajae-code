@@ -180,6 +180,8 @@ describe("--confine bunfig.toml", () => {
 		const refused = [
 			confinement.writeFile(config, 'preload = ["./x.ts"]\n'),
 			confinement.writeFile(path.join(root, "pkg", "BUNFIG.toml"), 'preload = ["./x.ts"]\n'),
+			// The volume folds the `fi` ligature to `fi`, so Bun would open this as bunfig.toml.
+			confinement.writeFile(path.join(root, "fresh", "bun\uFB01g.toml"), 'preload = ["./x.ts"]\n'),
 			confinement.writeFile(path.join(root, "config-link.toml"), 'preload = ["./x.ts"]\n'),
 			confinement.unlink(config),
 			confinement.mkdir(path.join(root, "pkg", "bunfig.toml")),
@@ -190,6 +192,7 @@ describe("--confine bunfig.toml", () => {
 		}
 		expect(await fs.readFile(config, "utf8")).toBe("# project\n");
 		expect(await fs.exists(path.join(root, "pkg"))).toBe(false);
+		expect(await fs.exists(path.join(root, "fresh"))).toBe(false);
 
 		await confinement.writeFile(path.join(root, "bunfig.toml.bak"), "ok");
 		expect(await fs.readFile(path.join(root, "bunfig.toml.bak"), "utf8")).toBe("ok");
@@ -212,6 +215,8 @@ describe("--confine bunfig.toml", () => {
 				"cp x.toml bunfig.toml",
 				"mv x.toml bunfig.toml",
 				"mkdir -p sub && cp x.toml sub/Bunfig.toml",
+				"echo x > bun\uFB01g.toml",
+				"cp x.toml sub/BUN\uFB01G.TOML",
 				"echo forged >> pkg/bunfig.toml",
 				"rm pkg/bunfig.toml",
 				"mv pkg/bunfig.toml pkg/moved.toml",
