@@ -131,6 +131,8 @@ describe("broker session.resume with a host-supplied session store", () => {
 		expect(resumed).toMatchObject({ ok: true, result: { sessionId } });
 		// The saved messages still read back through the store after a real host opened it.
 		expect(storage.readTextSync(sessionPath)).toContain("vaulted hello");
+		// Stop the resumed host so Windows releases its handles on the workspace before cleanup.
+		expect((await broker.handleRequest("session.close", { sessionId }, "vault-resume-close")).ok).toBe(true);
 	}, 90_000);
 
 	it("persists a broker-created host session through the store and resumes it by id", async () => {
@@ -215,6 +217,7 @@ describe("broker session.resume with a host-supplied session store", () => {
 			expect(transcript).toContain(answer);
 		} finally {
 			await second.close();
+			expect((await broker.handleRequest("session.close", { sessionId }, "vault-reopened-close")).ok).toBe(true);
 		}
 	}, 180_000);
 
