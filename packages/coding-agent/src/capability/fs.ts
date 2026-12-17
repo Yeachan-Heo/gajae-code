@@ -242,6 +242,31 @@ async function openIsolatedFile(abs: string, options?: ReadFileOptions): Promise
 }
 
 /**
+ * Open `abs` and read it as a regular file, or return `null`. `O_NONBLOCK` makes the
+ * open itself return immediately for a FIFO instead of blocking a worker thread until
+ * a writer appears (a planted FIFO at a discovery candidate path is otherwise an
+ * unbounded hang), and the post-open `fstat` then rejects anything that is not a
+ * regular file before any `read()` is attempted, so a FIFO is never read from. No
+ * `O_NOFOLLOW`: this path (unlike the isolated-home path above) intentionally still
+ * follows a leaf symlink, matching the existing unconstrained-read contract; a
+ * symlinked FIFO is caught the same way, by the `fstat` after open.
+ */
+async function readRegularFile(abs: string): Promise<string | null> {
+	let handle: fsPromises.FileHandle | undefined;
+	try {
+		const flags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0);
+		handle = await fs.promises.open(abs, flags);
+		const stat = await handle.stat();
+		if (!stat.isFile()) return null;
+		return await handle.readFile({ encoding: "utf8" });
+	} catch {
+		return null;
+	} finally {
+		await handle?.close().catch(() => {});
+	}
+}
+
+/**
  * A lexical path outside the boundary keeps the historical ancestor read.
  * A path inside the boundary must still be inside after realpath, so a
  * repository symlink cannot be opened as its external target.
@@ -283,14 +308,9 @@ export async function readFile(filePath: string, options?: ReadFileOptions): Pro
 			if (useCache) contentCache.set(abs, null);
 			return null;
 		}
-		try {
-			const content = await Bun.file(readable).text();
-			if (useCache) contentCache.set(abs, content);
-			return content;
-		} catch {
-			if (useCache) contentCache.set(abs, null);
-			return null;
-		}
+		const content = await readRegularFile(readable);
+		if (useCache) contentCache.set(abs, content);
+		return content;
 	}
 
 	const opened = await openIsolatedFile(abs, options);
