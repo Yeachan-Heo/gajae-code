@@ -448,7 +448,7 @@ describe("SessionManager disk-full recovery", () => {
 		}
 	});
 
-	it("keeps an open plain writer bound to the transcript after another manager repairs it", async () => {
+	it("rejects an open plain writer after another manager repairs the transcript", async () => {
 		const creator = await fileSession();
 		const sessionFile = await onDisk(creator);
 		await creator.close();
@@ -483,11 +483,18 @@ describe("SessionManager disk-full recovery", () => {
 				await manager.flush();
 				expect(await persistedContents(sessionFile)).toEqual(["before", "from-other", "after-free"]);
 
-				// Repair rewrote the existing inode, so the other manager's open descriptor still
-				// names the canonical transcript and its append remains visible.
-				other.appendMessage({ role: "user", content: "late-other", timestamp: 5 });
-				await other.flush();
-				expect(await persistedContents(sessionFile)).toEqual(["before", "from-other", "after-free", "late-other"]);
+				// Repair replaced the transcript by atomic publication, so the other manager's
+				// open descriptor no longer names the canonical transcript and its append is
+				// refused instead of disappearing into a detached inode.
+				let staleFailure: unknown;
+				try {
+					other.appendMessage({ role: "user", content: "late-other", timestamp: 5 });
+					await other.flush();
+				} catch (error) {
+					staleFailure = error;
+				}
+				expect(String(staleFailure)).toContain("session_transcript_descriptor_stale");
+				expect(await persistedContents(sessionFile)).toEqual(["before", "from-other", "after-free"]);
 			} finally {
 				await manager.close().catch(() => {});
 			}
@@ -496,34 +503,68 @@ describe("SessionManager disk-full recovery", () => {
 		}
 	});
 
-	it("keeps a base-version open writer's append in the canonical transcript after repair", async () => {
-		const creator = await fileSession();
-		const sessionFile = await onDisk(creator);
-		await creator.close();
-		const manager = await SessionManager.open(
-			sessionFile,
-			path.dirname(sessionFile),
-			undefined,
-			"copy-retain",
-			"off",
-			"exempt",
-		);
-		// A base-version writer has no stale-descriptor check; it simply appends through its
-		// already-open descriptor, as this raw append-only descriptor does.
-		const legacyFd = fs.openSync(sessionFile, fs.constants.O_WRONLY | fs.constants.O_APPEND);
+	it("publishes a plain disk-full repair atomically without mutating the canonical transcript while staging", async () => {
+		const manager = await fileSession();
+		const sessionFile = await onDisk(manager);
+		const writeSpy = tearLineOnFullDisk("while-full");
+		expect(() => manager.appendMessage({ role: "user", content: "while-full", timestamp: 2 })).toThrow("ENOSPC");
+		writeSpy.mockRestore();
+		const tornBytes = await Bun.file(sessionFile).text();
+		const originalIno = fs.statSync(sessionFile, { bigint: true }).ino;
+		const realFsyncSync = fs.fsyncSync;
+		let sawStagingSync = false;
+		const fsyncSpy = vi.spyOn(fs, "fsyncSync").mockImplementation((fd: number) => {
+			const stat = fs.fstatSync(fd, { bigint: true });
+			if (stat.isFile() && stat.ino !== originalIno) {
+				sawStagingSync = true;
+				// The canonical transcript stays byte-for-byte unchanged until publication.
+				expect(fs.readFileSync(sessionFile, "utf8")).toBe(tornBytes);
+			}
+			return realFsyncSync(fd);
+		});
 		try {
-			const writeSpy = tearLineOnFullDisk("while-full");
-			expect(() => manager.appendMessage({ role: "user", content: "while-full", timestamp: 2 })).toThrow("ENOSPC");
-			writeSpy.mockRestore();
-
 			manager.appendMessage({ role: "user", content: "after-free", timestamp: 3 });
 			await manager.flush();
+			expect(sawStagingSync).toBe(true);
+			expect(fs.statSync(sessionFile, { bigint: true }).ino).not.toBe(originalIno);
 			expect(await persistedContents(sessionFile)).toEqual(["before", "after-free"]);
-
-			fs.writeSync(legacyFd, rawMessageRecord("late-legacy", 4));
-			expect(await persistedContents(sessionFile)).toEqual(["before", "after-free", "late-legacy"]);
 		} finally {
-			fs.closeSync(legacyFd);
+			fsyncSpy.mockRestore();
+			await manager.close().catch(() => {});
+		}
+	});
+
+	it("keeps the canonical transcript intact when plain repair staging runs out of space", async () => {
+		const manager = await fileSession();
+		const sessionFile = await onDisk(manager);
+		const writeSpy = tearLineOnFullDisk("while-full");
+		expect(() => manager.appendMessage({ role: "user", content: "while-full", timestamp: 2 })).toThrow("ENOSPC");
+		writeSpy.mockRestore();
+		const tornBytes = await Bun.file(sessionFile).text();
+		const sessionIno = fs.statSync(sessionFile, { bigint: true }).ino;
+		const realWriteSync = fs.writeSync;
+		const repairWriteSpy = vi.spyOn(fs, "writeSync").mockImplementation(((
+			fd: number,
+			buffer: string | NodeJS.ArrayBufferView,
+			...rest: unknown[]
+		) => {
+			const bytes =
+				typeof buffer === "string"
+					? Buffer.from(buffer)
+					: Buffer.from(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+			if (fs.fstatSync(fd, { bigint: true }).ino !== sessionIno && bytes.includes("before"))
+				throw diskFullError("ENOSPC");
+			return (realWriteSync as (...args: unknown[]) => number)(fd, buffer, ...rest);
+		}) as typeof fs.writeSync);
+		try {
+			await expect(manager.rewriteEntries()).rejects.toThrow("ENOSPC");
+			repairWriteSpy.mockRestore();
+			expect(await Bun.file(sessionFile).text()).toBe(tornBytes);
+
+			await manager.rewriteEntries();
+			expect(await persistedContents(sessionFile)).toEqual(["before"]);
+		} finally {
+			repairWriteSpy.mockRestore();
 			await manager.close().catch(() => {});
 		}
 	});
@@ -737,6 +778,38 @@ describe("SessionManager disk-full recovery", () => {
 			expect(manager.getLatchedPersistenceFailure()).toBeUndefined();
 		} finally {
 			await manager.close();
+		}
+	});
+
+	it("keeps the canonical transcript intact when plain repair publication fails", async () => {
+		const manager = await fileSession();
+		const sessionFile = await onDisk(manager);
+		const writeSpy = tearLineOnFullDisk("while-full");
+		expect(() => manager.appendMessage({ role: "user", content: "while-full", timestamp: 2 })).toThrow("ENOSPC");
+		writeSpy.mockRestore();
+		const tornBytes = await Bun.file(sessionFile).text();
+		const realReplace = FileSessionStorage.prototype.replaceExactSync;
+		let failReplace = true;
+		const replaceSpy = vi.spyOn(FileSessionStorage.prototype, "replaceExactSync").mockImplementation(function (
+			this: FileSessionStorage,
+			...args: Parameters<FileSessionStorage["replaceExactSync"]>
+		) {
+			if (failReplace) {
+				failReplace = false;
+				throw diskFullError("ENOSPC");
+			}
+			return realReplace.call(this, ...args);
+		});
+		try {
+			await expect(manager.rewriteEntries()).rejects.toThrow("ENOSPC");
+			expect(await Bun.file(sessionFile).text()).toBe(tornBytes);
+
+			replaceSpy.mockRestore();
+			await manager.rewriteEntries();
+			expect(await persistedContents(sessionFile)).toEqual(["before"]);
+		} finally {
+			replaceSpy.mockRestore();
+			await manager.close().catch(() => {});
 		}
 	});
 

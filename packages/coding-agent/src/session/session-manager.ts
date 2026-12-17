@@ -18163,19 +18163,19 @@ export class SessionManager {
 					writer.fsyncSync();
 					writer.closeSync();
 					if (repairLock?.expectation) {
-						// A plain repair rewrites the existing inode instead of replacing the pathname:
-						// writers that already hold that descriptor (including an older build without the
-						// stale-descriptor check) keep appending to the canonical transcript. The
-						// rewrite is conditional on the exact predecessor bytes after staging, so a
-						// writer in another lock namespace is never overwritten.
-						if (!this.#storage.replacePreservingIdentitySync)
+						// Publish the complete repaired transcript atomically only while the canonical
+						// file still matches the exact predecessor the failed write left. The canonical
+						// transcript is never truncated before the replacement is durable, so an
+						// interruption or write failure cannot destroy it, and an append from a writer
+						// outside this lock namespace changes the destination identity and is refused.
+						if (!this.#storage.replaceExactSync)
 							throw new SessionTranscriptRepairUnavailableError(sessionFile, "identity_unavailable");
-						if (!this.#storage.replacePreservingIdentitySync(tempPath, sessionFile, repairLock.expectation))
+						if (!this.#storage.replaceExactSync(tempPath, sessionFile, repairLock.expectation))
 							throw new SessionTranscriptChangedError(sessionFile);
 						try {
 							this.#storage.unlinkSync(tempPath);
 						} catch {
-							// A leftover staging name is inert; the repair already committed in place.
+							// The native exact replacement already retired the staging name.
 						}
 						tempConsumed = true;
 					} else {

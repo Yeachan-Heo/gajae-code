@@ -502,16 +502,6 @@ export interface SessionStorage extends SessionStorageReader {
 		destinationPath: string,
 		expected: SessionStorageExactReplacementExpectation,
 	): boolean;
-	/**
-	 * Rewrite an existing destination's bytes in place, preserving its inode, only while it
-	 * still has the expected exact identity and bytes. Writers that already hold a descriptor
-	 * to the destination therefore keep appending to the canonical transcript.
-	 */
-	replacePreservingIdentitySync?(
-		sourcePath: string,
-		destinationPath: string,
-		expected: SessionStorageExactReplacementExpectation,
-	): boolean;
 	unlink(path: string): Promise<void>;
 	unlinkSync(path: string): void;
 	deleteSessionWithArtifacts(sessionPath: string): Promise<void>;
@@ -2459,106 +2449,6 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		}
 	}
 
-	replacePreservingIdentitySync(
-		sourcePath: string,
-		destinationPath: string,
-		expected: SessionStorageExactReplacementExpectation,
-	): boolean {
-		let destinationFd: number | undefined;
-		let sourceFd: number | undefined;
-		try {
-			destinationFd = fs.openSync(destinationPath, fs.constants.O_RDWR | (fs.constants.O_NOFOLLOW ?? 0));
-			const opened = fs.fstatSync(destinationFd, { bigint: true });
-			if (
-				!opened.isFile() ||
-				opened.dev !== expected.stat.dev ||
-				opened.ino !== expected.stat.ino ||
-				opened.nlink !== (expected.stat.nlink ?? 1n) ||
-				opened.size !== BigInt(expected.stat.size) ||
-				opened.mtimeNs !== expected.stat.mtimeNs ||
-				opened.ctimeNs !== expected.stat.ctimeNs
-			)
-				return false;
-			const named = fs.lstatSync(destinationPath, { bigint: true });
-			if (
-				!named.isFile() ||
-				named.dev !== opened.dev ||
-				named.ino !== opened.ino ||
-				named.size !== opened.size ||
-				named.mtimeNs !== opened.mtimeNs ||
-				named.ctimeNs !== opened.ctimeNs
-			)
-				return false;
-			const hash = createHash("sha256");
-			const chunk = Buffer.allocUnsafe(STAGED_WRITER_COPY_CHUNK_BYTES);
-			const expectedSize = Number(opened.size);
-			for (let offset = 0; offset < expectedSize; ) {
-				const count = fs.readSync(
-					destinationFd,
-					chunk,
-					0,
-					Math.min(chunk.byteLength, expectedSize - offset),
-					offset,
-				);
-				if (count === 0) return false;
-				hash.update(chunk.subarray(0, count));
-				offset += count;
-			}
-			if (hash.digest("hex") !== expected.sha256) return false;
-			const rechecked = fs.fstatSync(destinationFd, { bigint: true });
-			if (
-				rechecked.dev !== opened.dev ||
-				rechecked.ino !== opened.ino ||
-				rechecked.nlink !== opened.nlink ||
-				rechecked.size !== opened.size ||
-				rechecked.mtimeNs !== opened.mtimeNs ||
-				rechecked.ctimeNs !== opened.ctimeNs
-			)
-				return false;
-			sourceFd = fs.openSync(sourcePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
-			const sourceBefore = fs.fstatSync(sourceFd, { bigint: true });
-			if (!sourceBefore.isFile()) return false;
-			const namedAgain = fs.lstatSync(destinationPath, { bigint: true });
-			if (
-				!namedAgain.isFile() ||
-				namedAgain.dev !== opened.dev ||
-				namedAgain.ino !== opened.ino ||
-				namedAgain.size !== opened.size ||
-				namedAgain.mtimeNs !== opened.mtimeNs ||
-				namedAgain.ctimeNs !== opened.ctimeNs
-			)
-				return false;
-			secureOwnerOnlyFileDescriptor(destinationPath, destinationFd, "verify", undefined);
-			fs.ftruncateSync(destinationFd, 0);
-			let position = 0;
-			for (;;) {
-				const count = fs.readSync(sourceFd, chunk, 0, chunk.byteLength, position);
-				if (count === 0) break;
-				let written = 0;
-				while (written < count) {
-					const writeCount = fs.writeSync(destinationFd, chunk, written, count - written, position + written);
-					if (writeCount === 0) throw new Error("Short write");
-					written += writeCount;
-				}
-				position += count;
-			}
-			const sourceAfter = fs.fstatSync(sourceFd, { bigint: true });
-			if (
-				sourceAfter.dev !== sourceBefore.dev ||
-				sourceAfter.ino !== sourceBefore.ino ||
-				sourceAfter.nlink !== sourceBefore.nlink ||
-				sourceAfter.size !== sourceBefore.size ||
-				sourceAfter.mtimeNs !== sourceBefore.mtimeNs
-			)
-				throw new Error("staged_repair_source_changed");
-			fs.fsyncSync(destinationFd);
-			return true;
-		} finally {
-			if (sourceFd !== undefined) fs.closeSync(sourceFd);
-			if (destinationFd !== undefined) fs.closeSync(destinationFd);
-		}
-	}
-
 	replaceExactSync(
 		sourcePath: string,
 		destinationPath: string,
@@ -4114,24 +4004,6 @@ export class MemorySessionStorage implements SessionStorage {
 		if (createHash("sha256").update(destination.content).digest("hex") !== expected.sha256) return false;
 		this.#files.set(destinationPath, source);
 		this.#files.delete(sourcePath);
-		return true;
-	}
-
-	replacePreservingIdentitySync(
-		sourcePath: string,
-		destinationPath: string,
-		expected: SessionStorageExactReplacementExpectation,
-	): boolean {
-		const source = this.#files.get(sourcePath);
-		const destination = this.#files.get(destinationPath);
-		if (!source || !destination) return false;
-		if (!sameDescriptorIdentity(this.#statFor(destination), expected.stat)) return false;
-		if (createHash("sha256").update(destination.content).digest("hex") !== expected.sha256) return false;
-		this.#files.set(destinationPath, {
-			content: Buffer.from(source.content),
-			mtimeMs: Date.now(),
-			ino: destination.ino,
-		});
 		return true;
 	}
 
