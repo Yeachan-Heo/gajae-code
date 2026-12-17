@@ -16,6 +16,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import * as path from "node:path";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@gajae-code/agent-core";
 import type { RawArgumentValidationResult } from "@gajae-code/ai/types";
 import { validateToolArguments } from "@gajae-code/ai/utils/validation";
@@ -194,12 +195,141 @@ function nonEmptyCustomInput(value: string | undefined): string | undefined {
 	return value !== undefined && value.trim().length > 0 ? value : undefined;
 }
 
-function deepInterviewExecutionTarget(selectedOptions: readonly string[]): "ultragoal" | undefined {
-	if (selectedOptions.length !== 1) return undefined;
-	const normalized = selectedOptions[0]
-		?.trim()
+function normalizedOptionLabel(label: string): string {
+	return label
+		.trim()
 		.replace(/\s*\(Recommended\)\s*$/i, "")
+		.trim()
 		.toLowerCase();
+}
+
+/**
+ * Generate a compact artifact identifier that fits within downstream workflow-gate
+ * option label bounds (256 bytes). Uses run-id directory + basename to identify
+ * the artifact clearly, with middle-ellipsis truncation if needed to stay under 256 bytes.
+ */
+function compactArtifactIdentifier(artifactPath: string, runId?: string | null): string {
+	const basename = path.basename(artifactPath);
+	// If we have a run-id, prefer showing run-id/basename for better identification
+	if (runId && typeof runId === "string" && runId.trim()) {
+		const compact = `${runId}/${basename}`;
+		const maxBytes = 256;
+		const bytes = Buffer.byteLength(compact, "utf8");
+		if (bytes <= maxBytes) return compact;
+		// Truncate with middle ellipsis to fit in 256 bytes
+		const maxId = Math.max(1, Math.floor((maxBytes - 10) / 2));
+		const truncatedId = truncateWithMiddleEllipsis(runId, maxId);
+		return `${truncatedId}/${basename}`;
+	}
+	return basename;
+}
+
+/**
+ * Truncate a string to fit within a byte limit using middle-ellipsis (...)
+ * to preserve both prefix and suffix for path identification.
+ */
+function truncateWithMiddleEllipsis(str: string, maxBytes: number): string {
+	const bytes = Buffer.byteLength(str, "utf8");
+	if (bytes <= maxBytes) return str;
+	const ellipsis = "...";
+	const ellipsisBytes = Buffer.byteLength(ellipsis, "utf8");
+	const availableBytes = maxBytes - ellipsisBytes;
+	const prefixBytes = Math.ceil(availableBytes / 2);
+	const suffixBytes = availableBytes - prefixBytes;
+	let prefix = "";
+	let prefixByteLength = 0;
+	for (const char of str) {
+		const charBytes = Buffer.byteLength(char, "utf8");
+		if (prefixByteLength + charBytes > prefixBytes) break;
+		prefix += char;
+		prefixByteLength += charBytes;
+	}
+	let suffix = "";
+	let suffixByteLength = 0;
+	for (let i = str.length - 1; i >= 0; i--) {
+		const char = str[i];
+		const charBytes = Buffer.byteLength(char, "utf8");
+		if (suffixByteLength + charBytes > suffixBytes) break;
+		suffix = char + suffix;
+		suffixByteLength += charBytes;
+	}
+	return `${prefix}${ellipsis}${suffix}`;
+}
+
+/**
+ * Runtime-owned text for the option carrying `is_approval_option`. The model
+ * chooses which option grants execution, but the user always reads this fixed
+ * statement of the effect and the exact artifact it executes.
+ *
+ * Uses a compact artifact identifier to stay within downstream workflow-gate
+ * option label bounds (256 bytes maximum). The full artifact path is displayed
+ * separately in the question text.
+ */
+export function executionApprovalOptionLabel(
+	stage: "ralplan" | "deep-interview",
+	presentation: Pick<ExecutionApprovalPresentation, "artifact_path" | "run_id" | "state_path" | "state_revision">,
+	_languageInstruction?: string,
+): string {
+	const artifact = stage === "ralplan" ? "final plan" : "spec";
+	const compactId = compactArtifactIdentifier(presentation.artifact_path, presentation.run_id);
+	return `Approve: start ultragoal execution of the ${artifact} (${compactId})`;
+}
+
+/**
+ * Replaces the marked option's label with the runtime-owned approval text.
+ * Selections reach the runtime as labels, so every option label on a marked
+ * gate must stay distinct after the selector's own normalization; otherwise an
+ * unmarked choice could be read back as the approval choice.
+ */
+export function withExecutionApprovalOptionLabel<T extends { label: string; is_approval_option?: boolean }>(
+	options: readonly T[],
+	stage: "ralplan" | "deep-interview",
+	presentation:
+		| Pick<ExecutionApprovalPresentation, "artifact_path" | "run_id" | "state_path" | "state_revision">
+		| undefined,
+	_languageInstruction?: string,
+): T[] {
+	if (!options.some(option => option.is_approval_option === true)) return [...options];
+	if (!presentation)
+		throw new ToolAbortError("Execution approval publication could not be authenticated before consent");
+	const approvalLabel = executionApprovalOptionLabel(stage, presentation);
+	const labeled = options.map(option =>
+		option.is_approval_option === true ? { ...option, label: approvalLabel } : option,
+	);
+	assertDistinctApprovalOptionLabels(labeled.map(option => option.label));
+	return labeled;
+}
+
+function assertDistinctApprovalOptionLabels(labels: readonly string[]): void {
+	const seen = new Set<string>();
+	for (const label of labels) {
+		const normalized = normalizedOptionLabel(label);
+		if (seen.has(normalized))
+			throw new ToolError(
+				"Invalid approval gate: option labels must be distinct from each other and from the runtime approval option",
+			);
+		seen.add(normalized);
+	}
+}
+
+function approvalStageOf(q: { workflowGate?: { stage: string } }): "ralplan" | "deep-interview" {
+	return q.workflowGate?.stage === "ralplan" ? "ralplan" : "deep-interview";
+}
+
+function deepInterviewExecutionTarget(
+	selectedOptions: readonly string[],
+	options: readonly { label: string; is_approval_option?: boolean }[],
+	stage: "ralplan" | "deep-interview",
+	presentation: ExecutionApprovalPresentation | undefined,
+): "ultragoal" | undefined {
+	if (selectedOptions.length !== 1) return undefined;
+	// On a marked gate only the runtime-labelled option grants execution; the
+	// labels are distinct, so the label identifies exactly that option.
+	if (options.some(option => option.is_approval_option === true))
+		return presentation && selectedOptions[0] === executionApprovalOptionLabel(stage, presentation)
+			? "ultragoal"
+			: undefined;
+	const normalized = normalizedOptionLabel(selectedOptions[0] ?? "");
 	return normalized === "approve execution via ultragoal" ||
 		/^execute with ultragoal(?: \(only when spec is already implementation-ready and really simple\))?$/.test(
 			normalized ?? "",
@@ -762,9 +892,13 @@ async function askSingleQuestion(
 				// If input was dismissed (undefined), keep prior selectedOptions/customInput intact
 			}
 		} else {
+			// Prefer the exact displayed label so an option whose own text ends with
+			// the recommended suffix is not rewritten into a different option.
+			const exactDisplayIndex = displayLabels.indexOf(choice);
 			const stripped = stripRecommendedSuffix(choice);
-			if (optionLabels.includes(stripped)) {
-				selectedOptions = [stripped];
+			const optionIndex = exactDisplayIndex >= 0 ? exactDisplayIndex : optionLabels.indexOf(stripped);
+			if (optionIndex >= 0) {
+				selectedOptions = [optionLabels[optionIndex]!];
 				customInput = undefined;
 			} else {
 				// A remote answer (e.g. a typed Telegram reply) that is not one of the
@@ -930,7 +1064,12 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 		const deepInterviewExecution = q.workflowGate?.stage === "deep-interview" && q.workflowGate.kind === "execution";
 		const ralplanApproval = q.workflowGate?.stage === "ralplan" && q.workflowGate.kind === "approval";
 		if (!deepInterviewExecution && !ralplanApproval) return;
-		const target = deepInterviewExecutionTarget(selectedOptions);
+		const target = deepInterviewExecutionTarget(
+			selectedOptions,
+			q.options,
+			ralplanApproval ? "ralplan" : "deep-interview",
+			executionPresentation,
+		);
 		const sessionId = this.session.getSessionId?.();
 		if (!target || customInput !== undefined) {
 			if (sessionId) {
@@ -1583,7 +1722,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 				emptyCustomAttempt?: number;
 			},
 		) => {
-			const rawOptionLabels = q.options.map(o => o.label);
+			let rawOptionLabels = q.options.map(o => o.label);
 			const recommended = validRecommendedIndex(q.recommended, rawOptionLabels.length);
 			const questionIndex = params.questions.indexOf(q);
 			logicalQuestionId = logicalQuestionIds[questionIndex];
@@ -1612,10 +1751,14 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 			const emitWorkflowGate = async (executionPresentation: ExecutionApprovalPresentation | undefined) => {
 				if (!gateEmitter) throw new ToolError("Workflow gate emitter is unavailable");
 				activeAskRoute = "workflow_gate";
+				const gateOptions = isExecutionApprovalQuestion
+					? withExecutionApprovalOptionLabel(q.options, approvalStageOf(q), executionPresentation)
+					: q.options;
+				rawOptionLabels = gateOptions.map(o => o.label);
 				const gateQuestion: AskGateQuestion = {
 					id: q.id,
 					question: q.question,
-					options: q.options,
+					options: gateOptions,
 					multi: q.multi,
 					recommended,
 					deepInterview: q.deepInterview,
@@ -1691,6 +1834,12 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 					if (signal?.aborted) throw new ToolAbortError("Ask input was cancelled");
 					return await emitWorkflowGate(executionPresentation);
 				}
+				if (isExecutionApprovalQuestion)
+					rawOptionLabels = withExecutionApprovalOptionLabel(
+						q.options,
+						approvalStageOf(q),
+						executionPresentation,
+					).map(o => o.label);
 				const executionGateId: string | undefined = isExecutionApprovalQuestion
 					? `interactive-${randomUUID()}`
 					: undefined;
@@ -1709,11 +1858,21 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 				const otherOptionLabel = shouldNumberOptions
 					? formatNumberedOptionLabel(OTHER_OPTION, optionLabels.length)
 					: OTHER_OPTION;
+				if (isExecutionApprovalQuestion)
+					assertDistinctApprovalOptionLabels([
+						...optionLabels,
+						otherOptionLabel,
+						...(clarificationOptionLabel ? [clarificationOptionLabel] : []),
+					]);
 				const remoteSelectorOptions = [
 					...optionLabels,
 					otherOptionLabel,
 					...(clarificationOptionLabel ? [clarificationOptionLabel] : []),
 				];
+				const rawOptionByNumberedLabel =
+					shouldNumberOptions && isExecutionApprovalQuestion
+						? new Map(optionLabels.map((label, index) => [label, rawOptionLabels[index]!] as const))
+						: undefined;
 				const initialSelection =
 					shouldNumberOptions && options?.previous
 						? {
@@ -1796,6 +1955,8 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 				});
 				const selectedOptions = shouldNumberOptions
 					? displaySelectedOptions.map(selected => {
+							const rawOption = rawOptionByNumberedLabel?.get(selected);
+							if (rawOption !== undefined) return rawOption;
 							const displayIndex = optionLabels.indexOf(selected);
 							return displayIndex >= 0 ? (rawOptionLabels[displayIndex] ?? selected) : selected;
 						})
