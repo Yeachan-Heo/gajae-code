@@ -94,6 +94,7 @@ import {
 } from "../sdk/startup-capability";
 import { runSdkServe, SdkServeError } from "../sdk/transport/serve-cli";
 import { type AgentSession, isSessionDisposalIncompleteError } from "../session/agent-session";
+import { loadHostSessionStorage } from "../session/host-session-storage";
 import { type CapturedSessionTranscriptSnapshot, SessionManager } from "../session/session-manager";
 import { setSessionOwnerSurface } from "../session/session-ownership";
 import { sessionOwnershipModeFor } from "../session/session-ownership-mode";
@@ -513,13 +514,41 @@ export async function openLifecycleSessionManager(
 		) {
 			throw new Error(`Ephemeral sessions cannot be created via ${request.operation} operations.`);
 		}
+		const hostStorage = await loadHostSessionStorage();
 		if (request.operation === "session.create") {
 			if (request.ephemeral === true) {
 				// Ephemeral sessions keep transcripts in memory only
 				sessionManager = SessionManager.inMemory(cwd);
+			} else if (hostStorage) {
+				sessionManager = SessionManager.create(
+					cwd,
+					SessionManager.explicitDestination(path.join(agentDir, "sessions")),
+					hostStorage,
+					ownership,
+				);
 			} else {
 				sessionManager = await createSessionManager(parsed, cwd, lifecycleSettings, ownership.surface);
 			}
+		} else if (hostStorage) {
+			// The host-owned store is not a managed directory on disk, so the filesystem inventory
+			// and native capture do not apply: the store itself is the authority for the transcript.
+			if (request.operation !== "session.resume")
+				throw new Error("A host-supplied session store supports create and resume, not fork.");
+			const source = lifecycleTranscriptSource(request, cwd);
+			const inspected = await SessionManager.inspectSessionTailReadOnly(source.path, hostStorage);
+			if (inspected.kind === "error" || inspected.identity.sessionId !== source.id)
+				throw new Error("The host-supplied session store has no resumable transcript for this session.");
+			const opened = await SessionManager.openExistingStrict(
+				inspected.identity,
+				SessionManager.explicitDestination(path.join(agentDir, "sessions")),
+				hostStorage,
+				migrationPolicy,
+				lifecycleSettings.get("sessionMemory.mode"),
+				ownership,
+			);
+			if (opened.kind === "error")
+				throw new Error("The host-supplied session store changed while the session host opened it.");
+			sessionManager = opened.manager;
 		} else {
 			const snapshot = await captureLifecycleTranscript(request, cwd, agentDir, migrationPolicy);
 			if (request.operation === "session.resume") {
