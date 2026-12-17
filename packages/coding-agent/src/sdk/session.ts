@@ -7227,9 +7227,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		}
 		await wireInheritedMcpToolSync();
 
-		// Constructor-time workflow-gate tool restoration is deferred by one
-		// microtask (the ToolSession closure needs `session` assigned). Await it
-		// so a resumed canonical workflow session returns with `ask` resident.
+		// A writable resume must finish checking for restart cleanup before the
+		// caller observes the restored history and workflow tools.
 		await session.workflowGateToolRestoration;
 		let startDeferredMcpConfig: (() => Promise<DeferredMcpConfigStartupResult>) | undefined;
 		if (deferredExactMcpConfig || deferredConventionalMcp) {
