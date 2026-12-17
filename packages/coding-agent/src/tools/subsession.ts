@@ -63,6 +63,7 @@ const errorMessages = {
 	closed: "The parent or child is closed for this operation.",
 	unavailable: "The subsession service or operation is unavailable; completion is not confirmed.",
 	aborted: "The subsession operation was aborted.",
+	uncertain: "The subsession operation outcome is uncertain; retry the same request to reconcile.",
 } as const;
 
 /** Reconstruct local errors without trusting backend or persisted receipt messages. */

@@ -13,7 +13,7 @@ import type { BrokerConnectionIdentity, ParentConnectionLease } from "../src/sdk
 import { processIncarnation } from "../src/sdk/broker/process-incarnation";
 import type { IndexedSession } from "../src/sdk/broker/session-index";
 import { HOSTED_CHILDREN_PER_ROOT, SpawnAuthorityStore } from "../src/sdk/broker/spawn-authority";
-import { SdkClient } from "../src/sdk/client/client";
+import { SdkClient, SdkClientError } from "../src/sdk/client/client";
 import { SessionSdkHost } from "../src/sdk/host/host";
 import type { SessionSdkTransport } from "../src/sdk/host/session-runtime";
 import type { SdkFrame } from "../src/sdk/host/types";
@@ -571,6 +571,125 @@ describe("connection-owned parent spawn admission", () => {
 			// Losing observation never removes the owner's exact scoped cleanup capability.
 			expect(await child.close()).toBe("closed");
 		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("reconciles an uncertain parent spawn by exact request key and closes the child", async () => {
+		const f = await fixture();
+		try {
+			f.setSeedUncertain();
+			await expect(f.spawn("uncertain-reconcile")).rejects.toMatchObject({ code: "terminal_uncertain" });
+			const uncertain = await f.store();
+			expect(uncertain.claims()[0]?.state).toBe("uncertain");
+			expect(f.counts.closes).toBe(0);
+			expect(
+				await f.owner.global(
+					"subsession.spawn.reconcile",
+					{ cwd: f.cwd },
+					{ idempotencyKey: "uncertain-reconcile" },
+				),
+			).toMatchObject({ ok: true, result: { status: "closed" } });
+			expect(f.counts.closes).toBe(1);
+			const reconciled = await f.store();
+			expect(reconciled.claims()[0]?.state).toBe("closed");
+			expect(reconciled.listAuthorities()[0]?.closeState).toBe("closed");
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("reconciles an accepted parent spawn by cancelling the exact seed and retrying uncertain close", async () => {
+		const f = await fixture();
+		try {
+			await f.spawn("accepted-reconcile");
+			f.setCloseReleases(false);
+			expect(
+				await f.owner.global(
+					"subsession.spawn.reconcile",
+					{ cwd: f.cwd },
+					{ idempotencyKey: "accepted-reconcile" },
+				),
+			).toMatchObject({ ok: true, result: { status: "uncertain" } });
+			expect(f.seedAborts).toContain("seed-command:seed-turn");
+			f.setCloseReleases(true);
+			expect(
+				await f.owner.global(
+					"subsession.spawn.reconcile",
+					{ cwd: f.cwd },
+					{ idempotencyKey: "accepted-reconcile" },
+				),
+			).toMatchObject({ ok: true, result: { status: "closed" } });
+			expect(f.counts.closes).toBe(2);
+			expect((await f.store()).claims()[0]?.state).toBe("closed");
+		} finally {
+			f.setCloseReleases(true);
+			await f.dispose();
+		}
+	});
+
+	it("reconciles an uncertain same-key retry through the Router authority and refuses another parent", async () => {
+		const f = await fixture("supported", true);
+		const authority = new RouterSubsessionParentAuthority(f.parentConnection, f.router, f.cwd);
+		try {
+			f.setSeedUncertain();
+			await expect(authority.spawn({ requestKey: "router-retry-reconcile", prompt: "start" })).rejects.toMatchObject(
+				{
+					code: "unavailable",
+					message: expect.stringContaining("reconciled and closed"),
+				},
+			);
+			expect(f.counts.closes).toBe(1);
+			expect((await f.store()).claims()[0]?.state).toBe("closed");
+			const stranger = await f.client();
+			await expect(
+				stranger.global("subsession.spawn.reconcile", { cwd: f.cwd }, { idempotencyKey: "router-retry-reconcile" }),
+			).rejects.toMatchObject({ code: "not_owned" });
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("reconciles a post-send abort through the Router authority without claiming nothing was dispatched", async () => {
+		const f = await fixture("supported", true);
+		const service = new SubsessionService(
+			new RouterSubsessionParentAuthority(f.parentConnection, f.router, f.cwd),
+			f.parentConnection,
+			{ allowPersistedChildren: true },
+		);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		f.setBeforeSeedResult(async () => {
+			entered.resolve();
+			await release.promise;
+		});
+		const original = f.parentConnection.spawn.bind(f.parentConnection);
+		let real: Promise<unknown> | undefined;
+		const spawn = spyOn(f.parentConnection, "spawn").mockImplementationOnce(async (input, key, timeout, signal) => {
+			real = original(input, key, timeout, signal);
+			await entered.promise;
+			throw new SdkClientError("uncertain_after_send", "simulated lost reply", {
+				operation: "subsession.spawn",
+				idempotencyKey: key,
+			});
+		});
+		try {
+			const controller = new AbortController();
+			const pending = service.spawn({ requestKey: "router-abort-reconcile", prompt: "start" }, controller.signal);
+			await entered.promise;
+			controller.abort();
+			release.resolve();
+			await expect(pending).rejects.toMatchObject({
+				code: "aborted",
+				message: expect.stringContaining("reconciled and closed"),
+			});
+			await real;
+			expect(f.counts.closes).toBe(1);
+			expect((await f.store()).claims()[0]?.state).toBe("closed");
+		} finally {
+			release.resolve();
+			spawn.mockRestore();
+			await service.dispose();
 			await f.dispose();
 		}
 	});
