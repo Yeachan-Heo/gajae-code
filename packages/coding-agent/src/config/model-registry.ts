@@ -3523,18 +3523,37 @@ export class ModelRegistry {
 	}
 
 	/** @internal A dedicated registry may have loaded another account's rows before pin replay. */
-	invalidateUnscopedSavedModels(providerId: string, modelId: string, credentialSessionId: string): void {
+	async invalidateUnscopedSavedModels(providerId: string, credentialSessionId: string): Promise<void> {
 		const provider = this.getRefreshableProviders().find(id => id.toLowerCase() === providerId.toLowerCase());
 		if (
 			!provider ||
-			!this.authStorage.hasSessionCredentialSelector(provider, credentialSessionId) ||
-			this.#resolveStaticModelReference(provider, modelId)
+			!(
+				this.authStorage.hasSessionCredentialSelector(provider, credentialSessionId) ||
+				this.authStorage.hasSessionCredentialAuto(provider, credentialSessionId)
+			)
 		)
 			return;
-		// Drop the unverified in-memory discovery slice, not the disk cache. The scoped
-		// online-if-uncached lookup can still reuse a matching row without network I/O.
-		const ids = new Set(this.#models.filter(model => model.provider === provider).map(model => model.id));
-		if (this.#removeDescriptorDiscoveredModels(provider, ids)) this.#invalidateCanonicalIndex();
+		const staticIds = this.#providerActivity.get(provider)?.staticModelIds;
+		const ids = new Set(
+			this.#models.filter(model => model.provider === provider && !staticIds?.has(model.id)).map(model => model.id),
+		);
+		if (!ids.size) return;
+		const baseUrl = this.#getProviderBaseUrlForDiscovery(provider);
+		const key = await this.#peekApiKeyForProvider(provider, { credentialSessionId, baseUrl });
+		const evidence = this.#discoveryManager.providerIds().has(provider)
+			? this.#configuredDiscoveryEvidence.get(provider)
+			: this.#descriptorDiscoveryEvidence.get(provider);
+		// Keep the live catalog for the same account even if another owner replaced the
+		// disk cache. Treat a missing key or missing provenance as unverified.
+		if (
+			key &&
+			evidence &&
+			evidence.authGeneration === this.#getProviderEvidenceGeneration(provider, key) &&
+			evidence.endpoint === this.#normalizeDiscoveryEvidenceEndpoint(baseUrl ?? "")
+		) {
+			for (const id of evidence.modelIds) ids.delete(id);
+		}
+		if (ids.size && this.#removeDescriptorDiscoveredModels(provider, ids)) this.#invalidateCanonicalIndex();
 	}
 
 	admitCachedProviderForStoredLiteralCredential(providerId: string, selector: AuthCredentialSelector): boolean {

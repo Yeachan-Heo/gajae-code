@@ -2490,7 +2490,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						: [];
 		if (
 			(startupRegistryMutationAuthorized || options.refreshSavedModelProviders === true) &&
-			(!options.credentialSelector || options.credentialSelector.provider !== undefined) &&
+			(!options.credentialSelector || options.credentialSelector.provider) &&
 			!hasExplicitModel &&
 			hasExistingSession &&
 			defaultModelEntries.length > 0
@@ -2498,9 +2498,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// Discover after credential replay but before taking the default-role snapshot: the
 			// configured default may itself be the model this lookup makes available.
 			if (options.refreshSavedModelProviders === true) {
-				for (const entry of defaultModelEntries) {
-					const saved = parseModelString(entry);
-					if (saved) modelRegistry.invalidateUnscopedSavedModels(saved.provider, saved.id, credentialSessionId);
+				const providers = new Set(defaultModelEntries.map(entry => parseModelString(entry)?.provider));
+				for (const provider of providers) {
+					if (provider) await modelRegistry.invalidateUnscopedSavedModels(provider, credentialSessionId);
 				}
 			}
 			await refreshMissingQualifiedModelProviders(defaultModelEntries, modelRegistry, credentialSessionId);

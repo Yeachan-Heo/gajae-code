@@ -140,6 +140,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 
 	async function seedOwnedDiscoveryFixture(
 		cacheCredential: "wrong" | "selected" = "selected",
+		keepRegistry = cacheCredential === "wrong",
 	): Promise<OwnedDiscoveryFixture> {
 		const root = path.join(tempDir, `owned-${Snowflake.next()}`);
 		const agentDir = path.join(root, "agent");
@@ -227,7 +228,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			await seedRegistry.refreshProvider(provider, "online");
 			expect(seedRequests).toBe(1);
 			expect(seedRegistry.find(provider, modelId)).toBeDefined();
-			const preloadedRegistry = cacheCredential === "wrong" ? seedRegistry : undefined;
+			const preloadedRegistry = keepRegistry ? seedRegistry : undefined;
 			if (!preloadedRegistry) {
 				seedAuth.close();
 				seedAuth = undefined;
@@ -536,21 +537,86 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		});
 	}
 
-	test("an unqualified selector cannot start opted-in discovery through the default account", async () => {
-		using catalog = stubDiscoveredCatalog("runtime-catalog", "catalog-model");
-		await expect(
-			createAgentSession({
-				...buildSessionOptions(undefined, savedModelSession("runtime-catalog/catalog-model")),
+	test("replayed AUTO rechecks rows primed by the masked global account", async () => {
+		const fixture = await seedOwnedDiscoveryFixture("selected", true);
+		const registry = fixture.preloadedRegistry!;
+		const { provider, modelId } = fixture;
+		try {
+			const auth = registry.authStorage;
+			auth.setRuntimeCredentialSelector(provider, { kind: "id", value: String(fixture.selectedRowId) });
+			const manager = savedModelSession(`${provider}/${modelId}`);
+			manager.appendCustomEntry("auth-credential-pin", {
+				v: 1,
+				provider,
+				scopeId: manager.getSessionId(),
+				pin: { auto: true },
+			});
+			const requests: boolean[] = [];
+			using _fetch = hookFetch((_input, init) => {
+				requests.push(new Headers(init?.headers).get("Authorization") === "Bearer fixture-literal-wrong");
+				return Response.json({ data: [{ id: "auto-only" }] });
+			});
+			const { session } = await createAgentSession({
+				...buildSessionOptions(undefined, manager),
+				modelRegistry: registry,
 				settings: Settings.isolated(),
-				credentialSelector: {
-					selector: { kind: "account", value: "fixture-account" },
-					raw: "account:fixture-account",
-				},
 				refreshSavedModelProviders: true,
-			}),
-		).rejects.toThrow("requires a resolved model or an explicit provider prefix");
-		expect(catalog.refresh).not.toHaveBeenCalled();
+			});
+			try {
+				expect(auth.hasSessionCredentialAuto(provider, session.credentialSessionId)).toBe(true);
+				expect(requests).toEqual([true]);
+				expect(session.model?.id).toBe("auto-only");
+			} finally {
+				await session.dispose();
+			}
+		} finally {
+			await fixture.cleanup();
+		}
 	});
+
+	test("a matching pin retains verified live rows even if the disk cache disappears", async () => {
+		const fixture = await seedOwnedDiscoveryFixture("wrong");
+		const registry = fixture.preloadedRegistry!;
+		try {
+			await fs.promises.unlink(path.join(fixture.agentDir, "models.db"));
+			using refresh = vi.spyOn(registry, "refreshProvider");
+			using _fetch = hookFetch(() => Promise.reject(new Error("offline")));
+			const { session } = await createAgentSession({
+				...buildSessionOptions(undefined, savedModelSession(`${fixture.provider}/${fixture.modelId}`)),
+				...ownedDiscoverySessionOptions(fixture, fixture.wrongRowId),
+				modelPattern: undefined,
+				modelRegistry: registry,
+				settings: Settings.isolated(),
+				refreshSavedModelProviders: true,
+			});
+			try {
+				expect(session.model?.id).toBe(fixture.modelId);
+				expect(refresh).not.toHaveBeenCalled();
+			} finally {
+				await session.dispose();
+			}
+		} finally {
+			await fixture.cleanup();
+		}
+	});
+
+	for (const provider of [undefined, ""])
+		test(`an unqualified selector (${JSON.stringify(provider)}) cannot start discovery through the default account`, async () => {
+			using catalog = stubDiscoveredCatalog("runtime-catalog", "catalog-model");
+			await expect(
+				createAgentSession({
+					...buildSessionOptions(undefined, savedModelSession("runtime-catalog/catalog-model")),
+					settings: Settings.isolated(),
+					credentialSelector: {
+						provider,
+						selector: { kind: "account", value: "fixture-account" },
+						raw: "account:fixture-account",
+					},
+					refreshSavedModelProviders: true,
+				}),
+			).rejects.toThrow("requires a resolved model or an explicit provider prefix");
+			expect(catalog.refresh).not.toHaveBeenCalled();
+		});
 
 	test("rechecks a recovered saved chain after startup extensions register its model", async () => {
 		const settings = Settings.isolated({
