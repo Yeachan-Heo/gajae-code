@@ -122,7 +122,8 @@ export class SubsessionError extends Error {
 			| "capacity"
 			| "closed"
 			| "unavailable"
-			| "aborted",
+			| "aborted"
+			| "uncertain",
 		message: string,
 	) {
 		super(message);

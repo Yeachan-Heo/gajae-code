@@ -1,7 +1,7 @@
 import { isRecord } from "@gajae-code/utils";
 import { ensureBroker } from "../broker/ensure";
 import type { ParentCapabilityGrant } from "../broker/parent-capability";
-import { SdkClient, SdkClientError } from "../client/client";
+import { SdkClient, SdkClientError, SdkPreparedDispatchError } from "../client/client";
 import { readSdkBrokerDiscovery } from "../client/discovery";
 
 export interface SubsessionParentConnection {
@@ -110,10 +110,25 @@ export class PersistentParentBrokerConnection implements SubsessionParentConnect
 		timeoutMs: number,
 		signal?: AbortSignal,
 	): Promise<unknown> {
-		if (signal?.aborted) throw new Error("Parent spawn was aborted before dispatch.");
-		await this.connect();
-		this.assertCurrent();
-		if (signal?.aborted) throw new Error("Parent spawn was aborted before dispatch.");
+		const preDispatchAbort = (): SdkPreparedDispatchError =>
+			new SdkPreparedDispatchError(new SdkClientError("aborted", "Parent spawn was aborted before dispatch."));
+		if (signal?.aborted) throw preDispatchAbort();
+		try {
+			await this.connect();
+			this.assertCurrent();
+		} catch (error) {
+			if (error instanceof SdkPreparedDispatchError) throw error;
+			const cause =
+				error instanceof SdkClientError
+					? error
+					: new SdkClientError(
+							"unavailable",
+							error instanceof Error ? error.message : "Parent connection is unavailable.",
+							error,
+						);
+			throw new SdkPreparedDispatchError(cause);
+		}
+		if (signal?.aborted) throw preDispatchAbort();
 		const payload: Record<string, unknown> = {
 			task: input.task,
 			cwd: input.cwd,
@@ -128,7 +143,7 @@ export class PersistentParentBrokerConnection implements SubsessionParentConnect
 			...(signal
 				? {
 						beforeDispatch: () => {
-							if (signal.aborted) throw new Error("Parent spawn was aborted before dispatch.");
+							if (signal.aborted) throw preDispatchAbort();
 						},
 					}
 				: {}),
@@ -138,6 +153,17 @@ export class PersistentParentBrokerConnection implements SubsessionParentConnect
 	async relations(): Promise<unknown> {
 		this.assertCurrent();
 		return await this.#client!.global("subsession.relations", {}, { connectedOnly: true });
+	}
+
+	/** Reconciles a durable parent spawn request after post-send uncertainty. */
+	async reconcileSpawn(input: { cwd: string }, idempotencyKey: string, timeoutMs: number): Promise<unknown> {
+		await this.connect();
+		this.assertCurrent();
+		return await this.#client!.global("subsession.spawn.reconcile", input, {
+			idempotencyKey,
+			timeoutMs,
+			connectedOnly: true,
+		});
 	}
 
 	async abortSeed(input: { sessionId: string; commandId: string; turnId: string }): Promise<unknown> {
