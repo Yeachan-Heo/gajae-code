@@ -128,7 +128,7 @@ describe("focused sub-session", () => {
 		expect(view).toContain("/project");
 		expect(view).not.toContain("Finished");
 	});
-	test("selector returns focus and subsequent input to the main editor", () => {
+	test("selector returns focus and subsequent input to the main editor", async () => {
 		for (const returnViaRoster of [false, true]) {
 			const { registry } = setup();
 			const received: string[] = [];
@@ -137,8 +137,9 @@ describe("focused sub-session", () => {
 			let hidden = false;
 			const ctx = {
 				editor,
-				settings: {},
+				settings: { getAgentDir: () => "/tmp" },
 				session: {},
+				sessionManager: { getEntries: () => [] },
 				keybindings: { getKeys: () => ["ctrl+s"] },
 				ui: {
 					showOverlay: () => ({
@@ -152,7 +153,7 @@ describe("focused sub-session", () => {
 					requestRender: () => {},
 				},
 			} as unknown as InteractiveModeContext;
-			new SelectorController(ctx).showSessionObserver(registry);
+			await new SelectorController(ctx).showSessionObserver(registry);
 			expect(focused).not.toBe(editor);
 			if (returnViaRoster) {
 				focused.handleInput("s");
