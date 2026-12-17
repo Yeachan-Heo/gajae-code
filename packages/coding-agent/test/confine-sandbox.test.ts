@@ -13,7 +13,7 @@ import {
 	removeStaleConfinedShellContainers,
 	sandboxedShellCommand,
 } from "../src/tools/confine-sandbox";
-import { confinedAstEdit, confineWalkWorkerArgv } from "../src/tools/confine-walk";
+import { confinedAstEdit, confinedGrep, confineWalkWorkerArgv } from "../src/tools/confine-walk";
 import { createSteerHarness, ptyTurnContext } from "./helpers/steer-fold-harness";
 
 describe("--confine shell sandbox", () => {
@@ -492,6 +492,53 @@ describe("--confine shell sandbox", () => {
 				).rejects.toThrow("was moved or replaced");
 			} finally {
 				await fs.rm(parent, { recursive: true, force: true });
+			}
+		},
+	);
+	it.skipIf(process.platform !== "darwin")(
+		"hides every SDK endpoint under the root from the shell and the walk worker",
+		async () => {
+			const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-endpoint-")));
+			try {
+				for (const dir of [
+					path.join(root, ".gjc", "state", "sdk"),
+					path.join(root, "sub", ".gjc", "state", "sdk"),
+				]) {
+					await fs.mkdir(dir, { recursive: true });
+					await fs.writeFile(path.join(dir, "s.json"), "endpoint-token");
+				}
+				await fs.writeFile(path.join(root, ".gjc", "state", "other.json"), "endpoint-free");
+				const proc = Bun.spawn(
+					[
+						"/bin/sh",
+						"-c",
+						sandboxedShellCommand(
+							[
+								"cat .gjc/state/sdk/s.json 2>/dev/null || echo root-endpoint-denied",
+								"cat sub/.gjc/state/sdk/s.json 2>/dev/null || echo nested-endpoint-denied",
+								"ls .gjc/state/sdk >/dev/null 2>&1 || echo listing-denied",
+								"cat .gjc/state/other.json",
+							].join("; "),
+							root,
+						),
+					],
+					{ cwd: root, stdout: "pipe", stderr: "pipe" },
+				);
+				const [stdout] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+				expect(stdout).not.toContain("endpoint-token");
+				for (const marker of [
+					"root-endpoint-denied",
+					"nested-endpoint-denied",
+					"listing-denied",
+					"endpoint-free",
+				]) {
+					expect(stdout).toContain(marker);
+				}
+				const found = await confinedGrep(root)({ pattern: "endpoint", path: root, hidden: true, gitignore: false });
+				expect(JSON.stringify(found)).toContain("endpoint-free");
+				expect(JSON.stringify(found)).not.toContain("endpoint-token");
+			} finally {
+				await fs.rm(root, { recursive: true, force: true });
 			}
 		},
 	);

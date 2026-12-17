@@ -52,6 +52,26 @@ describe("--confine .gjc control directory", () => {
 		expect(await fs.readFile(path.join(root, ".gjcx", "ok.txt"), "utf8")).toBe("ok");
 	});
 
+	it("keeps SDK endpoint tokens under .gjc/state/sdk from the file tools at any depth", async () => {
+		const { root } = await tempRoot();
+		const endpoints = [
+			path.join(root, ".gjc", "state", "sdk", "s.json"),
+			path.join(root, "pkg", ".gjc", "state", "sdk", "s.json"),
+		];
+		for (const endpoint of endpoints) {
+			await fs.mkdir(path.dirname(endpoint), { recursive: true });
+			await fs.writeFile(endpoint, '{"token":"t"}');
+		}
+		await fs.symlink(path.join(root, ".gjc", "state"), path.join(root, "state-link"));
+		await fs.writeFile(path.join(root, ".gjc", "state", "other.json"), "{}");
+		const confinement = WorkspaceConfinement.forRoot(root);
+
+		for (const candidate of [...endpoints, path.join(root, "state-link", "sdk", "s.json")]) {
+			await expect(confinement.readFile(candidate)).rejects.toThrow("cannot read .gjc/state/sdk");
+		}
+		expect((await confinement.readFile(path.join(root, ".gjc", "state", "other.json"))).toString()).toBe("{}");
+	});
+
 	it.skipIf(process.platform !== "darwin")(
 		"denies the sandboxed shell any change to .gjc at any depth while it can still read it",
 		async () => {

@@ -177,6 +177,11 @@ export class WorkspaceConfinement {
 	 */
 	async openFile(candidate: string): Promise<fs.FileHandle> {
 		const target = await this.#require(candidate, true);
+		if (isSdkEndpointPath(target.relative)) {
+			throw new Error(
+				`A confined session cannot read ${SDK_ENDPOINT_DIR}, where gjc sessions publish their control endpoints and tokens: ${candidate}`,
+			);
+		}
 		const fd = this.#native(candidate, () => confinedOpenRead(target.root.realPath, target.root.id, target.relative));
 		try {
 			// Opening /dev/fd/N duplicates the already-open file; it does not walk
@@ -322,6 +327,23 @@ export const BUN_CONFIG_FILE = "bunfig.toml";
 /** True when a root-relative path has a component the volume resolves to `bunfig.toml`, folded as {@link isGjcControlPath}. */
 export function isBunConfigPath(relative: string): boolean {
 	return foldedComponents(relative).includes(BUN_CONFIG_FILE);
+}
+
+/** Where a gjc session in a directory publishes its SDK control endpoint and token. */
+const SDK_ENDPOINT_DIR = path.join(GJC_DIR, "state", "sdk");
+
+/**
+ * True when a root-relative path lies in a `.gjc/state/sdk` directory at any depth. Any
+ * gjc session started in a directory beneath the root, unconfined ones included,
+ * publishes there the token that lets a client drive it, and a confined model that read
+ * one could run commands through that session outside the sandbox.
+ */
+export function isSdkEndpointPath(relative: string): boolean {
+	const components = foldedComponents(relative);
+	return components.some(
+		(component, index) =>
+			component === GJC_DIR && components[index + 1] === "state" && components[index + 2] === "sdk",
+	);
 }
 
 /**

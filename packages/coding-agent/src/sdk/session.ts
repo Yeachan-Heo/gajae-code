@@ -4534,22 +4534,30 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			getConfig: () => getNotificationConfig(settings),
 			spawnedByGjc,
 		});
+		// A confined session hosts no SDK endpoint: its token file lands under the root, where
+		// the sandbox can read it, and the endpoint drives the unsandboxed host. Lifecycle hosts
+		// refuse confined sessions before they get here (CONFINE_LIFECYCLE_HOST_ERROR).
+		const sdkEndpointAllowed = !sessionManager.isFilesystemConfined();
 		// Lifecycle hosts need the SDK identity stream even when the controller
 		// above denies managed delivery. Never grant controller eligibility here.
-		const notificationsExtensionEligible = Boolean(
-			lifecycleStartupCapability ||
-				(notificationHostEligible &&
-					shouldRegisterGenericNotificationsExtension({
-						env: notificationRegistrationEnv,
-						cfg: notificationCfg,
-						taskDepth,
-						parentTaskPrefix: options.parentTaskPrefix,
-						currentAgentType: options.currentAgentType,
-						spawnedByGjc,
-					})),
-		);
+		const notificationsExtensionEligible =
+			sdkEndpointAllowed &&
+			Boolean(
+				lifecycleStartupCapability ||
+					(notificationHostEligible &&
+						shouldRegisterGenericNotificationsExtension({
+							env: notificationRegistrationEnv,
+							cfg: notificationCfg,
+							taskDepth,
+							parentTaskPrefix: options.parentTaskPrefix,
+							currentAgentType: options.currentAgentType,
+							spawnedByGjc,
+						})),
+			);
 		const sdkHostEligible =
-			shouldHostSdk(notificationCfg, isTopLevelSdkSession) && (options.sdkHostModeSupported ?? true);
+			sdkEndpointAllowed &&
+			shouldHostSdk(notificationCfg, isTopLevelSdkSession) &&
+			(options.sdkHostModeSupported ?? true);
 		const ownerEndpointGeneration = masterModeContext
 			? createOwnerEndpointGenerationTracker(
 					masterModeContext.ownerSessionId,

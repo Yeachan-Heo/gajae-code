@@ -206,6 +206,7 @@ export function confineSandboxProfile(root: string, container: Pick<ConfinedShel
 		pinnedEntryDeny(writable),
 		GJC_CONTROL_WRITE_DENY,
 		BUN_CONFIG_WRITE_DENY,
+		SDK_ENDPOINT_READ_DENY,
 		// git and realpath(3) stat every ancestor of the working directory. Metadata
 		// only: listing or reading an ancestor stays denied.
 		...[...new Set(writable.flatMap(ancestorsOf))].map(dir => `(allow file-read-metadata (literal ${quote(dir)}))`),
@@ -254,6 +255,13 @@ const BUN_CONFIG_WRITE_DENY =
 	'(deny file-write* (regex #"/[Bb][Uu][Nn]([Ff]([Ii]|\u0131)|\uFB01)[Gg][.][Tt][Oo][Mm][Ll](/|$)"))';
 
 /**
+ * Any gjc session started in a directory beneath the root, unconfined ones included,
+ * publishes its SDK control endpoint and token under `.gjc/state/sdk`, and that endpoint
+ * drives the session outside the sandbox. Sandboxed code may not read it at any depth.
+ */
+const SDK_ENDPOINT_READ_DENY = '(deny file-read* (regex #"/[.][Gg][Jj][Cc]/[Ss][Tt][Aa][Tt][Ee]/[Ss][Dd][Kk](/|$)"))';
+
+/**
  * Every terminal device: the pseudo-terminal master, its `ttys` replicas (each a
  * terminal session of the user's), and the legacy BSD pairs. Only the opening process's
  * own controlling terminal, `/dev/tty`, stays open.
@@ -297,6 +305,7 @@ export function confineWalkProfile(root: string, writable = false): string {
 					BUN_CONFIG_WRITE_DENY,
 				]
 			: []),
+		SDK_ENDPOINT_READ_DENY,
 	].join("\n");
 }
 
