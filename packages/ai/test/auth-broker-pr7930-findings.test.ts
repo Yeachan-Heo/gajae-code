@@ -614,6 +614,7 @@ describe("PR 7930 public routing regressions", () => {
 		let replacementAttached = false;
 		spyOn(client, "replaceCredentials").mockImplementation(async (provider, credentials, signal) => {
 			const receipt = await originalReplace(provider, credentials, signal);
+			if (!("entries" in receipt)) throw new Error("missing replacement receipt");
 			uploadedId = receipt.entries[0]?.id;
 			const url = new URL(server.url);
 			await server.close();
@@ -642,6 +643,7 @@ describe("PR 7930 public routing regressions", () => {
 				AuthBrokerReceiptAuthorityError,
 			);
 			expect(replacementAttached).toBe(true);
+			if (uploadedId === undefined) throw new Error("missing uploaded credential id");
 			expect(brokerStorage.listCredentialInventory("anthropic")[0]?.id).toBe(uploadedId);
 			expect(local.listFallbackIntents(AUTHORITY)).toEqual([{ provider: "openai", mode: "replace" }]);
 			expect(local.listBrokerLocalProviders(AUTHORITY)).toEqual([]);
@@ -659,6 +661,7 @@ describe("PR 7930 public routing regressions", () => {
 		const originalFetchSnapshot = client.fetchSnapshot.bind(client);
 		spyOn(client, "replaceCredentials").mockImplementation(async (provider, credentials, signal) => {
 			const receipt = await originalReplace(provider, credentials, signal);
+			if (!("entries" in receipt)) throw new Error("missing replacement receipt");
 			const snapshotResult = await originalFetchSnapshot();
 			if (snapshotResult.status !== 200) throw new Error("missing replacement snapshot");
 			const uploadedId = receipt.entries[0]?.id;
