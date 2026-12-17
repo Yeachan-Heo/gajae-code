@@ -325,6 +325,8 @@ test("exact old, revised and continued views survive fresh host and SDK owners w
 	expect(latest).not.toEqual(continuedView);
 	expect(latest).not.toEqual(revisedView);
 	expect((await readCatalog(h.dataDir)).sessions[0]?.view).toEqual(latest);
+	const settledAt = (await fs.stat(transcript)).mtime.getTime();
+	expect(h.snapshot().sessions[0]?.lastActivityAt).toBe(settledAt);
 	const callsAfterContinuation = h.model.calls.length;
 	await h.restart();
 	await h.call("session.select", { sessionId });
@@ -333,6 +335,7 @@ test("exact old, revised and continued views survive fresh host and SDK owners w
 	const row = (await readCatalog(h.dataDir)).sessions[0]!;
 	expect(rowBefore.lastActivityAt).toBeNumber();
 	expect(row.lastActivityAt).toBeGreaterThan(rowBefore.lastActivityAt!);
+	expect(row.lastActivityAt).toBe(settledAt);
 	expect({ ...row, view: undefined, viewTail: undefined }).toEqual({
 		...rowBefore,
 		lastActivityAt: row.lastActivityAt,

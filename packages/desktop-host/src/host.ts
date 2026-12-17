@@ -430,7 +430,7 @@ interface SavedSession {
 interface Discovery {
 	discovered: SavedSession[];
 	placed: Map<SavedSession, string>;
-	before: Map<SavedSession, Pick<SavedSession, "file" | "sessionId" | "lastActivityAt" | "starred">>;
+	before: Map<SavedSession, Pick<SavedSession, "file" | "sessionId" | "lastActivityAt"> & { starRevision: number }>;
 	updates: Map<SavedSession, { createdAt: number; lastActivityAt: number; starred: boolean }>;
 	starChanged: boolean;
 	/** An unplaced row's reason changed: only what it shows, nothing to save. */
@@ -860,6 +860,8 @@ export class DesktopHost {
 	#live = new Map<string, LiveSession>();
 	/** Publication tokens survive live-map removal without retaining disposed SDK owners. */
 	#viewOwners = new WeakMap<SavedSession, symbol>();
+	// A star followed by an unstar can restore both the boolean and the same millisecond mtime.
+	#starRevisions = new WeakMap<SavedSession, number>();
 	/** Unpublished SDK ownership, retained until publication or proven disposal. */
 	#candidates = new Set<SessionCandidate>();
 	/**
@@ -2855,6 +2857,7 @@ export class DesktopHost {
 		};
 		assertCurrent();
 		const view = this.#captureView(live);
+		const activityAtStart = live.metadata.lastActivityAt;
 		const file = manager.getSessionFile();
 		if (!file) {
 			if (live.metadata.file) throw new Error("Persisted session file unavailable");
@@ -2888,6 +2891,16 @@ export class DesktopHost {
 		const tail = await this.#transcriptTail(live);
 		if (owner && !this.#ownsView(owner)) return;
 		assertCurrent();
+		// Replace the live prompt's provisional rank with the same committed file time /resume
+		// reads. A later prompt may have arrived while this flush yielded.
+		const modified = stat.mtime.getTime();
+		if (
+			live.metadata.lastActivityAt === activityAtStart &&
+			!live.sdk.isStreaming &&
+			Number.isFinite(modified) &&
+			modified >= 0
+		)
+			live.metadata.lastActivityAt = modified;
 		this.#recordView(live, view, tail);
 	}
 	#cancelQuestions(owner?: LiveSession): void {
@@ -5258,6 +5271,7 @@ export class DesktopHost {
 					case "session.star":
 						if (typeof params.starred !== "boolean") throw new Error("Invalid starred");
 						await live.sdk.sessionManager.setSessionStarred(params.starred);
+						this.#starRevisions.set(metadata, (this.#starRevisions.get(metadata) ?? 0) + 1);
 						metadata.starred = params.starred;
 						this.#publishSnapshot();
 						return null;
@@ -5562,8 +5576,8 @@ export class DesktopHost {
 		const before: Discovery["before"] = new Map();
 		for (const row of this.#catalog.sessions) {
 			if (row.projectId !== project.id) continue;
-			const { file, sessionId, lastActivityAt, starred } = row;
-			before.set(row, { file, sessionId, lastActivityAt, starred });
+			const { file, sessionId, lastActivityAt } = row;
+			before.set(row, { file, sessionId, lastActivityAt, starRevision: this.#starRevisions.get(row) ?? 0 });
 		}
 		const { managed, local: desktop } = await listEmbeddedProjectSessions({
 			cwd: project.path,
@@ -5825,8 +5839,9 @@ export class DesktopHost {
 				!prior ||
 				prior.file !== row.file ||
 				prior.sessionId !== row.sessionId ||
+				this.#live.get(row.id)?.sdk.isStreaming ||
 				prior.lastActivityAt !== row.lastActivityAt ||
-				prior.starred !== row.starred ||
+				prior.starRevision !== (this.#starRevisions.get(row) ?? 0) ||
 				(row.createdAt === next.createdAt &&
 					row.lastActivityAt === next.lastActivityAt &&
 					row.starred === next.starred)
@@ -5838,7 +5853,7 @@ export class DesktopHost {
 			reversals.push(() => {
 				row.createdAt = createdAt;
 				if (row.lastActivityAt === next.lastActivityAt) row.lastActivityAt = lastActivityAt;
-				if (row.starred === next.starred) row.starred = starred;
+				if (prior.starRevision === (this.#starRevisions.get(row) ?? 0)) row.starred = starred;
 			});
 		}
 		// A row may have been placed (or removed) while the listing ran.

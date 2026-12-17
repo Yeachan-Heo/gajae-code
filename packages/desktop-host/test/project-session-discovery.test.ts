@@ -338,6 +338,41 @@ test("a stale listing cannot undo a star the app wrote while refreshing", async 
 	expect(listed.find(row => row.id === id)?.starred).toBe(true);
 });
 
+test("refresh spanning a star and unstar cannot publish or persist an intermediate star", async () => {
+	const h = await fixture();
+	const { id } = await h.persist("Star race");
+	await h.call("project.open", { path: h.projectDir });
+	await h.call("session.select", { sessionId: id });
+	const started = Promise.withResolvers<void>();
+	const read = Promise.withResolvers<void>();
+	const captured = Promise.withResolvers<void>();
+	const finish = Promise.withResolvers<void>();
+	const list = sdk.listEmbeddedProjectSessions;
+	vi.spyOn(sdk, "listEmbeddedProjectSessions").mockImplementationOnce(async options => {
+		started.resolve();
+		await read.promise;
+		const result = await list(options);
+		expect(result.managed.find(item => item.id === id)?.starred).toBe(true);
+		captured.resolve();
+		await finish.promise;
+		return result;
+	});
+	await h.call("bootstrap");
+	await started.promise;
+	try {
+		await h.call("session.star", { sessionId: id, starred: true });
+		read.resolve();
+		await captured.promise;
+		await h.call("session.star", { sessionId: id, starred: false });
+	} finally {
+		read.resolve();
+		finish.resolve();
+	}
+	await h.refreshed();
+	expect(h.snapshot().sessions[0]?.starred).toBe(false);
+	expect((await h.savedRows())[0]?.starred).toBe(false);
+});
+
 test("bootstrap carries the terminal's later activity and star onto existing rows without adding or reordering any", async () => {
 	const h = await fixture();
 	const older = await h.persist("Older terminal conversation", h.projectDir, true);
