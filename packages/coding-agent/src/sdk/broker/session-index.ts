@@ -2385,6 +2385,22 @@ export class SessionIndex {
 	}
 
 	/**
+	 * Best-effort read-only scan for live session hosts registered by an older
+	 * build without notification consent metadata. Never takes the index lock or
+	 * creates directories, so post-update diagnostics cannot mutate a caller's
+	 * agent directory (or block on a busy writer).
+	 */
+	async listLiveLegacyNotificationHosts(): Promise<Array<{ sessionId: string; pid: number }>> {
+		const scan = await this.#scan();
+		return reduceEvents([...scan.snapshotEvents, ...scan.validLogEvents], this.#policy.clock(), this.#agentDir)
+			.sessions.filter(
+				session => session.live && session.endpointGeneration > 0 && session.notificationsOptOut === undefined,
+			)
+			.map(session => ({ sessionId: session.sessionId, pid: session.pid }))
+			.sort((left, right) => left.sessionId.localeCompare(right.sessionId));
+	}
+
+	/**
 	 * Credential-free proof for one exact public endpoint generation.
 	 *
 	 * A strictly newer live generation proves replacement only when this

@@ -19,6 +19,7 @@ import { Settings } from "../config/settings";
 import { isUpdateChannel, UPDATE_CHANNELS, type UpdateChannel } from "../config/update-channel";
 import { installDefaultGjcDefinitions } from "../defaults/gjc-defaults";
 import { theme } from "../modes/theme/theme";
+import { SessionIndex } from "../sdk/broker/session-index";
 import { getNotificationConfig, type NotificationProvider, resolveNotificationProvider } from "../sdk/bus/config";
 import type { TelemetryDetails, TelemetryEventName } from "../telemetry";
 import { recordTelemetryEvent } from "../telemetry";
@@ -1553,6 +1554,8 @@ export interface BinaryUpdateFlow {
 	verifyInstalledVersion(expectedVersion: string): Promise<InstalledVersionVerification>;
 	/** Called once fsync has succeeded, right before replacement begins. */
 	beforeReplace?(tempPath: string): void | Promise<void>;
+	/** Restore notification service from the restored old runtime after a failed replacement. */
+	recoverAfterFailedReplace?(targetPath: string): void | Promise<void>;
 }
 
 function binaryStagingPath(targetPath: string, stamp: string): string {
@@ -1749,14 +1752,18 @@ export async function runBinaryUpdateFlow(
 	let verification: InstalledVersionVerification | undefined;
 	let failed = false;
 	let failure: unknown;
+	let servicesRetired = false;
+	let originalTargetExists = false;
 	try {
 		const originalTarget = await snapshotRegularFile(targetPath);
+		originalTargetExists = originalTarget !== undefined;
 		originalParent = await snapshotDirectory(path.dirname(targetPath));
 		if (!originalParent) throw new Error("installation_parent_unavailable");
 		await flow.download(url, tempPath);
 		await flow.fsync(tempPath);
 
 		await flow.beforeReplace?.(tempPath);
+		servicesRetired = flow.beforeReplace !== undefined;
 		verification = await flow.replace({
 			targetPath,
 			tempPath,
@@ -1790,6 +1797,15 @@ export async function runBinaryUpdateFlow(
 	if (failed) {
 		if (cleanupWarning)
 			logger.warn("Update artifact cleanup failed after unsuccessful update", { warning: cleanupWarning });
+		if (servicesRetired && originalTargetExists && flow.recoverAfterFailedReplace) {
+			try {
+				await flow.recoverAfterFailedReplace(targetPath);
+			} catch (recoveryError) {
+				logger.warn("Update rollback recovery failed after restoring the previous binary", {
+					error: recoveryError instanceof Error ? recoveryError.message : String(recoveryError),
+				});
+			}
+		}
 		throw failure;
 	}
 	if (!verification) throw new Error("binary_update_verification_missing");
@@ -1893,6 +1909,7 @@ async function updateViaBinaryAt(
 	expectedVersion: string,
 	registry?: string,
 	retireBeforeReplace: (runtimePath: string) => Promise<void> = runPreReplaceRetirement,
+	recoverAfterFailedReplace: (runtimePath: string) => Promise<void> = runPostUpdateRecovery,
 ): Promise<InstalledVersionVerification> {
 	const linuxLibc = process.platform === "linux" ? detectLinuxLibc() : undefined;
 	if (linuxLibc !== undefined) assertSupportedLinuxLibc(linuxLibc);
@@ -1917,6 +1934,10 @@ async function updateViaBinaryAt(
 			// rollback could leave a newer daemon unmanageable by the restored binary.
 			await retireBeforeReplace(tempPath);
 		},
+		// The replacement failure path has already restored the previous binary.
+		// Restart its notification service from that verified old runtime so a
+		// rolled-back update does not leave opted-in users without notifications.
+		recoverAfterFailedReplace: async () => await recoverAfterFailedReplace(targetPath),
 	});
 
 	if (verification.cleanupWarning)
@@ -1943,6 +1964,8 @@ export interface UpdateCommandDependencies {
 	stopDaemon?: (settings: Settings) => Promise<void>;
 	restartDaemon?: (settings: Settings) => Promise<void>;
 	recoverNotifications?: (settings: Settings) => Promise<void>;
+	inspectLegacyNotificationHosts?: (settings: Settings) => Promise<LegacyNotificationHost[]>;
+	writeRecoveryWarning?: (message: string) => void;
 	runPostUpdateRecovery?: (runtimePath: string) => Promise<void>;
 	runPreReplaceRetirement?: (runtimePath: string) => Promise<void>;
 	platform?: NodeJS.Platform;
@@ -1953,6 +1976,10 @@ export interface UpdateCommandDependencies {
 export type PostUpdateRecoverySpawn = (argv: string[]) => Promise<number>;
 export type PostUpdateRecoverySupportCheck = (runtimePath: string) => Promise<boolean>;
 export type LegacyRecoveryDaemonKinds = () => Promise<NotificationProvider[]>;
+export interface LegacyNotificationHost {
+	sessionId: string;
+	pid: number;
+}
 export interface PostUpdateRecoveryCommandResult {
 	exitCode: number;
 	stdout: string;
@@ -2012,6 +2039,29 @@ async function restartManagedDaemon(settings: Settings): Promise<void> {
 
 async function recoverManagedNotifications(settings: Settings): Promise<void> {
 	await runNotifyCommand({ action: "recovery", rawArgs: [], forceDaemonLock: false }, { settings });
+}
+
+/**
+ * Live session hosts registered by an older build have no persisted
+ * notificationsOptOut value. Notification routers fail closed on that unknown
+ * consent, so those sessions stay excluded until their host restarts under the
+ * installed build; make that consequence visible in the upgrade flow.
+ */
+export async function inspectLiveLegacyNotificationHosts(settings: Settings): Promise<LegacyNotificationHost[]> {
+	try {
+		return await new SessionIndex(settings.getAgentDir()).listLiveLegacyNotificationHosts();
+	} catch (error) {
+		logger.warn("Post-update legacy notification host inspection failed", {
+			error: error instanceof Error ? error.message : String(error),
+		});
+		return [];
+	}
+}
+
+export function formatLiveLegacyNotificationHostWarning(hosts: readonly LegacyNotificationHost[]): string | undefined {
+	if (hosts.length === 0) return undefined;
+	const listed = hosts.map(host => `${host.sessionId} (pid ${host.pid})`).join(", ");
+	return `Warning: ${hosts.length} running session host(s) were started by an older GJC version without persisted notification consent, so notification delivery remains withheld for them: ${listed}. Restart those session hosts under the installed version to refresh consent and restore notifications for eligible sessions.\n`;
 }
 
 async function spawnPostUpdateRecovery(argv: string[]): Promise<number> {
@@ -2161,10 +2211,23 @@ async function runPreReplaceRetirement(runtimePath: string): Promise<void> {
 }
 
 export async function runManagedNotifyRecovery(
-	deps: Pick<UpdateCommandDependencies, "settings" | "stopDaemon" | "restartDaemon" | "recoverNotifications">,
+	deps: Pick<
+		UpdateCommandDependencies,
+		| "settings"
+		| "stopDaemon"
+		| "restartDaemon"
+		| "recoverNotifications"
+		| "inspectLegacyNotificationHosts"
+		| "writeRecoveryWarning"
+	>,
 	options: { retireOnly?: boolean } = {},
 ): Promise<void> {
 	const settings = await (deps.settings ?? (() => Settings.init()))();
+	if (!options.retireOnly) {
+		const legacyHosts = await (deps.inspectLegacyNotificationHosts ?? inspectLiveLegacyNotificationHosts)(settings);
+		const warning = formatLiveLegacyNotificationHostWarning(legacyHosts);
+		if (warning) (deps.writeRecoveryWarning ?? (message => void process.stderr.write(message)))(warning);
+	}
 	// Always retire stale daemons and recover dead locks; only restart daemons
 	// that still have a complete, unquarantined managed setup.
 	const restartManaged = !options.retireOnly && hasManagedNotifySetup(settings);
@@ -2187,6 +2250,7 @@ async function performUpdate(
 	expectedVersion: string,
 	registry?: string,
 	retireBeforeReplace?: (runtimePath: string) => Promise<void>,
+	recoverAfterFailedReplace?: (runtimePath: string) => Promise<void>,
 ): Promise<InstalledVersionVerification> {
 	if (target.method === "migrate") {
 		if (target.previousPath) {
@@ -2196,10 +2260,22 @@ async function performUpdate(
 				),
 			);
 		}
-		return await updateViaBinaryAt(target.path, expectedVersion, registry, retireBeforeReplace);
+		return await updateViaBinaryAt(
+			target.path,
+			expectedVersion,
+			registry,
+			retireBeforeReplace,
+			recoverAfterFailedReplace,
+		);
 	}
 	if (target.method === "binary") {
-		return await updateViaBinaryAt(target.path, expectedVersion, registry, retireBeforeReplace);
+		return await updateViaBinaryAt(
+			target.path,
+			expectedVersion,
+			registry,
+			retireBeforeReplace,
+			recoverAfterFailedReplace,
+		);
 	}
 	const fallbackPath = defaultUserBinaryPath();
 	console.log(
@@ -2207,7 +2283,13 @@ async function performUpdate(
 			`Package-manager updates are no longer the default. Installing a standalone binary at ${fallbackPath}.`,
 		),
 	);
-	return await updateViaBinaryAt(fallbackPath, expectedVersion, registry, retireBeforeReplace);
+	return await updateViaBinaryAt(
+		fallbackPath,
+		expectedVersion,
+		registry,
+		retireBeforeReplace,
+		recoverAfterFailedReplace,
+	);
 }
 
 /** How the update command should proceed after comparing versions. */
@@ -2298,7 +2380,7 @@ export async function runUpdateCommand(
 	const update =
 		deps.performUpdate ??
 		((target: UpdateTarget, expectedVersion: string, registry?: string) =>
-			performUpdate(target, expectedVersion, registry, retireBeforeReplace));
+			performUpdate(target, expectedVersion, registry, retireBeforeReplace, recoverPostUpdate));
 	const refreshDefaults = deps.refreshInstalledDefaultSkills ?? refreshInstalledDefaultSkills;
 	const exit = deps.exit ?? process.exit;
 	const writeStdout = deps.writeStdout ?? (text => process.stdout.write(text));

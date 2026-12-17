@@ -34,6 +34,7 @@ import {
 	hasManagedNotifySetup,
 	InstallationAccessDeniedError,
 	InstallationRollbackAclPresentError,
+	inspectLiveLegacyNotificationHosts,
 	isProtectedSourcePathForTest,
 	isUpdateBackupNameForTest,
 	isUpdateStagingNameForTest,
@@ -62,6 +63,7 @@ import { runUpdateRecoveryCommand } from "../src/commands/update";
 import { Settings } from "../src/config/settings";
 import { distTagForChannel, isUpdateChannel } from "../src/config/update-channel";
 import { initTheme } from "../src/modes/theme/theme";
+import { resolveSessionLocator, SessionIndex } from "../src/sdk/broker/session-index";
 import { DEFAULT_NPM_REGISTRY } from "../src/utils/npm-registry";
 
 const tempDirs: string[] = [];
@@ -1928,6 +1930,85 @@ describe("update-cli managed notification recovery", () => {
 		expect(calls[0]).toMatchObject({ action: "stop", all: true, force: true });
 	});
 
+	it("warns about live legacy session hosts whose notification consent is unknown", async () => {
+		const root = await makeTempDir();
+		const agentDir = path.join(root, ".gjc", "agent");
+		const locator = await resolveSessionLocator(root, path.join(root, ".gjc", "state"));
+		const index = await new SessionIndex(agentDir).open();
+		for (const [sessionId, notificationsOptOut] of [
+			["legacy-eligible", undefined],
+			["legacy-opted-out", undefined],
+			["current-eligible", false],
+			["current-opted-out", true],
+		] as const) {
+			await index.append({
+				type: "host_registered",
+				sessionId,
+				locator,
+				endpointGeneration: 1,
+				pid: process.pid,
+				...(notificationsOptOut === undefined ? {} : { notificationsOptOut }),
+			});
+		}
+		const settings = new Proxy(
+			Settings.isolated({
+				"notifications.enabled": true,
+				"notifications.telegram.enabled": true,
+				"notifications.telegram.botToken": "telegram-secret",
+				"notifications.telegram.chatId": "42",
+			} as never),
+			{
+				get(target, property) {
+					if (property === "getAgentDir") return () => agentDir;
+					const value = Reflect.get(target, property, target);
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			},
+		) as Settings;
+		expect(await inspectLiveLegacyNotificationHosts(settings)).toEqual([
+			{ sessionId: "legacy-eligible", pid: process.pid },
+			{ sessionId: "legacy-opted-out", pid: process.pid },
+		]);
+
+		const warnings: string[] = [];
+		const calls: string[] = [];
+		await runManagedNotifyRecovery({
+			settings: async () => settings,
+			stopDaemon: async () => {
+				calls.push("stop");
+			},
+			restartDaemon: async () => {
+				calls.push("restart");
+			},
+			recoverNotifications: async () => {
+				calls.push("recovery");
+			},
+			writeRecoveryWarning: message => {
+				warnings.push(message);
+			},
+		});
+		expect(calls).toEqual(["stop", "restart", "recovery"]);
+		expect(warnings).toHaveLength(1);
+		expect(warnings[0]).toContain("legacy-eligible");
+		expect(warnings[0]).toContain("legacy-opted-out");
+		expect(warnings[0]).toContain("Restart those session hosts");
+		expect(warnings[0]).not.toContain("current-eligible");
+		expect(warnings[0]).not.toContain("current-opted-out");
+
+		const retireOnlyWarnings: string[] = [];
+		await runManagedNotifyRecovery(
+			{
+				settings: async () => settings,
+				stopDaemon: async () => {},
+				writeRecoveryWarning: message => {
+					retireOnlyWarnings.push(message);
+				},
+			},
+			{ retireOnly: true },
+		);
+		expect(retireOnlyWarnings).toEqual([]);
+	});
+
 	it("retire-only recovery stops daemons without restarting or running notify recovery", async () => {
 		const calls: string[] = [];
 		await runManagedNotifyRecovery(
@@ -2082,7 +2163,7 @@ describe("update-cli managed notification recovery", () => {
 		expect(await fs.readFile(targetPath, "utf8")).toBe(oldBinary);
 	});
 
-	it("does not start a staged-candidate daemon when replacement verification rolls back", async () => {
+	it("restores old-runtime notification service when replacement verification rolls back", async () => {
 		const root = await makeTempDir();
 		const targetPath = path.join(root, "gjc");
 		const oldBinary = "#!/bin/sh\nexit 0\n";
@@ -2103,7 +2184,7 @@ describe("update-cli managed notification recovery", () => {
 		const priorExitCode = process.exitCode;
 		process.exitCode = 0;
 		let retirementCalls = 0;
-		let recoveryCalls = 0;
+		const recoveryPaths: string[] = [];
 		try {
 			await expect(
 				runUpdateCommand(
@@ -2119,8 +2200,8 @@ describe("update-cli managed notification recovery", () => {
 						runPreReplaceRetirement: async () => {
 							retirementCalls += 1;
 						},
-						runPostUpdateRecovery: async () => {
-							recoveryCalls += 1;
+						runPostUpdateRecovery: async runtimePath => {
+							recoveryPaths.push(runtimePath);
 						},
 						refreshInstalledDefaultSkills: async () => {},
 						recordTelemetryEvent: () => {},
@@ -2131,7 +2212,7 @@ describe("update-cli managed notification recovery", () => {
 				),
 			).rejects.toThrow("exit called");
 			expect(retirementCalls).toBe(1);
-			expect(recoveryCalls).toBe(0);
+			expect(recoveryPaths).toEqual([targetPath]);
 		} finally {
 			fetchSpy.mockRestore();
 			logSpy.mockRestore();

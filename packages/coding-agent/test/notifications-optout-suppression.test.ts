@@ -511,18 +511,22 @@ describe("notification opt-out suppression (#8383)", () => {
 						"notification router replay",
 					);
 
-					// Legacy pre-observer daemon: no observer/positioned/router capability,
-					// only the old tool-activity protocol marker.
+					// Legacy pre-router daemon: no router marker, but it advertises the
+					// role-specific observer capability base-version daemons negotiate.
 					const legacyRouter = await openSocket();
 					legacyRouter.ws.send(
-						JSON.stringify({ type: "hello", protocolVersion: 3, capabilities: [TOOL_ACTIVITY_CAPABILITY] }),
+						JSON.stringify({
+							type: "hello",
+							protocolVersion: 3,
+							capabilities: [SESSION_HOST_OBSERVER_CAPABILITY],
+						}),
 					);
 					legacyRouter.ws.send(
 						JSON.stringify({
 							type: "event_replay",
 							id: "legacy-router-replay",
 							sinceSeq: 0,
-							capabilities: [TOOL_ACTIVITY_CAPABILITY],
+							capabilities: [SESSION_HOST_OBSERVER_CAPABILITY],
 						}),
 					);
 					await waitFor(
@@ -636,14 +640,18 @@ describe("notification opt-out suppression (#8383)", () => {
 
 					const reattachedLegacyRouter = await openSocket();
 					reattachedLegacyRouter.ws.send(
-						JSON.stringify({ type: "hello", protocolVersion: 3, capabilities: [TOOL_ACTIVITY_CAPABILITY] }),
+						JSON.stringify({
+							type: "hello",
+							protocolVersion: 3,
+							capabilities: [SESSION_HOST_OBSERVER_CAPABILITY],
+						}),
 					);
 					reattachedLegacyRouter.ws.send(
 						JSON.stringify({
 							type: "event_replay",
 							id: "legacy-router-replay-after-failure",
 							sinceSeq: 0,
-							capabilities: [TOOL_ACTIVITY_CAPABILITY],
+							capabilities: [SESSION_HOST_OBSERVER_CAPABILITY],
 						}),
 					);
 					await waitFor(
@@ -1710,6 +1718,39 @@ describe("notification opt-out suppression (#8383)", () => {
 						frame => frame.type === "query_response" && frame.id === "ordinary-query",
 					) as { error?: { code?: string } } | undefined;
 					expect(ordinaryResponse?.error?.code).not.toBe("operation_prohibited");
+
+					// An ordinary SDK client negotiating the shared tool-activity capability
+					// is not a notification adapter: its replay and requests stay intact.
+					const toolActivity = await connect([TOOL_ACTIVITY_CAPABILITY]);
+					toolActivity.ws.send(JSON.stringify({ type: "event_replay", id: "tool-activity-replay", fromSeq: 0 }));
+					toolActivity.ws.send(
+						JSON.stringify({
+							type: "query_request",
+							id: "tool-activity-query",
+							query: "session.status",
+							input: {},
+						}),
+					);
+					await waitFor(
+						() =>
+							toolActivity.frames.some(
+								frame => frame.type === "event_replay_result" && frame.id === "tool-activity-replay",
+							) &&
+							toolActivity.frames.some(
+								frame => frame.type === "query_response" && frame.id === "tool-activity-query",
+							),
+						4_000,
+						"ordinary tool-activity SDK responses",
+					);
+					const toolActivityReplay = toolActivity.frames.find(
+						frame => frame.type === "event_replay_result" && frame.id === "tool-activity-replay",
+					) as { ok?: boolean; events?: unknown[] } | undefined;
+					expect(toolActivityReplay?.ok).toBe(true);
+					expect((toolActivityReplay?.events ?? []).length).toBeGreaterThan(0);
+					const toolActivityQuery = toolActivity.frames.find(
+						frame => frame.type === "query_response" && frame.id === "tool-activity-query",
+					) as { error?: { code?: string } } | undefined;
+					expect(toolActivityQuery?.error?.code).not.toBe("operation_prohibited");
 				} finally {
 					for (const ws of openSockets.splice(0)) ws.close();
 					await handlers.get("session_shutdown")?.({ type: "session_shutdown" }, ctx);
