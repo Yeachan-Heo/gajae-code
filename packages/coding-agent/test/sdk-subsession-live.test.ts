@@ -44,12 +44,18 @@ test(
 );
 
 test(
+	"an opted-in unsaved CLI parent rebinds hosted children to the narrowed cwd after a committed move",
+	() => runFixture("rescope"),
+	90_000,
+);
+
+test(
 	"F11: disposing during a hosted turn fences its completion from the next CLI parent",
 	() => runFixture("dispose-in-flight"),
 	90_000,
 );
 
-async function runFixture(scenario: "complete" | "dispose-in-flight") {
+async function runFixture(scenario: "complete" | "dispose-in-flight" | "rescope") {
 	const root = await fs.mkdtemp(path.join(await fs.realpath(tmpdir()), "gjc-subsession-live-"));
 	const agentDir = path.join(root, "agent");
 	const turn = () => ({
@@ -180,13 +186,30 @@ async function runFixture(scenario: "complete" | "dispose-in-flight") {
 									},
 								});
 								expect(session.sessionManager.getSessionFile()).toBeUndefined();
-								const service = sessionSubsessions(session);
+								let service = sessionSubsessions(session);
 								if (!service) throw new Error("Interactive parent did not bind the subsession service");
 								expect(service.list().children).toEqual([]);
 								const parentId = session.sessionManager.getSessionId();
 								if (!(await live(parentId)))
 									throw new Error("CLI parent registration is not live before spawn.");
+								let expectedChildCwd = root;
+								if (scenario === "rescope") {
+									const narrow = path.join(root, "narrow");
+									await fs.mkdir(narrow, { recursive: true });
+									expectedChildCwd = await fs.realpath(narrow);
+									const previous = service;
+									await session.sessionManager.moveTo(narrow);
+									const rebound = sessionSubsessions(session);
+									if (!rebound) throw new Error("Interactive parent did not rebind the subsession service");
+									expect(rebound).not.toBe(previous);
+									expect(rebound.list().children).toEqual([]);
+									expect(() => previous.spawn({ requestKey: "retired", prompt: "retired" })).toThrow(
+										"closing",
+									);
+									service = rebound;
+								}
 								const child = await service.spawn({ requestKey: "live-seed", prompt: seed.prompt });
+								expect(child.cwd).toBe(expectedChildCwd);
 								const childId = child.sessionId;
 								expect(childId).not.toBe(session.sessionManager.getSessionId());
 								expect(await live(childId)).toBe(true);
@@ -246,7 +269,7 @@ async function runFixture(scenario: "complete" | "dispose-in-flight") {
 						}) as unknown as InteractiveMode,
 				},
 			);
-		for (const seed of scenario === "complete" ? [first] : [first, successor]) {
+		for (const seed of scenario === "dispose-in-flight" ? [first, successor] : [first]) {
 			if (seed === successor) {
 				storage.close();
 				storage = await discoverAuthStorage(agentDir, await resolveStartupAuthConfig(agentDir));

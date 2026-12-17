@@ -4495,38 +4495,17 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				throw new Error("Inherited persisted credential authority is unavailable.");
 			options.inheritedContext.bindCredentialStore(startupAuthConfig.credentialStoreIdentity);
 		}
-		if (
-			isTopLevelSdkSession &&
-			sdkHostEligible &&
-			isInteractiveParent(options) &&
-			options.hasUI &&
-			!notificationsExtensionEligible &&
-			(parentSessionFile || allowPersistedChildren) &&
-			(!options.toolNames || options.toolNames.some(name => name.toLowerCase() === "subsession")) &&
-			startupAuthConfig?.credentialStoreIdentity &&
-			model &&
-			!options.credentialSelector &&
-			!options.preferredCredentialSelector &&
-			!options.customTools?.length &&
-			!options.hookPaths?.length &&
-			!options.additionalExtensionPaths?.length &&
-			!options.mcpConfigPath &&
-			asyncJobManagerOwned &&
-			asyncJobManager &&
-			!masterModeContext &&
-			!lifecycleStartupCapability &&
-			!options.ephemeral &&
-			!options.inheritedContext
-		) {
-			parentCapabilityGrant = await createParentCapabilityGrant(
+		const createParentGrant = async (cwdRoot: string): Promise<ParentCapabilityGrant> => {
+			const expectedSessionFile = sessionManager.getSessionFile();
+			return await createParentCapabilityGrant(
 				parentSessionId,
-				cwd,
+				cwdRoot,
 				() =>
 					hasSession &&
-					(Boolean(parentSessionFile) || allowPersistedChildren) &&
+					(Boolean(expectedSessionFile) || allowPersistedChildren) &&
 					!session.isDisposed &&
 					sessionManager.getSessionId() === parentSessionId &&
-					sessionManager.getSessionFile() === parentSessionFile,
+					sessionManager.getSessionFile() === expectedSessionFile,
 				() => {
 					if (
 						// Root CLI discovers persisted auth before calling the SDK. Other
@@ -4567,6 +4546,31 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					};
 				},
 			);
+		};
+		if (
+			isTopLevelSdkSession &&
+			sdkHostEligible &&
+			isInteractiveParent(options) &&
+			options.hasUI &&
+			!notificationsExtensionEligible &&
+			(parentSessionFile || allowPersistedChildren) &&
+			(!options.toolNames || options.toolNames.some(name => name.toLowerCase() === "subsession")) &&
+			startupAuthConfig?.credentialStoreIdentity &&
+			model &&
+			!options.credentialSelector &&
+			!options.preferredCredentialSelector &&
+			!options.customTools?.length &&
+			!options.hookPaths?.length &&
+			!options.additionalExtensionPaths?.length &&
+			!options.mcpConfigPath &&
+			asyncJobManagerOwned &&
+			asyncJobManager &&
+			!masterModeContext &&
+			!lifecycleStartupCapability &&
+			!options.ephemeral &&
+			!options.inheritedContext
+		) {
+			parentCapabilityGrant = await createParentGrant(cwd);
 			// Only the SDK WebSocket host currently supports the private handshake.
 			// Check credentials before advertising, then again at Broker challenge.
 			try {
@@ -4591,13 +4595,24 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				);
 			}
 		}
-		const parentCapabilityVerify = parentCapabilityGrant?.verify.bind(parentCapabilityGrant);
+		const parentCapabilityVerify: ParentCapabilityGrant["verify"] | undefined = parentCapabilityGrant
+			? challenge =>
+					parentCapabilityGrant
+						? parentCapabilityGrant.verify(challenge)
+						: Promise.resolve({ ok: false, nonce: "", epoch: "" })
+			: undefined;
 		let closeSubsessions: (() => Promise<void>) | undefined;
+		let unregisterSubsessionMoveListener: (() => void) | undefined;
 		let parentHostStopped = false;
+		let subsessionsActive = false;
 		if (parentCapabilityVerify) {
 			registerParentHostCleanup(parentCapabilityVerify, async () => {
 				parentHostStopped = true;
+				subsessionsActive = false;
+				unregisterSubsessionMoveListener?.();
+				unregisterSubsessionMoveListener = undefined;
 				parentCapabilityGrant?.revoke();
+				parentCapabilityGrant = undefined;
 				await closeSubsessions?.();
 			});
 		}
@@ -6446,13 +6461,89 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (autoroutingInactive) session.configWarnings.push(AUTOROUTING_INACTIVE_WARNING);
 		hasSession = true;
 		if (parentCapabilityGrant && asyncJobManager && !parentHostStopped) {
-			closeSubsessions = bindSessionSubsessions(session, {
-				agentDir,
-				cwd,
-				sessionManager,
-				allowPersistedChildren,
-				grant: parentCapabilityGrant,
-				jobs: { manager: asyncJobManager, ownerId: resolvedAgentId },
+			const jobs = { manager: asyncJobManager, ownerId: resolvedAgentId };
+			const bindSubsessions = (grant: ParentCapabilityGrant, sessionCwd: string): (() => Promise<void>) =>
+				bindSessionSubsessions(session, {
+					agentDir,
+					cwd: sessionCwd,
+					sessionManager,
+					allowPersistedChildren,
+					grant,
+					jobs,
+				});
+			subsessionsActive = true;
+			closeSubsessions = bindSubsessions(parentCapabilityGrant, cwd);
+			// Every committed cwd rescope must retire the launch-root grant and
+			// rebind the service/grant to the narrowed cwd before any later spawn.
+			unregisterSubsessionMoveListener = sessionManager.registerAfterMoveListener(async move => {
+				if (
+					!subsessionsActive ||
+					parentHostStopped ||
+					!hasSession ||
+					session.isDisposed ||
+					sessionManager.getSessionId() !== parentSessionId
+				)
+					return;
+				const previousGrant = parentCapabilityGrant;
+				const retire = closeSubsessions;
+				parentCapabilityGrant = undefined;
+				closeSubsessions = undefined;
+				previousGrant?.revoke();
+				// Calling cleanup synchronously removes the service binding and
+				// revokes the old grant before awaiting child/socket disposal.
+				await retire?.();
+				if (
+					!subsessionsActive ||
+					parentHostStopped ||
+					!hasSession ||
+					session.isDisposed ||
+					sessionManager.getSessionId() !== parentSessionId
+				) {
+					subsessionsActive = false;
+					return;
+				}
+				let nextGrant: ParentCapabilityGrant;
+				try {
+					nextGrant = await createParentGrant(move.newCwd);
+				} catch (error) {
+					subsessionsActive = false;
+					logger.warn("Failed to rebind subsession authority after committed session move", {
+						cwd: move.newCwd,
+						error: safeErrorForLog(error),
+					});
+					return;
+				}
+				if (
+					!subsessionsActive ||
+					parentHostStopped ||
+					!hasSession ||
+					session.isDisposed ||
+					sessionManager.getSessionId() !== parentSessionId
+				) {
+					subsessionsActive = false;
+					nextGrant.revoke();
+					return;
+				}
+				parentCapabilityGrant = nextGrant;
+				try {
+					closeSubsessions = bindSubsessions(nextGrant, move.newCwd);
+				} catch (error) {
+					parentCapabilityGrant = undefined;
+					subsessionsActive = false;
+					nextGrant.revoke();
+					logger.warn("Failed to bind subsession service after committed session move", {
+						cwd: move.newCwd,
+						error: safeErrorForLog(error),
+					});
+					throw error;
+				}
+			});
+			session.registerToolSessionTransitionCleanup(() => {
+				subsessionsActive = false;
+				parentCapabilityGrant?.revoke();
+				parentCapabilityGrant = undefined;
+				unregisterSubsessionMoveListener?.();
+				unregisterSubsessionMoveListener = undefined;
 			});
 		}
 		if (taskFacade) {

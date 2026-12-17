@@ -983,6 +983,15 @@ async function defaultConfigValueResolver(config: string): Promise<string | unde
 	return envValue || config;
 }
 
+/**
+ * Stored API keys resolve command, explicit, and bare environment-name references.
+ * Persisted-only hosts must reject every reference shape, including a bare variable
+ * name such as `TERM`, rather than letting the child resolve it from its environment.
+ */
+function isStoredApiKeyReference(key: string): boolean {
+	return key.startsWith("!") || key.startsWith("$") || Object.hasOwn(process.env, key);
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Usage Providers (defaults)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2718,8 +2727,7 @@ export class AuthStorage {
 			this.#hasConfigOverride(provider, owner) ||
 			this.#getCredentialsForProvider(provider).length === 0 ||
 			this.#getCredentialsForProvider(provider).some(
-				credential =>
-					credential.type === "api_key" && (credential.key.startsWith("!") || credential.key.startsWith("$")),
+				credential => credential.type === "api_key" && isStoredApiKeyReference(credential.key),
 			)
 		)
 			throw new Error(
