@@ -133,11 +133,13 @@ import {
 	isContextOverflow,
 	isFastModeEffectiveForProvider,
 	isImageOnlyModel,
+	isSqliteError,
 	isUsageLimitError,
 	modelSupportsMaintenanceCalls,
 	modelSupportsServiceTier,
 	modelSupportsUltrafastTier,
 	modelsAreEqual,
+	type ResolvedOAuthCredential,
 	resolveOAuthStorageProvider,
 	resolveServiceTier,
 	shouldSendServiceTier,
@@ -154,6 +156,7 @@ import {
 	type FallbackAttemptToken,
 	type FallbackTrigger,
 	type FallbackTriggerClass,
+	isRejectedAccessTokenFailure,
 	PROVIDER_PROTOCOL_MISMATCH_ERROR_CODE,
 	SERVER_OVERLOADED_PROVIDER_CODE,
 	STREAM_FIRST_EVENT_TIMEOUT_PROVIDER_CODE,
@@ -161,6 +164,7 @@ import {
 import { isLoopbackHost } from "@gajae-code/ai/utils/loopback-transport";
 import { REPETITION_GUARD_ERROR_CODE } from "@gajae-code/ai/utils/stream-repetition-guard";
 import { GEMINI_HEADER_RUNAWAY_ERROR_CODE } from "@gajae-code/ai/utils/thinking-loop";
+import { withAcpWorkspace } from "./acp-workspace";
 import { AttemptRecordStore } from "./attempt-record-store";
 import {
 	BTW_MAX_ANSWER_UTF8_BYTES,
@@ -387,6 +391,14 @@ import {
 	type SkillWarning,
 } from "../extensibility/skills";
 import { expandSlashCommand, type FileSlashCommand } from "../extensibility/slash-commands";
+import { isAuditBoundaryMessage, RECOVERED_AUDIT_CONTEXT } from "../fresh-audit/compaction";
+import {
+	auditShareAppended,
+	bindAuditTurn,
+	isPendingAudit,
+	pendingAuditForCompaction,
+	preserveAuditContext,
+} from "../fresh-audit/continue";
 import { FRESH_AUDIT_RESTART_MESSAGE_TYPE } from "../fresh-audit/evidence";
 import { isRestartSeedMessage } from "../fresh-audit/seed-provenance";
 import {
@@ -3542,6 +3554,7 @@ interface SessionRecapSnapshot extends SessionRecapTurn {
 
 /** Delivery options of {@link AgentSession.sendCustomMessage}. */
 interface SendCustomMessageOptions {
+	[auditShareAppended]?: (id: string | undefined) => void;
 	skillWait?: SkillSelectionWait;
 	expectedPromptHandle?: string;
 	triggerTurn?: boolean;
@@ -3595,6 +3608,11 @@ function compactionFailureDiagnostics(error: unknown): {
 		...(diagnostic !== undefined ? { providerCategory: diagnostic.category } : {}),
 		...(diagnostic?.code !== undefined ? { providerCode: diagnostic.code } : {}),
 	};
+}
+
+function reportQueuedResultListenerFailure(): void {
+	// A listener can throw an object whose own error properties throw on access.
+	logger.warn("Queued awaited result listener failed");
 }
 
 export class AgentSession {
@@ -4719,6 +4737,9 @@ export class AgentSession {
 		this.#managedFallbackNextCredentialOverride = undefined;
 		this.#managedFallbackTriedCredentialRowsGeneration = this.#promptGeneration;
 		this.#codexCredentialModelUnavailableRetried = false;
+		this.#rejectedOAuthRefreshTriedRows.clear();
+		this.#rejectedOAuthCredential = undefined;
+		this.#rejectedOAuthCredentialsByMessage = new WeakMap();
 	}
 
 	#markRetryReplayUnsafe(): void {
@@ -4776,6 +4797,12 @@ export class AgentSession {
 	#managedFallbackQuotaCeilingModels = new Set<string>();
 	/** One content-free retry is allowed after Codex says the active account lacks the model. */
 	#codexCredentialModelUnavailableRetried = false;
+	/**
+	 * OAuth rows already force-refreshed this prompt after the provider rejected
+	 * their unexpired access token. One refresh per row per prompt: a second
+	 * rejection of the fresh token is a real auth failure, not a stale token.
+	 */
+	#rejectedOAuthRefreshTriedRows = new Set<number>();
 	#retryAttempt = 0;
 	#retryPromise: Promise<void> | undefined = undefined;
 	#retryResolve: (() => void) | undefined = undefined;
@@ -4794,6 +4821,9 @@ export class AgentSession {
 	#managedFallbackActiveCredentialRows = new Map<string, Map<string, Set<number>>>();
 	/** Currently captured credential after a managed request resolves its API key for tracking same-turn rows. */
 	#managedFallbackCapturedCredential = new Map<string, { credentialKind: string; rowId: number }>();
+	/** Exact OAuth identity resolved for the current dispatched request. */
+	#rejectedOAuthCredential: ResolvedOAuthCredential | undefined;
+	#rejectedOAuthCredentialsByMessage = new WeakMap<AssistantMessage, ResolvedOAuthCredential>();
 	/** One exact same-turn credential choice for the next managed request's API-key resolution. */
 	#managedFallbackNextCredentialOverride:
 		| { modelKey: string; storageProvider: string; rowId: number; credentialKind: string }
@@ -4981,11 +5011,34 @@ export class AgentSession {
 	 * this undefined and **MUST NOT** dispose the global instance on teardown.
 	 */
 	readonly #ownedAsyncJobManager: AsyncJobManager | undefined;
-	readonly #awaitedJobs = new AwaitedJobs();
+	// A switch may temporarily load a target while the predecessor's job finishes.
+	readonly #awaitedJobs = new AwaitedJobs(job => {
+		this.#awaitedOwners.set(job, {
+			manager: this.sessionManager,
+			id: this.sessionManager.getSessionId(),
+			file: this.sessionManager.getSessionFile(),
+		});
+	});
 	#activeHeldAwaitedTurn = false;
 	#deferHeldAwaitedResults = false;
 	#awaitedResultPending = false;
 	#awaitedResultGeneration = 0;
+	/** In-process observers of awaited results entering the yield queue; one wrapper per subscription. */
+	readonly #queuedAwaitedResultListeners = new Set<{ listener: () => void }>();
+	#queuedAwaitedResultNoticeScheduled = false;
+	#awaitedOwners = new WeakMap<AsyncJob, { manager: SessionManager; id: string; file: string | undefined }>();
+	#queuedAwaitedToken = 0;
+	readonly #isQueuedAwaitedEntry = (entry: unknown): boolean => {
+		if (!entry || typeof entry !== "object") return false;
+		const job = (entry as { job?: AsyncJob }).job;
+		if (!job) return false;
+		const owner = this.#awaitedOwners.get(job);
+		return (
+			owner?.manager === this.sessionManager &&
+			owner.id === this.sessionManager.getSessionId() &&
+			owner.file === this.sessionManager.getSessionFile()
+		);
+	};
 	/** Awaited result batches taken out of the queue and not yet accepted or refused: a queue drop cannot reach them. */
 	#awaitedDeliveriesInFlight = 0;
 	/** Counts queue drops, so a delivery can tell that one happened while it was in flight. */
@@ -6141,6 +6194,12 @@ export class AgentSession {
 			// A failed unlock must not keep the transition lease busy.
 			logger.warn("Session claim settle failed at transition end", { error: String(error) });
 		}
+		// No Stop token may cross a transition, including a failed adoption that
+		// restores the original manager before its rollback promise settles.
+		if (this.yieldQueue.hasQueuedAwaitedResult()) {
+			this.#queuedAwaitedToken++;
+			this.#scheduleQueuedAwaitedResultNotice();
+		}
 		this.#sessionTransitionKind = undefined;
 		this.#automaticMaintenanceActive = false;
 		this.#sessionTransitionCommitted = false;
@@ -6494,8 +6553,17 @@ export class AgentSession {
 		}
 		return true;
 	}
-	/**
-	 * Allocate a FRESH prompt attempt/lineage for an allowed owned-completion
+	#discardClosedTurnSuccessors(): void {
+		// Check before advancing the epoch, while the aborted turn's fence is
+		// still visible. External context and authorized job completions survive.
+		if (this.#pendingNextTurnMessages.length > 0 && this.#isTurnContinuationBlocked()) {
+			this.#pendingNextTurnMessages = this.#pendingNextTurnMessages.filter(
+				entry => entry.origin !== "turn" || ownedCompletionResumeAction(entry.message as never) !== "ordinary",
+			);
+		}
+	}
+
+	/** Allocate a FRESH prompt attempt/lineage for an allowed owned-completion
 	 * delivery (corrected turn semantics). The new turn gets a new attempt epoch
 	 * and an opaque lineage id; it never reuses the aborted attempt's epoch and
 	 * is not a retry/TTSR/steering/successor of the aborted turn. The caller
@@ -7496,7 +7564,7 @@ export class AgentSession {
 		const originalGetApiKey = this.agent.getApiKey;
 		if (originalGetApiKey) {
 			const invokeOriginalGetApiKey = originalGetApiKey.bind(this.agent);
-			const managedGetApiKey = async (provider: string): Promise<ApiKeyResolution> => {
+			const resolveManagedApiKey = async (provider: string): Promise<ApiKeyResolution> => {
 				const override = this.#managedFallbackNextCredentialOverride;
 				const model = this.model;
 				const controller = this.#defaultFallbackController;
@@ -7535,6 +7603,8 @@ export class AgentSession {
 				if (shouldCapture && model && isAuthenticated(apiKey)) this.#captureManagedFallbackActiveCredential(model);
 				return resolution;
 			};
+			const managedGetApiKey = (provider: string): Promise<ApiKeyResolution> =>
+				this.resolveRequestOAuthCredential(provider, () => resolveManagedApiKey(provider));
 			this.agent.getApiKey = managedGetApiKey;
 			this.#restoreManagedFallbackGetApiKey = () => {
 				if (this.agent.getApiKey === managedGetApiKey) this.agent.getApiKey = originalGetApiKey;
@@ -7594,7 +7664,10 @@ export class AgentSession {
 					const job = (entry as { job?: AsyncJob }).job;
 					if (job?.awaited) this.#ownedAsyncJobManager?.retainDeliveryClaim(job);
 				}
+				if (entries.some(this.#isQueuedAwaitedEntry)) this.#scheduleQueuedAwaitedResultNotice();
 			},
+			isAwaitedResult: this.#isQueuedAwaitedEntry,
+			onAwaitedResultQueued: () => this.#scheduleQueuedAwaitedResultNotice(),
 			onEmptyFlush: () => {
 				this.#awaitedResultPending = false;
 			},
@@ -9094,6 +9167,80 @@ export class AgentSession {
 		return this.#awaitedJobs.holding || this.#awaitedResultPending;
 	}
 
+	/**
+	 * Generation of the awaited result batch while at least one awaited job's
+	 * result sits in the yield queue, i.e. exactly what an abort's queue drop
+	 * would discard. `undefined` while awaited jobs are still running, while their outcome
+	 * is formatting, once a batch left the queue for delivery, and for queued
+	 * results of jobs that were not awaited. A later batch or a predecessor
+	 * retirement advances the generation, so a stale value never matches again.
+	 */
+	get queuedAwaitedResultGeneration(): number | undefined {
+		return !this.#isDisposed && this.#sessionTransitionKind === undefined && this.yieldQueue.hasQueuedAwaitedResult()
+			? this.#queuedAwaitedToken
+			: undefined;
+	}
+
+	/** Synchronous idle-only cancellation. Unlike abort, this never clears unrelated ingress. */
+	discardQueuedAwaitedResult(generation: number): boolean {
+		if (
+			this.isStreaming ||
+			this.#awaitedDeliveriesInFlight ||
+			!Number.isSafeInteger(generation) ||
+			generation !== this.queuedAwaitedResultGeneration
+		)
+			return false;
+		const discarded = new Set<string>();
+		if (
+			!this.yieldQueue.discardAwaitedResults(entries => {
+				this.#awaitedResultPending = false;
+				this.#queuedAwaitedToken++;
+				this.#releaseDroppedYieldEntries("async-result", entries, discarded);
+			})
+		)
+			return false;
+		this.yieldQueue.rearmIdle();
+		this.#reportDiscardedAwaitedResults(discarded);
+		return true;
+	}
+
+	/**
+	 * In-process notification that an awaited result entered the yield queue,
+	 * by enqueue, by retention after a rejected delivery, or by a transition
+	 * settling with a retained outcome. Listeners
+	 * run on a later microtask, coalesced, only while
+	 * {@link queuedAwaitedResultGeneration} is still defined; they never run
+	 * inside a queue operation, and a throwing or rejecting listener is logged
+	 * without affecting delivery or other listeners. Disposal drops every
+	 * subscription. Returns an idempotent unsubscribe.
+	 */
+	onQueuedAwaitedResult(listener: () => void): () => void {
+		if (this.#isDisposed) return () => {};
+		const subscription = { listener };
+		this.#queuedAwaitedResultListeners.add(subscription);
+		return () => {
+			this.#queuedAwaitedResultListeners.delete(subscription);
+		};
+	}
+
+	#scheduleQueuedAwaitedResultNotice(): void {
+		if (this.#queuedAwaitedResultNoticeScheduled || this.#queuedAwaitedResultListeners.size === 0) return;
+		this.#queuedAwaitedResultNoticeScheduled = true;
+		queueMicrotask(() => {
+			this.#queuedAwaitedResultNoticeScheduled = false;
+			if (this.#isDisposed || this.queuedAwaitedResultGeneration === undefined) return;
+			for (const subscription of [...this.#queuedAwaitedResultListeners]) {
+				if (this.queuedAwaitedResultGeneration === undefined) break;
+				if (!this.#queuedAwaitedResultListeners.has(subscription)) continue;
+				try {
+					void Promise.resolve(subscription.listener()).catch(reportQueuedResultListenerFailure);
+				} catch {
+					reportQueuedResultListenerFailure();
+				}
+			}
+		});
+	}
+
 	async #holdAwaitedJobs(signal: AbortSignal): Promise<AgentMessage[] | undefined> {
 		if (!this.#activeHeldAwaitedTurn) return undefined;
 		let changed = Promise.withResolvers<void>();
@@ -9162,6 +9309,8 @@ export class AgentSession {
 		// A held queue never reaches its stale checks. Retire both the dependency
 		// and its parked ingress at adoption, even for sessions without an agent id.
 		this.#awaitedJobs.clear();
+		// Old rows can survive until asynchronous handoff cleanup finishes.
+		this.#awaitedOwners = new WeakMap();
 		this.#awaitedResultGeneration++;
 		this.#awaitedResultPending = false;
 		this.#deferHeldAwaitedResults = false;
@@ -9240,6 +9389,7 @@ export class AgentSession {
 			);
 			if (!isCurrent() || this.#isDisposed) return;
 			this.#awaitedResultGeneration++;
+			this.#queuedAwaitedToken++;
 			this.#awaitedResultPending = true;
 			for (const entry of entries) {
 				this.#ownedAsyncJobManager?.retainDeliveryClaim(entry.job);
@@ -10466,6 +10616,10 @@ export class AgentSession {
 		// reorder ahead of the branch entries they respond to.
 		if (event.type === "message_end" && event.message.role === "assistant") {
 			this.#lastAssistantMessage = event.message;
+			if (this.#rejectedOAuthCredential && isRejectedAccessTokenFailure(event.message.transportFailure)) {
+				this.#rejectedOAuthCredentialsByMessage.set(event.message, this.#rejectedOAuthCredential);
+			}
+			this.#rejectedOAuthCredential = undefined;
 			this.#lastAssistantAdmissionByMessage.set(event.message, canonicalAdmission);
 			// The Agent appended this message to its state before dispatching the event, so the
 			// history here is exactly the committed prefix a /btw side chat would extend.
@@ -14370,6 +14524,7 @@ export class AgentSession {
 			this.#abortAdmissionEpoch++;
 			this.#isDisposed = true;
 			this.#promptRunAcceptedObservers.clear();
+			this.#queuedAwaitedResultListeners.clear();
 			this.retireSessionAgentModelOverrides();
 			revokeExactMcpControls(this);
 			// Dispose disconnects the Agent event bridge before bounded abort cleanup;
@@ -14529,6 +14684,7 @@ export class AgentSession {
 		await awaitDisposeStep("active cwd readers", this.sessionManager.joinCwdReaders(), true);
 		this.#isDisposed = true;
 		this.#promptRunAcceptedObservers.clear();
+		this.#queuedAwaitedResultListeners.clear();
 		// Clear TTSR state as part of session teardown.
 		this.#settledToolTtsrReminders.clear();
 		// Reject new direct Python starts as soon as disposal begins (synchronously,
@@ -17750,8 +17906,9 @@ export class AgentSession {
 		return { hindsightRecall, hindsightState };
 	}
 
-	/** Main startup calls this exactly once, after a strict open returned `kind: "opened"`. */
+	/** Continue a strict startup resume or the explicitly selected, persisted audit turn. */
 	async continuePersistedHistory(): Promise<void> {
+		const audit = pendingAuditForCompaction(this);
 		this.#assertTranscriptAcceptsTurn();
 		this.#assertExternalSessionIngress();
 		this.#assertRecoveryHydrationPromoted();
@@ -17780,6 +17937,10 @@ export class AgentSession {
 		let hindsightRecall: string | undefined;
 		let continuationSdkRunToken: string | undefined;
 		try {
+			// The share is already in history. Only check current size: replaying the
+			// previous assistant's maintenance can independently schedule a retry.
+			if (audit)
+				await this.#checkEstimatedContextBeforePrompt(this.#pendingNextTurnMessages.map(entry => entry.message));
 			// Race the entire preparation (volatile context, hindsight) against the preflight signal.
 			// If abort occurs during preparation, the signal is checked before Agent.continue.
 			const preparedState = await this.#awaitPromptPreflight(
@@ -17797,9 +17958,26 @@ export class AgentSession {
 			// A queued microtask can abort after the helper's final check but before
 			// this continuation resumes. Keep this check adjacent to run admission.
 			this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
-			await this.agent.continue({
+			if (audit) {
+				this.#assertTranscriptAcceptsTurn();
+				if (!pendingAuditForCompaction(this) || this.agent.state.isStreaming || this.#livePromptsInFlight() > 1)
+					throw promptPreflightCancelledError();
+				this.#discardClosedTurnSuccessors();
+				this.#resumeFromOwnedCompletion();
+				this.#resetRetryReplaySafety();
+				bindAuditTurn(this);
+			}
+			// The audit is already persisted. Only the queued context is new input.
+			const count = audit ? this.#pendingNextTurnMessages.length : 0;
+			const context: AgentMessage[] = [];
+			if (count) this.#appendEligibleRootContext(context, count);
+			const options = {
 				...this.#managedFallbackPromptOptions(),
 				onRunAccepted: (handle: AttemptRunHandle) => {
+					// An explicit review is a new root. Startup resumes and same-turn
+					// overflow retries must not replenish the recovery budget.
+					if (audit) this.#overflowMaintenanceAttempts = 0;
+					if (count) this.#consumeRootContext(count);
 					continuationSdkRunToken = this.#activeSdkRunToken;
 					this.#acceptSdkAttemptRun(
 						handle,
@@ -17810,7 +17988,9 @@ export class AgentSession {
 					);
 					if (hindsightRecall) hindsightState?.markRecallSnippetInjected(hindsightRecall);
 				},
-			});
+			};
+			if (context.length) await this.agent.prompt(context, options);
+			else await this.agent.continue(options);
 			if (continuationSdkRunToken === undefined) await this.#waitForPostPromptRecovery();
 		} catch (error) {
 			if (isPromptPreflightCancelledError(error)) {
@@ -20213,24 +20393,7 @@ export class AgentSession {
 		// session being handed off.
 		this.#assertNoHandoffTransition();
 		const inFlightPrompt = this.#beginInFlight();
-		// Discard hidden next-turn successors queued by a PREVIOUS turn that a
-		// terminal abort closed. This must run BEFORE the admission bump below:
-		// once the new root turn advances the epoch, the fence lookup can no
-		// longer find the aborted turn's scope, and the pending messages would
-		// otherwise be injected into this new prompt (review thread P2).
-		if (this.#pendingNextTurnMessages.length > 0 && this.#isTurnContinuationBlocked()) {
-			// Discard only TURN-origin hidden successors of the fenced attempt;
-			// external/background next-turn context (extension triggers,
-			// autoresearch) must survive (review thread P2). AUTHORIZED
-			// owned-completion envelopes are preserved too: a monitor
-			// notification queued via the deferred path (default origin "turn")
-			// is an authorized completion from work left running by a PRIOR
-			// scope:"turn" abort and must still reach followUp/prompt (review
-			// thread P1).
-			this.#pendingNextTurnMessages = this.#pendingNextTurnMessages.filter(
-				entry => entry.origin !== "turn" || ownedCompletionResumeAction(entry.message as never) !== "ordinary",
-			);
-		}
+		this.#discardClosedTurnSuccessors();
 		// NEW ROOT TURN: advance the attempt epoch before minting the lineage so
 		// consecutive non-aborted turns never share (lineageIdHash, epoch). A
 		// terminal abort of turn B must never capture turn A's left-running
@@ -20311,9 +20474,24 @@ export class AgentSession {
 			}
 
 			// Check if we need to compact before sending (catches aborted responses)
+			const suppressAuditContext =
+				isAuditBoundaryMessage(message) ||
+				(options?.prependMessages?.some(isAuditBoundaryMessage) ?? false) ||
+				this.#pendingNextTurnMessages.some(entry => isAuditBoundaryMessage(entry.message));
 			const lastAssistant = this.#findLastAssistantMessage();
 			if (lastAssistant && !options?.skipCompactionCheck) {
-				if ((await this.#checkCompaction(lastAssistant, false)) === "aborted") {
+				if (
+					(await this.#checkCompaction(
+						lastAssistant,
+						false,
+						undefined,
+						undefined,
+						undefined,
+						undefined,
+						false,
+						suppressAuditContext,
+					)) === "aborted"
+				) {
 					throw promptPreflightCancelledError();
 				}
 			}
@@ -20562,10 +20740,7 @@ export class AgentSession {
 				// abort must be dropped (and fresh ones allocate a fresh lineage)
 				// even though the deferred queueing path never ran the classifier
 				// (review thread P1).
-				for (const entry of this.#pendingNextTurnMessages.slice(0, pendingNextTurnMessageCount)) {
-					if (ownedCompletionResumeAction(entry.message as never) === "drop") continue;
-					messages.push(entry.message);
-				}
+				this.#appendEligibleRootContext(messages, pendingNextTurnMessageCount);
 				messages.push(...fileMentionMessages);
 				if (hindsightRecall) {
 					// Recall is provider-only context for this request. It must precede
@@ -20665,17 +20840,7 @@ export class AgentSession {
 						recallMarked = true;
 						this.getHindsightSessionState()?.markRecallSnippetInjected(hindsightRecall);
 					}
-					if (pendingNextTurnMessageCount > 0) {
-						// The captured prefix is consumed here whether its entries were
-						// injected or dropped. Settle every owned envelope at this
-						// consumption boundary; the helper retains registrations whose
-						// jobs are still running, while non-persistent monitor jobs
-						// already cancelled after delivery cannot produce another
-						// settlement (review thread P2).
-						const consumedPrefix = this.#pendingNextTurnMessages.slice(0, pendingNextTurnMessageCount);
-						this.#settleDeliveredOwnedRegistrations(consumedPrefix.map(entry => entry.message));
-						this.#pendingNextTurnMessages.splice(0, pendingNextTurnMessageCount);
-					}
+					if (pendingNextTurnMessageCount > 0) this.#consumeRootContext(pendingNextTurnMessageCount);
 					if (this.#cancelAndSubmitInProgress) this.#cancelAndSubmitPendingNextTurnDrained = true;
 				},
 			};
@@ -21530,6 +21695,19 @@ export class AgentSession {
 		this.#cancelAndSubmitAbortOutcomeProviderForTests = provider;
 	}
 
+	#appendEligibleRootContext(messages: AgentMessage[], count: number): void {
+		for (const entry of this.#pendingNextTurnMessages.slice(0, count)) {
+			if (ownedCompletionResumeAction(entry.message as never) !== "drop") messages.push(entry.message);
+		}
+	}
+
+	// Only an accepted root consumes the captured prefix. Settle delivered and
+	// denied envelopes alike; registrations for running jobs stay live.
+	#consumeRootContext(count: number): void {
+		const prefix = this.#pendingNextTurnMessages.splice(0, count);
+		this.#settleDeliveredOwnedRegistrations(prefix.map(entry => entry.message));
+	}
+
 	#queueHiddenNextTurnMessage(
 		message: CustomMessage,
 		triggerTurn: boolean,
@@ -21757,7 +21935,11 @@ export class AgentSession {
 		this.yieldQueue.clear((kind, entries) => this.#releaseDroppedYieldEntries(kind, entries, discarded));
 		this.#yieldDropEpoch++;
 		if (this.#awaitedDeliveriesInFlight === 0) this.#awaitedResultPending = false;
-		if (discarded?.size) {
+		if (discarded) this.#reportDiscardedAwaitedResults(discarded);
+	}
+
+	#reportDiscardedAwaitedResults(discarded: Set<string>): void {
+		if (discarded.size) {
 			this.emitNotice(
 				"warning",
 				`Stop discarded queued results for awaited jobs: ${[...discarded].join(", ")}.`,
@@ -22062,7 +22244,7 @@ export class AgentSession {
 				return;
 			}
 			this.agent.appendMessage(appMessage);
-			await this.#appendCustomMessageEntry(
+			const entryId = await this.#appendCustomMessageEntry(
 				message.customType,
 				message.content,
 				message.display,
@@ -22071,6 +22253,7 @@ export class AgentSession {
 				getSessionMessageObservationId(appMessage),
 				this.#explicitUserSkillMessages.has(appMessage),
 			);
+			options[auditShareAppended]?.(entryId);
 
 			return;
 		}
@@ -23191,6 +23374,19 @@ export class AgentSession {
 		return snapshot.activeSkills.some(entry => !isWorkflowContinuationInert(entry.skill, entry.phase));
 	}
 
+	// A live selection keeps the original instruction. Reopen restores only
+	// advisory data, never the live selection or its turn admission.
+	#buildMaintenanceMessages(): AgentMessage[] {
+		const { messages } = this.buildDisplaySessionContext();
+		const review = pendingAuditForCompaction(this);
+		if (review && !messages.some(message => isPendingAudit(this, message))) {
+			const recovered = messages[1];
+			if (recovered?.role === "custom" && recovered.customType === RECOVERED_AUDIT_CONTEXT) messages[1] = review;
+			else messages.push(review);
+		}
+		return messages;
+	}
+
 	async #applyCompactionPostAppend(
 		compactionEntryId: string,
 		firstKeptEntryId: string,
@@ -23199,8 +23395,7 @@ export class AgentSession {
 		this.#assertRecoveryPublicationSafe();
 		const eviction = this.sessionManager.evictCompactedContent(firstKeptEntryId, compactionEntryId);
 		if (eviction.evictedEntries > 0) await this.sessionManager.rewriteEntries();
-		const sessionContext = this.buildDisplaySessionContext();
-		this.agent.replaceMessages(sessionContext.messages, {
+		this.agent.replaceMessages(this.#buildMaintenanceMessages(), {
 			historyRewrite: { reason: "compaction", preserveSeededPrefix: true },
 		});
 		// Compaction can evict a previously injected goal/plan-mode-context copy from
@@ -28722,8 +28917,7 @@ export class AgentSession {
 				...reminderResult.changed,
 			]);
 			await this.sessionManager.rewriteEntries();
-			const sessionContext = this.buildDisplaySessionContext();
-			this.agent.replaceMessages(sessionContext.messages, {
+			this.agent.replaceMessages(this.#buildMaintenanceMessages(), {
 				historyRewrite: { reason: "tool-output-prune", preserveSeededPrefix: true },
 			});
 			this.#contextUsageCache = undefined;
@@ -29080,6 +29274,7 @@ export class AgentSession {
 				if (compactionAbortController.signal.aborted) {
 					throw new CompactionCancelledError();
 				}
+				preserveData = preserveAuditContext(this, pathEntries, preserveData);
 				const compactionEntryId = compactionManager.appendCompaction(
 					summary,
 					shortSummary,
@@ -29624,6 +29819,8 @@ export class AgentSession {
 		sdkOwnership?: SdkContinuationOwnership,
 		/** The ended run carries remote input; a continuation keeps it, with or without an SDK token. */
 		remoteInput = false,
+		/** An unrelated incoming user root must not carry a prior audit into the new cut. */
+		suppressAuditContext = false,
 	): Promise<boolean | "aborted"> {
 		// Safety stops are terminal and must not trigger context maintenance.
 		if (
@@ -29720,6 +29917,7 @@ export class AgentSession {
 					signal: ownershipSignal,
 					sdkOwnership,
 					remoteInput,
+					suppressAuditContext,
 				});
 				if (status.kind === "aborted" && status.source !== "hook") return "aborted";
 				return "continuationScheduled" in status && status.continuationScheduled === true;
@@ -29780,6 +29978,7 @@ export class AgentSession {
 					signal: ownershipSignal,
 					sdkOwnership,
 					remoteInput,
+					suppressAuditContext,
 				});
 				if (status.kind === "aborted" && status.source !== "hook") return "aborted";
 			}
@@ -30006,7 +30205,10 @@ export class AgentSession {
 			await this.#prePromptContextCheckPromise;
 		}
 
-		const checkPromise = this.#checkEstimatedContextBeforePromptOnce(pendingMessages);
+		const checkPromise = this.#checkEstimatedContextBeforePromptOnce(
+			pendingMessages,
+			pendingMessages.some(isAuditBoundaryMessage),
+		);
 		this.#prePromptContextCheckPromise = checkPromise;
 		try {
 			await checkPromise;
@@ -30063,7 +30265,10 @@ export class AgentSession {
 		};
 	}
 
-	async #checkEstimatedContextBeforePromptOnce(pendingMessages: readonly AgentMessage[]): Promise<void> {
+	async #checkEstimatedContextBeforePromptOnce(
+		pendingMessages: readonly AgentMessage[],
+		suppressAuditContext: boolean,
+	): Promise<void> {
 		const model = this.model;
 		if (!model) return;
 		const contextWindow = model.contextWindow ?? 0;
@@ -30077,6 +30282,7 @@ export class AgentSession {
 				continueAfterMaintenance: false,
 				deferHandoffMaintenance: false,
 				force: true,
+				suppressAuditContext,
 			});
 			if (status.kind === "aborted" && status.source !== "hook") throw promptPreflightCancelledError();
 			return;
@@ -30117,6 +30323,7 @@ export class AgentSession {
 			const status = await this.#runAutoCompaction("threshold", false, false, {
 				continueAfterMaintenance: false,
 				deferHandoffMaintenance: false,
+				suppressAuditContext,
 			});
 			if (status.kind === "aborted" && status.source !== "hook") throw promptPreflightCancelledError();
 		}
@@ -31545,6 +31752,8 @@ export class AgentSession {
 			sdkOwnership?: SdkContinuationOwnership;
 			/** The run being maintained carries remote input; its auto-continuation keeps it. */
 			remoteInput?: boolean;
+			/** Suppress fresh-audit carry-forward for an unrelated incoming user root. */
+			suppressAuditContext?: boolean;
 		},
 	): Promise<AutoCompactionTerminalStatus> {
 		if (this.#isDisposed || this.#sessionAdmissionClosing) return Promise.resolve({ kind: "skipped" });
@@ -31567,6 +31776,8 @@ export class AgentSession {
 			resourceRunId?: string;
 			sdkOwnership?: SdkContinuationOwnership;
 			remoteInput?: boolean;
+			/** Suppress fresh-audit carry-forward for an unrelated incoming user root. */
+			suppressAuditContext?: boolean;
 		},
 	): Promise<AutoCompactionTerminalStatus> {
 		const compactionSettings = this.settings.getGroup("compaction");
@@ -31582,7 +31793,9 @@ export class AgentSession {
 		// threshold crossing — treat it as a benign skip like maintenance being off.
 		// A session_before_compact hook can still serve context-full maintenance
 		// without a model call, so it keeps the session eligible.
-		const handoffSelected = compactionSettings.strategy === "handoff" && reason !== "overflow";
+		// "Continue here" owns the current transcript until the first response.
+		const handoffSelected =
+			compactionSettings.strategy === "handoff" && reason !== "overflow" && !pendingAuditForCompaction(this);
 		const maintenanceModel = this.#getMaintenanceModel();
 		const reachableModels =
 			handoffSelected && maintenanceModel ? [maintenanceModel] : this.#getCompactionModelCandidates();
@@ -31610,13 +31823,7 @@ export class AgentSession {
 			return { kind: "failed", errorMessage };
 		}
 		const generation = this.#promptGeneration;
-		if (
-			options?.deferHandoffMaintenance !== false &&
-			!deferred &&
-			reason !== "overflow" &&
-			reason !== "idle" &&
-			compactionSettings.strategy === "handoff"
-		) {
+		if (options?.deferHandoffMaintenance !== false && !deferred && reason !== "idle" && handoffSelected) {
 			this.#schedulePostPromptTask(
 				async signal => {
 					await Promise.resolve();
@@ -31628,8 +31835,7 @@ export class AgentSession {
 			return { kind: "skipped" };
 		}
 
-		let action: "context-full" | "handoff" =
-			compactionSettings.strategy === "handoff" && reason !== "overflow" ? "handoff" : "context-full";
+		let action: "context-full" | "handoff" = handoffSelected ? "handoff" : "context-full";
 		const continueAfterMaintenance = options?.continueAfterMaintenance !== false;
 		let ownsAutoCompactionTransition = false;
 		const acquireAutoCompactionTransition = (): boolean => {
@@ -31674,7 +31880,7 @@ export class AgentSession {
 				trackWorkflowRecoveryProgress: true,
 			});
 
-			if (compactionSettings.strategy === "handoff" && reason !== "overflow") {
+			if (handoffSelected) {
 				await compactionStateSnapshotPromise;
 				if (autoCompactionSignal.aborted || this.#isDisposed || this.#promptGeneration !== generation) {
 					return await emitAborted();
@@ -32147,6 +32353,7 @@ export class AgentSession {
 				return { kind: "aborted", source: "signal" };
 			}
 
+			preserveData = preserveAuditContext(this, pathEntries, preserveData, options?.suppressAuditContext === true);
 			const compactionEntryId = compactionManager.appendCompaction(
 				summary,
 				shortSummary,
@@ -32376,6 +32583,95 @@ export class AgentSession {
 		);
 	}
 
+	/** Internal SDK dispatch seam: capture initial and replacement OAuth resolutions identically. */
+	async resolveRequestOAuthCredential<T extends ApiKeyResolution>(
+		provider: string,
+		resolve: () => Promise<T>,
+	): Promise<T> {
+		this.#rejectedOAuthCredential = undefined;
+		const authStorage = this.#modelRegistry.authStorage;
+		// Without stored credentials there is no OAuth row to mark as rejected.
+		if (!authStorage) return await resolve();
+		const { result, credential } = await authStorage.captureOAuthCredential(resolve);
+		const apiKey = typeof result === "string" ? result : result?.apiKey;
+		const model = this.agent.state.model;
+		const displacedByGatewayAuthorization =
+			model?.transport === "pi-native" &&
+			Object.keys(model.headers ?? {}).some(name => name.toLowerCase() === "authorization");
+		if (
+			!displacedByGatewayAuthorization &&
+			credential?.provider === resolveOAuthStorageProvider(provider) &&
+			credential.apiKey === apiKey
+		) {
+			this.#rejectedOAuthCredential = credential;
+		}
+		return result;
+	}
+
+	/**
+	 * Whether a content-free 401 on the session's OAuth row should force one
+	 * refresh of that row before anything else. Expiry-driven refresh only fires
+	 * near the token's recorded expiry, so a token the provider revoked or expired
+	 * early would otherwise be resent, and rejected, until that expiry passes.
+	 * Pinned credentials (`--api-key`, `--credential`, config keys) and API-key
+	 * rows are never touched.
+	 */
+	#canRefreshRejectedOAuthCredential(message: AssistantMessage): boolean {
+		if (message.stopReason !== "error" || assistantMessageHasVisibleOrToolContent(message)) return false;
+		if (!isRejectedAccessTokenFailure(message.transportFailure)) return false;
+		const model = this.model;
+		if (!model || model.provider !== message.provider) return false;
+		const authStorage = this.#modelRegistry.authStorage;
+		const provider = model.provider;
+		if (
+			this.#modelRegistry.getSessionCredentialType(provider, this.credentialSessionId) !== "oauth" ||
+			this.#hasManagedFallbackCredentialPin(provider) ||
+			authStorage.hasConfigApiKey(provider, this.#modelRegistry.getAuthStorageOwner())
+		) {
+			return false;
+		}
+		const rowId = authStorage.getSessionCredentialRowId(provider, this.credentialSessionId);
+		return rowId !== undefined && !this.#rejectedOAuthRefreshTriedRows.has(rowId);
+	}
+
+	/**
+	 * Force one refresh of the session's OAuth row after the provider rejected its
+	 * access token. Returns true only when the session now resolves a different
+	 * key, so the caller can replay the content-free request on the fresh token.
+	 * A definitive refresh failure disables the row inside AuthStorage, which
+	 * surfaces as a missing-credentials error on the next request.
+	 */
+	async #refreshRejectedOAuthCredential(message: AssistantMessage, signal?: AbortSignal): Promise<boolean> {
+		const rejected = this.#rejectedOAuthCredentialsByMessage.get(message);
+		// Consume before every guard and await: a mismatch cannot poison the next request.
+		this.#rejectedOAuthCredentialsByMessage.delete(message);
+		const model = this.model;
+		if (!model || !rejected || rejected.provider !== resolveOAuthStorageProvider(model.provider)) return false;
+		const authStorage = this.#modelRegistry.authStorage;
+		const credentialSessionId = this.credentialSessionId;
+		const rowId = authStorage.getSessionCredentialRowId(model.provider, credentialSessionId);
+		if (rowId !== rejected.id) return false;
+		const current = authStorage.getOAuthCredentialByRowId(model.provider, rowId);
+		if (current?.access !== rejected.access) return false;
+		this.#rejectedOAuthRefreshTriedRows.add(rowId);
+		const refreshed = await authStorage.refreshRejectedOAuthCredential(model.provider, rejected.apiKey, {
+			signal,
+			sessionId: credentialSessionId,
+			baseUrl: model.baseUrl,
+			modelId: model.id,
+			owner: this.#modelRegistry.getAuthStorageOwner(),
+			rejectedCredentialId: { id: rejected.id, access: rejected.access },
+		});
+		if (!refreshed) return false;
+		try {
+			const freshApiKey = await this.#modelRegistry.getApiKey(model, credentialSessionId);
+			return isAuthenticated(freshApiKey) && freshApiKey !== rejected.apiKey;
+		} catch (error) {
+			if (isSqliteError(error)) throw error;
+			return false;
+		}
+	}
+
 	#canRotateCodexCredential(message: AssistantMessage): boolean {
 		if (!this.#isCodexCredentialModelUnavailable(message)) return false;
 		if (this.#codexCredentialModelUnavailableRetried || assistantMessageHasVisibleOrToolContent(message))
@@ -32460,6 +32756,9 @@ export class AgentSession {
 			this.settings.get("retry.enabled") !== false
 		)
 			return true;
+		// A rejected OAuth access token gets one forced refresh and a same-turn
+		// replay even when auth errors are otherwise terminal for this session.
+		if (this.#canRefreshRejectedOAuthCredential(message)) return true;
 		const managedFallback = this.#defaultFallbackChain().chain.entries.length > 1;
 		// An account-specific model rejection that cannot rotate to another
 		// credential stays terminal only on the session's own retry path; managed
@@ -32880,6 +33179,8 @@ export class AgentSession {
 	}
 
 	async #handleManagedAttemptOutcome(outcome: ManagedAttemptOutcome): Promise<ManagedAttemptDecision> {
+		const rejectedCredential = this.#rejectedOAuthCredential;
+		this.#rejectedOAuthCredential = undefined;
 		const sdkOwnership = this.#captureSdkContinuationOwnership(outcome.scope);
 		// The failed attempt's remote input, with or without an SDK token, for its retry to keep.
 		const outcomeRemoteInput = this.#scopeRemoteInput(outcome.scope);
@@ -33167,6 +33468,9 @@ export class AgentSession {
 				outcome.failure.message,
 				outcome.failure.message.errorMessage || "Model fallback attempt failed",
 			);
+		}
+		if (rejectedCredential && isRejectedAccessTokenFailure(outcome.failure.transportFailure)) {
+			this.#rejectedOAuthCredentialsByMessage.set(outcome.failure.message, rejectedCredential);
 		}
 		return this.#handleRetryableError(
 			outcome.failure.message,
@@ -33967,6 +34271,7 @@ export class AgentSession {
 				: false;
 		}
 		const canRotateCodexCredential = this.#canRotateCodexCredential(message);
+		const canRefreshRejectedOAuthCredential = this.#canRefreshRejectedOAuthCredential(message);
 		if (this.#isCodexCredentialModelUnavailable(message) && !canRotateCodexCredential && !managedFallback) {
 			return managedOutcome
 				? {
@@ -34080,6 +34385,38 @@ export class AgentSession {
 			const mark = await this.#markFailedCredential(trigger);
 			this.#codexCredentialModelUnavailableRetried = true;
 			credentialRotated = mark === "rotated" || (managedFallback && mark === "alternate");
+			if (!credentialRotated && !managedFallback) {
+				return managedOutcome
+					? {
+							type: "terminal",
+							terminal: { stopReason: "error", messages: [message] },
+						}
+					: false;
+			}
+		}
+		// The provider rejected an OAuth access token the store still considers
+		// fresh. Refresh that row once and replay on the new token; when the
+		// refresh fails, fall through to the existing auth-failure handling.
+		if (canRefreshRejectedOAuthCredential && trigger.class === "auth" && !providerRetryCeilingReached) {
+			const activePromptHandle = this.activePromptHandle;
+			const runSignal =
+				this.#runResourceLeaseContext.getStore()?.signal ??
+				(activePromptHandle ? this.#runCancellationDomains.lookup(activePromptHandle)?.signal : undefined);
+			// Unmanaged agent_end runs after the agent has retired its active handle.
+			// Keep that terminal wait cancellable through the post-prompt fence too.
+			const signal = AbortSignal.any([
+				this.#postPromptTasksAbortController.signal,
+				this.#disposeAbortController.signal,
+				...(runSignal ? [runSignal] : []),
+			]);
+			try {
+				credentialRotated = await this.#refreshRejectedOAuthCredential(message, signal);
+			} catch (error) {
+				if (!signal?.aborted) throw error;
+			}
+			if (signal?.aborted || retryCancelled()) {
+				return managedOutcome ? { type: "terminal", terminal: { stopReason: "cancelled" } } : false;
+			}
 			if (!credentialRotated && !managedFallback) {
 				return managedOutcome
 					? {
@@ -35905,7 +36242,11 @@ export class AgentSession {
 			let replyText = "";
 			this.#assertSessionAdmissionOpen();
 			let assistantMessage: AssistantMessage | undefined;
-			for await (const event of streamSimple(model, context, options)) {
+			for await (const event of streamSimple(
+				model,
+				context,
+				withAcpWorkspace(model, options, this.sessionManager),
+			)) {
 				if (event.type === "text_delta") {
 					replyText += event.delta;
 					args.onTextDelta?.(event.delta);
@@ -36110,7 +36451,8 @@ export class AgentSession {
 		};
 		const runAttempt = (context: Context, options: SimpleStreamOptions): Promise<BtwAttemptEnd> => {
 			requestSignal.throwIfAborted();
-			const iterator = streamSimple(scope.model, context, options)[Symbol.asyncIterator]();
+			const scoped = withAcpWorkspace(scope.model, options, this.sessionManager);
+			const iterator = streamSimple(scope.model, context, scoped)[Symbol.asyncIterator]();
 			const consumption = consume(iterator);
 			attempts.push({ iterator, consumption });
 			return awaitEphemeralAbort(consumption, requestSignal);
