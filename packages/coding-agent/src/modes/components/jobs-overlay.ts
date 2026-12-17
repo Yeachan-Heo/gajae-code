@@ -54,16 +54,24 @@ type JobsOverlayAction = "cancel" | "delete";
 export class JobsOverlayComponent extends Container {
 	readonly #controller: JobsOverlayController;
 	readonly #callbacks: JobsOverlayCallbacks;
+	readonly #embedded: boolean;
+	readonly #includeSessionBacked: boolean;
 	#view: JobsOverlayView = "list";
 	#ref: JobRef | undefined;
 	#action: JobsOverlayAction | undefined;
 	#selectList: SelectList | undefined;
 	#listSelection: string | undefined;
 
-	constructor(controller: JobsOverlayController, callbacks: JobsOverlayCallbacks) {
+	constructor(
+		controller: JobsOverlayController,
+		callbacks: JobsOverlayCallbacks,
+		options: { embedded?: boolean; includeSessionBacked?: boolean } = {},
+	) {
 		super();
 		this.#controller = controller;
 		this.#callbacks = callbacks;
+		this.#embedded = options.embedded === true;
+		this.#includeSessionBacked = options.includeSessionBacked !== false;
 		this.#controller.acknowledgeFailures();
 		this.#renderList();
 	}
@@ -80,9 +88,9 @@ export class JobsOverlayComponent extends Container {
 		return this.#view === "detail";
 	}
 	focusJob(id: string): boolean {
-		const items = buildJobsListItems(this.#controller.getSnapshot()).filter(
-			item => parseJobRef(item.value)?.id === id,
-		);
+		const items = buildJobsListItems(this.#controller.getSnapshot(), {
+			includeSessionBacked: this.#includeSessionBacked,
+		}).filter(item => parseJobRef(item.value)?.id === id);
 		if (items.length !== 1) return false;
 		this.getFocus().onSelect?.(items[0]);
 		return true;
@@ -129,14 +137,14 @@ export class JobsOverlayComponent extends Container {
 		selectedValue?: string,
 	): void {
 		this.clear();
-		this.addChild(new DynamicBorder());
+		if (!this.#embedded) this.addChild(new DynamicBorder());
 		this.#selectList = new SelectList(items, maxVisible, getSelectListTheme());
 		this.#selectList.onSelect = onSelect;
 		this.#selectList.onCancel = onCancel;
 		const selectedIndex = items.findIndex(item => item.value === selectedValue);
 		if (selectedIndex >= 0) this.#selectList.setSelectedIndex(selectedIndex);
 		this.addChild(this.#selectList);
-		this.addChild(new DynamicBorder());
+		if (!this.#embedded) this.addChild(new DynamicBorder());
 		this.#callbacks.requestRender();
 	}
 
@@ -146,7 +154,7 @@ export class JobsOverlayComponent extends Container {
 		this.#ref = undefined;
 		this.#action = undefined;
 		const snapshot = this.#controller.getSnapshot();
-		const built = buildJobsListItems(snapshot);
+		const built = buildJobsListItems(snapshot, { includeSessionBacked: this.#includeSessionBacked });
 		const items = built.length > 0 ? built : [{ value: "close", label: "No running or recent jobs" }];
 		if (this.#listSelection && !items.some(item => item.value === this.#listSelection)) {
 			const previous = parseJobRef(this.#listSelection);

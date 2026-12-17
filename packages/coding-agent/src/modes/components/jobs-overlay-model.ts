@@ -79,9 +79,15 @@ export function parseJobRef(value: string): JobRef | null {
  * (newest-first), then read-only folded and ordinary retained jobs. Each async
  * generation appears once, even when it is represented by multiple projections.
  */
-export function buildJobsListItems(snapshot: JobsSnapshot): SelectItem[] {
+export interface JobsListOptions {
+	/** Session-backed Task and hosted-turn observation jobs belong to Sessions, not Jobs. */
+	includeSessionBacked?: boolean;
+}
+
+export function buildJobsListItems(snapshot: JobsSnapshot, options: JobsListOptions = {}): SelectItem[] {
+	const includeSessionBacked = options.includeSessionBacked !== false;
 	const items: SelectItem[] = [];
-	const foldedJobs = snapshot.foldedJobs ?? [];
+	const foldedJobs = (snapshot.foldedJobs ?? []).filter(job => includeSessionBacked || job.kind !== "task");
 	const foldedKeys = new Set(foldedJobs.map(job => snapshotJobKey(job.id, job.generation)));
 	for (const monitor of snapshot.monitors) {
 		// A monitor can also be backgrounded; render it only in the folded section
@@ -102,6 +108,7 @@ export function buildJobsListItems(snapshot: JobsSnapshot): SelectItem[] {
 		});
 	}
 	for (const job of foldedJobs) {
+		if (!includeSessionBacked && job.kind === "task") continue;
 		const state = displayText(job.deliveryState, TRUNCATE_LENGTHS.SHORT);
 		const kind = preview(job.kind, TRUNCATE_LENGTHS.SHORT);
 		const deadLetter = (snapshot.deadLettered ?? []).find(
@@ -133,6 +140,7 @@ export function buildJobsListItems(snapshot: JobsSnapshot): SelectItem[] {
 		...snapshot.monitors.map(job => snapshotJobKey(job.id, job.generation)),
 	]);
 	for (const job of snapshot.jobs ?? []) {
+		if (!includeSessionBacked && job.kind === "task") continue;
 		if (representedKeys.has(snapshotJobKey(job.id, job.generation))) continue;
 		items.push({
 			value: `job:${encodeJobRefPart(job.id)}:${encodeJobRefPart(job.generation)}`,

@@ -41,19 +41,58 @@ j/k select, and Enter focuses. Main Session or roster Escape returns to the unto
 main editor while background work continues. Existing bracket cycling
 remains available. Transcript rows follow live assistant and tool updates.
 
-`i` opens a single-line steer composer for the named child. Input owns navigation
-until Escape cancels or Enter queues the message. Sending is single-flight;
-success explicitly says queued, and failure retains the draft and displays the
-error. Missing, completed, aborted, and paused children cannot receive a steer.
-There is no fallback to the main editor and no implicit resume. The roster shows
-status words independent of color and scrolls a 15-row window. Composer/status
-rows replace footer space rather than growing the full-screen overlay. Long and
-CJK labels use the existing cell-width truncation; Input uses its existing
-grapheme-aware horizontal scrolling. No animation or new theme tokens are added.
+`i` opens a single-line steer composer for a running named child, or a prompt
+composer for an idle open hosted child. Input owns navigation until Escape
+cancels or Enter submits; labels name the exact target and operation, for
+example `Steer review-2 · GJC`, `Prompt review-2 · GJC · idle`, or
+`Steer review-2 · Task`. Sending is single-flight and shows `Sending…` with
+navigation locked and Enter disabled. Accepted hosted steers use queued
+wording until the next steering boundary and prompt acceptance names the turn
+reference; rejected sends retain the draft and show the sanitized reason beside
+the composer. Ambiguous delivery retains the draft, marks delivery unconfirmed,
+and reconciles the same request identity before resubmission. Missing,
+completed, aborted, and paused children, closed hosts, lost attachments, and
+read-only targets name their cause and cannot receive input. There is no
+fallback to the main editor and no implicit resume.
+
+The unified hub frame has sharp borders, the title `Agent Hub · Main <agent>`,
+and one tab line (`[Sessions N !A] Jobs N IRC N unread`) where brackets and
+`selectedBg` mark the active tab and `!N` marks attention. The active tab's
+summary spells out counts by state; Sessions distinguishes Running, Waiting,
+Finished, Error, Paused, Closed, Cancelled, and Unavailable without relying on
+color, and an open idle hosted row says `Finished · prompt available`. At wide
+widths (100+ cells) Sessions renders the roster and focused transcript side by
+side; at narrow widths the focused transcript replaces the roster and focused
+Escape returns to the roster with the same selection. A selected roster preview
+in wide mode is not a second focused editor, and the roster window centers the
+selected identity without letting new arrivals steal it. Roster labels use cell
+width truncation before source/status badges so CJK and long labels never hide
+state.
+
+Wide and narrow layouts both preserve per-target drafts, fold state, and
+manual/follow position across tab switches and resizes. Following shows
+`FOLLOW`; manual scrolling suspends follow, keeps the anchor when events or the
+composer arrive, and bounds new-output guidance to `New output — G to follow`
+until `G` resumes follow or `g` selects the beginning. The shared transcript
+viewer remains the single scroll owner, and Jobs session-backed Task or hosted
+observation jobs are deduplicated into Sessions instead of appearing as Jobs
+rows. Jobs confirmation stays local and non-destructive; failure evidence
+remains visible while acknowledgement happens only on entering Jobs. IRC marks
+only actually presented bodies read and renders explicit elision markers for
+bounded history.
 
 The focused-session tests exercise roster, live, completion, and failure states
-with fake lifecycle events. Captures must retain ANSI styling and identify the
-fixture source; they do not establish a live provider/network run.
+with fake lifecycle events. `test/fixtures/tui/agent-hub-showcase.ts` drives the
+production hub, transcript, Jobs, and IRC renderers with deterministic
+controller events and a fixed clock. Capture with
+`bun packages/coding-agent/scripts/capture-agent-hub-showcase.ts --out <dir>`
+and verify with
+`bun packages/coding-agent/scripts/verify-agent-hub-showcase.ts --out <dir>`;
+artifacts follow the `docs/ui-design-visual-qa.md` contract (`terminal.txt`,
+ANSI-preserving `terminal-ansi.txt`, `terminal.html`, `metadata.json`, and a
+manifest covering 80x24, 120x36, 160x48, ASCII/no-color, narrow CJK, and
+scrolling top/middle/bottom states). Captures must retain ANSI styling and
+identify the fixture source; they do not establish a live provider/network run.
 
 ## Workflow branch and sources
 

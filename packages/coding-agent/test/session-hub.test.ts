@@ -68,7 +68,7 @@ test("inline help follows active context and never takes input from the child", 
 	expect(view()).toContain("j/k:select");
 	keys("?", "j", "\r", "i", "?");
 	expect(view()).not.toContain("Tab/Shift");
-	expect(view()).toContain("Enter:send");
+	expect(view()).toContain("Enter:queue steer");
 	keys(esc, esc, "\t", "\r", "j", "j", "j", "j", "\r");
 	expect(view()).not.toContain("Tab/Shift");
 	expect(view()).toContain("y:confirm");
@@ -199,7 +199,7 @@ test("roster survives empty startup; tab switches retain target, input owns arro
 	keys(esc, "[", "i");
 	expect(view()).toContain("draft");
 	keys(back, back);
-	expect(view()).toContain("> [Task]");
+	expect(view()).toContain("> Subagent #0 [Task] [Running]");
 	expect(actions).toEqual(["ack"]);
 	keys(back);
 	expect(actions).toEqual(["ack", "editor"]);

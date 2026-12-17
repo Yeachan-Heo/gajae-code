@@ -3,7 +3,10 @@ import type { HostedFocusTarget, SubsessionService } from "../sdk/subsession-ser
 import type { SessionMessageEntry } from "../session/session-manager";
 import { type ObservableSession, projectLiveEvent } from "./session-observer-registry";
 
-export type FocusService = Pick<SubsessionService, "subscribeFocus" | "assertFocus" | "read" | "result" | "steer">;
+export type FocusService = Pick<
+	SubsessionService,
+	"subscribeFocus" | "assertFocus" | "read" | "result" | "steer" | "prompt"
+>;
 
 // Keep an uncertain request's identity across closing and reopening the overlay.
 const unconfirmed = new WeakMap<FocusService, Map<string, { text: string; key: string }>>();
@@ -14,11 +17,36 @@ export class HostedFocus {
 	messages: SessionMessageEntry[] = [];
 	status = "Loading transcript…";
 	running = false;
+	turnState: "Running" | "Waiting" | "Finished" | "Error" | "Unavailable" = "Waiting";
 	#off?: () => void;
 	#disposed = false;
 	#reading = false;
 	#dirty = false;
 	#continuation?: { cursor: string; partial: boolean };
+	async prompt(text: string) {
+		const { service, target } = this;
+		const pending = unconfirmed.get(service) ?? new Map<string, { text: string; key: string }>();
+		unconfirmed.set(service, pending);
+		const run = JSON.stringify(["prompt", target.handle]);
+		const prior = pending.get(run);
+		if (prior && prior.text !== text) throw new Error("Delivery unconfirmed; retry the original draft first.");
+		const request = prior ?? { text, key: crypto.randomUUID() };
+		pending.set(run, request);
+		const timeout = Promise.withResolvers<never>();
+		const timer = setTimeout(() => timeout.reject(new Error("Delivery unconfirmed; retry the same draft.")), 10000);
+		try {
+			const turn = await Promise.race([service.prompt(target.handle, text, request.key), timeout.promise]);
+			pending.delete(run);
+			return turn;
+		} catch (error) {
+			if (error instanceof Error && "phase" in error && error.phase === "ambiguous")
+				throw new Error("Delivery unconfirmed; retry the same draft.");
+			if (error instanceof Error && !error.message.startsWith("Delivery unconfirmed")) pending.delete(run);
+			throw error;
+		} finally {
+			clearTimeout(timer);
+		}
+	}
 	async steer(text: string) {
 		const { service, target } = this;
 		const pending = unconfirmed.get(service) ?? new Map<string, { text: string; key: string }>();
@@ -68,6 +96,7 @@ export class HostedFocus {
 	#lost() {
 		this.dispose();
 		this.running = false;
+		this.turnState = "Unavailable";
 		this.status = "Child attachment or run unavailable";
 		this.changed(false);
 	}
@@ -123,8 +152,17 @@ export class HostedFocus {
 			const result = await this.service.result(handle, turn);
 			if (this.#disposed) return;
 			this.service.assertFocus(this.target);
-			this.running = result.status === "in_flight";
-			this.status = `${this.running ? "Running" : `${result.status} · steer unavailable`}${partial || cursor ? " · partial transcript" : ""}`;
+			this.running = result.status === "in_flight" || result.status === "accepted" || result.status === "admitted";
+			this.turnState = this.running
+				? "Running"
+				: result.status === "terminal_ok"
+					? "Finished"
+					: result.status === "failed"
+						? "Error"
+						: result.status === "unknown"
+							? "Unavailable"
+							: "Waiting";
+			this.status = `${this.turnState}${this.turnState === "Finished" ? " · prompt available" : ""}${partial || cursor ? " · partial transcript" : ""}`;
 			const output = this.messages.at(-1)?.id !== messages.at(-1)?.id;
 			this.messages = messages;
 			this.#continuation = cursor ? { cursor, partial } : undefined;
