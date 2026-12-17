@@ -55,6 +55,12 @@ import {
 	reconcileOwnerLifecycle,
 } from "../harness-control-plane/lifecycle-reconciliation";
 import { type ResolvedOwner, RuntimeOwner, resolveOwner, resolveOwnerLive } from "../harness-control-plane/owner";
+import {
+	type OwnerWatchdogExitReason,
+	persistOwnerWatchdogExit,
+	readOwnerWatchdogExit,
+	waitForOwnerShutdown,
+} from "../harness-control-plane/owner-watchdog";
 import { preserveDirtyWorktree } from "../harness-control-plane/preserve";
 import {
 	RECEIPT_SPOOL_DIR_ENV,
@@ -63,7 +69,7 @@ import {
 } from "../harness-control-plane/receipt-spool";
 import { buildReceipt, requiresVanishBeforeAction, type VanishEvidence } from "../harness-control-plane/receipts";
 import { createSdkSessionTransport, spawnNormalHarnessSession } from "../harness-control-plane/sdk-transport";
-import { classifyLeaseStatus, readLease } from "../harness-control-plane/session-lease";
+import { classifyLeaseStatus, readLease, type SessionLease } from "../harness-control-plane/session-lease";
 import { buildResponse, buildStateView, submitUnavailableReason } from "../harness-control-plane/state-machine";
 import {
 	canonicalWorkspacePath,
@@ -347,7 +353,12 @@ interface OwnerExitEvidence {
 	recoveryGuidance: string;
 }
 
+type OwnerRouteResult = "routed" | "not-routed" | "lease-read-failed";
+
 function ownerExitGuidance(reason: string, startupBlocker: boolean): string {
+	if (reason === "owner-lease-read-failed") {
+		return "owner stopped after repeated lease read failures; fix access to the harness state directory, then run `gjc harness recover --session <id>` before retrying";
+	}
 	if (startupBlocker) {
 		return "owner started and reported live but exited before accepting the first prompt; run `gjc harness recover --session <id>` to respawn the owner, then resubmit the prompt";
 	}
@@ -365,9 +376,27 @@ function ownerExitGuidance(reason: string, startupBlocker: boolean): string {
 }
 
 async function buildOwnerExitEvidence(root: string, state: SessionState): Promise<OwnerExitEvidence> {
-	const lease = await readLease(root, state.sessionId);
-	const leaseStatus = classifyLeaseStatus(lease);
 	const events = await readEvents(root, state.sessionId, 0);
+	const generation = events.findLast(event => event.kind === "owner_started")?.writer;
+	const watchdogReason = generation ? await readOwnerWatchdogExit(root, state.sessionId, generation) : null;
+	let leaseReadFailed = false;
+	let lease: SessionLease | null = null;
+	try {
+		lease = await readLease(root, state.sessionId);
+	} catch (error) {
+		if (!watchdogReason) throw error;
+		leaseReadFailed = true;
+	}
+	const leaseStatus = leaseReadFailed ? "unreadable" : classifyLeaseStatus(lease);
+	// Only attribute watchdog exit evidence when the lease was actually readable and
+	// either absent or still names that exact generation. A lease-read failure cannot
+	// prove current ownership (a successor may already hold the lease), so it must
+	// stay distinct from a missing or dead lease.
+	const currentWatchdogReason =
+		!leaseReadFailed &&
+		(!lease || (lease.ownerId === generation?.ownerId && lease.leaseEpoch === generation?.leaseEpoch))
+			? watchdogReason
+			: null;
 	const lastEvent = events.at(-1) ?? null;
 	let lastSignal: string | null = null;
 	let promptAcceptedSeen = false;
@@ -387,10 +416,12 @@ async function buildOwnerExitEvidence(root: string, state: SessionState): Promis
 	// is alive and heartbeating within TTL, so a failed endpoint call is a transient observation gap.
 	// Real owner loss (missing/dead lease) stays terminal and keeps its original reason string so
 	// existing consumers that match on the reason continue to escalate.
-	const terminal = !lease || leaseStatus === "dead";
+	const terminal = !leaseReadFailed && (!lease || leaseStatus === "dead");
 	const transient = leaseStatus === "live";
 	let reason = "owner-not-live";
-	if (!lease) {
+	if (leaseReadFailed) {
+		reason = "owner-lease-read-failed";
+	} else if (!lease) {
 		reason = promptAcceptedSeen && !completedSeen ? "owner-exited-after-prompt-acceptance" : "owner-lease-missing";
 	} else if (leaseStatus === "dead") {
 		reason = promptAcceptedSeen && !completedSeen ? "owner-exited-after-prompt-acceptance" : "owner-process-dead";
@@ -407,6 +438,7 @@ async function buildOwnerExitEvidence(root: string, state: SessionState): Promis
 	const ownerStarted = events.some(event => event.kind === "owner_started");
 	const startupBlocker = terminal && ownerStarted && !promptAcceptedSeen && !completedSeen;
 	if (startupBlocker) reason = "owner-died-before-first-prompt";
+	if (currentWatchdogReason) reason = currentWatchdogReason;
 	return {
 		reason,
 		leaseStatus,
@@ -766,10 +798,12 @@ export default class Harness extends Command {
 
 	async #finalizeVerb(root: string, input: Record<string, unknown>, flagSession: string | undefined): Promise<void> {
 		const sessionId = requireSessionId(input, flagSession);
-		if (await this.#tryOwnerRoute(root, sessionId, "finalize", { ...input, sessionId })) return;
+		if ((await this.#tryOwnerRoute(root, sessionId, "finalize", { ...input, sessionId })) === "routed") return;
 		// finalize is owner-routed; without a live owner, report owner-not-live (start the owner first).
 		const state = await loadState(root, sessionId);
-		writeJson(buildResponse(state, false, { completed: false, reason: "owner-not-live" }, false));
+		const ownerExit = await buildOwnerExitEvidence(root, state);
+		const reason = ownerExit.reason === "owner-lease-read-failed" ? ownerExit.reason : "owner-not-live";
+		writeJson(buildResponse(state, false, { completed: false, reason, ownerExit }, false));
 		process.exitCode = 1;
 	}
 
@@ -781,8 +815,12 @@ export default class Harness extends Command {
 		flagSession: string | undefined,
 	): Promise<void> {
 		const sessionId = flagSession ?? (typeof input.sessionId === "string" ? input.sessionId : undefined);
-		if (sessionId && (await this.#tryOwnerRoute(root, sessionId, verb, { ...input, sessionId }))) return;
-		if (verb === "recover" && sessionId) return this.#recoverWithoutOwner(root, sessionId, input);
+		const ownerRoute = sessionId
+			? await this.#tryOwnerRoute(root, sessionId, verb, { ...input, sessionId })
+			: "not-routed";
+		if (ownerRoute === "routed") return;
+		if (verb === "recover" && sessionId)
+			return this.#recoverWithoutOwner(root, sessionId, input, ownerRoute === "lease-read-failed");
 		return this.#pending(root, verb, input, flagSession);
 	}
 
@@ -806,23 +844,15 @@ export default class Harness extends Command {
 		const owner = new RuntimeOwner({ root, sessionId, transport });
 		const info = await owner.start();
 		writeJson({ ok: true, owner: info });
-		await new Promise<void>(resolve => {
-			const stop = (): void => {
-				clearInterval(timer);
-				process.removeListener("SIGTERM", stop);
-				process.removeListener("SIGINT", stop);
-				resolve();
-			};
-			const timer = setInterval(() => {
-				void resolveOwner(root, sessionId).then(resolved => {
-					if (!resolved.live) stop();
-				});
-			}, 500);
-			timer.unref?.();
-			process.on("SIGTERM", stop);
-			process.on("SIGINT", stop);
-		});
-		await owner.stop();
+		// Publish watchdog evidence only after verified child and endpoint teardown so
+		// callers can treat the generation marker as proof of quiescence.
+		let exitReason: OwnerWatchdogExitReason | null = null;
+		try {
+			exitReason = await waitForOwnerShutdown(root, sessionId, info);
+		} finally {
+			await owner.stop({ preserveUnreadableLease: exitReason !== null });
+		}
+		if (exitReason) await persistOwnerWatchdogExit(root, sessionId, info, exitReason);
 	}
 
 	#buildOwnerCommand(sessionId: string): string[] {
@@ -1391,15 +1421,28 @@ export default class Harness extends Command {
 		if (ownerBlockerReason) process.exitCode = 1;
 	}
 
-	/** Returns true if a live owner handled the verb (response already printed). */
+	/**
+	 * Route a verb to a live owner. Returns "lease-read-failed" when owner routing
+	 * failed on a lease read error with durable watchdog evidence, keeping that
+	 * distinct from a missing owner so callers do not persist lifecycle/recovery
+	 * decisions while current ownership is unknown.
+	 */
 	async #tryOwnerRoute(
 		root: string,
 		sessionId: string,
 		verb: string,
 		input: Record<string, unknown>,
-	): Promise<boolean> {
-		const owner = await resolveOwner(root, sessionId);
-		if (!owner.live || !owner.socketPath) return false;
+	): Promise<OwnerRouteResult> {
+		let owner: ResolvedOwner;
+		try {
+			owner = await resolveOwner(root, sessionId);
+		} catch (error) {
+			const events = await readEvents(root, sessionId, 0);
+			const generation = events.findLast(event => event.kind === "owner_started")?.writer;
+			if (generation && (await readOwnerWatchdogExit(root, sessionId, generation))) return "lease-read-failed";
+			throw error;
+		}
+		if (!owner.live || !owner.socketPath) return "not-routed";
 		const priorSpoolDir = input[RECEIPT_SPOOL_DIR_ENV];
 		try {
 			const fromEnv = resolveReceiptSpoolDir();
@@ -1410,9 +1453,9 @@ export default class Harness extends Command {
 			const res = (await callEndpoint(owner.socketPath, { verb, input })) as { ok?: boolean };
 			writeJson(res);
 			if (res?.ok === false) process.exitCode = 1;
-			return true;
+			return "routed";
 		} catch (error) {
-			if (error instanceof EndpointUnreachableError) return false;
+			if (error instanceof EndpointUnreachableError) return "not-routed";
 			throw error;
 		} finally {
 			if (priorSpoolDir === undefined) delete input[RECEIPT_SPOOL_DIR_ENV];
@@ -1422,15 +1465,22 @@ export default class Harness extends Command {
 
 	async #observe(root: string, input: Record<string, unknown>, flagSession: string | undefined): Promise<void> {
 		const sessionId = requireSessionId(input, flagSession);
-		if (await this.#tryOwnerRoute(root, sessionId, "observe", { ...input, sessionId })) return;
+		const ownerRoute = await this.#tryOwnerRoute(root, sessionId, "observe", { ...input, sessionId });
+		if (ownerRoute === "routed") return;
 		let state = await loadState(root, sessionId);
 		const ownerLive = ownerLiveFor(state);
 		const { observation, completedTerminalEvent } = await buildObservation(root, state, ownerLive);
-		const vanishedOwnerBlock = needsVanishedOwnerBlock(state, observation, completedTerminalEvent);
 		const ownerExit = !ownerLive ? await buildOwnerExitEvidence(root, state) : null;
-		const startupBlocked = ownerExit?.startupBlocker ?? false;
-		state = await reconcileLifecycle(root, state, observation, completedTerminalEvent, startupBlocked);
-		const includeOwnerExit = Boolean(ownerExit && (vanishedOwnerBlock || completedTerminalEvent || startupBlocked));
+		const leaseReadFailed = ownerRoute === "lease-read-failed" || ownerExit?.leaseStatus === "unreadable";
+		const vanishedOwnerBlock =
+			!leaseReadFailed && needsVanishedOwnerBlock(state, observation, completedTerminalEvent);
+		const startupBlocked = !leaseReadFailed && (ownerExit?.startupBlocker ?? false);
+		if (!leaseReadFailed) {
+			state = await reconcileLifecycle(root, state, observation, completedTerminalEvent, startupBlocked);
+		}
+		const includeOwnerExit = Boolean(
+			ownerExit && (leaseReadFailed || vanishedOwnerBlock || completedTerminalEvent || startupBlocked),
+		);
 		writeJson(
 			buildResponse(state, ownerLive, {
 				observation: { ...observation, lifecycle: state.lifecycle },
@@ -1443,6 +1493,12 @@ export default class Harness extends Command {
 					: {}),
 				...(startupBlocked
 					? { startupBlocked: true, blockerReason: OWNER_STARTUP_BLOCKER, guidance: ownerExit?.recoveryGuidance }
+					: {}),
+				...(leaseReadFailed && ownerExit
+					? {
+							reason: ownerExit.leaseStatus === "unreadable" ? ownerExit.reason : "owner-lease-read-failed",
+							guidance: ownerExit.recoveryGuidance,
+						}
 					: {}),
 				...(includeOwnerExit && ownerExit ? { ownerExit } : {}),
 			}),
@@ -1505,9 +1561,11 @@ export default class Harness extends Command {
 	async #submit(root: string, input: Record<string, unknown>, flagSession: string | undefined): Promise<void> {
 		const sessionId = requireSessionId(input, flagSession);
 		let state = await loadState(root, sessionId);
+		let ownerRoute: OwnerRouteResult = "not-routed";
 		const noOwnerGate = submitUnavailableReason(state.lifecycle, false);
 		if (!noOwnerGate || noOwnerGate === "owner-not-live") {
-			if (await this.#tryOwnerRoute(root, sessionId, "submit", { ...input, sessionId })) return;
+			ownerRoute = await this.#tryOwnerRoute(root, sessionId, "submit", { ...input, sessionId });
+			if (ownerRoute === "routed") return;
 			state = await loadState(root, sessionId);
 		}
 		const blockedByOwnerLiveness = state.blockers.some(
@@ -1515,6 +1573,23 @@ export default class Harness extends Command {
 		);
 		const lifecycleGate = submitUnavailableReason(state.lifecycle, false);
 		if (lifecycleGate && lifecycleGate !== "owner-not-live" && !blockedByOwnerLiveness) {
+			const events = await readEvents(root, sessionId, 0);
+			const generation = events.findLast(event => event.kind === "owner_started")?.writer;
+			if (generation && (await readOwnerWatchdogExit(root, sessionId, generation))) {
+				const ownerExit = await buildOwnerExitEvidence(root, state);
+				if (ownerExit.reason === "owner-lease-read-failed") {
+					writeJson(
+						buildResponse(
+							state,
+							false,
+							{ accepted: false, submitted: false, reason: ownerExit.reason, lifecycleGate, ownerExit },
+							false,
+						),
+					);
+					process.exitCode = 1;
+					return;
+				}
+			}
 			writeJson(buildResponse(state, false, { accepted: false, submitted: false, reason: lifecycleGate }, false));
 			process.exitCode = 1;
 			return;
@@ -1522,6 +1597,26 @@ export default class Harness extends Command {
 		// No live owner: submission is blocked (never echoed-as-accepted). Surface owner exit
 		// evidence + explicit recovery guidance so the caller is not left with a bare gate.
 		const ownerExit = await buildOwnerExitEvidence(root, state);
+		if (ownerRoute === "lease-read-failed" || ownerExit.leaseStatus === "unreadable") {
+			// Current ownership cannot be established while the lease read fails.
+			// Surface the typed reason without persisting a lifecycle blocker.
+			writeJson(
+				buildResponse(
+					state,
+					false,
+					{
+						accepted: false,
+						submitted: false,
+						reason: ownerExit.leaseStatus === "unreadable" ? ownerExit.reason : "owner-lease-read-failed",
+						ownerExit,
+						guidance: ownerExit.recoveryGuidance,
+					},
+					false,
+				),
+			);
+			process.exitCode = 1;
+			return;
+		}
 		// An owner that started, reported live, then died before accepting the first prompt is a
 		// startup blocker, not a healthy `owner-not-live` gate — persist it and report it as such.
 		const built = await buildObservation(root, state, false);
@@ -1532,7 +1627,10 @@ export default class Harness extends Command {
 			built.completedTerminalEvent,
 			ownerExit.startupBlocker,
 		);
-		const reason = ownerExit.startupBlocker ? ownerExit.reason : "owner-not-live";
+		const reason =
+			ownerExit.reason === "owner-lease-read-failed" || ownerExit.startupBlocker
+				? ownerExit.reason
+				: "owner-not-live";
 		writeJson(
 			buildResponse(
 				state,
@@ -1567,8 +1665,27 @@ export default class Harness extends Command {
 
 	async #retire(root: string, input: Record<string, unknown>, flagSession: string | undefined): Promise<void> {
 		const sessionId = requireSessionId(input, flagSession);
-		if (await this.#tryOwnerRoute(root, sessionId, "retire", { ...input, sessionId })) return;
+		const ownerRoute = await this.#tryOwnerRoute(root, sessionId, "retire", { ...input, sessionId });
+		if (ownerRoute === "routed") return;
 		const state = await loadState(root, sessionId);
+		if (ownerRoute === "lease-read-failed") {
+			const ownerExit = await buildOwnerExitEvidence(root, state);
+			writeJson(
+				buildResponse(
+					state,
+					false,
+					{
+						retired: false,
+						reason: ownerExit.leaseStatus === "unreadable" ? ownerExit.reason : "owner-lease-read-failed",
+						ownerExit,
+						guidance: ownerExit.recoveryGuidance,
+					},
+					false,
+				),
+			);
+			process.exitCode = 1;
+			return;
+		}
 		const { observation } = await buildObservation(root, state, ownerLiveFor(state));
 		if (observation.gitDelta === "dirty" || observation.gitDelta === "unknown") {
 			writeJson(
@@ -1592,11 +1709,36 @@ export default class Harness extends Command {
 		writeJson(buildResponse(state, false, { retired: true }));
 	}
 
-	async #recoverWithoutOwner(root: string, sessionId: string, input: Record<string, unknown>): Promise<void> {
+	async #recoverWithoutOwner(
+		root: string,
+		sessionId: string,
+		input: Record<string, unknown>,
+		routeLeaseReadFailed: boolean,
+	): Promise<void> {
 		const budget = resolveRetryBudget(input);
 		let state = await loadState(root, sessionId);
 		const beforeExit = await buildOwnerExitEvidence(root, state);
 		const { observation, completedTerminalEvent } = await buildObservation(root, state, false);
+		if (routeLeaseReadFailed || beforeExit.leaseStatus === "unreadable") {
+			// Do not change lifecycle state, write vanish receipts, preserve/stash the
+			// worktree, or spawn a replacement while current ownership is unknown.
+			writeJson(
+				buildResponse(
+					state,
+					false,
+					{
+						pending: false,
+						reason: beforeExit.leaseStatus === "unreadable" ? beforeExit.reason : "owner-lease-read-failed",
+						observation: { ...observation, lifecycle: state.lifecycle },
+						ownerExit: beforeExit,
+						guidance: beforeExit.recoveryGuidance,
+					},
+					false,
+				),
+			);
+			process.exitCode = 1;
+			return;
+		}
 		state = await reconcileLifecycle(root, state, observation, completedTerminalEvent);
 		const decision = classifyRecovery({
 			observation: { ...observation, lifecycle: state.lifecycle },

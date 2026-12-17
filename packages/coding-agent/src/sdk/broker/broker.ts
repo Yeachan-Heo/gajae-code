@@ -3338,12 +3338,18 @@ export class Broker {
 							"launch",
 							async () =>
 								(
-									await store.persistTransition(lifecycleIdentity, {
-										claimId: current.claimId,
-										from: "prepared",
-										to: "substrate_starting",
-										childId: prep.childId,
-									})
+									await store.persistTransition(
+										lifecycleIdentity,
+										{
+											claimId: current.claimId,
+											from: "prepared",
+											to: "substrate_starting",
+											childId: prep.childId,
+										},
+										admission.parent
+											? () => admission.parent!.lease.assertCurrent(admission.parent!.connection)
+											: undefined,
+									)
 								).claim,
 						);
 					} catch (caught) {
@@ -3354,12 +3360,18 @@ export class Broker {
 					}
 				} else {
 					current = (
-						await store.persistTransition(lifecycleIdentity, {
-							claimId: current.claimId,
-							from: "prepared",
-							to: "substrate_starting",
-							childId: prep.childId,
-						})
+						await store.persistTransition(
+							lifecycleIdentity,
+							{
+								claimId: current.claimId,
+								from: "prepared",
+								to: "substrate_starting",
+								childId: prep.childId,
+							},
+							admission.parent
+								? () => admission.parent!.lease.assertCurrent(admission.parent!.connection)
+								: undefined,
+						)
 					).claim;
 				}
 				inFlight.phase = current.state;
@@ -4831,7 +4843,12 @@ export class Broker {
 		if (!store) return false;
 		for (const claim of store.claims()) {
 			const authority = store.authority(claim.lifecycleIdentity);
-			if (authority && (authority.closeState === "active" || authority.closeState === "close_requested"))
+			if (
+				authority &&
+				(authority.closeState === "active" ||
+					authority.closeState === "close_requested" ||
+					authority.closeState === "uncertain")
+			)
 				return true;
 		}
 		return false;
@@ -4885,9 +4902,14 @@ export class Broker {
 					await this.#closeSpawnAuthority(claim.lifecycleIdentity);
 					continue;
 				}
-				if (!authority || (authority.closeState !== "active" && authority.closeState !== "close_requested"))
+				if (
+					!authority ||
+					(authority.closeState !== "active" &&
+						authority.closeState !== "close_requested" &&
+						authority.closeState !== "uncertain")
+				)
 					continue;
-				if (authority.closeState === "close_requested") {
+				if (authority.closeState === "close_requested" || authority.closeState === "uncertain") {
 					try {
 						await this.#closeSpawnAuthority(claim.lifecycleIdentity);
 					} catch {

@@ -62,6 +62,7 @@ const errorMessages = {
 	capacity: "Subsession capacity has been reached.",
 	closed: "The parent or child is closed for this operation.",
 	unavailable: "The subsession service or operation is unavailable; completion is not confirmed.",
+	aborted: "The subsession operation was aborted.",
 } as const;
 
 /** Reconstruct local errors without trusting backend or persisted receipt messages. */
@@ -137,15 +138,31 @@ export class SubsessionTool implements AgentTool<typeof subsessionSchema, Receip
 			const service = this.#getService();
 			if (!service) throw new SubsessionError("unavailable", errorMessages.unavailable);
 			switch (input.action) {
-				case "spawn":
-					return receipt({
-						action: input.action,
-						...(await service.spawn({
+				case "spawn": {
+					if (signal?.aborted) throw new SubsessionError("aborted", errorMessages.aborted);
+					const spawned = await service.spawn(
+						{
 							requestKey: requestKey(toolCallId),
 							prompt: required(input.prompt),
 							...(input.label === undefined ? {} : { label: input.label }),
-						})),
-					});
+						},
+						signal,
+					);
+					if (signal?.aborted) {
+						try {
+							await service.cancel(spawned.handle, { scope: "turn", turn: spawned.initialTurn });
+						} catch {
+							// Still attempt exact child closure when seed cancellation is not confirmed.
+						}
+						try {
+							await service.cancel(spawned.handle, { scope: "session" });
+						} catch {
+							// The aborted result stays terminal even if close cannot be confirmed.
+						}
+						throw new SubsessionError("aborted", errorMessages.aborted);
+					}
+					return receipt({ action: input.action, ...spawned });
+				}
 				case "prompt":
 					return receipt({
 						action: input.action,

@@ -2407,8 +2407,10 @@ function registerInteractiveAnswerSource(
 	id: string,
 	pendingInteractive: Map<string, PendingInteractiveAsk>,
 	presentationArbiter: PresentationArbiter,
+	bridgesWorkflowGates: () => boolean,
 ): () => void {
 	return registerAskAnswerSource(id, {
+		bridgesWorkflowGates,
 		awaitAnswer(question, options, signal) {
 			const result = this.awaitAnswerRequest?.({ question, options, interaction: "selector", controls: [] }, signal);
 			if (!result) return Promise.resolve(undefined);
@@ -10152,6 +10154,7 @@ export function createNotificationsExtension(
 					runtime.id,
 					pendingInteractive,
 					gatePresentations,
+					() => runtime.workflowGate !== undefined,
 				);
 				runtime.disposeFileSink = registerTelegramFileSink(runtime.id, async file => {
 					const generation = runtime.policyGeneration;

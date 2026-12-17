@@ -1208,6 +1208,36 @@ describe("connection-owned parent spawn admission", () => {
 		}
 	});
 
+	it("revocation while the pre-launch transition persists rolls back and releases the reserved slot", async () => {
+		const f = await fixture("supported", true);
+		const original = SpawnAuthorityStore.prototype.persistTransition;
+		const transition = spyOn(SpawnAuthorityStore.prototype, "persistTransition").mockImplementation(async function (
+			this: SpawnAuthorityStore,
+			identity,
+			update,
+			authorize,
+		) {
+			if (update.from === "prepared" && update.to === "substrate_starting") f.lease.revoke();
+			return await original.call(this, identity, update, authorize);
+		});
+		try {
+			const result = await f.broker.handleRequest(
+				"subsession.spawn",
+				{ task: "child", cwd: f.cwd },
+				"prelaunch-race",
+				f.connection,
+			);
+			expect(result).toMatchObject({ ok: false, error: { code: "spawn_failed" } });
+			expect(f.counts).toEqual({ launches: 0, seeds: 0, closes: 0 });
+			const store = await f.store();
+			expect(store.listAuthorities()).toEqual([]);
+			expect(store.claims()).toMatchObject([{ state: "closed" }]);
+		} finally {
+			transition.mockRestore();
+			await f.dispose();
+		}
+	});
+
 	it("revocation while authority publication waits rolls back the unowned child", async () => {
 		const f = await fixture();
 		const entered = Promise.withResolvers<void>();

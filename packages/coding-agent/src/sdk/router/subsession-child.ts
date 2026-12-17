@@ -80,16 +80,30 @@ export class RouterSubsessionParentAuthority implements SubsessionParentAuthorit
 		readonly admitAttachment?: (sessionId: string) => Promise<void>,
 	) {}
 
-	async spawn(input: SubsessionSpawnInput): Promise<SubsessionChild> {
+	async spawn(input: SubsessionSpawnInput, signal?: AbortSignal): Promise<SubsessionChild> {
 		this.connection.assertCurrent();
+		if (signal?.aborted)
+			throw new SubsessionError("aborted", "The spawn was aborted before admission; nothing was dispatched.");
 		if (input.model !== undefined || input.profile !== undefined)
 			throw new SubsessionError(
 				"invalid_input",
 				"Hosted children inherit the parent's model and authentication profile.",
 			);
-		const spawned = result(
-			await this.connection.spawn({ task: input.prompt, cwd: input.cwd ?? this.cwd }, input.requestKey, 60_000),
-		);
+		let spawned: Record<string, unknown>;
+		try {
+			spawned = result(
+				await this.connection.spawn(
+					{ task: input.prompt, cwd: input.cwd ?? this.cwd },
+					input.requestKey,
+					60_000,
+					signal,
+				),
+			);
+		} catch (error) {
+			if (signal?.aborted)
+				throw new SubsessionError("aborted", "The spawn was aborted before admission; nothing was dispatched.");
+			throw error;
+		}
 		const sessionId = string(spawned.sessionId);
 		const seed = record(spawned.seed);
 		const initialTurn = {
@@ -97,19 +111,7 @@ export class RouterSubsessionParentAuthority implements SubsessionParentAuthorit
 			commandId: string(seed.commandId),
 			turnId: string(seed.turnId),
 		};
-		let cwd = input.cwd ?? this.cwd;
-		try {
-			const pin = pinFrom(result(await this.connection.childAuthority(sessionId)).pin);
-			if (pin.sessionId !== sessionId) throw new SubsessionError("not_owned", "Child pin mismatch.");
-			cwd = pin.cwd;
-			await this.admitAttachment?.(sessionId);
-			this.connection.assertCurrent();
-			await this.router.reconcile();
-			this.connection.assertCurrent();
-			const attachment = this.router.pinnedAttachment(pin);
-			if (!attachment) throw new SubsessionError("unavailable", "The exact child host is not attached.");
-			return new RouterSubsessionChild(this.connection, this.router, attachment, pin, initialTurn);
-		} catch {
+		const lifecycleChild = (cwd: string): SubsessionChild => {
 			// Admission already committed lineage and the seed. Retain only Broker
 			// lifecycle authority; never adopt a later attachment or replacement pin.
 			const unavailable = (): never => {
@@ -137,6 +139,25 @@ export class RouterSubsessionParentAuthority implements SubsessionParentAuthorit
 				},
 				close: () => closeChild(this.connection, sessionId),
 			};
+		};
+		if (signal?.aborted) return lifecycleChild(input.cwd ?? this.cwd);
+		let cwd = input.cwd ?? this.cwd;
+		try {
+			const pin = pinFrom(result(await this.connection.childAuthority(sessionId)).pin);
+			if (signal?.aborted) return lifecycleChild(cwd);
+			if (pin.sessionId !== sessionId) throw new SubsessionError("not_owned", "Child pin mismatch.");
+			cwd = pin.cwd;
+			await this.admitAttachment?.(sessionId);
+			if (signal?.aborted) return lifecycleChild(cwd);
+			this.connection.assertCurrent();
+			await this.router.reconcile();
+			if (signal?.aborted) return lifecycleChild(cwd);
+			this.connection.assertCurrent();
+			const attachment = this.router.pinnedAttachment(pin);
+			if (!attachment) throw new SubsessionError("unavailable", "The exact child host is not attached.");
+			return new RouterSubsessionChild(this.connection, this.router, attachment, pin, initialTurn);
+		} catch {
+			return lifecycleChild(cwd);
 		}
 	}
 }
