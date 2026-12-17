@@ -39,7 +39,12 @@ interface GoalModeControllerContext {
 	get hasPendingSubmission(): boolean;
 	get hasPendingImages(): boolean;
 	get editorText(): string;
-	startPendingSubmission(input: { text: string; customType?: string; display?: boolean }): SubmittedUserInput;
+	startPendingSubmission(input: {
+		text: string;
+		inputRewritten?: true;
+		customType?: string;
+		display?: boolean;
+	}): SubmittedUserInput;
 	showStatus(message: string): void;
 	showWarning(message: string): void;
 	showError(message: string): void;
@@ -184,6 +189,12 @@ export class GoalModeController {
 		this.#resetContinuationSuppression();
 	}
 
+	onUserInterrupt(): void {
+		this.cancelContinuation();
+		this.#suppressNextContinuation = true;
+		this.#continuationTurnInFlight = false;
+	}
+
 	async handleSessionEvent(event: AgentSessionEvent): Promise<void> {
 		if (event.type === "agent_start") {
 			this.#turnHadToolCalls = false;
@@ -244,6 +255,11 @@ export class GoalModeController {
 			return;
 		}
 		if (event.type !== "agent_end") return;
+		const lastAssistant = event.messages.findLast(message => message.role === "assistant");
+		if (event.stopReason === "cancelled" || lastAssistant?.stopReason === "aborted") {
+			this.onUserInterrupt();
+			return;
+		}
 		if (this.ctx.session.isAwaitingJobs) {
 			this.#continuationTurnInFlight = false;
 			this.cancelContinuation();
@@ -346,13 +362,13 @@ export class GoalModeController {
 		return true;
 	}
 
-	async handleCommand(rest?: string): Promise<void> {
+	async handleCommand(rest?: string, inputRewritten?: true): Promise<void> {
 		try {
 			if (this.ctx.planModeActive) return this.ctx.showWarning("Exit plan mode first.");
 			if (!this.ctx.session.settings.get("goal.enabled"))
 				return this.ctx.showWarning("Goal mode is disabled. Enable it in settings (goal.enabled).");
 			const { sub, rest: subRest } = parseGoalSubcommand(rest ?? "");
-			if (sub) return await this.#dispatchSubcommand(sub, subRest);
+			if (sub) return await this.#dispatchSubcommand(sub, subRest, inputRewritten);
 			if (this.#enabled) {
 				if (subRest)
 					return this.ctx.showStatus(
@@ -366,7 +382,7 @@ export class GoalModeController {
 				return await this.#openMenu("paused");
 			}
 			const objective = subRest || (await this.ctx.showHookEditor("Goal objective", { promptStyle: true }))?.trim();
-			if (objective) await this.#startFromObjective(objective);
+			if (objective) await this.#startFromObjective(objective, subRest ? inputRewritten : undefined);
 		} catch (error) {
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 		}
@@ -528,10 +544,10 @@ export class GoalModeController {
 		this.#resetTimeoutHold();
 	}
 
-	async #dispatchSubcommand(sub: GoalSubcommand, rest: string): Promise<void> {
+	async #dispatchSubcommand(sub: GoalSubcommand, rest: string, inputRewritten?: true): Promise<void> {
 		switch (sub) {
 			case "set":
-				return await this.#set(rest);
+				return await this.#set(rest, inputRewritten);
 			case "show":
 				return this.#showDetails();
 			case "pause":
@@ -598,13 +614,15 @@ export class GoalModeController {
 		await this.exit({ reason: "dropped" });
 	}
 
-	async #startFromObjective(objective: string): Promise<void> {
+	async #startFromObjective(objective: string, inputRewritten?: true): Promise<void> {
 		await this.enter({ objective, silent: true });
 		this.#resetContinuationSuppression();
-		this.ctx.inputCallback?.(this.ctx.startPendingSubmission({ text: objective }));
+		this.ctx.inputCallback?.(
+			this.ctx.startPendingSubmission({ text: objective, ...(inputRewritten ? { inputRewritten: true } : {}) }),
+		);
 	}
 
-	async #replaceFromObjective(objective: string): Promise<void> {
+	async #replaceFromObjective(objective: string, inputRewritten?: true): Promise<void> {
 		const state = await this.ctx.session.goalRuntime.replaceGoal({ objective });
 		this.ctx.session.setGoalModeState(state);
 		this.#enabled = true;
@@ -612,15 +630,18 @@ export class GoalModeController {
 		this.#resetContinuationSuppression();
 		this.#updateStatus();
 		if (this.ctx.session.isStreaming) await this.ctx.session.sendGoalModeContext({ deliverAs: "steer" });
-		this.ctx.inputCallback?.(this.ctx.startPendingSubmission({ text: objective }));
+		this.ctx.inputCallback?.(
+			this.ctx.startPendingSubmission({ text: objective, ...(inputRewritten ? { inputRewritten: true } : {}) }),
+		);
 	}
 
-	async #set(rest: string): Promise<void> {
+	async #set(rest: string, inputRewritten?: true): Promise<void> {
 		if (!this.#enabled && this.#getPausedState())
 			return this.ctx.showWarning("Resume the current goal first, or drop it before setting a new objective.");
-		const objective = rest.trim() || (await this.ctx.showHookEditor("Goal objective", { promptStyle: true }))?.trim();
+		const objective = rest || (await this.ctx.showHookEditor("Goal objective", { promptStyle: true }))?.trim();
 		if (!objective) return;
-		if (this.#enabled) await this.#replaceFromObjective(objective);
-		else await this.#startFromObjective(objective);
+		const objectiveRewritten = rest ? inputRewritten : undefined;
+		if (this.#enabled) await this.#replaceFromObjective(objective, objectiveRewritten);
+		else await this.#startFromObjective(objective, objectiveRewritten);
 	}
 }

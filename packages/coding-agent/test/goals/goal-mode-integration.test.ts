@@ -4,15 +4,19 @@ import { Agent } from "@gajae-code/agent-core";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@gajae-code/coding-agent/config/settings";
 import type { CustomTool } from "@gajae-code/coding-agent/extensibility/custom-tools/types";
-import type { ExtensionRunner } from "@gajae-code/coding-agent/extensibility/extensions";
+import type { ExtensionFactory } from "@gajae-code/coding-agent/extensibility/extensions";
+import { ExtensionRuntime, loadExtensionFromFactory } from "@gajae-code/coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@gajae-code/coding-agent/extensibility/extensions/runner";
 import { writePendingGoalModeRequest } from "@gajae-code/coding-agent/gjc-runtime/goal-mode-request";
 import { GoalTool } from "@gajae-code/coding-agent/goals/tools/goal-tool";
 import { InteractiveMode } from "@gajae-code/coding-agent/modes/interactive-mode";
 import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
+import type { SubmittedUserInput } from "@gajae-code/coding-agent/modes/types";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { createTools, type Tool, type ToolSession } from "@gajae-code/coding-agent/tools";
+import { EventBus } from "@gajae-code/coding-agent/utils/event-bus";
 import { TempDir } from "@gajae-code/utils";
 import * as z from "zod/v4";
 
@@ -53,6 +57,7 @@ function createMCPTool(name: string, mcpToolName: string): CustomTool {
 
 async function createGoalHarness(
 	options: {
+		extensionFactory?: ExtensionFactory;
 		extensionRunner?: ExtensionRunner;
 		mcpDiscoveryEnabled?: boolean;
 		rebuildSystemPrompt?: (toolNames: string[]) => Promise<{ systemPrompt: string[] }>;
@@ -77,6 +82,18 @@ async function createGoalHarness(
 	const bootstrapToolSession = createToolSession(tempDir.path(), settings);
 	const initialTools = await createTools(bootstrapToolSession, ["read"]);
 	const toolRegistry = new Map<string, Tool>(initialTools.map(tool => [tool.name, tool] as const));
+	const sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
+	let extensionRunner = options.extensionRunner;
+	if (options.extensionFactory) {
+		const runtime = new ExtensionRuntime();
+		const extension = await loadExtensionFromFactory(
+			options.extensionFactory,
+			tempDir.path(),
+			new EventBus(),
+			runtime,
+		);
+		extensionRunner = new ExtensionRunner([extension], runtime, tempDir.path(), sessionManager, modelRegistry);
+	}
 
 	const session = new AgentSession({
 		agent: new Agent({
@@ -87,13 +104,13 @@ async function createGoalHarness(
 				messages: [],
 			},
 		}),
-		sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
+		sessionManager,
 		settings,
 		modelRegistry,
 		toolRegistry,
 		...(options.mcpDiscoveryEnabled === true ? { mcpDiscoveryEnabled: true } : {}),
 		rebuildSystemPrompt: options.rebuildSystemPrompt ?? (async () => ({ systemPrompt: ["Test"] })),
-		extensionRunner: options.extensionRunner,
+		extensionRunner,
 	});
 	const mode = new InteractiveMode(session, "test");
 	const toolSession = createToolSession(tempDir.path(), settings, {
@@ -545,6 +562,38 @@ describe("InteractiveMode goal mode integration", () => {
 		expect(state?.goal.id).not.toBe(originalGoal.id);
 		expect(harness.mode.goalModeController.enabled).toBe(true);
 		expect(await toolNamesFor(harness)).toContain("goal");
+	});
+
+	const skillObjective = "/skill:x args";
+	it.each([
+		["rewritten goal", `/goal ${skillObjective}`, false, true, true],
+		["rewritten set on an inactive goal", `/goal set ${skillObjective}`, false, true, true],
+		["rewritten set on an active goal", `/goal set ${skillObjective}`, true, true, true],
+		["fresh answer to rewritten bare goal", "/goal", false, true, false],
+		["fresh answer to rewritten bare set", "/goal set", true, true, false],
+		["typed goal", `/goal ${skillObjective}`, false, false, false],
+	] as const)("sets submission rewrite provenance for %s", async (_case, command, active, rewrite, expected) => {
+		await harness.cleanup();
+		const draft = "Start a goal";
+		harness = await createGoalHarness({
+			extensionFactory: api => {
+				api.on("input", ({ text }) => (text === draft ? { text: command } : undefined));
+			},
+		});
+		vi.spyOn(harness.mode.ui, "start").mockImplementation(() => {});
+		await harness.mode.init();
+		if (active) await harness.mode.goalModeController.handleCommand("Original objective");
+		vi.spyOn(harness.mode, "showHookEditor").mockResolvedValue(skillObjective);
+		const onInput = vi.fn<(input: SubmittedUserInput) => void>();
+		harness.mode.onInputCallback = onInput;
+
+		await harness.mode.editor.onSubmit?.(rewrite ? draft : command);
+
+		expect(onInput).toHaveBeenCalledTimes(1);
+		const submission = onInput.mock.calls[0]?.[0];
+		expect(submission).toMatchObject({ text: skillObjective });
+		if (expected) expect(submission).toHaveProperty("inputRewritten", true);
+		else expect(submission).not.toHaveProperty("inputRewritten");
 	});
 
 	it("refuses /goal while plan mode is active", async () => {

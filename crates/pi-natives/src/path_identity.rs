@@ -6071,10 +6071,16 @@ pub(crate) mod platform {
 		digest_reader(&mut file).map_err(|_| "io_error")
 	}
 
+	enum ScrubDisposition {
+		Retain,
+		RemovePredecessor,
+	}
+
 	fn scrub_regular_file_openat(
 		parent_fd: libc::c_int,
 		name: &CString,
 		identity: &ExactFileIdentity,
+		disposition: ScrubDisposition,
 	) -> Result<(), &'static str> {
 		// SAFETY: `parent_fd` and `name` are live; flags request an exact no-follow
 		// regular-file descriptor.
@@ -6135,6 +6141,27 @@ pub(crate) mod platform {
 			let parent_synced = unsafe { libc::fsync(parent_fd) } == 0;
 			if !file_synced || !parent_synced {
 				return Err("durability_failed");
+			}
+			if matches!(disposition, ScrubDisposition::RemovePredecessor) {
+				// Replacement has no later receipt reconciliation. Keep the scrubbed
+				// inode pinned while rechecking its private name, never the live target.
+				// SAFETY: zero initializes the stat output; parent_fd and name are live.
+				let mut named: libc::stat = unsafe { std::mem::zeroed() };
+				// SAFETY: named is writable and the lookup does not follow symlinks.
+				if unsafe {
+					libc::fstatat(parent_fd, name.as_ptr(), &mut named, libc::AT_SYMLINK_NOFOLLOW)
+				} != 0 || named.st_dev as u64 != identity.dev
+					|| named.st_ino as u64 != identity.ino
+					|| named.st_nlink != 1
+					|| named.st_size != 0
+				{
+					return Err("identity_mismatch");
+				}
+				// SAFETY: the private entry was just revalidated under the pinned parent.
+				if unsafe { libc::unlinkat(parent_fd, name.as_ptr(), 0) } != 0 {
+					return Err(security_code(&std::io::Error::last_os_error()));
+				}
+				// The replacement's final parent fsync covers both cleanup unlinks.
 			}
 			Ok(())
 		})();
@@ -6392,6 +6419,16 @@ pub(crate) mod platform {
 		name: CString,
 		path: &Path,
 		identity: &ExactFileIdentity,
+	) -> NativeExactUnlinkResult {
+		exact_unlink_at_with_scrub(parent_fd, name, path, identity, ScrubDisposition::Retain)
+	}
+
+	fn exact_unlink_at_with_scrub(
+		parent_fd: libc::c_int,
+		name: CString,
+		path: &Path,
+		identity: &ExactFileIdentity,
+		disposition: ScrubDisposition,
 	) -> NativeExactUnlinkResult {
 		// SAFETY: zero is a valid initialized representation for this output struct.
 		let mut named: libc::stat = unsafe { std::mem::zeroed() };
@@ -6651,7 +6688,7 @@ pub(crate) mod platform {
 		// POSIX cannot descriptor-unlink, but it can descriptor-scrub the exact
 		// detached regular file. Durable zero-length retained entries are then
 		// reconciled as internal placeholders without preserving transcript bytes.
-		if let Err(code) = scrub_regular_file_openat(parent_fd, &quarantine, identity) {
+		if let Err(code) = scrub_regular_file_openat(parent_fd, &quarantine, identity, disposition) {
 			return NativeExactUnlinkResult::detached_failure(code, detached_path);
 		}
 		match remove_exchange_placeholder(parent_fd, &name, placeholder) {
@@ -7490,11 +7527,12 @@ pub(crate) mod platform {
 				expected_destination.ino,
 				std::process::id(),
 			));
-			let destination_cleanup = exact_unlink_at(
+			let destination_cleanup = exact_unlink_at_with_scrub(
 				source_parent,
 				private_name,
 				&private_path,
 				&destination_cleanup_identity,
+				ScrubDisposition::RemovePredecessor,
 			);
 			let cleanup_accepted = |cleanup: &NativeExactUnlinkResult| {
 				cleanup.ok
@@ -17770,6 +17808,13 @@ mod exact_replace_path_tests {
 		}
 	}
 
+	fn assert_no_replace_debris(parent: &Path) {
+		for entry in fs::read_dir(parent).expect("read replacement directory") {
+			let name = entry.expect("read entry").file_name();
+			assert!(!name.to_string_lossy().starts_with(".gjc-exact-replace-"), "{name:?}");
+		}
+	}
+
 	#[test]
 	fn exact_replace_path_commits_and_scrubs_the_predecessor() {
 		let _guard = EXACT_REPLACE_HOOK_LOCK
@@ -17780,6 +17825,7 @@ mod exact_replace_path_tests {
 		let destination = temporary.0.join("session.json");
 		fs::write(&source, b"successor").expect("seed staged successor");
 		fs::write(&destination, b"predecessor").expect("seed destination predecessor");
+		let predecessor = fs::File::open(&destination).expect("retain predecessor");
 		let expected_source = identity(&source, &temporary.0, b"successor");
 		let expected_destination = identity(&destination, &temporary.0, b"predecessor");
 
@@ -17793,16 +17839,20 @@ mod exact_replace_path_tests {
 		assert!(result.ok, "exact replacement failed: {:?}", result.code);
 		assert_eq!(fs::read(&destination).expect("read committed successor"), b"successor");
 		assert!(!source.exists(), "the random staging name must not survive replacement");
-		let retained = fs::read_dir(&temporary.0)
-			.expect("read replacement directory")
-			.filter_map(Result::ok)
-			.map(|entry| entry.path())
-			.filter(|path| path != &destination)
-			.collect::<Vec<_>>();
-		assert_eq!(retained.len(), 1, "only the durable scrubbed cleanup entry may remain");
-		for path in retained {
-			assert_eq!(fs::read(path).expect("read scrubbed placeholder"), b"");
-		}
+		assert_eq!(predecessor.metadata().expect("stat predecessor").len(), 0);
+		assert_no_replace_debris(&temporary.0);
+		assert_eq!(fs::read_dir(&temporary.0).expect("read directory").count(), 1);
+
+		// A same-value save still stages a distinct file.
+		fs::write(&source, b"successor").expect("stage unchanged bytes");
+		let result = platform::exact_replace_path(
+			&source,
+			&destination,
+			&identity(&source, &temporary.0, b"successor"),
+			&identity(&destination, &temporary.0, b"successor"),
+		);
+		assert!(result.ok, "same-value replacement failed: {:?}", result.code);
+		assert_no_replace_debris(&temporary.0);
 	}
 
 	/// A holder that keeps the destination's `flock` (a peer stopped inside a
@@ -17837,6 +17887,7 @@ mod exact_replace_path_tests {
 
 		assert!(!busy.ok);
 		assert_eq!(busy.code.as_deref(), Some("destination_busy"));
+		assert_no_replace_debris(&temporary.0);
 		assert!(waited >= platform::EXACT_REPLACE_LOCK_BUDGET, "returned after {waited:?}");
 		assert!(waited < platform::EXACT_REPLACE_LOCK_BUDGET * 5, "waited {waited:?}");
 		assert_eq!(fs::read(&destination).expect("read untouched destination"), b"predecessor");
@@ -17919,6 +17970,7 @@ mod exact_replace_path_tests {
 		assert_eq!(fs::read(&destination).expect("read substituted destination"), b"substituted");
 		assert_eq!(fs::read(&source).expect("read untouched successor"), b"successor");
 		assert_eq!(fs::read(&authorized).expect("read authorized predecessor"), b"predecessor");
+		assert_no_replace_debris(&temporary.0);
 	}
 
 	#[test]
@@ -18276,6 +18328,7 @@ mod exact_replace_path_tests {
 		);
 		assert!(!source.exists());
 		assert_eq!(fs::read(&destination).expect("read committed successor"), b"successor");
+		assert_no_replace_debris(&temporary.0);
 	}
 }
 
@@ -18374,28 +18427,14 @@ mod sdk_readiness_lifecycle_tests {
 		assert_eq!(fs::read(&real_ready).expect("read published readiness"), b"new readiness");
 		assert!(!real_staged.exists(), "staged readiness must disappear");
 		let parent = real_ready.parent().expect("SDK directory");
-		// Exact replacement deliberately retains the descriptor-scrubbed predecessor.
-		let scrubbed_name = format!(
-			".gjc-exact-replace-destination-{:x}-{:x}",
-			expected_destination.ino,
-			std::process::id()
-		);
-		assert_entries(parent, &["ready.json", &scrubbed_name]);
-		let scrubbed = parent.join(&scrubbed_name);
-		assert!(
-			fs::symlink_metadata(&scrubbed)
-				.expect("stat scrubbed predecessor")
-				.is_file()
-		);
-		assert_eq!(fs::read(&scrubbed).expect("read scrubbed predecessor"), b"");
+		assert_entries(parent, &["ready.json"]);
 
 		let published = identity(&real_ready);
 		assert_eq!((published.dev, published.ino), (expected_source.dev, expected_source.ino));
 		let result = platform::exact_unlink_direct(&ready, &published);
 		assert!(result.ok, "clean readiness: {:?}", result.code);
 		assert!(!real_ready.exists(), "published readiness must disappear");
-		assert_entries(parent, &[&scrubbed_name]);
-		assert_eq!(fs::read(scrubbed).expect("read retained scrubbed predecessor"), b"");
+		assert_entries(parent, &[]);
 	}
 
 	#[test]

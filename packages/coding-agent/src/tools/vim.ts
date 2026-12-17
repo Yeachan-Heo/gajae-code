@@ -778,10 +778,6 @@ export function resetVimRendererStateForTest(): void {
 
 export const vimToolRenderer = {
 	renderCall(args: VimRenderArgs, options: RenderResultOptions, uiTheme: Theme): Component {
-		if (args.file && (!args.steps || args.steps.length === 0)) {
-			return renderText(`${uiTheme.bold("Edit")} open ${args.file}`);
-		}
-
 		// Build a description of the streaming args for the header
 		const argsDescription = describeStepsForDisplay(args);
 
@@ -826,7 +822,7 @@ export const vimToolRenderer = {
 					const lines = outputBlock.render(
 						{
 							header,
-							state: "pending",
+							state: "running",
 							sections: [{ lines: renderedLines }],
 							width,
 						},
@@ -842,11 +838,26 @@ export const vimToolRenderer = {
 			};
 		}
 
-		// The first vim call has no previous viewport.
-		if (argsDescription) {
-			return renderText(`${uiTheme.bold("Edit")} ${argsDescription}`);
-		}
-		return renderText(`${uiTheme.bold("Edit")}`);
+		// The first vim call has no previous viewport; show the pending card with an empty body.
+		const description = argsDescription || (args.file ? `open ${args.file}` : undefined);
+		const outputBlock = new CachedOutputBlock();
+		return {
+			render: (width: number): string[] => {
+				const header = renderStatusLine(
+					{
+						icon: "pending",
+						spinnerFrame: options.spinnerFrame,
+						title: "Edit",
+						description,
+					},
+					uiTheme,
+				);
+				return outputBlock.render({ header, state: "running", sections: [], width }, uiTheme);
+			},
+			invalidate: () => {
+				outputBlock.invalidate();
+			},
+		};
 	},
 	renderResult(
 		result: { content: Array<{ type: string; text?: string }>; details?: VimToolDetails; isError?: boolean },
@@ -937,7 +948,7 @@ export const vimToolRenderer = {
 				const lines = outputBlock.render(
 					{
 						header,
-						state: options.isPartial ? "pending" : isError ? "error" : "success",
+						state: options.isPartial ? "running" : isError ? "error" : "success",
 						sections,
 						width,
 					},
