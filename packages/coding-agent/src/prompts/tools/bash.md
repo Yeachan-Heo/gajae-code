@@ -1,8 +1,8 @@
-Executes bash commands in a bash-compatible shell session for terminal operations like git, bun, cargo, python.
+Executes commands in a bash-compatible shell session (or an ACP client terminal) for terminal operations like git, bun, cargo, python.
 
 <instruction>
 - Use `cwd` to set working directory, not `cd dir && …`
-- Always use bash syntax, even on Windows where this tool still runs a bash-compatible shell, not PowerShell or cmd: use `VAR=value cmd`, `rm`, `ls`, `cat` (not `$env:VAR=…`, `set VAR=…`, `Remove-Item`, `dir`, `type`).
+- Always use bash syntax for local commands, even on Windows where the local shell is bash-compatible, not PowerShell or cmd: use `VAR=value cmd`, `rm`, `ls`, `cat` (not `$env:VAR=…`, `set VAR=…`, `Remove-Item`, `dir`, `type`). Exceptions: a custom `shellPath` may select a different shell, and commands forwarded to an ACP client terminal run in the client's shell; use the syntax of that shell instead.
 {{#when restrictionProfile "==" "read-only"}}
 - Do not pass `env` overrides or `pty: true`; read-only bash rejects both.
 - Shell control operators such as `;`, `|`, `&`, `<`, `>`, and command substitution are blocked.

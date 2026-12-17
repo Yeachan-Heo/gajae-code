@@ -25,12 +25,20 @@ function createBashTool(): BashTool {
 }
 
 describe("bash tool description", () => {
-	it("requires bash syntax instead of PowerShell or cmd, including on Windows", () => {
+	it("requires bash syntax for local commands instead of PowerShell or cmd, including on Windows", () => {
 		const description = createBashTool().description;
 
-		expect(description).toContain("Always use bash syntax, even on Windows");
+		expect(description).toContain("Always use bash syntax for local commands, even on Windows");
 		expect(description).toContain("not PowerShell or cmd");
 		expect(description).toContain("Remove-Item");
 		expect(description).toContain("$env:");
+	});
+
+	it("qualifies the bash requirement for a custom shellPath or an ACP client terminal", () => {
+		const description = createBashTool().description;
+
+		expect(description).toContain("custom `shellPath`");
+		expect(description).toContain("ACP client terminal");
+		expect(description).toContain("use the syntax of that shell instead");
 	});
 });
