@@ -139,6 +139,10 @@ export interface SyncSkillActiveStateOptions {
 	handoff_at?: string;
 	active_subskills?: ActiveSubskillEntry[];
 	sourceRevision?: number;
+	/** Authoritative reset (forced reset or clear under the mode-state lock): allow retiring an active entry whose source revision is newer. */
+	resetSourceRevision?: boolean;
+	/** Deactivation must confirm the authoritative active entry was retired (not stale-skipped). */
+	requireRetirement?: boolean;
 	ralplanGeneration?: string;
 	/** The caller owns the mode-state lock and just wrote this Ralplan generation. */
 	ralplanModeLockHeld?: true;
@@ -153,13 +157,6 @@ export interface SyncSkillActiveStateOptions {
 		expectedEntry(skill: string): SkillActiveEntry | undefined;
 		onRemoved(skill: string): void;
 	};
-	/**
-	 * Retire the entry (`active: false` only) whatever source revision it carries.
-	 * Only `gjc state clear` sets this, while it holds the mode state lock: the mode
-	 * state it just retired is authoritative, and its revision counter is not the
-	 * entry's (a `gjc ralplan` run stamps its entry without a mode state revision).
-	 */
-	retireRegardlessOfRevision?: true;
 }
 
 const HUD_TEXT_LIMIT = 80;
@@ -1048,15 +1045,18 @@ async function persistActiveEntry(
 	cwd: string,
 	sessionScope: ActiveSessionScope | undefined,
 	entry: SkillActiveEntry,
-	retireRegardlessOfRevision = false,
+	options?: { resetSourceRevision?: boolean; requireRetirement?: boolean },
 ): Promise<GuardedWriteResult | undefined> {
 	if (entry.active === false) {
-		await removeActiveEntry(cwd, sessionScope, entry.skill, {
+		const removal = await removeActiveEntry(cwd, sessionScope, entry.skill, {
 			cwd,
 			audit: activeStateWriterAudit("remove-active-entry", sessionScope),
-			// Without a source revision `removeActiveEntry` skips its stale-revision check.
-			...(retireRegardlessOfRevision ? {} : { sourceRevision: entry.source_state_revision }),
+			sourceRevision: entry.source_state_revision,
+			...(options?.resetSourceRevision ? { resetSourceRevision: true } : {}),
 		});
+		if (options?.requireRetirement && removal.reason === "stale-source") {
+			throw new Error(`active workflow entry for ${entry.skill} was not retired (newer source revision)`);
+		}
 		return undefined;
 	}
 	return await writeActiveEntry(cwd, sessionScope, entry.skill, entry, {
@@ -1328,12 +1328,10 @@ async function persistSyncedEntry(options: SyncSkillActiveStateOptions): Promise
 		await rebuildActiveState(options.cwd, sessionScope, repaired?.written ? [entry.skill] : []);
 		return repaired;
 	}
-	const entryWrite = await persistActiveEntry(
-		options.cwd,
-		sessionScope,
-		entry,
-		options.retireRegardlessOfRevision === true,
-	);
+	const entryWrite = await persistActiveEntry(options.cwd, sessionScope, entry, {
+		resetSourceRevision: options.resetSourceRevision,
+		requireRetirement: options.requireRetirement,
+	});
 	// A restart can collapse two published pipeline entries, but cannot recover
 	// ownership from an empty directory and a derived snapshot.
 	if (entryWrite?.written)

@@ -31,9 +31,9 @@ import {
 	existsInsideActiveWorkspace,
 	formatPathRelativeToCwd,
 	getActiveWorkspaceConfinement,
-	pathKindInsideActiveWorkspace,
 	readFileBytesInsideActiveWorkspace,
 	readFileTextInsideActiveWorkspace,
+	statInsideActiveWorkspace,
 } from "./path-utils";
 import { enforcePlanModeWrite, resolvePlanPath } from "./plan-mode-guard";
 import {
@@ -113,6 +113,11 @@ interface ResolvedSqliteWritePath {
 	table: string;
 	key?: string;
 	exists: boolean;
+}
+
+function isArchivePathNotFound(error: unknown): boolean {
+	if (isEnoent(error)) return true;
+	return typeof error === "object" && error !== null && "code" in error && error.code === "ENOTDIR";
 }
 
 function normalizeArchiveWriteSubPath(rawPath: string): string {
@@ -253,7 +258,19 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		for (const candidate of candidates) {
 			const absolutePath = resolvePlanPath(this.session, candidate.archivePath);
 			await assertRealpathInsideActiveWorkspace(absolutePath);
-			if ((await pathKindInsideActiveWorkspace(absolutePath)) !== "file") continue;
+			let stat: { isDirectory: boolean; size: number; specialKind: string | undefined };
+			try {
+				stat = await statInsideActiveWorkspace(absolutePath);
+			} catch (error) {
+				if (isArchivePathNotFound(error)) continue;
+				throw error;
+			}
+			if (stat.isDirectory) continue;
+			if (stat.specialKind) {
+				throw new ToolError(
+					`Cannot open '${candidate.archivePath}': it is a ${stat.specialKind}, not a regular file or directory.`,
+				);
+			}
 			return {
 				absolutePath,
 				archivePath: candidate.archivePath,
@@ -361,7 +378,19 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			const target = parseSqliteWriteTarget(candidate.subPath, candidate.queryString);
 			const absolutePath = resolvePlanPath(this.session, candidate.sqlitePath);
 			await assertRealpathInsideActiveWorkspace(absolutePath);
-			if ((await pathKindInsideActiveWorkspace(absolutePath)) !== "file") continue;
+			let stat: { isDirectory: boolean; size: number; specialKind: string | undefined };
+			try {
+				stat = await statInsideActiveWorkspace(absolutePath);
+			} catch (error) {
+				if (isArchivePathNotFound(error)) continue;
+				throw error;
+			}
+			if (stat.isDirectory) continue;
+			if (stat.specialKind) {
+				throw new ToolError(
+					`Cannot open '${candidate.sqlitePath}': it is a ${stat.specialKind}, not a regular file or directory.`,
+				);
+			}
 			if (!(await isSqliteFile(absolutePath))) {
 				sawExistingNonSqlite = true;
 				continue;
