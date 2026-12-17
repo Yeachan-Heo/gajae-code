@@ -285,6 +285,8 @@ class RouterSubsessionChild implements SubsessionChild {
 			throw new SubsessionError("unavailable", "Invalid child result status.");
 		if (response.clientRef !== undefined && response.clientRef !== reserved.wireRef)
 			throw new SubsessionError("unavailable", "Child result correlation mismatch.");
+		if (status === "admitted")
+			throw new SdkClientError("uncertain_after_send", "Prompt preflight is still pending; retry after it settles.");
 		const turn = {
 			clientRef,
 			commandId: string(response.commandId),
