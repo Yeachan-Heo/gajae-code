@@ -1,3 +1,4 @@
+import * as path from "node:path";
 import { INTENT_FIELD } from "@gajae-code/agent-core";
 import { calculatePromptTokens } from "@gajae-code/agent-core/compaction/compaction";
 import type { AssistantMessage, ImageContent } from "@gajae-code/ai/core";
@@ -6,6 +7,10 @@ import { type Component, Loader, TERMINAL, Text } from "@gajae-code/tui";
 import { logger } from "@gajae-code/utils";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { settings } from "../../config/settings";
+import {
+	captureFreshAuditTransitionIdentity,
+	matchesFreshAuditTransitionIdentity,
+} from "../../fresh-audit/seed-transition";
 import { AssistantMessageComponent } from "../../modes/components/assistant-message";
 import {
 	ReadToolGroupComponent,
@@ -141,6 +146,11 @@ interface AssistantTextPresentation {
 	cancel: () => void;
 }
 
+interface RestartCleanupResume {
+	targetFile: string;
+	showWarning?: () => void;
+}
+
 export class EventController {
 	#lastReadGroup: ReadToolGroupComponent | undefined = undefined;
 	#lastThinkingCount = 0;
@@ -159,6 +169,8 @@ export class EventController {
 	#visibleTranscriptChanged = false;
 	#handlingEvent = false;
 	#eventQueue: Promise<void> = Promise.resolve();
+	#restartCleanupResume: RestartCleanupResume | undefined;
+	#restartCleanupWarningEpoch = 0;
 	#disposed = false;
 	#assistantTextSuspended = false;
 	#sessionPresentationEpoch = 0;
@@ -408,17 +420,52 @@ export class EventController {
 		});
 	}
 
+	/** Hold the switch's receipt warning until its transcript is rebuilt. */
+	deferRestartCleanupWarningForResume(targetFile: string): (rebuilt: boolean) => void {
+		const resume: RestartCleanupResume = { targetFile: path.resolve(targetFile) };
+		this.#restartCleanupResume = resume;
+		return rebuilt => {
+			if (this.#restartCleanupResume !== resume) return;
+			this.#restartCleanupResume = undefined;
+			if (!rebuilt) return;
+			// A same-file reopen can retain both the identity generation and the warning text.
+			this.#restartCleanupWarningEpoch++;
+			resume.showWarning?.();
+		};
+	}
+
 	handleEvent(event: AgentSessionEvent): Promise<void> {
-		const dispatch = this.#eventQueue.then(() => this.#dispatchEvent(event));
+		let isCurrent: (() => boolean) | undefined;
+		if (event.type === "notice" && event.level === "warning" && event.source === "restart-cleanup") {
+			const session = this.ctx.session;
+			const identity = captureFreshAuditTransitionIdentity(this.ctx.sessionManager);
+			const isCurrentWarning = () =>
+				!this.#disposed &&
+				!this.ctx.isStopped?.() &&
+				this.ctx.session === session &&
+				matchesFreshAuditTransitionIdentity(this.ctx.sessionManager, identity) &&
+				session.restartCleanupWarning === event.message;
+			const resume = this.#restartCleanupResume;
+			// Claim before queueing: the queue could otherwise render on either side of the rebuild.
+			if (resume && identity.sessionFile && path.resolve(identity.sessionFile) === resume.targetFile) {
+				resume.showWarning = () => {
+					if (isCurrentWarning()) this.ctx.showWarning(event.message);
+				};
+				return Promise.resolve();
+			}
+			const epoch = this.#restartCleanupWarningEpoch;
+			isCurrent = () => epoch === this.#restartCleanupWarningEpoch && isCurrentWarning();
+		}
+		const dispatch = this.#eventQueue.then(() => this.#dispatchEvent(event, isCurrent));
 		this.#eventQueue = dispatch.catch(() => {});
 		return dispatch;
 	}
 
-	async #dispatchEvent(event: AgentSessionEvent): Promise<void> {
+	async #dispatchEvent(event: AgentSessionEvent, isCurrent?: () => boolean): Promise<void> {
 		if (this.#disposed) return;
 		if (this.ctx.isStopped?.()) return;
 		if (!this.ctx.isInitialized) await this.ctx.init();
-		if (this.#disposed || this.ctx.isStopped?.()) return;
+		if (this.#disposed || this.ctx.isStopped?.() || isCurrent?.() === false) return;
 		this.#visibleTranscriptChanged = false;
 		this.#handlingEvent = true;
 		try {
@@ -732,7 +779,8 @@ export class EventController {
 	}
 
 	async #handleNotice(event: Extract<AgentSessionEvent, { type: "notice" }>): Promise<void> {
-		const message = event.source ? `${event.source}: ${event.message}` : event.message;
+		const message =
+			event.source && event.source !== "restart-cleanup" ? `${event.source}: ${event.message}` : event.message;
 		if (event.level === "error") {
 			this.ctx.showError(message);
 		} else if (event.level === "warning") {

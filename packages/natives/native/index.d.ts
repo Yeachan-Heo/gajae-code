@@ -1564,6 +1564,13 @@ export declare enum FileType {
   Symlink = 3
 }
 
+/**
+ * Flush a directory entry change (creation, rename, or unlink) to durable
+ * storage. On Windows this calls `FlushFileBuffers` on a directory handle,
+ * which Node's `FileHandle.sync` cannot provide for directories.
+ */
+export declare function flushDirectoryEntryPath(path: string): NativeExactUnlinkResult
+
 /** Fuzzy file path search for autocomplete. */
 export declare function fuzzyFind(options: FuzzyFindOptions): Promise<FuzzyFindResult>
 
