@@ -379,7 +379,7 @@ export function hostGitRefusal(directory: string): string | undefined {
  * `allowControlDirectory` is false: the model can still read there, so storage holding
  * secrets may not lie there either.
  */
-export function confinedStorageRefusalSync(
+export function confinedStorageRefusal(
 	root: string,
 	directory: string,
 	label: string,
@@ -409,15 +409,6 @@ export function confinedStorageRefusalSync(
 	return undefined;
 }
 
-export async function confinedStorageRefusal(
-	root: string,
-	directory: string,
-	label: string,
-	options: { allowControlDirectory?: boolean } = {},
-): Promise<string | undefined> {
-	return confinedStorageRefusalSync(root, directory, label, options);
-}
-
 /**
  * Shared storage-placement admission for confined managers and SDK sessions: the
  * transcript directory and the transcript file's directory must stay outside the
@@ -433,14 +424,12 @@ export function confinedStoragePlacementRefusal(
 	},
 ): string | undefined {
 	return (
-		(placement.sessionDir
-			? confinedStorageRefusalSync(root, placement.sessionDir, "session directory")
-			: undefined) ??
+		(placement.sessionDir ? confinedStorageRefusal(root, placement.sessionDir, "session directory") : undefined) ??
 		(placement.sessionFile
-			? confinedStorageRefusalSync(root, path.dirname(placement.sessionFile), "session directory")
+			? confinedStorageRefusal(root, path.dirname(placement.sessionFile), "session directory")
 			: undefined) ??
 		(placement.agentDir
-			? confinedStorageRefusalSync(root, placement.agentDir, "agent directory", { allowControlDirectory: false })
+			? confinedStorageRefusal(root, placement.agentDir, "agent directory", { allowControlDirectory: false })
 			: undefined)
 	);
 }

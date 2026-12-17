@@ -212,36 +212,36 @@ describe("--confine CLI launch", () => {
 			await fs.symlink(path.join(root, "nested"), path.join(parent, "into-root"));
 			try {
 				const refusal = (directory: string) => confinedStorageRefusal(root, directory, "session directory");
-				expect(await refusal(path.join(parent, "sessions"))).toBeUndefined();
-				expect(await refusal(path.join(root, ".gjc", "sessions", "x"))).toBeUndefined();
-				expect(await refusal(path.join(root, ".GJC", "sessions"))).toBeUndefined();
-				expect(await refusal(root)).toContain("is inside the confined directory");
-				expect(await refusal(path.join(root, "sessions", "missing"))).toContain("session directory");
+				expect(refusal(path.join(parent, "sessions"))).toBeUndefined();
+				expect(refusal(path.join(root, ".gjc", "sessions", "x"))).toBeUndefined();
+				expect(refusal(path.join(root, ".GJC", "sessions"))).toBeUndefined();
+				expect(refusal(root)).toContain("is inside the confined directory");
+				expect(refusal(path.join(root, "sessions", "missing"))).toContain("session directory");
 				// Written beneath the root, so the model can re-point the link.
-				expect(await refusal(path.join(root, "link", "sessions"))).toBeDefined();
+				expect(refusal(path.join(root, "link", "sessions"))).toBeDefined();
 				// Written outside, but resolving beneath the root.
-				expect(await refusal(path.join(parent, "into-root", "sessions"))).toBeDefined();
+				expect(refusal(path.join(parent, "into-root", "sessions"))).toBeDefined();
 				// `.gjc` deeper down sits under a directory the model can rename.
-				expect(await refusal(path.join(root, "nested", ".gjc", "sessions"))).toBeDefined();
+				expect(refusal(path.join(root, "nested", ".gjc", "sessions"))).toBeDefined();
 
 				const manager = (file: string | undefined) => ({ getCwd: () => root, getSessionFile: () => file });
-				expect(await confineStorageLaunchRefusal(manager(path.join(outside, "s.jsonl")), outside)).toBeUndefined();
-				expect(await confineStorageLaunchRefusal(manager(undefined), outside)).toBeUndefined();
-				expect(await confineStorageLaunchRefusal(manager(path.join(root, "s.jsonl")), outside)).toContain(
+				expect(confineStorageLaunchRefusal(manager(path.join(outside, "s.jsonl")), outside)).toBeUndefined();
+				expect(confineStorageLaunchRefusal(manager(undefined), outside)).toBeUndefined();
+				expect(confineStorageLaunchRefusal(manager(path.join(root, "s.jsonl")), outside)).toContain(
 					"session directory",
 				);
-				expect(await confineStorageLaunchRefusal(manager(undefined), path.join(root, "agent"))).toContain(
+				expect(confineStorageLaunchRefusal(manager(undefined), path.join(root, "agent"))).toContain(
 					"agent directory",
 				);
 				// The model may read the root's .gjc: credentials and gjc's user-wide storage stay out of it.
-				expect(await confineStorageLaunchRefusal(manager(undefined), path.join(root, ".gjc", "agent"))).toContain(
+				expect(confineStorageLaunchRefusal(manager(undefined), path.join(root, ".gjc", "agent"))).toContain(
 					"agent directory",
 				);
 				const storage = (directory: string) =>
 					confineStorageLaunchRefusal(manager(undefined), outside, undefined, undefined, [directory]);
-				expect(await storage(path.join(parent, "data"))).toBeUndefined();
-				expect(await storage(path.join(root, ".gjc", "data"))).toContain("gjc data directory");
-				expect(await storage(path.join(root, "link", "data"))).toContain("gjc data directory");
+				expect(storage(path.join(parent, "data"))).toBeUndefined();
+				expect(storage(path.join(root, ".gjc", "data"))).toContain("gjc data directory");
+				expect(storage(path.join(root, "link", "data"))).toContain("gjc data directory");
 			} finally {
 				await fs.rm(parent, { recursive: true, force: true });
 			}

@@ -1040,13 +1040,13 @@ function bunConfigPreloads(text: string): boolean {
  * `--mcp-config` as given: its servers run on the host, outside the sandbox, so the model
  * must not be able to rewrite the file a later launch reads.
  */
-export async function confineStorageLaunchRefusal(
+export function confineStorageLaunchRefusal(
 	sessionManager: Pick<SessionManager, "getCwd" | "getSessionFile">,
 	agentDir: string = getAgentDir(),
 	sessionDir?: string,
 	mcpConfig?: string,
 	userStorage: readonly string[] = gjcUserStorageDirs(),
-): Promise<string | undefined> {
+): string | undefined {
 	const root = sessionManager.getCwd();
 	const sessionFile = sessionManager.getSessionFile();
 	// The model may read the root's `.gjc`, so the agent directory (credentials, every
@@ -1054,12 +1054,12 @@ export async function confineStorageLaunchRefusal(
 	// (plugins and natives it loads, its databases and logs) may not lie there either.
 	const unreadable = { allowControlDirectory: false };
 	let refusal =
-		(sessionDir ? await confinedStorageRefusal(root, sessionDir, "session directory") : undefined) ??
-		(sessionFile ? await confinedStorageRefusal(root, path.dirname(sessionFile), "session directory") : undefined) ??
-		(await confinedStorageRefusal(root, agentDir, "agent directory", unreadable)) ??
-		(mcpConfig ? await confinedStorageRefusal(root, mcpConfig, "MCP config file") : undefined);
+		(sessionDir ? confinedStorageRefusal(root, sessionDir, "session directory") : undefined) ??
+		(sessionFile ? confinedStorageRefusal(root, path.dirname(sessionFile), "session directory") : undefined) ??
+		confinedStorageRefusal(root, agentDir, "agent directory", unreadable) ??
+		(mcpConfig ? confinedStorageRefusal(root, mcpConfig, "MCP config file") : undefined);
 	for (const directory of userStorage) {
-		refusal ??= await confinedStorageRefusal(root, directory, "gjc data directory", unreadable);
+		refusal ??= confinedStorageRefusal(root, directory, "gjc data directory", unreadable);
 	}
 	return refusal;
 }
@@ -2607,12 +2607,12 @@ export async function runRootCommand(
 			? path.resolve(process.cwd(), parsedArgs.resume)
 			: undefined;
 	const earlyStorageRefusal = parsedArgs.confine
-		? ((await confineStorageLaunchRefusal(
+		? (confineStorageLaunchRefusal(
 				{ getCwd: () => process.cwd(), getSessionFile: () => launchResumePath },
 				getAgentDir(),
 				launchSessionDir,
 				launchMcpConfig,
-			)) ?? (launchResumePath ? confinedResumeRootRefusal(launchResumePath, process.cwd()) : undefined))
+			) ?? (launchResumePath ? confinedResumeRootRefusal(launchResumePath, process.cwd()) : undefined))
 		: undefined;
 	if (earlyStorageRefusal) {
 		process.stderr.write(`${earlyStorageRefusal}\n`);
@@ -3109,7 +3109,7 @@ export async function runRootCommand(
 	const confineLaunchRefusal = sessionManager?.isFilesystemConfined()
 		? (confinedRootMismatch(sessionManager.getCwd(), cwd) ??
 			(await confineBunConfigRefusal(sessionManager.getCwd())) ??
-			(await confineStorageLaunchRefusal(sessionManager, getAgentDir(), launchSessionDir, launchMcpConfig)))
+			confineStorageLaunchRefusal(sessionManager, getAgentDir(), launchSessionDir, launchMcpConfig))
 		: undefined;
 	if (sessionManager && confineLaunchRefusal) {
 		await sessionManager.close().catch(() => undefined);

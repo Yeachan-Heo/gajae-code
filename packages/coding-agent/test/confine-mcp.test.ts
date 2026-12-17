@@ -190,15 +190,13 @@ describe("MCP in a confined session", () => {
 	it("refuses an --mcp-config file inside the root, outside its .gjc", async () => {
 		const launch = { getCwd: () => projectDir, getSessionFile: () => undefined };
 		const outsideAgent = path.join(base, "agent-elsewhere");
+		expect(confineStorageLaunchRefusal(launch, outsideAgent, undefined, path.join(projectDir, "mcp.json"))).toContain(
+			"MCP config file",
+		);
 		expect(
-			await confineStorageLaunchRefusal(launch, outsideAgent, undefined, path.join(projectDir, "mcp.json")),
-		).toContain("MCP config file");
-		expect(
-			await confineStorageLaunchRefusal(launch, outsideAgent, undefined, path.join(projectDir, ".gjc", "mcp.json")),
+			confineStorageLaunchRefusal(launch, outsideAgent, undefined, path.join(projectDir, ".gjc", "mcp.json")),
 		).toBeUndefined();
-		expect(
-			await confineStorageLaunchRefusal(launch, outsideAgent, undefined, path.join(base, "mcp.json")),
-		).toBeUndefined();
+		expect(confineStorageLaunchRefusal(launch, outsideAgent, undefined, path.join(base, "mcp.json"))).toBeUndefined();
 	});
 
 	it("spawns a confined manager's stdio server with a cwd outside the session root", async () => {
