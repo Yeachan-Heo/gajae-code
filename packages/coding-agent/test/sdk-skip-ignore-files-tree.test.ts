@@ -38,24 +38,28 @@ describe("createAgentSession with skipIgnoreFiles", () => {
 	 */
 	async function scansOver(skipIgnoreFiles: boolean, turns: number, confined = false): Promise<number> {
 		const temp = TempDir.createSync("@gjc-sdk-skip-ignore-");
-		fs.writeFileSync(path.join(temp.path(), "a.txt"), "a\n");
+		const workspace = path.join(temp.path(), "workspace");
+		const agentDir = path.join(temp.path(), "agent");
+		fs.mkdirSync(workspace);
+		fs.mkdirSync(agentDir);
+		fs.writeFileSync(path.join(workspace, "a.txt"), "a\n");
 		const scans = spyOn(workspaceTreeModule, "buildWorkspaceTree");
 		const realNow = Date.now;
 		let offset = 0;
 		const now = spyOn(Date, "now").mockImplementation(() => realNow() + offset);
 		const auth = await AuthStorage.create(path.join(temp.path(), "auth.db"));
 		auth.setRuntimeApiKey("anthropic", "test-key");
-		const modelRegistry = new ModelRegistry(auth, path.join(temp.path(), "models.yml"), undefined, {
+		const modelRegistry = new ModelRegistry(auth, path.join(agentDir, "models.yml"), undefined, {
 			automaticRefresh: false,
 		});
 		try {
 			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 			if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
-			const sessionManager = SessionManager.inMemory(temp.path());
+			const sessionManager = SessionManager.inMemory(workspace);
 			if (confined) sessionManager.confineToCwd();
 			const result = await createAgentSession({
-				cwd: temp.path(),
-				agentDir: temp.path(),
+				cwd: workspace,
+				agentDir,
 				authStorage: auth,
 				modelRegistry,
 				model,

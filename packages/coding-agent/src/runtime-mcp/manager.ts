@@ -3951,11 +3951,10 @@ export class MCPManager {
 			if (decision.action === "drop") return undefined;
 			if (decision.action === "literal") return decision.value;
 			try {
-				const resolvedValue = await configValue.resolveConfigValue(
-					value,
-					undefined,
-					this.#confined && value.startsWith("!") ? { cwd: await confinedSpawnCwd() } : undefined,
-				);
+				const resolvedValue =
+					this.#confined && value.startsWith("!")
+						? await configValue.resolveConfigValueIn(await confinedSpawnCwd(), value)
+						: await configValue.resolveConfigValue(value);
 				if (this.#toolsOnly && !resolvedValue) throw new MCPExpectedFailure();
 				return resolvedValue;
 			} catch (error) {

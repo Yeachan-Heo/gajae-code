@@ -246,7 +246,7 @@ export class WorkspaceConfinement {
 			return relative === "" || relativePathEscapesRoot(relative) ? undefined : { root: parent.root, relative };
 		}
 		const root = this.#pinned;
-		const existing = await nearestExistingPath(absolute);
+		const existing = nearestExistingPathSync(absolute);
 		if (existing === undefined) return undefined;
 		let realExisting: string;
 		try {
@@ -379,18 +379,18 @@ export function hostGitRefusal(directory: string): string | undefined {
  * `allowControlDirectory` is false: the model can still read there, so storage holding
  * secrets may not lie there either.
  */
-export async function confinedStorageRefusal(
+export function confinedStorageRefusalSync(
 	root: string,
 	directory: string,
 	label: string,
 	{ allowControlDirectory = true }: { allowControlDirectory?: boolean } = {},
-): Promise<string | undefined> {
+): string | undefined {
 	const spellings = rootSpellings(root);
 	const candidates = [path.resolve(directory)];
-	const existing = await nearestExistingPath(directory);
+	const existing = nearestExistingPathSync(directory);
 	if (existing !== undefined) {
 		try {
-			candidates.push(path.resolve(await fs.realpath(existing), path.relative(existing, path.resolve(directory))));
+			candidates.push(path.resolve(fsSync.realpathSync(existing), path.relative(existing, path.resolve(directory))));
 		} catch {
 			// Unresolvable: the spelling as written alone decides.
 		}
@@ -407,6 +407,42 @@ export async function confinedStorageRefusal(
 		}
 	}
 	return undefined;
+}
+
+export async function confinedStorageRefusal(
+	root: string,
+	directory: string,
+	label: string,
+	options: { allowControlDirectory?: boolean } = {},
+): Promise<string | undefined> {
+	return confinedStorageRefusalSync(root, directory, label, options);
+}
+
+/**
+ * Shared storage-placement admission for confined managers and SDK sessions: the
+ * transcript directory and the transcript file's directory must stay outside the
+ * model-writable root (or beneath its top-level `.gjc`), and the agent directory, which
+ * holds credentials the model could read there, outside the root altogether.
+ */
+export function confinedStoragePlacementRefusal(
+	root: string,
+	placement: {
+		readonly sessionDir?: string | undefined;
+		readonly sessionFile?: string | undefined;
+		readonly agentDir?: string | undefined;
+	},
+): string | undefined {
+	return (
+		(placement.sessionDir
+			? confinedStorageRefusalSync(root, placement.sessionDir, "session directory")
+			: undefined) ??
+		(placement.sessionFile
+			? confinedStorageRefusalSync(root, path.dirname(placement.sessionFile), "session directory")
+			: undefined) ??
+		(placement.agentDir
+			? confinedStorageRefusalSync(root, placement.agentDir, "agent directory", { allowControlDirectory: false })
+			: undefined)
+	);
 }
 
 /** The canonical path and identity of the directory `root` names now. */
@@ -444,11 +480,11 @@ export function directoryEscapesWorkspace(root: string, candidate: string): Prom
  * dropped rather than surfaced, because through an outside symlink its code would
  * report on outside paths the sandbox hides from the model.
  */
-async function nearestExistingPath(candidate: string): Promise<string | undefined> {
+function nearestExistingPathSync(candidate: string): string | undefined {
 	let current = path.resolve(candidate);
 	for (;;) {
 		try {
-			await fs.lstat(current);
+			fsSync.lstatSync(current);
 			return current;
 		} catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;

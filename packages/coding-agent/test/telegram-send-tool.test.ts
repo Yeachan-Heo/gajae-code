@@ -111,36 +111,32 @@ describe("telegram_send egress containment", () => {
 		expect(sinkCalls).toHaveLength(0);
 	});
 
-	it("answers a confined session the same way for outside paths that exist and that do not", async () => {
-		const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "tg-egress-root-")));
-		const outside = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "tg-egress-out-")));
-		created.push(root, outside);
-		fs.writeFileSync(path.join(outside, "secret.txt"), "secret");
-		fs.symlinkSync(path.join(outside, "secret.txt"), path.join(root, "link.txt"));
-		fs.symlinkSync(path.join(outside, "missing.txt"), path.join(root, "dangling.txt"));
-		disposeSink = registerTelegramFileSink("S", async f => {
-			sinkCalls.push({ ...f });
-			return { ok: true };
-		});
-		const tool = new TelegramSendTool(makeSession(root));
-		const errors: string[] = [];
-		for (const requested of [
-			path.join(outside, "secret.txt"),
-			path.join(outside, "missing.txt"),
-			path.join("..", path.basename(outside), "secret.txt"),
-			path.join("..", path.basename(outside), "missing.txt"),
-			"link.txt",
-			"dangling.txt",
-		]) {
+	it("reports an existing outside path as missing in a confined session", async () => {
+		const { root, outside, tool } = setup();
+		for (const target of [path.join(outside, "secret.txt"), path.join(outside, "missing.txt")]) {
 			const res = await runWithWorkspaceConfine(WorkspaceConfinement.forRoot(root), () =>
-				tool.execute("c", { path: requested }),
+				tool.execute("c", { path: target }),
 			);
 			expect(res.isError).toBe(true);
-			errors.push(res.details?.error ?? "");
+			expect(res.details?.error ?? "").toBe(`file not found: ${target}`);
 		}
-		expect(new Set(errors)).toEqual(
-			new Set(["path escapes the workspace root; only files inside the project can be sent"]),
+		expect(sinkCalls).toHaveLength(0);
+	});
+
+	it("reports an escaping symlink as missing whether or not its target exists in a confined session", async () => {
+		const { root, outside, tool } = setup();
+		const link = path.join(root, "link.txt");
+		fs.symlinkSync(path.join(outside, "secret.txt"), link);
+		const existing = await runWithWorkspaceConfine(WorkspaceConfinement.forRoot(root), () =>
+			tool.execute("c", { path: "link.txt" }),
 		);
+		fs.unlinkSync(link);
+		fs.symlinkSync(path.join(outside, "missing.txt"), link);
+		const missing = await runWithWorkspaceConfine(WorkspaceConfinement.forRoot(root), () =>
+			tool.execute("c", { path: "link.txt" }),
+		);
+		expect(existing.details?.error ?? "").toBe("file not found: link.txt");
+		expect(missing.details?.error ?? "").toBe("file not found: link.txt");
 		expect(sinkCalls).toHaveLength(0);
 	});
 

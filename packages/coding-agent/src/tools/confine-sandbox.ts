@@ -195,6 +195,9 @@ export function confineSandboxProfile(root: string, container: Pick<ConfinedShel
 		// Stores of user and service data under the system paths stay closed: the system
 		// keychains, and Homebrew's service databases and configuration (TLS roots excepted).
 		'(deny file-read* (subpath "/Library/Keychains"))',
+		// The Data volume is mounted beneath /System on macOS and holds the user's files,
+		// so the /System read grant must not expose it through that pathname.
+		'(deny file-read* (subpath "/System/Volumes/Data"))',
 		'(deny file-read* (subpath "/opt/homebrew/var") (subpath "/opt/homebrew/etc") (subpath "/usr/local/var") (subpath "/usr/local/etc"))',
 		'(allow file-read* (regex #"^/(opt/homebrew|usr/local)/etc/(openssl[^/]*|ca-certificates)(/|$)"))',
 		// The root-owned links `/etc`, `/var`, `/tmp` and the files behind them that
@@ -458,6 +461,59 @@ export function selectedDeveloperToolsBin(): string | undefined {
 const TRUSTED_SANDBOX_EXEC = "/usr/bin/sandbox-exec";
 const TRUSTED_ENV = "/usr/bin/env";
 
+/**
+ * A Seatbelt profile checks pathnames, so an in-root hard link to a file outside the
+ * root would let the sandboxed shell read or overwrite that file through the allowed
+ * path. Walk the root and count the links that name each multiply linked inode: when
+ * the in-root count is less than its link count, at least one alias lies outside the
+ * root and the shell is refused.
+ */
+export function confinedShellHardLinkRefusal(root: string): string | undefined {
+	let realRoot: string;
+	try {
+		realRoot = fs.realpathSync(root);
+	} catch (error) {
+		return `Confined shell refused: cannot inspect the confined root ${root} for hard links: ${error instanceof Error ? error.message : String(error)}`;
+	}
+	const linked = new Map<string, { count: bigint; nlink: bigint; path: string }>();
+	const walk = (dir: string): string | undefined => {
+		let entries: fs.Dirent[];
+		try {
+			entries = fs.readdirSync(dir, { withFileTypes: true });
+		} catch (error) {
+			return `Confined shell refused: cannot inspect ${dir} for hard links: ${error instanceof Error ? error.message : String(error)}`;
+		}
+		for (const entry of entries) {
+			const full = path.join(dir, entry.name);
+			let stat: fs.BigIntStats;
+			try {
+				stat = fs.lstatSync(full, { bigint: true });
+			} catch (error) {
+				return `Confined shell refused: cannot inspect ${full} for hard links: ${error instanceof Error ? error.message : String(error)}`;
+			}
+			if (stat.isDirectory()) {
+				const nested = walk(full);
+				if (nested) return nested;
+				continue;
+			}
+			if (stat.nlink <= 1n) continue;
+			const key = `${stat.dev}:${stat.ino}`;
+			const record = linked.get(key);
+			if (record) record.count += 1n;
+			else linked.set(key, { count: 1n, nlink: stat.nlink, path: full });
+		}
+		return undefined;
+	};
+	const walkFailure = walk(realRoot);
+	if (walkFailure) return walkFailure;
+	for (const record of linked.values()) {
+		if (record.count < record.nlink) {
+			return `Confined shell refused: ${record.path} is hard-linked to a name outside the confined root ${root} (${record.nlink} links, ${record.count} inside the root). Remove the hard link before running a confined shell command.`;
+		}
+	}
+	return undefined;
+}
+
 export function sandboxExecAvailable(): boolean {
 	return process.platform === "darwin" && fs.existsSync(TRUSTED_SANDBOX_EXEC);
 }
@@ -484,6 +540,8 @@ export function sandboxedShellCommand(
 		);
 	}
 	const pinnedRoot = WorkspaceConfinement.forRoot(root).verifiedRoot().realPath;
+	const hardLinkRefusal = confinedShellHardLinkRefusal(pinnedRoot);
+	if (hardLinkRefusal) throw new Error(hardLinkRefusal);
 	const container = confinedShellContainer(root);
 	assertContainerIntact(container);
 	const env = confinedShellEnv(pinnedRoot, container, commandEnv);

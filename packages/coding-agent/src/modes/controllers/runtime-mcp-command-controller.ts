@@ -1664,8 +1664,12 @@ export class MCPCommandController {
 		await this.ctx.mcpManager.disconnectAll();
 
 		// Rediscover and connect (native `.gjc` scopes only: Claude Code/Codex
-		// MCP files are explicit import sources, not runtime authorities).
-		const result = await this.ctx.mcpManager.discoverAndConnect({ nativeOnly: true });
+		// MCP files are explicit import sources, not runtime authorities). A confined
+		// session denies repository-controlled project MCP config.
+		const result = await this.ctx.mcpManager.discoverAndConnect({
+			nativeOnly: true,
+			enableProjectConfig: !this.ctx.sessionManager.isFilesystemConfined(),
+		});
 		await this.ctx.session.refreshMCPTools(this.ctx.mcpManager.getTools());
 
 		// Show any connection errors

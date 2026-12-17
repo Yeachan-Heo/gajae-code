@@ -8637,6 +8637,9 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 					brokerRegistered = true;
 				} catch (error) {
 					if (options.brokerRegistrationRequired) throw error;
+					// A runtime stopped while this attempt was in flight no longer wants a broker; its
+					// teardown (e.g. a removed agent directory) is not a registration failure to report.
+					if (brokerRecoveryStopped) return;
 					logger.warn("sdk broker registration unavailable", { code: brokerDiagnosticCode(error) });
 				}
 			})();

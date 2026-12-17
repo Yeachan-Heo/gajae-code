@@ -7,6 +7,7 @@
  */
 
 import { afterEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
 import { getBundledModel } from "@gajae-code/ai";
@@ -19,21 +20,31 @@ import { SessionManager } from "@gajae-code/coding-agent/session/session-manager
 import { TempDir } from "@gajae-code/utils";
 
 describe("AgentSession switchSession in a confined session", () => {
-	const sessions: AgentSession[] = [];
+	const activeSessions: AgentSession[] = [];
 	const authStorages: AuthStorage[] = [];
 	const tempDirs: TempDir[] = [];
 
 	afterEach(async () => {
-		for (const session of sessions.splice(0)) await session.dispose();
+		for (const session of activeSessions.splice(0)) await session.dispose();
 		for (const authStorage of authStorages.splice(0)) authStorage.close();
 		for (const tempDir of tempDirs.splice(0)) tempDir.removeSync();
 	});
 
-	async function createConfinedSession(): Promise<{ session: AgentSession; root: string }> {
-		const tempDir = TempDir.createSync("confine-switch-");
+	/** A confined root and, outside it as a confined session requires, its session directory. */
+	function confinedLayout(prefix: string): { root: string; sessions: string } {
+		const tempDir = TempDir.createSync(prefix);
 		tempDirs.push(tempDir);
-		const root = tempDir.path();
-		const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
+		const base = path.resolve(tempDir.path());
+		const root = path.join(base, "root");
+		const sessions = path.join(base, "sessions");
+		fs.mkdirSync(root);
+		fs.mkdirSync(sessions);
+		return { root, sessions };
+	}
+
+	async function createConfinedSession(): Promise<{ session: AgentSession; root: string; sessions: string }> {
+		const { root, sessions } = confinedLayout("confine-switch-");
+		const authStorage = await AuthStorage.create(path.join(sessions, "auth.db"));
 		authStorages.push(authStorage);
 		authStorage.setRuntimeApiKey("anthropic", "test-key");
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
@@ -46,7 +57,7 @@ describe("AgentSession switchSession in a confined session", () => {
 			}),
 			sessionManager: SessionManager.create(
 				root,
-				SessionManager.explicitDestination(root),
+				SessionManager.explicitDestination(sessions),
 				undefined,
 				undefined,
 				true,
@@ -54,12 +65,22 @@ describe("AgentSession switchSession in a confined session", () => {
 			settings: Settings.isolated({ "compaction.enabled": false }),
 			modelRegistry: new ModelRegistry(authStorage),
 		});
-		sessions.push(session);
-		return { session, root };
+		activeSessions.push(session);
+		return { session, root, sessions };
 	}
 
-	async function persistConfinedSession(root: string, content = "other root's confined session"): Promise<string> {
-		const manager = SessionManager.create(root, SessionManager.explicitDestination(root), undefined, undefined, true);
+	async function persistConfinedSession(
+		root: string,
+		sessions: string,
+		content = "other root's confined session",
+	): Promise<string> {
+		const manager = SessionManager.create(
+			root,
+			SessionManager.explicitDestination(sessions),
+			undefined,
+			undefined,
+			true,
+		);
 		try {
 			manager.appendMessage({ role: "user", content, timestamp: 1 });
 			await manager.ensureOnDisk();
@@ -74,10 +95,9 @@ describe("AgentSession switchSession in a confined session", () => {
 
 	it("refuses a switch to a transcript confined to another root", async () => {
 		const { session, root } = await createConfinedSession();
-		const otherTempDir = TempDir.createSync("confine-switch-other-");
-		tempDirs.push(otherTempDir);
-		const otherRoot = otherTempDir.path();
-		const otherFile = await persistConfinedSession(otherRoot);
+		const other = confinedLayout("confine-switch-other-");
+		const otherRoot = other.root;
+		const otherFile = await persistConfinedSession(otherRoot, other.sessions);
 		const predecessorFile = session.sessionFile;
 
 		await expect(session.switchSession(otherFile)).rejects.toThrow(
@@ -98,8 +118,8 @@ describe("AgentSession switchSession in a confined session", () => {
 	});
 
 	it("still allows switching to another confined transcript in the same root", async () => {
-		const { session, root } = await createConfinedSession();
-		const sameRootFile = await persistConfinedSession(root, "same root's confined session");
+		const { session, root, sessions } = await createConfinedSession();
+		const sameRootFile = await persistConfinedSession(root, sessions, "same root's confined session");
 
 		expect(await session.switchSession(sameRootFile)).toBe(true);
 		expect(session.sessionFile).toBe(sameRootFile);

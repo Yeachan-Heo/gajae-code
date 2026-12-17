@@ -36,15 +36,20 @@ async function waitFor(predicate: () => boolean, label: string, timeoutMs = 4000
 }
 
 async function startSession(confined: boolean) {
-	const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "confine-sdk-endpoint-"));
-	tempDirs.push(cwd);
-	const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
+	const base = await fs.mkdtemp(path.join(os.tmpdir(), "confine-sdk-endpoint-"));
+	tempDirs.push(base);
+	// A confined session keeps the agent directory outside its root.
+	const cwd = path.join(base, "root");
+	const agentDir = path.join(base, "agent");
+	await fs.mkdir(cwd);
+	await fs.mkdir(agentDir);
+	const authStorage = await AuthStorage.create(path.join(agentDir, "auth.db"));
 	authStorages.push(authStorage);
 	const sessionManager = SessionManager.inMemory(cwd);
 	if (confined) sessionManager.confineToCwd();
 	const created = await createAgentSession({
 		cwd,
-		agentDir: cwd,
+		agentDir,
 		authStorage,
 		modelRegistry: new ModelRegistry(authStorage),
 		sessionManager,

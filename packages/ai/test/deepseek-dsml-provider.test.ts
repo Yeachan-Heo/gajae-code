@@ -244,6 +244,8 @@ describe("DeepSeek DSML provider streaming", () => {
 	const unmatchedOpeners = [
 		["mid-line", "An unmatched ` backtick.\n"],
 		["ending its line", "An unmatched backtick: `\n"],
+		// A backslash makes the backtick literal (CommonMark 6.1), so it opens no span at all.
+		["escaped at the end of its line", "A literal backtick: \\`\n"],
 	] as const;
 
 	for (const [opener, lead] of unmatchedOpeners) {
@@ -275,6 +277,23 @@ describe("DeepSeek DSML provider streaming", () => {
 			});
 		}
 	}
+
+	// An escaped backslash leaves the backtick after it unescaped, so it still opens a span across the line break.
+	it("preserves an example in a span opened after an escaped backslash at every split", async () => {
+		const example = `A literal backslash \\\\\`\n${multiParameterPayload}\n\`. Keep this sentence.`;
+		for (const result of await everyTwoChunkSplit(example)) {
+			expect(result.stopReason).toBe("stop");
+			expect(text(result)).toBe(example);
+		}
+	});
+
+	// Inside a span a backslash is literal (CommonMark 6.1), so it cannot hold the span open past its closer.
+	it("reports a leak after a code span that ends in a backslash at every split", async () => {
+		for (const result of await everyTwoChunkSplit(`Path: \`C:\\\` then ${multiParameterPayload}`)) {
+			expect(result.stopReason).toBe("error");
+			expect(text(result)).not.toContain("DSML");
+		}
+	});
 
 	// The healer does not see Markdown quoting inside a wrapper, so a quote must not exempt a marker there.
 	for (const [label, quote] of [

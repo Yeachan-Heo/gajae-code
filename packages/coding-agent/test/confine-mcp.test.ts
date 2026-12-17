@@ -262,7 +262,7 @@ describe("MCP in a confined session", () => {
 
 	it("runs a server's `!command` config values in a neutral directory, not the root", async () => {
 		const manager = new MCPManager(projectDir, null, { confined: true });
-		const spy = vi.spyOn(configValue, "resolveConfigValue");
+		const spy = vi.spyOn(configValue, "resolveConfigValueIn");
 		try {
 			const userSource = nativeMcpSource("user", getMCPConfigPath("user", projectDir));
 			await manager.connectServers(
@@ -276,9 +276,9 @@ describe("MCP in a confined session", () => {
 				},
 				{ bang_env: userSource },
 			);
-			const call = spy.mock.calls.find(call => call[0] === "!echo hi");
+			const call = spy.mock.calls.find(call => call[1] === "!echo hi");
 			expect(call).toBeDefined();
-			const usedCwd = call?.[2]?.cwd;
+			const usedCwd = call?.[0];
 			expect(usedCwd).toBeDefined();
 			expect(usedCwd).not.toBe(projectDir);
 			expect(path.relative(projectDir, usedCwd!).startsWith("..")).toBe(true);

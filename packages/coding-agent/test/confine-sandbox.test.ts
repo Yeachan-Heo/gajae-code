@@ -9,6 +9,7 @@ import { BashTool } from "../src/tools/bash";
 import {
 	confinedShellContainer,
 	confinedShellEnv,
+	confinedShellHardLinkRefusal,
 	confineSandboxProfile,
 	removeStaleConfinedShellContainers,
 	sandboxedShellCommand,
@@ -84,6 +85,48 @@ describe("--confine shell sandbox", () => {
 		const root = path.join(os.tmpdir(), "My Project");
 		expect(confineSandboxProfile(root, confinedShellContainer(root))).toContain("My Project");
 	});
+	it("refuses a root with an in-root hard link to an outside file, but allows internal links", async () => {
+		const parent = await fs.mkdtemp(path.join(os.tmpdir(), "confine-hardlink-"));
+		const root = path.join(parent, "repo");
+		const outside = path.join(parent, "secret.txt");
+		try {
+			await fs.mkdir(path.join(root, "nested"), { recursive: true });
+			await fs.writeFile(outside, "hidden");
+			expect(confinedShellHardLinkRefusal(root)).toBeUndefined();
+
+			const internalA = path.join(root, "internal-a.txt");
+			const internalB = path.join(root, "nested", "internal-b.txt");
+			await fs.writeFile(internalA, "inside");
+			await fs.link(internalA, internalB);
+			expect(confinedShellHardLinkRefusal(root)).toBeUndefined();
+
+			const alias = path.join(root, "nested", "outside-alias.txt");
+			await fs.link(outside, alias);
+			const refusal = confinedShellHardLinkRefusal(root);
+			expect(refusal).toContain("hard-linked to a name outside");
+			expect(refusal).toContain(alias);
+		} finally {
+			await fs.rm(parent, { recursive: true, force: true });
+		}
+	});
+	it.skipIf(process.platform !== "darwin")(
+		"refuses to launch a sandboxed shell over an outside hard-link alias",
+		async () => {
+			const parent = await fs.mkdtemp(path.join(os.tmpdir(), "confine-hardlink-command-"));
+			const root = path.join(parent, "repo");
+			const outside = path.join(parent, "secret.txt");
+			await fs.mkdir(root);
+			await fs.writeFile(outside, "hidden");
+			const alias = path.join(root, "alias.txt");
+			await fs.link(outside, alias);
+			try {
+				expect(() => sandboxedShellCommand(`cat ${JSON.stringify(alias)}`, root)).toThrow(/hard-linked/);
+				expect(await fs.readFile(outside, "utf8")).toBe("hidden");
+			} finally {
+				await fs.rm(parent, { recursive: true, force: true });
+			}
+		},
+	);
 	it("accepts a Korean directory name in the sandbox profile", () => {
 		const root = path.join(os.tmpdir(), "프로젝트");
 		expect(confineSandboxProfile(root, confinedShellContainer(root))).toContain("프로젝트");
@@ -290,6 +333,36 @@ describe("--confine shell sandbox", () => {
 		},
 	);
 	it.skipIf(process.platform !== "darwin")(
+		"denies a user's file reached through the /System/Volumes/Data pathname",
+		async () => {
+			const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-data-volume-")));
+			const secret = path.join(os.homedir(), `.gjc-confine-data-secret-${process.pid}`);
+			const dataSecret = `/System/Volumes/Data${secret}`;
+			await fs.writeFile(secret, "hidden");
+			try {
+				// The host reads the same file through the Data-volume path; the sandbox must not.
+				expect(await fs.readFile(dataSecret, "utf8")).toBe("hidden");
+				const proc = Bun.spawn(
+					[
+						"/bin/sh",
+						"-c",
+						sandboxedShellCommand(
+							`cat ${JSON.stringify(dataSecret)} >/dev/null 2>&1 || echo data-volume-denied`,
+							root,
+						),
+					],
+					{ cwd: root, stdout: "pipe", stderr: "pipe" },
+				);
+				const [stdout] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+				expect(stdout).toContain("data-volume-denied");
+				expect(stdout).not.toContain("hidden");
+			} finally {
+				await fs.rm(secret, { force: true });
+				await fs.rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+	it.skipIf(process.platform !== "darwin")(
 		"runs a bash tool command of a confined session inside the container",
 		async () => {
 			const parent = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-tool-")));
@@ -345,6 +418,22 @@ describe("--confine shell sandbox", () => {
 		expect(pathWith(undefined, developerBin)).toBe(`${developerBin}:/usr/bin:/bin:/usr/sbin:/sbin`);
 		expect(pathWith("/bin", developerBin)).toBe(`/bin:${developerBin}`);
 		expect(pathWith("/usr/bin", "/Users/u/Developer/usr/bin")).toBe("/usr/bin");
+	});
+	it("keeps the macOS Data volume closed after the /System read grant", () => {
+		const root = path.join(os.tmpdir(), "confine-profile-data");
+		const profile = confineSandboxProfile(root, confinedShellContainer(root));
+		const lines = profile.split("\n");
+		const systemRead = lines.indexOf('(allow file-read* (subpath "/System"))');
+		const dataDeny = lines.findIndex(
+			line => line.startsWith("(deny file-read*") && line.includes('(subpath "/System/Volumes/Data")'),
+		);
+		expect(systemRead).toBeGreaterThanOrEqual(0);
+		expect(dataDeny).toBeGreaterThan(systemRead);
+		expect(
+			lines
+				.slice(dataDeny + 1)
+				.some(line => line.startsWith("(allow file-read*") && line.includes('(subpath "/System')),
+		).toBe(false);
 	});
 	it("lets the sandbox read the developer-tool cache but never write it, and closes terminal devices", () => {
 		const root = path.join(os.tmpdir(), "confine-profile");

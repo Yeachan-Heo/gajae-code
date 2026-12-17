@@ -34,13 +34,11 @@ export const TELEGRAM_SEND_DESCRIPTION =
 	"type preserved. The path must resolve (after following symlinks) to a regular file inside the project root; " +
 	"paths outside the workspace are rejected.";
 
-const ESCAPES_WORKSPACE = "path escapes the workspace root; only files inside the project can be sent";
-
 /**
- * {@link TelegramSendTool}'s check in a confined session. A path outside the root is
- * refused before anything is looked up, with one message whether or not it exists:
- * resolving it from the host would tell the model which outside paths exist, which its
- * sandbox hides. Inside the root, the lookup goes through the pinned walk.
+ * {@link TelegramSendTool}'s check in a confined session. A path outside the root reads
+ * as missing before anything is looked up, whether or not it exists: resolving it from
+ * the host would tell the model which outside paths exist, which its sandbox hides.
+ * Inside the root, the lookup goes through the pinned walk.
  */
 async function resolveConfinedFile(
 	confinement: WorkspaceConfinement,
@@ -48,7 +46,7 @@ async function resolveConfinedFile(
 	requested: string,
 ): Promise<{ ok: true; path: string } | { ok: false; error: string }> {
 	if (confinement.escapes(absolute) || (await confinement.realpathEscapes(absolute))) {
-		return { ok: false, error: ESCAPES_WORKSPACE };
+		return { ok: false, error: `file not found: ${requested}` };
 	}
 	let stat: { isDirectory: boolean; size: number };
 	try {
@@ -98,7 +96,7 @@ export class TelegramSendTool implements AgentTool<typeof telegramSendSchema, Te
 		} catch {
 			return { ok: false, error: "workspace root is unavailable" };
 		}
-		const absolute = path.isAbsolute(requested) ? requested : path.resolve(root, requested);
+		const absolute = path.resolve(root, requested);
 		let real: string;
 		try {
 			real = await fs.promises.realpath(absolute);
@@ -107,7 +105,7 @@ export class TelegramSendTool implements AgentTool<typeof telegramSendSchema, Te
 		}
 		const rel = path.relative(root, real);
 		if (rel === "" || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
-			return { ok: false, error: ESCAPES_WORKSPACE };
+			return { ok: false, error: "path escapes the workspace root; only files inside the project can be sent" };
 		}
 		let stat: fs.Stats;
 		try {

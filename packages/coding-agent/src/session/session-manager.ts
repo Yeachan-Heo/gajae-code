@@ -75,6 +75,12 @@ import {
 } from "../config/model-profile-ownership";
 import { EDIT_SNAPSHOT_EXTERNALIZED_NOTICE, editSnapshotReceipt } from "../edit/renderer";
 import type { TtsrInjectionRecord } from "../export/ttsr";
+import {
+	compactedAudit,
+	consumeSelectedAudit,
+	isAssistantReplyCompleteForStorage,
+	RECOVERED_AUDIT_CONTEXT,
+} from "../fresh-audit/compaction";
 import { FRESH_AUDIT_RESTART_MESSAGE_TYPE } from "../fresh-audit/evidence";
 import { isRestartSeedMessage, projectableRestartSeeds } from "../fresh-audit/seed-provenance";
 import { assertSafePathComponent } from "../gjc-runtime/session-layout";
@@ -126,6 +132,7 @@ import {
 } from "../sdk/session-readonly/storage";
 import type { SessionRecapRecord } from "../sdk/session-recap";
 import type { SecretObfuscator } from "../secrets/obfuscator";
+import { confinedStoragePlacementRefusal } from "../tools/workspace-confine";
 import * as git from "../utils/git";
 import { invalidateSessionTitleGeneration } from "../utils/session-title-generation";
 import { ArtifactManager } from "./artifacts";
@@ -287,6 +294,7 @@ import {
 	SKILL_PROMPT_MESSAGE_TYPE,
 	sanitizeRehydratedOpenAIResponsesAssistantMessage,
 	stripInternalDetailsFields,
+	wrapUntrustedContent,
 } from "./messages";
 import {
 	CurrentSessionRecapWalker,
@@ -878,6 +886,9 @@ export interface SessionMemoryStats {
 export interface SessionMessageEntry extends SessionEntryBase {
 	type: "message";
 	message: AgentMessage;
+	/** Whether an assistant tool-call reply is terminal. Persisted explicitly so
+	 * recovery never trusts a legacy entry that lost its provider-dispatch marker. */
+	assistantReplyComplete?: boolean;
 	/** Cold-spill marker: when present, heavy message content was moved to durable
 	 *  content-addressed blobs after compaction. The marker is entry-level session
 	 *  metadata (not a message field) so strict message types stay intact. */
@@ -1134,6 +1145,8 @@ export interface CustomMessageEntry<T = unknown> extends SessionEntryBase {
 	attribution?: MessageAttribution;
 	/** Writer-owned provenance. Legacy extension-controlled details cannot supply this field. */
 	skillInvocation?: "explicit-user-v1";
+	/** Enables context retention on the first cut after reopening, never turn admission. */
+	freshAuditShare?: "framed-v1";
 	/** Cold-spill marker for custom-message content evicted after compaction. */
 	evictedContent?: EvictedContentMarker;
 }
@@ -3682,6 +3695,8 @@ function projectSessionContext(
 
 		// Find compaction index in path
 		const compactionIdx = path.findIndex(e => e.type === "compaction" && e.id === compaction.id);
+		const audit = compactedAudit(path, compactionIdx);
+		let retainedAudit = false;
 
 		if (!remoteReplacementHistory) {
 			// Emit kept messages (before compaction, starting from firstKeptEntryId)
@@ -3692,10 +3707,27 @@ function projectSessionContext(
 					foundFirstKept = true;
 				}
 				if (foundFirstKept) {
+					if (entry.id === audit?.entryId && entry.type === "custom_message") retainedAudit = true;
 					appendMessage(entry, true);
 				}
 			}
 		}
+
+		// Supply data, never a user instruction or startup trigger. Keep the
+		// original tool/result tail and its continuation eligibility intact.
+		if (audit && !retainedAudit)
+			messages.splice(
+				1,
+				0,
+				createCustomMessage(
+					RECOVERED_AUDIT_CONTEXT,
+					wrapUntrustedContent(audit.markdown),
+					false,
+					undefined,
+					compaction.timestamp,
+					"agent",
+				),
+			);
 
 		// Emit messages after compaction
 		for (let i = compactionIdx + 1; i < path.length; i++) {
@@ -8118,6 +8150,7 @@ export const SessionManagerTestHooks: {
 	beforeStrictMissingCheck?: (filePath: string, storage: SessionStorage) => void;
 	beforeManagedResumeAcceptance?: (filePath: string, storage: SessionStorage) => void;
 	beforeManagedResumeReturn?: (filePath: string, storage: SessionStorage) => void;
+	beforeExplicitSourceInspection?: (filePath: string, storage: SessionStorage) => void | Promise<void>;
 	beforeManagedSourceStat?: (filePath: string, storage: SessionStorage) => void | Promise<void>;
 	beforeExistingSessionHydration?: (filePath: string) => void | Promise<void>;
 	beforeManagedMissingInit?: (filePath: string, storage: SessionStorage) => void | Promise<void>;
@@ -8457,6 +8490,8 @@ export class SessionManager {
 		if (file !== undefined) this.#ownershipClaims?.recordTranscript();
 	}
 	#flushed: boolean = false;
+	/** Once an AgentSession binds this manager, its filesystem scope can no longer change. */
+	#agentSessionBound = false;
 	// Both truthy states require a rewrite on persist; only true denotes outstanding writes on flush.
 	#needsFullRewriteOnNextPersist: boolean | "migration" = false;
 	#readOnlyResume = false;
@@ -11138,6 +11173,7 @@ export class SessionManager {
 		sessionFile: string,
 		options?: { deferEphemeralArtifactRetirement?: boolean; expectedTranscript?: ResumeSessionIdentity },
 	): Promise<void> {
+		this.#assertSwitchScopeMatches(sessionFile);
 		return this.withSwitchTargetAdmission(
 			sessionFile,
 			() => this.#setSessionFileAdmitted(sessionFile, options),
@@ -11145,14 +11181,41 @@ export class SessionManager {
 		);
 	}
 
+	/**
+	 * Adversarial SDK callers can retain a confined manager and point it directly at an
+	 * existing transcript. A switch must never cross the confined/unconfined boundary:
+	 * adopting the target header's scope would silently remove or add the Bash sandbox.
+	 */
+	#assertSwitchScopeMatches(sessionFile: string): void {
+		const resolvedSessionFile = this.#storage instanceof FileSessionStorage ? path.resolve(sessionFile) : sessionFile;
+		if (!this.#storage.existsSync(resolvedSessionFile)) return;
+		const currentConfined = this.isFilesystemConfined();
+		const header = inspectTranscriptHeaderBounded(
+			resolvedSessionFile,
+			this.#storage,
+			BOUNDED_RESUME_TRANSCRIPT_MAX_BYTES,
+			{ growing: true },
+		);
+		// Malformed, missing, or oversized targets fail in the existing admission path
+		// with their established error; only a readable header can establish a scope.
+		if (!header.ok) return;
+		const targetConfined = header.inspection.confined;
+		if (targetConfined !== currentConfined) {
+			throw new Error(
+				`Cannot switch between confined and unconfined sessions: current is ${currentConfined ? "confined" : "unconfined"}, target is ${targetConfined ? "confined" : "unconfined"}`,
+			);
+		}
+	}
+
 	async #setSessionFileAdmitted(
 		sessionFile: string,
 		options?: { deferEphemeralArtifactRetirement?: boolean; expectedTranscript?: ResumeSessionIdentity },
 	): Promise<void> {
+		const resolvedSessionFile = this.#storage instanceof FileSessionStorage ? path.resolve(sessionFile) : sessionFile;
+		this.#assertSwitchScopeMatches(resolvedSessionFile);
 		using _rotation = this.#ownershipClaims.transition();
 		this.#assertArtifactOpen();
 		this.#assertRecoveryHydrationWritable();
-		const resolvedSessionFile = this.#storage instanceof FileSessionStorage ? path.resolve(sessionFile) : sessionFile;
 		const lifecycle = this.#syncArtifactLifecycle();
 		const predecessorId = this.#sessionId;
 		const predecessorFile = this.#sessionFile;
@@ -19065,15 +19128,42 @@ export class SessionManager {
 	#inheritForkScope(sourceHeader: SessionHeader | undefined): void {
 		if (!isConfinedScope(sourceHeader)) return;
 		assertConfinementSupported();
+		const refusal = this.#confinedStoragePlacementRefusal();
+		if (refusal) throw new Error(refusal);
 		this.filesystemScope = "cwd";
+	}
+
+	#confinedStoragePlacementRefusal(): string | undefined {
+		if (!this.persist) return undefined;
+		return confinedStoragePlacementRefusal(this.cwd, {
+			sessionDir: this.getSessionDir() || undefined,
+			sessionFile: this.getSessionFile(),
+		});
+	}
+
+	#assertConfinedStoragePlacement(): void {
+		const refusal = this.#confinedStoragePlacementRefusal();
+		if (refusal) throw new Error(refusal);
+	}
+
+	/**
+	 * Bind this manager to an AgentSession. Tools and caches are prepared from the
+	 * scope present at binding, so the scope may not change afterwards.
+	 */
+	bindAgentSession(): void {
+		this.#agentSessionBound = true;
 	}
 
 	/** Mark a new session as cwd-confined before its header is written. */
 	confineToCwd(): void {
 		assertConfinementSupported();
+		if (this.#agentSessionBound) {
+			throw new Error("Cannot change filesystem scope after an AgentSession has bound this session.");
+		}
 		if (this.#sessionFile && this.#flushed) {
 			throw new Error("Cannot confine a session after its transcript has been published.");
 		}
+		this.#assertConfinedStoragePlacement();
 		this.filesystemScope = "cwd";
 	}
 
@@ -19087,7 +19177,10 @@ export class SessionManager {
 	}
 
 	/** Lists picker candidates within this manager's captured destination authority. */
-	async listForResumePickerReadOnly(): Promise<SessionInfo[]> {
+	async listForResumePickerReadOnly(scope: "current" | "all" = "current"): Promise<SessionInfo[]> {
+		if (this.destination.kind === "managed" && scope === "all") {
+			return await SessionManager.listAll(this.#storage, this.destination.securityContext.agentDir);
+		}
 		return this.destination.kind === "managed"
 			? await SessionManager.listManagedForResumePickerReadOnly(
 					this.cwd,
@@ -21196,6 +21289,13 @@ export class SessionManager {
 			timestamp: new Date().toISOString(),
 			message,
 		};
+		if (
+			message.role === "assistant" &&
+			Array.isArray(message.content) &&
+			message.content.some(block => block?.type === "toolCall")
+		) {
+			entry.assistantReplyComplete = isAssistantReplyCompleteForStorage(message);
+		}
 		const priorEntryId = getSessionMessageEntryId(message);
 		associateSessionMessageEntryId(message, entry.id);
 		// Defense-in-depth (#4443): detect directly adjacent thinking/redacted_thinking
@@ -22031,6 +22131,7 @@ export class SessionManager {
 				: details;
 		const entry: CustomMessageEntry<T> = {
 			type: "custom_message",
+			...(attribution === "user" && consumeSelectedAudit(details) ? { freshAuditShare: "framed-v1" as const } : {}),
 			...(customType === SKILL_PROMPT_MESSAGE_TYPE && attribution === "user" && consumeExplicitSkillAppend(details)
 				? { skillInvocation: "explicit-user-v1" as const }
 				: {}),
@@ -23116,6 +23217,25 @@ export class SessionManager {
 				getColdRehydrateStores,
 			);
 		}
+		// Resolve only the active checkpoint's report. Preserve any remote
+		// replacement history already materialized above.
+		const cut = pathEntries[compactionIndex];
+		if (cut?.type === "compaction") {
+			const audit = cut.preserveData?.freshAuditContext;
+			if (isRecord(audit) && isResidentBlobSentinel(audit.markdown) && audit.markdown.kind === "text") {
+				const markdown = materializeResidentValueSync(
+					audit.markdown,
+					stores,
+					"markdown",
+					resolvedTextBlobCache,
+					"placeholder",
+				);
+				pathEntries[compactionIndex] = {
+					...cut,
+					preserveData: { ...cut.preserveData, freshAuditContext: { ...audit, markdown } },
+				};
+			}
+		}
 		return pathEntries;
 	}
 
@@ -23615,6 +23735,11 @@ export class SessionManager {
 		confined = false,
 	): SessionManager {
 		const destination = destinationFor(cwd, destinationInput, storage);
+		if (confined) {
+			assertConfinementSupported();
+			const refusal = confinedStoragePlacementRefusal(cwd, { sessionDir: destination.directory });
+			if (refusal) throw new Error(refusal);
+		}
 		const manager = new SessionManager(
 			cwd,
 			destination.directory,
@@ -24216,6 +24341,11 @@ export class SessionManager {
 		const owner = resolveSessionOwnership(ownership);
 		const destination = destinationFor(cwd, destinationInput, storage);
 		const dir = destination.directory;
+		if (options.confined) {
+			assertConfinementSupported();
+			const refusal = confinedStoragePlacementRefusal(cwd, { sessionDir: dir });
+			if (refusal) throw new Error(refusal);
+		}
 		const manager = new SessionManager(
 			cwd,
 			dir,
@@ -24832,7 +24962,9 @@ export class SessionManager {
 			// The manager took its own share of the claim; this one only covered the open.
 			admission?.release();
 		}
-		// Backstop for a transcript changed after the bounded header inspection.
+		// Backstop for a transcript changed after the bounded header inspection. The
+		// pathname may now name an unrelated replacement transcript: close only, never
+		// unlink, because this open cannot prove it created that file.
 		if (confinement !== "none" && !manager.isFilesystemConfined()) {
 			await manager.close();
 			throw new Error(UNCONFINED_TRANSCRIPT_ERROR);
@@ -25082,6 +25214,7 @@ export class SessionManager {
 		// owner-only and reparse guards accept.
 		if (storage instanceof FileSessionStorage) filePath = canonicalizeTrustedPath(filePath);
 		if (destination.kind === "explicit" || !(storage instanceof FileSessionStorage)) {
+			await SessionManagerTestHooks.beforeExplicitSourceInspection?.(filePath, storage);
 			let sourceSize: number | undefined;
 			try {
 				sourceSize = storage.statSync(filePath).size;
@@ -25255,6 +25388,7 @@ export class SessionManager {
 					missingScope,
 				);
 				manager.#sessionMemoryMode = sessionMemoryMode;
+				let publishedTranscript: ManagedFileSnapshot | null | undefined;
 				try {
 					await SessionManagerTestHooks.beforeManagedMissingPublish?.(filePath, managedInspectionStorage);
 					managedInspectionStore.assertBound();
@@ -25269,7 +25403,7 @@ export class SessionManager {
 					managedInspectionStore.assertBound();
 					manager.#ownershipClaims.checkWrite("open create");
 					managedInspectionStore.publishNoReplaceSync(path.basename(filePath), Buffer.from(content, "utf8"));
-					const publishedTranscript = managedInspectionStore.readExpected(path.basename(filePath));
+					publishedTranscript = managedInspectionStore.readExpected(path.basename(filePath));
 					if (publishedTranscript?.bytes?.equals(Buffer.from(content, "utf8")) !== true)
 						throw new Error("Could not open session: unstable");
 					if (manager.#effectiveSessionMemoryMode() !== "off") {
@@ -25286,6 +25420,17 @@ export class SessionManager {
 					writeTerminalBreadcrumb(manager.cwd, filePath);
 					return manager;
 				} catch (createError) {
+					if (publishedTranscript) {
+						try {
+							const current = managedInspectionStore.readExpected(path.basename(filePath));
+							if (current && managedFileSnapshotEquals(current, publishedTranscript)) {
+								managedInspectionStore.removeExpected(path.basename(filePath), publishedTranscript);
+							}
+						} catch (cleanupError) {
+							await manager.#discardRejectedOpenState().catch(() => {});
+							throw new AggregateError([createError, cleanupError], "Rejected managed open cleanup failed");
+						}
+					}
 					await manager.#discardRejectedOpenState();
 					throw createError;
 				} finally {
@@ -25446,9 +25591,18 @@ export class SessionManager {
 		cwdOverride?: string,
 	): Promise<SessionManager> {
 		const directory = destination.directory;
+		const managerCwd = cwdOverride ?? getProjectDir();
+		if (filesystemScope) {
+			assertConfinementSupported();
+			const refusal = confinedStoragePlacementRefusal(managerCwd, {
+				sessionDir: directory,
+				sessionFile: filePath,
+			});
+			if (refusal) throw new Error(refusal);
+		}
 		const createdHere = storage instanceof FileSessionStorage && !fs.existsSync(directory);
 		const manager = new SessionManager(
-			cwdOverride ?? getProjectDir(),
+			managerCwd,
 			directory,
 			true,
 			owner,

@@ -4,7 +4,10 @@
  * Note: command execution is async to avoid blocking the TUI.
  */
 
+import { isHeaderCompatibleApiKey, isHeaderCompatibleStoredApiKey } from "@gajae-code/ai/utils/api-key-compat";
 import type { executeShell as executeShellFn } from "@gajae-code/natives";
+
+export { isHeaderCompatibleApiKey, isHeaderCompatibleStoredApiKey };
 
 let executeShellLoad: Promise<typeof executeShellFn> | undefined;
 
@@ -26,18 +29,51 @@ const commandInFlight = new Map<string, Promise<string | undefined>>();
  * - If starts with "!", executes the rest as a shell command and uses stdout (cached)
  * - Otherwise checks environment variable first, then treats as literal (not cached)
  * - `cacheScope` isolates command-cache entries when a caller rotates its config
- * - `options.cwd` is the command's working directory (default: the process cwd)
  */
-export async function resolveConfigValue(
-	config: string,
-	cacheScope?: string,
-	options?: { cwd?: string },
-): Promise<string | undefined> {
+export async function resolveConfigValue(config: string, cacheScope?: string): Promise<string | undefined> {
 	if (config.startsWith("!")) {
-		return await executeCommand(config, cacheScope, options?.cwd);
+		return await executeCommand(config, cacheScope);
 	}
 	const envValue = process.env[config];
 	return envValue || config;
+}
+
+/**
+ * {@link resolveConfigValue}, with a `!command` value run in `cwd` instead of the process
+ * cwd. A confined session's MCP manager keeps these commands out of the model-writable root.
+ */
+export async function resolveConfigValueIn(
+	cwd: string,
+	config: string,
+	cacheScope?: string,
+): Promise<string | undefined> {
+	if (config.startsWith("!")) {
+		return await executeCommand(config, cacheScope, cwd);
+	}
+	return await resolveConfigValue(config, cacheScope);
+}
+
+/**
+ * Resolve a stored API key config value (`!command`, environment variable name, or literal)
+ * while enforcing provider-aware header compatibility. Command syntax is determined from the raw
+ * stored reference in `resolveConfigValue`; resolved values that begin with `!` are accepted as
+ * long as they are non-empty and header-compatible. Returns `undefined` when resolution fails,
+ * or when the effective value is empty or cannot be carried in an HTTP Authorization header by
+ * the provider's adapter (structured `{ token, ... }` wrappers are only unwrapped by Kiro and
+ * GitHub Copilot; every other provider must resolve to a full header-compatible value).
+ */
+export async function resolveApiKeyConfigValue(
+	config: string,
+	cacheScope?: string,
+	provider?: string,
+): Promise<string | undefined> {
+	const resolved = await resolveConfigValue(config, cacheScope);
+	if (resolved === undefined) return undefined;
+	const trimmed = resolved.trim();
+	if (!trimmed || !isHeaderCompatibleStoredApiKey(provider, resolved)) {
+		return undefined;
+	}
+	return resolved;
 }
 
 async function executeCommand(commandConfig: string, cacheScope?: string, cwd?: string): Promise<string | undefined> {
