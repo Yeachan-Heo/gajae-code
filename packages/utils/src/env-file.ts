@@ -234,6 +234,23 @@ export function canonicalEnvKey(name: string): string {
 }
 
 /**
+ * Read a variable from a supplied environment record under this platform's name
+ * rules. On Windows names are case-insensitive: an exact canonical spelling is
+ * preferred over a differently cased entry, and otherwise the first
+ * case-insensitive match wins. POSIX names stay case-sensitive.
+ */
+function savedEnvValue(env: Record<string, string | undefined> | undefined, name: string): string | undefined {
+	if (env === undefined) return undefined;
+	const key = canonicalEnvKey(name);
+	if (process.platform !== "win32") return env[key];
+	if (Object.hasOwn(env, key)) return env[key];
+	for (const [entry, value] of Object.entries(env)) {
+		if (canonicalEnvKey(entry) === key) return value;
+	}
+	return undefined;
+}
+
+/**
  * Keys whose last declaration is not safe to value-compare.
  *
  * The line parser drops the suffix after the first unescaped closing quote,
@@ -608,8 +625,8 @@ function directoryDotenvSources(
 	const startupBunEnvs = new Set<string | undefined>([startupBunEnv]);
 	const startupNodeEnvs = new Set<string | undefined>([startupNodeEnv]);
 	if (startupEnv !== undefined) {
-		startupBunEnvs.add(startupEnv.BUN_ENV);
-		startupNodeEnvs.add(startupEnv.NODE_ENV);
+		startupBunEnvs.add(savedEnvValue(startupEnv, "BUN_ENV"));
+		startupNodeEnvs.add(savedEnvValue(startupEnv, "NODE_ENV"));
 	}
 	/** Values the mode variable may have had before `source` was loaded. */
 	const origins = (
@@ -663,8 +680,11 @@ export function projectEnvSnapshot(cwd = process.cwd(), options: ProjectEnvSnaps
 			if (declaration.dynamic) dynamic.add(key);
 			// Sources may disagree. Report the value that is live, so that equality
 			// refuses it whichever source supplied it and keeps any other live value.
-			// `env.ts` fills an empty live value, so that one counts as unset.
-			const live = process.env[key] ?? options.startupEnv?.[key];
+			// For a supplied startup snapshot, match the saved value rather than the
+			// mutable live process value so a changed or refilled live key cannot
+			// select another declaration. `env.ts` fills an empty live value, so that
+			// one counts as unset.
+			const live = options.startupEnv === undefined ? process.env[key] : savedEnvValue(options.startupEnv, key);
 			// `process.env.__proto__` is an object.
 			const isLive =
 				typeof live === "string" && live && (declaration.value === live || declaration.value === live.trim());

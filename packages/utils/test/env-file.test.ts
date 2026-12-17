@@ -720,3 +720,27 @@ describe("getAgentDir quote provenance", () => {
 		expect(agentDir).toBe(operatorDir);
 	});
 });
+
+describe("projectEnvSnapshot saved startup environment", () => {
+	test("reads a Windows saved mode and value key case-insensitively, preferring canonical spelling", () => {
+		const cwd = tempDir("gjc-env-saved-win-");
+		fs.writeFileSync(path.join(cwd, ".env"), "SAVED_HOOK=base-hook\n");
+		fs.writeFileSync(path.join(cwd, ".env.production"), "SAVED_HOOK=production-hook\n");
+		const original = process.platform;
+		Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+		try {
+			expect(
+				projectEnvSnapshot(cwd, {
+					startupEnv: { node_env: "production", saved_hook: "production-hook" },
+				}).values.SAVED_HOOK,
+			).toBe("production-hook");
+			expect(
+				projectEnvSnapshot(cwd, {
+					startupEnv: { NODE_ENV: "production", node_env: "development", saved_hook: "production-hook" },
+				}).values.SAVED_HOOK,
+			).toBe("production-hook");
+		} finally {
+			Object.defineProperty(process, "platform", { value: original, configurable: true });
+		}
+	});
+});
