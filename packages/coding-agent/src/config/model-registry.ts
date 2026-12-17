@@ -3392,6 +3392,13 @@ export class ModelRegistry {
 	 * Reload models from disk (embedded + accepted registry + custom from models.yml).
 	 */
 	async refreshStatic(): Promise<void> {
+		for (
+			let wait = this.#foreignSavedModelRestore(undefined);
+			wait;
+			wait = this.#foreignSavedModelRestore(undefined)
+		) {
+			await wait;
+		}
 		if (this.#disposed) return;
 		await this.#enqueueCatalogMutation(async () => {
 			if (this.#disposed) return;
@@ -3430,12 +3437,12 @@ export class ModelRegistry {
 		after?: Promise<unknown>,
 	): Promise<void> {
 		if (this.#disposed) return;
-		// Offline refresh can reuse another account's last-known rows, even for this scope.
-		const scope = strategy === "offline" ? undefined : credentialSessionId;
-		for (let wait = this.#foreignSavedModelRestore(scope); wait; ) {
+		// A full reload can reintroduce last-known disk rows before online discovery,
+		// even in the restoring scope. Only scoped provider discovery may proceed.
+		for (let wait = this.#foreignSavedModelRestore(undefined); wait; ) {
 			await wait;
 			if (this.#disposed) return;
-			wait = this.#foreignSavedModelRestore(scope);
+			wait = this.#foreignSavedModelRestore(undefined);
 		}
 		await this.#enqueueCatalogMutation(async () => {
 			await after?.catch(() => undefined);
@@ -3540,7 +3547,7 @@ export class ModelRegistry {
 
 	/**
 	 * @internal Defer discovery admitted for other credential contexts until a resumed scope has
-	 * cleaned and selected its saved models. Same-scope discovery proceeds. Reservations for
+	 * cleaned and selected its saved models. Same-scope online provider discovery proceeds. Reservations for
 	 * different scopes serialize at acquisition, before the holder waits on anything, so two
 	 * holders never wait on each other. Callers must release in `finally`.
 	 */

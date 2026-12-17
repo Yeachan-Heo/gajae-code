@@ -743,7 +743,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		}
 	});
 
-	for (const mode of ["chain", "single", "offline"] as const)
+	for (const mode of ["chain", "single", "offline", "reload"] as const)
 		test(`a refresh after cleanup cannot replace the resumed account's model (${mode})`, async () => {
 			const fixture = await seedOwnedDiscoveryFixture("wrong");
 			const registry = fixture.preloadedRegistry!;
@@ -757,6 +757,8 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					value: String(fixture.wrongRowId),
 				});
 				using _fetch = hookFetch((_input, init) => {
+					if (String(_input) !== "https://owned-discovery.example.test/v1/models")
+						return new Response(null, { status: 404 });
 					const authorization = new Headers(init?.headers).get("Authorization");
 					authorizations.push(authorization);
 					// The foreign account lists the saved model; the resumed account does not.
@@ -770,9 +772,11 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						const removed = await cleanup(providerId, scope);
 						// Admitted after cleanup, before the missing-model check and restore.
 						foreignRefresh ??=
-							mode === "offline"
-								? registry.refreshProvider(provider, "offline", scope)
-								: registry.refreshProvider(provider, "online", foreignScope);
+							mode === "reload"
+								? registry.refresh("online", scope)
+								: mode === "offline"
+									? registry.refreshProvider(provider, "offline", scope)
+									: registry.refreshProvider(provider, "online", foreignScope);
 						return removed;
 					});
 				// A single missing head needs late recovery, unlike a chain with a usable tail.
@@ -798,16 +802,15 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					expect(session.model?.id).toBe("selected-only");
 					await foreignRefresh;
 					// The session's own discovery ran during the reservation; the foreign one after it.
+					const selected = "Bearer fixture-literal-selected";
+					const wrong = "Bearer fixture-literal-wrong";
 					expect(authorizations).toEqual(
-						mode === "offline"
-							? ["Bearer fixture-literal-selected"]
-							: mode === "single"
-								? [
-										"Bearer fixture-literal-selected",
-										"Bearer fixture-literal-wrong",
-										"Bearer fixture-literal-selected",
-									]
-								: ["Bearer fixture-literal-selected", "Bearer fixture-literal-wrong"],
+						{
+							chain: [selected, wrong],
+							single: [selected, wrong, selected],
+							offline: [selected],
+							reload: [selected, selected],
+						}[mode],
 					);
 				} finally {
 					await session.dispose();
