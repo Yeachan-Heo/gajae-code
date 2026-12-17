@@ -417,7 +417,10 @@ to allow discovery for missing provider-qualified entries in the saved default c
 (or its scalar equivalent). Discovery uses the session's credential scope after pin
 replay and the normal `online-if-uncached` policy. It may contact a provider and
 mutate that registry; it does not transfer disposal ownership or enable general
-background refresh. Explicit model choices and `useCurrentDefault` skip this lookup.
+background refresh. With a pinned account, unverified dynamic entries for the saved
+provider are discarded before the lookup; matching disk cache entries remain usable.
+Explicit model choices, `useCurrentDefault`, and credential selectors without a provider
+skip this lookup. Qualify the credential selector to discover models through that account.
 
 ### Selection order when `model` is omitted
 

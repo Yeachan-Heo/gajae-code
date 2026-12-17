@@ -3522,6 +3522,21 @@ export class ModelRegistry {
 		});
 	}
 
+	/** @internal A dedicated registry may have loaded another account's rows before pin replay. */
+	invalidateUnscopedSavedModels(providerId: string, modelId: string, credentialSessionId: string): void {
+		const provider = this.getRefreshableProviders().find(id => id.toLowerCase() === providerId.toLowerCase());
+		if (
+			!provider ||
+			!this.authStorage.hasSessionCredentialSelector(provider, credentialSessionId) ||
+			this.#resolveStaticModelReference(provider, modelId)
+		)
+			return;
+		// Drop the unverified in-memory discovery slice, not the disk cache. The scoped
+		// online-if-uncached lookup can still reuse a matching row without network I/O.
+		const ids = new Set(this.#models.filter(model => model.provider === provider).map(model => model.id));
+		if (this.#removeDescriptorDiscoveredModels(provider, ids)) this.#invalidateCanonicalIndex();
+	}
+
 	admitCachedProviderForStoredLiteralCredential(providerId: string, selector: AuthCredentialSelector): boolean {
 		const cachedModels = this.#loadCachedProviderModelsForStoredLiteralCredential(providerId, selector);
 		if (!cachedModels || cachedModels.length === 0) return false;

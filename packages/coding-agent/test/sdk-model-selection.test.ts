@@ -502,6 +502,56 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		});
 	}
 
+	for (const outcome of ["available", "offline"] as const) {
+		test(`a pinned resume discards another account's discovered models when the selected catalog is ${outcome}`, async () => {
+			const fixture = await seedOwnedDiscoveryFixture("wrong");
+			const registry = fixture.preloadedRegistry!;
+			const { provider, modelId } = fixture;
+			const requests: boolean[] = [];
+			using _fetch = hookFetch((_input, init) => {
+				requests.push(new Headers(init?.headers).get("Authorization") === "Bearer fixture-literal-selected");
+				if (outcome === "offline") return Promise.reject(new Error("fixture offline"));
+				return Response.json({ data: [{ id: "selected-only" }] });
+			});
+			try {
+				expect(registry.find(provider, modelId)).toBeDefined();
+				const { session } = await createAgentSession({
+					...buildSessionOptions(undefined, savedModelSession(`${provider}/${modelId}`)),
+					...ownedDiscoverySessionOptions(fixture, fixture.selectedRowId),
+					modelPattern: undefined,
+					modelRegistry: registry,
+					settings: Settings.isolated(),
+					refreshSavedModelProviders: true,
+				});
+				try {
+					expect(requests).toEqual([true]);
+					expect(registry.find(provider, modelId, session.credentialSessionId)).toBeUndefined();
+					expect(session.model?.id).toBe(outcome === "available" ? "selected-only" : undefined);
+				} finally {
+					await session.dispose();
+				}
+			} finally {
+				await fixture.cleanup();
+			}
+		});
+	}
+
+	test("an unqualified selector cannot start opted-in discovery through the default account", async () => {
+		using catalog = stubDiscoveredCatalog("runtime-catalog", "catalog-model");
+		await expect(
+			createAgentSession({
+				...buildSessionOptions(undefined, savedModelSession("runtime-catalog/catalog-model")),
+				settings: Settings.isolated(),
+				credentialSelector: {
+					selector: { kind: "account", value: "fixture-account" },
+					raw: "account:fixture-account",
+				},
+				refreshSavedModelProviders: true,
+			}),
+		).rejects.toThrow("requires a resolved model or an explicit provider prefix");
+		expect(catalog.refresh).not.toHaveBeenCalled();
+	});
+
 	test("rechecks a recovered saved chain after startup extensions register its model", async () => {
 		const settings = Settings.isolated({
 			"compaction.enabled": false,

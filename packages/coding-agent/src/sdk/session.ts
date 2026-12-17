@@ -2490,12 +2490,19 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						: [];
 		if (
 			(startupRegistryMutationAuthorized || options.refreshSavedModelProviders === true) &&
+			(!options.credentialSelector || options.credentialSelector.provider !== undefined) &&
 			!hasExplicitModel &&
 			hasExistingSession &&
 			defaultModelEntries.length > 0
 		) {
 			// Discover after credential replay but before taking the default-role snapshot: the
 			// configured default may itself be the model this lookup makes available.
+			if (options.refreshSavedModelProviders === true) {
+				for (const entry of defaultModelEntries) {
+					const saved = parseModelString(entry);
+					if (saved) modelRegistry.invalidateUnscopedSavedModels(saved.provider, saved.id, credentialSessionId);
+				}
+			}
 			await refreshMissingQualifiedModelProviders(defaultModelEntries, modelRegistry, credentialSessionId);
 		}
 		const modelMatchPreferences = {
