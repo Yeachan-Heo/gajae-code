@@ -27,66 +27,151 @@ function mockLaunchProcess() {
 afterEach(() => vi.restoreAllMocks());
 
 describe("browser opening cancellation", () => {
-	for (const phase of ["verification", "close", "shared", "grace"]) {
-		it(`handles a Windows opening stalled during ${phase}`, async () => {
-			const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
-			const entered = Promise.withResolvers<void>();
-			const version = Promise.withResolvers<string>();
-			const closing = Promise.withResolvers<void>();
-			const kill = vi.fn(() => true);
-			const child = { pid: 424242, exitCode: null, signalCode: null, once: vi.fn(), kill };
-			const close = vi.fn(async () => {
-				closing.resolve();
-				if (phase !== "shared") await Promise.withResolvers<void>().promise;
-			});
-			const browser = {
-				connected: true,
-				process: () => child,
-				version: () => {
-					entered.resolve();
-					return version.promise;
-				},
-				close,
-			} as unknown as Browser;
-			vi.spyOn(launch, "launchHeadlessBrowser").mockResolvedValue({ browser });
-			const { killTree, fromPid } = mockLaunchProcess();
-			const kind = { kind: "headless", headless: true } as const;
-			const controller = new AbortController();
-			try {
-				Object.defineProperty(process, "platform", { value: "win32", configurable: true });
-				const opening = acquireBrowser(kind, { cwd: "/", ownerId: "owner", signal: controller.signal });
-				const caller = untilAborted(controller.signal, opening).catch(error => error);
-				await entered.promise;
-				const shared = phase === "shared" ? acquireBrowser(kind, { cwd: "/", ownerId: "other" }) : undefined;
-				controller.abort();
-				expect(await caller).toMatchObject({ name: "AbortError" });
-				if (phase === "close" || phase === "grace") {
-					version.resolve("Chrome/test");
-					await closing.promise;
-				}
-				expireBrowserOpeningsForOwner("unrelated");
-				expect(kill).not.toHaveBeenCalled();
-				expect(killTree).not.toHaveBeenCalled();
-				if (phase !== "grace") expireBrowserOpeningsForOwner("owner");
-				if (shared) {
-					expect(kill).not.toHaveBeenCalled();
-					expect(close).not.toHaveBeenCalled();
-					version.resolve("Chrome/test");
-					await releaseBrowser(await shared, { kill: false });
-				} else if (phase === "verification") {
-					expect(kill).toHaveBeenCalledWith("SIGKILL");
-				}
-				expect((await Promise.allSettled([opening]))[0].status).toBe("rejected");
-				expect(fromPid).toHaveBeenCalledTimes(1);
-				expect(killTree).toHaveBeenCalledTimes(phase === "close" || phase === "grace" ? 1 : 0);
-				expect(kill).toHaveBeenCalledTimes(phase === "verification" ? 1 : 0);
-				expect(close).toHaveBeenCalledTimes(1);
-			} finally {
-				version.resolve("Chrome/test");
-				Object.defineProperty(process, "platform", platform);
-			}
-		});
-	}
+	it("abandons a Windows opening stalled during verification when its last waiter aborts", async () => {
+		const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+		const entered = Promise.withResolvers<void>();
+		const version = Promise.withResolvers<string>();
+		const close = vi.fn(async () => {});
+		const kill = vi.fn(() => true);
+		const child = { pid: 424242, exitCode: null, signalCode: null, once: vi.fn(), kill };
+		const browser = {
+			connected: true,
+			process: () => child,
+			version: () => {
+				entered.resolve();
+				return version.promise;
+			},
+			close,
+		} as unknown as Browser;
+		const replacementClose = vi.fn(async () => {});
+		const replacement = {
+			connected: true,
+			process: () => ({ pid: 424243, exitCode: null, signalCode: null, once: vi.fn(), kill: vi.fn(() => true) }),
+			version: async () => "Chrome/replacement",
+			close: replacementClose,
+		} as unknown as Browser;
+		const launching = vi
+			.spyOn(launch, "launchHeadlessBrowser")
+			.mockResolvedValueOnce({ browser })
+			.mockResolvedValueOnce({ browser: replacement });
+		const { killTree, fromPid } = mockLaunchProcess();
+		const kind = { kind: "headless", headless: true } as const;
+		const controller = new AbortController();
+		let retry: BrowserHandle | undefined;
+		try {
+			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+			const opening = acquireBrowser(kind, { cwd: "/", ownerId: "owner", signal: controller.signal });
+			const caller = untilAborted(controller.signal, opening).catch(error => error);
+			await entered.promise;
+			controller.abort();
+			expect(await caller).toMatchObject({ name: "AbortError" });
+			// Ordinary cancellation must reject the opening without an owner-deadline expiry.
+			expect((await Promise.allSettled([opening]))[0].status).toBe("rejected");
+			expect(close).toHaveBeenCalledTimes(1);
+			expect(kill).toHaveBeenCalledWith("SIGKILL");
+			expect(fromPid).toHaveBeenCalledTimes(1);
+			expect(killTree).not.toHaveBeenCalled();
+			// A same-key retry must launch immediately instead of joining the stalled verification.
+			retry = await acquireBrowser(kind, { cwd: "/" });
+			expect(launching).toHaveBeenCalledTimes(2);
+			expect(fromPid).toHaveBeenCalledTimes(2);
+			expect(killTree).not.toHaveBeenCalled();
+		} finally {
+			version.resolve("Chrome/test");
+			if (retry) await releaseBrowser(retry, { kill: false });
+			Object.defineProperty(process, "platform", platform);
+		}
+	});
+
+	it("retains stalled Windows verification when another waiter remains active", async () => {
+		const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+		const entered = Promise.withResolvers<void>();
+		const version = Promise.withResolvers<string>();
+		const close = vi.fn(async () => {});
+		const kill = vi.fn(() => true);
+		const child = { pid: 424242, exitCode: null, signalCode: null, once: vi.fn(), kill };
+		const browser = {
+			connected: true,
+			process: () => child,
+			version: () => {
+				entered.resolve();
+				return version.promise;
+			},
+			close,
+		} as unknown as Browser;
+		vi.spyOn(launch, "launchHeadlessBrowser").mockResolvedValue({ browser });
+		const { killTree, fromPid } = mockLaunchProcess();
+		const kind = { kind: "headless", headless: true } as const;
+		const firstController = new AbortController();
+		let handle: BrowserHandle | undefined;
+		let first: Promise<BrowserHandle> | undefined;
+		try {
+			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+			first = acquireBrowser(kind, { cwd: "/", ownerId: "owner", signal: firstController.signal });
+			const firstCaller = untilAborted(firstController.signal, first).catch(error => error);
+			await entered.promise;
+			const second = acquireBrowser(kind, { cwd: "/", ownerId: "other" });
+			firstController.abort();
+			expect(await firstCaller).toMatchObject({ name: "AbortError" });
+			// Another active waiter keeps the opening (and its stalled verification) alive.
+			expect(kill).not.toHaveBeenCalled();
+			expect(close).not.toHaveBeenCalled();
+			expect(killTree).not.toHaveBeenCalled();
+			version.resolve("Chrome/test");
+			handle = await second;
+			expect((await Promise.allSettled([first]))[0].status).toBe("rejected");
+			expect(kill).not.toHaveBeenCalled();
+			expect(close).not.toHaveBeenCalled();
+			expect(fromPid).toHaveBeenCalledTimes(1);
+			await releaseBrowser(handle, { kill: false });
+			handle = undefined;
+			expect(close).toHaveBeenCalledTimes(1);
+			expect(kill).not.toHaveBeenCalled();
+			expect(killTree).not.toHaveBeenCalled();
+		} finally {
+			version.resolve("Chrome/test");
+			if (handle) await releaseBrowser(handle, { kill: false });
+			Object.defineProperty(process, "platform", platform);
+		}
+	});
+
+	it("abandons a Windows opening stalled during verification at the owner deadline", async () => {
+		const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+		const entered = Promise.withResolvers<void>();
+		const version = Promise.withResolvers<string>();
+		const close = vi.fn(async () => {});
+		const kill = vi.fn(() => true);
+		const child = { pid: 424242, exitCode: null, signalCode: null, once: vi.fn(), kill };
+		const browser = {
+			connected: true,
+			process: () => child,
+			version: () => {
+				entered.resolve();
+				return version.promise;
+			},
+			close,
+		} as unknown as Browser;
+		vi.spyOn(launch, "launchHeadlessBrowser").mockResolvedValue({ browser });
+		const { killTree, fromPid } = mockLaunchProcess();
+		const kind = { kind: "headless", headless: true } as const;
+		try {
+			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+			const opening = acquireBrowser(kind, { cwd: "/", ownerId: "owner" });
+			await entered.promise;
+			expireBrowserOpeningsForOwner("unrelated");
+			expect(kill).not.toHaveBeenCalled();
+			expect(close).not.toHaveBeenCalled();
+			expireBrowserOpeningsForOwner("owner");
+			expect((await Promise.allSettled([opening]))[0].status).toBe("rejected");
+			expect(close).toHaveBeenCalledTimes(1);
+			expect(kill).toHaveBeenCalledWith("SIGKILL");
+			expect(fromPid).toHaveBeenCalledTimes(1);
+			expect(killTree).not.toHaveBeenCalled();
+		} finally {
+			version.resolve("Chrome/test");
+			Object.defineProperty(process, "platform", platform);
+		}
+	});
 	for (const verificationFails of [false, true]) {
 		for (const [abortedWaiters, activeWaiters] of [
 			[1, 0],

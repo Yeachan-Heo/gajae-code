@@ -89,16 +89,20 @@ const browserOpenPromises = new Map<string, BrowserOpening>();
 // An abandoned launch remains deadline-visible while closing, but cannot accept new waiters.
 const pendingLaunches = new Set<BrowserOpening>();
 
+function abandonOpening(opening: BrowserOpening): void {
+	if (opening.waiters.some(activeWaiter)) return;
+	if (browserOpenPromises.get(opening.key) === opening) browserOpenPromises.delete(opening.key);
+	if (opening.handle) terminateReleasedHeadlessBrowser(opening.handle);
+	opening.deadline.resolve();
+}
+
 export function expireBrowserOpeningsForOwner(ownerId: string): void {
 	for (const opening of pendingLaunches) {
 		if (!opening.waiters.some(waiter => waiter.ownerId === ownerId)) continue;
 		for (const waiter of opening.waiters) {
 			if (waiter.ownerId === ownerId) waiter.expired = true;
 		}
-		if (opening.waiters.some(activeWaiter)) continue;
-		if (browserOpenPromises.get(opening.key) === opening) browserOpenPromises.delete(opening.key);
-		if (opening.handle) terminateReleasedHeadlessBrowser(opening.handle);
-		opening.deadline.resolve();
+		abandonOpening(opening);
 	}
 }
 const deadlineTerminatedBrowsers = new WeakSet<BrowserHandle>();
@@ -107,10 +111,9 @@ const launchingChildren = new WeakMap<BrowserHandle, ChildProcess>();
 
 /** Pin the launch incarnation once, never reopen its PID during deadline cleanup. */
 async function captureLaunchedProcess(handle: BrowserHandle, opening: BrowserOpening): Promise<void> {
-	if (process.platform !== "win32") return;
 	const child = handle.browser.process();
 	if (!child?.pid || child.exitCode != null || child.signalCode != null) return;
-	launchingChildren.set(handle, child);
+	if (process.platform === "win32") launchingChildren.set(handle, child);
 	if (!opening.waiters.some(activeWaiter)) return;
 	try {
 		const owned = nativeProcessBindings().Process.fromPid(child.pid);
@@ -273,14 +276,18 @@ export async function acquireBrowser(kind: BrowserKind, opts: AcquireBrowserOpti
 		if (kind.kind === "headless") pendingLaunches.add(opening);
 		browserOpenPromises.set(key, pending);
 	}
-	pending.waiters.push(waiter);
+	const activeOpening = pending;
+	activeOpening.waiters.push(waiter);
+	const onAbort = (): void => abandonOpening(activeOpening);
+	waiter.signal?.addEventListener("abort", onAbort, { once: true });
 	try {
-		const handle = await pending.promise;
+		const handle = await activeOpening.promise;
 		if (!activeWaiter(waiter)) throw new ToolAbortError();
 		return handle;
 	} finally {
-		pendingLaunches.delete(pending);
-		if (browserOpenPromises.get(key) === pending) browserOpenPromises.delete(key);
+		waiter.signal?.removeEventListener("abort", onAbort);
+		pendingLaunches.delete(activeOpening);
+		if (browserOpenPromises.get(key) === activeOpening) browserOpenPromises.delete(key);
 	}
 }
 
@@ -636,9 +643,9 @@ export function terminateReleasedHeadlessBrowser(handle: BrowserHandle): void {
 	)
 		return;
 	try {
+		const ownedProcess = launchedProcesses.get(handle);
 		if (process.platform === "win32") {
 			// The launch-time native handle remains bound to Chrome even if its PID is reused.
-			const ownedProcess = launchedProcesses.get(handle);
 			if (ownedProcess) {
 				if (ownedProcess.killTree(9) === 0) return;
 			} else {
@@ -648,12 +655,11 @@ export function terminateReleasedHeadlessBrowser(handle: BrowserHandle): void {
 				if (!launchingChild?.kill("SIGKILL")) return;
 			}
 		} else {
-			// Puppeteer's detached POSIX launch owns a process group rooted at this pid.
-			try {
-				process.kill(-pid, "SIGKILL");
-			} catch {
-				if (!proc.kill("SIGKILL")) return;
-			}
+			// A reaped POSIX child can have its numeric PID/PGID recycled before Bun
+			// observes the exit. Fail closed unless the launch-time native reference
+			// still binds this exact process incarnation.
+			if (!ownedProcess) return;
+			if (ownedProcess.killTree(9) === 0) return;
 		}
 		deadlineTerminatedBrowsers.add(handle);
 	} catch (error) {

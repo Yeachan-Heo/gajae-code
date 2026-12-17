@@ -171,15 +171,11 @@ describe("AgentSession disposal with browser tab release timeout", () => {
 				// These effects must already be synchronous, before the timeout promise publishes.
 				expect(handle.refCount).toBe(scenario === "shared" ? 1 : 0);
 				if (shouldKill) {
-					if (process.platform === "win32") {
-						expect(killTree).toHaveBeenCalledTimes(1);
-						expect(killTree).toHaveBeenCalledWith(9);
-						expect(taskkill).not.toHaveBeenCalled();
-					} else {
-						expect(signal).toHaveBeenCalledTimes(1);
-						expect(signal).toHaveBeenCalledWith(-424242, "SIGKILL");
-					}
-					expect(events).toEqual(process.platform === "win32" ? [] : ["kill"]);
+					expect(killTree).toHaveBeenCalledTimes(1);
+					expect(killTree).toHaveBeenCalledWith(9);
+					expect(taskkill).not.toHaveBeenCalled();
+					expect(signal).not.toHaveBeenCalled();
+					expect(events).toEqual([]);
 				} else {
 					expect(signal).not.toHaveBeenCalled();
 					expect(taskkill).not.toHaveBeenCalled();
@@ -195,7 +191,7 @@ describe("AgentSession disposal with browser tab release timeout", () => {
 				else expect(isSessionDisposalIncompleteError(result)).toBe(true);
 				if (shouldKill) {
 					const published = scenario === "sdk outer" ? "exit" : "timeout";
-					expect(events).toEqual(process.platform === "win32" ? [published] : ["kill", published]);
+					expect(events).toEqual([published]);
 				}
 			} finally {
 				workerDone.resolve();

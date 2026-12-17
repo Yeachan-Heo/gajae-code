@@ -203,6 +203,67 @@ describe("browser owner deadline", () => {
 		}
 	});
 
+	it("uses the launch-bound POSIX process reference instead of a recyclable PID or PGID", async () => {
+		const { browser, child, close } = fixture(0);
+		vi.spyOn(launch, "launchHeadlessBrowser").mockResolvedValue({ browser: browser.browser });
+		const originalKillTree = vi.fn(() => 1);
+		const replacementKillTree = vi.fn(() => 1);
+		const lookup = vi
+			.spyOn(nativeProcessBindings().Process, "fromPid")
+			.mockReturnValue({ killTree: originalKillTree } as unknown as Process);
+		const signal = vi.spyOn(process, "kill").mockReturnValue(true);
+		const closed = Promise.withResolvers<void>();
+		close.mockImplementation(() => closed.promise);
+		const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+		let acquired: BrowserHandle | undefined;
+		let releasing: Promise<void> | undefined;
+		try {
+			Object.defineProperty(process, "platform", { value: "linux", configurable: true });
+			acquired = await acquireBrowser(browser.kind, { cwd: "/" });
+			// Chrome has been reaped off the event loop but its exit fields are stale,
+			// and the numeric PID now resolves to a replacement process.
+			lookup.mockReturnValue({ killTree: replacementKillTree } as unknown as Process);
+			releasing = releaseBrowser(acquired, { kill: false });
+			terminateReleasedHeadlessBrowser(acquired);
+			expect(signal).not.toHaveBeenCalled();
+			expect(child.kill).not.toHaveBeenCalled();
+			expect(originalKillTree).toHaveBeenCalledWith(9);
+			expect(replacementKillTree).not.toHaveBeenCalled();
+			expect(lookup).toHaveBeenCalledTimes(1);
+		} finally {
+			closed.resolve();
+			if (releasing) await releasing;
+			else if (acquired) await releaseBrowser(acquired, { kill: false });
+			Object.defineProperty(process, "platform", platform);
+		}
+	});
+
+	it("fails closed for POSIX deadline cleanup when launch identity is unavailable", async () => {
+		const { browser, child, close } = fixture(0);
+		vi.spyOn(launch, "launchHeadlessBrowser").mockResolvedValue({ browser: browser.browser });
+		const lookup = vi.spyOn(nativeProcessBindings().Process, "fromPid").mockReturnValue(null);
+		const signal = vi.spyOn(process, "kill").mockReturnValue(true);
+		const closed = Promise.withResolvers<void>();
+		close.mockImplementation(() => closed.promise);
+		const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+		let acquired: BrowserHandle | undefined;
+		let releasing: Promise<void> | undefined;
+		try {
+			Object.defineProperty(process, "platform", { value: "linux", configurable: true });
+			acquired = await acquireBrowser(browser.kind, { cwd: "/" });
+			releasing = releaseBrowser(acquired, { kill: false });
+			terminateReleasedHeadlessBrowser(acquired);
+			expect(signal).not.toHaveBeenCalled();
+			expect(child.kill).not.toHaveBeenCalled();
+			expect(lookup).toHaveBeenCalledTimes(1);
+		} finally {
+			closed.resolve();
+			if (releasing) await releasing;
+			else if (acquired) await releaseBrowser(acquired, { kill: false });
+			Object.defineProperty(process, "platform", platform);
+		}
+	});
+
 	it("expires a replaced tab while its claimed release awaits worker termination", async () => {
 		const { browser, tab, worker, close } = fixture(1);
 		const replacement = fixture(1);
@@ -225,7 +286,7 @@ describe("browser owner deadline", () => {
 			expireBrowserReleaseForOwner("owner");
 			expect(browser.refCount).toBe(0);
 			expect(close).toHaveBeenCalledTimes(1);
-			if (process.platform !== "win32") expect(signal).toHaveBeenCalledWith(-424242, "SIGKILL");
+			expect(signal).not.toHaveBeenCalled();
 			expect(replacement.browser.refCount).toBe(1);
 			expect(replacement.close).not.toHaveBeenCalled();
 		} finally {
@@ -263,10 +324,8 @@ describe("browser owner deadline", () => {
 				expect(browser.refCount).toBe(shared ? 3 : 2);
 				expireBrowserReleaseForOwner("owner");
 				expect(browser.refCount).toBe(shared ? 1 : 0);
-				if (shared) {
-					expect(close).not.toHaveBeenCalled();
-					expect(signal).not.toHaveBeenCalled();
-				} else if (process.platform !== "win32") expect(signal).toHaveBeenCalledWith(-424242, "SIGKILL");
+				expect(signal).not.toHaveBeenCalled();
+				if (shared) expect(close).not.toHaveBeenCalled();
 			} finally {
 				initialized.resolve(tab.info);
 			}
