@@ -110,6 +110,10 @@ export function authenticateOwnershipRecord(
 
 /** Scans an inconclusive ledger record may stay pending before tracking fails closed. */
 const MAX_PENDING_LEDGER_ATTEMPTS = 50;
+/** Bounds on the ownership ledger, which every command the shell runs can append to. */
+const MAX_LEDGER_LINE_BYTES = 64 * 1024;
+const MAX_LEDGER_SCAN_BYTES = 4 * 1024 * 1024;
+const MAX_LEDGER_BYTES = 256 * 1024 * 1024;
 
 function enableLinuxChildSubreaper(): boolean {
 	if (process.platform !== "linux") return true;
@@ -591,6 +595,7 @@ export async function runBashShellGuardian(): Promise<void> {
 	input.once("close", () => void forwarding.then(() => supervisor.stdin.end()));
 	let cleaning: Promise<void> | undefined;
 	let ledgerBuffer = "";
+	let ledgerConsumed = 0;
 	let pendingLedgerLines: string[] = [];
 	const pendingAttempts = new Map<string, number>();
 	let ownershipScan = Promise.resolve(true);
@@ -599,13 +604,21 @@ export async function runBashShellGuardian(): Promise<void> {
 			if (!previousOk) return false;
 			let content: string;
 			try {
-				content = await ledger.readFile({ encoding: "utf8" });
+				// Every command the shell runs inherits the ledger's descriptor, so a command
+				// can append anything to it. Records are short; a flood is not a ledger, and
+				// tracking stops (retiring the supervisor) instead of reading it into memory.
+				const { size } = await ledger.stat();
+				if (size > MAX_LEDGER_BYTES || size - ledgerConsumed > MAX_LEDGER_SCAN_BYTES) return false;
+				const bytes = await ledger.readFile();
+				ledgerConsumed += bytes.length;
+				content = bytes.toString("utf8");
 			} catch {
 				return false;
 			}
 			ledgerBuffer += content;
 			const fresh = ledgerBuffer.split("\n");
 			ledgerBuffer = fresh.pop() ?? "";
+			if (ledgerBuffer.length > MAX_LEDGER_LINE_BYTES) return false;
 			const lines = [...pendingLedgerLines, ...fresh];
 			pendingLedgerLines = [];
 			for (const line of lines) {
