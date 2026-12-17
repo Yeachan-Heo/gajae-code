@@ -2055,6 +2055,11 @@ export class SelectorController {
 					isFastForSubagentProvider: (provider, supportsServiceTier) =>
 						this.ctx.session.isFastForSubagentProvider(provider, supportsServiceTier),
 					isCurrentModelFastModeActive: () => this.ctx.session.isFastModeActive(),
+					isUltrafastForProvider: (provider, supportsUltrafastTier) =>
+						this.ctx.session.isUltrafastForProvider(provider, supportsUltrafastTier),
+					isUltrafastForSubagentProvider: (provider, supportsUltrafastTier) =>
+						this.ctx.session.isUltrafastForSubagentProvider(provider, supportsUltrafastTier),
+					isCurrentModelUltrafastActive: () => this.ctx.session.isUltrafastActive(),
 					smartRoutingPreview: draft => this.previewSmartRouting(draft),
 					smartRoutingDiscardPreview: preview => this.#smartRouting.discardPreview(preview),
 					smartRoutingStateUnknown: () => this.#smartRouting.stateUnknown,
@@ -2501,6 +2506,18 @@ export class SelectorController {
 			);
 			selector.setOnRequestRender(() => this.ctx.ui.requestRender());
 			if (held) selector.setHeldSessions(held);
+			const manager = this.ctx.sessionManager;
+			if (manager.isManagedDestination()) {
+				selector.setAllSessionsLoader(async () => {
+					const all = await manager.listForResumePickerReadOnly("all");
+					const markers = await probeHeldSessions(
+						resolveSessionOwnership(),
+						all.map(session => session.id),
+					);
+					if (markers) selector.setHeldSessions(markers);
+					return all;
+				});
+			}
 			return { component: selector, focus: selector };
 		});
 	}

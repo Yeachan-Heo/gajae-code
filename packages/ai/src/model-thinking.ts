@@ -294,6 +294,17 @@ function refreshModelThinkingInternal<TApi extends Api>(
 	} else if (!modelSupportsReasoningControl(model)) {
 		return clearModelThinking(model);
 	}
+	// Endpoint-advertised effort maps carry authoritative levels. Preserve catalog-provided
+	// thinking metadata instead of widening or narrowing it from provider/API defaults.
+	if (model.api === "openai-completions") {
+		const effortMap = (model as ApiModel<"openai-completions">).compat?.reasoningEffortMap;
+		if (effortMap && Object.keys(effortMap).length > 0) {
+			const normalizedThinking = normalizeThinkingConfig(model.thinking);
+			if (normalizedThinking) {
+				return normalizedThinking === model.thinking ? model : { ...model, thinking: normalizedThinking };
+			}
+		}
+	}
 	// Fixed partner-doc catalogs: their declared levels are authoritative, and id-based inference
 	// (e.g. Gemini 4 Neon/Hydrogen on the Interactions API reaching xhigh) would narrow them.
 	if (model.api === "antigravity-acp" || model.api === "google-interactions") {
@@ -620,13 +631,46 @@ export function requiresAnthropicThinkingDisableWhenOff(modelId: string): boolea
 }
 
 /**
- * Fable 5.2+ thinks adaptively whenever `thinking` is omitted and rejects an explicit
+ * Fable 5.2+ thinks whenever `thinking` is omitted and rejects an explicit
  * `type: "disabled"`, so a user-facing Off choice cannot be honored. Selectors must not
  * offer Off for these models; requests keep omitting the provider-rejected field.
  */
 export function isAnthropicThinkingAlwaysOn(modelId: string): boolean {
 	const parsed = parseAnthropicModel(getCanonicalModelId(modelId));
 	return parsed?.kind === "fable" && semverGte(parsed.version, "5.2");
+}
+
+/**
+ * Model-aware always-on predicate: Fable 5.2+ by id, plus MiniMax-M4 on its
+ * first-party Anthropic-compatible route.
+ */
+export function isAnthropicThinkingAlwaysOnModel(model: ApiModel<Api>): boolean {
+	return isMiniMaxM4AnthropicModel(model) || isAnthropicThinkingAlwaysOn(model.id);
+}
+
+/** Whether a model is MiniMax M4 on its first-party Anthropic-compatible route. */
+export function isMiniMaxM4AnthropicModel(model: ApiModel<Api>): boolean {
+	if (
+		(model.id !== "MiniMax-M4[1m]" && model.id !== "MiniMax-M4") ||
+		model.api !== "anthropic-messages" ||
+		model.provider !== "minimax"
+	) {
+		return false;
+	}
+	try {
+		const endpoint = new URL(model.baseUrl);
+		const path = endpoint.pathname.replace(/\/+$/, "");
+		return (
+			endpoint.origin === "https://api.minimax.io" &&
+			(path === "/anthropic" || path === "/anthropic/v1") &&
+			!endpoint.username &&
+			!endpoint.password &&
+			!endpoint.search &&
+			!endpoint.hash
+		);
+	} catch {
+		return false;
+	}
 }
 
 function isAnthropicFableModel(modelId: string): boolean {
@@ -856,18 +900,34 @@ function applyGeneratedModelPolicy(model: ApiModel<Api>, parsedModel: ParsedMode
 	if (model.provider === "xai" && (model.id === "grok-4.5" || model.id === "grok-4.6")) {
 		model.maxTokens = Math.min(model.maxTokens, 64_000);
 	}
-	// MiniMax-M3's official Token Plan routes expose a 1M context window.
+	// MiniMax's official Token Plan [1m] routes expose a 1M context window.
 	// Scope the correction to the four first-class regional MiniMax routes
-	// (canonical id plus the Anthropic Token Plan `[1m]` id); unrelated
+	// (canonical ids plus the Anthropic Token Plan `[1m]` ids); unrelated
 	// catalog aliases and providers keep their own contracts.
+	const isFirstPartyMiniMaxRoute =
+		model.provider === "minimax" ||
+		model.provider === "minimax-cn" ||
+		model.provider === "minimax-code" ||
+		model.provider === "minimax-code-cn";
 	if (
-		(model.id === "MiniMax-M3" || model.id === "MiniMax-M3[1m]") &&
-		(model.provider === "minimax" ||
-			model.provider === "minimax-cn" ||
-			model.provider === "minimax-code" ||
-			model.provider === "minimax-code-cn")
+		((model.id === "MiniMax-M3" || model.id === "MiniMax-M3[1m]") && isFirstPartyMiniMaxRoute) ||
+		isMiniMaxM4AnthropicModel(model)
 	) {
 		model.contextWindow = 1_000_000;
+	}
+	if (isMiniMaxM4AnthropicModel(model)) {
+		model.maxTokens = 256_000;
+		model.cost = { input: 0.8, output: 3.1, cacheRead: 0.05, cacheWrite: 0 };
+		model.reasoning = true;
+		model.input = ["text", "image"];
+		model.compat = { ...model.compat, toolChoiceSupport: "auto" };
+		model.thinking = {
+			mode: "anthropic-adaptive",
+			minLevel: Effort.Low,
+			maxLevel: Effort.Max,
+			defaultLevel: Effort.Max,
+			levels: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max],
+		};
 	}
 	// Google Gemini 4 Argon supports up to 65,536 output tokens across provider
 	// aliases. Strip catalog provider prefixes and OpenRouter's batch suffix.

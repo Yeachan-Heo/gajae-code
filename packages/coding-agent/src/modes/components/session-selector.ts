@@ -23,6 +23,7 @@ import {
 	type SessionOwnerClaim,
 	sessionOwnerHolderMarker,
 } from "../../session/session-ownership";
+import { shortenPath } from "../../tools/render-utils";
 import { DynamicBorder } from "./dynamic-border";
 import { HookSelectorComponent } from "./hook-selector";
 import { createHeldSessionWarning, SESSION_HOST_WAITING_MESSAGE } from "./session-held-warning";
@@ -75,8 +76,49 @@ function sessionRowText(value: string): string {
 /** Marks a model-generated recap row so it reads as generated text, not the user's message. */
 const SESSION_RECAP_LABEL = "[AI recap]";
 
+function formatRelativeDate(date: Date): string {
+	const minutes = Math.floor((Date.now() - date.getTime()) / 60000);
+	if (minutes < 1) return "just now";
+	if (minutes < 60) return `${minutes} minute${minutes === 1 ? "" : "s"} ago`;
+	const hours = Math.floor(minutes / 60);
+	if (hours < 24) return `${hours} hour${hours === 1 ? "" : "s"} ago`;
+	const days = Math.floor(hours / 24);
+	return days === 1 ? "1 day ago" : days < 7 ? `${days} days ago` : date.toLocaleDateString();
+}
+
+function directoryLabel(cwd: string): string {
+	const sanitized = replaceTabs(sanitizeDisplayLine(cwd)).trim();
+	return sanitized ? shortenPath(sanitized) : "(unknown directory)";
+}
+
+type PickerLevel = SessionLevel | DirectoryLevel;
+
+interface SessionLevel {
+	readonly kind: "sessions";
+	/** `current` is the initial current-directory scope; `directory` was pushed from all directories. */
+	readonly scope: "current" | "directory";
+	readonly cwd?: string;
+	readonly input: Input;
+	selectedIndex: number;
+	filtered: SessionInfo[];
+}
+
+interface DirectoryLevel {
+	readonly kind: "directories";
+	readonly input: Input;
+	selectedIndex: number;
+	filtered: DirectoryEntry[];
+}
+
+interface DirectoryEntry {
+	readonly cwd: string;
+	readonly sessions: SessionInfo[];
+	readonly latest: Date;
+}
+
 type SelectorState =
 	| { kind: "browsing" }
+	| { kind: "loading-scope" }
 	| { kind: "starring"; token: number }
 	| { kind: "checking"; session: SessionInfo; token: number }
 	| { kind: "confirming"; session: SessionInfo; token: number; identity: ResumeSessionIdentity }
@@ -86,28 +128,63 @@ type SelectorState =
 	| { kind: "settled" };
 
 class SessionList implements Component {
-	#filteredSessions: SessionInfo[] = [];
-	#selectedIndex = 0;
-	readonly #searchInput = new Input();
 	readonly #heldMarkers = new Map<string, string>();
 	#inputFrozen = false;
 	/** At most 64 entries of 65,536 code units: 4 Mi code units plus bounded field snapshots. */
 	#sessionSearchTextCache = new Map<SessionInfo, { fields: string[]; text: string }>();
+	readonly #levels: PickerLevel[];
+	#currentPaths?: Set<string>;
+	#allSessionsLoaded = false;
 	onSelect?: (session: SessionInfo) => void;
 	onCancel?: () => void;
 	onExit: () => void = () => {};
 	onDeleteRequest?: (session: SessionInfo) => void;
 	onToggleStarRequest?: (session: SessionInfo) => void;
+	/** Requests the global inventory when the initial current-directory level is popped. */
+	onRequestAllSessions?: () => void;
 
-	constructor(
-		private readonly allSessions: SessionInfo[],
-		private readonly showCwd = false,
-	) {
-		this.#filteredSessions = prioritizeStarredSessions(allSessions);
-		this.#searchInput.onSubmit = () => {
-			const selected = this.#filteredSessions[this.#selectedIndex];
-			if (selected) this.onSelect?.(selected);
+	constructor(private readonly allSessions: SessionInfo[]) {
+		const initial = this.#createSessionLevel("current");
+		this.#levels = [initial];
+		this.#refreshLevel(initial);
+	}
+
+	#createSessionLevel(scope: "current" | "directory", cwd?: string): SessionLevel {
+		const level: SessionLevel = {
+			kind: "sessions",
+			scope,
+			...(cwd === undefined ? {} : { cwd }),
+			input: new Input(),
+			selectedIndex: 0,
+			filtered: [],
 		};
+		level.input.onSubmit = () => this.#submitLevel(level);
+		return level;
+	}
+
+	#createDirectoryLevel(): DirectoryLevel {
+		const level: DirectoryLevel = { kind: "directories", input: new Input(), selectedIndex: 0, filtered: [] };
+		level.input.onSubmit = () => this.#submitLevel(level);
+		return level;
+	}
+
+	#currentLevel(): PickerLevel {
+		return this.#levels[this.#levels.length - 1]!;
+	}
+
+	/** Merge the lazily loaded global inventory and open the all-directories root level. */
+	openAllDirectories(additional: SessionInfo[]): void {
+		if (!this.#allSessionsLoaded) {
+			this.#currentPaths = new Set(this.allSessions.map(session => session.path));
+			for (const session of additional) {
+				if (!this.#currentPaths.has(session.path)) this.allSessions.push(session);
+			}
+			this.allSessions.sort((a, b) => b.modified.getTime() - a.modified.getTime());
+			this.#allSessionsLoaded = true;
+		}
+		const level = this.#createDirectoryLevel();
+		this.#levels.splice(0, this.#levels.length, level);
+		this.#refreshLevel(level);
 	}
 
 	setInputFrozen(frozen: boolean): void {
@@ -118,13 +195,6 @@ class SessionList implements Component {
 	setHeldMarker(sessionId: string, marker: string | undefined): void {
 		if (marker === undefined) this.#heldMarkers.delete(sessionId);
 		else this.#heldMarkers.set(sessionId, marker);
-	}
-
-	#clampSelectedIndex(): void {
-		this.#selectedIndex =
-			this.#filteredSessions.length === 0
-				? 0
-				: Math.max(0, Math.min(this.#selectedIndex, this.#filteredSessions.length - 1));
 	}
 
 	/** Never retain a second unbounded copy of persisted metadata. */
@@ -148,21 +218,71 @@ class SessionList implements Component {
 		return searchText;
 	}
 
-	#filterSessions(query: string): void {
+	#sessionCandidates(level: SessionLevel): SessionInfo[] {
+		if (level.scope === "current") {
+			const current = this.#currentPaths;
+			return current ? this.allSessions.filter(session => current.has(session.path)) : this.allSessions;
+		}
+		return this.allSessions.filter(session => (session.cwd ?? "") === level.cwd);
+	}
+
+	#directoryEntries(): DirectoryEntry[] {
+		const groups = new Map<string, { cwd: string; sessions: SessionInfo[]; latest: number }>();
+		for (const session of this.allSessions) {
+			const cwd = session.cwd ?? "";
+			let group = groups.get(cwd);
+			if (!group) {
+				group = { cwd, sessions: [], latest: Number.NEGATIVE_INFINITY };
+				groups.set(cwd, group);
+			}
+			group.sessions.push(session);
+			const modified = session.modified.getTime();
+			if (modified > group.latest) group.latest = modified;
+		}
+		return [...groups.values()]
+			.sort((a, b) => b.latest - a.latest || a.cwd.localeCompare(b.cwd))
+			.map(group => ({
+				cwd: group.cwd,
+				sessions: group.sessions,
+				latest: new Date(group.latest),
+			}));
+	}
+
+	#clampSelectedIndex(level: PickerLevel): void {
+		level.selectedIndex =
+			level.filtered.length === 0 ? 0 : Math.max(0, Math.min(level.selectedIndex, level.filtered.length - 1));
+	}
+
+	#refreshLevel(level: PickerLevel): void {
+		if (level.kind === "directories") {
+			const tokens = level.input.getValue().trim().split(/\s+/).filter(Boolean);
+			const entries = this.#directoryEntries();
+			level.filtered = tokens.length
+				? entries.filter(entry => tokens.every(token => fuzzyMatches(token, entry.cwd)))
+				: entries;
+			this.#clampSelectedIndex(level);
+			return;
+		}
+		const query = level.input.getValue();
 		const tokens = query.trim().split(/\s+/).filter(Boolean);
+		const scoped = this.#sessionCandidates(level);
 		const candidates = tokens.length
-			? this.allSessions.filter(session => {
+			? scoped.filter(session => {
 					const text = this.#buildSessionSearchText(session);
 					return tokens.every(token => fuzzyMatches(token, text));
 				})
-			: this.allSessions;
+			: scoped;
 		// Broad queries retain every match in stable priority order, without alignment scoring.
-		this.#filteredSessions = prioritizeStarredSessions(
+		level.filtered = prioritizeStarredSessions(
 			candidates.length > 1000
 				? candidates
 				: fuzzyFilter(candidates, query, session => this.#buildSessionSearchText(session)),
 		);
-		this.#clampSelectedIndex();
+		this.#clampSelectedIndex(level);
+	}
+
+	#refreshAllLevels(): void {
+		for (const level of this.#levels) this.#refreshLevel(level);
 	}
 
 	removeSession(sessionPath: string): void {
@@ -171,54 +291,93 @@ class SessionList implements Component {
 		const removed = this.allSessions[index];
 		this.allSessions.splice(index, 1);
 		this.#sessionSearchTextCache.delete(removed);
-		this.#filterSessions(this.#searchInput.getValue());
+		this.#refreshAllLevels();
 	}
 
 	setSessionStarred(sessionPath: string, starred: boolean): void {
 		const session = this.allSessions.find(session => session.path === sessionPath);
 		if (!session) return;
 		session.starred = starred;
-		this.#filterSessions(this.#searchInput.getValue());
-		this.#selectedIndex = Math.max(
-			0,
-			this.#filteredSessions.findIndex(session => session.path === sessionPath),
-		);
+		this.#refreshAllLevels();
+		const level = this.#currentLevel();
+		if (level.kind === "sessions")
+			level.selectedIndex = Math.max(
+				0,
+				level.filtered.findIndex(candidate => candidate.path === sessionPath),
+			);
 	}
 
 	invalidate(): void {}
 
+	#scopeLabel(level: PickerLevel): string | undefined {
+		if (level.kind === "directories") return "All directories";
+		if (level.scope === "directory") return `Directory: ${directoryLabel(level.cwd ?? "")}`;
+		if (this.#allSessionsLoaded || this.onRequestAllSessions) return "Current directory";
+		return undefined;
+	}
+
 	render(width: number): string[] {
-		const lines = [...this.#searchInput.render(width), ""];
-		if (this.#filteredSessions.length === 0) {
-			lines.push(
-				truncateToWidth(
-					theme.fg(
-						"muted",
-						this.showCwd ? "  No sessions found" : "  No sessions in current folder. Press Tab to view all.",
-					),
-					width,
-				),
-			);
+		const level = this.#currentLevel();
+		const lines = [...level.input.render(width), ""];
+		const scope = this.#scopeLabel(level);
+		if (scope) lines.push(theme.fg("muted", truncateToWidth(`  ${scope}`, width)));
+		return level.kind === "directories"
+			? this.#renderDirectories(level, lines, width)
+			: this.#renderSessions(level, lines, width);
+	}
+
+	#renderDirectories(level: DirectoryLevel, lines: string[], width: number): string[] {
+		if (level.filtered.length === 0) {
+			lines.push(truncateToWidth(theme.fg("muted", "  No directories found"), width));
 			return lines;
 		}
-		const formatDate = (date: Date): string => {
-			const minutes = Math.floor((Date.now() - date.getTime()) / 60000);
-			if (minutes < 1) return "just now";
-			if (minutes < 60) return `${minutes} minute${minutes === 1 ? "" : "s"} ago`;
-			const hours = Math.floor(minutes / 60);
-			if (hours < 24) return `${hours} hour${hours === 1 ? "" : "s"} ago`;
-			const days = Math.floor(hours / 24);
-			return days === 1 ? "1 day ago" : days < 7 ? `${days} days ago` : date.toLocaleDateString();
-		};
 		const maxVisible = 5;
 		const start = Math.max(
 			0,
-			Math.min(this.#selectedIndex - Math.floor(maxVisible / 2), this.#filteredSessions.length - maxVisible),
+			Math.min(level.selectedIndex - Math.floor(maxVisible / 2), level.filtered.length - maxVisible),
 		);
-		const end = Math.min(start + maxVisible, this.#filteredSessions.length);
+		const end = Math.min(start + maxVisible, level.filtered.length);
 		for (let index = start; index < end; index++) {
-			const session = this.#filteredSessions[index];
-			const selected = index === this.#selectedIndex;
+			const entry = level.filtered[index];
+			const selected = index === level.selectedIndex;
+			const cursor = `${theme.nav.cursor} `;
+			const cursorWidth = visibleWidth(cursor);
+			const prefix = selected ? theme.fg("accent", cursor) : padding(cursorWidth);
+			const label = truncateToWidth(directoryLabel(entry.cwd), width - cursorWidth);
+			lines.push(prefix + (selected ? theme.bold(label) : label));
+			const count = entry.sessions.length;
+			lines.push(
+				theme.fg(
+					"dim",
+					truncateToWidth(
+						`  ${count} session${count === 1 ? "" : "s"} ${theme.sep.dot} ${formatRelativeDate(entry.latest)}`,
+						width,
+					),
+				),
+			);
+			lines.push("");
+		}
+		if (start > 0 || end < level.filtered.length)
+			lines.push(theme.fg("muted", `  (${level.selectedIndex + 1}/${level.filtered.length})`));
+		lines.push("", theme.fg("muted", truncateToWidth("  [Enter or → to open a directory, Esc to cancel]", width)));
+		return lines;
+	}
+
+	#renderSessions(level: SessionLevel, lines: string[], width: number): string[] {
+		if (level.filtered.length === 0) {
+			const empty = level.scope === "current" ? "  No sessions in current folder" : "  No sessions found";
+			lines.push(truncateToWidth(theme.fg("muted", empty), width));
+			return lines;
+		}
+		const maxVisible = 5;
+		const start = Math.max(
+			0,
+			Math.min(level.selectedIndex - Math.floor(maxVisible / 2), level.filtered.length - maxVisible),
+		);
+		const end = Math.min(start + maxVisible, level.filtered.length);
+		for (let index = start; index < end; index++) {
+			const session = level.filtered[index];
+			const selected = index === level.selectedIndex;
 			const cursor = `${theme.nav.cursor} `;
 			const cursorWidth = visibleWidth(cursor);
 			const prefix = selected ? theme.fg("accent", cursor) : padding(cursorWidth);
@@ -246,22 +405,62 @@ class SessionList implements Component {
 				theme.fg(
 					"dim",
 					truncateToWidth(
-						`  ${formatDate(session.modified)} ${theme.sep.dot} ${formatBytes(session.size)}`,
+						`  ${formatRelativeDate(session.modified)} ${theme.sep.dot} ${formatBytes(session.size)}`,
 						width,
 					),
 				),
 			);
 			lines.push("");
 		}
-		if (start > 0 || end < this.#filteredSessions.length)
-			lines.push(theme.fg("muted", `  (${this.#selectedIndex + 1}/${this.#filteredSessions.length})`));
+		if (start > 0 || end < level.filtered.length)
+			lines.push(theme.fg("muted", `  (${level.selectedIndex + 1}/${level.filtered.length})`));
 		if (this.onToggleStarRequest)
 			lines.push(theme.fg("muted", truncateToWidth("  [Ctrl+S to star/unstar selected session]", width)));
-		lines.push(
-			"",
-			theme.fg("muted", "  [Del to delete selected transcript/artifacts, Enter to select, Esc to cancel]"),
-		);
+		const canPop = level.scope === "directory" || this.#allSessionsLoaded || this.onRequestAllSessions !== undefined;
+		const footer = canPop
+			? "  [Del to delete selected transcript/artifacts, Enter to select, ← all directories, Esc to cancel]"
+			: "  [Del to delete selected transcript/artifacts, Enter to select, Esc to cancel]";
+		lines.push("", theme.fg("muted", truncateToWidth(footer, width)));
 		return lines;
+	}
+
+	#navigateUp(): boolean {
+		const level = this.#currentLevel();
+		if (level.kind === "directories") return true;
+		if (level.scope === "directory") {
+			if (this.#levels.length > 1) {
+				this.#levels.pop();
+				this.#refreshLevel(this.#currentLevel());
+			}
+			return true;
+		}
+		if (this.#allSessionsLoaded) {
+			const directoryLevel = this.#createDirectoryLevel();
+			this.#levels.splice(0, this.#levels.length, directoryLevel);
+			this.#refreshLevel(directoryLevel);
+			return true;
+		}
+		// Explicit session directories stay confined: without a loader there is no upward pop.
+		this.onRequestAllSessions?.();
+		return true;
+	}
+
+	#pushSelectedDirectory(level: DirectoryLevel): boolean {
+		const entry = level.filtered[level.selectedIndex];
+		if (!entry) return false;
+		const pushed = this.#createSessionLevel("directory", entry.cwd);
+		this.#levels.push(pushed);
+		this.#refreshLevel(pushed);
+		return true;
+	}
+
+	#submitLevel(level: PickerLevel): void {
+		if (level.kind === "directories") {
+			this.#pushSelectedDirectory(level);
+			return;
+		}
+		const selected = level.filtered[level.selectedIndex];
+		if (selected) this.onSelect?.(selected);
 	}
 
 	handleInput(keyData: string): void {
@@ -274,27 +473,40 @@ class SessionList implements Component {
 			return;
 		}
 		if (this.#inputFrozen) return;
+		const level = this.#currentLevel();
 		const move = (delta: number): void => {
-			if (this.#filteredSessions.length === 0) return;
-			this.#selectedIndex += delta;
-			this.#clampSelectedIndex();
+			if (level.filtered.length === 0) return;
+			level.selectedIndex = Math.max(0, Math.min(level.selectedIndex + delta, level.filtered.length - 1));
 		};
+		const queryEmpty = level.input.getValue().length === 0;
+		if (matchesKey(keyData, "left")) {
+			if (queryEmpty && this.#navigateUp()) return;
+			level.input.handleInput(keyData);
+			return;
+		}
+		if (matchesKey(keyData, "right")) {
+			if (level.kind === "directories" && queryEmpty && this.#pushSelectedDirectory(level)) return;
+			level.input.handleInput(keyData);
+			return;
+		}
+		if (matchesKey(keyData, "tab")) return;
 		if (matchesKey(keyData, "ctrl+s")) {
-			const selected = this.#filteredSessions[this.#selectedIndex];
+			if (level.kind !== "sessions") return;
+			const selected = level.filtered[level.selectedIndex];
 			if (selected) this.onToggleStarRequest?.(selected);
 		} else if (matchesKey(keyData, "delete")) {
-			const selected = this.#filteredSessions[this.#selectedIndex];
+			if (level.kind !== "sessions") return;
+			const selected = level.filtered[level.selectedIndex];
 			if (selected) this.onDeleteRequest?.(selected);
 		} else if (matchesKey(keyData, "up")) move(-1);
 		else if (matchesKey(keyData, "down")) move(1);
 		else if (matchesKey(keyData, "pageUp")) move(-5);
 		else if (matchesKey(keyData, "pageDown")) move(5);
 		else if (matchesKey(keyData, "enter") || matchesKey(keyData, "return") || keyData === "\n") {
-			const selected = this.#filteredSessions[this.#selectedIndex];
-			if (selected) this.onSelect?.(selected);
+			this.#submitLevel(level);
 		} else {
-			this.#searchInput.handleInput(keyData);
-			this.#filterSessions(this.#searchInput.getValue());
+			level.input.handleInput(keyData);
+			this.#refreshLevel(level);
 		}
 	}
 }
@@ -344,6 +556,32 @@ export class SessionSelectorComponent extends Container {
 
 	setOnRequestRender(callback: () => void): void {
 		this.#onRequestRender = callback;
+	}
+
+	setAllSessionsLoader(load: () => Promise<SessionInfo[]>): void {
+		this.#sessionList.onRequestAllSessions = () => void this.#loadAllSessions(load);
+	}
+
+	async #loadAllSessions(load: () => Promise<SessionInfo[]>): Promise<void> {
+		this.#state = { kind: "loading-scope" };
+		this.#sessionList.setInputFrozen(true);
+		this.#clearError();
+		this.#messageContainer.addChild(new Text(theme.fg("muted", "Loading all directories…"), 1, 0));
+		this.#requestRender();
+		try {
+			const sessions = await load();
+			if (this.#state.kind !== "loading-scope") return;
+			this.#clearError();
+			this.#sessionList.openAllDirectories(sessions);
+		} catch (error) {
+			if (this.#state.kind === "loading-scope") this.#showError(sanitizeDisplayLine(String(error)));
+		} finally {
+			if (this.#state.kind === "loading-scope") {
+				this.#state = { kind: "browsing" };
+				this.#sessionList.setInputFrozen(false);
+				this.#requestRender();
+			}
+		}
 	}
 
 	/**
