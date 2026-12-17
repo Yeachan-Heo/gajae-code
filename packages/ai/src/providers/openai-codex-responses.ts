@@ -383,6 +383,17 @@ interface IncrementalJsonValidatorState {
 	lastValidatedSize: number;
 	/** Whether a delimiter mismatch or other JSON error was detected. */
 	isInvalid: boolean;
+	/** Whether the root value has closed; only JSON whitespace may follow. */
+	rootClosed: boolean;
+	/** Buffer length at the most recent partial-arguments parse. */
+	lastPartialParseLength: number;
+}
+
+interface IncrementalJsonValidatorUpdate {
+	/** Whether the root value closed during this update. */
+	rootClosedNow: boolean;
+	/** Whether the accumulated prefix is a structurally closed root value. */
+	rootClosed: boolean;
 }
 
 /**
@@ -397,27 +408,43 @@ function createIncrementalJsonValidatorState(): IncrementalJsonValidatorState {
 		sawContent: false,
 		lastValidatedSize: 0,
 		isInvalid: false,
+		rootClosed: false,
+		lastPartialParseLength: 0,
 	};
+}
+
+function isJsonWhitespaceCode(code: number): boolean {
+	return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d;
 }
 
 /**
  * Update incremental JSON validator state with a new delta.
- * Returns whether the accumulated JSON (up to current position) forms a complete, valid object.
+ * Tracks structural completion and rejects trailing non-whitespace after the root closes.
  * Cost is O(delta length), not O(accumulated length).
  */
-function updateIncrementalJsonValidatorState(state: IncrementalJsonValidatorState, buffer: string): boolean {
-	// If already marked invalid, stay invalid
+function updateIncrementalJsonValidatorState(
+	state: IncrementalJsonValidatorState,
+	buffer: string,
+): IncrementalJsonValidatorUpdate {
 	if (state.isInvalid) {
-		return false;
+		return { rootClosedNow: false, rootClosed: false };
 	}
 
-	// Process only the new portion of the buffer
 	const startIdx = state.lastValidatedSize;
 	const endIdx = buffer.length;
+	let rootClosedNow = false;
 
 	for (let i = startIdx; i < endIdx; i++) {
 		const char = buffer[i];
 		const code = char?.charCodeAt(0) ?? 0;
+
+		if (state.rootClosed) {
+			if (!isJsonWhitespaceCode(code)) {
+				state.isInvalid = true;
+				break;
+			}
+			continue;
+		}
 
 		// Handle escape sequences in strings
 		if (state.inString) {
@@ -445,9 +472,12 @@ function updateIncrementalJsonValidatorState(state: IncrementalJsonValidatorStat
 			// Close brace }
 			const top = state.delimiterStack.pop();
 			if (top !== "{") {
-				// Mismatched delimiter or unexpected close
 				state.isInvalid = true;
-				return false;
+				break;
+			}
+			if (state.delimiterStack.length === 0) {
+				state.rootClosed = true;
+				rootClosedNow = true;
 			}
 		} else if (code === 0x5b) {
 			// Open bracket [
@@ -457,17 +487,22 @@ function updateIncrementalJsonValidatorState(state: IncrementalJsonValidatorStat
 			// Close bracket ]
 			const top = state.delimiterStack.pop();
 			if (top !== "[") {
-				// Mismatched delimiter or unexpected close
 				state.isInvalid = true;
-				return false;
+				break;
+			}
+			if (state.delimiterStack.length === 0) {
+				state.rootClosed = true;
+				rootClosedNow = true;
 			}
 		}
 	}
 
 	state.lastValidatedSize = endIdx;
 
-	// Complete JSON object: stack is empty, we saw content, not currently in a string, and no errors
-	return !state.inString && state.delimiterStack.length === 0 && state.sawContent && !state.isInvalid;
+	if (state.isInvalid) {
+		return { rootClosedNow: false, rootClosed: false };
+	}
+	return { rootClosedNow, rootClosed: state.rootClosed };
 }
 
 function isCompleteJsonObject(value: string): boolean {
@@ -1678,6 +1713,11 @@ async function trySalvageCodexFinalizedToolCalls(
 
 	// Use cooperative flush to avoid blocking the event loop during salvage
 	await flushCodexEventsCooperatively(context, runtime);
+	// The flush checks abort before each push but yields after each batch; recheck after
+	// its final yield so cancellation cannot be followed by salvaged completion events.
+	if (context.options?.signal?.aborted) {
+		return false;
+	}
 	if ((canSalvageFinalizedCall || canSalvageCompleteArguments) && runtime.currentBlock?.type === "thinking") {
 		context.stream.push({
 			type: "thinking_end",
@@ -2199,6 +2239,15 @@ function handleMessageTextDelta(
 	stream.push({ type: "text_delta", contentIndex: blockIndex(), delta, partial: output });
 }
 
+const CODEX_PARTIAL_ARGUMENT_PARSE_MIN_STEP = 64;
+
+function shouldRefreshCodexPartialArguments(state: IncrementalJsonValidatorState, partialLength: number): boolean {
+	if (partialLength <= state.lastPartialParseLength) return false;
+	if (state.lastPartialParseLength === 0) return true;
+	const step = Math.max(CODEX_PARTIAL_ARGUMENT_PARSE_MIN_STEP, state.lastPartialParseLength);
+	return partialLength - state.lastPartialParseLength >= step;
+}
+
 function handleToolCallArgumentsDelta(
 	currentItem: CodexEventItem | null,
 	currentBlock: CodexOutputBlock | null,
@@ -2212,19 +2261,32 @@ function handleToolCallArgumentsDelta(
 		currentBlock.argumentsComplete = false;
 	}
 	currentBlock.partialJson += delta;
-	// Use incremental validator for O(delta) instead of O(accumulated) per-delta cost
+	// Incremental validation is O(delta). Full-prefix strict validation runs only once
+	// when the root value closes, then sharp edges such as trailing non-whitespace are
+	// rejected without reparsing the accumulated prefix on every delta.
 	if (!currentBlock.jsonValidatorState) {
 		currentBlock.jsonValidatorState = createIncrementalJsonValidatorState();
 	}
-	const delimiterCheckPassed = updateIncrementalJsonValidatorState(
-		currentBlock.jsonValidatorState,
-		currentBlock.partialJson,
-	);
-	// Delimiter balance is necessary but not sufficient: also validate that accumulated text is valid JSON
-	// to prevent malformed balanced arguments (e.g., {"a":1}junk) from being marked complete.
-	// This ensures transient-close salvage never emits non-object or malformed arguments.
-	currentBlock.argumentsComplete = delimiterCheckPassed && isCompleteJsonObject(currentBlock.partialJson);
-	currentBlock.arguments = parseStreamingJson(currentBlock.partialJson);
+	const validation = updateIncrementalJsonValidatorState(currentBlock.jsonValidatorState, currentBlock.partialJson);
+	if (validation.rootClosedNow) {
+		// Delimiter balance is necessary but not sufficient: strict object validation
+		// prevents malformed balanced arguments (e.g., {"a":1}junk) from being marked complete.
+		const complete = isCompleteJsonObject(currentBlock.partialJson);
+		currentBlock.argumentsComplete = complete;
+		if (!complete) currentBlock.jsonValidatorState.isInvalid = true;
+	} else if (currentBlock.jsonValidatorState.isInvalid || !validation.rootClosed) {
+		currentBlock.argumentsComplete = false;
+	}
+	// Partial argument objects are best-effort streaming UI input. Refresh them on a
+	// bounded geometrically growing schedule (plus at strict completion) instead of
+	// reparsing the full prefix on every delta.
+	const shouldParsePartial =
+		(validation.rootClosedNow && currentBlock.argumentsComplete === true) ||
+		shouldRefreshCodexPartialArguments(currentBlock.jsonValidatorState, currentBlock.partialJson.length);
+	if (shouldParsePartial) {
+		currentBlock.arguments = parseStreamingJson(currentBlock.partialJson);
+		currentBlock.jsonValidatorState.lastPartialParseLength = currentBlock.partialJson.length;
+	}
 	currentBlock.argumentsAuthoritative =
 		currentBlock.argumentsAuthoritative || (currentBlock.argumentsComplete && delta.trim().length > 0);
 	stream.push({ type: "toolcall_delta", contentIndex: blockIndex(), delta, partial: output });
@@ -2243,6 +2305,7 @@ function handleToolCallArgumentsDone(
 		// At terminal boundary, use full parse to ensure authoritative validation
 		currentBlock.argumentsComplete = isCompleteJsonObject(currentBlock.partialJson);
 		currentBlock.argumentsAuthoritative = currentBlock.argumentsComplete;
+		delete (currentBlock as { jsonValidatorState?: IncrementalJsonValidatorState }).jsonValidatorState;
 		captureUnicodeEscapeEvidence(currentBlock, args);
 	}
 }

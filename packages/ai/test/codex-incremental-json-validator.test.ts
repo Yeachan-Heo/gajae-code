@@ -1,18 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import type { Context, Model, Tool } from "../src/index";
 import { streamOpenAICodexResponses } from "../src/providers/openai-codex-responses";
-
-/**
- * Test the incremental JSON validator implementation through the production path.
- * These tests verify that:
- * 1. Valid JSON is correctly identified as complete
- * 2. Incomplete JSON is marked as incomplete
- * 3. Malformed JSON with mismatched delimiters is rejected
- * 4. The validator handles mixed delimiters like '{"a":[}' correctly
- * 5. The validator behavior matches JSON.parse validation
- */
+import type { AssistantMessage, AssistantMessageEvent, Context, Model, Tool } from "../src/types";
 
 const originalFetch = global.fetch;
+const CODEX_SALVAGED_COMPLETE_TOOL_ARGUMENTS_ERROR_CODE = "codex_stream_closed_after_complete_tool_arguments";
 
 afterEach(() => {
 	global.fetch = originalFetch;
@@ -49,21 +40,46 @@ function createTestContext(): Context {
 	};
 }
 
-function createToolCallSSE(toolId: string, toolName: string, argumentsJson: string): string {
-	const events = [
-		{ type: "response.created", response: { id: "resp_1", status: "in_progress" } },
-		{
-			type: "response.output_item.added",
-			item: {
-				type: "function_call",
-				id: "fc_1",
-				call_id: toolId,
-				name: toolName,
-				arguments: "",
-			},
+function createToolDefinition(toolName: string): Tool {
+	return {
+		name: toolName,
+		description: "test tool",
+		parameters: { type: "object" },
+	};
+}
+
+function splitIntoChunks(value: string, chunkSize: number): string[] {
+	const chunks: string[] = [];
+	for (let offset = 0; offset < value.length; offset += chunkSize) {
+		chunks.push(value.slice(offset, offset + chunkSize));
+	}
+	return chunks;
+}
+
+function functionCallStart(toolId: string, toolName: string, argumentsValue = ""): Record<string, unknown> {
+	return {
+		type: "response.output_item.added",
+		item: {
+			type: "function_call",
+			id: "fc_1",
+			call_id: toolId,
+			name: toolName,
+			arguments: argumentsValue,
 		},
-		{ type: "response.function_call_arguments.delta", item_id: "fc_1", delta: argumentsJson },
-		{ type: "response.function_call_arguments.done", item_id: "fc_1", arguments: argumentsJson },
+	};
+}
+
+function argumentDeltas(itemId: string, chunks: string[]): Record<string, unknown>[] {
+	return chunks.map(delta => ({
+		type: "response.function_call_arguments.delta",
+		item_id: itemId,
+		delta,
+	}));
+}
+
+function functionCallDone(toolId: string, toolName: string, argumentsValue: string): Record<string, unknown>[] {
+	return [
+		{ type: "response.function_call_arguments.done", item_id: "fc_1", arguments: argumentsValue },
 		{
 			type: "response.output_item.done",
 			item: {
@@ -71,267 +87,197 @@ function createToolCallSSE(toolId: string, toolName: string, argumentsJson: stri
 				id: "fc_1",
 				call_id: toolId,
 				name: toolName,
-				arguments: argumentsJson,
-			},
-		},
-		{
-			type: "response.completed",
-			response: {
-				status: "completed",
-				usage: {
-					input_tokens: 10,
-					output_tokens: 5,
-					total_tokens: 15,
-					input_tokens_details: { cached_tokens: 0 },
-				},
+				arguments: argumentsValue,
 			},
 		},
 	];
-
-	return `${events.map(event => `data: ${JSON.stringify(event)}`).join("\n\n")}\n\n`;
 }
 
-describe("incremental JSON validator via production path", () => {
-	it("detects mismatched delimiters - object bracket close", async () => {
-		// Test case: {"a":[}  - opens object, opens array, closes with brace
-		// The incremental validator should mark this as invalid
-		const model = createTestModel();
-		const context = createTestContext();
+function completedEvent(): Record<string, unknown> {
+	return {
+		type: "response.completed",
+		response: {
+			status: "completed",
+			usage: {
+				input_tokens: 10,
+				output_tokens: 5,
+				total_tokens: 15,
+				input_tokens_details: { cached_tokens: 0 },
+			},
+		},
+	};
+}
 
-		const toolId = "call_123";
+function transientCloseEvent(): Record<string, unknown> {
+	return {
+		type: "error",
+		code: "request_timeout",
+		message: "stream disconnected before completion: stream closed before response.completed",
+	};
+}
+
+async function runCodexStream(
+	rawEvents: Record<string, unknown>[],
+	options?: { streamMaxRetries?: number },
+): Promise<{ events: AssistantMessageEvent[]; result: AssistantMessage }> {
+	const body = rawEvents.map(event => `data: ${JSON.stringify(event)}\n\n`).join("");
+	global.fetch = vi.fn(
+		async () => new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } }),
+	) as unknown as typeof fetch;
+
+	const toolName = "test_tool";
+	const stream = streamOpenAICodexResponses(
+		createTestModel(),
+		{ ...createTestContext(), tools: [createToolDefinition(toolName)] },
+		{ apiKey: createCodexTestToken(), preferWebsockets: false, ...options },
+	);
+	const events: AssistantMessageEvent[] = [];
+	for await (const event of stream) events.push(event);
+	const result = await stream.result();
+	return { events, result };
+}
+
+function findToolCallEnd(events: AssistantMessageEvent[]) {
+	const event = events.find(
+		(candidate): candidate is Extract<AssistantMessageEvent, { type: "toolcall_end" }> =>
+			candidate.type === "toolcall_end",
+	);
+	return event;
+}
+
+describe("incremental JSON validation via production Codex stream", () => {
+	it("validates split-delta nested and escaped JSON through terminal completion", async () => {
+		const toolId = "call_valid_terminal";
+		const toolName = "test_tool";
+		const expected = {
+			data: {
+				users: [
+					{ id: 1, name: 'Alice "A"' },
+					{ id: 2, name: "Bob\\" },
+				],
+			},
+			count: 2,
+			marker: "}]}",
+		};
+		const argumentsJson = JSON.stringify(expected);
+		const chunks = splitIntoChunks(argumentsJson, 2);
+
+		const { events, result } = await runCodexStream([
+			functionCallStart(toolId, toolName),
+			...argumentDeltas("fc_1", chunks),
+			...functionCallDone(toolId, toolName, argumentsJson),
+			completedEvent(),
+		]);
+
+		expect(result.stopReason).toBe("toolUse");
+		expect(result.content).toMatchObject([{ type: "toolCall", name: toolName, arguments: expected }]);
+		expect(events.some(event => event.type === "error")).toBe(false);
+		expect(events.filter(event => event.type === "toolcall_delta")).toHaveLength(chunks.length);
+		const endEvent = findToolCallEnd(events);
+		expect(endEvent).toBeDefined();
+		expect(endEvent?.toolCall.arguments).toEqual(expected);
+	});
+
+	it("salvages complete split-delta JSON on transient close across chunk boundaries", async () => {
+		const toolId = "call_valid_salvage";
+		const toolName = "test_tool";
+		const expected = {
+			data: {
+				users: [
+					{ id: 1, name: 'A"B\\C]' },
+					{ id: 2, name: "Bob" },
+				],
+			},
+			count: 2,
+			marker: "}]}",
+		};
+		const argumentsJson = JSON.stringify(expected);
+
+		for (const chunkSize of [1, 2, 3]) {
+			const chunks = splitIntoChunks(argumentsJson, chunkSize);
+			const { events, result } = await runCodexStream([
+				functionCallStart(toolId, toolName),
+				...argumentDeltas("fc_1", chunks),
+				transientCloseEvent(),
+			]);
+
+			expect(result.stopReason).toBe("toolUse");
+			expect(result.errorCode).toBe(CODEX_SALVAGED_COMPLETE_TOOL_ARGUMENTS_ERROR_CODE);
+			expect(result.content).toMatchObject([{ type: "toolCall", name: toolName, arguments: expected }]);
+			expect(events.some(event => event.type === "error")).toBe(false);
+			const endEvent = findToolCallEnd(events);
+			expect(endEvent).toBeDefined();
+			if (endEvent?.type !== "toolcall_end") throw new Error("Expected toolcall_end");
+			expect(endEvent.toolCall.arguments).toEqual(expected);
+		}
+	});
+
+	it.each([
+		["mismatched object bracket", '{"a":[}'],
+		["mismatched array brace", '{"a":{]}'],
+		["trailing garbage after root", '{"a":1}trailing'],
+		["non-object root", "[]"],
+	])("rejects malformed split-delta JSON during transient-close salvage: %s", async (_label, malformedJson) => {
+		const toolId = "call_malformed";
+		const toolName = "test_tool";
+		const chunks = splitIntoChunks(malformedJson, 1);
+
+		const { events, result } = await runCodexStream([
+			functionCallStart(toolId, toolName),
+			...argumentDeltas("fc_1", chunks),
+			transientCloseEvent(),
+		]);
+
+		expect(result.stopReason).toBe("error");
+		expect(result.errorCode).not.toBe(CODEX_SALVAGED_COMPLETE_TOOL_ARGUMENTS_ERROR_CODE);
+		expect(events.filter(event => event.type === "toolcall_start")).toHaveLength(1);
+		expect(events.filter(event => event.type === "toolcall_delta")).toHaveLength(chunks.length);
+		expect(events.some(event => event.type === "toolcall_end")).toBe(false);
+		expect(events.at(-1)?.type).toBe("error");
+	});
+
+	it("rejects malformed terminal tool arguments instead of finalizing a tool call", async () => {
+		const toolId = "call_malformed_terminal";
 		const toolName = "test_tool";
 		const malformedJson = '{"a":[}';
+		const chunks = splitIntoChunks(malformedJson, 2);
 
-		const sseResponse = createToolCallSSE(toolId, toolName, malformedJson);
+		const { events, result } = await runCodexStream([
+			functionCallStart(toolId, toolName),
+			...argumentDeltas("fc_1", chunks),
+			...functionCallDone(toolId, toolName, malformedJson),
+			completedEvent(),
+		]);
 
-		global.fetch = vi.fn(
-			async () => new Response(sseResponse, { headers: { "content-type": "text/event-stream" } }),
-		) as unknown as typeof fetch;
-
-		const tool: Tool = {
-			name: toolName,
-			description: "test tool",
-			parameters: { type: "object" },
-		};
-
-		const contextWithTools = { ...context, tools: [tool] };
-
-		const events: unknown[] = [];
-		for await (const event of streamOpenAICodexResponses(model, contextWithTools, {
-			apiKey: createCodexTestToken(),
-			preferWebsockets: false,
-		})) {
-			events.push(event);
-		}
-
-		// Should process the stream without crashing
-		expect(events.length).toBeGreaterThan(0);
-
-		// Find the tool call event
-		const toolCallEvent = events.find((e: any) => e.type === "toolcall");
-		if (toolCallEvent) {
-			// The tool call should be present but arguments may be incomplete
-			expect((toolCallEvent as any).name).toBe(toolName);
-		}
+		expect(result.stopReason).toBe("error");
+		expect(events.some(event => event.type === "toolcall_end")).toBe(false);
+		expect(events.at(-1)?.type).toBe("error");
 	});
 
-	it("detects mismatched delimiters - array brace close", async () => {
-		// Test case: {"a":{]} - opens object, opens brace, closes with bracket
-		const model = createTestModel();
-		const context = createTestContext();
-
-		const toolId = "call_124";
+	it("bounds partial argument parsing instead of reparsing the full prefix on every delta", async () => {
+		const toolId = "call_large_stream";
 		const toolName = "test_tool";
-		const malformedJson = '{"a":{]}';
+		const expected = { value: "x".repeat(512) };
+		const argumentsJson = JSON.stringify(expected);
+		const chunks = ['{"value":"', ...Array.from({ length: 512 }, () => "x"), '"}'];
+		expect(chunks.join("")).toBe(argumentsJson);
 
-		const sseResponse = createToolCallSSE(toolId, toolName, malformedJson);
+		const parseSpy = vi.spyOn(JSON, "parse");
+		const { events, result } = await runCodexStream([
+			functionCallStart(toolId, toolName),
+			...argumentDeltas("fc_1", chunks),
+			...functionCallDone(toolId, toolName, argumentsJson),
+			completedEvent(),
+		]);
 
-		global.fetch = vi.fn(
-			async () => new Response(sseResponse, { headers: { "content-type": "text/event-stream" } }),
-		) as unknown as typeof fetch;
-
-		const tool: Tool = {
-			name: toolName,
-			description: "test tool",
-			parameters: { type: "object" },
-		};
-
-		const contextWithTools = { ...context, tools: [tool] };
-
-		const events: unknown[] = [];
-		for await (const event of streamOpenAICodexResponses(model, contextWithTools, {
-			apiKey: createCodexTestToken(),
-			preferWebsockets: false,
-		})) {
-			events.push(event);
-		}
-
-		// Should process without throwing, handling malformed JSON
-		expect(events.length).toBeGreaterThan(0);
-	});
-
-	it("accepts valid JSON regardless of chunk boundaries", async () => {
-		// Test that valid JSON split at any point is eventually recognized as complete
-		const model = createTestModel();
-		const context = createTestContext();
-
-		const toolId = "call_125";
-		const toolName = "test_tool";
-		const validJson = '{"x":1,"y":2,"z":3}';
-
-		const sseResponse = createToolCallSSE(toolId, toolName, validJson);
-
-		global.fetch = vi.fn(
-			async () => new Response(sseResponse, { headers: { "content-type": "text/event-stream" } }),
-		) as unknown as typeof fetch;
-
-		const tool: Tool = {
-			name: toolName,
-			description: "test tool",
-			parameters: { type: "object" },
-		};
-
-		const contextWithTools = { ...context, tools: [tool] };
-
-		const events: unknown[] = [];
-		for await (const event of streamOpenAICodexResponses(model, contextWithTools, {
-			apiKey: createCodexTestToken(),
-			preferWebsockets: false,
-		})) {
-			events.push(event);
-		}
-
-		// Should parse valid JSON successfully
-		const toolCallEvent = events.find((e: any) => e.type === "toolcall") as any;
-		if (toolCallEvent) {
-			expect(toolCallEvent.name).toBe(toolName);
-		} else {
-			// If no toolcall event, we should at least have processed the stream
-			expect(events.length).toBeGreaterThan(0);
-		}
-	});
-
-	it("handles nested structures with proper delimiter tracking", async () => {
-		// Test deeply nested valid JSON with multiple delimiter types
-		const model = createTestModel();
-		const context = createTestContext();
-
-		const toolId = "call_126";
-		const toolName = "test_tool";
-		const nestedJson = '{"data":{"users":[{"id":1,"name":"Alice"},{"id":2,"name":"Bob"}]},"count":2}';
-
-		const sseResponse = createToolCallSSE(toolId, toolName, nestedJson);
-
-		global.fetch = vi.fn(
-			async () => new Response(sseResponse, { headers: { "content-type": "text/event-stream" } }),
-		) as unknown as typeof fetch;
-
-		const tool: Tool = {
-			name: toolName,
-			description: "test tool",
-			parameters: { type: "object" },
-		};
-
-		const contextWithTools = { ...context, tools: [tool] };
-
-		const events: unknown[] = [];
-		for await (const event of streamOpenAICodexResponses(model, contextWithTools, {
-			apiKey: createCodexTestToken(),
-			preferWebsockets: false,
-		})) {
-			events.push(event);
-		}
-
-		// Should handle nested structures correctly
-		const toolCallEvent = events.find((e: any) => e.type === "toolcall") as any;
-		if (toolCallEvent) {
-			expect(toolCallEvent.name).toBe(toolName);
-		} else {
-			// If no toolcall event, we should at least have processed the stream
-			expect(events.length).toBeGreaterThan(0);
-		}
-	});
-
-	it("rejects JSON with trailing garbage after closing delimiter", async () => {
-		// Test case: {"a":1}trailing - has valid JSON but with trailing garbage
-		const model = createTestModel();
-		const context = createTestContext();
-
-		const toolId = "call_127";
-		const toolName = "test_tool";
-		const jsonWithGarbage = '{"a":1}trailing';
-
-		const sseResponse = createToolCallSSE(toolId, toolName, jsonWithGarbage);
-
-		global.fetch = vi.fn(
-			async () => new Response(sseResponse, { headers: { "content-type": "text/event-stream" } }),
-		) as unknown as typeof fetch;
-
-		const tool: Tool = {
-			name: toolName,
-			description: "test tool",
-			parameters: { type: "object" },
-		};
-
-		const contextWithTools = { ...context, tools: [tool] };
-
-		const events: unknown[] = [];
-		for await (const event of streamOpenAICodexResponses(model, contextWithTools, {
-			apiKey: createCodexTestToken(),
-			preferWebsockets: false,
-		})) {
-			events.push(event);
-		}
-
-		// Should process the stream and report the tool call
-		expect(events.length).toBeGreaterThan(0);
-	});
-
-	it("validates property: valid JSON split at random points equals full parse", async () => {
-		// Property-based test: for any valid JSON object split at random points,
-		// the incremental validator should agree with JSON.parse at each step
-		const testCases = ['{"x":1}', '{"name":"test","args":{"key":"value"}}', '{"items":[{"id":1},{"id":2}]}'];
-
-		for (const jsonString of testCases) {
-			// Verify it's actually valid JSON
-			const parsed = JSON.parse(jsonString);
-			expect(typeof parsed).toBe("object");
-			expect(parsed !== null).toBe(true);
-
-			// Try different split points to verify the validator handles them
-			for (let splitPoint = 1; splitPoint < jsonString.length; splitPoint++) {
-				const prefix = jsonString.substring(0, splitPoint);
-				let isValidAccordingToParser = false;
-				try {
-					JSON.parse(prefix);
-					isValidAccordingToParser = true;
-				} catch {
-					isValidAccordingToParser = false;
-				}
-
-				// Incomplete prefixes should not parse successfully
-				if (!isValidAccordingToParser) {
-					expect(() => {
-						JSON.parse(prefix);
-					}).toThrow();
-				}
-			}
-		}
-	});
-
-	it("validates property: corrupted JSON with mismatched delimiters is invalid", () => {
-		// Property test: any JSON with mismatched delimiters must fail parse
-		const corruptedCases = ['{"a":[}', '{"a":{]}', "[{}]", "[{]", '{"a":["b"]}'];
-
-		for (const json of corruptedCases) {
-			try {
-				JSON.parse(json);
-				// If we get here, it's actually valid JSON
-				expect(json).toBe(json); // sanity check
-			} catch {
-				// This is expected for malformed JSON
-				expect(true).toBe(true);
-			}
-		}
+		const fullPrefixParseCount = parseSpy.mock.calls.filter(
+			([value]) => typeof value === "string" && value.startsWith('{"value":"'),
+		).length;
+		expect(fullPrefixParseCount).toBeGreaterThan(0);
+		expect(fullPrefixParseCount).toBeLessThan(32);
+		expect(result.stopReason).toBe("toolUse");
+		expect(result.content).toMatchObject([{ type: "toolCall", name: toolName, arguments: expected }]);
+		const endEvent = findToolCallEnd(events);
+		expect(endEvent?.toolCall.arguments).toEqual(expected);
 	});
 });

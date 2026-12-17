@@ -126,6 +126,41 @@ describe("Codex provider publication commit", () => {
 		expect(events.at(-1)?.type).toBe("error");
 		expect((await stream.result()).stopReason).toBe("aborted");
 	});
+
+	it("does not emit salvaged toolcall_end when abort occurs at the final salvage flush boundary", async () => {
+		const controller = new AbortController();
+		// One thinking start + 98 thinking deltas + one tool start = exactly 100 buffered events.
+		const input = [
+			{ type: "response.output_item.added", item: { type: "reasoning", id: "rs", summary: [] } },
+			...Array.from({ length: 98 }, () => ({ type: "response.reasoning_text.delta", delta: "x" })),
+			toolStart,
+			{ type: "response.function_call_arguments.done", item_id: toolItem.id, arguments: '{"value":1}' },
+			{
+				type: "error",
+				code: "request_timeout",
+				message: "stream disconnected before completion: stream closed before response.completed",
+			},
+		];
+		vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(sse(input)));
+		const sleep = Bun.sleep;
+		const yields: number[] = [];
+		vi.spyOn(Bun, "sleep").mockImplementation(async ms => {
+			await sleep(ms);
+			if (ms === 0) {
+				yields.push(ms);
+				controller.abort();
+			}
+		});
+		const stream = startProvider(controller.signal);
+		const events: AssistantMessageEvent[] = [];
+		for await (const event of stream) events.push(event);
+		expect(yields).toEqual([0]);
+		expect(events.filter(event => event.type === "thinking_delta")).toHaveLength(98);
+		expect(events.filter(event => event.type === "toolcall_start")).toHaveLength(1);
+		expect(events.some(event => event.type === "toolcall_end")).toBe(false);
+		expect(events.at(-1)?.type).toBe("error");
+		expect((await stream.result()).stopReason).toBe("aborted");
+	});
 });
 
 function createMockAssistantMessage(): AssistantMessage {
