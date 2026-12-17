@@ -14,6 +14,7 @@ import { NotificationSessionController, type NotificationSessionRuntime } from "
 import type { SlackProviderClient } from "../src/sdk/bus/slack-provider";
 import { acquireDaemonOwnership, type BotApi, TelegramNotificationDaemon } from "../src/sdk/bus/telegram-daemon";
 import {
+	CLIENT_PING_PONG_CAPABILITY,
 	NOTIFICATION_ROUTER_CAPABILITY,
 	SESSION_HOST_OBSERVER_CAPABILITY,
 	TOOL_ACTIVITY_CAPABILITY,
@@ -908,6 +909,115 @@ describe("notification opt-out suppression (#8383)", () => {
 			});
 		}, 20_000);
 	}
+
+	test("opted-out lifecycle host keeps ordinary SDK clients negotiating shared capabilities accessible", async () => {
+		await withNotificationEnv(
+			{ GJC_NOTIFICATIONS: "0", GJC_NOTIFY: undefined, GJC_NOTIFICATIONS_TOKEN: undefined },
+			async () => {
+				const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-optout-shared-capabilities-"));
+				const agentDir = path.join(cwd, ".gjc", "agent");
+				const cleanup = await createNotificationFixtureRoot(cwd, agentDir);
+				const settings = isolatedNotificationSettings(agentDir, {
+					"notifications.enabled": true,
+					"notifications.telegram.enabled": true,
+					"notifications.telegram.botToken": BOT_TOKEN,
+					"notifications.telegram.chatId": "42",
+				});
+				const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<void> | void>();
+				const api = {
+					on: (event: string, handler: (event: unknown, ctx: unknown) => Promise<void> | void) => {
+						handlers.set(event, handler);
+					},
+					registerCommand: () => {},
+					sendUserMessage: () => {},
+				} as unknown as ExtensionAPI;
+				attachLifecycleStartupCapability(
+					api,
+					new SdkStartupCapability(
+						new SdkStartupRollbackTracker(),
+						"immediate",
+						"shared-capabilities-lifecycle-req",
+					),
+				);
+				createNotificationsExtension(api, {
+					settings,
+					notificationsOptOut: true,
+					controller: new NotificationSessionController({
+						eligible: false,
+						getConfig: () => settings.getNotificationSettingsSnapshot() as never,
+					}),
+				});
+				const sessionId = `optout-shared-capabilities-${Date.now()}`;
+				const ctx = {
+					cwd,
+					sessionManager: {
+						getSessionId: () => sessionId,
+						getSessionName: () => "Shared capability session",
+						getArtifactsDir: () => cwd,
+						getCwd: () => cwd,
+					},
+				} as unknown as ExtensionContext;
+				const endpointPath = path.join(cwd, ".gjc", "state", "sdk", `${sessionId}.json`);
+				try {
+					await handlers.get("session_start")!({ type: "session_start" }, ctx);
+					await waitFor(() => fs.existsSync(endpointPath), 8_000, "lifecycle endpoint file");
+					const { url, token } = readTestSdkEndpoint(endpointPath);
+					const frames: Array<Record<string, unknown>> = [];
+					const ws = new WebSocket(`${url}/?token=${encodeURIComponent(token)}`);
+					openSockets.push(ws);
+					ws.addEventListener("message", ev => frames.push(JSON.parse(String((ev as MessageEvent).data))));
+					await new Promise<void>((resolve, reject) => {
+						ws.addEventListener("open", () => resolve());
+						ws.addEventListener("error", () => reject(new Error("ws error")));
+					});
+					ws.send(
+						JSON.stringify({
+							type: "hello",
+							protocolVersion: 3,
+							capabilities: [TOOL_ACTIVITY_CAPABILITY, CLIENT_PING_PONG_CAPABILITY],
+						}),
+					);
+					ws.send(
+						JSON.stringify({
+							type: "query_request",
+							id: "shared-query",
+							query: "session.status",
+							input: {},
+						}),
+					);
+					ws.send(JSON.stringify({ type: "event_replay", id: "shared-replay", fromSeq: 0 }));
+					await waitFor(
+						() =>
+							frames.some(frame => frame.type === "query_response" && frame.id === "shared-query") &&
+							frames.some(frame => frame.type === "event_replay_result" && frame.id === "shared-replay"),
+						4_000,
+						"ordinary shared-capability SDK responses",
+					);
+					const query = frames.find(frame => frame.type === "query_response" && frame.id === "shared-query") as
+						| { error?: { code?: string } }
+						| undefined;
+					expect(query?.error?.code).not.toBe("operation_prohibited");
+					const replay = frames.find(
+						frame => frame.type === "event_replay_result" && frame.id === "shared-replay",
+					) as { ok?: boolean; events?: unknown[] } | undefined;
+					expect(replay?.ok).toBe(true);
+					expect((replay?.events ?? []).length).toBeGreaterThan(0);
+
+					await handlers.get("agent_start")!({ type: "agent_start" }, ctx);
+					await handlers.get("agent_end")!({ type: "agent_end", stopReason: "complete", messages: [] }, ctx);
+					await waitFor(
+						() => frames.some(frame => frame.type === "activity" && frame.state === "idle"),
+						4_000,
+						"ordinary shared-capability SDK live activity",
+					);
+				} finally {
+					for (const ws of openSockets.splice(0)) ws.close();
+					await handlers.get("session_shutdown")?.({ type: "session_shutdown" }, ctx);
+					await cleanupFixtureRoot(cleanup).catch(() => undefined);
+				}
+			},
+		);
+	}, 30_000);
 
 	test("opted-out lifecycle host fences a resident pre-opt-out notification router from replay and live identity", async () => {
 		await withNotificationEnv(

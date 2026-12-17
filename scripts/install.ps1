@@ -566,7 +566,8 @@ function Assert-InstalledBinary {
 function Invoke-PostInstallRecovery {
     param(
         [string]$ExePath,
-        [string]$ExpectedVersion
+        [string]$ExpectedVersion,
+        [switch]$RestoredPrevious
     )
     $help = ""
     $helpExit = 1
@@ -580,6 +581,9 @@ function Invoke-PostInstallRecovery {
         & $ExePath update update-recovery
         if ($LASTEXITCODE -eq 0) { return }
         $recoveryExit = $LASTEXITCODE
+        if ($RestoredPrevious) {
+            throw "Post-update daemon recovery failed for the restored previous gjc at $ExePath (exit $recoveryExit). Run '$ExePath' update update-recovery after resolving the reported problem."
+        }
         throw "Installed gjc $ExpectedVersion to $ExePath, but post-update daemon recovery failed (exit $recoveryExit). Run '$ExePath' update update-recovery after resolving the reported problem."
     }
     # Older installed runtimes predate update-recovery. Retire any old daemon
@@ -655,7 +659,8 @@ function Publish-Binary {
         [string]$TargetPath,
         [string]$BackupPath,
         [string]$RejectedPath,
-        [string]$ExpectedVersion
+        [string]$ExpectedVersion,
+        [scriptblock]$RecoverRestoredRuntime
     )
     # Replace by rename, never by delete: Windows refuses to delete a running gjc.exe (another
     # terminal, the daemon, a bash tool) but allows renaming it. The old binary is renamed aside,
@@ -675,7 +680,17 @@ function Publish-Binary {
             Move-InstallFile -Source $SourcePath -Destination $TargetPath
         } catch {
             $publishError = $_.Exception.Message
-            if ($hadExisting) { $restoreFailed = -not (Restore-PreviousBinary -BackupPath $BackupPath -TargetPath $TargetPath) }
+            $recoveryError = $null
+            if ($hadExisting) {
+                $restored = Restore-PreviousBinary -BackupPath $BackupPath -TargetPath $TargetPath
+                $restoreFailed = -not $restored
+                if ($restored -and $RecoverRestoredRuntime) {
+                    try { & $RecoverRestoredRuntime $TargetPath } catch { $recoveryError = $_.Exception.Message }
+                }
+            }
+            if ($recoveryError) {
+                throw "Failed to publish the downloaded binary. Existing install was preserved if one existed. $publishError Post-update daemon recovery failed after restoring the previous binary: $recoveryError"
+            }
             throw "Failed to publish the downloaded binary. Existing install was preserved if one existed. $publishError"
         }
         try {
@@ -683,6 +698,7 @@ function Publish-Binary {
         } catch {
             $verifyError = $_.Exception.Message
             $retired = $false
+            $recoveryError = $null
             try {
                 Move-InstallFile -Source $TargetPath -Destination $RejectedPath
                 $retired = $true
@@ -691,13 +707,20 @@ function Publish-Binary {
             }
             if ($hadExisting) {
                 if ($retired) {
-                    $restoreFailed = -not (Restore-PreviousBinary -BackupPath $BackupPath -TargetPath $TargetPath)
+                    $restored = Restore-PreviousBinary -BackupPath $BackupPath -TargetPath $TargetPath
+                    $restoreFailed = -not $restored
+                    if ($restored -and $RecoverRestoredRuntime) {
+                        try { & $RecoverRestoredRuntime $TargetPath } catch { $recoveryError = $_.Exception.Message }
+                    }
                 } else {
                     $restoreFailed = $true
                     Write-Warning "Could not retire the rejected binary at $TargetPath. The previous gjc binary is preserved at $BackupPath; delete $TargetPath, then rename $BackupPath to $TargetPath, after closing gjc."
                 }
             } elseif (-not $retired) {
                 Write-Warning "The binary that failed verification is still at $TargetPath; delete it after closing gjc."
+            }
+            if ($recoveryError) {
+                throw "Verification failed; existing install was preserved if one existed. $verifyError Post-update daemon recovery failed after restoring the previous binary: $recoveryError"
             }
             throw "Verification failed; existing install was preserved if one existed. $verifyError"
         }
@@ -881,7 +904,7 @@ function Install-Binary {
         # installed binary runs full recovery only after verification succeeds.
         Invoke-PrePublishRetirement -ExePath $DownloadTmp
 
-        Publish-Binary -SourcePath $DownloadTmp -TargetPath $OutPath -BackupPath $BackupPath -RejectedPath $RejectedPath -ExpectedVersion $ExpectedVersion
+        Publish-Binary -SourcePath $DownloadTmp -TargetPath $OutPath -BackupPath $BackupPath -RejectedPath $RejectedPath -ExpectedVersion $ExpectedVersion -RecoverRestoredRuntime { param($RestoredPath) Invoke-PostInstallRecovery -ExePath $RestoredPath -ExpectedVersion $ExpectedVersion -RestoredPrevious }
         Invoke-PostInstallRecovery -ExePath $OutPath -ExpectedVersion $ExpectedVersion
 
         Write-Host ""

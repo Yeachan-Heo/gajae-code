@@ -117,6 +117,73 @@ describe.skipIf(!powershell)("install.ps1 binary publish", () => {
 		expect(await fs.readdir(installDir)).toEqual(["gjc.exe"]);
 	}, 60_000);
 
+	test("a failed verification restores the previous binary and recovers with the restored runtime", async () => {
+		const installDir = await makeDir();
+		await Bun.write(path.join(installDir, "gjc.exe"), "old-binary");
+		await Bun.write(path.join(installDir, ".gjc.download.test"), "bad-binary");
+		const recoveryLog = path.join(installDir, "recovery.log");
+
+		const result = await runPowershell(
+			[
+				prelude(installDir),
+				"function Assert-InstalledBinary { param($ExePath, $ExpectedVersion) throw 'smoke failed' }",
+				"$report = & {",
+				"  try { Publish-Binary -SourcePath $download -TargetPath $out -BackupPath $backup -RejectedPath $rejected -ExpectedVersion '1.2.3' -RecoverRestoredRuntime { param($RestoredPath) Set-Content -LiteralPath $env:GJC_TEST_RECOVERY_LOG -Value $RestoredPath }; 'PUBLISHED' }",
+				"  catch { 'ERROR: ' + $_.Exception.Message }",
+				"} 3>&1 | Out-String -Width 4096",
+				"$report",
+			].join("\n"),
+			{ GJC_TEST_RECOVERY_LOG: recoveryLog },
+		);
+		expect(result.stdout).toContain("ERROR: Verification failed");
+		expect(await Bun.file(path.join(installDir, "gjc.exe")).text()).toBe("old-binary");
+		expect((await Bun.file(recoveryLog).text()).trim()).toBe(path.join(installDir, "gjc.exe"));
+	}, 60_000);
+
+	test("a failed move of the new binary recovers with the restored runtime", async () => {
+		const installDir = await makeDir();
+		await Bun.write(path.join(installDir, "gjc.exe"), "old-binary");
+		const recoveryLog = path.join(installDir, "recovery.log");
+
+		const result = await runPowershell(
+			[
+				prelude(installDir),
+				"function Assert-InstalledBinary { param($ExePath, $ExpectedVersion) }",
+				"$report = & {",
+				"  try { Publish-Binary -SourcePath $download -TargetPath $out -BackupPath $backup -RejectedPath $rejected -ExpectedVersion '1.2.3' -RecoverRestoredRuntime { param($RestoredPath) Set-Content -LiteralPath $env:GJC_TEST_RECOVERY_LOG -Value $RestoredPath }; 'PUBLISHED' }",
+				"  catch { 'ERROR: ' + $_.Exception.Message }",
+				"} 3>&1 | Out-String -Width 4096",
+				"$report",
+			].join("\n"),
+			{ GJC_TEST_RECOVERY_LOG: recoveryLog },
+		);
+		expect(result.stdout).toContain("ERROR: Failed to publish the downloaded binary.");
+		expect(await Bun.file(path.join(installDir, "gjc.exe")).text()).toBe("old-binary");
+		expect((await Bun.file(recoveryLog).text()).trim()).toBe(path.join(installDir, "gjc.exe"));
+	}, 60_000);
+
+	test("a failed restored-runtime recovery is reported alongside the original failure", async () => {
+		const installDir = await makeDir();
+		await Bun.write(path.join(installDir, "gjc.exe"), "old-binary");
+		await Bun.write(path.join(installDir, ".gjc.download.test"), "bad-binary");
+
+		const result = await runPowershell(
+			[
+				prelude(installDir),
+				"function Assert-InstalledBinary { param($ExePath, $ExpectedVersion) throw 'smoke failed' }",
+				"$report = & {",
+				"  try { Publish-Binary -SourcePath $download -TargetPath $out -BackupPath $backup -RejectedPath $rejected -ExpectedVersion '1.2.3' -RecoverRestoredRuntime { param($RestoredPath) throw 'restored recovery failed' }; 'PUBLISHED' }",
+				"  catch { 'ERROR: ' + $_.Exception.Message }",
+				"} 3>&1 | Out-String -Width 4096",
+				"$report",
+			].join("\n"),
+		);
+		expect(result.stdout).toContain("Verification failed");
+		expect(result.stdout).toContain("Post-update daemon recovery failed after restoring the previous binary");
+		expect(result.stdout).toContain("restored recovery failed");
+		expect(await Bun.file(path.join(installDir, "gjc.exe")).text()).toBe("old-binary");
+	}, 60_000);
+
 	test("a failed move of the new binary restores the previous one", async () => {
 		const installDir = await makeDir();
 		await Bun.write(path.join(installDir, "gjc.exe"), "old-binary");

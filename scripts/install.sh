@@ -885,11 +885,17 @@ install_binary() {
 
     if ! mv -f "$DOWNLOAD_TMP" "$DEST_PATH"; then
         restore_backup
+        if [ -x "$DEST_PATH" ] && ! run_post_install_recovery "$DEST_PATH"; then
+            die "Failed to publish the downloaded binary, and post-update daemon recovery failed after restoring the previous gjc binary at ${DEST_PATH}. Run '${DEST_PATH}' update update-recovery after resolving the reported problem."
+        fi
         die "Failed to publish the downloaded binary. Existing install was preserved if one existed."
     fi
 
     if ! verify_installed_binary "$DEST_PATH" "$EXPECTED_VERSION"; then
         restore_backup
+        if [ -x "$DEST_PATH" ] && ! run_post_install_recovery "$DEST_PATH"; then
+            die "Verification failed, and post-update daemon recovery failed after restoring the previous gjc binary at ${DEST_PATH}. Run '${DEST_PATH}' update update-recovery after resolving the reported problem."
+        fi
         die "Verification failed; existing install was preserved if one existed."
     fi
 

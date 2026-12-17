@@ -116,11 +116,10 @@ import {
 	type SessionIndexEvent,
 } from "../broker/session-index";
 import {
-	CLIENT_PING_PONG_CAPABILITY,
 	canDeliverSdkEvent,
 	createSdkSurfaceFactory,
 	masterAttestationForEffectiveHost,
-	NOTIFICATION_ROUTER_CAPABILITY,
+	NOTIFICATION_ADAPTER_CAPABILITIES,
 	notificationOptOutFrame,
 	POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY,
 	reattestMasterSessionIdentity,
@@ -128,7 +127,6 @@ import {
 	type SessionSdkHost,
 	SessionSdkSessionRuntime,
 	shouldHostSdk,
-	TOOL_ACTIVITY_CAPABILITY,
 	TURN_STREAM_CAPABILITY,
 	TURN_STREAM_COMPACT_CAPABILITY,
 	verifyMasterCapabilityFrame,
@@ -244,11 +242,9 @@ import {
 import { NotificationSessionController, type NotificationSessionRuntime } from "./session-control";
 import type { SlackConversation } from "./slack-conversation";
 import {
-	ASK_CONTROLS_CAPABILITY,
 	ASK_SELECTED_ACK_CAPABILITY,
 	type EnsureDaemonResult,
 	ensureTelegramDaemonRunningDetailed,
-	LEGACY_TOOL_ACTIVITY_CAPABILITY,
 } from "./telegram-daemon";
 
 export type {
@@ -5583,20 +5579,7 @@ export function createNotificationsExtension(
 		const notificationAdapterConnection = (connectionId: string): boolean => {
 			const capabilities = liveHostCapabilities(connectionId);
 			if (!capabilities) return false;
-			return (
-				capabilities.has(NOTIFICATION_ROUTER_CAPABILITY) ||
-				capabilities.has(SESSION_HOST_OBSERVER_CAPABILITY) ||
-				capabilities.has(POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY) ||
-				// Older/pre-observer notification daemons predate the observer and router
-				// capabilities but still identify themselves through the daemon protocol
-				// capabilities (tool activity, ping-pong, ask controls, ephemeral turns).
-				capabilities.has(TOOL_ACTIVITY_CAPABILITY) ||
-				capabilities.has(LEGACY_TOOL_ACTIVITY_CAPABILITY) ||
-				capabilities.has(CLIENT_PING_PONG_CAPABILITY) ||
-				capabilities.has(ASK_CONTROLS_CAPABILITY) ||
-				capabilities.has(ASK_SELECTED_ACK_CAPABILITY) ||
-				capabilities.has("ephemeral_turn_v1")
-			);
+			return NOTIFICATION_ADAPTER_CAPABILITIES.some(capability => capabilities.has(capability));
 		};
 		const notificationRouterDeliveryBlocked = (connectionId: string): boolean =>
 			runtime?.notificationDeliveryRevoked === true && notificationAdapterConnection(connectionId);

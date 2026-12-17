@@ -29,15 +29,17 @@ function fakeGjcScript(options: {
 	recoveryFails?: boolean;
 	retireFails?: boolean;
 	supportsRecovery?: boolean;
+	logPrefix?: string;
 }): string {
 	if (options.truncated) return "truncated";
 	const smoke = options.smokeFails ? "exit 1" : "exit 0";
 	const recovery = options.recoveryFails ? "exit 1" : "exit 0";
 	const retirement = options.retireFails ? "exit 1" : "exit 0";
 	const help = options.supportsRecovery === false ? "usage" : "update-recovery retire-only";
+	const logPrefix = options.logPrefix ?? "";
 	return [
 		"#!/bin/sh",
-		`if [ -n "\${GJC_FAKE_GJC_LOG:-}" ]; then printf '%s\\n' "$*" >> "$GJC_FAKE_GJC_LOG"; fi`,
+		`if [ -n "\${GJC_FAKE_GJC_LOG:-}" ]; then printf '%s\\n' "${logPrefix}$*" >> "$GJC_FAKE_GJC_LOG"; fi`,
 		`if [ "$1" = "--version" ]; then echo "gjc/${options.version}"; exit 0; fi`,
 		`if [ "$1" = "--smoke-test" ]; then ${smoke}; fi`,
 		`if [ "$1" = "update" ] && [ "$2" = "--help" ]; then echo "${help}"; exit 0; fi`,
@@ -551,6 +553,85 @@ describe("install.sh binary-first contract", () => {
 		const result = await runInstaller([]);
 		expect(result.exitCode).not.toBe(0);
 		expect(fs.readFileSync(existingPath, "utf8")).toBe(EXISTING_BINARY);
+	});
+
+	test("failed verification restores the previous binary and recovers with the restored runtime", async () => {
+		const existingPath = path.join(sandbox.installDir, "gjc");
+		const existing = fakeGjcScript({ version: "0.8.1", logPrefix: "old:" });
+		fs.writeFileSync(existingPath, existing);
+		fs.chmodSync(existingPath, 0o755);
+		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
+		const payload = fakeGjcScript({ version: "9.9.9", smokeFails: true, logPrefix: "new:" });
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"], { GJC_FAKE_GJC_LOG: invocationLog });
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain("Verification failed");
+		expect(fs.readFileSync(existingPath, "utf8")).toBe(existing);
+		const calls = fs.readFileSync(invocationLog, "utf8").trim().split("\n");
+		expect(calls).toContain("new:update update-recovery --retire-only");
+		expect(calls).toContain("old:update update-recovery");
+	});
+
+	test("failed verification rollback reports restored-runtime recovery failure", async () => {
+		const existingPath = path.join(sandbox.installDir, "gjc");
+		const existing = fakeGjcScript({ version: "0.8.1", recoveryFails: true, logPrefix: "old:" });
+		fs.writeFileSync(existingPath, existing);
+		fs.chmodSync(existingPath, 0o755);
+		const payload = fakeGjcScript({ version: "9.9.9", smokeFails: true, logPrefix: "new:" });
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"]);
+		expect(result.exitCode).not.toBe(0);
+		const output = result.stderr + result.stdout;
+		expect(output).toContain("Verification failed");
+		expect(output).toContain("post-update daemon recovery failed");
+		expect(fs.readFileSync(existingPath, "utf8")).toBe(existing);
+	});
+
+	test("failed publication restores the previous binary and recovers with the restored runtime", async () => {
+		const existingPath = path.join(sandbox.installDir, "gjc");
+		const existing = fakeGjcScript({ version: "0.8.1", logPrefix: "old:" });
+		fs.writeFileSync(existingPath, existing);
+		fs.chmodSync(existingPath, 0o755);
+		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
+		const payload = fakeGjcScript({ version: VERSION, logPrefix: "new:" });
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+		const realMv = process.platform === "darwin" ? "/bin/mv" : "/usr/bin/mv";
+		const mvShim = path.join(sandbox.shimDir, "mv");
+		fs.writeFileSync(
+			mvShim,
+			`#!/bin/sh
+if [ "$1" = "-f" ]; then src="$2"; dest="$3"; else src="$1"; dest="$2"; fi
+case "$src" in
+  *"/gjc.download."*) [ "$dest" = "${existingPath}" ] && exit 1 ;;
+esac
+exec "${realMv}" "$@"
+`,
+		);
+		fs.chmodSync(mvShim, 0o755);
+
+		const result = await runInstaller(["--binary"], { GJC_FAKE_GJC_LOG: invocationLog });
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain("Failed to publish the downloaded binary");
+		expect(fs.readFileSync(existingPath, "utf8")).toBe(existing);
+		const calls = fs.readFileSync(invocationLog, "utf8").trim().split("\n");
+		expect(calls).toContain("old:update update-recovery");
 	});
 
 	test("a successful download replaces the binary, verifies, and leaves no temp files", async () => {
