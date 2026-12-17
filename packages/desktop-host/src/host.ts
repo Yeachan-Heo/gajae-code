@@ -1493,10 +1493,20 @@ export class DesktopHost {
 			throw new Error(`Managed session storage is unavailable for this workspace: ${result.message}`);
 		return result.scope.directoryPath;
 	}
+	/** Saves enqueued during a tentative removal must not publish it if the removal rolls back. */
+	readonly #pendingRemovals = new Set<{ rollback?: (catalog: Catalog) => void }>();
 	/** Writes the catalog. A failure is kept for `close()` to report. */
 	#save(): Promise<void> {
-		const content = JSON.stringify(this.#catalog);
+		let content = JSON.stringify(this.#catalog);
+		const removals = [...this.#pendingRemovals].reverse();
 		const save = this.#saving.then(async () => {
+			// Repair only failed removals in this snapshot. Serializing the live catalog here
+			// would prematurely commit unrelated changes enqueued after this save.
+			if (removals.some(removal => removal.rollback)) {
+				const snapshot: Catalog = JSON.parse(content);
+				for (const removal of removals) removal.rollback?.(snapshot);
+				content = JSON.stringify(snapshot);
+			}
 			const temporary = path.join(this.dataDir, `catalog.${crypto.randomUUID()}.tmp`);
 			try {
 				await Bun.write(temporary, content, { mode: 0o600 });
@@ -2032,12 +2042,19 @@ export class DesktopHost {
 		this.#catalog.sessions = this.#catalog.sessions.filter(item => item !== metadata);
 		// The row leaves and its identity is released in one save, before the transcript is touched.
 		const released = release ? this.#release(metadata) : undefined;
+		const removal: { rollback?: (catalog: Catalog) => void } = {};
+		this.#pendingRemovals.add(removal);
 		try {
 			await this.#save();
 		} catch (error) {
-			this.#catalog.sessions.splice(index, 0, metadata);
-			this.#unrelease(released);
+			removal.rollback = catalog => {
+				catalog.sessions.splice(index, 0, metadata);
+				this.#unrelease(released, catalog);
+			};
+			removal.rollback(this.#catalog);
 			throw error;
+		} finally {
+			this.#pendingRemovals.delete(removal);
 		}
 		await this.#forgetDeliveries(metadata);
 		if (!metadata.file) {
@@ -5756,12 +5773,12 @@ export class DesktopHost {
 		return id;
 	}
 	/** Takes back one identity `#releaseId` added, leaving every other one as it stands now. */
-	#unrelease(id: string | undefined): boolean {
-		const released = this.#catalog.released;
+	#unrelease(id: string | undefined, catalog = this.#catalog): boolean {
+		const released = catalog.released;
 		if (id === undefined || !released?.includes(id)) return false;
 		const rest = released.filter(item => item !== id);
-		if (rest.length) this.#catalog.released = rest;
-		else delete this.#catalog.released;
+		if (rest.length) catalog.released = rest;
+		else delete catalog.released;
 		return true;
 	}
 	/**

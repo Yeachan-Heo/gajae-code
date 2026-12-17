@@ -1488,8 +1488,7 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 	});
 
 	test("a failed first deletion save restores the row in place and its released identities", async () => {
-		const h = await launch();
-		const { catalogPath, fork, sourceId, ancestorId } = await forkBranch(h);
+		const { h, catalogPath, fork, sourceId, ancestorId } = await launchWithBranch();
 		const before = await Bun.file(catalogPath).text();
 		const rename = fs.rename;
 		let catalogWrites = 0;
@@ -1520,6 +1519,67 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		expect(deleted.released).not.toContain(sourceId);
 		await expect(h.close()).rejects.toThrow("Desktop shutdown failed");
 		expect((await h.restart()).sessions.map(session => session.id)).toEqual([fork.id]);
+	});
+
+	test("a project reorder queued behind a failing deletion save keeps the restored row on disk and after restart", async () => {
+		const { h, catalogPath, fork, ancestorId } = await launchWithBranch();
+		const secondDir = path.join(path.dirname(h.projectDir), "second");
+		await fs.mkdir(secondDir);
+		const second = await h.call<DesktopProject>("project.open", { path: secondDir });
+		const order = h.host.snapshot().projects.map(project => project.id);
+		expect(order).toHaveLength(2);
+		expect(order[1]).toBe(second.id);
+		const reversed = [...order].reverse();
+		const rename = fs.rename;
+		const entered = Promise.withResolvers<void>();
+		const failDeletion = heldRelease();
+		let catalogWrites = 0;
+		const save = vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+			if (String(to) === catalogPath && ++catalogWrites === 1) {
+				entered.resolve();
+				await failDeletion.promise;
+				throw new Error("deletion catalog save failed");
+			}
+			return rename(from, to);
+		});
+		spies.push(save);
+		try {
+			const deletion = h.start("session.delete", { sessionId: h.source.id });
+			await bounded(entered.promise, "deletion catalog save entry");
+			expect(h.host.snapshot().sessions.map(session => session.id)).toEqual([fork.id]);
+			// Enqueued while the deletion save is held: its save is queued behind the one about to fail.
+			const reorder = h.start("project.reorder", { ids: reversed });
+			const deadline = Date.now() + 2_000;
+			while (
+				!Bun.deepEquals(
+					h.host.snapshot().projects.map(project => project.id),
+					reversed,
+				)
+			) {
+				if (Date.now() > deadline) throw new Error("Timed out: project reorder applied");
+				await Bun.sleep(1);
+			}
+			expect(catalogWrites).toBe(1);
+			failDeletion.resolve();
+			await expect(deletion.result()).rejects.toThrow("deletion catalog save failed");
+			await reorder.result();
+			expect(catalogWrites).toBe(2);
+		} finally {
+			save.mockRestore();
+		}
+		expect(await Bun.file(h.sourceFile).text()).toBe(h.sourceBytes);
+		const snapshot = h.host.snapshot();
+		expect(snapshot.sessions.map(session => session.id)).toEqual([h.source.id, fork.id]);
+		expect(snapshot.projects.map(project => project.id)).toEqual(reversed);
+		// The queued reorder save must carry the restored row, not the deletion's stale catalog.
+		const saved: SavedCatalog & { projects: Array<{ id: string }> } = await Bun.file(catalogPath).json();
+		expect(saved.sessions.map(session => session.id)).toEqual([h.source.id, fork.id]);
+		expect(saved.released).toEqual([ancestorId]);
+		expect(saved.projects.map(project => project.id)).toEqual(reversed);
+		await expect(h.close()).rejects.toThrow("Desktop shutdown failed");
+		const restarted = await h.restart();
+		expect(restarted.sessions.map(session => session.id)).toEqual([h.source.id, fork.id]);
+		expect(restarted.projects.map(project => project.id)).toEqual(reversed);
 	});
 
 	test("a failed save after a completed deletion reports it without bringing the row back", async () => {
