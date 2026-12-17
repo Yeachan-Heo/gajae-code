@@ -86,6 +86,11 @@ describe("install.ps1 Windows PowerShell 5.1 compatibility", () => {
 		expect(packageInstallOther).toBeGreaterThan(-1);
 		expect(block.slice(0, packageInstall).lastIndexOf("Invoke-PreReplaceRecovery")).toBeGreaterThan(-1);
 		expect(block.slice(0, packageInstallOther).lastIndexOf("Invoke-PreReplaceRecovery")).toBeGreaterThan(-1);
+		const recoveryStart = installer.indexOf("function Invoke-PreReplaceRecovery");
+		const recoveryEnd = installer.indexOf("function Install-ViaBun", recoveryStart);
+		expect(recoveryStart).toBeGreaterThan(-1);
+		expect(recoveryEnd).toBeGreaterThan(recoveryStart);
+		expect(installer.slice(recoveryStart, recoveryEnd)).toContain("notifications are not configured");
 	});
 
 	test.skipIf(!pwsh)("parses without syntax errors under PowerShell", async () => {

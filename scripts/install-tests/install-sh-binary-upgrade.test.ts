@@ -704,6 +704,55 @@ exit 98
 		expect(lines.slice(installIndex + 1)).toContain("update update-recovery");
 	});
 
+	test("--source tolerates an unconfigured-provider stop rejection with no daemon running", async () => {
+		const sourceBinDir = path.join(sandbox.root, ".bun", "bin");
+		fs.mkdirSync(sourceBinDir, { recursive: true });
+		const gjcPath = path.join(sourceBinDir, "gjc");
+		fs.writeFileSync(
+			gjcPath,
+			`#!/bin/sh
+if [ "$1" = "--version" ]; then echo "gjc/${VERSION}"; exit 0; fi
+if [ "$1" = "--smoke-test" ]; then exit 0; fi
+if [ "$1" = "update" ] && [ "$2" = "--help" ]; then echo "update-recovery"; exit 0; fi
+if [ "$1" = "update" ] && [ "$2" = "update-recovery" ]; then exit 0; fi
+if [ "$1" = "daemon" ] && [ "$2" = "stop" ]; then
+  echo "telegram stop: failed - telegram notifications are not configured"
+  echo "discord stop: failed - discord notifications are not configured"
+  echo "slack stop: failed - slack notifications are not configured"
+  exit 1
+fi
+exit 0
+`,
+		);
+		fs.chmodSync(gjcPath, 0o755);
+		writeSourceBun(sandbox.shimDir, sourceBinDir);
+
+		const result = await runInstaller(["--source"]);
+		expect(result.exitCode).toBe(0);
+	}, 20_000);
+
+	test("--source still aborts when a live daemon stop fails", async () => {
+		const sourceBinDir = path.join(sandbox.root, ".bun", "bin");
+		fs.mkdirSync(sourceBinDir, { recursive: true });
+		const gjcPath = path.join(sourceBinDir, "gjc");
+		fs.writeFileSync(
+			gjcPath,
+			`#!/bin/sh
+if [ "$1" = "--version" ]; then echo "gjc/${VERSION}"; exit 0; fi
+if [ "$1" = "--smoke-test" ]; then exit 0; fi
+if [ "$1" = "update" ] && [ "$2" = "--help" ]; then echo "update-recovery"; exit 0; fi
+if [ "$1" = "daemon" ] && [ "$2" = "stop" ]; then echo "old daemon did not exit after SIGKILL"; exit 1; fi
+exit 0
+`,
+		);
+		fs.chmodSync(gjcPath, 0o755);
+		writeSourceBun(sandbox.shimDir, sourceBinDir);
+
+		const result = await runInstaller(["--source"]);
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain("Pre-install daemon stop failed");
+	}, 20_000);
+
 	test("--source without bun fails and never downloads bun", async () => {
 		writeCurlShim(sandbox.shimDir, { assets: {} });
 		const result = await runInstaller(["--source"], {

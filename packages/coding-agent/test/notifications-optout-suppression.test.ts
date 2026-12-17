@@ -13,7 +13,11 @@ import { createNotificationsExtension } from "../src/sdk/bus/index";
 import { NotificationSessionController } from "../src/sdk/bus/session-control";
 import type { SlackProviderClient } from "../src/sdk/bus/slack-provider";
 import { acquireDaemonOwnership, type BotApi, TelegramNotificationDaemon } from "../src/sdk/bus/telegram-daemon";
-import { NOTIFICATION_ROUTER_CAPABILITY, TOOL_ACTIVITY_CAPABILITY } from "../src/sdk/host/host";
+import {
+	NOTIFICATION_ROUTER_CAPABILITY,
+	SESSION_HOST_OBSERVER_CAPABILITY,
+	TOOL_ACTIVITY_CAPABILITY,
+} from "../src/sdk/host/host";
 import { createSdkSessionRuntimeExtension } from "../src/sdk/host/session-runtime";
 import { createSdkWebSocketTransport } from "../src/sdk/host/websocket-transport";
 import { SessionRouter, type SessionRouterClient } from "../src/sdk/router";
@@ -1385,6 +1389,120 @@ describe("notification opt-out suppression (#8383)", () => {
 					expect(leaked).not.toContain("agent_end");
 				} finally {
 					await legacyRouter.stop();
+					for (const ws of openSockets.splice(0)) ws.close();
+					await handlers.get("session_shutdown")?.({ type: "session_shutdown" }, ctx);
+					await cleanupFixtureRoot(cleanup).catch(() => undefined);
+				}
+			},
+		);
+	}, 30_000);
+
+	test("opted-out host rejects control and query dispatch from classified notification adapters", async () => {
+		await withNotificationEnv(
+			{ GJC_NOTIFICATIONS: "0", GJC_NOTIFY: undefined, GJC_NOTIFICATIONS_TOKEN: undefined },
+			async () => {
+				const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-optout-control-fence-"));
+				const agentDir = path.join(cwd, ".gjc", "agent");
+				const cleanup = await createNotificationFixtureRoot(cwd, agentDir);
+				const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<void> | void>();
+				const api = {
+					on: (event: string, handler: (event: unknown, ctx: unknown) => Promise<void> | void) => {
+						handlers.set(event, handler);
+					},
+					registerCommand: () => {},
+					sendUserMessage: () => {},
+				} as unknown as ExtensionAPI;
+
+				createSdkSessionRuntimeExtension(api, {
+					agentDir,
+					notificationsOptOut: true,
+					createTransport: input => createSdkWebSocketTransport(input),
+				});
+
+				const sessionId = `optout-control-fence-${Date.now()}`;
+				const ctx = {
+					cwd,
+					sessionManager: {
+						getSessionId: () => sessionId,
+						getSessionName: () => "Ordinary opted-out",
+						getArtifactsDir: () => cwd,
+						getCwd: () => cwd,
+					},
+				} as unknown as ExtensionContext;
+				const endpointPath = path.join(cwd, ".gjc", "state", "sdk", `${sessionId}.json`);
+
+				try {
+					await handlers.get("session_start")!({ type: "session_start" }, ctx);
+					await waitFor(() => fs.existsSync(endpointPath), 8_000, "sdk-only endpoint file");
+					const { url, token } = readTestSdkEndpoint(endpointPath);
+
+					const connect = async (capabilities: string[]) => {
+						const frames: Array<Record<string, unknown>> = [];
+						const ws = new WebSocket(`${url}/?token=${encodeURIComponent(token)}`);
+						openSockets.push(ws);
+						ws.addEventListener("message", ev => frames.push(JSON.parse(String((ev as MessageEvent).data))));
+						await new Promise<void>((resolve, reject) => {
+							ws.addEventListener("open", () => resolve());
+							ws.addEventListener("error", () => reject(new Error("ws error")));
+						});
+						ws.send(JSON.stringify({ type: "hello", protocolVersion: 3, capabilities }));
+						return { ws, frames };
+					};
+
+					const legacy = await connect([SESSION_HOST_OBSERVER_CAPABILITY]);
+					legacy.ws.send(
+						JSON.stringify({
+							type: "control_request",
+							id: "legacy-control",
+							operation: "turn.prompt",
+							input: { text: "should not run" },
+						}),
+					);
+					legacy.ws.send(
+						JSON.stringify({
+							type: "query_request",
+							id: "legacy-query",
+							query: "session.status",
+							input: {},
+						}),
+					);
+					await waitFor(
+						() =>
+							legacy.frames.some(frame => frame.type === "control_response" && frame.id === "legacy-control") &&
+							legacy.frames.some(frame => frame.type === "query_response" && frame.id === "legacy-query"),
+						4_000,
+						"legacy adapter rejection responses",
+					);
+					const control = legacy.frames.find(
+						frame => frame.type === "control_response" && frame.id === "legacy-control",
+					) as { ok?: boolean; error?: { code?: string } } | undefined;
+					const query = legacy.frames.find(
+						frame => frame.type === "query_response" && frame.id === "legacy-query",
+					) as { ok?: boolean; error?: { code?: string } } | undefined;
+					expect(control?.ok).toBe(false);
+					expect(control?.error?.code).toBe("operation_prohibited");
+					expect(query?.ok).toBe(false);
+					expect(query?.error?.code).toBe("operation_prohibited");
+
+					const ordinary = await connect([]);
+					ordinary.ws.send(
+						JSON.stringify({
+							type: "query_request",
+							id: "ordinary-query",
+							query: "session.status",
+							input: {},
+						}),
+					);
+					await waitFor(
+						() => ordinary.frames.some(frame => frame.type === "query_response" && frame.id === "ordinary-query"),
+						4_000,
+						"ordinary SDK query response",
+					);
+					const ordinaryResponse = ordinary.frames.find(
+						frame => frame.type === "query_response" && frame.id === "ordinary-query",
+					) as { error?: { code?: string } } | undefined;
+					expect(ordinaryResponse?.error?.code).not.toBe("operation_prohibited");
+				} finally {
 					for (const ws of openSockets.splice(0)) ws.close();
 					await handlers.get("session_shutdown")?.({ type: "session_shutdown" }, ctx);
 					await cleanupFixtureRoot(cleanup).catch(() => undefined);

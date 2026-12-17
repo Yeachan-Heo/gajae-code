@@ -724,8 +724,18 @@ run_installed_recovery() {
 # restarting from the old binary could spawn the same opt-out-blind daemon.
 run_pre_replace_recovery() {
     installed=$(resolve_installed_gjc) || return 0
-    if ! "$installed" daemon stop --all --force >/dev/null 2>&1; then
-        die "Pre-install daemon stop failed for ${installed}. Existing install was not changed."
+    stop_status=0
+    stop_output=$("$installed" daemon stop --all --force 2>&1) || stop_status=$?
+    if [ "$stop_status" -ne 0 ]; then
+        # Older installed runtimes reject `daemon stop --all` when a provider is
+        # unconfigured, even when no daemon is running. Accept that exact no-op
+        # rejection while still failing closed on any real stop error.
+        unexpected=$(printf '%s\n' "$stop_output" | grep -v 'notifications are not configured' | grep -v '^[[:space:]]*$' || true)
+        configured_failure=$(printf '%s\n' "$stop_output" | grep -c 'notifications are not configured' || true)
+        if [ -n "$unexpected" ] || [ "$configured_failure" -eq 0 ]; then
+            printf '%s\n' "$stop_output" >&2
+            die "Pre-install daemon stop failed for ${installed}. Existing install was not changed."
+        fi
     fi
     "$installed" notify recovery >/dev/null 2>&1 || true
 }

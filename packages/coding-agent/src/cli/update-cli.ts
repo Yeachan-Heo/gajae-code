@@ -1960,13 +1960,6 @@ export function hasManagedNotifySetup(settings: Settings): boolean {
 	return managedNotifyDaemonKinds(settings).length > 0;
 }
 
-function configuredNotificationDaemonKinds(settings: Settings): NotificationProvider[] {
-	const config = getNotificationConfig(settings);
-	return (["telegram", "discord", "slack"] as const).filter(
-		provider => resolveNotificationProvider(config, provider).configured,
-	);
-}
-
 function managedNotifyDaemonKinds(settings: Settings): NotificationProvider[] {
 	const config = getNotificationConfig(settings);
 	return (["telegram", "discord", "slack"] as const).filter(provider => {
@@ -1976,14 +1969,12 @@ function managedNotifyDaemonKinds(settings: Settings): NotificationProvider[] {
 }
 
 async function stopManagedDaemon(settings: Settings): Promise<void> {
-	// Retire every configured daemon, including quarantined or disabled setups:
-	// a stale pre-capability daemon must not survive an upgrade just because its
-	// provider is no longer desired.
-	const kinds = configuredNotificationDaemonKinds(settings);
-	if (kinds.length === 0) return;
+	// Retire every daemon using its persisted owner identity, independent of the
+	// current provider configuration: a live owner started before credentials
+	// were removed must still exit before the binary is replaced.
 	let failed = false;
 	await runDaemonCommand(
-		{ action: "stop", kinds, all: false, json: false, force: true },
+		{ action: "stop", kinds: [], all: true, json: false, force: true },
 		{
 			settings,
 			setExitCode: code => {
@@ -2032,19 +2023,11 @@ async function runLegacyPostUpdateRecovery(
 ): Promise<void> {
 	const kinds = await managedKinds();
 	// Legacy installs may have stale daemons with no current managed setup
-	// (absent or quarantined config). Always retire every daemon kind and clear
-	// stale locks instead of returning early.
-	const steps: readonly [string, string[]][] =
-		kinds.length === 0
-			? [
-					["daemon stop --force", [runtimePath, "daemon", "stop", "--all", "--force"]],
-					["notify recovery", [runtimePath, "notify", "recovery"]],
-				]
-			: [
-					["daemon stop --force", [runtimePath, "daemon", "stop", ...kinds, "--force"]],
-					["daemon reload", [runtimePath, "daemon", "reload", ...kinds]],
-					["notify recovery", [runtimePath, "notify", "recovery"]],
-				];
+	// (absent, quarantined, or removed config). Always retire every daemon kind
+	// using persisted ownership and clear stale locks instead of returning early.
+	const steps: [string, string[]][] = [["daemon stop --force", [runtimePath, "daemon", "stop", "--all", "--force"]]];
+	if (kinds.length > 0) steps.push(["daemon reload", [runtimePath, "daemon", "reload", ...kinds]]);
+	steps.push(["notify recovery", [runtimePath, "notify", "recovery"]]);
 	for (const [name, argv] of steps) {
 		const exitCode = await spawn(argv);
 		if (exitCode !== 0) throw new Error(`legacy post-update ${name} exited ${exitCode}`);

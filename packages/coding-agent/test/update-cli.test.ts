@@ -7,6 +7,7 @@ import * as path from "node:path";
 import * as native from "@gajae-code/natives";
 import { logger, VERSION } from "@gajae-code/utils";
 import { lcgUnit } from "../../utils/test/helpers/prng";
+import * as daemonCli from "../src/cli/daemon-cli";
 import * as installActivation from "../src/cli/install-activation";
 import {
 	buildActivationRecord,
@@ -1505,7 +1506,7 @@ describe("update-cli managed notification recovery", () => {
 			async () => ["discord"],
 		);
 		expect(argv).toEqual([
-			["/older stable/gjc", "daemon", "stop", "discord", "--force"],
+			["/older stable/gjc", "daemon", "stop", "--all", "--force"],
 			["/older stable/gjc", "daemon", "reload", "discord"],
 			["/older stable/gjc", "notify", "recovery"],
 		]);
@@ -1523,7 +1524,7 @@ describe("update-cli managed notification recovery", () => {
 			async () => ["slack"],
 		);
 		expect(argv).toEqual([
-			["/older stable/gjc", "daemon", "stop", "slack", "--force"],
+			["/older stable/gjc", "daemon", "stop", "--all", "--force"],
 			["/older stable/gjc", "daemon", "reload", "slack"],
 			["/older stable/gjc", "notify", "recovery"],
 		]);
@@ -1543,7 +1544,7 @@ describe("update-cli managed notification recovery", () => {
 			),
 		).rejects.toThrow("legacy post-update daemon reload exited 17");
 		expect(argv).toEqual([
-			["/older/gjc", "daemon", "stop", "slack", "--force"],
+			["/older/gjc", "daemon", "stop", "--all", "--force"],
 			["/older/gjc", "daemon", "reload", "slack"],
 		]);
 	});
@@ -1775,6 +1776,23 @@ describe("update-cli managed notification recovery", () => {
 			},
 		);
 		expect(calls).toEqual(["stop", "recovery"]);
+	});
+
+	it("production stop targets every daemon kind independently of provider configuration", async () => {
+		const calls: Array<Record<string, unknown>> = [];
+		const stopSpy = vi.spyOn(daemonCli, "runDaemonCommand").mockImplementation(async cmd => {
+			calls.push(cmd as unknown as Record<string, unknown>);
+		});
+		try {
+			await runManagedNotifyRecovery({
+				settings: async () => Settings.isolated(),
+				recoverNotifications: async () => {},
+			});
+		} finally {
+			stopSpy.mockRestore();
+		}
+		expect(calls).toHaveLength(1);
+		expect(calls[0]).toMatchObject({ action: "stop", all: true, force: true });
 	});
 
 	it("stops quarantined or disabled configured daemons without restarting them", async () => {

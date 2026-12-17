@@ -5375,6 +5375,18 @@ function quiescingFrame(frame: Record<string, unknown>): Record<string, unknown>
 	return undefined;
 }
 
+/** Refuse inbound control/query dispatch from a notification adapter on an opted-out host. */
+function notificationOptOutFrame(frame: Record<string, unknown>): Record<string, unknown> | undefined {
+	const error = {
+		code: "operation_prohibited",
+		message: "Notification adapters cannot dispatch controls to an opted-out session.",
+	};
+	const id = typeof frame.id === "string" ? frame.id : "";
+	if (frame.type === "control_request") return { type: "control_response", id, ok: false, error };
+	if (frame.type === "query_request") return { type: "query_response", id, ok: false, error };
+	return undefined;
+}
+
 /** Both transports must prove the same lifecycle, endpoint and receipt authority.
  * Registration happens after hello is installed, so pin the live owner per request. */
 export function createIdleReleaseHandler(options: {
@@ -8312,8 +8324,13 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 					expectedEpoch: options.masterAttestationEpoch,
 					replay: consumedMasterNonces,
 				}),
-			onFrameAdmission: (_connectionId, frame) =>
-				inputGate.quiescing ? quiescingFrame(frame as Record<string, unknown>) : undefined,
+			onFrameAdmission: (connectionId, frame) => {
+				if (notificationsOptedOut() && isNotificationAdapterConnection(runtime, connectionId)) {
+					const rejected = notificationOptOutFrame(frame as Record<string, unknown>);
+					if (rejected !== undefined) return rejected;
+				}
+				return inputGate.quiescing ? quiescingFrame(frame as Record<string, unknown>) : undefined;
+			},
 			releaseIdle: createIdleReleaseHandler({
 				ctx,
 				sessionId,

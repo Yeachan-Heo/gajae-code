@@ -699,9 +699,17 @@ function Invoke-PreReplaceRecovery {
     try {
         # Stop only: restarting from the old binary could spawn the same
         # opt-out-blind daemon we are retiring before the package replacement.
-        & $existingGjc daemon stop --all --force | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            throw "daemon stop exited $LASTEXITCODE"
+        $stopOutput = (& $existingGjc daemon stop --all --force 2>&1 | Out-String)
+        $stopExit = $LASTEXITCODE
+        if ($stopExit -ne 0) {
+            # Older installed runtimes reject `daemon stop --all` when a provider
+            # is unconfigured, even when no daemon is running. Accept that exact
+            # no-op rejection while failing closed on any real stop error.
+            $lines = @($stopOutput -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 })
+            $unexpected = @($lines | Where-Object { $_ -notmatch 'notifications are not configured' })
+            if ($lines.Count -eq 0 -or $unexpected.Count -gt 0) {
+                throw "daemon stop exited $stopExit`n$stopOutput"
+            }
         }
     } catch {
         throw "Pre-install daemon stop failed for $existingGjc. Existing install was not changed. $($_.Exception.Message)"
