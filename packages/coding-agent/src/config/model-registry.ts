@@ -4136,14 +4136,7 @@ export class ModelRegistry {
 		const combined = this.#mergeCustomModels(withConfigModels, this.#runtimeModelOverlays);
 		const withModelOverrides = this.#applyModelOverrides(combined, this.#modelOverrides);
 		this.#models = this.#finalizeModels(this.#applyRuntimeProviderOverrides(withModelOverrides));
-		this.#modelProfiles = mergeModelProfiles(
-			profiles,
-			filterMaterializedRegistryProfiles(
-				acceptedPresets.profiles,
-				this.#models,
-				new Set(acceptedPresets.dynamicProviders),
-			),
-		);
+		this.#publishModelProfiles(profiles, acceptedPresets);
 		this.#rebuildProviderActivity();
 		this.#invalidateCanonicalIndex();
 		// A write that lands after the read must still trigger the next reload, even when this
@@ -4160,6 +4153,23 @@ export class ModelRegistry {
 		});
 		this.#loadedModelPresetRegistryManifestSha256 = acceptedPresets.manifestSha256;
 		this.#staticModelsLoaded = true;
+	}
+
+	// Builtins, then registry profiles whose models the current catalog materializes, then user definitions.
+	#publishModelProfiles(
+		profiles: ModelsConfig["profiles"],
+		acceptedPresets: AcceptedModelPresetRegistry | undefined = this.#acceptedPresets,
+	): void {
+		this.#modelProfiles = mergeModelProfiles(
+			profiles,
+			acceptedPresets
+				? filterMaterializedRegistryProfiles(
+						acceptedPresets.profiles,
+						this.#models,
+						new Set(acceptedPresets.dynamicProviders),
+					)
+				: undefined,
+		);
 	}
 
 	// Identity of the models.yml content the registry reads; undefined when it cannot vouch for it.
@@ -5208,6 +5218,30 @@ export class ModelRegistry {
 		beforeCommit?.();
 		writeExplicitOwnerOnlyTextSync(path.join(parent, path.basename(configPath)), Bun.YAML.stringify(config, null, 2));
 		this.#modelsConfigFile.invalidate();
+		// A static reload republishes last-known disk rows, even another account's, and drops rows
+		// discovered only in memory. While a scope is restoring saved models, publish only the written
+		// profiles. The next reload compares models.yml against the published content, so a revert
+		// rebuilds even if the mtime comes back unchanged, and rows another writer changed since the
+		// last load rebuild unconditionally. The accepted value tracks the published profiles, so a
+		// staged reload compares a later revert against what is live.
+		if (this.#savedModelRestoreReservations.size > 0) {
+			this.#publishModelProfiles(config.profiles);
+			const { profiles: _previous, ...accepted } = this.#acceptedConfigValue ?? {};
+			this.#acceptedConfigValue = config.profiles ? { ...accepted, profiles: config.profiles } : accepted;
+			this.#acceptedModelsConfigPresent = true;
+			// Key the content just published, not a reread another writer may already have replaced.
+			const written = this.#modelsConfigSource
+				? undefined
+				: modelsConfigContentKey(config, this.#modelsConfigFile.createDefault());
+			if (written && written.rows === this.#lastStaticLoadContent?.rows) {
+				this.#lastStaticLoadContent = written;
+				this.#lastStaticLoadMtime = null;
+				this.#lastStaticLoadMtimeUnverified = true;
+			} else {
+				this.#staticModelsLoaded = false;
+			}
+			return;
+		}
 		this.#reloadStaticModels();
 	}
 	applyConfiguredModelBindings(targetSettings: Settings): void {

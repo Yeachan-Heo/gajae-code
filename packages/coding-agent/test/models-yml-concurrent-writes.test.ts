@@ -308,6 +308,222 @@ describe("concurrent models.yml writers", () => {
 		});
 	});
 
+	it("reloads after a reserved profile write even when models.yml returns to its loaded mtime", async () => {
+		const loaded = Math.floor(Date.now() / 1000) - 60;
+		const original = JSON.stringify({ profiles: { original: profile } });
+		syncFs.writeFileSync(modelsPath, original);
+		syncFs.utimesSync(modelsPath, loaded, loaded);
+		await registry.refreshStatic();
+		expect(registry.getModelProfile("original")).toBeDefined();
+		const release = await registry.reserveSavedModelRestore("restoring-scope");
+		try {
+			await registry.saveCustomModelProfile("reserved", profile);
+			expect(registry.getModelProfile("reserved")?.displayName).toBe("Concurrent");
+		} finally {
+			release();
+		}
+		// Another writer restores the loaded revision, including its mtime.
+		syncFs.writeFileSync(modelsPath, original);
+		syncFs.utimesSync(modelsPath, loaded, loaded);
+		await registry.refreshStatic();
+		expect(registry.getModelProfile("reserved")).toBeUndefined();
+		expect(registry.getModelProfile("original")).toBeDefined();
+	});
+
+	it("an unchanged reload after a reserved profile write keeps the published catalog", async () => {
+		syncFs.writeFileSync(modelsPath, JSON.stringify({}));
+		await registry.refreshStatic();
+		const release = await registry.reserveSavedModelRestore("restoring-scope");
+		try {
+			await registry.saveCustomModelProfile("reserved", profile);
+		} finally {
+			release();
+		}
+		const published = registry.getAll();
+		await registry.refreshStatic();
+		// Rebuilding would drop rows discovered only in memory.
+		expect(registry.getAll()).toBe(published);
+		expect(registry.getModelProfile("reserved")?.displayName).toBe("Concurrent");
+	});
+
+	it("an unchanged reload after a reserved profile write creates models.yml keeps the published catalog", async () => {
+		await registry.refreshStatic();
+		const release = await registry.reserveSavedModelRestore("restoring-scope");
+		try {
+			await registry.saveCustomModelProfile("reserved", profile);
+		} finally {
+			release();
+		}
+		const published = registry.getAll();
+		await registry.refreshStatic();
+		expect(registry.getAll()).toBe(published);
+		expect(registry.getModelProfile("reserved")?.displayName).toBe("Concurrent");
+	});
+
+	it("applies a profile edit an unlocked editor makes right after a reserved profile write", async () => {
+		syncFs.writeFileSync(modelsPath, JSON.stringify({}));
+		await registry.refreshStatic();
+		const invalidate = ConfigFile.prototype.invalidate;
+		let edited = false;
+		const invalidateSpy = spyOn(ConfigFile.prototype, "invalidate").mockImplementation(function (
+			this: ConfigFile<unknown>,
+		) {
+			invalidate.call(this);
+			if (edited || !syncFs.existsSync(modelsPath) || !syncFs.readFileSync(modelsPath, "utf8").includes("reserved"))
+				return;
+			edited = true;
+			// An editor that ignores the models.yml lock replaces only the profiles.
+			syncFs.writeFileSync(modelsPath, JSON.stringify({ profiles: { edited: profile } }));
+		});
+		restore.push(() => invalidateSpy.mockRestore());
+		const release = await registry.reserveSavedModelRestore("restoring-scope");
+		try {
+			await registry.saveCustomModelProfile("reserved", profile);
+		} finally {
+			release();
+		}
+		expect(edited).toBe(true);
+		await registry.refreshStatic();
+		expect(registry.getModelProfile("edited")).toBeDefined();
+		expect(registry.getModelProfile("reserved")).toBeUndefined();
+	});
+
+	it("rebuilds when an editor only reorders case-variant model overrides after a reserved profile write", async () => {
+		const overrides = (order: string[]) =>
+			JSON.stringify({
+				providers: {
+					openai: {
+						modelOverrides: Object.fromEntries(order.map(id => [id, { name: `${id} override` }])),
+					},
+				},
+			});
+		syncFs.writeFileSync(modelsPath, overrides(["GPT-4O", "gpt-4o"]));
+		await registry.refreshStatic();
+		const before = registry.find("openai", "gpt-4o")?.name;
+		const release = await registry.reserveSavedModelRestore("restoring-scope");
+		try {
+			await registry.saveCustomModelProfile("reserved", profile);
+		} finally {
+			release();
+		}
+		const document = YAML.parse(await Bun.file(modelsPath).text()) as { profiles: unknown };
+		const reordered = JSON.parse(overrides(["gpt-4o", "GPT-4O"])) as Record<string, unknown>;
+		syncFs.writeFileSync(modelsPath, JSON.stringify({ ...reordered, profiles: document.profiles }));
+		await registry.refreshStatic();
+		expect(before).toBe("gpt-4o override");
+		expect(registry.find("openai", "gpt-4o")?.name).toBe("GPT-4O override");
+	});
+
+	it("loads and refreshes a models.yml whose extraBody holds a YAML alias cycle", async () => {
+		syncFs.writeFileSync(
+			modelsPath,
+			[
+				"providers:",
+				"  cyclic:",
+				"    baseUrl: https://cyclic.example.test/v1",
+				"    api: openai-completions",
+				"    apiKey: sk-cyclic",
+				"    compat:",
+				"      extraBody: &body",
+				"        self: *body",
+				"    models:",
+				"      - id: cyclic-model",
+				"",
+			].join("\n"),
+		);
+		const cyclic = new ModelRegistry(auth, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		try {
+			await cyclic.refreshStatic();
+			expect(cyclic.find("cyclic", "cyclic-model")).toBeDefined();
+			await cyclic.refreshStatic();
+			expect(cyclic.find("cyclic", "cyclic-model")).toBeDefined();
+		} finally {
+			await cyclic.dispose();
+		}
+	});
+
+	it("rebuilds when models.yml is removed after a reserved profile write", async () => {
+		syncFs.writeFileSync(modelsPath, JSON.stringify({}));
+		await registry.refreshStatic();
+		const release = await registry.reserveSavedModelRestore("restoring-scope");
+		try {
+			await registry.saveCustomModelProfile("reserved", profile);
+		} finally {
+			release();
+		}
+		await fs.rm(modelsPath);
+		await registry.refreshStatic();
+		expect(registry.getModelProfile("reserved")).toBeUndefined();
+	});
+
+	it("rebuilds when another writer changed rows before a reserved profile write", async () => {
+		syncFs.writeFileSync(modelsPath, JSON.stringify({}));
+		await registry.refreshStatic();
+		syncFs.writeFileSync(
+			modelsPath,
+			JSON.stringify({
+				providers: {
+					external: {
+						baseUrl: "https://external.example.test/v1",
+						api: "openai-completions",
+						apiKey: "sk-external",
+						models: [{ id: "external-model" }],
+					},
+				},
+			}),
+		);
+		const release = await registry.reserveSavedModelRestore("restoring-scope");
+		try {
+			await registry.saveCustomModelProfile("reserved", profile);
+		} finally {
+			release();
+		}
+		expect(registry.find("external", "external-model")).toBeUndefined();
+		await registry.refreshStatic();
+		expect(registry.find("external", "external-model")).toBeDefined();
+		expect(registry.getModelProfile("reserved")?.displayName).toBe("Concurrent");
+	});
+
+	it("a staged reload compares against the profiles a reserved write published", async () => {
+		const release = await registry.reserveSavedModelRestore("restoring-scope");
+		try {
+			await registry.saveCustomModelProfile("reserved", profile);
+		} finally {
+			release();
+		}
+		// The reserved write created models.yml, so deleting it is no longer an unchanged snapshot.
+		const missing = await registry.stageModelsConfigReload({ path: modelsPath, text: null, identity: "missing" });
+		expect(missing.diagnostics.errors.map(String)).toEqual(["Error: Cannot delete an accepted models config"]);
+		missing.rollback();
+	});
+
+	it("a staged reload sees a revert of a reserved profile write as a change", async () => {
+		syncFs.writeFileSync(modelsPath, JSON.stringify({}));
+		await registry.refreshStatic();
+		const release = await registry.reserveSavedModelRestore("restoring-scope");
+		try {
+			await registry.saveCustomModelProfile("reserved", profile);
+		} finally {
+			release();
+		}
+		const written = await registry.stageModelsConfigReload({
+			path: modelsPath,
+			text: await Bun.file(modelsPath).text(),
+			identity: "written",
+		});
+		expect(written.changed).toBe(false);
+		written.rollback();
+		const reverted = await registry.stageModelsConfigReload({
+			path: modelsPath,
+			text: JSON.stringify({}),
+			identity: "reverted",
+		});
+		expect(reverted.changed).toBe(true);
+		reverted.commit();
+		reverted.finalize();
+		expect(registry.getModelProfile("reserved")).toBeUndefined();
+	});
+
 	it("reloads a revision another writer commits after a reload read models.yml", async () => {
 		const revision = (name: string, mtime: number) => {
 			syncFs.writeFileSync(modelsPath, JSON.stringify({ profiles: { [name]: profile } }));
