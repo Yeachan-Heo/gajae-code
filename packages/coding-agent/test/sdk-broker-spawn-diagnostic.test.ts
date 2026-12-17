@@ -8,6 +8,25 @@ import {
 	terminalUncertainStartupMessage,
 } from "../src/sdk/broker/lifecycle";
 import { lifecycleKnownSecrets, sanitizeSdkStartupMessage } from "../src/sdk/startup-capability";
+import { CONFINE_LIFECYCLE_HOST_ERROR, SessionManager } from "../src/session/session-manager";
+
+function serializedIdentity(identity: {
+	dev: bigint;
+	ino: bigint;
+	size: number;
+	mtimeMs: number;
+	mtimeNs: bigint;
+	sha256: string;
+}) {
+	return {
+		dev: identity.dev.toString(),
+		ino: identity.ino.toString(),
+		size: identity.size,
+		mtimeMs: identity.mtimeMs,
+		mtimeNs: identity.mtimeNs.toString(),
+		sha256: identity.sha256,
+	};
+}
 
 async function tempRoot(label: string): Promise<string> {
 	return await fs.mkdtemp(path.join(process.env.TMPDIR ?? "/tmp", `gjc-${label}-`));
@@ -298,3 +317,136 @@ test("uncertain cleanup preserves only explicitly marked lifecycle diagnostics",
 	expect(ordinary).not.toContain("/tmp/private-host.ts");
 	expect(marked).toContain("Original launch failure: [lifecycle-diagnostic-v1]");
 });
+
+test("refuses to resume a confined saved session without ever reaching the host spawn", async () => {
+	const root = await tempRoot("spawn-confined-resume");
+	const agentDir = path.join(root, "agent");
+	const cwd = path.join(root, "project");
+	await fs.mkdir(cwd, { recursive: true });
+	const broker = new Broker({ agentDir });
+	let saved: SessionManager | undefined;
+	const resolver = vi.fn(() => {
+		throw new Error("must not spawn a host for a confined resume target");
+	});
+	try {
+		saved = SessionManager.create(cwd, SessionManager.managedDestination(cwd, agentDir), undefined, undefined, true);
+		saved.appendMessage({ role: "user", content: "confined prompt", timestamp: 1 });
+		await saved.ensureOnDisk();
+		await saved.flush();
+		const sessionId = saved.getSessionId();
+		const sessionPath = saved.getSessionFile();
+		if (!sessionPath) throw new Error("Expected a saved session path.");
+		const captured = SessionManager.captureTranscriptStrict(sessionPath);
+		if (captured.kind !== "captured") throw new Error("Expected a captured saved session.");
+		const resumeInput = {
+			cwd,
+			stateRoot: path.join(cwd, ".gjc", "state"),
+			sessionId,
+			sessionPath,
+			sessionIdentity: serializedIdentity(captured.snapshot.identity),
+		};
+		captured.snapshot.close();
+		setLifecycleCommandResolverForTest(broker, resolver);
+		await broker.start();
+		const response = await broker.handleRequest("session.resume", resumeInput, "confined-resume-refusal");
+		expect(response).toEqual({
+			ok: false,
+			error: { code: "confined_host_refused", message: CONFINE_LIFECYCLE_HOST_ERROR },
+		});
+		expect(resolver).not.toHaveBeenCalled();
+	} finally {
+		setLifecycleCommandResolverForTest(broker, undefined);
+		await broker.stop();
+		await saved?.close();
+		await fs.rm(root, { recursive: true, force: true });
+	}
+}, 15_000);
+
+test("refuses to fork a confined saved session without ever reaching the host spawn", async () => {
+	const root = await tempRoot("spawn-confined-fork");
+	const agentDir = path.join(root, "agent");
+	const cwd = path.join(root, "project");
+	await fs.mkdir(cwd, { recursive: true });
+	const broker = new Broker({ agentDir });
+	let saved: SessionManager | undefined;
+	const resolver = vi.fn(() => {
+		throw new Error("must not spawn a host for a confined fork target");
+	});
+	try {
+		saved = SessionManager.create(cwd, SessionManager.managedDestination(cwd, agentDir), undefined, undefined, true);
+		saved.appendMessage({ role: "user", content: "confined prompt", timestamp: 1 });
+		await saved.ensureOnDisk();
+		await saved.flush();
+		const sourceSessionId = saved.getSessionId();
+		const sourceSessionPath = saved.getSessionFile();
+		if (!sourceSessionPath) throw new Error("Expected a saved session path.");
+		const captured = SessionManager.captureTranscriptStrict(sourceSessionPath);
+		if (captured.kind !== "captured") throw new Error("Expected a captured saved session.");
+		const forkInput = {
+			cwd,
+			sourceSessionId,
+			sourceSessionPath,
+			sourceSessionIdentity: serializedIdentity(captured.snapshot.identity),
+		};
+		captured.snapshot.close();
+		setLifecycleCommandResolverForTest(broker, resolver);
+		await broker.start();
+		const response = await broker.handleRequest("session.fork", forkInput, "confined-fork-refusal");
+		expect(response).toEqual({
+			ok: false,
+			error: { code: "confined_host_refused", message: CONFINE_LIFECYCLE_HOST_ERROR },
+		});
+		expect(resolver).not.toHaveBeenCalled();
+	} finally {
+		setLifecycleCommandResolverForTest(broker, undefined);
+		await broker.stop();
+		await saved?.close();
+		await fs.rm(root, { recursive: true, force: true });
+	}
+}, 15_000);
+
+test("still reaches the host spawn point for an unconfined saved session resume", async () => {
+	const root = await tempRoot("spawn-unconfined-resume");
+	const agentDir = path.join(root, "agent");
+	const cwd = path.join(root, "project");
+	await fs.mkdir(cwd, { recursive: true });
+	const broker = new Broker({ agentDir });
+	let saved: SessionManager | undefined;
+	const resolver = vi.fn(() => {
+		throw new Error("synthetic spawn stop");
+	});
+	try {
+		saved = SessionManager.create(cwd, SessionManager.managedDestination(cwd, agentDir));
+		saved.appendMessage({ role: "user", content: "unconfined prompt", timestamp: 1 });
+		await saved.ensureOnDisk();
+		await saved.flush();
+		const sessionId = saved.getSessionId();
+		const sessionPath = saved.getSessionFile();
+		if (!sessionPath) throw new Error("Expected a saved session path.");
+		const captured = SessionManager.captureTranscriptStrict(sessionPath);
+		if (captured.kind !== "captured") throw new Error("Expected a captured saved session.");
+		const resumeInput = {
+			cwd,
+			stateRoot: path.join(cwd, ".gjc", "state"),
+			sessionId,
+			sessionPath,
+			sessionIdentity: serializedIdentity(captured.snapshot.identity),
+		};
+		captured.snapshot.close();
+		setLifecycleCommandResolverForTest(broker, resolver);
+		await broker.start();
+		const response = await broker.handleRequest("session.resume", resumeInput, "unconfined-resume-proceeds");
+		// Reaching the spawn point (and failing there, synthetically) proves the
+		// unconfined target was not refused before the host would have started.
+		expect(response).toEqual({
+			ok: false,
+			error: { code: "spawn_failed", message: "Unable to spawn session: synthetic spawn stop" },
+		});
+		expect(resolver).toHaveBeenCalled();
+	} finally {
+		setLifecycleCommandResolverForTest(broker, undefined);
+		await broker.stop();
+		await saved?.close();
+		await fs.rm(root, { recursive: true, force: true });
+	}
+}, 15_000);

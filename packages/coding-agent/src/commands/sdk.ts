@@ -94,9 +94,15 @@ import {
 } from "../sdk/startup-capability";
 import { runSdkServe, SdkServeError } from "../sdk/transport/serve-cli";
 import { type AgentSession, isSessionDisposalIncompleteError } from "../session/agent-session";
-import { type CapturedSessionTranscriptSnapshot, SessionManager } from "../session/session-manager";
+import {
+	type CapturedSessionTranscriptSnapshot,
+	CONFINE_LIFECYCLE_HOST_ERROR,
+	SessionManager,
+} from "../session/session-manager";
 import { setSessionOwnerSurface } from "../session/session-ownership";
 import { sessionOwnershipModeFor } from "../session/session-ownership-mode";
+
+export { CONFINE_LIFECYCLE_HOST_ERROR };
 
 export async function lifecycleArgs(
 	request: SessionLifecycleLaunchRequest,
@@ -485,15 +491,6 @@ type OwnedMcpConfigDirectory = {
 	snapshot?: NativeDirectoryTreeSnapshot;
 };
 
-/**
- * A session host (the SDK broker's, which also serves `gjc acp`) refuses a confined
- * transcript: it loads the root's project settings and `.env`, which the model can
- * write, and its clients open paths by name outside the sandbox. Confined sessions
- * resume only through `gjc --confine`.
- */
-export const CONFINE_LIFECYCLE_HOST_ERROR =
-	"A confined session cannot be resumed or forked by a session host (SDK or ACP); resume it with `gjc --confine --resume`.";
-
 /** Opens lifecycle-authorized history; prompt edits use the live session.revise path. */
 export async function openLifecycleSessionManager(
 	request: SessionLifecycleLaunchRequest,
@@ -502,6 +499,15 @@ export async function openLifecycleSessionManager(
 ): Promise<{ parsed: ParsedArgs; sessionManager: SessionManager | undefined }> {
 	if ("body" in request && request.body !== undefined)
 		throw new Error("Lifecycle launch body is unsupported; use session.revise for prompt edits.");
+	// Refused here, before lifecycleArgs or Settings.loadForScope read anything the confined
+	// root's project files (`.env`, project settings) could shape: a bounded, read-only peek
+	// at the transcript header is the only cost of catching a confined resume/fork target
+	// this early. The post-open backstop below stays as the authoritative check.
+	if (request.operation === "session.resume" || request.operation === "session.fork") {
+		const transcriptPath = request.operation === "session.resume" ? request.sessionPath : request.sourceSessionPath;
+		if (transcriptPath && SessionManager.inspectTranscriptScope(transcriptPath)?.confined)
+			throw new Error(CONFINE_LIFECYCLE_HOST_ERROR);
+	}
 	const parsed = await lifecycleArgs(request, cwd, agentDir);
 	const lifecycleSettings = await Settings.loadForScope({ cwd, agentDir });
 	// A broker-launched host claims as `sdk-host`, with the mode from the settings it opens under.

@@ -4648,6 +4648,16 @@ const UNCONFINED_TRANSCRIPT_ERROR = "Cannot open an unconfined transcript as a c
 export const CONFINED_SESSION_MOVE_ERROR =
 	"A confined session cannot move to another directory; start a new `gjc --confine` session there instead.";
 
+/**
+ * A session host (the SDK broker's, which also serves `gjc acp`) refuses a confined
+ * transcript: it loads the root's project settings and `.env`, which the model can
+ * write, and its clients open paths by name outside the sandbox. Confined sessions
+ * resume only through `gjc --confine`. Shared by the broker (refuses before spawning a
+ * host) and the host itself (refuses before loading project settings).
+ */
+export const CONFINE_LIFECYCLE_HOST_ERROR =
+	"A confined session cannot be resumed or forked by a session host (SDK or ACP); resume it with `gjc --confine --resume`.";
+
 interface BoundedTranscriptInspection {
 	identity: ResumeSessionIdentity;
 	cwd: string | undefined;

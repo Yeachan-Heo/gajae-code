@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { TempDir } from "@gajae-code/utils";
 import { CONFINE_LIFECYCLE_HOST_ERROR, openLifecycleSessionManager } from "../src/commands/sdk";
+import { Settings } from "../src/config/settings";
 import {
 	Broker,
 	lifecycleTargetForTest,
@@ -713,6 +714,65 @@ describe("SDK lifecycle fork selection", () => {
 			open.mockRestore();
 			fork.mockRestore();
 			fixture.snapshot.close();
+		}
+	});
+
+	it("refuses a confined resume/fork before loading project settings, but still loads them for an unconfined target", async () => {
+		using root = TempDir.createSync("gjc-sdk-confined-settings-");
+		const cwd = path.join(root.path(), "project");
+		const agentDir = path.join(root.path(), "agent");
+		await fs.mkdir(cwd, { recursive: true });
+		await fs.mkdir(path.join(cwd, ".gjc"), { recursive: true });
+		// A project `.env` and `.gjc/settings.json` the host must never parse for a
+		// confined target: Settings.loadForScope is the project-settings reader this
+		// test proves is skipped entirely before the confined refusal.
+		await fs.writeFile(path.join(cwd, ".env"), "GJC_TEST_PROJECT_ENV_PROBE=should-never-load\n");
+		await fs.writeFile(path.join(cwd, ".gjc", "settings.json"), JSON.stringify({ model: { preset: "probe" } }));
+		const confinedFixture = await forkFixture(cwd, true, agentDir);
+		const loadForScope = spyOn(Settings, "loadForScope");
+		try {
+			const confinedForkIdentityRequest = launchRequest(confinedFixture, confinedFixture.selectedId);
+			const confinedResumeRequest: SessionLifecycleLaunchRequest = {
+				operation: "session.resume",
+				sessionId: confinedFixture.snapshot.identity.sessionId,
+				cwd: confinedFixture.cwd,
+				stateRoot: confinedForkIdentityRequest.stateRoot,
+				...deriveLifecycleDeadlines(Date.now(), 4_000),
+				sessionPath: confinedFixture.file,
+				sessionIdentity: confinedForkIdentityRequest.sourceSessionIdentity!,
+			};
+			const parsedConfinedResume = readSessionLifecycleLaunchRequest(JSON.stringify(confinedResumeRequest));
+			await expect(
+				openLifecycleSessionManager(parsedConfinedResume, confinedFixture.cwd, confinedFixture.agentDir),
+			).rejects.toThrow(CONFINE_LIFECYCLE_HOST_ERROR);
+			const confinedForkRequest = launchRequest(confinedFixture, confinedFixture.selectedId);
+			const parsedConfinedFork = readSessionLifecycleLaunchRequest(JSON.stringify(confinedForkRequest));
+			await expect(
+				openLifecycleSessionManager(parsedConfinedFork, confinedFixture.cwd, confinedFixture.agentDir),
+			).rejects.toThrow(CONFINE_LIFECYCLE_HOST_ERROR);
+			expect(loadForScope).not.toHaveBeenCalled();
+
+			// Control: an unconfined target still loads project settings and proceeds.
+			const unconfinedFixture = await forkFixture(cwd);
+			try {
+				const unconfinedForkRequest = launchRequest(unconfinedFixture, unconfinedFixture.selectedId);
+				const parsedUnconfinedFork = readSessionLifecycleLaunchRequest(JSON.stringify(unconfinedForkRequest));
+				const opened = await openLifecycleSessionManager(
+					parsedUnconfinedFork,
+					unconfinedFixture.cwd,
+					unconfinedFixture.agentDir,
+				);
+				try {
+					expect(loadForScope).toHaveBeenCalled();
+				} finally {
+					await opened.sessionManager?.close();
+				}
+			} finally {
+				unconfinedFixture.snapshot.close();
+			}
+		} finally {
+			loadForScope.mockRestore();
+			confinedFixture.snapshot.close();
 		}
 	});
 
