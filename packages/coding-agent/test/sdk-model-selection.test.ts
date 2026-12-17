@@ -573,6 +573,32 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		}
 	});
 
+	test("AUTO discovery skips a previous row bound to a different origin", async () => {
+		const fixture = await seedOwnedDiscoveryFixture("wrong");
+		const registry = fixture.preloadedRegistry!;
+		const auth = registry.authStorage;
+		const scope = "origin-switch";
+		const provider = fixture.provider;
+		try {
+			await auth.set(provider, [
+				{ type: "api_key", key: "previous", origin: "https://previous.invalid" },
+				{ type: "api_key", key: "current", origin: "https://owned-discovery.example.test" },
+			]);
+			auth.setSessionCredentialAuto(provider, scope);
+			expect(await auth.getApiKey(provider, scope, { baseUrl: "https://previous.invalid/v1" })).toBe("previous");
+			auth.setConfigApiKey(provider, "env-fallback", { envSourced: true, owner: registry.getAuthStorageOwner() });
+			const requests: boolean[] = [];
+			using _fetch = hookFetch((_input, init) => {
+				requests.push(new Headers(init?.headers).get("Authorization") === "Bearer current");
+				return Response.json({ data: [{ id: "current-model" }] });
+			});
+			await registry.refreshProvider(provider, "online", scope);
+			expect(requests).toEqual([true]);
+		} finally {
+			await fixture.cleanup();
+		}
+	});
+
 	test("AUTO discovery honors an override after OAuth affinity was established", async () => {
 		const fixture = await seedOwnedDiscoveryFixture("wrong");
 		const registry = fixture.preloadedRegistry!;

@@ -8684,18 +8684,14 @@ export class ModelRegistry {
 		} catch {
 			return undefined;
 		}
-		// A pool peek ignores AUTO affinity. Runtime and literal keys win over
-		// stored rows; an environment override yields only to a stored API key.
-		const credentialRowId =
-			options.credentialRowId ??
-			(this.authStorage.hasSessionCredentialAuto(provider, options.credentialSessionId) &&
-			!this.authStorage.hasRuntimeApiKey(provider) &&
-			(!this.authStorage.hasConfigApiKey(provider, this.#authStorageConfigOwner) ||
-				(!this.authStorage.hasLiteralConfigApiKey(provider, this.#authStorageConfigOwner) &&
-					this.authStorage.getSessionCredentialType(provider, options.credentialSessionId) === "api_key"))
-				? this.authStorage.getSessionCredentialRowId(provider, options.credentialSessionId)
-				: undefined);
-		if (options.refreshOAuth && this.authStorage.hasOAuth(provider)) {
+		// A pool peek ignores AUTO affinity. Resolve in the session scope so normal
+		// override precedence and origin checks apply without pinning a previous row.
+		const credentialRowId = options.credentialRowId;
+		if (
+			options.refreshOAuth &&
+			(this.authStorage.hasOAuth(provider) ||
+				this.authStorage.hasSessionCredentialAuto(provider, options.credentialSessionId))
+		) {
 			return this.authStorage.getApiKey(provider, options.credentialSessionId, {
 				baseUrl: options.baseUrl,
 				owner: this.#authStorageConfigOwner,
