@@ -409,6 +409,30 @@ const { session } = await createAgentSession({
 });
 ```
 
+### Restoring a dynamically discovered model
+
+When you inject `modelRegistry`, the SDK does not refresh it for saved models by default.
+If you own a dedicated registry for the session, pass `refreshSavedModelProviders: true`
+to allow discovery for missing provider-qualified entries in the saved default chain
+(or its scalar equivalent). Discovery uses the session's credential scope after pin
+replay and the normal `online-if-uncached` policy. It may contact a provider and
+mutate that registry; it does not transfer disposal ownership or enable general
+background refresh. With a pinned or AUTO account, the SDK first resolves that account in
+the session scope, then waits for registry refreshes already in flight and discards
+unverified dynamic entries for the saved provider before the lookup; matching disk cache
+entries remain usable. From that cleanup until the saved model is selected, `refresh()` and
+`refreshProvider()` calls for other credential contexts on the same registry wait before
+queueing. Only online provider discovery for the session's own scope proceeds. Full,
+static and offline reloads wait because they can reuse another account's last-known rows.
+The last release, including on startup failure, applies deferred `setScopedSettings()`
+swaps and queues accepted preset updates before admitting waiting refreshes. Outside
+that window settings swaps remain synchronous and preset updates use the normal catalog
+queue. Late recovery after startup extensions repeats validation and refreshes displaced
+provider catalogs.
+Concurrent opt-in resumes for different scopes take turns.
+Explicit model choices, `useCurrentDefault`, and credential selectors without a provider
+skip this lookup. Qualify the credential selector to discover models through that account.
+
 ### Selection order when `model` is omitted
 
 When no explicit `model`/`modelPattern` is provided:
