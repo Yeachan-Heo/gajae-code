@@ -165,6 +165,34 @@ rm --no-preserve-root -rf /
 		expect(checkRecursiveDeletion(command, options).block).toBe(true);
 	});
 
+	it("accounts for heredoc bodies when matching command substitutions", () => {
+		const protectedCommands = [
+			`printf '%s\\n' "$(cat <<'EOF'
+)
+EOF
+rm --no-preserve-root -rf /
+)"`,
+			`printf '%s\\n' "$(cat <<'EOF'
+)
+EOF
+rm -rf "$HOME"
+)"`,
+		];
+		for (const command of protectedCommands) {
+			expect(checkRecursiveDeletion(command, options).block).toBe(true);
+		}
+		const safeCommand = `printf '%s\\n' "$(cat <<'EOF'
+)
+EOF
+rm -rf /tmp/build-output
+)"`;
+		expect(checkRecursiveDeletion(safeCommand, options).block).toBe(false);
+		const truncated = `printf '%s\\n' "$(cat <<'EOF'
+)
+`;
+		expect(checkRecursiveDeletion(truncated, options).block).toBe(true);
+	});
+
 	it("fails closed at the nesting depth limit for escaped nested shell commands", () => {
 		let command = "r\\m -rf --no-preserve-root /";
 		for (let level = 0; level < 10; level += 1) {

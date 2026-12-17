@@ -593,6 +593,33 @@ describe("recursive deletion preflight (parser only)", () => {
 		expect(checkRecursiveDeletion("rm -rf /tmp/build-output", windows).block).toBe(true);
 	});
 
+	it("derives the Brush-selected runtime mapping when the shell POSIX root is unavailable", () => {
+		const windows = {
+			platform: "win32" as const,
+			shell: "C:\\Windows\\System32\\bash.exe",
+			home: "C:/Users/Alice",
+			cwd: "C:/work",
+			sessionRoot: "C:/work/repo",
+			env: { HOME: "C:/Users/Alice", PATH: "C:\\Program Files\\Git\\usr\\bin" },
+		};
+		expect(checkRecursiveDeletion("rm -rf /tmp/build-output", windows).block).toBe(false);
+		expect(checkRecursiveDeletion("rm -rf /workspace", windows).block).toBe(true);
+		const mounted = {
+			...windows,
+			posixMounts: parseWindowsPosixMounts(["C:/work/repo /workspace ntfs binary 0 0"]),
+		};
+		expect(checkRecursiveDeletion("rm -rf /workspace", mounted).block).toBe(true);
+		expect(checkRecursiveDeletion("find /workspace -delete", mounted).block).toBe(true);
+		// A runtime whose mount mapping cannot be established fails closed even with a mount table.
+		expect(
+			checkRecursiveDeletion("rm -rf /workspace", {
+				...windows,
+				env: { HOME: "C:/Users/Alice", PATH: "C:\\Windows\\System32" },
+				posixMounts: mounted.posixMounts,
+			}).block,
+		).toBe(true);
+	});
+
 	it("applies Cygwin direct mounts before drive-prefix shorthand", () => {
 		const shell = "C:\\cygwin64\\bin\\bash.exe";
 		const directMounts = parseWindowsPosixMounts([
