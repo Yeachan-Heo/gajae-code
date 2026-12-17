@@ -16,7 +16,9 @@ import {
 	inheritedContextFrame,
 	isInheritedContext,
 	isInheritedLaunchBinding,
+	openRuntimeAuth,
 	scopedSeedAbortInput,
+	sealRuntimeAuth,
 } from "../src/sdk/inherited-context";
 import { AgentSession } from "../src/session/agent-session";
 import { convertToLlm } from "../src/session/messages";
@@ -203,6 +205,24 @@ describe("private inherited context", () => {
 		expect(child.installed).toBe(true);
 	});
 
+	it("authenticates nested lineage and client-only capability metadata", () => {
+		const lineage: InheritedContext = {
+			...context,
+			rootSessionId: "root-session-lineage",
+			depth: 1,
+			clientOnlyCapabilities: ["permission", "fs.readTextFile"],
+		};
+		expect(isInheritedContext(lineage)).toBe(true);
+		const child = gate();
+		const frame = inheritedContextFrame(key, binding, lineage);
+		expect(child.install({ ...frame, context: { ...lineage, depth: 2 } })).toBe(false);
+		expect(child.install(inheritedContextFrame(key, binding, lineage))).toBe(true);
+		const installed = child.context;
+		expect(installed?.rootSessionId).toBe("root-session-lineage");
+		expect(installed?.depth).toBe(1);
+		expect(installed?.clientOnlyCapabilities).toEqual(["permission", "fs.readTextFile"]);
+	});
+
 	it("a missing installation expires closed and cannot be revived by a delayed valid frame", async () => {
 		const child = gate();
 		expect(await child.awaitInstallation(0)).toBe(false);
@@ -307,6 +327,48 @@ describe("private inherited context", () => {
 			).rejects.toThrow("without runtime selectors");
 		} finally {
 			auth.close();
+			if (previous === undefined) delete process.env.OPENAI_API_KEY;
+			else process.env.OPENAI_API_KEY = previous;
+		}
+	});
+
+	it("sealed runtime credential handoff authenticates a child only after exact frame installation", async () => {
+		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-inherited-runtime-auth-"));
+		const parent = await AuthStorage.create(path.join(root, "parent.db"));
+		const childAuth = await AuthStorage.create(path.join(root, "child.db"));
+		const previous = process.env.OPENAI_API_KEY;
+		try {
+			process.env.OPENAI_API_KEY = "broker-ambient-secret";
+			parent.setRuntimeApiKey("openai", "runtime-secret-do-not-echo");
+			const handoff = parent.exportRuntimeCredentialHandoff("openai");
+			expect(handoff).toEqual({ kind: "api_key", provider: "openai", apiKey: "runtime-secret-do-not-echo" });
+			const sealed = sealRuntimeAuth(key, handoff!);
+			expect(openRuntimeAuth(key, sealed)).toEqual(handoff);
+			expect(openRuntimeAuth("c".repeat(64), sealed)).toBeUndefined();
+			const runtimeContext: InheritedContext = {
+				...context,
+				agentDir: root,
+				auth: "runtime",
+				runtimeAuth: sealed,
+			};
+			expect(isInheritedContext(runtimeContext)).toBe(true);
+			expect(JSON.stringify(runtimeContext)).not.toContain("runtime-secret-do-not-echo");
+			const child = new InheritedContextGate(key, { ...binding, enableMcpAutoload: true }, root, context.modelId);
+			child.bindCredentialStore("persisted-store");
+			const installed = Promise.withResolvers<unknown>();
+			child.onInstall((_context, runtimeAuth) => installed.resolve(runtimeAuth));
+			expect(child.install(inheritedContextFrame(key, binding, runtimeContext))).toBe(true);
+			expect(await installed.promise).toEqual(handoff);
+
+			childAuth.requirePersistedCredentials("openai");
+			childAuth.setRuntimeApiKey("openai", "runtime-secret-do-not-echo");
+			await expect(childAuth.getApiKey("openai")).rejects.toThrow("persisted auth login");
+			childAuth.allowInheritedRuntimeAuth("openai");
+			expect(await childAuth.getApiKey("openai")).toBe("runtime-secret-do-not-echo");
+			await expect(childAuth.peekApiKey("openai")).resolves.toBe("runtime-secret-do-not-echo");
+		} finally {
+			parent.close();
+			childAuth.close();
 			if (previous === undefined) delete process.env.OPENAI_API_KEY;
 			else process.env.OPENAI_API_KEY = previous;
 		}

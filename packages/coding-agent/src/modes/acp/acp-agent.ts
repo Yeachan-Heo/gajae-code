@@ -7307,7 +7307,11 @@ export class AcpAgent implements AcpAgentHandlers {
 		mcpServers: SessionLifecycleMcpServer[],
 	): Promise<unknown> {
 		try {
-			return await (await this.#brokerAdapter()).lifecycle(operation, input, idempotencyKey);
+			return await (await this.#brokerAdapter()).lifecycle(
+				operation,
+				{ ...input, parentSurface: "acp" },
+				idempotencyKey,
+			);
 		} catch (error) {
 			throw acpMcpLaunchFailure(error, mcpServers);
 		}

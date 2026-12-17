@@ -7,6 +7,7 @@ import { canonicalJson } from "./canonical-json";
 
 /** Nested hosted enrollment is disabled; the enrolled top-level parent is the root. */
 export const HOSTED_CHILDREN_PER_ROOT = 4;
+export const HOSTED_CHILDREN_MAX_DEPTH = 2;
 
 export type SpawnClaimV2 = {
 	version: 2;
@@ -208,6 +209,7 @@ export type SpawnClaimDecision =
 	| { kind: "terminal_uncertain"; claim: SpawnClaimV2 }
 	| { kind: "idempotency_conflict"; claim: SpawnClaimV2 }
 	| { kind: "capacity"; cap: number }
+	| { kind: "depth"; maxDepth: number }
 	| { kind: "managed_key_conflict" };
 
 type StoredClaim = {
@@ -931,10 +933,14 @@ export class SpawnAuthorityStore {
 		bindingMac: string | undefined,
 		requestBindingMac = bindingMac,
 		parentRootSessionId?: string,
+		parentDepth = 0,
 	): Promise<SpawnClaimDecision> {
 		if (
 			!isOpaque(lifecycleIdentity) ||
 			(parentRootSessionId !== undefined && !isOpaque(parentRootSessionId)) ||
+			!Number.isInteger(parentDepth) ||
+			parentDepth < 0 ||
+			parentDepth > 64 ||
 			(bindingMac !== undefined && !/^[0-9a-f]{64}$/i.test(bindingMac)) ||
 			requestBindingMac === undefined ||
 			!/^[0-9a-f]{64}$/i.test(requestBindingMac)
@@ -946,6 +952,8 @@ export class SpawnAuthorityStore {
 			if (!current) {
 				if (bindingMac === undefined) throw new Error("A canonical spawn binding is required for a new claim.");
 				if (parentRootSessionId !== undefined) {
+					if (parentDepth >= HOSTED_CHILDREN_MAX_DEPTH)
+						return { kind: "depth", maxDepth: HOSTED_CHILDREN_MAX_DEPTH };
 					let occupied = 0;
 					for (const claim of this.#latest.values()) {
 						const authority = this.#authorities.get(claim.lifecycleIdentity);

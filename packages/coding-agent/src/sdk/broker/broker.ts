@@ -2656,6 +2656,10 @@ export class Broker {
 	): Promise<BrokerResponse> {
 		const key = await getBrokerIdentityKey(this.settings.agentDir);
 		admission.parent?.lease.assertCurrent(admission.parent.connection);
+		const parentRootSessionId = admission.parent
+			? (admission.parent.context.rootSessionId ?? admission.parent.lease.host.ownerSessionId)
+			: undefined;
+		const parentDepth = admission.parent ? (admission.parent.context.depth ?? 0) : 0;
 		const authority = this.#spawnAuthority;
 		if (!authority) return error("unavailable", "spawn authority is unavailable");
 		const requestBindingMac = spawnBindingMac(
@@ -2698,7 +2702,8 @@ export class Broker {
 				lifecycleIdentity,
 				existingBindingMac,
 				existingBindingMac ?? requestBindingMac,
-				admission.parent ? admission.ownerSessionId : undefined,
+				parentRootSessionId,
+				parentDepth,
 			);
 			if (decision.kind === "owner") {
 				setOwner(true);
@@ -2722,7 +2727,8 @@ export class Broker {
 					lifecycleIdentity,
 					undefined,
 					requestBindingMac,
-					admission.parent ? admission.ownerSessionId : undefined,
+					parentRootSessionId,
+					parentDepth,
 				);
 				if (decision.kind === "owner") {
 					setOwner(true);
@@ -2739,7 +2745,8 @@ export class Broker {
 					lifecycleIdentity,
 					bindingMac,
 					requestBindingMac,
-					admission.parent ? admission.ownerSessionId : undefined,
+					parentRootSessionId,
+					parentDepth,
 				);
 			}
 		}
@@ -2748,6 +2755,11 @@ export class Broker {
 			return error(
 				"capacity",
 				`Hosted child cap ${decision.cap} reached for this root. Close an existing child and wait for confirmed host release to free a slot; finishing its turn does not free a slot.`,
+			);
+		if (decision.kind === "depth")
+			return error(
+				"capacity",
+				`Hosted child depth limit ${decision.maxDepth} reached for this root. Nested children inherit the root ownership and concurrency budget.`,
 			);
 		if (decision.kind === "managed_key_conflict")
 			return error("idempotency_conflict", "idempotency key is reserved by a managed task.dag attempt");
@@ -3434,7 +3446,10 @@ export class Broker {
 							version: SPAWN_RELATION_VERSION,
 							relationId: spawnRelationId(lifecycleIdentity),
 							parentSessionId: admission.parent.lease.host.ownerSessionId,
-							rootSessionId: current.parentRootSessionId ?? admission.parent.lease.host.ownerSessionId,
+							rootSessionId:
+								current.parentRootSessionId ??
+								admission.parent.context.rootSessionId ??
+								admission.parent.lease.host.ownerSessionId,
 							childSessionId: childId,
 							...(admission.label === undefined ? {} : { label: admission.label }),
 							...(admission.spawningToolCallId === undefined
@@ -3864,10 +3879,15 @@ export class Broker {
 					const { lease, connection, context } = admission.parent;
 					contextInstallationPending = true;
 					lease.assertCurrent(connection);
+					const childContext = {
+						...context,
+						rootSessionId: context.rootSessionId ?? lease.host.ownerSessionId,
+						depth: (context.depth ?? 0) + 1,
+					};
 					const frame = inheritedContextFrame(
 						await getSecureLocalAuthority(this.settings.agentDir),
 						{ childId: prep.childId, leaseId: lease.id, grantEpoch: lease.epoch },
-						context,
+						childContext,
 					);
 					lease.assertCurrent(connection);
 					const installed = await this.#spawnChildExchange({
