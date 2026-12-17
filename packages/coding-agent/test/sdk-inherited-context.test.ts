@@ -311,4 +311,28 @@ describe("private inherited context", () => {
 			else process.env.OPENAI_API_KEY = previous;
 		}
 	});
+
+	it("persisted-only auth rejects stored API keys that are bare environment-name references", async () => {
+		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-inherited-auth-env-"));
+		const auth = await AuthStorage.create(path.join(root, "agent.db"));
+		const previousTerm = process.env.TERM;
+		try {
+			process.env.TERM = "xterm-256color";
+			auth.requirePersistedCredentials("openai");
+			await auth.set("openai", { type: "api_key", key: "TERM" });
+			let failure: unknown;
+			try {
+				await auth.getApiKey("openai");
+			} catch (error) {
+				failure = error;
+			}
+			expect(String(failure)).toContain("persisted auth login");
+			expect(String(failure)).not.toContain("xterm-256color");
+			await expect(auth.peekApiKey("openai")).rejects.toThrow("persisted auth login");
+		} finally {
+			auth.close();
+			if (previousTerm === undefined) delete process.env.TERM;
+			else process.env.TERM = previousTerm;
+		}
+	});
 });

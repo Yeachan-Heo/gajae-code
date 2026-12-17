@@ -259,6 +259,7 @@ export function resolveAcpStartupOptions(
 	parsed: Pick<
 		Args,
 		| "allowHome"
+		| "allowPersistedChildren"
 		| "apiKey"
 		| "appendSystemPrompt"
 		| "credential"
@@ -301,6 +302,7 @@ export function resolveAcpStartupOptions(
 ): AcpStartupOptions {
 	const unsupported = [
 		...(parsed.allowHome ? ["--allow-home"] : []),
+		...(parsed.allowPersistedChildren ? ["--allow-persisted-children"] : []),
 		...(parsed.default ? ["--default"] : []),
 		...(parsed.apiKey ? ["--api-key"] : []),
 		...(parsed.appendSystemPrompt ? ["--append-system-prompt"] : []),

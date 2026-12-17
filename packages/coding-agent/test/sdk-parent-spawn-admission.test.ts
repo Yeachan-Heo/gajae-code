@@ -1362,8 +1362,13 @@ describe("connection-owned parent spawn admission", () => {
 			ProgramFiles: "D:\\Applications",
 			"ProgramFiles(x86)": "D:\\Applications (x86)",
 		};
+		const profileSelectors = {
+			USERPROFILE: "C:\\Users\\Hosted Child",
+			HOMEPATH: "\\Users\\Hosted Child",
+		};
 		const ambient = {
 			...installPaths,
+			...profileSelectors,
 			GJC_PARENT_ADMISSION_DUMMY_CREDENTIAL: "broker-ambient-secret",
 			GJC_NOTIFY: "off",
 			GJC_NOTIFICATIONS: "1",
@@ -1377,6 +1382,7 @@ describe("connection-owned parent spawn admission", () => {
 			await f.spawn();
 			expect(f.environment).toMatchObject({
 				...installPaths,
+				...profileSelectors,
 				GJC_NOTIFY: "off",
 				GJC_NOTIFICATIONS: "0",
 				GJC_SPAWNED_BY_SESSION: "parent-session",
