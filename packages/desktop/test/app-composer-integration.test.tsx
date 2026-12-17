@@ -370,6 +370,52 @@ async function waitStoredDisposition(page: Page, id: string, disposition: Deskto
 		return entry?.disposition === disposition;
 	}, {}, id, disposition);
 }
+async function waitStoredDraft(page: Page, sessionId: string, text: string, attachments?: number) {
+	await page.waitForFunction(async (sessionId: string, text: string, attachments: number | null) => {
+		const db = await new Promise<IDBDatabase>((resolve, reject) => {
+			const request = indexedDB.open("gjc.desktop.delivery-recovery", 2);
+			request.onsuccess = () => resolve(request.result);
+			request.onerror = () => reject(request.error);
+		});
+		const draft = await new Promise<{ text: string; attachments: unknown[] } | undefined>((resolve, reject) => {
+			const request = db.transaction("drafts").objectStore("drafts").get(sessionId);
+			request.onsuccess = () => resolve(request.result);
+			request.onerror = () => reject(request.error);
+		});
+		db.close();
+		return draft?.text === text && (attachments === null || draft.attachments.length === attachments);
+	}, {}, sessionId, text, attachments ?? null);
+}
+async function waitLocalDraft(page: Page, sessionId: string, text: string) {
+	await page.waitForFunction((sessionId: string, text: string) => JSON.parse(localStorage.getItem("gjc.desktop.composer-drafts") || "{}")[sessionId]?.text === text, {}, sessionId, text);
+}
+/** The window closes before IndexedDB commits: every later draft write in this page is aborted after its puts. */
+async function interruptDraftSaves(page: Page, afterHandoff = false) {
+	await page.evaluate((afterHandoff: boolean) => {
+		const transaction = IDBDatabase.prototype.transaction;
+		IDBDatabase.prototype.transaction = function (storeNames, mode, options) {
+			const tx: IDBTransaction = Reflect.apply(transaction, this, [storeNames, mode, options]);
+			const names = typeof storeNames === "string" ? [storeNames] : [...storeNames];
+			if (names.includes("drafts") && mode === "readwrite") {
+				if (afterHandoff) {
+					if (names.includes("deliveries")) afterHandoff = false;
+				} else {
+					tx.addEventListener("abort", () => { document.body.dataset.draftAborted = "true"; });
+					queueMicrotask(() => tx.abort());
+				}
+			}
+			return tx;
+		};
+	}, afterHandoff);
+}
+async function setComposerText(page: Page, text: string) {
+	await page.evaluate((text: string) => {
+		const textarea = document.querySelector(".composer textarea") as HTMLTextAreaElement;
+		Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(textarea, text);
+		textarea.dispatchEvent(new Event("input", { bubbles: true }));
+	}, text);
+}
+const composerText = (page: Page) => page.$eval(".composer textarea", (el: HTMLTextAreaElement) => el.value);
 
 // Each copy scenario owns its fresh page and clipboard; no module/global clipboard mock.
 async function installResponseClipboard(page: Page): Promise<void> {
@@ -3979,6 +4025,101 @@ suite("mounted composer delivery recovery", () => {
 			await page.reload(); await select(page);
 			await page.waitForFunction(() => (document.querySelector(".composer textarea") as HTMLTextAreaElement).value === "bootstrap payload");
 			expect(await page.$$(".attachment-ready")).toHaveLength(1);
+		} finally { await closeFixture(context, page); }
+	}, 30000);
+
+	test("an edit whose IndexedDB save was cut short wins over the older durable draft at restart, including a clear", async () => {
+		const { context, page } = await fixture();
+		try {
+			await select(page); await attach(page);
+			await page.type(".composer textarea", "first draft");
+			await waitStoredDraft(page, "a", "first draft", 1);
+			await interruptDraftSaves(page);
+			await setComposerText(page, "second draft");
+			await waitLocalDraft(page, "a", "second draft");
+			await page.waitForSelector('body[data-draft-aborted="true"]');
+			await waitStoredDraft(page, "a", "first draft", 1);
+			await page.reload(); await select(page);
+			expect(await composerText(page)).toBe("second draft");
+			// Attachments live only in IndexedDB and are kept; the stores converge on the newer text.
+			expect(await page.$$(".attachment-ready")).toHaveLength(1);
+			await waitStoredDraft(page, "a", "second draft", 1);
+			// Clearing the composer is an edit like any other: the older durable text does not come back.
+			await interruptDraftSaves(page);
+			await setComposerText(page, "");
+			await waitLocalDraft(page, "a", "");
+			await page.waitForSelector('body[data-draft-aborted="true"]');
+			await waitStoredDraft(page, "a", "second draft", 1);
+			await page.reload(); await select(page);
+			expect(await composerText(page)).toBe("");
+			await waitStoredDraft(page, "a", "", 1);
+		} finally { await closeFixture(context, page); }
+	}, 30000);
+
+	test("a prepared delivery already restored before a storage failure does not duplicate a later edit on restart", async () => {
+		const { context, page } = await fixture();
+		try {
+			await select(page); await attach(page);
+			await page.type(".composer textarea", "unsent");
+			await waitStoredDraft(page, "a", "unsent", 1);
+			await interruptDraftSaves(page, true);
+			await page.click('.composer button[type="submit"]');
+			await page.waitForFunction(() => document.body.textContent?.includes("Retry recovery"));
+			await setComposerText(page, "unsent plus edit");
+			await waitLocalDraft(page, "a", "unsent plus edit");
+			await waitStoredDraft(page, "a", "", 0);
+			await page.reload(); await select(page);
+			await page.waitForFunction(() => !(document.querySelector('.composer button[type="submit"]') as HTMLButtonElement).disabled);
+			expect(await composerText(page)).toBe("unsent plus edit");
+			expect(await page.$$(".attachment-ready")).toHaveLength(1);
+			await waitStoredDraft(page, "a", "unsent plus edit", 1);
+			expect((await page.evaluate(() => window.fixture.requests())).filter(r => r.method === "prompt")).toHaveLength(0);
+		} finally { await closeFixture(context, page); }
+	}, 30000);
+
+	test("a send committed with its delivery marker is not resurrected by the localStorage copy from before it", async () => {
+		const { context, page } = await fixture();
+		try {
+			await select(page);
+			await page.type(".composer textarea", "sent payload");
+			await waitLocalDraft(page, "a", "sent payload");
+			const beforeSend = await page.evaluate(() => localStorage.getItem("gjc.desktop.composer-drafts"));
+			const request = await send(page, "");
+			await waitStoredDraft(page, "a", "");
+			await receipt(page, request, "completed");
+			await page.waitForFunction((id: string) => window.fixture.requests().some(r => r.method === "delivery.ack" && r.params.deliveryId === id), {}, request.id);
+			// The window closed before the clear reached localStorage.
+			await page.evaluate((stale: string | null) => localStorage.setItem("gjc.desktop.composer-drafts", stale ?? "{}"), beforeSend);
+			await page.reload(); await select(page);
+			expect(await composerText(page)).toBe("");
+			await waitLocalDraft(page, "a", "");
+			expect((await page.evaluate(() => window.fixture.requests())).filter(r => r.method === "prompt")).toHaveLength(1);
+		} finally { await closeFixture(context, page); }
+	}, 30000);
+
+	test("a refused send restored atomically is kept once over the stale cleared localStorage copy", async () => {
+		const { context, page } = await fixture();
+		try {
+			await select(page); await attach(page); const request = await send(page, "refused payload");
+			await waitStoredDraft(page, "a", "", 0);
+			await waitLocalDraft(page, "a", "");
+			const cleared = await page.evaluate(() => localStorage.getItem("gjc.desktop.composer-drafts"));
+			await page.evaluate((id: string) => window.fixture.response(id, false, "invalid request", "refused"), request.id);
+			await page.waitForFunction(() => (document.querySelector(".composer textarea") as HTMLTextAreaElement).value === "refused payload");
+			await waitStoredDraft(page, "a", "refused payload", 1);
+			await page.waitForFunction((id: string) => window.fixture.requests().some(r => r.method === "delivery.ack" && r.params.deliveryId === id), {}, request.id);
+			// The window closed before the restored text reached localStorage.
+			await page.evaluate((stale: string | null) => localStorage.setItem("gjc.desktop.composer-drafts", stale ?? "{}"), cleared);
+			await page.reload(); await select(page);
+			expect(await composerText(page)).toBe("refused payload");
+			expect(await page.$$(".attachment-ready")).toHaveLength(1);
+			// A newer edit after the restore, cut short in IndexedDB, still wins over the restored text.
+			await interruptDraftSaves(page);
+			await page.type(".composer textarea", " edited");
+			await waitLocalDraft(page, "a", "refused payload edited");
+			await page.reload(); await select(page);
+			expect(await composerText(page)).toBe("refused payload edited");
+			expect((await page.evaluate(() => window.fixture.requests())).filter(r => r.method === "prompt")).toHaveLength(1);
 		} finally { await closeFixture(context, page); }
 	}, 30000);
 

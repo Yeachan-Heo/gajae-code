@@ -31,6 +31,61 @@ export const restoreDraftInOrder = (current: string, submitted: string, earlier:
 	return [current.slice(0, end), submitted, current.slice(end + 2)].filter(Boolean).join("\n\n");
 };
 
+let lastDraftRevision = 0;
+/**
+ * Orders every saved version of a draft's text. The text is written to localStorage synchronously
+ * and to IndexedDB (with its attachments, and atomically with a delivery marker on send or restore)
+ * a moment later, so either copy can be the newer one after the window closes mid-write. Both carry
+ * the revision of the text they hold, and startup keeps the higher one. Strictly increasing within a
+ * run and seeded from stored revisions, so a new edit always outranks anything already saved.
+ */
+export function nextDraftRevision(): number {
+	lastDraftRevision = Math.max(Date.now(), lastDraftRevision + 1);
+	return lastDraftRevision;
+}
+export function observeDraftRevision(revision: number): void {
+	lastDraftRevision = Math.max(lastDraftRevision, revision);
+}
+
+export const LOCAL_DRAFTS_KEY = "gjc.desktop.composer-drafts";
+
+/**
+ * Reads the localStorage copy of every composer text. Entries saved before revisions existed (a bare
+ * string) rank 0, below any revisioned IndexedDB copy, so they never replace it.
+ */
+export function readLocalDrafts(raw: string | null): {
+	texts: Record<string, string>;
+	revisions: Record<string, number>;
+	repairs: Map<string, string>;
+} {
+	const texts: Record<string, string> = {};
+	const revisions: Record<string, number> = {};
+	const repairs = new Map<string, string>();
+	const stored: unknown = JSON.parse(raw || "{}");
+	if (!stored || typeof stored !== "object" || Array.isArray(stored)) return { texts, revisions, repairs };
+	for (const [sessionId, value] of Object.entries(stored)) {
+		if (typeof value === "string") {
+			texts[sessionId] = value;
+			revisions[sessionId] = 0;
+		} else if (
+			value &&
+			typeof value === "object" &&
+			"text" in value &&
+			"revision" in value &&
+			typeof value.text === "string" &&
+			typeof value.revision === "number" &&
+			Number.isFinite(value.revision)
+		) {
+			texts[sessionId] = value.text;
+			revisions[sessionId] = value.revision;
+			observeDraftRevision(value.revision);
+			if ("repairedDeliveryId" in value && typeof value.repairedDeliveryId === "string")
+				repairs.set(sessionId, value.repairedDeliveryId);
+		}
+	}
+	return { texts, revisions, repairs };
+}
+
 /** Re-add only the attachments that were sent and are no longer selected. */
 export const restoreAttachments = (current: DesktopAttachmentDraft[], submitted: DesktopAttachmentDraft[]) => {
 	const present = new Set(current.map(draft => draft.id));

@@ -61,6 +61,10 @@ export function recoveriesDroppedWithConversation(
 export interface DurableDraft {
 	sessionId: string;
 	text: string;
+	/** The text's `nextDraftRevision`; startup keeps whichever stored copy of the text is newer. */
+	revision: number;
+	/** A prepared delivery already returned to this draft, even if its repair transaction failed. */
+	repairedDeliveryId?: string;
 	attachments: DesktopAttachmentDraft[];
 }
 
@@ -135,7 +139,13 @@ export async function loadDrafts(): Promise<DurableDraft[]> {
 	const db = await openDatabase();
 	const tx = db.transaction("drafts", "readonly");
 	const result = tx.objectStore("drafts").getAll();
-	return transactionResult(tx, () => result.result);
+	// Records saved before revisions existed rank below any revisioned localStorage copy.
+	return transactionResult(tx, () =>
+		(result.result as Array<Omit<DurableDraft, "revision"> & { revision?: unknown }>).map(draft => ({
+			...draft,
+			revision: typeof draft.revision === "number" && Number.isFinite(draft.revision) ? draft.revision : 0,
+		})),
+	);
 }
 
 export async function saveDrafts(drafts: DurableDraft[]): Promise<void> {

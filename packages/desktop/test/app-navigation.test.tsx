@@ -586,7 +586,7 @@ suite("mounted desktop navigation", () => {
 				}
 				const expected = outcome === "newer-child" ? "newer child draft" : outcome === "emptied-child" ? "" : selectedText;
 				if (outcome !== "cancelled") {
-					await page.waitForFunction(expected => JSON.parse(localStorage.getItem("gjc.desktop.composer-drafts") || "{}")["fork-child"] === expected, {}, expected);
+					await page.waitForFunction(expected => JSON.parse(localStorage.getItem("gjc.desktop.composer-drafts") || "{}")["fork-child"]?.text === expected, {}, expected);
 					await page.waitForFunction(async expected => {
 						const opened = Promise.withResolvers<IDBDatabase>();
 						const open = indexedDB.open("gjc.desktop.delivery-recovery", 2);
@@ -602,7 +602,7 @@ suite("mounted desktop navigation", () => {
 						} finally { db.close(); }
 					}, {}, expected);
 				}
-				expect(await page.evaluate(() => JSON.parse(localStorage.getItem("gjc.desktop.composer-drafts") || "{}").old)).toBe("unrelated parent draft");
+				expect(await page.evaluate(() => JSON.parse(localStorage.getItem("gjc.desktop.composer-drafts") || "{}").old?.text)).toBe("unrelated parent draft");
 				if (outcome === "navigated") {
 					expect(await page.$('.session-select[title="Newest conversation · Done"][aria-current="page"]')).not.toBeNull();
 					expect(await page.$eval(".composer textarea", (el: HTMLTextAreaElement) => el.value)).toBe("unrelated selected draft");

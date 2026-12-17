@@ -100,13 +100,22 @@ import {
 	type PromptControls,
 	QuestionCard,
 	SessionRow,
-	sessionStatusLabels,
 	SettingField,
+	sessionStatusLabels,
 } from "./components";
-import { restoreAttachments, restoreDraft, restoreDraftInOrder } from "./composer-draft";
+import {
+	LOCAL_DRAFTS_KEY,
+	nextDraftRevision,
+	observeDraftRevision,
+	readLocalDrafts,
+	restoreAttachments,
+	restoreDraft,
+	restoreDraftInOrder,
+} from "./composer-draft";
 import {
 	commitDraftAndDelivery,
 	type DeliveryRecovery,
+	type DurableDraft,
 	deleteDelivery,
 	loadDeliveries,
 	loadDrafts,
@@ -405,31 +414,27 @@ export default function App() {
 	const ackFlights = useRef(new Set<string>());
 	const [unsentBlocked, setUnsentBlocked] = useState<Record<string, boolean>>({});
 	const unsentBlockedRef = useRef(new Set<string>());
-	const unsentRestoredInMemory = useRef(new Set<string>());
+	const repairedDeliveryBySession = useRef(new Map<string, string>());
 	const unsentRepairs = useRef(new Map<string, string>());
 	const restorationFailures = useRef(new Map<string, { sessionId: string; disposition: "refused" | "removed" }>());
 	const [, setRestorationRevision] = useState(0);
 	const finishUnsentRepair = (id: string, sessionId: string) => {
 		unsentRepairs.current.delete(id);
-		unsentRestoredInMemory.current.delete(id);
+		if (repairedDeliveryBySession.current.get(sessionId) === id) repairedDeliveryBySession.current.delete(sessionId);
 		if ([...unsentRepairs.current.values()].includes(sessionId)) return;
 		unsentBlockedRef.current.delete(sessionId);
 		setUnsentBlocked(previous => ({ ...previous, [sessionId]: false }));
 	};
 	const [pending, setPending] = useState<Record<string, boolean>>({});
 	const locks = useRef(new Set<string>());
-	const [drafts, setDrafts] = useState<Record<string, string>>(() => {
+	const [localDrafts] = useState(() => {
 		try {
-			const stored: unknown = JSON.parse(localStorage.getItem("gjc.desktop.composer-drafts") || "{}");
-			return stored && typeof stored === "object" && !Array.isArray(stored)
-				? Object.fromEntries(
-						Object.entries(stored).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
-					)
-				: {};
+			return readLocalDrafts(localStorage.getItem(LOCAL_DRAFTS_KEY));
 		} catch {
-			return {};
+			return { texts: {}, revisions: {}, repairs: new Map<string, string>() };
 		}
 	});
+	const [drafts, setDrafts] = useState<Record<string, string>>(localDrafts.texts);
 	const [attachmentDrafts, setAttachmentDrafts] = useState<Record<string, DesktopAttachmentDraft[]>>({});
 	const [fileDragActive, setFileDragActive] = useState(false);
 	const fileDragDepth = useRef(0);
@@ -437,7 +442,21 @@ export default function App() {
 	// transactions. A render may still contain an older React snapshot and must
 	// never overwrite a handoff that has not yet been published to React.
 	const draftsRef = useRef(drafts);
+	/** The revision of each text in `draftsRef`; both stores save it with the text it belongs to. */
+	const draftRevisions = useRef(localDrafts.revisions);
 	const attachmentsRef = useRef(attachmentDrafts);
+	/** Every text change goes through here, so the text and its revision never drift apart. */
+	const setDraftText = (sessionId: string, text: string, revision = nextDraftRevision()) => {
+		draftsRef.current = { ...draftsRef.current, [sessionId]: text };
+		draftRevisions.current[sessionId] = revision;
+	};
+	const durableDraft = (sessionId: string): DurableDraft => ({
+		sessionId,
+		text: draftsRef.current[sessionId] ?? "",
+		revision: draftRevisions.current[sessionId] ?? 0,
+		repairedDeliveryId: repairedDeliveryBySession.current.get(sessionId),
+		attachments: (attachmentsRef.current[sessionId] ?? []).filter(item => item.status === "ready"),
+	});
 	const [recoveryReady, setRecoveryReady] = useState(false);
 	const draftLocks = useRef(new Set<string>());
 	const deferredAttachments = useRef(
@@ -452,8 +471,7 @@ export default function App() {
 	const drainDraft = (sessionId: string) => {
 		const textUpdates = deferredText.current.get(sessionId) ?? [];
 		deferredText.current.delete(sessionId);
-		for (const update of textUpdates)
-			draftsRef.current = { ...draftsRef.current, [sessionId]: update(draftsRef.current[sessionId] ?? "") };
+		for (const update of textUpdates) setDraftText(sessionId, update(draftsRef.current[sessionId] ?? ""));
 		if (textUpdates.length) setDrafts(draftsRef.current);
 		const updates = deferredAttachments.current.get(sessionId) ?? [];
 		deferredAttachments.current.delete(sessionId);
@@ -471,13 +489,7 @@ export default function App() {
 	const flushDraft = async (sessionId: string) => {
 		do {
 			drainDraft(sessionId);
-			await saveDrafts([
-				{
-					sessionId,
-					text: draftsRef.current[sessionId] ?? "",
-					attachments: (attachmentsRef.current[sessionId] ?? []).filter(item => item.status === "ready"),
-				},
-			]);
+			await saveDrafts([durableDraft(sessionId)]);
 		} while (deferredText.current.has(sessionId) || deferredAttachments.current.has(sessionId));
 	};
 	const changeText = (sessionId: string, update: (text: string) => string) => {
@@ -487,7 +499,7 @@ export default function App() {
 			deferredText.current.set(sessionId, updates);
 			return;
 		}
-		draftsRef.current = { ...draftsRef.current, [sessionId]: update(draftsRef.current[sessionId] ?? "") };
+		setDraftText(sessionId, update(draftsRef.current[sessionId] ?? ""));
 		setDrafts(draftsRef.current);
 	};
 	const changeAttachments = useCallback(
@@ -541,9 +553,11 @@ export default function App() {
 				const text = restoreDraftInOrder(currentText, entry.text, earlier);
 				const attachments = restoreAttachments(currentAttachments, entry.attachments);
 				const next = { ...entry, restored: true };
+				const revision = nextDraftRevision();
 				await commitDraftAndDelivery(next, {
 					sessionId: entry.sessionId,
 					text,
+					revision,
 					attachments: attachments.filter(item => item.status === "ready"),
 				});
 				updateRecoveries(recoveriesRef.current.map(item => (item.id === entry.id ? next : item)));
@@ -554,7 +568,8 @@ export default function App() {
 					latestAttachments === currentAttachments
 						? attachments
 						: restoreAttachments(latestAttachments, entry.attachments);
-				draftsRef.current = { ...draftsRef.current, [entry.sessionId]: mergedText };
+				// The committed text keeps its revision; a merge with a newer edit is a newer text.
+				setDraftText(entry.sessionId, mergedText, latestText === currentText ? revision : undefined);
 				attachmentsRef.current = { ...attachmentsRef.current, [entry.sessionId]: mergedAttachments };
 				setDrafts(draftsRef.current);
 				setAttachmentDrafts(attachmentsRef.current);
@@ -616,13 +631,9 @@ export default function App() {
 			);
 			if (!entry) return;
 			if (entry.prepared) {
-				if (unsentRestoredInMemory.current.has(entry.id)) {
+				if (repairedDeliveryBySession.current.get(entry.sessionId) === entry.id) {
 					const restored = { ...entry, disposition: "refused" as const, prepared: false, restored: true };
-					await commitDraftAndDelivery(restored, {
-						sessionId: entry.sessionId,
-						text: draftsRef.current[entry.sessionId] ?? "",
-						attachments: (attachmentsRef.current[entry.sessionId] ?? []).filter(item => item.status === "ready"),
-					});
+					await commitDraftAndDelivery(restored, durableDraft(entry.sessionId));
 					updateRecoveries(recoveriesRef.current.map(item => (item.id === entry.id ? restored : item)));
 				} else await restoreRecovery({ ...entry, disposition: "refused", prepared: false });
 				const current = recoveriesRef.current.find(item => item.id === entry.id);
@@ -679,9 +690,27 @@ export default function App() {
 			updateRecoveries(entries);
 			const nextDrafts = { ...draftsRef.current };
 			const nextAttachments = { ...attachmentsRef.current };
+			// Attachments live only in IndexedDB. The text comes from whichever store holds the newer
+			// revision: a localStorage edit whose IndexedDB save was cut short wins, while a send or
+			// restore committed atomically with its delivery marker outranks the text it replaced.
 			for (const draft of storedDrafts) {
-				nextDrafts[draft.sessionId] = draft.text;
+				observeDraftRevision(draft.revision);
+				const localWins = draft.revision < (draftRevisions.current[draft.sessionId] ?? -1);
+				const repairedId = localWins ? localDrafts.repairs.get(draft.sessionId) : draft.repairedDeliveryId;
 				nextAttachments[draft.sessionId] = draft.attachments;
+				if (repairedId && unsentRepairs.current.get(repairedId) === draft.sessionId) {
+					repairedDeliveryBySession.current.set(draft.sessionId, repairedId);
+					// localStorage has only text. Recover the files from the prepared record if the
+					// durable draft still predates the in-memory repair.
+					if (draft.repairedDeliveryId !== repairedId) {
+						const entry = entries.find(item => item.id === repairedId);
+						if (entry)
+							nextAttachments[draft.sessionId] = restoreAttachments(draft.attachments, entry.attachments);
+					}
+				}
+				if (localWins) continue;
+				nextDrafts[draft.sessionId] = draft.text;
+				draftRevisions.current[draft.sessionId] = draft.revision;
 			}
 			draftsRef.current = nextDrafts;
 			attachmentsRef.current = nextAttachments;
@@ -694,13 +723,7 @@ export default function App() {
 		if (!recoveryReady) return;
 		enqueueRecovery(async () => {
 			const ids = new Set([...Object.keys(draftsRef.current), ...Object.keys(attachmentsRef.current)]);
-			await saveDrafts(
-				[...ids].map(sessionId => ({
-					sessionId,
-					text: draftsRef.current[sessionId] ?? "",
-					attachments: (attachmentsRef.current[sessionId] ?? []).filter(item => item.status === "ready"),
-				})),
-			);
+			await saveDrafts([...ids].map(durableDraft));
 		});
 	}, [drafts, attachmentDrafts, recoveryReady, enqueueRecovery]);
 	const [questionDrafts, setQuestionDrafts] = useState<Record<string, string>>({});
@@ -1032,7 +1055,22 @@ export default function App() {
 	const operatorScope = `operator:${dialogOwner}`;
 	useEffect(() => {
 		try {
-			localStorage.setItem("gjc.desktop.composer-drafts", JSON.stringify(drafts));
+			// Written from the authoritative refs, so each text is saved with its own revision.
+			localStorage.setItem(
+				LOCAL_DRAFTS_KEY,
+				JSON.stringify(
+					Object.fromEntries(
+						Object.entries(draftsRef.current).map(([sessionId, text]) => [
+							sessionId,
+							{
+								text,
+								revision: draftRevisions.current[sessionId] ?? 0,
+								repairedDeliveryId: repairedDeliveryBySession.current.get(sessionId),
+							},
+						]),
+					),
+				),
+			);
 		} catch {
 			setErrors(previous => ({
 				...previous,
@@ -1813,14 +1851,22 @@ export default function App() {
 				try {
 					const currentText = draftsRef.current[sessionId] ?? "";
 					const currentAttachments = attachmentsRef.current[sessionId] ?? [];
+					// The cleared text outranks the sent text, so a localStorage copy of it that was
+					// never overwritten cannot bring the sent message back on the next start.
+					const revision = nextDraftRevision();
 					await commitDraftAndDelivery(entry, {
 						sessionId,
 						text: currentText === text ? "" : currentText,
+						revision,
 						attachments: currentAttachments.filter(draft => !sentIds.has(draft.id) && draft.status === "ready"),
 					});
 					updateRecoveries([...recoveriesRef.current, entry]);
 					const latestText = draftsRef.current[sessionId] ?? "";
-					draftsRef.current = { ...draftsRef.current, [sessionId]: latestText === text ? "" : latestText };
+					setDraftText(
+						sessionId,
+						latestText === text ? "" : latestText,
+						latestText === currentText ? revision : undefined,
+					);
 					attachmentsRef.current = {
 						...attachmentsRef.current,
 						[sessionId]: (attachmentsRef.current[sessionId] ?? []).filter(draft => !sentIds.has(draft.id)),
@@ -1831,27 +1877,22 @@ export default function App() {
 						await saveDelivery(dispatching);
 						updateRecoveries(recoveriesRef.current.map(item => (item.id === id ? dispatching : item)));
 					} catch (error) {
-						draftsRef.current = {
-							...draftsRef.current,
-							[sessionId]: restoreDraft(draftsRef.current[sessionId] ?? "", text),
-						};
+						// Even if the atomic repair fails, edits to this restored text must not be
+						// prefixed with the same prepared delivery a second time on restart.
+						repairedDeliveryBySession.current.set(sessionId, id);
+						setDraftText(sessionId, restoreDraft(draftsRef.current[sessionId] ?? "", text));
 						attachmentsRef.current = {
 							...attachmentsRef.current,
 							[sessionId]: restoreAttachments(attachmentsRef.current[sessionId] ?? [], ownedAttachments),
 						};
 						setDrafts(draftsRef.current);
 						setAttachmentDrafts(attachmentsRef.current);
-						unsentRestoredInMemory.current.add(id);
 						unsentRepairs.current.set(id, sessionId);
 						unsentBlockedRef.current.add(sessionId);
 						setUnsentBlocked(previous => ({ ...previous, [sessionId]: true }));
 						try {
 							const restored = { ...entry, disposition: "refused" as const, prepared: false, restored: true };
-							await commitDraftAndDelivery(restored, {
-								sessionId,
-								text: draftsRef.current[sessionId] ?? "",
-								attachments: (attachmentsRef.current[sessionId] ?? []).filter(item => item.status === "ready"),
-							});
+							await commitDraftAndDelivery(restored, durableDraft(sessionId));
 							updateRecoveries(recoveriesRef.current.map(item => (item.id === id ? restored : item)));
 							await flushDraft(sessionId);
 							await finalizeRecovery(restored);

@@ -8,6 +8,7 @@
 - Keep normal accepted/queued delivery bookkeeping out of recovery warnings, including bootstrap reconciliation; distinguish unknown outcomes, failed turns and actual local storage repair without blocking sends on acknowledgment failure.
 - Omit empty tool-call-only assistant rows instead of inventing repeated waiting messages. Render actual ordered text, display thinking and safe bounded image previews, with explicit unavailable-image feedback and retained tool/error/truncation states.
 - Persist submitted text and ready attachments atomically before clearing the composer, and restore the exact payload on definitive refusal without overwriting a newer draft. Durable handoff is not proof of model execution.
+- Keep the latest saved edit or intentional clear after an interrupted draft save, without reviving a sent prompt or duplicating a restored one.
 - Retain uncertain deliveries across reloads for explicit recovery without automatic replay; keep acknowledgment failures from blocking later draft edits and sends.
 - Scope known-unsent repair and disposal to the exact delivery, so one failed local write cannot re-arm an already accepted message or permanently block the session.
 - Preserve definitive queued SDK refusals and causal error ownership instead of treating all removed queue items as delivered or duplicating unrelated errors.

@@ -173,7 +173,7 @@ test.skipIf(!browserPath)(
 			await page.evaluate(async () => {
 				await window.testRecovery.commitDraftAndDelivery(
 					{ id: "id", sessionId: "s", text: "sent", attachments: [], disposition: "removed", restored: true },
-					{ sessionId: "s", text: "sent\n\nnew", attachments: [] },
+					{ sessionId: "s", text: "sent\n\nnew", revision: 7, attachments: [] },
 				);
 			});
 			const rejected = await page.evaluate(async () => {
@@ -187,7 +187,7 @@ test.skipIf(!browserPath)(
 							disposition: "pending",
 							error: (() => {}) as unknown as string,
 						},
-						{ sessionId: "s", text: "must not commit", attachments: [] },
+						{ sessionId: "s", text: "must not commit", revision: 8, attachments: [] },
 					);
 					return false;
 				} catch {
@@ -206,7 +206,7 @@ test.skipIf(!browserPath)(
 			expect(result.entries).toEqual([
 				{ id: "id", sessionId: "s", text: "sent", attachments: [], disposition: "removed", restored: true },
 			]);
-			expect(result.drafts).toEqual([{ sessionId: "s", text: "sent\n\nnew", attachments: [] }]);
+			expect(result.drafts).toEqual([{ sessionId: "s", text: "sent\n\nnew", revision: 7, attachments: [] }]);
 		} finally {
 			await context.close();
 		}
