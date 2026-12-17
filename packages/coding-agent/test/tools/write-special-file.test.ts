@@ -57,4 +57,18 @@ describe.skipIf(process.platform === "win32")("write tool special files", () => 
 			expect((outcome as Error).message).toContain("it is a FIFO, not a regular file or directory.");
 		});
 	}
+
+	for (const extension of ["sqlite", "sqlite3", "db", "db3"]) {
+		test(`refuses a SQLite write against a FIFO via .${extension}`, async () => {
+			const fifo = path.join(tempDir, `pipe.${extension}`);
+			expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
+			const tool = new WriteTool(createSession(tempDir));
+			const outcome = await settleOrHang(
+				fifo,
+				tool.execute("write-sqlite-fifo", { path: `${fifo}:items`, content: "new content" }),
+			);
+			expect(outcome).toBeInstanceOf(Error);
+			expect((outcome as Error).message).toContain("it is a FIFO, not a regular file or directory.");
+		});
+	}
 });
