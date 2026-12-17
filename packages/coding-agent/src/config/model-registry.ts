@@ -3913,6 +3913,43 @@ export class ModelRegistry {
 	}
 
 	/**
+	 * @internal Synchronous endpoint/provenance check for live-session reconciliation: whether
+	 * `model` is static or the current endpoint's discovery evidence lists it. Does not resolve
+	 * credentials or refresh OAuth tokens.
+	 */
+	hasCurrentModelEvidenceSync(model: Model<Api>): boolean {
+		const provider = model.provider;
+		if (this.#providerActivity.get(provider)?.staticModelIds.has(model.id)) return true;
+		try {
+			const configured = this.#discoveryManager.providers.find(entry => entry.provider === provider);
+			const baseUrl = configured
+				? this.#effectiveDiscoveryProviderConfig(configured).baseUrl
+				: this.#getProviderBaseUrlForDiscovery(provider);
+			const endpoint = this.#normalizeDiscoveryEvidenceEndpoint(baseUrl ?? "");
+			const authGeneration = this.#getProviderEvidenceGeneration(provider);
+			if (configured) {
+				const evidence = this.#configuredDiscoveryEvidence.get(provider);
+				return (
+					!!evidence &&
+					evidence.authGeneration === authGeneration &&
+					evidence.endpoint === endpoint &&
+					evidence.modelIds.has(model.id)
+				);
+			}
+			const evidence = this.#descriptorDiscoveryEvidence.get(provider);
+			return (
+				!!evidence &&
+				evidence.fresh &&
+				evidence.authGeneration === authGeneration &&
+				evidence.endpoint === endpoint &&
+				evidence.modelIds.has(model.id)
+			);
+		} catch {
+			return false;
+		}
+	}
+
+	/**
 	 * @internal Whether `model` is a static catalog entry, or a discovered one that the provider's
 	 * current endpoint listed for this scope's credential. An offline reload can carry a cached row
 	 * from a previous endpoint, rebased onto the current one; that row has no such evidence.

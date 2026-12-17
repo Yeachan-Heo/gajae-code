@@ -277,6 +277,7 @@ import {
 	finishPreparedModelProfileActivation,
 	getModelAssignmentPatches,
 	getModelProfileAssignmentMaterializationPatches,
+	isSessionCredentialPinBlocking,
 	ModelProfileCredentialError,
 	materializeActiveModelProfileAssignment,
 	type PreparedModelProfileActivation,
@@ -5548,6 +5549,8 @@ export class AgentSession {
 
 	#providerSessionState = new Map<string, ProviderSessionState>();
 	#temporaryProviderSessionScopes: TemporaryProviderSessionScopeRecord[] = [];
+	/** Catalog-backed provider/model pairs selected into this session, reconciled after config changes. */
+	readonly #catalogBackedModelKeys = new Set<string>();
 
 	/**
 	 * Provider keys for which the Anthropic fast-mode auto-fallback fired this
@@ -7882,6 +7885,7 @@ export class AgentSession {
 					}
 					if (survivors.some(message => ownedCompletionResumeAction(message) === "fresh"))
 						this.#resumeFromOwnedCompletion();
+					this.#reconcileActiveModelWithCatalog();
 					if (survivors.length === 1) {
 						await this.agent.prompt(first, {
 							...this.#managedFallbackPromptOptions(),
@@ -8376,6 +8380,7 @@ export class AgentSession {
 		// Non-SDK embedders may never observe the getter; a swallowed handler
 		// prevents an unhandled rejection while later awaits still reject.
 		this.#workflowGateToolRestoration.catch(() => {});
+		this.#rememberActiveModelCatalogMembership(this.model);
 	}
 
 	#workflowGateToolRestoration: Promise<void> = Promise.resolve();
@@ -11971,7 +11976,7 @@ export class AgentSession {
 											getPersistedContinuationTail(this.agent.state.messages, this.#isCleanupWarning)
 												?.role === "assistant");
 									const continueQueued = options?.continueQueuedOnly
-										? this.agent.continueQueuedMessages.bind(this.agent)
+										? this.#continueQueuedAgentFromTail.bind(this)
 										: this.#continueAgentFromTail.bind(this);
 									try {
 										await continueQueued({
@@ -12144,7 +12149,21 @@ export class AgentSession {
 	}
 
 	#continueAgentFromTail(options: AgentPromptOptions): Promise<void> {
+		try {
+			this.#reconcileActiveModelWithCatalog();
+		} catch (error) {
+			return Promise.reject(error);
+		}
 		return this.agent.continue(options, this.#isCleanupWarning);
+	}
+
+	#continueQueuedAgentFromTail(options?: AgentPromptOptions): Promise<void> {
+		try {
+			this.#reconcileActiveModelWithCatalog();
+		} catch (error) {
+			return Promise.reject(error);
+		}
+		return this.agent.continueQueuedMessages(options);
 	}
 
 	#stripOverflowFailedTurnForRetry(): void {
@@ -18072,6 +18091,7 @@ export class AgentSession {
 					if (hindsightRecall) hindsightState?.markRecallSnippetInjected(hindsightRecall);
 				},
 			};
+			this.#reconcileActiveModelWithCatalog();
 			if (context.length) await this.agent.prompt(context, options);
 			else await this.#continueAgentFromTail(options);
 			if (continuationSdkRunToken === undefined) await this.#waitForPostPromptRecovery();
@@ -20672,6 +20692,7 @@ export class AgentSession {
 			}
 
 			// Validate model
+			this.#reconcileActiveModelWithCatalog();
 			if (!this.model) {
 				throw new NoModelSelectedError();
 			}
@@ -31099,6 +31120,7 @@ export class AgentSession {
 		this.#cancelPendingSessionRecap();
 		this.#reasoningControlContextGeneration++;
 		this.agent.setModel(model);
+		this.#rememberActiveModelCatalogMembership(model);
 	}
 
 	#setModelWithProviderSessionReset(model: Model | undefined): void {
@@ -31171,6 +31193,69 @@ export class AgentSession {
 		}
 	}
 
+	#modelCatalogKey(model: Pick<Model, "provider" | "id">): string {
+		return `${model.provider}\u0000${model.id}`;
+	}
+
+	#rememberActiveModelCatalogMembership(model: Model | undefined): void {
+		if (!model || typeof this.#modelRegistry.find !== "function") return;
+		if (!this.#modelRegistry.find(model.provider, model.id, this.credentialSessionId)) return;
+		this.#catalogBackedModelKeys.add(this.#modelCatalogKey(model));
+	}
+
+	#activeModelUnavailableError(model: Pick<Model, "provider" | "id">): Error {
+		return new Error(
+			`Model ${model.provider}/${model.id} is no longer available after its provider configuration changed; choose the model again.`,
+		);
+	}
+
+	/**
+	 * Rebind the active model when its provider configuration changed, or fail closed before the
+	 * next request. Catalog-backed selections are compared with the live registry row; ad-hoc model
+	 * objects never selected from the catalog are left alone.
+	 */
+	#reconcileActiveModelWithCatalog(): void {
+		const current = this.model;
+		if (!current) return;
+		const registry = this.#modelRegistry;
+		if (typeof registry.find !== "function" || typeof registry.getAvailable !== "function") return;
+		const key = this.#modelCatalogKey(current);
+		if (!this.#catalogBackedModelKeys.has(key)) {
+			if (!registry.find(current.provider, current.id, this.credentialSessionId)) return;
+			this.#catalogBackedModelKeys.add(key);
+		}
+		const catalogModel = registry.find(current.provider, current.id, this.credentialSessionId);
+		const available = registry
+			.getAvailable(this.credentialSessionId)
+			.find(model => model.provider === current.provider && model.id === current.id);
+		if (!catalogModel || !available || available.api !== current.api) {
+			throw this.#activeModelUnavailableError(current);
+		}
+		const credentialless =
+			typeof registry.isCredentiallessProvider === "function" &&
+			registry.isCredentiallessProvider(available.provider);
+		const authMissing =
+			!credentialless &&
+			typeof registry.hasUsableAuthForProvider === "function" &&
+			(isSessionCredentialPinBlocking(registry, available.provider, this.credentialSessionId) ||
+				!registry.hasUsableAuthForProvider(available.provider, this.credentialSessionId, {
+					baseUrl: available.baseUrl,
+				}));
+		if (authMissing) {
+			throw this.#activeModelUnavailableError(current);
+		}
+		if (util.isDeepStrictEqual(current, available)) return;
+		if (
+			typeof registry.hasCurrentModelEvidenceSync === "function" &&
+			!registry.hasCurrentModelEvidenceSync(available)
+		) {
+			throw this.#activeModelUnavailableError(current);
+		}
+		this.#closeProviderSessionsForModelSwitch(current, available);
+		this.#setAgentModelWithReasoningContext(available);
+		this.#syncAppendOnlyContext(available);
+	}
+
 	#closeProviderSessionsForModelSwitch(currentModel: Model, nextModel: Model | undefined): void {
 		const providerKeys = new Set<string>();
 		if (currentModel.api === "openai-codex-responses" || nextModel?.api === "openai-codex-responses") {
@@ -31181,6 +31266,14 @@ export class AgentSession {
 		}
 		if (nextModel?.api === "openai-responses") {
 			providerKeys.add(`openai-responses:${nextModel.provider}`);
+		}
+		if (currentModel.api === "openai-completions") {
+			providerKeys.add(
+				`openai-completions:${currentModel.provider}:${currentModel.baseUrl ?? ""}:${currentModel.id}`,
+			);
+		}
+		if (nextModel?.api === "openai-completions") {
+			providerKeys.add(`openai-completions:${nextModel.provider}:${nextModel.baseUrl ?? ""}:${nextModel.id}`);
 		}
 
 		for (const providerKey of providerKeys) {
@@ -35263,6 +35356,7 @@ export class AgentSession {
 						this.#restoreDeferredAgentEndAfterContinuationFailure(predecessorAgentEnd);
 						return;
 					}
+					this.#reconcileActiveModelWithCatalog();
 					if (!preflightAccepted) {
 						await seam?.onPreflightAccepted?.();
 						if (seam?.signal?.aborted) throw promptPreflightCancelledError();

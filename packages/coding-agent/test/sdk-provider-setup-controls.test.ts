@@ -4,7 +4,7 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Agent } from "@gajae-code/agent-core";
+import { Agent, ThinkingLevel } from "@gajae-code/agent-core";
 import { getProviderAuthDescriptor, listProviderAuthDescriptors } from "@gajae-code/ai/core";
 import { readModelCache } from "@gajae-code/ai/model-cache";
 import * as transport from "@gajae-code/ai/utils/loopback-transport";
@@ -2908,6 +2908,285 @@ describe("SDK secure-local provider setup controls", () => {
 			else process.env[badEnvName] = prevBad;
 			if (prevGood === undefined) delete process.env[goodEnvName];
 			else process.env[goodEnvName] = prevGood;
+		}
+	});
+});
+
+describe("live session active model after provider configuration changes", () => {
+	let dir: string;
+	let modelsPath: string;
+	let auth: AuthStorage;
+	let registry: ModelRegistry;
+	let session: AgentSession;
+	let controls: ProviderSetupControls;
+	let restore: (() => void)[] = [];
+	const savedEnv = new Map<string, string | undefined>();
+
+	beforeEach(async () => {
+		for (const name of ["OLLAMA_BASE_URL", "GJC_NO_TITLE", "PI_NO_TITLE", "REBIND_FIXTURE_KEY"]) {
+			savedEnv.set(name, process.env[name]);
+			delete process.env[name];
+		}
+		dir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-live-provider-rebind-"));
+		modelsPath = path.join(dir, "models.yml");
+		auth = await AuthStorage.create(path.join(dir, "auth.db"), { configValueResolver: resolveApiKeyConfigValue });
+		registry = new ModelRegistry(auth, modelsPath, Settings.isolated());
+		session = new AgentSession({
+			agent: new Agent({
+				initialState: { systemPrompt: ["Test"], tools: [], messages: [] },
+				getApiKey: provider => registry.getApiKeyForProvider(provider),
+			}),
+			sessionManager: SessionManager.inMemory(),
+			settings: Settings.isolated({
+				"compaction.enabled": false,
+				"todo.reminders": false,
+				"sessionMemory.contextOverflowRecovery": false,
+			}),
+			modelRegistry: registry,
+		});
+		restore = [];
+		controls = new ProviderSetupControls(session);
+	});
+
+	afterEach(async () => {
+		await controls.close();
+		await session.dispose();
+		for (const cleanup of restore.splice(0).reverse()) cleanup();
+		await registry.dispose();
+		auth.close();
+		await fs.rm(dir, { recursive: true, force: true });
+		for (const [name, value] of savedEnv) {
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
+	});
+
+	function useLoopbackFetch(): void {
+		const guard = hookFetch((input, init, original) => {
+			const url = new URL(input instanceof Request ? input.url : String(input));
+			return url.hostname === "127.0.0.1" ? original(input, init) : new Response("offline", { status: 503 });
+		});
+		restore.push(() => guard[Symbol.dispose]());
+	}
+
+	async function selectRegistryModel(provider: string, id: string) {
+		const model = registry.find(provider, id, session.credentialSessionId);
+		expect(model).toBeDefined();
+		await session.setModel(model!, "default", { recordUsage: false });
+		return model!;
+	}
+
+	it("rebinds the active model and closes the old endpoint's provider sessions after endpoint.set", async () => {
+		useLoopbackFetch();
+		process.env.GJC_NO_TITLE = "1";
+		const previous = modelsServer(["live-model"]);
+		const next = modelsServer(["live-model"]);
+		try {
+			process.env.OLLAMA_BASE_URL = previous.origin;
+			await registry.refreshProvider("ollama", "online", session.credentialSessionId);
+			const initial = await selectRegistryModel("ollama", "live-model");
+			expect(initial.baseUrl).toContain(previous.origin);
+			const chainBefore = session.getConfiguredModelChain("default");
+			const messagesBefore = session.messages.length;
+			const closed: string[] = [];
+			session.providerSessionState.set("openai-responses:ollama", {
+				close: () => closed.push("closed"),
+			});
+			previous.seen.length = 0;
+			next.seen.length = 0;
+
+			await controls.execute("provider.endpoint.set", { provider: "ollama", values: { baseUrl: next.origin } });
+			expect(registry.find("ollama", "live-model", session.credentialSessionId)?.baseUrl).toContain(next.origin);
+			// The next request must rebind before sending; it never reaches the old endpoint.
+			next.seen.length = 0;
+			await session.prompt("hello").catch(() => undefined);
+
+			expect(session.model?.baseUrl).toContain(next.origin);
+			expect(session.model).toEqual(registry.find("ollama", "live-model", session.credentialSessionId));
+			expect(session.getConfiguredModelChain("default")).toEqual(chainBefore);
+			expect(session.messages.length).toBeGreaterThan(messagesBefore);
+			expect(closed).toEqual(["closed"]);
+			expect(previous.seen).toEqual([]);
+			expect(next.seen.length).toBeGreaterThan(0);
+		} finally {
+			previous.server.stop(true);
+			next.server.stop(true);
+		}
+	});
+
+	it("fails closed before the next request when endpoint.set drops the active model", async () => {
+		useLoopbackFetch();
+		process.env.GJC_NO_TITLE = "1";
+		const previous = modelsServer(["live-model"]);
+		const next = modelsServer(["other-model"]);
+		try {
+			process.env.OLLAMA_BASE_URL = previous.origin;
+			await registry.refreshProvider("ollama", "online", session.credentialSessionId);
+			await selectRegistryModel("ollama", "live-model");
+			previous.seen.length = 0;
+			next.seen.length = 0;
+
+			await controls.execute("provider.endpoint.set", { provider: "ollama", values: { baseUrl: next.origin } });
+			const stale = registry.find("ollama", "live-model", session.credentialSessionId);
+			expect(stale && registry.hasCurrentModelEvidenceSync(stale)).toBe(false);
+			const beforePrompt = next.seen.length;
+			await expect(session.prompt("hello")).rejects.toThrow(/choose the model again/i);
+			expect(previous.seen).toEqual([]);
+			expect(next.seen).toHaveLength(beforePrompt);
+		} finally {
+			previous.server.stop(true);
+			next.server.stop(true);
+		}
+	});
+
+	it("rebinds the active model after registry.refresh changes its endpoint", async () => {
+		useLoopbackFetch();
+		process.env.GJC_NO_TITLE = "1";
+		const previous = modelsServer(["fixture-model"]);
+		const next = modelsServer(["fixture-model"]);
+		try {
+			const fixture = (baseUrl: string) => ({
+				providers: {
+					"rebind-fixture": {
+						baseUrl,
+						api: "openai-completions",
+						apiKey: "sk-fixture",
+						models: [
+							{
+								id: "fixture-model",
+								reasoning: true,
+								compat: { supportsReasoningEffort: true },
+								thinking: { mode: "effort", minLevel: "low", maxLevel: "high", defaultLevel: "high" },
+							},
+						],
+					},
+				},
+			});
+			await Bun.write(modelsPath, YAML.stringify(fixture(previous.baseUrl)));
+			await registry.refresh("offline");
+			await selectRegistryModel("rebind-fixture", "fixture-model");
+			session.setThinkingLevel(ThinkingLevel.High);
+			expect(session.thinkingLevel).toBe(ThinkingLevel.High);
+			const chainBefore = session.getConfiguredModelChain("default");
+			const closed: string[] = [];
+			session.providerSessionState.set(`openai-completions:rebind-fixture:${previous.baseUrl}:fixture-model`, {
+				close: () => closed.push("closed"),
+			});
+
+			await Bun.write(modelsPath, YAML.stringify(fixture(next.baseUrl)));
+			await registry.refresh("offline");
+			expect(session.model?.baseUrl).toBe(previous.baseUrl);
+			previous.seen.length = 0;
+			next.seen.length = 0;
+			await session.prompt("hello").catch(() => undefined);
+
+			expect(session.model?.baseUrl).toBe(next.baseUrl);
+			expect(session.thinkingLevel).toBe(ThinkingLevel.High);
+			expect(session.getConfiguredModelChain("default")).toEqual(chainBefore);
+			expect(closed).toEqual(["closed"]);
+			expect(previous.seen).toEqual([]);
+			expect(next.seen.length).toBeGreaterThan(0);
+		} finally {
+			previous.server.stop(true);
+			next.server.stop(true);
+		}
+	});
+
+	it("fails closed when registry.refresh changes the active model's API", async () => {
+		const server = modelsServer(["fixture-model"]);
+		try {
+			const fixture = (api: string) => ({
+				providers: {
+					"rebind-fixture": {
+						baseUrl: server.baseUrl,
+						api,
+						apiKey: "sk-fixture",
+						models: [{ id: "fixture-model" }],
+					},
+				},
+			});
+			await Bun.write(modelsPath, YAML.stringify(fixture("openai-completions")));
+			await registry.refresh("offline");
+			const initial = await selectRegistryModel("rebind-fixture", "fixture-model");
+			expect(initial.api).toBe("openai-completions");
+
+			await Bun.write(modelsPath, YAML.stringify(fixture("anthropic-messages")));
+			await registry.refresh("offline");
+			expect(registry.find("rebind-fixture", "fixture-model", session.credentialSessionId)?.api).toBe(
+				"anthropic-messages",
+			);
+			server.seen.length = 0;
+			await expect(session.prompt("hello")).rejects.toThrow(/choose the model again/i);
+			expect(server.seen).toEqual([]);
+		} finally {
+			server.server.stop(true);
+		}
+	});
+
+	it("fails closed when registry.refresh removes the active model", async () => {
+		const server = modelsServer(["fixture-model"]);
+		try {
+			const fixture = (id: string) => ({
+				providers: {
+					"rebind-fixture": {
+						baseUrl: server.baseUrl,
+						api: "openai-completions",
+						apiKey: "sk-fixture",
+						models: [{ id }],
+					},
+				},
+			});
+			await Bun.write(modelsPath, YAML.stringify(fixture("fixture-model")));
+			await registry.refresh("offline");
+			await selectRegistryModel("rebind-fixture", "fixture-model");
+
+			await Bun.write(modelsPath, YAML.stringify(fixture("replacement-model")));
+			await registry.refresh("offline");
+			expect(registry.find("rebind-fixture", "fixture-model", session.credentialSessionId)).toBeUndefined();
+			server.seen.length = 0;
+			await expect(session.prompt("hello")).rejects.toThrow(/choose the model again/i);
+			expect(server.seen).toEqual([]);
+		} finally {
+			server.server.stop(true);
+		}
+	});
+
+	it("fails closed when registry.refresh leaves the active model unauthenticated", async () => {
+		const previous = modelsServer(["fixture-model"]);
+		const next = modelsServer(["fixture-model"]);
+		try {
+			const fixture = (baseUrl: string) => ({
+				providers: {
+					"rebind-fixture": {
+						baseUrl,
+						api: "openai-completions",
+						credential: "store",
+						models: [{ id: "fixture-model" }],
+					},
+				},
+			});
+			await auth.set("rebind-fixture", {
+				type: "api_key",
+				key: "sk-origin-bound",
+				origin: previous.origin,
+			});
+			await Bun.write(modelsPath, YAML.stringify(fixture(previous.baseUrl)));
+			await registry.refresh("offline");
+			await selectRegistryModel("rebind-fixture", "fixture-model");
+
+			await Bun.write(modelsPath, YAML.stringify(fixture(next.baseUrl)));
+			await registry.refresh("offline");
+			expect(registry.find("rebind-fixture", "fixture-model", session.credentialSessionId)?.baseUrl).toBe(
+				next.baseUrl,
+			);
+			previous.seen.length = 0;
+			next.seen.length = 0;
+			await expect(session.prompt("hello")).rejects.toThrow(/choose the model again/i);
+			expect(previous.seen).toEqual([]);
+			expect(next.seen).toEqual([]);
+		} finally {
+			previous.server.stop(true);
+			next.server.stop(true);
 		}
 	});
 });
