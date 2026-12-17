@@ -1102,6 +1102,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 		);
 		let activeRemoteReceipt: AskRemoteReceipt | undefined;
 		let activeRemoteRequest: AskAnswerRequest | undefined;
+		let activeAskRoute: "workflow_gate" | "remote" | undefined;
 		let remoteGeneration = 0;
 		type RemoteRaceResult = {
 			winner: "remote";
@@ -1141,6 +1142,14 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 			!hasInteractiveUi &&
 			(!initialAnswerSource || isInteractiveAskSource(this.session.getSessionId?.(), initialAnswerSource)) &&
 			gateEmitter?.supportsRemoteGateAnswers() === true;
+		// Routing can change while an ask is suspended (e.g. an earlier question or
+		// an approval preflight is awaiting): a newly registered protocol source
+		// takes priority over the durable gate and owns the answer.
+		const shouldUseWorkflowGate = (): boolean => {
+			if (!gateEmitter || hasInteractiveUi || gateEmitter.supportsRemoteGateAnswers() !== true) return false;
+			const source = this.session.getAskAnswerSource?.();
+			return !source || isInteractiveAskSource(this.session.getSessionId?.(), source);
+		};
 		// Headless fallback: an SDK answer source or workflow gate is the non-TUI answer path.
 		// Human-blocked asks cannot use headless mode; they require interactive UI.
 		if (!hasInteractiveUi && !initialAnswerSource && !canUseWorkflowGate) {
@@ -1174,7 +1183,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 				if (settled !== askDeadlineExpired) return settled;
 				logger.warn("ask_answer_deadline_exceeded", {
 					sessionId: this.session.getSessionId?.() ?? null,
-					answerSource: canUseWorkflowGate ? "workflow_gate" : "remote",
+					answerSource: activeAskRoute ?? (shouldUseWorkflowGate() ? "workflow_gate" : "remote"),
 					deadlineMs: askAnswerDeadlineMs,
 				});
 				await settleActiveRemote({ kind: "resolve_without_commit", reason: "aborted" });
@@ -1581,7 +1590,9 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 				(q.workflowGate?.stage === "ralplan" && q.workflowGate.kind === "approval");
 			// Route headless asks through the SDK workflow-gate emitter; a connected
 			// SDK responder supplies the durable answer instead of an interactive UI.
-			if (gateEmitter && canUseWorkflowGate) {
+			const useWorkflowGate = shouldUseWorkflowGate();
+			activeAskRoute = useWorkflowGate ? "workflow_gate" : "remote";
+			if (gateEmitter && useWorkflowGate) {
 				const gateQuestion: AskGateQuestion = {
 					id: q.id,
 					question: q.question,
@@ -1615,49 +1626,53 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 					}
 				}
 				// Cancellation can land during an awaited preflight; never publish a gate
-				// that would be revoked as soon as it opens.
+				// that would be revoked as soon as it opens. Re-check the selected answer
+				// source too: a protocol bridge may have registered during the preflight.
 				if (signal?.aborted) throw new ToolAbortError("Ask input was cancelled");
-				const stopGateObservation = gateEmitter.onGateEmitted?.(gate => {
-					const stageState = gate.context?.stage_state;
-					if (
-						gate.stage === q.workflowGate?.stage &&
-						gate.kind === q.workflowGate?.kind &&
-						((gate.stage === "deep-interview" && gate.kind === "execution") ||
-							(gate.stage === "ralplan" && gate.kind === "approval")) &&
-						stageState?.question_id === q.id
-					)
-						executionGateId = gate.gate_id;
-				});
-				let answer: unknown;
-				// The emitter revokes this ask's gate when the ask fails, so a late
-				// answer cannot advance it. The answer deadline aborts it too.
-				const revokeGate = new AbortController();
-				try {
-					const gateAnswer = gateEmitter.emitGate(questionToGate(gateQuestion), {
-						signal: signal ? AbortSignal.any([signal, revokeGate.signal]) : revokeGate.signal,
+				if (shouldUseWorkflowGate()) {
+					const stopGateObservation = gateEmitter.onGateEmitted?.(gate => {
+						const stageState = gate.context?.stage_state;
+						if (
+							gate.stage === q.workflowGate?.stage &&
+							gate.kind === q.workflowGate?.kind &&
+							((gate.stage === "deep-interview" && gate.kind === "execution") ||
+								(gate.stage === "ralplan" && gate.kind === "approval")) &&
+							stageState?.question_id === q.id
+						)
+							executionGateId = gate.gate_id;
 					});
-					answer = await awaitAskAnswer(() => untilAborted(signal, gateAnswer));
-				} catch (error) {
-					revokeGate.abort();
-					if (error instanceof Error && error.name === "AbortError") {
-						throw new ToolAbortError("Ask input was cancelled");
+					let answer: unknown;
+					// The emitter revokes this ask's gate when the ask fails, so a late
+					// answer cannot advance it. The answer deadline aborts it too.
+					const revokeGate = new AbortController();
+					try {
+						const gateAnswer = gateEmitter.emitGate(questionToGate(gateQuestion), {
+							signal: signal ? AbortSignal.any([signal, revokeGate.signal]) : revokeGate.signal,
+						});
+						answer = await awaitAskAnswer(() => untilAborted(signal, gateAnswer));
+					} catch (error) {
+						revokeGate.abort();
+						if (error instanceof Error && error.name === "AbortError") {
+							throw new ToolAbortError("Ask input was cancelled");
+						}
+						throw error;
+					} finally {
+						stopGateObservation?.();
 					}
-					throw error;
-				} finally {
-					stopGateObservation?.();
+					const decoded = gateAnswerToResult(gateQuestion, answer);
+					return {
+						optionLabels: rawOptionLabels,
+						selectedOptions: decoded.selectedOptions,
+						customInput: decoded.customInput,
+						clarificationQuestion: decoded.clarificationQuestion,
+						executionGateId,
+						executionPresentation,
+						navigation: undefined as NavigationControls | undefined,
+						cancelled: false,
+						timedOut: false,
+					};
 				}
-				const decoded = gateAnswerToResult(gateQuestion, answer);
-				return {
-					optionLabels: rawOptionLabels,
-					selectedOptions: decoded.selectedOptions,
-					customInput: decoded.customInput,
-					clarificationQuestion: decoded.clarificationQuestion,
-					executionGateId,
-					executionPresentation,
-					navigation: undefined as NavigationControls | undefined,
-					cancelled: false,
-					timedOut: false,
-				};
+				activeAskRoute = "remote";
 			}
 			try {
 				let executionPresentation: ExecutionApprovalPresentation | undefined;
