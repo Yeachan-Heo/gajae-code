@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import * as url from "node:url";
+import { ownedTempRootTemplate, resolveTempRoot } from "../../gjc-runtime/owned-temp-root";
 
 // Canonical scope for in-process pi packages. Plugins published against any of
 // the aliased scopes below (mariozechner's original publish, earendil-works'
@@ -242,12 +242,36 @@ async function mirrorLegacyPiFile(sourcePath: string, state: LegacyPiMirrorState
 	return mirrorPath;
 }
 
+/**
+ * A fresh owner-private directory for one extension load. The mirrored files are imported and run
+ * as code, so the directory must not be one another local user can pre-create, link or write to:
+ * `mkdtemp` picks an unpredictable name with mode 0700, and the result is verified before use.
+ */
+async function createPrivateMirrorRoot(): Promise<string> {
+	const root = await fs.mkdtemp(ownedTempRootTemplate(resolveTempRoot(process.env), "legacy_pi_mirrors"));
+	try {
+		await fs.chmod(root, 0o700);
+		const stat = await fs.lstat(root);
+		const ownedByCurrentUser = typeof process.getuid !== "function" || stat.uid === process.getuid();
+		if (!stat.isDirectory() || stat.isSymbolicLink() || !ownedByCurrentUser || (stat.mode & 0o777) !== 0o700)
+			throw new Error("Legacy extension mirror root is not owner-private");
+		return root;
+	} catch (error) {
+		await fs.rm(root, { recursive: true, force: true }).catch(() => {});
+		throw error;
+	}
+}
+
 export async function loadLegacyPiModule(resolvedPath: string): Promise<unknown> {
-	const root = path.join(os.tmpdir(), "gjc-legacy-pi-file", `entry-${Bun.hash(resolvedPath).toString(36)}`);
-	await fs.rm(root, { recursive: true, force: true });
-	const state: LegacyPiMirrorState = { root, seen: new Map() };
-	const mirroredEntry = await mirrorLegacyPiFile(resolvedPath, state);
-	return import(`${toImportSpecifier(mirroredEntry)}?mtime=${Date.now()}`);
+	const root = await createPrivateMirrorRoot();
+	try {
+		const state: LegacyPiMirrorState = { root, seen: new Map() };
+		const mirroredEntry = await mirrorLegacyPiFile(resolvedPath, state);
+		// Static imports are evaluated before import() settles, so the mirror is no longer read.
+		return await import(`${toImportSpecifier(mirroredEntry)}?mtime=${Date.now()}`);
+	} finally {
+		await fs.rm(root, { recursive: true, force: true }).catch(() => {});
+	}
 }
 
 function getLoader(path: string): "js" | "jsx" | "ts" | "tsx" {

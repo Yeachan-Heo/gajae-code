@@ -160,6 +160,7 @@ describe("owned temp root GC", () => {
 		seedRoot(tmpRoot, rootName("gjc-shell-snapshots-", DEAD_PID, "Aaaaaa"));
 		seedRoot(tmpRoot, rootName("gjc-sdk-snapshots-", DEAD_PID, "Bbbbbb"));
 		seedRoot(tmpRoot, rootName("gjc-python-runner-", DEAD_PID, "Cccccc"));
+		seedRoot(tmpRoot, rootName("gjc-legacy-pi-mirror-", DEAD_PID, "Dddddd"));
 		for (const [kind, prefix] of Object.entries(OWNED_TEMP_ROOT_PREFIXES)) {
 			const adapter = createOwnedTempRootGcAdapter(kind as keyof typeof OWNED_TEMP_ROOT_PREFIXES);
 			const { records } = await adapter.collect(ctxFor(tmpRoot));
@@ -167,7 +168,7 @@ describe("owned temp root GC", () => {
 				{ store: kind as keyof typeof OWNED_TEMP_ROOT_PREFIXES, prefix: true },
 			]);
 			// A dead owner is provable on Linux (host + PID-namespace scope) for every kind; elsewhere only
-			// shell snapshots fall back to PID-only, and SDK/Python roots are kept (see the off-Linux test).
+			// shell snapshots fall back to PID-only, and SDK/Python/legacy-mirror roots are kept (see the off-Linux test).
 			expect(records[0]?.removable).toBe(process.platform === "linux" || kind === "shell_snapshots");
 		}
 	});
@@ -284,7 +285,7 @@ describe("owned temp root GC", () => {
 		const tmpRoot = makeTmpRoot();
 		const env = { ...process.env, TMPDIR: tmpRoot, TEMP: tmpRoot, TMP: tmpRoot };
 		const ctx: GcContext = { probe, force: false, env, cwd: process.cwd() };
-		for (const kind of ["sdk_snapshots", "python_runners"] as const) {
+		for (const kind of ["sdk_snapshots", "python_runners", "legacy_pi_mirrors"] as const) {
 			const dir = seedRoot(tmpRoot, `${OWNED_TEMP_ROOT_PREFIXES[kind]}${DEAD_PID}-Remote`);
 			const adapter = createOwnedTempRootGcAdapter(kind, platform);
 			const [record] = (await adapter.collect(ctx)).records;
