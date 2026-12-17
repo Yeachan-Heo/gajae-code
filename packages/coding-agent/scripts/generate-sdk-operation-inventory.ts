@@ -202,6 +202,8 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 	"agent_session:canReleaseDependenciesAfterDisposeFailure":
 		"in-process dependency ownership check requiring the exact disposal error, not a serializable SDK operation",
 	"agent_session:setDisposeTimeoutForTests": "test-only disposal timeout seam, not a user-facing SDK control seam",
+	"agent_session:getSdkCommandContextForTests":
+		"test-only SDK command context accessor for testing SDK extension behavior, not a user-facing SDK control seam",
 	"agent_session:trackPostPromptTaskForTests": "test-only post-prompt task seam, not a user-facing SDK control seam",
 	"agent_session:requestWorkerIntegrationForTests":
 		"test-only worker integration seam, not a user-facing SDK control seam",
