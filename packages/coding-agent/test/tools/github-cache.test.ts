@@ -1158,6 +1158,48 @@ describe("Credential scrubbing in cached data", () => {
 			expect(payloadJson).toContain(normalPath);
 		});
 
+		it("[P2] redacts fine-grained GitHub PAT-shaped paths in metadata and rendered output", () => {
+			const fineGrained = "github_pat_11ABCDEFG0hijklmnopq_RSTUVWXYZ0123456789abcdefghijklmnopqr";
+			const tokenPath = `src/${fineGrained}_config.json`;
+			const normalPath = "src/main.ts";
+
+			const diffPayload: Record<string, unknown> = {
+				unified: `diff --git a/${tokenPath} b/${tokenPath}\nindex 1111111..2222222 100644\n--- a/${tokenPath}\n+++ b/${tokenPath}\n@@ -1 @@\n-secret\n+newsecret\n`,
+				files: [
+					{
+						path: tokenPath,
+						oldPath: tokenPath,
+						startOffset: 0,
+						endOffset: 100,
+					},
+					{
+						path: normalPath,
+						startOffset: 100,
+						endOffset: 200,
+					},
+				],
+			};
+
+			putCached({
+				repo: TEST_REPO,
+				kind: "pr-diff" as const,
+				number: 105,
+				includeComments: false,
+				payload: diffPayload,
+				rendered: diffPayload.unified as string,
+				authKey: TEST_AUTH_KEY,
+			});
+
+			const cached = getCached(TEST_REPO, "pr-diff", 105, false, TEST_AUTH_KEY);
+			expect(cached).not.toBeNull();
+			if (!cached) return;
+
+			const payloadJson = JSON.stringify(cached.payload);
+			expect(payloadJson).not.toContain(fineGrained);
+			expect(cached.rendered).not.toContain(fineGrained);
+			expect(payloadJson).toContain(normalPath);
+		});
+
 		it("[P2] redacts AWS and generic token-shaped paths in metadata and rendered output", () => {
 			const awsPath = "src/AKIAABCDEFGHIJKLMNOP.ts";
 			const hexPath = "src/deadbeef0123456789abcdef00.ts";

@@ -15,6 +15,10 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 			'Authorization:\n  return "«redacted»";',
 		);
 		expect(redactCrashSecrets("Authorization:\n  return value;")).toBe("Authorization:\n  return value;");
+		// Unindented source-like continuations must redact literal values too.
+		expect(redactCrashSecrets('Authorization:\nreturn "opaque-private-value";')).toBe(
+			'Authorization:\nreturn "«redacted»";',
+		);
 	});
 
 	it("preserves exact minimum-length redaction boundaries across all rules", () => {

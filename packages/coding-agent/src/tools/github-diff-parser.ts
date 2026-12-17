@@ -378,6 +378,10 @@ export function isCredentialShapedPathComponent(component: string): boolean {
 	if (/(^|[-_.\s])(?:ghp|gho|ghu|ghs|ghr)_[a-zA-Z0-9_]+/i.test(component)) {
 		return true;
 	}
+	// Fine-grained GitHub PATs (github_pat_<20+>) are recognized by the shared crash redactor.
+	if (/(^|[-_.\s])github_pat_[A-Za-z0-9_]{20,}/.test(component)) {
+		return true;
+	}
 
 	// Check for AWS access key patterns (AKIA followed by 16 uppercase alphanumeric)
 	if (/AKIA[0-9A-Z]{16}/i.test(component)) {

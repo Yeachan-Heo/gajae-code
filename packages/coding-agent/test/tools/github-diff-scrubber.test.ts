@@ -50,6 +50,14 @@ describe("unified diff scrubber", () => {
 		expect(scrubbed).toContain('return "«redacted»";');
 	});
 
+	it("redacts unindented source-like Authorization continuations after projection", () => {
+		const diff = [...HEADER, "@@ -1,1 +1,2 @@", " Authorization:", '+return "opaque-private-value";'].join("\n");
+		const scrubbed = scrubUnifiedDiff(diff);
+		expect(scrubbed).not.toContain("opaque-private-value");
+		expect(scrubbed).toContain('+return "«redacted»";');
+		expect(scrubbed.split("\n")).toHaveLength(diff.split("\n").length);
+	});
+
 	it("preserves ordinary partial-hunk content and keeps the opaque-scalar fallback scoped to partial hunks", () => {
 		const partial = [
 			...HEADER,
@@ -480,6 +488,40 @@ describe("unified diff scrubber", () => {
 
 				// Credential-shaped path in rename headers should be redacted
 				expect(scrubbed).not.toContain("api-secret-key");
+			});
+
+			it("[P2] scrubs fine-grained GitHub PAT-shaped paths in diff headers and rename/copy headers", () => {
+				const canary = "github_pat_11ABCDEFG0hijklmnopq_RSTUVWXYZ0123456789abcdefghijklmnopqr";
+				expect(isCredentialShapedPathComponent(canary)).toBe(true);
+				expect(isCredentialShapedPathComponent(`github_pat_${"a".repeat(19)}`)).toBe(false);
+				const diffs = [
+					[
+						`diff --git a/src/${canary}.ts b/src/${canary}.ts`,
+						"index 1111111..2222222 100644",
+						`--- a/src/${canary}.ts`,
+						`+++ b/src/${canary}.ts`,
+						"@@ -1,1 +1,1 @@",
+						" const x = 1;",
+					].join("\n"),
+					[
+						`diff --git "a/src/${canary} file.ts" "b/src/${canary} file.ts"`,
+						"similarity index 100%",
+						`rename from "src/${canary} file.ts"`,
+						`rename to "src/${canary} file.ts"`,
+					].join("\n"),
+					[
+						`diff --git a/src/${canary}.ts b/src/copy.ts`,
+						"similarity index 100%",
+						`copy from src/${canary}.ts`,
+						"copy to src/copy.ts",
+					].join("\n"),
+				];
+				for (const diff of diffs) {
+					const scrubbed = scrubUnifiedDiff(diff);
+					expect(scrubbed).not.toContain(canary);
+					expect(scrubbed).toContain("file-redacted");
+					expect(scrubbed.split("\n")).toHaveLength(diff.split("\n").length);
+				}
 			});
 
 			it("[P2] scrubs C-quoted rename and copy paths containing credential tokens", () => {

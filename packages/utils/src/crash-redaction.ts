@@ -475,12 +475,13 @@ function redactCrashSecretsWithRules(text: string, rules: CredentialRedactionRul
 			redacted = redacted.replace(rules.authValuePattern, (_match, prefix: string) => `${prefix}«redacted»`);
 		}
 		if (hasColon && redacted.length >= 6 && AUTH_LABEL_CANDIDATE_PATTERN.test(redacted)) {
-			redacted = redacted.replace(CREDENTIAL_AUTHORIZATION_VALUE_PATTERN, (_match: string, prefix: string) =>
-				parseCredentialYamlBlockScalarHeader(_match) !== undefined ||
-				(rules !== V1_CREDENTIAL_REDACTION_RULES && isSourceLabelValue(_match, prefix))
-					? _match
-					: `${prefix}«redacted»`,
-			);
+			redacted = redacted.replace(CREDENTIAL_AUTHORIZATION_VALUE_PATTERN, (_match: string, prefix: string) => {
+				if (parseCredentialYamlBlockScalarHeader(_match) !== undefined) return _match;
+				if (rules !== V1_CREDENTIAL_REDACTION_RULES && isSourceLabelValue(_match, prefix)) {
+					return redactSourceLabelValue(_match, prefix);
+				}
+				return `${prefix}«redacted»`;
+			});
 		}
 		// Escaped delimiters support JSON nested in diagnostic strings. Quoted scalar
 		// values stay within one physical line; closed values also require a field
@@ -613,9 +614,14 @@ function isSourceLabelValue(match: string, prefix: string): boolean {
 	return /^\s*Authorization:[ \t]*\n/i.test(prefix) && isSourceStatement(match.slice(prefix.length));
 }
 
+function redactSourceLabelValue(match: string, prefix: string): string {
+	// Source syntax is not a trust boundary: still redact credential-bearing literals.
+	return `${prefix}${redactSourceCredentials(match.slice(prefix.length))}`;
+}
+
 function redactCredentialValuePreservingSource(...args: Parameters<typeof redactCredentialValue>): string {
 	const [match, prefix] = args;
-	if (isSourceLabelValue(match, prefix)) return match;
+	if (isSourceLabelValue(match, prefix)) return redactSourceLabelValue(match, prefix);
 	if (/^[[{]\s*$/.test(match.slice(prefix.length))) return match;
 	return redactCredentialValue(...args);
 }
@@ -1049,10 +1055,11 @@ function redactCrashSecretsWithRulesPreservingLines(text: string, rules: Credent
 	redacted = replacePreservingLines(
 		redacted,
 		CREDENTIAL_AUTHORIZATION_VALUE_PATTERN,
-		(_match: string, prefix: string) =>
-			parseCredentialYamlBlockScalarHeader(_match) !== undefined || isSourceLabelValue(_match, prefix)
-				? _match
-				: `${prefix}«redacted»`,
+		(_match: string, prefix: string) => {
+			if (parseCredentialYamlBlockScalarHeader(_match) !== undefined) return _match;
+			if (isSourceLabelValue(_match, prefix)) return redactSourceLabelValue(_match, prefix);
+			return `${prefix}«redacted»`;
+		},
 	);
 
 	if (rules.assignmentCandidatePattern.test(redacted)) {
