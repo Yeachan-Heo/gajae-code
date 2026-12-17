@@ -4,7 +4,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { clampThinkingLevelForModel, Effort, getSupportedEfforts } from "@gajae-code/ai";
-import { getAgentDbPath, getAgentDir, logger, setAgentDir } from "@gajae-code/utils";
+import { getAgentDbPath, getAgentDir, hookFetch, logger, setAgentDir } from "@gajae-code/utils";
 import { YAML } from "bun";
 import { parseSetupArgs } from "../src/cli/setup-cli";
 import { prepareModelProfileActivation } from "../src/config/model-profile-activation";
@@ -763,6 +763,140 @@ describe("provider onboarding setup core", () => {
 		expect(result.modelIds).toEqual([]);
 		expect(formatProviderSetupResult(result)).toContain("Models: discovered automatically");
 		expect(provider?.models).toBeUndefined();
+	});
+
+	it("adds Impact Relay with automatic discovery and Claude ids pinned to Chat Completions", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({ preset: "impact-relay", modelsPath });
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as {
+			providers?: Record<
+				string,
+				{
+					baseUrl?: string;
+					api?: string;
+					apiKeyEnv?: string;
+					discovery?: unknown;
+					compat?: Record<string, unknown>;
+					models?: Array<{ id: string }>;
+				}
+			>;
+		};
+		const provider = parsed.providers?.["impact-relay"];
+
+		expect(result.providerId).toBe("impact-relay");
+		expect(result.presetName).toBe("Impact Relay");
+		expect(provider).toMatchObject({
+			baseUrl: "https://api.impact-relay.com/v1",
+			api: "openai-completions",
+			apiKeyEnv: "IMPACT_API_KEY",
+			discovery: { type: "openai-models-list", apiByModelPrefix: { claude: "openai-completions" } },
+		});
+		expect(provider?.compat).toBeUndefined();
+		expect(result.modelIds).toEqual([]);
+		expect(formatProviderSetupResult(result)).toContain("Models: discovered automatically");
+		expect(provider?.models).toBeUndefined();
+		expect(findProviderPreset("impactrelay")?.id).toBe("impact-relay");
+	});
+
+	it.each(["impact-relay", "relay-alt"])("applies Impact Relay discovery under %s", async providerId => {
+		const modelsPath = await tempModelsPath();
+		await addApiCompatibleProvider({ preset: "impact-relay", providerId, modelsPath });
+		const authStorage = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		authStorage.setRuntimeApiKey(providerId, "test-key");
+		using _hook = hookFetch(input => {
+			const url = String(input);
+			if (url !== "https://api.impact-relay.com/v1/models") {
+				throw new Error(`Unexpected URL: ${url}`);
+			}
+			const pricing = {
+				unit: "usd_per_1m_tokens",
+				input: 0.1,
+				output: 0.5,
+				cached_input: 0.005,
+				cache_write: 0.125,
+			};
+			// Row shapes copied from the live catalog: Claude rows carry
+			// `owned_by: anthropic`, which auto-detection maps to Anthropic Messages.
+			return new Response(
+				JSON.stringify({
+					object: "list",
+					data: [
+						{ id: "gpt-6.2-sol", object: "model", owned_by: "openai", pricing },
+						{ id: "claude-sonnet-5-5", object: "model", owned_by: "anthropic", pricing },
+						{
+							id: "deepseek-v4.1-flash-free",
+							object: "model",
+							owned_by: "free",
+							pricing: { unit: pricing.unit, input: 0, output: 0, cached_input: 0, cache_write: 0 },
+						},
+						{ id: "relay-vision-fixture", architecture: { input_modalities: ["text", "image"] }, pricing },
+						{
+							id: "relay-token-fixture",
+							capabilities: ["vision"],
+							pricing_per_token: {
+								currency: "USD",
+								prompt: "0.000001",
+								completion: "0.000004",
+								input_cache_read: "0.00000025",
+								input_cache_write: "0.000002",
+							},
+						},
+						{
+							id: "relay-reasoning-fixture",
+							capabilities: ["reasoning"],
+							reasoning_efforts: ["low", "medium", "high"],
+							pricing,
+						},
+						{ id: "relay-unpriced" },
+						{ id: "relay-unknown-unit", pricing: { ...pricing, unit: "credits" } },
+					],
+				}),
+				{ status: 200, headers: { "Content-Type": "application/json" } },
+			);
+		});
+		try {
+			const registry = new ModelRegistry(authStorage, modelsPath);
+			await registry.refreshProvider(providerId);
+
+			expect(registry.find(providerId, "claude-sonnet-5-5")?.api).toBe("openai-completions");
+			expect(registry.find(providerId, "gpt-6.2-sol")?.api).toBe("openai-completions");
+			expect(registry.find(providerId, "deepseek-v4.1-flash-free")?.api).toBe("openai-completions");
+			expect(registry.find(providerId, "deepseek-v4.1-flash-free")?.cost.input).toBe(0);
+			expect(registry.find(providerId, "relay-vision-fixture")).toMatchObject({
+				input: ["text", "image"],
+				cost: { input: 0.1, output: 0.5, cacheRead: 0.005, cacheWrite: 0.125 },
+			});
+			expect(registry.find(providerId, "relay-token-fixture")).toMatchObject({
+				input: ["text", "image"],
+				cost: { input: 1, output: 4, cacheRead: 0.25, cacheWrite: 2 },
+			});
+			const reasoningModel = registry.find(providerId, "relay-reasoning-fixture");
+			expect(reasoningModel).toMatchObject({
+				reasoning: true,
+				thinking: {
+					mode: "effort",
+					minLevel: Effort.Low,
+					maxLevel: Effort.High,
+					defaultLevel: Effort.Medium,
+					levels: [Effort.Low, Effort.Medium, Effort.High],
+				},
+			});
+			if (!reasoningModel) throw new Error("Expected unreferenced reasoning model to be discovered");
+			expect(getSupportedEfforts(reasoningModel)).toEqual([Effort.Low, Effort.Medium, Effort.High]);
+			const reasoningCompat = reasoningModel.compat as
+				| { supportsReasoningEffort?: boolean; reasoningEffortMap?: Record<string, string> }
+				| undefined;
+			expect(reasoningCompat?.supportsReasoningEffort).toBe(true);
+			expect(reasoningCompat?.reasoningEffortMap).toMatchObject({
+				[Effort.Low]: "low",
+				[Effort.Medium]: "medium",
+				[Effort.High]: "high",
+			});
+			expect(registry.find(providerId, "relay-unpriced")).toBeUndefined();
+			expect(registry.find(providerId, "relay-unknown-unit")).toBeUndefined();
+		} finally {
+			authStorage.close();
+		}
 	});
 
 	it("loads the generated Alibaba Token Plan config into ModelRegistry with per-model routing and exact profile efforts", async () => {

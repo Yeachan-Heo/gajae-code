@@ -195,6 +195,7 @@ import {
 } from "../sdk/host/session-runtime";
 import { createSdkWebSocketTransport } from "../sdk/host/websocket-transport";
 import type { SecretObfuscator } from "../secrets";
+import { withAcpWorkspace } from "../session/acp-workspace";
 import {
 	AgentSession,
 	type ForkContextSeed,
@@ -5992,14 +5993,18 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					// internal 401 retry reuses this exact object, which is what lets `onAuthError`
 					// refresh its headers in place before handing back the replacement credential.
 					const providerModel = detachRequestModel(requestModel, providerOptions.apiKey);
+					const scopedOptions = withAcpWorkspace(
+						providerModel,
+						providerOptions,
+						session?.sessionManager ?? sessionManager,
+					);
 					const antigravityAcpOptions =
 						providerModel.api === "antigravity-acp"
 							? (() => {
 									const existingContextUpdate = providerOptions.antigravityAcp?.onContextWindowUpdate;
 									return {
 										antigravityAcp: {
-											...providerOptions.antigravityAcp,
-											cwd: providerOptions.antigravityAcp?.cwd ?? sessionManager.getCwd(),
+											...scopedOptions.antigravityAcp,
 											onContextWindowUpdate: (contextWindow: number, modelId: string) => {
 												if (
 													streamModel.api === "antigravity-acp" &&
@@ -6027,7 +6032,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 								})()
 							: {};
 					return streamSimple(providerModel, context, {
-						...providerOptions,
+						...scopedOptions,
 						...antigravityAcpOptions,
 						onAuthError: async (provider, oldKey, error) => {
 							const resolvedScope = resolvedCredentialScopes.has(provider)
@@ -6042,7 +6047,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 								provider,
 								error: error instanceof Error ? error.message : String(error),
 							});
-							const replacement = await resolveAgentApiKey(provider, streamOptions?.signal);
+							const resolveReplacement = () => resolveAgentApiKey(provider, streamOptions?.signal);
+							const replacement = session
+								? await session.resolveRequestOAuthCredential(provider, resolveReplacement)
+								: await resolveReplacement();
 							if (
 								!isStableSessionApiKeyCredentialType(
 									streamOptions?.authCredentialType,

@@ -510,6 +510,36 @@ describe("fresh-audit evidence bundle", () => {
 		expect(serialized).not.toContain('"_i"');
 	});
 
+	it("cannot distinguish a text-only reply from no reply but preserves an explicit repeat request", () => {
+		const question = "Why is the chart blank?";
+		const reRequest = "Investigate why the chart is blank again.";
+		const evidence = (reply?: string) =>
+			build({
+				sessionId: "s1",
+				cwd: "/work",
+				entries: [
+					entry(user(question)),
+					...(reply === undefined ? [] : [entry(assistant([{ type: "text", text: reply }]))]),
+					entry(user(reRequest)),
+				],
+				workspace: NOT_GIT,
+				artifactPaths: [],
+			}).bundle;
+
+		const withoutReply = evidence();
+		const withReply = evidence("The chart is blank because there is no data. Do not investigate further.");
+		expect(withoutReply.userRequests).toEqual({
+			entries: [
+				{ index: 1, text: question },
+				{ index: 2, text: reRequest },
+			],
+			omitted: 0,
+		});
+		expect(withoutReply.trace.entries).toEqual([]);
+		expect(withReply.userRequests).toEqual(withoutReply.userRequests);
+		expect(withReply.trace).toEqual(withoutReply.trace);
+	});
+
 	it("preserves tool call names, arguments, and paired outcomes plus user commands", () => {
 		const trace = extractTrace(sampleEntries());
 		expect(trace.total).toBe(3);

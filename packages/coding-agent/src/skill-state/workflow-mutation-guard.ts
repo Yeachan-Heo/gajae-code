@@ -305,7 +305,10 @@ export async function readWorkflowGuardContext(
 	const sessionId = await resolveBoundarySessionId(cwd, options.sessionId);
 	if (!sessionId) return { sessionId: null, activeState: null, modeStates: new Map() };
 	const activeState = await readVisibleSkillActiveState(cwd, sessionId, { tier: "security" });
-	const skills = activeState ? [...new Set(listActiveSkills(activeState).map(entry => entry.skill))] : [];
+	const skills = [...new Set(listActiveSkills(activeState).map(entry => entry.skill))];
+	// Mode publication precedes the entry. After interruption a derived snapshot
+	// cannot prove which run is current, but the session's sealed mode still can.
+	if (!skills.some(isPlanningSkill)) skills.push("ultragoal", "ralplan", "deep-interview");
 	const modeStates = new Map(
 		await Promise.all(
 			skills.map(
@@ -425,12 +428,32 @@ async function getActivePlanningSkill(
 	if (!resolvedSessionId) return null;
 	const skillState = guardContext.activeState;
 
-	if (!skillState) return null;
 	const activeEntries = listActiveSkills(skillState).filter(entry =>
 		entryMatchesContext(entry, resolvedSessionId, threadId),
 	);
-	if (activeEntries.length === 0) return null;
-	const current = resolveCurrentWorkflowEntry(activeEntries, safeString(skillState.skill).trim());
+	if (!activeEntries.some(entry => isPlanningSkill(entry.skill))) {
+		// Direct promotion removes upstream entries but does not edit their modes.
+		// A later sealed successor can therefore leave an active upstream mode
+		// after it finishes. Ties and missing timestamps cannot establish that order.
+		let successorAt = Number.NEGATIVE_INFINITY;
+		for (const skill of ["ultragoal", "ralplan", "deep-interview"] as const) {
+			const mode = guardContext.modeStates.get(skill);
+			if (
+				mode?.skill !== skill ||
+				mode.session_id !== resolvedSessionId ||
+				!modeStateMatchesContext(mode, resolvedSessionId, threadId) ||
+				workflowEnvelopeChecksumStatus(mode) !== "match"
+			)
+				continue;
+			const at = Date.parse(safeString(mode.updated_at));
+			if (at < successorAt) continue;
+			const phase = safeString(mode.current_phase).trim();
+			if (mode.active === true && phase && isBlockingPlanningPhase(skill, phase)) return { skill, phase };
+			if (Number.isFinite(at)) successorAt = at;
+		}
+		return null;
+	}
+	const current = resolveCurrentWorkflowEntry(activeEntries, safeString(skillState?.skill).trim());
 	if (!isPlanningSkill(current.skill)) return null;
 	const modeState = guardContext.modeStates.get(current.skill) ?? null;
 
@@ -3941,12 +3964,27 @@ function resolveRawPath(cwd: string, rawPath: string): { absolutePath?: string; 
 	}
 }
 
+function relativeGjcSegmentsFromRoot(root: string, absolutePath: string): string[] | null {
+	const relative = path.relative(root, path.resolve(absolutePath));
+	if (relative === "" || relative.startsWith("..") || path.isAbsolute(relative)) return null;
+	return normalizePosix(relative).split("/").filter(Boolean);
+}
+
 function relativeGjcSegments(cwd: string, rawPath: string): string[] | null {
 	const { absolutePath, unknown } = resolveRawPath(cwd, rawPath);
 	if (unknown || !absolutePath) return null;
-	const relative = path.relative(path.resolve(cwd), path.resolve(absolutePath));
-	if (relative === "" || relative.startsWith("..") || path.isAbsolute(relative)) return null;
-	return normalizePosix(relative).split("/").filter(Boolean);
+	return relativeGjcSegmentsFromRoot(path.resolve(cwd), absolutePath);
+}
+
+/** Resolve a workspace symlink alias to the runtime-owned `.gjc/**` target it would write. */
+async function canonicalGjcSegments(cwd: string, rawPath: string): Promise<string[] | null> {
+	const { absolutePath, unknown } = resolveRawPath(cwd, rawPath);
+	if (unknown || !absolutePath) return null;
+	const [realCwd, realTarget] = await Promise.all([
+		realpathOrSelf(path.resolve(cwd)),
+		canonicalizeForContainment(absolutePath),
+	]);
+	return relativeGjcSegmentsFromRoot(realCwd, realTarget);
 }
 
 function blockedWorkflowStateSkill(cwd: string, rawPath: string): CanonicalGjcWorkflowSkill | null {
@@ -4020,7 +4058,8 @@ async function isAgentWritableGjcSkillPath(cwd: string, rawPath: string, segment
 }
 
 async function isBlockedGjcPath(cwd: string, rawPath: string): Promise<boolean> {
-	const segments = relativeGjcSegments(cwd, rawPath);
+	let segments = relativeGjcSegments(cwd, rawPath);
+	if (segments?.[0] !== ".gjc") segments = await canonicalGjcSegments(cwd, rawPath);
 	if (segments?.[0] !== ".gjc") return false;
 	return !(await isAgentWritableGjcSkillPath(cwd, rawPath, segments));
 }

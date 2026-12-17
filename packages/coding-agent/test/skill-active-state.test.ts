@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { activeStateDir, modeStatePath } from "../src/gjc-runtime/session-layout";
+import { activeEntryPath, activeStateDir, modeStatePath } from "../src/gjc-runtime/session-layout";
 import { removeActiveEntry, writeActiveEntry, writeGuardedJsonAtomic } from "../src/gjc-runtime/state-writer";
 import {
 	applyHandoffToActiveState,
@@ -441,6 +441,39 @@ describe("GJC skill-active state", () => {
 		});
 	});
 
+	it("retains the upstream entry until a successor is durably published", async () => {
+		await withTempCwd(async cwd => {
+			const sessionId = "promotion";
+			const upstream = activeEntryPath(cwd, sessionId, "deep-interview");
+			const next = activeEntryPath(cwd, sessionId, "ralplan");
+			await syncSkillActiveState({ cwd, sessionId, skill: "deep-interview", phase: "interviewing", active: true });
+			const before = await fs.readFile(upstream, "utf8");
+			const publish = (sourceRevision: number) =>
+				syncSkillActiveState({ cwd, sessionId, skill: "ralplan", phase: "planner", active: true, sourceRevision });
+			await fs.mkdir(next);
+			await expect(publish(1)).rejects.toThrow();
+			expect(await fs.readFile(upstream, "utf8")).toBe(before);
+			await fs.rmdir(next);
+			await writeActiveEntry(
+				cwd,
+				{ sessionId },
+				"ralplan",
+				{ skill: "ralplan", session_id: sessionId, active: false, phase: "handoff" },
+				{ cwd, sourceRevision: 2 },
+			);
+			expect((await publish(1))?.written).toBe(false);
+			expect(await fs.readFile(upstream, "utf8")).toBe(before);
+			expect((await publish(3))?.written).toBe(true);
+			await expect(fs.stat(upstream)).rejects.toMatchObject({ code: "ENOENT" });
+			// Replay the two-entry interval before cleanup, with a cold reader.
+			await fs.writeFile(upstream, before);
+			invalidateVisibleSkillActiveStateCache(cwd, sessionId);
+			expect(listActiveSkills(await readVisibleSkillActiveState(cwd, sessionId)).map(e => e.skill)).toEqual([
+				"ralplan",
+			]);
+		});
+	});
+
 	it("derived active-state HUD stale-skips when incoming source revision is not newer", async () => {
 		await withTempCwd(async cwd => {
 			const { sessionPath } = getSkillActiveStatePaths(cwd, "sess-rev");
@@ -620,7 +653,7 @@ describe("GJC skill-active state", () => {
 				path.join(activeDir, "ultragoal.json"),
 				JSON.stringify({
 					skill: "ultragoal",
-					phase: "active",
+					phase: "goal-planning",
 					active: true,
 					updated_at: "2026-01-01T00:10:00.000Z",
 					hud: { version: 1, summary: "session-less fallback hud" },
@@ -631,6 +664,9 @@ describe("GJC skill-active state", () => {
 			expect(visible?.active_skills?.map(entry => entry.skill)).toEqual(["ultragoal"]);
 			expect(visible?.active_skills?.[0]?.session_id).toBe("sess-exact");
 			expect(visible?.active_skills?.[0]?.hud?.summary).toBe("exact hud");
+			expect(visible?.active_skills?.[0]?.phase).toBe("goal-planning");
+			await fs.unlink(path.join(activeDir, "ultragoal.json"));
+			expect(await readVisibleSkillActiveState(cwd, "sess-exact", { bypassCache: true })).toBeNull();
 		});
 	});
 
