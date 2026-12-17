@@ -2390,6 +2390,17 @@ pub fn exact_restore(
 	platform::exact_restore(Path::new(&detached_path), Path::new(&original_path), &identity)
 }
 
+/// Flush a directory entry change (creation, rename, or unlink) to durable
+/// storage. On Windows this calls `FlushFileBuffers` on a directory handle,
+/// which Node's `FileHandle.sync` cannot provide for directories.
+#[napi]
+pub fn flush_directory_entry_path(path: String) -> NativeExactUnlinkResult {
+	if path.contains('\0') {
+		return NativeExactUnlinkResult::failure("invalid_request");
+	}
+	platform::flush_directory_entry_path(Path::new(&path))
+}
+
 #[napi]
 pub fn rename_no_replace_path(
 	source_path: String,
@@ -7039,6 +7050,17 @@ pub(crate) mod platform {
 			libc::close(destination_parent);
 		}
 		result
+	}
+
+	pub(super) fn flush_directory_entry_path(path: &Path) -> NativeExactUnlinkResult {
+		let file = match File::open(path) {
+			Ok(file) => file,
+			Err(error) => return NativeExactUnlinkResult::failure(super::io_code(&error)),
+		};
+		match file.sync_all() {
+			Ok(()) => NativeExactUnlinkResult::success(),
+			Err(error) => NativeExactUnlinkResult::failure(super::io_code(&error)),
+		}
 	}
 
 	#[expect(
@@ -12006,7 +12028,8 @@ mod platform {
 	use windows_sys::Win32::{
 		Foundation::{
 			CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_FILE_NOT_FOUND,
-			ERROR_PATH_NOT_FOUND, GENERIC_ALL, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+			ERROR_PATH_NOT_FOUND, GENERIC_ALL, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
+			INVALID_HANDLE_VALUE, LocalFree,
 		},
 		Security::{
 			ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION,
@@ -12024,9 +12047,10 @@ mod platform {
 			FILE_BASIC_INFO, FILE_BEGIN, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
 			FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE,
 			FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
-			FileDispositionInfo, GetFileInformationByHandle, GetFinalPathNameByHandleW,
-			GetVolumeInformationByHandleW, OPEN_EXISTING, READ_CONTROL, ReadFile,
-			SetFileInformationByHandle, SetFilePointerEx, VOLUME_NAME_GUID, WRITE_DAC, WRITE_OWNER,
+			FileDispositionInfo, FlushFileBuffers, GetFileInformationByHandle,
+			GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, OPEN_EXISTING, READ_CONTROL,
+			ReadFile, SetFileInformationByHandle, SetFilePointerEx, VOLUME_NAME_GUID, WRITE_DAC,
+			WRITE_OWNER,
 		},
 		System::Threading::{GetCurrentProcess, OpenProcessToken},
 	};
@@ -13798,6 +13822,22 @@ mod platform {
 
 	pub(super) fn rename_directory_path_no_replace(_: &Path, _: &Path) -> NativeExactUnlinkResult {
 		NativeExactUnlinkResult::failure("atomic_unavailable")
+	}
+
+	pub(super) fn flush_directory_entry_path(path: &Path) -> NativeExactUnlinkResult {
+		let handle = match open_exact(path, "directory", GENERIC_READ | GENERIC_WRITE | FILE_TRAVERSE)
+		{
+			Ok(handle) => handle,
+			Err(result) => {
+				return NativeExactUnlinkResult::failure(result.code.as_deref().unwrap_or("io_error"));
+			},
+		};
+		let flushed = unsafe { FlushFileBuffers(handle.target) } != 0;
+		if flushed {
+			NativeExactUnlinkResult::success()
+		} else {
+			NativeExactUnlinkResult::failure(last_error_code())
+		}
 	}
 
 	pub(super) fn rename_path_no_replace(
@@ -15892,6 +15932,9 @@ mod platform {
 		NativeCanonicalDirectoryIdentity::failure("identity_unavailable")
 	}
 	pub(super) fn rename_path_no_replace(_: &Path, _: &Path) -> NativeExactUnlinkResult {
+		NativeExactUnlinkResult::failure("atomic_unavailable")
+	}
+	pub(super) fn flush_directory_entry_path(_: &Path) -> NativeExactUnlinkResult {
 		NativeExactUnlinkResult::failure("atomic_unavailable")
 	}
 	pub(super) fn rename_directory_path_no_replace(_: &Path, _: &Path) -> NativeExactUnlinkResult {

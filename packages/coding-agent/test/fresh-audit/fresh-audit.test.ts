@@ -7550,13 +7550,26 @@ describe("fresh-audit publication and sharing", () => {
 			const started = await runNativeRalplanCommand(["--session-id", sourceId, "Plan exports"], cwd);
 			expect(started.status, started.stderr).toBe(0);
 			const intentDir = retirement.restartCleanupIntentDir(cwd, sourceId);
+			const realCwd = fs.realpathSync(cwd);
+			const resolveOpenedPath = (name: string): string => {
+				const match = /^\/proc\/self\/fd\/(\d+)(?:\/(.*))?$/.exec(name);
+				if (!match) return name;
+				try {
+					const descriptor = fs.readlinkSync(`/proc/self/fd/${match[1]}`);
+					return match[2] ? path.join(descriptor, match[2]) : descriptor;
+				} catch {
+					return name;
+				}
+			};
 			const events: string[] = [];
 			const open = fsPromises.open;
 			const rename = fsPromises.rename;
 			const publication = vi.spyOn(fsPromises, "rename").mockImplementation(async (from, to) => {
 				await rename(from, to);
-				if (path.dirname(String(to)) === intentDir && String(to).endsWith(".json")) events.push("intent renamed");
-				if (path.basename(String(to)) === "fresh-audit-restart-source.json") events.push("pointer renamed");
+				const destination = resolveOpenedPath(String(to));
+				if (path.dirname(destination) === path.resolve(intentDir) && destination.endsWith(".json"))
+					events.push("intent renamed");
+				if (path.basename(destination) === "fresh-audit-restart-source.json") events.push("pointer renamed");
 			});
 			const record = proof.recordRestartSeedProvenance;
 			const receipt = vi.spyOn(proof, "recordRestartSeedProvenance").mockImplementation(async (...args) => {
@@ -7565,30 +7578,33 @@ describe("fresh-audit publication and sharing", () => {
 			});
 			const files = vi.spyOn(fsPromises, "open").mockImplementation(async (file, flags, mode) => {
 				const handle = await open(file, flags, mode);
-				const name = String(file);
-				const kind =
-					path.dirname(name) === intentDir && name.includes(".json.tmp.")
-						? "intent"
-						: name.includes("fresh-audit-restart-source.json.tmp.")
-							? "pointer"
-							: undefined;
-				if (
-					kind ||
-					name === cwd ||
-					name === intentDir ||
-					name === path.join(cwd, ".gjc") ||
-					path.basename(name).startsWith("_session-")
-				) {
+				const name = resolveOpenedPath(String(file));
+				const basename = path.basename(name);
+				const kind = basename.includes(".json.tmp.")
+					? basename.startsWith("fresh-audit-restart-source.json.tmp.")
+						? "pointer"
+						: "intent"
+					: undefined;
+				const directoryKind =
+					name === realCwd
+						? "parent"
+						: path.resolve(name) === path.resolve(intentDir)
+							? path.basename(intentDir)
+							: name === path.join(realCwd, ".gjc")
+								? ".gjc"
+								: basename.startsWith("_session-")
+									? "session"
+									: undefined;
+				if (kind || directoryKind) {
 					const sync = handle.sync.bind(handle);
 					vi.spyOn(handle, "sync").mockImplementation(async () => {
-						const parent = events.includes("pointer renamed") ? "pointer parent" : "parent";
 						const stage =
 							kind ??
-							(name === cwd
-								? parent
-								: path.basename(name).startsWith("_session-")
-									? "session"
-									: path.basename(name));
+							(directoryKind === "parent"
+								? events.includes("pointer renamed")
+									? "pointer parent"
+									: "parent"
+								: directoryKind!);
 						events.push(stage);
 						if (stage === failure) throw new Error("injected index sync failure");
 						await sync();
@@ -7629,6 +7645,139 @@ describe("fresh-audit publication and sharing", () => {
 			}
 		},
 	);
+
+	it("buffers an initial-open recovery warning until a subscriber attaches", async () => {
+		await submit();
+		const { session, sessionManager } = ctx;
+		const cwd = sessionManager.getCwd();
+		const sourceId = sessionManager.getSessionId();
+		const agentDir = session.getSessionAgentDir();
+		const audit = await runFreshAudit(session);
+		const started = await runNativeRalplanCommand(["--session-id", sourceId, "Plan the recovery warning"], cwd);
+		expect(started.status, started.stderr).toBe(0);
+		const interrupted = vi
+			.spyOn(retirement, "completeRestartCleanup")
+			.mockRejectedValueOnce(new Error("cut after seed receipt"));
+		try {
+			await sdkModule.restartFromAuditArtifact(session, audit.artifact).catch(() => undefined);
+		} finally {
+			interrupted.mockRestore();
+		}
+		const successor = session.sessionFile;
+		if (!successor) throw new Error("missing successor transcript");
+		const [intent] = await retirement.readRestartCleanupIntents(cwd, sourceId);
+		const receipt = path.join(agentDir, "fresh-audit-restart-seeds", `${intent.seedId}.json`);
+		if (!fs.existsSync(receipt)) throw new Error("missing persisted seed receipt");
+		await fsPromises.unlink(receipt);
+		const settings = session.settings;
+		await session.dispose();
+		const manager = await SessionManager.open(successor, SessionManager.managedDestination(cwd, agentDir));
+		const { session: reopened } = await createLifecycleSession(cwd, settings, manager, agentDir);
+		try {
+			await reopened.workflowGateToolRestoration;
+			const warning = reopened.restartCleanupWarning;
+			if (!warning) throw new Error("missing buffered restart recovery warning");
+			expect(warning).toContain("restart receipt");
+			// The constructor awaited recovery before this subscriber existed. The
+			// buffered initial-open notice must still be delivered once it attaches.
+			const received: string[] = [];
+			const stop = reopened.subscribe(event => {
+				if (event.type === "notice" && event.level === "warning" && event.source === "restart-cleanup")
+					received.push(event.message);
+			});
+			stop();
+			expect(received).toEqual([warning]);
+			const replayed: string[] = [];
+			const stopReplay = reopened.subscribe(event => {
+				if (event.type === "notice" && event.level === "warning" && event.source === "restart-cleanup")
+					replayed.push(event.message);
+			});
+			stopReplay();
+			expect(replayed).toEqual([warning]);
+		} finally {
+			await reopened.dispose();
+		}
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"prepares and abandons cleanup through a symlinked workspace cwd",
+		async () => {
+			const workspace = path.join(ctx.tempDir, "symlink-workspace");
+			const real = path.join(workspace, "real");
+			const alias = path.join(workspace, "alias");
+			await fsPromises.mkdir(real, { recursive: true });
+			await fsPromises.symlink(real, alias, "dir");
+			const sourceId = "source-symlink-workspace";
+			const successorId = "successor-symlink-workspace";
+			const seedId = "00000000-0000-4000-8000-000000000001";
+			const intent = await retirement.prepareRestartCleanup({
+				cwd: alias,
+				sourceSessionId: sourceId,
+				sourceArtifact: "artifact://1",
+				successorSessionId: successorId,
+				seedId,
+				runs: [{ skill: "ralplan" }],
+			});
+			expect(intent.seedId).toBe(seedId);
+			const intentPath = retirement.restartCleanupIntentPath(alias, sourceId, seedId);
+			const pointerPath = path.join(sessionStateDir(real, successorId), "fresh-audit-restart-source.json");
+			expect(await Bun.file(intentPath).json()).toMatchObject({
+				kind: "fresh_audit_restart_cleanup",
+				seedId,
+			});
+			expect(await Bun.file(pointerPath).json()).toMatchObject({ seedId });
+			await retirement.abandonRestartCleanup(alias, intent);
+			await expect(fsPromises.lstat(intentPath)).rejects.toThrow();
+			await expect(fsPromises.lstat(pointerPath)).rejects.toThrow();
+		},
+	);
+
+	it("barriers Win32 cleanup index renames before returning from preparation", async () => {
+		const cwd = path.join(ctx.tempDir, "win32-workspace");
+		await fsPromises.mkdir(cwd, { recursive: true });
+		const realCwd = await fsPromises.realpath(cwd);
+		const sourceId = "source-win32-workspace";
+		const successorId = "successor-win32-workspace";
+		const seedId = "00000000-0000-4000-8000-000000000002";
+		const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+		const originalHook = stateWriter.StateWriterTestHooks.flushWindowsPublicationDirectory;
+		const realRename = fsPromises.rename.bind(fsPromises);
+		const events: string[] = [];
+		const renameSpy = vi.spyOn(fsPromises, "rename").mockImplementation(async (from, to) => {
+			const basename = path.basename(String(to));
+			if (basename === `${seedId}.json` || basename === "fresh-audit-restart-source.json")
+				events.push(`rename:${basename}`);
+			return realRename(from, to);
+		});
+		try {
+			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+			stateWriter.StateWriterTestHooks.flushWindowsPublicationDirectory = directory => {
+				events.push(`barrier:${path.relative(realCwd, directory) || "."}`);
+			};
+			const intent = await retirement.prepareRestartCleanup({
+				cwd,
+				sourceSessionId: sourceId,
+				sourceArtifact: "artifact://2",
+				successorSessionId: successorId,
+				seedId,
+				runs: [{ skill: "ralplan" }],
+			});
+			expect(intent.seedId).toBe(seedId);
+			const intentRename = events.indexOf(`rename:${seedId}.json`);
+			const pointerRename = events.indexOf("rename:fresh-audit-restart-source.json");
+			expect(intentRename).toBeGreaterThanOrEqual(0);
+			expect(pointerRename).toBeGreaterThan(intentRename);
+			expect(events.slice(intentRename + 1, pointerRename)).toContain("barrier:.gjc");
+			expect(events.slice(pointerRename + 1)).toContain("barrier:.gjc");
+			expect(events.slice(pointerRename + 1)).toContain("barrier:.");
+		} finally {
+			stateWriter.StateWriterTestHooks.flushWindowsPublicationDirectory = originalHook;
+			if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
+			renameSpy.mockRestore();
+		}
+		const intentPath = retirement.restartCleanupIntentPath(cwd, sourceId, seedId);
+		expect(await Bun.file(intentPath).json()).toMatchObject({ seedId });
+	});
 
 	it.each(["SDK", "TUI"])("keeps retirement preparation paths out of %s errors", async route => {
 		const cwd = ctx.tempDir;

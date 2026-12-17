@@ -3790,6 +3790,8 @@ export class AgentSession {
 	#eventListenerSnapshot: readonly AgentSessionEventListener[] = Object.freeze([]);
 	/** Resolution-time switches that occur before a consumer can subscribe. */
 	#pendingFallbackSwitches: Extract<AgentSessionEvent, { type: "model_fallback_switched" }>[] = [];
+	/** Recovery notices produced during startup before any consumer can subscribe. */
+	#pendingRestartCleanupNotices: Extract<AgentSessionEvent, { type: "notice" }>[] = [];
 
 	#rebuildEventListenerSnapshot(): void {
 		this.#eventListenerSnapshot = Object.freeze([...this.#eventListeners]);
@@ -9732,6 +9734,10 @@ export class AgentSession {
 	 * react to (e.g. background queue flush failures).
 	 */
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void {
+		if (source === "restart-cleanup" && this.#eventListeners.length === 0) {
+			this.#pendingRestartCleanupNotices.push({ type: "notice", level, message, source });
+			return;
+		}
 		this.#emit({ type: "notice", level, message, source });
 	}
 
@@ -14357,17 +14363,24 @@ export class AgentSession {
 		if (options?.replayPendingFallbackSwitches !== false) {
 			for (const event of this.#pendingFallbackSwitches.splice(0)) listener(event);
 			// Startup recovery can complete before the SDK returns a subscribable session.
+			// Deliver the notices buffered by emitNotice first, then keep the transient
+			// warning replayable for later subscribers (and for the current warning after
+			// the pending buffer has been drained).
 			const warning = this.restartCleanupWarning;
+			const pendingNotices = this.#pendingRestartCleanupNotices.splice(0);
 			if (warning) {
-				this.#sessionAdmissionContext.exit(() => {
-					deliverSessionEvent(
-						listener,
-						{ type: "notice", level: "warning", message: warning, source: "restart-cleanup" },
-						error => {
+				const buffered = pendingNotices.filter(event => event.message === warning);
+				const notices: Extract<AgentSessionEvent, { type: "notice" }>[] =
+					buffered.length > 0
+						? buffered
+						: [{ type: "notice", level: "warning", message: warning, source: "restart-cleanup" }];
+				for (const notice of notices) {
+					this.#sessionAdmissionContext.exit(() => {
+						deliverSessionEvent(listener, notice, error => {
 							logger.warn("Agent session event subscriber failed", { event: "notice", error: String(error) });
-						},
-					);
-				});
+						});
+					});
+				}
 			}
 		}
 
