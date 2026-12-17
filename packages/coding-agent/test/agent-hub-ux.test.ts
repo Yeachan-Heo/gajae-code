@@ -601,3 +601,25 @@ test("untrusted labels flatten in hub detail and preview and drop bidi controls"
 	expect(preview).toContain("safe FAKE ROW");
 	await f.dispose();
 });
+
+test("IRC header acknowledges visible bodies before computing unread counts", async () => {
+	const f = await fixture({ withTasks: false, initial: "IRC" });
+	try {
+		for (let i = 0; i < 3; i++)
+			f.ledger.observe({
+				observationId: `irc-${i}`,
+				text: `message ${i}`,
+				timestamp: 1,
+				from: "alpha",
+				to: "beta",
+				kind: "incoming",
+			});
+		const frame = f.view(120, 36);
+		expect(f.ledger.unreadCount).toBe(0);
+		expect(frame).toContain("[IRC 0 unread]");
+		expect(frame).toContain("0 unread · 3 retained");
+		expect(frame).not.toContain("3 unread");
+	} finally {
+		await f.dispose();
+	}
+});

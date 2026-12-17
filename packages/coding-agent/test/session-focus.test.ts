@@ -128,7 +128,7 @@ describe("focused sub-session", () => {
 		expect(view).toContain("/project");
 		expect(view).not.toContain("Finished");
 	});
-	test("selector returns focus and subsequent input to the main editor", () => {
+	test("selector returns focus and subsequent input to the main editor", async () => {
 		for (const returnViaRoster of [false, true]) {
 			const { registry } = setup();
 			const received: string[] = [];
@@ -137,8 +137,9 @@ describe("focused sub-session", () => {
 			let hidden = false;
 			const ctx = {
 				editor,
-				settings: {},
+				settings: { getAgentDir: () => "/tmp" },
 				session: {},
+				sessionManager: { getEntries: () => [] },
 				keybindings: { getKeys: () => ["ctrl+s"] },
 				ui: {
 					showOverlay: () => ({
@@ -152,7 +153,7 @@ describe("focused sub-session", () => {
 					requestRender: () => {},
 				},
 			} as unknown as InteractiveModeContext;
-			new SelectorController(ctx).showSessionObserver(registry);
+			await new SelectorController(ctx).showSessionObserver(registry);
 			expect(focused).not.toBe(editor);
 			if (returnViaRoster) {
 				focused.handleInput("s");
@@ -299,5 +300,27 @@ describe("focused sub-session", () => {
 		expect(sent).toEqual(["b:hello"]);
 		expect(overlay.render(100).join("\n")).toContain("steer was not sent");
 		expect(overlay.render(100).join("\n")).toContain("hello");
+	});
+
+	test("streamed Task live message updates show the off-tail notice", () => {
+		const { bus, registry } = setup();
+		emit(bus, "a", { type: "message_start", message: assistant("first phrase") });
+		const overlay = new SessionObserverOverlayComponent(registry, () => {}, ["ctrl+s"]);
+		overlay.focusSession("a");
+		overlay.render(100);
+		overlay.handleInput("g");
+		emit(bus, "a", {
+			type: "message_update",
+			message: assistant("first phrase expanded"),
+			assistantMessageEvent: {
+				type: "text_delta",
+				contentIndex: 0,
+				delta: " expanded",
+				partial: assistant("first phrase expanded"),
+			},
+		} as AgentEvent);
+		overlay.refreshFromRegistry();
+		expect(overlay.hubNewOutput).toBe(true);
+		expect(overlay.render(100).join("\n")).toContain("New output — G to follow");
 	});
 });

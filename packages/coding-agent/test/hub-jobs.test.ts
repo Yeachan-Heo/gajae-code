@@ -72,4 +72,49 @@ describe("Hub Jobs", () => {
 			fixture.sessions.dispose();
 		}
 	});
+
+	test("Jobs summary deduplicates a running monitor that also appears as a job snapshot", () => {
+		const fixture = createHub({
+			...EMPTY_JOBS_SNAPSHOT,
+			monitors: [{ id: "job-1", generation: "g1", label: "tail logs", status: "running", startTime: 1 }],
+			jobs: [
+				{
+					id: "job-1",
+					kind: "bash",
+					label: "tail logs",
+					status: "running",
+					generation: "g1",
+					backgrounded: false,
+					deliveryState: "pending",
+				},
+			],
+			activeMonitorCount: 1,
+		});
+		try {
+			const view = Bun.stripANSI(fixture.hub.render(140).join("\n"));
+			expect(view).toContain("Running 1");
+			expect(view).not.toContain("Running 2");
+		} finally {
+			fixture.sessions.dispose();
+		}
+	});
+
+	test("Jobs detail hint names only the Jobs-list escape destination", () => {
+		const fixture = createHub({
+			...EMPTY_JOBS_SNAPSHOT,
+			monitors: [{ id: "job-1", label: "tail logs", status: "running", startTime: 1 }],
+		});
+		try {
+			const list = Bun.stripANSI(fixture.hub.render(100).join("\n"));
+			expect(list).toContain("Esc:main");
+			fixture.hub.handleInput("\r");
+			const detail = Bun.stripANSI(fixture.hub.render(100).join("\n"));
+			expect(detail).toContain("Esc:list");
+			expect(detail).not.toContain("Esc:main");
+			fixture.hub.handleInput("\x1b");
+			expect(Bun.stripANSI(fixture.hub.render(100).join("\n"))).toContain("Esc:main");
+		} finally {
+			fixture.sessions.dispose();
+		}
+	});
 });
