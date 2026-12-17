@@ -2478,6 +2478,26 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		}
 
 		const hasExplicitModel = options.model !== undefined || options.modelPattern !== undefined;
+		const resumeModelBehavior = settings.get("session.resumeModelBehavior");
+		const persistedDefaultChain = existingSession.configuredModelChains.default;
+		const defaultModelEntries =
+			resumeModelBehavior === "useCurrentDefault"
+				? []
+				: persistedDefaultChain?.entries && persistedDefaultChain.entries.length > 0
+					? persistedDefaultChain.entries
+					: existingSession.models.default
+						? [existingSession.models.default]
+						: [];
+		if (
+			(startupRegistryMutationAuthorized || options.refreshSavedModelProviders === true) &&
+			!hasExplicitModel &&
+			hasExistingSession &&
+			defaultModelEntries.length > 0
+		) {
+			// Discover after credential replay but before taking the default-role snapshot: the
+			// configured default may itself be the model this lookup makes available.
+			await refreshMissingQualifiedModelProviders(defaultModelEntries, modelRegistry, credentialSessionId);
+		}
 		const modelMatchPreferences = {
 			usageOrder: settings.getStorage()?.getModelUsageOrder(),
 		};
@@ -2513,26 +2533,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		let modelFallbackMessage: string | undefined;
 		if (!hasExplicitModel && configuredDefaultPatterns.length > 0 && !defaultRoleSpec.model) {
 			modelFallbackMessage = `Model ${configuredDefaultPatterns.join(" -> ")} not found`;
-		}
-		const resumeModelBehavior = settings.get("session.resumeModelBehavior");
-		const persistedDefaultChain = existingSession.configuredModelChains.default;
-		const defaultModelEntries =
-			resumeModelBehavior === "useCurrentDefault"
-				? []
-				: persistedDefaultChain?.entries && persistedDefaultChain.entries.length > 0
-					? persistedDefaultChain.entries
-					: existingSession.models.default
-						? [existingSession.models.default]
-						: [];
-		if (
-			(startupRegistryMutationAuthorized || options.refreshSavedModelProviders === true) &&
-			!hasExplicitModel &&
-			hasExistingSession &&
-			defaultModelEntries.length > 0
-		) {
-			// Resume skips startup discovery, so refresh a missing saved provider
-			// before resolution only when the owner permits this lookup.
-			await refreshMissingQualifiedModelProviders(defaultModelEntries, modelRegistry, credentialSessionId);
 		}
 		const persistedProfileName =
 			persistedDefaultChain?.origin === "profile-activation" ? persistedDefaultChain.identity : undefined;

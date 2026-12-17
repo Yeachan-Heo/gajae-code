@@ -451,15 +451,16 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			using catalog = stubDiscoveredCatalog(provider, modelId);
 			using registryDispose = vi.spyOn(modelRegistry, "dispose");
 
-			const { session } = await createAgentSession({
+			const { session, modelFallbackMessage } = await createAgentSession({
 				...buildSessionOptions(undefined, savedModelSession(`${provider}/${modelId}`)),
-				settings: Settings.isolated(),
+				settings: Settings.isolated({ modelRoles: { default: `${provider}/${modelId}` } }),
 				credentialSessionId,
 				...(optedIn ? { refreshSavedModelProviders: true } : {}),
 			});
 			try {
 				if (optedIn) {
 					expect(session.model).toMatchObject({ provider, id: modelId });
+					expect(modelFallbackMessage).toBeUndefined();
 					expect(catalog.refresh).toHaveBeenCalledTimes(1);
 					expect(catalog.refresh).toHaveBeenCalledWith(provider, "online-if-uncached", credentialSessionId);
 				} else {
