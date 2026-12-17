@@ -37,6 +37,7 @@ import { $ } from "bun";
 import { safeRmSync } from "../../../scripts/safe-cleanup";
 import { parseLinuxProcState } from "../src/gjc-runtime/linux-proc";
 import { readBrokerDiscovery } from "../src/sdk/broker/discovery";
+import { ensureBroker } from "../src/sdk/broker/ensure";
 import { processIncarnation } from "../src/sdk/broker/process-incarnation";
 import { resolveSdkInternalSpawnCommand } from "../src/sdk/broker/runtime";
 import { SessionIndex } from "../src/sdk/broker/session-index";
@@ -1320,6 +1321,94 @@ describe("executeBash", () => {
 			if (client && sessionId) {
 				await client
 					.global("session.close", { sessionId }, { idempotencyKey: "guardian-session-close" })
+					.catch(() => {});
+			}
+			await client?.close();
+			for (const identity of [hostIdentity, brokerIdentity]) {
+				if (!identity) continue;
+				const reference = piNatives.Process.fromPid(identity.pid);
+				if (reference?.incarnation === identity.incarnation) reference.killTree(9);
+			}
+		}
+	}, 60_000);
+
+	it("spares a verified foreign-install broker that a client reuses across a cancelled run", async () => {
+		if (process.platform !== "darwin") return;
+		const agentDir = path.join(tempDir, "agent");
+		const packageRoot = path.join(import.meta.dir, "..");
+		const foreignInstall = path.join(tempDir, "foreign-install");
+		fs.symlinkSync(packageRoot, foreignInstall, "dir");
+		const foreignSource = path.join(foreignInstall, "src");
+		const foreignCli = path.join(foreignSource, "cli.ts");
+		const foreignConfig = path.join(foreignSource, "sdk", "broker", "internal-source.bunfig.toml");
+		const foreignBrokerDir = path.join(foreignSource, "sdk", "broker");
+		const bunExecutable = fs.realpathSync(process.execPath);
+		const starterFile = path.join(tempDir, "start-foreign-broker.mjs");
+		await Bun.write(
+			starterFile,
+			[
+				`import { spawn } from "node:child_process";`,
+				`const env = { ...process.env };`,
+				`for (const name of Object.keys(env)) {`,
+				`  if (/^(?:GJC_SESSION_|GJC_COORDINATOR_|GJC_MANAGED_OWNER_|GJC_TMUX_OWNER_|GJC_MASTER_|GJC_STATE_ROOT$|TMUX$|BUN_OPTIONS$)/.test(name)) delete env[name];`,
+				`}`,
+				`const child = spawn(${JSON.stringify(bunExecutable)}, [`,
+				`  "--no-env-file",`,
+				`  ${JSON.stringify(`--config=${foreignConfig}`)},`,
+				`  ${JSON.stringify(foreignCli)},`,
+				`  "sdk", "broker-internal", "--agent-dir", ${JSON.stringify(agentDir)},`,
+				`], { detached: true, stdio: "ignore", env, cwd: ${JSON.stringify(foreignBrokerDir)} });`,
+				`child.unref();`,
+			].join("\n"),
+		);
+		const command = `${$.escape(bunExecutable)} ${$.escape(starterFile)} </dev/null >/dev/null 2>&1 &\nsleep 30`;
+		const shell = new IsolatedShell();
+		const controller = new AbortController();
+		let client: SdkClient | undefined;
+		let brokerIdentity: { pid: number; incarnation: string } | undefined;
+		let hostIdentity: { pid: number; incarnation: string } | undefined;
+		let sessionId: string | undefined;
+		try {
+			const run = shell.run({ command, cwd: tempDir, timeoutMs: 50_000, signal: controller.signal });
+			let discovery = await readBrokerDiscovery(agentDir);
+			for (let attempt = 0; attempt < 1_000 && !discovery; attempt++) {
+				await Bun.sleep(20);
+				discovery = await readBrokerDiscovery(agentDir);
+			}
+			if (!discovery) throw new Error("The guarded command did not publish the foreign broker.");
+			brokerIdentity = { pid: discovery.pid, incarnation: discovery.incarnation };
+			const foreignArgs = piNatives.Process.fromPid(discovery.pid)?.args();
+			expect(foreignArgs?.[0]).toBe(bunExecutable);
+			expect(foreignArgs?.[2]).toBe(`--config=${foreignConfig}`);
+			expect(foreignArgs?.[3]).toBe(foreignCli);
+			// A local client's ensureBroker must reuse this same-version foreign broker.
+			const reused = await ensureBroker({ agentDir });
+			expect(reused.ownerId).toBe(discovery.ownerId);
+			expect(reused.pid).toBe(discovery.pid);
+			client = await SdkClient.connect(reused.url, reused.token, { timeoutMs: 25_000, reconnectAttempts: 0 });
+			const created = (await client.global(
+				"session.create",
+				{ cwd: tempDir, readinessTimeoutMs: 20_000 },
+				{ idempotencyKey: "guardian-foreign-session-create" },
+			)) as { result: { sessionId: string } };
+			sessionId = created.result.sessionId;
+			const index = await new SessionIndex(agentDir).open();
+			const host = index.listSessionIdentities().find(row => row.sessionId === sessionId && row.live);
+			if (!host?.processIncarnation)
+				throw new Error("The foreign broker's session host did not publish its process identity.");
+			hostIdentity = { pid: host.pid, incarnation: host.processIncarnation };
+			await Bun.sleep(50);
+			controller.abort();
+			expect(await run).toMatchObject({ cancelled: true });
+			await shell.close();
+			expect(processIncarnation(discovery.pid)).toBe(discovery.incarnation);
+			expect(processIncarnation(host.pid)).toBe(host.processIncarnation);
+			expect(await client.global("broker.status")).toMatchObject({ ok: true });
+		} finally {
+			await shell.close();
+			if (client && sessionId) {
+				await client
+					.global("session.close", { sessionId }, { idempotencyKey: "guardian-foreign-session-close" })
 					.catch(() => {});
 			}
 			await client?.close();

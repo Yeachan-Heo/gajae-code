@@ -1,5 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { createHmac } from "node:crypto";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import type { Process as NativeProcess } from "@gajae-code/natives";
 import {
 	authenticateOwnershipRecord,
@@ -13,6 +15,7 @@ import {
 	parseOwnershipRecord,
 	retainOwnedProcess,
 	sdkBrokerAgentDirFromArgs,
+	verifyForeignBrokerLaunch,
 } from "../src/exec/bash-shell-guardian";
 import { signalOwnedProcessAlone } from "../src/exec/bash-shell-release";
 
@@ -153,7 +156,7 @@ describe("bash-shell-guardian", () => {
 	});
 
 	describe("decodeDarwinProcessEnvironment", () => {
-		const encode = (argc: number, executable: string, argv: string[], env: string[]) => {
+		const encode = (argc: number, executable: string, argv: string[], env: string[], applev: string[] = []) => {
 			const encoder = new TextEncoder();
 			const parts: Uint8Array[] = [];
 			const argcBytes = new Uint8Array(4);
@@ -161,6 +164,12 @@ describe("bash-shell-guardian", () => {
 			parts.push(argcBytes, encoder.encode(`${executable}\0\0\0`));
 			for (const arg of argv) parts.push(encoder.encode(`${arg}\0`));
 			for (const entry of env) parts.push(encoder.encode(`${entry}\0`));
+			if (applev.length > 0) {
+				// XNU aligns argv+envp with zero bytes before appending applev.
+				parts.push(encoder.encode("\0"));
+				for (const entry of applev) parts.push(encoder.encode(`${entry}\0`));
+				parts.push(encoder.encode("\0"));
+			}
 			const bytes = new Uint8Array(parts.reduce((sum, part) => sum + part.byteLength, 0));
 			let offset = 0;
 			for (const part of parts) {
@@ -174,6 +183,23 @@ describe("bash-shell-guardian", () => {
 			const env = ["PATH=/usr/bin:/bin", "NOTE=DYLD_INSERT_LIBRARIES=/tmp/x BUN_OPTIONS=--preload=/tmp/y", "EMPTY="];
 			const bytes = encode(3, "/opt/gjc", ["/opt/gjc", "sdk", "broker-internal"], env);
 			expect(decodeDarwinProcessEnvironment(bytes, 4096)).toEqual(env);
+		});
+
+		it("distinguishes envp from XNU applev padded after the environment", () => {
+			const env = ["PATH=/usr/bin:/bin", "HOME=/Users/me", "EMPTY="];
+			const bytes = encode(5, "/opt/gjc", ["/opt/gjc", "sdk", "broker-internal", "--agent-dir", "/agent"], env, [
+				"pfz=0x1234",
+				"stack_guard=0x5678",
+				"dyld_flags=0x1",
+			]);
+			expect(decodeDarwinProcessEnvironment(bytes, 4096)).toEqual(env);
+			expect(hasBrokerStartupInjection(decodeDarwinProcessEnvironment(bytes, 4096)!, "darwin")).toBe(false);
+		});
+
+		it("rejects a malformed applev suffix instead of treating it as clean padding", () => {
+			const bytes = encode(1, "/opt/gjc", ["/opt/gjc"], ["PATH=/usr/bin"], ["pfz=0x1"]);
+			const malformed = bytes.subarray(0, bytes.byteLength - 2);
+			expect(decodeDarwinProcessEnvironment(malformed, 4096)).toBeUndefined();
 		});
 
 		it("returns undefined for truncated, malformed, or non-UTF8 buffers", () => {
@@ -230,8 +256,11 @@ describe("bash-shell-guardian", () => {
 			expect(await matchesWithEnv({ NODE_OPTIONS: "--require /tmp/hook.js" })).toBe(false);
 		});
 
-		it("fails closed for a pid that does not exist", async () => {
+		it("fails closed for missing, invalid, or unreadable process environments", async () => {
 			expect(await brokerEnvironmentMatches(999999)).toBe(false);
+			for (const pid of [0, -1, 1.5, Number.NaN]) {
+				expect(await brokerEnvironmentMatches(pid)).toBe(false);
+			}
 		});
 	});
 
@@ -701,7 +730,7 @@ describe("bash-shell-guardian", () => {
 			}
 		});
 
-		it("reaps a foreign-install broker even when discovery and kernel identity match", async () => {
+		it("spares a verified cross-install broker whose clients can reuse it", async () => {
 			const sourceRoot = "/opt/other/packages/coding-agent/src";
 			const foreignArgvs = [
 				["/opt/other/gjc", "sdk", "broker-internal", "--agent-dir", "/agent"],
@@ -717,21 +746,165 @@ describe("bash-shell-guardian", () => {
 				],
 			];
 			for (const foreign of foreignArgvs) {
-				let discoveryReads = 0;
+				const provenanceChecks: string[] = [];
 				const spared = await findSparedSdkBrokerPids([owned(10, "b", foreign)], {
 					expectedBrokerArgv: brokerArgv,
-					executableMatches: () => true,
+					executableMatches: (_pid, _incarnation, command) => command === foreign[0],
 					environMatches: async () => true,
-					readDiscovery: async () => {
-						discoveryReads++;
-						return { pid: 10, incarnation: "b" };
+					expectedPackageGeneration: "1.2.3",
+					runtimeImagePresent: async file => file === foreign[0],
+					foreignBrokerProvenance: async (shape, generation) => {
+						provenanceChecks.push(`${shape.kind}:${generation}`);
+						return true;
 					},
+					readDiscovery: async () => ({
+						pid: 10,
+						incarnation: "b",
+						packageGeneration: "1.2.3",
+						runtime: foreign[0],
+					}),
 					lineage: () => new Set([10, 11]),
 					incarnationOf: () => "b",
 				});
-				expect(spared.size).toBe(0);
-				expect(discoveryReads).toBe(0);
+				expect([...spared].sort()).toEqual([10, 11]);
+				expect(provenanceChecks).toEqual([`${foreign[0] === "/opt/other/gjc" ? "compiled" : "source"}:1.2.3`]);
 			}
+		});
+
+		it("reaps a foreign-install broker unless generation, runtime, identity, and provenance verify", async () => {
+			const foreign = ["/opt/other/gjc", "sdk", "broker-internal", "--agent-dir", "/agent"];
+			const base = {
+				pid: 10,
+				incarnation: "b",
+				packageGeneration: "1.2.3",
+				runtime: "/opt/other/gjc",
+			};
+			const baseDeps = {
+				expectedBrokerArgv: brokerArgv,
+				executableMatches: () => true,
+				environMatches: async () => true,
+				expectedPackageGeneration: "1.2.3",
+				runtimeImagePresent: async () => true,
+				foreignBrokerProvenance: async () => true,
+				lineage: () => new Set([10]),
+				incarnationOf: () => "b",
+			};
+			for (const [name, deps] of [
+				["package generation mismatch", { readDiscovery: async () => ({ ...base, packageGeneration: "9.9.9" }) }],
+				["missing package generation", { readDiscovery: async () => ({ ...base, packageGeneration: undefined }) }],
+				["runtime image absent", { runtimeImagePresent: async () => false, readDiscovery: async () => base }],
+				["executable mismatch", { executableMatches: () => false, readDiscovery: async () => base }],
+				[
+					"argv executable differs from runtime",
+					{ readDiscovery: async () => ({ ...base, runtime: "/opt/other/other-gjc" }) },
+				],
+				["non-absolute runtime", { readDiscovery: async () => ({ ...base, runtime: "other/gjc" }) }],
+				["discovery incarnation mismatch", { readDiscovery: async () => ({ ...base, incarnation: "other" }) }],
+				["missing provenance dependency", { foreignBrokerProvenance: undefined, readDiscovery: async () => base }],
+				["provenance rejected", { foreignBrokerProvenance: async () => false, readDiscovery: async () => base }],
+				["local generation unavailable", { expectedPackageGeneration: undefined, readDiscovery: async () => base }],
+			] as const) {
+				const spared = await findSparedSdkBrokerPids([owned(10, "b", foreign)], { ...baseDeps, ...deps });
+				expect(spared.size, name).toBe(0);
+			}
+		});
+
+		it("spares a verified legacy foreign broker whose discovery has no runtime image", async () => {
+			const foreign = ["/opt/other/gjc", "sdk", "broker-internal", "--agent-dir", "/agent"];
+			const checks: string[] = [];
+			const spared = await findSparedSdkBrokerPids([owned(10, "b", foreign)], {
+				expectedBrokerArgv: brokerArgv,
+				executableMatches: (_pid, _incarnation, command) => {
+					checks.push(`exe:${command}`);
+					return command === "/opt/other/gjc";
+				},
+				environMatches: async () => true,
+				expectedPackageGeneration: "1.2.3",
+				runtimeImagePresent: async file => {
+					checks.push(`image:${file}`);
+					return file === "/opt/other/gjc";
+				},
+				foreignBrokerProvenance: async () => {
+					checks.push("provenance");
+					return true;
+				},
+				readDiscovery: async () => ({ pid: 10, incarnation: "b", packageGeneration: "1.2.3" }),
+				lineage: () => new Set([10]),
+				incarnationOf: () => "b",
+			});
+			expect([...spared]).toEqual([10]);
+			expect(checks).toEqual(["image:/opt/other/gjc", "exe:/opt/other/gjc", "provenance"]);
+		});
+
+		describe("verifyForeignBrokerLaunch", () => {
+			const generation = "1.2.3";
+			async function sourceInstall(root: string): Promise<string[]> {
+				const sourceRoot = path.join(root, "src");
+				const brokerDir = path.join(sourceRoot, "sdk", "broker");
+				await fs.mkdir(brokerDir, { recursive: true });
+				await Bun.write(
+					path.join(root, "package.json"),
+					JSON.stringify({ name: "@gajae-code/coding-agent", version: generation }),
+				);
+				await Bun.write(path.join(sourceRoot, "cli.ts"), "console.log('gjc');\n");
+				const config = path.join(brokerDir, "internal-source.bunfig.toml");
+				await Bun.write(config, "# config\n");
+				await Bun.write(
+					path.join(brokerDir, "internal-source-marker-2178.txt"),
+					"gjc-sdk-broker-internal-source-marker-2178\n",
+				);
+				return [
+					process.execPath,
+					"--no-env-file",
+					`--config=${config}`,
+					path.join(sourceRoot, "cli.ts"),
+					"sdk",
+					"broker-internal",
+					"--agent-dir",
+					"/agent",
+				];
+			}
+
+			it("verifies contained source assets and rejects mismatched or missing assets", async () => {
+				const root = await fs.mkdtemp(path.join(import.meta.dir, "../.tmp-foreign-source-"));
+				try {
+					const argv = await sourceInstall(root);
+					const shape = {
+						kind: "source" as const,
+						executable: argv[0]!,
+						config: argv[2]!.slice("--config=".length),
+						cli: argv[3]!,
+						agentDir: "/agent",
+					};
+					expect(await verifyForeignBrokerLaunch(shape, generation)).toBe(true);
+					expect(await verifyForeignBrokerLaunch(shape, "9.9.9")).toBe(false);
+					await Bun.write(path.join(root, "package.json"), JSON.stringify({ name: "other", version: generation }));
+					expect(await verifyForeignBrokerLaunch(shape, generation)).toBe(false);
+					await Bun.write(
+						path.join(root, "package.json"),
+						JSON.stringify({ name: "@gajae-code/coding-agent", version: generation }),
+					);
+					await Bun.write(path.join(root, "src", "sdk", "broker", "internal-source-marker-2178.txt"), "wrong\n");
+					expect(await verifyForeignBrokerLaunch(shape, generation)).toBe(false);
+				} finally {
+					await fs.rm(root, { recursive: true, force: true });
+				}
+			});
+
+			it("verifies compiled binaries by their embedded product marker", async () => {
+				const root = await fs.mkdtemp(path.join(import.meta.dir, "../.tmp-foreign-compiled-"));
+				try {
+					const binary = path.join(root, "gjc");
+					await Bun.write(binary, "not a real binary\n");
+					const shape = { kind: "compiled" as const, executable: binary, agentDir: "/agent" };
+					expect(await verifyForeignBrokerLaunch(shape, generation)).toBe(false);
+					await Bun.write(binary, "prefix\ngjc-sdk-broker-internal-source-marker-2178\nsuffix\n");
+					expect(await verifyForeignBrokerLaunch(shape, generation)).toBe(true);
+					expect(await verifyForeignBrokerLaunch(shape, "")).toBe(false);
+				} finally {
+					await fs.rm(root, { recursive: true, force: true });
+				}
+			});
 		});
 
 		it("rejects forged launch shapes and non-broker argv tails", async () => {

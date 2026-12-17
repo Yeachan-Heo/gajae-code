@@ -9,7 +9,8 @@ import * as readline from "node:readline";
 import type { Process as NativeProcess } from "@gajae-code/natives";
 import { isCompiledBinary } from "@gajae-code/utils/env";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
-import { resolveSdkInternalSpawnCommand } from "../sdk/broker/runtime";
+import packageJson from "../../package.json" with { type: "json" };
+import { isSdkInternalRuntimeImagePresent, resolveSdkInternalSpawnCommand } from "../sdk/broker/runtime";
 import {
 	openSessionIdReader,
 	type ReleasedProcess,
@@ -518,8 +519,10 @@ function findNulByte(bytes: Uint8Array, start: number): number {
 /**
  * Decode the environment entries from a Darwin `KERN_PROCARGS2` buffer. The layout is
  * `argc`, executable path, zero padding, `argc` argv strings, then NUL-delimited
- * environment entries. Truncated, malformed, or invalid UTF-8 buffers return undefined
- * so callers fail closed.
+ * environment entries. XNU pads the end of `envp` with zero bytes before appending its
+ * separate `applev` strings, so the first empty entry terminates `envp`; the remaining
+ * `applev` suffix is validated and discarded rather than mistaken for environment.
+ * Truncated, malformed, or invalid UTF-8 buffers return undefined so callers fail closed.
  */
 export function decodeDarwinProcessEnvironment(bytes: Uint8Array, argmax: number): string[] | undefined {
 	if (!Number.isSafeInteger(argmax) || argmax < 4 || bytes.byteLength >= argmax || bytes.byteLength < 4)
@@ -542,10 +545,7 @@ export function decodeDarwinProcessEnvironment(bytes: Uint8Array, argmax: number
 		const end = findNulByte(bytes, cursor);
 		if (end < 0) return undefined;
 		if (end === cursor) {
-			for (let index = cursor; index < bytes.byteLength; index++) {
-				if (bytes[index] !== 0) return undefined;
-			}
-			return entries;
+			return decodeDarwinAppleVector(bytes, cursor) ? entries : undefined;
 		}
 		const entry = decodeUtf8Entry(bytes, cursor, end);
 		if (entry === undefined) return undefined;
@@ -553,6 +553,29 @@ export function decodeDarwinProcessEnvironment(bytes: Uint8Array, argmax: number
 		cursor = end + 1;
 	}
 	return entries;
+}
+
+/**
+ * XNU aligns the combined argv+envp area with zero bytes and appends its own
+ * `applev` strings. Validate that suffix as NUL-delimited UTF-8 strings plus
+ * optional trailing alignment padding, never returning it as environment.
+ */
+function decodeDarwinAppleVector(bytes: Uint8Array, start: number): boolean {
+	let cursor = start;
+	while (cursor < bytes.byteLength && bytes[cursor] === 0) cursor++;
+	while (cursor < bytes.byteLength) {
+		const end = findNulByte(bytes, cursor);
+		if (end < 0) return false;
+		if (end === cursor) {
+			for (let index = cursor; index < bytes.byteLength; index++) {
+				if (bytes[index] !== 0) return false;
+			}
+			return true;
+		}
+		if (decodeUtf8Entry(bytes, cursor, end) === undefined) return false;
+		cursor = end + 1;
+	}
+	return true;
 }
 
 function readDarwinProcessEnvironment(pid: number): string[] | undefined {
@@ -616,6 +639,8 @@ export async function brokerEnvironmentMatches(pid: number): Promise<boolean> {
 export type SparedSdkBrokerDiscovery = {
 	pid: number;
 	incarnation: string;
+	packageGeneration?: string;
+	runtime?: string;
 };
 
 export type SparedSdkBrokerDeps = {
@@ -631,16 +656,128 @@ export type SparedSdkBrokerDeps = {
 	lineage: (pid: number) => Set<number> | undefined;
 	/** Current kernel incarnation of a pid, or undefined when it is gone or unreadable. */
 	incarnationOf: (pid: number) => string | undefined;
+	/** Package generation of this installation; required to spare a broker from another runtime. */
+	expectedPackageGeneration?: string;
+	/** Whether a foreign broker's published runtime image is still present on disk. */
+	runtimeImagePresent?: (file: string) => Promise<boolean>;
+	/** Verify a foreign launch's binary or source assets independently of writable discovery. */
+	foreignBrokerProvenance?: (shape: SdkBrokerLaunchShape, expectedGeneration: string) => Promise<boolean>;
 };
 
+const BROKER_SOURCE_MARKER_CONTENT = "gjc-sdk-broker-internal-source-marker-2178";
+const BROKER_SOURCE_MARKER_FILE = "internal-source-marker-2178.txt";
+const BROKER_SOURCE_CONFIG_FILE = "internal-source.bunfig.toml";
+const MAX_COMPILED_PROVENANCE_SCAN_BYTES = 512 * 1024 * 1024;
+const PROVENANCE_SCAN_CHUNK_BYTES = 8 * 1024 * 1024;
+
+function isValidForeignBrokerLaunchShape(shape: SdkBrokerLaunchShape): boolean {
+	if (!path.isAbsolute(shape.executable)) return false;
+	if (shape.kind === "compiled") return true;
+	if (!path.isAbsolute(shape.cli) || !path.isAbsolute(shape.config)) return false;
+	if (path.basename(shape.cli) !== "cli.ts") return false;
+	const expectedConfig = path.resolve(path.dirname(shape.cli), "sdk", "broker", BROKER_SOURCE_CONFIG_FILE);
+	return path.resolve(shape.config) === expectedConfig;
+}
+
+async function realRegularFile(file: string): Promise<string | undefined> {
+	try {
+		const real = await fs.realpath(file);
+		const stats = await fs.stat(real);
+		return stats.isFile() ? real : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function containedPath(parent: string, candidate: string): boolean {
+	const relative = path.relative(parent, candidate);
+	return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
+}
+
+async function verifyCompiledBrokerBinary(file: string): Promise<boolean> {
+	const real = await realRegularFile(file);
+	if (!real) return false;
+	let size: number;
+	try {
+		size = (await fs.stat(real)).size;
+	} catch {
+		return false;
+	}
+	if (size <= 0 || size > MAX_COMPILED_PROVENANCE_SCAN_BYTES) return false;
+	const needle = Buffer.from(BROKER_SOURCE_MARKER_CONTENT);
+	const binary = Bun.file(real);
+	let carry = Buffer.alloc(0);
+	try {
+		for (let offset = 0; offset < size; offset += PROVENANCE_SCAN_CHUNK_BYTES) {
+			const length = Math.min(PROVENANCE_SCAN_CHUNK_BYTES, size - offset);
+			const chunk = Buffer.from(await binary.slice(offset, offset + length).arrayBuffer());
+			const combined = carry.length > 0 ? Buffer.concat([carry, chunk]) : chunk;
+			if (combined.indexOf(needle) >= 0) return true;
+			carry = combined.subarray(Math.max(0, combined.length - needle.length + 1));
+		}
+		return false;
+	} catch {
+		return false;
+	}
+}
+
 /**
- * Spare an owned broker and its descendants only when it is a genuine gjc broker.
+ * Independently establish that a foreign-runtime broker candidate is a real gjc
+ * installation of the expected package version, rather than a forged argv or a
+ * writable discovery record: source launches must resolve to a contained package
+ * tree with the product manifest, config, CLI, and marker; compiled launches must
+ * embed the product's internal source marker.
+ */
+export async function verifyForeignBrokerLaunch(
+	shape: SdkBrokerLaunchShape,
+	expectedGeneration: string,
+): Promise<boolean> {
+	if (!expectedGeneration || !isValidForeignBrokerLaunchShape(shape)) return false;
+	if (shape.kind === "source") return verifySourceBrokerAssets(shape, expectedGeneration);
+	return verifyCompiledBrokerBinary(shape.executable);
+}
+
+async function verifySourceBrokerAssets(
+	shape: Extract<SdkBrokerLaunchShape, { kind: "source" }>,
+	expectedGeneration: string,
+): Promise<boolean> {
+	const cli = await realRegularFile(shape.cli);
+	const config = await realRegularFile(shape.config);
+	if (!cli || !config) return false;
+	if (path.basename(cli) !== "cli.ts") return false;
+	const sourceDir = path.dirname(cli);
+	const packageDir = path.dirname(sourceDir);
+	const brokerDir = path.join(sourceDir, "sdk", "broker");
+	const expectedConfig = path.join(brokerDir, BROKER_SOURCE_CONFIG_FILE);
+	const marker = await realRegularFile(path.join(brokerDir, BROKER_SOURCE_MARKER_FILE));
+	if (!marker) return false;
+	if (path.resolve(config) !== path.resolve(expectedConfig)) return false;
+	if (!containedPath(packageDir, cli) || !containedPath(packageDir, config) || !containedPath(brokerDir, marker))
+		return false;
+	try {
+		const manifest = JSON.parse(await fs.readFile(path.join(packageDir, "package.json"), "utf8")) as {
+			name?: unknown;
+			version?: unknown;
+		};
+		if (manifest.name !== "@gajae-code/coding-agent" || manifest.version !== expectedGeneration) return false;
+		return (await fs.readFile(marker, "utf8")).trim() === BROKER_SOURCE_MARKER_CONTENT;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Spare an owned broker and its descendants only when it is a genuine, reusable gjc
+ * broker for its agent dir.
  *
- * The candidate must have this installation's exact spawn argv, be the executable the
- * kernel reports at that pid and incarnation, carry no environment startup-code
- * injection, and match the published discovery identity at a stable incarnation. A
- * broker launched by another installation (or any forged launch) is reaped: writable
- * discovery and a self-selected executable path do not establish GJC provenance.
+ * A broker launched by this installation must have the exact spawn argv and be the
+ * executable the kernel reports at that pid and incarnation. A broker launched by
+ * another installation of the same package generation is spared only when clients can
+ * reuse it under the broker reuse contract (matching generation, runtime image present)
+ * and its launch shape, kernel executable identity, startup environment, contained
+ * binary/source assets, discovery identity, and stable incarnation all verify. This
+ * keeps Darwin cleanup aligned with cross-install broker reuse; forged or unverified
+ * launches are still reaped.
  */
 export async function findSparedSdkBrokerPids(
 	owned: Iterable<Pick<NativeProcess, "pid" | "incarnation" | "args">>,
@@ -659,12 +796,35 @@ export async function findSparedSdkBrokerPids(
 		const { agentDir } = shape;
 		const expected = deps.expectedBrokerArgv(agentDir);
 		if (!expected?.length) continue;
-		if (expected.length !== args.length || !expected.every((arg, index) => arg === args[index])) continue;
-		if (!deps.executableMatches(processRef.pid, processRef.incarnation, expected[0]!)) continue;
-		if (!(await deps.environMatches(processRef.pid))) continue;
-		const discovery = await Promise.resolve()
-			.then(() => deps.readDiscovery(agentDir))
-			.catch(() => null);
+		const exactOwn = expected.length === args.length && expected.every((arg, index) => arg === args[index]);
+		const readDiscovery = () =>
+			Promise.resolve()
+				.then(() => deps.readDiscovery(agentDir))
+				.catch(() => null);
+		let discovery: SparedSdkBrokerDiscovery | null;
+		if (exactOwn) {
+			if (!deps.executableMatches(processRef.pid, processRef.incarnation, expected[0]!)) continue;
+			if (!(await deps.environMatches(processRef.pid))) continue;
+			discovery = await readDiscovery();
+		} else {
+			if (!isValidForeignBrokerLaunchShape(shape)) continue;
+			const expectedGeneration = deps.expectedPackageGeneration;
+			const runtimeImagePresent = deps.runtimeImagePresent;
+			const foreignBrokerProvenance = deps.foreignBrokerProvenance;
+			if (!expectedGeneration || !runtimeImagePresent || !foreignBrokerProvenance) continue;
+			discovery = await readDiscovery();
+			if (discovery?.pid !== processRef.pid || discovery.incarnation !== processRef.incarnation) continue;
+			if (typeof discovery.packageGeneration !== "string" || discovery.packageGeneration !== expectedGeneration)
+				continue;
+			const runtime = discovery.runtime;
+			if (runtime !== undefined && (typeof runtime !== "string" || !path.isAbsolute(runtime))) continue;
+			const executable = runtime ?? shape.executable;
+			if (path.resolve(shape.executable) !== path.resolve(executable)) continue;
+			if (!(await runtimeImagePresent(executable))) continue;
+			if (!deps.executableMatches(processRef.pid, processRef.incarnation, executable)) continue;
+			if (!(await deps.environMatches(processRef.pid))) continue;
+			if (!(await foreignBrokerProvenance(shape, expectedGeneration))) continue;
+		}
 		if (discovery?.pid !== processRef.pid || discovery.incarnation !== processRef.incarnation) continue;
 		// The lineage walk reads the root by bare pid, so only trust it if the broker
 		// still holds the same incarnation afterwards.
@@ -701,6 +861,11 @@ export async function findSparedSdkBrokerPidsBounded(
 	} finally {
 		clearTimeout(timer);
 	}
+}
+
+function expectedBrokerPackageGeneration(): string | undefined {
+	const version = (packageJson as { version?: unknown }).version;
+	return typeof version === "string" && version.length > 0 ? version : undefined;
 }
 
 async function readPublishedSdkBroker(agentDir: string): Promise<SparedSdkBrokerDiscovery | null> {
@@ -961,6 +1126,9 @@ export async function runBashShellGuardian(): Promise<void> {
 								candidate => candidate.pid === pid && candidate.incarnation === incarnation,
 							),
 						environMatches: brokerEnvironmentMatches,
+						expectedPackageGeneration: expectedBrokerPackageGeneration(),
+						runtimeImagePresent: isSdkInternalRuntimeImagePresent,
+						foreignBrokerProvenance: verifyForeignBrokerLaunch,
 						lineage: pid => darwinTracker.lineage(pid),
 						incarnationOf: pid => Process.fromPid(pid)?.incarnation,
 					});
