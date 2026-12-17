@@ -414,6 +414,10 @@ test("a conversation created in the terminal opens in the app like one the app c
 	expect(h.created).toHaveLength(1);
 	expect(h.created[0]?.session.sessionManager.getSessionFile()).toBe(await fs.realpath(terminal.file));
 	expectOfflineConversation(selected, "Message for Started in the terminal");
+	expect(await h.call("session.info", { sessionId: selected.id })).toMatchObject({
+		available: true,
+		metadata: { catalogSessionId: terminal.id },
+	});
 	expect(selected.connection).toEqual({ state: "connected" });
 	expect(selected.controlGeneration).not.toBeNull();
 	expect(selected.promptEditing).toBe(true);

@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Show Session status for conversations discovered in the terminal's shared store, including those whose catalog and transcript IDs match.
+- Use the bundled CLI release version for the app and its disk image.
 - Require explicit confirmation to replace the current context through the Host command interface. Typing `/clear` in the composer still starts a separate conversation.
 
 - Preserve restrictive Devin and Antigravity permission settings when preparing the desktop Host environment, and retain custom provider IDs containing dots and underscores.

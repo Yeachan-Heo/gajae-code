@@ -70,7 +70,7 @@ export type DesktopSessionInfo =
 	| {
 			available: true;
 			metadata: {
-				/** Exact host-owned app catalog identity; never an SDK session/owner identity. */
+				/** Exact host-owned app catalog row id (shared-store rows reuse their transcript's session id). */
 				catalogSessionId: string;
 				name: string | null;
 				/** Redacted display text only; not a native path, file selector, or capability. */

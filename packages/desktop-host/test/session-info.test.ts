@@ -244,11 +244,28 @@ describe("desktop public SDK session information mapping", () => {
 
 	test("rejects invalid catalog identity and SDK identities masquerading as app identities", () => {
 		const info = snapshot();
-		for (const id of ["", "../sdk", "app\n", "a".repeat(129), sdkSessionId, `app-${sdkSessionId}`])
+		for (const id of ["", "../sdk", "app\n", "a".repeat(129), `app-${sdkSessionId}`, `${sdkSessionId}-app`])
 			expect(projectDesktopSessionInfo(info, { ...options, catalogSessionId: id })).toMatchObject({
 				available: false,
 				code: "invalid_catalog_session",
 			});
+	});
+
+	test("accepts shared-store catalog rows whose row id is the transcript's SDK session id", () => {
+		// The host catalogs terminal-created/discovered transcripts under their SDK session id
+		// (a UUIDv7), and passes that row id as the catalog identity for session.info.
+		const sharedId = Bun.randomUUIDv7();
+		const info = { ...snapshot(), sessionId: sharedId, name: `Conversation ${secret} ${sharedId}` };
+		info.hud = { ...info.hud, branch: `feature/${sharedId}` };
+		const result = read(info, { catalogSessionId: sharedId });
+		expect(result.metadata.catalogSessionId).toBe(sharedId);
+		// The SDK id is still masked everywhere except the host's own row identity.
+		expect(result.metadata.name).toBe("Conversation [redacted] [session]");
+		expect(result.hud.branch).toBe("feature/[session]");
+		const { catalogSessionId: _row, ...metadata } = result.metadata;
+		expect(JSON.stringify({ ...result, metadata })).not.toContain(sharedId);
+		const observed = readDesktopSessionInfo({ info: () => info }, { ...options, catalogSessionId: sharedId });
+		expect(available(observed).metadata.catalogSessionId).toBe(sharedId);
 	});
 
 	test("omits absent model/name/thinking without inventing metadata", () => {

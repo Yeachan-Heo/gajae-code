@@ -87,7 +87,11 @@ export function projectDesktopSessionInfo(
 		// The host resolves catalog membership; shape validation does not authorize a renderer claim.
 		if (!validCatalogSessionId(catalogSessionId)) return failure("invalid_catalog_session");
 		if (options.isCurrent && !options.isCurrent()) return failure("stale_session");
-		if (info.sessionId && catalogSessionId.includes(info.sessionId)) return failure("invalid_catalog_session");
+		// Shared-store rows (terminal-created or discovered transcripts) adopt the transcript's SDK
+		// session id as their catalog row id, which the renderer already holds; only a different
+		// identity that embeds the SDK id is a masquerade.
+		if (info.sessionId && catalogSessionId !== info.sessionId && catalogSessionId.includes(info.sessionId))
+			return failure("invalid_catalog_session");
 		const maskIdentity = (value: string): string =>
 			info.sessionId ? value.replaceAll(info.sessionId, "[session]") : value;
 		const redactMetadata = (value: string): string => {
