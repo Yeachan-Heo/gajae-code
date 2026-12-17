@@ -640,6 +640,58 @@ describe("Codex inline remote compaction", () => {
 		expect(outcome).toBe("compaction");
 	});
 
+	async function failureOf(promise: Promise<unknown>): Promise<unknown> {
+		try {
+			await promise;
+		} catch (error) {
+			return error;
+		}
+		return undefined;
+	}
+
+	test("fails a stream that never sends its first event, so local summarization runs", async () => {
+		const restoreIdle = setEnvForTest("GJC_OPENAI_STREAM_IDLE_TIMEOUT_MS", "50");
+		const restoreFirst = setEnvForTest("PI_STREAM_FIRST_EVENT_TIMEOUT_MS", "50");
+		try {
+			const failure = await failureOf(compactOnCodex([userMessage("hi")], [], true));
+			expect(String(failure)).toContain("timed out while waiting for the first event");
+		} finally {
+			restoreFirst();
+			restoreIdle();
+		}
+	});
+
+	test("fails a stream that stalls between events", async () => {
+		const restoreIdle = setEnvForTest("GJC_OPENAI_STREAM_IDLE_TIMEOUT_MS", "50");
+		const restoreFirst = setEnvForTest("PI_STREAM_FIRST_EVENT_TIMEOUT_MS", "50");
+		try {
+			const failure = await failureOf(compactOnCodex([userMessage("hi")], [CODEX_COMPACTION_EVENTS[0]], true));
+			expect(String(failure)).toContain("stalled while waiting for the next event");
+		} finally {
+			restoreFirst();
+			restoreIdle();
+		}
+	});
+
+	test("reports a cancellation after the headers as the abort, not a failure", async () => {
+		const controller = new AbortController();
+		using _hook = hookFetch(async () => {
+			setTimeout(() => controller.abort(new DOMException("Compaction cancelled", "AbortError")), 20);
+			return codexCompactionStream([CODEX_COMPACTION_EVENTS[0]], true);
+		});
+		const failure = await failureOf(
+			requestOpenAiRemoteCompaction(
+				CODEX_MODEL,
+				"test-key",
+				[userMessage("hi")],
+				"Base instructions.",
+				controller.signal,
+			),
+		);
+		expect((failure as Error).name).toBe("AbortError");
+		expect((failure as Error).message).toBe("Compaction cancelled");
+	});
+
 	for (const status of ["failed", "cancelled", "incomplete"]) {
 		test(`rejects a checkpoint whose terminal event reports status ${status}`, async () => {
 			let failure: unknown;

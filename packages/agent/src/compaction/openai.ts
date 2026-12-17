@@ -33,6 +33,11 @@ import {
 	normalizeResponsesToolCallId,
 } from "@gajae-code/ai/utils";
 import {
+	getOpenAIStreamIdleTimeoutMs,
+	getStreamFirstEventTimeoutMs,
+	iterateWithIdleTimeout,
+} from "@gajae-code/ai/utils/idle-iterator";
+import {
 	assertEndpointConfiguration,
 	type EndpointConfiguration,
 	isDefaultOpenAIBaseUrl,
@@ -639,11 +644,18 @@ async function requestCodexInlineCompaction(
 		stream: true,
 		store: false,
 	};
+	// The stream is bounded by the same first-event and idle windows as the Codex transport, so a
+	// stalled body fails into the local-summary fallback instead of holding compaction open.
+	const requestAbortController = new AbortController();
+	const requestSignal = signal
+		? AbortSignal.any([signal, requestAbortController.signal])
+		: requestAbortController.signal;
+	const idleTimeoutMs = getOpenAIStreamIdleTimeoutMs(model.provider, model.id);
 	const response = await fetch(endpoint, {
 		method: "POST",
 		headers: { ...headers, accept: "text/event-stream" },
 		body: JSON.stringify(body),
-		signal,
+		signal: requestSignal,
 	});
 	if (!response.ok) {
 		throw new Error(`Remote compaction failed (${response.status} ${response.statusText})`);
@@ -653,7 +665,17 @@ async function requestCodexInlineCompaction(
 	const outputTypes: string[] = [];
 	let compactionItem: OpenAiRemoteCompactionItem | undefined;
 	let completed = false;
-	for await (const event of readSseJson<CodexCompactionStreamEvent>(response.body, signal)) {
+	const events = iterateWithIdleTimeout(readSseJson<CodexCompactionStreamEvent>(response.body, requestSignal), {
+		idleTimeoutMs,
+		firstItemTimeoutMs: getStreamFirstEventTimeoutMs(idleTimeoutMs),
+		firstItemErrorMessage: "Remote compaction stream timed out while waiting for the first event",
+		errorMessage: "Remote compaction stream stalled while waiting for the next event",
+		onIdle: () => requestAbortController.abort(),
+		onFirstItemTimeout: () => requestAbortController.abort(),
+		// A caller cancellation surfaces as its abort reason, not as a stream that ended early.
+		abortSignal: signal,
+	});
+	for await (const event of events) {
 		if (event.type === "response.output_item.done" && event.item) {
 			const type = typeof event.item.type === "string" ? event.item.type : typeof event.item.type;
 			outputTypes.push(type);
