@@ -11,6 +11,14 @@ fn main() {
 		);
 		println!("cargo:rustc-env=GJC_DESKTOP_BUN={path}");
 	}
+	// tauri.conf.json resolves the app version from the CLI package manifest;
+	// a release bump must regenerate the embedded Tauri context.
+	println!(
+		"cargo:rerun-if-changed={}",
+		std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+			.join("../../coding-agent/package.json")
+			.display()
+	);
 	let package_path =
 		std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../utils/package.json");
 	println!("cargo:rerun-if-changed={}", package_path.display());

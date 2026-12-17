@@ -31,7 +31,12 @@ export async function bundleDmg(root = ROOT, run: (command: string[]) => Promise
 		version?: unknown;
 	};
 	const productName = filenameComponent(config.productName, "productName");
-	const version = filenameComponent(config.version, "version");
+	// Tauri resolves this manifest relative to src-tauri. Never use its path as a filename.
+	const versionSource =
+		config.version === "../../coding-agent/package.json"
+			? (await Bun.file(path.resolve(root, "src-tauri", config.version)).json()).version
+			: config.version;
+	const version = filenameComponent(versionSource, "version");
 	const bundleDirectory = path.join(root, "src-tauri", "target", "release", "bundle");
 	const appName = `${productName}.app`;
 	const app = path.join(bundleDirectory, "macos", appName);
