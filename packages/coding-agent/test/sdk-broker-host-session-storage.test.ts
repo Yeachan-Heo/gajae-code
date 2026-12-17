@@ -35,7 +35,8 @@ const cli = path.resolve(import.meta.dir, "../src/cli.ts");
 const ABSENT_ID = "00000000-0000-4000-8000-000000000000";
 
 async function fixture(moduleFile: string) {
-	const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-broker-host-store-")));
+	const created = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-broker-host-store-"));
+	const root = await fs.realpath(created);
 	const agentDir = path.join(root, "agent");
 	const vault = path.join(root, "vault");
 	await fs.mkdir(vault, { recursive: true });
@@ -52,7 +53,7 @@ async function fixture(moduleFile: string) {
 			if (previous[name] === undefined) delete process.env[name];
 			else process.env[name] = previous[name];
 		}
-		await fs.rm(root, { recursive: true, force: true });
+		await fs.rm(created, { recursive: true, force: true });
 	});
 	return { root, agentDir, vault, broker };
 }
