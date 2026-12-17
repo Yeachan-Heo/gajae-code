@@ -75,6 +75,12 @@ import {
 } from "../config/model-profile-ownership";
 import { EDIT_SNAPSHOT_EXTERNALIZED_NOTICE, editSnapshotReceipt } from "../edit/renderer";
 import type { TtsrInjectionRecord } from "../export/ttsr";
+import {
+	compactedAudit,
+	consumeSelectedAudit,
+	isAssistantReplyCompleteForStorage,
+	RECOVERED_AUDIT_CONTEXT,
+} from "../fresh-audit/compaction";
 import { FRESH_AUDIT_RESTART_MESSAGE_TYPE } from "../fresh-audit/evidence";
 import { isRestartSeedMessage, projectableRestartSeeds } from "../fresh-audit/seed-provenance";
 import { assertSafePathComponent } from "../gjc-runtime/session-layout";
@@ -172,6 +178,7 @@ import {
 	type ManagedBoundedAppendExpectation,
 	ManagedCommittedMutationError,
 	type ManagedDirectoryRoot,
+	ManagedReplaceError,
 	ManagedSessionDescendantStore,
 	type ManagedSessionSecurityPolicy,
 	ManagedTreeRemovalError,
@@ -287,6 +294,7 @@ import {
 	SKILL_PROMPT_MESSAGE_TYPE,
 	sanitizeRehydratedOpenAIResponsesAssistantMessage,
 	stripInternalDetailsFields,
+	wrapUntrustedContent,
 } from "./messages";
 import {
 	CurrentSessionRecapWalker,
@@ -856,6 +864,9 @@ export interface SessionMemoryStats {
 export interface SessionMessageEntry extends SessionEntryBase {
 	type: "message";
 	message: AgentMessage;
+	/** Whether an assistant tool-call reply is terminal. Persisted explicitly so
+	 * recovery never trusts a legacy entry that lost its provider-dispatch marker. */
+	assistantReplyComplete?: boolean;
 	/** Cold-spill marker: when present, heavy message content was moved to durable
 	 *  content-addressed blobs after compaction. The marker is entry-level session
 	 *  metadata (not a message field) so strict message types stay intact. */
@@ -1112,6 +1123,8 @@ export interface CustomMessageEntry<T = unknown> extends SessionEntryBase {
 	attribution?: MessageAttribution;
 	/** Writer-owned provenance. Legacy extension-controlled details cannot supply this field. */
 	skillInvocation?: "explicit-user-v1";
+	/** Enables context retention on the first cut after reopening, never turn admission. */
+	freshAuditShare?: "framed-v1";
 	/** Cold-spill marker for custom-message content evicted after compaction. */
 	evictedContent?: EvictedContentMarker;
 }
@@ -2029,13 +2042,31 @@ function isPreWriteIdentityRefusal(error: unknown): boolean {
 /**
  * The native write gave up waiting for another writer's hold on the transcript, before writing
  * anything: `transcript_busy` from the Linux in-place write, or the exact replacement's
- * `destination_busy` (it renames nothing before its bounded lock wait) elsewhere. A retryable
- * refusal: it neither latches a persistence failure nor stops the writer.
+ * `destination_busy` elsewhere. Windows can also deny sharing before the first rename.
+ * A detached or retained path means we cannot assume nothing changed.
  */
 function isTranscriptBusy(error: unknown): boolean {
+	if (error instanceof ManagedReplaceError) {
+		// Only a refusal from the replacement itself can prove nothing was published. A receipt
+		// cleanup failure happens after the new transcript is durable, so the manager must latch it
+		// rather than retry later with its old expected identity.
+		if (error.stage !== "replacement") return false;
+		if (error.code === "sharing_violation") {
+			return (
+				error.detachedPath === undefined &&
+				error.retainedSuccessorPath === undefined &&
+				error.retainedPlaceholderPath === undefined &&
+				error.retainedUnknownPath === undefined
+			);
+		}
+	}
 	return (
 		error instanceof Error &&
-		(error.message === "transcript_busy" || error.message === "managed_replace_failed:destination_busy")
+		(error.message === "transcript_busy" ||
+			error.message === "managed_replace_failed:destination_busy" ||
+			// A refused pre-rename attempt whose staging copy could not be reclaimed yet: the next
+			// write retries that cleanup first, and no replacement was attempted.
+			error.message === "managed_replace_receipt_cleanup_pending:io_error")
 	);
 }
 
@@ -3730,6 +3761,8 @@ function projectSessionContext(
 
 		// Find compaction index in path
 		const compactionIdx = path.findIndex(e => e.type === "compaction" && e.id === compaction.id);
+		const audit = compactedAudit(path, compactionIdx);
+		let retainedAudit = false;
 
 		if (!remoteReplacementHistory) {
 			// Emit kept messages (before compaction, starting from firstKeptEntryId)
@@ -3740,10 +3773,27 @@ function projectSessionContext(
 					foundFirstKept = true;
 				}
 				if (foundFirstKept) {
+					if (entry.id === audit?.entryId && entry.type === "custom_message") retainedAudit = true;
 					appendMessage(entry, true);
 				}
 			}
 		}
+
+		// Supply data, never a user instruction or startup trigger. Keep the
+		// original tool/result tail and its continuation eligibility intact.
+		if (audit && !retainedAudit)
+			messages.splice(
+				1,
+				0,
+				createCustomMessage(
+					RECOVERED_AUDIT_CONTEXT,
+					wrapUntrustedContent(audit.markdown),
+					false,
+					undefined,
+					compaction.timestamp,
+					"agent",
+				),
+			);
 
 		// Emit messages after compaction
 		for (let i = compactionIdx + 1; i < path.length; i++) {
@@ -19293,7 +19343,10 @@ export class SessionManager {
 	}
 
 	/** Lists picker candidates within this manager's captured destination authority. */
-	async listForResumePickerReadOnly(): Promise<SessionInfo[]> {
+	async listForResumePickerReadOnly(scope: "current" | "all" = "current"): Promise<SessionInfo[]> {
+		if (this.destination.kind === "managed" && scope === "all") {
+			return await SessionManager.listAll(this.#storage, this.destination.securityContext.agentDir);
+		}
 		return this.destination.kind === "managed"
 			? await SessionManager.listManagedForResumePickerReadOnly(
 					this.cwd,
@@ -21404,6 +21457,13 @@ export class SessionManager {
 			timestamp: new Date().toISOString(),
 			message,
 		};
+		if (
+			message.role === "assistant" &&
+			Array.isArray(message.content) &&
+			message.content.some(block => block?.type === "toolCall")
+		) {
+			entry.assistantReplyComplete = isAssistantReplyCompleteForStorage(message);
+		}
 		const priorEntryId = getSessionMessageEntryId(message);
 		associateSessionMessageEntryId(message, entry.id);
 		// Defense-in-depth (#4443): detect directly adjacent thinking/redacted_thinking
@@ -22239,6 +22299,7 @@ export class SessionManager {
 				: details;
 		const entry: CustomMessageEntry<T> = {
 			type: "custom_message",
+			...(attribution === "user" && consumeSelectedAudit(details) ? { freshAuditShare: "framed-v1" as const } : {}),
 			...(customType === SKILL_PROMPT_MESSAGE_TYPE && attribution === "user" && consumeExplicitSkillAppend(details)
 				? { skillInvocation: "explicit-user-v1" as const }
 				: {}),
@@ -23323,6 +23384,25 @@ export class SessionManager {
 				coldSpillStore,
 				getColdRehydrateStores,
 			);
+		}
+		// Resolve only the active checkpoint's report. Preserve any remote
+		// replacement history already materialized above.
+		const cut = pathEntries[compactionIndex];
+		if (cut?.type === "compaction") {
+			const audit = cut.preserveData?.freshAuditContext;
+			if (isRecord(audit) && isResidentBlobSentinel(audit.markdown) && audit.markdown.kind === "text") {
+				const markdown = materializeResidentValueSync(
+					audit.markdown,
+					stores,
+					"markdown",
+					resolvedTextBlobCache,
+					"placeholder",
+				);
+				pathEntries[compactionIndex] = {
+					...cut,
+					preserveData: { ...cut.preserveData, freshAuditContext: { ...audit, markdown } },
+				};
+			}
 		}
 		return pathEntries;
 	}

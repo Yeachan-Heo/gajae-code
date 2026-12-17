@@ -1016,7 +1016,7 @@
 		},
 		"clearOnShrink": {
 			"type": "boolean",
-			"description": "Clear empty rows when content shrinks (may cause flicker)",
+			"description": "Clear empty rows when content shrinks by replaying the frame; may erase native terminal scrollback, including pre-TUI/shell history that cannot be reconstructed (may cause flicker)",
 			"default": false
 		},
 		"defaultThinkingLevel": {
@@ -1853,6 +1853,11 @@
 				},
 				"remoteEndpoint": {
 					"type": "string"
+				},
+				"remoteEndpointMaxTokens": {
+					"type": "boolean",
+					"description": "Send maxTokens to the configured remote endpoint. Enable only for endpoints that accept it; legacy endpoints reject unknown fields.",
+					"default": false
 				},
 				"maintenancePruningEnabled": {
 					"type": "boolean",
@@ -2742,7 +2747,8 @@
 						"synthetic",
 						"searxng",
 						"keenable",
-						"specstream"
+						"specstream",
+						"sofya"
 					],
 					"default": "auto"
 				},
@@ -2769,7 +2775,8 @@
 							"synthetic",
 							"searxng",
 							"keenable",
-							"specstream"
+							"specstream",
+							"sofya"
 						]
 					},
 					"description": "Ordered fallback web search providers after the active model native provider",
@@ -3238,7 +3245,8 @@
 						"parallel",
 						"searxng",
 						"keenable",
-						"specstream"
+						"specstream",
+						"sofya"
 					],
 					"description": "Provider for web search tool",
 					"default": "auto"

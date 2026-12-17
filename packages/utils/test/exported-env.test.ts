@@ -1,21 +1,21 @@
 import { afterEach, expect, it } from "bun:test";
-import * as fs from "node:fs";
+import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 
 const MODULE = path.resolve(import.meta.dir, "../src/exported-env.ts");
 const roots: string[] = [];
 
-afterEach(() => {
-	for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+afterEach(async () => {
+	for (const root of roots.splice(0)) await fs.rm(root, { recursive: true, force: true });
 });
 
 it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
 	"tells an exported value from one that Bun loaded from a .env or the process assigned",
-	() => {
-		const root = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-exported-env-"));
+	async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-exported-env-"));
 		roots.push(root);
-		fs.writeFileSync(path.join(root, ".env"), "PROBE_BOTH=same\nPROBE_FILE=file\nPROBE_BLANK=file\n");
+		await Bun.write(path.join(root, ".env"), "PROBE_BOTH=same\nPROBE_FILE=file\nPROBE_BLANK=file\n");
 		const script = `
 			import { exportedEnvValue } from ${JSON.stringify(MODULE)};
 			process.env.PROBE_ASSIGNED = "assigned";

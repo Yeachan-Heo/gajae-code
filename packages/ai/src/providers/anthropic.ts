@@ -84,7 +84,12 @@ import { createAbortSourceTracker } from "../utils/abort";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { transportFailureFacts } from "../utils/fallback-transport";
 import { isFoundryEnabled } from "../utils/foundry";
-import { finalizeErrorMessage, type RawHttpRequestDump, rewriteCopilotError } from "../utils/http-inspector";
+import {
+	finalizeErrorMessage,
+	type RawHttpRequestDump,
+	rewriteCopilotError,
+	wrapFetchForAuthorizationObservation,
+} from "../utils/http-inspector";
 import {
 	FirstEventTimeoutError,
 	getProviderFirstEventTimeoutFallbackMs,
@@ -1537,9 +1542,15 @@ function buildClaudeCodeTlsFetchOptions(
 }
 function mergeHeaders(...headerSources: (Record<string, string> | undefined)[]): Record<string, string> {
 	const merged: Record<string, string> = {};
+	const keyByLowerName = new Map<string, string>();
 	for (const headers of headerSources) {
-		if (headers) {
-			Object.assign(merged, headers);
+		if (!headers) continue;
+		for (const [name, value] of Object.entries(headers)) {
+			const lowerName = name.toLowerCase();
+			const previousName = keyByLowerName.get(lowerName);
+			if (previousName !== undefined && previousName !== name) delete merged[previousName];
+			keyByLowerName.set(lowerName, name);
+			merged[name] = value;
 		}
 	}
 	return merged;
@@ -2375,6 +2386,9 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 		};
 		let rawRequestDump: RawHttpRequestDump | undefined;
 		let activeAbortTracker = createAbortSourceTracker(options?.signal);
+		let dispatchedAuthorization: string | undefined;
+		let expectedCredentialAuthorization: string | undefined;
+		let observedDispatch = false;
 
 		try {
 			const idleTimeoutMs =
@@ -2388,6 +2402,11 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 				isOAuthToken = false;
 			} else {
 				const apiKey = options?.apiKey ?? getEnvApiKey(model.provider, options?.endpointConfiguration) ?? "";
+				expectedCredentialAuthorization = expectedAnthropicCredentialAuthorization(model, apiKey, options);
+				const trackedFetch = wrapFetchForAuthorizationObservation(options?.fetch ?? fetch, authorization => {
+					dispatchedAuthorization = authorization;
+					observedDispatch = true;
+				});
 
 				const extraBetas = normalizeExtraBetas(options?.betas);
 				const wantsAnthropicPriority = resolveServiceTier(options?.serviceTier, model.provider) === "priority";
@@ -2422,7 +2441,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 								}
 							}
 						: undefined,
-					fetch: options?.fetch,
+					fetch: trackedFetch,
 					requestMaxRetries: options?.requestMaxRetries,
 					maxRetryDelayMs: options?.maxRetryDelayMs,
 					streamFirstEventTimeoutMs: options?.streamFirstEventTimeoutMs,
@@ -2572,6 +2591,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 			const blocks = output.content as Block[];
 			const blocksByAnthropicIndex = new Map<number, Block>();
 			const truncatedToolCalls = new Set<ToolCall>();
+			const closedIncompleteToolCalls = new Set<ToolCall>();
 			// Bounded diagnostic for degraded primitive increments: at most one
 			// warning per delta type per stream invocation, naming only the
 			// envelope shape (delta type and received typeof) — never the payload.
@@ -2627,6 +2647,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 				output.stopReason = "stop";
 				firstTokenTime = undefined;
 				truncatedToolCalls.clear();
+				closedIncompleteToolCalls.clear();
 			};
 			const firstEventFallbackMs = getProviderFirstEventTimeoutFallbackMs(model.provider);
 			const firstEventTimeoutMs =
@@ -2658,6 +2679,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 				// Retries reset output.content; drop stale block correlations from the aborted attempt.
 				blocksByAnthropicIndex.clear();
 				truncatedToolCalls.clear();
+				closedIncompleteToolCalls.clear();
 				activeAbortTracker = createAbortSourceTracker(options?.signal);
 				let firstEventTimeoutAbortError: FirstEventTimeoutError | undefined;
 				const idleTimeoutAbortError = new Error("Anthropic stream stalled while waiting for the next event");
@@ -2957,9 +2979,12 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 									});
 								} else if (block.type === "toolCall") {
 									if (!isCompleteJson(block.partialJson)) {
-										truncatedToolCalls.add(block);
+										// The cause is only known once message_delta reports the
+										// stop reason: max_tokens means a cutoff, any other stop
+										// means the model emitted invalid JSON. Type it after the
+										// stream ends.
+										closedIncompleteToolCalls.add(block);
 										block.incompleteArguments = true;
-										block.incompleteArgumentsReason = "truncated";
 									}
 									if (block.partialJson.trim()) {
 										const parsedArguments: unknown = parseStreamingJson(block.partialJson);
@@ -3543,6 +3568,10 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 				}
 			}
 			blocksByAnthropicIndex.clear();
+			for (const block of closedIncompleteToolCalls) {
+				block.incompleteArguments = true;
+				block.incompleteArgumentsReason = output.stopReason === "length" ? "truncated" : "malformed";
+			}
 			for (const block of output.content) {
 				if (block.type === "toolCall" && truncatedToolCalls.has(block)) {
 					block.incompleteArguments = true;
@@ -3593,11 +3622,20 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 				if (diagnostic !== undefined) output.providerDiagnostic = diagnostic;
 			}
 			output.transportFailure = transportFailureFacts(localAbortReason ?? error) ?? output.transportFailure;
+			// The request authenticated with a caller-owned Authorization instead of the
+			// selected credential, so its rejection says nothing about that credential.
+			const authCredentialDisplaced =
+				observedDispatch &&
+				output.transportFailure !== undefined &&
+				dispatchedAuthorization !== expectedCredentialAuthorization;
+			if (authCredentialDisplaced && output.transportFailure) {
+				output.transportFailure.authCredentialDisplaced = true;
+			}
 			if (output.errorKind !== "provider_safety_stop" || !output.errorMessage) {
 				output.errorMessage =
 					localAbortReason?.message ?? (await finalizeAnthropicErrorMessage(error, rawRequestDump));
 			}
-			output.errorMessage = rewriteCopilotError(output.errorMessage, error, model.provider);
+			output.errorMessage = rewriteCopilotError(output.errorMessage, error, model.provider, authCredentialDisplaced);
 			output.duration = Date.now() - startTime;
 			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
 			stream.push({ type: "error", reason: output.stopReason, error: output });
@@ -3824,6 +3862,26 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 		fetch: requestFetch,
 		...(tlsFetchOptions ? { fetchOptions: tlsFetchOptions } : {}),
 	};
+}
+
+/**
+ * The Authorization value the provider itself generates from the selected
+ * credential. `undefined` means the credential is sent via `X-Api-Key` or a
+ * provider-specific header instead of `Authorization`.
+ */
+function expectedAnthropicCredentialAuthorization(
+	model: Model<"anthropic-messages">,
+	apiKey: string,
+	options?: AnthropicOptions,
+): string | undefined {
+	if (model.provider === "github-copilot") {
+		return `Bearer ${parseGitHubCopilotApiKey(apiKey).accessToken}`;
+	}
+	if (model.provider === "cloudflare-ai-gateway") return undefined;
+	const oauthToken = options?.isOAuth ?? isAnthropicOAuthToken(apiKey);
+	if (oauthToken) return `Bearer ${apiKey}`;
+	const baseUrl = resolveAnthropicBaseUrl(model, apiKey, options?.endpointConfiguration);
+	return isAnthropicApiBaseUrl(baseUrl) ? undefined : `Bearer ${apiKey}`;
 }
 
 function createClient(

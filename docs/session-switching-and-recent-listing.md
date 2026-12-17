@@ -149,8 +149,8 @@ Flow:
 
 `SessionList` supports:
 
-- arrow/page navigation
-- Enter to select
+- arrow/page navigation; ← only pops navigation when the search query is empty, otherwise it moves the input cursor
+- Enter to select; in the all-directories view Enter or → opens the selected directory
 - Esc to cancel
 - Ctrl+C to exit
 - Ctrl+S to star/unstar the selected session without opening it; the footer shows this shortcut
@@ -159,13 +159,18 @@ Flow:
 - after a star change is saved, the list reorders while preserving the search query and selected session
 - while a star change is saving, list-changing input is frozen; failures appear inline without changing the displayed star state
 
+The picker models navigation as a stack:
+
+- It opens at the current-directory session list. In a managed destination, ← with an empty query pops to the all-directories level, lazily loading the global inventory once per picker; later navigation reuses it in memory.
+- The all-directories level groups sessions by cwd and shows each directory's session count and most recent activity. Selecting a directory with Enter or → pushes into that directory's session list without changing process cwd. ← returns to the all-directories level (and does nothing at that root), while Esc closes the picker.
+- Selecting a session resumes it through the existing admission and switching path. Explicit session directories remain confined and have no upward pop.
+- There is no Tab scope toggle.
+
 Empty-list render behavior:
 
 - renders a message instead of crashing
 - Enter on empty does nothing (no callback)
 - Esc/Ctrl+C still work
-
-Caveat: UI text says `Press Tab to view all`, but this component currently has no Tab handler and current wiring only lists current-scope sessions.
 
 `/star` and `/unstar` update only the active session. The read-only sessions dashboard (`app.session.dashboard` in the command palette) displays the same star marker but never mutates session metadata. Starring is a discovery aid, not a retention or deletion guard.
 

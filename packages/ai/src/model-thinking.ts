@@ -294,6 +294,17 @@ function refreshModelThinkingInternal<TApi extends Api>(
 	} else if (!modelSupportsReasoningControl(model)) {
 		return clearModelThinking(model);
 	}
+	// Endpoint-advertised effort maps carry authoritative levels. Preserve catalog-provided
+	// thinking metadata instead of widening or narrowing it from provider/API defaults.
+	if (model.api === "openai-completions") {
+		const effortMap = (model as ApiModel<"openai-completions">).compat?.reasoningEffortMap;
+		if (effortMap && Object.keys(effortMap).length > 0) {
+			const normalizedThinking = normalizeThinkingConfig(model.thinking);
+			if (normalizedThinking) {
+				return normalizedThinking === model.thinking ? model : { ...model, thinking: normalizedThinking };
+			}
+		}
+	}
 	// Fixed partner-doc catalogs: their declared levels are authoritative, and id-based inference
 	// (e.g. Gemini 4 Neon/Hydrogen on the Interactions API reaching xhigh) would narrow them.
 	if (model.api === "antigravity-acp" || model.api === "google-interactions") {

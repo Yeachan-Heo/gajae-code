@@ -193,6 +193,19 @@ describe("red-team provider chain resolution", () => {
 		await expect(chainIds(undefined, { keys: { specstream: "specstream-key" } })).resolves.toEqual(["duckduckgo"]);
 	});
 
+	it("uses keyed Sofya only when selected with credentials, never in auto", async () => {
+		await expect(chainIds(undefined, { preferred: "sofya", auth: ["sofya"] })).resolves.toEqual([
+			"sofya",
+			"duckduckgo",
+		]);
+		await expect(chainIds(undefined, { fallback: ["sofya"], auth: ["sofya"] })).resolves.toEqual([
+			"sofya",
+			"duckduckgo",
+		]);
+		await expect(chainIds(undefined, { preferred: "sofya" })).resolves.toEqual(["duckduckgo"]);
+		await expect(chainIds(undefined, { auth: ["sofya"] })).resolves.toEqual(["duckduckgo"]);
+	});
+
 	it("does not inject openai-compatible in a generic no-credential context", async () => {
 		await expect(
 			chainIds({ ...hostedOpenAI, provider: "no-key" }, { auth: ["openai-codex"] }),

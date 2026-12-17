@@ -1399,7 +1399,8 @@ export const SETTINGS_SCHEMA = {
 		ui: {
 			tab: "appearance",
 			label: "Clear on Shrink",
-			description: "Clear empty rows when content shrinks (may cause flicker)",
+			description:
+				"Clear empty rows when content shrinks by replaying the frame; may erase native terminal scrollback, including pre-TUI/shell history that cannot be reconstructed (may cause flicker)",
 		},
 	},
 
@@ -2319,6 +2320,17 @@ export const SETTINGS_SCHEMA = {
 	"compaction.autoContinue": { type: "boolean", default: true },
 
 	"compaction.remoteEndpoint": { type: "string", default: undefined },
+
+	"compaction.remoteEndpointMaxTokens": {
+		type: "boolean",
+		default: false,
+		ui: {
+			tab: "context",
+			label: "Remote Compaction Output Cap",
+			description:
+				"Send maxTokens to the configured remote endpoint. Enable only for endpoints that accept it; legacy endpoints reject unknown fields.",
+		},
+	},
 
 	// Below-threshold maintenance pruning (Finding 13). Internal/measurement-only:
 	// keep the runtime setting for targeted experiments, but do not expose it in
@@ -4174,6 +4186,7 @@ export const SETTINGS_SCHEMA = {
 			"searxng",
 			"keenable",
 			"specstream",
+			"sofya",
 		] as const,
 		default: "auto",
 		ui: {
@@ -4237,6 +4250,7 @@ export const SETTINGS_SCHEMA = {
 					description: "Keyless; optional KEENABLE_API_KEY raises rate limits",
 				},
 				{ value: "specstream", label: "SpecStream", description: "Requires SPECSTREAM_API_KEY" },
+				{ value: "sofya", label: "Sofya", description: "Requires SOFYA_API_KEY" },
 			],
 		},
 	},
@@ -4806,6 +4820,7 @@ export interface CompactionSettings {
 	autoContinue: boolean;
 	remoteEnabled: boolean;
 	remoteEndpoint: string | undefined;
+	remoteEndpointMaxTokens: boolean;
 	maintenancePruningEnabled: boolean;
 	maintenancePruningMinSavingsTokens: number;
 	idleEnabled: boolean;
