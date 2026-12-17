@@ -22,12 +22,14 @@ import {
 	AuthBrokerClient,
 	type AuthCredential,
 	AuthStorage,
+	brokerLocalInferenceCredentialError,
 	type CredentialDisabledEvent,
 	DEFAULT_AUTH_BROKER_BIND,
 	formatOAuthIdentityLabel,
 	getEnvApiKey,
 	getOAuthProviders,
 	listProvidersWithEnvKey,
+	localInferenceEndpointOrigin,
 	type OAuthCredential,
 	type OAuthProvider,
 	resolveOAuthStorageProvider,
@@ -35,7 +37,16 @@ import {
 	startAuthBroker,
 } from "@gajae-code/ai/core";
 import { checkOpenCodexStatus } from "@gajae-code/ai/providers/openai-opencodex-responses";
-import { $which, APP_NAME, getAgentDbPath, logger, VERSION } from "@gajae-code/utils";
+import {
+	$pickCredentialEnv,
+	$which,
+	APP_NAME,
+	getAgentDbPath,
+	getAgentDir,
+	isRecord,
+	logger,
+	VERSION,
+} from "@gajae-code/utils";
 import { $ } from "bun";
 import chalk from "chalk";
 import { resolveStartupAuthConfig } from "../session/startup-auth-config";
@@ -596,6 +607,29 @@ function brokerAlreadyHas(existing: Map<string, Set<string>>, provider: string, 
 	return false;
 }
 
+async function resolveLocalInferenceMigrationBaseUrl(provider: string): Promise<string | undefined> {
+	const envBaseUrl = $pickCredentialEnv(`${provider.toUpperCase()}_BASE_URL`);
+	if (envBaseUrl !== undefined) return envBaseUrl;
+	try {
+		const text = await fs.readFile(path.join(getAgentDir(), "models.yml"), "utf8");
+		const config: unknown = Bun.YAML.parse(text);
+		if (!isRecord(config) || !isRecord(config.providers)) return undefined;
+		const entry = config.providers[provider];
+		return isRecord(entry) && typeof entry.baseUrl === "string" ? entry.baseUrl : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+async function envMigrationCredential(provider: string, envValue: string): Promise<AuthCredential> {
+	if (provider === "vllm" || provider === "sglang") {
+		const baseUrl = await resolveLocalInferenceMigrationBaseUrl(provider);
+		const origin = localInferenceEndpointOrigin(baseUrl);
+		return { type: "api_key", key: envValue, ...(origin === undefined ? {} : { origin }) };
+	}
+	return { type: "api_key", key: envValue };
+}
+
 async function runMigrate(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 	const brokerConfig = (await resolveStartupAuthConfig()).broker;
 	if (!brokerConfig) {
@@ -637,6 +671,16 @@ async function runMigrate(flags: AuthBrokerCommandArgs["flags"]): Promise<void> 
 				continue;
 			}
 			const identity = credentialIdentity(row.provider, row.credential);
+			const localInferenceRestriction = brokerLocalInferenceCredentialError(row.provider, row.credential);
+			if (localInferenceRestriction) {
+				skipped.push({
+					source: "local-sqlite",
+					provider: row.provider,
+					identity,
+					reason: localInferenceRestriction,
+				});
+				continue;
+			}
 			if (row.credential.type === "oauth" && flags.includeOauth !== true) {
 				skipped.push({
 					source: "local-sqlite",
@@ -677,7 +721,17 @@ async function runMigrate(flags: AuthBrokerCommandArgs["flags"]): Promise<void> 
 			const envValue = getEnvApiKey(provider);
 			if (!envValue) continue;
 			if (envValue === "<authenticated>") continue; // Bedrock/Vertex sentinels — not literal keys.
-			const credential: AuthCredential = { type: "api_key", key: envValue };
+			const credential = await envMigrationCredential(provider, envValue);
+			const localInferenceRestriction = brokerLocalInferenceCredentialError(provider, credential);
+			if (localInferenceRestriction) {
+				skipped.push({
+					source: "env",
+					provider,
+					identity: "(api key)",
+					reason: localInferenceRestriction,
+				});
+				continue;
+			}
 			if (brokerAlreadyHas(existing, provider, credential)) {
 				skipped.push({
 					source: "env",

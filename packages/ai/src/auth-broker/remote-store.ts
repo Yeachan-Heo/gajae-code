@@ -41,8 +41,8 @@ import {
 	AuthBrokerStreamUnsupportedError,
 } from "./client";
 import {
-	isLoopbackBoundLocalInferenceCredential,
-	loopbackLocalInferenceCredentialError,
+	brokerLocalInferenceCredentialError,
+	isBrokerRestrictedLocalInferenceCredential,
 } from "./local-inference-credentials";
 import { cleanReason } from "./redact";
 
@@ -116,6 +116,18 @@ function emptySnapshot(): SnapshotResponse {
 		},
 		credentials: [],
 	};
+}
+
+/**
+ * Legacy brokers (and stale mixed-version snapshots) may still include local
+ * inference keys that must stay client-local. Strip them at every ingestion
+ * boundary before they become visible to credential lookup.
+ */
+function sanitizeSnapshotForClient(snapshot: SnapshotResponse): SnapshotResponse {
+	const credentials = snapshot.credentials.filter(
+		entry => !isBrokerRestrictedLocalInferenceCredential(entry.provider, entry.credential),
+	);
+	return credentials.length === snapshot.credentials.length ? snapshot : { ...snapshot, credentials };
 }
 
 interface CacheEntry {
@@ -408,6 +420,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	#applySnapshot(snapshot: SnapshotResponse, generation: number, scheduleMetadata = true): boolean {
+		snapshot = sanitizeSnapshotForClient(snapshot);
 		// Broker generations are process-local and reset when the broker restarts.
 		// A lower generation from a newer server timestamp is therefore a new
 		// broker epoch, while an older timestamp is an out-of-order response from
@@ -1057,8 +1070,9 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	#assertNoLoopbackLocalInferenceWrite(provider: string, credentials: readonly AuthCredential[]): void {
-		if (credentials.some(credential => isLoopbackBoundLocalInferenceCredential(provider, credential))) {
-			throw new Error(loopbackLocalInferenceCredentialError(provider));
+		for (const credential of credentials) {
+			const error = brokerLocalInferenceCredentialError(provider, credential);
+			if (error) throw new Error(error);
 		}
 	}
 

@@ -10,6 +10,7 @@ test("OpenCodex login reports proxy status without an origin or credential write
 			modelRegistry: {
 				authStorage: { listCredentialInventory: () => [], listCredentialRemovalTargets: () => [] },
 				refresh: async () => {},
+				refreshProvider: async () => {},
 			},
 		},
 		showStatus: (message: string) => messages.push(message),
@@ -40,7 +41,8 @@ test("OpenCodex URL-only login forces an online model refresh after successful p
 	const refreshFinished = Promise.withResolvers<void>();
 	const login = mock(async () => {});
 	const getCredentialBaseUrl = mock(() => "http://127.0.0.1:8080/v1");
-	const refresh = mock(async (_strategy: string, _sessionId: string) => {
+	const refresh = mock(async (_strategy: string, _sessionId: string) => {});
+	const refreshProvider = mock(async (_providerId: string, _strategy: string, _sessionId: string) => {
 		expect(messages.at(-1)).toContain("OpenCodex is available at http://");
 		refreshStarted.resolve();
 		await refreshFinished.promise;
@@ -52,6 +54,7 @@ test("OpenCodex URL-only login forces an online model refresh after successful p
 				authStorage: { listCredentialInventory: () => [], listCredentialRemovalTargets: () => [], login },
 				getCredentialBaseUrl,
 				refresh,
+				refreshProvider,
 			},
 		},
 		showStatus: (message: string) => messages.push(message),
@@ -67,7 +70,8 @@ test("OpenCodex URL-only login forces an online model refresh after successful p
 	try {
 		await Bun.sleep(0);
 		expect(completed).toBe(false);
-		expect(refresh.mock.calls).toEqual([["online", "opencodex-url-only-session"]]);
+		expect(refreshProvider.mock.calls).toEqual([["opencodex", "online", "opencodex-url-only-session"]]);
+		expect(refresh).not.toHaveBeenCalled();
 	} finally {
 		refreshFinished.resolve();
 		await pendingLogin;

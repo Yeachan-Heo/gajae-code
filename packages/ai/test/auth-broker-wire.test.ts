@@ -15,6 +15,10 @@ import {
 	SqliteAuthCredentialStore,
 	startAuthBroker,
 } from "../src";
+import {
+	AUTH_BROKER_LOCAL_INFERENCE_ISOLATION_HEADER,
+	AUTH_BROKER_LOCAL_INFERENCE_ISOLATION_VERSION,
+} from "../src/auth-broker/types";
 import * as oauthUtils from "../src/utils/oauth";
 
 const ANTHROPIC_ENV = ["ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN"] as const;
@@ -110,6 +114,136 @@ describe("auth-broker wire surface", () => {
 			const snapshot = await client.fetchSnapshot();
 			if (snapshot.status !== 200) throw new Error("expected snapshot");
 			expect(snapshot.snapshot.credentials.map(entry => entry.provider)).toEqual(["anthropic"]);
+		}
+	});
+
+	test("broker rejects unbound vllm/sglang writes and omits persisted unbound keys from snapshots", async () => {
+		const client = new AuthBrokerClient({ url: handle!.url, token });
+		for (const provider of ["vllm", "sglang"] as const) {
+			const credential = { type: "api_key" as const, key: "unbound-secret" };
+			for (const write of [
+				() => client.uploadCredential(provider, credential),
+				() => client.uploadCredentialIfAbsent(provider, credential),
+				() => client.uploadCredentialIfProviderEmpty(provider, credential),
+				() => client.replaceCredentials(provider, [credential]),
+			]) {
+				await expect(write()).rejects.toThrow(
+					`Unbound ${provider} API keys stay in client-local storage until bound to a non-loopback endpoint`,
+				);
+			}
+			expect(store!.listAuthCredentials(provider)).toEqual([]);
+			await storage!.set(provider, credential);
+			const snapshot = await client.fetchSnapshot();
+			if (snapshot.status !== 200) throw new Error("expected snapshot");
+			expect(snapshot.snapshot.credentials.map(entry => entry.provider)).toEqual(["anthropic"]);
+		}
+		const response = await fetch(`${handle!.url}/v1/snapshot`, {
+			headers: { Authorization: `Bearer ${token}` },
+		});
+		expect(response.headers.get(AUTH_BROKER_LOCAL_INFERENCE_ISOLATION_HEADER)).toBe(
+			AUTH_BROKER_LOCAL_INFERENCE_ISOLATION_VERSION,
+		);
+	});
+
+	test("head client rejects legacy broker snapshots that expose local-inference keys", async () => {
+		const legacySnapshot = {
+			generation: 3,
+			generatedAt: 1,
+			serverNowMs: 1,
+			refresher: { enabled: false, intervalMs: 0, skewMs: 0, nextSweepInMs: Number.MAX_SAFE_INTEGER },
+			credentials: [
+				{
+					id: 1,
+					provider: "vllm",
+					credential: { type: "api_key", key: "local-secret", origin: "http://127.0.0.1:8000" },
+					identityKey: null,
+					rotatesInMs: null,
+				},
+			],
+		};
+		const legacy = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: () => Response.json(legacySnapshot),
+		});
+		try {
+			const client = new AuthBrokerClient({ url: `http://${legacy.hostname}:${legacy.port}`, token });
+			await expect(client.fetchSnapshot()).rejects.toThrow(/lacks local-inference credential isolation capability/);
+		} finally {
+			legacy.stop(true);
+		}
+	});
+
+	test("head client rejects legacy stream snapshots that expose local-inference keys", async () => {
+		const legacySnapshotEvent = {
+			kind: "snapshot",
+			generation: 3,
+			generatedAt: 1,
+			serverNowMs: 1,
+			refresher: { enabled: false, intervalMs: 0, skewMs: 0, nextSweepInMs: Number.MAX_SAFE_INTEGER },
+			credentials: [
+				{
+					id: 1,
+					provider: "sglang",
+					credential: { type: "api_key", key: "local-secret", origin: "http://127.0.0.1:30000" },
+					identityKey: null,
+					rotatesInMs: null,
+				},
+			],
+		};
+		const legacy = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: () =>
+				new Response(`event: snapshot\ndata: ${JSON.stringify(legacySnapshotEvent)}\n\n`, {
+					status: 200,
+					headers: { "Content-Type": "text/event-stream" },
+				}),
+		});
+		try {
+			const client = new AuthBrokerClient({ url: `http://${legacy.hostname}:${legacy.port}`, token });
+			const iter = client.openSnapshotStream();
+			await expect(iter.next()).rejects.toThrow(/lacks local-inference credential isolation capability/);
+			await iter.return(undefined).catch(() => {});
+		} finally {
+			legacy.stop(true);
+		}
+	});
+
+	test("remote store filters legacy local-inference credentials from initial snapshots", async () => {
+		const initialSnapshot = {
+			generation: 1,
+			generatedAt: 1,
+			serverNowMs: 1,
+			refresher: { enabled: false, intervalMs: 0, skewMs: 0, nextSweepInMs: Number.MAX_SAFE_INTEGER },
+			credentials: [
+				{
+					id: 1,
+					provider: "vllm",
+					credential: { type: "api_key" as const, key: "loopback", origin: "http://127.0.0.1:8000" },
+					identityKey: null,
+					rotatesInMs: null,
+				},
+				{
+					id: 2,
+					provider: "sglang",
+					credential: { type: "api_key" as const, key: "unbound" },
+					identityKey: null,
+					rotatesInMs: null,
+				},
+			],
+		};
+		const client = new AuthBrokerClient({ url: handle!.url, token });
+		const remote = new RemoteAuthCredentialStore({
+			client,
+			initialSnapshot,
+			streamSnapshots: false,
+			presentationPath: path.join(tempDir, "legacy-presentations.json"),
+		});
+		try {
+			expect(remote.listAuthCredentials()).toEqual([]);
+		} finally {
+			remote.close();
 		}
 	});
 

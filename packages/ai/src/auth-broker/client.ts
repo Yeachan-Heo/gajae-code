@@ -9,6 +9,7 @@ import { readSseEvents } from "@gajae-code/utils";
 import type { ZodType, infer as zInfer } from "zod/v4";
 import type { AuthCredential } from "../auth-storage";
 import type { Provider } from "../types";
+import { isBrokerRestrictedLocalInferenceCredential } from "./local-inference-credentials";
 import type {
 	CredentialDisableRequest,
 	CredentialDisableResponse,
@@ -23,7 +24,12 @@ import type {
 	SnapshotStreamEvent,
 	UsageResponse,
 } from "./types";
-import { AUTH_BROKER_REJECTED_TOKEN_REFRESH_HEADER, AUTH_BROKER_REJECTED_TOKEN_REFRESH_VERSION } from "./types";
+import {
+	AUTH_BROKER_LOCAL_INFERENCE_ISOLATION_HEADER,
+	AUTH_BROKER_LOCAL_INFERENCE_ISOLATION_VERSION,
+	AUTH_BROKER_REJECTED_TOKEN_REFRESH_HEADER,
+	AUTH_BROKER_REJECTED_TOKEN_REFRESH_VERSION,
+} from "./types";
 import {
 	credentialDisableResponseSchema,
 	credentialIfAbsentUploadResponseSchema,
@@ -202,6 +208,17 @@ export class AuthBrokerClient {
 			});
 		}
 		const snapshot = validated.data as SnapshotResponse;
+		if (
+			response.headers.get(AUTH_BROKER_LOCAL_INFERENCE_ISOLATION_HEADER) !==
+				AUTH_BROKER_LOCAL_INFERENCE_ISOLATION_VERSION &&
+			snapshot.credentials.some(entry =>
+				isBrokerRestrictedLocalInferenceCredential(entry.provider, entry.credential),
+			)
+		) {
+			throw new AuthBrokerError(
+				"Auth broker lacks local-inference credential isolation capability v1. Upgrade and restart the remote gjc auth-broker before consuming snapshots containing local-inference credentials.",
+			);
+		}
 		return { status: 200, snapshot, generation: etag?.generation ?? snapshot.generation };
 	}
 
@@ -251,6 +268,9 @@ export class AuthBrokerClient {
 			});
 		}
 
+		const supportsLocalInferenceIsolation =
+			response.headers.get(AUTH_BROKER_LOCAL_INFERENCE_ISOLATION_HEADER) ===
+			AUTH_BROKER_LOCAL_INFERENCE_ISOLATION_VERSION;
 		let sawFirstEvent = false;
 		for await (const sse of readSseEvents(response.body, opts.signal)) {
 			if (sse.event === null && sse.data === "") continue; // keepalive comment frames
@@ -274,6 +294,21 @@ export class AuthBrokerClient {
 				sawFirstEvent = true;
 				if (event.kind !== "snapshot") {
 					throw new AuthBrokerError("Auth broker stream did not start with snapshot", { body: sse.data });
+				}
+			}
+			if (!supportsLocalInferenceIsolation) {
+				const hasRestrictedCredential =
+					event.kind === "snapshot"
+						? event.credentials.some(entry =>
+								isBrokerRestrictedLocalInferenceCredential(entry.provider, entry.credential),
+							)
+						: event.kind === "entry"
+							? isBrokerRestrictedLocalInferenceCredential(event.entry.provider, event.entry.credential)
+							: false;
+				if (hasRestrictedCredential) {
+					throw new AuthBrokerError(
+						"Auth broker lacks local-inference credential isolation capability v1. Upgrade and restart the remote gjc auth-broker before consuming snapshots containing local-inference credentials.",
+					);
 				}
 			}
 			yield event;
