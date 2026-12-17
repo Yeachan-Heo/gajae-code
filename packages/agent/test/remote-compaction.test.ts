@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
 	buildOpenAiNativeHistory,
+	type OpenAiRemoteCompactionResponse,
 	requestOpenAiRemoteCompaction,
 	requestRemoteCompaction,
 } from "@gajae-code/agent-core/compaction/openai";
@@ -463,10 +464,15 @@ describe("remote compaction invalid_prompt termination (issue #2282)", () => {
 	});
 });
 
-function codexCompactionStream(events: Array<Record<string, unknown>>): Response {
-	return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), {
-		headers: { "content-type": "text/event-stream" },
+function codexCompactionStream(events: Array<Record<string, unknown>>, keepOpen = false): Response {
+	const payload = new TextEncoder().encode(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""));
+	const body = new ReadableStream<Uint8Array>({
+		start(controller) {
+			controller.enqueue(payload);
+			if (!keepOpen) controller.close();
+		},
 	});
+	return new Response(body, { headers: { "content-type": "text/event-stream" } });
 }
 
 const CODEX_COMPACTION_EVENTS = [
@@ -527,17 +533,18 @@ describe("Codex inline remote compaction", () => {
 	async function compactOnCodex(
 		input: Array<Record<string, unknown>>,
 		events: Array<Record<string, unknown>> = CODEX_COMPACTION_EVENTS,
+		keepOpen = false,
 	): Promise<{
 		url: string | undefined;
 		body: Record<string, unknown> | undefined;
-		result: Awaited<ReturnType<typeof requestOpenAiRemoteCompaction>>;
+		result: OpenAiRemoteCompactionResponse;
 	}> {
 		let url: string | undefined;
 		let body: Record<string, unknown> | undefined;
 		using _hook = hookFetch(async (request, init) => {
 			url = String(request instanceof Request ? request.url : request);
 			body = JSON.parse(String(init?.body)) as Record<string, unknown>;
-			return codexCompactionStream(events);
+			return codexCompactionStream(events, keepOpen);
 		});
 		const result = await requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", input, "Base instructions.");
 		return { url, body, result };
@@ -615,4 +622,36 @@ describe("Codex inline remote compaction", () => {
 		}
 		expect(String(failure)).toContain("server_error: boom");
 	});
+
+	test("accepts response.done as the terminal success event", async () => {
+		const { result } = await compactOnCodex(
+			[userMessage("hi")],
+			[CODEX_COMPACTION_EVENTS[1], { type: "response.done", response: { id: "resp_1", status: "completed" } }],
+		);
+		expect(result.compactionItem).toMatchObject({ type: "compaction", encrypted_content: "opaque" });
+	});
+
+	test("returns at the terminal event even when the body stays open", async () => {
+		const pending = compactOnCodex([userMessage("hi")], CODEX_COMPACTION_EVENTS, true);
+		const outcome = await Promise.race([
+			pending.then(({ result }) => result.compactionItem?.type),
+			Bun.sleep(1_000).then(() => "still waiting"),
+		]);
+		expect(outcome).toBe("compaction");
+	});
+
+	for (const status of ["failed", "cancelled", "incomplete"]) {
+		test(`rejects a checkpoint whose terminal event reports status ${status}`, async () => {
+			let failure: unknown;
+			try {
+				await compactOnCodex(
+					[userMessage("hi")],
+					[CODEX_COMPACTION_EVENTS[1], { type: "response.completed", response: { id: "resp_1", status } }],
+				);
+			} catch (error) {
+				failure = error;
+			}
+			expect(String(failure)).toContain(`Remote compaction failed (${status}`);
+		});
+	}
 });

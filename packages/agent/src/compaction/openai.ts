@@ -617,7 +617,7 @@ function retainCodexCompactionUserMessages(input: Array<Record<string, unknown>>
 type CodexCompactionStreamEvent = {
 	type?: string;
 	item?: Record<string, unknown>;
-	response?: { error?: { code?: string; message?: string } | null };
+	response?: { status?: string; error?: { code?: string; message?: string } | null };
 	error?: { code?: string; message?: string };
 	message?: string;
 };
@@ -660,8 +660,16 @@ async function requestCodexInlineCompaction(
 			if (type === "compaction" && typeof event.item.encrypted_content === "string") {
 				compactionItem = event.item as OpenAiRemoteCompactionItem;
 			}
-		} else if (event.type === "response.completed") {
+		} else if (event.type === "response.completed" || event.type === "response.done") {
+			// The Codex transport treats both as the terminal success event, but the envelope can still
+			// report an unsuccessful status; that checkpoint must not replace the kept messages.
+			const status = event.response?.status;
+			if (status === "failed" || status === "cancelled" || status === "incomplete") {
+				const error = event.response?.error;
+				throw new Error(`Remote compaction failed (${error?.code ?? status}: ${error?.message ?? event.type})`);
+			}
 			completed = true;
+			break;
 		} else if (event.type === "response.failed" || event.type === "response.incomplete" || event.type === "error") {
 			const error = event.response?.error ?? event.error;
 			const detail = error?.message ?? event.message ?? event.type;
