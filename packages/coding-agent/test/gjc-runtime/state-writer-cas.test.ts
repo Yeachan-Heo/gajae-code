@@ -11,6 +11,7 @@ import {
 	writeGuardedWorkflowEnvelopeAtomic,
 } from "@gajae-code/coding-agent/gjc-runtime/state-writer";
 import { WORKFLOW_STATE_VERSION } from "@gajae-code/coding-agent/skill-state/workflow-state-contract";
+import { flushDirectoryEntryPath } from "@gajae-code/natives";
 import { readJson } from "../helpers/read-json";
 
 const tempRoots: string[] = [];
@@ -341,6 +342,16 @@ describe("state-writer concurrency (issue #646)", () => {
 		}
 		expect(await fs.readdir(outside)).toEqual([]);
 	});
+
+	it.skipIf(process.platform !== "win32")(
+		"flushes the final durable publication barrier at a drive root",
+		async () => {
+			const root = path.win32.parse(await fs.realpath(os.tmpdir())).root;
+			expect(root).toMatch(/^[A-Za-z]:\\$/);
+			expect(flushDirectoryEntryPath(root)).toMatchObject({ ok: true });
+			expect(flushDirectoryEntryPath(root.slice(0, 2)).ok).toBe(false);
+		},
+	);
 
 	it("barriers every renamed Win32 durable source directory through the workspace root", async () => {
 		const root = await tempDir();
