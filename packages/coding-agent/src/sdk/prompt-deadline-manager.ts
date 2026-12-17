@@ -9,7 +9,7 @@ import {
 	promptDeadlineAt,
 	recordAttributableProgress,
 } from "./prompt-deadline-lease";
-import { failedPromptOutcome } from "./prompt-failure";
+import { failedPromptOutcome, hasLocalRefusalEvidence } from "./prompt-failure";
 import type { SdkPromptTerminalOutcome } from "./prompt-status";
 import type { TurnResultContent } from "./turn-result";
 
@@ -358,6 +358,7 @@ export class PromptDeadlineManager {
 						code: "prompt_failed",
 						provenance: "agent_failed",
 						providerCode: lookup.error.code,
+						localRefusal: hasLocalRefusalEvidence(lookup.error),
 						evidence: {},
 					})
 				: undefined;

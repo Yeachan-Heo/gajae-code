@@ -140,6 +140,43 @@ describe("Agent", () => {
 		expect(providerCalls).toBe(0);
 	});
 
+	it("refuses a caller-supplied start refusal after dequeuing exactly the next queued batch", async () => {
+		const decisions: AgentQueuedRunStartDecision[] = [];
+		const consumed: AgentMessage[][] = [];
+		let providerCalls = 0;
+		const agent = new Agent({
+			initialState: { model: createMockModel({ responses: [] }), messages: [createAssistantMessage([])] },
+			followUpMode: "all",
+			streamFn: () => {
+				providerCalls += 1;
+				throw new Error("unexpected provider call");
+			},
+			onFollowUpConsumed: messages => {
+				consumed.push([...messages]);
+			},
+			onQueuedRunStartDecision: decision => decisions.push(decision),
+		});
+		const first: AgentMessage = { role: "user", content: "first", timestamp: 1 };
+		const second: AgentMessage = { role: "user", content: "second", timestamp: 2 };
+		const later: AgentMessage = { role: "user", content: "later", timestamp: 3 };
+		agent.followUp(first);
+		agent.followUp(second);
+		agent.followUp(later, { forceOneAtATime: true });
+		const refusal = new Error("start refused");
+
+		await expect(agent.continueQueuedMessages({ fallbackManaged: true, startRefusal: refusal })).rejects.toBe(
+			refusal,
+		);
+
+		expect(consumed).toEqual([[first, second]]);
+		expect(decisions).toEqual([
+			{ disposition: "not-started", consumedQueuedMessages: [first, second], error: refusal },
+		]);
+		expect(agent.snapshotFollowUp()).toEqual([later]);
+		expect(agent.state.isStreaming).toBe(false);
+		expect(providerCalls).toBe(0);
+	});
+
 	it("acceptance closes the queued failure channel even for identical post-start error text", async () => {
 		const decisions: AgentQueuedRunStartDecision[] = [];
 		let providerCalls = 0;

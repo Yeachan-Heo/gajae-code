@@ -124,6 +124,19 @@ describe("acpRequestFailure carries the prompt terminal's classification (issue 
 		});
 	});
 
+	it("never takes a raw transport model_unavailable token for the local refusal", () => {
+		// `model_unavailable` is reserved for the session's own admission refusal. A provider that
+		// reports that spelling on its transport failure stays a bare prompt failure here.
+		const error = Object.assign(new AcpSdkAdapterError("prompt_failed", "Prompt submission failed."), {
+			transportFailure: { providerCode: "model_unavailable" },
+		});
+		const data = wireData(error);
+
+		expect(data).not.toHaveProperty("providerCode");
+		expect(data).toEqual(wireData(new AcpSdkAdapterError("prompt_failed", "Prompt submission failed.")));
+		expect(JSON.stringify(data)).not.toContain("Choose the model again");
+	});
+
 	it("drops a providerCode that is not a bounded safe token", () => {
 		// `terminalOutcome` admits the host's `providerCode` on a `typeof` check alone, and
 		// this is the first path that puts it on the wire. Provider prose must not ride out

@@ -5,6 +5,7 @@
  */
 import type { ProviderDiagnostic } from "@gajae-code/ai/core";
 import { sanitizeProviderDiagnostic } from "@gajae-code/ai/core";
+import { MODEL_UNAVAILABLE_CODE, MODEL_UNAVAILABLE_RECOVERY_MESSAGE } from "../setup/model-onboarding-guidance";
 import type {
 	SdkPromptFailureCategory,
 	SdkPromptFailurePhase,
@@ -89,13 +90,31 @@ export function isSdkPromptFailurePhase(value: unknown): value is SdkPromptFailu
 	return value === "submission" || value === "post_start";
 }
 
-/** Allowlisted origin category for a bounded safe classifier + provenance. */
+/**
+ * Whether a failure record proves the session's own admission refusal rather than a bare
+ * `model_unavailable` token: the primary error `code` that only the marked local projection
+ * writes, or an outcome the current writer already classified as `agent_runtime`. A token with a
+ * provider primary code or a recorded non-local category (an older writer's provider failure)
+ * is no evidence.
+ */
+export function hasLocalRefusalEvidence(record: { code?: unknown; category?: unknown } | undefined): boolean {
+	return record?.code === MODEL_UNAVAILABLE_CODE || record?.category === "agent_runtime";
+}
+
+/**
+ * Allowlisted origin category for a bounded safe classifier + provenance. `model_unavailable` is
+ * the local admission refusal (`agent_runtime`) only with `localRefusal` evidence; the token alone
+ * stays `unknown`, as any other unrecognized provider code.
+ */
 export function promptFailureCategory(
 	code: string | undefined,
 	provenance: "agent_failed" | "deadline",
+	localRefusal = false,
 ): SdkPromptFailureCategory {
 	if (provenance === "deadline" || code === "prompt_deadline_exceeded") return "deadline";
 	if (code === undefined) return "unknown";
+	// Refused at admission: the provider was never asked, and the same prompt stays refused.
+	if (code === MODEL_UNAVAILABLE_CODE) return localRefusal ? "agent_runtime" : "unknown";
 	if (PROVIDER_TRANSPORT_CODES.has(code) || /^provider_http_5\d\d$/.test(code)) return "provider_transport";
 	if (PROVIDER_REJECTED_CODES.has(code) || /^provider_http_4\d\d$/.test(code)) return "provider_rejected";
 	if (AGENT_RUNTIME_CODES.has(code)) return "agent_runtime";
@@ -140,6 +159,15 @@ export function isSafePromptFailureCode(value: unknown): value is string {
 }
 
 /**
+ * Whether a provider-supplied value may be kept as a classifier: a safe token other than the
+ * reserved `model_unavailable`, which only the session's own admission refusal publishes. A
+ * provider reporting that spelling must stay a provider failure, never the local recovery.
+ */
+export function isProviderFailureCode(value: unknown): value is string {
+	return isSafePromptFailureCode(value) && value !== MODEL_UNAVAILABLE_CODE;
+}
+
+/**
  * Phase- and category-aware safe wording. A post-start failure is never
  * described as a submission rejection; the wording says only what the bounded
  * category actually proves.
@@ -152,19 +180,32 @@ export function promptFailureMessage(phase: SdkPromptFailurePhase, category: Sdk
 	return PROMPT_FAILURE_MESSAGE_POST_START_AGENT;
 }
 
+/** Outcome wording for a classifier: a refused model keeps its recovery, every other one its class wording. */
+function failedOutcomeMessage(
+	code: string | undefined,
+	phase: SdkPromptFailurePhase,
+	category: SdkPromptFailureCategory,
+): string {
+	if (code === MODEL_UNAVAILABLE_CODE && category === "agent_runtime") return MODEL_UNAVAILABLE_RECOVERY_MESSAGE;
+	return promptFailureMessage(phase, category);
+}
+
 /**
  * Recompute `phase`, `category` and `message` for a failed outcome from the
- * bounded classifier plus the record's start/activity evidence. Non-failed
- * outcomes pass through untouched. Idempotent.
+ * bounded classifier plus the record's start/activity evidence. The outcome's
+ * recorded category is the local-refusal evidence, so a replayed provider
+ * `model_unavailable` keeps its non-local category. Non-failed outcomes pass
+ * through untouched. Idempotent.
  */
 export function rephaseFailedOutcome(
 	outcome: SdkPromptTerminalOutcome,
 	evidence: PromptFailureEvidence,
 ): SdkPromptTerminalOutcome {
 	if (outcome.kind !== "failed") return outcome;
-	const category = promptFailureCategory(outcome.providerCode ?? outcome.code, outcome.provenance);
+	const classifier = outcome.providerCode ?? outcome.code;
+	const category = promptFailureCategory(classifier, outcome.provenance, hasLocalRefusalEvidence(outcome));
 	const phase = promptFailurePhase(evidence);
-	const message = promptFailureMessage(phase, category);
+	const message = failedOutcomeMessage(classifier, phase, category);
 	// A decoded durable outcome may carry a malformed diagnostic, or a valid core
 	// with extra keys the sanitizer would drop. Replace it with the canonical
 	// object either way: comparing only presence let a valid-core value keep
@@ -179,22 +220,35 @@ export function rephaseFailedOutcome(
 	return rephased;
 }
 
+/**
+ * Primary failure code re-recorded from a failed outcome: its classifier, except that a
+ * `model_unavailable` token without local-refusal evidence falls back to the outcome code, so
+ * re-recording an older writer's provider failure never forges the local refusal's primary code.
+ */
+export function failedOutcomePrimaryCode(outcome: Extract<SdkPromptTerminalOutcome, { kind: "failed" }>): string {
+	if (outcome.providerCode === MODEL_UNAVAILABLE_CODE && !hasLocalRefusalEvidence(outcome)) return outcome.code;
+	return outcome.providerCode ?? outcome.code;
+}
+
 /** Build a complete failed outcome from a bounded classifier and evidence. */
 export function failedPromptOutcome(input: {
 	code: "prompt_failed" | "prompt_deadline_exceeded";
 	provenance: "agent_failed" | "deadline";
 	providerCode?: string;
+	/** {@link hasLocalRefusalEvidence} of the record the classifier was read from. */
+	localRefusal?: boolean;
 	phase?: SdkPromptFailurePhase;
 	evidence: PromptFailureEvidence;
 	/** Revalidated here; a malformed value is dropped, never partially kept. */
 	providerDiagnostic?: ProviderDiagnostic;
 }): Extract<SdkPromptTerminalOutcome, { kind: "failed" }> {
-	const category = promptFailureCategory(input.providerCode ?? input.code, input.provenance);
+	const classifier = input.providerCode ?? input.code;
+	const category = promptFailureCategory(classifier, input.provenance, input.localRefusal);
 	const phase = input.phase ?? promptFailurePhase(input.evidence);
 	return {
 		kind: "failed",
 		code: input.code,
-		message: promptFailureMessage(phase, category),
+		message: failedOutcomeMessage(classifier, phase, category),
 		provenance: input.provenance,
 		phase,
 		category,
@@ -271,22 +325,16 @@ export function failureProviderDiagnostic(failure: unknown): ProviderDiagnostic 
 
 /**
  * Bounded safe classifier read off a terminal assistant message: the provider's
- * own `errorCode`, else the typed transport fact's `providerCode`. Only a safe
- * token is accepted; anything else is dropped rather than forwarded.
+ * own `errorCode`, else the typed transport fact's `providerCode`. Only a
+ * provider classifier token is accepted; anything else is dropped rather than forwarded.
  */
 export function assistantFailureCode(assistant: unknown): string | undefined {
 	try {
 		const candidate = assistant as { errorCode?: unknown; transportFailure?: { providerCode?: unknown } } | undefined;
 		const direct = candidate?.errorCode;
-		if (typeof direct === "string" && direct.length <= PROMPT_FAILURE_CODE_MAX && /^[A-Za-z0-9._-]+$/.test(direct))
-			return direct;
+		if (isProviderFailureCode(direct)) return direct;
 		const transport = candidate?.transportFailure?.providerCode;
-		if (
-			typeof transport === "string" &&
-			transport.length <= PROMPT_FAILURE_CODE_MAX &&
-			/^[A-Za-z0-9._-]+$/.test(transport)
-		)
-			return transport;
+		if (isProviderFailureCode(transport)) return transport;
 		return undefined;
 	} catch {
 		return undefined;
@@ -306,6 +354,8 @@ export function sanitizePromptFailure(error: unknown): { code: string; message: 
 	// `session_held`) is published as the broker's `live_session`, the code every remote client
 	// already reads for a held session, so a prompt record never carries a second spelling of it.
 	if (rawCode === "session_held") return { code: "live_session", message: "Prompt submission failed." };
+	// A model refused at admission keeps its fixed recovery: choosing the model again is the remedy.
+	if (rawCode === MODEL_UNAVAILABLE_CODE) return { code: rawCode, message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE };
 	const code = rawCode.length <= PROMPT_FAILURE_CODE_MAX && /^[A-Za-z0-9._-]+$/.test(rawCode) ? rawCode : "internal";
 	return { code, message: "Prompt submission failed." };
 }

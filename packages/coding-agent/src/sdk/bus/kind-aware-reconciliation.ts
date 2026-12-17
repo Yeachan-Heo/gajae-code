@@ -10,6 +10,7 @@ import {
 	failedPromptOutcome,
 	failureEvidence,
 	failureProviderDiagnostic,
+	hasLocalRefusalEvidence,
 	isPreservedProviderFailure,
 	type PromptFailureEvidence,
 	providerDiagnosticField,
@@ -80,6 +81,7 @@ const normalizeTerminalOutcome = (
 			code: candidate.code as SdkPromptFailureCode,
 			provenance: candidate.provenance as "agent_failed" | "deadline",
 			...(typeof candidate.providerCode === "string" ? { providerCode: candidate.providerCode } : {}),
+			localRefusal: hasLocalRefusalEvidence(candidate),
 			evidence,
 			...providerDiagnosticField(candidate.providerDiagnostic),
 		});
@@ -101,6 +103,7 @@ const failedOutcomeForError = (
 			: error.code !== "prompt_failed"
 				? { providerCode: error.code }
 				: {}),
+		localRefusal: hasLocalRefusalEvidence(error),
 		evidence,
 		...providerDiagnosticField(providerDiagnostic),
 	});

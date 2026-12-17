@@ -47,6 +47,11 @@ import {
 	isOwnedAttemptRegistrationIncomplete,
 	settleOwnedWork,
 } from "../../session/terminal-abort";
+import {
+	isLocalModelRefusal,
+	MODEL_UNAVAILABLE_CODE,
+	MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
+} from "../../setup/model-onboarding-guidance";
 import { parseThinkingLevel } from "../../thinking";
 import { answerPendingAsk, closePendingAsks, listPendingAsks } from "../../tools/pending-asks";
 import { endpointIncarnation, readEndpointFile } from "../broker/endpoint-authority";
@@ -87,10 +92,12 @@ import {
 } from "../prompt-deadline-manager";
 import {
 	assistantFailureCode,
+	failedOutcomePrimaryCode,
 	failedPromptOutcome,
 	failureEvidence,
 	failureProviderDiagnostic,
 	formatPromptFailureForLocalLog,
+	hasLocalRefusalEvidence,
 	isPreservedProviderFailure,
 	PROMPT_FAILURE_MESSAGE_SUBMISSION,
 	type PromptFailureEvidence,
@@ -976,7 +983,13 @@ const EMPTY_PROMPT_FAILURE = { code: "prompt_failed", message: "Prompt submissio
  * classifier so a failed terminal can never be quarantined on reload.
  */
 function canonicalFailedOutcome(
-	failure?: { code?: unknown; message?: unknown; providerCode?: unknown; providerDiagnostic?: unknown },
+	failure?: {
+		code?: unknown;
+		message?: unknown;
+		category?: unknown;
+		providerCode?: unknown;
+		providerDiagnostic?: unknown;
+	},
 	provenance: "agent_failed" | "deadline" = "agent_failed",
 	evidence: PromptFailureEvidence = {},
 	providerCode?: string,
@@ -993,6 +1006,7 @@ function canonicalFailedOutcome(
 			: known !== undefined && known !== "prompt_failed" && known !== "prompt_deadline_exceeded"
 				? { providerCode: known }
 				: {}),
+		localRefusal: hasLocalRefusalEvidence(failure),
 		evidence,
 		...providerDiagnosticField(providerDiagnostic ?? failure?.providerDiagnostic),
 	});
@@ -1020,7 +1034,11 @@ function canonicalTerminalOutcome(
 		}
 		if (candidate.kind === "failed")
 			return canonicalFailedOutcome(
-				{ code: candidate.code, message: (outcome as { message?: unknown }).message },
+				{
+					code: candidate.code,
+					message: (outcome as { message?: unknown }).message,
+					category: (outcome as { category?: unknown }).category,
+				},
 				candidate.provenance === "deadline" ? "deadline" : "agent_failed",
 				evidence,
 				typeof candidate.providerCode === "string" ? candidate.providerCode : undefined,
@@ -2957,6 +2975,10 @@ export function providerFailureFromAgentEnd(
 			return undefined;
 		}
 		if (stopReason !== "error") return undefined;
+		// Only the terminal the session synthesized for a continuation refused at admission is the
+		// local refusal; the same `errorCode` from a provider or custom stream stays a provider failure.
+		if (isLocalModelRefusal(lastAssistant))
+			return { code: MODEL_UNAVAILABLE_CODE, message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE };
 		let errorKind: unknown;
 		try {
 			errorKind = assistant.errorKind;
@@ -7660,7 +7682,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 				deadlineManager.noteTerminalTransition(
 					correlation,
 					pendingOutcome.kind === "failed"
-						? { code: pendingOutcome.providerCode ?? pendingOutcome.code, message: pendingOutcome.message }
+						? { code: failedOutcomePrimaryCode(pendingOutcome), message: pendingOutcome.message }
 						: undefined,
 					{ outcome: pendingOutcome },
 					true,
