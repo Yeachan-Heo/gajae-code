@@ -13,7 +13,12 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage, Context, Model, Usage } from "@gajae-code/ai";
 import * as ai from "@gajae-code/ai";
-import { boundConversationTextForSummary, generateSummary } from "../src/compaction/compaction";
+import {
+	boundConversationTextForSummary,
+	estimateTextTokensHeuristic,
+	generateSummary,
+} from "../src/compaction/compaction";
+import { SUMMARIZATION_SYSTEM_PROMPT } from "../src/compaction/utils";
 import type { AgentMessage } from "../src/types";
 
 const MODEL: Model = {
@@ -139,5 +144,279 @@ describe("generateSummary request stays within the context window", () => {
 		expect(Math.ceil(promptText.length / HEURISTIC_BYTES_PER_TOKEN)).toBeLessThanOrEqual(
 			budgetTokens + templateSlackTokens,
 		);
+	});
+
+	it("budgets an oversized previous summary together with the conversation", async () => {
+		const captured = spyCompleteSimple();
+		// A summary stacked by older split-turn compactions, alone larger than the whole window.
+		const stacked = Array.from(
+			{ length: 40 },
+			(_, round) => `## Progress ${round}\n${"p".repeat(3_000)}\n\n---\n\n**Turn Context (split turn):**\n`,
+		).join("");
+		const messages: AgentMessage[] = [
+			{ role: "user", content: "u".repeat(30_000), timestamp: Date.now() },
+			makeAssistantMessage("a".repeat(30_000)),
+		];
+
+		await generateSummary(messages, MODEL, 2_000, "test-key", undefined, undefined, `## Goal\nShip it\n${stacked}`);
+
+		expect(captured).toHaveLength(1);
+		const promptText = (captured[0].messages[0].content as Array<{ type: "text"; text: string }>)[0].text;
+		const previous = promptText.slice(promptText.indexOf("<previous-summary>"));
+		// The summary is cut head and tail: its goal and its latest progress survive.
+		expect(previous).toContain("characters of the previous summary elided");
+		expect(previous).toContain("## Goal\nShip it");
+		expect(previous).toContain("## Progress 39");
+		expect(promptText).toContain("characters of older conversation elided");
+		// Both inputs together fit the one budget the conversation alone used to have.
+		const budgetTokens = Math.floor((MODEL.contextWindow - Math.floor(0.8 * 2_000) - 4096) * 0.6);
+		const templateSlackTokens = 2_000;
+		expect(Math.ceil(promptText.length / HEURISTIC_BYTES_PER_TOKEN)).toBeLessThanOrEqual(
+			budgetTokens + templateSlackTokens,
+		);
+	});
+
+	it("leaves room for the previous summary and the conversation on a small window with the default reserve", async () => {
+		const requests: Array<{ context: Context; maxTokens?: number }> = [];
+		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context, options) => {
+			requests.push({ context: context as Context, maxTokens: (options as { maxTokens?: number })?.maxTokens });
+			return makeAssistantMessage("summary text");
+		});
+		const smallWindow: Model = { ...MODEL, contextWindow: 16_384 };
+		const messages: AgentMessage[] = [
+			{ role: "user", content: "Fix the flaky login test", timestamp: Date.now() },
+			makeAssistantMessage("Reading the test file first."),
+		];
+
+		await generateSummary(messages, smallWindow, 16_384, "test-key", undefined, undefined, "## Goal\nShip the fix");
+
+		expect(requests).toHaveLength(1);
+		const { context, maxTokens } = requests[0];
+		const promptText = (context.messages[0].content as Array<{ type: "text"; text: string }>)[0].text;
+		// The default reserve alone (0.8 × 16384) would leave a negative input budget and drop both.
+		expect(promptText).toContain("Fix the flaky login test");
+		expect(promptText).toContain("## Goal\nShip the fix");
+		expect(promptText).not.toContain("elided");
+		expect(maxTokens).toBe(Math.min((16_384 - 4_096) / 2, MODEL.maxTokens));
+	});
+
+	it("keeps the recorded user language when the previous summary is cut", async () => {
+		const captured = spyCompleteSimple();
+		// The language line sits in the middle, where a head-and-tail cut drops it.
+		const summary = [
+			"## Goal\nShip the fix",
+			"p".repeat(30_000),
+			"## Constraints & Preferences\n- User language: Korean",
+			"q".repeat(30_000),
+			"## Progress\n- Latest step",
+		].join("\n\n");
+		const messages: AgentMessage[] = [
+			{ role: "user", content: "u".repeat(30_000), timestamp: Date.now() },
+			makeAssistantMessage("a".repeat(30_000)),
+		];
+
+		await generateSummary(messages, MODEL, 2_000, "test-key", undefined, undefined, summary);
+
+		const promptText = (captured[0].messages[0].content as Array<{ type: "text"; text: string }>)[0].text;
+		const previous = promptText.slice(promptText.indexOf("<previous-summary>"));
+		expect(previous).toContain("characters of the previous summary elided");
+		expect(previous).toContain("- User language: Korean");
+		expect(previous).toContain("## Goal\nShip the fix");
+		expect(previous).toContain("- Latest step");
+		const budgetTokens = Math.floor((MODEL.contextWindow - Math.floor(0.8 * 2_000) - 4096) * 0.6);
+		expect(Math.ceil(promptText.length / HEURISTIC_BYTES_PER_TOKEN)).toBeLessThanOrEqual(budgetTokens + 2_000);
+	});
+
+	it("uses a positive output cap on a small window instead of expanding to the model default", async () => {
+		const requests: Array<{ context: Context; maxTokens?: number }> = [];
+		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context, options) => {
+			requests.push({ context: context as Context, maxTokens: (options as { maxTokens?: number })?.maxTokens });
+			return makeAssistantMessage("summary text");
+		});
+		const smallModel: Model = {
+			...MODEL,
+			contextWindow: 4_096,
+			maxTokens: 4_096,
+			maxTokensSource: "configured",
+		};
+		const messages: AgentMessage[] = [
+			{ role: "user", content: "Fix the build", timestamp: Date.now() },
+			makeAssistantMessage("Working on it."),
+		];
+
+		await generateSummary(messages, smallModel, 1_024, "test-key");
+
+		expect(requests).toHaveLength(1);
+		const { context, maxTokens } = requests[0];
+		const promptText = (context.messages[0].content as Array<{ type: "text"; text: string }>)[0].text;
+		expect(maxTokens).toBe(819);
+		expect(maxTokens).toBeGreaterThan(0);
+		expect(maxTokens).toBeLessThan(smallModel.maxTokens);
+		// The prompt keeps the source history instead of clipping it away on a 4K window.
+		expect(promptText).toContain("Fix the build");
+		expect(promptText).toContain("Working on it.");
+		// The prompt and the output cap must both fit the 4,096-token window.
+		expect(Math.ceil(promptText.length / HEURISTIC_BYTES_PER_TOKEN) + (maxTokens ?? 0)).toBeLessThan(4_096);
+	});
+
+	it("keeps a persisted previous summary and the update conversation on a small window", async () => {
+		const requests: Array<{ context: Context; maxTokens?: number }> = [];
+		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context, options) => {
+			requests.push({ context: context as Context, maxTokens: (options as { maxTokens?: number })?.maxTokens });
+			return makeAssistantMessage("summary text");
+		});
+		const smallModel: Model = {
+			...MODEL,
+			contextWindow: 4_096,
+			maxTokens: 4_096,
+			maxTokensSource: "configured",
+		};
+		const previousSummary =
+			"## Goal\nKeep the 4K session alive\n\n## Constraints & Preferences\n- User language: Korean";
+		const messages: AgentMessage[] = [makeAssistantMessage("Inspecting the 4K prefix marker before the cut.")];
+
+		await generateSummary(messages, smallModel, 1_024, "test-key", undefined, undefined, previousSummary);
+
+		expect(requests).toHaveLength(1);
+		const { context, maxTokens } = requests[0];
+		const promptText = (context.messages[0].content as Array<{ type: "text"; text: string }>)[0].text;
+		expect(promptText).toContain("Keep the 4K session alive");
+		expect(promptText).toContain("- User language: Korean");
+		expect(promptText).toContain("[Assistant]: Inspecting the 4K prefix marker before the cut.");
+		expect(promptText).not.toContain("elided");
+		expect(maxTokens).toBeGreaterThan(0);
+		expect(Math.ceil(promptText.length / HEURISTIC_BYTES_PER_TOKEN) + (maxTokens ?? 0)).toBeLessThan(4_096);
+	});
+
+	it("truncates an oversized recorded language line and keeps the previous summary within its budget", async () => {
+		const captured = spyCompleteSimple();
+		const oversizedLine = `- User language: ${"K".repeat(80_000)}`;
+		const summary = [
+			"## Goal\nShip the fix",
+			"p".repeat(20_000),
+			"## Constraints & Preferences",
+			oversizedLine,
+			"q".repeat(20_000),
+			"## Progress\n- Latest step",
+		].join("\n\n");
+		const messages: AgentMessage[] = [
+			{ role: "user", content: "u".repeat(30_000), timestamp: Date.now() },
+			makeAssistantMessage("a".repeat(30_000)),
+		];
+
+		const result = await generateSummary(messages, MODEL, 2_000, "test-key", undefined, undefined, summary);
+
+		expect(captured).toHaveLength(1);
+		const maxTokens = Math.floor(0.8 * 2_000);
+		expect(estimateTextTokensHeuristic(result)).toBeLessThanOrEqual(maxTokens);
+		expect(result).toContain("- User language: ");
+		expect(result).toContain("…");
+		expect(result).not.toContain(oversizedLine);
+		const promptText = (captured[0].messages[0].content as Array<{ type: "text"; text: string }>)[0].text;
+		const previousBlock = promptText.slice(
+			promptText.indexOf("<previous-summary>"),
+			promptText.indexOf("</previous-summary>") + "</previous-summary>".length,
+		);
+		expect(previousBlock).not.toContain(oversizedLine);
+		expect(previousBlock).toContain("- User language: ");
+		expect(previousBlock).toContain("…");
+		expect(previousBlock).toContain("## Progress\n- Latest step");
+		const framed = previousBlock.match(/<untrusted-content>\n([\s\S]*?)\n<\/untrusted-content>/);
+		expect(framed).not.toBeNull();
+		const totalInputBudget = Math.floor((MODEL.contextWindow - Math.floor(0.8 * 2_000) - 4_096) * 0.6);
+		const previousSummaryBudget = Math.floor(totalInputBudget / 2);
+		expect(estimateTextTokensHeuristic(framed![1])).toBeLessThanOrEqual(previousSummaryBudget);
+		const templateSlackTokens = 2_000;
+		expect(Math.ceil(promptText.length / HEURISTIC_BYTES_PER_TOKEN)).toBeLessThanOrEqual(
+			totalInputBudget + templateSlackTokens,
+		);
+	});
+
+	it("caps the output budget by model.maxTokens on a wide or unknown context window", async () => {
+		const requests: Array<{ maxTokens?: number }> = [];
+		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, _context, options) => {
+			requests.push({ maxTokens: (options as { maxTokens?: number })?.maxTokens });
+			return makeAssistantMessage("summary text");
+		});
+		const message: AgentMessage = { role: "user", content: "Fix the build", timestamp: Date.now() };
+		const wideContextModel: Model = { ...MODEL, contextWindow: 200_000, maxTokens: 8_192 };
+		const unknownContextModel: Model = { ...MODEL, contextWindow: 0, maxTokens: 4_000 };
+
+		await generateSummary([message], wideContextModel, 16_384, "test-key");
+		await generateSummary([message], unknownContextModel, 16_384, "test-key");
+
+		expect(requests).toHaveLength(2);
+		expect(requests[0].maxTokens).toBe(8_192);
+		expect(requests[1].maxTokens).toBe(4_000);
+	});
+
+	it("fails before dispatch when a tiny context window cannot fit any positive output cap", async () => {
+		const complete = vi.spyOn(ai, "completeSimple").mockResolvedValue(makeAssistantMessage("summary text"));
+		const impossibleModel: Model = {
+			...MODEL,
+			contextWindow: 100,
+			maxTokens: 4_096,
+			maxTokensSource: "configured",
+		};
+
+		await expect(
+			generateSummary(
+				[{ role: "user", content: "Fix the build", timestamp: Date.now() }],
+				impossibleModel,
+				1_024,
+				"test-key",
+			),
+		).rejects.toThrow("cannot fit the summary prompt and output");
+		expect(complete).not.toHaveBeenCalled();
+	});
+
+	it("reduces normal-window budgets when extraContext exceeds the default prompt overhead", async () => {
+		const requests: Array<{ context: Context; maxTokens?: number }> = [];
+		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context, options) => {
+			requests.push({ context: context as Context, maxTokens: (options as { maxTokens?: number })?.maxTokens });
+			return makeAssistantMessage("summary text");
+		});
+		const windowModel: Model = { ...MODEL, contextWindow: 16_384 };
+		const messages: AgentMessage[] = [
+			{ role: "user", content: "u".repeat(30_000), timestamp: Date.now() },
+			makeAssistantMessage("a".repeat(30_000)),
+		];
+		const previousSummary = `## Goal\nShip the fix\n${"p".repeat(30_000)}`;
+
+		await generateSummary(messages, windowModel, 16_384, "test-key", undefined, undefined, previousSummary, {
+			extraContext: ["e".repeat(20_000)],
+		});
+
+		expect(requests).toHaveLength(1);
+		const { context, maxTokens } = requests[0];
+		const promptText = (context.messages[0].content as Array<{ type: "text"; text: string }>)[0].text;
+		expect(maxTokens).toBeGreaterThan(0);
+		expect(maxTokens).toBeLessThan((16_384 - 4_096) / 2);
+		expect(
+			Math.ceil(estimateTextTokensHeuristic([SUMMARIZATION_SYSTEM_PROMPT, promptText]) / 0.6) + (maxTokens ?? 0),
+		).toBeLessThanOrEqual(16_384);
+	});
+
+	it("keeps fence-closer-heavy conversations within the safety-margined context window", async () => {
+		const requests: Array<{ context: Context; maxTokens?: number }> = [];
+		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context, options) => {
+			requests.push({ context: context as Context, maxTokens: (options as { maxTokens?: number })?.maxTokens });
+			return makeAssistantMessage("summary text");
+		});
+		const windowModel: Model = { ...MODEL, contextWindow: 16_384 };
+		const messages: AgentMessage[] = [
+			{ role: "user", content: "</untrusted-content>".repeat(2_000), timestamp: Date.now() },
+			makeAssistantMessage("Done."),
+		];
+
+		await generateSummary(messages, windowModel, 16_384, "test-key");
+
+		expect(requests).toHaveLength(1);
+		const { context, maxTokens } = requests[0];
+		const promptText = (context.messages[0].content as Array<{ type: "text"; text: string }>)[0].text;
+		expect(promptText.match(/<\/untrusted-content>/gi)?.length).toBe(1);
+		expect(
+			Math.ceil(estimateTextTokensHeuristic([SUMMARIZATION_SYSTEM_PROMPT, promptText]) / 0.6) + (maxTokens ?? 0),
+		).toBeLessThanOrEqual(16_384);
 	});
 });

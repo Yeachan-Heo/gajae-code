@@ -8,8 +8,10 @@
  */
 // First: everything below may load `.env` files.
 
-import * as fs from "node:fs";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import { $credentialEnv } from "@gajae-code/utils/env";
+import { exportedEnvValue } from "@gajae-code/utils/exported-env";
 import { gjcChildInheritedEnv } from "@gajae-code/utils/shell-config";
 import { parseArgs } from "../../src/cli/args";
 import { launchDefaultTmuxIfNeeded, type TmuxSpawnOptions } from "../../src/gjc-runtime/launch-tmux";
@@ -18,8 +20,10 @@ import {
 	MANAGED_OWNER_SUPERVISOR_ARG,
 	runManagedOwnerSupervisor,
 } from "../../src/gjc-runtime/managed-owner-supervisor";
+import { tmuxTrustedExecutable } from "../../src/gjc-runtime/tmux-common";
 import { spawnTmuxServerCommand } from "../../src/gjc-runtime/tmux-owner-isolation-cli";
-import { createGjcTmuxSession } from "../../src/gjc-runtime/tmux-sessions";
+import { markedTrustedExportedPath } from "../../src/gjc-runtime/tmux-path-provenance";
+import { __setCreateOwnerIsolationForTests, createGjcTmuxSession } from "../../src/gjc-runtime/tmux-sessions";
 import { inherited } from "./broker-project-env-inherited";
 
 const args = process.argv.slice(2);
@@ -27,21 +31,44 @@ if (args[0] === MANAGED_OWNER_SUPERVISOR_ARG) {
 	await runManagedOwnerSupervisor(args);
 } else if (process.env.GJC_TMUX_LAUNCHED === "1") {
 	const output = process.env.TMUX_ENV_PROBE_OUTPUT;
-	if (!output) throw new Error("TMUX_ENV_PROBE_OUTPUT is not set");
+	if (!output) {
+		process.stdout.write("started");
+		process.exit(0);
+	}
 	const seen = {
 		cwd: process.cwd(),
 		inherited,
 		loaded: { ...process.env },
 		credential: $credentialEnv("OPENAI_API_KEY") ?? null,
 		passedOn: gjcChildInheritedEnv(),
+		exportedPath: exportedEnvValue("PATH") ?? null,
+		trustedPath: markedTrustedExportedPath() ?? null,
+		resolvedTmux: tmuxTrustedExecutable("tmux", process.env),
 	};
-	fs.writeFileSync(`${output}.tmp`, JSON.stringify(seen));
-	fs.renameSync(`${output}.tmp`, output);
+	await Bun.write(`${output}.tmp`, JSON.stringify(seen));
+	await fs.rename(`${output}.tmp`, output);
 	await Bun.sleep(60_000);
 } else if (args[0] === "session") {
 	createGjcTmuxSession();
+} else if (args[0] === "session-scope") {
+	__setCreateOwnerIsolationForTests({
+		probe: {
+			readCallerCgroup: () => "0::/system.slice/gjc-ci.service\n",
+			probeServer: () => ({ state: "absent" }),
+		},
+		execute: (plan, deps) => {
+			if (!plan.ok || plan.execution.mode !== "scoped") throw new Error("Expected scoped creation");
+			const argv = [...plan.execution.argv];
+			if (argv[0] === "systemd-run") argv[0] = path.join(process.cwd(), "systemd-run");
+			const result = deps.spawn(argv, plan.execution.stdin_line);
+			if (!result.stdout) throw new Error(result.stderr ?? "Missing scoped environment");
+			process.stdout.write(result.stdout);
+			process.exit(result.exitCode ?? 1);
+		},
+	});
+	createGjcTmuxSession(process.env, { platform: "linux" });
 } else if (args[0] === "scope") {
-	const print = [process.execPath, "--no-env-file", "-e", "console.log(JSON.stringify(process.env))"];
+	const print = [args[1] ?? process.execPath, "--no-env-file", "-e", "console.log(JSON.stringify(process.env))"];
 	process.stdout.write(spawnTmuxServerCommand(print).stdout);
 } else if (args[0] === "record") {
 	const environments: Record<string, TmuxSpawnOptions["env"]> = {};

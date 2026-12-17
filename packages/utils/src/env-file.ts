@@ -204,6 +204,8 @@ export function readProjectEnv(dir: string, files: string[]): Map<string, string
  */
 export interface ProjectEnvSnapshot {
 	values: Record<string, string>;
+	/** Expanded project values as this process resolved them, when available. */
+	loadedValues?: Record<string, string>;
 	dynamic: Set<string>;
 	/** True when at least one project dotenv layer could not be read safely. */
 	incomplete?: boolean;
