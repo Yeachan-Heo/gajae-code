@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import Harness from "../../src/commands/harness";
@@ -34,11 +34,22 @@ interface RunningOwner {
 	pollCount(): number;
 	injectedFailureCount(): number;
 	consumedFaultCount(): number;
+	transportCloseStarted(): boolean;
 	restoreResolver(): void;
 }
 
 class FakeTransport implements HarnessSessionTransport {
 	#cursor = 0;
+	#closeStarted = false;
+	readonly #closeGate: Promise<void> | undefined;
+
+	constructor(closeGate?: Promise<void>) {
+		this.#closeGate = closeGate;
+	}
+
+	closeStarted(): boolean {
+		return this.#closeStarted;
+	}
 
 	async getState(): Promise<SessionStateSnapshot> {
 		return { isStreaming: false, steeringQueueDepth: 0, followupQueueDepth: 0 };
@@ -57,7 +68,10 @@ class FakeTransport implements HarnessSessionTransport {
 		return { cursor: afterCursor + 1 };
 	}
 
-	async close(): Promise<void> {}
+	async close(): Promise<void> {
+		this.#closeStarted = true;
+		if (this.#closeGate) await this.#closeGate;
+	}
 }
 
 let root = "";
@@ -174,7 +188,11 @@ function launchOwnerCommand(args: string[]): OwnerCommandRun {
 	return command;
 }
 
-async function startOwner(failureSequence: readonly boolean[]): Promise<RunningOwner> {
+interface StartOwnerOptions {
+	closeGate?: Promise<void>;
+}
+
+async function startOwner(failureSequence: readonly boolean[], options: StartOwnerOptions = {}): Promise<RunningOwner> {
 	const originalResolveOwner = ownerModule.resolveOwner;
 	let armed = false;
 	let polls = 0;
@@ -197,8 +215,9 @@ async function startOwner(failureSequence: readonly boolean[]): Promise<RunningO
 			return originalResolveOwner(requestedRoot, requestedSessionId);
 		}),
 	);
+	const transport = new FakeTransport(options.closeGate);
 	const transportSpy = trackMock(
-		vi.spyOn(sdkTransport, "createSdkSessionTransport").mockImplementation(async () => new FakeTransport()),
+		vi.spyOn(sdkTransport, "createSdkSessionTransport").mockImplementation(async () => transport),
 	);
 	const command = launchOwnerCommand(["__owner", "--session", sessionId]);
 	await waitUntil(() => outputChunks.length > command.outputStart, "owner start response");
@@ -213,6 +232,7 @@ async function startOwner(failureSequence: readonly boolean[]): Promise<RunningO
 		pollCount: () => polls,
 		injectedFailureCount: () => injectedFailures,
 		consumedFaultCount: () => consumedFaults,
+		transportCloseStarted: () => transport.closeStarted(),
 		restoreResolver() {
 			if (resolverRestored) return;
 			resolverRestored = true;
@@ -261,6 +281,24 @@ function installCallerReadFailure(): RestorableMock {
 			return originalResolveOwner(requestedRoot, requestedSessionId);
 		}),
 	);
+}
+
+async function readSessionDirEntries(dir: string): Promise<string[]> {
+	try {
+		return await readdir(dir);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+		throw error;
+	}
+}
+
+async function watchdogEvidenceCount(): Promise<number> {
+	const entries = await readSessionDirEntries(sessionPaths(root, sessionId).dir);
+	return entries.filter(entry => entry.startsWith("owner-watchdog-")).length;
+}
+
+async function receiptCount(): Promise<number> {
+	return (await readSessionDirEntries(sessionPaths(root, sessionId).receiptsDir)).length;
 }
 
 function expectNoOwnerExitBlocker(response: JsonRecord): void {
@@ -388,7 +426,11 @@ describe("Harness owner watchdog retries and generation-scoped exit evidence", (
 
 		const submit = await runHarnessCommand(["submit", "--session", sessionId, "--input", '{"prompt":"retry"}']);
 		expectLeaseReadFailure(submit);
-		expect(recordProperty(recordProperty(submit, "evidence"), "ownerExit").leaseStatus).toBe("unreadable");
+		const unreadableExit = recordProperty(recordProperty(submit, "evidence"), "ownerExit");
+		expect(unreadableExit.leaseStatus).toBe("unreadable");
+		expect(unreadableExit.terminal).toBe(false);
+		expect(unreadableExit.startupBlocker).toBe(false);
+		expect(recordProperty(submit, "state").blockers).toEqual([]);
 		const finalize = await runHarnessCommand(["finalize", "--session", sessionId]);
 		expectLeaseReadFailure(finalize);
 
@@ -456,4 +498,99 @@ describe("Harness owner watchdog retries and generation-scoped exit evidence", (
 		const stoppedOwner = await ownerModule.resolveOwner(root, sessionId);
 		expect(stoppedOwner.live).toBe(false);
 	}, 15_000);
+
+	it("publishes watchdog evidence only after verified teardown and keeps recover effects gated", async () => {
+		const tracked = path.join(workspace, "tracked.txt");
+		await Bun.write(tracked, "baseline\n");
+		Bun.spawnSync(["git", "add", "tracked.txt"], { cwd: workspace, stdout: "ignore", stderr: "pipe" });
+		Bun.spawnSync(["git", "commit", "-m", "tracked fixture", "--quiet"], {
+			cwd: workspace,
+			stdout: "ignore",
+			stderr: "pipe",
+		});
+		await Bun.write(tracked, "dirty change\n");
+
+		let releaseClose!: () => void;
+		const closeGate = new Promise<void>(resolve => {
+			releaseClose = resolve;
+		});
+		const owner = await startOwner([], { closeGate });
+		try {
+			leaseBeforeCorruption = await Bun.file(sessionPaths(root, sessionId).lease).text();
+			await Bun.write(sessionPaths(root, sessionId).lease, "{malformed lease");
+			await waitUntil(
+				() => owner.pollCount() >= 3 && owner.transportCloseStarted(),
+				"watchdog failure threshold and teardown start",
+			);
+			expect(owner.command.settled).toBe(false);
+			expect(await watchdogEvidenceCount()).toBe(0);
+
+			const duringTeardown = await runHarnessCommand(["recover", "--session", sessionId]);
+			expect(duringTeardown.ok).toBe(false);
+			expect(duringTeardown.error).toBeTruthy();
+			expect(await receiptCount()).toBe(0);
+			const stateDuring = await readSessionState(root, sessionId);
+			if (!stateDuring) throw new Error("missing_test_state");
+			expect(stateDuring.lifecycle).toBe("started");
+			expect(stateDuring.blockers).toEqual([]);
+			const stashDuring = Bun.spawnSync(["git", "stash", "list"], {
+				cwd: workspace,
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			expect(stashDuring.stdout.toString().trim()).toBe("");
+		} finally {
+			owner.restoreResolver();
+			releaseClose();
+		}
+		await waitUntil(() => owner.command.settled, "verified watchdog teardown");
+		await owner.command.promise;
+		expect(await watchdogEvidenceCount()).toBe(1);
+
+		const afterTeardown = await runHarnessCommand(["recover", "--session", sessionId]);
+		expect(afterTeardown.ok).toBe(false);
+		expect(recordProperty(afterTeardown, "evidence").reason).toBe("owner-lease-read-failed");
+		expect(await receiptCount()).toBe(0);
+		const stateAfter = await readSessionState(root, sessionId);
+		if (!stateAfter) throw new Error("missing_test_state");
+		expect(stateAfter.lifecycle).toBe("started");
+		expect(stateAfter.blockers).toEqual([]);
+	}, 25_000);
+
+	it("keeps lease-read failures distinct from a missing lease for a live successor", async () => {
+		const failed = await startOwner([true, true, true]);
+		await waitUntil(() => failed.consumedFaultCount() === 3, "prior generation watchdog failures");
+		await waitUntil(() => failed.command.settled, "prior generation shutdown");
+		await failed.command.promise;
+		failed.restoreResolver();
+		expect(await watchdogEvidenceCount()).toBe(1);
+
+		// Simulate a successor that already owns the lease but has not appended its
+		// owner_started event yet, while caller-side lease reads fail.
+		await Bun.write(sessionPaths(root, sessionId).lease, "{malformed successor lease");
+
+		const observed = await runHarnessCommand(["observe", "--session", sessionId]);
+		const observedEvidence = recordProperty(observed, "evidence");
+		const observedExit = recordProperty(observedEvidence, "ownerExit");
+		expect(observedExit.leaseStatus).toBe("unreadable");
+		expect(observedExit.terminal).toBe(false);
+		expect(observedExit.startupBlocker).toBe(false);
+		expect(observedEvidence.startupBlocked).toBeUndefined();
+		const observedState = recordProperty(observed, "state");
+		expect(observedState.lifecycle).toBe("started");
+		expect(observedState.blockers).toEqual([]);
+
+		const submitted = await runHarnessCommand([
+			"submit",
+			"--session",
+			sessionId,
+			"--input",
+			JSON.stringify({ prompt: "do not block a live successor" }),
+		]);
+		expect(submitted.ok).toBe(false);
+		expect(recordProperty(submitted, "evidence").reason).toBe("owner-lease-read-failed");
+		const submittedState = recordProperty(submitted, "state");
+		expect(submittedState.lifecycle).toBe("started");
+		expect(submittedState.blockers).toEqual([]);
+	}, 25_000);
 });

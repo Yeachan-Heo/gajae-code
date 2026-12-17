@@ -14,6 +14,7 @@ export interface OwnerGeneration {
 
 interface OwnerWatchdogEvidence extends OwnerGeneration {
 	reason: OwnerWatchdogExitReason;
+	teardownVerified: true;
 }
 
 const DEFAULT_INTERVAL_MS = 500;
@@ -34,7 +35,25 @@ function evidencePath(root: string, sessionId: string, generation: OwnerGenerati
 	return path.join(sessionPaths(root, sessionId).dir, `owner-watchdog-${generationHash}.json`);
 }
 
-async function persistExitReason(
+async function syncDirectory(directory: string): Promise<void> {
+	// Windows does not expose a directory fsync barrier through Bun/Node. The
+	// evidence file is still synced before atomic rename; only persistence of
+	// the renamed directory entry across sudden power loss is weaker there.
+	if (process.platform === "win32") return;
+	const handle = await fs.open(directory, "r");
+	try {
+		await handle.sync();
+	} finally {
+		await handle.close();
+	}
+}
+
+/**
+ * Publish durable watchdog exit evidence for an exact owner generation.
+ * Callers must only invoke this after verified child and endpoint teardown so
+ * readers can treat the marker as proof that the generation is quiescent.
+ */
+export async function persistOwnerWatchdogExit(
 	root: string,
 	sessionId: string,
 	generation: OwnerGeneration,
@@ -47,7 +66,7 @@ async function persistExitReason(
 	const temporary = `${file}.tmp-${randomBytes(12).toString("hex")}`;
 	let temporaryExists = true;
 	try {
-		const evidence: OwnerWatchdogEvidence = { ...generation, reason };
+		const evidence: OwnerWatchdogEvidence = { ...generation, reason, teardownVerified: true };
 		await Bun.write(temporary, `${JSON.stringify(evidence)}\n`, { mode: 0o600 });
 		const fileHandle = await fs.open(temporary, "r+");
 		try {
@@ -59,11 +78,13 @@ async function persistExitReason(
 		await fs.rename(temporary, file);
 		temporaryExists = false;
 
-		const directoryHandle = await fs.open(directory, "r");
 		try {
-			await directoryHandle.sync();
-		} finally {
-			await directoryHandle.close();
+			await syncDirectory(directory);
+		} catch (error) {
+			// Do not leave a partially-published marker that callers could mistake
+			// for a completed durability contract.
+			await fs.rm(file, { force: true }).catch(() => {});
+			throw error;
 		}
 	} finally {
 		if (temporaryExists) await fs.rm(temporary, { force: true });
@@ -97,7 +118,8 @@ export async function readOwnerWatchdogExit(
 		Array.isArray(value) ||
 		(value as Partial<OwnerWatchdogEvidence>).reason !== "owner-lease-read-failed" ||
 		(value as Partial<OwnerWatchdogEvidence>).ownerId !== generation.ownerId ||
-		(value as Partial<OwnerWatchdogEvidence>).leaseEpoch !== generation.leaseEpoch
+		(value as Partial<OwnerWatchdogEvidence>).leaseEpoch !== generation.leaseEpoch ||
+		(value as Partial<OwnerWatchdogEvidence>).teardownVerified !== true
 	) {
 		throw new Error("malformed_owner_watchdog_evidence");
 	}
@@ -106,7 +128,8 @@ export async function readOwnerWatchdogExit(
 
 /**
  * Poll owner liveness serially until it disappears, a signal arrives, or lease
- * reads fail repeatedly. Lease-read failure evidence is durable before return.
+ * reads fail repeatedly. Returns the typed reason so the caller can verify
+ * teardown before publishing durable evidence.
  */
 export async function waitForOwnerShutdown(
 	root: string,
@@ -118,7 +141,6 @@ export async function waitForOwnerShutdown(
 
 	const completion = Promise.withResolvers<OwnerWatchdogExitReason | null>();
 	let settled = false;
-	let publicationStarted = false;
 	let consecutiveFailures = 0;
 	let timer: NodeJS.Timeout | undefined;
 
@@ -143,7 +165,6 @@ export async function waitForOwnerShutdown(
 		completion.reject(error);
 	};
 	const onSignal = (): void => {
-		if (publicationStarted) return;
 		finishResolve();
 	};
 	const onSigterm = (): void => onSignal();
@@ -177,15 +198,7 @@ export async function waitForOwnerShutdown(
 				maxAttempts: DEFAULT_MAX_CONSECUTIVE_FAILURES,
 			});
 			if (consecutiveFailures >= DEFAULT_MAX_CONSECUTIVE_FAILURES) {
-				// From this point the watchdog must finish durable evidence or reject;
-				// neither signal may resolve it while persistence is in progress.
-				publicationStarted = true;
-				try {
-					await persistExitReason(root, sessionId, generation, "owner-lease-read-failed");
-					finishResolve("owner-lease-read-failed");
-				} catch (persistError) {
-					finishReject(persistError);
-				}
+				finishResolve("owner-lease-read-failed");
 				return;
 			}
 		}
